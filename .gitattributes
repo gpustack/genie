@@ -1,0 +1,15 @@
+# Normalise line endings. Sources are LF everywhere.
+* text=auto eol=lf
+
+# Binary assets and model files. Never diff or normalise them.
+*.safetensors binary
+*.gguf binary
+*.bin binary
+*.metallib binary
+*.png binary
+*.jpg binary
+*.pdf binary
+
+# Language statistics on GitHub.
+*.metal linguist-language=Metal
+.claude/** linguist-vendored

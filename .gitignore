@@ -1,0 +1,28 @@
+.claude/*
+!.claude/skills
+!.claude/settings.json
+
+# Cargo build artefacts. Cargo.lock is tracked for the workspace.
+/target/
+**/target/
+
+# Packaging artefacts. hack/package.sh writes them into dist/.
+/dist/
+
+# The raw records of a benchmark run. A run writes them here by default, and
+# a measurement is not a committed artefact.
+tools/bench/competitive/results/
+
+# Editor and OS scratch.
+.DS_Store
+*.swp
+*~
+
+# Python bytecode. The converter lane runs the light gate in a checkout, so
+# the cache appears wherever the suite ran.
+__pycache__/
+*.py[cod]
+
+# IDE state.
+.idea/
+.vscode/
