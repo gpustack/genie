@@ -1,0 +1,15 @@
+# Supported GPU families for kernel nn_vision_tensor.
+#
+# This is a declaration committed with the kernel, not a reading of the build
+# machine's device. `hack/build-metallib.sh` generates the selection table from
+# these sidecars so two machines produce the same table from the same tree.
+#
+# Names are Metal GPU family names without the `MTLGPUFamily` prefix, as
+# declared in `MTLDevice.h`.
+#
+# The kernel uses Metal 4 `mpp::tensor_ops::matmul2d` for dense vision BF16
+# projections and bidirectional FlashAttention-2, which require Apple10+
+# matrix units and Metal 4.
+apple10
+apple11
+metal4

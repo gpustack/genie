@@ -1,0 +1,6 @@
+# This kernel is compiled into the tensor library.
+#
+# `hack/build-metallib.sh` reads this marker and links `nn_vision_tensor.metal`
+# into `genie-tensor.metallib`, loaded only on Apple10+ Metal 4 devices.
+#
+# The marker holds no values. Its presence is the declaration.

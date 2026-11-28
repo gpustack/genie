@@ -1,0 +1,98 @@
+# Apple10 Load-Time MXU-Repacked W4A8 (`Q4G64`/`Q4G32`), Fused RHT Bridges & Tensor Prefill
+
+> Target family: `apple10` (M5 / M5 Max, 40c) · Metal: `metal4` (macOS 26.2+ SDK)
+> Status: `✅ Verified`
+
+## Purpose
+Eliminate the `75.3 TFLOPS` scalar nibble-unpack / metadata-gather ceiling of row-major `Q4` W4A8 on Apple10 by repacking 4-bit weights and `(scale, bias | zero_point)` metadata at load time into `512 B` coalesced MXU tiles (`101.8–104.5 TFLOPS` warm GEMM, `99.4–102.3 TFLOPS` end-to-end), paired with intra-threadgroup split-K verify tiles (`M = 4..64`), cross-layer deferred `BF16` residual-norm fusion, direct-DMA `INT8 QK^T` paged FlashAttention, and `256`-thread `matmul2d` WY linear-attention scan.
+
+## Hardware Fact & Roofline
+- **Why unconverted row-major `Q4G64` caps at `75.3 TFLOPS` while MXU-repacked `Q4G64` reaches `104.5 TFLOPS`**:
+  - Row-major `Q4G64` forces scattered per-lane weight reads and `~170` scalar ops/lane/group.
+  - Repacking weights once on GPU at load time (`q4_repack_w4a8_mxu_{g64,g32,zp_g64,zp_g32}` in `crates/metal/kernels/nn_quant_tensor.metal`) arranges each `(n_block = 32 cols, k_half = 32)` tile into `32 × uint4 = 512 B` (`4` contiguous 128-byte cache lines, `1 uint4/lane`) plus `128 B` of packed metadata:
+    - **Affine `(scale_bf16, bias_bf16)` (`ZP = false`)**: `32 × uint32` words holding `(scale_bf16, bias_bf16)` per column; inner loop folds scale + bias in `32` single-instruction FP32 FMAs per 64-group (`cf += fma(sa.x * sw, float(ct_c), bw * sa.y)`).
+    - **Zero-point (`ZP = true`, e.g. two-sided Block-32 RHT weights)**: precomputes `uchar4(128 - zp)` in metadata words `16..23` so 4-bit nibbles center directly into signed `int8_t` via `(((wv >> sh) & 0x0f0f0f0fu) + splat4(128 - zp)) ^ 0x80808080u`, eliminating `sum_x` loads completely (`32` FMAs/group instead of `64`).
+- **M5 Max `104`-VGPR `24`-Warp Occupancy Cliff (`[MEASURED]`, Apple M5 Max 40c)**:
+  - Apple10 sustains `24` simdgroups/core (`768` threads/core = `6` TGs of `128` threads or `3` TGs of `256` threads) only when per-thread VGPR usage stays `<= 104` and threadgroup SRAM stays `<= 10.66 KiB` (`32 KiB / 3` at `256` threads) or `<= 5.33 KiB` (`32 KiB / 6` at `128` threads).
+  - In `mxu_q4g64_sg_32x32_dma` (`128` threads/TG, `0 B` SRAM, hardware `32×32×32` `left_tensor` DMA):
+    - `ZP = false` (`no fwht32` epilogue) stays `< 104` VGPRs with `float2 sa00..sa11` (`102.3 TFLOPS` end-to-end across `1,024` dispatches). `[MEASURED]`
+    - `ZP = true` with in-register `DO_FWHT` epilogue crosses `104` VGPRs (`24 -> 20` warps/core, `+161 ms` regression on `64L H=5120 I=17408` `3,545`-token prefill: `1,747 -> 1,908 ms`) if using `float2 sa + zp2`; keeping `ZP = true` on scalar `s_ptr[..].x` + SWAR byte-splat centering (`as_type<uint>(uchar4(zb))` at `128` threads/TG) preserves `24` warps/core (`99.4 TFLOPS` end-to-end). `[MEASURED]`
+    - Conversely, in `256`-thread (`8` warps/TG, `8.0 KiB` SRAM) `q4_matmul_w4a8_mxu_zp_m16_sk8`, crossing `104` VGPRs drops occupancy from `3` TGs (`24` warps) to `2` TGs (`16` warps, `-33%` MLP); keeping `uint(zb.x) * 0x01010101u` inside `mxu_q4g64_sg_16x32_splitk` avoids hoisting 4 extra live splat VGPRs across `matmul2d::run`. `[MEASURED]`
+- **Measured M5 Max Tile Sweep (`microbench_mxu_w4a8_tile_sweep`, Apple M5 Max 40c, warm L2/SLC) `[MEASURED]`**:
+  - `N = 34816, K = 5120` (`Q4G64`, fused `gate_up`):
+    - `M = 4`: row-major W4A8 `4.80 TF (0.297 ms)` | FP16 `4.74 TF (0.301 ms)` | **MXU `M16Sk8` `6.30 TF (0.227 ms, 1.31×)`**
+    - `M = 16`: row-major W4A8 `18.93 TF (0.301 ms)` | FP16 `19.08 TF (0.299 ms)` | **MXU `M16Sk8` `25.02 TF (0.228 ms, 1.32×)`**
+    - `M = 32`: row-major W4A8 `28.90 TF (0.395 ms)` | FP16 `31.31 TF (0.364 ms)` | **MXU `M32Sk2` `45.81 TF (0.249 ms, 1.58×)`**
+    - `M = 64`: row-major W4A8 `49.37 TF (0.462 ms)` | FP16 `35.32 TF (0.646 ms)` | **MXU `M32Sk2` `65.53 TF (0.348 ms, 1.33× vs W4A8, 1.86× vs FP16)`**
+    - `M = 512`: row-major W4A8 `73.61 TF (2.480 ms)` | **MXU `M128` `97.52–100.95 TF (1.808 ms, 1.37×)`**
+    - `M = 1024`: row-major W4A8 `75.32 TF (4.847 ms)` | **MXU `M128` `99.07–102.87 TF (3.549 ms, 1.37×)`**
+    - `M = 2048`: row-major W4A8 `76.48 TF (9.547 ms)` | **MXU `M128` `100.37–104.50 TF (6.987 ms, 1.37×)`**
+  - `N = 5120, K = 17408` (`Q4G64`, deep-K `down_proj`):
+    - `M = 16`: row-major W4A8 `11.60 TF (0.246 ms)` | **MXU `M16Sk8` `25.50 TF (0.112 ms, 2.20×)`**
+    - `M = 32`: row-major W4A8 `16.39 TF (0.348 ms)` | **MXU `M32Sk2` `42.31 TF (0.135 ms, 2.58×)`**
+    - `M = 2048`: row-major W4A8 `68.12 TF (5.359 ms)` | **MXU `M128` `91.52–94.29 TF (3.872 ms, 1.38×)`**
+- **Companion Prefill & Tree-Verify Operators (`64L` `48` linear-attention + `16` full-attention `H=5120 I=17408`, M5 Max) `[MEASURED]`**:
+  - **Cross-layer deferred `BF16` residual-norm fusion (`rows >= 16`)**: writing `down_proj`, `o_proj`, and `out_proj` as `BF16` (`2 B/elem` write-only) and fusing `x += float(proj_bf16)` + `RMSNorm` + `fwht32_in -> i8` into the next sublayer's norm (`bf16_add_rmsnorm_{,fwht32_in_}to_i8_g64`) eliminates `7.9 GiB` of FP32 Read-Modify-Write traffic per `3,545`-token prefill and `122` norm launches per `16`-token speculative verify step.
+  - **Paged `BF16` KV prefill FlashAttention (`attention_prefill_quant_k_paged_bf16` + `attention_prefill_tensor_paged_bf16_impl`)**: pre-quantizing paged `BF16` keys once per layer into `[kheads, pad32(total_kv), head_dim]` `int8_t` (`96×` amortization across `q_blocks`), streaming both `device int8_t` `K` (`127 TFLOPS` `qk_i8`) and `device bfloat` `V` (`pv16`) via hardware `tensor` DMA (`0` manual `k_i8` SMEM copy), and keeping `Bf16AttnStage` unioned at `10.38 KiB <= 10.66 KiB` (`3` TGs/core = `24` warps/core) cuts `16`-layer `HD=256` causal paged attention on `3,545` tokens to **`87.23 ms`** (`+1.08 ms` `quant_k`). `[MEASURED]`
+  - **Chunk-64 `matmul2d` WY linear-attention prefill (`gdn_wy_prep_tensor_c64` + `gdn_wy_scan_tensor_c64`)**: transposing `K^T` (`[128, 64]` `bfloat`) once per `(chunk, key_head)` (`3×` GQA reuse), parallelizing the `16×16 -> 32×32` inverse merge across all 4 warps, running `gdn_wy_scan_tensor_c64` at `256` threads (`8` warps/TG × `3` TGs/core at `10.0 KiB` unioned `80 B`-strided SRAM = `24` warps/core) so `sg 0..3` (`K @ S^T -> V_new`) and `sg 4..7` (`Q @ S^T -> O`) overlap, and using `matmul2d_descriptor(16, 32, 16)` on diagonal `16×16` causal blocks cuts `48`-layer GDN prefill (`3,545` tok) to **`34.12 ms` prep + `50.82 ms` scan = `84.94 ms`**. `[MEASURED]`
+  - **Tree-parallel `W <= 16` WY GDN verify (`gdn_bf16_deferred_prep` + `gdn_step_tree_wy_deferred_w16`)**: replacing sequential 16-node scalar state walks with exact tree-ancestor WY matrix equations on `simdgroup_float8x8` (`160` threads = `1` solver warp + `4` value-slice warps owning `16` named FP32 state regs/lane with `0` `alloca` stack spills) executes `48` GDN tree-verify layers in **`1.52 ms`/step** (`62.52 ms / 41` steps). `[MEASURED]`
+
+## When Needed (Trigger)
+- Apple10 (`MTLGPUFamily::Apple10` + `Metal4`, `device.supports_w4a8_mxu()`), `Q4G64` or `Q4G32` weights (both affine `scale+bias` under `--activation-format int8|auto` and zero-point + two-sided Block-32 RHT weights under `bf16|int8|auto`):
+  - **`M = 1` (RHT / zero-point weights without affine fallback)**: `q4_gemv_mxu_{g64,g32}` (`256` threads, `SK = 8` intra-TG reduction) and `q4_gemv_mxu_g32` `r4` (`rows = 2..4` register-reused GEMV).
+  - **`M = 2..16` (speculative verify & `2×` concurrent verify)**: `M16Sk8` (`256` threads, `SK = 8`, `8.0 KiB` SRAM, 1-barrier fast path for `rows <= 8`) when `in_features >= 8192` or `out_features * in_features >= 5120 * 12288`; `M16Sk4` (`128` threads, `SK = 4`, 1-barrier 4-warp coalesced reduction) on smaller matrices.
+  - **`M = 17..64` (`4×`/`8×` concurrent multi-lane verify)**: `M32Sk2` (`128` threads, `BM=32, BN=32, SK=2`, `4 KiB` SRAM) for `Q4G64`; `M32` (`SK=2`) or `M64` for `Q4G32`.
+  - **`M >= 65` (prefill)**: `M128` (`128` threads, `BM=128, BN=32`, `0 B` SRAM, `4×` intra-TG L1 weight broadcast, `WALK=8` Morton/swizzled L2 tile walk) + automatic second-launch `M16Sk8`/`M16Sk4` split only when `rows > 128` has a tiny spillover `rows % 128 in 1..=16`.
+- **When NOT to use**:
+  - Do **NOT** dispatch on `apple7`/`apple8`/`apple9` (no `mpp::tensor_ops` INT8 Neural Accelerators; gated by `nn_quant_tensor.family` `apple10 metal4` and `supports_w4a8_mxu()`).
+  - Do **NOT** use W4A8 when `--activation-format fp32` is requested or on non-RHT `bf16` mode (`M <= 32` non-RHT `bf16` stays on FP16 `skinny_f16` / `q4_matmul_tensor_m32`).
+  - Keep narrow `out_features <= 64` scalar gates (`N = 48`) out of wide `BN = 32` W4A8 tiles unless concatenated into a wide fused projection (`qkv_z_ba_mxu`).
+
+## Data Orchestration & Minimal MSL Pattern
+```metal
+// 1. Hardware 32x32x32 `left_tensor` DMA + conflict-free 512B MXU weight tile (`0 B` SRAM):
+constexpr auto desc_set = matmul2d_descriptor(32, 32, 32, false, true, true,
+                                              matmul2d_descriptor::mode::multiply);
+constexpr auto desc_acc = matmul2d_descriptor(32, 32, 32, false, true, true,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+matmul2d<desc_set, execution_simdgroup> op_set;
+matmul2d<desc_acc, execution_simdgroup> op_acc;
+
+device int8_t* a_ptr = reinterpret_cast<device int8_t*>(
+    const_cast<device char*>(codes + ulong(row_base) * ulong(in_features)));
+auto dummy_a = tensor(a_ptr, extents<int, 32, 32>{}, array<int, 2>{1, int(in_features)});
+using lt_t = decltype(dummy_a);
+using rb_t = decltype(op_set.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>());
+auto ct_b = op_set.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+auto ct_c = op_set.template get_destination_cooperative_tensor<lt_t, rb_t, int32_t>();
+
+// 2. Per 64-group (`hk = 0..1` of K=32): 1 coalesced `uint4` load/lane -> centered `int8_t`:
+const uint4 wv = w_ptr[hk * 32u]; // 32 lanes * 16B = 512B contiguous!
+// ZP=true (`128`-thread M128): SWAR byte-splat avoids quarter-rate integer MUL and sum_x loads:
+const char4 b0 = as_type<char4>((((wv.x >> sh) & 0x0f0f0f0fu) + as_type<uint>(uchar4(zb.x))) ^ 0x80808080u);
+// Hardware DMA streams `A[32, 32]` directly into matrix registers:
+auto left_t = tensor(a_ptr + hk * 32u, extents<int, 32, 32>{}, array<int, 2>{1, int(in_features)});
+if (hk == 0u) op_set.run(left_t, ct_b, ct_c);
+else          op_acc.run(left_t, ct_b, ct_c);
+
+// 3. Zero-SRAM 3-shuffle register `fwht32` epilogue across cooperative fragment pairs:
+// Each lane holds 4 contiguous cols (`cx * 4 .. cx * 4 + 3`) in `lo` and `16 + cx * 4` in `hi`:
+// Stage 0..1: in-register butterfly on `float4`; Stage 2..3: `simd_shuffle_xor(..., 1u)` & `8u`;
+// Stage 4 (stride 16): in-register `lo +/- hi`! Zero threadgroup memory, zero barriers.
+```
+
+## Gotchas & Refutations
+- **AGX compiler constant-folding bug on `device const uchar4*` zero-point byte loads**: Indexing scalar bytes out of a non-volatile `device const uchar*` inside an unrolled template loop caused Metal's optimizer to hoist/mis-schedule byte extractions on Apple10; reading the packed 32-bit word via `device const volatile uint* zp_v = m_ptr + 16u + cy; uchar4 zb = as_type<uchar4>(*zp_v);` emits a single clean 32-bit load per 64-group. `[MEASURED]`
+- **Private-memory stack spill (`alloca`) from dynamic-indexed `thread float` arrays**: Any runtime-indexed local array (`float s[16][4]` in `gdn_step_tree_wy_deferred_w16` or `float4 qkv_reg[16]` indexed by `taps.x - 3` in `gdn_bf16_deferred_prep`) compiles to DRAM-backed stack `alloca` on AGX (`18.7 -> 1.52 ms`/step once replaced by fixed named scalars / L1-cached `conv_in` reads). Always audit compiled shaders with `xcrun -sdk macosx metal -std=metal4.0 -O3 -S -emit-llvm`. `[MEASURED]`
+- **Threadgroup SRAM union aliasing across sequential phases**: When multiplexing threadgroup buffers (`WyPrepStage` sharing `b00/b10/b11` with `tr_tile`, `Bf16AttnStage` sharing `k_i8`, `sc_exch`, `p_hi`, and `v_half`, or `GdnScanStage` sharing `st_bf16` and `rv_bf16` with `80 B` bank-conflict-free stride), NEVER place live per-chunk arrays (`g_cum`, `beta_s`, `smem_p`) inside raw byte offsets of a flat scratch array without a C++ `union` and explicit read-before-write `threadgroup_barrier`.
+- **Refutation 1 (`char4` vector add for zero-point centering)**: Replacing 32-bit SWAR `(nib + splat(128 - zp)) ^ 0x80808080u` with `as_type<char4>(nib) + neg_zp` scalarized into 16 byte adds per `uint4` on AGX and regressed `3,545`-token GEMM time by **`+152 ms`** (`1,747 -> 1,909 ms`). `[MEASURED]`
+- **Refutation 2 (`M32N128` / `M64N128` vs `M128` on `472`–`931` prefill rows)**: Switching unaligned prefill blocks (`472` or `931` rows) from `M128` (`4×` intra-TG L1 weight reuse) to `M32N128` (`1×` reuse) or `M64N128` (`2×` reuse) regressed end-to-end prefill by **`+33 ms` to `+38 ms`** because DRAM weight read amplification outweighed row-tail padding savings. `[MEASURED]`
+- **Refutation 3 (`BM = 96` 3-warp and `BM = 160` 5-warp tiles)**: `BM = 96` regressed `+31.9 ms` (`3×` L1 reuse); `BM = 160` (`5` warps = `160` threads -> `4` TGs/core = `20/24` warps = `83.3%` occupancy) regressed `+9.9 ms` (`2,039.1 -> 2,049.0 ms`) because losing `4` warps/core across all chunks cost more than saving `32` padded rows on the tail chunk. `[MEASURED]`
+- **Refutation 4 (Two-launch `M128 + M32/M64` tail split for `tail_rows > 16`)**: Splitting `rows % 128 > 16` into `M128` + `M32Sk2`/`M64` streamed `13.8 GiB` of weights from DRAM a second time (`~29 ms` penalty), regressing `932`-token prefill by `+12.6 ms`. Restrict two-launch tail splitting strictly to `rows > 128 && (rows % 128) in 1..=16`. `[MEASURED]`
+- **Refutation 5 (Direct `device bfloat` `Q·K^T` and contiguous `V` repack in `attention_prefill_tensor_paged_bf16_impl`)**: Replacing `127 TFLOPS` `INT8` `qk_i8` with `63 TFLOPS` `BF16` `qk_bf16` regressed `3,545`-token `16`-layer attention from `88.8 ms` to `105.7 ms` (`+16.9 ms`), and copying paged `V` (`7.3 MiB`/layer) into a contiguous workspace regressed `+4.9 ms` via SLC eviction. Keep `K` pre-quantized once per layer in `INT8` (`k_i8_pre` streamed via `tensor` DMA) and stream `V` directly from `KvPagePool` via `16`-row `tensor` DMA. `[MEASURED]`
+- **Refutation 6 (In-register `float t_col[16]` forward substitution in `gdn_wy_prep_tensor_c64`)**: Holding `t_col[16]` in registers alongside live `qk_acc + kk_acc` (`64` VGPRs) crossed an occupancy boundary and regressed `gdn_wy_prep_tensor_c64` from `33.42 ms` to `35.02 ms` (`+1.60 ms`); keep forward substitution in `blk00`/`blk11` threadgroup SRAM (`14.0 KiB <= 16 KiB`, `2` TGs/core). `[MEASURED]`
+
+## Verification & Provenance
+- `cargo test -p metal --lib quant_tensor` (`8/8 PASS` + `microbench_mxu_w4a8_tile_sweep`), `make verify` (`genie-verify kernels` including `mxu_w4a8` FP32 reference parity + `--negative-control`), Apple M5 Max (`40c`, `64 GiB`, `macOS 26.6.2`):
+  - Two-sided RHT `Q4G64` (`64L H=5120 I=17408`) + bundled `Q4G64`/`Q4G32` `16`-node tree speculator: Prefill 512 `1,054.8 -> 1,589.3 tok/s` (`559 ms`), Prefill 2048 `994.9 -> 1,683.7 tok/s` (`2,105 ms`), `1×` speculative decode `83.45 -> 96.96 tok/s` (`2.99×`), `100.0%` greedy parity. `[MEASURED]`
+  - Affine `Q4G64` pure-GPU `int8` KV + `int8` activation (`64L H=5120 I=17408`, no ANE): Prefill 512 `1,075 -> 1,571.8 tok/s` (`593 ms`), Prefill 2048 `1,024 -> 1,461.9 tok/s` (`2,454 ms`), `2×/4×/8×` concurrent speculative decode `118/179/252 -> 141.57/213.68/285.24 tok/s`, `100.0%` greedy parity. `[MEASURED]`

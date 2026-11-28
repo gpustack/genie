@@ -1,0 +1,16 @@
+# Supported GPU families for kernel nn_quant_tensor.
+#
+# This is a declaration committed with the kernel, not a reading of the build
+# machine's device. `hack/build-metallib.sh` generates the selection table from
+# these sidecars so two machines produce the same table from the same tree.
+#
+# Names are Metal GPU family names without the `MTLGPUFamily` prefix, as
+# declared in `MTLDevice.h`.
+#
+# The kernel uses Apple10+ Metal 4 `mpp::tensor_ops::matmul2d` (`int8 x int8 -> int32`
+# and `bfloat x bfloat -> float`) over MXU-repacked 4-bit weight tiles (`Q4G64` and
+# `Q4G32`), small-M intra-threadgroup split-K verify tiles, fused Block-32
+# Walsh-Hadamard epilogues, and paged causal prefill FlashAttention.
+apple10
+apple11
+metal4

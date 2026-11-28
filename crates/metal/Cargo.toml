@@ -1,0 +1,62 @@
+[package]
+name = "metal"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# The drafter's device fixtures. Off by default.
+#
+# The fixtures dispatch on the real default Metal device, so an ordinary
+# `cargo test -p metal` must neither compile nor run them. `#[ignore]` stops
+# them running; this feature plus `required-features` below stops the target
+# compiling at all. Both are needed and they do different jobs.
+acceptance = []
+
+# The tests that reach a real Metal device.
+#
+# They are on by default, because the developer gate's `cargo test --workspace`
+# must keep running them on a host that has a device. A host that has none
+# turns the feature off for this package and compiles them out.
+#
+# The feature is a leaf. It gates test code in this crate only and is never
+# forwarded to another crate, so turning it off changes no library build.
+device-tests = []
+
+# The default build keeps the device tests.
+default = ["device-tests"]
+
+[[test]]
+name = "test_dflash"
+path = "tests/test_dflash.rs"
+required-features = ["acceptance"]
+
+[dependencies]
+# Cargo reference name is `mtl`; the upstream library name is still `metal`.
+# The workspace package is itself named `metal`, and an example, test or bench
+# target receives both the package and its dependency as `--extern metal`,
+# which rustc rejects as ambiguous (E0464). Renaming the reference name keeps
+# the package, version, features and transitive dependencies unchanged.
+mtl = { package = "mtl-rs", version = "0.2.2" }
+
+# RT-3 keys the pipeline namespace on a digest of the embedded metallib
+# bytes. The standard library carries ordinary hashing for containers but no
+# SHA256 digest, and a digest strong enough to separate compiled pipelines
+# across builds is what this crate needs. Pure Rust, no build script, no FFI,
+# and therefore no `unsafe`.
+sha2 = "0.10.9"
+
+# T7 persists the published catalog and the per-capture ownership record as
+# JSON on disk. Both are durable contracts that later reads must parse and a
+# later schema version must reject, so the crate needs a real JSON codec, and
+# `derive` supplies the data-model impls those structs need.
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+# The workspace ban on `unsafe` is a forbid, and a forbid cannot be
+# overridden, so this crate does not take the workspace table. It states
+# the same ban itself and lets `metal::nn` opt back in for the two checked
+# device copies that module documents. Every other module here is denied.
+[lints.rust]
+unsafe_code = "deny"

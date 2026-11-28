@@ -1,0 +1,1336 @@
+//! Unified Metal physical page pool and PagedAttention encoders.
+//!
+//! Full-attention KV pages live in one 64-byte-aligned `MTLStorageModeShared`
+//! Metal buffer organized by physical slot (`slot_id`). Each slot stores
+//! `page_size` tokens across every full-attention layer in FP32, BF16, or
+//! per-token per-KV-head symmetric INT8.
+//!
+//! Sharing a `PhysicalPage` behind an `Arc` lets multiple concurrent requests
+//! and the radix prefix tree reference the exact same GPU memory with zero
+//! copies, while `as_bytes()` exposes the unified-memory slice directly for
+//! Cold Tier SSD persistence.
+
+use std::fmt;
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+
+use crate::nn::{AttentionShape, AttentionSplitShape, Buffer, Encoder, GpuError, SIMDGROUP_WIDTH};
+
+/// Default tokens per physical KV cache page.
+pub const DEFAULT_KV_PAGE_SIZE: usize = 32;
+
+/// Paged multi-row (`q_len = 2..=16`) attention kernels in `nn_attn_paged.metal`.
+pub const PAGED_MULTIROW_KERNELS: &[&str] = &[
+    "attention_multirow_paged_ds1_fp32",
+    "attention_multirow_paged_ds1_bf16",
+    "attention_multirow_paged_ds1_int8",
+    "attention_multirow_paged_ds2_fp32",
+    "attention_multirow_paged_ds2_bf16",
+    "attention_multirow_paged_ds2_int8",
+    PAGED_MULTIROW_COMBINE_KERNEL,
+];
+
+/// Split-K merge kernel for paged multi-row attention.
+pub const PAGED_MULTIROW_COMBINE_KERNEL: &str = "attention_multirow_combine_paged";
+
+/// Batched split-K merge kernel for multi-lane speculative paged multi-row attention.
+pub const PAGED_MULTIROW_COMBINE_BATCH_KERNEL: &str = "attention_multirow_combine_batch_paged";
+
+/// Every paged KV kernel in `nn_attn_paged.metal`.
+pub const PAGED_KV_KERNELS: &[&str] = &[
+    "rope_k_paged_fp32",
+    "rope_k_paged_bf16",
+    "rope_k_paged_int8",
+    "mrope_k_paged_fp32",
+    "mrope_k_paged_bf16",
+    "mrope_k_paged_int8",
+    "cache_write_v_paged_fp32",
+    "cache_write_v_paged_bf16",
+    "cache_write_v_paged_int8",
+    "attention_paged_fp32",
+    "attention_paged_bf16",
+    "attention_paged_int8",
+    "attention_gqa_paged_fp32",
+    "attention_gqa_paged_bf16",
+    "attention_gqa_paged_int8",
+    "attention_split_online_paged_fp32",
+    "attention_split_online_paged_bf16",
+    "attention_split_online_paged_int8",
+    "attention_multirow_paged_ds1_fp32",
+    "attention_multirow_paged_ds1_bf16",
+    "attention_multirow_paged_ds1_int8",
+    "attention_multirow_paged_ds2_fp32",
+    "attention_multirow_paged_ds2_bf16",
+    "attention_multirow_paged_ds2_int8",
+    PAGED_MULTIROW_COMBINE_KERNEL,
+    "rope_qkv_paged_batch_tree_fp32",
+    "rope_qkv_paged_batch_tree_bf16",
+    "rope_qkv_paged_batch_tree_int8",
+    "attention_multirow_paged_batch_tree_ds1_fp32",
+    "attention_multirow_paged_batch_tree_ds1_bf16",
+    "attention_multirow_paged_batch_tree_ds1_int8",
+    "attention_multirow_paged_batch_tree_ds2_fp32",
+    "attention_multirow_paged_batch_tree_ds2_bf16",
+    "attention_multirow_paged_batch_tree_ds2_int8",
+    PAGED_MULTIROW_COMBINE_BATCH_KERNEL,
+];
+
+/// Storage precision of the full-attention KV cache.
+///
+/// Gated DeltaNet recurrent/convolution states stay in FP32 regardless of
+/// `KvFormat`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KvFormat {
+    /// 32-bit float KV storage (reference precision).
+    Fp32,
+    /// 16-bit bfloat KV storage (default: 2x smaller than FP32, FP32 dynamic range).
+    #[default]
+    Bf16,
+    /// Symmetric per-token per-KV-head INT8 storage with FP32 scales (~4x smaller).
+    Int8,
+}
+
+impl KvFormat {
+    /// Canonical lowercase name used on the CLI and in cache namespace identities.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fp32 => "fp32",
+            Self::Bf16 => "bf16",
+            Self::Int8 => "int8",
+        }
+    }
+
+    /// Bytes per stored K or V scalar element.
+    pub const fn element_bytes(self) -> usize {
+        match self {
+            Self::Fp32 => 4,
+            Self::Bf16 => 2,
+            Self::Int8 => 1,
+        }
+    }
+
+    const fn rope_k_kernel(self) -> &'static str {
+        match self {
+            Self::Fp32 => "rope_k_paged_fp32",
+            Self::Bf16 => "rope_k_paged_bf16",
+            Self::Int8 => "rope_k_paged_int8",
+        }
+    }
+
+    const fn mrope_k_kernel(self) -> &'static str {
+        match self {
+            Self::Fp32 => "mrope_k_paged_fp32",
+            Self::Bf16 => "mrope_k_paged_bf16",
+            Self::Int8 => "mrope_k_paged_int8",
+        }
+    }
+
+    const fn write_v_kernel(self) -> &'static str {
+        match self {
+            Self::Fp32 => "cache_write_v_paged_fp32",
+            Self::Bf16 => "cache_write_v_paged_bf16",
+            Self::Int8 => "cache_write_v_paged_int8",
+        }
+    }
+
+    const fn attention_kernel(self) -> &'static str {
+        match self {
+            Self::Fp32 => "attention_paged_fp32",
+            Self::Bf16 => "attention_paged_bf16",
+            Self::Int8 => "attention_paged_int8",
+        }
+    }
+
+    const fn attention_gqa_kernel(self) -> &'static str {
+        match self {
+            Self::Fp32 => "attention_gqa_paged_fp32",
+            Self::Bf16 => "attention_gqa_paged_bf16",
+            Self::Int8 => "attention_gqa_paged_int8",
+        }
+    }
+
+    const fn attention_split_online_kernel(self) -> &'static str {
+        match self {
+            Self::Fp32 => "attention_split_online_paged_fp32",
+            Self::Bf16 => "attention_split_online_paged_bf16",
+            Self::Int8 => "attention_split_online_paged_int8",
+        }
+    }
+
+    const fn attention_multirow_kernel(self, ds: usize) -> &'static str {
+        match (self, ds) {
+            (Self::Fp32, 1) => "attention_multirow_paged_ds1_fp32",
+            (Self::Bf16, 1) => "attention_multirow_paged_ds1_bf16",
+            (Self::Int8, 1) => "attention_multirow_paged_ds1_int8",
+            (Self::Fp32, _) => "attention_multirow_paged_ds2_fp32",
+            (Self::Bf16, _) => "attention_multirow_paged_ds2_bf16",
+            (Self::Int8, _) => "attention_multirow_paged_ds2_int8",
+        }
+    }
+
+    const fn rope_qkv_batch_tree_kernel(self) -> &'static str {
+        match self {
+            Self::Fp32 => "rope_qkv_paged_batch_tree_fp32",
+            Self::Bf16 => "rope_qkv_paged_batch_tree_bf16",
+            Self::Int8 => "rope_qkv_paged_batch_tree_int8",
+        }
+    }
+
+    /// Kernel name for [`encode_attention_multirow_paged_batch_tree`] at head-dim split `ds`.
+    pub const fn attention_multirow_batch_tree_kernel(self, ds: usize) -> &'static str {
+        match (self, ds) {
+            (Self::Fp32, 1) => "attention_multirow_paged_batch_tree_ds1_fp32",
+            (Self::Bf16, 1) => "attention_multirow_paged_batch_tree_ds1_bf16",
+            (Self::Int8, 1) => "attention_multirow_paged_batch_tree_ds1_int8",
+            (Self::Fp32, _) => "attention_multirow_paged_batch_tree_ds2_fp32",
+            (Self::Bf16, _) => "attention_multirow_paged_batch_tree_ds2_bf16",
+            (Self::Int8, _) => "attention_multirow_paged_batch_tree_ds2_int8",
+        }
+    }
+}
+
+impl fmt::Display for KvFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for KvFormat {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fp32" | "f32" => Ok(Self::Fp32),
+            "bf16" => Ok(Self::Bf16),
+            "int8" | "q8" => Ok(Self::Int8),
+            other => Err(format!(
+                "unsupported KV format {other:?}; expected one of: bf16, int8, fp32"
+            )),
+        }
+    }
+}
+
+const fn align64(bytes: usize) -> usize {
+    bytes.div_ceil(64) * 64
+}
+
+/// Byte offsets of every full-attention layer inside one physical page slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvPoolLayout {
+    pub format: KvFormat,
+    pub num_attn_layers: usize,
+    pub page_size: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    k_data_bytes: usize,
+    scale_bytes: usize,
+    layer_bytes: usize,
+    slot_bytes: usize,
+}
+
+impl KvPoolLayout {
+    /// Compute the 64-byte-aligned slot layout for a model's full-attention layers.
+    pub fn new(
+        format: KvFormat,
+        num_attn_layers: usize,
+        page_size: usize,
+        kv_heads: usize,
+        head_dim: usize,
+    ) -> Result<Self, GpuError> {
+        if page_size == 0 || kv_heads == 0 || head_dim == 0 {
+            return Err(GpuError::Encode(
+                "KV pool layout requires non-zero page_size, kv_heads, and head_dim".into(),
+            ));
+        }
+        if head_dim > 512 {
+            return Err(GpuError::Encode(format!(
+                "paged KV kernels support head_dim <= 512, got {head_dim}"
+            )));
+        }
+        let raw_data = page_size
+            .checked_mul(kv_heads)
+            .and_then(|v| v.checked_mul(head_dim))
+            .and_then(|v| v.checked_mul(format.element_bytes()))
+            .ok_or_else(|| GpuError::Encode("KV page data bytes overflow".into()))?;
+        let k_data_bytes = align64(raw_data);
+        let scale_bytes = match format {
+            KvFormat::Int8 => align64(
+                page_size
+                    .checked_mul(kv_heads)
+                    .and_then(|v| v.checked_mul(4))
+                    .ok_or_else(|| GpuError::Encode("KV scale bytes overflow".into()))?,
+            ),
+            KvFormat::Fp32 | KvFormat::Bf16 => 0,
+        };
+        let half_layer = k_data_bytes
+            .checked_add(scale_bytes)
+            .ok_or_else(|| GpuError::Encode("KV layer bytes overflow".into()))?;
+        let layer_bytes = half_layer
+            .checked_mul(2)
+            .ok_or_else(|| GpuError::Encode("KV layer bytes overflow".into()))?;
+        let slot_bytes = layer_bytes
+            .checked_mul(num_attn_layers)
+            .ok_or_else(|| GpuError::Encode("KV slot bytes overflow".into()))?;
+        Ok(Self {
+            format,
+            num_attn_layers,
+            page_size,
+            kv_heads,
+            head_dim,
+            k_data_bytes,
+            scale_bytes,
+            layer_bytes,
+            slot_bytes,
+        })
+    }
+
+    /// Total bytes occupied by one physical page slot across all full-attention layers.
+    pub const fn slot_bytes(&self) -> usize {
+        self.slot_bytes
+    }
+
+    /// Byte offset of K data for full-attention layer ordinal `attn_layer` (`0..num_attn_layers`).
+    pub const fn k_offset(&self, attn_layer: usize) -> u32 {
+        (attn_layer * self.layer_bytes) as u32
+    }
+
+    /// Byte offset of K scales for `attn_layer` (0 when format is not `Int8`).
+    pub const fn k_scale_offset(&self, attn_layer: usize) -> u32 {
+        if self.scale_bytes == 0 {
+            0
+        } else {
+            (attn_layer * self.layer_bytes + self.k_data_bytes) as u32
+        }
+    }
+
+    /// Byte offset of V data for full-attention layer ordinal `attn_layer`.
+    pub const fn v_offset(&self, attn_layer: usize) -> u32 {
+        (attn_layer * self.layer_bytes + self.k_data_bytes + self.scale_bytes) as u32
+    }
+
+    /// Byte offset of V scales for `attn_layer` (0 when format is not `Int8`).
+    pub const fn v_scale_offset(&self, attn_layer: usize) -> u32 {
+        if self.scale_bytes == 0 {
+            0
+        } else {
+            (attn_layer * self.layer_bytes + 2 * self.k_data_bytes + self.scale_bytes) as u32
+        }
+    }
+}
+
+/// Shared unified-memory physical page pool for PagedAttention and zero-copy RadixCache.
+pub struct KvPagePool {
+    buffer: Buffer,
+    layout: KvPoolLayout,
+    capacity_pages: usize,
+    free_list: Mutex<Vec<u32>>,
+}
+
+impl fmt::Debug for KvPagePool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KvPagePool")
+            .field("format", &self.layout.format)
+            .field("capacity_pages", &self.capacity_pages)
+            .field("free_pages", &self.free_pages())
+            .field("slot_bytes", &self.layout.slot_bytes)
+            .finish()
+    }
+}
+
+impl KvPagePool {
+    /// Allocate a unified-memory pool holding `capacity_pages` physical slots.
+    pub fn new(
+        device: &crate::nn::Device,
+        layout: KvPoolLayout,
+        capacity_pages: usize,
+    ) -> Result<Arc<Self>, GpuError> {
+        if capacity_pages == 0 {
+            return Err(GpuError::Encode(
+                "KV page pool requires at least 1 physical page".into(),
+            ));
+        }
+        let total_bytes = layout
+            .slot_bytes
+            .checked_mul(capacity_pages)
+            .ok_or_else(|| GpuError::Encode("KV page pool byte size overflow".into()))?;
+        // A model with 0 full-attention layers still allocates a 64-byte dummy buffer.
+        let alloc_bytes = total_bytes.max(64);
+        let buffer = device.buffer(alloc_bytes)?;
+        // Store slots in reverse so pop() hands out 0, 1, 2, ... sequentially.
+        let free_list: Vec<u32> = (0..capacity_pages as u32).rev().collect();
+        Ok(Arc::new(Self {
+            buffer,
+            layout,
+            capacity_pages,
+            free_list: Mutex::new(free_list),
+        }))
+    }
+
+    /// Allocate one physical page slot from the free list.
+    pub fn allocate(self: &Arc<Self>) -> Result<PhysicalPage, GpuError> {
+        let slot = self
+            .free_list
+            .lock()
+            .expect("KV page pool lock poisoned")
+            .pop()
+            .ok_or_else(|| {
+                GpuError::Encode(format!(
+                    "KV page pool exhausted ({} pages capacity, {} bytes/page)",
+                    self.capacity_pages, self.layout.slot_bytes
+                ))
+            })?;
+        Ok(PhysicalPage {
+            pool: Arc::clone(self),
+            slot,
+        })
+    }
+
+    /// Underlying unified-memory Metal buffer bound by paged attention kernels.
+    pub fn buffer(&self) -> &Buffer {
+        &self.buffer
+    }
+
+    /// Slot geometry and format.
+    pub const fn layout(&self) -> KvPoolLayout {
+        self.layout
+    }
+
+    /// KV storage format.
+    pub const fn format(&self) -> KvFormat {
+        self.layout.format
+    }
+
+    /// Total physical page slots in this pool.
+    pub const fn capacity_pages(&self) -> usize {
+        self.capacity_pages
+    }
+
+    /// Number of currently unallocated physical slots.
+    pub fn free_pages(&self) -> usize {
+        self.free_list
+            .lock()
+            .expect("KV page pool lock poisoned")
+            .len()
+    }
+
+    /// Number of currently allocated physical slots.
+    pub fn used_pages(&self) -> usize {
+        self.capacity_pages.saturating_sub(self.free_pages())
+    }
+
+    /// Total device bytes reserved by this pool.
+    pub fn total_bytes(&self) -> u64 {
+        self.buffer.len() as u64
+    }
+
+    fn release_slot(&self, slot: u32) {
+        self.free_list
+            .lock()
+            .expect("KV page pool lock poisoned")
+            .push(slot);
+    }
+}
+
+/// Owned handle to one physical page slot in a [`KvPagePool`].
+///
+/// Dropping the last reference automatically returns the slot to the pool's
+/// free list. Wrapping `PhysicalPage` inside an `Arc` lets the radix tree and
+/// concurrent requests share the same GPU page with zero copies.
+pub struct PhysicalPage {
+    pool: Arc<KvPagePool>,
+    slot: u32,
+}
+
+// SAFETY: `KvPagePool`'s Metal buffer uses `MTLStorageModeShared` and stays
+// live for the lifetime of `Arc<KvPagePool>`. Each `PhysicalPage` uniquely
+// owns its disjoint `[slot * slot_bytes .. (slot + 1) * slot_bytes)` region.
+unsafe impl Send for PhysicalPage {}
+unsafe impl Sync for PhysicalPage {}
+
+impl fmt::Debug for PhysicalPage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PhysicalPage")
+            .field("slot", &self.slot)
+            .field("bytes", &self.len())
+            .finish()
+    }
+}
+
+impl PhysicalPage {
+    /// Physical slot index written into a request's GPU `page_table`.
+    pub const fn slot_id(&self) -> u32 {
+        self.slot
+    }
+
+    /// Whether this physical page belongs to `pool`.
+    pub fn belongs_to(&self, pool: &Arc<KvPagePool>) -> bool {
+        Arc::ptr_eq(&self.pool, pool)
+    }
+
+    /// Byte length of this physical page slot.
+    pub fn len(&self) -> usize {
+        self.pool.layout.slot_bytes
+    }
+
+    /// Whether this physical page has zero bytes (only if a model has 0 attention layers).
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Zero-copy read-only byte view over this physical page in unified memory.
+    ///
+    /// Callers must ensure GPU commands writing to this page have completed
+    /// before reading (e.g., Cold Tier persistence after prefill completion).
+    pub fn as_bytes(&self) -> &[u8] {
+        let len = self.len();
+        if len == 0 {
+            return &[];
+        }
+        let offset = (self.slot as usize) * len;
+        // SAFETY: `slot < capacity_pages`, `buffer.len() >= capacity_pages * len`,
+        // and the `Arc<KvPagePool>` keeps the shared Metal buffer alive.
+        unsafe { std::slice::from_raw_parts(self.pool.buffer.contents_ptr().add(offset), len) }
+    }
+
+    /// Copy raw bytes (e.g., restored from Cold Tier SSD) directly into this
+    /// physical page slot in unified memory.
+    pub fn write_bytes(&self, bytes: &[u8]) -> Result<(), GpuError> {
+        let len = self.len();
+        if bytes.len() != len {
+            return Err(GpuError::Encode(format!(
+                "physical page write length mismatch: expected {len} bytes, got {}",
+                bytes.len()
+            )));
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        let offset = (self.slot as usize) * len;
+        // SAFETY: disjoint slot owned exclusively before publishing into the radix tree.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                self.pool.buffer.contents_ptr().add(offset),
+                len,
+            );
+        }
+        Ok(())
+    }
+
+    /// Copy `bytes` into `offset..offset + bytes.len()` within this physical page slot.
+    pub fn write_range(&self, offset: usize, bytes: &[u8]) -> Result<(), GpuError> {
+        let len = self.len();
+        let end = offset
+            .checked_add(bytes.len())
+            .ok_or_else(|| GpuError::Encode("physical page write_range offset overflow".into()))?;
+        if end > len {
+            return Err(GpuError::Encode(format!(
+                "physical page write_range ({offset}..{end}) exceeds slot size {len}"
+            )));
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let dst_offset = (self.slot as usize) * len + offset;
+        // SAFETY: disjoint sub-range inside a slot owned exclusively by the caller.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                self.pool.buffer.contents_ptr().add(dst_offset),
+                bytes.len(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Zero all bytes in this physical page slot.
+    pub fn zero(&self) {
+        let len = self.len();
+        if len == 0 {
+            return;
+        }
+        let offset = (self.slot as usize) * len;
+        // SAFETY: disjoint slot owned exclusively by this `PhysicalPage`.
+        unsafe {
+            std::ptr::write_bytes(self.pool.buffer.contents_ptr().add(offset), 0, len);
+        }
+    }
+
+    /// Pool that owns this slot.
+    pub fn pool(&self) -> &Arc<KvPagePool> {
+        &self.pool
+    }
+}
+
+impl Drop for PhysicalPage {
+    fn drop(&mut self) {
+        self.pool.release_slot(self.slot);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Kernel parameter structs (layout-matched with `nn_attn_paged.metal`)
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PagedKvWriteParams {
+    slot_bytes: u64,
+    data_offset: u32,
+    scale_offset: u32,
+    page_size: u32,
+    kheads: u32,
+    head_dim: u32,
+    tokens: u32,
+    token_base: u32,
+    rotary_dim: u32,
+    rotary_angle: u32,
+    theta_base: f32,
+}
+
+impl PagedKvWriteParams {
+    fn as_bytes(&self) -> &[u8] {
+        // SAFETY: plain `#[repr(C)]` POD struct with no uninitialized padding
+        // (u64 + 9*u32 + f32 = 8 + 40 = 48 bytes, naturally aligned).
+        unsafe {
+            std::slice::from_raw_parts(
+                (self as *const Self).cast::<u8>(),
+                std::mem::size_of::<Self>(),
+            )
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PagedAttnParams {
+    slot_bytes: u64,
+    k_offset: u32,
+    k_scale_offset: u32,
+    v_offset: u32,
+    v_scale_offset: u32,
+    page_size: u32,
+    tokens: u32,
+    qheads: u32,
+    kheads: u32,
+    head_dim: u32,
+    offset: u32,
+    splits: u32,
+    chunk: u32,
+    scale: f32,
+    _pad: u32,
+}
+
+impl PagedAttnParams {
+    fn as_bytes(&self) -> &[u8] {
+        // SAFETY: plain `#[repr(C)]` POD struct with explicit `_pad: u32` so
+        // every byte in the 64-byte representation is initialized.
+        unsafe {
+            std::slice::from_raw_parts(
+                (self as *const Self).cast::<u8>(),
+                std::mem::size_of::<Self>(),
+            )
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PagedMultirowAttnParams {
+    slot_bytes: u64,
+    k_offset: u32,
+    k_scale_offset: u32,
+    v_offset: u32,
+    v_scale_offset: u32,
+    page_size: u32,
+    qheads_qlen: u32,
+    kheads_headdim: u32,
+    offset: u32,
+    splits: u32,
+    chunk: u32,
+    rg_rowspadded: u32,
+    ds_nsg: u32,
+    scale: f32,
+    _pad: u32,
+}
+
+impl PagedMultirowAttnParams {
+    fn as_bytes(&self) -> &[u8] {
+        // SAFETY: plain `#[repr(C)]` POD struct with explicit `_pad: u32` so
+        // every byte in the 64-byte representation is initialized.
+        unsafe {
+            std::slice::from_raw_parts(
+                (self as *const Self).cast::<u8>(),
+                std::mem::size_of::<Self>(),
+            )
+        }
+    }
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<PagedKvWriteParams>() == 48);
+    assert!(std::mem::size_of::<PagedAttnParams>() == 64);
+    assert!(std::mem::size_of::<PagedMultirowAttnParams>() == 64);
+};
+
+// ---------------------------------------------------------------------------
+// Host dispatch encoders
+// ---------------------------------------------------------------------------
+
+/// Encode scalar RoPE on keys and store directly into the paged KV pool.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_rope_k_paged(
+    encoder: &Encoder<'_>,
+    layout: KvPoolLayout,
+    attn_layer: usize,
+    k_input: &Buffer,
+    k_source_offset: usize,
+    pool: &Buffer,
+    page_table: &Buffer,
+    tokens: usize,
+    token_base: usize,
+    rotary_dim: usize,
+    rotary_angle: usize,
+    theta_base: f32,
+) -> Result<(), GpuError> {
+    let params = PagedKvWriteParams {
+        slot_bytes: layout.slot_bytes as u64,
+        data_offset: layout.k_offset(attn_layer),
+        scale_offset: layout.k_scale_offset(attn_layer),
+        page_size: layout.page_size as u32,
+        kheads: layout.kv_heads as u32,
+        head_dim: layout.head_dim as u32,
+        tokens: tokens as u32,
+        token_base: token_base as u32,
+        rotary_dim: rotary_dim as u32,
+        rotary_angle: rotary_angle as u32,
+        theta_base,
+    };
+    encoder.bind_at(0, k_input, k_source_offset);
+    encoder.bind(1, pool);
+    encoder.bind(2, page_table);
+    encoder.set_bytes(3, params.as_bytes());
+    encoder.dispatch_threadgroups(
+        layout.format.rope_k_kernel(),
+        tokens,
+        layout.kv_heads,
+        SIMDGROUP_WIDTH,
+    )
+}
+
+/// Encode M-RoPE on keys and store directly into the paged KV pool.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_mrope_k_paged(
+    encoder: &Encoder<'_>,
+    layout: KvPoolLayout,
+    attn_layer: usize,
+    k_input: &Buffer,
+    positions: &Buffer,
+    selector: &Buffer,
+    pool: &Buffer,
+    page_table: &Buffer,
+    tokens: usize,
+    token_base: usize,
+    rotary_dim: usize,
+    theta_base: f32,
+) -> Result<(), GpuError> {
+    let params = PagedKvWriteParams {
+        slot_bytes: layout.slot_bytes as u64,
+        data_offset: layout.k_offset(attn_layer),
+        scale_offset: layout.k_scale_offset(attn_layer),
+        page_size: layout.page_size as u32,
+        kheads: layout.kv_heads as u32,
+        head_dim: layout.head_dim as u32,
+        tokens: tokens as u32,
+        token_base: token_base as u32,
+        rotary_dim: rotary_dim as u32,
+        rotary_angle: token_base as u32,
+        theta_base,
+    };
+    encoder.bind(0, k_input);
+    encoder.bind(1, positions);
+    encoder.bind(2, selector);
+    encoder.bind(3, pool);
+    encoder.bind(4, page_table);
+    encoder.set_bytes(5, params.as_bytes());
+    encoder.dispatch_threadgroups(
+        layout.format.mrope_k_kernel(),
+        tokens,
+        layout.kv_heads,
+        SIMDGROUP_WIDTH,
+    )
+}
+
+/// Encode value write directly into the paged KV pool.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_cache_write_v_paged(
+    encoder: &Encoder<'_>,
+    layout: KvPoolLayout,
+    attn_layer: usize,
+    v_input: &Buffer,
+    v_source_offset: usize,
+    pool: &Buffer,
+    page_table: &Buffer,
+    tokens: usize,
+    token_base: usize,
+) -> Result<(), GpuError> {
+    let params = PagedKvWriteParams {
+        slot_bytes: layout.slot_bytes as u64,
+        data_offset: layout.v_offset(attn_layer),
+        scale_offset: layout.v_scale_offset(attn_layer),
+        page_size: layout.page_size as u32,
+        kheads: layout.kv_heads as u32,
+        head_dim: layout.head_dim as u32,
+        tokens: tokens as u32,
+        token_base: token_base as u32,
+        rotary_dim: 0,
+        rotary_angle: 0,
+        theta_base: 0.0,
+    };
+    encoder.bind_at(0, v_input, v_source_offset);
+    encoder.bind(1, pool);
+    encoder.bind(2, page_table);
+    encoder.set_bytes(3, params.as_bytes());
+    encoder.dispatch_threadgroups(
+        layout.format.write_v_kernel(),
+        tokens,
+        layout.kv_heads,
+        SIMDGROUP_WIDTH,
+    )
+}
+
+/// Encode unsplit causal paged attention.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attention_paged(
+    encoder: &Encoder<'_>,
+    layout: KvPoolLayout,
+    attn_layer: usize,
+    shape: AttentionShape,
+    q: &Buffer,
+    pool: &Buffer,
+    page_table: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    let params = PagedAttnParams {
+        slot_bytes: layout.slot_bytes as u64,
+        k_offset: layout.k_offset(attn_layer),
+        k_scale_offset: layout.k_scale_offset(attn_layer),
+        v_offset: layout.v_offset(attn_layer),
+        v_scale_offset: layout.v_scale_offset(attn_layer),
+        page_size: layout.page_size as u32,
+        tokens: shape.tokens as u32,
+        qheads: shape.qheads as u32,
+        kheads: shape.kv_heads as u32,
+        head_dim: shape.head_dim as u32,
+        offset: shape.offset as u32,
+        splits: 1,
+        chunk: 0,
+        scale: shape.scale,
+        _pad: 0,
+    };
+    encoder.bind(0, q);
+    encoder.bind(1, pool);
+    encoder.bind(2, page_table);
+    encoder.bind(3, out);
+    encoder.set_bytes(4, params.as_bytes());
+    encoder.dispatch_threadgroups(
+        layout.format.attention_kernel(),
+        shape.tokens,
+        shape.qheads,
+        SIMDGROUP_WIDTH,
+    )
+}
+
+/// Encode GQA tiled prefill paged attention (`head_dim == 256`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attention_gqa_paged(
+    encoder: &Encoder<'_>,
+    layout: KvPoolLayout,
+    attn_layer: usize,
+    shape: AttentionShape,
+    q: &Buffer,
+    pool: &Buffer,
+    page_table: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    let repeat = shape.qheads / shape.kv_heads;
+    let params = PagedAttnParams {
+        slot_bytes: layout.slot_bytes as u64,
+        k_offset: layout.k_offset(attn_layer),
+        k_scale_offset: layout.k_scale_offset(attn_layer),
+        v_offset: layout.v_offset(attn_layer),
+        v_scale_offset: layout.v_scale_offset(attn_layer),
+        page_size: layout.page_size as u32,
+        tokens: shape.tokens as u32,
+        qheads: shape.qheads as u32,
+        kheads: shape.kv_heads as u32,
+        head_dim: shape.head_dim as u32,
+        offset: shape.offset as u32,
+        splits: 1,
+        chunk: 0,
+        scale: shape.scale,
+        _pad: 0,
+    };
+    encoder.bind(0, q);
+    encoder.bind(1, pool);
+    encoder.bind(2, page_table);
+    encoder.bind(3, out);
+    encoder.set_bytes(4, params.as_bytes());
+    encoder.dispatch_threadgroups(
+        layout.format.attention_gqa_kernel(),
+        shape.tokens,
+        shape.kv_heads,
+        repeat * SIMDGROUP_WIDTH,
+    )
+}
+
+/// Encode online split-KV paged attention (merged afterwards by `encode_attention_combine`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attention_split_online_paged(
+    encoder: &Encoder<'_>,
+    layout: KvPoolLayout,
+    attn_layer: usize,
+    shape: AttentionSplitShape,
+    q: &Buffer,
+    pool: &Buffer,
+    page_table: &Buffer,
+    partial: &Buffer,
+    meta: &Buffer,
+) -> Result<(), GpuError> {
+    let params = PagedAttnParams {
+        slot_bytes: layout.slot_bytes as u64,
+        k_offset: layout.k_offset(attn_layer),
+        k_scale_offset: layout.k_scale_offset(attn_layer),
+        v_offset: layout.v_offset(attn_layer),
+        v_scale_offset: layout.v_scale_offset(attn_layer),
+        page_size: layout.page_size as u32,
+        tokens: shape.tokens as u32,
+        qheads: shape.qheads as u32,
+        kheads: shape.kv_heads as u32,
+        head_dim: shape.head_dim as u32,
+        offset: shape.offset as u32,
+        splits: shape.splits as u32,
+        chunk: shape.chunk as u32,
+        scale: shape.scale,
+        _pad: 0,
+    };
+    encoder.bind(0, q);
+    encoder.bind(1, pool);
+    encoder.bind(2, page_table);
+    encoder.bind(3, partial);
+    encoder.bind(4, meta);
+    encoder.set_bytes(5, params.as_bytes());
+    encoder.dispatch_threadgroups(
+        layout.format.attention_split_online_kernel(),
+        shape.splits,
+        shape.tokens * shape.qheads,
+        SIMDGROUP_WIDTH,
+    )
+}
+
+/// Maximum simdgroups per threadgroup for `attention_multirow_paged`.
+const MULTIROW_MAX_SG: usize = 16;
+
+/// Maximum `q_len` served by `attention_multirow_paged`.
+pub const MULTIROW_MIN_Q_LEN: usize = 2;
+/// Maximum `q_len` served by `attention_multirow_paged`.
+pub const MULTIROW_MAX_Q_LEN: usize = 16;
+
+/// Launch geometry and scratch sizing for paged multi-row (`q_len = 2..=16`) attention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PagedMultirowPlan {
+    pub q_len: usize,
+    pub qheads: usize,
+    pub kheads: usize,
+    pub head_dim: usize,
+    pub gqa: usize,
+    pub rows: usize,
+    pub ds: usize,
+    pub per_tg: usize,
+    pub nsg: usize,
+    pub row_groups: usize,
+    pub rows_padded: usize,
+    pub splits: usize,
+    pub chunk: usize,
+}
+
+impl PagedMultirowPlan {
+    /// Floats required in the `partial` buffer (`0` when `splits == 1`).
+    pub const fn partial_floats(&self) -> usize {
+        if self.splits <= 1 {
+            0
+        } else {
+            self.kheads * self.splits * self.rows_padded * self.head_dim
+        }
+    }
+
+    /// Floats required in the `meta` buffer (`0` when `splits == 1`).
+    pub const fn meta_floats(&self) -> usize {
+        if self.splits <= 1 {
+            0
+        } else {
+            self.kheads * self.splits * self.rows_padded * 2
+        }
+    }
+}
+
+/// Whether `shape` satisfies the structural bounds for `attention_multirow_paged`.
+pub const fn supports_attention_multirow_paged(shape: AttentionShape) -> bool {
+    shape.tokens >= MULTIROW_MIN_Q_LEN
+        && shape.tokens <= MULTIROW_MAX_Q_LEN
+        && shape.head_dim >= 32
+        && shape.head_dim <= 256
+        && shape.head_dim.is_multiple_of(8)
+        && shape.kv_heads > 0
+        && shape.qheads > 0
+        && shape.qheads.is_multiple_of(shape.kv_heads)
+}
+
+/// Compute the launch geometry for paged multi-row attention.
+pub fn multirow_attn_plan(
+    shape: AttentionShape,
+    max_threads_per_tg: usize,
+) -> Result<PagedMultirowPlan, GpuError> {
+    if !supports_attention_multirow_paged(shape) {
+        return Err(GpuError::Encode(format!(
+            "unsupported multirow paged attention shape: tokens={} qheads={} kv_heads={} head_dim={}",
+            shape.tokens, shape.qheads, shape.kv_heads, shape.head_dim
+        )));
+    }
+    let gqa = shape.qheads / shape.kv_heads;
+    let q_len = shape.tokens;
+    let rows = gqa * q_len;
+    let ds = if shape.head_dim >= 256 { 2 } else { 1 };
+    let tiles = rows.div_ceil(8);
+    let max_sg = (max_threads_per_tg / SIMDGROUP_WIDTH).clamp(ds, MULTIROW_MAX_SG);
+    let max_per_tg = (max_sg / ds).max(1);
+    let row_groups = tiles.div_ceil(max_per_tg);
+    let per_tg = tiles.div_ceil(row_groups);
+    let nsg = per_tg * ds;
+    let rows_padded = row_groups * per_tg * 8;
+
+    let visible = shape.offset + q_len;
+    let target = if visible <= 4096 { 1024 } else { 512 };
+    let max_splits = 64usize;
+    let denom = (shape.kv_heads * row_groups).max(1);
+    let nb = (visible / 64).clamp(1, (target / denom).clamp(1, max_splits));
+    let chunk = visible.div_ceil(nb).div_ceil(16) * 16;
+    let splits = visible.div_ceil(chunk).max(1);
+
+    Ok(PagedMultirowPlan {
+        q_len,
+        qheads: shape.qheads,
+        kheads: shape.kv_heads,
+        head_dim: shape.head_dim,
+        gqa,
+        rows,
+        ds,
+        per_tg,
+        nsg,
+        row_groups,
+        rows_padded,
+        splits,
+        chunk,
+    })
+}
+
+/// Encode paged multi-row (`q_len = 2..=16`) MMA attention, including split-K
+/// combine when `splits > 1`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attention_multirow_paged(
+    encoder: &Encoder<'_>,
+    layout: KvPoolLayout,
+    attn_layer: usize,
+    shape: AttentionShape,
+    q: &Buffer,
+    pool: &Buffer,
+    page_table: &Buffer,
+    partial: &Buffer,
+    meta: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    let ds = if shape.head_dim >= 256 { 2 } else { 1 };
+    let kernel = layout.format.attention_multirow_kernel(ds);
+    let max_threads = encoder
+        .device()
+        .max_threads_per_threadgroup(kernel)
+        .unwrap_or(512);
+    let plan = multirow_attn_plan(shape, max_threads)?;
+    if plan.splits > 1
+        && (partial.len() < plan.partial_floats() * 4 || meta.len() < plan.meta_floats() * 4)
+    {
+        return Err(GpuError::Encode(format!(
+            "multirow paged attention scratch too small: need ({}, {}) bytes, got ({}, {})",
+            plan.partial_floats() * 4,
+            plan.meta_floats() * 4,
+            partial.len(),
+            meta.len(),
+        )));
+    }
+
+    let params = PagedMultirowAttnParams {
+        slot_bytes: layout.slot_bytes as u64,
+        k_offset: layout.k_offset(attn_layer),
+        k_scale_offset: layout.k_scale_offset(attn_layer),
+        v_offset: layout.v_offset(attn_layer),
+        v_scale_offset: layout.v_scale_offset(attn_layer),
+        page_size: layout.page_size as u32,
+        qheads_qlen: ((plan.qheads as u32) << 16) | (plan.q_len as u32),
+        kheads_headdim: ((plan.kheads as u32) << 16) | (plan.head_dim as u32),
+        offset: shape.offset as u32,
+        splits: plan.splits as u32,
+        chunk: plan.chunk as u32,
+        rg_rowspadded: ((plan.row_groups as u32) << 16) | (plan.rows_padded as u32),
+        ds_nsg: ((plan.ds as u32) << 16) | (plan.nsg as u32),
+        scale: shape.scale,
+        _pad: 0,
+    };
+
+    encoder.bind(0, q);
+    encoder.bind(1, pool);
+    encoder.bind(2, page_table);
+    encoder.bind(3, partial);
+    encoder.bind(4, meta);
+    encoder.bind(5, out);
+    encoder.set_bytes(6, params.as_bytes());
+    encoder.dispatch_threadgroups2d(
+        kernel,
+        plan.kheads * plan.row_groups,
+        plan.splits,
+        plan.nsg * SIMDGROUP_WIDTH,
+        1,
+    )?;
+
+    if plan.splits > 1 {
+        encoder.bind(0, partial);
+        encoder.bind(1, meta);
+        encoder.bind(2, out);
+        encoder.set_bytes(3, params.as_bytes());
+        encoder.dispatch_threadgroups2d(
+            PAGED_MULTIROW_COMBINE_KERNEL,
+            plan.rows,
+            plan.kheads,
+            plan.head_dim,
+            1,
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Per-lane descriptor uploaded once per batched speculative step (`40` `u32` words = `160` bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PagedBatchLaneDesc {
+    pub row_offset: u32,
+    pub rows: u32,
+    pub token_base: u32,
+    pub rotary_angle: u32,
+    pub splits: u32,
+    pub chunk: u32,
+    pub partial_offset: u32,
+    pub meta_offset: u32,
+    pub depths: [u32; MULTIROW_MAX_Q_LEN],
+    pub ancestor_masks: [u32; MULTIROW_MAX_Q_LEN],
+}
+
+impl PagedBatchLaneDesc {
+    /// Number of `u32` words in the serialized GPU layout.
+    pub const WORDS: usize = 8 + 2 * MULTIROW_MAX_Q_LEN;
+    /// Byte size of one serialized lane descriptor (`160` bytes).
+    pub const BYTES: usize = Self::WORDS * 4;
+
+    /// Append this descriptor's `u32` words in exact MSL struct order.
+    pub fn push_words(&self, dst: &mut Vec<u32>) {
+        dst.extend_from_slice(&[
+            self.row_offset,
+            self.rows,
+            self.token_base,
+            self.rotary_angle,
+            self.splits,
+            self.chunk,
+            self.partial_offset,
+            self.meta_offset,
+        ]);
+        dst.extend_from_slice(&self.depths);
+        dst.extend_from_slice(&self.ancestor_masks);
+    }
+}
+
+/// Launch parameters for [`encode_rope_qkv_paged_batch_tree`].
+#[derive(Debug, Clone, Copy)]
+pub struct PagedBatchQkvConfig {
+    pub page_table_stride: usize,
+    pub num_lanes: usize,
+    pub max_rows: usize,
+    pub num_q_heads: usize,
+    pub rotary_dim: usize,
+    pub theta_base: f32,
+}
+
+/// Encode fused Q RoPE + paged K RoPE/write + paged V write across all `num_lanes` in one launch.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_rope_qkv_paged_batch_tree(
+    encoder: &Encoder<'_>,
+    layout: KvPoolLayout,
+    attn_layer: usize,
+    cfg: PagedBatchQkvConfig,
+    q_in: &Buffer,
+    q_out: &Buffer,
+    k_in: &Buffer,
+    v_in: &Buffer,
+    pool: &Buffer,
+    page_tables: &Buffer,
+    lanes_buf: &Buffer,
+) -> Result<(), GpuError> {
+    if cfg.num_lanes == 0 || cfg.max_rows == 0 {
+        return Ok(());
+    }
+    let mut bytes = [0u8; 64];
+    bytes[0..8].copy_from_slice(&(layout.slot_bytes as u64).to_le_bytes());
+    bytes[8..12].copy_from_slice(&layout.k_offset(attn_layer).to_le_bytes());
+    bytes[12..16].copy_from_slice(&layout.k_scale_offset(attn_layer).to_le_bytes());
+    bytes[16..20].copy_from_slice(&layout.v_offset(attn_layer).to_le_bytes());
+    bytes[20..24].copy_from_slice(&layout.v_scale_offset(attn_layer).to_le_bytes());
+    bytes[24..28].copy_from_slice(&(layout.page_size as u32).to_le_bytes());
+    bytes[28..32].copy_from_slice(&(cfg.page_table_stride as u32).to_le_bytes());
+    bytes[32..36].copy_from_slice(&(cfg.num_lanes as u32).to_le_bytes());
+    bytes[36..40].copy_from_slice(&(cfg.max_rows as u32).to_le_bytes());
+    bytes[40..44].copy_from_slice(&(cfg.num_q_heads as u32).to_le_bytes());
+    bytes[44..48].copy_from_slice(&(layout.kv_heads as u32).to_le_bytes());
+    bytes[48..52].copy_from_slice(&(layout.head_dim as u32).to_le_bytes());
+    bytes[52..56].copy_from_slice(&(cfg.rotary_dim as u32).to_le_bytes());
+    bytes[56..60].copy_from_slice(&cfg.theta_base.to_le_bytes());
+    bytes[60..64].copy_from_slice(&0u32.to_le_bytes());
+
+    encoder.bind(0, q_in);
+    encoder.bind(1, q_out);
+    encoder.bind(2, k_in);
+    encoder.bind(3, v_in);
+    encoder.bind(4, pool);
+    encoder.bind(5, page_tables);
+    encoder.bind(6, lanes_buf);
+    encoder.set_bytes(7, &bytes);
+    encoder.dispatch_threadgroups2d(
+        layout.format.rope_qkv_batch_tree_kernel(),
+        cfg.num_lanes * cfg.max_rows,
+        cfg.num_q_heads + 2 * layout.kv_heads,
+        SIMDGROUP_WIDTH,
+        1,
+    )
+}
+
+/// Launch parameters for [`encode_attention_multirow_paged_batch_tree`].
+#[derive(Debug, Clone, Copy)]
+pub struct PagedBatchMultirowConfig {
+    pub page_table_stride: usize,
+    pub num_lanes: usize,
+    pub max_splits: usize,
+    pub any_multi_split: bool,
+    pub plan: PagedMultirowPlan,
+    pub scale: f32,
+}
+
+/// Encode batched paged multi-row tree/chain attention across all `num_lanes` in 1–2 launches.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attention_multirow_paged_batch_tree(
+    encoder: &Encoder<'_>,
+    layout: KvPoolLayout,
+    attn_layer: usize,
+    cfg: PagedBatchMultirowConfig,
+    q: &Buffer,
+    pool: &Buffer,
+    page_tables: &Buffer,
+    partial: &Buffer,
+    meta: &Buffer,
+    out: &Buffer,
+    lanes_buf: &Buffer,
+) -> Result<(), GpuError> {
+    if cfg.num_lanes == 0 || cfg.max_splits == 0 {
+        return Ok(());
+    }
+    let plan = cfg.plan;
+    let ds_nsg = ((plan.ds as u32) << 16) | (plan.nsg as u32);
+    let mut bytes = [0u8; 72];
+    bytes[0..8].copy_from_slice(&(layout.slot_bytes as u64).to_le_bytes());
+    bytes[8..12].copy_from_slice(&layout.k_offset(attn_layer).to_le_bytes());
+    bytes[12..16].copy_from_slice(&layout.k_scale_offset(attn_layer).to_le_bytes());
+    bytes[16..20].copy_from_slice(&layout.v_offset(attn_layer).to_le_bytes());
+    bytes[20..24].copy_from_slice(&layout.v_scale_offset(attn_layer).to_le_bytes());
+    bytes[24..28].copy_from_slice(&(layout.page_size as u32).to_le_bytes());
+    bytes[28..32].copy_from_slice(&(cfg.page_table_stride as u32).to_le_bytes());
+    bytes[32..36].copy_from_slice(&(cfg.num_lanes as u32).to_le_bytes());
+    bytes[36..40].copy_from_slice(&(cfg.max_splits as u32).to_le_bytes());
+    bytes[40..44].copy_from_slice(&(plan.qheads as u32).to_le_bytes());
+    bytes[44..48].copy_from_slice(&(plan.kheads as u32).to_le_bytes());
+    bytes[48..52].copy_from_slice(&(plan.head_dim as u32).to_le_bytes());
+    bytes[52..56].copy_from_slice(&(plan.row_groups as u32).to_le_bytes());
+    bytes[56..60].copy_from_slice(&(plan.rows_padded as u32).to_le_bytes());
+    bytes[60..64].copy_from_slice(&ds_nsg.to_le_bytes());
+    bytes[64..68].copy_from_slice(&cfg.scale.to_le_bytes());
+    bytes[68..72].copy_from_slice(&0u32.to_le_bytes());
+
+    let kernel = layout.format.attention_multirow_batch_tree_kernel(plan.ds);
+    encoder.bind(0, q);
+    encoder.bind(1, pool);
+    encoder.bind(2, page_tables);
+    encoder.bind(3, partial);
+    encoder.bind(4, meta);
+    encoder.bind(5, out);
+    encoder.bind(6, lanes_buf);
+    encoder.set_bytes(7, &bytes);
+    encoder.dispatch_threadgroups2d(
+        kernel,
+        plan.kheads * plan.row_groups,
+        cfg.num_lanes * cfg.max_splits,
+        plan.nsg * SIMDGROUP_WIDTH,
+        1,
+    )?;
+
+    if cfg.any_multi_split {
+        encoder.bind(0, partial);
+        encoder.bind(1, meta);
+        encoder.bind(2, out);
+        encoder.bind(3, lanes_buf);
+        encoder.set_bytes(4, &bytes);
+        encoder.dispatch_threadgroups2d(
+            PAGED_MULTIROW_COMBINE_BATCH_KERNEL,
+            plan.rows,
+            cfg.num_lanes * plan.kheads,
+            plan.head_dim,
+            1,
+        )?;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kv_format_round_trips_strings_and_defaults_to_bf16() {
+        assert_eq!(KvFormat::default(), KvFormat::Bf16);
+        for fmt in [KvFormat::Fp32, KvFormat::Bf16, KvFormat::Int8] {
+            assert_eq!(KvFormat::from_str(fmt.as_str()).unwrap(), fmt);
+        }
+        assert!(KvFormat::from_str("fp8").is_err());
+    }
+
+    #[test]
+    fn slot_bytes_match_27b_geometry_for_all_formats() {
+        // 27B: 16 attention layers, page_size=32, 4 kv_heads, head_dim=256
+        let fp32 = KvPoolLayout::new(KvFormat::Fp32, 16, 32, 4, 256).unwrap();
+        let bf16 = KvPoolLayout::new(KvFormat::Bf16, 16, 32, 4, 256).unwrap();
+        let int8 = KvPoolLayout::new(KvFormat::Int8, 16, 32, 4, 256).unwrap();
+
+        assert_eq!(fp32.slot_bytes(), 4 * 1024 * 1024); // 4 MiB / 32 tok = 128 KiB/tok
+        assert_eq!(bf16.slot_bytes(), 2 * 1024 * 1024); // 2 MiB / 32 tok = 64 KiB/tok
+        assert_eq!(int8.slot_bytes(), 16 * 2 * (32 * 4 * 256 + 32 * 4 * 4)); // ~1.016 MiB
+        assert_eq!(fp32.slot_bytes() % 64, 0);
+        assert_eq!(bf16.slot_bytes() % 64, 0);
+        assert_eq!(int8.slot_bytes() % 64, 0);
+        assert_eq!(int8.k_scale_offset(0), 32 * 4 * 256);
+        assert_eq!(int8.v_offset(0), 32 * 4 * 256 + 32 * 4 * 4);
+    }
+}

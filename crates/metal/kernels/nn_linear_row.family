@@ -1,0 +1,20 @@
+# Supported GPU families for kernel nn_linear_row.
+#
+# This is a declaration committed with the kernel, not a reading of the build
+# machine's device. `hack/build-metallib.sh` generates the selection table from
+# these sidecars so two machines produce the same table from the same tree.
+#
+# Names are Metal GPU family names without the `MTLGPUFamily` prefix, as
+# declared in `MTLDevice.h`. The kernel uses only baseline compute features,
+# so it needs no special family; the declaration is the round's routing
+# policy, not a capability the kernel has to check for.
+#
+# The two families are the Metal versions the runtime's identity resolves to on
+# the machines this round measures on. The identity takes the highest family
+# the device reports, and every Metal 3 and Metal 4 device reports Metal 3 or
+# Metal 4. The M5 Max and the M2 Ultra both resolve to `metal4`, and `metal3`
+# covers a device on the older Metal stack.
+#
+# A device whose family is not named here keeps the shipped one-row kernel.
+metal3
+metal4

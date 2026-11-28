@@ -1,0 +1,22 @@
+# Supported GPU families for kernel nn_linear_half.
+#
+# This is a declaration committed with the kernel, not a reading of the build
+# machine's device. `hack/build-metallib.sh` generates the selection table from
+# these sidecars so two machines produce the same table from the same tree.
+#
+# Names are Metal GPU family names without the `MTLGPUFamily` prefix, as
+# declared in `MTLDevice.h`. The kernel uses only baseline compute features,
+# so it needs no special family; the declaration is the round's routing
+# policy, not a capability the kernel has to check for.
+#
+# The one family is the Metal version the M2 Ultra resolves to, and it is the
+# only version the per-machine selection table names this kernel on. The
+# kernel's schedule is measured on that machine and nowhere else, so the
+# declaration stays as narrow as the table: the routing's fallback hands a
+# candidate the fallback can admit to every chip no section names, and a
+# `metal3` line here would put the unmeasured schedule on the older stack's
+# machines. A machine the table does not name keeps the kernels its Metal
+# version already resolves to.
+#
+# A device whose family is not named here keeps the shipped float32 kernel.
+metal4

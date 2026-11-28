@@ -1,0 +1,4 @@
+# The two-dispatch text MLP is qualified for these architectures and Metal version.
+apple8
+apple10
+metal4

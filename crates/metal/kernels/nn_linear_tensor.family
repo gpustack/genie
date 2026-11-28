@@ -1,0 +1,18 @@
+# Supported GPU families for kernel nn_linear_tensor.
+#
+# This is a declaration committed with the kernel, not a reading of the build
+# machine's device. `hack/build-metallib.sh` generates the selection table from
+# these sidecars so two machines produce the same table from the same tree.
+#
+# Names are Metal GPU family names without the `MTLGPUFamily` prefix, as
+# declared in `MTLDevice.h`.
+#
+# The family set is narrower than every other sidecar's, and deliberately so.
+# The kernel runs on the Metal 4 tensor operations, which need the Apple10+
+# matrix units. Restricting both the architecture (`apple10`, `apple11`) and
+# Metal version (`metal4`) guarantees that Apple7/Apple8/Apple9 devices on
+# macOS 26 (Metal 4) can never accidentally route to `nn_linear_tensor` via
+# fallback.
+apple10
+apple11
+metal4

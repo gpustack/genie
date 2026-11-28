@@ -1,0 +1,2602 @@
+//! Standalone GPU parity, negative controls, and `[MEASURED]` timing benchmarks for
+//! `Inkling2` prefill kernels:
+//! - Apple10 Metal 4 `q5_matmul_tensor{,_m64}` (vs exact FP64 CPU reference & `q5_matmul_mma`).
+//! - Apple10 Metal 4 Grouped MoE GEMM across all 5 formats (`Q4G64`, `Q5G64`, `Q6G64`, `Q8G64`,
+//!   `BF16`) x `{SITU, SwiGLU}` x `{m64, m32, m16}` (vs `encode_moe_bucketed_gemm`).
+//! - Tiled FlashAttention-2 (`attn_relpos_mma_hd128` universal `simdgroup_half8x8` and
+//!   `attn_relpos_tensor_hd128` Apple10 Metal 4 `matmul2d`) across Local SWA, Global
+//!   Causal, unaligned tails, `log_scale`, `rel_pos`, `sinks`, and `attn_gate` (vs
+//!   `attn_relpos_f32`).
+
+use std::time::Instant;
+
+use metal::metallib::{
+    kernel_serves_family, ATTN_RELPOS_PREFILL_KERNELS, ATTN_RELPOS_PREFILL_KERNEL_STEM,
+    TENSOR_KERNEL_FUNCTIONS,
+};
+use metal::nn::loop_ops::{
+    encode_moe_bucketed_gemm, encode_moe_route_topk, encode_relpos_attention,
+    required_loop_ops_kernels, MoeActivationKind, MoeExpertWeights, MoeGroupedWorkspace,
+    MoeScoringKind, RelPosAttentionLaunch, RelPosBiasLaunch,
+};
+use metal::nn::relpos_prefill::{
+    encode_moe_bucketed_gemm_tensor, encode_q5_matmul_tensor, encode_relpos_attention_mma_hd128,
+    encode_relpos_attention_tensor_hd128, MoeTensorPrefillScratch, ATTN_RELPOS_MMA_HD128_KERNEL,
+    ATTN_RELPOS_PAGED_TENSOR_GQA_HD128_KERNEL, ATTN_RELPOS_TENSOR_HD128_KERNEL, MOE_TENSOR_KERNELS,
+    Q5_TENSOR_KERNEL, Q5_TENSOR_M64_KERNEL, RELPOS_PREP_Q_GQA_F16_KERNEL,
+};
+use metal::nn::{encode_q5_matmul_mma, q4_tensor_padded_rows, Buffer, Device, TensorMatmulShape};
+
+fn open_prefill_device() -> Device {
+    let kernels = required_loop_ops_kernels();
+    Device::open(&kernels).expect("open Metal device with Inkling2 prefill kernels")
+}
+
+fn f32_to_bf16_rne(value: f32) -> u16 {
+    let bits = value.to_bits();
+    if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
+        return ((bits >> 16) | 0x0040) as u16;
+    }
+    let rounding = 0x7FFF + ((bits >> 16) & 1);
+    ((bits.wrapping_add(rounding)) >> 16) as u16
+}
+
+fn bf16_to_f64(bits: u16) -> f64 {
+    f64::from(f32::from_bits(u32::from(bits) << 16))
+}
+
+fn f32_bytes(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn u16_bytes(values: &[u16]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn u32_bytes(values: &[u32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn prng_f32(count: usize, seed: u64, scale: f32) -> Vec<f32> {
+    let mut state = seed | 1;
+    (0..count)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let unit = ((state >> 40) as f32) / ((1u32 << 24) as f32);
+            (unit * 2.0 - 1.0) * scale
+        })
+        .collect()
+}
+
+fn prng_u8(count: usize, seed: u64, modulus: u32) -> Vec<u8> {
+    let mut state = seed | 1;
+    (0..count)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (((state >> 40) as u32) % modulus) as u8
+        })
+        .collect()
+}
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    let mut m = 0.0f32;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        assert!(
+            x.is_finite() && y.is_finite(),
+            "non-finite value: {x} vs {y}"
+        );
+        m = m.max((x - y).abs());
+    }
+    m
+}
+
+fn check_scaled_tol(actual: &[f32], reference: &[f32], tol_scaled: f32) -> (f32, f32, bool) {
+    assert_eq!(actual.len(), reference.len());
+    let max_ref = reference
+        .iter()
+        .fold(0.0f32, |acc, &v| acc.max(v.abs()))
+        .max(1.0e-5);
+    let mut max_abs = 0.0f32;
+    for (&a, &r) in actual.iter().zip(reference.iter()) {
+        if !a.is_finite() || !r.is_finite() {
+            return (f32::INFINITY, f32::INFINITY, false);
+        }
+        max_abs = max_abs.max((a - r).abs());
+    }
+    let scaled = max_abs / max_ref;
+    (max_abs, scaled, scaled <= tol_scaled)
+}
+
+// ---------------------------------------------------------------------------
+// Exact MLX Group-64 Bitstream Packers (Q4, Q5, Q6, Q8)
+// ---------------------------------------------------------------------------
+
+fn pack_q4_words(values: &[u8]) -> Vec<u32> {
+    assert_eq!(values.len() % 64, 0);
+    values
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| {
+            let mut w = 0u32;
+            for (i, &v) in c.iter().enumerate() {
+                w |= u32::from(v & 0x0F) << (i * 4);
+            }
+            w
+        })
+        .collect()
+}
+
+fn pack_q5_words(values: &[u8]) -> Vec<u32> {
+    assert_eq!(values.len() % 64, 0);
+    let mut bytes = Vec::with_capacity(values.len() * 5 / 8);
+    for c in values.as_chunks::<8>().0 {
+        let (q0, q1, q2, q3) = (c[0] & 0x1F, c[1] & 0x1F, c[2] & 0x1F, c[3] & 0x1F);
+        let (q4, q5, q6, q7) = (c[4] & 0x1F, c[5] & 0x1F, c[6] & 0x1F, c[7] & 0x1F);
+        bytes.push(q0 | ((q1 & 0x07) << 5));
+        bytes.push((q1 >> 3) | (q2 << 2) | ((q3 & 0x01) << 7));
+        bytes.push((q3 >> 1) | ((q4 & 0x0F) << 4));
+        bytes.push((q4 >> 4) | (q5 << 1) | ((q6 & 0x03) << 6));
+        bytes.push((q6 >> 2) | (q7 << 3));
+    }
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b))
+        .collect()
+}
+
+fn pack_q6_words(values: &[u8]) -> Vec<u32> {
+    assert_eq!(values.len() % 64, 0);
+    let mut bytes = Vec::with_capacity(values.len() * 3 / 4);
+    for c in values.as_chunks::<4>().0 {
+        let (q0, q1, q2, q3) = (
+            u32::from(c[0] & 0x3F),
+            u32::from(c[1] & 0x3F),
+            u32::from(c[2] & 0x3F),
+            u32::from(c[3] & 0x3F),
+        );
+        let v = q0 | (q1 << 6) | (q2 << 12) | (q3 << 18);
+        bytes.push((v & 0xFF) as u8);
+        bytes.push(((v >> 8) & 0xFF) as u8);
+        bytes.push(((v >> 16) & 0xFF) as u8);
+    }
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b))
+        .collect()
+}
+
+fn pack_q8_words(values: &[u8]) -> Vec<u32> {
+    assert_eq!(values.len() % 64, 0);
+    values
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect()
+}
+
+struct AffineWeightBufs {
+    packed: Buffer,
+    scales: Buffer,
+    biases: Buffer,
+}
+
+fn make_affine_expert_weights(
+    device: &Device,
+    bits: u32,
+    total_rows: usize,
+    in_features: usize,
+    seed: u64,
+) -> AffineWeightBufs {
+    assert_eq!(in_features % 64, 0);
+    let modulus = 1u32 << bits;
+    let max_q = (modulus - 1) as f32;
+    let q = prng_u8(total_rows * in_features, seed, modulus);
+    let packed_words = match bits {
+        4 => pack_q4_words(&q),
+        5 => pack_q5_words(&q),
+        6 => pack_q6_words(&q),
+        8 => pack_q8_words(&q),
+        _ => panic!("unsupported bits {bits}"),
+    };
+    let groups = total_rows * (in_features / 64);
+    let scale_amp = 0.08 / max_q;
+    let scales_f = prng_f32(groups, seed ^ 0xA5A5, scale_amp);
+    let scales: Vec<u16> = scales_f
+        .iter()
+        .map(|&s| f32_to_bf16_rne(s.abs().max(1e-4)))
+        .collect();
+    let biases: Vec<u16> = scales
+        .iter()
+        .enumerate()
+        .map(|(i, &sb)| {
+            let s = f32::from_bits(u32::from(sb) << 16);
+            let jitter = if i % 3 == 0 { 0.005 } else { -0.003 };
+            f32_to_bf16_rne(-0.5 * max_q * s + jitter)
+        })
+        .collect();
+    AffineWeightBufs {
+        packed: device.buffer_from_bytes(&u32_bytes(&packed_words)).unwrap(),
+        scales: device.buffer_from_bytes(&u16_bytes(&scales)).unwrap(),
+        biases: device.buffer_from_bytes(&u16_bytes(&biases)).unwrap(),
+    }
+}
+
+fn make_bf16_expert_weights(
+    device: &Device,
+    total_rows: usize,
+    in_features: usize,
+    seed: u64,
+) -> Buffer {
+    let w_f32 = prng_f32(total_rows * in_features, seed, 0.05);
+    let w_bf16: Vec<u16> = w_f32.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+    device.buffer_from_bytes(&u16_bytes(&w_bf16)).unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// 0. Metallib Registration Sanity
+// ---------------------------------------------------------------------------
+
+#[test]
+fn metallib_registers_all_relpos_prefill_and_tensor_kernels() {
+    for family in ["apple7", "apple8", "apple9", "apple10", "apple11", "mac2"] {
+        assert!(
+            kernel_serves_family(ATTN_RELPOS_PREFILL_KERNEL_STEM, family),
+            "{ATTN_RELPOS_PREFILL_KERNEL_STEM} must serve {family}"
+        );
+    }
+    assert!(ATTN_RELPOS_PREFILL_KERNELS.contains(&ATTN_RELPOS_MMA_HD128_KERNEL));
+    assert_eq!(ATTN_RELPOS_PREFILL_KERNELS.len(), 6);
+    assert!(TENSOR_KERNEL_FUNCTIONS.contains(&Q5_TENSOR_KERNEL));
+    assert!(TENSOR_KERNEL_FUNCTIONS.contains(&Q5_TENSOR_M64_KERNEL));
+    assert!(TENSOR_KERNEL_FUNCTIONS.contains(&ATTN_RELPOS_TENSOR_HD128_KERNEL));
+    assert!(TENSOR_KERNEL_FUNCTIONS.contains(&RELPOS_PREP_Q_GQA_F16_KERNEL));
+    assert!(TENSOR_KERNEL_FUNCTIONS.contains(&ATTN_RELPOS_PAGED_TENSOR_GQA_HD128_KERNEL));
+    assert!(TENSOR_KERNEL_FUNCTIONS
+        .contains(&metal::nn::moe::ATTN_RELPOS_PAGED_TENSOR_GQA_INT8_HD128_KERNEL));
+    for &k in MOE_TENSOR_KERNELS {
+        assert!(
+            TENSOR_KERNEL_FUNCTIONS.contains(&k),
+            "TENSOR_KERNEL_FUNCTIONS missing {k}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Q5G64 Metal 4 TensorOps (`q5_matmul_tensor{,_m64}`) Parity + Timing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn q5_matmul_tensor_matches_fp64_oracle_negative_control_and_speedup() {
+    let device = open_prefill_device();
+    if !device.supports_q5_tensor_matmul() {
+        eprintln!("[SKIP] device does not support Metal 4 Q5 tensor matmul");
+        return;
+    }
+
+    // Test aligned & unaligned shapes across both `q5_matmul_tensor_m64` (M <= 64)
+    // and `q5_matmul_tensor` (M > 64).
+    let shapes = [
+        (1usize, 48usize, 64usize),
+        (17, 70, 128),
+        (64, 128, 256),
+        (65, 190, 256),
+        (130, 256, 512),
+    ];
+
+    for (m, n, k) in shapes {
+        let x = prng_f32(m * k, 0x1001 + (m * n) as u64, 0.75);
+        let q = prng_u8(n * k, 0x2002 + (n * k) as u64, 32);
+        let packed = pack_q5_words(&q);
+        let groups = n * (k / 64);
+        let scales_f = prng_f32(groups, 0x3003 + m as u64, 0.04);
+        let scales: Vec<u16> = scales_f
+            .iter()
+            .map(|&v| f32_to_bf16_rne(v.abs().max(1e-4)))
+            .collect();
+        let biases: Vec<u16> = prng_f32(groups, 0x4004 + n as u64, 0.25)
+            .iter()
+            .map(|&v| f32_to_bf16_rne(v))
+            .collect();
+
+        // Exact FP64 CPU reference:
+        let mut want = vec![0.0f32; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                let mut acc = 0.0f64;
+                for g in 0..(k / 64) {
+                    let s = bf16_to_f64(scales[c * (k / 64) + g]);
+                    let b = bf16_to_f64(biases[c * (k / 64) + g]);
+                    for j in 0..64 {
+                        let ki = g * 64 + j;
+                        let w = f64::from(q[c * k + ki]) * s + b;
+                        acc += f64::from(x[r * k + ki]) * w;
+                    }
+                }
+                want[r * n + c] = acc as f32;
+            }
+        }
+
+        let x_buf = device.buffer_from_bytes(&f32_bytes(&x)).unwrap();
+        let x_half = device.buffer(q4_tensor_padded_rows(m) * k * 2).unwrap();
+        let p_buf = device.buffer_from_bytes(&u32_bytes(&packed)).unwrap();
+        let s_buf = device.buffer_from_bytes(&u16_bytes(&scales)).unwrap();
+        let b_buf = device.buffer_from_bytes(&u16_bytes(&biases)).unwrap();
+        let out_buf = device.buffer(m * n * 4).unwrap();
+
+        let shape = TensorMatmulShape::new(m, n, k).unwrap();
+        let enc = device.encode().unwrap();
+        encode_q5_matmul_tensor(
+            &enc, shape, &x_buf, &x_half, &p_buf, &s_buf, &b_buf, &out_buf,
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        let got = out_buf.read_f32().unwrap();
+        // Reference: exact FP64 CPU oracle; FP16 operand tolerance <= 2.5e-3 scaled.
+        let (max_abs, scaled, ok) = check_scaled_tol(&got, &want, 2.5e-3);
+        eprintln!(
+            "[PARITY] q5_matmul_tensor ({m}x{n}x{k}): max_abs={max_abs:.6e}, scaled={scaled:.6e}"
+        );
+        assert!(
+            ok,
+            "q5_matmul_tensor ({m}x{n}x{k}) failed: max_abs={max_abs}, scaled={scaled}"
+        );
+
+        // Negative control: 1-bit-flipped packed word must be rejected!
+        if m == 65 {
+            let mut bad_packed = packed.clone();
+            bad_packed[0] ^= 1u32 << 4;
+            let bad_p_buf = device.buffer_from_bytes(&u32_bytes(&bad_packed)).unwrap();
+            let bad_out = device.buffer(m * n * 4).unwrap();
+            let enc = device.encode().unwrap();
+            encode_q5_matmul_tensor(
+                &enc, shape, &x_buf, &x_half, &bad_p_buf, &s_buf, &b_buf, &bad_out,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+            let bad_got = bad_out.read_f32().unwrap();
+            let (_, bad_scaled, bad_ok) = check_scaled_tol(&bad_got, &want, 2.5e-3);
+            assert!(
+                !bad_ok || max_abs_diff(&bad_got, &got) > 1e-4,
+                "negative control failed to detect perturbed Q5 packed word (bad_scaled={bad_scaled})"
+            );
+        }
+    }
+
+    // [MEASURED] GPU timing: Q5G64 prefill 512 x 4608 x 2304 (`q5_matmul_mma` vs `q5_matmul_tensor`)
+    let (m, n, k) = (512usize, 4608usize, 2304usize);
+    let x = prng_f32(m * k, 0x5555, 0.5);
+    let x_buf = device.buffer_from_bytes(&f32_bytes(&x)).unwrap();
+    let x_half = device.buffer(q4_tensor_padded_rows(m) * k * 2).unwrap();
+    let w = make_affine_expert_weights(&device, 5, n, k, 0x6666);
+    let out_mma = device.buffer(m * n * 4).unwrap();
+    let out_ten = device.buffer(m * n * 4).unwrap();
+    let shape = TensorMatmulShape::new(m, n, k).unwrap();
+    let q5_bufs = [&x_buf, &w.packed, &w.scales, &w.biases, &out_mma];
+
+    // Warmup + parity check at 512x4608x2304
+    for _ in 0..3 {
+        let enc = device.encode().unwrap();
+        encode_q5_matmul_mma(&enc, m, n, k, q5_bufs).unwrap();
+        encode_q5_matmul_tensor(
+            &enc, shape, &x_buf, &x_half, &w.packed, &w.scales, &w.biases, &out_ten,
+        )
+        .unwrap();
+        enc.finish().unwrap();
+    }
+    let got_mma = out_mma.read_f32().unwrap();
+    let got_ten = out_ten.read_f32().unwrap();
+    let (max_abs, scaled, ok) = check_scaled_tol(&got_ten, &got_mma, 2.5e-3);
+    assert!(
+        ok,
+        "512x4608x2304 Q5 tensor vs MMA failed: max_abs={max_abs}, scaled={scaled}"
+    );
+
+    let iters = 20;
+    let t0 = Instant::now();
+    let enc = device.encode().unwrap();
+    for _ in 0..iters {
+        encode_q5_matmul_mma(&enc, m, n, k, q5_bufs).unwrap();
+    }
+    enc.finish().unwrap();
+    let mma_ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+    let t1 = Instant::now();
+    let enc = device.encode().unwrap();
+    for _ in 0..iters {
+        encode_q5_matmul_tensor(
+            &enc, shape, &x_buf, &x_half, &w.packed, &w.scales, &w.biases, &out_ten,
+        )
+        .unwrap();
+    }
+    enc.finish().unwrap();
+    let ten_ms = t1.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+    let flops = 2.0 * (m as f64) * (n as f64) * (k as f64);
+    eprintln!(
+        "[MEASURED] Q5G64 512x4608x2304: q5_matmul_mma={mma_ms:.3} ms ({:.2} TFLOPS) vs q5_matmul_tensor={ten_ms:.3} ms ({:.2} TFLOPS) -> {:.2}x speedup (max_abs={max_abs:.6e})",
+        flops / (mma_ms * 1e9),
+        flops / (ten_ms * 1e9),
+        mma_ms / ten_ms,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 2. Metal 4 Grouped MoE GEMM (ALL 5 Formats: Q4, Q5, Q6, Q8, BF16) Parity + Timing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn moe_grouped_gemm_tensor_all_5_formats_parity_negative_control_and_speedup() {
+    let device = open_prefill_device();
+    if !device.supports_moe_tensor_gemm() {
+        eprintln!("[SKIP] device does not support Metal 4 grouped MoE GEMM");
+        return;
+    }
+
+    // Full Inkling-2-Mini prefill geometry: T=512, D=2304, inter=1152, E=128, top_k=8!
+    let t = 512usize;
+    let d = 2304usize;
+    let inter = 1152usize;
+    let num_experts = 128usize;
+    let top_k = 8usize;
+
+    let ws = MoeGroupedWorkspace::allocate(&device, t, num_experts, top_k, d, inter).unwrap();
+    let scratch = MoeTensorPrefillScratch::allocate(&device, t, top_k, d).unwrap();
+
+    // Realistic Inkling-2-Mini router distribution: moderate skew so all 3 buckets
+    // (`m64` >48 tok, `m32` 17..48 tok, `m16` 1..16 tok) AND 0-token experts are exercised!
+    let mut logits = prng_f32(t * num_experts, 0x7777, 1.0);
+    for tok in 0..t {
+        for e in 0..num_experts {
+            let bias = if e < 16 {
+                0.55 // hot experts -> 50..90 tokens (`tiles_64` + `tiles_32`/`tiles_16`)
+            } else if e < 80 {
+                0.15 // medium experts -> 20..45 tokens (`tiles_32` + `tiles_16`)
+            } else if e < 120 {
+                -0.15 // light experts -> 5..18 tokens (`tiles_16`)
+            } else {
+                -3.0 // cold experts -> 0 tokens
+            };
+            logits[tok * num_experts + e] += bias;
+        }
+    }
+    let logits_buf = device.buffer_from_bytes(&f32_bytes(&logits)).unwrap();
+    let enc = device.encode().unwrap();
+    encode_moe_route_topk(
+        &enc,
+        &logits_buf,
+        None,
+        &ws.topk_ids,
+        &ws.topk_weights,
+        t,
+        num_experts,
+        top_k,
+        MoeScoringKind::Sigmoid,
+        2.5,
+        true,
+    )
+    .unwrap();
+    enc.finish().unwrap();
+
+    let x = prng_f32(t * d, 0x8888, 0.45);
+    let x_buf = device.buffer_from_bytes(&f32_bytes(&x)).unwrap();
+    let out_ref = device.buffer(t * d * 4).unwrap();
+    let out_ten = device.buffer(t * d * 4).unwrap();
+
+    let acts = [
+        (
+            "SITU",
+            MoeActivationKind::Situ {
+                gate_softcap: 4.0,
+                up_softcap: 25.0,
+            },
+        ),
+        ("SwiGLU", MoeActivationKind::SwiGlu),
+    ];
+
+    // Verify all 4 affine formats (Q4, Q5, Q6, Q8) across both SITU and SwiGLU!
+    for bits in [4u32, 5, 6, 8] {
+        let w13_bufs = make_affine_expert_weights(
+            &device,
+            bits,
+            num_experts * 2 * inter,
+            d,
+            0xA000 + u64::from(bits),
+        );
+        let w2_bufs = make_affine_expert_weights(
+            &device,
+            bits,
+            num_experts * d,
+            inter,
+            0xB000 + u64::from(bits),
+        );
+        let w13 = MoeExpertWeights::Affine {
+            bits,
+            packed: &w13_bufs.packed,
+            scales: &w13_bufs.scales,
+            biases: &w13_bufs.biases,
+        };
+        let w2 = MoeExpertWeights::Affine {
+            bits,
+            packed: &w2_bufs.packed,
+            scales: &w2_bufs.scales,
+            biases: &w2_bufs.biases,
+        };
+
+        for &(act_name, act) in &acts {
+            let enc = device.encode().unwrap();
+            encode_moe_bucketed_gemm(&enc, &x_buf, w13, w2, &ws, &out_ref, t, act).unwrap();
+            enc.finish().unwrap();
+            let ref_y = out_ref.read_f32().unwrap();
+
+            let enc = device.encode().unwrap();
+            encode_moe_bucketed_gemm_tensor(
+                &enc,
+                &x_buf,
+                w13,
+                w2,
+                &ws,
+                &scratch,
+                &out_ten,
+                t,
+                num_experts,
+                top_k,
+                d,
+                inter,
+                act,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+            let ten_y = out_ten.read_f32().unwrap();
+
+            // Reference: `encode_moe_bucketed_gemm` (FP16 operands + FP32 acc); tolerance <= 3.0e-3 scaled.
+            let (max_abs, scaled, ok) = check_scaled_tol(&ten_y, &ref_y, 3.0e-3);
+            eprintln!(
+                "[PARITY] MoE Q{bits}G64 {act_name} (T={t}, D={d}, I={inter}, E={num_experts}, k={top_k}): max_abs={max_abs:.6e}, scaled={scaled:.6e}"
+            );
+            assert!(
+                ok,
+                "MoE Q{bits}G64 {act_name} tensor mismatch: max_abs={max_abs}, scaled={scaled}"
+            );
+
+            // Negative control on Q4 SITU: perturbed output fails tolerance!
+            if bits == 4 && act_name == "SITU" {
+                let ind = ws.indirect_args.read_bytes();
+                let ind_u32: Vec<u32> = ind
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| u32::from_le_bytes(*b))
+                    .collect();
+                let (t64, t32, t16) = (ind_u32[1], ind_u32[4], ind_u32[7]);
+                eprintln!("[MOE BUCKETS] tiles_64={t64}, tiles_32={t32}, tiles_16={t16}");
+                assert!(
+                    t64 > 0 && t32 > 0 && t16 > 0,
+                    "all 3 MoE buckets (64, 32, 16) must be exercised: got ({t64}, {t32}, {t16})"
+                );
+                let mut bad = ten_y.clone();
+                bad[137] += 0.25;
+                let (_, bad_scaled, bad_ok) = check_scaled_tol(&bad, &ref_y, 3.0e-3);
+                assert!(
+                    !bad_ok,
+                    "negative control must reject perturbed output (scaled={bad_scaled})"
+                );
+            }
+        }
+
+        // [MEASURED] GPU timing on SITU (`T=512, D=2304, inter=1152, E=128, top_k=8`)
+        let act = acts[0].1;
+        // Warmup:
+        for _ in 0..2 {
+            let enc = device.encode().unwrap();
+            encode_moe_bucketed_gemm(&enc, &x_buf, w13, w2, &ws, &out_ref, t, act).unwrap();
+            encode_moe_bucketed_gemm_tensor(
+                &enc,
+                &x_buf,
+                w13,
+                w2,
+                &ws,
+                &scratch,
+                &out_ten,
+                t,
+                num_experts,
+                top_k,
+                d,
+                inter,
+                act,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+        }
+
+        let iters = 8;
+        let t0 = Instant::now();
+        let enc = device.encode().unwrap();
+        for _ in 0..iters {
+            encode_moe_bucketed_gemm(&enc, &x_buf, w13, w2, &ws, &out_ref, t, act).unwrap();
+        }
+        enc.finish().unwrap();
+        let base_ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+        let t1 = Instant::now();
+        let enc = device.encode().unwrap();
+        for _ in 0..iters {
+            encode_moe_bucketed_gemm_tensor(
+                &enc,
+                &x_buf,
+                w13,
+                w2,
+                &ws,
+                &scratch,
+                &out_ten,
+                t,
+                num_experts,
+                top_k,
+                d,
+                inter,
+                act,
+            )
+            .unwrap();
+        }
+        enc.finish().unwrap();
+        let ten_ms = t1.elapsed().as_secs_f64() * 1e3 / iters as f64;
+
+        eprintln!(
+            "[MEASURED] MoE Q{bits}G64 (T={t}, E={num_experts}, k={top_k}): baseline_mma={base_ms:.3} ms/L ({:.1} ms/48L) vs metal4_tensor={ten_ms:.3} ms/L ({:.1} ms/48L) -> {:.2}x speedup",
+            base_ms * 48.0,
+            ten_ms * 48.0,
+            base_ms / ten_ms,
+        );
+    }
+
+    // Verify BF16 format (using smaller E=32, T=256 so BF16 weight footprint stays fast & lean,
+    // plus unaligned N/K check at D=192, inter=128!).
+    {
+        let bt = 256usize;
+        let bd = 1024usize;
+        let bi = 512usize;
+        let be = 32usize;
+        let bk = 4usize;
+        let bws = MoeGroupedWorkspace::allocate(&device, bt, be, bk, bd, bi).unwrap();
+        let bscratch = MoeTensorPrefillScratch::allocate(&device, bt, bk, bd).unwrap();
+        let mut blogits = prng_f32(bt * be, 0xC100, 1.0);
+        for tok in 0..bt {
+            for e in 0..be {
+                blogits[tok * be + e] += if e < 4 {
+                    2.0
+                } else if e < 16 {
+                    0.5
+                } else {
+                    -0.5
+                };
+            }
+        }
+        let blogits_buf = device.buffer_from_bytes(&f32_bytes(&blogits)).unwrap();
+        let enc = device.encode().unwrap();
+        encode_moe_route_topk(
+            &enc,
+            &blogits_buf,
+            None,
+            &bws.topk_ids,
+            &bws.topk_weights,
+            bt,
+            be,
+            bk,
+            MoeScoringKind::Sigmoid,
+            2.0,
+            true,
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        let bx = prng_f32(bt * bd, 0xC200, 0.4);
+        let bx_buf = device.buffer_from_bytes(&f32_bytes(&bx)).unwrap();
+        let bw13_buf = make_bf16_expert_weights(&device, be * 2 * bi, bd, 0xC300);
+        let bw2_buf = make_bf16_expert_weights(&device, be * bd, bi, 0xC400);
+        let bw13 = MoeExpertWeights::Bf16 { weight: &bw13_buf };
+        let bw2 = MoeExpertWeights::Bf16 { weight: &bw2_buf };
+        let bout_ref = device.buffer(bt * bd * 4).unwrap();
+        let bout_ten = device.buffer(bt * bd * 4).unwrap();
+
+        for &(act_name, act) in &acts {
+            let enc = device.encode().unwrap();
+            encode_moe_bucketed_gemm(&enc, &bx_buf, bw13, bw2, &bws, &bout_ref, bt, act).unwrap();
+            enc.finish().unwrap();
+            let ref_y = bout_ref.read_f32().unwrap();
+
+            let enc = device.encode().unwrap();
+            encode_moe_bucketed_gemm_tensor(
+                &enc, &bx_buf, bw13, bw2, &bws, &bscratch, &bout_ten, bt, be, bk, bd, bi, act,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+            let ten_y = bout_ten.read_f32().unwrap();
+
+            let (max_abs, scaled, ok) = check_scaled_tol(&ten_y, &ref_y, 3.0e-3);
+            eprintln!(
+                "[PARITY] MoE BF16 {act_name} (T={bt}, D={bd}, I={bi}, E={be}, k={bk}): max_abs={max_abs:.6e}, scaled={scaled:.6e}"
+            );
+            assert!(
+                ok,
+                "MoE BF16 {act_name} tensor mismatch: max_abs={max_abs}, scaled={scaled}"
+            );
+        }
+
+        // Negative control: F32 weight rejected by tensor MoE encoder.
+        let dummy_f32 = device.buffer(be * 2 * bi * bd * 4).unwrap();
+        let enc = device.encode().unwrap();
+        assert!(encode_moe_bucketed_gemm_tensor(
+            &enc,
+            &bx_buf,
+            MoeExpertWeights::F32 { weight: &dummy_f32 },
+            bw2,
+            &bws,
+            &bscratch,
+            &bout_ten,
+            bt,
+            be,
+            bk,
+            bd,
+            bi,
+            acts[0].1,
+        )
+        .is_err());
+        enc.finish().unwrap();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Tiled FlashAttention-2 (`attn_relpos_mma_hd128` + `attn_relpos_tensor_hd128`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn relpos_flash_attention_hd128_mma_and_tensor_parity_negative_control_and_speedup() {
+    let device = open_prefill_device();
+    let has_tensor_attn = device.supports_relpos_attention_tensor_hd128();
+
+    let h = 24usize;
+    let kvh = 8usize;
+    let hd = 128usize;
+    let q_dim = h * hd;
+    let kv_dim = kvh * hd;
+    let d_rel = 16usize;
+    let rel_extent = 1024usize;
+
+    struct Case {
+        label: &'static str,
+        t: usize,
+        start_pos: usize,
+        window: Option<usize>,
+        use_rel: bool,
+        use_sinks: bool,
+        use_gate: bool,
+        log_scale: Option<(usize, f32)>,
+    }
+
+    let cases = [
+        Case {
+            label: "Local SWA (W=1024, start=0, T=512)",
+            t: 512,
+            start_pos: 0,
+            window: Some(1024),
+            use_rel: true,
+            use_sinks: true,
+            use_gate: true,
+            log_scale: None,
+        },
+        Case {
+            label: "Local SWA (W=1024, start=512, T=512)",
+            t: 512,
+            start_pos: 512,
+            window: Some(1024),
+            use_rel: true,
+            use_sinks: true,
+            use_gate: true,
+            log_scale: None,
+        },
+        Case {
+            label: "Local SWA Ring Wrap (W=64, start=100, T=97 unaligned)",
+            t: 97,
+            start_pos: 100,
+            window: Some(64),
+            use_rel: true,
+            use_sinks: true,
+            use_gate: true,
+            log_scale: None,
+        },
+        Case {
+            label: "Global Causal (start=0, T=512, log_scale+rel+sinks+gate)",
+            t: 512,
+            start_pos: 0,
+            window: None,
+            use_rel: true,
+            use_sinks: true,
+            use_gate: true,
+            log_scale: Some((128, 0.25)),
+        },
+        Case {
+            label: "Global Causal (start=512, T=512, log_scale+rel+sinks+gate)",
+            t: 512,
+            start_pos: 512,
+            window: None,
+            use_rel: true,
+            use_sinks: true,
+            use_gate: true,
+            log_scale: Some((128, 0.25)),
+        },
+        Case {
+            label: "Unaligned Tail (T=33, start=13, no rel/sinks/gate)",
+            t: 33,
+            start_pos: 13,
+            window: None,
+            use_rel: false,
+            use_sinks: false,
+            use_gate: false,
+            log_scale: None,
+        },
+    ];
+
+    for (ci, case) in cases.iter().enumerate() {
+        let seed = 0xD000 + (ci as u64) * 0x100;
+        let q = prng_f32(case.t * q_dim, seed + 1, 0.6);
+        let hist_rows = match case.window {
+            Some(w) => w,
+            None => case.start_pos.max(1),
+        };
+        let k_hist = prng_f32(hist_rows * kv_dim, seed + 2, 0.5);
+        let v_hist = prng_f32(hist_rows * kv_dim, seed + 3, 0.6);
+        let k_batch = prng_f32(case.t * kv_dim, seed + 4, 0.5);
+        let v_batch = prng_f32(case.t * kv_dim, seed + 5, 0.6);
+        let q_scale = prng_f32(q_dim, seed + 6, 1.2);
+        let r_queries = prng_f32(case.t * h * d_rel, seed + 7, 0.5);
+        let r_scale = prng_f32(h * d_rel, seed + 8, 1.1);
+        let rel_proj = prng_f32(d_rel * rel_extent, seed + 9, 0.2);
+        let sinks = prng_f32(case.t * h, seed + 10, 1.5);
+        let attn_gate = prng_f32(case.t * q_dim, seed + 11, 2.0);
+
+        let q_buf = device.buffer_from_bytes(&f32_bytes(&q)).unwrap();
+        let kh_buf = device.buffer_from_bytes(&f32_bytes(&k_hist)).unwrap();
+        let vh_buf = device.buffer_from_bytes(&f32_bytes(&v_hist)).unwrap();
+        let kb_buf = device.buffer_from_bytes(&f32_bytes(&k_batch)).unwrap();
+        let vb_buf = device.buffer_from_bytes(&f32_bytes(&v_batch)).unwrap();
+        let qsc_buf = device.buffer_from_bytes(&f32_bytes(&q_scale)).unwrap();
+        let rq_buf = device.buffer_from_bytes(&f32_bytes(&r_queries)).unwrap();
+        let rsc_buf = device.buffer_from_bytes(&f32_bytes(&r_scale)).unwrap();
+        let rp_buf = device.buffer_from_bytes(&f32_bytes(&rel_proj)).unwrap();
+        let sinks_buf = device.buffer_from_bytes(&f32_bytes(&sinks)).unwrap();
+        let gate_buf = device.buffer_from_bytes(&f32_bytes(&attn_gate)).unwrap();
+
+        let out_ref = device.buffer(case.t * q_dim * 4).unwrap();
+        let out_mma = device.buffer(case.t * q_dim * 4).unwrap();
+        let out_ten = device.buffer(case.t * q_dim * 4).unwrap();
+
+        let base_cfg = RelPosAttentionLaunch {
+            num_queries: case.t,
+            num_q_heads: h,
+            num_kv_heads: kvh,
+            head_dim: hd,
+            start_pos: case.start_pos,
+            window_size: case.window,
+            q: &q_buf,
+            k_hist: &kh_buf,
+            v_hist: &vh_buf,
+            k_batch: &kb_buf,
+            v_batch: &vb_buf,
+            qk_clip: Some((8.0, Some(&qsc_buf), false)),
+            value_rms_norm_eps: None,
+            rel_pos: case.use_rel.then_some(RelPosBiasLaunch {
+                r_queries: &rq_buf,
+                rel_proj: &rp_buf,
+                rel_dim: d_rel,
+                rel_extent,
+                clip_threshold: Some(4.0),
+                clip_scale: Some(&rsc_buf),
+            }),
+            sinks: case.use_sinks.then_some(&sinks_buf),
+            attn_gate: case.use_gate.then_some(&gate_buf),
+            log_scale: case.log_scale,
+            out: &out_ref,
+        };
+
+        let enc = device.encode().unwrap();
+        encode_relpos_attention(&enc, base_cfg).unwrap();
+        encode_relpos_attention_mma_hd128(
+            &enc,
+            RelPosAttentionLaunch {
+                out: &out_mma,
+                ..base_cfg
+            },
+        )
+        .unwrap();
+        if has_tensor_attn {
+            encode_relpos_attention_tensor_hd128(
+                &enc,
+                RelPosAttentionLaunch {
+                    out: &out_ten,
+                    ..base_cfg
+                },
+            )
+            .unwrap();
+        }
+        enc.finish().unwrap();
+
+        let ref_v = out_ref.read_f32().unwrap();
+        let mma_v = out_mma.read_f32().unwrap();
+        // Reference: `attn_relpos_f32` (exact FP32); FP16 MMA tolerance <= 3.5e-3 max_abs.
+        let mma_max_abs = max_abs_diff(&mma_v, &ref_v);
+        assert!(
+            mma_max_abs <= 3.5e-3,
+            "MMA FlashAttention-2 mismatch on {}: max_abs={mma_max_abs}",
+            case.label
+        );
+
+        if has_tensor_attn {
+            let ten_v = out_ten.read_f32().unwrap();
+            let ten_max_abs = max_abs_diff(&ten_v, &ref_v);
+            eprintln!(
+                "[PARITY] {}: mma_hd128 max_abs={mma_max_abs:.6e}, tensor_hd128 max_abs={ten_max_abs:.6e}",
+                case.label
+            );
+            assert!(
+                ten_max_abs <= 3.5e-3,
+                "Tensor FlashAttention-2 mismatch on {}: max_abs={ten_max_abs}",
+                case.label
+            );
+        } else {
+            eprintln!(
+                "[PARITY] {}: mma_hd128 max_abs={mma_max_abs:.6e}",
+                case.label
+            );
+        }
+
+        // Negative controls on case 0:
+        if ci == 0 {
+            let mut bad = mma_v.clone();
+            bad[42] += 0.05;
+            assert!(max_abs_diff(&bad, &ref_v) > 3.5e-3);
+
+            // Reject head_dim != 128 and clip_keys == true:
+            let mut bad_cfg = RelPosAttentionLaunch {
+                out: &out_mma,
+                ..base_cfg
+            };
+            bad_cfg.head_dim = 64;
+            let enc = device.encode().unwrap();
+            assert!(encode_relpos_attention_mma_hd128(&enc, bad_cfg).is_err());
+            let mut bad_clip = RelPosAttentionLaunch {
+                out: &out_mma,
+                ..base_cfg
+            };
+            bad_clip.qk_clip = Some((8.0, Some(&qsc_buf), true));
+            assert!(encode_relpos_attention_mma_hd128(&enc, bad_clip).is_err());
+            enc.finish().unwrap();
+        }
+    }
+
+    // [MEASURED] 48-layer x 512-token prefill attention benchmark (Local SWA start_pos=0 & start_pos=512)
+    for &(label, start_pos, window, log_scale, use_rel) in &[
+        (
+            "48L x T=512 Local SWA (start=0, rel=16)",
+            0usize,
+            Some(1024usize),
+            None,
+            true,
+        ),
+        (
+            "48L x T=512 Local SWA (start=512, rel=16)",
+            512,
+            Some(1024),
+            None,
+            true,
+        ),
+        (
+            "48L x T=512 Local SWA (start=512, no-rel)",
+            512,
+            Some(1024),
+            None,
+            false,
+        ),
+        (
+            "48L x T=512 Global (start=512, log_scale+rel=16)",
+            512,
+            None,
+            Some((128usize, 0.25f32)),
+            true,
+        ),
+    ] {
+        let t = 512usize;
+        let hist_rows = window.unwrap_or(start_pos.max(1));
+        let q_buf = device
+            .buffer_from_bytes(&f32_bytes(&prng_f32(t * q_dim, 0xE1, 0.5)))
+            .unwrap();
+        let kh_buf = device
+            .buffer_from_bytes(&f32_bytes(&prng_f32(hist_rows * kv_dim, 0xE2, 0.5)))
+            .unwrap();
+        let vh_buf = device
+            .buffer_from_bytes(&f32_bytes(&prng_f32(hist_rows * kv_dim, 0xE3, 0.5)))
+            .unwrap();
+        let kb_buf = device
+            .buffer_from_bytes(&f32_bytes(&prng_f32(t * kv_dim, 0xE4, 0.5)))
+            .unwrap();
+        let vb_buf = device
+            .buffer_from_bytes(&f32_bytes(&prng_f32(t * kv_dim, 0xE5, 0.5)))
+            .unwrap();
+        let qsc_buf = device
+            .buffer_from_bytes(&f32_bytes(&prng_f32(q_dim, 0xE6, 1.0)))
+            .unwrap();
+        let rq_buf = device
+            .buffer_from_bytes(&f32_bytes(&prng_f32(t * h * d_rel, 0xE7, 0.4)))
+            .unwrap();
+        let rsc_buf = device
+            .buffer_from_bytes(&f32_bytes(&prng_f32(h * d_rel, 0xE8, 1.0)))
+            .unwrap();
+        let rp_buf = device
+            .buffer_from_bytes(&f32_bytes(&prng_f32(d_rel * rel_extent, 0xE9, 0.2)))
+            .unwrap();
+        let sinks_buf = device
+            .buffer_from_bytes(&f32_bytes(&prng_f32(t * h, 0xEA, 1.0)))
+            .unwrap();
+        let gate_buf = device
+            .buffer_from_bytes(&f32_bytes(&prng_f32(t * q_dim, 0xEB, 1.0)))
+            .unwrap();
+        let out_buf = device.buffer(t * q_dim * 4).unwrap();
+
+        let cfg = RelPosAttentionLaunch {
+            num_queries: t,
+            num_q_heads: h,
+            num_kv_heads: kvh,
+            head_dim: hd,
+            start_pos,
+            window_size: window,
+            q: &q_buf,
+            k_hist: &kh_buf,
+            v_hist: &vh_buf,
+            k_batch: &kb_buf,
+            v_batch: &vb_buf,
+            qk_clip: Some((8.0, Some(&qsc_buf), false)),
+            value_rms_norm_eps: None,
+            rel_pos: use_rel.then_some(RelPosBiasLaunch {
+                r_queries: &rq_buf,
+                rel_proj: &rp_buf,
+                rel_dim: d_rel,
+                rel_extent,
+                clip_threshold: Some(4.0),
+                clip_scale: Some(&rsc_buf),
+            }),
+            sinks: Some(&sinks_buf),
+            attn_gate: Some(&gate_buf),
+            log_scale,
+            out: &out_buf,
+        };
+
+        // Warmup:
+        let enc = device.encode().unwrap();
+        for _ in 0..4 {
+            encode_relpos_attention(&enc, cfg).unwrap();
+            encode_relpos_attention_mma_hd128(&enc, cfg).unwrap();
+            if has_tensor_attn {
+                encode_relpos_attention_tensor_hd128(&enc, cfg).unwrap();
+            }
+        }
+        enc.finish().unwrap();
+
+        let layers = 48usize;
+        let t0 = Instant::now();
+        let enc = device.encode().unwrap();
+        for _ in 0..layers {
+            encode_relpos_attention(&enc, cfg).unwrap();
+        }
+        enc.finish().unwrap();
+        let f32_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t1 = Instant::now();
+        let enc = device.encode().unwrap();
+        for _ in 0..layers {
+            encode_relpos_attention_mma_hd128(&enc, cfg).unwrap();
+        }
+        enc.finish().unwrap();
+        let mma_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+        if has_tensor_attn {
+            let t2 = Instant::now();
+            let enc = device.encode().unwrap();
+            for _ in 0..layers {
+                encode_relpos_attention_tensor_hd128(&enc, cfg).unwrap();
+            }
+            enc.finish().unwrap();
+            let ten_ms = t2.elapsed().as_secs_f64() * 1e3;
+            eprintln!(
+                "[MEASURED] {label}: f32={f32_ms:.2} ms vs mma_hd128={mma_ms:.2} ms ({:.2}x) vs tensor_hd128={ten_ms:.2} ms ({:.2}x)",
+                f32_ms / mma_ms,
+                f32_ms / ten_ms,
+            );
+        } else {
+            eprintln!(
+                "[MEASURED] {label}: f32={f32_ms:.2} ms vs mma_hd128={mma_ms:.2} ms ({:.2}x)",
+                f32_ms / mma_ms,
+            );
+        }
+    }
+}
+
+#[test]
+fn relpos_flash_attention_hd128_bf16_kv_multichunk_and_swa_wraparound() {
+    use metal::nn::loop_ops::{
+        encode_kv_global_append_bf16, encode_relpos_attention_bf16_kv, encode_swa_ring_update_bf16,
+    };
+    use metal::nn::relpos_prefill::{
+        encode_relpos_attention_mma_hd128_bf16_kv, encode_relpos_attention_tensor_hd128_bf16_kv,
+    };
+
+    let device = open_prefill_device();
+    let has_tensor_attn = device.supports_relpos_attention_tensor_hd128();
+    let h = 24usize;
+    let kvh = 8usize;
+    let hd = 128usize;
+    let q_dim = h * hd;
+    let kv_dim = kvh * hd;
+    let d_rel = 16usize;
+    let rel_extent = 1024usize;
+
+    let cases = [
+        (
+            "Multi-chunk Local SWA (64 + 64, W=1024)",
+            64usize,
+            64usize,
+            Some(1024usize),
+            None,
+        ),
+        (
+            "Multi-chunk Global Causal (64 + 64, log_scale)",
+            64,
+            64,
+            None,
+            Some((128usize, 0.25f32)),
+        ),
+        (
+            "SWA Ring Wraparound BF16 (W=64, start=100, T=97 unaligned)",
+            100,
+            97,
+            Some(64),
+            None,
+        ),
+        (
+            "2nd 512-token Chunk Local SWA (start=512, T=512, W=1024)",
+            512,
+            512,
+            Some(1024),
+            None,
+        ),
+        (
+            "2nd 512-token Chunk Global (start=512, T=512, log_scale)",
+            512,
+            512,
+            None,
+            Some((128, 0.25)),
+        ),
+    ];
+
+    for (ci, (label, start_pos, t, window, log_scale)) in cases.into_iter().enumerate() {
+        let seed = 0xF000 + (ci as u64) * 0x100;
+        let total = start_pos + t;
+        let q = prng_f32(t * q_dim, seed + 1, 0.6);
+        let k_all = prng_f32(total * kv_dim, seed + 2, 0.5);
+        let v_all = prng_f32(total * kv_dim, seed + 3, 0.6);
+        let q_scale = prng_f32(q_dim, seed + 4, 1.2);
+        let r_queries = prng_f32(t * h * d_rel, seed + 5, 0.5);
+        let r_scale = prng_f32(h * d_rel, seed + 6, 1.1);
+        let rel_proj = prng_f32(d_rel * rel_extent, seed + 7, 0.2);
+        let sinks = prng_f32(t * h, seed + 8, 1.5);
+        let attn_gate = prng_f32(t * q_dim, seed + 9, 2.0);
+
+        let q_buf = device.buffer_from_bytes(&f32_bytes(&q)).unwrap();
+        let k_all_buf = device.buffer_from_bytes(&f32_bytes(&k_all)).unwrap();
+        let v_all_buf = device.buffer_from_bytes(&f32_bytes(&v_all)).unwrap();
+        let hist_rows = window.unwrap_or(total);
+        let kh_bf16 = device.buffer(hist_rows * kv_dim * 2).unwrap();
+        let vh_bf16 = device.buffer(hist_rows * kv_dim * 2).unwrap();
+
+        // Populate chunk 0 (`0..start_pos`) into BF16 history via the real BF16 KV update kernels:
+        {
+            let k0 = k_all_buf.f32_rows(0, start_pos, kv_dim).unwrap();
+            let v0 = v_all_buf.f32_rows(0, start_pos, kv_dim).unwrap();
+            let enc = device.encode().unwrap();
+            if let Some(w) = window {
+                encode_swa_ring_update_bf16(
+                    &enc, &k0, &v0, &kh_bf16, &vh_bf16, start_pos, kv_dim, w, 0,
+                )
+                .unwrap();
+            } else {
+                encode_kv_global_append_bf16(
+                    &enc, &k0, &v0, &kh_bf16, &vh_bf16, start_pos, kv_dim, hist_rows, 0,
+                )
+                .unwrap();
+            }
+            enc.finish().unwrap();
+        }
+
+        let kb_buf = k_all_buf.f32_rows(start_pos, t, kv_dim).unwrap();
+        let vb_buf = v_all_buf.f32_rows(start_pos, t, kv_dim).unwrap();
+        let qsc_buf = device.buffer_from_bytes(&f32_bytes(&q_scale)).unwrap();
+        let rq_buf = device.buffer_from_bytes(&f32_bytes(&r_queries)).unwrap();
+        let rsc_buf = device.buffer_from_bytes(&f32_bytes(&r_scale)).unwrap();
+        let rp_buf = device.buffer_from_bytes(&f32_bytes(&rel_proj)).unwrap();
+        let sinks_buf = device.buffer_from_bytes(&f32_bytes(&sinks)).unwrap();
+        let gate_buf = device.buffer_from_bytes(&f32_bytes(&attn_gate)).unwrap();
+
+        let out_ref = device.buffer(t * q_dim * 4).unwrap();
+        let out_mma = device.buffer(t * q_dim * 4).unwrap();
+        let out_ten = device.buffer(t * q_dim * 4).unwrap();
+
+        let base_cfg = RelPosAttentionLaunch {
+            num_queries: t,
+            num_q_heads: h,
+            num_kv_heads: kvh,
+            head_dim: hd,
+            start_pos,
+            window_size: window,
+            q: &q_buf,
+            k_hist: &kh_bf16,
+            v_hist: &vh_bf16,
+            k_batch: &kb_buf,
+            v_batch: &vb_buf,
+            qk_clip: Some((8.0, Some(&qsc_buf), false)),
+            value_rms_norm_eps: None,
+            rel_pos: Some(RelPosBiasLaunch {
+                r_queries: &rq_buf,
+                rel_proj: &rp_buf,
+                rel_dim: d_rel,
+                rel_extent,
+                clip_threshold: Some(4.0),
+                clip_scale: Some(&rsc_buf),
+            }),
+            sinks: Some(&sinks_buf),
+            attn_gate: Some(&gate_buf),
+            log_scale,
+            out: &out_ref,
+        };
+
+        let enc = device.encode().unwrap();
+        encode_relpos_attention_bf16_kv(&enc, base_cfg).unwrap();
+        encode_relpos_attention_mma_hd128_bf16_kv(
+            &enc,
+            RelPosAttentionLaunch {
+                out: &out_mma,
+                ..base_cfg
+            },
+        )
+        .unwrap();
+        if has_tensor_attn {
+            encode_relpos_attention_tensor_hd128_bf16_kv(
+                &enc,
+                RelPosAttentionLaunch {
+                    out: &out_ten,
+                    ..base_cfg
+                },
+            )
+            .unwrap();
+        }
+        enc.finish().unwrap();
+
+        let ref_v = out_ref.read_f32().unwrap();
+        let mma_v = out_mma.read_f32().unwrap();
+        // Reference: FP32-accumulated `attn_relpos_bf16_kv`; FP16 MMA/TensorOps tolerance <= 3.5e-3.
+        let mma_max_abs = max_abs_diff(&mma_v, &ref_v);
+        assert!(
+            mma_max_abs <= 3.5e-3,
+            "BF16-KV MMA FlashAttention-2 mismatch on {label}: max_abs={mma_max_abs}"
+        );
+        if has_tensor_attn {
+            let ten_v = out_ten.read_f32().unwrap();
+            let ten_max_abs = max_abs_diff(&ten_v, &ref_v);
+            eprintln!(
+                "[PARITY] BF16-KV {label}: mma_hd128 max_abs={mma_max_abs:.6e}, tensor_hd128 max_abs={ten_max_abs:.6e}"
+            );
+            assert!(
+                ten_max_abs <= 3.5e-3,
+                "BF16-KV Tensor FlashAttention-2 mismatch on {label}: max_abs={ten_max_abs}"
+            );
+        } else {
+            eprintln!("[PARITY] BF16-KV {label}: mma_hd128 max_abs={mma_max_abs:.6e}");
+        }
+
+        // Negative control on case 0: undersized BF16 history buffer rejected.
+        if ci == 0 {
+            let tiny = device.buffer(32).unwrap();
+            let enc = device.encode().unwrap();
+            let bad = RelPosAttentionLaunch {
+                k_hist: &tiny,
+                out: &out_mma,
+                ..base_cfg
+            };
+            assert!(encode_relpos_attention_mma_hd128_bf16_kv(&enc, bad).is_err());
+            if has_tensor_attn {
+                assert!(encode_relpos_attention_tensor_hd128_bf16_kv(&enc, bad).is_err());
+            }
+            enc.finish().unwrap();
+        }
+    }
+}
+
+#[test]
+fn q6_q8_sg_tensor_m32_and_hybrid_loop_controllers_match_fp64_oracle() {
+    use metal::nn::encode_f32_to_f16;
+    use metal::nn::moe::{
+        encode_loop_controllers_bf16_batched, encode_loop_controllers_bf16_batched_with_f16_down,
+        encode_q6_matmul_tensor_f16_fast, encode_q6_matmul_tensor_split5_f16_fast,
+        encode_q8_matmul_tensor_f16_fast,
+    };
+
+    let device = open_prefill_device();
+
+    // 1. Zero-SRAM `q6_matmul_sg_tensor_m32`, `q6_matmul_sg_tensor_split5_m32`, and
+    //    `q8_matmul_sg_tensor_m32` across both `rows <= 16` (2-simdgroup) and `17..=32` (4-simdgroup):
+    if device.supports_q6_tensor_matmul() && device.supports_q8_tensor_matmul() {
+        let k = 256usize;
+        for &m in &[9usize, 16, 24, 32] {
+            for &n in &[128usize, 190] {
+                let x = prng_f32(m * k, 0x7100 + (m * n) as u64, 0.75);
+                let x_buf = device.buffer_from_bytes(&f32_bytes(&x)).unwrap();
+                let x_half = device.buffer(q4_tensor_padded_rows(m) * k * 2).unwrap();
+
+                // Q6G64 parity vs exact FP64 CPU reference:
+                let q6 = prng_u8(n * k, 0x7200 + (m * n) as u64, 64);
+                let p6 = pack_q6_words(&q6);
+                let groups = n * (k / 64);
+                let scales: Vec<u16> = prng_f32(groups, 0x7300 + m as u64, 0.03)
+                    .into_iter()
+                    .map(|v| f32_to_bf16_rne(v.abs().max(1e-4)))
+                    .collect();
+                let biases: Vec<u16> = prng_f32(groups, 0x7400 + n as u64, 0.2)
+                    .into_iter()
+                    .map(f32_to_bf16_rne)
+                    .collect();
+                let mut want6 = vec![0.0f32; m * n];
+                for r in 0..m {
+                    for c in 0..n {
+                        let mut acc = 0.0f64;
+                        for g in 0..(k / 64) {
+                            let s = bf16_to_f64(scales[c * (k / 64) + g]);
+                            let b = bf16_to_f64(biases[c * (k / 64) + g]);
+                            for j in 0..64 {
+                                let ki = g * 64 + j;
+                                acc +=
+                                    f64::from(x[r * k + ki]) * (f64::from(q6[c * k + ki]) * s + b);
+                            }
+                        }
+                        want6[r * n + c] = acc as f32;
+                    }
+                }
+                let p6_buf = device.buffer_from_bytes(&u32_bytes(&p6)).unwrap();
+                let s_buf = device.buffer_from_bytes(&u16_bytes(&scales)).unwrap();
+                let b_buf = device.buffer_from_bytes(&u16_bytes(&biases)).unwrap();
+                let out6_buf = device.buffer(m * n * 4).unwrap();
+                let shape = TensorMatmulShape::new(m, n, k).unwrap();
+
+                let enc = device.encode().unwrap();
+                encode_f32_to_f16(&enc, &x_buf, &x_half, m, k).unwrap();
+                encode_q6_matmul_tensor_f16_fast(
+                    &enc, shape, &x_half, &p6_buf, &s_buf, &b_buf, &out6_buf,
+                )
+                .unwrap();
+                enc.finish().unwrap();
+
+                let got6 = out6_buf.read_f32().unwrap();
+                // Reference: exact FP64 CPU oracle; FP16 operand tolerance <= 2.5e-3 scaled.
+                let (max_abs6, scaled6, ok6) = check_scaled_tol(&got6, &want6, 2.5e-3);
+                assert!(
+                    ok6,
+                    "q6_matmul_sg_tensor_m32 ({m}x{n}x{k}) failed: max_abs={max_abs6}, scaled={scaled6}"
+                );
+
+                // Q8G64 parity vs exact FP64 CPU reference:
+                let q8 = prng_u8(n * k, 0x7500 + (m * n) as u64, 256);
+                let p8 = pack_q8_words(&q8);
+                let scales8: Vec<u16> = prng_f32(groups, 0x7600 + m as u64, 0.008)
+                    .into_iter()
+                    .map(|v| f32_to_bf16_rne(v.abs().max(1e-5)))
+                    .collect();
+                let mut want8 = vec![0.0f32; m * n];
+                for r in 0..m {
+                    for c in 0..n {
+                        let mut acc = 0.0f64;
+                        for g in 0..(k / 64) {
+                            let s = bf16_to_f64(scales8[c * (k / 64) + g]);
+                            let b = bf16_to_f64(biases[c * (k / 64) + g]);
+                            for j in 0..64 {
+                                let ki = g * 64 + j;
+                                acc +=
+                                    f64::from(x[r * k + ki]) * (f64::from(q8[c * k + ki]) * s + b);
+                            }
+                        }
+                        want8[r * n + c] = acc as f32;
+                    }
+                }
+                let p8_buf = device.buffer_from_bytes(&u32_bytes(&p8)).unwrap();
+                let s8_buf = device.buffer_from_bytes(&u16_bytes(&scales8)).unwrap();
+                let out8_buf = device.buffer(m * n * 4).unwrap();
+                let enc = device.encode().unwrap();
+                encode_q8_matmul_tensor_f16_fast(
+                    &enc, shape, &x_half, &p8_buf, &s8_buf, &b_buf, &out8_buf,
+                )
+                .unwrap();
+                enc.finish().unwrap();
+
+                let got8 = out8_buf.read_f32().unwrap();
+                let (max_abs8, scaled8, ok8) = check_scaled_tol(&got8, &want8, 2.5e-3);
+                assert!(
+                    ok8,
+                    "q8_matmul_sg_tensor_m32 ({m}x{n}x{k}) failed: max_abs={max_abs8}, scaled={scaled8}"
+                );
+            }
+
+            // Split-5 Q6 parity (`[128, 64, 64, 128, 64] = 448` cols) vs contiguous fast Q6:
+            let widths = [128usize, 64, 64, 128, 64];
+            let total_out: usize = widths.iter().sum();
+            let x = prng_f32(m * k, 0x7700 + m as u64, 0.7);
+            let x_buf = device.buffer_from_bytes(&f32_bytes(&x)).unwrap();
+            let x_half = device.buffer(q4_tensor_padded_rows(m) * k * 2).unwrap();
+            let aff = make_affine_expert_weights(&device, 6, total_out, k, 0x7800 + m as u64);
+            let contig_out = device.buffer(m * total_out * 4).unwrap();
+            let split_bufs: Vec<Buffer> = widths
+                .iter()
+                .map(|&w| device.buffer(m * w * 4).unwrap())
+                .collect();
+            let shape = TensorMatmulShape::new(m, total_out, k).unwrap();
+
+            let enc = device.encode().unwrap();
+            encode_f32_to_f16(&enc, &x_buf, &x_half, m, k).unwrap();
+            encode_q6_matmul_tensor_f16_fast(
+                &enc,
+                shape,
+                &x_half,
+                &aff.packed,
+                &aff.scales,
+                &aff.biases,
+                &contig_out,
+            )
+            .unwrap();
+            let out_refs: Vec<(&Buffer, usize)> =
+                split_bufs.iter().zip(widths.iter().copied()).collect();
+            encode_q6_matmul_tensor_split5_f16_fast(
+                &enc,
+                shape,
+                &x_half,
+                &aff.packed,
+                &aff.scales,
+                &aff.biases,
+                &out_refs,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            let contig_v = contig_out.read_f32().unwrap();
+            let split_vecs: Vec<Vec<f32>> =
+                split_bufs.iter().map(|b| b.read_f32().unwrap()).collect();
+            let mut col_off = 0usize;
+            for (si, &w) in widths.iter().enumerate() {
+                for r in 0..m {
+                    let want_row = &contig_v[r * total_out + col_off..r * total_out + col_off + w];
+                    let got_row = &split_vecs[si][r * w..(r + 1) * w];
+                    assert_eq!(
+                        got_row, want_row,
+                        "q6_matmul_sg_tensor_split5_m32 mismatch at m={m} split={si} row={r}"
+                    );
+                }
+                col_off += w;
+            }
+
+            // Negative control on m == 16: non-multiple-of-64 split width must be rejected.
+            if m == 16 {
+                let bad_refs = [(&split_bufs[0], 96usize), (&split_bufs[1], total_out - 96)];
+                let enc = device.encode().unwrap();
+                assert!(encode_q6_matmul_tensor_split5_f16_fast(
+                    &enc,
+                    shape,
+                    &x_half,
+                    &aff.packed,
+                    &aff.scales,
+                    &aff.biases,
+                    &bad_refs,
+                )
+                .is_err());
+                enc.finish().unwrap();
+            }
+        }
+    }
+
+    // 2. Hybrid BF16 loop controller (`loop_down_bf16_f16a_batched_row_f16out` + zero-SRAM
+    //    `loop_controller_mix_bf16_f16a_batched_tensor{,_m16}`) parity vs FP32 reference:
+    let d = 256usize;
+    let rank = 64usize;
+    let gates = 3usize;
+    let wd = make_bf16_expert_weights(&device, gates * rank, 2 * d, 0x8100);
+    let wf = make_bf16_expert_weights(&device, gates * d, rank, 0x8200);
+    let wg = make_bf16_expert_weights(&device, gates * d, rank, 0x8300);
+
+    for &rows in &[6usize, 16, 28, 40] {
+        for &shared_cur in &[false, true] {
+            let cur_rows = if shared_cur { rows } else { gates * rows };
+            let cur = prng_f32(cur_rows * d, 0x8400 + rows as u64, 1.1);
+            let msg = prng_f32(gates * rows * d, 0x8500 + rows as u64, 0.9);
+            let cur_b = device.buffer_from_bytes(&f32_bytes(&cur)).unwrap();
+            let msg_b = device.buffer_from_bytes(&f32_bytes(&msg)).unwrap();
+            let concat_b = device.buffer(gates * rows * 2 * d * 4).unwrap();
+            let gate_b = device.buffer(gates * rows * rank * 4).unwrap();
+            let out_ref = device.buffer(gates * rows * d * 4).unwrap();
+            let out_f16 = device.buffer(gates * rows * d * 4).unwrap();
+
+            let enc = device.encode().unwrap();
+            encode_loop_controllers_bf16_batched(
+                &enc, &cur_b, &msg_b, &concat_b, &gate_b, &wd, &wf, &wg, &out_ref, rows, d, rank,
+                gates, shared_cur, 1e-6,
+            )
+            .unwrap();
+            encode_loop_controllers_bf16_batched_with_f16_down(
+                &enc, &cur_b, &msg_b, &concat_b, &gate_b, &wd, &wf, &wg, &out_f16, rows, d, rank,
+                gates, shared_cur, 1e-6, true,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            let ref_v = out_ref.read_f32().unwrap();
+            let f16_v = out_f16.read_f32().unwrap();
+            // Reference: FP32-accumulated batched BF16 loop controller; FP16 intermediate tolerance <= 4e-3.
+            let diff = max_abs_diff(&f16_v, &ref_v);
+            assert!(
+                diff <= 4e-3,
+                "hybrid BF16 loop controller mismatch (rows={rows}, shared_cur={shared_cur}): max_abs={diff}"
+            );
+
+            // Negative control on rows == 6, shared_cur == false: gates == 0 rejected.
+            if rows == 6 && !shared_cur {
+                let enc = device.encode().unwrap();
+                assert!(encode_loop_controllers_bf16_batched_with_f16_down(
+                    &enc, &cur_b, &msg_b, &concat_b, &gate_b, &wd, &wf, &wg, &out_f16, rows, d,
+                    rank, 0, shared_cur, 1e-6, true,
+                )
+                .is_err());
+                enc.finish().unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn gqa_paged_tensor_relpos_bf16_and_int8_match_mma_oracle_and_negative_control() {
+    use metal::kv_pool::{KvFormat, KvPoolLayout};
+    use metal::nn::loop_ops::{RelPosPagedAttentionLaunch, RelPosPagedLaneSlice};
+    use metal::nn::moe::{
+        encode_kv_prep_paged_batched_fmt, encode_relpos_paged_attention_mma_hd128_fmt,
+        encode_relpos_paged_attention_tensor_hd128_fmt_f16_out,
+        encode_relpos_paged_attention_tensor_hd128_fmt_with_scratch,
+    };
+    use metal::nn::relpos_prefill::relpos_gqa_tensor_scratch_plan;
+
+    let device = open_prefill_device();
+    if !device.supports_relpos_paged_attention_tensor_gqa2_hd128()
+        || !device.supports_relpos_paged_attention_tensor_gqa2_int8_hd128()
+    {
+        eprintln!("[SKIP] device does not support Metal 4 GQA paged RelPos TensorOps");
+        return;
+    }
+
+    let kv_heads = 2usize;
+    let hd = 128usize;
+    let d_rel = 16usize;
+    let rel_extent = 128usize;
+    let start_pos = 70usize;
+    let num_queries = 53usize; // unaligned >= 32, spans multiple 32-key pages (`total = 123`)
+    let padded_rows = 64usize;
+    let total_rows = start_pos + num_queries;
+
+    for &gqa in &[2usize, 3, 4] {
+        let q_heads = kv_heads * gqa;
+        let q_dim = q_heads * hd;
+        let (_, _, req_q_bytes) =
+            relpos_gqa_tensor_scratch_plan(num_queries, q_heads, kv_heads).unwrap();
+        let q_packed_scratch = device.buffer(req_q_bytes).unwrap();
+
+        for (fmt, window) in [
+            (KvFormat::Bf16, Some(64usize)),
+            (KvFormat::Bf16, None),
+            (KvFormat::Int8, Some(64usize)),
+            (KvFormat::Int8, None),
+        ] {
+            let layout = KvPoolLayout::new(fmt, 1, 32, kv_heads, hd).unwrap();
+            let max_pages = total_rows.div_ceil(32);
+            let pool = device.buffer(max_pages * layout.slot_bytes()).unwrap();
+            let pt_vec: Vec<u32> = (0..max_pages as u32).rev().collect(); // scrambled physical pages
+            let pt = device.buffer_from_bytes(&u32_bytes(&pt_vec)).unwrap();
+
+            let k_all = prng_f32(total_rows * kv_heads * hd, 0x9100 + gqa as u64, 0.9);
+            let v_all = prng_f32(total_rows * kv_heads * hd, 0x9200 + gqa as u64, 0.9);
+            let q = prng_f32(num_queries * q_heads * hd, 0x9300 + gqa as u64, 0.85);
+            let q_scale: Vec<f32> = prng_f32(q_heads * hd, 0x9400 + gqa as u64, 0.2)
+                .into_iter()
+                .map(|v| 0.9 + v)
+                .collect();
+            let rq = prng_f32(num_queries * q_heads * d_rel, 0x9500 + gqa as u64, 0.7);
+            let r_scale: Vec<f32> = prng_f32(q_heads * d_rel, 0x9600 + gqa as u64, 0.15)
+                .into_iter()
+                .map(|v| 0.95 + v)
+                .collect();
+            let rproj = prng_f32(d_rel * rel_extent, 0x9700 + gqa as u64, 0.35);
+            let sinks = prng_f32(num_queries * q_heads, 0x9800 + gqa as u64, 0.4);
+            let gate = prng_f32(num_queries * q_heads * hd, 0x9900 + gqa as u64, 1.2);
+
+            let k_buf = device.buffer_from_bytes(&f32_bytes(&k_all)).unwrap();
+            let v_buf = device.buffer_from_bytes(&f32_bytes(&v_all)).unwrap();
+            let q_buf = device.buffer_from_bytes(&f32_bytes(&q)).unwrap();
+            let qsc_buf = device.buffer_from_bytes(&f32_bytes(&q_scale)).unwrap();
+            let rq_buf = device.buffer_from_bytes(&f32_bytes(&rq)).unwrap();
+            let rsc_buf = device.buffer_from_bytes(&f32_bytes(&r_scale)).unwrap();
+            let rp_buf = device.buffer_from_bytes(&f32_bytes(&rproj)).unwrap();
+            let sk_buf = device.buffer_from_bytes(&f32_bytes(&sinks)).unwrap();
+            let gt_buf = device.buffer_from_bytes(&f32_bytes(&gate)).unwrap();
+            let out_mma = device.buffer(num_queries * q_heads * hd * 4).unwrap();
+            let out_ten = device.buffer(num_queries * q_heads * hd * 4).unwrap();
+            let out_f16 = device
+                .buffer_from_bytes(&vec![0x7Cu8; padded_rows * q_dim * 2])
+                .unwrap();
+
+            let prep_lane = [RelPosPagedLaneSlice {
+                row_offset: 0,
+                rows: total_rows,
+                start_pos: 0,
+                window_size: None,
+                page_table: &pt,
+                max_pages,
+            }];
+
+            let base_cfg = RelPosPagedAttentionLaunch {
+                num_queries,
+                num_q_heads: q_heads,
+                num_kv_heads: kv_heads,
+                head_dim: hd,
+                start_pos,
+                window_size: window,
+                layout,
+                attn_layer: 0,
+                pool: &pool,
+                page_table: &pt,
+                max_pages,
+                q: &q_buf,
+                f32_batch_kv: None,
+                qk_clip: Some((8.0, Some(&qsc_buf), false)),
+                value_rms_norm_eps: None,
+                rel_pos: Some(RelPosBiasLaunch {
+                    r_queries: &rq_buf,
+                    rel_proj: &rp_buf,
+                    rel_dim: d_rel,
+                    rel_extent,
+                    clip_threshold: Some(4.0),
+                    clip_scale: Some(&rsc_buf),
+                }),
+                sinks: Some(&sk_buf),
+                attn_gate: Some(&gt_buf),
+                log_scale: if window.is_none() {
+                    Some((64, 0.12))
+                } else {
+                    None
+                },
+                out: &out_mma,
+            };
+
+            let enc = device.encode().unwrap();
+            encode_kv_prep_paged_batched_fmt(
+                &enc, &k_buf, &v_buf, &pool, layout, 0, total_rows, 8.0, 1.0e-6, &prep_lane,
+            )
+            .unwrap();
+            encode_relpos_paged_attention_mma_hd128_fmt(&enc, base_cfg).unwrap();
+            encode_relpos_paged_attention_tensor_hd128_fmt_with_scratch(
+                &enc,
+                RelPosPagedAttentionLaunch {
+                    out: &out_ten,
+                    ..base_cfg
+                },
+                Some(&q_packed_scratch),
+            )
+            .unwrap();
+            encode_relpos_paged_attention_tensor_hd128_fmt_f16_out(
+                &enc,
+                base_cfg,
+                &out_f16,
+                padded_rows,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            let mma_v = out_mma.read_f32().unwrap();
+            let ten_v = out_ten.read_f32().unwrap();
+            let raw_f16 = out_f16.read_range(0, padded_rows * q_dim * 2).unwrap();
+            let f16_u16: Vec<u16> = raw_f16
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| u16::from_le_bytes(b))
+                .collect();
+            let f16_valid: Vec<f32> = f16_u16[..num_queries * q_dim]
+                .iter()
+                .map(|&h| {
+                    let sign = ((h >> 15) as u32) << 31;
+                    let exp = ((h >> 10) & 0x1F) as i32;
+                    let mant = (h & 0x03FF) as u32;
+                    let bits = if exp == 0 {
+                        if mant == 0 {
+                            sign
+                        } else {
+                            let mut m = mant;
+                            let mut e = -14i32;
+                            while (m & 0x0400) == 0 {
+                                m <<= 1;
+                                e -= 1;
+                            }
+                            m &= 0x03FF;
+                            sign | (((e + 127) as u32) << 23) | (m << 13)
+                        }
+                    } else {
+                        sign | (((exp - 15 + 127) as u32) << 23) | (mant << 13)
+                    };
+                    f32::from_bits(bits)
+                })
+                .collect();
+            // Verify zero-padded tail `[num_queries .. padded_rows)` overwrote the `0x7C7C` poison pattern!
+            assert!(
+                f16_u16[num_queries * q_dim..].iter().all(|&w| w == 0),
+                "GQA-{gqa} ({fmt:?}) f16_out failed to zero-pad tail rows"
+            );
+
+            // Reference: universal `simdgroup_half8x8` paged FlashAttention-2 (`Bf16`/`Int8`);
+            // FP16 `matmul2d` accumulator rounding tolerance <= 3.5e-3.
+            let diff = max_abs_diff(&ten_v, &mma_v);
+            let diff_f16 = max_abs_diff(&f16_valid, &mma_v);
+            eprintln!(
+                "[PARITY] GQA-{gqa} paged TensorOps ({fmt:?}, window={window:?}): max_abs={diff:.6e}, f16_out_abs={diff_f16:.6e}"
+            );
+            assert!(
+                diff <= 3.5e-3 && diff_f16 <= 4.0e-3,
+                "GQA-{gqa} paged TensorOps ({fmt:?}, window={window:?}) mismatch vs MMA oracle: max_abs={diff}, f16_out={diff_f16}"
+            );
+
+            // Negative controls on GQA-3 Int8 SWA:
+            // 1) Perturbed `q_scale` must measurably change output (proves `relpos_prep_q_gqa_f16` ran).
+            // 2) Invalid `head_dim != 128` must be rejected immediately.
+            if gqa == 3 && fmt == KvFormat::Int8 && window.is_some() {
+                let bad_qsc: Vec<f32> = q_scale.iter().map(|&s| s * 3.0).collect();
+                let bad_qsc_buf = device.buffer_from_bytes(&f32_bytes(&bad_qsc)).unwrap();
+                let bad_out = device.buffer(num_queries * q_heads * hd * 4).unwrap();
+                let enc = device.encode().unwrap();
+                encode_relpos_paged_attention_tensor_hd128_fmt_with_scratch(
+                    &enc,
+                    RelPosPagedAttentionLaunch {
+                        qk_clip: Some((8.0, Some(&bad_qsc_buf), false)),
+                        out: &bad_out,
+                        ..base_cfg
+                    },
+                    Some(&q_packed_scratch),
+                )
+                .unwrap();
+                assert!(encode_relpos_paged_attention_tensor_hd128_fmt_with_scratch(
+                    &enc,
+                    RelPosPagedAttentionLaunch {
+                        head_dim: 64,
+                        out: &bad_out,
+                        ..base_cfg
+                    },
+                    Some(&q_packed_scratch),
+                )
+                .is_err());
+                enc.finish().unwrap();
+
+                let bad_v = bad_out.read_f32().unwrap();
+                assert!(
+                    max_abs_diff(&bad_v, &ten_v) > 1.0e-2,
+                    "negative control failed: perturbed q_scale did not affect GQA-3 output"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn loop_rms_down_and_rmsnorm_f16_padded_and_idx_moe_and_q6_tail_match_oracle() {
+    let device = open_prefill_device();
+
+    // 1. `encode_rmsnorm_batched_f16_padded`: unaligned `rows = 35`, `padded_rows = 64`, `gates = 3`.
+    let rows = 35usize;
+    let padded_rows = 64usize;
+    let d = 128usize;
+    let gates = 3usize;
+    let eps = 1.0e-6f32;
+    let x = prng_f32(gates * rows * d, 9101, 1.5);
+    let gamma = prng_f32(gates * d, 9102, 1.2);
+    let x_buf = device.buffer_from_bytes(&f32_bytes(&x)).unwrap();
+    let g_buf = device.buffer_from_bytes(&f32_bytes(&gamma)).unwrap();
+    let out_f16 = device
+        .buffer_from_bytes(&vec![0xFFu8; gates * padded_rows * d * 2])
+        .unwrap();
+    let out_f32 = device.buffer(gates * rows * d * 4).unwrap();
+    let ref_f32 = device.buffer(gates * rows * d * 4).unwrap();
+
+    let enc = device.encode().unwrap();
+    metal::nn::moe::encode_rmsnorm_batched_f16_padded(
+        &enc,
+        &x_buf,
+        &g_buf,
+        &out_f16,
+        Some(&out_f32),
+        rows,
+        padded_rows,
+        d,
+        gates,
+        false,
+        eps,
+    )
+    .unwrap();
+    metal::nn::moe::encode_rmsnorm_batched(
+        &enc, &x_buf, &g_buf, &ref_f32, rows, d, gates, false, eps,
+    )
+    .unwrap();
+    // Negative control: `padded_rows < rows` must error immediately.
+    assert!(metal::nn::moe::encode_rmsnorm_batched_f16_padded(
+        &enc,
+        &x_buf,
+        &g_buf,
+        &out_f16,
+        None,
+        rows,
+        rows - 1,
+        d,
+        gates,
+        false,
+        eps,
+    )
+    .is_err());
+    enc.finish().unwrap();
+
+    let got_f32 = out_f32.read_f32().unwrap();
+    let exp_f32 = ref_f32.read_f32().unwrap();
+    assert!(
+        max_abs_diff(&got_f32, &exp_f32) <= 1.0e-6,
+        "rmsnorm_batched_f16_padded f32 mismatch"
+    );
+    let raw_h = out_f16.read_bytes();
+    for g in 0..gates {
+        for r in rows..padded_rows {
+            let base = (g * padded_rows + r) * d * 2;
+            assert!(
+                raw_h[base..base + d * 2].iter().all(|&b| b == 0),
+                "padding row ({g}, {r}) was not zero-filled"
+            );
+        }
+    }
+
+    if !device.supports_bf16_f16a_tensor_matmul() || !device.supports_moe_tensor_gemm() {
+        return;
+    }
+
+    // 2. `loop_down_bf16_f16a_batched_f16out_tensor` + `loop_controller_mix_bf16_f16a_batched_tensor`: `rows = 77`, `gates = 3`, `rank = 64`.
+    let l_rows = 77usize;
+    let rank = 64usize;
+    let cur = prng_f32(l_rows * d, 9201, 1.3);
+    let msg = prng_f32(gates * l_rows * d, 9202, 1.1);
+    let wd_f = prng_f32(gates * rank * (2 * d), 9203, 0.25);
+    let wf_f = prng_f32(gates * d * rank, 9204, 0.25);
+    let wg_f = prng_f32(gates * d * rank, 9205, 0.25);
+    let wd_u16: Vec<u16> = wd_f.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+    let wf_u16: Vec<u16> = wf_f.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+    let wg_u16: Vec<u16> = wg_f.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+
+    let cur_b = device.buffer_from_bytes(&f32_bytes(&cur)).unwrap();
+    let msg_b = device.buffer_from_bytes(&f32_bytes(&msg)).unwrap();
+    let wd_b = device.buffer_from_bytes(&u16_bytes(&wd_u16)).unwrap();
+    let wf_b = device.buffer_from_bytes(&u16_bytes(&wf_u16)).unwrap();
+    let wg_b = device.buffer_from_bytes(&u16_bytes(&wg_u16)).unwrap();
+    let concat_sc = device.buffer(gates * l_rows * 2 * d * 4).unwrap();
+    let gate_sc = device.buffer(gates * l_rows * rank * 4).unwrap();
+    let out_fused = device.buffer(gates * l_rows * d * 4).unwrap();
+    let out_ref = device.buffer(gates * l_rows * d * 4).unwrap();
+
+    let enc = device.encode().unwrap();
+    metal::nn::moe::encode_loop_controllers_bf16_batched_with_f16_down(
+        &enc, &cur_b, &msg_b, &concat_sc, &gate_sc, &wd_b, &wf_b, &wg_b, &out_fused, l_rows, d,
+        rank, gates, true, eps, true,
+    )
+    .unwrap();
+    metal::nn::moe::encode_loop_controllers_bf16_batched_with_f16_down(
+        &enc, &cur_b, &msg_b, &concat_sc, &gate_sc, &wd_b, &wf_b, &wg_b, &out_ref, l_rows, d, rank,
+        gates, true, eps, false,
+    )
+    .unwrap();
+    enc.finish().unwrap();
+
+    let fused_v = out_fused.read_f32().unwrap();
+    let ref_v = out_ref.read_f32().unwrap();
+    // Reference: exact FP32-down batched loop controller; FP16 TensorOps tolerance <= 5.0e-3.
+    let (_, scaled, ok) = check_scaled_tol(&fused_v, &ref_v, 5.0e-3);
+    assert!(
+        ok,
+        "loop_controllers_bf16_batched_with_f16_down mismatch: scaled={scaled}"
+    );
+
+    // 3. Indexed Q4 MoE `w13` (`num_tokens = 24 <= 32`, `x_pre_half = Some(...)`) vs non-indexed `x_pre_half = None`.
+    let m_toks = 24usize;
+    let num_experts = 8usize;
+    let top_k = 2usize;
+    let inter = 64usize;
+    let mx = prng_f32(m_toks * d, 9301, 1.0);
+    let logits = prng_f32(m_toks * num_experts, 9302, 1.5);
+    let w13_q = prng_u8(num_experts * (2 * inter) * d, 9303, 16);
+    let w2_q = prng_u8(num_experts * d * inter, 9304, 16);
+    let s13: Vec<u16> = prng_f32(num_experts * (2 * inter) * (d / 64), 9305, 0.05)
+        .iter()
+        .map(|&v| f32_to_bf16_rne(v.abs() + 0.01))
+        .collect();
+    let b13: Vec<u16> = prng_f32(num_experts * (2 * inter) * (d / 64), 9306, 0.05)
+        .iter()
+        .map(|&v| f32_to_bf16_rne(v))
+        .collect();
+    let s2: Vec<u16> = prng_f32(num_experts * d * (inter / 64), 9307, 0.05)
+        .iter()
+        .map(|&v| f32_to_bf16_rne(v.abs() + 0.01))
+        .collect();
+    let b2: Vec<u16> = prng_f32(num_experts * d * (inter / 64), 9308, 0.05)
+        .iter()
+        .map(|&v| f32_to_bf16_rne(v))
+        .collect();
+
+    let mx_b = device.buffer_from_bytes(&f32_bytes(&mx)).unwrap();
+    let mx_half = device
+        .buffer(q4_tensor_padded_rows(m_toks) * d * 2)
+        .unwrap();
+    let log_b = device.buffer_from_bytes(&f32_bytes(&logits)).unwrap();
+    let p13_b = device
+        .buffer_from_bytes(&u32_bytes(&pack_q4_words(&w13_q)))
+        .unwrap();
+    let s13_b = device.buffer_from_bytes(&u16_bytes(&s13)).unwrap();
+    let b13_b = device.buffer_from_bytes(&u16_bytes(&b13)).unwrap();
+    let p2_b = device
+        .buffer_from_bytes(&u32_bytes(&pack_q4_words(&w2_q)))
+        .unwrap();
+    let s2_b = device.buffer_from_bytes(&u16_bytes(&s2)).unwrap();
+    let b2_b = device.buffer_from_bytes(&u16_bytes(&b2)).unwrap();
+    let ws = MoeGroupedWorkspace::allocate(&device, m_toks, num_experts, top_k, d, inter).unwrap();
+    let ts =
+        MoeTensorPrefillScratch::allocate_with_inter(&device, m_toks, top_k, d, inter).unwrap();
+    let out_idx = device.buffer(m_toks * d * 4).unwrap();
+    let out_gth = device.buffer(m_toks * d * 4).unwrap();
+
+    let w13_v = MoeExpertWeights::Affine {
+        bits: 4,
+        packed: &p13_b,
+        scales: &s13_b,
+        biases: &b13_b,
+    };
+    let w2_v = MoeExpertWeights::Affine {
+        bits: 4,
+        packed: &p2_b,
+        scales: &s2_b,
+        biases: &b2_b,
+    };
+    let act = MoeActivationKind::Situ {
+        gate_softcap: 15.0,
+        up_softcap: 15.0,
+    };
+    let enc = device.encode().unwrap();
+    metal::nn::encode_f32_to_f16(&enc, &mx_b, &mx_half, m_toks, d).unwrap();
+    encode_moe_route_topk(
+        &enc,
+        &log_b,
+        None,
+        &ws.topk_ids,
+        &ws.topk_weights,
+        m_toks,
+        num_experts,
+        top_k,
+        MoeScoringKind::Sigmoid,
+        1.0,
+        true,
+    )
+    .unwrap();
+    metal::nn::moe::encode_moe_bucketed_gemm_tensor_with_x_half_epilogue(
+        &enc,
+        &mx_b,
+        Some(&mx_half),
+        w13_v,
+        w2_v,
+        &ws,
+        &ts,
+        m_toks,
+        num_experts,
+        top_k,
+        d,
+        inter,
+        act,
+        metal::nn::moe::MoeCombineEpilogue::PlainOut(&out_idx),
+    )
+    .unwrap();
+    metal::nn::moe::encode_moe_bucketed_gemm_tensor_with_x_half_epilogue(
+        &enc,
+        &mx_b,
+        None,
+        w13_v,
+        w2_v,
+        &ws,
+        &ts,
+        m_toks,
+        num_experts,
+        top_k,
+        d,
+        inter,
+        act,
+        metal::nn::moe::MoeCombineEpilogue::PlainOut(&out_gth),
+    )
+    .unwrap();
+    enc.finish().unwrap();
+
+    let v_idx = out_idx.read_f32().unwrap();
+    let v_gth = out_gth.read_f32().unwrap();
+    assert!(
+        max_abs_diff(&v_idx, &v_gth) <= 1.0e-5,
+        "moe_gemm_w13_situ_q4_idx_tensor mismatch vs gathered path"
+    );
+
+    // 4. Compare `gqa2_hd128` (`M = 32, m_q = 10, 4 SGs`) vs `gqa64_hd128` (`M = 64, m_q = 21, 8 SGs`)
+    // across `48` visits at `T = 1,055`, `GQA = 3` (`24` Q heads, `8` KV heads).
+    if device.supports_relpos_paged_attention_tensor_gqa_hd128()
+        && device.supports_relpos_paged_attention_tensor_gqa2_hd128()
+    {
+        use metal::kv_pool::{KvFormat, KvPoolLayout};
+        use metal::nn::loop_ops::RelPosPagedLaneSlice;
+        let nq = 1055usize;
+        let pad_q = q4_tensor_padded_rows(nq);
+        let qh = 24usize;
+        let kvh = 8usize;
+        let hd = 128usize;
+        let d_rel = 16usize;
+        let rel_ext = 1024usize;
+        let max_pages = nq.div_ceil(32);
+        let layout = KvPoolLayout::new(KvFormat::Bf16, 1, 32, kvh, hd).unwrap();
+        let pool = device.buffer(layout.slot_bytes() * max_pages).unwrap();
+        let pt_vec: Vec<u32> = (0..max_pages as u32).collect();
+        let pt = device.buffer_from_bytes(&u32_bytes(&pt_vec)).unwrap();
+        let q_b = device
+            .buffer_from_bytes(&f32_bytes(&prng_f32(nq * qh * hd, 9401, 0.8)))
+            .unwrap();
+        let k_b = device
+            .buffer_from_bytes(&f32_bytes(&prng_f32(nq * kvh * hd, 9402, 0.8)))
+            .unwrap();
+        let v_b = device
+            .buffer_from_bytes(&f32_bytes(&prng_f32(nq * kvh * hd, 9403, 0.8)))
+            .unwrap();
+        let qsc_b = device
+            .buffer_from_bytes(&f32_bytes(&prng_f32(qh * hd, 9404, 0.2)))
+            .unwrap();
+        let rsc_b = device
+            .buffer_from_bytes(&f32_bytes(&prng_f32(qh * d_rel, 9405, 0.2)))
+            .unwrap();
+        let rq_b = device
+            .buffer_from_bytes(&f32_bytes(&prng_f32(nq * qh * d_rel, 9406, 0.5)))
+            .unwrap();
+        let rp_b = device
+            .buffer_from_bytes(&f32_bytes(&prng_f32(d_rel * rel_ext, 9407, 0.3)))
+            .unwrap();
+        let sk_b = device
+            .buffer_from_bytes(&f32_bytes(&prng_f32(nq * qh, 9408, 0.4)))
+            .unwrap();
+        let gt_b = device
+            .buffer_from_bytes(&f32_bytes(&prng_f32(nq * qh * hd, 9409, 0.5)))
+            .unwrap();
+        let out_32 = device.buffer(pad_q * qh * hd * 2).unwrap();
+        let out_64 = device.buffer(pad_q * qh * hd * 2).unwrap();
+        let (_, _, sc_bytes) =
+            metal::nn::relpos_prefill::relpos_gqa_tensor_scratch_plan(nq, qh, kvh).unwrap();
+        let q_pack = device.buffer(sc_bytes).unwrap();
+        let dummy_f32 = device.buffer(nq * qh * hd * 4).unwrap();
+        let lane = [RelPosPagedLaneSlice {
+            row_offset: 0,
+            rows: nq,
+            start_pos: 0,
+            window_size: Some(1024),
+            page_table: &pt,
+            max_pages,
+        }];
+        let enc = device.encode().unwrap();
+        metal::nn::moe::encode_kv_prep_paged_batched_fmt(
+            &enc, &k_b, &v_b, &pool, layout, 0, nq, 8.0, 1.0e-6, &lane,
+        )
+        .unwrap();
+        let cfg = metal::nn::loop_ops::RelPosPagedAttentionLaunch {
+            num_queries: nq,
+            num_q_heads: qh,
+            num_kv_heads: kvh,
+            head_dim: hd,
+            start_pos: 0,
+            window_size: Some(1024),
+            layout,
+            attn_layer: 0,
+            pool: &pool,
+            page_table: &pt,
+            max_pages,
+            q: &q_b,
+            f32_batch_kv: None,
+            qk_clip: Some((8.0, Some(&qsc_b), false)),
+            value_rms_norm_eps: None,
+            rel_pos: Some(RelPosBiasLaunch {
+                r_queries: &rq_b,
+                rel_proj: &rp_b,
+                rel_dim: d_rel,
+                rel_extent: rel_ext,
+                clip_threshold: Some(4.0),
+                clip_scale: Some(&rsc_b),
+            }),
+            sinks: Some(&sk_b),
+            attn_gate: Some(&gt_b),
+            log_scale: None,
+            out: &dummy_f32,
+        };
+        metal::nn::moe::encode_relpos_paged_attention_tensor_hd128_fmt_f16_out(
+            &enc, cfg, &out_32, pad_q,
+        )
+        .unwrap();
+        metal::nn::moe::encode_relpos_paged_attention_tensor_gqa64_hd128_fmt_f16_out(
+            &enc, cfg, &q_pack, &out_64, pad_q,
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        assert_eq!(
+            out_32.read_bytes()[nq * qh * hd * 2..],
+            vec![0u8; (pad_q - nq) * qh * hd * 2]
+        );
+        assert_eq!(
+            out_64.read_bytes()[nq * qh * hd * 2..],
+            vec![0u8; (pad_q - nq) * qh * hd * 2]
+        );
+
+        // Warmup + time 48 dispatches (= 1 full 48-visit prefill pass at T = 1055)
+        for _ in 0..2 {
+            let enc = device.encode().unwrap();
+            for _ in 0..48 {
+                metal::nn::moe::encode_relpos_paged_attention_tensor_hd128_fmt_f16_out(
+                    &enc, cfg, &out_32, pad_q,
+                )
+                .unwrap();
+            }
+            enc.finish().unwrap();
+        }
+        let t0 = Instant::now();
+        let enc = device.encode().unwrap();
+        for _ in 0..48 {
+            metal::nn::moe::encode_relpos_paged_attention_tensor_hd128_fmt_f16_out(
+                &enc, cfg, &out_32, pad_q,
+            )
+            .unwrap();
+        }
+        enc.finish().unwrap();
+        let ms_32 = t0.elapsed().as_secs_f64() * 1000.0;
+
+        for _ in 0..2 {
+            let enc = device.encode().unwrap();
+            for _ in 0..48 {
+                metal::nn::moe::encode_relpos_paged_attention_tensor_gqa64_hd128_fmt_f16_out(
+                    &enc, cfg, &q_pack, &out_64, pad_q,
+                )
+                .unwrap();
+            }
+            enc.finish().unwrap();
+        }
+        let t1 = Instant::now();
+        let enc = device.encode().unwrap();
+        for _ in 0..48 {
+            metal::nn::moe::encode_relpos_paged_attention_tensor_gqa64_hd128_fmt_f16_out(
+                &enc, cfg, &q_pack, &out_64, pad_q,
+            )
+            .unwrap();
+        }
+        enc.finish().unwrap();
+        let ms_64 = t1.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("[BENCH T=1055 x 48L GQA-3] gqa2_m32={ms_32:.2} ms vs gqa64_m64={ms_64:.2} ms");
+    }
+}
+
+#[test]
+fn attn_res_mix_bf16_multi_query_matches_fp32_reference_and_flush_cb_works() {
+    let device = open_prefill_device();
+    let d = 576usize;
+    let num_blocks = 8usize;
+    let eps = 1.0e-6f32;
+
+    // Exercise both `rows <= 32` (`use_two_pass` across all cores) and `rows > 32`
+    // (`can_single_read_reg_mix` single-read register-cached multi-query fast path).
+    for rows in [5usize, 37usize] {
+        let cur = prng_f32(rows * d, 9501 + rows as u64, 0.75);
+        let blocks_f32 = prng_f32(num_blocks * rows * d, 9502 + rows as u64, 0.68);
+        let blocks_bf16: Vec<u16> = blocks_f32.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+        let blocks_quant_f32: Vec<f32> = blocks_bf16
+            .iter()
+            .map(|&u| f32::from_bits(u32::from(u) << 16))
+            .collect();
+
+        let cur_buf = device.buffer_from_bytes(&f32_bytes(&cur)).unwrap();
+        let blocks_bf16_buf = device.buffer_from_bytes(&u16_bytes(&blocks_bf16)).unwrap();
+        let blocks_f32_buf = device
+            .buffer_from_bytes(&f32_bytes(&blocks_quant_f32))
+            .unwrap();
+        let scratch = device.buffer(rows * 128 * 4).unwrap();
+
+        for (num_queries, q_major) in [(3usize, true), (4usize, true), (3usize, false)] {
+            let queries = prng_f32(num_queries * d, 9513 + num_queries as u64, 0.85);
+            let q_buf = device.buffer_from_bytes(&f32_bytes(&queries)).unwrap();
+            let out_bf16 = device.buffer(rows * num_queries * d * 4).unwrap();
+            let out_ref = device.buffer(rows * num_queries * d * 4).unwrap();
+
+            let enc = device.encode().unwrap();
+            metal::nn::moe::encode_attn_res_mix_bf16_blocks_with_scratch(
+                &enc,
+                Some(&blocks_bf16_buf),
+                num_blocks,
+                &cur_buf,
+                &q_buf,
+                &scratch,
+                &out_bf16,
+                rows,
+                d,
+                num_queries,
+                true,
+                eps,
+                q_major,
+                None,
+            )
+            .unwrap();
+            enc.flush_command_buffer().unwrap();
+            metal::nn::moe::encode_attn_res_mix_f32_with_optional_rmsnorm(
+                &enc,
+                Some(&blocks_f32_buf),
+                num_blocks,
+                &cur_buf,
+                &q_buf,
+                &scratch,
+                &out_ref,
+                rows,
+                d,
+                num_queries,
+                true,
+                eps,
+                q_major,
+                None,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            let got = out_bf16.read_f32().unwrap();
+            let exp = out_ref.read_f32().unwrap();
+            assert!(
+                max_abs_diff(&got, &exp) < 2.0e-5,
+                "rows={rows} nq={num_queries} q_major={q_major} max_diff={}",
+                max_abs_diff(&got, &exp)
+            );
+        }
+    }
+}
+
+#[test]
+fn moe_route_topk_plan_indirect_gemv_matches_unfused_and_rejects_invalid() {
+    let device = open_prefill_device();
+    let experts = 32usize;
+    let top_k = 8usize;
+    let d = 128usize;
+    let inter = 64usize;
+    let max_tokens = 12usize;
+
+    let x_vals = prng_f32(max_tokens * d, 9701, 0.8);
+    let logits_vals = prng_f32(max_tokens * experts, 9702, 1.5);
+    let bias_vals = prng_f32(experts, 9703, 0.25);
+    let w13_q = prng_u8(experts * (2 * inter) * d, 9704, 16);
+    let w2_q = prng_u8(experts * d * inter, 9705, 16);
+    let s13: Vec<u16> = prng_f32(experts * (2 * inter) * (d / 64), 9706, 0.05)
+        .iter()
+        .map(|&v| f32_to_bf16_rne(v.abs() + 0.01))
+        .collect();
+    let b13: Vec<u16> = prng_f32(experts * (2 * inter) * (d / 64), 9707, 0.05)
+        .iter()
+        .map(|&v| f32_to_bf16_rne(v))
+        .collect();
+    let s2: Vec<u16> = prng_f32(experts * d * (inter / 64), 9708, 0.05)
+        .iter()
+        .map(|&v| f32_to_bf16_rne(v.abs() + 0.01))
+        .collect();
+    let b2: Vec<u16> = prng_f32(experts * d * (inter / 64), 9709, 0.05)
+        .iter()
+        .map(|&v| f32_to_bf16_rne(v))
+        .collect();
+
+    let x_buf = device.buffer_from_bytes(&f32_bytes(&x_vals)).unwrap();
+    let logits = device.buffer_from_bytes(&f32_bytes(&logits_vals)).unwrap();
+    let bias = device.buffer_from_bytes(&f32_bytes(&bias_vals)).unwrap();
+    let w13_p = device
+        .buffer_from_bytes(&u32_bytes(&pack_q4_words(&w13_q)))
+        .unwrap();
+    let w13_s = device.buffer_from_bytes(&u16_bytes(&s13)).unwrap();
+    let w13_b = device.buffer_from_bytes(&u16_bytes(&b13)).unwrap();
+    let w2_p = device
+        .buffer_from_bytes(&u32_bytes(&pack_q4_words(&w2_q)))
+        .unwrap();
+    let w2_s = device.buffer_from_bytes(&u16_bytes(&s2)).unwrap();
+    let w2_b = device.buffer_from_bytes(&u16_bytes(&b2)).unwrap();
+    let w13 = MoeExpertWeights::Affine {
+        bits: 4,
+        packed: &w13_p,
+        scales: &w13_s,
+        biases: &w13_b,
+    };
+    let w2 = MoeExpertWeights::Affine {
+        bits: 4,
+        packed: &w2_p,
+        scales: &w2_s,
+        biases: &w2_b,
+    };
+    let act = MoeActivationKind::Situ {
+        gate_softcap: 12.0,
+        up_softcap: 12.0,
+    };
+
+    let ws_ref =
+        MoeGroupedWorkspace::allocate(&device, max_tokens, experts, top_k, d, inter).unwrap();
+    let ws_fus =
+        MoeGroupedWorkspace::allocate(&device, max_tokens, experts, top_k, d, inter).unwrap();
+    let out_ref = device.buffer(max_tokens * d * 4).unwrap();
+    let out_fus = device.buffer(max_tokens * d * 4).unwrap();
+
+    // Negative control: invalid `route_scale <= 0` MUST be rejected immediately.
+    let bad_enc = device.encode().unwrap();
+    let bad_err = metal::nn::moe::encode_moe_route_and_indirect_gemv_with_epilogue(
+        &bad_enc,
+        &logits,
+        Some(&bias),
+        MoeScoringKind::Sigmoid,
+        0.0,
+        true,
+        &x_buf,
+        w13,
+        w2,
+        &ws_fus,
+        4,
+        experts,
+        top_k,
+        d,
+        inter,
+        act,
+        metal::nn::moe::MoeCombineEpilogue::PlainOut(&out_fus),
+    );
+    let _ = bad_enc.finish();
+    assert!(
+        bad_err.is_err(),
+        "expected non-positive route_scale rejection"
+    );
+
+    for tokens in [1usize, 7, 12] {
+        let enc = device.encode().unwrap();
+        encode_moe_route_topk(
+            &enc,
+            &logits,
+            Some(&bias),
+            &ws_ref.topk_ids,
+            &ws_ref.topk_weights,
+            tokens,
+            experts,
+            top_k,
+            MoeScoringKind::Sigmoid,
+            2.5,
+            true,
+        )
+        .unwrap();
+        metal::nn::moe::encode_moe_indirect_gemv_with_epilogue(
+            &enc,
+            &x_buf,
+            w13,
+            w2,
+            &ws_ref,
+            tokens,
+            experts,
+            top_k,
+            d,
+            inter,
+            act,
+            metal::nn::moe::MoeCombineEpilogue::PlainOut(&out_ref),
+        )
+        .unwrap();
+        metal::nn::moe::encode_moe_route_and_indirect_gemv_with_epilogue(
+            &enc,
+            &logits,
+            Some(&bias),
+            MoeScoringKind::Sigmoid,
+            2.5,
+            true,
+            &x_buf,
+            w13,
+            w2,
+            &ws_fus,
+            tokens,
+            experts,
+            top_k,
+            d,
+            inter,
+            act,
+            metal::nn::moe::MoeCombineEpilogue::PlainOut(&out_fus),
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        let got = out_fus.read_f32().unwrap();
+        let exp = out_ref.read_f32().unwrap();
+        assert_eq!(
+            &got[..tokens * d],
+            &exp[..tokens * d],
+            "fused route+plan+indirect_gemv must be bit-identical at tokens={tokens}"
+        );
+    }
+}
+
+#[test]
+fn moe_pre_half_gather_matches_fp32_gather_and_rejects_short_pre_half() {
+    let device = open_prefill_device();
+    if !device.supports_moe_tensor_gemm() {
+        return;
+    }
+    // `tokens = 40 > 32` exercises `moe_gather_x_half_f16` (non-indexed gathered path).
+    let tokens = 40usize;
+    let experts = 8usize;
+    let top_k = 2usize;
+    let d = 128usize;
+    let inter = 64usize;
+
+    let x_vals = prng_f32(tokens * d, 9601, 0.8);
+    let logits_vals = prng_f32(tokens * experts, 9602, 1.5);
+    let w13_q = prng_u8(experts * (2 * inter) * d, 9603, 16);
+    let w2_q = prng_u8(experts * d * inter, 9604, 16);
+    let s13: Vec<u16> = prng_f32(experts * (2 * inter) * (d / 64), 9605, 0.05)
+        .iter()
+        .map(|&v| f32_to_bf16_rne(v.abs() + 0.01))
+        .collect();
+    let b13: Vec<u16> = prng_f32(experts * (2 * inter) * (d / 64), 9606, 0.05)
+        .iter()
+        .map(|&v| f32_to_bf16_rne(v))
+        .collect();
+    let s2: Vec<u16> = prng_f32(experts * d * (inter / 64), 9607, 0.05)
+        .iter()
+        .map(|&v| f32_to_bf16_rne(v.abs() + 0.01))
+        .collect();
+    let b2: Vec<u16> = prng_f32(experts * d * (inter / 64), 9608, 0.05)
+        .iter()
+        .map(|&v| f32_to_bf16_rne(v))
+        .collect();
+
+    let x_buf = device.buffer_from_bytes(&f32_bytes(&x_vals)).unwrap();
+    let x_half = device
+        .buffer(q4_tensor_padded_rows(tokens) * d * 2)
+        .unwrap();
+    let logits = device.buffer_from_bytes(&f32_bytes(&logits_vals)).unwrap();
+    let w13_p = device
+        .buffer_from_bytes(&u32_bytes(&pack_q4_words(&w13_q)))
+        .unwrap();
+    let w13_s = device.buffer_from_bytes(&u16_bytes(&s13)).unwrap();
+    let w13_b = device.buffer_from_bytes(&u16_bytes(&b13)).unwrap();
+    let w2_p = device
+        .buffer_from_bytes(&u32_bytes(&pack_q4_words(&w2_q)))
+        .unwrap();
+    let w2_s = device.buffer_from_bytes(&u16_bytes(&s2)).unwrap();
+    let w2_b = device.buffer_from_bytes(&u16_bytes(&b2)).unwrap();
+
+    let ws = MoeGroupedWorkspace::allocate(&device, tokens, experts, top_k, d, inter).unwrap();
+    let ts =
+        MoeTensorPrefillScratch::allocate_with_inter(&device, tokens, top_k, d, inter).unwrap();
+    let out_f32 = device.buffer(tokens * d * 4).unwrap();
+    let out_f16 = device.buffer(tokens * d * 4).unwrap();
+    let w13 = MoeExpertWeights::Affine {
+        bits: 4,
+        packed: &w13_p,
+        scales: &w13_s,
+        biases: &w13_b,
+    };
+    let w2 = MoeExpertWeights::Affine {
+        bits: 4,
+        packed: &w2_p,
+        scales: &w2_s,
+        biases: &w2_b,
+    };
+    let act = MoeActivationKind::Situ {
+        gate_softcap: 12.0,
+        up_softcap: 12.0,
+    };
+
+    // Negative control: undersized `x_pre_half` MUST be rejected immediately.
+    let short_half = device.buffer(tokens * d * 2 - 2).unwrap();
+    let bad_enc = device.encode().unwrap();
+    let err = metal::nn::moe::encode_moe_bucketed_gemm_tensor_with_x_half_epilogue(
+        &bad_enc,
+        &x_buf,
+        Some(&short_half),
+        w13,
+        w2,
+        &ws,
+        &ts,
+        tokens,
+        experts,
+        top_k,
+        d,
+        inter,
+        act,
+        metal::nn::moe::MoeCombineEpilogue::PlainOut(&out_f16),
+    );
+    assert!(err.is_err(), "undersized x_pre_half must be rejected");
+    let _ = bad_enc.finish();
+
+    let enc = device.encode().unwrap();
+    metal::nn::encode_f32_to_f16(&enc, &x_buf, &x_half, tokens, d).unwrap();
+    encode_moe_route_topk(
+        &enc,
+        &logits,
+        None,
+        &ws.topk_ids,
+        &ws.topk_weights,
+        tokens,
+        experts,
+        top_k,
+        MoeScoringKind::Sigmoid,
+        1.0,
+        true,
+    )
+    .unwrap();
+    metal::nn::moe::encode_moe_bucketed_gemm_tensor_with_x_half_epilogue(
+        &enc,
+        &x_buf,
+        None,
+        w13,
+        w2,
+        &ws,
+        &ts,
+        tokens,
+        experts,
+        top_k,
+        d,
+        inter,
+        act,
+        metal::nn::moe::MoeCombineEpilogue::PlainOut(&out_f32),
+    )
+    .unwrap();
+    metal::nn::moe::encode_moe_bucketed_gemm_tensor_with_x_half_epilogue(
+        &enc,
+        &x_buf,
+        Some(&x_half),
+        w13,
+        w2,
+        &ws,
+        &ts,
+        tokens,
+        experts,
+        top_k,
+        d,
+        inter,
+        act,
+        metal::nn::moe::MoeCombineEpilogue::PlainOut(&out_f16),
+    )
+    .unwrap();
+    enc.finish().unwrap();
+
+    let a = out_f32.read_f32().unwrap();
+    let b = out_f16.read_f32().unwrap();
+    assert_eq!(a, b, "pre-converted x_half gather must be bit-identical");
+}

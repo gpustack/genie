@@ -1,0 +1,64 @@
+# genie per-machine kernel selection
+#
+# The primary routing table. Each section is one machine: the device
+# architecture the section matches, the Metal version the section needs, and
+# the kernels that machine runs instead of the shipped path.
+#
+# The section a machine matches is the one whose architecture and Metal
+# version are both the machine's own. A machine that matches no section is
+# resolved by the fallback instead: the newest kernel set its own Metal
+# version supports, which on Metal 4 is the row kernel and the tensor kernel
+# and on Metal 3 is the row kernel alone. A machine whose section names no
+# kernel for a family keeps that family's shipped kernel.
+#
+# The routing is resolved once, when the device opens, and it is held for the
+# life of the process. The resolution is over the device's two facts and not
+# over a model, so a model that arrives later is routed the same way.
+#
+# The two facts a section names are read from the device. The architecture is
+# the highest architecture family the device reports, which is the chip's own
+# generation. The Metal version is the highest Metal version family the
+# device reports, which is the software stack it runs. A kernel needs both:
+# the Metal 4 tensor operations need the Metal version that carries them, and
+# only a chip with the matrix units can run them.
+#
+# The family sidecar of a kernel is the secondary gate. A kernel the sidecar
+# excludes does not run on the machine even when this table names it, and a
+# kernel this table does not name does not run on the machine even when the
+# sidecar admits it.
+#
+# format:
+#   machine <architecture> <metal-version>
+#     kernel <stem>
+#
+# The M5 Max reports the apple10 architecture and the metal4 version. It is
+# the machine whose matrix units the tensor kernel needs, and the machine the
+# simdgroup-per-row kernel was measured on.
+#
+# The M2 Ultra reports the apple8 architecture and the metal4 version.
+# The row kernel is faster on decode there, so the row kernel routes to it.
+# The M2 Ultra does not run the tensor kernel: that library needs the Metal 4
+# matrix units, which only the M5 carries.
+#
+# The block's half-operand kernel is named here too. The M2 Ultra runs the
+# direct-lane-load half-operand simdgroup-matrix schedule (`r64c64t128`) for
+# wide prefill projections while keeping narrow GDN gates in exact float32.
+#
+# The M5 Max is not routed here. Its own path is the tensor kernel, and this
+# round does not touch it.
+
+machine apple10 metal4
+  kernel nn_linear_tensor
+  kernel nn_linear_row
+  kernel nn_mlp_fused
+
+machine apple8 metal4
+  kernel nn_linear_row
+  kernel nn_linear_half
+  kernel nn_mlp_fused
+
+# Apple9 (M3/M4) on Metal 4 does not carry Apple10 matrix units. Pin it
+# explicitly to the simdgroup-per-row decode kernel and baseline block MMA
+# so it never attempts to load or dispatch `nn_linear_tensor`.
+machine apple9 metal4
+  kernel nn_linear_row

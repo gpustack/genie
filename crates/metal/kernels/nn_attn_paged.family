@@ -1,0 +1,10 @@
+# Supported GPU families for kernel nn_attn_paged.
+#
+# Uses baseline compute features and simdgroup reductions, which every
+# Apple Silicon GPU family supports.
+apple7
+apple8
+apple9
+apple10
+apple11
+mac2

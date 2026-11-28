@@ -1,0 +1,14 @@
+# Supported GPU families for kernel scale.
+#
+# This is a declaration committed with the kernel, not a reading of the build
+# machine's device. `hack/build-metallib.sh` generates the selection table from
+# these sidecars so two machines produce the same table from the same tree.
+#
+# Names are Metal GPU family names without the `MTLGPUFamily` prefix, as
+# declared in `MTLDevice.h`. The kernel uses only baseline compute features.
+apple7
+apple8
+apple9
+apple10
+apple11
+mac2

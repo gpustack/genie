@@ -1,0 +1,15 @@
+# This kernel is compiled into the tensor library.
+#
+# `hack/build-metallib.sh` reads this marker and puts the kernel's source into
+# `genie-tensor.metallib` rather than into `genie.metallib`. The two libraries
+# are separate because the Metal driver compiles a library's functions when the
+# library is loaded, and a device without the M5's matrix units may not be able
+# to compile a function that uses the Metal 4 tensor operations. A library that
+# carried such a function could fail to load as a whole, which would leave the
+# device with no kernels at all.
+#
+# So the tensor library is loaded only when the device reports a family the
+# kernel's sidecar declares, and every other device loads only the main
+# library. The M2 Ultra reports `mac2`, so it never loads this one.
+#
+# The marker holds no values. Its presence is the declaration.

@@ -1,0 +1,11 @@
+# Supported GPU families for kernel nn_fwht32.
+#
+# Block-32 register-only Walsh-Hadamard transform (5 simd_shuffle_xor stages,
+# zero threadgroup SRAM) for online two-sided incoherence processing.
+# Uses only baseline Apple Silicon SIMD shuffle compute features.
+apple7
+apple8
+apple9
+apple10
+apple11
+mac2

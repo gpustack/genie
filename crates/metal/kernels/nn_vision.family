@@ -1,0 +1,18 @@
+# Supported GPU families for kernel nn_vision.
+#
+# This is a declaration committed with the kernel, not a reading of the build
+# machine's device. `hack/build-metallib.sh` generates the selection table from
+# these sidecars so two machines produce the same table from the same tree.
+#
+# The visual primitives are plain f32 arithmetic: LayerNorm is a mean and a
+# variance, both GELUs are `exp`/`tanh`/`erf`, the axial rotary is `sin`/`cos`
+# with a `pow`, and the segment attention is `fma` plus `exp`. No matrix
+# intrinsic, no optional feature, and no wider float. The family set therefore
+# matches the other sidecars exactly, and if one of those moves this one moves
+# with it rather than being justified separately.
+apple7
+apple8
+apple9
+apple10
+apple11
+mac2

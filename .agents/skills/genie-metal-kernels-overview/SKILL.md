@@ -1,0 +1,139 @@
+---
+name: genie-metal-kernels-overview
+description: >-
+  Genie's living Apple Silicon Metal GPU Hardware Knowledge Base (hw_kb) and
+  kernel optimization overview. Organized strictly by kernel mechanism and
+  Apple Silicon hardware family (model-agnostic). Use whenever reading,
+  writing, debugging, profiling, routing, or optimizing Genie Metal / Metal 4
+  kernels (Apple7–Apple10+, M1–M5), choosing bit-width-aware tiling
+  (W4/W5/W6/W8/BF16 x A8/A16/A32), sizing parallel verify budgets, or
+  back-propagating newly verified hardware findings into the living skill.
+---
+
+# Genie Metal Kernels Overview & Hardware Knowledge Base (`genie-metal-kernels-overview`)
+
+> **Core Principle**: High-performance GPU kernels are fundamentally **data orchestration + parallel execution**, grounded in **sensing the real hardware** (compute-to-bandwidth ratio, matrix units, cache/SRAM limits, and bit-width roofline) rather than guessing from another chip or textbook defaults.
+>
+> **Model-Agnostic Reference Rule**: Every card under `references/` is organized strictly by **kernel mechanism or hardware family**, never by model brand. Express empirical workloads by tensor shape, precision, and layer geometry (e.g. `1024×17408×5120 Q4G64`, `E=128 top-8 D=2304 I=1152 Q4/Q5/Q8G64`, `64L H=5120 I=17408`).
+
+Modeled after ForgeKernel's `hw_kb`, this repository skill is Genie's **living, GPU-certified hardware knowledge base** for Apple Silicon Metal kernels, partitioned by `(MTLGPUFamily, Metal version)`:
+
+```text
+.agents/skills/genie-metal-kernels-overview/
+├── SKILL.md                                     # Kernel map, workflow & living-KB rules
+└── references/
+    ├── TEMPLATE.md                              # Mandatory schema for every kernel/hardware card
+    ├── hardware-profiles.md                     # Verified M1–M5 specs, rooflines & M_ridge(W, A)
+    ├── common/                                  # Cross-family kernels, dataflow, tiling & scheduling
+    │   ├── index.md
+    │   ├── kernel_generality_and_blast_radius.md
+    │   ├── kernel_evolution_and_revalidation.md
+    │   ├── bitwidth_aware_tiling.md
+    │   ├── roofline_probe_and_spec_budget.md
+    │   ├── layout_soa_aos_aosoa.md
+    │   ├── q4_decode_coalescing.md
+    │   ├── q5_g64_unpack.md
+    │   ├── q568_decode_and_skinny_hmma.md
+    │   ├── fwht32_incoherence.md
+    │   ├── splitk_online_softmax.md
+    │   ├── chunked_wy_recurrence.md
+    │   ├── gpu_residency_keepalive.md
+    │   ├── ane_heterogeneous_ffn.md
+    │   ├── moe_grouped_gemm_and_tiering.md
+    │   ├── segment_bidirectional_attention.md
+    │   └── looped_moe_batched_state_and_f32_mma.md
+    ├── apple8/                                  # Apple8 (M2 / M2 Ultra) verified hardware recipes
+    │   ├── index.md
+    │   └── simdgroup_half_mma.md
+    └── apple10/                                 # Apple10 (M5 / M5 Max, Metal 4) verified hardware recipes
+        ├── index.md
+        ├── metal4_tensor_ops_fp16.md
+        ├── metal4_w4a8_int8.md
+        ├── mxu_repacked_w4a8_and_tensor_prefill.md
+        └── apple10_skinny_s8.md
+```
+
+---
+
+## 1. Genie Metal Kernel Architecture Map
+
+All Metal shaders live under `crates/metal/kernels/` and are routed from `crates/metal/src/nn.rs` using two orthogonal gates resolved once at device open:
+
+1. **Primary routing table**: `crates/metal/kernels/machines.table` (`machine <gpu-family> <metal-version>` → selected kernel stems).
+2. **Secondary eligibility sidecar**: `<stem>.family` beside every `.metal` file (restricts which `(MTLGPUFamily, Metal)` targets may compile/run that library).
+3. **Hardware-keyed pipeline cache**: `crates/metal/src/cache/schema.rs` (`NamespaceIdentity`: `metallib_digest`, `os_build`, `gpu_name`, `gpu_registry_id`, `gpu_family`).
+
+| Kernel Group | Files in `crates/metal/kernels/` | Role |
+| --- | --- | --- |
+| **Q4 Decode & Small-Batch** | `nn_linear.metal`, `nn_linear_row.metal`, `nn_mlp_fused.metal` | `M = 1` memory-bound GEMV (`q4_decode_pair`, `fused3`, `gdn4`, `6144_add`), `M = 2..8` skinny HMMA (`S=8` on Apple10, `ks4` on Apple8) |
+| **Q4 Half-MMA & Tiled Prefill** | `nn_linear_half.metal` | `simdgroup_matrix` FP16/BF16 prefill (`r64c64t128`, `wide_gemm`, two-pass `q4_dequant_f16_tiled` + `f16_matmul_mma_tiled`) for non-TensorOps families (`apple8`) |
+| **Metal 4 TensorOps Prefill & Verify** | `nn_linear_tensor.metal`, `nn_quant_tensor.metal` (+ `.tensor`) | Apple10 `mpp::tensor_ops::matmul2d` FP16 (`58.7 TFLOPS`, zero-SRAM `m32`, 5-way fused `q6_matmul_tensor_split5`, mixed `half × bfloat -> float` `bf16_f16a_matmul_tensor{,_m64}`), zero-staging row-major W4A8 (`75.3 TFLOPS` dense + 4-bucket `{128,64,32,16}` Grouped MoE `1.541 ms/L`), load-time `512 B` MXU-repacked `Q4G64`/`Q4G32` W4A8 (`104.5 TFLOPS` `M128`, `M16Sk8`/`M32Sk2` verify, fused `fwht32`), direct-DMA `INT8 QK^T` paged prefill attention, `256`-thread `matmul2d` WY GDN scan, & `attn_relpos_{,paged_}tensor_hd128` |
+| **Higher-Bit & Dense Linear** | `nn_linear_q5.metal`, `nn_linear_q6_q8.metal`, `nn_bf16.metal` | `Q5G64` (`10 u32/group`), `Q6G64`, `Q8G64` (`M=1` `_row`, `M=2..8` `4 KiB` HMMA `_skinny`, `M>=9` `_mma`), and dense `BF16` linear/embedding kernels (`bf16_matmul_mma` `64×64×32` HMMA fallback + `bf16_matmul_tensor` on Apple10) |
+| **Online Hadamard (`fwht32`)** | `nn_fwht32.metal` | Register-only 5-stage `simd_shuffle_xor` Block-32 Walsh-Hadamard standalone & fused quantizer/SwiGLU/gating bridges (`0 B` SRAM) |
+| **Sparse MoE Grouped GEMV/GEMM** | `nn_moe_grouped.metal` | Zero-atomic GPU-indirect Grouped MoE GEMV (`M <= 16`, fused `moe_route_topk_plan_indirect_gemv_f32` + non-TensorOps `chunk_m8`), single-wave `only_m16` (`T = 17..=32`) & `{128, 64, 32, 16}` Bucketed Grouped MoE GEMM + `moe_combine_shortconv_batched_bf16` across `Q4/Q5/Q6/Q8/BF16/F32` |
+| **Attention, Conv & Recurrence** | `nn_attn.metal`, `nn_attn_paged.metal`, `nn_gdn.metal`, `nn_mrope.metal`, `nn_loop_ops.metal`, `nn_attn_relpos_prefill.metal`, `nn_state_codec.metal` | Paged/decode/prefill/SWA/RelPos attention (`Bf16` & `Int8` KV + tree masks), FP32 WY-chunked linear-attention recurrence, multi-axis RoPE, 4-tap `ShortConv`, softcapped gated activations, 3-way batched `R=64` loop controllers, block-32 `INT8`/`BF16` dormant state codec |
+| **Speculative Draft & Verify** | `dflash.metal` | Parallel block-diffusion draft attention (8-simdgroup split-K online softmax), block-strided conv/gather, two-range subset top-K, and 8-simdgroup coalesced edge scoring |
+| **Core, Vision, Sampling & ANE** | `nn_core.metal`, `nn_vision.metal`, `sampling.metal`, `ane_ffn.metal`, `pattern.metal`, `scale.metal` | RMSNorm, activation/quant fusion, ViT ops, GPU sampling, heterogeneous ANE FFN handoff |
+
+---
+
+## 2. Mandatory Workflow Before Writing or Tuning Any Metal Kernel
+
+Follow this hardware-first, blast-radius-safe loop every time:
+
+1. **Classify Ownership Tier First (Generic vs Model-Specific)**
+   - Read `references/common/kernel_generality_and_blast_radius.md` before adding or editing any kernel.
+   - **Tier 1 (`crates/metal`)**: strictly shape-generic, model-agnostic operator primitives (`gemm`, `gemv`, `moe_grouped`, `flash_attn`, `rmsnorm`, `rope`, `gdn`, `dflash`, `fwht32`). Prefer **additive**, shape-/tier-gated dispatch variants over mutating an already-tuned schedule so optimizing a new model never silently regresses existing models.
+   - **Tier 2 (`crates/models/<model>/`)**: keep model-specific glue kernels (architecture-peculiar vision patching/CLS/LayerScale, hardcoded channel fusions, custom depth/loop controllers, checkpoint adapters) isolated inside that model's own crate to contain blast radius. Promote to `crates/metal` only when reused across distinct architectures with a fully parameterized interface.
+2. **Sense the Real Hardware First**
+   - Query `MTLDevice` for **both** orthogonal axes (`MTLGPUFamily` generation + `Metal` stack version), AND account for the device's **actual compute-to-bandwidth ratio** (not just chip generation; different SKUs within the same family have different core/BW ratios and thermal envelopes).
+   - Read `references/hardware-profiles.md`, `references/common/index.md`, and the matching `references/<arch>/index.md` **before** designing a tile, schedule, or batch budget.
+3. **Profile Amdahl Breakdown Before Optimizing Any Kernel**
+   - Never guess the bottleneck. Measure the end-to-end phase split first (linear GEMMs vs attention vs recurrent linear-attention/SSM vs norm/conv/barriers).
+   - Compute the **Roofline ridge point** `M_ridge(W, A)` (`references/common/bitwidth_aware_tiling.md`) to classify the target shape as **memory-bandwidth bound** (`M << M_ridge`), **transition** (`M ~ M_ridge`), or **compute/ALU bound** (`M >> M_ridge`).
+4. **Orchestrate Data Before Tuning Compute**
+   - Evaluate layout (`Row-Major SoA` vs `AoS` vs `AoSoA` in `references/common/layout_soa_aos_aosoa.md`).
+   - Decide **zero-staging register load** vs **threadgroup SRAM staging** using measured occupancy, cache-line coalescing, and barrier cost on the target family.
+   - Fuse adjacent memory-bound ops (`gate+up+act`, `down+add`, `norm+quant`, `mul_sigmoid+quant`, `fwht32+quant`) to eliminate DRAM round-trips and GPU barriers.
+5. **Verify With Deterministic Probes & Negative Controls**
+   - Every new or modified kernel MUST pass:
+     1. Zero-warning Metal compilation (`xcrun metal -Wall`).
+     2. Numerical parity against an exact FP64/FP32 reference across aligned **and** unaligned tail shapes, plus subnormal/zero/`NaN` edge cases.
+     3. A **negative control** (`make verify` + `--negative-control`) confirming perturbed outputs are rejected.
+     4. Same-process uncontended microbenchmark (with DVFS warmup) + end-to-end throughput + greedy parity check.
+   - Follow `AGENTS.md` naming conventions: name kernels by role/precision/schedule; use GPU-family prefixes/suffixes only when strictly exclusive to one chip family.
+6. **Mandatory Retrospective & Continuous Knowledge Back-Propagation (Living KB Rule)**
+   - **Every time** new Metal hardware or kernel knowledge is produced — a new kernel, tile sweep, Roofline measurement, speculative budget sweep, SDK/compiler gotcha, or **refuted hypothesis** — you **MUST** trace back and record it in this skill as part of the task:
+     - Add or update the relevant **kernel- or hardware-named** card under `references/<arch>/<topic>.md` following `references/TEMPLATE.md`, and update `<arch>/index.md` + the Quick Lookup Router below.
+     - Keep every card **model-agnostic**: describe workloads by geometry/precision (`M, N, K`, `E, top_k`, `W_bits, A_dtype`) rather than model brands.
+     - Tag every numeric claim with explicit provenance: `[MEASURED]` (chip, shape, test/command) or `[INFERRED]` (analytical Roofline bound). Never mix guesses with measurements.
+     - Keep committed skill prose free of local timestamps, hostnames, IPs, credentials, and scratch paths (per `AGENTS.md`).
+     - Record **negative / refutation findings** prominently under `## Gotchas & Refutations`, always paired with their **invalidation / re-evaluation trigger** (`references/common/kernel_evolution_and_revalidation.md`) so future work neither repeats dead ends on the same hardware nor misses newly unlocked paths on newer chips, OS/SDK versions, or weight layouts.
+
+---
+
+## 3. Quick Lookup Router
+
+| Kernel / Hardware Symptom or Task | Read First |
+| --- | --- |
+| Deciding shared `crates/metal` vs model-local `crates/models/<model>/` ownership & avoiding cross-model regressions | `references/common/kernel_generality_and_blast_radius.md` |
+| Exploring next-gen / previously refuted paths (`W6A8`/`W5A8`/`W8A8`/`FP8`/`FP4`/mixed-precision recurrence) or bringing up a new chip / OS SDK | `references/common/kernel_evolution_and_revalidation.md` |
+| Choosing `(BM, BN, BK, SG_M, SG_N)` for `Q4`/`Q5`/`Q6`/`Q8`/`BF16` × `A8`/`A16`/`A32` | `references/common/bitwidth_aware_tiling.md` |
+| Self-probing device compute/BW ratio & sizing parallel verify budgets (`apple8` vs `apple10`) | `references/common/roofline_probe_and_spec_budget.md` |
+| Deciding zero-copy `mmap` row-major vs load-time tile repacking (AoSoA) | `references/common/layout_soa_aos_aosoa.md` |
+| Single-token decode (`M = 1`) or small-batch (`M = 2..8`) under-utilizing DRAM BW | `references/common/q4_decode_coalescing.md` + `references/common/q568_decode_and_skinny_hmma.md` + `references/apple10/apple10_skinny_s8.md` |
+| Unpacking `Q5G64` (`10 u32 / 64 weights`), `Q6G64`/`Q8G64` skinny HMMA, or hitting TG SRAM occupancy cliffs | `references/common/q5_g64_unpack.md` + `references/common/q568_decode_and_skinny_hmma.md` |
+| Register-only online Block-32 Walsh-Hadamard (`fwht32`) & fused quantizer bridges | `references/common/fwht32_incoherence.md` |
+| Long-context decode / draft attention stalled on 1 simdgroup | `references/common/splitk_online_softmax.md` |
+| Sequential linear-attention / delta-rule recurrence dominating prefill | `references/common/chunked_wy_recurrence.md` |
+| Compact GPU `INT8`/`BF16` recurrent prefix-state codecs & zero-split multi-checkpoint capture | `references/common/state_codec_and_prefix_checkpoints.md` |
+| Idle server TTFT spike (`+300–450 ms` after `>= 1.5 s` quiet on M1–M5) | `references/common/gpu_residency_keepalive.md` |
+| Heterogeneous GPU:ANE split FFN prefill auto-calibration & idle release/restore | `references/common/ane_heterogeneous_ffn.md` |
+| Sparse MoE Indirect Grouped GEMV (`M <= 16`), Layer-First `{64,32,16}` Grouped GEMM (`T > 16`), UMA residency & SSD tiering | `references/common/moe_grouped_gemm_and_tiering.md` |
+| Bidirectional `cu_seqlens` segment attention (`4096×16×72`), register-budget vs L1-streamed `q4` online softmax | `references/common/segment_bidirectional_attention.md` |
+| Narrow FP32-input BF16 projections (`16×16×32` `simdgroup_float8x8`), low-rank `R=64` loop controllers, stacked `Q6G64` views, dual-pool O(1) SWA + Global zero-copy paged RelPos attention & `1024`-row MoE prefill | `references/common/looped_moe_batched_state_and_f32_mma.md` |
+| Apple8 (`M2 / M2 Ultra`) half-MMA prefill, two-pass tiled F16 GEMM, skinny decode & AMX co-prefill | `references/apple8/simdgroup_half_mma.md` |
+| Apple10 (`M5 / M5 Max`) Metal 4 FP16/BF16 TensorOps (`mpp::tensor_ops`) & zero-SRAM `m32` | `references/apple10/metal4_tensor_ops_fp16.md` |
+| Apple10 (`M5 / M5 Max`) Metal 4 W4A8 (`int8 × int8 → int32`) prefill, `m64` verify & SDK gotchas | `references/apple10/metal4_w4a8_int8.md` |
+| Apple10 (`M5 / M5 Max`) load-time `512 B` MXU-repacked `Q4G64`/`Q4G32` W4A8 (`104.5 TFLOPS`), `M16Sk8`/`M32Sk2` verify, `<104`-VGPR RHT `fwht32`, deferred `BF16` residual fusion & `matmul2d` paged attention / WY GDN | `references/apple10/mxu_repacked_w4a8_and_tensor_prefill.md` |
+| Adding or updating a GPU-certified kernel/hardware recipe card | `references/TEMPLATE.md` |

@@ -1,0 +1,5662 @@
+//! Fused Sparse-MoE combine + ShortConv epilogues, batched loop controllers,
+//! causal-tree ShortConv/RelPos paged attention, and `KvFormat::{Fp32, Bf16, Int8}`
+//! paged relative-position attention wrappers.
+
+use mtl::{MTLComputeCommandEncoder, MTLSize};
+
+use super::loop_ops::{
+    encode_kv_prep_paged_batched_bf16, encode_relpos_paged_attention_bf16_kv,
+    encode_relpos_paged_attention_bf16_kv_split,
+    encode_relpos_paged_attention_bf16_kv_split_batched, MoeActivationKind, MoeExpertWeights,
+    MoeGroupedWorkspace, RelPosAttnSplitScratch, RelPosPagedAttentionLaunch, RelPosPagedLaneSlice,
+    ShortConvLaneSlice, ATTN_FLAG_BF16_KV, ATTN_FLAG_CLIP_KEYS, ATTN_FLAG_GATE,
+    ATTN_FLAG_LOG_SCALE, ATTN_FLAG_NORM_V, ATTN_FLAG_Q_CLIP, ATTN_FLAG_Q_SCALE, ATTN_FLAG_REL_CLIP,
+    ATTN_FLAG_REL_POS, ATTN_FLAG_REL_SCALE, ATTN_FLAG_SINKS, ATTN_RELPOS_BF16_KV_REDUCE_KERNEL,
+    ATTN_RES_SPLIT_SCRATCH_FLOATS_PER_ROW, MAX_ATTN_RES_QUERIES, MAX_ATTN_RES_STATES,
+    MAX_BATCHED_STATE_LANES, MAX_LOOP_CTRL_RANK, MAX_MOE_EXPERTS, MAX_MOE_INDIRECT_GEMV_TOKENS,
+    MAX_RELPOS_DIM, MAX_RELPOS_HEAD_DIM, MAX_SHORTCONV_BATCHED_ROWS,
+};
+use super::relpos_prefill::{
+    encode_moe_gather_x_half, encode_relpos_paged_attention_mma_gqa_bq8_batched,
+    encode_relpos_paged_attention_mma_hd128, MoeTensorPrefillScratch, MAX_RELPOS_FLASH_DIM,
+    MOE_COMBINE_TOPK_BF16_KERNEL, MOE_SCAN_4B_KERNEL,
+};
+use super::{
+    encode_bf16_to_i8_g64, encode_f32_to_i8_g64, rmsnorm_lanes, w4a8_storage_rows, Buffer, Encoder,
+    GpuError, KernelFamily, MAX_THREADGROUP, SIMDGROUP_WIDTH,
+};
+use crate::kv_pool::{KvFormat, KvPoolLayout};
+
+/// Fused FP32 `expert_y` top-k combine + causal `ShortConv` + ring update + residual add.
+pub const MOE_COMBINE_SHORTCONV_BATCHED_F32_KERNEL: &str = "moe_combine_shortconv_batched_f32";
+/// Fused BF16 `expert_y` top-k combine + causal `ShortConv` + ring update + residual add.
+pub const MOE_COMBINE_SHORTCONV_BATCHED_BF16_KERNEL: &str = "moe_combine_shortconv_batched_bf16";
+/// Parallel 3D prefill FP32 `expert_y` top-k combine + causal `ShortConv` + residual add.
+pub const MOE_COMBINE_SHORTCONV_PREFILL_F32_KERNEL: &str = "moe_combine_shortconv_prefill_f32";
+/// Parallel 3D prefill BF16 `expert_y` top-k combine + causal `ShortConv` + residual add.
+pub const MOE_COMBINE_SHORTCONV_PREFILL_BF16_KERNEL: &str = "moe_combine_shortconv_prefill_bf16";
+/// Prefill tail `ShortConv` ring updater from FP32 `expert_y`.
+pub const MOE_COMBINE_UPDATE_RING_F32_KERNEL: &str = "moe_combine_update_ring_f32";
+/// Prefill tail `ShortConv` ring updater from BF16 `expert_y`.
+pub const MOE_COMBINE_UPDATE_RING_BF16_KERNEL: &str = "moe_combine_update_ring_bf16";
+/// Multi-lane causal-tree `ShortConv` + ring update + optional dynamic taps + optional residual add.
+pub const SHORTCONV_TREE_BATCHED_F32_KERNEL: &str = "shortconv_tree_batched_f32";
+/// Single-dispatch accepted-tree compaction across all `ShortConv` rings of a session arena.
+pub const SHORTCONV_COMPACT_TREE_F32_KERNEL: &str = "shortconv_compact_tree_f32";
+/// Batched (`1..=4` gates) `[rms_no_gamma(cur), rms_no_gamma(msg_g)]` FP32 concatenation.
+pub const LOOP_RMS_CONCAT_BATCHED_F32_KERNEL: &str = "loop_rms_concat_batched_f32";
+/// Batched (`1..=4` gates) `[rms_no_gamma(cur), rms_no_gamma(msg_g)]` FP16 concatenation.
+pub const LOOP_RMS_CONCAT_BATCHED_F16_KERNEL: &str = "loop_rms_concat_batched_f16";
+/// Batched (`1..=4` gates) Apple10 Metal 4 TensorOps (`32 x 64`) BF16 `down` projection (`rows > 32`).
+pub const LOOP_DOWN_BF16_F16A_BATCHED_TENSOR_KERNEL: &str = "loop_down_bf16_f16a_batched_tensor";
+/// Batched (`1..=4` gates) Apple10 Metal 4 TensorOps (`16 x 32`) BF16 `down` projection (`16 <= rows <= 32`).
+pub const LOOP_DOWN_BF16_F16A_BATCHED_TENSOR_M16_KERNEL: &str =
+    "loop_down_bf16_f16a_batched_tensor_m16";
+pub use super::relpos_prefill::relpos_gqa_tensor_scratch_plan;
+
+/// Batched (`1..=4` gates) Apple10 Metal 4 TensorOps (`32 x 64`) BF16 `down` projection writing `half` (`rows > 32`).
+pub const LOOP_DOWN_BF16_F16A_BATCHED_F16OUT_TENSOR_KERNEL: &str =
+    "loop_down_bf16_f16a_batched_f16out_tensor";
+/// Batched (`1..=4` gates) Apple10 Metal 4 TensorOps (`16 x 32`) BF16 `down` projection writing `half` (`rows > 32, rows <= 128`).
+pub const LOOP_DOWN_BF16_F16A_BATCHED_F16OUT_TENSOR_M16_KERNEL: &str =
+    "loop_down_bf16_f16a_batched_f16out_tensor_m16";
+/// Indexed (`grouped_tokens`) Apple10 Metal 4 `execution_simdgroup` Q4G64 Grouped MoE `w13 + SITU` (`BM = 32`).
+pub const MOE_W13_Q4_IDX_TENSOR_M32_KERNEL: &str = "moe_gemm_w13_situ_q4_idx_tensor_m32";
+/// Indexed (`grouped_tokens`) Apple10 Metal 4 `execution_simdgroup` Q4G64 Grouped MoE `w13 + SITU` (`BM = 16`).
+pub const MOE_W13_Q4_IDX_TENSOR_M16_KERNEL: &str = "moe_gemm_w13_situ_q4_idx_tensor_m16";
+/// Batched (`1..=4` gates) Apple10 Metal 4 TensorOps (`32 x 64`) BF16 loop-controller `forget + gain + tanh mix` (`rows > 32`).
+pub const LOOP_CONTROLLER_MIX_BF16_F16A_BATCHED_TENSOR_KERNEL: &str =
+    "loop_controller_mix_bf16_f16a_batched_tensor";
+/// Batched (`1..=4` gates) Apple10 Metal 4 TensorOps (`16 x 32`) BF16 loop-controller `forget + gain + tanh mix` (`16 <= rows <= 32`).
+pub const LOOP_CONTROLLER_MIX_BF16_F16A_BATCHED_TENSOR_M16_KERNEL: &str =
+    "loop_controller_mix_bf16_f16a_batched_tensor_m16";
+/// Batched (`1..=4` gates) small-batch (`rows <= 16`) BF16 `down` projection with exact FP32 input.
+pub const LOOP_DOWN_BF16_BATCHED_ROW_F32_KERNEL: &str = "loop_down_bf16_batched_row_f32";
+/// Batched (`1..=4` gates) `16 x 16 x 32` `simdgroup_float8x8` BF16 `down` projection (`rows > 16`).
+pub const LOOP_DOWN_BF16_BATCHED_F32_MMA_KERNEL: &str = "loop_down_bf16_batched_f32_mma";
+/// Batched (`1..=4` gates) single-row BF16 loop-controller `forget + gain + tanh mix`.
+pub const LOOP_CONTROLLER_MIX_BF16_BATCHED_R1_KERNEL: &str = "loop_controller_mix_bf16_batched_r1";
+/// Batched (`1..=4` gates) small-batch (`2..=16`) `simdgroup_float8x8` BF16 loop-controller mix.
+pub const LOOP_CONTROLLER_MIX_BF16_BATCHED_MMA_R8_KERNEL: &str =
+    "loop_controller_mix_bf16_batched_mma_r8";
+/// Batched (`1..=4` gates) many-row (`> 16`) `simdgroup_float8x8` BF16 loop-controller mix.
+pub const LOOP_CONTROLLER_MIX_BF16_BATCHED_MMA_KERNEL: &str =
+    "loop_controller_mix_bf16_batched_mma";
+/// Batched (`1..=4` gates) `RMSNorm` over `[gates, rows, hidden_size]`.
+pub const RMSNORM_BATCHED_F32_KERNEL: &str = "rmsnorm_batched_f32";
+/// Batched (`1..=4` gates) `RMSNorm` writing zero-padded `half` `[gates, padded_rows, hidden_size]` (+ optional `float`).
+pub const RMSNORM_BATCHED_F16_PADDED_KERNEL: &str = "rmsnorm_batched_f16_padded";
+/// Multi-lane fused `K` L2 clip + `V` RMSNorm + direct FP32 `KvPagePool` write.
+pub const KV_PREP_PAGED_BATCHED_FP32_KERNEL: &str = "kv_prep_paged_batched_fp32";
+/// Multi-lane fused `K` L2 clip + `V` RMSNorm + symmetric INT8 + FP32 scale `KvPagePool` write.
+pub const KV_PREP_PAGED_BATCHED_INT8_KERNEL: &str = "kv_prep_paged_batched_int8";
+/// General 8-simdgroup paged FP32 relative-position attention.
+pub const ATTN_RELPOS_PAGED_FP32_KV_KERNEL: &str = "attn_relpos_paged_fp32_kv";
+/// General 8-simdgroup paged INT8 relative-position attention.
+pub const ATTN_RELPOS_PAGED_INT8_KV_KERNEL: &str = "attn_relpos_paged_int8_kv";
+/// Single-lane GQA-shared Split-KV paged INT8 relative-position attention.
+pub const ATTN_RELPOS_PAGED_INT8_KV_GQA_SPLIT_KERNEL: &str = "attn_relpos_paged_int8_kv_gqa_split";
+/// Multi-lane (`1..=8`) GQA-shared Split-KV paged INT8 relative-position attention.
+pub const ATTN_RELPOS_PAGED_INT8_KV_GQA_SPLIT_B8_KERNEL: &str =
+    "attn_relpos_paged_int8_kv_gqa_split_b8";
+/// Multi-lane (`1..=8`) causal-tree GQA-shared Split-KV paged BF16 relative-position attention.
+pub const ATTN_RELPOS_PAGED_TREE_BF16_KV_GQA_SPLIT_B8_KERNEL: &str =
+    "attn_relpos_paged_tree_bf16_kv_gqa_split_b8";
+/// Multi-lane (`1..=8`) causal-tree GQA-shared Split-KV paged INT8 relative-position attention.
+pub const ATTN_RELPOS_PAGED_TREE_INT8_KV_GQA_SPLIT_B8_KERNEL: &str =
+    "attn_relpos_paged_tree_int8_kv_gqa_split_b8";
+/// Multi-lane (`1..=8`) causal-tree GQA-shared Split-KV paged FP32 relative-position attention.
+pub const ATTN_RELPOS_PAGED_TREE_FP32_KV_GQA_SPLIT_B8_KERNEL: &str =
+    "attn_relpos_paged_tree_fp32_kv_gqa_split_b8";
+/// Universal `simdgroup_half8x8` paged INT8 FlashAttention-2 (`BQ = 64, BK = 32`).
+pub const ATTN_RELPOS_PAGED_MMA_INT8_HD128_KERNEL: &str = "attn_relpos_paged_mma_int8_hd128";
+/// Universal `simdgroup_half8x8` paged FP32 FlashAttention-2 (`BQ = 64, BK = 32`).
+pub const ATTN_RELPOS_PAGED_MMA_FP32_HD128_KERNEL: &str = "attn_relpos_paged_mma_fp32_hd128";
+/// Multi-lane (`1..=8`) GQA-shared `BQ = 8` `simdgroup_half8x8` paged INT8 FlashAttention-2.
+pub const ATTN_RELPOS_PAGED_MMA_GQA_BQ8_B8_INT8_HD128_KERNEL: &str =
+    "attn_relpos_paged_mma_gqa_bq8_b8_int8_hd128";
+/// Apple10 Metal 4 `matmul2d` paged INT8 FlashAttention-2 (`M = 32, N = 64, D = 128`).
+pub const ATTN_RELPOS_PAGED_TENSOR_INT8_HD128_KERNEL: &str = "attn_relpos_paged_tensor_int8_hd128";
+/// Apple10 Metal 4 GQA-2 (`M = 32, N = 64, D = 128`, `4` SGs) paged INT8 FlashAttention-2.
+pub const ATTN_RELPOS_PAGED_TENSOR_GQA2_INT8_HD128_KERNEL: &str =
+    "attn_relpos_paged_tensor_gqa2_int8_hd128";
+/// Apple10 Metal 4 GQA (`2..=4`, `M = 64, N = 64, D = 128`, `8` SGs) paged INT8 FlashAttention-2.
+pub const ATTN_RELPOS_PAGED_TENSOR_GQA_INT8_HD128_KERNEL: &str =
+    "attn_relpos_paged_tensor_gqa_int8_hd128";
+/// Single-TG (`256` threads) zero-atomic 4-bucket planner for `num_tokens <= 128`.
+pub const MOE_PLAN_TENSOR_4B_SMALL_KERNEL: &str = "moe_plan_tensor_4b_small";
+/// Multi-column (`2` `inter_col`s/SG) Q4G64 `w13 + SITU/SwiGLU` indirect GEMV (`M <= 8`).
+pub const MOE_GEMV_W13_SITU_Q4_C2_R8_KERNEL: &str = "moe_gemv_w13_situ_q4_c2_r8";
+/// Multi-column (`2` `inter_col`s/SG) Q4G64 `w13 + SITU/SwiGLU` indirect GEMV (`M <= 16`).
+pub const MOE_GEMV_W13_SITU_Q4_C2_R16_KERNEL: &str = "moe_gemv_w13_situ_q4_c2_r16";
+/// Half-warp (`16` cols/TG) Q4G64 `w2` indirect GEMV writing BF16 `expert_y` (`M == 1`).
+pub const MOE_GEMV_W2_Q4_HW2_BF16_R1_KERNEL: &str = "moe_gemv_w2_q4_hw2_bf16_r1";
+/// Half-warp (`16` cols/TG) Q4G64 `w2` indirect GEMV writing BF16 `expert_y` (`M <= 8`).
+pub const MOE_GEMV_W2_Q4_HW2_BF16_R8_KERNEL: &str = "moe_gemv_w2_q4_hw2_bf16_r8";
+/// Half-warp (`16` cols/TG) Q4G64 `w2` indirect GEMV writing BF16 `expert_y` (`M <= 16`).
+pub const MOE_GEMV_W2_Q4_HW2_BF16_R16_KERNEL: &str = "moe_gemv_w2_q4_hw2_bf16_r16";
+/// Hybrid scalar + `simdgroup_half8x8` MMA (`16` `inter_col`s/TG) Q4G64 `w13 + SITU/SwiGLU` (`M <= 8`).
+pub const MOE_GEMV_W13_SITU_Q4_MMA_R8_KERNEL: &str = "moe_gemv_w13_situ_q4_mma_r8";
+/// Hybrid half-warp + `simdgroup_half8x8` MMA (`32` cols/TG) Q4G64 `w2` BF16 `expert_y` (`M <= 8`).
+pub const MOE_GEMV_W2_Q4_MMA_BF16_R8_KERNEL: &str = "moe_gemv_w2_q4_mma_bf16_r8";
+/// Unpadded `[0..count)` `FP32 -> BF16` copy kernel.
+pub const COPY_F32_TO_BF16_VEC4_KERNEL: &str = "copy_f32_to_bf16_vec4";
+/// Unpadded `[0..count)` `BF16 -> BF16` copy kernel.
+pub const COPY_BF16_VEC4_KERNEL: &str = "copy_bf16_vec4";
+/// Paired `K + V` multi-lane (`1..=8`) shift-register `ShortConv` (`rows <= 16`).
+pub const SHORTCONV_KV_PAIR_BATCHED_F32_KERNEL: &str = "shortconv_kv_pair_batched_f32";
+/// Half-bandwidth BF16-blocks `AttnRes` mix + optional fused `RMSNorm`.
+pub const ATTN_RES_MIX_BF16_F32_KERNEL: &str = "attn_res_mix_bf16_f32";
+/// Half-bandwidth BF16-blocks Pass-1 `AttnRes` scores (`rows <= 16`).
+pub const ATTN_RES_SCORES_BF16_F32_KERNEL: &str = "attn_res_scores_bf16_f32";
+/// Half-bandwidth BF16-blocks Pass-2 `AttnRes` combine (`rows <= 16`).
+pub const ATTN_RES_COMBINE_BF16_F32_KERNEL: &str = "attn_res_combine_bf16_f32";
+/// High-occupancy 4-simdgroup split-K batched BF16 `down` projection (`half -> half`).
+pub const LOOP_DOWN_BF16_F16A_BATCHED_ROW_F16OUT_KERNEL: &str =
+    "loop_down_bf16_f16a_batched_row_f16out";
+/// Apple10 Metal 4 zero-SRAM `16 x 32 x 16` `execution_simdgroup` `Q6G64` matmul (`rows <= 32`).
+pub const Q6_MATMUL_SG_TENSOR_M32_KERNEL: &str = "q6_matmul_sg_tensor_m32";
+/// Apple10 Metal 4 zero-SRAM `16 x 32 x 16` `execution_simdgroup` fused 5-way `Q6G64` matmul (`rows <= 32`).
+pub const Q6_MATMUL_SG_TENSOR_SPLIT5_M32_KERNEL: &str = "q6_matmul_sg_tensor_split5_m32";
+/// Apple10 Metal 4 zero-SRAM `16 x 32 x 16` `execution_simdgroup` `Q8G64` matmul (`rows <= 32`).
+pub const Q8_MATMUL_SG_TENSOR_M32_KERNEL: &str = "q8_matmul_sg_tensor_m32";
+/// Fused single-threadgroup (`256` threads) top-k router + zero-atomic indirect GEMV planner (`num_tokens <= 16`).
+pub const MOE_ROUTE_TOPK_PLAN_INDIRECT_GEMV_F32_KERNEL: &str =
+    "moe_route_topk_plan_indirect_gemv_f32";
+
+const MOE_TENSOR_PAD_ROWS: usize = 128;
+const MOE_Q4_FP16_M128_CUTOFF: u32 = 64;
+const MOE_Q4_W4A8_M128_CUTOFF: u32 = 64;
+const MOE_TENSOR_M64_CUTOFF: u32 = 32;
+const MOE_HIST_EXPERTS_KERNEL: &str = "moe_hist_experts";
+const MOE_PLACE_TOKENS_KERNEL: &str = "moe_place_tokens";
+const MOE_COMBINE_TOPK_F32_KERNEL: &str = "moe_combine_topk_f32";
+const MOE_W13_Q4_TENSOR_M128_KERNEL: &str = "moe_gemm_w13_situ_q4_tensor_m128";
+const MOE_W2_Q4_TENSOR_BF16_M128_KERNEL: &str = "moe_gemm_w2_q4_tensor_bf16_m128";
+const MOE_W2_Q4_TENSOR_BF16_KERNELS: [&str; 3] = [
+    "moe_gemm_w2_q4_tensor_bf16_m64",
+    "moe_gemm_w2_q4_tensor_bf16_m32",
+    "moe_gemm_w2_q4_tensor_bf16_m16",
+];
+const MOE_W13_Q4_W4A8_KERNELS: [&str; 4] = [
+    "moe_gemm_w13_situ_q4_w4a8_tensor_m128",
+    "moe_gemm_w13_situ_q4_w4a8_tensor_m64",
+    "moe_gemm_w13_situ_q4_w4a8_tensor_m32",
+    "moe_gemm_w13_situ_q4_w4a8_tensor_m16",
+];
+const MOE_W2_Q4_W4A8_KERNELS: [&str; 4] = [
+    "moe_gemm_w2_q4_w4a8_tensor_m128",
+    "moe_gemm_w2_q4_w4a8_tensor_m64",
+    "moe_gemm_w2_q4_w4a8_tensor_m32",
+    "moe_gemm_w2_q4_w4a8_tensor_m16",
+];
+
+fn push_u32(dst: &mut Vec<u8>, v: u32) {
+    dst.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_f32(dst: &mut Vec<u8>, v: f32) {
+    dst.extend_from_slice(&v.to_le_bytes());
+}
+
+fn check_buf_bytes(buf: &Buffer, needed: usize, label: &str) -> Result<(), GpuError> {
+    if buf.len() < needed {
+        return Err(GpuError::Encode(format!(
+            "{label} needs {needed} bytes, buffer has {}",
+            buf.len()
+        )));
+    }
+    Ok(())
+}
+
+fn checked_f32_bytes(a: usize, b: usize, label: &str) -> Result<usize, GpuError> {
+    a.checked_mul(b)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| GpuError::Encode(format!("{label} byte size overflow")))
+}
+
+fn checked_f16_bytes(a: usize, b: usize, label: &str) -> Result<usize, GpuError> {
+    a.checked_mul(b)
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| GpuError::Encode(format!("{label} byte size overflow")))
+}
+
+impl Encoder<'_> {
+    /// Bind a compute pipeline and dispatch whole 1D threadgroups over a 3D grid `(gx, gy, gz)`.
+    pub fn dispatch_threadgroups3d(
+        &self,
+        kernel: &'static str,
+        groups_x: usize,
+        groups_y: usize,
+        groups_z: usize,
+        threads: usize,
+    ) -> Result<(), GpuError> {
+        if threads == 0 || !threads.is_multiple_of(SIMDGROUP_WIDTH) || threads > MAX_THREADGROUP {
+            return Err(GpuError::ThreadgroupShape {
+                kernel: kernel.to_string(),
+                threads,
+            });
+        }
+        let family = KernelFamily::classify(kernel);
+        self.note_dispatch(family, kernel)?;
+        let pipeline = self
+            .device
+            .pipelines
+            .get(kernel)
+            .ok_or_else(|| GpuError::MissingKernel(kernel.to_string()))?;
+        if groups_x == 0 || groups_y == 0 || groups_z == 0 {
+            return Ok(());
+        }
+        let open = self.open();
+        open.encoder.set_compute_pipeline_state(pipeline);
+        open.encoder.dispatch_threadgroups(
+            MTLSize {
+                width: groups_x,
+                height: groups_y,
+                depth: groups_z,
+            },
+            MTLSize {
+                width: threads,
+                height: 1,
+                depth: 1,
+            },
+        );
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Fused Sparse-MoE Combine + Causal ShortConv Epilogue
+// ---------------------------------------------------------------------------
+
+/// Epilogue mode for grouped Sparse-MoE execution (`w13 -> SITU/SwiGLU -> w2 -> epilogue`).
+#[derive(Clone, Copy)]
+pub enum MoeCombineEpilogue<'a> {
+    /// Standard top-k sum into `out[num_tokens, hidden_size]`.
+    PlainOut(&'a Buffer),
+    /// Fused top-k sum + static causal `ShortConv` + ring update + optional `residual` add
+    /// (`lanes.len() <= 8`, `lane.rows <= 16`, eliminating the intermediate `moe_out` buffer write).
+    FusedShortConv {
+        static_weights: &'a Buffer,
+        kernel_size: usize,
+        plain_scale: bool,
+        residual: Option<&'a Buffer>,
+        out: &'a Buffer,
+        lanes: &'a [ShortConvLaneSlice<'a>],
+        /// Optional `(tree_slots_buf, max_rows_stride)` where `tree_slots_buf` holds
+        /// `[lanes.len(), max_rows_stride]` `uint4(slot_lag1, slot_lag2, slot_lag3, dst_slot)`.
+        tree_slots: Option<(&'a Buffer, usize)>,
+    },
+}
+
+impl<'a> MoeCombineEpilogue<'a> {
+    fn out_buffer(self) -> &'a Buffer {
+        match self {
+            Self::PlainOut(out) | Self::FusedShortConv { out, .. } => out,
+        }
+    }
+}
+
+fn validate_moe_epilogue(
+    epilogue: MoeCombineEpilogue<'_>,
+    num_tokens: usize,
+    hidden_size: usize,
+) -> Result<(), GpuError> {
+    let out_bytes = checked_f32_bytes(num_tokens, hidden_size, "MoE epilogue out")?;
+    check_buf_bytes(epilogue.out_buffer(), out_bytes, "MoE epilogue out")?;
+    if let MoeCombineEpilogue::FusedShortConv {
+        static_weights,
+        kernel_size,
+        residual,
+        lanes,
+        tree_slots,
+        ..
+    } = epilogue
+    {
+        if lanes.is_empty()
+            || lanes.len() > MAX_BATCHED_STATE_LANES
+            || kernel_size == 0
+            || kernel_size > 9
+        {
+            return Err(GpuError::Encode(
+                "invalid MoeCombineEpilogue::FusedShortConv lane count or kernel_size".into(),
+            ));
+        }
+        check_buf_bytes(
+            static_weights,
+            checked_f32_bytes(hidden_size, kernel_size, "MoE ShortConv static_w")?,
+            "MoE ShortConv static_w",
+        )?;
+        if let Some(res) = residual {
+            check_buf_bytes(res, out_bytes, "MoE ShortConv residual")?;
+        }
+        let any_prefill_rows = lanes.iter().any(|l| l.rows > MAX_SHORTCONV_BATCHED_ROWS);
+        if any_prefill_rows
+            && (tree_slots.is_some() || !hidden_size.is_multiple_of(4) || kernel_size != 4)
+        {
+            return Err(GpuError::Encode(
+                "prefill MoeCombineEpilogue::FusedShortConv (> 16 rows) requires non-tree kernel_size=4 and hidden_size % 4 == 0".into(),
+            ));
+        }
+        let mut covered = 0usize;
+        for l in lanes {
+            if l.rows == 0 || l.ring_slots < kernel_size || l.row_offset != covered {
+                return Err(GpuError::Encode(
+                    "invalid or non-contiguous ShortConvLaneSlice in MoeCombineEpilogue".into(),
+                ));
+            }
+            covered = covered
+                .checked_add(l.rows)
+                .ok_or_else(|| GpuError::Encode("ShortConv row count overflow".into()))?;
+            check_buf_bytes(
+                l.ring,
+                checked_f32_bytes(l.ring_slots, hidden_size, "MoE ShortConv ring")?,
+                "MoE ShortConv ring",
+            )?;
+            let end_step = l
+                .step_offset
+                .checked_add(l.rows)
+                .ok_or_else(|| GpuError::Encode("ShortConv step_offset overflow".into()))?;
+            let _ = u32::try_from(end_step)
+                .map_err(|_| GpuError::Encode("ShortConv step_offset exceeds u32".into()))?;
+        }
+        if covered != num_tokens {
+            return Err(GpuError::Encode(format!(
+                "MoeCombineEpilogue::FusedShortConv lanes cover {covered} rows, expected {num_tokens}"
+            )));
+        }
+        if let Some((ts_buf, max_rows)) = tree_slots {
+            if kernel_size > 4 || max_rows == 0 || lanes.iter().any(|l| l.rows > max_rows) {
+                return Err(GpuError::Encode(
+                    "invalid tree_slots configuration in MoeCombineEpilogue".into(),
+                ));
+            }
+            check_buf_bytes(
+                ts_buf,
+                lanes
+                    .len()
+                    .checked_mul(max_rows)
+                    .and_then(|n| n.checked_mul(16))
+                    .ok_or_else(|| GpuError::Encode("tree_slots byte overflow".into()))?,
+                "MoE ShortConv tree_slots",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn encode_moe_combine_epilogue(
+    encoder: &Encoder<'_>,
+    ws: &MoeGroupedWorkspace,
+    num_tokens: usize,
+    hidden_size: usize,
+    top_k: usize,
+    expert_y_bf16: bool,
+    epilogue: MoeCombineEpilogue<'_>,
+) -> Result<(), GpuError> {
+    match epilogue {
+        MoeCombineEpilogue::PlainOut(out) => {
+            let use_vec4 = hidden_size.is_multiple_of(4);
+            let mut comb_params = Vec::with_capacity(16);
+            push_u32(&mut comb_params, num_tokens as u32);
+            push_u32(&mut comb_params, hidden_size as u32);
+            push_u32(&mut comb_params, top_k as u32);
+            push_u32(&mut comb_params, u32::from(use_vec4));
+
+            encoder.bind(0, &ws.expert_y);
+            encoder.bind(1, &ws.assign_to_grouped);
+            encoder.bind(2, out);
+            encoder.set_bytes(3, &comb_params);
+            let kernel = if expert_y_bf16 {
+                MOE_COMBINE_TOPK_BF16_KERNEL
+            } else {
+                MOE_COMBINE_TOPK_F32_KERNEL
+            };
+            encoder.dispatch(
+                kernel,
+                if use_vec4 {
+                    hidden_size / 4
+                } else {
+                    hidden_size
+                },
+                num_tokens,
+                1,
+            )
+        }
+        MoeCombineEpilogue::FusedShortConv {
+            static_weights,
+            kernel_size,
+            plain_scale,
+            residual,
+            out,
+            lanes,
+            tree_slots,
+        } => {
+            let (ts_buf, max_rows, has_tree) = match tree_slots {
+                Some((b, mr)) => (b, mr, 1u32),
+                None => (&ws.assign_to_grouped, MAX_SHORTCONV_BATCHED_ROWS, 0u32),
+            };
+            let mut params = Vec::with_capacity(32);
+            push_u32(&mut params, hidden_size as u32);
+            push_u32(&mut params, top_k as u32);
+            push_u32(&mut params, kernel_size as u32);
+            push_u32(&mut params, u32::from(plain_scale));
+            push_u32(&mut params, u32::from(residual.is_some()));
+            push_u32(&mut params, lanes.len() as u32);
+            push_u32(&mut params, max_rows as u32);
+            push_u32(&mut params, has_tree);
+
+            let mut lane_meta = Vec::with_capacity(lanes.len() * 16);
+            for l in lanes {
+                push_u32(&mut lane_meta, l.row_offset as u32);
+                push_u32(&mut lane_meta, l.rows as u32);
+                push_u32(&mut lane_meta, l.ring_slots as u32);
+                push_u32(&mut lane_meta, l.step_offset as u32);
+            }
+
+            encoder.bind(0, &ws.expert_y);
+            encoder.bind(1, &ws.assign_to_grouped);
+            encoder.bind(2, static_weights);
+            encoder.bind(3, residual.unwrap_or(out));
+            encoder.bind(4, out);
+            let fb_ring = lanes[0].ring;
+            for idx in 0..MAX_BATCHED_STATE_LANES {
+                encoder.bind(5 + idx, lanes.get(idx).map_or(fb_ring, |l| l.ring));
+            }
+            encoder.bind(13, ts_buf);
+            encoder.set_bytes(14, &params);
+            encoder.set_bytes(15, &lane_meta);
+
+            let any_prefill_rows = lanes.iter().any(|l| l.rows > MAX_SHORTCONV_BATCHED_ROWS);
+            if any_prefill_rows {
+                let kernel = if expert_y_bf16 {
+                    MOE_COMBINE_SHORTCONV_PREFILL_BF16_KERNEL
+                } else {
+                    MOE_COMBINE_SHORTCONV_PREFILL_F32_KERNEL
+                };
+                let ring_kernel = if expert_y_bf16 {
+                    MOE_COMBINE_UPDATE_RING_BF16_KERNEL
+                } else {
+                    MOE_COMBINE_UPDATE_RING_F32_KERNEL
+                };
+                let max_lane_rows = lanes.iter().map(|l| l.rows).max().unwrap_or(1);
+                let max_tail_rows = lanes
+                    .iter()
+                    .map(|l| l.rows.min(l.ring_slots))
+                    .max()
+                    .unwrap_or(1);
+                encoder.dispatch_threadgroups3d(
+                    kernel,
+                    (hidden_size / 4).div_ceil(8),
+                    max_lane_rows.div_ceil(32),
+                    lanes.len(),
+                    256,
+                )?;
+                return encoder.dispatch_threadgroups3d(
+                    ring_kernel,
+                    (hidden_size / 4).div_ceil(64),
+                    max_tail_rows,
+                    lanes.len(),
+                    64,
+                );
+            }
+
+            let kernel = if expert_y_bf16 {
+                MOE_COMBINE_SHORTCONV_BATCHED_BF16_KERNEL
+            } else {
+                MOE_COMBINE_SHORTCONV_BATCHED_F32_KERNEL
+            };
+            let fast_vec4 = hidden_size.is_multiple_of(4) && kernel_size == 4;
+            let (gx, threads) = if fast_vec4 {
+                let th = if lanes.len() <= 2 { 32 } else { 64 };
+                ((hidden_size / 4).div_ceil(th), th)
+            } else {
+                (hidden_size.div_ceil(256), 256)
+            };
+            encoder.dispatch_threadgroups(kernel, gx, lanes.len(), threads)
+        }
+    }
+}
+
+/// Combine a contiguous `[row_offset .. row_offset + rows)` slice of MoE `expert_y`
+/// assignments into `out`, allowing intra-chunk `ShortConv` checkpoint staging to
+/// extract its `<= 3` lag rows while the main pass uses fused `MoeCombineShortConv`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_moe_combine_rows(
+    encoder: &Encoder<'_>,
+    ws: &MoeGroupedWorkspace,
+    row_offset: usize,
+    rows: usize,
+    hidden_size: usize,
+    top_k: usize,
+    expert_y_bf16: bool,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    let end_row = row_offset
+        .checked_add(rows)
+        .ok_or_else(|| GpuError::Encode("MoE combine row_offset + rows overflow".into()))?;
+    if end_row > ws.max_tokens() {
+        return Err(GpuError::Encode(
+            "MoE combine row slice exceeds workspace token capacity".into(),
+        ));
+    }
+    check_buf_bytes(
+        out,
+        checked_f32_bytes(rows, hidden_size, "MoE combine slice out")?,
+        "MoE combine slice out",
+    )?;
+    let assign_slice = ws
+        .assign_to_grouped
+        .byte_slice(row_offset * top_k * 4, rows * top_k * 4)?;
+    let use_vec4 = hidden_size.is_multiple_of(4);
+    let mut comb_params = Vec::with_capacity(16);
+    push_u32(&mut comb_params, rows as u32);
+    push_u32(&mut comb_params, hidden_size as u32);
+    push_u32(&mut comb_params, top_k as u32);
+    push_u32(&mut comb_params, u32::from(use_vec4));
+
+    encoder.bind(0, &ws.expert_y);
+    encoder.bind(1, &assign_slice);
+    encoder.bind(2, out);
+    encoder.set_bytes(3, &comb_params);
+    let kernel = if expert_y_bf16 {
+        MOE_COMBINE_TOPK_BF16_KERNEL
+    } else {
+        MOE_COMBINE_TOPK_F32_KERNEL
+    };
+    encoder.dispatch(
+        kernel,
+        if use_vec4 {
+            hidden_size / 4
+        } else {
+            hidden_size
+        },
+        rows,
+        1,
+    )
+}
+
+fn validate_moe_weights_common(
+    w: MoeExpertWeights<'_>,
+    num_experts: usize,
+    out_f: usize,
+    in_f: usize,
+    allow_f32: bool,
+    label: &str,
+) -> Result<(), GpuError> {
+    match w {
+        MoeExpertWeights::Affine {
+            bits,
+            packed,
+            scales,
+            biases,
+        } => {
+            if !in_f.is_multiple_of(64) {
+                return Err(GpuError::Encode(format!(
+                    "{label} affine in_features ({in_f}) must be divisible by 64"
+                )));
+            }
+            let group_bytes = match bits {
+                4 => 32usize,
+                5 => 40usize,
+                6 => 48usize,
+                8 => 64usize,
+                _ => {
+                    return Err(GpuError::Encode(format!(
+                        "unsupported affine expert bit width {bits}"
+                    )))
+                }
+            };
+            let groups = in_f / 64;
+            let total_rows = num_experts
+                .checked_mul(out_f)
+                .ok_or_else(|| GpuError::Encode("expert row count overflow".into()))?;
+            check_buf_bytes(packed, total_rows * groups * group_bytes, label)?;
+            check_buf_bytes(scales, total_rows * groups * 2, label)?;
+            check_buf_bytes(biases, total_rows * groups * 2, label)?;
+            Ok(())
+        }
+        MoeExpertWeights::Bf16 { weight } => {
+            let bytes = num_experts
+                .checked_mul(out_f)
+                .and_then(|r| r.checked_mul(in_f))
+                .and_then(|e| e.checked_mul(2))
+                .ok_or_else(|| GpuError::Encode("BF16 expert byte overflow".into()))?;
+            check_buf_bytes(weight, bytes, label)
+        }
+        MoeExpertWeights::F32 { weight } => {
+            if !allow_f32 {
+                return Err(GpuError::Encode(format!(
+                    "{label} tensor MoE GEMM supports Q4/Q5/Q6/Q8/BF16, not F32"
+                )));
+            }
+            let bytes = num_experts
+                .checked_mul(out_f)
+                .and_then(|r| r.checked_mul(in_f))
+                .and_then(|e| e.checked_mul(4))
+                .ok_or_else(|| GpuError::Encode("F32 expert byte overflow".into()))?;
+            check_buf_bytes(weight, bytes, label)
+        }
+    }
+}
+
+fn activation_raw(act: MoeActivationKind) -> Result<(u32, f32, f32), GpuError> {
+    match act {
+        MoeActivationKind::SwiGlu => Ok((0, 1.0, 1.0)),
+        MoeActivationKind::Situ {
+            gate_softcap,
+            up_softcap,
+        } => {
+            if !gate_softcap.is_finite()
+                || gate_softcap <= 0.0
+                || !up_softcap.is_finite()
+                || up_softcap <= 0.0
+            {
+                return Err(GpuError::Encode(
+                    "SITU softcaps must be finite and strictly positive".into(),
+                ));
+            }
+            Ok((1, gate_softcap, up_softcap))
+        }
+    }
+}
+
+struct FusedMoeRouterLaunch<'a> {
+    logits: &'a Buffer,
+    bias: Option<&'a Buffer>,
+    scoring: super::loop_ops::MoeScoringKind,
+    route_scale: f32,
+    norm_topk_prob: bool,
+}
+
+/// Fuse `moe_route_topk_f32` + `moe_plan_indirect_gemv` into one single-TG (`256`-thread)
+/// launch (`moe_route_topk_plan_indirect_gemv_f32`) followed by Indirect Grouped MoE GEMV + `epilogue`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_moe_route_and_indirect_gemv_with_epilogue(
+    encoder: &Encoder<'_>,
+    logits: &Buffer,
+    bias: Option<&Buffer>,
+    scoring: super::loop_ops::MoeScoringKind,
+    route_scale: f32,
+    norm_topk_prob: bool,
+    x: &Buffer,
+    w13: MoeExpertWeights<'_>,
+    w2: MoeExpertWeights<'_>,
+    ws: &MoeGroupedWorkspace,
+    num_tokens: usize,
+    num_experts: usize,
+    top_k: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    activation: MoeActivationKind,
+    epilogue: MoeCombineEpilogue<'_>,
+) -> Result<(), GpuError> {
+    encode_moe_indirect_gemv_impl(
+        encoder,
+        Some(FusedMoeRouterLaunch {
+            logits,
+            bias,
+            scoring,
+            route_scale,
+            norm_topk_prob,
+        }),
+        x,
+        w13,
+        w2,
+        ws,
+        num_tokens,
+        num_experts,
+        top_k,
+        hidden_size,
+        intermediate_size,
+        activation,
+        epilogue,
+    )
+}
+
+/// Encode Decode / Small-Batch (`num_tokens <= 16`) Indirect Grouped MoE GEMV with `epilogue`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_moe_indirect_gemv_with_epilogue(
+    encoder: &Encoder<'_>,
+    x: &Buffer,
+    w13: MoeExpertWeights<'_>,
+    w2: MoeExpertWeights<'_>,
+    ws: &MoeGroupedWorkspace,
+    num_tokens: usize,
+    num_experts: usize,
+    top_k: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    activation: MoeActivationKind,
+    epilogue: MoeCombineEpilogue<'_>,
+) -> Result<(), GpuError> {
+    encode_moe_indirect_gemv_impl(
+        encoder,
+        None,
+        x,
+        w13,
+        w2,
+        ws,
+        num_tokens,
+        num_experts,
+        top_k,
+        hidden_size,
+        intermediate_size,
+        activation,
+        epilogue,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_moe_indirect_gemv_impl(
+    encoder: &Encoder<'_>,
+    fused_router: Option<FusedMoeRouterLaunch<'_>>,
+    x: &Buffer,
+    w13: MoeExpertWeights<'_>,
+    w2: MoeExpertWeights<'_>,
+    ws: &MoeGroupedWorkspace,
+    num_tokens: usize,
+    num_experts: usize,
+    top_k: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    activation: MoeActivationKind,
+    epilogue: MoeCombineEpilogue<'_>,
+) -> Result<(), GpuError> {
+    if num_tokens == 0 || num_tokens > MAX_MOE_INDIRECT_GEMV_TOKENS || num_tokens > ws.max_tokens()
+    {
+        return Err(GpuError::Encode(format!(
+            "encode_moe_indirect_gemv_with_epilogue requires 1..={MAX_MOE_INDIRECT_GEMV_TOKENS} tokens, got {num_tokens}"
+        )));
+    }
+    check_buf_bytes(
+        x,
+        checked_f32_bytes(num_tokens, hidden_size, "MoE GEMV x")?,
+        "MoE GEMV x",
+    )?;
+    validate_moe_epilogue(epilogue, num_tokens, hidden_size)?;
+    validate_moe_weights_common(
+        w13,
+        num_experts,
+        2 * intermediate_size,
+        hidden_size,
+        true,
+        "MoE w13",
+    )?;
+    validate_moe_weights_common(
+        w2,
+        num_experts,
+        hidden_size,
+        intermediate_size,
+        true,
+        "MoE w2",
+    )?;
+
+    let (act_kind, gate_sc, up_sc) = activation_raw(activation)?;
+    let both_q4_fast = num_tokens <= MAX_MOE_INDIRECT_GEMV_TOKENS
+        && matches!(w13, MoeExpertWeights::Affine { bits: 4, .. })
+        && matches!(w2, MoeExpertWeights::Affine { bits: 4, .. })
+        && hidden_size.is_multiple_of(64)
+        && intermediate_size.is_multiple_of(64);
+    let chunk_m8 = num_tokens > 8
+        && !encoder.device.supports_moe_tensor_gemm()
+        && num_tokens.saturating_mul(top_k) <= num_experts
+        && matches!(w13, MoeExpertWeights::Affine { .. })
+        && matches!(w2, MoeExpertWeights::Affine { .. });
+    let max_tile_tokens: u32 = if chunk_m8 { 8 } else { 0 };
+    let w13_use_m1 = num_tokens == 1 && matches!(w13, MoeExpertWeights::Affine { .. });
+    let w13_use_c2_r16 = both_q4_fast && num_tokens > 8 && !chunk_m8;
+    let w2_use_m1 =
+        !both_q4_fast && num_tokens == 1 && matches!(w2, MoeExpertWeights::Affine { .. });
+    let w13_gx = if w13_use_c2_r16 || w13_use_m1 {
+        intermediate_size.div_ceil(8)
+    } else {
+        intermediate_size.div_ceil(4)
+    };
+    let w2_gx = if both_q4_fast {
+        hidden_size.div_ceil(16)
+    } else if w2_use_m1 {
+        hidden_size.div_ceil(8)
+    } else {
+        hidden_size.div_ceil(4)
+    };
+
+    if let Some(router) = fused_router {
+        if num_experts == 0
+            || num_experts > MAX_MOE_EXPERTS
+            || top_k == 0
+            || top_k > super::loop_ops::MAX_MOE_TOPK
+            || top_k > num_experts
+            || !router.route_scale.is_finite()
+            || router.route_scale <= 0.0
+        {
+            return Err(GpuError::Encode(
+                "invalid moe_route_topk_plan_indirect_gemv_f32 configuration".into(),
+            ));
+        }
+        check_buf_bytes(
+            router.logits,
+            checked_f32_bytes(num_tokens, num_experts, "router logits")?,
+            "router logits",
+        )?;
+        let out_bytes = checked_f32_bytes(num_tokens, top_k, "router topk")?;
+        check_buf_bytes(&ws.topk_ids, out_bytes, "topk_ids")?;
+        check_buf_bytes(&ws.topk_weights, out_bytes, "topk_weights")?;
+        let (bias_buf, has_bias) = match router.bias {
+            Some(b) => {
+                check_buf_bytes(
+                    b,
+                    checked_f32_bytes(num_experts, 1, "router bias")?,
+                    "router bias",
+                )?;
+                (b, 1u32)
+            }
+            None => (router.logits, 0u32),
+        };
+        if encoder
+            .device
+            .pipelines
+            .contains_key(MOE_ROUTE_TOPK_PLAN_INDIRECT_GEMV_F32_KERNEL)
+        {
+            let mut rp = Vec::with_capacity(48);
+            push_u32(&mut rp, num_tokens as u32);
+            push_u32(&mut rp, num_experts as u32);
+            push_u32(&mut rp, top_k as u32);
+            push_u32(
+                &mut rp,
+                match router.scoring {
+                    super::loop_ops::MoeScoringKind::Sigmoid => 0,
+                    super::loop_ops::MoeScoringKind::Softmax => 1,
+                },
+            );
+            push_u32(&mut rp, has_bias);
+            push_u32(&mut rp, u32::from(router.norm_topk_prob));
+            push_f32(&mut rp, router.route_scale);
+            push_u32(&mut rp, w13_gx as u32);
+            push_u32(&mut rp, w2_gx as u32);
+            push_u32(&mut rp, max_tile_tokens);
+            push_u32(&mut rp, 0);
+            push_u32(&mut rp, 0);
+
+            encoder.bind(0, router.logits);
+            encoder.bind(1, bias_buf);
+            encoder.bind(2, &ws.topk_ids);
+            encoder.bind(3, &ws.topk_weights);
+            encoder.bind(4, &ws.active_experts);
+            encoder.bind(5, &ws.expert_offsets);
+            encoder.bind(6, &ws.grouped_tokens);
+            encoder.bind(7, &ws.grouped_weights);
+            encoder.bind(8, &ws.assign_to_grouped);
+            encoder.bind(9, &ws.indirect_args);
+            encoder.set_bytes(10, &rp);
+            encoder.dispatch_threadgroups(
+                MOE_ROUTE_TOPK_PLAN_INDIRECT_GEMV_F32_KERNEL,
+                1,
+                1,
+                256,
+            )?;
+        } else {
+            super::loop_ops::encode_moe_route_topk(
+                encoder,
+                router.logits,
+                router.bias,
+                &ws.topk_ids,
+                &ws.topk_weights,
+                num_tokens,
+                num_experts,
+                top_k,
+                router.scoring,
+                router.route_scale,
+                router.norm_topk_prob,
+            )?;
+            let mut plan_params = Vec::with_capacity(32);
+            push_u32(&mut plan_params, num_tokens as u32);
+            push_u32(&mut plan_params, num_experts as u32);
+            push_u32(&mut plan_params, top_k as u32);
+            push_u32(&mut plan_params, hidden_size as u32);
+            push_u32(&mut plan_params, intermediate_size as u32);
+            push_u32(&mut plan_params, w13_gx as u32);
+            push_u32(&mut plan_params, w2_gx as u32);
+            push_u32(&mut plan_params, max_tile_tokens);
+            encoder.bind(0, &ws.topk_ids);
+            encoder.bind(1, &ws.topk_weights);
+            encoder.bind(2, &ws.active_experts);
+            encoder.bind(3, &ws.expert_offsets);
+            encoder.bind(4, &ws.grouped_tokens);
+            encoder.bind(5, &ws.grouped_weights);
+            encoder.bind(6, &ws.assign_to_grouped);
+            encoder.bind(7, &ws.indirect_args);
+            encoder.set_bytes(8, &plan_params);
+            encoder.dispatch_threadgroups("moe_plan_indirect_gemv", 1, 1, 256)?;
+        }
+    } else {
+        let mut plan_params = Vec::with_capacity(32);
+        push_u32(&mut plan_params, num_tokens as u32);
+        push_u32(&mut plan_params, num_experts as u32);
+        push_u32(&mut plan_params, top_k as u32);
+        push_u32(&mut plan_params, hidden_size as u32);
+        push_u32(&mut plan_params, intermediate_size as u32);
+        push_u32(&mut plan_params, w13_gx as u32);
+        push_u32(&mut plan_params, w2_gx as u32);
+        push_u32(&mut plan_params, max_tile_tokens);
+
+        encoder.bind(0, &ws.topk_ids);
+        encoder.bind(1, &ws.topk_weights);
+        encoder.bind(2, &ws.active_experts);
+        encoder.bind(3, &ws.expert_offsets);
+        encoder.bind(4, &ws.grouped_tokens);
+        encoder.bind(5, &ws.grouped_weights);
+        encoder.bind(6, &ws.assign_to_grouped);
+        encoder.bind(7, &ws.indirect_args);
+        encoder.set_bytes(8, &plan_params);
+        encoder.dispatch_threadgroups("moe_plan_indirect_gemv", 1, 1, 256)?;
+    }
+
+    let mut exec_params = Vec::with_capacity(32);
+    push_u32(&mut exec_params, num_tokens as u32);
+    push_u32(&mut exec_params, hidden_size as u32);
+    push_u32(&mut exec_params, intermediate_size as u32);
+    push_u32(&mut exec_params, act_kind);
+    push_f32(&mut exec_params, gate_sc);
+    push_f32(&mut exec_params, up_sc);
+    push_u32(&mut exec_params, 0);
+    push_u32(&mut exec_params, 0);
+
+    match w13 {
+        MoeExpertWeights::Affine {
+            bits,
+            packed,
+            scales,
+            biases,
+        } => {
+            let kname = if num_tokens == 1 {
+                match bits {
+                    4 => "moe_gemv_w13_situ_q4_m1",
+                    5 => "moe_gemv_w13_situ_q5_m1",
+                    6 => "moe_gemv_w13_situ_q6_m1",
+                    8 => "moe_gemv_w13_situ_q8_m1",
+                    _ => return Err(GpuError::Encode("invalid w13 bits".into())),
+                }
+            } else if num_tokens <= 8 || chunk_m8 {
+                match bits {
+                    4 => "moe_gemv_w13_situ_q4_m8",
+                    5 => "moe_gemv_w13_situ_q5_m8",
+                    6 => "moe_gemv_w13_situ_q6_m8",
+                    8 => "moe_gemv_w13_situ_q8_m8",
+                    _ => return Err(GpuError::Encode("invalid w13 bits".into())),
+                }
+            } else {
+                match bits {
+                    4 if both_q4_fast => MOE_GEMV_W13_SITU_Q4_C2_R16_KERNEL,
+                    4 => "moe_gemv_w13_situ_q4",
+                    5 => "moe_gemv_w13_situ_q5",
+                    6 => "moe_gemv_w13_situ_q6",
+                    8 => "moe_gemv_w13_situ_q8",
+                    _ => return Err(GpuError::Encode("invalid w13 bits".into())),
+                }
+            };
+            encoder.bind(0, x);
+            encoder.bind(1, packed);
+            encoder.bind(2, scales);
+            encoder.bind(3, biases);
+            encoder.bind(4, &ws.active_experts);
+            encoder.bind(5, &ws.expert_offsets);
+            encoder.bind(6, &ws.grouped_tokens);
+            encoder.bind(7, &ws.inter_buf);
+            encoder.set_bytes(8, &exec_params);
+            encoder.dispatch_threadgroups_indirect(kname, &ws.indirect_args, 0, 128)?;
+        }
+        MoeExpertWeights::Bf16 { weight } => {
+            encoder.bind(0, x);
+            encoder.bind(1, weight);
+            encoder.bind(2, &ws.active_experts);
+            encoder.bind(3, &ws.expert_offsets);
+            encoder.bind(4, &ws.grouped_tokens);
+            encoder.bind(5, &ws.inter_buf);
+            encoder.set_bytes(6, &exec_params);
+            encoder.dispatch_threadgroups_indirect(
+                "moe_gemv_w13_situ_bf16",
+                &ws.indirect_args,
+                0,
+                128,
+            )?;
+        }
+        MoeExpertWeights::F32 { weight } => {
+            encoder.bind(0, x);
+            encoder.bind(1, weight);
+            encoder.bind(2, &ws.active_experts);
+            encoder.bind(3, &ws.expert_offsets);
+            encoder.bind(4, &ws.grouped_tokens);
+            encoder.bind(5, &ws.inter_buf);
+            encoder.set_bytes(6, &exec_params);
+            encoder.dispatch_threadgroups_indirect(
+                "moe_gemv_w13_situ_f32",
+                &ws.indirect_args,
+                0,
+                128,
+            )?;
+        }
+    }
+
+    match w2 {
+        MoeExpertWeights::Affine {
+            bits,
+            packed,
+            scales,
+            biases,
+        } => {
+            let kname = if num_tokens == 1 {
+                match bits {
+                    4 if both_q4_fast => MOE_GEMV_W2_Q4_HW2_BF16_R1_KERNEL,
+                    4 => "moe_gemv_w2_q4_m1",
+                    5 => "moe_gemv_w2_q5_m1",
+                    6 => "moe_gemv_w2_q6_m1",
+                    8 => "moe_gemv_w2_q8_m1",
+                    _ => return Err(GpuError::Encode("invalid w2 bits".into())),
+                }
+            } else if num_tokens <= 8 || chunk_m8 {
+                match bits {
+                    4 if both_q4_fast => MOE_GEMV_W2_Q4_HW2_BF16_R8_KERNEL,
+                    4 => "moe_gemv_w2_q4_m8",
+                    5 => "moe_gemv_w2_q5_m8",
+                    6 => "moe_gemv_w2_q6_m8",
+                    8 => "moe_gemv_w2_q8_m8",
+                    _ => return Err(GpuError::Encode("invalid w2 bits".into())),
+                }
+            } else {
+                match bits {
+                    4 if both_q4_fast => MOE_GEMV_W2_Q4_HW2_BF16_R16_KERNEL,
+                    4 => "moe_gemv_w2_q4",
+                    5 => "moe_gemv_w2_q5",
+                    6 => "moe_gemv_w2_q6",
+                    8 => "moe_gemv_w2_q8",
+                    _ => return Err(GpuError::Encode("invalid w2 bits".into())),
+                }
+            };
+            encoder.bind(0, &ws.inter_buf);
+            encoder.bind(1, packed);
+            encoder.bind(2, scales);
+            encoder.bind(3, biases);
+            encoder.bind(4, &ws.active_experts);
+            encoder.bind(5, &ws.expert_offsets);
+            encoder.bind(6, &ws.grouped_weights);
+            encoder.bind(7, &ws.expert_y);
+            encoder.set_bytes(8, &exec_params);
+            encoder.dispatch_threadgroups_indirect(kname, &ws.indirect_args, 12, 128)?;
+        }
+        MoeExpertWeights::Bf16 { weight } => {
+            encoder.bind(0, &ws.inter_buf);
+            encoder.bind(1, weight);
+            encoder.bind(2, &ws.active_experts);
+            encoder.bind(3, &ws.expert_offsets);
+            encoder.bind(4, &ws.grouped_weights);
+            encoder.bind(5, &ws.expert_y);
+            encoder.set_bytes(6, &exec_params);
+            encoder.dispatch_threadgroups_indirect(
+                "moe_gemv_w2_bf16",
+                &ws.indirect_args,
+                12,
+                128,
+            )?;
+        }
+        MoeExpertWeights::F32 { weight } => {
+            encoder.bind(0, &ws.inter_buf);
+            encoder.bind(1, weight);
+            encoder.bind(2, &ws.active_experts);
+            encoder.bind(3, &ws.expert_offsets);
+            encoder.bind(4, &ws.grouped_weights);
+            encoder.bind(5, &ws.expert_y);
+            encoder.set_bytes(6, &exec_params);
+            encoder.dispatch_threadgroups_indirect(
+                "moe_gemv_w2_f32",
+                &ws.indirect_args,
+                12,
+                128,
+            )?;
+        }
+    }
+
+    encode_moe_combine_epilogue(
+        encoder,
+        ws,
+        num_tokens,
+        hidden_size,
+        top_k,
+        both_q4_fast,
+        epilogue,
+    )
+}
+
+/// Encode universal 3-Bucket (`{64, 32, 16}`) `simdgroup_half8x8` Grouped MoE GEMM with `epilogue`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_moe_bucketed_gemm_with_epilogue(
+    encoder: &Encoder<'_>,
+    x: &Buffer,
+    w13: MoeExpertWeights<'_>,
+    w2: MoeExpertWeights<'_>,
+    ws: &MoeGroupedWorkspace,
+    num_tokens: usize,
+    num_experts: usize,
+    top_k: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    activation: MoeActivationKind,
+    epilogue: MoeCombineEpilogue<'_>,
+) -> Result<(), GpuError> {
+    if num_tokens == 0 || num_tokens > ws.max_tokens() {
+        return Err(GpuError::Encode(format!(
+            "encode_moe_bucketed_gemm_with_epilogue requires 1..={} tokens, got {num_tokens}",
+            ws.max_tokens()
+        )));
+    }
+    check_buf_bytes(
+        x,
+        checked_f32_bytes(num_tokens, hidden_size, "MoE GEMM x")?,
+        "MoE GEMM x",
+    )?;
+    validate_moe_epilogue(epilogue, num_tokens, hidden_size)?;
+    validate_moe_weights_common(
+        w13,
+        num_experts,
+        2 * intermediate_size,
+        hidden_size,
+        true,
+        "MoE w13",
+    )?;
+    validate_moe_weights_common(
+        w2,
+        num_experts,
+        hidden_size,
+        intermediate_size,
+        true,
+        "MoE w2",
+    )?;
+
+    let (act_kind, gate_sc, up_sc) = activation_raw(activation)?;
+    let w13_gx = (2 * intermediate_size).div_ceil(64);
+    let w2_gx = hidden_size.div_ceil(64);
+
+    let mut plan_params = Vec::with_capacity(32);
+    push_u32(&mut plan_params, num_tokens as u32);
+    push_u32(&mut plan_params, num_experts as u32);
+    push_u32(&mut plan_params, top_k as u32);
+    push_u32(&mut plan_params, hidden_size as u32);
+    push_u32(&mut plan_params, intermediate_size as u32);
+    push_u32(&mut plan_params, w13_gx as u32);
+    push_u32(&mut plan_params, w2_gx as u32);
+    push_u32(&mut plan_params, 0);
+
+    encoder.bind(0, &ws.topk_ids);
+    encoder.bind(1, &ws.expert_counts);
+    encoder.set_bytes(2, &plan_params);
+    encoder.dispatch_threadgroups(MOE_HIST_EXPERTS_KERNEL, num_experts, 1, 128)?;
+
+    encoder.bind(0, &ws.expert_counts);
+    encoder.bind(1, &ws.expert_offsets);
+    encoder.bind(2, &ws.tiles_64);
+    encoder.bind(3, &ws.tiles_32);
+    encoder.bind(4, &ws.tiles_16);
+    encoder.bind(5, &ws.indirect_args);
+    encoder.set_bytes(6, &plan_params);
+    encoder.dispatch_threadgroups("moe_scan_and_emit_buckets", 1, 1, 256)?;
+
+    encoder.bind(0, &ws.topk_ids);
+    encoder.bind(1, &ws.topk_weights);
+    encoder.bind(2, &ws.expert_offsets);
+    encoder.bind(3, &ws.grouped_tokens);
+    encoder.bind(4, &ws.grouped_weights);
+    encoder.bind(5, &ws.assign_to_grouped);
+    encoder.set_bytes(6, &plan_params);
+    encoder.dispatch_threadgroups(MOE_PLACE_TOKENS_KERNEL, num_experts, 1, 32)?;
+
+    let mut exec_params = Vec::with_capacity(32);
+    push_u32(&mut exec_params, num_tokens as u32);
+    push_u32(&mut exec_params, hidden_size as u32);
+    push_u32(&mut exec_params, intermediate_size as u32);
+    push_u32(&mut exec_params, act_kind);
+    push_f32(&mut exec_params, gate_sc);
+    push_f32(&mut exec_params, up_sc);
+    push_u32(&mut exec_params, 0);
+    push_u32(&mut exec_params, 0);
+
+    let is_f32_dense =
+        matches!(w13, MoeExpertWeights::F32 { .. }) || matches!(w2, MoeExpertWeights::F32 { .. });
+    if is_f32_dense {
+        let (MoeExpertWeights::F32 { weight: w13_b }, MoeExpertWeights::F32 { weight: w2_b }) =
+            (w13, w2)
+        else {
+            return Err(GpuError::Encode(
+                "F32 MoE expert mode requires both w13 and w2 in F32".into(),
+            ));
+        };
+        let total_assign = num_tokens * top_k;
+        encoder.bind(0, x);
+        encoder.bind(1, w13_b);
+        encoder.bind(2, &ws.expert_offsets);
+        encoder.bind(3, &ws.grouped_tokens);
+        encoder.bind(4, &ws.inter_buf);
+        encoder.set_bytes(5, &plan_params);
+        encoder.set_bytes(6, &exec_params);
+        encoder.dispatch(
+            "moe_grouped_f32_w13_situ",
+            intermediate_size,
+            total_assign,
+            1,
+        )?;
+
+        encoder.bind(0, &ws.inter_buf);
+        encoder.bind(1, w2_b);
+        encoder.bind(2, &ws.expert_offsets);
+        encoder.bind(3, &ws.grouped_weights);
+        encoder.bind(4, &ws.expert_y);
+        encoder.set_bytes(5, &plan_params);
+        encoder.set_bytes(6, &exec_params);
+        encoder.dispatch("moe_grouped_f32_w2", hidden_size, total_assign, 1)?;
+    } else {
+        let x_elems = num_tokens * hidden_size;
+        encoder.bind(0, x);
+        encoder.bind(1, &ws.x_half);
+        encoder.set_u32(2, x_elems as u32);
+        encoder.dispatch_1d("moe_f32_to_f16_sat", x_elems.div_ceil(4))?;
+
+        let tile_bufs = [&ws.tiles_64, &ws.tiles_32, &ws.tiles_16];
+        match w13 {
+            MoeExpertWeights::Affine {
+                bits,
+                packed,
+                scales,
+                biases,
+            } => {
+                let kernels: [&'static str; 3] = match bits {
+                    4 => [
+                        "moe_gemm_w13_situ_q4_m64",
+                        "moe_gemm_w13_situ_q4_m32",
+                        "moe_gemm_w13_situ_q4_m16",
+                    ],
+                    5 => [
+                        "moe_gemm_w13_situ_q5_m64",
+                        "moe_gemm_w13_situ_q5_m32",
+                        "moe_gemm_w13_situ_q5_m16",
+                    ],
+                    6 => [
+                        "moe_gemm_w13_situ_q6_m64",
+                        "moe_gemm_w13_situ_q6_m32",
+                        "moe_gemm_w13_situ_q6_m16",
+                    ],
+                    8 => [
+                        "moe_gemm_w13_situ_q8_m64",
+                        "moe_gemm_w13_situ_q8_m32",
+                        "moe_gemm_w13_situ_q8_m16",
+                    ],
+                    _ => return Err(GpuError::Encode("invalid w13 bits".into())),
+                };
+                for (b_idx, &kname) in kernels.iter().enumerate() {
+                    encoder.bind(0, &ws.x_half);
+                    encoder.bind(1, packed);
+                    encoder.bind(2, scales);
+                    encoder.bind(3, biases);
+                    encoder.bind(4, tile_bufs[b_idx]);
+                    encoder.bind(5, &ws.grouped_tokens);
+                    encoder.bind(6, &ws.inter_buf);
+                    encoder.set_bytes(7, &exec_params);
+                    encoder.dispatch_threadgroups_indirect(
+                        kname,
+                        &ws.indirect_args,
+                        b_idx * 12,
+                        128,
+                    )?;
+                }
+            }
+            MoeExpertWeights::Bf16 { weight } => {
+                let kernels = [
+                    "moe_gemm_w13_situ_bf16_m64",
+                    "moe_gemm_w13_situ_bf16_m32",
+                    "moe_gemm_w13_situ_bf16_m16",
+                ];
+                for (b_idx, &kname) in kernels.iter().enumerate() {
+                    encoder.bind(0, &ws.x_half);
+                    encoder.bind(1, weight);
+                    encoder.bind(2, tile_bufs[b_idx]);
+                    encoder.bind(3, &ws.grouped_tokens);
+                    encoder.bind(4, &ws.inter_buf);
+                    encoder.set_bytes(5, &exec_params);
+                    encoder.dispatch_threadgroups_indirect(
+                        kname,
+                        &ws.indirect_args,
+                        b_idx * 12,
+                        128,
+                    )?;
+                }
+            }
+            MoeExpertWeights::F32 { .. } => unreachable!(),
+        }
+
+        match w2 {
+            MoeExpertWeights::Affine {
+                bits,
+                packed,
+                scales,
+                biases,
+            } => {
+                let kernels: [&'static str; 3] = match bits {
+                    4 => [
+                        "moe_gemm_w2_q4_m64",
+                        "moe_gemm_w2_q4_m32",
+                        "moe_gemm_w2_q4_m16",
+                    ],
+                    5 => [
+                        "moe_gemm_w2_q5_m64",
+                        "moe_gemm_w2_q5_m32",
+                        "moe_gemm_w2_q5_m16",
+                    ],
+                    6 => [
+                        "moe_gemm_w2_q6_m64",
+                        "moe_gemm_w2_q6_m32",
+                        "moe_gemm_w2_q6_m16",
+                    ],
+                    8 => [
+                        "moe_gemm_w2_q8_m64",
+                        "moe_gemm_w2_q8_m32",
+                        "moe_gemm_w2_q8_m16",
+                    ],
+                    _ => return Err(GpuError::Encode("invalid w2 bits".into())),
+                };
+                for (b_idx, &kname) in kernels.iter().enumerate() {
+                    encoder.bind(0, &ws.inter_buf);
+                    encoder.bind(1, packed);
+                    encoder.bind(2, scales);
+                    encoder.bind(3, biases);
+                    encoder.bind(4, tile_bufs[b_idx]);
+                    encoder.bind(5, &ws.grouped_weights);
+                    encoder.bind(6, &ws.expert_y);
+                    encoder.set_bytes(7, &exec_params);
+                    encoder.dispatch_threadgroups_indirect(
+                        kname,
+                        &ws.indirect_args,
+                        36 + b_idx * 12,
+                        128,
+                    )?;
+                }
+            }
+            MoeExpertWeights::Bf16 { weight } => {
+                let kernels = [
+                    "moe_gemm_w2_bf16_m64",
+                    "moe_gemm_w2_bf16_m32",
+                    "moe_gemm_w2_bf16_m16",
+                ];
+                for (b_idx, &kname) in kernels.iter().enumerate() {
+                    encoder.bind(0, &ws.inter_buf);
+                    encoder.bind(1, weight);
+                    encoder.bind(2, tile_bufs[b_idx]);
+                    encoder.bind(3, &ws.grouped_weights);
+                    encoder.bind(4, &ws.expert_y);
+                    encoder.set_bytes(5, &exec_params);
+                    encoder.dispatch_threadgroups_indirect(
+                        kname,
+                        &ws.indirect_args,
+                        36 + b_idx * 12,
+                        128,
+                    )?;
+                }
+            }
+            MoeExpertWeights::F32 { .. } => unreachable!(),
+        }
+    }
+
+    encode_moe_combine_epilogue(encoder, ws, num_tokens, hidden_size, top_k, false, epilogue)
+}
+
+/// Encode Apple10 Metal 4 FP16-activation 4-Bucket (`{128, 64, 32, 16}`) Grouped MoE GEMM with `epilogue`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_moe_bucketed_gemm_tensor_with_epilogue(
+    encoder: &Encoder<'_>,
+    x: &Buffer,
+    w13: MoeExpertWeights<'_>,
+    w2: MoeExpertWeights<'_>,
+    ws: &MoeGroupedWorkspace,
+    scratch: &MoeTensorPrefillScratch,
+    num_tokens: usize,
+    num_experts: usize,
+    top_k: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    activation: MoeActivationKind,
+    epilogue: MoeCombineEpilogue<'_>,
+) -> Result<(), GpuError> {
+    encode_moe_bucketed_gemm_tensor_with_x_half_epilogue(
+        encoder,
+        x,
+        None,
+        w13,
+        w2,
+        ws,
+        scratch,
+        num_tokens,
+        num_experts,
+        top_k,
+        hidden_size,
+        intermediate_size,
+        activation,
+        epilogue,
+    )
+}
+
+/// Like [`encode_moe_bucketed_gemm_tensor_with_epilogue`], accepting an optional pre-converted
+/// `FP16` activation buffer `x_pre_half` (`[num_tokens, hidden_size]`) to halve gather read bandwidth.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_moe_bucketed_gemm_tensor_with_x_half_epilogue(
+    encoder: &Encoder<'_>,
+    x: &Buffer,
+    x_pre_half: Option<&Buffer>,
+    w13: MoeExpertWeights<'_>,
+    w2: MoeExpertWeights<'_>,
+    ws: &MoeGroupedWorkspace,
+    scratch: &MoeTensorPrefillScratch,
+    num_tokens: usize,
+    num_experts: usize,
+    top_k: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    activation: MoeActivationKind,
+    epilogue: MoeCombineEpilogue<'_>,
+) -> Result<(), GpuError> {
+    encode_moe_bucketed_gemm_tensor_inner(
+        encoder,
+        x,
+        x_pre_half,
+        w13,
+        w2,
+        ws,
+        scratch,
+        num_tokens,
+        num_experts,
+        top_k,
+        hidden_size,
+        intermediate_size,
+        activation,
+        epilogue,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_moe_bucketed_gemm_tensor_inner(
+    encoder: &Encoder<'_>,
+    x: &Buffer,
+    x_pre_half: Option<&Buffer>,
+    w13: MoeExpertWeights<'_>,
+    w2: MoeExpertWeights<'_>,
+    ws: &MoeGroupedWorkspace,
+    scratch: &MoeTensorPrefillScratch,
+    num_tokens: usize,
+    num_experts: usize,
+    top_k: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    activation: MoeActivationKind,
+    epilogue: MoeCombineEpilogue<'_>,
+    m128_cut_override: Option<u32>,
+) -> Result<(), GpuError> {
+    if num_tokens == 0 || num_tokens > ws.max_tokens() {
+        return Err(GpuError::Encode(format!(
+            "encode_moe_bucketed_gemm_tensor_with_epilogue requires 1..={} tokens, got {num_tokens}",
+            ws.max_tokens()
+        )));
+    }
+    let total_assign = num_tokens
+        .checked_mul(top_k)
+        .ok_or_else(|| GpuError::Encode("total_assign overflow".into()))?;
+    if total_assign > scratch.max_assign()
+        || hidden_size != scratch.hidden_size()
+        || intermediate_size > scratch.max_inter_cols()
+    {
+        return Err(GpuError::Encode(
+            "MoeTensorPrefillScratch incompatible with MoE tensor GEMM shape".into(),
+        ));
+    }
+    check_buf_bytes(
+        x,
+        checked_f32_bytes(num_tokens, hidden_size, "MoE tensor GEMM x")?,
+        "MoE tensor GEMM x",
+    )?;
+    validate_moe_epilogue(epilogue, num_tokens, hidden_size)?;
+    validate_moe_weights_common(
+        w13,
+        num_experts,
+        2 * intermediate_size,
+        hidden_size,
+        false,
+        "MoE w13",
+    )?;
+    validate_moe_weights_common(
+        w2,
+        num_experts,
+        hidden_size,
+        intermediate_size,
+        false,
+        "MoE w2",
+    )?;
+
+    let (act_kind, gate_sc, up_sc) = activation_raw(activation)?;
+    let both_q4 = matches!(w13, MoeExpertWeights::Affine { bits: 4, .. })
+        && matches!(w2, MoeExpertWeights::Affine { bits: 4, .. });
+    let default_m128_cut = if num_tokens >= 700 {
+        88
+    } else {
+        MOE_Q4_FP16_M128_CUTOFF
+    };
+    let m128_cut = if both_q4 {
+        m128_cut_override.unwrap_or(default_m128_cut)
+    } else {
+        u32::MAX
+    };
+    let m64_cut = MOE_TENSOR_M64_CUTOFF;
+    let only_m16 = both_q4
+        && num_tokens <= 32
+        && num_experts <= MAX_MOE_EXPERTS
+        && ws.tiles_16.len() >= (2 * num_experts + 1) * 16;
+    let pad0_flags = u32::from(both_q4) | (u32::from(only_m16) << 1);
+    let w13_gx = (2 * intermediate_size).div_ceil(64);
+    let w2_gx = hidden_size.div_ceil(64);
+
+    let mut plan_params = Vec::with_capacity(48);
+    push_u32(&mut plan_params, num_tokens as u32);
+    push_u32(&mut plan_params, num_experts as u32);
+    push_u32(&mut plan_params, top_k as u32);
+    push_u32(&mut plan_params, hidden_size as u32);
+    push_u32(&mut plan_params, intermediate_size as u32);
+    push_u32(&mut plan_params, w13_gx as u32);
+    push_u32(&mut plan_params, w2_gx as u32);
+    push_u32(&mut plan_params, m128_cut);
+    push_u32(&mut plan_params, m64_cut);
+    push_u32(&mut plan_params, w13_gx as u32);
+    push_u32(&mut plan_params, w2_gx as u32);
+    push_u32(&mut plan_params, pad0_flags);
+
+    if num_tokens <= 128 && num_experts <= MAX_MOE_EXPERTS {
+        encoder.bind(0, &ws.topk_ids);
+        encoder.bind(1, &ws.topk_weights);
+        encoder.bind(2, &ws.expert_offsets);
+        encoder.bind(3, &ws.grouped_tokens);
+        encoder.bind(4, &ws.grouped_weights);
+        encoder.bind(5, &ws.assign_to_grouped);
+        encoder.bind(6, &scratch.tiles_128);
+        encoder.bind(7, &ws.tiles_64);
+        encoder.bind(8, &ws.tiles_32);
+        encoder.bind(9, &ws.tiles_16);
+        encoder.bind(10, &ws.indirect_args);
+        encoder.bind(11, &scratch.indirect_args_128);
+        encoder.set_bytes(12, &plan_params);
+        encoder.dispatch_threadgroups(MOE_PLAN_TENSOR_4B_SMALL_KERNEL, 1, 1, 256)?;
+    } else {
+        encoder.bind(0, &ws.topk_ids);
+        encoder.bind(1, &ws.expert_counts);
+        encoder.set_bytes(2, &plan_params[..32]);
+        encoder.dispatch_threadgroups(MOE_HIST_EXPERTS_KERNEL, num_experts, 1, 128)?;
+
+        encoder.bind(0, &ws.expert_counts);
+        encoder.bind(1, &ws.expert_offsets);
+        encoder.bind(2, &scratch.tiles_128);
+        encoder.bind(3, &ws.tiles_64);
+        encoder.bind(4, &ws.tiles_32);
+        encoder.bind(5, &ws.tiles_16);
+        encoder.bind(6, &ws.indirect_args);
+        encoder.bind(7, &scratch.indirect_args_128);
+        encoder.set_bytes(8, &plan_params);
+        encoder.dispatch_threadgroups(MOE_SCAN_4B_KERNEL, 1, 1, 256)?;
+
+        encoder.bind(0, &ws.topk_ids);
+        encoder.bind(1, &ws.topk_weights);
+        encoder.bind(2, &ws.expert_offsets);
+        encoder.bind(3, &ws.grouped_tokens);
+        encoder.bind(4, &ws.grouped_weights);
+        encoder.bind(5, &ws.assign_to_grouped);
+        encoder.set_bytes(6, &plan_params[..32]);
+        encoder.dispatch_threadgroups(MOE_PLACE_TOKENS_KERNEL, num_experts, 1, 32)?;
+    }
+
+    // Because each token picks `top_k` distinct experts, `cnt[e] <= num_tokens` is a strict invariant:
+    // skip guaranteed-empty bucket dispatches and size zero-padding to the largest active bucket.
+    let can_have_m128 = both_q4 && num_tokens > m128_cut as usize;
+    let can_have_m64 = num_tokens > m64_cut as usize;
+    let can_have_m32 = !only_m16 && m64_cut > 16 && num_tokens > 16;
+    let first_bucket = if can_have_m64 {
+        0usize
+    } else if can_have_m32 {
+        1usize
+    } else {
+        2usize
+    };
+    let bucket_end = 3usize;
+    let pad_rows = if can_have_m128 {
+        MOE_TENSOR_PAD_ROWS
+    } else if can_have_m64 {
+        64
+    } else if can_have_m32 {
+        32
+    } else {
+        16
+    };
+    let dispatch_rows = total_assign + pad_rows;
+    check_buf_bytes(
+        &scratch.x_grouped_half,
+        checked_f16_bytes(
+            total_assign + MOE_TENSOR_PAD_ROWS,
+            hidden_size,
+            "x_grouped_half",
+        )?,
+        "x_grouped_half",
+    )?;
+    let use_indexed_w13_q4 = both_q4
+        && !can_have_m64
+        && x_pre_half.is_some()
+        && encoder
+            .device
+            .pipelines
+            .contains_key(MOE_W13_Q4_IDX_TENSOR_M32_KERNEL)
+        && encoder
+            .device
+            .pipelines
+            .contains_key(MOE_W13_Q4_IDX_TENSOR_M16_KERNEL);
+    if use_indexed_w13_q4 {
+        let xh = x_pre_half.expect("checked Some above");
+        check_buf_bytes(
+            xh,
+            checked_f16_bytes(num_tokens, hidden_size, "MoE tensor GEMM x_pre_half")?,
+            "MoE tensor GEMM x_pre_half",
+        )?;
+    } else if let Some(xh) = x_pre_half.filter(|_| {
+        encoder
+            .device
+            .pipelines
+            .contains_key(super::relpos_prefill::MOE_GATHER_X_HALF_F16_KERNEL)
+    }) {
+        check_buf_bytes(
+            xh,
+            checked_f16_bytes(num_tokens, hidden_size, "MoE tensor GEMM x_pre_half")?,
+            "MoE tensor GEMM x_pre_half",
+        )?;
+        encoder.bind(0, xh);
+        encoder.bind(1, &ws.grouped_tokens);
+        encoder.bind(2, &scratch.x_grouped_half);
+        encoder.set_u32x2(3, [total_assign as u32, hidden_size as u32]);
+        if hidden_size.is_multiple_of(4) {
+            encoder.dispatch_threadgroups(
+                super::relpos_prefill::MOE_GATHER_X_HALF_F16_KERNEL,
+                dispatch_rows.div_ceil(4),
+                1,
+                256,
+            )?;
+        } else {
+            encoder.dispatch_threadgroups(
+                super::relpos_prefill::MOE_GATHER_X_HALF_F16_KERNEL,
+                hidden_size.div_ceil(super::CONVERT_LANES * 4),
+                dispatch_rows,
+                super::CONVERT_LANES,
+            )?;
+        }
+    } else {
+        encoder.bind(0, x);
+        encoder.bind(1, &ws.grouped_tokens);
+        encoder.bind(2, &scratch.x_grouped_half);
+        encoder.set_u32x2(3, [total_assign as u32, hidden_size as u32]);
+        encoder.dispatch_threadgroups(
+            super::relpos_prefill::MOE_GATHER_X_HALF_KERNEL,
+            hidden_size.div_ceil(super::CONVERT_LANES * 4),
+            dispatch_rows,
+            super::CONVERT_LANES,
+        )?;
+    }
+    let _ = encode_moe_gather_x_half;
+
+    let mut exec_params = Vec::with_capacity(32);
+    push_u32(&mut exec_params, num_tokens as u32);
+    push_u32(&mut exec_params, hidden_size as u32);
+    push_u32(&mut exec_params, intermediate_size as u32);
+    push_u32(&mut exec_params, act_kind);
+    push_f32(&mut exec_params, gate_sc);
+    push_f32(&mut exec_params, up_sc);
+    push_u32(&mut exec_params, 0);
+    push_u32(&mut exec_params, 0);
+
+    let tile_bufs = [&ws.tiles_64, &ws.tiles_32, &ws.tiles_16];
+    match w13 {
+        MoeExpertWeights::Affine {
+            bits,
+            packed,
+            scales,
+            biases,
+        } => {
+            if use_indexed_w13_q4 {
+                let xh = x_pre_half.expect("checked Some above");
+                let idx_kernels = [
+                    "moe_gemm_w13_situ_q4_tensor_m64",
+                    MOE_W13_Q4_IDX_TENSOR_M32_KERNEL,
+                    MOE_W13_Q4_IDX_TENSOR_M16_KERNEL,
+                ];
+                for (b_idx, &kname) in idx_kernels.iter().enumerate().skip(first_bucket) {
+                    encoder.bind(0, xh);
+                    encoder.bind(1, packed);
+                    encoder.bind(2, scales);
+                    encoder.bind(3, biases);
+                    encoder.bind(4, tile_bufs[b_idx]);
+                    encoder.bind(5, &ws.grouped_tokens);
+                    encoder.bind(6, &scratch.inter_padded_half);
+                    encoder.set_bytes(7, &exec_params);
+                    encoder.dispatch_threadgroups_indirect(
+                        kname,
+                        &ws.indirect_args,
+                        b_idx * 12,
+                        128,
+                    )?;
+                }
+            } else {
+                if can_have_m128 {
+                    encoder.bind(0, &scratch.x_grouped_half);
+                    encoder.bind(1, packed);
+                    encoder.bind(2, scales);
+                    encoder.bind(3, biases);
+                    encoder.bind(4, &scratch.tiles_128);
+                    encoder.bind(5, &scratch.inter_padded_half);
+                    encoder.set_bytes(6, &exec_params);
+                    encoder.dispatch_threadgroups_indirect(
+                        MOE_W13_Q4_TENSOR_M128_KERNEL,
+                        &scratch.indirect_args_128,
+                        0,
+                        128,
+                    )?;
+                }
+                let kernels: [&'static str; 3] = match bits {
+                    4 => [
+                        "moe_gemm_w13_situ_q4_tensor_m64",
+                        "moe_gemm_w13_situ_q4_tensor_m32",
+                        "moe_gemm_w13_situ_q4_tensor_m16",
+                    ],
+                    5 => [
+                        "moe_gemm_w13_situ_q5_tensor_m64",
+                        "moe_gemm_w13_situ_q5_tensor_m32",
+                        "moe_gemm_w13_situ_q5_tensor_m16",
+                    ],
+                    6 => [
+                        "moe_gemm_w13_situ_q6_tensor_m64",
+                        "moe_gemm_w13_situ_q6_tensor_m32",
+                        "moe_gemm_w13_situ_q6_tensor_m16",
+                    ],
+                    8 => [
+                        "moe_gemm_w13_situ_q8_tensor_m64",
+                        "moe_gemm_w13_situ_q8_tensor_m32",
+                        "moe_gemm_w13_situ_q8_tensor_m16",
+                    ],
+                    _ => return Err(GpuError::Encode("invalid w13 bits".into())),
+                };
+                for (b_idx, &kname) in kernels
+                    .iter()
+                    .enumerate()
+                    .take(bucket_end)
+                    .skip(first_bucket)
+                {
+                    encoder.bind(0, &scratch.x_grouped_half);
+                    encoder.bind(1, packed);
+                    encoder.bind(2, scales);
+                    encoder.bind(3, biases);
+                    encoder.bind(4, tile_bufs[b_idx]);
+                    encoder.bind(5, &scratch.inter_padded_half);
+                    encoder.set_bytes(6, &exec_params);
+                    let threads = if bits == 4 && b_idx == 2 && !both_q4 {
+                        64
+                    } else {
+                        128
+                    };
+                    encoder.dispatch_threadgroups_indirect(
+                        kname,
+                        &ws.indirect_args,
+                        b_idx * 12,
+                        threads,
+                    )?;
+                }
+            }
+        }
+        MoeExpertWeights::Bf16 { weight } => {
+            let kernels = [
+                "moe_gemm_w13_situ_bf16_tensor_m64",
+                "moe_gemm_w13_situ_bf16_tensor_m32",
+                "moe_gemm_w13_situ_bf16_tensor_m16",
+            ];
+            for (b_idx, &kname) in kernels.iter().enumerate().skip(first_bucket) {
+                encoder.bind(0, &scratch.x_grouped_half);
+                encoder.bind(1, weight);
+                encoder.bind(2, tile_bufs[b_idx]);
+                encoder.bind(3, &scratch.inter_padded_half);
+                encoder.set_bytes(4, &exec_params);
+                encoder.dispatch_threadgroups_indirect(
+                    kname,
+                    &ws.indirect_args,
+                    b_idx * 12,
+                    128,
+                )?;
+            }
+        }
+        MoeExpertWeights::F32 { .. } => unreachable!(),
+    }
+
+    match w2 {
+        MoeExpertWeights::Affine {
+            bits,
+            packed,
+            scales,
+            biases,
+        } => {
+            if can_have_m128 {
+                encoder.bind(0, &scratch.inter_padded_half);
+                encoder.bind(1, packed);
+                encoder.bind(2, scales);
+                encoder.bind(3, biases);
+                encoder.bind(4, &scratch.tiles_128);
+                encoder.bind(5, &ws.grouped_weights);
+                encoder.bind(6, &ws.expert_y);
+                encoder.set_bytes(7, &exec_params);
+                encoder.dispatch_threadgroups_indirect(
+                    MOE_W2_Q4_TENSOR_BF16_M128_KERNEL,
+                    &scratch.indirect_args_128,
+                    12,
+                    128,
+                )?;
+            }
+            let kernels: [&'static str; 3] = match bits {
+                4 if both_q4 => MOE_W2_Q4_TENSOR_BF16_KERNELS,
+                4 => [
+                    "moe_gemm_w2_q4_tensor_m64",
+                    "moe_gemm_w2_q4_tensor_m32",
+                    "moe_gemm_w2_q4_tensor_m16",
+                ],
+                5 => [
+                    "moe_gemm_w2_q5_tensor_m64",
+                    "moe_gemm_w2_q5_tensor_m32",
+                    "moe_gemm_w2_q5_tensor_m16",
+                ],
+                6 => [
+                    "moe_gemm_w2_q6_tensor_m64",
+                    "moe_gemm_w2_q6_tensor_m32",
+                    "moe_gemm_w2_q6_tensor_m16",
+                ],
+                8 => [
+                    "moe_gemm_w2_q8_tensor_m64",
+                    "moe_gemm_w2_q8_tensor_m32",
+                    "moe_gemm_w2_q8_tensor_m16",
+                ],
+                _ => return Err(GpuError::Encode("invalid w2 bits".into())),
+            };
+            for (b_idx, &kname) in kernels
+                .iter()
+                .enumerate()
+                .take(bucket_end)
+                .skip(first_bucket)
+            {
+                encoder.bind(0, &scratch.inter_padded_half);
+                encoder.bind(1, packed);
+                encoder.bind(2, scales);
+                encoder.bind(3, biases);
+                encoder.bind(4, tile_bufs[b_idx]);
+                encoder.bind(5, &ws.grouped_weights);
+                encoder.bind(6, &ws.expert_y);
+                encoder.set_bytes(7, &exec_params);
+                let threads = if bits == 4 && b_idx == 2 && !both_q4 {
+                    64
+                } else {
+                    128
+                };
+                encoder.dispatch_threadgroups_indirect(
+                    kname,
+                    &ws.indirect_args,
+                    36 + b_idx * 12,
+                    threads,
+                )?;
+            }
+        }
+        MoeExpertWeights::Bf16 { weight } => {
+            let kernels = [
+                "moe_gemm_w2_bf16_tensor_m64",
+                "moe_gemm_w2_bf16_tensor_m32",
+                "moe_gemm_w2_bf16_tensor_m16",
+            ];
+            for (b_idx, &kname) in kernels.iter().enumerate().skip(first_bucket) {
+                encoder.bind(0, &scratch.inter_padded_half);
+                encoder.bind(1, weight);
+                encoder.bind(2, tile_bufs[b_idx]);
+                encoder.bind(3, &ws.grouped_weights);
+                encoder.bind(4, &ws.expert_y);
+                encoder.set_bytes(5, &exec_params);
+                encoder.dispatch_threadgroups_indirect(
+                    kname,
+                    &ws.indirect_args,
+                    36 + b_idx * 12,
+                    128,
+                )?;
+            }
+        }
+        MoeExpertWeights::F32 { .. } => unreachable!(),
+    }
+
+    encode_moe_combine_epilogue(
+        encoder,
+        ws,
+        num_tokens,
+        hidden_size,
+        top_k,
+        both_q4,
+        epilogue,
+    )
+}
+
+/// Encode Apple10 Metal 4 W4A8 (`int8 x int8 -> int32`) 4-Bucket Grouped MoE GEMM with `epilogue`
+/// (fusing half-bandwidth BF16 `expert_y` top-k combine + causal `ShortConv` when requested).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_moe_bucketed_gemm_tensor_w4a8_with_epilogue(
+    encoder: &Encoder<'_>,
+    x: &Buffer,
+    w13: MoeExpertWeights<'_>,
+    w2: MoeExpertWeights<'_>,
+    ws: &MoeGroupedWorkspace,
+    scratch: &MoeTensorPrefillScratch,
+    num_tokens: usize,
+    num_experts: usize,
+    top_k: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    activation: MoeActivationKind,
+    epilogue: MoeCombineEpilogue<'_>,
+) -> Result<(), GpuError> {
+    if num_tokens == 0 || num_tokens > ws.max_tokens() || num_tokens > scratch.max_tokens() {
+        return Err(GpuError::Encode(format!(
+            "encode_moe_bucketed_gemm_tensor_w4a8_with_epilogue requires 1..={} tokens, got {num_tokens}",
+            ws.max_tokens().min(scratch.max_tokens())
+        )));
+    }
+    let total_assign = num_tokens
+        .checked_mul(top_k)
+        .ok_or_else(|| GpuError::Encode("total_assign overflow".into()))?;
+    if total_assign > scratch.max_assign()
+        || hidden_size != scratch.hidden_size()
+        || intermediate_size > scratch.max_inter_cols()
+        || !hidden_size.is_multiple_of(64)
+        || !intermediate_size.is_multiple_of(64)
+    {
+        return Err(GpuError::Encode(
+            "MoeTensorPrefillScratch W4A8 incompatible with MoE W4A8 shape".into(),
+        ));
+    }
+    let (
+        MoeExpertWeights::Affine {
+            bits: 4,
+            packed: w13_packed,
+            scales: w13_scales,
+            biases: w13_biases,
+        },
+        MoeExpertWeights::Affine {
+            bits: 4,
+            packed: w2_packed,
+            scales: w2_scales,
+            biases: w2_biases,
+        },
+    ) = (w13, w2)
+    else {
+        return Err(GpuError::Encode(
+            "encode_moe_bucketed_gemm_tensor_w4a8_with_epilogue requires Q4G64 w13 and w2".into(),
+        ));
+    };
+
+    check_buf_bytes(
+        x,
+        checked_f32_bytes(num_tokens, hidden_size, "MoE W4A8 x")?,
+        "MoE W4A8 x",
+    )?;
+    validate_moe_epilogue(epilogue, num_tokens, hidden_size)?;
+    validate_moe_weights_common(
+        w13,
+        num_experts,
+        2 * intermediate_size,
+        hidden_size,
+        false,
+        "MoE W4A8 w13",
+    )?;
+    validate_moe_weights_common(
+        w2,
+        num_experts,
+        hidden_size,
+        intermediate_size,
+        false,
+        "MoE W4A8 w2",
+    )?;
+
+    let (act_kind, gate_sc, up_sc) = activation_raw(activation)?;
+    let w13_gx = (2 * intermediate_size).div_ceil(64);
+    let w2_gx = hidden_size.div_ceil(64);
+    let w13_m128_gx = (2 * intermediate_size).div_ceil(32);
+    let w2_m128_gx = hidden_size.div_ceil(32);
+
+    let mut plan_params = Vec::with_capacity(48);
+    push_u32(&mut plan_params, num_tokens as u32);
+    push_u32(&mut plan_params, num_experts as u32);
+    push_u32(&mut plan_params, top_k as u32);
+    push_u32(&mut plan_params, hidden_size as u32);
+    push_u32(&mut plan_params, intermediate_size as u32);
+    let w4a8_m64_cut = MOE_TENSOR_M64_CUTOFF;
+    let w4a8_bucket_end = 4usize;
+    push_u32(&mut plan_params, w13_gx as u32);
+    push_u32(&mut plan_params, w2_gx as u32);
+    push_u32(&mut plan_params, MOE_Q4_W4A8_M128_CUTOFF);
+    push_u32(&mut plan_params, w4a8_m64_cut);
+    push_u32(&mut plan_params, w13_m128_gx as u32);
+    push_u32(&mut plan_params, w2_m128_gx as u32);
+    push_u32(&mut plan_params, 0);
+
+    if num_tokens <= 128 && num_experts <= MAX_MOE_EXPERTS {
+        encoder.bind(0, &ws.topk_ids);
+        encoder.bind(1, &ws.topk_weights);
+        encoder.bind(2, &ws.expert_offsets);
+        encoder.bind(3, &ws.grouped_tokens);
+        encoder.bind(4, &ws.grouped_weights);
+        encoder.bind(5, &ws.assign_to_grouped);
+        encoder.bind(6, &scratch.tiles_128);
+        encoder.bind(7, &ws.tiles_64);
+        encoder.bind(8, &ws.tiles_32);
+        encoder.bind(9, &ws.tiles_16);
+        encoder.bind(10, &ws.indirect_args);
+        encoder.bind(11, &scratch.indirect_args_128);
+        encoder.set_bytes(12, &plan_params);
+        encoder.dispatch_threadgroups(MOE_PLAN_TENSOR_4B_SMALL_KERNEL, 1, 1, 256)?;
+    } else {
+        encoder.bind(0, &ws.topk_ids);
+        encoder.bind(1, &ws.expert_counts);
+        encoder.set_bytes(2, &plan_params[..32]);
+        encoder.dispatch_threadgroups(MOE_HIST_EXPERTS_KERNEL, num_experts, 1, 128)?;
+
+        encoder.bind(0, &ws.expert_counts);
+        encoder.bind(1, &ws.expert_offsets);
+        encoder.bind(2, &scratch.tiles_128);
+        encoder.bind(3, &ws.tiles_64);
+        encoder.bind(4, &ws.tiles_32);
+        encoder.bind(5, &ws.tiles_16);
+        encoder.bind(6, &ws.indirect_args);
+        encoder.bind(7, &scratch.indirect_args_128);
+        encoder.set_bytes(8, &plan_params);
+        encoder.dispatch_threadgroups(MOE_SCAN_4B_KERNEL, 1, 1, 256)?;
+
+        encoder.bind(0, &ws.topk_ids);
+        encoder.bind(1, &ws.topk_weights);
+        encoder.bind(2, &ws.expert_offsets);
+        encoder.bind(3, &ws.grouped_tokens);
+        encoder.bind(4, &ws.grouped_weights);
+        encoder.bind(5, &ws.assign_to_grouped);
+        encoder.set_bytes(6, &plan_params[..32]);
+        encoder.dispatch_threadgroups(MOE_PLACE_TOKENS_KERNEL, num_experts, 1, 32)?;
+    }
+
+    encode_f32_to_i8_g64(
+        encoder,
+        num_tokens,
+        hidden_size,
+        x,
+        &scratch.x_codes,
+        &scratch.x_scales,
+    )?;
+
+    let x_storage_rows = w4a8_storage_rows(num_tokens) as u32;
+    let inter_storage_rows = w4a8_storage_rows(total_assign) as u32;
+    let mut exec_params = Vec::with_capacity(32);
+    push_u32(&mut exec_params, num_tokens as u32);
+    push_u32(&mut exec_params, hidden_size as u32);
+    push_u32(&mut exec_params, intermediate_size as u32);
+    push_u32(&mut exec_params, act_kind);
+    push_f32(&mut exec_params, gate_sc);
+    push_f32(&mut exec_params, up_sc);
+    push_u32(&mut exec_params, x_storage_rows);
+    push_u32(&mut exec_params, inter_storage_rows);
+
+    let first_w4a8_bucket = if num_tokens > MOE_Q4_W4A8_M128_CUTOFF as usize {
+        0usize
+    } else if num_tokens > w4a8_m64_cut as usize {
+        1usize
+    } else if num_tokens > 16 {
+        2usize
+    } else {
+        3usize
+    };
+    let all_tiles = [&scratch.tiles_128, &ws.tiles_64, &ws.tiles_32, &ws.tiles_16];
+    for (b_idx, &kname) in MOE_W13_Q4_W4A8_KERNELS
+        .iter()
+        .enumerate()
+        .take(w4a8_bucket_end)
+        .skip(first_w4a8_bucket)
+    {
+        encoder.bind(0, &scratch.x_codes);
+        encoder.bind(1, &scratch.x_scales);
+        encoder.bind(2, w13_packed);
+        encoder.bind(3, w13_scales);
+        encoder.bind(4, w13_biases);
+        encoder.bind(5, all_tiles[b_idx]);
+        encoder.bind(6, &ws.grouped_tokens);
+        encoder.bind(7, &ws.inter_buf);
+        encoder.set_bytes(8, &exec_params);
+        let (ind_buf, ind_off) = if b_idx == 0 {
+            (&scratch.indirect_args_128, 0)
+        } else {
+            (&ws.indirect_args, (b_idx - 1) * 12)
+        };
+        let threads = if b_idx == 3 { 64 } else { 128 };
+        encoder.dispatch_threadgroups_indirect(kname, ind_buf, ind_off, threads)?;
+    }
+
+    encode_bf16_to_i8_g64(
+        encoder,
+        total_assign,
+        intermediate_size,
+        &ws.inter_buf,
+        &scratch.inter_codes,
+        &scratch.inter_scales,
+    )?;
+
+    for (b_idx, &kname) in MOE_W2_Q4_W4A8_KERNELS
+        .iter()
+        .enumerate()
+        .take(w4a8_bucket_end)
+        .skip(first_w4a8_bucket)
+    {
+        encoder.bind(0, &scratch.inter_codes);
+        encoder.bind(1, &scratch.inter_scales);
+        encoder.bind(2, w2_packed);
+        encoder.bind(3, w2_scales);
+        encoder.bind(4, w2_biases);
+        encoder.bind(5, all_tiles[b_idx]);
+        encoder.bind(6, &ws.grouped_weights);
+        encoder.bind(7, &ws.expert_y);
+        encoder.set_bytes(8, &exec_params);
+        let (ind_buf, ind_off) = if b_idx == 0 {
+            (&scratch.indirect_args_128, 12)
+        } else {
+            (&ws.indirect_args, 36 + (b_idx - 1) * 12)
+        };
+        let threads = if b_idx == 3 { 64 } else { 128 };
+        encoder.dispatch_threadgroups_indirect(kname, ind_buf, ind_off, threads)?;
+    }
+
+    encode_moe_combine_epilogue(encoder, ws, num_tokens, hidden_size, top_k, true, epilogue)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Causal-Tree ShortConv & Single-Launch Session Ring Compaction
+// ---------------------------------------------------------------------------
+
+/// Multi-lane (`1..=8`) causal-tree `ShortConv` (`kernel_size <= 4`) + fused ring update
+/// + optional dynamic taps + optional residual add.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_shortconv_tree_batched(
+    encoder: &Encoder<'_>,
+    total_tokens: usize,
+    channels: usize,
+    kernel_size: usize,
+    plain_scale: bool,
+    x: &Buffer,
+    static_weights: &Buffer,
+    dynamic_taps: Option<(&Buffer, usize)>,
+    residual: Option<&Buffer>,
+    out: &Buffer,
+    lanes: &[ShortConvLaneSlice<'_>],
+    tree_slots: &Buffer,
+    max_rows_stride: usize,
+) -> Result<(), GpuError> {
+    if lanes.is_empty()
+        || lanes.len() > MAX_BATCHED_STATE_LANES
+        || total_tokens == 0
+        || channels == 0
+        || kernel_size == 0
+        || kernel_size > 4
+        || max_rows_stride == 0
+    {
+        return Err(GpuError::Encode(
+            "invalid encode_shortconv_tree_batched dimensions or lane count".into(),
+        ));
+    }
+    let io_bytes = checked_f32_bytes(total_tokens, channels, "ShortConv tree io")?;
+    let sw_bytes = checked_f32_bytes(channels, kernel_size, "ShortConv tree static_w")?;
+    check_buf_bytes(x, io_bytes, "ShortConv tree x")?;
+    check_buf_bytes(out, io_bytes, "ShortConv tree out")?;
+    check_buf_bytes(static_weights, sw_bytes, "ShortConv tree static_w")?;
+    if let Some(res) = residual {
+        check_buf_bytes(res, io_bytes, "ShortConv tree residual")?;
+    }
+    check_buf_bytes(
+        tree_slots,
+        lanes
+            .len()
+            .checked_mul(max_rows_stride)
+            .and_then(|n| n.checked_mul(16))
+            .ok_or_else(|| GpuError::Encode("tree_slots byte overflow".into()))?,
+        "ShortConv tree_slots",
+    )?;
+
+    let (dyn_buf, num_heads, has_dyn) = match dynamic_taps {
+        Some((db, nh)) => {
+            if nh == 0 || !channels.is_multiple_of(nh) {
+                return Err(GpuError::Encode(format!(
+                    "ShortConv channels ({channels}) must be divisible by num_heads ({nh})"
+                )));
+            }
+            check_buf_bytes(
+                db,
+                checked_f32_bytes(total_tokens, nh * kernel_size, "ShortConv tree dyn")?,
+                "ShortConv tree dyn",
+            )?;
+            (db, nh, 1u32)
+        }
+        None => (static_weights, 1usize, 0u32),
+    };
+
+    for l in lanes {
+        if l.rows == 0
+            || l.rows > MAX_SHORTCONV_BATCHED_ROWS
+            || l.rows > max_rows_stride
+            || l.ring_slots < kernel_size.saturating_sub(1).saturating_add(l.rows)
+            || l.row_offset.saturating_add(l.rows) > total_tokens
+        {
+            return Err(GpuError::Encode(
+                "invalid ShortConvLaneSlice bounds for causal tree".into(),
+            ));
+        }
+        check_buf_bytes(
+            l.ring,
+            checked_f32_bytes(l.ring_slots, channels, "ShortConv tree ring")?,
+            "ShortConv tree ring",
+        )?;
+    }
+
+    let mut params = Vec::with_capacity(32);
+    push_u32(&mut params, channels as u32);
+    push_u32(&mut params, kernel_size as u32);
+    push_u32(&mut params, num_heads as u32);
+    push_u32(&mut params, has_dyn);
+    push_u32(&mut params, u32::from(plain_scale));
+    push_u32(&mut params, u32::from(residual.is_some()));
+    push_u32(&mut params, lanes.len() as u32);
+    push_u32(&mut params, max_rows_stride as u32);
+
+    let mut lane_meta = Vec::with_capacity(lanes.len() * 16);
+    for l in lanes {
+        push_u32(&mut lane_meta, l.row_offset as u32);
+        push_u32(&mut lane_meta, l.rows as u32);
+        push_u32(&mut lane_meta, l.ring_slots as u32);
+        push_u32(&mut lane_meta, l.step_offset as u32);
+    }
+
+    encoder.bind(0, x);
+    encoder.bind(1, static_weights);
+    encoder.bind(2, dyn_buf);
+    encoder.bind(3, residual.unwrap_or(x));
+    encoder.bind(4, out);
+    let fb_ring = lanes[0].ring;
+    for idx in 0..MAX_BATCHED_STATE_LANES {
+        encoder.bind(5 + idx, lanes.get(idx).map_or(fb_ring, |l| l.ring));
+    }
+    encoder.bind(13, tree_slots);
+    encoder.set_bytes(14, &params);
+    encoder.set_bytes(15, &lane_meta);
+    encoder.dispatch_threadgroups(
+        SHORTCONV_TREE_BATCHED_F32_KERNEL,
+        channels.div_ceil(256),
+        lanes.len(),
+        256,
+    )
+}
+
+/// Compact accepted tree ring entries `base_step + accepted_rows[i] -> base_step + i`
+/// across all `kv_rings + d_rings` `ShortConv` rings of a session's contiguous `arena`.
+///
+/// No-op when `accepted_rows.len() <= 1` or `accepted_rows[i] == i` for all `i`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_shortconv_compact_tree(
+    encoder: &Encoder<'_>,
+    arena: &Buffer,
+    kv_rings: usize,
+    kv_channels: usize,
+    d_rings: usize,
+    d_channels: usize,
+    ring_slots: usize,
+    base_step: usize,
+    accepted_rows: &[usize],
+) -> Result<(), GpuError> {
+    let total_rings = kv_rings.saturating_add(d_rings);
+    if total_rings == 0 || accepted_rows.len() <= 1 {
+        return Ok(());
+    }
+    if accepted_rows.len() > MAX_SHORTCONV_BATCHED_ROWS {
+        return Err(GpuError::Encode(format!(
+            "shortconv_compact_tree accepted_rows ({}) exceeds {MAX_SHORTCONV_BATCHED_ROWS}",
+            accepted_rows.len()
+        )));
+    }
+    if accepted_rows[0] != 0 || accepted_rows.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(GpuError::Encode(format!(
+            "shortconv_compact_tree requires strictly increasing accepted_rows starting at 0, got {accepted_rows:?}"
+        )));
+    }
+    if accepted_rows.iter().enumerate().all(|(i, &r)| r == i) {
+        return Ok(());
+    }
+    if ring_slots == 0 {
+        return Err(GpuError::Encode("ring_slots must be non-zero".into()));
+    }
+    let max_row = *accepted_rows.last().unwrap_or(&0);
+    if max_row >= ring_slots {
+        return Err(GpuError::Encode(format!(
+            "accepted tree row ({max_row}) >= ring_slots ({ring_slots})"
+        )));
+    }
+    let kv_section_floats = kv_rings
+        .checked_mul(ring_slots)
+        .and_then(|n| n.checked_mul(kv_channels))
+        .ok_or_else(|| GpuError::Encode("kv_section_floats overflow".into()))?;
+    let d_section_floats = d_rings
+        .checked_mul(ring_slots)
+        .and_then(|n| n.checked_mul(d_channels))
+        .ok_or_else(|| GpuError::Encode("d_section_floats overflow".into()))?;
+    let total_floats = kv_section_floats
+        .checked_add(d_section_floats)
+        .ok_or_else(|| GpuError::Encode("arena float count overflow".into()))?;
+    check_buf_bytes(
+        arena,
+        checked_f32_bytes(total_floats, 1, "ShortConv arena")?,
+        "ShortConv arena",
+    )?;
+    let d_off_u32 = u32::try_from(kv_section_floats)
+        .map_err(|_| GpuError::Encode("kv_section_floats exceeds u32".into()))?;
+
+    let mut params = Vec::with_capacity(32);
+    push_u32(&mut params, kv_rings as u32);
+    push_u32(&mut params, kv_channels as u32);
+    push_u32(&mut params, d_rings as u32);
+    push_u32(&mut params, d_channels as u32);
+    push_u32(&mut params, ring_slots as u32);
+    push_u32(&mut params, base_step as u32);
+    push_u32(&mut params, accepted_rows.len() as u32);
+    push_u32(&mut params, d_off_u32);
+
+    let mut rows_bytes = Vec::with_capacity(MAX_SHORTCONV_BATCHED_ROWS * 4);
+    for idx in 0..MAX_SHORTCONV_BATCHED_ROWS {
+        push_u32(
+            &mut rows_bytes,
+            accepted_rows.get(idx).copied().unwrap_or(0) as u32,
+        );
+    }
+
+    let max_ch = kv_channels.max(d_channels);
+    encoder.bind(0, arena);
+    encoder.set_bytes(1, &params);
+    encoder.set_bytes(2, &rows_bytes);
+    encoder.dispatch_threadgroups(
+        SHORTCONV_COMPACT_TREE_F32_KERNEL,
+        max_ch.div_ceil(256),
+        total_rings,
+        256,
+    )
+}
+
+/// Unpadded `[0..count)` `FP32 -> BF16` copy (`0 B` tail padding, safe for sub-slices).
+pub fn encode_copy_f32_to_bf16_unpadded(
+    encoder: &Encoder<'_>,
+    src: &Buffer,
+    dst: &Buffer,
+    count: usize,
+) -> Result<(), GpuError> {
+    if count == 0 {
+        return Err(GpuError::Encode("copy count must be non-zero".into()));
+    }
+    check_buf_bytes(
+        src,
+        checked_f32_bytes(count, 1, "f32_to_bf16 src")?,
+        "f32_to_bf16 src",
+    )?;
+    check_buf_bytes(
+        dst,
+        checked_f16_bytes(count, 1, "f32_to_bf16 dst")?,
+        "f32_to_bf16 dst",
+    )?;
+    let cnt_u32 = u32::try_from(count).map_err(|_| GpuError::Encode("count exceeds u32".into()))?;
+    encoder.bind(0, src);
+    encoder.bind(1, dst);
+    encoder.set_u32(2, cnt_u32);
+    encoder.dispatch_threadgroups(
+        COPY_F32_TO_BF16_VEC4_KERNEL,
+        count.div_ceil(4).div_ceil(256),
+        1,
+        256,
+    )
+}
+
+/// Unpadded `[0..count)` `BF16 -> BF16` copy (`2x` lower DRAM traffic than `copy_vec4_f32`).
+pub fn encode_copy_bf16_unpadded(
+    encoder: &Encoder<'_>,
+    src: &Buffer,
+    dst: &Buffer,
+    count: usize,
+) -> Result<(), GpuError> {
+    if count == 0 {
+        return Err(GpuError::Encode("copy count must be non-zero".into()));
+    }
+    let bytes = checked_f16_bytes(count, 1, "copy_bf16")?;
+    check_buf_bytes(src, bytes, "copy_bf16 src")?;
+    check_buf_bytes(dst, bytes, "copy_bf16 dst")?;
+    let cnt_u32 = u32::try_from(count).map_err(|_| GpuError::Encode("count exceeds u32".into()))?;
+    encoder.bind(0, src);
+    encoder.bind(1, dst);
+    encoder.set_u32(2, cnt_u32);
+    encoder.dispatch_threadgroups(
+        COPY_BF16_VEC4_KERNEL,
+        count.div_ceil(4).div_ceil(256),
+        1,
+        256,
+    )
+}
+
+/// Paired `K + V` multi-lane (`1..=8`) shift-register `ShortConv` (`rows <= 16`, `kernel_size <= 9`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_shortconv_kv_pair_batched(
+    encoder: &Encoder<'_>,
+    total_tokens: usize,
+    channels: usize,
+    kernel_size: usize,
+    plain_scale: bool,
+    k_in: &Buffer,
+    v_in: &Buffer,
+    k_static_weights: &Buffer,
+    v_static_weights: &Buffer,
+    dynamic_taps: Option<(&Buffer, &Buffer, usize)>,
+    k_out: &Buffer,
+    v_out: &Buffer,
+    k_lanes: &[ShortConvLaneSlice<'_>],
+    v_lanes: &[ShortConvLaneSlice<'_>],
+) -> Result<(), GpuError> {
+    if k_lanes.is_empty()
+        || k_lanes.len() != v_lanes.len()
+        || k_lanes.len() > MAX_BATCHED_STATE_LANES
+        || total_tokens == 0
+        || channels == 0
+        || kernel_size == 0
+        || kernel_size > 9
+    {
+        return Err(GpuError::Encode(
+            "invalid encode_shortconv_kv_pair_batched dimensions or lane count".into(),
+        ));
+    }
+    let io_bytes = checked_f32_bytes(total_tokens, channels, "ShortConv KV pair io")?;
+    let sw_bytes = checked_f32_bytes(channels, kernel_size, "ShortConv KV pair static_w")?;
+    check_buf_bytes(k_in, io_bytes, "ShortConv k_in")?;
+    check_buf_bytes(v_in, io_bytes, "ShortConv v_in")?;
+    check_buf_bytes(k_out, io_bytes, "ShortConv k_out")?;
+    check_buf_bytes(v_out, io_bytes, "ShortConv v_out")?;
+    check_buf_bytes(k_static_weights, sw_bytes, "ShortConv k_static_w")?;
+    check_buf_bytes(v_static_weights, sw_bytes, "ShortConv v_static_w")?;
+
+    let (k_dyn, v_dyn, num_heads, has_dyn) = match dynamic_taps {
+        Some((kdb, vdb, nh)) => {
+            if nh == 0 || !channels.is_multiple_of(nh) {
+                return Err(GpuError::Encode(format!(
+                    "ShortConv channels ({channels}) must be divisible by num_heads ({nh})"
+                )));
+            }
+            let dt_bytes =
+                checked_f32_bytes(total_tokens, nh * kernel_size, "ShortConv KV pair dyn")?;
+            check_buf_bytes(kdb, dt_bytes, "ShortConv k_dyn")?;
+            check_buf_bytes(vdb, dt_bytes, "ShortConv v_dyn")?;
+            (kdb, vdb, nh, 1u32)
+        }
+        None => (k_static_weights, v_static_weights, 1usize, 0u32),
+    };
+
+    for slice_set in [k_lanes, v_lanes] {
+        for l in slice_set {
+            if l.rows == 0
+                || l.rows > MAX_SHORTCONV_BATCHED_ROWS
+                || l.ring_slots < kernel_size
+                || l.row_offset.saturating_add(l.rows) > total_tokens
+            {
+                return Err(GpuError::Encode("invalid ShortConvLaneSlice bounds".into()));
+            }
+            check_buf_bytes(
+                l.ring,
+                checked_f32_bytes(l.ring_slots, channels, "ShortConv lane ring")?,
+                "ShortConv lane ring",
+            )?;
+            let end_step = l
+                .step_offset
+                .checked_add(l.rows)
+                .ok_or_else(|| GpuError::Encode("ShortConv step_offset overflow".into()))?;
+            let _ = u32::try_from(end_step)
+                .map_err(|_| GpuError::Encode("ShortConv step_offset exceeds u32".into()))?;
+        }
+    }
+
+    let head_dim = channels / num_heads;
+    let use_vec4 = channels.is_multiple_of(4) && kernel_size == 4 && head_dim.is_multiple_of(4);
+    let mut params = Vec::with_capacity(32);
+    push_u32(&mut params, channels as u32);
+    push_u32(&mut params, kernel_size as u32);
+    push_u32(&mut params, num_heads as u32);
+    push_u32(&mut params, has_dyn);
+    push_u32(&mut params, u32::from(plain_scale));
+    push_u32(&mut params, 0);
+    push_u32(&mut params, k_lanes.len() as u32);
+    push_u32(&mut params, u32::from(use_vec4));
+
+    let mut k_meta = Vec::with_capacity(k_lanes.len() * 16);
+    let mut v_meta = Vec::with_capacity(v_lanes.len() * 16);
+    for (kl, vl) in k_lanes.iter().zip(v_lanes.iter()) {
+        push_u32(&mut k_meta, kl.row_offset as u32);
+        push_u32(&mut k_meta, kl.rows as u32);
+        push_u32(&mut k_meta, kl.ring_slots as u32);
+        push_u32(&mut k_meta, kl.step_offset as u32);
+
+        push_u32(&mut v_meta, vl.row_offset as u32);
+        push_u32(&mut v_meta, vl.rows as u32);
+        push_u32(&mut v_meta, vl.ring_slots as u32);
+        push_u32(&mut v_meta, vl.step_offset as u32);
+    }
+
+    encoder.bind(0, k_in);
+    encoder.bind(1, v_in);
+    encoder.bind(2, k_static_weights);
+    encoder.bind(3, v_static_weights);
+    encoder.bind(4, k_dyn);
+    encoder.bind(5, v_dyn);
+    encoder.bind(6, k_out);
+    encoder.bind(7, v_out);
+    let k_fb = k_lanes[0].ring;
+    let v_fb = v_lanes[0].ring;
+    for idx in 0..MAX_BATCHED_STATE_LANES {
+        encoder.bind(8 + idx, k_lanes.get(idx).map_or(k_fb, |l| l.ring));
+        encoder.bind(16 + idx, v_lanes.get(idx).map_or(v_fb, |l| l.ring));
+    }
+    encoder.set_bytes(24, &params);
+    encoder.set_bytes(25, &k_meta);
+    encoder.set_bytes(26, &v_meta);
+    if use_vec4 {
+        let d4 = channels / 4;
+        encoder.dispatch_threadgroups(
+            SHORTCONV_KV_PAIR_BATCHED_F32_KERNEL,
+            d4.div_ceil(32),
+            k_lanes.len() * 2,
+            32,
+        )
+    } else {
+        encoder.dispatch_threadgroups(
+            SHORTCONV_KV_PAIR_BATCHED_F32_KERNEL,
+            channels.div_ceil(256),
+            k_lanes.len() * 2,
+            256,
+        )
+    }
+}
+
+/// Mix `AttnRes` depth states with half-bandwidth `BF16` `blocks` (`[num_blocks, rows, hidden_size]`
+/// `u16`) + exact `FP32` `cur` (`[rows, hidden_size]`), optionally fusing post-mix `RMSNorm`
+/// (`fused_rms_gamma`) when `num_queries == 1`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attn_res_mix_bf16_blocks_with_scratch(
+    encoder: &Encoder<'_>,
+    blocks_bf16: Option<&Buffer>,
+    num_blocks: usize,
+    cur: &Buffer,
+    queries: &Buffer,
+    scratch: &Buffer,
+    out: &Buffer,
+    rows: usize,
+    hidden_size: usize,
+    num_queries: usize,
+    normalize_values: bool,
+    eps: f32,
+    q_major: bool,
+    fused_rms_gamma: Option<&Buffer>,
+) -> Result<(), GpuError> {
+    if rows == 0 || hidden_size == 0 || num_queries == 0 {
+        return Err(GpuError::Encode(
+            "AttnRes rows, hidden_size, and num_queries must be non-zero".into(),
+        ));
+    }
+    if num_blocks + 1 > MAX_ATTN_RES_STATES || num_queries > MAX_ATTN_RES_QUERIES {
+        return Err(GpuError::Encode(
+            "AttnRes states or queries exceed limit".into(),
+        ));
+    }
+    if !eps.is_finite() || eps <= 0.0 {
+        return Err(GpuError::Encode(
+            "AttnRes eps must be finite and positive".into(),
+        ));
+    }
+    if fused_rms_gamma.is_some() && num_queries != 1 {
+        return Err(GpuError::Encode(
+            "fused_rms_gamma requires num_queries == 1".into(),
+        ));
+    }
+
+    let cur_bytes = checked_f32_bytes(rows, hidden_size, "AttnRes cur")?;
+    let q_bytes = checked_f32_bytes(num_queries, hidden_size, "AttnRes queries")?;
+    let out_bytes = checked_f32_bytes(rows, num_queries * hidden_size, "AttnRes out")?;
+    check_buf_bytes(cur, cur_bytes, "AttnRes cur")?;
+    check_buf_bytes(queries, q_bytes, "AttnRes queries")?;
+    check_buf_bytes(out, out_bytes, "AttnRes out")?;
+    if let Some(g) = fused_rms_gamma {
+        check_buf_bytes(
+            g,
+            checked_f32_bytes(hidden_size, 1, "AttnRes gamma")?,
+            "AttnRes gamma",
+        )?;
+    }
+
+    let blocks_buf = if num_blocks > 0 {
+        let b = blocks_bf16.ok_or_else(|| {
+            GpuError::Encode("AttnRes blocks_bf16 buffer required when num_blocks > 0".into())
+        })?;
+        check_buf_bytes(
+            b,
+            checked_f16_bytes(num_blocks, rows * hidden_size, "AttnRes blocks_bf16")?,
+            "AttnRes blocks_bf16",
+        )?;
+        b
+    } else {
+        cur
+    };
+
+    let threads = rmsnorm_lanes(hidden_size).min(256);
+    let can_fuse_rms_in_mix = fused_rms_gamma.is_some()
+        && hidden_size.is_multiple_of(4)
+        && (hidden_size / 4) <= threads * 8;
+    let can_single_read_reg_mix = rows > 32
+        && num_blocks <= 8
+        && num_queries <= MAX_ATTN_RES_QUERIES
+        && hidden_size.is_multiple_of(4)
+        && (hidden_size / 4) <= threads * 3;
+
+    let use_two_pass = fused_rms_gamma.is_none()
+        && !can_single_read_reg_mix
+        && rows <= 16
+        && num_blocks >= 4
+        && hidden_size >= 512
+        && hidden_size.is_multiple_of(4)
+        && scratch.len() >= rows * ATTN_RES_SPLIT_SCRATCH_FLOATS_PER_ROW * 4;
+
+    if use_two_pass {
+        let mut params = Vec::with_capacity(32);
+        push_u32(&mut params, rows as u32);
+        push_u32(&mut params, hidden_size as u32);
+        push_u32(&mut params, num_blocks as u32);
+        push_u32(&mut params, num_queries as u32);
+        push_u32(&mut params, u32::from(normalize_values));
+        push_f32(&mut params, eps);
+        push_u32(&mut params, u32::from(q_major));
+        push_u32(&mut params, 0);
+
+        encoder.bind(0, blocks_buf);
+        encoder.bind(1, cur);
+        encoder.bind(2, queries);
+        encoder.bind(3, scratch);
+        encoder.set_bytes(4, &params);
+        encoder.dispatch_threadgroups(
+            ATTN_RES_SCORES_BF16_F32_KERNEL,
+            num_blocks + 1,
+            rows,
+            128,
+        )?;
+
+        encoder.bind(0, blocks_buf);
+        encoder.bind(1, cur);
+        encoder.bind(2, scratch);
+        encoder.bind(3, out);
+        encoder.set_bytes(4, &params);
+        return encoder.dispatch_threadgroups(
+            ATTN_RES_COMBINE_BF16_F32_KERNEL,
+            (hidden_size / 4).div_ceil(64),
+            rows,
+            64,
+        );
+    }
+
+    let mut params = Vec::with_capacity(32);
+    push_u32(&mut params, rows as u32);
+    push_u32(&mut params, hidden_size as u32);
+    push_u32(&mut params, num_blocks as u32);
+    push_u32(&mut params, num_queries as u32);
+    push_u32(&mut params, u32::from(normalize_values));
+    push_f32(&mut params, eps);
+    push_u32(&mut params, u32::from(q_major));
+    push_u32(&mut params, u32::from(can_fuse_rms_in_mix));
+
+    encoder.bind(0, blocks_buf);
+    encoder.bind(1, cur);
+    encoder.bind(2, queries);
+    encoder.bind(3, out);
+    encoder.bind(4, fused_rms_gamma.unwrap_or(queries));
+    encoder.set_bytes(5, &params);
+    encoder.dispatch_threadgroups(ATTN_RES_MIX_BF16_F32_KERNEL, rows, 1, threads)?;
+
+    if let Some(gamma) = fused_rms_gamma.filter(|_| !can_fuse_rms_in_mix) {
+        super::encode_rmsnorm(encoder, out, gamma, out, hidden_size, rows, eps)?;
+    }
+    Ok(())
+}
+
+/// Mix exact `FP32` `AttnRes` depth states (`blocks` + `cur`), fusing post-mix `RMSNorm`
+/// (`fused_rms_gamma`) in-register when `num_queries == 1` and `fused_rms_gamma.is_some()`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attn_res_mix_f32_with_optional_rmsnorm(
+    encoder: &Encoder<'_>,
+    blocks: Option<&Buffer>,
+    num_blocks: usize,
+    cur: &Buffer,
+    queries: &Buffer,
+    scratch: &Buffer,
+    out: &Buffer,
+    rows: usize,
+    hidden_size: usize,
+    num_queries: usize,
+    normalize_values: bool,
+    eps: f32,
+    q_major: bool,
+    fused_rms_gamma: Option<&Buffer>,
+) -> Result<(), GpuError> {
+    let Some(gamma) = fused_rms_gamma else {
+        return super::loop_ops::encode_attn_res_mix_with_scratch(
+            encoder,
+            blocks,
+            num_blocks,
+            cur,
+            queries,
+            scratch,
+            out,
+            rows,
+            hidden_size,
+            num_queries,
+            normalize_values,
+            eps,
+            q_major,
+        );
+    };
+
+    if rows == 0 || hidden_size == 0 || num_queries != 1 {
+        return Err(GpuError::Encode(
+            "encode_attn_res_mix_f32_with_optional_rmsnorm fused RMSNorm requires rows > 0, hidden_size > 0, num_queries == 1".into(),
+        ));
+    }
+    if num_blocks + 1 > MAX_ATTN_RES_STATES {
+        return Err(GpuError::Encode("AttnRes states exceed limit".into()));
+    }
+    if !eps.is_finite() || eps <= 0.0 {
+        return Err(GpuError::Encode(
+            "AttnRes eps must be finite and positive".into(),
+        ));
+    }
+
+    let io_bytes = checked_f32_bytes(rows, hidden_size, "AttnRes io")?;
+    let g_bytes = checked_f32_bytes(hidden_size, 1, "AttnRes gamma")?;
+    check_buf_bytes(cur, io_bytes, "AttnRes cur")?;
+    check_buf_bytes(queries, g_bytes, "AttnRes queries")?;
+    check_buf_bytes(out, io_bytes, "AttnRes out")?;
+    check_buf_bytes(gamma, g_bytes, "AttnRes gamma")?;
+
+    let blocks_buf = if num_blocks > 0 {
+        let b = blocks.ok_or_else(|| {
+            GpuError::Encode("AttnRes blocks buffer required when num_blocks > 0".into())
+        })?;
+        check_buf_bytes(
+            b,
+            checked_f32_bytes(num_blocks, rows * hidden_size, "AttnRes blocks")?,
+            "AttnRes blocks",
+        )?;
+        b
+    } else {
+        cur
+    };
+
+    let threads = rmsnorm_lanes(hidden_size).min(256);
+    let can_fuse_rms_in_mix = hidden_size.is_multiple_of(4) && (hidden_size / 4) <= threads * 8;
+    let pad1 = 2u32 | u32::from(can_fuse_rms_in_mix);
+
+    let mut params = Vec::with_capacity(32);
+    push_u32(&mut params, rows as u32);
+    push_u32(&mut params, hidden_size as u32);
+    push_u32(&mut params, num_blocks as u32);
+    push_u32(&mut params, 1);
+    push_u32(&mut params, u32::from(normalize_values));
+    push_f32(&mut params, eps);
+    push_u32(&mut params, u32::from(q_major));
+    push_u32(&mut params, pad1);
+
+    encoder.bind(0, blocks_buf);
+    encoder.bind(1, cur);
+    encoder.bind(2, queries);
+    encoder.bind(3, out);
+    encoder.bind(4, gamma);
+    encoder.set_bytes(5, &params);
+    encoder.dispatch_threadgroups(ATTN_RES_MIX_BF16_F32_KERNEL, rows, 1, threads)?;
+
+    if !can_fuse_rms_in_mix {
+        super::encode_rmsnorm(encoder, out, gamma, out, hidden_size, rows, eps)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 3. Batched 3-Way BF16 Loop Controllers & Batched RMSNorm
+// ---------------------------------------------------------------------------
+
+/// Fused 3-dispatch (`rms_concat_batched -> down_batched -> mix_batched`) execution of
+/// `gates` (`1..=4`, typically `3` for `(attn, k, v)`) BF16 loop controllers using exact FP32
+/// activations on `w_down`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_loop_controllers_bf16_batched(
+    encoder: &Encoder<'_>,
+    cur: &Buffer,
+    msg: &Buffer,
+    concat_scratch: &Buffer,
+    gate_scratch: &Buffer,
+    w_down: &Buffer,
+    w_forget: &Buffer,
+    w_gain: &Buffer,
+    out: &Buffer,
+    rows: usize,
+    hidden_size: usize,
+    rank: usize,
+    gates: usize,
+    shared_cur: bool,
+    eps: f32,
+) -> Result<(), GpuError> {
+    encode_loop_controllers_bf16_batched_with_f16_down(
+        encoder,
+        cur,
+        msg,
+        concat_scratch,
+        gate_scratch,
+        w_down,
+        w_forget,
+        w_gain,
+        out,
+        rows,
+        hidden_size,
+        rank,
+        gates,
+        shared_cur,
+        eps,
+        false,
+    )
+}
+
+/// Like [`encode_loop_controllers_bf16_batched`], optionally enabling fused FP16
+/// `loop_rms_concat_batched_f16` + Apple10 Metal 4 TensorOps `loop_down_bf16_f16a_batched_tensor`
+/// when `allow_f16_down` is `true` and `rows >= 16`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_loop_controllers_bf16_batched_with_f16_down(
+    encoder: &Encoder<'_>,
+    cur: &Buffer,
+    msg: &Buffer,
+    concat_scratch: &Buffer,
+    gate_scratch: &Buffer,
+    w_down: &Buffer,
+    w_forget: &Buffer,
+    w_gain: &Buffer,
+    out: &Buffer,
+    rows: usize,
+    hidden_size: usize,
+    rank: usize,
+    gates: usize,
+    shared_cur: bool,
+    eps: f32,
+    allow_f16_down: bool,
+) -> Result<(), GpuError> {
+    if rows == 0
+        || hidden_size == 0
+        || rank == 0
+        || rank > MAX_LOOP_CTRL_RANK
+        || gates == 0
+        || gates > 4
+        || !eps.is_finite()
+        || eps <= 0.0
+    {
+        return Err(GpuError::Encode(
+            "invalid encode_loop_controllers_bf16_batched parameters".into(),
+        ));
+    }
+    let single_io = checked_f32_bytes(rows, hidden_size, "batched ctrl single_io")?;
+    let multi_io = checked_f32_bytes(gates * rows, hidden_size, "batched ctrl multi_io")?;
+    let concat_bytes = checked_f32_bytes(gates * rows, 2 * hidden_size, "batched ctrl concat")?;
+    let gate_bytes = checked_f32_bytes(gates * rows, rank, "batched ctrl gate")?;
+    let wd_bytes = checked_f16_bytes(gates * rank, 2 * hidden_size, "batched ctrl w_down")?;
+    let wfg_bytes = checked_f16_bytes(gates * hidden_size, rank, "batched ctrl w_fg")?;
+
+    check_buf_bytes(
+        cur,
+        if shared_cur { single_io } else { multi_io },
+        "batched ctrl cur",
+    )?;
+    check_buf_bytes(msg, multi_io, "batched ctrl msg")?;
+    check_buf_bytes(concat_scratch, concat_bytes, "batched ctrl concat_scratch")?;
+    check_buf_bytes(gate_scratch, gate_bytes, "batched ctrl gate_scratch")?;
+    check_buf_bytes(w_down, wd_bytes, "batched ctrl w_down")?;
+    check_buf_bytes(w_forget, wfg_bytes, "batched ctrl w_forget")?;
+    check_buf_bytes(w_gain, wfg_bytes, "batched ctrl w_gain")?;
+    check_buf_bytes(out, multi_io, "batched ctrl out")?;
+
+    // 1. Batched RMSNorm + concat (`[gates, rows, 2 * hidden_size]`):
+    let two_d = 2 * hidden_size;
+    let use_tensor_mix = allow_f16_down
+        && rows >= 2
+        && encoder.device.supports_bf16_f16a_tensor_matmul()
+        && encoder
+            .device
+            .pipelines
+            .contains_key(LOOP_DOWN_BF16_F16A_BATCHED_ROW_F16OUT_KERNEL)
+        && encoder
+            .device
+            .pipelines
+            .contains_key(LOOP_DOWN_BF16_F16A_BATCHED_F16OUT_TENSOR_KERNEL)
+        && encoder
+            .device
+            .pipelines
+            .contains_key(LOOP_CONTROLLER_MIX_BF16_F16A_BATCHED_TENSOR_KERNEL)
+        && encoder
+            .device
+            .pipelines
+            .contains_key(LOOP_CONTROLLER_MIX_BF16_F16A_BATCHED_TENSOR_M16_KERNEL);
+    let use_tensor_down = use_tensor_mix
+        || (allow_f16_down
+            && rows >= 16
+            && two_d > 128
+            && encoder.device.supports_bf16_f16a_tensor_matmul());
+    let shared_cur_mode: u32 = if !shared_cur {
+        0
+    } else if rows <= 16 {
+        2
+    } else {
+        1
+    };
+    let mut rms_params = Vec::with_capacity(32);
+    push_u32(&mut rms_params, rows as u32);
+    push_u32(&mut rms_params, hidden_size as u32);
+    push_u32(&mut rms_params, gates as u32);
+    push_u32(&mut rms_params, shared_cur_mode);
+    push_f32(&mut rms_params, eps);
+    push_u32(&mut rms_params, 0);
+    push_u32(&mut rms_params, 0);
+    push_u32(&mut rms_params, 0);
+
+    encoder.bind(0, cur);
+    encoder.bind(1, msg);
+    encoder.bind(2, concat_scratch);
+    encoder.set_bytes(3, &rms_params);
+    encoder.dispatch_threadgroups(
+        if use_tensor_down {
+            LOOP_RMS_CONCAT_BATCHED_F16_KERNEL
+        } else {
+            LOOP_RMS_CONCAT_BATCHED_F32_KERNEL
+        },
+        rows,
+        if shared_cur_mode == 1 { 1 } else { gates },
+        rmsnorm_lanes(hidden_size),
+    )?;
+
+    // 2. Batched BF16 `down` (`[gates, rows, 2 * hidden_size] -> [gates, rows, rank]`):
+    encoder.bind(0, concat_scratch);
+    encoder.bind(1, w_down);
+    encoder.bind(2, gate_scratch);
+    encoder.set_u32x4(3, [rows as u32, rank as u32, two_d as u32, gates as u32]);
+    if use_tensor_mix {
+        let m16_tgs = rank.div_ceil(32) * rows.div_ceil(16) * gates;
+        if rows > 128 && rank >= 32 {
+            encoder.dispatch_threadgroups3d(
+                LOOP_DOWN_BF16_F16A_BATCHED_F16OUT_TENSOR_KERNEL,
+                rank.div_ceil(32),
+                rows.div_ceil(64),
+                gates,
+                128,
+            )?;
+        } else if rows > 32 && rank >= 32 && m16_tgs >= 18 {
+            encoder.dispatch_threadgroups3d(
+                LOOP_DOWN_BF16_F16A_BATCHED_F16OUT_TENSOR_M16_KERNEL,
+                rank.div_ceil(32),
+                rows.div_ceil(16),
+                gates,
+                32,
+            )?;
+        } else {
+            let split_k = rank < 256 && two_d >= 256;
+            let gx = if split_k { rank } else { rank.div_ceil(4) };
+            encoder.dispatch_threadgroups3d(
+                LOOP_DOWN_BF16_F16A_BATCHED_ROW_F16OUT_KERNEL,
+                gx,
+                rows.div_ceil(8),
+                gates,
+                128,
+            )?;
+        }
+    } else if use_tensor_down {
+        if rows <= 32 || rank <= 32 {
+            encoder.dispatch_threadgroups3d(
+                LOOP_DOWN_BF16_F16A_BATCHED_TENSOR_M16_KERNEL,
+                rank.div_ceil(32),
+                rows.div_ceil(16),
+                gates,
+                32,
+            )?;
+        } else {
+            encoder.dispatch_threadgroups3d(
+                LOOP_DOWN_BF16_F16A_BATCHED_TENSOR_KERNEL,
+                rank.div_ceil(64),
+                rows.div_ceil(32),
+                gates,
+                128,
+            )?;
+        }
+    } else if rows <= 16 || (rank.div_ceil(16) * rows.div_ceil(16) * gates) < 16 {
+        let split_k = rank < 256 && two_d >= 256;
+        let gx = if split_k { rank } else { rank.div_ceil(4) };
+        encoder.dispatch_threadgroups3d(
+            LOOP_DOWN_BF16_BATCHED_ROW_F32_KERNEL,
+            gx,
+            rows.div_ceil(8),
+            gates,
+            128,
+        )?;
+    } else {
+        encoder.dispatch_threadgroups3d(
+            LOOP_DOWN_BF16_BATCHED_F32_MMA_KERNEL,
+            rank.div_ceil(16),
+            rows.div_ceil(16),
+            gates,
+            128,
+        )?;
+    }
+
+    // 3. Batched BF16 `forget + gain + tanh mix`:
+    let mut mix_params = Vec::with_capacity(32);
+    push_u32(&mut mix_params, rows as u32);
+    push_u32(&mut mix_params, hidden_size as u32);
+    push_u32(&mut mix_params, rank as u32);
+    push_u32(&mut mix_params, gates as u32);
+    push_u32(&mut mix_params, u32::from(shared_cur));
+    push_u32(&mut mix_params, 0);
+    push_u32(&mut mix_params, 0);
+    push_u32(&mut mix_params, 0);
+
+    encoder.bind(0, cur);
+    encoder.bind(1, msg);
+    encoder.bind(2, gate_scratch);
+    encoder.bind(3, w_forget);
+    encoder.bind(4, w_gain);
+    encoder.bind(5, out);
+    encoder.set_bytes(6, &mix_params);
+    if use_tensor_mix {
+        if rows <= 32 || hidden_size <= 32 {
+            encoder.dispatch_threadgroups3d(
+                LOOP_CONTROLLER_MIX_BF16_F16A_BATCHED_TENSOR_M16_KERNEL,
+                hidden_size.div_ceil(32),
+                rows.div_ceil(16),
+                gates,
+                32,
+            )
+        } else {
+            encoder.dispatch_threadgroups3d(
+                LOOP_CONTROLLER_MIX_BF16_F16A_BATCHED_TENSOR_KERNEL,
+                hidden_size.div_ceil(64),
+                rows.div_ceil(32),
+                gates,
+                128,
+            )
+        }
+    } else if rows == 1 && rank.is_multiple_of(8) {
+        encoder.dispatch_threadgroups3d(
+            LOOP_CONTROLLER_MIX_BF16_BATCHED_R1_KERNEL,
+            hidden_size.div_ceil(16),
+            1,
+            gates,
+            128,
+        )
+    } else if rows <= 16 {
+        encoder.dispatch_threadgroups3d(
+            LOOP_CONTROLLER_MIX_BF16_BATCHED_MMA_R8_KERNEL,
+            hidden_size.div_ceil(32),
+            rows.div_ceil(8),
+            gates,
+            128,
+        )
+    } else {
+        encoder.dispatch_threadgroups3d(
+            LOOP_CONTROLLER_MIX_BF16_BATCHED_MMA_KERNEL,
+            hidden_size.div_ceil(32),
+            rows.div_ceil(32),
+            gates,
+            128,
+        )
+    }
+}
+
+/// Dispatch zero-SRAM `q6_matmul_sg_tensor_m32` (`rows <= 32`) when compiled on Apple10+, otherwise
+/// delegating to [`super::encode_q6_matmul_tensor_f16`] (`_m64` / `m128`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q6_matmul_tensor_f16_fast(
+    encoder: &Encoder<'_>,
+    shape: super::TensorMatmulShape,
+    x_half: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    if shape.rows <= 32
+        && encoder
+            .device
+            .pipelines
+            .contains_key(Q6_MATMUL_SG_TENSOR_M32_KERNEL)
+    {
+        let threads = if shape.rows <= 16 { 64 } else { 128 };
+        encoder.bind(0, x_half);
+        encoder.bind(1, packed);
+        encoder.bind(2, scales);
+        encoder.bind(3, biases);
+        encoder.bind(4, out);
+        encoder.set_u32x4(5, shape.config());
+        return encoder.dispatch_threadgroups(
+            Q6_MATMUL_SG_TENSOR_M32_KERNEL,
+            shape.out_features.div_ceil(64),
+            1,
+            threads,
+        );
+    }
+    if shape.rows > 128
+        && shape.out_features >= 4096
+        && (1..=32).contains(&(shape.rows % 128))
+        && encoder
+            .device
+            .pipelines
+            .contains_key(Q6_MATMUL_SG_TENSOR_M32_KERNEL)
+    {
+        let rem = shape.rows % 128;
+        let full_rows = shape.rows - rem;
+        let full_shape =
+            super::TensorMatmulShape::new(full_rows, shape.out_features, shape.in_features)?;
+        super::encode_q6_matmul_tensor_f16(
+            encoder, full_shape, x_half, packed, scales, biases, out,
+        )?;
+        let x_tail = x_half.byte_slice(
+            full_rows * shape.in_features * 2,
+            rem * shape.in_features * 2,
+        )?;
+        let out_tail = out.byte_slice(
+            full_rows * shape.out_features * 4,
+            rem * shape.out_features * 4,
+        )?;
+        let rem_shape = super::TensorMatmulShape::new(rem, shape.out_features, shape.in_features)?;
+        let threads = if rem <= 16 { 64 } else { 128 };
+        encoder.bind(0, &x_tail);
+        encoder.bind(1, packed);
+        encoder.bind(2, scales);
+        encoder.bind(3, biases);
+        encoder.bind(4, &out_tail);
+        encoder.set_u32x4(5, rem_shape.config());
+        return encoder.dispatch_threadgroups(
+            Q6_MATMUL_SG_TENSOR_M32_KERNEL,
+            shape.out_features.div_ceil(64),
+            1,
+            threads,
+        );
+    }
+    super::encode_q6_matmul_tensor_f16(encoder, shape, x_half, packed, scales, biases, out)
+}
+
+/// Dispatch zero-SRAM `q6_matmul_sg_tensor_split5_m32` (`rows <= 32`) when compiled on Apple10+,
+/// otherwise delegating to [`super::encode_q6_matmul_tensor_split5_f16`] (`_m32` / `_m64` / `m128`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q6_matmul_tensor_split5_f16_fast(
+    encoder: &Encoder<'_>,
+    shape: super::TensorMatmulShape,
+    x_half: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    outputs: &[(&Buffer, usize)],
+) -> Result<(), GpuError> {
+    if shape.rows > 128
+        && shape.out_features >= 4096
+        && (1..=32).contains(&(shape.rows % 128))
+        && encoder
+            .device
+            .pipelines
+            .contains_key(Q6_MATMUL_SG_TENSOR_SPLIT5_M32_KERNEL)
+    {
+        let rem = shape.rows % 128;
+        let full_rows = shape.rows - rem;
+        let full_shape =
+            super::TensorMatmulShape::new(full_rows, shape.out_features, shape.in_features)?;
+        super::encode_q6_matmul_tensor_split5_f16(
+            encoder, full_shape, x_half, packed, scales, biases, outputs,
+        )?;
+        let x_tail = x_half.byte_slice(
+            full_rows * shape.in_features * 2,
+            rem * shape.in_features * 2,
+        )?;
+        let mut tail_bufs = Vec::with_capacity(outputs.len());
+        for &(buf, width) in outputs {
+            tail_bufs.push((
+                buf.byte_slice(full_rows * width * 4, rem * width * 4)?,
+                width,
+            ));
+        }
+        let tail_refs: Vec<(&Buffer, usize)> = tail_bufs.iter().map(|(b, w)| (b, *w)).collect();
+        let rem_shape = super::TensorMatmulShape::new(rem, shape.out_features, shape.in_features)?;
+        return encode_q6_matmul_tensor_split5_f16_fast(
+            encoder, rem_shape, &x_tail, packed, scales, biases, &tail_refs,
+        );
+    }
+    if shape.rows <= 32
+        && encoder
+            .device
+            .pipelines
+            .contains_key(Q6_MATMUL_SG_TENSOR_SPLIT5_M32_KERNEL)
+    {
+        if outputs.is_empty() || outputs.len() > 5 {
+            return Err(GpuError::Encode(format!(
+                "q6_matmul_tensor_split5 requires 1..=5 outputs, got {}",
+                outputs.len()
+            )));
+        }
+        let mut ends = [0u32; 5];
+        let mut cursor = 0usize;
+        for (idx, &(buf, width)) in outputs.iter().enumerate() {
+            if width == 0 || !width.is_multiple_of(64) {
+                return Err(GpuError::Encode(format!(
+                    "q6_matmul_tensor_split5 output[{idx}] width ({width}) must be a non-zero multiple of 64"
+                )));
+            }
+            let needed = checked_f32_bytes(shape.rows, width, "q6_matmul_tensor_split5 out")?;
+            check_buf_bytes(buf, needed, "q6_matmul_tensor_split5 out")?;
+            cursor += width;
+            ends[idx] = cursor as u32;
+        }
+        if cursor != shape.out_features {
+            return Err(GpuError::Encode(format!(
+                "q6_matmul_tensor_split5 widths sum to {cursor}, expected out_features={}",
+                shape.out_features
+            )));
+        }
+        ends[outputs.len()..].fill(cursor as u32);
+        let mut params = Vec::with_capacity(32);
+        push_u32(&mut params, shape.rows as u32);
+        push_u32(&mut params, shape.out_features as u32);
+        push_u32(&mut params, shape.in_features as u32);
+        for &e in &ends {
+            push_u32(&mut params, e);
+        }
+        let threads = if shape.rows <= 16 { 64 } else { 128 };
+        encoder.bind(0, x_half);
+        encoder.bind(1, packed);
+        encoder.bind(2, scales);
+        encoder.bind(3, biases);
+        let fallback_buf = outputs[0].0;
+        for slot in 0..5 {
+            encoder.bind(4 + slot, outputs.get(slot).map_or(fallback_buf, |o| o.0));
+        }
+        encoder.set_bytes(9, &params);
+        return encoder.dispatch_threadgroups(
+            Q6_MATMUL_SG_TENSOR_SPLIT5_M32_KERNEL,
+            shape.out_features.div_ceil(64),
+            1,
+            threads,
+        );
+    }
+    super::encode_q6_matmul_tensor_split5_f16(
+        encoder, shape, x_half, packed, scales, biases, outputs,
+    )
+}
+
+/// Dispatch zero-SRAM `q8_matmul_sg_tensor_m32` (`rows <= 32`) when compiled on Apple10+, otherwise
+/// delegating to [`super::encode_q8_matmul_tensor_f16`] (`_m32` / `_m64` / `m128`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q8_matmul_tensor_f16_fast(
+    encoder: &Encoder<'_>,
+    shape: super::TensorMatmulShape,
+    x_half: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    if shape.rows <= 32
+        && encoder
+            .device
+            .pipelines
+            .contains_key(Q8_MATMUL_SG_TENSOR_M32_KERNEL)
+    {
+        let threads = if shape.rows <= 16 { 64 } else { 128 };
+        encoder.bind(0, x_half);
+        encoder.bind(1, packed);
+        encoder.bind(2, scales);
+        encoder.bind(3, biases);
+        encoder.bind(4, out);
+        encoder.set_u32x4(5, shape.config());
+        return encoder.dispatch_threadgroups(
+            Q8_MATMUL_SG_TENSOR_M32_KERNEL,
+            shape.out_features.div_ceil(64),
+            1,
+            threads,
+        );
+    }
+    super::encode_q8_matmul_tensor_f16(encoder, shape, x_half, packed, scales, biases, out)
+}
+
+/// Batched (`1..=4` gates) `RMSNorm` over `x[gates, rows, hidden_size]` -> `out[gates, rows, hidden_size]`.
+///
+/// When `shared_gamma` is `true`, `gamma` has `[hidden_size]`; otherwise `[gates, hidden_size]`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_rmsnorm_batched(
+    encoder: &Encoder<'_>,
+    x: &Buffer,
+    gamma: &Buffer,
+    out: &Buffer,
+    rows: usize,
+    hidden_size: usize,
+    gates: usize,
+    shared_gamma: bool,
+    eps: f32,
+) -> Result<(), GpuError> {
+    if rows == 0 || hidden_size == 0 || gates == 0 || gates > 4 || !eps.is_finite() || eps <= 0.0 {
+        return Err(GpuError::Encode(
+            "invalid encode_rmsnorm_batched parameters".into(),
+        ));
+    }
+    let io_bytes = checked_f32_bytes(gates * rows, hidden_size, "rmsnorm_batched io")?;
+    let g_bytes = checked_f32_bytes(
+        if shared_gamma { 1 } else { gates },
+        hidden_size,
+        "rmsnorm_batched gamma",
+    )?;
+    check_buf_bytes(x, io_bytes, "rmsnorm_batched x")?;
+    check_buf_bytes(out, io_bytes, "rmsnorm_batched out")?;
+    check_buf_bytes(gamma, g_bytes, "rmsnorm_batched gamma")?;
+
+    let mut params = Vec::with_capacity(32);
+    push_u32(&mut params, rows as u32);
+    push_u32(&mut params, hidden_size as u32);
+    push_u32(&mut params, gates as u32);
+    push_u32(&mut params, u32::from(shared_gamma));
+    push_f32(&mut params, eps);
+    push_u32(&mut params, 0);
+    push_u32(&mut params, 0);
+    push_u32(&mut params, 0);
+
+    encoder.bind(0, x);
+    encoder.bind(1, gamma);
+    encoder.bind(2, out);
+    encoder.set_bytes(3, &params);
+    encoder.dispatch_threadgroups(
+        RMSNORM_BATCHED_F32_KERNEL,
+        rows,
+        gates,
+        rmsnorm_lanes(hidden_size),
+    )
+}
+
+/// Batched (`1..=4` gates) `RMSNorm` over `x[gates, rows, hidden_size]` writing zero-padded `half`
+/// `out_f16[gates, padded_rows, hidden_size]` and optional `float` `out_f32[gates, rows, hidden_size]`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_rmsnorm_batched_f16_padded(
+    encoder: &Encoder<'_>,
+    x: &Buffer,
+    gamma: &Buffer,
+    out_f16: &Buffer,
+    out_f32: Option<&Buffer>,
+    rows: usize,
+    padded_rows: usize,
+    hidden_size: usize,
+    gates: usize,
+    shared_gamma: bool,
+    eps: f32,
+) -> Result<(), GpuError> {
+    if rows == 0
+        || padded_rows < rows
+        || hidden_size == 0
+        || gates == 0
+        || gates > 4
+        || !eps.is_finite()
+        || eps <= 0.0
+    {
+        return Err(GpuError::Encode(
+            "invalid encode_rmsnorm_batched_f16_padded parameters".into(),
+        ));
+    }
+    let in_bytes = checked_f32_bytes(gates * rows, hidden_size, "rmsnorm_batched_f16 x")?;
+    let h_bytes = checked_f16_bytes(gates * padded_rows, hidden_size, "rmsnorm_batched_f16 out")?;
+    let g_bytes = checked_f32_bytes(
+        if shared_gamma { 1 } else { gates },
+        hidden_size,
+        "rmsnorm_batched_f16 gamma",
+    )?;
+    check_buf_bytes(x, in_bytes, "rmsnorm_batched_f16 x")?;
+    check_buf_bytes(out_f16, h_bytes, "rmsnorm_batched_f16 out_f16")?;
+    check_buf_bytes(gamma, g_bytes, "rmsnorm_batched_f16 gamma")?;
+    if let Some(o32) = out_f32 {
+        check_buf_bytes(o32, in_bytes, "rmsnorm_batched_f16 out_f32")?;
+    }
+
+    let mut params = Vec::with_capacity(32);
+    push_u32(&mut params, rows as u32);
+    push_u32(&mut params, hidden_size as u32);
+    push_u32(&mut params, gates as u32);
+    push_u32(&mut params, u32::from(shared_gamma));
+    push_f32(&mut params, eps);
+    push_u32(&mut params, padded_rows as u32);
+    push_u32(&mut params, u32::from(out_f32.is_some()));
+    push_u32(&mut params, 0);
+
+    encoder.bind(0, x);
+    encoder.bind(1, gamma);
+    encoder.bind(2, out_f16);
+    encoder.bind(3, out_f32.unwrap_or(x));
+    encoder.set_bytes(4, &params);
+    encoder.dispatch_threadgroups(
+        RMSNORM_BATCHED_F16_PADDED_KERNEL,
+        padded_rows,
+        gates,
+        rmsnorm_lanes(hidden_size),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 4. Format- & Tree-Parameterized Paged KV Prep & RelPos Attention
+// ---------------------------------------------------------------------------
+
+struct ValidatedPagedFmtAttn<'a> {
+    base_params: Vec<u8>,
+    paged_fmt_params: Vec<u8>,
+    flags: u32,
+    r_queries: &'a Buffer,
+    rel_proj: &'a Buffer,
+    q_scale: &'a Buffer,
+    r_scale: &'a Buffer,
+    sinks: &'a Buffer,
+    attn_gate: &'a Buffer,
+}
+
+fn validate_relpos_paged_fmt_attention<'a>(
+    cfg: RelPosPagedAttentionLaunch<'a>,
+    pad0: u32,
+    pad1: u32,
+) -> Result<ValidatedPagedFmtAttn<'a>, GpuError> {
+    if cfg.attn_layer >= cfg.layout.num_attn_layers {
+        return Err(GpuError::Encode(format!(
+            "attn_layer ({}) out of range for pool layout ({})",
+            cfg.attn_layer, cfg.layout.num_attn_layers
+        )));
+    }
+    if cfg.layout.kv_heads != cfg.num_kv_heads || cfg.layout.head_dim != cfg.head_dim {
+        return Err(GpuError::Encode(
+            "KvPoolLayout (kv_heads, head_dim) mismatch with RelPosPagedAttentionLaunch".into(),
+        ));
+    }
+    if cfg.num_queries == 0 || cfg.num_q_heads == 0 || cfg.num_kv_heads == 0 || cfg.head_dim == 0 {
+        return Err(GpuError::Encode(
+            "paged attention dimensions must be non-zero".into(),
+        ));
+    }
+    if !cfg.num_q_heads.is_multiple_of(cfg.num_kv_heads) {
+        return Err(GpuError::Encode(format!(
+            "num_q_heads ({}) must be a multiple of num_kv_heads ({})",
+            cfg.num_q_heads, cfg.num_kv_heads
+        )));
+    }
+    if cfg.head_dim > MAX_RELPOS_HEAD_DIM {
+        return Err(GpuError::Encode(format!(
+            "head_dim ({}) exceeds MAX_RELPOS_HEAD_DIM ({MAX_RELPOS_HEAD_DIM})",
+            cfg.head_dim
+        )));
+    }
+    if let Some(0) = cfg.window_size {
+        return Err(GpuError::Encode("SWA window_size must be non-zero".into()));
+    }
+    if cfg.pool.len() < cfg.layout.slot_bytes() {
+        return Err(GpuError::Encode(
+            "KV pool buffer smaller than 1 slot".into(),
+        ));
+    }
+    let req_pages = (cfg.start_pos + cfg.num_queries).div_ceil(cfg.layout.page_size);
+    if cfg.max_pages < req_pages {
+        return Err(GpuError::Encode(format!(
+            "paged attention max_pages ({}) < required pages ({req_pages})",
+            cfg.max_pages
+        )));
+    }
+    check_buf_bytes(
+        cfg.page_table,
+        checked_f32_bytes(cfg.max_pages, 1, "page_table")?,
+        "page_table",
+    )?;
+
+    let q_dim = cfg.num_q_heads * cfg.head_dim;
+    let q_bytes = checked_f32_bytes(cfg.num_queries, q_dim, "paged attention q")?;
+    check_buf_bytes(cfg.q, q_bytes, "paged attention q")?;
+    check_buf_bytes(cfg.out, q_bytes, "paged attention out")?;
+
+    let dummy = cfg.q;
+    let mut flags = if cfg.layout.format == KvFormat::Bf16 {
+        ATTN_FLAG_BF16_KV
+    } else {
+        0
+    };
+    let mut qk_th = 1.0f32;
+    let mut q_scale_buf = dummy;
+    if let Some((th, qsc_opt, clip_keys)) = cfg.qk_clip {
+        if !th.is_finite() || th <= 0.0 {
+            return Err(GpuError::Encode(
+                "qk_clip threshold must be finite and positive".into(),
+            ));
+        }
+        flags |= ATTN_FLAG_Q_CLIP;
+        qk_th = th;
+        if clip_keys {
+            flags |= ATTN_FLAG_CLIP_KEYS;
+        }
+        if let Some(qsc) = qsc_opt {
+            check_buf_bytes(qsc, checked_f32_bytes(q_dim, 1, "q_scale")?, "q_scale")?;
+            flags |= ATTN_FLAG_Q_SCALE;
+            q_scale_buf = qsc;
+        }
+    }
+
+    let mut v_eps = 1.0e-6f32;
+    if let Some(eps) = cfg.value_rms_norm_eps {
+        if !eps.is_finite() || eps <= 0.0 {
+            return Err(GpuError::Encode(
+                "value_rms_norm_eps must be finite and positive".into(),
+            ));
+        }
+        flags |= ATTN_FLAG_NORM_V;
+        v_eps = eps;
+    }
+
+    let mut d_rel = 0usize;
+    let mut rel_extent = 0usize;
+    let mut rel_th = 1.0f32;
+    let mut r_queries_buf = dummy;
+    let mut rel_proj_buf = dummy;
+    let mut r_scale_buf = dummy;
+    if let Some(rp_cfg) = cfg.rel_pos {
+        let dr = rp_cfg.rel_dim;
+        let re = rp_cfg.rel_extent;
+        if dr == 0 || re == 0 || dr > MAX_RELPOS_DIM {
+            return Err(GpuError::Encode(format!(
+                "invalid rel_pos dimensions d_rel={dr} (max {MAX_RELPOS_DIM}), rel_extent={re}"
+            )));
+        }
+        let r_dim = cfg.num_q_heads * dr;
+        check_buf_bytes(
+            rp_cfg.r_queries,
+            checked_f32_bytes(cfg.num_queries, r_dim, "r_queries")?,
+            "r_queries",
+        )?;
+        check_buf_bytes(
+            rp_cfg.rel_proj,
+            checked_f32_bytes(dr, re, "rel_proj")?,
+            "rel_proj",
+        )?;
+        flags |= ATTN_FLAG_REL_POS;
+        d_rel = dr;
+        rel_extent = re;
+        r_queries_buf = rp_cfg.r_queries;
+        rel_proj_buf = rp_cfg.rel_proj;
+        if let Some(th) = rp_cfg.clip_threshold {
+            if !th.is_finite() || th <= 0.0 {
+                return Err(GpuError::Encode(
+                    "rel_clip threshold must be finite and positive".into(),
+                ));
+            }
+            flags |= ATTN_FLAG_REL_CLIP;
+            rel_th = th;
+        }
+        if let Some(rsc) = rp_cfg.clip_scale {
+            check_buf_bytes(rsc, checked_f32_bytes(r_dim, 1, "r_scale")?, "r_scale")?;
+            flags |= ATTN_FLAG_REL_SCALE;
+            r_scale_buf = rsc;
+        }
+    }
+
+    let mut sinks_buf = dummy;
+    if let Some(sb) = cfg.sinks {
+        check_buf_bytes(
+            sb,
+            checked_f32_bytes(cfg.num_queries, cfg.num_q_heads, "sinks")?,
+            "sinks",
+        )?;
+        flags |= ATTN_FLAG_SINKS;
+        sinks_buf = sb;
+    }
+
+    let mut gate_buf = dummy;
+    if let Some(gb) = cfg.attn_gate {
+        check_buf_bytes(gb, q_bytes, "attn_gate")?;
+        flags |= ATTN_FLAG_GATE;
+        gate_buf = gb;
+    }
+
+    let mut log_n_floor = 1u32;
+    let mut log_alpha = 0.0f32;
+    if let Some((nf, alpha)) = cfg.log_scale {
+        if nf == 0 || !alpha.is_finite() || alpha < 0.0 {
+            return Err(GpuError::Encode("invalid log_scale parameters".into()));
+        }
+        flags |= ATTN_FLAG_LOG_SCALE;
+        log_n_floor = nf as u32;
+        log_alpha = alpha;
+    }
+
+    let mut base_params = Vec::with_capacity(64);
+    push_u32(&mut base_params, cfg.num_queries as u32);
+    push_u32(&mut base_params, cfg.num_q_heads as u32);
+    push_u32(&mut base_params, cfg.num_kv_heads as u32);
+    push_u32(&mut base_params, cfg.head_dim as u32);
+    push_u32(&mut base_params, cfg.start_pos as u32);
+    push_u32(&mut base_params, cfg.window_size.unwrap_or(0) as u32);
+    push_u32(&mut base_params, d_rel as u32);
+    push_u32(&mut base_params, rel_extent as u32);
+    push_u32(&mut base_params, flags);
+    push_u32(&mut base_params, log_n_floor);
+    push_f32(&mut base_params, log_alpha);
+    push_f32(&mut base_params, qk_th);
+    push_f32(&mut base_params, rel_th);
+    push_f32(&mut base_params, v_eps);
+    push_u32(&mut base_params, pad0);
+    push_u32(&mut base_params, pad1);
+
+    let mut paged_fmt_params = Vec::with_capacity(96);
+    paged_fmt_params.extend_from_slice(&base_params);
+    paged_fmt_params.extend_from_slice(&(cfg.layout.slot_bytes() as u64).to_le_bytes());
+    push_u32(&mut paged_fmt_params, cfg.layout.k_offset(cfg.attn_layer));
+    push_u32(
+        &mut paged_fmt_params,
+        cfg.layout.k_scale_offset(cfg.attn_layer),
+    );
+    push_u32(&mut paged_fmt_params, cfg.layout.v_offset(cfg.attn_layer));
+    push_u32(
+        &mut paged_fmt_params,
+        cfg.layout.v_scale_offset(cfg.attn_layer),
+    );
+    push_u32(&mut paged_fmt_params, cfg.layout.page_size as u32);
+    push_u32(&mut paged_fmt_params, cfg.max_pages as u32);
+
+    Ok(ValidatedPagedFmtAttn {
+        base_params,
+        paged_fmt_params,
+        flags,
+        r_queries: r_queries_buf,
+        rel_proj: rel_proj_buf,
+        q_scale: q_scale_buf,
+        r_scale: r_scale_buf,
+        sinks: sinks_buf,
+        attn_gate: gate_buf,
+    })
+}
+
+/// Multi-lane (`>= 1`, chunked in groups of `8`) fused `K` L2 clip + `V` RMSNorm +
+/// direct `KvFormat::{Fp32, Bf16, Int8}` write into `pool` (`KvPagePool`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_kv_prep_paged_batched_fmt(
+    encoder: &Encoder<'_>,
+    k_in: &Buffer,
+    v_in: &Buffer,
+    pool: &Buffer,
+    layout: KvPoolLayout,
+    attn_layer: usize,
+    total_tokens: usize,
+    k_clip_threshold: f32,
+    v_rms_eps: f32,
+    lanes: &[RelPosPagedLaneSlice<'_>],
+) -> Result<(), GpuError> {
+    if layout.format == KvFormat::Bf16 {
+        return encode_kv_prep_paged_batched_bf16(
+            encoder,
+            k_in,
+            v_in,
+            pool,
+            layout,
+            attn_layer,
+            total_tokens,
+            k_clip_threshold,
+            v_rms_eps,
+            lanes,
+        );
+    }
+    if lanes.is_empty() || total_tokens == 0 {
+        return Err(GpuError::Encode(
+            "encode_kv_prep_paged_batched_fmt requires non-empty lanes and tokens".into(),
+        ));
+    }
+    if attn_layer >= layout.num_attn_layers {
+        return Err(GpuError::Encode(
+            "attn_layer out of range for KvPoolLayout".into(),
+        ));
+    }
+    if layout.head_dim > MAX_RELPOS_HEAD_DIM {
+        return Err(GpuError::Encode(format!(
+            "head_dim ({}) exceeds MAX_RELPOS_HEAD_DIM ({MAX_RELPOS_HEAD_DIM})",
+            layout.head_dim
+        )));
+    }
+    if !k_clip_threshold.is_finite()
+        || k_clip_threshold <= 0.0
+        || !v_rms_eps.is_finite()
+        || v_rms_eps <= 0.0
+    {
+        return Err(GpuError::Encode(
+            "KV prep clip_threshold and v_rms_eps must be finite and positive".into(),
+        ));
+    }
+    let kv_dim = layout.kv_heads * layout.head_dim;
+    let in_bytes = checked_f32_bytes(total_tokens, kv_dim, "paged KV prep in")?;
+    check_buf_bytes(k_in, in_bytes, "paged KV prep k_in")?;
+    check_buf_bytes(v_in, in_bytes, "paged KV prep v_in")?;
+    if pool.len() < layout.slot_bytes() {
+        return Err(GpuError::Encode(
+            "KV pool buffer smaller than 1 slot".into(),
+        ));
+    }
+
+    let kernel = match layout.format {
+        KvFormat::Fp32 => KV_PREP_PAGED_BATCHED_FP32_KERNEL,
+        KvFormat::Int8 => KV_PREP_PAGED_BATCHED_INT8_KERNEL,
+        KvFormat::Bf16 => unreachable!(),
+    };
+
+    for chunk in lanes.chunks(MAX_BATCHED_STATE_LANES) {
+        let mut max_lane_rows = 0usize;
+        for l in chunk {
+            if l.rows == 0 || l.row_offset.saturating_add(l.rows) > total_tokens {
+                return Err(GpuError::Encode(
+                    "invalid RelPosPagedLaneSlice bounds".into(),
+                ));
+            }
+            let req_pages = (l.start_pos + l.rows).div_ceil(layout.page_size);
+            if l.max_pages < req_pages {
+                return Err(GpuError::Encode(format!(
+                    "lane max_pages ({}) < required pages ({req_pages})",
+                    l.max_pages
+                )));
+            }
+            check_buf_bytes(
+                l.page_table,
+                checked_f32_bytes(l.max_pages, 1, "lane page_table")?,
+                "lane page_table",
+            )?;
+            max_lane_rows = max_lane_rows.max(l.rows);
+        }
+
+        let mut params = Vec::with_capacity(56);
+        params.extend_from_slice(&(layout.slot_bytes() as u64).to_le_bytes());
+        push_u32(&mut params, layout.k_offset(attn_layer));
+        push_u32(&mut params, layout.k_scale_offset(attn_layer));
+        push_u32(&mut params, layout.v_offset(attn_layer));
+        push_u32(&mut params, layout.v_scale_offset(attn_layer));
+        push_u32(&mut params, layout.page_size as u32);
+        push_u32(&mut params, layout.kv_heads as u32);
+        push_u32(&mut params, layout.head_dim as u32);
+        push_u32(&mut params, chunk.len() as u32);
+        push_u32(&mut params, max_lane_rows as u32);
+        push_f32(&mut params, k_clip_threshold);
+        push_f32(&mut params, v_rms_eps);
+        push_u32(&mut params, 0);
+
+        let mut lane_meta = Vec::with_capacity(chunk.len() * 16);
+        for l in chunk {
+            push_u32(&mut lane_meta, l.row_offset as u32);
+            push_u32(&mut lane_meta, l.rows as u32);
+            push_u32(&mut lane_meta, l.start_pos as u32);
+            push_u32(&mut lane_meta, l.max_pages as u32);
+        }
+
+        encoder.bind(0, k_in);
+        encoder.bind(1, v_in);
+        encoder.bind(2, pool);
+        let fb_pt = chunk[0].page_table;
+        for idx in 0..MAX_BATCHED_STATE_LANES {
+            encoder.bind(3 + idx, chunk.get(idx).map_or(fb_pt, |l| l.page_table));
+        }
+        encoder.set_bytes(11, &params);
+        encoder.set_bytes(12, &lane_meta);
+        encoder.dispatch_threadgroups(kernel, layout.kv_heads, chunk.len() * max_lane_rows, 32)?;
+    }
+    Ok(())
+}
+
+/// Dispatch general 8-simdgroup paged relative-position attention (`Fp32`, `Bf16`, or `Int8` KV).
+pub fn encode_relpos_paged_attention_fmt(
+    encoder: &Encoder<'_>,
+    mut cfg: RelPosPagedAttentionLaunch<'_>,
+) -> Result<(), GpuError> {
+    if cfg.layout.format == KvFormat::Bf16 {
+        return encode_relpos_paged_attention_bf16_kv(encoder, cfg);
+    }
+    let mut k_batch_buf = cfg.q;
+    let mut v_batch_buf = cfg.q;
+    let mut has_f32_batch = 0u32;
+    if let Some((kb, vb, v_eps)) = cfg.f32_batch_kv {
+        if !v_eps.is_finite() || v_eps <= 0.0 {
+            return Err(GpuError::Encode(
+                "f32_batch_kv v_rms_eps must be finite and positive".into(),
+            ));
+        }
+        let kv_bytes = checked_f32_bytes(
+            cfg.num_queries,
+            cfg.num_kv_heads.saturating_mul(cfg.head_dim),
+            "paged attention f32_batch_kv",
+        )?;
+        check_buf_bytes(kb, kv_bytes, "f32_batch_kv k")?;
+        check_buf_bytes(vb, kv_bytes, "f32_batch_kv v")?;
+        k_batch_buf = kb;
+        v_batch_buf = vb;
+        has_f32_batch = 1;
+        if cfg.value_rms_norm_eps.is_none() {
+            cfg.value_rms_norm_eps = Some(v_eps);
+        }
+    }
+    let mut v = validate_relpos_paged_fmt_attention(cfg, has_f32_batch, 0)?;
+    if has_f32_batch != 0 && cfg.value_rms_norm_eps.is_some() {
+        let flags_without_hist_norm = v.flags & !ATTN_FLAG_NORM_V;
+        let fb = flags_without_hist_norm.to_le_bytes();
+        v.base_params[32..36].copy_from_slice(&fb);
+        v.paged_fmt_params[32..36].copy_from_slice(&fb);
+    }
+
+    let kernel = match cfg.layout.format {
+        KvFormat::Fp32 => ATTN_RELPOS_PAGED_FP32_KV_KERNEL,
+        KvFormat::Int8 => ATTN_RELPOS_PAGED_INT8_KV_KERNEL,
+        KvFormat::Bf16 => unreachable!(),
+    };
+    encoder.bind(0, cfg.q);
+    encoder.bind(1, cfg.pool);
+    encoder.bind(2, cfg.page_table);
+    encoder.bind(3, v.r_queries);
+    encoder.bind(4, v.rel_proj);
+    encoder.bind(5, v.q_scale);
+    encoder.bind(6, v.r_scale);
+    encoder.bind(7, v.sinks);
+    encoder.bind(8, v.attn_gate);
+    encoder.bind(9, cfg.out);
+    encoder.bind(10, k_batch_buf);
+    encoder.bind(11, v_batch_buf);
+    encoder.set_bytes(12, &v.paged_fmt_params);
+    encoder.dispatch_threadgroups(kernel, cfg.num_q_heads, cfg.num_queries, 256)
+}
+
+/// Dispatch single-lane GQA-shared Split-KV paged attention (`Fp32`, `Bf16`, or `Int8` KV),
+/// falling back to [`encode_relpos_paged_attention_fmt`] on non-128 `head_dim`.
+pub fn encode_relpos_paged_attention_split_fmt(
+    encoder: &Encoder<'_>,
+    cfg: RelPosPagedAttentionLaunch<'_>,
+    scratch: RelPosAttnSplitScratch<'_>,
+) -> Result<(), GpuError> {
+    if cfg.layout.format == KvFormat::Bf16 {
+        return encode_relpos_paged_attention_bf16_kv_split(encoder, cfg, scratch);
+    }
+    if cfg.layout.format == KvFormat::Fp32 {
+        let lane = RelPosPagedLaneSlice {
+            row_offset: 0,
+            rows: cfg.num_queries,
+            start_pos: cfg.start_pos,
+            window_size: cfg.window_size,
+            page_table: cfg.page_table,
+            max_pages: cfg.max_pages,
+        };
+        let n_rep = cfg.num_q_heads.checked_div(cfg.num_kv_heads).unwrap_or(0);
+        if cfg.head_dim == 128
+            && (1..=4).contains(&n_rep)
+            && cfg.value_rms_norm_eps.is_none()
+            && !cfg.qk_clip.is_some_and(|(_, _, ck)| ck)
+            && cfg.f32_batch_kv.is_none()
+        {
+            return encode_relpos_paged_attention_split_batched_fmt(
+                encoder,
+                cfg,
+                &[lane],
+                scratch,
+                None,
+            );
+        }
+        return encode_relpos_paged_attention_fmt(encoder, cfg);
+    }
+
+    let probe = validate_relpos_paged_fmt_attention(cfg, 1, 1)?;
+    let n_rep = cfg.num_q_heads / cfg.num_kv_heads;
+    let eligible = cfg.head_dim == 128
+        && (1..=4).contains(&n_rep)
+        && cfg.f32_batch_kv.is_none()
+        && (probe.flags & (ATTN_FLAG_CLIP_KEYS | ATTN_FLAG_NORM_V)) == 0;
+    if !eligible {
+        return encode_relpos_paged_attention_fmt(encoder, cfg);
+    }
+
+    let max_splits_from_scratch = (scratch.max_slots_per_head / cfg.num_queries).max(1);
+    let pos_last = cfg.start_pos + cfg.num_queries - 1;
+    let k_end_last = pos_last + 1;
+    let max_visible = match cfg.window_size {
+        Some(w) => k_end_last.min(w),
+        None => k_end_last,
+    };
+
+    let want_splits = if max_visible < 128 {
+        1
+    } else if cfg.num_queries == 1 {
+        384usize
+            .div_ceil(cfg.num_kv_heads)
+            .clamp(1, 48)
+            .min(max_visible.div_ceil(32))
+            .min(max_splits_from_scratch)
+    } else {
+        768usize
+            .div_ceil(cfg.num_kv_heads * cfg.num_queries)
+            .clamp(1, 12)
+            .min(max_visible.div_ceil(32))
+            .min(max_splits_from_scratch)
+    }
+    .max(1);
+    let chunk_keys = max_visible.div_ceil(want_splits).div_ceil(32) * 32;
+    let splits = max_visible.div_ceil(chunk_keys).max(1);
+
+    let total_slots = cfg
+        .num_queries
+        .checked_mul(splits)
+        .ok_or_else(|| GpuError::Encode("split-KV slot count overflow".into()))?;
+    if splits > 1 {
+        check_buf_bytes(
+            scratch.partial_v,
+            checked_f32_bytes(total_slots, cfg.num_q_heads * 128, "split partial_v")?,
+            "split partial_v",
+        )?;
+        check_buf_bytes(
+            scratch.partial_ml,
+            checked_f32_bytes(total_slots, cfg.num_q_heads * 2, "split partial_ml")?,
+            "split partial_ml",
+        )?;
+    }
+
+    let v = validate_relpos_paged_fmt_attention(cfg, splits as u32, chunk_keys as u32)?;
+    encoder.bind(0, cfg.q);
+    encoder.bind(1, cfg.pool);
+    encoder.bind(2, cfg.page_table);
+    encoder.bind(3, v.r_queries);
+    encoder.bind(4, v.rel_proj);
+    encoder.bind(5, v.q_scale);
+    encoder.bind(6, v.r_scale);
+    encoder.bind(7, v.sinks);
+    encoder.bind(8, v.attn_gate);
+    encoder.bind(9, scratch.partial_v);
+    encoder.bind(10, scratch.partial_ml);
+    encoder.bind(11, cfg.out);
+    encoder.set_bytes(12, &v.paged_fmt_params);
+    encoder.dispatch_threadgroups(
+        ATTN_RELPOS_PAGED_INT8_KV_GQA_SPLIT_KERNEL,
+        cfg.num_kv_heads * splits,
+        cfg.num_queries,
+        32,
+    )?;
+
+    if splits > 1 {
+        encoder.bind(0, scratch.partial_v);
+        encoder.bind(1, scratch.partial_ml);
+        encoder.bind(2, v.sinks);
+        encoder.bind(3, v.attn_gate);
+        encoder.bind(4, cfg.out);
+        encoder.set_bytes(5, &v.base_params);
+        encoder.dispatch_threadgroups(
+            ATTN_RELPOS_BF16_KV_REDUCE_KERNEL,
+            cfg.num_q_heads,
+            cfg.num_queries,
+            32,
+        )?;
+    }
+    Ok(())
+}
+
+/// Dispatch multi-lane (`1..=8`) GQA-shared Split-KV paged attention (`Fp32`, `Bf16`, or `Int8` KV),
+/// optionally applying per-lane branching tree masks (`tree_meta: [lanes.len(), 16]` `uint2(depth, anc_mask)`).
+pub fn encode_relpos_paged_attention_split_batched_fmt(
+    encoder: &Encoder<'_>,
+    base_cfg: RelPosPagedAttentionLaunch<'_>,
+    lanes: &[RelPosPagedLaneSlice<'_>],
+    scratch: RelPosAttnSplitScratch<'_>,
+    tree_meta: Option<&Buffer>,
+) -> Result<(), GpuError> {
+    if tree_meta.is_none() && base_cfg.layout.format == KvFormat::Bf16 {
+        return encode_relpos_paged_attention_bf16_kv_split_batched(
+            encoder, base_cfg, lanes, scratch,
+        );
+    }
+    if lanes.is_empty() || lanes.len() > MAX_BATCHED_STATE_LANES {
+        return Err(GpuError::Encode(format!(
+            "encode_relpos_paged_attention_split_batched_fmt requires 1..={MAX_BATCHED_STATE_LANES} lanes, got {}",
+            lanes.len()
+        )));
+    }
+    let n_rep = base_cfg
+        .num_q_heads
+        .checked_div(base_cfg.num_kv_heads)
+        .unwrap_or(0);
+    if base_cfg.head_dim != 128
+        || !(1..=4).contains(&n_rep)
+        || base_cfg.value_rms_norm_eps.is_some()
+        || base_cfg.qk_clip.is_some_and(|(_, _, clip_keys)| clip_keys)
+    {
+        return Err(GpuError::Encode(
+            "encode_relpos_paged_attention_split_batched_fmt requires HD=128, 1<=GQA<=4, pre-clipped K, and pre-normalized V".into(),
+        ));
+    }
+
+    let mut max_lane_rows = 0usize;
+    let mut max_visible = 1usize;
+    for l in lanes {
+        if l.rows == 0 || l.row_offset.saturating_add(l.rows) > base_cfg.num_queries {
+            return Err(GpuError::Encode(
+                "invalid RelPosPagedLaneSlice bounds".into(),
+            ));
+        }
+        if tree_meta.is_some() && l.rows > 16 {
+            return Err(GpuError::Encode(
+                "tree paged attention requires lane.rows <= 16".into(),
+            ));
+        }
+        if let Some(0) = l.window_size {
+            return Err(GpuError::Encode("SWA window_size must be non-zero".into()));
+        }
+        let req_pages = (l.start_pos + l.rows).div_ceil(base_cfg.layout.page_size);
+        if l.max_pages < req_pages {
+            return Err(GpuError::Encode(format!(
+                "lane max_pages ({}) < required pages ({req_pages})",
+                l.max_pages
+            )));
+        }
+        check_buf_bytes(
+            l.page_table,
+            checked_f32_bytes(l.max_pages, 1, "lane page_table")?,
+            "lane page_table",
+        )?;
+        let scan_end = l.start_pos + l.rows;
+        let vis = match l.window_size {
+            // In tree mode, physical scan starts at `min(k_start, start_pos)`, so at most
+            // `window_size + lane.rows` physical slots are scanned.
+            Some(w) if tree_meta.is_some() => scan_end.min(w.saturating_add(l.rows)),
+            Some(w) => scan_end.min(w),
+            None => scan_end,
+        };
+        max_visible = max_visible.max(vis);
+        max_lane_rows = max_lane_rows.max(l.rows);
+    }
+
+    if let Some(tm) = tree_meta {
+        check_buf_bytes(
+            tm,
+            lanes
+                .len()
+                .checked_mul(16 * 8)
+                .ok_or_else(|| GpuError::Encode("tree_meta byte overflow".into()))?,
+            "paged attention tree_meta",
+        )?;
+    }
+
+    let max_splits_from_scratch = (scratch.max_slots_per_head / base_cfg.num_queries).max(1);
+    let want_splits = if max_visible < 128 {
+        1
+    } else if base_cfg.num_queries == 1 {
+        384usize
+            .div_ceil(base_cfg.num_kv_heads)
+            .clamp(1, 48)
+            .min(max_visible.div_ceil(32))
+            .min(max_splits_from_scratch)
+    } else {
+        768usize
+            .div_ceil(base_cfg.num_kv_heads * base_cfg.num_queries)
+            .clamp(1, 16)
+            .min(max_visible.div_ceil(32))
+            .min(max_splits_from_scratch)
+    }
+    .max(1);
+    let chunk_keys = max_visible.div_ceil(want_splits).div_ceil(32) * 32;
+    let splits = max_visible.div_ceil(chunk_keys).max(1);
+
+    let total_slots = base_cfg
+        .num_queries
+        .checked_mul(splits)
+        .ok_or_else(|| GpuError::Encode("split-KV slot count overflow".into()))?;
+    if splits > 1 {
+        check_buf_bytes(
+            scratch.partial_v,
+            checked_f32_bytes(total_slots, base_cfg.num_q_heads * 128, "split partial_v")?,
+            "split partial_v",
+        )?;
+        check_buf_bytes(
+            scratch.partial_ml,
+            checked_f32_bytes(total_slots, base_cfg.num_q_heads * 2, "split partial_ml")?,
+            "split partial_ml",
+        )?;
+    }
+
+    let mut val_cfg = base_cfg;
+    val_cfg.start_pos = 0;
+    val_cfg.window_size = None;
+    val_cfg.max_pages = base_cfg
+        .num_queries
+        .div_ceil(base_cfg.layout.page_size)
+        .max(1);
+    let dummy_pt_buf;
+    if lanes[0].page_table.len() < val_cfg.max_pages * 4 {
+        dummy_pt_buf = encoder.device().buffer(val_cfg.max_pages * 4)?;
+        val_cfg.page_table = &dummy_pt_buf;
+    } else {
+        val_cfg.page_table = lanes[0].page_table;
+    }
+    let v = validate_relpos_paged_fmt_attention(val_cfg, splits as u32, chunk_keys as u32)?;
+
+    let use_tree_entry = tree_meta.is_some() || base_cfg.layout.format == KvFormat::Fp32;
+    let mut bparams = Vec::with_capacity(112);
+    bparams.extend_from_slice(&v.paged_fmt_params);
+    push_u32(&mut bparams, lanes.len() as u32);
+    push_u32(&mut bparams, max_lane_rows as u32);
+    push_u32(&mut bparams, u32::from(tree_meta.is_some()));
+    push_u32(&mut bparams, 0);
+
+    let mut lane_meta = Vec::with_capacity(lanes.len() * 16);
+    let mut lane_max_pages = Vec::with_capacity(lanes.len() * 4);
+    for l in lanes {
+        push_u32(&mut lane_meta, l.row_offset as u32);
+        push_u32(&mut lane_meta, l.rows as u32);
+        push_u32(&mut lane_meta, l.start_pos as u32);
+        push_u32(&mut lane_meta, l.window_size.unwrap_or(0) as u32);
+        push_u32(&mut lane_max_pages, l.max_pages as u32);
+    }
+
+    encoder.bind(0, base_cfg.q);
+    encoder.bind(1, base_cfg.pool);
+    encoder.bind(2, v.r_queries);
+    encoder.bind(3, v.rel_proj);
+    encoder.bind(4, v.q_scale);
+    encoder.bind(5, v.r_scale);
+    encoder.bind(6, v.sinks);
+    encoder.bind(7, v.attn_gate);
+    encoder.bind(8, scratch.partial_v);
+    encoder.bind(9, scratch.partial_ml);
+    encoder.bind(10, base_cfg.out);
+    let fb_pt = lanes[0].page_table;
+    for idx in 0..MAX_BATCHED_STATE_LANES {
+        encoder.bind(11 + idx, lanes.get(idx).map_or(fb_pt, |l| l.page_table));
+    }
+
+    if use_tree_entry {
+        let kernel = match base_cfg.layout.format {
+            KvFormat::Bf16 => ATTN_RELPOS_PAGED_TREE_BF16_KV_GQA_SPLIT_B8_KERNEL,
+            KvFormat::Int8 => ATTN_RELPOS_PAGED_TREE_INT8_KV_GQA_SPLIT_B8_KERNEL,
+            KvFormat::Fp32 => ATTN_RELPOS_PAGED_TREE_FP32_KV_GQA_SPLIT_B8_KERNEL,
+        };
+        encoder.bind(19, tree_meta.unwrap_or(fb_pt));
+        encoder.set_bytes(20, &bparams);
+        encoder.set_bytes(21, &lane_meta);
+        encoder.set_bytes(22, &lane_max_pages);
+        encoder.dispatch_threadgroups(
+            kernel,
+            base_cfg.num_kv_heads * splits,
+            lanes.len() * max_lane_rows,
+            32,
+        )?;
+    } else {
+        encoder.set_bytes(19, &bparams);
+        encoder.set_bytes(20, &lane_meta);
+        encoder.set_bytes(21, &lane_max_pages);
+        encoder.dispatch_threadgroups(
+            ATTN_RELPOS_PAGED_INT8_KV_GQA_SPLIT_B8_KERNEL,
+            base_cfg.num_kv_heads * splits,
+            lanes.len() * max_lane_rows,
+            32,
+        )?;
+    }
+
+    if splits > 1 {
+        encoder.bind(0, scratch.partial_v);
+        encoder.bind(1, scratch.partial_ml);
+        encoder.bind(2, v.sinks);
+        encoder.bind(3, v.attn_gate);
+        encoder.bind(4, base_cfg.out);
+        encoder.set_bytes(5, &v.base_params);
+        encoder.dispatch_threadgroups(
+            ATTN_RELPOS_BF16_KV_REDUCE_KERNEL,
+            base_cfg.num_q_heads,
+            base_cfg.num_queries,
+            32,
+        )?;
+    }
+    Ok(())
+}
+
+fn check_paged_flash_hd128_fmt_invariants(
+    cfg: RelPosPagedAttentionLaunch<'_>,
+) -> Result<(), GpuError> {
+    if cfg.head_dim != 128 {
+        return Err(GpuError::Encode(format!(
+            "paged FlashAttention-2 requires head_dim == 128, got {}",
+            cfg.head_dim
+        )));
+    }
+    if cfg.value_rms_norm_eps.is_some() || cfg.qk_clip.is_some_and(|(_, _, clip_keys)| clip_keys) {
+        return Err(GpuError::Encode(
+            "paged FlashAttention-2 expects pre-clipped K and pre-normalized V".into(),
+        ));
+    }
+    if let Some(rp) = cfg.rel_pos {
+        if rp.rel_dim > MAX_RELPOS_FLASH_DIM {
+            return Err(GpuError::Encode(format!(
+                "paged FlashAttention-2 rel_dim ({}) exceeds MAX_RELPOS_FLASH_DIM ({MAX_RELPOS_FLASH_DIM})",
+                rp.rel_dim
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Dispatch universal Apple7-Apple10+ `simdgroup_half8x8` paged FlashAttention-2
+/// (`Bf16`, `Int8`, or `Fp32` KV).
+pub fn encode_relpos_paged_attention_mma_hd128_fmt(
+    encoder: &Encoder<'_>,
+    cfg: RelPosPagedAttentionLaunch<'_>,
+) -> Result<(), GpuError> {
+    if cfg.layout.format == KvFormat::Bf16 {
+        return encode_relpos_paged_attention_mma_hd128(encoder, cfg);
+    }
+    check_paged_flash_hd128_fmt_invariants(cfg)?;
+    let v = validate_relpos_paged_fmt_attention(cfg, 0, 0)?;
+    let kernel = match cfg.layout.format {
+        KvFormat::Int8 => ATTN_RELPOS_PAGED_MMA_INT8_HD128_KERNEL,
+        KvFormat::Fp32 => ATTN_RELPOS_PAGED_MMA_FP32_HD128_KERNEL,
+        KvFormat::Bf16 => unreachable!(),
+    };
+    encoder.bind(0, cfg.q);
+    encoder.bind(1, cfg.pool);
+    encoder.bind(2, cfg.page_table);
+    encoder.bind(3, v.r_queries);
+    encoder.bind(4, v.rel_proj);
+    encoder.bind(5, v.q_scale);
+    encoder.bind(6, v.r_scale);
+    encoder.bind(7, v.sinks);
+    encoder.bind(8, v.attn_gate);
+    encoder.bind(9, cfg.out);
+    encoder.set_bytes(10, &v.paged_fmt_params);
+    encoder.dispatch_threadgroups(kernel, cfg.num_q_heads, cfg.num_queries.div_ceil(64), 256)
+}
+
+/// Dispatch Apple10 Metal 4 `matmul2d` paged FlashAttention-2 (`Bf16` or `Int8` KV;
+/// falls back to `mma_fp32_hd128` for `Fp32`).
+pub fn encode_relpos_paged_attention_tensor_hd128_fmt(
+    encoder: &Encoder<'_>,
+    cfg: RelPosPagedAttentionLaunch<'_>,
+) -> Result<(), GpuError> {
+    encode_relpos_paged_attention_tensor_hd128_fmt_with_scratch(encoder, cfg, None)
+}
+
+/// Dispatch Apple10 Metal 4 `matmul2d` paged FlashAttention-2 (`Bf16` or `Int8` KV),
+/// promoting `GQA in 2..=4` directly onto TG-SRAM `attn_relpos_paged_tensor_gqa2_{hd128,int8_hd128}`.
+pub fn encode_relpos_paged_attention_tensor_hd128_fmt_with_scratch(
+    encoder: &Encoder<'_>,
+    cfg: RelPosPagedAttentionLaunch<'_>,
+    q_packed_scratch: Option<&Buffer>,
+) -> Result<(), GpuError> {
+    match cfg.layout.format {
+        KvFormat::Bf16 => {
+            super::relpos_prefill::encode_relpos_paged_attention_tensor_hd128_with_scratch(
+                encoder,
+                cfg,
+                q_packed_scratch,
+            )
+        }
+        KvFormat::Fp32 => encode_relpos_paged_attention_mma_hd128_fmt(encoder, cfg),
+        KvFormat::Int8 => {
+            if !encoder.supports_relpos_paged_attention_tensor_int8_hd128() {
+                return encode_relpos_paged_attention_mma_hd128_fmt(encoder, cfg);
+            }
+            check_paged_flash_hd128_fmt_invariants(cfg)?;
+            let v = validate_relpos_paged_fmt_attention(cfg, 0, 0)?;
+            let _ = super::relpos_prefill::RELPOS_PREP_Q_GQA_F16_KERNEL;
+            let _ = ATTN_RELPOS_PAGED_TENSOR_GQA_INT8_HD128_KERNEL;
+            encoder.bind(0, cfg.q);
+            encoder.bind(1, cfg.pool);
+            encoder.bind(2, cfg.page_table);
+            encoder.bind(3, v.r_queries);
+            encoder.bind(4, v.rel_proj);
+            encoder.bind(5, v.q_scale);
+            encoder.bind(6, v.r_scale);
+            encoder.bind(7, v.sinks);
+            encoder.bind(8, v.attn_gate);
+            encoder.bind(9, cfg.out);
+            encoder.set_bytes(10, &v.paged_fmt_params);
+            if let Some(num_q_tiles) = super::relpos_prefill::relpos_gqa2_num_q_tiles(
+                cfg.num_queries,
+                cfg.num_q_heads,
+                cfg.num_kv_heads,
+            ) {
+                if encoder.supports_relpos_paged_attention_tensor_gqa2_int8_hd128() {
+                    return encoder.dispatch_threadgroups(
+                        ATTN_RELPOS_PAGED_TENSOR_GQA2_INT8_HD128_KERNEL,
+                        cfg.num_kv_heads,
+                        num_q_tiles,
+                        128,
+                    );
+                }
+            }
+            encoder.dispatch_threadgroups(
+                ATTN_RELPOS_PAGED_TENSOR_INT8_HD128_KERNEL,
+                cfg.num_q_heads,
+                cfg.num_queries.div_ceil(32),
+                128,
+            )
+        }
+    }
+}
+
+/// Dispatch TG-SRAM `attn_relpos_paged_tensor_gqa2_{hd128,int8_hd128}` (`GQA in 2..=4`) writing
+/// saturated `FP16` directly into `out_half` (zero-padded through `padded_rows`).
+pub fn encode_relpos_paged_attention_tensor_hd128_fmt_f16_out(
+    encoder: &Encoder<'_>,
+    cfg: RelPosPagedAttentionLaunch<'_>,
+    out_half: &Buffer,
+    padded_rows: usize,
+) -> Result<(), GpuError> {
+    match cfg.layout.format {
+        KvFormat::Bf16 => {
+            super::relpos_prefill::encode_relpos_paged_attention_tensor_hd128_f16_out(
+                encoder,
+                cfg,
+                out_half,
+                padded_rows,
+            )
+        }
+        KvFormat::Int8 => {
+            if padded_rows < cfg.num_queries {
+                return Err(GpuError::Encode(
+                    "padded_rows must be >= num_queries for f16_out Int8 paged attention".into(),
+                ));
+            }
+            let Some(num_q_tiles) = super::relpos_prefill::relpos_gqa2_num_q_tiles(
+                cfg.num_queries,
+                cfg.num_q_heads,
+                cfg.num_kv_heads,
+            ) else {
+                return Err(GpuError::Encode(
+                    "f16_out Int8 paged tensor attention requires GQA in 2..=4".into(),
+                ));
+            };
+            if !encoder.supports_relpos_paged_attention_tensor_gqa2_int8_hd128() {
+                return Err(GpuError::Encode(
+                    "device does not support attn_relpos_paged_tensor_gqa2_int8_hd128".into(),
+                ));
+            }
+            check_paged_flash_hd128_fmt_invariants(cfg)?;
+            let q_dim = cfg.num_q_heads * cfg.head_dim;
+            check_buf_bytes(
+                out_half,
+                checked_f16_bytes(padded_rows, q_dim, "paged attention out_half")?,
+                "paged attention out_half",
+            )?;
+            let mut v = validate_relpos_paged_fmt_attention(
+                RelPosPagedAttentionLaunch { out: cfg.q, ..cfg },
+                padded_rows as u32,
+                0,
+            )?;
+            let f_bytes = (v.flags | super::relpos_prefill::ATTN_FLAG_OUT_F16).to_le_bytes();
+            v.paged_fmt_params[32..36].copy_from_slice(&f_bytes);
+
+            encoder.bind(0, cfg.q);
+            encoder.bind(1, cfg.pool);
+            encoder.bind(2, cfg.page_table);
+            encoder.bind(3, v.r_queries);
+            encoder.bind(4, v.rel_proj);
+            encoder.bind(5, v.q_scale);
+            encoder.bind(6, v.r_scale);
+            encoder.bind(7, v.sinks);
+            encoder.bind(8, v.attn_gate);
+            encoder.bind(9, out_half);
+            encoder.set_bytes(10, &v.paged_fmt_params);
+            encoder.dispatch_threadgroups(
+                ATTN_RELPOS_PAGED_TENSOR_GQA2_INT8_HD128_KERNEL,
+                cfg.num_kv_heads,
+                num_q_tiles,
+                128,
+            )
+        }
+        KvFormat::Fp32 => Err(GpuError::Encode(
+            "f16_out paged tensor attention does not support Fp32 KV".into(),
+        )),
+    }
+}
+
+/// Dispatch `M = 64, N = 64` (`8` SGs = `256` threads) `relpos_prep_q_gqa_f16` +
+/// `attn_relpos_paged_tensor_gqa_{hd128,int8_hd128}` writing saturated `FP16` directly into `out_half`.
+pub fn encode_relpos_paged_attention_tensor_gqa64_hd128_fmt_f16_out(
+    encoder: &Encoder<'_>,
+    cfg: RelPosPagedAttentionLaunch<'_>,
+    q_packed_scratch: &Buffer,
+    out_half: &Buffer,
+    padded_rows: usize,
+) -> Result<(), GpuError> {
+    match cfg.layout.format {
+        KvFormat::Bf16 => {
+            super::relpos_prefill::encode_relpos_paged_attention_tensor_gqa64_hd128_f16_out(
+                encoder,
+                cfg,
+                q_packed_scratch,
+                out_half,
+                padded_rows,
+            )
+        }
+        KvFormat::Int8 => {
+            if padded_rows < cfg.num_queries {
+                return Err(GpuError::Encode(
+                    "padded_rows must be >= num_queries for gqa64 Int8 f16_out paged attention"
+                        .into(),
+                ));
+            }
+            let Some((_, num_q_tiles, scratch_bytes)) =
+                super::relpos_prefill::relpos_gqa_tensor_scratch_plan(
+                    cfg.num_queries,
+                    cfg.num_q_heads,
+                    cfg.num_kv_heads,
+                )
+            else {
+                return Err(GpuError::Encode(
+                    "gqa64 Int8 f16_out paged tensor attention requires GQA in 2..=4".into(),
+                ));
+            };
+            if !encoder.supports_relpos_paged_attention_tensor_gqa_int8_hd128() {
+                return Err(GpuError::Encode(
+                    "device does not support attn_relpos_paged_tensor_gqa_int8_hd128".into(),
+                ));
+            }
+            check_paged_flash_hd128_fmt_invariants(cfg)?;
+            check_buf_bytes(q_packed_scratch, scratch_bytes, "relpos q_packed_scratch")?;
+            let q_dim = cfg.num_q_heads * cfg.head_dim;
+            check_buf_bytes(
+                out_half,
+                checked_f16_bytes(padded_rows, q_dim, "paged attention out_half")?,
+                "paged attention out_half",
+            )?;
+            let mut v = validate_relpos_paged_fmt_attention(
+                RelPosPagedAttentionLaunch { out: cfg.q, ..cfg },
+                padded_rows as u32,
+                0,
+            )?;
+            let f_bytes = (v.flags | super::relpos_prefill::ATTN_FLAG_OUT_F16).to_le_bytes();
+            v.paged_fmt_params[32..36].copy_from_slice(&f_bytes);
+
+            encoder.bind(0, cfg.q);
+            encoder.bind(1, v.q_scale);
+            encoder.bind(2, q_packed_scratch);
+            encoder.set_bytes(3, &v.paged_fmt_params[..64]);
+            encoder.dispatch_threadgroups(
+                super::relpos_prefill::RELPOS_PREP_Q_GQA_F16_KERNEL,
+                cfg.num_kv_heads,
+                num_q_tiles,
+                256,
+            )?;
+
+            encoder.bind(0, q_packed_scratch);
+            encoder.bind(1, cfg.pool);
+            encoder.bind(2, cfg.page_table);
+            encoder.bind(3, v.r_queries);
+            encoder.bind(4, v.rel_proj);
+            encoder.bind(5, v.r_scale);
+            encoder.bind(6, v.sinks);
+            encoder.bind(7, v.attn_gate);
+            encoder.bind(8, out_half);
+            encoder.set_bytes(9, &v.paged_fmt_params);
+            encoder.dispatch_threadgroups(
+                ATTN_RELPOS_PAGED_TENSOR_GQA_INT8_HD128_KERNEL,
+                cfg.num_kv_heads,
+                num_q_tiles,
+                128,
+            )
+        }
+        KvFormat::Fp32 => Err(GpuError::Encode(
+            "gqa64 f16_out paged tensor attention does not support Fp32 KV".into(),
+        )),
+    }
+}
+
+/// Dispatch multi-lane (`1..=8`) GQA-shared `BQ = 8` `simdgroup_half8x8` paged FlashAttention-2
+/// (`Bf16` or `Int8` KV; falls back to per-lane `mma_fp32_hd128` on `Fp32` KV).
+pub fn encode_relpos_paged_attention_mma_gqa_bq8_batched_fmt(
+    encoder: &Encoder<'_>,
+    base_cfg: RelPosPagedAttentionLaunch<'_>,
+    lanes: &[RelPosPagedLaneSlice<'_>],
+) -> Result<(), GpuError> {
+    match base_cfg.layout.format {
+        KvFormat::Bf16 => {
+            encode_relpos_paged_attention_mma_gqa_bq8_batched(encoder, base_cfg, lanes)
+        }
+        KvFormat::Fp32 => {
+            let q_dim = base_cfg.num_q_heads * base_cfg.head_dim;
+            let r_dim = base_cfg
+                .rel_pos
+                .map_or(0, |rp| base_cfg.num_q_heads * rp.rel_dim);
+            for l in lanes {
+                let mut lcfg = base_cfg;
+                lcfg.num_queries = l.rows;
+                lcfg.start_pos = l.start_pos;
+                lcfg.window_size = l.window_size;
+                lcfg.page_table = l.page_table;
+                lcfg.max_pages = l.max_pages;
+                let q_sub = base_cfg.q.f32_rows(l.row_offset, l.rows, q_dim)?;
+                let out_sub = base_cfg.out.f32_rows(l.row_offset, l.rows, q_dim)?;
+                let gate_sub = match base_cfg.attn_gate {
+                    Some(g) => Some(g.f32_rows(l.row_offset, l.rows, q_dim)?),
+                    None => None,
+                };
+                let sinks_sub = match base_cfg.sinks {
+                    Some(s) => Some(s.f32_rows(l.row_offset, l.rows, base_cfg.num_q_heads)?),
+                    None => None,
+                };
+                let r_sub = match base_cfg.rel_pos {
+                    Some(rp) => Some((rp, rp.r_queries.f32_rows(l.row_offset, l.rows, r_dim)?)),
+                    None => None,
+                };
+                lcfg.q = &q_sub;
+                lcfg.out = &out_sub;
+                lcfg.attn_gate = gate_sub.as_ref();
+                lcfg.sinks = sinks_sub.as_ref();
+                if let Some((mut rp, ref rq)) = r_sub {
+                    rp.r_queries = rq;
+                    lcfg.rel_pos = Some(rp);
+                }
+                encode_relpos_paged_attention_mma_hd128_fmt(encoder, lcfg)?;
+            }
+            Ok(())
+        }
+        KvFormat::Int8 => {
+            if lanes.is_empty() || lanes.len() > MAX_BATCHED_STATE_LANES {
+                return Err(GpuError::Encode(format!(
+                    "encode_relpos_paged_attention_mma_gqa_bq8_batched_fmt requires 1..={MAX_BATCHED_STATE_LANES} lanes, got {}",
+                    lanes.len()
+                )));
+            }
+            check_paged_flash_hd128_fmt_invariants(base_cfg)?;
+            let n_rep = base_cfg
+                .num_q_heads
+                .checked_div(base_cfg.num_kv_heads)
+                .unwrap_or(0);
+            if !(1..=4).contains(&n_rep) {
+                return Err(GpuError::Encode(format!(
+                    "attn_relpos_paged_mma_gqa_bq8_b8_int8_hd128 requires 1 <= GQA <= 4, got {n_rep}"
+                )));
+            }
+
+            let mut max_q_blocks8 = 0usize;
+            for l in lanes {
+                if l.rows == 0 || l.row_offset.saturating_add(l.rows) > base_cfg.num_queries {
+                    return Err(GpuError::Encode(
+                        "invalid RelPosPagedLaneSlice bounds".into(),
+                    ));
+                }
+                if let Some(0) = l.window_size {
+                    return Err(GpuError::Encode("SWA window_size must be non-zero".into()));
+                }
+                let req_pages = (l.start_pos + l.rows).div_ceil(base_cfg.layout.page_size);
+                if l.max_pages < req_pages {
+                    return Err(GpuError::Encode(format!(
+                        "lane max_pages ({}) < required pages ({req_pages})",
+                        l.max_pages
+                    )));
+                }
+                check_buf_bytes(
+                    l.page_table,
+                    checked_f32_bytes(l.max_pages, 1, "lane page_table")?,
+                    "lane page_table",
+                )?;
+                max_q_blocks8 = max_q_blocks8.max(l.rows.div_ceil(8));
+            }
+
+            let mut val_cfg = base_cfg;
+            val_cfg.start_pos = 0;
+            val_cfg.window_size = None;
+            val_cfg.max_pages = base_cfg
+                .num_queries
+                .div_ceil(base_cfg.layout.page_size)
+                .max(1);
+            let dummy_pt_buf;
+            if lanes[0].page_table.len() < val_cfg.max_pages * 4 {
+                dummy_pt_buf = encoder.device().buffer(val_cfg.max_pages * 4)?;
+                val_cfg.page_table = &dummy_pt_buf;
+            } else {
+                val_cfg.page_table = lanes[0].page_table;
+            }
+            let v = validate_relpos_paged_fmt_attention(val_cfg, 0, 0)?;
+
+            let mut bparams = Vec::with_capacity(104);
+            bparams.extend_from_slice(&v.paged_fmt_params);
+            push_u32(&mut bparams, lanes.len() as u32);
+            push_u32(&mut bparams, max_q_blocks8 as u32);
+
+            let mut lane_meta = Vec::with_capacity(lanes.len() * 16);
+            let mut lane_max_pages = Vec::with_capacity(lanes.len() * 4);
+            for l in lanes {
+                push_u32(&mut lane_meta, l.row_offset as u32);
+                push_u32(&mut lane_meta, l.rows as u32);
+                push_u32(&mut lane_meta, l.start_pos as u32);
+                push_u32(&mut lane_meta, l.window_size.unwrap_or(0) as u32);
+                push_u32(&mut lane_max_pages, l.max_pages as u32);
+            }
+
+            encoder.bind(0, base_cfg.q);
+            encoder.bind(1, base_cfg.pool);
+            encoder.bind(2, v.r_queries);
+            encoder.bind(3, v.rel_proj);
+            encoder.bind(4, v.q_scale);
+            encoder.bind(5, v.r_scale);
+            encoder.bind(6, v.sinks);
+            encoder.bind(7, v.attn_gate);
+            encoder.bind(8, base_cfg.out);
+            let fb_pt = lanes[0].page_table;
+            for idx in 0..MAX_BATCHED_STATE_LANES {
+                encoder.bind(9 + idx, lanes.get(idx).map_or(fb_pt, |l| l.page_table));
+            }
+            encoder.set_bytes(17, &bparams);
+            encoder.set_bytes(18, &lane_meta);
+            encoder.set_bytes(19, &lane_max_pages);
+            encoder.dispatch_threadgroups(
+                ATTN_RELPOS_PAGED_MMA_GQA_BQ8_B8_INT8_HD128_KERNEL,
+                base_cfg.num_kv_heads,
+                lanes.len() * max_q_blocks8,
+                128,
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nn::loop_ops::{
+        encode_bf16_matmul_f32_mma, encode_loop_controller_mix, encode_loop_rms_concat,
+        encode_moe_indirect_gemv, encode_moe_route_topk, encode_shortconv_batched,
+        required_loop_ops_kernels, MoeScoringKind, RelPosBiasLaunch,
+    };
+    use crate::nn::Device;
+
+    fn f32_to_bf16_bits(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let lsb = (bits >> 16) & 1;
+        ((bits.wrapping_add(0x7FFF + lsb)) >> 16) as u16
+    }
+
+    fn buf_f32(device: &Device, vals: &[f32]) -> Buffer {
+        let mut bytes = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        device.buffer_from_bytes(&bytes).unwrap()
+    }
+
+    fn buf_u16(device: &Device, vals: &[u16]) -> Buffer {
+        let mut bytes = Vec::with_capacity(vals.len() * 2);
+        for &v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        device.buffer_from_bytes(&bytes).unwrap()
+    }
+
+    fn buf_u32(device: &Device, vals: &[u32]) -> Buffer {
+        let mut bytes = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        device.buffer_from_bytes(&bytes).unwrap()
+    }
+
+    #[test]
+    fn required_kernels_compile_and_batched_loop_controllers_match_individual() {
+        let Ok(device) = Device::open(&required_loop_ops_kernels()) else {
+            return;
+        };
+        for &rows in &[1usize, 5, 24, 48] {
+            let d = 128usize;
+            let rank = if rows > 32 { 48usize } else { 16usize };
+            let gates = 3usize;
+            let eps = 1.0e-6f32;
+
+            let cur_host: Vec<f32> = (0..rows * d)
+                .map(|i| ((i * 17 + 3) % 97) as f32 * 0.03 - 1.4)
+                .collect();
+            let msg_host: Vec<f32> = (0..gates * rows * d)
+                .map(|i| ((i * 29 + 11) % 89) as f32 * 0.025 - 1.1)
+                .collect();
+            let wd_bf16: Vec<u16> = (0..gates * rank * 2 * d)
+                .map(|i| f32_to_bf16_bits(((i * 13 + 7) % 67) as f32 * 0.01 - 0.33))
+                .collect();
+            let wf_bf16: Vec<u16> = (0..gates * d * rank)
+                .map(|i| f32_to_bf16_bits(((i * 19 + 5) % 71) as f32 * 0.02 - 0.7))
+                .collect();
+            let wg_bf16: Vec<u16> = (0..gates * d * rank)
+                .map(|i| f32_to_bf16_bits(((i * 23 + 9) % 73) as f32 * 0.02 - 0.7))
+                .collect();
+
+            let cur = buf_f32(&device, &cur_host);
+            let msg = buf_f32(&device, &msg_host);
+            let concat_sc = device.buffer(gates * rows * 2 * d * 4).unwrap();
+            let gate_sc = device.buffer(gates * rows * rank * 4).unwrap();
+            let wd = buf_u16(&device, &wd_bf16);
+            let wf = buf_u16(&device, &wf_bf16);
+            let wg = buf_u16(&device, &wg_bf16);
+            let out_batched = device.buffer(gates * rows * d * 4).unwrap();
+            let out_batched_f16 = device.buffer(gates * rows * d * 4).unwrap();
+            let out_ref = device.buffer(gates * rows * d * 4).unwrap();
+
+            let enc = device.encode().unwrap();
+            encode_loop_controllers_bf16_batched(
+                &enc,
+                &cur,
+                &msg,
+                &concat_sc,
+                &gate_sc,
+                &wd,
+                &wf,
+                &wg,
+                &out_batched,
+                rows,
+                d,
+                rank,
+                gates,
+                true,
+                eps,
+            )
+            .unwrap();
+            encode_loop_controllers_bf16_batched_with_f16_down(
+                &enc,
+                &cur,
+                &msg,
+                &concat_sc,
+                &gate_sc,
+                &wd,
+                &wf,
+                &wg,
+                &out_batched_f16,
+                rows,
+                d,
+                rank,
+                gates,
+                true,
+                eps,
+                true,
+            )
+            .unwrap();
+
+            for g in 0..gates {
+                let msg_g = msg.f32_rows(g * rows, rows, d).unwrap();
+                let cat_g = concat_sc.f32_rows(g * rows, rows, 2 * d).unwrap();
+                let gate_g = gate_sc.f32_rows(g * rows, rows, rank).unwrap();
+                let wd_g = wd
+                    .byte_slice(g * rank * 2 * d * 2, rank * 2 * d * 2)
+                    .unwrap();
+                let wf_g = wf.byte_slice(g * d * rank * 2, d * rank * 2).unwrap();
+                let wg_g = wg.byte_slice(g * d * rank * 2, d * rank * 2).unwrap();
+                let out_g = out_ref.f32_rows(g * rows, rows, d).unwrap();
+                encode_loop_rms_concat(&enc, &cur, &msg_g, &cat_g, rows, d, eps).unwrap();
+                encode_bf16_matmul_f32_mma(&enc, rows, rank, 2 * d, &cat_g, &wd_g, &gate_g)
+                    .unwrap();
+                encode_loop_controller_mix(
+                    &enc, &cur, &msg_g, &gate_g, &wf_g, &wg_g, &out_g, rows, d, rank, true,
+                )
+                .unwrap();
+            }
+            enc.finish().unwrap();
+
+            let got = out_batched.read_f32().unwrap();
+            let got_f16 = out_batched_f16.read_f32().unwrap();
+            let exp = out_ref.read_f32().unwrap();
+            let max_abs = got
+                .iter()
+                .zip(exp.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_abs <= 1.0e-5,
+                "rows={rows}: batched loop controller mismatch max_abs={max_abs} (ref: individual loop_controller_mix, tol=1e-5)"
+            );
+            let max_abs_f16 = got_f16
+                .iter()
+                .zip(exp.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_abs_f16 <= 1.5e-2,
+                "rows={rows}: batched f16a TensorOps loop controller mismatch max_abs={max_abs_f16} (ref: FP32 loop_controller_mix, tol=1.5e-2)"
+            );
+        }
+    }
+
+    #[test]
+    fn fused_moe_combine_shortconv_matches_unfused_and_rejects_bad_lanes() {
+        let Ok(device) = Device::open(&required_loop_ops_kernels()) else {
+            return;
+        };
+        let tokens = 6usize;
+        let d = 64usize;
+        let inter = 64usize;
+        let experts = 8usize;
+        let top_k = 4usize;
+        let ring_slots = 12usize;
+
+        let x_host: Vec<f32> = (0..tokens * d)
+            .map(|i| ((i * 11 + 5) % 53) as f32 * 0.04 - 1.0)
+            .collect();
+        let logits_host: Vec<f32> = (0..tokens * experts)
+            .map(|i| ((i * 7 + 3) % 31) as f32 * 0.1 - 1.5)
+            .collect();
+        let w13_f32: Vec<f32> = (0..experts * 2 * inter * d)
+            .map(|i| ((i * 13 + 1) % 41) as f32 * 0.01 - 0.2)
+            .collect();
+        let w2_f32: Vec<f32> = (0..experts * d * inter)
+            .map(|i| ((i * 17 + 9) % 43) as f32 * 0.01 - 0.2)
+            .collect();
+        let sw_host: Vec<f32> = (0..d * 4)
+            .map(|i| ((i * 5 + 2) % 19) as f32 * 0.05 - 0.45)
+            .collect();
+        let res_host: Vec<f32> = (0..tokens * d).map(|i| i as f32 * 0.002).collect();
+        let init_ring: Vec<f32> = (0..ring_slots * d)
+            .map(|i| ((i * 3 + 1) % 29) as f32 * 0.03 - 0.4)
+            .collect();
+
+        let x = buf_f32(&device, &x_host);
+        let logits = buf_f32(&device, &logits_host);
+        let w13 = buf_f32(&device, &w13_f32);
+        let w2 = buf_f32(&device, &w2_f32);
+        let sw = buf_f32(&device, &sw_host);
+        let res = buf_f32(&device, &res_host);
+        let ring_a0 = buf_f32(&device, &init_ring);
+        let ring_a1 = buf_f32(&device, &init_ring);
+        let ring_b0 = buf_f32(&device, &init_ring);
+        let ring_b1 = buf_f32(&device, &init_ring);
+        let moe_tmp = device.buffer(tokens * d * 4).unwrap();
+        let out_unfused = device.buffer(tokens * d * 4).unwrap();
+        let out_fused = device.buffer(tokens * d * 4).unwrap();
+        let ws = MoeGroupedWorkspace::allocate(&device, 16, experts, top_k, d, inter).unwrap();
+
+        let lanes_a = [
+            ShortConvLaneSlice {
+                row_offset: 0,
+                rows: 4,
+                ring_slots,
+                step_offset: 5,
+                ring: &ring_a0,
+            },
+            ShortConvLaneSlice {
+                row_offset: 4,
+                rows: 2,
+                ring_slots,
+                step_offset: 2,
+                ring: &ring_a1,
+            },
+        ];
+        let lanes_b = [
+            ShortConvLaneSlice {
+                row_offset: 0,
+                rows: 4,
+                ring_slots,
+                step_offset: 5,
+                ring: &ring_b0,
+            },
+            ShortConvLaneSlice {
+                row_offset: 4,
+                rows: 2,
+                ring_slots,
+                step_offset: 2,
+                ring: &ring_b1,
+            },
+        ];
+
+        // Negative control: non-covering lanes must fail immediately.
+        let bad_lanes = [ShortConvLaneSlice {
+            row_offset: 0,
+            rows: 3,
+            ring_slots,
+            step_offset: 5,
+            ring: &ring_b0,
+        }];
+        {
+            let enc = device.encode().unwrap();
+            let err = encode_moe_indirect_gemv_with_epilogue(
+                &enc,
+                &x,
+                MoeExpertWeights::F32 { weight: &w13 },
+                MoeExpertWeights::F32 { weight: &w2 },
+                &ws,
+                tokens,
+                experts,
+                top_k,
+                d,
+                inter,
+                MoeActivationKind::Situ {
+                    gate_softcap: 10.0,
+                    up_softcap: 10.0,
+                },
+                MoeCombineEpilogue::FusedShortConv {
+                    static_weights: &sw,
+                    kernel_size: 4,
+                    plain_scale: true,
+                    residual: Some(&res),
+                    out: &out_fused,
+                    lanes: &bad_lanes,
+                    tree_slots: None,
+                },
+            );
+            assert!(err.is_err(), "must reject non-covering ShortConv lanes");
+            enc.finish().unwrap();
+        }
+
+        let enc = device.encode().unwrap();
+        encode_moe_route_topk(
+            &enc,
+            &logits,
+            None,
+            &ws.topk_ids,
+            &ws.topk_weights,
+            tokens,
+            experts,
+            top_k,
+            MoeScoringKind::Sigmoid,
+            1.0,
+            true,
+        )
+        .unwrap();
+        encode_moe_indirect_gemv(
+            &enc,
+            &x,
+            MoeExpertWeights::F32 { weight: &w13 },
+            MoeExpertWeights::F32 { weight: &w2 },
+            &ws,
+            &moe_tmp,
+            tokens,
+            MoeActivationKind::Situ {
+                gate_softcap: 10.0,
+                up_softcap: 10.0,
+            },
+        )
+        .unwrap();
+        encode_shortconv_batched(
+            &enc,
+            tokens,
+            d,
+            4,
+            true,
+            &moe_tmp,
+            &sw,
+            None,
+            Some(&res),
+            &out_unfused,
+            &lanes_a,
+        )
+        .unwrap();
+
+        encode_moe_indirect_gemv_with_epilogue(
+            &enc,
+            &x,
+            MoeExpertWeights::F32 { weight: &w13 },
+            MoeExpertWeights::F32 { weight: &w2 },
+            &ws,
+            tokens,
+            experts,
+            top_k,
+            d,
+            inter,
+            MoeActivationKind::Situ {
+                gate_softcap: 10.0,
+                up_softcap: 10.0,
+            },
+            MoeCombineEpilogue::FusedShortConv {
+                static_weights: &sw,
+                kernel_size: 4,
+                plain_scale: true,
+                residual: Some(&res),
+                out: &out_fused,
+                lanes: &lanes_b,
+                tree_slots: None,
+            },
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        let got = out_fused.read_f32().unwrap();
+        let exp = out_unfused.read_f32().unwrap();
+        for i in 0..got.len() {
+            assert!(
+                (got[i] - exp[i]).abs() <= 1.0e-5,
+                "out[{i}] mismatch: got={} exp={} (tol=1e-5)",
+                got[i],
+                exp[i]
+            );
+        }
+        assert_eq!(ring_a0.read_f32().unwrap(), ring_b0.read_f32().unwrap());
+    }
+
+    #[test]
+    fn int8_paged_relpos_and_tree_attention_match_fp32_reference() {
+        let Ok(device) = Device::open(&required_loop_ops_kernels()) else {
+            return;
+        };
+        let q_heads = 6usize;
+        let kv_heads = 2usize;
+        let hd = 128usize;
+        let rel_dim = 16usize;
+        let rel_ext = 64usize;
+        let hist_len = 40usize;
+        let tree_rows = 4usize; // Node 0 (root d=0), Node 1 (child of 0, d=1), Node 2 (child of 1, d=2), Node 3 (alt child of 0, d=1)
+        let total_rows = hist_len + tree_rows;
+
+        let layout_i8 = KvPoolLayout::new(KvFormat::Int8, 1, 32, kv_heads, hd).unwrap();
+        let layout_f32 = KvPoolLayout::new(KvFormat::Fp32, 1, 32, kv_heads, hd).unwrap();
+        let max_pages = total_rows.div_ceil(32);
+
+        let pool_i8 = device.buffer(max_pages * layout_i8.slot_bytes()).unwrap();
+        let pool_f32 = device.buffer(max_pages * layout_f32.slot_bytes()).unwrap();
+        let pt_vec: Vec<u32> = (0..max_pages as u32).collect();
+        let pt = buf_u32(&device, &pt_vec);
+
+        let k_all: Vec<f32> = (0..total_rows * kv_heads * hd)
+            .map(|i| ((i * 19 + 3) % 83) as f32 * 0.03 - 1.2)
+            .collect();
+        let v_all: Vec<f32> = (0..total_rows * kv_heads * hd)
+            .map(|i| ((i * 23 + 7) % 89) as f32 * 0.03 - 1.3)
+            .collect();
+        let q_tree: Vec<f32> = (0..tree_rows * q_heads * hd)
+            .map(|i| ((i * 17 + 11) % 79) as f32 * 0.03 - 1.1)
+            .collect();
+        let rq_tree: Vec<f32> = (0..tree_rows * q_heads * rel_dim)
+            .map(|i| ((i * 13 + 5) % 61) as f32 * 0.02 - 0.6)
+            .collect();
+        let rproj: Vec<f32> = (0..rel_dim * rel_ext)
+            .map(|i| ((i * 7 + 1) % 53) as f32 * 0.01 - 0.25)
+            .collect();
+
+        let k_buf = buf_f32(&device, &k_all);
+        let v_buf = buf_f32(&device, &v_all);
+        let q_buf = buf_f32(&device, &q_tree);
+        let rq_buf = buf_f32(&device, &rq_tree);
+        let rp_buf = buf_f32(&device, &rproj);
+        let out_i8 = device.buffer(tree_rows * q_heads * hd * 4).unwrap();
+        let out_f32 = device.buffer(tree_rows * q_heads * hd * 4).unwrap();
+        let pv = device.buffer(tree_rows * 16 * q_heads * hd * 4).unwrap();
+        let pml = device.buffer(tree_rows * 16 * q_heads * 2 * 4).unwrap();
+
+        let mut tm_u32 = vec![0u32; 32];
+        for (i, (depth, mask)) in [(0u32, 0b0001u32), (1, 0b0011), (2, 0b0111), (1, 0b1001)]
+            .into_iter()
+            .enumerate()
+        {
+            tm_u32[i * 2] = depth;
+            tm_u32[i * 2 + 1] = mask;
+        }
+        let tm_buf = buf_u32(&device, &tm_u32);
+
+        let prep_lane = [RelPosPagedLaneSlice {
+            row_offset: 0,
+            rows: total_rows,
+            start_pos: 0,
+            window_size: None,
+            page_table: &pt,
+            max_pages,
+        }];
+        let attn_lane = [RelPosPagedLaneSlice {
+            row_offset: 0,
+            rows: tree_rows,
+            start_pos: hist_len,
+            window_size: None,
+            page_table: &pt,
+            max_pages,
+        }];
+        let scratch = RelPosAttnSplitScratch {
+            partial_v: &pv,
+            partial_ml: &pml,
+            max_slots_per_head: tree_rows * 16,
+        };
+
+        let enc = device.encode().unwrap();
+        encode_kv_prep_paged_batched_fmt(
+            &enc, &k_buf, &v_buf, &pool_i8, layout_i8, 0, total_rows, 50.0, 1.0e-6, &prep_lane,
+        )
+        .unwrap();
+        encode_kv_prep_paged_batched_fmt(
+            &enc, &k_buf, &v_buf, &pool_f32, layout_f32, 0, total_rows, 50.0, 1.0e-6, &prep_lane,
+        )
+        .unwrap();
+
+        for (layout, pool, out) in [
+            (layout_i8, &pool_i8, &out_i8),
+            (layout_f32, &pool_f32, &out_f32),
+        ] {
+            let cfg = RelPosPagedAttentionLaunch {
+                num_queries: tree_rows,
+                num_q_heads: q_heads,
+                num_kv_heads: kv_heads,
+                head_dim: hd,
+                start_pos: hist_len,
+                window_size: None,
+                layout,
+                attn_layer: 0,
+                pool,
+                page_table: &pt,
+                max_pages,
+                q: &q_buf,
+                f32_batch_kv: None,
+                qk_clip: Some((50.0, None, false)),
+                value_rms_norm_eps: None,
+                rel_pos: Some(RelPosBiasLaunch {
+                    r_queries: &rq_buf,
+                    rel_proj: &rp_buf,
+                    rel_dim,
+                    rel_extent: rel_ext,
+                    clip_threshold: Some(50.0),
+                    clip_scale: None,
+                }),
+                sinks: None,
+                attn_gate: None,
+                log_scale: None,
+                out,
+            };
+            encode_relpos_paged_attention_split_batched_fmt(
+                &enc,
+                cfg,
+                &attn_lane,
+                scratch,
+                Some(&tm_buf),
+            )
+            .unwrap();
+        }
+        enc.finish().unwrap();
+
+        let got_i8 = out_i8.read_f32().unwrap();
+        let got_f32 = out_f32.read_f32().unwrap();
+        let max_diff = got_i8
+            .iter()
+            .zip(got_f32.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff <= 0.02,
+            "Int8 vs Fp32 paged tree RelPos attention max_diff={max_diff} exceeds tol=0.02"
+        );
+    }
+
+    #[test]
+    fn shortconv_compact_tree_compacts_non_contiguous_branch() {
+        let Ok(device) = Device::open(&required_loop_ops_kernels()) else {
+            return;
+        };
+        let kv_rings = 2usize;
+        let kv_ch = 8usize;
+        let d_rings = 2usize;
+        let d_ch = 16usize;
+        let slots = 10usize;
+        let base_step = 8usize; // wraps around slots=10!
+
+        let total_floats = kv_rings * slots * kv_ch + d_rings * slots * d_ch;
+        let init: Vec<f32> = (0..total_floats).map(|i| (i + 1) as f32).collect();
+        let arena = buf_f32(&device, &init);
+
+        let accepted = [0usize, 3, 5]; // slot (8+3)%10=1 -> (8+1)%10=9, slot (8+5)%10=3 -> (8+2)%10=0
+        let enc = device.encode().unwrap();
+        encode_shortconv_compact_tree(
+            &enc, &arena, kv_rings, kv_ch, d_rings, d_ch, slots, base_step, &accepted,
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        let after = arena.read_f32().unwrap();
+        // Verify ring 0 (kv) and ring 3 (d):
+        for c in 0..kv_ch {
+            assert_eq!(after[9 * kv_ch + c], init[kv_ch + c]);
+            assert_eq!(after[c], init[3 * kv_ch + c]);
+        }
+        let d_base = kv_rings * slots * kv_ch + slots * d_ch;
+        for c in 0..d_ch {
+            assert_eq!(after[d_base + 9 * d_ch + c], init[d_base + d_ch + c]);
+            assert_eq!(after[d_base + c], init[d_base + 3 * d_ch + c]);
+        }
+    }
+
+    #[test]
+    fn q4_sg2_tensor_m64_and_m128_match_grouped_gemm_reference() {
+        let Ok(device) = Device::open(&required_loop_ops_kernels()) else {
+            return;
+        };
+        if !device.supports_moe_tensor_gemm() {
+            return;
+        }
+        let d = 128usize;
+        let inter = 128usize;
+        let experts = 4usize;
+        let top_k = 2usize;
+
+        let pack_q4 = |rows: usize, cols: usize, seed: usize| -> (Buffer, Buffer, Buffer) {
+            let groups = cols / 64;
+            let mut packed = vec![0u32; rows * groups * 8];
+            let mut scales = vec![0u16; rows * groups];
+            let mut biases = vec![0u16; rows * groups];
+            for r in 0..rows {
+                for g in 0..groups {
+                    scales[r * groups + g] = f32_to_bf16_bits(0.02);
+                    biases[r * groups + g] = f32_to_bf16_bits(-0.15);
+                    for w in 0..8 {
+                        let mut word = 0u32;
+                        for n in 0..8 {
+                            let nib = ((r * 13 + g * 7 + w * 3 + n + seed) % 16) as u32;
+                            word |= nib << (n * 4);
+                        }
+                        packed[(r * groups + g) * 8 + w] = word;
+                    }
+                }
+            }
+            (
+                buf_u32(&device, &packed),
+                buf_u16(&device, &scales),
+                buf_u16(&device, &biases),
+            )
+        };
+
+        let (w13_p, w13_s, w13_b) = pack_q4(experts * 2 * inter, d, 3);
+        let (w2_p, w2_s, w2_b) = pack_q4(experts * d, inter, 11);
+
+        for &tokens in &[96usize, 160] {
+            let x_host: Vec<f32> = (0..tokens * d)
+                .map(|i| ((i * 17 + 5) % 67) as f32 * 0.03 - 1.0)
+                .collect();
+            // Skew routing so expert 0 receives > 64 tokens (`m128`), expert 1 receives 33..64 (`m64`),
+            // expert 2 receives 17..32 (`m32`), and expert 3 receives <= 16 (`m16`).
+            let mut logits_host = vec![-2.0f32; tokens * experts];
+            for t in 0..tokens {
+                logits_host[t * experts] = 4.0;
+                let second = if t < 44 {
+                    1
+                } else if t < 68 {
+                    2
+                } else if t < 78 {
+                    3
+                } else {
+                    1
+                };
+                logits_host[t * experts + second] = 3.0;
+            }
+            let x = buf_f32(&device, &x_host);
+            let logits = buf_f32(&device, &logits_host);
+            let ws_ref =
+                MoeGroupedWorkspace::allocate(&device, tokens, experts, top_k, d, inter).unwrap();
+            let ws_ten =
+                MoeGroupedWorkspace::allocate(&device, tokens, experts, top_k, d, inter).unwrap();
+            let scratch =
+                MoeTensorPrefillScratch::allocate_with_inter(&device, tokens, top_k, d, inter)
+                    .unwrap();
+            let out_ref = device.buffer(tokens * d * 4).unwrap();
+            let out_ten = device.buffer(tokens * d * 4).unwrap();
+            let act = MoeActivationKind::Situ {
+                gate_softcap: 12.0,
+                up_softcap: 12.0,
+            };
+
+            let enc = device.encode().unwrap();
+            for ws in [&ws_ref, &ws_ten] {
+                encode_moe_route_topk(
+                    &enc,
+                    &logits,
+                    None,
+                    &ws.topk_ids,
+                    &ws.topk_weights,
+                    tokens,
+                    experts,
+                    top_k,
+                    MoeScoringKind::Sigmoid,
+                    1.0,
+                    true,
+                )
+                .unwrap();
+            }
+            encode_moe_bucketed_gemm_with_epilogue(
+                &enc,
+                &x,
+                MoeExpertWeights::Affine {
+                    bits: 4,
+                    packed: &w13_p,
+                    scales: &w13_s,
+                    biases: &w13_b,
+                },
+                MoeExpertWeights::Affine {
+                    bits: 4,
+                    packed: &w2_p,
+                    scales: &w2_s,
+                    biases: &w2_b,
+                },
+                &ws_ref,
+                tokens,
+                experts,
+                top_k,
+                d,
+                inter,
+                act,
+                MoeCombineEpilogue::PlainOut(&out_ref),
+            )
+            .unwrap();
+            encode_moe_bucketed_gemm_tensor_with_epilogue(
+                &enc,
+                &x,
+                MoeExpertWeights::Affine {
+                    bits: 4,
+                    packed: &w13_p,
+                    scales: &w13_s,
+                    biases: &w13_b,
+                },
+                MoeExpertWeights::Affine {
+                    bits: 4,
+                    packed: &w2_p,
+                    scales: &w2_s,
+                    biases: &w2_b,
+                },
+                &ws_ten,
+                &scratch,
+                tokens,
+                experts,
+                top_k,
+                d,
+                inter,
+                act,
+                MoeCombineEpilogue::PlainOut(&out_ten),
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            let got = out_ten.read_f32().unwrap();
+            let exp = out_ref.read_f32().unwrap();
+            let max_diff = got
+                .iter()
+                .zip(exp.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff <= 0.02,
+                "tokens={tokens}: q4_sg2_tensor m64/m128 mismatch max_diff={max_diff} (ref: half8x8 grouped GEMM, tol=0.02)"
+            );
+        }
+    }
+
+    #[test]
+    fn q4_indirect_mma_r8_matches_bucketed_gemm_across_tok_counts_and_negative_control() {
+        let Ok(device) = Device::open(&required_loop_ops_kernels()) else {
+            return;
+        };
+        let d = 128usize;
+        let inter = 128usize;
+        let experts = 4usize;
+        let top_k = 2usize;
+
+        let pack_q4 = |rows: usize, cols: usize, seed: usize| -> (Buffer, Buffer, Buffer) {
+            let groups = cols / 64;
+            let mut packed = vec![0u32; rows * groups * 8];
+            let mut scales = vec![0u16; rows * groups];
+            let mut biases = vec![0u16; rows * groups];
+            for r in 0..rows {
+                for g in 0..groups {
+                    scales[r * groups + g] = f32_to_bf16_bits(0.025);
+                    biases[r * groups + g] = f32_to_bf16_bits(-0.18);
+                    for w in 0..8 {
+                        let mut word = 0u32;
+                        for n in 0..8 {
+                            let nib = ((r * 11 + g * 5 + w * 3 + n + seed) % 16) as u32;
+                            word |= nib << (n * 4);
+                        }
+                        packed[(r * groups + g) * 8 + w] = word;
+                    }
+                }
+            }
+            (
+                buf_u32(&device, &packed),
+                buf_u16(&device, &scales),
+                buf_u16(&device, &biases),
+            )
+        };
+
+        let (w13_p, w13_s, w13_b) = pack_q4(experts * 2 * inter, d, 7);
+        let (w2_p, w2_s, w2_b) = pack_q4(experts * d, inter, 19);
+
+        for &tokens in &[1usize, 2, 5, 8, 12] {
+            let x_host: Vec<f32> = (0..tokens * d)
+                .map(|i| ((i * 19 + 3) % 71) as f32 * 0.03 - 1.05)
+                .collect();
+            // Exercise `tok_cnt == 1`, `tok_cnt == 2`, and `tok_cnt >= 3` simultaneously on `tokens == 8`:
+            // expert 0 gets all `tokens` (`8`), expert 1 gets `2`, expert 2 gets `1`, expert 3 gets rest.
+            let mut logits_host = vec![-3.0f32; tokens * experts];
+            for t in 0..tokens {
+                logits_host[t * experts] = 5.0;
+                let second = match t {
+                    0 | 1 => 1,
+                    2 => 2,
+                    _ => 3,
+                };
+                logits_host[t * experts + second] = 4.0;
+            }
+            let x = buf_f32(&device, &x_host);
+            let logits = buf_f32(&device, &logits_host);
+            let ws_gemv =
+                MoeGroupedWorkspace::allocate(&device, tokens, experts, top_k, d, inter).unwrap();
+            let ws_ref =
+                MoeGroupedWorkspace::allocate(&device, tokens, experts, top_k, d, inter).unwrap();
+            let out_gemv = device.buffer(tokens * d * 4).unwrap();
+            let out_ref = device.buffer(tokens * d * 4).unwrap();
+            let act = MoeActivationKind::Situ {
+                gate_softcap: 12.0,
+                up_softcap: 12.0,
+            };
+
+            let enc = device.encode().unwrap();
+            for ws in [&ws_gemv, &ws_ref] {
+                encode_moe_route_topk(
+                    &enc,
+                    &logits,
+                    None,
+                    &ws.topk_ids,
+                    &ws.topk_weights,
+                    tokens,
+                    experts,
+                    top_k,
+                    MoeScoringKind::Sigmoid,
+                    1.0,
+                    true,
+                )
+                .unwrap();
+            }
+            encode_moe_indirect_gemv_with_epilogue(
+                &enc,
+                &x,
+                MoeExpertWeights::Affine {
+                    bits: 4,
+                    packed: &w13_p,
+                    scales: &w13_s,
+                    biases: &w13_b,
+                },
+                MoeExpertWeights::Affine {
+                    bits: 4,
+                    packed: &w2_p,
+                    scales: &w2_s,
+                    biases: &w2_b,
+                },
+                &ws_gemv,
+                tokens,
+                experts,
+                top_k,
+                d,
+                inter,
+                act,
+                MoeCombineEpilogue::PlainOut(&out_gemv),
+            )
+            .unwrap();
+            encode_moe_bucketed_gemm_with_epilogue(
+                &enc,
+                &x,
+                MoeExpertWeights::Affine {
+                    bits: 4,
+                    packed: &w13_p,
+                    scales: &w13_s,
+                    biases: &w13_b,
+                },
+                MoeExpertWeights::Affine {
+                    bits: 4,
+                    packed: &w2_p,
+                    scales: &w2_s,
+                    biases: &w2_b,
+                },
+                &ws_ref,
+                tokens,
+                experts,
+                top_k,
+                d,
+                inter,
+                act,
+                MoeCombineEpilogue::PlainOut(&out_ref),
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            let got = out_gemv.read_f32().unwrap();
+            let exp = out_ref.read_f32().unwrap();
+            let max_diff = got
+                .iter()
+                .zip(exp.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff <= 0.02,
+                "tokens={tokens}: q4_indirect_mma_r8/c2_r16 mismatch max_diff={max_diff} (ref: half8x8 grouped GEMM, tol=0.02)"
+            );
+            // Negative control: perturbing an output element must fail tolerance.
+            assert!((got[0] + 0.05 - exp[0]).abs() > 0.02);
+        }
+    }
+
+    #[test]
+    #[ignore = "hardware benchmark sweep on Apple M5 Max"]
+    fn bench_q4_fp16_m128_cutoff_sweep_m5_max() {
+        use super::super::loop_ops::{encode_moe_route_topk, required_loop_ops_kernels};
+        let kernels = required_loop_ops_kernels();
+        let device = Device::open(&kernels).unwrap();
+        if !device.supports_moe_tensor_gemm() {
+            return;
+        }
+        let d = 2304usize;
+        let inter = 1024usize;
+        let experts = 128usize;
+        let top_k = 8usize;
+        let max_t = 1088usize;
+        let w13_p = device.buffer(experts * 2 * inter * (d / 8) * 4).unwrap();
+        let w13_s = device.buffer(experts * 2 * inter * (d / 64) * 2).unwrap();
+        let w13_b = device.buffer(experts * 2 * inter * (d / 64) * 2).unwrap();
+        let w2_p = device.buffer(experts * d * (inter / 8) * 4).unwrap();
+        let w2_s = device.buffer(experts * d * (inter / 64) * 2).unwrap();
+        let w2_b = device.buffer(experts * d * (inter / 64) * 2).unwrap();
+        let x = device.buffer(max_t * d * 4).unwrap();
+        let xh = device.buffer((max_t + 128) * d * 2).unwrap();
+        let out = device.buffer(max_t * d * 4).unwrap();
+        let logits_vec: Vec<f32> = (0..max_t * experts)
+            .map(|i| (((i.wrapping_mul(2_654_435_761)) >> 16) & 0xFFFF) as f32 / 32768.0 - 1.0)
+            .collect();
+        let logits = buf_f32(&device, &logits_vec);
+        let ws = MoeGroupedWorkspace::allocate(&device, max_t, experts, top_k, d, inter).unwrap();
+        let scratch =
+            MoeTensorPrefillScratch::allocate_with_inter(&device, max_t, top_k, d, inter).unwrap();
+        let act = MoeActivationKind::Situ {
+            gate_softcap: 12.0,
+            up_softcap: 12.0,
+        };
+        let w13 = MoeExpertWeights::Affine {
+            bits: 4,
+            packed: &w13_p,
+            scales: &w13_s,
+            biases: &w13_b,
+        };
+        let w2 = MoeExpertWeights::Affine {
+            bits: 4,
+            packed: &w2_p,
+            scales: &w2_s,
+            biases: &w2_b,
+        };
+        for &tokens in &[733usize, 1055, 1088] {
+            let enc = device.encode().unwrap();
+            encode_moe_route_topk(
+                &enc,
+                &logits,
+                None,
+                &ws.topk_ids,
+                &ws.topk_weights,
+                tokens,
+                experts,
+                top_k,
+                MoeScoringKind::Sigmoid,
+                1.0,
+                true,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+            for &cut in &[64u32, 88, u32::MAX] {
+                for _ in 0..2 {
+                    let enc = device.encode_plain().unwrap();
+                    for _ in 0..16 {
+                        encode_moe_bucketed_gemm_tensor_inner(
+                            &enc,
+                            &x,
+                            Some(&xh),
+                            w13,
+                            w2,
+                            &ws,
+                            &scratch,
+                            tokens,
+                            experts,
+                            top_k,
+                            d,
+                            inter,
+                            act,
+                            MoeCombineEpilogue::PlainOut(&out),
+                            Some(cut),
+                        )
+                        .unwrap();
+                    }
+                    enc.finish().unwrap();
+                }
+                let enc = device.encode_plain().unwrap();
+                for _ in 0..48 {
+                    encode_moe_bucketed_gemm_tensor_inner(
+                        &enc,
+                        &x,
+                        Some(&xh),
+                        w13,
+                        w2,
+                        &ws,
+                        &scratch,
+                        tokens,
+                        experts,
+                        top_k,
+                        d,
+                        inter,
+                        act,
+                        MoeCombineEpilogue::PlainOut(&out),
+                        Some(cut),
+                    )
+                    .unwrap();
+                }
+                let t = enc.finish_timed().unwrap();
+                let ms = (t.gpu_end_seconds - t.gpu_start_seconds) * 1000.0;
+                eprintln!("[SWEEP T={tokens:4} x 48L] m128_cut={cut:10} -> {ms:6.2} ms");
+            }
+        }
+    }
+}
