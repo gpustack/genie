@@ -33,6 +33,7 @@ Every benchmarked engine ships with different out-of-the-box precision, caching,
 | **`mlx-dspark`** | MLX `Q4G64` safetensors | `bf16` KV (`--kv-bits 0`; enabling 4/8-bit disables batching) | `bf16` | Unsupported | `1` (`--max-batch 1`; serialized unless raised) | **On** (2 LRU slots + 8192-tok recurrent rungs; SSD off) | `--mode auto` auto-enables DFlash2/DSpark and quantizes drafter to **`4`-bit** (`--drafter-bits 4`) | Unused (optional `--cpu-split`) |
 | **`mlx-lm`** | MLX `Q4G64` safetensors | `bf16` KV (`--kv-bits None`; enabling KV quant disables batching) | `bf16` | Processor-gated (not enabled for `Qwen3.8-27B` MLX) | `32` decode / `8` prompt (continuous batching) | **On** (`--prompt-cache-size 10` LRU) | Unsupported on hybrid models (`ArraysCache` non-trimmable) | Unused (pure GPU) |
 | **`llama.cpp`** | GGUF (`UD-Q4_K_M`, etc.) | `f16` KV (`-ctk f16 -ctv f16`); `f32` GDN | GGML Metal (`f16`/`bf16`) | `--mmproj` (`BF16`, GPU offload on) | `-1` (`auto`), continuous batching **on** | **On** (`--cache-prompt`, `-cram 8192` MiB, `-sps 0.10`) | Off by default (`-md <gguf> --spec-type draft-dflash2`, `--spec-draft-n-max` default `3`) | Unused (pure GPU) |
+| **`strata`** | Proprietary `.strt` (`SQv2-20` default; `M5 EXACT` / `M5 FAST` presets) | `fp16` KV default (`fp8` KV under `M5 FAST`) | `bf16` default (`int8` + `Q8/SF4` lossy under `M5 FAST`) | Native (`.strt` ViT) | Continuous batching **on** | No cross-request radix prefix cache | Off by default; bundled DFlash2 under `M5 FAST` (`15.0%` greedy match — lossy) | Unused (pure GPU) |
 
 ### Comparison Labeling Convention
 
@@ -142,12 +143,13 @@ Results below were collected over local loopback OpenAI-compatible HTTP endpoint
 
 | Engine | Version / Commit | Weights (`Qwen3.8-27B` 4-bit) | KV / State Precision | DFlash2 Drafter (`block = 8`) | Unsupported / Skipped Workloads (Exact Reasons) |
 | --- | --- | --- | --- | --- | --- |
-| **`genie`** | `07499c29` | MLX `Q4G64` (`15.0 GiB` VLM) | `BF16` KV / `FP32` GDN (`BF16` default; `INT8` KV & W4A8 optional) | Shared `DFlash2-BF16` (plus optional `FP8 e4m3` on `Inkling-2-Mini` and bundled `uzu` Weaver) | — (covers all text, prefix-cache, speculative, and vision scenarios for `Qwen3.8-27B` and `Inkling-2-Mini`) |
+| **`genie`** | `8d934eef` (`07499c29` on M2 Ultra & `Qwen3.8-27B`) | MLX `Q4G64` (`15.0 GiB` VLM) | `BF16` KV / `FP32` GDN (`BF16` default; `INT8` KV & W4A8 optional) | Shared `DFlash2-BF16` (plus optional `FP8 e4m3` on `Inkling-2-Mini` and bundled `uzu` Weaver) | — (covers all text, prefix-cache, speculative, and vision scenarios for `Qwen3.8-27B` and `Inkling-2-Mini`) |
 | `llama.cpp` | `244640b` / `fa9f928` (`b12731+`) | `UD-Q4_K_M` GGUF (`+mmproj-BF16`) | `FP16` KV / `FP32` GDN | `Q8_0` GGUF (`--spec-draft-n-max 7`) | No DFlash2 for `inkling2_loop`; cannot rewind GDN state on mid-turn branches |
 | `mlx-lm` | `6fe0ce4` | MLX `Q4G64` (`15.0 GiB` VLM) | `BF16` KV / `BF16` GDN | Unsupported | No DFlash2 (hybrid `ArraysCache` non-trimmable); no `image_url` VLM; no `inkling2_loop` |
 | `mlx-dspark` | `61feb25` (`0.21.3` + `mlx-vlm 0.8.1`) | MLX `Q4G64` (`15.0 GiB` VLM) | `BF16` KV / `BF16` GDN | Shared `DFlash2-BF16` (4-bit quantized by default, `--max-draft 7`) | No `image_url` VLM; `+dflash2` is single-lane (`--max-batch 1`); `0.21.3` `+dflash2` regresses on `inkling2_loop` at `conc > 1` |
 | `uzu` | `f6662f7` (`0.7.5`) | Mirai 4-bit `fwht32` (`13.5 GiB`, text-only) | `BF16` KV / `FP32` GDN | Bundled 4-bit Hadamard + Weaver (`16`-node M5 / `8`-node M2U) | Omitted from `conc = 8` (single `Mutex<ChatSession>` serializes HTTP); no `image_url` VLM; no `inkling2_loop` |
 | `splash` | `d40c250` (`1.7.3`) | MLX `Q4G64` (shared with `genie` on both `Qwen3.8-27B` and `Inkling-2-Mini`) | Default `INT8` KV / `auto` W4A8 (`BF16` KV / `BF16` act under `splash+dflash2 (genie config)`) | Shared `DFlash2-BF16` (always-on, `--verify-rows auto`) | Always-on DFlash2 (no baseline arm); benchmarked on Apple M5 Max (`apple10` / Metal 4) |
+| `strata` | `4560d0379` (`v0.2.23`, `strata-inkling 0.1.70`) | Proprietary `.strt` (`Inkling-2-Mini` only: `SQv2-20` / `M5 EXACT` / `M5 FAST`) | `FP16` KV default (`FP8` KV under `M5 FAST`) | Bundled DFlash2 under `M5 FAST` (`INT8 + FP8 KV + Q8/SF4`, lossy `15.0%` greedy match) | `Inkling-2-Mini` only (proprietary `.strt` format); no `Qwen3.8-27B`; no cross-request radix prefix cache |
 
 #### Reproduce All Suites (Prepare Models, Build Engines & Run)
 
@@ -448,51 +450,60 @@ Both engines load the exact same `trymirai/Qwen3.8-27B-M` checkpoint directory (
 
 ![Inkling-2-Mini (4-bit Looped MoE) Dual-Chip Benchmark — Apple M5 Max & M2 Ultra](./assets/diagrams/bench-inkling2-mini.svg)
 
-`Inkling-2-Mini` uses the exact same aligned text, multi-turn prefix-cache, continuous-batching `+dflash2`, and multimodal vision scenarios as `Qwen3.8-27B` (`ctx = 8192`, `temperature = 0`). `genie`, `splash`, and `mlx-dspark` share the exact same `mlx-vlm`-compatible `q4-dynamic` checkpoint (including the `BF16` vision tower) and the exact same unquantized **`BF16` DFlash2 drafter** (`incoai/Inkling-2-Mini-DFlash2`, `944 MiB`) across every primary table row and SVG chart card. `genie` additionally supports the compact **`FP8` (`e4m3`, `128×128` block-scale) drafter** (`gpustack/Inkling-2-Mini-MLX-4bit-dynamic/speculator`, `671 MiB`), reported explicitly as a separate optional row in Table 3 (`genie+dflash2 (FP8 drafter)`) rather than mixed into shared-`BF16` arms. `llama.cpp` uses `UD-Q4_K_M` + `mmproj-BF16.gguf` (`-fa on`, no DFlash2 for `inkling2_loop`). `mlx-lm` and `uzu` do not support `inkling2_loop`.
+`Inkling-2-Mini` uses the exact same aligned text, multi-turn prefix-cache, continuous-batching `+dflash2`, and multimodal vision scenarios as `Qwen3.8-27B` (`ctx = 8192`, `temperature = 0`). `genie`, `splash`, and `mlx-dspark` share the exact same `mlx-vlm`-compatible `q4-dynamic` checkpoint (including the `BF16` vision tower) and the exact same unquantized **`BF16` DFlash2 drafter** (`incoai/Inkling-2-Mini-DFlash2`, `944 MiB`) across every primary table row and SVG chart card. `genie` additionally supports the compact **`FP8` (`e4m3`, `128×128` block-scale) drafter** (`gpustack/Inkling-2-Mini-MLX-4bit-dynamic/speculator`, `671 MiB`), reported explicitly as a separate optional row in Table 3 (`genie+dflash2 (FP8 drafter)`) rather than mixed into shared-`BF16` arms. `strata` (`strata-inkling 0.1.70`) runs its proprietary `.strt` format across three presets — `strata` default (`SQv2-20`) and `strata (M5 EXACT)` both preserve `100.0%` greedy agreement, whereas `strata+dflash2 (M5 FAST)` applies `INT8 + FP8 KV + Q8/SF4` quantization (`15.0%` greedy match — lossy). `llama.cpp` uses `UD-Q4_K_M` + `mmproj-BF16.gguf` (`-fa on`, no DFlash2 for `inkling2_loop`). `mlx-lm` and `uzu` do not support `inkling2_loop`.
 
 #### 1. Inkling-2-Mini (4-bit) — Baseline, Prefix Cache OFF, `conc = 8`
 
 | Engine | Config Basis | Prefill 512 (`tok/s` / `ms`) | Prefill 2048 (`tok/s` / `ms`) | Decode 1× (`tok/s`) | 2× / 4× / 8× Total (`tok/s`) | Peak RSS (`GiB`) | Greedy Match |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`genie`** | factory (`bf16` KV / `bf16` act) | `3,398.9` / `310` | `3,270.6` / `1281` | **`78.05`** | **`122.39`** / **`193.39`** / **`296.18`** | `16.01` | `100.0%` |
-| **`genie (splash config)`** | `int8` KV / `int8` W4A8 act | **`3,653.8`** / **`289`** | **`3,437.5`** / **`1219`** | `72.51` | `116.26` / `184.77` / `283.18` | `16.01` | `100.0%` |
-| `mlx-dspark` | factory (`bf16` KV, `--max-batch 8`) | `1,657.7` / `636` | `1,565.2` / `2678` | `75.85` | `93.71` / `117.81` / `145.88` | **`15.53`** | `100.0%` |
+| **`genie`** | factory (`bf16` KV / `bf16` act) | `3,376.0` / `312` | `3,353.3` / `1250` | **`85.50`** | **`122.20`** / **`193.63`** / **`295.55`** | `16.01` | `100.0%` |
+| **`genie (splash config)`** | `int8` KV / `int8` W4A8 act | **`3,623.4`** / **`291`** | **`3,521.4`** / **`1190`** | `72.74` | `115.71` / `185.68` / `284.18` | `16.01` | `100.0%` |
+| `strata` | factory (`.strt` `SQv2-20`, `fp16` KV) | `1,960.6` / `579` | `2,199.0` / `2051` | `63.69` | `90.52` / `130.78` / `194.05` | **`7.26`** (mmap) | `100.0%` |
+| `strata (M5 EXACT)` | `.strt` exact preset (`fp16` KV) | `1,988.5` / `595` | `1,529.2` / `3076` | `60.79` | `81.14` / `116.90` / `147.71` | `25.01` | `100.0%` |
+| `mlx-dspark` | factory (`bf16` KV, `--max-batch 8`) | `1,657.7` / `636` | `1,565.2` / `2678` | `75.85` | `93.71` / `117.81` / `145.88` | `15.53` | `100.0%` |
 | `llama.cpp` | factory (`f16` KV, `-np 8`) | `305.0` / `2413` | `377.4` / `7684` | `48.60` | `65.87` / `95.95` / `126.78` | `21.27` | `100.0%` |
 
 #### 2. Inkling-2-Mini (4-bit) — Multi-Turn Prefix Similarity, Prefix Cache ON, `conc = 8`
 
 | Engine | Config Basis | 0% Cold (`1×` / `8×`) | 20% Sim (`1×` / `8×`) | 50% Sim (`1×` / `8×`) | 80% Sim (`1×` / `8×`) | 80% 8× Wall | Peak RSS (`GiB`) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`genie (splash config)`** | `int8` KV / `int8` W4A8 act / dual-pool radix | `3,029.2` / **`3,061.5`** | **`3,740.7`** / **`3,650.7`** | **`5,026.1`** / **`5,276.0`** | **`10,378.3`** / **`12,588.9`** | **`3.2 s`** | `15.80` |
+| **`genie (splash config)`** | `int8` KV / `int8` W4A8 act / dual-pool radix | `3,029.2` / `3,061.5` | **`3,740.7`** / `3,650.7` | **`5,026.1`** / **`5,276.0`** | `10,378.3` / **`12,588.9`** | **`3.2 s`** | `15.80` |
 | **`genie+dflash2 (splash config)`** | `int8` KV / `int8` W4A8 act / `BF16` drafter | `2,778.9` / `2,873.1` | `3,446.1` / `3,543.2` | `4,734.1` / `5,071.4` | `9,745.3` / `12,138.7` | `3.3 s` | `17.28` |
-| **`genie`** | factory (`bf16` KV / dual-pool RAM radix) | **`3,174.5`** / `2,762.7` | `3,240.7` / `3,115.4` | `4,378.9` / `4,615.6` | `8,968.0` / `11,706.3` | `3.4 s` | `15.80` |
-| **`genie+dflash2`** | factory (`bf16` KV / `BF16` drafter) | `2,565.5` / `2,662.1` | `3,246.7` / `3,285.4` | `4,468.3` / `4,719.0` | `8,594.6` / `11,175.9` | `3.6 s` | `17.01` |
-| `splash+dflash2` | factory (`int8` KV / `auto` W4A8 / `BF16` drafter) | `2,544.4` / `2,580.8` | `2,518.6` / `2,943.5` | `2,525.4` / `4,305.8` | `2,535.5` / `8,246.3` | `4.9 s` | **`8.17`** (mmap) |
+| **`genie`** | factory (`bf16` KV / dual-pool RAM radix) | **`3,324.1`** / **`3,165.5`** | `3,705.8` / **`3,654.0`** | `4,950.3` / `5,185.4` | **`11,067.0`** / `9,963.4` | `4.0 s` | `15.80` |
+| **`genie+dflash2`** | factory (`bf16` KV / `BF16` drafter) | `2,817.6` / `2,902.5` | `3,556.5` / `3,618.0` | `4,838.8` / `5,128.7` | `10,592.6` / `9,868.6` | `4.1 s` | `16.95` |
+| `splash+dflash2` | factory (`int8` KV / `auto` W4A8 / `BF16` drafter) | `2,544.4` / `2,580.8` | `2,518.6` / `2,943.5` | `2,525.4` / `4,305.8` | `2,535.5` / `8,246.3` | `4.9 s` | `8.17` (mmap) |
 | `splash+dflash2 (genie config)` | `bf16` KV / `bf16` act / GPU / `BF16` drafter | `2,528.6` / `2,547.2` | `2,533.3` / `2,971.5` | `2,518.4` / `4,318.9` | `2,496.0` / `7,676.1` | `5.2 s` | `14.77` |
 | `mlx-dspark` | factory (`bf16` KV, `--max-batch 8`) | `1,586.5` / `1,548.2` | `1,475.4` / `1,782.4` | `1,438.2` / `2,581.1` | `1,440.5` / `4,720.8` | `8.5 s` | `14.88` |
+| `strata` | factory (`.strt` `SQv2-20`, no cross-req radix) | `2,037.0` / `1,065.5` | `1,926.2` / `1,037.0` | `1,871.8` / `1,013.6` | `1,823.4` / `978.1` | `43.9 s` | **`7.26`** (mmap) |
+| `strata (M5 EXACT)` | `.strt` exact preset (no cross-req radix) | `1,776.6` / `939.4` | `1,768.2` / `858.9` | `1,785.2` / `959.8` | `1,799.4` / `961.6` | `46.4 s` | `25.01` |
+| `strata+dflash2 (M5 FAST)` | `.strt` `INT8 + FP8 KV + Q8/SF4` (lossy) | `2,453.7` / `868.1` | `2,575.7` / `879.3` | `2,580.9` / `886.4` | `2,611.1` / `888.8` | `53.3 s` | `26.93` |
 | `llama.cpp` | factory (`f16` KV, `-cram 8192`) | `356.5` / `344.6` | `368.7` / `351.8` | `360.4` / `347.2` | `362.8` / `356.5` | `74.5 s` | `30.63` |
 
 #### 3. Inkling-2-Mini (4-bit) — Speculative Decoding (`+dflash2`), Prefix Cache OFF, `conc = 8`
 
 | Engine | Config Basis | Prefill 512 (`tok/s` / `ms`) | Prefill 2048 (`tok/s` / `ms`) | Decode 1× (`tok/s`) | 2× / 4× / 8× Total (`tok/s`) | Peak RSS (`GiB`) | Greedy Match |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`genie+dflash2`** | factory (`bf16` KV / `bf16` act, shared `BF16` drafter) | `3,381.6` / `312` | `3,175.4` / `1320` | `128.28` (`1.64×`) | `166.63` / `267.28` / **`428.06`** | `16.48` | `100.0%` |
-| **`genie+dflash2 (splash config)`** | `int8` KV / `int8` W4A8 act (shared `BF16` drafter) | **`3,658.9`** / **`288`** | **`3,432.6`** / **`1221`** | `123.59` (`1.70×`) | `167.26` / `261.13` / `417.00` | `16.47` | `100.0%` |
-| **`genie+dflash2 (FP8 drafter)`** | optional `FP8 e4m3` drafter (`bf16` KV / `bf16` act) | `3,229.0` / `327` | `2,957.5` / `1417` | **`136.17`** (`1.74×`) | **`169.06`** / **`268.18`** / `403.24` | `16.71` | `100.0%` |
+| **`genie+dflash2`** | factory (`bf16` KV / `bf16` act, shared `BF16` drafter) | `3,382.5` / `312` | `3,354.9` / `1249` | **`145.84`** (`1.71×`) | **`175.66`** / **`280.69`** / `421.33` | `16.48` | `100.0%` |
+| **`genie+dflash2 (splash config)`** | `int8` KV / `int8` W4A8 act (shared `BF16` drafter) | **`3,557.6`** / **`297`** | **`3,436.7`** / **`1219`** | `120.33` (`1.65×`) | `167.02` / `270.66` / **`446.27`** | `16.48` | `100.0%` |
+| **`genie+dflash2 (FP8 drafter)`** | optional `FP8 e4m3` drafter (`bf16` KV / `bf16` act) | `3,229.0` / `327` | `2,957.5` / `1417` | `136.17` (`1.74×`) | `169.06` / `268.18` / `403.24` | `16.71` | `100.0%` |
 | `splash+dflash2` | factory (`int8` KV / `auto` W4A8, shared `BF16` drafter) | `2,241.8` / `471` | `2,319.2` / `1807` | `130.96` | `167.59` / `266.76` / `397.19` | **`2.97`** (mmap) | `100.0%` |
 | `splash+dflash2 (genie config)` | `bf16` KV / `bf16` act / `all` rows / GPU (shared `BF16` drafter) | `3,353.1` / `315` | `2,473.2` / `1695` | `131.80` | `167.31` / `267.87` / `370.82` | `3.42` (mmap) | `100.0%` |
+| `strata+dflash2 (M5 FAST)` | `.strt` `INT8 + FP8 KV + Q8/SF4` (lossy) | `2,471.0` / `511` | `2,820.2` / `1781` | `90.54` (`1.49×`) | `91.52` / `125.30` / `207.56` | `26.93` | `15.0%` (lossy) |
 | `mlx-dspark+dflash2` | factory (`bf16` KV, 4-bit quantized drafter) | `1,188.3` / `888` | `1,517.1` / `2763` | `69.61` (`0.92×`) | `70.83` / `65.29` / `34.43` | `15.79` | `100.0%` |
 
 #### 4. Inkling-2-Mini (4-bit) — Multimodal Vision (`1024×1024`, Cold Different Images & Multi-Turn Reuse)
 
 | Engine | Config Basis | Cold `1×` TTFT | Cold `1×` Decode (`tok/s`) | Cold `2×` (`p50` / `agg` / `wall`) | Cold `4×` (`p50` / `agg` / `wall`) | Cold `8×` (`p50` / `agg` / `wall`) | Reuse `1×` T2 (`8×` Reuse `agg`) | Peak RSS (`GiB`) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`genie`** | factory (`bf16` KV / dual-pool radix) | `305 ms` | `77.03` | **`590 ms`** / `72.6` / `1.8 s` | **`987 ms`** / `93.1` / `2.8 s` | **`1,775 ms`** / `108.7` / `4.7 s` | `100 ms` (`266.9 tok/s`) | `16.20` |
-| **`genie+dflash2`** | factory (`bf16` KV / shared `BF16` drafter) | `307 ms` | `120.97` | `689 ms` / `94.3` / `1.4 s` | `1,382 ms` / `113.4` / `2.3 s` | `2,425 ms` / `140.1` / `3.6 s` | `100 ms` (**`487.1 tok/s`**) | `16.96` |
+| **`genie`** | factory (`bf16` KV / dual-pool radix) | `297 ms` | `83.17` | **`552 ms`** / `81.7` / `1.6 s` | **`897 ms`** / `105.9` / `2.4 s` | **`1,599 ms`** / `124.0` / `4.1 s` | `97 ms` (`263.6 tok/s`) | `16.20` |
+| **`genie+dflash2`** | factory (`bf16` KV / shared `BF16` drafter) | `300 ms` | `137.94` | `671 ms` / `98.5` / **`1.3 s`** | `1,249 ms` / `123.1` / `2.1 s` | `2,357 ms` / `141.4` / `3.6 s` | **`95 ms`** (**`497.6 tok/s`**) | `16.97` |
 | **`genie+dflash2 (splash config)`** | `int8` KV / `int8` W4A8 act (shared `BF16` drafter) | **`284 ms`** | `124.40` | `646 ms` / **`98.9`** / **`1.3 s`** | `1,195 ms` / **`126.1`** / **`2.0 s`** | `2,221 ms` / **`145.6`** / **`3.5 s`** | **`95 ms`** (`425.9 tok/s`) | `17.14` |
 | `splash+dflash2` | factory (`int8` KV / `auto` W4A8 / `BF16` drafter) | `311 ms` | `161.03` | `682 ms` / `82.2` / `1.6 s` | `1,251 ms` / `92.6` / `2.8 s` | `2,486 ms` / `97.4` / `5.3 s` | `119 ms` (`458.1 tok/s`) | **`4.18`** (mmap) |
 | `splash+dflash2 (genie config)` | `bf16` KV / `bf16` act / GPU / `BF16` drafter | `310 ms` | **`176.35`** | `689 ms` / `79.7` / `1.6 s` | `1,380 ms` / `79.1` / `3.2 s` | `2,521 ms` / `96.0` / `5.3 s` | `118 ms` (`465.8 tok/s`) | `5.03` (mmap) |
 | `llama.cpp` | factory (`mmproj-BF16`, `f16` KV) | `1,287 ms` | `47.73` | `2,259 ms` / `28.3` / `4.5 s` | `4,191 ms` / `35.0` / `7.2 s` | `7,787 ms` / `45.1` / `11.0 s` | `393 ms` (`44.8 tok/s`) | `32.19` |
+| `strata+dflash2 (M5 FAST)` | `.strt` `INT8 + FP8 KV + Q8/SF4` (lossy) | `1,217 ms` | `35.20` | `2,624 ms` / `20.2` / `6.3 s` | `5,428 ms` / `20.1` / `12.7 s` | `9,014 ms` / `20.9` / `24.5 s` | `1,232 ms` (`19.1 tok/s`) | `26.93` |
+| `strata` | factory (`.strt` `SQv2-20`) | `1,307 ms` | `29.63` | `2,932 ms` / `17.4` / `7.4 s` | `5,917 ms` / `19.1` / `13.4 s` | `10,744 ms` / `21.4` / `23.9 s` | `1,331 ms` (`18.9 tok/s`) | `7.26` (mmap) |
+| `strata (M5 EXACT)` | `.strt` exact preset | `1,320 ms` | `29.24` | `2,685 ms` / `19.4` / `6.6 s` | `5,422 ms` / `20.4` / `12.6 s` | `10,685 ms` / `21.0` / `24.4 s` | `1,327 ms` (`19.5 tok/s`) | `25.01` |
 
 ---
 

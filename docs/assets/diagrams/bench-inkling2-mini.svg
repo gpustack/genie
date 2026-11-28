@@ -50,53 +50,53 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <text class="row-hi" x="66" y="170.5">genie (splash config)</text>
 <rect class="track" x="254" y="161.5" width="232" height="11" rx="3.5"/>
 <rect x="254" y="161.5" width="228" height="11" rx="3.5" fill="var(--indigo)"/>
-<text class="val-hi" x="572" y="170.5" text-anchor="end">3,438 tok/s</text>
+<text class="val-hi" x="572" y="170.5" text-anchor="end">3,521 tok/s</text>
 <polygon points="54,183.2 57.8,187.0 54,190.8 50.2,187.0" fill="var(--indigo)"/>
-<text class="row-hi" x="66" y="190.5">genie</text>
+<text class="row-hi" x="66" y="190.5">genie+df2</text>
 <rect class="track" x="254" y="181.5" width="232" height="11" rx="3.5"/>
 <rect x="254" y="181.5" width="217" height="11" rx="3.5" fill="var(--indigo)" opacity="0.80"/>
-<text class="val-hi" x="572" y="190.5" text-anchor="end">3,271 tok/s</text>
+<text class="val-hi" x="572" y="190.5" text-anchor="end">3,355 tok/s</text>
 <polygon points="54,203.2 57.8,207.0 54,210.8 50.2,207.0" fill="var(--indigo)"/>
-<text class="row-hi" x="66" y="210.5">genie+df2</text>
+<text class="row-hi" x="66" y="210.5">genie</text>
 <rect class="track" x="254" y="201.5" width="232" height="11" rx="3.5"/>
-<rect x="254" y="201.5" width="211" height="11" rx="3.5" fill="var(--indigo)" opacity="0.66"/>
-<text class="val-hi" x="572" y="210.5" text-anchor="end">3,175 tok/s</text>
+<rect x="254" y="201.5" width="217" height="11" rx="3.5" fill="var(--indigo)" opacity="0.66"/>
+<text class="val-hi" x="572" y="210.5" text-anchor="end">3,353 tok/s</text>
 <polygon points="54,223.2 57.8,227.0 54,230.8 50.2,227.0" fill="var(--indigo)"/>
-<text class="row" x="66" y="230.5">splash+df2 (genie config)</text>
+<text class="row" x="66" y="230.5">strata+df2 (M5 FAST*)</text>
 <rect class="track" x="254" y="221.5" width="232" height="11" rx="3.5"/>
-<rect x="254" y="221.5" width="164" height="11" rx="3.5" fill="var(--slate)" opacity="0.78"/>
-<text class="val" x="572" y="230.5" text-anchor="end">2,473 tok/s</text>
+<rect x="254" y="221.5" width="183" height="11" rx="3.5" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="572" y="230.5" text-anchor="end">2,820 tok/s</text>
 <polygon points="54,243.2 57.8,247.0 54,250.8 50.2,247.0" fill="var(--indigo)"/>
-<text class="row" x="66" y="250.5">splash+df2</text>
+<text class="row" x="66" y="250.5">splash+df2 (genie config)</text>
 <rect class="track" x="254" y="241.5" width="232" height="11" rx="3.5"/>
-<rect x="254" y="241.5" width="154" height="11" rx="3.5" fill="var(--slate)"/>
-<text class="val" x="572" y="250.5" text-anchor="end">2,319 tok/s</text>
+<rect x="254" y="241.5" width="160" height="11" rx="3.5" fill="var(--slate)" opacity="0.78"/>
+<text class="val" x="572" y="250.5" text-anchor="end">2,473 tok/s</text>
 <polygon points="54,263.2 57.8,267.0 54,270.8 50.2,267.0" fill="var(--indigo)"/>
-<text class="row" x="66" y="270.5">mlx-dspark</text>
+<text class="row" x="66" y="270.5">splash+df2</text>
 <rect class="track" x="254" y="261.5" width="232" height="11" rx="3.5"/>
-<rect x="254" y="261.5" width="104" height="11" rx="3.5" fill="var(--slate)" opacity="0.62"/>
-<text class="val" x="572" y="270.5" text-anchor="end">1,565 tok/s</text>
-<circle cx="54" cy="287.0" r="3.3" fill="var(--teal)"/>
-<text class="row-hi" x="66" y="290.5">genie</text>
+<rect x="254" y="261.5" width="150" height="11" rx="3.5" fill="var(--slate)"/>
+<text class="val" x="572" y="270.5" text-anchor="end">2,319 tok/s</text>
+<polygon points="54,283.2 57.8,287.0 54,290.8 50.2,287.0" fill="var(--indigo)"/>
+<text class="row" x="66" y="290.5">strata</text>
 <rect class="track" x="254" y="281.5" width="232" height="11" rx="3.5"/>
-<rect x="254" y="281.5" width="70" height="11" rx="3.5" fill="var(--teal)"/>
-<text class="val-hi" x="572" y="290.5" text-anchor="end">1,048 tok/s</text>
-<circle cx="54" cy="307.0" r="3.3" fill="var(--teal)"/>
+<rect x="254" y="281.5" width="142" height="11" rx="3.5" fill="var(--slate)" opacity="0.68"/>
+<text class="val" x="572" y="290.5" text-anchor="end">2,199 tok/s</text>
+<polygon points="54,303.2 57.8,307.0 54,310.8 50.2,307.0" fill="var(--indigo)"/>
 <text class="row" x="66" y="310.5">mlx-dspark</text>
 <rect class="track" x="254" y="301.5" width="232" height="11" rx="3.5"/>
-<rect x="254" y="301.5" width="48" height="11" rx="3.5" fill="var(--slate)" opacity="0.56"/>
-<text class="val" x="572" y="310.5" text-anchor="end">724 tok/s</text>
-<polygon points="54,323.2 57.8,327.0 54,330.8 50.2,327.0" fill="var(--indigo)"/>
-<text class="row" x="66" y="330.5">llama.cpp</text>
+<rect x="254" y="301.5" width="101" height="11" rx="3.5" fill="var(--slate)" opacity="0.58"/>
+<text class="val" x="572" y="310.5" text-anchor="end">1,565 tok/s</text>
+<circle cx="54" cy="327.0" r="3.3" fill="var(--teal)"/>
+<text class="row-hi" x="66" y="330.5">genie</text>
 <rect class="track" x="254" y="321.5" width="232" height="11" rx="3.5"/>
-<rect x="254" y="321.5" width="25" height="11" rx="3.5" fill="var(--amber)"/>
-<text class="val" x="572" y="330.5" text-anchor="end">377 tok/s</text>
+<rect x="254" y="321.5" width="68" height="11" rx="3.5" fill="var(--teal)"/>
+<text class="val-hi" x="572" y="330.5" text-anchor="end">1,048 tok/s</text>
 <circle cx="54" cy="347.0" r="3.3" fill="var(--teal)"/>
-<text class="row" x="66" y="350.5">llama.cpp</text>
+<text class="row" x="66" y="350.5">mlx-dspark</text>
 <rect class="track" x="254" y="341.5" width="232" height="11" rx="3.5"/>
-<rect x="254" y="341.5" width="17" height="11" rx="3.5" fill="var(--amber)" opacity="0.72"/>
-<text class="val" x="572" y="350.5" text-anchor="end">254 tok/s</text>
-<text class="note" x="50" y="378">512 tok: ◆ genie (splash cfg) 3,654 / genie 3,399 · ● genie 1,084 (+61% dspark)</text>
+<rect x="254" y="341.5" width="47" height="11" rx="3.5" fill="var(--slate)" opacity="0.50"/>
+<text class="val" x="572" y="350.5" text-anchor="end">724 tok/s</text>
+<text class="note" x="50" y="378">512 tok: ◆ genie 3,623/3,376 · llama 377/254 · *strata M5 FAST lossy (15%)</text>
 
 <!-- Card 2: 8x Multi-Turn Prefill (80% Shared) -->
 <rect class="box" x="610" y="104" width="558" height="288" rx="14"/>
@@ -116,13 +116,13 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <polygon points="632,203.2 635.8,207.0 632,210.8 628.2,207.0" fill="var(--indigo)"/>
 <text class="row-hi" x="644" y="210.5">genie</text>
 <rect class="track" x="832" y="201.5" width="232" height="11" rx="3.5"/>
-<rect x="832" y="201.5" width="212" height="11" rx="3.5" fill="var(--indigo)" opacity="0.72"/>
-<text class="val-hi" x="1150" y="210.5" text-anchor="end">11,706 tok/s</text>
+<rect x="832" y="201.5" width="180" height="11" rx="3.5" fill="var(--indigo)" opacity="0.72"/>
+<text class="val-hi" x="1150" y="210.5" text-anchor="end">9,963 tok/s</text>
 <polygon points="632,223.2 635.8,227.0 632,230.8 628.2,227.0" fill="var(--indigo)"/>
 <text class="row-hi" x="644" y="230.5">genie+df2</text>
 <rect class="track" x="832" y="221.5" width="232" height="11" rx="3.5"/>
-<rect x="832" y="221.5" width="202" height="11" rx="3.5" fill="var(--indigo)" opacity="0.60"/>
-<text class="val-hi" x="1150" y="230.5" text-anchor="end">11,176 tok/s</text>
+<rect x="832" y="221.5" width="179" height="11" rx="3.5" fill="var(--indigo)" opacity="0.60"/>
+<text class="val-hi" x="1150" y="230.5" text-anchor="end">9,869 tok/s</text>
 <polygon points="632,243.2 635.8,247.0 632,250.8 628.2,247.0" fill="var(--indigo)"/>
 <text class="row" x="644" y="250.5">splash+df2</text>
 <rect class="track" x="832" y="241.5" width="232" height="11" rx="3.5"/>
@@ -148,12 +148,12 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <rect class="track" x="832" y="321.5" width="232" height="11" rx="3.5"/>
 <rect x="832" y="321.5" width="84" height="11" rx="3.5" fill="var(--teal)" opacity="0.74"/>
 <text class="val-hi" x="1150" y="330.5" text-anchor="end">4,629 tok/s</text>
-<circle cx="632" cy="347.0" r="3.3" fill="var(--teal)"/>
-<text class="row" x="644" y="350.5">mlx-dspark</text>
+<polygon points="632,343.2 635.8,347.0 632,350.8 628.2,347.0" fill="var(--indigo)"/>
+<text class="row" x="644" y="350.5">strata</text>
 <rect class="track" x="832" y="341.5" width="232" height="11" rx="3.5"/>
-<rect x="832" y="341.5" width="41" height="11" rx="3.5" fill="var(--slate)" opacity="0.56"/>
-<text class="val" x="1150" y="350.5" text-anchor="end">2,267 tok/s</text>
-<text class="note" x="628" y="378">◆ genie+df2 (splash cfg) 12,139 (+47% splash) · ● genie 4,666 (2.1x dspark)</text>
+<rect x="832" y="341.5" width="18" height="11" rx="3.5" fill="var(--slate)" opacity="0.56"/>
+<text class="val" x="1150" y="350.5" text-anchor="end">978 tok/s</text>
+<text class="note" x="628" y="378">◆ genie 12,589 (+53% splash · 12.9x strata) · ● genie 4,666 (2.1x dspark)</text>
 
 <!-- Card 3: 8x Concurrent Decode (Total tok/s) -->
 <rect class="box" x="32" y="410" width="558" height="288" rx="14"/>
@@ -161,56 +161,56 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <text class="ct" x="50" y="452">8x Concurrent Decode (Total tok/s)</text>
 <text class="dir" x="572" y="452" text-anchor="end">higher is better</text>
 <polygon points="54,469.2 57.8,473.0 54,476.8 50.2,473.0" fill="var(--indigo)"/>
-<text class="row-hi" x="66" y="476.5">genie+df2</text>
+<text class="row-hi" x="66" y="476.5">genie+df2 (splash config)</text>
 <rect class="track" x="254" y="467.5" width="232" height="11" rx="3.5"/>
 <rect x="254" y="467.5" width="228" height="11" rx="3.5" fill="var(--indigo)"/>
-<text class="val-hi" x="572" y="476.5" text-anchor="end">428.1 tok/s</text>
+<text class="val-hi" x="572" y="476.5" text-anchor="end">446.3 tok/s</text>
 <polygon points="54,489.2 57.8,493.0 54,496.8 50.2,493.0" fill="var(--indigo)"/>
-<text class="row-hi" x="66" y="496.5">genie+df2 (splash config)</text>
+<text class="row-hi" x="66" y="496.5">genie+df2</text>
 <rect class="track" x="254" y="487.5" width="232" height="11" rx="3.5"/>
-<rect x="254" y="487.5" width="222" height="11" rx="3.5" fill="var(--indigo)" opacity="0.80"/>
-<text class="val-hi" x="572" y="496.5" text-anchor="end">417.0 tok/s</text>
+<rect x="254" y="487.5" width="215" height="11" rx="3.5" fill="var(--indigo)" opacity="0.80"/>
+<text class="val-hi" x="572" y="496.5" text-anchor="end">421.3 tok/s</text>
 <polygon points="54,509.2 57.8,513.0 54,516.8 50.2,513.0" fill="var(--indigo)"/>
 <text class="row" x="66" y="516.5">splash+df2</text>
 <rect class="track" x="254" y="507.5" width="232" height="11" rx="3.5"/>
-<rect x="254" y="507.5" width="212" height="11" rx="3.5" fill="var(--slate)"/>
+<rect x="254" y="507.5" width="203" height="11" rx="3.5" fill="var(--slate)"/>
 <text class="val" x="572" y="516.5" text-anchor="end">397.2 tok/s</text>
 <polygon points="54,529.2 57.8,533.0 54,536.8 50.2,533.0" fill="var(--indigo)"/>
 <text class="row" x="66" y="536.5">splash+df2 (genie config)</text>
 <rect class="track" x="254" y="527.5" width="232" height="11" rx="3.5"/>
-<rect x="254" y="527.5" width="198" height="11" rx="3.5" fill="var(--slate)" opacity="0.78"/>
+<rect x="254" y="527.5" width="189" height="11" rx="3.5" fill="var(--slate)" opacity="0.78"/>
 <text class="val" x="572" y="536.5" text-anchor="end">370.8 tok/s</text>
 <polygon points="54,549.2 57.8,553.0 54,556.8 50.2,553.0" fill="var(--indigo)"/>
 <text class="row-hi" x="66" y="556.5">genie</text>
 <rect class="track" x="254" y="547.5" width="232" height="11" rx="3.5"/>
-<rect x="254" y="547.5" width="158" height="11" rx="3.5" fill="var(--indigo)" opacity="0.64"/>
-<text class="val-hi" x="572" y="556.5" text-anchor="end">296.2 tok/s</text>
-<circle cx="54" cy="573.0" r="3.3" fill="var(--teal)"/>
-<text class="row-hi" x="66" y="576.5">genie</text>
+<rect x="254" y="547.5" width="151" height="11" rx="3.5" fill="var(--indigo)" opacity="0.64"/>
+<text class="val-hi" x="572" y="556.5" text-anchor="end">295.6 tok/s</text>
+<polygon points="54,569.2 57.8,573.0 54,576.8 50.2,573.0" fill="var(--indigo)"/>
+<text class="row" x="66" y="576.5">strata+df2 (M5 FAST*)</text>
 <rect class="track" x="254" y="567.5" width="232" height="11" rx="3.5"/>
-<rect x="254" y="567.5" width="86" height="11" rx="3.5" fill="var(--teal)"/>
-<text class="val-hi" x="572" y="576.5" text-anchor="end">162.3 tok/s</text>
-<circle cx="54" cy="593.0" r="3.3" fill="var(--teal)"/>
-<text class="row-hi" x="66" y="596.5">genie+df2</text>
+<rect x="254" y="567.5" width="106" height="11" rx="3.5" fill="var(--slate)" opacity="0.66"/>
+<text class="val" x="572" y="576.5" text-anchor="end">207.6 tok/s</text>
+<polygon points="54,589.2 57.8,593.0 54,596.8 50.2,593.0" fill="var(--indigo)"/>
+<text class="row" x="66" y="596.5">strata</text>
 <rect class="track" x="254" y="587.5" width="232" height="11" rx="3.5"/>
-<rect x="254" y="587.5" width="85" height="11" rx="3.5" fill="var(--teal)" opacity="0.74"/>
-<text class="val-hi" x="572" y="596.5" text-anchor="end">159.8 tok/s</text>
+<rect x="254" y="587.5" width="99" height="11" rx="3.5" fill="var(--slate)" opacity="0.54"/>
+<text class="val" x="572" y="596.5" text-anchor="end">194.1 tok/s</text>
 <circle cx="54" cy="613.0" r="3.3" fill="var(--teal)"/>
-<text class="row" x="66" y="616.5">llama.cpp</text>
+<text class="row-hi" x="66" y="616.5">genie</text>
 <rect class="track" x="254" y="607.5" width="232" height="11" rx="3.5"/>
-<rect x="254" y="607.5" width="46" height="11" rx="3.5" fill="var(--amber)" opacity="0.78"/>
-<text class="val" x="572" y="616.5" text-anchor="end">85.4 tok/s</text>
+<rect x="254" y="607.5" width="83" height="11" rx="3.5" fill="var(--teal)"/>
+<text class="val-hi" x="572" y="616.5" text-anchor="end">162.3 tok/s</text>
 <circle cx="54" cy="633.0" r="3.3" fill="var(--teal)"/>
-<text class="row" x="66" y="636.5">mlx-dspark+df2</text>
+<text class="row-hi" x="66" y="636.5">genie+df2</text>
 <rect class="track" x="254" y="627.5" width="232" height="11" rx="3.5"/>
-<rect x="254" y="627.5" width="33" height="11" rx="3.5" fill="var(--slate)" opacity="0.64"/>
-<text class="val" x="572" y="636.5" text-anchor="end">61.4 tok/s</text>
-<polygon points="54,649.2 57.8,653.0 54,656.8 50.2,653.0" fill="var(--indigo)"/>
-<text class="row" x="66" y="656.5">mlx-dspark+df2</text>
+<rect x="254" y="627.5" width="82" height="11" rx="3.5" fill="var(--teal)" opacity="0.74"/>
+<text class="val-hi" x="572" y="636.5" text-anchor="end">159.8 tok/s</text>
+<circle cx="54" cy="653.0" r="3.3" fill="var(--teal)"/>
+<text class="row" x="66" y="656.5">llama.cpp</text>
 <rect class="track" x="254" y="647.5" width="232" height="11" rx="3.5"/>
-<rect x="254" y="647.5" width="18" height="11" rx="3.5" fill="var(--slate)" opacity="0.54"/>
-<text class="val" x="572" y="656.5" text-anchor="end">34.4 tok/s</text>
-<text class="note" x="50" y="684">◆ genie+df2 #1 (+15% splash genie cfg) · ● genie #1 base (162.3) &amp; +df2 (159.8)</text>
+<rect x="254" y="647.5" width="44" height="11" rx="3.5" fill="var(--amber)" opacity="0.78"/>
+<text class="val" x="572" y="656.5" text-anchor="end">85.4 tok/s</text>
+<text class="note" x="50" y="684">◆ genie+df2 #1 (446.3 / 421.3, 2.2x strata) · ● genie #1 (162.3) · dspark 34/61</text>
 
 <!-- Card 4: Single-Request Decode (tok/s) -->
 <rect class="box" x="610" y="410" width="558" height="288" rx="14"/>
@@ -218,51 +218,56 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <text class="ct" x="628" y="452">Single-Request Decode (tok/s)</text>
 <text class="dir" x="1150" y="452" text-anchor="end">higher is better</text>
 <polygon points="632,469.2 635.8,473.0 632,476.8 628.2,473.0" fill="var(--indigo)"/>
-<text class="row" x="644" y="476.5">splash+df2 (genie config)</text>
+<text class="row-hi" x="644" y="476.5">genie+df2</text>
 <rect class="track" x="832" y="467.5" width="232" height="11" rx="3.5"/>
-<rect x="832" y="467.5" width="228" height="11" rx="3.5" fill="var(--slate)" opacity="0.78"/>
-<text class="val" x="1150" y="476.5" text-anchor="end">131.8 tok/s</text>
+<rect x="832" y="467.5" width="228" height="11" rx="3.5" fill="var(--indigo)"/>
+<text class="val-hi" x="1150" y="476.5" text-anchor="end">145.8 tok/s</text>
 <polygon points="632,489.2 635.8,493.0 632,496.8 628.2,493.0" fill="var(--indigo)"/>
-<text class="row" x="644" y="496.5">splash+df2</text>
+<text class="row" x="644" y="496.5">splash+df2 (genie config)</text>
 <rect class="track" x="832" y="487.5" width="232" height="11" rx="3.5"/>
-<rect x="832" y="487.5" width="227" height="11" rx="3.5" fill="var(--slate)"/>
-<text class="val" x="1150" y="496.5" text-anchor="end">131.0 tok/s</text>
+<rect x="832" y="487.5" width="206" height="11" rx="3.5" fill="var(--slate)" opacity="0.78"/>
+<text class="val" x="1150" y="496.5" text-anchor="end">131.8 tok/s</text>
 <polygon points="632,509.2 635.8,513.0 632,516.8 628.2,513.0" fill="var(--indigo)"/>
-<text class="row-hi" x="644" y="516.5">genie+df2</text>
+<text class="row" x="644" y="516.5">splash+df2</text>
 <rect class="track" x="832" y="507.5" width="232" height="11" rx="3.5"/>
-<rect x="832" y="507.5" width="222" height="11" rx="3.5" fill="var(--indigo)"/>
-<text class="val-hi" x="1150" y="516.5" text-anchor="end">128.3 tok/s</text>
+<rect x="832" y="507.5" width="205" height="11" rx="3.5" fill="var(--slate)"/>
+<text class="val" x="1150" y="516.5" text-anchor="end">131.0 tok/s</text>
 <polygon points="632,529.2 635.8,533.0 632,536.8 628.2,533.0" fill="var(--indigo)"/>
 <text class="row-hi" x="644" y="536.5">genie+df2 (splash config)</text>
 <rect class="track" x="832" y="527.5" width="232" height="11" rx="3.5"/>
-<rect x="832" y="527.5" width="214" height="11" rx="3.5" fill="var(--indigo)" opacity="0.76"/>
-<text class="val-hi" x="1150" y="536.5" text-anchor="end">123.6 tok/s</text>
-<circle cx="632" cy="553.0" r="3.3" fill="var(--teal)"/>
-<text class="row-hi" x="644" y="556.5">genie+df2</text>
+<rect x="832" y="527.5" width="188" height="11" rx="3.5" fill="var(--indigo)" opacity="0.76"/>
+<text class="val-hi" x="1150" y="536.5" text-anchor="end">120.3 tok/s</text>
+<polygon points="632,549.2 635.8,553.0 632,556.8 628.2,553.0" fill="var(--indigo)"/>
+<text class="row" x="644" y="556.5">strata+df2 (M5 FAST*)</text>
 <rect class="track" x="832" y="547.5" width="232" height="11" rx="3.5"/>
-<rect x="832" y="547.5" width="134" height="11" rx="3.5" fill="var(--teal)"/>
-<text class="val-hi" x="1150" y="556.5" text-anchor="end">77.6 tok/s</text>
+<rect x="832" y="547.5" width="142" height="11" rx="3.5" fill="var(--slate)" opacity="0.66"/>
+<text class="val" x="1150" y="556.5" text-anchor="end">90.5 tok/s</text>
 <polygon points="632,569.2 635.8,573.0 632,576.8 628.2,573.0" fill="var(--indigo)"/>
-<text class="row" x="644" y="576.5">mlx-dspark+df2</text>
+<text class="row-hi" x="644" y="576.5">genie</text>
 <rect class="track" x="832" y="567.5" width="232" height="11" rx="3.5"/>
-<rect x="832" y="567.5" width="120" height="11" rx="3.5" fill="var(--slate)" opacity="0.64"/>
-<text class="val" x="1150" y="576.5" text-anchor="end">69.6 tok/s</text>
+<rect x="832" y="567.5" width="134" height="11" rx="3.5" fill="var(--indigo)" opacity="0.58"/>
+<text class="val-hi" x="1150" y="576.5" text-anchor="end">85.5 tok/s</text>
 <circle cx="632" cy="593.0" r="3.3" fill="var(--teal)"/>
-<text class="row" x="644" y="596.5">mlx-dspark+df2</text>
+<text class="row-hi" x="644" y="596.5">genie+df2</text>
 <rect class="track" x="832" y="587.5" width="232" height="11" rx="3.5"/>
-<rect x="832" y="587.5" width="112" height="11" rx="3.5" fill="var(--slate)" opacity="0.56"/>
-<text class="val" x="1150" y="596.5" text-anchor="end">64.7 tok/s</text>
+<rect x="832" y="587.5" width="121" height="11" rx="3.5" fill="var(--teal)"/>
+<text class="val-hi" x="1150" y="596.5" text-anchor="end">77.6 tok/s</text>
 <polygon points="632,609.2 635.8,613.0 632,616.8 628.2,613.0" fill="var(--indigo)"/>
-<text class="row" x="644" y="616.5">llama.cpp</text>
+<text class="row" x="644" y="616.5">mlx-dspark+df2</text>
 <rect class="track" x="832" y="607.5" width="232" height="11" rx="3.5"/>
-<rect x="832" y="607.5" width="84" height="11" rx="3.5" fill="var(--amber)"/>
-<text class="val" x="1150" y="616.5" text-anchor="end">48.6 tok/s</text>
-<circle cx="632" cy="633.0" r="3.3" fill="var(--teal)"/>
-<text class="row" x="644" y="636.5">llama.cpp</text>
+<rect x="832" y="607.5" width="109" height="11" rx="3.5" fill="var(--slate)" opacity="0.58"/>
+<text class="val" x="1150" y="616.5" text-anchor="end">69.6 tok/s</text>
+<polygon points="632,629.2 635.8,633.0 632,636.8 628.2,633.0" fill="var(--indigo)"/>
+<text class="row" x="644" y="636.5">strata</text>
 <rect class="track" x="832" y="627.5" width="232" height="11" rx="3.5"/>
-<rect x="832" y="627.5" width="55" height="11" rx="3.5" fill="var(--amber)" opacity="0.72"/>
-<text class="val" x="1150" y="636.5" text-anchor="end">31.9 tok/s</text>
-<text class="note" x="628" y="684">Shared BF16 drafter across all bars; optional FP8 drafter hits 136.2 on ◆ genie</text>
+<rect x="832" y="627.5" width="100" height="11" rx="3.5" fill="var(--slate)" opacity="0.50"/>
+<text class="val" x="1150" y="636.5" text-anchor="end">63.7 tok/s</text>
+<polygon points="632,649.2 635.8,653.0 632,656.8 628.2,653.0" fill="var(--indigo)"/>
+<text class="row" x="644" y="656.5">llama.cpp</text>
+<rect class="track" x="832" y="647.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="647.5" width="76" height="11" rx="3.5" fill="var(--amber)"/>
+<text class="val" x="1150" y="656.5" text-anchor="end">48.6 tok/s</text>
+<text class="note" x="628" y="684">Shared BF16 drafter (#1 ◆ 145.8, +10.7% splash) · *strata M5 FAST 15% greedy</text>
 
 <!-- Card 5: Single-Image Cold TTFT (sec) -->
 <rect class="box" x="32" y="716" width="558" height="268" rx="14"/>
@@ -278,12 +283,12 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <text class="row-hi" x="66" y="802.5">genie</text>
 <rect class="track" x="254" y="793.5" width="232" height="11" rx="3.5"/>
 <rect x="254" y="793.5" width="31" height="11" rx="3.5" fill="var(--indigo)" opacity="0.80"/>
-<text class="val-hi" x="572" y="802.5" text-anchor="end">0.31 s</text>
+<text class="val-hi" x="572" y="802.5" text-anchor="end">0.30 s</text>
 <polygon points="54,815.2 57.8,819.0 54,822.8 50.2,819.0" fill="var(--indigo)"/>
 <text class="row-hi" x="66" y="822.5">genie+df2</text>
 <rect class="track" x="254" y="813.5" width="232" height="11" rx="3.5"/>
 <rect x="254" y="813.5" width="31" height="11" rx="3.5" fill="var(--indigo)" opacity="0.66"/>
-<text class="val-hi" x="572" y="822.5" text-anchor="end">0.31 s</text>
+<text class="val-hi" x="572" y="822.5" text-anchor="end">0.30 s</text>
 <polygon points="54,835.2 57.8,839.0 54,842.8 50.2,839.0" fill="var(--indigo)"/>
 <text class="row" x="66" y="842.5">splash+df2 (genie config)</text>
 <rect class="track" x="254" y="833.5" width="232" height="11" rx="3.5"/>
@@ -299,22 +304,22 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <rect class="track" x="254" y="873.5" width="232" height="11" rx="3.5"/>
 <rect x="254" y="873.5" width="98" height="11" rx="3.5" fill="var(--teal)"/>
 <text class="val-hi" x="572" y="882.5" text-anchor="end">0.96 s</text>
-<circle cx="54" cy="899.0" r="3.3" fill="var(--teal)"/>
-<text class="row-hi" x="66" y="902.5">genie+df2</text>
+<polygon points="54,895.2 57.8,899.0 54,902.8 50.2,899.0" fill="var(--indigo)"/>
+<text class="row" x="66" y="902.5">strata+df2 (M5 FAST*)</text>
 <rect class="track" x="254" y="893.5" width="232" height="11" rx="3.5"/>
-<rect x="254" y="893.5" width="101" height="11" rx="3.5" fill="var(--teal)" opacity="0.74"/>
-<text class="val-hi" x="572" y="902.5" text-anchor="end">0.99 s</text>
+<rect x="254" y="893.5" width="125" height="11" rx="3.5" fill="var(--slate)" opacity="0.64"/>
+<text class="val" x="572" y="902.5" text-anchor="end">1.22 s</text>
 <polygon points="54,915.2 57.8,919.0 54,922.8 50.2,919.0" fill="var(--indigo)"/>
 <text class="row" x="66" y="922.5">llama.cpp</text>
 <rect class="track" x="254" y="913.5" width="232" height="11" rx="3.5"/>
-<rect x="254" y="913.5" width="131" height="11" rx="3.5" fill="var(--amber)"/>
+<rect x="254" y="913.5" width="132" height="11" rx="3.5" fill="var(--amber)"/>
 <text class="val" x="572" y="922.5" text-anchor="end">1.29 s</text>
 <circle cx="54" cy="939.0" r="3.3" fill="var(--teal)"/>
 <text class="row" x="66" y="942.5">llama.cpp</text>
 <rect class="track" x="254" y="933.5" width="232" height="11" rx="3.5"/>
 <rect x="254" y="933.5" width="228" height="11" rx="3.5" fill="var(--amber)" opacity="0.72"/>
 <text class="val" x="572" y="942.5" text-anchor="end">2.23 s</text>
-<text class="note" x="50" y="970">◆ genie #1 (0.28 s, Reuse T2 95 ms) · ● genie M2U (0.96 s) beats ◆ llama (1.29 s)</text>
+<text class="note" x="50" y="970">◆ genie #1 (0.28–0.30 s · Reuse T2 95 ms · 4.1x strata) · ● genie M2U 0.96 s</text>
 
 <!-- Card 6: 8x Different-Image Throughput (agg tok/s) -->
 <rect class="box" x="610" y="716" width="558" height="268" rx="14"/>
@@ -329,13 +334,13 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <polygon points="632,795.2 635.8,799.0 632,802.8 628.2,799.0" fill="var(--indigo)"/>
 <text class="row-hi" x="644" y="802.5">genie+df2</text>
 <rect class="track" x="832" y="793.5" width="232" height="11" rx="3.5"/>
-<rect x="832" y="793.5" width="219" height="11" rx="3.5" fill="var(--indigo)" opacity="0.80"/>
-<text class="val-hi" x="1150" y="802.5" text-anchor="end">140.1 tok/s</text>
+<rect x="832" y="793.5" width="221" height="11" rx="3.5" fill="var(--indigo)" opacity="0.80"/>
+<text class="val-hi" x="1150" y="802.5" text-anchor="end">141.4 tok/s</text>
 <polygon points="632,815.2 635.8,819.0 632,822.8 628.2,819.0" fill="var(--indigo)"/>
 <text class="row-hi" x="644" y="822.5">genie</text>
 <rect class="track" x="832" y="813.5" width="232" height="11" rx="3.5"/>
-<rect x="832" y="813.5" width="170" height="11" rx="3.5" fill="var(--indigo)" opacity="0.66"/>
-<text class="val-hi" x="1150" y="822.5" text-anchor="end">108.7 tok/s</text>
+<rect x="832" y="813.5" width="194" height="11" rx="3.5" fill="var(--indigo)" opacity="0.66"/>
+<text class="val-hi" x="1150" y="822.5" text-anchor="end">124.0 tok/s</text>
 <polygon points="632,835.2 635.8,839.0 632,842.8 628.2,839.0" fill="var(--indigo)"/>
 <text class="row" x="644" y="842.5">splash+df2</text>
 <rect class="track" x="832" y="833.5" width="232" height="11" rx="3.5"/>
@@ -361,12 +366,17 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <rect class="track" x="832" y="913.5" width="232" height="11" rx="3.5"/>
 <rect x="832" y="913.5" width="66" height="11" rx="3.5" fill="var(--teal)" opacity="0.74"/>
 <text class="val-hi" x="1150" y="922.5" text-anchor="end">42.0 tok/s</text>
-<text class="note" x="628" y="970">8x VLM reuse: ◆ genie+df2 487.1 (#1) · ● genie 151.5 tok/s (3.4x ◆ llama)</text>
+<polygon points="632,935.2 635.8,939.0 632,942.8 628.2,939.0" fill="var(--indigo)"/>
+<text class="row" x="644" y="942.5">strata</text>
+<rect class="track" x="832" y="933.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="933.5" width="34" height="11" rx="3.5" fill="var(--slate)" opacity="0.56"/>
+<text class="val" x="1150" y="942.5" text-anchor="end">21.4 tok/s</text>
+<text class="note" x="628" y="970">8x VLM reuse: ◆ genie+df2 497.6 (#1, 26x strata) · ● genie 151.5 tok/s</text>
 
 <!-- Bottom Summary Pills -->
 <rect class="box" x="32" y="1002" width="368" height="40" rx="10"/>
 <polygon points="52,1017 57,1022 52,1027 47,1022" fill="var(--indigo)"/>
-<text class="pill" x="68" y="1026">M5: #1 PF/MT/8x/VLM (12.6K MT · 428 8x · 146 VLM)</text>
+<text class="pill" x="68" y="1026">M5: #1 ALL 6 cards (146 1x · 446 8x · 498 VLM)</text>
 <rect class="box" x="416" y="1002" width="368" height="40" rx="10"/>
 <circle cx="436" cy="1022" r="4.2" fill="var(--teal)"/>
 <text class="pill" x="452" y="1026">M2U: #1 every suite · 162 8x · 4.7K MT · 152 VLM</text>
