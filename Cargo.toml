@@ -5,6 +5,7 @@ members = [
     "crates/spec",
     "crates/vision",
     "crates/sampling",
+    "crates/models/qwen3_5",
     "crates/models/dflash2",
     "crates/models/ane",
     "crates/models/blocks",

@@ -1,0 +1,72 @@
+[package]
+name = "qwen3_5"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# Acceptance-only observations of the model's own rows. Off by default, so a
+# default build has no accessor and copies no row to the host.
+acceptance = ["metal/acceptance"]
+
+# The tests that reach a real Metal device.
+#
+# They are on by default, because the developer gate's `cargo test --workspace`
+# must keep running them on a host that has a device. A host that has none
+# turns the feature off for this package and compiles them out.
+#
+# The feature is a leaf. It gates test code in this crate only and is never
+# forwarded, so turning it off changes no library build.
+device-tests = []
+
+# The tests that need a converted model directory.
+#
+# They are on by default for the same reason the device tests are: the
+# developer gate's own `cargo test --workspace` must keep running them. The
+# directory is not committed, so a host that has none — which includes every
+# CI runner — turns this feature off and compiles them out.
+#
+# The tests decide for themselves once they are compiled. `GENIE_MODEL_DIR`
+# names a converted model directory: a host that has one compares the
+# template against the committed reference bytes, and a host that has none
+# skips each test and says why it did nothing.
+model-dir-tests = []
+
+# The default build keeps both.
+default = ["device-tests", "model-dir-tests"]
+
+[dependencies]
+# The text stack drives the device directly: every kernel it needs is
+# a `metal::nn` dispatch, so it depends on the device layer rather than
+# reaching around it.
+metal = { path = "../../metal" }
+# The pre-tokenizer split is a real Unicode-aware pattern that contains a
+# negative look-ahead, which the plain `regex` engine does not support, so
+# the crate carries the engine that does.
+fancy-regex = "0.14.0"
+memmap2 = "0.9.11"
+serde = { version = "1.0.229", features = ["derive"] }
+# `tokenizer.json` declares NFC, so the normalizer runs on every prompt.
+# Implementing Unicode normalization would be a large, self-contained
+# correctness surface, and the crate is the maintained implementation of
+# exactly the tables the reference tokenizer uses.
+unicode-normalization = "0.1.25"
+# `chat_template.jinja` is Jinja. A hand-written reader would have to guess at
+# whitespace control, namespace mutation and the template's own error path;
+# minijinja runs the file the reference runs. Order preservation matters: the
+# reference renders a tool definition in the order the caller supplied it.
+minijinja = { version = "2.24.0", features = ["preserve_order", "serde"] }
+# The reference templates call Python string methods such as `startswith`.
+# minijinja-contrib carries the maintained implementation of those, so this
+# crate does not grow its own.
+minijinja-contrib = { version = "2.24.0", features = ["pycompat"] }
+# A tool definition is carried as the caller's own JSON so the template
+# serializes it unchanged, which needs insertion order kept.
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+
+# The workspace ban on `unsafe` is a forbid and cannot be overridden, so
+# this crate states the same ban itself. One function opts back in: the
+# weight mapping, whose precondition memmap2 makes the caller's to meet.
+[lints.rust]
+unsafe_code = "deny"

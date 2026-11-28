@@ -1,0 +1,46 @@
+{%- macro render_content(content, is_system_content=false) -%}
+{%- if content is string -%}
+{{- content -}}
+{%- elif content is iterable and content is not mapping -%}
+{%- for item in content -%}
+{%- if item.type == 'image' -%}
+{%- if is_system_content -%}
+{{- raise_exception('System message cannot contain images.') -}}
+{%- endif -%}
+{{- '<|vision_start|><|image_pad|><|vision_end|>' -}}
+{%- elif item.type == 'video' -%}
+{%- if is_system_content -%}
+{{- raise_exception('System message cannot contain videos.') -}}
+{%- endif -%}
+{{- '<|vision_start|><|video_pad|><|vision_end|>' -}}
+{%- elif 'text' in item -%}
+{{- item.text -}}
+{%- endif -%}
+{%- endfor -%}
+{%- endif -%}
+{%- endmacro -%}
+{%- if not messages -%}
+{{- raise_exception('No messages provided.') -}}
+{%- endif -%}
+{%- for message in messages -%}
+{%- if message.role == 'system' -%}
+{{- 'system\n' -}}
+{{- render_content(message.content, true) -}}
+{{- '\n' -}}
+{%- elif message.role == 'user' -%}
+{{- 'user\n' -}}
+{{- render_content(message.content) -}}
+{{- '\n' -}}
+{%- elif message.role == 'assistant' -%}
+{{- 'assistant\n' -}}
+{{- render_content(message.content) -}}
+{{- '\n' -}}
+{%- elif message.role == 'tool' -%}
+{{- 'tool\n' -}}
+{{- render_content(message.content) -}}
+{{- '\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+{{- 'assistant\n' -}}
+{%- endif -%}

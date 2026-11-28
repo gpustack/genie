@@ -1,0 +1,7 @@
+<|im_start|>user
+Reply with Hello.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

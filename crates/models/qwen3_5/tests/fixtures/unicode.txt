@@ -1,0 +1,7 @@
+<|im_start|>user
+café 中文<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
