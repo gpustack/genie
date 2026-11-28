@@ -1,0 +1,27 @@
+[package]
+name = "inkling2"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# Tests that open a real Metal device. On by default for local `cargo test --workspace`;
+# disabled on device-free CI runners via `--no-default-features`.
+device-tests = []
+default = ["device-tests"]
+
+[dependencies]
+blocks = { path = "../blocks" }
+memmap2 = "0.9.11"
+metal = { path = "../../metal", default-features = false }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.10.9"
+
+# The workspace ban on `unsafe` is a forbid and cannot be overridden, so
+# this crate states the same ban itself. One small module (`mmap.rs`) opts
+# back in for `memmap2` file mapping and `getpagesize`.
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"

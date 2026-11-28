@@ -9,6 +9,7 @@ members = [
     "crates/models/dflash2",
     "crates/models/ane",
     "crates/models/blocks",
+    "crates/models/inkling2",
 ]
 resolver = "2"
 
