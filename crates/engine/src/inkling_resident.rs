@@ -65,9 +65,10 @@ const TOKENIZER_FILE: &str = "tokenizer.json";
 /// bounding streaming inter-token latency (ITL).
 const PREFILL_BLOCK_ROWS: usize = 512;
 /// Cold MoE prefill chunk size when no decode lanes are active and unified memory
-/// pressure is normal (`1088` tokens keeps `1055`-token `prefill_512` in 1 pass and
-/// `4191`-token `prefill_2048` in `1088 * 3 + 927` without spilling skewed experts past `m128`).
-const PREFILL_COLD_BLOCK_ROWS: usize = 1088;
+/// pressure is normal (`2112` tokens keeps `1055`-token `prefill_512` in 1 pass and
+/// `4191`-token `prefill_2048` in 2 passes instead of 4, halving MoE weight streaming
+/// passes and saturating `m128` TensorOps tiles with ~132 tokens/expert).
+const PREFILL_COLD_BLOCK_ROWS: usize = 2112;
 const MAX_INTERMEDIATE_CHECKPOINTS: usize = 32;
 const FALLBACK_CHECKPOINT_STRIDE: usize = 256;
 const MIN_INTERMEDIATE_CHECKPOINT_GAP: usize = 256;

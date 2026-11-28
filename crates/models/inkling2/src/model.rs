@@ -201,7 +201,7 @@ impl ShardBuffers {
                 let ptr = std::ptr::NonNull::new(mapping.as_ptr() as *mut std::ffi::c_void)?;
                 let slot = std::sync::Mutex::new(Some(mapping));
                 device
-                    .buffer_zero_copy(ptr, aligned_len, move |_, _| {
+                    .buffer_zero_copy_readonly(ptr, aligned_len, move |_, _| {
                         if let Ok(mut guard) = slot.lock() {
                             *guard = None;
                         }
@@ -5861,7 +5861,7 @@ impl Inkling2Model {
         let (pre_q, pre_k, pre_v): (&Buffer, &Buffer, &Buffer) = if let Some(aq) = &layer.attn_query
         {
             if is_local {
-                let fused_local_gamma = if batch > 16 {
+                let fused_local_gamma = if batch > 16 || *num_blocks < 4 {
                     match (&layer.norm, has_msgs) {
                         (GpuLayerNorm::Local(an), false) => {
                             local_pre_normed = true;

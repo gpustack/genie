@@ -313,6 +313,47 @@ fn argmax_finds_the_largest_logit() -> Result<(), GpuError> {
     Ok(())
 }
 
+#[test]
+fn argmax_breaks_ties_to_smallest_index_across_512_lanes() -> Result<(), GpuError> {
+    let device = Device::open(KERNELS)?;
+    let count = 5137usize;
+    let lanes = 512usize;
+    let mut logits = vec![-5.0f32; count];
+    // Place identical maxima across both earlier and later strided lanes, plus inside
+    // the same lane (`137 + 512 * 4 = 2185`), and verify exact smallest-index tie-break.
+    logits[137] = 4.25;
+    logits[137 + lanes * 4] = 4.25;
+    logits[511] = 4.25;
+    logits[5136] = 4.25;
+
+    let logits_buffer = upload(&device, &bytemuck_f32(&logits));
+    let partial_values = device.buffer(lanes * 4)?;
+    let partial_indices = device.buffer(lanes * 4)?;
+    let best_index = device.buffer(4)?;
+    let best_value = device.buffer(4)?;
+    let shape = [count as u32, lanes as u32];
+
+    let encoder = device.encode()?;
+    encoder.bind(0, &logits_buffer);
+    encoder.bind(1, &partial_values);
+    encoder.bind(2, &partial_indices);
+    encoder.set_u32x2(3, shape);
+    encoder.dispatch("argmax_partial", lanes, 1, 1)?;
+    encoder.bind(0, &partial_values);
+    encoder.bind(1, &partial_indices);
+    encoder.bind(2, &best_index);
+    encoder.bind(3, &best_value);
+    encoder.set_u32(4, lanes as u32);
+    encoder.dispatch("argmax_final", 1, 1, 1)?;
+    encoder.finish()?;
+
+    let index = best_index.read_u32()?;
+    let value = best_value.read_f32()?;
+    assert_eq!(index[0], 137, "smallest index must win exact ties");
+    assert!((value[0] - 4.25).abs() < 1e-6);
+    Ok(())
+}
+
 /// The scale the committed `scale_add` kernel runs with.
 ///
 /// The kernel declares `constant float kScale [[function_constant(0)]]`, so a

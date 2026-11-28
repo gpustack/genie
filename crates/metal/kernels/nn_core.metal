@@ -827,7 +827,8 @@ kernel void add_rmsnorm_splitk4_to_f16_rowsums(device float* x [[buffer(0)]],
     );
 }
 
-// First pass of argmax: one lane per chunk, writing (value, index) pairs.
+// First pass of argmax: coalesced strided scan per lane with exact smallest-index
+// tie-breaking, writing (value, index) pairs.
 kernel void argmax_partial(device const float* x [[buffer(0)]],
                            device float* partial_value [[buffer(1)]],
                            device uint* partial_index [[buffer(2)]],
@@ -838,17 +839,39 @@ kernel void argmax_partial(device const float* x [[buffer(0)]],
     if (lane >= threads) {
         return;
     }
-    uint per = (count + threads - 1) / threads;
-    uint begin = lane * per;
-    uint end = begin + per;
-    if (end > count) {
-        end = count;
-    }
     float best = -INFINITY;
     uint best_index = 0;
-    for (uint i = begin; i < end; ++i) {
+    uint i = lane;
+    const uint step4 = threads * 4u;
+    for (; i + threads * 3u < count; i += step4) {
+        uint i0 = i;
+        uint i1 = i + threads;
+        uint i2 = i + threads * 2u;
+        uint i3 = i + threads * 3u;
+        float v0 = x[i0];
+        float v1 = x[i1];
+        float v2 = x[i2];
+        float v3 = x[i3];
+        if (v0 > best || (v0 == best && i0 < best_index)) {
+            best = v0;
+            best_index = i0;
+        }
+        if (v1 > best || (v1 == best && i1 < best_index)) {
+            best = v1;
+            best_index = i1;
+        }
+        if (v2 > best || (v2 == best && i2 < best_index)) {
+            best = v2;
+            best_index = i2;
+        }
+        if (v3 > best || (v3 == best && i3 < best_index)) {
+            best = v3;
+            best_index = i3;
+        }
+    }
+    for (; i < count; i += threads) {
         float v = x[i];
-        if (v > best) {
+        if (v > best || (v == best && i < best_index)) {
             best = v;
             best_index = i;
         }
@@ -857,7 +880,8 @@ kernel void argmax_partial(device const float* x [[buffer(0)]],
     partial_index[lane] = best_index;
 }
 
-// Second pass of argmax: a single lane reduces the partials.
+// Second pass of argmax: a single lane reduces the partials with exact
+// smallest-index tie-breaking.
 kernel void argmax_final(device const float* partial_value [[buffer(0)]],
                          device const uint* partial_index [[buffer(1)]],
                          device uint* out_index [[buffer(2)]],
@@ -871,9 +895,10 @@ kernel void argmax_final(device const float* partial_value [[buffer(0)]],
     uint best_index = 0;
     for (uint i = 0; i < partial_count; ++i) {
         float v = partial_value[i];
-        if (v > best) {
+        uint idx = partial_index[i];
+        if (v > best || (v == best && idx < best_index)) {
             best = v;
-            best_index = partial_index[i];
+            best_index = idx;
         }
     }
     out_index[0] = best_index;

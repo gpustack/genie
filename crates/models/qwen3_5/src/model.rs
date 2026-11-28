@@ -2814,7 +2814,7 @@ impl Scratch {
 }
 
 /// The lanes the argmax reduction splits the vocabulary across.
-const ARGMAX_LANES: usize = 64;
+const ARGMAX_LANES: usize = 512;
 
 /// The scratch a block forward needs, held only once one is asked for.
 ///
@@ -20406,7 +20406,7 @@ impl ShardBuffers {
                 let ptr = std::ptr::NonNull::new(mapping.as_ptr() as *mut std::ffi::c_void)?;
                 let slot = std::sync::Mutex::new(Some(mapping));
                 device
-                    .buffer_zero_copy(ptr, aligned_len, move |_, _| {
+                    .buffer_zero_copy_readonly(ptr, aligned_len, move |_, _| {
                         if let Ok(mut guard) = slot.lock() {
                             *guard = None;
                         }

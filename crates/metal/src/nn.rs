@@ -1891,6 +1891,41 @@ impl Device {
         })
     }
 
+    /// Wrap immutable read-only memory (such as `mmap`'d weight shards) as a
+    /// shared buffer without copying it and without GPU write-hazard tracking.
+    ///
+    /// Callers must never bind the returned buffer (or any view of it) as a
+    /// GPU write destination.
+    pub fn buffer_zero_copy_readonly<F>(
+        &self,
+        ptr: NonNull<c_void>,
+        bytes: usize,
+        deallocator: F,
+    ) -> Result<Buffer, GpuError>
+    where
+        F: Fn(*mut c_void, usize) + Send + Sync + 'static,
+    {
+        let inner = self
+            .metal
+            .new_buffer_with_bytes_no_copy_with_deallocator(
+                ptr,
+                bytes,
+                MTLResourceOptions::STORAGE_MODE_SHARED
+                    | MTLResourceOptions::HAZARD_TRACKING_MODE_UNTRACKED,
+                deallocator,
+            )
+            .ok_or(GpuError::AllocationFailed { bytes })?;
+        let _keepalive = self.keepalive.shared().register_buffer(&inner, bytes);
+        Ok(Buffer {
+            inner,
+            span: Range {
+                start: 0,
+                end: bytes,
+            },
+            _keepalive,
+        })
+    }
+
     /// Create a shared event, the ordering point GPU work and the ANE's
     /// service both raise and wait on.
     ///
@@ -1983,6 +2018,7 @@ impl Device {
                 kernel: None,
                 command,
                 encoder,
+                last_pipeline: Cell::new(0),
             })),
             closed: RefCell::new(Vec::new()),
             setting,
@@ -2013,6 +2049,7 @@ impl Device {
                 kernel: None,
                 command,
                 encoder,
+                last_pipeline: Cell::new(0),
             })),
             closed: RefCell::new(Vec::new()),
             setting: None,
@@ -2103,6 +2140,21 @@ struct OpenBuffer {
     kernel: Option<&'static str>,
     command: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
     encoder: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
+    /// Address of the most recently bound compute pipeline state on `encoder`
+    /// (`0` when unbound), avoiding redundant Objective-C `setComputePipelineState:`
+    /// calls across consecutive dispatches of the same kernel.
+    last_pipeline: Cell<usize>,
+}
+
+impl OpenBuffer {
+    #[inline]
+    pub(super) fn bind_pipeline(&self, pipeline: &ProtocolObject<dyn MTLComputePipelineState>) {
+        let addr = std::ptr::from_ref(pipeline) as usize;
+        if self.last_pipeline.get() != addr {
+            self.encoder.set_compute_pipeline_state(pipeline);
+            self.last_pipeline.set(addr);
+        }
+    }
 }
 
 /// A command buffer that was ended, waiting to be committed.
@@ -2313,6 +2365,7 @@ impl Encoder<'_> {
             },
             command,
             encoder,
+            last_pipeline: Cell::new(0),
         });
         // The new encoder starts with an empty argument buffer, so the
         // arguments the forward has already bound are given to it here.
@@ -2583,7 +2636,7 @@ impl Encoder<'_> {
             .get(kernel)
             .ok_or_else(|| GpuError::MissingKernel(kernel.to_string()))?;
         let open = self.open();
-        open.encoder.set_compute_pipeline_state(pipeline);
+        open.bind_pipeline(pipeline);
 
         let grid = MTLSize {
             width: x,
@@ -2654,7 +2707,7 @@ impl Encoder<'_> {
             .get(kernel)
             .ok_or_else(|| GpuError::MissingKernel(kernel.to_string()))?;
         let open = self.open();
-        open.encoder.set_compute_pipeline_state(pipeline);
+        open.bind_pipeline(pipeline);
 
         let groups = MTLSize {
             width: groups_x,
@@ -2689,14 +2742,16 @@ impl Encoder<'_> {
                 threads,
             });
         }
-        self.note_dispatch(KernelFamily::classify(kernel), kernel)?;
+        if self.setting.is_some() {
+            self.note_dispatch(KernelFamily::classify(kernel), kernel)?;
+        }
         let pipeline = self
             .device
             .pipelines
             .get(kernel)
             .ok_or_else(|| GpuError::MissingKernel(kernel.to_string()))?;
         let open = self.open();
-        open.encoder.set_compute_pipeline_state(pipeline);
+        open.bind_pipeline(pipeline);
         let groups = MTLSize {
             width: groups_x,
             height: groups_y,
@@ -2767,7 +2822,7 @@ impl Encoder<'_> {
             .get(kernel)
             .ok_or_else(|| GpuError::MissingKernel(kernel.to_string()))?;
         let open = self.open();
-        open.encoder.set_compute_pipeline_state(pipeline);
+        open.bind_pipeline(pipeline);
 
         let groups = MTLSize {
             width: groups_x,
@@ -3026,6 +3081,7 @@ impl Encoder<'_> {
                 kernel: None,
                 command: next_command,
                 encoder: next_encoder,
+                last_pipeline: Cell::new(0),
             });
             buffer
         };
@@ -3227,6 +3283,7 @@ impl Encoder<'_> {
                 .ok_or(GpuError::NoDevice)?;
             open.command = next_command;
             open.encoder = next_encoder;
+            open.last_pipeline.set(0);
         }
         self.replay_arguments();
         Ok(())
@@ -3253,6 +3310,7 @@ impl Encoder<'_> {
                 .command
                 .compute_command_encoder()
                 .ok_or(GpuError::NoDevice)?;
+            open.last_pipeline.set(0);
         }
         self.replay_arguments();
         Ok(())
@@ -4725,12 +4783,24 @@ pub fn check_q8_buffers(
     check_q8_bindings(rows, output, input, buffers.map(|buffer| buffer.span))
 }
 
-fn q68_row_dispatch(rows: usize, output: usize, input: usize) -> (usize, usize, usize) {
+fn q5_row_dispatch(rows: usize, output: usize, input: usize) -> (usize, usize, usize) {
     if input >= 256 && output <= Q68_ROW_SPLIT_MAX_OUT {
         (output, rows, Q68_ROW_SPLIT_THREADS)
     } else {
         (
             output.div_ceil(Q68_ROW_SIMDGROUPS),
+            rows,
+            Q68_ROW_SPLIT_THREADS,
+        )
+    }
+}
+
+fn q68_row_dispatch(rows: usize, output: usize, input: usize) -> (usize, usize, usize) {
+    if input >= 256 && output <= Q68_ROW_SPLIT_MAX_OUT {
+        (output, rows, Q68_ROW_SPLIT_THREADS)
+    } else {
+        (
+            output.div_ceil(Q68_ROW_SIMDGROUPS * 2),
             rows,
             Q68_ROW_SPLIT_THREADS,
         )
@@ -4817,7 +4887,7 @@ pub fn encode_q5_matmul_row(
         encoder.bind(slot, buffer);
     }
     encoder.set_u32x3(5, [rows as u32, output as u32, input as u32]);
-    let (groups_x, groups_y, threads) = q68_row_dispatch(rows, output, input);
+    let (groups_x, groups_y, threads) = q5_row_dispatch(rows, output, input);
     encoder.dispatch_threadgroups(Q5_ROW_KERNEL, groups_x, groups_y, threads)
 }
 

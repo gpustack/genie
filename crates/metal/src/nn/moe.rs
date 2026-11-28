@@ -237,8 +237,10 @@ impl Encoder<'_> {
                 threads,
             });
         }
-        let family = KernelFamily::classify(kernel);
-        self.note_dispatch(family, kernel)?;
+        if self.setting.is_some() {
+            let family = KernelFamily::classify(kernel);
+            self.note_dispatch(family, kernel)?;
+        }
         let pipeline = self
             .device
             .pipelines
@@ -248,7 +250,7 @@ impl Encoder<'_> {
             return Ok(());
         }
         let open = self.open();
-        open.encoder.set_compute_pipeline_state(pipeline);
+        open.bind_pipeline(pipeline);
         open.encoder.dispatch_threadgroups(
             MTLSize {
                 width: groups_x,

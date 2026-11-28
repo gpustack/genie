@@ -425,50 +425,88 @@ Q68_INLINE void q68_matmul_row_impl(device const float* x,
         return;
     }
 
-    // 2. Zero-barrier 4 output rows/TG (`groups_x == ceil(N / 4)`, 128 threads = 4 warps/TG):
-    //    1 output row per simdgroup with 2x raw-word K-unroll (`~24` regs, maximum occupancy).
-    uint n = group.x * Q68_ROW_SIMDGROUPS + sg;
-    if (n >= out_features) {
+    // 2. Zero-barrier 8 output rows/TG (`groups_x == ceil(N / 8)`, 128 threads = 4 warps/TG):
+    //    2 output rows per simdgroup sharing L1 `float4` activation loads and `sum_x`
+    //    while overlapping two independent row weight fetches in flight.
+    uint n0 = group.x * (Q68_ROW_SIMDGROUPS * 2u) + sg * 2u;
+    if (n0 >= out_features) {
         return;
     }
-    device const uint* wrow = packed + ulong(n) * words_per_row;
-    device const ushort* srow = scales + ulong(n) * ulong(groups_per_row);
-    device const ushort* brow = biases + ulong(n) * ulong(groups_per_row);
+    uint n1 = n0 + 1u;
+    device const uint* wrow0 = packed + ulong(n0) * words_per_row;
+    device const ushort* srow0 = scales + ulong(n0) * ulong(groups_per_row);
+    device const ushort* brow0 = biases + ulong(n0) * ulong(groups_per_row);
+
+    if (n1 < out_features) {
+        device const uint* wrow1 = packed + ulong(n1) * words_per_row;
+        device const ushort* srow1 = scales + ulong(n1) * ulong(groups_per_row);
+        device const ushort* brow1 = biases + ulong(n1) * ulong(groups_per_row);
+
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        for (uint c = l; c < num_chunks; c += 32u) {
+            uint g = c >> 2u;
+            ushort s0_b = srow0[g];
+            ushort b0_b = brow0[g];
+            ushort s1_b = srow1[g];
+            ushort b1_b = brow1[g];
+            uint4 w0 = q68_load_raw16<IS_Q8>(wrow0, c);
+            uint4 w1 = q68_load_raw16<IS_Q8>(wrow1, c);
+
+            device const float4* xv = reinterpret_cast<device const float4*>(xb + ulong(c * 16u));
+            float4 x0 = xv[0];
+            float4 x1 = xv[1];
+            float4 x2 = xv[2];
+            float4 x3 = xv[3];
+            float4 sx = (x0 + x1) + (x2 + x3);
+            float sum_x = (sx.x + sx.y) + (sx.z + sx.w);
+
+            float dot0 = 0.0f;
+            float dot1 = 0.0f;
+            if constexpr (IS_Q8) {
+                dot0 = q8_dot4_raw(w0.x, x0, dot0);
+                dot0 = q8_dot4_raw(w0.y, x1, dot0);
+                dot0 = q8_dot4_raw(w0.z, x2, dot0);
+                dot0 = q8_dot4_raw(w0.w, x3, dot0);
+                dot1 = q8_dot4_raw(w1.x, x0, dot1);
+                dot1 = q8_dot4_raw(w1.y, x1, dot1);
+                dot1 = q8_dot4_raw(w1.z, x2, dot1);
+                dot1 = q8_dot4_raw(w1.w, x3, dot1);
+            } else {
+                dot0 = q6_dot4_raw(w0.x, x0, dot0);
+                dot0 = q6_dot4_raw((w0.x >> 24u) | (w0.y << 8u), x1, dot0);
+                dot0 = q6_dot4_raw((w0.y >> 16u) | (w0.z << 16u), x2, dot0);
+                dot0 = q6_dot4_raw(w0.z >> 8u, x3, dot0);
+                dot1 = q6_dot4_raw(w1.x, x0, dot1);
+                dot1 = q6_dot4_raw((w1.x >> 24u) | (w1.y << 8u), x1, dot1);
+                dot1 = q6_dot4_raw((w1.y >> 16u) | (w1.z << 16u), x2, dot1);
+                dot1 = q6_dot4_raw(w1.z >> 8u, x3, dot1);
+            }
+            acc0 = fma(q68_bf16_to_f32(s0_b), dot0, fma(q68_bf16_to_f32(b0_b), sum_x, acc0));
+            acc1 = fma(q68_bf16_to_f32(s1_b), dot1, fma(q68_bf16_to_f32(b1_b), sum_x, acc1));
+        }
+        float sum0 = simd_sum(acc0);
+        float sum1 = simd_sum(acc1);
+        if (l == 0u) {
+            out[out_row + ulong(n0)] = sum0;
+            out[out_row + ulong(n1)] = sum1;
+        }
+        return;
+    }
 
     float acc0 = 0.0f;
-    float acc1 = 0.0f;
-    uint c_base = 0u;
-    for (; c_base + 64u <= num_chunks; c_base += 64u) {
-        uint c0 = c_base + l;
-        uint c1 = c_base + 32u + l;
-        ushort s0_b = srow[c0 >> 2u];
-        ushort b0_b = brow[c0 >> 2u];
-        ushort s1_b = srow[c1 >> 2u];
-        ushort b1_b = brow[c1 >> 2u];
-        uint4 w0 = q68_load_raw16<IS_Q8>(wrow, c0);
-        uint4 w1 = q68_load_raw16<IS_Q8>(wrow, c1);
+    for (uint c = l; c < num_chunks; c += 32u) {
+        ushort s0_b = srow0[c >> 2u];
+        ushort b0_b = brow0[c >> 2u];
+        uint4 w0 = q68_load_raw16<IS_Q8>(wrow0, c);
         acc0 = q68_fold16_stream<IS_Q8>(
-            xb, c0 * 16u, w0.x, w0.y, w0.z, w0.w,
-            q68_bf16_to_f32(s0_b), q68_bf16_to_f32(b0_b), acc0
-        );
-        acc1 = q68_fold16_stream<IS_Q8>(
-            xb, c1 * 16u, w1.x, w1.y, w1.z, w1.w,
-            q68_bf16_to_f32(s1_b), q68_bf16_to_f32(b1_b), acc1
-        );
-    }
-    uint c0 = c_base + l;
-    if (c0 < num_chunks) {
-        ushort s0_b = srow[c0 >> 2u];
-        ushort b0_b = brow[c0 >> 2u];
-        uint4 w0 = q68_load_raw16<IS_Q8>(wrow, c0);
-        acc0 = q68_fold16_stream<IS_Q8>(
-            xb, c0 * 16u, w0.x, w0.y, w0.z, w0.w,
+            xb, c * 16u, w0.x, w0.y, w0.z, w0.w,
             q68_bf16_to_f32(s0_b), q68_bf16_to_f32(b0_b), acc0
         );
     }
-    float sum = simd_sum(acc0 + acc1);
+    float sum = simd_sum(acc0);
     if (l == 0u) {
-        out[out_row + ulong(n)] = sum;
+        out[out_row + ulong(n0)] = sum;
     }
 }
 

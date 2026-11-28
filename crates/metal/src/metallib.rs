@@ -415,6 +415,7 @@ pub const LOOP_OPS_KERNELS: &[&str] = &[
     "attn_relpos_bf16_kv_reduce",
     "attn_relpos_paged_bf16_kv",
     "attn_relpos_paged_bf16_kv_gqa_split",
+    "attn_relpos_paged_bf16_kv_sg4_hd128",
     "attn_relpos_paged_bf16_kv_gqa_split_b8",
     "loop_rms_concat_f32",
     "loop_controller_mix_f32",

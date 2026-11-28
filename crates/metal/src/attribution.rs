@@ -501,6 +501,7 @@ impl KernelFamily {
             | "attn_relpos_bf16_kv_reduce"
             | "attn_relpos_paged_bf16_kv"
             | "attn_relpos_paged_bf16_kv_gqa_split"
+            | "attn_relpos_paged_bf16_kv_sg4_hd128"
             | "attn_relpos_paged_bf16_kv_gqa_split_b8"
             | "kv_prep_f32"
             | "kv_prep_cache_batched_bf16"

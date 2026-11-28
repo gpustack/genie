@@ -3065,9 +3065,11 @@ mod tests {
         };
 
         // 1. Decode (`M = 1`, `start_pos = 69`) & Verify (`M = 6`, `start_pos = 64`) on
-        // `bf16_kv` and `bf16_kv_split` across both SWA (`win = 20`) and Global (`log_scale`):
+        // `bf16_kv`, `bf16_kv_split` (hitting `sg4_hd128`), and single-lane `bf16_kv_split_batched`
+        // across both SWA (`win = 20`) and Global (`log_scale`):
         for (m_q, s_pos, win, use_log) in [
             (1usize, 69usize, Some(20usize), false),
+            (1usize, 69usize, None, true),
             (6usize, 64usize, Some(20usize), false),
             (6usize, 64usize, None, true),
         ] {
@@ -3085,6 +3087,7 @@ mod tests {
             let g_b = device.buffer_from_bytes(&f32_bytes(&gate_f)).unwrap();
             let out_base = device.buffer(m_q * q_heads * hd * 4).unwrap();
             let out_split = device.buffer(m_q * q_heads * hd * 4).unwrap();
+            let out_batched1 = device.buffer(m_q * q_heads * hd * 4).unwrap();
 
             let cfg_base = RelPosPagedAttentionLaunch {
                 num_queries: m_q,
@@ -3117,15 +3120,33 @@ mod tests {
             };
             let mut cfg_split = cfg_base;
             cfg_split.out = &out_split;
+            let mut cfg_batched1 = cfg_base;
+            cfg_batched1.out = &out_batched1;
+            let single_lane = [RelPosPagedLaneSlice {
+                row_offset: 0,
+                rows: m_q,
+                start_pos: s_pos,
+                window_size: win,
+                page_table: &pt0,
+                max_pages: pages0_cnt,
+            }];
 
             let enc = device.encode().unwrap();
             encode_relpos_paged_attention_bf16_kv(&enc, cfg_base).unwrap();
             encode_relpos_paged_attention_bf16_kv_split(&enc, cfg_split, split_scratch).unwrap();
+            encode_relpos_paged_attention_bf16_kv_split_batched(
+                &enc,
+                cfg_batched1,
+                &single_lane,
+                split_scratch,
+            )
+            .unwrap();
             enc.finish().unwrap();
 
             // Reference: FP64 CPU oracle; FP32 online-softmax over BF16 KV tolerance <= 1.5e-5.
             let d_base = max_diff(&out_base.read_f32().unwrap(), &want);
             let d_split = max_diff(&out_split.read_f32().unwrap(), &want);
+            let d_batched1 = max_diff(&out_batched1.read_f32().unwrap(), &want);
             assert!(
                 d_base <= 1.5e-5,
                 "paged bf16_kv (m={m_q}, win={win:?}) max_diff={d_base} > 1.5e-5"
@@ -3133,6 +3154,10 @@ mod tests {
             assert!(
                 d_split <= 1.5e-5,
                 "paged bf16_kv_split (m={m_q}, win={win:?}) max_diff={d_split} > 1.5e-5"
+            );
+            assert!(
+                d_batched1 <= 1.5e-5,
+                "paged bf16_kv_split_batched 1-lane (m={m_q}, win={win:?}) max_diff={d_batched1} > 1.5e-5"
             );
         }
 

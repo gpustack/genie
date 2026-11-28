@@ -14,10 +14,11 @@ Eliminate register/SRAM occupancy bloat on `M = 1` decode and `8×` weight re-re
   - Both `M = 1` (`Decode`) and `M = 2..=8` (`Skinny`) sit strictly below `M_ridge` across `apple7`–`apple10+` and are memory-bandwidth + dispatch-barrier bound.
 - **Measured Apple M5 Max (`40c`, `apple10`/`metal4`) throughput (`bench_q568_decode_and_skinny`, cold-DRAM `> 256 MB` rings & `288`-dispatch / `489.74 MB` schedules with `16`-CB DVFS warmup)**:
   - **`Q8G64` wide vocab projection (`N = 200058, K = 2304`, `489.74 MB`)**:
-    - `M = 1` (`q8_matmul_row`): **`0.827–0.844 ms` (`580–592 GB/s` weight BW, `min = 0.817 ms`)** `[MEASURED]`.
+    - `M = 1` (`q8_matmul_row`, `2` rows/SG = `8` rows/TG): **`0.819 ms`** vs `1`-row/SG `0.842 ms` (`-0.024 ms`; microbench `0.817–0.844 ms`, `580–598 GB/s` weight BW) `[MEASURED]`.
     - `M = 8` (`q8_matmul_skinny`): **`0.921 ms` (`531.68 GB/s` weight BW, `538.63 GB/s` r+w, `min = 0.909 ms`)** vs legacy `1.390 ms` (`352.21 GB/s`) = **`1.51×` faster (`100.1%` of M5 Max `538 GB/s` RO DRAM ceiling)** `[MEASURED]`.
   - **`Q6G64` projections (`[2048, 2304]`, `[512, 2304]`, `[2304, 2048]`, and `48`-visit × `6`-op `288`-dispatch `690.09 MB` loop)**:
-    - `M = 1` (`q6_matmul_row`):
+    - `M = 1` (`q6_matmul_row`, `2` rows/SG = `8` rows/TG on `N > 512`):
+      - End-to-end `48`-visit loop (`D = 2304`): **`2.449 ms`** vs `1`-row/SG `2.611 ms` (**`-0.162 ms`, `-6.2%`**); `64L` `H = 5120` dynamic `Q6` projections: **`5.950 ms`** vs `6.084 ms` (**`-0.134 ms`**) `[MEASURED]`.
       - `1 × 2048 × 2304` (`3.83 MB`): **`0.0091 ms` (`419.33–423.52 GB/s`)** `[MEASURED]`.
       - `1 × 2304 × 2048` (`3.83 MB`): **`0.0087 ms` (`438.87–441.04 GB/s`)** `[MEASURED]`.
       - `1 × 512 × 2304` (`0.96 MB`): **`0.0038 ms` (`251.40–252.14 GB/s`)** vs legacy `0.0041 ms` (`235.64 GB/s`; bounded by `1.78 µs` DRAM + `~2.0 µs` implicit Metal inter-dispatch barrier) `[MEASURED]`.
@@ -41,7 +42,9 @@ Eliminate register/SRAM occupancy bloat on `M = 1` decode and `8×` weight re-re
 ## When Needed (Trigger)
 - Route `(Q5G64 | Q6G64 | Q8G64, RowRegime::Decode, *)` (`M = 1`) to `q{5,6,8}_matmul_row` (`Q5Row`, `Q6Row`, `Q8Row`):
   - `N <= 512 && K >= 256`: `groups_x = N`, `128` threads (`4`-way intra-TG split-K on 1 output row, `2×` warp-uniform raw-word K-unroll, `16 B` `shared_part`).
-  - `N > 512 || K < 256`: `groups_x = ceil(N / 4)`, `128` threads (`1` output row per simdgroup, zero barriers, `2×` raw-word K-unroll; `Q5` uses `32`-weight `5-uint` half-groups when `K % 1024 == 0` and `16`-weight `3-uint` quarter-groups when `K % 1024 != 0` so `K = 2304` avoids a `75%`-idle tail step).
+  - `N > 512 || K < 256`:
+    - `Q6`/`Q8` (`q6_matmul_row`, `q8_matmul_row`): `groups_x = ceil(N / 8)`, `128` threads (`2` output rows per simdgroup, zero barriers, sharing L1 `float4` activation loads and `sum_x` while overlapping two row weight fetches in flight; raw `uint4` packed loads only — never pre-unpack `float4×4` arrays).
+    - `Q5` (`q5_matmul_row`, `q5_row_dispatch`): `groups_x = ceil(N / 4)`, `128` threads (`1` output row per simdgroup, zero barriers, `2×` raw-word K-unroll; `32`-weight `5-uint` half-groups when `K % 1024 == 0` and `16`-weight `3-uint` quarter-groups when `K % 1024 != 0` so `K = 2304` avoids a `75%`-idle tail step).
 - Route `(Q5G64 | Q6G64 | Q8G64, RowRegime::Skinny, *)` (`M = 2..=8`, `N >= 64`) across all hardware tiers (`BaselineMma`, `HalfMma`, `TensorOps`) to `q{5,6,8}_matmul_skinny` (`Q5Skinny`, `Q6Skinny`, `Q8Skinny`, `ActivationFormat::F32` — zero external scratch required):
   - `N < 1024`: `NT = 1, S = 16` (`8` cols/TG, `512` threads/TG = `1,024` warps at `N = 512`, `4 KiB` `part[1024]`).
   - `N >= 1024`: `NT = 2, S = 8` (`16` cols/TG, `256` threads/TG, `4 KiB` `part[1024]`).
@@ -85,6 +88,8 @@ simdgroup_multiply_accumulate(P[t], a, b, P[t]);
 - **Refutation (`8 KiB` `tile<2, 16>` & `6 KiB` `tile<2, 12>` TG SRAM vs `4 KiB` `tile<2, 8>` on `N >= 1024`)**:
   - Increasing `part` above `4 KiB` (`384` threads `6 KiB` `tile<2, 12>` or `512` threads `8 KiB` `tile<2, 16>`) capped core residency at `2` TGs/core instead of `4` TGs/core (`4 × 256 = 1,024` threads), regressing `288`-dispatch `Q6 M = 8` from **`2.320 ms` (`297.5 GB/s`)** to **`2.446–2.548 ms` (`270.9–282.1 GB/s`)**. Keep `part` strictly at `4 KiB` (`1,024` floats = `16×1×64` for `N < 1024` and `8×2×64` for `N >= 1024`). `[MEASURED]`
 - **Legacy `4`-column HMMA trap (`fm < 4`)**: Launching `groups_x = ceil(N / 4)` with `active_col = (fm < 4)` wastes `50%` of every `8×8` HMMA and quadruples `FP32` activation traffic (`3.69 GB` on `N = 200058`), capping `8 × 200058 × 2304` `Q8` at `1.390 ms` (`352 GB/s`) vs **`0.921 ms` (`538.6 GB/s` r+w)** with `NT = 2, S = 8` (`16` active cols/TG). `[MEASURED]`
+- **Refutation (`S = 4`, `128` threads on `q{5,6,8}_matmul_skinny` for `K = 2304`, `G = 36`)**:
+  - Halving warps/TG from `S = 8` (`256` threads) to `S = 4` (`128` threads) to make `36 / 4 = 9` divide evenly (eliminating the `36 / 8 = 4.5` remainder step) halved concurrent in-flight DRAM weight fetches per threadgroup and **regressed** `q6_matmul_skinny` across `48` visits on `40c` `apple10` from **`3.169 → 3.279 ms` (`+0.110 ms`)**. Keep `NT = 2, S = 8` (`256` threads, `4 KiB` SRAM). *Re-evaluation trigger*: GPUs with `<= 16` cores where `S = 8` oversubscribes TG SRAM or causes register spills. `[MEASURED]`
 - **DVFS warmup after host buffer setup**: Allocating `> 256 MB` benchmark rings on CPU idles the GPU for `~200+ ms`, dropping macOS GPU P-states so `4` short (`~0.6 ms`) warmup CBs yield bimodal `0.009–0.014 ms` medians; always run `>= 15 ms` of continuous GPU warmup (`>= 16` CBs) before timing. `[MEASURED]`
 
 ## Verification & Provenance

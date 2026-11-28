@@ -88,6 +88,8 @@ pub const ATTN_RELPOS_BF16_KV_GQA_SPLIT_B8_KERNEL: &str = "attn_relpos_bf16_kv_g
 pub const ATTN_RELPOS_PAGED_BF16_KV_KERNEL: &str = "attn_relpos_paged_bf16_kv";
 /// Single-lane GQA-shared Split-KV paged BF16 attention (`nn_loop_ops.metal`).
 pub const ATTN_RELPOS_PAGED_BF16_KV_GQA_SPLIT_KERNEL: &str = "attn_relpos_paged_bf16_kv_gqa_split";
+/// Single-pass 4-simdgroup per-Q-head paged BF16 attention (`head_dim == 128`, `nn_loop_ops.metal`).
+pub const ATTN_RELPOS_PAGED_BF16_KV_SG4_HD128_KERNEL: &str = "attn_relpos_paged_bf16_kv_sg4_hd128";
 /// Multi-lane (`1..=8`) GQA-shared Split-KV paged BF16 attention (`nn_loop_ops.metal`).
 pub const ATTN_RELPOS_PAGED_BF16_KV_GQA_SPLIT_B8_KERNEL: &str =
     "attn_relpos_paged_bf16_kv_gqa_split_b8";
@@ -219,6 +221,7 @@ pub fn required_loop_ops_kernels() -> Vec<&'static str> {
         ATTN_RELPOS_BF16_KV_GQA_SPLIT_B8_KERNEL,
         ATTN_RELPOS_PAGED_BF16_KV_KERNEL,
         ATTN_RELPOS_PAGED_BF16_KV_GQA_SPLIT_KERNEL,
+        ATTN_RELPOS_PAGED_BF16_KV_SG4_HD128_KERNEL,
         ATTN_RELPOS_PAGED_BF16_KV_GQA_SPLIT_B8_KERNEL,
     ] {
         if !names.contains(&extra) {
@@ -265,12 +268,14 @@ impl Encoder<'_> {
             indirect_buffer.len(),
         )?;
 
-        let family = if kernel.starts_with("moe_gem") {
-            KernelFamily::Matmul
-        } else {
-            KernelFamily::classify(kernel)
-        };
-        self.note_dispatch(family, kernel)?;
+        if self.setting.is_some() {
+            let family = if kernel.starts_with("moe_gem") {
+                KernelFamily::Matmul
+            } else {
+                KernelFamily::classify(kernel)
+            };
+            self.note_dispatch(family, kernel)?;
+        }
         let pipeline = self
             .device
             .pipelines
@@ -279,7 +284,7 @@ impl Encoder<'_> {
 
         self.buffer_barrier(indirect_buffer);
         let open = self.open();
-        open.encoder.set_compute_pipeline_state(pipeline);
+        open.bind_pipeline(pipeline);
         let group = MTLSize {
             width: threads,
             height: 1,
@@ -2362,6 +2367,32 @@ pub fn encode_relpos_paged_attention_bf16_kv_split(
         None => k_end_last,
     };
 
+    // Single-pass 4-simdgroup per-Q-head fast path (`visible <= 256`, `num_queries <= 8`):
+    // saturates 40+ cores (`24 x 4 = 96` warps), avoids `GQA = 3` VGPR pressure, and
+    // eliminates the second `attn_relpos_bf16_kv_reduce` kernel + partial DRAM round-trip.
+    // Above `256` visible keys, GQA-shared Split-KV (`gqa_split` + `reduce`) wins by reading
+    // KV once per KV head instead of `n_rep` times.
+    if cfg.num_queries <= 8 && max_visible <= 256 {
+        let v = validate_relpos_paged_attention(cfg, 1, max_visible.max(1) as u32)?;
+        encoder.bind(0, cfg.q);
+        encoder.bind(1, cfg.pool);
+        encoder.bind(2, cfg.page_table);
+        encoder.bind(3, v.r_queries);
+        encoder.bind(4, v.rel_proj);
+        encoder.bind(5, v.q_scale);
+        encoder.bind(6, v.r_scale);
+        encoder.bind(7, v.sinks);
+        encoder.bind(8, v.attn_gate);
+        encoder.bind(9, cfg.out);
+        encoder.set_bytes(10, &v.paged_params);
+        return encoder.dispatch_threadgroups(
+            ATTN_RELPOS_PAGED_BF16_KV_SG4_HD128_KERNEL,
+            cfg.num_q_heads,
+            cfg.num_queries,
+            128,
+        );
+    }
+
     let want_splits = if max_visible < 128 {
         1
     } else if cfg.num_queries == 1 {
@@ -2488,6 +2519,20 @@ pub fn encode_relpos_paged_attention_bf16_kv_split_batched(
         };
         max_visible = max_visible.max(vis);
         max_lane_rows = max_lane_rows.max(l.rows);
+    }
+
+    if lanes.len() == 1
+        && lanes[0].row_offset == 0
+        && lanes[0].rows == base_cfg.num_queries
+        && lanes[0].rows <= 8
+        && max_visible <= 256
+    {
+        let mut single_cfg = base_cfg;
+        single_cfg.start_pos = lanes[0].start_pos;
+        single_cfg.window_size = lanes[0].window_size;
+        single_cfg.page_table = lanes[0].page_table;
+        single_cfg.max_pages = lanes[0].max_pages;
+        return encode_relpos_paged_attention_bf16_kv_split(encoder, single_cfg, scratch);
     }
 
     let mut shared_cfg = base_cfg;
