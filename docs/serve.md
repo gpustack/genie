@@ -1,0 +1,350 @@
+# Serving and Generation
+
+The `genie` binary runs local inference on Apple Silicon using embedded Metal kernel libraries.
+
+Build from a repository checkout:
+
+```sh
+cargo build --release -p genie
+```
+
+The built binary is `target/release/genie`, or run directly with `cargo run -p genie -- <subcommand> ...`.
+
+## Version and Help
+
+```sh
+genie --version
+genie --help
+```
+
+`--version` (`-V`) prints the binary version and the SHA-256 digests of the embedded `metallib` and `apple8-mlp metallib` libraries without opening a GPU device. `--help` (`-h`) prints CLI usage.
+
+## `genie serve`
+
+Start the OpenAI-compatible HTTP server with a resident quantized model directory or a Hugging Face Hub repository:
+
+```sh
+genie serve --model <directory> [options]
+genie serve --model-hf <owner/repo[/subdir][@rev]> [options]
+```
+
+`--model-hf` and `--speculative-hf` download files into the standard Hugging Face Hub cache (`$HF_HUB_CACHE`, `$HF_HOME/hub`, or `~/.cache/huggingface/hub`) via `hf-hub` (with Xet chunk-deduplicated transfer), sharing cached blobs and snapshots with `hf`, `mlx-lm`, `mlx-vlm`, and `transformers`. When `/<subdir>` is specified, only files under that subdirectory are downloaded. Standard Hugging Face environment variables (`HF_TOKEN`, `HF_HOME`, `HF_HUB_CACHE`, `HF_ENDPOINT`, `HF_HUB_OFFLINE`) and `~/.cache/huggingface/token` are honored automatically.
+
+`<directory>` must contain `config.json`, `tokenizer.json`, and either:
+
+- a Genie-converted layout (`index.json` and the affine 4-bit group-64 shards it names), or
+- an `mlx-community` affine 4-bit (`group_size = 64`) directory (`model.safetensors.index.json` or `model.safetensors` with `quantization` in `config.json`).
+
+If `chat_template.jinja` is absent, `genie serve` falls back to `chat_template` in `tokenizer_config.json` and then to the built-in Qwen3.5 ChatML template.
+
+### Server Flags
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--model <directory>` | required (or `--model-hf`) | Local quantized model directory loaded once and kept resident (mutually exclusive with `--model-hf`) |
+| `--model-hf <owner/repo[/subdir][@rev]>` | required (or `--model`) | Download/reuse a model (or single subdirectory) from Hugging Face Hub in the standard HF cache (env: `GENIE_MODEL_HF`; mutually exclusive with `--model`) |
+| `--host <addr>` | `127.0.0.1` | Bind address |
+| `--port <n>` | `8000` | Bind port |
+| `--context <n\|auto>` | `auto` (UMA-aware, 1024-aligned) | Token cache capacity (`>= 1`) or `auto` to size automatically from unified memory headroom and model weights (clamped to `[1024, min(max_position_embeddings, 131072)]`) |
+| `--kv-format <fmt>` | `bf16` | Full-attention KV cache precision: `bf16` (2x smaller than `fp32`, default), `int8` (~4x smaller with per-token per-head scales), or `fp32` (reference). Gated DeltaNet states always stay `fp32` |
+| `--activation-format <fmt>` | `bf16` | Prefill intermediate activation precision: `bf16` (default: BF16 MLP intermediates + fused SwiGLU + shared half-activation conversion), `int8` (Metal 4 W4A8 activation path on Apple10+), or `fp32` (strict FP32 reference). Residual stream, RMSNorm reductions, and GDN states always stay `fp32` |
+| `--kv-pool-bytes <n>` | auto-sized | Explicit byte ceiling for the unified Metal physical KV page pool (`>= 1`) |
+| `--concurrency <n>` | `8` | Maximum concurrent active and prefilling requests (`1..=8`); waiting queue capacity scales automatically (`max(16, concurrency * 4)`) |
+| `--no-ane-accelerate` | off | Disable the startup-calibrated Neural Engine prefill lane (Apple9+ auto-calibrated on dense Q4G64 models; pure GPU on Apple7/8 and sparse-MoE); see [Neural Engine Prefill](#neural-engine-prefill) |
+| `--no-generation-config` | off | Skip the model's `generation_config.json` and use neutral sampling defaults |
+
+Optimal per-chip kernels (including fused decode MLP and paired decode projections) are enabled automatically by hardware routing.
+
+### Launch Sampling Overrides
+
+Precedence per field is: **request > launch override > `generation_config.json` > neutral default**. `banned_tokens` is the union of request and launch overrides.
+
+| Flag | Neutral default |
+| --- | --- |
+| `--temperature <f>` | `1.0` |
+| `--top-k <n>` | `0` (disabled) |
+| `--top-p <f>` | `1.0` |
+| `--min-p <f>` | `0.0` |
+| `--repetition-penalty <f>` | `1.0` |
+| `--presence-penalty <f>` | `0.0` |
+| `--frequency-penalty <f>` | `0.0` |
+| `--suffix-repetition-length <n>` | unbounded (full request history) |
+| `--banned-tokens <id,id,...>` | empty |
+
+### Speculative Decoding Flags
+
+When `<model>/speculator/config.json` exists inside the model directory, `genie serve` automatically attempts to load it (unless `--no-speculative` is passed) and logs a warning while falling back to baseline decode if loading fails or does not fit device memory. Passing an explicit `--speculative <directory>` overrides auto-discovery and fails fast on invalid paths. Both unquantized `DFlash2-BF16` checkpoints (selectively quantized on load to `Q4G64` with `*_conv`, `candidate_selector`, and norms preserved in `BF16`) and `DFlash2-FP8` checkpoints are supported directly. Passing `--speculative-auto`, `--speculative-min-proposals`, `--speculative-max-proposals`, or `--speculative-lookup-window` without an explicit or auto-discovered drafter is rejected.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--speculative <directory>` | `<model>/speculator/` if present | Explicit local drafter checkpoint directory; loads when it fits device memory alongside the target (mutually exclusive with `--speculative-hf`) |
+| `--speculative-hf <owner/repo[/subdir][@rev]>` | unset | Download/reuse a drafter from Hugging Face Hub in the standard HF cache (env: `GENIE_SPECULATIVE_HF`; mutually exclusive with `--speculative` and `--no-speculative`) |
+| `--no-speculative` | off | Disable `<model>/speculator/` auto-discovery |
+| `--speculative-auto` | off (forced when drafter active) | Run bounded `Baseline -> Probe -> Decide` per-request policy instead of forcing speculation on every request |
+| `--speculative-min-proposals <n>` | `1` | Minimum proposals a walk must yield before keeping its block (`>= 1`) |
+| `--speculative-max-proposals <n>` | drafter `block_size - 1` | Maximum draft proposals verified per round (`>= min`, clamped to `block_size - 1`) |
+| `--speculative-lookup-window <n>` | `8` | Prompt-lookup fallback back-search window in tokens (`>= 1`) |
+| `--speculative-confidence <f>` | unset (ungated) | Stop the draft walk early below this confidence |
+
+### Hot Prefix Cache Flags
+
+The hot prefix cache is **ON by default** in `genie serve` (disable with `--no-prefix-cache`). Full-attention KV pages live in a unified Metal `MTLStorageModeShared` physical page pool (`KvPagePool`), so radix prefix hits attach existing GPU page handles directly into the request's page table with zero KV byte copies, and waiting bursts use Longest Prefix Match (LPM) scheduling with a bounded starvation guard.
+
+By default `genie serve` uses adaptive agent-coding defaults (`page_size=32`, `hot_bytes` and `peak_headroom` sized to 25% of remaining UMA headroom clamped to `[1 GiB, 16 GiB]`, `ttl_ms=600000`, `session_cap=hot_bytes+peak_headroom`, `salt="genie"`). Every value flag remains individually overridable (combining `--no-prefix-cache` with any `--prefix-cache-*` flag is rejected):
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--no-prefix-cache` | off (cache enabled) | Disable zero-copy radix prefix reuse and LPM request scheduling |
+| `--prefix-cache-page-size <n>` | `32` | Tokens per physical KV page (`>= 1`) |
+| `--prefix-cache-hot-bytes <n>` | 25% remaining UMA (`1–16 GiB`) | Byte ceiling for retained hot pages |
+| `--prefix-cache-ttl-ms <n>` | `600000` (10 min) | How long a page survives untouched in milliseconds |
+| `--prefix-cache-peak-headroom <n>` | matches adaptive `hot-bytes` | Transient bytes admitted above `hot-bytes` |
+| `--prefix-cache-session-cap <n>` | `hot-bytes + peak-headroom` | Per-session admission ceiling in bytes |
+| `--prefix-cache-salt <text>` | `"genie"` | Non-empty namespace salt |
+| `--prefix-cache-cold-dir <path>` | unset (off) | Cold Tier SSD directory for persisting evicted prefixes across restarts |
+| `--prefix-cache-disk-quota <bytes>` | `4 GiB` (`4294967296`) when cold dir is set | Disk byte ceiling for the Cold Tier SSD store (`>= 1`; requires `--prefix-cache-cold-dir`) |
+
+### Environment Variables
+
+Every CLI option for `genie generate` and `genie serve` (except repeatable, order-sensitive `--image` and `--frames`) accepts an equivalent `GENIE_<OPTION>` environment variable mapped 1:1 from its flag name (`--a-b` → `GENIE_A_B`, for example `--model` → `GENIE_MODEL`, `--kv-format` → `GENIE_KV_FORMAT`, `--no-prefix-cache` → `GENIE_NO_PREFIX_CACHE=1`, `--concurrency` → `GENIE_CONCURRENCY=4`). Explicit CLI arguments always override environment variables, which in turn override defaults. Boolean flags accept `1`/`true`/`on`/`yes` and `0`/`false`/`off`/`no` (case-insensitive).
+
+Non-CLI runtime environment variables are grouped by domain:
+
+| Domain | Variable | Effect |
+| --- | --- | --- |
+| `CACHE` | `GENIE_CACHE_DIR=<path>` | Override the cache directory (defaults to `$XDG_CACHE_HOME/genie` or `$HOME/.cache/genie`) |
+| `ANE` | `GENIE_ANE_SHARE=<n>` | Units of intermediate channels the ANE prefill lane takes, in whole blocks of 512; unset takes the default share |
+| `KERNEL` | `GENIE_KERNEL_DISABLE=<list>` | Comma-separated tokens (`fused_mlp`, `q4_decode_pair`, `gdn_decode_opt`, `skinny_qmm`, `multirow_attn`, `decode_batch`) to disable optional kernel or batched-decode paths for A/B benchmarks |
+| `SPEC` | `GENIE_SPEC_FORCE=1` | Forces the drafter memory-fit gate open for measurements (`--speculative` / `GENIE_SPECULATIVE` is still required) |
+| `TRACE` | `GENIE_TRACE_PROBE` | When set, prints `genie-server: ttft <ms\|none>, total <ms>`, KV pool summary, and engine group scheduling trace on `serve`, or prompt/logit diagnostics on `generate` |
+| `TRACE` | `GENIE_TRACE_ATTRIBUTION=<spec>` | Write forward attribution records: `<path>` (single command buffer), `split:<path>` (family split), or `kernel:<path>` (per-kernel split) |
+
+`SIGINT` and `SIGTERM` stop accepting new connections, cancel active generations at the next token boundary, and shut down within `15s`.
+
+## HTTP API
+
+`genie serve` exposes HTTP endpoints covering OpenAI Models & Chat Completions, Anthropic Models & Messages (Claude Code compatible), and stateless OpenAI Responses (Codex CLI compatible). Maximum request body size is `1048576` bytes (`1 MiB`), and requests execute via continuous batching up to `--concurrency` (default `8`) concurrent generations:
+
+| Method | Path | Protocol |
+| --- | --- | --- |
+| `GET` | `/v1/models` | OpenAI & Anthropic Models API listing with startup `--context` limits |
+| `GET` | `/v1/models/{model_id}` | OpenAI & Anthropic single-model retrieval with startup `--context` limits |
+| `POST` | `/v1/chat/completions` | OpenAI Chat Completions (streaming & non-streaming, tools, thinking, visual parts) |
+| `POST` | `/v1/messages` | Anthropic Messages API (Claude Code compatible: `system`, `tools`/`tool_use`/`tool_result`, `thinking`, `cache_control`, SSE streams) |
+| `POST` | `/v1/messages/count_tokens` | Anthropic input token estimation |
+| `POST` | `/v1/responses` | Stateless OpenAI Responses API (Codex CLI compatible: `instructions`, `input`, flat `tools`/`function_call`/`function_call_output`, `reasoning`, SSE streams) |
+
+### `GET /v1/models` & `GET /v1/models/{model_id}`
+
+Aligned with both the OpenAI Models API and Anthropic Models API:
+
+- `GET /v1/models` returns `{"object": "list", "data": [<model>], "first_id": "<id>", "last_id": "<id>", "has_more": false}`.
+- `GET /v1/models/{model_id}` returns `<model>` when `{model_id}` matches the served model, or `404` (`model_not_found`, wrapped in Anthropic's `not_found_error` envelope when the `anthropic-version` header is present).
+- Each model object reports `id`, `object` (`"model"`), `type` (`"model"`), `created` (Unix seconds), `created_at` (RFC-3339 UTC), `owned_by` (`"genie"`), `display_name`, and the resolved startup `--context` via `context_length`, `max_model_len`, `max_input_tokens`, and `max_tokens`.
+
+### `POST /v1/chat/completions`
+
+Request validation uses a strict allowlist: unknown fields return `400 unknown_parameter`, and known-but-unsupported OpenAI fields (such as `parallel_tool_calls`, `response_format`, `logprobs`, `stream_options`, or `n` other than `1`) return `400 unsupported_parameter`.
+
+Accepted top-level fields:
+
+- `model` (required): must match the served model ID from `/v1/models`.
+- `messages` (required): non-empty array of message objects:
+  - `system` / `user`: `role`, `content`.
+  - `assistant`: `role`, `content` (may be `null` only when `tool_calls` is present), optional `tool_calls`, optional `reasoning_content`.
+  - `tool`: `role`, `content`, required `tool_call_id` referencing an earlier assistant `tool_calls` entry.
+  - `user` message `content` may be a string or an array of parts: `{"type": "text", "text": "..."}`, `{"type": "image_url", "image_url": {"url": "data:image/{jpeg|png|webp};base64,..." | "http(s)://...", "detail"?: "auto"|"low"|"high"}}`, or `{"type": "frame_sequence", "frames": [{"seconds": <f64>, "image_url": {"url": "..."}}]}`. Remote `http(s)://` image URLs (including Anthropic `image` `source.type: "url"` and OpenAI Responses `input_image`) are fetched at the HTTP boundary (JPEG/PNG/WebP, 20 MiB cap, 15 s timeout) before engine admission.
+- Sampling and generation controls:
+  - `temperature` (`0.0..=2.0`), `top_p` (`0.0..=1.0`), `top_k` (`0..=i32::MAX`), `min_p` (`0.0..=1.0`), `repetition_penalty` (finite and `> 0` as `f32`), `presence_penalty` (`-2.0..=2.0`), `frequency_penalty` (`-2.0..=2.0`).
+  - `max_tokens` (`1..=context`, defaults to `context`), `stop` (string or up to `4` non-empty strings), `seed` (non-negative integer), `stream` (boolean, defaults to `false`), `n` (`1` only).
+  - `banned_tokens` (array of non-negative token IDs), `suffix_repetition_length` (non-negative integer).
+- Tools and thinking controls:
+  - `tools` (array of `{"type": "function", "function": {"name", "description"?, "parameters"?}}`).
+  - `tool_choice` (`"none"`, `"auto"`, `"required"`, or `{"type": "function", "function": {"name": "..."}}`).
+  - `enable_thinking` (boolean), `reasoning_effort` (`"xhigh"`, `"medium"`, or `"low"`), `thinking_budget` (non-negative integer; `0` disables thinking / closes immediately), `preserve_thinking` (boolean; `false` strips `reasoning_content` from prior assistant turns), and `chat_template_kwargs` (`{"enable_thinking"?: bool, "preserve_thinking"?: bool}`; conflicting explicit values return `400`).
+
+Non-streaming responses return a `chat.completion` object with `choices[0].message` (`role`, `content`, `tool_calls`, optional `reasoning_content`), `finish_reason` (`"stop"`, `"length"`, or `"tool_calls"`), `usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`, and `prompt_tokens_details.cached_tokens`), and `genie.timings` (`ttft_ms` or `null` if no token was produced, and `total_ms`).
+
+Streaming responses (`"stream": true`) emit Server-Sent Events (`chat.completion.chunk`) with an assistant role delta, `content` / `reasoning_content` / `tool_calls` deltas, a final chunk containing `finish_reason`, `usage` (including `prompt_tokens_details.cached_tokens`), and `genie.timings`, and `data: [DONE]`.
+
+### `POST /v1/messages` & `POST /v1/messages/count_tokens` (Anthropic Messages API)
+
+Native Anthropic Messages protocol support for coding agents such as Claude Code (`ANTHROPIC_BASE_URL=http://127.0.0.1:8000` and `ANTHROPIC_API_KEY=local`):
+
+- Accepts `model`, `max_tokens`, `messages` (string or content blocks: `text`, `image`, `thinking`, `tool_use`, `tool_result`), `system` (string or block array with optional `cache_control`), `tools`, `tool_choice` (`auto`/`any`/`tool`/`none`), `thinking` (`{"type": "enabled", "budget_tokens"?: N}` with positive integer `N`, `{"type": "disabled"}`, or `{"type": "adaptive"}`), `context_management` (`{"edits": [{"type": "clear_thinking_20251015", "keep"?: "all" | {"type": "thinking_turns", "value": N}}]}` defaulting `keep` to the last `1` assistant turn), `temperature`, `top_p`, `top_k`, `stop_sequences`, and `stream`.
+- Non-streaming returns an Anthropic `message` JSON object (`content` blocks for `thinking`, `text`, `tool_use`; `stop_reason` `end_turn` / `max_tokens` / `tool_use`; `usage` partitioned into `input_tokens`, `cache_creation_input_tokens`, and `cache_read_input_tokens` whose sum equals total prompt tokens, plus `output_tokens`).
+- Streaming (`"stream": true`) emits Anthropic SSE events (`message_start`, `content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`, `message_stop`); `message_delta.usage` carries the final partitioned `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`, and `output_tokens`.
+- Errors on `/v1/messages*` use Anthropic's `{"type": "error", "error": {"type": ..., "message": ...}}` envelope.
+- `POST /v1/messages/count_tokens` returns `{"input_tokens": <n>}` using the same request schema.
+
+### `POST /v1/responses` (Stateless OpenAI Responses API)
+
+Stateless OpenAI Responses endpoint compatible with Codex CLI and OpenAI Responses SDKs:
+
+- Accepts `model`, `instructions`, `input` (string or structured items: `message`, `function_call`, `function_call_output`, `reasoning`), flat `tools`, `tool_choice`, `max_output_tokens`, `temperature`, `top_p`, `reasoning` (`effort`, `budget_tokens`), `thinking_budget`, `preserve_thinking`, and `stream`.
+- Rejects stateful `previous_response_id` explicitly with `400 unsupported_parameter`.
+- Supports both JSON `response` objects and SSE streaming events (`response.created`, `response.output_item.*`, `response.output_text.delta`, `response.function_call_arguments.*`, `response.completed`), with `usage` carrying `input_tokens`, `input_tokens_details.cached_tokens`, `output_tokens`, and `total_tokens`.
+
+### Error Codes
+
+OpenAI endpoints (`/v1/models`, `/v1/chat/completions`, `/v1/responses`) return JSON `{"error": {"message": ..., "type": ..., "param": ..., "code": ...}}` (Anthropic endpoints `/v1/messages*` wrap the same conditions in `{"type": "error", "error": {"type": ..., "message": ...}}`):
+
+| HTTP Status | `code` | Meaning |
+| --- | --- | --- |
+| `400` | `invalid_json` | Malformed JSON body |
+| `400` | `missing_required_parameter` | Required field omitted |
+| `400` | `invalid_value` | Field type or range invalid |
+| `400` | `unsupported_parameter` | Known OpenAI/Responses field not supported |
+| `400` | `unknown_parameter` | Unrecognized request field |
+| `404` | `model_not_found` | Requested `model` does not match served ID |
+| `404` | `invalid_url` | Unknown HTTP path |
+| `405` | `method_not_allowed` | Wrong HTTP method for a served endpoint |
+| `413` | `request_too_large` | Body exceeds `1 MiB` |
+| `500` | `internal_error` | Engine or stream failure |
+| `500` | `malformed_tool_call` | Model emitted unparseable tool call |
+| `500` | `unknown_tool_call` | Model called an unoffered tool |
+| `500` | `tool_choice_unsatisfied` | Required or named `tool_choice` not emitted |
+| `503` | `overloaded` | Engine queue is full |
+| `503` | `shutting_down` | Server is shutting down |
+
+Reserved error shapes defined in [crates/server/src/error.rs](../crates/server/src/error.rs) (`headers_too_large`, `content_length_required`, `chunked_not_supported`, `malformed_request`, `http_version_not_supported`) are not emitted by the HTTP layer.
+
+### HTTP Examples
+
+List the served model and its sampling limits:
+
+```sh
+curl -s http://127.0.0.1:8000/v1/models | python3 -m json.tool
+```
+
+Send a non-streaming chat completion request:
+
+```sh
+curl -s http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "my-model",
+    "messages": [{"role": "user", "content": "Explain prefix caching in one sentence."}],
+    "max_tokens": 64,
+    "temperature": 0.0
+  }'
+```
+
+Send a streaming chat completion request:
+
+```sh
+curl -N http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "my-model",
+    "messages": [{"role": "user", "content": "Count from 1 to 5."}],
+    "stream": true
+  }'
+```
+
+## `genie generate`
+
+Run greedy single-prompt text continuation on stdout (progress logs go to stderr):
+
+```sh
+genie generate --model <directory> --prompt <text> [--max-tokens <n>] [--context <n|auto>]
+genie generate --model-hf <owner/repo[/subdir][@rev]> --prompt <text> [--max-tokens <n>] [--context <n|auto>]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--model <directory>` | required (or `--model-hf`) | Local quantized model directory (mutually exclusive with `--model-hf`) |
+| `--model-hf <owner/repo[/subdir][@rev]>` | required (or `--model`) | Download/reuse a model (or single subdirectory) from Hugging Face Hub in the standard HF cache (env: `GENIE_MODEL_HF`) |
+| `--speculative <directory>` | `<model>/speculator/` if present | Explicit local drafter checkpoint directory (mutually exclusive with `--speculative-hf`) |
+| `--speculative-hf <owner/repo[/subdir][@rev]>` | unset | Download/reuse a drafter from Hugging Face Hub in the standard HF cache (env: `GENIE_SPECULATIVE_HF`) |
+| `--no-speculative` | off | Disable `<model>/speculator/` auto-discovery |
+| `--prompt <text>` | required | Raw text prompt to continue |
+| `--max-tokens <n>` | `32` | Tokens to generate (`>= 1`) |
+| `--context <n\|auto>` | `auto` (UMA-aware, 1024-aligned) | Token cache capacity (`>= 1`) or `auto` |
+| `--kv-format <fmt>` | `bf16` | Full-attention KV cache precision (`bf16`, `int8`, or `fp32`) |
+| `--kv-pool-bytes <n>` | auto-sized | Explicit byte ceiling for the unified Metal physical KV page pool (`>= 1`) |
+| `--no-ane-accelerate` | off | Disable the startup-calibrated Neural Engine prefill lane below |
+| `--image <path>` | none | PNG, JPEG, or WebP file (repeatable, max 16 images) |
+| `--frames <directory>` | none | Directory of same-sized image frames sorted by filename byte order at 2 fps (repeatable) |
+
+Example:
+
+```sh
+genie generate --model /path/to/converted-model --prompt "The quick brown fox" --max-tokens 32
+```
+
+Passing `--image` or `--frames` plans the visual inputs from file headers (`<= 16` images, `<= 64` sampled frames, `<= 8192` merged tokens), prints the plan to stderr, and exits refusing inference because visual inference runs through `genie serve`.
+
+
+## Startup Entry Log
+
+Both `genie serve` and `genie generate` emit one structured `genie: startup` block to stderr once the model and runtime policy are resolved:
+
+```text
+genie: startup
+  device:       Apple M5 Max (apple10, metal4, tier=tensor_ops)
+  model:        qwen3_5 (dense, context=16384, concurrency=8)
+  precision:    weights=q4g64, kv=bf16, activation=bf16
+  prefill:      ane (share=7/34 (21%), min_rows=512, gain=+14.2%, cached)
+  speculative:  dflash2 (drafter=dflash2-bf16, spec_max_lanes=8)
+  prefix_cache: on (page_size=32, hot_budget=10.5 GiB, cold_tier=off)
+```
+
+Every runtime alignment decision is printed explicitly — never silently skipped. When prefill stays on pure GPU, the `prefill:` line reports the exact reason (`disabled (--no-ane-accelerate)`, `non-dense FFN`, `unsupported family (...)`, `net gain ... < 5.0% threshold`, `tight UMA headroom (...)`, or compile/verify failure).
+
+## Neural Engine Prefill
+
+Prefill acceleration is opt-out only and frozen once at startup from the model architecture, device Metal GPU family, cached Roofline calibration, UMA memory headroom, and `--no-ane-accelerate` (both `generate` and `serve`):
+
+- **Apple9+ (M3 / M4 / M5 and newer) on dense `Q4G64` FFN models:** runs cached hardware Roofline calibration (`DEFAULT_MIN_GAIN = 0.05` net speedup over pure GPU + UMA headroom check + per-bucket `min_rows` cutoff). Enables the Neural Engine FFN co-prefill lane only when net gain meets `>= 5%` and memory headroom holds; otherwise falls back to pure GPU with an explicit reason cached on disk for `< 1 ms` repeat startups. Pass `--no-ane-accelerate` to force pure GPU without probing.
+- **Sparse-MoE / non-dense models (e.g. `inkling2_loop`):** pure GPU (`non-dense FFN`).
+- **Apple7 / Apple8 (M1 / M2):** pure GPU (ANE hard-disabled to avoid IOGPU interactivity watchdog stalls).
+
+A build without the `ane-prefill` feature compiles none of the private binding.
+
+### What it does
+
+A prefill block meeting the calibrated `min_rows` cutoff (`512–2048` rows) splits every layer's gate/up/down three ways:
+
+- the GPU keeps the leading channels of gate and up and the leading inputs of down, through its ordinary kernels;
+- the ANE takes the remaining channels as one W8A8 program: the GPU requantizes the model's own affine 4-bit group-64 weight rows to int8 under a Hadamard rotation (blocks of 128 for the hidden inputs, 512 for the intermediate), stages them one layer ahead into double-buffered IOSurfaces, and rotates and quantizes the normed activations per token;
+- the ANE's partial down projection joins the GPU's own in fp32, with both of its scales multiplied there.
+
+The program is plain-text MIL, compiled once at startup and cached under the system's per-user cache directory, keyed by a digest of its source and constants. One function per row bucket covers 512-2048 rows in steps of 128; short prompts below the calibrated `min_rows` cutoff stay on the GPU alone.
+
+### Flags and budget
+
+| Knob | Default | Meaning |
+| --- | --- | --- |
+| `--no-ane-accelerate` | off | Force pure GPU prefill (disables startup ANE calibration and co-prefill on Apple9+) |
+| `GENIE_ANE_SHARE=<n>` | auto-calibrated via cached Roofline probe | Override the units of intermediate channels the ANE takes (blocks of 512); the GPU keeps the rest |
+| device-memory budget | 1 GiB (plus 512 MiB UMA headroom reserve) | The lane refuses to build past this; the surfaces, the rotated rows and the row scales are counted |
+
+The lane allocates roughly 133 MiB on the 27B shape at its default share (8 of 34 units).
+
+### Synchronization and fallback semantics
+
+Each served layer pipelines GPU and ANE over one `MTLSharedEvent` without blocking the host thread between layers:
+
+1. GPU rotates and packs the layer's normed activations, encodes `encodeSignalEvent:value:` on the current command buffer, and commits it immediately (non-blocking) while enqueuing the ANE evaluation.
+2. A fresh command buffer on the same queue immediately runs the GPU's leading-channel `gate`, `up`, SwiGLU, `down` (using the tensor-operations path when supported), and next-layer int8 weight staging in parallel with the ANE.
+3. The GPU hardware-waits on the shared event (`encodeWaitForEvent:value:`) right before `ane_ffn_join` accumulates the ANE partial output in fp32.
+
+The lane is a three-state machine, and every transition is observable on stderr:
+
+- **Unavailable** — the lane was asked for but could not be built: the private framework is missing, a selector's type encoding changed, the service would not compile or load the program inside its bound, the shape cannot be split, the memory budget does not hold, or the startup self-check missed its bound (a relative RMS error above 10% against the GPU's own FFN over the same channels, or any non-finite value). The model is untouched and serving is GPU-only from the first token.
+- **Ready** — the lane serves prefill blocks of 512-2048 rows.
+- **Retired** — the first failure of a serving lane (an evaluation that cannot start, one the service reports failed, one that does not report within two seconds of its command, or a non-finite value the join flags) raises the shared event so pending GPU waits unblock, stops the split for the life of the process, and re-runs the failed text block on the GPU alone from its gated-delta state snapshot.
+
+Decode (one row at a time) never touches the lane.
+
+### Measuring
+
+Compare default startup routing against pure GPU on an Apple9 device with `GENIE_TRACE_PROBE=1`:
+
+```sh
+GENIE_TRACE_PROBE=1 genie serve --model <directory> --context 4096 --no-ane-accelerate &
+# post a long prompt (>= 512 tokens) and read the ttft figure on stderr
+```
+
+The single-layer FFN split runs faster than GPU alone on high-core Apple Silicon (`~18.5%` faster FFN at 512 rows on Apple10), while end-to-end 512-row prefill speedup depends on the share of prefill time spent in FFN versus attention/GDN on a given chip. Sweep `GENIE_ANE_SHARE` for the target device.

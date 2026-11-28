@@ -1,0 +1,377 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1066" role="img" aria-labelledby="title desc">
+<title id="title">Inkling-2-Mini (4-bit Looped MoE) Dual-Chip Benchmark — Apple M5 Max &amp; M2 Ultra</title>
+<desc id="desc">Flat-ranked Apple M5 Max (diamond) and Apple M2 Ultra (circle) benchmark for Inkling-2-Mini (4-bit Looped MoE) across cold prefill, multi-turn prefix cache, DFlash2 decode, and multimodal vision.</desc>
+<style>
+:root{color-scheme:light dark;--bg:#fafbfd;--bg-stroke:#e4e9f0;--card:#ffffff;--ink:#111827;--muted:#5c6d82;--subtle:#7f8fa4;--stroke:#dce3ed;--track:#eef2f7;--indigo:#5b4b9e;--indigo-bg:#f2f0fa;--indigo-stroke:#cdc6ea;--teal:#247b91;--teal-bg:#ecf6f9;--teal-stroke:#b7dce6;--amber:#c27d26;--slate:#7a8ba0}
+@media(prefers-color-scheme:dark){:root{--bg:#0d121a;--bg-stroke:#1f2a38;--card:#131b26;--ink:#edf2f8;--muted:#9cb0c7;--subtle:#7488a1;--stroke:#263446;--track:#1c2838;--indigo:#a89bf4;--indigo-bg:#1e1c33;--indigo-stroke:#453d73;--teal:#62c7de;--teal-bg:#11262f;--teal-stroke:#2a5c6b;--amber:#ebb05c;--slate:#8598b0}}
+text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text",system-ui,sans-serif;fill:var(--ink)}
+.kicker{font-size:10.5px;font-weight:700;letter-spacing:1.1px;fill:var(--muted)}
+.title{font-size:24px;font-weight:740;letter-spacing:-0.35px}
+.sub{font-size:12px;fill:var(--muted)}
+.ct{font-size:14.5px;font-weight:700;letter-spacing:-0.15px}
+.dir{font-size:11px;font-weight:580;fill:var(--subtle)}
+.chip-lbl{font-size:10.5px;font-weight:700;letter-spacing:0.2px}
+.note{font-size:10.5px;fill:var(--subtle)}
+.row{font-size:11.5px;font-weight:500;fill:var(--muted)}
+.row-hi{font-size:11.5px;font-weight:700;fill:var(--ink)}
+.val{font-size:11.5px;font-weight:580;fill:var(--muted)}
+.val-hi{font-size:11.5px;font-weight:720;fill:var(--ink)}
+.pill{font-size:11.5px;font-weight:620}
+.box{fill:var(--card);stroke:var(--stroke);stroke-width:1}
+.track{fill:var(--track)}
+</style>
+<defs>
+  <symbol id="genie-logo" viewBox="0 0 128 128"><image width="128" height="128" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAMAAAD04JH5AAADAFBMVEVbnK4UGx0iNFbfaaRzZ2/tnOAsWG5baZjh1KulqpIcFxeZp92MXVokTmfeoWVELTMoLl1wndlZMk1iUTKjy7suJC6llWYeFiKv8dsnT1Y5go80IUJe1Ns+nLCNPXNSq7I+s8XcoaOCYqD91m1ybMBJM1BzP4BEPCo2e5PI7tIcRYGpasNbUDzAenKFXkF0WZlAIy2QXYEOFDUAAAASGUYICy0SJ00uZo4qWIslR3Bx9/1s5/UHBhgXNVcrOHAoVnYwJS9p2ewsGkoxJU5Ll7BVts03dpQnGDIaOGVRNW1HKFIcRWpPN1BQqcfzhs1yRXBFiqvyeslKODSQVY5Qpbj3x4wEBQ5sV0swSoRqOW/2uI5YxNdnyeha1+n81ovNp26tZqs6h6luSIpW5vHziK+Ud1UIDSauaIyNV3L3l65ox9VURTjMmHK1lGjzqIyuiGhrRlCJaVTSdLPMaK8GCRmJSopVRUk5eKXYtXQEBQsxY3rxlpHwx3dEeZR3ZlAPDkBOVZRuVZD5l9QWExxmOlSpV5PLd5DxeLeH+/2QZLKqeG36pqopN1fOeMr+5I7punCseM9t1NtOSI5mudFKK2XPhs2paHaxdrMIDCP803ZYx+U6MjNvWKVGh5pSmMmwhs8PITtGd66QZmvPldiQWqiHR3XrqnnPhI9GKjU7l7YbLGIaWHmVdmTuiZXUiOU4hJvHh3GI5/AxK2aHWlWZg1ova6HTpYfwmnqSdtLWlYimhVsGCh0PEjP8t6dnp8sNFyiVZZWbh2tCaIZsuegsRlhTisawdIvOaMQdWYdPRXG7o22WdLOP1tDTgbNHPIKL1eUJCyOFyNSPa8VaV6VpUzwQGzMtIhpxZLgdQVxd8/cQJjDStIa0a8IyaHS0XahYxc8SKkotITREY3hnhs8UJkpYU1K4hIVzaI9NWXKYkW94lY4jFxtZt+E2PoL1bcKqk1sJFRaUlorDZppmo7QnGi+kbFpjRzp1ccbSqViQh4bN3rapeV0eaYhhLVegTooaND2//7YEAAABAHRSTlPoKJ3//v/a4P//Wv/onfWa1P7hhf+r28n/W6Bj/+T/sv//uv//n//Auv/+1P//ir9UyP4A/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7+/v7///7//v/+/0j+/v///v////7//v7////L/v7//v///////v7//4n//v7+J/7//v////7+//7///7///////3///7///7//////7X//v7///7////////+/v///v/+///+////////////////qs3//0r////+//3/////////////kP//+/6G/v///07//4X/0o5A//zJ//////////////YX////iv7///////////9FvUDGTgAAHTZJREFUeNq9WwWA21aadpmX93b3bnePmRU9ybIk2zLJzB6wZ8bDzEwZSGaSyUAySSbMnLTJhbHMvOVucbvMt8x4/3uSbdlxmqTtnpo2rmW9/3s/fu9/T7pF7+UaKOjurq2tpdQLPnZ3Fwy8p6F0V/1EQfdGROW90Mbugj8xgILuWuoyV+1VgtBdjXREXdGFrgbDlQIYIHNH6kVdXg8DHyiAgo1YuiBQ5nBTU9MWsyBcHsPdBR8YAFW8ubBtfyxWVlY2vCp5qmnp5SFsLPhAABDxlGCebo3Fmy/U1FxIDm8a3lTWPwJaQO8fwuUADNxN3Artbo03nwx/T8BXuCYGEFY+9eoVOOXdA+8PwK3E4ZD5QOtQ87FjZ1r3N9c0LRWELclNv/rQyn4zojSeeQnfvPV9AChQoh4dHBo629raer5tui0ZiyULl6KlLZs6asr6iSPI3t5eb3iL2QyGyoeituC9Auim0vKHhqabZBhdWGru2F/WYkZLk8Ov1qw8JWD1FBaO7N7dAddIYW/YTF2si+73BGBATXpIPnBkaNqsBh4MLnfEms1COFaztD9GjGA2m7d4ewsLO2oOt7W11YwUAgohC0TtwNUDKEgNgNYfOdIuZKwNim5a1SYIbUlhZOUI0qYn85bewg4Moq2jfQuVpYiCqwXQnc6r7dWKfBjO6vW6rRB7Qri5SShMmsNlLUJWDsYy5S29I4fbWtoOF4YpDYTuqwOQlk/JB6oDApKtSC6un4xE6vcF3JCUekeEcJvZXJbM4/lEF4U1bc0tF0bCVMp0l0KQH0AtlQKPAg3LEPIGkLwvEnDLsgxa8MoU6qXMh+XwymT+0CMYemtampsvFKa8h6q9cgC1MAJIsuKhljVMCN7HkBwIWFPubbWSFCgL1IMP5gWQcgxz4YPNyZaRLSqE2isFcA+InwgEvDLkWnf1MiQ/60bFAUrjhzRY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"/></symbol>
+</defs>
+
+<rect x="0.5" y="0.5" width="1199" height="1065" rx="18" fill="var(--bg)" stroke="var(--bg-stroke)" stroke-width="1"/>
+
+<!-- Header -->
+<use href="#genie-logo" x="32" y="22" width="44" height="44"/>
+<circle cx="54" cy="44" r="22" fill="none" stroke="var(--stroke)" stroke-width="1"/>
+<text class="kicker" x="88" y="32">GENIE  ·  DUAL-CHIP BENCHMARK  ·  INKLING-2-MINI (4-BIT LOOPED MOE)</text>
+<text class="title" x="88" y="59">Inkling-2-Mini · Apple M5 Max &amp; M2 Ultra</text>
+<text class="sub" x="32" y="85">Shared mlx-vlm q4-dynamic (+ViT) &amp; BF16 DFlash2 · ctx = 8192 · temp = 0 · ◆ M5 Max  ● M2 Ultra · Bare = factory</text>
+
+<!-- Dual-Chip Legend Badges -->
+<rect x="822" y="22" width="166" height="28" rx="14" fill="var(--indigo-bg)" stroke="var(--indigo-stroke)" stroke-width="1"/>
+<polygon points="838,31 843,36 838,41 833,36" fill="var(--indigo)"/>
+<text class="chip-lbl" x="850" y="40" style="fill:var(--indigo)">M5 Max · 64G · 40c</text>
+<rect x="998" y="22" width="170" height="28" rx="14" fill="var(--teal-bg)" stroke="var(--teal-stroke)" stroke-width="1"/>
+<circle cx="1014" cy="36" r="4.2" fill="var(--teal)"/>
+<text class="chip-lbl" x="1026" y="40" style="fill:var(--teal)">M2 Ultra · 192G · 76c</text>
+
+<!-- Card 1: Baseline Cold Prefill (2048 tok) -->
+<rect class="box" x="32" y="104" width="558" height="288" rx="14"/>
+<text class="kicker" x="50" y="126">01 · PREFIX CACHE OFF · CONC = 8</text>
+<text class="ct" x="50" y="146">Baseline Cold Prefill (2048 tok)</text>
+<text class="dir" x="572" y="146" text-anchor="end">higher is better</text>
+<polygon points="54,163.2 57.8,167.0 54,170.8 50.2,167.0" fill="var(--indigo)"/>
+<text class="row-hi" x="66" y="170.5">genie (splash config)</text>
+<rect class="track" x="254" y="161.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="161.5" width="228" height="11" rx="3.5" fill="var(--indigo)"/>
+<text class="val-hi" x="572" y="170.5" text-anchor="end">3,438 tok/s</text>
+<polygon points="54,183.2 57.8,187.0 54,190.8 50.2,187.0" fill="var(--indigo)"/>
+<text class="row-hi" x="66" y="190.5">genie</text>
+<rect class="track" x="254" y="181.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="181.5" width="217" height="11" rx="3.5" fill="var(--indigo)" opacity="0.80"/>
+<text class="val-hi" x="572" y="190.5" text-anchor="end">3,271 tok/s</text>
+<polygon points="54,203.2 57.8,207.0 54,210.8 50.2,207.0" fill="var(--indigo)"/>
+<text class="row-hi" x="66" y="210.5">genie+df2</text>
+<rect class="track" x="254" y="201.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="201.5" width="211" height="11" rx="3.5" fill="var(--indigo)" opacity="0.66"/>
+<text class="val-hi" x="572" y="210.5" text-anchor="end">3,175 tok/s</text>
+<polygon points="54,223.2 57.8,227.0 54,230.8 50.2,227.0" fill="var(--indigo)"/>
+<text class="row" x="66" y="230.5">splash+df2 (genie config)</text>
+<rect class="track" x="254" y="221.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="221.5" width="164" height="11" rx="3.5" fill="var(--slate)" opacity="0.78"/>
+<text class="val" x="572" y="230.5" text-anchor="end">2,473 tok/s</text>
+<polygon points="54,243.2 57.8,247.0 54,250.8 50.2,247.0" fill="var(--indigo)"/>
+<text class="row" x="66" y="250.5">splash+df2</text>
+<rect class="track" x="254" y="241.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="241.5" width="154" height="11" rx="3.5" fill="var(--slate)"/>
+<text class="val" x="572" y="250.5" text-anchor="end">2,319 tok/s</text>
+<polygon points="54,263.2 57.8,267.0 54,270.8 50.2,267.0" fill="var(--indigo)"/>
+<text class="row" x="66" y="270.5">mlx-dspark</text>
+<rect class="track" x="254" y="261.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="261.5" width="104" height="11" rx="3.5" fill="var(--slate)" opacity="0.62"/>
+<text class="val" x="572" y="270.5" text-anchor="end">1,565 tok/s</text>
+<circle cx="54" cy="287.0" r="3.3" fill="var(--teal)"/>
+<text class="row-hi" x="66" y="290.5">genie</text>
+<rect class="track" x="254" y="281.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="281.5" width="70" height="11" rx="3.5" fill="var(--teal)"/>
+<text class="val-hi" x="572" y="290.5" text-anchor="end">1,048 tok/s</text>
+<circle cx="54" cy="307.0" r="3.3" fill="var(--teal)"/>
+<text class="row" x="66" y="310.5">mlx-dspark</text>
+<rect class="track" x="254" y="301.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="301.5" width="48" height="11" rx="3.5" fill="var(--slate)" opacity="0.56"/>
+<text class="val" x="572" y="310.5" text-anchor="end">724 tok/s</text>
+<polygon points="54,323.2 57.8,327.0 54,330.8 50.2,327.0" fill="var(--indigo)"/>
+<text class="row" x="66" y="330.5">llama.cpp</text>
+<rect class="track" x="254" y="321.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="321.5" width="25" height="11" rx="3.5" fill="var(--amber)"/>
+<text class="val" x="572" y="330.5" text-anchor="end">377 tok/s</text>
+<circle cx="54" cy="347.0" r="3.3" fill="var(--teal)"/>
+<text class="row" x="66" y="350.5">llama.cpp</text>
+<rect class="track" x="254" y="341.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="341.5" width="17" height="11" rx="3.5" fill="var(--amber)" opacity="0.72"/>
+<text class="val" x="572" y="350.5" text-anchor="end">254 tok/s</text>
+<text class="note" x="50" y="378">512 tok: ◆ genie (splash cfg) 3,654 / genie 3,399 · ● genie 1,084 (+61% dspark)</text>
+
+<!-- Card 2: 8x Multi-Turn Prefill (80% Shared) -->
+<rect class="box" x="610" y="104" width="558" height="288" rx="14"/>
+<text class="kicker" x="628" y="126">02 · PREFIX CACHE ON · CONC = 8</text>
+<text class="ct" x="628" y="146">8x Multi-Turn Prefill (80% Shared)</text>
+<text class="dir" x="1150" y="146" text-anchor="end">higher is better</text>
+<polygon points="632,163.2 635.8,167.0 632,170.8 628.2,167.0" fill="var(--indigo)"/>
+<text class="row-hi" x="644" y="170.5">genie (splash config)</text>
+<rect class="track" x="832" y="161.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="161.5" width="228" height="11" rx="3.5" fill="var(--indigo)"/>
+<text class="val-hi" x="1150" y="170.5" text-anchor="end">12,589 tok/s</text>
+<polygon points="632,183.2 635.8,187.0 632,190.8 628.2,187.0" fill="var(--indigo)"/>
+<text class="row-hi" x="644" y="190.5">genie+df2 (splash config)</text>
+<rect class="track" x="832" y="181.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="181.5" width="220" height="11" rx="3.5" fill="var(--indigo)" opacity="0.86"/>
+<text class="val-hi" x="1150" y="190.5" text-anchor="end">12,139 tok/s</text>
+<polygon points="632,203.2 635.8,207.0 632,210.8 628.2,207.0" fill="var(--indigo)"/>
+<text class="row-hi" x="644" y="210.5">genie</text>
+<rect class="track" x="832" y="201.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="201.5" width="212" height="11" rx="3.5" fill="var(--indigo)" opacity="0.72"/>
+<text class="val-hi" x="1150" y="210.5" text-anchor="end">11,706 tok/s</text>
+<polygon points="632,223.2 635.8,227.0 632,230.8 628.2,227.0" fill="var(--indigo)"/>
+<text class="row-hi" x="644" y="230.5">genie+df2</text>
+<rect class="track" x="832" y="221.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="221.5" width="202" height="11" rx="3.5" fill="var(--indigo)" opacity="0.60"/>
+<text class="val-hi" x="1150" y="230.5" text-anchor="end">11,176 tok/s</text>
+<polygon points="632,243.2 635.8,247.0 632,250.8 628.2,247.0" fill="var(--indigo)"/>
+<text class="row" x="644" y="250.5">splash+df2</text>
+<rect class="track" x="832" y="241.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="241.5" width="149" height="11" rx="3.5" fill="var(--slate)"/>
+<text class="val" x="1150" y="250.5" text-anchor="end">8,246 tok/s</text>
+<polygon points="632,263.2 635.8,267.0 632,270.8 628.2,267.0" fill="var(--indigo)"/>
+<text class="row" x="644" y="270.5">splash+df2 (genie config)</text>
+<rect class="track" x="832" y="261.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="261.5" width="139" height="11" rx="3.5" fill="var(--slate)" opacity="0.78"/>
+<text class="val" x="1150" y="270.5" text-anchor="end">7,676 tok/s</text>
+<polygon points="632,283.2 635.8,287.0 632,290.8 628.2,287.0" fill="var(--indigo)"/>
+<text class="row" x="644" y="290.5">mlx-dspark</text>
+<rect class="track" x="832" y="281.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="281.5" width="85" height="11" rx="3.5" fill="var(--slate)" opacity="0.62"/>
+<text class="val" x="1150" y="290.5" text-anchor="end">4,721 tok/s</text>
+<circle cx="632" cy="307.0" r="3.3" fill="var(--teal)"/>
+<text class="row-hi" x="644" y="310.5">genie</text>
+<rect class="track" x="832" y="301.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="301.5" width="84" height="11" rx="3.5" fill="var(--teal)"/>
+<text class="val-hi" x="1150" y="310.5" text-anchor="end">4,666 tok/s</text>
+<circle cx="632" cy="327.0" r="3.3" fill="var(--teal)"/>
+<text class="row-hi" x="644" y="330.5">genie+df2</text>
+<rect class="track" x="832" y="321.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="321.5" width="84" height="11" rx="3.5" fill="var(--teal)" opacity="0.74"/>
+<text class="val-hi" x="1150" y="330.5" text-anchor="end">4,629 tok/s</text>
+<circle cx="632" cy="347.0" r="3.3" fill="var(--teal)"/>
+<text class="row" x="644" y="350.5">mlx-dspark</text>
+<rect class="track" x="832" y="341.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="341.5" width="41" height="11" rx="3.5" fill="var(--slate)" opacity="0.56"/>
+<text class="val" x="1150" y="350.5" text-anchor="end">2,267 tok/s</text>
+<text class="note" x="628" y="378">◆ genie+df2 (splash cfg) 12,139 (+47% splash) · ● genie 4,666 (2.1x dspark)</text>
+
+<!-- Card 3: 8x Concurrent Decode (Total tok/s) -->
+<rect class="box" x="32" y="410" width="558" height="288" rx="14"/>
+<text class="kicker" x="50" y="432">03 · +DFLASH2 · PREFIX CACHE OFF · CONC = 8</text>
+<text class="ct" x="50" y="452">8x Concurrent Decode (Total tok/s)</text>
+<text class="dir" x="572" y="452" text-anchor="end">higher is better</text>
+<polygon points="54,469.2 57.8,473.0 54,476.8 50.2,473.0" fill="var(--indigo)"/>
+<text class="row-hi" x="66" y="476.5">genie+df2</text>
+<rect class="track" x="254" y="467.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="467.5" width="228" height="11" rx="3.5" fill="var(--indigo)"/>
+<text class="val-hi" x="572" y="476.5" text-anchor="end">428.1 tok/s</text>
+<polygon points="54,489.2 57.8,493.0 54,496.8 50.2,493.0" fill="var(--indigo)"/>
+<text class="row-hi" x="66" y="496.5">genie+df2 (splash config)</text>
+<rect class="track" x="254" y="487.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="487.5" width="222" height="11" rx="3.5" fill="var(--indigo)" opacity="0.80"/>
+<text class="val-hi" x="572" y="496.5" text-anchor="end">417.0 tok/s</text>
+<polygon points="54,509.2 57.8,513.0 54,516.8 50.2,513.0" fill="var(--indigo)"/>
+<text class="row" x="66" y="516.5">splash+df2</text>
+<rect class="track" x="254" y="507.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="507.5" width="212" height="11" rx="3.5" fill="var(--slate)"/>
+<text class="val" x="572" y="516.5" text-anchor="end">397.2 tok/s</text>
+<polygon points="54,529.2 57.8,533.0 54,536.8 50.2,533.0" fill="var(--indigo)"/>
+<text class="row" x="66" y="536.5">splash+df2 (genie config)</text>
+<rect class="track" x="254" y="527.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="527.5" width="198" height="11" rx="3.5" fill="var(--slate)" opacity="0.78"/>
+<text class="val" x="572" y="536.5" text-anchor="end">370.8 tok/s</text>
+<polygon points="54,549.2 57.8,553.0 54,556.8 50.2,553.0" fill="var(--indigo)"/>
+<text class="row-hi" x="66" y="556.5">genie</text>
+<rect class="track" x="254" y="547.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="547.5" width="158" height="11" rx="3.5" fill="var(--indigo)" opacity="0.64"/>
+<text class="val-hi" x="572" y="556.5" text-anchor="end">296.2 tok/s</text>
+<circle cx="54" cy="573.0" r="3.3" fill="var(--teal)"/>
+<text class="row-hi" x="66" y="576.5">genie</text>
+<rect class="track" x="254" y="567.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="567.5" width="86" height="11" rx="3.5" fill="var(--teal)"/>
+<text class="val-hi" x="572" y="576.5" text-anchor="end">162.3 tok/s</text>
+<circle cx="54" cy="593.0" r="3.3" fill="var(--teal)"/>
+<text class="row-hi" x="66" y="596.5">genie+df2</text>
+<rect class="track" x="254" y="587.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="587.5" width="85" height="11" rx="3.5" fill="var(--teal)" opacity="0.74"/>
+<text class="val-hi" x="572" y="596.5" text-anchor="end">159.8 tok/s</text>
+<circle cx="54" cy="613.0" r="3.3" fill="var(--teal)"/>
+<text class="row" x="66" y="616.5">llama.cpp</text>
+<rect class="track" x="254" y="607.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="607.5" width="46" height="11" rx="3.5" fill="var(--amber)" opacity="0.78"/>
+<text class="val" x="572" y="616.5" text-anchor="end">85.4 tok/s</text>
+<circle cx="54" cy="633.0" r="3.3" fill="var(--teal)"/>
+<text class="row" x="66" y="636.5">mlx-dspark+df2</text>
+<rect class="track" x="254" y="627.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="627.5" width="33" height="11" rx="3.5" fill="var(--slate)" opacity="0.64"/>
+<text class="val" x="572" y="636.5" text-anchor="end">61.4 tok/s</text>
+<polygon points="54,649.2 57.8,653.0 54,656.8 50.2,653.0" fill="var(--indigo)"/>
+<text class="row" x="66" y="656.5">mlx-dspark+df2</text>
+<rect class="track" x="254" y="647.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="647.5" width="18" height="11" rx="3.5" fill="var(--slate)" opacity="0.54"/>
+<text class="val" x="572" y="656.5" text-anchor="end">34.4 tok/s</text>
+<text class="note" x="50" y="684">◆ genie+df2 #1 (+15% splash genie cfg) · ● genie #1 base (162.3) &amp; +df2 (159.8)</text>
+
+<!-- Card 4: Single-Request Decode (tok/s) -->
+<rect class="box" x="610" y="410" width="558" height="288" rx="14"/>
+<text class="kicker" x="628" y="432">04 · +DFLASH2 · PREFIX CACHE OFF · CONC = 1</text>
+<text class="ct" x="628" y="452">Single-Request Decode (tok/s)</text>
+<text class="dir" x="1150" y="452" text-anchor="end">higher is better</text>
+<polygon points="632,469.2 635.8,473.0 632,476.8 628.2,473.0" fill="var(--indigo)"/>
+<text class="row" x="644" y="476.5">splash+df2 (genie config)</text>
+<rect class="track" x="832" y="467.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="467.5" width="228" height="11" rx="3.5" fill="var(--slate)" opacity="0.78"/>
+<text class="val" x="1150" y="476.5" text-anchor="end">131.8 tok/s</text>
+<polygon points="632,489.2 635.8,493.0 632,496.8 628.2,493.0" fill="var(--indigo)"/>
+<text class="row" x="644" y="496.5">splash+df2</text>
+<rect class="track" x="832" y="487.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="487.5" width="227" height="11" rx="3.5" fill="var(--slate)"/>
+<text class="val" x="1150" y="496.5" text-anchor="end">131.0 tok/s</text>
+<polygon points="632,509.2 635.8,513.0 632,516.8 628.2,513.0" fill="var(--indigo)"/>
+<text class="row-hi" x="644" y="516.5">genie+df2</text>
+<rect class="track" x="832" y="507.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="507.5" width="222" height="11" rx="3.5" fill="var(--indigo)"/>
+<text class="val-hi" x="1150" y="516.5" text-anchor="end">128.3 tok/s</text>
+<polygon points="632,529.2 635.8,533.0 632,536.8 628.2,533.0" fill="var(--indigo)"/>
+<text class="row-hi" x="644" y="536.5">genie+df2 (splash config)</text>
+<rect class="track" x="832" y="527.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="527.5" width="214" height="11" rx="3.5" fill="var(--indigo)" opacity="0.76"/>
+<text class="val-hi" x="1150" y="536.5" text-anchor="end">123.6 tok/s</text>
+<circle cx="632" cy="553.0" r="3.3" fill="var(--teal)"/>
+<text class="row-hi" x="644" y="556.5">genie+df2</text>
+<rect class="track" x="832" y="547.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="547.5" width="134" height="11" rx="3.5" fill="var(--teal)"/>
+<text class="val-hi" x="1150" y="556.5" text-anchor="end">77.6 tok/s</text>
+<polygon points="632,569.2 635.8,573.0 632,576.8 628.2,573.0" fill="var(--indigo)"/>
+<text class="row" x="644" y="576.5">mlx-dspark+df2</text>
+<rect class="track" x="832" y="567.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="567.5" width="120" height="11" rx="3.5" fill="var(--slate)" opacity="0.64"/>
+<text class="val" x="1150" y="576.5" text-anchor="end">69.6 tok/s</text>
+<circle cx="632" cy="593.0" r="3.3" fill="var(--teal)"/>
+<text class="row" x="644" y="596.5">mlx-dspark+df2</text>
+<rect class="track" x="832" y="587.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="587.5" width="112" height="11" rx="3.5" fill="var(--slate)" opacity="0.56"/>
+<text class="val" x="1150" y="596.5" text-anchor="end">64.7 tok/s</text>
+<polygon points="632,609.2 635.8,613.0 632,616.8 628.2,613.0" fill="var(--indigo)"/>
+<text class="row" x="644" y="616.5">llama.cpp</text>
+<rect class="track" x="832" y="607.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="607.5" width="84" height="11" rx="3.5" fill="var(--amber)"/>
+<text class="val" x="1150" y="616.5" text-anchor="end">48.6 tok/s</text>
+<circle cx="632" cy="633.0" r="3.3" fill="var(--teal)"/>
+<text class="row" x="644" y="636.5">llama.cpp</text>
+<rect class="track" x="832" y="627.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="627.5" width="55" height="11" rx="3.5" fill="var(--amber)" opacity="0.72"/>
+<text class="val" x="1150" y="636.5" text-anchor="end">31.9 tok/s</text>
+<text class="note" x="628" y="684">Shared BF16 drafter across all bars; optional FP8 drafter hits 136.2 on ◆ genie</text>
+
+<!-- Card 5: Single-Image Cold TTFT (sec) -->
+<rect class="box" x="32" y="716" width="558" height="268" rx="14"/>
+<text class="kicker" x="50" y="738">05 · VLM COLD (1024x1024) · CONC = 1</text>
+<text class="ct" x="50" y="758">Single-Image Cold TTFT (sec)</text>
+<text class="dir" x="572" y="758" text-anchor="end">lower is better</text>
+<polygon points="54,775.2 57.8,779.0 54,782.8 50.2,779.0" fill="var(--indigo)"/>
+<text class="row-hi" x="66" y="782.5">genie+df2 (splash config)</text>
+<rect class="track" x="254" y="773.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="773.5" width="29" height="11" rx="3.5" fill="var(--indigo)"/>
+<text class="val-hi" x="572" y="782.5" text-anchor="end">0.28 s</text>
+<polygon points="54,795.2 57.8,799.0 54,802.8 50.2,799.0" fill="var(--indigo)"/>
+<text class="row-hi" x="66" y="802.5">genie</text>
+<rect class="track" x="254" y="793.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="793.5" width="31" height="11" rx="3.5" fill="var(--indigo)" opacity="0.80"/>
+<text class="val-hi" x="572" y="802.5" text-anchor="end">0.31 s</text>
+<polygon points="54,815.2 57.8,819.0 54,822.8 50.2,819.0" fill="var(--indigo)"/>
+<text class="row-hi" x="66" y="822.5">genie+df2</text>
+<rect class="track" x="254" y="813.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="813.5" width="31" height="11" rx="3.5" fill="var(--indigo)" opacity="0.66"/>
+<text class="val-hi" x="572" y="822.5" text-anchor="end">0.31 s</text>
+<polygon points="54,835.2 57.8,839.0 54,842.8 50.2,839.0" fill="var(--indigo)"/>
+<text class="row" x="66" y="842.5">splash+df2 (genie config)</text>
+<rect class="track" x="254" y="833.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="833.5" width="32" height="11" rx="3.5" fill="var(--slate)" opacity="0.78"/>
+<text class="val" x="572" y="842.5" text-anchor="end">0.31 s</text>
+<polygon points="54,855.2 57.8,859.0 54,862.8 50.2,859.0" fill="var(--indigo)"/>
+<text class="row" x="66" y="862.5">splash+df2</text>
+<rect class="track" x="254" y="853.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="853.5" width="32" height="11" rx="3.5" fill="var(--slate)"/>
+<text class="val" x="572" y="862.5" text-anchor="end">0.31 s</text>
+<circle cx="54" cy="879.0" r="3.3" fill="var(--teal)"/>
+<text class="row-hi" x="66" y="882.5">genie</text>
+<rect class="track" x="254" y="873.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="873.5" width="98" height="11" rx="3.5" fill="var(--teal)"/>
+<text class="val-hi" x="572" y="882.5" text-anchor="end">0.96 s</text>
+<circle cx="54" cy="899.0" r="3.3" fill="var(--teal)"/>
+<text class="row-hi" x="66" y="902.5">genie+df2</text>
+<rect class="track" x="254" y="893.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="893.5" width="101" height="11" rx="3.5" fill="var(--teal)" opacity="0.74"/>
+<text class="val-hi" x="572" y="902.5" text-anchor="end">0.99 s</text>
+<polygon points="54,915.2 57.8,919.0 54,922.8 50.2,919.0" fill="var(--indigo)"/>
+<text class="row" x="66" y="922.5">llama.cpp</text>
+<rect class="track" x="254" y="913.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="913.5" width="131" height="11" rx="3.5" fill="var(--amber)"/>
+<text class="val" x="572" y="922.5" text-anchor="end">1.29 s</text>
+<circle cx="54" cy="939.0" r="3.3" fill="var(--teal)"/>
+<text class="row" x="66" y="942.5">llama.cpp</text>
+<rect class="track" x="254" y="933.5" width="232" height="11" rx="3.5"/>
+<rect x="254" y="933.5" width="228" height="11" rx="3.5" fill="var(--amber)" opacity="0.72"/>
+<text class="val" x="572" y="942.5" text-anchor="end">2.23 s</text>
+<text class="note" x="50" y="970">◆ genie #1 (0.28 s, Reuse T2 95 ms) · ● genie M2U (0.96 s) beats ◆ llama (1.29 s)</text>
+
+<!-- Card 6: 8x Different-Image Throughput (agg tok/s) -->
+<rect class="box" x="610" y="716" width="558" height="268" rx="14"/>
+<text class="kicker" x="628" y="738">06 · VLM COLD (1024x1024) · CONC = 8</text>
+<text class="ct" x="628" y="758">8x Different-Image Throughput (agg tok/s)</text>
+<text class="dir" x="1150" y="758" text-anchor="end">higher is better</text>
+<polygon points="632,775.2 635.8,779.0 632,782.8 628.2,779.0" fill="var(--indigo)"/>
+<text class="row-hi" x="644" y="782.5">genie+df2 (splash config)</text>
+<rect class="track" x="832" y="773.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="773.5" width="228" height="11" rx="3.5" fill="var(--indigo)"/>
+<text class="val-hi" x="1150" y="782.5" text-anchor="end">145.6 tok/s</text>
+<polygon points="632,795.2 635.8,799.0 632,802.8 628.2,799.0" fill="var(--indigo)"/>
+<text class="row-hi" x="644" y="802.5">genie+df2</text>
+<rect class="track" x="832" y="793.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="793.5" width="219" height="11" rx="3.5" fill="var(--indigo)" opacity="0.80"/>
+<text class="val-hi" x="1150" y="802.5" text-anchor="end">140.1 tok/s</text>
+<polygon points="632,815.2 635.8,819.0 632,822.8 628.2,819.0" fill="var(--indigo)"/>
+<text class="row-hi" x="644" y="822.5">genie</text>
+<rect class="track" x="832" y="813.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="813.5" width="170" height="11" rx="3.5" fill="var(--indigo)" opacity="0.66"/>
+<text class="val-hi" x="1150" y="822.5" text-anchor="end">108.7 tok/s</text>
+<polygon points="632,835.2 635.8,839.0 632,842.8 628.2,839.0" fill="var(--indigo)"/>
+<text class="row" x="644" y="842.5">splash+df2</text>
+<rect class="track" x="832" y="833.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="833.5" width="153" height="11" rx="3.5" fill="var(--slate)"/>
+<text class="val" x="1150" y="842.5" text-anchor="end">97.4 tok/s</text>
+<polygon points="632,855.2 635.8,859.0 632,862.8 628.2,859.0" fill="var(--indigo)"/>
+<text class="row" x="644" y="862.5">splash+df2 (genie config)</text>
+<rect class="track" x="832" y="853.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="853.5" width="150" height="11" rx="3.5" fill="var(--slate)" opacity="0.78"/>
+<text class="val" x="1150" y="862.5" text-anchor="end">96.0 tok/s</text>
+<circle cx="632" cy="879.0" r="3.3" fill="var(--teal)"/>
+<text class="row-hi" x="644" y="882.5">genie</text>
+<rect class="track" x="832" y="873.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="873.5" width="76" height="11" rx="3.5" fill="var(--teal)"/>
+<text class="val-hi" x="1150" y="882.5" text-anchor="end">48.3 tok/s</text>
+<polygon points="632,895.2 635.8,899.0 632,902.8 628.2,899.0" fill="var(--indigo)"/>
+<text class="row" x="644" y="902.5">llama.cpp</text>
+<rect class="track" x="832" y="893.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="893.5" width="71" height="11" rx="3.5" fill="var(--amber)"/>
+<text class="val" x="1150" y="902.5" text-anchor="end">45.1 tok/s</text>
+<circle cx="632" cy="919.0" r="3.3" fill="var(--teal)"/>
+<text class="row-hi" x="644" y="922.5">genie+df2</text>
+<rect class="track" x="832" y="913.5" width="232" height="11" rx="3.5"/>
+<rect x="832" y="913.5" width="66" height="11" rx="3.5" fill="var(--teal)" opacity="0.74"/>
+<text class="val-hi" x="1150" y="922.5" text-anchor="end">42.0 tok/s</text>
+<text class="note" x="628" y="970">8x VLM reuse: ◆ genie+df2 487.1 (#1) · ● genie 151.5 tok/s (3.4x ◆ llama)</text>
+
+<!-- Bottom Summary Pills -->
+<rect class="box" x="32" y="1002" width="368" height="40" rx="10"/>
+<polygon points="52,1017 57,1022 52,1027 47,1022" fill="var(--indigo)"/>
+<text class="pill" x="68" y="1026">M5: #1 PF/MT/8x/VLM (12.6K MT · 428 8x · 146 VLM)</text>
+<rect class="box" x="416" y="1002" width="368" height="40" rx="10"/>
+<circle cx="436" cy="1022" r="4.2" fill="var(--teal)"/>
+<text class="pill" x="452" y="1026">M2U: #1 every suite · 162 8x · 4.7K MT · 152 VLM</text>
+<rect class="box" x="800" y="1002" width="368" height="40" rx="10"/>
+<polygon points="815,1017.5 819.5,1022 815,1026.5 810.5,1022" fill="var(--indigo)"/>
+<circle cx="825" cy="1022" r="3.6" fill="var(--teal)"/>
+<text class="pill" x="838" y="1026">Shared BF16 drafter · Dual-pool Radix · 100% greedy</text>
+</svg>
