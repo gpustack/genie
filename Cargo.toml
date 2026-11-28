@@ -7,6 +7,7 @@ members = [
     "crates/vision",
     "crates/sampling",
     "crates/server",
+    "crates/genie",
     "crates/models/qwen3_5",
     "crates/models/dflash2",
     "crates/models/ane",

@@ -1,0 +1,5469 @@
+//! The `genie` command line.
+//!
+//! `generate` runs a real text continuation on the Metal device: it opens a
+//! quantized weight directory, tokenizes a prompt, and writes the greedy
+//! continuation to standard output.
+//!
+//! `serve` opens the same directory once and serves the minimal
+//! OpenAI-compatible text API on a local socket. `Engine::open` loads the
+//! resident weights; if the directory cannot be opened the command reports
+//! the engine's own error rather than serving a stub.
+//!
+//! Sampling in `generate` is greedy and only greedy. `--max-tokens` bounds
+//! the run, so the command always terminates. Other sampling parameters are
+//! not implemented, and the command does not pretend otherwise.
+
+mod adapter;
+mod hub;
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use metal::attribution::{instrument, ForwardKind};
+use metal::kv_pool::{KvFormat, DEFAULT_KV_PAGE_SIZE};
+use qwen3_5::model::{Model, BLOCK_ROWS_LIMIT};
+use qwen3_5::tokenizer::Tokenizer;
+use tokio_util::sync::CancellationToken;
+use vision::decode::{decoded_cost, probe_file, SourceDimensions};
+use vision::geometry::PatchGeometry;
+use vision::limits::{InputKind, LimitError, MAX_MERGED_TOKENS, SAMPLE_FPS};
+use vision::VisualPlan;
+
+const USAGE: &str = "\
+genie --version
+
+  --version   the version of this binary and the digest of the kernel library
+               it carries
+
+genie generate (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
+                  --prompt <text> [--max-tokens <n>] [--context <n|auto>]
+                  [--speculative <dir> | --speculative-hf <owner/repo[/subdir][@rev]> | --no-speculative]
+                  [--image <path> ...] [--frames <directory> ...]
+
+  --model       a directory holding index.json (or an mlx-community 4-bit
+                group-64 layout), the shards it names, config.json and
+                tokenizer.json of one quantized model
+  --model-hf    Hugging Face Hub repo (and optional /subdir and @revision)
+                downloaded into the standard HF Hub cache via hf-hub/Xet;
+                mutually exclusive with --model (env: GENIE_MODEL_HF)
+  --prompt      the text to continue
+  --max-tokens  how many tokens to generate; defaults to 32 and is required
+                to be at least 1
+  --context     how many tokens the caches hold, or \"auto\" (default: auto,
+                UMA-aware and 1024-aligned)
+  --kv-format   full-attention KV cache precision: bf16 (default), int8, or fp32;
+                Gated DeltaNet states always stay fp32
+  --activation-format
+                prefill intermediate activation precision: bf16 (default), int8,
+                auto, or fp32; residual stream, RMSNorm, and GDN states stay fp32
+  --kv-pool-bytes explicit byte ceiling for the unified Metal KV page pool
+  --no-ane-accelerate
+                disable the Neural Engine prefill lane (frozen once at startup:
+                auto-calibrated on Apple9+ dense models when net gain >= 5% and
+                UMA headroom holds, pure GPU on Apple7/8 and sparse-MoE models).
+                `GENIE_ANE_SHARE` overrides the ANE channel units; see docs/serve.md
+  --image       a PNG, JPEG or WebP file planned as one image. Give it more
+                than once for several images; the request admits at most 16
+  --frames      a directory of image files, read in byte order of file name
+                and planned as one frame sequence. Give it more than once for
+                several sequences, and note the sampled-frame budget is
+                counted over the whole request. A frame file carries no time
+                of its own, so frames are placed at the processor's own 2 fps
+                and every frame on disk is kept
+
+  A visual request reports its plan on standard error before anything is
+  loaded: one line per asset, then one line for the request. An over-limit
+  plan is refused by name, naming the limit and the demand, and nothing is
+  loaded and no inference runs. The plan is computed from each file's header
+  alone; reporting it decodes no pixels.
+
+genie serve (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
+               [--host <addr>] [--port <n>] [--context <n|auto>] [--concurrency <n>]
+
+  --model            the same directory, loaded once and kept resident
+  --model-hf         Hugging Face Hub repo (and optional /subdir and @revision)
+                     downloaded into the standard HF Hub cache via hf-hub/Xet;
+                     mutually exclusive with --model (env: GENIE_MODEL_HF)
+  --host             the address to bind; defaults to 127.0.0.1
+  --port             the port to bind; defaults to 8000
+  --context          how many tokens the caches hold, or \"auto\" (default: auto,
+                     UMA-aware and 1024-aligned)
+  --kv-format        full-attention KV cache precision: bf16 (default), int8,
+                     or fp32; Gated DeltaNet states always stay fp32
+  --activation-format
+                     prefill intermediate activation precision: bf16 (default),
+                     int8, auto, or fp32; residual stream, RMSNorm, and GDN stay fp32
+  --cached-state-format
+                     prefix cache Gated DeltaNet recurrent snapshot format:
+                     exact (default, bf16) or int8 (block-32 int8 + bf16 scale)
+  --kv-pool-bytes    explicit byte ceiling for the unified Metal KV page pool;
+                     auto-sized by default
+  --no-ane-accelerate
+                     disable the Neural Engine prefill lane above for resident
+                     prefills (Apple9+ auto-calibrated on dense models; pure GPU
+                     on Apple7/8 and sparse-MoE)
+  --no-gpu-keepalive
+                     disable the 250 ms idle GPU residency keep-alive heartbeat
+                     (on by default in serve to prevent macOS AGX unwiring stalls)
+  --concurrency      maximum concurrent active/prefilling requests (>= 1;
+                     defaults to 8)
+  --no-generation-config
+                     skip the model's generation_config.json and use neutral
+                     sampling defaults
+
+  Speculative decoding auto-loads `<model>/speculator/` when present (with a
+  `config.json`) unless `--no-speculative` is set, or uses an explicit
+  `--speculative <dir>`. If an auto-discovered speculator fails to load or
+  does not fit with headroom, Genie logs a warning and continues without it.
+
+  The drafter loads only when its resident set fits the device alongside the
+  target with headroom to spare. When it does not fit, it is never loaded, the
+  feature stays off, and the reason is logged with the bytes needed and the
+  bytes available. GENIE_SPEC_FORCE=1 forces that gate open for a
+  measurement leg; it overrides the gate and nothing else.
+
+  --speculative <dir>         explicit drafter directory (overrides auto-discovery)
+  --speculative-hf <repo>     Hugging Face Hub drafter (<owner/repo[/subdir][@rev]>)
+                              downloaded into the standard HF Hub cache (env:
+                              GENIE_SPECULATIVE_HF; mutually exclusive with
+                              --speculative and --no-speculative)
+  --no-speculative            disable `<model>/speculator/` auto-discovery
+  --speculative-auto          let the policy decide within this session rather
+                              than running on every request; the default without
+                              this flag is on
+  --speculative-min-proposals how many proposals a walk must yield before its
+                              block is kept at all; defaults to 1
+  --speculative-max-proposals upper bound on draft proposals verified per round
+                              (clamped to the drafter's block_size - 1)
+  --speculative-lookup-window how many tokens back the prompt-lookup fallback
+                              searches; defaults to 8
+  --speculative-confidence    stop the walk early below this confidence; unset by
+                              default, which runs the walk ungated
+
+Launch sampling overrides (a request beats these, these beat the model):
+  --temperature <f> --top-k <n> --top-p <f> --min-p <f>
+  --repetition-penalty <f> --presence-penalty <f> --frequency-penalty <f>
+  --suffix-repetition-length <n> --banned-tokens <id,id,...>
+
+Hot prefix cache (genie serve only; ON by default, disable with --no-prefix-cache):
+  --no-prefix-cache                  disable zero-copy radix prefix reuse and LPM
+                                     request scheduling
+  --prefix-cache-page-size <n>       tokens per physical KV page (default: 32)
+  --prefix-cache-hot-bytes <n>       byte ceiling for retained hot pages
+                                     (default: 25% of remaining UMA headroom, 1-16 GiB)
+  --prefix-cache-ttl-ms <n>          how long a page survives untouched in ms
+                                     (default: 600000)
+  --prefix-cache-peak-headroom <n>   transient bytes admitted above hot-bytes
+                                     (default: matches adaptive hot-bytes budget)
+  --prefix-cache-session-cap <n>     per-session ceiling (default: hot + headroom)
+  --prefix-cache-salt <text>         namespace salt (default: \"genie\")
+  --prefix-cache-cold-dir <path>     cold tier SSD directory (off unless set)
+  --prefix-cache-disk-quota <bytes>  cold tier SSD quota in bytes (default: 4 GiB)
+
+  Prefix caching runs automatically with adaptive defaults; every value flag can
+  be overridden individually unless --no-prefix-cache is set. The gated-delta
+  chunk is fixed at one token because this model advances that state one token
+  per forward.
+
+Environment variables:
+  Every CLI option above (except repeatable --image and --frames) can also be
+  supplied via its matching GENIE_<OPTION> environment variable (for example
+  --kv-format -> GENIE_KV_FORMAT, --no-prefix-cache -> GENIE_NO_PREFIX_CACHE=1).
+  Explicit CLI arguments always override environment variables.
+
+  Runtime domain variables (non-CLI):
+    GENIE_CACHE_DIR          cache directory override
+    GENIE_ANE_SHARE          ANE prefill channel share (blocks of 512)
+    GENIE_KERNEL_DISABLE     comma-separated kernel/path disable list
+    GENIE_SPEC_FORCE         set to 1 to bypass the drafter memory gate
+    GENIE_TRACE_PROBE        when set, log probe/timing/group trace to stderr
+    GENIE_TRACE_ATTRIBUTION  <path> | split:<path> | kernel:<path>
+    HF_TOKEN / HF_HOME / HF_HUB_CACHE / HF_ENDPOINT / HF_HUB_OFFLINE
+                             standard Hugging Face Hub download settings
+";
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    match run(&arguments) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("genie: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The version of this binary and the digest of the kernel library it carries.
+///
+/// The version is the one the crate manifest declares, so the binary, the
+/// artifact's file name and the generated `@gpustack/genie` npm package all read the same
+/// string. The digest is the SHA-256 of the metallib bytes this binary
+/// embeds, computed by the `metal` crate's own digest function: the crate
+/// that embeds the bytes owns the rule that describes them.
+///
+/// The report touches no device, so it answers on a machine with no GPU and
+/// on a machine with no repository tree.
+fn version_report() -> String {
+    let digest = metal::identity::metallib_digest();
+    format!(
+        "genie {}\nmetallib sha256 {}\napple8-mlp metallib sha256 {}",
+        env!("CARGO_PKG_VERSION"),
+        metal::identity::digest_hex(&digest),
+        metal::identity::sha256_hex(metal::metallib::FUSED_MLP_METALLIB),
+    )
+}
+
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * 1024 * 1024;
+const AUTO_CONTEXT_ALIGN: usize = 1024;
+const AUTO_CONTEXT_CAP: usize = 131_072;
+const DEFAULT_PREFIX_CACHE_TTL_MS: u64 = 600_000;
+
+/// Subcommand mode controlling the KV pool multiplier for auto-context sizing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoContextMode {
+    Generate,
+    Serve,
+}
+
+/// Pure inputs for UMA-aware automatic `--context` calculation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AutoContextInput {
+    total_uma_bytes: u64,
+    working_set_bytes: u64,
+    model_weight_bytes: u64,
+    drafter_weight_bytes: u64,
+    max_position_embeddings: usize,
+    full_attention_layers: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    kv_format: KvFormat,
+    gdn_layers: usize,
+    gdn_state_bytes_per_layer: u64,
+    concurrency: usize,
+    prefix_cache_enabled: bool,
+    mode: AutoContextMode,
+}
+
+/// Resolved automatic `--context` and adaptive prefix-cache budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AutoContextDecision {
+    context: usize,
+    usable_uma_bytes: u64,
+    remaining_bytes: u64,
+    kv_bytes_per_token: u64,
+    prefix_cache_budget_bytes: u64,
+}
+
+/// Compute a 1024-aligned context capacity and adaptive prefix-cache budget from
+/// host UMA headroom, model weight footprint, and architecture geometry.
+fn resolve_auto_context(input: AutoContextInput) -> AutoContextDecision {
+    let uma_three_quarters = ((u128::from(input.total_uma_bytes) * 3) / 4) as u64;
+    let usable_uma_bytes = if input.total_uma_bytes == 0 {
+        input.working_set_bytes
+    } else if input.working_set_bytes == 0 {
+        uma_three_quarters
+    } else {
+        input.working_set_bytes.min(uma_three_quarters)
+    };
+
+    let os_reserve = (input.total_uma_bytes / 10).max(2 * GIB);
+    let scratch_reserve = 512 * MIB;
+    let gdn_bytes = (input.concurrency as u64)
+        .saturating_mul(input.gdn_layers as u64)
+        .saturating_mul(input.gdn_state_bytes_per_layer);
+    let fixed_bytes = input
+        .model_weight_bytes
+        .saturating_add(input.drafter_weight_bytes)
+        .saturating_add(gdn_bytes)
+        .saturating_add(scratch_reserve)
+        .saturating_add(os_reserve);
+    let remaining_bytes = usable_uma_bytes.saturating_sub(fixed_bytes);
+    let prefix_cache_budget_bytes = (remaining_bytes / 4).clamp(GIB, 16 * GIB);
+
+    let max_pos = if input.max_position_embeddings == 0 {
+        AUTO_CONTEXT_CAP
+    } else {
+        input.max_position_embeddings
+    };
+    let cap = max_pos.min(AUTO_CONTEXT_CAP);
+
+    let kv_bytes_per_token = (input.full_attention_layers as u64)
+        .saturating_mul(2)
+        .saturating_mul(input.kv_heads as u64)
+        .saturating_mul(input.head_dim as u64)
+        .saturating_mul(input.kv_format.element_bytes() as u64);
+
+    let context = if cap < AUTO_CONTEXT_ALIGN {
+        cap.max(1)
+    } else if input.full_attention_layers == 0 || kv_bytes_per_token == 0 {
+        (cap / AUTO_CONTEXT_ALIGN) * AUTO_CONTEXT_ALIGN
+    } else {
+        let pool_factor: u64 = match (input.mode, input.prefix_cache_enabled) {
+            (AutoContextMode::Generate, _) => 1,
+            (AutoContextMode::Serve, false) => 2,
+            (AutoContextMode::Serve, true) => 3,
+        };
+        let denom = kv_bytes_per_token.saturating_mul(pool_factor).max(1);
+        let raw_tokens = (remaining_bytes / denom).min(usize::MAX as u64) as usize;
+        let aligned = (raw_tokens / AUTO_CONTEXT_ALIGN) * AUTO_CONTEXT_ALIGN;
+        let upper = (cap / AUTO_CONTEXT_ALIGN) * AUTO_CONTEXT_ALIGN;
+        aligned.clamp(AUTO_CONTEXT_ALIGN, upper)
+    };
+
+    AutoContextDecision {
+        context,
+        usable_uma_bytes,
+        remaining_bytes,
+        kv_bytes_per_token,
+        prefix_cache_budget_bytes,
+    }
+}
+
+/// FP32 recurrent + convolution state footprint per Gated DeltaNet layer.
+fn gdn_state_bytes_per_layer(text: &qwen3_5::config::TextConfig) -> u64 {
+    let recurrent = (text.linear_num_value_heads as u64)
+        .saturating_mul(text.linear_key_head_dim as u64)
+        .saturating_mul(text.linear_value_head_dim as u64)
+        .saturating_mul(4);
+    let conv_history = text.linear_conv_kernel_dim.saturating_sub(1) as u64;
+    let conv = (text.conv_dim() as u64)
+        .saturating_mul(conv_history)
+        .saturating_mul(4);
+    recurrent.saturating_add(conv)
+}
+
+/// Total safetensors weight bytes in `directory`, falling back to `index.json`
+/// or `model.safetensors.index.json` `metadata.total_size` when shards are absent.
+fn directory_weight_bytes(directory: &Path) -> u64 {
+    let mut shard_sum = 0u64;
+    if let Ok(entries) = std::fs::read_dir(directory) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("safetensors") {
+                if let Ok(meta) = std::fs::metadata(&path) {
+                    if meta.is_file() {
+                        shard_sum = shard_sum.saturating_add(meta.len());
+                    }
+                }
+            }
+        }
+    }
+    if shard_sum > 0 {
+        return shard_sum;
+    }
+    for index_name in ["index.json", "model.safetensors.index.json"] {
+        if let Ok(doc) = std::fs::read_to_string(directory.join(index_name)) {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&doc) {
+                if let Some(total) = value
+                    .get("metadata")
+                    .and_then(|meta| meta.get("total_size"))
+                    .and_then(serde_json::Value::as_u64)
+                {
+                    return total;
+                }
+            }
+        }
+    }
+    0
+}
+
+/// Detect whether `directory/config.json` declares an `Inkling2Loop` checkpoint.
+fn is_inkling2_model(directory: &Path) -> bool {
+    let Ok(doc) = std::fs::read_to_string(directory.join("config.json")) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&doc) else {
+        return false;
+    };
+    let top_type = val.get("model_type").and_then(serde_json::Value::as_str);
+    if matches!(
+        top_type,
+        Some(inkling2::MODEL_TYPE | inkling2::TEXT_MODEL_TYPE)
+    ) {
+        return true;
+    }
+    let text_type = val
+        .get("text_config")
+        .and_then(|t| t.get("model_type"))
+        .and_then(serde_json::Value::as_str);
+    matches!(
+        text_type,
+        Some(inkling2::MODEL_TYPE | inkling2::TEXT_MODEL_TYPE)
+    )
+}
+
+/// Probe host UMA limits and checkpoint metadata to build an [`AutoContextInput`].
+fn probe_auto_context_input(
+    model_dir: &Path,
+    drafter_dir: Option<&Path>,
+    kv_format: KvFormat,
+    concurrency: usize,
+    prefix_cache_enabled: bool,
+    mode: AutoContextMode,
+) -> Result<AutoContextInput, String> {
+    let document = std::fs::read_to_string(model_dir.join("config.json"))
+        .map_err(|error| format!("cannot read the model's config: {error}"))?;
+
+    let total_uma_bytes = metal::os::total_memory_bytes().unwrap_or(0);
+    let working_set_bytes = metal::nn::Device::open(&[])
+        .ok()
+        .map(|device| device.recommended_max_working_set_bytes())
+        .unwrap_or_else(|| ((u128::from(total_uma_bytes) * 3) / 4) as u64);
+
+    if is_inkling2_model(model_dir) {
+        let cfg = inkling2::Inkling2Config::from_json(&document)
+            .map_err(|error| format!("cannot use the model's config: {error}"))?;
+        let schedule = cfg
+            .loop_schedule()
+            .map_err(|error| format!("cannot use the model's loop schedule: {error}"))?;
+        let total_visits = schedule
+            .total_virtual_layers()
+            .map_err(|error| format!("cannot use the model's loop schedule: {error}"))?;
+        let global_visits = (0..total_visits)
+            .filter(|&v| {
+                schedule
+                    .physical_layer(v)
+                    .map(|p| !cfg.text.is_local_layer(p))
+                    .unwrap_or(false)
+            })
+            .count();
+        let local_visits = total_visits.saturating_sub(global_visits);
+        let swa_bytes_per_visit = (cfg.text.sliding_window_size as u64)
+            .saturating_mul(2)
+            .saturating_mul(cfg.text.kv_dim() as u64)
+            .saturating_mul(4);
+        let sconv_slots = (cfg.text.sconv_kernel_size + 16) as u64;
+        let sconv_bytes_per_visit = sconv_slots
+            .saturating_mul((2 * cfg.text.kv_dim() + 2 * cfg.text.hidden_size) as u64)
+            .saturating_mul(4);
+        return Ok(AutoContextInput {
+            total_uma_bytes,
+            working_set_bytes,
+            model_weight_bytes: directory_weight_bytes(model_dir),
+            drafter_weight_bytes: drafter_dir.map_or(0, directory_weight_bytes),
+            max_position_embeddings: cfg.text.model_max_length,
+            full_attention_layers: global_visits,
+            kv_heads: cfg.text.num_key_value_heads,
+            head_dim: cfg.text.head_dim,
+            kv_format: KvFormat::Fp32,
+            gdn_layers: local_visits,
+            gdn_state_bytes_per_layer: swa_bytes_per_visit.saturating_add(sconv_bytes_per_visit),
+            concurrency,
+            prefix_cache_enabled,
+            mode,
+        });
+    }
+
+    let cfg = qwen3_5::config::Config::from_json(&document)
+        .map_err(|error| format!("cannot use the model's config: {error}"))?;
+
+    let full_attention_layers = cfg.text.full_attention_count();
+    let gdn_layers = cfg
+        .text
+        .num_hidden_layers
+        .saturating_sub(full_attention_layers);
+    Ok(AutoContextInput {
+        total_uma_bytes,
+        working_set_bytes,
+        model_weight_bytes: directory_weight_bytes(model_dir),
+        drafter_weight_bytes: drafter_dir.map_or(0, directory_weight_bytes),
+        max_position_embeddings: cfg.text.max_position_embeddings,
+        full_attention_layers,
+        kv_heads: cfg.text.num_key_value_heads,
+        head_dim: cfg.text.head_dim,
+        kv_format,
+        gdn_layers,
+        gdn_state_bytes_per_layer: gdn_state_bytes_per_layer(&cfg.text),
+        concurrency,
+        prefix_cache_enabled,
+        mode,
+    })
+}
+
+/// Format the concise single-line startup summary emitted to stderr on auto-sizing.
+fn format_auto_context_summary(input: &AutoContextInput, decision: &AutoContextDecision) -> String {
+    let uma_bytes = if input.total_uma_bytes > 0 {
+        input.total_uma_bytes
+    } else {
+        input.working_set_bytes
+    };
+    let total_weights = input
+        .model_weight_bytes
+        .saturating_add(input.drafter_weight_bytes);
+    format!(
+        "genie: auto context={} (UMA {:.1} GiB, weights {:.1} GiB, KV {:.1} KiB/tok, {}, concurrency {})",
+        decision.context,
+        uma_bytes as f64 / GIB as f64,
+        total_weights as f64 / GIB as f64,
+        decision.kv_bytes_per_token as f64 / 1024.0,
+        input.kv_format,
+        input.concurrency,
+    )
+}
+
+/// Return a pre-load warning when model weights alone exceed host UMA or
+/// Metal's recommended GPU working set so users get clear feedback before
+/// heavy swapping or a Metal buffer allocation failure.
+fn format_uma_weight_warning(
+    input: &AutoContextInput,
+    decision: &AutoContextDecision,
+) -> Option<String> {
+    if input.model_weight_bytes == 0 {
+        return None;
+    }
+    let total_weights = input
+        .model_weight_bytes
+        .saturating_add(input.drafter_weight_bytes);
+    if input.total_uma_bytes > 0 && input.model_weight_bytes > input.total_uma_bytes {
+        return Some(format!(
+            "genie: warning: model weights ({:.1} GiB) exceed total host UMA ({:.1} GiB); loading will swap heavily or fail to allocate Metal buffers",
+            input.model_weight_bytes as f64 / GIB as f64,
+            input.total_uma_bytes as f64 / GIB as f64,
+        ));
+    }
+    let working_set = if input.working_set_bytes > 0 {
+        input.working_set_bytes
+    } else {
+        decision.usable_uma_bytes
+    };
+    if working_set > 0 && total_weights > working_set {
+        let uma_gib = if input.total_uma_bytes > 0 {
+            format!(
+                " of {:.1} GiB UMA",
+                input.total_uma_bytes as f64 / GIB as f64
+            )
+        } else {
+            String::new()
+        };
+        return Some(format!(
+            "genie: warning: model weights ({:.1} GiB) exceed recommended GPU working set ({:.1} GiB{}); inference may swap or fail to allocate Metal buffers",
+            total_weights as f64 / GIB as f64,
+            working_set as f64 / GIB as f64,
+            uma_gib,
+        ));
+    }
+    None
+}
+
+/// Resolve the effective context window (and optional adaptive prefix-cache
+/// budget) while emitting the startup UMA headroom warning whenever weights
+/// exceed host UMA or Metal's recommended GPU working set.
+fn resolve_context_and_warn(
+    explicit_context: Option<usize>,
+    model_dir: &Path,
+    drafter_dir: Option<&Path>,
+    kv_format: KvFormat,
+    concurrency: usize,
+    prefix_cache_enabled: bool,
+    mode: AutoContextMode,
+) -> Result<(usize, Option<u64>), String> {
+    match explicit_context {
+        Some(explicit) => {
+            let budget = probe_auto_context_input(
+                model_dir,
+                drafter_dir,
+                kv_format,
+                concurrency,
+                prefix_cache_enabled,
+                mode,
+            )
+            .ok()
+            .map(|input| {
+                let decision = resolve_auto_context(input);
+                if let Some(warning) = format_uma_weight_warning(&input, &decision) {
+                    eprintln!("{warning}");
+                }
+                decision.prefix_cache_budget_bytes
+            });
+            Ok((explicit, budget))
+        }
+        None => {
+            let input = probe_auto_context_input(
+                model_dir,
+                drafter_dir,
+                kv_format,
+                concurrency,
+                prefix_cache_enabled,
+                mode,
+            )?;
+            let decision = resolve_auto_context(input);
+            eprintln!("{}", format_auto_context_summary(&input, &decision));
+            if let Some(warning) = format_uma_weight_warning(&input, &decision) {
+                eprintln!("{warning}");
+            }
+            Ok((decision.context, Some(decision.prefix_cache_budget_bytes)))
+        }
+    }
+}
+
+/// Waiting intake queue capacity derived from `--concurrency` so short agent
+/// bursts queue cleanly while active GPU execution stays strictly bounded.
+fn serve_queue_capacity(concurrency: usize) -> usize {
+    concurrency.saturating_mul(4).max(16)
+}
+
+/// Parse `--context <n|auto>` (`None` selects automatic UMA-aware sizing).
+fn parse_context_arg(raw: &str) -> Result<Option<usize>, String> {
+    if raw.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    raw.parse::<usize>()
+        .map(Some)
+        .map_err(|_| "--context needs a number or \"auto\"".to_string())
+}
+
+/// Model or drafter weight source: either a local directory or a Hugging Face Hub repo spec.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ModelSource {
+    LocalDir(PathBuf),
+    HfRepo(hub::HfRepoSpec),
+}
+
+impl ModelSource {
+    fn hf_spec(&self) -> Option<&hub::HfRepoSpec> {
+        match self {
+            Self::LocalDir(_) => None,
+            Self::HfRepo(spec) => Some(spec),
+        }
+    }
+}
+
+/// Tracks a mutually exclusive local-path vs Hugging Face repo flag pair while
+/// keeping environment-derived values distinct from explicit CLI overrides.
+#[derive(Debug, Default)]
+struct ExclusiveSource {
+    env_local: Option<PathBuf>,
+    env_hf_raw: Option<String>,
+    cli_local: Option<PathBuf>,
+    cli_hf_raw: Option<String>,
+}
+
+impl ExclusiveSource {
+    fn set_local(&mut self, path: PathBuf, is_cli: bool) {
+        if is_cli {
+            self.cli_local = Some(path);
+        } else {
+            self.env_local = Some(path);
+        }
+    }
+
+    fn set_hf(&mut self, raw: String, is_cli: bool) {
+        if is_cli {
+            self.cli_hf_raw = Some(raw);
+        } else {
+            self.env_hf_raw = Some(raw);
+        }
+    }
+
+    fn resolve(
+        self,
+        local_flag: &str,
+        hf_flag: &str,
+        local_env: &str,
+        hf_env: &str,
+    ) -> Result<Option<ModelSource>, String> {
+        if self.cli_local.is_some() && self.cli_hf_raw.is_some() {
+            return Err(format!("{local_flag} and {hf_flag} cannot be combined"));
+        }
+        if let Some(path) = self.cli_local {
+            return Ok(Some(ModelSource::LocalDir(path)));
+        }
+        if let Some(raw) = self.cli_hf_raw {
+            let spec = hub::parse_hf_repo_spec(&raw).map_err(|err| format!("{hf_flag}: {err}"))?;
+            return Ok(Some(ModelSource::HfRepo(spec)));
+        }
+        if self.env_local.is_some() && self.env_hf_raw.is_some() {
+            return Err(format!(
+                "{local_env} and {hf_env} cannot both be set \
+                 ({local_flag} and {hf_flag} are mutually exclusive)"
+            ));
+        }
+        if let Some(path) = self.env_local {
+            return Ok(Some(ModelSource::LocalDir(path)));
+        }
+        if let Some(raw) = self.env_hf_raw {
+            let spec = hub::parse_hf_repo_spec(&raw).map_err(|err| format!("{hf_env}: {err}"))?;
+            return Ok(Some(ModelSource::HfRepo(spec)));
+        }
+        Ok(None)
+    }
+}
+
+/// The parsed command line.
+#[derive(Debug)]
+struct Options {
+    model: ModelSource,
+    prompt: String,
+    max_tokens: usize,
+    context: Option<usize>,
+    kv_format: KvFormat,
+    activation_format: engine::ActivationFormat,
+    cached_state_format: engine::CachedStateFormat,
+    kv_pool_bytes: Option<u64>,
+    /// Disable the startup-frozen Neural Engine prefill lane (`--no-ane-accelerate`).
+    disable_ane_accelerate: bool,
+    /// Optional speculative decoding flags for `genie generate`.
+    speculative: SpeculativeFlags,
+    /// The visual inputs, in the order the command line gave them. Empty is a
+    /// text-only request, which is the path this command took before visual
+    /// inputs existed.
+    visuals: Vec<VisualInput>,
+}
+
+fn run(arguments: &[String]) -> Result<(), String> {
+    let Some(first) = arguments.first() else {
+        return Err(format!("no subcommand given\n\n{USAGE}"));
+    };
+    if first == "--help" || first == "-h" {
+        print!("{USAGE}");
+        return Ok(());
+    }
+    if first == "--version" || first == "-V" {
+        println!("{}", version_report());
+        return Ok(());
+    }
+    if first == "serve" {
+        return serve_command(&arguments[1..]);
+    }
+    if first != "generate" {
+        return Err(format!("unknown subcommand '{first}'\n\n{USAGE}"));
+    }
+    let mut options = parse_with_env(&arguments[1..], env_lookup)?;
+
+    // Resolve any Hugging Face model/drafter specs via a single lightweight
+    // tokio runtime into the standard HF Hub cache before opening weights.
+    let drafter_hf_spec = if options.visuals.is_empty() {
+        options.speculative.drafter_hf.as_ref()
+    } else {
+        None
+    };
+    let (downloaded_model, downloaded_drafter) =
+        hub::download_hf_specs_blocking(options.model.hf_spec(), drafter_hf_spec)
+            .map_err(|err| err.to_string())?;
+    let model_dir = match (&options.model, downloaded_model) {
+        (ModelSource::LocalDir(path), _) => path.clone(),
+        (ModelSource::HfRepo(_), Some(path)) => path,
+        (ModelSource::HfRepo(_), None) => unreachable!("HF model spec must resolve to a path"),
+    };
+    if let Some(drafter_path) = downloaded_drafter {
+        options.speculative.drafter = Some(drafter_path);
+        options.speculative.drafter_hf = None;
+    }
+
+    // A visual command line is planned and reported before the tokenizer or the
+    // weights are touched, so an over-limit plan is refused without a model
+    // ever being loaded, and a plan inside the bounds says what it is before
+    // anything claims to have run it. A text-only request runs none of this.
+    if !options.visuals.is_empty() {
+        for line in plan_visuals(&options.visuals, patch_geometry(&model_dir)?)? {
+            eprintln!("genie: {line}");
+        }
+        return Err(refuse_visual_inference());
+    }
+
+    let tokenizer_document = std::fs::read_to_string(model_dir.join("tokenizer.json"))
+        .map_err(|error| format!("cannot read the tokenizer: {error}"))?;
+    let tokenizer = Tokenizer::from_json(&tokenizer_document)
+        .map_err(|error| format!("cannot use the tokenizer: {error}"))?;
+
+    let prompt = tokenizer
+        .encode(&options.prompt)
+        .map_err(|error| format!("cannot tokenize the prompt: {error}"))?;
+    if prompt.is_empty() {
+        return Err("the prompt produced no tokens".to_string());
+    }
+
+    let spec_config = options
+        .speculative
+        .clone()
+        .into_config_for_model(&model_dir)?;
+
+    if is_inkling2_model(&model_dir) {
+        return generate_inkling2(&model_dir, &options, &tokenizer, &prompt, spec_config);
+    }
+    if let Some(scfg) = spec_config {
+        return generate_via_engine(&model_dir, &options, Some(scfg));
+    }
+    if !options.speculative.disabled && qwen3_5::Weights::has_mtp_weights(&model_dir) {
+        return generate_via_engine(&model_dir, &options, None);
+    }
+
+    let model_label = match &options.model {
+        ModelSource::HfRepo(spec) => spec.to_string(),
+        ModelSource::LocalDir(_) => model_dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| model_dir.display().to_string()),
+    };
+    eprintln!(
+        "genie: loading {} layers from {}",
+        model_label,
+        model_dir.display()
+    );
+    let pool_pages = options.kv_pool_bytes.and_then(|bytes| {
+        let document = std::fs::read_to_string(model_dir.join("config.json")).ok()?;
+        let cfg = qwen3_5::config::Config::from_json(&document).ok()?;
+        let slot_bytes = metal::kv_pool::KvPoolLayout::new(
+            options.kv_format,
+            cfg.text.full_attention_count(),
+            DEFAULT_KV_PAGE_SIZE,
+            cfg.text.num_key_value_heads,
+            cfg.text.head_dim,
+        )
+        .ok()?
+        .slot_bytes();
+        (bytes as usize)
+            .checked_div(slot_bytes)
+            .map(|pages| pages.max(1))
+    });
+    let (context, _) = resolve_context_and_warn(
+        options.context,
+        &model_dir,
+        None,
+        options.kv_format,
+        1,
+        false,
+        AutoContextMode::Generate,
+    )?;
+    let startup_prefill_plan =
+        metal::nn::system_prefill_acceleration(options.disable_ane_accelerate);
+    let mut model = Model::open_with_kv(
+        &model_dir,
+        context,
+        if startup_prefill_plan == metal::routing::PrefillAccelerationPlan::Ane {
+            metal::ane_ffn::KERNELS
+        } else {
+            &[]
+        },
+        false,
+        options.kv_format,
+        DEFAULT_KV_PAGE_SIZE,
+        pool_pages,
+    )
+    .map_err(|error| format!("cannot open the model: {error}"))?;
+    model.set_activation_format(options.activation_format);
+    // Prefill acceleration is frozen once at startup from the device family,
+    // cached Roofline calibration, and `--no-ane-accelerate`. Any build,
+    // verify, or runtime failure retires the ANE lane for the process's life
+    // while generation continues on the GPU.
+    let prefill_summary = if options.disable_ane_accelerate {
+        engine::startup_log::PrefillAccelerationSummary::gpu_disabled_flag()
+    } else if qwen3_5::Weights::is_uzu_directory(&model_dir) {
+        engine::startup_log::PrefillAccelerationSummary::gpu_reason("rht-incoherence weights")
+    } else if model.device().prefill_acceleration(false)
+        != metal::routing::PrefillAccelerationPlan::Ane
+    {
+        engine::startup_log::PrefillAccelerationSummary::gpu_unsupported_family(
+            model.device().architecture(),
+        )
+    } else {
+        let outcome = ane::prefill::AnePrefillLane::install_auto(&mut model, Default::default());
+        engine::startup_log::PrefillAccelerationSummary::from_ane_outcome(&outcome)
+    };
+    engine::startup_log::StartupEntryLog {
+        device: engine::startup_log::DeviceSummary::from_device(model.device()),
+        model: engine::startup_log::ModelSummary {
+            model_type: qwen3_5::config::MODEL_TYPE.to_string(),
+            topology: engine::startup_log::ModelTopology::Dense,
+            context: model.context(),
+            concurrency: 1,
+        },
+        precision: engine::startup_log::PrecisionSummary {
+            weight_format: engine::startup_log::detect_weight_format(&model_dir),
+            kv_format: model.kv_format().to_string(),
+            activation_format: model.activation_format().to_string(),
+        },
+        prefill_acceleration: prefill_summary,
+        speculative: engine::startup_log::SpeculativeSummary::Off {
+            reason: if options.speculative.disabled {
+                "disabled (--no-speculative)".to_string()
+            } else {
+                "no drafter".to_string()
+            },
+        },
+        prefix_cache: engine::startup_log::PrefixCacheSummary::Off,
+    }
+    .emit();
+    eprintln!(
+        "genie: {} hidden, {} layers, {} full-attention every {} layers, kv={} ({:.1} MiB pool)",
+        model.config().hidden_size,
+        model.config().num_hidden_layers,
+        model.config().full_attention_count(),
+        model.config().full_attention_interval,
+        model.kv_format(),
+        model.kv_pool().total_bytes() as f64 / (1024.0 * 1024.0),
+    );
+
+    // The stop indices the model directory records (generation_config.json
+    // plus config.json), so generation stops cleanly on both Genie converted
+    // and mlx-community checkpoints.
+    let eos = stop_tokens(&model_dir);
+
+    let probe = std::env::var("GENIE_TRACE_PROBE").is_ok();
+    if probe {
+        eprintln!("genie: prompt tokens {prompt:?}");
+    }
+
+    // The prompt is fed in blocks, the way the server's prefill feeds it.
+    //
+    // A one-token forward reads every projection's whole weight for that one
+    // token, so a prompt of a thousand tokens reads the weights a thousand
+    // times over. The block reads them once for the block, and the block's
+    // rows are the grid's dimension rather than a register array.
+    //
+    // The prompt's last token is fed by the step below, and that step's
+    // prediction is the first generated one: the same token the one-token
+    // path produced, because the block prefill writes the same state and the
+    // same logits. `crates/models/qwen3_5/tests/block_prefill.rs` pins that.
+    let last = prompt.len() - 1;
+    let mut index = 0;
+    let mut blocks = 0usize;
+    while index < last {
+        let rows = prefill_rows(model.context(), model.position(), last - index);
+        if rows == 0 {
+            return Err(format!(
+                "the prompt could not be run: the context holds {} tokens and all of them are used",
+                model.context()
+            ));
+        }
+        label_forward(ForwardKind::PrefillBlock, rows);
+        let chunk = &prompt[index..index + rows];
+        if !model
+            .try_forward_prefill_state_only(chunk)
+            .map_err(|error| format!("the prompt could not be run: {error}"))?
+        {
+            model
+                .forward_block(chunk, |_, _| Ok(()))
+                .map_err(|error| format!("the prompt could not be run: {error}"))?;
+        }
+        index += rows;
+        blocks += 1;
+    }
+    if probe {
+        eprintln!("genie: the prompt was fed in {blocks} blocks");
+    }
+    label_forward(ForwardKind::DecodeStep, 1);
+    let mut next = model
+        .step(prompt[last])
+        .map_err(|error| format!("the prompt could not be run: {error}"))?;
+    if probe {
+        print_logits(&model)?;
+    }
+
+    let mut emitted = 0usize;
+    let out = &mut std::io::stdout().lock();
+    // Generated bytes are held back until they form complete UTF-8, so a
+    // character split across tokens is never written broken.
+    let mut pending: Vec<u8> = Vec::new();
+    while emitted < options.max_tokens {
+        if eos.contains(&next) {
+            break;
+        }
+        if probe {
+            print_logits(&model)?;
+        }
+        eprintln!("genie: token {next}");
+        let piece = tokenizer
+            .decode_bytes(&[next])
+            .map_err(|error| format!("cannot decode a token: {error}"))?;
+        pending.extend_from_slice(&piece);
+        emit_complete_utf8(out, &mut pending)?;
+        emitted += 1;
+        // The step past the last emitted token is not run: the bound is met,
+        // and an unused step could fail at the context edge.
+        if emitted < options.max_tokens {
+            if model.position() >= model.context() {
+                eprintln!("genie: the context is full after {emitted} tokens");
+                break;
+            }
+            label_forward(ForwardKind::DecodeStep, 1);
+            next = model
+                .step(next)
+                .map_err(|error| format!("the generation stopped: {error}"))?;
+        }
+    }
+    if !pending.is_empty() {
+        let rest = std::mem::take(&mut pending);
+        write!(out, "{}", String::from_utf8_lossy(&rest))
+            .map_err(|error| format!("cannot write the output: {error}"))?;
+        out.flush()
+            .map_err(|error| format!("cannot write the output: {error}"))?;
+    }
+    println!();
+    eprintln!("genie: generated {emitted} tokens");
+    Ok(())
+}
+
+/// The rows the prompt's next block holds.
+///
+/// The block is bounded by the model's own block size, by the room the
+/// context has left, and by the tokens that are left to feed. A context with
+/// no room left holds no rows, and the caller reports that.
+fn prefill_rows(context: usize, position: usize, remaining: usize) -> usize {
+    let room = context.saturating_sub(position);
+    remaining.min(room).min(BLOCK_ROWS_LIMIT)
+}
+
+/// Name the forward that is about to run, for the attribution instrument.
+///
+/// The instrument records every forward the encoders run and names the
+/// families the forward's dispatches belong to, but it cannot say which kind
+/// of forward a record describes unless the caller names it. The server's
+/// forwards are named by the engine; the command line's are named here, so
+/// the two kinds of record can be told apart in the table the kit builds.
+///
+/// The name is set before the forward's first encoder, so the record carries
+/// it.
+fn label_forward(kind: ForwardKind, rows: usize) {
+    if let Some(instrument) = instrument() {
+        instrument.label(kind, rows);
+    }
+}
+
+/// The distribution of the step just run, when the probe asks for it.
+fn print_logits(model: &Model) -> Result<(), String> {
+    let logits = model
+        .last_logits()
+        .map_err(|error| format!("cannot read the logits: {error}"))?;
+    let mut order: Vec<usize> = (0..logits.len()).collect();
+    order.sort_by(|a, b| {
+        logits[*b]
+            .partial_cmp(&logits[*a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let finite = logits.iter().filter(|v| v.is_finite()).count();
+    let mean = logits.iter().sum::<f32>() / logits.len() as f32;
+    eprintln!(
+        "genie: logits len={} finite={} mean={:.4} min={:.4} max={:.4}",
+        logits.len(),
+        finite,
+        mean,
+        logits.iter().cloned().fold(f32::INFINITY, f32::min),
+        logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max)
+    );
+    let top: Vec<String> = order
+        .iter()
+        .take(5)
+        .map(|i| format!("{}={:.3}", i, logits[*i]))
+        .collect();
+    eprintln!("genie: top5 {}", top.join(" "));
+    Ok(())
+}
+
+/// Write the bytes that form complete UTF-8; hold an incomplete tail back.
+///
+/// Bytes that can never join a character go out lossily rather than being
+/// dropped, so the output keeps flowing.
+fn emit_complete_utf8(
+    out: &mut std::io::StdoutLock<'_>,
+    pending: &mut Vec<u8>,
+) -> Result<(), String> {
+    match std::str::from_utf8(pending) {
+        Ok(text) => {
+            if !text.is_empty() {
+                write!(out, "{text}")
+                    .map_err(|error| format!("cannot write the output: {error}"))?;
+                out.flush()
+                    .map_err(|error| format!("cannot write the output: {error}"))?;
+            }
+            pending.clear();
+            Ok(())
+        }
+        Err(error) => {
+            let split = error.valid_up_to();
+            if split > 0 {
+                let text = std::str::from_utf8(&pending[..split])
+                    .map_err(|error| format!("cannot decode a token: {error}"))?;
+                write!(out, "{text}")
+                    .map_err(|error| format!("cannot write the output: {error}"))?;
+                out.flush()
+                    .map_err(|error| format!("cannot write the output: {error}"))?;
+                pending.drain(..split);
+            }
+            if error.error_len().is_some() {
+                let rest = std::mem::take(pending);
+                write!(out, "{}", String::from_utf8_lossy(&rest))
+                    .map_err(|error| format!("cannot write the output: {error}"))?;
+                out.flush()
+                    .map_err(|error| format!("cannot write the output: {error}"))?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The end-of-sequence indices the model directory records.
+///
+/// Combines `generation_config.json` and `config.json` so both scalar and list
+/// `eos_token_id` declarations (including `<|im_end|>` and `<|endoftext|>`)
+/// terminate generation cleanly.
+fn stop_tokens(directory: &std::path::Path) -> std::collections::BTreeSet<u32> {
+    let mut ids = std::collections::BTreeSet::new();
+    if let Ok(stop_ids) = qwen3_5::generation::GenerationDefaults::eos_ids(directory) {
+        ids.extend(stop_ids.0);
+    }
+    if let Ok(document) = std::fs::read_to_string(directory.join("config.json")) {
+        if is_inkling2_model(directory) {
+            if let Ok(config) = inkling2::Inkling2Config::from_json(&document) {
+                ids.extend(config.stop_ids());
+            }
+        } else if let Ok(config) = qwen3_5::config::Config::from_json(&document) {
+            ids.extend(config.text.stop_ids());
+        }
+    }
+    ids
+}
+
+fn generate_via_engine(
+    model_dir: &Path,
+    options: &Options,
+    spec_config: Option<engine::SpeculativeConfig>,
+) -> Result<(), String> {
+    let drafter_dir = spec_config.as_ref().map(|s| s.drafter.as_path());
+    let (context, _) = resolve_context_and_warn(
+        options.context,
+        model_dir,
+        drafter_dir,
+        options.kv_format,
+        1,
+        false,
+        AutoContextMode::Generate,
+    )?;
+    let cfg = engine::EngineConfig {
+        context,
+        queue_capacity: 4,
+        max_concurrency: 1,
+        ignore_model_generation_config: true,
+        overrides: engine::SamplingOverrides {
+            temperature: Some(0.0),
+            ..Default::default()
+        },
+        prefix_cache: None,
+        speculative: spec_config,
+        disable_ane_accelerate: options.disable_ane_accelerate,
+        kv_format: options.kv_format,
+        kv_pool_bytes: options.kv_pool_bytes,
+        activation_format: options.activation_format,
+        gpu_keepalive: false,
+    };
+    let eng = engine::Engine::open_with_options(
+        model_dir,
+        cfg,
+        engine::DecodeMlp::default(),
+        engine::EngineOpenOptions::default()
+            .with_cached_state_format(options.cached_state_format)
+            .with_disable_speculative(options.speculative.disabled),
+    )
+    .map_err(|error| format!("cannot open the model: {error}"))?;
+    let mut req = engine::GenerationRequest::from_prompt(&options.prompt);
+    req.max_tokens = Some(u32::try_from(options.max_tokens).unwrap_or(u32::MAX));
+    req.sampling.temperature = Some(0.0);
+    let stream = eng
+        .submit(req)
+        .map_err(|error| format!("cannot submit request: {error}"))?;
+    let out = &mut std::io::stdout().lock();
+    let mut generated_tokens = 0usize;
+    while let Some(event) = stream.next_event() {
+        match event {
+            engine::StreamEvent::Chunk { text } => {
+                write!(out, "{text}")
+                    .map_err(|error| format!("cannot write the output: {error}"))?;
+                out.flush()
+                    .map_err(|error| format!("cannot write the output: {error}"))?;
+            }
+            engine::StreamEvent::Done(outcome) => {
+                generated_tokens = outcome.generated_tokens;
+                break;
+            }
+            engine::StreamEvent::Failed(error) => {
+                eng.shutdown();
+                return Err(format!("the generation stopped: {error}"));
+            }
+        }
+    }
+    println!();
+    eprintln!("genie: generated {generated_tokens} tokens");
+    eng.shutdown();
+    Ok(())
+}
+
+fn generate_inkling2(
+    model_dir: &Path,
+    options: &Options,
+    tokenizer: &Tokenizer,
+    prompt: &[u32],
+    spec_config: Option<engine::SpeculativeConfig>,
+) -> Result<(), String> {
+    let model_label = match &options.model {
+        ModelSource::HfRepo(spec) => spec.to_string(),
+        ModelSource::LocalDir(_) => model_dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| model_dir.display().to_string()),
+    };
+    eprintln!(
+        "genie: loading {} layers from {}",
+        model_label,
+        model_dir.display()
+    );
+
+    let drafter_dir = spec_config.as_ref().map(|s| s.drafter.as_path());
+    let (context, _) = resolve_context_and_warn(
+        options.context,
+        model_dir,
+        drafter_dir,
+        options.kv_format,
+        1,
+        false,
+        AutoContextMode::Generate,
+    )?;
+    if prompt.len() >= context {
+        return Err(format!(
+            "the prompt could not be run: the prompt has {} tokens and the context holds {context}",
+            prompt.len()
+        ));
+    }
+
+    let mut extra_kernels: Vec<&'static str> = sampling::KERNELS
+        .iter()
+        .copied()
+        .chain(sampling::ARGMAX_KERNELS.iter().copied())
+        .collect();
+    if spec_config.is_some() {
+        for &k in dflash2::STANDALONE_DRAFTER_KERNELS {
+            if !extra_kernels.contains(&k) {
+                extra_kernels.push(k);
+            }
+        }
+    }
+    let (mut model, _) =
+        inkling2::Inkling2Model::open_with_kernels(model_dir, &extra_kernels, false)
+            .map_err(|error| format!("cannot open the model: {error}"))?;
+    let total_visits = model
+        .schedule()
+        .total_virtual_layers()
+        .map_err(|error| format!("invalid loop schedule: {error}"))?;
+    let local_layers = model.config().text.local_layer_ids.len();
+    let global_layers = model
+        .config()
+        .text
+        .num_hidden_layers
+        .saturating_sub(local_layers);
+    eprintln!(
+        "genie: {} hidden, {} physical / {} virtual layers ({} SWA-{} + {} global)",
+        model.config().text.hidden_size,
+        model.config().text.num_hidden_layers,
+        total_visits,
+        local_layers,
+        model.config().text.sliding_window_size,
+        global_layers,
+    );
+
+    let spec_requested = spec_config.is_some();
+    let mut drafter_state: Option<(
+        dflash2::Drafter,
+        dflash2::DrafterScratch,
+        dflash2::DrafterContext,
+        engine::SpeculativeConfig,
+    )> = None;
+    if let Some(scfg) = spec_config {
+        if scfg.enablement != engine::Enablement::Disabled {
+            let open_res = (|| -> Result<_, String> {
+                let mut drafter = dflash2::Drafter::open(&scfg.drafter)
+                    .map_err(|e| format!("cannot open speculative drafter: {e}"))?;
+                let dcfg = drafter.config().clone();
+                if dcfg.hidden_size != model.config().text.hidden_size {
+                    return Err(format!(
+                        "drafter hidden_size ({}) != model hidden_size ({})",
+                        dcfg.hidden_size,
+                        model.config().text.hidden_size
+                    ));
+                }
+                if dcfg.vocab_size != model.config().text.vocab_size {
+                    return Err(format!(
+                        "drafter vocab_size ({}) != model vocab_size ({})",
+                        dcfg.vocab_size,
+                        model.config().text.vocab_size
+                    ));
+                }
+                let planned = drafter
+                    .planned_resident_bytes()
+                    .map_err(|e| format!("drafter resident planning failed: {e}"))?;
+                let cap_rows = 512usize.max(dcfg.verify_rows());
+                let cap_bytes = (dcfg.target_layer_ids.len() as u64)
+                    .saturating_mul(cap_rows as u64)
+                    .saturating_mul(dcfg.hidden_size as u64)
+                    .saturating_mul(4);
+                let gate_bytes = spec::GateBytes {
+                    drafter: (planned as u64).saturating_add(cap_bytes),
+                    target: model.resident_weight_bytes() as u64,
+                    kv_cache: 0,
+                };
+                let dev_rep = spec::DeviceReport {
+                    max_working_set_bytes: model.device().recommended_max_working_set_bytes(),
+                };
+                let forced = spec::gate::forced_by_environment();
+                let gate_dec = spec::MemoryGate::new().evaluate(&gate_bytes, &dev_rep, forced);
+                if !gate_dec.admitted {
+                    return Err(format!(
+                        "drafter needs {} bytes vs {} bytes working set",
+                        gate_dec.required, gate_dec.available
+                    ));
+                }
+                model
+                    .configure_capture(&dcfg.target_layer_ids, cap_rows)
+                    .map_err(|e| format!("cannot configure capture: {e}"))?;
+                drafter
+                    .upload(model.device())
+                    .map_err(|e| format!("cannot upload drafter weights: {e}"))?;
+                let scratch = drafter
+                    .new_scratch(model.device())
+                    .map_err(|e| format!("cannot allocate drafter scratch: {e}"))?;
+                let dctx = drafter
+                    .new_context(model.device())
+                    .map_err(|e| format!("cannot allocate drafter context: {e}"))?;
+                Ok((drafter, scratch, dctx, scfg))
+            })();
+            match open_res {
+                Ok(bundle) => {
+                    eprintln!(
+                        "genie: speculative drafter loaded (block_size={}, capture={:?})",
+                        bundle.0.config().block_size,
+                        bundle.0.config().target_layer_ids
+                    );
+                    drafter_state = Some(bundle);
+                }
+                Err(err) => {
+                    model.clear_capture();
+                    let fail_open = options
+                        .speculative
+                        .resolve_drafter(model_dir)
+                        .is_some_and(|(_, fo)| fo);
+                    if fail_open {
+                        eprintln!("genie: speculative drafter skipped: {err}");
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+    }
+
+    engine::startup_log::StartupEntryLog {
+        device: engine::startup_log::DeviceSummary::from_device(model.device()),
+        model: engine::startup_log::ModelSummary {
+            model_type: inkling2::MODEL_TYPE.to_string(),
+            topology: engine::startup_log::ModelTopology::SparseMoe,
+            context,
+            concurrency: 1,
+        },
+        precision: engine::startup_log::PrecisionSummary {
+            weight_format: engine::startup_log::detect_weight_format(model_dir),
+            kv_format: KvFormat::Bf16.to_string(),
+            activation_format: options.activation_format.to_string(),
+        },
+        prefill_acceleration: engine::startup_log::PrefillAccelerationSummary::gpu_non_dense(),
+        speculative: match &drafter_state {
+            Some((_, _, _, scfg)) => engine::startup_log::SpeculativeSummary::Dflash2 {
+                drafter: engine::startup_log::drafter_label(&scfg.drafter),
+                spec_max_lanes: 1,
+            },
+            None => engine::startup_log::SpeculativeSummary::Off {
+                reason: if options.speculative.disabled {
+                    "disabled (--no-speculative)".to_string()
+                } else if spec_requested {
+                    "drafter skipped".to_string()
+                } else {
+                    "no drafter".to_string()
+                },
+            },
+        },
+        prefix_cache: engine::startup_log::PrefixCacheSummary::Off,
+    }
+    .emit();
+
+    let mut eos = stop_tokens(model_dir);
+    if let Some(id) = tokenizer.id_of(inkling2::chat::TOK_END_SAMPLING) {
+        eos.insert(id);
+    }
+
+    let probe = std::env::var("GENIE_TRACE_PROBE").is_ok();
+    if probe {
+        eprintln!("genie: prompt tokens {prompt:?}");
+    }
+
+    let mut session = model
+        .new_session()
+        .map_err(|error| format!("cannot allocate GPU session: {error}"))?;
+
+    let prefill_end = prompt.len() - 1;
+    let mut index = 0usize;
+    let mut blocks = 0usize;
+    while index < prefill_end {
+        let rows = (prefill_end - index).min(512);
+        label_forward(ForwardKind::PrefillBlock, rows);
+        let chunk = &prompt[index..index + rows];
+        model
+            .prefill_state_only(&mut session, chunk)
+            .map_err(|error| format!("the prompt could not be run: {error}"))?;
+        if let Some((drafter, _, dctx, _)) = &mut drafter_state {
+            if let Some(cap) = model.capture_plan() {
+                drafter
+                    .commit_captured_slots_batched(
+                        model.device(),
+                        dctx,
+                        cap.visit_ids(),
+                        cap.width(),
+                        cap.max_rows(),
+                        cap.slots(),
+                        0,
+                        chunk.len(),
+                        index as u64,
+                    )
+                    .map_err(|error| format!("drafter prefill commit failed: {error}"))?;
+            }
+        }
+        index += rows;
+        blocks += 1;
+    }
+    if probe {
+        eprintln!("genie: the prompt was fed in {blocks} blocks");
+    }
+
+    let v_eff = model.config().text.effective_vocab_size();
+    let mut sampler = sampling::Sampler::new(model.device(), v_eff)
+        .map_err(|error| format!("cannot initialize GPU sampler: {error}"))?;
+    sampler
+        .reset(
+            sampling::Params {
+                temperature: 0.0,
+                ..sampling::Params::default()
+            },
+            &std::collections::BTreeSet::new(),
+            0,
+        )
+        .map_err(|error| format!("cannot configure greedy sampler: {error}"))?;
+
+    let mut all_tokens: Vec<u32> = prompt.to_vec();
+    let mut anchor = prompt[prefill_end];
+    let mut emitted = 0usize;
+    let mut spec_rounds = 0usize;
+    let mut spec_accepted = 0usize;
+    let mut pending_commit: Option<(usize, u64)> = None;
+    let out = &mut std::io::stdout().lock();
+    let mut pending: Vec<u8> = Vec::new();
+
+    'gen: while emitted < options.max_tokens {
+        if session.seq_len() >= context {
+            eprintln!("genie: the context is full after {emitted} tokens");
+            break;
+        }
+        let context_room = context - session.seq_len();
+        let output_room = options.max_tokens - emitted;
+        let max_spec = context_room.min(output_room).saturating_sub(1);
+
+        let mut proposals: Vec<u32> = Vec::new();
+        if let Some((drafter, scratch, dctx, scfg)) = &mut drafter_state {
+            let dcfg = drafter.config().clone();
+            let max_cap = scfg
+                .max_proposals
+                .map_or(dcfg.max_proposals(), |m| m.min(dcfg.max_proposals()))
+                .min(max_spec);
+            if max_cap >= 1 && dcfg.block_size > 1 {
+                let mut block_tokens = vec![dcfg.mask_token_id; dcfg.block_size];
+                block_tokens[0] = anchor;
+                scratch
+                    .tokens
+                    .write_u32(&block_tokens)
+                    .map_err(|e| format!("drafter write failed: {e}"))?;
+                let deferred = pending_commit.take();
+                let vocab = dflash2::TargetVocabulary::borrow_inkling2(model.vocabulary_ref());
+                let gate = match scfg.confidence_threshold {
+                    Some(t) => metal::dflash::WalkGate::stopping_at(t),
+                    None => metal::dflash::WalkGate::OFF,
+                };
+                let enc = model
+                    .device()
+                    .encode()
+                    .map_err(|e| format!("drafter encode failed: {e}"))?;
+                let commit_res = if let Some((c_rows, c_pos)) = deferred {
+                    if let Some(cap) = model.capture_plan() {
+                        drafter.encode_commit_captured_slots_small(
+                            &enc,
+                            scratch,
+                            dctx,
+                            cap.visit_ids(),
+                            cap.width(),
+                            cap.max_rows(),
+                            cap.slots(),
+                            0,
+                            c_rows,
+                            c_pos,
+                        )
+                    } else {
+                        Ok(())
+                    }
+                } else {
+                    Ok(())
+                };
+                let res = commit_res
+                    .and_then(|()| {
+                        drafter.forward(
+                            &enc,
+                            scratch,
+                            dctx,
+                            &vocab,
+                            session.seq_len() as u64,
+                            dcfg.block_size,
+                        )
+                    })
+                    .and_then(|()| drafter.select(&enc, scratch, gate));
+                let fin = enc.finish();
+                res.map_err(|e| format!("drafter forward failed: {e}"))?;
+                fin.map_err(|e| format!("drafter finish failed: {e}"))?;
+                let sel = drafter
+                    .read_selection(scratch)
+                    .map_err(|e| format!("drafter readback failed: {e}"))?;
+                let mut cand = sel.tokens;
+                if cand.len() > max_cap {
+                    cand.truncate(max_cap);
+                }
+                if cand.len() >= scfg.min_proposals {
+                    proposals = cand;
+                } else {
+                    let lw = spec::LookupWindow::new(scfg.lookup.window, max_cap);
+                    if let spec::Degraded::Verify(mut lk) =
+                        spec::degrade(&lw, &all_tokens, all_tokens.len(), false)
+                    {
+                        if lk.tokens.len() > max_cap {
+                            lk.tokens.truncate(max_cap);
+                        }
+                        proposals = lk.tokens;
+                    }
+                }
+            } else if let Some((c_rows, c_pos)) = pending_commit.take() {
+                if let Some(cap) = model.capture_plan() {
+                    let enc = model
+                        .device()
+                        .encode()
+                        .map_err(|e| format!("drafter encode failed: {e}"))?;
+                    let res = drafter.encode_commit_captured_slots_small(
+                        &enc,
+                        scratch,
+                        dctx,
+                        cap.visit_ids(),
+                        cap.width(),
+                        cap.max_rows(),
+                        cap.slots(),
+                        0,
+                        c_rows,
+                        c_pos,
+                    );
+                    let fin = enc.finish();
+                    res.map_err(|e| format!("drafter commit failed: {e}"))?;
+                    fin.map_err(|e| format!("drafter finish failed: {e}"))?;
+                }
+            }
+        }
+
+        let round_tokens = if proposals.is_empty() {
+            let snap_pos = session.seq_len();
+            label_forward(ForwardKind::DecodeStep, 1);
+            let logits_buf = model
+                .forward_gpu_logits(&mut session, &[anchor])
+                .map_err(|error| format!("the generation stopped: {error}"))?;
+            if drafter_state.is_some() {
+                pending_commit = Some((1, snap_pos as u64));
+            }
+            let tok = sampler
+                .sample(model.device(), &logits_buf, emitted as u64)
+                .map_err(|error| format!("the generation stopped: {error}"))?;
+            vec![tok]
+        } else {
+            let mut verify_in = Vec::with_capacity(1 + proposals.len());
+            verify_in.push(anchor);
+            verify_in.extend_from_slice(&proposals);
+            let snap_pos = session.seq_len();
+            label_forward(ForwardKind::Other, verify_in.len());
+            let (snapshot, logits_buf) = model
+                .verify_draft_gpu_logits(&mut session, &verify_in)
+                .map_err(|error| format!("the generation stopped: {error}"))?;
+            let outcomes = sampler
+                .draw_rows_outcomes(model.device(), &logits_buf, verify_in.len(), emitted as u64)
+                .map_err(|error| format!("the generation stopped: {error}"))?;
+            let mut draws = Vec::with_capacity(outcomes.len());
+            for res in outcomes {
+                let tok = res.map_err(|error| format!("the generation stopped: {error}"))?;
+                draws.push(sampling::verify_match::RowDraw::argmax(tok));
+            }
+            let ver = sampling::verify_match::verify_match(
+                &proposals,
+                &draws,
+                sampling::verify_match::StopIds::new(&eos),
+            );
+            spec_rounds += 1;
+            spec_accepted += ver.accepted;
+            let keep_inputs = 1 + ver.accepted;
+            if keep_inputs < verify_in.len() {
+                session
+                    .rewind_keep(&snapshot, keep_inputs)
+                    .map_err(|error| format!("speculative rewind failed: {error}"))?;
+            }
+            if drafter_state.is_some() {
+                pending_commit = Some((keep_inputs, snap_pos as u64));
+            }
+            ver.emitted
+        };
+
+        for tok in round_tokens {
+            if eos.contains(&tok) {
+                break 'gen;
+            }
+            eprintln!("genie: token {tok}");
+            let piece = tokenizer
+                .decode_bytes(&[tok])
+                .map_err(|error| format!("cannot decode a token: {error}"))?;
+            pending.extend_from_slice(&piece);
+            emit_complete_utf8(out, &mut pending)?;
+            emitted += 1;
+            all_tokens.push(tok);
+            anchor = tok;
+            if emitted >= options.max_tokens {
+                break 'gen;
+            }
+        }
+    }
+
+    if !pending.is_empty() {
+        let rest = std::mem::take(&mut pending);
+        write!(out, "{}", String::from_utf8_lossy(&rest))
+            .map_err(|error| format!("cannot write the output: {error}"))?;
+        out.flush()
+            .map_err(|error| format!("cannot write the output: {error}"))?;
+    }
+    println!();
+    if probe && spec_rounds > 0 {
+        let mean_step = (spec_rounds + spec_accepted) as f64 / spec_rounds as f64;
+        eprintln!(
+            "genie: speculative rounds={spec_rounds} accepted={spec_accepted} mean_tokens_per_step={mean_step:.2}"
+        );
+    }
+    eprintln!("genie: generated {emitted} tokens");
+    Ok(())
+}
+
+/// The prefix cache's flags for `genie serve`.
+///
+/// The hot prefix cache is ON by default and disabled explicitly with
+/// `--no-prefix-cache`. Every tuning knob can be overridden individually;
+/// combining `--no-prefix-cache` with any `--prefix-cache-*` flag is rejected.
+#[derive(Debug, Clone, Default)]
+struct PrefixCacheFlags {
+    disabled: bool,
+    page_size: Option<usize>,
+    hot_bytes: Option<u64>,
+    ttl_ms: Option<u64>,
+    peak_headroom: Option<u64>,
+    session_cap: Option<u64>,
+    salt: Option<String>,
+    cold_dir: Option<PathBuf>,
+    cold_disk_quota: Option<u64>,
+}
+
+impl PrefixCacheFlags {
+    /// Build the engine's configuration, or `None` when `--no-prefix-cache` was given.
+    ///
+    /// When enabled, `recommended_budget_bytes` (derived from remaining UMA headroom)
+    /// sizes `hot_bytes` and `peak_headroom` adaptively; if UMA info is unavailable,
+    /// falls back to a bounded `[1 GiB, 8 GiB]` default scaled by `context`.
+    fn into_config(
+        self,
+        context: usize,
+        recommended_budget_bytes: Option<u64>,
+    ) -> Result<Option<engine::PrefixCacheConfig>, String> {
+        if self.disabled {
+            let conflicting = [
+                (self.page_size.is_some(), "--prefix-cache-page-size"),
+                (self.hot_bytes.is_some(), "--prefix-cache-hot-bytes"),
+                (self.ttl_ms.is_some(), "--prefix-cache-ttl-ms"),
+                (self.peak_headroom.is_some(), "--prefix-cache-peak-headroom"),
+                (self.session_cap.is_some(), "--prefix-cache-session-cap"),
+                (self.salt.is_some(), "--prefix-cache-salt"),
+                (self.cold_dir.is_some(), "--prefix-cache-cold-dir"),
+                (self.cold_disk_quota.is_some(), "--prefix-cache-disk-quota"),
+            ];
+            for (present, flag) in conflicting {
+                if present {
+                    return Err(format!("{flag} cannot be combined with --no-prefix-cache"));
+                }
+            }
+            return Ok(None);
+        }
+        if self.cold_disk_quota.is_some() && self.cold_dir.is_none() {
+            return Err("--prefix-cache-disk-quota requires --prefix-cache-cold-dir".to_string());
+        }
+        if let Some(dir) = &self.cold_dir {
+            if dir.as_os_str().is_empty() {
+                return Err("--prefix-cache-cold-dir must not be empty".to_string());
+            }
+        }
+        if self.cold_disk_quota == Some(0) {
+            return Err("--prefix-cache-disk-quota must be at least 1".to_string());
+        }
+        let cold_disk_quota = self.cold_dir.as_ref().map(|_| {
+            self.cold_disk_quota
+                .unwrap_or(engine::PrefixCacheConfig::DEFAULT_COLD_DISK_QUOTA)
+        });
+        let default_budget = recommended_budget_bytes.unwrap_or_else(|| {
+            let scale = (context.div_ceil(4096) as u64).max(1);
+            GIB.saturating_mul(scale).clamp(GIB, 8 * GIB)
+        });
+
+        let page_size = self.page_size.unwrap_or(DEFAULT_KV_PAGE_SIZE);
+        let hot_bytes = self.hot_bytes.unwrap_or(default_budget);
+        let ttl_ms = self.ttl_ms.unwrap_or(DEFAULT_PREFIX_CACHE_TTL_MS);
+        let peak_headroom = self.peak_headroom.unwrap_or(default_budget);
+        let session_cap = self
+            .session_cap
+            .unwrap_or_else(|| hot_bytes.saturating_add(peak_headroom));
+        let salt = self.salt.unwrap_or_else(|| "genie".to_string());
+
+        if page_size == 0 {
+            return Err("--prefix-cache-page-size must be at least 1".to_string());
+        }
+        if hot_bytes == 0 {
+            return Err("--prefix-cache-hot-bytes must be at least 1".to_string());
+        }
+        if peak_headroom == 0 {
+            return Err("--prefix-cache-peak-headroom must be at least 1".to_string());
+        }
+        if salt.is_empty() {
+            return Err("--prefix-cache-salt must not be empty".to_string());
+        }
+        // The gate carries the retained pages **and** one request's transient
+        // bytes at the same time, so both limits are the hot budget plus the
+        // headroom above it. Anything less could never admit its own first
+        // reservation.
+        let total = hot_bytes.saturating_add(peak_headroom);
+        let session = hot_bytes.saturating_add(peak_headroom).max(session_cap);
+
+        Ok(Some(engine::PrefixCacheConfig {
+            page_size,
+            // This model advances its gated-delta state one token per forward
+            // and has no chunk loop, so its chunk is one token. It is stated
+            // rather than inferred so the number is visible at the call site.
+            gdn_chunk: 1,
+            hot_bytes,
+            ttl_ms,
+            admission_total_bytes: total,
+            admission_session_bytes: session,
+            salt,
+            cold_dir: self.cold_dir,
+            cold_disk_quota,
+        }))
+    }
+
+    /// Take one flag from a command line.
+    ///
+    /// Returns whether the flag was a prefix-cache flag, so each subcommand's
+    /// own match does not have to repeat the list.
+    fn take(&mut self, flag: &str, value: Option<&str>) -> Result<bool, String> {
+        let number = |name: &str| -> Result<u64, String> {
+            let raw = value.ok_or_else(|| format!("{name} needs a value"))?;
+            raw.parse::<u64>()
+                .map_err(|_| format!("{name} needs a whole number of bytes or milliseconds"))
+        };
+        match flag {
+            "--no-prefix-cache" => {
+                self.disabled = true;
+                Ok(true)
+            }
+            "--prefix-cache-page-size" => {
+                let raw = value.ok_or("--prefix-cache-page-size needs a value")?;
+                self.page_size = Some(
+                    raw.parse::<usize>()
+                        .map_err(|_| "--prefix-cache-page-size needs a number".to_string())?,
+                );
+                Ok(true)
+            }
+            "--prefix-cache-hot-bytes" => {
+                self.hot_bytes = Some(number("--prefix-cache-hot-bytes")?);
+                Ok(true)
+            }
+            "--prefix-cache-ttl-ms" => {
+                self.ttl_ms = Some(number("--prefix-cache-ttl-ms")?);
+                Ok(true)
+            }
+            "--prefix-cache-peak-headroom" => {
+                self.peak_headroom = Some(number("--prefix-cache-peak-headroom")?);
+                Ok(true)
+            }
+            "--prefix-cache-session-cap" => {
+                self.session_cap = Some(number("--prefix-cache-session-cap")?);
+                Ok(true)
+            }
+            "--prefix-cache-salt" => {
+                self.salt = Some(
+                    value
+                        .ok_or("--prefix-cache-salt needs a value")?
+                        .to_string(),
+                );
+                Ok(true)
+            }
+            "--prefix-cache-cold-dir" => {
+                let raw = value.ok_or("--prefix-cache-cold-dir needs a value")?;
+                if raw.is_empty() {
+                    return Err("--prefix-cache-cold-dir must not be empty".to_string());
+                }
+                self.cold_dir = Some(PathBuf::from(raw));
+                Ok(true)
+            }
+            "--prefix-cache-disk-quota" => {
+                let quota = number("--prefix-cache-disk-quota")?;
+                if quota == 0 {
+                    return Err("--prefix-cache-disk-quota must be at least 1".to_string());
+                }
+                self.cold_disk_quota = Some(quota);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// How many arguments one prefix-cache flag consumes.
+    ///
+    /// `--no-prefix-cache` is a switch and takes none; every `--prefix-cache-*`
+    /// flag takes the value beside it.
+    fn consumes_value(flag: &str) -> bool {
+        flag.starts_with("--prefix-cache-")
+    }
+}
+
+/// Default subdirectory inside `--model` probed for a bundled DFlash2 drafter.
+const MODEL_SPECULATOR_SUBDIR: &str = "speculator";
+
+/// Discover `<model>/speculator/` when it is a directory containing `config.json`.
+fn discover_model_speculator(model_dir: &Path) -> Option<PathBuf> {
+    let candidate = model_dir.join(MODEL_SPECULATOR_SUBDIR);
+    if candidate.is_dir() && candidate.join("config.json").is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// Speculative decoding's flags.
+///
+/// Speculative decoding auto-discovers `<model>/speculator/` unless
+/// `--no-speculative` is set, or uses an explicit `--speculative <dir>` or
+/// `--speculative-hf <repo>`. `--speculative-auto` hands the decision to the
+/// policy instead of running on every request.
+#[derive(Debug, Clone, Default)]
+struct SpeculativeFlags {
+    disabled: bool,
+    drafter: Option<PathBuf>,
+    drafter_hf: Option<hub::HfRepoSpec>,
+    automatic: bool,
+    min_proposals: Option<usize>,
+    max_proposals: Option<usize>,
+    lookup_window: Option<usize>,
+    confidence: Option<f32>,
+}
+
+impl SpeculativeFlags {
+    /// Take one flag of the group, reporting whether it was ours.
+    fn take(&mut self, flag: &str, value: Option<&str>) -> Result<bool, String> {
+        match flag {
+            "--no-speculative" => {
+                self.disabled = true;
+                Ok(true)
+            }
+            "--speculative" => {
+                let path = value.ok_or("--speculative needs a drafter directory")?;
+                self.drafter = Some(PathBuf::from(path));
+                Ok(true)
+            }
+            "--speculative-hf" => {
+                let raw = value.ok_or("--speculative-hf needs a Hugging Face repo spec")?;
+                let spec = hub::parse_hf_repo_spec(raw)
+                    .map_err(|err| format!("--speculative-hf: {err}"))?;
+                self.drafter_hf = Some(spec);
+                Ok(true)
+            }
+            "--speculative-auto" => {
+                self.automatic = true;
+                Ok(true)
+            }
+            "--speculative-min-proposals" => {
+                self.min_proposals = Some(usize_of(flag, value)?);
+                Ok(true)
+            }
+            "--speculative-max-proposals" => {
+                self.max_proposals = Some(usize_of(flag, value)?);
+                Ok(true)
+            }
+            "--speculative-lookup-window" => {
+                self.lookup_window = Some(usize_of(flag, value)?);
+                Ok(true)
+            }
+            "--speculative-confidence" => {
+                self.confidence = Some(float_of(flag, value)?);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Whether a flag of this group takes a value.
+    fn consumes_value(flag: &str) -> bool {
+        flag != "--speculative-auto"
+            && flag != "--no-speculative"
+            && (flag.starts_with("--speculative-") || flag == "--speculative")
+    }
+
+    /// Validate flag conflicts and numeric bounds before performing any network download.
+    fn validate_before_download(&self, require_explicit_for_knobs: bool) -> Result<(), String> {
+        let has_knobs = self.automatic
+            || self.min_proposals.is_some()
+            || self.max_proposals.is_some()
+            || self.lookup_window.is_some()
+            || self.confidence.is_some();
+        if self.drafter.is_some() && self.drafter_hf.is_some() {
+            return Err("--speculative and --speculative-hf cannot be combined".to_string());
+        }
+        if self.disabled {
+            if self.drafter.is_some() || self.drafter_hf.is_some() || has_knobs {
+                return Err(
+                    "--no-speculative cannot be combined with --speculative or --speculative-hf options"
+                        .to_string(),
+                );
+            }
+            return Ok(());
+        }
+        if require_explicit_for_knobs
+            && self.drafter.is_none()
+            && self.drafter_hf.is_none()
+            && (self.automatic
+                || self.min_proposals.is_some()
+                || self.max_proposals.is_some()
+                || self.lookup_window.is_some())
+        {
+            return Err(
+                "a speculative setting was given without --speculative <drafter directory> \
+                 or --speculative-hf <repo>"
+                    .to_string(),
+            );
+        }
+        if let Some(minimum) = self.min_proposals {
+            if minimum == 0 {
+                return Err("--speculative-min-proposals must be at least 1".to_string());
+            }
+        }
+        if let Some(maximum) = self.max_proposals {
+            if maximum == 0 {
+                return Err("--speculative-max-proposals must be at least 1".to_string());
+            }
+            let min_floor = self.min_proposals.unwrap_or(1);
+            if maximum < min_floor {
+                return Err(
+                    "--speculative-max-proposals must be at least --speculative-min-proposals"
+                        .to_string(),
+                );
+            }
+        }
+        if let Some(window) = self.lookup_window {
+            if window == 0 {
+                return Err("--speculative-lookup-window must be at least 1".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve the drafter path for `model_dir` along with whether it was
+    /// auto-discovered (`fail_open = true`).
+    fn resolve_drafter(&self, model_dir: &Path) -> Option<(PathBuf, bool)> {
+        if self.disabled {
+            return None;
+        }
+        if let Some(explicit) = &self.drafter {
+            return Some((explicit.clone(), false));
+        }
+        discover_model_speculator(model_dir).map(|path| (path, true))
+    }
+
+    /// The engine configuration these flags describe, without model-directory
+    /// auto-discovery.
+    #[cfg(test)]
+    fn into_config(self) -> Result<Option<engine::SpeculativeConfig>, String> {
+        self.into_config_for_model(Path::new(""))
+    }
+
+    /// The engine configuration these flags describe, including `<model>/speculator/`
+    /// auto-discovery when `--no-speculative` is not set.
+    fn into_config_for_model(
+        self,
+        model_dir: &Path,
+    ) -> Result<Option<engine::SpeculativeConfig>, String> {
+        self.validate_before_download(false)?;
+        if self.disabled {
+            return Ok(None);
+        }
+        if self.drafter_hf.is_some() {
+            return Err(
+                "internal error: --speculative-hf must be resolved before opening the engine"
+                    .to_string(),
+            );
+        }
+        let Some((drafter, fail_open)) = self.resolve_drafter(model_dir) else {
+            // A knob with no drafter is a mistake rather than a silent default:
+            // the caller clearly meant to turn the feature on.
+            if self.automatic
+                || self.min_proposals.is_some()
+                || self.max_proposals.is_some()
+                || self.lookup_window.is_some()
+            {
+                return Err(
+                    "a speculative setting was given without --speculative <drafter directory> \
+                     or --speculative-hf <repo>"
+                        .to_string(),
+                );
+            }
+            return Ok(None);
+        };
+        let mut config = engine::SpeculativeConfig::new(drafter);
+        config.enablement = if self.automatic {
+            engine::Enablement::Automatic
+        } else {
+            engine::Enablement::Forced
+        };
+        config.min_proposals = self.min_proposals.unwrap_or(1);
+        config.max_proposals = self.max_proposals;
+        if let Some(window) = self.lookup_window {
+            config.lookup = engine::LookupWindow::new(window, window);
+        }
+        config.confidence_threshold = self.confidence;
+        config.fail_open = fail_open;
+        Ok(Some(config))
+    }
+}
+
+fn usize_of(flag: &str, value: Option<&str>) -> Result<usize, String> {
+    value
+        .ok_or_else(|| format!("{flag} needs a value"))?
+        .parse::<usize>()
+        .map_err(|_| format!("{flag} needs a number"))
+}
+
+fn float_of(flag: &str, value: Option<&str>) -> Result<f32, String> {
+    value
+        .ok_or_else(|| format!("{flag} needs a value"))?
+        .parse::<f32>()
+        .map_err(|_| format!("{flag} needs a number"))
+}
+
+/// One CLI option and its 1:1 `GENIE_*` environment variable counterpart.
+struct EnvFlagSpec {
+    flag: &'static str,
+    env_var: &'static str,
+    is_bool: bool,
+}
+
+const GENERATE_ENV_FLAGS: &[EnvFlagSpec] = &[
+    EnvFlagSpec {
+        flag: "--model",
+        env_var: "GENIE_MODEL",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--model-hf",
+        env_var: "GENIE_MODEL_HF",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--prompt",
+        env_var: "GENIE_PROMPT",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--max-tokens",
+        env_var: "GENIE_MAX_TOKENS",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--context",
+        env_var: "GENIE_CONTEXT",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--kv-format",
+        env_var: "GENIE_KV_FORMAT",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--activation-format",
+        env_var: "GENIE_ACTIVATION_FORMAT",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--cached-state-format",
+        env_var: "GENIE_CACHED_STATE_FORMAT",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--kv-pool-bytes",
+        env_var: "GENIE_KV_POOL_BYTES",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--no-ane-accelerate",
+        env_var: "GENIE_NO_ANE_ACCELERATE",
+        is_bool: true,
+    },
+    EnvFlagSpec {
+        flag: "--speculative",
+        env_var: "GENIE_SPECULATIVE",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--speculative-hf",
+        env_var: "GENIE_SPECULATIVE_HF",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--no-speculative",
+        env_var: "GENIE_NO_SPECULATIVE",
+        is_bool: true,
+    },
+    EnvFlagSpec {
+        flag: "--speculative-auto",
+        env_var: "GENIE_SPECULATIVE_AUTO",
+        is_bool: true,
+    },
+    EnvFlagSpec {
+        flag: "--speculative-min-proposals",
+        env_var: "GENIE_SPECULATIVE_MIN_PROPOSALS",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--speculative-max-proposals",
+        env_var: "GENIE_SPECULATIVE_MAX_PROPOSALS",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--speculative-lookup-window",
+        env_var: "GENIE_SPECULATIVE_LOOKUP_WINDOW",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--speculative-confidence",
+        env_var: "GENIE_SPECULATIVE_CONFIDENCE",
+        is_bool: false,
+    },
+];
+
+const SERVE_ENV_FLAGS: &[EnvFlagSpec] = &[
+    EnvFlagSpec {
+        flag: "--model",
+        env_var: "GENIE_MODEL",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--model-hf",
+        env_var: "GENIE_MODEL_HF",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--host",
+        env_var: "GENIE_HOST",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--port",
+        env_var: "GENIE_PORT",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--context",
+        env_var: "GENIE_CONTEXT",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--kv-format",
+        env_var: "GENIE_KV_FORMAT",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--activation-format",
+        env_var: "GENIE_ACTIVATION_FORMAT",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--cached-state-format",
+        env_var: "GENIE_CACHED_STATE_FORMAT",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--kv-pool-bytes",
+        env_var: "GENIE_KV_POOL_BYTES",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--no-ane-accelerate",
+        env_var: "GENIE_NO_ANE_ACCELERATE",
+        is_bool: true,
+    },
+    EnvFlagSpec {
+        flag: "--no-gpu-keepalive",
+        env_var: "GENIE_NO_GPU_KEEPALIVE",
+        is_bool: true,
+    },
+    EnvFlagSpec {
+        flag: "--concurrency",
+        env_var: "GENIE_CONCURRENCY",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--no-generation-config",
+        env_var: "GENIE_NO_GENERATION_CONFIG",
+        is_bool: true,
+    },
+    EnvFlagSpec {
+        flag: "--temperature",
+        env_var: "GENIE_TEMPERATURE",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--top-k",
+        env_var: "GENIE_TOP_K",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--top-p",
+        env_var: "GENIE_TOP_P",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--min-p",
+        env_var: "GENIE_MIN_P",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--repetition-penalty",
+        env_var: "GENIE_REPETITION_PENALTY",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--presence-penalty",
+        env_var: "GENIE_PRESENCE_PENALTY",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--frequency-penalty",
+        env_var: "GENIE_FREQUENCY_PENALTY",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--suffix-repetition-length",
+        env_var: "GENIE_SUFFIX_REPETITION_LENGTH",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--banned-tokens",
+        env_var: "GENIE_BANNED_TOKENS",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--no-prefix-cache",
+        env_var: "GENIE_NO_PREFIX_CACHE",
+        is_bool: true,
+    },
+    EnvFlagSpec {
+        flag: "--prefix-cache-page-size",
+        env_var: "GENIE_PREFIX_CACHE_PAGE_SIZE",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--prefix-cache-hot-bytes",
+        env_var: "GENIE_PREFIX_CACHE_HOT_BYTES",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--prefix-cache-ttl-ms",
+        env_var: "GENIE_PREFIX_CACHE_TTL_MS",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--prefix-cache-peak-headroom",
+        env_var: "GENIE_PREFIX_CACHE_PEAK_HEADROOM",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--prefix-cache-session-cap",
+        env_var: "GENIE_PREFIX_CACHE_SESSION_CAP",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--prefix-cache-salt",
+        env_var: "GENIE_PREFIX_CACHE_SALT",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--prefix-cache-cold-dir",
+        env_var: "GENIE_PREFIX_CACHE_COLD_DIR",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--prefix-cache-disk-quota",
+        env_var: "GENIE_PREFIX_CACHE_DISK_QUOTA",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--speculative",
+        env_var: "GENIE_SPECULATIVE",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--speculative-hf",
+        env_var: "GENIE_SPECULATIVE_HF",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--no-speculative",
+        env_var: "GENIE_NO_SPECULATIVE",
+        is_bool: true,
+    },
+    EnvFlagSpec {
+        flag: "--speculative-auto",
+        env_var: "GENIE_SPECULATIVE_AUTO",
+        is_bool: true,
+    },
+    EnvFlagSpec {
+        flag: "--speculative-min-proposals",
+        env_var: "GENIE_SPECULATIVE_MIN_PROPOSALS",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--speculative-max-proposals",
+        env_var: "GENIE_SPECULATIVE_MAX_PROPOSALS",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--speculative-lookup-window",
+        env_var: "GENIE_SPECULATIVE_LOOKUP_WINDOW",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--speculative-confidence",
+        env_var: "GENIE_SPECULATIVE_CONFIDENCE",
+        is_bool: false,
+    },
+];
+
+fn env_lookup(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+fn parse_env_bool(env_var: &str, raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "false" | "off" | "no" => Ok(false),
+        "1" | "true" | "on" | "yes" => Ok(true),
+        _ => Err(format!(
+            "{env_var} expects a boolean (1/0, true/false, on/off, yes/no), got '{raw}'"
+        )),
+    }
+}
+
+/// Prepend env-derived arguments before explicit CLI arguments so CLI flags
+/// always override environment variables.
+///
+/// Returns `(combined_args, env_arg_count)` so mutually exclusive flag pairs
+/// can distinguish environment values from explicit CLI overrides.
+fn prepend_env_args(
+    specs: &[EnvFlagSpec],
+    env: impl Fn(&str) -> Option<String>,
+    cli_args: &[String],
+) -> Result<(Vec<String>, usize), String> {
+    let mut combined = Vec::with_capacity(cli_args.len());
+    for spec in specs {
+        let Some(raw) = env(spec.env_var) else {
+            continue;
+        };
+        if spec.is_bool {
+            if parse_env_bool(spec.env_var, &raw)? {
+                combined.push(spec.flag.to_string());
+            }
+        } else if !raw.is_empty() {
+            combined.push(spec.flag.to_string());
+            combined.push(raw);
+        }
+    }
+    let env_arg_count = combined.len();
+    combined.extend_from_slice(cli_args);
+    Ok((combined, env_arg_count))
+}
+
+#[cfg(test)]
+fn parse(arguments: &[String]) -> Result<Options, String> {
+    parse_with_env(arguments, |_| None)
+}
+
+fn parse_with_env(
+    arguments: &[String],
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Options, String> {
+    let (arguments, env_arg_count) = prepend_env_args(GENERATE_ENV_FLAGS, env, arguments)?;
+    let mut model_sources = ExclusiveSource::default();
+    let mut speculative_sources = ExclusiveSource::default();
+    let mut prompt = None;
+    let mut max_tokens = 32usize;
+    let mut context: Option<usize> = None;
+    let mut kv_format = KvFormat::Bf16;
+    let mut activation_format = engine::ActivationFormat::default();
+    let mut cached_state_format = engine::CachedStateFormat::default();
+    let mut kv_pool_bytes = None;
+    let mut disable_ane_accelerate = false;
+    let mut speculative = SpeculativeFlags::default();
+    let mut visuals: Vec<VisualInput> = Vec::new();
+
+    let mut index = 0usize;
+    while index < arguments.len() {
+        let is_cli = index >= env_arg_count;
+        let flag = arguments[index].as_str();
+        let next = arguments.get(index + 1).map(String::as_str);
+        let value = || {
+            arguments
+                .get(index + 1)
+                .cloned()
+                .ok_or_else(|| format!("{flag} needs a value"))
+        };
+        match flag {
+            "--model" => {
+                model_sources.set_local(PathBuf::from(value()?), is_cli);
+                index += 2;
+                continue;
+            }
+            "--model-hf" => {
+                model_sources.set_hf(value()?, is_cli);
+                index += 2;
+                continue;
+            }
+            "--speculative" => {
+                let path = arguments
+                    .get(index + 1)
+                    .cloned()
+                    .ok_or_else(|| "--speculative needs a drafter directory".to_string())?;
+                speculative_sources.set_local(PathBuf::from(path), is_cli);
+                index += 2;
+                continue;
+            }
+            "--speculative-hf" => {
+                let raw = arguments
+                    .get(index + 1)
+                    .cloned()
+                    .ok_or_else(|| "--speculative-hf needs a Hugging Face repo spec".to_string())?;
+                speculative_sources.set_hf(raw, is_cli);
+                index += 2;
+                continue;
+            }
+            _ => {}
+        }
+        if speculative.take(flag, next)? {
+            index += if SpeculativeFlags::consumes_value(flag) {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        match flag {
+            "--prompt" => {
+                prompt = Some(value()?);
+                index += 2;
+            }
+            "--no-ane-accelerate" => {
+                disable_ane_accelerate = true;
+                index += 1;
+            }
+            "--max-tokens" => {
+                max_tokens = value()?
+                    .parse()
+                    .map_err(|_| "--max-tokens needs a number".to_string())?;
+                index += 2;
+            }
+            "--context" => {
+                context = parse_context_arg(&value()?)?;
+                index += 2;
+            }
+            "--kv-format" => {
+                kv_format = value()?
+                    .parse::<KvFormat>()
+                    .map_err(|error| format!("--kv-format: {error}"))?;
+                index += 2;
+            }
+            "--activation-format" => {
+                activation_format = value()?
+                    .parse::<engine::ActivationFormat>()
+                    .map_err(|error| format!("--activation-format: {error}"))?;
+                index += 2;
+            }
+            "--cached-state-format" => {
+                cached_state_format = value()?
+                    .parse::<engine::CachedStateFormat>()
+                    .map_err(|error| format!("--cached-state-format: {error}"))?;
+                index += 2;
+            }
+            "--kv-pool-bytes" => {
+                kv_pool_bytes =
+                    Some(value()?.parse::<u64>().map_err(|_| {
+                        "--kv-pool-bytes needs a whole number of bytes".to_string()
+                    })?);
+                index += 2;
+            }
+            // Both visual flags repeat, and the order they repeat in is the
+            // request's part order. The bounds are checked once over every
+            // plan afterwards, so this parser counts nothing of its own.
+            "--image" => {
+                visuals.push(VisualInput {
+                    kind: VisualInputKind::Image,
+                    source: PathBuf::from(value()?),
+                });
+                index += 2;
+            }
+            "--frames" => {
+                visuals.push(VisualInput {
+                    kind: VisualInputKind::Frames,
+                    source: PathBuf::from(value()?),
+                });
+                index += 2;
+            }
+            other => return Err(format!("unknown option '{other}'\n\n{USAGE}")),
+        }
+    }
+
+    let model = model_sources
+        .resolve("--model", "--model-hf", "GENIE_MODEL", "GENIE_MODEL_HF")?
+        .ok_or_else(|| format!("either --model or --model-hf is required\n\n{USAGE}"))?;
+    match speculative_sources.resolve(
+        "--speculative",
+        "--speculative-hf",
+        "GENIE_SPECULATIVE",
+        "GENIE_SPECULATIVE_HF",
+    )? {
+        Some(ModelSource::LocalDir(path)) => speculative.drafter = Some(path),
+        Some(ModelSource::HfRepo(spec)) => speculative.drafter_hf = Some(spec),
+        None => {}
+    }
+    let prompt = prompt.ok_or_else(|| format!("--prompt is required\n\n{USAGE}"))?;
+    if max_tokens == 0 {
+        return Err("--max-tokens must be at least 1".to_string());
+    }
+    if context == Some(0) {
+        return Err("--context must be at least 1".to_string());
+    }
+    if kv_pool_bytes == Some(0) {
+        return Err("--kv-pool-bytes must be at least 1".to_string());
+    }
+    speculative.validate_before_download(true)?;
+    Ok(Options {
+        model,
+        prompt,
+        max_tokens,
+        context,
+        kv_format,
+        activation_format,
+        cached_state_format,
+        kv_pool_bytes,
+        disable_ane_accelerate,
+        speculative,
+        visuals,
+    })
+}
+
+/// Which visual a `--image` or `--frames` input asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VisualInputKind {
+    /// One image file.
+    Image,
+    /// A directory of frame files, read in order.
+    Frames,
+}
+
+/// One visual input, in the order the command line gave it.
+///
+/// The order is the request's part order, so a command line that mixes
+/// `--image` and `--frames` plans the sequence it wrote rather than a
+/// regrouping of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VisualInput {
+    kind: VisualInputKind,
+    source: PathBuf,
+}
+
+/// What one asset's source declared, kept only so the report can name it.
+///
+/// A plan carries the planned geometry, not the extent the file claimed, and
+/// a caller shortens the file it holds rather than the one the plan resized.
+/// Reporting both is what lets a caller act on the report.
+struct ProbedSource {
+    width: u32,
+    height: u32,
+    /// Frames the directory held; `None` for a single image.
+    frames_on_disk: Option<usize>,
+}
+
+/// The patch geometry the model directory declares.
+///
+/// The triple is the checkpoint's own, read from its `vision_config` and never
+/// a default this binary invents: a checkpoint with no visual stack is refused
+/// here by name instead of being planned as though it had one.
+fn patch_geometry(model: &Path) -> Result<PatchGeometry, String> {
+    let document = std::fs::read_to_string(model.join("config.json"))
+        .map_err(|error| format!("cannot read the model's config: {error}"))?;
+    if is_inkling2_model(model) {
+        let cfg = inkling2::Inkling2Config::from_json(&document)
+            .map_err(|error| format!("cannot use the model's config: {error}"))?;
+        if cfg.vision.is_none() {
+            return Err("the model's visual surface refuses: language-model-only checkpoint has no vision_config".to_string());
+        }
+    }
+    let config = qwen3_5::config::Config::from_json(&document)
+        .map_err(|error| format!("cannot use the model's config: {error}"))?;
+    let surface = config
+        .visual()
+        .map_err(|error| format!("the model's visual surface refuses: {error}"))?;
+    let declared = surface.vision;
+    let edge = |name: &str, value: usize| {
+        u32::try_from(value).map_err(|_| format!("the surface's {name} {value} does not fit u32"))
+    };
+    PatchGeometry::new(
+        edge("patch_size", declared.patch_size)?,
+        edge("temporal_patch_size", declared.temporal_patch_size)?,
+        edge("spatial_merge_size", declared.spatial_merge_size)?,
+    )
+    .map_err(|error| format!("the model's patch geometry refuses: {error}"))
+}
+
+/// Every input's plan, as one report line per asset plus one for the request.
+///
+/// The request-level bounds are asked once, over every plan, through the one
+/// entry point that owns them. A refusal therefore names the whole request
+/// rather than the asset that happened to cross a bound first, and nothing is
+/// reported for a request the bounds refuse.
+fn plan_visuals(visuals: &[VisualInput], geometry: PatchGeometry) -> Result<Vec<String>, String> {
+    let mut lines = Vec::with_capacity(visuals.len() + 1);
+    let mut plans = Vec::with_capacity(visuals.len());
+    for (index, input) in visuals.iter().enumerate() {
+        let (source, plan) = plan_one(input, geometry)?;
+        let merged = plan
+            .merged_tokens()
+            .ok_or_else(|| named_refusal(input.source.display(), "holds no merged token count"))?;
+        lines.push(describe_plan(index + 1, input, &source, &plan, merged));
+        plans.push(plan);
+    }
+    let merged_tokens = vision::plan_request(&plans)
+        .map_err(|error| format!("the visual plans are refused: {error}"))?;
+    lines.push(request_total(&plans, merged_tokens));
+    Ok(lines)
+}
+
+/// One input's plan, and the source facts its report line names.
+fn plan_one(
+    input: &VisualInput,
+    geometry: PatchGeometry,
+) -> Result<(ProbedSource, VisualPlan), String> {
+    match input.kind {
+        VisualInputKind::Image => {
+            let dimensions = probe_source(&input.source)?;
+            let plan = VisualPlan::image(geometry, dimensions.width, dimensions.height)
+                .map_err(|error| named_refusal(input.source.display(), error))?;
+            Ok((
+                ProbedSource {
+                    width: dimensions.width,
+                    height: dimensions.height,
+                    frames_on_disk: None,
+                },
+                plan,
+            ))
+        }
+        VisualInputKind::Frames => {
+            let files = read_frame_directory(input)?;
+            let mut head: Option<SourceDimensions> = None;
+            for (index, file) in files.iter().enumerate() {
+                let dimensions = probe_source(file)?;
+                match head {
+                    None => head = Some(dimensions),
+                    Some(first)
+                        if dimensions.width != first.width || dimensions.height != first.height =>
+                    {
+                        // A sequence is resized as one extent, so a frame of a
+                        // different size has no place in this plan. Both sizes
+                        // are named because the caller has to know which frame
+                        // disagrees before it can shorten its directory.
+                        return Err(named_refusal(
+                            input.source.display(),
+                            format!(
+                                "frame {index} is {}x{} but frame 0 is {}x{}; every frame in a \
+                                 sequence must share width and height",
+                                dimensions.width, dimensions.height, first.width, first.height
+                            ),
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+            // An empty directory holds no extent to plan from, so the sampler
+            // is never reached; its own refusal is what is reported.
+            let Some(first) = head else {
+                return Err(named_refusal(input.source.display(), LimitError::NoFrames));
+            };
+            let plan = VisualPlan::frame_sequence(
+                geometry,
+                first.width,
+                first.height,
+                &frame_timestamps(files.len()),
+            )
+            .map_err(|error| named_refusal(input.source.display(), error))?;
+            Ok((
+                ProbedSource {
+                    width: first.width,
+                    height: first.height,
+                    frames_on_disk: Some(files.len()),
+                },
+                plan,
+            ))
+        }
+    }
+}
+
+/// One file's source dimensions, admitted through the source caps.
+///
+/// A plan needs the extent, not the pixels. The probe reads the decoder's own
+/// dimensions out of a bounded header window and allocates no pixel buffer, so
+/// reporting a plan costs a header read and happens before any source could
+/// cost memory.
+fn probe_source(path: &Path) -> Result<SourceDimensions, String> {
+    let dimensions = probe_file(path).map_err(|error| named_refusal(path.display(), error))?;
+    decoded_cost(dimensions).map_err(|error| named_refusal(path.display(), error))?;
+    Ok(dimensions)
+}
+
+/// The frame files one directory holds, in byte order of file name.
+///
+/// Only regular files are admitted. A subdirectory or a symlink is refused by
+/// name rather than skipped: a frame that quietly vanished between the
+/// directory and the plan is exactly the failure this command must not have,
+/// and a caller that never saw the refusal has nothing to fix. File names are
+/// compared as bytes, so a directory written as zero-padded numbers reads back
+/// in the order it was meant to.
+fn read_frame_directory(input: &VisualInput) -> Result<Vec<PathBuf>, String> {
+    let directory = &input.source;
+    let entries = std::fs::read_dir(directory)
+        .map_err(|error| named_refusal(directory.display(), format!("cannot be read: {error}")))?;
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            named_refusal(directory.display(), format!("cannot be read: {error}"))
+        })?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // `file_type` does not follow a symlink, so a link to a real image is
+        // refused here rather than read through.
+        let kind = entry
+            .file_type()
+            .map_err(|error| named_refusal(&name, format!("cannot be examined: {error}")))?;
+        if !kind.is_file() {
+            return Err(format!(
+                "the visual plan for {} is refused: it holds {name}, which is not a regular file",
+                directory.display(),
+            ));
+        }
+        files.push(entry.path());
+    }
+    files.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
+    Ok(files)
+}
+
+/// The moments a directory's frames are placed at.
+///
+/// A frame file carries no time of its own, so the frames are placed evenly at
+/// the processor's own sampling rate. Spacing them at `SAMPLE_FPS` is what
+/// makes the sampler keep every one of them: a plan that named a frame it
+/// dropped would leave the caller unable to predict the count it has to
+/// shorten its input to, and a rate this binary invented would put a number the
+/// caller never chose into the plan.
+fn frame_timestamps(count: usize) -> Vec<f64> {
+    (0..count).map(|index| index as f64 / SAMPLE_FPS).collect()
+}
+
+/// One asset's report line.
+///
+/// The grid, the resized extent and the merged count are the plan's own
+/// arithmetic; the source extent is the header's, because the two are what a
+/// caller compares to decide what to resize.
+fn describe_plan(
+    index: usize,
+    input: &VisualInput,
+    source: &ProbedSource,
+    plan: &VisualPlan,
+    merged: u64,
+) -> String {
+    let grid = plan.grid();
+    let resized = plan.resized();
+    let source_line = format!("source {}x{}", source.width, source.height);
+    let lead = match input.kind {
+        VisualInputKind::Image => format!("image {} {}", input.source.display(), source_line),
+        VisualInputKind::Frames => format!(
+            "frames {} {} on disk, {} sampled {}",
+            input.source.display(),
+            source.frames_on_disk.unwrap_or(0),
+            plan.sampled().len(),
+            source_line
+        ),
+    };
+    // Only a sequence can repeat a frame: an image is a single frame the
+    // temporal axis duplicates, which is not the same statement.
+    let repeated = match input.kind {
+        VisualInputKind::Frames if plan.temporal().repeats_last => " (last frame repeated)",
+        _ => "",
+    };
+    format!(
+        "visual plan {index}: {lead} planned {}x{} grid t={} h={} w={} merged {merged}{repeated}",
+        resized.width, resized.height, grid.t, grid.h, grid.w,
+    )
+}
+
+/// The request's own line: what every plan adds up to, against the bound.
+///
+/// The admitted merged count and the bound are both the request check's own
+/// figures, so this line reports a total rather than a second opinion about it.
+fn request_total(plans: &[VisualPlan], merged_tokens: u64) -> String {
+    let mut images = 0u64;
+    let mut sequences = 0u64;
+    let mut sampled = 0u64;
+    for plan in plans {
+        match plan.kind() {
+            InputKind::Image => images += 1,
+            InputKind::FrameSequence => {
+                sequences += 1;
+                sampled += plan.sampled().len() as u64;
+            }
+        }
+    }
+    format!(
+        "visual plan request: {}, {}, {merged_tokens} merged tokens, sampled frames {sampled}, \
+         limit {MAX_MERGED_TOKENS}",
+        counted(images, "image"),
+        counted(sequences, "sequence"),
+    )
+}
+
+/// A count with the noun it needs, so a report never reads "1 images".
+fn counted(count: u64, singular: &str) -> String {
+    if count == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{count} {singular}s")
+    }
+}
+
+/// A refusal wrapped with the input that earned it.
+///
+/// The limit and the demand are the words of the crate that owns the bound;
+/// this only says whose input was refused, so no bound is restated here.
+fn named_refusal<E: std::fmt::Display, L: std::fmt::Display>(label: L, error: E) -> String {
+    format!("the visual plan for {label} is refused: {error}")
+}
+
+/// What a visual command line does once it has reported its plan.
+///
+/// The plan is real and the bounds were checked, but `generate` runs a bare
+/// prompt continuation with no chat template, so the placeholder rows a plan
+/// describes cannot be filled here. Visual inference runs through the engine
+/// behind `genie serve`; naming that is the difference between a request that
+/// says what it did not do and one that quietly drops every visual part.
+fn refuse_visual_inference() -> String {
+    "the visual plan is reported, but this build does not run visual inference; visual \
+     inference runs through genie serve"
+        .to_string()
+}
+
+/// The parsed `genie serve` command line.
+#[derive(Debug)]
+struct ServeOptions {
+    model: ModelSource,
+    host: String,
+    port: u16,
+    context: Option<usize>,
+    kv_format: KvFormat,
+    activation_format: engine::ActivationFormat,
+    cached_state_format: engine::CachedStateFormat,
+    kv_pool_bytes: Option<u64>,
+    concurrency: usize,
+    ignore_model_generation_config: bool,
+    overrides: engine::SamplingOverrides,
+    /// The hot prefix cache's flags (ON by default unless `--no-prefix-cache`).
+    prefix_cache: PrefixCacheFlags,
+    /// Speculative decoding's flags, off unless `--speculative` / `--speculative-hf`
+    /// is present or `<model>/speculator/` is auto-discovered.
+    speculative: SpeculativeFlags,
+    /// Disable the startup-frozen Neural Engine prefill lane (`--no-ane-accelerate`).
+    disable_ane_accelerate: bool,
+    /// Keep resident GPU allocations wired across idle gaps (`true` by default;
+    /// disabled with `--no-gpu-keepalive` or `GENIE_NO_GPU_KEEPALIVE=1`).
+    gpu_keepalive: bool,
+}
+
+fn serve_command(arguments: &[String]) -> Result<(), String> {
+    let options = parse_serve_with_env(arguments, env_lookup)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("cannot start the async runtime: {error}"))?;
+    runtime.block_on(serve_async(options))
+}
+
+async fn serve_async(mut options: ServeOptions) -> Result<(), String> {
+    // Reject speculative flag conflicts before spending time downloading weights.
+    options.speculative.validate_before_download(false)?;
+
+    let (downloaded_model, downloaded_drafter) = hub::download_hf_specs_async(
+        options.model.hf_spec(),
+        options.speculative.drafter_hf.as_ref(),
+    )
+    .await
+    .map_err(|err| err.to_string())?;
+    let (model_dir, model_id) = match (&options.model, downloaded_model) {
+        (ModelSource::LocalDir(path), _) => {
+            let id = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "model".to_string());
+            (path.clone(), id)
+        }
+        (ModelSource::HfRepo(spec), Some(path)) => (path, spec.default_model_id()),
+        (ModelSource::HfRepo(_), None) => unreachable!("HF model spec must resolve to a path"),
+    };
+    if let Some(drafter_path) = downloaded_drafter {
+        options.speculative.drafter = Some(drafter_path);
+        options.speculative.drafter_hf = None;
+    }
+
+    let resolved_drafter = options.speculative.resolve_drafter(&model_dir);
+    let drafter_dir = resolved_drafter.as_ref().map(|(path, _)| path.as_path());
+    let prefix_cache_enabled = !options.prefix_cache.disabled;
+    let (context, recommended_prefix_budget) = resolve_context_and_warn(
+        options.context,
+        &model_dir,
+        drafter_dir,
+        options.kv_format,
+        options.concurrency,
+        prefix_cache_enabled,
+        AutoContextMode::Serve,
+    )?;
+    let disable_speculative = options.speculative.disabled;
+    let engine = adapter::ResidentEngine::open_with_options(
+        &model_dir,
+        engine::EngineConfig {
+            context,
+            queue_capacity: serve_queue_capacity(options.concurrency),
+            max_concurrency: options.concurrency,
+            ignore_model_generation_config: options.ignore_model_generation_config,
+            overrides: options.overrides,
+            prefix_cache: options
+                .prefix_cache
+                .into_config(context, recommended_prefix_budget)?,
+            speculative: options.speculative.into_config_for_model(&model_dir)?,
+            disable_ane_accelerate: options.disable_ane_accelerate,
+            kv_format: options.kv_format,
+            activation_format: options.activation_format,
+            kv_pool_bytes: options.kv_pool_bytes,
+            gpu_keepalive: options.gpu_keepalive,
+        },
+        engine::DecodeMlp::default(),
+        engine::EngineOpenOptions::default()
+            .with_cached_state_format(options.cached_state_format)
+            .with_disable_speculative(disable_speculative),
+    )?;
+    let limits = server::Limits {
+        context,
+        // Report the configured active concurrency bound so `/v1/models`
+        // reflects `--concurrency`.
+        max_concurrency: options.concurrency,
+        ..server::Limits::default()
+    };
+    let token = CancellationToken::new();
+    let shutdown_token = token.clone();
+    tokio::spawn(async move {
+        let terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
+        let mut terminate = match terminate {
+            Ok(signal) => signal,
+            Err(error) => {
+                eprintln!("genie: cannot watch SIGTERM: {error}");
+                shutdown_token.cancel();
+                return;
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = terminate.recv() => {},
+        }
+        shutdown_token.cancel();
+    });
+    eprintln!(
+        "genie: serving model '{model_id}' on {}:{}",
+        options.host, options.port
+    );
+    server::serve::serve(
+        Arc::new(engine),
+        &server::serve::ServeConfig {
+            host: options.host,
+            port: options.port,
+            model_id,
+            limits,
+        },
+        token,
+    )
+    .await
+}
+
+#[cfg(test)]
+fn parse_serve(arguments: &[String]) -> Result<ServeOptions, String> {
+    parse_serve_with_env(arguments, |_| None)
+}
+
+fn parse_serve_with_env(
+    arguments: &[String],
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<ServeOptions, String> {
+    let (arguments, env_arg_count) = prepend_env_args(SERVE_ENV_FLAGS, env, arguments)?;
+    let mut model_sources = ExclusiveSource::default();
+    let mut speculative_sources = ExclusiveSource::default();
+    let mut host = "127.0.0.1".to_string();
+    let mut port = 8000u16;
+    let mut context: Option<usize> = None;
+    let mut kv_format = KvFormat::Bf16;
+    let mut activation_format = engine::ActivationFormat::default();
+    let mut cached_state_format = engine::CachedStateFormat::default();
+    let mut kv_pool_bytes = None;
+    let mut concurrency = engine::GROUP_LIMIT;
+    let mut ignore_model_generation_config = false;
+    let mut prefix_cache = PrefixCacheFlags::default();
+    let mut speculative = SpeculativeFlags::default();
+    let mut disable_ane_accelerate = false;
+    let mut gpu_keepalive = true;
+    let mut overrides = engine::SamplingOverrides::default();
+
+    let mut index = 0usize;
+    while index < arguments.len() {
+        let is_cli = index >= env_arg_count;
+        let flag = arguments[index].as_str();
+        let value = || {
+            arguments
+                .get(index + 1)
+                .cloned()
+                .ok_or_else(|| format!("{flag} needs a value"))
+        };
+        let float = |name: &str| -> Result<f32, String> {
+            value()?
+                .parse::<f32>()
+                .map_err(|_| format!("{name} needs a number"))
+        };
+        let integer = |name: &str| -> Result<usize, String> {
+            value()?
+                .parse::<usize>()
+                .map_err(|_| format!("{name} needs a number"))
+        };
+        match flag {
+            "--model" => {
+                model_sources.set_local(PathBuf::from(value()?), is_cli);
+                index += 2;
+                continue;
+            }
+            "--model-hf" => {
+                model_sources.set_hf(value()?, is_cli);
+                index += 2;
+                continue;
+            }
+            "--speculative" => {
+                let path = arguments
+                    .get(index + 1)
+                    .cloned()
+                    .ok_or_else(|| "--speculative needs a drafter directory".to_string())?;
+                speculative_sources.set_local(PathBuf::from(path), is_cli);
+                index += 2;
+                continue;
+            }
+            "--speculative-hf" => {
+                let raw = arguments
+                    .get(index + 1)
+                    .cloned()
+                    .ok_or_else(|| "--speculative-hf needs a Hugging Face repo spec".to_string())?;
+                speculative_sources.set_hf(raw, is_cli);
+                index += 2;
+                continue;
+            }
+            _ => {}
+        }
+        // The prefix-cache group is taken first, so neither subcommand has to
+        // repeat the list of flags that belong to it.
+        if prefix_cache.take(flag, arguments.get(index + 1).map(String::as_str))? {
+            index += if PrefixCacheFlags::consumes_value(flag) {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        // Speculative decoding's flags are taken the same way, so a flag whose
+        // meaning is "off unless this is given" stays off by default rather than
+        // by a line of code nobody looks at twice.
+        if speculative.take(flag, arguments.get(index + 1).map(String::as_str))? {
+            index += if SpeculativeFlags::consumes_value(flag) {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        match flag {
+            "--no-ane-accelerate" => {
+                disable_ane_accelerate = true;
+                index += 1;
+            }
+            "--no-gpu-keepalive" => {
+                gpu_keepalive = false;
+                index += 1;
+            }
+            "--host" => {
+                host = value()?;
+                index += 2;
+            }
+            "--port" => {
+                port = value()?
+                    .parse()
+                    .map_err(|_| "--port needs a number".to_string())?;
+                index += 2;
+            }
+            "--context" => {
+                context = parse_context_arg(&value()?)?;
+                index += 2;
+            }
+            "--kv-format" => {
+                kv_format = value()?
+                    .parse::<KvFormat>()
+                    .map_err(|error| format!("--kv-format: {error}"))?;
+                index += 2;
+            }
+            "--activation-format" => {
+                activation_format = value()?
+                    .parse::<engine::ActivationFormat>()
+                    .map_err(|error| format!("--activation-format: {error}"))?;
+                index += 2;
+            }
+            "--cached-state-format" => {
+                cached_state_format = value()?
+                    .parse::<engine::CachedStateFormat>()
+                    .map_err(|error| format!("--cached-state-format: {error}"))?;
+                index += 2;
+            }
+            "--kv-pool-bytes" => {
+                kv_pool_bytes =
+                    Some(value()?.parse::<u64>().map_err(|_| {
+                        "--kv-pool-bytes needs a whole number of bytes".to_string()
+                    })?);
+                index += 2;
+            }
+            "--concurrency" => {
+                concurrency = integer("--concurrency")?;
+                index += 2;
+            }
+            "--no-generation-config" => {
+                ignore_model_generation_config = true;
+                index += 1;
+            }
+            "--temperature" => {
+                overrides.temperature = Some(float("--temperature")?);
+                index += 2;
+            }
+            "--top-k" => {
+                overrides.top_k = Some(
+                    value()?
+                        .parse::<i32>()
+                        .map_err(|_| "--top-k needs a number".to_string())?,
+                );
+                index += 2;
+            }
+            "--top-p" => {
+                overrides.top_p = Some(float("--top-p")?);
+                index += 2;
+            }
+            "--min-p" => {
+                overrides.min_p = Some(float("--min-p")?);
+                index += 2;
+            }
+            "--repetition-penalty" => {
+                overrides.repetition_penalty = Some(float("--repetition-penalty")?);
+                index += 2;
+            }
+            "--presence-penalty" => {
+                overrides.presence_penalty = Some(float("--presence-penalty")?);
+                index += 2;
+            }
+            "--frequency-penalty" => {
+                overrides.frequency_penalty = Some(float("--frequency-penalty")?);
+                index += 2;
+            }
+            "--suffix-repetition-length" => {
+                overrides.suffix_repetition_length = Some(integer("--suffix-repetition-length")?);
+                index += 2;
+            }
+            "--banned-tokens" => {
+                let raw = value()?;
+                let mut tokens = Vec::new();
+                for piece in raw.split(',') {
+                    let piece = piece.trim();
+                    if piece.is_empty() {
+                        continue;
+                    }
+                    let token: u32 = piece.parse().map_err(|_| {
+                        "--banned-tokens needs comma-separated token identifiers".to_string()
+                    })?;
+                    tokens.push(token);
+                }
+                overrides.banned_tokens = Some(tokens);
+                index += 2;
+            }
+            other => return Err(format!("unknown option '{other}'\n\n{USAGE}")),
+        }
+    }
+
+    let model = model_sources
+        .resolve("--model", "--model-hf", "GENIE_MODEL", "GENIE_MODEL_HF")?
+        .ok_or_else(|| format!("either --model or --model-hf is required\n\n{USAGE}"))?;
+    match speculative_sources.resolve(
+        "--speculative",
+        "--speculative-hf",
+        "GENIE_SPECULATIVE",
+        "GENIE_SPECULATIVE_HF",
+    )? {
+        Some(ModelSource::LocalDir(path)) => speculative.drafter = Some(path),
+        Some(ModelSource::HfRepo(spec)) => speculative.drafter_hf = Some(spec),
+        None => {}
+    }
+    if speculative.disabled && speculative.drafter_hf.is_some() {
+        return Err("--no-speculative cannot be combined with --speculative-hf".to_string());
+    }
+    if context == Some(0) {
+        return Err("--context must be at least 1".to_string());
+    }
+    if kv_pool_bytes == Some(0) {
+        return Err("--kv-pool-bytes must be at least 1".to_string());
+    }
+    if concurrency == 0 {
+        return Err("--concurrency must be at least 1 (got 0)".to_string());
+    }
+    Ok(ServeOptions {
+        prefix_cache,
+        speculative,
+        disable_ane_accelerate,
+        gpu_keepalive,
+        model,
+        host,
+        port,
+        context,
+        kv_format,
+        activation_format,
+        cached_state_format,
+        kv_pool_bytes,
+        concurrency,
+        ignore_model_generation_config,
+        overrides,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    //! The T9 acceptance contract is the CLI surface for speculative decoding.
+    //!
+    //! Each test below pins one clause from the spec acceptance paragraph;
+    //! a regression that breaks any clause surfaces with the clause's own
+    //! wording in the failure message, so the T10 measurement run inherits
+    //! a tight CLI contract.
+    //!
+    //! **First-red → then green.** The current `parse_serve` /
+    //! `SpeculativeFlags::into_config` already satisfies every clause; the
+    //! tests are written forward-looking so a future refactor that loses
+    //! the contract prints the spec acceptance text rather than a generic
+    //! string. Q2 (`cargo test -p genie`) starts at zero — these tests are
+    //! the first ones to live in this crate.
+
+    use super::*;
+
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// The CRC-32 PNG specifies.
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    /// One PNG chunk: its length, its type, its body and their CRC.
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend_from_slice(data);
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&crc32(&body).to_be_bytes());
+    }
+
+    /// An 8-bit truecolour PNG that declares `width` by `height`.
+    ///
+    /// The header is the whole fixture, because the header is the whole
+    /// request: a plan is built from the extent the decoder declares, and the
+    /// probe asks for that extent without allocating a pixel buffer. Copied
+    /// from `crates/vision/src/decode.rs`, where the same builder is pinned to
+    /// pass the probe and the source caps.
+    fn png_claiming(width: u32, height: u32) -> Vec<u8> {
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        chunk(&mut out, b"IHDR", &ihdr);
+        chunk(
+            &mut out,
+            b"IDAT",
+            &[0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01],
+        );
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    /// How many temporary directories have been made, so two tests running at
+    /// once never share one.
+    static DIRECTORIES: AtomicU64 = AtomicU64::new(0);
+
+    /// A directory under the system temp root, removed when it goes out of
+    /// scope. std only, after `crates/models/dflash2/tests/support/mod.rs`.
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let unique = DIRECTORIES.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.subsec_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!(
+                "genie-visual-{tag}-{}-{nanos}-{unique}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("temp directory");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        /// Write one fixture file and hand back its path.
+        fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
+            let path = self.path.join(name);
+            std::fs::write(&path, bytes).expect("fixture file");
+            path
+        }
+
+        /// Write `count` identically sized frames, zero padded so the names
+        /// read back in the order they were meant to.
+        fn frames(&self, count: usize, width: u32, height: u32) {
+            for index in 0..count {
+                self.write(&format!("{index:03}.png"), &png_claiming(width, height));
+            }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// The converted target's own geometry, the fixture the vision crate and
+    /// the engine both plan their test inputs under.
+    fn tower() -> PatchGeometry {
+        PatchGeometry::new(16, 2, 2).expect("target geometry")
+    }
+
+    fn image(source: &Path) -> VisualInput {
+        VisualInput {
+            kind: VisualInputKind::Image,
+            source: source.to_path_buf(),
+        }
+    }
+
+    fn frames(source: &Path) -> VisualInput {
+        VisualInput {
+            kind: VisualInputKind::Frames,
+            source: source.to_path_buf(),
+        }
+    }
+
+    fn arguments(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| word.to_string()).collect()
+    }
+
+    // ------------------------------------------------------------------
+    // The command line
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn parse_keeps_a_text_only_command_line_free_of_visual_inputs_unchanged() {
+        let options = parse(&arguments(&["--model", "m", "--prompt", "hello"]))
+            .expect("a text command parses");
+        assert_eq!(options.model, ModelSource::LocalDir(PathBuf::from("m")));
+        assert_eq!(options.prompt, "hello");
+        // Default max-tokens stays 32; context defaults to auto (None).
+        assert_eq!(options.max_tokens, 32);
+        assert_eq!(options.context, None);
+        assert!(
+            options.visuals.is_empty(),
+            "a text-only request plans nothing, so it enters no visual code at all"
+        );
+
+        let bounded = parse(&arguments(&[
+            "--model",
+            "m",
+            "--prompt",
+            "hello",
+            "--max-tokens",
+            "4",
+            "--context",
+            "64",
+        ]))
+        .expect("a text command with bounds parses");
+        assert_eq!(bounded.max_tokens, 4);
+        assert_eq!(bounded.context, Some(64));
+        assert!(bounded.visuals.is_empty());
+
+        let auto_explicit = parse(&arguments(&[
+            "--model",
+            "m",
+            "--prompt",
+            "hello",
+            "--context",
+            "auto",
+        ]))
+        .expect("--context auto parses");
+        assert_eq!(auto_explicit.context, None);
+    }
+
+    #[test]
+    fn parse_accumulates_repeated_visual_flags() {
+        let options = parse(&arguments(&[
+            "--model", "m", "--prompt", "p", "--image", "a.png", "--frames", "seq", "--image",
+            "b.png",
+        ]))
+        .expect("repeated visual flags parse");
+        assert_eq!(
+            options.visuals,
+            vec![
+                image(Path::new("a.png")),
+                frames(Path::new("seq")),
+                image(Path::new("b.png")),
+            ],
+            "the order the command line wrote is the order it plans"
+        );
+        assert!(
+            parse(&arguments(&["--model", "m", "--prompt", "p", "--image"])).is_err(),
+            "--image needs a value"
+        );
+        assert!(
+            parse(&arguments(&["--model", "m", "--prompt", "p", "--frames"])).is_err(),
+            "--frames needs a value"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // The report
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn plan_reports_a_visual_image_grid_and_tokens() {
+        let dir = TempDir::new("image");
+        let path = dir.write("cat.png", &png_claiming(64, 64));
+        let lines = plan_visuals(&[image(&path)], tower()).expect("the image plans");
+        assert_eq!(
+            lines,
+            vec![
+                format!(
+                    "visual plan 1: image {} source 64x64 planned 256x256 grid t=1 h=16 w=16 \
+                     merged 64",
+                    path.display()
+                ),
+                "visual plan request: 1 image, 0 sequences, 64 merged tokens, sampled frames 0, \
+                 limit 8192"
+                    .to_string(),
+            ],
+            "a 64x64 source is planned at 256x256 and contributes 64 merged tokens"
+        );
+    }
+
+    #[test]
+    fn plan_reports_a_visual_frame_sequence_with_padded_groups() {
+        let dir = TempDir::new("frames");
+        dir.frames(3, 64, 64);
+        let lines = plan_visuals(&[frames(dir.path())], tower()).expect("the sequence plans");
+        assert_eq!(
+            lines[0],
+            format!(
+                "visual plan 1: frames {} 3 on disk, 3 sampled source 64x64 planned 64x64 grid \
+                 t=2 h=4 w=4 merged 8 (last frame repeated)",
+                dir.path().display()
+            ),
+            "three frames placed at the sampler's own rate are all kept, and an odd \
+             count pads the last group by repeating the last frame rather than dropping one"
+        );
+    }
+
+    #[test]
+    fn plan_reports_a_visual_nonsquare_extent_in_width_by_height_order() {
+        // A source whose planned extent is also non-square, because only then
+        // can the two sizes on one line be in the wrong order and show it. A
+        // 32 by 769 source plans to 64 by 1280: its area is under the floor
+        // that keeps small images legible, so both axes are scaled by the same
+        // factor and then each rounded up to a whole patch, which takes 32 up
+        // to 64 while 769 reaches 1280.
+        let dir = TempDir::new("nonsquare");
+        let path = dir.write("tall.png", &png_claiming(32, 769));
+        let lines = plan_visuals(&[image(&path)], tower()).expect("the image plans");
+
+        // What the plan resized to, read as width by height.
+        let resized = vision::resize::image_size(tower(), 32, 769).expect("the plan resizes");
+        assert_eq!(
+            (resized.width, resized.height),
+            (64, 1280),
+            "a 32 by 769 source plans to 64 wide by 1280 high"
+        );
+        assert_eq!(
+            lines[0],
+            format!(
+                "visual plan 1: image {} source 32x769 planned 64x1280 grid t=1 h=80 w=4 \
+                 merged 80",
+                path.display(),
+            ),
+            "source and planned are both width by height, so the extent the caller \
+             has to act on is never printed transposed against the file's own"
+        );
+    }
+
+    #[test]
+    fn plan_reports_a_visual_request_total_line() {
+        let image_dir = TempDir::new("total-image");
+        let image_path = image_dir.write("cat.png", &png_claiming(64, 64));
+        let sequence = TempDir::new("total-frames");
+        sequence.frames(3, 64, 64);
+
+        let lines = plan_visuals(&[image(&image_path), frames(sequence.path())], tower())
+            .expect("the request plans");
+        assert_eq!(
+            lines.len(),
+            3,
+            "one line per asset, then one for the request"
+        );
+        assert_eq!(
+            lines[2],
+            "visual plan request: 1 image, 1 sequence, 72 merged tokens, sampled frames 3, \
+             limit 8192",
+            "the request line totals every plan against the bound that admitted it"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // The refusals
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn plan_refuses_too_many_visual_images_naming_limit_and_demand() {
+        let dir = TempDir::new("many-images");
+        let path = dir.write("cat.png", &png_claiming(64, 64));
+        let inputs: Vec<VisualInput> = (0..17).map(|_| image(&path)).collect();
+        let error = plan_visuals(&inputs, tower()).expect_err("seventeen images are refused");
+        assert_eq!(
+            error,
+            "the visual plans are refused: images per request limit 16 exceeded by demand 17",
+            "the refusal names the limit and the demand, so the caller knows what to cut"
+        );
+    }
+
+    #[test]
+    fn plan_refuses_merged_visual_tokens_naming_limit_and_demand() {
+        let dir = TempDir::new("merged");
+        let path = dir.write("big.png", &png_claiming(1024, 1024));
+
+        // Nine images of 1024 merged tokens each: inside the image count, over
+        // the token budget. One image of its own is the anchor for that 1024.
+        let single = plan_visuals(&[image(&path)], tower()).expect("one image plans");
+        assert!(
+            single[0].contains("planned 1024x1024") && single[0].contains("merged 1024"),
+            "a 1024x1024 source plans at its own size and contributes 1024 merged tokens: {}",
+            single[0]
+        );
+
+        let inputs: Vec<VisualInput> = (0..9).map(|_| image(&path)).collect();
+        let error = plan_visuals(&inputs, tower()).expect_err("the request is over budget");
+        assert_eq!(
+            error,
+            "the visual plans are refused: merged visual tokens per request limit 8192 exceeded \
+             by demand 9216",
+            "the token budget is the one this request breaks, and it names the whole total"
+        );
+    }
+
+    #[test]
+    fn plan_refuses_a_visual_frame_directory_over_the_sampled_frame_cap() {
+        let dir = TempDir::new("too-many-frames");
+        dir.frames(65, 64, 64);
+        let error = plan_visuals(&[frames(dir.path())], tower())
+            .expect_err("sixty-five frames are refused");
+        assert_eq!(
+            error,
+            format!(
+                "the visual plan for {} is refused: sampled frames per request limit 64 \
+                 exceeded by demand 65",
+                dir.path().display()
+            ),
+            "the demand is the frame count on disk, which is what the caller can shorten"
+        );
+    }
+
+    #[test]
+    fn plan_refuses_a_visual_frame_directory_that_is_empty() {
+        let dir = TempDir::new("empty");
+        let error = plan_visuals(&[frames(dir.path())], tower()).expect_err("no frames");
+        assert_eq!(
+            error,
+            format!(
+                "the visual plan for {} is refused: a frame sequence needs at least one frame",
+                dir.path().display()
+            ),
+            "an empty directory is the sampler's own refusal, not a plan of nothing"
+        );
+    }
+
+    #[test]
+    fn plan_refuses_an_unreadable_visual_frame_naming_the_file() {
+        let dir = TempDir::new("unreadable");
+        dir.write("001.png", &png_claiming(64, 64));
+        let broken = dir.write("notes.txt", b"not an image at all, just text");
+        let error = plan_visuals(&[frames(dir.path())], tower()).expect_err("text is not a frame");
+        assert!(
+            error.contains(&broken.display().to_string()),
+            "the refusal names the file that could not be read: {error}"
+        );
+        assert!(
+            error.contains("no supported image format was recognised"),
+            "the refusal names the reason, not just the file: {error}"
+        );
+    }
+
+    #[test]
+    fn plan_refuses_visual_frames_of_mixed_size_naming_both_sizes() {
+        let dir = TempDir::new("mixed");
+        dir.write("001.png", &png_claiming(64, 64));
+        dir.write("002.png", &png_claiming(128, 128));
+        let error = plan_visuals(&[frames(dir.path())], tower()).expect_err("sizes disagree");
+        assert!(
+            error.contains("frame 1 is 128x128") && error.contains("frame 0 is 64x64"),
+            "both extents are named, because the caller has to know which frame disagrees: {error}"
+        );
+    }
+
+    #[test]
+    fn plan_refuses_a_visual_frame_directory_holding_a_subdirectory() {
+        let dir = TempDir::new("subdirectory");
+        dir.write("001.png", &png_claiming(64, 64));
+        let nested = dir.path().join("002");
+        std::fs::create_dir(&nested).expect("nested directory");
+
+        let error = plan_visuals(&[frames(dir.path())], tower()).expect_err("a nested directory");
+        assert!(
+            error.contains("002") && error.contains("not a regular file"),
+            "an entry that is not a frame is refused by name rather than skipped: {error}"
+        );
+    }
+
+    #[test]
+    fn plan_orders_visual_frames_by_file_name() {
+        let dir = TempDir::new("order");
+        // Deliberately not zero padded: byte order puts "10" before "2", and
+        // the plan must follow the names rather than a numeric reading of them.
+        for name in ["2.png", "10.png", "9.png"] {
+            dir.write(name, &png_claiming(64, 64));
+        }
+        let input = frames(dir.path());
+        let files = read_frame_directory(&input).expect("the directory reads");
+        let names: Vec<String> = files
+            .iter()
+            .map(|path| {
+                path.file_name()
+                    .expect("a file name")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "10.png".to_string(),
+                "2.png".to_string(),
+                "9.png".to_string()
+            ],
+            "byte order of file name, not numeric order and not scan order"
+        );
+
+        let lines = plan_visuals(&[input], tower()).expect("the sequence plans");
+        assert!(
+            lines[0].contains("3 on disk, 3 sampled"),
+            "every frame the directory holds reaches the plan: {}",
+            lines[0]
+        );
+    }
+
+    #[test]
+    fn patch_geometry_reads_the_models_declared_visual_surface() {
+        // The converted target's own config.json, which declares the geometry
+        // this crate's tests plan under.
+        const TARGET: &str = r#"{
+          "architectures": ["Qwen3_5ForConditionalGeneration"],
+          "model_type": "qwen3_5",
+          "language_model_only": false,
+          "image_token_id": 248056,
+          "video_token_id": 248057,
+          "vision_start_token_id": 248053,
+          "vision_end_token_id": 248054,
+          "text_config": {
+            "model_type": "qwen3_5_text",
+            "hidden_size": 5120,
+            "intermediate_size": 17408,
+            "num_hidden_layers": 64,
+            "num_attention_heads": 24,
+            "num_key_value_heads": 4,
+            "head_dim": 256,
+            "full_attention_interval": 4,
+            "linear_num_key_heads": 16,
+            "linear_key_head_dim": 128,
+            "linear_num_value_heads": 48,
+            "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "attention_bias": false,
+            "attn_output_gate": true,
+            "rms_norm_eps": 1e-6,
+            "vocab_size": 248320,
+            "max_position_embeddings": 262144,
+            "tie_word_embeddings": false,
+            "eos_token_id": 248044,
+            "rope_parameters": {
+              "rope_type": "default",
+              "rope_theta": 10000000.0,
+              "partial_rotary_factor": 0.25,
+              "mrope_section": [11, 11, 10],
+              "mrope_interleaved": true
+            }
+          },
+          "vision_config": {
+            "model_type": "qwen3_5_vision",
+            "depth": 27,
+            "hidden_size": 1152,
+            "num_heads": 16,
+            "intermediate_size": 4304,
+            "out_hidden_size": 5120,
+            "in_channels": 3,
+            "patch_size": 16,
+            "temporal_patch_size": 2,
+            "spatial_merge_size": 2,
+            "hidden_act": "gelu_pytorch_tanh",
+            "deepstack_visual_indexes": [],
+            "rope_parameters": { "rope_theta": 10000.0, "rope_type": "axial" }
+          }
+        }"#;
+
+        let dir = TempDir::new("geometry");
+        std::fs::write(dir.path().join("config.json"), TARGET).expect("the fixture config");
+        let geometry = patch_geometry(dir.path()).expect("the visual surface is read");
+        assert_eq!(geometry.patch_size(), 16);
+        assert_eq!(geometry.temporal_patch_size(), 2);
+        assert_eq!(geometry.spatial_merge_size(), 2);
+        assert_eq!(
+            geometry.factor(),
+            32,
+            "the granularity both resizers round to"
+        );
+        assert_eq!(
+            geometry.merge_area(),
+            4,
+            "one token folds this many patches"
+        );
+        assert_eq!(
+            geometry,
+            tower(),
+            "the checkpoint's own triple is the geometry the tests plan under"
+        );
+    }
+
+    #[test]
+    fn plan_refuses_a_visual_request_on_a_text_only_checkpoint_naming_the_reason() {
+        // The same checkpoint with no visual half at all.
+        const TEXT_ONLY: &str = r#"{
+          "architectures": ["Qwen3_5ForConditionalGeneration"],
+          "model_type": "qwen3_5",
+          "text_config": {
+            "model_type": "qwen3_5_text",
+            "hidden_size": 5120,
+            "intermediate_size": 17408,
+            "num_hidden_layers": 64,
+            "num_attention_heads": 24,
+            "num_key_value_heads": 4,
+            "head_dim": 256,
+            "full_attention_interval": 4,
+            "linear_num_key_heads": 16,
+            "linear_key_head_dim": 128,
+            "linear_num_value_heads": 48,
+            "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "vocab_size": 248320,
+            "max_position_embeddings": 262144
+          }
+        }"#;
+
+        let dir = TempDir::new("text-only");
+        std::fs::write(dir.path().join("config.json"), TEXT_ONLY).expect("the fixture config");
+        let error = patch_geometry(dir.path()).expect_err("a text-only checkpoint has no geometry");
+        assert!(
+            error.contains("config.json has no vision_config"),
+            "the refusal names the missing half rather than planning a default: {error}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // What happens after the report
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn a_visual_command_line_names_the_stop_instead_of_degrading() {
+        let message = refuse_visual_inference();
+        assert!(
+            message.contains("does not run visual inference"),
+            "the stop says what it did not do: {message}"
+        );
+        assert!(
+            message.contains("genie serve"),
+            "the stop names where visual inference actually runs: {message}"
+        );
+        assert!(
+            !message.is_empty(),
+            "a visual request must say something rather than fall through to text"
+        );
+    }
+
+    #[test]
+    fn usage_names_the_visual_flags() {
+        for expected in [
+            "--image",
+            "--frames",
+            "--frames <directory>",
+            "2 fps",
+            "reports its plan on standard error before anything is",
+            "no inference runs",
+        ] {
+            assert!(
+                USAGE.contains(expected),
+                "the usage text must document {expected:?}"
+            );
+        }
+        // The four text-only flags keep their documented descriptions.
+        for expected in [
+            "  --model       a directory holding index.json",
+            "  --prompt      the text to continue",
+            "  --max-tokens  how many tokens to generate; defaults to 32 and is required",
+            "  --context     how many tokens the caches hold, or \"auto\" (default: auto,",
+        ] {
+            assert!(
+                USAGE.contains(expected),
+                "the usage text must keep {expected:?}"
+            );
+        }
+    }
+
+    /// (T1) **The version surface reports the manifest's version.** The
+    /// binary, the artifact's file name and the generated formula read one
+    /// string, so the version the binary prints is the version the manifest
+    /// declares.
+    #[test]
+    fn apple8_mlp_flag_is_rejected_as_unknown() {
+        let args = vec![
+            "--model".to_owned(),
+            "test-model".to_owned(),
+            "--apple8-mlp".to_owned(),
+        ];
+        let error = parse_serve(&args).expect_err("--apple8-mlp must be rejected");
+        assert!(
+            error.contains("unknown option '--apple8-mlp'"),
+            "got {error:?}"
+        );
+        assert!(parse(&args).is_err());
+        assert!(!USAGE.contains("--apple8-mlp"));
+    }
+
+    #[test]
+    fn t1_version_report_names_the_manifest_version() {
+        let report = version_report();
+        let first = report.lines().next().expect("the report has a line");
+        assert_eq!(
+            first,
+            format!("genie {}", env!("CARGO_PKG_VERSION")),
+            "the first line names the version the manifest declares"
+        );
+    }
+
+    /// (T1) **The digest is the metallib's own digest.** The report must not
+    /// carry a number the crate made up: it has to be the SHA-256 of the
+    /// bytes this binary embeds, read through the same rule the runtime
+    /// uses.
+    #[test]
+    fn t1_version_report_carries_the_embedded_metallib_digest() {
+        let report = version_report();
+        let second = report.lines().nth(1).expect("the report has a digest line");
+        let digest = second
+            .strip_prefix("metallib sha256 ")
+            .expect("the digest line names its digest");
+        assert_eq!(
+            digest,
+            metal::identity::digest_hex(&metal::identity::metallib_digest()),
+            "the reported digest is the digest of the embedded metallib bytes"
+        );
+        assert_eq!(
+            digest.len(),
+            64,
+            "a SHA-256 digest is 64 hexadecimal characters, got {digest:?}"
+        );
+        assert!(
+            digest
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "the digest is lowercase hexadecimal, got {digest:?}"
+        );
+    }
+
+    /// (T1) **The flag is documented.** A caller who has never seen the CLI
+    /// can discover the version surface from the help text alone.
+    #[test]
+    fn t1_usage_text_documents_the_version_flag() {
+        assert!(
+            USAGE.contains("--version"),
+            "USAGE documents the version flag"
+        );
+    }
+
+    /// (1) **Default disabled: no flag means speculative is off.**
+    #[test]
+    fn t9_default_speculative_flags_yield_no_config() {
+        let flags = SpeculativeFlags::default();
+        let config = flags
+            .into_config()
+            .expect("default is the off path, not an error");
+        assert!(
+            config.is_none(),
+            "no `--speculative` flag means the drafter is not opened"
+        );
+    }
+
+    /// (2) **`--speculative <dir>` is collected verbatim by the parse layer;
+    /// the open-time refusal (which names the path) lives downstream at
+    /// `ResidentEngine::open` (out of genie's crate).** This test asserts
+    /// that the parse layer does not validate the file system itself, so
+    /// a non-existent path is preserved end-to-end and the engine can
+    /// refuse it by name.
+    #[test]
+    fn t9_parse_serve_collects_a_nonexistent_speculative_path_verbatim() {
+        let options = parse_serve(&[
+            "--model".to_string(),
+            "/some/model/dir".to_string(),
+            "--speculative".to_string(),
+            "/this/path/does/not/exist".to_string(),
+        ])
+        .expect("parse does not fail; only the engine will");
+        let path = options
+            .speculative
+            .drafter
+            .expect("`--speculative <dir>` stores the path verbatim");
+        assert_eq!(path, PathBuf::from("/this/path/does/not/exist"));
+    }
+
+    /// (2 corollary) `--speculative` with no value at the end of the
+    /// argument list is a parse error (the value-or closure fires before
+    /// the file system is touched).
+    #[test]
+    fn t9_dash_dash_speculative_without_a_value_is_a_parse_error() {
+        let err = parse_serve(&[
+            "--model".to_string(),
+            "/some/model/dir".to_string(),
+            "--speculative".to_string(),
+        ])
+        .unwrap_err();
+        assert!(
+            err.contains("--speculative"),
+            "the parse error names the flag: {err}"
+        );
+    }
+
+    /// (3) **Setting a speculative knob without `--speculative <dir>` is
+    /// refused** — a typo is not silently consumed as "off".
+    #[test]
+    fn t9_speculative_auto_without_a_drafter_is_refused() {
+        let flags = SpeculativeFlags {
+            automatic: true,
+            ..SpeculativeFlags::default()
+        };
+        let err = flags.into_config().unwrap_err();
+        assert!(
+            err.contains("--speculative <drafter directory>"),
+            "the refusal names the missing drafter argument: {err}"
+        );
+    }
+
+    /// (3 corollary) `--speculative-min-proposals` without `--speculative`
+    /// is refused the same way.
+    #[test]
+    fn t9_speculative_min_proposals_without_a_drafter_is_refused() {
+        let flags = SpeculativeFlags {
+            min_proposals: Some(2),
+            ..SpeculativeFlags::default()
+        };
+        let err = flags.into_config().unwrap_err();
+        assert!(
+            err.contains("--speculative"),
+            "the refusal mentions speculative: {err}"
+        );
+    }
+
+    #[test]
+    fn t9_speculative_max_proposals_validation_and_wiring() {
+        let without_drafter = SpeculativeFlags {
+            max_proposals: Some(4),
+            ..SpeculativeFlags::default()
+        };
+        assert!(without_drafter
+            .into_config()
+            .unwrap_err()
+            .contains("--speculative"));
+
+        let zero = SpeculativeFlags {
+            drafter: Some(PathBuf::from("/drafter")),
+            max_proposals: Some(0),
+            ..SpeculativeFlags::default()
+        };
+        assert!(zero
+            .into_config()
+            .unwrap_err()
+            .contains("--speculative-max-proposals"));
+
+        let below_min = SpeculativeFlags {
+            drafter: Some(PathBuf::from("/drafter")),
+            min_proposals: Some(5),
+            max_proposals: Some(3),
+            ..SpeculativeFlags::default()
+        };
+        assert!(below_min
+            .into_config()
+            .unwrap_err()
+            .contains("--speculative-max-proposals"));
+
+        let mut valid = SpeculativeFlags::default();
+        valid
+            .take("--speculative", Some("/drafter"))
+            .expect("drafter parses");
+        valid
+            .take("--speculative-min-proposals", Some("2"))
+            .expect("min parses");
+        valid
+            .take("--speculative-max-proposals", Some("5"))
+            .expect("max parses");
+        let cfg = valid
+            .into_config()
+            .expect("valid config")
+            .expect("speculative enabled");
+        assert_eq!(cfg.min_proposals, 2);
+        assert_eq!(cfg.max_proposals, Some(5));
+    }
+
+    /// (3 corollary) `--speculative-lookup-window` without `--speculative`
+    /// is refused the same way.
+    #[test]
+    fn t9_speculative_lookup_window_without_a_drafter_is_refused() {
+        let flags = SpeculativeFlags {
+            lookup_window: Some(8),
+            ..SpeculativeFlags::default()
+        };
+        let err = flags.into_config().unwrap_err();
+        assert!(
+            err.contains("--speculative"),
+            "the refusal mentions speculative: {err}"
+        );
+    }
+
+    /// (4) **The flags are documented in `--help` text.** A caller who has
+    /// never seen the CLI can discover every speculative knob from the
+    /// help string alone.
+    #[test]
+    fn t9_usage_text_documents_every_speculative_flag() {
+        for flag in [
+            "--speculative",
+            "--speculative-auto",
+            "--speculative-min-proposals",
+            "--speculative-max-proposals",
+            "--speculative-lookup-window",
+            "--speculative-confidence",
+        ] {
+            assert!(USAGE.contains(flag), "USAGE documents the flag '{flag}'");
+        }
+    }
+
+    /// (extra) A successful opt-in that names every knob still parses into
+    /// a config whose `enablement` is `Automatic` when `--speculative-auto`
+    /// is set, and whose defaults carry over for the knobs the caller left
+    /// alone.
+    #[test]
+    fn t9_full_opt_in_parses_into_an_automatic_config_with_defaults() {
+        let mut flags = SpeculativeFlags::default();
+        flags
+            .take("--speculative", Some("/path/to/drafter"))
+            .expect("flag take succeeds");
+        flags
+            .take("--speculative-auto", None)
+            .expect("flag take succeeds");
+        let config = flags
+            .into_config()
+            .expect("a full opt-in is a valid config")
+            .expect("drafter is present");
+        assert_eq!(config.enablement, engine::Enablement::Automatic);
+        assert_eq!(config.min_proposals, 1, "default proposal floor is 1");
+        assert!(
+            config.confidence_threshold.is_none(),
+            "confidence stays unset when not passed"
+        );
+    }
+
+    /// The whole flag path, end to end: the command line's `--speculative`
+    /// reaches the engine's configuration, and its absence leaves the engine
+    /// on the path it took before speculative decoding existed.
+    ///
+    /// The wiring is nontrivial — a group of flags collected by the parser and
+    /// turned into a configuration by a second step — so the pin is on the
+    /// result of both steps. A pin on either step alone leaves the join
+    /// between them unpinned, and a join that is dropped is exactly the
+    /// failure a user sees: the flag is accepted, the path is echoed back,
+    /// and the engine never opens a drafter.
+    #[test]
+    fn t9_speculative_flag_reaches_the_engine_configuration_end_to_end() {
+        let with = parse_serve(&[
+            "--model".to_string(),
+            "/some/model/dir".to_string(),
+            "--speculative".to_string(),
+            "/this/drafter/dir".to_string(),
+        ])
+        .expect("the parse succeeds")
+        .speculative
+        .into_config()
+        .expect("a named drafter is not an error")
+        .expect("`--speculative <dir>` yields a speculative config");
+        assert_eq!(with.drafter, PathBuf::from("/this/drafter/dir"));
+        assert_eq!(
+            with.enablement,
+            engine::Enablement::Forced,
+            "a named drafter with no policy flag means the caller wants speculation"
+        );
+
+        let without = parse_serve(&["--model".to_string(), "/some/model/dir".to_string()])
+            .expect("the parse succeeds")
+            .speculative
+            .into_config()
+            .expect("no drafter is the off path, not an error");
+        assert!(
+            without.is_none(),
+            "no `--speculative` flag means the engine keeps its ordinary configuration"
+        );
+    }
+
+    /// The prompt's blocks are bounded by the model's own block size.
+    ///
+    /// The block's row count is a memory decision, not a kernel one: the
+    /// logits buffer alone is `rows * vocab_size * 4` bytes. The CLI uses the
+    /// model's own limit so that the command line and the server's prefill
+    /// read the same weight the same number of times.
+    #[test]
+    fn a_prompt_block_holds_at_most_the_model_s_block_size() {
+        assert_eq!(
+            prefill_rows(4096, 0, 2000),
+            BLOCK_ROWS_LIMIT,
+            "a long prompt is fed in blocks of the model's own size"
+        );
+        assert_eq!(
+            prefill_rows(4096, 0, 10),
+            10,
+            "a prompt shorter than the block size is fed in one block"
+        );
+    }
+
+    /// The prompt's blocks are bounded by the room the context has left.
+    ///
+    /// A context with no room left holds no rows, and the caller reports
+    /// that the context is full rather than feeding a block that would pass
+    /// it.
+    #[test]
+    fn a_prompt_block_holds_at_most_the_room_the_context_has_left() {
+        assert_eq!(
+            prefill_rows(512, 0, 1000),
+            512,
+            "the context's room bounds the block"
+        );
+        assert_eq!(
+            prefill_rows(512, 500, 1000),
+            12,
+            "the room left after the first block bounds the second"
+        );
+        assert_eq!(
+            prefill_rows(512, 512, 1000),
+            0,
+            "a full context holds no rows, and the caller says so"
+        );
+    }
+
+    #[test]
+    fn kv_format_and_pool_flags_parse_and_default_to_bf16() {
+        let default_serve = parse_serve(&arguments(&["--model", "m"])).expect("default serve");
+        assert_eq!(default_serve.kv_format, KvFormat::Bf16);
+        assert_eq!(default_serve.kv_pool_bytes, None);
+
+        let int8_serve = parse_serve(&arguments(&[
+            "--model",
+            "m",
+            "--kv-format",
+            "int8",
+            "--kv-pool-bytes",
+            "268435456",
+        ]))
+        .expect("int8 serve");
+        assert_eq!(int8_serve.kv_format, KvFormat::Int8);
+        assert_eq!(int8_serve.kv_pool_bytes, Some(268_435_456));
+
+        let fp32_gen = parse(&arguments(&[
+            "--model",
+            "m",
+            "--prompt",
+            "hi",
+            "--kv-format",
+            "fp32",
+            "--activation-format",
+            "fp32",
+        ]))
+        .expect("fp32 generate");
+        assert_eq!(fp32_gen.kv_format, KvFormat::Fp32);
+        assert_eq!(fp32_gen.activation_format, engine::ActivationFormat::Fp32);
+
+        assert_eq!(
+            default_serve.activation_format,
+            engine::ActivationFormat::Bf16
+        );
+        let bf16_serve = parse_serve(&arguments(&["--model", "m", "--activation-format", "bf16"]))
+            .expect("bf16 serve");
+        assert_eq!(bf16_serve.activation_format, engine::ActivationFormat::Bf16);
+        let int8_act_serve =
+            parse_serve(&arguments(&["--model", "m", "--activation-format", "int8"]))
+                .expect("int8 activation serve");
+        assert_eq!(
+            int8_act_serve.activation_format,
+            engine::ActivationFormat::Int8
+        );
+        let auto_act_serve =
+            parse_serve(&arguments(&["--model", "m", "--activation-format", "auto"]))
+                .expect("auto activation serve");
+        assert_eq!(
+            auto_act_serve.activation_format,
+            engine::ActivationFormat::Auto
+        );
+        let fp32_serve = parse_serve(&arguments(&["--model", "m", "--activation-format", "fp32"]))
+            .expect("fp32 serve");
+        assert_eq!(fp32_serve.activation_format, engine::ActivationFormat::Fp32);
+        assert!(
+            parse_serve(&arguments(&["--model", "m", "--activation-format", "fp16"])).is_err(),
+            "unsupported activation format must be rejected"
+        );
+
+        assert!(
+            parse_serve(&arguments(&["--model", "m", "--kv-format", "fp8"])).is_err(),
+            "unsupported kv format must be rejected"
+        );
+        assert!(
+            parse_serve(&arguments(&["--model", "m", "--kv-pool-bytes", "0"])).is_err(),
+            "zero kv pool bytes must be rejected"
+        );
+        assert_eq!(
+            default_serve.cached_state_format,
+            engine::CachedStateFormat::Exact
+        );
+        let int8_cached_serve = parse_serve(&arguments(&[
+            "--model",
+            "m",
+            "--cached-state-format",
+            "int8",
+        ]))
+        .expect("int8 cached state serve");
+        assert_eq!(
+            int8_cached_serve.cached_state_format,
+            engine::CachedStateFormat::Int8
+        );
+        assert!(
+            parse_serve(&arguments(&[
+                "--model",
+                "m",
+                "--cached-state-format",
+                "fp8"
+            ]))
+            .is_err(),
+            "unsupported cached state format must be rejected"
+        );
+    }
+
+    #[test]
+    fn prefix_cache_is_on_by_default_and_honors_opt_out_and_overrides() {
+        // Default `genie serve` enables prefix cache with 10-minute TTL and adaptive budget.
+        let default_cfg = parse_serve(&arguments(&["--model", "m"]))
+            .expect("default serve parses")
+            .prefix_cache
+            .into_config(4096, Some(6 * GIB))
+            .expect("default builds valid config")
+            .expect("prefix cache enabled by default");
+        assert_eq!(default_cfg.page_size, DEFAULT_KV_PAGE_SIZE);
+        assert_eq!(default_cfg.hot_bytes, 6 * GIB);
+        assert_eq!(default_cfg.ttl_ms, 600_000);
+        assert_eq!(default_cfg.salt, "genie");
+        assert_eq!(default_cfg.admission_total_bytes, 12 * GIB);
+
+        // Fallback without UMA headroom clamps default budget to [1 GiB, 8 GiB].
+        let fallback_small = parse_serve(&arguments(&["--model", "m"]))
+            .expect("parses")
+            .prefix_cache
+            .into_config(4096, None)
+            .expect("builds")
+            .expect("enabled");
+        assert_eq!(fallback_small.hot_bytes, GIB);
+
+        let fallback_capped = parse_serve(&arguments(&["--model", "m"]))
+            .expect("parses")
+            .prefix_cache
+            .into_config(131_072, None)
+            .expect("builds")
+            .expect("enabled");
+        assert_eq!(fallback_capped.hot_bytes, 8 * GIB);
+
+        // --no-prefix-cache disables the cache cleanly.
+        let disabled = parse_serve(&arguments(&["--model", "m", "--no-prefix-cache"]))
+            .expect("--no-prefix-cache parses")
+            .prefix_cache
+            .into_config(4096, None)
+            .expect("disabled builds");
+        assert!(disabled.is_none());
+
+        // Legacy --prefix-cache is removed and rejected as an unknown option.
+        let legacy = parse_serve(&arguments(&["--model", "m", "--prefix-cache"]))
+            .expect_err("removed --prefix-cache must fail");
+        assert!(legacy.contains("unknown option '--prefix-cache'"));
+
+        // Explicit overrides still work, and invalid zero/empty values fail.
+        let custom = parse_serve(&arguments(&[
+            "--model",
+            "m",
+            "--prefix-cache-page-size",
+            "16",
+            "--prefix-cache-hot-bytes",
+            "67108864",
+            "--prefix-cache-salt",
+            "custom",
+        ]))
+        .expect("override parses")
+        .prefix_cache
+        .into_config(512, Some(6 * GIB))
+        .expect("override builds")
+        .expect("enabled");
+        assert_eq!(custom.page_size, 16);
+        assert_eq!(custom.hot_bytes, 67_108_864);
+        assert_eq!(custom.salt, "custom");
+
+        assert!(parse_serve(&arguments(&[
+            "--model",
+            "m",
+            "--prefix-cache-page-size",
+            "0",
+        ]))
+        .expect("parses")
+        .prefix_cache
+        .into_config(512, None)
+        .is_err());
+        assert!(
+            parse_serve(&arguments(&["--model", "m", "--prefix-cache-salt", "",]))
+                .expect("parses")
+                .prefix_cache
+                .into_config(512, None)
+                .is_err()
+        );
+
+        // Cold tier defaults to 4 GiB quota when cold-dir is set without explicit quota.
+        let cold_default = parse_serve(&arguments(&[
+            "--model",
+            "m",
+            "--prefix-cache-cold-dir",
+            "/tmp/genie-cold",
+        ]))
+        .expect("cold-dir parses")
+        .prefix_cache
+        .into_config(4096, None)
+        .expect("cold-dir validates")
+        .expect("enabled");
+        assert_eq!(
+            cold_default.cold_dir,
+            Some(PathBuf::from("/tmp/genie-cold"))
+        );
+        assert_eq!(cold_default.cold_disk_quota, Some(4 * 1024 * 1024 * 1024));
+
+        // Explicit disk quota overrides the 4 GiB default.
+        let cold_custom = parse_serve(&arguments(&[
+            "--model",
+            "m",
+            "--prefix-cache-cold-dir",
+            "/tmp/genie-cold",
+            "--prefix-cache-disk-quota",
+            "1048576",
+        ]))
+        .expect("cold-dir + quota parses")
+        .prefix_cache
+        .into_config(4096, None)
+        .expect("cold-dir + quota validates")
+        .expect("enabled");
+        assert_eq!(cold_custom.cold_disk_quota, Some(1_048_576));
+
+        // Combining --no-prefix-cache with any --prefix-cache-* flag returns a clear error.
+        for (flag, val) in [
+            ("--prefix-cache-cold-dir", "/tmp/genie-cold"),
+            ("--prefix-cache-disk-quota", "1048576"),
+            ("--prefix-cache-hot-bytes", "1048576"),
+            ("--prefix-cache-page-size", "32"),
+            ("--prefix-cache-ttl-ms", "60000"),
+            ("--prefix-cache-peak-headroom", "1048576"),
+            ("--prefix-cache-session-cap", "2097152"),
+            ("--prefix-cache-salt", "custom"),
+        ] {
+            let err = parse_serve(&arguments(&[
+                "--model",
+                "m",
+                "--no-prefix-cache",
+                flag,
+                val,
+            ]))
+            .expect("parses")
+            .prefix_cache
+            .into_config(4096, None)
+            .expect_err("combining --no-prefix-cache with tuning flag must fail");
+            assert!(
+                err.contains(flag) && err.contains("--no-prefix-cache"),
+                "got {err:?}"
+            );
+        }
+
+        // Reject --prefix-cache-disk-quota without --prefix-cache-cold-dir.
+        assert!(parse_serve(&arguments(&[
+            "--model",
+            "m",
+            "--prefix-cache-disk-quota",
+            "1048576",
+        ]))
+        .expect("parses")
+        .prefix_cache
+        .into_config(4096, None)
+        .is_err());
+
+        // Reject empty cold-dir, zero disk quota, and non-numeric disk quota.
+        assert!(parse_serve(&arguments(
+            &["--model", "m", "--prefix-cache-cold-dir", "",]
+        ))
+        .is_err());
+        assert!(parse_serve(&arguments(&[
+            "--model",
+            "m",
+            "--prefix-cache-cold-dir",
+            "/tmp/genie-cold",
+            "--prefix-cache-disk-quota",
+            "0",
+        ]))
+        .is_err());
+        assert!(parse_serve(&arguments(&[
+            "--model",
+            "m",
+            "--prefix-cache-cold-dir",
+            "/tmp/genie-cold",
+            "--prefix-cache-disk-quota",
+            "not-a-number",
+        ]))
+        .is_err());
+    }
+
+    #[test]
+    fn standardized_no_flags_and_concurrency_replace_legacy_flags() {
+        let default_gen = parse(&arguments(&["--model", "m", "--prompt", "hi"])).expect("parses");
+        assert!(!default_gen.disable_ane_accelerate);
+        let disabled_gen = parse(&arguments(&[
+            "--model",
+            "m",
+            "--prompt",
+            "hi",
+            "--no-ane-accelerate",
+        ]))
+        .expect("parses");
+        assert!(disabled_gen.disable_ane_accelerate);
+        for removed in ["--disable-ane-accelerate", "--ane-prefill"] {
+            let err = match parse(&arguments(&["--model", "m", "--prompt", "hi", removed])) {
+                Err(err) => err,
+                Ok(_) => panic!("removed {removed} must fail"),
+            };
+            assert!(
+                err.contains(&format!("unknown option '{removed}'")),
+                "got {err:?}"
+            );
+        }
+
+        let default_serve = parse_serve(&arguments(&["--model", "m"])).expect("parses");
+        assert!(!default_serve.disable_ane_accelerate);
+        assert!(!default_serve.ignore_model_generation_config);
+        assert!(!default_serve.prefix_cache.disabled);
+        assert_eq!(default_serve.concurrency, engine::GROUP_LIMIT);
+        assert_eq!(default_serve.context, None);
+
+        let opt_outs = parse_serve(&arguments(&[
+            "--model",
+            "m",
+            "--no-ane-accelerate",
+            "--no-generation-config",
+            "--no-prefix-cache",
+            "--concurrency",
+            "4",
+        ]))
+        .expect("parses");
+        assert!(opt_outs.disable_ane_accelerate);
+        assert!(opt_outs.ignore_model_generation_config);
+        assert!(opt_outs.prefix_cache.disabled);
+        assert_eq!(opt_outs.concurrency, 4);
+        assert_eq!(serve_queue_capacity(1), 16);
+        assert_eq!(serve_queue_capacity(4), 16);
+        assert_eq!(serve_queue_capacity(8), 32);
+
+        // High explicit --concurrency values (32, 64, ...) are accepted without an artificial cap.
+        for high in ["32", "64"] {
+            let parsed = parse_serve(&arguments(&["--model", "m", "--concurrency", high]))
+                .expect("high concurrency must parse");
+            assert_eq!(parsed.concurrency, high.parse::<usize>().unwrap());
+        }
+
+        // Zero --concurrency returns a clear error.
+        let err = parse_serve(&arguments(&["--model", "m", "--concurrency", "0"]))
+            .expect_err("zero concurrency must fail");
+        assert!(
+            err.contains("--concurrency") && err.contains("at least 1"),
+            "got {err:?}"
+        );
+
+        // Legacy flags are cleanly removed.
+        for (removed, extra) in [
+            ("--disable-ane-accelerate", None),
+            ("--ane-prefill", None),
+            ("--prefix-cache", None),
+            ("--queue-capacity", Some("4")),
+            ("--generation-config", Some("none")),
+        ] {
+            let mut args = vec!["--model".to_string(), "m".to_string(), removed.to_string()];
+            if let Some(val) = extra {
+                args.push(val.to_string());
+            }
+            let err = parse_serve(&args).expect_err("legacy flag must fail");
+            assert!(
+                err.contains(&format!("unknown option '{removed}'")),
+                "expected unknown option for {removed}, got {err:?}"
+            );
+        }
+        assert!(!USAGE.contains("--disable-ane-accelerate"));
+        assert!(!USAGE.contains("--queue-capacity"));
+        assert!(!USAGE.contains("--generation-config"));
+    }
+
+    #[test]
+    fn env_flag_tables_match_cli_names_mechanically() {
+        for spec in GENERATE_ENV_FLAGS.iter().chain(SERVE_ENV_FLAGS.iter()) {
+            let expected = format!(
+                "GENIE_{}",
+                spec.flag
+                    .trim_start_matches("--")
+                    .replace('-', "_")
+                    .to_ascii_uppercase()
+            );
+            assert_eq!(
+                spec.env_var, expected,
+                "CLI flag {} must map 1:1 to {}",
+                spec.flag, expected
+            );
+        }
+    }
+
+    #[test]
+    fn generate_accepts_all_env_vars_and_cli_overrides_env() {
+        let env_map: std::collections::HashMap<&str, &str> = [
+            ("GENIE_MODEL", "/env/model"),
+            ("GENIE_PROMPT", "hello from env"),
+            ("GENIE_MAX_TOKENS", "64"),
+            ("GENIE_CONTEXT", "2048"),
+            ("GENIE_KV_FORMAT", "int8"),
+            ("GENIE_KV_POOL_BYTES", "1048576"),
+            ("GENIE_NO_ANE_ACCELERATE", "true"),
+        ]
+        .into_iter()
+        .collect();
+        let lookup = |name: &str| env_map.get(name).map(|v| (*v).to_string());
+
+        let from_env = parse_with_env(&[], lookup).expect("generate from env parses");
+        assert_eq!(
+            from_env.model,
+            ModelSource::LocalDir(PathBuf::from("/env/model"))
+        );
+        assert_eq!(from_env.prompt, "hello from env");
+        assert_eq!(from_env.max_tokens, 64);
+        assert_eq!(from_env.context, Some(2048));
+        assert_eq!(from_env.kv_format, KvFormat::Int8);
+        assert_eq!(from_env.kv_pool_bytes, Some(1_048_576));
+        assert!(from_env.disable_ane_accelerate);
+
+        // Explicit CLI arguments override env values (including `--context auto`).
+        let overridden = parse_with_env(
+            &arguments(&[
+                "--model",
+                "/cli/model",
+                "--prompt",
+                "cli prompt",
+                "--max-tokens",
+                "12",
+                "--context",
+                "auto",
+                "--kv-format",
+                "fp32",
+                "--kv-pool-bytes",
+                "2097152",
+            ]),
+            lookup,
+        )
+        .expect("cli overrides env");
+        assert_eq!(
+            overridden.model,
+            ModelSource::LocalDir(PathBuf::from("/cli/model"))
+        );
+        assert_eq!(overridden.prompt, "cli prompt");
+        assert_eq!(overridden.max_tokens, 12);
+        assert_eq!(overridden.context, None);
+        assert_eq!(overridden.kv_format, KvFormat::Fp32);
+        assert_eq!(overridden.kv_pool_bytes, Some(2_097_152));
+        assert!(overridden.disable_ane_accelerate);
+    }
+
+    #[test]
+    fn serve_accepts_all_env_vars_and_cli_overrides_env() {
+        let env_map: std::collections::HashMap<&str, &str> = [
+            ("GENIE_MODEL", "/env/model"),
+            ("GENIE_HOST", "0.0.0.0"),
+            ("GENIE_PORT", "9090"),
+            ("GENIE_CONTEXT", "8192"),
+            ("GENIE_KV_FORMAT", "int8"),
+            ("GENIE_KV_POOL_BYTES", "8388608"),
+            ("GENIE_NO_ANE_ACCELERATE", "1"),
+            ("GENIE_CONCURRENCY", "6"),
+            ("GENIE_NO_GENERATION_CONFIG", "1"),
+            ("GENIE_TEMPERATURE", "0.7"),
+            ("GENIE_TOP_K", "40"),
+            ("GENIE_TOP_P", "0.9"),
+            ("GENIE_MIN_P", "0.05"),
+            ("GENIE_REPETITION_PENALTY", "1.1"),
+            ("GENIE_PRESENCE_PENALTY", "0.2"),
+            ("GENIE_FREQUENCY_PENALTY", "0.3"),
+            ("GENIE_SUFFIX_REPETITION_LENGTH", "8"),
+            ("GENIE_BANNED_TOKENS", "10, 20,30"),
+            ("GENIE_NO_PREFIX_CACHE", "0"),
+            ("GENIE_PREFIX_CACHE_PAGE_SIZE", "64"),
+            ("GENIE_PREFIX_CACHE_HOT_BYTES", "4194304"),
+            ("GENIE_PREFIX_CACHE_TTL_MS", "60000"),
+            ("GENIE_PREFIX_CACHE_PEAK_HEADROOM", "2097152"),
+            ("GENIE_PREFIX_CACHE_SESSION_CAP", "6291456"),
+            ("GENIE_PREFIX_CACHE_SALT", "env-salt"),
+            ("GENIE_PREFIX_CACHE_COLD_DIR", "/tmp/genie-env-cold"),
+            ("GENIE_PREFIX_CACHE_DISK_QUOTA", "16777216"),
+            ("GENIE_SPECULATIVE", "/env/drafter"),
+            ("GENIE_SPECULATIVE_AUTO", "on"),
+            ("GENIE_SPECULATIVE_MIN_PROPOSALS", "2"),
+            ("GENIE_SPECULATIVE_MAX_PROPOSALS", "6"),
+            ("GENIE_SPECULATIVE_LOOKUP_WINDOW", "12"),
+            ("GENIE_SPECULATIVE_CONFIDENCE", "0.4"),
+        ]
+        .into_iter()
+        .collect();
+        let lookup = |name: &str| env_map.get(name).map(|v| (*v).to_string());
+
+        let from_env = parse_serve_with_env(&[], lookup).expect("serve from env parses");
+        assert_eq!(
+            from_env.model,
+            ModelSource::LocalDir(PathBuf::from("/env/model"))
+        );
+        assert_eq!(from_env.host, "0.0.0.0");
+        assert_eq!(from_env.port, 9090);
+        assert_eq!(from_env.context, Some(8192));
+        assert_eq!(from_env.kv_format, KvFormat::Int8);
+        assert_eq!(from_env.kv_pool_bytes, Some(8_388_608));
+        assert!(from_env.disable_ane_accelerate);
+        assert_eq!(from_env.concurrency, 6);
+        assert!(from_env.ignore_model_generation_config);
+        assert_eq!(from_env.overrides.temperature, Some(0.7));
+        assert_eq!(from_env.overrides.top_k, Some(40));
+        assert_eq!(from_env.overrides.top_p, Some(0.9));
+        assert_eq!(from_env.overrides.min_p, Some(0.05));
+        assert_eq!(from_env.overrides.repetition_penalty, Some(1.1));
+        assert_eq!(from_env.overrides.presence_penalty, Some(0.2));
+        assert_eq!(from_env.overrides.frequency_penalty, Some(0.3));
+        assert_eq!(from_env.overrides.suffix_repetition_length, Some(8));
+        assert_eq!(from_env.overrides.banned_tokens, Some(vec![10, 20, 30]));
+
+        let pc = from_env
+            .prefix_cache
+            .into_config(from_env.context.unwrap(), None)
+            .expect("prefix cache validates")
+            .expect("prefix cache enabled");
+        assert_eq!(pc.page_size, 64);
+        assert_eq!(pc.hot_bytes, 4_194_304);
+        assert_eq!(pc.ttl_ms, 60_000);
+        assert_eq!(pc.admission_total_bytes, 4_194_304 + 2_097_152);
+        assert_eq!(pc.admission_session_bytes, 6_291_456);
+        assert_eq!(pc.salt, "env-salt");
+        assert_eq!(pc.cold_dir, Some(PathBuf::from("/tmp/genie-env-cold")));
+        assert_eq!(pc.cold_disk_quota, Some(16_777_216));
+
+        let spec = from_env
+            .speculative
+            .into_config()
+            .expect("speculative validates")
+            .expect("speculative enabled");
+        assert_eq!(spec.drafter, PathBuf::from("/env/drafter"));
+        assert_eq!(spec.enablement, engine::Enablement::Automatic);
+        assert_eq!(spec.min_proposals, 2);
+        assert_eq!(spec.max_proposals, Some(6));
+        assert_eq!(spec.lookup, engine::LookupWindow::new(12, 12));
+        assert_eq!(spec.confidence_threshold, Some(0.4));
+
+        // Explicit CLI flags override env values.
+        let overridden = parse_serve_with_env(
+            &arguments(&[
+                "--port",
+                "8080",
+                "--host",
+                "127.0.0.1",
+                "--concurrency",
+                "2",
+                "--context",
+                "auto",
+                "--temperature",
+                "0.0",
+                "--prefix-cache-salt",
+                "cli-salt",
+                "--speculative",
+                "/cli/drafter",
+            ]),
+            lookup,
+        )
+        .expect("cli overrides env");
+        assert_eq!(overridden.port, 8080);
+        assert_eq!(overridden.host, "127.0.0.1");
+        assert_eq!(overridden.concurrency, 2);
+        assert_eq!(overridden.context, None);
+        assert_eq!(overridden.overrides.temperature, Some(0.0));
+        assert_eq!(
+            overridden
+                .prefix_cache
+                .into_config(8192, None)
+                .expect("valid")
+                .expect("enabled")
+                .salt,
+            "cli-salt"
+        );
+        assert_eq!(
+            overridden
+                .speculative
+                .into_config()
+                .expect("valid")
+                .expect("enabled")
+                .drafter,
+            PathBuf::from("/cli/drafter")
+        );
+    }
+
+    #[test]
+    fn boolean_env_vars_parse_strictly_and_reject_invalid_values() {
+        for truthy in ["1", "true", "TRUE", "on", "Yes", " 1 "] {
+            let opts = parse_serve_with_env(&arguments(&["--model", "m"]), |k| {
+                (k == "GENIE_NO_PREFIX_CACHE").then(|| truthy.to_string())
+            })
+            .expect("truthy bool env parses");
+            assert!(
+                opts.prefix_cache.disabled,
+                "{truthy:?} must disable prefix cache"
+            );
+        }
+        for falsy in ["", "0", "false", "FALSE", "off", "No", " 0 "] {
+            let opts = parse_serve_with_env(&arguments(&["--model", "m"]), |k| {
+                (k == "GENIE_NO_PREFIX_CACHE").then(|| falsy.to_string())
+            })
+            .expect("falsy bool env parses");
+            assert!(
+                !opts.prefix_cache.disabled,
+                "{falsy:?} must leave prefix cache enabled"
+            );
+        }
+        let err = parse_serve_with_env(&arguments(&["--model", "m"]), |k| {
+            (k == "GENIE_NO_PREFIX_CACHE").then(|| "maybe".to_string())
+        })
+        .expect_err("invalid bool env must be rejected");
+        assert!(err.contains("GENIE_NO_PREFIX_CACHE"));
+        assert!(err.contains("maybe"));
+    }
+
+    #[test]
+    fn resolve_auto_context_is_uma_aware_1024_aligned_and_clamped() {
+        // Qwen3.8-27B 4-bit (~16 GiB): 16 full-attn layers, 48 GDN layers, kv_heads=4, head_dim=256.
+        let qwen27b = |uma_gib: u64, mode: AutoContextMode, prefix_cache: bool| AutoContextInput {
+            total_uma_bytes: uma_gib * GIB,
+            working_set_bytes: (uma_gib * 3 / 4) * GIB,
+            model_weight_bytes: 16 * GIB,
+            drafter_weight_bytes: 0,
+            max_position_embeddings: 262_144,
+            full_attention_layers: 16,
+            kv_heads: 4,
+            head_dim: 256,
+            kv_format: KvFormat::Bf16,
+            gdn_layers: 48,
+            // 48 * 128 * 128 * 4 + 10240 * 3 * 4 = 3,268,608 bytes (~3.12 MiB)
+            gdn_state_bytes_per_layer: 48 * 128 * 128 * 4 + 10_240 * 3 * 4,
+            concurrency: if mode == AutoContextMode::Generate {
+                1
+            } else {
+                8
+            },
+            prefix_cache_enabled: prefix_cache,
+            mode,
+        };
+
+        // 192 GiB M2 Ultra -> saturates at 131072 cap and 16 GiB cache budget cap.
+        let ultra = resolve_auto_context(qwen27b(192, AutoContextMode::Serve, true));
+        assert_eq!(ultra.context, 131_072);
+        assert_eq!(ultra.context % 1024, 0);
+        assert_eq!(ultra.kv_bytes_per_token, 65_536);
+        assert_eq!(ultra.prefix_cache_budget_bytes, 16 * GIB);
+
+        // 64 GiB Mac -> substantial 1024-aligned context, adaptive cache budget in (1 GiB, 16 GiB).
+        let mac64 = resolve_auto_context(qwen27b(64, AutoContextMode::Serve, true));
+        assert_eq!(mac64.context % 1024, 0);
+        assert!(
+            mac64.context >= 65_536 && mac64.context <= 131_072,
+            "64 GiB serve context={}",
+            mac64.context
+        );
+        assert!(mac64.prefix_cache_budget_bytes > GIB);
+        assert!(mac64.prefix_cache_budget_bytes < 16 * GIB);
+
+        // 32 GiB Mac -> smaller than 64 GiB, still 1024-aligned; disabling cache or switching to
+        // generate increases context via smaller pool_factor (3 -> 2 -> 1).
+        let mac32_serve_cache = resolve_auto_context(qwen27b(32, AutoContextMode::Serve, true));
+        let mac32_serve_nocache = resolve_auto_context(qwen27b(32, AutoContextMode::Serve, false));
+        let mac32_gen = resolve_auto_context(qwen27b(32, AutoContextMode::Generate, false));
+        assert_eq!(mac32_serve_cache.context % 1024, 0);
+        assert_eq!(mac32_serve_nocache.context % 1024, 0);
+        assert_eq!(mac32_gen.context % 1024, 0);
+        assert!(mac32_serve_cache.context >= 1024);
+        assert!(mac32_serve_nocache.context > mac32_serve_cache.context);
+        assert!(mac32_gen.context > mac32_serve_nocache.context);
+
+        // INT8 KV halves kv_bytes_per_token and expands auto context vs BF16 on 32 GiB.
+        let mut mac32_int8 = qwen27b(32, AutoContextMode::Serve, true);
+        mac32_int8.kv_format = KvFormat::Int8;
+        let int8_dec = resolve_auto_context(mac32_int8);
+        assert_eq!(int8_dec.kv_bytes_per_token, 32_768);
+        assert!(int8_dec.context > mac32_serve_cache.context);
+
+        // 24 GiB tight UMA -> clamps safely to 1024 floor and 1 GiB cache floor.
+        let mac24 = resolve_auto_context(qwen27b(24, AutoContextMode::Serve, true));
+        assert_eq!(mac24.context, 1024);
+        assert_eq!(mac24.prefix_cache_budget_bytes, GIB);
+
+        // Adding a drafter reduces remaining headroom and lowers context on 32 GiB.
+        let mut with_drafter = qwen27b(32, AutoContextMode::Serve, true);
+        with_drafter.drafter_weight_bytes = 2 * GIB;
+        let drafter_dec = resolve_auto_context(with_drafter);
+        assert!(drafter_dec.context < mac32_serve_cache.context);
+
+        // Pure linear-attention model (0 full-attention layers) returns max_pos.min(131072) aligned.
+        let mut no_full_attn = qwen27b(24, AutoContextMode::Serve, true);
+        no_full_attn.full_attention_layers = 0;
+        no_full_attn.max_position_embeddings = 65_536;
+        assert_eq!(resolve_auto_context(no_full_attn).context, 65_536);
+
+        // Tiny model with max_position_embeddings < 1024 clamps to max_position_embeddings.max(1).
+        let mut tiny = qwen27b(64, AutoContextMode::Serve, true);
+        tiny.max_position_embeddings = 512;
+        assert_eq!(resolve_auto_context(tiny).context, 512);
+
+        // Zero total_uma falls back to working_set_bytes.
+        let mut no_uma = qwen27b(64, AutoContextMode::Serve, true);
+        no_uma.total_uma_bytes = 0;
+        no_uma.working_set_bytes = 48 * GIB;
+        let no_uma_dec = resolve_auto_context(no_uma);
+        assert_eq!(no_uma_dec.usable_uma_bytes, 48 * GIB);
+        assert_eq!(no_uma_dec.context % 1024, 0);
+
+        // Verify concise stderr startup summary line format.
+        let line = format_auto_context_summary(&qwen27b(64, AutoContextMode::Serve, true), &mac64);
+        assert!(
+            line.starts_with(&format!("genie: auto context={} (UMA 64.0 GiB, weights 16.0 GiB, KV 64.0 KiB/tok, bf16, concurrency 8)", mac64.context)),
+            "unexpected summary line: {line}"
+        );
+    }
+
+    #[test]
+    fn format_uma_weight_warning_detects_working_set_and_total_uma_overflow() {
+        let base = AutoContextInput {
+            total_uma_bytes: 64 * GIB,
+            working_set_bytes: 48 * GIB,
+            model_weight_bytes: 16 * GIB,
+            drafter_weight_bytes: 0,
+            max_position_embeddings: 131_072,
+            full_attention_layers: 16,
+            kv_heads: 4,
+            head_dim: 256,
+            kv_format: KvFormat::Bf16,
+            gdn_layers: 48,
+            gdn_state_bytes_per_layer: 3 * MIB,
+            concurrency: 1,
+            prefix_cache_enabled: false,
+            mode: AutoContextMode::Generate,
+        };
+
+        // Fits cleanly inside working set -> no warning.
+        assert_eq!(
+            format_uma_weight_warning(&base, &resolve_auto_context(base)),
+            None
+        );
+
+        // Exceeds recommended working set (48 GiB) while under total UMA (64 GiB).
+        let over_ws = AutoContextInput {
+            model_weight_bytes: 52 * GIB,
+            ..base
+        };
+        let ws_warn = format_uma_weight_warning(&over_ws, &resolve_auto_context(over_ws))
+            .expect("must warn when weights exceed recommended working set");
+        assert!(ws_warn.contains("exceed recommended GPU working set"));
+        assert!(ws_warn.contains("52.0 GiB"));
+        assert!(ws_warn.contains("48.0 GiB"));
+
+        // Exceeds total host UMA (64 GiB) -> stronger total-UMA warning.
+        let over_uma = AutoContextInput {
+            model_weight_bytes: 72 * GIB,
+            ..base
+        };
+        let uma_warn = format_uma_weight_warning(&over_uma, &resolve_auto_context(over_uma))
+            .expect("must warn when weights exceed total host UMA");
+        assert!(uma_warn.contains("exceed total host UMA"));
+        assert!(uma_warn.contains("72.0 GiB"));
+        assert!(uma_warn.contains("64.0 GiB"));
+
+        // Unknown UMA/working set metadata -> no spurious warning.
+        let unknown = AutoContextInput {
+            total_uma_bytes: 0,
+            working_set_bytes: 0,
+            model_weight_bytes: 72 * GIB,
+            ..base
+        };
+        assert_eq!(
+            format_uma_weight_warning(&unknown, &resolve_auto_context(unknown)),
+            None
+        );
+    }
+
+    #[test]
+    fn directory_weight_bytes_sums_safetensors_or_reads_index_total_size() {
+        let shard_dir = TempDir::new("weights-shards");
+        shard_dir.write("model-00001.safetensors", &[0u8; 100]);
+        shard_dir.write("model-00002.safetensors", &[0u8; 250]);
+        shard_dir.write("config.json", b"{}");
+        assert_eq!(directory_weight_bytes(shard_dir.path()), 350);
+
+        let index_dir = TempDir::new("weights-index");
+        index_dir.write("index.json", br#"{"metadata": {"total_size": 987654321}}"#);
+        assert_eq!(directory_weight_bytes(index_dir.path()), 987_654_321);
+    }
+
+    #[test]
+    fn model_speculator_auto_discovers_fails_open_and_honors_no_speculative() {
+        let model_dir = TempDir::new("auto-spec");
+        model_dir.write("config.json", b"{}");
+
+        // Without `<model>/speculator/config.json`, nothing is auto-discovered.
+        let opts = parse_serve(&arguments(&["--model", model_dir.path().to_str().unwrap()]))
+            .expect("parses");
+        assert!(opts
+            .speculative
+            .into_config_for_model(model_dir.path())
+            .expect("resolves")
+            .is_none());
+
+        // Adding `<model>/speculator/config.json` enables fail-open auto-discovery.
+        std::fs::create_dir_all(model_dir.path().join("speculator")).expect("create speculator");
+        std::fs::write(model_dir.path().join("speculator/config.json"), b"{}")
+            .expect("write speculator config");
+        let opts = parse_serve(&arguments(&["--model", model_dir.path().to_str().unwrap()]))
+            .expect("parses");
+        let cfg = opts
+            .speculative
+            .into_config_for_model(model_dir.path())
+            .expect("resolves")
+            .expect("auto-discovered speculator");
+        assert_eq!(cfg.drafter, model_dir.path().join("speculator"));
+        assert!(cfg.fail_open, "auto-discovered speculator must fail open");
+
+        // Explicit `--speculative <dir>` overrides auto-discovery and stays fail-fast.
+        let opts = parse_serve(&arguments(&[
+            "--model",
+            model_dir.path().to_str().unwrap(),
+            "--speculative",
+            "/custom/drafter",
+        ]))
+        .expect("parses");
+        let cfg = opts
+            .speculative
+            .into_config_for_model(model_dir.path())
+            .expect("resolves")
+            .expect("explicit drafter");
+        assert_eq!(cfg.drafter, PathBuf::from("/custom/drafter"));
+        assert!(!cfg.fail_open, "explicit --speculative stays fail-fast");
+
+        // `--no-speculative` disables auto-discovery cleanly.
+        let opts = parse_serve(&arguments(&[
+            "--model",
+            model_dir.path().to_str().unwrap(),
+            "--no-speculative",
+        ]))
+        .expect("parses");
+        assert!(opts
+            .speculative
+            .into_config_for_model(model_dir.path())
+            .expect("resolves")
+            .is_none());
+
+        // Combining `--no-speculative` with `--speculative` is rejected.
+        let opts = parse_serve(&arguments(&[
+            "--model",
+            model_dir.path().to_str().unwrap(),
+            "--no-speculative",
+            "--speculative",
+            "/custom/drafter",
+        ]))
+        .expect("parses");
+        let err = opts
+            .speculative
+            .into_config_for_model(model_dir.path())
+            .expect_err("conflicting speculative flags must fail");
+        assert!(err.contains("--no-speculative"));
+    }
+
+    #[test]
+    fn gpu_keepalive_defaults_on_in_serve_and_honors_flag_and_env() {
+        let default_serve = parse_serve(&arguments(&["--model", "m"])).expect("default serve");
+        assert!(
+            default_serve.gpu_keepalive,
+            "genie serve must enable gpu_keepalive by default"
+        );
+
+        let disabled_flag = parse_serve(&arguments(&["--model", "m", "--no-gpu-keepalive"]))
+            .expect("--no-gpu-keepalive parses");
+        assert!(
+            !disabled_flag.gpu_keepalive,
+            "--no-gpu-keepalive must disable gpu_keepalive"
+        );
+
+        let disabled_env = parse_serve_with_env(&arguments(&["--model", "m"]), |k| {
+            (k == "GENIE_NO_GPU_KEEPALIVE").then(|| "1".to_string())
+        })
+        .expect("GENIE_NO_GPU_KEEPALIVE=1 parses");
+        assert!(
+            !disabled_env.gpu_keepalive,
+            "GENIE_NO_GPU_KEEPALIVE=1 must disable gpu_keepalive"
+        );
+
+        let enabled_env = parse_serve_with_env(&arguments(&["--model", "m"]), |k| {
+            (k == "GENIE_NO_GPU_KEEPALIVE").then(|| "0".to_string())
+        })
+        .expect("GENIE_NO_GPU_KEEPALIVE=0 parses");
+        assert!(
+            enabled_env.gpu_keepalive,
+            "GENIE_NO_GPU_KEEPALIVE=0 must leave gpu_keepalive enabled"
+        );
+
+        assert!(USAGE.contains("--no-gpu-keepalive"));
+    }
+
+    #[test]
+    fn inkling2_auto_context_and_generate_speculative_flags_parse_cleanly() {
+        let model_dir = TempDir::new("inkling2-auto-ctx");
+        let cfg = serde_json::json!({
+            "architectures": ["Inkling2LoopForConditionalGeneration"],
+            "model_type": "inkling2_loop",
+            "eos_token_id": 200006,
+            "text_config": {
+                "model_type": "inkling2_loop_text",
+                "model_max_length": 1048576,
+                "hidden_size": 2304,
+                "num_hidden_layers": 24,
+                "vocab_size": 201024,
+                "unpadded_vocab_size": 200058,
+                "num_attention_heads": 24,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "d_rel": 32,
+                "rel_extent": 4096,
+                "log_scaling_n_floor": 4096,
+                "log_scaling_alpha": 0.1,
+                "rms_norm_eps": 1e-6,
+                "qk_l2_clip_threshold": 22.627416997969522,
+                "rel_l2_clip_threshold": 8.0,
+                "local_layer_ids": [0,1,2,3,4, 6,7,8,9,10, 12,13,14,15,16, 18,19,20,21,22],
+                "sconv_kernel_size": 4,
+                "final_logit_softcapping": 30.0,
+                "sliding_window_size": 1024,
+                "n_layers_per_attn_res_block": 3,
+                "attn_res_normalize_values": true,
+                "n_routed_experts": 128,
+                "num_experts_per_tok": 8,
+                "intermediate_size": 1152,
+                "mlp_gate_softcap": 4.0,
+                "mlp_up_softcap": 25.0,
+                "route_scale": 8.0,
+                "use_gate_bias": true,
+                "loop_config": {
+                    "core_start": 6,
+                    "core_end": 18,
+                    "num_passes": 3,
+                    "gate_rank": 64,
+                    "is_varloop": false
+                }
+            }
+        });
+        model_dir.write("config.json", cfg.to_string().as_bytes());
+        model_dir.write(
+            "index.json",
+            br#"{"metadata": {"total_size": 11000000000}}"#,
+        );
+        assert!(is_inkling2_model(model_dir.path()));
+        let stops = stop_tokens(model_dir.path());
+        assert!(stops.contains(&200006));
+
+        let input = probe_auto_context_input(
+            model_dir.path(),
+            None,
+            KvFormat::Bf16,
+            1,
+            true,
+            AutoContextMode::Serve,
+        )
+        .expect("probes Inkling2 auto-context");
+        assert_eq!(input.full_attention_layers, 8);
+        assert_eq!(input.gdn_layers, 40);
+        assert_eq!(input.kv_format, KvFormat::Fp32);
+        let decision = resolve_auto_context(input);
+        assert_eq!(decision.kv_bytes_per_token, 8 * 2 * 8 * 128 * 4);
+        assert_eq!(decision.context % 1024, 0);
+
+        let gen_opts = parse(&arguments(&[
+            "--model",
+            model_dir.path().to_str().unwrap(),
+            "--prompt",
+            "hello",
+            "--speculative",
+            "/tmp/dflash2",
+        ]))
+        .expect("generate --speculative parses");
+        let resolved = gen_opts
+            .speculative
+            .into_config_for_model(model_dir.path())
+            .expect("resolves")
+            .expect("some drafter");
+        assert_eq!(resolved.drafter, PathBuf::from("/tmp/dflash2"));
+    }
+
+    #[test]
+    fn hf_flags_parse_validate_mutual_exclusion_and_honor_env_precedence() {
+        // Basic serve & generate parsing with --model-hf and --speculative-hf.
+        let serve_hf = parse_serve(&arguments(&[
+            "--model-hf",
+            "gpustack/Qwen3.8-27B-Genie/q5-dynamic@main",
+            "--speculative-hf",
+            "gpustack/DFlash2-Draft@rev42",
+        ]))
+        .expect("serve --model-hf and --speculative-hf parse");
+        assert_eq!(
+            serve_hf.model,
+            ModelSource::HfRepo(
+                hub::parse_hf_repo_spec("gpustack/Qwen3.8-27B-Genie/q5-dynamic@main").unwrap()
+            )
+        );
+        assert_eq!(
+            serve_hf.speculative.drafter_hf,
+            Some(hub::parse_hf_repo_spec("gpustack/DFlash2-Draft@rev42").unwrap())
+        );
+        assert!(serve_hf.speculative.drafter.is_none());
+
+        let gen_hf = parse(&arguments(&[
+            "--model-hf",
+            "owner/model/a/b",
+            "--prompt",
+            "hello",
+            "--speculative-hf",
+            "owner/drafter",
+            "--speculative-auto",
+        ]))
+        .expect("generate --model-hf and --speculative-hf with knob parse");
+        assert_eq!(
+            gen_hf.model,
+            ModelSource::HfRepo(hub::parse_hf_repo_spec("owner/model/a/b").unwrap())
+        );
+        assert_eq!(
+            gen_hf.speculative.drafter_hf,
+            Some(hub::parse_hf_repo_spec("owner/drafter").unwrap())
+        );
+        assert!(gen_hf.speculative.automatic);
+
+        // Legacy --model-hf-repo is NOT supported.
+        let legacy_err = parse_serve(&arguments(&["--model-hf-repo", "owner/repo"]))
+            .expect_err("--model-hf-repo must be rejected");
+        assert!(
+            legacy_err.contains("unknown option '--model-hf-repo'"),
+            "got {legacy_err:?}"
+        );
+
+        // Missing both --model and --model-hf names both options.
+        let missing_serve =
+            parse_serve(&arguments(&[])).expect_err("missing model in serve must fail");
+        assert!(
+            missing_serve.contains("--model") && missing_serve.contains("--model-hf"),
+            "missing serve error must name both flags: {missing_serve}"
+        );
+        let missing_gen = parse(&arguments(&["--prompt", "hi"]))
+            .expect_err("missing model in generate must fail");
+        assert!(
+            missing_gen.contains("--model") && missing_gen.contains("--model-hf"),
+            "missing generate error must name both flags: {missing_gen}"
+        );
+
+        // Mutual exclusion: --model and --model-hf cannot be combined.
+        for err in [
+            parse_serve(&arguments(&[
+                "--model",
+                "/local",
+                "--model-hf",
+                "owner/repo",
+            ]))
+            .expect_err("serve --model + --model-hf must fail"),
+            parse(&arguments(&[
+                "--model",
+                "/local",
+                "--model-hf",
+                "owner/repo",
+                "--prompt",
+                "hi",
+            ]))
+            .expect_err("generate --model + --model-hf must fail"),
+        ] {
+            assert!(
+                err.contains("--model") && err.contains("--model-hf"),
+                "mutual exclusion error must name both flags: {err}"
+            );
+        }
+
+        // Mutual exclusion: --speculative and --speculative-hf cannot be combined.
+        for err in [
+            parse_serve(&arguments(&[
+                "--model",
+                "/local",
+                "--speculative",
+                "/draft",
+                "--speculative-hf",
+                "owner/draft",
+            ]))
+            .expect_err("serve --speculative + --speculative-hf must fail"),
+            parse(&arguments(&[
+                "--model",
+                "/local",
+                "--prompt",
+                "hi",
+                "--speculative",
+                "/draft",
+                "--speculative-hf",
+                "owner/draft",
+            ]))
+            .expect_err("generate --speculative + --speculative-hf must fail"),
+        ] {
+            assert!(
+                err.contains("--speculative") && err.contains("--speculative-hf"),
+                "speculative mutual exclusion error must name both flags: {err}"
+            );
+        }
+
+        // Mutual exclusion: --no-speculative cannot be combined with --speculative-hf.
+        for err in [
+            parse_serve(&arguments(&[
+                "--model",
+                "/local",
+                "--no-speculative",
+                "--speculative-hf",
+                "owner/draft",
+            ]))
+            .expect_err("serve --no-speculative + --speculative-hf must fail"),
+            parse(&arguments(&[
+                "--model",
+                "/local",
+                "--prompt",
+                "hi",
+                "--no-speculative",
+                "--speculative-hf",
+                "owner/draft",
+            ]))
+            .expect_err("generate --no-speculative + --speculative-hf must fail"),
+        ] {
+            assert!(
+                err.contains("--no-speculative") && err.contains("--speculative-hf"),
+                "error must name both flags: {err}"
+            );
+        }
+
+        // Invalid HF repo specs fail immediately at CLI parse time.
+        let invalid_spec = parse_serve(&arguments(&["--model-hf", "owner/../escape"]))
+            .expect_err("traversal spec must fail at parse time");
+        assert!(invalid_spec.contains("--model-hf"), "got {invalid_spec:?}");
+
+        // Env fallback: GENIE_MODEL_HF and GENIE_SPECULATIVE_HF work without CLI flags.
+        let hf_env = |name: &str| match name {
+            "GENIE_MODEL_HF" => Some("owner/model/q5-dynamic".to_string()),
+            "GENIE_SPECULATIVE_HF" => Some("owner/drafter".to_string()),
+            "GENIE_PROMPT" => Some("hi".to_string()),
+            _ => None,
+        };
+        let serve_from_env =
+            parse_serve_with_env(&[], hf_env).expect("serve reads GENIE_MODEL_HF + SPECULATIVE_HF");
+        assert_eq!(
+            serve_from_env.model,
+            ModelSource::HfRepo(hub::parse_hf_repo_spec("owner/model/q5-dynamic").unwrap())
+        );
+        assert_eq!(
+            serve_from_env.speculative.drafter_hf,
+            Some(hub::parse_hf_repo_spec("owner/drafter").unwrap())
+        );
+        let gen_from_env =
+            parse_with_env(&[], hf_env).expect("generate reads GENIE_MODEL_HF + SPECULATIVE_HF");
+        assert_eq!(
+            gen_from_env.model,
+            ModelSource::HfRepo(hub::parse_hf_repo_spec("owner/model/q5-dynamic").unwrap())
+        );
+        assert_eq!(
+            gen_from_env.speculative.drafter_hf,
+            Some(hub::parse_hf_repo_spec("owner/drafter").unwrap())
+        );
+
+        // CLI --model overrides GENIE_MODEL_HF, and CLI --speculative overrides GENIE_SPECULATIVE_HF.
+        let cli_local_overrides = parse_serve_with_env(
+            &arguments(&["--model", "/cli/local", "--speculative", "/cli/drafter"]),
+            hf_env,
+        )
+        .expect("CLI local flags override HF env vars");
+        assert_eq!(
+            cli_local_overrides.model,
+            ModelSource::LocalDir(PathBuf::from("/cli/local"))
+        );
+        assert_eq!(
+            cli_local_overrides.speculative.drafter,
+            Some(PathBuf::from("/cli/drafter"))
+        );
+        assert!(cli_local_overrides.speculative.drafter_hf.is_none());
+
+        // CLI --model-hf overrides GENIE_MODEL, and CLI --speculative-hf overrides GENIE_SPECULATIVE.
+        let local_env = |name: &str| match name {
+            "GENIE_MODEL" => Some("/env/local".to_string()),
+            "GENIE_SPECULATIVE" => Some("/env/drafter".to_string()),
+            "GENIE_PROMPT" => Some("hi".to_string()),
+            _ => None,
+        };
+        let cli_hf_overrides = parse_with_env(
+            &arguments(&[
+                "--model-hf",
+                "owner/cli-model",
+                "--speculative-hf",
+                "owner/cli-drafter",
+            ]),
+            local_env,
+        )
+        .expect("CLI HF flags override local env vars");
+        assert_eq!(
+            cli_hf_overrides.model,
+            ModelSource::HfRepo(hub::parse_hf_repo_spec("owner/cli-model").unwrap())
+        );
+        assert!(cli_hf_overrides.speculative.drafter.is_none());
+        assert_eq!(
+            cli_hf_overrides.speculative.drafter_hf,
+            Some(hub::parse_hf_repo_spec("owner/cli-drafter").unwrap())
+        );
+
+        // Conflicting env vars without a CLI override return a clear error.
+        let both_model_env = |name: &str| match name {
+            "GENIE_MODEL" => Some("/env/local".to_string()),
+            "GENIE_MODEL_HF" => Some("owner/repo".to_string()),
+            _ => None,
+        };
+        let env_conflict = parse_serve_with_env(&[], both_model_env)
+            .expect_err("setting both GENIE_MODEL and GENIE_MODEL_HF must fail");
+        assert!(
+            env_conflict.contains("GENIE_MODEL") && env_conflict.contains("GENIE_MODEL_HF"),
+            "got {env_conflict:?}"
+        );
+
+        // USAGE documents --model-hf and --speculative-hf, and omits --model-hf-repo.
+        assert!(USAGE.contains("--model-hf"));
+        assert!(USAGE.contains("--speculative-hf"));
+        assert!(!USAGE.contains("--model-hf-repo"));
+    }
+}

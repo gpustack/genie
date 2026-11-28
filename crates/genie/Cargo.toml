@@ -1,0 +1,36 @@
+[package]
+name = "genie"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+engine = { path = "../engine" }
+# The version surface reports the digest of the kernel library this binary
+# carries, and the crate that embeds those bytes owns the one digest rule.
+metal = { path = "../metal" }
+qwen3_5 = { path = "../models/qwen3_5" }
+inkling2 = { path = "../models/inkling2" }
+dflash2 = { path = "../models/dflash2" }
+sampling = { path = "../sampling" }
+spec = { path = "../spec" }
+# The Neural Engine lane of the prefill's feed-forward, behind `--ane-prefill`.
+ane = { path = "../models/ane", features = ["ane-prefill"] }
+hf-hub = { version = "1.0", default-features = false, features = ["rustls-tls"] }
+serde_json = "1.0.154"
+server = { path = "../server" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+tokio-util = { version = "0.7", default-features = false }
+# The visual front end: the command line plans an image or a frame sequence
+# with the same code the engine admits a request through.
+vision = { path = "../vision" }
+
+[[bin]]
+name = "genie"
+path = "src/main.rs"
+
+# The workspace bans `unsafe` by default. Only `metal::nn` opts back in,
+# and only for the checked device copies it documents.
+[lints]
+workspace = true

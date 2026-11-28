@@ -1,0 +1,476 @@
+//! The thin adapter from the real engine to the server's engine seam.
+//!
+//! The server codes against [`server::engine::Engine`]; this module maps it
+//! onto the real `engine::Engine` and nothing else. The server never sees an
+//! engine type, the adapter never renders or parses: prompt rendering and
+//! the native tool-call markup stay with the engine and the server's
+//! parsers, respectively.
+//!
+//! Cancellation crosses the boundary through a small bridge thread: the
+//! server holds an `Arc<AtomicBool>` and the engine holds its own `Cancel`,
+//! so the bridge mirrors either side into the other and exits as soon as
+//! the request ends. The engine checks the flag at every token boundary.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use server::engine::{
+    CancelToken, Engine, EngineError, FinishReason, GenerateParams, Job, Overloaded,
+    Role as ServerRole, SamplingDefaults, StreamEvent, ToolChoiceDirective, Usage,
+};
+
+/// A resident engine handle behind the server seam.
+#[derive(Debug, Clone)]
+pub struct ResidentEngine {
+    inner: engine::Engine,
+}
+
+impl ResidentEngine {
+    /// Open the model directory with the resolved startup configuration.
+    ///
+    /// `Engine::open` loads the resident weights on its own execution
+    /// thread. An unusable directory comes back as the engine's own error,
+    /// so the failure names the file that was missing.
+    #[allow(dead_code)]
+    pub fn open(
+        directory: &std::path::Path,
+        config: engine::EngineConfig,
+        mlp: engine::DecodeMlp,
+    ) -> Result<Self, String> {
+        Self::open_with_options(directory, config, mlp, engine::EngineOpenOptions::default())
+    }
+
+    /// Open the model directory with explicit [`engine::EngineOpenOptions`].
+    pub fn open_with_options(
+        directory: &std::path::Path,
+        config: engine::EngineConfig,
+        mlp: engine::DecodeMlp,
+        options: engine::EngineOpenOptions,
+    ) -> Result<Self, String> {
+        let inner = engine::Engine::open_with_options(directory, config, mlp, options)
+            .map_err(|error| error.to_string())?;
+        Ok(Self { inner })
+    }
+}
+
+impl Engine for ResidentEngine {
+    fn submit(
+        &self,
+        params: GenerateParams,
+        cancel: CancelToken,
+    ) -> Result<Box<dyn Job + Send>, Overloaded> {
+        let request = build_request(params);
+        let stream = match self.inner.submit(request) {
+            Ok(stream) => stream,
+            // QueueFull and Overloaded are overload refusals. WorkerGone means shutdown
+            // has started; the server reports that as not-ready too.
+            Err(engine::EngineError::QueueFull { .. })
+            | Err(engine::EngineError::Overloaded(_))
+            | Err(engine::EngineError::WorkerGone) => return Err(Overloaded),
+            Err(other) => {
+                eprintln!("genie: unexpected engine submission error: {other}");
+                return Err(Overloaded);
+            }
+        };
+        spawn_cancel_bridge(stream.cancel_handle(), cancel);
+        let done = Arc::new(AtomicBool::new(false));
+        Ok(Box::new(ResidentJob { stream, done }))
+    }
+
+    fn sampling_defaults(&self) -> SamplingDefaults {
+        let sampling = self.inner.info().sampling;
+        SamplingDefaults {
+            temperature: f64::from(sampling.temperature),
+            // The engine stores top_k as i32 and uses zero for disabled; a
+            // negative value means the same thing, so clamp before the widening.
+            top_k: u32::try_from(sampling.top_k.max(0)).unwrap_or(0),
+            top_p: f64::from(sampling.top_p),
+            min_p: f64::from(sampling.min_p),
+            repetition_penalty: f64::from(sampling.repetition_penalty),
+            presence_penalty: f64::from(sampling.presence_penalty),
+            frequency_penalty: f64::from(sampling.frequency_penalty),
+            suffix_repetition_length: sampling.suffix_repetition_length,
+        }
+    }
+
+    fn context_size(&self) -> usize {
+        self.inner.info().context
+    }
+}
+
+/// One running generation over the engine's stream.
+struct ResidentJob {
+    stream: engine::Stream,
+    /// Set on drop so the cancel bridge stops polling.
+    done: Arc<AtomicBool>,
+}
+
+impl Drop for ResidentJob {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Job for ResidentJob {
+    fn next_event(&mut self) -> Result<Option<StreamEvent>, EngineError> {
+        match self.stream.next_event() {
+            Some(engine::StreamEvent::Chunk { text }) => Ok(Some(StreamEvent::Delta(text))),
+            Some(engine::StreamEvent::Done(outcome)) => match outcome.finish_reason {
+                // A cancelled request surfaces as shutdown here, which the
+                // server distinguishes from a real failure through the cancel
+                // token the bridge keeps in sync.
+                engine::FinishReason::Cancelled => {
+                    Err(engine_failure(engine::GenerationError::Cancelled))
+                }
+                reason => Ok(Some(StreamEvent::Finished {
+                    reason: map_reason(reason),
+                    usage: Usage {
+                        prompt_tokens: outcome.prompt_tokens,
+                        completion_tokens: outcome.generated_tokens,
+                        cached_tokens: outcome.cached_tokens,
+                        cache_creation_tokens: outcome.cache_creation_tokens,
+                    },
+                })),
+            },
+            Some(engine::StreamEvent::Failed(error)) => Err(engine_failure(error)),
+            None => Ok(None),
+        }
+    }
+}
+
+/// The mechanical reason, as the server's seam reports it.
+///
+/// `ToolCalls` stays mechanical on purpose: the server's own parser decides
+/// whether a finished stream actually produced tool calls. `Cancelled`
+/// cannot reach here; the caller maps it to a failure first.
+fn map_reason(reason: engine::FinishReason) -> FinishReason {
+    match reason {
+        engine::FinishReason::Eos
+        | engine::FinishReason::StopString
+        | engine::FinishReason::ToolCalls => FinishReason::Stop,
+        engine::FinishReason::MaxTokens | engine::FinishReason::ContextFull => FinishReason::Length,
+        engine::FinishReason::Cancelled => FinishReason::Stop,
+    }
+}
+
+/// Convert an `engine::GenerationError` into the server's
+/// `EngineError`, preserving the variant.
+///
+/// A local function rather than `From` keeps the policy of which fields
+/// cross the seam visible here. The seven variants mirror one-to-one; a
+/// future addition to `GenerationError` must be reflected here.
+fn engine_failure(error: engine::GenerationError) -> EngineError {
+    use server::engine::EngineErrorKind;
+    let (kind, message) = match error {
+        engine::GenerationError::InvalidRequest(message) => {
+            (EngineErrorKind::InvalidRequest, message)
+        }
+        engine::GenerationError::Unsupported(message) => (
+            EngineErrorKind::Unsupported,
+            format!("unsupported: {message}"),
+        ),
+        engine::GenerationError::PromptTooLong {
+            prompt_tokens,
+            context,
+        } => (
+            EngineErrorKind::PromptTooLong,
+            format!("the prompt needs {prompt_tokens} tokens but the context admits {context}"),
+        ),
+        engine::GenerationError::NoCandidates => (
+            EngineErrorKind::NoCandidates,
+            "every candidate token was masked out by bans and filters".to_string(),
+        ),
+        engine::GenerationError::Device(message) => {
+            (EngineErrorKind::Device, format!("device: {message}"))
+        }
+        engine::GenerationError::Tokenizer(message) => {
+            (EngineErrorKind::Tokenizer, format!("tokenizer: {message}"))
+        }
+        engine::GenerationError::Cancelled => (EngineErrorKind::Cancelled, String::new()),
+    };
+    EngineError { kind, message }
+}
+
+/// Mirror the server's cancel token into the engine's flag, and back.
+///
+/// Exits within one poll of the request ending, so no thread outlives its
+/// request by more than the poll interval.
+fn spawn_cancel_bridge(engine_cancel: engine::Cancel, cancel: CancelToken) {
+    let done = Arc::new(AtomicBool::new(false));
+    let bridge_done = Arc::clone(&done);
+    let bridge = {
+        let engine_cancel = engine_cancel.clone();
+        std::thread::Builder::new()
+            .name("genie-cancel-bridge".to_string())
+            .spawn(move || loop {
+                if cancel.load(Ordering::SeqCst) {
+                    engine_cancel.cancel();
+                    return;
+                }
+                if engine_cancel.is_cancelled() {
+                    cancel.store(true, Ordering::SeqCst);
+                    return;
+                }
+                if bridge_done.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            })
+    };
+    if bridge.is_err() {
+        // Without the bridge a server-side cancel cannot reach the engine,
+        // so the request must not keep running.
+        eprintln!("genie: cannot start the cancel bridge; cancelling the request");
+        engine_cancel.cancel();
+    }
+    drop(done);
+}
+
+/// Carry the server's ordered content across to the engine's.
+///
+/// Every part crosses whole and in order: text stays text, and a visual keeps
+/// its kind, its frames, each frame's own source and each frame's own real
+/// timestamp. This is an explicit field-for-field mapping rather than a
+/// conversion into a string, because a string would drop every visual part and
+/// leave a request that carried an image looking like a text-only one.
+///
+/// The two seams hold separate neutral types on purpose: the server must not
+/// name an engine or a model type, so the mapping happens here.
+fn map_content(content: &server::engine::Content) -> engine::Content {
+    engine::Content::from_parts(
+        content
+            .parts()
+            .iter()
+            .map(|part| match part {
+                server::engine::ContentPart::Text(text) => {
+                    engine::ContentPart::Text(engine::TextPart::from(text.as_str().to_string()))
+                }
+                server::engine::ContentPart::Visual(visual) => {
+                    engine::ContentPart::Visual(engine::VisualPart {
+                        kind: match visual.kind {
+                            server::engine::VisualKind::Image => engine::VisualKind::Image,
+                            server::engine::VisualKind::FrameSequence => {
+                                engine::VisualKind::FrameSequence
+                            }
+                        },
+                        frames: visual
+                            .frames
+                            .iter()
+                            .map(|frame| engine::RawFrame {
+                                seconds: frame.seconds,
+                                source: match &frame.source {
+                                    server::engine::VisualSource::Inline(bytes) => {
+                                        engine::VisualSource::Inline(bytes.clone())
+                                    }
+                                    server::engine::VisualSource::Reference(name) => {
+                                        engine::VisualSource::Reference(name.clone())
+                                    }
+                                },
+                            })
+                            .collect(),
+                    })
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Translate a validated request into an engine order.
+fn build_request(params: GenerateParams) -> engine::GenerationRequest {
+    let mut request = engine::GenerationRequest {
+        messages: Vec::with_capacity(params.messages.len()),
+        prompt: None,
+        max_tokens: Some(u32::try_from(params.max_tokens).unwrap_or(u32::MAX)),
+        stop: (!params.stop.is_empty()).then_some(params.stop.clone()),
+        seed: params.seed,
+        sampling: engine::SamplingOverrides {
+            temperature: params.sampling.temperature.map(|value| value as f32),
+            top_k: params
+                .sampling
+                .top_k
+                .map(|value| i32::try_from(value).unwrap_or(i32::MAX)),
+            top_p: params.sampling.top_p.map(|value| value as f32),
+            min_p: params.sampling.min_p.map(|value| value as f32),
+            repetition_penalty: params.sampling.repetition_penalty.map(|value| value as f32),
+            presence_penalty: params.sampling.presence_penalty.map(|value| value as f32),
+            frequency_penalty: params.sampling.frequency_penalty.map(|value| value as f32),
+            banned_tokens: params.sampling.banned_tokens.clone(),
+            suffix_repetition_length: params.sampling.suffix_repetition_length,
+            do_sample: None,
+        },
+        tools: params
+            .tools
+            .iter()
+            .map(|tool| engine::Tool {
+                name: tool.name.clone(),
+                description: tool.description.clone(),
+                parameters: tool.parameters.clone(),
+            })
+            .collect(),
+        tool_choice: Some(match params.tool_choice {
+            ToolChoiceDirective::Auto => engine::ToolChoice::Auto,
+            ToolChoiceDirective::None => engine::ToolChoice::None,
+            ToolChoiceDirective::Required => engine::ToolChoice::Required,
+            ToolChoiceDirective::Named(name) => engine::ToolChoice::Named(name),
+        }),
+        enable_thinking: params.enable_thinking,
+        reasoning_effort: params.reasoning_effort.clone(),
+        thinking_budget: params.thinking_budget,
+    };
+    for message in &params.messages {
+        let content = map_content(&message.content);
+        let mut built = match message.role {
+            ServerRole::Tool => engine::Message::tool_result_with_content(
+                message
+                    .tool_call_id
+                    .clone()
+                    .expect("the protocol requires a tool_call_id on tool messages"),
+                content,
+            ),
+            role => engine::Message::with_content(
+                match role {
+                    ServerRole::System => engine::Role::System,
+                    ServerRole::User => engine::Role::User,
+                    ServerRole::Assistant => engine::Role::Assistant,
+                    ServerRole::Tool => unreachable!("handled above"),
+                },
+                content,
+            ),
+        };
+        built.reasoning_content = message.reasoning_content.clone();
+        built.tool_calls = message
+            .tool_calls
+            .iter()
+            .map(|call| {
+                // The protocol layer validated the arguments as a JSON
+                // object; the engine re-parses from the wire text form.
+                let arguments = call.arguments.to_string();
+                engine::ToolCall::from_json_arguments(
+                    call.id.clone(),
+                    call.name.clone(),
+                    &arguments,
+                )
+                .expect("protocol validated tool-call arguments as a JSON object")
+            })
+            .collect();
+        request.messages.push(built);
+    }
+    request
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use server::engine::{
+        ContentPart as ServerPart, RawFrame as ServerFrame, TextPart as ServerText,
+        VisualKind as ServerKind, VisualPart as ServerVisual, VisualSource as ServerSource,
+    };
+
+    #[test]
+    fn a_prose_message_maps_to_one_text_part_and_loses_nothing() {
+        let content = map_content(&server::engine::Content::text("hello"));
+        assert_eq!(content.parts().len(), 1);
+        match &content.parts()[0] {
+            engine::ContentPart::Text(text) => assert_eq!(text.as_str(), "hello"),
+            engine::ContentPart::Visual(_) => panic!("prose must not become a visual"),
+        }
+    }
+
+    #[test]
+    fn a_blank_message_stays_one_empty_text_part() {
+        // The legacy string form's empty case is the one every text-only
+        // template has always received, so it must not turn into an empty list.
+        let content = map_content(&server::engine::Content::default());
+        assert_eq!(content.parts().len(), 1);
+        match &content.parts()[0] {
+            engine::ContentPart::Text(text) => assert_eq!(text.as_str(), ""),
+            engine::ContentPart::Visual(_) => panic!("a blank message is not a visual"),
+        }
+    }
+
+    #[test]
+    fn part_order_survives_and_every_frame_keeps_its_source_and_time() {
+        let content = server::engine::Content::from_parts(vec![
+            ServerPart::Text(ServerText::from("a")),
+            ServerPart::Visual(ServerVisual {
+                kind: ServerKind::FrameSequence,
+                frames: vec![
+                    ServerFrame {
+                        seconds: 0.0,
+                        source: ServerSource::Inline(vec![7]),
+                    },
+                    // A repeated timestamp and an unsampled frame both survive.
+                    ServerFrame {
+                        seconds: 0.5,
+                        source: ServerSource::Reference("/tmp/a.png".to_string()),
+                    },
+                    ServerFrame {
+                        seconds: 0.5,
+                        source: ServerSource::Inline(vec![9]),
+                    },
+                ],
+            }),
+            ServerPart::Text(ServerText::from("b")),
+            ServerPart::Visual(ServerVisual {
+                kind: ServerKind::Image,
+                frames: vec![ServerFrame {
+                    seconds: 0.0,
+                    source: ServerSource::Inline(vec![1]),
+                }],
+            }),
+        ]);
+
+        let mapped = map_content(&content);
+        assert_eq!(mapped.parts().len(), 4);
+        assert_eq!(mapped.visuals().count(), 2);
+
+        match &mapped.parts()[1] {
+            engine::ContentPart::Visual(visual) => {
+                assert_eq!(visual.kind, engine::VisualKind::FrameSequence);
+                assert_eq!(visual.frames.len(), 3, "no frame is dropped");
+                assert_eq!(
+                    visual.frames[0].source,
+                    engine::VisualSource::Inline(vec![7])
+                );
+                assert_eq!(
+                    visual.frames[1].source,
+                    engine::VisualSource::Reference("/tmp/a.png".to_string())
+                );
+                assert_eq!(visual.frames[2].seconds, 0.5, "the duplicate time stays");
+            }
+            engine::ContentPart::Text(_) => panic!("the visual must stay a visual"),
+        }
+        assert!(
+            matches!(&mapped.parts()[3], engine::ContentPart::Visual(_)),
+            "the last part is the second visual"
+        );
+    }
+
+    #[test]
+    fn engine_failure_preserves_invalid_request_kind_and_message() {
+        use server::engine::EngineErrorKind;
+        let failure = engine_failure(engine::GenerationError::InvalidRequest("x".to_string()));
+        assert_eq!(failure.kind, EngineErrorKind::InvalidRequest);
+        assert_eq!(failure.message, "x");
+    }
+
+    #[test]
+    fn engine_failure_preserves_cancelled_kind() {
+        use server::engine::EngineErrorKind;
+        let failure = engine_failure(engine::GenerationError::Cancelled);
+        assert_eq!(failure.kind, EngineErrorKind::Cancelled);
+    }
+
+    #[test]
+    fn engine_failure_preserves_prompt_too_long_message() {
+        use server::engine::EngineErrorKind;
+        let failure = engine_failure(engine::GenerationError::PromptTooLong {
+            prompt_tokens: 99,
+            context: 64,
+        });
+        assert_eq!(failure.kind, EngineErrorKind::PromptTooLong);
+        assert!(failure.message.contains("99"));
+        assert!(failure.message.contains("64"));
+    }
+}
