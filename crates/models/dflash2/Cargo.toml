@@ -1,0 +1,38 @@
+[package]
+name = "dflash2"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# `config.json` and the safetensors header are JSON, so the crate parses them
+# with the same stack the text model already uses. Both are already resolved in
+# the workspace lock; this crate adds no new third-party dependency.
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+# The block forward encodes through the workspace's own device layer rather
+# than through `mtl` directly. This is a workspace path dependency already
+# resolved by the lock: it adds no third-party entry and moves no version.
+metal = { path = "../../metal" }
+
+# The drafter carries no token table and no output head, so both are borrowed
+# from the target over the shared device rather than loaded twice. Borrowing
+# them means depending on the type that already owns them, which is what keeps
+# the drafter from growing a second copy of the target's 4-bit head reader.
+qwen3_5 = { path = "../qwen3_5" }
+inkling2 = { path = "../inkling2" }
+
+[dev-dependencies]
+# The tests build synthetic checkpoints by writing their headers as JSON. This
+# is the same version the crate already resolves, so the lock does not move.
+serde_json = "1.0.154"
+
+# The drafter front end performs no device work: it reads configuration and
+# weights metadata and reconstructs values on the host. The workspace ban on
+# `unsafe` is a forbid and cannot be overridden, so the crate states the same
+# ban itself rather than opting back in. `metal::nn` holds the one documented
+# exception; `metal::dflash` does no device work of its own.
+[lints.rust]
+unsafe_code = "deny"

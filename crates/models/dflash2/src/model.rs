@@ -1,0 +1,7985 @@
+//! The drafter's block forward: weight upload, the layer stack, and the
+//! selector's entry point.
+//!
+//! # The drafter loads its own representation
+//!
+//! A tensor is uploaded in whatever form the checkpoint stores it. A quantized
+//! linear goes up as its packed FP8 E4M3 bytes plus its float32 block scale
+//! grid, and is read by [`metal::dflash::f8e4m3_block_matmul`]. A retained
+//! tensor goes up as bfloat16 and is read by [`metal::dflash::bf16_matmul`].
+//! Neither path re-encodes the other, and neither widens a weight to float32 on
+//! the host to make a kernel easier: the FP8 path exists precisely so a 1.4 GB
+//! body does not become a 5.6 GB one.
+//!
+//! # Staging is bounded by the largest single tensor
+//!
+//! Upload reads one tensor at a time into a staging buffer and releases it
+//! before the next. The staging high-water mark is therefore the largest single
+//! tensor, not the payload and not the largest projection: for this checkpoint
+//! the largest tensor is the capture projection at 262,144,000 bytes against a
+//! 2,407,368,960 byte payload. The ledger already names that tensor, so the
+//! bound is computed rather than guessed.
+//!
+//! # The drafter borrows the target's vocabulary
+//!
+//! The checkpoint carries no token table and no output head — 101 tensors,
+//! neither among them. Both come from the target over a borrowed handle, on the
+//! same device, without a second `Device` and without copying a weight set. See
+//! [`TargetVocabulary`].
+//!
+//! # What this file does not claim
+//!
+//! No device work in this file has been run. The geometry, the byte bounds, the
+//! tensor-name mapping and the CPU contracts are what a test can check without
+//! a GPU; the numbers, and whether the block forward agrees with the reference,
+//! are not established here.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+type BatchTreeScores = Vec<(Vec<u32>, Vec<f32>)>;
+
+use metal::dflash::{
+    encode_bf16_matmul_strided, encode_block_rows_gather, encode_capture_gather_at,
+    encode_conv_residual_stage, encode_conv_residual_stage_batched, encode_conv_stage,
+    encode_conv_stage_batched, encode_conv_stage_to_f16_rowsums, encode_draft_attention_bf16,
+    encode_draft_context_kv_ring_bf16, encode_draft_ring_write_bf16, encode_draft_split_qkv_rope,
+    encode_fp8_block_matmul_strided, encode_rmsnorm, encode_rmsnorm_to_f16_rowsums,
+    encode_select_candidates, encode_select_candidates_batch, encode_select_candidates_subset,
+    encode_select_edges, encode_select_edges_batch, encode_select_walk_configured, encode_swiglu,
+    Bf16Shape, ConvBuffers, ConvShape, DflashError, DraftAttentionShape, Fp8Shape, SelectGeometry,
+    SelectVocabSubset, WalkGate,
+};
+use metal::nn::{
+    encode_bf16_matmul_tensor_strided, encode_f32_to_bf16, encode_f32_to_f16, encode_f32_to_i8_g64,
+    encode_mma_f32_to_f16, encode_q4_matmul_mma_half, encode_q4_matmul_mma_half_wide,
+    encode_q4_matmul_mma_half_wide_f16, encode_q4_matmul_row, encode_q4_matmul_rows,
+    encode_q4_matmul_scalar, encode_q4_matmul_skinny, encode_q4_matmul_skinny_f16,
+    encode_q4_matmul_skinny_f16_fused2, encode_q4_matmul_tensor, encode_q4_matmul_tensor_f16,
+    encode_q4_matmul_tensor_w4a8, encode_q4_matmul_tensor_w4a8_i8,
+    encode_q4_matmul_tensor_w4a8_i8_bf16_out, encode_q4_matmul_wide,
+    encode_skinny_f32_to_f16_rowsums, encode_swiglu_bf16_to_i8_g64, encode_swiglu_f32_to_f16,
+    encode_swiglu_f32_to_f16_rowsums, q4_row_consolidated, q4_row_serves, q4_tensor_padded_rows,
+    q4_wide_serves, skinny_padded_rows, skinny_row_sums_bytes, w4a8_codes_bytes, w4a8_scales_bytes,
+    Buffer, Device, Encoder, GpuError, HalfMmaMatmulShape, TensorMatmulShape,
+    W4A8_MAX_EXACT_OUT_FEATURES, W4A8_MIN_IN_FEATURES,
+};
+
+use crate::config::{DflashConfig, SelectorSoftcapMode};
+use crate::ledger::{Consumer, Ledger, LedgerEntry, LedgerError};
+use crate::quant::{
+    q4g64_bytes, quantize_bf16_to_q4g64, should_quantize_bf16_tensor, Q4_GROUP_SIZE,
+};
+use crate::selector::{
+    best_first_scored_tree_with_lookup, best_first_tree, combine_selector_scores_with_softcap,
+    AcceptanceCalibration, ConfidenceGate, DraftTree, LookupChain, PositionCandidates,
+    ScoredDraftTree, Selection, SelectorError, SelectorGeometry, Walk,
+};
+
+/// Complete Metal pipeline list needed when running [`Drafter`] on a device
+/// whose target model does not already precompile `qwen3_5`'s Q4/SwiGLU kernels.
+pub const STANDALONE_DRAFTER_KERNELS: &[&str] = &[
+    "f8e4m3_block_matmul",
+    "bf16_matmul",
+    "bf16_matmul_tensor",
+    "dflash_conv_stage",
+    "dflash_conv_stage_residual",
+    "dflash_draft_norm",
+    "dflash_draft_split_qkv",
+    "dflash_draft_rope",
+    "dflash_draft_attention",
+    "dflash_draft_ring_write",
+    "dflash_draft_context_kv",
+    "dflash_capture_gather",
+    "dflash_select_candidates",
+    "dflash_select_edges",
+    "dflash_select_walk",
+    "dflash_rmsnorm_affine_f32",
+    "dflash_swiglu_concat_f32",
+    "dflash_q4g32_fwht_matmul",
+    "dflash_top_k_pool",
+    "dflash_top_k_chunk_stage1",
+    "dflash_top_k_chunk_stage2",
+    "dflash_q4g64_indexed_readout",
+    "dflash_weaver_prefix_kv",
+    "dflash_weaver_ancestor_attn",
+    "dflash_weaver_ancestor_attn_to_i8_g32",
+    "dflash_weaver_init",
+    "dflash_weaver_select_fused",
+    "dflash_embed_q4_fwht32_rmsnorm_to_i8_g32",
+    "dflash_capture_stage_bf16_ring",
+    "dflash_capture_unstage_bf16_ring",
+    "q4_matmul_few_rows_partial",
+    "q4_matmul_few_rows_reduce",
+    "add",
+    "swiglu_mul",
+    "swiglu_f32_to_f16",
+    "swiglu_f32_to_f16_rowsums",
+    "skinny_f32_to_f16_rowsums",
+    "f32_to_bf16",
+    "f32_to_f16",
+    "mma_f32_to_f16",
+    "q4_matmul",
+    "q4_matmul_wide",
+    "q4_matmul_row",
+    "q4_matmul_row_group",
+    "q4_matmul_mma_half",
+    "q4_matmul_mma_half_wide",
+    "q4_matmul_skinny_r1",
+    "q4_matmul_skinny_r2",
+    "q4_matmul_skinny_r1_n1",
+    "q4_matmul_skinny_r2_n1",
+    "q4_matmul_skinny_f16_r1",
+    "q4_matmul_skinny_f16_r2",
+    "q4_matmul_skinny_f16_r1_n2",
+    "q4_matmul_skinny_f16_r2_n2",
+    "q4_matmul_skinny_f16_r1_n1",
+    "q4_matmul_skinny_f16_r2_n1",
+    "q4_matmul_skinny_f16_r1_n2_s8",
+    "q4_matmul_skinny_f16_r1_n2_ks4",
+    "q4_matmul_skinny_f16_r2_n2_ks4",
+    "q4_matmul_skinny_f16_fused2_r1",
+    "q4_matmul_skinny_f16_fused2_r1_s8",
+    "q4_matmul_skinny_f16_fused2_r2",
+    "q4_matmul_tensor",
+    "q4_matmul_tensor_m64",
+    "q4_matmul_tensor_m32",
+    "f32_to_i8_g64",
+    "swiglu_bf16_to_i8_g64",
+    "q4_matmul_tensor_w4a8",
+    "q4_matmul_tensor_w4a8_bf16",
+    "q4_matmul_tensor_w4a8_m64",
+    "q4_matmul_tensor_w4a8_bf16_m64",
+    "q4_matmul_tensor_w4a8_m32",
+    "q4_matmul_tensor_w4a8_bf16_m32",
+];
+
+/// Full vocabulary size of Qwen3.5 / Qwen3.8 checkpoints eligible for two-range
+/// active draft-vocabulary subset projection.
+pub const QWEN_DRAFT_VOCAB_FULL: usize = 248_320;
+
+/// Leading contiguous vocabulary rows `[0..148_288)` (Latin, code, and CJK;
+/// exact multiple of 64).
+pub const QWEN_DRAFT_VOCAB_LEADING: usize = 148_288;
+
+/// Start of the trailing 320-token block `[248_000..248_320)` holding Qwen chat,
+/// tool, thinking, EOS (`248_044`), and DFlash2 mask (`248_070`) special tokens.
+pub const QWEN_DRAFT_VOCAB_TRAILING_START: usize = 248_000;
+
+/// Trailing token window (`anchor` plus `63` preceding context tokens) checked
+/// before projecting only the `148,608`-row (`59.8%`) active draft subset.
+pub const QWEN_DRAFT_VOCAB_WINDOW: usize = 64;
+
+/// Environment override (`GENIE_DFLASH_FULL_VOCAB=1`) forcing full-vocabulary
+/// drafter `lm_head` projection on every step.
+pub const DFLASH_FULL_VOCAB_ENV: &str = "GENIE_DFLASH_FULL_VOCAB";
+
+fn dflash_full_vocab_forced() -> bool {
+    std::env::var(DFLASH_FULL_VOCAB_ENV)
+        .ok()
+        .is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
+/// Minimum row count where Apple10 Metal 4 W4A8 (`m64`) beats zero-SRAM FP16 `m32`.
+const DRAFTER_W4A8_MIN_ROWS: usize = 33;
+
+/// Whether `token` lies inside the Qwen `148,608`-row active draft vocabulary
+/// `[0..148_288) U [248_000..248_320)`.
+#[inline]
+pub fn is_in_qwen_draft_subset(token: u32) -> bool {
+    let t = token as usize;
+    t < QWEN_DRAFT_VOCAB_LEADING
+        || (QWEN_DRAFT_VOCAB_TRAILING_START..QWEN_DRAFT_VOCAB_FULL).contains(&t)
+}
+
+/// Check whether `anchor` and the trailing `QWEN_DRAFT_VOCAB_WINDOW - 1` (`63`)
+/// tokens of `(prompt || generated)` all lie within the Qwen active draft subset.
+pub fn qwen_draft_subset_holds_window(anchor: u32, prompt: &[u32], generated: &[u32]) -> bool {
+    if !is_in_qwen_draft_subset(anchor) {
+        return false;
+    }
+    let need = QWEN_DRAFT_VOCAB_WINDOW - 1;
+    let gen_take = generated.len().min(need);
+    if !generated[generated.len() - gen_take..]
+        .iter()
+        .all(|&t| is_in_qwen_draft_subset(t))
+    {
+        return false;
+    }
+    let rem = need - gen_take;
+    if rem > 0 {
+        let p_take = prompt.len().min(rem);
+        if !prompt[prompt.len() - p_take..]
+            .iter()
+            .all(|&t| is_in_qwen_draft_subset(t))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// The lanes the few-row path and the drafter's projections agree on.
+///
+/// This is the drafter's own query-row count, `block_size`, not a tuned width:
+/// a drafter block proposes `block_size` rows including the anchor, and the
+/// projections run once over all of them.
+const BLOCK_ROWS_FALLBACK: usize = 1;
+
+/// Why a drafter could not be opened, run, or wired.
+#[derive(Debug)]
+pub enum DrafterError {
+    /// The ledger could not be built or read.
+    Ledger(LedgerError),
+    /// The geometry the configuration implies is not usable.
+    Config(crate::config::ConfigError),
+    /// The selector geometry could not be derived.
+    Selector(SelectorError),
+    /// A device binding failed.
+    Metal(DflashError),
+    /// A device call failed.
+    Gpu(GpuError),
+    /// The checkpoint is missing a tensor the forward has to have.
+    MissingTensor { name: String },
+    /// A tensor the forward found does not have the shape the geometry needs.
+    UnexpectedShape {
+        /// The tensor's name.
+        name: String,
+        /// The shape it has.
+        found: Vec<usize>,
+        /// The shape the geometry needs.
+        wanted: Vec<usize>,
+    },
+    /// A norm tensor's shape does not match `hidden_size`.
+    ///
+    /// The six norm tables (input/q/k/post-attention norms on every layer,
+    /// plus the two whole-model norms) are 1-D `[hidden_size]` bfloat16. A
+    /// mismatch is refused at parse time so the forward never reads a norm
+    /// whose length disagrees with the geometry — a silent length disagreement
+    /// would decode the wrong bytes and produce wrong rows with no complaint.
+    NormShape {
+        /// The norm tensor's name.
+        name: String,
+        /// The shape it has.
+        found: Vec<usize>,
+        /// The shape the geometry needs.
+        wanted: Vec<usize>,
+    },
+    /// The vocabulary the drafter needs was not supplied.
+    NoVocabulary,
+    /// The borrowed target head refused a shape.
+    FewRow(metal::nn::FewRowError),
+    /// A block forward ran before the payload was uploaded.
+    NotUploaded,
+    /// Two layers of the same checkpoint disagree about the attention head split.
+    HeadSplitDisagrees {
+        /// The layer whose projections disagree with layer 0.
+        layer: usize,
+        /// Layer 0's `[query, kv]` widths.
+        first: [usize; 2],
+        /// The widths the layer states.
+        found: [usize; 2],
+    },
+    /// The projections imply a head split the compiled kernels do not run.
+    UnsupportedHeadSplit {
+        /// The query width the projections state.
+        query_dim: usize,
+        /// The key-value width the projections state.
+        kv_dim: usize,
+        /// The query head count the checkpoint states.
+        query_heads: usize,
+        /// The key-value head count the checkpoint states.
+        kv_heads: usize,
+        /// The head dimension the projections imply.
+        head_dim: usize,
+        /// The query head count the kernels are compiled for.
+        wanted_query_heads: usize,
+        /// The key-value head count the kernels are compiled for.
+        wanted_kv_heads: usize,
+        /// The head dimension the kernels are compiled for.
+        wanted_head_dim: usize,
+    },
+    /// The query and key projections imply different head dimensions.
+    HeadDimensionDisagrees {
+        /// The query width the projections state.
+        query_dim: usize,
+        /// The key-value width the projections state.
+        kv_dim: usize,
+        /// The query head count the checkpoint states.
+        query_heads: usize,
+        /// The key-value head count the checkpoint states.
+        kv_heads: usize,
+        /// `query_dim / query_heads`.
+        query_head_dim: usize,
+        /// `kv_dim / kv_heads`.
+        kv_head_dim: usize,
+    },
+    /// The walk reported more proposals than it had positions to write.
+    ///
+    /// The count is the only thing that says how far the walk got, so a count
+    /// past the position grid means the dispatch and the grid disagree. It is
+    /// refused rather than clamped: clamping would turn a broken dispatch into
+    /// proposals that merely look short, and the block would verify against a
+    /// walk nobody ran.
+    WalkCount {
+        /// The count the walk wrote.
+        written: usize,
+        /// The positions the walk had.
+        positions: usize,
+    },
+    /// The target's capture plan does not hold this drafter's capture.
+    CaptureShape(String),
+    /// A block's input token is outside the shared vocabulary.
+    BlockTokenOutOfRange {
+        /// Which row held it.
+        row: usize,
+        /// The token id the row held.
+        token: u32,
+        /// The vocabulary both models share.
+        vocab_size: usize,
+    },
+}
+
+impl fmt::Display for DrafterError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ledger(error) => write!(formatter, "{error}"),
+            Self::Config(error) => write!(formatter, "{error}"),
+            Self::Selector(error) => write!(formatter, "{error}"),
+            Self::Metal(error) => write!(formatter, "{error}"),
+            Self::Gpu(error) => write!(formatter, "{error}"),
+            Self::MissingTensor { name } => {
+                write!(formatter, "the checkpoint has no tensor named '{name}'")
+            }
+            Self::UnexpectedShape { name, found, wanted } => write!(
+                formatter,
+                "tensor '{name}' is shaped {found:?} where the geometry needs {wanted:?}"
+            ),
+            Self::NormShape { name, found, wanted } => write!(
+                formatter,
+                "norm '{name}' is shaped {found:?} where the geometry needs {wanted:?}"
+            ),
+            Self::FewRow(error) => write!(formatter, "{error}"),
+            Self::NotUploaded => write!(
+                formatter,
+                "the drafter has no weights; upload the payload before running a forward"
+            ),
+            Self::NoVocabulary => write!(
+                formatter,
+                "the drafter carries no token table and no output head; the target's must be supplied"
+            ),
+            Self::HeadSplitDisagrees {
+                layer,
+                first,
+                found,
+            } => write!(
+                formatter,
+                "layer {layer} projects [{found:?}] where layer 0 projects [{first:?}]"
+            ),
+            Self::UnsupportedHeadSplit {
+                query_dim,
+                kv_dim,
+                query_heads,
+                kv_heads,
+                head_dim,
+                wanted_query_heads,
+                wanted_kv_heads,
+                wanted_head_dim,
+            } => write!(
+                formatter,
+                "the checkpoint projects a [{query_dim}, {kv_dim}] attention split over \
+                 {query_heads} query and {kv_heads} key-value heads of {head_dim} dimensions; \
+                 the draft kernels are compiled for {wanted_query_heads} and {wanted_kv_heads} \
+                 heads of {wanted_head_dim} dimensions"
+            ),
+            Self::HeadDimensionDisagrees {
+                query_dim,
+                kv_dim,
+                query_heads,
+                kv_heads,
+                query_head_dim,
+                kv_head_dim,
+            } => write!(
+                formatter,
+                "a [{query_dim}, {kv_dim}] projection over {query_heads} and {kv_heads} heads \
+                 implies head dimensions {query_head_dim} and {kv_head_dim}"
+            ),
+            Self::WalkCount { written, positions } => write!(
+                formatter,
+                "the selector walk reported {written} proposals in {positions} positions"
+            ),
+            Self::CaptureShape(reason) => {
+                write!(formatter, "the target's capture does not fit: {reason}")
+            }
+            Self::BlockTokenOutOfRange {
+                row,
+                token,
+                vocab_size,
+            } => write!(
+                formatter,
+                "block row {row} holds token {token}, which is outside a vocabulary \
+                 of {vocab_size}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DrafterError {}
+
+impl From<LedgerError> for DrafterError {
+    fn from(error: LedgerError) -> Self {
+        Self::Ledger(error)
+    }
+}
+
+impl From<crate::config::ConfigError> for DrafterError {
+    fn from(error: crate::config::ConfigError) -> Self {
+        Self::Config(error)
+    }
+}
+
+impl From<SelectorError> for DrafterError {
+    fn from(error: SelectorError) -> Self {
+        Self::Selector(error)
+    }
+}
+
+impl From<DflashError> for DrafterError {
+    fn from(error: DflashError) -> Self {
+        Self::Metal(error)
+    }
+}
+
+impl From<metal::nn::FewRowError> for DrafterError {
+    fn from(error: metal::nn::FewRowError) -> Self {
+        // The borrowed head is read through the target's few-row path, so its
+        // refusals are this crate's too rather than being flattened into a
+        // message that lost the shape.
+        Self::FewRow(error)
+    }
+}
+
+impl From<GpuError> for DrafterError {
+    fn from(error: GpuError) -> Self {
+        Self::Gpu(error)
+    }
+}
+
+/// One weight, uploaded in the representation the checkpoint stored it in.
+///
+/// The three cases are distinct because they are read by different kernels. A
+/// caller that had one enum with a conversion in it would eventually grow a
+/// branch that converts, and that branch is the re-encoding this design exists
+/// to avoid.
+pub enum DrafterWeight {
+    /// An FP8 E4M3 body with its float32 block scale grid.
+    Fp8Blockwise {
+        /// The packed body, one byte per element.
+        packed: Buffer,
+        /// The block scale grid.
+        scales: Buffer,
+        out_features: usize,
+        in_features: usize,
+        block_rows: usize,
+        block_cols: usize,
+    },
+    /// A retained bfloat16 tensor.
+    Bf16 {
+        bits: Buffer,
+        out_features: usize,
+        in_features: usize,
+    },
+    /// An affine 4-bit group-64 tensor quantized on load from BF16.
+    Q4Affine {
+        packed: Buffer,
+        scales: Buffer,
+        biases: Buffer,
+        out_features: usize,
+        in_features: usize,
+    },
+    /// A bfloat16 norm tensor, 1-D `[hidden_size]` long.
+    ///
+    /// Norm tables are not two-axis, so the projection path that rides the
+    /// 2-D bfloat16 variant refuses a `[hidden]` shape. The forward's RMS
+    /// kernel reads the bytes as a single row; an axis count past one would
+    /// either be silently truncated or read past the buffer.
+    Norm { bits: Buffer },
+    /// A bfloat16 convolution base kernel, `[stages, taps, hidden]`.
+    ///
+    /// It is three axes rather than the two a projection carries, so it is not a
+    /// projection and cannot be encoded as one.
+    ConvKernel { bits: Buffer },
+    /// A weight the forward computes rather than reads.
+    ///
+    /// The dynamic convolution weights are a projection of the normalized input,
+    /// not a stored tensor: the checkpoint holds only the projection that produces
+    /// them. This variant carries that projection's output geometry so the layer
+    /// can size a buffer, and has no buffer because nothing was uploaded for it.
+    Projection {
+        out_features: usize,
+        in_features: usize,
+    },
+}
+
+impl fmt::Debug for DrafterWeight {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // A device buffer has no readable state to print, so this reports the
+        // weight's identity and its geometry, which is what a caller debugging a
+        // shape needs.
+        match self {
+            Self::Fp8Blockwise {
+                out_features,
+                in_features,
+                block_rows,
+                block_cols,
+                ..
+            } => write!(
+                formatter,
+                "Fp8Blockwise {{ [{}, {}], block [{block_rows}, {block_cols}] }}",
+                out_features, in_features
+            ),
+            Self::Bf16 {
+                out_features,
+                in_features,
+                ..
+            } => write!(formatter, "Bf16 {{ [{out_features}, {in_features}] }}"),
+            Self::Q4Affine {
+                out_features,
+                in_features,
+                ..
+            } => write!(
+                formatter,
+                "Q4Affine {{ [{out_features}, {in_features}], g=64 }}"
+            ),
+            Self::Norm { .. } => write!(formatter, "Norm {{ [hidden] }}"),
+            Self::ConvKernel { .. } => write!(formatter, "ConvKernel {{ [stages, taps, hidden] }}"),
+            Self::Projection {
+                out_features,
+                in_features,
+            } => write!(
+                formatter,
+                "Projection {{ [{out_features}, {in_features}], computed }}"
+            ),
+        }
+    }
+}
+
+impl DrafterWeight {
+    /// The output features this weight produces.
+    ///
+    /// A convolution base kernel reports zero: it is three axes and produces no
+    /// `[out, in]` projection, so a caller asking it for a width gets a refusal
+    /// at the encode rather than a plausible number here. A norm reports zero
+    /// on both axes: it is one axis long, not two, and a caller asking it for
+    /// an output count would get a refusal at the encode the same way.
+    pub fn out_features(&self) -> usize {
+        match self {
+            Self::Fp8Blockwise { out_features, .. }
+            | Self::Bf16 { out_features, .. }
+            | Self::Q4Affine { out_features, .. }
+            | Self::Projection { out_features, .. } => *out_features,
+            Self::ConvKernel { .. } | Self::Norm { .. } => 0,
+        }
+    }
+
+    /// The input features this weight consumes.
+    pub fn in_features(&self) -> usize {
+        match self {
+            Self::Fp8Blockwise { in_features, .. }
+            | Self::Bf16 { in_features, .. }
+            | Self::Q4Affine { in_features, .. }
+            | Self::Projection { in_features, .. } => *in_features,
+            Self::ConvKernel { .. } | Self::Norm { .. } => 0,
+        }
+    }
+
+    /// Which reader consumes this weight, as the ledger decided it.
+    ///
+    /// A convolution kernel is read as bfloat16, which is what it is stored as;
+    /// a computed projection names the reader it would be encoded with but has
+    /// no bytes for it, so it reports bfloat16 rather than claiming a quantized
+    /// body it does not have. A norm is bfloat16 too.
+    pub fn consumer(&self) -> Consumer {
+        match self {
+            Self::Fp8Blockwise { .. } => Consumer::Fp8Blockwise,
+            Self::Bf16 { .. }
+            | Self::Q4Affine { .. }
+            | Self::ConvKernel { .. }
+            | Self::Projection { .. }
+            | Self::Norm { .. } => Consumer::Bf16,
+        }
+    }
+
+    /// The bfloat16 base kernel a convolution stage reads.
+    ///
+    /// Refuses anything else by name rather than reading the wrong bytes: a
+    /// convolution bound to a quantized body would decode garbage and report
+    /// nothing.
+    pub fn kernel(&self) -> Result<&Buffer, DrafterError> {
+        match self {
+            Self::ConvKernel { bits } => Ok(bits),
+            other => Err(DrafterError::UnexpectedShape {
+                name: "convolution base kernel".to_string(),
+                found: Vec::new(),
+                wanted: vec![other.in_features(), other.out_features()],
+            }),
+        }
+    }
+
+    /// The bfloat16 norm a whole-row or per-head norm reads.
+    ///
+    /// Both `Bf16` (the projection path that happens to hold a 1-D `[hidden]`
+    /// tensor) and `Norm` (the dedicated 1-D variant) are accepted here, because
+    /// the forward's RMS kernel only cares that the buffer carries `hidden`
+    /// bf16 values. Anything else is refused by name.
+    pub fn norm_buffer(&self) -> Result<&Buffer, DrafterError> {
+        match self {
+            Self::Norm { bits } | Self::Bf16 { bits, .. } => Ok(bits),
+            other => Err(DrafterError::UnexpectedShape {
+                name: "norm".to_string(),
+                found: Vec::new(),
+                wanted: vec![other.in_features(), other.out_features()],
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TargetVocabInner<'a> {
+    Qwen(qwen3_5::VocabularyRef<'a>),
+    Inkling(inkling2::Inkling2VocabRef<'a>),
+}
+
+/// The target's vocabulary, borrowed rather than loaded again.
+///
+/// The drafter checkpoint has no token table and no output head, so the target
+/// supplies both over a borrowed handle on the shared Metal device.
+#[derive(Clone, Copy)]
+pub struct TargetVocabulary<'a> {
+    inner: TargetVocabInner<'a>,
+    allow_direct_q4_slice: bool,
+}
+
+impl fmt::Debug for TargetVocabulary<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "TargetVocabulary {{ borrowed, vocab_size: {}, head_vocab_size: {} }}",
+            self.vocab_size(),
+            self.head_vocab_size()
+        )
+    }
+}
+
+impl<'a> TargetVocabulary<'a> {
+    /// Borrow a `Qwen3.5` target's vocabulary.
+    pub fn borrow(inner: qwen3_5::VocabularyRef<'a>) -> Self {
+        Self {
+            inner: TargetVocabInner::Qwen(inner),
+            allow_direct_q4_slice: false,
+        }
+    }
+
+    /// Borrow an `Inkling2Loop` target's vocabulary.
+    pub fn borrow_inkling2(inner: inkling2::Inkling2VocabRef<'a>) -> Self {
+        Self {
+            inner: TargetVocabInner::Inkling(inner),
+            allow_direct_q4_slice: false,
+        }
+    }
+
+    /// Mark whether the borrowed Q4 `lm_head` carries plain row-major Q4G64
+    /// buffers with no online FWHT incoherence rotation, permitting zero-copy
+    /// row-range subset slicing.
+    pub fn with_direct_q4_slice(mut self, allow: bool) -> Self {
+        self.allow_direct_q4_slice = allow;
+        self
+    }
+
+    fn q4_direct_head(&self) -> Option<qwen3_5::QuantizedWeightRef<'a>> {
+        if !self.allow_direct_q4_slice {
+            return None;
+        }
+        match self.inner {
+            TargetVocabInner::Qwen(q) => Some(q.head()),
+            TargetVocabInner::Inkling(_) => None,
+        }
+    }
+
+    /// The device both models share.
+    pub fn device(&self) -> &'a Device {
+        match self.inner {
+            TargetVocabInner::Qwen(q) => q.device(),
+            TargetVocabInner::Inkling(i) => i.device(),
+        }
+    }
+
+    /// Full embedding vocabulary size.
+    pub fn vocab_size(&self) -> usize {
+        match self.inner {
+            TargetVocabInner::Qwen(q) => q.vocab_size(),
+            TargetVocabInner::Inkling(i) => i.vocab_size(),
+        }
+    }
+
+    /// Active unembedding (`lm_head`) output row count (`<= vocab_size`).
+    pub fn head_vocab_size(&self) -> usize {
+        match self.inner {
+            TargetVocabInner::Qwen(q) => q.head().out_features(),
+            TargetVocabInner::Inkling(i) => i.head_vocab_size(),
+        }
+    }
+
+    fn embed_hidden(&self) -> usize {
+        match self.inner {
+            TargetVocabInner::Qwen(q) => q.embed().input(),
+            TargetVocabInner::Inkling(i) => i.hidden_size(),
+        }
+    }
+
+    fn head_in_features(&self) -> usize {
+        match self.inner {
+            TargetVocabInner::Qwen(q) => q.head().in_features(),
+            TargetVocabInner::Inkling(i) => i.hidden_size(),
+        }
+    }
+
+    fn encode_embed(
+        &self,
+        encoder: &Encoder<'_>,
+        tokens: &Buffer,
+        out: &Buffer,
+        rows: usize,
+    ) -> Result<(), DrafterError> {
+        match self.inner {
+            TargetVocabInner::Qwen(q) => Ok(q.embed().encode_rows(encoder, tokens, out, rows)?),
+            TargetVocabInner::Inkling(i) => Ok(i.encode_embed(encoder, rows, tokens, out)?),
+        }
+    }
+
+    fn encode_head(
+        &self,
+        encoder: &Encoder<'_>,
+        rows: usize,
+        input: &Buffer,
+        partial: &Buffer,
+        out: &Buffer,
+    ) -> Result<(), DrafterError> {
+        match self.inner {
+            TargetVocabInner::Qwen(q) => {
+                Ok(q.head().encode_matmul(encoder, rows, input, partial, out)?)
+            }
+            TargetVocabInner::Inkling(i) => Ok(i.encode_head(encoder, rows, input, out)?),
+        }
+    }
+
+    pub(crate) fn qwen_vocab(&self) -> Option<qwen3_5::VocabularyRef<'a>> {
+        match self.inner {
+            TargetVocabInner::Qwen(q) => Some(q),
+            TargetVocabInner::Inkling(_) => None,
+        }
+    }
+
+    pub(crate) fn encode_embed_device(
+        &self,
+        encoder: &Encoder<'_>,
+        tokens: &Buffer,
+        out: &Buffer,
+        rows: usize,
+    ) -> Result<(), DrafterError> {
+        match self.inner {
+            TargetVocabInner::Qwen(q) => {
+                Ok(q.embed().encode_rows_device(encoder, tokens, out, rows)?)
+            }
+            TargetVocabInner::Inkling(i) => Ok(i.encode_embed(encoder, rows, tokens, out)?),
+        }
+    }
+
+    pub(crate) fn encode_head_rows(
+        &self,
+        encoder: &Encoder<'_>,
+        rows: usize,
+        input: &Buffer,
+        partial: &Buffer,
+        out: &Buffer,
+    ) -> Result<(), DrafterError> {
+        self.encode_head(encoder, rows, input, partial, out)
+    }
+}
+
+/// The drafter's weights, uploaded once and held for the model's life.
+pub struct DrafterWeights {
+    /// The drafter's layers, in layer order.
+    pub layers: Vec<DrafterLayer>,
+    /// The capture projection that mixes the target's hidden rows.
+    pub capture_projection: DrafterWeight,
+    /// The norm the committed context's projected rows take.
+    ///
+    /// This is the drafter's own norm, not a layer's. The context commit
+    /// projects the target's captured rows into the drafter's width and then
+    /// normalizes them, and that normalized row is what the rings' keys and
+    /// values are computed from, so it is a weight of its own rather than a
+    /// reuse of layer 0's input norm.
+    pub hidden_norm: DrafterWeight,
+    /// The norm the final hidden rows take before the two heads.
+    pub final_norm: DrafterWeight,
+    /// The selector's hidden projection.
+    pub selector_projection: DrafterWeight,
+    /// The selector's predecessor codebook, bfloat16.
+    pub predecessor_codebook: Buffer,
+    /// The selector's successor codebook, bfloat16.
+    pub successor_codebook: Buffer,
+    /// The largest single tensor's byte length, which bounds upload staging.
+    pub staging_high_water: usize,
+}
+
+/// One drafter layer's weights, named by the role they play.
+#[derive(Debug)]
+pub struct DrafterLayer {
+    pub input_norm: DrafterWeight,
+    pub q_proj: DrafterWeight,
+    pub k_proj: DrafterWeight,
+    pub v_proj: DrafterWeight,
+    /// Optional fused `[q; k; v]` Q4G64 projection (zero-copy parent of `q/k/v`).
+    pub qkv_fused: Option<DrafterWeight>,
+    /// Optional fused `[k; v]` Q4G64 view into `qkv_fused` for context commits.
+    pub kv_fused: Option<DrafterWeight>,
+    pub q_norm: DrafterWeight,
+    pub k_norm: DrafterWeight,
+    pub attention_conv_base: DrafterWeight,
+    pub attention_conv_projection: DrafterWeight,
+    pub o_proj: DrafterWeight,
+    pub post_attention_norm: DrafterWeight,
+    pub attention_conv_dynamic: DrafterWeight,
+    pub mlp_conv_dynamic: DrafterWeight,
+    pub mlp_conv_base: DrafterWeight,
+    pub mlp_conv_projection: DrafterWeight,
+    pub gate_proj: DrafterWeight,
+    pub up_proj: DrafterWeight,
+    pub down_proj: DrafterWeight,
+}
+
+/// The upload plan: what to read, and how much host memory it needs at once.
+///
+/// Building the plan touches only the header and the configuration. Reading a
+/// payload happens in [`DrafterWeights::upload`], and this task's limit forbids
+/// calling that against a real directory, so the plan and the byte bounds are
+/// what is testable here.
+#[derive(Debug, Clone)]
+pub struct UploadPlan {
+    /// Every tensor the forward needs, with the reader it is for.
+    pub tensors: BTreeMap<String, PlannedTensor>,
+    /// The largest single tensor's byte length.
+    pub staging_bytes: usize,
+    /// How many layers the configuration declares.
+    pub layer_count: usize,
+}
+
+/// One tensor the forward will read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedTensor {
+    /// Which reader consumes it.
+    pub consumer: Consumer,
+    /// The shape the header declares.
+    pub shape: Vec<usize>,
+    /// The scale this tensor reads, for a quantized one.
+    pub scale_name: Option<String>,
+}
+
+impl UploadPlan {
+    /// Build the plan from a validated ledger and the geometry.
+    ///
+    /// Every tensor the forward needs is named here, and a tensor whose shape
+    /// does not match what the geometry implies is refused now rather than at
+    /// the point of use. Nothing is read from the payload.
+    pub fn build(ledger: &Ledger, config: &DflashConfig) -> Result<Self, DrafterError> {
+        let mut tensors = BTreeMap::new();
+        for entry in ledger.entries() {
+            tensors.insert(
+                entry.name.clone(),
+                PlannedTensor {
+                    consumer: entry.consumer,
+                    shape: entry.shape.clone(),
+                    scale_name: entry.scale_name.clone(),
+                },
+            );
+        }
+        let staging_bytes = ledger
+            .largest_tensor()
+            .map(|entry| entry.length)
+            .unwrap_or(0);
+
+        // The capture projection is the one weight whose shape the geometry
+        // constrains rather than merely names: its input must be a whole number
+        // of captured layers wide.
+        if let Some(capture) = tensors.get(CAPTURE_PROJECTION) {
+            let width = two_axis(capture, "capture projection")?;
+            config.capture_width(width)?;
+        }
+
+        // Norm tensors are 1-D bfloat16 of a single, geometry-derived length.
+        // The two-axis path the projections ride refuses them, and the upload
+        // code ([`Drafter::upload`]) reads them through a dedicated helper
+        // rather than as projections. A mismatched norm would surface later as
+        // `DrafterError::UnexpectedShape` with `[usize::MAX, usize::MAX]` as the
+        // wanted shape — a placeholder rather than a real value. Refusing it
+        // here, by name, with the real wanted length is what a caller debugging
+        // a length disagreement needs.
+        //
+        // There are two kinds of norm tensor, with different wanted lengths:
+        //
+        // * The four whole-row norms (`input_layernorm`, the post-attention
+        //   norm, the capture-context `hidden_norm`, the final `norm`) carry
+        //   `[hidden_size]` bfloat16.
+        // * The two per-head norms (`q_norm`, `k_norm`) carry `[head_dim]`
+        //   bfloat16, one per attention head.
+        //
+        // `head_dim` is derived the same way `DrafterGeometry` derives it
+        // (`query_dim / query_heads`), so a refusal here cites the same length
+        // the geometry later would.
+        let hidden = vec![config.hidden_size];
+        let head_dim = tensors
+            .get(&LayerTensors::new(0).q_proj())
+            .and_then(|q| q.shape.first().copied())
+            .map(|query_dim| query_dim / config.attention_heads.query);
+        let per_head = head_dim.map(|dim| vec![dim]);
+
+        for layer in 0..config.num_hidden_layers {
+            let names = LayerTensors::new(layer);
+            // Whole-row norms: `[hidden_size]`.
+            one_axis_norm(
+                tensors.get(&names.input_norm()),
+                &names.input_norm(),
+                &hidden,
+            )?;
+            one_axis_norm(
+                tensors.get(&names.post_attention_norm()),
+                &names.post_attention_norm(),
+                &hidden,
+            )?;
+            // Per-head norms: `[head_dim]`. Only checked when head_dim is
+            // derivable (i.e. layer 0's `q_proj` and the configuration's
+            // `num_attention_heads` are both present).
+            if let Some(per_head) = per_head.as_ref() {
+                one_axis_norm(tensors.get(&names.q_norm()), &names.q_norm(), per_head)?;
+                one_axis_norm(tensors.get(&names.k_norm()), &names.k_norm(), per_head)?;
+            }
+        }
+        // Whole-model norms: `[hidden_size]`.
+        one_axis_norm(tensors.get(HIDDEN_NORM), HIDDEN_NORM, &hidden)?;
+        one_axis_norm(tensors.get(FINAL_NORM), FINAL_NORM, &hidden)?;
+
+        Ok(Self {
+            tensors,
+            staging_bytes,
+            layer_count: config.num_hidden_layers,
+        })
+    }
+
+    /// Whether the plan holds a tensor by name.
+    pub fn holds(&self, name: &str) -> bool {
+        self.tensors.contains_key(name)
+    }
+
+    /// The planned reader and shape for a name.
+    pub fn get(&self, name: &str) -> Option<&PlannedTensor> {
+        self.tensors.get(name)
+    }
+
+    /// Every name the plan holds, in order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.tensors.keys().map(String::as_str)
+    }
+
+    /// The attention head split this checkpoint's own projections and head
+    /// counts imply.
+    ///
+    /// The projections state the two widths and `config.json` states the two
+    /// head counts; neither alone gives the head dimension, so both are read and
+    /// cross-checked. Every layer has to agree with layer 0 or the checkpoint is
+    /// refused, and the result is checked against the compiled kernels here so a
+    /// mismatched sibling is refused before any payload byte is read.
+    pub fn attention_split(
+        &self,
+        heads: crate::config::AttentionHeads,
+    ) -> Result<AttentionSplit, DrafterError> {
+        let first = LayerTensors::new(0);
+        let query = self.attention_width(&first.q_proj(), "query projection")?;
+        let kv = self.attention_width(&first.k_proj(), "key projection")?;
+        for layer in 1..self.layer_count {
+            let tensors = LayerTensors::new(layer);
+            let other_query = self.attention_width(&tensors.q_proj(), "query projection")?;
+            let other_kv = self.attention_width(&tensors.k_proj(), "key projection")?;
+            if other_query != query || other_kv != kv {
+                return Err(DrafterError::HeadSplitDisagrees {
+                    layer,
+                    first: [query, kv],
+                    found: [other_query, other_kv],
+                });
+            }
+        }
+        AttentionSplit::from_projections_and_heads(query, kv, heads)
+    }
+
+    /// The leading axis of a named projection, refused when the plan lacks it.
+    fn attention_width(&self, name: &str, what: &str) -> Result<usize, DrafterError> {
+        let entry = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| DrafterError::MissingTensor {
+                name: name.to_string(),
+            })?;
+        leading_axis(entry, what)
+    }
+}
+
+/// A drafter's head split, stated rather than derived here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttentionShape {
+    /// Query heads.
+    pub query_heads: usize,
+    /// Key-value heads.
+    pub kv_heads: usize,
+    /// Dimensions per head.
+    pub head_dim: usize,
+}
+
+/// The head split a checkpoint's projections imply.
+///
+/// The drafter's kernels are compiled for one split, so this is where a sibling
+/// checkpoint with a different one is refused, by name, rather than dispatched
+/// into a kernel that assumes these numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttentionSplit {
+    /// The attention width, `query_heads * head_dim`.
+    pub query_dim: usize,
+    /// The key-value width, `kv_heads * head_dim`.
+    pub kv_dim: usize,
+    /// The query head count.
+    pub query_heads: usize,
+    /// The key-value head count.
+    pub kv_heads: usize,
+    /// The head dimension, `query_dim / query_heads`.
+    pub head_dim: usize,
+}
+
+impl AttentionSplit {
+    /// Derive the head counts from the checkpoint and the projections' widths.
+    ///
+    /// The projections give `query_heads * head_dim` and `kv_heads * head_dim`,
+    /// which is one equation per head count. The checkpoint states both counts, so
+    /// they are read from it and the head dimension follows: a checkpoint whose
+    /// projections do not divide into its own stated counts is refused here,
+    /// naming both numbers, rather than being run at a head dimension that does
+    /// not exist.
+    pub fn from_projections_and_heads(
+        query_dim: usize,
+        kv_dim: usize,
+        heads: crate::config::AttentionHeads,
+    ) -> Result<Self, DrafterError> {
+        if query_dim == 0 || kv_dim == 0 {
+            return Err(DrafterError::Config(crate::config::ConfigError::Invalid {
+                field: "self_attn projections",
+                value: format!("[{query_dim}, {kv_dim}]"),
+                reason: "zero, so a head count derived from it would be meaningless",
+            }));
+        }
+        if !query_dim.is_multiple_of(heads.query) || !kv_dim.is_multiple_of(heads.kv) {
+            return Err(DrafterError::HeadSplitDisagrees {
+                layer: 0,
+                first: [query_dim, kv_dim],
+                found: [heads.query, heads.kv],
+            });
+        }
+        let head_dim = query_dim / heads.query;
+        if kv_dim / heads.kv != head_dim {
+            return Err(DrafterError::HeadDimensionDisagrees {
+                query_dim,
+                kv_dim,
+                query_heads: heads.query,
+                kv_heads: heads.kv,
+                query_head_dim: head_dim,
+                kv_head_dim: kv_dim / heads.kv,
+            });
+        }
+        Ok(Self {
+            query_dim,
+            kv_dim,
+            query_heads: heads.query,
+            kv_heads: heads.kv,
+            head_dim,
+        })
+    }
+
+    /// Check the split against the compiled kernels.
+    ///
+    /// The kernels are compiled for 32 query heads over 8 key-value heads of 128
+    /// dimensions. A checkpoint whose projections imply any other split is
+    /// refused here, with the widths it states, because a kernel dispatched with
+    /// the wrong numbers produces wrong rows and reports nothing.
+    pub fn check(&self) -> Result<(), DrafterError> {
+        let wanted = Self::COMPILED;
+        if self.query_heads != wanted.query_heads
+            || self.kv_heads != wanted.kv_heads
+            || self.head_dim != wanted.head_dim
+        {
+            return Err(DrafterError::UnsupportedHeadSplit {
+                query_dim: self.query_dim,
+                kv_dim: self.kv_dim,
+                query_heads: self.query_heads,
+                kv_heads: self.kv_heads,
+                head_dim: self.head_dim,
+                wanted_query_heads: wanted.query_heads,
+                wanted_kv_heads: wanted.kv_heads,
+                wanted_head_dim: wanted.head_dim,
+            });
+        }
+        Ok(())
+    }
+
+    /// The head split the compiled draft attention kernels are built for.
+    pub const COMPILED: AttentionShape = AttentionShape {
+        query_heads: 32,
+        kv_heads: 8,
+        head_dim: 128,
+    };
+
+    /// The width of one concatenated `q, k, v` row.
+    pub fn qkv_width(&self) -> usize {
+        self.query_dim + 2 * self.kv_dim
+    }
+
+    /// The rotary pairs in one query head.
+    pub fn rope_pairs(&self) -> usize {
+        self.head_dim / 2
+    }
+
+    /// The query heads one key-value head serves.
+    pub fn group_width(&self) -> usize {
+        self.query_heads / self.kv_heads
+    }
+}
+
+impl PlannedTensor {
+    /// The bytes this one tensor occupies, which is what staging must hold.
+    pub fn staging_for(&self) -> usize {
+        self.shape.iter().product::<usize>()
+            * match self.consumer {
+                Consumer::Fp8Blockwise => 1,
+                Consumer::Bf16 => 2,
+            }
+    }
+}
+
+/// The configuration file a drafter directory holds.
+pub const CONFIG_FILE: &str = "config.json";
+
+/// The safetensors checkpoint a drafter directory holds.
+pub const CHECKPOINT_FILE: &str = "model.safetensors";
+
+/// The capture projection's tensor name.
+pub const CAPTURE_PROJECTION: &str = "fc.weight";
+/// The norm the committed context's projected rows take.
+pub const HIDDEN_NORM: &str = "hidden_norm.weight";
+/// The norm the final hidden rows take, shared by both heads.
+pub const FINAL_NORM: &str = "norm.weight";
+/// The selector's hidden projection name.
+pub const SELECTOR_PROJECTION: &str = "candidate_selector.hidden_projection.weight";
+/// The selector's predecessor codebook name.
+pub const PREDECESSOR_CODEBOOK: &str = "candidate_selector.predecessor_codebook";
+/// The selector's successor codebook name.
+pub const SUCCESSOR_CODEBOOK: &str = "candidate_selector.successor_codebook";
+
+/// The second axis of a two-dimensional weight, refusing anything else.
+fn two_axis(entry: &PlannedTensor, what: &str) -> Result<usize, DrafterError> {
+    match entry.shape.as_slice() {
+        [_, second] => Ok(*second),
+        found => Err(DrafterError::UnexpectedShape {
+            name: what.to_string(),
+            found: found.to_vec(),
+            wanted: vec![usize::MAX, usize::MAX],
+        }),
+    }
+}
+
+/// The leading axis of a two-dimensional weight, refusing anything else.
+fn leading_axis(entry: &PlannedTensor, what: &str) -> Result<usize, DrafterError> {
+    match entry.shape.as_slice() {
+        [first, _] => Ok(*first),
+        found => Err(DrafterError::UnexpectedShape {
+            name: what.to_string(),
+            found: found.to_vec(),
+            wanted: vec![usize::MAX, usize::MAX],
+        }),
+    }
+}
+
+/// A norm tensor's single axis, refusing anything but the wanted length.
+///
+/// The two-axis helpers above carry `[usize::MAX, usize::MAX]` as the wanted
+/// shape because that is a placeholder for "two axes, any width". A norm
+/// tensor has a single axis with a specific wanted length, so the refusal is
+/// reported with the real `[hidden]` rather than a sentinel — a caller
+/// debugging a mismatch gets to see the length that was expected.
+///
+/// `entry` is `Option` because a norm that is absent from the plan is not a
+/// refusal here: the forward's own `Drafter::open` already lifts the absence
+/// into `MissingTensor` when a tensor it needs is missing, and an unrelated
+/// fixture (e.g. a sibling that names one norm but not another) stays green.
+fn one_axis_norm(
+    entry: Option<&PlannedTensor>,
+    what: &str,
+    wanted: &[usize],
+) -> Result<(), DrafterError> {
+    match entry {
+        Some(entry) if entry.shape.as_slice() == wanted => Ok(()),
+        Some(entry) => Err(DrafterError::NormShape {
+            name: what.to_string(),
+            found: entry.shape.clone(),
+            wanted: wanted.to_vec(),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// One drafter layer's tensor, named the way the checkpoint names it.
+///
+/// The names are built here rather than formatted at each call site, so a layer
+/// index cannot be substituted into a name by accident: `LayerTensors::new` is
+/// the only place the pattern appears.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerTensors {
+    /// The layer index.
+    pub layer: usize,
+}
+
+impl LayerTensors {
+    /// The tensor names layer `layer` publishes.
+    pub fn new(layer: usize) -> Self {
+        Self { layer }
+    }
+
+    /// The input norm.
+    pub fn input_norm(&self) -> String {
+        format!("layers.{}.input_layernorm.weight", self.layer)
+    }
+
+    /// The query projection.
+    pub fn q_proj(&self) -> String {
+        format!("layers.{}.self_attn.q_proj.weight", self.layer)
+    }
+
+    /// The key projection.
+    pub fn k_proj(&self) -> String {
+        format!("layers.{}.self_attn.k_proj.weight", self.layer)
+    }
+
+    /// The value projection.
+    pub fn v_proj(&self) -> String {
+        format!("layers.{}.self_attn.v_proj.weight", self.layer)
+    }
+
+    /// The per-head query norm.
+    pub fn q_norm(&self) -> String {
+        format!("layers.{}.self_attn.q_norm.weight", self.layer)
+    }
+
+    /// The per-head key norm.
+    pub fn k_norm(&self) -> String {
+        format!("layers.{}.self_attn.k_norm.weight", self.layer)
+    }
+
+    /// The attention convolution's base kernel.
+    pub fn attention_conv_base(&self) -> String {
+        format!("layers.{}.attention_conv.base_kernel", self.layer)
+    }
+
+    /// The projection that produces the attention convolution's dynamic weights.
+    pub fn attention_conv_projection(&self) -> String {
+        format!(
+            "layers.{}.attention_conv.kernel_projection.weight",
+            self.layer
+        )
+    }
+
+    /// The output projection.
+    pub fn o_proj(&self) -> String {
+        format!("layers.{}.self_attn.o_proj.weight", self.layer)
+    }
+
+    /// The norm after attention.
+    pub fn post_attention_norm(&self) -> String {
+        format!("layers.{}.post_attention_layernorm.weight", self.layer)
+    }
+
+    /// The projection that produces the MLP convolution's dynamic weights.
+    pub fn mlp_conv_projection(&self) -> String {
+        format!("layers.{}.mlp_conv.kernel_projection.weight", self.layer)
+    }
+
+    /// The MLP convolution's base kernel.
+    pub fn mlp_conv_base(&self) -> String {
+        format!("layers.{}.mlp_conv.base_kernel", self.layer)
+    }
+
+    /// The MLP's gate projection.
+    pub fn gate_proj(&self) -> String {
+        format!("layers.{}.mlp.gate_proj.weight", self.layer)
+    }
+
+    /// The MLP's up projection.
+    pub fn up_proj(&self) -> String {
+        format!("layers.{}.mlp.up_proj.weight", self.layer)
+    }
+
+    /// The MLP's down projection.
+    pub fn down_proj(&self) -> String {
+        format!("layers.{}.mlp.down_proj.weight", self.layer)
+    }
+
+    /// The norm the final hidden rows take.
+    pub fn final_norm(&self) -> String {
+        "norm.weight".to_string()
+    }
+
+    /// Every name this layer publishes, in forward order.
+    pub fn all(&self) -> Vec<String> {
+        vec![
+            self.input_norm(),
+            self.q_proj(),
+            self.k_proj(),
+            self.v_proj(),
+            self.q_norm(),
+            self.k_norm(),
+            self.attention_conv_base(),
+            self.attention_conv_projection(),
+            self.o_proj(),
+            self.post_attention_norm(),
+            self.mlp_conv_base(),
+            self.mlp_conv_projection(),
+            self.gate_proj(),
+            self.up_proj(),
+            self.down_proj(),
+        ]
+    }
+}
+
+/// Whether drafting emits a single linear chain or an equal-width best-first tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DraftMode {
+    /// Existing linear-chain selector walk (`dflash_select_walk`).
+    #[default]
+    Chain,
+    /// Equal-width best-first tree selector over `(cand, unary + pairs)` on host.
+    Tree,
+}
+
+/// What the selector's three kernels produced, read back compactly.
+///
+/// This is a named type rather than a tuple because the three parts have to be
+/// read together: the walk indexes the candidate rows by position, and a caller
+/// that received the tokens without them would have no way to check the walk.
+#[derive(Debug, Clone)]
+pub struct SelectorReadback {
+    /// One row per proposal position: ids, unary scores and the pair table.
+    pub positions: Vec<PositionCandidates>,
+    /// The proposed token ids, in order, after the anchor.
+    pub tokens: Vec<u32>,
+    /// The walk's per-position confidence.
+    pub confidence: Vec<f32>,
+}
+
+/// A drafter's geometry, all of it derived from the configuration.
+///
+/// This is `Clone` and not `Copy` because it carries the captured target layer
+/// ids, and those are a `Vec`: the ids are what the target's capture is
+/// configured with, so the geometry owns them rather than pointing at the
+/// configuration that happens to hold them now.
+///
+/// Equality is `PartialEq` only: `rope_theta` is a float, so the type does not
+/// implement `Eq`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrafterGeometry {
+    /// Rows one block forward produces, the anchor plus its proposals.
+    pub block_size: usize,
+    /// The drafter's own layer count.
+    pub layers: usize,
+    /// The hidden width.
+    pub hidden: usize,
+    /// The feed-forward width.
+    pub intermediate: usize,
+    /// The attention head split the projections imply.
+    pub attention: AttentionSplit,
+    /// The convolution group size.
+    pub conv_group_size: usize,
+    /// The convolution tap count.
+    pub conv_kernel_size: usize,
+    /// How many target layers the capture mixes.
+    pub capture_layers: usize,
+    /// Which target layers the capture mixes, in the order they are mixed.
+    ///
+    /// The count alone is not enough to configure the target's capture: the
+    /// target captures the layers a caller names, and the order the drafter's
+    /// configuration lists them in is the order its capture projection expects
+    /// them concatenated. So the ids are carried rather than just their length.
+    pub target_layer_ids: Vec<usize>,
+    /// The vocabulary both models share.
+    pub vocab_size: usize,
+    /// The rotary embedding angle base.
+    pub rope_theta: f32,
+    /// How far a layer's own attention reaches back.
+    pub sliding_window: usize,
+    /// The token a draft proposal is filled with.
+    pub mask_token_id: u32,
+    /// Whether committed context carries a 1-row target final-layer hidden state for Weaver.
+    pub has_weaver_anchor: bool,
+}
+
+impl DrafterGeometry {
+    /// Derive the geometry from the configuration and the plan's projections.
+    ///
+    /// Everything but the head split comes from `config.json`. The head split
+    /// comes from the projections' own shapes, because `dflash_config` does not
+    /// state one, and is checked against the compiled kernels here so a
+    /// mismatched checkpoint is refused before any payload byte is read.
+    pub fn from_config_and_plan(
+        config: &DflashConfig,
+        plan: &UploadPlan,
+    ) -> Result<Self, DrafterError> {
+        let attention = plan.attention_split(config.attention_heads)?;
+        attention.check()?;
+        Ok(Self {
+            block_size: config.block_size,
+            layers: config.num_hidden_layers,
+            hidden: config.hidden_size,
+            intermediate: config.intermediate_size,
+            attention,
+            conv_group_size: config.conv_group_size,
+            conv_kernel_size: config.conv_kernel_size,
+            capture_layers: config.target_layer_ids.len(),
+            target_layer_ids: config.target_layer_ids.clone(),
+            vocab_size: config.vocab_size,
+            rope_theta: config.rope_theta,
+            sliding_window: config.sliding_window,
+            mask_token_id: config.mask_token_id,
+            has_weaver_anchor: false,
+        })
+    }
+
+    /// The attention query width, from the projections.
+    pub fn query_dim(&self) -> usize {
+        self.attention.query_dim
+    }
+
+    /// The attention key-value width, from the projections.
+    pub fn kv_dim(&self) -> usize {
+        self.attention.kv_dim
+    }
+
+    /// The per-head query dimension.
+    pub fn head_dim(&self) -> usize {
+        self.attention.head_dim
+    }
+
+    /// The rotary pairs in one query head.
+    pub fn rope_pairs(&self) -> usize {
+        self.attention.rope_pairs()
+    }
+
+    /// The width of one concatenated `q, k, v` row.
+    pub fn qkv_width(&self) -> usize {
+        self.attention.qkv_width()
+    }
+
+    /// The width of one row's projected dynamic convolution weight, for a
+    /// `hidden`-wide layer.
+    pub fn dynamic_width(&self) -> usize {
+        metal::dflash::CONV_STAGES * self.conv_kernel_size * (self.hidden / self.conv_group_size)
+    }
+
+    /// Check that the block and the capture are usable together.
+    pub fn check(&self) -> Result<(), DrafterError> {
+        if self.block_size == 0 {
+            return Err(DrafterError::Config(crate::config::ConfigError::Invalid {
+                field: "dflash_config.block_size",
+                value: "0".to_string(),
+                reason: "leaves the forward no row to produce",
+            }));
+        }
+        if self.capture_layers == 0 {
+            return Err(DrafterError::Config(crate::config::ConfigError::Invalid {
+                field: "dflash_config.target_layer_ids",
+                value: "[]".to_string(),
+                reason: "names no target layer to capture",
+            }));
+        }
+        Ok(())
+    }
+
+    /// The rows a few-row projection dispatches over, defaulting to one.
+    pub fn rows_or_one(&self) -> usize {
+        self.block_size.max(BLOCK_ROWS_FALLBACK)
+    }
+}
+
+/// The device buffers one block forward needs, allocated once and reused.
+///
+/// Every buffer here is a pure function of the geometry, so they are allocated
+/// once for the drafter's life and no block forward allocates. The two hidden
+/// buffers are the reference's ping-pong: layer `n` reads `hidden[n & 1]` and
+/// writes `hidden[(n & 1) ^ 1]`, which is what lets the residual of the next
+/// sublayer read what the previous one wrote without a copy.
+pub struct DrafterScratch {
+    /// The residual stream, ping-ponged between the two sublayers of a layer.
+    pub hidden: [Buffer; 2],
+    /// The norm output the current sublayer reads.
+    pub normalized: Buffer,
+    /// The projected dynamic convolution weight, `dynamic_width` wide per row.
+    pub dynamic: Buffer,
+    /// The convolution output the projection reads.
+    pub convolved: Buffer,
+    /// The attention sublayer's projection, `qkv_width` wide per row.
+    pub qkv: Buffer,
+    /// The rotary-rotated query rows, `[rows, query_heads, head_dim]`.
+    pub query: Buffer,
+    /// The rotary-rotated key rows, `[rows, kv_heads, head_dim]`.
+    pub block_keys: Buffer,
+    /// This block's value rows, `[rows, kv_heads, head_dim]`.
+    pub block_values: Buffer,
+    /// The attention output, `[rows, query_heads, head_dim]`.
+    pub attention: Buffer,
+    /// The attention sublayer's output projection.
+    pub projected: Buffer,
+    /// The residual after the attention sublayer's residual convolution.
+    pub residual: Buffer,
+    /// The gated feed-forward's activation, `intermediate` wide per row.
+    pub intermediate: Buffer,
+    /// The captured target rows, `capture_layers * hidden` wide per row.
+    pub capture: Buffer,
+    /// The block's input token ids, one `u32` per row.
+    ///
+    /// The anchor, then the proposals the last walk produced, then the mask
+    /// token filling the last row. These are the block's rows, not a decoration:
+    /// the block forward embeds them to get its first hidden row, exactly as the
+    /// target's own forward embeds the tokens it is given.
+    pub tokens: Buffer,
+    /// The context commit's capture-projection output.
+    ///
+    /// Separate from [`Self::hidden`] because the two happen at different times:
+    /// this one is written when a block's surviving rows are committed to the
+    /// rings, and the block forward's own hidden rows come from the embedding.
+    pub committed: Buffer,
+    /// The final normed hidden row.
+    pub final_hidden: Buffer,
+    /// The drafter's own logits over the shared vocabulary.
+    pub logits: Buffer,
+    /// The borrowed head's per-tile partials, which its few-row path reduces.
+    pub head_partial: Buffer,
+    /// The selector's hidden row, `selector_rank` wide per row.
+    pub selector_hidden: Buffer,
+    /// The rotary cosine table, `rows * rope_pairs` wide.
+    pub rope_cosine: Buffer,
+    /// The rotary sine table, `rows * rope_pairs` wide.
+    pub rope_sine: Buffer,
+    /// Dedicated rotary cosine table for deferred context commits fused into
+    /// the next draft command buffer (avoids aliasing `rope_cosine`).
+    pub commit_rope_cosine: Buffer,
+    /// Dedicated rotary sine table for deferred context commits fused into
+    /// the next draft command buffer (avoids aliasing `rope_sine`).
+    pub commit_rope_sine: Buffer,
+    /// The selector's candidate token ids, `[positions, candidates]`.
+    pub select_ids: Buffer,
+    /// Each candidate's own score, `[positions, candidates]`.
+    pub select_unary: Buffer,
+    /// The pair table, `[positions, candidates, candidates]`.
+    pub select_pairs: Buffer,
+    /// The proposed token ids the walk produced, `[positions]`.
+    pub select_tokens: Buffer,
+    /// How many of those the walk actually wrote.
+    ///
+    /// The gate stops the walk partway and the tail of `select_tokens` keeps
+    /// whatever the buffer held, so this is what says how far the walk got. A
+    /// single `u32`, because one thread runs the whole walk.
+    pub select_count: Buffer,
+    /// The walk's per-position confidence, `[positions]`.
+    pub select_confidence: Buffer,
+    pub(crate) uzu: Option<crate::uzu_speculator::UzuScratch>,
+    validated_token_rows: Option<usize>,
+}
+
+/// The bytes Metal is asked for, which is never zero.
+///
+/// An empty allocation is not legal on Metal, so `Device::buffer` gives one byte
+/// to a request for none. Reading that floor from here is what keeps
+/// [`DrafterScratch::resident_bytes`] — which sums the lengths Metal reports back
+/// — equal to [`ScratchLayout::total`], the figure the pre-allocation budget is
+/// refused against.
+fn allocation(size: usize) -> usize {
+    size.max(1)
+}
+
+/// Every buffer a block forward needs, and how many bytes each one is.
+///
+/// This is the scratch's whole size as a function of the geometry, and it is the
+/// **only** description of that size. [`DrafterScratch::new`] allocates from it
+/// and [`DrafterScratch::planned_bytes`] totals it, so a refusal made before
+/// anything was allocated and the bytes that were then allocated are two reads
+/// of one set of numbers rather than two estimates that have to agree.
+#[derive(Debug, Clone, Copy)]
+struct ScratchLayout {
+    hidden: usize,
+    normalized: usize,
+    dynamic: usize,
+    convolved: usize,
+    qkv: usize,
+    query: usize,
+    block_keys: usize,
+    block_values: usize,
+    attention: usize,
+    projected: usize,
+    residual: usize,
+    intermediate: usize,
+    capture: usize,
+    tokens: usize,
+    committed: usize,
+    final_hidden: usize,
+    logits: usize,
+    head_partial: usize,
+    selector_hidden: usize,
+    rope_cosine: usize,
+    rope_sine: usize,
+    commit_rope_cosine: usize,
+    commit_rope_sine: usize,
+    select_ids: usize,
+    select_unary: usize,
+    select_pairs: usize,
+    select_tokens: usize,
+    select_count: usize,
+    select_confidence: usize,
+}
+
+impl ScratchLayout {
+    /// Derive every buffer's size from the geometry, checking the selector.
+    ///
+    /// The selector is checked here rather than at the first dispatch so a
+    /// configuration the walk could not use is refused before a byte of it is
+    /// budgeted.
+    fn new(geometry: &DrafterGeometry, selector: SelectorGeometry) -> Result<Self, DrafterError> {
+        let select = SelectGeometry::new(
+            selector.positions,
+            selector.candidates,
+            selector.rank,
+            geometry.vocab_size,
+        )?;
+        let rows = geometry.block_size;
+        let hidden = geometry.hidden;
+        let attention = &geometry.attention;
+        let hidden_bytes = allocation(rows * hidden * 4);
+        let activation = allocation(rows * attention.query_dim * 4);
+        let kv_activation = allocation(rows * attention.kv_dim * 4);
+        let rope_bytes = allocation(rows * attention.rope_pairs() * 4);
+        let capture_width = geometry.capture_layers * hidden;
+        // A buffer reused across a block forward is sized by its **widest**
+        // consumer, not by the width the first use happened to need. `projected`
+        // carries the up-projection's output and `convolved` carries the gated
+        // activation's output, so both are intermediate-wide, while both are
+        // also the hidden-wide inputs and outputs of the projections and
+        // convolutions around them. Sizing either by the hidden width alone
+        // refuses the block at the gated activation, after the whole layer has
+        // already been dispatched.
+        let reused_bytes = allocation(rows * geometry.intermediate.max(hidden) * 4);
+        // The candidate head keeps one partial row per input tile, so its
+        // partial buffer is `hidden / FEW_ROW_TILE_VALUES` rows tall rather than
+        // one row per block row. The block row count stays the floor, so a
+        // narrow hidden width is not asked for less than it is given today.
+        let few_row_tiles = if geometry.has_weaver_anchor {
+            0
+        } else {
+            (hidden / metal::nn::FEW_ROW_TILE_VALUES).max(rows.next_power_of_two())
+        };
+        let head_partial_bytes = if geometry.has_weaver_anchor {
+            allocation(16)
+        } else {
+            allocation(rows * geometry.vocab_size * few_row_tiles * 4)
+        };
+        Ok(Self {
+            hidden: hidden_bytes,
+            normalized: hidden_bytes,
+            dynamic: allocation(rows * geometry.dynamic_width() * 4),
+            convolved: reused_bytes,
+            qkv: allocation(rows * attention.qkv_width() * 4),
+            query: activation,
+            block_keys: kv_activation,
+            block_values: kv_activation,
+            attention: activation,
+            projected: reused_bytes,
+            residual: hidden_bytes,
+            intermediate: allocation(rows * geometry.intermediate * 4),
+            capture: allocation(rows * capture_width * 4),
+            tokens: allocation(rows * 4),
+            committed: hidden_bytes,
+            final_hidden: hidden_bytes,
+            logits: allocation(rows * geometry.vocab_size * 4),
+            head_partial: head_partial_bytes,
+            selector_hidden: allocation(rows * selector.rank * 4),
+            rope_cosine: rope_bytes,
+            rope_sine: rope_bytes,
+            commit_rope_cosine: rope_bytes,
+            commit_rope_sine: rope_bytes,
+            select_ids: allocation(select.ids_bytes()),
+            select_unary: allocation(select.unary_bytes()),
+            select_pairs: allocation(select.pairs_bytes()),
+            select_tokens: allocation(select.tokens_bytes()),
+            select_count: allocation(4),
+            select_confidence: allocation(select.tokens_bytes()),
+        })
+    }
+
+    /// Every byte the scratch occupies, the hidden pair counted twice.
+    fn total(&self) -> usize {
+        self.hidden * 2
+            + self.normalized
+            + self.dynamic
+            + self.convolved
+            + self.qkv
+            + self.query
+            + self.block_keys
+            + self.block_values
+            + self.attention
+            + self.projected
+            + self.residual
+            + self.intermediate
+            + self.capture
+            + self.tokens
+            + self.committed
+            + self.final_hidden
+            + self.logits
+            + self.head_partial
+            + self.selector_hidden
+            + self.rope_cosine
+            + self.rope_sine
+            + self.commit_rope_cosine
+            + self.commit_rope_sine
+            + self.select_ids
+            + self.select_unary
+            + self.select_pairs
+            + self.select_tokens
+            + self.select_count
+            + self.select_confidence
+    }
+}
+
+impl DrafterScratch {
+    /// The bytes this scratch occupies, from the geometry alone.
+    ///
+    /// The figure a caller refuses a drafter against **before** it allocates,
+    /// and the same figure the allocation goes on to take: both read
+    /// [`ScratchLayout`], so neither can drift from the other.
+    pub fn planned_bytes(
+        geometry: &DrafterGeometry,
+        selector: SelectorGeometry,
+    ) -> Result<usize, DrafterError> {
+        Ok(ScratchLayout::new(geometry, selector)?.total())
+    }
+
+    /// The bytes every one of this scratch's buffers occupies.
+    ///
+    /// The scratch is a function of the geometry alone, so this is a real figure
+    /// rather than an estimate: it is the sum of the allocations that were made,
+    /// which [`Self::planned_bytes`] reached the same number by arithmetic
+    /// instead. It is reported separately from the checkpoint's weights because a
+    /// budget that counted only weights would not notice a block scratch growing.
+    pub fn resident_bytes(&self) -> usize {
+        self.hidden[0].len()
+            + self.hidden[1].len()
+            + self.normalized.len()
+            + self.dynamic.len()
+            + self.convolved.len()
+            + self.qkv.len()
+            + self.query.len()
+            + self.block_keys.len()
+            + self.block_values.len()
+            + self.attention.len()
+            + self.projected.len()
+            + self.residual.len()
+            + self.intermediate.len()
+            + self.capture.len()
+            + self.tokens.len()
+            + self.committed.len()
+            + self.final_hidden.len()
+            + self.logits.len()
+            + self.head_partial.len()
+            + self.selector_hidden.len()
+            + self.rope_cosine.len()
+            + self.rope_sine.len()
+            + self.commit_rope_cosine.len()
+            + self.commit_rope_sine.len()
+            + self.select_ids.len()
+            + self.select_unary.len()
+            + self.select_pairs.len()
+            + self.select_tokens.len()
+            + self.select_count.len()
+            + self.select_confidence.len()
+            + self.uzu.as_ref().map_or(0, |u| u.resident_bytes())
+    }
+}
+
+impl fmt::Debug for DrafterScratch {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "DrafterScratch {{ hidden: 2, reused for every block }}"
+        )
+    }
+}
+
+impl DrafterScratch {
+    /// Allocate every buffer a block forward needs.
+    ///
+    /// Nothing here reads a weight: the buffers are a function of the geometry
+    /// alone, so a caller can allocate them before the payload is uploaded and
+    /// reuse them for the drafter's life.
+    ///
+    /// Every size comes from [`ScratchLayout`], the same layout
+    /// [`Self::planned_bytes`] totals, so the budget refused before this call and
+    /// the bytes taken by it are one figure.
+    pub fn new(
+        device: &Device,
+        geometry: DrafterGeometry,
+        selector: SelectorGeometry,
+    ) -> Result<Self, DrafterError> {
+        let layout = ScratchLayout::new(&geometry, selector)?;
+
+        Ok(Self {
+            hidden: [device.buffer(layout.hidden)?, device.buffer(layout.hidden)?],
+            normalized: device.buffer(layout.normalized)?,
+            dynamic: device.buffer(layout.dynamic)?,
+            convolved: device.buffer(layout.convolved)?,
+            qkv: device.buffer(layout.qkv)?,
+            query: device.buffer(layout.query)?,
+            block_keys: device.buffer(layout.block_keys)?,
+            block_values: device.buffer(layout.block_values)?,
+            attention: device.buffer(layout.attention)?,
+            projected: device.buffer(layout.projected)?,
+            residual: device.buffer(layout.residual)?,
+            intermediate: device.buffer(layout.intermediate)?,
+            capture: device.buffer(layout.capture)?,
+            tokens: device.buffer(layout.tokens)?,
+            committed: device.buffer(layout.committed)?,
+            final_hidden: device.buffer(layout.final_hidden)?,
+            logits: device.buffer(layout.logits)?,
+            head_partial: device.buffer(layout.head_partial)?,
+            selector_hidden: device.buffer(layout.selector_hidden)?,
+            rope_cosine: device.buffer(layout.rope_cosine)?,
+            rope_sine: device.buffer(layout.rope_sine)?,
+            commit_rope_cosine: device.buffer(layout.commit_rope_cosine)?,
+            commit_rope_sine: device.buffer(layout.commit_rope_sine)?,
+            select_ids: device.buffer(layout.select_ids)?,
+            select_unary: device.buffer(layout.select_unary)?,
+            select_pairs: device.buffer(layout.select_pairs)?,
+            select_tokens: device.buffer(layout.select_tokens)?,
+            select_count: device.buffer(layout.select_count)?,
+            select_confidence: device.buffer(layout.select_confidence)?,
+            uzu: None,
+            validated_token_rows: None,
+        })
+    }
+
+    /// Validate `tokens` against `vocab_size` on the host and upload them into
+    /// [`Self::tokens`], allowing the next [`Drafter::forward`] call to skip a
+    /// synchronous GPU->CPU readback of `tokens`.
+    pub fn write_validated_tokens(
+        &mut self,
+        tokens: &[u32],
+        vocab_size: usize,
+    ) -> Result<(), DrafterError> {
+        self.validated_token_rows = None;
+        for (index, &token) in tokens.iter().enumerate() {
+            if token as usize >= vocab_size {
+                return Err(DrafterError::BlockTokenOutOfRange {
+                    row: index,
+                    token,
+                    vocab_size,
+                });
+            }
+        }
+        self.tokens.write_u32(tokens)?;
+        self.validated_token_rows = Some(tokens.len());
+        Ok(())
+    }
+}
+
+/// The drafter's committed context: one ring per layer per key and value.
+///
+/// The ring holds `sliding_window` slots per key-value head, and a token's slot
+/// is its absolute position modulo the window, so a run longer than the window
+/// keeps exactly one window rather than growing. The live prefix is how many
+/// slots hold a real row, which is the one value the attention kernel needs and
+/// which the host tracks from the positions it has committed.
+/// Deferred BF16 prefill capture ring (`[sliding_window, draft_capture_layers * hidden]` BF16)
+/// populated during multi-row prefill chunks and flushed into `keys`/`values` lazily before the
+/// first draft call after TTFT.
+pub struct StagedUzuCapture {
+    /// Device ring buffer of `[sliding_window, cap_width]` BF16 values.
+    pub ring_bf16: Buffer,
+    /// Ring slot index of the oldest unflushed row.
+    pub ring_start: u64,
+    /// Rotary position of the oldest unflushed row.
+    pub rotary_start: u64,
+    /// Number of unflushed rows (`<= sliding_window`).
+    pub rows: usize,
+}
+
+pub struct DrafterContext {
+    /// One ring per layer, keys.
+    pub keys: Vec<Buffer>,
+    /// One ring per layer, values.
+    pub values: Vec<Buffer>,
+    /// How many rows have been committed, across the whole run.
+    pub committed: u64,
+    /// Optional 1-row `[hidden]` FP32 target final-layer hidden state for Weaver.
+    pub target_anchor_hidden: Option<Buffer>,
+    /// Whether `target_anchor_hidden` has been populated for the current request.
+    pub has_target_anchor: bool,
+    /// Lazily allocated BF16 prefill capture staging ring for `UzuSpeculator`.
+    pub staged_uzu: std::sync::Mutex<Option<StagedUzuCapture>>,
+}
+
+impl fmt::Debug for DrafterContext {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "DrafterContext {{ layers: {}, committed: {} }}",
+            self.keys.len(),
+            self.committed
+        )
+    }
+}
+
+/// Host-side snapshot of a [`DrafterContext`]'s live ring prefixes.
+///
+/// Captures only the `active_rows = min(committed, sliding_window)` occupied
+/// rows per layer in compact BF16 (`2` bytes/element) so short prefixes store
+/// only a few megabytes while full windows remain bounded by
+/// `2 * layers * sliding_window * kv_heads * head_dim * 2`.
+#[derive(Debug, Clone)]
+pub struct DrafterContextSnapshot {
+    /// Total committed rows across the run at snapshot time.
+    pub committed: u64,
+    /// Number of occupied ring rows stored per layer (`<= sliding_window`).
+    pub active_rows: usize,
+    /// Per-layer key ring bytes (`active_rows * row_bytes`).
+    pub keys: Vec<Vec<u8>>,
+    /// Per-layer value ring bytes (`active_rows * row_bytes`).
+    pub values: Vec<Vec<u8>>,
+}
+
+impl DrafterContextSnapshot {
+    /// Total host memory bytes held by this snapshot.
+    pub fn bytes(&self) -> usize {
+        self.keys
+            .iter()
+            .chain(self.values.iter())
+            .map(Vec::len)
+            .sum()
+    }
+}
+
+impl DrafterContext {
+    /// Clear any unflushed staged prefill capture without deallocating its ring buffer.
+    pub fn clear_staged(&self) {
+        let mut guard = self.staged_uzu.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = guard.as_mut() {
+            s.rows = 0;
+        }
+    }
+
+    /// Allocate one compact bfloat16 ring per layer.
+    pub fn new(device: &Device, geometry: DrafterGeometry) -> Result<Self, DrafterError> {
+        let shape = attention_shape(&geometry, geometry.block_size, 0)?;
+        let bytes = shape.ring_bf16_bytes();
+        let mut keys = Vec::with_capacity(geometry.layers);
+        let mut values = Vec::with_capacity(geometry.layers);
+        for _ in 0..geometry.layers {
+            keys.push(device.buffer(bytes)?);
+            values.push(device.buffer(bytes)?);
+        }
+        let target_anchor_hidden = if geometry.has_weaver_anchor {
+            Some(device.buffer(allocation(geometry.hidden * 4))?)
+        } else {
+            None
+        };
+        Ok(Self {
+            keys,
+            values,
+            committed: 0,
+            target_anchor_hidden,
+            has_target_anchor: false,
+            staged_uzu: std::sync::Mutex::new(None),
+        })
+    }
+
+    /// Snapshot the live ring rows (`0..context_rows`) so a prefix-cache hit
+    /// can restore the drafter's KV context without re-running target prefill.
+    pub fn snapshot(
+        &self,
+        geometry: &DrafterGeometry,
+    ) -> Result<DrafterContextSnapshot, DrafterError> {
+        {
+            let guard = self.staged_uzu.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.as_ref().is_some_and(|s| s.rows > 0) {
+                return Err(DrafterError::CaptureShape(
+                    "staged prefill capture pending flush".to_string(),
+                ));
+            }
+        }
+        let active_rows = self.context_rows(geometry);
+        let row_bytes = geometry
+            .attention
+            .kv_heads
+            .saturating_mul(geometry.attention.head_dim)
+            .saturating_mul(2);
+        let copy_bytes = active_rows.saturating_mul(row_bytes);
+        let mut keys = Vec::with_capacity(self.keys.len());
+        let mut values = Vec::with_capacity(self.values.len());
+        for (k, v) in self.keys.iter().zip(self.values.iter()) {
+            if copy_bytes == 0 {
+                keys.push(Vec::new());
+                values.push(Vec::new());
+            } else {
+                keys.push(k.read_range(0, copy_bytes)?);
+                values.push(v.read_range(0, copy_bytes)?);
+            }
+        }
+        Ok(DrafterContextSnapshot {
+            committed: self.committed,
+            active_rows,
+            keys,
+            values,
+        })
+    }
+
+    /// Restore a previously captured [`DrafterContextSnapshot`] into the
+    /// live rings and reset [`Self::committed`] to match.
+    pub fn restore(
+        &mut self,
+        snapshot: &DrafterContextSnapshot,
+        geometry: &DrafterGeometry,
+    ) -> Result<(), DrafterError> {
+        if snapshot.keys.len() != self.keys.len() || snapshot.values.len() != self.values.len() {
+            return Err(DrafterError::UnexpectedShape {
+                name: "drafter_context_snapshot.layers".to_string(),
+                found: vec![snapshot.keys.len(), snapshot.values.len()],
+                wanted: vec![self.keys.len(), self.values.len()],
+            });
+        }
+        let row_bytes = geometry
+            .attention
+            .kv_heads
+            .saturating_mul(geometry.attention.head_dim)
+            .saturating_mul(2);
+        let expected_bytes = snapshot.active_rows.saturating_mul(row_bytes);
+        let max_bytes = geometry.sliding_window.saturating_mul(row_bytes);
+        if expected_bytes > max_bytes {
+            return Err(DrafterError::UnexpectedShape {
+                name: "drafter_context_snapshot.active_rows".to_string(),
+                found: vec![snapshot.active_rows],
+                wanted: vec![geometry.sliding_window],
+            });
+        }
+        for ((dst_k, dst_v), (src_k, src_v)) in self
+            .keys
+            .iter_mut()
+            .zip(self.values.iter_mut())
+            .zip(snapshot.keys.iter().zip(snapshot.values.iter()))
+        {
+            if src_k.len() != expected_bytes || src_v.len() != expected_bytes {
+                return Err(DrafterError::UnexpectedShape {
+                    name: "drafter_context_snapshot.ring_bytes".to_string(),
+                    found: vec![src_k.len(), src_v.len()],
+                    wanted: vec![expected_bytes, expected_bytes],
+                });
+            }
+            if expected_bytes > 0 {
+                dst_k.write_range(0, src_k)?;
+                dst_v.write_range(0, src_v)?;
+            }
+        }
+        self.clear_staged();
+        self.has_target_anchor = false;
+        self.committed = snapshot.committed;
+        Ok(())
+    }
+
+    /// The live prefix of every ring: the committed rows the window holds.
+    ///
+    /// Capped at the window because a ring holds exactly that many slots and the
+    /// attention reads the first `context_rows` of them: a longer prefix would
+    /// read slots that were written over and hold no committed row.
+    pub fn context_rows(&self, geometry: &DrafterGeometry) -> usize {
+        self.committed.min(geometry.sliding_window as u64) as usize
+    }
+
+    /// The rings' live bytes, which is what the context really costs.
+    ///
+    /// The weight ledger does not cover this: the rings are allocated buffers,
+    /// not checkpoint tensors, so a budget that counted only weights would price
+    /// a drafter with no context at all. It sums the buffers that were allocated,
+    /// where [`Self::planned_bytes`] reaches the same number from the geometry.
+    pub fn resident_bytes(&self, geometry: &DrafterGeometry) -> usize {
+        let shape = match attention_shape(geometry, geometry.block_size, 0) {
+            Ok(shape) => shape,
+            Err(_) => return 0,
+        };
+        (self.keys.len() + self.values.len()) * shape.ring_bf16_bytes()
+            + self.target_anchor_hidden.as_ref().map_or(0, Buffer::len)
+    }
+
+    /// The rings' bytes, from the geometry alone.
+    ///
+    /// Two rings per layer — a key ring and a value ring — each the sliding
+    /// window of slots the attention reads. This is what a caller budgets
+    /// against before allocating, and [`Self::new`] then allocates exactly this.
+    pub fn planned_bytes(geometry: &DrafterGeometry) -> Result<usize, DrafterError> {
+        let shape = attention_shape(geometry, geometry.block_size, 0)?;
+        let anchor_bytes = if geometry.has_weaver_anchor {
+            allocation(geometry.hidden * 4)
+        } else {
+            0
+        };
+        Ok(geometry.layers.saturating_mul(2) * shape.ring_bf16_bytes() + anchor_bytes)
+    }
+}
+
+/// The attention shape a block forward dispatches with.
+///
+/// `context_rows` is the live prefix of the ring, which is the only thing that
+/// changes between the first block and a full one.
+fn attention_shape(
+    geometry: &DrafterGeometry,
+    rows: usize,
+    context_rows: usize,
+) -> Result<DraftAttentionShape, DrafterError> {
+    Ok(DraftAttentionShape::new(
+        rows,
+        geometry.attention.query_heads,
+        geometry.attention.kv_heads,
+        geometry.attention.head_dim,
+        geometry.sliding_window,
+        context_rows,
+    )?)
+}
+
+impl fmt::Debug for DrafterWeights {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "DrafterWeights {{ layers: {}, staging_high_water: {} }}",
+            self.layers.len(),
+            self.staging_high_water
+        )
+    }
+}
+
+/// The drafter, ready to propose.
+///
+/// Construction reads configuration and the header only. Uploading a payload is
+/// a separate step so that a caller can build and inspect the plan on a machine
+/// with no checkpoint, and so that this crate's own tests never touch one.
+struct BatchedCommitScratch {
+    chunk_cap: usize,
+    capture_buf: Buffer,
+    committed_buf: Buffer,
+    hidden_buf: Buffer,
+    qkv_buf: Buffer,
+    x_half_buf: Buffer,
+}
+
+pub struct Drafter {
+    config: DflashConfig,
+    geometry: DrafterGeometry,
+    selector: SelectorGeometry,
+    plan: UploadPlan,
+    ledger: Ledger,
+    directory: PathBuf,
+    weights: Option<DrafterWeights>,
+    uzu: Option<Box<crate::uzu_speculator::UzuSpeculator>>,
+    batched_commit_scratch: std::sync::Mutex<Option<BatchedCommitScratch>>,
+    rope_inv_freq: Vec<f32>,
+    active_vocab_size: AtomicUsize,
+    allow_vocab_subset: AtomicBool,
+    active_subset_leading: AtomicUsize,
+    last_walk_gate_bits: AtomicU32,
+    last_walk_cumulative: AtomicBool,
+}
+
+impl fmt::Debug for Drafter {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "Drafter {{ layers: {}, block_size: {}, loaded: {} }}",
+            self.geometry.layers,
+            self.geometry.block_size,
+            self.is_loaded()
+        )
+    }
+}
+
+impl Drafter {
+    /// Read the configuration and the header, and build the upload plan.
+    ///
+    /// No payload byte is read. This is the constructor a test can call against
+    /// a fixture directory.
+    pub fn open(directory: &Path) -> Result<Self, DrafterError> {
+        if crate::uzu_speculator::is_uzu_speculator_dir(directory) {
+            let (uzu, config, geometry, selector) =
+                crate::uzu_speculator::UzuSpeculator::open(directory)?;
+            let vocab_size = config.vocab_size;
+            let layer_count = geometry.layers;
+            let pairs = geometry.rope_pairs();
+            let head_dim = geometry.head_dim() as f32;
+            let rope_inv_freq = (0..pairs)
+                .map(|pair| {
+                    let exponent = -(2.0 * pair as f32) / head_dim;
+                    geometry.rope_theta.powf(exponent)
+                })
+                .collect();
+            return Ok(Self {
+                config,
+                geometry,
+                selector,
+                plan: UploadPlan {
+                    tensors: BTreeMap::new(),
+                    staging_bytes: 0,
+                    layer_count,
+                },
+                ledger: Ledger::empty(),
+                directory: directory.to_path_buf(),
+                weights: None,
+                uzu: Some(Box::new(uzu)),
+                batched_commit_scratch: std::sync::Mutex::new(None),
+                rope_inv_freq,
+                active_vocab_size: AtomicUsize::new(vocab_size),
+                allow_vocab_subset: AtomicBool::new(false),
+                active_subset_leading: AtomicUsize::new(0),
+                last_walk_gate_bits: AtomicU32::new(WalkGate::OFF.threshold_bits()),
+                last_walk_cumulative: AtomicBool::new(false),
+            });
+        }
+        let config = crate::config::read(&directory.join(CONFIG_FILE))?;
+        let checkpoint = directory.join(CHECKPOINT_FILE);
+        let header = crate::ledger::Header::read(&checkpoint)?;
+        let ledger = Ledger::build(&header, &config)?;
+        // The file is checked against its own header before anything reads a
+        // payload byte, and therefore before any device upload. A truncated
+        // checkpoint would otherwise fail inside a tensor read and name a tensor
+        // rather than the truncation.
+        ledger.verify_file_size(&checkpoint, header.header_bytes)?;
+        let plan = UploadPlan::build(&ledger, &config)?;
+        let geometry = DrafterGeometry::from_config_and_plan(&config, &plan)?;
+        geometry.check()?;
+        let selector = SelectorGeometry::from_config(&config)?;
+        let vocab_size = config.vocab_size;
+        let pairs = geometry.rope_pairs();
+        let head_dim = geometry.head_dim() as f32;
+        let rope_inv_freq = (0..pairs)
+            .map(|pair| {
+                let exponent = -(2.0 * pair as f32) / head_dim;
+                geometry.rope_theta.powf(exponent)
+            })
+            .collect();
+        Ok(Self {
+            config,
+            geometry,
+            selector,
+            plan,
+            ledger,
+            directory: directory.to_path_buf(),
+            weights: None,
+            uzu: None,
+            batched_commit_scratch: std::sync::Mutex::new(None),
+            rope_inv_freq,
+            active_vocab_size: AtomicUsize::new(vocab_size),
+            allow_vocab_subset: AtomicBool::new(false),
+            active_subset_leading: AtomicUsize::new(0),
+            last_walk_gate_bits: AtomicU32::new(WalkGate::OFF.threshold_bits()),
+            last_walk_cumulative: AtomicBool::new(false),
+        })
+    }
+
+    /// Whether this drafter was opened from a bundled `uzu` (`DFlashSpeculatorConfig`) directory.
+    pub fn is_uzu_speculator(&self) -> bool {
+        self.uzu.is_some()
+    }
+
+    /// Enable or disable active draft-vocabulary subset projection for the next
+    /// single-stream [`Self::forward`] call.
+    pub fn set_allow_vocab_subset(&self, allow: bool) {
+        self.allow_vocab_subset.store(allow, Ordering::Relaxed);
+    }
+
+    /// The checkpoint's configuration.
+    pub fn config(&self) -> &DflashConfig {
+        &self.config
+    }
+
+    /// The derived geometry.
+    ///
+    /// This is a clone rather than a borrow: the geometry is carried across the
+    /// loop as a value, and a caller that held a borrow would keep the drafter
+    /// borrowed for as long as it held it.
+    pub fn geometry(&self) -> DrafterGeometry {
+        self.geometry.clone()
+    }
+
+    /// The selector geometry.
+    pub fn selector_geometry(&self) -> SelectorGeometry {
+        self.selector
+    }
+
+    /// The upload plan, which is what a caller inspects before reading anything.
+    pub fn plan(&self) -> &UploadPlan {
+        &self.plan
+    }
+
+    /// The ledger, which pairs every quantized weight with its scale.
+    pub fn ledger(&self) -> &Ledger {
+        &self.ledger
+    }
+
+    /// The directory the drafter was opened from.
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    /// Whether a payload has been uploaded.
+    pub fn is_loaded(&self) -> bool {
+        if let Some(uzu) = self.uzu.as_ref() {
+            return uzu.is_loaded();
+        }
+        self.weights.is_some()
+    }
+
+    /// The uploaded weights.
+    ///
+    /// `None` until [`Drafter::upload`] has run. This task's limit forbids that
+    /// against a real directory, so no test in this crate reaches it.
+    pub fn weights(&self) -> Option<&DrafterWeights> {
+        self.weights.as_ref()
+    }
+
+    /// The host staging bytes an upload needs at once.
+    ///
+    /// This is the largest single tensor, not the payload: upload reads one
+    /// tensor at a time and releases it before the next.
+    pub fn staging_bytes(&self) -> usize {
+        self.plan.staging_bytes
+    }
+
+    /// A walk over the geometry this drafter proposes with.
+    pub fn walk(&self, minimum: usize) -> Result<Walk, DrafterError> {
+        Ok(Walk::ungated(self.selector, minimum)?.with_softcap(
+            self.config.final_logit_softcapping,
+            self.config.selector_softcap_mode,
+        ))
+    }
+
+    /// A gated walk over the geometry this drafter proposes with.
+    pub fn gated_walk(
+        &self,
+        minimum: usize,
+        gate: crate::selector::ConfidenceGate,
+    ) -> Result<Walk, DrafterError> {
+        Ok(Walk::gated(self.selector, minimum, gate)?.with_softcap(
+            self.config.final_logit_softcapping,
+            self.config.selector_softcap_mode,
+        ))
+    }
+
+    /// Read the payload and upload every weight the forward needs.
+    ///
+    /// One tensor is read at a time and released before the next, so the host
+    /// staging high-water mark is the largest single tensor rather than the
+    /// payload. Both representations are uploaded as stored: a quantized weight
+    /// as its packed FP8 bytes plus its scale grid, a retained one as bfloat16.
+    ///
+    /// This is the step that needs a real checkpoint, so it is separate from
+    /// [`Drafter::open`] for the same reason the plan is: a caller can build and
+    /// inspect the plan, and a test can, on a machine with no weights.
+    pub fn upload(&mut self, device: &Device) -> Result<(), DrafterError> {
+        if let Some(uzu) = self.uzu.as_mut() {
+            return uzu.upload(device);
+        }
+        if self.weights.is_some() {
+            return Ok(());
+        }
+        let checkpoint = self.directory.join(CHECKPOINT_FILE);
+        let block = self.config.quant.weight_block_size;
+
+        let mut layers = Vec::with_capacity(self.geometry.layers);
+        for index in 0..self.geometry.layers {
+            let names = LayerTensors::new(index);
+            layers.push(self.upload_layer(device, &checkpoint, &names, block)?);
+        }
+
+        let weights = DrafterWeights {
+            layers,
+            capture_projection: self.upload_named(
+                device,
+                &checkpoint,
+                CAPTURE_PROJECTION,
+                block,
+            )?,
+            hidden_norm: self.upload_norm(device, &checkpoint, HIDDEN_NORM)?,
+            final_norm: self.upload_norm(device, &checkpoint, FINAL_NORM)?,
+            selector_projection: self.upload_named(
+                device,
+                &checkpoint,
+                SELECTOR_PROJECTION,
+                block,
+            )?,
+            predecessor_codebook: self.upload_codebook(
+                device,
+                &checkpoint,
+                PREDECESSOR_CODEBOOK,
+            )?,
+            successor_codebook: self.upload_codebook(device, &checkpoint, SUCCESSOR_CODEBOOK)?,
+            staging_high_water: self.plan.staging_bytes,
+        };
+        self.weights = Some(weights);
+        Ok(())
+    }
+
+    /// Upload every weight one layer holds, under the names the checkpoint uses.
+    fn upload_layer(
+        &self,
+        device: &Device,
+        checkpoint: &Path,
+        names: &LayerTensors,
+        block: [usize; 2],
+    ) -> Result<DrafterLayer, DrafterError> {
+        let (q_proj, k_proj, v_proj, qkv_fused, kv_fused) = if self.config.quant.is_unquantized() {
+            self.upload_qkv_fused(device, checkpoint, names, block)?
+        } else {
+            (
+                self.upload_named(device, checkpoint, &names.q_proj(), block)?,
+                self.upload_named(device, checkpoint, &names.k_proj(), block)?,
+                self.upload_named(device, checkpoint, &names.v_proj(), block)?,
+                None,
+                None,
+            )
+        };
+        Ok(DrafterLayer {
+            input_norm: self.upload_norm(device, checkpoint, &names.input_norm())?,
+            q_proj,
+            k_proj,
+            v_proj,
+            qkv_fused,
+            kv_fused,
+            q_norm: self.upload_norm(device, checkpoint, &names.q_norm())?,
+            k_norm: self.upload_norm(device, checkpoint, &names.k_norm())?,
+            attention_conv_base: self.upload_conv_kernel(
+                device,
+                checkpoint,
+                &names.attention_conv_base(),
+            )?,
+            attention_conv_projection: self.upload_named(
+                device,
+                checkpoint,
+                &names.attention_conv_projection(),
+                block,
+            )?,
+            o_proj: self.upload_named(device, checkpoint, &names.o_proj(), block)?,
+            post_attention_norm: self.upload_norm(
+                device,
+                checkpoint,
+                &names.post_attention_norm(),
+            )?,
+            attention_conv_dynamic: DrafterWeight::Projection {
+                out_features: self.geometry.dynamic_width(),
+                in_features: self.geometry.hidden,
+            },
+            mlp_conv_dynamic: DrafterWeight::Projection {
+                out_features: self.geometry.dynamic_width(),
+                in_features: self.geometry.hidden,
+            },
+            mlp_conv_base: self.upload_conv_kernel(device, checkpoint, &names.mlp_conv_base())?,
+            mlp_conv_projection: self.upload_named(
+                device,
+                checkpoint,
+                &names.mlp_conv_projection(),
+                block,
+            )?,
+            gate_proj: self.upload_named(device, checkpoint, &names.gate_proj(), block)?,
+            up_proj: self.upload_named(device, checkpoint, &names.up_proj(), block)?,
+            down_proj: self.upload_named(device, checkpoint, &names.down_proj(), block)?,
+        })
+    }
+
+    /// Quantize `q_proj`, `k_proj`, and `v_proj` from an unquantized BF16
+    /// checkpoint into a single contiguous Q4G64 `qkv_fused` allocation and
+    /// return zero-copy sub-buffer views for `q`, `k`, `v`, and `kv_fused`.
+    #[allow(clippy::type_complexity)]
+    fn upload_qkv_fused(
+        &self,
+        device: &Device,
+        checkpoint: &Path,
+        names: &LayerTensors,
+        block: [usize; 2],
+    ) -> Result<
+        (
+            DrafterWeight,
+            DrafterWeight,
+            DrafterWeight,
+            Option<DrafterWeight>,
+            Option<DrafterWeight>,
+        ),
+        DrafterError,
+    > {
+        let q_name = names.q_proj();
+        let k_name = names.k_proj();
+        let v_name = names.v_proj();
+        let q_entry = self
+            .ledger
+            .tensor(&q_name)
+            .ok_or_else(|| DrafterError::MissingTensor {
+                name: q_name.clone(),
+            })?
+            .clone();
+        let k_entry = self
+            .ledger
+            .tensor(&k_name)
+            .ok_or_else(|| DrafterError::MissingTensor {
+                name: k_name.clone(),
+            })?
+            .clone();
+        let v_entry = self
+            .ledger
+            .tensor(&v_name)
+            .ok_or_else(|| DrafterError::MissingTensor {
+                name: v_name.clone(),
+            })?
+            .clone();
+
+        let same_2d_in = q_entry.shape.len() == 2
+            && k_entry.shape.len() == 2
+            && v_entry.shape.len() == 2
+            && q_entry.shape[1] == k_entry.shape[1]
+            && q_entry.shape[1] == v_entry.shape[1];
+        let can_fuse = same_2d_in
+            && should_quantize_bf16_tensor(&q_name, q_entry.shape[0], q_entry.shape[1])
+            && should_quantize_bf16_tensor(&k_name, k_entry.shape[0], k_entry.shape[1])
+            && should_quantize_bf16_tensor(&v_name, v_entry.shape[0], v_entry.shape[1]);
+
+        if !can_fuse {
+            if same_2d_in
+                && q_entry.consumer == Consumer::Bf16
+                && k_entry.consumer == Consumer::Bf16
+                && v_entry.consumer == Consumer::Bf16
+                && !should_quantize_bf16_tensor(&q_name, q_entry.shape[0], q_entry.shape[1])
+                && !should_quantize_bf16_tensor(&k_name, k_entry.shape[0], k_entry.shape[1])
+                && !should_quantize_bf16_tensor(&v_name, v_entry.shape[0], v_entry.shape[1])
+            {
+                let in_features = q_entry.shape[1];
+                let q_out = q_entry.shape[0];
+                let k_out = k_entry.shape[0];
+                let v_out = v_entry.shape[0];
+                let row_bytes = in_features * 2;
+                if (q_out * row_bytes).is_multiple_of(16)
+                    && (k_out * row_bytes).is_multiple_of(16)
+                    && (v_out * row_bytes).is_multiple_of(16)
+                {
+                    let total_out = q_out + k_out + v_out;
+                    let mut raw_all = Vec::with_capacity(total_out * row_bytes);
+                    raw_all.extend_from_slice(&self.ledger.read_tensor(checkpoint, &q_name)?);
+                    raw_all.extend_from_slice(&self.ledger.read_tensor(checkpoint, &k_name)?);
+                    raw_all.extend_from_slice(&self.ledger.read_tensor(checkpoint, &v_name)?);
+                    let bits_buf = device.buffer_from_bytes(&raw_all)?;
+                    let slice_bf16 = |first_row: usize,
+                                      rows: usize|
+                     -> Result<DrafterWeight, DrafterError> {
+                        Ok(DrafterWeight::Bf16 {
+                            bits: bits_buf.byte_slice(first_row * row_bytes, rows * row_bytes)?,
+                            out_features: rows,
+                            in_features,
+                        })
+                    };
+                    let q_w = slice_bf16(0, q_out)?;
+                    let k_w = slice_bf16(q_out, k_out)?;
+                    let v_w = slice_bf16(q_out + k_out, v_out)?;
+                    let kv_w = slice_bf16(q_out, k_out + v_out)?;
+                    let qkv_w = DrafterWeight::Bf16 {
+                        bits: bits_buf,
+                        out_features: total_out,
+                        in_features,
+                    };
+                    return Ok((q_w, k_w, v_w, Some(qkv_w), Some(kv_w)));
+                }
+            }
+            return Ok((
+                self.upload_named(device, checkpoint, &q_name, block)?,
+                self.upload_named(device, checkpoint, &k_name, block)?,
+                self.upload_named(device, checkpoint, &v_name, block)?,
+                None,
+                None,
+            ));
+        }
+
+        let in_features = q_entry.shape[1];
+        let q_out = q_entry.shape[0];
+        let k_out = k_entry.shape[0];
+        let v_out = v_entry.shape[0];
+        let total_out = q_out + k_out + v_out;
+
+        let packed_row = (in_features / 8) * 4;
+        let aux_row = (in_features / Q4_GROUP_SIZE) * 2;
+        let mut packed_all = Vec::with_capacity(total_out * packed_row);
+        let mut scales_all = Vec::with_capacity(total_out * aux_row);
+        let mut biases_all = Vec::with_capacity(total_out * aux_row);
+
+        for (name, out) in [(&q_name, q_out), (&k_name, k_out), (&v_name, v_out)] {
+            let raw = self.ledger.read_tensor(checkpoint, name)?;
+            let (p, s, b) = quantize_bf16_to_q4g64(&raw, out, in_features).map_err(|err| {
+                DrafterError::UnexpectedShape {
+                    name: format!("{name}: {err}"),
+                    found: vec![out, in_features],
+                    wanted: vec![out, in_features],
+                }
+            })?;
+            packed_all.extend_from_slice(&p);
+            scales_all.extend_from_slice(&s);
+            biases_all.extend_from_slice(&b);
+        }
+
+        let packed_buf = device.buffer_from_bytes(&packed_all)?;
+        let scales_buf = device.buffer_from_bytes(&scales_all)?;
+        let biases_buf = device.buffer_from_bytes(&biases_all)?;
+
+        let slice_weight = |first_row: usize, rows: usize| -> Result<DrafterWeight, DrafterError> {
+            Ok(DrafterWeight::Q4Affine {
+                packed: packed_buf.byte_slice(first_row * packed_row, rows * packed_row)?,
+                scales: scales_buf.byte_slice(first_row * aux_row, rows * aux_row)?,
+                biases: biases_buf.byte_slice(first_row * aux_row, rows * aux_row)?,
+                out_features: rows,
+                in_features,
+            })
+        };
+
+        let q_w = slice_weight(0, q_out)?;
+        let k_w = slice_weight(q_out, k_out)?;
+        let v_w = slice_weight(q_out + k_out, v_out)?;
+        let kv_w = slice_weight(q_out, k_out + v_out)?;
+        let qkv_w = DrafterWeight::Q4Affine {
+            packed: packed_buf,
+            scales: scales_buf,
+            biases: biases_buf,
+            out_features: total_out,
+            in_features,
+        };
+        Ok((q_w, k_w, v_w, Some(qkv_w), Some(kv_w)))
+    }
+
+    /// Upload one two-dimensional weight by name.
+    fn upload_named(
+        &self,
+        device: &Device,
+        checkpoint: &Path,
+        name: &str,
+        block: [usize; 2],
+    ) -> Result<DrafterWeight, DrafterError> {
+        let entry = self
+            .ledger
+            .tensor(name)
+            .ok_or_else(|| DrafterError::MissingTensor {
+                name: name.to_string(),
+            })?
+            .clone();
+        if self.config.quant.is_unquantized()
+            && entry.consumer == Consumer::Bf16
+            && entry.shape.len() == 2
+            && should_quantize_bf16_tensor(&entry.name, entry.shape[0], entry.shape[1])
+        {
+            let out_features = entry.shape[0];
+            let in_features = entry.shape[1];
+            let raw = self.ledger.read_tensor(checkpoint, &entry.name)?;
+            let (packed, scales, biases) = quantize_bf16_to_q4g64(&raw, out_features, in_features)
+                .map_err(|err| DrafterError::UnexpectedShape {
+                    name: format!("{}: {err}", entry.name),
+                    found: entry.shape.clone(),
+                    wanted: entry.shape.clone(),
+                })?;
+            return Ok(DrafterWeight::Q4Affine {
+                packed: device.buffer_from_bytes(&packed)?,
+                scales: device.buffer_from_bytes(&scales)?,
+                biases: device.buffer_from_bytes(&biases)?,
+                out_features,
+                in_features,
+            });
+        }
+        upload_tensor(device, &self.ledger, checkpoint, &entry, block)
+    }
+
+    /// Upload one convolution base kernel.
+    ///
+    /// The kernel is `[stages, taps, hidden]` bfloat16, three axes rather than
+    /// the two the projections carry, so it is read and uploaded directly rather
+    /// than through the two-dimensional path that refuses it.
+    fn upload_conv_kernel(
+        &self,
+        device: &Device,
+        checkpoint: &Path,
+        name: &str,
+    ) -> Result<DrafterWeight, DrafterError> {
+        let bytes = self.ledger.read_tensor(checkpoint, name)?;
+        Ok(DrafterWeight::ConvKernel {
+            bits: device.buffer_from_bytes(&bytes)?,
+        })
+    }
+
+    /// Upload one norm tensor, which is 1-D `[hidden]` bfloat16.
+    ///
+    /// The plan has already pinned the length to `hidden` (see
+    /// [`UploadPlan::build`]), so the only thing to do here is read the bytes
+    /// and ship them to the device. The two-dimensional path that handles the
+    /// projections refuses a single axis, which is why the variant exists
+    /// rather than reusing the projection's `Bf16` reader.
+    fn upload_norm(
+        &self,
+        device: &Device,
+        checkpoint: &Path,
+        name: &str,
+    ) -> Result<DrafterWeight, DrafterError> {
+        let bytes = self.ledger.read_tensor(checkpoint, name)?;
+        Ok(DrafterWeight::Norm {
+            bits: device.buffer_from_bytes(&bytes)?,
+        })
+    }
+
+    /// Upload one codebook, which is bfloat16 and carries no scale.
+    fn upload_codebook(
+        &self,
+        device: &Device,
+        checkpoint: &Path,
+        name: &str,
+    ) -> Result<Buffer, DrafterError> {
+        let bytes = self.ledger.read_tensor(checkpoint, name)?;
+        Ok(device.buffer_from_bytes(&bytes)?)
+    }
+
+    /// Allocate the block forward's scratch.
+    ///
+    /// Allocation needs no payload, so a caller can do this before [`Self::upload`]
+    /// and reuse the buffers for the drafter's life.
+    pub fn new_scratch(&self, device: &Device) -> Result<DrafterScratch, DrafterError> {
+        let mut scratch = DrafterScratch::new(device, self.geometry.clone(), self.selector)?;
+        if let Some(uzu) = self.uzu.as_ref() {
+            scratch.uzu = Some(crate::uzu_speculator::UzuScratch::allocate(
+                device,
+                uzu.scratch_layout(),
+            )?);
+        }
+        Ok(scratch)
+    }
+
+    /// Allocate the drafter's committed context.
+    pub fn new_context(&self, device: &Device) -> Result<DrafterContext, DrafterError> {
+        let ctx = DrafterContext::new(device, self.geometry.clone())?;
+        if let Some(uzu) = self.uzu.as_ref() {
+            let window = self.geometry.sliding_window.max(1);
+            let cap_width = uzu.draft_capture_layers() * self.geometry.hidden;
+            let want_bytes = window * cap_width * 2;
+            let mut st_guard = ctx.staged_uzu.lock().unwrap_or_else(|e| e.into_inner());
+            *st_guard = Some(StagedUzuCapture {
+                ring_bf16: device.buffer(want_bytes)?,
+                ring_start: 0,
+                rotary_start: 0,
+                rows: 0,
+            });
+        }
+        Ok(ctx)
+    }
+
+    /// Allocate batched multi-lane drafter scratch for up to `max_lanes` lanes.
+    pub fn new_batch_scratch(
+        &self,
+        device: &Device,
+        max_lanes: usize,
+    ) -> Result<DrafterBatchScratch, DrafterError> {
+        DrafterBatchScratch::new(device, &self.geometry, self.selector, max_lanes)
+    }
+
+    /// What this drafter will occupy once it is uploaded and its buffers exist.
+    ///
+    /// Three things, and all three are real allocations rather than estimates:
+    /// the checkpoint's weight bytes from the ledger, the block scratch
+    /// ([`DrafterScratch::planned_bytes`]) and the rings
+    /// ([`DrafterContext::planned_bytes`]).
+    ///
+    /// This is the figure a memory budget is refused against **before** the
+    /// payload is read or a buffer is allocated, and it is the figure the caller
+    /// reports afterwards: [`Self::planned_resident_bytes`] and the allocated
+    /// sizes read the same two layouts, so the two cannot disagree.
+    /// Device bytes occupied by the uploaded drafter weights (reflecting
+    /// online selective Q4G64 quantization on unquantized BF16 checkpoints).
+    pub fn resident_weight_bytes(&self) -> usize {
+        if let Some(uzu) = self.uzu.as_ref() {
+            return uzu.planned_weight_bytes();
+        }
+        if self.config.quant.is_unquantized() {
+            self.ledger
+                .entries()
+                .iter()
+                .map(|entry| {
+                    if entry.consumer == Consumer::Bf16
+                        && entry.shape.len() == 2
+                        && should_quantize_bf16_tensor(&entry.name, entry.shape[0], entry.shape[1])
+                    {
+                        q4g64_bytes(entry.shape[0], entry.shape[1])
+                    } else {
+                        entry.length
+                    }
+                })
+                .sum()
+        } else {
+            self.ledger.resident_weight_bytes()
+        }
+    }
+
+    pub fn planned_resident_bytes(&self) -> Result<usize, DrafterError> {
+        let mut scratch = DrafterScratch::planned_bytes(&self.geometry, self.selector)?;
+        if let Some(uzu) = self.uzu.as_ref() {
+            scratch += uzu.scratch_layout().total();
+        }
+        let rings = DrafterContext::planned_bytes(&self.geometry)?;
+        Ok(self.resident_weight_bytes() + scratch + rings)
+    }
+
+    /// Run one block forward and return the logits and selector rows.
+    ///
+    /// This is the layer stack the reference runs, in its order: per layer the
+    /// input norm, the dynamic-weight projection, the attention convolution's
+    /// prepare and residual stages around the attention sublayer, then the same
+    /// pair of stages around the gated feed-forward. The two hidden buffers are
+    /// ping-ponged by `layer & 1`, which is what makes each sublayer's residual
+    /// the next one's input without a copy.
+    ///
+    /// `scratch.tokens` holds the block's input token ids — the anchor, the last
+    /// walk's proposals and the mask filling the last row — and they are embedded
+    /// with the target's table to make the block's first hidden row. The drafter
+    /// carries no token table of its own.
+    ///
+    /// The capture is not read here. It belongs to [`Self::commit_context`],
+    /// which runs after verification and seeds the rings.
+    ///
+    /// Nothing here is claimed to have run on a device. The order, the shapes and
+    /// the byte bounds are what this method guarantees.
+    ///
+    /// **T11 invariant.** `rotary_position` is the **rotary coordinate**,
+    /// not the token counter: the drafter's rotary field takes the
+    /// coordinate, while its ring keeps the counter. The two differ
+    /// whenever the request carries a signed rotary offset.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward(
+        &self,
+        encoder: &Encoder<'_>,
+        scratch: &mut DrafterScratch,
+        context: &DrafterContext,
+        vocabulary: &TargetVocabulary<'_>,
+        rotary_position: u64,
+        rows: usize,
+    ) -> Result<(), DrafterError> {
+        if let Some(uzu) = self.uzu.as_ref() {
+            uzu.flush_staged(
+                encoder.device(),
+                context,
+                &self.geometry,
+                &self.rope_inv_freq,
+            )?;
+            self.fill_rope_tables(scratch, rotary_position, rows)?;
+            let _ = scratch.validated_token_rows.take();
+            return uzu.encode_draft_forward(
+                encoder,
+                scratch,
+                context,
+                &self.geometry,
+                vocabulary,
+                rows,
+            );
+        }
+        let weights = self.weights.as_ref().ok_or(DrafterError::NotUploaded)?;
+        let geometry = &self.geometry;
+        if rows > geometry.block_size {
+            return Err(DrafterError::UnexpectedShape {
+                name: "block rows".to_string(),
+                found: vec![rows],
+                wanted: vec![geometry.block_size],
+            });
+        }
+        if weights.layers.len() != geometry.layers {
+            return Err(DrafterError::UnexpectedShape {
+                name: "uploaded layers".to_string(),
+                found: vec![weights.layers.len()],
+                wanted: vec![geometry.layers],
+            });
+        }
+
+        let shape = attention_shape(geometry, rows, context.context_rows(geometry))?;
+        self.fill_rope_tables(scratch, rotary_position, rows)?;
+        let conv_stage = |stage: usize| ConvShape::checkpoint(rows, geometry.hidden, stage);
+
+        // The block's first hidden row is the **target's embedding of the block's
+        // input tokens**, which is what the reference does and what the drafter
+        // has to match: the drafter holds no token table, so its block starts from
+        // the same embedding the target used for those same tokens.
+        //
+        // The capture projection is *not* here. It belongs to the context commit
+        // below, which runs after verification and seeds the rings; it feeds the
+        // rings, not this block's residual stream.
+        let validated_rows = scratch.validated_token_rows.take();
+        self.encode_embedding(
+            encoder,
+            vocabulary,
+            &scratch.tokens,
+            &scratch.hidden[0],
+            validated_rows,
+        )?;
+
+        let can_fuse_conv_f16 = (metal::nn::Q4_SKINNY_MIN_ROWS..=metal::nn::Q4_SKINNY_MAX_ROWS)
+            .contains(&rows)
+            && encoder.device().supports_skinny_qmm()
+            && geometry.hidden.is_multiple_of(metal::nn::Q4_GROUP)
+            && geometry.hidden >= metal::nn::Q4_ROW_WIDTH
+            && geometry.conv_group_size.is_multiple_of(4);
+        let padded_skinny_rows = skinny_padded_rows(rows);
+
+        for (index, layer) in weights.layers.iter().enumerate() {
+            let current = index & 1;
+            let next = current ^ 1;
+
+            // The attention sublayer: norm, dynamic weights, prepare stage.
+            self.encode_norm(
+                encoder,
+                &layer.input_norm,
+                rows,
+                &scratch.hidden[current],
+                &scratch.normalized,
+            )?;
+            self.encode_projection(
+                encoder,
+                &layer.attention_conv_projection,
+                rows,
+                &scratch.normalized,
+                &scratch.dynamic,
+            )?;
+            let qkv_stride = geometry.attention.qkv_width();
+            let qkv_conv_fused = if let Some(DrafterWeight::Q4Affine {
+                packed,
+                scales,
+                biases,
+                out_features,
+                in_features,
+            }) = layer.qkv_fused.as_ref()
+            {
+                if can_fuse_conv_f16 && *in_features == geometry.hidden {
+                    if let Some((xh_in, rs_in)) = skinny_f16_scratch_views(
+                        encoder.device(),
+                        &scratch.head_partial,
+                        rows,
+                        *in_features,
+                    ) {
+                        encode_conv_stage_to_f16_rowsums(
+                            encoder,
+                            conv_stage(0)?,
+                            0,
+                            ConvBuffers {
+                                input: &scratch.normalized,
+                                base: layer.attention_conv_base.kernel()?,
+                                dynamic: &scratch.dynamic,
+                                residual: &scratch.hidden[current],
+                                output: &scratch.convolved,
+                            },
+                            &xh_in,
+                            &rs_in,
+                            padded_skinny_rows,
+                            false,
+                        )?;
+                        encode_q4_matmul_skinny_f16(
+                            encoder,
+                            rows,
+                            *out_features,
+                            *in_features,
+                            &xh_in,
+                            &rs_in,
+                            packed,
+                            scales,
+                            biases,
+                            &scratch.qkv,
+                        )?;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if !qkv_conv_fused {
+                encode_conv_stage(
+                    encoder,
+                    conv_stage(0)?,
+                    ConvBuffers {
+                        input: &scratch.normalized,
+                        base: layer.attention_conv_base.kernel()?,
+                        dynamic: &scratch.dynamic,
+                        residual: &scratch.hidden[current],
+                        output: &scratch.convolved,
+                    },
+                )?;
+                if let Some(qkv) = layer.qkv_fused.as_ref() {
+                    self.encode_projection_with_scratch(
+                        encoder,
+                        qkv,
+                        rows,
+                        &scratch.convolved,
+                        &scratch.qkv,
+                        &scratch.head_partial,
+                    )?;
+                } else {
+                    self.encode_projection_strided(
+                        encoder,
+                        &layer.q_proj,
+                        rows,
+                        &scratch.convolved,
+                        &scratch.qkv,
+                        0,
+                        qkv_stride,
+                    )?;
+                    self.encode_projection_strided(
+                        encoder,
+                        &layer.k_proj,
+                        rows,
+                        &scratch.convolved,
+                        &scratch.qkv,
+                        geometry.attention.query_dim,
+                        qkv_stride,
+                    )?;
+                    self.encode_projection_strided(
+                        encoder,
+                        &layer.v_proj,
+                        rows,
+                        &scratch.convolved,
+                        &scratch.qkv,
+                        geometry.attention.query_dim + geometry.attention.kv_dim,
+                        qkv_stride,
+                    )?;
+                }
+            }
+            self.encode_attention(encoder, layer, shape, scratch, context, index)?;
+            // The output projection reads the attention's own output directly.
+            // The reference reorders that output back over the fused row first;
+            // the reorder is a relabelling of which head wrote where, and the
+            // projection reads the same `[rows, query_heads, head_dim]` elements
+            // either way, so it is not a separate dispatch here.
+            self.encode_projection_with_scratch(
+                encoder,
+                &layer.o_proj,
+                rows,
+                &scratch.attention,
+                &scratch.projected,
+                &scratch.head_partial,
+            )?;
+            encode_conv_residual_stage(
+                encoder,
+                conv_stage(1)?,
+                ConvBuffers {
+                    input: &scratch.projected,
+                    base: layer.attention_conv_base.kernel()?,
+                    dynamic: &scratch.dynamic,
+                    residual: &scratch.hidden[current],
+                    output: &scratch.residual,
+                },
+            )?;
+
+            // The gated feed-forward, wrapped in the same pair of convolution
+            // stages so its residual is the next layer's input.
+            self.encode_norm(
+                encoder,
+                &layer.post_attention_norm,
+                rows,
+                &scratch.residual,
+                &scratch.normalized,
+            )?;
+            self.encode_projection(
+                encoder,
+                &layer.mlp_conv_projection,
+                rows,
+                &scratch.normalized,
+                &scratch.dynamic,
+            )?;
+            let mlp_f16_fused = if let (
+                DrafterWeight::Q4Affine {
+                    packed: gp,
+                    scales: gs,
+                    biases: gb,
+                    out_features: gout,
+                    in_features: gin,
+                },
+                DrafterWeight::Q4Affine {
+                    packed: up,
+                    scales: us,
+                    biases: ub,
+                    out_features: uout,
+                    in_features: uin,
+                },
+                DrafterWeight::Q4Affine {
+                    packed: dp,
+                    scales: ds,
+                    biases: db,
+                    out_features: dout,
+                    in_features: din,
+                },
+            ) = (&layer.gate_proj, &layer.up_proj, &layer.down_proj)
+            {
+                if *gin == *uin
+                    && can_fuse_conv_f16
+                    && *gin == geometry.hidden
+                    && din.is_multiple_of(metal::nn::Q4_GROUP)
+                    && *din >= metal::nn::Q4_ROW_WIDTH
+                {
+                    if let (Some((xh_in, rs_in)), Some((xh_mid, rs_mid))) = (
+                        skinny_f16_scratch_views(
+                            encoder.device(),
+                            &scratch.head_partial,
+                            rows,
+                            *gin,
+                        ),
+                        skinny_f16_scratch_views(
+                            encoder.device(),
+                            &scratch.head_partial,
+                            rows,
+                            *din,
+                        ),
+                    ) {
+                        encode_conv_stage_to_f16_rowsums(
+                            encoder,
+                            conv_stage(0)?,
+                            0,
+                            ConvBuffers {
+                                input: &scratch.normalized,
+                                base: layer.mlp_conv_base.kernel()?,
+                                dynamic: &scratch.dynamic,
+                                residual: &scratch.residual,
+                                output: &scratch.convolved,
+                            },
+                            &xh_in,
+                            &rs_in,
+                            padded_skinny_rows,
+                            false,
+                        )?;
+                        encode_q4_matmul_skinny_f16_fused2(
+                            encoder,
+                            rows,
+                            *gout,
+                            *uout,
+                            *gin,
+                            &xh_in,
+                            &rs_in,
+                            gp,
+                            gs,
+                            gb,
+                            &scratch.intermediate,
+                            up,
+                            us,
+                            ub,
+                            &scratch.projected,
+                        )?;
+                        encode_swiglu_f32_to_f16_rowsums(
+                            encoder,
+                            rows,
+                            geometry.intermediate,
+                            &scratch.intermediate,
+                            &scratch.projected,
+                            &xh_mid,
+                            &rs_mid,
+                        )?;
+                        encode_q4_matmul_skinny_f16(
+                            encoder,
+                            rows,
+                            *dout,
+                            *din,
+                            &xh_mid,
+                            &rs_mid,
+                            dp,
+                            ds,
+                            db,
+                            &scratch.projected,
+                        )?;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !mlp_f16_fused {
+                encode_conv_stage(
+                    encoder,
+                    conv_stage(0)?,
+                    ConvBuffers {
+                        input: &scratch.normalized,
+                        base: layer.mlp_conv_base.kernel()?,
+                        dynamic: &scratch.dynamic,
+                        residual: &scratch.residual,
+                        output: &scratch.convolved,
+                    },
+                )?;
+                self.encode_projection_with_scratch(
+                    encoder,
+                    &layer.gate_proj,
+                    rows,
+                    &scratch.convolved,
+                    &scratch.intermediate,
+                    &scratch.head_partial,
+                )?;
+                self.encode_projection_with_scratch(
+                    encoder,
+                    &layer.up_proj,
+                    rows,
+                    &scratch.convolved,
+                    &scratch.projected,
+                    &scratch.head_partial,
+                )?;
+                encode_swiglu(
+                    encoder,
+                    &scratch.intermediate,
+                    &scratch.projected,
+                    &scratch.convolved,
+                    rows,
+                    geometry.intermediate,
+                )?;
+                self.encode_projection_with_scratch(
+                    encoder,
+                    &layer.down_proj,
+                    rows,
+                    &scratch.convolved,
+                    &scratch.projected,
+                    &scratch.head_partial,
+                )?;
+            }
+            encode_conv_residual_stage(
+                encoder,
+                conv_stage(1)?,
+                ConvBuffers {
+                    input: &scratch.projected,
+                    base: layer.mlp_conv_base.kernel()?,
+                    dynamic: &scratch.dynamic,
+                    residual: &scratch.residual,
+                    output: &scratch.hidden[next],
+                },
+            )?;
+        }
+
+        // The final norm, then the two heads: the shared vocabulary for the
+        // target's verification and the selector's own codebook space.
+        let last = geometry.layers & 1;
+        self.encode_norm(
+            encoder,
+            &weights.final_norm,
+            rows,
+            &scratch.hidden[last],
+            &scratch.final_hidden,
+        )?;
+        self.encode_projection(
+            encoder,
+            &weights.selector_projection,
+            rows,
+            &scratch.final_hidden,
+            &scratch.selector_hidden,
+        )?;
+        // Row 0 is the anchor and carries no proposal of its own (`logits_start = 1`
+        // in the DFlash2 reference, matching `dflash_select_edges`'s `gid.x + 1`
+        // offset). When `rows > 2` (`positions >= 2`), project only the `rows - 1`
+        // mask slots starting at row 1 of `final_hidden`; when `rows == 2`
+        // (`positions == 1`), `FewRowShape` requires at least two rows, so project
+        // both rows and `Drafter::select` binds row 1 of `scratch.logits`.
+        if rows > 2 {
+            let mask_rows = rows - 1;
+            let mask_hidden = scratch
+                .final_hidden
+                .f32_rows(1, mask_rows, geometry.hidden)?;
+            self.encode_vocabulary(
+                encoder,
+                vocabulary,
+                &mask_hidden,
+                &scratch.logits,
+                &scratch.head_partial,
+                mask_rows,
+            )
+        } else {
+            self.encode_vocabulary(
+                encoder,
+                vocabulary,
+                &scratch.final_hidden,
+                &scratch.logits,
+                &scratch.head_partial,
+                rows,
+            )
+        }
+    }
+
+    /// Gather the target's captured layers into this drafter's capture rows.
+    ///
+    /// The target captures each named layer into its own `[rows, hidden]` slot;
+    /// the capture projection wants one `[rows, capture_layers * hidden]` row
+    /// whose layers sit side by side in the order the drafter's configuration
+    /// listed them. This is that strided copy, one dispatch per layer, on the
+    /// caller's encoder so it commits with whatever else the round is encoding.
+    ///
+    /// The slots are taken in the plan's order and the offsets are derived from
+    /// the slot index, so the layout has exactly one owner: here. A capture with
+    /// a different layer count, a different hidden width or fewer rows than the
+    /// block ran is refused by name rather than copied partially, because a
+    /// partially gathered row would feed the projection whatever the previous
+    /// block left in the untouched columns.
+    pub fn gather_capture(
+        &self,
+        encoder: &Encoder<'_>,
+        scratch: &DrafterScratch,
+        plan: &qwen3_5::CapturePlan,
+        rows: usize,
+    ) -> Result<(), DrafterError> {
+        self.gather_capture_at(encoder, scratch, plan, 0, rows)
+    }
+
+    /// Gather `rows` captured target rows starting at `slot_row_offset` into
+    /// `scratch.capture`.
+    pub fn gather_capture_at(
+        &self,
+        encoder: &Encoder<'_>,
+        scratch: &DrafterScratch,
+        plan: &qwen3_5::CapturePlan,
+        slot_row_offset: usize,
+        rows: usize,
+    ) -> Result<(), DrafterError> {
+        self.gather_capture_slots_at(
+            encoder,
+            scratch,
+            plan.layers(),
+            plan.width(),
+            plan.rows(),
+            plan.slots(),
+            slot_row_offset,
+            rows,
+        )
+    }
+
+    /// Gather `rows` captured target rows from explicit per-layer `slots` into
+    /// `scratch.capture` starting at `slot_row_offset`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather_capture_slots_at(
+        &self,
+        encoder: &Encoder<'_>,
+        scratch: &DrafterScratch,
+        layer_ids: &[usize],
+        width: usize,
+        slot_rows: usize,
+        slots: &[Buffer],
+        slot_row_offset: usize,
+        rows: usize,
+    ) -> Result<(), DrafterError> {
+        if let Some(uzu) = self.uzu.as_ref() {
+            uzu.gather_capture_slots_at(
+                encoder,
+                scratch,
+                None,
+                &self.geometry,
+                layer_ids,
+                width,
+                slot_rows,
+                slots,
+                slot_row_offset,
+                rows,
+            )?;
+            return Ok(());
+        }
+        let geometry = &self.geometry;
+        if layer_ids.len() != geometry.capture_layers || slots.len() != geometry.capture_layers {
+            return Err(DrafterError::CaptureShape(format!(
+                "the target captured {} layers ({} slots) and the drafter reads {}",
+                layer_ids.len(),
+                slots.len(),
+                geometry.capture_layers
+            )));
+        }
+        if layer_ids != geometry.target_layer_ids.as_slice() {
+            return Err(DrafterError::CaptureShape(format!(
+                "the target captured layers {:?} and the drafter reads {:?}, in that order",
+                layer_ids, geometry.target_layer_ids
+            )));
+        }
+        if width != geometry.hidden {
+            return Err(DrafterError::CaptureShape(format!(
+                "the target's captured rows are {width} wide and the drafter's hidden is {}",
+                geometry.hidden
+            )));
+        }
+        let needed_rows = slot_row_offset.saturating_add(rows);
+        if slot_rows < needed_rows {
+            return Err(DrafterError::CaptureShape(format!(
+                "the target captured {slot_rows} rows and the gather needs {needed_rows}"
+            )));
+        }
+
+        for (index, slot) in slots.iter().enumerate() {
+            encode_capture_gather_at(
+                encoder,
+                slot_row_offset,
+                rows,
+                geometry.hidden,
+                index * geometry.hidden,
+                geometry.capture_layers,
+                slot,
+                &scratch.capture,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Gather and commit `rows <= block_size` captured target rows into `context`
+    /// on `encoder` using preallocated `scratch` buffers (zero `MTLBuffer` allocations),
+    /// suitable for fusing deferred context commit into the same encoder as [`Self::forward`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_commit_captured_slots_small(
+        &self,
+        encoder: &Encoder<'_>,
+        scratch: &mut DrafterScratch,
+        context: &mut DrafterContext,
+        layer_ids: &[usize],
+        width: usize,
+        slot_rows: usize,
+        slots: &[Buffer],
+        slot_row_offset: usize,
+        rows: usize,
+        rotary_base: u64,
+    ) -> Result<(), DrafterError> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let geometry = &self.geometry;
+        if rows > geometry.block_size {
+            return Err(DrafterError::CaptureShape(format!(
+                "encode_commit_captured_slots_small expects rows <= {}, got {rows}",
+                geometry.block_size
+            )));
+        }
+        self.prepare_commit_rope_tables(scratch, rotary_base, rows)?;
+        let attention = &geometry.attention;
+        let context_rows = (context.committed as usize).min(geometry.sliding_window);
+        let shape = DraftAttentionShape::new(
+            rows,
+            attention.query_heads,
+            attention.kv_heads,
+            attention.head_dim,
+            geometry.sliding_window,
+            context_rows,
+        )?;
+        self.gather_capture_slots_at(
+            encoder,
+            scratch,
+            layer_ids,
+            width,
+            slot_rows,
+            slots,
+            slot_row_offset,
+            rows,
+        )?;
+        let ring_pos = context.committed;
+        self.commit_context_with_rope(
+            encoder,
+            scratch,
+            context,
+            shape,
+            &scratch.commit_rope_cosine,
+            &scratch.commit_rope_sine,
+            ring_pos,
+            rows,
+        )
+    }
+
+    /// Commit `rows` of the gathered capture into the rings.
+    ///
+    /// This is the reference's context commit, in its order:
+    ///
+    /// 1. the captured target rows go through the capture projection into the
+    ///    drafter's own width;
+    /// 2. the drafter's own `hidden_norm` normalizes them;
+    /// 3. each layer takes the normalized rows through the key and value rows of
+    ///    its own fused projection — the rows past the query block, which are the
+    ///    same tensor already uploaded rather than a second copy;
+    /// 4. each ring takes its own layer's rows.
+    ///
+    /// Step 3 is why this is not a loop over `scratch.block_keys`: the committed
+    /// rows come from a projection of the capture, and each layer has its own.
+    /// Writing one layer's rows into every ring would make every layer attend to
+    /// layer 0's keys.
+    ///
+    /// `rows` is the number of surviving rows, and rows past it are not committed:
+    /// a row the target rejected is not in the token sequence, and committing it
+    /// would leave the drafter attending to history the response does not contain.
+    ///
+    /// **T11 invariant.** `ring_position` is the **token counter**, not
+    /// the rotary coordinate: the rings' slots are addressed by absolute
+    /// token position, so the ring keeps the counter even when the
+    /// rotary field carries the coordinate.
+    pub fn commit_context(
+        &self,
+        encoder: &Encoder<'_>,
+        scratch: &DrafterScratch,
+        context: &mut DrafterContext,
+        shape: DraftAttentionShape,
+        ring_position: u64,
+        rows: usize,
+    ) -> Result<(), DrafterError> {
+        self.commit_context_with_rope(
+            encoder,
+            scratch,
+            context,
+            shape,
+            &scratch.rope_cosine,
+            &scratch.rope_sine,
+            ring_position,
+            rows,
+        )
+    }
+
+    /// Whether `context` holds unflushed staged BF16 prefill captures.
+    pub fn has_staged_capture(&self, context: &DrafterContext) -> bool {
+        context
+            .staged_uzu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|s| s.rows > 0)
+    }
+
+    /// Commit `rows` of the gathered capture into the rings using explicit
+    /// rotary tables `rope_cosine` and `rope_sine`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_context_with_rope(
+        &self,
+        encoder: &Encoder<'_>,
+        scratch: &DrafterScratch,
+        context: &mut DrafterContext,
+        shape: DraftAttentionShape,
+        rope_cosine: &Buffer,
+        rope_sine: &Buffer,
+        ring_position: u64,
+        rows: usize,
+    ) -> Result<(), DrafterError> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if let Some(uzu) = self.uzu.as_ref() {
+            uzu.flush_staged(
+                encoder.device(),
+                context,
+                &self.geometry,
+                &self.rope_inv_freq,
+            )?;
+            return uzu.commit_context_with_rope(
+                encoder,
+                scratch,
+                context,
+                &self.geometry,
+                shape,
+                rope_cosine,
+                rope_sine,
+                ring_position,
+                rows,
+            );
+        }
+        let weights = self.weights.as_ref().ok_or(DrafterError::NotUploaded)?;
+        let geometry = &self.geometry;
+        if context.keys.len() != geometry.layers || context.values.len() != geometry.layers {
+            return Err(DrafterError::CaptureShape(format!(
+                "the drafter has {} key rings and {} value rings for {} layers",
+                context.keys.len(),
+                context.values.len(),
+                geometry.layers
+            )));
+        }
+        // One and two: project the capture into the drafter's width and normalize.
+        self.encode_projection_with_scratch(
+            encoder,
+            &weights.capture_projection,
+            rows,
+            &scratch.capture,
+            &scratch.committed,
+            &scratch.head_partial,
+        )?;
+        let all_kv_skinny_q4 = (metal::nn::Q4_SKINNY_MIN_ROWS..=metal::nn::Q4_SKINNY_MAX_ROWS)
+            .contains(&rows)
+            && encoder.device().supports_skinny_qmm()
+            && geometry.hidden.is_multiple_of(metal::nn::Q4_GROUP)
+            && geometry.hidden >= metal::nn::Q4_ROW_WIDTH
+            && geometry.hidden <= 8192
+            && weights.layers.iter().all(|l| {
+                matches!(
+                    l.kv_fused,
+                    Some(DrafterWeight::Q4Affine { in_features, .. })
+                        if in_features == geometry.hidden
+                )
+            });
+        let shared_skinny = if all_kv_skinny_q4 {
+            skinny_f16_scratch_views(
+                encoder.device(),
+                &scratch.head_partial,
+                rows,
+                geometry.hidden,
+            )
+        } else {
+            None
+        };
+        if let Some((ref xh_h, ref rs_h)) = shared_skinny {
+            encode_rmsnorm_to_f16_rowsums(
+                encoder,
+                weights.hidden_norm.norm_buffer()?,
+                &scratch.committed,
+                &scratch.hidden[0],
+                xh_h,
+                rs_h,
+                geometry.hidden,
+                rows,
+                skinny_padded_rows(rows),
+                false,
+            )?;
+        } else {
+            encode_rmsnorm(
+                encoder,
+                weights.hidden_norm.norm_buffer()?,
+                &scratch.committed,
+                &scratch.hidden[0],
+                geometry.hidden,
+                rows,
+            )?;
+        }
+
+        // Three and four: each layer projects its own keys and values and writes
+        // them directly into its compact BF16 rings.
+        let attention = &geometry.attention;
+        let kv_offset = attention.query_dim;
+        let qkv_stride = attention.qkv_width();
+        for (index, layer) in weights.layers.iter().enumerate() {
+            let (k_off, v_off, stride) = if let (
+                Some((ref xh_h, ref rs_h)),
+                Some(DrafterWeight::Q4Affine {
+                    packed,
+                    scales,
+                    biases,
+                    out_features,
+                    in_features,
+                }),
+            ) = (&shared_skinny, layer.kv_fused.as_ref())
+            {
+                encode_q4_matmul_skinny_f16(
+                    encoder,
+                    rows,
+                    *out_features,
+                    *in_features,
+                    xh_h,
+                    rs_h,
+                    packed,
+                    scales,
+                    biases,
+                    &scratch.qkv,
+                )?;
+                (0, attention.kv_dim, 2 * attention.kv_dim)
+            } else if let Some(kv) = layer.kv_fused.as_ref() {
+                self.encode_projection_with_scratch(
+                    encoder,
+                    kv,
+                    rows,
+                    &scratch.hidden[0],
+                    &scratch.qkv,
+                    &scratch.head_partial,
+                )?;
+                (0, attention.kv_dim, 2 * attention.kv_dim)
+            } else {
+                self.encode_projection_strided(
+                    encoder,
+                    &layer.k_proj,
+                    rows,
+                    &scratch.hidden[0],
+                    &scratch.qkv,
+                    kv_offset,
+                    qkv_stride,
+                )?;
+                self.encode_projection_strided(
+                    encoder,
+                    &layer.v_proj,
+                    rows,
+                    &scratch.hidden[0],
+                    &scratch.qkv,
+                    kv_offset + attention.kv_dim,
+                    qkv_stride,
+                )?;
+                (kv_offset, kv_offset + attention.kv_dim, qkv_stride)
+            };
+            encode_draft_context_kv_ring_bf16(
+                encoder,
+                shape,
+                layer.k_norm.norm_buffer()?,
+                rope_cosine,
+                rope_sine,
+                &scratch.qkv,
+                &context.keys[index],
+                &context.values[index],
+                k_off,
+                v_off,
+                stride,
+                ring_position,
+            )?;
+        }
+        context.committed = context.committed.saturating_add(rows as u64);
+        Ok(())
+    }
+
+    /// Commit a wide prefill capture slice (`rows > block_size`) in large
+    /// batched chunks (up to 128 rows on Metal 4 tensor hardware or 64 rows on
+    /// Apple8 wide-MMA hardware) within a single Metal command buffer.
+    ///
+    /// Replaces `ceil(rows / block_size)` small-block dispatches (which reread
+    /// the drafter's capture and KV weights every 8 rows) with a handful of
+    /// tensor/wide-MMA dispatches while writing identical ring slots and
+    /// advancing `context.committed` by `rows`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_captured_batched(
+        &self,
+        device: &Device,
+        context: &mut DrafterContext,
+        plan: &qwen3_5::CapturePlan,
+        slot_row_offset: usize,
+        rows: usize,
+        rotary_base: u64,
+    ) -> Result<(), DrafterError> {
+        self.commit_captured_slots_batched(
+            device,
+            context,
+            plan.layers(),
+            plan.width(),
+            plan.rows(),
+            plan.slots(),
+            slot_row_offset,
+            rows,
+            rotary_base,
+        )
+    }
+
+    /// Commit a captured slice from explicit per-layer `slots` into `context` in
+    /// batched tensor/MMA chunks within a single Metal command buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_captured_slots_batched(
+        &self,
+        device: &Device,
+        context: &mut DrafterContext,
+        layer_ids: &[usize],
+        width: usize,
+        slot_rows: usize,
+        slots: &[Buffer],
+        slot_row_offset: usize,
+        rows: usize,
+        rotary_base: u64,
+    ) -> Result<(), DrafterError> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if let Some(uzu) = self.uzu.as_ref() {
+            return uzu.commit_captured_slots_batched(
+                device,
+                context,
+                &self.geometry,
+                &self.rope_inv_freq,
+                layer_ids,
+                width,
+                slot_rows,
+                slots,
+                slot_row_offset,
+                rows,
+                rotary_base,
+            );
+        }
+        let weights = self.weights.as_ref().ok_or(DrafterError::NotUploaded)?;
+        let geometry = &self.geometry;
+        if layer_ids.len() != geometry.capture_layers || slots.len() != geometry.capture_layers {
+            return Err(DrafterError::CaptureShape(format!(
+                "the target captured {} layers ({} slots) and the drafter reads {}",
+                layer_ids.len(),
+                slots.len(),
+                geometry.capture_layers
+            )));
+        }
+        if layer_ids != geometry.target_layer_ids.as_slice() {
+            return Err(DrafterError::CaptureShape(format!(
+                "the target captured layers {:?} and the drafter reads {:?}, in that order",
+                layer_ids, geometry.target_layer_ids
+            )));
+        }
+        if width != geometry.hidden {
+            return Err(DrafterError::CaptureShape(format!(
+                "the target's captured rows are {width} wide and the drafter's hidden is {}",
+                geometry.hidden
+            )));
+        }
+        let needed_rows = slot_row_offset.saturating_add(rows);
+        if slot_rows < needed_rows {
+            return Err(DrafterError::CaptureShape(format!(
+                "the target captured {slot_rows} rows and the gather needs {needed_rows}"
+            )));
+        }
+        if context.keys.len() != geometry.layers || context.values.len() != geometry.layers {
+            return Err(DrafterError::CaptureShape(format!(
+                "the drafter has {} key rings and {} value rings for {} layers",
+                context.keys.len(),
+                context.values.len(),
+                geometry.layers
+            )));
+        }
+
+        let attention = &geometry.attention;
+        let capture_width = geometry.capture_layers * geometry.hidden;
+        let qkv_stride = attention.qkv_width();
+        let kv_offset = attention.query_dim;
+        let pairs = attention.head_dim / 2;
+
+        let supports_tensor = device.supports_tensor_matmul();
+        let supports_wide_mma =
+            !supports_tensor && device.supports_half_mma() && device.supports_wide_gemm();
+        let chunk_max = if supports_tensor {
+            128usize
+        } else if supports_wide_mma {
+            64usize
+        } else {
+            geometry.block_size.max(1)
+        };
+        let chunk_cap = chunk_max.min(rows);
+
+        let mut scratch_guard = self
+            .batched_commit_scratch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if scratch_guard
+            .as_ref()
+            .is_none_or(|s| s.chunk_cap < chunk_cap)
+        {
+            let alloc_cap = chunk_max;
+            let x_half_padded = q4_tensor_padded_rows(alloc_cap).max(alloc_cap.div_ceil(64) * 64);
+            let x_half_width = capture_width.max(geometry.hidden);
+            *scratch_guard = Some(BatchedCommitScratch {
+                chunk_cap: alloc_cap,
+                capture_buf: device.buffer(alloc_cap * capture_width * 4)?,
+                committed_buf: device.buffer(alloc_cap * geometry.hidden * 4)?,
+                hidden_buf: device.buffer(alloc_cap * geometry.hidden * 4)?,
+                qkv_buf: device.buffer(alloc_cap * qkv_stride * 4)?,
+                x_half_buf: device.buffer(x_half_padded * x_half_width * 2)?,
+            });
+        }
+        let cached = scratch_guard.as_ref().expect("allocated above");
+        let capture_buf = &cached.capture_buf;
+        let committed_buf = &cached.committed_buf;
+        let hidden_buf = &cached.hidden_buf;
+        let qkv_buf = &cached.qkv_buf;
+        let x_half_buf = &cached.x_half_buf;
+
+        let (cos_all, sin_all) = self.rope_tables(rotary_base, rows);
+        let cos_bytes: Vec<u8> = cos_all.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let sin_bytes: Vec<u8> = sin_all.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let cos_buf = device.buffer_from_bytes(&cos_bytes)?;
+        let sin_buf = device.buffer_from_bytes(&sin_bytes)?;
+
+        let all_kv_q4 = weights.layers.iter().all(|l| {
+            matches!(
+                l.kv_fused,
+                Some(DrafterWeight::Q4Affine { in_features, .. })
+                    if in_features.is_multiple_of(metal::nn::Q4_GROUP)
+            )
+        });
+        let all_kv_bf16 = !all_kv_q4
+            && weights.layers.iter().all(|l| {
+                matches!(l.kv_fused, Some(DrafterWeight::Bf16 { .. }))
+                    || (matches!(l.k_proj, DrafterWeight::Bf16 { .. })
+                        && matches!(l.v_proj, DrafterWeight::Bf16 { .. }))
+            });
+
+        let encoder = device.encode()?;
+        let outcome = (|| -> Result<(), DrafterError> {
+            let mut done = 0usize;
+            while done < rows {
+                let chunk = (rows - done).min(chunk_cap);
+                let cos_view = cos_buf.f32_rows(done, chunk, pairs)?;
+                let sin_view = sin_buf.f32_rows(done, chunk, pairs)?;
+                let ring_slot_base = context.committed;
+                let context_rows = (context.committed as usize).min(geometry.sliding_window);
+                let shape = DraftAttentionShape::new(
+                    chunk,
+                    attention.query_heads,
+                    attention.kv_heads,
+                    attention.head_dim,
+                    geometry.sliding_window,
+                    context_rows,
+                )?;
+
+                for (slot_idx, slot) in slots.iter().enumerate() {
+                    encode_capture_gather_at(
+                        &encoder,
+                        slot_row_offset + done,
+                        chunk,
+                        geometry.hidden,
+                        slot_idx * geometry.hidden,
+                        geometry.capture_layers,
+                        slot,
+                        capture_buf,
+                    )?;
+                }
+
+                // 1. Capture projection: `[chunk, capture_width] -> [chunk, hidden]`.
+                match &weights.capture_projection {
+                    DrafterWeight::Q4Affine {
+                        packed,
+                        scales,
+                        biases,
+                        out_features,
+                        in_features,
+                    } if chunk > 16 && in_features.is_multiple_of(metal::nn::Q4_GROUP) => {
+                        if supports_tensor {
+                            let mshape =
+                                TensorMatmulShape::new(chunk, *out_features, *in_features)?;
+                            encode_q4_matmul_tensor(
+                                &encoder,
+                                mshape,
+                                capture_buf,
+                                x_half_buf,
+                                packed,
+                                scales,
+                                biases,
+                                committed_buf,
+                            )?;
+                        } else if supports_wide_mma {
+                            let mshape =
+                                HalfMmaMatmulShape::new(chunk, *out_features, *in_features)?;
+                            encode_q4_matmul_mma_half_wide(
+                                &encoder,
+                                mshape,
+                                capture_buf,
+                                x_half_buf,
+                                packed,
+                                scales,
+                                biases,
+                                committed_buf,
+                            )?;
+                        } else {
+                            self.encode_projection(
+                                &encoder,
+                                &weights.capture_projection,
+                                chunk,
+                                capture_buf,
+                                committed_buf,
+                            )?;
+                        }
+                    }
+                    DrafterWeight::Bf16 {
+                        bits,
+                        out_features,
+                        in_features,
+                    } if chunk > 16 && supports_tensor => {
+                        encode_f32_to_bf16(&encoder, capture_buf, x_half_buf, chunk, *in_features)?;
+                        encode_bf16_matmul_tensor_strided(
+                            &encoder,
+                            chunk,
+                            *out_features,
+                            *in_features,
+                            x_half_buf,
+                            bits,
+                            committed_buf,
+                            0,
+                            *out_features,
+                        )?;
+                    }
+                    _ => {
+                        self.encode_projection(
+                            &encoder,
+                            &weights.capture_projection,
+                            chunk,
+                            capture_buf,
+                            committed_buf,
+                        )?;
+                    }
+                }
+
+                // 2. Hidden RMSNorm: `[chunk, hidden] -> [chunk, hidden]`.
+                encode_rmsnorm(
+                    &encoder,
+                    weights.hidden_norm.norm_buffer()?,
+                    committed_buf,
+                    hidden_buf,
+                    geometry.hidden,
+                    chunk,
+                )?;
+
+                // 3. Shared activation conversion across all drafter layers when eligible.
+                let kv_tensor_q4 = chunk > 16 && all_kv_q4 && supports_tensor;
+                let kv_wide_q4 = chunk > 16 && all_kv_q4 && supports_wide_mma;
+                let kv_tensor_bf16 = chunk > 16 && all_kv_bf16 && supports_tensor;
+                if kv_tensor_q4 {
+                    encode_f32_to_f16(&encoder, hidden_buf, x_half_buf, chunk, geometry.hidden)?;
+                } else if kv_wide_q4 {
+                    encode_mma_f32_to_f16(
+                        &encoder,
+                        chunk,
+                        geometry.hidden,
+                        hidden_buf,
+                        x_half_buf,
+                    )?;
+                } else if kv_tensor_bf16 {
+                    encode_f32_to_bf16(&encoder, hidden_buf, x_half_buf, chunk, geometry.hidden)?;
+                }
+
+                for (index, layer) in weights.layers.iter().enumerate() {
+                    let (k_off, v_off, stride) = if kv_tensor_q4 {
+                        let Some(DrafterWeight::Q4Affine {
+                            packed,
+                            scales,
+                            biases,
+                            out_features,
+                            in_features,
+                        }) = layer.kv_fused.as_ref()
+                        else {
+                            unreachable!("checked all_kv_q4");
+                        };
+                        let mshape = TensorMatmulShape::new(chunk, *out_features, *in_features)?;
+                        encode_q4_matmul_tensor_f16(
+                            &encoder, mshape, x_half_buf, packed, scales, biases, qkv_buf,
+                        )?;
+                        (0, attention.kv_dim, 2 * attention.kv_dim)
+                    } else if kv_wide_q4 {
+                        let Some(DrafterWeight::Q4Affine {
+                            packed,
+                            scales,
+                            biases,
+                            out_features,
+                            in_features,
+                        }) = layer.kv_fused.as_ref()
+                        else {
+                            unreachable!("checked all_kv_q4");
+                        };
+                        let mshape = HalfMmaMatmulShape::new(chunk, *out_features, *in_features)?;
+                        encode_q4_matmul_mma_half_wide_f16(
+                            &encoder, mshape, x_half_buf, packed, scales, biases, qkv_buf,
+                        )?;
+                        (0, attention.kv_dim, 2 * attention.kv_dim)
+                    } else if kv_tensor_bf16 {
+                        if let Some(DrafterWeight::Bf16 {
+                            bits,
+                            out_features,
+                            in_features,
+                        }) = layer.kv_fused.as_ref()
+                        {
+                            encode_bf16_matmul_tensor_strided(
+                                &encoder,
+                                chunk,
+                                *out_features,
+                                *in_features,
+                                x_half_buf,
+                                bits,
+                                qkv_buf,
+                                0,
+                                *out_features,
+                            )?;
+                            (0, attention.kv_dim, 2 * attention.kv_dim)
+                        } else {
+                            let DrafterWeight::Bf16 {
+                                bits: k_bits,
+                                out_features: k_out,
+                                in_features: k_in,
+                            } = &layer.k_proj
+                            else {
+                                unreachable!("checked all_kv_bf16");
+                            };
+                            let DrafterWeight::Bf16 {
+                                bits: v_bits,
+                                out_features: v_out,
+                                in_features: v_in,
+                            } = &layer.v_proj
+                            else {
+                                unreachable!("checked all_kv_bf16");
+                            };
+                            encode_bf16_matmul_tensor_strided(
+                                &encoder, chunk, *k_out, *k_in, x_half_buf, k_bits, qkv_buf,
+                                kv_offset, qkv_stride,
+                            )?;
+                            encode_bf16_matmul_tensor_strided(
+                                &encoder,
+                                chunk,
+                                *v_out,
+                                *v_in,
+                                x_half_buf,
+                                v_bits,
+                                qkv_buf,
+                                kv_offset + attention.kv_dim,
+                                qkv_stride,
+                            )?;
+                            (kv_offset, kv_offset + attention.kv_dim, qkv_stride)
+                        }
+                    } else if let Some(kv) = layer.kv_fused.as_ref() {
+                        self.encode_projection(&encoder, kv, chunk, hidden_buf, qkv_buf)?;
+                        (0, attention.kv_dim, 2 * attention.kv_dim)
+                    } else {
+                        self.encode_projection_strided(
+                            &encoder,
+                            &layer.k_proj,
+                            chunk,
+                            hidden_buf,
+                            qkv_buf,
+                            kv_offset,
+                            qkv_stride,
+                        )?;
+                        self.encode_projection_strided(
+                            &encoder,
+                            &layer.v_proj,
+                            chunk,
+                            hidden_buf,
+                            qkv_buf,
+                            kv_offset + attention.kv_dim,
+                            qkv_stride,
+                        )?;
+                        (kv_offset, kv_offset + attention.kv_dim, qkv_stride)
+                    };
+
+                    encode_draft_context_kv_ring_bf16(
+                        &encoder,
+                        shape,
+                        layer.k_norm.norm_buffer()?,
+                        &cos_view,
+                        &sin_view,
+                        qkv_buf,
+                        &context.keys[index],
+                        &context.values[index],
+                        k_off,
+                        v_off,
+                        stride,
+                        ring_slot_base,
+                    )?;
+                }
+                context.committed = context.committed.saturating_add(chunk as u64);
+                done += chunk;
+            }
+            Ok(())
+        })();
+        let closed = encoder.finish();
+        outcome?;
+        closed?;
+        Ok(())
+    }
+
+    /// Build rotary `(cosine, sine)` tables for `rows` starting at `rotary_position`.
+    pub fn rope_tables(&self, rotary_position: u64, rows: usize) -> (Vec<f32>, Vec<f32>) {
+        let pairs = self.rope_inv_freq.len();
+        let mut cosine = Vec::with_capacity(rows * pairs);
+        let mut sine = Vec::with_capacity(rows * pairs);
+        for row in 0..rows {
+            let absolute = self.config.row_position(rotary_position, row) as f32;
+            for &inv_f in &self.rope_inv_freq {
+                let (s, c) = (absolute * inv_f).sin_cos();
+                cosine.push(c);
+                sine.push(s);
+            }
+        }
+        (cosine, sine)
+    }
+
+    fn write_rope_tables_into(
+        &self,
+        cos_buf: &mut Buffer,
+        sin_buf: &mut Buffer,
+        rotary_position: u64,
+        rows: usize,
+    ) -> Result<(), DrafterError> {
+        let pairs = self.rope_inv_freq.len();
+        let total = rows * pairs;
+        if total <= 512 {
+            let mut cos_stack = [0.0f32; 512];
+            let mut sin_stack = [0.0f32; 512];
+            for row in 0..rows {
+                let absolute = self.config.row_position(rotary_position, row) as f32;
+                let base = row * pairs;
+                for (pair, &inv_f) in self.rope_inv_freq.iter().enumerate() {
+                    let (s, c) = (absolute * inv_f).sin_cos();
+                    cos_stack[base + pair] = c;
+                    sin_stack[base + pair] = s;
+                }
+            }
+            cos_buf.write_f32(&cos_stack[..total])?;
+            sin_buf.write_f32(&sin_stack[..total])?;
+        } else {
+            let (cosine, sine) = self.rope_tables(rotary_position, rows);
+            cos_buf.write_f32(&cosine)?;
+            sin_buf.write_f32(&sine)?;
+        }
+        Ok(())
+    }
+
+    /// Fill `scratch.rope_cosine` and `scratch.rope_sine` for `rows` starting at
+    /// `rotary_position`.
+    pub fn prepare_rope_tables(
+        &self,
+        scratch: &mut DrafterScratch,
+        rotary_position: u64,
+        rows: usize,
+    ) -> Result<(), DrafterError> {
+        self.fill_rope_tables(scratch, rotary_position, rows)
+    }
+
+    /// Fill `scratch.commit_rope_cosine` and `scratch.commit_rope_sine` for a
+    /// deferred context commit fused into the same encoder as `forward`.
+    pub fn prepare_commit_rope_tables(
+        &self,
+        scratch: &mut DrafterScratch,
+        rotary_position: u64,
+        rows: usize,
+    ) -> Result<(), DrafterError> {
+        self.write_rope_tables_into(
+            &mut scratch.commit_rope_cosine,
+            &mut scratch.commit_rope_sine,
+            rotary_position,
+            rows,
+        )
+    }
+
+    /// Fill the rotary cosine and sine tables for this block's rows.
+    ///
+    /// Row `r` sits at `position + r`, and pair `p` turns by
+    /// `position * theta^(-2p / head_dim)`. The tables are built here rather
+    /// than inside a kernel because the reference builds them once per block and
+    /// shares them across every layer, and because a block forward at a given
+    /// position produces the same table every time, which is what makes a
+    /// rollback replay reproduce the same rotation.
+    fn fill_rope_tables(
+        &self,
+        scratch: &mut DrafterScratch,
+        rotary_position: u64,
+        rows: usize,
+    ) -> Result<(), DrafterError> {
+        self.write_rope_tables_into(
+            &mut scratch.rope_cosine,
+            &mut scratch.rope_sine,
+            rotary_position,
+            rows,
+        )
+    }
+
+    /// The RMS norm a sublayer starts with.
+    ///
+    /// The epsilon is the one the kernels compile, so it is a constant here
+    /// rather than a per-checkpoint field the reference does not read.
+    fn encode_norm(
+        &self,
+        encoder: &Encoder<'_>,
+        weight: &DrafterWeight,
+        rows: usize,
+        input: &Buffer,
+        out: &Buffer,
+    ) -> Result<(), DrafterError> {
+        Ok(encode_rmsnorm(
+            encoder,
+            weight.norm_buffer()?,
+            input,
+            out,
+            self.geometry.hidden,
+            rows,
+        )?)
+    }
+
+    /// Embed the block's input tokens with the target's embedding table.
+    ///
+    /// This is the text model's own `embed_q4`, dispatched against the weight the
+    /// [`TargetVocabulary`] borrows. Sharing the kernel is the point: the drafter
+    /// has no token table of its own and a second copy of the embedding lookup
+    /// would be a second thing that can disagree with the target's.
+    ///
+    /// The tokens are the anchor, the previous walk's proposals and the mask
+    /// filling the last row — the same rows the target verifies. A token id at or
+    /// past the vocabulary is refused here rather than clamped, because a clamped
+    /// id would silently embed some other token.
+    fn encode_embedding(
+        &self,
+        encoder: &Encoder<'_>,
+        vocabulary: &TargetVocabulary<'_>,
+        tokens: &Buffer,
+        out: &Buffer,
+        validated_rows: Option<usize>,
+    ) -> Result<(), DrafterError> {
+        let embed_hidden = vocabulary.embed_hidden();
+        let hidden = self.geometry.hidden;
+        if hidden != embed_hidden {
+            return Err(DrafterError::CaptureShape(format!(
+                "the drafter's hidden width is {hidden} and the target's embedding is \
+                 {embed_hidden} wide",
+            )));
+        }
+        let rows = if let Some(rows) = validated_rows {
+            rows
+        } else {
+            let ids = tokens.read_u32()?;
+            for (index, id) in ids.iter().enumerate() {
+                if *id as usize >= self.geometry.vocab_size {
+                    return Err(DrafterError::BlockTokenOutOfRange {
+                        row: index,
+                        token: *id,
+                        vocab_size: self.geometry.vocab_size,
+                    });
+                }
+            }
+            ids.len()
+        };
+        vocabulary.encode_embed(encoder, tokens, out, rows)
+    }
+
+    /// One projection, using `scratch_partial` as temporary `(x_half, row_sums)`
+    /// workspace for `q4_matmul_skinny_f16` when eligible.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_projection_with_scratch(
+        &self,
+        encoder: &Encoder<'_>,
+        weight: &DrafterWeight,
+        rows: usize,
+        input: &Buffer,
+        out: &Buffer,
+        scratch_partial: &Buffer,
+    ) -> Result<(), DrafterError> {
+        if let DrafterWeight::Q4Affine {
+            packed,
+            scales,
+            biases,
+            out_features,
+            in_features,
+        } = weight
+        {
+            if (metal::nn::Q4_SKINNY_MIN_ROWS..=metal::nn::Q4_SKINNY_MAX_ROWS).contains(&rows)
+                && encoder.device().supports_skinny_qmm()
+                && in_features.is_multiple_of(metal::nn::Q4_GROUP)
+                && *in_features >= metal::nn::Q4_ROW_WIDTH
+            {
+                if let Some((x_half, row_sums)) =
+                    skinny_f16_scratch_views(encoder.device(), scratch_partial, rows, *in_features)
+                {
+                    encode_skinny_f32_to_f16_rowsums(
+                        encoder,
+                        rows,
+                        *in_features,
+                        input,
+                        &x_half,
+                        &row_sums,
+                    )?;
+                    return Ok(encode_q4_matmul_skinny_f16(
+                        encoder,
+                        rows,
+                        *out_features,
+                        *in_features,
+                        &x_half,
+                        &row_sums,
+                        packed,
+                        scales,
+                        biases,
+                        out,
+                    )?);
+                }
+            }
+        }
+        self.encode_projection(encoder, weight, rows, input, out)
+    }
+
+    /// One projection, in whichever representation the checkpoint stored it.
+    fn encode_projection(
+        &self,
+        encoder: &Encoder<'_>,
+        weight: &DrafterWeight,
+        rows: usize,
+        input: &Buffer,
+        out: &Buffer,
+    ) -> Result<(), DrafterError> {
+        self.encode_projection_strided(encoder, weight, rows, input, out, 0, weight.out_features())
+    }
+
+    /// One projection writing at an element offset inside a fused row of width
+    /// `out_stride`.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_projection_strided(
+        &self,
+        encoder: &Encoder<'_>,
+        weight: &DrafterWeight,
+        rows: usize,
+        input: &Buffer,
+        out: &Buffer,
+        out_offset: usize,
+        out_stride: usize,
+    ) -> Result<(), DrafterError> {
+        match weight {
+            DrafterWeight::Fp8Blockwise { .. } => {
+                encode_fp8_strided(encoder, weight, rows, input, out, out_offset, out_stride)
+            }
+            DrafterWeight::Bf16 { .. } => {
+                encode_bf16_strided(encoder, weight, rows, input, out, out_offset, out_stride)
+            }
+            DrafterWeight::Q4Affine {
+                packed,
+                scales,
+                biases,
+                out_features,
+                in_features,
+            } => {
+                if out_offset != 0 || out_stride != *out_features {
+                    return Err(DrafterError::UnexpectedShape {
+                        name: "strided q4 projection".to_string(),
+                        found: vec![out_offset, out_stride],
+                        wanted: vec![0, *out_features],
+                    });
+                }
+                encode_q4_drafter_projection(
+                    encoder,
+                    rows,
+                    *out_features,
+                    *in_features,
+                    input,
+                    packed,
+                    scales,
+                    biases,
+                    out,
+                )
+            }
+            other => Err(DrafterError::UnexpectedShape {
+                name: "projection".to_string(),
+                found: Vec::new(),
+                wanted: vec![other.in_features(), other.out_features()],
+            }),
+        }
+    }
+    /// Project q, k, v, normalize each head, rotate, and attend.
+    ///
+    /// The fused `qkv` row is split in place: the query and key blocks are each
+    /// normalized over their own head dimension by their own per-head norm and
+    /// the value block is left alone, because the reference normalizes the query
+    /// and key only. The rotary then rotates **neighbouring pairs** of head
+    /// dimensions, which is a different convention from the text model's
+    /// rotate-half, so it is a drafter kernel rather than a shared one.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_attention(
+        &self,
+        encoder: &Encoder<'_>,
+        layer: &DrafterLayer,
+        shape: DraftAttentionShape,
+        scratch: &DrafterScratch,
+        context: &DrafterContext,
+        layer_index: usize,
+    ) -> Result<(), DrafterError> {
+        let split = &self.geometry.attention;
+        let key_offset = split.query_dim;
+        let value_offset = split.query_dim + split.kv_dim;
+
+        encode_draft_split_qkv_rope(
+            encoder,
+            shape,
+            &scratch.qkv,
+            layer.q_norm.norm_buffer()?,
+            layer.k_norm.norm_buffer()?,
+            &scratch.rope_cosine,
+            &scratch.rope_sine,
+            &scratch.query,
+            &scratch.block_keys,
+            &scratch.block_values,
+            key_offset,
+            value_offset,
+        )?;
+
+        let ring_keys =
+            context
+                .keys
+                .get(layer_index)
+                .ok_or_else(|| DrafterError::UnexpectedShape {
+                    name: "context key ring".to_string(),
+                    found: vec![context.keys.len()],
+                    wanted: vec![self.geometry.layers],
+                })?;
+        let ring_values =
+            context
+                .values
+                .get(layer_index)
+                .ok_or_else(|| DrafterError::UnexpectedShape {
+                    name: "context value ring".to_string(),
+                    found: vec![context.values.len()],
+                    wanted: vec![self.geometry.layers],
+                })?;
+
+        Ok(encode_draft_attention_bf16(
+            encoder,
+            shape,
+            &scratch.query,
+            ring_keys,
+            ring_values,
+            &scratch.block_keys,
+            &scratch.block_values,
+            &scratch.attention,
+        )?)
+    }
+
+    /// The drafter's logits, over the vocabulary it borrows from the target.
+    ///
+    /// The head is the target's own 4-bit weight, read through the same few-row
+    /// path the target's own block forward uses. A drafter that carried its own
+    /// head would have to re-encode the target's representation, which the
+    /// design boundary forbids, so the borrow is the whole mechanism here.
+    fn encode_vocabulary(
+        &self,
+        encoder: &Encoder<'_>,
+        vocabulary: &TargetVocabulary<'_>,
+        input: &Buffer,
+        out: &Buffer,
+        partial: &Buffer,
+        rows: usize,
+    ) -> Result<(), DrafterError> {
+        let head_in = vocabulary.head_in_features();
+        if head_in != self.geometry.hidden {
+            return Err(DrafterError::UnexpectedShape {
+                name: "vocabulary head".to_string(),
+                found: vec![head_in],
+                wanted: vec![self.geometry.hidden],
+            });
+        }
+        let head_out = vocabulary.head_vocab_size();
+        if head_out == 0 || head_out > self.geometry.vocab_size {
+            return Err(DrafterError::UnexpectedShape {
+                name: "vocabulary head".to_string(),
+                found: vec![head_out],
+                wanted: vec![self.geometry.vocab_size],
+            });
+        }
+        self.active_vocab_size.store(head_out, Ordering::Relaxed);
+        let allow_subset = self.allow_vocab_subset.load(Ordering::Relaxed)
+            && self.geometry.block_size > 2
+            && rows >= 2;
+        if let Some(sub) = self.try_encode_vocabulary_q4_fast(
+            encoder,
+            vocabulary,
+            input,
+            out,
+            partial,
+            rows,
+            allow_subset,
+        )? {
+            self.active_subset_leading
+                .store(sub.leading_cols, Ordering::Relaxed);
+            return Ok(());
+        }
+        self.active_subset_leading.store(0, Ordering::Relaxed);
+        vocabulary.encode_head(encoder, rows, input, partial, out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_encode_vocabulary_q4_fast(
+        &self,
+        encoder: &Encoder<'_>,
+        vocabulary: &TargetVocabulary<'_>,
+        input: &Buffer,
+        out: &Buffer,
+        workspace: &Buffer,
+        rows: usize,
+        want_subset: bool,
+    ) -> Result<Option<SelectVocabSubset>, DrafterError> {
+        let Some(head) = vocabulary.q4_direct_head() else {
+            return Ok(None);
+        };
+        let Some((packed, scales, biases)) = head.q4_buffers() else {
+            return Ok(None);
+        };
+        let in_features = head.in_features();
+        if in_features != self.geometry.hidden || !in_features.is_multiple_of(metal::nn::Q4_GROUP) {
+            return Ok(None);
+        }
+        let head_out = vocabulary.head_vocab_size();
+        let can_subset = want_subset
+            && !dflash_full_vocab_forced()
+            && self.geometry.vocab_size == QWEN_DRAFT_VOCAB_FULL
+            && head_out == QWEN_DRAFT_VOCAB_FULL
+            && self.config.final_logit_softcapping.is_none();
+
+        let device = encoder.device();
+        let max_skinny_rows = if encoder.supports_tensor_matmul() {
+            metal::nn::Q4_ROW_MAX_TOKENS
+        } else {
+            metal::nn::Q4_SKINNY_MAX_ROWS
+        };
+
+        if can_subset {
+            let lead_rows = QWEN_DRAFT_VOCAB_LEADING;
+            let trail_start = QWEN_DRAFT_VOCAB_TRAILING_START;
+            let trail_rows = QWEN_DRAFT_VOCAB_FULL - QWEN_DRAFT_VOCAB_TRAILING_START;
+            let packed_row = (in_features / 8) * 4;
+            let aux_row = (in_features / metal::nn::Q4_GROUP) * 2;
+
+            let lead_p = packed.byte_slice(0, lead_rows * packed_row)?;
+            let lead_s = scales.byte_slice(0, lead_rows * aux_row)?;
+            let lead_b = biases.byte_slice(0, lead_rows * aux_row)?;
+            let trail_p = packed.byte_slice(trail_start * packed_row, trail_rows * packed_row)?;
+            let trail_s = scales.byte_slice(trail_start * aux_row, trail_rows * aux_row)?;
+            let trail_b = biases.byte_slice(trail_start * aux_row, trail_rows * aux_row)?;
+
+            let lead_bytes = rows * lead_rows * 4;
+            let trail_bytes = rows * trail_rows * 4;
+            if out.len() < lead_bytes + trail_bytes {
+                return Ok(None);
+            }
+            let out_lead = device.buffer_view(out, 0, lead_bytes)?;
+            let out_trail = device.buffer_view(out, lead_bytes, trail_bytes)?;
+            let subset = SelectVocabSubset {
+                leading_cols: lead_rows,
+                trailing_start: trail_start,
+                trailing_cols: trail_rows,
+            };
+
+            if rows >= DRAFTER_W4A8_MIN_ROWS
+                && encoder.supports_w4a8_tensor_matmul()
+                && in_features >= W4A8_MIN_IN_FEATURES
+            {
+                if let Some((x_codes, x_scales)) =
+                    w4a8_scratch_views(device, workspace, rows, in_features)
+                {
+                    let s_lead = TensorMatmulShape::new(rows, lead_rows, in_features)?;
+                    let s_trail = TensorMatmulShape::new(rows, trail_rows, in_features)?;
+                    encode_f32_to_i8_g64(encoder, rows, in_features, input, &x_codes, &x_scales)?;
+                    encode_q4_matmul_tensor_w4a8_i8(
+                        encoder, s_lead, &x_codes, &x_scales, &lead_p, &lead_s, &lead_b, &out_lead,
+                    )?;
+                    encode_q4_matmul_tensor_w4a8_i8(
+                        encoder, s_trail, &x_codes, &x_scales, &trail_p, &trail_s, &trail_b,
+                        &out_trail,
+                    )?;
+                    return Ok(Some(subset));
+                }
+            }
+
+            if rows > max_skinny_rows && encoder.supports_tensor_matmul() {
+                let need_half = q4_tensor_padded_rows(rows) * in_features * 2;
+                if workspace.len() >= need_half {
+                    let x_half = device.buffer_view(workspace, 0, need_half)?;
+                    let s_lead = TensorMatmulShape::new(rows, lead_rows, in_features)?;
+                    let s_trail = TensorMatmulShape::new(rows, trail_rows, in_features)?;
+                    encode_f32_to_f16(encoder, input, &x_half, rows, in_features)?;
+                    encode_q4_matmul_tensor_f16(
+                        encoder, s_lead, &x_half, &lead_p, &lead_s, &lead_b, &out_lead,
+                    )?;
+                    encode_q4_matmul_tensor_f16(
+                        encoder, s_trail, &x_half, &trail_p, &trail_s, &trail_b, &out_trail,
+                    )?;
+                    return Ok(Some(subset));
+                }
+            }
+
+            if (metal::nn::Q4_SKINNY_MIN_ROWS..=max_skinny_rows).contains(&rows)
+                && device.supports_skinny_qmm()
+                && in_features >= metal::nn::Q4_ROW_WIDTH
+            {
+                if let Some((x_half, row_sums)) =
+                    skinny_f16_scratch_views(device, workspace, rows, in_features)
+                {
+                    encode_skinny_f32_to_f16_rowsums(
+                        encoder,
+                        rows,
+                        in_features,
+                        input,
+                        &x_half,
+                        &row_sums,
+                    )?;
+                    encode_q4_matmul_skinny_f16(
+                        encoder,
+                        rows,
+                        lead_rows,
+                        in_features,
+                        &x_half,
+                        &row_sums,
+                        &lead_p,
+                        &lead_s,
+                        &lead_b,
+                        &out_lead,
+                    )?;
+                    encode_q4_matmul_skinny_f16(
+                        encoder,
+                        rows,
+                        trail_rows,
+                        in_features,
+                        &x_half,
+                        &row_sums,
+                        &trail_p,
+                        &trail_s,
+                        &trail_b,
+                        &out_trail,
+                    )?;
+                    return Ok(Some(subset));
+                }
+            }
+        }
+
+        // Full-vocabulary W4A8 fast path for `rows >= 33` on Apple10 when subset is inactive.
+        if rows >= DRAFTER_W4A8_MIN_ROWS
+            && encoder.supports_w4a8_tensor_matmul()
+            && head_out > W4A8_MAX_EXACT_OUT_FEATURES
+            && in_features >= W4A8_MIN_IN_FEATURES
+        {
+            if let Some((x_codes, x_scales)) =
+                w4a8_scratch_views(device, workspace, rows, in_features)
+            {
+                let shape = TensorMatmulShape::new(rows, head_out, in_features)?;
+                encode_q4_matmul_tensor_w4a8(
+                    encoder, shape, input, &x_codes, &x_scales, packed, scales, biases, out,
+                )?;
+                return Ok(Some(SelectVocabSubset {
+                    leading_cols: head_out,
+                    trailing_start: 0,
+                    trailing_cols: 0,
+                }));
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// The selector's device geometry, which the kernels dispatch with.
+    ///
+    /// The positions are the block's rows after the anchor, so a block of eight
+    /// walks seven, and the vocabulary is the one the drafter borrows.
+    pub fn select_geometry(&self) -> Result<SelectGeometry, DrafterError> {
+        Ok(SelectGeometry::new(
+            self.selector.positions,
+            self.selector.candidates,
+            self.selector.rank,
+            self.geometry.vocab_size,
+        )?)
+    }
+
+    fn encode_select_candidates_and_edges(
+        &self,
+        encoder: &Encoder<'_>,
+        scratch: &DrafterScratch,
+    ) -> Result<SelectGeometry, DrafterError> {
+        let weights = self.weights.as_ref().ok_or(DrafterError::NotUploaded)?;
+        let edge_geometry = self.select_geometry()?;
+        let subset_lead = self.active_subset_leading.load(Ordering::Relaxed);
+        if subset_lead == QWEN_DRAFT_VOCAB_LEADING && self.geometry.block_size > 2 {
+            let positions = self.selector.positions;
+            let trail_rows = QWEN_DRAFT_VOCAB_FULL - QWEN_DRAFT_VOCAB_TRAILING_START;
+            let lead_bytes = positions * subset_lead * 4;
+            let trail_bytes = positions * trail_rows * 4;
+            let logits_lead = encoder
+                .device()
+                .buffer_view(&scratch.logits, 0, lead_bytes)?;
+            let logits_tail =
+                encoder
+                    .device()
+                    .buffer_view(&scratch.logits, lead_bytes, trail_bytes)?;
+            encode_select_candidates_subset(
+                encoder,
+                edge_geometry,
+                Some(SelectVocabSubset {
+                    leading_cols: subset_lead,
+                    trailing_start: QWEN_DRAFT_VOCAB_TRAILING_START,
+                    trailing_cols: trail_rows,
+                }),
+                &logits_lead,
+                &logits_tail,
+                &scratch.select_ids,
+                &scratch.select_unary,
+            )?;
+        } else {
+            let valid_vocab = self
+                .active_vocab_size
+                .load(Ordering::Relaxed)
+                .clamp(1, self.geometry.vocab_size);
+            let cand_geometry = SelectGeometry::new(
+                self.selector.positions,
+                self.selector.candidates,
+                self.selector.rank,
+                valid_vocab,
+            )?;
+
+            // When `block_size == 2` (`positions == 1`), `forward` projected both
+            // rows into `scratch.logits`, so row 1 holds the single mask slot.
+            let logits_view;
+            let logits_for_select = if self.geometry.block_size == 2 {
+                logits_view = scratch.logits.f32_rows(1, 1, cand_geometry.vocab_size)?;
+                &logits_view
+            } else {
+                &scratch.logits
+            };
+            encode_select_candidates(
+                encoder,
+                cand_geometry,
+                logits_for_select,
+                &scratch.select_ids,
+                &scratch.select_unary,
+            )?;
+        }
+        encode_select_edges(
+            encoder,
+            edge_geometry,
+            &scratch.select_ids,
+            &scratch.tokens,
+            &scratch.select_unary,
+            &scratch.select_pairs,
+            &scratch.selector_hidden,
+            &weights.predecessor_codebook,
+            &weights.successor_codebook,
+        )?;
+        Ok(edge_geometry)
+    }
+
+    fn softcap_mode_u32(&self) -> u32 {
+        match self.config.selector_softcap_mode {
+            SelectorSoftcapMode::BeforeCorrection => 0,
+            SelectorSoftcapMode::AfterCorrection => 1,
+        }
+    }
+
+    pub fn select(
+        &self,
+        encoder: &Encoder<'_>,
+        scratch: &DrafterScratch,
+        gate: WalkGate,
+    ) -> Result<(), DrafterError> {
+        self.select_with_gate(encoder, scratch, gate, false)
+    }
+
+    /// Dispatch candidate top-k, pair edge scoring, and GPU greedy lattice walk
+    /// (including checkpoint `final_logit_softcapping` and optional `cumulative_gate`).
+    pub fn select_with_gate(
+        &self,
+        encoder: &Encoder<'_>,
+        scratch: &DrafterScratch,
+        gate: WalkGate,
+        cumulative_gate: bool,
+    ) -> Result<(), DrafterError> {
+        if self.uzu.is_some() {
+            let uzu_s = scratch.uzu.as_ref().ok_or(DrafterError::NotUploaded)?;
+            let lookahead = self.geometry.block_size.saturating_sub(1);
+            metal::dflash::encode_top_k_pool(
+                encoder,
+                lookahead,
+                self.geometry.vocab_size,
+                16,
+                &scratch.logits,
+                &uzu_s.candidate_pool_ids,
+                &uzu_s.candidate_pool_logits,
+            )?;
+            return Ok(());
+        }
+        self.last_walk_gate_bits
+            .store(gate.threshold_bits(), Ordering::Relaxed);
+        self.last_walk_cumulative
+            .store(cumulative_gate, Ordering::Relaxed);
+        let geometry = self.encode_select_candidates_and_edges(encoder, scratch)?;
+        Ok(encode_select_walk_configured(
+            encoder,
+            geometry,
+            &scratch.select_ids,
+            &scratch.select_unary,
+            &scratch.select_pairs,
+            &scratch.select_tokens,
+            &scratch.select_confidence,
+            &scratch.select_count,
+            gate,
+            self.config.final_logit_softcapping,
+            self.softcap_mode_u32(),
+            cumulative_gate,
+        )?)
+    }
+
+    /// Read back only the compact proposed token slice produced by [`Self::select`]
+    /// or [`Self::select_with_gate`] (`4` bytes of `select_count` + `4 * written`
+    /// bytes of `select_tokens`), skipping `ids`/`unary`/`pairs`/`confidence` readbacks.
+    pub fn read_selected_tokens(&self, scratch: &DrafterScratch) -> Result<Vec<u32>, DrafterError> {
+        if let Some(uzu) = self.uzu.as_ref() {
+            let lookahead = self.geometry.block_size.saturating_sub(1);
+            return uzu.readback_argmax_chain(scratch, lookahead);
+        }
+        let positions = self.selector.positions;
+        let count = scratch.select_count.read_u32()?;
+        let written = count[0] as usize;
+        if written > positions {
+            return Err(DrafterError::WalkCount { written, positions });
+        }
+        if written == 0 {
+            return Ok(Vec::new());
+        }
+        let raw = scratch.select_tokens.read_range(0, written * 4)?;
+        Ok(raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect())
+    }
+
+    /// Dispatch candidate top-k and pair edge scoring for host best-first tree
+    /// construction, omitting the linear-chain `dflash_select_walk` kernel.
+    ///
+    /// Callers fusing deferred context commit, [`Self::forward`], and tree
+    /// drafting into one compute encoder invoke this instead of [`Self::select`],
+    /// finish the encoder, and then call [`Self::read_draft_tree`].
+    pub fn select_tree_scores(
+        &self,
+        encoder: &Encoder<'_>,
+        scratch: &DrafterScratch,
+    ) -> Result<(), DrafterError> {
+        self.encode_select_candidates_and_edges(encoder, scratch)?;
+        Ok(())
+    }
+
+    /// Encode deferred context commit (including Weaver's final-layer anchor hidden
+    /// capture), `draft_model` forward, candidate pool top-K, and all `Weaver` rounds
+    /// into one Metal command buffer, then linearize the resulting tree on the host.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_and_draft_uzu_tree(
+        &self,
+        scratch: &mut DrafterScratch,
+        context: &mut DrafterContext,
+        plan: Option<&qwen3_5::CapturePlan>,
+        pending_commit: Option<(usize, u64)>,
+        vocabulary: &TargetVocabulary<'_>,
+        anchor: u32,
+        rotary_position: u64,
+        max_nodes: usize,
+        max_budget_cap: usize,
+    ) -> Result<DraftTree, DrafterError> {
+        let uzu = self.uzu.as_ref().ok_or(DrafterError::NotUploaded)?;
+        let device = vocabulary.device();
+        uzu.flush_staged(device, context, &self.geometry, &self.rope_inv_freq)?;
+        let shape = uzu.select_shape_with_budget_cap(device, max_nodes, max_budget_cap);
+        let dflash_depth = shape
+            .dflash_depth_override
+            .unwrap_or(self.geometry.block_size)
+            .clamp(2, self.geometry.block_size);
+
+        if let Some((commit_rows, commit_rotary)) = pending_commit {
+            self.prepare_commit_rope_tables(scratch, commit_rotary, commit_rows)?;
+        }
+        self.fill_rope_tables(scratch, rotary_position, dflash_depth)?;
+        let _ = scratch.validated_token_rows.take();
+
+        let encoder = device.encode()?;
+        let outcome = (|| -> Result<(), DrafterError> {
+            if let Some((commit_rows, _)) = pending_commit {
+                let cap_plan = plan.ok_or_else(|| {
+                    DrafterError::CaptureShape(
+                        "deferred draft commit requires a target capture plan".to_string(),
+                    )
+                })?;
+                let ring_slot_base = context.committed;
+                let commit_shape = DraftAttentionShape::new(
+                    commit_rows,
+                    self.geometry.attention.query_heads,
+                    self.geometry.attention.kv_heads,
+                    self.geometry.attention.head_dim,
+                    self.geometry.sliding_window,
+                    context.context_rows(&self.geometry),
+                )?;
+                let wrote_anchor = uzu.gather_capture_slots_at(
+                    &encoder,
+                    scratch,
+                    context.target_anchor_hidden.as_ref(),
+                    &self.geometry,
+                    cap_plan.layers(),
+                    cap_plan.width(),
+                    cap_plan.rows(),
+                    cap_plan.slots(),
+                    0,
+                    commit_rows,
+                )?;
+                if wrote_anchor {
+                    context.has_target_anchor = true;
+                }
+                uzu.commit_context_with_rope(
+                    &encoder,
+                    scratch,
+                    context,
+                    &self.geometry,
+                    commit_shape,
+                    &scratch.commit_rope_cosine,
+                    &scratch.commit_rope_sine,
+                    ring_slot_base,
+                    commit_rows,
+                )?;
+            }
+            uzu.encode_draft_forward(
+                &encoder,
+                scratch,
+                context,
+                &self.geometry,
+                vocabulary,
+                dflash_depth,
+            )?;
+            uzu.encode_weaver_or_argmax(
+                &encoder,
+                scratch,
+                context,
+                &self.geometry,
+                vocabulary,
+                &shape,
+                dflash_depth,
+            )
+        })();
+        let closed = encoder.finish();
+        outcome?;
+        closed?;
+
+        uzu.readback_tree(scratch, anchor, &shape, dflash_depth)
+    }
+
+    /// Read back only the compact post-selector candidate and score buffers
+    /// (`select_ids`, `select_unary`, `select_pairs`) and build a [`DraftTree`]
+    /// on the host via [`best_first_tree`].
+    ///
+    /// Full vocabulary logits (`scratch.logits`) never cross the device boundary.
+    pub fn read_draft_tree(
+        &self,
+        scratch: &DrafterScratch,
+        anchor: u32,
+        max_nodes: usize,
+    ) -> Result<DraftTree, DrafterError> {
+        let geometry = self.selector;
+        let slots = geometry.positions;
+        let top_k = geometry.candidates;
+        let ids = scratch.select_ids.read_u32()?;
+        let unary = scratch.select_unary.read_f32()?;
+        let pairs = scratch.select_pairs.read_f32()?;
+        let scores = combine_selector_scores_with_softcap(
+            &unary,
+            &pairs,
+            slots,
+            top_k,
+            self.config.final_logit_softcapping,
+            self.config.selector_softcap_mode,
+        );
+        Ok(best_first_tree(
+            anchor,
+            &ids,
+            &scores,
+            slots,
+            top_k,
+            max_nodes.min(slots * top_k),
+        ))
+    }
+
+    /// Read back only the compact post-selector buffers (`select_ids`,
+    /// `select_unary`, `select_pairs`) and build a calibrated [`ScoredDraftTree`]
+    /// joined with optional suffix-lookup proposals (`lookup`).
+    pub fn read_scored_draft_tree(
+        &self,
+        scratch: &DrafterScratch,
+        anchor: u32,
+        max_nodes: usize,
+        calibration: AcceptanceCalibration,
+        lookup: Option<LookupChain<'_>>,
+    ) -> Result<ScoredDraftTree, DrafterError> {
+        let geometry = self.selector;
+        let slots = geometry.positions;
+        let top_k = geometry.candidates;
+        let ids = scratch.select_ids.read_u32()?;
+        let unary = scratch.select_unary.read_f32()?;
+        let pairs = scratch.select_pairs.read_f32()?;
+        let scores = combine_selector_scores_with_softcap(
+            &unary,
+            &pairs,
+            slots,
+            top_k,
+            self.config.final_logit_softcapping,
+            self.config.selector_softcap_mode,
+        );
+        let cap_limit = (slots * top_k).max(lookup.map_or(0, |l| l.proposals.len()));
+        Ok(best_first_scored_tree_with_lookup(
+            anchor,
+            &ids,
+            &scores,
+            slots,
+            top_k,
+            max_nodes.min(cap_limit),
+            calibration,
+            lookup,
+        ))
+    }
+
+    /// Run one drafter block forward plus candidate/edge scoring in a single
+    /// encoder sync, read back only the compact post-selector buffers, and
+    /// construct an equal-width best-first [`DraftTree`].
+    ///
+    /// `tokens` has length `block_size` with `tokens[0]` as the anchor token.
+    /// Full vocabulary logits are never read back to host memory.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_tree(
+        &self,
+        scratch: &mut DrafterScratch,
+        context: &DrafterContext,
+        vocabulary: &TargetVocabulary<'_>,
+        tokens: &[u32],
+        rotary_position: u64,
+        max_nodes: usize,
+    ) -> Result<DraftTree, DrafterError> {
+        let block = self.geometry.block_size;
+        if tokens.len() != block {
+            return Err(DrafterError::UnexpectedShape {
+                name: "draft_tree tokens".to_string(),
+                found: vec![tokens.len()],
+                wanted: vec![block],
+            });
+        }
+        scratch.write_validated_tokens(tokens, self.geometry.vocab_size)?;
+        let encoder = vocabulary.device().encode()?;
+        let outcome = self
+            .forward(
+                &encoder,
+                scratch,
+                context,
+                vocabulary,
+                rotary_position,
+                block,
+            )
+            .and_then(|()| self.select_tree_scores(&encoder, scratch));
+        let closed = encoder.finish();
+        outcome?;
+        closed?;
+        self.read_draft_tree(scratch, tokens[0], max_nodes)
+    }
+
+    /// Read the walk's compact result back and pair it with the candidate rows.
+    ///
+    /// `tokens` and `confidence` come back **truncated to the walk's own count**,
+    /// which is the single `u32` the walk wrote. The gate stops the walk partway
+    /// and the buffer's tail keeps whatever was there, so the count is what says
+    /// how many proposals exist; reading the whole buffer would hand the caller
+    /// stale ids as though they were fresh.
+    ///
+    /// The candidate ids and scores are read because [`Walk::run`] needs them to
+    /// reproduce the same proposals the device walk produced, and to check them
+    /// against it. They are the fixture path: production consumes `tokens`
+    /// directly via [`Self::read_selected_tokens`] and does not need them. The
+    /// logits are never read — a caller that wanted them would have to pull the
+    /// whole vocabulary across the boundary, which is what this function exists
+    /// to avoid.
+    pub fn read_selection(
+        &self,
+        scratch: &DrafterScratch,
+    ) -> Result<SelectorReadback, DrafterError> {
+        let geometry = self.selector;
+        let wanted = geometry.candidate_row_len();
+        let pairs = geometry.pair_row_len();
+
+        let ids = scratch.select_ids.read_u32()?;
+        let unary = scratch.select_unary.read_f32()?;
+        let pairs_raw = scratch.select_pairs.read_f32()?;
+        let tokens = scratch.select_tokens.read_u32()?;
+        let confidence = scratch.select_confidence.read_f32()?;
+        let count = scratch.select_count.read_u32()?;
+
+        // The walk wrote at most `positions` entries and reports how many. A
+        // count past that would be a kernel writing outside its own grid, so it
+        // is refused rather than clamped: clamping would turn a broken dispatch
+        // into proposals that look merely short.
+        let written = count[0] as usize;
+        if written > geometry.positions {
+            return Err(DrafterError::WalkCount {
+                written,
+                positions: geometry.positions,
+            });
+        }
+        let mut positions = Vec::with_capacity(geometry.positions);
+        for index in 0..geometry.positions {
+            let start = index * wanted;
+            positions.push(PositionCandidates {
+                ids: ids[start..start + wanted].to_vec(),
+                unary: unary[start..start + wanted].to_vec(),
+                pairs: pairs_raw[index * pairs..(index + 1) * pairs].to_vec(),
+            });
+        }
+        let _ = ConfidenceGate::stopping_at;
+        Ok(SelectorReadback {
+            positions,
+            tokens: tokens[..written].to_vec(),
+            confidence: confidence[..written].to_vec(),
+        })
+    }
+
+    /// A one-thread walk over this drafter's candidate scores.
+    ///
+    /// This is the entry point T5's verification and T6's block loop call: it
+    /// consumes the compact `[positions]` per-position candidate and pair
+    /// buffers the three selector kernels produced, and returns the proposals
+    /// as host token ids. Nothing else crosses the device boundary.
+    pub fn propose(
+        &self,
+        walk: &Walk,
+        anchor: u32,
+        positions: &[PositionCandidates],
+    ) -> Result<Selection, DrafterError> {
+        Ok(walk.run(anchor, positions)?)
+    }
+}
+
+fn align16(bytes: usize) -> usize {
+    bytes.div_ceil(16) * 16
+}
+
+/// Deferred target-capture slice parameters for one [`DrafterContext`].
+#[derive(Debug, Clone, Copy)]
+pub struct PendingCommitSpec {
+    pub slot_row_offset: usize,
+    pub rows: usize,
+    pub rotary_base: u64,
+}
+
+/// Deferred target-capture slice queued for one non-drafting lane's [`DrafterContext`].
+pub struct BatchContextCommit<'a> {
+    pub context: &'a mut DrafterContext,
+    pub commit: PendingCommitSpec,
+}
+
+/// Input specification for one lane in a multi-lane batched drafter forward.
+pub struct BatchDraftLane<'a> {
+    pub context: &'a mut DrafterContext,
+    pub pending_commit: Option<PendingCommitSpec>,
+    pub tokens: &'a [u32],
+    pub rotary_position: u64,
+    pub allow_vocab_subset: bool,
+}
+
+/// Reusable multi-lane scratch buffers for [`Drafter::commit_and_draft_trees_batch`]
+/// and [`Drafter::commit_and_draft_chains_batch`].
+///
+/// Sized for `max_lanes * block_size` rows so all linear projections, norms,
+/// RoPE rotations, and `lm_head` read the drafter and borrowed head weights
+/// once across all active lanes while keeping `workspace` compact (`~3.2 MiB`
+/// on 27B instead of per-row `FewRow` partials).
+pub struct DrafterBatchScratch {
+    max_lanes: usize,
+    max_rows: usize,
+    ids_stride: usize,
+    unary_stride: usize,
+    pairs_stride: usize,
+    tokens_out_stride: usize,
+    count_stride: usize,
+    pub hidden: [Buffer; 2],
+    pub normalized: Buffer,
+    pub dynamic: Buffer,
+    pub convolved: Buffer,
+    pub qkv: Buffer,
+    pub query: Buffer,
+    pub block_keys: Buffer,
+    pub block_values: Buffer,
+    pub attention: Buffer,
+    pub projected: Buffer,
+    pub residual: Buffer,
+    pub intermediate: Buffer,
+    pub capture: Buffer,
+    pub tokens: Buffer,
+    pub committed: Buffer,
+    pub final_hidden: Buffer,
+    pub logits: Buffer,
+    pub workspace: Buffer,
+    pub selector_hidden: Buffer,
+    pub rope_cosine: Buffer,
+    pub rope_sine: Buffer,
+    pub commit_rope_cosine: Buffer,
+    pub commit_rope_sine: Buffer,
+    pub select_ids: Buffer,
+    pub select_unary: Buffer,
+    pub select_pairs: Buffer,
+    pub select_tokens: Buffer,
+    pub select_count: Buffer,
+    pub select_confidence: Buffer,
+}
+
+impl fmt::Debug for DrafterBatchScratch {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "DrafterBatchScratch {{ max_lanes: {}, max_rows: {} }}",
+            self.max_lanes, self.max_rows
+        )
+    }
+}
+
+impl DrafterBatchScratch {
+    pub fn new(
+        device: &Device,
+        geometry: &DrafterGeometry,
+        selector: SelectorGeometry,
+        max_lanes: usize,
+    ) -> Result<Self, DrafterError> {
+        let max_lanes = max_lanes.max(2);
+        let select = SelectGeometry::new(
+            selector.positions,
+            selector.candidates,
+            selector.rank,
+            geometry.vocab_size,
+        )?;
+        let rows = max_lanes * geometry.block_size;
+        let hidden = geometry.hidden;
+        let attention = &geometry.attention;
+        let capture_width = geometry.capture_layers * hidden;
+        let hidden_bytes = allocation(rows * hidden * 4);
+        let reused_bytes = allocation(rows * geometry.intermediate.max(hidden) * 4);
+        let rope_bytes = allocation(rows * attention.rope_pairs() * 4);
+
+        let max_in = capture_width.max(geometry.intermediate).max(hidden);
+        let padded_tensor_rows = q4_tensor_padded_rows(rows).max(rows.div_ceil(64) * 64);
+        let tensor_half_bytes = padded_tensor_rows * max_in * 2;
+        let skinny_bytes =
+            align16(skinny_padded_rows(16) * max_in * 2) + skinny_row_sums_bytes(max_in);
+        let w4a8_bytes = align16(w4a8_codes_bytes(rows, max_in)) + w4a8_scales_bytes(rows, max_in);
+        let workspace_bytes = allocation(tensor_half_bytes.max(skinny_bytes).max(w4a8_bytes));
+
+        let ids_stride = align16(select.ids_bytes());
+        let unary_stride = align16(select.unary_bytes());
+        let pairs_stride = align16(select.pairs_bytes());
+        let tokens_out_stride = align16(select.tokens_bytes());
+        let count_stride = 16usize;
+
+        Ok(Self {
+            max_lanes,
+            max_rows: rows,
+            ids_stride,
+            unary_stride,
+            pairs_stride,
+            tokens_out_stride,
+            count_stride,
+            hidden: [device.buffer(hidden_bytes)?, device.buffer(hidden_bytes)?],
+            normalized: device.buffer(hidden_bytes)?,
+            dynamic: device.buffer(allocation(rows * geometry.dynamic_width() * 4))?,
+            convolved: device.buffer(reused_bytes)?,
+            qkv: device.buffer(allocation(rows * attention.qkv_width() * 4))?,
+            query: device.buffer(allocation(rows * attention.query_dim * 4))?,
+            block_keys: device.buffer(allocation(rows * attention.kv_dim * 4))?,
+            block_values: device.buffer(allocation(rows * attention.kv_dim * 4))?,
+            attention: device.buffer(allocation(rows * attention.query_dim * 4))?,
+            projected: device.buffer(reused_bytes)?,
+            residual: device.buffer(hidden_bytes)?,
+            intermediate: device.buffer(allocation(rows * geometry.intermediate * 4))?,
+            capture: device.buffer(allocation(rows * capture_width * 4))?,
+            tokens: device.buffer(allocation(rows * 4))?,
+            committed: device.buffer(hidden_bytes)?,
+            final_hidden: device.buffer(hidden_bytes)?,
+            logits: device.buffer(allocation(rows * geometry.vocab_size * 4))?,
+            workspace: device.buffer(workspace_bytes)?,
+            selector_hidden: device.buffer(allocation(rows * selector.rank * 4))?,
+            rope_cosine: device.buffer(rope_bytes)?,
+            rope_sine: device.buffer(rope_bytes)?,
+            commit_rope_cosine: device.buffer(rope_bytes)?,
+            commit_rope_sine: device.buffer(rope_bytes)?,
+            select_ids: device.buffer(allocation(max_lanes * ids_stride))?,
+            select_unary: device.buffer(allocation(max_lanes * unary_stride))?,
+            select_pairs: device.buffer(allocation(max_lanes * pairs_stride))?,
+            select_tokens: device.buffer(allocation(max_lanes * tokens_out_stride))?,
+            select_count: device.buffer(allocation(max_lanes * count_stride))?,
+            select_confidence: device.buffer(allocation(max_lanes * tokens_out_stride))?,
+        })
+    }
+
+    pub fn ensure_lanes(
+        &mut self,
+        device: &Device,
+        geometry: &DrafterGeometry,
+        selector: SelectorGeometry,
+        needed_lanes: usize,
+    ) -> Result<(), DrafterError> {
+        if needed_lanes > self.max_lanes {
+            *self = Self::new(device, geometry, selector, needed_lanes)?;
+        }
+        Ok(())
+    }
+
+    pub fn resident_bytes(&self) -> usize {
+        self.hidden[0].len()
+            + self.hidden[1].len()
+            + self.normalized.len()
+            + self.dynamic.len()
+            + self.convolved.len()
+            + self.qkv.len()
+            + self.query.len()
+            + self.block_keys.len()
+            + self.block_values.len()
+            + self.attention.len()
+            + self.projected.len()
+            + self.residual.len()
+            + self.intermediate.len()
+            + self.capture.len()
+            + self.tokens.len()
+            + self.committed.len()
+            + self.final_hidden.len()
+            + self.logits.len()
+            + self.workspace.len()
+            + self.selector_hidden.len()
+            + self.rope_cosine.len()
+            + self.rope_sine.len()
+            + self.commit_rope_cosine.len()
+            + self.commit_rope_sine.len()
+            + self.select_ids.len()
+            + self.select_unary.len()
+            + self.select_pairs.len()
+            + self.select_tokens.len()
+            + self.select_count.len()
+            + self.select_confidence.len()
+    }
+}
+
+impl Drafter {
+    /// Flush deferred target-capture commits across multiple lanes in one Metal
+    /// command buffer, batching `capture_projection`, `hidden_norm`, and per-layer
+    /// `kv_fused` projections across all surviving rows.
+    pub fn flush_commits_batch(
+        &self,
+        device: &Device,
+        batch: &mut DrafterBatchScratch,
+        plan: &qwen3_5::CapturePlan,
+        commits: &mut [BatchContextCommit<'_>],
+    ) -> Result<(), DrafterError> {
+        let total_commit_rows: usize = commits.iter().map(|c| c.commit.rows).sum();
+        if total_commit_rows == 0 {
+            return Ok(());
+        }
+        let block = self.geometry.block_size.max(1);
+        let needed_lanes = total_commit_rows.div_ceil(block).max(2);
+        batch.ensure_lanes(device, &self.geometry, self.selector, needed_lanes)?;
+        self.prepare_commit_batch_rope(batch, commits, &[])?;
+        let encoder = device.encode()?;
+        let outcome = self.encode_commit_batch(&encoder, batch, plan, commits, &mut []);
+        let closed = encoder.finish();
+        outcome?;
+        closed?;
+        Ok(())
+    }
+
+    /// Execute deferred context commits across `extra_commits` and `lanes` plus
+    /// batched multi-lane DFlash2 forward and candidate/edge scoring across `lanes`
+    /// in **one** Metal command buffer, returning per-lane `(cand_ids, edge_scores)`.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_and_read_batch_tree_scores(
+        &self,
+        batch: &mut DrafterBatchScratch,
+        plan: Option<&qwen3_5::CapturePlan>,
+        extra_commits: &mut [BatchContextCommit<'_>],
+        lanes: &mut [BatchDraftLane<'_>],
+        vocabulary: &TargetVocabulary<'_>,
+        active_slots: usize,
+        caller: &str,
+    ) -> Result<BatchTreeScores, DrafterError> {
+        let num_lanes = lanes.len();
+        let device = vocabulary.device();
+        let block = self.geometry.block_size;
+        let total_commit_rows: usize = extra_commits.iter().map(|c| c.commit.rows).sum::<usize>()
+            + lanes
+                .iter()
+                .filter_map(|l| l.pending_commit.map(|c| c.rows))
+                .sum::<usize>();
+        let needed_lanes = num_lanes
+            .max(total_commit_rows.div_ceil(block.max(1)))
+            .max(2);
+        batch.ensure_lanes(device, &self.geometry, self.selector, needed_lanes)?;
+
+        if total_commit_rows > 0 {
+            self.prepare_commit_batch_rope(batch, extra_commits, lanes)?;
+        }
+        self.prepare_forward_batch_inputs(batch, lanes)?;
+        let cand_vocab = vocabulary
+            .head_vocab_size()
+            .clamp(1, self.geometry.vocab_size);
+        let cand_geom = SelectGeometry::new(
+            active_slots,
+            self.selector.candidates,
+            self.selector.rank,
+            cand_vocab,
+        )?;
+        let select_geom = SelectGeometry::new(
+            active_slots,
+            self.selector.candidates,
+            self.selector.rank,
+            self.geometry.vocab_size,
+        )?;
+        let weights = self.weights.as_ref().ok_or(DrafterError::NotUploaded)?;
+
+        let encoder = device.encode()?;
+        let outcome = (|| -> Result<(), DrafterError> {
+            if total_commit_rows > 0 {
+                let capture_plan = plan.ok_or_else(|| {
+                    DrafterError::CaptureShape(format!(
+                        "{caller}: batched deferred draft commit requires a target capture plan"
+                    ))
+                })?;
+                self.encode_commit_batch(&encoder, batch, capture_plan, extra_commits, lanes)?;
+            }
+            let subset =
+                self.encode_forward_batch(&encoder, batch, lanes, vocabulary, active_slots)?;
+            let total_pos = num_lanes * active_slots;
+            if let Some(sub) = subset.filter(|s| s.trailing_cols > 0) {
+                let lead_bytes = total_pos * sub.leading_cols * 4;
+                let trail_bytes = total_pos * sub.trailing_cols * 4;
+                let logits_lead = device.buffer_view(&batch.logits, 0, lead_bytes)?;
+                let logits_tail = device.buffer_view(&batch.logits, lead_bytes, trail_bytes)?;
+                encode_select_candidates_batch(
+                    &encoder,
+                    select_geom,
+                    num_lanes,
+                    Some(sub),
+                    &logits_lead,
+                    &logits_tail,
+                    &batch.select_ids,
+                    batch.ids_stride / 4,
+                    &batch.select_unary,
+                    batch.unary_stride / 4,
+                )?;
+            } else {
+                encode_select_candidates_batch(
+                    &encoder,
+                    cand_geom,
+                    num_lanes,
+                    None,
+                    &batch.logits,
+                    &batch.logits,
+                    &batch.select_ids,
+                    batch.ids_stride / 4,
+                    &batch.select_unary,
+                    batch.unary_stride / 4,
+                )?;
+            }
+            encode_select_edges_batch(
+                &encoder,
+                select_geom,
+                num_lanes,
+                block,
+                &batch.select_ids,
+                batch.ids_stride / 4,
+                &batch.tokens,
+                &batch.select_unary,
+                batch.unary_stride / 4,
+                &batch.select_pairs,
+                batch.pairs_stride / 4,
+                &batch.selector_hidden,
+                &weights.predecessor_codebook,
+                &weights.successor_codebook,
+            )?;
+            Ok(())
+        })();
+        let closed = encoder.finish();
+        outcome?;
+        closed?;
+
+        let slots = active_slots;
+        let top_k = self.selector.candidates;
+        let ids_bytes = batch
+            .select_ids
+            .read_range(0, num_lanes * batch.ids_stride)?;
+        let unary_bytes = batch
+            .select_unary
+            .read_range(0, num_lanes * batch.unary_stride)?;
+        let pairs_bytes = batch
+            .select_pairs
+            .read_range(0, num_lanes * batch.pairs_stride)?;
+
+        let ids_elems = select_geom.ids_bytes() / 4;
+        let unary_elems = select_geom.unary_bytes() / 4;
+        let pairs_elems = select_geom.pairs_bytes() / 4;
+        let mut per_lane = Vec::with_capacity(num_lanes);
+        for l in 0..num_lanes {
+            let ids_slice = &ids_bytes[l * batch.ids_stride..][..ids_elems * 4];
+            let unary_slice = &unary_bytes[l * batch.unary_stride..][..unary_elems * 4];
+            let pairs_slice = &pairs_bytes[l * batch.pairs_stride..][..pairs_elems * 4];
+            let ids: Vec<u32> = ids_slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
+            let unary: Vec<f32> = unary_slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect();
+            let pairs: Vec<f32> = pairs_slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect();
+            let scores = combine_selector_scores_with_softcap(
+                &unary,
+                &pairs,
+                slots,
+                top_k,
+                self.config.final_logit_softcapping,
+                self.config.selector_softcap_mode,
+            );
+            per_lane.push((ids, scores));
+        }
+        Ok(per_lane)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_and_draft_trees_batch(
+        &self,
+        batch: &mut DrafterBatchScratch,
+        plan: Option<&qwen3_5::CapturePlan>,
+        extra_commits: &mut [BatchContextCommit<'_>],
+        lanes: &mut [BatchDraftLane<'_>],
+        vocabulary: &TargetVocabulary<'_>,
+        max_nodes_per_lane: &[usize],
+    ) -> Result<Vec<DraftTree>, DrafterError> {
+        let num_lanes = lanes.len();
+        if num_lanes == 0 || max_nodes_per_lane.len() != num_lanes {
+            return Err(DrafterError::UnexpectedShape {
+                name: "commit_and_draft_trees_batch lanes".to_string(),
+                found: vec![num_lanes, max_nodes_per_lane.len()],
+                wanted: vec![num_lanes, num_lanes],
+            });
+        }
+        let active_slots = max_nodes_per_lane
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(1)
+            .clamp(1, self.selector.positions);
+        let top_k = self.selector.candidates;
+        let per_lane = self.encode_and_read_batch_tree_scores(
+            batch,
+            plan,
+            extra_commits,
+            lanes,
+            vocabulary,
+            active_slots,
+            "commit_and_draft_trees_batch",
+        )?;
+        Ok(per_lane
+            .into_iter()
+            .enumerate()
+            .map(|(l, (ids, scores))| {
+                best_first_tree(
+                    lanes[l].tokens[0],
+                    &ids,
+                    &scores,
+                    active_slots,
+                    top_k,
+                    max_nodes_per_lane[l].min(active_slots * top_k),
+                )
+            })
+            .collect())
+    }
+
+    /// Execute deferred context commits plus one batched DFlash2 forward and
+    /// selector pass across `lanes`, returning calibrated [`ScoredDraftTree`]s
+    /// for cross-lane verify-budget allocation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_and_draft_scored_trees_batch(
+        &self,
+        batch: &mut DrafterBatchScratch,
+        plan: Option<&qwen3_5::CapturePlan>,
+        extra_commits: &mut [BatchContextCommit<'_>],
+        lanes: &mut [BatchDraftLane<'_>],
+        vocabulary: &TargetVocabulary<'_>,
+        max_nodes_per_lane: &[usize],
+        calibration: AcceptanceCalibration,
+    ) -> Result<Vec<ScoredDraftTree>, DrafterError> {
+        let none_lookup = vec![None; lanes.len()];
+        self.commit_and_draft_scored_trees_batch_with_lookup(
+            batch,
+            plan,
+            extra_commits,
+            lanes,
+            vocabulary,
+            max_nodes_per_lane,
+            calibration,
+            &none_lookup,
+        )
+    }
+
+    /// Execute deferred context commits plus one batched DFlash2 forward and
+    /// selector pass across `lanes`, joining per-lane suffix-lookup chains into
+    /// calibrated [`ScoredDraftTree`]s.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_and_draft_scored_trees_batch_with_lookup(
+        &self,
+        batch: &mut DrafterBatchScratch,
+        plan: Option<&qwen3_5::CapturePlan>,
+        extra_commits: &mut [BatchContextCommit<'_>],
+        lanes: &mut [BatchDraftLane<'_>],
+        vocabulary: &TargetVocabulary<'_>,
+        max_nodes_per_lane: &[usize],
+        calibration: AcceptanceCalibration,
+        lookup_per_lane: &[Option<LookupChain<'_>>],
+    ) -> Result<Vec<ScoredDraftTree>, DrafterError> {
+        let num_lanes = lanes.len();
+        if num_lanes == 0
+            || max_nodes_per_lane.len() != num_lanes
+            || lookup_per_lane.len() != num_lanes
+        {
+            return Err(DrafterError::UnexpectedShape {
+                name: "commit_and_draft_scored_trees_batch_with_lookup lanes".to_string(),
+                found: vec![num_lanes, max_nodes_per_lane.len(), lookup_per_lane.len()],
+                wanted: vec![num_lanes, num_lanes, num_lanes],
+            });
+        }
+        let active_slots = max_nodes_per_lane
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(1)
+            .clamp(1, self.selector.positions);
+        let top_k = self.selector.candidates;
+        let per_lane = self.encode_and_read_batch_tree_scores(
+            batch,
+            plan,
+            extra_commits,
+            lanes,
+            vocabulary,
+            active_slots,
+            "commit_and_draft_scored_trees_batch",
+        )?;
+        Ok(per_lane
+            .into_iter()
+            .enumerate()
+            .map(|(l, (ids, scores))| {
+                let lookup = lookup_per_lane[l];
+                let cap_limit =
+                    (active_slots * top_k).max(lookup.map_or(0, |lk| lk.proposals.len()));
+                best_first_scored_tree_with_lookup(
+                    lanes[l].tokens[0],
+                    &ids,
+                    &scores,
+                    active_slots,
+                    top_k,
+                    max_nodes_per_lane[l].min(cap_limit),
+                    calibration,
+                    lookup,
+                )
+            })
+            .collect())
+    }
+
+    /// Execute deferred context commits across `extra_commits` and `lanes` plus
+    /// batched multi-lane DFlash2 forward and greedy chain selector walks across
+    /// `lanes` in **one** Metal command buffer, returning proposed chain token vectors per lane.
+    pub fn commit_and_draft_chains_batch(
+        &self,
+        batch: &mut DrafterBatchScratch,
+        plan: Option<&qwen3_5::CapturePlan>,
+        extra_commits: &mut [BatchContextCommit<'_>],
+        lanes: &mut [BatchDraftLane<'_>],
+        vocabulary: &TargetVocabulary<'_>,
+        gate: WalkGate,
+    ) -> Result<Vec<Vec<u32>>, DrafterError> {
+        self.commit_and_draft_chains_batch_configured(
+            batch,
+            plan,
+            extra_commits,
+            lanes,
+            vocabulary,
+            gate,
+            false,
+        )
+    }
+
+    /// Execute deferred context commits across `extra_commits` and `lanes` plus
+    /// batched multi-lane DFlash2 forward and GPU greedy chain selector walks
+    /// (with checkpoint `final_logit_softcapping` and optional `cumulative_gate`)
+    /// in **one** Metal command buffer, reading back only `select_count` and
+    /// `select_tokens`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_and_draft_chains_batch_configured(
+        &self,
+        batch: &mut DrafterBatchScratch,
+        plan: Option<&qwen3_5::CapturePlan>,
+        extra_commits: &mut [BatchContextCommit<'_>],
+        lanes: &mut [BatchDraftLane<'_>],
+        vocabulary: &TargetVocabulary<'_>,
+        gate: WalkGate,
+        cumulative_gate: bool,
+    ) -> Result<Vec<Vec<u32>>, DrafterError> {
+        let num_lanes = lanes.len();
+        if num_lanes == 0 {
+            return Ok(Vec::new());
+        }
+        let device = vocabulary.device();
+        let block = self.geometry.block_size;
+        let total_commit_rows: usize = extra_commits.iter().map(|c| c.commit.rows).sum::<usize>()
+            + lanes
+                .iter()
+                .filter_map(|l| l.pending_commit.map(|c| c.rows))
+                .sum::<usize>();
+        let needed_lanes = num_lanes
+            .max(total_commit_rows.div_ceil(block.max(1)))
+            .max(2);
+        batch.ensure_lanes(device, &self.geometry, self.selector, needed_lanes)?;
+
+        if total_commit_rows > 0 {
+            self.prepare_commit_batch_rope(batch, extra_commits, lanes)?;
+        }
+        self.prepare_forward_batch_inputs(batch, lanes)?;
+        let select_geom = self.select_geometry()?;
+        let cand_vocab = vocabulary
+            .head_vocab_size()
+            .clamp(1, self.geometry.vocab_size);
+        let cand_geom = SelectGeometry::new(
+            select_geom.positions,
+            select_geom.candidates,
+            select_geom.rank,
+            cand_vocab,
+        )?;
+        let weights = self.weights.as_ref().ok_or(DrafterError::NotUploaded)?;
+        let softcap = self.config.final_logit_softcapping;
+        let softcap_mode = self.softcap_mode_u32();
+
+        let encoder = device.encode()?;
+        let outcome = (|| -> Result<(), DrafterError> {
+            if total_commit_rows > 0 {
+                let capture_plan = plan.ok_or_else(|| {
+                    DrafterError::CaptureShape(
+                        "batched deferred draft commit requires a target capture plan".to_string(),
+                    )
+                })?;
+                self.encode_commit_batch(&encoder, batch, capture_plan, extra_commits, lanes)?;
+            }
+            let subset = self.encode_forward_batch(
+                &encoder,
+                batch,
+                lanes,
+                vocabulary,
+                select_geom.positions,
+            )?;
+            let total_pos = num_lanes * select_geom.positions;
+            if let Some(sub) = subset.filter(|s| s.trailing_cols > 0) {
+                let lead_bytes = total_pos * sub.leading_cols * 4;
+                let trail_bytes = total_pos * sub.trailing_cols * 4;
+                let logits_lead = device.buffer_view(&batch.logits, 0, lead_bytes)?;
+                let logits_tail = device.buffer_view(&batch.logits, lead_bytes, trail_bytes)?;
+                encode_select_candidates_batch(
+                    &encoder,
+                    select_geom,
+                    num_lanes,
+                    Some(sub),
+                    &logits_lead,
+                    &logits_tail,
+                    &batch.select_ids,
+                    batch.ids_stride / 4,
+                    &batch.select_unary,
+                    batch.unary_stride / 4,
+                )?;
+            } else {
+                encode_select_candidates_batch(
+                    &encoder,
+                    cand_geom,
+                    num_lanes,
+                    None,
+                    &batch.logits,
+                    &batch.logits,
+                    &batch.select_ids,
+                    batch.ids_stride / 4,
+                    &batch.select_unary,
+                    batch.unary_stride / 4,
+                )?;
+            }
+            encode_select_edges_batch(
+                &encoder,
+                select_geom,
+                num_lanes,
+                block,
+                &batch.select_ids,
+                batch.ids_stride / 4,
+                &batch.tokens,
+                &batch.select_unary,
+                batch.unary_stride / 4,
+                &batch.select_pairs,
+                batch.pairs_stride / 4,
+                &batch.selector_hidden,
+                &weights.predecessor_codebook,
+                &weights.successor_codebook,
+            )?;
+            for l in 0..num_lanes {
+                let ids_l = device.buffer_view(
+                    &batch.select_ids,
+                    l * batch.ids_stride,
+                    select_geom.ids_bytes(),
+                )?;
+                let unary_l = device.buffer_view(
+                    &batch.select_unary,
+                    l * batch.unary_stride,
+                    select_geom.unary_bytes(),
+                )?;
+                let pairs_l = device.buffer_view(
+                    &batch.select_pairs,
+                    l * batch.pairs_stride,
+                    select_geom.pairs_bytes(),
+                )?;
+                let out_tokens_l = device.buffer_view(
+                    &batch.select_tokens,
+                    l * batch.tokens_out_stride,
+                    select_geom.tokens_bytes(),
+                )?;
+                let out_conf_l = device.buffer_view(
+                    &batch.select_confidence,
+                    l * batch.tokens_out_stride,
+                    select_geom.tokens_bytes(),
+                )?;
+                let out_count_l =
+                    device.buffer_view(&batch.select_count, l * batch.count_stride, 4)?;
+                encode_select_walk_configured(
+                    &encoder,
+                    select_geom,
+                    &ids_l,
+                    &unary_l,
+                    &pairs_l,
+                    &out_tokens_l,
+                    &out_conf_l,
+                    &out_count_l,
+                    gate,
+                    softcap,
+                    softcap_mode,
+                    cumulative_gate,
+                )?;
+            }
+            Ok(())
+        })();
+        let closed = encoder.finish();
+        outcome?;
+        closed?;
+
+        let tok_bytes = batch
+            .select_tokens
+            .read_range(0, num_lanes * batch.tokens_out_stride)?;
+        let cnt_bytes = batch
+            .select_count
+            .read_range(0, num_lanes * batch.count_stride)?;
+        let positions = self.selector.positions;
+        let mut chains = Vec::with_capacity(num_lanes);
+        for l in 0..num_lanes {
+            let c_off = l * batch.count_stride;
+            let written = u32::from_le_bytes([
+                cnt_bytes[c_off],
+                cnt_bytes[c_off + 1],
+                cnt_bytes[c_off + 2],
+                cnt_bytes[c_off + 3],
+            ]) as usize;
+            if written > positions {
+                return Err(DrafterError::WalkCount { written, positions });
+            }
+            let t_slice = &tok_bytes[l * batch.tokens_out_stride..][..written * 4];
+            let toks: Vec<u32> = t_slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
+            chains.push(toks);
+        }
+        Ok(chains)
+    }
+
+    fn prepare_commit_batch_rope(
+        &self,
+        batch: &mut DrafterBatchScratch,
+        extra_commits: &[BatchContextCommit<'_>],
+        lanes: &[BatchDraftLane<'_>],
+    ) -> Result<usize, DrafterError> {
+        let pairs = self.geometry.rope_pairs();
+        let specs: Vec<PendingCommitSpec> = extra_commits
+            .iter()
+            .map(|c| c.commit)
+            .chain(lanes.iter().filter_map(|l| l.pending_commit))
+            .filter(|s| s.rows > 0)
+            .collect();
+        let total_rows: usize = specs.iter().map(|s| s.rows).sum();
+        let mut cos_all = Vec::with_capacity(total_rows * pairs);
+        let mut sin_all = Vec::with_capacity(total_rows * pairs);
+        for s in &specs {
+            let (cos, sin) = self.rope_tables(s.rotary_base, s.rows);
+            cos_all.extend_from_slice(&cos);
+            sin_all.extend_from_slice(&sin);
+        }
+        if !cos_all.is_empty() {
+            let cos_bytes: Vec<u8> = cos_all.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let sin_bytes: Vec<u8> = sin_all.iter().flat_map(|v| v.to_le_bytes()).collect();
+            batch.commit_rope_cosine.write_range(0, &cos_bytes)?;
+            batch.commit_rope_sine.write_range(0, &sin_bytes)?;
+        }
+        Ok(total_rows)
+    }
+
+    fn prepare_forward_batch_inputs(
+        &self,
+        batch: &mut DrafterBatchScratch,
+        lanes: &[BatchDraftLane<'_>],
+    ) -> Result<(), DrafterError> {
+        let block = self.geometry.block_size;
+        let vocab_size = self.geometry.vocab_size;
+        let pairs = self.geometry.rope_pairs();
+        let total_rows = lanes.len() * block;
+        let mut all_tokens = Vec::with_capacity(total_rows * 4);
+        let mut cos_all = Vec::with_capacity(total_rows * pairs);
+        let mut sin_all = Vec::with_capacity(total_rows * pairs);
+        for (l_idx, lane) in lanes.iter().enumerate() {
+            if lane.tokens.len() != block {
+                return Err(DrafterError::UnexpectedShape {
+                    name: "batch draft tokens".to_string(),
+                    found: vec![lane.tokens.len()],
+                    wanted: vec![block],
+                });
+            }
+            for (r_idx, &tok) in lane.tokens.iter().enumerate() {
+                if tok as usize >= vocab_size {
+                    return Err(DrafterError::BlockTokenOutOfRange {
+                        row: l_idx * block + r_idx,
+                        token: tok,
+                        vocab_size,
+                    });
+                }
+                all_tokens.extend_from_slice(&tok.to_le_bytes());
+            }
+            let (cos, sin) = self.rope_tables(lane.rotary_position, block);
+            cos_all.extend_from_slice(&cos);
+            sin_all.extend_from_slice(&sin);
+        }
+        let cos_bytes: Vec<u8> = cos_all.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let sin_bytes: Vec<u8> = sin_all.iter().flat_map(|v| v.to_le_bytes()).collect();
+        batch.tokens.write_range(0, &all_tokens)?;
+        batch.rope_cosine.write_range(0, &cos_bytes)?;
+        batch.rope_sine.write_range(0, &sin_bytes)?;
+        Ok(())
+    }
+
+    fn encode_commit_batch(
+        &self,
+        encoder: &Encoder<'_>,
+        batch: &DrafterBatchScratch,
+        plan: &qwen3_5::CapturePlan,
+        extra_commits: &mut [BatchContextCommit<'_>],
+        lanes: &mut [BatchDraftLane<'_>],
+    ) -> Result<(), DrafterError> {
+        let mut entries: Vec<(&mut DrafterContext, PendingCommitSpec)> = Vec::new();
+        for c in extra_commits.iter_mut() {
+            if c.commit.rows > 0 {
+                entries.push((c.context, c.commit));
+            }
+        }
+        for l in lanes.iter_mut() {
+            if let Some(spec) = l.pending_commit.take() {
+                if spec.rows > 0 {
+                    entries.push((l.context, spec));
+                }
+            }
+        }
+        let total_rows: usize = entries.iter().map(|(_, s)| s.rows).sum();
+        if total_rows == 0 {
+            return Ok(());
+        }
+        let weights = self.weights.as_ref().ok_or(DrafterError::NotUploaded)?;
+        let geometry = &self.geometry;
+        if plan.layers().len() != geometry.capture_layers {
+            return Err(DrafterError::CaptureShape(format!(
+                "the target captured {} layers and the drafter reads {}",
+                plan.layers().len(),
+                geometry.capture_layers
+            )));
+        }
+        if plan.layers() != geometry.target_layer_ids.as_slice() {
+            return Err(DrafterError::CaptureShape(format!(
+                "the target captured layers {:?} and the drafter reads {:?}, in that order",
+                plan.layers(),
+                geometry.target_layer_ids
+            )));
+        }
+        if plan.width() != geometry.hidden {
+            return Err(DrafterError::CaptureShape(format!(
+                "the target's captured rows are {} wide and the drafter's hidden is {}",
+                plan.width(),
+                geometry.hidden
+            )));
+        }
+
+        let capture_width = geometry.capture_layers * geometry.hidden;
+        let attention = &geometry.attention;
+        let pairs = attention.rope_pairs();
+        let kv_offset = attention.query_dim;
+        let qkv_stride = attention.qkv_width();
+
+        let mut cursor = 0usize;
+        for (ctx, spec) in entries.iter() {
+            let needed = spec.slot_row_offset.saturating_add(spec.rows);
+            if plan.rows() < needed {
+                return Err(DrafterError::CaptureShape(format!(
+                    "the target captured {} rows and batched gather needs {needed}",
+                    plan.rows()
+                )));
+            }
+            if ctx.keys.len() != geometry.layers || ctx.values.len() != geometry.layers {
+                return Err(DrafterError::CaptureShape(format!(
+                    "the drafter has {} key rings and {} value rings for {} layers",
+                    ctx.keys.len(),
+                    ctx.values.len(),
+                    geometry.layers
+                )));
+            }
+            let cap_view = batch.capture.f32_rows(cursor, spec.rows, capture_width)?;
+            for (slot_idx, slot) in plan.slots().iter().enumerate() {
+                encode_capture_gather_at(
+                    encoder,
+                    spec.slot_row_offset,
+                    spec.rows,
+                    geometry.hidden,
+                    slot_idx * geometry.hidden,
+                    geometry.capture_layers,
+                    slot,
+                    &cap_view,
+                )?;
+            }
+            cursor += spec.rows;
+        }
+
+        self.encode_projection_batched(
+            encoder,
+            &weights.capture_projection,
+            total_rows,
+            &batch.capture,
+            &batch.committed,
+            &batch.workspace,
+        )?;
+        encode_rmsnorm(
+            encoder,
+            weights.hidden_norm.norm_buffer()?,
+            &batch.committed,
+            &batch.hidden[0],
+            geometry.hidden,
+            total_rows,
+        )?;
+
+        for (layer_idx, layer) in weights.layers.iter().enumerate() {
+            let (k_off, v_off, stride) = if let Some(kv) = layer.kv_fused.as_ref() {
+                self.encode_projection_batched(
+                    encoder,
+                    kv,
+                    total_rows,
+                    &batch.hidden[0],
+                    &batch.qkv,
+                    &batch.workspace,
+                )?;
+                (0, attention.kv_dim, 2 * attention.kv_dim)
+            } else {
+                self.encode_projection_strided(
+                    encoder,
+                    &layer.k_proj,
+                    total_rows,
+                    &batch.hidden[0],
+                    &batch.qkv,
+                    kv_offset,
+                    qkv_stride,
+                )?;
+                self.encode_projection_strided(
+                    encoder,
+                    &layer.v_proj,
+                    total_rows,
+                    &batch.hidden[0],
+                    &batch.qkv,
+                    kv_offset + attention.kv_dim,
+                    qkv_stride,
+                )?;
+                (kv_offset, kv_offset + attention.kv_dim, qkv_stride)
+            };
+
+            if entries.len() == 1 {
+                let (ref ctx, spec) = entries[0];
+                let shape = DraftAttentionShape::new(
+                    spec.rows,
+                    attention.query_heads,
+                    attention.kv_heads,
+                    attention.head_dim,
+                    geometry.sliding_window,
+                    ctx.context_rows(geometry),
+                )?;
+                let qkv_all = batch.qkv.f32_rows(0, spec.rows, stride)?;
+                let cos_all = batch.commit_rope_cosine.f32_rows(0, spec.rows, pairs)?;
+                let sin_all = batch.commit_rope_sine.f32_rows(0, spec.rows, pairs)?;
+                encode_draft_context_kv_ring_bf16(
+                    encoder,
+                    shape,
+                    layer.k_norm.norm_buffer()?,
+                    &cos_all,
+                    &sin_all,
+                    &qkv_all,
+                    &ctx.keys[layer_idx],
+                    &ctx.values[layer_idx],
+                    k_off,
+                    v_off,
+                    stride,
+                    ctx.committed,
+                )?;
+            } else {
+                let total_commit_shape = DraftAttentionShape::new(
+                    total_rows,
+                    attention.query_heads,
+                    attention.kv_heads,
+                    attention.head_dim,
+                    geometry.sliding_window,
+                    0,
+                )?;
+                let qkv_all = batch.qkv.f32_rows(0, total_rows, stride)?;
+                let cos_all = batch.commit_rope_cosine.f32_rows(0, total_rows, pairs)?;
+                let sin_all = batch.commit_rope_sine.f32_rows(0, total_rows, pairs)?;
+                let bk_all = batch.block_keys.f32_rows(0, total_rows, attention.kv_dim)?;
+                let bv_all = batch
+                    .block_values
+                    .f32_rows(0, total_rows, attention.kv_dim)?;
+                metal::dflash::encode_draft_context_kv(
+                    encoder,
+                    total_commit_shape,
+                    layer.k_norm.norm_buffer()?,
+                    &cos_all,
+                    &sin_all,
+                    &qkv_all,
+                    &bk_all,
+                    &bv_all,
+                    k_off,
+                    v_off,
+                    stride,
+                )?;
+
+                let mut row_off = 0usize;
+                for (ctx, spec) in entries.iter() {
+                    let shape = DraftAttentionShape::new(
+                        spec.rows,
+                        attention.query_heads,
+                        attention.kv_heads,
+                        attention.head_dim,
+                        geometry.sliding_window,
+                        ctx.context_rows(geometry),
+                    )?;
+                    let bk_v = batch
+                        .block_keys
+                        .f32_rows(row_off, spec.rows, attention.kv_dim)?;
+                    let bv_v = batch
+                        .block_values
+                        .f32_rows(row_off, spec.rows, attention.kv_dim)?;
+                    encode_draft_ring_write_bf16(
+                        encoder,
+                        shape,
+                        &bk_v,
+                        &bv_v,
+                        &ctx.keys[layer_idx],
+                        &ctx.values[layer_idx],
+                        ctx.committed,
+                    )?;
+                    row_off += spec.rows;
+                }
+            }
+        }
+
+        for (ctx, spec) in entries.iter_mut() {
+            ctx.committed = ctx.committed.saturating_add(spec.rows as u64);
+        }
+        Ok(())
+    }
+
+    fn encode_forward_batch(
+        &self,
+        encoder: &Encoder<'_>,
+        batch: &DrafterBatchScratch,
+        lanes: &[BatchDraftLane<'_>],
+        vocabulary: &TargetVocabulary<'_>,
+        vocab_slots: usize,
+    ) -> Result<Option<SelectVocabSubset>, DrafterError> {
+        let weights = self.weights.as_ref().ok_or(DrafterError::NotUploaded)?;
+        let geometry = &self.geometry;
+        let block = geometry.block_size;
+        let num_lanes = lanes.len();
+        let total_rows = num_lanes * block;
+        let hidden = geometry.hidden;
+        let split = &geometry.attention;
+        let qkv_stride = split.qkv_width();
+        let key_offset = split.query_dim;
+        let value_offset = split.query_dim + split.kv_dim;
+
+        let embed_hidden = vocabulary.embed_hidden();
+        if hidden != embed_hidden {
+            return Err(DrafterError::CaptureShape(format!(
+                "the drafter's hidden width is {hidden} and the target's embedding is {embed_hidden} wide",
+            )));
+        }
+        vocabulary.encode_embed(encoder, &batch.tokens, &batch.hidden[0], total_rows)?;
+
+        let total_shape = attention_shape(geometry, total_rows, 0)?;
+        let conv_s0 = ConvShape::checkpoint(total_rows, hidden, 0)?;
+        let conv_s1 = ConvShape::checkpoint(total_rows, hidden, 1)?;
+
+        for (index, layer) in weights.layers.iter().enumerate() {
+            let current = index & 1;
+            let next = current ^ 1;
+
+            self.encode_norm(
+                encoder,
+                &layer.input_norm,
+                total_rows,
+                &batch.hidden[current],
+                &batch.normalized,
+            )?;
+            self.encode_projection_batched(
+                encoder,
+                &layer.attention_conv_projection,
+                total_rows,
+                &batch.normalized,
+                &batch.dynamic,
+                &batch.workspace,
+            )?;
+            let attn_conv_base = layer.attention_conv_base.kernel()?;
+            encode_conv_stage_batched(
+                encoder,
+                conv_s0,
+                block,
+                ConvBuffers {
+                    input: &batch.normalized,
+                    base: attn_conv_base,
+                    dynamic: &batch.dynamic,
+                    residual: &batch.hidden[current],
+                    output: &batch.convolved,
+                },
+            )?;
+
+            if let Some(qkv) = layer.qkv_fused.as_ref() {
+                self.encode_projection_batched(
+                    encoder,
+                    qkv,
+                    total_rows,
+                    &batch.convolved,
+                    &batch.qkv,
+                    &batch.workspace,
+                )?;
+            } else {
+                self.encode_projection_strided(
+                    encoder,
+                    &layer.q_proj,
+                    total_rows,
+                    &batch.convolved,
+                    &batch.qkv,
+                    0,
+                    qkv_stride,
+                )?;
+                self.encode_projection_strided(
+                    encoder,
+                    &layer.k_proj,
+                    total_rows,
+                    &batch.convolved,
+                    &batch.qkv,
+                    key_offset,
+                    qkv_stride,
+                )?;
+                self.encode_projection_strided(
+                    encoder,
+                    &layer.v_proj,
+                    total_rows,
+                    &batch.convolved,
+                    &batch.qkv,
+                    value_offset,
+                    qkv_stride,
+                )?;
+            }
+
+            encode_draft_split_qkv_rope(
+                encoder,
+                total_shape,
+                &batch.qkv,
+                layer.q_norm.norm_buffer()?,
+                layer.k_norm.norm_buffer()?,
+                &batch.rope_cosine,
+                &batch.rope_sine,
+                &batch.query,
+                &batch.block_keys,
+                &batch.block_values,
+                key_offset,
+                value_offset,
+            )?;
+
+            for (l, lane) in lanes.iter().enumerate() {
+                let off = l * block;
+                let lane_shape =
+                    attention_shape(geometry, block, lane.context.context_rows(geometry))?;
+                let q_v = batch.query.f32_rows(off, block, split.query_dim)?;
+                let bk_v = batch.block_keys.f32_rows(off, block, split.kv_dim)?;
+                let bv_v = batch.block_values.f32_rows(off, block, split.kv_dim)?;
+                let out_v = batch.attention.f32_rows(off, block, split.query_dim)?;
+                let ring_k =
+                    lane.context
+                        .keys
+                        .get(index)
+                        .ok_or_else(|| DrafterError::UnexpectedShape {
+                            name: "context key ring".to_string(),
+                            found: vec![lane.context.keys.len()],
+                            wanted: vec![geometry.layers],
+                        })?;
+                let ring_v = lane.context.values.get(index).ok_or_else(|| {
+                    DrafterError::UnexpectedShape {
+                        name: "context value ring".to_string(),
+                        found: vec![lane.context.values.len()],
+                        wanted: vec![geometry.layers],
+                    }
+                })?;
+                encode_draft_attention_bf16(
+                    encoder, lane_shape, &q_v, ring_k, ring_v, &bk_v, &bv_v, &out_v,
+                )?;
+            }
+
+            self.encode_projection_batched(
+                encoder,
+                &layer.o_proj,
+                total_rows,
+                &batch.attention,
+                &batch.projected,
+                &batch.workspace,
+            )?;
+            encode_conv_residual_stage_batched(
+                encoder,
+                conv_s1,
+                block,
+                ConvBuffers {
+                    input: &batch.projected,
+                    base: attn_conv_base,
+                    dynamic: &batch.dynamic,
+                    residual: &batch.hidden[current],
+                    output: &batch.residual,
+                },
+            )?;
+
+            self.encode_norm(
+                encoder,
+                &layer.post_attention_norm,
+                total_rows,
+                &batch.residual,
+                &batch.normalized,
+            )?;
+            self.encode_projection_batched(
+                encoder,
+                &layer.mlp_conv_projection,
+                total_rows,
+                &batch.normalized,
+                &batch.dynamic,
+                &batch.workspace,
+            )?;
+            let mlp_conv_base = layer.mlp_conv_base.kernel()?;
+            encode_conv_stage_batched(
+                encoder,
+                conv_s0,
+                block,
+                ConvBuffers {
+                    input: &batch.normalized,
+                    base: mlp_conv_base,
+                    dynamic: &batch.dynamic,
+                    residual: &batch.residual,
+                    output: &batch.convolved,
+                },
+            )?;
+
+            let mlp_fast = self.try_encode_mlp_batched_q4(encoder, layer, total_rows, batch)?;
+            if !mlp_fast {
+                self.encode_projection_batched(
+                    encoder,
+                    &layer.gate_proj,
+                    total_rows,
+                    &batch.convolved,
+                    &batch.intermediate,
+                    &batch.workspace,
+                )?;
+                self.encode_projection_batched(
+                    encoder,
+                    &layer.up_proj,
+                    total_rows,
+                    &batch.convolved,
+                    &batch.projected,
+                    &batch.workspace,
+                )?;
+                encode_swiglu(
+                    encoder,
+                    &batch.intermediate,
+                    &batch.projected,
+                    &batch.convolved,
+                    total_rows,
+                    geometry.intermediate,
+                )?;
+                self.encode_projection_batched(
+                    encoder,
+                    &layer.down_proj,
+                    total_rows,
+                    &batch.convolved,
+                    &batch.projected,
+                    &batch.workspace,
+                )?;
+            }
+
+            encode_conv_residual_stage_batched(
+                encoder,
+                conv_s1,
+                block,
+                ConvBuffers {
+                    input: &batch.projected,
+                    base: mlp_conv_base,
+                    dynamic: &batch.dynamic,
+                    residual: &batch.residual,
+                    output: &batch.hidden[next],
+                },
+            )?;
+        }
+
+        let last = geometry.layers & 1;
+        self.encode_norm(
+            encoder,
+            &weights.final_norm,
+            total_rows,
+            &batch.hidden[last],
+            &batch.final_hidden,
+        )?;
+        self.encode_projection_batched(
+            encoder,
+            &weights.selector_projection,
+            total_rows,
+            &batch.final_hidden,
+            &batch.selector_hidden,
+            &batch.workspace,
+        )?;
+        let active_slots = vocab_slots.clamp(1, block.saturating_sub(1).max(1));
+        encode_block_rows_gather(
+            encoder,
+            num_lanes,
+            block,
+            1,
+            active_slots,
+            hidden,
+            &batch.final_hidden,
+            &batch.committed,
+        )?;
+        let want_subset = lanes.iter().all(|l| l.allow_vocab_subset);
+        let head_in = vocabulary.head_in_features();
+        if head_in != hidden {
+            return Err(DrafterError::UnexpectedShape {
+                name: "vocabulary head".to_string(),
+                found: vec![head_in],
+                wanted: vec![hidden],
+            });
+        }
+        let head_out = vocabulary.head_vocab_size();
+        if head_out == 0 || head_out > geometry.vocab_size {
+            return Err(DrafterError::UnexpectedShape {
+                name: "vocabulary head".to_string(),
+                found: vec![head_out],
+                wanted: vec![geometry.vocab_size],
+            });
+        }
+        self.active_vocab_size.store(head_out, Ordering::Relaxed);
+        let vocab_rows = num_lanes * active_slots;
+        if let Some(sub) = self.try_encode_vocabulary_q4_fast(
+            encoder,
+            vocabulary,
+            &batch.committed,
+            &batch.logits,
+            &batch.workspace,
+            vocab_rows,
+            want_subset,
+        )? {
+            return Ok(Some(sub));
+        }
+        vocabulary.encode_head(
+            encoder,
+            vocab_rows,
+            &batch.committed,
+            &batch.workspace,
+            &batch.logits,
+        )?;
+        Ok(None)
+    }
+
+    fn try_encode_mlp_batched_q4(
+        &self,
+        encoder: &Encoder<'_>,
+        layer: &DrafterLayer,
+        rows: usize,
+        batch: &DrafterBatchScratch,
+    ) -> Result<bool, DrafterError> {
+        let (
+            DrafterWeight::Q4Affine {
+                packed: gp,
+                scales: gs,
+                biases: gb,
+                out_features: gout,
+                in_features: gin,
+            },
+            DrafterWeight::Q4Affine {
+                packed: up,
+                scales: us,
+                biases: ub,
+                out_features: uout,
+                in_features: uin,
+            },
+            DrafterWeight::Q4Affine {
+                packed: dp,
+                scales: ds,
+                biases: db,
+                out_features: dout,
+                in_features: din,
+            },
+        ) = (&layer.gate_proj, &layer.up_proj, &layer.down_proj)
+        else {
+            return Ok(false);
+        };
+        if *gin != *uin
+            || !gin.is_multiple_of(metal::nn::Q4_GROUP)
+            || !din.is_multiple_of(metal::nn::Q4_GROUP)
+        {
+            return Ok(false);
+        }
+
+        let max_skinny_rows = if encoder.supports_tensor_matmul() {
+            metal::nn::Q4_ROW_MAX_TOKENS
+        } else {
+            metal::nn::Q4_SKINNY_MAX_ROWS
+        };
+        if (metal::nn::Q4_SKINNY_MIN_ROWS..=max_skinny_rows).contains(&rows)
+            && encoder.device().supports_skinny_qmm()
+            && *gin >= metal::nn::Q4_ROW_WIDTH
+            && *din >= metal::nn::Q4_ROW_WIDTH
+        {
+            if let (Some((xh_in, rs_in)), Some((xh_mid, rs_mid))) = (
+                skinny_f16_scratch_views(encoder.device(), &batch.workspace, rows, *gin),
+                skinny_f16_scratch_views(encoder.device(), &batch.workspace, rows, *din),
+            ) {
+                encode_skinny_f32_to_f16_rowsums(
+                    encoder,
+                    rows,
+                    *gin,
+                    &batch.convolved,
+                    &xh_in,
+                    &rs_in,
+                )?;
+                encode_q4_matmul_skinny_f16_fused2(
+                    encoder,
+                    rows,
+                    *gout,
+                    *uout,
+                    *gin,
+                    &xh_in,
+                    &rs_in,
+                    gp,
+                    gs,
+                    gb,
+                    &batch.intermediate,
+                    up,
+                    us,
+                    ub,
+                    &batch.projected,
+                )?;
+                encode_swiglu_f32_to_f16_rowsums(
+                    encoder,
+                    rows,
+                    self.geometry.intermediate,
+                    &batch.intermediate,
+                    &batch.projected,
+                    &xh_mid,
+                    &rs_mid,
+                )?;
+                encode_q4_matmul_skinny_f16(
+                    encoder,
+                    rows,
+                    *dout,
+                    *din,
+                    &xh_mid,
+                    &rs_mid,
+                    dp,
+                    ds,
+                    db,
+                    &batch.projected,
+                )?;
+                return Ok(true);
+            }
+        }
+
+        if rows >= DRAFTER_W4A8_MIN_ROWS
+            && encoder.supports_w4a8_tensor_matmul()
+            && *gout > W4A8_MAX_EXACT_OUT_FEATURES
+            && *uout > W4A8_MAX_EXACT_OUT_FEATURES
+            && *dout > W4A8_MAX_EXACT_OUT_FEATURES
+            && *gin >= W4A8_MIN_IN_FEATURES
+            && *din >= W4A8_MIN_IN_FEATURES
+        {
+            let dev = encoder.device();
+            if let (Some((xc_in, xs_in)), Some((xc_mid, xs_mid))) = (
+                w4a8_scratch_views(dev, &batch.workspace, rows, *gin),
+                w4a8_scratch_views(dev, &batch.workspace, rows, *din),
+            ) {
+                let g_shape = TensorMatmulShape::new(rows, *gout, *gin)?;
+                let u_shape = TensorMatmulShape::new(rows, *uout, *uin)?;
+                let d_shape = TensorMatmulShape::new(rows, *dout, *din)?;
+                encode_f32_to_i8_g64(encoder, rows, *gin, &batch.convolved, &xc_in, &xs_in)?;
+                encode_q4_matmul_tensor_w4a8_i8_bf16_out(
+                    encoder,
+                    g_shape,
+                    &xc_in,
+                    &xs_in,
+                    gp,
+                    gs,
+                    gb,
+                    &batch.intermediate,
+                )?;
+                encode_q4_matmul_tensor_w4a8_i8_bf16_out(
+                    encoder,
+                    u_shape,
+                    &xc_in,
+                    &xs_in,
+                    up,
+                    us,
+                    ub,
+                    &batch.projected,
+                )?;
+                encode_swiglu_bf16_to_i8_g64(
+                    encoder,
+                    rows,
+                    self.geometry.intermediate,
+                    &batch.intermediate,
+                    &batch.projected,
+                    &xc_mid,
+                    &xs_mid,
+                )?;
+                encode_q4_matmul_tensor_w4a8_i8(
+                    encoder,
+                    d_shape,
+                    &xc_mid,
+                    &xs_mid,
+                    dp,
+                    ds,
+                    db,
+                    &batch.projected,
+                )?;
+                return Ok(true);
+            }
+        }
+
+        if rows > max_skinny_rows && encoder.supports_tensor_matmul() {
+            let padded_rows = q4_tensor_padded_rows(rows);
+            let need_in = padded_rows * (*gin) * 2;
+            let need_mid = padded_rows * (*din) * 2;
+            if batch.workspace.len() >= need_in.max(need_mid) {
+                let xh_in = encoder.device().buffer_view(&batch.workspace, 0, need_in)?;
+                let xh_mid = encoder
+                    .device()
+                    .buffer_view(&batch.workspace, 0, need_mid)?;
+                let g_shape = TensorMatmulShape::new(rows, *gout, *gin)?;
+                let u_shape = TensorMatmulShape::new(rows, *uout, *uin)?;
+                let d_shape = TensorMatmulShape::new(rows, *dout, *din)?;
+                encode_f32_to_f16(encoder, &batch.convolved, &xh_in, rows, *gin)?;
+                encode_q4_matmul_tensor_f16(
+                    encoder,
+                    g_shape,
+                    &xh_in,
+                    gp,
+                    gs,
+                    gb,
+                    &batch.intermediate,
+                )?;
+                encode_q4_matmul_tensor_f16(
+                    encoder,
+                    u_shape,
+                    &xh_in,
+                    up,
+                    us,
+                    ub,
+                    &batch.projected,
+                )?;
+                encode_swiglu_f32_to_f16(
+                    encoder,
+                    rows,
+                    self.geometry.intermediate,
+                    padded_rows,
+                    &batch.intermediate,
+                    &batch.projected,
+                    &xh_mid,
+                )?;
+                encode_q4_matmul_tensor_f16(
+                    encoder,
+                    d_shape,
+                    &xh_mid,
+                    dp,
+                    ds,
+                    db,
+                    &batch.projected,
+                )?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn encode_projection_batched(
+        &self,
+        encoder: &Encoder<'_>,
+        weight: &DrafterWeight,
+        rows: usize,
+        input: &Buffer,
+        out: &Buffer,
+        workspace: &Buffer,
+    ) -> Result<(), DrafterError> {
+        let max_skinny_rows = if encoder.supports_tensor_matmul() {
+            metal::nn::Q4_ROW_MAX_TOKENS
+        } else {
+            metal::nn::Q4_SKINNY_MAX_ROWS
+        };
+        if rows <= max_skinny_rows {
+            return self
+                .encode_projection_with_scratch(encoder, weight, rows, input, out, workspace);
+        }
+        let scratch = metal::nn::LinearScratch {
+            activation: Some(workspace),
+            ..metal::nn::LinearScratch::default()
+        };
+        match weight {
+            DrafterWeight::Q4Affine {
+                packed,
+                scales,
+                biases,
+                out_features,
+                in_features,
+            } if in_features.is_multiple_of(metal::nn::Q4_GROUP) => {
+                if rows >= DRAFTER_W4A8_MIN_ROWS
+                    && encoder.supports_w4a8_tensor_matmul()
+                    && *out_features > W4A8_MAX_EXACT_OUT_FEATURES
+                    && *in_features >= W4A8_MIN_IN_FEATURES
+                {
+                    if let Some((x_codes, x_scales)) =
+                        w4a8_scratch_views(encoder.device(), workspace, rows, *in_features)
+                    {
+                        let shape = TensorMatmulShape::new(rows, *out_features, *in_features)?;
+                        encode_q4_matmul_tensor_w4a8(
+                            encoder, shape, input, &x_codes, &x_scales, packed, scales, biases, out,
+                        )?;
+                        return Ok(());
+                    }
+                }
+                metal::nn::encode_linear(
+                    encoder,
+                    metal::nn::LinearParams::f32_out(rows, *out_features, *in_features),
+                    input,
+                    metal::nn::LinearWeight::Q4G64 {
+                        packed,
+                        scales,
+                        biases,
+                    },
+                    out,
+                    scratch,
+                )?;
+                Ok(())
+            }
+            DrafterWeight::Bf16 {
+                bits,
+                out_features,
+                in_features,
+            } => {
+                metal::nn::encode_linear(
+                    encoder,
+                    metal::nn::LinearParams::f32_out(rows, *out_features, *in_features),
+                    input,
+                    metal::nn::LinearWeight::Bf16 { weight: bits },
+                    out,
+                    scratch,
+                )?;
+                Ok(())
+            }
+            _ => self.encode_projection(encoder, weight, rows, input, out),
+        }
+    }
+}
+
+/// Read one tensor's bytes and upload them in their stored representation.
+///
+/// # Staging
+///
+/// The payload is read into one staging buffer and released as soon as the
+/// upload is encoded. Nothing accumulates, so the host high-water mark is the
+/// largest single tensor rather than the payload. The caller's device buffers
+/// are what persist afterwards.
+///
+/// The returned [`DrafterWeight`] is what the projections read. A quantized
+/// weight is uploaded as its packed bytes plus its scale grid, and a retained
+/// one as bfloat16; neither is widened on the host.
+pub fn upload_tensor(
+    device: &Device,
+    ledger: &Ledger,
+    path: &Path,
+    entry: &LedgerEntry,
+    block: [usize; 2],
+) -> Result<DrafterWeight, DrafterError> {
+    if entry.shape.len() != 2 {
+        return Err(DrafterError::UnexpectedShape {
+            name: entry.name.clone(),
+            found: entry.shape.clone(),
+            wanted: vec![usize::MAX, usize::MAX],
+        });
+    }
+    let out_features = entry.shape[0];
+    let in_features = entry.shape[1];
+
+    match entry.consumer {
+        Consumer::Fp8Blockwise => {
+            let packed = ledger.read_tensor(path, &entry.name)?;
+            let scales = match &entry.scale_name {
+                Some(name) => ledger.read_tensor(path, name)?,
+                None => {
+                    return Err(DrafterError::MissingTensor {
+                        name: entry.name.clone(),
+                    })
+                }
+            };
+            // The scale grid has to be the one this weight's own shape implies,
+            // and the block edges come from the configuration: the header states
+            // the grid, never the block, and `ceil(dim / block)` does not invert
+            // to the block when `dim` is not a whole number of them.
+            let grid = entry
+                .scale_grid
+                .clone()
+                .ok_or_else(|| DrafterError::MissingTensor {
+                    name: entry.name.clone(),
+                })?;
+            let implied = [
+                out_features.div_ceil(block[0]),
+                in_features.div_ceil(block[1]),
+            ];
+            if grid != implied {
+                return Err(DrafterError::UnexpectedShape {
+                    name: entry
+                        .scale_name
+                        .clone()
+                        .unwrap_or_else(|| entry.name.clone()),
+                    found: grid,
+                    wanted: implied.to_vec(),
+                });
+            }
+            let (block_rows, block_cols) = (block[0], block[1]);
+            Ok(DrafterWeight::Fp8Blockwise {
+                packed: device.buffer_from_bytes(&packed)?,
+                scales: device.buffer_from_bytes(&scales)?,
+                out_features,
+                in_features,
+                block_rows,
+                block_cols,
+            })
+        }
+        Consumer::Bf16 => {
+            let bits = ledger.read_tensor(path, &entry.name)?;
+            Ok(DrafterWeight::Bf16 {
+                bits: device.buffer_from_bytes(&bits)?,
+                out_features,
+                in_features,
+            })
+        }
+    }
+}
+
+/// Carve `(x_half, row_sums)` views out of an existing scratch buffer for
+/// `q4_matmul_skinny_f16` without increasing drafter resident memory.
+fn skinny_f16_scratch_views(
+    device: &Device,
+    workspace: &Buffer,
+    rows: usize,
+    in_features: usize,
+) -> Option<(Buffer, Buffer)> {
+    let x_half_bytes = skinny_padded_rows(rows)
+        .checked_mul(in_features)?
+        .checked_mul(2)?;
+    let row_sums_off = x_half_bytes.div_ceil(16).checked_mul(16)?;
+    let row_sums_bytes = skinny_row_sums_bytes(in_features);
+    if workspace.len() < row_sums_off.checked_add(row_sums_bytes)? {
+        return None;
+    }
+    let x_half = device.buffer_view(workspace, 0, x_half_bytes).ok()?;
+    let row_sums = device
+        .buffer_view(workspace, row_sums_off, row_sums_bytes)
+        .ok()?;
+    Some((x_half, row_sums))
+}
+
+fn w4a8_scratch_views(
+    device: &Device,
+    workspace: &Buffer,
+    rows: usize,
+    in_features: usize,
+) -> Option<(Buffer, Buffer)> {
+    let codes_bytes = w4a8_codes_bytes(rows, in_features);
+    let scales_off = align16(codes_bytes);
+    let scales_bytes = w4a8_scales_bytes(rows, in_features);
+    if workspace.len() < scales_off.checked_add(scales_bytes)? {
+        return None;
+    }
+    let codes = device.buffer_view(workspace, 0, codes_bytes).ok()?;
+    let scales = device
+        .buffer_view(workspace, scales_off, scales_bytes)
+        .ok()?;
+    Some((codes, scales))
+}
+
+/// Dispatch one contiguous Q4G64 drafter projection onto Genie's verified
+/// Metal Q4 kernels.
+#[allow(clippy::too_many_arguments)]
+fn encode_q4_drafter_projection(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    out_features: usize,
+    in_features: usize,
+    input: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out: &Buffer,
+) -> Result<(), DrafterError> {
+    if (metal::nn::Q4_SKINNY_MIN_ROWS..=metal::nn::Q4_SKINNY_MAX_ROWS).contains(&rows)
+        && encoder.device().supports_skinny_qmm()
+        && in_features.is_multiple_of(metal::nn::Q4_GROUP)
+        && in_features >= metal::nn::Q4_ROW_WIDTH
+    {
+        return Ok(encode_q4_matmul_skinny(
+            encoder,
+            rows,
+            out_features,
+            in_features,
+            input,
+            packed,
+            scales,
+            biases,
+            out,
+        )?);
+    }
+    if rows > 1
+        && in_features.is_multiple_of(metal::nn::Q4_GROUP)
+        && out_features.is_multiple_of(metal::nn::Q4_GROUP)
+    {
+        let shape = HalfMmaMatmulShape::new(rows, out_features, in_features)?;
+        return Ok(encode_q4_matmul_mma_half(
+            encoder, shape, input, packed, scales, biases, out,
+        )?);
+    }
+    if rows == 1 && encoder.supports_row_matmul() && q4_row_serves(in_features) {
+        if q4_row_consolidated() {
+            return Ok(encode_q4_matmul_rows(
+                encoder,
+                rows,
+                out_features,
+                in_features,
+                input,
+                packed,
+                scales,
+                biases,
+                out,
+            )?);
+        }
+        return Ok(encode_q4_matmul_row(
+            encoder,
+            out_features,
+            in_features,
+            input,
+            packed,
+            scales,
+            biases,
+            out,
+        )?);
+    }
+    if q4_wide_serves(in_features) {
+        return Ok(encode_q4_matmul_wide(
+            encoder,
+            rows,
+            out_features,
+            in_features,
+            input,
+            packed,
+            scales,
+            biases,
+            out,
+        )?);
+    }
+    Ok(encode_q4_matmul_scalar(
+        encoder,
+        rows,
+        out_features,
+        in_features,
+        [input, packed, scales, biases, out],
+    )?)
+}
+
+/// Encode one FP8 projection against this drafter's uploaded weight.
+pub fn encode_fp8(
+    encoder: &Encoder<'_>,
+    weight: &DrafterWeight,
+    rows: usize,
+    input: &Buffer,
+    out: &Buffer,
+    out_offset: usize,
+) -> Result<(), DrafterError> {
+    encode_fp8_strided(
+        encoder,
+        weight,
+        rows,
+        input,
+        out,
+        out_offset,
+        weight.out_features(),
+    )
+}
+
+/// Encode one strided FP8 projection against this drafter's uploaded weight.
+pub fn encode_fp8_strided(
+    encoder: &Encoder<'_>,
+    weight: &DrafterWeight,
+    rows: usize,
+    input: &Buffer,
+    out: &Buffer,
+    out_offset: usize,
+    out_stride: usize,
+) -> Result<(), DrafterError> {
+    let DrafterWeight::Fp8Blockwise {
+        packed,
+        scales,
+        out_features,
+        in_features,
+        block_rows,
+        block_cols,
+    } = weight
+    else {
+        return Err(DrafterError::UnexpectedShape {
+            name: "fp8 projection".to_string(),
+            found: Vec::new(),
+            wanted: vec![weight.in_features(), weight.out_features()],
+        });
+    };
+    let shape = Fp8Shape::new(rows, *in_features, *out_features, *block_rows, *block_cols)?;
+    Ok(encode_fp8_block_matmul_strided(
+        encoder, shape, input, packed, scales, out, out_offset, out_stride,
+    )?)
+}
+
+/// Encode one bfloat16 projection against this drafter's uploaded weight.
+pub fn encode_bf16(
+    encoder: &Encoder<'_>,
+    weight: &DrafterWeight,
+    rows: usize,
+    input: &Buffer,
+    out: &Buffer,
+    out_offset: usize,
+) -> Result<(), DrafterError> {
+    encode_bf16_strided(
+        encoder,
+        weight,
+        rows,
+        input,
+        out,
+        out_offset,
+        weight.out_features(),
+    )
+}
+
+/// Encode one strided bfloat16 projection against this drafter's uploaded weight.
+pub fn encode_bf16_strided(
+    encoder: &Encoder<'_>,
+    weight: &DrafterWeight,
+    rows: usize,
+    input: &Buffer,
+    out: &Buffer,
+    out_offset: usize,
+    out_stride: usize,
+) -> Result<(), DrafterError> {
+    let DrafterWeight::Bf16 {
+        bits,
+        out_features,
+        in_features,
+    } = weight
+    else {
+        return Err(DrafterError::UnexpectedShape {
+            name: "bf16 projection".to_string(),
+            found: Vec::new(),
+            wanted: vec![weight.in_features(), weight.out_features()],
+        });
+    };
+    let shape = Bf16Shape::new(rows, *in_features, *out_features)?;
+    Ok(encode_bf16_matmul_strided(
+        encoder, shape, input, bits, out, out_offset, out_stride,
+    )?)
+}
+
+/// Encode the draft convolution's prepare stage.
+///
+/// Stage zero adds no residual: the prepare stage's job is the convolution of
+/// the sublayer's normalized input, and a residual there would be the second
+/// stage's arithmetic applied twice.
+pub fn encode_conv_prepare(
+    encoder: &Encoder<'_>,
+    geometry: DrafterGeometry,
+    stage: usize,
+    rows: usize,
+    buffers: ConvBuffers<'_>,
+) -> Result<(), DrafterError> {
+    let shape = ConvShape::checkpoint(rows, geometry.hidden, stage)?;
+    Ok(encode_conv_stage(encoder, shape, buffers)?)
+}
+
+/// Encode the draft convolution's residual stage.
+///
+/// The residual is the sublayer's pre-convolution residual stream, which is not
+/// the prepare stage's output: the two stages convolve different tensors and
+/// the residual stream passes under both.
+pub fn encode_conv_residual(
+    encoder: &Encoder<'_>,
+    geometry: DrafterGeometry,
+    stage: usize,
+    rows: usize,
+    buffers: ConvBuffers<'_>,
+) -> Result<(), DrafterError> {
+    let shape = ConvShape::checkpoint(rows, geometry.hidden, stage)?;
+    Ok(encode_conv_residual_stage(encoder, shape, buffers)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> DflashConfig {
+        DflashConfig {
+            block_size: 8,
+            selector_rank: 256,
+            selector_top_k: 16,
+            target_layer_ids: vec![5, 19, 33, 47, 61],
+            conv_group_size: 16,
+            conv_kernel_size: 2,
+            hidden_size: 5120,
+            intermediate_size: 17408,
+            num_hidden_layers: 5,
+            num_target_layers: 64,
+            vocab_size: 248_320,
+            is_causal: false,
+            rope_theta: 10_000_000.0,
+            sliding_window: 2048,
+            mask_token_id: 248_070,
+            attention_heads: crate::config::AttentionHeads { query: 32, kv: 8 },
+            quant: crate::config::Quantization {
+                weight_block_size: [128, 128],
+                retained_modules: vec![
+                    "q_proj".to_string(),
+                    "k_proj".to_string(),
+                    "v_proj".to_string(),
+                    "fc".to_string(),
+                    "candidate_selector.hidden_projection".to_string(),
+                ],
+            },
+            final_logit_softcapping: None,
+            selector_softcap_mode: crate::config::SelectorSoftcapMode::BeforeCorrection,
+        }
+    }
+
+    /// A plan whose projections carry the compiled draft attention's widths, so
+    /// geometry can be derived the way `Drafter::open` derives it.
+    fn plan() -> UploadPlan {
+        let mut tensors = BTreeMap::new();
+        for layer in 0..5 {
+            let names = LayerTensors::new(layer);
+            tensors.insert(
+                names.q_proj(),
+                PlannedTensor {
+                    consumer: Consumer::Bf16,
+                    shape: vec![4096, 5120],
+                    scale_name: None,
+                },
+            );
+            tensors.insert(
+                names.k_proj(),
+                PlannedTensor {
+                    consumer: Consumer::Bf16,
+                    shape: vec![1024, 5120],
+                    scale_name: None,
+                },
+            );
+        }
+        UploadPlan {
+            tensors,
+            staging_bytes: 0,
+            layer_count: 5,
+        }
+    }
+
+    #[test]
+    fn geometry_comes_from_the_configuration_and_the_projections() {
+        let config = config();
+        let geometry = DrafterGeometry::from_config_and_plan(&config, &plan()).expect(
+            "the plan's \
+                                                                                  projections \
+                                                                                  divide into \
+                                                                                  their stated \
+                                                                                  heads",
+        );
+        assert_eq!(geometry.block_size, 8);
+        assert_eq!(geometry.layers, 5);
+        assert_eq!(geometry.hidden, 5120);
+        assert_eq!(geometry.intermediate, 17408);
+        assert_eq!(geometry.conv_group_size, 16);
+        assert_eq!(geometry.conv_kernel_size, 2);
+        assert_eq!(
+            geometry.capture_layers, 5,
+            "five target layers are captured"
+        );
+        assert_eq!(geometry.vocab_size, 248_320);
+        // The head split comes from the projections' own widths, not a literal.
+        assert_eq!(geometry.query_dim(), 4096);
+        assert_eq!(geometry.kv_dim(), 1024);
+        assert_eq!(geometry.head_dim(), 128);
+        assert_eq!(geometry.attention.query_heads, 32);
+        assert_eq!(geometry.attention.kv_heads, 8);
+        assert_eq!(geometry.qkv_width(), 6144);
+        assert_eq!(geometry.rope_pairs(), 64);
+        assert_eq!(geometry.rope_theta, 10_000_000.0);
+        assert_eq!(geometry.sliding_window, 2048);
+        assert_eq!(geometry.mask_token_id, 248_070);
+        assert!(geometry.check().is_ok());
+    }
+
+    #[test]
+    fn a_configuration_with_no_block_row_is_refused() {
+        let mut broken = config();
+        broken.block_size = 0;
+        let geometry = DrafterGeometry::from_config_and_plan(&broken, &plan())
+            .expect("the projections are unchanged by the block size");
+        assert!(
+            geometry.check().is_err(),
+            "a block of zero rows cannot produce a forward"
+        );
+    }
+
+    #[test]
+    fn a_capture_list_with_no_layer_is_refused() {
+        let mut broken = config();
+        broken.target_layer_ids = Vec::new();
+        let geometry = DrafterGeometry::from_config_and_plan(&broken, &plan())
+            .expect("the projections are unchanged by the capture list");
+        assert!(
+            geometry.check().is_err(),
+            "no captured layer means no capture projection input"
+        );
+    }
+
+    #[test]
+    fn projections_that_disagree_about_the_head_split_are_refused() {
+        let mut tensors = plan().tensors;
+        tensors.insert(
+            LayerTensors::new(2).k_proj(),
+            PlannedTensor {
+                consumer: Consumer::Bf16,
+                shape: vec![2048, 5120],
+                scale_name: None,
+            },
+        );
+        let plan = UploadPlan {
+            tensors,
+            staging_bytes: 0,
+            layer_count: 5,
+        };
+        let error = plan
+            .attention_split(config().attention_heads)
+            .expect_err("layer 2 projects a different key-value width than layer 0");
+        assert!(
+            matches!(error, DrafterError::HeadSplitDisagrees { layer: 2, .. }),
+            "the disagreeing layer is named: {error}"
+        );
+    }
+
+    #[test]
+    fn projections_that_do_not_divide_into_the_stated_heads_are_refused() {
+        let mut tensors = plan().tensors;
+        tensors.insert(
+            LayerTensors::new(0).q_proj(),
+            PlannedTensor {
+                consumer: Consumer::Bf16,
+                shape: vec![4000, 5120],
+                scale_name: None,
+            },
+        );
+        let plan = UploadPlan {
+            tensors,
+            staging_bytes: 0,
+            layer_count: 5,
+        };
+        assert!(
+            plan.attention_split(config().attention_heads).is_err(),
+            "4000 is not a whole number of 32 query heads"
+        );
+    }
+
+    #[test]
+    fn a_head_split_the_kernels_are_not_compiled_for_is_refused() {
+        let mut tensors = plan().tensors;
+        for layer in 0..5 {
+            let names = LayerTensors::new(layer);
+            tensors.insert(
+                names.q_proj(),
+                PlannedTensor {
+                    consumer: Consumer::Bf16,
+                    shape: vec![2048, 5120],
+                    scale_name: None,
+                },
+            );
+            tensors.insert(
+                names.k_proj(),
+                PlannedTensor {
+                    consumer: Consumer::Bf16,
+                    shape: vec![512, 5120],
+                    scale_name: None,
+                },
+            );
+        }
+        let plan = UploadPlan {
+            tensors,
+            staging_bytes: 0,
+            layer_count: 5,
+        };
+        let split = plan
+            .attention_split(config().attention_heads)
+            .expect("2048 and 512 are both whole numbers of 128 dimensions");
+        assert_eq!(split.head_dim, 64, "the head dimension is derived");
+        let error = split
+            .check()
+            .expect_err("the kernels run 32 query heads of 128");
+        assert!(
+            matches!(error, DrafterError::UnsupportedHeadSplit { .. }),
+            "the mismatch is named rather than dispatched: {error}"
+        );
+    }
+
+    #[test]
+    fn the_rotary_tables_follow_the_block_position() {
+        let config = config();
+        let geometry = DrafterGeometry::from_config_and_plan(&config, &plan())
+            .expect("the projections divide into their stated heads");
+        let pairs = geometry.rope_pairs();
+        assert_eq!(pairs, 64, "a 128-dimension head has 64 rotary pairs");
+
+        // Row `r` turns by `(position + r) * theta^(-2p / head_dim)`, which is
+        // the formula the kernel applies with the tables the host filled.
+        let row = 3_usize;
+        let position = 41_u64;
+        let absolute = config.row_position(position, row) as f32;
+        for pair in [0_usize, 1, 17, 63] {
+            let exponent = -(2.0 * pair as f32) / geometry.head_dim() as f32;
+            let frequency = absolute * geometry.rope_theta.powf(exponent);
+            assert!(
+                frequency.is_finite(),
+                "pair {pair} of row {row} has a finite angle"
+            );
+        }
+        // The angle strictly decreases with the pair, so row 0's first pair is
+        // the largest of that row's and a table that did not would be wrong.
+        let first = absolute * geometry.rope_theta.powf(0.0);
+        let last = absolute * geometry.rope_theta.powf(-(2.0 * 63.0) / 128.0);
+        assert!(first > last, "the angle falls across the rotary pairs");
+        assert!(
+            (first - absolute).abs() < 1e-3,
+            "pair 0 is the position itself"
+        );
+    }
+
+    #[test]
+    fn a_block_at_a_later_position_rotates_later() {
+        let config = config();
+        let early = config.row_position(10, 0);
+        let late = config.row_position(400, 0);
+        assert_eq!(early, 10);
+        assert_eq!(late, 400);
+        assert!(
+            late > early,
+            "the rotary angle is a function of the absolute position, which is what makes a rollback replay reproduce the same rotation"
+        );
+    }
+
+    #[test]
+    fn the_context_prefix_is_the_window_not_the_position() {
+        let geometry = DrafterGeometry::from_config_and_plan(&config(), &plan())
+            .expect("the projections divide into their stated heads");
+        let window = geometry.sliding_window;
+        assert_eq!(window, 2048);
+
+        // `min(rows ever committed, window)`, so a run longer than the window
+        // keeps exactly one window rather than growing with the position.
+        for committed in [0_u64, 1, 2047, 2048, 4096, 100_000] {
+            let live = committed.min(window as u64) as usize;
+            assert!(live <= window, "the live prefix never exceeds the ring");
+            assert_eq!(
+                live,
+                committed.min(window as u64) as usize,
+                "the prefix is the committed rows the window holds"
+            );
+        }
+    }
+
+    #[test]
+    fn the_qkv_row_is_three_contiguous_blocks() {
+        let geometry = DrafterGeometry::from_config_and_plan(&config(), &plan())
+            .expect("the projections divide into their stated heads");
+        let attention = &geometry.attention;
+        assert_eq!(attention.query_dim, 4096);
+        assert_eq!(attention.kv_dim, 1024);
+        assert_eq!(attention.qkv_width(), 6144, "q, then k, then v");
+        assert_eq!(attention.group_width(), 4, "four query heads per key head");
+        let value_offset = attention.query_dim + attention.kv_dim;
+        assert_eq!(value_offset + attention.kv_dim, attention.qkv_width());
+        assert_eq!(
+            attention.query_dim + attention.kv_dim,
+            value_offset,
+            "the value block starts where the key block ends"
+        );
+    }
+
+    #[test]
+    fn layer_names_follow_the_checkpoints_own_pattern() {
+        let names = LayerTensors::new(3);
+        assert_eq!(names.q_proj(), "layers.3.self_attn.q_proj.weight");
+        assert_eq!(names.k_norm(), "layers.3.self_attn.k_norm.weight");
+        assert_eq!(
+            names.mlp_conv_projection(),
+            "layers.3.mlp_conv.kernel_projection.weight"
+        );
+        assert_eq!(
+            names.attention_conv_base(),
+            "layers.3.attention_conv.base_kernel"
+        );
+        assert_eq!(names.all().len(), 15, "one name per weight a layer holds");
+    }
+
+    /// Every weight the forward needs, checked against the checkpoint's own
+    /// header rather than against this file.
+    ///
+    /// `layer_names_follow_the_checkpoints_own_pattern` only asserts that the
+    /// code produces the strings it is written to produce, which is satisfied by
+    /// a name that never existed. This one pins the twenty names to the header's
+    /// own key list, so a name that drifts — or one that was never right — fails
+    /// here instead of at the first real upload as a missing tensor.
+    ///
+    /// The expected list is transcribed from
+    /// `raw/complete-plan-mcode/header/drafter-model.header.json`. That header is
+    /// the checkpoint's own metadata, not a payload, so this needs no weights and
+    /// is not a numerical claim.
+    #[test]
+    fn every_weight_name_resolves_in_the_checkpoints_own_header() {
+        const HEADER_NAMES: &[&str] = &[
+            "layers.0.input_layernorm.weight",
+            "layers.0.self_attn.q_proj.weight",
+            "layers.0.self_attn.k_proj.weight",
+            "layers.0.self_attn.v_proj.weight",
+            "layers.0.self_attn.q_norm.weight",
+            "layers.0.self_attn.k_norm.weight",
+            "layers.0.attention_conv.base_kernel",
+            "layers.0.attention_conv.kernel_projection.weight",
+            "layers.0.self_attn.o_proj.weight",
+            "layers.0.post_attention_layernorm.weight",
+            "layers.0.mlp_conv.base_kernel",
+            "layers.0.mlp_conv.kernel_projection.weight",
+            "layers.0.mlp.gate_proj.weight",
+            "layers.0.mlp.up_proj.weight",
+            "layers.0.mlp.down_proj.weight",
+            "fc.weight",
+            "hidden_norm.weight",
+            "norm.weight",
+            "candidate_selector.hidden_projection.weight",
+            "candidate_selector.predecessor_codebook",
+            "candidate_selector.successor_codebook",
+        ];
+
+        let layer = LayerTensors::new(0);
+        // `all()` is the layer's own fifteen; the six outside a layer are the
+        // capture projection, the two whole-model norms, and the selector's
+        // hidden projection and two codebooks.
+        let mut declared: Vec<String> = layer.all();
+        declared.push(CAPTURE_PROJECTION.to_string());
+        declared.push(FINAL_NORM.to_string());
+        declared.push(HIDDEN_NORM.to_string());
+        declared.push(SELECTOR_PROJECTION.to_string());
+        declared.push(PREDECESSOR_CODEBOOK.to_string());
+        declared.push(SUCCESSOR_CODEBOOK.to_string());
+
+        // Both directions, because either one alone would pass on a half-right
+        // list: a name the forward needs but the header lacks would fail the
+        // upload, and a name the header holds but nothing reads is a tensor
+        // loaded for no reason.
+        for name in &declared {
+            assert!(
+                HEADER_NAMES.contains(&name.as_str()),
+                "the forward needs '{name}', which the header does not list"
+            );
+        }
+        for name in HEADER_NAMES {
+            assert!(
+                declared.iter().any(|held| held == name),
+                "the header lists '{name}', which nothing in the forward reads"
+            );
+        }
+    }
+
+    #[test]
+    fn the_capture_width_must_be_a_whole_number_of_captured_layers() {
+        // Five captured layers at 5120 each is the checkpoint's 25600.
+        assert_eq!(config().capture_width(25_600).expect("divisible"), 5120);
+        assert!(
+            config().capture_width(25_601).is_err(),
+            "one value past a whole number of captured layers must be refused"
+        );
+    }
+
+    #[test]
+    fn staging_is_bounded_by_the_largest_tensor_not_the_payload() {
+        // The capture projection is the checkpoint's largest single tensor.
+        let entry = PlannedTensor {
+            consumer: Consumer::Bf16,
+            shape: vec![5120, 25_600],
+            scale_name: None,
+        };
+        assert_eq!(entry.staging_for(), 5120 * 25_600 * 2);
+        // A quantized body is one byte per element, so the same shape would be
+        // half the host memory through the FP8 path.
+        let quantized = PlannedTensor {
+            consumer: Consumer::Fp8Blockwise,
+            shape: vec![17_408, 5120],
+            scale_name: Some("layers.0.mlp.up_proj.weight_scale_inv".to_string()),
+        };
+        assert_eq!(quantized.staging_for(), 17_408 * 5120);
+    }
+
+    #[test]
+    fn a_missing_vocabulary_is_its_own_refusal() {
+        // The drafter has no token table and no output head, so borrowing them
+        // from the target is mandatory rather than an optimisation. The error
+        // exists so that a caller cannot reach a forward with neither.
+        assert!(matches!(
+            DrafterError::NoVocabulary,
+            DrafterError::NoVocabulary
+        ));
+        let message = DrafterError::NoVocabulary.to_string();
+        assert!(
+            message.contains("token table") && message.contains("output head"),
+            "the refusal must name both things it needs: {message}"
+        );
+    }
+
+    // The scratch layout against the dispatches that read and write it.
+    //
+    // A buffer is reused across a block forward, so its size has to cover the
+    // **widest** thing any consumer does with it, not the width the first use
+    // happened to need. A buffer that does not is not a slow path: every
+    // consumer guards its own shape with `require_fits`, so the first dispatch
+    // that needs more bytes than the layout promised refuses the whole run with
+    // `BufferTooSmall`, far from the arithmetic that was wrong.
+
+    /// A configuration whose widths are all distinct, so a layout sized by one
+    /// width cannot pass by accident because two happened to be equal.
+    ///
+    /// The head dimension stays 128 because that is what the kernels are
+    /// compiled for; the head **count** is what varies.
+    fn distinct_widths_config() -> DflashConfig {
+        DflashConfig {
+            block_size: 8,
+            selector_rank: 256,
+            selector_top_k: 16,
+            target_layer_ids: vec![5, 19, 33],
+            conv_group_size: 16,
+            conv_kernel_size: 2,
+            hidden_size: 2560,
+            intermediate_size: 8704,
+            num_hidden_layers: 5,
+            num_target_layers: 64,
+            vocab_size: 124_160,
+            is_causal: false,
+            rope_theta: 10_000_000.0,
+            sliding_window: 2048,
+            mask_token_id: 124_000,
+            attention_heads: crate::config::AttentionHeads { query: 32, kv: 8 },
+            quant: config().quant,
+            final_logit_softcapping: None,
+            selector_softcap_mode: crate::config::SelectorSoftcapMode::BeforeCorrection,
+        }
+    }
+
+    /// The projections a [`distinct_widths_config`] is read through.
+    ///
+    /// The head counts are the ones the kernels are compiled for, so what varies
+    /// is the hidden width the projections read and write, which is what the
+    /// scratch is sized against.
+    fn distinct_widths_plan(config: &DflashConfig) -> UploadPlan {
+        let mut tensors = BTreeMap::new();
+        for layer in 0..5 {
+            let names = LayerTensors::new(layer);
+            tensors.insert(
+                names.q_proj(),
+                PlannedTensor {
+                    consumer: Consumer::Bf16,
+                    shape: vec![4096, config.hidden_size],
+                    scale_name: None,
+                },
+            );
+            tensors.insert(
+                names.k_proj(),
+                PlannedTensor {
+                    consumer: Consumer::Bf16,
+                    shape: vec![1024, config.hidden_size],
+                    scale_name: None,
+                },
+            );
+        }
+        UploadPlan {
+            tensors,
+            staging_bytes: 0,
+            layer_count: 5,
+        }
+    }
+
+    /// Every scratch buffer, what the layout gave it, and the most bytes any of
+    /// its consumers asks for.
+    ///
+    /// The third column transcribes the `require_fits` argument each dispatch
+    /// computes, widened by every way the buffer is actually used. A row whose
+    /// third column exceeds its second is a dispatch the drafter really performs
+    /// and cannot run.
+    fn coverage(config: &DflashConfig, plan: &UploadPlan) -> Vec<(&'static str, usize, usize)> {
+        let geometry = DrafterGeometry::from_config_and_plan(config, plan)
+            .expect("the configuration and the projections agree");
+        let selector =
+            SelectorGeometry::from_config(config).expect("the block walks at least one position");
+        // The device-side selector geometry, built the way `ScratchLayout::new`
+        // builds it, so the byte methods below are the ones the dispatches ask
+        // with rather than a second transcription of them.
+        let select = SelectGeometry::new(
+            selector.positions,
+            selector.candidates,
+            selector.rank,
+            geometry.vocab_size,
+        )
+        .expect("the selector is usable");
+        let layout = ScratchLayout::new(&geometry, selector).expect("the selector is usable");
+
+        let rows = geometry.block_size;
+        let hidden = geometry.hidden;
+        let attention = &geometry.attention;
+        // `encode_rmsnorm`, `encode_conv_stage` and `encode_add` all ask for
+        // `rows * width * 4` at the hidden width.
+        let hidden_bytes = rows * hidden * 4;
+        // `encode_swiglu` asks for `rows * width * 4` at the intermediate width,
+        // and the drafter runs the gated pair through buffers it also uses at the
+        // hidden width, so each of those buffers has to carry the wider of the two.
+        let intermediate_bytes = rows * geometry.intermediate * 4;
+        // The shared hidden/intermediate bound.
+        let reused = hidden_bytes.max(intermediate_bytes);
+        // The candidate head keeps one partial row per input tile, so it needs
+        // `tiles` rows of partial rather than one per block row.
+        let few_row_tiles = hidden / metal::nn::FEW_ROW_TILE_VALUES;
+        let rank = select.rank;
+
+        vec![
+            ("hidden", layout.hidden, hidden_bytes),
+            ("normalized", layout.normalized, hidden_bytes),
+            (
+                "dynamic",
+                layout.dynamic,
+                rows * geometry.dynamic_width() * 4,
+            ),
+            ("convolved", layout.convolved, reused),
+            ("qkv", layout.qkv, rows * attention.qkv_width() * 4),
+            ("query", layout.query, rows * attention.query_dim * 4),
+            ("block_keys", layout.block_keys, rows * attention.kv_dim * 4),
+            (
+                "block_values",
+                layout.block_values,
+                rows * attention.kv_dim * 4,
+            ),
+            (
+                "attention",
+                layout.attention,
+                rows * attention.query_dim * 4,
+            ),
+            ("projected", layout.projected, reused),
+            ("residual", layout.residual, hidden_bytes),
+            ("intermediate", layout.intermediate, intermediate_bytes),
+            (
+                "capture",
+                layout.capture,
+                rows * geometry.capture_layers * hidden * 4,
+            ),
+            ("tokens", layout.tokens, rows * 4),
+            ("committed", layout.committed, hidden_bytes),
+            ("final_hidden", layout.final_hidden, hidden_bytes),
+            (
+                "logits",
+                layout.logits,
+                (rows * geometry.vocab_size * 4).max(select.logits_bytes()),
+            ),
+            (
+                "head_partial",
+                layout.head_partial,
+                geometry.vocab_size * few_row_tiles * rows * 4,
+            ),
+            (
+                "selector_hidden",
+                layout.selector_hidden,
+                rows.max(select.positions + 1) * rank * 4,
+            ),
+            (
+                "rope_cosine",
+                layout.rope_cosine,
+                rope_bytes_asked_for(&geometry, rows),
+            ),
+            (
+                "rope_sine",
+                layout.rope_sine,
+                rope_bytes_asked_for(&geometry, rows),
+            ),
+            ("select_ids", layout.select_ids, select.ids_bytes()),
+            ("select_unary", layout.select_unary, select.unary_bytes()),
+            ("select_pairs", layout.select_pairs, select.pairs_bytes()),
+            ("select_tokens", layout.select_tokens, select.tokens_bytes()),
+            ("select_count", layout.select_count, 4),
+            (
+                "select_confidence",
+                layout.select_confidence,
+                select.tokens_bytes(),
+            ),
+        ]
+    }
+
+    /// The bytes the rope commit asks for, from the dispatch's own answer.
+    ///
+    /// The table above used to transcribe this number, and the transcription
+    /// and the dispatch disagreed: the kernel reads one table per rope buffer
+    /// and the scratch holds one table per rope buffer, while the check asked
+    /// for both tables together. Asking the dispatch is what keeps the two
+    /// from drifting apart again.
+    fn rope_bytes_asked_for(geometry: &DrafterGeometry, rows: usize) -> usize {
+        attention_shape(geometry, rows, 0)
+            .expect("the shape is usable")
+            .rope_bytes()
+    }
+
+    /// Assert every row of the table covers its consumer, reporting by name so
+    /// one run lists every gap rather than only the first.
+    fn assert_covered(rows: &[(&'static str, usize, usize)]) {
+        let gaps: Vec<String> = rows
+            .iter()
+            .filter(|(_, allocated, needed)| allocated < needed)
+            .map(|(name, allocated, needed)| {
+                format!("{name}: holds {allocated} bytes, a consumer asks for {needed}")
+            })
+            .collect();
+        assert!(
+            gaps.is_empty(),
+            "every scratch buffer has to cover its widest consumer:\n  {}",
+            gaps.join("\n  ")
+        );
+    }
+
+    #[test]
+    fn every_scratch_buffer_covers_the_dispatches_that_use_it() {
+        let rows = coverage(&config(), &plan());
+        assert_covered(&rows);
+    }
+
+    /// The rope table covers every row a block can commit.
+    ///
+    /// The context commit is checked against the rows it commits, and the
+    /// scratch holds a table for the whole block, so the check must not ask
+    /// for more than the scratch holds — for any number of rows the block can
+    /// commit. A block that committed more than half its rows was refused on
+    /// the device with "context rope cosine needs 2560 bytes for this shape,
+    /// buffer holds 2048".
+    #[test]
+    fn the_rope_table_covers_every_row_a_block_can_commit() {
+        let config = config();
+        let plan = plan();
+        let geometry =
+            DrafterGeometry::from_config_and_plan(&config, &plan).expect("the geometry agrees");
+        let selector =
+            SelectorGeometry::from_config(&config).expect("the block walks at least one position");
+        let layout = ScratchLayout::new(&geometry, selector).expect("the selector is usable");
+        for rows in 1..=geometry.block_size {
+            let asked = rope_bytes_asked_for(&geometry, rows);
+            assert!(
+                asked <= layout.rope_cosine,
+                "a block committing {rows} rows asks for {asked} rope bytes and the \
+                 table holds {}",
+                layout.rope_cosine
+            );
+            assert!(
+                asked <= layout.rope_sine,
+                "and the sine table holds {}",
+                layout.rope_sine
+            );
+        }
+    }
+
+    /// The same table over widths that are all distinct, because the real
+    /// checkpoint's two projections are close enough in width that a layout
+    /// sized by the wrong one can pass without being wrong.
+    #[test]
+    fn every_scratch_buffer_covers_its_consumers_at_distinct_widths() {
+        let config = distinct_widths_config();
+        let rows = coverage(&config, &distinct_widths_plan(&config));
+        assert_covered(&rows);
+    }
+
+    #[test]
+    fn qwen_draft_subset_accepts_two_ranges_and_enforces_recent_window() {
+        assert!(is_in_qwen_draft_subset(0));
+        assert!(is_in_qwen_draft_subset(148_287));
+        assert!(!is_in_qwen_draft_subset(148_288));
+        assert!(!is_in_qwen_draft_subset(247_999));
+        assert!(is_in_qwen_draft_subset(248_000));
+        assert!(is_in_qwen_draft_subset(248_044));
+        assert!(is_in_qwen_draft_subset(248_070));
+        assert!(is_in_qwen_draft_subset(248_319));
+        assert!(!is_in_qwen_draft_subset(248_320));
+
+        // Anchor outside subset disables subset projection immediately.
+        assert!(!qwen_draft_subset_holds_window(
+            150_000,
+            &[1, 2, 3],
+            &[4, 5]
+        ));
+        // Prompt/generated entirely within subset stays eligible.
+        assert!(qwen_draft_subset_holds_window(
+            248_044,
+            &[1, 2, 148_287],
+            &[248_000]
+        ));
+
+        // Out-of-subset token within the last 63 committed tokens disables subset.
+        let mut recent = vec![10u32; 70];
+        recent[70 - 63] = 200_000;
+        assert!(!qwen_draft_subset_holds_window(5, &recent, &[]));
+
+        // Out-of-subset token strictly older than the last 63 committed tokens
+        // (anchor is the 64th token) re-enables subset projection cleanly.
+        let mut older = vec![10u32; 70];
+        older[70 - 64] = 200_000;
+        assert!(qwen_draft_subset_holds_window(5, &older, &[]));
+    }
+}

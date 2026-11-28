@@ -1,0 +1,122 @@
+[package]
+name = "ane"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# The Neural Engine lane is an experiment, and it is off by default. A
+# default build of the workspace does not resolve the Core ML binding, does
+# not link the framework, and cannot dispatch. The device program is not
+# built at all without this feature, so a build states on its command line
+# whether it could have reached the Neural Engine.
+default = []
+ane = ["dep:objc2", "dep:objc2-core-ml", "dep:objc2-foundation", "dep:block2"]
+# The prefill lane runs the private AppleNeuralEngine interface over
+# IOSurfaces and a Metal shared event. Like `ane` it is additive: a default
+# build compiles none of the private binding, so a binary's command line
+# states whether it could have opened the lane at all.
+ane-prefill = [
+    "dep:objc2",
+    "dep:objc2-foundation",
+    "dep:block2",
+    "dep:mtl",
+    "dep:metal",
+    "objc2/exception",
+]
+
+[dependencies]
+# The vision bucket mapping is derived from the in-tree visual tower's own
+# widths, so the mapping cannot drift away from the tower it describes. This
+# is a workspace path dependency already resolved by the lock: it adds no new
+# third-party entry and moves no version.
+qwen3_5 = { path = "../qwen3_5" }
+
+# The prefill lane's encode helpers, buffers, shared events and zero-copy
+# buffers come from the workspace's own Metal runtime. Both are in the lock.
+metal = { path = "../../metal", optional = true }
+mtl = { package = "mtl-rs", version = "0.2.2", optional = true }
+
+# The private interface's messages raise NSExceptions the way any Objective-C
+# message can, and Rust cannot catch a foreign unwind on its own. objc2's
+# `exception` feature supplies the catch trampoline (`objc2-exception-helper`,
+# one new lock entry) that wraps a closure in the framework's @try/@catch, so
+# a missing or changed private method comes back as a structured error rather
+# than taking the serving process down.
+objc2 = { version = "0.6.4", optional = true }
+# The framework's byte accessor hands the buffer to a closure. The closure
+# is a block, and this is the crate that builds one.
+block2 = { version = "0.6.2", optional = true }
+objc2-core-ml = { version = "0.3.2", optional = true, default-features = false, features = [
+    "alloc",
+    "std",
+    "block2",
+    "MLComputePlan",
+    "MLComputePlanDeviceUsage",
+    "MLDictionaryFeatureProvider",
+    "MLFeatureDescription",
+    "MLFeatureProvider",
+    "MLFeatureType",
+    "MLFeatureValue",
+    "MLModel",
+    "MLModelConfiguration",
+    "MLModel_MLModelCompilation",
+    "MLModelStructure",
+    "MLModelStructureProgram",
+    "MLModelStructureProgramBlock",
+    "MLModelStructureProgramFunction",
+    "MLModelStructureProgramNamedValueType",
+    "MLModelStructureProgramOperation",
+    "MLMultiArray",
+    "MLNeuralEngineComputeDevice",
+] }
+objc2-foundation = { version = "0.3.2", optional = true, features = [
+    "NSArray",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSError",
+    "NSObject",
+    "NSSet",
+    "NSString",
+    "NSURL",
+    "NSValue",
+] }
+
+# Binary16 is the data type the Neural Engine is asked to run. The conversion
+# is the maintained one, because a hand-written round-to-nearest-even is a
+# place for a lane that measures numbers to be quietly wrong.
+half = "2.7.1"
+
+# The device program writes its result as JSON. Both crates are already
+# resolved in the workspace lock, so this adds no new third-party entry.
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[[bin]]
+name = "ane-harness"
+path = "src/bin/ane-harness.rs"
+required-features = ["ane"]
+
+# The lane's kernels against the CPU reference, on a real device. The feature
+# gates the target the way the harness's does, so a default `cargo test -p
+# ane` neither compiles nor runs them.
+[[test]]
+name = "ane_ffn_device"
+path = "tests/ane_ffn_device.rs"
+required-features = ["ane-prefill"]
+
+[dev-dependencies]
+# The negative control reads the program's own weights back out of the
+# package it wrote, and the program carries binary16. The converter is the
+# maintained one, and it is already resolved by the lock as this crate's own
+# dependency, so it adds no new third-party entry.
+half = "2.7.1"
+
+# The workspace ban on `unsafe` is a forbid and cannot be overridden, so
+# this crate states the same ban itself. One module opts back in: the Core
+# ML binding, whose generated methods take a raw pointer for a multi-array's
+# storage. The precondition is that the pointer is the buffer this crate
+# allocated, and the module states it.
+[lints.rust]
+unsafe_code = "deny"

@@ -1,0 +1,712 @@
+//! Geometry is derived from the checkpoint's own configuration, and a
+//! configuration this front end cannot honour is refused at read time.
+
+mod support;
+
+use support::{write_config, TempDir};
+
+use dflash2::config::{read, ConfigError};
+use dflash2::DflashConfig;
+
+/// The geometry every other test starts from. Individual tests override one
+/// value so a failure points at that value.
+fn defaults(dir: &support::TempDir) -> std::path::PathBuf {
+    write_config(
+        dir.path(),
+        8,   // block_size
+        16,  // conv_group_size
+        2,   // conv_kernel_size
+        256, // selector_rank
+        16,  // selector_top_k
+        &[5, 19, 33, 47, 61],
+        5120,  // hidden_size
+        17408, // intermediate_size
+        5,     // num_hidden_layers
+        64,    // num_target_layers
+        128,   // block_edge
+        &[
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "fc",
+            "candidate_selector.hidden_projection",
+            ".attention_conv.kernel_projection",
+            ".mlp_conv.kernel_projection",
+        ],
+    )
+}
+
+fn load(dir: &support::TempDir) -> Result<DflashConfig, ConfigError> {
+    read(&defaults(dir))
+}
+
+#[test]
+fn geometry_comes_from_the_configuration() {
+    let dir = TempDir::new("config-basic");
+    let config = load(&dir).expect("a supported configuration loads");
+
+    assert_eq!(config.block_size, 8);
+    assert_eq!(config.selector_rank, 256);
+    assert_eq!(config.selector_top_k, 16);
+    assert_eq!(config.target_layer_ids, vec![5, 19, 33, 47, 61]);
+    assert_eq!(config.conv_group_size, 16);
+    assert_eq!(config.conv_kernel_size, 2);
+    assert_eq!(config.num_hidden_layers, 5);
+    assert_eq!(config.num_target_layers, 64);
+    assert!(
+        !config.is_causal,
+        "the reference declares a non-causal block"
+    );
+    assert_eq!(config.quant.weight_block_size, [128, 128]);
+}
+
+#[test]
+fn block_size_is_the_anchor_plus_its_proposals() {
+    let dir = TempDir::new("config-block");
+    let config = load(&dir).expect("a supported configuration loads");
+
+    // One anchor and at most block_size - 1 proposals, so the rows the target
+    // verifies for one block equal the block size.
+    assert_eq!(config.max_proposals(), 7);
+    assert_eq!(config.verify_rows(), 8);
+    assert_eq!(config.max_proposals() + 1, config.verify_rows());
+}
+
+#[test]
+fn a_block_of_one_row_has_no_proposals() {
+    let dir = TempDir::new("config-block-one");
+    let path = write_config(
+        dir.path(),
+        1, // block_size
+        16,
+        2,
+        256,
+        16,
+        &[3],
+        5120,
+        17408,
+        5,
+        64,
+        128,
+        &["fc"],
+    );
+    let config = read(&path).expect("a block of one row is a legal configuration");
+
+    assert_eq!(config.block_size, 1);
+    assert_eq!(config.max_proposals(), 0);
+    assert_eq!(config.verify_rows(), 1);
+}
+
+#[test]
+fn a_sibling_configuration_loads_without_a_code_change() {
+    let dir = TempDir::new("config-sibling");
+    // Different layer count, different block size, different hidden and
+    // intermediate widths, different capture list, and a smaller block edge.
+    let path = write_config(
+        dir.path(),
+        4,  // block_size
+        8,  // conv_group_size
+        4,  // conv_kernel_size
+        64, // selector_rank
+        8,  // selector_top_k
+        &[1, 9],
+        1024, // hidden_size
+        2816, // intermediate_size
+        3,    // num_hidden_layers
+        12,   // num_target_layers
+        32,   // block_edge
+        &[".attention_conv.kernel_projection"],
+    );
+    let config = read(&path).expect("a sibling configuration loads unchanged");
+
+    assert_eq!(config.block_size, 4);
+    assert_eq!(config.max_proposals(), 3);
+    assert_eq!(config.target_layer_ids, vec![1, 9]);
+    assert_eq!(config.hidden_size, 1024);
+    assert_eq!(config.num_hidden_layers, 3);
+    assert_eq!(config.num_target_layers, 12);
+    assert_eq!(config.quant.weight_block_size, [32, 32]);
+}
+
+#[test]
+fn the_scale_grid_is_a_ceiling_per_dimension() {
+    let dir = TempDir::new("config-grid");
+    let config = load(&dir).expect("a supported configuration loads");
+
+    assert_eq!(config.quant.grid_for(&[17408, 5120]), vec![136, 40]);
+    assert_eq!(config.quant.grid_for(&[5120, 4096]), vec![40, 32]);
+    // A short edge still gets a whole trailing tile; the extra lanes are simply
+    // never addressed. This is the case a hard-coded division would refuse.
+    assert_eq!(config.quant.grid_for(&[5, 3]), vec![1, 1]);
+    assert_eq!(config.quant.grid_for(&[256, 130]), vec![2, 2]);
+}
+
+#[test]
+fn retained_modules_are_matched_by_name_or_dotted_suffix() {
+    let dir = TempDir::new("config-retained");
+    let config = load(&dir).expect("a supported configuration loads");
+
+    assert!(config.quant.retains("fc.weight"));
+    assert!(config
+        .quant
+        .retains("candidate_selector.hidden_projection.weight"));
+    // The dotted entries in the retained list are suffix families, so they
+    // cover every layer without naming each one.
+    assert!(config
+        .quant
+        .retains("layers.3.attention_conv.kernel_projection.weight"));
+    assert!(!config.quant.retains("layers.3.mlp_proj.weight"));
+}
+
+#[test]
+fn a_zero_block_size_is_refused() {
+    let dir = TempDir::new("config-zero-block");
+    let path = write_config(
+        dir.path(),
+        0,
+        16,
+        2,
+        256,
+        16,
+        &[3],
+        5120,
+        17408,
+        5,
+        64,
+        128,
+        &["fc"],
+    );
+
+    match read(&path) {
+        Err(ConfigError::Invalid { field, value, .. }) => {
+            assert_eq!(field, "block_size");
+            assert_eq!(value, "0", "the message names the value found");
+        }
+        other => panic!("a zero block size is refused, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_capture_layer_outside_the_target_is_refused() {
+    let dir = TempDir::new("config-capture-range");
+    let path = write_config(
+        dir.path(),
+        8,
+        16,
+        2,
+        256,
+        16,
+        &[3, 99],
+        5120,
+        17408,
+        5,
+        64,
+        128,
+        &["fc"],
+    );
+
+    match read(&path) {
+        Err(ConfigError::CaptureOutOfRange {
+            id,
+            num_target_layers,
+        }) => {
+            assert_eq!(id, 99);
+            assert_eq!(num_target_layers, 64, "the message cites the configuration");
+        }
+        other => panic!("an out-of-range capture layer is refused, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_repeated_capture_layer_is_refused() {
+    let dir = TempDir::new("config-capture-dup");
+    let path = write_config(
+        dir.path(),
+        8,
+        16,
+        2,
+        256,
+        16,
+        &[3, 9, 3],
+        5120,
+        17408,
+        5,
+        64,
+        128,
+        &["fc"],
+    );
+
+    match read(&path) {
+        Err(ConfigError::DuplicateCapture { id }) => assert_eq!(id, 3),
+        other => panic!("a repeated capture layer is refused, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_empty_capture_list_is_refused() {
+    let dir = TempDir::new("config-capture-empty");
+    let path = write_config(
+        dir.path(),
+        8,
+        16,
+        2,
+        256,
+        16,
+        &[],
+        5120,
+        17408,
+        5,
+        64,
+        128,
+        &["fc"],
+    );
+
+    match read(&path) {
+        Err(ConfigError::Invalid { field, .. }) => assert_eq!(field, "target_layer_ids"),
+        other => panic!("an empty capture list is refused, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_hidden_size_that_does_not_divide_into_conv_groups_is_refused() {
+    let dir = TempDir::new("config-conv-groups");
+    // 100 is not a whole number of groups of 16.
+    let path = write_config(
+        dir.path(),
+        8,
+        16,
+        2,
+        256,
+        16,
+        &[3],
+        100,
+        17408,
+        5,
+        64,
+        128,
+        &["fc"],
+    );
+
+    match read(&path) {
+        Err(ConfigError::Invalid { field, .. }) => assert_eq!(field, "hidden_size"),
+        other => panic!("an indivisible hidden size is refused, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_unsupported_quantization_format_is_refused_and_names_what_it_found() {
+    let dir = TempDir::new("config-fmt");
+    let mut value = support::default_config_value();
+    let quantization = value
+        .get_mut("quantization_config")
+        .and_then(serde_json::Value::as_object_mut)
+        .expect("the default carries quantization_config");
+    quantization.insert("fmt".into(), serde_json::json!("fp8_e5m2"));
+    quantization.insert("quant_method".into(), serde_json::json!("int8"));
+    let path = support::write_config_value(dir.path(), &value);
+
+    match read(&path) {
+        Err(ConfigError::Unsupported { field, found }) => {
+            assert_eq!(field, "quantization_config.fmt");
+            assert_eq!(found, "fp8_e5m2", "the message names the value found");
+        }
+        other => panic!("an unsupported format is refused, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_unsupported_quantization_method_is_refused() {
+    let dir = TempDir::new("config-method");
+    let mut value = support::default_config_value();
+    value["quantization_config"]["quant_method"] = serde_json::json!("int8");
+    let path = support::write_config_value(dir.path(), &value);
+
+    match read(&path) {
+        Err(ConfigError::Unsupported { field, found }) => {
+            assert_eq!(field, "quantization_config.quant_method");
+            assert_eq!(found, "int8");
+        }
+        other => panic!("an unsupported method is refused, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_scale_format_this_crate_cannot_read_is_refused() {
+    let dir = TempDir::new("config-scale-fmt");
+    let mut value = support::default_config_value();
+    value["quantization_config"]["scale_fmt"] = serde_json::json!("bfloat16");
+    let path = support::write_config_value(dir.path(), &value);
+
+    match read(&path) {
+        Err(ConfigError::Unsupported { field, found }) => {
+            assert_eq!(field, "quantization_config.scale_fmt");
+            assert_eq!(found, "bfloat16");
+        }
+        other => panic!("an unsupported scale format is refused, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_block_that_is_not_a_pair_is_refused() {
+    let dir = TempDir::new("config-block-shape");
+    let mut value = support::default_config_value();
+    value["quantization_config"]["weight_block_size"] = serde_json::json!([128]);
+    let path = support::write_config_value(dir.path(), &value);
+
+    match read(&path) {
+        Err(ConfigError::Invalid { field, .. }) => {
+            assert_eq!(field, "quantization_config.weight_block_size")
+        }
+        other => panic!("a block that is not a pair is refused, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_zero_block_edge_is_refused_by_the_axis_that_declares_it() {
+    let dir = TempDir::new("config-block-zero");
+    let mut value = support::default_config_value();
+    value["quantization_config"]["weight_block_size"] = serde_json::json!([128, 0]);
+    let path = support::write_config_value(dir.path(), &value);
+
+    match read(&path) {
+        Err(ConfigError::Invalid {
+            field,
+            value: found,
+            ..
+        }) => {
+            assert_eq!(field, "quantization_config.weight_block_size[1]");
+            assert_eq!(found, "0");
+        }
+        other => panic!("a zero block edge is refused, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_missing_field_is_refused_by_name() {
+    let dir = TempDir::new("config-missing");
+    let mut value = support::default_config_value();
+    value["dflash_config"]
+        .as_object_mut()
+        .expect("dflash_config is an object")
+        .remove("selector_top_k");
+    let path = support::write_config_value(dir.path(), &value);
+
+    match read(&path) {
+        Err(ConfigError::Parse { message, .. }) => {
+            assert!(message.contains("selector_top_k"), "message was {message}")
+        }
+        other => panic!("a missing field is refused, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_unquantized_bf16_checkpoint_loads_without_quantization_config() {
+    let dir = TempDir::new("config-unquantized-bf16");
+    let mut value = support::default_config_value();
+    value
+        .as_object_mut()
+        .expect("config is an object")
+        .remove("quantization_config");
+    let path = support::write_config_value(dir.path(), &value);
+
+    let config = read(&path).expect("unquantized BF16 DFlash2 config should load");
+    assert!(config.quant.is_unquantized());
+    assert_eq!(config.quant.weight_block_size, [0, 0]);
+    assert!(config.quant.retained_modules.is_empty());
+}
+
+#[test]
+fn unknown_fields_are_ignored_so_a_producer_revision_does_not_break_the_load() {
+    let dir = TempDir::new("config-unknown");
+    let mut value = support::default_config_value();
+    value["a_field_this_crate_never_reads"] = serde_json::json!({"nested": [1, 2, 3]});
+    value["dflash_config"]["a_nested_unknown"] = serde_json::json!("ignored");
+    let path = support::write_config_value(dir.path(), &value);
+
+    assert!(
+        read(&path).is_ok(),
+        "an unknown field does not stop the load"
+    );
+}
+
+#[test]
+fn the_capture_projection_width_is_a_whole_number_of_captured_layers() {
+    let dir = TempDir::new("config-capture-width");
+    let config = load(&dir).expect("a supported configuration loads");
+
+    // Five captured layers mixing to 25600 leaves 5120 each.
+    assert_eq!(config.capture_width(25600).expect("divides"), 5120);
+    assert!(matches!(
+        config.capture_width(25601),
+        Err(ConfigError::CaptureWidth {
+            projection_input: 25601,
+            capture_layers: 5
+        })
+    ));
+}
+
+#[test]
+fn the_attention_rope_and_mask_fields_are_read_not_assumed() {
+    let dir = TempDir::new("config-attention-fields");
+    let config = load(&dir).expect("a supported configuration loads");
+
+    assert_eq!(config.rope_theta, 10_000_000.0, "the angle base is read");
+    assert_eq!(config.sliding_window, 2048, "the window is read");
+    assert_eq!(config.mask_token_id, 248_070, "the mask token is read");
+    assert_eq!(config.attention_heads.query, 32, "query heads are read");
+    assert_eq!(config.attention_heads.kv, 8, "key-value heads are read");
+}
+
+#[test]
+fn a_row_position_is_the_anchor_plus_its_offset() {
+    let dir = TempDir::new("config-row-position");
+    let config = load(&dir).expect("a supported configuration loads");
+
+    assert_eq!(config.row_position(100, 0), 100, "the anchor sits at it");
+    assert_eq!(
+        config.row_position(100, 1),
+        101,
+        "the first proposal follows"
+    );
+    assert_eq!(
+        config.row_position(100, config.max_proposals()),
+        107,
+        "the last of seven proposals follows the anchor"
+    );
+}
+
+#[test]
+fn a_checkpoint_without_a_rotary_embedding_is_refused_by_name() {
+    let dir = TempDir::new("config-no-rope");
+    let mut value = support::default_config_value();
+    value
+        .as_object_mut()
+        .expect("the default is an object")
+        .remove("rope_parameters");
+    let path = support::write_config_value(dir.path(), &value);
+
+    match read(&path) {
+        Err(ConfigError::Missing { field, .. }) => {
+            assert_eq!(field, "rope_parameters", "the field is named")
+        }
+        other => panic!("a missing rotary embedding is refused, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_flat_rope_theta_is_read_for_a_checkpoint_that_states_one() {
+    let dir = TempDir::new("config-flat-rope");
+    let mut value = support::default_config_value();
+    let object = value.as_object_mut().expect("the default is an object");
+    object.remove("rope_parameters");
+    object.insert("rope_theta".to_string(), serde_json::json!(500_000.0));
+    let path = support::write_config_value(dir.path(), &value);
+
+    let config = read(&path).expect("the older flat form still loads");
+    assert_eq!(config.rope_theta, 500_000.0);
+}
+
+#[test]
+fn a_scaled_rotary_embedding_is_refused_rather_than_run_as_the_default() {
+    let dir = TempDir::new("config-scaled-rope");
+    let mut value = support::default_config_value();
+    value["rope_parameters"]["rope_type"] = serde_json::json!("yarn");
+    let path = support::write_config_value(dir.path(), &value);
+
+    match read(&path) {
+        Err(ConfigError::Unsupported { field, found }) => {
+            assert_eq!(field, "rope_parameters.rope_type");
+            assert_eq!(found, "yarn");
+        }
+        other => panic!("a scaled rotation is refused, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_zero_angle_base_is_refused() {
+    let dir = TempDir::new("config-rope-zero");
+    let mut value = support::default_config_value();
+    value["rope_parameters"]["rope_theta"] = serde_json::json!(0.0);
+    let path = support::write_config_value(dir.path(), &value);
+
+    match read(&path) {
+        Err(ConfigError::Invalid { field, .. }) => {
+            assert_eq!(field, "rope_parameters.rope_theta")
+        }
+        other => panic!("a zero angle base is refused, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_mask_token_outside_the_vocabulary_is_refused() {
+    let dir = TempDir::new("config-mask-range");
+    let mut value = support::default_config_value();
+    value["dflash_config"]["mask_token_id"] = serde_json::json!(248_320_u64);
+    let path = support::write_config_value(dir.path(), &value);
+
+    match read(&path) {
+        Err(ConfigError::MaskTokenOutOfRange { id, vocab_size }) => {
+            assert_eq!(id, 248_320);
+            assert_eq!(vocab_size, 248_320);
+        }
+        other => panic!("an out-of-vocabulary mask token is refused, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_missing_mask_token_is_refused_by_name() {
+    let dir = TempDir::new("config-no-mask");
+    let mut value = support::default_config_value();
+    value["dflash_config"]
+        .as_object_mut()
+        .expect("the default carries dflash_config")
+        .remove("mask_token_id");
+    let path = support::write_config_value(dir.path(), &value);
+
+    match read(&path) {
+        Err(ConfigError::Missing { field, .. }) => {
+            assert_eq!(field, "dflash_config.mask_token_id")
+        }
+        other => panic!("a missing mask token is refused, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_zero_head_count_is_refused() {
+    let dir = TempDir::new("config-zero-heads");
+    let mut value = support::default_config_value();
+    value["num_key_value_heads"] = serde_json::json!(0);
+    let path = support::write_config_value(dir.path(), &value);
+
+    match read(&path) {
+        Err(ConfigError::Invalid { field, .. }) => {
+            assert_eq!(field, "num_key_value_heads")
+        }
+        other => panic!("a zero head count is refused, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_sibling_checkpoint_carries_its_own_rope_and_window() {
+    let dir = TempDir::new("config-sibling");
+    let mut value = support::default_config_value();
+    value["sliding_window"] = serde_json::json!(4096);
+    value["rope_parameters"]["rope_theta"] = serde_json::json!(1_000_000.0);
+    value["dflash_config"]["mask_token_id"] = serde_json::json!(7_u64);
+    value["num_attention_heads"] = serde_json::json!(16);
+    value["num_key_value_heads"] = serde_json::json!(4);
+    let path = support::write_config_value(dir.path(), &value);
+
+    let config = read(&path).expect("a sibling configuration loads");
+    assert_eq!(config.sliding_window, 4096);
+    assert_eq!(config.rope_theta, 1_000_000.0);
+    assert_eq!(config.mask_token_id, 7);
+    assert_eq!(config.attention_heads.query, 16);
+    assert_eq!(config.attention_heads.kv, 4);
+}
+
+#[test]
+fn the_rotary_pair_count_follows_the_head_dimension() {
+    let dir = TempDir::new("config-rope-pairs");
+    let config = load(&dir).expect("a supported configuration loads");
+
+    assert_eq!(config.rope_pairs(128).expect("128 is a whole number"), 64);
+    assert!(
+        matches!(
+            config.rope_pairs(127),
+            Err(ConfigError::Invalid {
+                field: "head_dim",
+                ..
+            })
+        ),
+        "an odd head dimension is not a whole number of rotary pairs"
+    );
+}
+
+#[test]
+fn inkling_post_final_norm_capture_and_after_correction_softcap_load_cleanly() {
+    let dir = TempDir::new("config-inkling-dflash2");
+    let mut value = support::default_config_value();
+    value["hidden_size"] = serde_json::json!(2304);
+    value["intermediate_size"] = serde_json::json!(6912);
+    value["num_target_layers"] = serde_json::json!(48);
+    value["vocab_size"] = serde_json::json!(201024);
+    value["rope_parameters"]["rope_theta"] = serde_json::json!(10000.0);
+    value.as_object_mut().unwrap().remove("quantization_config");
+    value["dflash_config"]["mask_token_id"] = serde_json::json!(200056_u64);
+    value["dflash_config"]["target_layer_ids"] = serde_json::json!([5, 23, 41, 48]);
+    value["dflash_config"]["final_logit_softcapping"] = serde_json::json!(30.0);
+    value["dflash_config"]["selector_softcap_mode"] = serde_json::json!("after_correction");
+    let path = support::write_config_value(dir.path(), &value);
+
+    let config = read(&path).expect("Inkling-2-Mini DFlash2 configuration loads");
+    assert_eq!(config.target_layer_ids, vec![5, 23, 41, 48]);
+    assert_eq!(config.final_logit_softcapping, Some(30.0));
+    assert_eq!(
+        config.selector_softcap_mode,
+        dflash2::SelectorSoftcapMode::AfterCorrection
+    );
+
+    // Out-of-bounds `49 > num_target_layers (48)` is still refused:
+    let mut bad_layer = value.clone();
+    bad_layer["dflash_config"]["target_layer_ids"] = serde_json::json!([5, 23, 41, 49]);
+    let bad_layer_path = support::write_config_value(dir.path(), &bad_layer);
+    assert!(matches!(
+        read(&bad_layer_path),
+        Err(ConfigError::CaptureOutOfRange {
+            id: 49,
+            num_target_layers: 48
+        })
+    ));
+
+    // Invalid softcap mode and non-positive softcap scale are refused:
+    let mut bad_mode = value.clone();
+    bad_mode["dflash_config"]["selector_softcap_mode"] = serde_json::json!("unknown_mode");
+    let bad_mode_path = support::write_config_value(dir.path(), &bad_mode);
+    assert!(matches!(
+        read(&bad_mode_path),
+        Err(ConfigError::Unsupported {
+            field: "dflash_config.selector_softcap_mode",
+            ..
+        })
+    ));
+
+    let mut bad_cap = value;
+    bad_cap["dflash_config"]["final_logit_softcapping"] = serde_json::json!(0.0);
+    let bad_cap_path = support::write_config_value(dir.path(), &bad_cap);
+    assert!(matches!(
+        read(&bad_cap_path),
+        Err(ConfigError::Invalid {
+            field: "dflash_config.final_logit_softcapping",
+            ..
+        })
+    ));
+
+    // Verify `before_correction` vs `after_correction` selector scoring arithmetic:
+    let unary = [45.0f32, 10.0];
+    let pairs = [-20.0f32, 20.0, 0.0, 0.0];
+    let after = dflash2::combine_selector_scores_with_softcap(
+        &unary,
+        &pairs,
+        1,
+        2,
+        Some(30.0),
+        dflash2::SelectorSoftcapMode::AfterCorrection,
+    );
+    let before = dflash2::combine_selector_scores_with_softcap(
+        &unary,
+        &pairs,
+        1,
+        2,
+        Some(30.0),
+        dflash2::SelectorSoftcapMode::BeforeCorrection,
+    );
+    let want_after_0 = 30.0f32 * (25.0f32 / 30.0).tanh();
+    let want_before_0 = 30.0f32 * (45.0f32 / 30.0).tanh() - 20.0;
+    assert!((after[0] - want_after_0).abs() < 1e-6);
+    assert!((before[0] - want_before_0).abs() < 1e-6);
+    assert!(
+        (after[0] - before[0]).abs() > 1.0,
+        "after_correction and before_correction produce distinct scores under large pair terms"
+    );
+}
