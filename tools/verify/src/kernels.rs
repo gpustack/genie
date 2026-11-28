@@ -1,0 +1,3893 @@
+//! Shipped Metal kernel verification suite (`genie-verify kernels`).
+//!
+//! Opens the real Metal device with the shipped embedded `.metallib` and
+//! verifies each core hot-path kernel family against an independent CPU
+//! reference across standard and unaligned/tail shapes.
+
+use std::time::Instant;
+
+use metal::dflash::{
+    self, bf16_dot, encode_bf16_matmul, encode_fp8_block_matmul, fp8_block_dot, Bf16Shape, Fp8Shape,
+};
+use metal::identity::sha256_hex;
+use metal::kv_pool::{
+    encode_cache_write_v_paged, encode_rope_k_paged, KvFormat, KvPagePool, KvPoolLayout,
+    PAGED_KV_KERNELS,
+};
+use metal::metallib::KERNEL_METALLIB;
+use metal::nn::{
+    encode_attention_prefill_mma_paged, encode_bf16_to_i8_g64, encode_conv1d_silu_deferred,
+    encode_embed_gather_q5, encode_f32_to_f16, encode_gdn_copy_f32, encode_gdn_step_deferred,
+    encode_gdn_wy_prefill_chunk, encode_mma_f32_to_f16, encode_mul_sigmoid_to_i8_g64,
+    encode_q4_decode_m2, encode_q4_decode_pair, encode_q4_matmul_mma_half,
+    encode_q4_matmul_mma_half_wide, encode_q4_matmul_mma_half_wide_f16_bf16_out,
+    encode_q4_matmul_skinny, encode_q4_matmul_tensor_f16, encode_q4_matmul_tensor_f16_bf16_out,
+    encode_q4_matmul_tensor_w4a8, encode_q4_matmul_tensor_w4a8_i8,
+    encode_q4_matmul_tensor_w4a8_i8_bf16_out, encode_q5_matmul_mma, encode_q5_matmul_row,
+    encode_q5_matmul_skinny, encode_rmsnorm, encode_swiglu_bf16_to_f16,
+    encode_swiglu_bf16_to_i8_g64, encode_swiglu_f32_to_f16, encode_swiglu_f32_to_i8_g64,
+    gdn_wy_workspace_bytes, q4_tensor_padded_rows, w4a8_codes_bytes, w4a8_scales_bytes,
+    AttentionShape, Buffer, Device, GdnDeferredShape, GdnStepShape, GdnWyChunk, GpuError,
+    HalfMmaMatmulShape, TensorMatmulShape, BF16_TO_I8_G64_KERNEL, CONV1D_SILU_DEFERRED_KERNEL,
+    DOWN_ADD_KERNEL, EMBED_GATHER_Q5_KERNEL, F32_TO_I8_G64_KERNEL, GATE_UP_ACT_KERNEL,
+    GDN_COPY_F32_KERNEL, GDN_STEP_DEFERRED_KERNEL, GDN_STEP_KERNEL, MUL_SIGMOID_TO_I8_G64_KERNEL,
+    PAGED_PREFILL_MMA_KERNELS, Q4_DECODE_PAIR_17408_KERNEL, Q4_DECODE_PAIR_5120_KERNEL,
+    Q4_DECODE_PAIR_6144_KERNEL, Q4_DECODE_PAIR_ROWS_PER_GROUP, Q4_DECODE_ROW_PAIR_5120_KERNEL,
+    Q4_DECODE_ROW_PAIR_ROWS_PER_GROUP, Q4_ROW_GROUP_KERNEL, Q4_ROW_KERNEL, Q4_TENSOR_BF16_KERNEL,
+    Q4_TENSOR_BF16_M32_KERNEL, Q4_TENSOR_BF16_M64_KERNEL, Q4_TENSOR_KERNEL, Q4_TENSOR_M32_KERNEL,
+    Q4_TENSOR_M64_KERNEL, Q4_TENSOR_ROWS_PER_GROUP, Q4_TENSOR_W4A8_BF16_KERNEL,
+    Q4_TENSOR_W4A8_BF16_M32_KERNEL, Q4_TENSOR_W4A8_BF16_M64_KERNEL, Q4_TENSOR_W4A8_KERNEL,
+    Q4_TENSOR_W4A8_M32_KERNEL, Q4_TENSOR_W4A8_M64_KERNEL, Q5_MMA_KERNEL, Q5_ROW_KERNEL,
+    Q5_SKINNY_KERNEL, SWIGLU_BF16_TO_F16_KERNEL, SWIGLU_BF16_TO_I8_G64_KERNEL,
+    SWIGLU_F32_TO_F16_KERNEL, SWIGLU_F32_TO_I8_G64_KERNEL,
+};
+use serde::{Deserialize, Serialize};
+
+/// Every kernel verification suite supported by `genie-verify kernels`.
+pub const KERNEL_SUITES: &[&str] = &[
+    "q4_decode_pair",
+    "apple8_mlp",
+    "q4_decode_m2_m3",
+    "q4_matmul_skinny",
+    "q4_matmul_mma_half",
+    "bf16_activations",
+    "attention_prefill_mma_paged",
+    "gdn_deferred",
+    "gdn_wy_chunk",
+    "dflash",
+    "rmsnorm",
+    "q5_affine",
+    "q6_q8_affine",
+    "linear_matrix",
+    "moe_matrix",
+];
+
+/// Full JSON report emitted by `genie-verify kernels`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KernelsReport {
+    pub passed: bool,
+    pub gpu: String,
+    pub metallib_digest: String,
+    pub suites_run: usize,
+    pub suites_failed: usize,
+    pub suites_skipped: usize,
+    pub results: Vec<SuiteResult>,
+}
+
+/// Per-suite verification outcome.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuiteResult {
+    pub name: String,
+    pub status: String,
+    pub cases: usize,
+    pub max_abs: f32,
+    pub max_rel: f32,
+    pub tolerance_abs: f32,
+    pub tolerance_rel: f32,
+    pub elapsed_ms: f64,
+    pub failure: Option<String>,
+}
+
+/// Parse `--kernel` into an ordered list of suite names, or return an error
+/// naming the unknown suite and all known suites.
+pub fn resolve_suites(spec: &str) -> Result<Vec<&'static str>, String> {
+    if spec == "all" {
+        return Ok(KERNEL_SUITES.to_vec());
+    }
+    let mut selected = Vec::new();
+    for raw in spec.split(',') {
+        let name = raw.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let found = KERNEL_SUITES
+            .iter()
+            .copied()
+            .find(|&known| known == name)
+            .ok_or_else(|| {
+                format!(
+                    "unknown kernel suite '{name}'; known suites: {}",
+                    KERNEL_SUITES.join(", ")
+                )
+            })?;
+        if !selected.contains(&found) {
+            selected.push(found);
+        }
+    }
+    if selected.is_empty() {
+        return Err(format!(
+            "no kernel suites selected; known suites: {}",
+            KERNEL_SUITES.join(", ")
+        ));
+    }
+    Ok(selected)
+}
+
+/// Run the selected kernel verification suites on the real Metal device.
+pub fn run_suites(suites: &[&str], negative_control: bool) -> Result<KernelsReport, String> {
+    let probe = Device::open(&[]).map_err(|err| format!("Metal GPU device unavailable: {err}"))?;
+    let gpu = probe.name();
+    drop(probe);
+
+    let metallib_digest = sha256_hex(KERNEL_METALLIB);
+    let mut results = Vec::with_capacity(suites.len());
+    let mut inject_pending = negative_control;
+
+    for &suite in suites {
+        let result = run_one_suite(suite, inject_pending);
+        if result.status != "skipped" {
+            inject_pending = false;
+        }
+        results.push(result);
+    }
+
+    let suites_skipped = results.iter().filter(|r| r.status == "skipped").count();
+    let suites_failed = results.iter().filter(|r| r.status == "failed").count();
+    let suites_run = results.len() - suites_skipped;
+
+    Ok(KernelsReport {
+        passed: suites_failed == 0,
+        gpu,
+        metallib_digest,
+        suites_run,
+        suites_failed,
+        suites_skipped,
+        results,
+    })
+}
+
+fn run_one_suite(name: &str, inject_perturbation: bool) -> SuiteResult {
+    let start = Instant::now();
+    let outcome = match name {
+        "q4_decode_pair" => verify_q4_decode_pair(inject_perturbation),
+        "apple8_mlp" => verify_apple8_mlp(inject_perturbation),
+        "q4_decode_m2_m3" => verify_q4_decode_m2_m3(inject_perturbation),
+        "q4_matmul_skinny" => verify_q4_matmul_skinny(inject_perturbation),
+        "q4_matmul_mma_half" => verify_q4_matmul_mma_half(inject_perturbation),
+        "bf16_activations" => verify_bf16_activations(inject_perturbation),
+        "attention_prefill_mma_paged" => verify_attention_prefill_mma_paged(inject_perturbation),
+        "gdn_deferred" => verify_gdn_deferred(inject_perturbation),
+        "gdn_wy_chunk" => verify_gdn_wy_chunk(inject_perturbation),
+        "dflash" => verify_dflash(inject_perturbation),
+        "rmsnorm" => verify_rmsnorm(inject_perturbation),
+        "q5_affine" => verify_q5_affine(inject_perturbation),
+        "q6_q8_affine" => verify_q6_q8_affine_suite(inject_perturbation),
+        "linear_matrix" => verify_linear_matrix(inject_perturbation),
+        "moe_matrix" => verify_moe_matrix(inject_perturbation),
+        other => Err(format!("unknown suite '{other}'")),
+    };
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+    match outcome {
+        Ok(SuiteOutcome::Passed {
+            cases,
+            max_abs,
+            max_rel,
+            tol_abs,
+            tol_rel,
+        }) => SuiteResult {
+            name: name.to_owned(),
+            status: "passed".to_owned(),
+            cases,
+            max_abs,
+            max_rel,
+            tolerance_abs: tol_abs,
+            tolerance_rel: tol_rel,
+            elapsed_ms,
+            failure: None,
+        },
+        Ok(SuiteOutcome::Skipped { tol_abs, tol_rel }) => SuiteResult {
+            name: name.to_owned(),
+            status: "skipped".to_owned(),
+            cases: 0,
+            max_abs: 0.0,
+            max_rel: 0.0,
+            tolerance_abs: tol_abs,
+            tolerance_rel: tol_rel,
+            elapsed_ms,
+            failure: None,
+        },
+        Err(reason) => SuiteResult {
+            name: name.to_owned(),
+            status: "failed".to_owned(),
+            cases: 0,
+            max_abs: 0.0,
+            max_rel: 0.0,
+            tolerance_abs: 0.0,
+            tolerance_rel: 0.0,
+            elapsed_ms,
+            failure: Some(reason),
+        },
+    }
+}
+
+enum SuiteOutcome {
+    Passed {
+        cases: usize,
+        max_abs: f32,
+        max_rel: f32,
+        tol_abs: f32,
+        tol_rel: f32,
+    },
+    Skipped {
+        tol_abs: f32,
+        tol_rel: f32,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Shared deterministic generators, Q4 weights, and error metrics
+// ---------------------------------------------------------------------------
+
+fn prng_f32(count: usize, seed: u64, scale: f32) -> Vec<f32> {
+    let mut state = seed | 1;
+    (0..count)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let unit = ((state >> 40) as f32) / ((1u32 << 24) as f32);
+            (unit * 2.0 - 1.0) * scale
+        })
+        .collect()
+}
+
+fn bf16_bits(value: f32) -> u16 {
+    (value.to_bits() >> 16) as u16
+}
+
+fn bf16_round(value: f32) -> f32 {
+    f32::from_bits(value.to_bits() & 0xFFFF_0000)
+}
+
+fn f32_bytes(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn u32_bytes(values: &[u32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn u16_bytes(values: &[u16]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+struct CpuQ4Weight {
+    out_features: usize,
+    in_features: usize,
+    pattern_rows: usize,
+    pattern_words: Vec<u32>,
+    scales: Vec<u16>,
+    biases: Vec<u16>,
+}
+
+impl CpuQ4Weight {
+    fn generate(out_features: usize, in_features: usize, seed: u64) -> Self {
+        let groups_per_row = in_features / 64;
+        let words_per_row = in_features / 8;
+        let pattern_rows = out_features.min(64);
+        let mut pattern_words = Vec::with_capacity(pattern_rows * words_per_row);
+        let mut state = seed | 1;
+        for _ in 0..pattern_rows * words_per_row {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            pattern_words.push((state >> 32) as u32);
+        }
+
+        let mut scales = Vec::with_capacity(out_features * groups_per_row);
+        let mut biases = Vec::with_capacity(out_features * groups_per_row);
+        for row in 0..out_features {
+            let r_mod = (row % 251) as f32;
+            let r_hi = ((row / 251) % 1021) as f32;
+            for group in 0..groups_per_row {
+                let g = (group % 97) as f32;
+                scales.push(bf16_bits(
+                    0.008 + r_mod * 0.0001 + r_hi * 0.00001 + g * 0.0002,
+                ));
+                biases.push(bf16_bits(
+                    (r_mod - 125.0) * 0.0002 - r_hi * 0.00001 + g * 0.0001,
+                ));
+            }
+        }
+
+        Self {
+            out_features,
+            in_features,
+            pattern_rows,
+            pattern_words,
+            scales,
+            biases,
+        }
+    }
+
+    fn upload(&self, device: &Device) -> Result<(Buffer, Buffer, Buffer), GpuError> {
+        let words_per_row = self.in_features / 8;
+        let pattern_bytes = u32_bytes(&self.pattern_words);
+        let row_bytes = words_per_row * 4;
+        let mut packed_bytes = Vec::with_capacity(self.out_features * row_bytes);
+        for row in 0..self.out_features {
+            let src_row = row % self.pattern_rows;
+            packed_bytes
+                .extend_from_slice(&pattern_bytes[src_row * row_bytes..(src_row + 1) * row_bytes]);
+        }
+        Ok((
+            device.buffer_from_bytes(&packed_bytes)?,
+            device.buffer_from_bytes(&u16_bytes(&self.scales))?,
+            device.buffer_from_bytes(&u16_bytes(&self.biases))?,
+        ))
+    }
+
+    fn cpu_matmul_f64(&self, x: &[f32], rows: usize) -> Vec<f64> {
+        let groups_per_row = self.in_features / 64;
+        let words_per_row = self.in_features / 8;
+        let mut out = vec![0.0f64; rows * self.out_features];
+        for row in 0..rows {
+            let x_row = &x[row * self.in_features..(row + 1) * self.in_features];
+            for col in 0..self.out_features {
+                let pat_row = col % self.pattern_rows;
+                let mut acc = 0.0f64;
+                for g in 0..groups_per_row {
+                    let scale =
+                        f32::from_bits(u32::from(self.scales[col * groups_per_row + g]) << 16)
+                            as f64;
+                    let bias =
+                        f32::from_bits(u32::from(self.biases[col * groups_per_row + g]) << 16)
+                            as f64;
+                    for w in 0..8usize {
+                        let word = self.pattern_words[pat_row * words_per_row + g * 8 + w];
+                        for s in 0..8usize {
+                            let nib = ((word >> (4 * s)) & 0xF) as f64;
+                            let xv = x_row[g * 64 + w * 8 + s] as f64;
+                            acc += xv * (nib * scale + bias);
+                        }
+                    }
+                }
+                out[row * self.out_features + col] = acc;
+            }
+        }
+        out
+    }
+}
+
+fn check_parity(
+    label: &str,
+    reference: &[f32],
+    candidate: &mut [f32],
+    tol_abs: f32,
+    tol_rel: f32,
+    inject_perturbation: bool,
+) -> Result<(f32, f32), String> {
+    if reference.len() != candidate.len() {
+        return Err(format!(
+            "{label}: length mismatch (ref={}, got={})",
+            reference.len(),
+            candidate.len()
+        ));
+    }
+    let largest = reference
+        .iter()
+        .fold(0.0f32, |acc, &v| acc.max(v.abs()))
+        .max(1.0);
+    if inject_perturbation && !candidate.is_empty() {
+        candidate[0] += 10.0 + largest;
+    }
+
+    let mut max_abs = 0.0f32;
+    let mut max_rel = 0.0f32;
+    let rel_floor = (largest * 1.0e-3).max(1.0e-3);
+    for (idx, (&exp, &got)) in reference.iter().zip(candidate.iter()).enumerate() {
+        if !exp.is_finite() || !got.is_finite() {
+            return Err(format!(
+                "{label}: non-finite value at {idx} (exp={exp}, got={got})"
+            ));
+        }
+        let abs_err = (got - exp).abs();
+        max_abs = max_abs.max(abs_err);
+        if exp.abs() >= rel_floor {
+            max_rel = max_rel.max(abs_err / exp.abs());
+        }
+        let val_rel = abs_err / exp.abs().max(f32::MIN_POSITIVE);
+        if abs_err > tol_abs * largest && val_rel > tol_rel {
+            return Err(format!(
+                "{label}: error at {idx} (exp={exp}, got={got}, abs={abs_err:.3e}, rel={val_rel:.3e}) \
+                 exceeded tol_abs={tol_abs:.3e} and tol_rel={tol_rel:.3e}"
+            ));
+        }
+    }
+    Ok((max_abs, max_rel))
+}
+
+fn open_device(kernels: &[&'static str]) -> Result<Device, String> {
+    Device::open(kernels).map_err(|err| format!("Device::open failed: {err}"))
+}
+
+fn gpu_err(ctx: &str, err: impl std::fmt::Display) -> String {
+    format!("{ctx}: {err}")
+}
+
+// ---------------------------------------------------------------------------
+// 1. q4_decode_pair
+// ---------------------------------------------------------------------------
+
+fn verify_q4_decode_pair(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
+    const TOL_ABS: f32 = 1.0e-3;
+    const TOL_REL: f32 = 1.0e-3;
+
+    let device = open_device(&[Q4_ROW_KERNEL, Q4_ROW_GROUP_KERNEL])?;
+    let cases = [
+        (
+            Q4_DECODE_PAIR_5120_KERNEL,
+            Q4_DECODE_PAIR_ROWS_PER_GROUP,
+            128usize,
+            5120usize,
+        ),
+        (
+            Q4_DECODE_PAIR_6144_KERNEL,
+            Q4_DECODE_PAIR_ROWS_PER_GROUP,
+            128,
+            6144,
+        ),
+        (
+            Q4_DECODE_PAIR_17408_KERNEL,
+            Q4_DECODE_PAIR_ROWS_PER_GROUP,
+            128,
+            17408,
+        ),
+        (
+            Q4_DECODE_ROW_PAIR_5120_KERNEL,
+            Q4_DECODE_ROW_PAIR_ROWS_PER_GROUP,
+            47,
+            5120,
+        ),
+        (
+            Q4_DECODE_PAIR_5120_KERNEL,
+            Q4_DECODE_PAIR_ROWS_PER_GROUP,
+            259,
+            5120,
+        ),
+    ];
+
+    let mut worst_abs = 0.0f32;
+    let mut worst_rel = 0.0f32;
+    for (idx, &(kernel, rows_per_group, out_features, in_features)) in cases.iter().enumerate() {
+        let weight = CpuQ4Weight::generate(out_features, in_features, 100 + idx as u64);
+        let (packed, scales, biases) = weight
+            .upload(&device)
+            .map_err(|e| gpu_err("upload weight", e))?;
+        let x_vals = prng_f32(in_features, 200 + in_features as u64, 1.5);
+        let x_buf = device
+            .buffer_from_bytes(&f32_bytes(&x_vals))
+            .map_err(|e| gpu_err("upload x", e))?;
+        let out_buf = device
+            .buffer(out_features * 4)
+            .map_err(|e| gpu_err("alloc out", e))?;
+
+        let enc = device.encode().map_err(|e| gpu_err("encode", e))?;
+        encode_q4_decode_pair(
+            &enc,
+            kernel,
+            rows_per_group,
+            1,
+            out_features,
+            in_features,
+            &x_buf,
+            &packed,
+            &scales,
+            &biases,
+            &out_buf,
+        )
+        .map_err(|e| gpu_err(kernel, e))?;
+        enc.finish().map_err(|e| gpu_err("finish", e))?;
+
+        let mut got = out_buf.read_f32().map_err(|e| gpu_err("read out", e))?;
+        let want: Vec<f32> = weight
+            .cpu_matmul_f64(&x_vals, 1)
+            .into_iter()
+            .map(|v| v as f32)
+            .collect();
+        let (a, r) = check_parity(
+            &format!("{kernel}(O={out_features},K={in_features})"),
+            &want,
+            &mut got,
+            TOL_ABS,
+            TOL_REL,
+            inject_perturbation && idx == 0,
+        )?;
+        worst_abs = worst_abs.max(a);
+        worst_rel = worst_rel.max(r);
+    }
+
+    Ok(SuiteOutcome::Passed {
+        cases: cases.len(),
+        max_abs: worst_abs,
+        max_rel: worst_rel,
+        tol_abs: TOL_ABS,
+        tol_rel: TOL_REL,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 2. apple8_mlp
+// ---------------------------------------------------------------------------
+
+fn verify_apple8_mlp(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
+    const TOL_ABS: f32 = 1.0e-3;
+    const TOL_REL: f32 = 1.0e-3;
+    const HIDDEN: usize = 5120;
+    const INTERMEDIATE: usize = 17408;
+
+    let mut device = open_device(&[Q4_ROW_KERNEL, Q4_ROW_GROUP_KERNEL])?;
+    if !device.supports_fused_mlp() {
+        return Ok(SuiteOutcome::Skipped {
+            tol_abs: TOL_ABS,
+            tol_rel: TOL_REL,
+        });
+    }
+    device
+        .prepare_fused_mlp()
+        .map_err(|e| gpu_err("prepare_fused_mlp", e))?;
+
+    let gate = CpuQ4Weight::generate(INTERMEDIATE, HIDDEN, 301);
+    let up = CpuQ4Weight::generate(INTERMEDIATE, HIDDEN, 302);
+    let down = CpuQ4Weight::generate(HIDDEN, INTERMEDIATE, 303);
+    let (gate_p, gate_s, gate_b) = gate.upload(&device).map_err(|e| gpu_err("gate", e))?;
+    let (up_p, up_s, up_b) = up.upload(&device).map_err(|e| gpu_err("up", e))?;
+    let (down_p, down_s, down_b) = down.upload(&device).map_err(|e| gpu_err("down", e))?;
+
+    let normed_vals = prng_f32(HIDDEN, 311, 1.5);
+    let residual_vals = prng_f32(HIDDEN, 317, 1.5);
+    let normed = device
+        .buffer_from_bytes(&f32_bytes(&normed_vals))
+        .map_err(|e| gpu_err("normed", e))?;
+    let act = device
+        .buffer(INTERMEDIATE * 4)
+        .map_err(|e| gpu_err("act", e))?;
+    let x = device
+        .buffer_from_bytes(&f32_bytes(&residual_vals))
+        .map_err(|e| gpu_err("x", e))?;
+
+    let enc = device.encode().map_err(|e| gpu_err("encode", e))?;
+    for (slot, buf) in [
+        &normed, &gate_p, &gate_s, &gate_b, &up_p, &up_s, &up_b, &act,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        enc.bind(slot, buf);
+    }
+    enc.dispatch_threadgroups(GATE_UP_ACT_KERNEL, INTERMEDIATE / 4, 1, 64)
+        .map_err(|e| gpu_err("gate_up_act", e))?;
+    enc.buffer_barrier(&act);
+    for (slot, buf) in [&act, &down_p, &down_s, &down_b, &x]
+        .into_iter()
+        .enumerate()
+    {
+        enc.bind(slot, buf);
+    }
+    enc.dispatch_threadgroups(DOWN_ADD_KERNEL, HIDDEN / 8, 1, 64)
+        .map_err(|e| gpu_err("down_add", e))?;
+    enc.finish().map_err(|e| gpu_err("finish", e))?;
+
+    let gate_ref = gate.cpu_matmul_f64(&normed_vals, 1);
+    let up_ref = up.cpu_matmul_f64(&normed_vals, 1);
+    let act_ref: Vec<f32> = gate_ref
+        .iter()
+        .zip(up_ref.iter())
+        .map(|(&g, &u)| {
+            let silu = g / (1.0 + (-g).exp());
+            (silu * u) as f32
+        })
+        .collect();
+    let down_ref = down.cpu_matmul_f64(&act_ref, 1);
+    let want: Vec<f32> = residual_vals
+        .iter()
+        .zip(down_ref.iter())
+        .map(|(&r, &d)| (r as f64 + d) as f32)
+        .collect();
+
+    let mut got = x.read_f32().map_err(|e| gpu_err("read x", e))?;
+    let (max_abs, max_rel) = check_parity(
+        "apple8_mlp",
+        &want,
+        &mut got,
+        TOL_ABS,
+        TOL_REL,
+        inject_perturbation,
+    )?;
+
+    Ok(SuiteOutcome::Passed {
+        cases: 1,
+        max_abs,
+        max_rel,
+        tol_abs: TOL_ABS,
+        tol_rel: TOL_REL,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 3. q4_decode_m2_m3
+// ---------------------------------------------------------------------------
+
+fn verify_q4_decode_m2_m3(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
+    const TOL_ABS: f32 = 1.0e-3;
+    const TOL_REL: f32 = 1.0e-3;
+
+    let device = open_device(&[Q4_ROW_KERNEL])?;
+    let cases = [
+        (2usize, 259usize, 5120usize),
+        (2, 47, 5120),
+        (3, 259, 6144),
+        (3, 47, 17408),
+        (3, 513, 256),
+    ];
+
+    let mut worst_abs = 0.0f32;
+    let mut worst_rel = 0.0f32;
+    for (idx, &(rows, out_features, in_features)) in cases.iter().enumerate() {
+        let weight = CpuQ4Weight::generate(out_features, in_features, 400 + idx as u64);
+        let (packed, scales, biases) = weight
+            .upload(&device)
+            .map_err(|e| gpu_err("upload weight", e))?;
+        let x_vals = prng_f32(rows * in_features, 500 + idx as u64, 1.0);
+        let x_buf = device
+            .buffer_from_bytes(&f32_bytes(&x_vals))
+            .map_err(|e| gpu_err("upload x", e))?;
+        let out_buf = device
+            .buffer(rows * out_features * 4)
+            .map_err(|e| gpu_err("alloc out", e))?;
+
+        let enc = device.encode().map_err(|e| gpu_err("encode", e))?;
+        encode_q4_decode_m2(
+            &enc,
+            rows,
+            out_features,
+            in_features,
+            &x_buf,
+            &packed,
+            &scales,
+            &biases,
+            &out_buf,
+        )
+        .map_err(|e| gpu_err("encode_q4_decode_m2", e))?;
+        enc.finish().map_err(|e| gpu_err("finish", e))?;
+
+        let mut got = out_buf.read_f32().map_err(|e| gpu_err("read out", e))?;
+        let want: Vec<f32> = weight
+            .cpu_matmul_f64(&x_vals, rows)
+            .into_iter()
+            .map(|v| v as f32)
+            .collect();
+        let (a, r) = check_parity(
+            &format!("q4_decode_m{rows}(O={out_features},K={in_features})"),
+            &want,
+            &mut got,
+            TOL_ABS,
+            TOL_REL,
+            inject_perturbation && idx == 0,
+        )?;
+        worst_abs = worst_abs.max(a);
+        worst_rel = worst_rel.max(r);
+    }
+
+    Ok(SuiteOutcome::Passed {
+        cases: cases.len(),
+        max_abs: worst_abs,
+        max_rel: worst_rel,
+        tol_abs: TOL_ABS,
+        tol_rel: TOL_REL,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 4. q4_matmul_skinny
+// ---------------------------------------------------------------------------
+
+fn verify_q4_matmul_skinny(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
+    const TOL_ABS: f32 = 1.0e-3;
+    const TOL_REL: f32 = 1.0e-3;
+
+    let device = open_device(&[Q4_ROW_KERNEL])?;
+    let cases = [
+        (4usize, 47usize, 5120usize),
+        (8, 515, 5120),
+        (12, 47, 6144),
+        (16, 515, 17408),
+    ];
+
+    let mut worst_abs = 0.0f32;
+    let mut worst_rel = 0.0f32;
+    for (idx, &(rows, out_features, in_features)) in cases.iter().enumerate() {
+        let weight = CpuQ4Weight::generate(out_features, in_features, 600 + idx as u64);
+        let (packed, scales, biases) = weight
+            .upload(&device)
+            .map_err(|e| gpu_err("upload weight", e))?;
+        let x_vals = prng_f32(rows * in_features, 700 + idx as u64, 1.0);
+        let x_buf = device
+            .buffer_from_bytes(&f32_bytes(&x_vals))
+            .map_err(|e| gpu_err("upload x", e))?;
+        let out_buf = device
+            .buffer(rows * out_features * 4)
+            .map_err(|e| gpu_err("alloc out", e))?;
+
+        let enc = device.encode().map_err(|e| gpu_err("encode", e))?;
+        encode_q4_matmul_skinny(
+            &enc,
+            rows,
+            out_features,
+            in_features,
+            &x_buf,
+            &packed,
+            &scales,
+            &biases,
+            &out_buf,
+        )
+        .map_err(|e| gpu_err("encode_q4_matmul_skinny", e))?;
+        enc.finish().map_err(|e| gpu_err("finish", e))?;
+
+        let mut got = out_buf.read_f32().map_err(|e| gpu_err("read out", e))?;
+        let want: Vec<f32> = weight
+            .cpu_matmul_f64(&x_vals, rows)
+            .into_iter()
+            .map(|v| v as f32)
+            .collect();
+        let (a, r) = check_parity(
+            &format!("q4_matmul_skinny(M={rows},N={out_features},K={in_features})"),
+            &want,
+            &mut got,
+            TOL_ABS,
+            TOL_REL,
+            inject_perturbation && idx == 0,
+        )?;
+        worst_abs = worst_abs.max(a);
+        worst_rel = worst_rel.max(r);
+    }
+
+    Ok(SuiteOutcome::Passed {
+        cases: cases.len(),
+        max_abs: worst_abs,
+        max_rel: worst_rel,
+        tol_abs: TOL_ABS,
+        tol_rel: TOL_REL,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 5. q4_matmul_mma_half (+ wide_gemm)
+// ---------------------------------------------------------------------------
+
+fn verify_q4_matmul_mma_half(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
+    const TOL_ABS: f32 = 2.0e-3;
+    const TOL_REL: f32 = 8.0e-2;
+
+    let device = open_device(&["q4_matmul", "q4_matmul_mma_half", "q4_matmul_narrow"])?;
+    let cases = [
+        (17usize, 65usize, 128usize, false),
+        (64, 129, 256, false),
+        (128, 256, 5120, false),
+        (64, 128, 5120, true),
+        (128, 256, 256, true),
+    ];
+
+    let mut worst_abs = 0.0f32;
+    let mut worst_rel = 0.0f32;
+    for (idx, &(rows, out_features, in_features, wide)) in cases.iter().enumerate() {
+        let weight = CpuQ4Weight::generate(out_features, in_features, 800 + idx as u64);
+        let (packed, scales, biases) = weight
+            .upload(&device)
+            .map_err(|e| gpu_err("upload weight", e))?;
+        let x_vals = prng_f32(rows * in_features, 900 + idx as u64, 1.0);
+        let x_buf = device
+            .buffer_from_bytes(&f32_bytes(&x_vals))
+            .map_err(|e| gpu_err("upload x", e))?;
+        let out_buf = device
+            .buffer(rows * out_features * 4)
+            .map_err(|e| gpu_err("alloc out", e))?;
+        let shape = HalfMmaMatmulShape::new(rows, out_features, in_features)
+            .map_err(|e| gpu_err("HalfMmaMatmulShape", e))?;
+
+        let enc = device.encode().map_err(|e| gpu_err("encode", e))?;
+        if wide {
+            let x_half = device
+                .buffer(rows * in_features * 2)
+                .map_err(|e| gpu_err("alloc x_half", e))?;
+            encode_q4_matmul_mma_half_wide(
+                &enc, shape, &x_buf, &x_half, &packed, &scales, &biases, &out_buf,
+            )
+            .map_err(|e| gpu_err("encode_q4_matmul_mma_half_wide", e))?;
+        } else {
+            encode_q4_matmul_mma_half(&enc, shape, &x_buf, &packed, &scales, &biases, &out_buf)
+                .map_err(|e| gpu_err("encode_q4_matmul_mma_half", e))?;
+        }
+        enc.finish().map_err(|e| gpu_err("finish", e))?;
+
+        let mut got = out_buf.read_f32().map_err(|e| gpu_err("read out", e))?;
+        let want: Vec<f32> = weight
+            .cpu_matmul_f64(&x_vals, rows)
+            .into_iter()
+            .map(|v| v as f32)
+            .collect();
+        let (a, r) = check_parity(
+            &format!("q4_matmul_mma_half(wide={wide},M={rows},N={out_features},K={in_features})"),
+            &want,
+            &mut got,
+            TOL_ABS,
+            TOL_REL,
+            inject_perturbation && idx == 0,
+        )?;
+        worst_abs = worst_abs.max(a);
+        worst_rel = worst_rel.max(r);
+    }
+
+    Ok(SuiteOutcome::Passed {
+        cases: cases.len(),
+        max_abs: worst_abs,
+        max_rel: worst_rel,
+        tol_abs: TOL_ABS,
+        tol_rel: TOL_REL,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 6. attention_prefill_mma_paged
+// ---------------------------------------------------------------------------
+
+fn quantize_int8_per_token_head(
+    data: &[f32],
+    tokens: usize,
+    heads: usize,
+    head_dim: usize,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; data.len()];
+    for t in 0..tokens {
+        for h in 0..heads {
+            let base = (t * heads + h) * head_dim;
+            let slice = &data[base..base + head_dim];
+            let max_abs = slice.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
+            for d in 0..head_dim {
+                let q = (slice[d] / scale).round().clamp(-127.0, 127.0);
+                out[base + d] = q * scale;
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cpu_causal_gqa_attention(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    tokens: usize,
+    offset: usize,
+    qheads: usize,
+    kheads: usize,
+    head_dim: usize,
+    scale: f32,
+) -> Vec<f32> {
+    let kv_len = offset + tokens;
+    let group_size = qheads / kheads;
+    let mut out = vec![0.0f32; tokens * qheads * head_dim];
+
+    for t in 0..tokens {
+        let causal_limit = offset + t;
+        for qh in 0..qheads {
+            let kh = qh / group_size;
+            let q_base = (t * qheads + qh) * head_dim;
+            let mut scores = Vec::with_capacity(causal_limit + 1);
+            let mut max_score = f64::NEG_INFINITY;
+            for kv_t in 0..=causal_limit.min(kv_len - 1) {
+                let k_base = (kv_t * kheads + kh) * head_dim;
+                let mut dot = 0.0f64;
+                for d in 0..head_dim {
+                    dot += (q[q_base + d] as f64) * (k[k_base + d] as f64);
+                }
+                let s = dot * (scale as f64);
+                max_score = max_score.max(s);
+                scores.push(s);
+            }
+            let mut sum_exp = 0.0f64;
+            for s in &mut scores {
+                *s = (*s - max_score).exp();
+                sum_exp += *s;
+            }
+            let inv_sum = 1.0 / sum_exp;
+            let out_base = (t * qheads + qh) * head_dim;
+            for d in 0..head_dim {
+                let mut acc = 0.0f64;
+                for (kv_t, &w) in scores.iter().enumerate() {
+                    let v_base = (kv_t * kheads + kh) * head_dim;
+                    acc += (w * inv_sum) * (v[v_base + d] as f64);
+                }
+                out[out_base + d] = acc as f32;
+            }
+        }
+    }
+    out
+}
+
+fn shuffled_page_table(num_pages: usize, seed: u64) -> Vec<u32> {
+    let mut slots: Vec<u32> = (0..num_pages as u32).collect();
+    let mut state = seed | 1;
+    for i in (1..slots.len()).rev() {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let j = (state >> 32) as usize % (i + 1);
+        slots.swap(i, j);
+    }
+    slots
+}
+
+fn verify_attention_prefill_mma_paged(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
+    const TOL_ABS: f32 = 3.0e-3;
+    const TOL_REL: f32 = 3.0e-3;
+
+    let mut kernels: Vec<&'static str> = PAGED_KV_KERNELS.to_vec();
+    kernels.extend_from_slice(PAGED_PREFILL_MMA_KERNELS);
+    let device = open_device(&kernels)?;
+
+    let page_size = 32usize;
+    let tokens = 64usize;
+    let offset = 64usize;
+    let kv_len = offset + tokens;
+    let num_pages = kv_len.div_ceil(page_size);
+
+    let geometries = [(128usize, 8usize, 2usize), (256usize, 12usize, 2usize)];
+    let formats = [KvFormat::Fp32, KvFormat::Bf16, KvFormat::Int8];
+
+    let mut worst_abs = 0.0f32;
+    let mut worst_rel = 0.0f32;
+    let mut case_idx = 0usize;
+
+    for &(head_dim, qheads, kheads) in &geometries {
+        let scale = (head_dim as f32).powf(-0.5);
+        let q_data = prng_f32(tokens * qheads * head_dim, 1001 + head_dim as u64, 1.0);
+        let k_data = prng_f32(kv_len * kheads * head_dim, 2002 + head_dim as u64, 1.0);
+        let v_data = prng_f32(kv_len * kheads * head_dim, 3003 + head_dim as u64, 1.0);
+
+        let q_buf = device
+            .buffer_from_bytes(&f32_bytes(&q_data))
+            .map_err(|e| gpu_err("q_buf", e))?;
+        let k_buf = device
+            .buffer_from_bytes(&f32_bytes(&k_data))
+            .map_err(|e| gpu_err("k_buf", e))?;
+        let v_buf = device
+            .buffer_from_bytes(&f32_bytes(&v_data))
+            .map_err(|e| gpu_err("v_buf", e))?;
+
+        let page_table = shuffled_page_table(num_pages, 0x9E37_79B9 + head_dim as u64);
+        let pt_buf = device
+            .buffer_from_bytes(&u32_bytes(&page_table))
+            .map_err(|e| gpu_err("pt_buf", e))?;
+
+        for &fmt in &formats {
+            let layout = KvPoolLayout::new(fmt, 2, page_size, kheads, head_dim)
+                .map_err(|e| gpu_err("KvPoolLayout", e))?;
+            let pool = KvPagePool::new(&device, layout, num_pages)
+                .map_err(|e| gpu_err("KvPagePool", e))?;
+            let attn_layer = 1usize;
+
+            let enc = device.encode().map_err(|e| gpu_err("encode write", e))?;
+            encode_rope_k_paged(
+                &enc,
+                layout,
+                attn_layer,
+                &k_buf,
+                0,
+                pool.buffer(),
+                &pt_buf,
+                kv_len,
+                0,
+                0,
+                0,
+                10_000_000.0,
+            )
+            .map_err(|e| gpu_err("encode_rope_k_paged", e))?;
+            encode_cache_write_v_paged(
+                &enc,
+                layout,
+                attn_layer,
+                &v_buf,
+                0,
+                pool.buffer(),
+                &pt_buf,
+                kv_len,
+                0,
+            )
+            .map_err(|e| gpu_err("encode_cache_write_v_paged", e))?;
+            enc.finish().map_err(|e| gpu_err("finish write", e))?;
+
+            let shape =
+                AttentionShape::new(tokens, qheads, head_dim, kheads, offset, kv_len, scale)
+                    .map_err(|e| gpu_err("AttentionShape", e))?;
+            let out_buf = device
+                .buffer(tokens * qheads * head_dim * 4)
+                .map_err(|e| gpu_err("out_buf", e))?;
+
+            let enc = device.encode().map_err(|e| gpu_err("encode attn", e))?;
+            encode_attention_prefill_mma_paged(
+                &enc,
+                layout,
+                attn_layer,
+                shape,
+                &q_buf,
+                pool.buffer(),
+                &pt_buf,
+                &out_buf,
+            )
+            .map_err(|e| gpu_err("encode_attention_prefill_mma_paged", e))?;
+            enc.finish().map_err(|e| gpu_err("finish attn", e))?;
+
+            let (k_ref, v_ref) = match fmt {
+                KvFormat::Fp32 => (k_data.clone(), v_data.clone()),
+                KvFormat::Bf16 => (
+                    k_data.iter().map(|&x| bf16_round(x)).collect(),
+                    v_data.iter().map(|&x| bf16_round(x)).collect(),
+                ),
+                KvFormat::Int8 => (
+                    quantize_int8_per_token_head(&k_data, kv_len, kheads, head_dim),
+                    quantize_int8_per_token_head(&v_data, kv_len, kheads, head_dim),
+                ),
+            };
+            let want = cpu_causal_gqa_attention(
+                &q_data, &k_ref, &v_ref, tokens, offset, qheads, kheads, head_dim, scale,
+            );
+            let mut got = out_buf.read_f32().map_err(|e| gpu_err("read out", e))?;
+            let (a, r) = check_parity(
+                &format!("attention_prefill_mma_paged(fmt={fmt},hd={head_dim})"),
+                &want,
+                &mut got,
+                TOL_ABS,
+                TOL_REL,
+                inject_perturbation && case_idx == 0,
+            )?;
+            worst_abs = worst_abs.max(a);
+            worst_rel = worst_rel.max(r);
+            case_idx += 1;
+        }
+    }
+
+    Ok(SuiteOutcome::Passed {
+        cases: case_idx,
+        max_abs: worst_abs,
+        max_rel: worst_rel,
+        tol_abs: TOL_ABS,
+        tol_rel: TOL_REL,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 7. gdn_deferred
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn cpu_sequential_gdn(
+    k_heads: usize,
+    k_dim: usize,
+    v_heads: usize,
+    v_dim: usize,
+    conv_w_bf16: &[u16],
+    all_qkv: &[f32],
+    all_g: &[f32],
+    all_beta: &[f32],
+    steps: usize,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let key_total = k_heads * k_dim;
+    let val_total = v_heads * v_dim;
+    let conv_dim = 2 * key_total + val_total;
+    let mut conv_state = vec![0.0f32; 3 * conv_dim];
+    let mut rec_state = vec![0.0f32; v_heads * v_dim * k_dim];
+    let mut outputs = Vec::with_capacity(steps * val_total);
+
+    for t in 0..steps {
+        let qkv = &all_qkv[t * conv_dim..(t + 1) * conv_dim];
+        let mut conv_out = vec![0.0f32; conv_dim];
+        for c in 0..conv_dim {
+            let mut sum = 0.0f32;
+            for tap in 0..3 {
+                let w = f32::from_bits(u32::from(conv_w_bf16[c * 4 + tap]) << 16);
+                sum += conv_state[tap * conv_dim + c] * w;
+            }
+            let w3 = f32::from_bits(u32::from(conv_w_bf16[c * 4 + 3]) << 16);
+            sum += qkv[c] * w3;
+            conv_out[c] = sum / (1.0 + (-sum).exp());
+        }
+        conv_state.copy_within(conv_dim..3 * conv_dim, 0);
+        conv_state[2 * conv_dim..3 * conv_dim].copy_from_slice(&qkv[..conv_dim]);
+
+        // normalize_qk
+        let q_scale = (k_dim as f32).powf(-0.5);
+        for h in 0..k_heads {
+            let q_slice = &mut conv_out[h * k_dim..(h + 1) * k_dim];
+            let sum_sq: f32 = q_slice.iter().map(|v| v * v).sum();
+            let inv = q_scale / (sum_sq + 1e-6).sqrt();
+            for v in q_slice.iter_mut() {
+                *v *= inv;
+            }
+        }
+        for h in 0..k_heads {
+            let base = key_total + h * k_dim;
+            let k_slice = &mut conv_out[base..base + k_dim];
+            let sum_sq: f32 = k_slice.iter().map(|v| v * v).sum();
+            let inv = 1.0 / (sum_sq + 1e-6).sqrt();
+            for v in k_slice.iter_mut() {
+                *v *= inv;
+            }
+        }
+
+        // gdn_step
+        let g_row = &all_g[t * v_heads..(t + 1) * v_heads];
+        let b_row = &all_beta[t * v_heads..(t + 1) * v_heads];
+        let heads_per_k = v_heads / k_heads;
+        for vh in 0..v_heads {
+            let kh = vh / heads_per_k;
+            let q_vec = &conv_out[kh * k_dim..(kh + 1) * k_dim];
+            let k_vec = &conv_out[key_total + kh * k_dim..key_total + (kh + 1) * k_dim];
+            let v_vec = &conv_out[2 * key_total + vh * v_dim..2 * key_total + (vh + 1) * v_dim];
+            let g_val = g_row[vh];
+            let beta = b_row[vh];
+            let state_base = vh * v_dim * k_dim;
+
+            for vd in 0..v_dim {
+                let mut pred = 0.0f32;
+                for kd in 0..k_dim {
+                    let s = rec_state[state_base + vd * k_dim + kd] * g_val;
+                    rec_state[state_base + vd * k_dim + kd] = s;
+                    pred += s * k_vec[kd];
+                }
+                let delta = (v_vec[vd] - pred) * beta;
+                let mut out_val = 0.0f32;
+                for kd in 0..k_dim {
+                    let s = rec_state[state_base + vd * k_dim + kd] + delta * k_vec[kd];
+                    rec_state[state_base + vd * k_dim + kd] = s;
+                    out_val += s * q_vec[kd];
+                }
+                outputs.push(out_val);
+            }
+        }
+    }
+
+    (outputs, conv_state, rec_state)
+}
+
+fn verify_gdn_deferred(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
+    const TOL_ABS: f32 = 1.0e-4;
+    const TOL_REL: f32 = 1.0e-4;
+
+    let device = open_device(&[
+        "conv1d_silu",
+        CONV1D_SILU_DEFERRED_KERNEL,
+        "normalize_qk",
+        GDN_STEP_DEFERRED_KERNEL,
+        GDN_COPY_F32_KERNEL,
+    ])?;
+
+    let (k_heads, k_dim, v_heads, v_dim) = (2usize, 16usize, 4usize, 16usize);
+    let key_total = k_heads * k_dim;
+    let val_total = v_heads * v_dim;
+    let conv_dim = 2 * key_total + val_total;
+    let block_size = 8usize;
+    let surviving_per_round = [1usize, 3, 5, 2];
+    let total_true_tokens: usize = surviving_per_round.iter().sum();
+
+    let conv_w_f32 = prng_f32(conv_dim * 4, 1101, 0.5);
+    let conv_w_bf16: Vec<u16> = conv_w_f32.iter().map(|&v| bf16_bits(v)).collect();
+    let conv_weight = device
+        .buffer_from_bytes(&u16_bytes(&conv_w_bf16))
+        .map_err(|e| gpu_err("conv_weight", e))?;
+
+    let true_qkv = prng_f32(total_true_tokens * conv_dim, 1202, 0.5);
+    let raw_g = prng_f32(total_true_tokens * v_heads, 1303, 0.5);
+    let raw_b = prng_f32(total_true_tokens * v_heads, 1404, 0.5);
+    let true_g: Vec<f32> = raw_g.iter().map(|x| (-x.abs() - 0.05).exp()).collect();
+    let true_beta: Vec<f32> = raw_b.iter().map(|x| 1.0 / (1.0 + (-x).exp())).collect();
+
+    let (want_out, want_conv, want_rec) = cpu_sequential_gdn(
+        k_heads,
+        k_dim,
+        v_heads,
+        v_dim,
+        &conv_w_bf16,
+        &true_qkv,
+        &true_g,
+        &true_beta,
+        total_true_tokens,
+    );
+
+    let conv_state = device
+        .buffer(3 * conv_dim * 4)
+        .map_err(|e| gpu_err("conv_state", e))?;
+    let rec_state = device
+        .buffer(v_heads * v_dim * k_dim * 4)
+        .map_err(|e| gpu_err("rec_state", e))?;
+    let pending_qkv = device
+        .buffer(block_size * conv_dim * 4)
+        .map_err(|e| gpu_err("pqkv", e))?;
+    let pending_conv = device
+        .buffer(block_size * conv_dim * 4)
+        .map_err(|e| gpu_err("pconv", e))?;
+    let pending_g = device
+        .buffer(block_size * v_heads * 4)
+        .map_err(|e| gpu_err("pg", e))?;
+    let pending_beta = device
+        .buffer(block_size * v_heads * 4)
+        .map_err(|e| gpu_err("pb", e))?;
+    let mut scratch_qkv = device
+        .buffer(block_size * conv_dim * 4)
+        .map_err(|e| gpu_err("sqkv", e))?;
+    let scratch_conv = device
+        .buffer(block_size * conv_dim * 4)
+        .map_err(|e| gpu_err("sconv", e))?;
+    let mut scratch_g = device
+        .buffer(block_size * v_heads * 4)
+        .map_err(|e| gpu_err("sg", e))?;
+    let mut scratch_beta = device
+        .buffer(block_size * v_heads * 4)
+        .map_err(|e| gpu_err("sb", e))?;
+    let scratch_out = device
+        .buffer(block_size * val_total * 4)
+        .map_err(|e| gpu_err("sout", e))?;
+
+    let mut got_out = Vec::with_capacity(total_true_tokens * val_total);
+    let mut cursor = 0usize;
+    let mut pending_rows = 0usize;
+
+    for (round_idx, &surviving) in surviving_per_round.iter().enumerate() {
+        let mut round_qkv = prng_f32(block_size * conv_dim, 9000 + round_idx as u64, 0.5);
+        round_qkv[..surviving * conv_dim]
+            .copy_from_slice(&true_qkv[cursor * conv_dim..(cursor + surviving) * conv_dim]);
+        let mut round_g = vec![0.5f32; block_size * v_heads];
+        round_g[..surviving * v_heads]
+            .copy_from_slice(&true_g[cursor * v_heads..(cursor + surviving) * v_heads]);
+        let mut round_beta = vec![0.5f32; block_size * v_heads];
+        round_beta[..surviving * v_heads]
+            .copy_from_slice(&true_beta[cursor * v_heads..(cursor + surviving) * v_heads]);
+
+        scratch_qkv
+            .write_f32(&round_qkv)
+            .map_err(|e| gpu_err("write qkv", e))?;
+        scratch_g
+            .write_f32(&round_g)
+            .map_err(|e| gpu_err("write g", e))?;
+        scratch_beta
+            .write_f32(&round_beta)
+            .map_err(|e| gpu_err("write beta", e))?;
+
+        let encoder = device.encode().map_err(|e| gpu_err("encode", e))?;
+        encode_conv1d_silu_deferred(
+            &encoder,
+            pending_rows,
+            block_size,
+            conv_dim,
+            &pending_qkv,
+            &scratch_qkv,
+            &conv_weight,
+            &scratch_conv,
+            &conv_state,
+        )
+        .map_err(|e| gpu_err("conv1d_silu_deferred", e))?;
+        encode_gdn_copy_f32(&encoder, &scratch_qkv, &pending_qkv, block_size * conv_dim)
+            .map_err(|e| gpu_err("copy pending_qkv", e))?;
+
+        encoder.bind(0, &scratch_conv);
+        encoder.bind_at(1, &scratch_conv, key_total * 4);
+        encoder.set_u32x4(
+            2,
+            [
+                block_size as u32,
+                k_heads as u32,
+                k_dim as u32,
+                conv_dim as u32,
+            ],
+        );
+        encoder.set_f32x2(3, [(k_dim as f32).powf(-0.5), 1e-6]);
+        encoder
+            .dispatch("normalize_qk", block_size, k_heads, 1)
+            .map_err(|e| gpu_err("normalize_qk", e))?;
+
+        let shape = GdnDeferredShape::new(
+            pending_rows,
+            block_size,
+            v_heads,
+            v_dim,
+            k_dim,
+            k_heads,
+            key_total,
+        )
+        .map_err(|e| gpu_err("GdnDeferredShape", e))?;
+        encode_gdn_step_deferred(
+            &encoder,
+            shape,
+            &pending_conv,
+            &pending_g,
+            &pending_beta,
+            &scratch_conv,
+            &scratch_g,
+            &scratch_beta,
+            &rec_state,
+            &scratch_out,
+        )
+        .map_err(|e| gpu_err("gdn_step_deferred", e))?;
+        encode_gdn_copy_f32(
+            &encoder,
+            &scratch_conv,
+            &pending_conv,
+            block_size * conv_dim,
+        )
+        .map_err(|e| gpu_err("copy pending_conv", e))?;
+        encode_gdn_copy_f32(&encoder, &scratch_g, &pending_g, block_size * v_heads)
+            .map_err(|e| gpu_err("copy pending_g", e))?;
+        encode_gdn_copy_f32(&encoder, &scratch_beta, &pending_beta, block_size * v_heads)
+            .map_err(|e| gpu_err("copy pending_beta", e))?;
+        encoder.finish().map_err(|e| gpu_err("finish", e))?;
+
+        let round_out = scratch_out.read_f32().map_err(|e| gpu_err("read out", e))?;
+        got_out.extend_from_slice(&round_out[..surviving * val_total]);
+        pending_rows = surviving;
+        cursor += surviving;
+    }
+
+    // Commit-only flush (tokens = 0).
+    let encoder = device.encode().map_err(|e| gpu_err("flush encode", e))?;
+    encode_conv1d_silu_deferred(
+        &encoder,
+        pending_rows,
+        0,
+        conv_dim,
+        &pending_qkv,
+        &scratch_qkv,
+        &conv_weight,
+        &scratch_conv,
+        &conv_state,
+    )
+    .map_err(|e| gpu_err("flush conv", e))?;
+    let flush_shape =
+        GdnDeferredShape::new(pending_rows, 0, v_heads, v_dim, k_dim, k_heads, key_total)
+            .map_err(|e| gpu_err("flush shape", e))?;
+    encode_gdn_step_deferred(
+        &encoder,
+        flush_shape,
+        &pending_conv,
+        &pending_g,
+        &pending_beta,
+        &scratch_conv,
+        &scratch_g,
+        &scratch_beta,
+        &rec_state,
+        &scratch_out,
+    )
+    .map_err(|e| gpu_err("flush gdn", e))?;
+    encoder.finish().map_err(|e| gpu_err("flush finish", e))?;
+
+    let mut got_conv = conv_state.read_f32().map_err(|e| gpu_err("read conv", e))?;
+    let mut got_rec = rec_state.read_f32().map_err(|e| gpu_err("read rec", e))?;
+
+    let (a1, r1) = check_parity(
+        "gdn_deferred(outputs)",
+        &want_out,
+        &mut got_out,
+        TOL_ABS,
+        TOL_REL,
+        inject_perturbation,
+    )?;
+    let (a2, r2) = check_parity(
+        "gdn_deferred(conv_state)",
+        &want_conv,
+        &mut got_conv,
+        TOL_ABS,
+        TOL_REL,
+        false,
+    )?;
+    let (a3, r3) = check_parity(
+        "gdn_deferred(rec_state)",
+        &want_rec,
+        &mut got_rec,
+        TOL_ABS,
+        TOL_REL,
+        false,
+    )?;
+
+    Ok(SuiteOutcome::Passed {
+        cases: surviving_per_round.len(),
+        max_abs: a1.max(a2).max(a3),
+        max_rel: r1.max(r2).max(r3),
+        tol_abs: TOL_ABS,
+        tol_rel: TOL_REL,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 7b. gdn_wy_chunk (`gdn_wy_prep_c32/c64`, `gdn_wy_scan_c32/c64` + `_generic`)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn cpu_gdn_step_sequence(
+    tokens: usize,
+    k_heads: usize,
+    k_dim: usize,
+    v_heads: usize,
+    v_dim: usize,
+    conv: &[f32],
+    g: &[f32],
+    beta: &[f32],
+    s0: &[f32],
+) -> (Vec<f32>, Vec<f32>) {
+    let key_total = k_heads * k_dim;
+    let val_total = v_heads * v_dim;
+    let conv_stride = 2 * key_total + val_total;
+    let heads_per_k = v_heads / k_heads;
+    let mut rec_state = s0.to_vec();
+    let mut outputs = vec![0.0f32; tokens * val_total];
+
+    for t in 0..tokens {
+        let row = &conv[t * conv_stride..(t + 1) * conv_stride];
+        let g_row = &g[t * v_heads..(t + 1) * v_heads];
+        let b_row = &beta[t * v_heads..(t + 1) * v_heads];
+        for vh in 0..v_heads {
+            let kh = vh / heads_per_k;
+            let q_vec = &row[kh * k_dim..(kh + 1) * k_dim];
+            let k_vec = &row[key_total + kh * k_dim..key_total + (kh + 1) * k_dim];
+            let v_vec = &row[2 * key_total + vh * v_dim..2 * key_total + (vh + 1) * v_dim];
+            let g_val = g_row[vh];
+            let b_val = b_row[vh];
+            let state_base = vh * v_dim * k_dim;
+
+            for vd in 0..v_dim {
+                let mut pred = 0.0f32;
+                for kd in 0..k_dim {
+                    let s = rec_state[state_base + vd * k_dim + kd] * g_val;
+                    rec_state[state_base + vd * k_dim + kd] = s;
+                    pred += s * k_vec[kd];
+                }
+                let delta = (v_vec[vd] - pred) * b_val;
+                let mut out_val = 0.0f32;
+                for kd in 0..k_dim {
+                    let s = rec_state[state_base + vd * k_dim + kd] + delta * k_vec[kd];
+                    rec_state[state_base + vd * k_dim + kd] = s;
+                    out_val += s * q_vec[kd];
+                }
+                outputs[t * val_total + vh * v_dim + vd] = out_val;
+            }
+        }
+    }
+
+    (outputs, rec_state)
+}
+
+fn build_normalized_gdn_conv(
+    tokens: usize,
+    k_heads: usize,
+    k_dim: usize,
+    v_heads: usize,
+    v_dim: usize,
+    seed: u64,
+) -> Vec<f32> {
+    let key_total = k_heads * k_dim;
+    let val_total = v_heads * v_dim;
+    let conv_stride = 2 * key_total + val_total;
+    let mut conv = prng_f32(tokens * conv_stride, seed, 1.0);
+    let q_scale = (k_dim as f32).powf(-0.5);
+    for t in 0..tokens {
+        let base = t * conv_stride;
+        for kh in 0..k_heads {
+            let q_slice = &mut conv[base + kh * k_dim..base + (kh + 1) * k_dim];
+            let q_norm = (q_slice.iter().map(|x| x * x).sum::<f32>() + 1e-6).sqrt();
+            for x in q_slice {
+                *x = *x * q_scale / q_norm;
+            }
+            let k_off = base + key_total + kh * k_dim;
+            let k_slice = &mut conv[k_off..k_off + k_dim];
+            let k_norm = (k_slice.iter().map(|x| x * x).sum::<f32>() + 1e-6).sqrt();
+            for x in k_slice {
+                *x /= k_norm;
+            }
+        }
+    }
+    conv
+}
+
+fn verify_gdn_wy_chunk(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
+    const TOL_ABS: f32 = 1.0e-4;
+    const TOL_REL: f32 = 1.0e-4;
+
+    let device = open_device(&[GDN_STEP_KERNEL])?;
+    let cases = [
+        (64usize, 2usize, 16usize, 4usize, 16usize, GdnWyChunk::C32),
+        (95, 2, 16, 4, 16, GdnWyChunk::C64),
+        (33, 16, 128, 48, 128, GdnWyChunk::C32),
+        (64, 16, 128, 48, 128, GdnWyChunk::C32),
+        (95, 16, 128, 48, 128, GdnWyChunk::C32),
+        (128, 16, 128, 48, 128, GdnWyChunk::C64),
+        (130, 16, 128, 48, 128, GdnWyChunk::C32),
+    ];
+
+    let mut worst_abs = 0.0f32;
+    let mut worst_rel = 0.0f32;
+    for (idx, &(tokens, k_heads, k_dim, v_heads, v_dim, chunk)) in cases.iter().enumerate() {
+        let key_total = k_heads * k_dim;
+        let val_total = v_heads * v_dim;
+        let shape = GdnStepShape::new(tokens, v_heads, v_dim, k_dim, k_heads, key_total)
+            .map_err(|e| gpu_err("GdnStepShape", e))?;
+
+        let conv = build_normalized_gdn_conv(
+            tokens,
+            k_heads,
+            k_dim,
+            v_heads,
+            v_dim,
+            3100 + idx as u64 * 17,
+        );
+        let raw_g = prng_f32(tokens * v_heads, 3200 + idx as u64 * 19, 1.2);
+        let mut g_vals: Vec<f32> = raw_g.iter().map(|x| (-x.abs() - 0.02).exp()).collect();
+        // Exercise hard state reset (`g == 0.0`) inside a chunk.
+        if tokens > 19 {
+            g_vals[19 * v_heads] = 0.0;
+        }
+        let raw_b = prng_f32(tokens * v_heads, 3300 + idx as u64 * 23, 1.5);
+        let beta_vals: Vec<f32> = raw_b.iter().map(|x| 1.0 / (1.0 + (-x).exp())).collect();
+        let s0_vals = prng_f32(v_heads * v_dim * k_dim, 3400 + idx as u64 * 29, 0.25);
+
+        let (want_out, want_state) = cpu_gdn_step_sequence(
+            tokens, k_heads, k_dim, v_heads, v_dim, &conv, &g_vals, &beta_vals, &s0_vals,
+        );
+
+        let conv_buf = device
+            .buffer_from_bytes(&f32_bytes(&conv))
+            .map_err(|e| gpu_err("conv_buf", e))?;
+        let g_buf = device
+            .buffer_from_bytes(&f32_bytes(&g_vals))
+            .map_err(|e| gpu_err("g_buf", e))?;
+        let beta_buf = device
+            .buffer_from_bytes(&f32_bytes(&beta_vals))
+            .map_err(|e| gpu_err("beta_buf", e))?;
+        let state_buf = device
+            .buffer_from_bytes(&f32_bytes(&s0_vals))
+            .map_err(|e| gpu_err("state_buf", e))?;
+        let out_buf = device
+            .buffer(tokens * val_total * 4)
+            .map_err(|e| gpu_err("out_buf", e))?;
+        let ws_bytes = gdn_wy_workspace_bytes(tokens, v_heads, v_dim, k_dim, k_heads, key_total)
+            .map_err(|e| gpu_err("gdn_wy_workspace_bytes", e))?;
+        let ws_buf = device.buffer(ws_bytes).map_err(|e| gpu_err("ws_buf", e))?;
+
+        let enc = device.encode().map_err(|e| gpu_err("encode wy", e))?;
+        encode_gdn_wy_prefill_chunk(
+            &enc, shape, chunk, &conv_buf, &g_buf, &beta_buf, &state_buf, &out_buf, &ws_buf,
+        )
+        .map_err(|e| gpu_err("encode_gdn_wy_prefill_chunk", e))?;
+        enc.finish().map_err(|e| gpu_err("finish wy", e))?;
+
+        let mut got_out = out_buf.read_f32().map_err(|e| gpu_err("read wy out", e))?;
+        let mut got_state = state_buf
+            .read_f32()
+            .map_err(|e| gpu_err("read wy state", e))?;
+        let (ao, ro) = check_parity(
+            &format!("gdn_wy_chunk(out,T={tokens},d={k_dim},C={})", chunk.len()),
+            &want_out,
+            &mut got_out,
+            TOL_ABS,
+            TOL_REL,
+            inject_perturbation && idx == 0,
+        )?;
+        let (as_, rs_) = check_parity(
+            &format!("gdn_wy_chunk(state,T={tokens},d={k_dim},C={})", chunk.len()),
+            &want_state,
+            &mut got_state,
+            TOL_ABS,
+            TOL_REL,
+            false,
+        )?;
+        worst_abs = worst_abs.max(ao).max(as_);
+        worst_rel = worst_rel.max(ro).max(rs_);
+    }
+
+    Ok(SuiteOutcome::Passed {
+        cases: cases.len(),
+        max_abs: worst_abs,
+        max_rel: worst_rel,
+        tol_abs: TOL_ABS,
+        tol_rel: TOL_REL,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 8. dflash
+// ---------------------------------------------------------------------------
+
+fn verify_dflash(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
+    const TOL_ABS: f32 = 1.0e-4;
+    const TOL_REL: f32 = 1.0e-4;
+
+    let device = open_device(&[dflash::FP8_KERNEL, dflash::BF16_KERNEL])?;
+
+    // Case 1: f8e4m3_block_matmul
+    let rows = 4usize;
+    let block_rows = 2usize;
+    let block_cols = 16usize;
+    let out_features = 16usize;
+    let fp8_shape = Fp8Shape::new(rows, 2 * block_cols, out_features, block_rows, block_cols)
+        .map_err(|e| gpu_err("Fp8Shape", e))?;
+    let x_fp8 = prng_f32(rows * fp8_shape.in_features, 1501, 1.0);
+    let weight_fp8: Vec<u8> = (0..fp8_shape.weight_bytes())
+        .map(|i| 0x20 + (i % 7) as u8)
+        .collect();
+    let scales_fp8: Vec<f32> = (0..fp8_shape.scale_bytes() / 4)
+        .map(|i| 0.031 + i as f32 * 0.017)
+        .collect();
+
+    let x_buf = device
+        .buffer_from_bytes(&f32_bytes(&x_fp8))
+        .map_err(|e| gpu_err("x_fp8", e))?;
+    let w_buf = device
+        .buffer_from_bytes(&weight_fp8)
+        .map_err(|e| gpu_err("w_fp8", e))?;
+    let s_buf = device
+        .buffer_from_bytes(&f32_bytes(&scales_fp8))
+        .map_err(|e| gpu_err("s_fp8", e))?;
+    let out_fp8 = device
+        .buffer(fp8_shape.output_bytes())
+        .map_err(|e| gpu_err("out_fp8", e))?;
+
+    let enc = device.encode().map_err(|e| gpu_err("encode fp8", e))?;
+    encode_fp8_block_matmul(&enc, fp8_shape, &x_buf, &w_buf, &s_buf, &out_fp8, 0)
+        .map_err(|e| gpu_err("encode_fp8_block_matmul", e))?;
+    enc.finish().map_err(|e| gpu_err("finish fp8", e))?;
+
+    let mut want_fp8 = Vec::with_capacity(rows * out_features);
+    for r in 0..rows {
+        for c in 0..out_features {
+            want_fp8.push(fp8_block_dot(
+                &x_fp8,
+                &weight_fp8,
+                &scales_fp8,
+                &fp8_shape,
+                r,
+                c,
+            ));
+        }
+    }
+    let mut got_fp8 = out_fp8.read_f32().map_err(|e| gpu_err("read fp8", e))?;
+    let (a1, r1) = check_parity(
+        "dflash(f8e4m3_block_matmul)",
+        &want_fp8,
+        &mut got_fp8,
+        TOL_ABS,
+        TOL_REL,
+        inject_perturbation,
+    )?;
+
+    // Case 2: bf16_matmul
+    let bf16_shape = Bf16Shape::new(rows, 64, out_features).map_err(|e| gpu_err("Bf16Shape", e))?;
+    let x_bf16 = prng_f32(rows * bf16_shape.in_features, 1602, 1.0);
+    let w_bf16: Vec<u16> = prng_f32(out_features * bf16_shape.in_features, 1603, 1.0)
+        .into_iter()
+        .map(bf16_bits)
+        .collect();
+    let x_b_buf = device
+        .buffer_from_bytes(&f32_bytes(&x_bf16))
+        .map_err(|e| gpu_err("x_bf16", e))?;
+    let w_b_buf = device
+        .buffer_from_bytes(&u16_bytes(&w_bf16))
+        .map_err(|e| gpu_err("w_bf16", e))?;
+    let out_bf16 = device
+        .buffer(bf16_shape.output_bytes())
+        .map_err(|e| gpu_err("out_bf16", e))?;
+
+    let enc = device.encode().map_err(|e| gpu_err("encode bf16", e))?;
+    encode_bf16_matmul(&enc, bf16_shape, &x_b_buf, &w_b_buf, &out_bf16, 0)
+        .map_err(|e| gpu_err("encode_bf16_matmul", e))?;
+    enc.finish().map_err(|e| gpu_err("finish bf16", e))?;
+
+    let mut want_bf16 = Vec::with_capacity(rows * out_features);
+    for r in 0..rows {
+        for c in 0..out_features {
+            want_bf16.push(bf16_dot(&x_bf16, &w_bf16, &bf16_shape, r, c));
+        }
+    }
+    let mut got_bf16 = out_bf16.read_f32().map_err(|e| gpu_err("read bf16", e))?;
+    let (a2, r2) = check_parity(
+        "dflash(bf16_matmul)",
+        &want_bf16,
+        &mut got_bf16,
+        TOL_ABS,
+        TOL_REL,
+        false,
+    )?;
+
+    Ok(SuiteOutcome::Passed {
+        cases: 2,
+        max_abs: a1.max(a2),
+        max_rel: r1.max(r2),
+        tol_abs: TOL_ABS,
+        tol_rel: TOL_REL,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 9. rmsnorm
+// ---------------------------------------------------------------------------
+
+fn verify_rmsnorm(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
+    const TOL_ABS: f32 = 1.0e-3;
+    const TOL_REL: f32 = 1.0e-3;
+    const EPS: f32 = 1.0e-6;
+
+    let device = open_device(&["rmsnorm"])?;
+    let shapes = [(1usize, 5120usize), (16, 5120), (4, 131), (3, 17)];
+
+    let mut worst_abs = 0.0f32;
+    let mut worst_rel = 0.0f32;
+    for (idx, &(rows, width)) in shapes.iter().enumerate() {
+        let x_vals = prng_f32(rows * width, 1700 + idx as u64, 2.0);
+        let w_vals = prng_f32(width, 1800 + width as u64, 2.0);
+
+        let x_buf = device
+            .buffer_from_bytes(&f32_bytes(&x_vals))
+            .map_err(|e| gpu_err("x_buf", e))?;
+        let w_buf = device
+            .buffer_from_bytes(&f32_bytes(&w_vals))
+            .map_err(|e| gpu_err("w_buf", e))?;
+        let out_buf = device
+            .buffer(rows * width * 4)
+            .map_err(|e| gpu_err("out_buf", e))?;
+
+        let enc = device.encode().map_err(|e| gpu_err("encode", e))?;
+        encode_rmsnorm(&enc, &x_buf, &w_buf, &out_buf, width, rows, EPS)
+            .map_err(|e| gpu_err("encode_rmsnorm", e))?;
+        enc.finish().map_err(|e| gpu_err("finish", e))?;
+
+        let mut want = vec![0.0f32; rows * width];
+        for r in 0..rows {
+            let slice = &x_vals[r * width..(r + 1) * width];
+            let sum_sq: f64 = slice.iter().map(|&v| (v as f64) * (v as f64)).sum();
+            let scale = 1.0 / (sum_sq / width as f64 + EPS as f64).sqrt();
+            for c in 0..width {
+                want[r * width + c] = ((slice[c] as f64) * scale * (w_vals[c] as f64)) as f32;
+            }
+        }
+        let mut got = out_buf.read_f32().map_err(|e| gpu_err("read out", e))?;
+        let (a, r) = check_parity(
+            &format!("rmsnorm(rows={rows},width={width})"),
+            &want,
+            &mut got,
+            TOL_ABS,
+            TOL_REL,
+            inject_perturbation && idx == 0,
+        )?;
+        worst_abs = worst_abs.max(a);
+        worst_rel = worst_rel.max(r);
+    }
+
+    Ok(SuiteOutcome::Passed {
+        cases: shapes.len(),
+        max_abs: worst_abs,
+        max_rel: worst_rel,
+        tol_abs: TOL_ABS,
+        tol_rel: TOL_REL,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 10. bf16_activations (`q4_matmul_mma_half_wide_bf16`, `q4_matmul_tensor_bf16`, `swiglu_bf16_to_f16`)
+// ---------------------------------------------------------------------------
+
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let mant = u32::from(bits & 0x3FF);
+    if exp == 0 {
+        if mant == 0 {
+            f32::from_bits(sign)
+        } else {
+            let val = (mant as f32) * 2.0f32.powi(-24);
+            if sign != 0 {
+                -val
+            } else {
+                val
+            }
+        }
+    } else if exp == 31 {
+        f32::from_bits(sign | 0x7F80_0000 | (mant << 13))
+    } else {
+        f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+    }
+}
+
+fn verify_bf16_activations(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
+    const TOL_ABS: f32 = 2.5e-2;
+    const TOL_REL: f32 = 8.0e-2;
+
+    let device = open_device(&[
+        "q4_matmul",
+        "q4_matmul_mma_half",
+        "q4_matmul_narrow",
+        Q4_TENSOR_KERNEL,
+        Q4_TENSOR_M64_KERNEL,
+        Q4_TENSOR_M32_KERNEL,
+        Q4_TENSOR_BF16_KERNEL,
+        Q4_TENSOR_BF16_M64_KERNEL,
+        Q4_TENSOR_BF16_M32_KERNEL,
+        "f32_to_f16",
+        SWIGLU_F32_TO_F16_KERNEL,
+        SWIGLU_BF16_TO_F16_KERNEL,
+        F32_TO_I8_G64_KERNEL,
+        BF16_TO_I8_G64_KERNEL,
+        SWIGLU_F32_TO_I8_G64_KERNEL,
+        SWIGLU_BF16_TO_I8_G64_KERNEL,
+        MUL_SIGMOID_TO_I8_G64_KERNEL,
+        Q4_TENSOR_W4A8_KERNEL,
+        Q4_TENSOR_W4A8_BF16_KERNEL,
+        Q4_TENSOR_W4A8_M64_KERNEL,
+        Q4_TENSOR_W4A8_BF16_M64_KERNEL,
+        Q4_TENSOR_W4A8_M32_KERNEL,
+        Q4_TENSOR_W4A8_BF16_M32_KERNEL,
+    ])?;
+
+    let mut worst_abs = 0.0f32;
+    let mut worst_rel = 0.0f32;
+    let mut cases = 0usize;
+
+    // Case 1: `q4_matmul_mma_half_wide_bf16`
+    let (rows, out_features, in_features) = (64usize, 128usize, 256usize);
+    let weight = CpuQ4Weight::generate(out_features, in_features, 1901);
+    let (packed, scales, biases) = weight
+        .upload(&device)
+        .map_err(|e| gpu_err("upload weight", e))?;
+    let x_vals = prng_f32(rows * in_features, 1902, 1.0);
+    let x_buf = device
+        .buffer_from_bytes(&f32_bytes(&x_vals))
+        .map_err(|e| gpu_err("x_buf", e))?;
+    let x_half = device
+        .buffer(rows * in_features * 2)
+        .map_err(|e| gpu_err("x_half", e))?;
+    let out_bf16 = device
+        .buffer(rows * out_features * 2)
+        .map_err(|e| gpu_err("out_bf16", e))?;
+    let shape = HalfMmaMatmulShape::new(rows, out_features, in_features)
+        .map_err(|e| gpu_err("HalfMmaMatmulShape", e))?;
+
+    let enc = device.encode().map_err(|e| gpu_err("encode", e))?;
+    encode_mma_f32_to_f16(&enc, rows, in_features, &x_buf, &x_half)
+        .map_err(|e| gpu_err("encode_mma_f32_to_f16", e))?;
+    encode_q4_matmul_mma_half_wide_f16_bf16_out(
+        &enc, shape, &x_half, &packed, &scales, &biases, &out_bf16,
+    )
+    .map_err(|e| gpu_err("encode_q4_matmul_mma_half_wide_f16_bf16_out", e))?;
+    enc.finish().map_err(|e| gpu_err("finish", e))?;
+
+    let raw_bytes = out_bf16.read_bytes();
+    let mut got: Vec<f32> = raw_bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| f32::from_bits(u32::from(u16::from_le_bytes(c)) << 16))
+        .collect();
+    let want: Vec<f32> = weight
+        .cpu_matmul_f64(&x_vals, rows)
+        .into_iter()
+        .map(|v| v as f32)
+        .collect();
+    let (a, r) = check_parity(
+        "q4_matmul_mma_half_wide_bf16",
+        &want,
+        &mut got,
+        TOL_ABS,
+        TOL_REL,
+        inject_perturbation,
+    )?;
+    worst_abs = worst_abs.max(a);
+    worst_rel = worst_rel.max(r);
+    cases += 1;
+
+    // Case 2: `q4_matmul_tensor_bf16` (Metal 4 devices such as M5)
+    if device.supports_tensor_matmul() {
+        let padded_rows = rows.div_ceil(Q4_TENSOR_ROWS_PER_GROUP) * Q4_TENSOR_ROWS_PER_GROUP;
+        let x_half_padded = device
+            .buffer(padded_rows * in_features * 2)
+            .map_err(|e| gpu_err("x_half_padded", e))?;
+        let out_t = device
+            .buffer(rows * out_features * 2)
+            .map_err(|e| gpu_err("out_t", e))?;
+        let tshape = TensorMatmulShape::new(rows, out_features, in_features)
+            .map_err(|e| gpu_err("TensorMatmulShape", e))?;
+        let enc = device.encode().map_err(|e| gpu_err("encode tensor", e))?;
+        encode_f32_to_f16(&enc, &x_buf, &x_half_padded, rows, in_features)
+            .map_err(|e| gpu_err("encode_f32_to_f16", e))?;
+        encode_q4_matmul_tensor_f16_bf16_out(
+            &enc,
+            tshape,
+            &x_half_padded,
+            &packed,
+            &scales,
+            &biases,
+            &out_t,
+        )
+        .map_err(|e| gpu_err("encode_q4_matmul_tensor_f16_bf16_out", e))?;
+        enc.finish().map_err(|e| gpu_err("finish tensor", e))?;
+
+        let raw_t = out_t.read_bytes();
+        let mut got_t: Vec<f32> = raw_t
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| f32::from_bits(u32::from(u16::from_le_bytes(c)) << 16))
+            .collect();
+        let (at, rt) = check_parity(
+            "q4_matmul_tensor_bf16",
+            &want,
+            &mut got_t,
+            TOL_ABS,
+            TOL_REL,
+            false,
+        )?;
+        worst_abs = worst_abs.max(at);
+        worst_rel = worst_rel.max(rt);
+        cases += 1;
+
+        // `q4_matmul_tensor_m32` + `q4_matmul_tensor_bf16_m32` (`M <= 16` and `17 <= M <= 32`)
+        for &m32_rows in &[16usize, 29usize] {
+            let (m32_out, m32_in) = (131usize, 256usize);
+            let m32_weight = CpuQ4Weight::generate(m32_out, m32_in, 1910 + m32_rows as u64);
+            let (m32_p, m32_s, m32_b) = m32_weight
+                .upload(&device)
+                .map_err(|e| gpu_err("m32 upload weight", e))?;
+            let m32_x = prng_f32(m32_rows * m32_in, 1920 + m32_rows as u64, 1.0);
+            let m32_x_buf = device
+                .buffer_from_bytes(&f32_bytes(&m32_x))
+                .map_err(|e| gpu_err("m32_x_buf", e))?;
+            let m32_half = device
+                .buffer(q4_tensor_padded_rows(m32_rows) * m32_in * 2)
+                .map_err(|e| gpu_err("m32_half", e))?;
+            let m32_out_f32 = device
+                .buffer(m32_rows * m32_out * 4)
+                .map_err(|e| gpu_err("m32_out_f32", e))?;
+            let m32_out_bf16 = device
+                .buffer(m32_rows * m32_out * 2)
+                .map_err(|e| gpu_err("m32_out_bf16", e))?;
+            let m32_shape = TensorMatmulShape::new(m32_rows, m32_out, m32_in)
+                .map_err(|e| gpu_err("m32 TensorMatmulShape", e))?;
+
+            let enc = device.encode().map_err(|e| gpu_err("encode m32", e))?;
+            encode_f32_to_f16(&enc, &m32_x_buf, &m32_half, m32_rows, m32_in)
+                .map_err(|e| gpu_err("m32 f32_to_f16", e))?;
+            encode_q4_matmul_tensor_f16(
+                &enc,
+                m32_shape,
+                &m32_half,
+                &m32_p,
+                &m32_s,
+                &m32_b,
+                &m32_out_f32,
+            )
+            .map_err(|e| gpu_err("encode_q4_matmul_tensor_f16 m32", e))?;
+            encode_q4_matmul_tensor_f16_bf16_out(
+                &enc,
+                m32_shape,
+                &m32_half,
+                &m32_p,
+                &m32_s,
+                &m32_b,
+                &m32_out_bf16,
+            )
+            .map_err(|e| gpu_err("encode_q4_matmul_tensor_f16_bf16_out m32", e))?;
+            enc.finish().map_err(|e| gpu_err("finish m32", e))?;
+
+            let m32_want: Vec<f32> = m32_weight
+                .cpu_matmul_f64(&m32_x, m32_rows)
+                .into_iter()
+                .map(|v| v as f32)
+                .collect();
+            let mut got_f32 = m32_out_f32
+                .read_f32()
+                .map_err(|e| gpu_err("read m32 f32", e))?;
+            let (af, rf) = check_parity(
+                &format!("q4_matmul_tensor_m32(M={m32_rows})"),
+                &m32_want,
+                &mut got_f32,
+                TOL_ABS,
+                TOL_REL,
+                false,
+            )?;
+            worst_abs = worst_abs.max(af);
+            worst_rel = worst_rel.max(rf);
+            cases += 1;
+
+            let raw_m32_bf = m32_out_bf16.read_bytes();
+            let mut got_bf: Vec<f32> = raw_m32_bf
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| f32::from_bits(u32::from(u16::from_le_bytes(c)) << 16))
+                .collect();
+            let (ab, rb) = check_parity(
+                &format!("q4_matmul_tensor_bf16_m32(M={m32_rows})"),
+                &m32_want,
+                &mut got_bf,
+                TOL_ABS,
+                TOL_REL,
+                false,
+            )?;
+            worst_abs = worst_abs.max(ab);
+            worst_rel = worst_rel.max(rb);
+            cases += 1;
+        }
+    }
+
+    // Case 3: `swiglu_bf16_to_f16` (including zero-padded tail rows & overflow clamping)
+    let (s_rows, s_cols, s_padded) = (37usize, 131usize, 64usize);
+    let mut gate_f = prng_f32(s_rows * s_cols, 1903, 4.0);
+    let mut up_f = prng_f32(s_rows * s_cols, 1904, 4.0);
+    // Inject an extreme value to confirm finite FP16 clamping (no Inf/NaN).
+    gate_f[0] = 400.0;
+    up_f[0] = 400.0;
+    let gate_bf: Vec<u16> = gate_f.iter().map(|&v| bf16_bits(v)).collect();
+    let up_bf: Vec<u16> = up_f.iter().map(|&v| bf16_bits(v)).collect();
+    let gate_buf = device
+        .buffer_from_bytes(&u16_bytes(&gate_bf))
+        .map_err(|e| gpu_err("gate_buf", e))?;
+    let up_buf = device
+        .buffer_from_bytes(&u16_bytes(&up_bf))
+        .map_err(|e| gpu_err("up_buf", e))?;
+    let out_half = device
+        .buffer(s_padded * s_cols * 2)
+        .map_err(|e| gpu_err("out_half", e))?;
+    let enc = device.encode().map_err(|e| gpu_err("encode swiglu", e))?;
+    encode_swiglu_bf16_to_f16(
+        &enc, s_rows, s_cols, s_padded, &gate_buf, &up_buf, &out_half,
+    )
+    .map_err(|e| gpu_err("encode_swiglu_bf16_to_f16", e))?;
+    enc.finish().map_err(|e| gpu_err("finish swiglu", e))?;
+
+    let raw_s = out_half.read_bytes();
+    let mut got_s: Vec<f32> = raw_s
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| f16_to_f32(u16::from_le_bytes(c)))
+        .collect();
+    let mut want_s = vec![0.0f32; s_padded * s_cols];
+    for i in 0..(s_rows * s_cols) {
+        let g = f32::from_bits(u32::from(gate_bf[i]) << 16) as f64;
+        let u = f32::from_bits(u32::from(up_bf[i]) << 16) as f64;
+        let v = (g / (1.0 + (-g).exp())) * u;
+        want_s[i] = (v as f32).clamp(-65504.0, 65504.0);
+    }
+    let (asw, rsw) = check_parity(
+        "swiglu_bf16_to_f16",
+        &want_s,
+        &mut got_s,
+        TOL_ABS,
+        TOL_REL,
+        false,
+    )?;
+    worst_abs = worst_abs.max(asw);
+    worst_rel = worst_rel.max(rsw);
+    cases += 1;
+
+    // Case 4: `swiglu_f32_to_f16` (vectorized float4 -> half4 with tail padding & clamping)
+    let gate_f_buf = device
+        .buffer_from_bytes(&f32_bytes(&gate_f))
+        .map_err(|e| gpu_err("gate_f_buf", e))?;
+    let up_f_buf = device
+        .buffer_from_bytes(&f32_bytes(&up_f))
+        .map_err(|e| gpu_err("up_f_buf", e))?;
+    let out_half_f = device
+        .buffer(s_padded * s_cols * 2)
+        .map_err(|e| gpu_err("out_half_f", e))?;
+    let enc = device
+        .encode()
+        .map_err(|e| gpu_err("encode swiglu f32", e))?;
+    encode_swiglu_f32_to_f16(
+        &enc,
+        s_rows,
+        s_cols,
+        s_padded,
+        &gate_f_buf,
+        &up_f_buf,
+        &out_half_f,
+    )
+    .map_err(|e| gpu_err("encode_swiglu_f32_to_f16", e))?;
+    enc.finish().map_err(|e| gpu_err("finish swiglu f32", e))?;
+    let raw_sf = out_half_f.read_bytes();
+    let mut got_sf: Vec<f32> = raw_sf
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| f16_to_f32(u16::from_le_bytes(c)))
+        .collect();
+    let mut want_sf = vec![0.0f32; s_padded * s_cols];
+    for i in 0..(s_rows * s_cols) {
+        let g = gate_f[i] as f64;
+        let u = up_f[i] as f64;
+        let v = (g / (1.0 + (-g).exp())) * u;
+        want_sf[i] = (v as f32).clamp(-65504.0, 65504.0);
+    }
+    let (asf, rsf) = check_parity(
+        "swiglu_f32_to_f16",
+        &want_sf,
+        &mut got_sf,
+        TOL_ABS,
+        TOL_REL,
+        false,
+    )?;
+    worst_abs = worst_abs.max(asf);
+    worst_rel = worst_rel.max(rsf);
+    cases += 1;
+
+    // Cases 5..10: Apple10 Metal 4 W4A8 (`f32_to_i8_g64`, `bf16_to_i8_g64`,
+    // `swiglu_f32_to_i8_g64`, `swiglu_bf16_to_i8_g64`, `mul_sigmoid_to_i8_g64`,
+    // `q4_matmul_tensor_w4a8`, `q4_matmul_tensor_w4a8_bf16`, `_m64`, and `_m32` tails).
+    if device.supports_w4a8_tensor_matmul() {
+        for &(w_rows, w_out, w_in) in &[
+            (29usize, 131usize, 256usize),
+            (45, 193, 256),
+            (133, 193, 256),
+        ] {
+            let w_weight = CpuQ4Weight::generate(w_out, w_in, 1950 + w_rows as u64);
+            let (w_packed, w_scales, w_biases) = w_weight
+                .upload(&device)
+                .map_err(|e| gpu_err("w4a8 upload weight", e))?;
+            let wx = prng_f32(w_rows * w_in, 1960 + w_rows as u64, 1.5);
+            let wx_buf = device
+                .buffer_from_bytes(&f32_bytes(&wx))
+                .map_err(|e| gpu_err("wx_buf", e))?;
+            let codes = device
+                .buffer(w4a8_codes_bytes(w_rows, w_in))
+                .map_err(|e| gpu_err("w4a8 codes", e))?;
+            let x_sc = device
+                .buffer(w4a8_scales_bytes(w_rows, w_in))
+                .map_err(|e| gpu_err("w4a8 scales", e))?;
+            let out_f32 = device
+                .buffer(w_rows * w_out * 4)
+                .map_err(|e| gpu_err("w4a8 out_f32", e))?;
+            let out_bf = device
+                .buffer(w_rows * w_out * 2)
+                .map_err(|e| gpu_err("w4a8 out_bf", e))?;
+            let w_shape = TensorMatmulShape::new(w_rows, w_out, w_in)
+                .map_err(|e| gpu_err("w4a8 shape", e))?;
+
+            let enc = device.encode().map_err(|e| gpu_err("encode w4a8", e))?;
+            encode_q4_matmul_tensor_w4a8(
+                &enc, w_shape, &wx_buf, &codes, &x_sc, &w_packed, &w_scales, &w_biases, &out_f32,
+            )
+            .map_err(|e| gpu_err("encode_q4_matmul_tensor_w4a8", e))?;
+            encode_q4_matmul_tensor_w4a8_i8_bf16_out(
+                &enc, w_shape, &codes, &x_sc, &w_packed, &w_scales, &w_biases, &out_bf,
+            )
+            .map_err(|e| gpu_err("encode_q4_matmul_tensor_w4a8_i8_bf16_out", e))?;
+            enc.finish().map_err(|e| gpu_err("finish w4a8", e))?;
+
+            let w_want: Vec<f32> = w_weight
+                .cpu_matmul_f64(&wx, w_rows)
+                .into_iter()
+                .map(|v| v as f32)
+                .collect();
+            let mut got_w = out_f32.read_f32().map_err(|e| gpu_err("read w4a8", e))?;
+            let (aw, rw) = check_parity(
+                "q4_matmul_tensor_w4a8",
+                &w_want,
+                &mut got_w,
+                TOL_ABS,
+                TOL_REL,
+                false,
+            )?;
+            worst_abs = worst_abs.max(aw);
+            worst_rel = worst_rel.max(rw);
+            cases += 1;
+
+            let raw_wbf = out_bf.read_bytes();
+            let mut got_wbf: Vec<f32> = raw_wbf
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| f32::from_bits(u32::from(u16::from_le_bytes(c)) << 16))
+                .collect();
+            let (awb, rwb) = check_parity(
+                "q4_matmul_tensor_w4a8_bf16",
+                &w_want,
+                &mut got_wbf,
+                TOL_ABS,
+                TOL_REL,
+                false,
+            )?;
+            worst_abs = worst_abs.max(awb);
+            worst_rel = worst_rel.max(rwb);
+            cases += 1;
+        }
+
+        // Fused `bf16_to_i8_g64`, `swiglu_f32_to_i8_g64`, `swiglu_bf16_to_i8_g64`,
+        // and `mul_sigmoid_to_i8_g64` feeding `q4_matmul_tensor_w4a8_i8`.
+        let (f_rows, f_out, f_in) = (35usize, 128usize, 128usize);
+        let f_weight = CpuQ4Weight::generate(f_out, f_in, 1975);
+        let (f_packed, f_scales, f_biases) = f_weight
+            .upload(&device)
+            .map_err(|e| gpu_err("w4a8 fused weight", e))?;
+        let g_f32 = prng_f32(f_rows * f_in, 1976, 2.0);
+        let u_f32 = prng_f32(f_rows * f_in, 1977, 2.0);
+        let g_bf16: Vec<u16> = g_f32.iter().map(|&v| bf16_bits(v)).collect();
+        let u_bf16: Vec<u16> = u_f32.iter().map(|&v| bf16_bits(v)).collect();
+        let g_f_buf = device
+            .buffer_from_bytes(&f32_bytes(&g_f32))
+            .map_err(|e| gpu_err("g_f_buf", e))?;
+        let u_f_buf = device
+            .buffer_from_bytes(&f32_bytes(&u_f32))
+            .map_err(|e| gpu_err("u_f_buf", e))?;
+        let g_bf_buf = device
+            .buffer_from_bytes(&u16_bytes(&g_bf16))
+            .map_err(|e| gpu_err("g_bf_buf", e))?;
+        let u_bf_buf = device
+            .buffer_from_bytes(&u16_bytes(&u_bf16))
+            .map_err(|e| gpu_err("u_bf_buf", e))?;
+        let f_codes = device
+            .buffer(w4a8_codes_bytes(f_rows, f_in))
+            .map_err(|e| gpu_err("f_codes", e))?;
+        let f_sc = device
+            .buffer(w4a8_scales_bytes(f_rows, f_in))
+            .map_err(|e| gpu_err("f_sc", e))?;
+        let f_out_buf = device
+            .buffer(f_rows * f_out * 4)
+            .map_err(|e| gpu_err("f_out_buf", e))?;
+        let f_shape =
+            TensorMatmulShape::new(f_rows, f_out, f_in).map_err(|e| gpu_err("f_shape", e))?;
+
+        // 1) bf16_to_i8_g64
+        let enc = device.encode().map_err(|e| gpu_err("enc bf16_to_i8", e))?;
+        encode_bf16_to_i8_g64(&enc, f_rows, f_in, &g_bf_buf, &f_codes, &f_sc)
+            .map_err(|e| gpu_err("encode_bf16_to_i8_g64", e))?;
+        encode_q4_matmul_tensor_w4a8_i8(
+            &enc, f_shape, &f_codes, &f_sc, &f_packed, &f_scales, &f_biases, &f_out_buf,
+        )
+        .map_err(|e| gpu_err("w4a8 after bf16_to_i8", e))?;
+        enc.finish().map_err(|e| gpu_err("finish bf16_to_i8", e))?;
+        let g_bf_f32: Vec<f32> = g_bf16
+            .iter()
+            .map(|&b| f32::from_bits(u32::from(b) << 16))
+            .collect();
+        let want_bf: Vec<f32> = f_weight
+            .cpu_matmul_f64(&g_bf_f32, f_rows)
+            .into_iter()
+            .map(|v| v as f32)
+            .collect();
+        let mut got_bf = f_out_buf.read_f32().map_err(|e| gpu_err("read bf", e))?;
+        let (abf, rbf) = check_parity(
+            "bf16_to_i8_g64+w4a8",
+            &want_bf,
+            &mut got_bf,
+            TOL_ABS,
+            TOL_REL,
+            false,
+        )?;
+        worst_abs = worst_abs.max(abf);
+        worst_rel = worst_rel.max(rbf);
+        cases += 1;
+
+        // 2) swiglu_f32_to_i8_g64 + swiglu_bf16_to_i8_g64 + mul_sigmoid_to_i8_g64
+        let swiglu_f32_ref: Vec<f32> = g_f32
+            .iter()
+            .zip(u_f32.iter())
+            .map(|(&g, &u)| ((g as f64 / (1.0 + (-g as f64).exp())) * u as f64) as f32)
+            .collect();
+        let swiglu_bf_ref: Vec<f32> = g_bf16
+            .iter()
+            .zip(u_bf16.iter())
+            .map(|(&gb, &ub)| {
+                let g = f32::from_bits(u32::from(gb) << 16) as f64;
+                let u = f32::from_bits(u32::from(ub) << 16) as f64;
+                ((g / (1.0 + (-g).exp())) * u) as f32
+            })
+            .collect();
+        let mulsig_ref: Vec<f32> = u_f32
+            .iter()
+            .zip(g_f32.iter())
+            .map(|(&p, &g)| ((p as f64) / (1.0 + (-g as f64).exp())) as f32)
+            .collect();
+
+        for (label, mode, ref_act) in [
+            ("swiglu_f32_to_i8_g64+w4a8", 0u8, &swiglu_f32_ref),
+            ("swiglu_bf16_to_i8_g64+w4a8", 1u8, &swiglu_bf_ref),
+            ("mul_sigmoid_to_i8_g64+w4a8", 2u8, &mulsig_ref),
+        ] {
+            let enc = device.encode().map_err(|e| gpu_err(label, e))?;
+            match mode {
+                0 => encode_swiglu_f32_to_i8_g64(
+                    &enc, f_rows, f_in, &g_f_buf, &u_f_buf, &f_codes, &f_sc,
+                ),
+                1 => encode_swiglu_bf16_to_i8_g64(
+                    &enc, f_rows, f_in, &g_bf_buf, &u_bf_buf, &f_codes, &f_sc,
+                ),
+                _ => encode_mul_sigmoid_to_i8_g64(
+                    &enc, f_rows, f_in, &u_f_buf, &g_f_buf, &f_codes, &f_sc,
+                ),
+            }
+            .map_err(|e| gpu_err(label, e))?;
+            encode_q4_matmul_tensor_w4a8_i8(
+                &enc, f_shape, &f_codes, &f_sc, &f_packed, &f_scales, &f_biases, &f_out_buf,
+            )
+            .map_err(|e| gpu_err(label, e))?;
+            enc.finish().map_err(|e| gpu_err(label, e))?;
+
+            let want_m: Vec<f32> = f_weight
+                .cpu_matmul_f64(ref_act, f_rows)
+                .into_iter()
+                .map(|v| v as f32)
+                .collect();
+            let mut got_m = f_out_buf.read_f32().map_err(|e| gpu_err(label, e))?;
+            let (am, rm) = check_parity(label, &want_m, &mut got_m, TOL_ABS, TOL_REL, false)?;
+            worst_abs = worst_abs.max(am);
+            worst_rel = worst_rel.max(rm);
+            cases += 1;
+        }
+
+        // Apple10 MXU-repacked W4A8 (`q4_repack_w4a8_mxu_g64`, `rmsnorm_to_i8_g64`,
+        // `q4_matmul_w4a8_mxu_{m16,m32,m64}`) across verify and prefill row counts.
+        if device.supports_w4a8_mxu() {
+            for &(m_rows, m_out, m_in, sched, label) in &[
+                (
+                    13usize,
+                    131usize,
+                    256usize,
+                    metal::nn::MxuSchedule::M16Sk4,
+                    "q4_matmul_w4a8_mxu_m16",
+                ),
+                (
+                    29,
+                    193,
+                    256,
+                    metal::nn::MxuSchedule::M32Sk2,
+                    "q4_matmul_w4a8_mxu_m32",
+                ),
+                (
+                    71,
+                    193,
+                    256,
+                    metal::nn::MxuSchedule::M64,
+                    "q4_matmul_w4a8_mxu_m64",
+                ),
+            ] {
+                let m_weight = CpuQ4Weight::generate(m_out, m_in, 2950 + m_rows as u64);
+                let (m_packed, m_scales, m_biases) = m_weight
+                    .upload(&device)
+                    .map_err(|e| gpu_err("mxu upload weight", e))?;
+                let mxu_w = metal::nn::repack_q4_slices_to_mxu(
+                    &device,
+                    m_in,
+                    metal::nn::MxuGroupSize::G64,
+                    &[(m_out, &m_packed, &m_scales, &m_biases)],
+                )
+                .map_err(|e| gpu_err("mxu repack", e))?;
+                let mx = prng_f32(m_rows * m_in, 2960 + m_rows as u64, 1.5);
+                let mx_buf = device
+                    .buffer_from_bytes(&f32_bytes(&mx))
+                    .map_err(|e| gpu_err("mx_buf", e))?;
+                let m_codes = device
+                    .buffer(w4a8_codes_bytes(m_rows, m_in))
+                    .map_err(|e| gpu_err("mxu codes", e))?;
+                let m_sc = device
+                    .buffer(w4a8_scales_bytes(m_rows, m_in))
+                    .map_err(|e| gpu_err("mxu scales", e))?;
+                let m_out_buf = device
+                    .buffer(m_rows * m_out * 4)
+                    .map_err(|e| gpu_err("mxu out", e))?;
+
+                let enc = device.encode().map_err(|e| gpu_err("encode mxu", e))?;
+                metal::nn::encode_f32_to_i8_g64(&enc, m_rows, m_in, &mx_buf, &m_codes, &m_sc)
+                    .map_err(|e| gpu_err("mxu f32_to_i8", e))?;
+                metal::nn::encode_q4_matmul_w4a8_mxu(
+                    &enc,
+                    m_rows,
+                    m_in,
+                    &m_codes,
+                    &m_sc,
+                    &mxu_w,
+                    &m_out_buf,
+                    m_out,
+                    None,
+                    metal::nn::MxuEpilogue::F32,
+                    sched,
+                )
+                .map_err(|e| gpu_err(label, e))?;
+                enc.finish().map_err(|e| gpu_err("finish mxu", e))?;
+
+                let m_want: Vec<f32> = m_weight
+                    .cpu_matmul_f64(&mx, m_rows)
+                    .into_iter()
+                    .map(|v| v as f32)
+                    .collect();
+                let mut got_mxu = m_out_buf.read_f32().map_err(|e| gpu_err(label, e))?;
+                let (amx, rmx) = check_parity(
+                    label,
+                    &m_want,
+                    &mut got_mxu,
+                    TOL_ABS,
+                    TOL_REL,
+                    inject_perturbation && m_rows == 13,
+                )?;
+                worst_abs = worst_abs.max(amx);
+                worst_rel = worst_rel.max(rmx);
+                cases += 1;
+            }
+        }
+    }
+
+    Ok(SuiteOutcome::Passed {
+        cases,
+        max_abs: worst_abs,
+        max_rel: worst_rel,
+        tol_abs: TOL_ABS,
+        tol_rel: TOL_REL,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 11. q5_affine (`q5_matmul_row`, `q5_matmul_mma`, `embed_gather_q5`)
+// ---------------------------------------------------------------------------
+
+fn pack_q5_words(values: &[u8]) -> Vec<u32> {
+    let mut bytes = Vec::with_capacity(values.len() * 5 / 8);
+    for chunk in values.as_chunks::<8>().0 {
+        let q0 = chunk[0] & 0x1F;
+        let q1 = chunk[1] & 0x1F;
+        let q2 = chunk[2] & 0x1F;
+        let q3 = chunk[3] & 0x1F;
+        let q4 = chunk[4] & 0x1F;
+        let q5 = chunk[5] & 0x1F;
+        let q6 = chunk[6] & 0x1F;
+        let q7 = chunk[7] & 0x1F;
+        bytes.push(q0 | ((q1 & 0x07) << 5));
+        bytes.push((q1 >> 3) | (q2 << 2) | ((q3 & 0x01) << 7));
+        bytes.push((q3 >> 1) | ((q4 & 0x0F) << 4));
+        bytes.push((q4 >> 4) | (q5 << 1) | ((q6 & 0x03) << 6));
+        bytes.push((q6 >> 2) | (q7 << 3));
+    }
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b))
+        .collect()
+}
+
+fn verify_q5_affine(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
+    const TOL_ABS: f32 = 2.0e-2;
+    const TOL_REL: f32 = 5.0e-3;
+    let bf16_val = |bits: u16| f32::from_bits(u32::from(bits) << 16);
+    let device = open_device(&[
+        Q5_ROW_KERNEL,
+        Q5_SKINNY_KERNEL,
+        Q5_MMA_KERNEL,
+        EMBED_GATHER_Q5_KERNEL,
+    ])?;
+    let mut max_abs = 0.0f32;
+    let mut max_rel = 0.0f32;
+    let mut cases = 0usize;
+
+    let shapes: &[(&str, usize, usize, usize, u8)] = &[
+        ("q5_row_decode", 1, 131, 256, 0),
+        ("q5_row_decode_wide", 1, 1027, 512, 0),
+        ("q5_row_multi", 5, 260, 192, 0),
+        ("q5_skinny_unaligned", 5, 260, 192, 1),
+        ("q5_skinny_m8_wide", 8, 1027, 512, 1),
+        ("q5_mma_unaligned", 19, 131, 256, 2),
+        ("q5_mma_aligned", 64, 128, 128, 2),
+    ];
+
+    for (idx, &(label, rows, out_features, in_features, mode)) in shapes.iter().enumerate() {
+        let groups = in_features / 64;
+        let mut codes = vec![0u8; out_features * in_features];
+        let mut rng =
+            0x517C_C1B7_2722_0A95u64 ^ (idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for c in &mut codes {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *c = ((rng >> 33) as u8) & 0x1F;
+        }
+        let packed_words = pack_q5_words(&codes);
+        let scales_f32 = prng_f32(out_features * groups, 5100 + idx as u64, 0.08);
+        let biases_f32 = prng_f32(out_features * groups, 5200 + idx as u64, 0.25);
+        let scales_u16: Vec<u16> = scales_f32
+            .iter()
+            .map(|&v| bf16_bits(v.abs() + 0.01))
+            .collect();
+        let biases_u16: Vec<u16> = biases_f32.iter().map(|&v| bf16_bits(v)).collect();
+        let x = prng_f32(rows * in_features, 5300 + idx as u64, 1.0);
+
+        let mut expected = vec![0.0f32; rows * out_features];
+        for r in 0..rows {
+            for o in 0..out_features {
+                let mut acc = 0.0f64;
+                for g in 0..groups {
+                    let s = bf16_val(scales_u16[o * groups + g]) as f64;
+                    let b = bf16_val(biases_u16[o * groups + g]) as f64;
+                    for k in 0..64 {
+                        let col = g * 64 + k;
+                        let w = (codes[o * in_features + col] as f64) * s + b;
+                        acc += w * (x[r * in_features + col] as f64);
+                    }
+                }
+                expected[r * out_features + o] = acc as f32;
+            }
+        }
+
+        let x_buf = device
+            .buffer_from_bytes(&f32_bytes(&x))
+            .map_err(|e| format!("{label} x_buf: {e}"))?;
+        let p_buf = device
+            .buffer_from_bytes(&u32_bytes(&packed_words))
+            .map_err(|e| format!("{label} p_buf: {e}"))?;
+        let s_buf = device
+            .buffer_from_bytes(&u16_bytes(&scales_u16))
+            .map_err(|e| format!("{label} s_buf: {e}"))?;
+        let b_buf = device
+            .buffer_from_bytes(&u16_bytes(&biases_u16))
+            .map_err(|e| format!("{label} b_buf: {e}"))?;
+        let out_buf = device
+            .buffer(rows * out_features * 4)
+            .map_err(|e| format!("{label} out_buf: {e}"))?;
+
+        let enc = device.encode().map_err(|e| format!("{label} enc: {e}"))?;
+        match mode {
+            2 => encode_q5_matmul_mma(
+                &enc,
+                rows,
+                out_features,
+                in_features,
+                [&x_buf, &p_buf, &s_buf, &b_buf, &out_buf],
+            )
+            .map_err(|e| format!("{label} encode_mma: {e}"))?,
+            1 => encode_q5_matmul_skinny(
+                &enc,
+                rows,
+                out_features,
+                in_features,
+                [&x_buf, &p_buf, &s_buf, &b_buf, &out_buf],
+            )
+            .map_err(|e| format!("{label} encode_skinny: {e}"))?,
+            _ => encode_q5_matmul_row(
+                &enc,
+                rows,
+                out_features,
+                in_features,
+                [&x_buf, &p_buf, &s_buf, &b_buf, &out_buf],
+            )
+            .map_err(|e| format!("{label} encode_row: {e}"))?,
+        }
+        enc.finish().map_err(|e| format!("{label} finish: {e}"))?;
+        let mut got = out_buf
+            .read_f32()
+            .map_err(|e| format!("{label} read_f32: {e}"))?;
+        let (a, r) = check_parity(
+            label,
+            &expected,
+            &mut got,
+            TOL_ABS,
+            TOL_REL,
+            inject_perturbation && idx == 0,
+        )?;
+        max_abs = max_abs.max(a);
+        max_rel = max_rel.max(r);
+        cases += 1;
+    }
+
+    // Also verify `embed_gather_q5` against the exact CPU reference.
+    let (vocab, hidden, count) = (17usize, 192usize, 4usize);
+    let groups = hidden / 64;
+    let mut codes = vec![0u8; vocab * hidden];
+    for (i, c) in codes.iter_mut().enumerate() {
+        *c = ((i * 7 + 3) % 32) as u8;
+    }
+    let packed_words = pack_q5_words(&codes);
+    let scales_u16: Vec<u16> = prng_f32(vocab * groups, 5401, 0.08)
+        .into_iter()
+        .map(|v| bf16_bits(v.abs() + 0.02))
+        .collect();
+    let biases_u16: Vec<u16> = prng_f32(vocab * groups, 5402, 0.25)
+        .into_iter()
+        .map(bf16_bits)
+        .collect();
+    let tokens: Vec<u32> = vec![0, 5, 16, 3];
+    let mut expected = vec![0.0f32; count * hidden];
+    for (t, &tok) in tokens.iter().enumerate() {
+        let row = tok as usize;
+        for h in 0..hidden {
+            let s = bf16_val(scales_u16[row * groups + h / 64]);
+            let b = bf16_val(biases_u16[row * groups + h / 64]);
+            expected[t * hidden + h] = (codes[row * hidden + h] as f32) * s + b;
+        }
+    }
+    let p_buf = device
+        .buffer_from_bytes(&u32_bytes(&packed_words))
+        .map_err(|e| format!("embed_q5 p_buf: {e}"))?;
+    let s_buf = device
+        .buffer_from_bytes(&u16_bytes(&scales_u16))
+        .map_err(|e| format!("embed_q5 s_buf: {e}"))?;
+    let b_buf = device
+        .buffer_from_bytes(&u16_bytes(&biases_u16))
+        .map_err(|e| format!("embed_q5 b_buf: {e}"))?;
+    let tok_buf = device
+        .buffer_from_bytes(&u32_bytes(&tokens))
+        .map_err(|e| format!("embed_q5 tok_buf: {e}"))?;
+    let out_buf = device
+        .buffer(count * hidden * 4)
+        .map_err(|e| format!("embed_q5 out_buf: {e}"))?;
+    let enc = device.encode().map_err(|e| format!("embed_q5 enc: {e}"))?;
+    encode_embed_gather_q5(
+        &enc, count, vocab, hidden, &p_buf, &s_buf, &b_buf, &tok_buf, &out_buf,
+    )
+    .map_err(|e| format!("embed_q5 encode: {e}"))?;
+    enc.finish().map_err(|e| format!("embed_q5 finish: {e}"))?;
+    let mut got = out_buf
+        .read_f32()
+        .map_err(|e| format!("embed_q5 read_f32: {e}"))?;
+    let (a, r) = check_parity(
+        "embed_gather_q5",
+        &expected,
+        &mut got,
+        1.0e-5,
+        1.0e-5,
+        false,
+    )?;
+    max_abs = max_abs.max(a);
+    max_rel = max_rel.max(r);
+    cases += 1;
+
+    Ok(SuiteOutcome::Passed {
+        cases,
+        max_abs,
+        max_rel,
+        tol_abs: TOL_ABS,
+        tol_rel: TOL_REL,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 12. q6_q8_affine (`q6_matmul*`, `q8_matmul*`, `embed_gather_q6/q8/bf16`)
+// ---------------------------------------------------------------------------
+
+fn verify_q6_q8_affine_suite(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
+    let outcome = metal::validation::q6_q8_affine::verify_q6_q8_affine(inject_perturbation)?;
+    Ok(SuiteOutcome::Passed {
+        cases: outcome.cases,
+        max_abs: outcome.max_abs,
+        max_rel: outcome.max_rel,
+        tol_abs: outcome.tol_abs,
+        tol_rel: outcome.tol_rel,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 13. linear_matrix (unified LINEAR_DISPATCH_TABLE × EMBED_DISPATCH_TABLE gate)
+// ---------------------------------------------------------------------------
+
+fn fwht32_block_f64(data: &mut [f64]) {
+    let inv_sqrt32 = 1.0f64 / (32.0f64).sqrt();
+    for chunk in data.as_chunks_mut::<32>().0 {
+        let mut stride = 1usize;
+        while stride < 32 {
+            let step = stride * 2;
+            for base in (0..32).step_by(step) {
+                for i in 0..stride {
+                    let a = chunk[base + i];
+                    let b = chunk[base + i + stride];
+                    chunk[base + i] = a + b;
+                    chunk[base + i + stride] = a - b;
+                }
+            }
+            stride = step;
+        }
+        for v in chunk.iter_mut() {
+            *v *= inv_sqrt32;
+        }
+    }
+}
+
+fn verify_linear_matrix(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
+    use metal::nn::{
+        encode_embed_gather, encode_linear, pack_fwht32_signs, required_embed_kernels,
+        required_linear_kernels, skinny_row_sums_bytes, EmbedWeight, EmbedWeightFormat,
+        HardwareTier, LinearParams, LinearScratch, LinearWeight, WeightFormat,
+        EMBED_DISPATCH_TABLE, LINEAR_DISPATCH_TABLE,
+    };
+    use metal::validation::q6_q8_affine::{pack_q6_words, pack_q8_words};
+
+    const N: usize = 128;
+    const K: usize = 512;
+    const GROUPS: usize = K / 64;
+    const MAX_ROWS: usize = 97;
+    const TOL_ABS: f32 = 2.5e-2;
+    const TOL_REL: f32 = 8.0e-2;
+
+    let bf16_val = |bits: u16| f32::from_bits(u32::from(bits) << 16);
+
+    let probe = open_device(&[])?;
+    let local_tier = HardwareTier::from_device(&probe);
+    drop(probe);
+
+    let mut kernels = required_linear_kernels(&WeightFormat::ALL, local_tier, true);
+    for k in required_embed_kernels(&EmbedWeightFormat::ALL) {
+        if !kernels.contains(&k) {
+            kernels.push(k);
+        }
+    }
+    let device = open_device(&kernels)?;
+
+    // Deterministic shared activation buffer for up to MAX_ROWS = 97.
+    let x_all = prng_f32(MAX_ROWS * K, 7101, 1.0);
+    let x_buf_full = device
+        .buffer_from_bytes(&f32_bytes(&x_all))
+        .map_err(|e| gpu_err("linear_matrix x_buf", e))?;
+    let out_buf_full = device
+        .buffer(MAX_ROWS * N * 4)
+        .map_err(|e| gpu_err("linear_matrix out_buf", e))?;
+
+    // Reusable scratch buffers sized for MAX_ROWS = 97, K = 512.
+    let act_scratch_bytes = (q4_tensor_padded_rows(MAX_ROWS) * K * 2).max(MAX_ROWS * K * 4);
+    let act_scratch = device
+        .buffer(act_scratch_bytes)
+        .map_err(|e| gpu_err("linear_matrix act_scratch", e))?;
+    let row_sums_scratch = device
+        .buffer(skinny_row_sums_bytes(K))
+        .map_err(|e| gpu_err("linear_matrix row_sums", e))?;
+    let w4a8_codes_scratch = device
+        .buffer(w4a8_codes_bytes(MAX_ROWS, K))
+        .map_err(|e| gpu_err("linear_matrix w4a8_codes", e))?;
+    let w4a8_scales_scratch = device
+        .buffer(w4a8_scales_bytes(MAX_ROWS, K))
+        .map_err(|e| gpu_err("linear_matrix w4a8_scales", e))?;
+    let scratch = LinearScratch {
+        activation: Some(&act_scratch),
+        activation_ready: false,
+        row_sums: Some(&row_sums_scratch),
+        w4a8_codes: Some(&w4a8_codes_scratch),
+        w4a8_scales: Some(&w4a8_scales_scratch),
+    };
+
+    // Prepare deterministic weights for all 8 WeightFormats once.
+    // 1. Q4G64
+    let q4_w = CpuQ4Weight::generate(N, K, 7201);
+    let (q4_p, q4_s, q4_b) = q4_w.upload(&device).map_err(|e| gpu_err("q4 upload", e))?;
+
+    // 2. Q5G64
+    let mut q5_codes = vec![0u8; N * K];
+    let mut rng = 0x517C_C1B7_2722_0A95u64;
+    for c in &mut q5_codes {
+        rng = rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *c = ((rng >> 33) as u8) & 0x1F;
+    }
+    let q5_scales_u16: Vec<u16> = prng_f32(N * GROUPS, 7202, 0.06)
+        .into_iter()
+        .map(|v| bf16_bits(v.abs() + 0.01))
+        .collect();
+    let q5_biases_u16: Vec<u16> = prng_f32(N * GROUPS, 7203, 0.2)
+        .into_iter()
+        .map(bf16_bits)
+        .collect();
+    let q5_p = device
+        .buffer_from_bytes(&u32_bytes(&pack_q5_words(&q5_codes)))
+        .map_err(|e| gpu_err("q5 packed", e))?;
+    let q5_s = device
+        .buffer_from_bytes(&u16_bytes(&q5_scales_u16))
+        .map_err(|e| gpu_err("q5 scales", e))?;
+    let q5_b = device
+        .buffer_from_bytes(&u16_bytes(&q5_biases_u16))
+        .map_err(|e| gpu_err("q5 biases", e))?;
+
+    // 3. Q6G64
+    let mut q6_codes = vec![0u8; N * K];
+    for c in &mut q6_codes {
+        rng = rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *c = ((rng >> 33) as u8) & 0x3F;
+    }
+    let q6_scales_u16: Vec<u16> = prng_f32(N * GROUPS, 7204, 0.03)
+        .into_iter()
+        .map(|v| bf16_bits(v.abs() + 0.005))
+        .collect();
+    let q6_biases_u16: Vec<u16> = prng_f32(N * GROUPS, 7205, 0.2)
+        .into_iter()
+        .map(bf16_bits)
+        .collect();
+    let q6_p = device
+        .buffer_from_bytes(&u32_bytes(&pack_q6_words(&q6_codes)))
+        .map_err(|e| gpu_err("q6 packed", e))?;
+    let q6_s = device
+        .buffer_from_bytes(&u16_bytes(&q6_scales_u16))
+        .map_err(|e| gpu_err("q6 scales", e))?;
+    let q6_b = device
+        .buffer_from_bytes(&u16_bytes(&q6_biases_u16))
+        .map_err(|e| gpu_err("q6 biases", e))?;
+
+    // 4. Q8G64
+    let mut q8_codes = vec![0u8; N * K];
+    for c in &mut q8_codes {
+        rng = rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *c = (rng >> 33) as u8;
+    }
+    let q8_scales_u16: Vec<u16> = prng_f32(N * GROUPS, 7206, 0.008)
+        .into_iter()
+        .map(|v| bf16_bits(v.abs() + 0.002))
+        .collect();
+    let q8_biases_u16: Vec<u16> = prng_f32(N * GROUPS, 7207, 0.2)
+        .into_iter()
+        .map(bf16_bits)
+        .collect();
+    let q8_p = device
+        .buffer_from_bytes(&u32_bytes(&pack_q8_words(&q8_codes)))
+        .map_err(|e| gpu_err("q8 packed", e))?;
+    let q8_s = device
+        .buffer_from_bytes(&u16_bytes(&q8_scales_u16))
+        .map_err(|e| gpu_err("q8 scales", e))?;
+    let q8_b = device
+        .buffer_from_bytes(&u16_bytes(&q8_biases_u16))
+        .map_err(|e| gpu_err("q8 biases", e))?;
+
+    // 5. BF16
+    let bf16_w_u16: Vec<u16> = prng_f32(N * K, 7208, 0.5)
+        .into_iter()
+        .map(bf16_bits)
+        .collect();
+    let bf16_w_buf = device
+        .buffer_from_bytes(&u16_bytes(&bf16_w_u16))
+        .map_err(|e| gpu_err("bf16 weight", e))?;
+
+    // 6. FP8 E4M3 (64x64 blocks)
+    const FP8_BLK: usize = 64;
+    let mut fp8_bytes = vec![0u8; N * K];
+    for b in &mut fp8_bytes {
+        rng = rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let mut v = (rng >> 33) as u8;
+        // Avoid E4M3 NaN encodings (0x7F, 0xFF) and huge exponents (>= 14).
+        if (v & 0x78) >= 0x60 {
+            v &= 0x9F;
+        }
+        *b = v;
+    }
+    let fp8_scales: Vec<f32> = prng_f32((N / FP8_BLK) * (K / FP8_BLK), 7209, 0.1)
+        .into_iter()
+        .map(|v| v.abs() + 0.05)
+        .collect();
+    let fp8_w_buf = device
+        .buffer_from_bytes(&fp8_bytes)
+        .map_err(|e| gpu_err("fp8 weight", e))?;
+    let fp8_s_buf = device
+        .buffer_from_bytes(&f32_bytes(&fp8_scales))
+        .map_err(|e| gpu_err("fp8 scales", e))?;
+
+    // 7. F32
+    let f32_w = prng_f32(N * K, 7210, 0.5);
+    let f32_w_buf = device
+        .buffer_from_bytes(&f32_bytes(&f32_w))
+        .map_err(|e| gpu_err("f32 weight", e))?;
+
+    // 8. FWHT32 + Q4G64
+    let in_signs_i32: Vec<i32> = (0..K)
+        .map(|i| {
+            if (i.wrapping_mul(2654435761) >> 31) & 1 == 0 {
+                1
+            } else {
+                -1
+            }
+        })
+        .collect();
+    let out_signs_i32: Vec<i32> = (0..N)
+        .map(|i| {
+            if (i.wrapping_mul(2246822519) >> 31) & 1 == 0 {
+                1
+            } else {
+                -1
+            }
+        })
+        .collect();
+    let in_signs_buf = device
+        .buffer_from_bytes(&u32_bytes(
+            &pack_fwht32_signs(&in_signs_i32).map_err(|e| gpu_err("in_signs", e))?,
+        ))
+        .map_err(|e| gpu_err("in_signs_buf", e))?;
+    let out_signs_buf = device
+        .buffer_from_bytes(&u32_bytes(
+            &pack_fwht32_signs(&out_signs_i32).map_err(|e| gpu_err("out_signs", e))?,
+        ))
+        .map_err(|e| gpu_err("out_signs_buf", e))?;
+
+    // Precompute FP64 references once for all MAX_ROWS = 97 rows per format.
+    let q4_ref_full = q4_w.cpu_matmul_f64(&x_all, MAX_ROWS);
+    let affine_ref_full = |codes: &[u8], scales_u16: &[u16], biases_u16: &[u16]| -> Vec<f64> {
+        let mut out = vec![0.0f64; MAX_ROWS * N];
+        for r in 0..MAX_ROWS {
+            let xr = &x_all[r * K..(r + 1) * K];
+            for o in 0..N {
+                let mut acc = 0.0f64;
+                for g in 0..GROUPS {
+                    let s = bf16_val(scales_u16[o * GROUPS + g]) as f64;
+                    let b = bf16_val(biases_u16[o * GROUPS + g]) as f64;
+                    let base = g * 64;
+                    for j in 0..64 {
+                        let w = (codes[o * K + base + j] as f64) * s + b;
+                        acc += (xr[base + j] as f64) * w;
+                    }
+                }
+                out[r * N + o] = acc;
+            }
+        }
+        out
+    };
+    let q5_ref_full = affine_ref_full(&q5_codes, &q5_scales_u16, &q5_biases_u16);
+    let q6_ref_full = affine_ref_full(&q6_codes, &q6_scales_u16, &q6_biases_u16);
+    let q8_ref_full = affine_ref_full(&q8_codes, &q8_scales_u16, &q8_biases_u16);
+
+    let bf16_ref_full = {
+        let mut out = vec![0.0f64; MAX_ROWS * N];
+        for r in 0..MAX_ROWS {
+            let xr = &x_all[r * K..(r + 1) * K];
+            for o in 0..N {
+                let wr = &bf16_w_u16[o * K..(o + 1) * K];
+                let mut acc = 0.0f64;
+                for j in 0..K {
+                    acc += (xr[j] as f64) * (bf16_val(wr[j]) as f64);
+                }
+                out[r * N + o] = acc;
+            }
+        }
+        out
+    };
+
+    let fp8_shape_full =
+        Fp8Shape::new(MAX_ROWS, K, N, FP8_BLK, FP8_BLK).map_err(|e| format!("fp8 shape: {e}"))?;
+    let fp8_ref_full = {
+        let mut out = vec![0.0f64; MAX_ROWS * N];
+        for r in 0..MAX_ROWS {
+            for o in 0..N {
+                out[r * N + o] =
+                    fp8_block_dot(&x_all, &fp8_bytes, &fp8_scales, &fp8_shape_full, r, o) as f64;
+            }
+        }
+        out
+    };
+
+    let f32_ref_full = {
+        let mut out = vec![0.0f64; MAX_ROWS * N];
+        for r in 0..MAX_ROWS {
+            let xr = &x_all[r * K..(r + 1) * K];
+            for o in 0..N {
+                let wr = &f32_w[o * K..(o + 1) * K];
+                let mut acc = 0.0f64;
+                for j in 0..K {
+                    acc += (xr[j] as f64) * (wr[j] as f64);
+                }
+                out[r * N + o] = acc;
+            }
+        }
+        out
+    };
+
+    let fwht32_ref_full = {
+        let mut x_rot_f64 = vec![0.0f64; MAX_ROWS * K];
+        for r in 0..MAX_ROWS {
+            for j in 0..K {
+                x_rot_f64[r * K + j] = (x_all[r * K + j] as f64) * (in_signs_i32[j] as f64);
+            }
+            fwht32_block_f64(&mut x_rot_f64[r * K..(r + 1) * K]);
+        }
+        let x_rot_f32: Vec<f32> = x_rot_f64.iter().map(|&v| v as f32).collect();
+        let mut y_rot = q4_w.cpu_matmul_f64(&x_rot_f32, MAX_ROWS);
+        for r in 0..MAX_ROWS {
+            fwht32_block_f64(&mut y_rot[r * N..(r + 1) * N]);
+            for o in 0..N {
+                y_rot[r * N + o] *= out_signs_i32[o] as f64;
+            }
+        }
+        y_rot
+    };
+
+    let mut cases = 0usize;
+    let mut worst_abs = 0.0f32;
+    let mut worst_rel = 0.0f32;
+
+    for entry in LINEAR_DISPATCH_TABLE
+        .iter()
+        .filter(|entry| entry.tier == local_tier)
+    {
+        let rep_rows = [entry.regime.representative_rows()];
+        let row_set: &[usize] = if entry.regime == metal::nn::RowRegime::Skinny {
+            &[4, 8]
+        } else {
+            &rep_rows
+        };
+        for &rows in row_set {
+            let x_view = x_buf_full
+                .f32_rows(0, rows, K)
+                .map_err(|e| gpu_err("x_view", e))?;
+            let out_view = out_buf_full
+                .f32_rows(0, rows, N)
+                .map_err(|e| gpu_err("out_view", e))?;
+            let params = LinearParams::with_w4a8(rows, N, K, true);
+            let weight = match entry.weight {
+                WeightFormat::Q4G64 => LinearWeight::Q4G64 {
+                    packed: &q4_p,
+                    scales: &q4_s,
+                    biases: &q4_b,
+                },
+                WeightFormat::Q5G64 => LinearWeight::Q5G64 {
+                    packed: &q5_p,
+                    scales: &q5_s,
+                    biases: &q5_b,
+                },
+                WeightFormat::Q6G64 => LinearWeight::Q6G64 {
+                    packed: &q6_p,
+                    scales: &q6_s,
+                    biases: &q6_b,
+                },
+                WeightFormat::Q8G64 => LinearWeight::Q8G64 {
+                    packed: &q8_p,
+                    scales: &q8_s,
+                    biases: &q8_b,
+                },
+                WeightFormat::Bf16 => LinearWeight::Bf16 {
+                    weight: &bf16_w_buf,
+                },
+                WeightFormat::Fp8E4M3 => LinearWeight::Fp8E4M3 {
+                    weight: &fp8_w_buf,
+                    scales: &fp8_s_buf,
+                    block_rows: FP8_BLK,
+                    block_cols: FP8_BLK,
+                },
+                WeightFormat::F32 => LinearWeight::F32 { weight: &f32_w_buf },
+                WeightFormat::Fwht32Q4G64 => LinearWeight::Fwht32Q4G64 {
+                    packed: &q4_p,
+                    scales: &q4_s,
+                    biases: &q4_b,
+                    in_signs: &in_signs_buf,
+                    out_signs: Some(&out_signs_buf),
+                },
+            };
+            let label = format!(
+                "linear_matrix({},{},{:?},M={rows})",
+                entry.weight.as_str(),
+                entry.regime.as_str(),
+                entry.backend
+            );
+            let enc = device.encode().map_err(|e| gpu_err(&label, e))?;
+            let actual_backend = encode_linear(&enc, params, &x_view, weight, &out_view, scratch)
+                .map_err(|e| gpu_err(&label, e))?;
+            if actual_backend != entry.backend {
+                return Err(format!(
+                    "{label}: backend drift (expected {:?}, actual {:?})",
+                    entry.backend, actual_backend
+                ));
+            }
+            enc.finish().map_err(|e| gpu_err(&label, e))?;
+
+            let ref_slice = match entry.weight {
+                WeightFormat::Q4G64 => &q4_ref_full[..rows * N],
+                WeightFormat::Q5G64 => &q5_ref_full[..rows * N],
+                WeightFormat::Q6G64 => &q6_ref_full[..rows * N],
+                WeightFormat::Q8G64 => &q8_ref_full[..rows * N],
+                WeightFormat::Bf16 => &bf16_ref_full[..rows * N],
+                WeightFormat::Fp8E4M3 => &fp8_ref_full[..rows * N],
+                WeightFormat::F32 => &f32_ref_full[..rows * N],
+                WeightFormat::Fwht32Q4G64 => &fwht32_ref_full[..rows * N],
+            };
+            let want: Vec<f32> = ref_slice.iter().map(|&v| v as f32).collect();
+            let mut got = out_view.read_f32().map_err(|e| gpu_err(&label, e))?;
+            let (cell_tol_abs, cell_tol_rel) = match entry.activation {
+                metal::nn::linear_dispatch::ActivationFormat::Int8G64 => (TOL_ABS, TOL_REL),
+                metal::nn::linear_dispatch::ActivationFormat::Bf16 => (2.0e-2, 5.0e-2),
+                metal::nn::linear_dispatch::ActivationFormat::F16 => (1.0e-2, 3.0e-2),
+                metal::nn::linear_dispatch::ActivationFormat::F32 => (2.0e-2, 3.0e-2),
+            };
+            let (a, r) = check_parity(
+                &label,
+                &want,
+                &mut got,
+                cell_tol_abs,
+                cell_tol_rel,
+                inject_perturbation && cases == 0,
+            )?;
+            worst_abs = worst_abs.max(a);
+            worst_rel = worst_rel.max(r);
+            cases += 1;
+        }
+    }
+
+    // Verify all 6 EMBED_DISPATCH_TABLE formats (`Q4/Q5/Q6/Q8/BF16/F32`).
+    const VOCAB: usize = 32;
+    const HIDDEN: usize = 256;
+    const E_GROUPS: usize = HIDDEN / 64;
+    let tokens = [0u32, 7, 31, 15, 3];
+    let tok_buf = device
+        .buffer_from_bytes(&u32_bytes(&tokens))
+        .map_err(|e| gpu_err("embed tokens", e))?;
+    let emb_out = device
+        .buffer(tokens.len() * HIDDEN * 4)
+        .map_err(|e| gpu_err("embed out", e))?;
+
+    let eq4 = CpuQ4Weight::generate(VOCAB, HIDDEN, 7301);
+    let (eq4_p, eq4_s, eq4_b) = eq4.upload(&device).map_err(|e| gpu_err("eq4", e))?;
+    let eq5_codes: Vec<u8> = (0..VOCAB * HIDDEN)
+        .map(|i| ((i * 7 + 3) % 32) as u8)
+        .collect();
+    let eq6_codes: Vec<u8> = (0..VOCAB * HIDDEN)
+        .map(|i| ((i * 11 + 5) % 64) as u8)
+        .collect();
+    let eq8_codes: Vec<u8> = (0..VOCAB * HIDDEN)
+        .map(|i| ((i * 13 + 7) % 256) as u8)
+        .collect();
+    let e_scales: Vec<u16> = prng_f32(VOCAB * E_GROUPS, 7302, 0.05)
+        .into_iter()
+        .map(|v| bf16_bits(v.abs() + 0.01))
+        .collect();
+    let e_biases: Vec<u16> = prng_f32(VOCAB * E_GROUPS, 7303, 0.2)
+        .into_iter()
+        .map(bf16_bits)
+        .collect();
+    let e_s_buf = device
+        .buffer_from_bytes(&u16_bytes(&e_scales))
+        .map_err(|e| gpu_err("e_s_buf", e))?;
+    let e_b_buf = device
+        .buffer_from_bytes(&u16_bytes(&e_biases))
+        .map_err(|e| gpu_err("e_b_buf", e))?;
+    let eq5_p = device
+        .buffer_from_bytes(&u32_bytes(&pack_q5_words(&eq5_codes)))
+        .map_err(|e| gpu_err("eq5_p", e))?;
+    let eq6_p = device
+        .buffer_from_bytes(&u32_bytes(&pack_q6_words(&eq6_codes)))
+        .map_err(|e| gpu_err("eq6_p", e))?;
+    let eq8_p = device
+        .buffer_from_bytes(&u32_bytes(&pack_q8_words(&eq8_codes)))
+        .map_err(|e| gpu_err("eq8_p", e))?;
+    let e_bf16: Vec<u16> = prng_f32(VOCAB * HIDDEN, 7304, 1.0)
+        .into_iter()
+        .map(bf16_bits)
+        .collect();
+    let e_bf16_buf = device
+        .buffer_from_bytes(&u16_bytes(&e_bf16))
+        .map_err(|e| gpu_err("e_bf16_buf", e))?;
+    let e_f32 = prng_f32(VOCAB * HIDDEN, 7305, 1.0);
+    let e_f32_buf = device
+        .buffer_from_bytes(&f32_bytes(&e_f32))
+        .map_err(|e| gpu_err("e_f32_buf", e))?;
+
+    for entry in EMBED_DISPATCH_TABLE {
+        let label = format!("embed_matrix({})", entry.weight.as_str());
+        let (weight, want): (EmbedWeight<'_>, Vec<f32>) = match entry.weight {
+            EmbedWeightFormat::Q4G64 => {
+                let mut ref_out = vec![0.0f32; tokens.len() * HIDDEN];
+                let words_per_row = HIDDEN / 8;
+                for (t, &tok) in tokens.iter().enumerate() {
+                    let row = tok as usize;
+                    let pat_row = row % eq4.pattern_rows;
+                    for g in 0..E_GROUPS {
+                        let s = bf16_val(eq4.scales[row * E_GROUPS + g]);
+                        let b = bf16_val(eq4.biases[row * E_GROUPS + g]);
+                        for w in 0..8 {
+                            let word = eq4.pattern_words[pat_row * words_per_row + g * 8 + w];
+                            for n in 0..8 {
+                                let nib = ((word >> (4 * n)) & 0xF) as f32;
+                                ref_out[t * HIDDEN + g * 64 + w * 8 + n] = nib * s + b;
+                            }
+                        }
+                    }
+                }
+                (
+                    EmbedWeight::Q4G64 {
+                        packed: &eq4_p,
+                        scales: &eq4_s,
+                        biases: &eq4_b,
+                    },
+                    ref_out,
+                )
+            }
+            EmbedWeightFormat::Q5G64 => {
+                let mut ref_out = vec![0.0f32; tokens.len() * HIDDEN];
+                for (t, &tok) in tokens.iter().enumerate() {
+                    let row = tok as usize;
+                    for h in 0..HIDDEN {
+                        let s = bf16_val(e_scales[row * E_GROUPS + h / 64]);
+                        let b = bf16_val(e_biases[row * E_GROUPS + h / 64]);
+                        ref_out[t * HIDDEN + h] = (eq5_codes[row * HIDDEN + h] as f32) * s + b;
+                    }
+                }
+                (
+                    EmbedWeight::Q5G64 {
+                        packed: &eq5_p,
+                        scales: &e_s_buf,
+                        biases: &e_b_buf,
+                    },
+                    ref_out,
+                )
+            }
+            EmbedWeightFormat::Q6G64 => {
+                let mut ref_out = vec![0.0f32; tokens.len() * HIDDEN];
+                for (t, &tok) in tokens.iter().enumerate() {
+                    let row = tok as usize;
+                    for h in 0..HIDDEN {
+                        let s = bf16_val(e_scales[row * E_GROUPS + h / 64]);
+                        let b = bf16_val(e_biases[row * E_GROUPS + h / 64]);
+                        ref_out[t * HIDDEN + h] = (eq6_codes[row * HIDDEN + h] as f32) * s + b;
+                    }
+                }
+                (
+                    EmbedWeight::Q6G64 {
+                        packed: &eq6_p,
+                        scales: &e_s_buf,
+                        biases: &e_b_buf,
+                    },
+                    ref_out,
+                )
+            }
+            EmbedWeightFormat::Q8G64 => {
+                let mut ref_out = vec![0.0f32; tokens.len() * HIDDEN];
+                for (t, &tok) in tokens.iter().enumerate() {
+                    let row = tok as usize;
+                    for h in 0..HIDDEN {
+                        let s = bf16_val(e_scales[row * E_GROUPS + h / 64]);
+                        let b = bf16_val(e_biases[row * E_GROUPS + h / 64]);
+                        ref_out[t * HIDDEN + h] = (eq8_codes[row * HIDDEN + h] as f32) * s + b;
+                    }
+                }
+                (
+                    EmbedWeight::Q8G64 {
+                        packed: &eq8_p,
+                        scales: &e_s_buf,
+                        biases: &e_b_buf,
+                    },
+                    ref_out,
+                )
+            }
+            EmbedWeightFormat::Bf16 => {
+                let mut ref_out = vec![0.0f32; tokens.len() * HIDDEN];
+                for (t, &tok) in tokens.iter().enumerate() {
+                    let row = tok as usize;
+                    for h in 0..HIDDEN {
+                        ref_out[t * HIDDEN + h] = bf16_val(e_bf16[row * HIDDEN + h]);
+                    }
+                }
+                (EmbedWeight::Bf16 { table: &e_bf16_buf }, ref_out)
+            }
+            EmbedWeightFormat::F32 => {
+                let mut ref_out = vec![0.0f32; tokens.len() * HIDDEN];
+                for (t, &tok) in tokens.iter().enumerate() {
+                    let row = tok as usize;
+                    ref_out[t * HIDDEN..(t + 1) * HIDDEN]
+                        .copy_from_slice(&e_f32[row * HIDDEN..(row + 1) * HIDDEN]);
+                }
+                (EmbedWeight::F32 { table: &e_f32_buf }, ref_out)
+            }
+        };
+
+        let enc = device.encode().map_err(|e| gpu_err(&label, e))?;
+        let actual_kernel = encode_embed_gather(
+            &enc,
+            tokens.len(),
+            VOCAB,
+            HIDDEN,
+            weight,
+            &tok_buf,
+            &emb_out,
+        )
+        .map_err(|e| gpu_err(&label, e))?;
+        if actual_kernel != entry.kernel {
+            return Err(format!(
+                "{label}: kernel drift (expected '{}', actual '{}')",
+                entry.kernel, actual_kernel
+            ));
+        }
+        enc.finish().map_err(|e| gpu_err(&label, e))?;
+        let mut got = emb_out.read_f32().map_err(|e| gpu_err(&label, e))?;
+        let (a, r) = check_parity(&label, &want, &mut got, 1.0e-5, 1.0e-5, false)?;
+        worst_abs = worst_abs.max(a);
+        worst_rel = worst_rel.max(r);
+        cases += 1;
+    }
+
+    Ok(SuiteOutcome::Passed {
+        cases,
+        max_abs: worst_abs,
+        max_rel: worst_rel,
+        tol_abs: TOL_ABS,
+        tol_rel: TOL_REL,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 14. moe_matrix (unified MOE_DISPATCH_TABLE gate across IndirectGemv & BucketedGemm)
+// ---------------------------------------------------------------------------
+
+fn pack_q4_codes(values: &[u8]) -> Vec<u32> {
+    values
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|chunk| {
+            let mut word = 0u32;
+            for (i, &v) in chunk.iter().enumerate() {
+                word |= u32::from(v & 0x0F) << (i * 4);
+            }
+            word
+        })
+        .collect()
+}
+
+fn moe_situ_f64(gate: f64, up: f64, beta: f64, lb: f64) -> f64 {
+    let sig = 1.0 / (1.0 + (-gate).exp());
+    let gt = (gate / beta).clamp(-15.0, 15.0).tanh();
+    let ut = (up / lb).clamp(-15.0, 15.0).tanh();
+    (beta * gt * sig) * (lb * ut)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cpu_moe_situ_ref_f64(
+    x: &[f32],
+    w13: &[f32],
+    w2: &[f32],
+    topk_ids: &[u32],
+    topk_weights: &[f32],
+    num_tokens: usize,
+    top_k: usize,
+    d: usize,
+    inter: usize,
+    gate_softcap: f64,
+    up_softcap: f64,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; num_tokens * d];
+    let w13_stride = 2 * inter * d;
+    let w2_stride = d * inter;
+    let mut act = vec![0.0f64; inter];
+    let mut accum = vec![0.0f64; d];
+    for t in 0..num_tokens {
+        let xt = &x[t * d..(t + 1) * d];
+        accum.fill(0.0);
+        for k in 0..top_k {
+            let eid = topk_ids[t * top_k + k] as usize;
+            let rw = f64::from(topk_weights[t * top_k + k]);
+            let w13_e = &w13[eid * w13_stride..(eid + 1) * w13_stride];
+            let w2_e = &w2[eid * w2_stride..(eid + 1) * w2_stride];
+            for j in 0..inter {
+                let g: f64 = w13_e[2 * j * d..(2 * j + 1) * d]
+                    .iter()
+                    .zip(xt.iter())
+                    .map(|(&w, &xv)| f64::from(w) * f64::from(xv))
+                    .sum();
+                let u: f64 = w13_e[(2 * j + 1) * d..(2 * j + 2) * d]
+                    .iter()
+                    .zip(xt.iter())
+                    .map(|(&w, &xv)| f64::from(w) * f64::from(xv))
+                    .sum();
+                act[j] = moe_situ_f64(g, u, gate_softcap, up_softcap);
+            }
+            for col in 0..d {
+                let y: f64 = w2_e[col * inter..(col + 1) * inter]
+                    .iter()
+                    .zip(act.iter())
+                    .map(|(&w, &av)| f64::from(w) * av)
+                    .sum();
+                accum[col] += rw * y;
+            }
+        }
+        for col in 0..d {
+            out[t * d + col] = accum[col] as f32;
+        }
+    }
+    out
+}
+
+fn verify_moe_matrix(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
+    use metal::nn::loop_ops::{
+        encode_moe_bucketed_gemm, encode_moe_indirect_gemv, MoeActivationKind, MoeExpertWeights,
+        MoeGroupedWorkspace,
+    };
+    use metal::nn::relpos_prefill::{encode_moe_bucketed_gemm_tensor, MoeTensorPrefillScratch};
+    use metal::nn::{
+        required_moe_kernels, HardwareTier, MoeBackend, MoeRegime, MoeWeightFormat,
+        MOE_DISPATCH_TABLE,
+    };
+    use metal::validation::q6_q8_affine::{pack_q6_words, pack_q8_words};
+
+    const NUM_EXPERTS: usize = 4;
+    const TOP_K: usize = 2;
+    const D: usize = 128;
+    const INTER: usize = 128;
+    const MAX_T: usize = 19;
+    const GATE_CAP: f32 = 4.0;
+    const UP_CAP: f32 = 25.0;
+    const TOL_ABS: f32 = 3.0e-2;
+    const TOL_REL: f32 = 5.0e-2;
+
+    let bf16_val = |bits: u16| f32::from_bits(u32::from(bits) << 16);
+
+    let probe = open_device(&[])?;
+    let local_tier = HardwareTier::from_device(&probe);
+    drop(probe);
+
+    let kernels = required_moe_kernels(&MoeWeightFormat::ALL, local_tier);
+    let device = open_device(&kernels)?;
+
+    let mut ws = MoeGroupedWorkspace::allocate(&device, MAX_T, NUM_EXPERTS, TOP_K, D, INTER)
+        .map_err(|e| gpu_err("moe_matrix workspace", e))?;
+    let tensor_scratch = if device.supports_moe_tensor_gemm() {
+        Some(
+            MoeTensorPrefillScratch::allocate(&device, MAX_T, TOP_K, D)
+                .map_err(|e| gpu_err("moe_matrix tensor_scratch", e))?,
+        )
+    } else {
+        None
+    };
+
+    let x_all = prng_f32(MAX_T * D, 8101, 0.8);
+    let x_buf_full = device
+        .buffer_from_bytes(&f32_bytes(&x_all))
+        .map_err(|e| gpu_err("moe_matrix x_buf", e))?;
+    let out_buf_full = device
+        .buffer(MAX_T * D * 4)
+        .map_err(|e| gpu_err("moe_matrix out_buf", e))?;
+
+    // Helper to synthesize deterministic affine expert weights `(packed, scales, biases, dequant_f32)`.
+    let make_affine = |bits: u32,
+                       total_rows: usize,
+                       in_f: usize,
+                       seed: u64,
+                       scale_amp: f32|
+     -> Result<(Buffer, Buffer, Buffer, Vec<f32>), String> {
+        let groups = in_f / 64;
+        let max_code = (1u32 << bits) - 1;
+        let mut codes = vec![0u8; total_rows * in_f];
+        let mut rng = seed | 1;
+        for c in &mut codes {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            *c = (((rng >> 33) as u32) & max_code) as u8;
+        }
+        let scales_u16: Vec<u16> = prng_f32(total_rows * groups, seed + 1, scale_amp)
+            .into_iter()
+            .map(|v| bf16_bits(v.abs() + scale_amp * 0.25))
+            .collect();
+        let half_range = 0.5 * (max_code as f32);
+        let biases_u16: Vec<u16> = scales_u16
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| {
+                let jitter = if i % 2 == 0 { 0.02 } else { -0.02 };
+                bf16_bits(-half_range * bf16_val(s) + jitter)
+            })
+            .collect();
+        let mut dequant = vec![0.0f32; total_rows * in_f];
+        for r in 0..total_rows {
+            for g in 0..groups {
+                let s = bf16_val(scales_u16[r * groups + g]);
+                let b = bf16_val(biases_u16[r * groups + g]);
+                let base = r * in_f + g * 64;
+                for j in 0..64 {
+                    dequant[base + j] = (codes[base + j] as f32) * s + b;
+                }
+            }
+        }
+        let packed_words = match bits {
+            4 => pack_q4_codes(&codes),
+            5 => pack_q5_words(&codes),
+            6 => pack_q6_words(&codes),
+            8 => pack_q8_words(&codes),
+            _ => return Err(format!("unsupported affine bits {bits}")),
+        };
+        let p_buf = device
+            .buffer_from_bytes(&u32_bytes(&packed_words))
+            .map_err(|e| gpu_err("moe affine packed", e))?;
+        let s_buf = device
+            .buffer_from_bytes(&u16_bytes(&scales_u16))
+            .map_err(|e| gpu_err("moe affine scales", e))?;
+        let b_buf = device
+            .buffer_from_bytes(&u16_bytes(&biases_u16))
+            .map_err(|e| gpu_err("moe affine biases", e))?;
+        Ok((p_buf, s_buf, b_buf, dequant))
+    };
+
+    let w13_rows = NUM_EXPERTS * 2 * INTER;
+    let w2_rows = NUM_EXPERTS * D;
+
+    let (q4_w13_p, q4_w13_s, q4_w13_b, q4_w13_f) = make_affine(4, w13_rows, D, 8201, 0.025)?;
+    let (q4_w2_p, q4_w2_s, q4_w2_b, q4_w2_f) = make_affine(4, w2_rows, INTER, 8203, 0.025)?;
+
+    let (q5_w13_p, q5_w13_s, q5_w13_b, q5_w13_f) = make_affine(5, w13_rows, D, 8211, 0.012)?;
+    let (q5_w2_p, q5_w2_s, q5_w2_b, q5_w2_f) = make_affine(5, w2_rows, INTER, 8213, 0.012)?;
+
+    let (q6_w13_p, q6_w13_s, q6_w13_b, q6_w13_f) = make_affine(6, w13_rows, D, 8221, 0.006)?;
+    let (q6_w2_p, q6_w2_s, q6_w2_b, q6_w2_f) = make_affine(6, w2_rows, INTER, 8223, 0.006)?;
+
+    let (q8_w13_p, q8_w13_s, q8_w13_b, q8_w13_f) = make_affine(8, w13_rows, D, 8231, 0.0015)?;
+    let (q8_w2_p, q8_w2_s, q8_w2_b, q8_w2_f) = make_affine(8, w2_rows, INTER, 8233, 0.0015)?;
+
+    let bf16_w13_u16: Vec<u16> = prng_f32(w13_rows * D, 8241, 0.25)
+        .into_iter()
+        .map(bf16_bits)
+        .collect();
+    let bf16_w2_u16: Vec<u16> = prng_f32(w2_rows * INTER, 8242, 0.25)
+        .into_iter()
+        .map(bf16_bits)
+        .collect();
+    let bf16_w13_f: Vec<f32> = bf16_w13_u16.iter().map(|&b| bf16_val(b)).collect();
+    let bf16_w2_f: Vec<f32> = bf16_w2_u16.iter().map(|&b| bf16_val(b)).collect();
+    let bf16_w13_buf = device
+        .buffer_from_bytes(&u16_bytes(&bf16_w13_u16))
+        .map_err(|e| gpu_err("moe bf16 w13", e))?;
+    let bf16_w2_buf = device
+        .buffer_from_bytes(&u16_bytes(&bf16_w2_u16))
+        .map_err(|e| gpu_err("moe bf16 w2", e))?;
+
+    let f32_w13_f = prng_f32(w13_rows * D, 8251, 0.25);
+    let f32_w2_f = prng_f32(w2_rows * INTER, 8252, 0.25);
+    let f32_w13_buf = device
+        .buffer_from_bytes(&f32_bytes(&f32_w13_f))
+        .map_err(|e| gpu_err("moe f32 w13", e))?;
+    let f32_w2_buf = device
+        .buffer_from_bytes(&f32_bytes(&f32_w2_f))
+        .map_err(|e| gpu_err("moe f32 w2", e))?;
+
+    let make_routing = |t_count: usize| -> (Vec<u32>, Vec<f32>) {
+        let mut ids = Vec::with_capacity(t_count * TOP_K);
+        let mut wts = Vec::with_capacity(t_count * TOP_K);
+        for t in 0..t_count {
+            let (e0, e1) = if t_count == MAX_T {
+                // Expert 0 gets 19 tokens (`tiles_32`), experts 1/2/3 get 12/5/2 (`tiles_16`).
+                let second = if t < 12 {
+                    1
+                } else if t < 17 {
+                    2
+                } else {
+                    3
+                };
+                (0u32, second)
+            } else {
+                let first = (t % NUM_EXPERTS) as u32;
+                let second = ((t + 1) % NUM_EXPERTS) as u32;
+                (first, second)
+            };
+            let w0 = 0.55 + 0.05 * ((t % 4) as f32);
+            let w1 = 1.0 - w0;
+            ids.push(e0);
+            ids.push(e1);
+            wts.push(w0);
+            wts.push(w1);
+        }
+        (ids, wts)
+    };
+
+    let situ = MoeActivationKind::Situ {
+        gate_softcap: GATE_CAP,
+        up_softcap: UP_CAP,
+    };
+
+    let mut cases = 0usize;
+    let mut worst_abs = 0.0f32;
+    let mut worst_rel = 0.0f32;
+
+    for entry in MOE_DISPATCH_TABLE
+        .iter()
+        .filter(|entry| entry.tier == local_tier)
+    {
+        let (w13_view, w2_view, w13_ref, w2_ref): (
+            MoeExpertWeights<'_>,
+            MoeExpertWeights<'_>,
+            &[f32],
+            &[f32],
+        ) = match entry.weight {
+            MoeWeightFormat::Q4G64 => (
+                MoeExpertWeights::Affine {
+                    bits: 4,
+                    packed: &q4_w13_p,
+                    scales: &q4_w13_s,
+                    biases: &q4_w13_b,
+                },
+                MoeExpertWeights::Affine {
+                    bits: 4,
+                    packed: &q4_w2_p,
+                    scales: &q4_w2_s,
+                    biases: &q4_w2_b,
+                },
+                &q4_w13_f,
+                &q4_w2_f,
+            ),
+            MoeWeightFormat::Q5G64 => (
+                MoeExpertWeights::Affine {
+                    bits: 5,
+                    packed: &q5_w13_p,
+                    scales: &q5_w13_s,
+                    biases: &q5_w13_b,
+                },
+                MoeExpertWeights::Affine {
+                    bits: 5,
+                    packed: &q5_w2_p,
+                    scales: &q5_w2_s,
+                    biases: &q5_w2_b,
+                },
+                &q5_w13_f,
+                &q5_w2_f,
+            ),
+            MoeWeightFormat::Q6G64 => (
+                MoeExpertWeights::Affine {
+                    bits: 6,
+                    packed: &q6_w13_p,
+                    scales: &q6_w13_s,
+                    biases: &q6_w13_b,
+                },
+                MoeExpertWeights::Affine {
+                    bits: 6,
+                    packed: &q6_w2_p,
+                    scales: &q6_w2_s,
+                    biases: &q6_w2_b,
+                },
+                &q6_w13_f,
+                &q6_w2_f,
+            ),
+            MoeWeightFormat::Q8G64 => (
+                MoeExpertWeights::Affine {
+                    bits: 8,
+                    packed: &q8_w13_p,
+                    scales: &q8_w13_s,
+                    biases: &q8_w13_b,
+                },
+                MoeExpertWeights::Affine {
+                    bits: 8,
+                    packed: &q8_w2_p,
+                    scales: &q8_w2_s,
+                    biases: &q8_w2_b,
+                },
+                &q8_w13_f,
+                &q8_w2_f,
+            ),
+            MoeWeightFormat::Bf16 => (
+                MoeExpertWeights::Bf16 {
+                    weight: &bf16_w13_buf,
+                },
+                MoeExpertWeights::Bf16 {
+                    weight: &bf16_w2_buf,
+                },
+                &bf16_w13_f,
+                &bf16_w2_f,
+            ),
+            MoeWeightFormat::F32 => (
+                MoeExpertWeights::F32 {
+                    weight: &f32_w13_buf,
+                },
+                MoeExpertWeights::F32 {
+                    weight: &f32_w2_buf,
+                },
+                &f32_w13_f,
+                &f32_w2_f,
+            ),
+        };
+
+        let token_counts: &[usize] = match entry.regime {
+            MoeRegime::IndirectGemv => &[1, 8],
+            MoeRegime::BucketedGemm => &[MAX_T],
+        };
+
+        for &t_count in token_counts {
+            let (topk_ids, topk_weights) = make_routing(t_count);
+            ws.topk_ids
+                .write_u32(&topk_ids)
+                .map_err(|e| gpu_err("moe_matrix write topk_ids", e))?;
+            ws.topk_weights
+                .write_f32(&topk_weights)
+                .map_err(|e| gpu_err("moe_matrix write topk_weights", e))?;
+
+            let x_view = x_buf_full
+                .f32_rows(0, t_count, D)
+                .map_err(|e| gpu_err("moe_matrix x_view", e))?;
+            let out_view = out_buf_full
+                .f32_rows(0, t_count, D)
+                .map_err(|e| gpu_err("moe_matrix out_view", e))?;
+
+            let label = format!(
+                "moe_matrix({},{},{:?},T={t_count})",
+                entry.weight.as_str(),
+                entry.regime.as_str(),
+                entry.backend
+            );
+
+            let enc = device.encode().map_err(|e| gpu_err(&label, e))?;
+            match entry.backend {
+                MoeBackend::IndirectGemvQ4
+                | MoeBackend::IndirectGemvQ5
+                | MoeBackend::IndirectGemvQ6
+                | MoeBackend::IndirectGemvQ8
+                | MoeBackend::IndirectGemvBf16
+                | MoeBackend::IndirectGemvF32 => {
+                    encode_moe_indirect_gemv(
+                        &enc, &x_view, w13_view, w2_view, &ws, &out_view, t_count, situ,
+                    )
+                    .map_err(|e| gpu_err(&label, e))?;
+                }
+                MoeBackend::BucketedTensorGemmQ4
+                | MoeBackend::BucketedTensorGemmQ5
+                | MoeBackend::BucketedTensorGemmQ6
+                | MoeBackend::BucketedTensorGemmQ8
+                | MoeBackend::BucketedTensorGemmBf16 => {
+                    let ts = tensor_scratch.as_ref().ok_or_else(|| {
+                        format!("{label}: Apple10 tensor MoE scratch unavailable")
+                    })?;
+                    encode_moe_bucketed_gemm_tensor(
+                        &enc,
+                        &x_view,
+                        w13_view,
+                        w2_view,
+                        &ws,
+                        ts,
+                        &out_view,
+                        t_count,
+                        NUM_EXPERTS,
+                        TOP_K,
+                        D,
+                        INTER,
+                        situ,
+                    )
+                    .map_err(|e| gpu_err(&label, e))?;
+                }
+                MoeBackend::BucketedGemmQ4
+                | MoeBackend::BucketedGemmQ5
+                | MoeBackend::BucketedGemmQ6
+                | MoeBackend::BucketedGemmQ8
+                | MoeBackend::BucketedGemmBf16
+                | MoeBackend::GroupedF32 => {
+                    encode_moe_bucketed_gemm(
+                        &enc, &x_view, w13_view, w2_view, &ws, &out_view, t_count, situ,
+                    )
+                    .map_err(|e| gpu_err(&label, e))?;
+                }
+            }
+            enc.finish().map_err(|e| gpu_err(&label, e))?;
+
+            let want = cpu_moe_situ_ref_f64(
+                &x_all[..t_count * D],
+                w13_ref,
+                w2_ref,
+                &topk_ids,
+                &topk_weights,
+                t_count,
+                TOP_K,
+                D,
+                INTER,
+                f64::from(GATE_CAP),
+                f64::from(UP_CAP),
+            );
+            let mut got = out_view.read_f32().map_err(|e| gpu_err(&label, e))?;
+            let (a, r) = check_parity(
+                &label,
+                &want,
+                &mut got,
+                TOL_ABS,
+                TOL_REL,
+                inject_perturbation && cases == 0,
+            )?;
+            worst_abs = worst_abs.max(a);
+            worst_rel = worst_rel.max(r);
+            cases += 1;
+        }
+    }
+
+    Ok(SuiteOutcome::Passed {
+        cases,
+        max_abs: worst_abs,
+        max_rel: worst_rel,
+        tol_abs: TOL_ABS,
+        tol_rel: TOL_REL,
+    })
+}
+
+#[cfg(test)]
+mod w4a8_verify_tests {
+    use super::*;
+
+    #[test]
+    fn w4a8_parity_gate_rejects_perturbed_output() {
+        let device = open_device(&[
+            F32_TO_I8_G64_KERNEL,
+            Q4_TENSOR_W4A8_KERNEL,
+            Q4_TENSOR_W4A8_M64_KERNEL,
+            Q4_TENSOR_W4A8_M32_KERNEL,
+        ])
+        .expect("device opens");
+        if !device.supports_w4a8_tensor_matmul() {
+            return;
+        }
+        let (rows, out_features, in_features) = (35usize, 131usize, 256usize);
+        let weight = CpuQ4Weight::generate(out_features, in_features, 2101);
+        let (packed, scales, biases) = weight.upload(&device).expect("upload");
+        let x = prng_f32(rows * in_features, 2102, 1.5);
+        let x_buf = device.buffer_from_bytes(&f32_bytes(&x)).expect("x_buf");
+        let codes = device
+            .buffer(w4a8_codes_bytes(rows, in_features))
+            .expect("codes");
+        let x_sc = device
+            .buffer(w4a8_scales_bytes(rows, in_features))
+            .expect("x_sc");
+        let out = device.buffer(rows * out_features * 4).expect("out");
+        let shape = TensorMatmulShape::new(rows, out_features, in_features).expect("shape");
+
+        let enc = device.encode().expect("enc");
+        encode_q4_matmul_tensor_w4a8(
+            &enc, shape, &x_buf, &codes, &x_sc, &packed, &scales, &biases, &out,
+        )
+        .expect("w4a8");
+        enc.finish().expect("finish");
+
+        let want: Vec<f32> = weight
+            .cpu_matmul_f64(&x, rows)
+            .into_iter()
+            .map(|v| v as f32)
+            .collect();
+        let mut got = out.read_f32().expect("read");
+        assert!(
+            check_parity("w4a8_clean", &want, &mut got, 2.5e-2, 8.0e-2, false).is_ok(),
+            "clean W4A8 output must pass parity check"
+        );
+        assert!(
+            check_parity("w4a8_perturbed", &want, &mut got, 2.5e-2, 8.0e-2, true).is_err(),
+            "negative control perturbation on W4A8 output must be rejected"
+        );
+    }
+
+    #[test]
+    fn gdn_wy_chunk_parity_gate_rejects_perturbed_output() {
+        assert!(
+            verify_gdn_wy_chunk(false).is_ok(),
+            "clean WY-chunked GDN suite must pass parity check"
+        );
+        assert!(
+            verify_gdn_wy_chunk(true).is_err(),
+            "negative control perturbation on WY-chunked GDN suite must be rejected"
+        );
+    }
+
+    #[test]
+    fn linear_matrix_gate_passes_clean_and_rejects_perturbed_output() {
+        assert!(
+            verify_linear_matrix(false).is_ok(),
+            "clean linear_matrix suite must pass parity and backend checks"
+        );
+        assert!(
+            verify_linear_matrix(true).is_err(),
+            "negative control perturbation on linear_matrix suite must be rejected"
+        );
+    }
+
+    #[test]
+    fn moe_matrix_gate_passes_clean_and_rejects_perturbed_output() {
+        assert!(
+            verify_moe_matrix(false).is_ok(),
+            "clean moe_matrix suite must pass parity checks"
+        );
+        assert!(
+            verify_moe_matrix(true).is_err(),
+            "negative control perturbation on moe_matrix suite must be rejected"
+        );
+    }
+}

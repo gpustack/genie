@@ -1,0 +1,726 @@
+"""The output validator: CF-6 layout, CF-7 index, mixed-precision, and speculator invariants.
+
+The validator reads a converted output directory and enforces, for every
+output shard, the layout rules the writer planned against, and for the
+index, the integrity and quantization rules the loader depends on. Every
+failure names its file and its key. The validator reports every finding
+it finds, not only the first, so one run can confirm more than one repair.
+
+Expected failures are reported as a list of `Finding` values; the module
+never raises for a bad artifact.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+from .layout import ALIGNMENT, PAD_DTYPE, PAD_PREFIX
+from .quantize import PACKED_DTYPE, SCALES_DTYPE, SUPPORTED_BITS, SUPPORTED_GROUP_SIZE
+from .reader import read_header
+from .reconcile import (
+    BIASES_SUFFIX,
+    PACKED_SUFFIX,
+    SCALES_SUFFIX,
+    UNDERSCORE_BIASES_SUFFIX,
+    UNDERSCORE_PACKED_SUFFIX,
+    UNDERSCORE_SCALES_SUFFIX,
+)
+from .speculator import DRAFTER_SUBDIR, SPECULATOR_SUBDIR
+
+ALIGNMENT_ENTRY_NAME = "alignment_pad_bytes"
+INDEX_NAME = "index.json"
+CONFIG_NAME = "config.json"
+
+
+@dataclass(frozen=True)
+class Finding:
+    """One validator refusal, named by file and key."""
+
+    file: str
+    key: str
+    detail: str
+
+    def __str__(self) -> str:
+        return f"{self.file}: '{self.key}': {self.detail}"
+
+
+def validate_output(out_dir: Path | str) -> tuple[Finding, ...]:
+    """Validate one converted output directory and return its findings."""
+    out = Path(out_dir)
+    index_path = out / INDEX_NAME
+    if not index_path.is_file():
+        return (Finding(INDEX_NAME, "", "the output holds no index"),)
+    try:
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return (Finding(INDEX_NAME, "", f"the index is unreadable: {exc}"),)
+
+    metadata = index.get("metadata")
+    weight_map = index.get("weight_map")
+    padding_map = index.get("padding_map")
+    if not isinstance(metadata, dict):
+        return (Finding(INDEX_NAME, "metadata", "the index has no metadata object"),)
+    if not isinstance(weight_map, dict) or not isinstance(padding_map, dict):
+        return (
+            Finding(
+                INDEX_NAME,
+                "weight_map",
+                "the index has no weight_map and padding_map objects",
+            ),
+        )
+
+    findings: list[Finding] = []
+    real_by_file: dict[str, dict[str, tuple[str, int, tuple[int, ...]]]] = {}
+    padding_by_file: dict[str, dict[str, int]] = {}
+    real_bytes_by_file: dict[str, int] = {}
+
+    shard_mapping = metadata.get("source_shards")
+    if not isinstance(shard_mapping, dict) or not shard_mapping:
+        findings.append(
+            Finding(INDEX_NAME, "source_shards", "the index declares no source shards")
+        )
+
+    outputs = sorted({name for name in weight_map.values()})
+    for output_name in sorted(set(outputs) | set(padding_map)):
+        path = out / output_name
+        if not path.is_file():
+            findings.append(
+                Finding(output_name, "", "the index names a file that is absent")
+            )
+            continue
+        file_findings, reals, paddings, real_bytes = _validate_shard(path)
+        findings.extend(file_findings)
+        real_by_file[output_name] = reals
+        padding_by_file[output_name] = paddings
+        real_bytes_by_file[output_name] = real_bytes
+
+    findings.extend(_check_maps(weight_map, padding_map, real_by_file, padding_by_file))
+
+    total = metadata.get("total_size")
+    measured_total = sum(real_bytes_by_file.values())
+    if total != measured_total:
+        findings.append(
+            Finding(
+                INDEX_NAME,
+                "total_size",
+                f"the index declares {total}, but the files hold {measured_total}",
+            )
+        )
+
+    findings.extend(_check_padding_figures(metadata, padding_by_file))
+    findings.extend(_check_quantization(out, metadata, real_by_file))
+    findings.extend(_check_speculator(out))
+    findings.extend(_check_speculator(out, subdir=DRAFTER_SUBDIR))
+
+    return tuple(findings)
+
+
+def _validate_shard(
+    path: Path,
+) -> tuple[
+    list[Finding],
+    dict[str, tuple[str, int, tuple[int, ...]]],
+    dict[str, int],
+    int,
+]:
+    """Validate one output shard's own bytes against the layout rules."""
+    findings: list[Finding] = []
+    try:
+        header = read_header(path)
+    except Exception as exc:  # noqa: BLE001 - any read failure is a finding
+        return (
+            [Finding(path.name, "", f"the header is unreadable: {exc}")],
+            {},
+            {},
+            0,
+        )
+
+    file_size = path.stat().st_size
+    if header.data_start % ALIGNMENT != 0:
+        findings.append(
+            Finding(
+                path.name,
+                "",
+                f"the data start {header.data_start} is not a multiple of "
+                f"{ALIGNMENT}",
+            )
+        )
+
+    reals: dict[str, tuple[str, int, tuple[int, ...]]] = {}
+    paddings: dict[str, int] = {}
+    real_bytes = 0
+
+    expected_start = 0
+    ordered = sorted(header.entries, key=lambda entry: entry.relative_start)
+    for entry in ordered:
+        if entry.relative_start != expected_start:
+            findings.append(
+                Finding(
+                    path.name,
+                    entry.name,
+                    f"starts at {entry.relative_start}, but the preceding "
+                    f"entry ended at {expected_start}",
+                )
+            )
+        expected_start = max(expected_start, entry.relative_end)
+
+        if entry.name.startswith(PAD_PREFIX):
+            problem = _check_padding_entry(header, entry, file_size, path)
+            if problem:
+                findings.append(Finding(path.name, entry.name, problem))
+            paddings[entry.name] = entry.nbytes
+        else:
+            absolute_start = header.data_start + entry.relative_start
+            if absolute_start % ALIGNMENT != 0:
+                findings.append(
+                    Finding(
+                        path.name,
+                        entry.name,
+                        f"starts at the absolute offset {absolute_start}, "
+                        f"which is not a multiple of {ALIGNMENT}",
+                    )
+                )
+            reals[entry.name] = (entry.dtype, entry.nbytes, entry.shape)
+            real_bytes += entry.nbytes
+
+    region_end = header.data_start + header.region_bytes
+    if file_size != region_end:
+        findings.append(
+            Finding(
+                path.name,
+                "",
+                f"the file holds {file_size} bytes, but its last entry ends "
+                f"at {region_end}",
+            )
+        )
+    return findings, reals, paddings, real_bytes
+
+
+def _check_padding_entry(header, entry, file_size: int, path: Path) -> str | None:
+    absolute_end = header.data_start + entry.relative_end
+    if entry.dtype != PAD_DTYPE:
+        return f"has dtype '{entry.dtype}', not '{PAD_DTYPE}'"
+    if len(entry.shape) != 1:
+        return f"has shape {list(entry.shape)}, which is not one dimension"
+    if entry.shape[0] != entry.nbytes:
+        return (
+            f"declares length {entry.shape[0]} over a span of {entry.nbytes}"
+        )
+    if absolute_end % ALIGNMENT != 0:
+        return (
+            f"ends at the absolute offset {absolute_end}, which is not a "
+            f"multiple of {ALIGNMENT}"
+        )
+    if absolute_end > file_size:
+        return f"ends past the end of the {file_size}-byte file"
+    from .reader import read_payload
+
+    payload = read_payload(path, header, entry)
+    if any(payload):
+        first = next(i for i, byte in enumerate(payload) if byte)
+        return f"holds the nonzero byte 0x{payload[first]:02x} at {first}"
+    return None
+
+
+def _check_maps(
+    weight_map: dict,
+    padding_map: dict,
+    real_by_file: dict,
+    padding_by_file: dict,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    file_reals = {name: set(reals) for name, reals in real_by_file.items()}
+
+    for key, output in sorted(weight_map.items()):
+        if output not in file_reals:
+            continue
+        if key not in file_reals[output]:
+            findings.append(
+                Finding(
+                    output,
+                    key,
+                    "the weight_map names it, but the file does not hold it",
+                )
+            )
+        if key in padding_map:
+            findings.append(
+                Finding(output, key, "it is both a weight_map and a padding_map key")
+            )
+
+    for output, reals in sorted(file_reals.items()):
+        mapped = {key for key, file_name in weight_map.items() if file_name == output}
+        for key in sorted(reals - mapped):
+            findings.append(
+                Finding(
+                    output,
+                    key,
+                    "the file holds it, but the weight_map does not name it",
+                )
+            )
+
+    for output, keys in sorted(padding_map.items()):
+        if output not in padding_by_file:
+            continue
+        for key in keys:
+            if key in weight_map:
+                findings.append(
+                    Finding(output, key, "it is both a weight_map and a padding_map key")
+                )
+            if key not in padding_by_file[output]:
+                findings.append(
+                    Finding(
+                        output,
+                        key,
+                        "the padding_map names it, but the file does not hold it",
+                    )
+                )
+
+    for output, paddings in sorted(padding_by_file.items()):
+        mapped = set(padding_map.get(output, ()))
+        for key in sorted(paddings):
+            if key not in mapped:
+                findings.append(
+                    Finding(
+                        output,
+                        key,
+                        "the file holds it as padding, but the padding_map "
+                        "does not name it",
+                    )
+                )
+    return findings
+
+
+def _check_padding_figures(metadata: dict, padding_by_file: dict) -> list[Finding]:
+    findings: list[Finding] = []
+    recorded = metadata.get(ALIGNMENT_ENTRY_NAME)
+    if not isinstance(recorded, dict):
+        findings.append(
+            Finding(
+                INDEX_NAME,
+                ALIGNMENT_ENTRY_NAME,
+                "the index records no per-file padding figures",
+            )
+        )
+        return findings
+    for output, measured in sorted(padding_by_file.items()):
+        declared = recorded.get(output)
+        total = sum(measured.values())
+        if declared != total:
+            findings.append(
+                Finding(
+                    output,
+                    ALIGNMENT_ENTRY_NAME,
+                    f"the index declares {declared} padding bytes, the file "
+                    f"holds {total}",
+                )
+            )
+    recorded_total = metadata.get("alignment_pad_bytes_total")
+    measured_total = sum(sum(p.values()) for p in padding_by_file.values())
+    if recorded_total != measured_total:
+        findings.append(
+            Finding(
+                INDEX_NAME,
+                "alignment_pad_bytes_total",
+                f"the index declares {recorded_total}, the files hold "
+                f"{measured_total}",
+            )
+        )
+    return findings
+
+
+def _check_quantization(
+    out: Path,
+    metadata: dict,
+    real_by_file: dict[str, dict[str, tuple[str, int, tuple[int, ...]]]],
+) -> list[Finding]:
+    """Validate mixed-precision tensor shapes and MLX `config.json` agreement."""
+    findings: list[Finding] = []
+    quant = metadata.get("quantization")
+    if not isinstance(quant, dict):
+        findings.append(
+            Finding(INDEX_NAME, "quantization", "the index has no quantization object")
+        )
+        return findings
+
+    mode = quant.get("mode")
+    default_bits = quant.get("bits")
+    default_group = quant.get("group_size")
+    if mode != "affine":
+        findings.append(
+            Finding(
+                INDEX_NAME,
+                "quantization.mode",
+                f"unsupported quantization mode {mode!r}; expected 'affine'",
+            )
+        )
+    if isinstance(default_bits, bool) or default_bits not in SUPPORTED_BITS:
+        findings.append(
+            Finding(
+                INDEX_NAME,
+                "quantization.bits",
+                f"unsupported bit width {default_bits!r}; expected one of {SUPPORTED_BITS}",
+            )
+        )
+    if isinstance(default_group, bool) or default_group != SUPPORTED_GROUP_SIZE:
+        findings.append(
+            Finding(
+                INDEX_NAME,
+                "quantization.group_size",
+                f"unsupported group_size {default_group!r}; expected {SUPPORTED_GROUP_SIZE}",
+            )
+        )
+
+    raw_overrides = quant.get("overrides", {})
+    overrides: dict[str, dict[str, int] | bool] = {}
+    if not isinstance(raw_overrides, dict):
+        findings.append(
+            Finding(
+                INDEX_NAME,
+                "quantization.overrides",
+                "quantization.overrides must be an object when present",
+            )
+        )
+    else:
+        for module_base, spec in sorted(raw_overrides.items()):
+            if spec is False:
+                overrides[module_base] = False
+                continue
+            if not isinstance(spec, dict):
+                findings.append(
+                    Finding(
+                        INDEX_NAME,
+                        f"quantization.overrides.{module_base}",
+                        f"override must be false or an object, got {spec!r}",
+                    )
+                )
+                continue
+            ov_bits = spec.get("bits")
+            ov_group = spec.get("group_size", default_group)
+            if isinstance(ov_bits, bool) or ov_bits not in SUPPORTED_BITS:
+                findings.append(
+                    Finding(
+                        INDEX_NAME,
+                        f"quantization.overrides.{module_base}",
+                        f"unsupported override bits {ov_bits!r}",
+                    )
+                )
+                continue
+            if isinstance(ov_group, bool) or ov_group != SUPPORTED_GROUP_SIZE:
+                findings.append(
+                    Finding(
+                        INDEX_NAME,
+                        f"quantization.overrides.{module_base}",
+                        f"unsupported override group_size {ov_group!r}",
+                    )
+                )
+                continue
+            overrides[module_base] = {"bits": ov_bits, "group_size": ov_group}
+
+    # Flatten all real tensors across shards for shape checks.
+    all_tensors: dict[str, tuple[str, str, int, tuple[int, ...]]] = {}
+    for shard_name, reals in real_by_file.items():
+        for name, (dtype, nbytes, shape) in reals.items():
+            all_tensors[name] = (shard_name, dtype, nbytes, shape)
+            if dtype in ("F8_E4M3", "F8_E4M3FN"):
+                findings.append(
+                    Finding(
+                        shard_name,
+                        name,
+                        f"raw FP8 dtype '{dtype}' leaked into converted output",
+                    )
+                )
+
+    # Identify quantized modules by their `.scales`/`.biases` or `_scales`/`_biases` companions.
+    quant_modules: dict[str, tuple[str, str, str]] = {}
+    for name in all_tensors:
+        if name.endswith(SCALES_SUFFIX):
+            base = name[: -len(SCALES_SUFFIX)]
+            quant_modules[base] = (
+                f"{base}{PACKED_SUFFIX}",
+                f"{base}{SCALES_SUFFIX}",
+                f"{base}{BIASES_SUFFIX}",
+            )
+        elif name.endswith(BIASES_SUFFIX):
+            base = name[: -len(BIASES_SUFFIX)]
+            quant_modules[base] = (
+                f"{base}{PACKED_SUFFIX}",
+                f"{base}{SCALES_SUFFIX}",
+                f"{base}{BIASES_SUFFIX}",
+            )
+        elif name.endswith(UNDERSCORE_SCALES_SUFFIX):
+            base = name[: -len(UNDERSCORE_SCALES_SUFFIX)]
+            quant_modules[base] = (
+                f"{base}{UNDERSCORE_PACKED_SUFFIX}",
+                f"{base}{UNDERSCORE_SCALES_SUFFIX}",
+                f"{base}{UNDERSCORE_BIASES_SUFFIX}",
+            )
+        elif name.endswith(UNDERSCORE_BIASES_SUFFIX):
+            base = name[: -len(UNDERSCORE_BIASES_SUFFIX)]
+            quant_modules[base] = (
+                f"{base}{UNDERSCORE_PACKED_SUFFIX}",
+                f"{base}{UNDERSCORE_SCALES_SUFFIX}",
+                f"{base}{UNDERSCORE_BIASES_SUFFIX}",
+            )
+
+    if default_bits in SUPPORTED_BITS and default_group == SUPPORTED_GROUP_SIZE:
+        for base in sorted(quant_modules):
+            w_key, s_key, b_key = quant_modules[base]
+            w_info = all_tensors.get(w_key)
+            s_info = all_tensors.get(s_key)
+            b_info = all_tensors.get(b_key)
+            if w_info is None or s_info is None or b_info is None:
+                findings.append(
+                    Finding(
+                        INDEX_NAME,
+                        base,
+                        "quantized module is missing one of .weight/.scales/.biases",
+                    )
+                )
+                continue
+
+            ov = overrides.get(base)
+            if ov is False:
+                findings.append(
+                    Finding(
+                        w_info[0],
+                        w_key,
+                        "override marks module unquantized (false) but .scales/.biases exist",
+                    )
+                )
+                continue
+            eff_bits = ov["bits"] if isinstance(ov, dict) else default_bits
+            eff_group = ov["group_size"] if isinstance(ov, dict) else default_group
+
+            w_file, w_dtype, _, w_shape = w_info
+            s_file, s_dtype, _, s_shape = s_info
+            b_file, b_dtype, _, b_shape = b_info
+
+            if w_dtype != PACKED_DTYPE:
+                findings.append(
+                    Finding(
+                        w_file,
+                        w_key,
+                        f"packed weight has dtype '{w_dtype}', expected '{PACKED_DTYPE}'",
+                    )
+                )
+            if s_dtype != SCALES_DTYPE:
+                findings.append(
+                    Finding(
+                        s_file,
+                        s_key,
+                        f"scales has dtype '{s_dtype}', expected '{SCALES_DTYPE}'",
+                    )
+                )
+            if b_dtype != SCALES_DTYPE:
+                findings.append(
+                    Finding(
+                        b_file,
+                        b_key,
+                        f"biases has dtype '{b_dtype}', expected '{SCALES_DTYPE}'",
+                    )
+                )
+            if len(s_shape) not in (2, 3) or s_shape != b_shape:
+                findings.append(
+                    Finding(
+                        s_file,
+                        s_key,
+                        f"scales shape {list(s_shape)} does not match 2D/3D biases shape {list(b_shape)}",
+                    )
+                )
+                continue
+            leading = s_shape[:-1]
+            n_groups = s_shape[-1]
+            in_features = n_groups * eff_group
+            expected_packed_cols = (in_features * eff_bits) // 32
+            expected_w_shape = (*leading, expected_packed_cols)
+            if w_shape != expected_w_shape:
+                findings.append(
+                    Finding(
+                        w_file,
+                        w_key,
+                        f"packed weight shape {list(w_shape)} does not match "
+                        f"{list(expected_w_shape)} for "
+                        f"{eff_bits}-bit group {eff_group}",
+                    )
+                )
+
+        # Verify `false` overrides correspond to unquantized BF16 tensors.
+        for base, spec in sorted(overrides.items()):
+            if spec is not False:
+                continue
+            w_key = f"{base}{PACKED_SUFFIX}"
+            w_info = all_tensors.get(w_key)
+            if w_info is None:
+                alt_key = f"{base}{UNDERSCORE_PACKED_SUFFIX}"
+                if alt_key in all_tensors:
+                    w_key = alt_key
+                    w_info = all_tensors[alt_key]
+            if w_info is None:
+                findings.append(
+                    Finding(
+                        INDEX_NAME,
+                        w_key,
+                        "unquantized override names a weight tensor absent from shards",
+                    )
+                )
+            elif w_info[1] != SCALES_DTYPE:
+                findings.append(
+                    Finding(
+                        w_info[0],
+                        w_key,
+                        f"unquantized override has dtype '{w_info[1]}', expected '{SCALES_DTYPE}'",
+                    )
+                )
+
+    # Cross-check `<out>/config.json` `"quantization"` block when present.
+    config_path = out / CONFIG_NAME
+    if config_path.is_file():
+        try:
+            cfg = json.loads(config_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            findings.append(
+                Finding(CONFIG_NAME, "", f"config.json is unreadable: {exc}")
+            )
+        else:
+            if isinstance(cfg, dict):
+                stale_methods = {
+                    "modelopt",
+                    "fp8",
+                    "finegrained_fp8",
+                    "compressed-tensors",
+                    "mxfp4",
+                    "mxfp8",
+                }
+                stale_algos = {"nvfp4", "fp8", "mxfp4", "mxfp8"}
+                q_containers: list[tuple[str, dict]] = []
+                if isinstance(cfg.get("quantization_config"), dict):
+                    q_containers.append(
+                        ("quantization_config", cfg["quantization_config"])
+                    )
+                text_sub = cfg.get("text_config")
+                if isinstance(text_sub, dict) and isinstance(
+                    text_sub.get("quantization_config"), dict
+                ):
+                    q_containers.append(
+                        (
+                            "text_config.quantization_config",
+                            text_sub["quantization_config"],
+                        )
+                    )
+                for q_key, q_cfg in q_containers:
+                    q_method = str(q_cfg.get("quant_method", "")).strip().lower()
+                    q_algo = str(q_cfg.get("quant_algo", "")).strip().lower()
+                    q_mode = str(q_cfg.get("mode", "")).strip().lower()
+                    if q_method == "modelopt" or q_algo == "nvfp4":
+                        findings.append(
+                            Finding(
+                                CONFIG_NAME,
+                                q_key,
+                                "stale source modelopt/NVFP4 quantization_config was not removed",
+                            )
+                        )
+                    elif (
+                        q_method in stale_methods
+                        or q_algo in stale_algos
+                        or q_mode in stale_algos
+                    ):
+                        label = q_method or q_algo or q_mode
+                        findings.append(
+                            Finding(
+                                CONFIG_NAME,
+                                q_key,
+                                f"stale source {label} quantization_config was not removed",
+                            )
+                        )
+            cfg_quant = cfg.get("quantization") if isinstance(cfg, dict) else None
+            if isinstance(cfg_quant, dict):
+                if (
+                    cfg_quant.get("mode", "affine") != mode
+                    or cfg_quant.get("bits") != default_bits
+                    or cfg_quant.get("group_size") != default_group
+                ):
+                    findings.append(
+                        Finding(
+                            CONFIG_NAME,
+                            "quantization",
+                            "config.json quantization defaults disagree with index.json",
+                        )
+                    )
+                cfg_overrides = {
+                    k: v
+                    for k, v in cfg_quant.items()
+                    if k not in ("mode", "bits", "group_size")
+                }
+                if cfg_overrides != overrides:
+                    findings.append(
+                        Finding(
+                            CONFIG_NAME,
+                            "quantization",
+                            "config.json per-module overrides disagree with index.json",
+                        )
+                    )
+    return findings
+
+
+def _check_speculator(out: Path, *, subdir: str = SPECULATOR_SUBDIR) -> list[Finding]:
+    """Validate optional `<out>/speculator/` or `<out>/dflash2/` directory when present."""
+    spec_dir = out / subdir
+    if not spec_dir.exists():
+        return []
+    findings: list[Finding] = []
+    if not spec_dir.is_dir():
+        return [Finding(subdir, "", f"{subdir} path is not a directory")]
+
+    cfg_path = spec_dir / CONFIG_NAME
+    if not cfg_path.is_file():
+        findings.append(
+            Finding(subdir, CONFIG_NAME, "speculator is missing config.json")
+        )
+    else:
+        try:
+            doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if not isinstance(doc, dict):
+                findings.append(
+                    Finding(
+                        subdir,
+                        CONFIG_NAME,
+                        "speculator config.json is not a JSON object",
+                    )
+                )
+        except (OSError, json.JSONDecodeError) as exc:
+            findings.append(
+                Finding(
+                    subdir,
+                    CONFIG_NAME,
+                    f"speculator config.json is unreadable: {exc}",
+                )
+            )
+
+    safetensors = sorted(
+        p
+        for p in spec_dir.iterdir()
+        if p.is_file() and p.name.endswith(".safetensors")
+    )
+    if not safetensors:
+        findings.append(
+            Finding(
+                subdir,
+                "",
+                "speculator directory holds no .safetensors file",
+            )
+        )
+    else:
+        for st_path in safetensors:
+            try:
+                read_header(st_path)
+            except Exception as exc:  # noqa: BLE001
+                findings.append(
+                    Finding(
+                        str(Path(subdir) / st_path.name),
+                        "",
+                        f"speculator shard header is unreadable: {exc}",
+                    )
+                )
+    return findings

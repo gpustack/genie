@@ -1,0 +1,18 @@
+# The converter's test dependencies, pinned.
+#
+# The light gate runs the standard library's `unittest`, so there is no test
+# runner to pin and no package manager is added for one. These are the only
+# two packages the unit suite imports:
+#
+#   numpy       the writer's tensor arithmetic
+#   safetensors the reader's shard parsing
+#
+# The versions are pinned exactly, so two runs on two days install the same
+# packages. The lane records the resolved versions in its log, so a drift is
+# visible even though the pin is what holds.
+#
+# The lane refuses to run without this file. A lane whose inputs float cannot
+# produce evidence, so an unpinned install is not an option.
+
+numpy==2.4.6
+safetensors==0.8.0

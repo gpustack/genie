@@ -1,0 +1,31 @@
+{
+  "architectures": [
+    "Qwen3_5ForConditionalGeneration"
+  ],
+  "model_type": "qwen3_5",
+  "text_config": {
+    "model_type": "qwen3_5_text",
+    "num_hidden_layers": 2,
+    "layer_types": [
+      "linear_attention",
+      "full_attention"
+    ],
+    "hidden_size": 64,
+    "intermediate_size": 128,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "head_dim": 16,
+    "vocab_size": 32,
+    "tie_word_embeddings": false
+  },
+  "vision_config": {
+    "model_type": "qwen3_5_vision",
+    "depth": 1,
+    "hidden_size": 32,
+    "intermediate_size": 64,
+    "out_hidden_size": 64,
+    "patch_size": 4,
+    "temporal_patch_size": 1,
+    "spatial_merge_size": 1
+  }
+}

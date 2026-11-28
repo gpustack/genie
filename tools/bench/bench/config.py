@@ -1,0 +1,454 @@
+"""Configuration, unified cache layout, model catalog, and engine registry."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import os
+from pathlib import Path
+import platform
+import subprocess
+
+
+DEFAULT_BENCH_HOME = Path.home() / ".cache" / "genie-bench"
+ALL_ENGINES = ("genie", "llama.cpp", "mlx-lm", "mlx-dspark", "uzu", "splash")
+DEFAULT_TEXT_SUITES = ("prefill", "decode", "cached", "concurrent", "multiturn")
+VISION_SUITES = ("vision", "vision_concurrent")
+ALL_SUITES = DEFAULT_TEXT_SUITES + VISION_SUITES
+SPECULATIVE_MODES = ("off", "on", "both")
+PREFIX_CACHE_MODES = ("auto", "on", "off")
+DFLASH2_FORMATS = ("genie-fp8", "gguf", "bf16")
+GENIE_ACTIVATION_FORMATS = ("bf16", "fp32", "int8", "auto")
+GENIE_KV_FORMATS = ("bf16", "int8", "fp32")
+GENIE_CACHED_STATE_FORMATS = ("exact", "int8")
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    """Per-format upstream references for one logical benchmark model."""
+
+    key: str
+    display_name: str
+    # GGUF (shared by llama.cpp and splash)
+    gguf_repo: str
+    gguf_file: str
+    # MLX 4-bit safetensors (shared by genie and mlx-lm)
+    mlx_repo: str
+    # Base HF weights for Genie conversion (tools/convert)
+    base_repo: str
+    # Optional GGUF multimodal projector sibling (`mmproj-*.gguf`) in `gguf_repo`
+    mmproj_file: str = ""
+    # uzu / Mirai registry identifier (empty when unavailable upstream)
+    uzu_model_id: str = ""
+    # Optional Splash direct model selector (defaults to local GGUF path)
+    splash_model: str = ""
+    # Verified DFlash2 drafter repositories and checkpoint selectors
+    dflash2_genie_repo: str = ""
+    dflash2_genie_subdir: str = ""
+    dflash2_gguf_repo: str = ""
+    dflash2_gguf_file: str = ""
+    dflash2_bf16_repo: str = ""
+    # Model-specific unsupported engines / DFlash2 modes (`(engine, reason)` pairs)
+    unsupported_engines: tuple[tuple[str, str], ...] = ()
+    unsupported_dflash2_engines: tuple[tuple[str, str], ...] = ()
+
+    def unsupported_engine_reason(self, engine: str) -> str | None:
+        for name, reason in self.unsupported_engines:
+            if name == engine:
+                return reason
+        return None
+
+    def unsupported_dflash2_reason(self, engine: str) -> str | None:
+        for name, reason in self.unsupported_dflash2_engines:
+            if name == engine:
+                return reason
+        return None
+
+
+MODEL_CATALOG: dict[str, ModelSpec] = {
+    "qwen3.8-27b": ModelSpec(
+        key="qwen3.8-27b",
+        display_name="Qwen3.8-27B (4-bit)",
+        gguf_repo="unsloth/Qwen3.8-27B-GGUF",
+        gguf_file="Qwen3.8-27B-UD-Q4_K_M.gguf",
+        mmproj_file="mmproj-BF16.gguf",
+        mlx_repo="mlx-community/Qwen3.8-27B-4bit",
+        base_repo="Qwen/Qwen3.8-27B",
+        uzu_model_id="trymirai/Qwen3.8-27B-M",
+        splash_model="unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M",
+        dflash2_genie_repo=(
+            "nerkyor/Qwen3.8-27B-Coder390-EfficientThink-Opus5.5-GPT6Astra-"
+            "Grok4.7-DSV4Pro-K3-SFT-RLOO-MTP-DFlash2"
+        ),
+        dflash2_genie_subdir="BF16/DFlash2-FP8",
+        dflash2_gguf_repo="z-lab/Qwen3.8-27B-DFlash2-GGUF",
+        dflash2_gguf_file="Qwen3.8-27B-DFlash2-Q8_0.gguf",
+        dflash2_bf16_repo="incoai/Qwen3.8-27B-DFlash2",
+    ),
+    "qwen3.5-9b": ModelSpec(
+        key="qwen3.5-9b",
+        display_name="Qwen3.5-9B (4-bit)",
+        gguf_repo="unsloth/Qwen3.5-9B-GGUF",
+        gguf_file="Qwen3.5-9B-Q4_K_M.gguf",
+        mmproj_file="mmproj-BF16.gguf",
+        mlx_repo="mlx-community/Qwen3.5-9B-4bit",
+        base_repo="Qwen/Qwen3.5-9B",
+        uzu_model_id="trymirai/Qwen3.5-9B-M",
+        splash_model="unsloth/Qwen3.5-9B-GGUF:Q4_K_M",
+    ),
+    "qwen3.5-27b": ModelSpec(
+        key="qwen3.5-27b",
+        display_name="Qwen3.5-27B (4-bit)",
+        gguf_repo="unsloth/Qwen3.5-27B-GGUF",
+        gguf_file="Qwen3.5-27B-Q4_K_M.gguf",
+        mmproj_file="mmproj-BF16.gguf",
+        mlx_repo="mlx-community/Qwen3.5-27B-4bit",
+        base_repo="Qwen/Qwen3.5-27B",
+        uzu_model_id="",
+        splash_model="unsloth/Qwen3.5-27B-GGUF:Q4_K_M",
+    ),
+    "qwen3.6-35b-a3b": ModelSpec(
+        key="qwen3.6-35b-a3b",
+        display_name="Qwen3.6-35B-A3B (4-bit)",
+        gguf_repo="unsloth/Qwen3.6-35B-A3B-GGUF",
+        gguf_file="Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+        mmproj_file="mmproj-BF16.gguf",
+        mlx_repo="mlx-community/Qwen3.6-35B-A3B-4bit",
+        base_repo="Qwen/Qwen3.6-35B-A3B",
+        uzu_model_id="",
+        splash_model="unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M",
+        dflash2_bf16_repo="incoai/Qwen3.6-35B-A3B-DFlash2",
+    ),
+    "inkling-2-mini": ModelSpec(
+        key="inkling-2-mini",
+        display_name="Inkling-2-Mini (4-bit)",
+        gguf_repo="unsloth/Inkling-2-Mini-GGUF",
+        gguf_file="Inkling-2-Mini-UD-Q4_K_M.gguf",
+        mmproj_file="mmproj-BF16.gguf",
+        mlx_repo="mlx-community/Inkling-2-Mini-4bit",
+        base_repo="thinkingmachines/Inkling-2-Mini",
+        uzu_model_id="",
+        splash_model="unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M",
+        dflash2_bf16_repo="incoai/Inkling-2-Mini-DFlash2",
+        unsupported_engines=(
+            ("mlx-lm", "mlx-lm does not support inkling2_loop architecture"),
+            ("uzu", "uzu does not support inkling2_loop architecture"),
+        ),
+        unsupported_dflash2_engines=(
+            (
+                "llama.cpp",
+                "llama.cpp does not support DFlash2 speculative decoding on inkling2_loop",
+            ),
+        ),
+    ),
+}
+
+
+@dataclass(frozen=True)
+class EngineRepo:
+    """Upstream source repository, DFlash2 capability, and factory defaults."""
+
+    name: str
+    repo_url: str
+    model_format: str  # "genie" | "gguf" | "mlx" | "uzu"
+    dflash2_mode: str = "unsupported"  # "toggleable" | "always-on" | "bundled" | "unsupported"
+    draft_format: str = ""  # "genie-fp8" | "gguf" | "bf16" | ""
+    kv_cache_default: str = "bf16/bf16"
+    default_concurrency: str = "1"
+    vision_support: str = "unsupported"  # "native" | "mlx-or-mmproj" | "mmproj" | "unsupported"
+
+
+ENGINE_REPOS: dict[str, EngineRepo] = {
+    "genie": EngineRepo(
+        name="genie",
+        repo_url="",
+        model_format="genie",
+        dflash2_mode="toggleable",
+        draft_format="bf16",
+        kv_cache_default="bf16/bf16 (GDN fp32)",
+        default_concurrency="8 (auto batch/spec)",
+        vision_support="native",
+    ),
+    "llama.cpp": EngineRepo(
+        name="llama.cpp",
+        repo_url="https://github.com/ggml-org/llama.cpp.git",
+        model_format="gguf",
+        dflash2_mode="toggleable",
+        draft_format="gguf",
+        kv_cache_default="f16/f16",
+        default_concurrency="4 (-np auto)",
+        vision_support="mmproj",
+    ),
+    "mlx-lm": EngineRepo(
+        name="mlx-lm",
+        repo_url="https://github.com/ml-explore/mlx-lm.git",
+        model_format="mlx",
+        dflash2_mode="unsupported",
+        draft_format="",
+        kv_cache_default="bf16/bf16",
+        default_concurrency="32 decode / 8 prompt",
+        vision_support="unsupported",
+    ),
+    "mlx-dspark": EngineRepo(
+        name="mlx-dspark",
+        repo_url="https://github.com/ARahim3/mlx-dspark.git",
+        model_format="mlx",
+        dflash2_mode="toggleable",
+        draft_format="bf16",
+        kv_cache_default="bf16/bf16",
+        default_concurrency="1 (--max-batch 1)",
+        vision_support="unsupported",
+    ),
+    "uzu": EngineRepo(
+        name="uzu",
+        repo_url="https://github.com/trymirai/uzu.git",
+        model_format="uzu",
+        dflash2_mode="bundled",
+        draft_format="",
+        kv_cache_default="bf16/bf16",
+        default_concurrency="1 (single Mutex session)",
+        vision_support="unsupported",
+    ),
+    "splash": EngineRepo(
+        name="splash",
+        repo_url="https://github.com/incoai/splash.git",
+        model_format="gguf",
+        dflash2_mode="always-on",
+        draft_format="bf16",
+        kv_cache_default="int8/int8",
+        default_concurrency="4",
+        vision_support="mlx-or-mmproj",
+    ),
+}
+
+
+@dataclass
+class BenchPaths:
+    """Unified directory layout under BENCH_HOME."""
+
+    home: Path
+    repo_root: Path
+
+    @property
+    def models_dir(self) -> Path:
+        return self.home / "models"
+
+    @property
+    def engines_dir(self) -> Path:
+        return self.home / "engines"
+
+    @property
+    def results_dir(self) -> Path:
+        return self.home / "results"
+
+    @property
+    def lock_file(self) -> Path:
+        return self.home / "bench.lock"
+
+    def model_format_dir(self, fmt: str, model_key: str) -> Path:
+        return self.models_dir / model_key / fmt
+
+    def draft_dir(self, fmt: str, model_key: str) -> Path:
+        if fmt not in DFLASH2_FORMATS:
+            raise ValueError(f"unsupported DFlash2 format {fmt!r}; expected one of {DFLASH2_FORMATS}")
+        return self.models_dir / model_key / f"dflash2-{fmt}"
+
+    def engine_dir(self, engine: str) -> Path:
+        return self.engines_dir / engine
+
+    def ensure_dirs(self) -> None:
+        self.models_dir.mkdir(parents=True, exist_ok=True)
+        self.engines_dir.mkdir(parents=True, exist_ok=True)
+        self.results_dir.mkdir(parents=True, exist_ok=True)
+
+
+@dataclass(init=False)
+class BenchConfig:
+    """Runtime benchmark options."""
+
+    paths: BenchPaths
+    models: tuple[ModelSpec, ...]
+    engines: tuple[str, ...] = ALL_ENGINES
+    suites: tuple[str, ...] = DEFAULT_TEXT_SUITES
+    prefill_lengths: tuple[int, ...] = (512, 2048)
+    decode_tokens: int = 128
+    cached_prompt_tokens: int = 2048
+    vision_size: tuple[int, int] = (1024, 1024)
+    vision_max_tokens: int = 64
+    prefix_cache_mode: str = "auto"
+    concurrency: int = 4
+    concurrencies: tuple[int, ...] = (4,)
+    align_concurrency: bool = False
+    reps: int = 3
+    context_length: int = 8192
+    speculative_mode: str = "both"
+    force_drafter: bool = False
+    splash_disable_ane: bool = False
+    splash_aligned: bool = False
+    genie_activation_format: str | None = None
+    genie_kv_format: str | None = None
+    genie_cached_state_format: str | None = None
+    genie_no_ane_accelerate: bool = False
+    update_engines: bool = True
+    skip_build: bool = False
+    prepare_only: bool = False
+    clean_models: bool = False
+    dry_run: bool = False
+    model_overrides: dict[str, Path] = field(default_factory=dict)
+    draft_overrides: dict[str, Path] = field(default_factory=dict)
+    engine_bins: dict[str, Path] = field(default_factory=dict)
+    engine_pins: dict[str, str] = field(default_factory=dict)
+    ready_timeout_s: float = 180.0
+    request_timeout_s: float = 300.0
+
+    def __init__(
+        self,
+        paths: BenchPaths,
+        models: tuple[ModelSpec, ...] | list[ModelSpec] | None = None,
+        *,
+        model: ModelSpec | None = None,
+        engines: tuple[str, ...] = ALL_ENGINES,
+        suites: tuple[str, ...] = DEFAULT_TEXT_SUITES,
+        prefill_lengths: tuple[int, ...] = (512, 2048),
+        decode_tokens: int = 128,
+        cached_prompt_tokens: int = 2048,
+        vision_size: tuple[int, int] = (1024, 1024),
+        vision_max_tokens: int = 64,
+        prefix_cache_mode: str = "auto",
+        concurrency: int = 4,
+        concurrencies: tuple[int, ...] | list[int] | None = None,
+        align_concurrency: bool = False,
+        reps: int = 3,
+        context_length: int = 8192,
+        speculative_mode: str = "both",
+        force_drafter: bool = False,
+        splash_disable_ane: bool = False,
+        splash_aligned: bool = False,
+        genie_activation_format: str | None = None,
+        genie_kv_format: str | None = None,
+        genie_cached_state_format: str | None = None,
+        genie_no_ane_accelerate: bool = False,
+        update_engines: bool = True,
+        skip_build: bool = False,
+        prepare_only: bool = False,
+        clean_models: bool = False,
+        dry_run: bool = False,
+        model_overrides: dict[str, Path] | None = None,
+        draft_overrides: dict[str, Path] | None = None,
+        engine_bins: dict[str, Path] | None = None,
+        engine_pins: dict[str, str] | None = None,
+        ready_timeout_s: float = 180.0,
+        request_timeout_s: float = 300.0,
+    ) -> None:
+        if models is not None and model is not None:
+            raise ValueError("pass either `models` or `model` to BenchConfig, not both")
+        if models is not None:
+            resolved_models = tuple(models)
+        elif model is not None:
+            resolved_models = (model,)
+        else:
+            resolved_models = (MODEL_CATALOG["qwen3.8-27b"],)
+        if not resolved_models:
+            raise ValueError("BenchConfig.models must contain at least one ModelSpec")
+        if speculative_mode not in SPECULATIVE_MODES:
+            raise ValueError(
+                f"invalid speculative_mode {speculative_mode!r}; expected one of {SPECULATIVE_MODES}"
+            )
+        if prefix_cache_mode not in PREFIX_CACHE_MODES:
+            raise ValueError(
+                f"invalid prefix_cache_mode {prefix_cache_mode!r}; expected one of {PREFIX_CACHE_MODES}"
+            )
+        if len(vision_size) != 2 or vision_size[0] < 32 or vision_size[1] < 32:
+            raise ValueError(f"vision_size must be a (width, height) pair >= (32, 32), got {vision_size!r}")
+        if vision_max_tokens < 1:
+            raise ValueError(f"vision_max_tokens must be >= 1, got {vision_max_tokens!r}")
+        if genie_activation_format is not None and genie_activation_format not in GENIE_ACTIVATION_FORMATS:
+            raise ValueError(
+                f"invalid genie_activation_format {genie_activation_format!r}; "
+                f"expected one of {GENIE_ACTIVATION_FORMATS}"
+            )
+        if genie_kv_format is not None and genie_kv_format not in GENIE_KV_FORMATS:
+            raise ValueError(
+                f"invalid genie_kv_format {genie_kv_format!r}; "
+                f"expected one of {GENIE_KV_FORMATS}"
+            )
+        if genie_cached_state_format is not None and genie_cached_state_format not in GENIE_CACHED_STATE_FORMATS:
+            raise ValueError(
+                f"invalid genie_cached_state_format {genie_cached_state_format!r}; "
+                f"expected one of {GENIE_CACHED_STATE_FORMATS}"
+            )
+        if concurrencies is not None:
+            resolved_concurrencies = tuple(int(c) for c in concurrencies)
+            if not resolved_concurrencies or any(c < 1 for c in resolved_concurrencies):
+                raise ValueError("concurrencies must contain positive integers")
+            resolved_concurrency = resolved_concurrencies[0]
+        else:
+            if concurrency < 1:
+                raise ValueError("concurrency must be at least 1")
+            resolved_concurrency = int(concurrency)
+            resolved_concurrencies = (resolved_concurrency,)
+
+        self.paths = paths
+        self.models = resolved_models
+        self.engines = tuple(engines)
+        self.suites = tuple(suites)
+        self.prefill_lengths = tuple(prefill_lengths)
+        self.decode_tokens = decode_tokens
+        self.cached_prompt_tokens = cached_prompt_tokens
+        self.vision_size = (int(vision_size[0]), int(vision_size[1]))
+        self.vision_max_tokens = int(vision_max_tokens)
+        self.prefix_cache_mode = prefix_cache_mode
+        self.concurrency = resolved_concurrency
+        self.concurrencies = resolved_concurrencies
+        self.align_concurrency = align_concurrency
+        self.reps = reps
+        self.context_length = context_length
+        self.speculative_mode = speculative_mode
+        self.force_drafter = force_drafter
+        self.splash_disable_ane = splash_disable_ane
+        self.splash_aligned = splash_aligned
+        self.genie_activation_format = genie_activation_format
+        self.genie_kv_format = genie_kv_format
+        self.genie_cached_state_format = genie_cached_state_format
+        self.genie_no_ane_accelerate = genie_no_ane_accelerate
+        self.update_engines = update_engines
+        self.skip_build = skip_build
+        self.prepare_only = prepare_only
+        self.clean_models = clean_models
+        self.dry_run = dry_run
+        self.model_overrides = dict(model_overrides) if model_overrides else {}
+        self.draft_overrides = dict(draft_overrides) if draft_overrides else {}
+        self.engine_bins = dict(engine_bins) if engine_bins else {}
+        self.engine_pins = dict(engine_pins) if engine_pins else {}
+        self.ready_timeout_s = ready_timeout_s
+        self.request_timeout_s = request_timeout_s
+
+    @property
+    def model(self) -> ModelSpec:
+        """Primary model (first entry of `models`, kept for backward compatibility)."""
+        return self.models[0]
+
+
+def resolve_bench_home(explicit: str | None = None) -> Path:
+    raw = explicit or os.environ.get("BENCH_HOME")
+    return Path(raw).expanduser().resolve() if raw else DEFAULT_BENCH_HOME.resolve()
+
+
+def detect_host_info() -> dict[str, str | int]:
+    """Collect Apple Silicon hardware and OS metadata."""
+
+    def sysctl(key: str) -> str:
+        try:
+            return subprocess.check_output(
+                ["sysctl", "-n", key], text=True, stderr=subprocess.DEVNULL
+            ).strip()
+        except (OSError, subprocess.CalledProcessError):
+            return "unknown"
+
+    mem_bytes = sysctl("hw.memsize")
+    mem_gib = int(mem_bytes) // (1024**3) if mem_bytes.isdigit() else 0
+    return {
+        "os": platform.platform(),
+        "machine": platform.machine(),
+        "chip": sysctl("machdep.cpu.brand_string"),
+        "memory_gib": mem_gib,
+    }

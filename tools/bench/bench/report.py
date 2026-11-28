@@ -1,0 +1,641 @@
+"""Render Markdown comparison tables and persist structured JSON benchmark results."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import time
+
+from .config import ENGINE_REPOS, ModelSpec
+
+
+def _fmt(value: float | int | str | None, suffix: str = "") -> str:
+    if value is None or value == "":
+        return "—"
+    if isinstance(value, float):
+        return f"{value:.2f}{suffix}"
+    return f"{value}{suffix}"
+
+
+def _row_label(row: dict) -> str:
+    return str(row.get("display_name") or row.get("engine") or "unknown")
+
+
+def _row_mode(row: dict) -> str:
+    if row.get("status") == "skipped":
+        return "skipped"
+    return str(row.get("variant") or "baseline")
+
+
+def _select_ttft_ms(metrics: dict) -> float | None:
+    if metrics.get("decode_ttft_ms") is not None:
+        return float(metrics["decode_ttft_ms"])
+    for key in sorted(k for k in metrics if k.startswith("prefill_") and k.endswith("_ttft_ms")):
+        if metrics.get(key) is not None:
+            return float(metrics[key])
+    return None
+
+
+def _compute_row_agreements(results: list[dict]) -> list[str]:
+    """Compare each row's greedy decode prefix against the same model's `genie` baseline."""
+
+    by_model: dict[str, list[int]] = {}
+    for idx, row in enumerate(results):
+        model_key = str(row.get("model") or "")
+        by_model.setdefault(model_key, []).append(idx)
+
+    out = ["—"] * len(results)
+    for indices in by_model.values():
+        ref_prefix = ""
+        # Prefer Genie baseline first, then any Genie arm, then first row with greedy output.
+        for idx in indices:
+            row = results[idx]
+            if (
+                row.get("engine") == "genie"
+                and row.get("variant", "baseline") == "baseline"
+                and row.get("metrics", {}).get("decode_greedy_prefix")
+            ):
+                ref_prefix = str(row["metrics"]["decode_greedy_prefix"])
+                break
+        if not ref_prefix:
+            for idx in indices:
+                row = results[idx]
+                if row.get("engine") == "genie" and row.get("metrics", {}).get("decode_greedy_prefix"):
+                    ref_prefix = str(row["metrics"]["decode_greedy_prefix"])
+                    break
+        if not ref_prefix:
+            for idx in indices:
+                row = results[idx]
+                if row.get("metrics", {}).get("decode_greedy_prefix"):
+                    ref_prefix = str(row["metrics"]["decode_greedy_prefix"])
+                    break
+        if not ref_prefix:
+            continue
+
+        for idx in indices:
+            pref = str(results[idx].get("metrics", {}).get("decode_greedy_prefix", ""))
+            if not pref:
+                out[idx] = "—"
+                continue
+            limit = min(len(ref_prefix), len(pref))
+            matched = sum(1 for a, b in zip(ref_prefix[:limit], pref[:limit]) if a == b)
+            pct = 100.0 * matched / limit if limit else 0.0
+            out[idx] = f"{pct:.1f}%"
+
+    return out
+
+
+def compute_greedy_agreement(results: list[dict]) -> dict[str, str]:
+    """Return greedy prefix match percentages keyed by `display_name` (and `model:display_name`)."""
+
+    per_row = _compute_row_agreements(results)
+    multi_model = len({str(r.get("model") or "") for r in results}) > 1
+    out: dict[str, str] = {}
+    for row, match in zip(results, per_row):
+        label = _row_label(row)
+        model_key = str(row.get("model") or "")
+        if multi_model and model_key:
+            out[f"{model_key}:{label}"] = match
+        out.setdefault(label, match)
+    return out
+
+
+def compute_dflash2_comparisons(results: list[dict]) -> list[dict]:
+    """Compute per-`(model, engine)` DFlash2 decode speedup (`×`) and TTFT deltas."""
+
+    grouped: dict[tuple[str, str], list[dict]] = {}
+    order: list[tuple[str, str]] = []
+    for row in results:
+        key = (str(row.get("model") or ""), str(row.get("engine") or ""))
+        if key not in grouped:
+            grouped[key] = []
+            order.append(key)
+        grouped[key].append(row)
+
+    comparisons: list[dict] = []
+    for model_key, engine in order:
+        rows = grouped[(model_key, engine)]
+        cap = ENGINE_REPOS[engine].dflash2_mode if engine in ENGINE_REPOS else "unknown"
+        model_display = str(rows[0].get("model_display_name") or model_key or "default")
+
+        baseline_row = next((r for r in rows if r.get("variant", "baseline") == "baseline"), None)
+        dflash2_row = next(
+            (r for r in rows if r.get("variant") in ("dflash2", "dflash2 (always-on)")),
+            None,
+        )
+        bundled_row = next((r for r in rows if r.get("variant") == "bundled-speculator"), None)
+
+        base_m = baseline_row.get("metrics", {}) if baseline_row else {}
+        spec_m = dflash2_row.get("metrics", {}) if dflash2_row else {}
+        bund_m = bundled_row.get("metrics", {}) if bundled_row else {}
+
+        base_dec = base_m.get("decode_tok_s")
+        spec_dec = spec_m.get("decode_tok_s")
+        if spec_dec is None and bundled_row is not None:
+            spec_dec = bund_m.get("decode_tok_s")
+
+        speedup_x: float | None = None
+        speedup_pct: float | None = None
+        if (
+            baseline_row is not None
+            and dflash2_row is not None
+            and base_dec is not None
+            and float(base_dec) > 0
+            and spec_dec is not None
+        ):
+            speedup_x = round(float(spec_dec) / float(base_dec), 3)
+            speedup_pct = round((speedup_x - 1.0) * 100.0, 1)
+
+        base_ttft = _select_ttft_ms(base_m) if baseline_row else None
+        spec_ttft = _select_ttft_ms(spec_m) if dflash2_row else None
+        ttft_delta_ms: float | None = None
+        ttft_delta_pct: float | None = None
+        if base_ttft is not None and spec_ttft is not None:
+            ttft_delta_ms = round(spec_ttft - base_ttft, 2)
+            if base_ttft > 0:
+                ttft_delta_pct = round(100.0 * ttft_delta_ms / base_ttft, 1)
+
+        skip_reason = None
+        for candidate in (dflash2_row, baseline_row, bundled_row):
+            if candidate and candidate.get("skip_reason"):
+                skip_reason = str(candidate["skip_reason"])
+                break
+
+        note = ""
+        if skip_reason:
+            note = skip_reason
+        elif cap == "always-on":
+            note = "Splash always serves with DFlash2 (cannot disable)"
+        elif bundled_row is not None or cap == "bundled":
+            if bundled_row is not None:
+                note = "Bundled Mirai DFlash+Weaver speculator (no CLI toggle)"
+            else:
+                note = "No bundled speculator directory detected; ran baseline"
+        elif cap == "unsupported":
+            note = "No DFlash2 support (hybrid Qwen3.5/3.8 ArraysCache is non-trimmable)"
+
+        if dflash2_row and dflash2_row.get("status") == "skipped":
+            effective_mode = "skipped"
+        elif dflash2_row:
+            effective_mode = str(dflash2_row.get("variant") or cap)
+        elif bundled_row:
+            effective_mode = "bundled-speculator"
+        else:
+            effective_mode = cap
+
+        comparisons.append(
+            {
+                "model": model_key,
+                "model_display_name": model_display,
+                "engine": engine,
+                "capability": cap,
+                "mode": effective_mode,
+                "baseline_decode_tok_s": base_dec,
+                "dflash2_decode_tok_s": spec_dec,
+                "decode_speedup_x": speedup_x,
+                "decode_speedup_pct": speedup_pct,
+                "baseline_ttft_ms": base_ttft,
+                "dflash2_ttft_ms": spec_ttft,
+                "ttft_delta_ms": ttft_delta_ms,
+                "ttft_delta_pct": ttft_delta_pct,
+                "note": note,
+            }
+        )
+
+    return comparisons
+
+
+def _format_speedup_cell(speedup_x: float | None, speedup_pct: float | None) -> str:
+    if speedup_x is None or speedup_pct is None:
+        return "—"
+    return f"{speedup_x:.2f}× ({speedup_pct:+.1f}%)"
+
+
+def _format_ttft_delta_cell(delta_ms: float | None, delta_pct: float | None) -> str:
+    if delta_ms is None:
+        return "—"
+    if delta_pct is not None:
+        return f"{delta_ms:+.1f} ms ({delta_pct:+.1f}%)"
+    return f"{delta_ms:+.1f} ms"
+
+
+def _normalize_concurrencies(concurrency: int | tuple[int, ...] | list[int]) -> tuple[int, ...]:
+    if isinstance(concurrency, int):
+        return (concurrency,)
+    return tuple(int(c) for c in concurrency)
+
+
+def _render_model_table(
+    results: list[dict],
+    prefill_lengths: tuple[int, ...],
+    concurrency: int | tuple[int, ...],
+) -> list[str]:
+    concurrencies = _normalize_concurrencies(concurrency)
+    agreements = _compute_row_agreements(results)
+    comp_map = {
+        (c["model"], c["engine"]): c for c in compute_dflash2_comparisons(results)
+    }
+
+    lines = [
+        "| Engine | Mode | Version / SHA | "
+        + " | ".join(f"Prefill {n} (tok/s / TTFT)" for n in prefill_lengths)
+        + " | Decode (tok/s) | DFlash2 Speedup | Cached TTFT | "
+        + " | ".join(f"{c}× Concurrent (tok/s)" for c in concurrencies)
+        + " | Peak RSS | Greedy Match |",
+        "| --- | --- | --- | "
+        + " | ".join("---:" for _ in prefill_lengths)
+        + " | ---: | ---: | ---: | "
+        + " | ".join("---:" for _ in concurrencies)
+        + " | ---: | ---: |",
+    ]
+
+    skipped_notes: list[str] = []
+    for row, match in zip(results, agreements):
+        m = row.get("metrics", {})
+        prefill_cells = []
+        for n in prefill_lengths:
+            rate = m.get(f"prefill_{n}_tok_s")
+            ttft = m.get(f"prefill_{n}_ttft_ms")
+            if rate is not None and ttft is not None:
+                prefill_cells.append(f"{rate:.1f} / {ttft:.0f} ms")
+            else:
+                prefill_cells.append("—")
+
+        conc_cells = [_fmt(m.get(f"concurrent_{c}_agg_tok_s")) for c in concurrencies]
+        ver = row.get("git_sha") or row.get("version") or "unknown"
+        label = _row_label(row)
+        mode = _row_mode(row)
+        comp = comp_map.get((str(row.get("model") or ""), str(row.get("engine") or "")))
+        speedup_str = "—"
+        if row.get("variant") == "dflash2" and comp is not None:
+            speedup_str = _format_speedup_cell(comp["decode_speedup_x"], comp["decode_speedup_pct"])
+
+        lines.append(
+            f"| {label} | {mode} | `{ver}` | "
+            + " | ".join(prefill_cells)
+            + f" | {_fmt(m.get('decode_tok_s'))}"
+            + f" | {speedup_str}"
+            + f" | {_fmt(m.get('cached_ttft_ms'), ' ms')}"
+            + " | "
+            + " | ".join(conc_cells)
+            + f" | {_fmt(m.get('peak_rss_gib'), ' GiB')}"
+            + f" | {match} |"
+        )
+        if row.get("skip_reason"):
+            skipped_notes.append(f"- **`{label}`** skipped: {row['skip_reason']}")
+
+    if skipped_notes:
+        lines.append("")
+        lines.extend(skipped_notes)
+
+    return lines
+
+
+def _render_dflash2_summary_table(comparisons: list[dict], include_model_col: bool) -> list[str]:
+    if not comparisons:
+        return []
+
+    if include_model_col:
+        header = (
+            "| Model | Engine | Mode | Baseline Decode (tok/s) | +DFlash2 / Spec Decode (tok/s) "
+            "| DFlash2 Speedup | TTFT Delta | Notes |"
+        )
+        sep = "| --- | --- | --- | ---: | ---: | ---: | ---: | --- |"
+    else:
+        header = (
+            "| Engine | Mode | Baseline Decode (tok/s) | +DFlash2 / Spec Decode (tok/s) "
+            "| DFlash2 Speedup | TTFT Delta | Notes |"
+        )
+        sep = "| --- | --- | ---: | ---: | ---: | ---: | --- |"
+
+    lines = [header, sep]
+    for comp in comparisons:
+        speedup = _format_speedup_cell(comp["decode_speedup_x"], comp["decode_speedup_pct"])
+        if speedup == "—" and comp["capability"] == "unsupported":
+            speedup = "N/A"
+        ttft_delta = _format_ttft_delta_cell(comp["ttft_delta_ms"], comp["ttft_delta_pct"])
+        note = comp["note"] or "—"
+        row_prefix = f"| `{comp['model']}` | {comp['engine']} " if include_model_col else f"| {comp['engine']} "
+        lines.append(
+            row_prefix
+            + f"| {comp['mode']} "
+            + f"| {_fmt(comp['baseline_decode_tok_s'])} "
+            + f"| {_fmt(comp['dflash2_decode_tok_s'])} "
+            + f"| {speedup} "
+            + f"| {ttft_delta} "
+            + f"| {note} |"
+        )
+    return lines
+
+
+def _has_multiturn_metrics(results: list[dict]) -> bool:
+    return any(
+        any(k.startswith("multiturn_") for k in row.get("metrics", {}))
+        for row in results
+    )
+
+
+def _has_vision_metrics(results: list[dict]) -> bool:
+    return any(
+        any(k.startswith("vision_") for k in row.get("metrics", {}))
+        for row in results
+    )
+
+
+def _render_vision_table(
+    results: list[dict],
+    concurrency: int | tuple[int, ...],
+) -> list[str]:
+    concurrencies = _normalize_concurrencies(concurrency)
+    has_reuse_conc = any(
+        any(k.startswith("vision_reuse_conc_") for k in row.get("metrics", {}))
+        for row in results
+    )
+    cols = [
+        "Engine",
+        "Mode",
+        "Image",
+        "Cold 1× TTFT",
+        "Cold Decode (tok/s)",
+        "Reuse T2 TTFT (Speedup)",
+    ]
+    aligns = ["---", "---", "---", "---:", "---:", "---:"]
+    for c in concurrencies:
+        cols.append(f"{c}× Cold (p50 TTFT / agg tok/s / wall)")
+        aligns.append("---:")
+    if has_reuse_conc:
+        for c in concurrencies:
+            cols.append(f"{c}× Reuse (p50 TTFT / agg tok/s)")
+            aligns.append("---:")
+    cols.append("Peak RSS")
+    aligns.append("---:")
+
+    lines = [
+        "| " + " | ".join(cols) + " |",
+        "| " + " | ".join(aligns) + " |",
+    ]
+    notes: list[str] = []
+    for row in results:
+        m = row.get("metrics", {})
+        if not any(k.startswith("vision_") for k in m) and row.get("status") != "skipped":
+            continue
+        t2 = m.get("vision_reuse_t2_ttft_ms")
+        sp = m.get("vision_reuse_speedup_x")
+        if t2 is not None and sp is not None:
+            reuse_cell = f"{float(t2):.0f} ms ({float(sp):.2f}×)"
+        elif t2 is not None:
+            reuse_cell = f"{float(t2):.0f} ms"
+        else:
+            reuse_cell = "—"
+
+        cells = [
+            _row_label(row),
+            _row_mode(row),
+            str(m.get("vision_size") or "—"),
+            _fmt(m.get("vision_cold_ttft_ms"), " ms"),
+            _fmt(m.get("vision_decode_tok_s")),
+            reuse_cell,
+        ]
+        for c in concurrencies:
+            ttft = m.get(f"vision_conc_{c}_ttft_p50_ms")
+            agg = m.get(f"vision_conc_{c}_agg_tok_s")
+            wall = m.get(f"vision_conc_{c}_wall_s")
+            if ttft is not None and agg is not None and wall is not None:
+                cells.append(f"{float(ttft):.0f} ms / {float(agg):.1f} / {float(wall):.1f} s")
+            else:
+                cells.append("—")
+        if has_reuse_conc:
+            for c in concurrencies:
+                rttft = m.get(f"vision_reuse_conc_{c}_ttft_p50_ms")
+                ragg = m.get(f"vision_reuse_conc_{c}_agg_tok_s")
+                if rttft is not None and ragg is not None:
+                    cells.append(f"{float(rttft):.0f} ms / {float(ragg):.1f}")
+                else:
+                    cells.append("—")
+        cells.append(_fmt(m.get("peak_rss_gib"), " GiB"))
+        lines.append("| " + " | ".join(cells) + " |")
+        if m.get("vision_skip_reason"):
+            notes.append(f"- **`{_row_label(row)}`** vision skipped: {m['vision_skip_reason']}")
+    if notes:
+        lines.append("")
+        lines.extend(notes)
+    return lines
+
+
+def _render_multiturn_table(results: list[dict]) -> list[str]:
+    sims = (0, 20, 50, 80)
+    lines = [
+        "| Engine | Mode | 0% Cold (1× / 8× tok/s) | 20% Sim (1× / 8× tok/s) "
+        "| 50% Sim (1× / 8× tok/s) | 80% Sim (1× / 8× tok/s) | 80% 8× Wall | Peak RSS |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for row in results:
+        m = row.get("metrics", {})
+        if not any(k.startswith("multiturn_") for k in m):
+            continue
+        cells = []
+        for pct in sims:
+            r1 = m.get(f"multiturn_{pct}_1x_tok_s")
+            r8 = m.get(f"multiturn_{pct}_8x_tok_s")
+            if r1 is not None and r8 is not None:
+                cells.append(f"{r1:.1f} / {r8:.1f}")
+            elif r1 is not None:
+                cells.append(f"{r1:.1f} / —")
+            elif r8 is not None:
+                cells.append(f"— / {r8:.1f}")
+            else:
+                cells.append("—")
+        wall_80 = m.get("multiturn_80_8x_wall_s")
+        wall_str = f"{wall_80:.1f} s" if wall_80 is not None else "—"
+        lines.append(
+            f"| {_row_label(row)} | {_row_mode(row)} | "
+            + " | ".join(cells)
+            + f" | {wall_str} | {_fmt(m.get('peak_rss_gib'), ' GiB')} |"
+        )
+    return lines
+
+
+def _has_alignment_metadata(results: list[dict]) -> bool:
+    return any(isinstance(row.get("alignment"), dict) for row in results)
+
+
+def _render_alignment_table(results: list[dict]) -> list[str]:
+    lines = [
+        "| Engine | Mode | Config Basis | KV / State / Act | ANE | Prefix Cache | Concurrency | Key Server Flags |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for row in results:
+        align = row.get("alignment")
+        if not isinstance(align, dict):
+            continue
+        kv = align.get("kv_format", "—")
+        st = align.get("state_format", "—")
+        act = align.get("activation_format", "—")
+        flags = align.get("flags", "—")
+        lines.append(
+            f"| {_row_label(row)} | {_row_mode(row)} | {align.get('config_basis', '—')} "
+            f"| `{kv}` / `{st}` / `{act}` | {align.get('ane', '—')} "
+            f"| {align.get('prefix_cache', '—')} | {align.get('concurrency', '—')} "
+            f"| `{flags}` |"
+        )
+    return lines
+
+
+def render_markdown(
+    model_name: str,
+    host_info: dict,
+    results: list[dict],
+    prefill_lengths: tuple[int, ...],
+    concurrency: int | tuple[int, ...],
+) -> str:
+    """Render a clean cross-engine Markdown summary table for a single model."""
+
+    lines = [
+        f"# Genie Cross-Engine Benchmark — {model_name}",
+        "",
+        f"- **Host**: {host_info.get('chip', 'unknown')} ({host_info.get('memory_gib', 0)} GiB RAM, {host_info.get('os', 'unknown')})",
+        f"- **Generated (UTC)**: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}",
+        "",
+    ]
+    lines.extend(_render_model_table(results, prefill_lengths, concurrency))
+
+    has_spec_rows = any(
+        r.get("dflash2") or r.get("variant") not in (None, "baseline") or r.get("skip_reason")
+        for r in results
+    )
+    if has_spec_rows:
+        comparisons = compute_dflash2_comparisons(results)
+        lines.extend([
+            "",
+            "## DFlash2 Speculative Decoding Comparison",
+            "",
+        ])
+        lines.extend(_render_dflash2_summary_table(comparisons, include_model_col=False))
+
+    if _has_multiturn_metrics(results):
+        lines.extend([
+            "",
+            "## Multi-Turn Prefix Similarity",
+            "",
+        ])
+        lines.extend(_render_multiturn_table(results))
+
+    if _has_vision_metrics(results):
+        lines.extend([
+            "",
+            "## Multimodal Vision Benchmark",
+            "",
+        ])
+        lines.extend(_render_vision_table(results, concurrency))
+
+    if _has_alignment_metadata(results):
+        lines.extend([
+            "",
+            "## Arm Alignment & Launch Parameters",
+            "",
+        ])
+        lines.extend(_render_alignment_table(results))
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def render_multi_model_markdown(
+    models: tuple[ModelSpec, ...] | list[ModelSpec],
+    host_info: dict,
+    results: list[dict],
+    prefill_lengths: tuple[int, ...],
+    concurrency: int | tuple[int, ...],
+) -> str:
+    """Render a multi-model benchmark report with a Cross-Model DFlash2 Summary table."""
+
+    model_list = tuple(models)
+    model_names = ", ".join(f"{m.display_name} (`{m.key}`)" for m in model_list)
+    comparisons = compute_dflash2_comparisons(results)
+
+    lines = [
+        "# Genie Cross-Engine & Multi-Model DFlash2 Benchmark",
+        "",
+        f"- **Host**: {host_info.get('chip', 'unknown')} ({host_info.get('memory_gib', 0)} GiB RAM, {host_info.get('os', 'unknown')})",
+        f"- **Models**: {model_names}",
+        f"- **Generated (UTC)**: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}",
+        "",
+        "## Cross-Model DFlash2 Summary",
+        "",
+    ]
+    lines.extend(_render_dflash2_summary_table(comparisons, include_model_col=True))
+
+    for model in model_list:
+        model_rows = [r for r in results if r.get("model") == model.key]
+        lines.extend([
+            "",
+            f"## {model.display_name} (`{model.key}`)",
+            "",
+        ])
+        lines.extend(_render_model_table(model_rows, prefill_lengths, concurrency))
+        if _has_multiturn_metrics(model_rows):
+            lines.extend([
+                "",
+                f"### {model.display_name} (`{model.key}`) — Multi-Turn Prefix Similarity",
+                "",
+            ])
+            lines.extend(_render_multiturn_table(model_rows))
+        if _has_vision_metrics(model_rows):
+            lines.extend([
+                "",
+                f"### {model.display_name} (`{model.key}`) — Multimodal Vision Benchmark",
+                "",
+            ])
+            lines.extend(_render_vision_table(model_rows, concurrency))
+        if _has_alignment_metadata(model_rows):
+            lines.extend([
+                "",
+                f"### {model.display_name} (`{model.key}`) — Arm Alignment & Launch Parameters",
+                "",
+            ])
+            lines.extend(_render_alignment_table(model_rows))
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def write_outputs(
+    out_dir: Path,
+    model_name: str,
+    host_info: dict,
+    results: list[dict],
+    prefill_lengths: tuple[int, ...],
+    concurrency: int | tuple[int, ...],
+    models: tuple[ModelSpec, ...] | list[ModelSpec] | None = None,
+) -> tuple[Path, Path]:
+    """Persist results.json and summary.md into `out_dir`."""
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    model_list = tuple(models) if models else ()
+    if len(model_list) > 1:
+        summary_md = render_multi_model_markdown(
+            model_list, host_info, results, prefill_lengths, concurrency
+        )
+    else:
+        summary_md = render_markdown(model_name, host_info, results, prefill_lengths, concurrency)
+
+    md_path = out_dir / "summary.md"
+    json_path = out_dir / "results.json"
+
+    md_path.write_text(summary_md, encoding="utf-8")
+    json_path.write_text(
+        json.dumps(
+            {
+                "model": model_name,
+                "models": [m.key for m in model_list] if model_list else [model_name],
+                "host": host_info,
+                "generated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "dflash2_comparisons": compute_dflash2_comparisons(results),
+                "results": results,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return md_path, json_path

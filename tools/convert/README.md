@@ -1,0 +1,94 @@
+# genie model converter
+
+A development-only tool that converts Hugging Face safetensors source model directories (or HF repo IDs) in `BF16`, `FP16`, `FP32`, `FP8`, `NVFP4`, `MXFP4`, or `MXFP8` into quantized MLX-compatible affine group-64 weight directories for the Genie model lane.
+
+## Status and scope
+
+- The converter is a **development tool**. It runs only during
+  development and is not shipped.
+- It is **not part of the single published binary** `genie`. Nothing here
+  is compiled into it and no Rust crate calls it.
+- It creates **no Python binding** and adds **no Cargo workspace
+  member**. `tools/convert/` is Python, so the root workspace manifest
+  does not change and stays byte-identical.
+- The default `--method rtn` local-directory path uses the Python 3.11+
+  standard library only (using `numpy` / `mlx` lazily when installed).
+  Optional dependencies (`numpy`, `mlx`, `mlx-lm`, `huggingface-hub`, `datasets`)
+  are imported lazily only when available or requested by `--method awq`, remote
+  HF sources/speculators, or remote calibration preset downloads.
+
+## Supported Formats
+
+### Source Weight Formats
+
+| Source Format | Safetensors Dtype(s) | Scale / Block Layout | Shapes |
+| :--- | :--- | :--- | :--- |
+| **BF16** | `BF16` | Unquantized dense | 2D `[O, I]`, 3D `[E, O, I]` |
+| **FP16** | `F16` | Unquantized dense (full-precision `F32` quant / RNE `BF16`) | 2D `[O, I]`, 3D `[E, O, I]` |
+| **FP32** | `F32` | Unquantized dense (full-precision `F32` quant / RNE `BF16`) | 2D `[O, I]`, 3D `[E, O, I]` |
+| **FP8** | `F8_E4M3` / `F8_E4M3FN` | 2D block-wise (`weight_scale_inv`, default `128×128` or `weight_block_size`), per-channel (`weight_scale`), or per-tensor | 2D `[O, I]`, 3D `[E, O, I]` |
+| **NVFP4** | `U8` (packed E2M1) | Per-16 `F8_E4M3`/`U8` sub-block scale + `amax / outer_scale_denominator` or `weight_scale_2` | 2D `[O, I/2]`, 3D `[E, O, I/2]` |
+| **MXFP4** | `U8` (packed E2M1) | OCP per-32 `U8` `UE8M0` (`*.blocks`/`*.scales`, `*_blocks`/`*_scales`, or `*.weight`/`*.weight_scales`) | 2D `[O, I/2]`, 3D `[E, O, I/2]` |
+| **MXFP8** | `F8_E4M3` or `U8` | OCP per-32 `U8` `UE8M0` (`*.weight` + `*.weight_scales` / `*.scales`) | 2D `[O, I]`, 3D `[E, O, I]` |
+
+Source companion scale tensors (`*_scale_inv`, `*_scale`, `*_scales`, `*_amax`, `*_outer_scale_denominator`, `*_scale_2`, `*_input_scale`) are consumed during decoding and excluded from verbatim output. Stale source `quantization_config` blocks are stripped from `<out>/config.json`. Any encoded source tensor assigned `:bf16` is decoded to real `BF16` bytes rather than leaking raw `F8_E4M3` or packed `U8` bytes.
+
+### Target Output Formats & Options
+
+| Target / Option | Values | Notes |
+| :--- | :--- | :--- |
+| **Quantized bit widths** | `Q4`, `Q5`, `Q6`, `Q8` (affine `group_size=64`) | Emits MLX-compatible `U32` packed weights + `BF16` `.scales`/`.biases` (or `_scales`/`_biases` for 3D MoE) |
+| **Unquantized / promoted** | `BF16` | Preserved tensors + `--rule <pattern>:bf16` overrides (recorded as `false` in `config.json`) |
+| **Presets** | `q4`, `q5`, `q6`, `q8`, `q4-dynamic`, `q5-dynamic`, `q6-dynamic`, `q8-dynamic` | Uniform or sensitivity-tiered mixed precision (`qwen3_5` and `inkling2_loop`) |
+| **Quantization methods** | `--method rtn`, `--method awq`, `--hadamard` | RTN (stdlib-only), offline AWQ calibration + norm folding, offline R1 block-Hadamard pre-rotation |
+| **Speculative drafters & MTP** | `--speculator`, `--bundle-drafter`, `--no-mtp` | Bundles DFlash2 drafters into `<out>/speculator/` or `<out>/dflash2/`; auto-retains native `mtp.*` heads when no drafter is bundled (`--no-mtp` drops them) |
+
+The upstream default divisibility test is not used: the quantization set comes only from the manifest and explicit precision rules.
+
+## Layout
+
+```text
+tools/convert/
+├── README.md
+├── manifest.toml             # committed Qwen3.5 quantization manifest
+├── manifest_inkling2.toml    # committed Inkling-2-Mini quantization manifest
+├── cli.py                    # command entry: convert, validate, profile, dwq
+├── convert/                  # the converter package
+│   ├── __init__.py
+│   ├── manifest.py           # parse, digest, pattern semantics, presets & rules
+│   ├── classify.py           # exclusion first, then one class per key
+│   ├── reader.py             # header-only and per-tensor source reads
+│   ├── nvfp4.py              # ModelOpt / Thinking Machines NVFP4 codec
+│   ├── source_formats.py     # universal BF16/FP16/FP32/FP8/NVFP4/MXFP4/MXFP8 codecs
+│   ├── quantize.py           # Q4/Q5/Q6/Q8 specs, BF16 & F32 quantizers, MLX transform
+│   ├── hadamard.py           # offline R1 Hadamard residual pre-rotation & norm folding
+│   ├── calibration.py        # named calibration presets & atomic local cache
+│   ├── awq.py                # offline AWQ scale search & norm scale folding
+│   ├── speculator.py         # DFlash2 --speculator / --bundle-drafter bundling
+│   ├── upload.py             # Hugging Face Hub model card & post-validation upload
+│   ├── layout.py             # CF-6 alignment arithmetic and headers
+│   ├── writer.py             # single-shard CF-6 writer
+│   ├── index.py              # CF-4 shard mapping and output index (with overrides)
+│   ├── reconcile.py          # measured byte decomposition
+│   ├── drive.py              # source-to-output conversion drive
+│   ├── profile.py            # architecture gate (Qwen3.5 + Inkling-2) and CF-13 profile
+│   └── validate.py           # CF-6/CF-7 layout, mixed-precision, and speculator validator
+├── fixtures/
+│   └── keys-1199.json        # source tensor keys, as strings
+└── tests/
+    ├── unit/                 # light gate: stdlib-only committed/synthetic fixtures
+    └── heavy/                # heavy gate: real model, explicit
+```
+
+## Running the gates
+
+The light gate runs offline using Python 3.11+ stdlib only. It loads no
+native runtime and touches no network.
+
+```sh
+PYTHONPATH=tools python3 -m unittest discover \
+    --start-directory tools/convert/tests/unit --top-level-directory tools
+```
+
+See [docs/convert.md](../../docs/convert.md) for the full CLI reference,
+precision presets, AWQ calibration cache layout, and `--speculator` usage.

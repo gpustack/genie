@@ -1,0 +1,317 @@
+"""Hugging Face Hub upload, token resolution, model card, and safety tests.
+
+All tests run purely offline with mocked `huggingface_hub.HfApi` and
+`snapshot_download`. No network calls and no native runtimes are loaded.
+"""
+
+import contextlib
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from convert.cli import build_parser, main
+from convert.convert.drive import convert_model
+from convert.convert.upload import (
+    UploadError,
+    ensure_model_card,
+    resolve_hf_token,
+    upload_model_dir,
+    validate_repo_id,
+)
+
+from .test_mixed_precision import _build_mini_vlm_checkpoint
+from .test_speculator import _build_speculator_dir
+
+
+class RepoIdAndTokenResolutionTest(unittest.TestCase):
+    def test_validate_repo_id_accepts_owner_slash_name(self):
+        self.assertEqual(validate_repo_id("thxcode/Qwen3.8-27B-Q4-Dynamic"), "thxcode/Qwen3.8-27B-Q4-Dynamic")
+        self.assertEqual(validate_repo_id("  org_1/model.v2  "), "org_1/model.v2")
+
+    def test_validate_repo_id_rejects_malformed_shapes(self):
+        for bad in (
+            "",
+            "   ",
+            "just-a-name",
+            "/abs/path",
+            "a/b/c",
+            "owner/",
+            "/repo",
+            "owner/bad repo",
+            "../escape",
+            "./local",
+            "~/home",
+            "owner/..",
+            "owner\\repo",
+        ):
+            with self.subTest(repo_id=bad):
+                with self.assertRaises(UploadError):
+                    validate_repo_id(bad)
+
+    def test_token_resolution_precedence(self):
+        env_both = {
+            "HF_TOKEN": "env_hf_token",
+            "HUGGING_FACE_HUB_TOKEN": "env_legacy_token",
+        }
+        with mock.patch.dict(os.environ, env_both, clear=True):
+            self.assertEqual(resolve_hf_token("explicit_tok"), "explicit_tok")
+            self.assertEqual(resolve_hf_token(None), "env_hf_token")
+            self.assertEqual(resolve_hf_token("   "), "env_hf_token")
+
+        with mock.patch.dict(
+            os.environ, {"HUGGING_FACE_HUB_TOKEN": "env_legacy_token"}, clear=True
+        ):
+            self.assertEqual(resolve_hf_token(None), "env_legacy_token")
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(resolve_hf_token(None))
+
+
+class UploadFlowAndSafetyTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        self.source = _build_mini_vlm_checkpoint(self.tmp / "src_vlm")
+
+    def test_bad_upload_repo_fails_fast_before_creating_output(self):
+        out = self.tmp / "out_fast_fail"
+        with self.assertRaises(UploadError):
+            convert_model(
+                self.source,
+                out,
+                preset="q4",
+                upload_repo="not-a-valid-repo-id",
+                quantize_backend="stdlib",
+            )
+        self.assertFalse(out.exists())
+
+        # Same fast-fail via CLI.
+        out_cli = self.tmp / "out_cli_fast_fail"
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+            code = main(
+                [
+                    "convert",
+                    "--source",
+                    str(self.source),
+                    "--out",
+                    str(out_cli),
+                    "--upload-repo",
+                    "bad/repo/extra",
+                ]
+            )
+        self.assertEqual(code, 1)
+        self.assertFalse(out_cli.exists())
+        self.assertIn("invalid Hugging Face repo ID", stderr.getvalue())
+
+    def test_validate_before_upload_gate_refuses_corrupt_output(self):
+        out = self.tmp / "out_corrupt"
+        convert_model(self.source, out, preset="q4", quantize_backend="stdlib")
+        # Corrupt total_size in index.json so validate_output fails.
+        index_path = out / "index.json"
+        doc = json.loads(index_path.read_text(encoding="utf-8"))
+        doc["metadata"]["total_size"] = 1
+        index_path.write_text(json.dumps(doc), encoding="utf-8")
+
+        fake_hub = mock.MagicMock()
+        with mock.patch("convert.convert.upload.importlib.import_module", return_value=fake_hub):
+            with self.assertRaises(UploadError) as caught:
+                upload_model_dir(out, "org/model-q4", token="hf_secret_123")
+        self.assertIn("failed validation", str(caught.exception))
+        fake_hub.HfApi.assert_not_called()
+
+    def test_missing_huggingface_hub_raises_actionable_error(self):
+        out = self.tmp / "out_no_hub"
+        convert_model(self.source, out, preset="q4", quantize_backend="stdlib")
+
+        with mock.patch(
+            "convert.convert.upload.importlib.import_module",
+            side_effect=ImportError("No module named 'huggingface_hub'"),
+        ):
+            with self.assertRaises(UploadError) as caught:
+                upload_model_dir(out, "org/model-q4")
+        self.assertIn("pip install huggingface-hub", str(caught.exception))
+
+    def test_end_to_end_upload_creates_model_card_and_never_leaks_token(self):
+        secret = "hf_SUPER_SECRET_TOKEN_987654321"
+        spec_dir = _build_speculator_dir(self.tmp / "dflash2_drafter")
+        out = self.tmp / "out_upload"
+
+        fake_api = mock.MagicMock()
+        fake_resp = mock.MagicMock()
+        fake_resp.commit_url = "https://huggingface.co/owner/qwen-dynamic/commit/abc123"
+        fake_api.upload_folder.return_value = fake_resp
+        fake_hub = mock.MagicMock()
+        fake_hub.HfApi.return_value = fake_api
+
+        real_import = __import__("importlib").import_module
+
+        def _fake_import(name):
+            if name == "huggingface_hub":
+                return fake_hub
+            return real_import(name)
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch("convert.convert.upload.importlib.import_module", side_effect=_fake_import),
+            mock.patch("convert.cli.convert_model", wraps=convert_model),
+            mock.patch(
+                "convert.convert.drive.quantize_block",
+                side_effect=lambda payload, shape, *, group_size, bits, pre_scales=None, backend="auto": __import__(
+                    "convert.convert.quantize", fromlist=["quantize_block_stdlib"]
+                ).quantize_block_stdlib(
+                    payload, shape, group_size=group_size, bits=bits, pre_scales=pre_scales
+                ),
+            ),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = main(
+                [
+                    "convert",
+                    "--source",
+                    str(self.source),
+                    "--out",
+                    str(out),
+                    "--preset",
+                    "q4-dynamic",
+                    "--speculator",
+                    str(spec_dir),
+                    "--upload-repo",
+                    "owner/qwen-dynamic",
+                    "--hf-token",
+                    secret,
+                    "--upload-private",
+                    "--upload-commit-message",
+                    "Initial dynamic upload",
+                ]
+            )
+
+        self.assertEqual(code, 0, stderr.getvalue())
+        fake_hub.HfApi.assert_called_once_with(token=secret)
+        fake_api.create_repo.assert_called_once_with(
+            repo_id="owner/qwen-dynamic",
+            repo_type="model",
+            exist_ok=True,
+            private=True,
+        )
+        fake_api.upload_folder.assert_called_once_with(
+            folder_path=str(out),
+            repo_id="owner/qwen-dynamic",
+            repo_type="model",
+            commit_message="Initial dynamic upload",
+        )
+
+        # Model card README.md was created with expected portable metadata.
+        readme = out / "README.md"
+        self.assertTrue(readme.is_file())
+        card_text = readme.read_text(encoding="utf-8")
+        self.assertIn("src_vlm", card_text)
+        self.assertIn("- gpustack", card_text)
+        self.assertNotIn("- genie", card_text)
+        self.assertNotIn("genie", card_text.lower())
+        self.assertIn("## Original Model & License", card_text)
+        self.assertIn("## Usage with MLX", card_text)
+        self.assertIn("mlx_lm generate --model owner/qwen-dynamic", card_text)
+        self.assertIn("q4-dynamic", card_text)
+        self.assertIn("Mixed-precision overrides", card_text)
+        self.assertIn("Speculator", card_text)
+        # No host path and no token in README.md.
+        self.assertNotIn(str(self.tmp), card_text)
+        self.assertNotIn(secret, card_text)
+
+        # Secret token MUST NOT appear in stdout, stderr, or ANY emitted text file.
+        self.assertNotIn(secret, stdout.getvalue())
+        self.assertNotIn(secret, stderr.getvalue())
+        for path in out.rglob("*"):
+            if path.is_file() and path.suffix in (".json", ".md", ".jinja", ".txt"):
+                self.assertNotIn(secret, path.read_text(encoding="utf-8"), str(path))
+
+    def test_existing_readme_is_preserved_by_ensure_model_card(self):
+        out = self.tmp / "out_existing_readme"
+        out.mkdir()
+        (out / "README.md").write_text("# Custom Card\n", encoding="utf-8")
+        created = ensure_model_card(
+            out,
+            source_label="org/base",
+            quantization={"mode": "affine", "bits": 4, "group_size": 64},
+            method="rtn",
+            preset="q4",
+            repo_id="org/out",
+        )
+        self.assertFalse(created)
+        self.assertEqual((out / "README.md").read_text(encoding="utf-8"), "# Custom Card\n")
+
+    def test_hf_token_is_forwarded_to_gated_source_and_speculator_downloads(self):
+        spec_dir = _build_speculator_dir(self.tmp / "spec_src")
+        out = self.tmp / "out_gated"
+        secret = "hf_GATED_TOKEN_42"
+
+        fake_hub = mock.MagicMock()
+
+        def _fake_download(repo_id, token=None):
+            if repo_id == "gated/model":
+                return str(self.source)
+            if repo_id == "gated/speculator":
+                return str(spec_dir)
+            raise AssertionError(f"unexpected repo_id {repo_id}")
+
+        fake_hub.snapshot_download.side_effect = _fake_download
+
+        real_import = __import__("importlib").import_module
+
+        def _fake_import(name):
+            if name == "huggingface_hub":
+                return fake_hub
+            return real_import(name)
+
+        with (
+            mock.patch("convert.convert.drive.importlib.import_module", side_effect=_fake_import),
+            mock.patch("convert.convert.speculator.importlib.import_module", side_effect=_fake_import),
+        ):
+            convert_model(
+                "gated/model",
+                out,
+                preset="q4",
+                speculator="gated/speculator",
+                hf_token=secret,
+                quantize_backend="stdlib",
+            )
+
+        fake_hub.snapshot_download.assert_any_call(repo_id="gated/model", token=secret)
+        fake_hub.snapshot_download.assert_any_call(
+            repo_id="gated/speculator", token=secret
+        )
+
+    def test_cli_parser_accepts_upload_flags(self):
+        parser = build_parser()
+        args = parser.parse_args(
+            [
+                "convert",
+                "--source",
+                "org/model",
+                "--out",
+                "out",
+                "--upload-repo",
+                "me/model-q4",
+                "--hf-token",
+                "tok",
+                "--upload-private",
+                "--upload-commit-message",
+                "msg",
+            ]
+        )
+        self.assertEqual(args.upload_repo, "me/model-q4")
+        self.assertEqual(args.hf_token, "tok")
+        self.assertTrue(args.upload_private)
+        self.assertEqual(args.upload_commit_message, "msg")
+
+
+if __name__ == "__main__":
+    unittest.main()

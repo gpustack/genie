@@ -1,0 +1,66 @@
+version = 1
+model_type = "inkling2_loop"
+mode = "affine"
+bits = 4
+group_size = 64
+
+moe_expert_projection = [
+    "model.llm.layers.*.mlp.experts.w13_weight",
+    "model.llm.layers.*.mlp.experts.w2_weight",
+]
+
+attention_projection = [
+    "model.llm.layers.*.attn.wq_du.weight",
+    "model.llm.layers.*.attn.wk_dv.weight",
+    "model.llm.layers.*.attn.wv_dv.weight",
+    "model.llm.layers.*.attn.wo_ud.weight",
+    "model.llm.layers.*.attn.wr_du.weight",
+    "model.llm.layers.*.attn.gate_attn.weight",
+]
+
+embedding_and_head = [
+    "model.llm.embed.weight",
+    "model.llm.unembed.weight",
+    "model.llm.embed_tokens.weight",
+    "lm_head.weight",
+]
+
+preserve = [
+    "model.visual.*",
+    "model.vision.*",
+    "vision_tower.*",
+    "model.llm.embed_norm.weight",
+    "model.llm.norm.weight",
+    "model.llm.layers.*.attn_norm.weight",
+    "model.llm.layers.*.mlp_norm.weight",
+    "model.llm.layers.*.q_input_norm.weight",
+    "model.llm.layers.*.k_input_norm.weight",
+    "model.llm.layers.*.v_input_norm.weight",
+    "model.llm.layers.*.mlp.gate.weight",
+    "model.llm.layers.*.mlp.gate.bias",
+    "model.llm.layers.*.controllers.*",
+    "model.llm.attn_res.*",
+    "model.llm.middle_cycle_cross_pass_queries",
+    "model.llm.middle_cycle_cross_pass_kv_queries",
+    "model.llm.layers.*.attn_sconv.*",
+    "model.llm.layers.*.mlp_sconv.*",
+    "model.llm.layers.*.attn.k_sconv.*",
+    "model.llm.layers.*.attn.v_sconv.*",
+    "model.llm.layers.*.attn.q_l2_clip.*",
+    "model.llm.layers.*.attn.rel_l2_clip.*",
+    "model.llm.layers.*.attn.attn_sink_proj.*",
+    "model.llm.layers.*.attn.rel_logits_proj.*",
+]
+
+exclude = [
+    "model.llm.layers.*.mlp.experts.w13_weight_scale",
+    "model.llm.layers.*.mlp.experts.w13_weight_amax",
+    "model.llm.layers.*.mlp.experts.w13_weight_outer_scale_denominator",
+    "model.llm.layers.*.mlp.experts.w13_weight_scale_2",
+    "model.llm.layers.*.mlp.experts.w13_weight_input_scale",
+    "model.llm.layers.*.mlp.experts.w2_weight_scale",
+    "model.llm.layers.*.mlp.experts.w2_weight_amax",
+    "model.llm.layers.*.mlp.experts.w2_weight_outer_scale_denominator",
+    "model.llm.layers.*.mlp.experts.w2_weight_scale_2",
+    "model.llm.layers.*.mlp.experts.w2_weight_input_scale",
+]

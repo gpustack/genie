@@ -1,0 +1,23 @@
+[package]
+name = "genie-verify"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# The validation gate, the replay and the shadow timing all live in the
+# device layer, because they are about the device's own kernels. The tool
+# drives them and prints what they say; it holds no logic of its own.
+metal = { path = "../../crates/metal" }
+
+# The reports the tool writes and reads are JSON, so a report can be compared
+# on two machines without a bespoke parser. Both versions are already
+# resolved by the workspace lock.
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+# The workspace bans `unsafe` by default. The tool holds no device resource
+# and no raw pointer.
+[lints]
+workspace = true

@@ -1,0 +1,1501 @@
+"""Unified OpenAI-compatible HTTP benchmark runner with exclusive GPU locking."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+import fcntl
+import http.client
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import statistics
+import subprocess
+import time
+from typing import Iterator
+import uuid
+
+from .config import BenchConfig, ENGINE_REPOS, ModelSpec, VISION_SUITES
+from .engines import BuiltEngine
+from .vision import (
+    DEFAULT_VISION_FOLLOWUP_PROMPT,
+    DEFAULT_VISION_PROMPT,
+    detect_vision_capability,
+    find_mmproj_sibling,
+    is_vision_unsupported_error,
+    make_synthetic_png,
+    make_vision_messages,
+    make_vision_multiturn_messages,
+    png_to_data_url,
+)
+
+
+class VisionUnsupportedError(RuntimeError):
+    """Raised when an OpenAI server rejects multimodal image_url inputs."""
+
+
+@dataclass
+class RequestSample:
+    """Single streaming HTTP request observation."""
+
+    suite: str
+    rep: int
+    prompt_tokens: int
+    completion_tokens: int
+    ttft_ms: float
+    eof_ms: float
+    prefill_tok_s: float
+    decode_tok_s: float
+    finish_reason: str
+    text_prefix: str
+
+
+@dataclass(frozen=True)
+class BenchArm:
+    """One planned benchmark execution arm for a `(model, engine, variant)` combination."""
+
+    engine: str
+    variant: str  # "baseline" | "dflash2" | "dflash2 (always-on)" | "bundled-speculator"
+    display_name: str
+    dflash2: bool
+    model_path: Path | None
+    draft_path: Path | None = None
+    skip_reason: str | None = None
+
+
+@contextmanager
+def exclusive_lock(lock_path: Path) -> Iterator[None]:
+    """Serialize GPU benchmark runs on the host."""
+
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("w", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def free_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def make_prompt(approx_tokens: int, salt: str = "a") -> str:
+    """Deterministic coding-style prompt sized to roughly `approx_tokens` tokens."""
+
+    unit = (
+        f"fn schedule_worker_{salt}(queue_depth: usize, active_slots: usize) -> usize {{ "
+        "let budget = queue_depth.saturating_sub(active_slots); "
+        "if budget > 0 { budget.min(64) } else { 1 } }\n"
+    )
+    # ~32 tokens per unit; deterministic across engines.
+    repeats = max(1, approx_tokens // 32)
+    header = "Analyze the scheduling logic below and respond concisely with the key invariant:\n\n"
+    return header + (unit * repeats)
+
+
+MULTITURN_SIMILARITIES = (0, 20, 50, 80)
+
+
+def make_multiturn_prompts(
+    share_ratio: float,
+    *,
+    approx_tokens: int = 3900,
+    salt: str = "mt",
+    branch_salt: str | None = None,
+) -> tuple[str, str]:
+    """Build deterministic Turn-1 and Turn-2 prompts sharing `share_ratio` of Turn-1's prefix."""
+
+    if not 0.0 <= share_ratio <= 1.0:
+        raise ValueError(f"share_ratio must be in [0.0, 1.0], got {share_ratio!r}")
+
+    # Each base_unit is ~55 Qwen3.8 tokens; round down to a multiple of 10 units
+    # so 0/20/50/80% map to exact unit counts at ~approx_tokens.
+    total_units = max(10, (approx_tokens // 54 // 10) * 10)
+    shared_units = round(total_units * share_ratio)
+    divergent_units = total_units - shared_units
+
+    base_unit = (
+        f"fn schedule_worker_{salt}_base(queue_depth: usize, active_slots: usize) -> usize {{ "
+        "let budget = queue_depth.saturating_sub(active_slots); "
+        "if budget > 0 { budget.min(64) } else { 1 } }\n"
+    )
+    div_tag = branch_salt or f"{salt}_diff"
+    div_unit = (
+        f"fn schedule_worker_{div_tag}(queue_depth: usize, active_slots: usize) -> usize {{ "
+        "let budget = queue_depth.saturating_sub(active_slots); "
+        "if budget > 0 { budget.min(64) } else { 1 } }\n"
+    )
+
+    header = "Analyze the scheduling logic below and respond concisely with the key invariant:\n\n"
+    alt_header = "Review the scheduling logic below and summarize its key invariant concisely:\n\n"
+
+    turn1 = header + (base_unit * total_units)
+    if shared_units == 0:
+        turn2 = alt_header + (div_unit * total_units)
+    else:
+        turn2 = header + (base_unit * shared_units) + (div_unit * divergent_units)
+    return turn1, turn2
+
+
+def plan_arms(
+    config: BenchConfig,
+    model: ModelSpec,
+    model_paths: dict[str, Path | None],
+    draft_paths: dict[str, Path | None],
+) -> list[BenchArm]:
+    """Plan deterministic baseline and/or DFlash2 arms for `model` under `config.speculative_mode`."""
+
+    arms: list[BenchArm] = []
+    spec_mode = config.speculative_mode
+    vision_only = bool(config.suites) and all(s in VISION_SUITES for s in config.suites)
+
+    for engine in config.engines:
+        mpath = model_paths.get(engine)
+        dpath = draft_paths.get(engine)
+        cap = ENGINE_REPOS[engine].dflash2_mode
+
+        if mpath is None:
+            arms.append(
+                BenchArm(
+                    engine=engine,
+                    variant="baseline",
+                    display_name=engine,
+                    dflash2=False,
+                    model_path=None,
+                    draft_path=None,
+                    skip_reason=(
+                        model.unsupported_engine_reason(engine)
+                        or f"no {engine} model configured for {model.key}"
+                    ),
+                )
+            )
+            continue
+
+        if vision_only:
+            supported, vision_skip = detect_vision_capability(
+                engine, mpath, dry_run=config.dry_run
+            )
+            if not supported:
+                arms.append(
+                    BenchArm(
+                        engine=engine,
+                        variant="baseline",
+                        display_name=engine,
+                        dflash2=False,
+                        model_path=mpath,
+                        draft_path=None,
+                        skip_reason=vision_skip or f"{engine} does not support vision inputs",
+                    )
+                )
+                continue
+
+        if cap == "toggleable":
+            if spec_mode in ("off", "both"):
+                arms.append(
+                    BenchArm(
+                        engine=engine,
+                        variant="baseline",
+                        display_name=engine,
+                        dflash2=False,
+                        model_path=mpath,
+                        draft_path=None,
+                    )
+                )
+            if spec_mode in ("on", "both"):
+                if dpath is not None:
+                    arms.append(
+                        BenchArm(
+                            engine=engine,
+                            variant="dflash2",
+                            display_name=f"{engine}+dflash2",
+                            dflash2=True,
+                            model_path=mpath,
+                            draft_path=dpath,
+                        )
+                    )
+                else:
+                    arms.append(
+                        BenchArm(
+                            engine=engine,
+                            variant="dflash2",
+                            display_name=f"{engine}+dflash2",
+                            dflash2=True,
+                            model_path=mpath,
+                            draft_path=None,
+                            skip_reason=(
+                                model.unsupported_dflash2_reason(engine)
+                                or f"no DFlash2 drafter configured for {model.key}"
+                            ),
+                        )
+                    )
+            continue
+
+        if cap == "always-on":
+            if dpath is not None:
+                arms.append(
+                    BenchArm(
+                        engine=engine,
+                        variant="dflash2 (always-on)",
+                        display_name=f"{engine}+dflash2",
+                        dflash2=True,
+                        model_path=mpath,
+                        draft_path=dpath,
+                    )
+                )
+            else:
+                arms.append(
+                    BenchArm(
+                        engine=engine,
+                        variant="dflash2 (always-on)",
+                        display_name=f"{engine}+dflash2",
+                        dflash2=True,
+                        model_path=mpath,
+                        draft_path=None,
+                        skip_reason=(
+                            f"no DFlash2 BF16 drafter configured for {model.key} "
+                            "(Splash always requires DFlash2)"
+                        ),
+                    )
+                )
+            continue
+
+        if cap == "bundled":
+            has_bundled = spec_mode == "on" or (mpath / "speculator").is_dir()
+            arms.append(
+                BenchArm(
+                    engine=engine,
+                    variant="bundled-speculator" if has_bundled else "baseline",
+                    display_name=f"{engine} (bundled-spec)" if has_bundled else engine,
+                    dflash2=False,
+                    model_path=mpath,
+                    draft_path=None,
+                )
+            )
+            continue
+
+        # cap == "unsupported" (e.g. mlx-lm)
+        if spec_mode == "on":
+            arms.append(
+                BenchArm(
+                    engine=engine,
+                    variant="dflash2",
+                    display_name=engine,
+                    dflash2=False,
+                    model_path=mpath,
+                    draft_path=None,
+                    skip_reason=(
+                        "mlx-lm does not support DFlash2 or hybrid Qwen3.5/3.8 speculation "
+                        "(ArraysCache is non-trimmable)"
+                    ),
+                )
+            )
+        else:
+            arms.append(
+                BenchArm(
+                    engine=engine,
+                    variant="baseline",
+                    display_name=engine,
+                    dflash2=False,
+                    model_path=mpath,
+                    draft_path=None,
+                )
+            )
+
+    return arms
+
+
+def server_command(
+    engine: BuiltEngine,
+    model_path: Path,
+    port: int,
+    config: BenchConfig,
+    prefix_cache: bool = False,
+    model: ModelSpec | None = None,
+    draft_path: Path | None = None,
+    dflash2: bool = False,
+) -> tuple[list[str], str, dict[str, str]]:
+    """Build the OpenAI HTTP server launch command, served model ID, and env overrides."""
+
+    active_model = model or config.model
+    name = engine.name
+    exe = str(engine.executable)
+
+    if name == "genie":
+        cmd = [
+            exe,
+            "serve",
+            "--model",
+            str(model_path),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--context",
+            str(config.context_length),
+        ]
+        if dflash2:
+            if draft_path is None:
+                raise ValueError("genie dflash2 mode requires draft_path")
+            cmd.extend(["--speculative", str(draft_path)])
+        else:
+            cmd.append("--no-speculative")
+        if config.align_concurrency:
+            max_conc = max(1, min(max(config.concurrencies), 8))
+            cmd.extend(["--concurrency", str(max_conc)])
+        if config.genie_activation_format is not None:
+            cmd.extend(["--activation-format", config.genie_activation_format])
+        if config.genie_kv_format is not None:
+            cmd.extend(["--kv-format", config.genie_kv_format])
+        if config.genie_cached_state_format is not None:
+            cmd.extend(["--cached-state-format", config.genie_cached_state_format])
+        if config.genie_no_ane_accelerate:
+            cmd.append("--no-ane-accelerate")
+        if prefix_cache:
+            # Use Genie's shipped 32-token page size and UMA-adaptive hot/peak/session
+            # budgets rather than capping 8x concurrent multi-turn runs at 4 GiB.
+            cmd.extend([
+                "--prefix-cache-page-size",
+                "32",
+                "--prefix-cache-salt",
+                "genie-bench",
+            ])
+        else:
+            cmd.append("--no-prefix-cache")
+        env_overrides = {"GENIE_SPEC_FORCE": "1"} if (dflash2 and config.force_drafter) else {}
+        return cmd, model_path.name, env_overrides
+
+    if name == "llama.cpp":
+        max_conc = max(config.concurrencies) if config.align_concurrency else 1
+        llama_ctx = config.context_length * max_conc if config.align_concurrency else config.context_length
+        cmd = [
+            exe,
+            "-m",
+            str(model_path),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "-c",
+            str(llama_ctx),
+            "-ngl",
+            "999",
+            "-fa",
+            "on",
+        ]
+        if config.align_concurrency:
+            cmd.extend(["-np", str(max_conc)])
+        mmproj = find_mmproj_sibling(model_path)
+        if mmproj is not None:
+            cmd.extend(["--mmproj", str(mmproj)])
+        if dflash2:
+            if draft_path is None:
+                raise ValueError("llama.cpp dflash2 mode requires draft_path")
+            cmd.extend([
+                "-md",
+                str(draft_path),
+                "--spec-type",
+                "draft-dflash2",
+                "--spec-draft-n-max",
+                "7",
+                "-ngld",
+                "999",
+            ])
+        if not prefix_cache:
+            cmd.extend(["-cram", "0", "-sps", "0", "--no-context-shift"])
+        return cmd, model_path.name, {}
+
+    if name == "mlx-lm":
+        cmd = [
+            exe,
+            "--model",
+            str(model_path),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+        ]
+        if config.align_concurrency:
+            max_conc = max(config.concurrencies)
+            cmd.extend(["--decode-concurrency", str(max_conc), "--prompt-concurrency", str(max_conc)])
+        if not prefix_cache:
+            cmd.extend(["--prompt-cache-size", "0"])
+        return cmd, str(model_path), {}
+
+    if name == "mlx-dspark":
+        cmd = [
+            exe,
+            "serve",
+            "--mode",
+            "dflash" if dflash2 else "baseline",
+            "--model",
+            str(model_path),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--context-window",
+            str(config.context_length),
+        ]
+        if dflash2:
+            if draft_path is None:
+                raise ValueError("mlx-dspark dflash2 mode requires draft_path")
+            cmd.extend(["--drafter", str(draft_path), "--max-draft", "7"])
+        elif config.align_concurrency and max(config.concurrencies) > 1:
+            cmd.extend(["--max-batch", str(max(config.concurrencies))])
+        if not prefix_cache:
+            cmd.append("--no-prefix-cache")
+        return cmd, model_path.name, {}
+
+    if name == "uzu":
+        # uzu v0.7+ accepts either a Mirai registry identifier (e.g.
+        # `alibaba:qwen3.8:27b:mirai:mirai-m:4`) or a local directory.
+        model_arg = str(model_path)
+        cmd = [
+            exe,
+            "server",
+            "--model",
+            model_arg,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+        ]
+        if not prefix_cache:
+            cmd.append("--no-prefix-cache")
+        return cmd, model_path.name, {}
+
+    if name == "splash":
+        served_id = f"local/{active_model.key}"
+        cmd = [
+            exe,
+            "serve",
+            "--model",
+            served_id,
+            "--model-dir",
+            str(model_path),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--max-context",
+            str(config.context_length),
+        ]
+        if draft_path is not None:
+            cmd.extend(["--draft-model", str(draft_path)])
+        is_inkling2 = active_model.key == "inkling-2-mini"
+        if config.splash_aligned:
+            cmd.extend(["--kv-format", "bf16"])
+            if not is_inkling2:
+                cmd.extend(["--state-format", "fp32", "--cached-states", "exact"])
+            cmd.extend(["--activations", "bf16", "--verify-rows", "all"])
+        if not prefix_cache:
+            cmd.extend(["--max-cache-disk", "0"])
+        if config.align_concurrency:
+            max_conc = max(1, min(max(config.concurrencies), 8))
+            cmd.extend(["--max-concurrent-requests", str(max_conc)])
+        if config.splash_disable_ane and not is_inkling2:
+            cmd.append("--disable-ane")
+        return cmd, served_id, {}
+
+    raise ValueError(f"unsupported engine: {name}")
+
+
+def _compact_server_flags(cmd: list[str]) -> str:
+    """Return non-path server flags from `cmd` for concise alignment tables."""
+
+    path_flags = {
+        "--model",
+        "--model-dir",
+        "--draft-model",
+        "--speculative",
+        "--mmproj",
+        "--drafter",
+        "-m",
+        "-md",
+        "--host",
+        "--port",
+    }
+    out: list[str] = []
+    idx = 1
+    while idx < len(cmd):
+        tok = cmd[idx]
+        if tok in ("serve", "server"):
+            idx += 1
+            continue
+        if tok in path_flags:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            if idx + 1 < len(cmd) and not cmd[idx + 1].startswith("-"):
+                out.append(f"{tok} {cmd[idx + 1]}")
+                idx += 2
+            else:
+                out.append(tok)
+                idx += 1
+            continue
+        idx += 1
+    return " ".join(out) if out else "(factory defaults)"
+
+
+def describe_arm_alignment(
+    engine_name: str,
+    model_key: str,
+    cmd: list[str],
+    config: BenchConfig,
+    prefix_cache: bool,
+) -> dict[str, str]:
+    """Summarize resolved precision, acceleration, cache, and concurrency alignment."""
+
+    is_inkling2 = model_key == "inkling-2-mini"
+    max_conc = max(config.concurrencies) if config.concurrencies else config.concurrency
+    prefix_str = "on" if prefix_cache else "off"
+
+    if engine_name == "genie":
+        kv = config.genie_kv_format or "bf16"
+        act = config.genie_activation_format or "bf16"
+        cached_state = "n/a" if is_inkling2 else (config.genie_cached_state_format or "exact")
+        state_desc = "n/a" if is_inkling2 else f"fp32 live / {cached_state} cached"
+        ane = (
+            "off (--no-ane-accelerate)"
+            if config.genie_no_ane_accelerate
+            else ("off (sparse-MoE)" if is_inkling2 else "auto (Apple9+ Roofline)")
+        )
+        conc = str(max(1, min(max_conc, 8))) if config.align_concurrency else "default (8)"
+        if kv == "bf16" and act == "bf16" and cached_state in ("exact", "n/a"):
+            basis = "factory (bf16 KV / bf16 act" + (
+                " / GPU-only)" if config.genie_no_ane_accelerate else ")"
+            )
+        elif kv == "int8" and act == "int8" and cached_state in ("int8", "n/a"):
+            basis = (
+                "splash config (int8 KV / int8 W4A8 act)"
+                if is_inkling2
+                else "splash config (int8 KV / int8 W4A8 act / int8 cached state)"
+            )
+        else:
+            parts = [f"{kv} KV", f"{act} act"]
+            if not is_inkling2:
+                parts.append(f"{cached_state} cached state")
+            if config.genie_no_ane_accelerate:
+                parts.append("GPU-only")
+            basis = f"custom ({' / '.join(parts)})"
+        return {
+            "config_basis": basis,
+            "kv_format": kv,
+            "state_format": state_desc,
+            "activation_format": act,
+            "verify_rows": "adaptive",
+            "ane": ane,
+            "prefix_cache": prefix_str,
+            "concurrency": conc,
+            "flags": _compact_server_flags(cmd),
+        }
+
+    if engine_name == "splash":
+        kv = "bf16" if config.splash_aligned else "int8"
+        act = "bf16" if config.splash_aligned else "auto (W4A8 on M5+)"
+        verify = "all" if config.splash_aligned else "auto"
+        if is_inkling2:
+            state_desc = "n/a"
+            ane = "off (sparse-MoE)"
+        else:
+            state_desc = "fp32 live / exact cached" if config.splash_aligned else "fp32 live / int8 cached"
+            ane = "off (--disable-ane)" if config.splash_disable_ane else "auto"
+        conc = str(max(1, min(max_conc, 8))) if config.align_concurrency else "default (4)"
+        if config.splash_aligned and (config.splash_disable_ane or is_inkling2):
+            basis = (
+                "genie config (bf16 KV / bf16 act / verify-rows all / GPU-only)"
+                if is_inkling2
+                else "genie config (bf16 KV / fp32 state / exact cached / bf16 act / verify-rows all / GPU-only)"
+            )
+        elif config.splash_aligned:
+            basis = "aligned precision + ANE (bf16 KV / bf16 act / verify-rows all / ANE auto)"
+        elif config.splash_disable_ane and not is_inkling2:
+            basis = "factory + GPU-only (int8 KV / auto W4A8 / int8 cached / auto rows / GPU-only)"
+        else:
+            basis = (
+                "factory (int8 KV / auto W4A8 / auto rows)"
+                if is_inkling2
+                else "factory (int8 KV / auto W4A8 / int8 cached / auto rows / ANE auto)"
+            )
+        return {
+            "config_basis": basis,
+            "kv_format": kv,
+            "state_format": state_desc,
+            "activation_format": act,
+            "verify_rows": verify,
+            "ane": ane,
+            "prefix_cache": prefix_str if prefix_cache else "disk off (--max-cache-disk 0)",
+            "concurrency": conc,
+            "flags": _compact_server_flags(cmd),
+        }
+
+    repo = ENGINE_REPOS.get(engine_name)
+    kv_default = repo.kv_cache_default if repo else "unknown"
+    conc_default = repo.default_concurrency if repo else "unknown"
+    conc = str(max_conc) if (config.align_concurrency and engine_name in ("llama.cpp", "mlx-lm", "mlx-dspark")) else conc_default
+    return {
+        "config_basis": f"factory ({kv_default})",
+        "kv_format": kv_default,
+        "state_format": "default",
+        "activation_format": "default",
+        "verify_rows": "default",
+        "ane": "off",
+        "prefix_cache": prefix_str,
+        "concurrency": conc,
+        "flags": _compact_server_flags(cmd),
+    }
+
+
+def wait_server_ready(port: int, proc: subprocess.Popen, timeout_s: float) -> str | None:
+    """Poll GET /v1/models until HTTP 200 and return the advertised model id if present."""
+
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"engine server exited early with status {proc.returncode}")
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+            conn.request("GET", "/v1/models")
+            resp = conn.getresponse()
+            body = resp.read()
+            conn.close()
+            if resp.status == 200:
+                try:
+                    data = json.loads(body.decode("utf-8"))
+                    items = data.get("data") or []
+                    if items and isinstance(items[0], dict) and "id" in items[0]:
+                        return str(items[0]["id"])
+                except (ValueError, KeyError, TypeError):
+                    pass
+                return None
+        except OSError:
+            pass
+        time.sleep(0.25)
+    raise TimeoutError(f"server on 127.0.0.1:{port} did not become ready within {timeout_s:.0f}s")
+
+
+def sample_rss_kib(pid: int) -> int:
+    """Return total RSS in KiB for `pid` plus all descendant processes (0 if exited)."""
+
+    try:
+        out = subprocess.check_output(
+            ["ps", "-eo", "pid=,ppid=,rss="], text=True, stderr=subprocess.DEVNULL
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return 0
+
+    rss_by_pid: dict[int, int] = {}
+    children: dict[int, list[int]] = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        try:
+            proc_pid = int(parts[0])
+            parent_pid = int(parts[1])
+            rss_kib = int(parts[2])
+        except ValueError:
+            continue
+        rss_by_pid[proc_pid] = rss_kib
+        children.setdefault(parent_pid, []).append(proc_pid)
+
+    if pid not in rss_by_pid:
+        return 0
+
+    total_kib = 0
+    stack = [pid]
+    visited: set[int] = set()
+    while stack:
+        curr = stack.pop()
+        if curr in visited:
+            continue
+        visited.add(curr)
+        total_kib += rss_by_pid.get(curr, 0)
+        stack.extend(children.get(curr, ()))
+    return total_kib
+
+
+def send_chat_stream(
+    port: int,
+    model_id: str,
+    prompt: str,
+    max_tokens: int,
+    timeout_s: float,
+    suite: str,
+    rep: int,
+    *,
+    include_usage: bool = False,
+    cache_salt: str | None = None,
+    messages: list[dict] | None = None,
+) -> RequestSample:
+    """Send one streaming POST /v1/chat/completions and time TTFT and EOF."""
+
+    body_obj: dict = {
+        "model": model_id,
+        "messages": messages if messages is not None else [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+        "stream": True,
+    }
+    if include_usage:
+        body_obj["stream_options"] = {"include_usage": True}
+    if cache_salt:
+        body_obj["cache_salt"] = cache_salt
+    payload = json.dumps(body_obj).encode("utf-8")
+
+    resp = None
+    conn = None
+    t_start = 0
+    for attempt in range(4):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout_s)
+        t_start = time.monotonic_ns()
+        try:
+            conn.request(
+                "POST",
+                "/v1/chat/completions",
+                body=payload,
+                headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+            )
+            resp = conn.getresponse()
+            break
+        except (BrokenPipeError, ConnectionResetError, ConnectionRefusedError, http.client.RemoteDisconnected):
+            conn.close()
+            if attempt == 3:
+                raise
+            time.sleep(0.02 * (attempt + 1))
+    assert conn is not None and resp is not None
+    if resp.status != 200:
+        err = resp.read().decode("utf-8", errors="replace")
+        conn.close()
+        if messages is not None and is_vision_unsupported_error(resp.status, err):
+            raise VisionUnsupportedError(
+                f"HTTP {resp.status} vision unsupported from /v1/chat/completions: {err[:300]}"
+            )
+        raise RuntimeError(f"HTTP {resp.status} from /v1/chat/completions: {err[:300]}")
+
+    t_first: int | None = None
+    chunks: list[str] = []
+    prompt_tokens = 0
+    completion_tokens = 0
+    finish_reason = ""
+
+    while True:
+        raw_line = resp.readline()
+        if not raw_line:
+            break
+        line = raw_line.decode("utf-8", errors="replace").strip()
+        if not line.startswith("data:"):
+            continue
+        data_str = line[5:].strip()
+        if data_str == "[DONE]":
+            break
+        try:
+            event = json.loads(data_str)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("error"):
+            err_obj = event["error"]
+            err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+            conn.close()
+            if messages is not None and is_vision_unsupported_error(400, str(err_msg)):
+                raise VisionUnsupportedError(f"SSE vision unsupported: {str(err_msg)[:300]}")
+            raise RuntimeError(f"SSE error from /v1/chat/completions: {str(err_msg)[:300]}")
+        usage = event.get("usage")
+        if isinstance(usage, dict):
+            prompt_tokens = int(usage.get("prompt_tokens") or prompt_tokens)
+            completion_tokens = int(usage.get("completion_tokens") or completion_tokens)
+        choices = event.get("choices") or []
+        if choices and isinstance(choices[0], dict):
+            choice = choices[0]
+            if choice.get("finish_reason"):
+                finish_reason = str(choice["finish_reason"])
+            delta = choice.get("delta") or {}
+            piece = (
+                delta.get("content")
+                or delta.get("reasoning_content")
+                or delta.get("reasoning")
+                or ""
+            )
+            if piece:
+                if t_first is None:
+                    t_first = time.monotonic_ns()
+                chunks.append(str(piece))
+
+    t_eof = time.monotonic_ns()
+    conn.close()
+
+    if t_first is None:
+        t_first = t_eof
+    ttft_ms = (t_first - t_start) / 1e6
+    eof_ms = (t_eof - t_start) / 1e6
+    if completion_tokens == 0:
+        completion_tokens = len(chunks)
+    if prompt_tokens == 0:
+        prompt_tokens = max(1, len(prompt) // 4)
+
+    prefill_tok_s = (prompt_tokens / (ttft_ms / 1000.0)) if ttft_ms > 0 else 0.0
+    decode_s = max(0.0, (eof_ms - ttft_ms) / 1000.0)
+    decode_tok_s = ((completion_tokens - 1) / decode_s) if completion_tokens > 1 and decode_s > 0 else 0.0
+
+    return RequestSample(
+        suite=suite,
+        rep=rep,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        ttft_ms=round(ttft_ms, 3),
+        eof_ms=round(eof_ms, 3),
+        prefill_tok_s=round(prefill_tok_s, 2),
+        decode_tok_s=round(decode_tok_s, 2),
+        finish_reason=finish_reason or "unknown",
+        text_prefix="".join(chunks)[:120],
+    )
+
+
+def _stop_server(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    proc.send_signal(signal.SIGTERM)
+    try:
+        proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+def _safe_log_slug(text: str) -> str:
+    cleaned = []
+    for ch in text:
+        if ch.isalnum() or ch in ("-", "_", "."):
+            cleaned.append(ch)
+        elif ch == "+":
+            cleaned.append("-plus-")
+        elif ch in (" ", "/"):
+            cleaned.append("-")
+    return "".join(cleaned).strip("-") or "arm"
+
+
+def benchmark_engine(
+    engine: BuiltEngine,
+    model_path: Path | None,
+    config: BenchConfig,
+    log_dir: Path,
+    model: ModelSpec | None = None,
+    arm: BenchArm | None = None,
+) -> dict:
+    """Launch one engine server arm, execute requested suites, and return structured metrics."""
+
+    active_model = model or config.model
+    active_arm = arm or BenchArm(
+        engine=engine.name,
+        variant="baseline",
+        display_name=engine.name,
+        dflash2=False,
+        model_path=model_path,
+        draft_path=None,
+    )
+
+    repo_meta = ENGINE_REPOS.get(engine.name)
+    row_base = {
+        "model": active_model.key,
+        "model_display_name": active_model.display_name,
+        "engine": engine.name,
+        "variant": active_arm.variant,
+        "display_name": active_arm.display_name,
+        "dflash2": active_arm.dflash2,
+        "git_sha": engine.git_sha,
+        "version": engine.version_text,
+        "kv_cache": repo_meta.kv_cache_default if repo_meta else "unknown",
+        "default_concurrency": repo_meta.default_concurrency if repo_meta else "unknown",
+        "align_concurrency": config.align_concurrency,
+        "model_path": str(model_path) if model_path is not None else None,
+        "draft_path": str(active_arm.draft_path) if active_arm.draft_path is not None else None,
+    }
+
+    if active_arm.skip_reason:
+        print(f"[bench] skipping ({active_model.key}) {active_arm.display_name}: {active_arm.skip_reason}")
+        return {
+            **row_base,
+            "status": "skipped",
+            "skip_reason": active_arm.skip_reason,
+            "metrics": {},
+            "samples": [],
+        }
+
+    if model_path is None:
+        reason = f"no model path resolved for {engine.name} ({active_model.key})"
+        print(f"[bench] skipping ({active_model.key}) {active_arm.display_name}: {reason}")
+        return {
+            **row_base,
+            "status": "skipped",
+            "skip_reason": reason,
+            "metrics": {},
+            "samples": [],
+        }
+
+    if config.prefix_cache_mode == "on":
+        need_prefix_cache = True
+    elif config.prefix_cache_mode == "off":
+        need_prefix_cache = False
+    else:
+        need_prefix_cache = any(
+            s in config.suites for s in ("cached", "multiturn", "vision")
+        )
+    vision_only = bool(config.suites) and all(s in VISION_SUITES for s in config.suites)
+    if config.dry_run:
+        cmd, _, env_overrides = server_command(
+            engine,
+            model_path,
+            8000,
+            config,
+            prefix_cache=need_prefix_cache,
+            model=active_model,
+            draft_path=active_arm.draft_path,
+            dflash2=active_arm.dflash2,
+        )
+        alignment = describe_arm_alignment(
+            engine.name, active_model.key, cmd, config, need_prefix_cache
+        )
+        env_prefix = " ".join(f"{k}={v}" for k, v in env_overrides.items())
+        rendered = f"{env_prefix} {' '.join(cmd)}".strip()
+        print(f"[bench] [dry-run] ({active_model.key}) {active_arm.display_name} $ {rendered}")
+        return {
+            **row_base,
+            "config_basis": alignment["config_basis"],
+            "alignment": alignment,
+            "server_cmd": cmd,
+            "status": "dry-run",
+            "skip_reason": None,
+            "metrics": {},
+            "samples": [],
+        }
+
+    log_dir.mkdir(parents=True, exist_ok=True)
+    port = free_loopback_port()
+    cmd, default_model_id, env_overrides = server_command(
+        engine,
+        model_path,
+        port,
+        config,
+        prefix_cache=need_prefix_cache,
+        model=active_model,
+        draft_path=active_arm.draft_path,
+        dflash2=active_arm.dflash2,
+    )
+    alignment = describe_arm_alignment(
+        engine.name, active_model.key, cmd, config, need_prefix_cache
+    )
+    log_name = f"{_safe_log_slug(active_model.key)}-{_safe_log_slug(active_arm.display_name)}-server.log"
+    log_path = log_dir / log_name
+    proc_env = {**os.environ, **env_overrides} if env_overrides else None
+
+    samples: list[RequestSample] = []
+    metrics: dict[str, float | int | str] = {}
+    peak_rss_kib = 0
+
+    with log_path.open("w", encoding="utf-8") as log_file:
+        print(f"[bench] starting ({active_model.key}) {active_arm.display_name} on 127.0.0.1:{port}")
+        proc = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT, env=proc_env)
+        try:
+            advertised = wait_server_ready(port, proc, config.ready_timeout_s)
+            model_id = advertised or default_model_id
+
+            include_usage = engine.name in ("mlx-lm", "mlx-dspark", "splash")
+            use_cache_salt = (engine.name == "splash") and (not need_prefix_cache)
+
+            def _next_salt() -> str | None:
+                return f"bench-{uuid.uuid4().hex}" if use_cache_salt else None
+
+            # Warmup request (excluded from summary metrics)
+            send_chat_stream(
+                port,
+                model_id,
+                "Warmup: reply with OK.",
+                4,
+                config.request_timeout_s,
+                "warmup",
+                0,
+                include_usage=include_usage,
+                cache_salt=_next_salt(),
+            )
+            peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+
+            if "prefill" in config.suites:
+                for length in config.prefill_lengths:
+                    ttfts: list[float] = []
+                    rates: list[float] = []
+                    for rep in range(1, config.reps + 1):
+                        # Unique salt per rep avoids accidental prefix-cache hit during cold prefill.
+                        prompt = make_prompt(length, salt=f"p{length}r{rep}")
+                        sample = send_chat_stream(
+                            port,
+                            model_id,
+                            prompt,
+                            1,
+                            config.request_timeout_s,
+                            f"prefill_{length}",
+                            rep,
+                            include_usage=include_usage,
+                            cache_salt=_next_salt(),
+                        )
+                        samples.append(sample)
+                        ttfts.append(sample.ttft_ms)
+                        rates.append(sample.prefill_tok_s)
+                        peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                    metrics[f"prefill_{length}_ttft_ms"] = round(statistics.median(ttfts), 2)
+                    metrics[f"prefill_{length}_tok_s"] = round(statistics.median(rates), 2)
+
+            if "decode" in config.suites:
+                dec_rates: list[float] = []
+                dec_ttfts: list[float] = []
+                prompt = (
+                    "Explain how an asynchronous work-stealing runtime schedules tasks across worker threads, "
+                    "including wakeups, timer wheels, and tradeoffs."
+                )
+                for rep in range(1, config.reps + 1):
+                    sample = send_chat_stream(
+                        port,
+                        model_id,
+                        prompt,
+                        config.decode_tokens,
+                        config.request_timeout_s,
+                        "decode",
+                        rep,
+                        include_usage=include_usage,
+                        cache_salt=_next_salt(),
+                    )
+                    samples.append(sample)
+                    dec_rates.append(sample.decode_tok_s)
+                    dec_ttfts.append(sample.ttft_ms)
+                    peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                metrics["decode_tok_s"] = round(statistics.median(dec_rates), 2)
+                metrics["decode_ttft_ms"] = round(statistics.median(dec_ttfts), 2)
+                metrics["decode_greedy_prefix"] = samples[-1].text_prefix if samples else ""
+
+            if "cached" in config.suites:
+                prompt = make_prompt(config.cached_prompt_tokens, salt="cached_replay")
+                # Prime cache once, then measure replay TTFT.
+                send_chat_stream(
+                    port,
+                    model_id,
+                    prompt,
+                    1,
+                    config.request_timeout_s,
+                    "cached_prime",
+                    0,
+                    include_usage=include_usage,
+                )
+                cached_ttfts: list[float] = []
+                for rep in range(1, config.reps + 1):
+                    sample = send_chat_stream(
+                        port,
+                        model_id,
+                        prompt + f"\nFollow-up {rep}: reply OK.",
+                        1,
+                        config.request_timeout_s,
+                        "cached",
+                        rep,
+                        include_usage=include_usage,
+                    )
+                    samples.append(sample)
+                    cached_ttfts.append(sample.ttft_ms)
+                    peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                metrics["cached_ttft_ms"] = round(statistics.median(cached_ttfts), 2)
+
+            if "concurrent" in config.suites:
+                for n in config.concurrencies:
+                    prompts = [
+                        f"Write a short explanation of algorithm #{i} for scheduling parallel tasks."
+                        for i in range(n)
+                    ]
+                    t0 = time.monotonic()
+                    with ThreadPoolExecutor(max_workers=n) as pool:
+                        futs = [
+                            pool.submit(
+                                send_chat_stream,
+                                port,
+                                model_id,
+                                prompts[i],
+                                config.decode_tokens,
+                                config.request_timeout_s,
+                                f"concurrent_{n}",
+                                i + 1,
+                                include_usage=include_usage,
+                                cache_salt=_next_salt(),
+                            )
+                            for i in range(n)
+                        ]
+                        conc_samples = [f.result() for f in futs]
+                    wall = max(1e-6, time.monotonic() - t0)
+                    samples.extend(conc_samples)
+                    total_out = sum(s.completion_tokens for s in conc_samples)
+                    metrics[f"concurrent_{n}_agg_tok_s"] = round(total_out / wall, 2)
+                    metrics[f"concurrent_{n}_p50_ms"] = round(
+                        statistics.median(s.eof_ms for s in conc_samples), 2
+                    )
+                    peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+
+            if "multiturn" in config.suites:
+                mt_conc = 8
+                for pct in MULTITURN_SIMILARITIES:
+                    rates_1x: list[float] = []
+                    for rep in range(1, config.reps + 1):
+                        salt = f"mt_{pct}_1x_r{rep}"
+                        turn1, turn2 = make_multiturn_prompts(pct / 100.0, salt=salt)
+                        send_chat_stream(
+                            port,
+                            model_id,
+                            turn1,
+                            1,
+                            config.request_timeout_s,
+                            f"multiturn_{pct}_1x_prime",
+                            rep,
+                            include_usage=include_usage,
+                        )
+                        sample = send_chat_stream(
+                            port,
+                            model_id,
+                            turn2,
+                            1,
+                            config.request_timeout_s,
+                            f"multiturn_{pct}_1x",
+                            rep,
+                            include_usage=include_usage,
+                        )
+                        samples.append(sample)
+                        rates_1x.append(sample.prefill_tok_s)
+                        peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                    metrics[f"multiturn_{pct}_1x_tok_s"] = round(statistics.median(rates_1x), 2)
+
+                    rates_8x: list[float] = []
+                    walls_8x: list[float] = []
+                    for rep in range(1, config.reps + 1):
+                        salt = f"mt_{pct}_8x_r{rep}"
+                        turn1, _ = make_multiturn_prompts(pct / 100.0, salt=salt)
+                        send_chat_stream(
+                            port,
+                            model_id,
+                            turn1,
+                            1,
+                            config.request_timeout_s,
+                            f"multiturn_{pct}_8x_prime",
+                            rep,
+                            include_usage=include_usage,
+                        )
+                        turn2_prompts = [
+                            make_multiturn_prompts(
+                                pct / 100.0, salt=salt, branch_salt=f"{salt}_b{i}"
+                            )[1]
+                            for i in range(mt_conc)
+                        ]
+                        t0 = time.monotonic()
+                        with ThreadPoolExecutor(max_workers=mt_conc) as pool:
+                            futs = [
+                                pool.submit(
+                                    send_chat_stream,
+                                    port,
+                                    model_id,
+                                    turn2_prompts[i],
+                                    1,
+                                    config.request_timeout_s,
+                                    f"multiturn_{pct}_8x",
+                                    i + 1,
+                                    include_usage=include_usage,
+                                )
+                                for i in range(mt_conc)
+                            ]
+                            mt_samples = [f.result() for f in futs]
+                        wall = max(1e-6, time.monotonic() - t0)
+                        samples.extend(mt_samples)
+                        total_prompt_tok = sum(s.prompt_tokens for s in mt_samples)
+                        rates_8x.append(total_prompt_tok / wall)
+                        walls_8x.append(wall)
+                        peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                    metrics[f"multiturn_{pct}_8x_tok_s"] = round(statistics.median(rates_8x), 2)
+                    metrics[f"multiturn_{pct}_8x_wall_s"] = round(statistics.median(walls_8x), 2)
+
+            vision_skipped_reason: str | None = None
+            if "vision" in config.suites or "vision_concurrent" in config.suites:
+                w, h = config.vision_size
+                metrics["vision_size"] = f"{w}x{h}"
+                metrics["vision_prefix_cache"] = "on" if need_prefix_cache else "off"
+
+                def _cold_vision_salt() -> str | None:
+                    return f"bench-{uuid.uuid4().hex}" if engine.name == "splash" else None
+
+                try:
+                    if "vision" in config.suites:
+                        # 1. Cold single-stream (conc=1) with unique pixel salt per rep
+                        cold_ttfts: list[float] = []
+                        cold_eofs: list[float] = []
+                        cold_dec_rates: list[float] = []
+                        cold_prompt_toks: list[int] = []
+                        last_cold_prefix = ""
+                        for rep in range(1, config.reps + 1):
+                            png_url = png_to_data_url(
+                                make_synthetic_png(w, h, salt=f"vcold_{w}x{h}_r{rep}")
+                            )
+                            msgs = make_vision_messages(png_url, DEFAULT_VISION_PROMPT)
+                            sample = send_chat_stream(
+                                port,
+                                model_id,
+                                DEFAULT_VISION_PROMPT,
+                                config.vision_max_tokens,
+                                config.request_timeout_s,
+                                "vision_cold",
+                                rep,
+                                include_usage=include_usage,
+                                cache_salt=_cold_vision_salt(),
+                                messages=msgs,
+                            )
+                            samples.append(sample)
+                            cold_ttfts.append(sample.ttft_ms)
+                            cold_eofs.append(sample.eof_ms)
+                            cold_dec_rates.append(sample.decode_tok_s)
+                            cold_prompt_toks.append(sample.prompt_tokens)
+                            last_cold_prefix = sample.text_prefix
+                            peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                        metrics["vision_prompt_tokens"] = int(statistics.median(cold_prompt_toks))
+                        metrics["vision_cold_ttft_ms"] = round(statistics.median(cold_ttfts), 2)
+                        metrics["vision_cold_eof_ms"] = round(statistics.median(cold_eofs), 2)
+                        metrics["vision_decode_tok_s"] = round(statistics.median(cold_dec_rates), 2)
+                        metrics["vision_greedy_prefix"] = last_cold_prefix
+
+                        # 2. Multi-turn same-image reuse (conc=1)
+                        t1_ttfts: list[float] = []
+                        t2_ttfts: list[float] = []
+                        t2_dec_rates: list[float] = []
+                        for rep in range(1, config.reps + 1):
+                            reuse_url = png_to_data_url(
+                                make_synthetic_png(w, h, salt=f"vreuse_{w}x{h}_r{rep}")
+                            )
+                            t1_msgs = make_vision_messages(reuse_url, DEFAULT_VISION_PROMPT)
+                            t1_sample = send_chat_stream(
+                                port,
+                                model_id,
+                                DEFAULT_VISION_PROMPT,
+                                min(32, config.vision_max_tokens),
+                                config.request_timeout_s,
+                                "vision_reuse_t1",
+                                rep,
+                                include_usage=include_usage,
+                                messages=t1_msgs,
+                            )
+                            samples.append(t1_sample)
+                            t1_ttfts.append(t1_sample.ttft_ms)
+                            t1_reply = t1_sample.text_prefix or "Four colored quadrants with a white center square."
+                            t2_msgs = make_vision_multiturn_messages(
+                                reuse_url,
+                                DEFAULT_VISION_PROMPT,
+                                t1_reply,
+                                DEFAULT_VISION_FOLLOWUP_PROMPT,
+                            )
+                            t2_sample = send_chat_stream(
+                                port,
+                                model_id,
+                                DEFAULT_VISION_FOLLOWUP_PROMPT,
+                                config.vision_max_tokens,
+                                config.request_timeout_s,
+                                "vision_reuse_t2",
+                                rep,
+                                include_usage=include_usage,
+                                messages=t2_msgs,
+                            )
+                            samples.append(t2_sample)
+                            t2_ttfts.append(t2_sample.ttft_ms)
+                            t2_dec_rates.append(t2_sample.decode_tok_s)
+                            peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                        med_t1 = statistics.median(t1_ttfts)
+                        med_t2 = statistics.median(t2_ttfts)
+                        metrics["vision_reuse_t1_ttft_ms"] = round(med_t1, 2)
+                        metrics["vision_reuse_t2_ttft_ms"] = round(med_t2, 2)
+                        metrics["vision_reuse_decode_tok_s"] = round(
+                            statistics.median(t2_dec_rates), 2
+                        )
+                        metrics["vision_reuse_speedup_x"] = (
+                            round(med_t1 / med_t2, 2) if med_t2 > 0 else 0.0
+                        )
+
+                    if "vision_concurrent" in config.suites:
+                        for n in config.concurrencies:
+                            p50_ttfts: list[float] = []
+                            max_ttfts: list[float] = []
+                            walls: list[float] = []
+                            agg_rates: list[float] = []
+                            last_prefix = ""
+                            for rep in range(1, config.reps + 1):
+                                # Pre-build distinct salted PNGs outside the timed window
+                                batch_msgs = [
+                                    make_vision_messages(
+                                        png_to_data_url(
+                                            make_synthetic_png(
+                                                w, h, salt=f"vconc_{n}_{w}x{h}_r{rep}_i{i}"
+                                            )
+                                        ),
+                                        f"{DEFAULT_VISION_PROMPT} (Request #{i + 1})",
+                                    )
+                                    for i in range(n)
+                                ]
+                                t0 = time.monotonic()
+                                with ThreadPoolExecutor(max_workers=n) as pool:
+                                    futs = [
+                                        pool.submit(
+                                            send_chat_stream,
+                                            port,
+                                            model_id,
+                                            DEFAULT_VISION_PROMPT,
+                                            config.vision_max_tokens,
+                                            config.request_timeout_s,
+                                            f"vision_concurrent_{n}",
+                                            i + 1,
+                                            include_usage=include_usage,
+                                            cache_salt=_cold_vision_salt(),
+                                            messages=batch_msgs[i],
+                                        )
+                                        for i in range(n)
+                                    ]
+                                    vc_samples = [f.result() for f in futs]
+                                wall = max(1e-6, time.monotonic() - t0)
+                                samples.extend(vc_samples)
+                                total_out = sum(s.completion_tokens for s in vc_samples)
+                                p50_ttfts.append(statistics.median(s.ttft_ms for s in vc_samples))
+                                max_ttfts.append(max(s.ttft_ms for s in vc_samples))
+                                walls.append(wall)
+                                agg_rates.append(total_out / wall)
+                                last_prefix = vc_samples[0].text_prefix if vc_samples else ""
+                                peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                            metrics[f"vision_conc_{n}_ttft_p50_ms"] = round(
+                                statistics.median(p50_ttfts), 2
+                            )
+                            metrics[f"vision_conc_{n}_ttft_max_ms"] = round(
+                                statistics.median(max_ttfts), 2
+                            )
+                            metrics[f"vision_conc_{n}_wall_s"] = round(
+                                statistics.median(walls), 2
+                            )
+                            metrics[f"vision_conc_{n}_agg_tok_s"] = round(
+                                statistics.median(agg_rates), 2
+                            )
+                            metrics[f"vision_conc_{n}_greedy_prefix"] = last_prefix
+
+                            # When prefix cache is ON, also measure concurrent same-image reuse
+                            if need_prefix_cache:
+                                rp50s: list[float] = []
+                                rmaxs: list[float] = []
+                                rwalls: list[float] = []
+                                raggs: list[float] = []
+                                for rep in range(1, config.reps + 1):
+                                    shared_url = png_to_data_url(
+                                        make_synthetic_png(
+                                            w, h, salt=f"vreuse_conc_{n}_{w}x{h}_r{rep}"
+                                        )
+                                    )
+                                    t1_sample = send_chat_stream(
+                                        port,
+                                        model_id,
+                                        DEFAULT_VISION_PROMPT,
+                                        min(32, config.vision_max_tokens),
+                                        config.request_timeout_s,
+                                        f"vision_reuse_conc_{n}_prime",
+                                        rep,
+                                        include_usage=include_usage,
+                                        messages=make_vision_messages(
+                                            shared_url, DEFAULT_VISION_PROMPT
+                                        ),
+                                    )
+                                    samples.append(t1_sample)
+                                    t1_reply = (
+                                        t1_sample.text_prefix
+                                        or "Four colored quadrants with a white center square."
+                                    )
+                                    t2_batch = [
+                                        make_vision_multiturn_messages(
+                                            shared_url,
+                                            DEFAULT_VISION_PROMPT,
+                                            t1_reply,
+                                            f"{DEFAULT_VISION_FOLLOWUP_PROMPT} (Branch #{i + 1})",
+                                        )
+                                        for i in range(n)
+                                    ]
+                                    t0 = time.monotonic()
+                                    with ThreadPoolExecutor(max_workers=n) as pool:
+                                        futs = [
+                                            pool.submit(
+                                                send_chat_stream,
+                                                port,
+                                                model_id,
+                                                DEFAULT_VISION_FOLLOWUP_PROMPT,
+                                                config.vision_max_tokens,
+                                                config.request_timeout_s,
+                                                f"vision_reuse_conc_{n}",
+                                                i + 1,
+                                                include_usage=include_usage,
+                                                messages=t2_batch[i],
+                                            )
+                                            for i in range(n)
+                                        ]
+                                        vr_samples = [f.result() for f in futs]
+                                    wall = max(1e-6, time.monotonic() - t0)
+                                    samples.extend(vr_samples)
+                                    total_out = sum(s.completion_tokens for s in vr_samples)
+                                    rp50s.append(statistics.median(s.ttft_ms for s in vr_samples))
+                                    rmaxs.append(max(s.ttft_ms for s in vr_samples))
+                                    rwalls.append(wall)
+                                    raggs.append(total_out / wall)
+                                    peak_rss_kib = max(peak_rss_kib, sample_rss_kib(proc.pid))
+                                metrics[f"vision_reuse_conc_{n}_ttft_p50_ms"] = round(
+                                    statistics.median(rp50s), 2
+                                )
+                                metrics[f"vision_reuse_conc_{n}_ttft_max_ms"] = round(
+                                    statistics.median(rmaxs), 2
+                                )
+                                metrics[f"vision_reuse_conc_{n}_wall_s"] = round(
+                                    statistics.median(rwalls), 2
+                                )
+                                metrics[f"vision_reuse_conc_{n}_agg_tok_s"] = round(
+                                    statistics.median(raggs), 2
+                                )
+                except VisionUnsupportedError as exc:
+                    vision_skipped_reason = str(exc)
+                    metrics["vision_skip_reason"] = vision_skipped_reason
+                    print(
+                        f"[bench] skipping vision suites for ({active_model.key}) "
+                        f"{active_arm.display_name}: {vision_skipped_reason}"
+                    )
+
+            metrics["peak_rss_gib"] = round(peak_rss_kib / (1024 * 1024), 2)
+            if vision_only and vision_skipped_reason is not None:
+                status = "skipped"
+                error_reason = vision_skipped_reason
+            else:
+                status = "ok"
+                error_reason = None
+        except Exception as exc:
+            status = "error"
+            error_reason = f"{type(exc).__name__}: {exc}"
+            print(f"[bench] ERROR ({active_model.key}) {active_arm.display_name}: {error_reason}")
+        finally:
+            _stop_server(proc)
+
+    if status == "error" and log_path.is_file():
+        tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]
+        if tail:
+            print(f"[bench] --- last log lines ({log_path.name}) ---")
+            for line in tail:
+                print(f"[bench]   {line}")
+
+    return {
+        **row_base,
+        "config_basis": alignment["config_basis"],
+        "alignment": alignment,
+        "server_cmd": cmd,
+        "status": status,
+        "skip_reason": error_reason,
+        "metrics": metrics,
+        "samples": [asdict(s) for s in samples],
+    }

@@ -1,0 +1,1830 @@
+"""Unit tests for the cross-engine & DFlash2 benchmark suite."""
+
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+from bench.config import BenchConfig, BenchPaths, ENGINE_REPOS, MODEL_CATALOG
+from bench.engines import BuiltEngine, build_splash
+from bench.models import (
+    is_dflash2_dir_ready,
+    is_dflash2_gguf_ready,
+    is_genie_ready,
+    is_gguf_ready,
+    is_mlx_ready,
+    prepare_drafts,
+    prepare_models,
+)
+from bench.report import (
+    compute_dflash2_comparisons,
+    compute_greedy_agreement,
+    render_markdown,
+    render_multi_model_markdown,
+    write_outputs,
+)
+from bench.runner import (
+    VisionUnsupportedError,
+    benchmark_engine,
+    detect_vision_capability,
+    make_multiturn_prompts,
+    make_prompt,
+    make_synthetic_png,
+    make_vision_messages,
+    make_vision_multiturn_messages,
+    plan_arms,
+    png_to_data_url,
+    sample_rss_kib,
+    send_chat_stream,
+    server_command,
+)
+from bench.vision import is_vision_unsupported_error, parse_vision_size
+from run import main as bench_main, parse_config
+
+
+class _MockOpenAIHandler(BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args) -> None:  # noqa: A002
+        return
+
+    def do_GET(self) -> None:  # noqa: N802
+        if self.path == "/v1/models":
+            body = json.dumps({"data": [{"id": "mock-model"}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def do_POST(self) -> None:  # noqa: N802
+        length = int(self.headers.get("Content-Length", "0"))
+        req = json.loads(self.rfile.read(length).decode("utf-8"))
+        max_tokens = int(req.get("max_tokens", 1))
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+
+        tokens = ["OK"] if max_tokens == 1 else ["Hello", " world", " from", " mock"]
+        for tok in tokens[:max_tokens]:
+            chunk = {"choices": [{"delta": {"content": tok}, "finish_reason": None}]}
+            self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+            self.wfile.flush()
+
+        final = {
+            "choices": [{"delta": {}, "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 64, "completion_tokens": min(max_tokens, len(tokens))},
+        }
+        self.wfile.write(f"data: {json.dumps(final)}\n\n".encode("utf-8"))
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
+
+class BenchSuiteTests(unittest.TestCase):
+    def test_parse_config_defaults_and_overrides(self) -> None:
+        cfg = parse_config([
+            "--home",
+            "/tmp/test-genie-bench",
+            "--model",
+            "qwen3.8-27b",
+            "--engines",
+            "genie,uzu,splash",
+            "--suites",
+            "prefill,decode",
+            "--model-dir",
+            "genie=/tmp/my-genie",
+            "--pin",
+            "uzu=abc123",
+            "--no-update",
+            "--dry-run",
+        ])
+        self.assertEqual(cfg.model.key, "qwen3.8-27b")
+        self.assertEqual([m.key for m in cfg.models], ["qwen3.8-27b"])
+        self.assertEqual(cfg.engines, ("genie", "uzu", "splash"))
+        self.assertEqual(cfg.suites, ("prefill", "decode"))
+        self.assertEqual(cfg.speculative_mode, "both")
+        self.assertFalse(cfg.force_drafter)
+        self.assertFalse(cfg.splash_disable_ane)
+        self.assertFalse(cfg.update_engines)
+        self.assertTrue(cfg.dry_run)
+        self.assertEqual(cfg.model_overrides["genie"], Path("/tmp/my-genie"))
+        self.assertEqual(cfg.engine_pins["uzu"], "abc123")
+
+    def test_parse_config_multi_model_and_dflash2_flags_and_rejections(self) -> None:
+        cfg = parse_config([
+            "--home",
+            "/tmp/test-genie-bench",
+            "--models",
+            "qwen3.8-27b,qwen3.5-9b,qwen3.8-27b",
+            "--speculative-mode",
+            "on",
+            "--draft-dir",
+            "genie=/tmp/draft-genie",
+            "--draft-dir",
+            "llama.cpp=/tmp/draft.gguf",
+            "--force-drafter",
+            "--splash-disable-ane",
+        ])
+        self.assertEqual([m.key for m in cfg.models], ["qwen3.8-27b", "qwen3.5-9b"])
+        self.assertEqual(cfg.model.key, "qwen3.8-27b")
+        self.assertEqual(cfg.speculative_mode, "on")
+        self.assertTrue(cfg.force_drafter)
+        self.assertTrue(cfg.splash_disable_ane)
+        self.assertEqual(cfg.draft_overrides["genie"], Path("/tmp/draft-genie"))
+        self.assertEqual(cfg.draft_overrides["llama.cpp"], Path("/tmp/draft.gguf"))
+
+        # Validation gates: reject unknown models, modes, and malformed overrides.
+        for bad_argv in (
+            ["--models", "nonexistent-model"],
+            ["--models", ","],
+            ["--speculative-mode", "auto"],
+            ["--draft-dir", "badengine=/tmp/x"],
+            ["--draft-dir", "genie_missing_equals"],
+        ):
+            with self.subTest(bad_argv=bad_argv), mock.patch("sys.stderr", new=io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    parse_config(bad_argv)
+
+        paths = BenchPaths(home=Path("/tmp/x"), repo_root=Path("/tmp/x"))
+        with self.assertRaises(ValueError):
+            paths.draft_dir("unknown-fmt", "qwen3.8-27b")
+        with self.assertRaises(ValueError):
+            BenchConfig(
+                paths=paths,
+                models=(MODEL_CATALOG["qwen3.8-27b"],),
+                model=MODEL_CATALOG["qwen3.5-9b"],
+            )
+
+    def test_catalog_verified_entries_and_engine_capabilities(self) -> None:
+        q38 = MODEL_CATALOG["qwen3.8-27b"]
+        self.assertEqual(q38.gguf_file, "Qwen3.8-27B-UD-Q4_K_M.gguf")
+        self.assertEqual(q38.uzu_model_id, "trymirai/Qwen3.8-27B-M")
+        self.assertEqual(q38.dflash2_genie_subdir, "BF16/DFlash2-FP8")
+        self.assertEqual(q38.dflash2_gguf_repo, "z-lab/Qwen3.8-27B-DFlash2-GGUF")
+        self.assertEqual(q38.dflash2_gguf_file, "Qwen3.8-27B-DFlash2-Q8_0.gguf")
+        self.assertEqual(q38.dflash2_bf16_repo, "incoai/Qwen3.8-27B-DFlash2")
+
+        q9b = MODEL_CATALOG["qwen3.5-9b"]
+        self.assertEqual(q9b.gguf_file, "Qwen3.5-9B-Q4_K_M.gguf")
+        self.assertEqual(q9b.uzu_model_id, "trymirai/Qwen3.5-9B-M")
+        self.assertEqual(q9b.dflash2_genie_repo, "")
+        self.assertEqual(q9b.dflash2_gguf_repo, "")
+        self.assertEqual(q9b.dflash2_bf16_repo, "")
+
+        q27b = MODEL_CATALOG["qwen3.5-27b"]
+        self.assertEqual(q27b.gguf_file, "Qwen3.5-27B-Q4_K_M.gguf")
+        self.assertEqual(q27b.uzu_model_id, "")
+
+        q36 = MODEL_CATALOG["qwen3.6-35b-a3b"]
+        self.assertEqual(q36.gguf_file, "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf")
+        self.assertEqual(q36.dflash2_bf16_repo, "incoai/Qwen3.6-35B-A3B-DFlash2")
+
+        ink = MODEL_CATALOG["inkling-2-mini"]
+        self.assertEqual(ink.display_name, "Inkling-2-Mini (4-bit)")
+        self.assertEqual(ink.gguf_repo, "unsloth/Inkling-2-Mini-GGUF")
+        self.assertEqual(ink.gguf_file, "Inkling-2-Mini-UD-Q4_K_M.gguf")
+        self.assertEqual(ink.mmproj_file, "mmproj-BF16.gguf")
+        self.assertEqual(ink.mlx_repo, "mlx-community/Inkling-2-Mini-4bit")
+        self.assertEqual(ink.base_repo, "thinkingmachines/Inkling-2-Mini")
+        self.assertEqual(ink.splash_model, "unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M")
+        self.assertEqual(ink.dflash2_bf16_repo, "incoai/Inkling-2-Mini-DFlash2")
+        self.assertIn("inkling2_loop", ink.unsupported_engine_reason("mlx-lm") or "")
+        self.assertIn("inkling2_loop", ink.unsupported_engine_reason("uzu") or "")
+        self.assertIsNone(ink.unsupported_engine_reason("genie"))
+        self.assertIn("inkling2_loop", ink.unsupported_dflash2_reason("llama.cpp") or "")
+        self.assertIsNone(ink.unsupported_dflash2_reason("genie"))
+        # ModelSpec remains hashable as a frozen dataclass.
+        self.assertEqual(len({q38, ink}), 2)
+
+        self.assertEqual(ENGINE_REPOS["genie"].dflash2_mode, "toggleable")
+        self.assertEqual(ENGINE_REPOS["llama.cpp"].dflash2_mode, "toggleable")
+        self.assertEqual(ENGINE_REPOS["mlx-dspark"].dflash2_mode, "toggleable")
+        self.assertEqual(ENGINE_REPOS["splash"].dflash2_mode, "always-on")
+        self.assertEqual(ENGINE_REPOS["uzu"].dflash2_mode, "bundled")
+        self.assertEqual(ENGINE_REPOS["mlx-lm"].dflash2_mode, "unsupported")
+
+    def test_model_cache_reuse_skips_download(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = BenchPaths(home=root, repo_root=root)
+            model = MODEL_CATALOG["qwen3.8-27b"]
+
+            gguf_dir = paths.model_format_dir("gguf", model.key)
+            gguf_dir.mkdir(parents=True)
+            (gguf_dir / model.gguf_file).write_bytes(b"GGUF-DATA")
+
+            mlx_dir = paths.model_format_dir("mlx", model.key)
+            mlx_dir.mkdir(parents=True)
+            (mlx_dir / "config.json").write_text("{}")
+            (mlx_dir / "tokenizer.json").write_text("{}")
+            (mlx_dir / "model.safetensors").write_bytes(b"MLX")
+
+            genie_dir = paths.model_format_dir("genie", model.key)
+            genie_dir.mkdir(parents=True)
+            (genie_dir / "index.json").write_text("{}")
+            (genie_dir / "config.json").write_text("{}")
+            (genie_dir / "tokenizer.json").write_text("{}")
+            (genie_dir / "shard.safetensors").write_bytes(b"GENIE")
+
+            self.assertTrue(is_gguf_ready(gguf_dir, model.gguf_file))
+            self.assertTrue(is_mlx_ready(mlx_dir))
+            self.assertTrue(is_genie_ready(genie_dir))
+
+            cfg = BenchConfig(
+                paths=paths,
+                model=model,
+                engines=("genie", "llama.cpp", "mlx-lm", "splash"),
+            )
+            resolved = prepare_models(cfg)
+            self.assertEqual(resolved["llama.cpp"], gguf_dir / model.gguf_file)
+            self.assertEqual(resolved["splash"], gguf_dir / model.gguf_file)
+            self.assertEqual(resolved["mlx-lm"], mlx_dir)
+            self.assertEqual(resolved["genie"], genie_dir)
+
+            # When no separate converted Genie dir exists, Genie shares the cached MLX dir.
+            for child in genie_dir.iterdir():
+                child.unlink()
+            genie_dir.rmdir()
+            resolved_shared = prepare_models(cfg)
+            self.assertEqual(resolved_shared["genie"], mlx_dir)
+
+            # Models without an upstream uzu_model_id resolve uzu -> None cleanly.
+            q27b = MODEL_CATALOG["qwen3.5-27b"]
+            cfg_uzu = BenchConfig(paths=paths, model=q27b, engines=("uzu",))
+            self.assertEqual(prepare_models(cfg_uzu, model=q27b), {"uzu": None})
+
+    def test_dflash2_draft_cache_reuse_and_hf_hub_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = BenchPaths(home=root / "bench", repo_root=root)
+            hf_hub = root / "hf-hub"
+            model = MODEL_CATALOG["qwen3.8-27b"]
+
+            gguf_draft_dir = paths.draft_dir("gguf", model.key)
+            gguf_draft_dir.mkdir(parents=True)
+            gguf_draft_file = gguf_draft_dir / model.dflash2_gguf_file
+            gguf_draft_file.write_bytes(b"GGUF-DFLASH2")
+
+            bf16_draft_dir = paths.draft_dir("bf16", model.key)
+            bf16_draft_dir.mkdir(parents=True)
+            (bf16_draft_dir / "config.json").write_text("{}")
+            (bf16_draft_dir / "model.safetensors").write_bytes(b"BF16")
+
+            self.assertEqual(bf16_draft_dir, paths.models_dir / model.key / "dflash2-bf16")
+            self.assertEqual(gguf_draft_dir, paths.models_dir / model.key / "dflash2-gguf")
+            self.assertTrue(is_dflash2_gguf_ready(gguf_draft_dir, model.dflash2_gguf_file))
+            self.assertTrue(is_dflash2_dir_ready(bf16_draft_dir))
+
+            with (
+                mock.patch.dict(os.environ, {"HF_HUB_CACHE": str(hf_hub)}, clear=False),
+                mock.patch("bench.models._run", side_effect=AssertionError("unexpected download")),
+            ):
+                cfg_both = BenchConfig(paths=paths, model=model, speculative_mode="both")
+                drafts_both = prepare_drafts(cfg_both, model)
+                # genie, mlx-dspark, and splash share one DFlash2 BF16 directory.
+                self.assertEqual(drafts_both["genie"], bf16_draft_dir)
+                self.assertEqual(drafts_both["mlx-dspark"], bf16_draft_dir)
+                self.assertEqual(drafts_both["splash"], bf16_draft_dir)
+                self.assertEqual(drafts_both["llama.cpp"], gguf_draft_file)
+                self.assertIsNone(drafts_both["uzu"])
+                self.assertIsNone(drafts_both["mlx-lm"])
+
+                # Under speculative_mode="off", Splash still gets its mandatory BF16 draft,
+                # while toggleable engines do not request drafts.
+                cfg_off = BenchConfig(paths=paths, model=model, speculative_mode="off")
+                drafts_off = prepare_drafts(cfg_off, model)
+                self.assertIsNone(drafts_off["genie"])
+                self.assertIsNone(drafts_off["llama.cpp"])
+                self.assertEqual(drafts_off["splash"], bf16_draft_dir)
+
+                # Remove BENCH_HOME BF16 draft and verify local HF Hub snapshot fallback.
+                for child in bf16_draft_dir.iterdir():
+                    child.unlink()
+                bf16_draft_dir.rmdir()
+                repo_slug = f"models--{model.dflash2_bf16_repo.replace('/', '--')}"
+                snap_dir = hf_hub / repo_slug / "snapshots" / "deadbeef1234"
+                snap_dir.mkdir(parents=True)
+                (snap_dir / "config.json").write_text("{}")
+                (snap_dir / "model.safetensors").write_bytes(b"HF-BF16")
+                refs_dir = hf_hub / repo_slug / "refs"
+                refs_dir.mkdir(parents=True)
+                (refs_dir / "main").write_text("deadbeef1234\n")
+
+                drafts_hf = prepare_drafts(cfg_both, model)
+                self.assertEqual(drafts_hf["genie"], snap_dir)
+                self.assertEqual(drafts_hf["mlx-dspark"], snap_dir)
+                self.assertEqual(drafts_hf["splash"], snap_dir)
+
+            # Missing explicit --draft-dir override must fail immediately when not dry-run.
+            bad_cfg = BenchConfig(
+                paths=paths,
+                model=model,
+                engines=("genie",),
+                speculative_mode="on",
+                draft_overrides={"genie": root / "does-not-exist"},
+            )
+            with self.assertRaises(RuntimeError):
+                prepare_drafts(bad_cfg, model)
+
+    def test_plan_arms_across_speculative_modes_and_models(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = BenchPaths(home=root, repo_root=root)
+            q38 = MODEL_CATALOG["qwen3.8-27b"]
+            q9b = MODEL_CATALOG["qwen3.5-9b"]
+
+            uzu_plain = root / "uzu-plain"
+            uzu_plain.mkdir()
+            uzu_bundled = root / "uzu-bundled"
+            (uzu_bundled / "speculator").mkdir(parents=True)
+
+            model_paths = {
+                "genie": root / "mlx",
+                "llama.cpp": root / "model.gguf",
+                "mlx-lm": root / "mlx",
+                "mlx-dspark": root / "mlx",
+                "uzu": uzu_plain,
+                "splash": root / "model.gguf",
+            }
+            draft_paths_q38 = {
+                "genie": root / "draft-fp8",
+                "llama.cpp": root / "draft.gguf",
+                "mlx-lm": None,
+                "mlx-dspark": root / "draft-bf16",
+                "uzu": None,
+                "splash": root / "draft-bf16",
+            }
+
+            # 1. speculative_mode == "off"
+            cfg_off = BenchConfig(paths=paths, model=q38, speculative_mode="off")
+            arms_off = plan_arms(cfg_off, q38, model_paths, draft_paths_q38)
+            self.assertEqual(
+                [(a.display_name, a.variant, a.dflash2, a.skip_reason) for a in arms_off],
+                [
+                    ("genie", "baseline", False, None),
+                    ("llama.cpp", "baseline", False, None),
+                    ("mlx-lm", "baseline", False, None),
+                    ("mlx-dspark", "baseline", False, None),
+                    ("uzu", "baseline", False, None),
+                    ("splash+dflash2", "dflash2 (always-on)", True, None),
+                ],
+            )
+            # uzu with <model>/speculator/ detected even under "off"
+            arms_off_bundled = plan_arms(
+                cfg_off, q38, {**model_paths, "uzu": uzu_bundled}, draft_paths_q38
+            )
+            uzu_arm = next(a for a in arms_off_bundled if a.engine == "uzu")
+            self.assertEqual((uzu_arm.display_name, uzu_arm.variant), ("uzu (bundled-spec)", "bundled-speculator"))
+
+            # 2. speculative_mode == "on"
+            cfg_on = BenchConfig(paths=paths, model=q38, speculative_mode="on")
+            arms_on = plan_arms(cfg_on, q38, model_paths, draft_paths_q38)
+            self.assertEqual(
+                [(a.display_name, a.variant, a.dflash2, bool(a.skip_reason)) for a in arms_on],
+                [
+                    ("genie+dflash2", "dflash2", True, False),
+                    ("llama.cpp+dflash2", "dflash2", True, False),
+                    ("mlx-lm", "dflash2", False, True),
+                    ("mlx-dspark+dflash2", "dflash2", True, False),
+                    ("uzu (bundled-spec)", "bundled-speculator", False, False),
+                    ("splash+dflash2", "dflash2 (always-on)", True, False),
+                ],
+            )
+            mlx_arm_on = next(a for a in arms_on if a.engine == "mlx-lm")
+            self.assertIn("ArraysCache", mlx_arm_on.skip_reason or "")
+
+            # 3. speculative_mode == "both" on qwen3.8-27b
+            cfg_both = BenchConfig(paths=paths, model=q38, speculative_mode="both")
+            arms_both = plan_arms(cfg_both, q38, {**model_paths, "uzu": uzu_bundled}, draft_paths_q38)
+            self.assertEqual(
+                [a.display_name for a in arms_both],
+                [
+                    "genie",
+                    "genie+dflash2",
+                    "llama.cpp",
+                    "llama.cpp+dflash2",
+                    "mlx-lm",
+                    "mlx-dspark",
+                    "mlx-dspark+dflash2",
+                    "uzu (bundled-spec)",
+                    "splash+dflash2",
+                ],
+            )
+
+            # 4. speculative_mode == "both" on qwen3.5-9b (no DFlash2 drafters configured)
+            no_drafts = {k: None for k in model_paths}
+            arms_q9b = plan_arms(cfg_both, q9b, model_paths, no_drafts)
+            by_disp = {a.display_name: a for a in arms_q9b}
+            self.assertIsNone(by_disp["genie"].skip_reason)
+            self.assertIn("qwen3.5-9b", by_disp["genie+dflash2"].skip_reason or "")
+            self.assertIsNone(by_disp["llama.cpp"].skip_reason)
+            self.assertIn("qwen3.5-9b", by_disp["llama.cpp+dflash2"].skip_reason or "")
+            self.assertIn("qwen3.5-9b", by_disp["splash+dflash2"].skip_reason or "")
+
+    def test_server_command_all_five_engines_and_dflash2(self) -> None:
+        paths = BenchPaths(home=Path("/bench"), repo_root=Path("/repo"))
+        q38 = MODEL_CATALOG["qwen3.8-27b"]
+        cfg = BenchConfig(paths=paths, model=q38, context_length=8192)
+        cfg_flags = BenchConfig(
+            paths=paths,
+            model=q38,
+            context_length=4096,
+            force_drafter=True,
+            splash_disable_ane=True,
+        )
+
+        def eng(name: str, bin_path: str) -> BuiltEngine:
+            return BuiltEngine(name, Path(bin_path), Path("/src"), "deadbeef", "1.0")
+
+        # 1. genie baseline (prefix cache off -> --no-prefix-cache), cached (default on), aligned concurrency & +dflash2
+        cmd_g, mid_g, env_g = server_command(eng("genie", "/bin/genie"), Path("/m/qwen38"), 8001, cfg)
+        self.assertEqual(
+            cmd_g,
+            [
+                "/bin/genie",
+                "serve",
+                "--model",
+                "/m/qwen38",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8001",
+                "--context",
+                "8192",
+                "--no-speculative",
+                "--no-prefix-cache",
+            ],
+        )
+        self.assertEqual(mid_g, "qwen38")
+        self.assertEqual(env_g, {})
+
+        cmd_g_cached, _, _ = server_command(
+            eng("genie", "/bin/genie"),
+            Path("/m/qwen38"),
+            8001,
+            cfg,
+            prefix_cache=True,
+        )
+        self.assertNotIn("--prefix-cache", cmd_g_cached)
+        self.assertNotIn("--no-prefix-cache", cmd_g_cached)
+        self.assertIn("--prefix-cache-page-size", cmd_g_cached)
+        self.assertIn("--prefix-cache-salt", cmd_g_cached)
+
+        cmd_gd, _, env_gd = server_command(
+            eng("genie", "/bin/genie"),
+            Path("/m/qwen38"),
+            8001,
+            cfg_flags,
+            draft_path=Path("/d/genie-fp8"),
+            dflash2=True,
+        )
+        self.assertIn("--speculative", cmd_gd)
+        self.assertEqual(cmd_gd[cmd_gd.index("--speculative") + 1], "/d/genie-fp8")
+        self.assertIn("--no-prefix-cache", cmd_gd)
+        self.assertEqual(env_gd, {"GENIE_SPEC_FORCE": "1"})
+
+        with self.assertRaises(ValueError):
+            server_command(eng("genie", "/bin/genie"), Path("/m/qwen38"), 8001, cfg, dflash2=True)
+
+        # 2. llama.cpp baseline & +dflash2
+        cmd_l, _, _ = server_command(
+            eng("llama.cpp", "/bin/llama-server"),
+            Path("/m/qwen38.gguf"),
+            8002,
+            cfg,
+            prefix_cache=False,
+            draft_path=Path("/d/dflash2.gguf"),
+            dflash2=True,
+        )
+        self.assertEqual(
+            cmd_l,
+            [
+                "/bin/llama-server",
+                "-m",
+                "/m/qwen38.gguf",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8002",
+                "-c",
+                "8192",
+                "-ngl",
+                "999",
+                "-fa",
+                "on",
+                "-md",
+                "/d/dflash2.gguf",
+                "--spec-type",
+                "draft-dflash2",
+                "--spec-draft-n-max",
+                "7",
+                "-ngld",
+                "999",
+                "-cram",
+                "0",
+                "-sps",
+                "0",
+                "--no-context-shift",
+            ],
+        )
+
+        # 3. mlx-lm
+        cmd_m, mid_m, _ = server_command(eng("mlx-lm", "/bin/mlx_lm.server"), Path("/m/mlx"), 8003, cfg)
+        self.assertEqual(
+            cmd_m,
+            [
+                "/bin/mlx_lm.server",
+                "--model",
+                "/m/mlx",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8003",
+                "--prompt-cache-size",
+                "0",
+            ],
+        )
+        self.assertEqual(mid_m, "/m/mlx")
+
+        # 3b. mlx-dspark baseline & +dflash2 & aligned concurrency
+        cfg_aligned = BenchConfig(
+            paths=paths,
+            model=q38,
+            context_length=8192,
+            concurrencies=(2, 4, 8),
+            align_concurrency=True,
+        )
+        cmd_ds_base, mid_ds, _ = server_command(
+            eng("mlx-dspark", "/bin/mlx-dspark"), Path("/m/mlx"), 8006, cfg_aligned, prefix_cache=False
+        )
+        self.assertEqual(
+            cmd_ds_base,
+            [
+                "/bin/mlx-dspark",
+                "serve",
+                "--mode",
+                "baseline",
+                "--model",
+                "/m/mlx",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8006",
+                "--context-window",
+                "8192",
+                "--max-batch",
+                "8",
+                "--no-prefix-cache",
+            ],
+        )
+        self.assertEqual(mid_ds, "mlx")
+        cmd_ds_spec, _, _ = server_command(
+            eng("mlx-dspark", "/bin/mlx-dspark"),
+            Path("/m/mlx"),
+            8006,
+            cfg_aligned,
+            prefix_cache=True,
+            draft_path=Path("/d/bf16"),
+            dflash2=True,
+        )
+        self.assertEqual(
+            cmd_ds_spec,
+            [
+                "/bin/mlx-dspark",
+                "serve",
+                "--mode",
+                "dflash",
+                "--model",
+                "/m/mlx",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8006",
+                "--context-window",
+                "8192",
+                "--drafter",
+                "/d/bf16",
+                "--max-draft",
+                "7",
+            ],
+        )
+        cmd_l_aligned, _, _ = server_command(
+            eng("llama.cpp", "/bin/llama-server"), Path("/m/qwen38.gguf"), 8002, cfg_aligned
+        )
+        self.assertIn("-np", cmd_l_aligned)
+        self.assertEqual(cmd_l_aligned[cmd_l_aligned.index("-np") + 1], "8")
+        cmd_g_aligned, _, _ = server_command(
+            eng("genie", "/bin/genie"), Path("/m/qwen38"), 8001, cfg_aligned
+        )
+        self.assertIn("--concurrency", cmd_g_aligned)
+        self.assertEqual(cmd_g_aligned[cmd_g_aligned.index("--concurrency") + 1], "8")
+        self.assertIn("--no-prefix-cache", cmd_g_aligned)
+
+        # 4. uzu (verified `server --model` CLI)
+        cmd_u, _, _ = server_command(eng("uzu", "/bin/cli"), Path("/m/uzu-q38"), 8004, cfg, prefix_cache=False)
+        self.assertEqual(
+            cmd_u,
+            ["/bin/cli", "server", "--model", "/m/uzu-q38", "--host", "127.0.0.1", "--port", "8004", "--no-prefix-cache"],
+        )
+
+        # 5. splash (verified `serve --model local/... --model-dir ... --draft-model ... --disable-ane`)
+        cmd_s, mid_s, _ = server_command(
+            eng("splash", "/bin/splash"),
+            Path("/m/qwen38.gguf"),
+            8005,
+            cfg_flags,
+            model=q38,
+            draft_path=Path("/d/bf16"),
+            dflash2=True,
+        )
+        self.assertEqual(
+            cmd_s,
+            [
+                "/bin/splash",
+                "serve",
+                "--model",
+                "local/qwen3.8-27b",
+                "--model-dir",
+                "/m/qwen38.gguf",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8005",
+                "--max-context",
+                "4096",
+                "--draft-model",
+                "/d/bf16",
+                "--max-cache-disk",
+                "0",
+                "--disable-ane",
+            ],
+        )
+        self.assertEqual(mid_s, "local/qwen3.8-27b")
+
+        # 5b. splash aligned + align_concurrency + prefix_cache=True + genie activation format
+        cfg_splash_aligned = BenchConfig(
+            paths=paths,
+            model=q38,
+            context_length=8192,
+            concurrencies=(1, 8),
+            align_concurrency=True,
+            splash_aligned=True,
+            splash_disable_ane=True,
+            genie_activation_format="bf16",
+        )
+        cmd_s_aligned, _, _ = server_command(
+            eng("splash", "/bin/splash"),
+            Path("/m/qwen38.gguf"),
+            8005,
+            cfg_splash_aligned,
+            prefix_cache=False,
+            model=q38,
+            draft_path=Path("/d/bf16"),
+            dflash2=True,
+        )
+        self.assertEqual(
+            cmd_s_aligned,
+            [
+                "/bin/splash",
+                "serve",
+                "--model",
+                "local/qwen3.8-27b",
+                "--model-dir",
+                "/m/qwen38.gguf",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8005",
+                "--max-context",
+                "8192",
+                "--draft-model",
+                "/d/bf16",
+                "--kv-format",
+                "bf16",
+                "--state-format",
+                "fp32",
+                "--cached-states",
+                "exact",
+                "--activations",
+                "bf16",
+                "--verify-rows",
+                "all",
+                "--max-cache-disk",
+                "0",
+                "--max-concurrent-requests",
+                "8",
+                "--disable-ane",
+            ],
+        )
+
+        # prefix_cache=True omits --max-cache-disk 0; conc=1 clamps --max-concurrent-requests to 1
+        cfg_splash_conc1 = BenchConfig(
+            paths=paths,
+            model=q38,
+            concurrencies=(1,),
+            align_concurrency=True,
+            splash_aligned=True,
+        )
+        cmd_s_cached, _, _ = server_command(
+            eng("splash", "/bin/splash"),
+            Path("/m/qwen38.gguf"),
+            8005,
+            cfg_splash_conc1,
+            prefix_cache=True,
+            model=q38,
+            draft_path=Path("/d/bf16"),
+            dflash2=True,
+        )
+        self.assertNotIn("--max-cache-disk", cmd_s_cached)
+        self.assertEqual(
+            cmd_s_cached[cmd_s_cached.index("--max-concurrent-requests") + 1],
+            "1",
+        )
+
+        # genie --activation-format passthrough
+        cmd_g_act, _, _ = server_command(
+            eng("genie", "/bin/genie"),
+            Path("/m/qwen38"),
+            8001,
+            cfg_splash_aligned,
+        )
+        self.assertIn("--activation-format", cmd_g_act)
+        self.assertEqual(cmd_g_act[cmd_g_act.index("--activation-format") + 1], "bf16")
+
+    def test_streaming_sse_client_measures_ttft_and_decode(self) -> None:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _MockOpenAIHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            sample = send_chat_stream(port, "mock-model", make_prompt(64), 4, 10.0, "decode", 1)
+            self.assertEqual(sample.prompt_tokens, 64)
+            self.assertEqual(sample.completion_tokens, 4)
+            self.assertEqual(sample.finish_reason, "length")
+            self.assertEqual(sample.text_prefix, "Hello world from mock")
+            self.assertGreater(sample.ttft_ms, 0.0)
+            self.assertGreaterEqual(sample.eof_ms, sample.ttft_ms)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_report_rendering_speedup_and_multi_model_summary(self) -> None:
+        q38 = MODEL_CATALOG["qwen3.8-27b"]
+        q9b = MODEL_CATALOG["qwen3.5-9b"]
+        rows = [
+            {
+                "model": "qwen3.8-27b",
+                "model_display_name": q38.display_name,
+                "engine": "genie",
+                "variant": "baseline",
+                "display_name": "genie",
+                "dflash2": False,
+                "status": "ok",
+                "git_sha": "8c87c379",
+                "metrics": {
+                    "prefill_512_tok_s": 420.5,
+                    "prefill_512_ttft_ms": 1218.0,
+                    "prefill_2048_tok_s": 231.2,
+                    "prefill_2048_ttft_ms": 8859.5,
+                    "decode_tok_s": 20.0,
+                    "decode_ttft_ms": 100.0,
+                    "cached_ttft_ms": 115.0,
+                    "concurrent_4_agg_tok_s": 72.0,
+                    "peak_rss_gib": 18.2,
+                    "decode_greedy_prefix": "An asynchronous runtime schedules tasks",
+                },
+            },
+            {
+                "model": "qwen3.8-27b",
+                "model_display_name": q38.display_name,
+                "engine": "genie",
+                "variant": "dflash2",
+                "display_name": "genie+dflash2",
+                "dflash2": True,
+                "status": "ok",
+                "git_sha": "8c87c379",
+                "metrics": {
+                    "prefill_512_tok_s": 418.0,
+                    "prefill_512_ttft_ms": 1225.0,
+                    "prefill_2048_tok_s": 230.0,
+                    "prefill_2048_ttft_ms": 8900.0,
+                    "decode_tok_s": 37.0,
+                    "decode_ttft_ms": 105.0,
+                    "cached_ttft_ms": 118.0,
+                    "concurrent_4_agg_tok_s": 120.4,
+                    "peak_rss_gib": 20.9,
+                    "decode_greedy_prefix": "An asynchronous runtime schedules tasks",
+                },
+            },
+            {
+                "model": "qwen3.8-27b",
+                "model_display_name": q38.display_name,
+                "engine": "splash",
+                "variant": "dflash2 (always-on)",
+                "display_name": "splash+dflash2",
+                "dflash2": True,
+                "status": "ok",
+                "git_sha": "1988a72f",
+                "metrics": {
+                    "decode_tok_s": 44.0,
+                    "decode_greedy_prefix": "An asynchronous runtime schedules tasks",
+                },
+            },
+            {
+                "model": "qwen3.5-9b",
+                "model_display_name": q9b.display_name,
+                "engine": "genie",
+                "variant": "baseline",
+                "display_name": "genie",
+                "dflash2": False,
+                "status": "ok",
+                "git_sha": "8c87c379",
+                "metrics": {
+                    "decode_tok_s": 62.5,
+                    "decode_greedy_prefix": "Work-stealing queues balance threads",
+                },
+            },
+            {
+                "model": "qwen3.5-9b",
+                "model_display_name": q9b.display_name,
+                "engine": "genie",
+                "variant": "dflash2",
+                "display_name": "genie+dflash2",
+                "dflash2": True,
+                "status": "skipped",
+                "skip_reason": "no DFlash2 drafter configured for qwen3.5-9b",
+                "git_sha": "8c87c379",
+                "metrics": {},
+            },
+        ]
+
+        q38_rows = [r for r in rows if r["model"] == "qwen3.8-27b"]
+        agreements = compute_greedy_agreement(q38_rows)
+        self.assertEqual(agreements["genie"], "100.0%")
+        self.assertEqual(agreements["genie+dflash2"], "100.0%")
+        self.assertEqual(agreements["splash+dflash2"], "100.0%")
+
+        comparisons = compute_dflash2_comparisons(rows)
+        genie_q38_comp = next(
+            c for c in comparisons if c["model"] == "qwen3.8-27b" and c["engine"] == "genie"
+        )
+        # Reference: 37.0 / 20.0 = 1.85x (+85.0%), TTFT 105.0 - 100.0 = +5.0 ms (+5.0%)
+        self.assertAlmostEqual(genie_q38_comp["decode_speedup_x"], 1.85, places=3)
+        self.assertAlmostEqual(genie_q38_comp["decode_speedup_pct"], 85.0, places=1)
+        self.assertAlmostEqual(genie_q38_comp["ttft_delta_ms"], 5.0, places=2)
+        self.assertAlmostEqual(genie_q38_comp["ttft_delta_pct"], 5.0, places=1)
+
+        single_md = render_markdown(
+            q38.display_name,
+            {"chip": "Apple M2 Ultra", "memory_gib": 192, "os": "macOS"},
+            q38_rows,
+            (512, 2048),
+            4,
+        )
+        self.assertIn("| genie | baseline | `8c87c379` |", single_md)
+        self.assertIn("| genie+dflash2 | dflash2 | `8c87c379` |", single_md)
+        self.assertIn("| splash+dflash2 | dflash2 (always-on) | `1988a72f` |", single_md)
+        self.assertIn("1.85× (+85.0%)", single_md)
+        self.assertIn("+5.0 ms (+5.0%)", single_md)
+        self.assertIn("231.2 / 8860 ms", single_md)
+
+        multi_md = render_multi_model_markdown(
+            (q38, q9b),
+            {"chip": "Apple M5 Max", "memory_gib": 64, "os": "macOS"},
+            rows,
+            (512, 2048),
+            4,
+        )
+        self.assertIn("## Cross-Model DFlash2 Summary", multi_md)
+        self.assertIn("## Qwen3.8-27B (4-bit) (`qwen3.8-27b`)", multi_md)
+        self.assertIn("## Qwen3.5-9B (4-bit) (`qwen3.5-9b`)", multi_md)
+        self.assertIn("no DFlash2 drafter configured for qwen3.5-9b", multi_md)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            md_path, json_path = write_outputs(
+                Path(tmp),
+                "Qwen3.8-27B (4-bit), Qwen3.5-9B (4-bit)",
+                {"chip": "Apple M5 Max"},
+                rows,
+                (512, 2048),
+                4,
+                models=(q38, q9b),
+            )
+            self.assertTrue(md_path.is_file())
+            self.assertTrue(json_path.is_file())
+            parsed = json.loads(json_path.read_text(encoding="utf-8"))
+            self.assertEqual(parsed["models"], ["qwen3.8-27b", "qwen3.5-9b"])
+            self.assertEqual(len(parsed["results"]), 5)
+            self.assertEqual(len(parsed["dflash2_comparisons"]), 3)
+
+    def test_cli_dry_run_multi_model_execution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("sys.stdout", new=io.StringIO()):
+            rc = bench_main([
+                "--home",
+                tmp,
+                "--models",
+                "qwen3.8-27b,qwen3.5-9b",
+                "--speculative-mode",
+                "both",
+                "--dry-run",
+            ])
+            self.assertEqual(rc, 0)
+            results_dirs = list((Path(tmp) / "results").iterdir())
+            self.assertEqual(len(results_dirs), 1)
+            out_dir = results_dirs[0]
+            self.assertTrue((out_dir / "summary.md").is_file())
+            self.assertTrue((out_dir / "results.json").is_file())
+
+            payload = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
+            self.assertEqual(payload["models"], ["qwen3.8-27b", "qwen3.5-9b"])
+            by_key = {(r["model"], r["display_name"]): r for r in payload["results"]}
+            self.assertEqual(by_key[("qwen3.8-27b", "genie")]["status"], "dry-run")
+            self.assertEqual(by_key[("qwen3.8-27b", "genie+dflash2")]["status"], "dry-run")
+            self.assertEqual(by_key[("qwen3.8-27b", "llama.cpp+dflash2")]["status"], "dry-run")
+            self.assertEqual(by_key[("qwen3.8-27b", "mlx-dspark")]["status"], "dry-run")
+            self.assertEqual(by_key[("qwen3.8-27b", "mlx-dspark+dflash2")]["status"], "dry-run")
+            self.assertEqual(by_key[("qwen3.8-27b", "splash+dflash2")]["status"], "dry-run")
+            self.assertEqual(by_key[("qwen3.5-9b", "genie")]["status"], "dry-run")
+            self.assertEqual(by_key[("qwen3.5-9b", "genie+dflash2")]["status"], "skipped")
+            self.assertEqual(by_key[("qwen3.5-9b", "llama.cpp+dflash2")]["status"], "skipped")
+            self.assertEqual(by_key[("qwen3.5-9b", "mlx-dspark+dflash2")]["status"], "skipped")
+            self.assertEqual(by_key[("qwen3.5-9b", "splash+dflash2")]["status"], "skipped")
+
+    def test_build_splash_command_and_launcher_executable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = BenchPaths(home=root, repo_root=root)
+            splash_dir = paths.engine_dir("splash")
+            (splash_dir / ".git").mkdir(parents=True)
+            (splash_dir / "build").mkdir(parents=True)
+            (splash_dir / "build" / "splash").write_text("#!/bin/sh\n")
+            (splash_dir / "splash").write_text("#!/usr/bin/env python3\n")
+
+            cfg = BenchConfig(
+                paths=paths,
+                model=MODEL_CATALOG["qwen3.8-27b"],
+                engines=("splash",),
+                update_engines=False,
+                skip_build=False,
+            )
+            recorded_cmds: list[list[str]] = []
+
+            def fake_run(cmd: list[str], cwd: Path | None = None, dry_run: bool = False) -> None:
+                recorded_cmds.append(cmd)
+
+            with (
+                mock.patch("bench.engines._run", side_effect=fake_run),
+                mock.patch("bench.engines.os.cpu_count", return_value=16),
+                mock.patch("bench.engines._git_head", return_value="abc123def456"),
+                mock.patch("bench.engines._probe_version", return_value="splash 0.1"),
+            ):
+                built = build_splash(cfg)
+
+            self.assertEqual(built.executable, splash_dir / "splash")
+            self.assertEqual(recorded_cmds, [["make", "-j16", "all", "install-environment"]])
+
+    def test_sample_rss_kib_process_tree_walk(self) -> None:
+        ps_output = (
+            "  100     1  50000\n"
+            "  200   100 150000\n"
+            "  300   200 200000\n"
+            "  400     1 999999\n"
+            "  500   400 888888\n"
+        )
+        with mock.patch("bench.runner.subprocess.check_output", return_value=ps_output):
+            self.assertEqual(sample_rss_kib(100), 400000)
+            self.assertEqual(sample_rss_kib(200), 350000)
+            self.assertEqual(sample_rss_kib(999), 0)
+
+    def test_cache_salt_and_include_usage_only_when_splash_no_prefix_cache(self) -> None:
+        recorded_bodies: list[dict] = []
+
+        class _RecordingHandler(_MockOpenAIHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                recorded_bodies.append(req)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                chunk = {"choices": [{"delta": {"content": "OK"}, "finish_reason": "stop"}]}
+                final = {
+                    "choices": [{"delta": {}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 32, "completion_tokens": 1},
+                }
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                self.wfile.write(f"data: {json.dumps(final)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _RecordingHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        class _FakeProc:
+            pid = 12345
+
+            def poll(self) -> None:
+                return None
+
+            def send_signal(self, sig: int) -> None:
+                return None
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                paths = BenchPaths(home=root, repo_root=root)
+                q38 = MODEL_CATALOG["qwen3.8-27b"]
+                splash_eng = BuiltEngine("splash", Path("/bin/splash"), root, "abc", "1.0")
+                genie_eng = BuiltEngine("genie", Path("/bin/genie"), root, "abc", "1.0")
+
+                with (
+                    mock.patch("bench.runner.free_loopback_port", return_value=port),
+                    mock.patch("bench.runner.subprocess.Popen", return_value=_FakeProc()),
+                    mock.patch("bench.runner.wait_server_ready", return_value="local/qwen3.8-27b"),
+                    mock.patch("bench.runner.sample_rss_kib", return_value=1024),
+                ):
+                    # 1. splash with prefix_cache=False (no cached/multiturn) -> unique cache_salt + include_usage
+                    cfg_no_pc = BenchConfig(
+                        paths=paths,
+                        model=q38,
+                        engines=("splash",),
+                        suites=("decode",),
+                        reps=2,
+                        decode_tokens=1,
+                    )
+                    benchmark_engine(splash_eng, root / "m.gguf", cfg_no_pc, root / "logs", model=q38)
+                    splash_no_pc_bodies = list(recorded_bodies)
+                    recorded_bodies.clear()
+                    self.assertEqual(len(splash_no_pc_bodies), 3)  # 1 warmup + 2 decode reps
+                    salts = [b.get("cache_salt") for b in splash_no_pc_bodies]
+                    self.assertTrue(all(isinstance(s, str) and s.startswith("bench-") for s in salts))
+                    self.assertEqual(len(set(salts)), 3)
+                    self.assertTrue(
+                        all(b.get("stream_options") == {"include_usage": True} for b in splash_no_pc_bodies)
+                    )
+
+                    # 2. splash with prefix_cache=True (cached suite) -> no cache_salt, still include_usage
+                    cfg_pc = BenchConfig(
+                        paths=paths,
+                        model=q38,
+                        engines=("splash",),
+                        suites=("cached",),
+                        reps=1,
+                        cached_prompt_tokens=64,
+                    )
+                    benchmark_engine(splash_eng, root / "m.gguf", cfg_pc, root / "logs", model=q38)
+                    splash_pc_bodies = list(recorded_bodies)
+                    recorded_bodies.clear()
+                    self.assertTrue(all("cache_salt" not in b for b in splash_pc_bodies))
+                    self.assertTrue(
+                        all(b.get("stream_options") == {"include_usage": True} for b in splash_pc_bodies)
+                    )
+
+                    # 3. genie with prefix_cache=False -> no cache_salt
+                    benchmark_engine(genie_eng, root / "m", cfg_no_pc, root / "logs", model=q38)
+                    genie_bodies = list(recorded_bodies)
+                    self.assertTrue(all("cache_salt" not in b for b in genie_bodies))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_cli_genie_activation_format_and_splash_aligned_parsing(self) -> None:
+        cfg = parse_config([
+            "--home",
+            "/tmp/test-genie-bench",
+            "--genie-activation-format",
+            "fp32",
+            "--genie-cached-state-format",
+            "int8",
+            "--genie-no-ane-accelerate",
+            "--splash-aligned",
+            "--suites",
+            "prefill,decode,concurrent,multiturn",
+        ])
+        self.assertEqual(cfg.genie_activation_format, "fp32")
+        self.assertEqual(cfg.genie_cached_state_format, "int8")
+        self.assertTrue(cfg.genie_no_ane_accelerate)
+        self.assertTrue(cfg.splash_aligned)
+        self.assertIn("multiturn", cfg.suites)
+
+        with mock.patch("sys.stderr", new=io.StringIO()):
+            with self.assertRaises(SystemExit):
+                parse_config(["--genie-activation-format", "fp16"])
+            with self.assertRaises(SystemExit):
+                parse_config(["--genie-cached-state-format", "fp8"])
+
+    def test_arm_alignment_provenance_and_report_rendering(self) -> None:
+        from bench.runner import describe_arm_alignment
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = BenchPaths(Path(tmp), Path(tmp))
+            q38 = MODEL_CATALOG["qwen3.8-27b"]
+            genie_bin = BuiltEngine("genie", Path("/repo/genie"), Path("/bin/genie"), "abc", "0.1")
+            splash_bin = BuiltEngine("splash", Path("/repo/splash"), Path("/bin/splash"), "def", "1.7")
+
+            # 1. genie with --genie-no-ane-accelerate forwards --no-ane-accelerate.
+            cfg_gpu = BenchConfig(
+                paths=paths,
+                model=q38,
+                genie_no_ane_accelerate=True,
+                align_concurrency=True,
+                concurrencies=(2, 4, 8),
+            )
+            g_cmd, _, _ = server_command(genie_bin, Path("/m"), 8000, cfg_gpu, prefix_cache=False)
+            self.assertIn("--no-ane-accelerate", g_cmd)
+            g_align = describe_arm_alignment("genie", q38.key, g_cmd, cfg_gpu, prefix_cache=False)
+            self.assertIn("GPU-only", g_align["config_basis"])
+            self.assertIn("--no-ane-accelerate", g_align["ane"])
+
+            # 2. splash with --splash-disable-ane alone is NEVER labeled genie config.
+            cfg_splash_gpu_only = BenchConfig(paths=paths, model=q38, splash_disable_ane=True)
+            s_cmd, _, _ = server_command(
+                splash_bin, Path("/m"), 8000, cfg_splash_gpu_only, prefix_cache=True
+            )
+            s_align = describe_arm_alignment("splash", q38.key, s_cmd, cfg_splash_gpu_only, True)
+            self.assertIn("factory + GPU-only", s_align["config_basis"])
+            self.assertNotIn("genie config", s_align["config_basis"])
+
+            # 3. splash with --splash-aligned + --splash-disable-ane is labeled genie config.
+            cfg_splash_genie = BenchConfig(
+                paths=paths, model=q38, splash_aligned=True, splash_disable_ane=True
+            )
+            sg_cmd, _, _ = server_command(
+                splash_bin, Path("/m"), 8000, cfg_splash_genie, prefix_cache=True
+            )
+            sg_align = describe_arm_alignment("splash", q38.key, sg_cmd, cfg_splash_genie, True)
+            self.assertIn("genie config", sg_align["config_basis"])
+            self.assertEqual(sg_align["activation_format"], "bf16")
+            self.assertEqual(sg_align["verify_rows"], "all")
+
+            # 4. Rendered summary.md includes the Arm Alignment & Launch Parameters table.
+            md = render_markdown(
+                q38.display_name,
+                {"chip": "Apple M5 Max", "memory_gib": 64, "os": "macOS"},
+                [
+                    {
+                        "model": q38.key,
+                        "engine": "splash",
+                        "variant": "dflash2 (always-on)",
+                        "display_name": "splash+dflash2",
+                        "dflash2": True,
+                        "git_sha": "def",
+                        "alignment": sg_align,
+                        "metrics": {},
+                    }
+                ],
+                (512, 2048),
+                (2, 4, 8),
+            )
+            self.assertIn("## Arm Alignment & Launch Parameters", md)
+            self.assertIn("genie config", md)
+            self.assertIn("--activations bf16", md)
+
+    def test_multiturn_prompt_builder_prefix_sharing_ratios(self) -> None:
+        for pct in (0, 20, 50, 80):
+            turn1, turn2 = make_multiturn_prompts(pct / 100.0, approx_tokens=3900, salt="mt")
+            # Header + 120 units (~3850 tokens)
+            self.assertGreater(len(turn1), 12000)
+            self.assertAlmostEqual(len(turn2), len(turn1), delta=200)
+
+            t1_lines = turn1.splitlines()
+            t2_lines = turn2.splitlines()
+            # First two lines are header + blank line; remaining 120 lines are code units.
+            t1_units = t1_lines[2:]
+            t2_units = t2_lines[2:]
+            self.assertEqual(len(t1_units), 70)
+            self.assertEqual(len(t2_units), 70)
+
+            shared = 0
+            for a, b in zip(t1_units, t2_units):
+                if a == b:
+                    shared += 1
+                else:
+                    break
+            self.assertEqual(shared, round(70 * (pct / 100.0)))
+            if pct == 0:
+                self.assertNotEqual(t1_lines[0], t2_lines[0])
+            else:
+                self.assertEqual(t1_lines[0], t2_lines[0])
+
+        # Verify multiturn report table rendering
+        md = render_markdown(
+            "Qwen3.8-27B (4-bit)",
+            {"chip": "Apple M2 Ultra", "memory_gib": 192, "os": "macOS"},
+            [
+                {
+                    "model": "qwen3.8-27b",
+                    "engine": "genie",
+                    "variant": "baseline",
+                    "display_name": "genie",
+                    "metrics": {
+                        "multiturn_0_1x_tok_s": 268.0,
+                        "multiturn_0_8x_tok_s": 273.0,
+                        "multiturn_20_1x_tok_s": 327.0,
+                        "multiturn_20_8x_tok_s": 325.0,
+                        "multiturn_50_1x_tok_s": 488.0,
+                        "multiturn_50_8x_tok_s": 481.0,
+                        "multiturn_80_1x_tok_s": 1264.0,
+                        "multiturn_80_8x_tok_s": 1112.0,
+                        "multiturn_80_8x_wall_s": 28.2,
+                        "peak_rss_gib": 28.56,
+                    },
+                }
+            ],
+            (512, 2048),
+            (1, 8),
+        )
+        self.assertIn("## Multi-Turn Prefix Similarity", md)
+        self.assertIn("| genie | baseline | 268.0 / 273.0 | 327.0 / 325.0 | 488.0 / 481.0 | 1264.0 / 1112.0 | 28.2 s | 28.56 GiB |", md)
+
+    def test_synthetic_png_determinism_structure_and_salt_uniqueness(self) -> None:
+        import struct
+        import zlib
+
+        png_a1 = make_synthetic_png(128, 96, salt="cold_1")
+        png_a2 = make_synthetic_png(128, 96, salt="cold_1")
+        png_b = make_synthetic_png(128, 96, salt="cold_2")
+
+        # Byte-exact determinism for same salt; distinct bytes for different salts.
+        self.assertEqual(png_a1, png_a2)
+        self.assertNotEqual(png_a1, png_b)
+
+        # Validate PNG signature, IHDR geometry (128x96, 8-bit RGB), and IDAT raw length.
+        self.assertTrue(png_a1.startswith(b"\x89PNG\r\n\x1a\n"))
+        ihdr_len = struct.unpack(">I", png_a1[8:12])[0]
+        self.assertEqual(ihdr_len, 13)
+        self.assertEqual(png_a1[12:16], b"IHDR")
+        w, h, bit_depth, color_type, comp, filt, interlace = struct.unpack(">IIBBBBB", png_a1[16:29])
+        self.assertEqual((w, h, bit_depth, color_type, comp, filt, interlace), (128, 96, 8, 2, 0, 0, 0))
+
+        # Parse IDAT chunk and verify decompressed scanline payload matches (1 + w*3) * h.
+        pos = 8
+        idat_parts: list[bytes] = []
+        while pos < len(png_a1):
+            clen = struct.unpack(">I", png_a1[pos : pos + 4])[0]
+            ctag = png_a1[pos + 4 : pos + 8]
+            cdata = png_a1[pos + 8 : pos + 8 + clen]
+            if ctag == b"IDAT":
+                idat_parts.append(cdata)
+            pos += 12 + clen
+        raw = zlib.decompress(b"".join(idat_parts))
+        self.assertEqual(len(raw), (1 + 128 * 3) * 96)
+
+        url = png_to_data_url(png_a1)
+        self.assertTrue(url.startswith("data:image/png;base64,"))
+
+        # Reject invalid sizes below 32x32.
+        with self.assertRaises(ValueError):
+            make_synthetic_png(16, 64)
+        with self.assertRaises(ValueError):
+            parse_vision_size("1024")
+        with self.assertRaises(ValueError):
+            parse_vision_size("16x16")
+        self.assertEqual(parse_vision_size("1280x720"), (1280, 720))
+
+    def test_vision_cli_parsing_and_unsupported_engine_skip_planning(self) -> None:
+        cfg = parse_config([
+            "--home",
+            "/tmp/test-genie-bench",
+            "--suites",
+            "vision,vision_concurrent",
+            "--vision-size",
+            "1280x720",
+            "--vision-max-tokens",
+            "48",
+            "--prefix-cache",
+            "off",
+            "--concurrencies",
+            "1,2,4,8",
+            "--dry-run",
+        ])
+        self.assertEqual(cfg.suites, ("vision", "vision_concurrent"))
+        self.assertEqual(cfg.vision_size, (1280, 720))
+        self.assertEqual(cfg.vision_max_tokens, 48)
+        self.assertEqual(cfg.prefix_cache_mode, "off")
+        self.assertEqual(cfg.concurrencies, (1, 2, 4, 8))
+
+        for bad_argv in (
+            ["--vision-size", "bad"],
+            ["--vision-size", "16x64"],
+            ["--vision-max-tokens", "0"],
+            ["--prefix-cache", "always"],
+        ):
+            with self.subTest(bad_argv=bad_argv), mock.patch("sys.stderr", new=io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    parse_config(bad_argv)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = BenchPaths(home=root, repo_root=root)
+            q38 = MODEL_CATALOG["qwen3.8-27b"]
+
+            mlx_vlm = root / "mlx-vlm"
+            mlx_vlm.mkdir()
+            (mlx_vlm / "config.json").write_text(json.dumps({"vision_config": {"depth": 27}}))
+            (mlx_vlm / "tokenizer.json").write_text("{}")
+            (mlx_vlm / "model.safetensors").write_bytes(b"MLX")
+
+            mlx_text_only = root / "mlx-text"
+            mlx_text_only.mkdir()
+            (mlx_text_only / "config.json").write_text(json.dumps({"model_type": "qwen3_5"}))
+
+            gguf_no_mmproj = root / "gguf" / "model.gguf"
+            gguf_no_mmproj.parent.mkdir()
+            gguf_no_mmproj.write_bytes(b"GGUF")
+
+            # Verify capability checks
+            self.assertEqual(detect_vision_capability("genie", mlx_vlm)[0], True)
+            self.assertEqual(detect_vision_capability("genie", mlx_text_only)[0], False)
+            self.assertEqual(detect_vision_capability("splash", mlx_vlm)[0], True)
+            self.assertEqual(detect_vision_capability("splash", gguf_no_mmproj)[0], False)
+            self.assertEqual(detect_vision_capability("llama.cpp", gguf_no_mmproj)[0], False)
+            self.assertEqual(detect_vision_capability("mlx-lm", mlx_vlm)[0], False)
+            self.assertEqual(detect_vision_capability("mlx-dspark", mlx_vlm)[0], False)
+            self.assertEqual(detect_vision_capability("uzu", root / "uzu")[0], False)
+
+            # Adding an mmproj sibling enables llama.cpp vision capability.
+            (gguf_no_mmproj.parent / "mmproj-f16.gguf").write_bytes(b"MMPROJ")
+            self.assertEqual(detect_vision_capability("llama.cpp", gguf_no_mmproj)[0], True)
+
+            # Verify plan_arms marks non-VLM engines skipped on vision-only suites.
+            gguf_only = root / "gguf_only" / "model.gguf"
+            gguf_only.parent.mkdir()
+            gguf_only.write_bytes(b"GGUF")
+            cfg_vis = BenchConfig(
+                paths=paths,
+                model=q38,
+                suites=("vision", "vision_concurrent"),
+                speculative_mode="off",
+            )
+            arms = plan_arms(
+                cfg_vis,
+                q38,
+                {
+                    "genie": mlx_vlm,
+                    "llama.cpp": gguf_only,
+                    "mlx-lm": mlx_vlm,
+                    "mlx-dspark": mlx_vlm,
+                    "uzu": root / "uzu",
+                    "splash": mlx_vlm,
+                },
+                {
+                    "genie": None,
+                    "llama.cpp": None,
+                    "mlx-lm": None,
+                    "mlx-dspark": None,
+                    "uzu": None,
+                    "splash": root / "draft-bf16",
+                },
+            )
+            by_eng = {a.engine: a for a in arms}
+            self.assertIsNone(by_eng["genie"].skip_reason)
+            self.assertIsNone(by_eng["splash"].skip_reason)
+            self.assertIsNotNone(by_eng["llama.cpp"].skip_reason)
+            self.assertIsNotNone(by_eng["mlx-lm"].skip_reason)
+            self.assertIsNotNone(by_eng["mlx-dspark"].skip_reason)
+            self.assertIsNotNone(by_eng["uzu"].skip_reason)
+
+    def test_vision_suites_mock_execution_skip_handling_and_report_rendering(self) -> None:
+        recorded_reqs: list[dict] = []
+        reject_images = {"enabled": False}
+
+        class _VisionMockHandler(_MockOpenAIHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+                recorded_reqs.append(req)
+                has_img = any(
+                    isinstance(m.get("content"), list)
+                    and any(p.get("type") == "image_url" for p in m["content"])
+                    for m in req.get("messages", [])
+                )
+                if reject_images["enabled"] and has_img:
+                    err = json.dumps({"error": "Only 'text' content type is supported."}).encode()
+                    self.send_response(404)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                tokens = ["Red", " green", " blue", " yellow"]
+                for tok in tokens:
+                    chunk = {"choices": [{"delta": {"content": tok}, "finish_reason": None}]}
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                final = {
+                    "choices": [{"delta": {}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 1088, "completion_tokens": len(tokens)},
+                }
+                self.wfile.write(f"data: {json.dumps(final)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _VisionMockHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        class _FakeProc:
+            pid = 23456
+
+            def poll(self) -> None:
+                return None
+
+            def send_signal(self, sig: int) -> None:
+                return None
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                paths = BenchPaths(home=root, repo_root=root)
+                q38 = MODEL_CATALOG["qwen3.8-27b"]
+                genie_eng = BuiltEngine("genie", Path("/bin/genie"), root, "deadbeef", "0.1")
+                mlx_eng = BuiltEngine("mlx-lm", Path("/bin/mlx"), root, "cafebabe", "0.1")
+
+                with (
+                    mock.patch("bench.runner.free_loopback_port", return_value=port),
+                    mock.patch("bench.runner.subprocess.Popen", return_value=_FakeProc()),
+                    mock.patch("bench.runner.wait_server_ready", return_value="mock-vlm"),
+                    mock.patch("bench.runner.sample_rss_kib", return_value=2 * 1024 * 1024),
+                ):
+                    cfg = BenchConfig(
+                        paths=paths,
+                        model=q38,
+                        engines=("genie",),
+                        suites=("vision", "vision_concurrent"),
+                        concurrencies=(2,),
+                        reps=2,
+                        vision_size=(64, 64),
+                        vision_max_tokens=16,
+                        prefix_cache_mode="on",
+                    )
+                    res = benchmark_engine(genie_eng, root / "mlx", cfg, root / "logs", model=q38)
+                    self.assertEqual(res["status"], "ok")
+                    m = res["metrics"]
+                    self.assertEqual(m["vision_size"], "64x64")
+                    self.assertEqual(m["vision_prompt_tokens"], 1088)
+                    self.assertIn("vision_cold_ttft_ms", m)
+                    self.assertIn("vision_reuse_t2_ttft_ms", m)
+                    self.assertIn("vision_conc_2_agg_tok_s", m)
+                    self.assertIn("vision_reuse_conc_2_agg_tok_s", m)
+                    self.assertEqual(m["vision_greedy_prefix"], "Red green blue yellow")
+
+                    # Cold vision requests must carry unique PNG data URLs; reuse T1 & T2 share exact PNG.
+                    img_reqs = [r for r in recorded_reqs if isinstance(r["messages"][0]["content"], list)]
+                    cold_urls = [
+                        r["messages"][0]["content"][0]["image_url"]["url"]
+                        for r in img_reqs[:2]
+                    ]
+                    self.assertNotEqual(cold_urls[0], cold_urls[1])
+                    # Turn-1 & Turn-2 of reuse rep 1 share identical image_url and Turn-2 has 3 messages.
+                    t1_url = img_reqs[2]["messages"][0]["content"][0]["image_url"]["url"]
+                    t2_url = img_reqs[3]["messages"][0]["content"][0]["image_url"]["url"]
+                    self.assertEqual(t1_url, t2_url)
+                    self.assertEqual(len(img_reqs[3]["messages"]), 3)
+
+                    # Runtime unsupported-engine refusal cleanly marks arm skipped (not error).
+                    reject_images["enabled"] = True
+                    cfg_skip = BenchConfig(
+                        paths=paths,
+                        model=q38,
+                        engines=("mlx-lm",),
+                        suites=("vision",),
+                        reps=1,
+                        vision_size=(64, 64),
+                    )
+                    res_skip = benchmark_engine(mlx_eng, root / "mlx", cfg_skip, root / "logs", model=q38)
+                    self.assertEqual(res_skip["status"], "skipped")
+                    self.assertIn("vision unsupported", str(res_skip["skip_reason"]))
+
+                    # Report rendering includes Multimodal Vision Benchmark table.
+                    md = render_markdown(
+                        q38.display_name,
+                        {"chip": "Apple M5 Max", "memory_gib": 64, "os": "macOS"},
+                        [res, res_skip],
+                        (512,),
+                        (2,),
+                    )
+                    self.assertIn("## Multimodal Vision Benchmark", md)
+                    self.assertIn("64x64", md)
+                    self.assertIn("2× Cold (p50 TTFT / agg tok/s / wall)", md)
+                    self.assertIn("2× Reuse (p50 TTFT / agg tok/s)", md)
+                    self.assertIn("vision skipped:", md)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        # SSE stream error events (HTTP 200 with {"error": ...}) must raise instead of returning 0 tok/s.
+        class _SseErrorHandler(_MockOpenAIHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                err_ev = {"error": {"message": "GPU page fault during visual capture"}}
+                self.wfile.write(f"data: {json.dumps(err_ev)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        err_server = ThreadingHTTPServer(("127.0.0.1", 0), _SseErrorHandler)
+        err_port = err_server.server_address[1]
+        err_thread = threading.Thread(target=err_server.serve_forever, daemon=True)
+        err_thread.start()
+        try:
+            with self.assertRaisesRegex(RuntimeError, "SSE error"):
+                send_chat_stream(err_port, "mock", "hi", 8, 5.0, "vision_cold", 1)
+        finally:
+            err_server.shutdown()
+            err_server.server_close()
+
+        self.assertTrue(is_vision_unsupported_error(404, '{"error": "Only \'text\' content type is supported."}'))
+        self.assertTrue(is_vision_unsupported_error(500, "image input is not supported - mmproj"))
+        self.assertFalse(is_vision_unsupported_error(200, "ok"))
+        self.assertFalse(is_vision_unsupported_error(500, "internal OOM"))
+
+    def test_ensure_mmproj_runs_only_for_vision_suites_with_mmproj_spec(self) -> None:
+        from bench.config import ModelSpec
+        from bench.models import ensure_mmproj
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = BenchPaths(Path(tmp), Path(tmp))
+            q38 = MODEL_CATALOG["qwen3.8-27b"]
+            self.assertEqual(q38.mmproj_file, "mmproj-BF16.gguf")
+
+            # Text-only model spec (empty mmproj_file) skips cleanly with None.
+            text_only = ModelSpec(
+                key="text-only",
+                display_name="Text Only",
+                gguf_repo="example/text-only",
+                gguf_file="text.gguf",
+                mlx_repo="example/text-mlx",
+                base_repo="example/text-base",
+            )
+            cfg_vis = BenchConfig(
+                paths=paths,
+                model=text_only,
+                engines=("llama.cpp",),
+                suites=("vision",),
+                dry_run=True,
+            )
+            self.assertIsNone(ensure_mmproj(cfg_vis, text_only))
+
+            # Vision suite with mmproj_file triggers dry-run download plan.
+            cfg_q38 = BenchConfig(
+                paths=paths,
+                model=q38,
+                engines=("llama.cpp",),
+                suites=("vision",),
+                dry_run=True,
+            )
+            mm_path = ensure_mmproj(cfg_q38, q38)
+            self.assertEqual(
+                mm_path,
+                paths.model_format_dir("gguf", q38.key) / "mmproj-BF16.gguf",
+            )
+
+            # Inkling-2-Mini also resolves mmproj-BF16.gguf for llama.cpp vision.
+            ink = MODEL_CATALOG["inkling-2-mini"]
+            cfg_ink = BenchConfig(
+                paths=paths,
+                model=ink,
+                engines=("llama.cpp",),
+                suites=("vision",),
+                dry_run=True,
+            )
+            ink_mm_path = ensure_mmproj(cfg_ink, ink)
+            self.assertEqual(
+                ink_mm_path,
+                paths.model_format_dir("gguf", ink.key) / "mmproj-BF16.gguf",
+            )
+            gguf_dir = paths.model_format_dir("gguf", ink.key)
+            gguf_dir.mkdir(parents=True, exist_ok=True)
+            ink_gguf = gguf_dir / ink.gguf_file
+            ink_gguf.write_bytes(b"GGUF-INK")
+            (gguf_dir / ink.mmproj_file).write_bytes(b"MMPROJ-INK")
+            self.assertEqual(detect_vision_capability("llama.cpp", ink_gguf), (True, None))
+
+    def test_inkling_2_mini_cache_layout_arm_planning_and_dry_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = BenchPaths(home=root / "bench", repo_root=root)
+            ink = MODEL_CATALOG["inkling-2-mini"]
+
+            # Populate local cache layout (`mlx-q4-dynamic`, `gguf`, `dflash2-bf16`, `dflash2-fp8`).
+            mlx_dyn = paths.model_format_dir("mlx-q4-dynamic", ink.key)
+            mlx_dyn.mkdir(parents=True)
+            (mlx_dyn / "config.json").write_text("{}")
+            (mlx_dyn / "tokenizer.json").write_text("{}")
+            (mlx_dyn / "model-00001-of-00004.safetensors").write_bytes(b"MLX-INK")
+
+            gguf_dir = paths.model_format_dir("gguf", ink.key)
+            gguf_dir.mkdir(parents=True)
+            gguf_file = gguf_dir / ink.gguf_file
+            gguf_file.write_bytes(b"GGUF-INK")
+
+            bf16_draft = paths.draft_dir("bf16", ink.key)
+            bf16_draft.mkdir(parents=True)
+            (bf16_draft / "config.json").write_text("{}")
+            (bf16_draft / "model.safetensors").write_bytes(b"BF16-DRAFT")
+
+            fp8_draft = paths.models_dir / ink.key / "dflash2-fp8"
+            fp8_draft.mkdir(parents=True)
+            (fp8_draft / "config.json").write_text("{}")
+            (fp8_draft / "model.safetensors").write_bytes(b"FP8-DRAFT")
+
+            with mock.patch("bench.models._run", side_effect=AssertionError("unexpected download")):
+                cfg = BenchConfig(paths=paths, model=ink, speculative_mode="both")
+                model_paths = prepare_models(cfg, model=ink)
+                draft_paths = prepare_drafts(cfg, model=ink)
+
+            self.assertEqual(model_paths["genie"], mlx_dyn)
+            self.assertEqual(model_paths["mlx-dspark"], mlx_dyn)
+            self.assertEqual(model_paths["llama.cpp"], gguf_file)
+            self.assertEqual(model_paths["splash"], gguf_file)
+            self.assertIsNone(model_paths["mlx-lm"])
+            self.assertIsNone(model_paths["uzu"])
+
+            self.assertEqual(draft_paths["genie"], fp8_draft)
+            self.assertEqual(draft_paths["mlx-dspark"], bf16_draft)
+            self.assertEqual(draft_paths["splash"], bf16_draft)
+            self.assertIsNone(draft_paths["llama.cpp"])
+            self.assertIsNone(draft_paths["mlx-lm"])
+            self.assertIsNone(draft_paths["uzu"])
+
+            arms = plan_arms(cfg, ink, model_paths, draft_paths)
+            by_name = {a.display_name: a for a in arms}
+            self.assertEqual(
+                [a.display_name for a in arms],
+                [
+                    "genie",
+                    "genie+dflash2",
+                    "llama.cpp",
+                    "llama.cpp+dflash2",
+                    "mlx-lm",
+                    "mlx-dspark",
+                    "mlx-dspark+dflash2",
+                    "uzu",
+                    "splash+dflash2",
+                ],
+            )
+            self.assertIsNone(by_name["genie"].skip_reason)
+            self.assertIsNone(by_name["genie+dflash2"].skip_reason)
+            self.assertEqual(by_name["genie+dflash2"].draft_path, fp8_draft)
+            self.assertIsNone(by_name["llama.cpp"].skip_reason)
+            self.assertIn("inkling2_loop", by_name["llama.cpp+dflash2"].skip_reason or "")
+            self.assertIn("inkling2_loop", by_name["mlx-lm"].skip_reason or "")
+            self.assertIsNone(by_name["mlx-dspark"].skip_reason)
+            self.assertIsNone(by_name["mlx-dspark+dflash2"].skip_reason)
+            self.assertIn("inkling2_loop", by_name["uzu"].skip_reason or "")
+            self.assertIsNone(by_name["splash+dflash2"].skip_reason)
+
+            # End-to-end CLI `--model inkling-2-mini --dry-run` exits 0 and writes summary + JSON.
+            rc = bench_main([
+                "--home",
+                str(paths.home),
+                "--model",
+                "inkling-2-mini",
+                "--dry-run",
+            ])
+            self.assertEqual(rc, 0)
+            result_dirs = list(paths.results_dir.glob("*-inkling-2-mini"))
+            self.assertEqual(len(result_dirs), 1)
+            summary_md = (result_dirs[0] / "summary.md").read_text(encoding="utf-8")
+            self.assertIn("Inkling-2-Mini (4-bit)", summary_md)
+            self.assertIn("genie+dflash2", summary_md)
+
+    def test_inkling_2_mini_vision_suites_planning_and_dry_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = BenchPaths(home=root / "bench", repo_root=root)
+            ink = MODEL_CATALOG["inkling-2-mini"]
+
+            mlx_dyn = paths.model_format_dir("mlx-q4-dynamic", ink.key)
+            mlx_dyn.mkdir(parents=True)
+            (mlx_dyn / "config.json").write_text(
+                json.dumps({"model_type": "inkling2_loop", "vision_config": {"hidden_size": 1024}}),
+                encoding="utf-8",
+            )
+            (mlx_dyn / "tokenizer.json").write_text("{}", encoding="utf-8")
+            (mlx_dyn / "model-00001-of-00004.safetensors").write_bytes(b"MLX-INK-VLM")
+
+            fp8_draft = paths.models_dir / ink.key / "dflash2-fp8"
+            fp8_draft.mkdir(parents=True)
+            (fp8_draft / "config.json").write_text("{}", encoding="utf-8")
+            (fp8_draft / "model.safetensors").write_bytes(b"FP8-DRAFT")
+
+            bf16_draft = paths.draft_dir("bf16", ink.key)
+            bf16_draft.mkdir(parents=True)
+            (bf16_draft / "config.json").write_text("{}", encoding="utf-8")
+            (bf16_draft / "model.safetensors").write_bytes(b"BF16-DRAFT")
+
+            with mock.patch("bench.models._run", side_effect=AssertionError("unexpected download")):
+                cfg = BenchConfig(
+                    paths=paths,
+                    model=ink,
+                    engines=("genie", "splash", "mlx-dspark"),
+                    suites=("vision", "vision_concurrent"),
+                    speculative_mode="both",
+                )
+                model_paths = prepare_models(cfg, model=ink)
+                draft_paths = prepare_drafts(cfg, model=ink)
+
+            self.assertEqual(model_paths["genie"], mlx_dyn)
+            self.assertEqual(model_paths["splash"], mlx_dyn)
+            self.assertEqual(detect_vision_capability("genie", mlx_dyn), (True, None))
+            self.assertEqual(detect_vision_capability("splash", mlx_dyn), (True, None))
+
+            arms = plan_arms(cfg, ink, model_paths, draft_paths)
+            by_name = {a.display_name: a for a in arms}
+            self.assertIsNone(by_name["genie"].skip_reason)
+            self.assertIsNone(by_name["genie+dflash2"].skip_reason)
+            self.assertIsNone(by_name["splash+dflash2"].skip_reason)
+            self.assertIsNotNone(by_name["mlx-dspark"].skip_reason)
+
+            rc = bench_main([
+                "--home",
+                str(paths.home),
+                "--model",
+                "inkling-2-mini",
+                "--engines",
+                "genie,splash",
+                "--suites",
+                "vision,vision_concurrent",
+                "--dry-run",
+            ])
+            self.assertEqual(rc, 0)
+
+    def test_clean_models_unlinks_symlinks_without_touching_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bench_home = root / "bench"
+            hf_store = root / "Documents" / "huggingface.co" / "gpustack" / "Demo-MLX-4bit"
+            hf_store.mkdir(parents=True)
+            sentinel = hf_store / "model.safetensors"
+            sentinel.write_bytes(b"KEEP-ME-INTACT")
+
+            hf_dir_link_target = root / "Documents" / "huggingface.co" / "unsloth" / "Demo-GGUF"
+            hf_dir_link_target.mkdir(parents=True)
+            gguf_sentinel = hf_dir_link_target / "model.gguf"
+            gguf_sentinel.write_bytes(b"KEEP-GGUF")
+
+            q38_dir = bench_home / "models" / "qwen3.8-27b"
+            q38_dir.mkdir(parents=True)
+            (q38_dir / "mlx").symlink_to(hf_store)
+            real_copy = q38_dir / "uzu"
+            real_copy.mkdir()
+            (real_copy / "weights.bin").write_bytes(b"LOCAL-COPY")
+
+            ink_dir = bench_home / "models" / "inkling-2-mini"
+            ink_dir.mkdir(parents=True)
+            (ink_dir / "gguf").symlink_to(hf_dir_link_target)
+
+            # 1. Dry run touches nothing.
+            rc = bench_main(["--home", str(bench_home), "--clean-models", "--dry-run"])
+            self.assertEqual(rc, 0)
+            self.assertTrue((q38_dir / "mlx").is_symlink())
+            self.assertTrue(real_copy.is_dir())
+            self.assertTrue((ink_dir / "gguf").is_symlink())
+
+            # 2. Scoped --model qwen3.8-27b cleans only qwen3.8-27b, preserving symlink target & inkling-2-mini.
+            rc = bench_main(["--home", str(bench_home), "--model", "qwen3.8-27b", "--clean-models"])
+            self.assertEqual(rc, 0)
+            self.assertFalse((q38_dir / "mlx").exists())
+            self.assertFalse((q38_dir / "mlx").is_symlink())
+            self.assertFalse(real_copy.exists())
+            self.assertTrue(sentinel.is_file())
+            self.assertEqual(sentinel.read_bytes(), b"KEEP-ME-INTACT")
+            self.assertTrue((ink_dir / "gguf").is_symlink())
+
+            # 3. Unscoped --clean-models cleans remaining models while preserving symlink target.
+            rc = bench_main(["--home", str(bench_home), "--clean-models"])
+            self.assertEqual(rc, 0)
+            self.assertFalse((ink_dir / "gguf").is_symlink())
+            self.assertTrue(gguf_sentinel.is_file())
+            self.assertEqual(gguf_sentinel.read_bytes(), b"KEEP-GGUF")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -13,6 +13,7 @@ members = [
     "crates/models/ane",
     "crates/models/blocks",
     "crates/models/inkling2",
+    "tools/verify",
 ]
 resolver = "2"
 

@@ -1,0 +1,625 @@
+"""Idempotent model and DFlash2 drafter downloading into BENCH_HOME/models/."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import time
+
+from .config import BenchConfig, ENGINE_REPOS, ModelSpec, VISION_SUITES
+from .vision import find_mmproj_sibling
+
+
+MARKER_NAME = ".bench-model-ready.json"
+
+
+def _write_marker(directory: Path, payload: dict) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    payload = dict(payload, prepared_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    (directory / MARKER_NAME).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def _hf_cli(dry_run: bool = False) -> list[str] | None:
+    if shutil.which("hf"):
+        return ["hf", "download"]
+    if shutil.which("huggingface-cli"):
+        return ["huggingface-cli", "download"]
+    if dry_run:
+        return ["hf", "download"]
+    return None
+
+
+def _hf_hub_cache_root() -> Path:
+    if os.environ.get("HF_HUB_CACHE"):
+        return Path(os.environ["HF_HUB_CACHE"]).expanduser()
+    if os.environ.get("HF_HOME"):
+        return Path(os.environ["HF_HOME"]).expanduser() / "hub"
+    return Path.home() / ".cache" / "huggingface" / "hub"
+
+
+def _hf_snapshot_candidates(repo_id: str) -> list[Path]:
+    """Return local HF Hub snapshot directories for `repo_id` (main ref first)."""
+
+    repo_dir = _hf_hub_cache_root() / f"models--{repo_id.replace('/', '--')}"
+    snapshots_dir = repo_dir / "snapshots"
+    if not snapshots_dir.is_dir():
+        return []
+
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    ref_main = repo_dir / "refs" / "main"
+    if ref_main.is_file():
+        rev = ref_main.read_text(encoding="utf-8").strip()
+        if rev:
+            snap = snapshots_dir / rev
+            if snap.is_dir():
+                candidates.append(snap)
+                seen.add(snap)
+
+    for snap in sorted((p for p in snapshots_dir.iterdir() if p.is_dir()), reverse=True):
+        if snap not in seen:
+            candidates.append(snap)
+            seen.add(snap)
+    return candidates
+
+
+def _run(cmd: list[str], env: dict[str, str] | None = None, dry_run: bool = False) -> None:
+    print(f"[models] $ {' '.join(cmd)}")
+    if dry_run:
+        return
+    subprocess.run(cmd, check=True, env=env)
+
+
+def is_gguf_ready(directory: Path, filename: str) -> bool:
+    if not filename:
+        return False
+    target = directory / filename
+    return target.is_file() and target.stat().st_size > 0
+
+
+def is_mlx_ready(directory: Path) -> bool:
+    return (
+        (directory / "config.json").is_file()
+        and (directory / "tokenizer.json").is_file()
+        and any(directory.glob("*.safetensors"))
+    )
+
+
+def is_genie_ready(directory: Path) -> bool:
+    return (
+        (directory / "index.json").is_file()
+        and (directory / "config.json").is_file()
+        and (directory / "tokenizer.json").is_file()
+        and any(directory.glob("*.safetensors"))
+    )
+
+
+def is_uzu_ready(directory: Path) -> bool:
+    if (directory / MARKER_NAME).is_file():
+        return True
+    return directory.is_dir() and any(directory.iterdir())
+
+
+def is_dflash2_dir_ready(directory: Path) -> bool:
+    return (
+        directory.is_dir()
+        and (directory / "config.json").is_file()
+        and any(directory.glob("*.safetensors"))
+    )
+
+
+def is_dflash2_gguf_ready(directory: Path, filename: str) -> bool:
+    return is_gguf_ready(directory, filename)
+
+
+def ensure_gguf(config: BenchConfig, model: ModelSpec) -> Path:
+    dest = config.paths.model_format_dir("gguf", model.key)
+    target = dest / model.gguf_file
+    if is_gguf_ready(dest, model.gguf_file):
+        print(f"[models] reuse cached GGUF: {target}")
+        return target
+
+    cli = _hf_cli(dry_run=config.dry_run)
+    if cli is None:
+        raise RuntimeError(
+            "Neither `hf` nor `huggingface-cli` was found on PATH. "
+            "Install huggingface_hub (`uv tool install huggingface_hub`) or pass --model-dir llama.cpp=/path/to/model.gguf."
+        )
+    if not config.dry_run:
+        dest.mkdir(parents=True, exist_ok=True)
+    _run(
+        [*cli, model.gguf_repo, model.gguf_file, "--local-dir", str(dest)],
+        dry_run=config.dry_run,
+    )
+    if not config.dry_run:
+        if not is_gguf_ready(dest, model.gguf_file):
+            raise RuntimeError(f"GGUF download completed but {target} is missing or empty")
+        _write_marker(dest, {"format": "gguf", "repo": model.gguf_repo, "file": model.gguf_file})
+    return target
+
+
+def ensure_mmproj(config: BenchConfig, model: ModelSpec) -> Path | None:
+    """Download the model's optional GGUF `mmproj` sibling when vision suites run."""
+
+    if not model.mmproj_file or not model.gguf_repo:
+        return None
+    dest = config.paths.model_format_dir("gguf", model.key)
+    existing = find_mmproj_sibling(dest)
+    if existing is not None:
+        print(f"[models] reuse cached mmproj GGUF: {existing}")
+        return existing
+
+    target = dest / model.mmproj_file
+    cli = _hf_cli(dry_run=config.dry_run)
+    if cli is None:
+        print(
+            f"[models] skipping optional mmproj download for {model.key}: "
+            "neither `hf` nor `huggingface-cli` was found on PATH"
+        )
+        return None
+    if not config.dry_run:
+        dest.mkdir(parents=True, exist_ok=True)
+    _run(
+        [*cli, model.gguf_repo, model.mmproj_file, "--local-dir", str(dest)],
+        dry_run=config.dry_run,
+    )
+    if not config.dry_run and not is_gguf_ready(dest, model.mmproj_file):
+        raise RuntimeError(f"mmproj download completed but {target} is missing or empty")
+    return target
+
+
+def _cached_mlx_dir(config: BenchConfig, model: ModelSpec) -> Path | None:
+    """Return an existing ready MLX directory (`mlx`, `mlx-q4-dynamic`, or `q4-dynamic`)."""
+
+    for fmt_name in ("mlx", "mlx-q4-dynamic", "q4-dynamic"):
+        candidate = config.paths.model_format_dir(fmt_name, model.key)
+        if is_mlx_ready(candidate):
+            return candidate
+    return None
+
+
+def _cached_genie_fp8_draft_dir(config: BenchConfig, model: ModelSpec) -> Path | None:
+    """Return an existing ready FP8 DFlash2 directory (`dflash2-fp8` or `dflash2-genie-fp8`)."""
+
+    for candidate in (
+        config.paths.models_dir / model.key / "dflash2-fp8",
+        config.paths.draft_dir("genie-fp8", model.key),
+    ):
+        if is_dflash2_dir_ready(candidate):
+            return candidate
+    return None
+
+
+def ensure_mlx(config: BenchConfig, model: ModelSpec) -> Path:
+    cached = _cached_mlx_dir(config, model)
+    if cached is not None:
+        print(f"[models] reuse cached MLX model: {cached}")
+        return cached
+
+    dest = config.paths.model_format_dir("mlx", model.key)
+    cli = _hf_cli(dry_run=config.dry_run)
+    if cli is None:
+        raise RuntimeError(
+            "Neither `hf` nor `huggingface-cli` was found on PATH. "
+            "Install huggingface_hub or pass --model-dir mlx-lm=/path/to/mlx-model."
+        )
+    if not config.dry_run:
+        dest.mkdir(parents=True, exist_ok=True)
+    _run([*cli, model.mlx_repo, "--local-dir", str(dest)], dry_run=config.dry_run)
+    if not config.dry_run:
+        if not is_mlx_ready(dest):
+            raise RuntimeError(f"MLX download completed but required files are missing in {dest}")
+        _write_marker(dest, {"format": "mlx", "repo": model.mlx_repo})
+    return dest
+
+
+def ensure_genie(config: BenchConfig, model: ModelSpec) -> Path:
+    dest = config.paths.model_format_dir("genie", model.key)
+    if is_genie_ready(dest):
+        print(f"[models] reuse cached Genie Q4G64 model: {dest}")
+        return dest
+
+    cached_mlx = _cached_mlx_dir(config, model)
+    if cached_mlx is not None:
+        print(f"[models] genie using shared MLX 4-bit model: {cached_mlx}")
+        return cached_mlx
+
+    alt_genie = config.paths.model_format_dir("genie-q4-dynamic", model.key)
+    if is_genie_ready(alt_genie):
+        print(f"[models] reuse cached Genie Q4G64 model: {alt_genie}")
+        return alt_genie
+
+    # Genie loads mlx-community 4-bit (group 64) checkpoints directly, so reuse
+    # or download the shared MLX directory instead of converting HF BF16 weights.
+    mlx_dir = ensure_mlx(config, model)
+    print(f"[models] genie using shared MLX 4-bit model: {mlx_dir}")
+    return mlx_dir
+
+
+def ensure_uzu(config: BenchConfig, model: ModelSpec, uzu_bin: Path | None = None) -> Path | None:
+    dest = config.paths.model_format_dir("uzu", model.key)
+    if is_uzu_ready(dest):
+        print(f"[models] reuse cached uzu model: {dest}")
+        return dest
+
+    if not model.uzu_model_id:
+        print(f"[models] no upstream uzu model configured for {model.key}; uzu arm will be skipped")
+        return None
+
+    for snap in _hf_snapshot_candidates(model.uzu_model_id):
+        if is_uzu_ready(snap):
+            print(f"[models] reuse cached uzu model from HF Hub cache: {snap}")
+            return snap
+
+    cli = _hf_cli(dry_run=config.dry_run)
+    if cli is not None:
+        if not config.dry_run:
+            dest.mkdir(parents=True, exist_ok=True)
+        _run([*cli, model.uzu_model_id, "--local-dir", str(dest)], dry_run=config.dry_run)
+        if not config.dry_run:
+            _write_marker(dest, {"format": "uzu", "model_id": model.uzu_model_id})
+        return dest
+
+    if uzu_bin and (uzu_bin.is_file() or config.dry_run):
+        if not config.dry_run:
+            dest.mkdir(parents=True, exist_ok=True)
+        _run([str(uzu_bin), "download", model.uzu_model_id, "--output", str(dest)], dry_run=config.dry_run)
+        if not config.dry_run:
+            _write_marker(dest, {"format": "uzu", "model_id": model.uzu_model_id})
+        return dest
+
+    raise RuntimeError(
+        f"uzu model cache {dest} is empty and neither `hf` nor a download-capable uzu binary is available. "
+        "Install huggingface_hub or pass --model-dir uzu=/path/to/uzu-model."
+    )
+
+
+def ensure_dflash2_genie(config: BenchConfig, model: ModelSpec) -> Path | None:
+    """Ensure Genie's FP8+BF16 DFlash2 drafter directory is available locally."""
+
+    if not model.dflash2_genie_repo:
+        return None
+
+    base_dest = config.paths.draft_dir("genie-fp8", model.key)
+    subdir = model.dflash2_genie_subdir.strip("/")
+    sub_dest = base_dest / subdir if subdir else base_dest
+
+    if is_dflash2_dir_ready(base_dest):
+        print(f"[models] reuse cached Genie DFlash2 drafter: {base_dest}")
+        return base_dest
+    if subdir and is_dflash2_dir_ready(sub_dest):
+        print(f"[models] reuse cached Genie DFlash2 drafter: {sub_dest}")
+        return sub_dest
+
+    for snap in _hf_snapshot_candidates(model.dflash2_genie_repo):
+        candidate = snap / subdir if subdir else snap
+        if is_dflash2_dir_ready(candidate):
+            print(f"[models] reuse cached Genie DFlash2 drafter from HF Hub cache: {candidate}")
+            return candidate
+
+    cli = _hf_cli(dry_run=config.dry_run)
+    if cli is None:
+        raise RuntimeError(
+            "Neither `hf` nor `huggingface-cli` was found on PATH. "
+            "Install huggingface_hub or pass --draft-dir genie=/path/to/dflash2-fp8."
+        )
+    if not config.dry_run:
+        base_dest.mkdir(parents=True, exist_ok=True)
+    cmd = [*cli, model.dflash2_genie_repo]
+    if subdir:
+        cmd.extend(["--include", f"{subdir}/*"])
+    cmd.extend(["--local-dir", str(base_dest)])
+    _run(cmd, dry_run=config.dry_run)
+
+    target_dir = sub_dest if subdir else base_dest
+    if not config.dry_run:
+        if is_dflash2_dir_ready(target_dir):
+            resolved = target_dir
+        elif is_dflash2_dir_ready(base_dest):
+            resolved = base_dest
+        else:
+            raise RuntimeError(
+                f"Genie DFlash2 download completed but config.json/*.safetensors missing in {target_dir}"
+            )
+        _write_marker(
+            resolved,
+            {
+                "format": "dflash2-genie-fp8",
+                "repo": model.dflash2_genie_repo,
+                "subdir": subdir,
+            },
+        )
+        return resolved
+    return target_dir
+
+
+def ensure_dflash2_gguf(config: BenchConfig, model: ModelSpec) -> Path | None:
+    """Ensure llama.cpp's GGUF DFlash2 drafter file is available locally."""
+
+    if not model.dflash2_gguf_repo or not model.dflash2_gguf_file:
+        return None
+
+    dest = config.paths.draft_dir("gguf", model.key)
+    target = dest / model.dflash2_gguf_file
+    if is_dflash2_gguf_ready(dest, model.dflash2_gguf_file):
+        print(f"[models] reuse cached DFlash2 GGUF drafter: {target}")
+        return target
+
+    for snap in _hf_snapshot_candidates(model.dflash2_gguf_repo):
+        if is_dflash2_gguf_ready(snap, model.dflash2_gguf_file):
+            cached_file = snap / model.dflash2_gguf_file
+            print(f"[models] reuse cached DFlash2 GGUF drafter from HF Hub cache: {cached_file}")
+            return cached_file
+
+    cli = _hf_cli(dry_run=config.dry_run)
+    if cli is None:
+        raise RuntimeError(
+            "Neither `hf` nor `huggingface-cli` was found on PATH. "
+            "Install huggingface_hub or pass --draft-dir llama.cpp=/path/to/dflash2.gguf."
+        )
+    if not config.dry_run:
+        dest.mkdir(parents=True, exist_ok=True)
+    _run(
+        [*cli, model.dflash2_gguf_repo, model.dflash2_gguf_file, "--local-dir", str(dest)],
+        dry_run=config.dry_run,
+    )
+    if not config.dry_run:
+        if not is_dflash2_gguf_ready(dest, model.dflash2_gguf_file):
+            raise RuntimeError(f"DFlash2 GGUF download completed but {target} is missing or empty")
+        _write_marker(
+            dest,
+            {
+                "format": "dflash2-gguf",
+                "repo": model.dflash2_gguf_repo,
+                "file": model.dflash2_gguf_file,
+            },
+        )
+    return target
+
+
+def ensure_dflash2_bf16(config: BenchConfig, model: ModelSpec) -> Path | None:
+    """Ensure Splash's BF16 safetensors DFlash2 drafter directory is available locally."""
+
+    if not model.dflash2_bf16_repo:
+        return None
+
+    dest = config.paths.draft_dir("bf16", model.key)
+    if is_dflash2_dir_ready(dest):
+        print(f"[models] reuse cached DFlash2 BF16 drafter: {dest}")
+        return dest
+
+    for snap in _hf_snapshot_candidates(model.dflash2_bf16_repo):
+        if is_dflash2_dir_ready(snap):
+            print(f"[models] reuse cached DFlash2 BF16 drafter from HF Hub cache: {snap}")
+            return snap
+
+    cli = _hf_cli(dry_run=config.dry_run)
+    if cli is None:
+        raise RuntimeError(
+            "Neither `hf` nor `huggingface-cli` was found on PATH. "
+            "Install huggingface_hub or pass --draft-dir splash=/path/to/dflash2-bf16."
+        )
+    if not config.dry_run:
+        dest.mkdir(parents=True, exist_ok=True)
+    _run([*cli, model.dflash2_bf16_repo, "--local-dir", str(dest)], dry_run=config.dry_run)
+    if not config.dry_run:
+        if not is_dflash2_dir_ready(dest):
+            raise RuntimeError(f"DFlash2 BF16 download completed but required files are missing in {dest}")
+        _write_marker(dest, {"format": "dflash2-bf16", "repo": model.dflash2_bf16_repo})
+    return dest
+
+
+def prepare_models(
+    config: BenchConfig,
+    built_bins: dict[str, Path] | None = None,
+    model: ModelSpec | None = None,
+) -> dict[str, Path | None]:
+    """Ensure every selected engine has its target model cached under BENCH_HOME/models/."""
+
+    active_model = model or config.model
+    resolved: dict[str, Path | None] = {}
+    memo_by_fmt: dict[str, Path | None] = {}
+    built_bins = built_bins or {}
+
+    vision_requested = any(s in VISION_SUITES for s in config.suites)
+    vision_only = bool(config.suites) and all(s in VISION_SUITES for s in config.suites)
+
+    for engine in config.engines:
+        if engine in config.model_overrides:
+            override = config.model_overrides[engine].expanduser().resolve()
+            if not config.dry_run and not override.exists():
+                raise RuntimeError(f"--model-dir override for {engine} does not exist: {override}")
+            print(f"[models] using explicit {engine} model path: {override}")
+            resolved[engine] = override
+            continue
+
+        unsupported = active_model.unsupported_engine_reason(engine)
+        if unsupported is not None:
+            print(f"[models] skipping {engine} model preparation for {active_model.key}: {unsupported}")
+            resolved[engine] = None
+            continue
+
+        fmt = ENGINE_REPOS[engine].model_format
+        # Splash supports vision natively on MLX checkpoints (its GGUF loader does
+        # not accept llama.cpp --mmproj siblings). For vision-only runs, reuse the
+        # shared MLX VLM directory automatically.
+        if vision_only and engine == "splash":
+            path = memo_by_fmt.get("mlx") or ensure_mlx(config, active_model)
+            memo_by_fmt["mlx"] = path
+            print(f"[models] splash using shared MLX VLM directory for vision: {path}")
+            resolved[engine] = path
+            continue
+
+        if fmt in memo_by_fmt:
+            resolved[engine] = memo_by_fmt[fmt]
+            continue
+
+        if fmt == "gguf":
+            path: Path | None = ensure_gguf(config, active_model)
+            if vision_requested:
+                ensure_mmproj(config, active_model)
+        elif fmt == "mlx":
+            path = ensure_mlx(config, active_model)
+        elif fmt == "genie":
+            if "mlx" in memo_by_fmt and not is_genie_ready(
+                config.paths.model_format_dir("genie", active_model.key)
+            ):
+                path = memo_by_fmt["mlx"]
+            else:
+                path = ensure_genie(config, active_model)
+                if path is not None and is_mlx_ready(path) and not is_genie_ready(path):
+                    memo_by_fmt["mlx"] = path
+        elif fmt == "uzu":
+            path = ensure_uzu(config, active_model, built_bins.get("uzu"))
+        else:
+            raise ValueError(f"unsupported model format: {fmt}")
+
+        memo_by_fmt[fmt] = path
+        resolved[engine] = path
+    return resolved
+
+
+def prepare_drafts(
+    config: BenchConfig,
+    model: ModelSpec | None = None,
+) -> dict[str, Path | None]:
+    """Ensure DFlash2 drafters needed by selected engines and `speculative_mode` are cached."""
+
+    active_model = model or config.model
+    resolved: dict[str, Path | None] = {}
+    memo_by_fmt: dict[str, Path | None] = {}
+
+    for engine in config.engines:
+        if engine not in config.model_overrides and active_model.unsupported_engine_reason(engine) is not None:
+            resolved[engine] = None
+            continue
+
+        repo_meta = ENGINE_REPOS[engine]
+        mode = repo_meta.dflash2_mode
+        needs_draft = mode == "always-on" or (
+            mode == "toggleable" and config.speculative_mode in ("on", "both")
+        )
+        if not needs_draft:
+            resolved[engine] = None
+            continue
+
+        if engine in config.draft_overrides:
+            override = config.draft_overrides[engine].expanduser().resolve()
+            if not config.dry_run and not override.exists():
+                raise RuntimeError(f"--draft-dir override for {engine} does not exist: {override}")
+            print(f"[models] using explicit {engine} DFlash2 drafter path: {override}")
+            resolved[engine] = override
+            continue
+
+        unsupported_dflash2 = active_model.unsupported_dflash2_reason(engine)
+        if unsupported_dflash2 is not None:
+            print(
+                f"[models] skipping {engine} DFlash2 drafter for {active_model.key}: "
+                f"{unsupported_dflash2}"
+            )
+            resolved[engine] = None
+            continue
+
+        if engine == "genie":
+            cached_fp8 = _cached_genie_fp8_draft_dir(config, active_model)
+            if cached_fp8 is not None:
+                print(f"[models] reuse cached Genie DFlash2 FP8 drafter: {cached_fp8}")
+                resolved[engine] = cached_fp8
+                continue
+
+        draft_fmt = repo_meta.draft_format
+        if draft_fmt in memo_by_fmt:
+            resolved[engine] = memo_by_fmt[draft_fmt]
+            continue
+
+        if draft_fmt == "genie-fp8":
+            draft_path = ensure_dflash2_genie(config, active_model)
+        elif draft_fmt == "gguf":
+            draft_path = ensure_dflash2_gguf(config, active_model)
+        elif draft_fmt == "bf16":
+            draft_path = ensure_dflash2_bf16(config, active_model)
+        else:
+            draft_path = None
+
+        memo_by_fmt[draft_fmt] = draft_path
+        resolved[engine] = draft_path
+
+    return resolved
+
+
+def _remove_entry_symlink_safe(entry: Path, *, dry_run: bool = False) -> str:
+    """Remove `entry` safely: unlink symlinks without ever touching their target."""
+
+    if entry.is_symlink():
+        target = os.readlink(entry)
+        action = "unlink_symlink"
+        print(f"[models] {'[dry-run] ' if dry_run else ''}unlink symlink: {entry} -> {target}")
+        if not dry_run:
+            entry.unlink()
+        return action
+
+    if entry.is_dir():
+        action = "remove_dir"
+        print(f"[models] {'[dry-run] ' if dry_run else ''}remove directory: {entry}")
+        if not dry_run:
+            shutil.rmtree(entry)
+        return action
+
+    action = "remove_file"
+    print(f"[models] {'[dry-run] ' if dry_run else ''}remove file: {entry}")
+    if not dry_run:
+        entry.unlink(missing_ok=True)
+    return action
+
+
+def clean_models(
+    config: BenchConfig,
+    *,
+    model_keys: tuple[str, ...] | list[str] | None = None,
+) -> list[dict[str, str]]:
+    """Clean cached model entries under `BENCH_HOME/models/`.
+
+    Symlinks (either at the model-key directory level or per-format children)
+    are ONLY unlinked; their underlying targets (e.g. under
+    `~/Documents/huggingface.co/...`) are never modified or deleted.
+    """
+
+    models_root = config.paths.models_dir
+    if not models_root.exists() and not models_root.is_symlink():
+        return []
+
+    records: list[dict[str, str]] = []
+    if models_root.is_symlink():
+        action = _remove_entry_symlink_safe(models_root, dry_run=config.dry_run)
+        records.append({"path": str(models_root), "action": action})
+        return records
+
+    if model_keys is not None:
+        targets = [models_root / key for key in model_keys]
+    else:
+        targets = sorted(models_root.iterdir())
+
+    for model_dir in targets:
+        if not model_dir.exists() and not model_dir.is_symlink():
+            continue
+        if model_dir.is_symlink():
+            action = _remove_entry_symlink_safe(model_dir, dry_run=config.dry_run)
+            records.append({"path": str(model_dir), "action": action})
+            continue
+        if model_dir.is_dir():
+            for child in sorted(model_dir.iterdir()):
+                action = _remove_entry_symlink_safe(child, dry_run=config.dry_run)
+                records.append({"path": str(child), "action": action})
+            if not config.dry_run:
+                try:
+                    model_dir.rmdir()
+                except OSError:
+                    pass
+        else:
+            action = _remove_entry_symlink_safe(model_dir, dry_run=config.dry_run)
+            records.append({"path": str(model_dir), "action": action})
+
+    return records

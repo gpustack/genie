@@ -1,0 +1,60 @@
+{
+  "_note": "Expected profile fixture for the verification model, written by hand from recorded checkpoint facts. It is not produced by the profile generator under test. Every leaf here is a recorded source fact; unrecorded fields are absent rather than guessed, and are asserted separately in test_profile.py.",
+
+  "profile_version": 1,
+  "architecture": "Qwen3_5ForConditionalGeneration",
+  "model_type": "qwen3_5",
+  "crate_path": "crates/models/qwen3_5",
+  "alignment": 64,
+
+  "text_config": {
+    "model_type": "qwen3_5_text",
+    "num_hidden_layers": 64,
+    "linear_attention_layers": 48,
+    "full_attention_layers": 16,
+    "hidden_size": 5120,
+    "intermediate_size": 17408,
+    "num_attention_heads": 24,
+    "num_key_value_heads": 4,
+    "head_dim": 256,
+    "vocab_size": 248320,
+    "tie_word_embeddings": false
+  },
+
+  "vision_config": {
+    "model_type": "qwen3_5_vision",
+    "depth": 27,
+    "hidden_size": 1152,
+    "intermediate_size": 4304,
+    "out_hidden_size": 5120,
+    "patch_size": 16,
+    "temporal_patch_size": 2,
+    "spatial_merge_size": 2
+  },
+
+  "quantization": {
+    "mode": "affine",
+    "bits": 4,
+    "group_size": 64
+  },
+
+  "excluded_count": 15,
+
+  "tensor_inventory": {
+    "source_keys": 1199,
+    "quantized_modules": 498,
+    "preserved_tensors": 686,
+    "excluded_tensors": 15,
+    "emitted_tensors": 2180
+  },
+
+  "one_time_transforms": {
+    "norm_offset": 161,
+    "conv1d_axes": 48
+  },
+
+  "shard_sources": {
+    "model-00001-of-00002-q4g64.safetensors": "model-00001-of-00002.safetensors",
+    "model-00002-of-00002-q4g64.safetensors": "model-00002-of-00002.safetensors"
+  }
+}
