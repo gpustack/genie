@@ -1,0 +1,69 @@
+[package]
+name = "engine"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# Acceptance-only observation and injection. Off by default, and a default build
+# must not gain a control, an allocation, an output field or a protocol change --
+# so every seam behind this feature is `cfg`-gated rather than runtime-gated.
+acceptance = ["sampling/acceptance", "qwen3_5/acceptance", "spec/acceptance"]
+
+# Tests that open a real Metal device. On by default for local `cargo test --workspace`;
+# disabled on device-free CI runners via `--no-default-features`.
+device-tests = []
+default = ["device-tests"]
+
+# The request-end telemetry is only observable in a build that carries the
+# acceptance seams, so the test that reads it cannot compile without them.
+# `required-features` below stops the target compiling at all; the feature
+# declaration above is what makes the seam exist to compile against.
+[[test]]
+name = "request_telemetry"
+path = "tests/request_telemetry.rs"
+required-features = ["acceptance"]
+
+[dependencies]
+# The resident model, its tokenizer and its chat template. The engine opens
+# them on the execution thread and never moves them off it.
+qwen3_5 = { path = "../models/qwen3_5" }
+inkling2 = { path = "../models/inkling2" }
+# The visual front end. Decoding, geometry and the position table live here;
+# the tower that executes a plan is model logic and stays in `qwen3_5`. The
+# engine depends on both, so the graph stays acyclic and the seam is plain data.
+vision = { path = "../vision" }
+# The device sampler. Its kernels are compiled onto the model's own device,
+# and its pipeline runs inside the decode step's single commit.
+sampling = { path = "../sampling" }
+# The hot prefix cache. It owns the radix tree, the leases and the fences; the
+# engine owns the namespace, the byte arithmetic and the budget around it.
+cache = { path = "../cache" }
+# Speculative decoding. The engine holds the drafter and runs the block loop;
+# `spec` owns the loop's own rules, so they are decided in one place rather than
+# re-derived at each call site in the decode loop.
+spec = { path = "../spec" }
+# The drafter itself. The engine opens it once, keeps it resident beside the
+# target and borrows the target's vocabulary through it.
+dflash2 = { path = "../models/dflash2" }
+# The device layer, used only to tell one device error apart from the rest so
+# a fully masked row is reported as the request's failure. It never appears in
+# this crate's public API, which is why the handle can carry no Metal type.
+metal = { path = "../metal" }
+# The Neural Engine lane of the prefill's dense feed-forward. The engine only
+# constructs and installs it when a caller asks for `--ane-prefill`; the lane
+# builds, verifies and retires on its own terms. The feature is additive: a
+# default build compiles the lane's binding in, which touches no framework at
+# load time.
+ane = { path = "../models/ane", features = ["ane-prefill"] }
+# The tool surface carries JSON Schema declarations and the raw argument text
+# a model wrote. Both are data the caller hands over and gets back verbatim, so
+# they stay in a real JSON codec instead of a hand-rolled string type.
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+# The workspace bans `unsafe` by default. Only `metal::nn` opts back in,
+# and only for the checked device copies it documents.
+[lints]
+workspace = true

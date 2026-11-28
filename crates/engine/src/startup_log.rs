@@ -1,0 +1,587 @@
+//! Unified structured startup entry logs for `genie serve` and `genie generate`.
+//!
+//! Renders one concise, aligned startup block covering hardware device & tier,
+//! model topology & capacity, precision formats, startup-frozen prefill
+//! acceleration (ANE auto-calibration outcome or explicit pure-GPU reason),
+//! speculative decoding status, and prefix cache configuration.
+
+use std::fmt;
+use std::path::Path;
+
+use ane::prefill::AneInstallOutcome;
+use metal::identity::GpuFamily;
+use metal::nn::{Device, HardwareTier};
+
+const KIB: u64 = 1024;
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// Device hardware and Metal routing summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceSummary {
+    /// Device name reported by Metal (e.g. `"Apple M5 Max"`).
+    pub chip_name: String,
+    /// Highest reported Apple GPU architecture family (e.g. `"apple10"` or `"unknown"`).
+    pub gpu_family: String,
+    /// Highest reported Metal version family (e.g. `"metal4"` or `"unknown"`).
+    pub metal_version: String,
+    /// Resolved execution hardware tier (`"baseline_mma"`, `"half_mma"`, `"tensor_ops"`).
+    pub hardware_tier: String,
+}
+
+impl DeviceSummary {
+    /// Read device identity and resolved execution tier from an open Metal [`Device`].
+    pub fn from_device(device: &Device) -> Self {
+        let gpu_family = device
+            .architecture()
+            .map_or("unknown", GpuFamily::name)
+            .to_string();
+        let metal_version = device
+            .metal_version()
+            .map_or("unknown", GpuFamily::name)
+            .to_string();
+        let hardware_tier = HardwareTier::from_device(device).as_str().to_string();
+        Self {
+            chip_name: device.name(),
+            gpu_family,
+            metal_version,
+            hardware_tier,
+        }
+    }
+}
+
+/// Model FFN topology for startup reporting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelTopology {
+    /// Dense feed-forward backbone (e.g. `qwen3_5`).
+    Dense,
+    /// Sparse Mixture-of-Experts backbone (e.g. `inkling2_loop`).
+    SparseMoe,
+}
+
+impl ModelTopology {
+    /// Canonical lowercase label for startup logs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dense => "dense",
+            Self::SparseMoe => "sparse-moe",
+        }
+    }
+}
+
+impl fmt::Display for ModelTopology {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Model architecture and capacity summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelSummary {
+    /// Model type identifier (e.g. `"qwen3_5"`, `"inkling2_loop"`).
+    pub model_type: String,
+    /// Dense vs sparse-MoE FFN topology.
+    pub topology: ModelTopology,
+    /// Resolved token context capacity.
+    pub context: usize,
+    /// Maximum concurrent active requests (`1` for `generate`, `--concurrency` for `serve`).
+    pub concurrency: usize,
+}
+
+/// Weight, KV cache, and prefill activation precision summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrecisionSummary {
+    /// Weight storage format (e.g. `"q4g64"`, `"q4g64-dynamic"`, `"uzu-q4g64"`).
+    pub weight_format: String,
+    /// Full-attention KV cache precision (`"bf16"`, `"int8"`, `"fp32"`).
+    pub kv_format: String,
+    /// Prefill intermediate activation precision (`"bf16"`, `"int8"`, `"auto"`, `"fp32"`).
+    pub activation_format: String,
+}
+
+/// Startup-frozen prefill acceleration status (always explicit, never silent).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PrefillAccelerationSummary {
+    /// GPU + Apple Neural Engine FFN co-prefill lane enabled.
+    Ane {
+        /// Intermediate channel units assigned to the ANE (blocks of 512).
+        share_units: usize,
+        /// Total intermediate channel units in the model.
+        total_units: usize,
+        /// Minimum chunk row count routed to the ANE split.
+        min_rows: usize,
+        /// Net latency reduction fraction over pure GPU (`0.142` -> `+14.2%`),
+        /// or `None` when selected by manual override.
+        gain: Option<f64>,
+        /// Whether calibration was loaded from the on-disk cache.
+        cached: bool,
+    },
+    /// Pure GPU prefill with an explicit structured reason.
+    Gpu {
+        /// Structured reason explaining why ANE acceleration is inactive.
+        reason: String,
+    },
+}
+
+impl PrefillAccelerationSummary {
+    /// Build a startup summary directly from [`AneInstallOutcome`].
+    pub fn from_ane_outcome(outcome: &AneInstallOutcome) -> Self {
+        match outcome {
+            AneInstallOutcome::Enabled {
+                share_units,
+                total_units,
+                min_rows,
+                predicted_gain,
+                from_cache,
+                ..
+            } => Self::Ane {
+                share_units: *share_units,
+                total_units: *total_units,
+                min_rows: *min_rows,
+                gain: *predicted_gain,
+                cached: *from_cache,
+            },
+            AneInstallOutcome::PureGpu { reason, .. } => Self::Gpu {
+                reason: reason.clone(),
+            },
+        }
+    }
+
+    /// Explicit pure-GPU reason when `--no-ane-accelerate` was passed.
+    pub fn gpu_disabled_flag() -> Self {
+        Self::Gpu {
+            reason: "disabled (--no-ane-accelerate)".to_string(),
+        }
+    }
+
+    /// Explicit pure-GPU reason for sparse-MoE / non-dense FFN architectures.
+    pub fn gpu_non_dense() -> Self {
+        Self::Gpu {
+            reason: "non-dense FFN".to_string(),
+        }
+    }
+
+    /// Explicit pure-GPU reason when the host GPU family is outside `Apple9+`.
+    pub fn gpu_unsupported_family(family: Option<GpuFamily>) -> Self {
+        let label = family.map_or("unknown", GpuFamily::name);
+        Self::Gpu {
+            reason: format!("unsupported family ({label})"),
+        }
+    }
+
+    /// Explicit pure-GPU status carrying a custom reason string.
+    pub fn gpu_reason(reason: impl Into<String>) -> Self {
+        Self::Gpu {
+            reason: reason.into(),
+        }
+    }
+}
+
+/// Speculative decoding status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpeculativeSummary {
+    /// DFlash2 speculative decoding active.
+    Dflash2 {
+        /// Short drafter checkpoint label.
+        drafter: String,
+        /// Resolved maximum concurrent speculative lanes.
+        spec_max_lanes: usize,
+    },
+    /// Embedded native Multi-Token Prediction (`mtp.*`) self-speculation active.
+    Mtp {
+        /// Number of chained draft tokens proposed per verification round.
+        draft_tokens: usize,
+    },
+    /// Speculative decoding inactive with an explicit reason.
+    Off {
+        /// Why speculative decoding is off.
+        reason: String,
+    },
+}
+
+/// Prefix cache configuration summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrefixCacheSummary {
+    /// Radix prefix cache active.
+    On {
+        /// Tokens per physical KV page.
+        page_size: usize,
+        /// Retained hot byte ceiling.
+        hot_budget_bytes: u64,
+        /// Cold tier SSD directory path, or `None` when disabled.
+        cold_tier: Option<String>,
+    },
+    /// Prefix cache disabled.
+    Off,
+}
+
+/// Complete structured startup entry block emitted once on `serve` / `generate`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StartupEntryLog {
+    /// Hardware device and Metal routing summary.
+    pub device: DeviceSummary,
+    /// Model architecture and capacity summary.
+    pub model: ModelSummary,
+    /// Weight, KV, and activation precision summary.
+    pub precision: PrecisionSummary,
+    /// Prefill acceleration status (ANE details or pure-GPU reason).
+    pub prefill_acceleration: PrefillAccelerationSummary,
+    /// Speculative decoding status.
+    pub speculative: SpeculativeSummary,
+    /// Prefix cache status.
+    pub prefix_cache: PrefixCacheSummary,
+}
+
+impl StartupEntryLog {
+    /// Render the aligned multi-line startup entry block.
+    pub fn format(&self) -> String {
+        let prefill_line = match &self.prefill_acceleration {
+            PrefillAccelerationSummary::Ane {
+                share_units,
+                total_units,
+                min_rows,
+                gain,
+                cached,
+            } => {
+                let pct = 100.0 * (*share_units as f64) / (*total_units).max(1) as f64;
+                let gain_text = match gain {
+                    Some(g) => format!("{:+.1}%", g * 100.0),
+                    None => "override".to_string(),
+                };
+                let source = if *cached { "cached" } else { "measured" };
+                format!(
+                    "ane (share={share_units}/{total_units} ({pct:.0}%), min_rows={min_rows}, gain={gain_text}, {source})"
+                )
+            }
+            PrefillAccelerationSummary::Gpu { reason } => format!("gpu (reason={reason})"),
+        };
+
+        let speculative_line = match &self.speculative {
+            SpeculativeSummary::Dflash2 {
+                drafter,
+                spec_max_lanes,
+            } => format!("dflash2 (drafter={drafter}, spec_max_lanes={spec_max_lanes})"),
+            SpeculativeSummary::Mtp { draft_tokens } => {
+                format!("mtp (embedded, draft_tokens={draft_tokens})")
+            }
+            SpeculativeSummary::Off { reason } => format!("off (reason={reason})"),
+        };
+
+        let prefix_cache_line = match &self.prefix_cache {
+            PrefixCacheSummary::On {
+                page_size,
+                hot_budget_bytes,
+                cold_tier,
+            } => {
+                let hot = format_bytes(*hot_budget_bytes);
+                let cold = match cold_tier {
+                    Some(dir) => format!("on ({dir})"),
+                    None => "off".to_string(),
+                };
+                format!("on (page_size={page_size}, hot_budget={hot}, cold_tier={cold})")
+            }
+            PrefixCacheSummary::Off => "off".to_string(),
+        };
+
+        format!(
+            "genie: startup\n  \
+             device:       {} ({}, {}, tier={})\n  \
+             model:        {} ({}, context={}, concurrency={})\n  \
+             precision:    weights={}, kv={}, activation={}\n  \
+             prefill:      {prefill_line}\n  \
+             speculative:  {speculative_line}\n  \
+             prefix_cache: {prefix_cache_line}",
+            self.device.chip_name,
+            self.device.gpu_family,
+            self.device.metal_version,
+            self.device.hardware_tier,
+            self.model.model_type,
+            self.model.topology,
+            self.model.context,
+            self.model.concurrency,
+            self.precision.weight_format,
+            self.precision.kv_format,
+            self.precision.activation_format,
+        )
+    }
+
+    /// Print the formatted startup entry block to standard error.
+    pub fn emit(&self) {
+        eprintln!("{}", self.format());
+    }
+}
+
+/// Inspect a checkpoint directory to derive a concise weight format label
+/// (`"q4g64"`, `"q4g64-dynamic"`, `"uzu-q4g64"`, `"bf16"`, etc.).
+pub fn detect_weight_format(directory: &Path) -> String {
+    if qwen3_5::Weights::is_uzu_directory(directory) {
+        return "uzu-q4g64".to_string();
+    }
+    if let Ok(doc) = std::fs::read_to_string(directory.join("config.json")) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&doc) {
+            if let Some(q) = val
+                .get("quantization")
+                .or_else(|| val.get("quantization_config"))
+                .and_then(serde_json::Value::as_object)
+            {
+                let bits = q.get("bits").and_then(serde_json::Value::as_u64);
+                let group = q.get("group_size").and_then(serde_json::Value::as_u64);
+                let has_dynamic = q
+                    .keys()
+                    .any(|k| !matches!(k.as_str(), "bits" | "group_size" | "mode"));
+                if let (Some(b), Some(g)) = (bits, group) {
+                    return if has_dynamic {
+                        format!("q{b}g{g}-dynamic")
+                    } else {
+                        format!("q{b}g{g}")
+                    };
+                }
+            }
+        }
+    }
+    if let Ok(doc) = std::fs::read_to_string(directory.join("index.json")) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&doc) {
+            if let Some(meta) = val.get("metadata") {
+                if let Some(q) = meta
+                    .get("quantization")
+                    .and_then(serde_json::Value::as_object)
+                {
+                    let bits = q.get("bits").and_then(serde_json::Value::as_u64);
+                    let group = q.get("group_size").and_then(serde_json::Value::as_u64);
+                    let has_dynamic = meta
+                        .get("mixed_precision")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false)
+                        || meta
+                            .get("quantization_overrides")
+                            .and_then(serde_json::Value::as_object)
+                            .is_some_and(|m| !m.is_empty());
+                    if let (Some(b), Some(g)) = (bits, group) {
+                        return if has_dynamic {
+                            format!("q{b}g{g}-dynamic")
+                        } else {
+                            format!("q{b}g{g}")
+                        };
+                    }
+                }
+            }
+        }
+    }
+    "bf16".to_string()
+}
+
+/// Concise human-readable drafter label derived from its directory path.
+pub fn drafter_label(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Format a byte count into a compact IEC unit string (`GiB`, `MiB`, `KiB`, `B`).
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ane::prefill::AneInstallOutcome;
+
+    fn sample_device() -> DeviceSummary {
+        DeviceSummary {
+            chip_name: "Apple M5 Max".to_string(),
+            gpu_family: "apple10".to_string(),
+            metal_version: "metal4".to_string(),
+            hardware_tier: "tensor_ops".to_string(),
+        }
+    }
+
+    #[test]
+    fn formats_ane_enabled_serve_entry_log() {
+        let log = StartupEntryLog {
+            device: sample_device(),
+            model: ModelSummary {
+                model_type: "qwen3_5".to_string(),
+                topology: ModelTopology::Dense,
+                context: 16384,
+                concurrency: 8,
+            },
+            precision: PrecisionSummary {
+                weight_format: "q4g64".to_string(),
+                kv_format: "bf16".to_string(),
+                activation_format: "bf16".to_string(),
+            },
+            prefill_acceleration: PrefillAccelerationSummary::from_ane_outcome(
+                &AneInstallOutcome::Enabled {
+                    share_units: 7,
+                    total_units: 34,
+                    min_rows: 512,
+                    predicted_gain: Some(0.142),
+                    from_cache: true,
+                    planned_bytes: 120 * MIB,
+                    verify_rms: 0.016,
+                    calibration_ms: 140.0,
+                },
+            ),
+            speculative: SpeculativeSummary::Dflash2 {
+                drafter: "dflash2-bf16".to_string(),
+                spec_max_lanes: 8,
+            },
+            prefix_cache: PrefixCacheSummary::On {
+                page_size: 32,
+                hot_budget_bytes: 10 * GIB + 512 * MIB,
+                cold_tier: Some("/tmp/cold".to_string()),
+            },
+        };
+        let rendered = log.format();
+        assert!(rendered.starts_with("genie: startup\n"), "{rendered}");
+        assert!(
+            rendered.contains("device:       Apple M5 Max (apple10, metal4, tier=tensor_ops)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("model:        qwen3_5 (dense, context=16384, concurrency=8)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("precision:    weights=q4g64, kv=bf16, activation=bf16"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "prefill:      ane (share=7/34 (21%), min_rows=512, gain=+14.2%, cached)"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("speculative:  dflash2 (drafter=dflash2-bf16, spec_max_lanes=8)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "prefix_cache: on (page_size=32, hot_budget=10.5 GiB, cold_tier=on (/tmp/cold))"
+            ),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn formats_disabled_non_dense_and_no_gain_gpu_reasons() {
+        let cases = [
+            (
+                ModelSummary {
+                    model_type: "qwen3_5".to_string(),
+                    topology: ModelTopology::Dense,
+                    context: 8192,
+                    concurrency: 1,
+                },
+                PrefillAccelerationSummary::gpu_disabled_flag(),
+                "prefill:      gpu (reason=disabled (--no-ane-accelerate))",
+            ),
+            (
+                ModelSummary {
+                    model_type: "inkling2_loop".to_string(),
+                    topology: ModelTopology::SparseMoe,
+                    context: 16384,
+                    concurrency: 8,
+                },
+                PrefillAccelerationSummary::gpu_non_dense(),
+                "prefill:      gpu (reason=non-dense FFN)",
+            ),
+            (
+                ModelSummary {
+                    model_type: "qwen3_5".to_string(),
+                    topology: ModelTopology::Dense,
+                    context: 8192,
+                    concurrency: 4,
+                },
+                PrefillAccelerationSummary::from_ane_outcome(&AneInstallOutcome::PureGpu {
+                    reason: "net gain +1.8% < 5.0% threshold".to_string(),
+                    from_cache: false,
+                    calibration_ms: 850.0,
+                }),
+                "prefill:      gpu (reason=net gain +1.8% < 5.0% threshold)",
+            ),
+            (
+                ModelSummary {
+                    model_type: "qwen3_5".to_string(),
+                    topology: ModelTopology::Dense,
+                    context: 8192,
+                    concurrency: 4,
+                },
+                PrefillAccelerationSummary::gpu_unsupported_family(Some(GpuFamily::Apple8)),
+                "prefill:      gpu (reason=unsupported family (apple8))",
+            ),
+        ];
+
+        for (model, prefill_acceleration, expected_line) in cases {
+            let log = StartupEntryLog {
+                device: sample_device(),
+                model,
+                precision: PrecisionSummary {
+                    weight_format: "q4g64".to_string(),
+                    kv_format: "bf16".to_string(),
+                    activation_format: "int8".to_string(),
+                },
+                prefill_acceleration,
+                speculative: SpeculativeSummary::Off {
+                    reason: "no drafter".to_string(),
+                },
+                prefix_cache: PrefixCacheSummary::Off,
+            };
+            let rendered = log.format();
+            assert!(
+                rendered.contains(expected_line),
+                "missing {expected_line:?} in:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("speculative:  off (reason=no drafter)"),
+                "{rendered}"
+            );
+            assert!(rendered.contains("prefix_cache: off"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn formats_embedded_mtp_speculative_summary() {
+        let log = StartupEntryLog {
+            device: sample_device(),
+            model: ModelSummary {
+                model_type: "qwen3_5".to_string(),
+                topology: ModelTopology::Dense,
+                context: 8192,
+                concurrency: 4,
+            },
+            precision: PrecisionSummary {
+                weight_format: "q4g64-dynamic".to_string(),
+                kv_format: "bf16".to_string(),
+                activation_format: "bf16".to_string(),
+            },
+            prefill_acceleration: PrefillAccelerationSummary::gpu_disabled_flag(),
+            speculative: SpeculativeSummary::Mtp { draft_tokens: 3 },
+            prefix_cache: PrefixCacheSummary::Off,
+        };
+        let rendered = log.format();
+        assert!(
+            rendered.contains("speculative:  mtp (embedded, draft_tokens=3)"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn formats_byte_units_cleanly() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(4 * KIB), "4.0 KiB");
+        assert_eq!(format_bytes(256 * MIB), "256.0 MiB");
+        assert_eq!(format_bytes(2 * GIB), "2.0 GiB");
+    }
+}

@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/engine",
     "crates/metal",
     "crates/cache",
     "crates/spec",
