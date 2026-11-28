@@ -4038,6 +4038,47 @@ pub fn encode_relpos_paged_attention_split_batched_fmt(
             encoder, base_cfg, lanes, scratch,
         );
     }
+    if let Some(tm) = tree_meta {
+        if base_cfg.layout.format == KvFormat::Bf16
+            && base_cfg.layout.page_size == 32
+            && lanes.len() == 1
+            && lanes[0].row_offset == 0
+            && lanes[0].rows == base_cfg.num_queries
+            && (2..=16).contains(&lanes[0].rows)
+            && base_cfg.head_dim == 128
+            && base_cfg.value_rms_norm_eps.is_none()
+            && !base_cfg.qk_clip.is_some_and(|(_, _, clip_keys)| clip_keys)
+            && base_cfg
+                .rel_pos
+                .is_none_or(|r| r.rel_dim <= MAX_RELPOS_FLASH_DIM)
+            && encoder
+                .device()
+                .max_threads_per_threadgroup(
+                    super::relpos_prefill::ATTN_RELPOS_PAGED_TREE_TENSOR_GQA_SPLIT_HD128_KERNEL,
+                )
+                .is_some()
+        {
+            let l = lanes[0];
+            let k_end = l.start_pos + l.rows;
+            let vis = match l.window_size {
+                Some(w) => k_end.min(w),
+                None => k_end,
+            };
+            if vis > 256 {
+                let mut single_cfg = base_cfg;
+                single_cfg.start_pos = l.start_pos;
+                single_cfg.window_size = l.window_size;
+                single_cfg.page_table = l.page_table;
+                single_cfg.max_pages = l.max_pages;
+                return super::relpos_prefill::encode_relpos_paged_attention_tensor_gqa_split(
+                    encoder,
+                    single_cfg,
+                    scratch,
+                    Some(tm),
+                );
+            }
+        }
+    }
     if lanes.is_empty() || lanes.len() > MAX_BATCHED_STATE_LANES {
         return Err(GpuError::Encode(format!(
             "encode_relpos_paged_attention_split_batched_fmt requires 1..={MAX_BATCHED_STATE_LANES} lanes, got {}",

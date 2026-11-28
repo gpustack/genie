@@ -176,6 +176,8 @@ pub fn required_loop_ops_kernels() -> Vec<&'static str> {
         super::relpos_prefill::ATTN_RELPOS_TENSOR_HD128_KERNEL,
         super::relpos_prefill::ATTN_RELPOS_PAGED_TENSOR_HD128_KERNEL,
         super::relpos_prefill::ATTN_RELPOS_PAGED_TENSOR_GQA2_HD128_KERNEL,
+        super::relpos_prefill::ATTN_RELPOS_PAGED_TENSOR_GQA_SPLIT_HD128_KERNEL,
+        super::relpos_prefill::ATTN_RELPOS_PAGED_TREE_TENSOR_GQA_SPLIT_HD128_KERNEL,
         super::relpos_prefill::RELPOS_PREP_Q_GQA_F16_KERNEL,
         super::relpos_prefill::ATTN_RELPOS_PAGED_TENSOR_GQA_HD128_KERNEL,
         super::moe::ATTN_RELPOS_PAGED_MMA_INT8_HD128_KERNEL,
@@ -2393,6 +2395,27 @@ pub fn encode_relpos_paged_attention_bf16_kv_split(
         );
     }
 
+    // Apple10 Metal 4 direct-DMA `bfloat` Split-KV GQA-shared attention (`2 <= M <= 16`,
+    // `max_visible > 256`, `page_size == 32`): streams whole 32-key BF16 pages directly into
+    // `mpp::tensor_ops::matmul2d` (`0 B` KV TG SRAM staging, `2` barriers/page).
+    if (2..=16).contains(&cfg.num_queries)
+        && max_visible > 256
+        && cfg.layout.page_size == 32
+        && cfg
+            .rel_pos
+            .is_none_or(|r| r.rel_dim <= super::relpos_prefill::MAX_RELPOS_FLASH_DIM)
+        && encoder
+            .device()
+            .max_threads_per_threadgroup(
+                super::relpos_prefill::ATTN_RELPOS_PAGED_TENSOR_GQA_SPLIT_HD128_KERNEL,
+            )
+            .is_some()
+    {
+        return super::relpos_prefill::encode_relpos_paged_attention_tensor_gqa_split(
+            encoder, cfg, scratch, None,
+        );
+    }
+
     let want_splits = if max_visible < 128 {
         1
     } else if cfg.num_queries == 1 {
@@ -2524,8 +2547,10 @@ pub fn encode_relpos_paged_attention_bf16_kv_split_batched(
     if lanes.len() == 1
         && lanes[0].row_offset == 0
         && lanes[0].rows == base_cfg.num_queries
-        && lanes[0].rows <= 8
-        && max_visible <= 256
+        && ((lanes[0].rows <= 8 && max_visible <= 256)
+            || ((2..=16).contains(&lanes[0].rows)
+                && max_visible > 256
+                && base_cfg.layout.page_size == 32))
     {
         let mut single_cfg = base_cfg;
         single_cfg.start_pos = lanes[0].start_pos;

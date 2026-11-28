@@ -9815,6 +9815,566 @@ kernel void attn_relpos_paged_tensor_gqa2_int8_hd128(device const float* q [[buf
         sinks, attn_gate, out, pp, q_tile, kv_tile, score_storage, group, tid);
 }
 
+/// Apple10 Metal 4 direct-DMA `bfloat` Split-KV GQA-shared paged RelPos attention (`HD = 128`,
+/// `page_size == 32`, `1 <= GQA <= 4`, `2 <= M <= 16`, `max_visible > 256`).
+///
+/// - Packs up to `m_q = (GQA == 1 ? 16 : (GQA == 2 ? 16 : (GQA == 3 ? 10 : 8)))` query rows ×
+///   `GQA` heads (`<= 32` fused rows) into `q_tile[32 * 128]` `bfloat` (`8 KiB` TG SRAM).
+/// - Streams each `32`-key BF16 page **directly from `KvPagePool` into the M5 Neural Accelerator**
+///   via `mpp::tensor_ops::matmul2d` (`0 B` KV TG SRAM staging, zero BF16->FP16 software cast,
+///   only `2` TG barriers per 32-key page, `14.1 KiB` total TG SRAM).
+/// - Splits along whole `32`-key pages (`grid = (num_kv_heads * splits, q_blocks, 1)`), writing
+///   directly to `out` when `splits == 1` or `(partial_v, partial_ml)` for `attn_relpos_bf16_kv_reduce`
+///   when `splits > 1`. Optional `TREE_MODE` applies `tree_meta[qi] = uint2(depth, anc_mask)` on
+///   tail pages intersecting `p.start_pos`.
+template <bool TREE_MODE>
+inline void attn_relpos_paged_tensor_gqa_split_hd128_impl(device const float* q,
+                                                          device const uchar* pool,
+                                                          device const uint* page_table,
+                                                          device const float* r_queries,
+                                                          device const float* rel_proj,
+                                                          device const float* q_scale,
+                                                          device const float* r_scale,
+                                                          device const float* sinks,
+                                                          device const float* attn_gate,
+                                                          device float* partial_v,
+                                                          device float* partial_ml,
+                                                          device float* out,
+                                                          device const uint2* tree_meta,
+                                                          const RelPosTensorPagedAttnParams pp,
+                                                          threadgroup bfloat* q_tile,
+                                                          threadgroup float* score_storage,
+                                                          threadgroup bfloat* probs_storage,
+                                                          threadgroup float* rescale_buf,
+                                                          threadgroup float* sum_buf,
+                                                          uint2 group,
+                                                          uint tid) {
+    constexpr ushort M = 32u;
+    constexpr ushort N = 32u;
+    constexpr ushort D = 128u;
+    constexpr ushort Simdgroups = 4u;
+    constexpr ushort LanesPerRow = 4u;
+    constexpr ushort Runs = N / (LanesPerRow * 4u); // 2
+
+    const RelPosTensorAttnParams p = pp.base;
+    const uint splits = max(p.pad0, 1u);
+    const uint pages_per_split = max(p.pad1, 1u);
+    const uint kvh = group.x / splits;
+    const uint split = group.x % splits;
+    if (p.num_kv_heads == 0u || p.head_dim != uint(D) || p.d_rel > 32u || pp.page_size != 32u) {
+        return;
+    }
+    const uint n_rep = p.num_q_heads / p.num_kv_heads;
+    if (n_rep == 0u || n_rep > 4u || p.num_q_heads != n_rep * p.num_kv_heads) {
+        return;
+    }
+    const uint m_q = (n_rep <= 2u) ? 16u : ((n_rep == 3u) ? 10u : 8u);
+    const uint active_rows = n_rep * m_q;
+    const uint query_start = group.y * m_q;
+    if (kvh >= p.num_kv_heads || query_start >= p.num_queries) {
+        return;
+    }
+
+    const ushort row = ushort(tid / LanesPerRow); // 0..31
+    const ushort part = ushort(tid % LanesPerRow); // 0..3
+    const ushort lane_base = ushort((tid & 31u) & ~3u);
+    const uint q_sub = uint(row) / m_q;
+    const uint local_q = uint(row) - q_sub * m_q;
+    const uint qi = query_start + local_q;
+    const bool q_valid = (uint(row) < active_rows) && (qi < p.num_queries);
+    const uint h = kvh * n_rep + min(q_sub, n_rep - 1u);
+
+    const ulong q_dim = ulong(p.num_q_heads) * ulong(D);
+    const ulong kv_dim = ulong(p.num_kv_heads) * ulong(D);
+    const ulong kvh_off = ulong(kvh) * ulong(D);
+
+    const uint q_hi = min(query_start + m_q, p.num_queries);
+    const uint tg_k_start_raw = TREE_MODE
+        ? ((p.window_size > 0u && p.start_pos + 1u > p.window_size)
+               ? (p.start_pos + 1u - p.window_size)
+               : 0u)
+        : ((p.window_size > 0u && p.start_pos + query_start + 1u > p.window_size)
+               ? (p.start_pos + query_start + 1u - p.window_size)
+               : 0u);
+    const uint tg_page_start = tg_k_start_raw >> 5u;
+    const uint tg_k_end = p.start_pos + q_hi;
+    const uint tg_page_end = (tg_k_end + 31u) >> 5u;
+
+    const uint page_lo = tg_page_start + split * pages_per_split;
+    const uint page_hi = min(tg_page_end, page_lo + pages_per_split);
+    if (page_lo >= page_hi) {
+        if (splits > 1u && q_valid && part == 0u) {
+            const ulong slot = (ulong(qi) * ulong(p.num_q_heads) + ulong(h)) * ulong(splits) + ulong(split);
+            partial_ml[slot * 2ul + 0ul] = -INFINITY;
+            partial_ml[slot * 2ul + 1ul] = 0.0f;
+        }
+        return;
+    }
+
+    const uint d_q = (TREE_MODE && q_valid) ? tree_meta[qi].x : qi;
+    const uint anc_mask = (TREE_MODE && q_valid) ? tree_meta[qi].y : 0xFFFFFFFFu;
+    const uint pos = p.start_pos + d_q;
+    const uint my_k_end = pos + 1u;
+    const uint my_k_start = (p.window_size > 0u && my_k_end > p.window_size)
+        ? (my_k_end - p.window_size)
+        : 0u;
+
+    float tau = 1.0f;
+    if (q_valid && (p.flags & INK2T_ATTN_FLAG_LOG_SCALE) != 0u) {
+        const float ratio = float(pos + 1u) / float(p.log_n_floor);
+        tau = 1.0f + p.log_alpha * precise::log(max(1.0f, ratio));
+    }
+
+    {
+        float4 qv[8];
+        float q_sq = 0.0f;
+        if (q_valid) {
+            device const float4* qrow4 =
+                reinterpret_cast<device const float4*>(q + ulong(qi) * q_dim + ulong(h) * ulong(D));
+            device const float4* qsc4 =
+                reinterpret_cast<device const float4*>(q_scale + ulong(h) * ulong(D));
+            const bool has_q_scale = (p.flags & INK2T_ATTN_FLAG_Q_SCALE) != 0u;
+            #pragma unroll
+            for (uint u = 0u; u < 8u; ++u) {
+                const uint v_i = u * 4u + uint(part);
+                float4 val = qrow4[v_i];
+                if (has_q_scale) {
+                    val *= qsc4[v_i];
+                }
+                qv[u] = val;
+                q_sq = fma(val.x, val.x, fma(val.y, val.y, fma(val.z, val.z, fma(val.w, val.w, q_sq))));
+            }
+        } else {
+            #pragma unroll
+            for (uint u = 0u; u < 8u; ++u) {
+                qv[u] = float4(0.0f);
+            }
+        }
+        q_sq += simd_shuffle_xor(q_sq, 1);
+        q_sq += simd_shuffle_xor(q_sq, 2);
+        float q_fac = tau * INK2T_INV_SQRT_HD;
+        if ((p.flags & INK2T_ATTN_FLAG_Q_CLIP) != 0u) {
+            q_fac *= min(1.0f, p.qk_clip_threshold / (sqrt(q_sq) + 1.0e-6f));
+        }
+        threadgroup bfloat4* q_dst4 = reinterpret_cast<threadgroup bfloat4*>(q_tile + uint(row) * uint(D));
+        #pragma unroll
+        for (uint u = 0u; u < 8u; ++u) {
+            const uint v_i = u * 4u + uint(part);
+            q_dst4[v_i] = q_valid ? bfloat4(qv[u] * q_fac) : bfloat4(0.0bf);
+        }
+    }
+
+    const bool has_rel = ((p.flags & INK2T_ATTN_FLAG_REL_POS) != 0u) && (p.d_rel > 0u);
+    const uint d_rel = p.d_rel;
+    float r_loc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (has_rel) {
+        float r_sq = 0.0f;
+        if (q_valid) {
+            const ulong r_dim = ulong(p.num_q_heads) * ulong(d_rel);
+            device const float* rrow = r_queries + ulong(qi) * r_dim + ulong(h) * ulong(d_rel);
+            device const float* rsc_row = r_scale + ulong(h) * ulong(d_rel);
+            const bool has_r_scale = (p.flags & INK2T_ATTN_FLAG_REL_SCALE) != 0u;
+            #pragma unroll
+            for (uint u = 0u; u < 8u; ++u) {
+                const uint rc = u * 4u + uint(part);
+                if (rc < d_rel) {
+                    float rv = rrow[rc];
+                    if (has_r_scale) {
+                        rv *= rsc_row[rc];
+                    }
+                    r_loc[u] = rv;
+                    r_sq = fma(rv, rv, r_sq);
+                }
+            }
+        }
+        r_sq += simd_shuffle_xor(r_sq, 1);
+        r_sq += simd_shuffle_xor(r_sq, 2);
+        float r_fac = tau;
+        if ((p.flags & INK2T_ATTN_FLAG_REL_CLIP) != 0u) {
+            r_fac *= min(1.0f, p.rel_clip_threshold / (sqrt(r_sq) + 1.0e-6f));
+        }
+        #pragma unroll
+        for (uint u = 0u; u < 8u; ++u) {
+            r_loc[u] *= r_fac;
+        }
+    }
+
+    const uint rel_u_end = (d_rel + 3u) >> 2u;
+    const bool rel_mul4 = has_rel && ((d_rel & 3u) == 0u);
+    float4 r_q4[8];
+    if (rel_mul4) {
+        #pragma unroll
+        for (uint u = 0u; u < 8u; ++u) {
+            if (u >= rel_u_end) {
+                break;
+            }
+            const float ru = r_loc[u];
+            r_q4[u] = float4(
+                simd_shuffle(ru, lane_base + 0u),
+                simd_shuffle(ru, lane_base + 1u),
+                simd_shuffle(ru, lane_base + 2u),
+                simd_shuffle(ru, lane_base + 3u));
+        }
+    }
+    const uint rel_k_min = (p.start_pos > p.rel_extent) ? (p.start_pos - p.rel_extent) : 0u;
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr auto qk_desc = matmul2d_descriptor(
+        int(M), int(N), int(D), false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto pv_desc = matmul2d_descriptor(
+        int(M), int(D), int(N), false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<qk_desc, execution_simdgroups<Simdgroups>> qk;
+    matmul2d<pv_desc, execution_simdgroups<Simdgroups>> pv;
+
+    tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> qt_full(
+        q_tile, dextents<int32_t, 2>(int(D), int(M)), array<int, 2>({1, int(D)}));
+    auto q0 = qt_full.template slice<D, M>(0, 0);
+    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> st_full(
+        score_storage, dextents<int32_t, 2>(int(N), int(M)), array<int, 2>({1, int(N)}));
+    auto s0 = st_full.template slice<N, M>(0, 0);
+    tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> pt_full(
+        probs_storage, dextents<int32_t, 2>(int(N), int(M)), array<int, 2>({1, int(N)}));
+    auto p0 = pt_full.template slice<N, M>(0, 0);
+
+    const int kv_stride_elems = int(kv_dim);
+    device bfloat* dummy_kv = const_cast<device bfloat*>(reinterpret_cast<device const bfloat*>(pool));
+    auto k_dummy_t = tensor(dummy_kv, dextents<int32_t, 2>(int(D), int(N)), array<int, 2>({1, kv_stride_elems}));
+    auto k_dummy0 = k_dummy_t.template slice<D, N>(0, 0);
+    auto v_dummy_t = tensor(dummy_kv, dextents<int32_t, 2>(int(D), int(N)), array<int, 2>({1, kv_stride_elems}));
+    auto v_dummy0 = v_dummy_t.template slice<D, N>(0, 0);
+
+    auto scores = qk.template get_destination_cooperative_tensor<decltype(q0), decltype(k_dummy0), float>();
+    auto running = pv.template get_destination_cooperative_tensor<decltype(p0), decltype(v_dummy0), float>();
+    #pragma unroll
+    for (ushort i = 0; i < running.get_capacity(); ++i) {
+        if (running.is_valid_element(i)) {
+            running[i] = 0.0f;
+        }
+    }
+
+    const bool has_sinks = (p.flags & INK2T_ATTN_FLAG_SINKS) != 0u;
+    float running_max = (splits == 1u && q_valid && has_sinks)
+        ? (sinks[ulong(qi) * ulong(p.num_q_heads) + ulong(h)] * INK2T_LOG2E)
+        : -INFINITY;
+    float running_sum = (splits == 1u && q_valid && has_sinks) ? 1.0f : 0.0f;
+    if (part == 0u) {
+        sum_buf[row] = running_sum;
+    }
+
+    const ulong rel_stride = ulong(p.rel_extent);
+    threadgroup const float4* row_scores =
+        reinterpret_cast<threadgroup const float4*>(score_storage + uint(row) * uint(N));
+    threadgroup bfloat4* row_probs =
+        reinterpret_cast<threadgroup bfloat4*>(probs_storage + uint(row) * uint(N));
+
+    for (uint pg = page_lo; pg < page_hi; ++pg) {
+        const uint tile_k_base = pg << 5u;
+        const uint phys = page_table[pg];
+        const ulong slot_base = ulong(phys) * pp.slot_bytes;
+        const ulong head_off = kvh_off * 2ul;
+        device bfloat* k_ptr = const_cast<device bfloat*>(
+            reinterpret_cast<device const bfloat*>(pool + slot_base + ulong(pp.k_offset) + head_off));
+        device bfloat* v_ptr = const_cast<device bfloat*>(
+            reinterpret_cast<device const bfloat*>(pool + slot_base + ulong(pp.v_offset) + head_off));
+
+        auto kt0 = tensor(k_ptr, dextents<int32_t, 2>(int(D), int(N)), array<int, 2>({1, kv_stride_elems}));
+        auto k0 = kt0.template slice<D, N>(0, 0);
+        qk.run(q0, k0, scores);
+        scores.store(s0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float logits[Runs * 4u];
+        #pragma unroll
+        for (ushort r = 0u; r < Runs; ++r) {
+            const ushort run = r * LanesPerRow + part;
+            const float4 sc = row_scores[run];
+            logits[r * 4u + 0u] = sc.x;
+            logits[r * 4u + 1u] = sc.y;
+            logits[r * 4u + 2u] = sc.z;
+            logits[r * 4u + 3u] = sc.w;
+        }
+
+        const uint safe_tile_end = TREE_MODE ? min(p.start_pos, tg_k_end) : min(my_k_end, tg_k_end);
+        const bool all_in_window = q_valid && (tile_k_base >= my_k_start) && (tile_k_base + uint(N) <= safe_tile_end);
+
+        if (has_rel && (tile_k_base + uint(N) > rel_k_min)) {
+            const bool tile_all_rel = rel_mul4 && all_in_window && ((pos - tile_k_base) < p.rel_extent);
+            if (tile_all_rel) {
+                const ulong base_dlo = ulong(pos - (tile_k_base + uint(part) * 4u + 3u));
+                #pragma unroll
+                for (uint u = 0u; u < 8u; ++u) {
+                    if (u >= rel_u_end) {
+                        break;
+                    }
+                    const uint rc0 = u * 4u;
+                    const float4 rq = r_q4[u];
+                    device const float* rp0 = rel_proj + ulong(rc0 + 0u) * rel_stride;
+                    device const float* rp1 = rel_proj + ulong(rc0 + 1u) * rel_stride;
+                    device const float* rp2 = rel_proj + ulong(rc0 + 2u) * rel_stride;
+                    device const float* rp3 = rel_proj + ulong(rc0 + 3u) * rel_stride;
+                    #pragma unroll
+                    for (ushort r = 0u; r < Runs; ++r) {
+                        const ulong dlo = base_dlo - ulong(r * 16u);
+                        float4 acc_v = rq.x * float4(*reinterpret_cast<device const packed_float4*>(rp0 + dlo));
+                        acc_v = fma(rq.y, float4(*reinterpret_cast<device const packed_float4*>(rp1 + dlo)), acc_v);
+                        acc_v = fma(rq.z, float4(*reinterpret_cast<device const packed_float4*>(rp2 + dlo)), acc_v);
+                        acc_v = fma(rq.w, float4(*reinterpret_cast<device const packed_float4*>(rp3 + dlo)), acc_v);
+                        logits[r * 4u + 0u] += acc_v.w;
+                        logits[r * 4u + 1u] += acc_v.z;
+                        logits[r * 4u + 2u] += acc_v.y;
+                        logits[r * 4u + 3u] += acc_v.x;
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (uint u = 0u; u < 8u; ++u) {
+                    if (u >= rel_u_end) {
+                        break;
+                    }
+                    const uint rc0 = u * 4u;
+                    const float ru = r_loc[u];
+                    const float r0 = simd_shuffle(ru, lane_base + 0u);
+                    const float r1 = simd_shuffle(ru, lane_base + 1u);
+                    const float r2 = simd_shuffle(ru, lane_base + 2u);
+                    const float r3 = simd_shuffle(ru, lane_base + 3u);
+                    if (q_valid) {
+                        device const float* rp0 = rel_proj + ulong(rc0 + 0u) * rel_stride;
+                        device const float* rp1 = rel_proj + ulong(rc0 + 1u) * rel_stride;
+                        device const float* rp2 = rel_proj + ulong(rc0 + 2u) * rel_stride;
+                        device const float* rp3 = rel_proj + ulong(rc0 + 3u) * rel_stride;
+                        const bool has1 = (rc0 + 1u) < d_rel;
+                        const bool has2 = (rc0 + 2u) < d_rel;
+                        const bool has3 = (rc0 + 3u) < d_rel;
+                        #pragma unroll
+                        for (ushort r = 0u; r < Runs; ++r) {
+                            const uint k0_idx = tile_k_base + uint(r * LanesPerRow + part) * 4u;
+                            #pragma unroll
+                            for (ushort j = 0u; j < 4u; ++j) {
+                                const uint key = k0_idx + uint(j);
+                                bool key_ok = false;
+                                uint dist = 0u;
+                                if (key < tg_k_end) {
+                                    if (!TREE_MODE || key < p.start_pos) {
+                                        if (key >= my_k_start && key <= pos) {
+                                            key_ok = true;
+                                            dist = pos - key;
+                                        }
+                                    } else {
+                                        const uint tj = key - p.start_pos;
+                                        if (tj < p.num_queries && ((anc_mask >> tj) & 1u) != 0u) {
+                                            const uint k_log = p.start_pos + tree_meta[tj].x;
+                                            if (k_log >= my_k_start && k_log <= pos) {
+                                                key_ok = true;
+                                                dist = pos - k_log;
+                                            }
+                                        }
+                                    }
+                                }
+                                if (key_ok && dist < p.rel_extent) {
+                                    float acc_r = r0 * rp0[dist];
+                                    if (has1) acc_r = fma(r1, rp1[dist], acc_r);
+                                    if (has2) acc_r = fma(r2, rp2[dist], acc_r);
+                                    if (has3) acc_r = fma(r3, rp3[dist], acc_r);
+                                    logits[r * 4u + j] += acc_r;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        float tile_max = -INFINITY;
+        if (all_in_window) {
+            #pragma unroll
+            for (ushort r = 0u; r < Runs; ++r) {
+                #pragma unroll
+                for (ushort j = 0u; j < 4u; ++j) {
+                    const float val = logits[r * 4u + j] * INK2T_LOG2E;
+                    logits[r * 4u + j] = val;
+                    tile_max = max(tile_max, val);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (ushort r = 0u; r < Runs; ++r) {
+                const uint k0_idx = tile_k_base + uint(r * LanesPerRow + part) * 4u;
+                #pragma unroll
+                for (ushort j = 0u; j < 4u; ++j) {
+                    const uint key = k0_idx + uint(j);
+                    bool key_ok = false;
+                    if (q_valid && key < tg_k_end) {
+                        if (!TREE_MODE || key < p.start_pos) {
+                            key_ok = (key >= my_k_start && key <= pos);
+                        } else {
+                            const uint tj = key - p.start_pos;
+                            if (tj < p.num_queries && ((anc_mask >> tj) & 1u) != 0u) {
+                                const uint k_log = p.start_pos + tree_meta[tj].x;
+                                key_ok = (k_log >= my_k_start && k_log <= pos);
+                            }
+                        }
+                    }
+                    const float val = key_ok ? (logits[r * 4u + j] * INK2T_LOG2E) : -INFINITY;
+                    logits[r * 4u + j] = val;
+                    tile_max = max(tile_max, val);
+                }
+            }
+        }
+        tile_max = max(tile_max, simd_shuffle_xor(tile_max, 1));
+        tile_max = max(tile_max, simd_shuffle_xor(tile_max, 2));
+
+        const float next_max = max(running_max, tile_max);
+        const float rescale =
+            (running_max == -INFINITY || next_max == -INFINITY) ? 0.0f : exp2(running_max - next_max);
+        float tile_sum = 0.0f;
+        #pragma unroll
+        for (ushort r = 0u; r < Runs; ++r) {
+            float4 exps;
+            #pragma unroll
+            for (ushort j = 0u; j < 4u; ++j) {
+                const float lv = logits[r * 4u + j];
+                const float e = (lv == -INFINITY || next_max == -INFINITY) ? 0.0f : exp2(lv - next_max);
+                exps[j] = e;
+                tile_sum += e;
+            }
+            row_probs[r * LanesPerRow + part] = bfloat4(exps);
+        }
+        tile_sum += simd_shuffle_xor(tile_sum, 1);
+        tile_sum += simd_shuffle_xor(tile_sum, 2);
+        running_sum = running_sum * rescale + tile_sum;
+        running_max = next_max;
+
+        if (part == 0u) {
+            rescale_buf[row] = rescale;
+            sum_buf[row] = running_sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (ushort i = 0; i < running.get_capacity(); ++i) {
+            if (!running.is_valid_element(i)) {
+                continue;
+            }
+            auto idx = running.get_multidimensional_index(i);
+            running[i] *= rescale_buf[uint(idx[1])];
+        }
+        auto vt0 = tensor(v_ptr, dextents<int32_t, 2>(int(D), int(N)), array<int, 2>({1, kv_stride_elems}));
+        auto v0 = vt0.template slice<D, N>(0, 0);
+        pv.run(p0, v0, running);
+    }
+
+    if (splits > 1u) {
+        #pragma unroll
+        for (ushort i = 0; i < running.get_capacity(); ++i) {
+            if (!running.is_valid_element(i)) {
+                continue;
+            }
+            auto idx = running.get_multidimensional_index(i);
+            const uint row_i = uint(idx[1]);
+            if (row_i >= active_rows) {
+                continue;
+            }
+            const uint q_sub_i = row_i / m_q;
+            const uint qi_i = query_start + (row_i - q_sub_i * m_q);
+            if (qi_i >= p.num_queries) {
+                continue;
+            }
+            const uint h_i = kvh * n_rep + q_sub_i;
+            const uint d_i = uint(idx[0]);
+            const ulong slot = (ulong(qi_i) * ulong(p.num_q_heads) + ulong(h_i)) * ulong(splits) + ulong(split);
+            partial_v[slot * ulong(D) + ulong(d_i)] = running[i];
+        }
+        if (q_valid && part == 0u) {
+            const ulong slot = (ulong(qi) * ulong(p.num_q_heads) + ulong(h)) * ulong(splits) + ulong(split);
+            partial_ml[slot * 2ul + 0ul] = running_max;
+            partial_ml[slot * 2ul + 1ul] = running_sum;
+        }
+        return;
+    }
+
+    const bool has_gate = (p.flags & INK2T_ATTN_FLAG_GATE) != 0u;
+    #pragma unroll
+    for (ushort i = 0; i < running.get_capacity(); ++i) {
+        if (!running.is_valid_element(i)) {
+            continue;
+        }
+        auto idx = running.get_multidimensional_index(i);
+        const uint row_i = uint(idx[1]);
+        if (row_i >= active_rows) {
+            continue;
+        }
+        const uint q_sub_i = row_i / m_q;
+        const uint qi_i = query_start + (row_i - q_sub_i * m_q);
+        if (qi_i >= p.num_queries) {
+            continue;
+        }
+        const uint h_i = kvh * n_rep + q_sub_i;
+        const uint d_i = uint(idx[0]);
+        const float denom = sum_buf[row_i];
+        const float inv_denom = (denom > 0.0f && isfinite(denom)) ? (1.0f / denom) : 0.0f;
+        float val = running[i] * inv_denom;
+        const ulong out_idx = ulong(qi_i) * q_dim + ulong(h_i) * ulong(D) + ulong(d_i);
+        if (has_gate) {
+            val *= nn_tensor_sigmoid(attn_gate[out_idx]);
+        }
+        out[out_idx] = val;
+    }
+}
+
+kernel void attn_relpos_paged_tensor_gqa_split_hd128(device const float* q [[buffer(0)]],
+                                                     device const uchar* pool [[buffer(1)]],
+                                                     device const uint* page_table [[buffer(2)]],
+                                                     device const float* r_queries [[buffer(3)]],
+                                                     device const float* rel_proj [[buffer(4)]],
+                                                     device const float* q_scale [[buffer(5)]],
+                                                     device const float* r_scale [[buffer(6)]],
+                                                     device const float* sinks [[buffer(7)]],
+                                                     device const float* attn_gate [[buffer(8)]],
+                                                     device float* partial_v [[buffer(9)]],
+                                                     device float* partial_ml [[buffer(10)]],
+                                                     device float* out [[buffer(11)]],
+                                                     constant RelPosTensorPagedAttnParams& pp [[buffer(12)]],
+                                                     uint2 group [[threadgroup_position_in_grid]],
+                                                     uint tid [[thread_index_in_threadgroup]]) {
+    alignas(16) threadgroup bfloat q_tile[32u * 128u];
+    alignas(16) threadgroup float score_storage[32u * 32u];
+    alignas(16) threadgroup bfloat probs_storage[32u * 32u];
+    threadgroup float rescale_buf[32u];
+    threadgroup float sum_buf[32u];
+    attn_relpos_paged_tensor_gqa_split_hd128_impl<false>(
+        q, pool, page_table, r_queries, rel_proj, q_scale, r_scale, sinks, attn_gate,
+        partial_v, partial_ml, out, nullptr, pp, q_tile, score_storage, probs_storage,
+        rescale_buf, sum_buf, group, tid);
+}
+
+kernel void attn_relpos_paged_tree_tensor_gqa_split_hd128(device const float* q [[buffer(0)]],
+                                                          device const uchar* pool [[buffer(1)]],
+                                                          device const uint* page_table [[buffer(2)]],
+                                                          device const float* r_queries [[buffer(3)]],
+                                                          device const float* rel_proj [[buffer(4)]],
+                                                          device const float* q_scale [[buffer(5)]],
+                                                          device const float* r_scale [[buffer(6)]],
+                                                          device const float* sinks [[buffer(7)]],
+                                                          device const float* attn_gate [[buffer(8)]],
+                                                          device float* partial_v [[buffer(9)]],
+                                                          device float* partial_ml [[buffer(10)]],
+                                                          device float* out [[buffer(11)]],
+                                                          device const uint2* tree_meta [[buffer(12)]],
+                                                          constant RelPosTensorPagedAttnParams& pp [[buffer(13)]],
+                                                          uint2 group [[threadgroup_position_in_grid]],
+                                                          uint tid [[thread_index_in_threadgroup]]) {
+    alignas(16) threadgroup bfloat q_tile[32u * 128u];
+    alignas(16) threadgroup float score_storage[32u * 32u];
+    alignas(16) threadgroup bfloat probs_storage[32u * 32u];
+    threadgroup float rescale_buf[32u];
+    threadgroup float sum_buf[32u];
+    attn_relpos_paged_tensor_gqa_split_hd128_impl<true>(
+        q, pool, page_table, r_queries, rel_proj, q_scale, r_scale, sinks, attn_gate,
+        partial_v, partial_ml, out, tree_meta, pp, q_tile, score_storage, probs_storage,
+        rescale_buf, sum_buf, group, tid);
+}
+
 inline uint relpos_gqa_tile_queries(uint n_rep) {
     return (n_rep == 2u) ? 32u : ((n_rep == 3u) ? 21u : 16u);
 }

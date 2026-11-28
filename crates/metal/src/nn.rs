@@ -950,6 +950,8 @@ impl Device {
                 relpos_prefill::ATTN_RELPOS_TENSOR_HD128_KERNEL,
                 relpos_prefill::ATTN_RELPOS_PAGED_TENSOR_HD128_KERNEL,
                 relpos_prefill::ATTN_RELPOS_PAGED_TENSOR_GQA2_HD128_KERNEL,
+                relpos_prefill::ATTN_RELPOS_PAGED_TENSOR_GQA_SPLIT_HD128_KERNEL,
+                relpos_prefill::ATTN_RELPOS_PAGED_TREE_TENSOR_GQA_SPLIT_HD128_KERNEL,
                 relpos_prefill::RELPOS_PREP_Q_GQA_F16_KERNEL,
                 relpos_prefill::ATTN_RELPOS_PAGED_TENSOR_GQA_HD128_KERNEL,
                 moe::ATTN_RELPOS_PAGED_MMA_INT8_HD128_KERNEL,

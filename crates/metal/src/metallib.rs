@@ -239,6 +239,8 @@ pub const TENSOR_KERNEL_FUNCTIONS: &[&str] = &[
     "attn_relpos_paged_tensor_hd128",
     "attn_relpos_paged_tensor_int8_hd128",
     "attn_relpos_paged_tensor_gqa2_hd128",
+    "attn_relpos_paged_tensor_gqa_split_hd128",
+    "attn_relpos_paged_tree_tensor_gqa_split_hd128",
     "attn_relpos_paged_tensor_gqa2_int8_hd128",
     "relpos_prep_q_gqa_f16",
     "attn_relpos_paged_tensor_gqa_hd128",

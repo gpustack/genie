@@ -8,10 +8,11 @@
 
 use super::loop_ops::{
     validate_relpos_paged_attention, MoeActivationKind, MoeExpertWeights, MoeGroupedWorkspace,
-    RelPosAttentionLaunch, RelPosAttnLaneSlice, RelPosPagedAttentionLaunch, RelPosPagedLaneSlice,
-    ATTN_FLAG_BF16_KV, ATTN_FLAG_CLIP_KEYS, ATTN_FLAG_GATE, ATTN_FLAG_LOG_SCALE, ATTN_FLAG_NORM_V,
-    ATTN_FLAG_Q_CLIP, ATTN_FLAG_Q_SCALE, ATTN_FLAG_REL_CLIP, ATTN_FLAG_REL_POS,
-    ATTN_FLAG_REL_SCALE, ATTN_FLAG_SINKS, MAX_BATCHED_STATE_LANES,
+    RelPosAttentionLaunch, RelPosAttnLaneSlice, RelPosAttnSplitScratch, RelPosPagedAttentionLaunch,
+    RelPosPagedLaneSlice, ATTN_FLAG_BF16_KV, ATTN_FLAG_CLIP_KEYS, ATTN_FLAG_GATE,
+    ATTN_FLAG_LOG_SCALE, ATTN_FLAG_NORM_V, ATTN_FLAG_Q_CLIP, ATTN_FLAG_Q_SCALE, ATTN_FLAG_REL_CLIP,
+    ATTN_FLAG_REL_POS, ATTN_FLAG_REL_SCALE, ATTN_FLAG_SINKS, ATTN_RELPOS_BF16_KV_REDUCE_KERNEL,
+    MAX_BATCHED_STATE_LANES,
 };
 use super::{
     encode_bf16_to_i8_g64, encode_f32_to_f16, encode_f32_to_i8_g64, w4a8_codes_bytes,
@@ -58,6 +59,14 @@ pub const ATTN_RELPOS_PAGED_TENSOR_HD128_KERNEL: &str = "attn_relpos_paged_tenso
 
 /// Apple10 Metal 4 GQA-2 (`M = 32, N = 64, D = 128`, `4` SGs) paged FlashAttention-2 kernel.
 pub const ATTN_RELPOS_PAGED_TENSOR_GQA2_HD128_KERNEL: &str = "attn_relpos_paged_tensor_gqa2_hd128";
+
+/// Apple10 Metal 4 direct-DMA `bfloat` Split-KV GQA-shared paged attention (`M = 32, N = 32, D = 128`).
+pub const ATTN_RELPOS_PAGED_TENSOR_GQA_SPLIT_HD128_KERNEL: &str =
+    "attn_relpos_paged_tensor_gqa_split_hd128";
+
+/// Apple10 Metal 4 direct-DMA `bfloat` Split-KV GQA-shared paged tree attention (`M = 32, N = 32, D = 128`).
+pub const ATTN_RELPOS_PAGED_TREE_TENSOR_GQA_SPLIT_HD128_KERNEL: &str =
+    "attn_relpos_paged_tree_tensor_gqa_split_hd128";
 
 /// Apple10 Metal 4 GQA (`2..=4`) query pre-pack/scale/clip (`FP32 -> FP16`) kernel.
 pub const RELPOS_PREP_Q_GQA_F16_KERNEL: &str = "relpos_prep_q_gqa_f16";
@@ -1804,6 +1813,130 @@ pub fn encode_relpos_paged_attention_mma_gqa_bq8_batched(
     )
 }
 
+/// Dispatch Apple10 Metal 4 direct-DMA `bfloat` Split-KV GQA-shared paged BF16 attention
+/// (`HD = 128`, `page_size == 32`, `1 <= GQA <= 4`, `rel_dim <= 32`), optionally applying
+/// causal-tree ancestor masks (`tree_meta: [num_queries]` `uint2(depth, anc_mask)`).
+pub fn encode_relpos_paged_attention_tensor_gqa_split(
+    encoder: &Encoder<'_>,
+    cfg: RelPosPagedAttentionLaunch<'_>,
+    scratch: RelPosAttnSplitScratch<'_>,
+    tree_meta: Option<&Buffer>,
+) -> Result<(), GpuError> {
+    check_paged_flash_hd128_invariants(cfg)?;
+    if cfg.layout.page_size != 32 {
+        return Err(GpuError::Encode(format!(
+            "attn_relpos_paged_tensor_gqa_split_hd128 requires page_size == 32, got {}",
+            cfg.layout.page_size
+        )));
+    }
+    let n_rep = cfg.num_q_heads.checked_div(cfg.num_kv_heads).unwrap_or(0);
+    if !(1..=4).contains(&n_rep) {
+        return Err(GpuError::Encode(format!(
+            "attn_relpos_paged_tensor_gqa_split_hd128 requires 1 <= GQA <= 4, got {n_rep}"
+        )));
+    }
+    if let Some(tm) = tree_meta {
+        if cfg.num_queries > 16 {
+            return Err(GpuError::Encode(
+                "tree tensor gqa split paged attention requires num_queries <= 16".into(),
+            ));
+        }
+        let req_tm = cfg
+            .num_queries
+            .checked_mul(8)
+            .ok_or_else(|| GpuError::Encode("tree_meta byte size overflow".into()))?;
+        check_buf_bytes(tm, req_tm, "tree_meta")?;
+    }
+
+    let m_q = if n_rep <= 2 {
+        16usize
+    } else if n_rep == 3 {
+        10usize
+    } else {
+        8usize
+    };
+    let q_blocks = cfg.num_queries.div_ceil(m_q);
+    let max_splits_from_scratch = (scratch.max_slots_per_head / cfg.num_queries).max(1);
+    let k_end_last = cfg.start_pos + cfg.num_queries;
+    let tg_k_start_raw = match cfg.window_size {
+        Some(w) if cfg.start_pos + 1 > w => cfg.start_pos + 1 - w,
+        _ => 0,
+    };
+    let tg_page_start = tg_k_start_raw / 32;
+    let tg_page_end = k_end_last.div_ceil(32);
+    let total_pages = tg_page_end.saturating_sub(tg_page_start).max(1);
+
+    // Target ~80–96 threadgroups across `(num_kv_heads * splits, q_blocks)` (2–3 pages/split on
+    // `seq = 733..1024`), saturating 40+ GPU cores while keeping reduce traffic low.
+    let want_splits = 96usize
+        .div_ceil(cfg.num_kv_heads * q_blocks)
+        .clamp(1, 16)
+        .min(total_pages.div_ceil(2))
+        .min(max_splits_from_scratch)
+        .max(1);
+    let pages_per_split = total_pages.div_ceil(want_splits).max(1);
+    let splits = total_pages.div_ceil(pages_per_split).max(1);
+
+    let total_slots = cfg
+        .num_queries
+        .checked_mul(splits)
+        .ok_or_else(|| GpuError::Encode("split-KV tensor slot count overflow".into()))?;
+    if splits > 1 {
+        let pv_bytes = checked_f32_bytes(total_slots, cfg.num_q_heads * 128, "split partial_v")?;
+        let ml_bytes = checked_f32_bytes(total_slots, cfg.num_q_heads * 2, "split partial_ml")?;
+        check_buf_bytes(scratch.partial_v, pv_bytes, "split partial_v")?;
+        check_buf_bytes(scratch.partial_ml, ml_bytes, "split partial_ml")?;
+    }
+
+    let v = validate_relpos_paged_attention(cfg, splits as u32, pages_per_split as u32)?;
+    encoder.bind(0, cfg.q);
+    encoder.bind(1, cfg.pool);
+    encoder.bind(2, cfg.page_table);
+    encoder.bind(3, v.r_queries);
+    encoder.bind(4, v.rel_proj);
+    encoder.bind(5, v.q_scale);
+    encoder.bind(6, v.r_scale);
+    encoder.bind(7, v.sinks);
+    encoder.bind(8, v.attn_gate);
+    encoder.bind(9, scratch.partial_v);
+    encoder.bind(10, scratch.partial_ml);
+    encoder.bind(11, cfg.out);
+    if let Some(tm) = tree_meta {
+        encoder.bind(12, tm);
+        encoder.set_bytes(13, &v.paged_params);
+        encoder.dispatch_threadgroups(
+            ATTN_RELPOS_PAGED_TREE_TENSOR_GQA_SPLIT_HD128_KERNEL,
+            cfg.num_kv_heads * splits,
+            q_blocks,
+            128,
+        )?;
+    } else {
+        encoder.set_bytes(12, &v.paged_params);
+        encoder.dispatch_threadgroups(
+            ATTN_RELPOS_PAGED_TENSOR_GQA_SPLIT_HD128_KERNEL,
+            cfg.num_kv_heads * splits,
+            q_blocks,
+            128,
+        )?;
+    }
+
+    if splits > 1 {
+        encoder.bind(0, scratch.partial_v);
+        encoder.bind(1, scratch.partial_ml);
+        encoder.bind(2, v.sinks);
+        encoder.bind(3, v.attn_gate);
+        encoder.bind(4, cfg.out);
+        encoder.set_bytes(5, &v.base_params);
+        encoder.dispatch_threadgroups(
+            ATTN_RELPOS_BF16_KV_REDUCE_KERNEL,
+            cfg.num_q_heads,
+            cfg.num_queries,
+            32,
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3377,5 +3510,405 @@ mod tests {
                 "negative control failed: corrupting page_table did not alter output"
             );
         }
+    }
+
+    #[test]
+    fn relpos_paged_attention_tensor_gqa_split_linear_and_tree_suite() {
+        use super::super::loop_ops::{
+            encode_kv_prep_paged_batched_bf16, encode_relpos_paged_attention_bf16_kv_split,
+            required_loop_ops_kernels, RelPosAttnSplitScratch, RelPosBiasLaunch,
+            RelPosPagedAttentionLaunch, RelPosPagedLaneSlice,
+        };
+        use crate::kv_pool::{KvFormat, KvPagePool, KvPoolLayout};
+
+        let device = Device::open(&required_loop_ops_kernels()).unwrap();
+        if device
+            .max_threads_per_threadgroup(ATTN_RELPOS_PAGED_TENSOR_GQA_SPLIT_HD128_KERNEL)
+            .is_none()
+        {
+            return;
+        }
+
+        let q_heads = 6usize;
+        let kv_heads = 2usize; // GQA = 3 -> m_q = 10
+        let hd = 128usize;
+        let d_rel = 16usize;
+        let rel_extent = 128usize;
+        let page_size = 32usize;
+        let attn_layer = 0usize;
+        let kv_dim = kv_heads * hd;
+
+        let layout = KvPoolLayout::new(KvFormat::Bf16, 1, page_size, kv_heads, hd).unwrap();
+        let total_len = 360usize; // > 256 so Split-KV (`splits > 1`) is exercised
+        let pages_cnt = total_len.div_ceil(page_size);
+        let pool = KvPagePool::new(&device, layout, pages_cnt + 4).unwrap();
+
+        let k_raw = prng_f32(total_len * kv_dim, 0x5101, 0.45);
+        let v_raw = prng_f32(total_len * kv_dim, 0x5102, 0.45);
+        let q_scale = prng_f32(q_heads * hd, 0x5104, 0.35)
+            .into_iter()
+            .map(|v| 0.8 + v.abs())
+            .collect::<Vec<_>>();
+        let r_scale = prng_f32(q_heads * d_rel, 0x5105, 0.3)
+            .into_iter()
+            .map(|v| 0.8 + v.abs())
+            .collect::<Vec<_>>();
+        let rel_proj = prng_f32(d_rel * rel_extent, 0x5106, 0.3);
+        let q_clip_thr = 3.5f32;
+        let k_clip_thr = 4.0f32;
+        let r_clip_thr = 2.5f32;
+        let v_eps = 1.0e-5f32;
+        let log_floor = 64usize;
+        let log_alpha = 0.25f32;
+
+        let bf16_rt = |v: f32| -> f32 { f32::from_bits(v.to_bits() & 0xFFFF_0000) };
+        let prep_kv = |k_in: &[f32], v_in: &[f32], t_len: usize| -> (Vec<f32>, Vec<f32>) {
+            let mut ko = vec![0.0f32; t_len * kv_dim];
+            let mut vo = vec![0.0f32; t_len * kv_dim];
+            for t in 0..t_len {
+                for kh in 0..kv_heads {
+                    let base = t * kv_dim + kh * hd;
+                    let mut ks = vec![0.0f64; hd];
+                    let mut ksq = 0.0f64;
+                    let mut vsq = 0.0f64;
+                    for d in 0..hd {
+                        let kv = k_in[base + d] as f64;
+                        ks[d] = kv;
+                        ksq += kv * kv;
+                        let vv = v_in[base + d] as f64;
+                        vsq += vv * vv;
+                    }
+                    let kfac = (k_clip_thr as f64 / (ksq.sqrt() + 1.0e-6)).min(1.0);
+                    let vinv = 1.0 / (vsq / (hd as f64) + v_eps as f64).sqrt();
+                    for d in 0..hd {
+                        ko[base + d] = bf16_rt((ks[d] * kfac) as f32);
+                        vo[base + d] = bf16_rt(((v_in[base + d] as f64) * vinv) as f32);
+                    }
+                }
+            }
+            (ko, vo)
+        };
+        let (k_ref, v_ref) = prep_kv(&k_raw, &v_raw, total_len);
+
+        let mut pages = Vec::with_capacity(pages_cnt);
+        let mut slots = Vec::with_capacity(pages_cnt);
+        for _ in 0..pages_cnt {
+            let p = pool.allocate().unwrap();
+            slots.push(p.slot_id());
+            pages.push(p);
+        }
+        slots.reverse();
+
+        let k_buf = device.buffer_from_bytes(&f32_bytes(&k_raw)).unwrap();
+        let v_buf = device.buffer_from_bytes(&f32_bytes(&v_raw)).unwrap();
+        let q_scale_buf = device.buffer_from_bytes(&f32_bytes(&q_scale)).unwrap();
+        let r_scale_buf = device.buffer_from_bytes(&f32_bytes(&r_scale)).unwrap();
+        let rel_proj_buf = device.buffer_from_bytes(&f32_bytes(&rel_proj)).unwrap();
+        let pt_buf = device.buffer_from_bytes(&u32_bytes(&slots)).unwrap();
+
+        let enc = device.encode().unwrap();
+        encode_kv_prep_paged_batched_bf16(
+            &enc,
+            &k_buf,
+            &v_buf,
+            pool.buffer(),
+            layout,
+            attn_layer,
+            total_len,
+            k_clip_thr,
+            v_eps,
+            &[RelPosPagedLaneSlice {
+                row_offset: 0,
+                rows: total_len,
+                start_pos: 0,
+                window_size: None,
+                page_table: &pt_buf,
+                max_pages: pages_cnt,
+            }],
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        let n_rep = q_heads / kv_heads;
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b.iter())
+                .fold(0.0f32, |m, (x, y)| m.max((x - y).abs()))
+        };
+
+        #[allow(clippy::too_many_arguments)]
+        let cpu_oracle = |q_f: &[f32],
+                          r_f: &[f32],
+                          sinks_f: &[f32],
+                          gate_f: &[f32],
+                          m_q: usize,
+                          start_pos: usize,
+                          win: Option<usize>,
+                          use_log: bool,
+                          tree_meta: Option<&[(u32, u32)]>|
+         -> Vec<f32> {
+            let mut out = vec![0.0f32; m_q * q_heads * hd];
+            let inv_sqrt = 1.0f64 / (hd as f64).sqrt();
+            for qi in 0..m_q {
+                let (d_q, anc_mask) =
+                    tree_meta.map_or((qi, u32::MAX), |tm| (tm[qi].0 as usize, tm[qi].1));
+                let pos = start_pos + d_q;
+                let tau = if use_log {
+                    1.0 + (log_alpha as f64)
+                        * (((pos + 1) as f64) / (log_floor as f64)).max(1.0).ln()
+                } else {
+                    1.0
+                };
+                let k_start = match win {
+                    Some(w) if pos + 1 > w => pos + 1 - w,
+                    _ => 0,
+                };
+                let scan_end = start_pos + m_q;
+                for h in 0..q_heads {
+                    let kh = h / n_rep;
+                    let q_off = (qi * q_heads + h) * hd;
+                    let mut qv = vec![0.0f64; hd];
+                    let mut qsq = 0.0f64;
+                    for d in 0..hd {
+                        let v = (q_f[q_off + d] as f64) * (q_scale[h * hd + d] as f64);
+                        qv[d] = v;
+                        qsq += v * v;
+                    }
+                    let qfac =
+                        tau * inv_sqrt * (q_clip_thr as f64 / (qsq.sqrt() + 1.0e-6)).min(1.0);
+                    for x in &mut qv {
+                        *x *= qfac;
+                    }
+
+                    let r_off = (qi * q_heads + h) * d_rel;
+                    let mut rv = vec![0.0f64; d_rel];
+                    let mut rsq = 0.0f64;
+                    for c in 0..d_rel {
+                        let v = (r_f[r_off + c] as f64) * (r_scale[h * d_rel + c] as f64);
+                        rv[c] = v;
+                        rsq += v * v;
+                    }
+                    let rfac = tau * (r_clip_thr as f64 / (rsq.sqrt() + 1.0e-6)).min(1.0);
+                    for x in &mut rv {
+                        *x *= rfac;
+                    }
+
+                    let sink_v = sinks_f[qi * q_heads + h] as f64;
+                    let mut scores = Vec::<(usize, f64)>::new();
+                    let mut m_val = sink_v;
+                    for key in 0..scan_end {
+                        let dist_opt = match tree_meta {
+                            Some(tm) if key >= start_pos => {
+                                let tj = key - start_pos;
+                                if tj < m_q && ((anc_mask >> tj) & 1) != 0 {
+                                    let k_log = start_pos + tm[tj].0 as usize;
+                                    (k_log >= k_start && k_log <= pos).then(|| pos - k_log)
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => (key >= k_start && key <= pos).then(|| pos - key),
+                        };
+                        let Some(dist) = dist_opt else {
+                            continue;
+                        };
+                        let k_off = key * kv_dim + kh * hd;
+                        let mut sc = 0.0f64;
+                        for d in 0..hd {
+                            sc += qv[d] * (k_ref[k_off + d] as f64);
+                        }
+                        if dist < rel_extent {
+                            for c in 0..d_rel {
+                                sc += rv[c] * (rel_proj[c * rel_extent + dist] as f64);
+                            }
+                        }
+                        m_val = m_val.max(sc);
+                        scores.push((key, sc));
+                    }
+                    let mut l_val = (sink_v - m_val).exp();
+                    let mut acc = vec![0.0f64; hd];
+                    for (key, sc) in scores {
+                        let w = (sc - m_val).exp();
+                        l_val += w;
+                        let v_off = key * kv_dim + kh * hd;
+                        for d in 0..hd {
+                            acc[d] += w * (v_ref[v_off + d] as f64);
+                        }
+                    }
+                    for d in 0..hd {
+                        let g = gate_f[q_off + d] as f64;
+                        let sig = 1.0 / (1.0 + (-g).exp());
+                        out[q_off + d] = ((acc[d] / l_val) * sig) as f32;
+                    }
+                }
+            }
+            out
+        };
+
+        let max_slots = 256usize;
+        let split_v = device.buffer(max_slots * q_heads * hd * 4).unwrap();
+        let split_ml = device.buffer(max_slots * q_heads * 2 * 4).unwrap();
+        let split_scratch = RelPosAttnSplitScratch {
+            partial_v: &split_v,
+            partial_ml: &split_ml,
+            max_slots_per_head: max_slots,
+        };
+
+        // 1. Linear direct-DMA `bfloat` Split-KV across `M = 6`, `M = 8` (1 block) & `M = 12` (2 blocks):
+        for (m_q, win, use_log) in [
+            (6usize, Some(280usize), false),
+            (8usize, None, true),
+            (12usize, Some(280usize), false),
+            (12usize, None, true),
+        ] {
+            let s_pos = total_len - m_q;
+            let q_f = prng_f32(m_q * q_heads * hd, 0x6100 + m_q as u64, 0.5);
+            let r_f = prng_f32(m_q * q_heads * d_rel, 0x6200 + m_q as u64, 0.45);
+            let s_f = prng_f32(m_q * q_heads, 0x6300 + m_q as u64, 1.0);
+            let g_f = prng_f32(m_q * q_heads * hd, 0x6400 + m_q as u64, 0.8);
+            let want = cpu_oracle(&q_f, &r_f, &s_f, &g_f, m_q, s_pos, win, use_log, None);
+
+            let q_b = device.buffer_from_bytes(&f32_bytes(&q_f)).unwrap();
+            let r_b = device.buffer_from_bytes(&f32_bytes(&r_f)).unwrap();
+            let s_b = device.buffer_from_bytes(&f32_bytes(&s_f)).unwrap();
+            let g_b = device.buffer_from_bytes(&f32_bytes(&g_f)).unwrap();
+            let out_b = device.buffer(m_q * q_heads * hd * 4).unwrap();
+            let cfg = RelPosPagedAttentionLaunch {
+                num_queries: m_q,
+                num_q_heads: q_heads,
+                num_kv_heads: kv_heads,
+                head_dim: hd,
+                start_pos: s_pos,
+                window_size: win,
+                layout,
+                attn_layer,
+                pool: pool.buffer(),
+                page_table: &pt_buf,
+                max_pages: pages_cnt,
+                q: &q_b,
+                f32_batch_kv: None,
+                qk_clip: Some((q_clip_thr, Some(&q_scale_buf), false)),
+                value_rms_norm_eps: None,
+                rel_pos: Some(RelPosBiasLaunch {
+                    r_queries: &r_b,
+                    rel_proj: &rel_proj_buf,
+                    rel_dim: d_rel,
+                    rel_extent,
+                    clip_threshold: Some(r_clip_thr),
+                    clip_scale: Some(&r_scale_buf),
+                }),
+                sinks: Some(&s_b),
+                attn_gate: Some(&g_b),
+                log_scale: use_log.then_some((log_floor, log_alpha)),
+                out: &out_b,
+            };
+
+            let enc = device.encode().unwrap();
+            encode_relpos_paged_attention_bf16_kv_split(&enc, cfg, split_scratch).unwrap();
+            enc.finish().unwrap();
+
+            // Reference: FP64 CPU oracle; BF16 TensorOps Split-KV tolerance <= 5e-3.
+            let diff = max_diff(&out_b.read_f32().unwrap(), &want);
+            assert!(
+                diff <= 5.0e-3,
+                "tensor_gqa_split linear (m={m_q}, win={win:?}, log={use_log}) max_diff={diff} > 5e-3"
+            );
+        }
+
+        // 2. Branching Tree direct-DMA `bfloat` Split-KV (`M = 12` spanning 2 blocks):
+        let parent: [i32; 12] = [-1, 0, 1, 2, 0, 4, 1, 6, 3, 4, 2, 8];
+        let mut tree_meta = Vec::<(u32, u32)>::with_capacity(parent.len());
+        let mut tm_u32 = Vec::<u32>::with_capacity(parent.len() * 2);
+        for (r, &par) in parent.iter().enumerate() {
+            let (depth, mask) = if par < 0 {
+                (0u32, 1u32 << r)
+            } else {
+                let p = par as usize;
+                (tree_meta[p].0 + 1, tree_meta[p].1 | (1u32 << r))
+            };
+            tree_meta.push((depth, mask));
+            tm_u32.push(depth);
+            tm_u32.push(mask);
+        }
+        let tm_buf = device.buffer_from_bytes(&u32_bytes(&tm_u32)).unwrap();
+        let m_tree = parent.len();
+        let s_pos_tree = total_len - m_tree;
+
+        for (win, use_log) in [(Some(280usize), false), (None, true)] {
+            let q_f = prng_f32(m_tree * q_heads * hd, 0x7101, 0.5);
+            let r_f = prng_f32(m_tree * q_heads * d_rel, 0x7102, 0.45);
+            let s_f = prng_f32(m_tree * q_heads, 0x7103, 1.0);
+            let g_f = prng_f32(m_tree * q_heads * hd, 0x7104, 0.8);
+            let want = cpu_oracle(
+                &q_f,
+                &r_f,
+                &s_f,
+                &g_f,
+                m_tree,
+                s_pos_tree,
+                win,
+                use_log,
+                Some(&tree_meta),
+            );
+
+            let q_b = device.buffer_from_bytes(&f32_bytes(&q_f)).unwrap();
+            let r_b = device.buffer_from_bytes(&f32_bytes(&r_f)).unwrap();
+            let s_b = device.buffer_from_bytes(&f32_bytes(&s_f)).unwrap();
+            let g_b = device.buffer_from_bytes(&f32_bytes(&g_f)).unwrap();
+            let out_b = device.buffer(m_tree * q_heads * hd * 4).unwrap();
+            let cfg = RelPosPagedAttentionLaunch {
+                num_queries: m_tree,
+                num_q_heads: q_heads,
+                num_kv_heads: kv_heads,
+                head_dim: hd,
+                start_pos: s_pos_tree,
+                window_size: win,
+                layout,
+                attn_layer,
+                pool: pool.buffer(),
+                page_table: &pt_buf,
+                max_pages: pages_cnt,
+                q: &q_b,
+                f32_batch_kv: None,
+                qk_clip: Some((q_clip_thr, Some(&q_scale_buf), false)),
+                value_rms_norm_eps: None,
+                rel_pos: Some(RelPosBiasLaunch {
+                    r_queries: &r_b,
+                    rel_proj: &rel_proj_buf,
+                    rel_dim: d_rel,
+                    rel_extent,
+                    clip_threshold: Some(r_clip_thr),
+                    clip_scale: Some(&r_scale_buf),
+                }),
+                sinks: Some(&s_b),
+                attn_gate: Some(&g_b),
+                log_scale: use_log.then_some((log_floor, log_alpha)),
+                out: &out_b,
+            };
+
+            let enc = device.encode().unwrap();
+            encode_relpos_paged_attention_tensor_gqa_split(&enc, cfg, split_scratch, Some(&tm_buf))
+                .unwrap();
+            enc.finish().unwrap();
+
+            let diff = max_diff(&out_b.read_f32().unwrap(), &want);
+            assert!(
+                diff <= 5.0e-3,
+                "tensor_gqa_split tree (win={win:?}, log={use_log}) max_diff={diff} > 5e-3"
+            );
+
+            // Negative control: undersized `tree_meta` buffer must be rejected immediately.
+            let tiny_tm = device.buffer(4).unwrap();
+            let enc_bad = device.encode().unwrap();
+            assert!(encode_relpos_paged_attention_tensor_gqa_split(
+                &enc_bad,
+                cfg,
+                split_scratch,
+                Some(&tiny_tm),
+            )
+            .is_err());
+            let _ = enc_bad.finish();
+        }
+        drop(pages);
     }
 }
