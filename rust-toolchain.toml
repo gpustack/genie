@@ -1,0 +1,18 @@
+# The pinned Rust toolchain.
+#
+# The repository pins one toolchain, so the developer's local gate and CI run
+# the same compiler. A lint that appears with no source change is then
+# attributable to a compiler change, which is the whole point of recording
+# the version.
+#
+# The version is 1.99.0. The reference machine runs that version, and the
+# rustup distribution for 1.99.0 is what CI installs, so the two agree on the
+# version.
+#
+# The components are named because both are needed and a minimal toolchain
+# profile does not guarantee them: the lint lane runs `cargo fmt` and
+# `cargo clippy`.
+
+[toolchain]
+channel = "1.99.0"
+components = ["rustfmt", "clippy"]

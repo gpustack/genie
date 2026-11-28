@@ -1,0 +1,200 @@
+# Continuous integration and release workflow for genie.
+
+name: CI
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches:
+      - "main"
+    tags:
+      - "v*"
+    paths-ignore:
+      - "docs/**"
+      - "specs/**"
+      - "**.md"
+  pull_request:
+    branches:
+      - "main"
+    paths-ignore:
+      - "docs/**"
+      - "specs/**"
+      - "**.md"
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUST_TOOLCHAIN: "1.99.0"
+
+jobs:
+  lint:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component rustfmt --component clippy
+          echo "RUSTUP_TOOLCHAIN=${RUST_TOOLCHAIN}" >> "${GITHUB_ENV}"
+      - name: Lint
+        run: make lint
+      - name: Check PR commits
+        if: ${{ github.event_name == 'pull_request' }}
+        run: make lint commits "${{ github.event.pull_request.base.sha }}"
+
+  test:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=${RUST_TOOLCHAIN}" >> "${GITHUB_ENV}"
+      - name: Run device-free workspace tests
+        run: make test cpu
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run converter and benchmark harness tests
+        run: |
+          make test convert
+          make test harness
+
+  package:
+    needs:
+      - lint
+      - test
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=${RUST_TOOLCHAIN}" >> "${GITHUB_ENV}"
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - name: Build and verify release package
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            export PACKAGE_VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          make package
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: genie-dist
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    needs:
+      - package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - name: Build Changelog
+        id: changelog
+        uses: mikepenz/release-changelog-builder-action@v5
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          mode: COMMIT
+          ignorePreReleases: "true"
+          configurationJson: |
+            {
+              "template": "#{{CHANGELOG}}",
+              "categories": [
+                { "title": "## Features",    "labels": ["feat"] },
+                { "title": "## Fixes",       "labels": ["fix"] },
+                { "title": "## Performance", "labels": ["perf"] },
+                { "title": "## Docs",        "labels": ["docs"] },
+                { "title": "## Maintenance", "labels": ["chore","ci","build","test","refactor","style"] },
+                { "title": "## Other",       "labels": [] }
+              ],
+              "label_extractor": [
+                { "pattern": "^(build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\\([\\w\\-\\./]+\\))?(!)?: .+",
+                  "on_property": "title", "target": "$1" }
+              ]
+            }
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: genie-dist
+          path: dist
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "${{ github.ref_name }}"
+          body: ${{ steps.changelog.outputs.changelog }}
+          files: dist/*
+
+  publish-npm:
+    # Stage 2: remove `false &&` once ready to publish @gpustack/genie to npmjs.com from gpustack/genie.
+    if: ${{ false && startsWith(github.ref, 'refs/tags/v') && github.repository == 'gpustack/genie' }}
+    needs:
+      - package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - name: Ensure npm supports Trusted Publishers (>= 11.5.1)
+        run: npm install -g npm@latest
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: genie-dist
+          path: dist
+      # Idempotent passwordless publish via npm Trusted Publishers (OIDC id-token: write).
+      - name: Publish @gpustack/genie to npmjs.com
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if npm view "@gpustack/genie@${VERSION}" version --prefer-online >/dev/null 2>&1; then
+            echo "@gpustack/genie@${VERSION} is already published; nothing to do."
+            exit 0
+          fi
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            DIST_TAG="next"
+          else
+            DIST_TAG="latest"
+          fi
+          npm publish "./dist/gpustack-genie-${VERSION}.tgz" --provenance --access public --ignore-scripts --tag "${DIST_TAG}"

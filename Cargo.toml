@@ -1,0 +1,16 @@
+[workspace]
+members = [
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+publish = false
+
+# The workspace bans `unsafe` by default. The inference dispatch layer
+# carries a small, checked, module-local amount of it where Metal's
+# bindings force a raw pointer; every other crate stays forbidden.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
