@@ -1,0 +1,12 @@
+# commitsar rule config. The pinned binary version lives in
+# hack/check.sh, not here; the config cannot prove the binary version
+# (CF-4a). The wrapper injects `commits.upstreamBranch` per call; this
+# committed file does not record it (CF-4a, CF-5).
+#
+# The wrapper also verifies the checked-commit count independently;
+# the v1.0.3 `limit:` knob is a search-depth control, not a
+# checked-count cap, so this config deliberately omits it (CF-4a).
+version: 1
+commits:
+  strict: true
+  disabled: false
