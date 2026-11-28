@@ -1,0 +1,58 @@
+[package]
+name = "spec"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# The acceptance harness. Off by default.
+#
+# Two directions, and both are load-bearing. Forwarding to `engine` is what puts
+# the observation and injection seams in the same build as the tests that drive
+# them. `engine` forwards back here for the policy's own bounded-cycle numbers,
+# so the policy and the code that consults it are never in different builds.
+#
+# The tests are `#[ignore]`d as well, and the two do different jobs: `ignore`
+# stops them running, `required-features` below stops the target compiling. Only
+# the first would leave `cargo test -p spec` failing on a build that has no
+# `engine::acceptance` to compile against.
+#
+# `qwen3_5/acceptance` is named here for the same reason and not because the
+# chain already provides it: `acceptance/state.rs` calls
+# `Model::acceptance_block_logits` directly, so the feature that gates it is
+# declared by the crate that uses it rather than inherited from `engine`.
+acceptance = ["engine/acceptance", "qwen3_5/acceptance"]
+
+[[test]]
+name = "acceptance"
+path = "tests/acceptance.rs"
+required-features = ["acceptance"]
+
+[dev-dependencies]
+# The acceptance tests drive the real resident, so they need the engine.
+# `engine` depends on `spec`, and cargo allows that here because the edge is a
+# dev-dependency: it is used to compile this crate's tests and never by the
+# library itself.
+engine = { path = "../engine" }
+# The sweep counts its own input with the tokenizer **on disk**, not with the
+# engine's own report, so the two numbers are independent. Reading it back
+# through the engine would compare the engine's field with itself.
+qwen3_5 = { path = "../models/qwen3_5" }
+
+[dependencies]
+# The block loop reads the drafter's selection and hands the block loop a compact
+# result. This is a workspace path dependency already resolved by the lock: it
+# adds no third-party entry and moves no version.
+dflash2 = { path = "../models/dflash2" }
+
+# The loop folds a verified block into a round, so it needs the verification the
+# sampler produces rather than a second copy of the draw-and-match rule. This is
+# a workspace path dependency already resolved by the lock: it adds no
+# third-party entry and moves no version.
+sampling = { path = "../sampling" }
+
+# The workspace bans `unsafe` by default. Only `metal::nn` opts back in,
+# and only for the checked device copies it documents.
+[lints]
+workspace = true

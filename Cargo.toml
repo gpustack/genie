@@ -1,6 +1,10 @@
 [workspace]
 members = [
     "crates/metal",
+    "crates/cache",
+    "crates/spec",
+    "crates/vision",
+    "crates/sampling",
 ]
 resolver = "2"
 

@@ -1,0 +1,25 @@
+[package]
+name = "sampling"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# Acceptance-only forced mismatch. Off by default, and a default build keeps
+# `verify_match`'s exact signature, allocations and natural draw-and-match
+# behaviour: the extra parameter is `cfg`-gated on the function itself, so it
+# does not exist when the feature is off.
+acceptance = []
+
+
+[dependencies]
+# The sampler dispatches the same kernels the decode path does, so it depends
+# on the device layer rather than reaching around it. It shares the model's
+# device through a borrow, so the whole step runs against one queue.
+metal = { path = "../metal" }
+
+# The workspace ban on `unsafe` is a forbid. Only `metal::nn` opts back in,
+# and only for the checked device copies it documents.
+[lints]
+workspace = true

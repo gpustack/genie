@@ -1,0 +1,29 @@
+[package]
+name = "cache"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The library forbids `unsafe` in its own crate root, so the ban there is
+# the workspace's `forbid` and nothing inside the library can lower it.
+#
+# The package level has to spell the lints out rather than inherit them.
+# A package may not override an inherited lint, and the `cold-bench` bin
+# target needs to map a file, which needs `unsafe`. The workspace's rust
+# lints are `unsafe_code` and `unused_must_use`, and a lint added to the
+# workspace later does not reach this crate.
+[lints.rust]
+unsafe_code = "allow"
+unused_must_use = "deny"
+
+# The library takes no dependency and never enables this feature. The
+# feature belongs to the `cold-bench` bin target alone, and it is what
+# brings in the mapped reader that the read-method measurement needs.
+[features]
+cold-bench = ["dep:memmap2"]
+
+# The library's own build has no dependency at all. `memmap2` is here
+# only for the measurement bin, and only when the feature above is on.
+[dependencies]
+memmap2 = { version = "0.9", optional = true }
