@@ -1,0 +1,1250 @@
+//! The HTTP surface: routing, handlers, and the streaming pipeline.
+//!
+//! The engine runs a burst of requests as one group, and the group shares
+//! one device step, so the concurrency the server offers is the engine's
+//! group limit rather than one request at a time. A request that arrives
+//! when the engine's queue is full still gets a stable 503 error, because
+//! the queue is bounded and the bound is the admission cap.
+//! Streaming requests pipe the engine through a bounded channel: the
+//! producer blocks when the client is slow, so memory stays bounded, and a
+//! failed channel send proves the client went away, which sets the cancel
+//! token for the engine to honor at its next token boundary.
+//!
+//! Raw engine deltas flow through the tool assembler before they reach a
+//! sink: reasoning, prose, and native tool-call fragments become separate
+//! response items, and every tool-output failure path is a named error
+//! instead of a fabricated success.
+
+use std::collections::VecDeque;
+use std::io::Read;
+use std::pin::Pin;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive};
+use axum::response::{IntoResponse, Response, Sse};
+use axum::routing::{get, post};
+use axum::Router;
+use tokio_stream::Stream;
+
+use crate::anthropic::{self, AnthropicError, AnthropicSseState};
+use crate::engine::{
+    CancelToken, Engine, EngineError, EngineErrorKind, GenerateParams, Job, Overloaded, Usage,
+};
+use crate::error::ApiError;
+use crate::parsers::{self, Assembler, OutEvent, ToolError};
+use crate::protocol::{self, AssistantMessage, CompletionStop, ResolvedToolChoice};
+use crate::responses::{self, ResponsesSseState};
+use crate::timing::{RequestTimer, TimedJob, Timings};
+use crate::Limits;
+
+/// Default SSE keep-alive comment interval during long prefills.
+pub const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// How many stream events may sit between the engine and a slow client.
+///
+/// The bound is what makes a stalled client harmless: the producer stops
+/// pulling from the engine instead of caching an unbounded response.
+const STREAM_BUFFER_EVENTS: usize = 16;
+
+/// The server state shared by every connection.
+pub struct Shared {
+    /// The model identifier reported by `/v1/models` and matched against
+    /// requests; it comes from the startup configuration.
+    pub model_id: String,
+    /// Unix seconds when the server started, reported as `created`.
+    pub created: u64,
+    pub engine: Arc<dyn Engine>,
+    pub limits: Limits,
+    /// Set once shutdown starts; handlers stop admitting work and the
+    /// producer stops pulling.
+    pub shutdown: AtomicBool,
+    /// Cancel tokens of every running generation, so shutdown can cancel
+    /// them all.
+    pub active: Mutex<Vec<CancelToken>>,
+    /// Keep-alive comment interval in microseconds (default 15 s).
+    keep_alive_us: AtomicU64,
+}
+
+impl Shared {
+    pub fn new(engine: Arc<dyn Engine>, model_id: String, limits: Limits) -> Self {
+        let created = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        Self {
+            model_id,
+            created,
+            engine,
+            limits,
+            shutdown: AtomicBool::new(false),
+            active: Mutex::new(Vec::new()),
+            keep_alive_us: AtomicU64::new(DEFAULT_KEEP_ALIVE_INTERVAL.as_micros() as u64),
+        }
+    }
+
+    /// Configure the SSE keep-alive interval (for tests or custom deployments).
+    pub fn with_keep_alive_interval(self, interval: Duration) -> Self {
+        self.set_keep_alive_interval(interval);
+        self
+    }
+
+    /// Update the SSE keep-alive interval.
+    pub fn set_keep_alive_interval(&self, interval: Duration) {
+        let micros = u64::try_from(interval.as_micros())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        self.keep_alive_us.store(micros, Ordering::Relaxed);
+    }
+
+    /// Configured SSE keep-alive interval.
+    pub fn keep_alive_interval(&self) -> Duration {
+        Duration::from_micros(self.keep_alive_us.load(Ordering::Relaxed))
+    }
+}
+
+/// The router for the text API.
+pub fn router(shared: Arc<Shared>) -> Router {
+    let max_body_bytes = shared.limits.max_body_bytes;
+    Router::new()
+        .route(
+            "/v1/models",
+            get(models).fallback(models_method_not_allowed),
+        )
+        .route(
+            "/v1/models/{model_id}",
+            get(model_by_id).fallback(models_method_not_allowed),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(chat).fallback(chat_method_not_allowed),
+        )
+        .route(
+            "/v1/messages",
+            post(messages).fallback(messages_method_not_allowed),
+        )
+        .route(
+            "/v1/messages/count_tokens",
+            post(count_tokens).fallback(messages_method_not_allowed),
+        )
+        .route(
+            "/v1/responses",
+            post(responses_handler).fallback(chat_method_not_allowed),
+        )
+        .fallback(not_found)
+        .layer(DefaultBodyLimit::max(max_body_bytes))
+        .layer(middleware::from_fn(
+            move |req: Request, next: Next| async move {
+                let is_anthropic = req.uri().path().starts_with("/v1/messages");
+                let response = next.run(req).await;
+                if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                    let err = ApiError::body_too_large(max_body_bytes);
+                    if is_anthropic {
+                        AnthropicError::from_api_error(&err).into_response()
+                    } else {
+                        error_response(&err)
+                    }
+                } else {
+                    response
+                }
+            },
+        ))
+        .with_state(shared)
+}
+
+async fn models(State(shared): State<Arc<Shared>>) -> Response {
+    let body = protocol::models_json(&shared.model_id, shared.created, &shared.limits);
+    json_response(StatusCode::OK, body)
+}
+
+async fn model_by_id(
+    State(shared): State<Arc<Shared>>,
+    Path(model_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if model_id != shared.model_id {
+        let err = ApiError::model_not_found(&model_id);
+        return if headers.contains_key("anthropic-version") {
+            AnthropicError::from_api_error(&err).into_response()
+        } else {
+            error_response(&err)
+        };
+    }
+    let body = protocol::model_json(&shared.model_id, shared.created, &shared.limits);
+    json_response(StatusCode::OK, body)
+}
+
+async fn chat(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
+    if shared.shutdown.load(Ordering::SeqCst) {
+        return error_response(&ApiError::shutting_down());
+    }
+    let request = match protocol::parse_chat_request(&body, &shared.model_id, &shared.limits) {
+        Ok(request) => request,
+        Err(error) => return error_response(&error),
+    };
+    let wants_stream = request.stream;
+    let filtered_tools = request.filtered_tools();
+    let choice = request.tool_choice.clone();
+    let params = request.into_generate();
+    // The template treats an unset thinking switch as enabled, and its
+    // generation prompt then opens `<think>` — so the output starts in
+    // reasoning exactly when the resolved switch is not explicitly off.
+    let starts_in_thinking = params.enable_thinking != Some(false);
+
+    let (receiver, cancel) = match start_generation(
+        &shared,
+        params,
+        filtered_tools,
+        choice,
+        starts_in_thinking,
+        wants_stream,
+    )
+    .await
+    {
+        Ok(started) => started,
+        Err(error) => return error_response(&error),
+    };
+
+    let render = Render {
+        id: completion_id(),
+        created: shared.created,
+        model: shared.model_id.clone(),
+    };
+    let keep_alive = shared.keep_alive_interval();
+
+    if wants_stream {
+        chat_streaming_response(receiver, render, cancel, keep_alive)
+    } else {
+        chat_collected_response(receiver, render).await
+    }
+}
+
+async fn messages(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
+    if shared.shutdown.load(Ordering::SeqCst) {
+        return AnthropicError::from_api_error(&ApiError::shutting_down()).into_response();
+    }
+    let request = match anthropic::parse_messages_request(&body, &shared.model_id, &shared.limits) {
+        Ok(request) => request,
+        Err(error) => return error.into_response(),
+    };
+    let wants_stream = request.stream;
+    let estimated_input_tokens = request.estimated_input_tokens;
+    let filtered_tools = request.filtered_tools();
+    let choice = request.tool_choice.clone();
+    let params = request.into_generate();
+    let starts_in_thinking = params.enable_thinking != Some(false);
+
+    let (receiver, cancel) = match start_generation(
+        &shared,
+        params,
+        filtered_tools,
+        choice,
+        starts_in_thinking,
+        wants_stream,
+    )
+    .await
+    {
+        Ok(started) => started,
+        Err(error) => return AnthropicError::from_api_error(&error).into_response(),
+    };
+
+    let id = anthropic::message_id();
+    let model = shared.model_id.clone();
+    let keep_alive = shared.keep_alive_interval();
+
+    if wants_stream {
+        let state = AnthropicSseState::new(id, model, estimated_input_tokens);
+        sse_keep_alive_response(SseAdapter::new(receiver, state), cancel, keep_alive)
+    } else {
+        match collect_stream_items(receiver).await {
+            Ok((message, stop, usage, _timings)) => json_response(
+                StatusCode::OK,
+                anthropic::message_json(&id, &model, &message, stop, &usage),
+            ),
+            Err(CollectedFailure::Failed {
+                kind,
+                code,
+                message,
+            }) => anthropic::failure_to_anthropic_error(kind, code, message).into_response(),
+            Err(CollectedFailure::Shutdown) => {
+                AnthropicError::from_api_error(&ApiError::shutting_down()).into_response()
+            }
+            Err(CollectedFailure::UnexpectedEnd) => AnthropicError::from_api_error(
+                &ApiError::internal("the engine stream ended unexpectedly".to_string()),
+            )
+            .into_response(),
+        }
+    }
+}
+
+async fn count_tokens(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
+    if shared.shutdown.load(Ordering::SeqCst) {
+        return AnthropicError::from_api_error(&ApiError::shutting_down()).into_response();
+    }
+    let request =
+        match anthropic::parse_count_tokens_request(&body, &shared.model_id, &shared.limits) {
+            Ok(request) => request,
+            Err(error) => return error.into_response(),
+        };
+    json_response(
+        StatusCode::OK,
+        serde_json::json!({ "input_tokens": request.estimated_input_tokens }).to_string(),
+    )
+}
+
+async fn responses_handler(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
+    if shared.shutdown.load(Ordering::SeqCst) {
+        return error_response(&ApiError::shutting_down());
+    }
+    let request = match responses::parse_responses_request(&body, &shared.model_id, &shared.limits)
+    {
+        Ok(request) => request,
+        Err(error) => return error_response(&error),
+    };
+    let wants_stream = request.stream;
+    let filtered_tools = request.filtered_tools();
+    let choice = request.tool_choice.clone();
+    let params = request.into_generate();
+    let starts_in_thinking = params.enable_thinking != Some(false);
+
+    let (receiver, cancel) = match start_generation(
+        &shared,
+        params,
+        filtered_tools,
+        choice,
+        starts_in_thinking,
+        wants_stream,
+    )
+    .await
+    {
+        Ok(started) => started,
+        Err(error) => return error_response(&error),
+    };
+
+    let id = responses::response_id();
+    let created_at = shared.created;
+    let model = shared.model_id.clone();
+    let keep_alive = shared.keep_alive_interval();
+
+    if wants_stream {
+        let state = ResponsesSseState::new(id, created_at, model);
+        sse_keep_alive_response(SseAdapter::new(receiver, state), cancel, keep_alive)
+    } else {
+        match collect_stream_items(receiver).await {
+            Ok((message, stop, usage, _timings)) => json_response(
+                StatusCode::OK,
+                responses::response_json(&id, created_at, &model, &message, stop, &usage),
+            ),
+            Err(CollectedFailure::Failed {
+                kind,
+                code,
+                message,
+            }) => error_response(&responses::failure_to_api_error(kind, code, message)),
+            Err(CollectedFailure::Shutdown) => error_response(&ApiError::shutting_down()),
+            Err(CollectedFailure::UnexpectedEnd) => error_response(&ApiError::internal(
+                "the engine stream ended unexpectedly".to_string(),
+            )),
+        }
+    }
+}
+
+/// Maximum size (in bytes) accepted when fetching a remote `http(s)://` image.
+const MAX_VISUAL_REFERENCE_BYTES: usize = 20 * 1024 * 1024;
+const VISUAL_FETCH_CONNECT_TIMEOUT_SECS: &str = "5";
+const VISUAL_FETCH_MAX_TIME_SECS: &str = "15";
+
+fn is_supported_image_header(bytes: &[u8]) -> bool {
+    let is_jpeg = bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF;
+    let is_png = bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n";
+    let is_webp = bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
+    is_jpeg || is_png || is_webp
+}
+
+fn fetch_visual_reference(url: &str) -> Result<Vec<u8>, String> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("only http:// and https:// visual URLs are supported".to_string());
+    }
+    let max_size_str = MAX_VISUAL_REFERENCE_BYTES.to_string();
+    let mut child = Command::new("/usr/bin/curl")
+        .args([
+            "-sS",
+            "-f",
+            "-L",
+            "--max-redirs",
+            "5",
+            "--proto",
+            "=http,https",
+            "--proto-redir",
+            "=http,https",
+            "--connect-timeout",
+            VISUAL_FETCH_CONNECT_TIMEOUT_SECS,
+            "--max-time",
+            VISUAL_FETCH_MAX_TIME_SECS,
+            "--max-filesize",
+            &max_size_str,
+            "--",
+            url,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("failed to launch /usr/bin/curl: {error}"))?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "missing stdout pipe from /usr/bin/curl".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "missing stderr pipe from /usr/bin/curl".to_string())?;
+
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.take(4096).read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).trim().to_string()
+    });
+
+    let mut bytes = Vec::new();
+    let read_result = stdout
+        .by_ref()
+        .take((MAX_VISUAL_REFERENCE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes);
+    if bytes.len() > MAX_VISUAL_REFERENCE_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stderr_handle.join();
+        return Err(format!(
+            "image payload exceeds the {} MiB limit",
+            MAX_VISUAL_REFERENCE_BYTES / (1024 * 1024)
+        ));
+    }
+    let status = child
+        .wait()
+        .map_err(|error| format!("failed waiting for /usr/bin/curl: {error}"))?;
+    let err_text = stderr_handle.join().unwrap_or_default();
+    if let Err(error) = read_result {
+        return Err(format!("failed reading image response: {error}"));
+    }
+    if !status.success() {
+        let detail = if err_text.is_empty() {
+            format!("exit status {status}")
+        } else {
+            err_text
+        };
+        return Err(detail);
+    }
+    if bytes.is_empty() {
+        return Err("response body was empty".to_string());
+    }
+    if !is_supported_image_header(&bytes) {
+        return Err(
+            "response is not a supported image format; expected image/jpeg, image/png, or image/webp"
+                .to_string(),
+        );
+    }
+    Ok(bytes)
+}
+
+async fn resolve_visual_references(
+    messages: &mut [crate::engine::Message],
+) -> Result<(), ApiError> {
+    use crate::engine::{ContentPart, VisualSource};
+
+    let mut refs: Vec<(usize, usize, usize, String)> = Vec::new();
+    for (msg_idx, message) in messages.iter().enumerate() {
+        for (part_idx, part) in message.content.parts().iter().enumerate() {
+            if let ContentPart::Visual(visual) = part {
+                for (frame_idx, frame) in visual.frames.iter().enumerate() {
+                    if let VisualSource::Reference(url) = &frame.source {
+                        refs.push((msg_idx, part_idx, frame_idx, url.clone()));
+                    }
+                }
+            }
+        }
+    }
+    if refs.is_empty() {
+        return Ok(());
+    }
+
+    let fetched = tokio::task::spawn_blocking(move || {
+        let mut resolved = Vec::with_capacity(refs.len());
+        for (msg_idx, part_idx, frame_idx, url) in refs {
+            let bytes = fetch_visual_reference(&url).map_err(|reason| {
+                ApiError::invalid_value(
+                    format!("messages[{msg_idx}].content[{part_idx}]"),
+                    format!("failed to fetch visual URL '{url}': {reason}"),
+                )
+            })?;
+            resolved.push((msg_idx, part_idx, frame_idx, bytes));
+        }
+        Ok::<_, ApiError>(resolved)
+    })
+    .await
+    .map_err(|join_error| {
+        ApiError::internal(format!("visual URL fetch task failed: {join_error}"))
+    })??;
+
+    for (msg_idx, part_idx, frame_idx, bytes) in fetched {
+        if let ContentPart::Visual(visual) = &mut messages[msg_idx].content.parts_mut()[part_idx] {
+            visual.frames[frame_idx].source = VisualSource::Inline(bytes);
+        }
+    }
+    Ok(())
+}
+
+/// Shared submission, visual preflight, and blocking producer spawn for every
+/// generation endpoint.
+async fn start_generation(
+    shared: &Arc<Shared>,
+    mut params: GenerateParams,
+    filtered_tools: Vec<crate::engine::ToolSpec>,
+    choice: ResolvedToolChoice,
+    starts_in_thinking: bool,
+    wants_stream: bool,
+) -> Result<(tokio::sync::mpsc::Receiver<StreamItem>, CancelToken), ApiError> {
+    // The clock starts when the request reaches the handler, so the time to
+    // first token is measured against the request rather than against the
+    // engine's own admission.
+    let timer = RequestTimer::start();
+    // Resolve any remote `http(s)://` visual URLs into inline bytes at the
+    // HTTP boundary before engine admission.
+    resolve_visual_references(&mut params.messages).await?;
+    // Visual requests get a synchronous preflight: the engine's admission
+    // can refuse a request before the first token, and a 400 with the
+    // engine's named limit and demand is the only way the client can
+    // downscale its input. A text request bypasses the preflight
+    // completely — its byte-path is unchanged.
+    let has_visual = params.messages.iter().any(|message| {
+        use crate::engine::ContentPart;
+        message
+            .content
+            .parts()
+            .iter()
+            .any(|part| matches!(part, ContentPart::Visual(_)))
+    });
+
+    let cancel: CancelToken = Arc::new(AtomicBool::new(false));
+    let submitted = {
+        let engine = shared.engine.clone();
+        let cancel = cancel.clone();
+        tokio::task::spawn_blocking(move || engine.submit(params, cancel)).await
+    };
+    let job = match submitted {
+        Ok(Ok(job)) => job,
+        Ok(Err(Overloaded)) => return Err(ApiError::overloaded()),
+        Err(join_error) => {
+            return Err(ApiError::internal(format!(
+                "the engine task failed: {join_error}"
+            )));
+        }
+    };
+    // The wrapper marks the clock when the first sampled token arrives. It
+    // sits on the stream rather than on one code path, so the visual
+    // preflight and the producer mark the same instant.
+    let mut job = TimedJob::new(job, timer.clone());
+
+    if has_visual {
+        if let Some(preflight_error) = preflight_visual(&mut job, &cancel, shared) {
+            return Err(preflight_error);
+        }
+    }
+
+    let guard = ActiveGuard::register(shared.clone(), cancel.clone());
+    let (sender, receiver) = tokio::sync::mpsc::channel::<StreamItem>(STREAM_BUFFER_EVENTS);
+
+    if wants_stream && sender.send(StreamItem::Role).await.is_err() {
+        return Err(ApiError::internal(
+            "the client stream closed before the first event".to_string(),
+        ));
+    }
+
+    let assembler = Assembler::new(
+        filtered_tools,
+        choice,
+        parsers::parser_for_current_model(starts_in_thinking),
+    );
+    let producer_cancel = cancel.clone();
+    let producer_timer = timer.clone();
+    let producer_shared = shared.clone();
+    tokio::task::spawn_blocking(move || {
+        producer(
+            &mut job,
+            &sender,
+            producer_cancel,
+            guard,
+            producer_shared,
+            assembler,
+            producer_timer,
+        );
+    });
+
+    Ok((receiver, cancel))
+}
+
+/// Synchronous preflight: pull the first event off the job and decide
+/// whether the visual request is rejected by admission. Returns
+/// `Some(response)` when a 400 / shutdown response must be sent now;
+/// `None` when the first event is in-band (a delta, a finish, an empty
+/// stream, or an error kind that is not a client fault) and the
+/// producer should proceed.
+///
+/// D4: no timeout. The wait is bounded only by `cancel` and `shutdown`.
+/// Slow admission turns into a slow TTFB; the only way to short-circuit
+/// it is a client disconnect, which `was_cancelled` already detects.
+///
+/// `kind: Cancelled` alone does **not** route the request to
+/// `shutting_down` (R2b F1 fix). The same principle is stated on the
+/// producer's mid-stream `Err` arm: the `Cancelled` variant from the
+/// engine does not necessarily mean the *client* cancelled — a closed
+/// driven stream or a stream that ended without a finish is also
+/// reported as `Cancelled` by the bridge. Only the cancel token (or a
+/// shutdown signal) carries the truth about the client, so the gate
+/// stays on `cancel || shutdown` alone. Without this, a client that
+/// gets a 503 from a 200-equivalent request would be told the server
+/// is shutting down when it is not.
+fn preflight_visual(job: &mut TimedJob, cancel: &CancelToken, shared: &Shared) -> Option<ApiError> {
+    let first = job.next_event();
+    match first {
+        Ok(Some(crate::engine::StreamEvent::Delta(_)))
+        | Ok(Some(crate::engine::StreamEvent::Finished { .. }))
+        | Ok(None) => {
+            // Admission passed (or the engine finished before a delta);
+            // replay this event to the producer. The `first` is an
+            // `Ok(...)`; box it back up so the wrapper can replay it
+            // without losing the inner value.
+            job_boxed_with_first(job, first);
+            None
+        }
+        Err(failure) => {
+            // Client-side cancel or server shutdown is the only thing
+            // that turns `kind: Cancelled` into a real cancel/shutdown
+            // response. Without the `cancel` / `shutdown` check, an
+            // engine that simply reports a closed stream (the
+            // `Driven` receiver going `Disconnected`, for example)
+            // would surface as a misleading 503.
+            let client_cancelled =
+                cancel.load(Ordering::SeqCst) || shared.shutdown.load(Ordering::SeqCst);
+            if matches!(failure.kind, EngineErrorKind::Cancelled) && client_cancelled {
+                return Some(ApiError::shutting_down());
+            }
+            match failure.kind {
+                EngineErrorKind::InvalidRequest
+                | EngineErrorKind::Unsupported
+                | EngineErrorKind::PromptTooLong => {
+                    // 400 with the engine's named message. The `param`
+                    // is `messages` because admission cannot point at
+                    // a specific request field; the engine's text
+                    // already names the limit and the demand (D5).
+                    Some(ApiError::invalid_value("messages", failure.message))
+                }
+                // Cancelled (no client cancel / no shutdown), Device,
+                // NoCandidates, Tokenizer: the producer's mid-stream
+                // path is the right place for these, so replay the
+                // failure there. The end result is 500, emitted
+                // through the SSE / collected path rather than a
+                // synchronous 400.
+                _ => {
+                    job_boxed_with_first(job, Err(failure));
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Replace the job's engine with a `OneEventJob` that replays `first` on its
+/// first `next_event` call and then delegates to the original. The
+/// function name reflects the fact that `*job` is borrowed mutably
+/// and the wrapper takes ownership of the boxed job by value.
+fn job_boxed_with_first(
+    job: &mut TimedJob,
+    first: Result<Option<crate::engine::StreamEvent>, EngineError>,
+) {
+    let inner = std::mem::replace(job.inner_mut(), Box::new(NullJob));
+    *job.inner_mut() = Box::new(OneEventJob {
+        inner,
+        pending: Some(first),
+    });
+}
+
+struct OneEventJob {
+    inner: Box<dyn crate::engine::Job + Send>,
+    pending: Option<Result<Option<crate::engine::StreamEvent>, EngineError>>,
+}
+
+impl crate::engine::Job for OneEventJob {
+    fn next_event(&mut self) -> Result<Option<crate::engine::StreamEvent>, EngineError> {
+        if let Some(first) = self.pending.take() {
+            return first;
+        }
+        self.inner.next_event()
+    }
+}
+
+struct NullJob;
+
+impl crate::engine::Job for NullJob {
+    fn next_event(&mut self) -> Result<Option<crate::engine::StreamEvent>, EngineError> {
+        // The placeholder is replaced before any `next_event` is taken
+        // out of it; reaching here is a programmer error.
+        panic!("NullJob.next_event must not be called")
+    }
+}
+
+/// Raw items flowing from the producer to a response sink.
+pub(crate) enum StreamItem {
+    /// The assistant-role delta that opens every stream.
+    Role,
+    /// Prose content.
+    Content(String),
+    Reasoning(String),
+    /// A rendered `delta.tool_calls` entry for one complete call.
+    ToolCall(serde_json::Value),
+    Finished {
+        stop: CompletionStop,
+        usage: Usage,
+        timings: Timings,
+    },
+    Failed {
+        kind: Option<EngineErrorKind>,
+        code: &'static str,
+        message: String,
+    },
+    Shutdown,
+    /// Terminal marker after `Finished`, `Failed` or `Shutdown`.
+    Done,
+}
+
+/// The rendering context for OpenAI response bodies.
+struct Render {
+    id: String,
+    created: u64,
+    model: String,
+}
+
+/// How the producer loop ended.
+enum ProducerEnd {
+    Completed,
+    Failed(ToolError),
+    Shutdown,
+    Disconnected,
+}
+
+/// The engine-to-client pump.
+///
+/// Runs on a blocking thread and reports with `blocking_send`, which parks
+/// the thread while the client catches up, so a slow client bounds memory
+/// instead of growing it. Every exit path sets the cancel token first, so
+/// the engine never keeps generating for a gone client. A send failure is
+/// the disconnect signal: the response stream has been dropped, which
+/// happens exactly when the client goes away.
+fn producer(
+    job: &mut TimedJob,
+    sender: &tokio::sync::mpsc::Sender<StreamItem>,
+    cancel: CancelToken,
+    guard: ActiveGuard,
+    shared: Arc<Shared>,
+    mut assembler: Assembler,
+    timer: Arc<RequestTimer>,
+) {
+    let end = loop {
+        if shared.shutdown.load(Ordering::SeqCst) {
+            cancel.store(true, Ordering::SeqCst);
+            break ProducerEnd::Shutdown;
+        }
+        match job.next_event() {
+            Ok(Some(crate::engine::StreamEvent::Delta(text))) => {
+                let events = match assembler.on_text(&text) {
+                    Ok(events) => events,
+                    Err(failure) => break ProducerEnd::Failed(failure),
+                };
+                let mut disconnected = false;
+                for event in events {
+                    if send_event(sender, event).is_err() {
+                        disconnected = true;
+                        break;
+                    }
+                }
+                if disconnected {
+                    cancel.store(true, Ordering::SeqCst);
+                    break ProducerEnd::Disconnected;
+                }
+            }
+            Ok(Some(crate::engine::StreamEvent::Finished { reason, usage })) => {
+                let (events, stop) = match assembler.finish(reason) {
+                    Ok(result) => result,
+                    Err(failure) => break ProducerEnd::Failed(failure),
+                };
+                let mut disconnected = false;
+                for event in events {
+                    if send_event(sender, event).is_err() {
+                        disconnected = true;
+                        break;
+                    }
+                }
+                if disconnected {
+                    cancel.store(true, Ordering::SeqCst);
+                    break ProducerEnd::Disconnected;
+                }
+                let _ = sender.blocking_send(StreamItem::Finished {
+                    stop,
+                    usage,
+                    timings: timer.timings(),
+                });
+                let _ = sender.blocking_send(StreamItem::Done);
+                break ProducerEnd::Completed;
+            }
+            Ok(None) => {
+                cancel.store(true, Ordering::SeqCst);
+                let _ = sender.blocking_send(StreamItem::Failed {
+                    kind: None,
+                    code: "internal_error",
+                    message: "the engine stream ended without a finish event".to_string(),
+                });
+                let _ = sender.blocking_send(StreamItem::Done);
+                break ProducerEnd::Completed;
+            }
+            Err(EngineError { kind, message }) => {
+                // Read the cancellation state before raising the flag.
+                // `guard.cancel` is this same token, so storing first made the
+                // question below answer itself and `internal_error` was
+                // unreachable: every engine error looked like a client that
+                // had already gone away.
+                let cancelled = was_cancelled(&guard, &shared);
+                cancel.store(true, Ordering::SeqCst);
+                if cancelled {
+                    break ProducerEnd::Shutdown;
+                }
+                let _ = sender.blocking_send(StreamItem::Failed {
+                    kind: Some(kind),
+                    code: "internal_error",
+                    message,
+                });
+                let _ = sender.blocking_send(StreamItem::Done);
+                break ProducerEnd::Completed;
+            }
+        }
+    };
+    match end {
+        ProducerEnd::Failed(failure) => {
+            let _ = sender.blocking_send(tool_failure_item(failure));
+            let _ = sender.blocking_send(StreamItem::Done);
+        }
+        ProducerEnd::Shutdown => {
+            let _ = sender.blocking_send(StreamItem::Shutdown);
+            let _ = sender.blocking_send(StreamItem::Done);
+        }
+        ProducerEnd::Completed | ProducerEnd::Disconnected => {}
+    }
+    report_timings(&timer);
+    drop(guard);
+}
+
+/// Whether the probe switch is on.
+///
+/// The probe switch is the workspace's one verbosity knob: it turns on the
+/// extra standard-error lines that explain what a run did. The server reads
+/// the same switch the command line's probe reads, so one setting covers
+/// the whole binary.
+fn probe_on() -> bool {
+    std::env::var("GENIE_TRACE_PROBE").is_ok()
+}
+
+/// Report the request's timings on standard error, when the probe is on.
+///
+/// The line is the request's own end time, which is a little later than the
+/// generation's end time the response carries. The first token's time is the
+/// same in both, because the mark happens once.
+fn report_timings(timer: &RequestTimer) {
+    if !probe_on() {
+        return;
+    }
+    let timings = timer.timings();
+    let ttft = match timings.ttft_ms {
+        Some(value) => format!("{value:.3} ms"),
+        None => "none".to_string(),
+    };
+    eprintln!(
+        "genie-server: ttft {ttft}, total {:.3} ms",
+        timings.total_ms
+    );
+}
+
+/// A failure is only a real failure when nobody asked for cancellation.
+///
+/// Engines may surface an orderly cancel as an error; the server must not
+/// report that as a 500.
+fn was_cancelled(guard: &ActiveGuard, shared: &Shared) -> bool {
+    guard.cancel.load(Ordering::SeqCst) || shared.shutdown.load(Ordering::SeqCst)
+}
+
+fn send_event(sender: &tokio::sync::mpsc::Sender<StreamItem>, event: OutEvent) -> Result<(), ()> {
+    let item = match event {
+        OutEvent::Content(text) => StreamItem::Content(text),
+        OutEvent::Reasoning(text) => StreamItem::Reasoning(text),
+        OutEvent::ToolCall(call) => StreamItem::ToolCall(call),
+    };
+    sender.blocking_send(item).map_err(|_| ())
+}
+
+fn tool_failure_item(failure: ToolError) -> StreamItem {
+    let error = match failure {
+        ToolError::Malformed(detail) => ApiError::malformed_tool_call(detail),
+        ToolError::UnknownTool(name) => ApiError::unknown_tool_call(name),
+        ToolError::Unsatisfied { choice } => ApiError::tool_choice_unsatisfied(choice),
+    };
+    StreamItem::Failed {
+        kind: None,
+        code: error.code,
+        message: error.message,
+    }
+}
+
+enum CollectedFailure {
+    Failed {
+        kind: Option<EngineErrorKind>,
+        code: &'static str,
+        message: String,
+    },
+    Shutdown,
+    UnexpectedEnd,
+}
+
+async fn collect_stream_items(
+    mut receiver: tokio::sync::mpsc::Receiver<StreamItem>,
+) -> Result<(AssistantMessage, CompletionStop, Usage, Timings), CollectedFailure> {
+    let mut message = AssistantMessage::default();
+    while let Some(item) = receiver.recv().await {
+        match item {
+            StreamItem::Role => {}
+            StreamItem::Content(text) => message.content.push_str(&text),
+            StreamItem::Reasoning(text) => message
+                .reasoning_content
+                .get_or_insert_with(String::new)
+                .push_str(&text),
+            StreamItem::ToolCall(call) => message.tool_calls.push(call),
+            StreamItem::Finished {
+                stop,
+                usage,
+                timings,
+            } => return Ok((message, stop, usage, timings)),
+            StreamItem::Failed {
+                kind,
+                code,
+                message,
+            } => {
+                return Err(CollectedFailure::Failed {
+                    kind,
+                    code,
+                    message,
+                })
+            }
+            StreamItem::Shutdown => return Err(CollectedFailure::Shutdown),
+            StreamItem::Done => break,
+        }
+    }
+    Err(CollectedFailure::UnexpectedEnd)
+}
+
+/// The non-streaming sink for `/v1/chat/completions`: accumulate the message, respond once.
+async fn chat_collected_response(
+    receiver: tokio::sync::mpsc::Receiver<StreamItem>,
+    render: Render,
+) -> Response {
+    match collect_stream_items(receiver).await {
+        Ok((message, stop, usage, timings)) => {
+            let body = protocol::completion_json(
+                &render.id,
+                render.created,
+                &render.model,
+                &message,
+                stop,
+                &usage,
+                Some(&timings),
+            );
+            json_response(StatusCode::OK, body)
+        }
+        Err(CollectedFailure::Failed { code, message, .. }) => {
+            error_response(&ApiError::server(code, message))
+        }
+        Err(CollectedFailure::Shutdown) => error_response(&ApiError::shutting_down()),
+        Err(CollectedFailure::UnexpectedEnd) => error_response(&ApiError::internal(
+            "the engine stream ended unexpectedly".to_string(),
+        )),
+    }
+}
+
+struct ChatSseState {
+    render: Render,
+}
+
+impl SseMapper for ChatSseState {
+    fn on_item(&mut self, item: StreamItem, out: &mut VecDeque<Event>, _ended: &mut bool) {
+        let payload = match item {
+            StreamItem::Role => protocol::chunk_json(
+                &self.render.id,
+                self.render.created,
+                &self.render.model,
+                serde_json::json!({"role": "assistant", "content": ""}),
+                None,
+                None,
+                None,
+            ),
+            StreamItem::Content(text) => protocol::chunk_json(
+                &self.render.id,
+                self.render.created,
+                &self.render.model,
+                serde_json::json!({ "content": text }),
+                None,
+                None,
+                None,
+            ),
+            StreamItem::Reasoning(text) => protocol::chunk_json(
+                &self.render.id,
+                self.render.created,
+                &self.render.model,
+                serde_json::json!({ "reasoning_content": text }),
+                None,
+                None,
+                None,
+            ),
+            StreamItem::ToolCall(call) => protocol::chunk_json(
+                &self.render.id,
+                self.render.created,
+                &self.render.model,
+                serde_json::json!({ "tool_calls": [call] }),
+                None,
+                None,
+                None,
+            ),
+            StreamItem::Finished {
+                stop,
+                usage,
+                timings,
+            } => protocol::chunk_json(
+                &self.render.id,
+                self.render.created,
+                &self.render.model,
+                serde_json::json!({}),
+                Some(stop),
+                Some(&usage),
+                Some(&timings),
+            ),
+            StreamItem::Failed { code, message, .. } => protocol::stream_error_json(&message, code),
+            StreamItem::Shutdown => {
+                protocol::stream_error_json("The server is shutting down.", "shutting_down")
+            }
+            StreamItem::Done => "[DONE]".to_string(),
+        };
+        out.push_back(Event::default().data(payload));
+    }
+}
+
+/// The streaming sink for `/v1/chat/completions`: every item becomes one `data:` line, then `[DONE]`.
+fn chat_streaming_response(
+    receiver: tokio::sync::mpsc::Receiver<StreamItem>,
+    render: Render,
+    cancel: CancelToken,
+    keep_alive: Duration,
+) -> Response {
+    sse_keep_alive_response(
+        SseAdapter::new(receiver, ChatSseState { render }),
+        cancel,
+        keep_alive,
+    )
+}
+
+/// Wraps any SSE event stream with disconnect cancellation (`ReleaseOnDrop`)
+/// and periodic `: keep-alive` comments during long prefills.
+fn sse_keep_alive_response<S>(stream: S, cancel: CancelToken, keep_alive: Duration) -> Response
+where
+    S: Stream<Item = Result<Event, std::convert::Infallible>> + Send + Unpin + 'static,
+{
+    Sse::new(ReleasesOnDrop {
+        inner: stream,
+        _release: ReleaseOnDrop { cancel },
+    })
+    .keep_alive(KeepAlive::new().interval(keep_alive).text("keep-alive"))
+    .into_response()
+}
+
+/// Maps internal [`StreamItem`] values to protocol-specific SSE events.
+pub(crate) trait SseMapper: Send {
+    fn on_item(&mut self, item: StreamItem, out: &mut VecDeque<Event>, ended: &mut bool);
+}
+
+/// Adapts a `Receiver<StreamItem>` into a `Stream<Item = Result<Event, Infallible>>`
+/// allowing each item to expand into zero, one, or multiple SSE events.
+struct SseAdapter<M> {
+    receiver: tokio::sync::mpsc::Receiver<StreamItem>,
+    pending: VecDeque<Event>,
+    ended: bool,
+    mapper: M,
+}
+
+impl<M> SseAdapter<M> {
+    fn new(receiver: tokio::sync::mpsc::Receiver<StreamItem>, mapper: M) -> Self {
+        Self {
+            receiver,
+            pending: VecDeque::new(),
+            ended: false,
+            mapper,
+        }
+    }
+}
+
+impl<M> Unpin for SseAdapter<M> {}
+
+impl<M: SseMapper> Stream for SseAdapter<M> {
+    type Item = Result<Event, std::convert::Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        loop {
+            if let Some(event) = this.pending.pop_front() {
+                return Poll::Ready(Some(Ok(event)));
+            }
+            if this.ended {
+                return Poll::Ready(None);
+            }
+            match this.receiver.poll_recv(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    this.ended = true;
+                    return Poll::Ready(None);
+                }
+                Poll::Ready(Some(item)) => {
+                    this.mapper
+                        .on_item(item, &mut this.pending, &mut this.ended);
+                }
+            }
+        }
+    }
+}
+
+/// Releases the engine when the response body is dropped.
+///
+/// The client going away drops the response body, and that is the only
+/// prompt signal the server gets while the engine is quiet. The producer
+/// notices a disconnect when its next send fails, but a producer blocked
+/// on a silent engine makes no send, so the device would stay held until
+/// the engine's next token boundary. Dropping the body therefore sets the
+/// cancel token, which is what the engine checks.
+struct ReleaseOnDrop {
+    cancel: CancelToken,
+}
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A stream that releases the engine when it is dropped.
+struct ReleasesOnDrop<S> {
+    inner: S,
+    _release: ReleaseOnDrop,
+}
+
+impl<S: Stream + Unpin> Stream for ReleasesOnDrop<S> {
+    type Item = S::Item;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.get_mut().inner).poll_next(cx)
+    }
+}
+
+async fn not_found(request: Request) -> Response {
+    let path = request.uri().path().to_string();
+    let method = request.method().to_string();
+    error_response(&ApiError::invalid_url(&method, &path))
+}
+
+/// A known path hit with a method it does not serve.
+async fn method_not_allowed(method: Method, uri: Uri, allowed: &'static str) -> Response {
+    let path = uri.path().to_string();
+    let mut response = error_response(&ApiError::method_not_allowed(method.as_ref(), &path));
+    if let Ok(value) = HeaderValue::from_str(allowed) {
+        response.headers_mut().insert(header::ALLOW, value);
+    }
+    response
+}
+
+async fn models_method_not_allowed(method: Method, uri: Uri, headers: HeaderMap) -> Response {
+    if headers.contains_key("anthropic-version") {
+        let path = uri.path().to_string();
+        let err = ApiError::method_not_allowed(method.as_ref(), &path);
+        let mut response = AnthropicError::from_api_error(&err).into_response();
+        if let Ok(value) = HeaderValue::from_str("GET") {
+            response.headers_mut().insert(header::ALLOW, value);
+        }
+        return response;
+    }
+    method_not_allowed(method, uri, "GET").await
+}
+
+async fn chat_method_not_allowed(method: Method, uri: Uri) -> Response {
+    method_not_allowed(method, uri, "POST").await
+}
+
+async fn messages_method_not_allowed(method: Method, uri: Uri) -> Response {
+    let path = uri.path().to_string();
+    let err = ApiError::method_not_allowed(method.as_ref(), &path);
+    let mut response = AnthropicError::from_api_error(&err).into_response();
+    if let Ok(value) = HeaderValue::from_str("POST") {
+        response.headers_mut().insert(header::ALLOW, value);
+    }
+    response
+}
+
+fn json_response(status: StatusCode, body: String) -> Response {
+    (status, [(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+fn error_response(error: &ApiError) -> Response {
+    let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    json_response(status, error.to_json())
+}
+
+/// A monotonic completion identifier; uniqueness is all that is required.
+pub fn completion_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    let serial = COUNTER.fetch_add(1, Ordering::Relaxed) & 0xff_ffff;
+    format!("chatcmpl-{nanos:016x}{serial:06x}")
+}
+
+/// Removes the cancel token from the active list when the generation ends.
+struct ActiveGuard {
+    shared: Arc<Shared>,
+    cancel: CancelToken,
+}
+
+impl ActiveGuard {
+    fn register(shared: Arc<Shared>, cancel: CancelToken) -> Self {
+        if let Ok(mut active) = shared.active.lock() {
+            active.push(cancel.clone());
+        }
+        Self { shared, cancel }
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.shared.active.lock() {
+            active.retain(|token| !Arc::ptr_eq(token, &self.cancel));
+        }
+    }
+}
