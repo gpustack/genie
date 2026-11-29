@@ -382,50 +382,52 @@ impl MetalIoTransport {
     /// Open a concurrent high-priority `MTLIOCommandQueue` and file handles for
     /// `shard_paths`.
     pub fn open(device: &Device, shard_paths: &[PathBuf]) -> Result<Self, IoError> {
-        let descriptor = MTLIOCommandQueueDescriptor::new();
-        descriptor.set_queue_type(MTLIOCommandQueueType::Concurrent);
-        descriptor.set_priority(MTLIOPriority::High);
-        let queue = device
-            .raw_device()
-            .new_io_command_queue_with_descriptor(&descriptor)
-            .map_err(|error| IoError::QueueCreate(error.to_string()))?;
-        queue.set_label(Some(IO_QUEUE_LABEL));
-
-        let mut handles = Vec::with_capacity(shard_paths.len());
-        let mut shard_lens = Vec::with_capacity(shard_paths.len());
-        for path in shard_paths {
-            let canonical = fs::canonicalize(path).map_err(|error| IoError::FileOpen {
-                path: path.clone(),
-                reason: error.to_string(),
-            })?;
-            let meta = fs::metadata(&canonical).map_err(|error| IoError::FileOpen {
-                path: path.clone(),
-                reason: error.to_string(),
-            })?;
-            if !meta.is_file() {
-                return Err(IoError::FileOpen {
-                    path: path.clone(),
-                    reason: "path is not a regular file".to_string(),
-                });
-            }
-            let handle = device
+        objc2::rc::autoreleasepool(|_| {
+            let descriptor = MTLIOCommandQueueDescriptor::new();
+            descriptor.set_queue_type(MTLIOCommandQueueType::Concurrent);
+            descriptor.set_priority(MTLIOPriority::High);
+            let queue = device
                 .raw_device()
-                .new_io_file_handle_with_url(&canonical)
-                .map_err(|error| IoError::FileOpen {
+                .new_io_command_queue_with_descriptor(&descriptor)
+                .map_err(|error| IoError::QueueCreate(error.to_string()))?;
+            queue.set_label(Some(IO_QUEUE_LABEL));
+
+            let mut handles = Vec::with_capacity(shard_paths.len());
+            let mut shard_lens = Vec::with_capacity(shard_paths.len());
+            for path in shard_paths {
+                let canonical = fs::canonicalize(path).map_err(|error| IoError::FileOpen {
                     path: path.clone(),
                     reason: error.to_string(),
                 })?;
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                handle.set_label(Some(name));
+                let meta = fs::metadata(&canonical).map_err(|error| IoError::FileOpen {
+                    path: path.clone(),
+                    reason: error.to_string(),
+                })?;
+                if !meta.is_file() {
+                    return Err(IoError::FileOpen {
+                        path: path.clone(),
+                        reason: "path is not a regular file".to_string(),
+                    });
+                }
+                let handle = device
+                    .raw_device()
+                    .new_io_file_handle_with_url(&canonical)
+                    .map_err(|error| IoError::FileOpen {
+                        path: path.clone(),
+                        reason: error.to_string(),
+                    })?;
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    handle.set_label(Some(name));
+                }
+                handles.push(handle);
+                shard_lens.push(meta.len());
             }
-            handles.push(handle);
-            shard_lens.push(meta.len());
-        }
 
-        Ok(Self {
-            queue,
-            handles,
-            shard_lens,
+            Ok(Self {
+                queue,
+                handles,
+                shard_lens,
+            })
         })
     }
 }
@@ -456,35 +458,37 @@ impl ExpertIoTransport for MetalIoTransport {
             return Ok(IoSubmission::completed());
         }
 
-        let command_buffer = self.queue.command_buffer();
-        command_buffer.set_label(Some(IO_COMMAND_BUFFER_LABEL));
-        if let Some(wait_fence) = wait {
-            command_buffer.wait_for_event_value(wait_fence.event, wait_fence.value);
-        }
-        let mut has_loads = false;
-        for op in ops {
-            if op.span.byte_len == 0 {
-                continue;
+        objc2::rc::autoreleasepool(|_| {
+            let command_buffer = self.queue.command_buffer();
+            command_buffer.set_label(Some(IO_COMMAND_BUFFER_LABEL));
+            if let Some(wait_fence) = wait {
+                command_buffer.wait_for_event_value(wait_fence.event, wait_fence.value);
             }
-            has_loads = true;
-            let raw_dst_offset = op.dst.span_offset() + op.span.dst_offset;
-            let src_offset = op.span.file_offset as usize;
-            command_buffer.load_buffer_offset_size_source_handle_source_handle_offset(
-                op.dst.raw_buffer(),
-                raw_dst_offset,
-                op.span.byte_len,
-                &self.handles[op.span.shard_index],
-                src_offset,
-            );
-        }
-        if let Some(signal_fence) = signal {
-            if has_loads {
-                command_buffer.add_barrier();
+            let mut has_loads = false;
+            for op in ops {
+                if op.span.byte_len == 0 {
+                    continue;
+                }
+                has_loads = true;
+                let raw_dst_offset = op.dst.span_offset() + op.span.dst_offset;
+                let src_offset = op.span.file_offset as usize;
+                command_buffer.load_buffer_offset_size_source_handle_source_handle_offset(
+                    op.dst.raw_buffer(),
+                    raw_dst_offset,
+                    op.span.byte_len,
+                    &self.handles[op.span.shard_index],
+                    src_offset,
+                );
             }
-            command_buffer.signal_event_value(signal_fence.event, signal_fence.value);
-        }
-        command_buffer.commit();
-        Ok(IoSubmission::from_metal(command_buffer))
+            if let Some(signal_fence) = signal {
+                if has_loads {
+                    command_buffer.add_barrier();
+                }
+                command_buffer.signal_event_value(signal_fence.event, signal_fence.value);
+            }
+            command_buffer.commit();
+            Ok(IoSubmission::from_metal(command_buffer))
+        })
     }
 
     fn name(&self) -> &'static str {

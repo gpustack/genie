@@ -6,6 +6,7 @@
 //! weight once per virtual visit) and **Indirect Grouped MoE GEMV** for decode
 //! (`M = 1`) and small-batch speculative verification (`M <= 16`).
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt;
 use std::path::Path;
@@ -16,6 +17,15 @@ use blocks::looped::{LoopError, LoopSchedule};
 use blocks::moe::{MoeActivation, MoeError, MoeRouterConfig};
 use blocks::shortconv::{ShortConvError, DEFAULT_SPEC_CAPACITY};
 use blocks::swa::{SwaError, SwaWindowConfig};
+use blocks::{
+    plan_moe_residency, visit_weights_from_schedule, ExpertResidencyMode, ExpertResidencyPolicy,
+    LayerExpertSpec, MoeCacheError, MoeLayerCache, UmaResidencyInputs, UmaResidencyPlan,
+};
+#[cfg(all(test, feature = "device-tests"))]
+use metal::io::PreadTransport;
+use metal::io::{
+    AnyIoTransport, ExpertIoTransport, IoBatchOp, IoError, IoSubmission, IoWaitFence, ShardReadSpan,
+};
 use metal::kv_pool::{KvFormat, KvPagePool, KvPoolLayout, PhysicalPage, DEFAULT_KV_PAGE_SIZE};
 use metal::nn::loop_ops::{
     encode_bf16_matmul_f32, encode_bf16_matmul_f32_mma, encode_bf16_matmul_row_f32,
@@ -32,16 +42,22 @@ use metal::nn::loop_ops::{
 use metal::nn::moe::{
     encode_attn_res_mix_bf16_blocks_with_scratch, encode_attn_res_mix_f32_with_optional_rmsnorm,
     encode_copy_bf16_unpadded, encode_copy_f32_to_bf16_unpadded, encode_kv_prep_paged_batched_fmt,
-    encode_loop_controllers_bf16_batched_with_f16_down,
-    encode_moe_bucketed_gemm_tensor_w4a8_with_epilogue, encode_moe_bucketed_gemm_with_epilogue,
-    encode_moe_combine_rows, encode_q6_matmul_tensor_f16_fast,
-    encode_q6_matmul_tensor_split5_f16_fast, encode_q8_matmul_tensor_f16_fast,
-    encode_relpos_paged_attention_mma_gqa_bq8_batched_fmt,
+    encode_loop_controllers_bf16_batched_with_f16_down, encode_moe_bucketed_gemm_tensor_w4a8_wave,
+    encode_moe_bucketed_gemm_tensor_w4a8_with_epilogue, encode_moe_bucketed_gemm_tensor_wave,
+    encode_moe_bucketed_gemm_wave, encode_moe_bucketed_gemm_with_epilogue,
+    encode_moe_combine_canonical, encode_moe_combine_rows, encode_moe_combine_rows_canonical,
+    encode_moe_indirect_gemv_wave, encode_moe_indirect_gemv_with_epilogue,
+    encode_q6_matmul_tensor_f16_fast, encode_q6_matmul_tensor_split5_f16_fast,
+    encode_q8_matmul_tensor_f16_fast, encode_relpos_paged_attention_mma_gqa_bq8_batched_fmt,
     encode_relpos_paged_attention_mma_hd128_fmt, encode_relpos_paged_attention_split_batched_fmt,
     encode_relpos_paged_attention_split_fmt,
     encode_relpos_paged_attention_tensor_hd128_fmt_with_scratch, encode_rmsnorm_batched,
     encode_shortconv_compact_tree, encode_shortconv_kv_pair_batched, encode_shortconv_tree_batched,
     MoeCombineEpilogue,
+};
+use metal::nn::moe_pool::{
+    MoeLayerSlotPool, MoeSlotPool, MoeSlotPrecision, MoeSlotWriteTarget, MoeSplitExpertOffsets,
+    MoeSplitStagingBuffer, MoeStreamWorkspace,
 };
 use metal::nn::relpos_prefill::{MoeTensorPrefillScratch, MAX_RELPOS_FLASH_DIM};
 use metal::nn::{
@@ -59,8 +75,9 @@ use crate::vision::{
     Inkling2VisionTower, PreparedInklingImage, VisionError, INKLING_VISION_KERNELS,
 };
 use crate::weights::{
-    ControllerLinearSet, Dtype, ExpertLinear3d, Inkling2Weights, LayerInputNorm, LayerKvShortConv,
-    Linear2d, MappedLayerControllers, QuantBits, TensorMeta, WeightsError, QUANT_GROUP,
+    ControllerLinearSet, Dtype, ExpertLinear3d, ExpertW13Spans, ExpertWeightSpans, Inkling2Weights,
+    LayerExpertDiskIndex, LayerInputNorm, LayerKvShortConv, Linear2d, MappedLayerControllers,
+    QuantBits, TensorMeta, WeightsError, QUANT_GROUP,
 };
 
 /// Recommended `ShortConv` speculative ring capacity (`20` slots -> `ring_slots = 24` on `K = 4`)
@@ -80,6 +97,10 @@ pub enum ModelError {
     Swa(SwaError),
     /// Sparse MoE router validation failure.
     Moe(MoeError),
+    /// UMA expert residency planning or slot cache failure.
+    MoeCache(MoeCacheError),
+    /// Shard NVMe/host streaming I/O failure.
+    Io(IoError),
     /// Short-convolution ring validation or rollback failure.
     ShortConv(ShortConvError),
     /// Block depth attention residual validation failure.
@@ -104,6 +125,8 @@ impl fmt::Display for ModelError {
             Self::Loop(e) => write!(formatter, "{e}"),
             Self::Swa(e) => write!(formatter, "{e}"),
             Self::Moe(e) => write!(formatter, "{e}"),
+            Self::MoeCache(e) => write!(formatter, "{e}"),
+            Self::Io(e) => write!(formatter, "{e}"),
             Self::ShortConv(e) => write!(formatter, "{e}"),
             Self::AttnRes(e) => write!(formatter, "{e}"),
             Self::Gpu(e) => write!(formatter, "{e}"),
@@ -153,6 +176,18 @@ impl From<SwaError> for ModelError {
 impl From<MoeError> for ModelError {
     fn from(value: MoeError) -> Self {
         Self::Moe(value)
+    }
+}
+
+impl From<MoeCacheError> for ModelError {
+    fn from(value: MoeCacheError) -> Self {
+        Self::MoeCache(value)
+    }
+}
+
+impl From<IoError> for ModelError {
+    fn from(value: IoError) -> Self {
+        Self::Io(value)
     }
 }
 
@@ -1346,6 +1381,370 @@ impl GpuExperts3d {
     }
 }
 
+enum GpuExpertsBackend {
+    Resident {
+        w13: GpuExperts3d,
+        w2: GpuExperts3d,
+    },
+    Streamed {
+        pool_layer_idx: usize,
+        is_affine: bool,
+        both_q4: bool,
+    },
+}
+
+impl GpuExpertsBackend {
+    fn resident_bytes(&self) -> usize {
+        match self {
+            Self::Resident { w13, w2 } => w13.resident_bytes() + w2.resident_bytes(),
+            Self::Streamed { .. } => 0,
+        }
+    }
+}
+
+struct Inkling2MoeStreamState {
+    disk_index: Vec<LayerExpertDiskIndex>,
+    transport: AnyIoTransport,
+    is_pread: bool,
+    pool: MoeSlotPool,
+    caches: Vec<MoeLayerCache>,
+    stream_ws: MoeStreamWorkspace,
+    topk_scratch: Vec<u32>,
+    pread_interleave_scratch: Vec<u8>,
+    #[cfg(test)]
+    fault_countdown: Option<usize>,
+}
+
+impl Inkling2MoeStreamState {
+    fn advance_all_completed_epochs(&mut self) {
+        let done = self.pool.fence().completed_epoch();
+        for cache in &mut self.caches {
+            cache.advance_completed_epoch(done);
+        }
+    }
+
+    fn release_all_pins_after_drain(&mut self) {
+        let done = self.pool.fence().completed_epoch();
+        for cache in &mut self.caches {
+            cache.advance_completed_epoch(done);
+            cache.release_all_pins();
+        }
+    }
+
+    fn reset_layer_cache_on_io_error(&mut self, layer_idx: usize) {
+        let done = self.pool.fence().completed_epoch();
+        if let Some(cache) = self.caches.get_mut(layer_idx) {
+            if let Ok(mut fresh) = MoeLayerCache::new(cache.num_experts(), cache.slot_count()) {
+                fresh.advance_completed_epoch(done);
+                *cache = fresh;
+            } else {
+                cache.advance_completed_epoch(done);
+                cache.release_all_pins();
+            }
+        }
+    }
+}
+
+fn slot_precision_for_layer(
+    layer_idx: &LayerExpertDiskIndex,
+) -> Result<MoeSlotPrecision, ModelError> {
+    let (two_inter, hidden_size) = layer_idx.w13_shape;
+    let intermediate_size = two_inter / 2;
+    let w13_sp = match layer_idx.expert_w13(0)? {
+        ExpertW13Spans::Fused(sp) => sp,
+        ExpertW13Spans::Split { gate, .. } => gate,
+    };
+    let w2_sp = layer_idx.expert_w2(0)?;
+    let precision = match (w13_sp, w2_sp) {
+        (
+            ExpertWeightSpans::Affine { bits: b1, .. },
+            ExpertWeightSpans::Affine { bits: b2, .. },
+        ) if b1 == b2 => {
+            MoeSlotPrecision::from_affine_geometry(b1, hidden_size, intermediate_size)?
+        }
+        (ExpertWeightSpans::Bf16 { .. }, ExpertWeightSpans::Bf16 { .. }) => {
+            MoeSlotPrecision::from_bf16_geometry(hidden_size, intermediate_size)?
+        }
+        (ExpertWeightSpans::F32 { .. }, ExpertWeightSpans::F32 { .. }) => {
+            MoeSlotPrecision::from_f32_geometry(hidden_size, intermediate_size)?
+        }
+        _ => {
+            return Err(WeightsError::ShapeDisagreement {
+                key: "mlp.experts".to_string(),
+                reason: "streamed MoE layer requires matching w13 and w2 storage formats"
+                    .to_string(),
+            }
+            .into());
+        }
+    };
+    if precision.bytes_per_expert()? != layer_idx.bytes_per_expert {
+        return Err(WeightsError::ShapeDisagreement {
+            key: "mlp.experts".to_string(),
+            reason: format!(
+                "streamed MoE slot stride ({}) disagrees with on-disk expert byte_len ({})",
+                precision.bytes_per_expert()?,
+                layer_idx.bytes_per_expert
+            ),
+        }
+        .into());
+    }
+    Ok(precision)
+}
+
+fn push_weight_span_ops<'a>(
+    ops: &mut Vec<IoBatchOp<'a>>,
+    spans: ExpertWeightSpans,
+    target: MoeSlotWriteTarget<'a>,
+) -> Result<(), ModelError> {
+    match (spans, target) {
+        (
+            ExpertWeightSpans::Affine {
+                bits: sb,
+                packed,
+                scales,
+                biases,
+            },
+            MoeSlotWriteTarget::Affine {
+                bits: tb,
+                packed: dst_p,
+                packed_offset,
+                packed_bytes,
+                scales: dst_s,
+                scales_offset,
+                scales_bytes,
+                biases: dst_b,
+                biases_offset,
+                biases_bytes,
+            },
+        ) => {
+            if sb != tb
+                || packed.byte_len != packed_bytes
+                || scales.byte_len != scales_bytes
+                || biases.byte_len != biases_bytes
+            {
+                return Err(GpuError::Encode(
+                    "affine expert span byte lengths disagree with slot target".into(),
+                )
+                .into());
+            }
+            ops.push(IoBatchOp {
+                span: ShardReadSpan {
+                    shard_index: packed.shard_index,
+                    file_offset: packed.file_offset,
+                    byte_len: packed.byte_len,
+                    dst_offset: packed_offset,
+                },
+                dst: dst_p,
+            });
+            ops.push(IoBatchOp {
+                span: ShardReadSpan {
+                    shard_index: scales.shard_index,
+                    file_offset: scales.file_offset,
+                    byte_len: scales.byte_len,
+                    dst_offset: scales_offset,
+                },
+                dst: dst_s,
+            });
+            ops.push(IoBatchOp {
+                span: ShardReadSpan {
+                    shard_index: biases.shard_index,
+                    file_offset: biases.file_offset,
+                    byte_len: biases.byte_len,
+                    dst_offset: biases_offset,
+                },
+                dst: dst_b,
+            });
+            Ok(())
+        }
+        (
+            ExpertWeightSpans::Bf16 { weight } | ExpertWeightSpans::F32 { weight },
+            MoeSlotWriteTarget::Dense {
+                weight: dst_w,
+                weight_offset,
+                weight_bytes,
+            },
+        ) => {
+            if weight.byte_len != weight_bytes {
+                return Err(GpuError::Encode(
+                    "dense expert span byte length disagrees with slot target".into(),
+                )
+                .into());
+            }
+            ops.push(IoBatchOp {
+                span: ShardReadSpan {
+                    shard_index: weight.shard_index,
+                    file_offset: weight.file_offset,
+                    byte_len: weight.byte_len,
+                    dst_offset: weight_offset,
+                },
+                dst: dst_w,
+            });
+            Ok(())
+        }
+        _ => Err(GpuError::Encode("expert span and slot target format mismatch".into()).into()),
+    }
+}
+
+fn push_split_staging_ops<'a>(
+    ops: &mut Vec<IoBatchOp<'a>>,
+    staging_buf: &'a Buffer,
+    gate: ExpertWeightSpans,
+    up: ExpertWeightSpans,
+    offsets: MoeSplitExpertOffsets,
+) -> Result<(), ModelError> {
+    match (gate, up, offsets) {
+        (
+            ExpertWeightSpans::Affine {
+                packed: gp,
+                scales: gs,
+                biases: gb,
+                ..
+            },
+            ExpertWeightSpans::Affine {
+                packed: up_p,
+                scales: up_s,
+                biases: up_b,
+                ..
+            },
+            MoeSplitExpertOffsets::Affine {
+                gate_packed_offset,
+                up_packed_offset,
+                packed_bytes,
+                gate_scales_offset,
+                up_scales_offset,
+                gate_biases_offset,
+                up_biases_offset,
+                sb_bytes,
+            },
+        ) => {
+            if gp.byte_len != packed_bytes
+                || up_p.byte_len != packed_bytes
+                || gs.byte_len != sb_bytes
+                || up_s.byte_len != sb_bytes
+                || gb.byte_len != sb_bytes
+                || up_b.byte_len != sb_bytes
+            {
+                return Err(GpuError::Encode(
+                    "split affine expert spans disagree with staging offsets".into(),
+                )
+                .into());
+            }
+            for (span, dst_offset) in [
+                (gp, gate_packed_offset),
+                (up_p, up_packed_offset),
+                (gs, gate_scales_offset),
+                (up_s, up_scales_offset),
+                (gb, gate_biases_offset),
+                (up_b, up_biases_offset),
+            ] {
+                ops.push(IoBatchOp {
+                    span: ShardReadSpan {
+                        shard_index: span.shard_index,
+                        file_offset: span.file_offset,
+                        byte_len: span.byte_len,
+                        dst_offset,
+                    },
+                    dst: staging_buf,
+                });
+            }
+            Ok(())
+        }
+        (
+            ExpertWeightSpans::Bf16 { weight: gw },
+            ExpertWeightSpans::Bf16 { weight: uw },
+            MoeSplitExpertOffsets::Dense {
+                gate_weight_offset,
+                up_weight_offset,
+                weight_bytes,
+            },
+        )
+        | (
+            ExpertWeightSpans::F32 { weight: gw },
+            ExpertWeightSpans::F32 { weight: uw },
+            MoeSplitExpertOffsets::Dense {
+                gate_weight_offset,
+                up_weight_offset,
+                weight_bytes,
+            },
+        ) => {
+            if gw.byte_len != weight_bytes || uw.byte_len != weight_bytes {
+                return Err(GpuError::Encode(
+                    "split dense expert spans disagree with staging offsets".into(),
+                )
+                .into());
+            }
+            ops.push(IoBatchOp {
+                span: ShardReadSpan {
+                    shard_index: gw.shard_index,
+                    file_offset: gw.file_offset,
+                    byte_len: gw.byte_len,
+                    dst_offset: gate_weight_offset,
+                },
+                dst: staging_buf,
+            });
+            ops.push(IoBatchOp {
+                span: ShardReadSpan {
+                    shard_index: uw.shard_index,
+                    file_offset: uw.file_offset,
+                    byte_len: uw.byte_len,
+                    dst_offset: up_weight_offset,
+                },
+                dst: staging_buf,
+            });
+            Ok(())
+        }
+        _ => Err(GpuError::Encode("split expert spans and staging offsets mismatch".into()).into()),
+    }
+}
+
+fn interleave_single_expert_rows(
+    gate: &[u8],
+    up: &[u8],
+    half_rows: usize,
+    row_bytes: usize,
+    scratch: &mut Vec<u8>,
+) {
+    let total = 2 * half_rows * row_bytes;
+    scratch.clear();
+    if scratch.capacity() < total {
+        scratch.reserve(total - scratch.capacity());
+    }
+    for r in 0..half_rows {
+        let start = r * row_bytes;
+        let end = start + row_bytes;
+        scratch.extend_from_slice(&gate[start..end]);
+        scratch.extend_from_slice(&up[start..end]);
+    }
+}
+
+fn submit_checked_io_batch<'a>(
+    transport: &AnyIoTransport,
+    #[cfg(test)] fault_countdown: &mut Option<usize>,
+    ops: &[IoBatchOp<'a>],
+    wait: Option<IoWaitFence<'a>>,
+) -> Result<IoSubmission, IoError> {
+    #[cfg(test)]
+    if !ops.is_empty() {
+        if let Some(rem) = fault_countdown.as_mut() {
+            if *rem == 0 {
+                *fault_countdown = None;
+                return Err(IoError::TransferFailed {
+                    status: "InjectedFault".to_string(),
+                    reason: "synthetic mid-forward I/O fault injection".to_string(),
+                });
+            }
+            *rem -= 1;
+        }
+    }
+    transport.submit_batch(ops, wait, None)
+}
+
+fn flush_and_wait_encoder<'a>(device: &'a Device, enc: &mut Encoder<'a>) -> Result<(), GpuError> {
+    let next = device.encode_plain()?;
+    let prev = std::mem::replace(enc, next);
+    prev.finish()
+}
+
 struct GpuController {
     down: GpuLinear2d,
     forget: GpuLinear2d,
@@ -1639,8 +2038,7 @@ struct GpuLayer {
     mlp_norm: Buffer,
     router_gate: GpuLinear2d,
     router_bias: Option<Buffer>,
-    experts_w13: GpuExperts3d,
-    experts_w2: GpuExperts3d,
+    experts: GpuExpertsBackend,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3262,6 +3660,61 @@ struct ForwardWorkspace {
 }
 
 impl ForwardWorkspace {
+    fn estimated_bytes(
+        device: &Device,
+        config: &Inkling2Config,
+        max_batch: usize,
+        logit_rows_cap: usize,
+    ) -> usize {
+        let t = &config.text;
+        let d = t.hidden_size;
+        let q_dim = t.q_dim();
+        let kv_dim = t.kv_dim();
+        let r_dim = t.r_dim();
+        let dyn_dim = (t.num_key_value_heads * t.sconv_kernel_size).max(1);
+        let rank = t.loop_config.gate_rank.max(1);
+        let v_eff = t.effective_vocab_size();
+        let step = t.n_layers_per_attn_res_block.max(1);
+        let max_blocks = (t.num_hidden_layers.div_ceil(step) + 2).clamp(1, MAX_ATTN_RES_STATES - 1);
+        let logit_rows_cap = logit_rows_cap.max(INITIAL_LOGIT_ROWS_CAPACITY);
+        let bd = max_batch.saturating_mul(d);
+        let max_in_f = (2 * d).max(q_dim).div_ceil(64) * 64;
+        let padded_rows = q4_tensor_padded_rows(max_batch);
+        let attn_split_max_slots = ATTN_SPLIT_MAX_SLOTS_PER_HEAD.max(max_batch);
+        let max_assign = max_batch.saturating_mul(t.num_experts_per_tok);
+
+        let f32_elems = bd.saturating_mul(16 + 2 * max_blocks)
+            + 64 * ATTN_RES_SPLIT_SCRATCH_FLOATS_PER_ROW
+            + 3 * max_batch * 2 * d
+            + 3 * max_batch * rank
+            + max_batch
+                * (3 * q_dim + 2 * r_dim + 4 * kv_dim + 2 * dyn_dim + t.num_attention_heads)
+            + attn_split_max_slots * (q_dim + t.num_attention_heads * 2)
+            + max_batch * t.n_routed_experts
+            + logit_rows_cap * v_eff
+            + max_assign * (t.intermediate_size + d + 3);
+        let mut bytes = f32_elems.saturating_mul(4);
+        bytes = bytes
+            .saturating_add(max_batch * 4)
+            .saturating_add(padded_rows * max_in_f * 4)
+            .saturating_add(3 * padded_rows * d * 2)
+            .saturating_add(w4a8_codes_bytes(max_batch, max_in_f).max(64))
+            .saturating_add(w4a8_scales_bytes(max_batch, max_in_f).max(64))
+            .saturating_add(MAX_BATCHED_STATE_LANES * MAX_SHORTCONV_BATCHED_ROWS * 16)
+            .saturating_add(MAX_BATCHED_STATE_LANES * 16 * 8);
+        if device.supports_moe_tensor_gemm() {
+            let tensor_assign = max_assign + 128;
+            bytes = bytes
+                .saturating_add(tensor_assign * d * 2)
+                .saturating_add(tensor_assign * t.intermediate_size * 2)
+                .saturating_add(w4a8_codes_bytes(max_batch, d))
+                .saturating_add(w4a8_scales_bytes(max_batch, d))
+                .saturating_add(w4a8_codes_bytes(max_assign, t.intermediate_size))
+                .saturating_add(w4a8_scales_bytes(max_assign, t.intermediate_size));
+        }
+        bytes
+    }
+
     fn allocate(
         device: &Device,
         config: &Inkling2Config,
@@ -3459,12 +3912,88 @@ struct LaneExecSpec<'a> {
     rows: usize,
 }
 
+/// Options controlling KV pool sizing, precompiled kernels, identity hashing,
+/// and UMA MoE expert residency when opening an [`Inkling2Model`].
+#[derive(Debug, Clone, Copy)]
+pub struct Inkling2OpenOptions<'a> {
+    /// Dual-tier Global + Local SWA paged KV pool configuration.
+    pub kv_config: Inkling2KvConfig,
+    /// Extra Metal kernel names to compile alongside [`required_loop_ops_kernels`].
+    pub extra_kernels: &'a [&'static str],
+    /// Whether to compute the deterministic `weight_identity` SHA-256 digest.
+    pub compute_identity: bool,
+    /// MoE routed-expert UMA residency policy (`Auto` by default).
+    pub residency_policy: ExpertResidencyPolicy,
+    /// Additional UMA bytes reserved for speculative drafters or runtime headroom.
+    pub extra_reserve_bytes: usize,
+    #[cfg(all(test, feature = "device-tests"))]
+    force_pread_transport: bool,
+}
+
+impl Default for Inkling2OpenOptions<'_> {
+    fn default() -> Self {
+        Self {
+            kv_config: Inkling2KvConfig::default(),
+            extra_kernels: &[],
+            compute_identity: false,
+            residency_policy: ExpertResidencyPolicy::Auto,
+            extra_reserve_bytes: 0,
+            #[cfg(all(test, feature = "device-tests"))]
+            force_pread_transport: false,
+        }
+    }
+}
+
+impl<'a> Inkling2OpenOptions<'a> {
+    /// Construct default open options (`Auto` residency, default KV sizing).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the dual-tier paged KV pool sizing configuration.
+    pub const fn with_kv_config(mut self, kv_config: Inkling2KvConfig) -> Self {
+        self.kv_config = kv_config;
+        self
+    }
+
+    /// Set extra Metal kernel names to precompile on device open.
+    pub const fn with_extra_kernels(mut self, extra_kernels: &'a [&'static str]) -> Self {
+        self.extra_kernels = extra_kernels;
+        self
+    }
+
+    /// Enable or disable deterministic `weight_identity` digest computation.
+    pub const fn with_compute_identity(mut self, compute_identity: bool) -> Self {
+        self.compute_identity = compute_identity;
+        self
+    }
+
+    /// Set the MoE routed-expert UMA residency policy.
+    pub const fn with_residency_policy(mut self, residency_policy: ExpertResidencyPolicy) -> Self {
+        self.residency_policy = residency_policy;
+        self
+    }
+
+    /// Reserve additional UMA bytes (e.g. for an attached speculative drafter).
+    pub const fn with_extra_reserve_bytes(mut self, extra_reserve_bytes: usize) -> Self {
+        self.extra_reserve_bytes = extra_reserve_bytes;
+        self
+    }
+
+    #[cfg(all(test, feature = "device-tests"))]
+    const fn with_pread_transport(mut self, force_pread_transport: bool) -> Self {
+        self.force_pread_transport = force_pread_transport;
+        self
+    }
+}
+
 /// Metal GPU model executor for `Inkling2Loop` (`Inkling-2-Mini`).
 pub struct Inkling2Model {
     device: Device,
     config: Inkling2Config,
     kv_config: Inkling2KvConfig,
     activation_format: ActivationFormat,
+    residency_plan: UmaResidencyPlan,
     schedule: LoopSchedule,
     swa_config: SwaWindowConfig,
     router_config: MoeRouterConfig,
@@ -3481,6 +4010,7 @@ pub struct Inkling2Model {
     output_query: Buffer,
     core_msg_queries: Vec<Buffer>,
     layers: Vec<GpuLayer>,
+    moe_stream: Option<RefCell<Inkling2MoeStreamState>>,
     vision: Option<Inkling2VisionTower>,
     workspace: ForwardWorkspace,
     capture: Option<Inkling2CapturePlan>,
@@ -3694,10 +4224,14 @@ impl Inkling2Model {
                 });
                 row_off += rows;
             }
-            let enc = self.device.encode()?;
+            let mut enc = if self.moe_stream.is_some() {
+                self.device.encode_plain()?
+            } else {
+                self.device.encode()?
+            };
             let encode_res = (|| -> Result<(), ModelError> {
                 self.encode_forward_graph(
-                    &enc,
+                    &mut enc,
                     &specs,
                     &[],
                     total_rows,
@@ -3711,9 +4245,14 @@ impl Inkling2Model {
             })();
             if let Err(err) = encode_res {
                 let _ = enc.finish();
+                self.release_moe_pins_after_drain();
                 return Err(err);
             }
-            enc.finish()?;
+            if let Err(err) = enc.finish() {
+                self.release_moe_pins_after_drain();
+                return Err(err.into());
+            }
+            self.advance_moe_completed_epochs();
         }
 
         for lane in lanes.iter_mut() {
@@ -4030,10 +4569,43 @@ impl Inkling2Model {
         extra_kernels: &[&'static str],
         compute_identity: bool,
     ) -> Result<(Self, Option<String>), ModelError> {
+        Self::open_with_options(
+            directory,
+            Inkling2OpenOptions::new()
+                .with_kv_config(kv_config)
+                .with_extra_kernels(extra_kernels)
+                .with_compute_identity(compute_identity),
+        )
+    }
+
+    /// Open `directory` onto the default Metal GPU with explicit [`Inkling2KvConfig`]
+    /// and [`ExpertResidencyPolicy`].
+    pub fn open_with_residency(
+        directory: impl AsRef<Path>,
+        kv_config: Inkling2KvConfig,
+        residency_policy: ExpertResidencyPolicy,
+        extra_kernels: &[&'static str],
+        compute_identity: bool,
+    ) -> Result<(Self, Option<String>), ModelError> {
+        Self::open_with_options(
+            directory,
+            Inkling2OpenOptions::new()
+                .with_kv_config(kv_config)
+                .with_residency_policy(residency_policy)
+                .with_extra_kernels(extra_kernels)
+                .with_compute_identity(compute_identity),
+        )
+    }
+
+    /// Open `directory` onto the default Metal GPU using [`Inkling2OpenOptions`].
+    pub fn open_with_options(
+        directory: impl AsRef<Path>,
+        options: Inkling2OpenOptions<'_>,
+    ) -> Result<(Self, Option<String>), ModelError> {
         let dir = directory.as_ref();
         let config = Inkling2Config::from_path(&dir.join("config.json"))?;
         let weights = Inkling2Weights::open(dir)?;
-        let identity = if compute_identity {
+        let identity = if options.compute_identity {
             Some(weights.weight_identity()?)
         } else {
             None
@@ -4050,13 +4622,22 @@ impl Inkling2Model {
                 }
             }
         }
-        for &k in extra_kernels {
+        for &k in options.extra_kernels {
             if !kernels.contains(&k) {
                 kernels.push(k);
             }
         }
         let device = Device::open(&kernels)?;
-        let model = Self::from_weights_with_kv(device, config, &weights, kv_config)?;
+        let model = Self::from_weights_with_residency_impl(
+            device,
+            config,
+            &weights,
+            options.kv_config,
+            options.residency_policy,
+            options.extra_reserve_bytes,
+            #[cfg(all(test, feature = "device-tests"))]
+            options.force_pread_transport,
+        )?;
         Ok((model, identity))
     }
 
@@ -4076,7 +4657,48 @@ impl Inkling2Model {
         device: Device,
         config: Inkling2Config,
         weights: &Inkling2Weights,
+        kv_config: Inkling2KvConfig,
+    ) -> Result<Self, ModelError> {
+        Self::from_weights_with_residency(
+            device,
+            config,
+            weights,
+            kv_config,
+            ExpertResidencyPolicy::Auto,
+            0,
+        )
+    }
+
+    /// Upload a validated [`Inkling2Weights`] checkpoint onto `device` with explicit
+    /// [`Inkling2KvConfig`], [`ExpertResidencyPolicy`], and optional extra UMA reserve bytes.
+    pub fn from_weights_with_residency(
+        device: Device,
+        config: Inkling2Config,
+        weights: &Inkling2Weights,
+        kv_config: Inkling2KvConfig,
+        residency_policy: ExpertResidencyPolicy,
+        extra_reserve_bytes: usize,
+    ) -> Result<Self, ModelError> {
+        Self::from_weights_with_residency_impl(
+            device,
+            config,
+            weights,
+            kv_config,
+            residency_policy,
+            extra_reserve_bytes,
+            #[cfg(all(test, feature = "device-tests"))]
+            false,
+        )
+    }
+
+    fn from_weights_with_residency_impl(
+        device: Device,
+        config: Inkling2Config,
+        weights: &Inkling2Weights,
         mut kv_config: Inkling2KvConfig,
+        residency_policy: ExpertResidencyPolicy,
+        extra_reserve_bytes: usize,
+        #[cfg(all(test, feature = "device-tests"))] force_pread_transport: bool,
     ) -> Result<Self, ModelError> {
         let schedule = config.loop_schedule()?;
         let swa_config = config.swa_window_config()?;
@@ -4172,11 +4794,86 @@ impl Inkling2Model {
             }
         });
 
+        let mapped = weights.map_architecture(&config)?;
+        let disk_index = weights.build_expert_disk_index()?;
+        if disk_index.len() != mapped.layers.len() {
+            return Err(WeightsError::ShapeDisagreement {
+                key: "mlp.experts".to_string(),
+                reason: format!(
+                    "expert disk index count ({}) disagrees with mapped layer count ({})",
+                    disk_index.len(),
+                    mapped.layers.len()
+                ),
+            }
+            .into());
+        }
+
+        let initial_ws_batch = if config.text.hidden_size >= 512 {
+            1088usize.min(kv_config.context_limit.max(MAX_MOE_INDIRECT_GEMV_TOKENS))
+        } else {
+            MAX_MOE_INDIRECT_GEMV_TOKENS
+        };
+        let kv_reserve_bytes = global_pages
+            .max(1)
+            .saturating_mul(global_layout.slot_bytes())
+            .saturating_add(local_pages.max(1).saturating_mul(local_layout.slot_bytes()));
+        let ws_reserve_bytes = ForwardWorkspace::estimated_bytes(
+            &device,
+            &config,
+            initial_ws_batch,
+            INITIAL_LOGIT_ROWS_CAPACITY,
+        );
+        let fixed_non_expert_bytes = weights
+            .non_expert_weight_bytes()?
+            .saturating_add(kv_reserve_bytes)
+            .saturating_add(ws_reserve_bytes)
+            .saturating_add(extra_reserve_bytes);
+
+        let k_stage = router_config.top_k;
+        let max_split_expert_bytes = weights.max_split_expert_staging_bytes()?;
+        let shared_staging_bytes = if max_split_expert_bytes > 0 {
+            MoeSplitStagingBuffer::required_bytes(k_stage, max_split_expert_bytes)?
+        } else {
+            0
+        };
+
+        let visit_weights = visit_weights_from_schedule(&schedule);
+        let mut layer_specs = Vec::with_capacity(disk_index.len());
+        let mut layer_precisions = Vec::with_capacity(disk_index.len());
+        for (l, idx) in disk_index.iter().enumerate() {
+            let prec = slot_precision_for_layer(idx)?;
+            layer_precisions.push(prec);
+            layer_specs.push(LayerExpertSpec {
+                num_experts: idx.num_experts,
+                top_k: router_config.top_k,
+                bytes_per_expert: idx.bytes_per_expert,
+                visit_weight: visit_weights.get(l).copied().unwrap_or(1).max(1),
+            });
+        }
+
+        let recommended_max_working_set_bytes = device.recommended_max_working_set_bytes();
+        let total_uma_bytes = metal::os::total_memory_bytes().unwrap_or_else(|| {
+            (recommended_max_working_set_bytes / 3)
+                .saturating_mul(4)
+                .max(recommended_max_working_set_bytes)
+        });
+        let residency_plan = plan_moe_residency(&UmaResidencyInputs {
+            recommended_max_working_set_bytes,
+            total_uma_bytes,
+            fixed_non_expert_bytes,
+            shared_staging_bytes,
+            layer_specs,
+            policy: residency_policy,
+        })?;
+
         let global_kv_pool = KvPagePool::new(&device, global_layout, global_pages.max(1))?;
         let local_kv_pool = KvPagePool::new(&device, local_layout, local_pages.max(1))?;
 
-        let shards = ShardBuffers::from_weights(&device, weights);
-        let mapped = weights.map_architecture(&config)?;
+        let shards = if residency_plan.is_streamed() {
+            ShardBuffers { shards: Vec::new() }
+        } else {
+            ShardBuffers::from_weights(&device, weights)
+        };
         let t = &config.text;
         let d = t.hidden_size;
         let q_dim = t.q_dim();
@@ -4201,7 +4898,7 @@ impl Inkling2Model {
         }
 
         let mut layers = Vec::with_capacity(mapped.layers.len());
-        for ml in &mapped.layers {
+        for (l, ml) in mapped.layers.iter().enumerate() {
             let norm = match &ml.norm {
                 LayerInputNorm::Local(m) => {
                     GpuLayerNorm::Local(upload_f32_tensor(&device, &shards, weights, m)?)
@@ -4269,6 +4966,20 @@ impl Inkling2Model {
                     &device, &shards, weights, &ml.wq, &ml.wr, &ml.wgate, &ml.wk, &ml.wv,
                 )?;
 
+            let experts = if residency_plan.is_streamed() {
+                let prec = layer_precisions[l];
+                GpuExpertsBackend::Streamed {
+                    pool_layer_idx: l,
+                    is_affine: matches!(prec, MoeSlotPrecision::Affine { .. }),
+                    both_q4: matches!(prec, MoeSlotPrecision::Affine { bits: 4, .. }),
+                }
+            } else {
+                GpuExpertsBackend::Resident {
+                    w13: GpuExperts3d::upload(&device, &shards, weights, &ml.experts_w13)?,
+                    w2: GpuExperts3d::upload(&device, &shards, weights, &ml.experts_w2)?,
+                }
+            };
+
             layers.push(GpuLayer {
                 norm,
                 attn_query,
@@ -4309,10 +5020,58 @@ impl Inkling2Model {
                     Some(b) => Some(upload_f32_tensor(&device, &shards, weights, b)?),
                     None => None,
                 },
-                experts_w13: GpuExperts3d::upload(&device, &shards, weights, &ml.experts_w13)?,
-                experts_w2: GpuExperts3d::upload(&device, &shards, weights, &ml.experts_w2)?,
+                experts,
             });
         }
+
+        let moe_stream = if residency_plan.is_streamed() {
+            #[cfg(all(test, feature = "device-tests"))]
+            let transport = if force_pread_transport {
+                AnyIoTransport::Pread(PreadTransport::open(weights.shard_paths())?)
+            } else {
+                AnyIoTransport::open_auto(&device, weights.shard_paths())?
+            };
+            #[cfg(not(all(test, feature = "device-tests")))]
+            let transport = AnyIoTransport::open_auto(&device, weights.shard_paths())?;
+            let is_pread = matches!(transport, AnyIoTransport::Pread(_));
+            let mut layer_pools = Vec::with_capacity(disk_index.len());
+            let mut caches = Vec::with_capacity(disk_index.len());
+            for (l, idx) in disk_index.iter().enumerate() {
+                let slots = residency_plan.layer_slots[l];
+                layer_pools.push(MoeLayerSlotPool::allocate(
+                    &device,
+                    slots,
+                    layer_precisions[l],
+                )?);
+                caches.push(MoeLayerCache::new(idx.num_experts, slots)?);
+            }
+            let split_staging = if max_split_expert_bytes > 0 {
+                Some(MoeSplitStagingBuffer::allocate_bytes(
+                    &device,
+                    k_stage,
+                    max_split_expert_bytes,
+                )?)
+            } else {
+                None
+            };
+            let pool = MoeSlotPool::new(&device, layer_pools, split_staging)?;
+            let stream_ws =
+                MoeStreamWorkspace::allocate(&device, initial_ws_batch, t.num_experts_per_tok, d)?;
+            Some(RefCell::new(Inkling2MoeStreamState {
+                disk_index,
+                transport,
+                is_pread,
+                pool,
+                caches,
+                stream_ws,
+                topk_scratch: Vec::with_capacity(initial_ws_batch * t.num_experts_per_tok),
+                pread_interleave_scratch: Vec::new(),
+                #[cfg(test)]
+                fault_countdown: None,
+            }))
+        } else {
+            None
+        };
 
         let vision = match &config.vision {
             Some(vis_cfg) => match weights.map_vision(vis_cfg)? {
@@ -4327,11 +5086,6 @@ impl Inkling2Model {
             None => None,
         };
 
-        let initial_ws_batch = if config.text.hidden_size >= 512 {
-            1088usize.min(kv_config.context_limit.max(MAX_MOE_INDIRECT_GEMV_TOKENS))
-        } else {
-            MAX_MOE_INDIRECT_GEMV_TOKENS
-        };
         let workspace = ForwardWorkspace::allocate(
             &device,
             &config,
@@ -4344,6 +5098,7 @@ impl Inkling2Model {
             config,
             kv_config,
             activation_format: ActivationFormat::Bf16,
+            residency_plan,
             schedule,
             swa_config,
             router_config,
@@ -4360,10 +5115,21 @@ impl Inkling2Model {
             output_query,
             core_msg_queries,
             layers,
+            moe_stream,
             vision,
             workspace,
             capture: None,
         })
+    }
+
+    /// Resolved MoE routed-expert UMA residency mode (`FullResident` or `Streamed`).
+    pub const fn expert_residency_mode(&self) -> ExpertResidencyMode {
+        self.residency_plan.mode
+    }
+
+    /// Resolved startup UMA residency plan for this model's routed experts.
+    pub const fn residency_plan(&self) -> &UmaResidencyPlan {
+        &self.residency_plan
     }
 
     /// Dual-tier paged KV pool sizing configuration.
@@ -4428,6 +5194,17 @@ impl Inkling2Model {
                 INITIAL_LOGIT_ROWS_CAPACITY,
             )?;
         }
+        if let Some(stream) = &self.moe_stream {
+            let mut st = stream.borrow_mut();
+            if st.stream_ws.max_tokens() > target {
+                st.stream_ws = MoeStreamWorkspace::allocate(
+                    &self.device,
+                    target,
+                    self.config.text.num_experts_per_tok,
+                    self.config.text.hidden_size,
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -4452,7 +5229,8 @@ impl Inkling2Model {
         Ok(tower.encode_image(&self.device, image)?)
     }
 
-    /// Total GPU buffer bytes occupied by uploaded static model weights.
+    /// Total GPU buffer bytes occupied by uploaded static model weights (using bounded
+    /// `MoeSlotPool` + shared split-staging bytes when `Streamed`).
     pub fn resident_weight_bytes(&self) -> usize {
         let mut total = self.embed.resident_bytes()
             + self.embed_norm.len()
@@ -4487,8 +5265,7 @@ impl Inkling2Model {
                 + l.mlp_sconv.len()
                 + l.mlp_norm.len()
                 + l.router_gate.resident_bytes()
-                + l.experts_w13.resident_bytes()
-                + l.experts_w2.resident_bytes();
+                + l.experts.resident_bytes();
             if let Some((kp, vp)) = &l.kv_sconv_dyn_proj {
                 total += kp.resident_bytes() + vp.resident_bytes();
             }
@@ -4502,6 +5279,9 @@ impl Inkling2Model {
                         + ctrl.gain.resident_bytes();
                 }
             }
+        }
+        if let Some(stream) = &self.moe_stream {
+            total += stream.borrow().pool.resident_bytes();
         }
         if let Some(v) = &self.vision {
             total += v.resident_weight_bytes();
@@ -5093,6 +5873,18 @@ impl Inkling2Model {
             self.workspace
                 .ensure_logit_rows(&self.device, v_eff, logit_rows)?;
         }
+        if let Some(stream) = &self.moe_stream {
+            let mut st = stream.borrow_mut();
+            if total_rows > st.stream_ws.max_tokens() {
+                let next_batch = round_cap(total_rows);
+                st.stream_ws = MoeStreamWorkspace::allocate(
+                    &self.device,
+                    next_batch,
+                    self.config.text.num_experts_per_tok,
+                    self.config.text.hidden_size,
+                )?;
+            }
+        }
         if let Some(cap) = self.capture.as_mut().filter(|c| c.enabled) {
             if total_rows > cap.max_rows {
                 let next_rows = round_cap(total_rows);
@@ -5395,10 +6187,14 @@ impl Inkling2Model {
                 row_off += rows;
             }
 
-            let enc = self.device.encode()?;
+            let mut enc = if self.moe_stream.is_some() {
+                self.device.encode_plain()?
+            } else {
+                self.device.encode()?
+            };
             let encode_res = (|| -> Result<(), ModelError> {
                 self.encode_forward_graph(
-                    &enc,
+                    &mut enc,
                     &specs,
                     visual_overrides,
                     total_rows,
@@ -5414,9 +6210,14 @@ impl Inkling2Model {
             })();
             if let Err(err) = encode_res {
                 let _ = enc.finish();
+                self.release_moe_pins_after_drain();
                 return Err(err);
             }
-            enc.finish()?;
+            if let Err(err) = enc.finish() {
+                self.release_moe_pins_after_drain();
+                return Err(err.into());
+            }
+            self.advance_moe_completed_epochs();
         }
 
         // Advance logical counters per lane after GPU completion succeeds, and automatically
@@ -5441,6 +6242,18 @@ impl Inkling2Model {
         Ok(())
     }
 
+    fn advance_moe_completed_epochs(&self) {
+        if let Some(stream) = &self.moe_stream {
+            stream.borrow_mut().advance_all_completed_epochs();
+        }
+    }
+
+    fn release_moe_pins_after_drain(&self) {
+        if let Some(stream) = &self.moe_stream {
+            stream.borrow_mut().release_all_pins_after_drain();
+        }
+    }
+
     fn encode_capture_if_requested(
         &self,
         enc: &Encoder<'_>,
@@ -5461,9 +6274,9 @@ impl Inkling2Model {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_forward_graph(
-        &self,
-        enc: &Encoder<'_>,
+    fn encode_forward_graph<'a>(
+        &'a self,
+        enc: &mut Encoder<'a>,
         lanes: &[LaneExecSpec<'_>],
         visual_overrides: &[Inkling2VisualOverride<'_>],
         batch: usize,
@@ -5816,9 +6629,9 @@ impl Inkling2Model {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_visit(
-        &self,
-        enc: &Encoder<'_>,
+    fn encode_visit<'a>(
+        &'a self,
+        enc: &mut Encoder<'a>,
         visit_idx: usize,
         phys_layer: usize,
         has_msgs: bool,
@@ -7125,12 +7938,22 @@ impl Inkling2Model {
         };
 
         // 8. MoE Sublayer: `AttnRes` mix + optional MLP Controller + RMSNorm + Grouped MoE + fused ShortConv.
-        let w13 = layer.experts_w13.as_view();
-        let w2 = layer.experts_w2.as_view();
-        let is_affine_moe = matches!(w13, MoeExpertWeights::Affine { .. })
-            && matches!(w2, MoeExpertWeights::Affine { .. });
-        let both_q4_moe = matches!(w13, MoeExpertWeights::Affine { bits: 4, .. })
-            && matches!(w2, MoeExpertWeights::Affine { bits: 4, .. });
+        let (is_affine_moe, both_q4_moe, is_streamed_moe) = match &layer.experts {
+            GpuExpertsBackend::Resident { w13, w2 } => {
+                let v13 = w13.as_view();
+                let v2 = w2.as_view();
+                (
+                    matches!(v13, MoeExpertWeights::Affine { .. })
+                        && matches!(v2, MoeExpertWeights::Affine { .. }),
+                    matches!(v13, MoeExpertWeights::Affine { bits: 4, .. })
+                        && matches!(v2, MoeExpertWeights::Affine { bits: 4, .. }),
+                    false,
+                )
+            }
+            GpuExpertsBackend::Streamed {
+                is_affine, both_q4, ..
+            } => (*is_affine, *both_q4, true),
+        };
         let moe_tensor_scratch = ws
             .moe_tensor
             .as_ref()
@@ -7158,7 +7981,8 @@ impl Inkling2Model {
             && fresh_scratch.allow_f16_prefill
             && (moe_tensor_scratch.is_some()
                 || layer.router_gate.uses_f16_tensor(dev, batch, fresh_scratch));
-        let mlp_only_needs_f16 = can_fuse_mlp_f16_norm
+        let mlp_only_needs_f16 = !is_streamed_moe
+            && can_fuse_mlp_f16_norm
             && moe_tensor_scratch.is_some()
             && layer.router_gate.uses_f16_tensor(dev, batch, fresh_scratch);
 
@@ -7271,7 +8095,7 @@ impl Inkling2Model {
             &ws.router_logits,
             Some(mlp_scratch),
         )?;
-        if batch > gemv_max_tokens {
+        if is_streamed_moe || batch > gemv_max_tokens {
             encode_moe_route_topk(
                 enc,
                 &ws.router_logits,
@@ -7325,103 +8149,127 @@ impl Inkling2Model {
             MoeCombineEpilogue::PlainOut(&ws.moe_out)
         };
 
-        if batch <= gemv_max_tokens {
-            metal::nn::moe::encode_moe_route_and_indirect_gemv_with_epilogue(
-                enc,
-                &ws.router_logits,
-                layer.router_bias.as_ref(),
-                MoeScoringKind::Sigmoid,
-                self.router_config.route_scale,
-                self.router_config.norm_topk_prob,
-                &ws.mlp_normed,
-                w13,
-                w2,
-                &ws.moe,
-                batch,
-                self.router_config.num_experts,
-                self.router_config.top_k,
-                d,
-                t.intermediate_size,
-                self.moe_activation,
-                epilogue,
-            )?;
-        } else if let Some(ts) = moe_tensor_scratch {
-            if use_w4a8_moe {
-                encode_moe_bucketed_gemm_tensor_w4a8_with_epilogue(
-                    enc,
-                    &ws.mlp_normed,
-                    w13,
-                    w2,
-                    &ws.moe,
-                    ts,
-                    batch,
-                    self.router_config.num_experts,
-                    self.router_config.top_k,
-                    d,
-                    t.intermediate_size,
-                    self.moe_activation,
-                    epilogue,
-                )?;
-            } else {
-                metal::nn::moe::encode_moe_bucketed_gemm_tensor_with_x_half_epilogue(
-                    enc,
-                    &ws.mlp_normed,
-                    router_populated_x_half.then_some(fresh_scratch.x_half),
-                    w13,
-                    w2,
-                    &ws.moe,
-                    ts,
-                    batch,
-                    self.router_config.num_experts,
-                    self.router_config.top_k,
-                    d,
-                    t.intermediate_size,
-                    self.moe_activation,
-                    epilogue,
-                )?;
-            }
-        } else {
-            encode_moe_bucketed_gemm_with_epilogue(
-                enc,
-                &ws.mlp_normed,
-                w13,
-                w2,
-                &ws.moe,
-                batch,
-                self.router_config.num_experts,
-                self.router_config.top_k,
-                d,
-                t.intermediate_size,
-                self.moe_activation,
-                epilogue,
-            )?;
-        }
+        match &layer.experts {
+            GpuExpertsBackend::Resident { w13, w2 } => {
+                let w13 = w13.as_view();
+                let w2 = w2.as_view();
+                if batch <= gemv_max_tokens {
+                    metal::nn::moe::encode_moe_route_and_indirect_gemv_with_epilogue(
+                        enc,
+                        &ws.router_logits,
+                        layer.router_bias.as_ref(),
+                        MoeScoringKind::Sigmoid,
+                        self.router_config.route_scale,
+                        self.router_config.norm_topk_prob,
+                        &ws.mlp_normed,
+                        w13,
+                        w2,
+                        &ws.moe,
+                        batch,
+                        self.router_config.num_experts,
+                        self.router_config.top_k,
+                        d,
+                        t.intermediate_size,
+                        self.moe_activation,
+                        epilogue,
+                    )?;
+                } else if let Some(ts) = moe_tensor_scratch {
+                    if use_w4a8_moe {
+                        encode_moe_bucketed_gemm_tensor_w4a8_with_epilogue(
+                            enc,
+                            &ws.mlp_normed,
+                            w13,
+                            w2,
+                            &ws.moe,
+                            ts,
+                            batch,
+                            self.router_config.num_experts,
+                            self.router_config.top_k,
+                            d,
+                            t.intermediate_size,
+                            self.moe_activation,
+                            epilogue,
+                        )?;
+                    } else {
+                        metal::nn::moe::encode_moe_bucketed_gemm_tensor_with_x_half_epilogue(
+                            enc,
+                            &ws.mlp_normed,
+                            router_populated_x_half.then_some(fresh_scratch.x_half),
+                            w13,
+                            w2,
+                            &ws.moe,
+                            ts,
+                            batch,
+                            self.router_config.num_experts,
+                            self.router_config.top_k,
+                            d,
+                            t.intermediate_size,
+                            self.moe_activation,
+                            epilogue,
+                        )?;
+                    }
+                } else {
+                    encode_moe_bucketed_gemm_with_epilogue(
+                        enc,
+                        &ws.mlp_normed,
+                        w13,
+                        w2,
+                        &ws.moe,
+                        batch,
+                        self.router_config.num_experts,
+                        self.router_config.top_k,
+                        d,
+                        t.intermediate_size,
+                        self.moe_activation,
+                        epilogue,
+                    )?;
+                }
 
-        if can_fuse_moe_sconv {
-            if let Some(stage) = sconv_stage {
-                if stage.max_lags > 0 {
-                    for (ci, &rel_d) in stage.rel_depths.iter().enumerate() {
-                        let avail = rel_d.min(stage.max_lags);
-                        if avail > 0 {
-                            let base_f = ci * stage.ckpt_stride_floats
-                                + visit_idx * stage.visit_stride_floats
-                                + stage.max_lags * (2 * kv_dim + d);
-                            let m_dst = stage.buf.f32_rows(base_f, avail * d, 1)?;
-                            encode_moe_combine_rows(
-                                enc,
-                                &ws.moe,
-                                rel_d - avail,
-                                avail,
-                                d,
-                                self.router_config.top_k,
-                                true,
-                                &m_dst,
-                            )?;
+                if can_fuse_moe_sconv {
+                    if let Some(stage) = sconv_stage {
+                        if stage.max_lags > 0 {
+                            for (ci, &rel_d) in stage.rel_depths.iter().enumerate() {
+                                let avail = rel_d.min(stage.max_lags);
+                                if avail > 0 {
+                                    let base_f = ci * stage.ckpt_stride_floats
+                                        + visit_idx * stage.visit_stride_floats
+                                        + stage.max_lags * (2 * kv_dim + d);
+                                    let m_dst = stage.buf.f32_rows(base_f, avail * d, 1)?;
+                                    encode_moe_combine_rows(
+                                        enc,
+                                        &ws.moe,
+                                        rel_d - avail,
+                                        avail,
+                                        d,
+                                        self.router_config.top_k,
+                                        true,
+                                        &m_dst,
+                                    )?;
+                                }
+                            }
                         }
                     }
+                    return Ok(());
                 }
             }
-            return Ok(());
+            GpuExpertsBackend::Streamed { pool_layer_idx, .. } => {
+                let handled_fused_sconv = self.encode_streamed_moe_sublayer(
+                    enc,
+                    *pool_layer_idx,
+                    visit_idx,
+                    batch,
+                    gemv_max_tokens,
+                    use_w4a8_moe,
+                    moe_tensor_scratch,
+                    router_populated_x_half.then_some(fresh_scratch.x_half),
+                    can_fuse_moe_sconv,
+                    epilogue,
+                    sconv_stage,
+                )?;
+                if handled_fused_sconv {
+                    return Ok(());
+                }
+            }
         }
 
         if let Some(stage) = sconv_stage {
@@ -7481,6 +8329,1097 @@ impl Inkling2Model {
         }
         Ok(())
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_streamed_moe_sublayer<'a>(
+        &'a self,
+        enc: &mut Encoder<'a>,
+        pool_layer_idx: usize,
+        visit_idx: usize,
+        batch: usize,
+        gemv_max_tokens: usize,
+        use_w4a8_moe: bool,
+        moe_tensor_scratch: Option<&MoeTensorPrefillScratch>,
+        x_pre_half: Option<&Buffer>,
+        can_fuse_moe_sconv: bool,
+        epilogue: MoeCombineEpilogue<'_>,
+        sconv_stage: Option<&IntraChunkSconvStage<'_>>,
+    ) -> Result<bool, ModelError> {
+        let t = &self.config.text;
+        let ws = &self.workspace;
+        let d = t.hidden_size;
+        let kv_dim = t.kv_dim();
+        let inter = t.intermediate_size;
+        let top_k = self.router_config.top_k;
+        let num_experts = self.router_config.num_experts;
+        let total_assign = batch.checked_mul(top_k).ok_or(SwaError::SizeOverflow)?;
+
+        // Commit and wait for the router dispatch so CPU can safely read `ws.moe.topk_ids`.
+        flush_and_wait_encoder(&self.device, enc)?;
+
+        let stream_ref = self.moe_stream.as_ref().ok_or_else(|| {
+            ModelError::InvalidRollback("missing moe_stream state on streamed MoE layer".into())
+        })?;
+        let mut st = stream_ref.borrow_mut();
+
+        st.topk_scratch.clear();
+        st.topk_scratch.reserve(total_assign);
+        let raw_topk = &ws.moe.topk_ids.as_bytes()[..total_assign * 4];
+        for chunk in raw_topk.as_chunks::<4>().0 {
+            st.topk_scratch.push(u32::from_le_bytes(*chunk));
+        }
+
+        let completed_epoch = st.pool.fence().completed_epoch();
+        st.caches[pool_layer_idx].advance_completed_epoch(completed_epoch);
+
+        let start_epoch = st.pool.fence_mut().next_epoch();
+        let is_prefill_scan = batch > gemv_max_tokens;
+        let waves = {
+            let Inkling2MoeStreamState {
+                ref mut caches,
+                ref topk_scratch,
+                ..
+            } = *st;
+            caches[pool_layer_idx].plan_step_waves_with_scan(
+                topk_scratch,
+                start_epoch,
+                is_prefill_scan,
+            )?
+        };
+        for _ in 1..waves.len() {
+            let _ = st.pool.fence_mut().next_epoch();
+        }
+
+        let slot_count = st
+            .pool
+            .layer(pool_layer_idx)
+            .ok_or_else(|| {
+                ModelError::InvalidRollback(format!(
+                    "missing MoeLayerSlotPool for layer {pool_layer_idx}"
+                ))
+            })?
+            .slot_count();
+
+        // Fast 100%-hit single-wave path: zero NVMe I/O and zero scatter.
+        if waves.len() == 1 && waves[0].loads.is_empty() {
+            let (slot_ids, _wave_assign) = waves[0].remap_topk_ids(&st.topk_scratch, num_experts);
+            let mut topk_buf = ws.moe.topk_ids.clone();
+            topk_buf.write_u32(&slot_ids)?;
+
+            let layer_pool = st.pool.layer(pool_layer_idx).expect("checked above");
+            let w13_view = layer_pool.w13_view();
+            let w2_view = layer_pool.w2_view();
+            if batch <= gemv_max_tokens {
+                encode_moe_indirect_gemv_with_epilogue(
+                    enc,
+                    &ws.mlp_normed,
+                    w13_view,
+                    w2_view,
+                    &ws.moe,
+                    batch,
+                    slot_count,
+                    top_k,
+                    d,
+                    inter,
+                    self.moe_activation,
+                    epilogue,
+                )?;
+            } else if let Some(ts) = moe_tensor_scratch {
+                if use_w4a8_moe {
+                    encode_moe_bucketed_gemm_tensor_w4a8_with_epilogue(
+                        enc,
+                        &ws.mlp_normed,
+                        w13_view,
+                        w2_view,
+                        &ws.moe,
+                        ts,
+                        batch,
+                        slot_count,
+                        top_k,
+                        d,
+                        inter,
+                        self.moe_activation,
+                        epilogue,
+                    )?;
+                } else {
+                    metal::nn::moe::encode_moe_bucketed_gemm_tensor_with_x_half_epilogue(
+                        enc,
+                        &ws.mlp_normed,
+                        x_pre_half,
+                        w13_view,
+                        w2_view,
+                        &ws.moe,
+                        ts,
+                        batch,
+                        slot_count,
+                        top_k,
+                        d,
+                        inter,
+                        self.moe_activation,
+                        epilogue,
+                    )?;
+                }
+            } else {
+                encode_moe_bucketed_gemm_with_epilogue(
+                    enc,
+                    &ws.mlp_normed,
+                    w13_view,
+                    w2_view,
+                    &ws.moe,
+                    batch,
+                    slot_count,
+                    top_k,
+                    d,
+                    inter,
+                    self.moe_activation,
+                    epilogue,
+                )?;
+            }
+
+            st.pool.fence().signal_gpu_epoch(enc, waves[0].wave_epoch)?;
+
+            if can_fuse_moe_sconv {
+                if let Some(stage) = sconv_stage {
+                    if stage.max_lags > 0 {
+                        for (ci, &rel_d) in stage.rel_depths.iter().enumerate() {
+                            let avail = rel_d.min(stage.max_lags);
+                            if avail > 0 {
+                                let base_f = ci * stage.ckpt_stride_floats
+                                    + visit_idx * stage.visit_stride_floats
+                                    + stage.max_lags * (2 * kv_dim + d);
+                                let m_dst = stage.buf.f32_rows(base_f, avail * d, 1)?;
+                                encode_moe_combine_rows(
+                                    enc,
+                                    &ws.moe,
+                                    rel_d - avail,
+                                    avail,
+                                    d,
+                                    top_k,
+                                    true,
+                                    &m_dst,
+                                )?;
+                            }
+                        }
+                    }
+                }
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+
+        // Select one consistent execution regime across all waves of this layer-step.
+        let regime = if batch <= gemv_max_tokens {
+            StreamedMoeRegime::IndirectGemv
+        } else if let Some(ts) = moe_tensor_scratch {
+            if use_w4a8_moe {
+                StreamedMoeRegime::TensorW4A8(ts)
+            } else {
+                StreamedMoeRegime::TensorF16 {
+                    scratch: ts,
+                    x_pre_half,
+                }
+            }
+        } else {
+            StreamedMoeRegime::BucketedHmma
+        };
+
+        let w13_is_split = st.disk_index[pool_layer_idx].w13_is_split;
+        let mut expert_y_bf16: Option<bool> = None;
+        let mut split_staging_in_flight = false;
+        let mut last_interleave_epoch = 0u64;
+        let mut start_wave_idx = 0usize;
+
+        // Overlap Wave 0 (resident hits on GPU) with Wave 1 (cold misses from NVMe)
+        // whenever Wave 1 writes exclusively into currently unpinned slots.
+        let can_overlap_hit_miss = waves.len() >= 2
+            && waves[0].loads.is_empty()
+            && !waves[1].loads.is_empty()
+            && !waves[1].requires_fence_before_load;
+
+        if can_overlap_hit_miss {
+            if !st.is_pread {
+                let staging_cap = st
+                    .pool
+                    .staging()
+                    .map_or(0, MoeSplitStagingBuffer::capacity_experts);
+                let first_split_n = if w13_is_split {
+                    waves[1].loads.len().min(staging_cap)
+                } else {
+                    0
+                };
+                let mut split_geom = (0usize, 0usize, 0usize);
+
+                let submit_res = (|| -> Result<IoSubmission, ModelError> {
+                    let Inkling2MoeStreamState {
+                        ref disk_index,
+                        ref pool,
+                        ref transport,
+                        #[cfg(test)]
+                        ref mut fault_countdown,
+                        ..
+                    } = *st;
+                    let layer_idx_meta = &disk_index[pool_layer_idx];
+                    let layer_pool = pool.layer(pool_layer_idx).expect("checked above");
+                    let staging_opt = pool.staging();
+                    let mut ops = Vec::with_capacity(waves[1].loads.len() * 9);
+                    for (i, &(eid, dst_slot)) in waves[1].loads.iter().enumerate() {
+                        let w2_sp = layer_idx_meta.expert_w2(eid as usize)?;
+                        let w2_target = layer_pool.w2_slot_target(dst_slot as usize)?;
+                        push_weight_span_ops(&mut ops, w2_sp, w2_target)?;
+
+                        match layer_idx_meta.expert_w13(eid as usize)? {
+                            ExpertW13Spans::Fused(w13_sp) => {
+                                let w13_target = layer_pool.w13_slot_target(dst_slot as usize)?;
+                                push_weight_span_ops(&mut ops, w13_sp, w13_target)?;
+                            }
+                            ExpertW13Spans::Split {
+                                gate,
+                                up,
+                                half_rows,
+                                packed_row_bytes,
+                                sb_row_bytes,
+                            } => {
+                                split_geom = (half_rows, packed_row_bytes, sb_row_bytes);
+                                if i < first_split_n {
+                                    let staging = staging_opt.ok_or_else(|| {
+                                        GpuError::Encode(
+                                            "missing MoeSplitStagingBuffer for split MoE checkpoint"
+                                                .into(),
+                                        )
+                                    })?;
+                                    let offsets = staging.expert_staging_offsets(
+                                        first_split_n,
+                                        i,
+                                        half_rows,
+                                        packed_row_bytes,
+                                        sb_row_bytes,
+                                    )?;
+                                    push_split_staging_ops(
+                                        &mut ops,
+                                        staging.staging_buffer(),
+                                        gate,
+                                        up,
+                                        offsets,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                    Ok(submit_checked_io_batch(
+                        transport,
+                        #[cfg(test)]
+                        fault_countdown,
+                        &ops,
+                        None,
+                    )?)
+                })();
+                let io_sub = match submit_res {
+                    Ok(sub) => sub,
+                    Err(err) => {
+                        st.reset_layer_cache_on_io_error(pool_layer_idx);
+                        return Err(err);
+                    }
+                };
+
+                // Encode and commit Wave 0 immediately while NVMe DMA runs concurrently.
+                let (w0_slots, w0_assign) = waves[0].remap_topk_ids(&st.topk_scratch, num_experts);
+                st.stream_ws.write_wave_topk_ids(0, &w0_slots)?;
+                let ey0 = {
+                    let layer_pool = st.pool.layer(pool_layer_idx).expect("checked above");
+                    encode_single_moe_wave(
+                        enc,
+                        regime,
+                        st.stream_ws.wave_topk_buffer(0),
+                        &ws.mlp_normed,
+                        layer_pool.w13_view(),
+                        layer_pool.w2_view(),
+                        &ws.moe,
+                        batch,
+                        slot_count,
+                        top_k,
+                        w0_assign,
+                        d,
+                        inter,
+                        self.moe_activation,
+                    )?
+                };
+                expert_y_bf16 = Some(ey0);
+                if w0_assign > 0 {
+                    st.stream_ws.encode_scatter_wave_y(
+                        enc,
+                        st.stream_ws.wave_topk_buffer(0),
+                        &ws.moe.assign_to_grouped,
+                        &ws.moe.expert_y,
+                        total_assign,
+                        d,
+                        ey0,
+                    )?;
+                }
+                st.pool.fence().signal_gpu_epoch(enc, waves[0].wave_epoch)?;
+
+                // Strictly verify MTLIOStatus::Complete before encoding Wave 1.
+                if let Err(io_err) = io_sub.wait_until_completed() {
+                    st.reset_layer_cache_on_io_error(pool_layer_idx);
+                    return Err(io_err.into());
+                }
+
+                if w13_is_split && first_split_n > 0 {
+                    let (half_rows, packed_row_bytes, sb_row_bytes) = split_geom;
+                    let first_slots: Vec<u32> = waves[1].loads[..first_split_n]
+                        .iter()
+                        .map(|&(_, s)| s)
+                        .collect();
+                    st.pool
+                        .staging_mut()
+                        .expect("checked above")
+                        .write_dst_slots(&first_slots)?;
+                    {
+                        let layer_pool = st.pool.layer(pool_layer_idx).expect("checked above");
+                        let staging = st.pool.staging().expect("checked above");
+                        staging.encode_interleave_into_pool(
+                            enc,
+                            layer_pool,
+                            first_split_n,
+                            half_rows,
+                            packed_row_bytes,
+                            sb_row_bytes,
+                        )?;
+                    }
+                    split_staging_in_flight = true;
+                    last_interleave_epoch = waves[1].wave_epoch;
+
+                    if waves[1].loads.len() > first_split_n {
+                        for chunk in waves[1].loads[first_split_n..].chunks(staging_cap.max(1)) {
+                            flush_and_wait_encoder(&self.device, enc)?;
+                            let load_chunk_res = (|| -> Result<(), ModelError> {
+                                let Inkling2MoeStreamState {
+                                    ref disk_index,
+                                    ref pool,
+                                    ref transport,
+                                    #[cfg(test)]
+                                    ref mut fault_countdown,
+                                    ..
+                                } = *st;
+                                let layer_idx_meta = &disk_index[pool_layer_idx];
+                                let staging = pool.staging().expect("checked above");
+                                let mut ops = Vec::with_capacity(chunk.len() * 6);
+                                for (ci, &(eid, _)) in chunk.iter().enumerate() {
+                                    let ExpertW13Spans::Split { gate, up, .. } =
+                                        layer_idx_meta.expert_w13(eid as usize)?
+                                    else {
+                                        unreachable!("split checkpoint")
+                                    };
+                                    let offsets = staging.expert_staging_offsets(
+                                        chunk.len(),
+                                        ci,
+                                        half_rows,
+                                        packed_row_bytes,
+                                        sb_row_bytes,
+                                    )?;
+                                    push_split_staging_ops(
+                                        &mut ops,
+                                        staging.staging_buffer(),
+                                        gate,
+                                        up,
+                                        offsets,
+                                    )?;
+                                }
+                                let sub = submit_checked_io_batch(
+                                    transport,
+                                    #[cfg(test)]
+                                    fault_countdown,
+                                    &ops,
+                                    None,
+                                )?;
+                                sub.wait_until_completed()?;
+                                Ok(())
+                            })();
+                            if let Err(err) = load_chunk_res {
+                                st.reset_layer_cache_on_io_error(pool_layer_idx);
+                                return Err(err);
+                            }
+                            let chunk_slots: Vec<u32> = chunk.iter().map(|&(_, s)| s).collect();
+                            st.pool
+                                .staging_mut()
+                                .expect("checked above")
+                                .write_dst_slots(&chunk_slots)?;
+                            let layer_pool = st.pool.layer(pool_layer_idx).expect("checked above");
+                            let staging = st.pool.staging().expect("checked above");
+                            staging.encode_interleave_into_pool(
+                                enc,
+                                layer_pool,
+                                chunk.len(),
+                                half_rows,
+                                packed_row_bytes,
+                                sb_row_bytes,
+                            )?;
+                            split_staging_in_flight = true;
+                            last_interleave_epoch = waves[1].wave_epoch;
+                        }
+                    }
+                }
+            } else {
+                // `PreadTransport`: commit Wave 0 on GPU first so GPU compute runs concurrently
+                // while CPU performs `F_NOCACHE` `pread` (+ 1-expert host interleave if split).
+                let (w0_slots, w0_assign) = waves[0].remap_topk_ids(&st.topk_scratch, num_experts);
+                st.stream_ws.write_wave_topk_ids(0, &w0_slots)?;
+                let ey0 = {
+                    let layer_pool = st.pool.layer(pool_layer_idx).expect("checked above");
+                    encode_single_moe_wave(
+                        enc,
+                        regime,
+                        st.stream_ws.wave_topk_buffer(0),
+                        &ws.mlp_normed,
+                        layer_pool.w13_view(),
+                        layer_pool.w2_view(),
+                        &ws.moe,
+                        batch,
+                        slot_count,
+                        top_k,
+                        w0_assign,
+                        d,
+                        inter,
+                        self.moe_activation,
+                    )?
+                };
+                expert_y_bf16 = Some(ey0);
+                if w0_assign > 0 {
+                    st.stream_ws.encode_scatter_wave_y(
+                        enc,
+                        st.stream_ws.wave_topk_buffer(0),
+                        &ws.moe.assign_to_grouped,
+                        &ws.moe.expert_y,
+                        total_assign,
+                        d,
+                        ey0,
+                    )?;
+                }
+                st.pool.fence().signal_gpu_epoch(enc, waves[0].wave_epoch)?;
+
+                if let Err(err) = load_wave_misses_into_pool(
+                    &self.device,
+                    enc,
+                    &mut st,
+                    pool_layer_idx,
+                    &waves[1].loads,
+                    0,
+                    waves[1].wave_epoch,
+                    &mut split_staging_in_flight,
+                    &mut last_interleave_epoch,
+                ) {
+                    st.reset_layer_cache_on_io_error(pool_layer_idx);
+                    return Err(err);
+                }
+            }
+
+            // Dispatch Wave 1 using double-buffered `wave_topk_ids[1]`.
+            let (w1_slots, w1_assign) = waves[1].remap_topk_ids(&st.topk_scratch, num_experts);
+            st.stream_ws.write_wave_topk_ids(1, &w1_slots)?;
+            let ey1 = {
+                let layer_pool = st.pool.layer(pool_layer_idx).expect("checked above");
+                encode_single_moe_wave(
+                    enc,
+                    regime,
+                    st.stream_ws.wave_topk_buffer(1),
+                    &ws.mlp_normed,
+                    layer_pool.w13_view(),
+                    layer_pool.w2_view(),
+                    &ws.moe,
+                    batch,
+                    slot_count,
+                    top_k,
+                    w1_assign,
+                    d,
+                    inter,
+                    self.moe_activation,
+                )?
+            };
+            if let Some(prev) = expert_y_bf16 {
+                debug_assert_eq!(prev, ey1);
+            }
+            expert_y_bf16 = Some(ey1);
+            if w1_assign > 0 {
+                st.stream_ws.encode_scatter_wave_y(
+                    enc,
+                    st.stream_ws.wave_topk_buffer(1),
+                    &ws.moe.assign_to_grouped,
+                    &ws.moe.expert_y,
+                    total_assign,
+                    d,
+                    ey1,
+                )?;
+            }
+            st.pool.fence().signal_gpu_epoch(enc, waves[1].wave_epoch)?;
+            start_wave_idx = 2;
+        }
+
+        // General wave loop (0-hit cold steps, Wave 2+, `slot_count == top_k`, looped re-entry).
+        for (wave_idx, wave) in waves.iter().enumerate().skip(start_wave_idx) {
+            let mut required_gpu_epoch = 0u64;
+            if wave.requires_fence_before_load {
+                required_gpu_epoch = required_gpu_epoch.max(wave.wait_epoch);
+            }
+            if wave_idx >= 2 {
+                required_gpu_epoch = required_gpu_epoch.max(waves[wave_idx - 2].wave_epoch);
+            }
+            if !wave.loads.is_empty() && w13_is_split && !st.is_pread && split_staging_in_flight {
+                required_gpu_epoch = required_gpu_epoch.max(last_interleave_epoch);
+            }
+            if required_gpu_epoch > 0 && st.pool.fence().completed_epoch() < required_gpu_epoch {
+                flush_and_wait_encoder(&self.device, enc)?;
+                if st.pool.fence().completed_epoch() < required_gpu_epoch {
+                    let wait = st.pool.fence().io_wait_fence(required_gpu_epoch);
+                    st.transport.load_batch_sync(&[], wait)?;
+                }
+                let done = st.pool.fence().completed_epoch().max(required_gpu_epoch);
+                st.caches[pool_layer_idx].advance_completed_epoch(done);
+                split_staging_in_flight = false;
+            }
+
+            if !wave.loads.is_empty() {
+                let wait_ep = if wave.requires_fence_before_load {
+                    wave.wait_epoch
+                } else {
+                    0
+                };
+                if let Err(err) = load_wave_misses_into_pool(
+                    &self.device,
+                    enc,
+                    &mut st,
+                    pool_layer_idx,
+                    &wave.loads,
+                    wait_ep,
+                    wave.wave_epoch,
+                    &mut split_staging_in_flight,
+                    &mut last_interleave_epoch,
+                ) {
+                    st.reset_layer_cache_on_io_error(pool_layer_idx);
+                    return Err(err);
+                }
+            }
+
+            let (w_slots, w_assign) = wave.remap_topk_ids(&st.topk_scratch, num_experts);
+            st.stream_ws.write_wave_topk_ids(wave_idx, &w_slots)?;
+            let ey = {
+                let layer_pool = st.pool.layer(pool_layer_idx).expect("checked above");
+                encode_single_moe_wave(
+                    enc,
+                    regime,
+                    st.stream_ws.wave_topk_buffer(wave_idx),
+                    &ws.mlp_normed,
+                    layer_pool.w13_view(),
+                    layer_pool.w2_view(),
+                    &ws.moe,
+                    batch,
+                    slot_count,
+                    top_k,
+                    w_assign,
+                    d,
+                    inter,
+                    self.moe_activation,
+                )?
+            };
+            if let Some(prev) = expert_y_bf16 {
+                debug_assert_eq!(prev, ey);
+            }
+            expert_y_bf16 = Some(ey);
+            if w_assign > 0 {
+                st.stream_ws.encode_scatter_wave_y(
+                    enc,
+                    st.stream_ws.wave_topk_buffer(wave_idx),
+                    &ws.moe.assign_to_grouped,
+                    &ws.moe.expert_y,
+                    total_assign,
+                    d,
+                    ey,
+                )?;
+            }
+            st.pool.fence().signal_gpu_epoch(enc, wave.wave_epoch)?;
+        }
+
+        let ey_bf16 = expert_y_bf16.unwrap_or(false);
+        encode_moe_combine_canonical(
+            enc,
+            &st.stream_ws.wave_expert_y,
+            &st.stream_ws.identity_assign_to_grouped,
+            batch,
+            d,
+            top_k,
+            ey_bf16,
+            epilogue,
+        )?;
+
+        if can_fuse_moe_sconv {
+            if let Some(stage) = sconv_stage {
+                if stage.max_lags > 0 {
+                    for (ci, &rel_d) in stage.rel_depths.iter().enumerate() {
+                        let avail = rel_d.min(stage.max_lags);
+                        if avail > 0 {
+                            let base_f = ci * stage.ckpt_stride_floats
+                                + visit_idx * stage.visit_stride_floats
+                                + stage.max_lags * (2 * kv_dim + d);
+                            let m_dst = stage.buf.f32_rows(base_f, avail * d, 1)?;
+                            encode_moe_combine_rows_canonical(
+                                enc,
+                                &st.stream_ws.wave_expert_y,
+                                &st.stream_ws.identity_assign_to_grouped,
+                                rel_d - avail,
+                                avail,
+                                d,
+                                top_k,
+                                ey_bf16,
+                                &m_dst,
+                            )?;
+                        }
+                    }
+                }
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StreamedMoeRegime<'a> {
+    IndirectGemv,
+    TensorW4A8(&'a MoeTensorPrefillScratch),
+    TensorF16 {
+        scratch: &'a MoeTensorPrefillScratch,
+        x_pre_half: Option<&'a Buffer>,
+    },
+    BucketedHmma,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_single_moe_wave(
+    enc: &Encoder<'_>,
+    regime: StreamedMoeRegime<'_>,
+    topk_ids_buf: &Buffer,
+    x: &Buffer,
+    w13: MoeExpertWeights<'_>,
+    w2: MoeExpertWeights<'_>,
+    ws: &MoeGroupedWorkspace,
+    batch: usize,
+    slot_count: usize,
+    top_k: usize,
+    wave_assign: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    activation: MoeActivationKind,
+) -> Result<bool, GpuError> {
+    match regime {
+        StreamedMoeRegime::IndirectGemv => encode_moe_indirect_gemv_wave(
+            enc,
+            topk_ids_buf,
+            x,
+            w13,
+            w2,
+            ws,
+            batch,
+            slot_count,
+            top_k,
+            wave_assign,
+            hidden_size,
+            intermediate_size,
+            activation,
+        ),
+        StreamedMoeRegime::TensorW4A8(ts) => encode_moe_bucketed_gemm_tensor_w4a8_wave(
+            enc,
+            topk_ids_buf,
+            x,
+            w13,
+            w2,
+            ws,
+            ts,
+            batch,
+            slot_count,
+            top_k,
+            wave_assign,
+            hidden_size,
+            intermediate_size,
+            activation,
+        ),
+        StreamedMoeRegime::TensorF16 {
+            scratch,
+            x_pre_half,
+        } => encode_moe_bucketed_gemm_tensor_wave(
+            enc,
+            topk_ids_buf,
+            x,
+            x_pre_half,
+            w13,
+            w2,
+            ws,
+            scratch,
+            batch,
+            slot_count,
+            top_k,
+            wave_assign,
+            hidden_size,
+            intermediate_size,
+            activation,
+        ),
+        StreamedMoeRegime::BucketedHmma => encode_moe_bucketed_gemm_wave(
+            enc,
+            topk_ids_buf,
+            x,
+            w13,
+            w2,
+            ws,
+            batch,
+            slot_count,
+            top_k,
+            wave_assign,
+            hidden_size,
+            intermediate_size,
+            activation,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_wave_misses_into_pool<'a>(
+    device: &'a Device,
+    enc: &mut Encoder<'a>,
+    st: &mut Inkling2MoeStreamState,
+    pool_layer_idx: usize,
+    loads: &[(u32, u32)],
+    wait_epoch: u64,
+    wave_epoch: u64,
+    split_staging_in_flight: &mut bool,
+    last_interleave_epoch: &mut u64,
+) -> Result<(), ModelError> {
+    if loads.is_empty() {
+        return Ok(());
+    }
+    let w13_is_split = st.disk_index[pool_layer_idx].w13_is_split;
+
+    if !w13_is_split {
+        let sub = {
+            let Inkling2MoeStreamState {
+                ref disk_index,
+                ref pool,
+                ref transport,
+                #[cfg(test)]
+                ref mut fault_countdown,
+                ..
+            } = *st;
+            let layer_idx_meta = &disk_index[pool_layer_idx];
+            let layer_pool = pool.layer(pool_layer_idx).ok_or_else(|| {
+                ModelError::InvalidRollback(format!("missing layer pool {pool_layer_idx}"))
+            })?;
+            let wait = pool.fence().io_wait_fence(wait_epoch);
+            let mut ops = Vec::with_capacity(loads.len() * 6);
+            for &(eid, dst_slot) in loads {
+                let ExpertW13Spans::Fused(w13_sp) = layer_idx_meta.expert_w13(eid as usize)? else {
+                    unreachable!("non-split checkpoint")
+                };
+                let w2_sp = layer_idx_meta.expert_w2(eid as usize)?;
+                push_weight_span_ops(
+                    &mut ops,
+                    w13_sp,
+                    layer_pool.w13_slot_target(dst_slot as usize)?,
+                )?;
+                push_weight_span_ops(
+                    &mut ops,
+                    w2_sp,
+                    layer_pool.w2_slot_target(dst_slot as usize)?,
+                )?;
+            }
+            submit_checked_io_batch(
+                transport,
+                #[cfg(test)]
+                fault_countdown,
+                &ops,
+                wait,
+            )?
+        };
+        sub.wait_until_completed()?;
+        return Ok(());
+    }
+
+    if st.is_pread {
+        // 1. Load all `w2` slices directly into `layer_pool.w2`.
+        let w2_sub = {
+            let Inkling2MoeStreamState {
+                ref disk_index,
+                ref pool,
+                ref transport,
+                #[cfg(test)]
+                ref mut fault_countdown,
+                ..
+            } = *st;
+            let layer_idx_meta = &disk_index[pool_layer_idx];
+            let layer_pool = pool.layer(pool_layer_idx).ok_or_else(|| {
+                ModelError::InvalidRollback(format!("missing layer pool {pool_layer_idx}"))
+            })?;
+            let wait = pool.fence().io_wait_fence(wait_epoch);
+            let mut ops = Vec::with_capacity(loads.len() * 3);
+            for &(eid, dst_slot) in loads {
+                let w2_sp = layer_idx_meta.expert_w2(eid as usize)?;
+                push_weight_span_ops(
+                    &mut ops,
+                    w2_sp,
+                    layer_pool.w2_slot_target(dst_slot as usize)?,
+                )?;
+            }
+            submit_checked_io_batch(
+                transport,
+                #[cfg(test)]
+                fault_countdown,
+                &ops,
+                wait,
+            )?
+        };
+        w2_sub.wait_until_completed()?;
+
+        // 2. Interleave split `gate`/`up` one expert at a time using `pread_interleave_scratch`.
+        for &(eid, dst_slot) in loads {
+            let (offsets, half_rows, packed_row_bytes, sb_row_bytes) = {
+                let Inkling2MoeStreamState {
+                    ref disk_index,
+                    ref pool,
+                    ref transport,
+                    #[cfg(test)]
+                    ref mut fault_countdown,
+                    ..
+                } = *st;
+                let layer_idx_meta = &disk_index[pool_layer_idx];
+                let ExpertW13Spans::Split {
+                    gate,
+                    up,
+                    half_rows,
+                    packed_row_bytes,
+                    sb_row_bytes,
+                } = layer_idx_meta.expert_w13(eid as usize)?
+                else {
+                    unreachable!("split checkpoint")
+                };
+                let staging = pool.staging().ok_or_else(|| {
+                    GpuError::Encode("missing MoeSplitStagingBuffer for Pread split MoE".into())
+                })?;
+                let offsets = staging.expert_staging_offsets(
+                    1,
+                    0,
+                    half_rows,
+                    packed_row_bytes,
+                    sb_row_bytes,
+                )?;
+                let mut ops = Vec::with_capacity(6);
+                push_split_staging_ops(&mut ops, staging.staging_buffer(), gate, up, offsets)?;
+                let sub = submit_checked_io_batch(
+                    transport,
+                    #[cfg(test)]
+                    fault_countdown,
+                    &ops,
+                    None,
+                )?;
+                sub.wait_until_completed()?;
+                (offsets, half_rows, packed_row_bytes, sb_row_bytes)
+            };
+
+            let Inkling2MoeStreamState {
+                ref pool,
+                ref mut pread_interleave_scratch,
+                ..
+            } = *st;
+            let staging_bytes = pool
+                .staging()
+                .expect("checked above")
+                .staging_buffer()
+                .as_bytes();
+            let layer_pool = pool.layer(pool_layer_idx).expect("checked above");
+            let w13_target = layer_pool.w13_slot_target(dst_slot as usize)?;
+            match (offsets, w13_target) {
+                (
+                    MoeSplitExpertOffsets::Affine {
+                        gate_packed_offset,
+                        up_packed_offset,
+                        packed_bytes,
+                        gate_scales_offset,
+                        up_scales_offset,
+                        gate_biases_offset,
+                        up_biases_offset,
+                        sb_bytes,
+                    },
+                    MoeSlotWriteTarget::Affine {
+                        packed: dst_p,
+                        packed_offset,
+                        scales: dst_s,
+                        scales_offset,
+                        biases: dst_b,
+                        biases_offset,
+                        ..
+                    },
+                ) => {
+                    interleave_single_expert_rows(
+                        &staging_bytes[gate_packed_offset..gate_packed_offset + packed_bytes],
+                        &staging_bytes[up_packed_offset..up_packed_offset + packed_bytes],
+                        half_rows,
+                        packed_row_bytes,
+                        pread_interleave_scratch,
+                    );
+                    dst_p.clone().write_range(
+                        packed_offset,
+                        &pread_interleave_scratch[..2 * packed_bytes],
+                    )?;
+
+                    interleave_single_expert_rows(
+                        &staging_bytes[gate_scales_offset..gate_scales_offset + sb_bytes],
+                        &staging_bytes[up_scales_offset..up_scales_offset + sb_bytes],
+                        half_rows,
+                        sb_row_bytes,
+                        pread_interleave_scratch,
+                    );
+                    dst_s
+                        .clone()
+                        .write_range(scales_offset, &pread_interleave_scratch[..2 * sb_bytes])?;
+
+                    interleave_single_expert_rows(
+                        &staging_bytes[gate_biases_offset..gate_biases_offset + sb_bytes],
+                        &staging_bytes[up_biases_offset..up_biases_offset + sb_bytes],
+                        half_rows,
+                        sb_row_bytes,
+                        pread_interleave_scratch,
+                    );
+                    dst_b
+                        .clone()
+                        .write_range(biases_offset, &pread_interleave_scratch[..2 * sb_bytes])?;
+                }
+                (
+                    MoeSplitExpertOffsets::Dense {
+                        gate_weight_offset,
+                        up_weight_offset,
+                        weight_bytes,
+                    },
+                    MoeSlotWriteTarget::Dense {
+                        weight: dst_w,
+                        weight_offset,
+                        ..
+                    },
+                ) => {
+                    interleave_single_expert_rows(
+                        &staging_bytes[gate_weight_offset..gate_weight_offset + weight_bytes],
+                        &staging_bytes[up_weight_offset..up_weight_offset + weight_bytes],
+                        half_rows,
+                        packed_row_bytes,
+                        pread_interleave_scratch,
+                    );
+                    dst_w.clone().write_range(
+                        weight_offset,
+                        &pread_interleave_scratch[..2 * weight_bytes],
+                    )?;
+                }
+                _ => {
+                    return Err(GpuError::Encode(
+                        "Pread split staging and slot target format mismatch".into(),
+                    )
+                    .into());
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    // `MetalIoTransport` split `gate_proj` + `up_proj`: DMA `w2` directly into `layer_pool`
+    // and chunk `gate`/`up` through the shared `K_stage`-expert `MoeSplitStagingBuffer`.
+    let staging_cap = st
+        .pool
+        .staging()
+        .ok_or_else(|| {
+            GpuError::Encode("missing MoeSplitStagingBuffer for split MoE checkpoint".into())
+        })?
+        .capacity_experts();
+
+    for (chunk_idx, chunk) in loads.chunks(staging_cap.max(1)).enumerate() {
+        if chunk_idx > 0 {
+            flush_and_wait_encoder(device, enc)?;
+        }
+        let mut split_geom = (0usize, 0usize, 0usize);
+        let sub = {
+            let Inkling2MoeStreamState {
+                ref disk_index,
+                ref pool,
+                ref transport,
+                #[cfg(test)]
+                ref mut fault_countdown,
+                ..
+            } = *st;
+            let layer_idx_meta = &disk_index[pool_layer_idx];
+            let layer_pool = pool.layer(pool_layer_idx).ok_or_else(|| {
+                ModelError::InvalidRollback(format!("missing layer pool {pool_layer_idx}"))
+            })?;
+            let staging = pool.staging().expect("checked above");
+            let wait = if chunk_idx == 0 {
+                pool.fence().io_wait_fence(wait_epoch)
+            } else {
+                None
+            };
+            let mut ops = Vec::with_capacity(
+                if chunk_idx == 0 { loads.len() * 3 } else { 0 } + chunk.len() * 6,
+            );
+            if chunk_idx == 0 {
+                for &(eid, dst_slot) in loads {
+                    let w2_sp = layer_idx_meta.expert_w2(eid as usize)?;
+                    push_weight_span_ops(
+                        &mut ops,
+                        w2_sp,
+                        layer_pool.w2_slot_target(dst_slot as usize)?,
+                    )?;
+                }
+            }
+            for (ci, &(eid, _)) in chunk.iter().enumerate() {
+                let ExpertW13Spans::Split {
+                    gate,
+                    up,
+                    half_rows,
+                    packed_row_bytes,
+                    sb_row_bytes,
+                } = layer_idx_meta.expert_w13(eid as usize)?
+                else {
+                    unreachable!("split checkpoint")
+                };
+                split_geom = (half_rows, packed_row_bytes, sb_row_bytes);
+                let offsets = staging.expert_staging_offsets(
+                    chunk.len(),
+                    ci,
+                    half_rows,
+                    packed_row_bytes,
+                    sb_row_bytes,
+                )?;
+                push_split_staging_ops(&mut ops, staging.staging_buffer(), gate, up, offsets)?;
+            }
+            submit_checked_io_batch(
+                transport,
+                #[cfg(test)]
+                fault_countdown,
+                &ops,
+                wait,
+            )?
+        };
+        sub.wait_until_completed()?;
+
+        let chunk_slots: Vec<u32> = chunk.iter().map(|&(_, s)| s).collect();
+        st.pool
+            .staging_mut()
+            .expect("checked above")
+            .write_dst_slots(&chunk_slots)?;
+        let (half_rows, packed_row_bytes, sb_row_bytes) = split_geom;
+        let layer_pool = st.pool.layer(pool_layer_idx).expect("checked above");
+        let staging = st.pool.staging().expect("checked above");
+        staging.encode_interleave_into_pool(
+            enc,
+            layer_pool,
+            chunk.len(),
+            half_rows,
+            packed_row_bytes,
+            sb_row_bytes,
+        )?;
+        *split_staging_in_flight = true;
+        *last_interleave_epoch = wave_epoch;
+    }
+    Ok(())
 }
 
 #[cfg(all(test, feature = "device-tests"))]
@@ -7577,6 +9516,1279 @@ mod zero_copy_mmap_tests {
         );
         assert_eq!(buf_aligned.read_bytes(), aligned_expected);
         assert_eq!(buf_unaligned.read_bytes(), unaligned_expected);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, feature = "device-tests"))]
+mod streamed_moe_tests {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    use blocks::{ExpertResidencyMode, ExpertResidencyPolicy, MoeCacheError};
+    use metal::io::{AnyIoTransport, PreadTransport};
+    use metal::nn::loop_ops::required_loop_ops_kernels;
+    use metal::nn::moe_pool::MoeSplitStagingBuffer;
+    use metal::nn::{ActivationFormat, Device, GpuError};
+    use serde_json::json;
+
+    use super::{
+        Inkling2KvConfig, Inkling2Model, Inkling2OpenOptions, Inkling2TreeLane, ModelError,
+        SCONV_TREE_SPEC_CAPACITY,
+    };
+    use crate::weights::{Inkling2Weights, QuantBits};
+
+    const TOLERANCE_ABS: f32 = 1.0e-4;
+
+    struct SplitMix64 {
+        state: u64,
+    }
+
+    impl SplitMix64 {
+        const fn new(seed: u64) -> Self {
+            Self { state: seed | 1 }
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn uniform_f32(&mut self, scale: f32) -> f32 {
+            let unit = ((self.next_u64() >> 40) as f32) * (1.0 / ((1u32 << 24) as f32));
+            (unit * 2.0 - 1.0) * scale
+        }
+
+        fn vec_f32(&mut self, len: usize, scale: f32) -> Vec<f32> {
+            (0..len).map(|_| self.uniform_f32(scale)).collect()
+        }
+    }
+
+    fn f32_to_bf16_rne(val: f32) -> u16 {
+        let bits = val.to_bits();
+        let lsb = (bits >> 16) & 1;
+        ((bits.wrapping_add(0x7fff + lsb)) >> 16) as u16
+    }
+
+    fn f32_bytes(vals: &[f32]) -> Vec<u8> {
+        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn bf16_bytes_from_f32(vals: &[f32]) -> Vec<u8> {
+        vals.iter()
+            .flat_map(|&v| f32_to_bf16_rne(v).to_le_bytes())
+            .collect()
+    }
+
+    fn pack_q4_bytes(codes: &[u8]) -> Vec<u8> {
+        codes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[c0, c1]| (c0 & 0x0f) | ((c1 & 0x0f) << 4))
+            .collect()
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum SyntheticPrecision {
+        Q4G64,
+        Bf16,
+        F32,
+    }
+
+    struct ShardWriter {
+        entries: BTreeMap<String, serde_json::Value>,
+        payload: Vec<u8>,
+    }
+
+    impl ShardWriter {
+        fn new() -> Self {
+            Self {
+                entries: BTreeMap::new(),
+                payload: Vec::new(),
+            }
+        }
+
+        fn add_bytes(&mut self, name: &str, dtype: &str, shape: &[usize], bytes: &[u8]) {
+            let start = self.payload.len();
+            self.payload.extend_from_slice(bytes);
+            let end = self.payload.len();
+            self.entries.insert(
+                name.to_string(),
+                json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+        }
+
+        fn add_f32(&mut self, name: &str, shape: &[usize], rng: &mut SplitMix64, scale: f32) {
+            let elems = shape.iter().product();
+            self.add_bytes(name, "F32", shape, &f32_bytes(&rng.vec_f32(elems, scale)));
+        }
+
+        fn add_bf16(&mut self, name: &str, shape: &[usize], rng: &mut SplitMix64, scale: f32) {
+            let elems = shape.iter().product();
+            self.add_bytes(
+                name,
+                "BF16",
+                shape,
+                &bf16_bytes_from_f32(&rng.vec_f32(elems, scale)),
+            );
+        }
+
+        fn add_norm(&mut self, name: &str, len: usize, rng: &mut SplitMix64) {
+            let vals: Vec<f32> = (0..len).map(|_| 1.0 + rng.uniform_f32(0.25)).collect();
+            self.add_bytes(name, "BF16", &[len], &bf16_bytes_from_f32(&vals));
+        }
+
+        fn add_q4_2d(
+            &mut self,
+            base: &str,
+            out_f: usize,
+            in_f: usize,
+            rng: &mut SplitMix64,
+            w_scale: f32,
+        ) {
+            assert_eq!(in_f % 64, 0);
+            let groups = in_f / 64;
+            let mut codes = Vec::with_capacity(out_f * in_f);
+            let mut scales = Vec::with_capacity(out_f * groups * 2);
+            let mut biases = Vec::with_capacity(out_f * groups * 2);
+            for _ in 0..out_f {
+                for _ in 0..groups {
+                    let s = f32_to_bf16_rne((0.5 + rng.uniform_f32(0.4).abs()) * w_scale / 7.5);
+                    let b = f32_to_bf16_rne(rng.uniform_f32(0.3) * w_scale);
+                    scales.extend_from_slice(&s.to_le_bytes());
+                    biases.extend_from_slice(&b.to_le_bytes());
+                    for _ in 0..64 {
+                        codes.push(((rng.next_u64() >> 16) & 0x0f) as u8);
+                    }
+                }
+            }
+            let packed = pack_q4_bytes(&codes);
+            let words = QuantBits::Q4.packed_words(in_f);
+            self.add_bytes(&format!("{base}.weight"), "U32", &[out_f, words], &packed);
+            self.add_bytes(&format!("{base}.scales"), "BF16", &[out_f, groups], &scales);
+            self.add_bytes(&format!("{base}.biases"), "BF16", &[out_f, groups], &biases);
+        }
+
+        fn add_q4_3d(
+            &mut self,
+            base: &str,
+            num_exp: usize,
+            out_f: usize,
+            in_f: usize,
+            rng: &mut SplitMix64,
+            w_scale: f32,
+        ) {
+            assert_eq!(in_f % 64, 0);
+            let groups = in_f / 64;
+            let total_rows = num_exp * out_f;
+            let mut codes = Vec::with_capacity(total_rows * in_f);
+            let mut scales = Vec::with_capacity(total_rows * groups * 2);
+            let mut biases = Vec::with_capacity(total_rows * groups * 2);
+            for _ in 0..total_rows {
+                for _ in 0..groups {
+                    let s = f32_to_bf16_rne((0.5 + rng.uniform_f32(0.4).abs()) * w_scale / 7.5);
+                    let b = f32_to_bf16_rne(rng.uniform_f32(0.3) * w_scale);
+                    scales.extend_from_slice(&s.to_le_bytes());
+                    biases.extend_from_slice(&b.to_le_bytes());
+                    for _ in 0..64 {
+                        codes.push(((rng.next_u64() >> 16) & 0x0f) as u8);
+                    }
+                }
+            }
+            let packed = pack_q4_bytes(&codes);
+            let words = QuantBits::Q4.packed_words(in_f);
+            self.add_bytes(
+                &format!("{base}.weight"),
+                "U32",
+                &[num_exp, out_f, words],
+                &packed,
+            );
+            self.add_bytes(
+                &format!("{base}.scales"),
+                "BF16",
+                &[num_exp, out_f, groups],
+                &scales,
+            );
+            self.add_bytes(
+                &format!("{base}.biases"),
+                "BF16",
+                &[num_exp, out_f, groups],
+                &biases,
+            );
+        }
+
+        fn write_with_mod16(&self, path: &Path, align_target: Option<(&str, u64)>) -> Vec<String> {
+            let keys: Vec<String> = self.entries.keys().cloned().collect();
+            let raw_hdr = serde_json::to_vec(&self.entries).unwrap();
+            let hdr_bytes = match align_target {
+                None => raw_hdr,
+                Some((key, want_mod16)) => {
+                    let rel_start = self.entries[key]["data_offsets"][0].as_u64().unwrap();
+                    let mut pad = 0usize;
+                    loop {
+                        let mut padded = raw_hdr.clone();
+                        padded.resize(raw_hdr.len() + pad, b' ');
+                        if (8 + padded.len() as u64 + rel_start) % 16 == want_mod16 {
+                            break padded;
+                        }
+                        pad += 1;
+                    }
+                }
+            };
+            let mut out = (hdr_bytes.len() as u64).to_le_bytes().to_vec();
+            out.extend_from_slice(&hdr_bytes);
+            out.extend_from_slice(&self.payload);
+            std::fs::write(path, out).unwrap();
+            keys
+        }
+    }
+
+    /// Build a synthetic 6-physical -> 10-virtual-layer looped `Inkling2Loop` checkpoint
+    /// (`[2..4) x 3` passes, `hd = 128`, `GQA = 2`, `E = 20`, `top_k = 4`) supporting
+    /// both fused single-shard and split `gate_proj`/`up_proj` cross-shard (`mod 16 == 9`
+    /// unaligned) safetensors layouts across `Q4G64`, `BF16`, and `F32`.
+    fn write_synthetic_moe_checkpoint(
+        tag: &str,
+        prec: SyntheticPrecision,
+        split_cross_shard: bool,
+        seed: u64,
+    ) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "genie-inkling2-streamed-moe-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let d = 128usize;
+        let inter = 64usize;
+        let h_q = 2usize;
+        let h_kv = 1usize;
+        let hd = 128usize;
+        let d_rel = 16usize;
+        let gate_rank = 16usize;
+        let num_layers = 6usize;
+        let vocab_pad = 64usize;
+        let vocab_eff = 52usize;
+        let num_experts = 20usize;
+        let top_k = 4usize;
+
+        let mut cfg_doc = json!({
+            "architectures": ["Inkling2LoopForConditionalGeneration"],
+            "model_type": "inkling2_loop",
+            "eos_token_id": 51,
+            "text_config": {
+                "model_type": "inkling2_loop_text",
+                "model_max_length": 512,
+                "hidden_size": d,
+                "num_hidden_layers": num_layers,
+                "vocab_size": vocab_pad,
+                "unpadded_vocab_size": vocab_eff,
+                "num_attention_heads": h_q,
+                "num_key_value_heads": h_kv,
+                "head_dim": hd,
+                "d_rel": d_rel,
+                "rel_extent": 16,
+                "log_scaling_n_floor": 2,
+                "log_scaling_alpha": 0.12,
+                "rms_norm_eps": 1e-6,
+                "qk_l2_clip_threshold": 22.627416997969522,
+                "rel_l2_clip_threshold": 8.0,
+                "local_layer_ids": [0, 2, 3, 4],
+                "sconv_kernel_size": 4,
+                "final_logit_softcapping": 30.0,
+                "sliding_window_size": 16,
+                "n_layers_per_attn_res_block": 2,
+                "attn_res_normalize_values": true,
+                "n_routed_experts": num_experts,
+                "num_experts_per_tok": top_k,
+                "intermediate_size": inter,
+                "mlp_gate_softcap": 4.0,
+                "mlp_up_softcap": 25.0,
+                "route_scale": 8.0,
+                "use_gate_bias": true,
+                "loop_config": {
+                    "core_start": 2,
+                    "core_end": 4,
+                    "num_passes": 3,
+                    "gate_rank": gate_rank,
+                    "is_varloop": false
+                }
+            }
+        });
+        if matches!(prec, SyntheticPrecision::Q4G64) {
+            cfg_doc["quantization"] = json!({"mode": "affine", "bits": 4, "group_size": 64});
+        }
+        std::fs::write(dir.join("config.json"), cfg_doc.to_string()).unwrap();
+
+        let mut rng = SplitMix64::new(seed);
+        let mut shard0 = ShardWriter::new();
+        let mut shard1 = ShardWriter::new();
+        let mut first_shard1_key: Option<String> = None;
+
+        let w_scale = 1.0 / (d as f32).sqrt();
+        let q_dim = h_q * hd;
+        let kv_dim = h_kv * hd;
+        let r_dim = h_q * d_rel;
+
+        let add_lin2d = |sw: &mut ShardWriter,
+                         base: &str,
+                         out_f: usize,
+                         in_f: usize,
+                         rng: &mut SplitMix64,
+                         sc: f32| {
+            match prec {
+                SyntheticPrecision::Q4G64 if in_f.is_multiple_of(64) => {
+                    sw.add_q4_2d(base, out_f, in_f, rng, sc);
+                }
+                SyntheticPrecision::F32 => {
+                    sw.add_f32(&format!("{base}.weight"), &[out_f, in_f], rng, sc);
+                }
+                _ => {
+                    sw.add_bf16(&format!("{base}.weight"), &[out_f, in_f], rng, sc);
+                }
+            }
+        };
+
+        add_lin2d(
+            &mut shard0,
+            "model.language_model.embed_tokens",
+            vocab_pad,
+            d,
+            &mut rng,
+            0.4,
+        );
+        shard0.add_norm("model.language_model.embed_norm.weight", d, &mut rng);
+        shard0.add_norm("model.language_model.norm.weight", d, &mut rng);
+        add_lin2d(&mut shard0, "lm_head", vocab_pad, d, &mut rng, w_scale);
+        shard0.add_f32(
+            "model.language_model.final_input.query",
+            &[d],
+            &mut rng,
+            0.4,
+        );
+        shard0.add_f32(
+            "model.language_model.message_input.query",
+            &[2, 4, d],
+            &mut rng,
+            0.4,
+        );
+
+        for l in 0..num_layers {
+            let local = matches!(l, 0 | 2 | 3 | 4);
+            let p = format!("model.language_model.layers.{l}");
+            if local {
+                shard0.add_norm(&format!("{p}.input_layernorm.weight"), d, &mut rng);
+                if l > 0 {
+                    shard0.add_f32(&format!("{p}.attention_input.query"), &[d], &mut rng, 0.4);
+                }
+                shard0.add_bf16(
+                    &format!("{p}.self_attn.k_sconv.conv1d.weight"),
+                    &[kv_dim, 4, 1],
+                    &mut rng,
+                    0.45,
+                );
+                shard0.add_bf16(
+                    &format!("{p}.self_attn.v_sconv.conv1d.weight"),
+                    &[kv_dim, 4, 1],
+                    &mut rng,
+                    0.45,
+                );
+            } else {
+                shard0.add_norm(&format!("{p}.q_input_layernorm.weight"), d, &mut rng);
+                shard0.add_norm(&format!("{p}.k_input_layernorm.weight"), d, &mut rng);
+                shard0.add_norm(&format!("{p}.v_input_layernorm.weight"), d, &mut rng);
+                shard0.add_f32(
+                    &format!("{p}.attention_input.query"),
+                    &[3, d],
+                    &mut rng,
+                    0.4,
+                );
+                shard0.add_bf16(
+                    &format!("{p}.self_attn.k_sconv.static_weight"),
+                    &[4, kv_dim],
+                    &mut rng,
+                    0.45,
+                );
+                add_lin2d(
+                    &mut shard0,
+                    &format!("{p}.self_attn.k_sconv.weight_proj"),
+                    h_kv * 4,
+                    d,
+                    &mut rng,
+                    w_scale,
+                );
+                shard0.add_bf16(
+                    &format!("{p}.self_attn.v_sconv.static_weight"),
+                    &[4, kv_dim],
+                    &mut rng,
+                    0.45,
+                );
+                add_lin2d(
+                    &mut shard0,
+                    &format!("{p}.self_attn.v_sconv.weight_proj"),
+                    h_kv * 4,
+                    d,
+                    &mut rng,
+                    w_scale,
+                );
+            }
+
+            shard0.add_f32(&format!("{p}.mlp_input.query"), &[d], &mut rng, 0.4);
+            add_lin2d(
+                &mut shard0,
+                &format!("{p}.self_attn.q_proj"),
+                q_dim,
+                d,
+                &mut rng,
+                w_scale,
+            );
+            add_lin2d(
+                &mut shard0,
+                &format!("{p}.self_attn.k_proj"),
+                kv_dim,
+                d,
+                &mut rng,
+                w_scale,
+            );
+            add_lin2d(
+                &mut shard0,
+                &format!("{p}.self_attn.v_proj"),
+                kv_dim,
+                d,
+                &mut rng,
+                w_scale,
+            );
+            add_lin2d(
+                &mut shard0,
+                &format!("{p}.self_attn.r_proj"),
+                r_dim,
+                d,
+                &mut rng,
+                w_scale,
+            );
+            add_lin2d(
+                &mut shard0,
+                &format!("{p}.self_attn.sink_proj"),
+                h_q,
+                d,
+                &mut rng,
+                w_scale,
+            );
+            add_lin2d(
+                &mut shard0,
+                &format!("{p}.self_attn.gate_proj"),
+                q_dim,
+                d,
+                &mut rng,
+                w_scale,
+            );
+            add_lin2d(
+                &mut shard0,
+                &format!("{p}.self_attn.o_proj"),
+                d,
+                q_dim,
+                &mut rng,
+                w_scale,
+            );
+
+            shard0.add_norm(&format!("{p}.self_attn.q_l2_clip.scale"), q_dim, &mut rng);
+            shard0.add_norm(&format!("{p}.self_attn.rel_l2_clip.scale"), r_dim, &mut rng);
+            shard0.add_bf16(
+                &format!("{p}.self_attn.rel_logits_proj.proj"),
+                &[d_rel, 16],
+                &mut rng,
+                0.3,
+            );
+            shard0.add_bf16(
+                &format!("{p}.post_attention_convolution.conv1d.weight"),
+                &[d, 4, 1],
+                &mut rng,
+                0.45,
+            );
+            shard0.add_bf16(
+                &format!("{p}.post_mlp_convolution.conv1d.weight"),
+                &[d, 4, 1],
+                &mut rng,
+                0.45,
+            );
+            shard0.add_norm(&format!("{p}.post_attention_layernorm.weight"), d, &mut rng);
+            shard0.add_f32(
+                &format!("{p}.mlp.gate.weight"),
+                &[num_experts, d],
+                &mut rng,
+                w_scale,
+            );
+            shard0.add_f32(
+                &format!("{p}.mlp.gate.e_score_correction_bias"),
+                &[num_experts],
+                &mut rng,
+                0.12,
+            );
+
+            let down_sc = 1.0 / (inter as f32).sqrt();
+            if split_cross_shard {
+                // Place `gate_proj` in shard 1 (with `mod 16 == 9` unaligned offsets) and
+                // `up_proj` + `down_proj` in shard 0 so every layer spans two shards!
+                let sw_base = format!("{p}.mlp.switch_mlp");
+                let gate_base = format!("{sw_base}.gate_proj");
+                let up_base = format!("{sw_base}.up_proj");
+                let down_base = format!("{sw_base}.down_proj");
+                if first_shard1_key.is_none() {
+                    first_shard1_key = Some(format!("{gate_base}.weight"));
+                }
+                match prec {
+                    SyntheticPrecision::Q4G64 => {
+                        shard1.add_q4_3d(&gate_base, num_experts, inter, d, &mut rng, w_scale);
+                        shard0.add_q4_3d(&up_base, num_experts, inter, d, &mut rng, w_scale);
+                        shard0.add_q4_3d(&down_base, num_experts, d, inter, &mut rng, down_sc);
+                    }
+                    SyntheticPrecision::Bf16 => {
+                        shard1.add_bf16(
+                            &format!("{gate_base}.weight"),
+                            &[num_experts, inter, d],
+                            &mut rng,
+                            w_scale,
+                        );
+                        shard0.add_bf16(
+                            &format!("{up_base}.weight"),
+                            &[num_experts, inter, d],
+                            &mut rng,
+                            w_scale,
+                        );
+                        shard0.add_bf16(
+                            &format!("{down_base}.weight"),
+                            &[num_experts, d, inter],
+                            &mut rng,
+                            down_sc,
+                        );
+                    }
+                    SyntheticPrecision::F32 => {
+                        shard1.add_f32(
+                            &format!("{gate_base}.weight"),
+                            &[num_experts, inter, d],
+                            &mut rng,
+                            w_scale,
+                        );
+                        shard0.add_f32(
+                            &format!("{up_base}.weight"),
+                            &[num_experts, inter, d],
+                            &mut rng,
+                            w_scale,
+                        );
+                        shard0.add_f32(
+                            &format!("{down_base}.weight"),
+                            &[num_experts, d, inter],
+                            &mut rng,
+                            down_sc,
+                        );
+                    }
+                }
+            } else {
+                let gu_base = format!("{p}.mlp.experts.gate_up_proj");
+                let dn_base = format!("{p}.mlp.experts.down_proj");
+                match prec {
+                    SyntheticPrecision::Q4G64 => {
+                        shard0.add_q4_3d(&gu_base, num_experts, 2 * inter, d, &mut rng, w_scale);
+                        shard0.add_q4_3d(&dn_base, num_experts, d, inter, &mut rng, down_sc);
+                    }
+                    SyntheticPrecision::Bf16 => {
+                        shard0.add_bf16(
+                            &format!("{gu_base}.weight"),
+                            &[num_experts, 2 * inter, d],
+                            &mut rng,
+                            w_scale,
+                        );
+                        shard0.add_bf16(
+                            &format!("{dn_base}.weight"),
+                            &[num_experts, d, inter],
+                            &mut rng,
+                            down_sc,
+                        );
+                    }
+                    SyntheticPrecision::F32 => {
+                        shard0.add_f32(
+                            &format!("{gu_base}.weight"),
+                            &[num_experts, 2 * inter, d],
+                            &mut rng,
+                            w_scale,
+                        );
+                        shard0.add_f32(
+                            &format!("{dn_base}.weight"),
+                            &[num_experts, d, inter],
+                            &mut rng,
+                            down_sc,
+                        );
+                    }
+                }
+            }
+
+            if (2..4).contains(&l) {
+                for role in [
+                    "q_message_gate",
+                    "k_message_gate",
+                    "v_message_gate",
+                    "mlp_message_gate",
+                ] {
+                    add_lin2d(
+                        &mut shard0,
+                        &format!("{p}.{role}.down_proj"),
+                        gate_rank,
+                        2 * d,
+                        &mut rng,
+                        w_scale,
+                    );
+                    match prec {
+                        SyntheticPrecision::F32 => {
+                            shard0.add_f32(
+                                &format!("{p}.{role}.forget_gate_proj.weight"),
+                                &[d, gate_rank],
+                                &mut rng,
+                                0.3,
+                            );
+                            shard0.add_f32(
+                                &format!("{p}.{role}.message_gate_proj.weight"),
+                                &[d, gate_rank],
+                                &mut rng,
+                                0.3,
+                            );
+                        }
+                        _ => {
+                            shard0.add_bf16(
+                                &format!("{p}.{role}.forget_gate_proj.weight"),
+                                &[d, gate_rank],
+                                &mut rng,
+                                0.3,
+                            );
+                            shard0.add_bf16(
+                                &format!("{p}.{role}.message_gate_proj.weight"),
+                                &[d, gate_rank],
+                                &mut rng,
+                                0.3,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if split_cross_shard {
+            let s0_name = "model-00001-of-00002.safetensors";
+            let s1_name = "model-00002-of-00002.safetensors";
+            let keys0 = shard0.write_with_mod16(&dir.join(s0_name), None);
+            let k1_ref = first_shard1_key.as_deref().unwrap();
+            let keys1 = shard1.write_with_mod16(&dir.join(s1_name), Some((k1_ref, 9)));
+            let mut wm = BTreeMap::new();
+            for k in keys0 {
+                wm.insert(k, s0_name.to_string());
+            }
+            for k in keys1 {
+                wm.insert(k, s1_name.to_string());
+            }
+            std::fs::write(
+                dir.join("model.safetensors.index.json"),
+                json!({ "weight_map": wm }).to_string(),
+            )
+            .unwrap();
+        } else {
+            let first_exp_key = match prec {
+                SyntheticPrecision::Q4G64 => {
+                    "model.language_model.layers.0.mlp.experts.gate_up_proj.weight"
+                }
+                _ => "model.language_model.layers.0.mlp.experts.gate_up_proj.weight",
+            };
+            shard0.write_with_mod16(&dir.join("model.safetensors"), Some((first_exp_key, 9)));
+        }
+
+        dir
+    }
+
+    fn has_metal_device() -> bool {
+        match Device::open(&required_loop_ops_kernels()) {
+            Ok(_) => true,
+            Err(GpuError::NoDevice) => false,
+            Err(err) => panic!("failed to open Metal device: {err}"),
+        }
+    }
+
+    fn small_kv_config() -> Inkling2KvConfig {
+        Inkling2KvConfig {
+            context_limit: 256,
+            global_pages: Some(16),
+            local_pages: Some(16),
+            ..Inkling2KvConfig::default()
+        }
+    }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b.iter())
+            .map(|(&x, &y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    fn argmax(logits: &[f32]) -> u32 {
+        logits
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(idx, _)| idx as u32)
+            .unwrap()
+    }
+
+    fn assert_logits_and_greedy_parity(got: &[f32], expected: &[f32], vocab_eff: usize, ctx: &str) {
+        let diff = max_abs_diff(got, expected);
+        assert!(
+            diff <= TOLERANCE_ABS,
+            "{ctx}: max_abs_diff={diff} exceeded {TOLERANCE_ABS}"
+        );
+        for (row, (g_row, e_row)) in got
+            .chunks_exact(vocab_eff)
+            .zip(expected.chunks_exact(vocab_eff))
+            .enumerate()
+        {
+            assert_eq!(
+                argmax(g_row),
+                argmax(e_row),
+                "{ctx}: greedy token mismatch at row {row} (max_abs_diff={diff})"
+            );
+        }
+    }
+
+    fn total_pinned_slots(model: &Inkling2Model) -> usize {
+        model.moe_stream.as_ref().map_or(0, |st| {
+            st.borrow()
+                .caches
+                .iter()
+                .map(|c| c.pinned_slot_count())
+                .sum()
+        })
+    }
+
+    fn verify_parity_and_budgets_for_checkpoint(
+        dir: &Path,
+        prec: SyntheticPrecision,
+        split_cross_shard: bool,
+        force_pread: bool,
+    ) {
+        let weights = Inkling2Weights::open(dir).unwrap();
+        let total_expert_bytes = weights.total_routed_expert_bytes().unwrap();
+        let max_split_bytes = weights.max_split_expert_staging_bytes().unwrap();
+        let staging_bytes = if max_split_bytes > 0 {
+            MoeSplitStagingBuffer::required_bytes(4, max_split_bytes).unwrap()
+        } else {
+            0
+        };
+        assert_eq!(split_cross_shard, staging_bytes > 0);
+
+        let kv_cfg = small_kv_config();
+        let (mut full_model, _) = Inkling2Model::open_with_options(
+            dir,
+            Inkling2OpenOptions::new().with_kv_config(kv_cfg),
+        )
+        .unwrap();
+        assert_eq!(
+            full_model.expert_residency_mode(),
+            ExpertResidencyMode::FullResident,
+            "Auto policy on large-RAM host must select FullResident"
+        );
+        assert!(full_model.moe_stream.is_none());
+
+        let v_eff = full_model.config().text.effective_vocab_size();
+        let bytes_per_layer_expert = total_expert_bytes / (6 * 20);
+        let min_pool_bytes = 6 * 4 * bytes_per_layer_expert;
+
+        // Fail-fast check when cap cannot fit minimum `top_k` slots + staging:
+        let too_small_cap = staging_bytes + min_pool_bytes - 1;
+        let err = match Inkling2Model::open_with_options(
+            dir,
+            Inkling2OpenOptions::new()
+                .with_kv_config(kv_cfg)
+                .with_residency_policy(ExpertResidencyPolicy::CappedBytes(too_small_cap)),
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("expected InsufficientUma when cap < min_required"),
+        };
+        assert!(
+            matches!(
+                err,
+                ModelError::MoeCache(MoeCacheError::InsufficientUma { .. })
+            ),
+            "expected MoeCacheError::InsufficientUma, got {err}"
+        );
+
+        let non_expert_gpu_bytes = full_model.resident_weight_bytes() - total_expert_bytes;
+
+        // Test 50%, 25%, and extreme `slots == top_k` thrash budgets!
+        let caps = [
+            ("50pct", staging_bytes + total_expert_bytes / 2),
+            ("25pct", staging_bytes + total_expert_bytes / 4),
+            ("slots_eq_topk", staging_bytes + min_pool_bytes),
+        ];
+
+        let act_formats: &[ActivationFormat] = match prec {
+            SyntheticPrecision::Q4G64 if !force_pread => {
+                &[ActivationFormat::Bf16, ActivationFormat::Int8]
+            }
+            _ => &[ActivationFormat::Bf16],
+        };
+
+        // Share a single `MetalIoTransport` (`MTLIOCommandQueue`) across the 3 residency tiers
+        // of the same synthetic checkpoint so multi-checkpoint unit test binaries stay well
+        // below macOS libdispatch's 90-thread `com.Metal.IOThreads` soft limit.
+        let mut reused_metal_tx: Option<AnyIoTransport> = None;
+
+        for (tier_idx, &(tier_label, cap)) in caps.iter().enumerate() {
+            let open_with_pread = force_pread || tier_idx > 0;
+            let (mut stream_model, _) = Inkling2Model::open_with_options(
+                dir,
+                Inkling2OpenOptions::new()
+                    .with_kv_config(kv_cfg)
+                    .with_residency_policy(ExpertResidencyPolicy::CappedBytes(cap))
+                    .with_pread_transport(open_with_pread),
+            )
+            .unwrap();
+            if !force_pread {
+                if let Some(metal_tx) = reused_metal_tx.take() {
+                    let mut st = stream_model.moe_stream.as_ref().unwrap().borrow_mut();
+                    st.transport = metal_tx;
+                    st.is_pread = false;
+                }
+            }
+
+            let plan = stream_model.residency_plan().clone();
+            assert!(plan.is_streamed());
+            let pool_plus_staging = stream_model
+                .moe_stream
+                .as_ref()
+                .unwrap()
+                .borrow()
+                .pool
+                .resident_bytes();
+            assert!(
+                pool_plus_staging <= cap,
+                "{tier_label}: pool + staging ({pool_plus_staging}) exceeded cap ({cap})"
+            );
+            assert_eq!(
+                stream_model.resident_weight_bytes(),
+                non_expert_gpu_bytes + pool_plus_staging,
+                "{tier_label}: resident_weight_bytes must report non_expert + pool + staging"
+            );
+            assert!(stream_model.resident_weight_bytes() < full_model.resident_weight_bytes());
+
+            if tier_label == "50pct" {
+                // Core looped layers [2, 3] (`visit_weight = 3`) must receive strictly more slots
+                // than single-visit prelude/coda layers [0, 1, 4, 5].
+                assert!(plan.layer_slots[2] > plan.layer_slots[0]);
+                assert!(plan.layer_slots[3] > plan.layer_slots[5]);
+            } else if tier_label == "slots_eq_topk" {
+                assert_eq!(plan.layer_slots, vec![4; 6]);
+            }
+
+            for &act_fmt in act_formats {
+                full_model.set_activation_format(act_fmt);
+                stream_model.set_activation_format(act_fmt);
+                let ctx = format!(
+                    "prec={prec:?} split={split_cross_shard} pread={force_pread} tier={tier_label} act={act_fmt:?}"
+                );
+
+                // 1. Multi-token prefill (`M = 32`) + greedy decode (`M = 1` x 6 steps):
+                let prompt32: Vec<u32> = (0..32).map(|i| ((i * 7 + 3) % v_eff) as u32).collect();
+                let mut sess_full = full_model
+                    .new_session_with_spec_capacity(SCONV_TREE_SPEC_CAPACITY)
+                    .unwrap();
+                let mut sess_stream = stream_model
+                    .new_session_with_spec_capacity(SCONV_TREE_SPEC_CAPACITY)
+                    .unwrap();
+
+                let logits_full_32 = full_model.prefill(&mut sess_full, &prompt32).unwrap();
+                let logits_stream_32 = stream_model.prefill(&mut sess_stream, &prompt32).unwrap();
+                assert_logits_and_greedy_parity(
+                    &logits_stream_32,
+                    &logits_full_32,
+                    v_eff,
+                    &format!("{ctx} prefill32"),
+                );
+
+                let mut next_tok = argmax(&logits_full_32[31 * v_eff..32 * v_eff]);
+                for step in 0..6 {
+                    let lf = full_model.decode_step(&mut sess_full, next_tok).unwrap();
+                    let ls = stream_model
+                        .decode_step(&mut sess_stream, next_tok)
+                        .unwrap();
+                    assert_logits_and_greedy_parity(
+                        &ls,
+                        &lf,
+                        v_eff,
+                        &format!("{ctx} decode_step={step}"),
+                    );
+                    next_tok = argmax(&lf);
+                }
+
+                // 2. Branching causal-tree verify (`forward_trees_with`) + `compact_accepted_tree`:
+                let tree_tokens = [
+                    next_tok,
+                    ((next_tok + 1) as usize % v_eff) as u32,
+                    ((next_tok + 2) as usize % v_eff) as u32,
+                    ((next_tok + 5) as usize % v_eff) as u32,
+                    ((next_tok + 7) as usize % v_eff) as u32,
+                    ((next_tok + 11) as usize % v_eff) as u32,
+                ];
+                let tree_parent = [-1i32, 0, 1, 0, 3, 1];
+                let snap_f = sess_full.snapshot_for_draft(tree_tokens.len());
+                let snap_s = sess_stream.snapshot_for_draft(tree_tokens.len());
+                let (tree_logits_f, tree_logits_s) = {
+                    let mut lane_f = [Inkling2TreeLane {
+                        session: &mut sess_full,
+                        tokens: &tree_tokens,
+                        parent: &tree_parent,
+                    }];
+                    full_model
+                        .forward_trees_with(&mut lane_f, |_, _| Ok(()))
+                        .unwrap();
+                    let tf = full_model
+                        .logits_buffer_rows(tree_tokens.len())
+                        .unwrap()
+                        .read_f32()
+                        .unwrap();
+
+                    let mut lane_s = [Inkling2TreeLane {
+                        session: &mut sess_stream,
+                        tokens: &tree_tokens,
+                        parent: &tree_parent,
+                    }];
+                    stream_model
+                        .forward_trees_with(&mut lane_s, |_, _| Ok(()))
+                        .unwrap();
+                    let ts = stream_model
+                        .logits_buffer_rows(tree_tokens.len())
+                        .unwrap()
+                        .read_f32()
+                        .unwrap();
+                    (tf, ts)
+                };
+                assert_logits_and_greedy_parity(
+                    &tree_logits_s,
+                    &tree_logits_f,
+                    v_eff,
+                    &format!("{ctx} forward_trees_with"),
+                );
+                assert_eq!(total_pinned_slots(&stream_model), 0);
+
+                // Compact non-contiguous accepted branch `[0, 3, 4]` and verify post-compaction decode!
+                let accepted = [0usize, 3, 4];
+                full_model
+                    .compact_accepted_tree(&mut sess_full, &snap_f, &accepted)
+                    .unwrap();
+                stream_model
+                    .compact_accepted_tree(&mut sess_stream, &snap_s, &accepted)
+                    .unwrap();
+                let post_tok = argmax(&tree_logits_f[4 * v_eff..5 * v_eff]);
+                let lf_post = full_model.decode_step(&mut sess_full, post_tok).unwrap();
+                let ls_post = stream_model
+                    .decode_step(&mut sess_stream, post_tok)
+                    .unwrap();
+                assert_logits_and_greedy_parity(
+                    &ls_post,
+                    &lf_post,
+                    v_eff,
+                    &format!("{ctx} post_tree_compact_decode"),
+                );
+
+                // 3. Wide prefill (`M = 64`) + intra-chunk `ShortConv` checkpoint staging & restore:
+                let prompt64: Vec<u32> = (0..64).map(|i| ((i * 11 + 5) % v_eff) as u32).collect();
+                let mut ckpt_sess_f = full_model.new_session().unwrap();
+                let mut ckpt_sess_s = stream_model.new_session().unwrap();
+                ckpt_sess_f.set_checkpoint_holdback_tokens(64);
+                ckpt_sess_s.set_checkpoint_holdback_tokens(64);
+
+                let (last_f, ckpts_f) = full_model
+                    .forward_visual_last_logit_with_checkpoints(
+                        &mut ckpt_sess_f,
+                        &prompt64,
+                        &[],
+                        &[32, 64],
+                    )
+                    .unwrap();
+                let (last_s, ckpts_s) = stream_model
+                    .forward_visual_last_logit_with_checkpoints(
+                        &mut ckpt_sess_s,
+                        &prompt64,
+                        &[],
+                        &[32, 64],
+                    )
+                    .unwrap();
+                assert_logits_and_greedy_parity(
+                    &last_s.read_f32().unwrap(),
+                    &last_f.read_f32().unwrap(),
+                    v_eff,
+                    &format!("{ctx} prefill64_last_logit"),
+                );
+
+                // Restore both sessions to the intra-chunk `seq_len = 32` checkpoint and decode!
+                let g_pages_f = ckpt_sess_f.export_global_pages(1).unwrap();
+                let (l_base_f, l_pages_f) = ckpt_sess_f.export_local_window_pages(32).unwrap();
+                let g_pages_s = ckpt_sess_s.export_global_pages(1).unwrap();
+                let (l_base_s, l_pages_s) = ckpt_sess_s.export_local_window_pages(32).unwrap();
+
+                let mut restored_f = full_model.new_session().unwrap();
+                let mut restored_s = stream_model.new_session().unwrap();
+                restored_f
+                    .restore_paged_prefix(
+                        &full_model,
+                        32,
+                        &g_pages_f,
+                        l_base_f,
+                        &l_pages_f,
+                        &ckpts_f[0],
+                    )
+                    .unwrap();
+                restored_s
+                    .restore_paged_prefix(
+                        &stream_model,
+                        32,
+                        &g_pages_s,
+                        l_base_s,
+                        &l_pages_s,
+                        &ckpts_s[0],
+                    )
+                    .unwrap();
+
+                let cont_tokens = [7u32, 13, 19];
+                let lf_restored = full_model.prefill(&mut restored_f, &cont_tokens).unwrap();
+                let ls_restored = stream_model.prefill(&mut restored_s, &cont_tokens).unwrap();
+                assert_logits_and_greedy_parity(
+                    &ls_restored,
+                    &lf_restored,
+                    v_eff,
+                    &format!("{ctx} restored_ckpt32_continuation"),
+                );
+            }
+
+            if !force_pread {
+                let dummy_pread =
+                    AnyIoTransport::Pread(PreadTransport::open(weights.shard_paths()).unwrap());
+                let mut st = stream_model.moe_stream.as_ref().unwrap().borrow_mut();
+                reused_metal_tx = Some(std::mem::replace(&mut st.transport, dummy_pread));
+            }
+        }
+    }
+
+    #[test]
+    fn streamed_moe_fused_and_split_cross_shard_parity_and_residency_caps() {
+        if !has_metal_device() {
+            return;
+        }
+
+        // 1. Fused single-shard (`mod 16 == 9` unaligned) across Q4G64 (Bf16 + Int8), BF16, and F32:
+        for (idx, prec) in [
+            SyntheticPrecision::Q4G64,
+            SyntheticPrecision::Bf16,
+            SyntheticPrecision::F32,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tag = format!("fused-{idx}");
+            let dir = write_synthetic_moe_checkpoint(&tag, prec, false, 0x5100 + idx as u64);
+            verify_parity_and_budgets_for_checkpoint(&dir, prec, false, false);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 2. Split `gate_proj`/`up_proj` cross-shard (`mod 16 == 9` unaligned) across Q4G64, BF16,
+        //    and F32 — including explicit `PreadTransport` 1-expert host interleave verification!
+        for (idx, prec) in [
+            SyntheticPrecision::Q4G64,
+            SyntheticPrecision::Bf16,
+            SyntheticPrecision::F32,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tag = format!("split-{idx}");
+            let dir = write_synthetic_moe_checkpoint(&tag, prec, true, 0x6200 + idx as u64);
+            verify_parity_and_budgets_for_checkpoint(&dir, prec, true, false);
+            verify_parity_and_budgets_for_checkpoint(&dir, prec, true, true);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn streamed_moe_mid_forward_io_error_releases_all_pins_and_recovers_cleanly() {
+        if !has_metal_device() {
+            return;
+        }
+
+        let dir = write_synthetic_moe_checkpoint(
+            "fault-recovery",
+            SyntheticPrecision::Q4G64,
+            true,
+            0x7300,
+        );
+        let weights = Inkling2Weights::open(&dir).unwrap();
+        let total_expert_bytes = weights.total_routed_expert_bytes().unwrap();
+        let max_split_bytes = weights.max_split_expert_staging_bytes().unwrap();
+        let staging_bytes = MoeSplitStagingBuffer::required_bytes(4, max_split_bytes).unwrap();
+        let cap = staging_bytes + total_expert_bytes / 4;
+
+        let kv_cfg = small_kv_config();
+        let (mut full_model, _) = Inkling2Model::open_with_options(
+            &dir,
+            Inkling2OpenOptions::new().with_kv_config(kv_cfg),
+        )
+        .unwrap();
+        let (mut stream_model, _) = Inkling2Model::open_with_options(
+            &dir,
+            Inkling2OpenOptions::new()
+                .with_kv_config(kv_cfg)
+                .with_residency_policy(ExpertResidencyPolicy::CappedBytes(cap)),
+        )
+        .unwrap();
+        let v_eff = full_model.config().text.effective_vocab_size();
+
+        // A. Inject mid-forward I/O failure on the 3rd transport batch (after Layers 0 and 1
+        //    have already loaded and pinned GPU slots in the same forward pass!).
+        stream_model
+            .moe_stream
+            .as_ref()
+            .unwrap()
+            .borrow_mut()
+            .fault_countdown = Some(2);
+        let mut bad_sess = stream_model.new_session().unwrap();
+        let err = stream_model
+            .prefill(&mut bad_sess, &[1, 5, 9, 13])
+            .expect_err("injected mid-forward I/O fault must fail");
+        assert!(
+            matches!(err, ModelError::Io(_)),
+            "expected ModelError::Io, got {err}"
+        );
+        assert_eq!(
+            total_pinned_slots(&stream_model),
+            0,
+            "all layer slot pins must be released after mid-forward IoError drain"
+        );
+        assert_eq!(
+            bad_sess.seq_len(),
+            0,
+            "failed forward must not advance session seq_len"
+        );
+
+        // B. Also inject a mid-forward I/O fault inside `forward_trees_with` (after Layer 0
+        //    pinned GPU slots), verify zero leaked pins, and confirm subsequent requests on the
+        //    SAME `MetalIoTransport` `stream_model` match `FullResident` 100%!
+        stream_model
+            .moe_stream
+            .as_ref()
+            .unwrap()
+            .borrow_mut()
+            .fault_countdown = Some(1);
+        let mut bad_tree_sess = stream_model
+            .new_session_with_spec_capacity(SCONV_TREE_SPEC_CAPACITY)
+            .unwrap();
+        let tree_err = {
+            let mut tree_lane = [Inkling2TreeLane {
+                session: &mut bad_tree_sess,
+                tokens: &[2, 4, 6],
+                parent: &[-1, 0, 0],
+            }];
+            stream_model
+                .forward_trees_with(&mut tree_lane, |_, _| Ok(()))
+                .expect_err("injected tree I/O fault must fail")
+        };
+        assert!(
+            matches!(tree_err, ModelError::Io(_)),
+            "expected ModelError::Io on tree fault, got {tree_err}"
+        );
+        assert_eq!(
+            total_pinned_slots(&stream_model),
+            0,
+            "forward_trees_with error exit must release all pins"
+        );
+
+        let prompt: Vec<u32> = (0..24).map(|i| ((i * 5 + 2) % v_eff) as u32).collect();
+        let mut sess_f = full_model.new_session().unwrap();
+        let mut sess_s = stream_model.new_session().unwrap();
+        let lf = full_model.prefill(&mut sess_f, &prompt).unwrap();
+        let ls = stream_model.prefill(&mut sess_s, &prompt).unwrap();
+        assert_logits_and_greedy_parity(&ls, &lf, v_eff, "post_metal_fault_recovery_prefill");
+
+        let tok = argmax(&lf[23 * v_eff..24 * v_eff]);
+        let df = full_model.decode_step(&mut sess_f, tok).unwrap();
+        let ds = stream_model.decode_step(&mut sess_s, tok).unwrap();
+        assert_logits_and_greedy_parity(&ds, &df, v_eff, "post_metal_fault_recovery_decode");
+        assert_eq!(total_pinned_slots(&stream_model), 0);
+
+        // C. Inject a real OS truncated-shard error on disk (`File::set_len(64)`) against
+        //    `PreadTransport`, verify `ModelError::Io` + zero leaked pins, restore the shard
+        //    bytes in place, and verify 100.0% parity on the subsequent request!
+        let (mut pread_model, _) = Inkling2Model::open_with_options(
+            &dir,
+            Inkling2OpenOptions::new()
+                .with_kv_config(kv_cfg)
+                .with_residency_policy(ExpertResidencyPolicy::CappedBytes(cap))
+                .with_pread_transport(true),
+        )
+        .unwrap();
+
+        let shard1_path = dir.join("model-00002-of-00002.safetensors");
+        let saved_shard1 = std::fs::read(&shard1_path).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&shard1_path)
+            .unwrap()
+            .set_len(64)
+            .unwrap();
+
+        let mut trunc_tree_sess = pread_model
+            .new_session_with_spec_capacity(SCONV_TREE_SPEC_CAPACITY)
+            .unwrap();
+        let trunc_err = {
+            let mut tree_lane = [Inkling2TreeLane {
+                session: &mut trunc_tree_sess,
+                tokens: &[2, 4, 6],
+                parent: &[-1, 0, 0],
+            }];
+            pread_model
+                .forward_trees_with(&mut tree_lane, |_, _| Ok(()))
+                .expect_err("truncated shard must fail with IoError")
+        };
+        assert!(
+            matches!(trunc_err, ModelError::Io(_)),
+            "expected ModelError::Io on truncated shard, got {trunc_err}"
+        );
+        assert_eq!(
+            total_pinned_slots(&pread_model),
+            0,
+            "PreadTransport truncated-shard error exit must release all pins"
+        );
+
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&shard1_path)
+                .unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(&saved_shard1).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        let mut sess_p = pread_model.new_session().unwrap();
+        let lp = pread_model.prefill(&mut sess_p, &prompt).unwrap();
+        assert_logits_and_greedy_parity(&lp, &lf, v_eff, "post_pread_trunc_recovery_prefill");
+        let dp = pread_model.decode_step(&mut sess_p, tok).unwrap();
+        assert_logits_and_greedy_parity(&dp, &df, v_eff, "post_pread_trunc_recovery_decode");
+        assert_eq!(total_pinned_slots(&pread_model), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

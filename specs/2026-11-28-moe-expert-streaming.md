@@ -274,7 +274,7 @@ Environment: local Apple M5 Max (`apple10 / metal4`, 64 GiB UMA) for development
       Acceptance: Add strictly additive `moe_scatter_wave_y_{f32,bf16}` (predicated on `wave_slot_ids[a] != SLOT_ABSENT`) and `moe_interleave_w13_slots` kernels in `nn_moe_grouped.metal`, leaving all `FullResident` GEMV/GEMM/router inner loops untouched. Add `wave_assign`-bounded partial-wave entrypoints in `moe.rs` so `moe_gather_x_half_*`, `encode_bf16_to_i8_g64`, and `moe_grouped_f32_*` never index `gp >= wave_assign`. Implement `MoeSlotPool` (per-layer `[slot_count, ...]` buffers, shared `K_stage` staging buffer, double-buffered `wave_topk_ids`, canonical `wave_expert_y`, identity `assign_to_grouped`, and `MTLSharedEvent` fence helpers) with zero `metal -> blocks` dependency. Update kernel manifest assertion in `test_inkling2_kernels.rs`; GPU tests pass vs FP64 CPU oracle across `Q4/Q5/Q6/Q8/BF16/F32`, 0-hit / 100%-hit / partial-wave / split-interleave, and negative control.
       Verify: `cargo test -p metal --lib moe_pool && cargo test -p metal --test test_inkling2_kernels && make lint && make verify`
 
-- [ ] **T5 · Wire `Streamed` MoE backend, hit/miss overlap, and wave-split execution in `Inkling2Model`**
+- [x] **T5 · Wire `Streamed` MoE backend, hit/miss overlap, and wave-split execution in `Inkling2Model`**
       Blocked by: T1, T2, T3, T4
       Owns: `crates/models/inkling2/src/model.rs`, `crates/models/inkling2/src/lib.rs`
       Gate: review
