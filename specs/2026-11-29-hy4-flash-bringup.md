@@ -1,6 +1,6 @@
 # Spec: Hy4-Flash (`hy_v4_flash`) Full Multimodal and DFly2 Bring-Up
 
-Status: Planned
+Status: Building
 Type: Feature
 
 ## Summary
@@ -165,21 +165,21 @@ pub fn encode_mla_attend_causal(
 
 ### Implementation Plan
 
-- [ ] **T1 · Reusable `ihc`/`engram` Blocks & 512-Expert Clamped-SwiGLU MoE Primitives**
+- [x] **T1 · Reusable `ihc`/`engram` Blocks & 512-Expert Clamped-SwiGLU MoE Primitives**
       Blocked by: None
       Owns: `crates/models/blocks/src/{ihc,engram,lib,moe_cache}.rs`, `crates/metal/kernels/nn_moe_grouped.metal`, `crates/metal/kernels/nn_linear_tensor.metal`, `crates/metal/src/nn/{loop_ops,moe,moe_pool,relpos_prefill,linear_dispatch}.rs`
       Gate: review
       Acceptance: Model-agnostic 4-stream iHC CPU reference, deterministic Engram N-gram hash + tree-aware parent hash + bounded Clock LRU + CPU reference, and additive `num_experts <= 512` (`top_k <= 16`) + `MoeActivationKind::ClampedSwiGlu { limit }` kernels across Apple8 & Apple10 with zero regression on existing `<= 256`-expert Inkling2 dispatch paths.
       Verify: `make build metallib && cargo test -p blocks && cargo test -p metal --lib moe && cargo test -p inkling2 && make verify`
 
-- [ ] **T2 · Model-Agnostic Absorbed MLA, Trailing Interleaved RoPE/3D MRoPE, DSA IndexPool & iHC/Engram Metal Kernels**
+- [x] **T2 · Model-Agnostic Absorbed MLA, Trailing Interleaved RoPE/3D MRoPE, DSA IndexPool & iHC/Engram Metal Kernels**
       Blocked by: None
       Owns: `crates/metal/kernels/nn_mla.{metal,family}`, `crates/metal/kernels/nn_mla_tensor.{metal,family,tensor}`, `crates/metal/kernels/nn_dsa_indexer.{metal,family}`, `crates/metal/kernels/nn_ihc_engram.{metal,family}`, `crates/metal/src/nn/{mla,dsa,ihc_engram}.rs`, `crates/metal/src/nn.rs`, `crates/metal/src/metallib.rs`, `crates/metal/tests/test_mla_dsa_kernels.rs`
       Gate: review
       Acceptance: Zero-warning `genie.metallib` (Apple8) + `genie-tensor.metallib` (Apple10+); isolated GPU parity vs FP64/FP32 CPU references for causal/SWA-ring/sparse/Tree-8 MLA with deferred learnable sink, trailing interleaved RoPE/3D MRoPE, Compressed IndexPool (`idx_store`, `idx_pool`, `idx_q_rope`, `idx_score`, 4-pass radix `idx_select`, `idx_compact_kv_ivg`), iHC 4-stream, and Engram apply, plus negative controls rejecting corrupted inputs.
       Verify: `make build metallib && cargo clippy -p metal --all-targets -- -D warnings && cargo test -p metal --test test_mla_dsa_kernels && make verify`
 
-- [ ] **T3 · `crates/models/hy4_flash` Scaffold, Config/DFly/Engram/Vision Parsers, Zero-Copy Loader, NVMe Engram Reader & Chat Framing**
+- [x] **T3 · `crates/models/hy4_flash` Scaffold, Config/DFly/Engram/Vision Parsers, Zero-Copy Loader, NVMe Engram Reader & Chat Framing**
       Blocked by: None
       Owns: `Cargo.toml`, `crates/models/hy4_flash/Cargo.toml`, `crates/models/hy4_flash/src/{lib,config,mmap,weights,engram,chat}.rs`
       Acceptance: Strict parsing of `hy_v4_flash` `config.json`, `generation_config.json`, `dfly/config.json`, `engram-store.json`, and `vision_config`; zero-copy `mmap` loader (`#![forbid(unsafe_code)]` outside `mmap.rs`) supporting `Q8G64`/`Q4G64`/`BF16`/`F32`/`I32` with separate `non_expert`, `routed_expert`, `vision`, and `engram_disk` byte accounting; `F_NOCACHE` `pread` Engram row reader + Clock LRU + prefetch; `chat_template.jinja` framing + failure-path unit tests.
