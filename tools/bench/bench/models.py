@@ -200,6 +200,13 @@ def ensure_mlx(config: BenchConfig, model: ModelSpec) -> Path:
         return cached
 
     dest = config.paths.model_format_dir("mlx", model.key)
+    if not model.mlx_repo:
+        if config.dry_run:
+            return dest
+        raise RuntimeError(
+            f"No upstream mlx_repo configured for {model.key}; "
+            f"pass --model-dir genie=/path/to/{model.key}."
+        )
     cli = _hf_cli(dry_run=config.dry_run)
     if cli is None:
         raise RuntimeError(
@@ -485,8 +492,9 @@ def prepare_models(
 def prepare_drafts(
     config: BenchConfig,
     model: ModelSpec | None = None,
+    model_paths: dict[str, Path | None] | None = None,
 ) -> dict[str, Path | None]:
-    """Ensure DFlash2 drafters needed by selected engines and `speculative_mode` are cached."""
+    """Ensure DFlash2 / DFly2 drafters needed by selected engines and `speculative_mode` are cached."""
 
     active_model = model or config.model
     resolved: dict[str, Path | None] = {}
@@ -529,6 +537,14 @@ def prepare_drafts(
                 print(f"[models] reuse cached Genie DFlash2 FP8 drafter: {cached_fp8}")
                 resolved[engine] = cached_fp8
                 continue
+            if active_model.bundled_speculator_subdir and model_paths is not None:
+                mpath = model_paths.get(engine)
+                if mpath is not None:
+                    bundled = mpath / active_model.bundled_speculator_subdir
+                    if config.dry_run or is_dflash2_dir_ready(bundled):
+                        print(f"[models] reuse bundled {active_model.speculator_label} drafter: {bundled}")
+                        resolved[engine] = bundled
+                        continue
 
         draft_fmt = repo_meta.draft_format
         if draft_fmt in memo_by_fmt:

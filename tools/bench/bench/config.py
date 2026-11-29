@@ -47,6 +47,10 @@ class ModelSpec:
     dflash2_gguf_repo: str = ""
     dflash2_gguf_file: str = ""
     dflash2_bf16_repo: str = ""
+    # Bundled speculator subdirectory inside target checkpoint (e.g. "dfly" for hy_v4_flash)
+    bundled_speculator_subdir: str = ""
+    # Speculative variant label used in arm names and tables ("dflash2" or "dfly2")
+    speculator_label: str = "dflash2"
     # Model-specific unsupported engines / DFlash2 modes (`(engine, reason)` pairs)
     unsupported_engines: tuple[tuple[str, str], ...] = ()
     unsupported_dflash2_engines: tuple[tuple[str, str], ...] = ()
@@ -137,6 +141,40 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
             (
                 "llama.cpp",
                 "llama.cpp does not support DFlash2 speculative decoding on inkling2_loop",
+            ),
+        ),
+    ),
+    "hy4-flash": ModelSpec(
+        key="hy4-flash",
+        display_name="Hy4-Flash (MLX Q4s)",
+        gguf_repo="",
+        gguf_file="",
+        mmproj_file="",
+        mlx_repo="inferencerlabs/Hy4-flash-MLX-Q4s",
+        base_repo="tencent/Hy4-flash",
+        uzu_model_id="",
+        splash_model="",
+        dflash2_genie_repo="inferencerlabs/Hy4-flash-MLX-Q4s",
+        dflash2_genie_subdir="dfly",
+        bundled_speculator_subdir="dfly",
+        speculator_label="dfly2",
+        unsupported_engines=(
+            (
+                "llama.cpp",
+                "llama.cpp does not support hy_v4_flash architecture (MLA + DSA + Engram)",
+            ),
+            (
+                "mlx-lm",
+                "mlx-lm does not support hy_v4_flash architecture (Engram + DFly2)",
+            ),
+            (
+                "mlx-dspark",
+                "mlx-dspark does not support hy_v4_flash architecture or DFly2",
+            ),
+            ("uzu", "uzu does not support hy_v4_flash architecture"),
+            (
+                "splash",
+                "splash does not support hy_v4_flash architecture (Engram + DFly2)",
             ),
         ),
     ),

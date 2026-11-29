@@ -120,7 +120,7 @@ def compute_dflash2_comparisons(results: list[dict]) -> list[dict]:
 
         baseline_row = next((r for r in rows if r.get("variant", "baseline") == "baseline"), None)
         dflash2_row = next(
-            (r for r in rows if r.get("variant") in ("dflash2", "dflash2 (always-on)")),
+            (r for r in rows if r.get("variant") in ("dflash2", "dfly2", "dflash2 (always-on)")),
             None,
         )
         bundled_row = next((r for r in rows if r.get("variant") == "bundled-speculator"), None)
@@ -267,7 +267,7 @@ def _render_model_table(
         mode = _row_mode(row)
         comp = comp_map.get((str(row.get("model") or ""), str(row.get("engine") or "")))
         speedup_str = "—"
-        if row.get("variant") == "dflash2" and comp is not None:
+        if row.get("variant") in ("dflash2", "dfly2") and comp is not None:
             speedup_str = _format_speedup_cell(comp["decode_speedup_x"], comp["decode_speedup_pct"])
 
         lines.append(

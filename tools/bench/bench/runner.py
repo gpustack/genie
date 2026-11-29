@@ -196,6 +196,16 @@ def plan_arms(
                 continue
 
         if cap == "toggleable":
+            spec_label = model.speculator_label or "dflash2"
+            spec_pretty = "DFly2" if spec_label == "dfly2" else "DFlash2"
+            if dpath is None and model.bundled_speculator_subdir:
+                bundled = mpath / model.bundled_speculator_subdir
+                if config.dry_run or (
+                    bundled.is_dir()
+                    and (bundled / "config.json").is_file()
+                    and any(bundled.glob("*.safetensors"))
+                ):
+                    dpath = bundled
             if spec_mode in ("off", "both"):
                 arms.append(
                     BenchArm(
@@ -212,8 +222,8 @@ def plan_arms(
                     arms.append(
                         BenchArm(
                             engine=engine,
-                            variant="dflash2",
-                            display_name=f"{engine}+dflash2",
+                            variant=spec_label,
+                            display_name=f"{engine}+{spec_label}",
                             dflash2=True,
                             model_path=mpath,
                             draft_path=dpath,
@@ -223,14 +233,14 @@ def plan_arms(
                     arms.append(
                         BenchArm(
                             engine=engine,
-                            variant="dflash2",
-                            display_name=f"{engine}+dflash2",
+                            variant=spec_label,
+                            display_name=f"{engine}+{spec_label}",
                             dflash2=True,
                             model_path=mpath,
                             draft_path=None,
                             skip_reason=(
                                 model.unsupported_dflash2_reason(engine)
-                                or f"no DFlash2 drafter configured for {model.key}"
+                                or f"no {spec_pretty} drafter configured for {model.key}"
                             ),
                         )
                     )
@@ -553,18 +563,19 @@ def describe_arm_alignment(
     """Summarize resolved precision, acceleration, cache, and concurrency alignment."""
 
     is_inkling2 = model_key == "inkling-2-mini"
+    is_sparse_moe = model_key in ("inkling-2-mini", "hy4-flash")
     max_conc = max(config.concurrencies) if config.concurrencies else config.concurrency
     prefix_str = "on" if prefix_cache else "off"
 
     if engine_name == "genie":
         kv = config.genie_kv_format or "bf16"
         act = config.genie_activation_format or "bf16"
-        cached_state = "n/a" if is_inkling2 else (config.genie_cached_state_format or "exact")
-        state_desc = "n/a" if is_inkling2 else f"fp32 live / {cached_state} cached"
+        cached_state = "n/a" if is_sparse_moe else (config.genie_cached_state_format or "exact")
+        state_desc = "n/a" if is_sparse_moe else f"fp32 live / {cached_state} cached"
         ane = (
             "off (--no-ane-accelerate)"
             if config.genie_no_ane_accelerate
-            else ("off (sparse-MoE)" if is_inkling2 else "auto (Apple9+ Roofline)")
+            else ("off (sparse-MoE)" if is_sparse_moe else "auto (Apple9+ Roofline)")
         )
         conc = str(max(1, min(max_conc, 8))) if config.align_concurrency else "default (8)"
         if kv == "bf16" and act == "bf16" and cached_state in ("exact", "n/a"):
@@ -574,12 +585,12 @@ def describe_arm_alignment(
         elif kv == "int8" and act == "int8" and cached_state in ("int8", "n/a"):
             basis = (
                 "splash config (int8 KV / int8 W4A8 act)"
-                if is_inkling2
+                if is_sparse_moe
                 else "splash config (int8 KV / int8 W4A8 act / int8 cached state)"
             )
         else:
             parts = [f"{kv} KV", f"{act} act"]
-            if not is_inkling2:
+            if not is_sparse_moe:
                 parts.append(f"{cached_state} cached state")
             if config.genie_no_ane_accelerate:
                 parts.append("GPU-only")
