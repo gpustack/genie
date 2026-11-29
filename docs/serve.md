@@ -114,7 +114,7 @@ Non-CLI runtime environment variables are grouped by domain:
 | Domain | Variable | Effect |
 | --- | --- | --- |
 | `CACHE` | `GENIE_CACHE_DIR=<path>` | Override the cache directory (defaults to `$XDG_CACHE_HOME/genie` or `$HOME/.cache/genie`) |
-| `MOE` | `GENIE_EXPERT_CACHE_BYTES=<size>` | Synthetic byte cap (`4G`, `3500M`, `900MiB`, or raw bytes) on routed MoE expert slot pools + shared staging, forcing streamed mode below full residency |
+| `MOE` | `GENIE_EXPERT_CACHE_BYTES=<size>` | Synthetic byte cap (`4G`, `3500M`, `900MiB`, or raw bytes; all suffixes `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, `G`/`GB`/`GiB`, `T`/`TB`/`TiB` use binary multiples of 1024) on routed MoE expert slot pools + shared staging, forcing streamed mode below full residency |
 | `IO` | `GENIE_IO_TRANSPORT=<mode>` | NVMe shard transport for streamed MoE experts: `auto` (default, prefers `MTLIOCommandQueue`), `metal`, or `pread` (`F_NOCACHE` + `F_RDAHEAD=0` fallback) |
 | `ANE` | `GENIE_ANE_SHARE=<n>` | Units of intermediate channels the ANE prefill lane takes, in whole blocks of 512; unset takes the default share |
 | `KERNEL` | `GENIE_KERNEL_DISABLE=<list>` | Comma-separated tokens (`fused_mlp`, `q4_decode_pair`, `gdn_decode_opt`, `skinny_qmm`, `multirow_attn`, `decode_batch`) to disable optional kernel or batched-decode paths for A/B benchmarks |
@@ -267,7 +267,7 @@ genie generate --model-hf <owner/repo[/subdir][@rev]> --prompt <text> [--max-tok
 | `--kv-format <fmt>` | `bf16` | Full-attention KV cache precision (`bf16`, `int8`, or `fp32`) |
 | `--kv-pool-bytes <n>` | auto-sized | Explicit byte ceiling for the unified Metal physical KV page pool (`>= 1`) |
 | `--no-ane-accelerate` | off | Disable the startup-calibrated Neural Engine prefill lane below |
-| `--no-expert-streaming` | off | Opt out of automatic UMA-aware NVMe MoE expert streaming (`GENIE_NO_EXPERT_STREAMING=1`) |
+| `--no-expert-streaming` | off | Opt out of automatic UMA-aware NVMe MoE expert streaming (`GENIE_NO_EXPERT_STREAMING=1`; cannot be combined with `GENIE_EXPERT_CACHE_BYTES`) |
 | `--image <path>` | none | PNG, JPEG, or WebP file (repeatable, max 16 images) |
 | `--frames <directory>` | none | Directory of same-sized image frames sorted by filename byte order at 2 fps (repeatable) |
 

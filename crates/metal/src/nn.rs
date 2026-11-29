@@ -3311,7 +3311,9 @@ impl Encoder<'_> {
         let closed = {
             let mut open = self.open.borrow_mut();
             let Some(buffer) = open.take() else {
-                return Ok(());
+                return Err(GpuError::Encode(
+                    "cannot signal event on a closed encoder".to_string(),
+                ));
             };
             buffer.encoder.end_encoding();
             let as_event: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(event);

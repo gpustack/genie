@@ -88,6 +88,8 @@ pub enum IoError {
         /// Underlying device or timeout failure description.
         reason: String,
     },
+    /// Invalid transport configuration or environment variable value.
+    InvalidConfig(String),
     /// Host POSIX I/O failure.
     Io(std::io::Error),
     /// Device buffer or runtime failure.
@@ -134,6 +136,9 @@ impl fmt::Display for IoError {
                 formatter,
                 "I/O transfer failed with status {status}: {reason}"
             ),
+            Self::InvalidConfig(reason) => {
+                write!(formatter, "invalid I/O transport config: {reason}")
+            }
             Self::Io(error) => write!(formatter, "host I/O error: {error}"),
             Self::Gpu(error) => write!(formatter, "GPU buffer error: {error}"),
         }
@@ -150,7 +155,8 @@ impl std::error::Error for IoError {
             | Self::InvalidShardIndex { .. }
             | Self::RangeOutOfBounds { .. }
             | Self::BufferOutOfBounds { .. }
-            | Self::TransferFailed { .. } => None,
+            | Self::TransferFailed { .. }
+            | Self::InvalidConfig(_) => None,
         }
     }
 }
@@ -724,7 +730,7 @@ impl AnyIoTransport {
                     Err(error) => Err(error),
                 }
             }
-            Some(other) => Err(IoError::QueueCreate(format!(
+            Some(other) => Err(IoError::InvalidConfig(format!(
                 "unsupported {IO_TRANSPORT_ENV} value '{other}' (expected 'metal', 'pread', or 'auto')"
             ))),
         }
@@ -877,7 +883,7 @@ mod tests {
         assert_eq!(auto_pread.name(), "pread");
         assert!(matches!(
             AnyIoTransport::open_with_mode(&device, &shard_paths, Some("invalid_mode")),
-            Err(IoError::QueueCreate(_))
+            Err(IoError::InvalidConfig(_))
         ));
 
         for tx in [

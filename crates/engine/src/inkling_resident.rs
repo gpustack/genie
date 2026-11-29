@@ -568,11 +568,13 @@ impl InklingSpeculator {
         spec_cfg: &SpeculativeConfig,
         context_limit: usize,
         max_concurrency: usize,
+        preopened: Option<Drafter>,
     ) -> Result<Option<Self>, EngineError> {
         if spec_cfg.enablement == Enablement::Disabled {
             return Ok(None);
         }
-        let attempt = Self::try_open_and_attach(model, spec_cfg, context_limit, max_concurrency);
+        let attempt =
+            Self::try_open_and_attach(model, spec_cfg, context_limit, max_concurrency, preopened);
         match attempt {
             Ok(spec) => Ok(Some(spec)),
             Err(err) if spec_cfg.fail_open => {
@@ -592,9 +594,14 @@ impl InklingSpeculator {
         spec_cfg: &SpeculativeConfig,
         context_limit: usize,
         max_concurrency: usize,
+        preopened: Option<Drafter>,
     ) -> Result<Self, EngineError> {
-        let mut drafter =
-            Drafter::open(&spec_cfg.drafter).map_err(|e| EngineError::Model(e.to_string()))?;
+        let mut drafter = match preopened {
+            Some(d) => d,
+            None => {
+                Drafter::open(&spec_cfg.drafter).map_err(|e| EngineError::Model(e.to_string()))?
+            }
+        };
         let dcfg = drafter.config().clone();
         let tcfg = &model.config().text;
 
@@ -3402,7 +3409,7 @@ pub(crate) struct InklingResident {
     speculative_batch_steps: usize,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn load_inkling_with_pressure(
     directory: &Path,
     config: &EngineConfig,
@@ -3426,7 +3433,7 @@ pub(crate) fn load_inkling_with_pressure_and_options(
     Ok(Box::new(resident))
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn load_inkling_resident(
     directory: &Path,
     config: &EngineConfig,
@@ -3565,16 +3572,31 @@ pub(crate) fn load_inkling_resident_with_options(
         });
     }
 
-    let drafter_reserve_bytes = config
+    let mut preopened_drafter: Option<Drafter> = None;
+    let mut drafter_reserve_bytes = 0usize;
+    let mut skip_speculator = false;
+    if let Some(scfg) = config
         .speculative
         .as_ref()
-        .filter(|scfg| scfg.enablement != Enablement::Disabled)
-        .and_then(|scfg| {
-            Drafter::open(&scfg.drafter)
-                .ok()
-                .and_then(|d| d.planned_resident_bytes().ok())
-        })
-        .unwrap_or(0);
+        .filter(|s| s.enablement != Enablement::Disabled)
+    {
+        match Drafter::open(&scfg.drafter)
+            .and_then(|d| d.planned_resident_bytes().map(|bytes| (d, bytes)))
+        {
+            Ok((drafter, bytes)) => {
+                drafter_reserve_bytes = bytes;
+                preopened_drafter = Some(drafter);
+            }
+            Err(err) if scfg.fail_open => {
+                eprintln!(
+                    "genie: speculative drafter skipped ({}): {err}",
+                    scfg.drafter.display()
+                );
+                skip_speculator = true;
+            }
+            Err(err) => return Err(EngineError::Model(err.to_string())),
+        }
+    }
     let extra_kernels = inkling_device_kernels();
     let (mut model, weight_identity) = Inkling2Model::open_with_options(
         directory,
@@ -3597,14 +3619,19 @@ pub(crate) fn load_inkling_resident_with_options(
     let initial_sampler = Sampler::new(model.device(), vocab_eff)
         .map_err(|err| EngineError::Device(err.to_string()))?;
 
-    let speculator = match &config.speculative {
-        Some(spec_cfg) => InklingSpeculator::open_and_attach(
-            &mut model,
-            spec_cfg,
-            config.context,
-            config.max_concurrency,
-        )?,
-        None => None,
+    let speculator = if skip_speculator {
+        None
+    } else {
+        match &config.speculative {
+            Some(spec_cfg) => InklingSpeculator::open_and_attach(
+                &mut model,
+                spec_cfg,
+                config.context,
+                config.max_concurrency,
+                preopened_drafter,
+            )?,
+            None => None,
+        }
     };
     let mut free_spec_lanes = Vec::new();
     if let Some(spec) = &speculator {
@@ -3716,10 +3743,6 @@ pub(crate) fn load_inkling_resident_with_options(
         },
         None => crate::startup_log::PrefixCacheSummary::Off,
     };
-    let total_routed_experts = inkling_cfg
-        .text
-        .num_hidden_layers
-        .saturating_mul(inkling_cfg.text.n_routed_experts);
     crate::startup_log::StartupEntryLog {
         device: crate::startup_log::DeviceSummary::from_device(model.device()),
         model: crate::startup_log::ModelSummary {
@@ -3735,10 +3758,7 @@ pub(crate) fn load_inkling_resident_with_options(
         },
         prefill_acceleration: crate::startup_log::PrefillAccelerationSummary::gpu_non_dense(),
         experts: Some(
-            crate::startup_log::ExpertResidencySummary::from_residency_plan(
-                model.residency_plan(),
-                total_routed_experts,
-            ),
+            crate::startup_log::ExpertResidencySummary::from_residency_plan(model.residency_plan()),
         ),
         speculative: speculative_summary,
         prefix_cache: prefix_cache_summary,

@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Zero-download inspector for Hugging Face or local MLX/safetensors checkpoints.
+"""Metadata-only inspector for Hugging Face or local MLX/safetensors checkpoints.
+
+Fetches only config JSONs and bounded safetensors header byte ranges from
+Hugging Face (no weight payloads are downloaded); local directories are
+inspected in place.
 
 Usage:
     python3 .agents/skills/genie-model-bringup/scripts/inspect_hf_model.py <hf-owner/repo | local_dir>
@@ -13,10 +17,12 @@ import os
 import pathlib
 import struct
 import sys
+import urllib.error
 import urllib.request
 from typing import Any
 
 USER_AGENT = "genie-model-bringup-inspector/1.0"
+DEFAULT_MAX_JSON_BYTES = 8 * 1024 * 1024
 KEY_CONFIG_FIELDS = (
     "model_type",
     "architectures",
@@ -56,7 +62,12 @@ KEY_CONFIG_FIELDS = (
 )
 
 
-def _http_get(url: str, headers: dict[str, str] | None = None) -> bytes:
+def _http_get(
+    url: str,
+    headers: dict[str, str] | None = None,
+    max_bytes: int | None = DEFAULT_MAX_JSON_BYTES,
+    require_partial: bool = False,
+) -> bytes:
     req_headers = {"User-Agent": USER_AGENT}
     token = os.environ.get("HF_TOKEN")
     if token:
@@ -65,7 +76,22 @@ def _http_get(url: str, headers: dict[str, str] | None = None) -> bytes:
         req_headers.update(headers)
     req = urllib.request.Request(url, headers=req_headers)
     with urllib.request.urlopen(req, timeout=25) as resp:
+        if require_partial and resp.status != 206:
+            # Bound the read even if a proxy/CDN ignores Range and returns 200.
+            if max_bytes is None:
+                raise RuntimeError(
+                    f"expected HTTP 206 Partial Content for range request, got {resp.status}"
+                )
+        if max_bytes is not None:
+            return resp.read(max_bytes)
         return resp.read()
+
+
+def _safe_size(path: pathlib.Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
 
 
 def _summarize_config(cfg: dict[str, Any], prefix: str = "") -> None:
@@ -91,12 +117,17 @@ def _summarize_config(cfg: dict[str, Any], prefix: str = "") -> None:
 
 def _read_safetensors_header_bytes(reader, total_limit: int = 2 * 1024 * 1024) -> dict[str, Any]:
     head = reader(0, 65536)
+    if len(head) < 8:
+        raise RuntimeError(f"short read: got {len(head)} bytes, need at least 8")
     hlen = struct.unpack("<Q", head[:8])[0]
     if hlen > total_limit:
-        raise RuntimeError(f"safetensors header too large: {hlen} bytes")
-    if hlen + 8 > len(head):
-        head = reader(0, hlen + 8)
-    return json.loads(head[8 : 8 + hlen].decode("utf-8"))
+        raise RuntimeError(f"safetensors header too large: {hlen} bytes (limit {total_limit})")
+    needed = hlen + 8
+    if needed > len(head):
+        head = reader(0, needed)
+    if len(head) < needed:
+        raise RuntimeError(f"short read: got {len(head)} bytes, needed {needed}")
+    return json.loads(head[8:needed].decode("utf-8"))
 
 
 def _print_header_sample(label: str, hdr: dict[str, Any], limit: int = 45) -> None:
@@ -118,29 +149,43 @@ def _print_header_sample(label: str, hdr: dict[str, Any], limit: int = 45) -> No
 
 def inspect_local(root: pathlib.Path) -> int:
     files = sorted(p for p in root.rglob("*") if p.is_file())
-    total_gib = sum(p.stat().st_size for p in files) / (1024**3)
+    total_gib = sum(_safe_size(p) for p in files) / (1024**3)
     print(f"Local dir: {root} | files={len(files)} | total={total_gib:.2f} GiB")
     cfg_path = root / "config.json"
     if cfg_path.is_file():
         print("\n=== config.json ===")
-        _summarize_config(json.loads(cfg_path.read_text(encoding="utf-8")))
+        try:
+            _summarize_config(json.loads(cfg_path.read_text(encoding="utf-8")))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"  [warn] failed to parse config.json: {exc}")
     for sub in ("speculator/config.json", "dfly/config.json", "engram-store.json"):
         p = root / sub
         if p.is_file():
             print(f"\n=== {sub} ===")
-            print(p.read_text(encoding="utf-8")[:1500])
+            try:
+                print(p.read_text(encoding="utf-8")[:1500])
+            except OSError as exc:
+                print(f"  [warn] failed to read {sub}: {exc}")
     st_files = [p for p in files if p.suffix == ".safetensors" and "engrams" not in p.parts]
     for st in st_files[:2]:
         def _read(off: int, ln: int, path: pathlib.Path = st) -> bytes:
             with path.open("rb") as f:
                 f.seek(off)
                 return f.read(ln)
-        _print_header_sample(str(st.relative_to(root)), _read_safetensors_header_bytes(_read))
+
+        try:
+            _print_header_sample(str(st.relative_to(root)), _read_safetensors_header_bytes(_read))
+        except Exception as exc:
+            print(f"  [warn] skipped {st.relative_to(root)}: {exc}")
     return 0
 
 
 def inspect_hf(repo: str) -> int:
-    info = json.loads(_http_get(f"https://huggingface.co/api/models/{repo}?blobs=true"))
+    try:
+        info = json.loads(_http_get(f"https://huggingface.co/api/models/{repo}?blobs=true"))
+    except (urllib.error.HTTPError, urllib.error.URLError, json.JSONDecodeError, OSError) as exc:
+        print(f"error: failed to fetch HF metadata for {repo!r}: {exc}", file=sys.stderr)
+        return 1
     siblings = info.get("siblings", [])
     total_gib = sum(s.get("size") or 0 for s in siblings) / (1024**3)
     print(f"HF repo: {repo} | files={len(siblings)} | total={total_gib:.2f} GiB")
@@ -159,11 +204,17 @@ def inspect_hf(repo: str) -> int:
     names = {s.get("rfilename", "") for s in siblings}
     if "config.json" in names:
         print("\n=== config.json ===")
-        _summarize_config(json.loads(_http_get(f"{base}/config.json")))
+        try:
+            _summarize_config(json.loads(_http_get(f"{base}/config.json")))
+        except (urllib.error.HTTPError, urllib.error.URLError, json.JSONDecodeError, OSError) as exc:
+            print(f"  [warn] failed to fetch config.json: {exc}")
     for extra in ("speculator/config.json", "dfly/config.json", "engram-store.json"):
         if extra in names:
             print(f"\n=== {extra} ===")
-            print(_http_get(f"{base}/{extra}").decode("utf-8", errors="replace")[:1500])
+            try:
+                print(_http_get(f"{base}/{extra}").decode("utf-8", errors="replace")[:1500])
+            except (urllib.error.HTTPError, urllib.error.URLError, OSError) as exc:
+                print(f"  [warn] failed to fetch {extra}: {exc}")
 
     sample_shards = [
         fn
@@ -178,25 +229,32 @@ def inspect_hf(repo: str) -> int:
         if not fn.startswith(("dfly/", "speculator/")) and len(picked) < 3:
             picked.append(fn)
     for fn in picked:
-        def _range(off: int, ln: int, rfn: str = fn) -> bytes:
-            return _http_get(f"{base}/{rfn}", {"Range": f"bytes={off}-{off + ln - 1}"})
+        def _read(off: int, ln: int, name: str = fn) -> bytes:
+            end = off + ln - 1
+            return _http_get(
+                f"{base}/{name}",
+                headers={"Range": f"bytes={off}-{end}"},
+                max_bytes=ln,
+                require_partial=True,
+            )
+
         try:
-            _print_header_sample(fn, _read_safetensors_header_bytes(_range))
-        except Exception as exc:  # noqa: BLE001
-            print(f"  [warn] failed to read header of {fn}: {exc}")
+            _print_header_sample(fn, _read_safetensors_header_bytes(_read))
+        except Exception as exc:
+            print(f"  [warn] skipped {fn}: {exc}")
     return 0
 
 
-def main(argv: list[str]) -> int:
-    if len(argv) != 2 or argv[1] in ("-h", "--help"):
-        print(__doc__.strip())
-        return 1
-    target = argv[1]
-    local = pathlib.Path(target).expanduser()
-    if local.is_dir():
-        return inspect_local(local)
+def main() -> int:
+    if len(sys.argv) != 2:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    target = sys.argv[1]
+    path = pathlib.Path(target).expanduser()
+    if path.is_dir():
+        return inspect_local(path)
     return inspect_hf(target)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv))
+    raise SystemExit(main())

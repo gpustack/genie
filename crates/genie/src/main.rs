@@ -184,7 +184,8 @@ Environment variables:
     GENIE_CACHE_DIR          cache directory override
     GENIE_ANE_SHARE          ANE prefill channel share (blocks of 512)
     GENIE_EXPERT_CACHE_BYTES override routed MoE expert residency pool cap in
-                             bytes (supports B/K/M/G/T, KiB/MiB/GiB/TiB)
+                             bytes (B/K/KB/KiB, M/MB/MiB, G/GB/GiB, T/TB/TiB;
+                             all suffixes use binary multiples of 1024)
     GENIE_KERNEL_DISABLE     comma-separated kernel/path disable list
     GENIE_SPEC_FORCE         set to 1 to bypass the drafter memory gate
     GENIE_TRACE_PROBE        when set, log probe/timing/group trace to stderr
@@ -275,7 +276,9 @@ fn resolve_expert_residency_policy(
     let cache_bytes_env = cache_bytes_env.map(str::trim).filter(|s| !s.is_empty());
     if disable_expert_streaming && cache_bytes_env.is_some() {
         return Err(
-            "--no-expert-streaming cannot be combined with GENIE_EXPERT_CACHE_BYTES".to_string(),
+            "--no-expert-streaming cannot be combined with GENIE_EXPERT_CACHE_BYTES \
+             (unset GENIE_EXPERT_CACHE_BYTES or omit --no-expert-streaming)"
+                .to_string(),
         );
     }
     if disable_expert_streaming {
@@ -310,21 +313,23 @@ fn effective_moe_weight_bytes(
     match policy {
         inkling2::ExpertResidencyPolicy::ForceResident => (total_disk_bytes, false),
         inkling2::ExpertResidencyPolicy::CappedBytes(cap) => {
-            let cap_u64 = (cap as u64).min(total_expert_bytes);
-            (
-                non_expert_bytes.saturating_add(cap_u64),
-                cap_u64 < total_expert_bytes,
-            )
+            let cap_u64 = cap as u64;
+            let clamped_cap = if usable_uma_bytes > 0 {
+                cap_u64
+                    .min(usable_uma_bytes.saturating_sub(non_expert_bytes))
+                    .min(total_expert_bytes)
+            } else {
+                cap_u64.min(total_expert_bytes)
+            };
+            (non_expert_bytes.saturating_add(clamped_cap), true)
         }
         inkling2::ExpertResidencyPolicy::Auto => {
             if usable_uma_bytes == 0 {
                 return (total_disk_bytes, false);
             }
-            let reserves = (total_uma_bytes / 10)
-                .max(2 * GIB)
-                .saturating_add(512 * MIB);
-            let headroom_limit = usable_uma_bytes.saturating_sub(reserves);
-            if total_disk_bytes <= headroom_limit {
+            if non_expert_bytes <= usable_uma_bytes
+                && total_expert_bytes <= usable_uma_bytes.saturating_sub(non_expert_bytes)
+            {
                 return (total_disk_bytes, false);
             }
             if non_expert_bytes > usable_uma_bytes {
@@ -336,10 +341,7 @@ fn effective_moe_weight_bytes(
                 (usable_uma_bytes * 4) / 5
             };
             let streamed_ceiling = sixty_pct.min(usable_uma_bytes);
-            let planned_resident = streamed_ceiling
-                .saturating_sub(reserves)
-                .max(non_expert_bytes)
-                .min(total_disk_bytes);
+            let planned_resident = streamed_ceiling.max(non_expert_bytes).min(total_disk_bytes);
             (planned_resident, true)
         }
     }
@@ -574,27 +576,33 @@ fn probe_auto_context_input(
         } else {
             working_set_bytes.min(uma_three_quarters)
         };
-        let (model_weight_bytes, expert_streaming_expected) =
-            if expert_residency == inkling2::ExpertResidencyPolicy::ForceResident {
-                (disk_weight_bytes, false)
-            } else if let Ok(weights) = inkling2::Inkling2Weights::open(model_dir) {
-                match (
-                    weights.non_expert_weight_bytes(),
-                    weights.total_routed_expert_bytes(),
-                ) {
-                    (Ok(non_expert), Ok(total_expert)) => effective_moe_weight_bytes(
-                        disk_weight_bytes,
-                        non_expert as u64,
-                        total_expert as u64,
-                        usable_uma_bytes,
-                        total_uma_bytes,
-                        expert_residency,
-                    ),
-                    _ => (disk_weight_bytes, false),
+        let (model_weight_bytes, expert_streaming_expected) = if expert_residency
+            == inkling2::ExpertResidencyPolicy::ForceResident
+        {
+            (disk_weight_bytes, false)
+        } else {
+            match inkling2::Inkling2Weights::open(model_dir).and_then(|weights| {
+                let index = weights.build_expert_disk_index()?;
+                let total_expert = weights.total_routed_expert_bytes_from_index(&index)?;
+                let non_expert = weights.non_expert_weight_bytes_from_index(&index)?;
+                Ok((non_expert, total_expert))
+            }) {
+                Ok((non_expert, total_expert)) => effective_moe_weight_bytes(
+                    disk_weight_bytes,
+                    non_expert as u64,
+                    total_expert as u64,
+                    usable_uma_bytes,
+                    total_uma_bytes,
+                    expert_residency,
+                ),
+                Err(err) => {
+                    eprintln!(
+                            "genie: warning: could not inspect MoE expert spans for auto-context ({err}); budgeting full disk size"
+                        );
+                    (disk_weight_bytes, false)
                 }
-            } else {
-                (disk_weight_bytes, false)
-            };
+            }
+        };
         return Ok(AutoContextInput {
             total_uma_bytes,
             working_set_bytes,
@@ -1426,15 +1434,39 @@ fn generate_inkling2(
             }
         }
     }
-    let drafter_reserve_bytes = spec_config
+    let mut preopened_drafter: Option<(dflash2::Drafter, usize)> = None;
+    let mut drafter_reserve_bytes = 0usize;
+    let mut skip_drafter = false;
+    if let Some(scfg) = spec_config
         .as_ref()
-        .filter(|scfg| scfg.enablement != engine::Enablement::Disabled)
-        .and_then(|scfg| {
-            dflash2::Drafter::open(&scfg.drafter)
-                .ok()
-                .and_then(|d| d.planned_resident_bytes().ok())
-        })
-        .unwrap_or(0);
+        .filter(|s| s.enablement != engine::Enablement::Disabled)
+    {
+        let open_attempt = dflash2::Drafter::open(&scfg.drafter)
+            .map_err(|e| format!("cannot open speculative drafter: {e}"))
+            .and_then(|d| {
+                d.planned_resident_bytes()
+                    .map_err(|e| format!("drafter resident planning failed: {e}"))
+                    .map(|planned| (d, planned))
+            });
+        match open_attempt {
+            Ok((drafter, planned)) => {
+                drafter_reserve_bytes = planned;
+                preopened_drafter = Some((drafter, planned));
+            }
+            Err(err) => {
+                let fail_open = options
+                    .speculative
+                    .resolve_drafter(model_dir)
+                    .is_some_and(|(_, fo)| fo);
+                if fail_open {
+                    eprintln!("genie: speculative drafter skipped: {err}");
+                    skip_drafter = true;
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    }
     let (mut model, _) = inkling2::Inkling2Model::open_with_options(
         model_dir,
         inkling2::Inkling2OpenOptions::new()
@@ -1471,94 +1503,97 @@ fn generate_inkling2(
         dflash2::DrafterContext,
         engine::SpeculativeConfig,
     )> = None;
-    if let Some(scfg) = spec_config {
-        if scfg.enablement != engine::Enablement::Disabled {
-            let open_res = (|| -> Result<_, String> {
-                let mut drafter = dflash2::Drafter::open(&scfg.drafter)
-                    .map_err(|e| format!("cannot open speculative drafter: {e}"))?;
-                let dcfg = drafter.config().clone();
-                if dcfg.hidden_size != model.config().text.hidden_size {
-                    return Err(format!(
-                        "drafter hidden_size ({}) != model hidden_size ({})",
-                        dcfg.hidden_size,
-                        model.config().text.hidden_size
-                    ));
-                }
-                if dcfg.vocab_size != model.config().text.vocab_size {
-                    return Err(format!(
-                        "drafter vocab_size ({}) != model vocab_size ({})",
-                        dcfg.vocab_size,
-                        model.config().text.vocab_size
-                    ));
-                }
-                let planned = drafter
-                    .planned_resident_bytes()
-                    .map_err(|e| format!("drafter resident planning failed: {e}"))?;
-                let cap_rows = 512usize.max(dcfg.verify_rows());
-                let cap_bytes = (dcfg.target_layer_ids.len() as u64)
-                    .saturating_mul(cap_rows as u64)
-                    .saturating_mul(dcfg.hidden_size as u64)
-                    .saturating_mul(4);
-                let gate_bytes = spec::GateBytes {
-                    drafter: (planned as u64).saturating_add(cap_bytes),
-                    target: model.resident_weight_bytes() as u64,
-                    kv_cache: 0,
-                };
-                let dev_rep = spec::DeviceReport {
-                    max_working_set_bytes: model.device().recommended_max_working_set_bytes(),
-                };
-                let forced = spec::gate::forced_by_environment();
-                let gate_dec = spec::MemoryGate::new().evaluate(&gate_bytes, &dev_rep, forced);
-                if !gate_dec.admitted {
-                    return Err(format!(
-                        "drafter needs {} bytes vs {} bytes working set",
-                        gate_dec.required, gate_dec.available
-                    ));
-                }
-                model
-                    .configure_capture(&dcfg.target_layer_ids, cap_rows)
-                    .map_err(|e| format!("cannot configure capture: {e}"))?;
-                drafter
-                    .upload(model.device())
-                    .map_err(|e| format!("cannot upload drafter weights: {e}"))?;
-                let scratch = drafter
-                    .new_scratch(model.device())
-                    .map_err(|e| format!("cannot allocate drafter scratch: {e}"))?;
-                let dctx = drafter
-                    .new_context(model.device())
-                    .map_err(|e| format!("cannot allocate drafter context: {e}"))?;
-                Ok((drafter, scratch, dctx, scfg))
-            })();
-            match open_res {
-                Ok(bundle) => {
-                    eprintln!(
-                        "genie: speculative drafter loaded (block_size={}, capture={:?})",
-                        bundle.0.config().block_size,
-                        bundle.0.config().target_layer_ids
-                    );
-                    drafter_state = Some(bundle);
-                }
-                Err(err) => {
-                    model.clear_capture();
-                    let fail_open = options
-                        .speculative
-                        .resolve_drafter(model_dir)
-                        .is_some_and(|(_, fo)| fo);
-                    if fail_open {
-                        eprintln!("genie: speculative drafter skipped: {err}");
-                    } else {
-                        return Err(err);
+    if !skip_drafter {
+        if let Some(scfg) = spec_config {
+            if scfg.enablement != engine::Enablement::Disabled {
+                let open_res = (|| -> Result<_, String> {
+                    let (mut drafter, planned) = match preopened_drafter.take() {
+                        Some(pair) => pair,
+                        None => {
+                            let d = dflash2::Drafter::open(&scfg.drafter)
+                                .map_err(|e| format!("cannot open speculative drafter: {e}"))?;
+                            let p = d
+                                .planned_resident_bytes()
+                                .map_err(|e| format!("drafter resident planning failed: {e}"))?;
+                            (d, p)
+                        }
+                    };
+                    let dcfg = drafter.config().clone();
+                    if dcfg.hidden_size != model.config().text.hidden_size {
+                        return Err(format!(
+                            "drafter hidden_size ({}) != model hidden_size ({})",
+                            dcfg.hidden_size,
+                            model.config().text.hidden_size
+                        ));
+                    }
+                    if dcfg.vocab_size != model.config().text.vocab_size {
+                        return Err(format!(
+                            "drafter vocab_size ({}) != model vocab_size ({})",
+                            dcfg.vocab_size,
+                            model.config().text.vocab_size
+                        ));
+                    }
+                    let cap_rows = 512usize.max(dcfg.verify_rows());
+                    let cap_bytes = (dcfg.target_layer_ids.len() as u64)
+                        .saturating_mul(cap_rows as u64)
+                        .saturating_mul(dcfg.hidden_size as u64)
+                        .saturating_mul(4);
+                    let gate_bytes = spec::GateBytes {
+                        drafter: (planned as u64).saturating_add(cap_bytes),
+                        target: model.resident_weight_bytes() as u64,
+                        kv_cache: 0,
+                    };
+                    let dev_rep = spec::DeviceReport {
+                        max_working_set_bytes: model.device().recommended_max_working_set_bytes(),
+                    };
+                    let forced = spec::gate::forced_by_environment();
+                    let gate_dec = spec::MemoryGate::new().evaluate(&gate_bytes, &dev_rep, forced);
+                    if !gate_dec.admitted {
+                        return Err(format!(
+                            "drafter needs {} bytes vs {} bytes working set",
+                            gate_dec.required, gate_dec.available
+                        ));
+                    }
+                    model
+                        .configure_capture(&dcfg.target_layer_ids, cap_rows)
+                        .map_err(|e| format!("cannot configure capture: {e}"))?;
+                    drafter
+                        .upload(model.device())
+                        .map_err(|e| format!("cannot upload drafter weights: {e}"))?;
+                    let scratch = drafter
+                        .new_scratch(model.device())
+                        .map_err(|e| format!("cannot allocate drafter scratch: {e}"))?;
+                    let dctx = drafter
+                        .new_context(model.device())
+                        .map_err(|e| format!("cannot allocate drafter context: {e}"))?;
+                    Ok((drafter, scratch, dctx, scfg))
+                })();
+                match open_res {
+                    Ok(bundle) => {
+                        eprintln!(
+                            "genie: speculative drafter loaded (block_size={}, capture={:?})",
+                            bundle.0.config().block_size,
+                            bundle.0.config().target_layer_ids
+                        );
+                        drafter_state = Some(bundle);
+                    }
+                    Err(err) => {
+                        model.clear_capture();
+                        let fail_open = options
+                            .speculative
+                            .resolve_drafter(model_dir)
+                            .is_some_and(|(_, fo)| fo);
+                        if fail_open {
+                            eprintln!("genie: speculative drafter skipped: {err}");
+                        } else {
+                            return Err(err);
+                        }
                     }
                 }
             }
         }
     }
 
-    let total_routed_experts = model
-        .config()
-        .text
-        .num_hidden_layers
-        .saturating_mul(model.config().text.n_routed_experts);
     engine::startup_log::StartupEntryLog {
         device: engine::startup_log::DeviceSummary::from_device(model.device()),
         model: engine::startup_log::ModelSummary {
@@ -1576,7 +1611,6 @@ fn generate_inkling2(
         experts: Some(
             engine::startup_log::ExpertResidencySummary::from_residency_plan(
                 model.residency_plan(),
-                total_routed_experts,
             ),
         ),
         speculative: match &drafter_state {
@@ -5831,9 +5865,10 @@ mod tests {
         );
         let conflict = resolve_expert_residency_policy(true, Some("4G"))
             .expect_err("combining --no-expert-streaming and GENIE_EXPERT_CACHE_BYTES must fail");
-        assert_eq!(
-            conflict,
-            "--no-expert-streaming cannot be combined with GENIE_EXPERT_CACHE_BYTES"
+        assert!(
+            conflict
+                .contains("--no-expert-streaming cannot be combined with GENIE_EXPERT_CACHE_BYTES"),
+            "got {conflict:?}"
         );
         let invalid = resolve_expert_residency_policy(false, Some("0G"))
             .expect_err("zero cap must be rejected");
@@ -5941,6 +5976,30 @@ mod tests {
         );
         assert_eq!(capped_bytes, 7 * GIB);
         assert!(capped_streamed);
+
+        // 4b. Model in the band usable-reserves < total <= usable stays FullResident (matches planner).
+        let (band_bytes, band_streamed) = effective_moe_weight_bytes(
+            44 * GIB,
+            4 * GIB,
+            40 * GIB,
+            48 * GIB,
+            64 * GIB,
+            inkling2::ExpertResidencyPolicy::Auto,
+        );
+        assert_eq!(band_bytes, 44 * GIB);
+        assert!(!band_streamed);
+
+        // 4c. CappedBytes larger than usable headroom clamps to usable_uma - non_expert and streams.
+        let (clamped_bytes, clamped_streamed) = effective_moe_weight_bytes(
+            85 * GIB,
+            8 * GIB,
+            77 * GIB,
+            48 * GIB,
+            64 * GIB,
+            inkling2::ExpertResidencyPolicy::CappedBytes(60 * GIB as usize),
+        );
+        assert_eq!(clamped_bytes, 48 * GIB);
+        assert!(clamped_streamed);
 
         // 5. Impossible model where non-expert trunk alone exceeds UMA STILL emits UMA warning.
         let (impossible_bytes, impossible_streamed) = effective_moe_weight_bytes(

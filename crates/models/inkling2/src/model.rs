@@ -1411,6 +1411,10 @@ struct Inkling2MoeStreamState {
     stream_ws: MoeStreamWorkspace,
     topk_scratch: Vec<u32>,
     pread_interleave_scratch: Vec<u8>,
+    /// Set if a mid-forward GPU drain (`enc.finish()`) fails so subsequent
+    /// streamed forwards refuse to evict slots that an un-drained GPU wave may
+    /// still be reading.
+    poisoned: bool,
     #[cfg(test)]
     fault_countdown: Option<usize>,
 }
@@ -1431,8 +1435,15 @@ impl Inkling2MoeStreamState {
         }
     }
 
+    fn mark_poisoned(&mut self) {
+        self.poisoned = true;
+    }
+
     fn reset_layer_cache_on_io_error(&mut self, layer_idx: usize) {
         let done = self.pool.fence().completed_epoch();
+        eprintln!(
+            "genie: warning: resetting streamed MoE layer {layer_idx} slot cache after I/O error (completed epoch {done})"
+        );
         if let Some(cache) = self.caches.get_mut(layer_idx) {
             if let Ok(mut fresh) = MoeLayerCache::new(cache.num_experts(), cache.slot_count()) {
                 fresh.advance_completed_epoch(done);
@@ -4244,12 +4255,15 @@ impl Inkling2Model {
                 Ok(())
             })();
             if let Err(err) = encode_res {
-                let _ = enc.finish();
-                self.release_moe_pins_after_drain();
+                if enc.finish().is_ok() {
+                    self.release_moe_pins_after_drain();
+                } else {
+                    self.poison_moe_stream();
+                }
                 return Err(err);
             }
             if let Err(err) = enc.finish() {
-                self.release_moe_pins_after_drain();
+                self.poison_moe_stream();
                 return Err(err.into());
             }
             self.advance_moe_completed_epochs();
@@ -4824,13 +4838,14 @@ impl Inkling2Model {
             INITIAL_LOGIT_ROWS_CAPACITY,
         );
         let fixed_non_expert_bytes = weights
-            .non_expert_weight_bytes()?
+            .non_expert_weight_bytes_from_index(&disk_index)?
             .saturating_add(kv_reserve_bytes)
             .saturating_add(ws_reserve_bytes)
             .saturating_add(extra_reserve_bytes);
 
         let k_stage = router_config.top_k;
-        let max_split_expert_bytes = weights.max_split_expert_staging_bytes()?;
+        let max_split_expert_bytes =
+            Inkling2Weights::max_split_expert_staging_bytes_from_index(&disk_index);
         let shared_staging_bytes = if max_split_expert_bytes > 0 {
             MoeSplitStagingBuffer::required_bytes(k_stage, max_split_expert_bytes)?
         } else {
@@ -5066,6 +5081,7 @@ impl Inkling2Model {
                 stream_ws,
                 topk_scratch: Vec::with_capacity(initial_ws_batch * t.num_experts_per_tok),
                 pread_interleave_scratch: Vec::new(),
+                poisoned: false,
                 #[cfg(test)]
                 fault_countdown: None,
             }))
@@ -6209,12 +6225,15 @@ impl Inkling2Model {
                 Ok(())
             })();
             if let Err(err) = encode_res {
-                let _ = enc.finish();
-                self.release_moe_pins_after_drain();
+                if enc.finish().is_ok() {
+                    self.release_moe_pins_after_drain();
+                } else {
+                    self.poison_moe_stream();
+                }
                 return Err(err);
             }
             if let Err(err) = enc.finish() {
-                self.release_moe_pins_after_drain();
+                self.poison_moe_stream();
                 return Err(err.into());
             }
             self.advance_moe_completed_epochs();
@@ -6251,6 +6270,12 @@ impl Inkling2Model {
     fn release_moe_pins_after_drain(&self) {
         if let Some(stream) = &self.moe_stream {
             stream.borrow_mut().release_all_pins_after_drain();
+        }
+    }
+
+    fn poison_moe_stream(&self) {
+        if let Some(stream) = &self.moe_stream {
+            stream.borrow_mut().mark_poisoned();
         }
     }
 
@@ -8361,6 +8386,11 @@ impl Inkling2Model {
             ModelError::InvalidRollback("missing moe_stream state on streamed MoE layer".into())
         })?;
         let mut st = stream_ref.borrow_mut();
+        if st.poisoned {
+            return Err(ModelError::Gpu(GpuError::Encode(
+                "streamed MoE slot pool is poisoned after a failed GPU drain".to_string(),
+            )));
+        }
 
         st.topk_scratch.clear();
         st.topk_scratch.reserve(total_assign);

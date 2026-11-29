@@ -1445,10 +1445,11 @@ pub fn encode_moe_scatter_wave_y(
         ));
     }
 
+    let src_rows = (src_expert_y.len() / row_bytes).min(u32::MAX as usize) as u32;
     let mut params = Vec::with_capacity(16);
     params.extend_from_slice(&total_assign_u32.to_le_bytes());
     params.extend_from_slice(&hidden_u32.to_le_bytes());
-    params.extend_from_slice(&0u32.to_le_bytes());
+    params.extend_from_slice(&src_rows.to_le_bytes());
     params.extend_from_slice(&0u32.to_le_bytes());
 
     encoder.bind(0, wave_slot_ids);

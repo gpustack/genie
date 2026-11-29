@@ -235,7 +235,7 @@ pub enum ExpertResidencySummary {
 
 impl ExpertResidencySummary {
     /// Build a startup residency summary from a resolved [`inkling2::UmaResidencyPlan`].
-    pub fn from_residency_plan(plan: &inkling2::UmaResidencyPlan, total_experts: usize) -> Self {
+    pub fn from_residency_plan(plan: &inkling2::UmaResidencyPlan) -> Self {
         match plan.mode {
             inkling2::ExpertResidencyMode::FullResident => Self::Resident,
             inkling2::ExpertResidencyMode::Streamed {
@@ -246,7 +246,7 @@ impl ExpertResidencySummary {
                 resident_bytes: plan.total_streamed_bytes() as u64,
                 total_expert_bytes: total_expert_bytes as u64,
                 resident_slots: slot_count,
-                total_experts,
+                total_experts: plan.total_experts,
             },
         }
     }
@@ -707,12 +707,13 @@ mod tests {
         let full_plan = inkling2::UmaResidencyPlan {
             mode: inkling2::ExpertResidencyMode::FullResident,
             layer_slots: vec![128; 24],
+            total_experts: 24 * 128,
             expert_budget_bytes: 16 * GIB as usize,
             shared_staging_bytes: 0,
             total_pool_bytes: 12 * GIB as usize,
         };
         assert_eq!(
-            ExpertResidencySummary::from_residency_plan(&full_plan, 24 * 128),
+            ExpertResidencySummary::from_residency_plan(&full_plan),
             ExpertResidencySummary::Resident
         );
 
@@ -725,12 +726,13 @@ mod tests {
                 slot_count: 768,
             },
             layer_slots: vec![32; 24],
+            total_experts: 24 * 128,
             expert_budget_bytes: pool_bytes,
             shared_staging_bytes: staging_bytes,
             total_pool_bytes: pool_bytes,
         };
         assert_eq!(
-            ExpertResidencySummary::from_residency_plan(&streamed_plan, 24 * 128),
+            ExpertResidencySummary::from_residency_plan(&streamed_plan),
             ExpertResidencySummary::Streamed {
                 resident_bytes: (pool_bytes + staging_bytes) as u64,
                 total_expert_bytes: 13 * GIB,

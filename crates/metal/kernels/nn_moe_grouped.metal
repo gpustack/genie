@@ -4860,7 +4860,7 @@ constant uint MOEG_SLOT_ABSENT = 0xFFFFFFFFu;
 struct MoeScatterWaveParams {
     uint total_assign;
     uint hidden_size;
-    uint pad0;
+    uint src_rows;
     uint pad1;
 };
 
@@ -4886,6 +4886,9 @@ MOEG_INLINE void moeg_scatter_wave_y_impl(device const uint* wave_slot_ids,
         return;
     }
     uint gp = assign_to_grouped[a];
+    if (p.src_rows != 0u && gp >= p.src_rows) {
+        return;
+    }
     if ((p.hidden_size & 3u) == 0u) {
         ulong d4 = ulong(gid.x);
         ulong d4_total = ulong(p.hidden_size >> 2u);

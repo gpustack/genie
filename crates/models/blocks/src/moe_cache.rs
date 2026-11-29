@@ -92,6 +92,8 @@ pub struct UmaResidencyPlan {
     pub mode: ExpertResidencyMode,
     /// Allocated resident slots per MoE layer (`num_experts` each when full-resident).
     pub layer_slots: Vec<usize>,
+    /// Total routed experts across all MoE layers (`sum(layer_specs[l].num_experts)`).
+    pub total_experts: usize,
     /// Net byte budget available for expert slot pools (excluding shared staging).
     pub expert_budget_bytes: usize,
     /// Shared cross-layer split-interleave staging bytes (`0` when full-resident).
@@ -178,6 +180,7 @@ pub fn plan_moe_residency(inputs: &UmaResidencyInputs) -> Result<UmaResidencyPla
 
     let mut total_expert_bytes = 0usize;
     let mut min_expert_bytes = 0usize;
+    let mut total_experts = 0usize;
     for (idx, spec) in inputs.layer_specs.iter().enumerate() {
         if spec.num_experts == 0 {
             return Err(MoeCacheError::InvalidConfig(format!(
@@ -212,6 +215,9 @@ pub fn plan_moe_residency(inputs: &UmaResidencyInputs) -> Result<UmaResidencyPla
             )));
         }
 
+        total_experts = total_experts.checked_add(spec.num_experts).ok_or_else(|| {
+            MoeCacheError::InvalidConfig("total routed experts overflow usize".to_string())
+        })?;
         let layer_total = spec
             .num_experts
             .checked_mul(spec.bytes_per_expert)
@@ -258,6 +264,7 @@ pub fn plan_moe_residency(inputs: &UmaResidencyInputs) -> Result<UmaResidencyPla
         return Ok(UmaResidencyPlan {
             mode: ExpertResidencyMode::FullResident,
             layer_slots: inputs.layer_specs.iter().map(|s| s.num_experts).collect(),
+            total_experts,
             expert_budget_bytes: full_expert_budget,
             shared_staging_bytes: 0,
             total_pool_bytes: total_expert_bytes,
@@ -307,8 +314,15 @@ pub fn plan_moe_residency(inputs: &UmaResidencyInputs) -> Result<UmaResidencyPla
     let mut total_pool_bytes = 0usize;
     let mut slot_count = 0usize;
     for (&slots, spec) in layer_slots.iter().zip(inputs.layer_specs.iter()) {
-        total_pool_bytes += slots * spec.bytes_per_expert;
-        slot_count += slots;
+        let layer_pool = slots.checked_mul(spec.bytes_per_expert).ok_or_else(|| {
+            MoeCacheError::InvalidConfig("total pool bytes overflow usize".to_string())
+        })?;
+        total_pool_bytes = total_pool_bytes.checked_add(layer_pool).ok_or_else(|| {
+            MoeCacheError::InvalidConfig("total pool bytes overflow usize".to_string())
+        })?;
+        slot_count = slot_count.checked_add(slots).ok_or_else(|| {
+            MoeCacheError::InvalidConfig("total slot count overflow usize".to_string())
+        })?;
     }
 
     Ok(UmaResidencyPlan {
@@ -318,6 +332,7 @@ pub fn plan_moe_residency(inputs: &UmaResidencyInputs) -> Result<UmaResidencyPla
             slot_count,
         },
         layer_slots,
+        total_experts,
         expert_budget_bytes: pool_budget_bytes,
         shared_staging_bytes: inputs.shared_staging_bytes,
         total_pool_bytes,
@@ -331,7 +346,10 @@ pub fn plan_moe_residency(inputs: &UmaResidencyInputs) -> Result<UmaResidencyPla
 fn distribute_layer_slots(specs: &[LayerExpertSpec], pool_budget_bytes: usize) -> Vec<usize> {
     let num_layers = specs.len();
     let mut slots: Vec<usize> = specs.iter().map(|s| s.top_k).collect();
-    let min_bytes: usize = specs.iter().map(|s| s.top_k * s.bytes_per_expert).sum();
+    let min_bytes: usize = specs
+        .iter()
+        .map(|s| s.top_k.saturating_mul(s.bytes_per_expert))
+        .fold(0usize, usize::saturating_add);
     let mut remaining_bytes = pool_budget_bytes.saturating_sub(min_bytes);
 
     // Priority order matches LoopSchedule::expert_residency_order():
@@ -374,12 +392,14 @@ fn distribute_layer_slots(specs: &[LayerExpertSpec], pool_budget_bytes: usize) -
                 .saturating_mul(spec.bytes_per_expert as u128);
             let share_bytes = round_budget.saturating_mul(layer_weight) / total_weight;
             let max_affordable = remaining_bytes / spec.bytes_per_expert;
-            let add = ((share_bytes / (spec.bytes_per_expert as u128)) as usize)
+            let add = usize::try_from(share_bytes / (spec.bytes_per_expert as u128))
+                .unwrap_or(usize::MAX)
                 .min(cap)
                 .min(max_affordable);
             if add > 0 {
-                slots[idx] += add;
-                remaining_bytes -= add * spec.bytes_per_expert;
+                slots[idx] = slots[idx].saturating_add(add).min(spec.num_experts);
+                remaining_bytes =
+                    remaining_bytes.saturating_sub(add.saturating_mul(spec.bytes_per_expert));
                 added_any = true;
             }
         }

@@ -768,6 +768,16 @@ impl ExpertW13DiskLayout {
                 ExpertMatrixDiskLayout::from_dense(weight, *shape, shard_info)?,
             ))),
             ExpertLinear3d::SplitInterleaved { gate, up } => {
+                if gate.shape() != up.shape() {
+                    return Err(WeightsError::ShapeDisagreement {
+                        key: "<split_experts>".to_string(),
+                        reason: format!(
+                            "split gate_proj shape {:?} disagrees with up_proj shape {:?}",
+                            gate.shape(),
+                            up.shape()
+                        ),
+                    });
+                }
                 let (_, half_rows, _) = gate.shape();
                 let gate_layout = match gate.as_ref() {
                     ExpertLinear3d::Quantized(q) => {
@@ -3161,11 +3171,13 @@ impl Inkling2Weights {
         Ok(out)
     }
 
-    /// Sum of on-disk routed expert bytes across all physical layers (`w13` + `w2`).
-    pub fn total_routed_expert_bytes(&self) -> Result<usize, WeightsError> {
-        let layers = self.build_expert_disk_index()?;
+    /// Sum of on-disk routed expert bytes across a prebuilt disk index.
+    pub fn total_routed_expert_bytes_from_index(
+        &self,
+        layers: &[LayerExpertDiskIndex],
+    ) -> Result<usize, WeightsError> {
         let mut total = 0usize;
-        for layer in &layers {
+        for layer in layers {
             let layer_bytes = layer
                 .num_experts
                 .checked_mul(layer.bytes_per_expert)
@@ -3183,6 +3195,12 @@ impl Inkling2Weights {
         Ok(total)
     }
 
+    /// Sum of on-disk routed expert bytes across all physical layers (`w13` + `w2`).
+    pub fn total_routed_expert_bytes(&self) -> Result<usize, WeightsError> {
+        let layers = self.build_expert_disk_index()?;
+        self.total_routed_expert_bytes_from_index(&layers)
+    }
+
     /// Sum of `byte_len` across all indexed non-padding tensors in this checkpoint.
     pub fn total_weight_bytes(&self) -> usize {
         self.tensors
@@ -3191,21 +3209,36 @@ impl Inkling2Weights {
             .fold(0usize, usize::saturating_add)
     }
 
-    /// Total non-expert weight bytes (`total_weight_bytes().saturating_sub(total_routed_expert_bytes()?)`).
-    pub fn non_expert_weight_bytes(&self) -> Result<usize, WeightsError> {
+    /// Total non-expert weight bytes computed from a prebuilt disk index.
+    pub fn non_expert_weight_bytes_from_index(
+        &self,
+        layers: &[LayerExpertDiskIndex],
+    ) -> Result<usize, WeightsError> {
         Ok(self
             .total_weight_bytes()
-            .saturating_sub(self.total_routed_expert_bytes()?))
+            .saturating_sub(self.total_routed_expert_bytes_from_index(layers)?))
+    }
+
+    /// Total non-expert weight bytes (`total_weight_bytes().saturating_sub(total_routed_expert_bytes()?)`).
+    pub fn non_expert_weight_bytes(&self) -> Result<usize, WeightsError> {
+        let layers = self.build_expert_disk_index()?;
+        self.non_expert_weight_bytes_from_index(&layers)
+    }
+
+    /// Maximum single-expert split-interleave staging bytes across a prebuilt disk index
+    /// (`0` if all layers are fused).
+    pub fn max_split_expert_staging_bytes_from_index(layers: &[LayerExpertDiskIndex]) -> usize {
+        layers
+            .iter()
+            .map(LayerExpertDiskIndex::split_staging_bytes_per_expert)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Maximum single-expert split-interleave staging bytes across layers (`0` if all layers are fused).
     pub fn max_split_expert_staging_bytes(&self) -> Result<usize, WeightsError> {
         let layers = self.build_expert_disk_index()?;
-        Ok(layers
-            .iter()
-            .map(LayerExpertDiskIndex::split_staging_bytes_per_expert)
-            .max()
-            .unwrap_or(0))
+        Ok(Self::max_split_expert_staging_bytes_from_index(&layers))
     }
 }
 
