@@ -1,0 +1,12 @@
+# Supported GPU families for kernel nn_dsa_indexer.
+#
+# Model-agnostic Compressed IndexPool (DSA) kernels: FP16 ivg store, 4-token
+# APE-softmax pool + RMSNorm + trailing interleaved RoPE/MRoPE (+ Tree-8
+# scratch pool), simdgroup_half8x8 ReLU scorer, 4-pass 8-bit radix top-k
+# sorted slot selector, and Tree-8 KV + ivg acceptance compaction.
+apple7
+apple8
+apple9
+apple10
+apple11
+mac2

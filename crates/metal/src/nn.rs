@@ -26,17 +26,33 @@
 //! and each one writes the full padded slot.
 
 pub mod cpu_coprefill;
+pub mod dsa;
 mod fused_mlp;
 mod fwht32;
+pub mod ihc_engram;
 mod keepalive;
 pub mod linear_dispatch;
 pub mod loop_ops;
+pub mod mla;
 pub mod moe;
 pub mod moe_pool;
 pub mod quant_tensor;
 pub mod relpos_prefill;
 mod roofline;
 pub mod state_codec;
+pub use dsa::{
+    encode_dsa_idx_compact_kv_ivg, encode_dsa_idx_pool, encode_dsa_idx_pool_mrope,
+    encode_dsa_idx_pool_tree, encode_dsa_idx_q_mrope, encode_dsa_idx_q_rope,
+    encode_dsa_idx_q_rope_tree, encode_dsa_idx_score, encode_dsa_idx_score_tree,
+    encode_dsa_idx_select, encode_dsa_idx_select_tree, encode_dsa_idx_store, required_dsa_kernels,
+    DsaPoolShape, DsaQRopeShape, DsaScoreShape, DsaSelectShape, DsaStoreShape,
+    DEFAULT_DSA_MAX_KEYS, DEFAULT_DSA_NUM_HEADS, DEFAULT_DSA_TOP_POOLS,
+    DSA_IDX_COMPACT_KV_IVG_KERNEL, DSA_IDX_DIM, DSA_IDX_POOL_KERNEL, DSA_IDX_POOL_MROPE_KERNEL,
+    DSA_IDX_POOL_TREE_KERNEL, DSA_IDX_Q_MROPE_KERNEL, DSA_IDX_Q_ROPE_KERNEL,
+    DSA_IDX_Q_ROPE_TREE_KERNEL, DSA_IDX_SCORE_KERNEL, DSA_IDX_SCORE_TREE_KERNEL,
+    DSA_IDX_SELECT_KERNEL, DSA_IDX_SELECT_TREE_KERNEL, DSA_IDX_STORE_KERNEL, DSA_INDEXER_KERNELS,
+    DSA_INDEXER_KERNEL_STEM, DSA_IVG_ROW_DIM, DSA_POOL_RATIO,
+};
 pub use fwht32::{
     encode_fwht32_bf16_swiglu_fwht32_to_i8_g64, encode_fwht32_in_f32, encode_fwht32_in_to_f16,
     encode_fwht32_in_to_f16_rowsums, encode_fwht32_in_to_i8_g64, encode_fwht32_in_to_tensor_f16,
@@ -51,6 +67,16 @@ pub use fwht32::{
     FWHT32_SWIGLU_FWHT32_TO_F16_KERNEL, FWHT32_SWIGLU_FWHT32_TO_F16_ROWSUMS_KERNEL,
     MUL_SIGMOID_FWHT32_IN_TO_F16_ROWSUMS_KERNEL, MUL_SIGMOID_FWHT32_IN_TO_I8_G64_KERNEL,
 };
+pub use ihc_engram::{
+    encode_ihc_expand_4stream, encode_ihc_head_reduce, encode_ihc_post_scatter,
+    encode_ihc_pre_reduce, encode_ngram_gate_apply_4stream, encode_ngram_per_head_norm,
+    required_ihc_engram_kernels, IhcShape, NgramGateShape, NgramNormShape, NgramRowDtype,
+    DEFAULT_ENGRAM_HEAD_DIM, DEFAULT_ENGRAM_NUM_HEADS, ENGRAM_EPS, IHC_ENGRAM_KERNELS,
+    IHC_ENGRAM_KERNEL_STEM, IHC_EXPAND_4STREAM_KERNEL, IHC_HEAD_REDUCE_KERNEL, IHC_NUM_STREAMS,
+    IHC_POST_SCATTER_KERNEL, IHC_PRE_REDUCE_BLK4_KERNEL, IHC_PRE_REDUCE_KERNEL,
+    NGRAM_GATE_APPLY_4STREAM_KERNEL, NGRAM_PER_HEAD_NORM_BF16_KERNEL,
+    NGRAM_PER_HEAD_NORM_F32_KERNEL,
+};
 pub use linear_dispatch::{
     encode_embed_gather, encode_embed_gather_f32, encode_linear, required_embed_kernels,
     required_linear_kernels, required_moe_kernels, resolve_embed_entry, resolve_linear_entry,
@@ -59,6 +85,34 @@ pub use linear_dispatch::{
     MoeBackend, MoeDispatchEntry, MoeRegime, MoeWeightFormat, OutputFormat, RowRegime,
     WeightFormat, EMBED_DISPATCH_TABLE, EMBED_GATHER_F32_KERNEL, LINEAR_DISPATCH_TABLE,
     MOE_DISPATCH_TABLE,
+};
+pub use mla::{
+    build_interleaved_mrope_selector, choose_mla_splits, encode_mla_attend, encode_mla_attend_tree,
+    encode_mla_attend_tree_with_backend, encode_mla_attend_with_backend,
+    encode_mla_compact_kv_tree, encode_mla_prep_q, encode_mla_prep_q_mrope, encode_mla_prep_q_tree,
+    encode_mla_prep_q_with_backend, encode_mla_vup_gate, encode_mla_vup_gate_with_backend,
+    encode_mla_write_kv, encode_mla_write_kv_mrope, encode_mla_write_kv_tree,
+    encode_mrope_trailing_interleaved_f16, encode_mrope_trailing_interleaved_f32,
+    encode_rope_trailing_interleaved_f16, encode_rope_trailing_interleaved_f32,
+    mla_splitk_workspace_bytes, required_mla_kernels, MlaAttendMode, MlaAttendShape, MlaBackend,
+    MlaPrepQShape, MlaQuantWeight, MlaTreeSpec, MlaVupGateShape, MlaWriteKvShape,
+    TrailingRopeShape, DEFAULT_TRAILING_MROPE_SECTION_64, MAX_MLA_TREE_NODES,
+    MLA_ATTEND_FLASH_BM16_KERNEL, MLA_ATTEND_FLASH_BM16_SPLITK_PART_KERNEL,
+    MLA_ATTEND_FLASH_BM16_SPLITK_PART_TREE_KERNEL, MLA_ATTEND_FLASH_BM16_TREE_KERNEL,
+    MLA_ATTEND_GENERIC_KERNEL, MLA_ATTEND_SPLITK_REDUCE_KERNEL, MLA_ATTEND_TENSOR_KERNEL,
+    MLA_ATTEND_TENSOR_SPLITK_PART_KERNEL, MLA_ATTEND_TENSOR_SPLITK_PART_TREE_KERNEL,
+    MLA_ATTEND_TENSOR_TREE_KERNEL, MLA_COMPACT_KV_TREE_KERNEL, MLA_FAST_KV_LORA, MLA_FAST_KV_ROW,
+    MLA_FAST_QK_ROPE, MLA_KERNELS, MLA_KERNEL_STEM, MLA_PREP_Q_BF16_DECODE_KERNEL,
+    MLA_PREP_Q_BF16_MMA_KERNEL, MLA_PREP_Q_BF16_TENSOR_KERNEL, MLA_PREP_Q_Q4_DECODE_KERNEL,
+    MLA_PREP_Q_Q4_MMA_KERNEL, MLA_PREP_Q_Q4_TENSOR_KERNEL, MLA_PREP_Q_Q8_DECODE_KERNEL,
+    MLA_PREP_Q_Q8_MMA_KERNEL, MLA_PREP_Q_Q8_TENSOR_KERNEL, MLA_ROPE_Q_MROPE_KERNEL,
+    MLA_ROPE_Q_TREE_KERNEL, MLA_SPLITK_FLOAT_STRIDE, MLA_TENSOR_KERNELS, MLA_TENSOR_KERNEL_STEM,
+    MLA_VUP_GATE_BF16_DECODE_KERNEL, MLA_VUP_GATE_BF16_MMA_KERNEL, MLA_VUP_GATE_BF16_TENSOR_KERNEL,
+    MLA_VUP_GATE_Q4_DECODE_KERNEL, MLA_VUP_GATE_Q4_MMA_KERNEL, MLA_VUP_GATE_Q4_TENSOR_KERNEL,
+    MLA_VUP_GATE_Q8_DECODE_KERNEL, MLA_VUP_GATE_Q8_MMA_KERNEL, MLA_VUP_GATE_Q8_TENSOR_KERNEL,
+    MLA_WRITE_KV_KERNEL, MLA_WRITE_KV_MROPE_KERNEL, MLA_WRITE_KV_TREE_KERNEL,
+    MROPE_TRAILING_INTERLEAVED_F16_KERNEL, MROPE_TRAILING_INTERLEAVED_F32_KERNEL,
+    ROPE_TRAILING_INTERLEAVED_F16_KERNEL, ROPE_TRAILING_INTERLEAVED_F32_KERNEL,
 };
 pub use quant_tensor::{
     encode_add_rmsnorm_to_i8_g64, encode_bf16_add_rmsnorm_fwht32_in_to_i8_g64,
@@ -1050,12 +1104,37 @@ impl Device {
                 }
             }
         }
+        if kernels.contains(&MLA_ATTEND_FLASH_BM16_KERNEL) || kernels.contains(&MLA_WRITE_KV_KERNEL)
+        {
+            for &name in MLA_KERNELS.iter().chain(MLA_TENSOR_KERNELS.iter()) {
+                if !kernels.contains(&name) && !wrapper_fallbacks.contains(&name) {
+                    wrapper_fallbacks.push(name);
+                }
+            }
+        }
+        if kernels.contains(&DSA_IDX_STORE_KERNEL) || kernels.contains(&DSA_IDX_SELECT_KERNEL) {
+            for &name in DSA_INDEXER_KERNELS {
+                if !kernels.contains(&name) && !wrapper_fallbacks.contains(&name) {
+                    wrapper_fallbacks.push(name);
+                }
+            }
+        }
+        if kernels.contains(&IHC_PRE_REDUCE_KERNEL)
+            || kernels.contains(&NGRAM_GATE_APPLY_4STREAM_KERNEL)
+        {
+            for &name in IHC_ENGRAM_KERNELS {
+                if !kernels.contains(&name) && !wrapper_fallbacks.contains(&name) {
+                    wrapper_fallbacks.push(name);
+                }
+            }
+        }
         let mut pipelines = HashMap::with_capacity(kernels.len() + wrapper_fallbacks.len());
         for name in kernels.iter().chain(wrapper_fallbacks.iter()) {
             let function = if TENSOR_KERNEL_FUNCTIONS.contains(name)
                 || TENSOR_KERNELS.contains(name)
                 || VISION_TENSOR_KERNELS.contains(name)
                 || QUANT_TENSOR_KERNELS.contains(name)
+                || MLA_TENSOR_KERNELS.contains(name)
             {
                 // A tensor kernel the device cannot run is not built, and the
                 // pipeline is simply absent. The caller asks the device
@@ -1250,6 +1329,14 @@ impl Device {
         self.pipelines
             .contains_key(relpos_prefill::ATTN_RELPOS_TENSOR_HD128_KERNEL)
             && self.routing.runs(TENSOR_KERNEL_STEM)
+    }
+
+    /// Whether this device compiled the Apple10+ Metal 4 `nn_mla_tensor` pipelines.
+    pub fn supports_mla_tensor(&self) -> bool {
+        self.routing.runs(TENSOR_KERNEL_STEM)
+            && MLA_TENSOR_KERNELS
+                .iter()
+                .all(|kernel| self.pipelines.contains_key(kernel))
     }
 
     /// Whether this device compiled the Apple10 Metal 4 `attn_relpos_paged_tensor_hd128` pipeline.
@@ -2455,6 +2542,11 @@ impl Encoder<'_> {
     /// Whether this device runs the Apple10 Metal 4 `attn_relpos_tensor_hd128` pipeline.
     pub fn supports_relpos_attention_tensor_hd128(&self) -> bool {
         self.device.supports_relpos_attention_tensor_hd128()
+    }
+
+    /// Whether this device runs the Apple10+ Metal 4 `nn_mla_tensor` pipelines.
+    pub fn supports_mla_tensor(&self) -> bool {
+        self.device.supports_mla_tensor()
     }
 
     /// Whether this device runs the Apple10 Metal 4 `attn_relpos_paged_tensor_hd128` pipeline.

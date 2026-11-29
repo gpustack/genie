@@ -15,7 +15,10 @@ use crate::dflash::{
 use crate::metallib::{HALF_MMA_KERNEL_STEM, TENSOR_KERNEL_STEM};
 use crate::routing::RoutingPlan;
 
-use super::loop_ops::encode_f32_matmul_row;
+use super::loop_ops::{
+    encode_f32_matmul_row, MOE_PLAN_INDIRECT_GEMV_E512_KERNEL,
+    MOE_PLAN_TENSOR_4B_SMALL_E512_KERNEL, MOE_SCAN_4B_E512_KERNEL, MOE_SCAN_E512_KERNEL,
+};
 use super::relpos_prefill::{
     encode_q5_matmul_tensor, encode_q5_matmul_tensor_f16, MOE_GATHER_X_HALF_KERNEL,
     Q5_TENSOR_KERNEL, Q5_TENSOR_M64_KERNEL,
@@ -1886,6 +1889,7 @@ pub struct MoeDispatchEntry {
 
 const K_MOE_GEMV_Q4: &[&str] = &[
     "moe_plan_indirect_gemv",
+    MOE_PLAN_INDIRECT_GEMV_E512_KERNEL,
     "moe_gemv_w13_situ_q4_m1",
     "moe_gemv_w2_q4_m1",
     "moe_gemv_w13_situ_q4_m8",
@@ -1896,6 +1900,7 @@ const K_MOE_GEMV_Q4: &[&str] = &[
 ];
 const K_MOE_GEMV_Q5: &[&str] = &[
     "moe_plan_indirect_gemv",
+    MOE_PLAN_INDIRECT_GEMV_E512_KERNEL,
     "moe_gemv_w13_situ_q5_m1",
     "moe_gemv_w2_q5_m1",
     "moe_gemv_w13_situ_q5_m8",
@@ -1906,6 +1911,7 @@ const K_MOE_GEMV_Q5: &[&str] = &[
 ];
 const K_MOE_GEMV_Q6: &[&str] = &[
     "moe_plan_indirect_gemv",
+    MOE_PLAN_INDIRECT_GEMV_E512_KERNEL,
     "moe_gemv_w13_situ_q6_m1",
     "moe_gemv_w2_q6_m1",
     "moe_gemv_w13_situ_q6_m8",
@@ -1916,6 +1922,7 @@ const K_MOE_GEMV_Q6: &[&str] = &[
 ];
 const K_MOE_GEMV_Q8: &[&str] = &[
     "moe_plan_indirect_gemv",
+    MOE_PLAN_INDIRECT_GEMV_E512_KERNEL,
     "moe_gemv_w13_situ_q8_m1",
     "moe_gemv_w2_q8_m1",
     "moe_gemv_w13_situ_q8_m8",
@@ -1926,12 +1933,14 @@ const K_MOE_GEMV_Q8: &[&str] = &[
 ];
 const K_MOE_GEMV_BF16: &[&str] = &[
     "moe_plan_indirect_gemv",
+    MOE_PLAN_INDIRECT_GEMV_E512_KERNEL,
     "moe_gemv_w13_situ_bf16",
     "moe_gemv_w2_bf16",
     "moe_combine_topk_f32",
 ];
 const K_MOE_GEMV_F32: &[&str] = &[
     "moe_plan_indirect_gemv",
+    MOE_PLAN_INDIRECT_GEMV_E512_KERNEL,
     "moe_gemv_w13_situ_f32",
     "moe_gemv_w2_f32",
     "moe_combine_topk_f32",
@@ -1940,6 +1949,7 @@ const K_MOE_GEMV_F32: &[&str] = &[
 const K_MOE_GEMM_Q4: &[&str] = &[
     "moe_hist_experts",
     "moe_scan_and_emit_buckets",
+    MOE_SCAN_E512_KERNEL,
     "moe_place_tokens",
     "moe_f32_to_f16_sat",
     "moe_gemm_w13_situ_q4_m64",
@@ -1953,6 +1963,7 @@ const K_MOE_GEMM_Q4: &[&str] = &[
 const K_MOE_GEMM_Q5: &[&str] = &[
     "moe_hist_experts",
     "moe_scan_and_emit_buckets",
+    MOE_SCAN_E512_KERNEL,
     "moe_place_tokens",
     "moe_f32_to_f16_sat",
     "moe_gemm_w13_situ_q5_m64",
@@ -1966,6 +1977,7 @@ const K_MOE_GEMM_Q5: &[&str] = &[
 const K_MOE_GEMM_Q6: &[&str] = &[
     "moe_hist_experts",
     "moe_scan_and_emit_buckets",
+    MOE_SCAN_E512_KERNEL,
     "moe_place_tokens",
     "moe_f32_to_f16_sat",
     "moe_gemm_w13_situ_q6_m64",
@@ -1979,6 +1991,7 @@ const K_MOE_GEMM_Q6: &[&str] = &[
 const K_MOE_GEMM_Q8: &[&str] = &[
     "moe_hist_experts",
     "moe_scan_and_emit_buckets",
+    MOE_SCAN_E512_KERNEL,
     "moe_place_tokens",
     "moe_f32_to_f16_sat",
     "moe_gemm_w13_situ_q8_m64",
@@ -1992,6 +2005,7 @@ const K_MOE_GEMM_Q8: &[&str] = &[
 const K_MOE_GEMM_BF16: &[&str] = &[
     "moe_hist_experts",
     "moe_scan_and_emit_buckets",
+    MOE_SCAN_E512_KERNEL,
     "moe_place_tokens",
     "moe_f32_to_f16_sat",
     "moe_gemm_w13_situ_bf16_m64",
@@ -2005,7 +2019,10 @@ const K_MOE_GEMM_BF16: &[&str] = &[
 const K_MOE_TENSOR_Q4: &[&str] = &[
     "moe_hist_experts",
     "moe_scan_and_emit_buckets",
+    MOE_SCAN_E512_KERNEL,
     "moe_scan_and_emit_buckets_4b",
+    MOE_SCAN_4B_E512_KERNEL,
+    MOE_PLAN_TENSOR_4B_SMALL_E512_KERNEL,
     "moe_place_tokens",
     MOE_GATHER_X_HALF_KERNEL,
     F32_TO_I8_G64_KERNEL,
@@ -2034,7 +2051,10 @@ const K_MOE_TENSOR_Q4: &[&str] = &[
 const K_MOE_TENSOR_Q5: &[&str] = &[
     "moe_hist_experts",
     "moe_scan_and_emit_buckets",
+    MOE_SCAN_E512_KERNEL,
     "moe_scan_and_emit_buckets_4b",
+    MOE_SCAN_4B_E512_KERNEL,
+    MOE_PLAN_TENSOR_4B_SMALL_E512_KERNEL,
     "moe_place_tokens",
     MOE_GATHER_X_HALF_KERNEL,
     "moe_gemm_w13_situ_q5_tensor_m64",
@@ -2048,7 +2068,10 @@ const K_MOE_TENSOR_Q5: &[&str] = &[
 const K_MOE_TENSOR_Q6: &[&str] = &[
     "moe_hist_experts",
     "moe_scan_and_emit_buckets",
+    MOE_SCAN_E512_KERNEL,
     "moe_scan_and_emit_buckets_4b",
+    MOE_SCAN_4B_E512_KERNEL,
+    MOE_PLAN_TENSOR_4B_SMALL_E512_KERNEL,
     "moe_place_tokens",
     MOE_GATHER_X_HALF_KERNEL,
     "moe_gemm_w13_situ_q6_tensor_m64",
@@ -2062,7 +2085,10 @@ const K_MOE_TENSOR_Q6: &[&str] = &[
 const K_MOE_TENSOR_Q8: &[&str] = &[
     "moe_hist_experts",
     "moe_scan_and_emit_buckets",
+    MOE_SCAN_E512_KERNEL,
     "moe_scan_and_emit_buckets_4b",
+    MOE_SCAN_4B_E512_KERNEL,
+    MOE_PLAN_TENSOR_4B_SMALL_E512_KERNEL,
     "moe_place_tokens",
     MOE_GATHER_X_HALF_KERNEL,
     "moe_gemm_w13_situ_q8_tensor_m64",
@@ -2076,7 +2102,10 @@ const K_MOE_TENSOR_Q8: &[&str] = &[
 const K_MOE_TENSOR_BF16: &[&str] = &[
     "moe_hist_experts",
     "moe_scan_and_emit_buckets",
+    MOE_SCAN_E512_KERNEL,
     "moe_scan_and_emit_buckets_4b",
+    MOE_SCAN_4B_E512_KERNEL,
+    MOE_PLAN_TENSOR_4B_SMALL_E512_KERNEL,
     "moe_place_tokens",
     MOE_GATHER_X_HALF_KERNEL,
     "moe_gemm_w13_situ_bf16_tensor_m64",
@@ -2090,6 +2119,7 @@ const K_MOE_TENSOR_BF16: &[&str] = &[
 const K_MOE_GROUPED_F32: &[&str] = &[
     "moe_hist_experts",
     "moe_scan_and_emit_buckets",
+    MOE_SCAN_E512_KERNEL,
     "moe_place_tokens",
     "moe_grouped_f32_w13_situ",
     "moe_grouped_f32_w2",
@@ -3908,6 +3938,7 @@ mod tests {
             || Q6_Q8_KERNEL_FUNCTIONS.contains(&name)
             || LOOP_OPS_KERNELS.contains(&name)
             || MOE_GROUPED_KERNEL_FUNCTIONS.contains(&name)
+            || super::super::loop_ops::MOE_E512_KERNELS.contains(&name)
             || FWHT32_KERNEL_FUNCTIONS.contains(&name)
     }
 

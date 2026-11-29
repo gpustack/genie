@@ -1,0 +1,11 @@
+# Supported GPU families for kernel nn_mla.
+#
+# Universal Absorbed MLA, trailing interleaved-pair RoPE / 3D MRoPE, single-head
+# compressed KV cache write/compaction, Q8G64/Q4G64/BF16 q-absorb & gated v-up,
+# and zero-spill BM=16 x BN=64 simdgroup_half8x8 Flash-MLA + Split-K decode.
+apple7
+apple8
+apple9
+apple10
+apple11
+mac2

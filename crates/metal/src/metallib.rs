@@ -245,6 +245,16 @@ pub const TENSOR_KERNEL_FUNCTIONS: &[&str] = &[
     "relpos_prep_q_gqa_f16",
     "attn_relpos_paged_tensor_gqa_hd128",
     "attn_relpos_paged_tensor_gqa_int8_hd128",
+    "mla_attend_tensor_f16",
+    "mla_attend_tensor_tree_f16",
+    "mla_attend_tensor_splitk_part_f16",
+    "mla_attend_tensor_splitk_part_tree_f16",
+    "mla_prep_q_q8_tensor",
+    "mla_prep_q_q4_tensor",
+    "mla_prep_q_bf16_tensor",
+    "mla_vup_gate_q8_tensor",
+    "mla_vup_gate_q4_tensor",
+    "mla_vup_gate_bf16_tensor",
 ];
 
 /// The MSL functions committed unconditionally in `nn_linear.metal`.
@@ -618,6 +628,20 @@ pub const TREE_ATTN_KERNEL_FUNCTIONS: &[&str] = &[
     "kv_compact_tree_paged_int8",
 ];
 
+/// The file stem whose sidecar declares the universal absorbed MLA and
+/// trailing interleaved RoPE/MRoPE kernels.
+pub const MLA_KERNEL_STEM: &str = "nn_mla";
+
+/// The file stem whose sidecar declares the Apple10+ Metal 4 `matmul2d`
+/// absorbed MLA kernels.
+pub const MLA_TENSOR_KERNEL_STEM: &str = "nn_mla_tensor";
+
+/// The file stem whose sidecar declares the compressed IndexPool DSA kernels.
+pub const DSA_INDEXER_KERNEL_STEM: &str = "nn_dsa_indexer";
+
+/// The file stem whose sidecar declares the 4-stream iHC and Engram kernels.
+pub const IHC_ENGRAM_KERNEL_STEM: &str = "nn_ihc_engram";
+
 /// The GPU families the selection table declares for one kernel.
 ///
 /// The families are the ones the kernel's own sidecar declares, so this is a
@@ -903,5 +927,39 @@ mod tests {
                 .any(|f| f == "metal4"),
             "the table does not name the family metal4"
         );
+    }
+
+    #[test]
+    fn mla_dsa_and_ihc_sidecars_gate_universal_vs_tensor_families() {
+        for stem in [
+            super::MLA_KERNEL_STEM,
+            super::DSA_INDEXER_KERNEL_STEM,
+            super::IHC_ENGRAM_KERNEL_STEM,
+        ] {
+            for family in ["apple7", "apple8", "apple9", "apple10", "apple11", "mac2"] {
+                assert!(
+                    kernel_serves_family(stem, family),
+                    "universal stem {stem} does not serve {family}"
+                );
+            }
+        }
+        assert!(kernel_serves_family(
+            super::MLA_TENSOR_KERNEL_STEM,
+            "metal4"
+        ));
+        assert!(kernel_serves_family(
+            super::MLA_TENSOR_KERNEL_STEM,
+            "apple10"
+        ));
+        assert!(kernel_serves_family(
+            super::MLA_TENSOR_KERNEL_STEM,
+            "apple11"
+        ));
+        for excluded in ["apple7", "apple8", "apple9", "mac2"] {
+            assert!(
+                !kernel_serves_family(super::MLA_TENSOR_KERNEL_STEM, excluded),
+                "nn_mla_tensor must not serve {excluded}"
+            );
+        }
     }
 }

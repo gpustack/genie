@@ -3333,4 +3333,310 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn streamed_moe_512_experts_topk16_clamped_swiglu_multi_wave_parity() {
+        let device = open_device();
+        let num_experts = 512usize;
+        let top_k = 16usize;
+        let d = 64usize;
+        let inter = 64usize;
+        let clamped = MoeActivationKind::ClampedSwiGlu { limit: 10.0 };
+
+        let small_bf16_bytes = |count: usize, seed: u64, scale: f32| -> Vec<u8> {
+            prng_f32(count, seed, scale)
+                .into_iter()
+                .flat_map(|v| f32_to_bf16_rne(v).to_le_bytes())
+                .collect()
+        };
+        let remap_wave = |ids: &[u32], pairs: &[(u32, u32)]| -> (Vec<u32>, usize) {
+            let mut lut = vec![SLOT_ABSENT; num_experts];
+            for &(eid, slot) in pairs {
+                lut[eid as usize] = slot;
+            }
+            let mut out = Vec::with_capacity(ids.len());
+            let mut active = 0usize;
+            for &eid in ids {
+                let s = lut[eid as usize];
+                if s != SLOT_ABSENT {
+                    active += 1;
+                }
+                out.push(s);
+            }
+            (out, active)
+        };
+
+        let prec = MoeSlotPrecision::from_affine_geometry(4, d, inter).unwrap();
+        let mut full_pool = MoeLayerSlotPool::allocate(&device, num_experts, prec).unwrap();
+        let MoeSlotPrecision::Affine {
+            w13_packed_stride,
+            w13_sb_stride,
+            w2_packed_stride,
+            w2_sb_stride,
+            ..
+        } = prec
+        else {
+            unreachable!()
+        };
+
+        let mut raw_w13_p = Vec::with_capacity(num_experts);
+        let mut raw_w13_s = Vec::with_capacity(num_experts);
+        let mut raw_w13_b = Vec::with_capacity(num_experts);
+        let mut raw_w2_p = Vec::with_capacity(num_experts);
+        let mut raw_w2_s = Vec::with_capacity(num_experts);
+        let mut raw_w2_b = Vec::with_capacity(num_experts);
+        for e in 0..num_experts {
+            let p13 = prng_bytes(w13_packed_stride, 0x1000 + e as u64);
+            let s13 = small_bf16_bytes(w13_sb_stride / 2, 0x2000 + e as u64, 0.25);
+            let b13 = small_bf16_bytes(w13_sb_stride / 2, 0x3000 + e as u64, 0.25);
+            let p2 = prng_bytes(w2_packed_stride, 0x4000 + e as u64);
+            let s2 = small_bf16_bytes(w2_sb_stride / 2, 0x5000 + e as u64, 0.05);
+            let b2 = small_bf16_bytes(w2_sb_stride / 2, 0x6000 + e as u64, 0.05);
+            full_pool
+                .write_w13_slot_bytes(e, &p13, Some((&s13, &b13)))
+                .unwrap();
+            full_pool
+                .write_w2_slot_bytes(e, &p2, Some((&s2, &b2)))
+                .unwrap();
+            raw_w13_p.push(p13);
+            raw_w13_s.push(s13);
+            raw_w13_b.push(b13);
+            raw_w2_p.push(p2);
+            raw_w2_s.push(s2);
+            raw_w2_b.push(b2);
+        }
+
+        let load_range = |pool: &mut MoeLayerSlotPool, pairs: &[(u32, u32)]| {
+            for &(eid, slot) in pairs {
+                let e = eid as usize;
+                pool.write_w13_slot_bytes(
+                    slot as usize,
+                    &raw_w13_p[e],
+                    Some((&raw_w13_s[e], &raw_w13_b[e])),
+                )
+                .unwrap();
+                pool.write_w2_slot_bytes(
+                    slot as usize,
+                    &raw_w2_p[e],
+                    Some((&raw_w2_s[e], &raw_w2_b[e])),
+                )
+                .unwrap();
+            }
+        };
+
+        // Test both >256 resident slots (300 slots, 2 waves -> exercises *_e512 wave kernels)
+        // and <=256 resident slots (128 slots, 4 waves).
+        for slot_count in [300usize, 128usize] {
+            let mut pool = MoeLayerSlotPool::allocate(&device, slot_count, prec).unwrap();
+            let num_waves = num_experts.div_ceil(slot_count);
+
+            for &(tokens, is_prefill) in &[(4usize, false), (20usize, true)] {
+                let total_assign = tokens * top_k;
+                let mut x_buf = device.buffer(tokens * d * 4).unwrap();
+                let mut logits_buf = device.buffer(tokens * num_experts * 4).unwrap();
+                x_buf
+                    .write_f32(&prng_f32(tokens * d, 0x700 + tokens as u64, 2.0))
+                    .unwrap();
+                logits_buf
+                    .write_f32(&prng_f32(tokens * num_experts, 0x800 + tokens as u64, 2.0))
+                    .unwrap();
+
+                let ws_full =
+                    MoeGroupedWorkspace::allocate(&device, tokens, num_experts, top_k, d, inter)
+                        .unwrap();
+                let ws_stream =
+                    MoeGroupedWorkspace::allocate(&device, tokens, slot_count, top_k, d, inter)
+                        .unwrap();
+                let mut stream_ws =
+                    MoeStreamWorkspace::allocate(&device, tokens, top_k, d).unwrap();
+                let scratch_full =
+                    MoeTensorPrefillScratch::allocate_with_inter(&device, tokens, top_k, d, inter)
+                        .unwrap();
+                let scratch_stream =
+                    MoeTensorPrefillScratch::allocate_with_inter(&device, tokens, top_k, d, inter)
+                        .unwrap();
+
+                let enc_r = device.encode().unwrap();
+                encode_moe_route_topk(
+                    &enc_r,
+                    &logits_buf,
+                    None,
+                    &ws_full.topk_ids,
+                    &ws_full.topk_weights,
+                    tokens,
+                    num_experts,
+                    top_k,
+                    MoeScoringKind::Sigmoid,
+                    3.998,
+                    true,
+                )
+                .unwrap();
+                enc_r.finish().unwrap();
+
+                let ids = ws_full.topk_ids.read_u32().unwrap();
+                let wts = ws_full.topk_weights.read_f32().unwrap();
+                let mut stream_wts = ws_stream.topk_weights.clone();
+                stream_wts.write_f32(&wts).unwrap();
+
+                let out_full = device.buffer(tokens * d * 4).unwrap();
+                let enc_f = device.encode().unwrap();
+                if !is_prefill {
+                    encode_moe_indirect_gemv_with_epilogue(
+                        &enc_f,
+                        &x_buf,
+                        full_pool.w13_view(),
+                        full_pool.w2_view(),
+                        &ws_full,
+                        tokens,
+                        num_experts,
+                        top_k,
+                        d,
+                        inter,
+                        clamped,
+                        MoeCombineEpilogue::PlainOut(&out_full),
+                    )
+                    .unwrap();
+                } else if device.supports_moe_tensor_gemm() {
+                    encode_moe_bucketed_gemm_tensor_with_x_half_epilogue(
+                        &enc_f,
+                        &x_buf,
+                        None,
+                        full_pool.w13_view(),
+                        full_pool.w2_view(),
+                        &ws_full,
+                        &scratch_full,
+                        tokens,
+                        num_experts,
+                        top_k,
+                        d,
+                        inter,
+                        clamped,
+                        MoeCombineEpilogue::PlainOut(&out_full),
+                    )
+                    .unwrap();
+                } else {
+                    encode_moe_bucketed_gemm_with_epilogue(
+                        &enc_f,
+                        &x_buf,
+                        full_pool.w13_view(),
+                        full_pool.w2_view(),
+                        &ws_full,
+                        tokens,
+                        num_experts,
+                        top_k,
+                        d,
+                        inter,
+                        clamped,
+                        MoeCombineEpilogue::PlainOut(&out_full),
+                    )
+                    .unwrap();
+                }
+                enc_f.finish().unwrap();
+                let ref_out = out_full.read_f32().unwrap();
+
+                let mut ey_bf16 = false;
+                for wave_idx in 0..num_waves {
+                    let start = wave_idx * slot_count;
+                    let end = (start + slot_count).min(num_experts);
+                    let pairs: Vec<(u32, u32)> = (start..end)
+                        .enumerate()
+                        .map(|(s, eid)| (eid as u32, s as u32))
+                        .collect();
+                    load_range(&mut pool, &pairs);
+                    let (w_slots, w_assign) = remap_wave(&ids, &pairs);
+                    stream_ws.write_wave_topk_ids(wave_idx, &w_slots).unwrap();
+
+                    let enc_w = device.encode().unwrap();
+                    ey_bf16 = if !is_prefill {
+                        encode_moe_indirect_gemv_wave(
+                            &enc_w,
+                            stream_ws.wave_topk_buffer(wave_idx),
+                            &x_buf,
+                            pool.w13_view(),
+                            pool.w2_view(),
+                            &ws_stream,
+                            tokens,
+                            slot_count,
+                            top_k,
+                            w_assign,
+                            d,
+                            inter,
+                            clamped,
+                        )
+                        .unwrap()
+                    } else if device.supports_moe_tensor_gemm() {
+                        encode_moe_bucketed_gemm_tensor_wave(
+                            &enc_w,
+                            stream_ws.wave_topk_buffer(wave_idx),
+                            &x_buf,
+                            None,
+                            pool.w13_view(),
+                            pool.w2_view(),
+                            &ws_stream,
+                            &scratch_stream,
+                            tokens,
+                            slot_count,
+                            top_k,
+                            w_assign,
+                            d,
+                            inter,
+                            clamped,
+                        )
+                        .unwrap()
+                    } else {
+                        encode_moe_bucketed_gemm_wave(
+                            &enc_w,
+                            stream_ws.wave_topk_buffer(wave_idx),
+                            &x_buf,
+                            pool.w13_view(),
+                            pool.w2_view(),
+                            &ws_stream,
+                            tokens,
+                            slot_count,
+                            top_k,
+                            w_assign,
+                            d,
+                            inter,
+                            clamped,
+                        )
+                        .unwrap()
+                    };
+                    if w_assign > 0 {
+                        stream_ws
+                            .encode_scatter_wave_y(
+                                &enc_w,
+                                stream_ws.wave_topk_buffer(wave_idx),
+                                &ws_stream.assign_to_grouped,
+                                &ws_stream.expert_y,
+                                total_assign,
+                                d,
+                                ey_bf16,
+                            )
+                            .unwrap();
+                    }
+                    enc_w.finish().unwrap();
+                }
+
+                let out_stream = device.buffer(tokens * d * 4).unwrap();
+                let enc_c = device.encode().unwrap();
+                encode_moe_combine_canonical(
+                    &enc_c,
+                    &stream_ws.wave_expert_y,
+                    &stream_ws.identity_assign_to_grouped,
+                    tokens,
+                    d,
+                    top_k,
+                    ey_bf16,
+                    MoeCombineEpilogue::PlainOut(&out_stream),
+                )
+                .unwrap();
+                enc_c.finish().unwrap();
+                assert_eq!(
+                    out_stream.read_f32().unwrap(),
+                    ref_out,
+                    "512-expert streamed wave (slots={slot_count}, T={tokens}, prefill={is_prefill}) must match FullResident bit-for-bit"
+                );
+            }
+        }
+    }
 }
