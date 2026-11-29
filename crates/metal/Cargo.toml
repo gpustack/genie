@@ -40,6 +40,12 @@ required-features = ["acceptance"]
 # the package, version, features and transitive dependencies unchanged.
 mtl = { package = "mtl-rs", version = "0.2.2" }
 
+# Already resolved in Cargo.lock (via `mtl-rs` and `ane`). Provides safe
+# `objc2::rc::autoreleasepool` scopes around `MTLIOCommandQueue` creation and
+# `MTLIOCommandBuffer` submission so plain Rust worker threads do not retain
+# autoreleased I/O command buffers or queue GCD threads across long sessions.
+objc2 = "0.6.4"
+
 # RT-3 keys the pipeline namespace on a digest of the embedded metallib
 # bytes. The standard library carries ordinary hashing for containers but no
 # SHA256 digest, and a digest strong enough to separate compiled pipelines

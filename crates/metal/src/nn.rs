@@ -32,6 +32,7 @@ mod keepalive;
 pub mod linear_dispatch;
 pub mod loop_ops;
 pub mod moe;
+pub mod moe_pool;
 pub mod quant_tensor;
 pub mod relpos_prefill;
 mod roofline;
@@ -436,6 +437,11 @@ impl Buffer {
         self.contents()
     }
 
+    /// Byte offset of this view from the start of [`Buffer::raw_buffer`].
+    pub(crate) fn span_offset(&self) -> usize {
+        self.span.start()
+    }
+
     /// The raw buffer behind this view.
     ///
     /// The bitwise pins run a frozen metallib's function beside the
@@ -775,6 +781,11 @@ impl Device {
 }
 
 impl Device {
+    /// Raw Metal device handle for crate-internal subsystems.
+    pub(crate) fn raw_device(&self) -> &ProtocolObject<dyn MTLDevice> {
+        &self.metal
+    }
+
     /// Open the default device and compile the committed kernel library.
     ///
     /// Requested kernels and their dependencies compile eagerly, so a missing
@@ -972,6 +983,9 @@ impl Device {
             for &name in relpos_prefill::MOE_TENSOR_KERNELS.iter().chain(&[
                 relpos_prefill::MOE_SCAN_4B_KERNEL,
                 relpos_prefill::MOE_COMBINE_TOPK_BF16_KERNEL,
+                loop_ops::MOE_SCATTER_WAVE_Y_F32_KERNEL,
+                loop_ops::MOE_SCATTER_WAVE_Y_BF16_KERNEL,
+                loop_ops::MOE_INTERLEAVE_W13_SLOTS_KERNEL,
                 F32_TO_I8_G64_KERNEL,
                 BF16_TO_I8_G64_KERNEL,
             ]) {
@@ -1807,6 +1821,27 @@ impl Device {
         })
     }
 
+    /// Allocate a zeroed shared buffer of `bytes` bytes without registering it
+    /// in the resident keep-alive tracker.
+    ///
+    /// Transient and staging buffers use this constructor so they do not bloat
+    /// keep-alive residency tracking.
+    pub fn buffer_untracked(&self, bytes: usize) -> Result<Buffer, GpuError> {
+        let length = bytes.max(1);
+        let inner = self
+            .metal
+            .new_buffer(length, MTLResourceOptions::STORAGE_MODE_SHARED)
+            .ok_or(GpuError::AllocationFailed { bytes: length })?;
+        Ok(Buffer {
+            inner,
+            span: Range {
+                start: 0,
+                end: length,
+            },
+            _keepalive: None,
+        })
+    }
+
     /// Upload a byte slice into a fresh device buffer.
     pub fn buffer_from_bytes(&self, bytes: &[u8]) -> Result<Buffer, GpuError> {
         let buffer = self.buffer(bytes.len())?;
@@ -2378,6 +2413,12 @@ impl Encoder<'_> {
     /// The device this encoder records work for.
     pub fn device(&self) -> &Device {
         self.device
+    }
+
+    /// Number of closed split command buffers currently recorded on this encoder.
+    #[cfg(all(test, feature = "device-tests"))]
+    pub(crate) fn closed_count(&self) -> usize {
+        self.closed.borrow().len()
     }
 
     /// Whether this device runs the tensor-operations affine 4-bit matmul.
@@ -3108,12 +3149,13 @@ impl Encoder<'_> {
     pub fn finish_deferred(self) -> Result<DeferredCommit, GpuError> {
         let buffers = self.close_buffers();
         let Some(last) = buffers.last() else {
-            return Ok(DeferredCommit { command: None });
+            return Ok(DeferredCommit {
+                commands: Vec::new(),
+            });
         };
-        let command = last.command.clone();
         let started = std::time::Instant::now();
         self.device.touch_real_commit();
-        command.commit();
+        last.command.commit();
         self.commit_call_seconds
             .set(self.commit_call_seconds.get() + started.elapsed().as_secs_f64());
         if let Some(setting) = &self.setting {
@@ -3123,7 +3165,7 @@ impl Encoder<'_> {
             setting.instrument.record_wait(self.wait_seconds.get());
         }
         Ok(DeferredCommit {
-            command: Some(command),
+            commands: buffers.into_iter().map(|buffer| buffer.command).collect(),
         })
     }
 
@@ -3266,14 +3308,16 @@ impl Encoder<'_> {
         event: &ProtocolObject<dyn MTLSharedEvent>,
         value: u64,
     ) -> Result<(), GpuError> {
-        {
+        let closed = {
             let mut open = self.open.borrow_mut();
-            let open = open.as_mut().expect("the encoder is open");
-            open.encoder.end_encoding();
+            let Some(buffer) = open.take() else {
+                return Err(GpuError::Encode(
+                    "cannot signal event on a closed encoder".to_string(),
+                ));
+            };
+            buffer.encoder.end_encoding();
             let as_event: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(event);
-            open.command.encode_signal_event_value(as_event, value);
-            self.device.touch_real_commit();
-            open.command.commit();
+            buffer.command.encode_signal_event_value(as_event, value);
             let next_command = self
                 .device
                 .queue
@@ -3283,10 +3327,31 @@ impl Encoder<'_> {
             let next_encoder = next_command
                 .compute_command_encoder()
                 .ok_or(GpuError::NoDevice)?;
-            open.command = next_command;
-            open.encoder = next_encoder;
-            open.last_pipeline.set(0);
+            if let Some(setting) = &self.setting {
+                setting.instrument.record_buffer();
+            }
+            *open = Some(OpenBuffer {
+                family: None,
+                kernel: None,
+                command: next_command,
+                encoder: next_encoder,
+                last_pipeline: Cell::new(0),
+            });
+            buffer
+        };
+        let started = std::time::Instant::now();
+        self.device.touch_real_commit();
+        closed.command.commit();
+        self.commit_call_seconds
+            .set(self.commit_call_seconds.get() + started.elapsed().as_secs_f64());
+        if let Some(setting) = &self.setting {
+            setting.instrument.flush();
         }
+        self.closed.borrow_mut().push(ClosedBuffer {
+            family: closed.family.unwrap_or(KernelFamily::Other),
+            kernel: closed.kernel,
+            command: closed.command,
+        });
         self.replay_arguments();
         Ok(())
     }
@@ -3325,25 +3390,27 @@ impl Encoder<'_> {
 /// the wait is a separate step the caller takes once every evaluation is in
 /// the service's hands.
 pub struct DeferredCommit {
-    command: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    commands: Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
 }
 
 impl DeferredCommit {
-    /// Wait for the committed buffer to complete, and check its status.
+    /// Wait for the committed buffer(s) to complete, and check their status.
     pub fn wait(self) -> Result<(), GpuError> {
-        let Some(command) = self.command else {
+        let Some(last) = self.commands.last() else {
             return Ok(());
         };
-        command.wait_until_completed();
-        let status = command.status();
-        if status != MTLCommandBufferStatus::Completed {
-            let reason = command
-                .error()
-                .map(|error| error.to_string())
-                .unwrap_or_else(|| "no device error was reported".to_string());
-            return Err(GpuError::Encode(format!(
-                "the command buffer finished with status {status:?}: {reason}"
-            )));
+        last.wait_until_completed();
+        for command in &self.commands {
+            let status = command.status();
+            if status != MTLCommandBufferStatus::Completed {
+                let reason = command
+                    .error()
+                    .map(|error| error.to_string())
+                    .unwrap_or_else(|| "no device error was reported".to_string());
+                return Err(GpuError::Encode(format!(
+                    "the command buffer finished with status {status:?}: {reason}"
+                )));
+            }
         }
         Ok(())
     }

@@ -4850,3 +4850,134 @@ kernel void moe_grouped_f32_w2(device const float* inter_in [[buffer(0)]],
     }
     expert_y[ulong(gp) * ulong(p.hidden_size) + ulong(d_col)] = acc * grouped_weights[gp];
 }
+
+// ---------------------------------------------------------------------------
+// 6. Streamed MoE Wave-Scatter & Split-Expert W13 Interleave Kernels
+// ---------------------------------------------------------------------------
+
+constant uint MOEG_SLOT_ABSENT = 0xFFFFFFFFu;
+
+struct MoeScatterWaveParams {
+    uint total_assign;
+    uint hidden_size;
+    uint src_rows;
+    uint pad1;
+};
+
+struct MoeInterleaveW13Params {
+    uint count;
+    uint half_rows;
+    uint row_u16s;
+    uint slot_count;
+};
+
+template <typename ElemT, typename Vec4T, typename PackedVec4T>
+MOEG_INLINE void moeg_scatter_wave_y_impl(device const uint* wave_slot_ids,
+                                          device const uint* assign_to_grouped,
+                                          device const ElemT* src_expert_y,
+                                          device ElemT* dst_wave_expert_y,
+                                          constant MoeScatterWaveParams& p,
+                                          uint2 gid) {
+    uint a = gid.y;
+    if (a >= p.total_assign || p.hidden_size == 0u) {
+        return;
+    }
+    if (wave_slot_ids[a] == MOEG_SLOT_ABSENT) {
+        return;
+    }
+    uint gp = assign_to_grouped[a];
+    if (p.src_rows != 0u && gp >= p.src_rows) {
+        return;
+    }
+    if ((p.hidden_size & 3u) == 0u) {
+        ulong d4 = ulong(gid.x);
+        ulong d4_total = ulong(p.hidden_size >> 2u);
+        if (d4 >= d4_total) {
+            return;
+        }
+        ulong src_off = ulong(gp) * ulong(p.hidden_size) + (d4 << 2u);
+        ulong dst_off = ulong(a) * ulong(p.hidden_size) + (d4 << 2u);
+        Vec4T v = Vec4T(*reinterpret_cast<device const PackedVec4T*>(src_expert_y + src_off));
+        *reinterpret_cast<device PackedVec4T*>(dst_wave_expert_y + dst_off) = PackedVec4T(v);
+        return;
+    }
+    uint col0 = gid.x * 4u;
+    if (col0 >= p.hidden_size) {
+        return;
+    }
+    ulong src_base = ulong(gp) * ulong(p.hidden_size) + ulong(col0);
+    ulong dst_base = ulong(a) * ulong(p.hidden_size) + ulong(col0);
+    for (uint k = 0u; k < 4u && (col0 + k) < p.hidden_size; ++k) {
+        dst_wave_expert_y[dst_base + ulong(k)] = src_expert_y[src_base + ulong(k)];
+    }
+}
+
+kernel void moe_scatter_wave_y_f32(device const uint* wave_slot_ids [[buffer(0)]],
+                                   device const uint* assign_to_grouped [[buffer(1)]],
+                                   device const float* src_expert_y [[buffer(2)]],
+                                   device float* dst_wave_expert_y [[buffer(3)]],
+                                   constant MoeScatterWaveParams& p [[buffer(4)]],
+                                   uint2 gid [[thread_position_in_grid]]) {
+    moeg_scatter_wave_y_impl<float, float4, packed_float4>(
+        wave_slot_ids, assign_to_grouped, src_expert_y, dst_wave_expert_y, p, gid
+    );
+}
+
+kernel void moe_scatter_wave_y_bf16(device const uint* wave_slot_ids [[buffer(0)]],
+                                    device const uint* assign_to_grouped [[buffer(1)]],
+                                    device const ushort* src_expert_y [[buffer(2)]],
+                                    device ushort* dst_wave_expert_y [[buffer(3)]],
+                                    constant MoeScatterWaveParams& p [[buffer(4)]],
+                                    uint2 gid [[thread_position_in_grid]]) {
+    moeg_scatter_wave_y_impl<ushort, ushort4, packed_ushort4>(
+        wave_slot_ids, assign_to_grouped, src_expert_y, dst_wave_expert_y, p, gid
+    );
+}
+
+kernel void moe_interleave_w13_slots(device const uint* dst_slots [[buffer(0)]],
+                                     device const ushort* src_gate [[buffer(1)]],
+                                     device const ushort* src_up [[buffer(2)]],
+                                     device ushort* dst_w13 [[buffer(3)]],
+                                     constant MoeInterleaveW13Params& p [[buffer(4)]],
+                                     uint3 gid [[thread_position_in_grid]]) {
+    uint i = gid.z;
+    uint r = gid.y;
+    if (i >= p.count || r >= p.half_rows || p.row_u16s == 0u) {
+        return;
+    }
+    uint dst_slot = dst_slots[i];
+    if (p.slot_count != 0u && dst_slot >= p.slot_count) {
+        return;
+    }
+    ulong src_row_idx = ulong(i) * ulong(p.half_rows) + ulong(r);
+    ulong dst_gate_row_idx = (ulong(dst_slot) * 2ul * ulong(p.half_rows)) + 2ul * ulong(r);
+    ulong dst_up_row_idx = dst_gate_row_idx + 1ul;
+
+    if ((p.row_u16s & 3u) == 0u) {
+        ulong c4 = ulong(gid.x);
+        ulong row_u64s = ulong(p.row_u16s >> 2u);
+        if (c4 >= row_u64s) {
+            return;
+        }
+        ulong src_off = src_row_idx * ulong(p.row_u16s) + (c4 << 2u);
+        ulong dst_g_off = dst_gate_row_idx * ulong(p.row_u16s) + (c4 << 2u);
+        ulong dst_u_off = dst_up_row_idx * ulong(p.row_u16s) + (c4 << 2u);
+        ushort4 gv = ushort4(*reinterpret_cast<device const packed_ushort4*>(src_gate + src_off));
+        ushort4 uv = ushort4(*reinterpret_cast<device const packed_ushort4*>(src_up + src_off));
+        *reinterpret_cast<device packed_ushort4*>(dst_w13 + dst_g_off) = packed_ushort4(gv);
+        *reinterpret_cast<device packed_ushort4*>(dst_w13 + dst_u_off) = packed_ushort4(uv);
+        return;
+    }
+
+    uint c0 = gid.x * 4u;
+    if (c0 >= p.row_u16s) {
+        return;
+    }
+    ulong src_base = src_row_idx * ulong(p.row_u16s) + ulong(c0);
+    ulong dst_g_base = dst_gate_row_idx * ulong(p.row_u16s) + ulong(c0);
+    ulong dst_u_base = dst_up_row_idx * ulong(p.row_u16s) + ulong(c0);
+    for (uint k = 0u; k < 4u && (c0 + k) < p.row_u16s; ++k) {
+        dst_w13[dst_g_base + ulong(k)] = src_gate[src_base + ulong(k)];
+        dst_w13[dst_u_base + ulong(k)] = src_up[src_base + ulong(k)];
+    }
+}

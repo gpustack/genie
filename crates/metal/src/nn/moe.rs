@@ -396,6 +396,29 @@ fn encode_moe_combine_epilogue(
     expert_y_bf16: bool,
     epilogue: MoeCombineEpilogue<'_>,
 ) -> Result<(), GpuError> {
+    encode_moe_combine_epilogue_buffers(
+        encoder,
+        &ws.expert_y,
+        &ws.assign_to_grouped,
+        num_tokens,
+        hidden_size,
+        top_k,
+        expert_y_bf16,
+        epilogue,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_moe_combine_epilogue_buffers(
+    encoder: &Encoder<'_>,
+    expert_y_buf: &Buffer,
+    assign_to_grouped_buf: &Buffer,
+    num_tokens: usize,
+    hidden_size: usize,
+    top_k: usize,
+    expert_y_bf16: bool,
+    epilogue: MoeCombineEpilogue<'_>,
+) -> Result<(), GpuError> {
     match epilogue {
         MoeCombineEpilogue::PlainOut(out) => {
             let use_vec4 = hidden_size.is_multiple_of(4);
@@ -405,8 +428,8 @@ fn encode_moe_combine_epilogue(
             push_u32(&mut comb_params, top_k as u32);
             push_u32(&mut comb_params, u32::from(use_vec4));
 
-            encoder.bind(0, &ws.expert_y);
-            encoder.bind(1, &ws.assign_to_grouped);
+            encoder.bind(0, expert_y_buf);
+            encoder.bind(1, assign_to_grouped_buf);
             encoder.bind(2, out);
             encoder.set_bytes(3, &comb_params);
             let kernel = if expert_y_bf16 {
@@ -436,7 +459,7 @@ fn encode_moe_combine_epilogue(
         } => {
             let (ts_buf, max_rows, has_tree) = match tree_slots {
                 Some((b, mr)) => (b, mr, 1u32),
-                None => (&ws.assign_to_grouped, MAX_SHORTCONV_BATCHED_ROWS, 0u32),
+                None => (assign_to_grouped_buf, MAX_SHORTCONV_BATCHED_ROWS, 0u32),
             };
             let mut params = Vec::with_capacity(32);
             push_u32(&mut params, hidden_size as u32);
@@ -456,8 +479,8 @@ fn encode_moe_combine_epilogue(
                 push_u32(&mut lane_meta, l.step_offset as u32);
             }
 
-            encoder.bind(0, &ws.expert_y);
-            encoder.bind(1, &ws.assign_to_grouped);
+            encoder.bind(0, expert_y_buf);
+            encoder.bind(1, assign_to_grouped_buf);
             encoder.bind(2, static_weights);
             encoder.bind(3, residual.unwrap_or(out));
             encoder.bind(4, out);
@@ -2186,6 +2209,1529 @@ pub fn encode_moe_bucketed_gemm_tensor_w4a8_with_epilogue(
     }
 
     encode_moe_combine_epilogue(encoder, ws, num_tokens, hidden_size, top_k, true, epilogue)
+}
+
+// ---------------------------------------------------------------------------
+// 1b. Streamed Multi-Wave Partial-Wave Bounds & Canonical Combine Entrypoints
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn validate_moe_wave_workspace(
+    topk_ids_buf: &Buffer,
+    ws: &MoeGroupedWorkspace,
+    num_tokens: usize,
+    slot_count: usize,
+    top_k: usize,
+    wave_assign: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    inter_elem_bytes: usize,
+    expert_y_bf16: bool,
+    need_buckets: bool,
+    label: &str,
+) -> Result<usize, GpuError> {
+    if num_tokens == 0 || num_tokens > ws.max_tokens() {
+        return Err(GpuError::Encode(format!(
+            "{label} requires 1..={} tokens, got {num_tokens}",
+            ws.max_tokens()
+        )));
+    }
+    if slot_count == 0 || slot_count > MAX_MOE_EXPERTS {
+        return Err(GpuError::Encode(format!(
+            "{label} requires slot_count in 1..={MAX_MOE_EXPERTS}, got {slot_count}"
+        )));
+    }
+    if top_k == 0 || top_k > super::loop_ops::MAX_MOE_TOPK {
+        return Err(GpuError::Encode(format!(
+            "{label} requires top_k in 1..={}, got {top_k}",
+            super::loop_ops::MAX_MOE_TOPK
+        )));
+    }
+    if hidden_size == 0 || intermediate_size == 0 {
+        return Err(GpuError::Encode(format!(
+            "{label} requires non-zero hidden_size and intermediate_size"
+        )));
+    }
+    let total_assign = num_tokens
+        .checked_mul(top_k)
+        .ok_or_else(|| GpuError::Encode(format!("{label} total_assign overflow")))?;
+    if wave_assign > total_assign {
+        return Err(GpuError::Encode(format!(
+            "{label} wave_assign ({wave_assign}) exceeds total_assign ({total_assign})"
+        )));
+    }
+    let assign_u32_bytes = checked_f32_bytes(total_assign, 1, "wave topk_ids")?;
+    check_buf_bytes(topk_ids_buf, assign_u32_bytes, "wave topk_ids")?;
+    check_buf_bytes(&ws.topk_weights, assign_u32_bytes, "ws.topk_weights")?;
+    check_buf_bytes(
+        &ws.assign_to_grouped,
+        assign_u32_bytes,
+        "ws.assign_to_grouped",
+    )?;
+    check_buf_bytes(
+        &ws.active_experts,
+        checked_f32_bytes(slot_count, 1, "ws.active_experts")?,
+        "ws.active_experts",
+    )?;
+    check_buf_bytes(
+        &ws.expert_offsets,
+        checked_f32_bytes(slot_count + 1, 1, "ws.expert_offsets")?,
+        "ws.expert_offsets",
+    )?;
+    check_buf_bytes(&ws.indirect_args, 6 * 4, "ws.indirect_args")?;
+
+    if wave_assign > 0 {
+        let wave_u32_bytes = checked_f32_bytes(wave_assign, 1, "wave grouped")?;
+        check_buf_bytes(&ws.grouped_tokens, wave_u32_bytes, "ws.grouped_tokens")?;
+        check_buf_bytes(&ws.grouped_weights, wave_u32_bytes, "ws.grouped_weights")?;
+        let inter_bytes = wave_assign
+            .checked_mul(intermediate_size)
+            .and_then(|n| n.checked_mul(inter_elem_bytes))
+            .ok_or_else(|| GpuError::Encode(format!("{label} inter_buf byte overflow")))?;
+        check_buf_bytes(&ws.inter_buf, inter_bytes, "ws.inter_buf")?;
+        let ey_bytes = if expert_y_bf16 {
+            checked_f16_bytes(wave_assign, hidden_size, "ws.expert_y")?
+        } else {
+            checked_f32_bytes(wave_assign, hidden_size, "ws.expert_y")?
+        };
+        check_buf_bytes(&ws.expert_y, ey_bytes, "ws.expert_y")?;
+    }
+
+    if need_buckets {
+        check_buf_bytes(
+            &ws.expert_counts,
+            checked_f32_bytes(slot_count, 1, "ws.expert_counts")?,
+            "ws.expert_counts",
+        )?;
+        let min_tiles_64 = (wave_assign / 64) + slot_count + 1;
+        check_buf_bytes(&ws.tiles_64, min_tiles_64 * 16, "ws.tiles_64")?;
+        check_buf_bytes(&ws.tiles_32, (slot_count + 1) * 16, "ws.tiles_32")?;
+        check_buf_bytes(&ws.tiles_16, (slot_count + 1) * 16, "ws.tiles_16")?;
+        check_buf_bytes(&ws.indirect_args, 18 * 4, "ws.indirect_args")?;
+    }
+
+    Ok(total_assign)
+}
+
+/// Encode one partial wave of Decode / Small-Batch (`num_tokens <= 16`) Indirect Grouped MoE GEMV
+/// using remapped `topk_ids_buf` (`0..slot_count`, `SLOT_ABSENT = 0xFFFF_FFFF` for out-of-wave
+/// assignments) without running final combine, returning `expert_y_bf16`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_moe_indirect_gemv_wave(
+    encoder: &Encoder<'_>,
+    topk_ids_buf: &Buffer,
+    x: &Buffer,
+    w13: MoeExpertWeights<'_>,
+    w2: MoeExpertWeights<'_>,
+    ws: &MoeGroupedWorkspace,
+    num_tokens: usize,
+    slot_count: usize,
+    top_k: usize,
+    wave_assign: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    activation: MoeActivationKind,
+) -> Result<bool, GpuError> {
+    if num_tokens == 0 || num_tokens > MAX_MOE_INDIRECT_GEMV_TOKENS {
+        return Err(GpuError::Encode(format!(
+            "encode_moe_indirect_gemv_wave requires 1..={MAX_MOE_INDIRECT_GEMV_TOKENS} tokens, got {num_tokens}"
+        )));
+    }
+    let both_q4_fast = num_tokens <= MAX_MOE_INDIRECT_GEMV_TOKENS
+        && matches!(w13, MoeExpertWeights::Affine { bits: 4, .. })
+        && matches!(w2, MoeExpertWeights::Affine { bits: 4, .. })
+        && hidden_size.is_multiple_of(64)
+        && intermediate_size.is_multiple_of(64);
+    validate_moe_wave_workspace(
+        topk_ids_buf,
+        ws,
+        num_tokens,
+        slot_count,
+        top_k,
+        wave_assign,
+        hidden_size,
+        intermediate_size,
+        4,
+        both_q4_fast,
+        false,
+        "encode_moe_indirect_gemv_wave",
+    )?;
+    check_buf_bytes(
+        x,
+        checked_f32_bytes(num_tokens, hidden_size, "MoE GEMV wave x")?,
+        "MoE GEMV wave x",
+    )?;
+    validate_moe_weights_common(
+        w13,
+        slot_count,
+        2 * intermediate_size,
+        hidden_size,
+        true,
+        "MoE wave w13",
+    )?;
+    validate_moe_weights_common(
+        w2,
+        slot_count,
+        hidden_size,
+        intermediate_size,
+        true,
+        "MoE wave w2",
+    )?;
+    let (act_kind, gate_sc, up_sc) = activation_raw(activation)?;
+
+    if wave_assign == 0 {
+        return Ok(both_q4_fast);
+    }
+
+    let active_cap =
+        (ws.active_experts.len() / 4).min((ws.expert_offsets.len() / 4).saturating_sub(1));
+    let chunk_m8 = num_tokens > 8
+        && !encoder.device.supports_moe_tensor_gemm()
+        && num_tokens.saturating_mul(top_k) <= active_cap
+        && matches!(w13, MoeExpertWeights::Affine { .. })
+        && matches!(w2, MoeExpertWeights::Affine { .. });
+    let max_tile_tokens: u32 = if chunk_m8 { 8 } else { 0 };
+    let w13_use_m1 = num_tokens == 1 && matches!(w13, MoeExpertWeights::Affine { .. });
+    let w13_use_c2_r16 = both_q4_fast && num_tokens > 8 && !chunk_m8;
+    let w2_use_m1 =
+        !both_q4_fast && num_tokens == 1 && matches!(w2, MoeExpertWeights::Affine { .. });
+    let w13_gx = if w13_use_c2_r16 || w13_use_m1 {
+        intermediate_size.div_ceil(8)
+    } else {
+        intermediate_size.div_ceil(4)
+    };
+    let w2_gx = if both_q4_fast {
+        hidden_size.div_ceil(16)
+    } else if w2_use_m1 {
+        hidden_size.div_ceil(8)
+    } else {
+        hidden_size.div_ceil(4)
+    };
+
+    let mut plan_params = Vec::with_capacity(32);
+    push_u32(&mut plan_params, num_tokens as u32);
+    push_u32(&mut plan_params, slot_count as u32);
+    push_u32(&mut plan_params, top_k as u32);
+    push_u32(&mut plan_params, hidden_size as u32);
+    push_u32(&mut plan_params, intermediate_size as u32);
+    push_u32(&mut plan_params, w13_gx as u32);
+    push_u32(&mut plan_params, w2_gx as u32);
+    push_u32(&mut plan_params, max_tile_tokens);
+
+    encoder.bind(0, topk_ids_buf);
+    encoder.bind(1, &ws.topk_weights);
+    encoder.bind(2, &ws.active_experts);
+    encoder.bind(3, &ws.expert_offsets);
+    encoder.bind(4, &ws.grouped_tokens);
+    encoder.bind(5, &ws.grouped_weights);
+    encoder.bind(6, &ws.assign_to_grouped);
+    encoder.bind(7, &ws.indirect_args);
+    encoder.set_bytes(8, &plan_params);
+    encoder.dispatch_threadgroups("moe_plan_indirect_gemv", 1, 1, 256)?;
+
+    let mut exec_params = Vec::with_capacity(32);
+    push_u32(&mut exec_params, num_tokens as u32);
+    push_u32(&mut exec_params, hidden_size as u32);
+    push_u32(&mut exec_params, intermediate_size as u32);
+    push_u32(&mut exec_params, act_kind);
+    push_f32(&mut exec_params, gate_sc);
+    push_f32(&mut exec_params, up_sc);
+    push_u32(&mut exec_params, 0);
+    push_u32(&mut exec_params, 0);
+
+    match w13 {
+        MoeExpertWeights::Affine {
+            bits,
+            packed,
+            scales,
+            biases,
+        } => {
+            let kname = if num_tokens == 1 {
+                match bits {
+                    4 => "moe_gemv_w13_situ_q4_m1",
+                    5 => "moe_gemv_w13_situ_q5_m1",
+                    6 => "moe_gemv_w13_situ_q6_m1",
+                    8 => "moe_gemv_w13_situ_q8_m1",
+                    _ => return Err(GpuError::Encode("invalid w13 bits".into())),
+                }
+            } else if num_tokens <= 8 || chunk_m8 {
+                match bits {
+                    4 => "moe_gemv_w13_situ_q4_m8",
+                    5 => "moe_gemv_w13_situ_q5_m8",
+                    6 => "moe_gemv_w13_situ_q6_m8",
+                    8 => "moe_gemv_w13_situ_q8_m8",
+                    _ => return Err(GpuError::Encode("invalid w13 bits".into())),
+                }
+            } else {
+                match bits {
+                    4 if both_q4_fast => MOE_GEMV_W13_SITU_Q4_C2_R16_KERNEL,
+                    4 => "moe_gemv_w13_situ_q4",
+                    5 => "moe_gemv_w13_situ_q5",
+                    6 => "moe_gemv_w13_situ_q6",
+                    8 => "moe_gemv_w13_situ_q8",
+                    _ => return Err(GpuError::Encode("invalid w13 bits".into())),
+                }
+            };
+            encoder.bind(0, x);
+            encoder.bind(1, packed);
+            encoder.bind(2, scales);
+            encoder.bind(3, biases);
+            encoder.bind(4, &ws.active_experts);
+            encoder.bind(5, &ws.expert_offsets);
+            encoder.bind(6, &ws.grouped_tokens);
+            encoder.bind(7, &ws.inter_buf);
+            encoder.set_bytes(8, &exec_params);
+            encoder.dispatch_threadgroups_indirect(kname, &ws.indirect_args, 0, 128)?;
+        }
+        MoeExpertWeights::Bf16 { weight } => {
+            encoder.bind(0, x);
+            encoder.bind(1, weight);
+            encoder.bind(2, &ws.active_experts);
+            encoder.bind(3, &ws.expert_offsets);
+            encoder.bind(4, &ws.grouped_tokens);
+            encoder.bind(5, &ws.inter_buf);
+            encoder.set_bytes(6, &exec_params);
+            encoder.dispatch_threadgroups_indirect(
+                "moe_gemv_w13_situ_bf16",
+                &ws.indirect_args,
+                0,
+                128,
+            )?;
+        }
+        MoeExpertWeights::F32 { weight } => {
+            encoder.bind(0, x);
+            encoder.bind(1, weight);
+            encoder.bind(2, &ws.active_experts);
+            encoder.bind(3, &ws.expert_offsets);
+            encoder.bind(4, &ws.grouped_tokens);
+            encoder.bind(5, &ws.inter_buf);
+            encoder.set_bytes(6, &exec_params);
+            encoder.dispatch_threadgroups_indirect(
+                "moe_gemv_w13_situ_f32",
+                &ws.indirect_args,
+                0,
+                128,
+            )?;
+        }
+    }
+
+    match w2 {
+        MoeExpertWeights::Affine {
+            bits,
+            packed,
+            scales,
+            biases,
+        } => {
+            let kname = if num_tokens == 1 {
+                match bits {
+                    4 if both_q4_fast => MOE_GEMV_W2_Q4_HW2_BF16_R1_KERNEL,
+                    4 => "moe_gemv_w2_q4_m1",
+                    5 => "moe_gemv_w2_q5_m1",
+                    6 => "moe_gemv_w2_q6_m1",
+                    8 => "moe_gemv_w2_q8_m1",
+                    _ => return Err(GpuError::Encode("invalid w2 bits".into())),
+                }
+            } else if num_tokens <= 8 || chunk_m8 {
+                match bits {
+                    4 if both_q4_fast => MOE_GEMV_W2_Q4_HW2_BF16_R8_KERNEL,
+                    4 => "moe_gemv_w2_q4_m8",
+                    5 => "moe_gemv_w2_q5_m8",
+                    6 => "moe_gemv_w2_q6_m8",
+                    8 => "moe_gemv_w2_q8_m8",
+                    _ => return Err(GpuError::Encode("invalid w2 bits".into())),
+                }
+            } else {
+                match bits {
+                    4 if both_q4_fast => MOE_GEMV_W2_Q4_HW2_BF16_R16_KERNEL,
+                    4 => "moe_gemv_w2_q4",
+                    5 => "moe_gemv_w2_q5",
+                    6 => "moe_gemv_w2_q6",
+                    8 => "moe_gemv_w2_q8",
+                    _ => return Err(GpuError::Encode("invalid w2 bits".into())),
+                }
+            };
+            encoder.bind(0, &ws.inter_buf);
+            encoder.bind(1, packed);
+            encoder.bind(2, scales);
+            encoder.bind(3, biases);
+            encoder.bind(4, &ws.active_experts);
+            encoder.bind(5, &ws.expert_offsets);
+            encoder.bind(6, &ws.grouped_weights);
+            encoder.bind(7, &ws.expert_y);
+            encoder.set_bytes(8, &exec_params);
+            encoder.dispatch_threadgroups_indirect(kname, &ws.indirect_args, 12, 128)?;
+        }
+        MoeExpertWeights::Bf16 { weight } => {
+            encoder.bind(0, &ws.inter_buf);
+            encoder.bind(1, weight);
+            encoder.bind(2, &ws.active_experts);
+            encoder.bind(3, &ws.expert_offsets);
+            encoder.bind(4, &ws.grouped_weights);
+            encoder.bind(5, &ws.expert_y);
+            encoder.set_bytes(6, &exec_params);
+            encoder.dispatch_threadgroups_indirect(
+                "moe_gemv_w2_bf16",
+                &ws.indirect_args,
+                12,
+                128,
+            )?;
+        }
+        MoeExpertWeights::F32 { weight } => {
+            encoder.bind(0, &ws.inter_buf);
+            encoder.bind(1, weight);
+            encoder.bind(2, &ws.active_experts);
+            encoder.bind(3, &ws.expert_offsets);
+            encoder.bind(4, &ws.grouped_weights);
+            encoder.bind(5, &ws.expert_y);
+            encoder.set_bytes(6, &exec_params);
+            encoder.dispatch_threadgroups_indirect(
+                "moe_gemv_w2_f32",
+                &ws.indirect_args,
+                12,
+                128,
+            )?;
+        }
+    }
+
+    Ok(both_q4_fast)
+}
+
+/// Encode one partial wave of 3-Bucket (`{64, 32, 16}`) HMMA / `FP32` Grouped MoE GEMM, bounding
+/// `moe_grouped_f32_*` to `0..wave_assign` without running final combine, returning `expert_y_bf16`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_moe_bucketed_gemm_wave(
+    encoder: &Encoder<'_>,
+    topk_ids_buf: &Buffer,
+    x: &Buffer,
+    w13: MoeExpertWeights<'_>,
+    w2: MoeExpertWeights<'_>,
+    ws: &MoeGroupedWorkspace,
+    num_tokens: usize,
+    slot_count: usize,
+    top_k: usize,
+    wave_assign: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    activation: MoeActivationKind,
+) -> Result<bool, GpuError> {
+    let is_f32_dense =
+        matches!(w13, MoeExpertWeights::F32 { .. }) || matches!(w2, MoeExpertWeights::F32 { .. });
+    if is_f32_dense
+        && !(matches!(w13, MoeExpertWeights::F32 { .. })
+            && matches!(w2, MoeExpertWeights::F32 { .. }))
+    {
+        return Err(GpuError::Encode(
+            "F32 MoE expert mode requires both w13 and w2 in F32".into(),
+        ));
+    }
+    validate_moe_wave_workspace(
+        topk_ids_buf,
+        ws,
+        num_tokens,
+        slot_count,
+        top_k,
+        wave_assign,
+        hidden_size,
+        intermediate_size,
+        if is_f32_dense { 4 } else { 2 },
+        false,
+        true,
+        "encode_moe_bucketed_gemm_wave",
+    )?;
+    check_buf_bytes(
+        x,
+        checked_f32_bytes(num_tokens, hidden_size, "MoE GEMM wave x")?,
+        "MoE GEMM wave x",
+    )?;
+    if !is_f32_dense {
+        check_buf_bytes(
+            &ws.x_half,
+            checked_f16_bytes(num_tokens, hidden_size, "MoE GEMM wave x_half")?,
+            "MoE GEMM wave x_half",
+        )?;
+    }
+    validate_moe_weights_common(
+        w13,
+        slot_count,
+        2 * intermediate_size,
+        hidden_size,
+        true,
+        "MoE wave w13",
+    )?;
+    validate_moe_weights_common(
+        w2,
+        slot_count,
+        hidden_size,
+        intermediate_size,
+        true,
+        "MoE wave w2",
+    )?;
+    let (act_kind, gate_sc, up_sc) = activation_raw(activation)?;
+
+    if wave_assign == 0 {
+        return Ok(false);
+    }
+
+    let w13_gx = (2 * intermediate_size).div_ceil(64);
+    let w2_gx = hidden_size.div_ceil(64);
+
+    let mut plan_params = Vec::with_capacity(32);
+    push_u32(&mut plan_params, num_tokens as u32);
+    push_u32(&mut plan_params, slot_count as u32);
+    push_u32(&mut plan_params, top_k as u32);
+    push_u32(&mut plan_params, hidden_size as u32);
+    push_u32(&mut plan_params, intermediate_size as u32);
+    push_u32(&mut plan_params, w13_gx as u32);
+    push_u32(&mut plan_params, w2_gx as u32);
+    push_u32(&mut plan_params, 0);
+
+    encoder.bind(0, topk_ids_buf);
+    encoder.bind(1, &ws.expert_counts);
+    encoder.set_bytes(2, &plan_params);
+    encoder.dispatch_threadgroups(MOE_HIST_EXPERTS_KERNEL, slot_count, 1, 128)?;
+
+    encoder.bind(0, &ws.expert_counts);
+    encoder.bind(1, &ws.expert_offsets);
+    encoder.bind(2, &ws.tiles_64);
+    encoder.bind(3, &ws.tiles_32);
+    encoder.bind(4, &ws.tiles_16);
+    encoder.bind(5, &ws.indirect_args);
+    encoder.set_bytes(6, &plan_params);
+    encoder.dispatch_threadgroups("moe_scan_and_emit_buckets", 1, 1, 256)?;
+
+    encoder.bind(0, topk_ids_buf);
+    encoder.bind(1, &ws.topk_weights);
+    encoder.bind(2, &ws.expert_offsets);
+    encoder.bind(3, &ws.grouped_tokens);
+    encoder.bind(4, &ws.grouped_weights);
+    encoder.bind(5, &ws.assign_to_grouped);
+    encoder.set_bytes(6, &plan_params);
+    encoder.dispatch_threadgroups(MOE_PLACE_TOKENS_KERNEL, slot_count, 1, 32)?;
+
+    let mut exec_params = Vec::with_capacity(32);
+    push_u32(&mut exec_params, num_tokens as u32);
+    push_u32(&mut exec_params, hidden_size as u32);
+    push_u32(&mut exec_params, intermediate_size as u32);
+    push_u32(&mut exec_params, act_kind);
+    push_f32(&mut exec_params, gate_sc);
+    push_f32(&mut exec_params, up_sc);
+    push_u32(&mut exec_params, 0);
+    push_u32(&mut exec_params, 0);
+
+    if is_f32_dense {
+        let (MoeExpertWeights::F32 { weight: w13_b }, MoeExpertWeights::F32 { weight: w2_b }) =
+            (w13, w2)
+        else {
+            unreachable!("checked above");
+        };
+        encoder.bind(0, x);
+        encoder.bind(1, w13_b);
+        encoder.bind(2, &ws.expert_offsets);
+        encoder.bind(3, &ws.grouped_tokens);
+        encoder.bind(4, &ws.inter_buf);
+        encoder.set_bytes(5, &plan_params);
+        encoder.set_bytes(6, &exec_params);
+        encoder.dispatch(
+            "moe_grouped_f32_w13_situ",
+            intermediate_size,
+            wave_assign,
+            1,
+        )?;
+
+        encoder.bind(0, &ws.inter_buf);
+        encoder.bind(1, w2_b);
+        encoder.bind(2, &ws.expert_offsets);
+        encoder.bind(3, &ws.grouped_weights);
+        encoder.bind(4, &ws.expert_y);
+        encoder.set_bytes(5, &plan_params);
+        encoder.set_bytes(6, &exec_params);
+        encoder.dispatch("moe_grouped_f32_w2", hidden_size, wave_assign, 1)?;
+    } else {
+        let x_elems = num_tokens * hidden_size;
+        encoder.bind(0, x);
+        encoder.bind(1, &ws.x_half);
+        encoder.set_u32(2, x_elems as u32);
+        encoder.dispatch_1d("moe_f32_to_f16_sat", x_elems.div_ceil(4))?;
+
+        let tile_bufs = [&ws.tiles_64, &ws.tiles_32, &ws.tiles_16];
+        match w13 {
+            MoeExpertWeights::Affine {
+                bits,
+                packed,
+                scales,
+                biases,
+            } => {
+                let kernels: [&'static str; 3] = match bits {
+                    4 => [
+                        "moe_gemm_w13_situ_q4_m64",
+                        "moe_gemm_w13_situ_q4_m32",
+                        "moe_gemm_w13_situ_q4_m16",
+                    ],
+                    5 => [
+                        "moe_gemm_w13_situ_q5_m64",
+                        "moe_gemm_w13_situ_q5_m32",
+                        "moe_gemm_w13_situ_q5_m16",
+                    ],
+                    6 => [
+                        "moe_gemm_w13_situ_q6_m64",
+                        "moe_gemm_w13_situ_q6_m32",
+                        "moe_gemm_w13_situ_q6_m16",
+                    ],
+                    8 => [
+                        "moe_gemm_w13_situ_q8_m64",
+                        "moe_gemm_w13_situ_q8_m32",
+                        "moe_gemm_w13_situ_q8_m16",
+                    ],
+                    _ => return Err(GpuError::Encode("invalid w13 bits".into())),
+                };
+                for (b_idx, &kname) in kernels.iter().enumerate() {
+                    encoder.bind(0, &ws.x_half);
+                    encoder.bind(1, packed);
+                    encoder.bind(2, scales);
+                    encoder.bind(3, biases);
+                    encoder.bind(4, tile_bufs[b_idx]);
+                    encoder.bind(5, &ws.grouped_tokens);
+                    encoder.bind(6, &ws.inter_buf);
+                    encoder.set_bytes(7, &exec_params);
+                    encoder.dispatch_threadgroups_indirect(
+                        kname,
+                        &ws.indirect_args,
+                        b_idx * 12,
+                        128,
+                    )?;
+                }
+            }
+            MoeExpertWeights::Bf16 { weight } => {
+                let kernels = [
+                    "moe_gemm_w13_situ_bf16_m64",
+                    "moe_gemm_w13_situ_bf16_m32",
+                    "moe_gemm_w13_situ_bf16_m16",
+                ];
+                for (b_idx, &kname) in kernels.iter().enumerate() {
+                    encoder.bind(0, &ws.x_half);
+                    encoder.bind(1, weight);
+                    encoder.bind(2, tile_bufs[b_idx]);
+                    encoder.bind(3, &ws.grouped_tokens);
+                    encoder.bind(4, &ws.inter_buf);
+                    encoder.set_bytes(5, &exec_params);
+                    encoder.dispatch_threadgroups_indirect(
+                        kname,
+                        &ws.indirect_args,
+                        b_idx * 12,
+                        128,
+                    )?;
+                }
+            }
+            MoeExpertWeights::F32 { .. } => unreachable!(),
+        }
+
+        match w2 {
+            MoeExpertWeights::Affine {
+                bits,
+                packed,
+                scales,
+                biases,
+            } => {
+                let kernels: [&'static str; 3] = match bits {
+                    4 => [
+                        "moe_gemm_w2_q4_m64",
+                        "moe_gemm_w2_q4_m32",
+                        "moe_gemm_w2_q4_m16",
+                    ],
+                    5 => [
+                        "moe_gemm_w2_q5_m64",
+                        "moe_gemm_w2_q5_m32",
+                        "moe_gemm_w2_q5_m16",
+                    ],
+                    6 => [
+                        "moe_gemm_w2_q6_m64",
+                        "moe_gemm_w2_q6_m32",
+                        "moe_gemm_w2_q6_m16",
+                    ],
+                    8 => [
+                        "moe_gemm_w2_q8_m64",
+                        "moe_gemm_w2_q8_m32",
+                        "moe_gemm_w2_q8_m16",
+                    ],
+                    _ => return Err(GpuError::Encode("invalid w2 bits".into())),
+                };
+                for (b_idx, &kname) in kernels.iter().enumerate() {
+                    encoder.bind(0, &ws.inter_buf);
+                    encoder.bind(1, packed);
+                    encoder.bind(2, scales);
+                    encoder.bind(3, biases);
+                    encoder.bind(4, tile_bufs[b_idx]);
+                    encoder.bind(5, &ws.grouped_weights);
+                    encoder.bind(6, &ws.expert_y);
+                    encoder.set_bytes(7, &exec_params);
+                    encoder.dispatch_threadgroups_indirect(
+                        kname,
+                        &ws.indirect_args,
+                        36 + b_idx * 12,
+                        128,
+                    )?;
+                }
+            }
+            MoeExpertWeights::Bf16 { weight } => {
+                let kernels = [
+                    "moe_gemm_w2_bf16_m64",
+                    "moe_gemm_w2_bf16_m32",
+                    "moe_gemm_w2_bf16_m16",
+                ];
+                for (b_idx, &kname) in kernels.iter().enumerate() {
+                    encoder.bind(0, &ws.inter_buf);
+                    encoder.bind(1, weight);
+                    encoder.bind(2, tile_bufs[b_idx]);
+                    encoder.bind(3, &ws.grouped_weights);
+                    encoder.bind(4, &ws.expert_y);
+                    encoder.set_bytes(5, &exec_params);
+                    encoder.dispatch_threadgroups_indirect(
+                        kname,
+                        &ws.indirect_args,
+                        36 + b_idx * 12,
+                        128,
+                    )?;
+                }
+            }
+            MoeExpertWeights::F32 { .. } => unreachable!(),
+        }
+    }
+
+    Ok(false)
+}
+
+/// Encode one partial wave of Apple10 Metal 4 `FP16`-activation 4-Bucket (`{128, 64, 32, 16}`)
+/// Grouped MoE GEMM, bounding `moe_gather_x_half_*` to `0..wave_assign` without running final
+/// combine, returning `expert_y_bf16`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_moe_bucketed_gemm_tensor_wave(
+    encoder: &Encoder<'_>,
+    topk_ids_buf: &Buffer,
+    x: &Buffer,
+    x_pre_half: Option<&Buffer>,
+    w13: MoeExpertWeights<'_>,
+    w2: MoeExpertWeights<'_>,
+    ws: &MoeGroupedWorkspace,
+    scratch: &MoeTensorPrefillScratch,
+    num_tokens: usize,
+    slot_count: usize,
+    top_k: usize,
+    wave_assign: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    activation: MoeActivationKind,
+) -> Result<bool, GpuError> {
+    let both_q4 = matches!(w13, MoeExpertWeights::Affine { bits: 4, .. })
+        && matches!(w2, MoeExpertWeights::Affine { bits: 4, .. });
+    let total_assign = validate_moe_wave_workspace(
+        topk_ids_buf,
+        ws,
+        num_tokens,
+        slot_count,
+        top_k,
+        wave_assign,
+        hidden_size,
+        intermediate_size,
+        2,
+        both_q4,
+        true,
+        "encode_moe_bucketed_gemm_tensor_wave",
+    )?;
+    if total_assign > scratch.max_assign()
+        || hidden_size != scratch.hidden_size()
+        || intermediate_size > scratch.max_inter_cols()
+    {
+        return Err(GpuError::Encode(
+            "MoeTensorPrefillScratch incompatible with MoE tensor GEMM wave shape".into(),
+        ));
+    }
+    check_buf_bytes(
+        x,
+        checked_f32_bytes(num_tokens, hidden_size, "MoE tensor GEMM wave x")?,
+        "MoE tensor GEMM wave x",
+    )?;
+    if let Some(xh) = x_pre_half {
+        check_buf_bytes(
+            xh,
+            checked_f16_bytes(num_tokens, hidden_size, "MoE tensor GEMM wave x_pre_half")?,
+            "MoE tensor GEMM wave x_pre_half",
+        )?;
+    }
+    validate_moe_weights_common(
+        w13,
+        slot_count,
+        2 * intermediate_size,
+        hidden_size,
+        false,
+        "MoE wave w13",
+    )?;
+    validate_moe_weights_common(
+        w2,
+        slot_count,
+        hidden_size,
+        intermediate_size,
+        false,
+        "MoE wave w2",
+    )?;
+    let (act_kind, gate_sc, up_sc) = activation_raw(activation)?;
+
+    if wave_assign == 0 {
+        return Ok(both_q4);
+    }
+
+    let default_m128_cut = if num_tokens >= 700 {
+        88
+    } else {
+        MOE_Q4_FP16_M128_CUTOFF
+    };
+    let m128_cut = if both_q4 { default_m128_cut } else { u32::MAX };
+    let m64_cut = MOE_TENSOR_M64_CUTOFF;
+    let only_m16 = both_q4
+        && num_tokens <= 32
+        && slot_count <= MAX_MOE_EXPERTS
+        && ws.tiles_16.len() >= (2 * slot_count + 1) * 16;
+    let pad0_flags = u32::from(both_q4) | (u32::from(only_m16) << 1);
+    let w13_gx = (2 * intermediate_size).div_ceil(64);
+    let w2_gx = hidden_size.div_ceil(64);
+
+    let mut plan_params = Vec::with_capacity(48);
+    push_u32(&mut plan_params, num_tokens as u32);
+    push_u32(&mut plan_params, slot_count as u32);
+    push_u32(&mut plan_params, top_k as u32);
+    push_u32(&mut plan_params, hidden_size as u32);
+    push_u32(&mut plan_params, intermediate_size as u32);
+    push_u32(&mut plan_params, w13_gx as u32);
+    push_u32(&mut plan_params, w2_gx as u32);
+    push_u32(&mut plan_params, m128_cut);
+    push_u32(&mut plan_params, m64_cut);
+    push_u32(&mut plan_params, w13_gx as u32);
+    push_u32(&mut plan_params, w2_gx as u32);
+    push_u32(&mut plan_params, pad0_flags);
+
+    if num_tokens <= 128 && slot_count <= MAX_MOE_EXPERTS {
+        encoder.bind(0, topk_ids_buf);
+        encoder.bind(1, &ws.topk_weights);
+        encoder.bind(2, &ws.expert_offsets);
+        encoder.bind(3, &ws.grouped_tokens);
+        encoder.bind(4, &ws.grouped_weights);
+        encoder.bind(5, &ws.assign_to_grouped);
+        encoder.bind(6, &scratch.tiles_128);
+        encoder.bind(7, &ws.tiles_64);
+        encoder.bind(8, &ws.tiles_32);
+        encoder.bind(9, &ws.tiles_16);
+        encoder.bind(10, &ws.indirect_args);
+        encoder.bind(11, &scratch.indirect_args_128);
+        encoder.set_bytes(12, &plan_params);
+        encoder.dispatch_threadgroups(MOE_PLAN_TENSOR_4B_SMALL_KERNEL, 1, 1, 256)?;
+    } else {
+        encoder.bind(0, topk_ids_buf);
+        encoder.bind(1, &ws.expert_counts);
+        encoder.set_bytes(2, &plan_params[..32]);
+        encoder.dispatch_threadgroups(MOE_HIST_EXPERTS_KERNEL, slot_count, 1, 128)?;
+
+        encoder.bind(0, &ws.expert_counts);
+        encoder.bind(1, &ws.expert_offsets);
+        encoder.bind(2, &scratch.tiles_128);
+        encoder.bind(3, &ws.tiles_64);
+        encoder.bind(4, &ws.tiles_32);
+        encoder.bind(5, &ws.tiles_16);
+        encoder.bind(6, &ws.indirect_args);
+        encoder.bind(7, &scratch.indirect_args_128);
+        encoder.set_bytes(8, &plan_params);
+        encoder.dispatch_threadgroups(MOE_SCAN_4B_KERNEL, 1, 1, 256)?;
+
+        encoder.bind(0, topk_ids_buf);
+        encoder.bind(1, &ws.topk_weights);
+        encoder.bind(2, &ws.expert_offsets);
+        encoder.bind(3, &ws.grouped_tokens);
+        encoder.bind(4, &ws.grouped_weights);
+        encoder.bind(5, &ws.assign_to_grouped);
+        encoder.set_bytes(6, &plan_params[..32]);
+        encoder.dispatch_threadgroups(MOE_PLACE_TOKENS_KERNEL, slot_count, 1, 32)?;
+    }
+
+    let can_have_m128 = both_q4 && num_tokens > m128_cut as usize;
+    let can_have_m64 = num_tokens > m64_cut as usize;
+    let can_have_m32 = !only_m16 && m64_cut > 16 && num_tokens > 16;
+    let first_bucket = if can_have_m64 {
+        0usize
+    } else if can_have_m32 {
+        1usize
+    } else {
+        2usize
+    };
+    let bucket_end = 3usize;
+    let pad_rows = if can_have_m128 {
+        MOE_TENSOR_PAD_ROWS
+    } else if can_have_m64 {
+        64
+    } else if can_have_m32 {
+        32
+    } else {
+        16
+    };
+    let dispatch_rows = wave_assign + pad_rows;
+    check_buf_bytes(
+        &scratch.x_grouped_half,
+        checked_f16_bytes(
+            wave_assign + MOE_TENSOR_PAD_ROWS,
+            hidden_size,
+            "x_grouped_half",
+        )?,
+        "x_grouped_half",
+    )?;
+    let use_indexed_w13_q4 = both_q4
+        && !can_have_m64
+        && x_pre_half.is_some()
+        && encoder
+            .device
+            .pipelines
+            .contains_key(MOE_W13_Q4_IDX_TENSOR_M32_KERNEL)
+        && encoder
+            .device
+            .pipelines
+            .contains_key(MOE_W13_Q4_IDX_TENSOR_M16_KERNEL);
+    if !use_indexed_w13_q4 {
+        if let Some(xh) = x_pre_half.filter(|_| {
+            encoder
+                .device
+                .pipelines
+                .contains_key(super::relpos_prefill::MOE_GATHER_X_HALF_F16_KERNEL)
+        }) {
+            encoder.bind(0, xh);
+            encoder.bind(1, &ws.grouped_tokens);
+            encoder.bind(2, &scratch.x_grouped_half);
+            encoder.set_u32x2(3, [wave_assign as u32, hidden_size as u32]);
+            if hidden_size.is_multiple_of(4) {
+                encoder.dispatch_threadgroups(
+                    super::relpos_prefill::MOE_GATHER_X_HALF_F16_KERNEL,
+                    dispatch_rows.div_ceil(4),
+                    1,
+                    256,
+                )?;
+            } else {
+                encoder.dispatch_threadgroups(
+                    super::relpos_prefill::MOE_GATHER_X_HALF_F16_KERNEL,
+                    hidden_size.div_ceil(super::CONVERT_LANES * 4),
+                    dispatch_rows,
+                    super::CONVERT_LANES,
+                )?;
+            }
+        } else {
+            encoder.bind(0, x);
+            encoder.bind(1, &ws.grouped_tokens);
+            encoder.bind(2, &scratch.x_grouped_half);
+            encoder.set_u32x2(3, [wave_assign as u32, hidden_size as u32]);
+            encoder.dispatch_threadgroups(
+                super::relpos_prefill::MOE_GATHER_X_HALF_KERNEL,
+                hidden_size.div_ceil(super::CONVERT_LANES * 4),
+                dispatch_rows,
+                super::CONVERT_LANES,
+            )?;
+        }
+    }
+
+    let mut exec_params = Vec::with_capacity(32);
+    push_u32(&mut exec_params, num_tokens as u32);
+    push_u32(&mut exec_params, hidden_size as u32);
+    push_u32(&mut exec_params, intermediate_size as u32);
+    push_u32(&mut exec_params, act_kind);
+    push_f32(&mut exec_params, gate_sc);
+    push_f32(&mut exec_params, up_sc);
+    push_u32(&mut exec_params, 0);
+    push_u32(&mut exec_params, 0);
+
+    let tile_bufs = [&ws.tiles_64, &ws.tiles_32, &ws.tiles_16];
+    match w13 {
+        MoeExpertWeights::Affine {
+            bits,
+            packed,
+            scales,
+            biases,
+        } => {
+            if use_indexed_w13_q4 {
+                let xh = x_pre_half.expect("checked Some above");
+                let idx_kernels = [
+                    "moe_gemm_w13_situ_q4_tensor_m64",
+                    MOE_W13_Q4_IDX_TENSOR_M32_KERNEL,
+                    MOE_W13_Q4_IDX_TENSOR_M16_KERNEL,
+                ];
+                for (b_idx, &kname) in idx_kernels.iter().enumerate().skip(first_bucket) {
+                    encoder.bind(0, xh);
+                    encoder.bind(1, packed);
+                    encoder.bind(2, scales);
+                    encoder.bind(3, biases);
+                    encoder.bind(4, tile_bufs[b_idx]);
+                    encoder.bind(5, &ws.grouped_tokens);
+                    encoder.bind(6, &scratch.inter_padded_half);
+                    encoder.set_bytes(7, &exec_params);
+                    encoder.dispatch_threadgroups_indirect(
+                        kname,
+                        &ws.indirect_args,
+                        b_idx * 12,
+                        128,
+                    )?;
+                }
+            } else {
+                if can_have_m128 {
+                    encoder.bind(0, &scratch.x_grouped_half);
+                    encoder.bind(1, packed);
+                    encoder.bind(2, scales);
+                    encoder.bind(3, biases);
+                    encoder.bind(4, &scratch.tiles_128);
+                    encoder.bind(5, &scratch.inter_padded_half);
+                    encoder.set_bytes(6, &exec_params);
+                    encoder.dispatch_threadgroups_indirect(
+                        MOE_W13_Q4_TENSOR_M128_KERNEL,
+                        &scratch.indirect_args_128,
+                        0,
+                        128,
+                    )?;
+                }
+                let kernels: [&'static str; 3] = match bits {
+                    4 => [
+                        "moe_gemm_w13_situ_q4_tensor_m64",
+                        "moe_gemm_w13_situ_q4_tensor_m32",
+                        "moe_gemm_w13_situ_q4_tensor_m16",
+                    ],
+                    5 => [
+                        "moe_gemm_w13_situ_q5_tensor_m64",
+                        "moe_gemm_w13_situ_q5_tensor_m32",
+                        "moe_gemm_w13_situ_q5_tensor_m16",
+                    ],
+                    6 => [
+                        "moe_gemm_w13_situ_q6_tensor_m64",
+                        "moe_gemm_w13_situ_q6_tensor_m32",
+                        "moe_gemm_w13_situ_q6_tensor_m16",
+                    ],
+                    8 => [
+                        "moe_gemm_w13_situ_q8_tensor_m64",
+                        "moe_gemm_w13_situ_q8_tensor_m32",
+                        "moe_gemm_w13_situ_q8_tensor_m16",
+                    ],
+                    _ => return Err(GpuError::Encode("invalid w13 bits".into())),
+                };
+                for (b_idx, &kname) in kernels
+                    .iter()
+                    .enumerate()
+                    .take(bucket_end)
+                    .skip(first_bucket)
+                {
+                    encoder.bind(0, &scratch.x_grouped_half);
+                    encoder.bind(1, packed);
+                    encoder.bind(2, scales);
+                    encoder.bind(3, biases);
+                    encoder.bind(4, tile_bufs[b_idx]);
+                    encoder.bind(5, &scratch.inter_padded_half);
+                    encoder.set_bytes(6, &exec_params);
+                    let threads = if bits == 4 && b_idx == 2 && !both_q4 {
+                        64
+                    } else {
+                        128
+                    };
+                    encoder.dispatch_threadgroups_indirect(
+                        kname,
+                        &ws.indirect_args,
+                        b_idx * 12,
+                        threads,
+                    )?;
+                }
+            }
+        }
+        MoeExpertWeights::Bf16 { weight } => {
+            let kernels = [
+                "moe_gemm_w13_situ_bf16_tensor_m64",
+                "moe_gemm_w13_situ_bf16_tensor_m32",
+                "moe_gemm_w13_situ_bf16_tensor_m16",
+            ];
+            for (b_idx, &kname) in kernels.iter().enumerate().skip(first_bucket) {
+                encoder.bind(0, &scratch.x_grouped_half);
+                encoder.bind(1, weight);
+                encoder.bind(2, tile_bufs[b_idx]);
+                encoder.bind(3, &scratch.inter_padded_half);
+                encoder.set_bytes(4, &exec_params);
+                encoder.dispatch_threadgroups_indirect(
+                    kname,
+                    &ws.indirect_args,
+                    b_idx * 12,
+                    128,
+                )?;
+            }
+        }
+        MoeExpertWeights::F32 { .. } => unreachable!(),
+    }
+
+    match w2 {
+        MoeExpertWeights::Affine {
+            bits,
+            packed,
+            scales,
+            biases,
+        } => {
+            if can_have_m128 {
+                encoder.bind(0, &scratch.inter_padded_half);
+                encoder.bind(1, packed);
+                encoder.bind(2, scales);
+                encoder.bind(3, biases);
+                encoder.bind(4, &scratch.tiles_128);
+                encoder.bind(5, &ws.grouped_weights);
+                encoder.bind(6, &ws.expert_y);
+                encoder.set_bytes(7, &exec_params);
+                encoder.dispatch_threadgroups_indirect(
+                    MOE_W2_Q4_TENSOR_BF16_M128_KERNEL,
+                    &scratch.indirect_args_128,
+                    12,
+                    128,
+                )?;
+            }
+            let kernels: [&'static str; 3] = match bits {
+                4 if both_q4 => MOE_W2_Q4_TENSOR_BF16_KERNELS,
+                4 => [
+                    "moe_gemm_w2_q4_tensor_m64",
+                    "moe_gemm_w2_q4_tensor_m32",
+                    "moe_gemm_w2_q4_tensor_m16",
+                ],
+                5 => [
+                    "moe_gemm_w2_q5_tensor_m64",
+                    "moe_gemm_w2_q5_tensor_m32",
+                    "moe_gemm_w2_q5_tensor_m16",
+                ],
+                6 => [
+                    "moe_gemm_w2_q6_tensor_m64",
+                    "moe_gemm_w2_q6_tensor_m32",
+                    "moe_gemm_w2_q6_tensor_m16",
+                ],
+                8 => [
+                    "moe_gemm_w2_q8_tensor_m64",
+                    "moe_gemm_w2_q8_tensor_m32",
+                    "moe_gemm_w2_q8_tensor_m16",
+                ],
+                _ => return Err(GpuError::Encode("invalid w2 bits".into())),
+            };
+            for (b_idx, &kname) in kernels
+                .iter()
+                .enumerate()
+                .take(bucket_end)
+                .skip(first_bucket)
+            {
+                encoder.bind(0, &scratch.inter_padded_half);
+                encoder.bind(1, packed);
+                encoder.bind(2, scales);
+                encoder.bind(3, biases);
+                encoder.bind(4, tile_bufs[b_idx]);
+                encoder.bind(5, &ws.grouped_weights);
+                encoder.bind(6, &ws.expert_y);
+                encoder.set_bytes(7, &exec_params);
+                let threads = if bits == 4 && b_idx == 2 && !both_q4 {
+                    64
+                } else {
+                    128
+                };
+                encoder.dispatch_threadgroups_indirect(
+                    kname,
+                    &ws.indirect_args,
+                    36 + b_idx * 12,
+                    threads,
+                )?;
+            }
+        }
+        MoeExpertWeights::Bf16 { weight } => {
+            let kernels = [
+                "moe_gemm_w2_bf16_tensor_m64",
+                "moe_gemm_w2_bf16_tensor_m32",
+                "moe_gemm_w2_bf16_tensor_m16",
+            ];
+            for (b_idx, &kname) in kernels.iter().enumerate().skip(first_bucket) {
+                encoder.bind(0, &scratch.inter_padded_half);
+                encoder.bind(1, weight);
+                encoder.bind(2, tile_bufs[b_idx]);
+                encoder.bind(3, &ws.grouped_weights);
+                encoder.bind(4, &ws.expert_y);
+                encoder.set_bytes(5, &exec_params);
+                encoder.dispatch_threadgroups_indirect(
+                    kname,
+                    &ws.indirect_args,
+                    36 + b_idx * 12,
+                    128,
+                )?;
+            }
+        }
+        MoeExpertWeights::F32 { .. } => unreachable!(),
+    }
+
+    Ok(both_q4)
+}
+
+/// Encode one partial wave of Apple10 Metal 4 `W4A8` 4-Bucket Grouped MoE GEMM, bounding
+/// `inter_storage_rows` and `encode_bf16_to_i8_g64` to `0..wave_assign` without running final
+/// combine, returning `expert_y_bf16`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_moe_bucketed_gemm_tensor_w4a8_wave(
+    encoder: &Encoder<'_>,
+    topk_ids_buf: &Buffer,
+    x: &Buffer,
+    w13: MoeExpertWeights<'_>,
+    w2: MoeExpertWeights<'_>,
+    ws: &MoeGroupedWorkspace,
+    scratch: &MoeTensorPrefillScratch,
+    num_tokens: usize,
+    slot_count: usize,
+    top_k: usize,
+    wave_assign: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    activation: MoeActivationKind,
+) -> Result<bool, GpuError> {
+    if num_tokens > scratch.max_tokens() {
+        return Err(GpuError::Encode(format!(
+            "encode_moe_bucketed_gemm_tensor_w4a8_wave requires 1..={} tokens, got {num_tokens}",
+            scratch.max_tokens()
+        )));
+    }
+    let total_assign = validate_moe_wave_workspace(
+        topk_ids_buf,
+        ws,
+        num_tokens,
+        slot_count,
+        top_k,
+        wave_assign,
+        hidden_size,
+        intermediate_size,
+        2,
+        true,
+        true,
+        "encode_moe_bucketed_gemm_tensor_w4a8_wave",
+    )?;
+    if total_assign > scratch.max_assign()
+        || hidden_size != scratch.hidden_size()
+        || intermediate_size > scratch.max_inter_cols()
+        || !hidden_size.is_multiple_of(64)
+        || !intermediate_size.is_multiple_of(64)
+    {
+        return Err(GpuError::Encode(
+            "MoeTensorPrefillScratch W4A8 incompatible with MoE W4A8 wave shape".into(),
+        ));
+    }
+    let (
+        MoeExpertWeights::Affine {
+            bits: 4,
+            packed: w13_packed,
+            scales: w13_scales,
+            biases: w13_biases,
+        },
+        MoeExpertWeights::Affine {
+            bits: 4,
+            packed: w2_packed,
+            scales: w2_scales,
+            biases: w2_biases,
+        },
+    ) = (w13, w2)
+    else {
+        return Err(GpuError::Encode(
+            "encode_moe_bucketed_gemm_tensor_w4a8_wave requires Q4G64 w13 and w2".into(),
+        ));
+    };
+    check_buf_bytes(
+        x,
+        checked_f32_bytes(num_tokens, hidden_size, "MoE W4A8 wave x")?,
+        "MoE W4A8 wave x",
+    )?;
+    validate_moe_weights_common(
+        w13,
+        slot_count,
+        2 * intermediate_size,
+        hidden_size,
+        false,
+        "MoE W4A8 wave w13",
+    )?;
+    validate_moe_weights_common(
+        w2,
+        slot_count,
+        hidden_size,
+        intermediate_size,
+        false,
+        "MoE W4A8 wave w2",
+    )?;
+    let (act_kind, gate_sc, up_sc) = activation_raw(activation)?;
+
+    if wave_assign == 0 {
+        return Ok(true);
+    }
+
+    let w13_gx = (2 * intermediate_size).div_ceil(64);
+    let w2_gx = hidden_size.div_ceil(64);
+    let w13_m128_gx = (2 * intermediate_size).div_ceil(32);
+    let w2_m128_gx = hidden_size.div_ceil(32);
+    let w4a8_m64_cut = MOE_TENSOR_M64_CUTOFF;
+    let w4a8_bucket_end = 4usize;
+
+    let mut plan_params = Vec::with_capacity(48);
+    push_u32(&mut plan_params, num_tokens as u32);
+    push_u32(&mut plan_params, slot_count as u32);
+    push_u32(&mut plan_params, top_k as u32);
+    push_u32(&mut plan_params, hidden_size as u32);
+    push_u32(&mut plan_params, intermediate_size as u32);
+    push_u32(&mut plan_params, w13_gx as u32);
+    push_u32(&mut plan_params, w2_gx as u32);
+    push_u32(&mut plan_params, MOE_Q4_W4A8_M128_CUTOFF);
+    push_u32(&mut plan_params, w4a8_m64_cut);
+    push_u32(&mut plan_params, w13_m128_gx as u32);
+    push_u32(&mut plan_params, w2_m128_gx as u32);
+    push_u32(&mut plan_params, 0);
+
+    if num_tokens <= 128 && slot_count <= MAX_MOE_EXPERTS {
+        encoder.bind(0, topk_ids_buf);
+        encoder.bind(1, &ws.topk_weights);
+        encoder.bind(2, &ws.expert_offsets);
+        encoder.bind(3, &ws.grouped_tokens);
+        encoder.bind(4, &ws.grouped_weights);
+        encoder.bind(5, &ws.assign_to_grouped);
+        encoder.bind(6, &scratch.tiles_128);
+        encoder.bind(7, &ws.tiles_64);
+        encoder.bind(8, &ws.tiles_32);
+        encoder.bind(9, &ws.tiles_16);
+        encoder.bind(10, &ws.indirect_args);
+        encoder.bind(11, &scratch.indirect_args_128);
+        encoder.set_bytes(12, &plan_params);
+        encoder.dispatch_threadgroups(MOE_PLAN_TENSOR_4B_SMALL_KERNEL, 1, 1, 256)?;
+    } else {
+        encoder.bind(0, topk_ids_buf);
+        encoder.bind(1, &ws.expert_counts);
+        encoder.set_bytes(2, &plan_params[..32]);
+        encoder.dispatch_threadgroups(MOE_HIST_EXPERTS_KERNEL, slot_count, 1, 128)?;
+
+        encoder.bind(0, &ws.expert_counts);
+        encoder.bind(1, &ws.expert_offsets);
+        encoder.bind(2, &scratch.tiles_128);
+        encoder.bind(3, &ws.tiles_64);
+        encoder.bind(4, &ws.tiles_32);
+        encoder.bind(5, &ws.tiles_16);
+        encoder.bind(6, &ws.indirect_args);
+        encoder.bind(7, &scratch.indirect_args_128);
+        encoder.set_bytes(8, &plan_params);
+        encoder.dispatch_threadgroups(MOE_SCAN_4B_KERNEL, 1, 1, 256)?;
+
+        encoder.bind(0, topk_ids_buf);
+        encoder.bind(1, &ws.topk_weights);
+        encoder.bind(2, &ws.expert_offsets);
+        encoder.bind(3, &ws.grouped_tokens);
+        encoder.bind(4, &ws.grouped_weights);
+        encoder.bind(5, &ws.assign_to_grouped);
+        encoder.set_bytes(6, &plan_params[..32]);
+        encoder.dispatch_threadgroups(MOE_PLACE_TOKENS_KERNEL, slot_count, 1, 32)?;
+    }
+
+    encode_f32_to_i8_g64(
+        encoder,
+        num_tokens,
+        hidden_size,
+        x,
+        &scratch.x_codes,
+        &scratch.x_scales,
+    )?;
+
+    let x_storage_rows = w4a8_storage_rows(num_tokens) as u32;
+    let inter_storage_rows = w4a8_storage_rows(wave_assign) as u32;
+    let mut exec_params = Vec::with_capacity(32);
+    push_u32(&mut exec_params, num_tokens as u32);
+    push_u32(&mut exec_params, hidden_size as u32);
+    push_u32(&mut exec_params, intermediate_size as u32);
+    push_u32(&mut exec_params, act_kind);
+    push_f32(&mut exec_params, gate_sc);
+    push_f32(&mut exec_params, up_sc);
+    push_u32(&mut exec_params, x_storage_rows);
+    push_u32(&mut exec_params, inter_storage_rows);
+
+    let first_w4a8_bucket = if num_tokens > MOE_Q4_W4A8_M128_CUTOFF as usize {
+        0usize
+    } else if num_tokens > w4a8_m64_cut as usize {
+        1usize
+    } else if num_tokens > 16 {
+        2usize
+    } else {
+        3usize
+    };
+    let all_tiles = [&scratch.tiles_128, &ws.tiles_64, &ws.tiles_32, &ws.tiles_16];
+    for (b_idx, &kname) in MOE_W13_Q4_W4A8_KERNELS
+        .iter()
+        .enumerate()
+        .take(w4a8_bucket_end)
+        .skip(first_w4a8_bucket)
+    {
+        encoder.bind(0, &scratch.x_codes);
+        encoder.bind(1, &scratch.x_scales);
+        encoder.bind(2, w13_packed);
+        encoder.bind(3, w13_scales);
+        encoder.bind(4, w13_biases);
+        encoder.bind(5, all_tiles[b_idx]);
+        encoder.bind(6, &ws.grouped_tokens);
+        encoder.bind(7, &ws.inter_buf);
+        encoder.set_bytes(8, &exec_params);
+        let (ind_buf, ind_off) = if b_idx == 0 {
+            (&scratch.indirect_args_128, 0)
+        } else {
+            (&ws.indirect_args, (b_idx - 1) * 12)
+        };
+        let threads = if b_idx == 3 { 64 } else { 128 };
+        encoder.dispatch_threadgroups_indirect(kname, ind_buf, ind_off, threads)?;
+    }
+
+    encode_bf16_to_i8_g64(
+        encoder,
+        wave_assign,
+        intermediate_size,
+        &ws.inter_buf,
+        &scratch.inter_codes,
+        &scratch.inter_scales,
+    )?;
+
+    for (b_idx, &kname) in MOE_W2_Q4_W4A8_KERNELS
+        .iter()
+        .enumerate()
+        .take(w4a8_bucket_end)
+        .skip(first_w4a8_bucket)
+    {
+        encoder.bind(0, &scratch.inter_codes);
+        encoder.bind(1, &scratch.inter_scales);
+        encoder.bind(2, w2_packed);
+        encoder.bind(3, w2_scales);
+        encoder.bind(4, w2_biases);
+        encoder.bind(5, all_tiles[b_idx]);
+        encoder.bind(6, &ws.grouped_weights);
+        encoder.bind(7, &ws.expert_y);
+        encoder.set_bytes(8, &exec_params);
+        let (ind_buf, ind_off) = if b_idx == 0 {
+            (&scratch.indirect_args_128, 12)
+        } else {
+            (&ws.indirect_args, 36 + (b_idx - 1) * 12)
+        };
+        let threads = if b_idx == 3 { 64 } else { 128 };
+        encoder.dispatch_threadgroups_indirect(kname, ind_buf, ind_off, threads)?;
+    }
+
+    Ok(true)
+}
+
+/// Run final `MoeCombineEpilogue` (`PlainOut` or `FusedShortConv`) once over canonical
+/// `wave_expert_y` (`[num_tokens * top_k, hidden_size]`) and `identity_assign_to_grouped`
+/// (`[0, 1, ..., num_tokens * top_k - 1]`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_moe_combine_canonical(
+    encoder: &Encoder<'_>,
+    wave_expert_y: &Buffer,
+    identity_assign_to_grouped: &Buffer,
+    num_tokens: usize,
+    hidden_size: usize,
+    top_k: usize,
+    expert_y_bf16: bool,
+    epilogue: MoeCombineEpilogue<'_>,
+) -> Result<(), GpuError> {
+    if num_tokens == 0 || hidden_size == 0 || top_k == 0 {
+        return Err(GpuError::Encode(
+            "encode_moe_combine_canonical requires non-zero num_tokens, hidden_size, and top_k"
+                .into(),
+        ));
+    }
+    let total_assign = num_tokens
+        .checked_mul(top_k)
+        .ok_or_else(|| GpuError::Encode("canonical MoE total_assign overflow".into()))?;
+    validate_moe_epilogue(epilogue, num_tokens, hidden_size)?;
+    let ey_bytes = if expert_y_bf16 {
+        checked_f16_bytes(total_assign, hidden_size, "wave_expert_y")?
+    } else {
+        checked_f32_bytes(total_assign, hidden_size, "wave_expert_y")?
+    };
+    check_buf_bytes(wave_expert_y, ey_bytes, "wave_expert_y")?;
+    check_buf_bytes(
+        identity_assign_to_grouped,
+        checked_f32_bytes(total_assign, 1, "identity_assign_to_grouped")?,
+        "identity_assign_to_grouped",
+    )?;
+    encode_moe_combine_epilogue_buffers(
+        encoder,
+        wave_expert_y,
+        identity_assign_to_grouped,
+        num_tokens,
+        hidden_size,
+        top_k,
+        expert_y_bf16,
+        epilogue,
+    )
+}
+
+/// Combine a contiguous `[row_offset .. row_offset + rows)` slice of canonical `wave_expert_y`
+/// (`[num_tokens * top_k, hidden_size]`) using `identity_assign_to_grouped` into `out` for
+/// intra-chunk `ShortConv` prefix-cache checkpoint staging in streamed MoE mode.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_moe_combine_rows_canonical(
+    encoder: &Encoder<'_>,
+    wave_expert_y: &Buffer,
+    identity_assign_to_grouped: &Buffer,
+    row_offset: usize,
+    rows: usize,
+    hidden_size: usize,
+    top_k: usize,
+    expert_y_bf16: bool,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    if hidden_size == 0 || top_k == 0 {
+        return Err(GpuError::Encode(
+            "encode_moe_combine_rows_canonical requires non-zero hidden_size and top_k".into(),
+        ));
+    }
+    let end_row = row_offset
+        .checked_add(rows)
+        .ok_or_else(|| GpuError::Encode("MoE combine row_offset + rows overflow".into()))?;
+    let end_assign = end_row
+        .checked_mul(top_k)
+        .ok_or_else(|| GpuError::Encode("MoE combine end_assign overflow".into()))?;
+    let ey_bytes = if expert_y_bf16 {
+        checked_f16_bytes(end_assign, hidden_size, "wave_expert_y")?
+    } else {
+        checked_f32_bytes(end_assign, hidden_size, "wave_expert_y")?
+    };
+    check_buf_bytes(wave_expert_y, ey_bytes, "wave_expert_y")?;
+    check_buf_bytes(
+        identity_assign_to_grouped,
+        checked_f32_bytes(end_assign, 1, "identity_assign_to_grouped")?,
+        "identity_assign_to_grouped",
+    )?;
+    check_buf_bytes(
+        out,
+        checked_f32_bytes(rows, hidden_size, "MoE combine canonical slice out")?,
+        "MoE combine canonical slice out",
+    )?;
+    let assign_slice =
+        identity_assign_to_grouped.byte_slice(row_offset * top_k * 4, rows * top_k * 4)?;
+    let use_vec4 = hidden_size.is_multiple_of(4);
+    let mut comb_params = Vec::with_capacity(16);
+    push_u32(&mut comb_params, rows as u32);
+    push_u32(&mut comb_params, hidden_size as u32);
+    push_u32(&mut comb_params, top_k as u32);
+    push_u32(&mut comb_params, u32::from(use_vec4));
+
+    encoder.bind(0, wave_expert_y);
+    encoder.bind(1, &assign_slice);
+    encoder.bind(2, out);
+    encoder.set_bytes(3, &comb_params);
+    let kernel = if expert_y_bf16 {
+        MOE_COMBINE_TOPK_BF16_KERNEL
+    } else {
+        MOE_COMBINE_TOPK_F32_KERNEL
+    };
+    encoder.dispatch(
+        kernel,
+        if use_vec4 {
+            hidden_size / 4
+        } else {
+            hidden_size
+        },
+        rows,
+        1,
+    )
 }
 
 // ---------------------------------------------------------------------------

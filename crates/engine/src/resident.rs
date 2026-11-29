@@ -2189,7 +2189,9 @@ pub(crate) fn load_with_pressure_and_options(
     options: crate::EngineOpenOptions,
 ) -> Result<Box<dyn Resident>, EngineError> {
     if crate::inkling_resident::is_inkling2_directory(directory) {
-        return crate::inkling_resident::load_inkling_with_pressure(directory, config, pressure);
+        return crate::inkling_resident::load_inkling_with_pressure_and_options(
+            directory, config, pressure, options,
+        );
     }
 
     let tokenizer_document =
@@ -2784,6 +2786,7 @@ pub(crate) fn load_with_pressure_and_options(
             activation_format: resident.model.activation_format().to_string(),
         },
         prefill_acceleration: prefill_summary,
+        experts: None,
         speculative: speculative_summary,
         prefix_cache: prefix_cache_summary,
     }

@@ -135,8 +135,17 @@ fn sidecars_and_metallib_entries_register_all_loop_ops_and_moe_kernels() {
             );
         }
     }
-    assert_eq!(LOOP_OPS_KERNELS.len(), 60);
-    assert_eq!(MOE_GROUPED_KERNEL_FUNCTIONS.len(), 84);
+    assert_eq!(LOOP_OPS_KERNELS.len(), 61);
+    assert_eq!(MOE_GROUPED_KERNEL_FUNCTIONS.len(), 87);
+    let req = required_loop_ops_kernels();
+    for k in [
+        "moe_scatter_wave_y_f32",
+        "moe_scatter_wave_y_bf16",
+        "moe_interleave_w13_slots",
+    ] {
+        assert!(MOE_GROUPED_KERNEL_FUNCTIONS.contains(&k), "missing {k}");
+        assert!(req.contains(&k), "required_loop_ops_kernels missing {k}");
+    }
 }
 
 #[cfg(feature = "device-tests")]

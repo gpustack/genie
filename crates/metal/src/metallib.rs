@@ -559,6 +559,9 @@ pub const MOE_GROUPED_KERNEL_FUNCTIONS: &[&str] = &[
     "moe_gemv_w2_q4_hw2_bf16_r16",
     "moe_gemv_w13_situ_q4_mma_r8",
     "moe_gemv_w2_q4_mma_bf16_r8",
+    "moe_scatter_wave_y_f32",
+    "moe_scatter_wave_y_bf16",
+    "moe_interleave_w13_slots",
 ];
 
 /// The file stem whose sidecar declares the Block-32 Walsh-Hadamard (FWHT32)

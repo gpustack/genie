@@ -1,0 +1,32 @@
+# Genie Architecture Touchpoints for New Model Bring-Up
+
+Use this checklist to wire a new model architecture cleanly across Genie's workspace without breaking crate boundaries or regressing shipped models.
+
+## 1. Reusable Shared Building Blocks (Check Before Writing New Code)
+
+| Layer | Crate / Path | Reusable Primitives |
+| --- | --- | --- |
+| **Model-agnostic blocks** | `crates/models/blocks/src/` | `moe.rs` (router/top-k/aux helpers), `swa.rs` (sliding window & ring math), `shortconv.rs` (causal lag buffers), `looped.rs` (`LoopSchedule`, `expert_residency_order()`), `attn_res.rs` (depth-wise residual attention) |
+| **Metal linear & quant** | `crates/metal/src/nn/` | `linear_dispatch` (`Q4G64`, `Q5G64`, `Q6G64`, `Q8G64`, `BF16`, `F32`), Apple8 half-MMA, Apple10 Metal 4 TensorOps (`Q4F16`, `W4A8`, `BF16`), `Device::buffer_zero_copy_readonly` (`mmap` zero-copy) |
+| **Metal MoE & attention** | `crates/metal/kernels/` | `nn_moe_grouped.metal` (indirect GEMV + `{128,64,32,16}` bucketed GEMM + fused Combine), `nn_attn_paged.metal`, `nn_attn_relpos_prefill.metal`, `nn_gdn.metal`, `nn_mrope.metal`, `nn_vision.metal`, `nn_state_codec.metal` |
+| **Prefix & KV cache** | `crates/cache/` | `#![forbid(unsafe_code)]` `RadixCache`, `KvPagePool` (`page_size = 32`, `Bf16`/`Int8`), COW tail pages, LPM scheduling, SSD cold tier |
+| **Speculative runtime** | `crates/spec/` | `tree.rs` (equal-width best-first verify trees), `verify_budget.rs` (online sparse-MoE verify budget), `block_loop.rs`, `policy.rs`, `gate.rs` |
+| **Vision preprocessing** | `crates/vision/` | Header-only image/frame budget planner, resize/patch grid planning, HTTP(S)/data-URI image loading |
+
+## 2. Where a New Model Plugs In
+
+| Step | Files to Add / Update | Contract |
+| --- | --- | --- |
+| **New model crate** | `crates/models/<arch>/` + workspace `Cargo.toml` | Owns `config.rs`, `weights.rs` (safetensors + zero-copy `mmap`), `model.rs`, optional `vision.rs`, and model-specific Metal glue (if any). Keep `#![forbid(unsafe_code)]` except a minimal `mmap.rs` if needed. |
+| **Model detection & CLI** | `crates/genie/src/main.rs`, `crates/genie/src/adapter.rs` | Detect `model_type` / `architectures` from `config.json`, compute UMA-aware `--context auto` and KV/expert budgets, handle `--kv-format`, `--activation-format`, `--no-speculative`, `--no-expert-streaming`. |
+| **Resident execution** | `crates/engine/src/<arch>_resident.rs` (or shared trait adapter) + `crates/engine/src/startup_log.rs` | Iteration-level continuous batching, EWMA chunked prefill (`scheduler_policy.rs`), prefix cache restore/insert (`prefix_cache.rs`), VM pressure guard (`memory_guard.rs`), and unified `genie: startup` telemetry line. |
+| **Thinking & framing** | `crates/engine/src/thinking.rs`, `crates/server/src/parsers/` | Chat template framing, thinking start/end delimiters & budget closure (`thinking_budget`, `preserve_thinking`), and tool-call parser matching the model's exact markup. |
+| **HTTP protocols** | `crates/server/src/{protocol,api,anthropic,responses}.rs` | Must work seamlessly across OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages (SSE streaming, usage telemetry, cached token reporting, multimodal `image_url`). |
+| **Converter** | `tools/convert/` (`manifest_<arch>.toml`, `cli.py`) | Mixed-precision rules (`q4`/`q4-dynamic`..`q8-dynamic`), AWQ calibration targeting, `--speculator` bundling, and `0` BF16 ULP validation against `mlx`. |
+| **Verification & bench** | `tools/verify/`, `tools/bench/bench/config.py` | Register any new generic Metal kernel in `make verify` (+ negative control), and add a model catalog entry in `tools/bench/` for apples-to-apples multi-engine benchmarking. |
+
+## 3. Two-Tier Ownership Guardrail
+
+- **Never put model-brand identifiers** (e.g. `inkling2_*`, `hy4_*`) into `crates/metal`. Name kernels and dispatch helpers strictly by operator mechanism, precision, and schedule (`<op>[_<subop>]_[<w_dtype>_][<a_dtype>_][<schedule>][_m<tile>|_r<rows>]`).
+- **Never mutate an existing tuned kernel** or dispatch threshold in place for a new model's unusual shape if it could regress shipped models; add a shape-/tier-gated variant and verify both old and new canonical shapes.
+- **Check `wrapper_fallbacks`** in `crates/metal/src/nn.rs` and `required_*_kernels()` lists whenever opening auxiliary `MTLCommandQueue` handles (e.g. concurrent vision queues), or new TensorOps kernels will silently fall back to scalar paths.

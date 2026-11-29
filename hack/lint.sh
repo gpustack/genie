@@ -31,7 +31,7 @@ function lint_commits() {
   fi
 
   local count
-  count="$(git rev-list --count "${base_sha}..HEAD")"
+  count="$(git rev-list --no-merges --count "${base_sha}..HEAD")"
   genie::log::info "checking ${count} commit(s) in ${base_sha}..HEAD"
   if [[ "${count}" -eq 0 ]]; then
     genie::log::info "no commits to check"
@@ -85,7 +85,7 @@ function lint_commits() {
         genie::log::fatal "commit ${sha} body line ${lineno} is ${#line} characters (>72)"
       fi
     done <<< "${body}"
-  done < <(git rev-list "${base_sha}..HEAD")
+  done < <(git rev-list --no-merges "${base_sha}..HEAD")
 }
 
 function lint_metallib() {

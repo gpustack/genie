@@ -2,11 +2,12 @@
 //! & unquantized `BF16` loader, architectural validator, and deterministic
 //! `weight_identity` digest for `Inkling2Loop`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use blocks::shortconv::transpose_global_static_weights;
 use serde::{Deserialize, Deserializer};
@@ -327,6 +328,654 @@ impl ExpertLinear3d {
                 (e, half_out * 2, in_f)
             }
         }
+    }
+}
+
+/// Contiguous byte range inside a single safetensors shard on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskByteSpan {
+    /// Index into `Inkling2Weights::shard_paths()`.
+    pub shard_index: usize,
+    /// Absolute byte offset from the start of the shard file (may be unaligned).
+    pub file_offset: u64,
+    /// Exact byte length of the slice.
+    pub byte_len: usize,
+}
+
+/// On-disk byte spans for a single routed expert's projection matrix (`w13` or `w2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpertWeightSpans {
+    /// Affine group-64 quantized expert (`packed` U32 + `scales` BF16 + `biases` BF16).
+    Affine {
+        bits: u32,
+        packed: DiskByteSpan,
+        scales: DiskByteSpan,
+        biases: DiskByteSpan,
+    },
+    /// Unquantized `BF16` dense expert matrix.
+    Bf16 { weight: DiskByteSpan },
+    /// Unquantized `F32` dense expert matrix.
+    F32 { weight: DiskByteSpan },
+}
+
+impl ExpertWeightSpans {
+    /// Total on-disk byte length across all component spans for one expert.
+    pub const fn byte_len(&self) -> usize {
+        match self {
+            Self::Affine {
+                packed,
+                scales,
+                biases,
+                ..
+            } => packed.byte_len + scales.byte_len + biases.byte_len,
+            Self::Bf16 { weight } | Self::F32 { weight } => weight.byte_len,
+        }
+    }
+}
+
+/// On-disk byte spans for one routed expert's `w13` (`gate` + `up`) projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpertW13Spans {
+    /// Contiguous `[2 * inter, hidden]` already interleaved on disk.
+    Fused(ExpertWeightSpans),
+    /// Separate `gate_proj` and `up_proj` tensors (`[inter, hidden]` each), potentially in different shards.
+    Split {
+        gate: ExpertWeightSpans,
+        up: ExpertWeightSpans,
+        half_rows: usize,
+        packed_row_bytes: usize,
+        sb_row_bytes: usize,
+    },
+}
+
+impl ExpertW13Spans {
+    /// Exact bytes occupied in a GPU `pool.w13` slot for one expert.
+    pub const fn slot_byte_len(&self) -> usize {
+        match self {
+            Self::Fused(spans) => spans.byte_len(),
+            Self::Split { gate, up, .. } => gate.byte_len() + up.byte_len(),
+        }
+    }
+
+    /// Exact bytes needed in the shared split-interleave staging buffer for one expert (`0` for `Fused`).
+    pub const fn staging_byte_len(&self) -> usize {
+        match self {
+            Self::Fused(_) => 0,
+            Self::Split { gate, up, .. } => gate.byte_len() + up.byte_len(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TensorExpertLayout {
+    meta: TensorMeta,
+    expert_stride: usize,
+}
+
+impl TensorExpertLayout {
+    fn new(
+        meta: TensorMeta,
+        num_experts: usize,
+        expert_stride: usize,
+        shard_info: &[(PathBuf, u64)],
+    ) -> Result<Self, WeightsError> {
+        let path = shard_info
+            .get(meta.shard_index)
+            .map(|(p, _)| p.clone())
+            .unwrap_or_default();
+        let expected_total =
+            num_experts
+                .checked_mul(expert_stride)
+                .ok_or_else(|| WeightsError::CorruptSpan {
+                    path: path.clone(),
+                    key: meta.name.clone(),
+                })?;
+        if meta.byte_len != expected_total {
+            return Err(WeightsError::CorruptSpan {
+                path,
+                key: meta.name,
+            });
+        }
+        validate_tensor_shard_bounds(&meta, shard_info)?;
+        Ok(Self {
+            meta,
+            expert_stride,
+        })
+    }
+
+    fn span_for(
+        &self,
+        expert_id: usize,
+        num_experts: usize,
+        shard_info: &[(PathBuf, u64)],
+    ) -> Result<DiskByteSpan, WeightsError> {
+        let (path, shard_len) =
+            shard_info
+                .get(self.meta.shard_index)
+                .ok_or_else(|| WeightsError::CorruptSpan {
+                    path: PathBuf::new(),
+                    key: self.meta.name.clone(),
+                })?;
+        let expected_total = num_experts.checked_mul(self.expert_stride).ok_or_else(|| {
+            WeightsError::CorruptSpan {
+                path: path.clone(),
+                key: self.meta.name.clone(),
+            }
+        })?;
+        if self.meta.byte_len != expected_total {
+            return Err(WeightsError::CorruptSpan {
+                path: path.clone(),
+                key: self.meta.name.clone(),
+            });
+        }
+        let rel_offset =
+            expert_id
+                .checked_mul(self.expert_stride)
+                .ok_or_else(|| WeightsError::CorruptSpan {
+                    path: path.clone(),
+                    key: self.meta.name.clone(),
+                })?;
+        let rel_u64 = u64::try_from(rel_offset).map_err(|_| WeightsError::CorruptSpan {
+            path: path.clone(),
+            key: self.meta.name.clone(),
+        })?;
+        let file_offset = self.meta.file_offset.checked_add(rel_u64).ok_or_else(|| {
+            WeightsError::CorruptSpan {
+                path: path.clone(),
+                key: self.meta.name.clone(),
+            }
+        })?;
+        let stride_u64 =
+            u64::try_from(self.expert_stride).map_err(|_| WeightsError::CorruptSpan {
+                path: path.clone(),
+                key: self.meta.name.clone(),
+            })?;
+        let file_end =
+            file_offset
+                .checked_add(stride_u64)
+                .ok_or_else(|| WeightsError::CorruptSpan {
+                    path: path.clone(),
+                    key: self.meta.name.clone(),
+                })?;
+        if file_end > *shard_len {
+            return Err(WeightsError::CorruptSpan {
+                path: path.clone(),
+                key: self.meta.name.clone(),
+            });
+        }
+        Ok(DiskByteSpan {
+            shard_index: self.meta.shard_index,
+            file_offset,
+            byte_len: self.expert_stride,
+        })
+    }
+}
+
+fn validate_tensor_shard_bounds(
+    meta: &TensorMeta,
+    shard_info: &[(PathBuf, u64)],
+) -> Result<(), WeightsError> {
+    let (path, shard_len) =
+        shard_info
+            .get(meta.shard_index)
+            .ok_or_else(|| WeightsError::CorruptSpan {
+                path: PathBuf::new(),
+                key: meta.name.clone(),
+            })?;
+    let byte_len_u64 = u64::try_from(meta.byte_len).map_err(|_| WeightsError::CorruptSpan {
+        path: path.clone(),
+        key: meta.name.clone(),
+    })?;
+    let end =
+        meta.file_offset
+            .checked_add(byte_len_u64)
+            .ok_or_else(|| WeightsError::CorruptSpan {
+                path: path.clone(),
+                key: meta.name.clone(),
+            })?;
+    if end > *shard_len {
+        return Err(WeightsError::CorruptSpan {
+            path: path.clone(),
+            key: meta.name.clone(),
+        });
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExpertMatrixDiskLayout {
+    Affine {
+        bits: u32,
+        packed: TensorExpertLayout,
+        scales: TensorExpertLayout,
+        biases: TensorExpertLayout,
+        packed_row_bytes: usize,
+        sb_row_bytes: usize,
+    },
+    Bf16 {
+        weight: TensorExpertLayout,
+        row_bytes: usize,
+    },
+    F32 {
+        weight: TensorExpertLayout,
+        row_bytes: usize,
+    },
+}
+
+impl ExpertMatrixDiskLayout {
+    fn from_quantized(
+        q: &Quantized3d,
+        shard_info: &[(PathBuf, u64)],
+    ) -> Result<Self, WeightsError> {
+        let (num_experts, out_f, in_f) = q.shape;
+        if num_experts == 0 {
+            return Err(WeightsError::ShapeDisagreement {
+                key: q.packed.name.clone(),
+                reason: "num_experts must be non-zero".to_string(),
+            });
+        }
+        if !in_f.is_multiple_of(QUANT_GROUP) {
+            return Err(WeightsError::ShapeDisagreement {
+                key: q.packed.name.clone(),
+                reason: format!("expert in_features={in_f} is not divisible by {QUANT_GROUP}"),
+            });
+        }
+        let path_for = |meta: &TensorMeta| {
+            shard_info
+                .get(meta.shard_index)
+                .map(|(p, _)| p.clone())
+                .unwrap_or_default()
+        };
+        let packed_row_bytes =
+            q.bits
+                .packed_words(in_f)
+                .checked_mul(4)
+                .ok_or_else(|| WeightsError::CorruptSpan {
+                    path: path_for(&q.packed),
+                    key: q.packed.name.clone(),
+                })?;
+        let packed_stride =
+            out_f
+                .checked_mul(packed_row_bytes)
+                .ok_or_else(|| WeightsError::CorruptSpan {
+                    path: path_for(&q.packed),
+                    key: q.packed.name.clone(),
+                })?;
+        let sb_row_bytes =
+            (in_f / QUANT_GROUP)
+                .checked_mul(2)
+                .ok_or_else(|| WeightsError::CorruptSpan {
+                    path: path_for(&q.scales),
+                    key: q.scales.name.clone(),
+                })?;
+        let sb_stride =
+            out_f
+                .checked_mul(sb_row_bytes)
+                .ok_or_else(|| WeightsError::CorruptSpan {
+                    path: path_for(&q.scales),
+                    key: q.scales.name.clone(),
+                })?;
+        Ok(Self::Affine {
+            bits: q.bits.bits(),
+            packed: TensorExpertLayout::new(
+                q.packed.clone(),
+                num_experts,
+                packed_stride,
+                shard_info,
+            )?,
+            scales: TensorExpertLayout::new(q.scales.clone(), num_experts, sb_stride, shard_info)?,
+            biases: TensorExpertLayout::new(q.biases.clone(), num_experts, sb_stride, shard_info)?,
+            packed_row_bytes,
+            sb_row_bytes,
+        })
+    }
+
+    fn from_dense(
+        weight: &TensorMeta,
+        shape: (usize, usize, usize),
+        shard_info: &[(PathBuf, u64)],
+    ) -> Result<Self, WeightsError> {
+        let (num_experts, out_f, in_f) = shape;
+        if num_experts == 0 {
+            return Err(WeightsError::ShapeDisagreement {
+                key: weight.name.clone(),
+                reason: "num_experts must be non-zero".to_string(),
+            });
+        }
+        let path = shard_info
+            .get(weight.shard_index)
+            .map(|(p, _)| p.clone())
+            .unwrap_or_default();
+        let elem_bytes = match weight.dtype {
+            Dtype::Bf16 => 2usize,
+            Dtype::F32 => 4usize,
+            other => {
+                return Err(WeightsError::ShapeDisagreement {
+                    key: weight.name.clone(),
+                    reason: format!(
+                        "streamed MoE experts require BF16, F32, or affine Q4/Q5/Q6/Q8; got {other:?}"
+                    ),
+                });
+            }
+        };
+        let row_bytes = in_f
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| WeightsError::CorruptSpan {
+                path: path.clone(),
+                key: weight.name.clone(),
+            })?;
+        let stride = out_f
+            .checked_mul(row_bytes)
+            .ok_or_else(|| WeightsError::CorruptSpan {
+                path,
+                key: weight.name.clone(),
+            })?;
+        let layout = TensorExpertLayout::new(weight.clone(), num_experts, stride, shard_info)?;
+        match weight.dtype {
+            Dtype::Bf16 => Ok(Self::Bf16 {
+                weight: layout,
+                row_bytes,
+            }),
+            Dtype::F32 => Ok(Self::F32 {
+                weight: layout,
+                row_bytes,
+            }),
+            _ => unreachable!(),
+        }
+    }
+
+    fn primary_key(&self) -> &str {
+        match self {
+            Self::Affine { packed, .. } => &packed.meta.name,
+            Self::Bf16 { weight, .. } | Self::F32 { weight, .. } => &weight.meta.name,
+        }
+    }
+
+    const fn bytes_per_expert(&self) -> usize {
+        match self {
+            Self::Affine {
+                packed,
+                scales,
+                biases,
+                ..
+            } => packed.expert_stride + scales.expert_stride + biases.expert_stride,
+            Self::Bf16 { weight, .. } | Self::F32 { weight, .. } => weight.expert_stride,
+        }
+    }
+
+    const fn row_bytes(&self) -> (usize, usize) {
+        match self {
+            Self::Affine {
+                packed_row_bytes,
+                sb_row_bytes,
+                ..
+            } => (*packed_row_bytes, *sb_row_bytes),
+            Self::Bf16 { row_bytes, .. } | Self::F32 { row_bytes, .. } => (*row_bytes, 0),
+        }
+    }
+
+    fn spans_for(
+        &self,
+        expert_id: usize,
+        num_experts: usize,
+        shard_info: &[(PathBuf, u64)],
+    ) -> Result<ExpertWeightSpans, WeightsError> {
+        match self {
+            Self::Affine {
+                bits,
+                packed,
+                scales,
+                biases,
+                ..
+            } => Ok(ExpertWeightSpans::Affine {
+                bits: *bits,
+                packed: packed.span_for(expert_id, num_experts, shard_info)?,
+                scales: scales.span_for(expert_id, num_experts, shard_info)?,
+                biases: biases.span_for(expert_id, num_experts, shard_info)?,
+            }),
+            Self::Bf16 { weight, .. } => Ok(ExpertWeightSpans::Bf16 {
+                weight: weight.span_for(expert_id, num_experts, shard_info)?,
+            }),
+            Self::F32 { weight, .. } => Ok(ExpertWeightSpans::F32 {
+                weight: weight.span_for(expert_id, num_experts, shard_info)?,
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExpertW13DiskLayout {
+    Fused(Box<ExpertMatrixDiskLayout>),
+    Split {
+        gate: Box<ExpertMatrixDiskLayout>,
+        up: Box<ExpertMatrixDiskLayout>,
+        half_rows: usize,
+        packed_row_bytes: usize,
+        sb_row_bytes: usize,
+    },
+}
+
+impl ExpertW13DiskLayout {
+    fn from_resolved(
+        experts: &ExpertLinear3d,
+        shard_info: &[(PathBuf, u64)],
+    ) -> Result<Self, WeightsError> {
+        match experts {
+            ExpertLinear3d::Quantized(q) => Ok(Self::Fused(Box::new(
+                ExpertMatrixDiskLayout::from_quantized(q, shard_info)?,
+            ))),
+            ExpertLinear3d::Dense { weight, shape } => Ok(Self::Fused(Box::new(
+                ExpertMatrixDiskLayout::from_dense(weight, *shape, shard_info)?,
+            ))),
+            ExpertLinear3d::SplitInterleaved { gate, up } => {
+                if gate.shape() != up.shape() {
+                    return Err(WeightsError::ShapeDisagreement {
+                        key: "<split_experts>".to_string(),
+                        reason: format!(
+                            "split gate_proj shape {:?} disagrees with up_proj shape {:?}",
+                            gate.shape(),
+                            up.shape()
+                        ),
+                    });
+                }
+                let (_, half_rows, _) = gate.shape();
+                let gate_layout = match gate.as_ref() {
+                    ExpertLinear3d::Quantized(q) => {
+                        ExpertMatrixDiskLayout::from_quantized(q, shard_info)?
+                    }
+                    ExpertLinear3d::Dense { weight, shape } => {
+                        ExpertMatrixDiskLayout::from_dense(weight, *shape, shard_info)?
+                    }
+                    ExpertLinear3d::SplitInterleaved { .. } => {
+                        return Err(WeightsError::ShapeDisagreement {
+                            key: "<split_experts>".to_string(),
+                            reason: "nested SplitInterleaved is not supported".to_string(),
+                        });
+                    }
+                };
+                let up_layout = match up.as_ref() {
+                    ExpertLinear3d::Quantized(q) => {
+                        ExpertMatrixDiskLayout::from_quantized(q, shard_info)?
+                    }
+                    ExpertLinear3d::Dense { weight, shape } => {
+                        ExpertMatrixDiskLayout::from_dense(weight, *shape, shard_info)?
+                    }
+                    ExpertLinear3d::SplitInterleaved { .. } => {
+                        return Err(WeightsError::ShapeDisagreement {
+                            key: "<split_experts>".to_string(),
+                            reason: "nested SplitInterleaved is not supported".to_string(),
+                        });
+                    }
+                };
+                match (&gate_layout, &up_layout) {
+                    (
+                        ExpertMatrixDiskLayout::Affine { bits: bg, .. },
+                        ExpertMatrixDiskLayout::Affine { bits: bu, .. },
+                    ) if bg == bu => {}
+                    (ExpertMatrixDiskLayout::Bf16 { .. }, ExpertMatrixDiskLayout::Bf16 { .. })
+                    | (ExpertMatrixDiskLayout::F32 { .. }, ExpertMatrixDiskLayout::F32 { .. }) => {}
+                    _ => {
+                        return Err(WeightsError::ShapeDisagreement {
+                            key: gate_layout.primary_key().to_string(),
+                            reason:
+                                "split gate_proj and up_proj must use identical precision and dtype"
+                                    .to_string(),
+                        });
+                    }
+                }
+                let (packed_row_bytes, sb_row_bytes) = gate_layout.row_bytes();
+                Ok(Self::Split {
+                    gate: Box::new(gate_layout),
+                    up: Box::new(up_layout),
+                    half_rows,
+                    packed_row_bytes,
+                    sb_row_bytes,
+                })
+            }
+        }
+    }
+
+    fn primary_key(&self) -> &str {
+        match self {
+            Self::Fused(m) => m.primary_key(),
+            Self::Split { gate, .. } => gate.primary_key(),
+        }
+    }
+
+    fn slot_bytes_per_expert(&self) -> usize {
+        match self {
+            Self::Fused(m) => m.bytes_per_expert(),
+            Self::Split { gate, up, .. } => gate.bytes_per_expert() + up.bytes_per_expert(),
+        }
+    }
+
+    fn staging_bytes_per_expert(&self) -> usize {
+        match self {
+            Self::Fused(_) => 0,
+            Self::Split { gate, up, .. } => gate.bytes_per_expert() + up.bytes_per_expert(),
+        }
+    }
+
+    fn spans_for(
+        &self,
+        expert_id: usize,
+        num_experts: usize,
+        shard_info: &[(PathBuf, u64)],
+    ) -> Result<ExpertW13Spans, WeightsError> {
+        match self {
+            Self::Fused(m) => Ok(ExpertW13Spans::Fused(m.spans_for(
+                expert_id,
+                num_experts,
+                shard_info,
+            )?)),
+            Self::Split {
+                gate,
+                up,
+                half_rows,
+                packed_row_bytes,
+                sb_row_bytes,
+            } => Ok(ExpertW13Spans::Split {
+                gate: gate.spans_for(expert_id, num_experts, shard_info)?,
+                up: up.spans_for(expert_id, num_experts, shard_info)?,
+                half_rows: *half_rows,
+                packed_row_bytes: *packed_row_bytes,
+                sb_row_bytes: *sb_row_bytes,
+            }),
+        }
+    }
+}
+
+/// Validated per-layer on-disk byte-span index for routed MoE experts (`w13` and `w2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerExpertDiskIndex {
+    pub num_experts: usize,
+    pub w13_shape: (usize, usize),
+    pub w2_shape: (usize, usize),
+    pub w13_is_split: bool,
+    pub bytes_per_expert: usize,
+    w13_layout: ExpertW13DiskLayout,
+    w2_layout: ExpertMatrixDiskLayout,
+    shard_info: Arc<[(PathBuf, u64)]>,
+}
+
+impl LayerExpertDiskIndex {
+    fn from_resolved(
+        w13: &ExpertLinear3d,
+        w2: &ExpertLinear3d,
+        shard_info: Arc<[(PathBuf, u64)]>,
+    ) -> Result<Self, WeightsError> {
+        let (e13, w13_out, w13_in) = w13.shape();
+        let (e2, w2_out, w2_in) = w2.shape();
+        if e13 != e2 || w13_in != w2_out || w13_out != w2_in * 2 {
+            return Err(WeightsError::ShapeDisagreement {
+                key: format!("experts ({e13}, {w13_out}, {w13_in}) vs ({e2}, {w2_out}, {w2_in})"),
+                reason: "w13 and w2 expert shapes disagree".to_string(),
+            });
+        }
+        let w13_layout = ExpertW13DiskLayout::from_resolved(w13, &shard_info)?;
+        let w2_layout = match w2 {
+            ExpertLinear3d::Quantized(q) => ExpertMatrixDiskLayout::from_quantized(q, &shard_info)?,
+            ExpertLinear3d::Dense { weight, shape } => {
+                ExpertMatrixDiskLayout::from_dense(weight, *shape, &shard_info)?
+            }
+            ExpertLinear3d::SplitInterleaved { .. } => {
+                return Err(WeightsError::ShapeDisagreement {
+                    key: "<w2>".to_string(),
+                    reason: "w2 cannot be SplitInterleaved".to_string(),
+                });
+            }
+        };
+        let w13_is_split = matches!(w13_layout, ExpertW13DiskLayout::Split { .. });
+        let bytes_per_expert = w13_layout
+            .slot_bytes_per_expert()
+            .checked_add(w2_layout.bytes_per_expert())
+            .ok_or_else(|| WeightsError::CorruptSpan {
+                path: shard_info
+                    .first()
+                    .map(|(p, _)| p.clone())
+                    .unwrap_or_default(),
+                key: w13_layout.primary_key().to_string(),
+            })?;
+        Ok(Self {
+            num_experts: e13,
+            w13_shape: (w13_out, w13_in),
+            w2_shape: (w2_out, w2_in),
+            w13_is_split,
+            bytes_per_expert,
+            w13_layout,
+            w2_layout,
+            shard_info,
+        })
+    }
+
+    /// Resolve validated on-disk byte spans for `w13` of `expert_id`.
+    pub fn expert_w13(&self, expert_id: usize) -> Result<ExpertW13Spans, WeightsError> {
+        if expert_id >= self.num_experts {
+            return Err(WeightsError::IndexOutOfBounds {
+                key: self.w13_layout.primary_key().to_string(),
+                index: expert_id,
+                limit: self.num_experts,
+            });
+        }
+        self.w13_layout
+            .spans_for(expert_id, self.num_experts, &self.shard_info)
+    }
+
+    /// Resolve validated on-disk byte spans for `w2` of `expert_id`.
+    pub fn expert_w2(&self, expert_id: usize) -> Result<ExpertWeightSpans, WeightsError> {
+        if expert_id >= self.num_experts {
+            return Err(WeightsError::IndexOutOfBounds {
+                key: self.w2_layout.primary_key().to_string(),
+                index: expert_id,
+                limit: self.num_experts,
+            });
+        }
+        self.w2_layout
+            .spans_for(expert_id, self.num_experts, &self.shard_info)
+    }
+
+    fn split_staging_bytes_per_expert(&self) -> usize {
+        self.w13_layout.staging_bytes_per_expert()
     }
 }
 
@@ -2005,69 +2654,8 @@ impl Inkling2Weights {
                 None
             };
 
-            let fused_w13_cands = [
-                format!("model.llm.layers.{l}.mlp.experts.w13_weight"),
-                format!("model.llm.layers.{l}.mlp.experts.w13.weight"),
-                format!("model.language_model.layers.{l}.mlp.experts.gate_up_proj.weight"),
-            ];
-            let fused_w13_refs: Vec<&str> = fused_w13_cands.iter().map(String::as_str).collect();
-            let experts_w13 = if self.tensor_any(&fused_w13_refs).is_some() {
-                self.resolve_experts_3d(
-                    &fused_w13_refs,
-                    t.n_routed_experts,
-                    2 * t.intermediate_size,
-                    d,
-                )?
-            } else {
-                let gate = self.resolve_experts_3d(
-                    &[
-                        &format!("language_model.model.layers.{l}.mlp.switch_mlp.gate_proj.weight"),
-                        &format!("model.language_model.layers.{l}.mlp.switch_mlp.gate_proj.weight"),
-                    ],
-                    t.n_routed_experts,
-                    t.intermediate_size,
-                    d,
-                )?;
-                let up = self.resolve_experts_3d(
-                    &[
-                        &format!("language_model.model.layers.{l}.mlp.switch_mlp.up_proj.weight"),
-                        &format!("model.language_model.layers.{l}.mlp.switch_mlp.up_proj.weight"),
-                    ],
-                    t.n_routed_experts,
-                    t.intermediate_size,
-                    d,
-                )?;
-                match (&gate, &up) {
-                    (ExpertLinear3d::Quantized(qg), ExpertLinear3d::Quantized(qu))
-                        if qg.bits == qu.bits => {}
-                    (ExpertLinear3d::Dense { .. }, ExpertLinear3d::Dense { .. }) => {}
-                    _ => {
-                        return Err(WeightsError::ShapeDisagreement {
-                            key: format!(
-                                "language_model.model.layers.{l}.mlp.switch_mlp.{{gate_proj,up_proj}}"
-                            ),
-                            reason: "split gate_proj and up_proj must use the same precision"
-                                .to_string(),
-                        });
-                    }
-                }
-                ExpertLinear3d::SplitInterleaved {
-                    gate: Box::new(gate),
-                    up: Box::new(up),
-                }
-            };
-            let experts_w2 = self.resolve_experts_3d(
-                &[
-                    &format!("model.llm.layers.{l}.mlp.experts.w2_weight"),
-                    &format!("model.llm.layers.{l}.mlp.experts.w2.weight"),
-                    &format!("model.language_model.layers.{l}.mlp.experts.down_proj.weight"),
-                    &format!("language_model.model.layers.{l}.mlp.switch_mlp.down_proj.weight"),
-                    &format!("model.language_model.layers.{l}.mlp.switch_mlp.down_proj.weight"),
-                ],
-                t.n_routed_experts,
-                d,
-                t.intermediate_size,
-            )?;
+            let (experts_w13, experts_w2) =
+                self.resolve_layer_experts_3d(l, t.n_routed_experts, t.intermediate_size, d)?;
 
             layers.push(MappedLayerWeights {
                 norm,
@@ -2323,6 +2911,334 @@ impl Inkling2Weights {
             proj_out,
             proj_out_bias,
         }))
+    }
+
+    fn resolve_layer_experts_3d(
+        &self,
+        layer_idx: usize,
+        num_experts: usize,
+        intermediate_size: usize,
+        hidden_size: usize,
+    ) -> Result<(ExpertLinear3d, ExpertLinear3d), WeightsError> {
+        let fused_w13_cands = [
+            format!("model.llm.layers.{layer_idx}.mlp.experts.w13_weight"),
+            format!("model.llm.layers.{layer_idx}.mlp.experts.w13.weight"),
+            format!("model.language_model.layers.{layer_idx}.mlp.experts.gate_up_proj.weight"),
+        ];
+        let fused_w13_refs: Vec<&str> = fused_w13_cands.iter().map(String::as_str).collect();
+        let experts_w13 = if self.tensor_any(&fused_w13_refs).is_some() {
+            self.resolve_experts_3d(
+                &fused_w13_refs,
+                num_experts,
+                2 * intermediate_size,
+                hidden_size,
+            )?
+        } else {
+            let gate = self.resolve_experts_3d(
+                &[
+                    &format!(
+                        "language_model.model.layers.{layer_idx}.mlp.switch_mlp.gate_proj.weight"
+                    ),
+                    &format!(
+                        "model.language_model.layers.{layer_idx}.mlp.switch_mlp.gate_proj.weight"
+                    ),
+                ],
+                num_experts,
+                intermediate_size,
+                hidden_size,
+            )?;
+            let up = self.resolve_experts_3d(
+                &[
+                    &format!(
+                        "language_model.model.layers.{layer_idx}.mlp.switch_mlp.up_proj.weight"
+                    ),
+                    &format!(
+                        "model.language_model.layers.{layer_idx}.mlp.switch_mlp.up_proj.weight"
+                    ),
+                ],
+                num_experts,
+                intermediate_size,
+                hidden_size,
+            )?;
+            match (&gate, &up) {
+                (ExpertLinear3d::Quantized(qg), ExpertLinear3d::Quantized(qu))
+                    if qg.bits == qu.bits => {}
+                (ExpertLinear3d::Dense { .. }, ExpertLinear3d::Dense { .. }) => {}
+                _ => {
+                    return Err(WeightsError::ShapeDisagreement {
+                        key: format!(
+                            "language_model.model.layers.{layer_idx}.mlp.switch_mlp.{{gate_proj,up_proj}}"
+                        ),
+                        reason: "split gate_proj and up_proj must use the same precision"
+                            .to_string(),
+                    });
+                }
+            }
+            ExpertLinear3d::SplitInterleaved {
+                gate: Box::new(gate),
+                up: Box::new(up),
+            }
+        };
+        let experts_w2 = self.resolve_experts_3d(
+            &[
+                &format!("model.llm.layers.{layer_idx}.mlp.experts.w2_weight"),
+                &format!("model.llm.layers.{layer_idx}.mlp.experts.w2.weight"),
+                &format!("model.language_model.layers.{layer_idx}.mlp.experts.down_proj.weight"),
+                &format!("language_model.model.layers.{layer_idx}.mlp.switch_mlp.down_proj.weight"),
+                &format!("model.language_model.layers.{layer_idx}.mlp.switch_mlp.down_proj.weight"),
+            ],
+            num_experts,
+            hidden_size,
+            intermediate_size,
+        )?;
+        Ok((experts_w13, experts_w2))
+    }
+
+    fn infer_in_features_from_tensor(&self, meta: &TensorMeta) -> Result<usize, WeightsError> {
+        if meta.shape.len() != 3 {
+            return Err(WeightsError::ShapeDisagreement {
+                key: meta.name.clone(),
+                reason: format!("expected rank-3 3D expert tensor, got {:?}", meta.shape),
+            });
+        }
+        if meta.dtype == Dtype::U32 {
+            let base = meta
+                .name
+                .strip_suffix(".weight")
+                .or_else(|| meta.name.strip_suffix("_weight"))
+                .unwrap_or(&meta.name);
+            let scales = self
+                .tensor(&format!("{base}.scales"))
+                .or_else(|| self.tensor(&format!("{base}_scales")))
+                .or_else(|| self.tensor(&format!("{}_scale", meta.name)))
+                .ok_or_else(|| WeightsError::IncompleteModule {
+                    base: base.to_string(),
+                    missing: "scales".to_string(),
+                })?;
+            if scales.shape.len() != 3 {
+                return Err(WeightsError::ShapeDisagreement {
+                    key: scales.name.clone(),
+                    reason: format!("expected rank-3 scales tensor, got {:?}", scales.shape),
+                });
+            }
+            scales.shape[2]
+                .checked_mul(QUANT_GROUP)
+                .ok_or_else(|| WeightsError::CorruptSpan {
+                    path: self.shard_paths[scales.shard_index].clone(),
+                    key: scales.name.clone(),
+                })
+        } else {
+            Ok(meta.shape[2])
+        }
+    }
+
+    fn infer_layer_expert_dims(
+        &self,
+        layer_idx: usize,
+    ) -> Result<(usize, usize, usize), WeightsError> {
+        let w2_cands = [
+            format!("model.llm.layers.{layer_idx}.mlp.experts.w2_weight"),
+            format!("model.llm.layers.{layer_idx}.mlp.experts.w2.weight"),
+            format!("model.language_model.layers.{layer_idx}.mlp.experts.down_proj.weight"),
+            format!("language_model.model.layers.{layer_idx}.mlp.switch_mlp.down_proj.weight"),
+            format!("model.language_model.layers.{layer_idx}.mlp.switch_mlp.down_proj.weight"),
+        ];
+        let w2_refs: Vec<&str> = w2_cands.iter().map(String::as_str).collect();
+        if let Some(w2) = self.tensor_any(&w2_refs) {
+            let inter = self.infer_in_features_from_tensor(w2)?;
+            return Ok((w2.shape[0], inter, w2.shape[1]));
+        }
+
+        let fused_w13_cands = [
+            format!("model.llm.layers.{layer_idx}.mlp.experts.w13_weight"),
+            format!("model.llm.layers.{layer_idx}.mlp.experts.w13.weight"),
+            format!("model.language_model.layers.{layer_idx}.mlp.experts.gate_up_proj.weight"),
+        ];
+        let fused_refs: Vec<&str> = fused_w13_cands.iter().map(String::as_str).collect();
+        if let Some(w13) = self.tensor_any(&fused_refs) {
+            let hidden = self.infer_in_features_from_tensor(w13)?;
+            if !w13.shape[1].is_multiple_of(2) {
+                return Err(WeightsError::ShapeDisagreement {
+                    key: w13.name.clone(),
+                    reason: format!("fused w13 out_features {} must be even", w13.shape[1]),
+                });
+            }
+            return Ok((w13.shape[0], w13.shape[1] / 2, hidden));
+        }
+
+        let gate_cands = [
+            format!("language_model.model.layers.{layer_idx}.mlp.switch_mlp.gate_proj.weight"),
+            format!("model.language_model.layers.{layer_idx}.mlp.switch_mlp.gate_proj.weight"),
+        ];
+        let gate_refs: Vec<&str> = gate_cands.iter().map(String::as_str).collect();
+        if let Some(gate) = self.tensor_any(&gate_refs) {
+            let hidden = self.infer_in_features_from_tensor(gate)?;
+            return Ok((gate.shape[0], gate.shape[1], hidden));
+        }
+
+        Err(WeightsError::MissingTensor(format!(
+            "model.llm.layers.{layer_idx}.mlp.experts.w2_weight"
+        )))
+    }
+
+    fn discover_moe_layer_count(&self) -> usize {
+        let mut indices = BTreeSet::new();
+        for key in self.tensors.keys() {
+            if let Some((_, after_layers)) = key.split_once(".layers.") {
+                if let Some((idx_str, rest)) = after_layers.split_once('.') {
+                    if rest.starts_with("mlp.experts.") || rest.starts_with("mlp.switch_mlp.") {
+                        if let Ok(idx) = idx_str.parse::<usize>() {
+                            indices.insert(idx);
+                        }
+                    }
+                }
+            }
+        }
+        indices.into_iter().next_back().map_or(0, |max_l| max_l + 1)
+    }
+
+    fn config_layer_geometry(&self) -> Result<Option<(usize, usize, usize, usize)>, WeightsError> {
+        let config_path = self.directory.join("config.json");
+        if !config_path.is_file() {
+            return Ok(None);
+        }
+        let raw = std::fs::read_to_string(&config_path).map_err(|err| WeightsError::Index {
+            path: config_path.clone(),
+            reason: format!("cannot read config.json: {err}"),
+        })?;
+        let doc: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|err| WeightsError::Index {
+                path: config_path.clone(),
+                reason: format!("config.json is not valid JSON: {err}"),
+            })?;
+        let has_model_cfg = doc.get("text_config").is_some()
+            || doc.get("num_hidden_layers").is_some()
+            || doc.get("model_type").is_some();
+        if !has_model_cfg {
+            return Ok(None);
+        }
+        let cfg = Inkling2Config::from_json(&raw).map_err(|err| WeightsError::Index {
+            path: config_path,
+            reason: err.to_string(),
+        })?;
+        Ok(Some((
+            cfg.text.num_hidden_layers,
+            cfg.text.n_routed_experts,
+            cfg.text.intermediate_size,
+            cfg.text.hidden_size,
+        )))
+    }
+
+    /// Build a validated per-layer, per-expert on-disk byte-span index (`0..num_hidden_layers`)
+    /// from safetensors header metadata without reading any expert payload bytes.
+    pub fn build_expert_disk_index(&self) -> Result<Vec<LayerExpertDiskIndex>, WeightsError> {
+        let mut shard_info = Vec::with_capacity(self.shard_paths.len());
+        for path in &self.shard_paths {
+            let len = std::fs::metadata(path)
+                .map_err(|source| WeightsError::Io {
+                    path: path.clone(),
+                    source,
+                })?
+                .len();
+            shard_info.push((path.clone(), len));
+        }
+        let shard_info: Arc<[(PathBuf, u64)]> = shard_info.into();
+
+        if let Some((num_layers, num_experts, inter, hidden)) = self.config_layer_geometry()? {
+            let mut out = Vec::with_capacity(num_layers);
+            for l in 0..num_layers {
+                let (w13, w2) = self.resolve_layer_experts_3d(l, num_experts, inter, hidden)?;
+                out.push(LayerExpertDiskIndex::from_resolved(
+                    &w13,
+                    &w2,
+                    Arc::clone(&shard_info),
+                )?);
+            }
+            return Ok(out);
+        }
+
+        let num_layers = self.discover_moe_layer_count();
+        let mut out = Vec::with_capacity(num_layers);
+        for l in 0..num_layers {
+            let (num_experts, inter, hidden) = self.infer_layer_expert_dims(l)?;
+            let (w13, w2) = self.resolve_layer_experts_3d(l, num_experts, inter, hidden)?;
+            out.push(LayerExpertDiskIndex::from_resolved(
+                &w13,
+                &w2,
+                Arc::clone(&shard_info),
+            )?);
+        }
+        Ok(out)
+    }
+
+    /// Sum of on-disk routed expert bytes across a prebuilt disk index.
+    pub fn total_routed_expert_bytes_from_index(
+        &self,
+        layers: &[LayerExpertDiskIndex],
+    ) -> Result<usize, WeightsError> {
+        let mut total = 0usize;
+        for layer in layers {
+            let layer_bytes = layer
+                .num_experts
+                .checked_mul(layer.bytes_per_expert)
+                .ok_or_else(|| WeightsError::CorruptSpan {
+                    path: self.shard_paths.first().cloned().unwrap_or_default(),
+                    key: layer.w13_layout.primary_key().to_string(),
+                })?;
+            total = total
+                .checked_add(layer_bytes)
+                .ok_or_else(|| WeightsError::CorruptSpan {
+                    path: self.shard_paths.first().cloned().unwrap_or_default(),
+                    key: layer.w13_layout.primary_key().to_string(),
+                })?;
+        }
+        Ok(total)
+    }
+
+    /// Sum of on-disk routed expert bytes across all physical layers (`w13` + `w2`).
+    pub fn total_routed_expert_bytes(&self) -> Result<usize, WeightsError> {
+        let layers = self.build_expert_disk_index()?;
+        self.total_routed_expert_bytes_from_index(&layers)
+    }
+
+    /// Sum of `byte_len` across all indexed non-padding tensors in this checkpoint.
+    pub fn total_weight_bytes(&self) -> usize {
+        self.tensors
+            .values()
+            .map(|meta| meta.byte_len)
+            .fold(0usize, usize::saturating_add)
+    }
+
+    /// Total non-expert weight bytes computed from a prebuilt disk index.
+    pub fn non_expert_weight_bytes_from_index(
+        &self,
+        layers: &[LayerExpertDiskIndex],
+    ) -> Result<usize, WeightsError> {
+        Ok(self
+            .total_weight_bytes()
+            .saturating_sub(self.total_routed_expert_bytes_from_index(layers)?))
+    }
+
+    /// Total non-expert weight bytes (`total_weight_bytes().saturating_sub(total_routed_expert_bytes()?)`).
+    pub fn non_expert_weight_bytes(&self) -> Result<usize, WeightsError> {
+        let layers = self.build_expert_disk_index()?;
+        self.non_expert_weight_bytes_from_index(&layers)
+    }
+
+    /// Maximum single-expert split-interleave staging bytes across a prebuilt disk index
+    /// (`0` if all layers are fused).
+    pub fn max_split_expert_staging_bytes_from_index(layers: &[LayerExpertDiskIndex]) -> usize {
+        layers
+            .iter()
+            .map(LayerExpertDiskIndex::split_staging_bytes_per_expert)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Maximum single-expert split-interleave staging bytes across layers (`0` if all layers are fused).
+    pub fn max_split_expert_staging_bytes(&self) -> Result<usize, WeightsError> {
+        let layers = self.build_expert_disk_index()?;
+        Ok(Self::max_split_expert_staging_bytes_from_index(&layers))
     }
 }
 
@@ -3515,6 +4431,803 @@ mod tests {
                 assert!(odd.iter().all(|&v| (v - (-0.75)).abs() < 1e-6));
             }
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn deterministic_bytes(len: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            out.push((x >> 24) as u8);
+        }
+        out
+    }
+
+    fn read_disk_span(shard_paths: &[PathBuf], span: DiskByteSpan) -> Vec<u8> {
+        let mut file = File::open(&shard_paths[span.shard_index]).unwrap();
+        file.seek(SeekFrom::Start(span.file_offset)).unwrap();
+        let mut buf = vec![0u8; span.byte_len];
+        file.read_exact(&mut buf).unwrap();
+        buf
+    }
+
+    fn write_shard_with_offset_mod16(
+        sb: &SyntheticShardBuilder,
+        path: &Path,
+        target_tensor: Option<(&str, u64)>,
+    ) -> Vec<String> {
+        let keys: Vec<String> = sb.entries.keys().cloned().collect();
+        let mut hdr_map = sb.entries.clone();
+        if let Some((key, want_mod16)) = target_tensor {
+            let rel_start = hdr_map[key]["data_offsets"][0].as_u64().unwrap();
+            for pad_len in 0..16usize {
+                let mut candidate = hdr_map.clone();
+                candidate.insert(
+                    "__metadata__".to_string(),
+                    json!({ "pad": "x".repeat(pad_len) }),
+                );
+                let hdr_len = serde_json::to_vec(&candidate).unwrap().len() as u64;
+                let file_offset = 8 + hdr_len + rel_start;
+                if file_offset % 16 == want_mod16 {
+                    hdr_map = candidate;
+                    break;
+                }
+            }
+        }
+        let hdr_bytes = serde_json::to_vec(&hdr_map).unwrap();
+        if let Some((key, want_mod16)) = target_tensor {
+            let rel_start = hdr_map[key]["data_offsets"][0].as_u64().unwrap();
+            assert_eq!(
+                (8 + hdr_bytes.len() as u64 + rel_start) % 16,
+                want_mod16,
+                "failed to align '{key}' to mod 16 == {want_mod16}"
+            );
+        }
+        let mut file = (hdr_bytes.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(&hdr_bytes);
+        file.extend_from_slice(&sb.payload);
+        std::fs::write(path, file).unwrap();
+        keys
+    }
+
+    fn add_filled_tensor(
+        sb: &mut SyntheticShardBuilder,
+        name: &str,
+        dtype: &str,
+        shape: &[usize],
+        bytes: Vec<u8>,
+    ) {
+        let start = sb.payload.len();
+        sb.payload.extend_from_slice(&bytes);
+        sb.entries.insert(
+            name.to_string(),
+            json!({
+                "dtype": dtype,
+                "shape": shape,
+                "data_offsets": [start, start + bytes.len()]
+            }),
+        );
+    }
+
+    fn add_filled_affine_3d(
+        sb: &mut SyntheticShardBuilder,
+        base: &str,
+        num_exp: usize,
+        out_f: usize,
+        in_f: usize,
+        bits: QuantBits,
+        seed: u64,
+    ) {
+        let words = bits.packed_words(in_f);
+        let groups = in_f / QUANT_GROUP;
+        add_filled_tensor(
+            sb,
+            &format!("{base}.weight"),
+            "U32",
+            &[num_exp, out_f, words],
+            deterministic_bytes(num_exp * out_f * words * 4, seed),
+        );
+        add_filled_tensor(
+            sb,
+            &format!("{base}.scales"),
+            "BF16",
+            &[num_exp, out_f, groups],
+            deterministic_bytes(num_exp * out_f * groups * 2, seed + 1),
+        );
+        add_filled_tensor(
+            sb,
+            &format!("{base}.biases"),
+            "BF16",
+            &[num_exp, out_f, groups],
+            deterministic_bytes(num_exp * out_f * groups * 2, seed + 2),
+        );
+    }
+
+    #[test]
+    fn expert_disk_index_fused_all_precisions_and_over_256_experts() {
+        #[derive(Clone, Copy)]
+        enum FusedKind {
+            Affine(QuantBits),
+            Bf16,
+            F32,
+        }
+
+        let cases = [
+            (
+                "q4",
+                FusedKind::Affine(QuantBits::Q4),
+                4usize,
+                64usize,
+                64usize,
+            ),
+            ("q5", FusedKind::Affine(QuantBits::Q5), 4, 64, 64),
+            ("q6", FusedKind::Affine(QuantBits::Q6), 4, 64, 64),
+            ("q8", FusedKind::Affine(QuantBits::Q8), 4, 64, 64),
+            ("bf16", FusedKind::Bf16, 4, 48, 64),
+            ("f32", FusedKind::F32, 4, 48, 64),
+            // Ensure no 256-expert hard cap exists.
+            ("q4-e300", FusedKind::Affine(QuantBits::Q4), 300, 64, 64),
+        ];
+
+        for (tag, kind, num_exp, inter, hidden) in cases {
+            let dir = std::env::temp_dir().join(format!(
+                "genie-inkling2-disk-fused-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            if let FusedKind::Affine(bits) = kind {
+                std::fs::write(
+                    dir.join("config.json"),
+                    json!({"quantization": {"mode": "affine", "bits": bits.bits(), "group_size": 64}})
+                        .to_string(),
+                )
+                .unwrap();
+            }
+
+            let mut sb = SyntheticShardBuilder::new();
+            let num_layers = 2usize;
+            for l in 0..num_layers {
+                let w13_base = format!("model.llm.layers.{l}.mlp.experts.w13");
+                let w2_base = format!("model.llm.layers.{l}.mlp.experts.w2");
+                match kind {
+                    FusedKind::Affine(bits) => {
+                        add_filled_affine_3d(
+                            &mut sb,
+                            &w13_base,
+                            num_exp,
+                            2 * inter,
+                            hidden,
+                            bits,
+                            100 + l as u64 * 10,
+                        );
+                        add_filled_affine_3d(
+                            &mut sb,
+                            &w2_base,
+                            num_exp,
+                            hidden,
+                            inter,
+                            bits,
+                            200 + l as u64 * 10,
+                        );
+                    }
+                    FusedKind::Bf16 => {
+                        add_filled_tensor(
+                            &mut sb,
+                            &format!("{w13_base}_weight"),
+                            "BF16",
+                            &[num_exp, 2 * inter, hidden],
+                            deterministic_bytes(num_exp * 2 * inter * hidden * 2, 300 + l as u64),
+                        );
+                        add_filled_tensor(
+                            &mut sb,
+                            &format!("{w2_base}_weight"),
+                            "BF16",
+                            &[num_exp, hidden, inter],
+                            deterministic_bytes(num_exp * hidden * inter * 2, 400 + l as u64),
+                        );
+                    }
+                    FusedKind::F32 => {
+                        add_filled_tensor(
+                            &mut sb,
+                            &format!("{w13_base}_weight"),
+                            "F32",
+                            &[num_exp, 2 * inter, hidden],
+                            deterministic_bytes(num_exp * 2 * inter * hidden * 4, 500 + l as u64),
+                        );
+                        add_filled_tensor(
+                            &mut sb,
+                            &format!("{w2_base}_weight"),
+                            "F32",
+                            &[num_exp, hidden, inter],
+                            deterministic_bytes(num_exp * hidden * inter * 4, 600 + l as u64),
+                        );
+                    }
+                }
+            }
+            sb.write(&dir.join("model.safetensors"));
+
+            let weights = Inkling2Weights::open(&dir).unwrap();
+            let index = weights.build_expert_disk_index().unwrap();
+            assert_eq!(index.len(), num_layers);
+            assert_eq!(weights.max_split_expert_staging_bytes().unwrap(), 0);
+
+            for (l, layer_idx) in index.iter().enumerate() {
+                assert_eq!(layer_idx.num_experts, num_exp);
+                assert_eq!(layer_idx.w13_shape, (2 * inter, hidden));
+                assert_eq!(layer_idx.w2_shape, (hidden, inter));
+                assert!(!layer_idx.w13_is_split);
+
+                let (w13_meta, w2_meta) = weights
+                    .resolve_layer_experts_3d(l, num_exp, inter, hidden)
+                    .unwrap();
+
+                for eid in 0..num_exp {
+                    let w13_spans = layer_idx.expert_w13(eid).unwrap();
+                    let w2_spans = layer_idx.expert_w2(eid).unwrap();
+                    assert_eq!(w13_spans.staging_byte_len(), 0);
+                    assert_eq!(
+                        layer_idx.bytes_per_expert,
+                        w13_spans.slot_byte_len() + w2_spans.byte_len()
+                    );
+
+                    let ExpertW13Spans::Fused(w13_inner) = w13_spans else {
+                        panic!("expected fused w13");
+                    };
+                    assert_eq!(w13_inner.byte_len(), w13_spans.slot_byte_len());
+
+                    for (expert_spans, linear) in [(w13_inner, &w13_meta), (w2_spans, &w2_meta)] {
+                        match (expert_spans, linear) {
+                            (
+                                ExpertWeightSpans::Affine {
+                                    bits,
+                                    packed,
+                                    scales,
+                                    biases,
+                                },
+                                ExpertLinear3d::Quantized(q),
+                            ) => {
+                                assert_eq!(bits, q.bits.bits());
+                                assert_eq!(
+                                    read_disk_span(weights.shard_paths(), packed),
+                                    weights
+                                        .read_slice(
+                                            &q.packed,
+                                            eid * packed.byte_len,
+                                            packed.byte_len
+                                        )
+                                        .unwrap()
+                                );
+                                assert_eq!(
+                                    read_disk_span(weights.shard_paths(), scales),
+                                    weights
+                                        .read_slice(
+                                            &q.scales,
+                                            eid * scales.byte_len,
+                                            scales.byte_len
+                                        )
+                                        .unwrap()
+                                );
+                                assert_eq!(
+                                    read_disk_span(weights.shard_paths(), biases),
+                                    weights
+                                        .read_slice(
+                                            &q.biases,
+                                            eid * biases.byte_len,
+                                            biases.byte_len
+                                        )
+                                        .unwrap()
+                                );
+                            }
+                            (
+                                ExpertWeightSpans::Bf16 { weight },
+                                ExpertLinear3d::Dense { weight: meta, .. },
+                            )
+                            | (
+                                ExpertWeightSpans::F32 { weight },
+                                ExpertLinear3d::Dense { weight: meta, .. },
+                            ) => {
+                                assert_eq!(
+                                    read_disk_span(weights.shard_paths(), weight),
+                                    weights
+                                        .read_slice(meta, eid * weight.byte_len, weight.byte_len)
+                                        .unwrap()
+                                );
+                            }
+                            other => panic!("unexpected variant pair for {tag}: {other:?}"),
+                        }
+                    }
+                }
+            }
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn expert_disk_index_split_cross_shard_unaligned_offsets() {
+        #[derive(Clone, Copy)]
+        enum SplitKind {
+            Affine(QuantBits),
+            Bf16,
+        }
+
+        for (tag, kind) in [
+            ("q4", SplitKind::Affine(QuantBits::Q4)),
+            ("q5", SplitKind::Affine(QuantBits::Q5)),
+            ("bf16", SplitKind::Bf16),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "genie-inkling2-disk-split-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            if let SplitKind::Affine(bits) = kind {
+                std::fs::write(
+                    dir.join("config.json"),
+                    json!({"quantization": {"mode": "affine", "bits": bits.bits(), "group_size": 64}})
+                        .to_string(),
+                )
+                .unwrap();
+            }
+
+            let num_exp = 5usize;
+            let inter = 64usize;
+            let hidden = 64usize;
+            let prefix = "language_model.model.layers.0.mlp.switch_mlp";
+
+            let mut shard0 = SyntheticShardBuilder::new();
+            let mut shard1 = SyntheticShardBuilder::new();
+
+            let gate_w_key = format!("{prefix}.gate_proj.weight");
+            let up_w_key = format!("{prefix}.up_proj.weight");
+            let down_w_key = format!("{prefix}.down_proj.weight");
+
+            match kind {
+                SplitKind::Affine(bits) => {
+                    let words = bits.packed_words(hidden);
+                    let groups = hidden / QUANT_GROUP;
+                    // Put gate_proj.weight and up_proj.weight in shard 1, while scales/biases and down_proj live in shard 0.
+                    add_filled_tensor(
+                        &mut shard1,
+                        &gate_w_key,
+                        "U32",
+                        &[num_exp, inter, words],
+                        deterministic_bytes(num_exp * inter * words * 4, 11),
+                    );
+                    add_filled_tensor(
+                        &mut shard0,
+                        &format!("{prefix}.gate_proj.scales"),
+                        "BF16",
+                        &[num_exp, inter, groups],
+                        deterministic_bytes(num_exp * inter * groups * 2, 12),
+                    );
+                    add_filled_tensor(
+                        &mut shard0,
+                        &format!("{prefix}.gate_proj.biases"),
+                        "BF16",
+                        &[num_exp, inter, groups],
+                        deterministic_bytes(num_exp * inter * groups * 2, 13),
+                    );
+
+                    add_filled_tensor(
+                        &mut shard1,
+                        &up_w_key,
+                        "U32",
+                        &[num_exp, inter, words],
+                        deterministic_bytes(num_exp * inter * words * 4, 21),
+                    );
+                    add_filled_tensor(
+                        &mut shard0,
+                        &format!("{prefix}.up_proj.scales"),
+                        "BF16",
+                        &[num_exp, inter, groups],
+                        deterministic_bytes(num_exp * inter * groups * 2, 22),
+                    );
+                    add_filled_tensor(
+                        &mut shard0,
+                        &format!("{prefix}.up_proj.biases"),
+                        "BF16",
+                        &[num_exp, inter, groups],
+                        deterministic_bytes(num_exp * inter * groups * 2, 23),
+                    );
+
+                    add_filled_affine_3d(
+                        &mut shard0,
+                        &format!("{prefix}.down_proj"),
+                        num_exp,
+                        hidden,
+                        inter,
+                        bits,
+                        31,
+                    );
+                }
+                SplitKind::Bf16 => {
+                    // Put gate_proj.weight in shard 1, up_proj.weight and down_proj.weight in shard 0.
+                    add_filled_tensor(
+                        &mut shard1,
+                        &gate_w_key,
+                        "BF16",
+                        &[num_exp, inter, hidden],
+                        deterministic_bytes(num_exp * inter * hidden * 2, 41),
+                    );
+                    add_filled_tensor(
+                        &mut shard0,
+                        &up_w_key,
+                        "BF16",
+                        &[num_exp, inter, hidden],
+                        deterministic_bytes(num_exp * inter * hidden * 2, 42),
+                    );
+                    add_filled_tensor(
+                        &mut shard0,
+                        &down_w_key,
+                        "BF16",
+                        &[num_exp, hidden, inter],
+                        deterministic_bytes(num_exp * hidden * inter * 2, 43),
+                    );
+                }
+            }
+
+            let s0_name = "model-00001-of-00002.safetensors";
+            let s1_name = "model-00002-of-00002.safetensors";
+            let keys0 = write_shard_with_offset_mod16(&shard0, &dir.join(s0_name), None);
+            let keys1 =
+                write_shard_with_offset_mod16(&shard1, &dir.join(s1_name), Some((&gate_w_key, 9)));
+
+            let mut wm = BTreeMap::new();
+            for k in keys0 {
+                wm.insert(k, s0_name.to_string());
+            }
+            for k in keys1 {
+                wm.insert(k, s1_name.to_string());
+            }
+            std::fs::write(
+                dir.join("model.safetensors.index.json"),
+                json!({ "weight_map": wm }).to_string(),
+            )
+            .unwrap();
+
+            let weights = Inkling2Weights::open(&dir).unwrap();
+            let index = weights.build_expert_disk_index().unwrap();
+            assert_eq!(index.len(), 1);
+            let layer = &index[0];
+            assert!(layer.w13_is_split);
+            assert_eq!(layer.num_experts, num_exp);
+            assert_eq!(layer.w13_shape, (2 * inter, hidden));
+            assert_eq!(layer.w2_shape, (hidden, inter));
+
+            let (w13_meta, w2_meta) = weights
+                .resolve_layer_experts_3d(0, num_exp, inter, hidden)
+                .unwrap();
+            let ExpertLinear3d::SplitInterleaved {
+                gate: gate_l,
+                up: up_l,
+            } = &w13_meta
+            else {
+                panic!("expected SplitInterleaved");
+            };
+
+            let w13_e0 = layer.expert_w13(0).unwrap();
+            assert_eq!(
+                weights.max_split_expert_staging_bytes().unwrap(),
+                w13_e0.staging_byte_len()
+            );
+            assert_eq!(w13_e0.staging_byte_len(), w13_e0.slot_byte_len());
+
+            for eid in 0..num_exp {
+                let ExpertW13Spans::Split {
+                    gate,
+                    up,
+                    half_rows,
+                    packed_row_bytes,
+                    sb_row_bytes,
+                } = layer.expert_w13(eid).unwrap()
+                else {
+                    panic!("expected Split w13 spans");
+                };
+                assert_eq!(half_rows, inter);
+
+                match kind {
+                    SplitKind::Affine(bits) => {
+                        assert_eq!(packed_row_bytes, bits.packed_words(hidden) * 4);
+                        assert_eq!(sb_row_bytes, (hidden / QUANT_GROUP) * 2);
+                        let (
+                            ExpertWeightSpans::Affine {
+                                packed: gp,
+                                scales: gs,
+                                biases: gb,
+                                ..
+                            },
+                            ExpertWeightSpans::Affine {
+                                packed: up_p,
+                                scales: up_s,
+                                biases: up_b,
+                                ..
+                            },
+                            ExpertLinear3d::Quantized(qg),
+                            ExpertLinear3d::Quantized(qu),
+                        ) = (gate, up, gate_l.as_ref(), up_l.as_ref())
+                        else {
+                            panic!("expected Affine split spans");
+                        };
+                        assert_eq!(gp.shard_index, 1);
+                        assert_eq!(gs.shard_index, 0);
+                        assert_eq!(gb.shard_index, 0);
+                        assert_eq!(up_p.shard_index, 1);
+                        assert_eq!(up_s.shard_index, 0);
+                        assert_eq!(up_b.shard_index, 0);
+                        if eid == 0 {
+                            assert_eq!(gp.file_offset % 16, 9);
+                        }
+                        for (span, meta) in [
+                            (gp, &qg.packed),
+                            (gs, &qg.scales),
+                            (gb, &qg.biases),
+                            (up_p, &qu.packed),
+                            (up_s, &qu.scales),
+                            (up_b, &qu.biases),
+                        ] {
+                            assert_eq!(
+                                read_disk_span(weights.shard_paths(), span),
+                                weights
+                                    .read_slice(meta, eid * span.byte_len, span.byte_len)
+                                    .unwrap()
+                            );
+                        }
+                    }
+                    SplitKind::Bf16 => {
+                        assert_eq!(packed_row_bytes, hidden * 2);
+                        assert_eq!(sb_row_bytes, 0);
+                        let (
+                            ExpertWeightSpans::Bf16 { weight: gw },
+                            ExpertWeightSpans::Bf16 { weight: uw },
+                            ExpertLinear3d::Dense { weight: mg, .. },
+                            ExpertLinear3d::Dense { weight: mu, .. },
+                        ) = (gate, up, gate_l.as_ref(), up_l.as_ref())
+                        else {
+                            panic!("expected Bf16 split spans");
+                        };
+                        assert_eq!(gw.shard_index, 1);
+                        assert_eq!(uw.shard_index, 0);
+                        if eid == 0 {
+                            assert_eq!(gw.file_offset % 16, 9);
+                        }
+                        assert_eq!(
+                            read_disk_span(weights.shard_paths(), gw),
+                            weights
+                                .read_slice(mg, eid * gw.byte_len, gw.byte_len)
+                                .unwrap()
+                        );
+                        assert_eq!(
+                            read_disk_span(weights.shard_paths(), uw),
+                            weights
+                                .read_slice(mu, eid * uw.byte_len, uw.byte_len)
+                                .unwrap()
+                        );
+                    }
+                }
+
+                let w2_spans = layer.expert_w2(eid).unwrap();
+                match (w2_spans, &w2_meta) {
+                    (
+                        ExpertWeightSpans::Affine {
+                            packed,
+                            scales,
+                            biases,
+                            ..
+                        },
+                        ExpertLinear3d::Quantized(q),
+                    ) => {
+                        assert_eq!(packed.shard_index, 0);
+                        assert_eq!(
+                            read_disk_span(weights.shard_paths(), packed),
+                            weights
+                                .read_slice(&q.packed, eid * packed.byte_len, packed.byte_len)
+                                .unwrap()
+                        );
+                        assert_eq!(
+                            read_disk_span(weights.shard_paths(), scales),
+                            weights
+                                .read_slice(&q.scales, eid * scales.byte_len, scales.byte_len)
+                                .unwrap()
+                        );
+                        assert_eq!(
+                            read_disk_span(weights.shard_paths(), biases),
+                            weights
+                                .read_slice(&q.biases, eid * biases.byte_len, biases.byte_len)
+                                .unwrap()
+                        );
+                    }
+                    (
+                        ExpertWeightSpans::Bf16 { weight },
+                        ExpertLinear3d::Dense { weight: meta, .. },
+                    ) => {
+                        assert_eq!(weight.shard_index, 0);
+                        assert_eq!(
+                            read_disk_span(weights.shard_paths(), weight),
+                            weights
+                                .read_slice(meta, eid * weight.byte_len, weight.byte_len)
+                                .unwrap()
+                        );
+                    }
+                    other => panic!("unexpected w2 pair: {other:?}"),
+                }
+            }
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn expert_disk_index_rejects_out_of_bounds_corrupt_span_and_f16() {
+        // 1. Out-of-bounds expert_id and post-open shard truncation.
+        let dir =
+            std::env::temp_dir().join(format!("genie-inkling2-disk-neg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            json!({"quantization": {"mode": "affine", "bits": 4, "group_size": 64}}).to_string(),
+        )
+        .unwrap();
+
+        let mut sb = SyntheticShardBuilder::new();
+        sb.add_affine_3d(
+            "model.llm.layers.0.mlp.experts.w13",
+            4,
+            128,
+            64,
+            QuantBits::Q4,
+        );
+        sb.add_affine_3d(
+            "model.llm.layers.0.mlp.experts.w2",
+            4,
+            64,
+            64,
+            QuantBits::Q4,
+        );
+        let shard_path = dir.join("model.safetensors");
+        sb.write(&shard_path);
+
+        let weights = Inkling2Weights::open(&dir).unwrap();
+        let index = weights.build_expert_disk_index().unwrap();
+        assert!(matches!(
+            index[0].expert_w13(4),
+            Err(WeightsError::IndexOutOfBounds {
+                index: 4,
+                limit: 4,
+                ..
+            })
+        ));
+        assert!(matches!(
+            index[0].expert_w2(99),
+            Err(WeightsError::IndexOutOfBounds {
+                index: 99,
+                limit: 4,
+                ..
+            })
+        ));
+
+        // Truncate shard file after open -> build_expert_disk_index must detect CorruptSpan.
+        let orig_len = std::fs::metadata(&shard_path).unwrap().len();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&shard_path)
+            .unwrap()
+            .set_len(orig_len - 1)
+            .unwrap();
+        assert!(matches!(
+            weights.build_expert_disk_index(),
+            Err(WeightsError::CorruptSpan { .. })
+        ));
+        // Re-opening a truncated shard also fails with CorruptSpan.
+        assert!(matches!(
+            Inkling2Weights::open(&dir),
+            Err(WeightsError::CorruptSpan { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2. Dense F16 experts are rejected cleanly.
+        let f16_dir =
+            std::env::temp_dir().join(format!("genie-inkling2-disk-f16-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&f16_dir);
+        std::fs::create_dir_all(&f16_dir).unwrap();
+        let mut f16_sb = SyntheticShardBuilder::new();
+        f16_sb.add_zero_tensor(
+            "model.llm.layers.0.mlp.experts.w13_weight",
+            "F16",
+            &[2, 128, 64],
+            2,
+        );
+        f16_sb.add_zero_tensor(
+            "model.llm.layers.0.mlp.experts.w2_weight",
+            "F16",
+            &[2, 64, 64],
+            2,
+        );
+        f16_sb.write(&f16_dir.join("model.safetensors"));
+
+        let f16_weights = Inkling2Weights::open(&f16_dir).unwrap();
+        assert!(matches!(
+            f16_weights.build_expert_disk_index(),
+            Err(WeightsError::ShapeDisagreement { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&f16_dir);
+    }
+
+    #[test]
+    fn expert_disk_index_byte_accounting_consistency() {
+        let dir =
+            std::env::temp_dir().join(format!("genie-inkling2-disk-acct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            json!({"quantization": {"mode": "affine", "bits": 4, "group_size": 64}}).to_string(),
+        )
+        .unwrap();
+
+        let mut sb = SyntheticShardBuilder::new();
+        // Alignment padding must NOT be counted in total_weight_bytes().
+        sb.add_zero_tensor("__genie_align_0", "U8", &[128], 1);
+        // Non-expert weights: embed (BF16 [16, 64] = 2048 B) + router gate (F32 [4, 64] = 1024 B)
+        sb.add_zero_tensor(
+            "language_model.model.embed_tokens.weight",
+            "BF16",
+            &[16, 64],
+            2,
+        );
+        sb.add_zero_tensor(
+            "language_model.model.layers.0.mlp.gate_weight",
+            "F32",
+            &[4, 64],
+            4,
+        );
+        sb.add_zero_tensor(
+            "language_model.model.layers.1.mlp.gate_weight",
+            "F32",
+            &[4, 64],
+            4,
+        );
+
+        // Layer 0: split Q4G64 (4 experts, inter=64, hidden=64)
+        let p0 = "language_model.model.layers.0.mlp.switch_mlp";
+        sb.add_affine_3d(&format!("{p0}.gate_proj"), 4, 64, 64, QuantBits::Q4);
+        sb.add_affine_3d(&format!("{p0}.up_proj"), 4, 64, 64, QuantBits::Q4);
+        sb.add_affine_3d(&format!("{p0}.down_proj"), 4, 64, 64, QuantBits::Q4);
+
+        // Layer 1: split Q4G64 with larger inter=128 -> higher split staging bytes
+        let p1 = "language_model.model.layers.1.mlp.switch_mlp";
+        sb.add_affine_3d(&format!("{p1}.gate_proj"), 4, 128, 64, QuantBits::Q4);
+        sb.add_affine_3d(&format!("{p1}.up_proj"), 4, 128, 64, QuantBits::Q4);
+        sb.add_affine_3d(&format!("{p1}.down_proj"), 4, 64, 128, QuantBits::Q4);
+
+        sb.write(&dir.join("model.safetensors"));
+
+        let weights = Inkling2Weights::open(&dir).unwrap();
+        let routed = weights.total_routed_expert_bytes().unwrap();
+        let non_expert = weights.non_expert_weight_bytes().unwrap();
+        let total = weights.total_weight_bytes();
+
+        let expected_non_expert = 16 * 64 * 2 + 2 * (4 * 64 * 4);
+        assert_eq!(non_expert, expected_non_expert);
+        assert_eq!(routed + non_expert, total);
+
+        let index = weights.build_expert_disk_index().unwrap();
+        assert_eq!(index.len(), 2);
+        let expected_max_staging = index[1].expert_w13(0).unwrap().staging_byte_len();
+        assert_eq!(
+            weights.max_split_expert_staging_bytes().unwrap(),
+            expected_max_staging
+        );
+        assert!(expected_max_staging > index[0].expert_w13(0).unwrap().staging_byte_len());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -22,6 +22,8 @@ pub mod cache;
 pub mod dflash;
 pub mod identity;
 #[allow(unsafe_code)]
+pub mod io;
+#[allow(unsafe_code)]
 pub mod kv_pool;
 pub mod metallib;
 // `nn` is the device-access surface, and Metal's `contents()` hands back a raw

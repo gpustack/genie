@@ -13,6 +13,9 @@
 //! - [`moe`] — sigmoid/softmax top-`k` routing with deterministic tie-breaking,
 //!   zero-atomic expert dispatch planning, `SwiGLU` / `SITU` activations, and
 //!   grouped sparse MoE execution.
+//! - [`moe_cache`] — UMA residency planning, visit-weighted layer slot
+//!   budgeting, scan-resistant eviction, and epoch-pinned wave scheduling for
+//!   streamed sparse MoE models.
 //! - [`shortconv`] — causal depthwise short convolution over static and
 //!   optional head-shared dynamic taps with an `O(1)` speculative verify ring.
 //! - [`attn_res`] — block depth attention residuals (`AttnRes`) mixing normed
@@ -21,8 +24,15 @@
 pub mod attn_res;
 pub mod looped;
 pub mod moe;
+pub mod moe_cache;
 pub mod shortconv;
 pub mod swa;
+
+pub use moe_cache::{
+    plan_moe_residency, visit_weights_from_schedule, ExpertResidencyMode, ExpertResidencyPolicy,
+    LayerExpertSpec, MoeCacheError, MoeLayerCache, StreamedWavePlan, UmaResidencyInputs,
+    UmaResidencyPlan, SLOT_ABSENT,
+};
 
 use std::fmt;
 

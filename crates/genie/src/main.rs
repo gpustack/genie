@@ -64,6 +64,9 @@ genie generate (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
                 auto-calibrated on Apple9+ dense models when net gain >= 5% and
                 UMA headroom holds, pure GPU on Apple7/8 and sparse-MoE models).
                 `GENIE_ANE_SHARE` overrides the ANE channel units; see docs/serve.md
+  --no-expert-streaming
+                disable automatic UMA-aware NVMe streaming for sparse MoE routed
+                experts and keep all experts resident (env: GENIE_NO_EXPERT_STREAMING=1)
   --image       a PNG, JPEG or WebP file planned as one image. Give it more
                 than once for several images; the request admits at most 16
   --frames      a directory of image files, read in byte order of file name
@@ -104,6 +107,10 @@ genie serve (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
                      disable the Neural Engine prefill lane above for resident
                      prefills (Apple9+ auto-calibrated on dense models; pure GPU
                      on Apple7/8 and sparse-MoE)
+  --no-expert-streaming
+                     disable automatic UMA-aware NVMe streaming for sparse MoE
+                     routed experts and keep all experts resident (env:
+                     GENIE_NO_EXPERT_STREAMING=1)
   --no-gpu-keepalive
                      disable the 250 ms idle GPU residency keep-alive heartbeat
                      (on by default in serve to prevent macOS AGX unwiring stalls)
@@ -176,6 +183,9 @@ Environment variables:
   Runtime domain variables (non-CLI):
     GENIE_CACHE_DIR          cache directory override
     GENIE_ANE_SHARE          ANE prefill channel share (blocks of 512)
+    GENIE_EXPERT_CACHE_BYTES override routed MoE expert residency pool cap in
+                             bytes (B/K/KB/KiB, M/MB/MiB, G/GB/GiB, T/TB/TiB;
+                             all suffixes use binary multiples of 1024)
     GENIE_KERNEL_DISABLE     comma-separated kernel/path disable list
     GENIE_SPEC_FORCE         set to 1 to bypass the drafter memory gate
     GENIE_TRACE_PROBE        when set, log probe/timing/group trace to stderr
@@ -220,6 +230,122 @@ const GIB: u64 = 1024 * 1024 * 1024;
 const AUTO_CONTEXT_ALIGN: usize = 1024;
 const AUTO_CONTEXT_CAP: usize = 131_072;
 const DEFAULT_PREFIX_CACHE_TTL_MS: u64 = 600_000;
+const EXPERT_CACHE_BYTES_ENV: &str = "GENIE_EXPERT_CACHE_BYTES";
+
+/// Parse a positive byte size string with optional case-insensitive binary suffix
+/// (`B`, `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, `G`/`GB`/`GiB`, `T`/`TB`/`TiB`).
+fn parse_byte_size(raw: &str) -> Result<usize, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("byte size must not be empty".to_string());
+    }
+    let split = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let (num_str, suffix_raw) = trimmed.split_at(split);
+    if num_str.is_empty() {
+        return Err(format!("invalid byte size '{raw}'"));
+    }
+    let value = num_str
+        .parse::<usize>()
+        .map_err(|_| format!("byte size '{raw}' overflows usize"))?;
+    if value == 0 {
+        return Err("byte size must be at least 1".to_string());
+    }
+    let multiplier: usize = match suffix_raw.trim().to_ascii_uppercase().as_str() {
+        "" | "B" => 1,
+        "K" | "KB" | "KIB" => 1024,
+        "M" | "MB" | "MIB" => 1024 * 1024,
+        "G" | "GB" | "GIB" => 1024 * 1024 * 1024,
+        "T" | "TB" | "TIB" => 1024usize
+            .checked_pow(4)
+            .ok_or_else(|| format!("byte size '{raw}' overflows usize"))?,
+        _ => return Err(format!("unknown byte-size suffix in '{raw}'")),
+    };
+    value
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("byte size '{raw}' overflows usize"))
+}
+
+/// Resolve the routed MoE expert UMA residency policy from `--no-expert-streaming`
+/// and the optional `GENIE_EXPERT_CACHE_BYTES` environment variable.
+fn resolve_expert_residency_policy(
+    disable_expert_streaming: bool,
+    cache_bytes_env: Option<&str>,
+) -> Result<inkling2::ExpertResidencyPolicy, String> {
+    let cache_bytes_env = cache_bytes_env.map(str::trim).filter(|s| !s.is_empty());
+    if disable_expert_streaming && cache_bytes_env.is_some() {
+        return Err(
+            "--no-expert-streaming cannot be combined with GENIE_EXPERT_CACHE_BYTES \
+             (unset GENIE_EXPERT_CACHE_BYTES or omit --no-expert-streaming)"
+                .to_string(),
+        );
+    }
+    if disable_expert_streaming {
+        return Ok(inkling2::ExpertResidencyPolicy::ForceResident);
+    }
+    if let Some(raw) = cache_bytes_env {
+        let cap = parse_byte_size(raw).map_err(|err| format!("{EXPERT_CACHE_BYTES_ENV}: {err}"))?;
+        return Ok(inkling2::ExpertResidencyPolicy::CappedBytes(cap));
+    }
+    Ok(inkling2::ExpertResidencyPolicy::Auto)
+}
+
+/// Compute effective resident weight bytes and whether NVMe expert streaming is
+/// expected for a sparse MoE checkpoint under `policy`.
+///
+/// Models that fit within usable UMA headroom under [`ExpertResidencyPolicy::Auto`]
+/// report their full disk size with `streaming_expected = false`, preserving
+/// exact existing behavior. Oversized MoE checkpoints budget against the planned
+/// streamed residency ceiling (never below `non_expert_bytes`) so auto-context
+/// sizing and pre-load warnings reflect real GPU memory demand.
+fn effective_moe_weight_bytes(
+    total_disk_bytes: u64,
+    non_expert_bytes: u64,
+    total_expert_bytes: u64,
+    usable_uma_bytes: u64,
+    total_uma_bytes: u64,
+    policy: inkling2::ExpertResidencyPolicy,
+) -> (u64, bool) {
+    if total_expert_bytes == 0 {
+        return (total_disk_bytes, false);
+    }
+    match policy {
+        inkling2::ExpertResidencyPolicy::ForceResident => (total_disk_bytes, false),
+        inkling2::ExpertResidencyPolicy::CappedBytes(cap) => {
+            let cap_u64 = cap as u64;
+            let clamped_cap = if usable_uma_bytes > 0 {
+                cap_u64
+                    .min(usable_uma_bytes.saturating_sub(non_expert_bytes))
+                    .min(total_expert_bytes)
+            } else {
+                cap_u64.min(total_expert_bytes)
+            };
+            (non_expert_bytes.saturating_add(clamped_cap), true)
+        }
+        inkling2::ExpertResidencyPolicy::Auto => {
+            if usable_uma_bytes == 0 {
+                return (total_disk_bytes, false);
+            }
+            if non_expert_bytes <= usable_uma_bytes
+                && total_expert_bytes <= usable_uma_bytes.saturating_sub(non_expert_bytes)
+            {
+                return (total_disk_bytes, false);
+            }
+            if non_expert_bytes > usable_uma_bytes {
+                return (non_expert_bytes, true);
+            }
+            let sixty_pct = if total_uma_bytes > 0 {
+                ((u128::from(total_uma_bytes) * 3) / 5) as u64
+            } else {
+                (usable_uma_bytes * 4) / 5
+            };
+            let streamed_ceiling = sixty_pct.min(usable_uma_bytes);
+            let planned_resident = streamed_ceiling.max(non_expert_bytes).min(total_disk_bytes);
+            (planned_resident, true)
+        }
+    }
+}
 
 /// Subcommand mode controlling the KV pool multiplier for auto-context sizing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,6 +371,7 @@ struct AutoContextInput {
     concurrency: usize,
     prefix_cache_enabled: bool,
     mode: AutoContextMode,
+    expert_streaming_expected: bool,
 }
 
 /// Resolved automatic `--context` and adaptive prefix-cache budget.
@@ -403,6 +530,7 @@ fn probe_auto_context_input(
     concurrency: usize,
     prefix_cache_enabled: bool,
     mode: AutoContextMode,
+    expert_residency: inkling2::ExpertResidencyPolicy,
 ) -> Result<AutoContextInput, String> {
     let document = std::fs::read_to_string(model_dir.join("config.json"))
         .map_err(|error| format!("cannot read the model's config: {error}"))?;
@@ -439,10 +567,46 @@ fn probe_auto_context_input(
         let sconv_bytes_per_visit = sconv_slots
             .saturating_mul((2 * cfg.text.kv_dim() + 2 * cfg.text.hidden_size) as u64)
             .saturating_mul(4);
+        let disk_weight_bytes = directory_weight_bytes(model_dir);
+        let uma_three_quarters = ((u128::from(total_uma_bytes) * 3) / 4) as u64;
+        let usable_uma_bytes = if total_uma_bytes == 0 {
+            working_set_bytes
+        } else if working_set_bytes == 0 {
+            uma_three_quarters
+        } else {
+            working_set_bytes.min(uma_three_quarters)
+        };
+        let (model_weight_bytes, expert_streaming_expected) = if expert_residency
+            == inkling2::ExpertResidencyPolicy::ForceResident
+        {
+            (disk_weight_bytes, false)
+        } else {
+            match inkling2::Inkling2Weights::open(model_dir).and_then(|weights| {
+                let index = weights.build_expert_disk_index()?;
+                let total_expert = weights.total_routed_expert_bytes_from_index(&index)?;
+                let non_expert = weights.non_expert_weight_bytes_from_index(&index)?;
+                Ok((non_expert, total_expert))
+            }) {
+                Ok((non_expert, total_expert)) => effective_moe_weight_bytes(
+                    disk_weight_bytes,
+                    non_expert as u64,
+                    total_expert as u64,
+                    usable_uma_bytes,
+                    total_uma_bytes,
+                    expert_residency,
+                ),
+                Err(err) => {
+                    eprintln!(
+                            "genie: warning: could not inspect MoE expert spans for auto-context ({err}); budgeting full disk size"
+                        );
+                    (disk_weight_bytes, false)
+                }
+            }
+        };
         return Ok(AutoContextInput {
             total_uma_bytes,
             working_set_bytes,
-            model_weight_bytes: directory_weight_bytes(model_dir),
+            model_weight_bytes,
             drafter_weight_bytes: drafter_dir.map_or(0, directory_weight_bytes),
             max_position_embeddings: cfg.text.model_max_length,
             full_attention_layers: global_visits,
@@ -454,6 +618,7 @@ fn probe_auto_context_input(
             concurrency,
             prefix_cache_enabled,
             mode,
+            expert_streaming_expected,
         });
     }
 
@@ -480,6 +645,7 @@ fn probe_auto_context_input(
         concurrency,
         prefix_cache_enabled,
         mode,
+        expert_streaming_expected: false,
     })
 }
 
@@ -493,11 +659,15 @@ fn format_auto_context_summary(input: &AutoContextInput, decision: &AutoContextD
     let total_weights = input
         .model_weight_bytes
         .saturating_add(input.drafter_weight_bytes);
+    let weight_label = if input.expert_streaming_expected {
+        format!("{:.1} GiB streamed", total_weights as f64 / GIB as f64)
+    } else {
+        format!("{:.1} GiB", total_weights as f64 / GIB as f64)
+    };
     format!(
-        "genie: auto context={} (UMA {:.1} GiB, weights {:.1} GiB, KV {:.1} KiB/tok, {}, concurrency {})",
+        "genie: auto context={} (UMA {:.1} GiB, weights {weight_label}, KV {:.1} KiB/tok, {}, concurrency {})",
         decision.context,
         uma_bytes as f64 / GIB as f64,
-        total_weights as f64 / GIB as f64,
         decision.kv_bytes_per_token as f64 / 1024.0,
         input.kv_format,
         input.concurrency,
@@ -551,6 +721,7 @@ fn format_uma_weight_warning(
 /// Resolve the effective context window (and optional adaptive prefix-cache
 /// budget) while emitting the startup UMA headroom warning whenever weights
 /// exceed host UMA or Metal's recommended GPU working set.
+#[allow(clippy::too_many_arguments)]
 fn resolve_context_and_warn(
     explicit_context: Option<usize>,
     model_dir: &Path,
@@ -559,6 +730,7 @@ fn resolve_context_and_warn(
     concurrency: usize,
     prefix_cache_enabled: bool,
     mode: AutoContextMode,
+    expert_residency: inkling2::ExpertResidencyPolicy,
 ) -> Result<(usize, Option<u64>), String> {
     match explicit_context {
         Some(explicit) => {
@@ -569,6 +741,7 @@ fn resolve_context_and_warn(
                 concurrency,
                 prefix_cache_enabled,
                 mode,
+                expert_residency,
             )
             .ok()
             .map(|input| {
@@ -588,6 +761,7 @@ fn resolve_context_and_warn(
                 concurrency,
                 prefix_cache_enabled,
                 mode,
+                expert_residency,
             )?;
             let decision = resolve_auto_context(input);
             eprintln!("{}", format_auto_context_summary(&input, &decision));
@@ -705,6 +879,9 @@ struct Options {
     kv_pool_bytes: Option<u64>,
     /// Disable the startup-frozen Neural Engine prefill lane (`--no-ane-accelerate`).
     disable_ane_accelerate: bool,
+    /// Disable automatic UMA-aware NVMe streaming for sparse MoE routed experts
+    /// (`--no-expert-streaming` / `GENIE_NO_EXPERT_STREAMING=1`).
+    disable_expert_streaming: bool,
     /// Optional speculative decoding flags for `genie generate`.
     speculative: SpeculativeFlags,
     /// The visual inputs, in the order the command line gave them. Empty is a
@@ -732,6 +909,10 @@ fn run(arguments: &[String]) -> Result<(), String> {
         return Err(format!("unknown subcommand '{first}'\n\n{USAGE}"));
     }
     let mut options = parse_with_env(&arguments[1..], env_lookup)?;
+    let expert_residency = resolve_expert_residency_policy(
+        options.disable_expert_streaming,
+        env_lookup(EXPERT_CACHE_BYTES_ENV).as_deref(),
+    )?;
 
     // Resolve any Hugging Face model/drafter specs via a single lightweight
     // tokio runtime into the standard HF Hub cache before opening weights.
@@ -782,13 +963,20 @@ fn run(arguments: &[String]) -> Result<(), String> {
         .into_config_for_model(&model_dir)?;
 
     if is_inkling2_model(&model_dir) {
-        return generate_inkling2(&model_dir, &options, &tokenizer, &prompt, spec_config);
+        return generate_inkling2(
+            &model_dir,
+            &options,
+            &tokenizer,
+            &prompt,
+            spec_config,
+            expert_residency,
+        );
     }
     if let Some(scfg) = spec_config {
-        return generate_via_engine(&model_dir, &options, Some(scfg));
+        return generate_via_engine(&model_dir, &options, Some(scfg), expert_residency);
     }
     if !options.speculative.disabled && qwen3_5::Weights::has_mtp_weights(&model_dir) {
-        return generate_via_engine(&model_dir, &options, None);
+        return generate_via_engine(&model_dir, &options, None, expert_residency);
     }
 
     let model_label = match &options.model {
@@ -827,6 +1015,7 @@ fn run(arguments: &[String]) -> Result<(), String> {
         1,
         false,
         AutoContextMode::Generate,
+        expert_residency,
     )?;
     let startup_prefill_plan =
         metal::nn::system_prefill_acceleration(options.disable_ane_accelerate);
@@ -877,6 +1066,7 @@ fn run(arguments: &[String]) -> Result<(), String> {
             activation_format: model.activation_format().to_string(),
         },
         prefill_acceleration: prefill_summary,
+        experts: None,
         speculative: engine::startup_log::SpeculativeSummary::Off {
             reason: if options.speculative.disabled {
                 "disabled (--no-speculative)".to_string()
@@ -1121,6 +1311,7 @@ fn generate_via_engine(
     model_dir: &Path,
     options: &Options,
     spec_config: Option<engine::SpeculativeConfig>,
+    expert_residency: inkling2::ExpertResidencyPolicy,
 ) -> Result<(), String> {
     let drafter_dir = spec_config.as_ref().map(|s| s.drafter.as_path());
     let (context, _) = resolve_context_and_warn(
@@ -1131,6 +1322,7 @@ fn generate_via_engine(
         1,
         false,
         AutoContextMode::Generate,
+        expert_residency,
     )?;
     let cfg = engine::EngineConfig {
         context,
@@ -1155,7 +1347,8 @@ fn generate_via_engine(
         engine::DecodeMlp::default(),
         engine::EngineOpenOptions::default()
             .with_cached_state_format(options.cached_state_format)
-            .with_disable_speculative(options.speculative.disabled),
+            .with_disable_speculative(options.speculative.disabled)
+            .with_expert_residency(expert_residency),
     )
     .map_err(|error| format!("cannot open the model: {error}"))?;
     let mut req = engine::GenerationRequest::from_prompt(&options.prompt);
@@ -1196,6 +1389,7 @@ fn generate_inkling2(
     tokenizer: &Tokenizer,
     prompt: &[u32],
     spec_config: Option<engine::SpeculativeConfig>,
+    expert_residency: inkling2::ExpertResidencyPolicy,
 ) -> Result<(), String> {
     let model_label = match &options.model {
         ModelSource::HfRepo(spec) => spec.to_string(),
@@ -1219,6 +1413,7 @@ fn generate_inkling2(
         1,
         false,
         AutoContextMode::Generate,
+        expert_residency,
     )?;
     if prompt.len() >= context {
         return Err(format!(
@@ -1239,9 +1434,39 @@ fn generate_inkling2(
             }
         }
     }
-    let (mut model, _) =
-        inkling2::Inkling2Model::open_with_kernels(model_dir, &extra_kernels, false)
-            .map_err(|error| format!("cannot open the model: {error}"))?;
+    let mut preopened_drafter: Option<(dflash2::Drafter, usize)> = None;
+    let mut drafter_reserve_bytes = 0usize;
+    if let Some(scfg) = spec_config
+        .as_ref()
+        .filter(|s| s.enablement != engine::Enablement::Disabled)
+    {
+        let open_attempt = dflash2::Drafter::open(&scfg.drafter)
+            .map_err(|e| format!("cannot open speculative drafter: {e}"))
+            .and_then(|d| {
+                d.planned_resident_bytes()
+                    .map_err(|e| format!("drafter resident planning failed: {e}"))
+                    .map(|planned| (d, planned))
+            });
+        match open_attempt {
+            Ok((drafter, planned)) => {
+                drafter_reserve_bytes = planned;
+                preopened_drafter = Some((drafter, planned));
+            }
+            Err(err) if scfg.fail_open => {
+                eprintln!("genie: speculative drafter skipped: {err}");
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let (mut model, _) = inkling2::Inkling2Model::open_with_options(
+        model_dir,
+        inkling2::Inkling2OpenOptions::new()
+            .with_extra_kernels(&extra_kernels)
+            .with_residency_policy(expert_residency)
+            .with_extra_reserve_bytes(drafter_reserve_bytes),
+    )
+    .map_err(|error| format!("cannot open the model: {error}"))?;
+    model.set_activation_format(options.activation_format);
     let total_visits = model
         .schedule()
         .total_virtual_layers()
@@ -1269,84 +1494,74 @@ fn generate_inkling2(
         dflash2::DrafterContext,
         engine::SpeculativeConfig,
     )> = None;
-    if let Some(scfg) = spec_config {
-        if scfg.enablement != engine::Enablement::Disabled {
-            let open_res = (|| -> Result<_, String> {
-                let mut drafter = dflash2::Drafter::open(&scfg.drafter)
-                    .map_err(|e| format!("cannot open speculative drafter: {e}"))?;
-                let dcfg = drafter.config().clone();
-                if dcfg.hidden_size != model.config().text.hidden_size {
-                    return Err(format!(
-                        "drafter hidden_size ({}) != model hidden_size ({})",
-                        dcfg.hidden_size,
-                        model.config().text.hidden_size
-                    ));
-                }
-                if dcfg.vocab_size != model.config().text.vocab_size {
-                    return Err(format!(
-                        "drafter vocab_size ({}) != model vocab_size ({})",
-                        dcfg.vocab_size,
-                        model.config().text.vocab_size
-                    ));
-                }
-                let planned = drafter
-                    .planned_resident_bytes()
-                    .map_err(|e| format!("drafter resident planning failed: {e}"))?;
-                let cap_rows = 512usize.max(dcfg.verify_rows());
-                let cap_bytes = (dcfg.target_layer_ids.len() as u64)
-                    .saturating_mul(cap_rows as u64)
-                    .saturating_mul(dcfg.hidden_size as u64)
-                    .saturating_mul(4);
-                let gate_bytes = spec::GateBytes {
-                    drafter: (planned as u64).saturating_add(cap_bytes),
-                    target: model.resident_weight_bytes() as u64,
-                    kv_cache: 0,
-                };
-                let dev_rep = spec::DeviceReport {
-                    max_working_set_bytes: model.device().recommended_max_working_set_bytes(),
-                };
-                let forced = spec::gate::forced_by_environment();
-                let gate_dec = spec::MemoryGate::new().evaluate(&gate_bytes, &dev_rep, forced);
-                if !gate_dec.admitted {
-                    return Err(format!(
-                        "drafter needs {} bytes vs {} bytes working set",
-                        gate_dec.required, gate_dec.available
-                    ));
-                }
-                model
-                    .configure_capture(&dcfg.target_layer_ids, cap_rows)
-                    .map_err(|e| format!("cannot configure capture: {e}"))?;
-                drafter
-                    .upload(model.device())
-                    .map_err(|e| format!("cannot upload drafter weights: {e}"))?;
-                let scratch = drafter
-                    .new_scratch(model.device())
-                    .map_err(|e| format!("cannot allocate drafter scratch: {e}"))?;
-                let dctx = drafter
-                    .new_context(model.device())
-                    .map_err(|e| format!("cannot allocate drafter context: {e}"))?;
-                Ok((drafter, scratch, dctx, scfg))
-            })();
-            match open_res {
-                Ok(bundle) => {
-                    eprintln!(
-                        "genie: speculative drafter loaded (block_size={}, capture={:?})",
-                        bundle.0.config().block_size,
-                        bundle.0.config().target_layer_ids
-                    );
-                    drafter_state = Some(bundle);
-                }
-                Err(err) => {
-                    model.clear_capture();
-                    let fail_open = options
-                        .speculative
-                        .resolve_drafter(model_dir)
-                        .is_some_and(|(_, fo)| fo);
-                    if fail_open {
-                        eprintln!("genie: speculative drafter skipped: {err}");
-                    } else {
-                        return Err(err);
-                    }
+    if let (Some(scfg), Some((mut drafter, planned))) = (spec_config, preopened_drafter) {
+        let fail_open = scfg.fail_open;
+        let open_res = (|| -> Result<_, String> {
+            let dcfg = drafter.config().clone();
+            if dcfg.hidden_size != model.config().text.hidden_size {
+                return Err(format!(
+                    "drafter hidden_size ({}) != model hidden_size ({})",
+                    dcfg.hidden_size,
+                    model.config().text.hidden_size
+                ));
+            }
+            if dcfg.vocab_size != model.config().text.vocab_size {
+                return Err(format!(
+                    "drafter vocab_size ({}) != model vocab_size ({})",
+                    dcfg.vocab_size,
+                    model.config().text.vocab_size
+                ));
+            }
+            let cap_rows = 512usize.max(dcfg.verify_rows());
+            let cap_bytes = (dcfg.target_layer_ids.len() as u64)
+                .saturating_mul(cap_rows as u64)
+                .saturating_mul(dcfg.hidden_size as u64)
+                .saturating_mul(4);
+            let gate_bytes = spec::GateBytes {
+                drafter: (planned as u64).saturating_add(cap_bytes),
+                target: model.resident_weight_bytes() as u64,
+                kv_cache: 0,
+            };
+            let dev_rep = spec::DeviceReport {
+                max_working_set_bytes: model.device().recommended_max_working_set_bytes(),
+            };
+            let forced = spec::gate::forced_by_environment();
+            let gate_dec = spec::MemoryGate::new().evaluate(&gate_bytes, &dev_rep, forced);
+            if !gate_dec.admitted {
+                return Err(format!(
+                    "drafter needs {} bytes vs {} bytes working set",
+                    gate_dec.required, gate_dec.available
+                ));
+            }
+            model
+                .configure_capture(&dcfg.target_layer_ids, cap_rows)
+                .map_err(|e| format!("cannot configure capture: {e}"))?;
+            drafter
+                .upload(model.device())
+                .map_err(|e| format!("cannot upload drafter weights: {e}"))?;
+            let scratch = drafter
+                .new_scratch(model.device())
+                .map_err(|e| format!("cannot allocate drafter scratch: {e}"))?;
+            let dctx = drafter
+                .new_context(model.device())
+                .map_err(|e| format!("cannot allocate drafter context: {e}"))?;
+            Ok((drafter, scratch, dctx, scfg))
+        })();
+        match open_res {
+            Ok(bundle) => {
+                eprintln!(
+                    "genie: speculative drafter loaded (block_size={}, capture={:?})",
+                    bundle.0.config().block_size,
+                    bundle.0.config().target_layer_ids
+                );
+                drafter_state = Some(bundle);
+            }
+            Err(err) => {
+                model.clear_capture();
+                if fail_open {
+                    eprintln!("genie: speculative drafter skipped: {err}");
+                } else {
+                    return Err(err);
                 }
             }
         }
@@ -1366,6 +1581,11 @@ fn generate_inkling2(
             activation_format: options.activation_format.to_string(),
         },
         prefill_acceleration: engine::startup_log::PrefillAccelerationSummary::gpu_non_dense(),
+        experts: Some(
+            engine::startup_log::ExpertResidencySummary::from_residency_plan(
+                model.residency_plan(),
+            ),
+        ),
         speculative: match &drafter_state {
             Some((_, _, _, scfg)) => engine::startup_log::SpeculativeSummary::Dflash2 {
                 drafter: engine::startup_log::drafter_label(&scfg.drafter),
@@ -2123,6 +2343,11 @@ const GENERATE_ENV_FLAGS: &[EnvFlagSpec] = &[
         is_bool: true,
     },
     EnvFlagSpec {
+        flag: "--no-expert-streaming",
+        env_var: "GENIE_NO_EXPERT_STREAMING",
+        is_bool: true,
+    },
+    EnvFlagSpec {
         flag: "--speculative",
         env_var: "GENIE_SPECULATIVE",
         is_bool: false,
@@ -2213,6 +2438,11 @@ const SERVE_ENV_FLAGS: &[EnvFlagSpec] = &[
     EnvFlagSpec {
         flag: "--no-ane-accelerate",
         env_var: "GENIE_NO_ANE_ACCELERATE",
+        is_bool: true,
+    },
+    EnvFlagSpec {
+        flag: "--no-expert-streaming",
+        env_var: "GENIE_NO_EXPERT_STREAMING",
         is_bool: true,
     },
     EnvFlagSpec {
@@ -2425,6 +2655,7 @@ fn parse_with_env(
     let mut cached_state_format = engine::CachedStateFormat::default();
     let mut kv_pool_bytes = None;
     let mut disable_ane_accelerate = false;
+    let mut disable_expert_streaming = false;
     let mut speculative = SpeculativeFlags::default();
     let mut visuals: Vec<VisualInput> = Vec::new();
 
@@ -2485,6 +2716,10 @@ fn parse_with_env(
             }
             "--no-ane-accelerate" => {
                 disable_ane_accelerate = true;
+                index += 1;
+            }
+            "--no-expert-streaming" => {
+                disable_expert_streaming = true;
                 index += 1;
             }
             "--max-tokens" => {
@@ -2577,6 +2812,7 @@ fn parse_with_env(
         cached_state_format,
         kv_pool_bytes,
         disable_ane_accelerate,
+        disable_expert_streaming,
         speculative,
         visuals,
     })
@@ -2910,6 +3146,9 @@ struct ServeOptions {
     speculative: SpeculativeFlags,
     /// Disable the startup-frozen Neural Engine prefill lane (`--no-ane-accelerate`).
     disable_ane_accelerate: bool,
+    /// Disable automatic UMA-aware NVMe streaming for sparse MoE routed experts
+    /// (`--no-expert-streaming` / `GENIE_NO_EXPERT_STREAMING=1`).
+    disable_expert_streaming: bool,
     /// Keep resident GPU allocations wired across idle gaps (`true` by default;
     /// disabled with `--no-gpu-keepalive` or `GENIE_NO_GPU_KEEPALIVE=1`).
     gpu_keepalive: bool,
@@ -2925,8 +3164,12 @@ fn serve_command(arguments: &[String]) -> Result<(), String> {
 }
 
 async fn serve_async(mut options: ServeOptions) -> Result<(), String> {
-    // Reject speculative flag conflicts before spending time downloading weights.
+    // Reject speculative and residency flag conflicts before downloading weights.
     options.speculative.validate_before_download(false)?;
+    let expert_residency = resolve_expert_residency_policy(
+        options.disable_expert_streaming,
+        env_lookup(EXPERT_CACHE_BYTES_ENV).as_deref(),
+    )?;
 
     let (downloaded_model, downloaded_drafter) = hub::download_hf_specs_async(
         options.model.hf_spec(),
@@ -2961,6 +3204,7 @@ async fn serve_async(mut options: ServeOptions) -> Result<(), String> {
         options.concurrency,
         prefix_cache_enabled,
         AutoContextMode::Serve,
+        expert_residency,
     )?;
     let disable_speculative = options.speculative.disabled;
     let engine = adapter::ResidentEngine::open_with_options(
@@ -2984,7 +3228,8 @@ async fn serve_async(mut options: ServeOptions) -> Result<(), String> {
         engine::DecodeMlp::default(),
         engine::EngineOpenOptions::default()
             .with_cached_state_format(options.cached_state_format)
-            .with_disable_speculative(disable_speculative),
+            .with_disable_speculative(disable_speculative)
+            .with_expert_residency(expert_residency),
     )?;
     let limits = server::Limits {
         context,
@@ -3052,6 +3297,7 @@ fn parse_serve_with_env(
     let mut prefix_cache = PrefixCacheFlags::default();
     let mut speculative = SpeculativeFlags::default();
     let mut disable_ane_accelerate = false;
+    let mut disable_expert_streaming = false;
     let mut gpu_keepalive = true;
     let mut overrides = engine::SamplingOverrides::default();
 
@@ -3130,6 +3376,10 @@ fn parse_serve_with_env(
         match flag {
             "--no-ane-accelerate" => {
                 disable_ane_accelerate = true;
+                index += 1;
+            }
+            "--no-expert-streaming" => {
+                disable_expert_streaming = true;
                 index += 1;
             }
             "--no-gpu-keepalive" => {
@@ -3268,6 +3518,7 @@ fn parse_serve_with_env(
         prefix_cache,
         speculative,
         disable_ane_accelerate,
+        disable_expert_streaming,
         gpu_keepalive,
         model,
         host,
@@ -4880,6 +5131,7 @@ mod tests {
             },
             prefix_cache_enabled: prefix_cache,
             mode,
+            expert_streaming_expected: false,
         };
 
         // 192 GiB M2 Ultra -> saturates at 131072 cap and 16 GiB cache budget cap.
@@ -4974,6 +5226,7 @@ mod tests {
             concurrency: 1,
             prefix_cache_enabled: false,
             mode: AutoContextMode::Generate,
+            expert_streaming_expected: false,
         };
 
         // Fits cleanly inside working set -> no warning.
@@ -5201,6 +5454,7 @@ mod tests {
             1,
             true,
             AutoContextMode::Serve,
+            inkling2::ExpertResidencyPolicy::Auto,
         )
         .expect("probes Inkling2 auto-context");
         assert_eq!(input.full_attention_layers, 8);
@@ -5465,5 +5719,286 @@ mod tests {
         assert!(USAGE.contains("--model-hf"));
         assert!(USAGE.contains("--speculative-hf"));
         assert!(!USAGE.contains("--model-hf-repo"));
+    }
+
+    #[test]
+    fn no_expert_streaming_parses_in_generate_and_serve_with_env_precedence() {
+        let gen_default =
+            parse(&arguments(&["--model", "m", "--prompt", "hi"])).expect("generate default");
+        assert!(!gen_default.disable_expert_streaming);
+
+        let gen_cli = parse(&arguments(&[
+            "--model",
+            "m",
+            "--prompt",
+            "hi",
+            "--no-expert-streaming",
+        ]))
+        .expect("generate --no-expert-streaming");
+        assert!(gen_cli.disable_expert_streaming);
+
+        let gen_env = parse_with_env(&arguments(&["--model", "m", "--prompt", "hi"]), |k| {
+            (k == "GENIE_NO_EXPERT_STREAMING").then(|| "1".to_string())
+        })
+        .expect("generate GENIE_NO_EXPERT_STREAMING=1");
+        assert!(gen_env.disable_expert_streaming);
+
+        let gen_env_off_cli_on = parse_with_env(
+            &arguments(&["--model", "m", "--prompt", "hi", "--no-expert-streaming"]),
+            |k| (k == "GENIE_NO_EXPERT_STREAMING").then(|| "0".to_string()),
+        )
+        .expect("generate CLI overrides falsy env");
+        assert!(gen_env_off_cli_on.disable_expert_streaming);
+
+        let serve_default = parse_serve(&arguments(&["--model", "m"])).expect("serve default");
+        assert!(!serve_default.disable_expert_streaming);
+
+        let serve_cli = parse_serve(&arguments(&["--model", "m", "--no-expert-streaming"]))
+            .expect("serve --no-expert-streaming");
+        assert!(serve_cli.disable_expert_streaming);
+
+        let serve_env = parse_serve_with_env(&arguments(&["--model", "m"]), |k| {
+            (k == "GENIE_NO_EXPERT_STREAMING").then(|| "true".to_string())
+        })
+        .expect("serve GENIE_NO_EXPERT_STREAMING=true");
+        assert!(serve_env.disable_expert_streaming);
+
+        let serve_env_off_cli_on = parse_serve_with_env(
+            &arguments(&["--model", "m", "--no-expert-streaming"]),
+            |k| (k == "GENIE_NO_EXPERT_STREAMING").then(|| "false".to_string()),
+        )
+        .expect("serve CLI overrides falsy env");
+        assert!(serve_env_off_cli_on.disable_expert_streaming);
+
+        assert!(USAGE.contains("--no-expert-streaming"));
+        assert!(USAGE.contains("GENIE_EXPERT_CACHE_BYTES"));
+    }
+
+    #[test]
+    fn parse_byte_size_handles_units_case_insensitively_and_rejects_bad_inputs() {
+        assert_eq!(parse_byte_size("4294967296"), Ok(4_294_967_296));
+        assert_eq!(parse_byte_size(" 512b "), Ok(512));
+        assert_eq!(parse_byte_size("512B"), Ok(512));
+        assert_eq!(parse_byte_size("4K"), Ok(4 * 1024));
+        assert_eq!(parse_byte_size("4kb"), Ok(4 * 1024));
+        assert_eq!(parse_byte_size("4KiB"), Ok(4 * 1024));
+        assert_eq!(parse_byte_size("3500M"), Ok(3500 * 1024 * 1024));
+        assert_eq!(parse_byte_size("512mb"), Ok(512 * 1024 * 1024));
+        assert_eq!(parse_byte_size("512MiB"), Ok(512 * 1024 * 1024));
+        assert_eq!(parse_byte_size("4G"), Ok(4 * 1024 * 1024 * 1024));
+        assert_eq!(parse_byte_size("4gb"), Ok(4 * 1024 * 1024 * 1024));
+        assert_eq!(parse_byte_size("4GiB"), Ok(4 * 1024 * 1024 * 1024));
+        assert_eq!(parse_byte_size("2T"), Ok(2 * 1024 * 1024 * 1024 * 1024));
+        assert_eq!(parse_byte_size("2tb"), Ok(2 * 1024 * 1024 * 1024 * 1024));
+        assert_eq!(parse_byte_size("2TiB"), Ok(2 * 1024 * 1024 * 1024 * 1024));
+
+        for bad in [
+            "",
+            "   ",
+            "0",
+            "0G",
+            "-4G",
+            "4.5G",
+            "G",
+            "10PB",
+            "abc",
+            "16777216T",
+            "999999999999999999999999999999",
+        ] {
+            assert!(
+                parse_byte_size(bad).is_err(),
+                "expected error for byte size {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_expert_residency_policy_handles_auto_force_cap_and_conflicts() {
+        assert_eq!(
+            resolve_expert_residency_policy(false, None),
+            Ok(inkling2::ExpertResidencyPolicy::Auto)
+        );
+        assert_eq!(
+            resolve_expert_residency_policy(false, Some("   ")),
+            Ok(inkling2::ExpertResidencyPolicy::Auto)
+        );
+        assert_eq!(
+            resolve_expert_residency_policy(true, None),
+            Ok(inkling2::ExpertResidencyPolicy::ForceResident)
+        );
+        assert_eq!(
+            resolve_expert_residency_policy(true, Some("")),
+            Ok(inkling2::ExpertResidencyPolicy::ForceResident)
+        );
+        assert_eq!(
+            resolve_expert_residency_policy(false, Some("4GiB")),
+            Ok(inkling2::ExpertResidencyPolicy::CappedBytes(
+                4 * GIB as usize
+            ))
+        );
+        let conflict = resolve_expert_residency_policy(true, Some("4G"))
+            .expect_err("combining --no-expert-streaming and GENIE_EXPERT_CACHE_BYTES must fail");
+        assert!(
+            conflict
+                .contains("--no-expert-streaming cannot be combined with GENIE_EXPERT_CACHE_BYTES"),
+            "got {conflict:?}"
+        );
+        let invalid = resolve_expert_residency_policy(false, Some("0G"))
+            .expect_err("zero cap must be rejected");
+        assert!(invalid.contains(EXPERT_CACHE_BYTES_ENV), "got {invalid:?}");
+    }
+
+    #[test]
+    fn moe_streaming_auto_context_and_uma_warnings_budget_against_effective_residency() {
+        let make_inkling_input =
+            |model_weight_bytes: u64, expert_streaming_expected: bool, mode: AutoContextMode| {
+                AutoContextInput {
+                    total_uma_bytes: 64 * GIB,
+                    working_set_bytes: 48 * GIB,
+                    model_weight_bytes,
+                    drafter_weight_bytes: 0,
+                    max_position_embeddings: 1_048_576,
+                    full_attention_layers: 8,
+                    kv_heads: 8,
+                    head_dim: 128,
+                    kv_format: KvFormat::Fp32,
+                    gdn_layers: 40,
+                    gdn_state_bytes_per_layer: 2 * MIB,
+                    concurrency: if mode == AutoContextMode::Generate {
+                        1
+                    } else {
+                        8
+                    },
+                    prefix_cache_enabled: mode == AutoContextMode::Serve,
+                    mode,
+                    expert_streaming_expected,
+                }
+            };
+
+        // 1. Model that fits cleanly in UMA (16 GiB Inkling-2-Mini on 64 GiB) stays FullResident.
+        let (fits_bytes, fits_streamed) = effective_moe_weight_bytes(
+            16 * GIB,
+            3 * GIB,
+            13 * GIB,
+            48 * GIB,
+            64 * GIB,
+            inkling2::ExpertResidencyPolicy::Auto,
+        );
+        assert_eq!(fits_bytes, 16 * GIB);
+        assert!(!fits_streamed);
+
+        // 2. Oversized MoE (85 GiB disk, 7.5 GiB non-expert, 77.5 GiB experts) on 64 GiB UMA
+        //    under Auto: streams cleanly, does NOT collapse context to 1024, and emits NO warning.
+        let disk_85 = 85 * GIB;
+        let non_exp_7_5 = 7 * GIB + 512 * MIB;
+        let exp_77_5 = disk_85 - non_exp_7_5;
+        let (auto_bytes, auto_streamed) = effective_moe_weight_bytes(
+            disk_85,
+            non_exp_7_5,
+            exp_77_5,
+            48 * GIB,
+            64 * GIB,
+            inkling2::ExpertResidencyPolicy::Auto,
+        );
+        assert!(auto_streamed);
+        assert!(auto_bytes >= non_exp_7_5);
+        assert!(auto_bytes <= (64 * GIB * 3 / 5).min(48 * GIB));
+        let auto_serve_in = make_inkling_input(auto_bytes, auto_streamed, AutoContextMode::Serve);
+        let auto_serve_dec = resolve_auto_context(auto_serve_in);
+        assert!(
+            auto_serve_dec.context > 1024,
+            "oversized streamed MoE must not collapse context to 1024, got {}",
+            auto_serve_dec.context
+        );
+        assert_eq!(
+            format_uma_weight_warning(&auto_serve_in, &auto_serve_dec),
+            None,
+            "oversized streamed MoE under Auto must not emit false OOM warning"
+        );
+        let summary = format_auto_context_summary(&auto_serve_in, &auto_serve_dec);
+        assert!(
+            summary.contains("streamed"),
+            "streamed auto-context summary should note streamed weights: {summary}"
+        );
+
+        // 3. Same oversized MoE under ForceResident (--no-expert-streaming) MUST emit UMA warning.
+        let (forced_bytes, forced_streamed) = effective_moe_weight_bytes(
+            disk_85,
+            non_exp_7_5,
+            exp_77_5,
+            48 * GIB,
+            64 * GIB,
+            inkling2::ExpertResidencyPolicy::ForceResident,
+        );
+        assert_eq!(forced_bytes, disk_85);
+        assert!(!forced_streamed);
+        let forced_in = make_inkling_input(forced_bytes, forced_streamed, AutoContextMode::Serve);
+        let forced_dec = resolve_auto_context(forced_in);
+        let forced_warn = format_uma_weight_warning(&forced_in, &forced_dec)
+            .expect("ForceResident on oversized MoE must emit UMA warning");
+        assert!(forced_warn.contains("exceed total host UMA"));
+
+        // 4. CappedBytes(4 GiB) on 16 GiB model (3 GiB non-expert, 13 GiB experts) budgets 7 GiB.
+        let (capped_bytes, capped_streamed) = effective_moe_weight_bytes(
+            16 * GIB,
+            3 * GIB,
+            13 * GIB,
+            48 * GIB,
+            64 * GIB,
+            inkling2::ExpertResidencyPolicy::CappedBytes(4 * GIB as usize),
+        );
+        assert_eq!(capped_bytes, 7 * GIB);
+        assert!(capped_streamed);
+
+        // 4b. Model in the band usable-reserves < total <= usable stays FullResident (matches planner).
+        let (band_bytes, band_streamed) = effective_moe_weight_bytes(
+            44 * GIB,
+            4 * GIB,
+            40 * GIB,
+            48 * GIB,
+            64 * GIB,
+            inkling2::ExpertResidencyPolicy::Auto,
+        );
+        assert_eq!(band_bytes, 44 * GIB);
+        assert!(!band_streamed);
+
+        // 4c. CappedBytes larger than usable headroom clamps to usable_uma - non_expert and streams.
+        let (clamped_bytes, clamped_streamed) = effective_moe_weight_bytes(
+            85 * GIB,
+            8 * GIB,
+            77 * GIB,
+            48 * GIB,
+            64 * GIB,
+            inkling2::ExpertResidencyPolicy::CappedBytes(60 * GIB as usize),
+        );
+        assert_eq!(clamped_bytes, 48 * GIB);
+        assert!(clamped_streamed);
+
+        // 5. Impossible model where non-expert trunk alone exceeds UMA STILL emits UMA warning
+        // under both Auto and CappedBytes (format_uma_weight_warning handles both identically).
+        for policy in [
+            inkling2::ExpertResidencyPolicy::Auto,
+            inkling2::ExpertResidencyPolicy::CappedBytes(4 * GIB as usize),
+        ] {
+            let (impossible_bytes, impossible_streamed) = effective_moe_weight_bytes(
+                90 * GIB,
+                52 * GIB,
+                38 * GIB,
+                48 * GIB,
+                64 * GIB,
+                policy,
+            );
+            assert_eq!(impossible_bytes, 52 * GIB);
+            assert!(impossible_streamed);
+            let impossible_in = make_inkling_input(
+                impossible_bytes,
+                impossible_streamed,
+                AutoContextMode::Generate,
+            );
+            let impossible_dec = resolve_auto_context(impossible_in);
+            let impossible_warn = format_uma_weight_warning(&impossible_in, &impossible_dec)
+                .expect("non-expert trunk exceeding usable UMA must emit UMA warning");
+            assert!(impossible_warn.contains("exceed recommended GPU working set"));
+        }
     }
 }

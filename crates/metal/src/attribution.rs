@@ -192,6 +192,9 @@ impl KernelFamily {
             | "moe_gemv_w2_q4_hw2_bf16_r16"
             | "moe_gemv_w13_situ_q4_mma_r8"
             | "moe_gemv_w2_q4_mma_bf16_r8"
+            | "moe_scatter_wave_y_f32"
+            | "moe_scatter_wave_y_bf16"
+            | "moe_interleave_w13_slots"
             | "f32_to_i8_g64"
             | "bf16_to_i8_g64"
             | "q4_matmul_tensor_w4a8"
@@ -1512,6 +1515,21 @@ mod tests {
                 KernelFamily::classify(kernel),
                 KernelFamily::GatedDelta,
                 "{kernel} must classify as gated_delta"
+            );
+        }
+    }
+
+    #[test]
+    fn moe_stream_scatter_and_interleave_kernels_classify_under_matmul() {
+        for kernel in [
+            "moe_scatter_wave_y_f32",
+            "moe_scatter_wave_y_bf16",
+            "moe_interleave_w13_slots",
+        ] {
+            assert_eq!(
+                KernelFamily::classify(kernel),
+                KernelFamily::Matmul,
+                "{kernel} must classify as matmul"
             );
         }
     }
