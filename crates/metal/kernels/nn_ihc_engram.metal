@@ -308,6 +308,151 @@ kernel void ihc_pre_reduce_blk4_f32(
     }
 }
 
+// Split-K Stage 1 for small-M (`tokens <= 16`, `H >= 512`, `H % 4 == 0`):
+// launches `S` K-slices x `ceil(T / 4)` token-blocks (`128` threads/TG) using
+// coalesced `float4` loads, staging `9` partial sums `(dot[0..8], ss)` per slice
+// directly into the unwritten `cur_out[t * H + s * 9 .. +9]` region.
+kernel void ihc_pre_reduce_splitk_part_f32(
+    device const float* x [[buffer(0)]],
+    device const float* hc_fn [[buffer(1)]],
+    device float* cur_out [[buffer(2)]],
+    constant IhcParams& p [[buffer(3)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint s = tgp.x;
+    const uint num_splits = p.pad0;
+    const uint t0 = tgp.y * 4u;
+    if (s >= num_splits || t0 >= p.tokens) {
+        return;
+    }
+    const uint nt = min(4u, p.tokens - t0);
+    const uint H = p.hidden_size;
+    const uint K4 = H; // K = 4 * H, so K / 4 == H float4 elements
+    const uint slice_f4 = (K4 + num_splits - 1u) / num_splits;
+    const uint k4_start = s * slice_f4;
+    const uint k4_end = min(K4, k4_start + slice_f4);
+
+    device const float4* x4 = reinterpret_cast<device const float4*>(x);
+    device const float4* w4 = reinterpret_cast<device const float4*>(hc_fn);
+
+    float ss[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[4][8];
+    #pragma unroll
+    for (uint m = 0u; m < 4u; ++m) {
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+            acc[m][j] = 0.0f;
+        }
+    }
+
+    for (uint k4 = k4_start + tid; k4 < k4_end; k4 += 128u) {
+        float4 vx[4];
+        #pragma unroll
+        for (uint m = 0u; m < 4u; ++m) {
+            if (m < nt) {
+                const float4 v = x4[ulong(t0 + m) * ulong(K4) + ulong(k4)];
+                vx[m] = v;
+                ss[m] += dot(v, v);
+            }
+        }
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+            const float4 wf = w4[ulong(j) * ulong(K4) + ulong(k4)];
+            #pragma unroll
+            for (uint m = 0u; m < 4u; ++m) {
+                if (m < nt) {
+                    acc[m][j] += dot(vx[m], wf);
+                }
+            }
+        }
+    }
+
+    threadgroup float sh[4][9][4];
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    for (uint m = 0u; m < nt; ++m) {
+        const float sg_ss = simd_sum(ss[m]);
+        if (lane == 0u) {
+            sh[m][8][sg] = sg_ss;
+        }
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+            const float sg_a = simd_sum(acc[m][j]);
+            if (lane == 0u) {
+                sh[m][j][sg] = sg_a;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < nt * 9u) {
+        const uint m = tid / 9u;
+        const uint idx = tid % 9u;
+        const float sum = (sh[m][idx][0] + sh[m][idx][1]) + (sh[m][idx][2] + sh[m][idx][3]);
+        cur_out[ulong(t0 + m) * ulong(H) + ulong(s) * 9ul + ulong(idx)] = sum;
+    }
+}
+
+// Split-K Stage 2: reduces `num_splits` partial sums from `cur_out[tok * H ..]`,
+// writes `post_out[tok, 0..4]`, barriers before overwriting `cur_out`, and
+// performs vectorized `float4` 4-stream reduction into `cur_out[tok, 0..H]`.
+kernel void ihc_pre_reduce_splitk_reduce_f32(
+    device const float* x [[buffer(0)]],
+    device const float* hc_scale [[buffer(1)]],
+    device const float* hc_base [[buffer(2)]],
+    device float* cur_out [[buffer(3)]],
+    device float* post_out [[buffer(4)]],
+    constant IhcParams& p [[buffer(5)]],
+    uint tok [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (tok >= p.tokens) {
+        return;
+    }
+    const uint H = p.hidden_size;
+    const uint K = IHC_STREAMS * H;
+    const uint num_splits = p.pad0;
+    device float* dst = cur_out + ulong(tok) * ulong(H);
+
+    threadgroup float s_pre[4];
+    if (tid == 0u) {
+        float tot[9] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint s = 0u; s < num_splits; ++s) {
+            const uint base = s * 9u;
+            #pragma unroll
+            for (uint i = 0u; i < 9u; ++i) {
+                tot[i] += dst[base + i];
+            }
+        }
+        const float inv = rsqrt(tot[8] / float(K) + p.rms_eps);
+        const float sc0 = hc_scale[0];
+        const float sc1 = hc_scale[1];
+        #pragma unroll
+        for (uint h = 0u; h < IHC_STREAMS; ++h) {
+            s_pre[h] = ihc_sigmoid(tot[h] * inv * sc0 + hc_base[h]) + p.hc_eps;
+            post_out[ulong(tok) * ulong(IHC_STREAMS) + ulong(h)] =
+                p.hc_magnitude * ihc_sigmoid(tot[IHC_STREAMS + h] * inv * sc1 + hc_base[IHC_STREAMS + h]) + p.hc_eps;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float4 p0 = float4(s_pre[0]);
+    const float4 p1 = float4(s_pre[1]);
+    const float4 p2 = float4(s_pre[2]);
+    const float4 p3 = float4(s_pre[3]);
+    const uint H4 = H >> 2u;
+    device const float4* xt4 = reinterpret_cast<device const float4*>(x + ulong(tok) * ulong(K));
+    device float4* dst4 = reinterpret_cast<device float4*>(dst);
+    for (uint d4 = tid; d4 < H4; d4 += 256u) {
+        dst4[d4] = fma(
+            xt4[3u * H4 + d4], p3,
+            fma(xt4[2u * H4 + d4], p2,
+                fma(xt4[H4 + d4], p1, xt4[d4] * p0))
+        );
+    }
+}
+
 // ============================================================================
 // 3. `ihc_post_scatter_f32`
 // ============================================================================
@@ -317,9 +462,10 @@ kernel void ihc_post_scatter_f32(
     device const float* branch_out [[buffer(1)]],
     device const float* post [[buffer(2)]],
     constant IhcPostParams& p [[buffer(3)]],
-    uint tok [[threadgroup_position_in_grid]],
+    uint2 tgp [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
+    const uint tok = tgp.y;
     if (tok >= p.tokens) {
         return;
     }
@@ -332,12 +478,31 @@ kernel void ihc_post_scatter_f32(
     const float p2 = pst[2];
     const float p3 = pst[3];
 
-    for (uint d = tid; d < H; d += 256u) {
-        const float sv = br[d];
-        xt[d] = fma(sv, p0, xt[d]);
-        xt[H + d] = fma(sv, p1, xt[H + d]);
-        xt[2u * H + d] = fma(sv, p2, xt[2u * H + d]);
-        xt[3u * H + d] = fma(sv, p3, xt[3u * H + d]);
+    if (((H & 3u) == 0u) && ((p.branch_stride & 3u) == 0u)) {
+        const uint H4 = H >> 2u;
+        const uint d4 = tgp.x * 256u + tid;
+        if (d4 < H4) {
+            device float4* xt4 = reinterpret_cast<device float4*>(xt);
+            device const float4* br4 = reinterpret_cast<device const float4*>(br);
+            const float4 sv = br4[d4];
+            xt4[d4] = fma(sv, float4(p0), xt4[d4]);
+            xt4[H4 + d4] = fma(sv, float4(p1), xt4[H4 + d4]);
+            xt4[2u * H4 + d4] = fma(sv, float4(p2), xt4[2u * H4 + d4]);
+            xt4[3u * H4 + d4] = fma(sv, float4(p3), xt4[3u * H4 + d4]);
+        }
+        return;
+    }
+
+    const uint d0 = tgp.x * 1024u + tid;
+    for (uint off = 0u; off < 4u; ++off) {
+        const uint d = d0 + off * 256u;
+        if (d < H) {
+            const float sv = br[d];
+            xt[d] = fma(sv, p0, xt[d]);
+            xt[H + d] = fma(sv, p1, xt[H + d]);
+            xt[2u * H + d] = fma(sv, p2, xt[2u * H + d]);
+            xt[3u * H + d] = fma(sv, p3, xt[3u * H + d]);
+        }
     }
 }
 

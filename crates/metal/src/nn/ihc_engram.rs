@@ -23,6 +23,8 @@ pub const DEFAULT_ENGRAM_HEAD_DIM: usize = 96;
 pub const IHC_EXPAND_4STREAM_KERNEL: &str = "ihc_expand_4stream_f32";
 pub const IHC_PRE_REDUCE_KERNEL: &str = "ihc_pre_reduce_f32";
 pub const IHC_PRE_REDUCE_BLK4_KERNEL: &str = "ihc_pre_reduce_blk4_f32";
+pub const IHC_PRE_REDUCE_SPLITK_PART_KERNEL: &str = "ihc_pre_reduce_splitk_part_f32";
+pub const IHC_PRE_REDUCE_SPLITK_REDUCE_KERNEL: &str = "ihc_pre_reduce_splitk_reduce_f32";
 pub const IHC_POST_SCATTER_KERNEL: &str = "ihc_post_scatter_f32";
 pub const IHC_HEAD_REDUCE_KERNEL: &str = "ihc_head_reduce_f32";
 pub const NGRAM_PER_HEAD_NORM_F32_KERNEL: &str = "ngram_per_head_norm_f32";
@@ -34,6 +36,8 @@ pub const IHC_ENGRAM_KERNELS: &[&str] = &[
     IHC_EXPAND_4STREAM_KERNEL,
     IHC_PRE_REDUCE_KERNEL,
     IHC_PRE_REDUCE_BLK4_KERNEL,
+    IHC_PRE_REDUCE_SPLITK_PART_KERNEL,
+    IHC_PRE_REDUCE_SPLITK_REDUCE_KERNEL,
     IHC_POST_SCATTER_KERNEL,
     IHC_HEAD_REDUCE_KERNEL,
     NGRAM_PER_HEAD_NORM_F32_KERNEL,
@@ -113,6 +117,12 @@ impl IhcShape {
         out[8..12].copy_from_slice(&self.rms_eps.to_le_bytes());
         out[12..16].copy_from_slice(&self.hc_eps.to_le_bytes());
         out[16..20].copy_from_slice(&self.hc_magnitude.to_le_bytes());
+        out
+    }
+
+    fn to_bytes_with_splits(self, num_splits: u32) -> [u8; 32] {
+        let mut out = self.to_bytes();
+        out[20..24].copy_from_slice(&num_splits.to_le_bytes());
         out
     }
 }
@@ -266,6 +276,47 @@ pub fn encode_ihc_pre_reduce(
         "ihc_pre_reduce post_out",
     )?;
 
+    // Split-K `float4` path saturates wide GPUs for small-M (`tokens <= 16`) by
+    // staging `num_splits * 9` partial floats in the unwritten `cur_out` rows.
+    let use_splitk = shape.tokens <= 16
+        && shape.hidden_size >= 512
+        && shape.hidden_size.is_multiple_of(4)
+        && encoder
+            .device
+            .pipelines
+            .contains_key(IHC_PRE_REDUCE_SPLITK_PART_KERNEL)
+        && encoder
+            .device
+            .pipelines
+            .contains_key(IHC_PRE_REDUCE_SPLITK_REDUCE_KERNEL);
+    if use_splitk {
+        let max_by_buf = (shape.hidden_size / 9).max(1);
+        let num_splits = (shape.hidden_size / 128).clamp(2, 32).min(max_by_buf);
+        let params = shape.to_bytes_with_splits(num_splits as u32);
+        encoder.bind(0, x_4stream);
+        encoder.bind(1, hc_fn);
+        encoder.bind(2, cur_out);
+        encoder.set_bytes(3, &params);
+        encoder.dispatch_threadgroups(
+            IHC_PRE_REDUCE_SPLITK_PART_KERNEL,
+            num_splits,
+            shape.tokens.div_ceil(4),
+            128,
+        )?;
+        encoder.bind(0, x_4stream);
+        encoder.bind(1, hc_scale);
+        encoder.bind(2, hc_base);
+        encoder.bind(3, cur_out);
+        encoder.bind(4, post_out);
+        encoder.set_bytes(5, &params);
+        return encoder.dispatch_threadgroups(
+            IHC_PRE_REDUCE_SPLITK_REDUCE_KERNEL,
+            shape.tokens,
+            1,
+            256,
+        );
+    }
+
     encoder.bind(0, x_4stream);
     encoder.bind(1, hc_fn);
     encoder.bind(2, hc_scale);
@@ -317,7 +368,12 @@ pub fn encode_ihc_post_scatter(
     encoder.bind(1, branch_out);
     encoder.bind(2, post);
     encoder.set_bytes(3, &params);
-    encoder.dispatch_threadgroups(IHC_POST_SCATTER_KERNEL, tokens, 1, 256)
+    encoder.dispatch_threadgroups(
+        IHC_POST_SCATTER_KERNEL,
+        hidden_size.div_ceil(1024),
+        tokens,
+        256,
+    )
 }
 
 /// Encode `ihc_head_reduce`: collapses final `x_4stream [T, 4, H]` via `hc_head_fn [4, 4 * H]` -> `out [T, H]` FP32.
