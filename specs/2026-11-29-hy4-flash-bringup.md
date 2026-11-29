@@ -185,14 +185,14 @@ pub fn encode_mla_attend_causal(
       Acceptance: Strict parsing of `hy_v4_flash` `config.json`, `generation_config.json`, `dfly/config.json`, `engram-store.json`, and `vision_config`; zero-copy `mmap` loader (`#![forbid(unsafe_code)]` outside `mmap.rs`) supporting `Q8G64`/`Q4G64`/`BF16`/`F32`/`I32` with separate `non_expert`, `routed_expert`, `vision`, and `engram_disk` byte accounting; `F_NOCACHE` `pread` Engram row reader + Clock LRU + prefetch; `chat_template.jinja` framing + failure-path unit tests.
       Verify: `cargo clippy -p hy4_flash --all-targets -- -D warnings && cargo test -p hy4_flash`
 
-- [ ] **T4 · `Hy4FlashModel` Core Runtime (`M=1` Parity → Prefill → Prefix Cache → `MoeSlotPool` Streaming) & Engine/CLI/Server Wiring**
+- [x] **T4 · `Hy4FlashModel` Core Runtime (`M=1` Parity → Prefill → Prefix Cache → `MoeSlotPool` Streaming) & Engine/CLI/Server Wiring**
       Blocked by: T1, T2, T3
       Owns: `crates/models/hy4_flash/src/model.rs`, `crates/engine/src/{hy4_flash_resident,engine,lib,startup_log,thinking}.rs`, `crates/genie/src/{main,adapter}.rs`, `crates/server/src/**`
       Gate: review
       Acceptance: Layer-by-layer parity (`cos_sim >= 0.9999`, exact top-16 router IDs) and `100.0%` greedy token agreement on `<apple8-ssh-host>` (`<hy4-flash-dir>`) across `M = 1`, batched prefill, DSA sparse mode (`> 2048` tokens), prefix-cache replay, and M5 Max `MoeSlotPool` streaming (`50%`, `25%`, `slots == top_k`); working `genie generate` + OpenAI/Anthropic `genie serve`; measured Apple8 plain throughput (`>= 26 tok/s`, `<= 90 GiB` RSS).
       Verify: `make lint && cargo test -p hy4_flash -p engine -p genie -p server` plus Apple8 parity and plain decode benchmark run.
 
-- [ ] **T5 · SigLIP2-400M + Perceive Vision Tower & Isolated Visual Parity**
+- [x] **T5 · SigLIP2-400M + Perceive Vision Tower & Isolated Visual Parity**
       Blocked by: T2, T3
       Owns: `crates/models/hy4_flash/src/vision.rs`, `crates/models/hy4_flash/tests/vision_parity.rs`
       Acceptance: 27-layer SigLIP2-400M ViT (`hidden = 1152`, `intermediate = 4304`, `16` heads, `head_dim = 72`, LayerNorm, GELU, bilinear `position_embedding`, mixed `Q8G64`/`BF16`) + RMSNorm + 2x2 spatial-merge `perceive` MLP + `image_newline`, plus 3D `(t, h, w)` MRoPE position builder and image-token Engram mask helper; passes isolated parity vs Python/FP64 reference and negative controls.

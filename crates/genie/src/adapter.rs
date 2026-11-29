@@ -24,6 +24,7 @@ use server::engine::{
 #[derive(Debug, Clone)]
 pub struct ResidentEngine {
     inner: engine::Engine,
+    output_format: server::parsers::OutputFormat,
 }
 
 impl ResidentEngine {
@@ -48,9 +49,17 @@ impl ResidentEngine {
         mlp: engine::DecodeMlp,
         options: engine::EngineOpenOptions,
     ) -> Result<Self, String> {
+        let output_format = if engine::is_hy4_flash_directory(directory) {
+            server::parsers::OutputFormat::Hy4Opensource
+        } else {
+            server::parsers::OutputFormat::QwenXml
+        };
         let inner = engine::Engine::open_with_options(directory, config, mlp, options)
             .map_err(|error| error.to_string())?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            output_format,
+        })
     }
 }
 
@@ -96,6 +105,10 @@ impl Engine for ResidentEngine {
 
     fn context_size(&self) -> usize {
         self.inner.info().context
+    }
+
+    fn output_format(&self) -> server::parsers::OutputFormat {
+        self.output_format
     }
 }
 
