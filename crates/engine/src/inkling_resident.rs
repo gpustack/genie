@@ -27,9 +27,9 @@ use inkling2::{
     expand_image_placeholder_tokens, prepare_rgb_image, raw_image_digest, render_chat_prompt,
     ChatContentPart, ChatRenderOptions, ChatRole, ChatToolCall, ChatToolSpec, ChatTurn,
     ChatTurnContent, Inkling2BatchLane, Inkling2Config, Inkling2GpuSession, Inkling2KvConfig,
-    Inkling2Model, Inkling2ShortConvCheckpoint, Inkling2TreeLane, Inkling2VisualOverride,
-    InklingSpecialTokenIds, InklingStreamAdapter, PreparedInklingImage, DEFAULT_MAX_MERGED_TOKENS,
-    MODEL_TYPE, SCONV_TREE_SPEC_CAPACITY, TEXT_MODEL_TYPE,
+    Inkling2Model, Inkling2OpenOptions, Inkling2ShortConvCheckpoint, Inkling2TreeLane,
+    Inkling2VisualOverride, InklingSpecialTokenIds, InklingStreamAdapter, PreparedInklingImage,
+    DEFAULT_MAX_MERGED_TOKENS, MODEL_TYPE, SCONV_TREE_SPEC_CAPACITY, TEXT_MODEL_TYPE,
 };
 use metal::dflash::WalkGate;
 use metal::kv_pool::PhysicalPage;
@@ -44,7 +44,7 @@ use spec::{
     LaneVerifyInput, LookupWindow, MemoryGate, VerifyBudget, VerifyBudgetConfig, VerifyCostRegime,
 };
 
-use crate::config::{EngineConfig, SpeculativeConfig};
+use crate::config::{EngineConfig, EngineOpenOptions, SpeculativeConfig};
 use crate::engine::{ContinuousIntake, Job, PrefixAffinity, Resident};
 use crate::error::{invalid, EngineError, GenerationError};
 use crate::info::EngineInfo;
@@ -3402,19 +3402,44 @@ pub(crate) struct InklingResident {
     speculative_batch_steps: usize,
 }
 
+#[allow(dead_code)]
 pub(crate) fn load_inkling_with_pressure(
     directory: &Path,
     config: &EngineConfig,
     pressure: Arc<dyn MemoryPressureSource>,
 ) -> Result<Box<dyn Resident>, EngineError> {
-    let resident = load_inkling_resident(directory, config, pressure)?;
+    load_inkling_with_pressure_and_options(
+        directory,
+        config,
+        pressure,
+        EngineOpenOptions::default(),
+    )
+}
+
+pub(crate) fn load_inkling_with_pressure_and_options(
+    directory: &Path,
+    config: &EngineConfig,
+    pressure: Arc<dyn MemoryPressureSource>,
+    options: EngineOpenOptions,
+) -> Result<Box<dyn Resident>, EngineError> {
+    let resident = load_inkling_resident_with_options(directory, config, pressure, options)?;
     Ok(Box::new(resident))
 }
 
+#[allow(dead_code)]
 pub(crate) fn load_inkling_resident(
     directory: &Path,
     config: &EngineConfig,
     pressure: Arc<dyn MemoryPressureSource>,
+) -> Result<InklingResident, EngineError> {
+    load_inkling_resident_with_options(directory, config, pressure, EngineOpenOptions::default())
+}
+
+pub(crate) fn load_inkling_resident_with_options(
+    directory: &Path,
+    config: &EngineConfig,
+    pressure: Arc<dyn MemoryPressureSource>,
+    options: EngineOpenOptions,
 ) -> Result<InklingResident, EngineError> {
     let tokenizer_doc = std::fs::read_to_string(directory.join(TOKENIZER_FILE)).map_err(|err| {
         EngineError::Model(format!(
@@ -3540,12 +3565,25 @@ pub(crate) fn load_inkling_resident(
         });
     }
 
+    let drafter_reserve_bytes = config
+        .speculative
+        .as_ref()
+        .filter(|scfg| scfg.enablement != Enablement::Disabled)
+        .and_then(|scfg| {
+            Drafter::open(&scfg.drafter)
+                .ok()
+                .and_then(|d| d.planned_resident_bytes().ok())
+        })
+        .unwrap_or(0);
     let extra_kernels = inkling_device_kernels();
-    let (mut model, weight_identity) = Inkling2Model::open_with_kv_and_kernels(
+    let (mut model, weight_identity) = Inkling2Model::open_with_options(
         directory,
-        kv_cfg,
-        &extra_kernels,
-        config.prefix_cache.is_some(),
+        Inkling2OpenOptions::new()
+            .with_kv_config(kv_cfg)
+            .with_extra_kernels(&extra_kernels)
+            .with_compute_identity(config.prefix_cache.is_some())
+            .with_residency_policy(options.expert_residency)
+            .with_extra_reserve_bytes(drafter_reserve_bytes),
     )
     .map_err(|err| match err {
         inkling2::ModelError::Gpu(g) => EngineError::Device(g.to_string()),
@@ -3678,6 +3716,10 @@ pub(crate) fn load_inkling_resident(
         },
         None => crate::startup_log::PrefixCacheSummary::Off,
     };
+    let total_routed_experts = inkling_cfg
+        .text
+        .num_hidden_layers
+        .saturating_mul(inkling_cfg.text.n_routed_experts);
     crate::startup_log::StartupEntryLog {
         device: crate::startup_log::DeviceSummary::from_device(model.device()),
         model: crate::startup_log::ModelSummary {
@@ -3692,6 +3734,12 @@ pub(crate) fn load_inkling_resident(
             activation_format: config.activation_format.to_string(),
         },
         prefill_acceleration: crate::startup_log::PrefillAccelerationSummary::gpu_non_dense(),
+        experts: Some(
+            crate::startup_log::ExpertResidencySummary::from_residency_plan(
+                model.residency_plan(),
+                total_routed_experts,
+            ),
+        ),
         speculative: speculative_summary,
         prefix_cache: prefix_cache_summary,
     }

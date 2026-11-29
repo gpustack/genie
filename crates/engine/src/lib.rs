@@ -94,7 +94,8 @@ mod visual_cache;
 pub mod cold_session;
 
 pub use config::{
-    CachedStateFormat, DecodeMlp, EngineConfig, EngineOpenOptions, SpeculativeConfig,
+    CachedStateFormat, DecodeMlp, EngineConfig, EngineOpenOptions, ExpertResidencyPolicy,
+    SpeculativeConfig,
 };
 pub use engine::{Engine, EVENT_QUEUE_CAPACITY, GROUP_LIMIT};
 pub use error::{EngineError, GenerationError};

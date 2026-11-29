@@ -1562,6 +1562,7 @@ name = "metal"
 version = "0.0.0"
 dependencies = [
  "mtl-rs",
+ "objc2",
  "serde",
  "serde_json",
  "sha2 0.10.9",

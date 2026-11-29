@@ -7,6 +7,7 @@
 use crate::error::{EngineError, GenerationError};
 use crate::prefix_cache::PrefixCacheConfig;
 use crate::sampling::SamplingOverrides;
+pub use inkling2::ExpertResidencyPolicy;
 use metal::kv_pool::KvFormat;
 pub use qwen3_5::CachedStateFormat;
 
@@ -20,6 +21,9 @@ pub struct EngineOpenOptions {
     /// Disable all automatic speculative decoding (including embedded `mtp.*`
     /// self-speculation heads) when `--no-speculative` was passed.
     pub disable_speculative: bool,
+    /// Routed MoE expert UMA residency policy (`Auto` default, `ForceResident`,
+    /// or `CappedBytes`).
+    pub expert_residency: ExpertResidencyPolicy,
 }
 
 impl EngineOpenOptions {
@@ -32,6 +36,12 @@ impl EngineOpenOptions {
     /// Return a copy configured with `disable_speculative`.
     pub fn with_disable_speculative(mut self, disable: bool) -> Self {
         self.disable_speculative = disable;
+        self
+    }
+
+    /// Return a copy configured with `policy`.
+    pub fn with_expert_residency(mut self, policy: ExpertResidencyPolicy) -> Self {
+        self.expert_residency = policy;
         self
     }
 }
@@ -451,5 +461,25 @@ mod mlp_tests {
         assert!(!DecodeMlp::Standard.for_target(true));
         assert!(DecodeMlp::Apple8.for_target(false));
         assert!(DecodeMlp::Apple8.for_target(true));
+    }
+
+    #[test]
+    fn open_options_defaults_and_builder_preserve_expert_residency_policy() {
+        use super::{EngineOpenOptions, ExpertResidencyPolicy};
+
+        let defaults = EngineOpenOptions::default();
+        assert_eq!(defaults.expert_residency, ExpertResidencyPolicy::Auto);
+
+        let forced = defaults.with_expert_residency(ExpertResidencyPolicy::ForceResident);
+        assert_eq!(
+            forced.expert_residency,
+            ExpertResidencyPolicy::ForceResident
+        );
+
+        let capped = defaults.with_expert_residency(ExpertResidencyPolicy::CappedBytes(4096));
+        assert_eq!(
+            capped.expert_residency,
+            ExpertResidencyPolicy::CappedBytes(4096)
+        );
     }
 }

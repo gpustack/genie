@@ -215,6 +215,43 @@ pub enum PrefixCacheSummary {
     Off,
 }
 
+/// Routed MoE expert UMA residency status for startup reporting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpertResidencySummary {
+    /// All routed MoE experts stay resident in GPU UMA.
+    Resident,
+    /// Routed MoE experts stream from NVMe through bounded GPU slot pools.
+    Streamed {
+        /// Combined GPU bytes for resident expert slot pools + shared staging.
+        resident_bytes: u64,
+        /// Total bytes across all routed experts in the checkpoint.
+        total_expert_bytes: u64,
+        /// Total resident expert slots allocated across all MoE layers.
+        resident_slots: usize,
+        /// Total routed experts across all MoE layers (`num_layers * num_experts`).
+        total_experts: usize,
+    },
+}
+
+impl ExpertResidencySummary {
+    /// Build a startup residency summary from a resolved [`inkling2::UmaResidencyPlan`].
+    pub fn from_residency_plan(plan: &inkling2::UmaResidencyPlan, total_experts: usize) -> Self {
+        match plan.mode {
+            inkling2::ExpertResidencyMode::FullResident => Self::Resident,
+            inkling2::ExpertResidencyMode::Streamed {
+                total_expert_bytes,
+                slot_count,
+                ..
+            } => Self::Streamed {
+                resident_bytes: plan.total_streamed_bytes() as u64,
+                total_expert_bytes: total_expert_bytes as u64,
+                resident_slots: slot_count,
+                total_experts,
+            },
+        }
+    }
+}
+
 /// Complete structured startup entry block emitted once on `serve` / `generate`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StartupEntryLog {
@@ -226,6 +263,8 @@ pub struct StartupEntryLog {
     pub precision: PrecisionSummary,
     /// Prefill acceleration status (ANE details or pure-GPU reason).
     pub prefill_acceleration: PrefillAccelerationSummary,
+    /// Routed MoE expert residency status, or `None` for dense models.
+    pub experts: Option<ExpertResidencySummary>,
     /// Speculative decoding status.
     pub speculative: SpeculativeSummary,
     /// Prefix cache status.
@@ -254,6 +293,24 @@ impl StartupEntryLog {
                 )
             }
             PrefillAccelerationSummary::Gpu { reason } => format!("gpu (reason={reason})"),
+        };
+
+        let experts_line = match &self.experts {
+            None => String::new(),
+            Some(ExpertResidencySummary::Resident) => "\n  experts:      resident".to_string(),
+            Some(ExpertResidencySummary::Streamed {
+                resident_bytes,
+                total_expert_bytes,
+                resident_slots,
+                total_experts,
+            }) => {
+                let res_gib = *resident_bytes as f64 / GIB as f64;
+                let tot_gib = *total_expert_bytes as f64 / GIB as f64;
+                let pct = 100.0 * (*resident_slots as f64) / (*total_experts).max(1) as f64;
+                format!(
+                    "\n  experts:      streamed ({res_gib:.1}/{tot_gib:.1} GiB, {pct:.0}% slots)"
+                )
+            }
         };
 
         let speculative_line = match &self.speculative {
@@ -288,7 +345,7 @@ impl StartupEntryLog {
              device:       {} ({}, {}, tier={})\n  \
              model:        {} ({}, context={}, concurrency={})\n  \
              precision:    weights={}, kv={}, activation={}\n  \
-             prefill:      {prefill_line}\n  \
+             prefill:      {prefill_line}{experts_line}\n  \
              speculative:  {speculative_line}\n  \
              prefix_cache: {prefix_cache_line}",
             self.device.chip_name,
@@ -432,6 +489,7 @@ mod tests {
                     calibration_ms: 140.0,
                 },
             ),
+            experts: None,
             speculative: SpeculativeSummary::Dflash2 {
                 drafter: "dflash2-bf16".to_string(),
                 spec_max_lanes: 8,
@@ -461,6 +519,10 @@ mod tests {
                 "prefill:      ane (share=7/34 (21%), min_rows=512, gain=+14.2%, cached)"
             ),
             "{rendered}"
+        );
+        assert!(
+            !rendered.contains("experts:"),
+            "dense model must omit experts line:\n{rendered}"
         );
         assert!(
             rendered.contains("speculative:  dflash2 (drafter=dflash2-bf16, spec_max_lanes=8)"),
@@ -533,6 +595,7 @@ mod tests {
                     activation_format: "int8".to_string(),
                 },
                 prefill_acceleration,
+                experts: None,
                 speculative: SpeculativeSummary::Off {
                     reason: "no drafter".to_string(),
                 },
@@ -567,6 +630,7 @@ mod tests {
                 activation_format: "bf16".to_string(),
             },
             prefill_acceleration: PrefillAccelerationSummary::gpu_disabled_flag(),
+            experts: None,
             speculative: SpeculativeSummary::Mtp { draft_tokens: 3 },
             prefix_cache: PrefixCacheSummary::Off,
         };
@@ -574,6 +638,105 @@ mod tests {
         assert!(
             rendered.contains("speculative:  mtp (embedded, draft_tokens=3)"),
             "{rendered}"
+        );
+    }
+
+    #[test]
+    fn formats_expert_residency_for_dense_resident_and_streamed_moe() {
+        let make_log = |experts| StartupEntryLog {
+            device: sample_device(),
+            model: ModelSummary {
+                model_type: "inkling2_loop".to_string(),
+                topology: ModelTopology::SparseMoe,
+                context: 16384,
+                concurrency: 4,
+            },
+            precision: PrecisionSummary {
+                weight_format: "q4g64-dynamic".to_string(),
+                kv_format: "bf16".to_string(),
+                activation_format: "bf16".to_string(),
+            },
+            prefill_acceleration: PrefillAccelerationSummary::gpu_non_dense(),
+            experts,
+            speculative: SpeculativeSummary::Off {
+                reason: "no drafter".to_string(),
+            },
+            prefix_cache: PrefixCacheSummary::Off,
+        };
+
+        let dense_rendered = make_log(None).format();
+        assert!(
+            !dense_rendered.contains("experts:"),
+            "None must omit experts line:\n{dense_rendered}"
+        );
+
+        let resident_rendered = make_log(Some(ExpertResidencySummary::Resident)).format();
+        assert!(
+            resident_rendered.contains("\n  experts:      resident\n"),
+            "missing aligned resident experts line:\n{resident_rendered}"
+        );
+
+        let resident_bytes = (3.2 * GIB as f64).round() as u64;
+        let total_expert_bytes = (12.8 * GIB as f64).round() as u64;
+        let streamed_rendered = make_log(Some(ExpertResidencySummary::Streamed {
+            resident_bytes,
+            total_expert_bytes,
+            resident_slots: 768,
+            total_experts: 3072,
+        }))
+        .format();
+        assert!(
+            streamed_rendered.contains("\n  experts:      streamed (3.2/12.8 GiB, 25% slots)\n"),
+            "missing aligned streamed experts line:\n{streamed_rendered}"
+        );
+
+        // Zero total_experts must not divide by zero or panic.
+        let zero_rendered = make_log(Some(ExpertResidencySummary::Streamed {
+            resident_bytes: 0,
+            total_expert_bytes: 0,
+            resident_slots: 0,
+            total_experts: 0,
+        }))
+        .format();
+        assert!(
+            zero_rendered.contains("\n  experts:      streamed (0.0/0.0 GiB, 0% slots)\n"),
+            "zero total_experts formatting failed:\n{zero_rendered}"
+        );
+
+        // Verify from_residency_plan maps both FullResident and Streamed accurately.
+        let full_plan = inkling2::UmaResidencyPlan {
+            mode: inkling2::ExpertResidencyMode::FullResident,
+            layer_slots: vec![128; 24],
+            expert_budget_bytes: 16 * GIB as usize,
+            shared_staging_bytes: 0,
+            total_pool_bytes: 12 * GIB as usize,
+        };
+        assert_eq!(
+            ExpertResidencySummary::from_residency_plan(&full_plan, 24 * 128),
+            ExpertResidencySummary::Resident
+        );
+
+        let pool_bytes = 3 * GIB as usize;
+        let staging_bytes = 256 * MIB as usize;
+        let streamed_plan = inkling2::UmaResidencyPlan {
+            mode: inkling2::ExpertResidencyMode::Streamed {
+                resident_bytes: pool_bytes,
+                total_expert_bytes: 13 * GIB as usize,
+                slot_count: 768,
+            },
+            layer_slots: vec![32; 24],
+            expert_budget_bytes: pool_bytes,
+            shared_staging_bytes: staging_bytes,
+            total_pool_bytes: pool_bytes,
+        };
+        assert_eq!(
+            ExpertResidencySummary::from_residency_plan(&streamed_plan, 24 * 128),
+            ExpertResidencySummary::Streamed {
+                resident_bytes: (pool_bytes + staging_bytes) as u64,
+                total_expert_bytes: 13 * GIB,
+                resident_slots: 768,
+                total_experts: 24 * 128,
+            }
         );
     }
 
