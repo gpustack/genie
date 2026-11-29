@@ -1682,4 +1682,81 @@ mod tests {
         assert!(shift.is_protected(21));
         assert_cache_invariants(&shift);
     }
+
+    #[test]
+    fn residency_and_cache_support_512_experts_topk16_full_and_streamed() {
+        // 41 routed MoE layers x 512 experts x top_k=16 (typical Q4G64 square-1536 latent MoE geometry).
+        const GIB: usize = 1024 * 1024 * 1024;
+        let bytes_per_expert = 3_981_312usize; // ~3.8 MiB/expert -> 41 * 512 * 3.8 MiB ~= 77.8 GiB
+        let layer_specs: Vec<LayerExpertSpec> = (0..41)
+            .map(|_| LayerExpertSpec {
+                num_experts: 512,
+                top_k: 16,
+                bytes_per_expert,
+                visit_weight: 1,
+            })
+            .collect();
+
+        // 192 GiB UMA host -> FullResident with 512 slots/layer.
+        let full = plan_moe_residency(&UmaResidencyInputs {
+            recommended_max_working_set_bytes: (144 * GIB) as u64,
+            total_uma_bytes: (192 * GIB) as u64,
+            fixed_non_expert_bytes: 12 * GIB,
+            shared_staging_bytes: 128 * 1024 * 1024,
+            layer_specs: layer_specs.clone(),
+            policy: ExpertResidencyPolicy::Auto,
+        })
+        .unwrap();
+        assert!(!full.is_streamed());
+        assert_eq!(full.mode, ExpertResidencyMode::FullResident);
+        assert_eq!(full.layer_slots, vec![512; 41]);
+        assert_eq!(full.total_experts, 41 * 512);
+
+        // 64 GiB UMA host -> Auto switches to Streamed within 60% host-RAM ceiling with >= top_k=16 slots/layer.
+        let streamed = plan_moe_residency(&UmaResidencyInputs {
+            recommended_max_working_set_bytes: (48 * GIB) as u64,
+            total_uma_bytes: (64 * GIB) as u64,
+            fixed_non_expert_bytes: 12 * GIB,
+            shared_staging_bytes: 64 * 1024 * 1024,
+            layer_specs,
+            policy: ExpertResidencyPolicy::Auto,
+        })
+        .unwrap();
+        assert!(streamed.is_streamed());
+        let sixty_pct = ((64u128 * (GIB as u128) * 3) / 5) as usize;
+        assert!(streamed.total_streamed_bytes() + 12 * GIB <= sixty_pct);
+        assert!(streamed.layer_slots.iter().all(|&s| (16..512).contains(&s)));
+
+        // Exercise MoeLayerCache with E=512 and >256 resident slots (slot_count=300) AND minimal slot_count=top_k=16.
+        for slot_count in [300usize, 16usize] {
+            let mut cache = MoeLayerCache::new(512, slot_count).unwrap();
+            let topk_step1: Vec<u32> = (0..16).map(|i| 496 + i).collect(); // high expert IDs > 256
+            let w1 = cache.plan_step_waves(&topk_step1, 1).unwrap();
+            assert_eq!(w1.len(), 1);
+            assert_eq!(w1[0].active_pairs.len(), 16);
+            let (remapped, wave_assign) = w1[0].remap_topk_ids(&topk_step1, 512);
+            assert_eq!(wave_assign, 16);
+            assert!(remapped.iter().all(|&s| (s as usize) < slot_count));
+            assert_cache_invariants(&cache);
+
+            // Prefill-scale unique expert burst spanning experts 0..512 covers every assignment across waves.
+            let burst: Vec<u32> = (0..512).step_by(3).collect();
+            let next_ep = w1.last().unwrap().wave_epoch + 1;
+            let waves = cache
+                .plan_step_waves_with_scan(&burst, next_ep, true)
+                .unwrap();
+            let mut covered = vec![false; burst.len()];
+            for wave in &waves {
+                let (slots, _) = wave.remap_topk_ids(&burst, 512);
+                for (i, &s) in slots.iter().enumerate() {
+                    if s != SLOT_ABSENT {
+                        assert!(!covered[i], "expert covered twice across waves");
+                        covered[i] = true;
+                    }
+                }
+            }
+            assert!(covered.into_iter().all(|c| c));
+            assert_cache_invariants(&cache);
+        }
+    }
 }
