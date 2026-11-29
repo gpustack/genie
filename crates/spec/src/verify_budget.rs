@@ -89,6 +89,34 @@ impl VerifyCostRegime {
         }
     }
 
+    /// Universal / Apple8 regime preset for `512`-expert `top-16` Sparse-MoE
+    /// targets (`indirect_gemv_cap = 16`, `_m8` register GEMV cap `8`, e.g.
+    /// `Hy4-flash` + `DFly2` Tree-8 verify on M2 Ultra).
+    pub const fn sparse_moe_512_top16(use_w4a8: bool) -> Self {
+        Self::SparseMoe {
+            num_experts: 512,
+            top_k: 16,
+            moe_weight_share: 0.28,
+            register_gemv_cap: 8,
+            indirect_gemv_cap: 16,
+            w4a8_cutoff: if use_w4a8 { Some(16) } else { None },
+        }
+    }
+
+    /// Apple10+ TensorOps regime preset for `512`-expert `top-16` Sparse-MoE
+    /// targets (`1..=8` indirect GEMV, `>= 9` bucketed Metal 4 TensorOps GEMM,
+    /// and W4A8 at `>= 32` rows).
+    pub const fn sparse_moe_512_top16_tensor(use_w4a8: bool) -> Self {
+        Self::SparseMoe {
+            num_experts: 512,
+            top_k: 16,
+            moe_weight_share: 0.28,
+            register_gemv_cap: 1,
+            indirect_gemv_cap: 1,
+            w4a8_cutoff: if use_w4a8 { Some(32) } else { None },
+        }
+    }
+
     /// Relative target verification cost (`1.0 ==` single-token target step)
     /// for `total_rows >= 1` across `num_lanes == total_rows` independent anchors.
     pub fn relative_verify_cost(self, total_rows: usize) -> f32 {
@@ -198,10 +226,12 @@ impl VerifyCostRegime {
         match self {
             Self::Dense { .. } => self.relative_verify_cost(r),
             Self::SparseMoe {
+                num_experts,
+                top_k,
+                moe_weight_share,
                 register_gemv_cap,
                 indirect_gemv_cap,
                 w4a8_cutoff,
-                ..
             } => {
                 if indirect_gemv_cap <= register_gemv_cap {
                     let base = self.relative_verify_cost(lanes);
@@ -217,7 +247,7 @@ impl VerifyCostRegime {
                         let b8_rows = r.min(8).saturating_sub(2) as f32;
                         let wide_rows = r.min(16).saturating_sub(8) as f32;
                         let extra_rows = r.saturating_sub(16) as f32;
-                        let b8_slope = 0.072;
+                        let b8_slope = if num_experts >= 256 { 0.115 } else { 0.072 };
                         let wide_slope = if w4a8_active { 0.038 } else { 0.045 };
                         let mut c = entry + b8_slope * b8_rows + wide_slope * wide_rows;
                         if r > 8 {
@@ -244,6 +274,21 @@ impl VerifyCostRegime {
                     return (base + sharing_discount * (full - base)).max(base);
                 }
                 if lanes == 1 && r <= register_gemv_cap {
+                    if num_experts >= 256 {
+                        // Ultra-sparse MoE (`E = 512, top_k = 16`): intra-sequence routing wakes
+                        // ~55% of independent coupon-collector growth inside the `BM = 8` indirect
+                        // GEMV tile (`cost(7)/cost(1) ≈ 1.95`, `cost(8)/cost(1) ≈ 2.09`).
+                        let e = num_experts.max(1) as f32;
+                        let k = top_k.clamp(1, num_experts.max(1)) as f32;
+                        let share = moe_weight_share.clamp(0.05, 0.95);
+                        let inactive_one = (1.0 - k / e).clamp(0.0, 1.0);
+                        let active_indep = e * (1.0 - inactive_one.powi(r as i32));
+                        let corr_active = k + 0.55 * (active_indep - k).max(0.0);
+                        return ((1.0 - share)
+                            + share * (corr_active / k)
+                            + 0.020 * ((r - 1) as f32))
+                            .max(1.0);
+                    }
                     // Single-lane `1..=8` stays 100% inside the register-tiled `_m8`
                     // GEMV and single-pass GQA Split-KV (measured `cost(8)/cost(1) ≈ 1.44`).
                     return 1.0 + 0.062 * ((r - 1) as f32);
@@ -1108,6 +1153,91 @@ mod tests {
             "8x shared-trajectory reuse (distinct=1 -> {}) must expand deeper than disjoint 8x ({})",
             p8_shared.total_rows,
             p8_disjoint.total_rows
+        );
+    }
+
+    #[test]
+    fn sparse_moe_512_top16_cost_curve_is_monotonic_and_sizes_apple8_and_apple10_budgets() {
+        let apple8 = VerifyCostRegime::sparse_moe_512_top16(false);
+        let apple10 = VerifyCostRegime::sparse_moe_512_top16_tensor(false);
+
+        for regime in [apple8, apple10] {
+            assert!((regime.relative_verify_cost(1) - 1.0).abs() < 1e-5);
+            let mut prev = regime.relative_verify_cost(1);
+            for r in 2..=64 {
+                let c = regime.relative_verify_cost(r);
+                assert!(
+                    c.is_finite() && c >= prev,
+                    "relative_verify_cost must be monotonic: r={r} ({c}) < prev ({prev})"
+                );
+                prev = c;
+            }
+            for lanes in [1usize, 2, 4, 8] {
+                let mut prev_l = regime.relative_verify_cost_for_lanes(lanes, lanes);
+                for r in (lanes + 1)..=(lanes * 8) {
+                    let c = regime.relative_verify_cost_for_lanes(lanes, r);
+                    assert!(
+                        c.is_finite() && c >= prev_l,
+                        "relative_verify_cost_for_lanes(lanes={lanes}, r={r})={c} < prev={prev_l}"
+                    );
+                    prev_l = c;
+                }
+            }
+        }
+
+        // Single-lane Apple8 `r = 7..=8` must reflect 512-expert routing cost (`1.75..=2.25x`).
+        let a8_r7 = apple8.relative_verify_cost_for_lanes(1, 7);
+        let a8_r8 = apple8.relative_verify_cost_for_lanes(1, 8);
+        assert!((1.75..=2.15).contains(&a8_r7), "a8_r7={a8_r7}");
+        assert!((1.85..=2.25).contains(&a8_r8), "a8_r8={a8_r8}");
+
+        // High-confidence coding tree on 1x Apple8 should verify 5..=7 rows (DFly2 Tree-8 tile);
+        // low-confidence tail should prune back toward 1..=3 rows.
+        let mut budget_a8 = VerifyBudget::new(VerifyBudgetConfig {
+            max_lanes: 8,
+            max_lane_proposals: 7,
+            max_total_rows: 32,
+            draft_overhead_ratio: 0.10,
+            min_node_probability: 0.08,
+            regime: apple8,
+        });
+        let high_coding = [0.95f32, 0.88, 0.80, 0.72, 0.62, 0.50, 0.35];
+        let p_high = budget_a8.allocate(&[LaneVerifyInput {
+            estimates: &high_coding,
+            max_proposals: 6,
+            remaining_tokens: Some(256),
+        }]);
+        assert!(
+            (5..=7).contains(&p_high.total_rows),
+            "high-confidence 1x 512-expert Apple8 should allocate 5..=7 rows, got {}",
+            p_high.total_rows
+        );
+
+        let low_probs = [0.20f32, 0.08, 0.03, 0.01, 0.01, 0.01];
+        let p_low = budget_a8.allocate(&[LaneVerifyInput {
+            estimates: &low_probs,
+            max_proposals: 6,
+            remaining_tokens: Some(256),
+        }]);
+        assert!(
+            p_low.total_rows <= 2,
+            "low-confidence 1x 512-expert Apple8 must prune to <=2 rows, got {}",
+            p_low.total_rows
+        );
+
+        // 2x concurrent moderate-confidence lanes must stay bounded inside <=16 indirect GEMV rows.
+        let mod_probs = [0.84f32, 0.65, 0.45, 0.28, 0.16, 0.09];
+        let p2 = budget_a8.allocate(
+            &[LaneVerifyInput {
+                estimates: &mod_probs,
+                max_proposals: 6,
+                remaining_tokens: Some(128),
+            }; 2],
+        );
+        assert!(
+            (4..=12).contains(&p2.total_rows),
+            "2x 512-expert Apple8 should stay in 4..=12 rows, got {}",
+            p2.total_rows
         );
     }
 }
