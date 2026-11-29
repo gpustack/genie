@@ -1,6 +1,6 @@
 # Spec: UMA-Aware MoE Expert Streaming and Residency Pool
 
-Status: Building
+Status: Shipped
 Type: Feature
 
 ## Summary
@@ -287,7 +287,7 @@ Environment: local Apple M5 Max (`apple10 / metal4`, 64 GiB UMA) for development
       Acceptance: Add `--no-expert-streaming` CLI flag (`GENIE_NO_EXPERT_STREAMING=1`) and `GENIE_EXPERT_CACHE_BYTES` synthetic cap override in `crates/genie/src/main.rs`, fix `resolve_auto_context` and `format_uma_weight_warning` so oversized streamed MoE models budget against streamed residency instead of raw on-disk directory size, thread `ExpertResidencyPolicy` consistently into both `genie generate` and `genie serve` (`inkling_resident.rs`), and emit `experts: resident` or `experts: streamed (<resident>/<total> GiB, <pct>% slots)` in `StartupEntryLog` (passing `None` from `resident.rs` for dense models). All workspace lint and CPU tests pass.
       Verify: `make lint && cargo test -p engine -p genie`
 
-- [ ] **T7 · End-to-end parity, bounded-memory stress, M5 Max zero-regression bench, and Metal KB update**
+- [x] **T7 · End-to-end parity, bounded-memory stress, M5 Max zero-regression bench, and Metal KB update**
       Blocked by: T6
       Owns: `.agents/skills/genie-metal-kernels-overview/**`, `specs/2026-11-28-moe-expert-streaming.md`
       Gate: review
@@ -296,7 +296,7 @@ Environment: local Apple M5 Max (`apple10 / metal4`, 64 GiB UMA) for development
 
 ### Test Plan
 
-- [ ] I/we understand the owners of the involved components may require updates to existing tests to make this code solid enough prior to committing the changes necessary to implement this enhancement.
+- [x] I/we understand the owners of the involved components may require updates to existing tests to make this code solid enough prior to committing the changes necessary to implement this enhancement.
 
 #### Prerequisite testing updates
 - Baseline `FullResident` Apple M5 Max `Inkling-2-Mini` (`bf16` factory, commit `8d934eef`) metrics recorded before implementation: plain decode `85.50 tok/s`, `+dflash2` `1×` decode `145.84 tok/s`, `2×/4×/8×` `+dflash2` `175.66 / 280.69 / 421.33 tok/s`, cold prefill 2048 `3,353.3 tok/s`.
@@ -327,6 +327,6 @@ Environment: local Apple M5 Max (`apple10 / metal4`, 64 GiB UMA) for development
 ## Open Questions
 
 1. **Per-layer fixed slot pools vs. one shared global slot pool:** v1 uses visit-weighted per-layer pools (`expert_residency_order()`) plus one shared cross-layer split-interleave staging buffer (`~22.8 MiB`) to keep Metal buffer indexing simple across heterogeneous layer precisions; revisit a global slot pool only if profiling shows severe cross-layer imbalance.
-2. **Unaligned `MTLIOCommandBuffer` offset throughput (`mod 16 == 9`):** Measure real M5 Max / M2 Ultra bandwidth of `MetalIoTransport` vs `PreadTransport` on `Inkling-2-Mini` `mlx-q4-dynamic` in `T2`/`T7`, and keep `PreadTransport` selectable if unaligned `MTLIO` incurs driver bounce overhead on any macOS version.
+2. **Unaligned `MTLIOCommandBuffer` offset throughput (`mod 16 == 9`):** Resolved by M5 Max steady-state measurements (`Inkling-2-Mini`, split `gate_proj`/`up_proj`, `file_offset % 16 == 9`): `MetalIoTransport` (`MTLIOCommandQueue`) outperforms `PreadTransport` (`F_NOCACHE`) by `1.21×` (`54%` slots), `1.48×` (`26%` slots), and `1.94×` (`7%`, `slots == top_k`). `PreadTransport` remains selectable via `GENIE_IO_TRANSPORT=pread` as a portable fallback.
 3. **Next-layer router lookahead prefetch:** v1 focuses on intra-layer Wave-0 hit / NVMe miss overlap and chunk-amortized prefill streaming; defer speculative next-layer router lookahead until real NVMe overlap traces are collected on M5 Max and M2 Ultra.
 4. **Follow-up spec boundary for `Hy4-flash` + `DFly2`:** Track `HYV4FlashForConditionalGeneration` (MLA + SWA-512 + DSA compressed indexer + 4-stream IHC + 118 GiB NVMe Engram + `E = 512` GPU router + bundled 5-layer `DFly2` speculator) in a dedicated follow-up spec built directly on `MoeSlotPool` and `MetalIoTransport`.

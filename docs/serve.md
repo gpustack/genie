@@ -51,6 +51,7 @@ If `chat_template.jinja` is absent, `genie serve` falls back to `chat_template` 
 | `--kv-pool-bytes <n>` | auto-sized | Explicit byte ceiling for the unified Metal physical KV page pool (`>= 1`) |
 | `--concurrency <n>` | `8` | Maximum concurrent active and prefilling requests (`1..=8`); waiting queue capacity scales automatically (`max(16, concurrency * 4)`) |
 | `--no-ane-accelerate` | off | Disable the startup-calibrated Neural Engine prefill lane (Apple9+ auto-calibrated on dense Q4G64 models; pure GPU on Apple7/8 and sparse-MoE); see [Neural Engine Prefill](#neural-engine-prefill) |
+| `--no-expert-streaming` | off | Opt out of automatic UMA-aware NVMe MoE expert streaming and keep all routed experts resident in unified memory (`GENIE_NO_EXPERT_STREAMING=1`; cannot be combined with `GENIE_EXPERT_CACHE_BYTES`) |
 | `--no-generation-config` | off | Skip the model's `generation_config.json` and use neutral sampling defaults |
 
 Optimal per-chip kernels (including fused decode MLP and paired decode projections) are enabled automatically by hardware routing.
@@ -113,6 +114,8 @@ Non-CLI runtime environment variables are grouped by domain:
 | Domain | Variable | Effect |
 | --- | --- | --- |
 | `CACHE` | `GENIE_CACHE_DIR=<path>` | Override the cache directory (defaults to `$XDG_CACHE_HOME/genie` or `$HOME/.cache/genie`) |
+| `MOE` | `GENIE_EXPERT_CACHE_BYTES=<size>` | Synthetic byte cap (`4G`, `3500M`, `900MiB`, or raw bytes) on routed MoE expert slot pools + shared staging, forcing streamed mode below full residency |
+| `IO` | `GENIE_IO_TRANSPORT=<mode>` | NVMe shard transport for streamed MoE experts: `auto` (default, prefers `MTLIOCommandQueue`), `metal`, or `pread` (`F_NOCACHE` + `F_RDAHEAD=0` fallback) |
 | `ANE` | `GENIE_ANE_SHARE=<n>` | Units of intermediate channels the ANE prefill lane takes, in whole blocks of 512; unset takes the default share |
 | `KERNEL` | `GENIE_KERNEL_DISABLE=<list>` | Comma-separated tokens (`fused_mlp`, `q4_decode_pair`, `gdn_decode_opt`, `skinny_qmm`, `multirow_attn`, `decode_batch`) to disable optional kernel or batched-decode paths for A/B benchmarks |
 | `SPEC` | `GENIE_SPEC_FORCE=1` | Forces the drafter memory-fit gate open for measurements (`--speculative` / `GENIE_SPECULATIVE` is still required) |
@@ -264,6 +267,7 @@ genie generate --model-hf <owner/repo[/subdir][@rev]> --prompt <text> [--max-tok
 | `--kv-format <fmt>` | `bf16` | Full-attention KV cache precision (`bf16`, `int8`, or `fp32`) |
 | `--kv-pool-bytes <n>` | auto-sized | Explicit byte ceiling for the unified Metal physical KV page pool (`>= 1`) |
 | `--no-ane-accelerate` | off | Disable the startup-calibrated Neural Engine prefill lane below |
+| `--no-expert-streaming` | off | Opt out of automatic UMA-aware NVMe MoE expert streaming (`GENIE_NO_EXPERT_STREAMING=1`) |
 | `--image <path>` | none | PNG, JPEG, or WebP file (repeatable, max 16 images) |
 | `--frames <directory>` | none | Directory of same-sized image frames sorted by filename byte order at 2 fps (repeatable) |
 
@@ -290,7 +294,7 @@ genie: startup
   prefix_cache: on (page_size=32, hot_budget=10.5 GiB, cold_tier=off)
 ```
 
-Every runtime alignment decision is printed explicitly — never silently skipped. When prefill stays on pure GPU, the `prefill:` line reports the exact reason (`disabled (--no-ane-accelerate)`, `non-dense FFN`, `unsupported family (...)`, `net gain ... < 5.0% threshold`, `tight UMA headroom (...)`, or compile/verify failure).
+Every runtime alignment decision is printed explicitly — never silently skipped. When prefill stays on pure GPU, the `prefill:` line reports the exact reason (`disabled (--no-ane-accelerate)`, `non-dense FFN`, `unsupported family (...)`, `net gain ... < 5.0% threshold`, `tight UMA headroom (...)`, or compile/verify failure). Sparse-MoE models also emit an `experts:` line reporting either `resident` or `streamed (<resident>/<total> GiB, <pct>% slots)`.
 
 ## Neural Engine Prefill
 
