@@ -1351,3 +1351,133 @@ async fn sse_thinking_budget_closure_transitions_cleanly_across_all_three_apis()
     token.cancel();
     handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn hy4_opensource_format_serves_reasoning_and_tool_calls_across_all_three_apis() {
+    let engine = FakeEngine::new();
+    let shared = Arc::new(
+        Shared::new(engine.clone(), MODEL.to_string(), Limits::default())
+            .with_output_format(server::parsers::OutputFormat::Hy4Opensource),
+    );
+    let app = api::router(shared.clone());
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let token = CancellationToken::new();
+    let shutdown = token.clone();
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown.cancelled_owned())
+            .await
+            .unwrap();
+    });
+
+    let hy4_stream = || {
+        vec![
+            StreamEvent::Delta("check city".to_string()),
+            StreamEvent::Delta("</think:opensource>\n".to_string()),
+            StreamEvent::Delta("Calling tool.".to_string()),
+            StreamEvent::Delta(
+                "<tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Tokyo</arg_value:opensource></tool_call:opensource></tool_calls:opensource>".to_string(),
+            ),
+            StreamEvent::Finished {
+                reason: FinishReason::Stop,
+                usage: Usage::new(12, 18),
+            },
+        ]
+    };
+
+    // 1. OpenAI Chat Completions (non-streaming + native Hy4 `reasoning_effort: "high"`):
+    engine.push_fixed(hy4_stream());
+    let chat_req = json!({
+        "model": MODEL,
+        "reasoning_effort": "high",
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+            }
+        }],
+        "messages": [{"role": "user", "content": "Weather in Tokyo?"}]
+    });
+    let (status, chat_val) = http_post_json(addr, "/v1/chat/completions", &chat_req).await;
+    assert_eq!(status, 200, "chat failed: {chat_val}");
+    let choice = &chat_val["choices"][0];
+    assert_eq!(choice["finish_reason"], "tool_calls");
+    assert_eq!(choice["message"]["reasoning_content"], "check city");
+    assert_eq!(choice["message"]["content"], "Calling tool.");
+    assert_eq!(
+        choice["message"]["tool_calls"][0]["function"]["name"],
+        "get_weather"
+    );
+    let chat_args: Value = serde_json::from_str(
+        choice["message"]["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(chat_args["city"], "Tokyo");
+
+    // 1b. OpenAI Chat Completions with `reasoning_effort: "no_think"` does NOT start in thinking:
+    engine.push_fixed(vec![
+        StreamEvent::Delta("Direct answer.".to_string()),
+        StreamEvent::Finished {
+            reason: FinishReason::Stop,
+            usage: Usage::new(8, 3),
+        },
+    ]);
+    let nothink_req = json!({
+        "model": MODEL,
+        "reasoning_effort": "no_think",
+        "messages": [{"role": "user", "content": "2+2?"}]
+    });
+    let (status_nt, nt_val) = http_post_json(addr, "/v1/chat/completions", &nothink_req).await;
+    assert_eq!(status_nt, 200, "no_think failed: {nt_val}");
+    assert_eq!(nt_val["choices"][0]["message"]["content"], "Direct answer.");
+    assert!(nt_val["choices"][0]["message"]["reasoning_content"].is_null());
+
+    // 2. Anthropic Messages:
+    engine.push_fixed(hy4_stream());
+    let msg_req = json!({
+        "model": MODEL,
+        "max_tokens": 64,
+        "thinking": {"type": "enabled", "budget_tokens": 16},
+        "tools": [{
+            "name": "get_weather",
+            "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}
+        }],
+        "messages": [{"role": "user", "content": "Weather in Tokyo?"}]
+    });
+    let (status_m, msg_val) = http_post_json(addr, "/v1/messages", &msg_req).await;
+    assert_eq!(status_m, 200, "anthropic failed: {msg_val}");
+    assert_eq!(msg_val["stop_reason"], "tool_use");
+    assert_eq!(msg_val["content"][0]["type"], "thinking");
+    assert_eq!(msg_val["content"][0]["thinking"], "check city");
+    assert_eq!(msg_val["content"][1]["type"], "text");
+    assert_eq!(msg_val["content"][1]["text"], "Calling tool.");
+    assert_eq!(msg_val["content"][2]["type"], "tool_use");
+    assert_eq!(msg_val["content"][2]["name"], "get_weather");
+    assert_eq!(msg_val["content"][2]["input"]["city"], "Tokyo");
+
+    // 3. OpenAI Responses:
+    engine.push_fixed(hy4_stream());
+    let resp_req = json!({
+        "model": MODEL,
+        "reasoning": {"effort": "max"},
+        "tools": [{
+            "type": "function",
+            "name": "get_weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+        }],
+        "input": "Weather in Tokyo?"
+    });
+    let (status_r, resp_val) = http_post_json(addr, "/v1/responses", &resp_req).await;
+    assert_eq!(status_r, 200, "responses failed: {resp_val}");
+    assert_eq!(resp_val["output"][0]["type"], "reasoning");
+    assert_eq!(resp_val["output"][1]["type"], "message");
+    assert_eq!(resp_val["output"][2]["type"], "function_call");
+    assert_eq!(resp_val["output"][2]["name"], "get_weather");
+
+    token.cancel();
+    handle.await.unwrap();
+}

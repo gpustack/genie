@@ -141,11 +141,6 @@ const UNSUPPORTED_FIELDS: &[&str] = &[
     "echo",
 ];
 
-/// The reasoning effort values the current model's template accepts.
-///
-/// These are the values this model supports today, not a cross-model claim.
-const REASONING_EFFORTS: &[&str] = &["xhigh", "medium", "low"];
-
 /// Parse and validate a chat completion request body.
 ///
 /// The body must be a JSON object whose every field is known; the first
@@ -155,6 +150,21 @@ pub fn parse_chat_request(
     body: &[u8],
     served_model: &str,
     limits: &Limits,
+) -> Result<ChatRequest, ApiError> {
+    parse_chat_request_for_format(
+        body,
+        served_model,
+        limits,
+        crate::parsers::OutputFormat::QwenXml,
+    )
+}
+
+/// Parse and validate a chat completion request body for a specific template [`crate::parsers::OutputFormat`].
+pub fn parse_chat_request_for_format(
+    body: &[u8],
+    served_model: &str,
+    limits: &Limits,
+    output_format: crate::parsers::OutputFormat,
 ) -> Result<ChatRequest, ApiError> {
     let document: Value =
         serde_json::from_slice(body).map_err(|error| ApiError::invalid_json(error.to_string()))?;
@@ -289,12 +299,13 @@ pub fn parse_chat_request(
                     "'reasoning_effort' must be a string".into(),
                 )
             })?;
-            if !REASONING_EFFORTS.contains(&text) {
+            let allowed_efforts = output_format.reasoning_efforts();
+            if !allowed_efforts.contains(&text) {
                 return Err(ApiError::invalid_value(
                     "reasoning_effort",
                     format!(
                         "'reasoning_effort' must be one of {}; the current model supports no other values",
-                        REASONING_EFFORTS.join(", ")
+                        allowed_efforts.join(", ")
                     ),
                 ));
             }

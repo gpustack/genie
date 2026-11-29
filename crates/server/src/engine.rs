@@ -399,6 +399,11 @@ pub trait Engine: Send + Sync {
 
     /// The context capacity in tokens, as configured at startup.
     fn context_size(&self) -> usize;
+
+    /// Native assistant output format emitted by this engine's chat template.
+    fn output_format(&self) -> crate::parsers::OutputFormat {
+        crate::parsers::OutputFormat::QwenXml
+    }
 }
 
 #[cfg(test)]

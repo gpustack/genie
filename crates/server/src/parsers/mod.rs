@@ -27,7 +27,31 @@ use serde_json::Value;
 use crate::engine::{FinishReason, ToolSpec};
 use crate::protocol::{tool_call_json, CompletionStop, ResolvedToolChoice};
 
+pub mod hy4_opensource;
 pub mod qwen_xml;
+
+/// Native assistant output format emitted by the served model's chat template.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutputFormat {
+    /// Qwen `<think>...</think>` reasoning and `<tool_call><function=...>...</tool_call>` XML.
+    #[default]
+    QwenXml,
+    /// Hy4 `<think:opensource>...</think:opensource>` reasoning and
+    /// `<tool_calls:opensource><tool_call:opensource>...` tool calls.
+    Hy4Opensource,
+}
+
+impl OutputFormat {
+    /// Accepted `reasoning_effort` strings for `/v1/chat/completions` on this format.
+    pub fn reasoning_efforts(self) -> &'static [&'static str] {
+        match self {
+            Self::QwenXml => &["xhigh", "medium", "low"],
+            Self::Hy4Opensource => &[
+                "max", "high", "no_think", "xhigh", "medium", "low", "none", "minimal",
+            ],
+        }
+    }
+}
 
 /// One parsed native call, values still raw.
 #[derive(Debug, Clone, PartialEq)]
@@ -89,14 +113,22 @@ pub trait NativeToolParser: Send {
     fn finish(self: Box<Self>) -> (Vec<Outcome>, bool);
 }
 
-/// The native output parser for the model this server was started with.
-///
-/// This is the one registration point for output formats: today the model
-/// emits Qwen's `<tool_call>` XML. When a future model ships a different
-/// template, add its module beside [`qwen_xml`] and select it here — by a
-/// startup config field when that decision is made, not per request.
+/// The native output parser for the default Qwen XML template format.
 pub fn parser_for_current_model(starts_in_thinking: bool) -> Box<dyn NativeToolParser> {
-    Box::new(qwen_xml::QwenXmlToolParser::new(starts_in_thinking))
+    parser_for_format(OutputFormat::QwenXml, starts_in_thinking)
+}
+
+/// Select the streaming native output parser for `format`.
+pub fn parser_for_format(
+    format: OutputFormat,
+    starts_in_thinking: bool,
+) -> Box<dyn NativeToolParser> {
+    match format {
+        OutputFormat::QwenXml => Box::new(qwen_xml::QwenXmlToolParser::new(starts_in_thinking)),
+        OutputFormat::Hy4Opensource => Box::new(hy4_opensource::Hy4OpensourceToolParser::new(
+            starts_in_thinking,
+        )),
+    }
 }
 
 /// Converts parsed output into OpenAI tool calls with the response shapes.
