@@ -1,0 +1,92 @@
+{
+  "include": [
+    "docs/**/*.md",
+    "specs/**/*.md",
+    "README.md"
+  ],
+  "exclude": [
+    "**/target/**",
+    "**/dist/**",
+    "crates/metal/kernels/build/**",
+    "**/.claude/**"
+  ],
+  "rules": [
+    {
+      "path": "crates/metal/**/*.rs",
+      "merge_system_rule": true,
+      "rule": "Keep crates/metal strictly model-agnostic and shape-parameterized; flag any model-brand naming, wildcard dispatch tables, unsafe_code leaks, missing MTLSharedEvent/encoder barriers, or unpooled Objective-C/Metal I/O allocations."
+    },
+    {
+      "path": "crates/metal/kernels/**/*.metal",
+      "merge_system_rule": true,
+      "rule": "Enforce two-tier blast-radius isolation (never regress tuned FullResident or canonical GEMV/GEMM inner loops for one model shape without gating), kernel naming grammar, threadgroup SRAM occupancy cliffs, and explicit buffer barriers before indirect dispatches."
+    },
+    {
+      "path": "crates/models/blocks/**/*.rs",
+      "merge_system_rule": true,
+      "rule": "Preserve #![forbid(unsafe_code)], model-agnostic operator contracts, monotonic epoch-pinned slot eviction invariants, and checked arithmetic without panics on untrusted inputs."
+    },
+    {
+      "path": "crates/models/**/*.rs",
+      "merge_system_rule": true,
+      "rule": "Keep model-specific adapters and kernels isolated inside their owning model crate; flag weight-loading bounds errors, inaccurate resident/streamed memory accounting, KV/SWA/ShortConv rollback drift, and panics on malformed checkpoints."
+    },
+    {
+      "path": "crates/engine/**/*.rs",
+      "merge_system_rule": true,
+      "rule": "Flag violations of continuous batching lane isolation, LPM and radix prefix-cache reservation accounting, speculative rollback greedy parity, and startup-frozen hardware routing invariants."
+    },
+    {
+      "path": "crates/cache/**/*.rs",
+      "merge_system_rule": true,
+      "rule": "Flag violations of radix prefix-cache page refcounting, hot/cold admission bounds, TTL/eviction consistency, and zero-copy page reuse safety."
+    },
+    {
+      "path": "crates/sampling/**/*.rs",
+      "merge_system_rule": true,
+      "rule": "Preserve deterministic greedy argmax parity, logit transform ordering, and NaN/Inf finiteness guards."
+    },
+    {
+      "path": "crates/spec/**/*.rs",
+      "merge_system_rule": true,
+      "rule": "Preserve MemoryGate headroom enforcement, tree and chain verification acceptance invariants, and exact greedy token parity against target decode."
+    },
+    {
+      "path": "crates/vision/**/*.rs",
+      "merge_system_rule": true,
+      "rule": "Enforce header-only visual planning before pixel decode, image/frame limit refusals, and deterministic patch geometry bounds."
+    },
+    {
+      "path": "crates/server/**/*.rs",
+      "merge_system_rule": true,
+      "rule": "Preserve wire-frozen OpenAI and Anthropic API contracts, SSE streaming framing, request cancellation propagation, and bounded body validation."
+    },
+    {
+      "path": "crates/genie/**/*.rs",
+      "merge_system_rule": true,
+      "rule": "Preserve wire-frozen CLI flags and GENIE_* environment variable precedence, UMA-aware auto-context and residency budgeting, and explicit non-zero error reporting."
+    },
+    {
+      "path": "tools/**/*.py",
+      "merge_system_rule": true,
+      "rule": "Preserve cross-engine benchmark arm alignment labels, lossless converter quantization metadata, and deterministic unit test fixtures."
+    },
+    {
+      "path": ".github/workflows/**/*.yml",
+      "merge_system_rule": true,
+      "rule": "Maintain least-privilege permissions, pinned toolchains and actions, and safe pull_request_target handling without executing untrusted PR code."
+    },
+    {
+      "path": "docs/**/*.md",
+      "rule": "Check current source behavior, distinct CPU/GPU/benchmark evidence boundaries, valid relative links, and absence of local paths, credentials, or host identifiers."
+    },
+    {
+      "path": "specs/**/*.md",
+      "rule": "Check KEP structure and Status metadata, self-contained relative links, and absence of local paths, host identifiers, or stale planning placeholders."
+    },
+    {
+      "path": "README.md",
+      "rule": "Keep entry points, supported model matrix, CLI examples, and documentation links synchronized with current source."
+    }
+  ]
+}

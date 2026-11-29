@@ -1,0 +1,59 @@
+---
+name: genie-overview
+description: >-
+  Route Genie architecture, Rust workspace crate boundaries, Metal/ANE
+  execution paths, CLI/HTTP surfaces, and repository skill workflows to their
+  owning docs/, specs/, crates/, and tools/ entry points.
+---
+
+# Genie Overview
+
+Genie is a macOS inference engine for Apple Silicon shipped as a single self-contained Rust binary with embedded Metal kernel libraries (`genie.metallib` and `genie-mlp-fused.metallib`).
+
+## Architecture in Brief
+
+1. **CLI & API Ingress (`crates/genie`, `crates/server`)**: `genie serve` exposes OpenAI Models/Chat Completions/Responses and Anthropic Messages endpoints; `genie generate` runs deterministic greedy single-prompt continuation. Startup probes host UMA headroom to auto-size `--context`, hot prefix cache budget, and MoE expert residency.
+2. **Engine & Scheduling (`crates/engine`, `crates/cache`, `crates/spec`, `crates/sampling`, `crates/vision`)**: Iteration-level continuous batching (`1..=8`), Longest Prefix Match (LPM) scheduling, zero-copy radix prefix caching across UMA and optional NVMe cold tier, header-only visual planning, GPU logit sampling, and Roofline-scaled multi-lane speculative decoding (`DFlash2` and embedded `MTP`).
+3. **Model Implementations (`crates/models/*`)**: Model-agnostic reusable building blocks (`blocks`), hybrid Gated DeltaNet + full-attention dense/VLM models (`qwen3_5`), looped sparse-MoE + SWA/ShortConv models (`inkling2`), standalone speculative drafters (`dflash2`), and startup-calibrated Apple9 Neural Engine FFN co-prefill (`ane`).
+4. **Metal Runtime & Kernels (`crates/metal`)**: Model-agnostic device/encoder wrappers, chip-routed dispatch tables (`Apple7`–`Apple10+`, `Metal 3` & `Metal 4`), grouped sparse-MoE GEMV/GEMM and bounded `MoeSlotPool`, asynchronous `MTLIOCommandQueue` / `F_NOCACHE` `pread` shard transport, and `KvPagePool` / `KeepAliveController`.
+
+Read [README.md](../../../README.md), [AGENTS.md](../../../AGENTS.md), and the [Documentation Index](../../../docs/README.md) for user guides and architecture diagrams.
+
+## Workspace Crates & Tools
+
+| Crate / Tool | Directory | Responsibility |
+| --- | --- | --- |
+| `genie` | [crates/genie](../../../crates/genie/) | Unified CLI binary (`serve`, `generate`, `--version`), `GENIE_*` env mapping, HF Hub download, UMA auto-context and residency policy wiring |
+| `server` | [crates/server](../../../crates/server/) | OpenAI (`/v1/models`, `/v1/chat/completions`, `/v1/responses`) and Anthropic (`/v1/messages`, `/v1/messages/count_tokens`) HTTP/SSE server |
+| `engine` | [crates/engine](../../../crates/engine/) | Continuous batching scheduler, LPM queue ordering, resident adapters (`QwenResident`, `InklingResident`), `StartupEntryLog`, memory pressure guard |
+| `metal` | [crates/metal](../../../crates/metal/) | Model-agnostic Metal device/encoder/buffer runtime, embedded metallib loader, explicit linear/MoE dispatch matrices, `KvPagePool`, `MoeSlotPool`, `MetalIoTransport` / `PreadTransport` |
+| `cache` | [crates/cache](../../../crates/cache/) | Zero-copy radix prefix tree, hot UMA page accounting, TTL/LRU eviction, and optional Cold Tier NVMe store |
+| `sampling` | [crates/sampling](../../../crates/sampling/) | GPU/CPU logit transforms (`temperature`, `top-k`, `top-p`, `min-p`, penalties), deterministic greedy argmax, speculative `verify_match` |
+| `spec` | [crates/spec](../../../crates/spec/) | Speculative decoding policy (`Baseline -> Probe -> Decide`), `MemoryGate` headroom checks, prompt-lookup fallback, multi-lane verify bounds |
+| `vision` | [crates/vision](../../../crates/vision/) | Header-only image/frame-sequence visual planner, request admission limits, pixel decode cost checks |
+| `blocks` | [crates/models/blocks](../../../crates/models/blocks/) | `#![forbid(unsafe_code)]` reusable model primitives: `LoopSchedule`, UMA MoE residency planner, epoch-pinned scan-resistant `MoeLayerCache` |
+| `qwen3_5` | [crates/models/qwen3_5](../../../crates/models/qwen3_5/) | Hybrid Gated DeltaNet + full-attention text & M-RoPE VLM runtime, native `mtp.*` self-speculation, `uzu` RHT checkpoints |
+| `inkling2` | [crates/models/inkling2](../../../crates/models/inkling2/) | Looped sparse-MoE (`inkling2_loop`) + SWA/ShortConv + ViT runtime supporting both `FullResident` zero-copy mmap and `Streamed` NVMe expert pools |
+| `dflash2` | [crates/models/dflash2](../../../crates/models/dflash2/) | Standalone DFlash2 speculative drafter (`BF16` and `FP8` checkpoints) and hidden-state capture committer |
+| `ane` | [crates/models/ane](../../../crates/models/ane/) | Startup-calibrated Apple9+ Neural Engine FFN co-prefill lane (`--no-ane-accelerate` opt-out, pure GPU on Apple7/8 and sparse-MoE) |
+| `tools/verify` | [tools/verify](../../../tools/verify/) | Shipped Metal kernel verification runner (`make verify`) and S11 operator validation gate (`make verify gate`) |
+| `tools/convert` | [tools/convert](../../../tools/convert/) | Safetensors model quantization/conversion toolkit ([docs/convert.md](../../../docs/convert.md)) |
+| `tools/bench` | [tools/bench](../../../tools/bench/) | Cross-engine benchmark harness (`genie`, `llama.cpp`, `mlx-lm`, `uzu`, `splash`, `strata`; [docs/bench.md](../../../docs/bench.md)) |
+
+## Repository Skill Routing
+
+| Task | Repository Skill |
+| --- | --- |
+| Route Genie architecture, crates, docs, and skills | [genie-overview](SKILL.md) |
+| Read, write, tune, debug, or back-propagate Apple Silicon Metal kernels | [genie-metal-kernels-overview](../genie-metal-kernels-overview/SKILL.md) |
+| Onboard a new Hugging Face / MLX model architecture or speculator | [genie-model-bringup](../genie-model-bringup/SKILL.md) |
+| Review a branch or pull-request diff (`Standards` + `Spec`) | [genie-code-review](../genie-code-review/SKILL.md) |
+| File a GitHub issue or open a pull request | [genie-issue-pr](../genie-issue-pr/SKILL.md) |
+| Run explicit-only SemVer2 release preflight, packaging, tagging, or publication | [genie-release](../genie-release/SKILL.md) |
+
+## Contributor Invariants
+
+- Keep scheduling in `crates/engine`, model-agnostic device access and shape-parameterized kernels in `crates/metal`, and architecture-specific glue inside `crates/models/<model>/`.
+- Enforce `#![forbid(unsafe_code)]` across workspace crates (only checked, module-local FFI/Metal boundaries in `crates/metal` and `crates/models/ane` may opt back in).
+- Never mutate a tuned Metal kernel or dispatch cutoff in place for one model shape without shape-/tier-gating and `make verify` + benchmark regression evidence.
+- Keep CPU, mock, GPU, and benchmark evidence strictly distinct, and never commit local paths, credentials, host identifiers, or timestamps into repository prose.

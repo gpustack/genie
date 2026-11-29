@@ -73,6 +73,8 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Install converter test dependencies
+        run: python3 -m pip install -r tools/convert/requirements-dev.txt
       - name: Run converter and benchmark harness tests
         run: |
           make test convert

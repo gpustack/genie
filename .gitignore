@@ -6,8 +6,15 @@
 /target/
 **/target/
 
+# Rust binary targets under src/bin/ (override global ~/.gitignore `bin/` rules).
+!**/src/bin/
+!**/src/bin/**
+
 # Packaging artefacts. hack/package.sh writes them into dist/.
 /dist/
+
+# Unpacked synthetic Qwen3.5 GPU test fixture (stored compressed as .safetensors.gz).
+crates/models/qwen3_5/tests/data/fixture-q4/model-00001-of-00001-q4g64.safetensors
 
 # The raw records of a benchmark run. A run writes them here by default, and
 # a measurement is not a committed artefact.

@@ -1,0 +1,6 @@
+interface:
+  display_name: "Genie Release"
+  short_description: "Run explicit-only SemVer2 release verification and tagging for Genie"
+  default_prompt: "Run the Genie release preflight and verification checklist for version vX.Y.Z."
+policy:
+  allow_implicit_invocation: false
