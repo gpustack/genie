@@ -12,7 +12,7 @@ Add native Apple Silicon (Rust + Metal) inference support for the `hy_v4_flash` 
 ### Goals
 
 - Target users: Apple Silicon developers running `genie generate` and `genie serve` on Apple8 (M2 Ultra, 192 GiB UMA) and Apple10+ (M5 Max, 64–128 GiB UMA), plus Genie maintainers onboarding future sparse-MoE and MLA architectures.
-- Load `hy_v4_flash` MLX checkpoints (`Q8G64` trunk + `Q4G64` 512-expert `switch_mlp` + `F32` iHC/router/sinks + 0.61 GiB SigLIP2-400M vision tower + 0.44 GiB `dfly/` + 118 GiB `engram-store.json`) via zero-copy `mmap` with strict upfront validation.
+- Load `hy_v4_flash` MLX checkpoints (`Q8G64` trunk + `Q4G64` 512-expert `switch_mlp` + `F32` iHC/router/sinks + 0.61 GiB SigLIP2-400M vision tower + 0.47 GiB `dfly/` + 118 GiB `engram-store.json`) via zero-copy `mmap` with strict upfront validation.
 - Build strictly model-agnostic Metal primitives (`crates/metal`) and reusable CPU references/planners (`crates/models/blocks`) for Absorbed MLA, trailing interleaved RoPE/3D MRoPE, Compressed IndexPool (DSA), 4-stream iHC, Engram apply, and 512-expert `ClampedSwiGlu` MoE across Apple8 (`genie.metallib`) and Apple10+ (`genie-tensor.metallib`), with zero regressions to shipped `qwen3_5` and `inkling2` kernels.
 - Achieve `100.0%` greedy token agreement (`temp = 0`) against an independent FP64/Python reference across `M = 1` decode, batched prefill, DSA sparse regime (`> 2048` tokens), prefix-cache replay, `MoeSlotPool` streamed MoE, vision inputs, and `DFly2` speculative decoding.
 - Reach competitive Apple8 (M2 Ultra) throughput and memory footprint (`<= 90 GiB` resident UMA, zero JIT first-token stall, plain decode `>= 26 tok/s`, `DFly2` coding decode `>= 50 tok/s`) and compare directly against existing Apple Silicon runtimes.
@@ -27,7 +27,7 @@ Add native Apple Silicon (Rust + Metal) inference support for the `hy_v4_flash` 
 
 ## Proposal
 
-Deliver end-to-end `hy_v4_flash` multimodal and `DFly2` inference in Genie while keeping `crates/metal` and `crates/models/blocks` model-agnostic and isolating `hy_v4_flash` orchestration inside `crates/models/hy4_flash`. Keep Engram lookups split cleanly across CPU (token mapping, deterministic N-gram hashing, bounded Clock LRU, async `F_NOCACHE` `pread` from `engrams/*.safetensors`) and GPU (per-head RMSNorm, 5 `Q8G64` projections, and 4-stream iHC residual gating). Reuse `KvPagePool`, `RadixCache`, `MoeSlotPool`, `MetalIoTransport`, `crates/spec`, and `crates/vision` wherever contracts align.
+Deliver end-to-end `hy_v4_flash` multimodal and `DFly2` inference in Genie while keeping `crates/metal` and `crates/models/blocks` model-agnostic and isolating `hy_v4_flash` orchestration inside `crates/models/hy4_flash`. Keep Engram lookups split cleanly across CPU (token mapping, deterministic N-gram hashing, bounded host-RAM LRU cache, parallel `F_NOCACHE` `pread` from `engrams/*.safetensors`) and GPU (per-head RMSNorm, 5 `Q8G64` projections, and 4-stream iHC residual gating). Reuse `MoeSlotPool`, `MetalIoTransport`, `crates/spec`, and `crates/vision` alongside a dedicated host-RAM `Hy4PrefixCache` for compressed MLA/SWA/DSA checkpoints.
 
 ### User Stories
 
@@ -238,7 +238,9 @@ pub fn encode_mla_attend_causal(
 - Remote Apple8 (`Apple M2 Ultra`, 192 GiB UMA) on `inferencerlabs/Hy4-flash-MLX-Q4s` (84.84 GiB GPU weights + 0.47 GiB `dfly/` + 118 GiB NVMe Engram):
   - Layer-by-layer parity (42 layers vs MLX reference): `min_engram_cos = 1.000000`, `min_mlp_cos = 0.999994`, 41-layer 512E top-16 router match `656/656` (`100.0%`).
   - Plain decode & prefill: `M=1` short-context decode `26.72 -> 26.91 tok/s` (`37.16 ms/tok` post Split-K iHC), sparse `pos = 2587` (`> 2048` DSA) `26.45 tok/s`, 2048-token prefill `403.4 tok/s`, prefix-cache TTFT speedup `14.08×` (`389.1 ms` vs `5476.7 ms`), RSS `85.98–86.45 GiB` (`0` swaps); `genie serve --no-speculative` (`ctx = 8192`) 500-tok coding `23.32 tok/s` (`no_think`) / `24.87 tok/s` (`think`), RSS `86.01 GiB`.
-  - `DFly2` Tree-8 (`genie serve`, `ctx = 8192`, 500-tok coding): **`42.74 tok/s`** post-TTFT (`40.95 tok/s` wall, `1.83×` over plain, `tau = 4.71`, `avg_draft_ms = 7.62 ms`, `avg_verify_ms = 102.46 ms`, `100.0%` byte-for-byte greedy parity across 500-tok `no_think`, 500-tok `think`, and 2-lane concurrent serve), RSS `86.47 GiB` (`+0.46 GiB`).
+  - `DFly2` Tree-8 (`genie serve`):
+    - Initial T7 bring-up (`ctx = 8192`, 500-tok coding): `42.74 tok/s` post-TTFT (`40.95 tok/s` wall, `tau = 4.71`, `avg_verify_ms = 102.46 ms`, `100.0%` greedy parity), RSS `86.47 GiB`.
+    - Post-optimization Apple8 verify (`q8_matmul_skinny_f16_*`, `moe_gemv_w2_q4_qw_bf16_r8`, `mla_vup_gate_q8_mma`, `QD=16` `EngramPreadPool` + `flush_nonblocking`, `256 MiB` split-W13 staging, 100%-hit zero-scatter fast path, `hy4_prefill_chunk_rows` `2048` for streamed MoE, `Hy4PrefixCache` ancestor superseding): short-context verify wall `54.4–73.6 ms` (`<= 80 ms` target met), `Plain` serve `29.23 tok/s`, and 8-turn AgentX coding sessions (`ctx = 16384`) at **`63.11 tok/s`** (`FullResident + DFly2`, `86.94 GiB` RSS, beating the `>= 50 tok/s` target), **`37.52 tok/s`** (`48G` streamed + `DFly2`, `0` decode staging drains), **`24.53 tok/s`** (`32G` streamed + `DFly2`, `19.20 GB/s` NVMe), and `2.79×` faster `c = 2` prefill scan I/O (`120.9 s -> 43.3 s`, `-98.8%` staging drains).
   - Multimodal E2E (`genie generate --image`, 224×224 -> 256×256 grid): accurate visual grounding with `DFly2` active (`tau = 3.83`), peak RSS `87.33 GiB`.
   - Cross-runtime baseline: raw Python MLX `18.43 tok/s` plain / `7.19 tok/s` sparse; Inferencer M3 Ultra `~26.5 tok/s` plain (`~85.8 GiB`) / `~58 tok/s` DFly (`~86.2 GiB`).
 

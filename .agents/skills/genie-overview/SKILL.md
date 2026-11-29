@@ -8,14 +8,14 @@ description: >-
 
 # Genie Overview
 
-Genie is a macOS inference engine for Apple Silicon shipped as a single self-contained Rust binary with embedded Metal kernel libraries (`genie.metallib` and `genie-mlp-fused.metallib`).
+Genie is a macOS inference engine for Apple Silicon shipped as a single self-contained Rust binary with embedded Metal kernel libraries (`genie.metallib`, `genie-tensor.metallib`, and `genie-mlp-fused.metallib`).
 
 ## Architecture in Brief
 
-1. **CLI & API Ingress (`crates/genie`, `crates/server`)**: `genie serve` exposes OpenAI Models/Chat Completions/Responses and Anthropic Messages endpoints; `genie generate` runs deterministic greedy single-prompt continuation. Startup probes host UMA headroom to auto-size `--context`, hot prefix cache budget, and MoE expert residency.
-2. **Engine & Scheduling (`crates/engine`, `crates/cache`, `crates/spec`, `crates/sampling`, `crates/vision`)**: Iteration-level continuous batching (`1..=8`), Longest Prefix Match (LPM) scheduling, zero-copy radix prefix caching across UMA and optional NVMe cold tier, header-only visual planning, GPU logit sampling, and Roofline-scaled multi-lane speculative decoding (`DFlash2` and embedded `MTP`).
-3. **Model Implementations (`crates/models/*`)**: Model-agnostic reusable building blocks (`blocks`), hybrid Gated DeltaNet + full-attention dense/VLM models (`qwen3_5`), looped sparse-MoE + SWA/ShortConv models (`inkling2`), standalone speculative drafters (`dflash2`), and startup-calibrated Apple9 Neural Engine FFN co-prefill (`ane`).
-4. **Metal Runtime & Kernels (`crates/metal`)**: Model-agnostic device/encoder wrappers, chip-routed dispatch tables (`Apple7`–`Apple10+`, `Metal 3` & `Metal 4`), grouped sparse-MoE GEMV/GEMM and bounded `MoeSlotPool`, asynchronous `MTLIOCommandQueue` / `F_NOCACHE` `pread` shard transport, and `KvPagePool` / `KeepAliveController`.
+1. **CLI & API Ingress (`crates/genie`, `crates/server`)**: `genie serve` exposes OpenAI Models/Chat Completions/Responses and Anthropic Messages endpoints; `genie generate` runs deterministic greedy single-prompt continuation (and native `--image` inference for `hy_v4_flash`). Startup probes host UMA headroom to auto-size `--context`, hot prefix cache budget, and MoE expert residency.
+2. **Engine & Scheduling (`crates/engine`, `crates/cache`, `crates/spec`, `crates/sampling`, `crates/vision`)**: Iteration-level continuous batching (`1..=8`), Longest Prefix Match (LPM) scheduling, zero-copy radix prefix caching across UMA and optional NVMe cold tier (plus host-RAM compressed checkpoint caching for `hy_v4_flash`), header-only visual planning, GPU logit sampling, and Roofline-scaled multi-lane speculative decoding (`DFlash2`, bundled `DFly2`, and embedded `MTP`).
+3. **Model Implementations (`crates/models/*`)**: Model-agnostic reusable building blocks (`blocks`), hybrid Gated DeltaNet + full-attention dense/VLM models (`qwen3_5`), looped sparse-MoE + SWA/ShortConv models (`inkling2`), 512-expert LatentMoE + MLA/DSA/SWA + iHC/Engram + SigLIP2 multimodal models (`hy4_flash`), standalone speculative drafters (`dflash2`), and startup-calibrated Apple9 Neural Engine FFN co-prefill (`ane`).
+4. **Metal Runtime & Kernels (`crates/metal`)**: Model-agnostic device/encoder wrappers, chip-routed dispatch tables (`Apple7`–`Apple10+`, `Metal 3` & `Metal 4`), absorbed MLA & DSA IndexPool, 4-stream iHC/Engram apply, grouped sparse-MoE GEMV/GEMM and bounded `MoeSlotPool`, asynchronous `MTLIOCommandQueue` / `F_NOCACHE` `pread` shard transport, and `KvPagePool` / `KeepAliveController`.
 
 Read [README.md](../../../README.md), [AGENTS.md](../../../AGENTS.md), and the [Documentation Index](../../../docs/README.md) for user guides and architecture diagrams.
 
@@ -25,15 +25,16 @@ Read [README.md](../../../README.md), [AGENTS.md](../../../AGENTS.md), and the [
 | --- | --- | --- |
 | `genie` | [crates/genie](../../../crates/genie/) | Unified CLI binary (`serve`, `generate`, `--version`), `GENIE_*` env mapping, HF Hub download, UMA auto-context and residency policy wiring |
 | `server` | [crates/server](../../../crates/server/) | OpenAI (`/v1/models`, `/v1/chat/completions`, `/v1/responses`) and Anthropic (`/v1/messages`, `/v1/messages/count_tokens`) HTTP/SSE server |
-| `engine` | [crates/engine](../../../crates/engine/) | Continuous batching scheduler, LPM queue ordering, resident adapters (`QwenResident`, `InklingResident`), `StartupEntryLog`, memory pressure guard |
-| `metal` | [crates/metal](../../../crates/metal/) | Model-agnostic Metal device/encoder/buffer runtime, embedded metallib loader, explicit linear/MoE dispatch matrices, `KvPagePool`, `MoeSlotPool`, `MetalIoTransport` / `PreadTransport` |
+| `engine` | [crates/engine](../../../crates/engine/) | Continuous batching scheduler, LPM queue ordering, resident adapters (`QwenResident`, `InklingResident`, `Hy4FlashResident`), `StartupEntryLog`, memory pressure guard |
+| `metal` | [crates/metal](../../../crates/metal/) | Model-agnostic Metal device/encoder/buffer runtime, embedded metallib loader, explicit linear/MLA/MoE dispatch matrices, `KvPagePool`, `MoeSlotPool`, `MetalIoTransport` / `PreadTransport` |
 | `cache` | [crates/cache](../../../crates/cache/) | Zero-copy radix prefix tree, hot UMA page accounting, TTL/LRU eviction, and optional Cold Tier NVMe store |
 | `sampling` | [crates/sampling](../../../crates/sampling/) | GPU/CPU logit transforms (`temperature`, `top-k`, `top-p`, `min-p`, penalties), deterministic greedy argmax, speculative `verify_match` |
 | `spec` | [crates/spec](../../../crates/spec/) | Speculative decoding policy (`Baseline -> Probe -> Decide`), `MemoryGate` headroom checks, prompt-lookup fallback, multi-lane verify bounds |
 | `vision` | [crates/vision](../../../crates/vision/) | Header-only image/frame-sequence visual planner, request admission limits, pixel decode cost checks |
-| `blocks` | [crates/models/blocks](../../../crates/models/blocks/) | `#![forbid(unsafe_code)]` reusable model primitives: `LoopSchedule`, UMA MoE residency planner, epoch-pinned scan-resistant `MoeLayerCache` |
+| `blocks` | [crates/models/blocks](../../../crates/models/blocks/) | `#![forbid(unsafe_code)]` reusable model primitives: `LoopSchedule`, UMA MoE residency planner, epoch-pinned scan-resistant `MoeLayerCache`, 4-stream `ihc`, and `engram` hashing/cache references |
 | `qwen3_5` | [crates/models/qwen3_5](../../../crates/models/qwen3_5/) | Hybrid Gated DeltaNet + full-attention text & M-RoPE VLM runtime, native `mtp.*` self-speculation, `uzu` RHT checkpoints |
 | `inkling2` | [crates/models/inkling2](../../../crates/models/inkling2/) | Looped sparse-MoE (`inkling2_loop`) + SWA/ShortConv + ViT runtime supporting both `FullResident` zero-copy mmap and `Streamed` NVMe expert pools |
+| `hy4_flash` | [crates/models/hy4_flash](../../../crates/models/hy4_flash/) | 512-expert LatentMoE (`hy_v4_flash`) + MLA/DSA/SWA + 4-stream iHC + NVMe-streamed Engram + SigLIP2-400M vision + bundled `DFly2` speculative drafter runtime |
 | `dflash2` | [crates/models/dflash2](../../../crates/models/dflash2/) | Standalone DFlash2 speculative drafter (`BF16` and `FP8` checkpoints) and hidden-state capture committer |
 | `ane` | [crates/models/ane](../../../crates/models/ane/) | Startup-calibrated Apple9+ Neural Engine FFN co-prefill lane (`--no-ane-accelerate` opt-out, pure GPU on Apple7/8 and sparse-MoE) |
 | `tools/verify` | [tools/verify](../../../tools/verify/) | Shipped Metal kernel verification runner (`make verify`) and S11 operator validation gate (`make verify gate`) |
