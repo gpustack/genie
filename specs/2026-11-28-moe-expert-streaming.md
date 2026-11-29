@@ -267,7 +267,7 @@ Environment: local Apple M5 Max (`apple10 / metal4`, 64 GiB UMA) for development
       Acceptance: Add pure `DiskByteSpan` (`shard_index`, `file_offset`, `byte_len`), `ExpertTensorSpans`, and `ExpertDiskIndex` to `Inkling2Weights` (no dependency on `metal::io`), indexing every routed expert `(layer, expert_id)` with per-tensor `shard_index` for `w13` (both fused `[E, 2*I, D]` and split `gate_proj`/`up_proj` `[E, I, D]`, including cross-shard layers and unaligned offsets) and `w2` (`[E, D, I]`) across `Q4G64`, `Q5G64`, `Q6G64`, `Q8G64`, `BF16`, and `F32`, plus `total_routed_expert_bytes()`, `non_expert_weight_bytes()`, and `max_split_expert_staging_bytes()`. Validate spans against shard file lengths without reading expert payloads; unit tests cover fused, split, cross-shard unaligned offsets, and truncated-span rejection.
       Verify: `cargo test -p inkling2 weights`
 
-- [ ] **T4 · Model-agnostic `MoeSlotPool`, wave-scatter, and split-interleave Metal kernels**
+- [x] **T4 · Model-agnostic `MoeSlotPool`, wave-scatter, and split-interleave Metal kernels**
       Blocked by: T2
       Owns: `crates/metal/src/nn/moe_pool.rs`, `crates/metal/src/nn.rs`, `crates/metal/src/nn/loop_ops.rs`, `crates/metal/src/nn/moe.rs`, `crates/metal/src/metallib.rs`, `crates/metal/src/attribution.rs`, `crates/metal/kernels/nn_moe_grouped.metal`, `crates/metal/tests/test_inkling2_kernels.rs`
       Gate: review

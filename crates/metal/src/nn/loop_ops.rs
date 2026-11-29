@@ -95,6 +95,12 @@ pub const ATTN_RELPOS_PAGED_BF16_KV_GQA_SPLIT_B8_KERNEL: &str =
     "attn_relpos_paged_bf16_kv_gqa_split_b8";
 /// Split-KV partial merge + sinks + sigmoid gate (`nn_loop_ops.metal`).
 pub const ATTN_RELPOS_BF16_KV_REDUCE_KERNEL: &str = "attn_relpos_bf16_kv_reduce";
+/// Predicated partial-wave `FP32` `expert_y` scatter into canonical `[total_assign, hidden_size]` (`nn_moe_grouped.metal`).
+pub const MOE_SCATTER_WAVE_Y_F32_KERNEL: &str = "moe_scatter_wave_y_f32";
+/// Predicated partial-wave `BF16` `expert_y` scatter into canonical `[total_assign, hidden_size]` (`nn_moe_grouped.metal`).
+pub const MOE_SCATTER_WAVE_Y_BF16_KERNEL: &str = "moe_scatter_wave_y_bf16";
+/// Staged split `gate`/`up` (`u16` row elements) interleave into `pool.w13` slots (`nn_moe_grouped.metal`).
+pub const MOE_INTERLEAVE_W13_SLOTS_KERNEL: &str = "moe_interleave_w13_slots";
 
 /// Attention feature bitmask flags matching `nn_loop_ops.metal`.
 pub const ATTN_FLAG_SINKS: u32 = 1 << 0;
@@ -225,6 +231,9 @@ pub fn required_loop_ops_kernels() -> Vec<&'static str> {
         ATTN_RELPOS_PAGED_BF16_KV_GQA_SPLIT_KERNEL,
         ATTN_RELPOS_PAGED_BF16_KV_SG4_HD128_KERNEL,
         ATTN_RELPOS_PAGED_BF16_KV_GQA_SPLIT_B8_KERNEL,
+        MOE_SCATTER_WAVE_Y_F32_KERNEL,
+        MOE_SCATTER_WAVE_Y_BF16_KERNEL,
+        MOE_INTERLEAVE_W13_SLOTS_KERNEL,
     ] {
         if !names.contains(&extra) {
             names.push(extra);

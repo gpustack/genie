@@ -32,6 +32,7 @@ mod keepalive;
 pub mod linear_dispatch;
 pub mod loop_ops;
 pub mod moe;
+pub mod moe_pool;
 pub mod quant_tensor;
 pub mod relpos_prefill;
 mod roofline;
@@ -982,6 +983,9 @@ impl Device {
             for &name in relpos_prefill::MOE_TENSOR_KERNELS.iter().chain(&[
                 relpos_prefill::MOE_SCAN_4B_KERNEL,
                 relpos_prefill::MOE_COMBINE_TOPK_BF16_KERNEL,
+                loop_ops::MOE_SCATTER_WAVE_Y_F32_KERNEL,
+                loop_ops::MOE_SCATTER_WAVE_Y_BF16_KERNEL,
+                loop_ops::MOE_INTERLEAVE_W13_SLOTS_KERNEL,
                 F32_TO_I8_G64_KERNEL,
                 BF16_TO_I8_G64_KERNEL,
             ]) {
