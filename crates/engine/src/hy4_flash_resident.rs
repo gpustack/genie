@@ -13,13 +13,20 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hy4_flash::{
+    build_hy4_mrope_positions, discover_dfly2_dir, expand_image_placeholders,
+    prepare_encoded_image, Dfly2Discovery, Dfly2DraftOptions, Dfly2DraftTree, Dfly2Drafter,
     Hy4ChatMessage, Hy4ChatRenderOptions, Hy4ChatTemplate, Hy4Checkpoint, Hy4Config, Hy4FlashModel,
-    Hy4GenerationConfig, Hy4ModelError, Hy4OpenOptions, Hy4Session, Hy4Tokenizer, MODEL_TYPE,
-    TOK_HY_END, TOK_HY_PAD, TOK_THINK_BEGIN, TOK_THINK_END,
+    Hy4GenerationConfig, Hy4ImageGrid, Hy4ImagePlaceholderGrid, Hy4ModelError, Hy4MropePositions,
+    Hy4MultimodalInput, Hy4OpenOptions, Hy4Session, Hy4Tokenizer, Hy4VerifyCommit, Hy4VerifyLane,
+    Hy4VisionConfig, Hy4VisionSpecialTokens, PreparedHy4Image, DEFAULT_MAX_PIXELS,
+    DEFAULT_MIN_PIXELS, MODEL_TYPE, TOK_HY_END, TOK_HY_PAD, TOK_THINK_BEGIN, TOK_THINK_END,
 };
-use metal::nn::GpuError;
+use metal::nn::mla::MAX_MLA_TREE_NODES;
+use metal::nn::{Buffer, GpuError};
 use sampling::Sampler;
 use serde_json::{json, Value as JsonValue};
+use spec::gate::{DeviceReport, GateBytes, MemoryGate, SPEC_FORCE_ENV};
+use spec::verify_budget::{LaneVerifyInput, VerifyBudget, VerifyBudgetConfig, VerifyCostRegime};
 
 use crate::config::{EngineConfig, EngineOpenOptions};
 use crate::engine::{ContinuousIntake, Job, PrefixAffinity, Resident};
@@ -28,7 +35,8 @@ use crate::info::EngineInfo;
 use crate::memory_guard::{MemoryGuard, MemoryPressureSource};
 use crate::prefix_cache::PrefixCacheConfig;
 use crate::request::{
-    ContentPart, GenerationRequest, Message, Role, ToolChoice, REASONING_EFFORTS,
+    ContentPart, GenerationRequest, Message, Role, ToolChoice, VisualKind, VisualSource,
+    REASONING_EFFORTS,
 };
 use crate::sampling::{
     SamplingOverrides, SamplingParams, SamplingResolution, SUFFIX_REPETITION_ALL,
@@ -39,7 +47,10 @@ use crate::thinking::{ThinkingBoundary, ThinkingBudgetState, ThinkingStepOutcome
 const CONFIG_FILE: &str = "config.json";
 const TOKENIZER_FILE: &str = "tokenizer.json";
 const GENERATION_CONFIG_FILE: &str = "generation_config.json";
-const DFLY_SUBDIR: &str = "dfly";
+
+/// Optional diagnostic env var (`GENIE_SPEC_STATS=1`) that prints per-request `DFly2`
+/// acceptance (`tau`), draft latency, and verify latency to stderr.
+const SPEC_STATS_ENV: &str = "GENIE_SPEC_STATS";
 
 /// Interleaved prefill chunk size when decode lanes are actively running,
 /// bounding streaming inter-token latency (ITL).
@@ -561,19 +572,81 @@ fn resolve_hy4_reasoning_effort(request: &GenerationRequest) -> Option<String> {
     }
 }
 
-fn lower_hy4_message(message: &Message) -> Result<Hy4ChatMessage, GenerationError> {
-    let mut text = String::new();
-    for part in message.content.parts() {
-        match part {
-            ContentPart::Text(t) => text.push_str(t.as_str()),
-            ContentPart::Visual(_) => {
-                return Err(GenerationError::Unsupported(
-                    "Hy4-flash visual inputs require the SigLIP2 vision tower (not wired yet)"
-                        .to_string(),
-                ));
+struct RenderedHy4Prompt {
+    tokens: Vec<u32>,
+    is_chat: bool,
+    prepared_images: Vec<PreparedHy4Image>,
+    mrope: Option<Hy4MropePositions>,
+}
+
+fn request_has_visuals(request: &GenerationRequest) -> bool {
+    request
+        .messages
+        .iter()
+        .any(|m| m.content.visuals().next().is_some())
+}
+
+fn lower_hy4_message(
+    message: &Message,
+    vision_config: Option<&Hy4VisionConfig>,
+    prepared_images: &mut Vec<PreparedHy4Image>,
+) -> Result<Hy4ChatMessage, GenerationError> {
+    let has_visuals = message.content.visuals().next().is_some();
+    let content = if !has_visuals {
+        let mut text = String::new();
+        for part in message.content.parts() {
+            if let ContentPart::Text(t) = part {
+                text.push_str(t.as_str());
             }
         }
-    }
+        JsonValue::String(text)
+    } else {
+        let vc = vision_config.ok_or_else(|| {
+            GenerationError::Unsupported(
+                "Hy4-flash checkpoint does not include a vision tower".to_string(),
+            )
+        })?;
+        let mut items = Vec::with_capacity(message.content.parts().len());
+        for part in message.content.parts() {
+            match part {
+                ContentPart::Text(t) => {
+                    if !t.as_str().is_empty() {
+                        items.push(json!({"type": "text", "text": t.as_str()}));
+                    }
+                }
+                ContentPart::Visual(visual) => {
+                    if visual.kind != VisualKind::Image {
+                        return Err(GenerationError::Unsupported(
+                            "Hy4-flash currently supports image inputs only (video frame sequences are not supported)"
+                                .to_string(),
+                        ));
+                    }
+                    if visual.frames.len() != 1 {
+                        return Err(invalid(format!(
+                            "image visual part must contain exactly 1 frame, got {}",
+                            visual.frames.len()
+                        )));
+                    }
+                    let bytes = match &visual.frames[0].source {
+                        VisualSource::Inline(bytes) => bytes.as_slice(),
+                        VisualSource::Reference(name) => {
+                            return Err(GenerationError::Unsupported(format!(
+                                "unresolved external image reference '{name}' cannot be fetched by the engine"
+                            )));
+                        }
+                    };
+                    let prepared =
+                        prepare_encoded_image(vc, bytes, DEFAULT_MIN_PIXELS, DEFAULT_MAX_PIXELS)
+                            .map_err(|err| {
+                                invalid(format!("cannot decode/preprocess image: {err}"))
+                            })?;
+                    prepared_images.push(prepared);
+                    items.push(json!({"type": "image"}));
+                }
+            }
+        }
+        JsonValue::Array(items)
+    };
 
     let tool_calls = if message.tool_calls.is_empty() {
         None
@@ -598,7 +671,7 @@ fn lower_hy4_message(message: &Message) -> Result<Hy4ChatMessage, GenerationErro
 
     Ok(Hy4ChatMessage {
         role: Role::as_str(message.role).to_string(),
-        content: JsonValue::String(text),
+        content,
         reasoning_content: message.reasoning_content.clone(),
         tool_calls,
         tool_call_id: message.tool_call_id.clone(),
@@ -608,8 +681,10 @@ fn lower_hy4_message(message: &Message) -> Result<Hy4ChatMessage, GenerationErro
 fn render_hy4_prompt_tokens(
     tokenizer: &Hy4Tokenizer,
     template: Option<&Hy4ChatTemplate>,
+    vision_config: Option<&Hy4VisionConfig>,
+    vision_special: &Hy4VisionSpecialTokens,
     request: &GenerationRequest,
-) -> Result<(Vec<u32>, bool), GenerationError> {
+) -> Result<RenderedHy4Prompt, GenerationError> {
     if let Some(raw_prompt) = &request.prompt {
         let ids = tokenizer
             .encode(raw_prompt)
@@ -617,7 +692,12 @@ fn render_hy4_prompt_tokens(
         if ids.is_empty() {
             return Err(invalid("tokenized prompt is empty"));
         }
-        return Ok((ids, false));
+        return Ok(RenderedHy4Prompt {
+            tokens: ids,
+            is_chat: false,
+            prepared_images: Vec::new(),
+            mrope: None,
+        });
     }
 
     let tpl = template.ok_or_else(|| {
@@ -627,9 +707,10 @@ fn render_hy4_prompt_tokens(
         )
     })?;
 
+    let mut prepared_images = Vec::new();
     let mut lowered = Vec::with_capacity(request.messages.len());
     for msg in &request.messages {
-        lowered.push(lower_hy4_message(msg)?);
+        lowered.push(lower_hy4_message(msg, vision_config, &mut prepared_images)?);
     }
 
     let tools = if matches!(request.tool_choice, Some(ToolChoice::None)) {
@@ -648,13 +729,64 @@ fn render_hy4_prompt_tokens(
     let rendered = tpl
         .render(&lowered, &render_opts)
         .map_err(|err| invalid(format!("chat template error: {err}")))?;
+
+    let expanded = if prepared_images.is_empty() {
+        rendered
+    } else {
+        let placeholder_grids: Vec<Hy4ImagePlaceholderGrid> = prepared_images
+            .iter()
+            .map(|img| Hy4ImagePlaceholderGrid {
+                merged_height: img.grid.merged_h,
+                merged_width: img.grid.merged_w,
+                include_newline: vision_special.image_newline.is_some(),
+            })
+            .collect();
+        expand_image_placeholders(&rendered, &placeholder_grids)
+            .map_err(|err| invalid(format!("cannot expand image placeholders: {err}")))?
+    };
+
     let ids = tokenizer
-        .encode(&rendered)
+        .encode(&expanded)
         .map_err(|err| invalid(format!("cannot tokenize rendered chat prompt: {err}")))?;
     if ids.is_empty() {
         return Err(invalid("rendered chat prompt produced zero tokens"));
     }
-    Ok((ids, true))
+
+    let mrope = if prepared_images.is_empty() {
+        None
+    } else {
+        let grids: Vec<Hy4ImageGrid> = prepared_images.iter().map(|img| img.grid).collect();
+        let image_token_id = vision_special
+            .image_pad
+            .unwrap_or(hy4_flash::DEFAULT_IMAGE_TOKEN_ID);
+        let pos =
+            build_hy4_mrope_positions(&ids, image_token_id, vision_special.image_newline, &grids)
+                .map_err(|err| invalid(format!("cannot build 3D MRoPE positions: {err}")))?;
+        Some(pos)
+    };
+
+    Ok(RenderedHy4Prompt {
+        tokens: ids,
+        is_chat: true,
+        prepared_images,
+        mrope,
+    })
+}
+
+struct PrefillingHy4Multimodal {
+    mrope: Hy4MropePositions,
+    visual_embeddings: Buffer,
+}
+
+#[derive(Default)]
+struct LaneSpecStats {
+    steps: usize,
+    branched_steps: usize,
+    drafted_tokens: usize,
+    accepted_draft_tokens: usize,
+    emitted_tokens: usize,
+    draft_ms: f64,
+    verify_ms: f64,
 }
 
 struct PrefillingHy4Job {
@@ -662,6 +794,7 @@ struct PrefillingHy4Job {
     session: Hy4Session,
     sampler: Sampler,
     prompt_tokens: Vec<u32>,
+    multimodal: Option<PrefillingHy4Multimodal>,
     cursor: usize,
     cached_tokens: usize,
     cache_creation_tokens: usize,
@@ -685,14 +818,29 @@ struct ActiveHy4Lane {
     max_new_tokens: Option<usize>,
     streamer: Hy4TextStreamer,
     thinking_budget: Option<ThinkingBudgetState>,
+    spec_stats: LaneSpecStats,
     #[cfg(feature = "acceptance")]
     emitted_ids: Vec<u32>,
+}
+
+struct Hy4SpecRuntime {
+    drafter: Dfly2Drafter,
+    budget: VerifyBudget,
+    enable_tree: bool,
+    shortlist_size: usize,
+    early_cut: f32,
+    min_proposals: usize,
+    max_proposals_cap: usize,
+    log_stats: bool,
 }
 
 pub(crate) struct Hy4FlashResident {
     tokenizer: Hy4Tokenizer,
     template: Option<Hy4ChatTemplate>,
     model: Hy4FlashModel,
+    vision_config: Option<Hy4VisionConfig>,
+    vision_special: Hy4VisionSpecialTokens,
+    spec_rt: Option<Hy4SpecRuntime>,
     free_sessions: Vec<Hy4Session>,
     free_samplers: Vec<Sampler>,
     prefix_cache: Option<Mutex<Hy4PrefixCache>>,
@@ -788,15 +936,6 @@ pub(crate) fn load_hy4_flash_resident(
         .unwrap_or_default();
     let thinking_boundary = ThinkingBoundary::from_hy4_flash(open_id, close_id, close_inject);
 
-    if let Some(scfg) = &config.speculative {
-        if scfg.enablement != spec::Enablement::Disabled && !scfg.fail_open {
-            return Err(EngineError::InvalidConfig(format!(
-                "external DFlash2 drafter {} is incompatible with Hy4-flash (use embedded dfly2 when supported or --no-speculative)",
-                scfg.drafter.display()
-            )));
-        }
-    }
-
     let max_lanes = config
         .max_concurrency
         .clamp(1, metal::nn::loop_ops::MAX_MOE_INDIRECT_GEMV_TOKENS);
@@ -819,11 +958,31 @@ pub(crate) fn load_hy4_flash_resident(
         other => EngineError::Model(other.to_string()),
     })?;
 
-    let initial_session = model
+    let mut initial_session = model
         .new_session()
         .map_err(|err| EngineError::Device(err.to_string()))?;
     let initial_sampler = Sampler::new(model.device(), vocab_size)
         .map_err(|err| EngineError::Device(err.to_string()))?;
+
+    // Fail-open `DFly2` speculative drafter discovery + UMA memory gate.
+    let (spec_rt, speculative_summary) = init_hy4_dfly2_runtime(
+        directory,
+        config,
+        options,
+        &hy4_cfg,
+        &model,
+        &initial_session,
+        max_lanes,
+    )?;
+    if let Some(ref rt) = spec_rt {
+        initial_session
+            .enable_dfly_capture(
+                model.device(),
+                rt.drafter.target_index_layers(),
+                hy4_cfg.text.indexer_topk(),
+            )
+            .map_err(|err| EngineError::Device(err.to_string()))?;
+    }
 
     if config.gpu_keepalive {
         model
@@ -862,13 +1021,6 @@ pub(crate) fn load_hy4_flash_resident(
         device_name: model.device().name().to_string(),
     };
 
-    let spec_reason = if options.disable_speculative {
-        "disabled (--no-speculative)"
-    } else if directory.join(DFLY_SUBDIR).is_dir() {
-        "dfly2 inactive"
-    } else {
-        "no drafter"
-    };
     let prefix_cache_summary = match &config.prefix_cache {
         Some(pcfg) => crate::startup_log::PrefixCacheSummary::On {
             page_size: pcfg.page_size,
@@ -894,17 +1046,21 @@ pub(crate) fn load_hy4_flash_resident(
         experts: Some(
             crate::startup_log::ExpertResidencySummary::from_residency_plan(model.residency_plan()),
         ),
-        speculative: crate::startup_log::SpeculativeSummary::Off {
-            reason: spec_reason.to_string(),
-        },
+        speculative: speculative_summary,
         prefix_cache: prefix_cache_summary,
     }
     .emit();
+
+    let vision_special = Hy4VisionSpecialTokens::from_config(&hy4_cfg);
+    let vision_config = hy4_cfg.vision.clone();
 
     Ok(Hy4FlashResident {
         tokenizer,
         template,
         model,
+        vision_config,
+        vision_special,
+        spec_rt,
         free_sessions: vec![initial_session],
         free_samplers: vec![initial_sampler],
         prefix_cache,
@@ -920,13 +1076,200 @@ pub(crate) fn load_hy4_flash_resident(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn init_hy4_dfly2_runtime(
+    directory: &Path,
+    config: &EngineConfig,
+    options: EngineOpenOptions,
+    hy4_cfg: &Hy4Config,
+    model: &Hy4FlashModel,
+    initial_session: &Hy4Session,
+    max_lanes: usize,
+) -> Result<
+    (
+        Option<Hy4SpecRuntime>,
+        crate::startup_log::SpeculativeSummary,
+    ),
+    EngineError,
+> {
+    if options.disable_speculative {
+        return Ok((
+            None,
+            crate::startup_log::SpeculativeSummary::Off {
+                reason: "disabled (--no-speculative)".to_string(),
+            },
+        ));
+    }
+
+    let (probe_root, fail_open, min_proposals, max_proposals_override, confidence_override) =
+        match &config.speculative {
+            Some(scfg) => {
+                if scfg.enablement == spec::Enablement::Disabled {
+                    return Ok((
+                        None,
+                        crate::startup_log::SpeculativeSummary::Off {
+                            reason: "disabled".to_string(),
+                        },
+                    ));
+                }
+                (
+                    scfg.drafter.as_path(),
+                    scfg.fail_open,
+                    scfg.min_proposals.max(1),
+                    scfg.max_proposals,
+                    scfg.confidence_threshold,
+                )
+            }
+            None => (directory, true, 1, None, None),
+        };
+
+    let (dfly_dir, estimated_weight_bytes) = match discover_dfly2_dir(probe_root) {
+        Dfly2Discovery::Found {
+            dir,
+            estimated_weight_bytes,
+            ..
+        } => (dir, estimated_weight_bytes),
+        Dfly2Discovery::Absent => {
+            if !fail_open {
+                return Err(EngineError::InvalidConfig(format!(
+                    "speculative drafter {} is not a valid Hy4-flash DFly2 directory (use <model>/dfly/ or --no-speculative)",
+                    probe_root.display()
+                )));
+            }
+            return Ok((
+                None,
+                crate::startup_log::SpeculativeSummary::Off {
+                    reason: "no drafter".to_string(),
+                },
+            ));
+        }
+        Dfly2Discovery::Invalid { dir, reason } => {
+            if !fail_open {
+                return Err(EngineError::InvalidConfig(format!(
+                    "invalid Hy4-flash DFly2 drafter {}: {reason}",
+                    dir.display()
+                )));
+            }
+            eprintln!(
+                "genie: warning: ignoring invalid DFly2 drafter ({reason}); continuing without speculative decoding"
+            );
+            return Ok((
+                None,
+                crate::startup_log::SpeculativeSummary::Off {
+                    reason: format!("fail-open ({reason})"),
+                },
+            ));
+        }
+    };
+
+    // Enforce UMA memory gate (headroom >= 2 GiB unless `GENIE_SPEC_FORCE=1`).
+    let forced = std::env::var(SPEC_FORCE_ENV).is_ok_and(|v| v == "1");
+    let device_report = DeviceReport {
+        max_working_set_bytes: model.device().recommended_max_working_set_bytes(),
+    };
+    let gate_bytes = GateBytes {
+        drafter: (estimated_weight_bytes as u64).saturating_add(64 * 1024 * 1024),
+        target: model.resident_weight_bytes() as u64,
+        kv_cache: (initial_session.resident_bytes() as u64).saturating_mul(max_lanes as u64),
+    };
+    let decision = MemoryGate::new().evaluate(&gate_bytes, &device_report, forced);
+    if !decision.admitted {
+        let req_gib = decision.required as f64 / (1024.0 * 1024.0 * 1024.0);
+        let avail_gib = decision.available as f64 / (1024.0 * 1024.0 * 1024.0);
+        let reason = format!(
+            "memory gate ({req_gib:.1} GiB > {avail_gib:.1} GiB; set {SPEC_FORCE_ENV}=1 to override)"
+        );
+        if !fail_open {
+            return Err(EngineError::InvalidConfig(format!(
+                "DFly2 drafter refused by memory gate: {reason}"
+            )));
+        }
+        return Ok((None, crate::startup_log::SpeculativeSummary::Off { reason }));
+    }
+
+    let drafter = match Dfly2Drafter::open(model.device(), &dfly_dir, hy4_cfg) {
+        Ok(d) => d,
+        Err(err) => {
+            if !fail_open {
+                return Err(EngineError::Model(format!(
+                    "failed to load DFly2 drafter: {err}"
+                )));
+            }
+            eprintln!(
+                "genie: warning: failed to load DFly2 drafter ({err}); continuing without speculative decoding"
+            );
+            return Ok((
+                None,
+                crate::startup_log::SpeculativeSummary::Off {
+                    reason: format!("fail-open ({err})"),
+                },
+            ));
+        }
+    };
+
+    let regime = if model.device().supports_moe_tensor_gemm() {
+        VerifyCostRegime::sparse_moe_512_top16_tensor(false)
+    } else {
+        VerifyCostRegime::sparse_moe_512_top16(false)
+    };
+    let max_proposals_cap = max_proposals_override
+        .unwrap_or(MAX_MLA_TREE_NODES - 1)
+        .clamp(1, MAX_MLA_TREE_NODES - 1);
+    let budget = VerifyBudget::new(VerifyBudgetConfig {
+        max_lanes,
+        max_lane_proposals: max_proposals_cap,
+        max_total_rows: model
+            .max_batch_tokens()
+            .min(max_lanes * (max_proposals_cap + 1)),
+        draft_overhead_ratio: 0.14,
+        min_node_probability: 0.08,
+        regime,
+    });
+    let log_stats = std::env::var(SPEC_STATS_ENV).is_ok_and(|v| v == "1");
+    let enable_tree = true;
+    let early_cut = confidence_override
+        .unwrap_or(hy4_flash::DEFAULT_DFLY2_EARLY_CUT)
+        .clamp(0.0, 0.99);
+    let label = if decision.forced {
+        "dfly2 (forced)".to_string()
+    } else {
+        "dfly2".to_string()
+    };
+
+    Ok((
+        Some(Hy4SpecRuntime {
+            drafter,
+            budget,
+            enable_tree,
+            shortlist_size: hy4_flash::DEFAULT_DFLY2_SHORTLIST_SIZE,
+            early_cut,
+            min_proposals,
+            max_proposals_cap,
+            log_stats,
+        }),
+        crate::startup_log::SpeculativeSummary::Dfly2 {
+            drafter: label,
+            spec_max_lanes: max_lanes,
+        },
+    ))
+}
+
 impl Hy4FlashResident {
     fn acquire_session(&mut self) -> Result<Hy4Session, GenerationError> {
         if let Some(mut sess) = self.free_sessions.pop() {
             sess.reset();
             return Ok(sess);
         }
-        self.model.new_session().map_err(map_hy4_error)
+        let mut sess = self.model.new_session().map_err(map_hy4_error)?;
+        if let Some(ref rt) = self.spec_rt {
+            sess.enable_dfly_capture(
+                self.model.device(),
+                rt.drafter.target_index_layers(),
+                self.model.config().text.indexer_topk(),
+            )
+            .map_err(map_hy4_error)?;
+        }
+        Ok(sess)
     }
 
     fn acquire_sampler(&mut self) -> Result<Sampler, GenerationError> {
@@ -961,14 +1304,21 @@ impl Hy4FlashResident {
             return None;
         }
 
-        let (prompt_tokens, is_chat) =
-            match render_hy4_prompt_tokens(&self.tokenizer, self.template.as_ref(), &job.request) {
-                Ok(pair) => pair,
-                Err(err) => {
-                    job.fail(err);
-                    return None;
-                }
-            };
+        let rendered = match render_hy4_prompt_tokens(
+            &self.tokenizer,
+            self.template.as_ref(),
+            self.vision_config.as_ref(),
+            &self.vision_special,
+            &job.request,
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                job.fail(err);
+                return None;
+            }
+        };
+        let prompt_tokens = rendered.tokens;
+        let is_chat = rendered.is_chat;
 
         if prompt_tokens.len() >= self.info.context {
             job.fail(GenerationError::PromptTooLong {
@@ -977,6 +1327,22 @@ impl Hy4FlashResident {
             });
             return None;
         }
+
+        let multimodal = if let Some(mrope) = rendered.mrope {
+            let visual_embeddings = match self.model.encode_images(&rendered.prepared_images) {
+                Ok(buf) => buf,
+                Err(err) => {
+                    job.fail(map_hy4_error(err));
+                    return None;
+                }
+            };
+            Some(PrefillingHy4Multimodal {
+                mrope,
+                visual_embeddings,
+            })
+        } else {
+            None
+        };
 
         let resolved = SamplingResolution::resolve(
             &job.request.sampling,
@@ -1013,22 +1379,24 @@ impl Hy4FlashResident {
 
         let mut cached_tokens = 0usize;
         let mut checkpoint_depths = Vec::new();
-        if let Some(cache_mtx) = &self.prefix_cache {
-            let mut cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
-            let page_size = cache.page_size;
-            if let Some((depth, ckpt)) = cache.match_longest(&prompt_tokens) {
-                if session.restore_checkpoint(&ckpt).is_ok() {
-                    cached_tokens = depth;
-                } else {
-                    session.reset();
+        if multimodal.is_none() {
+            if let Some(cache_mtx) = &self.prefix_cache {
+                let mut cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
+                let page_size = cache.page_size;
+                if let Some((depth, ckpt)) = cache.match_longest(&prompt_tokens) {
+                    if session.restore_checkpoint(&ckpt).is_ok() {
+                        cached_tokens = depth;
+                    } else {
+                        session.reset();
+                    }
                 }
+                checkpoint_depths = plan_hy4_checkpoint_depths(
+                    &prompt_tokens,
+                    self.turn_end_id,
+                    cached_tokens,
+                    page_size,
+                );
             }
-            checkpoint_depths = plan_hy4_checkpoint_depths(
-                &prompt_tokens,
-                self.turn_end_id,
-                cached_tokens,
-                page_size,
-            );
         }
 
         let thinking_budget = self.thinking_boundary.as_ref().and_then(|b| {
@@ -1049,6 +1417,7 @@ impl Hy4FlashResident {
             sampler,
             cursor: cached_tokens,
             prompt_tokens,
+            multimodal,
             cached_tokens,
             cache_creation_tokens: 0,
             checkpoint_depths,
@@ -1111,10 +1480,20 @@ impl Hy4FlashResident {
             };
 
         if !is_final_chunk {
-            if let Err(err) = self
-                .model
-                .forward_prefill_no_logits(&mut pre.session, slice)
-            {
+            let step_res = if let Some(mm) = &pre.multimodal {
+                self.model.forward_multimodal_prefill_no_logits(
+                    &mut pre.session,
+                    slice,
+                    Hy4MultimodalInput {
+                        mrope: &mm.mrope,
+                        visual_embeddings: &mm.visual_embeddings,
+                    },
+                )
+            } else {
+                self.model
+                    .forward_prefill_no_logits(&mut pre.session, slice)
+            };
+            if let Err(err) = step_res {
                 let events = Arc::clone(&pre.job.events);
                 pre.job.fail(map_hy4_error(err));
                 intake.forget_job(&events);
@@ -1153,19 +1532,40 @@ impl Hy4FlashResident {
                 self.recycle(pre.session, pre.sampler);
                 return None;
             }
-            let mut combined = Vec::with_capacity(slice.len() + immediate_inject.len());
-            combined.extend_from_slice(slice);
-            combined.extend_from_slice(&immediate_inject);
             for &tok in &immediate_inject {
                 pre.sampler.push_history(tok);
             }
-            let sampler_ref = &mut pre.sampler;
-            if let Err(err) =
+            let step_res = if let Some(mm) = &pre.multimodal {
+                // Prefill final multimodal prompt chunk first so `session.rope_delta` is active
+                // when feeding the post-prompt injected closure tokens.
+                self.model
+                    .forward_multimodal_prefill_no_logits(
+                        &mut pre.session,
+                        slice,
+                        Hy4MultimodalInput {
+                            mrope: &mm.mrope,
+                            visual_embeddings: &mm.visual_embeddings,
+                        },
+                    )
+                    .and_then(|()| {
+                        let sampler_ref = &mut pre.sampler;
+                        self.model.forward_last_gpu(
+                            &mut pre.session,
+                            &immediate_inject,
+                            |enc, logits_buf| sampler_ref.encode(enc, logits_buf, 0),
+                        )
+                    })
+            } else {
+                let mut combined = Vec::with_capacity(slice.len() + immediate_inject.len());
+                combined.extend_from_slice(slice);
+                combined.extend_from_slice(&immediate_inject);
+                let sampler_ref = &mut pre.sampler;
                 self.model
                     .forward_last_gpu(&mut pre.session, &combined, |enc, logits_buf| {
                         sampler_ref.encode(enc, logits_buf, 0)
                     })
-            {
+            };
+            if let Err(err) = step_res {
                 let events = Arc::clone(&pre.job.events);
                 pre.job.fail(map_hy4_error(err));
                 intake.forget_job(&events);
@@ -1174,12 +1574,23 @@ impl Hy4FlashResident {
             }
         } else {
             let sampler_ref = &mut pre.sampler;
-            if let Err(err) =
+            let step_res = if let Some(mm) = &pre.multimodal {
+                self.model.forward_multimodal_last_gpu(
+                    &mut pre.session,
+                    slice,
+                    Hy4MultimodalInput {
+                        mrope: &mm.mrope,
+                        visual_embeddings: &mm.visual_embeddings,
+                    },
+                    |enc, logits_buf| sampler_ref.encode(enc, logits_buf, 0),
+                )
+            } else {
                 self.model
                     .forward_last_gpu(&mut pre.session, slice, |enc, logits_buf| {
                         sampler_ref.encode(enc, logits_buf, 0)
                     })
-            {
+            };
+            if let Err(err) = step_res {
                 let events = Arc::clone(&pre.job.events);
                 pre.job.fail(map_hy4_error(err));
                 intake.forget_job(&events);
@@ -1221,19 +1632,20 @@ impl Hy4FlashResident {
             max_new_tokens: pre.max_new_tokens,
             streamer: pre.streamer,
             thinking_budget: pre.thinking_budget,
+            spec_stats: LaneSpecStats::default(),
             #[cfg(feature = "acceptance")]
             emitted_ids: Vec::new(),
         };
 
         // Stream any injected `</think:opensource>` closure tokens first:
         for &inj_tok in &immediate_inject {
-            if let Some(done_reason) = self.emit_generated_token(&mut lane, inj_tok, false) {
+            if let Some(done_reason) = self.emit_generated_token(&mut lane, inj_tok, false, true) {
                 self.finish_lane(lane, done_reason, intake);
                 return None;
             }
         }
 
-        if let Some(done_reason) = self.emit_generated_token(&mut lane, first_tok, true) {
+        if let Some(done_reason) = self.emit_generated_token(&mut lane, first_tok, true, true) {
             self.finish_lane(lane, done_reason, intake);
             return None;
         }
@@ -1247,6 +1659,7 @@ impl Hy4FlashResident {
         lane: &mut ActiveHy4Lane,
         tok: u32,
         observe_budget: bool,
+        check_context_full: bool,
     ) -> Option<(FinishReason, Option<String>)> {
         if lane.job.is_cancelled() {
             return Some((FinishReason::Cancelled, None));
@@ -1286,7 +1699,7 @@ impl Hy4FlashResident {
                 return Some((FinishReason::MaxTokens, None));
             }
         }
-        if lane.session.pos() + 1 >= self.info.context {
+        if check_context_full && lane.session.pos() + 1 >= self.info.context {
             return Some((FinishReason::ContextFull, None));
         }
 
@@ -1327,7 +1740,7 @@ impl Hy4FlashResident {
         feed.extend_from_slice(&inject[..take_inj]);
 
         for &itok in &inject[..take_inj] {
-            if let Some(done) = self.emit_generated_token(lane, itok, false) {
+            if let Some(done) = self.emit_generated_token(lane, itok, false, true) {
                 return Some(done);
             }
         }
@@ -1345,7 +1758,7 @@ impl Hy4FlashResident {
             return Some((FinishReason::Cancelled, None));
         }
         match lane.sampler.chosen() {
-            Ok(next_tok) => self.emit_generated_token(lane, next_tok, false),
+            Ok(next_tok) => self.emit_generated_token(lane, next_tok, false, true),
             Err(err) => {
                 lane.job.fail(map_gpu_error(err));
                 Some((FinishReason::Cancelled, None))
@@ -1359,6 +1772,29 @@ impl Hy4FlashResident {
         reason_and_stop: (FinishReason, Option<String>),
         intake: &ContinuousIntake<'_>,
     ) {
+        if self.spec_rt.as_ref().is_some_and(|rt| rt.log_stats) && lane.spec_stats.steps > 0 {
+            let st = &lane.spec_stats;
+            let tau = st.emitted_tokens as f64 / st.steps as f64;
+            let accept_pct = if st.drafted_tokens > 0 {
+                100.0 * st.accepted_draft_tokens as f64 / st.drafted_tokens as f64
+            } else {
+                0.0
+            };
+            let avg_draft = st.draft_ms / st.steps as f64;
+            let avg_verify = st.verify_ms / st.steps as f64;
+            eprintln!(
+                "genie: dfly2 stats steps={} branched={} emitted={} drafted={} accepted={} ({:.1}%) tau={:.2} avg_draft_ms={:.2} avg_verify_ms={:.2}",
+                st.steps,
+                st.branched_steps,
+                st.emitted_tokens,
+                st.drafted_tokens,
+                st.accepted_draft_tokens,
+                accept_pct,
+                tau,
+                avg_draft,
+                avg_verify,
+            );
+        }
         let (reason, stop_string) = reason_and_stop;
         if reason != FinishReason::Cancelled && reason != FinishReason::StopString {
             if let Some(tail) = lane.streamer.flush_remaining() {
@@ -1385,6 +1821,427 @@ impl Hy4FlashResident {
         self.recycle(lane.session, lane.sampler);
     }
 
+    fn lane_max_spec_proposals(&self, lane: &ActiveHy4Lane, cap: usize) -> usize {
+        if !lane.sampler.is_greedy() || !lane.sampler.can_batch_rows() {
+            return 0;
+        }
+        if lane
+            .thinking_budget
+            .as_ref()
+            .is_some_and(ThinkingBudgetState::has_pending_close)
+        {
+            return 0;
+        }
+        let ctx_room = self.info.context.saturating_sub(lane.session.pos() + 2);
+        let gen_room = lane.max_new_tokens.map_or(cap, |m| {
+            m.saturating_sub(lane.generated_tokens).saturating_sub(1)
+        });
+        cap.min(ctx_room).min(gen_room)
+    }
+
+    fn step_speculative_single(
+        &mut self,
+        active_lanes: &mut Vec<ActiveHy4Lane>,
+        intake: &ContinuousIntake<'_>,
+    ) -> bool {
+        let (max_prop_cap, min_proposals) = match self.spec_rt.as_ref() {
+            Some(rt) => (
+                rt.max_proposals_cap
+                    .min(rt.budget.max_candidate_proposals_per_lane(1)),
+                rt.min_proposals,
+            ),
+            None => return false,
+        };
+        let max_prop = self.lane_max_spec_proposals(&active_lanes[0], max_prop_cap);
+        let Some(spec_rt) = self.spec_rt.as_mut() else {
+            return false;
+        };
+        let lane = &active_lanes[0];
+        if max_prop < min_proposals || !spec_rt.drafter.can_draft(&lane.session, max_prop + 1) {
+            return false;
+        }
+
+        let anchor = lane.next_token.expect("checked Some above");
+        let opts = Dfly2DraftOptions {
+            max_verify_nodes: (max_prop + 1).clamp(2, MAX_MLA_TREE_NODES),
+            enable_tree: spec_rt.enable_tree,
+            shortlist_size: spec_rt.shortlist_size,
+            early_cut: spec_rt.early_cut,
+        };
+        let mut tree = match spec_rt
+            .drafter
+            .draft_tree(&self.model, &lane.session, anchor, opts)
+        {
+            Ok(t) => t,
+            Err(_) => return false,
+        };
+        let remaining_tokens = lane
+            .max_new_tokens
+            .map(|m| m.saturating_sub(lane.generated_tokens));
+        let plan = spec_rt.budget.allocate(&[LaneVerifyInput {
+            estimates: &tree.node_reach[1..],
+            max_proposals: max_prop.min(tree.draft_token_count()),
+            remaining_tokens,
+        }]);
+        let keep_props = plan.proposals_per_lane[0].min(tree.draft_token_count());
+        if keep_props < min_proposals {
+            return false;
+        }
+        truncate_draft_tree(&mut tree, 1 + keep_props);
+
+        let verify_rows = tree.len();
+        let t_verify = Instant::now();
+        let verify_res = {
+            let lane_mut = &mut active_lanes[0];
+            let step = lane_mut.step;
+            let sampler_ref = &mut lane_mut.sampler;
+            self.model.forward_tree_verify_gpu(
+                &mut lane_mut.session,
+                &tree.tokens,
+                &tree.parents,
+                |enc, logits_buf| {
+                    sampler_ref.encode_draw_rows(enc, logits_buf, 0, verify_rows, step)
+                },
+            )
+        };
+        let verify_elapsed_ms = t_verify.elapsed().as_secs_f64() * 1e3;
+        #[cfg(test)]
+        {
+            self.decode_forward_count += 1;
+        }
+
+        if let Err(err) = verify_res {
+            let lane = active_lanes.remove(0);
+            let events = Arc::clone(&lane.job.events);
+            lane.job.fail(map_hy4_error(err));
+            intake.forget_job(&events);
+            self.recycle(lane.session, lane.sampler);
+            return true;
+        }
+
+        if let Some(rt) = self.spec_rt.as_mut() {
+            rt.budget
+                .observe_step(1, verify_rows, verify_elapsed_ms * 1e3);
+        }
+
+        let outcomes = match active_lanes[0].sampler.read_draw_rows_outcomes(verify_rows) {
+            Ok(v) => v,
+            Err(err) => {
+                let lane = active_lanes.remove(0);
+                let events = Arc::clone(&lane.job.events);
+                lane.job.fail(map_gpu_error(err));
+                intake.forget_job(&events);
+                self.recycle(lane.session, lane.sampler);
+                return true;
+            }
+        };
+        let mut argmax_tokens = Vec::with_capacity(verify_rows);
+        for res in outcomes {
+            match res {
+                Ok(tok) => argmax_tokens.push(tok),
+                Err(err) => {
+                    let lane = active_lanes.remove(0);
+                    let events = Arc::clone(&lane.job.events);
+                    lane.job.fail(map_gpu_error(err));
+                    intake.forget_job(&events);
+                    self.recycle(lane.session, lane.sampler);
+                    return true;
+                }
+            }
+        }
+
+        let eos_ref = &self.eos;
+        let (mut accepted_nodes, mut emitted) =
+            tree.verify_greedy(&argmax_tokens, |t| eos_ref.contains(&t));
+        if let Some(tb) = &active_lanes[0].thinking_budget {
+            let keep = tb.preview_keep_len(&emitted).max(1);
+            emitted.truncate(keep);
+            accepted_nodes.truncate(keep);
+        }
+        if let Err(err) = self.model.commit_tree_path(
+            &mut active_lanes[0].session,
+            &tree.tokens,
+            &accepted_nodes,
+            tree.is_branched,
+        ) {
+            let lane = active_lanes.remove(0);
+            let events = Arc::clone(&lane.job.events);
+            lane.job.fail(map_hy4_error(err));
+            intake.forget_job(&events);
+            self.recycle(lane.session, lane.sampler);
+            return true;
+        }
+
+        {
+            let lane_mut = &mut active_lanes[0];
+            lane_mut.step += accepted_nodes.len() as u64;
+            lane_mut.spec_stats.steps += 1;
+            if tree.is_branched {
+                lane_mut.spec_stats.branched_steps += 1;
+            }
+            lane_mut.spec_stats.drafted_tokens += tree.draft_token_count();
+            lane_mut.spec_stats.accepted_draft_tokens += accepted_nodes.len().saturating_sub(1);
+            lane_mut.spec_stats.emitted_tokens += emitted.len();
+            lane_mut.spec_stats.draft_ms += tree.draft_elapsed_ms;
+            lane_mut.spec_stats.verify_ms += verify_elapsed_ms;
+        }
+
+        for (ei, &tok) in emitted.iter().enumerate() {
+            let is_last = ei + 1 == emitted.len();
+            if let Some(done_reason) =
+                self.emit_generated_token(&mut active_lanes[0], tok, true, is_last)
+            {
+                let lane = active_lanes.remove(0);
+                self.finish_lane(lane, done_reason, intake);
+                break;
+            }
+        }
+        true
+    }
+
+    fn step_speculative_multi(
+        &mut self,
+        active_lanes: &mut Vec<ActiveHy4Lane>,
+        num_lanes: usize,
+        intake: &ContinuousIntake<'_>,
+    ) -> bool {
+        if active_lanes[..num_lanes]
+            .iter()
+            .any(|l| !l.sampler.can_batch_rows())
+        {
+            return false;
+        }
+        let max_prop_cap = match self.spec_rt.as_ref() {
+            Some(rt) => rt
+                .max_proposals_cap
+                .min(rt.budget.max_candidate_proposals_per_lane(num_lanes)),
+            None => return false,
+        };
+        if max_prop_cap == 0 {
+            return false;
+        }
+
+        let mut lane_caps = Vec::with_capacity(num_lanes);
+        let mut any_eligible = false;
+        for lane in &active_lanes[..num_lanes] {
+            let cap = self.lane_max_spec_proposals(lane, max_prop_cap);
+            if cap > 0 {
+                any_eligible = true;
+            }
+            lane_caps.push(cap);
+        }
+        if !any_eligible {
+            return false;
+        }
+
+        let Some(spec_rt) = self.spec_rt.as_mut() else {
+            return false;
+        };
+
+        let mut trees: Vec<Dfly2DraftTree> = Vec::with_capacity(num_lanes);
+        for (li, lane) in active_lanes[..num_lanes].iter().enumerate() {
+            let anchor = lane.next_token.expect("checked Some above");
+            let cap = lane_caps[li];
+            if cap > 0 && spec_rt.drafter.can_draft(&lane.session, cap + 1) {
+                let opts = Dfly2DraftOptions {
+                    max_verify_nodes: (cap + 1).clamp(2, MAX_MLA_TREE_NODES),
+                    enable_tree: spec_rt.enable_tree,
+                    shortlist_size: spec_rt.shortlist_size,
+                    early_cut: spec_rt.early_cut,
+                };
+                match spec_rt
+                    .drafter
+                    .draft_tree(&self.model, &lane.session, anchor, opts)
+                {
+                    Ok(t) => trees.push(t),
+                    Err(_) => trees.push(anchor_only_tree(anchor)),
+                }
+            } else {
+                trees.push(anchor_only_tree(anchor));
+            }
+        }
+
+        let budget_inputs: Vec<LaneVerifyInput<'_>> = (0..num_lanes)
+            .map(|li| LaneVerifyInput {
+                estimates: &trees[li].node_reach[1..],
+                max_proposals: lane_caps[li].min(trees[li].draft_token_count()),
+                remaining_tokens: active_lanes[li]
+                    .max_new_tokens
+                    .map(|m| m.saturating_sub(active_lanes[li].generated_tokens)),
+            })
+            .collect();
+        let plan = spec_rt.budget.allocate(&budget_inputs);
+        let total_proposals: usize = plan.proposals_per_lane.iter().sum();
+        if total_proposals == 0 {
+            return false;
+        }
+
+        let mut row_offsets = Vec::with_capacity(num_lanes);
+        let mut total_rows = 0usize;
+        for (li, tree) in trees.iter_mut().enumerate() {
+            let keep_props = plan.proposals_per_lane[li].min(tree.draft_token_count());
+            truncate_draft_tree(tree, 1 + keep_props);
+            row_offsets.push(total_rows);
+            total_rows += tree.len();
+        }
+
+        let t_verify = Instant::now();
+        let verify_res = {
+            let slice = &mut active_lanes[..num_lanes];
+            let mut verify_lanes: Vec<Hy4VerifyLane<'_>> = Vec::with_capacity(num_lanes);
+            let mut samplers_and_spans: Vec<(&mut Sampler, usize, usize, u64)> =
+                Vec::with_capacity(num_lanes);
+            for (li, lane) in slice.iter_mut().enumerate() {
+                verify_lanes.push(Hy4VerifyLane {
+                    session: &mut lane.session,
+                    tokens: &trees[li].tokens,
+                    parents: &trees[li].parents,
+                });
+                samplers_and_spans.push((
+                    &mut lane.sampler,
+                    row_offsets[li],
+                    trees[li].len(),
+                    lane.step,
+                ));
+            }
+            self.model
+                .forward_multi_lane_verify_gpu(&mut verify_lanes, |enc, logits_buf| {
+                    for (sampler, row_off, n, step) in samplers_and_spans.iter_mut() {
+                        sampler.encode_draw_rows(enc, logits_buf, *row_off, *n, *step)?;
+                    }
+                    Ok(())
+                })
+        };
+        let verify_elapsed_ms = t_verify.elapsed().as_secs_f64() * 1e3;
+        #[cfg(test)]
+        {
+            self.decode_forward_count += 1;
+        }
+
+        if let Err(err) = verify_res {
+            for _ in 0..num_lanes {
+                let lane = active_lanes.remove(0);
+                let events = Arc::clone(&lane.job.events);
+                lane.job
+                    .fail(map_hy4_error(Hy4ModelError::InvalidState(err.to_string())));
+                intake.forget_job(&events);
+                self.recycle(lane.session, lane.sampler);
+            }
+            return true;
+        }
+
+        if let Some(rt) = self.spec_rt.as_mut() {
+            rt.budget
+                .observe_step(num_lanes, total_rows, verify_elapsed_ms * 1e3);
+        }
+
+        let mut lane_accepted: Vec<Vec<u8>> = Vec::with_capacity(num_lanes);
+        let mut lane_emitted: Vec<Result<Vec<u32>, GenerationError>> =
+            Vec::with_capacity(num_lanes);
+        for (li, lane) in active_lanes[..num_lanes].iter().enumerate() {
+            let n = trees[li].len();
+            match lane.sampler.read_draw_rows_outcomes(n) {
+                Ok(outcomes) => {
+                    let mut argmax_tokens = Vec::with_capacity(n);
+                    let mut bad = None;
+                    for r in outcomes {
+                        match r {
+                            Ok(tok) => argmax_tokens.push(tok),
+                            Err(err) => {
+                                bad = Some(map_gpu_error(err));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(err) = bad {
+                        lane_accepted.push(vec![0u8]);
+                        lane_emitted.push(Err(err));
+                    } else {
+                        let eos_ref = &self.eos;
+                        let (mut acc, mut emit) =
+                            trees[li].verify_greedy(&argmax_tokens, |t| eos_ref.contains(&t));
+                        if let Some(tb) = &lane.thinking_budget {
+                            let keep = tb.preview_keep_len(&emit).max(1);
+                            emit.truncate(keep);
+                            acc.truncate(keep);
+                        }
+                        lane_accepted.push(acc);
+                        lane_emitted.push(Ok(emit));
+                    }
+                }
+                Err(err) => {
+                    lane_accepted.push(vec![0u8]);
+                    lane_emitted.push(Err(map_gpu_error(err)));
+                }
+            }
+        }
+
+        let commit_res = {
+            let slice = &mut active_lanes[..num_lanes];
+            let mut commits: Vec<Hy4VerifyCommit<'_>> = Vec::with_capacity(num_lanes);
+            for (li, lane) in slice.iter_mut().enumerate() {
+                commits.push(Hy4VerifyCommit {
+                    session: &mut lane.session,
+                    tree_tokens: &trees[li].tokens,
+                    accepted_nodes: &lane_accepted[li],
+                    row_offset: row_offsets[li],
+                    is_branched: trees[li].is_branched,
+                });
+            }
+            self.model.commit_multi_lane_tree_paths(&mut commits)
+        };
+        if let Err(err) = commit_res {
+            for _ in 0..num_lanes {
+                let lane = active_lanes.remove(0);
+                let events = Arc::clone(&lane.job.events);
+                lane.job
+                    .fail(map_hy4_error(Hy4ModelError::InvalidState(err.to_string())));
+                intake.forget_job(&events);
+                self.recycle(lane.session, lane.sampler);
+            }
+            return true;
+        }
+
+        for li in (0..num_lanes).rev() {
+            match std::mem::replace(&mut lane_emitted[li], Ok(Vec::new())) {
+                Ok(emitted) => {
+                    {
+                        let lane_mut = &mut active_lanes[li];
+                        lane_mut.step += lane_accepted[li].len() as u64;
+                        lane_mut.spec_stats.steps += 1;
+                        if trees[li].is_branched {
+                            lane_mut.spec_stats.branched_steps += 1;
+                        }
+                        lane_mut.spec_stats.drafted_tokens += trees[li].draft_token_count();
+                        lane_mut.spec_stats.accepted_draft_tokens +=
+                            lane_accepted[li].len().saturating_sub(1);
+                        lane_mut.spec_stats.emitted_tokens += emitted.len();
+                        lane_mut.spec_stats.draft_ms += trees[li].draft_elapsed_ms;
+                        lane_mut.spec_stats.verify_ms += verify_elapsed_ms;
+                    }
+                    for (ei, &tok) in emitted.iter().enumerate() {
+                        let is_last = ei + 1 == emitted.len();
+                        if let Some(done_reason) =
+                            self.emit_generated_token(&mut active_lanes[li], tok, true, is_last)
+                        {
+                            let lane = active_lanes.remove(li);
+                            self.finish_lane(lane, done_reason, intake);
+                            break;
+                        }
+                    }
+                }
+                Err(err) => {
+                    let lane = active_lanes.remove(li);
+                    let events = Arc::clone(&lane.job.events);
+                    lane.job.fail(err);
+                    intake.forget_job(&events);
+                    self.recycle(lane.session, lane.sampler);
+                }
+            }
+        }
+        true
+    }
+
     fn step_decode_lanes(
         &mut self,
         active_lanes: &mut Vec<ActiveHy4Lane>,
@@ -1409,6 +2266,13 @@ impl Hy4FlashResident {
         } else {
             1
         };
+
+        if active_lanes.len() == 1
+            && self.spec_rt.is_some()
+            && self.step_speculative_single(active_lanes, intake)
+        {
+            return;
+        }
 
         if active_lanes.len() == 1 || batch_cap == 1 {
             let mut completed_indices = Vec::new();
@@ -1439,8 +2303,11 @@ impl Hy4FlashResident {
             return;
         }
 
-        // Multi-lane batched decode (`2..=max_lanes`):
+        // Multi-lane batched decode (`2..=max_lanes`), with DFly2 Tree-8 speculative verify when active.
         let num_lanes = active_lanes.len().min(batch_cap);
+        if self.spec_rt.is_some() && self.step_speculative_multi(active_lanes, num_lanes, intake) {
+            return;
+        }
         let vocab_row_bytes = self.info.vocab_size * 4;
         let res = {
             let slice = &mut active_lanes[..num_lanes];
@@ -1502,7 +2369,8 @@ impl Hy4FlashResident {
         for (idx, drawn_res) in results {
             match drawn_res {
                 Ok(tok) => {
-                    let maybe_done = self.emit_generated_token(&mut active_lanes[idx], tok, true);
+                    let maybe_done =
+                        self.emit_generated_token(&mut active_lanes[idx], tok, true, true);
                     if let Some(done_reason) = maybe_done {
                         let lane = active_lanes.remove(idx);
                         self.finish_lane(lane, done_reason, intake);
@@ -1520,6 +2388,33 @@ impl Hy4FlashResident {
     }
 }
 
+fn anchor_only_tree(anchor: u32) -> Dfly2DraftTree {
+    Dfly2DraftTree {
+        tokens: vec![anchor],
+        parents: vec![-1],
+        depths: vec![0],
+        node_conf: vec![1.0],
+        node_reach: vec![1.0],
+        is_branched: false,
+        draft_elapsed_ms: 0.0,
+    }
+}
+
+fn truncate_draft_tree(tree: &mut Dfly2DraftTree, new_len: usize) {
+    let n = new_len.clamp(1, tree.tokens.len());
+    tree.tokens.truncate(n);
+    tree.parents.truncate(n);
+    tree.depths.truncate(n);
+    tree.node_conf.truncate(n);
+    tree.node_reach.truncate(n);
+    tree.is_branched = tree
+        .parents
+        .iter()
+        .enumerate()
+        .skip(1)
+        .any(|(i, &p)| p != (i - 1) as i8);
+}
+
 impl Resident for Hy4FlashResident {
     fn info(&self) -> EngineInfo {
         self.info.clone()
@@ -1533,13 +2428,20 @@ impl Resident for Hy4FlashResident {
         let Some(cache_mtx) = &self.prefix_cache else {
             return PrefixAffinity::default();
         };
-        let Ok((prompt_tokens, _)) =
-            render_hy4_prompt_tokens(&self.tokenizer, self.template.as_ref(), request)
-        else {
+        if request_has_visuals(request) {
+            return PrefixAffinity::default();
+        }
+        let Ok(rendered) = render_hy4_prompt_tokens(
+            &self.tokenizer,
+            self.template.as_ref(),
+            self.vision_config.as_ref(),
+            &self.vision_special,
+            request,
+        ) else {
             return PrefixAffinity::default();
         };
         let cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
-        cache.probe_affinity(&prompt_tokens)
+        cache.probe_affinity(&rendered.tokens)
     }
 
     fn on_memory_pressure(&mut self) {
@@ -1685,5 +2587,78 @@ mod tests {
 
         req.reasoning_effort = Some("bogus".to_string());
         assert!(validate_hy4_request(&req).is_err());
+    }
+
+    #[test]
+    fn truncate_draft_tree_preserves_valid_prefix_and_branch_flag() {
+        let mut tree = Dfly2DraftTree {
+            tokens: vec![10, 20, 25, 30],
+            parents: vec![-1, 0, 0, 1],
+            depths: vec![0, 1, 1, 2],
+            node_conf: vec![1.0, 0.7, 0.25, 0.8],
+            node_reach: vec![1.0, 0.7, 0.25, 0.56],
+            is_branched: true,
+            draft_elapsed_ms: 1.0,
+        };
+        truncate_draft_tree(&mut tree, 3);
+        assert_eq!(tree.tokens, vec![10, 20, 25]);
+        assert!(tree.is_branched);
+
+        truncate_draft_tree(&mut tree, 2);
+        assert_eq!(tree.tokens, vec![10, 20]);
+        assert!(!tree.is_branched);
+    }
+
+    #[test]
+    fn lower_hy4_message_rejects_frame_sequence_and_missing_vision_config() {
+        use crate::request::{Content, RawFrame, VisualPart};
+
+        let img_msg = Message::with_content(
+            Role::User,
+            Content::from_parts(vec![ContentPart::Visual(VisualPart {
+                kind: VisualKind::Image,
+                frames: vec![RawFrame {
+                    seconds: 0.0,
+                    source: VisualSource::Inline(vec![1, 2, 3]),
+                }],
+            })]),
+        );
+        let mut prepared = Vec::new();
+        assert!(matches!(
+            lower_hy4_message(&img_msg, None, &mut prepared),
+            Err(GenerationError::Unsupported(_))
+        ));
+
+        let seq_msg = Message::with_content(
+            Role::User,
+            Content::from_parts(vec![ContentPart::Visual(VisualPart {
+                kind: VisualKind::FrameSequence,
+                frames: vec![RawFrame {
+                    seconds: 0.0,
+                    source: VisualSource::Inline(vec![1, 2, 3]),
+                }],
+            })]),
+        );
+        let dummy_vc: Hy4VisionConfig = serde_json::from_str(
+            r#"{
+                "hidden_size": 1152,
+                "intermediate_size": 4304,
+                "num_hidden_layers": 27,
+                "num_attention_heads": 16,
+                "patch_size": 14,
+                "spatial_merge_size": 2,
+                "out_hidden_size": 3072,
+                "interpolate_mode": "bilinear",
+                "rope_2d_theta": 10000.0,
+                "perceive_pre_norm": true,
+                "min_image_size": 28,
+                "max_image_size": 4096
+            }"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            lower_hy4_message(&seq_msg, Some(&dummy_vc), &mut prepared),
+            Err(GenerationError::Unsupported(_))
+        ));
     }
 }
