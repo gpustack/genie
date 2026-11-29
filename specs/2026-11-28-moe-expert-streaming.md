@@ -1,6 +1,6 @@
 # Spec: UMA-Aware MoE Expert Streaming and Residency Pool
 
-Status: Planned
+Status: Building
 Type: Feature
 
 ## Summary
@@ -248,20 +248,20 @@ pub struct ShardReadSpan {
 
 Environment: local Apple M5 Max (`apple10 / metal4`, 64 GiB UMA) for development, kernel verification, and zero-regression benchmarks; remote Apple M2 Ultra (`apple8 / metal3`, 192 GiB UMA) for cross-family verification and oversized model testing.
 
-- [ ] **T1 · Pure-Rust UMA residency planner and epoch-pinned MoE slot cache**
+- [x] **T1 · Pure-Rust UMA residency planner and epoch-pinned MoE slot cache**
       Blocked by: None
       Owns: `crates/models/blocks/src/moe_cache.rs`, `crates/models/blocks/src/lib.rs`
       Acceptance: Implement `ExpertResidencyPolicy`, `ExpertResidencyMode`, `UmaResidencyPlan`, `plan_moe_residency(...)` (using `usable_uma_bytes`, 60% anonymous pool ceiling, shared staging reservation, fail-fast minimum staging check, and `LoopSchedule::expert_residency_order()` visit-weighted layer slot distribution with no 256-expert cap), plus a `#![forbid(unsafe_code)]` scan-resistant `MoeLayerCache` (S3-FIFO / frequency-weighted Clock) with monotonic GPU completion-epoch pinning (`pin_slot`, `advance_completed_epoch`, `release_all_pins`, `plan_step_waves`) that never evicts active hits or in-flight/loop-re-entered slots and decomposes `unique_experts > slot_count` into bounded sub-waves (resident hits first in Wave 0). All deterministic unit tests pass.
       Verify: `cargo test -p blocks`
 
-- [ ] **T2 · Safe asynchronous NVMe transport (`MetalIoTransport` and `PreadTransport`) and `signal_event` fix**
+- [x] **T2 · Safe asynchronous NVMe transport (`MetalIoTransport` and `PreadTransport`) and `signal_event` fix**
       Blocked by: None
       Owns: `crates/metal/src/io.rs`, `crates/metal/src/lib.rs`, `crates/metal/src/nn.rs`
       Gate: review
       Acceptance: Add safe typed `ExpertIoTransport`, `ShardReadSpan`, `IoError`, `MetalIoTransport` (wrapping `mtl-rs` `MTLIOCommandQueue`, `MTLIOFileHandle`, and `MTLSharedEvent` with `wait_for_event_value`, `wait_until_completed`, and strict `MTLIOStatus::Complete` verification), and `PreadTransport` (`F_NOCACHE` + `F_RDAHEAD=0` POSIX `pread` reusing `Buffer::contents_ptr` / `write_range`). Fix `Encoder::signal_event` in `nn.rs` to append split command buffers to `self.closed`, and add `Device::buffer_untracked(bytes)` for transient/staging allocations excluded from `keepalive`. Unit and fault-injection tests pass on real Apple Silicon hardware covering byte-exact transfers, arbitrary unaligned offsets (`mod 16 == 9`), and truncated/error read rejection without `MTLSharedEvent` deadlock.
       Verify: `cargo test -p metal --lib io::tests`
 
-- [ ] **T3 · Per-expert per-tensor safetensors byte-span index for fused and split MoE layouts**
+- [x] **T3 · Per-expert per-tensor safetensors byte-span index for fused and split MoE layouts**
       Blocked by: None
       Owns: `crates/models/inkling2/src/weights.rs`
       Acceptance: Add pure `DiskByteSpan` (`shard_index`, `file_offset`, `byte_len`), `ExpertTensorSpans`, and `ExpertDiskIndex` to `Inkling2Weights` (no dependency on `metal::io`), indexing every routed expert `(layer, expert_id)` with per-tensor `shard_index` for `w13` (both fused `[E, 2*I, D]` and split `gate_proj`/`up_proj` `[E, I, D]`, including cross-shard layers and unaligned offsets) and `w2` (`[E, D, I]`) across `Q4G64`, `Q5G64`, `Q6G64`, `Q8G64`, `BF16`, and `F32`, plus `total_routed_expert_bytes()`, `non_expert_weight_bytes()`, and `max_split_expert_staging_bytes()`. Validate spans against shard file lengths without reading expert payloads; unit tests cover fused, split, cross-shard unaligned offsets, and truncated-span rejection.
