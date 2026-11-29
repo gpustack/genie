@@ -20,6 +20,7 @@ use std::fmt;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use blocks::engram::{
     mask_engram_valid, EngramError as BlocksEngramError, EngramHasher, EngramModuleSpec,
@@ -62,7 +63,8 @@ use metal::nn::moe::{
     encode_moe_bucketed_gemm_tensor_wave, encode_moe_bucketed_gemm_tensor_with_epilogue,
     encode_moe_bucketed_gemm_wave, encode_moe_bucketed_gemm_with_epilogue,
     encode_moe_combine_canonical, encode_moe_indirect_gemv_wave,
-    encode_moe_route_and_indirect_gemv_with_epilogue, MoeCombineEpilogue,
+    encode_moe_indirect_gemv_with_epilogue, encode_moe_route_and_indirect_gemv_with_epilogue,
+    MoeCombineEpilogue,
 };
 use metal::nn::moe_pool::{
     MoeLayerSlotPool, MoeSlotPool, MoeSlotPrecision, MoeSlotWriteTarget, MoeSplitExpertOffsets,
@@ -2479,6 +2481,74 @@ impl Hy4EngramRuntime {
     }
 }
 
+/// Target shared split-W13 staging buffer budget (`256 MiB`) for streamed MoE
+/// layers so decode/verify waves (`<= 8 * top_k`) and large prefill scans avoid
+/// repeated intra-wave synchronous GPU drains.
+const SPLIT_STAGING_TARGET_BYTES: usize = 256 * 1024 * 1024;
+/// Upper cap on experts staged per split-W13 interleave chunk.
+const MAX_SPLIT_STAGING_EXPERTS: usize = 128;
+
+fn split_staging_capacity_experts(
+    max_split_bytes: usize,
+    top_k: usize,
+    num_experts: usize,
+) -> usize {
+    if max_split_bytes == 0 {
+        return top_k;
+    }
+    let hi = num_experts.min(MAX_SPLIT_STAGING_EXPERTS).max(top_k);
+    (SPLIT_STAGING_TARGET_BYTES / max_split_bytes).clamp(top_k, hi)
+}
+
+/// Optional diagnostic env var (`GENIE_MOE_STREAM_STATS=1`) enabling per-forward
+/// and cumulative streamed-MoE cache hit/miss, wave, fence, staging-drain, and
+/// NVMe I/O timing telemetry on stderr.
+const MOE_STREAM_STATS_ENV: &str = "GENIE_MOE_STREAM_STATS";
+
+#[derive(Debug, Default, Clone, Copy)]
+struct MoeStreamStats {
+    forward_count: u64,
+    layer_calls: u64,
+    full_hit_layers: u64,
+    prefill_scan_layers: u64,
+    hit_experts: u64,
+    miss_experts: u64,
+    waves_total: u64,
+    fence_waits: u64,
+    staging_chunks: u64,
+    staging_drains: u64,
+    load_bytes: u64,
+    io_ns: u64,
+    router_drain_ns: u64,
+}
+
+impl MoeStreamStats {
+    fn accumulate(&mut self, other: &Self) {
+        self.forward_count += 1;
+        self.layer_calls += other.layer_calls;
+        self.full_hit_layers += other.full_hit_layers;
+        self.prefill_scan_layers += other.prefill_scan_layers;
+        self.hit_experts += other.hit_experts;
+        self.miss_experts += other.miss_experts;
+        self.waves_total += other.waves_total;
+        self.fence_waits += other.fence_waits;
+        self.staging_chunks += other.staging_chunks;
+        self.staging_drains += other.staging_drains;
+        self.load_bytes += other.load_bytes;
+        self.io_ns += other.io_ns;
+        self.router_drain_ns += other.router_drain_ns;
+    }
+
+    fn hit_pct(&self) -> f64 {
+        let total = self.hit_experts + self.miss_experts;
+        if total == 0 {
+            100.0
+        } else {
+            100.0 * (self.hit_experts as f64) / (total as f64)
+        }
+    }
+}
+
 struct Hy4MoeStreamState {
     disk_index: Vec<LayerExpertDiskIndex>,
     transport: AnyIoTransport,
@@ -2488,15 +2558,55 @@ struct Hy4MoeStreamState {
     stream_ws: MoeStreamWorkspace,
     topk_scratch: Vec<u32>,
     pread_interleave_scratch: Vec<u8>,
+    stats_enabled: bool,
+    step_stats: MoeStreamStats,
+    cum_stats: MoeStreamStats,
 }
 
 impl Hy4MoeStreamState {
+    fn stats_enabled_from_env() -> bool {
+        std::env::var(MOE_STREAM_STATS_ENV).is_ok_and(|v| v != "0" && !v.is_empty())
+    }
+
     fn release_all_pins_after_drain(&mut self) {
         let done = self.pool.fence().completed_epoch();
         for cache in &mut self.caches {
             cache.advance_completed_epoch(done);
             cache.release_all_pins();
         }
+    }
+
+    fn finish_forward_and_release_pins(&mut self, batch: usize) {
+        self.release_all_pins_after_drain();
+        if !self.stats_enabled || self.step_stats.layer_calls == 0 {
+            return;
+        }
+        let s = self.step_stats;
+        self.cum_stats.accumulate(&s);
+        let c = self.cum_stats;
+        eprintln!(
+            "genie: moe_stream transport={} fwd={} batch={} layers={} full_hits={} scans={} hits={} misses={} hit_pct={:.2} waves={} fences={} staging_chunks={} staging_drains={} load_mib={:.2} io_ms={:.2} router_drain_ms={:.2} cum_hit_pct={:.2} cum_load_gib={:.3} cum_io_ms={:.1}",
+            self.transport.name(),
+            c.forward_count,
+            batch,
+            s.layer_calls,
+            s.full_hit_layers,
+            s.prefill_scan_layers,
+            s.hit_experts,
+            s.miss_experts,
+            s.hit_pct(),
+            s.waves_total,
+            s.fence_waits,
+            s.staging_chunks,
+            s.staging_drains,
+            s.load_bytes as f64 / (1024.0 * 1024.0),
+            s.io_ns as f64 / 1e6,
+            s.router_drain_ns as f64 / 1e6,
+            c.hit_pct(),
+            c.load_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            c.io_ns as f64 / 1e6,
+        );
+        self.step_stats = MoeStreamStats::default();
     }
 
     fn reset_layer_cache_on_io_error(&mut self, pool_layer_idx: usize) {
@@ -2506,6 +2616,32 @@ impl Hy4MoeStreamState {
                 fresh.advance_completed_epoch(done);
                 *cache = fresh;
             }
+        }
+    }
+}
+
+impl Drop for Hy4MoeStreamState {
+    fn drop(&mut self) {
+        if self.stats_enabled && self.cum_stats.layer_calls > 0 {
+            let c = self.cum_stats;
+            eprintln!(
+                "genie: moe_stream_summary transport={} forwards={} layers={} full_hits={} scans={} hits={} misses={} hit_pct={:.2} waves={} fences={} staging_chunks={} staging_drains={} load_gib={:.3} io_ms={:.1} router_drain_ms={:.1}",
+                self.transport.name(),
+                c.forward_count,
+                c.layer_calls,
+                c.full_hit_layers,
+                c.prefill_scan_layers,
+                c.hit_experts,
+                c.miss_experts,
+                c.hit_pct(),
+                c.waves_total,
+                c.fence_waits,
+                c.staging_chunks,
+                c.staging_drains,
+                c.load_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                c.io_ns as f64 / 1e6,
+                c.router_drain_ns as f64 / 1e6,
+            );
         }
     }
 }
@@ -3614,8 +3750,12 @@ impl Hy4FlashModel {
             .saturating_add(ws_est_bytes)
             .saturating_add(options.extra_reserve_bytes);
 
-        let k_stage = config.text.num_experts_per_tok;
         let max_split_bytes = disk_index.max_split_staging_bytes();
+        let mut k_stage = split_staging_capacity_experts(
+            max_split_bytes,
+            config.text.num_experts_per_tok,
+            config.text.n_routed_experts,
+        );
         let shared_staging_bytes = if max_split_bytes > 0 {
             MoeSplitStagingBuffer::required_bytes(k_stage, max_split_bytes)?
         } else {
@@ -3638,14 +3778,35 @@ impl Hy4FlashModel {
                 total_pool_bytes: 0,
             }
         } else {
-            plan_moe_residency(&UmaResidencyInputs {
+            match plan_moe_residency(&UmaResidencyInputs {
                 recommended_max_working_set_bytes,
                 total_uma_bytes,
                 fixed_non_expert_bytes,
                 shared_staging_bytes,
-                layer_specs,
+                layer_specs: layer_specs.clone(),
                 policy: options.residency_policy,
-            })?
+            }) {
+                Ok(plan) => plan,
+                Err(blocks::MoeCacheError::InsufficientUma { .. })
+                    if k_stage > config.text.num_experts_per_tok =>
+                {
+                    k_stage = config.text.num_experts_per_tok;
+                    let fallback_staging_bytes = if max_split_bytes > 0 {
+                        MoeSplitStagingBuffer::required_bytes(k_stage, max_split_bytes)?
+                    } else {
+                        0
+                    };
+                    plan_moe_residency(&UmaResidencyInputs {
+                        recommended_max_working_set_bytes,
+                        total_uma_bytes,
+                        fixed_non_expert_bytes,
+                        shared_staging_bytes: fallback_staging_bytes,
+                        layer_specs,
+                        policy: options.residency_policy,
+                    })?
+                }
+                Err(err) => return Err(err.into()),
+            }
         };
 
         let is_streamed = residency_plan.is_streamed();
@@ -3793,6 +3954,9 @@ impl Hy4FlashModel {
                     max_batch_tokens * config.text.num_experts_per_tok,
                 ),
                 pread_interleave_scratch,
+                stats_enabled: Hy4MoeStreamState::stats_enabled_from_env(),
+                step_stats: MoeStreamStats::default(),
+                cum_stats: MoeStreamStats::default(),
             })
         } else {
             None
@@ -4587,7 +4751,7 @@ impl Hy4FlashModel {
         epilogue(&enc, &self.ws.logits_out)?;
         enc.finish()?;
         if let Some(st) = &mut self.moe_stream {
-            st.release_all_pins_after_drain();
+            st.finish_forward_and_release_pins(total_rows);
         }
         Ok(())
     }
@@ -4879,7 +5043,7 @@ impl Hy4FlashModel {
             epilogue(&enc, &self.ws.logits_out)?;
             enc.finish()?;
             if let Some(st) = &mut self.moe_stream {
-                st.release_all_pins_after_drain();
+                st.finish_forward_and_release_pins(batch);
             }
             let out = if read_logits_to_host {
                 let raw = &self.ws.logits_out.as_bytes()[..head_rows * tc.vocab_size * 4];
@@ -4895,7 +5059,7 @@ impl Hy4FlashModel {
         } else {
             enc.finish()?;
             if let Some(st) = &mut self.moe_stream {
-                st.release_all_pins_after_drain();
+                st.finish_forward_and_release_pins(batch);
             }
             (Vec::new(), None)
         };
@@ -5143,7 +5307,7 @@ impl Hy4FlashModel {
         epilogue(&enc, &self.ws.logits_out)?;
         enc.finish()?;
         if let Some(st) = &mut self.moe_stream {
-            st.release_all_pins_after_drain();
+            st.finish_forward_and_release_pins(num_lanes);
         }
 
         for (b, (sess, tok)) in lanes.iter_mut().enumerate() {
@@ -5305,18 +5469,22 @@ impl Hy4FlashModel {
                     .encode_post_branch(&enc, &self.ws, l, false, batch)?;
                 enc.finish()?;
                 if let Some(st) = &mut self.moe_stream {
-                    st.release_all_pins_after_drain();
+                    st.finish_forward_and_release_pins(batch);
                 }
             }
             let post_mlp_state = read_f32_prefix(&self.ws.x_4stream, state_floats);
             let (router_topk_ids, router_topk_weights) = if is_moe {
                 let assign = batch * tc.num_experts_per_tok;
-                let ids: Vec<u32> = self.ws.moe_ws.topk_ids.as_bytes()[..assign * 4]
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| u32::from_le_bytes(*c))
-                    .collect();
+                let ids: Vec<u32> = if let Some(st) = &self.moe_stream {
+                    st.topk_scratch[..assign].to_vec()
+                } else {
+                    self.ws.moe_ws.topk_ids.as_bytes()[..assign * 4]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| u32::from_le_bytes(*c))
+                        .collect()
+                };
                 let wts = read_f32_prefix(&self.ws.moe_ws.topk_weights, assign);
                 (Some(ids), Some(wts))
             } else {
@@ -7579,6 +7747,9 @@ impl Hy4GpuTrunk {
         let moe_inter = tc.moe_intermediate_size;
         let total_assign = batch * top_k;
 
+        let stats_enabled = moe_stream.as_ref().is_some_and(|s| s.stats_enabled);
+        let t_router_drain = stats_enabled.then(Instant::now);
+
         // Commit router + latent_down so `topk_ids` can be read on host for LRU wave planning.
         let prev = std::mem::replace(enc, device.encode()?);
         prev.finish()?;
@@ -7586,6 +7757,9 @@ impl Hy4GpuTrunk {
         let st = moe_stream
             .as_mut()
             .ok_or_else(|| Hy4ModelError::InvalidState("missing Hy4MoeStreamState".to_string()))?;
+        if let Some(t0) = t_router_drain {
+            st.step_stats.router_drain_ns += t0.elapsed().as_nanos() as u64;
+        }
 
         st.topk_scratch.clear();
         let raw_ids = &ws.moe_ws.topk_ids.as_bytes()[..total_assign * 4];
@@ -7612,6 +7786,87 @@ impl Hy4GpuTrunk {
         };
         for _ in 1..waves.len() {
             let _ = st.pool.fence_mut().next_epoch();
+        }
+        if st.stats_enabled {
+            st.step_stats.layer_calls += 1;
+            st.step_stats.waves_total += waves.len() as u64;
+            if is_prefill_scan {
+                st.step_stats.prefill_scan_layers += 1;
+            }
+            if waves.len() == 1 && waves[0].loads.is_empty() {
+                st.step_stats.full_hit_layers += 1;
+            }
+            for w in &waves {
+                if w.loads.is_empty() {
+                    st.step_stats.hit_experts += w.active_pairs.len() as u64;
+                } else {
+                    st.step_stats.miss_experts += w.loads.len() as u64;
+                    if w.requires_fence_before_load {
+                        st.step_stats.fence_waits += 1;
+                    }
+                }
+            }
+        }
+
+        // Fast 100%-hit single-wave path: zero NVMe I/O and zero scatter/combine copy.
+        if waves.len() == 1 && waves[0].loads.is_empty() {
+            let (slot_ids, _wave_assign) = waves[0].remap_topk_ids(&st.topk_scratch, num_experts);
+            let mut topk_buf = ws.moe_ws.topk_ids.clone();
+            topk_buf.write_u32(&slot_ids)?;
+
+            let layer_pool = st
+                .pool
+                .layer(pool_layer_idx)
+                .ok_or_else(|| Hy4ModelError::InvalidState("missing MoE layer pool".to_string()))?;
+            if batch <= MAX_MOE_INDIRECT_GEMV_TOKENS {
+                encode_moe_indirect_gemv_with_epilogue(
+                    enc,
+                    &ws.latent_z,
+                    layer_pool.w13_view(),
+                    layer_pool.w2_view(),
+                    &ws.moe_ws,
+                    batch,
+                    slot_count,
+                    top_k,
+                    latent_dim,
+                    moe_inter,
+                    self.moe_activation,
+                    MoeCombineEpilogue::PlainOut(&ws.latent_z_out),
+                )?;
+            } else if let Some(ts) = &ws.moe_tensor_scratch {
+                encode_moe_bucketed_gemm_tensor_with_epilogue(
+                    enc,
+                    &ws.latent_z,
+                    layer_pool.w13_view(),
+                    layer_pool.w2_view(),
+                    &ws.moe_ws,
+                    ts,
+                    batch,
+                    slot_count,
+                    top_k,
+                    latent_dim,
+                    moe_inter,
+                    self.moe_activation,
+                    MoeCombineEpilogue::PlainOut(&ws.latent_z_out),
+                )?;
+            } else {
+                encode_moe_bucketed_gemm_with_epilogue(
+                    enc,
+                    &ws.latent_z,
+                    layer_pool.w13_view(),
+                    layer_pool.w2_view(),
+                    &ws.moe_ws,
+                    batch,
+                    slot_count,
+                    top_k,
+                    latent_dim,
+                    moe_inter,
+                    self.moe_activation,
+                    MoeCombineEpilogue::PlainOut(&ws.latent_z_out),
+                )?;
+            }
+            st.pool.fence().signal_gpu_epoch(enc, waves[0].wave_epoch)?;
+            return Ok(());
         }
 
         let w13_is_split = st.disk_index[pool_layer_idx].w13_is_split;
@@ -7815,6 +8070,12 @@ fn load_hy4_wave_misses<'a>(
     if loads.is_empty() {
         return Ok(());
     }
+    let stats_enabled = st.stats_enabled;
+    let t_io = stats_enabled.then(Instant::now);
+    if stats_enabled {
+        let bpe = st.disk_index[pool_layer_idx].bytes_per_expert as u64;
+        st.step_stats.load_bytes += (loads.len() as u64).saturating_mul(bpe);
+    }
     let w13_is_split = st.disk_index[pool_layer_idx].w13_is_split;
 
     if !w13_is_split {
@@ -7845,6 +8106,9 @@ fn load_hy4_wave_misses<'a>(
             st.transport.submit_batch(&ops, wait, None)?
         };
         sub.wait_until_completed()?;
+        if let Some(t0) = t_io {
+            st.step_stats.io_ns += t0.elapsed().as_nanos() as u64;
+        }
         return Ok(());
     }
 
@@ -7997,6 +8261,9 @@ fn load_hy4_wave_misses<'a>(
                 }
             }
         }
+        if let Some(t0) = t_io {
+            st.step_stats.io_ns += t0.elapsed().as_nanos() as u64;
+        }
         return Ok(());
     }
 
@@ -8007,7 +8274,13 @@ fn load_hy4_wave_misses<'a>(
         .capacity_experts();
 
     for (chunk_idx, chunk) in loads.chunks(staging_cap.max(1)).enumerate() {
+        if stats_enabled {
+            st.step_stats.staging_chunks += 1;
+        }
         if chunk_idx > 0 {
+            if stats_enabled {
+                st.step_stats.staging_drains += 1;
+            }
             let drained = std::mem::replace(enc, device.encode()?);
             drained.finish()?;
         }
@@ -8080,6 +8353,9 @@ fn load_hy4_wave_misses<'a>(
         )?;
         *split_staging_in_flight = true;
         *last_interleave_epoch = wave_epoch;
+    }
+    if let Some(t0) = t_io {
+        st.step_stats.io_ns += t0.elapsed().as_nanos() as u64;
     }
     Ok(())
 }
@@ -10298,5 +10574,28 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod stream_staging_tests {
+    use super::*;
+
+    #[test]
+    fn split_staging_capacity_scales_with_budget_and_clamps() {
+        // Real Hy4-flash Q4G64 split W13 (~2.53 MiB/expert, 512 experts, top-16) -> 101 experts.
+        let hy4_cap = split_staging_capacity_experts(2_654_208, 16, 512);
+        assert_eq!(hy4_cap, 101);
+        // Very small experts clamp to MAX_SPLIT_STAGING_EXPERTS (128).
+        assert_eq!(split_staging_capacity_experts(16_384, 16, 512), 128);
+        // Tiny test fixture clamps to num_experts (8).
+        assert_eq!(split_staging_capacity_experts(16_384, 2, 8), 8);
+        // Huge expert never drops below top_k (16).
+        assert_eq!(
+            split_staging_capacity_experts(32 * 1024 * 1024, 16, 512),
+            16
+        );
+        // Zero split bytes (non-split) returns top_k.
+        assert_eq!(split_staging_capacity_experts(0, 16, 512), 16);
     }
 }
