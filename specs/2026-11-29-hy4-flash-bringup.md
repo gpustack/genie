@@ -198,7 +198,7 @@ pub fn encode_mla_attend_causal(
       Acceptance: 27-layer SigLIP2-400M ViT (`hidden = 1152`, `intermediate = 4304`, `16` heads, `head_dim = 72`, LayerNorm, GELU, bilinear `position_embedding`, mixed `Q8G64`/`BF16`) + RMSNorm + 2x2 spatial-merge `perceive` MLP + `image_newline`, plus 3D `(t, h, w)` MRoPE position builder and image-token Engram mask helper; passes isolated parity vs Python/FP64 reference and negative controls.
       Verify: `cargo clippy -p hy4_flash --all-targets -- -D warnings && cargo test -p hy4_flash --test vision_parity`
 
-- [ ] **T6 · Multimodal Vision Wiring + `DFly2` Speculative Drafter & Tree-8 Verify**
+- [x] **T6 · Multimodal Vision Wiring + `DFly2` Speculative Drafter & Tree-8 Verify**
       Blocked by: T4, T5
       Owns: `crates/models/hy4_flash/src/{dfly2,model,lib}.rs`, `crates/spec/src/verify_budget.rs`, `crates/engine/src/hy4_flash_resident.rs`, `crates/genie/src/{main,adapter}.rs`
       Gate: review

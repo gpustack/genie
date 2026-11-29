@@ -1018,7 +1018,19 @@ fn run(arguments: &[String]) -> Result<(), String> {
         for line in plan_visuals(&options.visuals, patch_geometry(&model_dir)?)? {
             eprintln!("genie: {line}");
         }
-        return Err(refuse_visual_inference());
+        if !is_hy4_flash_model(&model_dir) {
+            return Err(refuse_visual_inference());
+        }
+        if options
+            .visuals
+            .iter()
+            .any(|v| v.kind != VisualInputKind::Image)
+        {
+            return Err(
+                "Hy4-flash currently supports --image inputs only (--frames is not supported yet)"
+                    .to_string(),
+            );
+        }
     }
 
     if is_hy4_flash_model(&model_dir) {
@@ -1444,7 +1456,41 @@ fn generate_via_engine(
             .with_expert_residency(expert_residency),
     )
     .map_err(|error| format!("cannot open the model: {error}"))?;
-    let mut req = engine::GenerationRequest::from_prompt(&options.prompt);
+    let mut req = if options.visuals.is_empty() {
+        engine::GenerationRequest::from_prompt(&options.prompt)
+    } else {
+        let mut parts = Vec::with_capacity(options.visuals.len() + 1);
+        for visual in &options.visuals {
+            if visual.kind != VisualInputKind::Image {
+                eng.shutdown();
+                return Err(
+                    "only --image inputs are supported for multimodal generation".to_string(),
+                );
+            }
+            let bytes = std::fs::read(&visual.source).map_err(|error| {
+                eng.shutdown();
+                format!("cannot read image '{}': {error}", visual.source.display())
+            })?;
+            parts.push(engine::ContentPart::Visual(engine::VisualPart {
+                kind: engine::VisualKind::Image,
+                frames: vec![engine::RawFrame {
+                    seconds: 0.0,
+                    source: engine::VisualSource::Inline(bytes),
+                }],
+            }));
+        }
+        if !options.prompt.is_empty() {
+            parts.push(engine::ContentPart::Text(engine::TextPart::from(
+                options.prompt.clone(),
+            )));
+        }
+        let mut chat_req = engine::GenerationRequest::from_user("");
+        chat_req.messages = vec![engine::Message::with_content(
+            engine::Role::User,
+            engine::Content::from_parts(parts),
+        )];
+        chat_req
+    };
     req.max_tokens = Some(u32::try_from(options.max_tokens).unwrap_or(u32::MAX));
     req.sampling.temperature = Some(0.0);
     let stream = eng
@@ -2158,14 +2204,50 @@ impl PrefixCacheFlags {
 /// Default subdirectory inside `--model` probed for a bundled DFlash2 drafter.
 const MODEL_SPECULATOR_SUBDIR: &str = "speculator";
 
-/// Discover `<model>/speculator/` when it is a directory containing `config.json`.
-fn discover_model_speculator(model_dir: &Path) -> Option<PathBuf> {
-    let candidate = model_dir.join(MODEL_SPECULATOR_SUBDIR);
-    if candidate.is_dir() && candidate.join("config.json").is_file() {
-        Some(candidate)
-    } else {
-        None
+/// Default subdirectory inside a `Hy4-flash` `--model` probed for a bundled `DFly2` drafter.
+const HY4_DFLY_SUBDIR: &str = "dfly";
+
+/// Parse a safe relative subdirectory from `config.json`'s `speculative_config.model`
+/// (rejecting absolute paths or `..` traversal components).
+fn read_speculative_subdir_from_config(model_dir: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(model_dir.join("config.json")).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let subdir = val.get("speculative_config")?.get("model")?.as_str()?;
+    let rel = Path::new(subdir);
+    if subdir.is_empty()
+        || rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
     }
+    Some(model_dir.join(rel))
+}
+
+/// Discover a bundled speculative drafter directory containing `config.json`.
+///
+/// Precedence:
+/// 1. `<model>/speculator/` (Genie convention),
+/// 2. `<model>/<speculative_config.model>` when declared in `config.json`,
+/// 3. `<model>/dfly/` for `Hy4-flash` checkpoints.
+fn discover_model_speculator(model_dir: &Path) -> Option<PathBuf> {
+    let spec_candidate = model_dir.join(MODEL_SPECULATOR_SUBDIR);
+    if spec_candidate.is_dir() && spec_candidate.join("config.json").is_file() {
+        return Some(spec_candidate);
+    }
+    if let Some(cfg_candidate) = read_speculative_subdir_from_config(model_dir) {
+        if cfg_candidate.is_dir() && cfg_candidate.join("config.json").is_file() {
+            return Some(cfg_candidate);
+        }
+    }
+    if is_hy4_flash_model(model_dir) {
+        let dfly_candidate = model_dir.join(HY4_DFLY_SUBDIR);
+        if dfly_candidate.is_dir() && dfly_candidate.join("config.json").is_file() {
+            return Some(dfly_candidate);
+        }
+    }
+    None
 }
 
 /// Speculative decoding's flags.
@@ -6276,5 +6358,70 @@ mod tests {
                 .expect("non-expert trunk exceeding usable UMA must emit UMA warning");
             assert!(impossible_warn.contains("exceed recommended GPU working set"));
         }
+    }
+
+    #[test]
+    fn discover_model_speculator_probes_hy4_dfly_and_honors_no_speculative() {
+        let dir = std::env::temp_dir().join(format!("genie-hy4-dfly-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dfly")).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type": "hy_v4_flash", "text_config": {"model_type": "hy_v4_flash"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("dfly/config.json"),
+            r#"{"model_type": "hy_v4_flash_dfly"}"#,
+        )
+        .unwrap();
+
+        let found = discover_model_speculator(&dir).expect("should auto-discover dfly/");
+        assert_eq!(found, dir.join("dfly"));
+
+        // `speculative_config.model` custom subdir takes precedence over default `dfly/`.
+        std::fs::create_dir_all(dir.join("custom_draft")).unwrap();
+        std::fs::write(
+            dir.join("custom_draft/config.json"),
+            r#"{"model_type": "hy_v4_flash_dfly"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type": "hy_v4_flash", "speculative_config": {"model": "custom_draft"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            discover_model_speculator(&dir),
+            Some(dir.join("custom_draft"))
+        );
+
+        // Genie `<model>/speculator/` convention takes highest precedence.
+        std::fs::create_dir_all(dir.join("speculator")).unwrap();
+        std::fs::write(
+            dir.join("speculator/config.json"),
+            r#"{"model_type": "hy_v4_flash_dfly"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            discover_model_speculator(&dir),
+            Some(dir.join("speculator"))
+        );
+
+        let flags_default = SpeculativeFlags::default();
+        let cfg = flags_default
+            .into_config_for_model(&dir)
+            .unwrap()
+            .expect("fail-open speculator config");
+        assert_eq!(cfg.drafter, dir.join("speculator"));
+        assert!(cfg.fail_open);
+
+        let flags_off = SpeculativeFlags {
+            disabled: true,
+            ..Default::default()
+        };
+        assert!(flags_off.into_config_for_model(&dir).unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
