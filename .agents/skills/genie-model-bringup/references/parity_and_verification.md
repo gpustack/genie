@@ -1,0 +1,48 @@
+# Numerical Parity, Verification, and Benchmark Gates
+
+## 1. Mandatory Staged Correctness Ladder
+
+Never jump straight to fused prefill or speculative decoding. Pass each rung in order:
+
+1. **Rung 1 — Isolated Operator Parity (`cargo test -p metal`)**:
+   - Every new Metal kernel must have a deterministic GPU unit test compared against an **exact FP64 (or FP32) CPU reference** covering:
+     - Aligned shapes **and** unaligned tail dimensions (non-multiple of tile/group size).
+     - Edge inputs: zeros, negative values, subnormals, large magnitudes (`hsat` FP16 saturation bounds `±65504.0`).
+     - A **negative control** proving perturbed weights/inputs/metadata fail the check immediately.
+2. **Rung 2 — Layer-by-Layer Forward Parity (`M = 1`)**:
+   - Run an independent reference (`mlx`, `transformers`, or FP64 CPU reference) on 1–3 deterministic prompts and compare at layer checkpoints:
+     - Token embedding output (`max_abs <= 1e-4` for BF16/F32).
+     - Layer 0 post-attention, post-MLP/MoE, and residual stream (`cos_sim >= 0.9999`).
+     - Final logits top-1 token and top-5 ordering.
+   - Common silent divergence sources to check immediately:
+     - Residual stream or RMSNorm accidentally truncated to FP16/BF16 (must stay FP32!).
+     - Router gate or low-rank loop/HC projections truncated to FP16 (check discrete top-k expert IDs match 100%).
+     - Interleaved vs half-split RoPE / MRoPE (`mrope_interleaved: true` vs `false`), attention scale (`1/sqrt(d)` vs custom), `qk_norm`, `learnable_sink`, or `swiglu_limit` / softcap order.
+     - Quantization packing order (`U32` MLX little-endian affine `w * scale + bias`, `group_size = 64`).
+3. **Rung 3 — End-to-End `M = 1` Greedy Parity (`temperature = 0`)**:
+   - Compare 64–128 generated tokens against the reference engine on identical tokenized prompts.
+   - Target: **`100.0%` greedy prefix match** on factory (`bf16` KV / `bf16` act) mode.
+4. **Rung 4 — Prefill, Prefix-Cache, Concurrency & Speculative Parity**:
+   - **Prefill vs token-by-token**: chunked prefill (`M = 64, 512, 2048`) must produce the exact same greedy continuation as sequential `M = 1` steps.
+   - **Cold vs Radix prefix replay**: 0% / 20% / 50% / 80% multi-turn prefix reuse must match cold greedy output `100.0%` (including SWA/ShortConv/GDN/IHC checkpoint restore).
+   - **Plain vs Speculative (`+dflash2` / `+mtp` / `+dfly2`)**: greedy output must match `100.0%` across single-stream (`1×`) and multi-lane (`2×/4×/8×`) verification and rollback.
+   - **FullResident vs Streamed MoE**: under tight synthetic caps (`GENIE_EXPERT_CACHE_BYTES` at `50%`, `25%`, and `slots == top_k`), greedy output must match `FullResident` `100.0%`.
+
+## 2. Profiling & Optimization Discipline (Only After Rung 3 Passes)
+
+1. Capture real GPU phase attribution first (`GENIE_TRACE_ATTRIBUTION=split:<path>` or `kernel:<path>`).
+2. Classify each hotspot by Roofline `M_ridge(W, A)` (`genie-metal-kernels-overview/references/common/bitwidth_aware_tiling.md`):
+   - `M = 1` decode → DRAM bandwidth bound (`90–98%` of chip peak BW; minimize barriers and TG SRAM).
+   - `M = 2..16` verify → transition regime (watch wave quantization and SLC residency; avoid unnecessary TG staging when working set fits SLC).
+   - `M >= 64` prefill → compute/TensorOps bound (maximize `BM × BN` tile reuse, fuse epilogues, reuse converted activations across sibling projections).
+3. Verify on **both** target Apple Silicon tiers when available (Apple10 Metal 4 TensorOps + Apple8 half-MMA fallback).
+4. Back-propagate every verified speedup **and every refuted optimization (with its re-evaluation trigger)** into `.agents/skills/genie-metal-kernels-overview/`.
+
+## 3. Mandatory Merge Gates
+
+```sh
+make lint          # cargo fmt, clippy -D warnings, zero-warning metallib, verify-specs.py
+make test          # workspace CPU & harness tests
+make verify        # all shipped Metal GPU kernel suites
+make verify gate   # confirms negative controls are rejected
+```
