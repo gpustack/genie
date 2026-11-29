@@ -1997,6 +1997,17 @@ impl Drain {
 
 /// One request's decode state.
 ///
+/// Empty EOS set used when a request sets `ignore_eos = true`.
+static EMPTY_EOS: BTreeSet<u32> = BTreeSet::new();
+
+fn effective_eos(eos: &BTreeSet<u32>, ignore_eos: bool) -> &BTreeSet<u32> {
+    if ignore_eos {
+        &EMPTY_EOS
+    } else {
+        eos
+    }
+}
+
 /// The resident serves a group of requests together, so everything the decode
 /// loop touches is per request and lives here: two requests in a group must
 /// not share a sampler, a history, a text filter or a drain. A field on the
@@ -6370,7 +6381,7 @@ impl QwenResident {
                     })
                     .map_err(|error| GenerationError::Device(error.to_string()))?;
                 let tok = Self::chosen(&run.sampler)?;
-                if effective_room > 1 && !self.eos.contains(&tok) {
+                if effective_room > 1 && (run.job.request.ignore_eos || !self.eos.contains(&tok)) {
                     let next_k = qwen3_5::DEFAULT_MTP_DRAFT_TOKENS
                         .min(effective_room.saturating_sub(2))
                         .min(context.saturating_sub(pos + 2));
@@ -6426,7 +6437,7 @@ impl QwenResident {
                     other => GenerationError::Device(other.to_string()),
                 })?;
                 emitted.push(tok);
-                if self.eos.contains(&tok) {
+                if !run.job.request.ignore_eos && self.eos.contains(&tok) {
                     hit_eos = true;
                     break;
                 }
@@ -7035,10 +7046,11 @@ impl QwenResident {
                         emitted_per_lane.push(Err(err));
                         continue;
                     }
+                    let eos_stops = effective_eos(&self.eos, active[idx].job.request.ignore_eos);
                     let mut outcome = spec::tree::verify_tree_greedy_with_stops(
                         tree,
                         &target_next,
-                        StopIds::new(&self.eos),
+                        StopIds::new(eos_stops),
                     );
                     if let Some(tb) = active[idx].thinking_budget.as_ref() {
                         let keep_len = tb.preview_keep_len(&outcome.emitted_tokens);
@@ -7074,6 +7086,7 @@ impl QwenResident {
                     active[idx].sampler.begin_history_batch();
                     let mut draws = Vec::with_capacity(w);
                     let mut draw_err = None;
+                    let eos_stops = effective_eos(&self.eos, active[idx].job.request.ignore_eos);
                     for (row, row_outcome) in outcomes.into_iter().enumerate() {
                         let chosen = match row_outcome {
                             Ok(tok) => tok,
@@ -7090,7 +7103,7 @@ impl QwenResident {
                             token: chosen,
                             greedy,
                         });
-                        if self.eos.contains(&chosen) {
+                        if eos_stops.contains(&chosen) {
                             break;
                         }
                         if row < proposed.len() && chosen != proposed[row] {
@@ -7119,7 +7132,7 @@ impl QwenResident {
                         let mut verification = verify_match(
                             proposed,
                             &draws,
-                            StopIds::new(&self.eos),
+                            StopIds::new(eos_stops),
                             #[cfg(feature = "acceptance")]
                             None,
                         );
@@ -10160,7 +10173,7 @@ impl QwenResident {
         let Some(next) = run.next.take() else {
             return Ok(None);
         };
-        if self.eos.contains(&next) {
+        if !run.job.request.ignore_eos && self.eos.contains(&next) {
             // Generation ended on the model rather than on a marker, so
             // any text still held back is part of the answer and is owed
             // to the reader before the outcome.
@@ -10435,7 +10448,7 @@ impl QwenResident {
         fwd_res?;
 
         for &tok in inject {
-            if self.eos.contains(&tok) {
+            if !run.job.request.ignore_eos && self.eos.contains(&tok) {
                 run.text.finish(
                     &mut run.generated,
                     &mut run.decoded_bytes,
@@ -11399,6 +11412,7 @@ impl QwenResident {
         #[cfg(feature = "acceptance")]
         let mut forced_injected = false;
 
+        let ignore_eos = input.job.request.ignore_eos;
         if can_batch_draws {
             if input.cancelled() {
                 let _ = self.model.rewind(position);
@@ -11423,7 +11437,7 @@ impl QwenResident {
                     token: chosen,
                     greedy,
                 });
-                if self.eos.contains(&chosen) {
+                if !ignore_eos && self.eos.contains(&chosen) {
                     break;
                 }
                 if row < proposed.len() && chosen != proposed[row] {
@@ -11452,9 +11466,11 @@ impl QwenResident {
                     return Ok(outcome);
                 }
                 #[cfg(feature = "acceptance")]
-                let (injected, injected_at_position) =
-                    Self::injected_draw(row, proposed.get(row).copied(), requested, &self.eos)
-                        .map_or((None, false), |draw| (Some(draw.token), draw.injected));
+                let (injected, injected_at_position) = {
+                    let eos_stops = effective_eos(&self.eos, ignore_eos);
+                    Self::injected_draw(row, proposed.get(row).copied(), requested, eos_stops)
+                        .map_or((None, false), |draw| (Some(draw.token), draw.injected))
+                };
                 #[cfg(not(feature = "acceptance"))]
                 let (injected, _injected_at_position): (Option<u32>, bool) = (None, false);
 
@@ -11481,7 +11497,7 @@ impl QwenResident {
                     token: chosen,
                     greedy: sampler.is_greedy(),
                 });
-                if self.eos.contains(&chosen) {
+                if !ignore_eos && self.eos.contains(&chosen) {
                     break;
                 }
                 if injected.is_none() && row < proposed.len() && chosen != proposed[row] {
@@ -11499,18 +11515,19 @@ impl QwenResident {
 
         // Step six: the shared verifier, through the one place the forced
         // position is handed out. See [`verify_block_with_acceptance`].
+        let eos_stops = effective_eos(&self.eos, ignore_eos);
         #[cfg(feature = "acceptance")]
         let mut verification = Self::verify_block_with_acceptance(
             trace,
             anchor,
             &proposed,
             &draws,
-            &self.eos,
+            eos_stops,
             requested,
             forced_injected,
         );
         #[cfg(not(feature = "acceptance"))]
-        let mut verification = verify_match(&proposed, &draws, StopIds::new(&self.eos));
+        let mut verification = verify_match(&proposed, &draws, StopIds::new(eos_stops));
         let mut kept_all = true;
         if let Some(tb) = input.thinking_budget {
             let keep_len = tb.preview_keep_len(&verification.emitted);
@@ -11669,8 +11686,9 @@ impl QwenResident {
             target_next.push(chosen);
         }
 
+        let eos_stops = effective_eos(&self.eos, input.job.request.ignore_eos);
         let mut outcome =
-            spec::tree::verify_tree_greedy_with_stops(&tree, &target_next, StopIds::new(&self.eos));
+            spec::tree::verify_tree_greedy_with_stops(&tree, &target_next, StopIds::new(eos_stops));
         if let Some(tb) = input.thinking_budget {
             let keep_len = tb.preview_keep_len(&outcome.emitted_tokens);
             if keep_len < outcome.emitted_tokens.len() {

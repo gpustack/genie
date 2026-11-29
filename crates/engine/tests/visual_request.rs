@@ -167,6 +167,7 @@ fn engine_drives_a_visual_request_to_first_token() {
         enable_thinking: None,
         reasoning_effort: None,
         thinking_budget: None,
+        ignore_eos: false,
     };
     let stream = engine.submit(request).expect("the request submits");
     let _event = stream
@@ -217,6 +218,7 @@ fn engine_streams_text_after_visual_block() {
         enable_thinking: None,
         reasoning_effort: None,
         thinking_budget: None,
+        ignore_eos: false,
     };
     let stream = engine
         .submit(request)

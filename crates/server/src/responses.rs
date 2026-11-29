@@ -89,6 +89,7 @@ impl ResponsesRequest {
             ),
             reasoning_effort: self.reasoning_effort,
             thinking_budget: self.thinking_budget,
+            ignore_eos: false,
         }
     }
 }

@@ -60,8 +60,27 @@ const PREFILL_BLOCK_ROWS: usize = 512;
 /// `4`-token DSA IndexPool alignment and saturates MoE prefill tiles).
 const PREFILL_COLD_BLOCK_ROWS: usize = 2048;
 
-/// Maximum host-RAM prefix checkpoint budget retained by [`Hy4PrefixCache`].
+/// Fallback host-RAM prefix checkpoint budget retained by [`Hy4PrefixCache`]
+/// when no explicit budget is configured.
 const MAX_HY4_PREFIX_CACHE_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+/// Upper safety cap (`16 GiB`) for an explicitly configured [`Hy4PrefixCache`]
+/// host-RAM budget.
+const MAX_CONFIGURED_HY4_PREFIX_CACHE_BYTES: usize = 16 * 1024 * 1024 * 1024;
+
+/// Choose the prefill chunk row ceiling for the active residency mode.
+///
+/// Full-resident runs interleave `512`-row prefill chunks while another lane is
+/// decoding so streaming ITL stays bounded. Streamed-MoE runs keep `2048`-row
+/// chunks even under active decode to avoid redundant NVMe expert scans across
+/// small chunks.
+fn hy4_prefill_chunk_rows(has_active_decode: bool, is_streamed_moe: bool) -> usize {
+    if has_active_decode && !is_streamed_moe {
+        PREFILL_BLOCK_ROWS
+    } else {
+        PREFILL_COLD_BLOCK_ROWS
+    }
+}
 
 /// Maximum intermediate checkpoints captured along a single prompt prefill.
 const MAX_INTERMEDIATE_CHECKPOINTS: usize = 16;
@@ -165,33 +184,63 @@ fn hash_token_page(namespace_hash: u64, tokens: &[u32]) -> u64 {
     }
 }
 
-struct CachedHy4PrefixEntry {
+trait PrefixCheckpointBytes {
+    fn byte_len(&self) -> usize;
+}
+
+impl PrefixCheckpointBytes for Hy4Checkpoint {
+    fn byte_len(&self) -> usize {
+        Hy4Checkpoint::byte_len(self)
+    }
+}
+
+fn resolve_hy4_prefix_budget_bytes(
+    cfg: &PrefixCacheConfig,
+    uma_safe_cap_bytes: Option<usize>,
+) -> usize {
+    let configured = usize::try_from(cfg.hot_bytes).unwrap_or(usize::MAX);
+    let admission_cap = usize::try_from(cfg.admission_total_bytes).unwrap_or(usize::MAX);
+    if configured == 0 {
+        MAX_HY4_PREFIX_CACHE_BYTES.min(admission_cap)
+    } else {
+        let safe_cap = uma_safe_cap_bytes.unwrap_or(MAX_CONFIGURED_HY4_PREFIX_CACHE_BYTES);
+        configured.min(admission_cap).min(safe_cap)
+    }
+}
+
+struct CachedHy4PrefixEntry<C = Hy4Checkpoint> {
     namespace_hash: u64,
     tokens: Vec<u32>,
-    checkpoint: Arc<Hy4Checkpoint>,
+    checkpoint: Arc<C>,
     last_used_at: Instant,
 }
 
 /// Bounded LRU host-RAM [`Hy4Checkpoint`] prefix cache with TTL expiry and
 /// macOS VM memory-pressure shedding.
-struct Hy4PrefixCache {
+struct Hy4PrefixCache<C = Hy4Checkpoint> {
     page_size: usize,
     hot_budget_bytes: usize,
     session_admission_bytes: usize,
     ttl: Duration,
     namespace_hash: u64,
     live_bytes: usize,
-    entries: VecDeque<CachedHy4PrefixEntry>,
+    entries: VecDeque<CachedHy4PrefixEntry<C>>,
 }
 
-impl Hy4PrefixCache {
+impl<C: PrefixCheckpointBytes> Hy4PrefixCache<C> {
+    #[cfg(test)]
     fn new(cfg: &PrefixCacheConfig, model_key: &str, weights_key: &str) -> Self {
+        Self::new_with_cap(cfg, model_key, weights_key, None)
+    }
+
+    fn new_with_cap(
+        cfg: &PrefixCacheConfig,
+        model_key: &str,
+        weights_key: &str,
+        uma_safe_cap_bytes: Option<usize>,
+    ) -> Self {
         let page_size = cfg.page_size.max(1);
-        let configured = usize::try_from(cfg.hot_bytes).unwrap_or(usize::MAX);
-        let admission_cap = usize::try_from(cfg.admission_total_bytes).unwrap_or(usize::MAX);
-        let hot_budget_bytes = configured
-            .min(admission_cap)
-            .min(MAX_HY4_PREFIX_CACHE_BYTES);
+        let hot_budget_bytes = resolve_hy4_prefix_budget_bytes(cfg, uma_safe_cap_bytes);
         let session_admission_bytes =
             usize::try_from(cfg.admission_session_bytes).unwrap_or(usize::MAX);
         Self {
@@ -219,7 +268,7 @@ impl Hy4PrefixCache {
     }
 
     /// Match the longest valid cached prefix strictly shorter than `prompt_tokens.len()`.
-    fn match_longest(&mut self, prompt_tokens: &[u32]) -> Option<(usize, Arc<Hy4Checkpoint>)> {
+    fn match_longest(&mut self, prompt_tokens: &[u32]) -> Option<(usize, Arc<C>)> {
         if prompt_tokens.len() < 2 {
             return None;
         }
@@ -284,7 +333,7 @@ impl Hy4PrefixCache {
         }
     }
 
-    fn insert(&mut self, prefix_tokens: Vec<u32>, checkpoint: Arc<Hy4Checkpoint>) -> bool {
+    fn insert(&mut self, prefix_tokens: Vec<u32>, checkpoint: Arc<C>) -> bool {
         let bytes = checkpoint.byte_len();
         if prefix_tokens.is_empty()
             || bytes == 0
@@ -297,15 +346,22 @@ impl Hy4PrefixCache {
         self.purge_expired(now);
         let ns = self.namespace_hash;
 
-        if let Some(pos) = self
-            .entries
-            .iter()
-            .position(|e| e.namespace_hash == ns && e.tokens == prefix_tokens)
-        {
-            if let Some(old) = self.entries.remove(pos) {
-                self.live_bytes = self.live_bytes.saturating_sub(old.checkpoint.byte_len());
+        // Supersede exact duplicates and any strict-prefix ancestors along this
+        // continuation chain before applying byte-cap LRU eviction, so multi-turn
+        // conversations retain only their latest checkpoint instead of filling
+        // the budget with stale intermediate turns.
+        let mut live_bytes = 0usize;
+        self.entries.retain(|entry| {
+            let superseded = entry.namespace_hash == ns
+                && (entry.tokens == prefix_tokens
+                    || (entry.tokens.len() < prefix_tokens.len()
+                        && prefix_tokens.starts_with(&entry.tokens)));
+            if !superseded {
+                live_bytes = live_bytes.saturating_add(entry.checkpoint.byte_len());
             }
-        }
+            !superseded
+        });
+        self.live_bytes = live_bytes;
 
         while self.live_bytes.saturating_add(bytes) > self.hot_budget_bytes {
             let Some(evicted) = self.entries.pop_front() else {
@@ -801,6 +857,7 @@ struct PrefillingHy4Job {
     checkpoint_depths: Vec<usize>,
     checkpoint_idx: usize,
     max_new_tokens: Option<usize>,
+    ignore_eos: bool,
     streamer: Hy4TextStreamer,
     thinking_budget: Option<ThinkingBudgetState>,
 }
@@ -816,6 +873,7 @@ struct ActiveHy4Lane {
     cached_tokens: usize,
     cache_creation_tokens: usize,
     max_new_tokens: Option<usize>,
+    ignore_eos: bool,
     streamer: Hy4TextStreamer,
     thinking_budget: Option<ThinkingBudgetState>,
     spec_stats: LaneSpecStats,
@@ -993,10 +1051,24 @@ pub(crate) fn load_hy4_flash_resident(
 
     let model_key = format!("hy4_flash/{}", hy4_cfg.text.num_hidden_layers);
     let weights_key = weight_identity.unwrap_or_else(|| "default".to_string());
-    let prefix_cache = config
-        .prefix_cache
-        .as_ref()
-        .map(|pcfg| Mutex::new(Hy4PrefixCache::new(pcfg, &model_key, &weights_key)));
+    let working_set =
+        usize::try_from(model.device().recommended_max_working_set_bytes()).unwrap_or(usize::MAX);
+    let resident_bytes = model
+        .resident_weight_bytes()
+        .saturating_add(initial_session.resident_bytes().saturating_mul(max_lanes));
+    let uma_remaining = working_set.saturating_sub(resident_bytes);
+    let uma_safe_cap = (uma_remaining / 2).clamp(
+        MAX_HY4_PREFIX_CACHE_BYTES,
+        MAX_CONFIGURED_HY4_PREFIX_CACHE_BYTES,
+    );
+    let prefix_cache = config.prefix_cache.as_ref().map(|pcfg| {
+        Mutex::new(Hy4PrefixCache::new_with_cap(
+            pcfg,
+            &model_key,
+            &weights_key,
+            Some(uma_safe_cap),
+        ))
+    });
 
     let full_attention_layers = (0..hy4_cfg.text.num_hidden_layers)
         .filter(|&l| !hy4_cfg.text.is_swa_layer(l))
@@ -1024,7 +1096,7 @@ pub(crate) fn load_hy4_flash_resident(
     let prefix_cache_summary = match &config.prefix_cache {
         Some(pcfg) => crate::startup_log::PrefixCacheSummary::On {
             page_size: pcfg.page_size,
-            hot_budget_bytes: pcfg.hot_bytes.min(MAX_HY4_PREFIX_CACHE_BYTES as u64),
+            hot_budget_bytes: resolve_hy4_prefix_budget_bytes(pcfg, Some(uma_safe_cap)) as u64,
             cold_tier: None,
         },
         None => crate::startup_log::PrefixCacheSummary::Off,
@@ -1411,6 +1483,7 @@ impl Hy4FlashResident {
         let stops = job.request.stop.clone().unwrap_or_default();
         Some(PrefillingHy4Job {
             max_new_tokens: job.request.max_tokens.map(|m| m as usize),
+            ignore_eos: job.request.ignore_eos,
             streamer: Hy4TextStreamer::new(stops),
             job,
             session,
@@ -1444,11 +1517,9 @@ impl Hy4FlashResident {
             return None;
         }
 
-        let max_chunk = if has_active_decode {
-            PREFILL_BLOCK_ROWS.min(self.model.max_batch_tokens())
-        } else {
-            PREFILL_COLD_BLOCK_ROWS.min(self.model.max_batch_tokens())
-        };
+        let is_streamed_moe = self.model.residency_plan().is_streamed();
+        let max_chunk = hy4_prefill_chunk_rows(has_active_decode, is_streamed_moe)
+            .min(self.model.max_batch_tokens());
 
         let target_end = prompt_len.min(pre.cursor + max_chunk);
         let is_final_chunk = target_end == prompt_len;
@@ -1630,6 +1701,7 @@ impl Hy4FlashResident {
             cached_tokens: pre.cached_tokens,
             cache_creation_tokens: pre.cache_creation_tokens,
             max_new_tokens: pre.max_new_tokens,
+            ignore_eos: pre.ignore_eos,
             streamer: pre.streamer,
             thinking_budget: pre.thinking_budget,
             spec_stats: LaneSpecStats::default(),
@@ -1664,7 +1736,7 @@ impl Hy4FlashResident {
         if lane.job.is_cancelled() {
             return Some((FinishReason::Cancelled, None));
         }
-        if self.eos.contains(&tok) {
+        if !lane.ignore_eos && self.eos.contains(&tok) {
             return Some((FinishReason::Eos, None));
         }
 
@@ -1951,8 +2023,9 @@ impl Hy4FlashResident {
         }
 
         let eos_ref = &self.eos;
+        let ignore_eos = active_lanes[0].ignore_eos;
         let (mut accepted_nodes, mut emitted) =
-            tree.verify_greedy(&argmax_tokens, |t| eos_ref.contains(&t));
+            tree.verify_greedy(&argmax_tokens, |t| !ignore_eos && eos_ref.contains(&t));
         if let Some(tb) = &active_lanes[0].thinking_budget {
             let keep = tb.preview_keep_len(&emitted).max(1);
             emitted.truncate(keep);
@@ -2158,8 +2231,9 @@ impl Hy4FlashResident {
                         lane_emitted.push(Err(err));
                     } else {
                         let eos_ref = &self.eos;
-                        let (mut acc, mut emit) =
-                            trees[li].verify_greedy(&argmax_tokens, |t| eos_ref.contains(&t));
+                        let ignore_eos = lane.ignore_eos;
+                        let (mut acc, mut emit) = trees[li]
+                            .verify_greedy(&argmax_tokens, |t| !ignore_eos && eos_ref.contains(&t));
                         if let Some(tb) = &lane.thinking_budget {
                             let keep = tb.preview_keep_len(&emit).max(1);
                             emit.truncate(keep);
@@ -2660,5 +2734,112 @@ mod tests {
             lower_hy4_message(&seq_msg, Some(&dummy_vc), &mut prepared),
             Err(GenerationError::Unsupported(_))
         ));
+    }
+
+    #[derive(Debug)]
+    struct FakeHy4Checkpoint(usize);
+
+    impl PrefixCheckpointBytes for FakeHy4Checkpoint {
+        fn byte_len(&self) -> usize {
+            self.0
+        }
+    }
+
+    fn test_prefix_cache_config(hot_bytes: u64, admission_total_bytes: u64) -> PrefixCacheConfig {
+        PrefixCacheConfig {
+            page_size: 4,
+            gdn_chunk: 1,
+            hot_bytes,
+            ttl_ms: 60_000,
+            admission_total_bytes,
+            admission_session_bytes: admission_total_bytes,
+            salt: "test-salt".to_string(),
+            cold_dir: None,
+            cold_disk_quota: None,
+        }
+    }
+
+    #[test]
+    fn prefill_chunk_rows_respects_decode_and_streamed_moe() {
+        assert_eq!(
+            hy4_prefill_chunk_rows(false, false),
+            PREFILL_COLD_BLOCK_ROWS
+        );
+        assert_eq!(hy4_prefill_chunk_rows(false, true), PREFILL_COLD_BLOCK_ROWS);
+        assert_eq!(hy4_prefill_chunk_rows(true, false), PREFILL_BLOCK_ROWS);
+        assert_eq!(hy4_prefill_chunk_rows(true, true), PREFILL_COLD_BLOCK_ROWS);
+    }
+
+    #[test]
+    fn hy4_prefix_cache_supersedes_strict_ancestors_along_single_chain() {
+        let cfg = test_prefix_cache_config(1024, 2048);
+        let mut cache: Hy4PrefixCache<FakeHy4Checkpoint> =
+            Hy4PrefixCache::new(&cfg, "hy4_flash/40", "weights");
+
+        assert!(cache.insert(vec![1, 2, 3], Arc::new(FakeHy4Checkpoint(100))));
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.live_bytes, 100);
+
+        assert!(cache.insert(vec![1, 2, 3, 4, 5], Arc::new(FakeHy4Checkpoint(150))));
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.live_bytes, 150);
+
+        assert!(cache.insert(vec![1, 2, 3, 4, 5, 6, 7], Arc::new(FakeHy4Checkpoint(220))));
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.live_bytes, 220);
+
+        let (matched_len, ckpt) = cache
+            .match_longest(&[1, 2, 3, 4, 5, 6, 7, 8])
+            .expect("latest ancestor must hit");
+        assert_eq!(matched_len, 7);
+        assert_eq!(ckpt.byte_len(), 220);
+    }
+
+    #[test]
+    fn hy4_prefix_cache_keeps_divergent_sessions_coexisting() {
+        let cfg = test_prefix_cache_config(1024, 2048);
+        let mut cache: Hy4PrefixCache<FakeHy4Checkpoint> =
+            Hy4PrefixCache::new(&cfg, "hy4_flash/40", "weights");
+
+        assert!(cache.insert(vec![1, 2, 3, 4], Arc::new(FakeHy4Checkpoint(300))));
+        assert!(cache.insert(vec![1, 2, 9, 10], Arc::new(FakeHy4Checkpoint(320))));
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.live_bytes, 620);
+
+        let (len_a, _) = cache
+            .match_longest(&[1, 2, 3, 4, 5])
+            .expect("session A must hit");
+        assert_eq!(len_a, 4);
+
+        let (len_b, _) = cache
+            .match_longest(&[1, 2, 9, 10, 11])
+            .expect("session B must hit");
+        assert_eq!(len_b, 4);
+
+        // Inserting a strict prefix after a longer child must not evict the child.
+        assert!(cache.insert(vec![1, 2], Arc::new(FakeHy4Checkpoint(80))));
+        assert_eq!(cache.entries.len(), 3);
+        assert_eq!(cache.live_bytes, 700);
+    }
+
+    #[test]
+    fn hy4_prefix_cache_respects_configured_and_fallback_budgets() {
+        let unconfigured = test_prefix_cache_config(0, u64::MAX);
+        assert_eq!(
+            resolve_hy4_prefix_budget_bytes(&unconfigured, None),
+            MAX_HY4_PREFIX_CACHE_BYTES
+        );
+
+        let six_gib = 6usize * 1024 * 1024 * 1024;
+        let twelve_gib = 12usize * 1024 * 1024 * 1024;
+        let configured = test_prefix_cache_config(six_gib as u64, twelve_gib as u64);
+        assert_eq!(
+            resolve_hy4_prefix_budget_bytes(&configured, Some(twelve_gib)),
+            six_gib
+        );
+        assert_eq!(
+            resolve_hy4_prefix_budget_bytes(&configured, Some(MAX_HY4_PREFIX_CACHE_BYTES)),
+            MAX_HY4_PREFIX_CACHE_BYTES
+        );
     }
 }

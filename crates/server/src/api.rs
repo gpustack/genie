@@ -213,6 +213,10 @@ async fn chat(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
         Err(error) => return error_response(&error),
     };
     let wants_stream = request.stream;
+    let include_usage = request
+        .stream_options
+        .and_then(|opts| opts.include_usage)
+        .unwrap_or(true);
     let filtered_tools = request.filtered_tools();
     let choice = request.tool_choice.clone();
     let params = request.into_generate();
@@ -244,7 +248,7 @@ async fn chat(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
     let keep_alive = shared.keep_alive_interval();
 
     if wants_stream {
-        chat_streaming_response(receiver, render, cancel, keep_alive)
+        chat_streaming_response(receiver, render, include_usage, cancel, keep_alive)
     } else {
         chat_collected_response(receiver, render).await
     }
@@ -1009,6 +1013,7 @@ async fn chat_collected_response(
 
 struct ChatSseState {
     render: Render,
+    include_usage: bool,
 }
 
 impl SseMapper for ChatSseState {
@@ -1060,7 +1065,7 @@ impl SseMapper for ChatSseState {
                 &self.render.model,
                 serde_json::json!({}),
                 Some(stop),
-                Some(&usage),
+                self.include_usage.then_some(&usage),
                 Some(&timings),
             ),
             StreamItem::Failed { code, message, .. } => protocol::stream_error_json(&message, code),
@@ -1077,11 +1082,18 @@ impl SseMapper for ChatSseState {
 fn chat_streaming_response(
     receiver: tokio::sync::mpsc::Receiver<StreamItem>,
     render: Render,
+    include_usage: bool,
     cancel: CancelToken,
     keep_alive: Duration,
 ) -> Response {
     sse_keep_alive_response(
-        SseAdapter::new(receiver, ChatSseState { render }),
+        SseAdapter::new(
+            receiver,
+            ChatSseState {
+                render,
+                include_usage,
+            },
+        ),
         cancel,
         keep_alive,
     )

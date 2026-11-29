@@ -244,6 +244,8 @@ pub struct GenerateParams {
     pub reasoning_effort: Option<String>,
     /// Optional token budget for the thinking region; `None` leaves thinking unbounded.
     pub thinking_budget: Option<usize>,
+    /// Suppress stopping on end-of-sequence tokens when `true`.
+    pub ignore_eos: bool,
 }
 
 /// Why a generation ended, as the mechanics saw it.
