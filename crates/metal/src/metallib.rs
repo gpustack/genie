@@ -397,6 +397,13 @@ pub const Q6_Q8_KERNEL_FUNCTIONS: &[&str] = &[
     "q8_matmul_row",
     "q8_matmul_skinny",
     "q8_matmul_mma",
+    "q8_matmul_skinny_f16_r1_n1_s4",
+    "q8_matmul_skinny_f16_r1_n2_s4",
+    "q8_matmul_skinny_f16_r1_n2_s8",
+    "q8_matmul_skinny_f16_r1_n2_ks4",
+    "q8_matmul_skinny_splitk_reduce",
+    "q8_matmul_skinny_f16_fused2_r1_n1_s4",
+    "q8_matmul_skinny_f16_fused3_r1_n1_s4",
 ];
 
 /// The file stem whose sidecar declares the looped-block, ShortConv, RelPos attention, and SITU kernels.
@@ -569,6 +576,7 @@ pub const MOE_GROUPED_KERNEL_FUNCTIONS: &[&str] = &[
     "moe_gemv_w2_q4_hw2_bf16_r16",
     "moe_gemv_w13_situ_q4_mma_r8",
     "moe_gemv_w2_q4_mma_bf16_r8",
+    "moe_gemv_w2_q4_qw_bf16_r8",
     "moe_scatter_wave_y_f32",
     "moe_scatter_wave_y_bf16",
     "moe_interleave_w13_slots",

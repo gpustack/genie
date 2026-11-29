@@ -943,9 +943,9 @@ fn mla_write_kv_prep_q_and_vup_gate_match_fp64_oracle_across_quant_modes_shapes_
         let vu_bf16_w = device.buffer_from_bytes(&u16_bytes(&vu_bf16)).unwrap();
 
         let m_cases: &[usize] = if nh == 32 {
-            &[1, 6, 8, 32, 64]
+            &[1, 3, 4, 6, 8, 32, 64]
         } else {
-            &[1, 8, 32]
+            &[1, 3, 4, 6, 8, 32]
         };
 
         for &m in m_cases {
@@ -1022,9 +1022,6 @@ fn mla_write_kv_prep_q_and_vup_gate_match_fp64_oracle_across_quant_modes_shapes_
             ];
 
             for (qname, eq_w, eq_ref, vu_w, vu_ref) in quant_cases {
-                if nh == 64 && qname != "Q8G64" && m == 8 {
-                    continue;
-                }
                 let want_qa_u16 = cpu_mla_prep_q_f16(
                     &q_nope,
                     &q_pe,

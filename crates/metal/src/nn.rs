@@ -3229,6 +3229,62 @@ impl Encoder<'_> {
         Ok(())
     }
 
+    /// Commit the open command buffer asynchronously to the serial device queue
+    /// without waiting for GPU completion, and open a fresh compute encoder so
+    /// subsequent host work (such as parallel NVMe `pread`s or later layer
+    /// encoding) overlaps with early GPU execution.
+    ///
+    /// Unlike [`Self::flush_command_buffer`], this remains active under unsplit
+    /// attribution (`Split::Off`), recording the extra command buffer on the
+    /// [`Instrument`](crate::attribution::Instrument) so `wall_seconds`,
+    /// `gpu_seconds`, and `gap_seconds` reflect overlapped execution inside a
+    /// single forward record. When per-family or per-kernel splitting is active,
+    /// rotation already commits at dispatch boundaries so this is a no-op.
+    pub fn flush_nonblocking(&self) -> Result<(), GpuError> {
+        if self
+            .setting
+            .as_ref()
+            .is_some_and(|setting| setting.split.is_split())
+        {
+            return Ok(());
+        }
+        let closed = {
+            let mut open = self.open.borrow_mut();
+            let Some(buffer) = open.take() else {
+                return Ok(());
+            };
+            buffer.encoder.end_encoding();
+            let next_command = self
+                .device
+                .queue
+                .command_buffer()
+                .ok_or(GpuError::NoDevice)?;
+            next_command.set_label(Some(COMMAND_BUFFER_LABEL));
+            let next_encoder = next_command
+                .compute_command_encoder()
+                .ok_or(GpuError::NoDevice)?;
+            if let Some(setting) = &self.setting {
+                setting.instrument.record_buffer();
+            }
+            *open = Some(OpenBuffer {
+                family: None,
+                kernel: None,
+                command: next_command,
+                encoder: next_encoder,
+                last_pipeline: Cell::new(0),
+            });
+            buffer
+        };
+        self.commit(&closed.command);
+        self.closed.borrow_mut().push(ClosedBuffer {
+            family: closed.family.unwrap_or(KernelFamily::Other),
+            kernel: None,
+            command: closed.command,
+        });
+        self.replay_arguments();
+        Ok(())
+    }
+
     /// End the encoder, commit it to the queue, and leave the wait to the
     /// caller.
     ///
@@ -7112,6 +7168,427 @@ pub fn encode_q4_matmul_skinny_f16_ab_splitk(
         total_elems.div_ceil(SKINNY_AB_REDUCE_LANES),
         1,
         SKINNY_AB_REDUCE_LANES,
+    )
+}
+
+/// 128-thread (`NT = 1, S = 4`) `Q8G64` skinny HMMA on pre-converted `(x_half, row_sums)`.
+pub const Q8_SKINNY_F16_R1_N1_S4_KERNEL: &str = "q8_matmul_skinny_f16_r1_n1_s4";
+/// 128-thread (`NT = 2, S = 4`) `Q8G64` skinny HMMA on pre-converted `(x_half, row_sums)`.
+pub const Q8_SKINNY_F16_R1_N2_S4_KERNEL: &str = "q8_matmul_skinny_f16_r1_n2_s4";
+/// 256-thread (`NT = 2, S = 8`) `Q8G64` skinny HMMA on pre-converted `(x_half, row_sums)`.
+pub const Q8_SKINNY_F16_R1_N2_S8_KERNEL: &str = "q8_matmul_skinny_f16_r1_n2_s8";
+/// 4-slice grid Split-K (`NT = 2, S = 4, KS = 4`) `Q8G64` skinny HMMA partials kernel.
+pub const Q8_SKINNY_F16_R1_N2_KS4_KERNEL: &str = "q8_matmul_skinny_f16_r1_n2_ks4";
+/// Exact `[KS, rows, out_features]` Split-K reduction kernel for `Q8G64` skinny HMMA.
+pub const Q8_SKINNY_SPLITK_REDUCE_KERNEL: &str = "q8_matmul_skinny_splitk_reduce";
+/// Fused 2-output (`NT = 1, S = 4`) `Q8G64` skinny HMMA sharing `(x_half, row_sums)`.
+pub const Q8_SKINNY_F16_FUSED2_R1_N1_S4_KERNEL: &str = "q8_matmul_skinny_f16_fused2_r1_n1_s4";
+/// Fused 3-output (`NT = 1, S = 4`) `Q8G64` skinny HMMA sharing `(x_half, row_sums)`.
+pub const Q8_SKINNY_F16_FUSED3_R1_N1_S4_KERNEL: &str = "q8_matmul_skinny_f16_fused3_r1_n1_s4";
+
+/// All `Q8G64` pre-converted `(x_half, row_sums)` skinny HMMA kernels.
+pub const Q8_SKINNY_F16_KERNELS: &[&str] = &[
+    Q8_SKINNY_F16_R1_N1_S4_KERNEL,
+    Q8_SKINNY_F16_R1_N2_S4_KERNEL,
+    Q8_SKINNY_F16_R1_N2_S8_KERNEL,
+    Q8_SKINNY_F16_R1_N2_KS4_KERNEL,
+    Q8_SKINNY_SPLITK_REDUCE_KERNEL,
+    Q8_SKINNY_F16_FUSED2_R1_N1_S4_KERNEL,
+    Q8_SKINNY_F16_FUSED3_R1_N1_S4_KERNEL,
+];
+
+fn check_q8_weight_and_out_buffers(
+    rows: usize,
+    out_features: usize,
+    in_features: usize,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    let required = q8_required_bytes(rows, out_features, in_features)?;
+    for ((buf, req), (label, alignment)) in [
+        (packed, required[1]),
+        (scales, required[2]),
+        (biases, required[3]),
+        (out, required[4]),
+    ]
+    .into_iter()
+    .zip([
+        ("packed", 16usize),
+        ("scales", 2),
+        ("biases", 2),
+        ("out", 4),
+    ]) {
+        if !buf.span.start().is_multiple_of(alignment) {
+            return Err(GpuError::Encode(format!(
+                "q8_matmul_skinny_f16 {label} needs a {alignment}-byte aligned offset"
+            )));
+        }
+        Range::check(0, req, buf.span.len())?;
+    }
+    Ok(())
+}
+
+/// Dispatch 4-slice grid Split-K `q8_matmul_skinny_f16_r1_n2_ks4` (`1 <= rows <= 8`)
+/// writing `[4, rows, out_features]` partials into `partials`, followed by exact
+/// `q8_matmul_skinny_splitk_reduce` into `out`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q8_matmul_skinny_f16_ks4(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    out_features: usize,
+    in_features: usize,
+    x_half: &Buffer,
+    row_sums: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    partials: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    if rows == 0 || rows > 8 {
+        return Err(GpuError::Encode(format!(
+            "encode_q8_matmul_skinny_f16_ks4 requires 1..=8 rows, got {rows}"
+        )));
+    }
+    let padded_rows = skinny_padded_rows(rows);
+    check_skinny_f16_activation_buffers(rows, in_features, padded_rows, x_half, row_sums)?;
+    check_q8_weight_and_out_buffers(rows, out_features, in_features, packed, scales, biases, out)?;
+    let p_bytes = 4usize
+        .checked_mul(rows)
+        .and_then(|n| n.checked_mul(out_features))
+        .and_then(|n| n.checked_mul(size_of::<f32>()))
+        .ok_or_else(|| GpuError::Encode("q8 ks4 partials overflow".into()))?;
+    if !partials.span.start().is_multiple_of(4) || partials.len() < p_bytes {
+        return Err(GpuError::Encode(format!(
+            "q8 ks4 partials buffer invalid (len={}, offset={}, needed={p_bytes})",
+            partials.len(),
+            partials.span.start()
+        )));
+    }
+
+    encoder.bind(0, x_half);
+    encoder.bind(1, row_sums);
+    encoder.bind(2, packed);
+    encoder.bind(3, scales);
+    encoder.bind(4, biases);
+    encoder.bind(5, partials);
+    encoder.set_u32x3(6, [rows as u32, out_features as u32, in_features as u32]);
+    encoder.dispatch_threadgroups(
+        Q8_SKINNY_F16_R1_N2_KS4_KERNEL,
+        out_features.div_ceil(16),
+        4,
+        Q4_SKINNY_LANES,
+    )?;
+
+    let total_elems = rows * out_features;
+    encoder.bind(0, partials);
+    encoder.bind(1, out);
+    encoder.set_u32x3(2, [rows as u32, out_features as u32, 4u32]);
+    encoder.dispatch_threadgroups(
+        Q8_SKINNY_SPLITK_REDUCE_KERNEL,
+        total_elems.div_ceil(SKINNY_AB_REDUCE_LANES),
+        1,
+        SKINNY_AB_REDUCE_LANES,
+    )
+}
+
+/// Dispatch `q8_matmul_skinny_f16_*` (`1 <= rows <= 16`) with an explicit `nt_override`
+/// (`1` -> `n1_s4`, `2` -> `n2_s4`, `82` -> `n2_s8`), or `None` for shape-adaptive selection.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q8_matmul_skinny_f16_nt(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    out_features: usize,
+    in_features: usize,
+    nt_override: Option<usize>,
+    x_half: &Buffer,
+    row_sums: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    if rows == 0 || rows > 16 {
+        return Err(GpuError::Encode(format!(
+            "encode_q8_matmul_skinny_f16_nt requires 1..=16 rows, got {rows}"
+        )));
+    }
+    let padded_rows = skinny_padded_rows(rows);
+    check_skinny_f16_activation_buffers(rows, in_features, padded_rows, x_half, row_sums)?;
+    check_q8_weight_and_out_buffers(rows, out_features, in_features, packed, scales, biases, out)?;
+
+    let nt = nt_override.unwrap_or(if in_features < 2048 || out_features <= 4096 {
+        1
+    } else if out_features >= 16_384
+        && encoder
+            .device()
+            .max_threads_per_threadgroup(Q8_SKINNY_F16_R1_N2_S8_KERNEL)
+            .is_some_and(|m| m >= 256)
+    {
+        82
+    } else {
+        2
+    });
+
+    let (kernel, cols_per_tg, threads) = match nt {
+        1 => (Q8_SKINNY_F16_R1_N1_S4_KERNEL, 8usize, Q4_SKINNY_LANES),
+        2 => (Q8_SKINNY_F16_R1_N2_S4_KERNEL, 16usize, Q4_SKINNY_LANES),
+        82 => (Q8_SKINNY_F16_R1_N2_S8_KERNEL, 16usize, 256usize),
+        _ => {
+            return Err(GpuError::Encode(format!(
+                "unsupported q8_matmul_skinny_f16 nt={nt}"
+            )));
+        }
+    };
+
+    encoder.bind(0, x_half);
+    encoder.bind(1, row_sums);
+    encoder.bind(2, packed);
+    encoder.bind(3, scales);
+    encoder.bind(4, biases);
+    encoder.bind(5, out);
+    encoder.set_u32x3(6, [rows as u32, out_features as u32, in_features as u32]);
+    encoder.dispatch_threadgroups(
+        kernel,
+        out_features.div_ceil(cols_per_tg),
+        rows.div_ceil(8),
+        threads,
+    )
+}
+
+/// Dispatch shape-adaptive `q8_matmul_skinny_f16_*` on pre-converted `(x_half, row_sums)`,
+/// automatically selecting 4-slice Split-K (`ks4` + `splitk_reduce`) for deep-K projections
+/// (`in_features >= 16384 && out_features <= 4096`) when `partials` is provided.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q8_matmul_skinny_f16(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    out_features: usize,
+    in_features: usize,
+    x_half: &Buffer,
+    row_sums: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    partials: Option<&Buffer>,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    if rows <= 8
+        && in_features >= 16_384
+        && out_features <= 4096
+        && encoder
+            .device
+            .pipelines
+            .contains_key(Q8_SKINNY_F16_R1_N2_KS4_KERNEL)
+        && encoder
+            .device
+            .pipelines
+            .contains_key(Q8_SKINNY_SPLITK_REDUCE_KERNEL)
+    {
+        if let Some(part_buf) = partials {
+            let needed = 4usize
+                .saturating_mul(rows)
+                .saturating_mul(out_features)
+                .saturating_mul(size_of::<f32>());
+            if part_buf.len() >= needed && part_buf.span.start().is_multiple_of(4) {
+                return encode_q8_matmul_skinny_f16_ks4(
+                    encoder,
+                    rows,
+                    out_features,
+                    in_features,
+                    x_half,
+                    row_sums,
+                    packed,
+                    scales,
+                    biases,
+                    part_buf,
+                    out,
+                );
+            }
+        }
+    }
+    encode_q8_matmul_skinny_f16_nt(
+        encoder,
+        rows,
+        out_features,
+        in_features,
+        None,
+        x_half,
+        row_sums,
+        packed,
+        scales,
+        biases,
+        out,
+    )
+}
+
+/// Dispatch fused two-output `q8_matmul_skinny_f16_fused2_r1_n1_s4` (`NT = 1, S = 4`)
+/// sharing pre-converted `(x_half, row_sums)`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q8_matmul_skinny_f16_fused2(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    out0_features: usize,
+    out1_features: usize,
+    in_features: usize,
+    x_half: &Buffer,
+    row_sums: &Buffer,
+    packed0: &Buffer,
+    scales0: &Buffer,
+    biases0: &Buffer,
+    out0: &Buffer,
+    packed1: &Buffer,
+    scales1: &Buffer,
+    biases1: &Buffer,
+    out1: &Buffer,
+) -> Result<(), GpuError> {
+    if rows == 0 || rows > 16 {
+        return Err(GpuError::Encode(format!(
+            "encode_q8_matmul_skinny_f16_fused2 requires 1..=16 rows, got {rows}"
+        )));
+    }
+    let padded_rows = skinny_padded_rows(rows);
+    check_skinny_f16_activation_buffers(rows, in_features, padded_rows, x_half, row_sums)?;
+    check_q8_weight_and_out_buffers(
+        rows,
+        out0_features,
+        in_features,
+        packed0,
+        scales0,
+        biases0,
+        out0,
+    )?;
+    check_q8_weight_and_out_buffers(
+        rows,
+        out1_features,
+        in_features,
+        packed1,
+        scales1,
+        biases1,
+        out1,
+    )?;
+    let groups_x = out0_features.div_ceil(8) + out1_features.div_ceil(8);
+    let groups_y = rows.div_ceil(8);
+    encoder.bind(0, x_half);
+    encoder.bind(1, row_sums);
+    encoder.bind(2, packed0);
+    encoder.bind(3, scales0);
+    encoder.bind(4, biases0);
+    encoder.bind(5, out0);
+    encoder.bind(6, packed1);
+    encoder.bind(7, scales1);
+    encoder.bind(8, biases1);
+    encoder.bind(9, out1);
+    encoder.set_u32x4(
+        10,
+        [
+            rows as u32,
+            out0_features as u32,
+            out1_features as u32,
+            in_features as u32,
+        ],
+    );
+    encoder.dispatch_threadgroups(
+        Q8_SKINNY_F16_FUSED2_R1_N1_S4_KERNEL,
+        groups_x,
+        groups_y,
+        Q4_SKINNY_LANES,
+    )
+}
+
+/// Dispatch fused three-output `q8_matmul_skinny_f16_fused3_r1_n1_s4` (`NT = 1, S = 4`)
+/// sharing pre-converted `(x_half, row_sums)`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q8_matmul_skinny_f16_fused3(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    out0_features: usize,
+    out1_features: usize,
+    out2_features: usize,
+    in_features: usize,
+    x_half: &Buffer,
+    row_sums: &Buffer,
+    packed0: &Buffer,
+    scales0: &Buffer,
+    biases0: &Buffer,
+    out0: &Buffer,
+    packed1: &Buffer,
+    scales1: &Buffer,
+    biases1: &Buffer,
+    out1: &Buffer,
+    packed2: &Buffer,
+    scales2: &Buffer,
+    biases2: &Buffer,
+    out2: &Buffer,
+) -> Result<(), GpuError> {
+    if rows == 0 || rows > 16 {
+        return Err(GpuError::Encode(format!(
+            "encode_q8_matmul_skinny_f16_fused3 requires 1..=16 rows, got {rows}"
+        )));
+    }
+    let padded_rows = skinny_padded_rows(rows);
+    check_skinny_f16_activation_buffers(rows, in_features, padded_rows, x_half, row_sums)?;
+    check_q8_weight_and_out_buffers(
+        rows,
+        out0_features,
+        in_features,
+        packed0,
+        scales0,
+        biases0,
+        out0,
+    )?;
+    check_q8_weight_and_out_buffers(
+        rows,
+        out1_features,
+        in_features,
+        packed1,
+        scales1,
+        biases1,
+        out1,
+    )?;
+    check_q8_weight_and_out_buffers(
+        rows,
+        out2_features,
+        in_features,
+        packed2,
+        scales2,
+        biases2,
+        out2,
+    )?;
+    let groups_x =
+        out0_features.div_ceil(8) + out1_features.div_ceil(8) + out2_features.div_ceil(8);
+    let groups_y = rows.div_ceil(8);
+    encoder.bind(0, x_half);
+    encoder.bind(1, row_sums);
+    encoder.bind(2, packed0);
+    encoder.bind(3, scales0);
+    encoder.bind(4, biases0);
+    encoder.bind(5, out0);
+    encoder.bind(6, packed1);
+    encoder.bind(7, scales1);
+    encoder.bind(8, biases1);
+    encoder.bind(9, out1);
+    encoder.bind(10, packed2);
+    encoder.bind(11, scales2);
+    encoder.bind(12, biases2);
+    encoder.bind(13, out2);
+    encoder.set_u32x4(
+        14,
+        [
+            rows as u32,
+            out0_features as u32,
+            out1_features as u32,
+            out2_features as u32,
+        ],
+    );
+    encoder.set_u32(15, in_features as u32);
+    encoder.dispatch_threadgroups(
+        Q8_SKINNY_F16_FUSED3_R1_N1_S4_KERNEL,
+        groups_x,
+        groups_y,
+        Q4_SKINNY_LANES,
     )
 }
 

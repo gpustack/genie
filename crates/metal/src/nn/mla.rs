@@ -1860,7 +1860,13 @@ pub fn encode_mla_vup_gate_with_backend(
     let params = shape.to_bytes();
     encoder.bind(0, ctx);
 
-    if shape.tokens <= 8 && !matches!(backend, MlaBackend::TensorOps) {
+    let decode_cutoff =
+        if matches!(backend, MlaBackend::Auto) && encoder.device().supports_mla_tensor() {
+            8
+        } else {
+            3
+        };
+    if shape.tokens <= decode_cutoff && !matches!(backend, MlaBackend::TensorOps) {
         let kernel = match unembed_out {
             MlaQuantWeight::Q8G64 {
                 packed,

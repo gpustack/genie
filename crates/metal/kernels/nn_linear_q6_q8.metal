@@ -763,6 +763,320 @@ kernel void q8_matmul_skinny(device const float* x [[buffer(0)]],        // [row
     }
 }
 
+// Pre-converted FP16 activation + exact FP32 group-64 `row_sums` Q8G64 skinny HMMA
+// (reuses `skinny_f32_to_f16_rowsums` from `nn_linear_row.metal` — halves activation
+// L1/L2 traffic and eliminates per-group `float4 -> half4` casts & `simd_shuffle_xor`).
+template <uint NT, uint S, uint KS>
+Q68_INLINE void q8_matmul_skinny_f16_tile(device const half* x_half,
+                                          device const float* row_sums,
+                                          device const uint* packed,
+                                          device const ushort* scales,
+                                          device const ushort* biases,
+                                          device float* out,
+                                          uint3 dims,
+                                          uint2 group,
+                                          uint sgi,
+                                          uint l,
+                                          threadgroup float* part) {
+    const uint R = dims.x;
+    const uint N = dims.y;
+    const uint K = dims.z;
+    const uint n0 = group.x * (8u * NT);
+    const uint m0 = (KS == 1u) ? (group.y * 8u) : 0u;
+    const uint ks = (KS == 1u) ? 0u : group.y;
+    if (R == 0u || N == 0u || K == 0u || n0 >= N || m0 >= R || ks >= KS) {
+        return;
+    }
+
+    const uint G = K >> 6u;
+    const uint g_start = (KS == 1u) ? 0u : ((ks * G) / KS);
+    const uint g_end = (KS == 1u) ? G : (((ks + 1u) * G) / KS);
+    const ulong K_ul = ulong(K);
+    const ulong N_ul = ulong(N);
+    const ulong groups_per_row = ulong(G);
+    const ulong words_per_row = groups_per_row * 16ul;
+
+    const uint fm = ((l >> 4u) << 2u) + ((l >> 1u) & 3u);
+    const uint fn = (((l >> 3u) & 1u) << 2u) + ((l & 1u) << 1u);
+    const uint c16 = fn >> 1u;
+
+    device const half* xh_base = x_half + ulong(m0 + fn) * K_ul + ulong(8u * fm);
+
+    device const uint* wptr[NT];
+    device const ushort* sptr[NT];
+    device const ushort* bptr[NT];
+    float2 acc[NT];
+    #pragma unroll
+    for (uint t = 0u; t < NT; ++t) {
+        const uint nr = min(n0 + 8u * t + fm, N - 1u);
+        wptr[t] = packed + ulong(nr) * words_per_row + ulong(c16 * 4u);
+        sptr[t] = scales + ulong(nr) * groups_per_row;
+        bptr[t] = biases + ulong(nr) * groups_per_row;
+        acc[t] = float2(0.0f);
+    }
+
+    for (uint g = g_start + sgi; g < g_end; g += S) {
+        uint4 raw_w[NT];
+        ushort raw_s[NT];
+        ushort raw_b[NT];
+        const ulong w_col = ulong(g) * 16ul;
+        #pragma unroll
+        for (uint t = 0u; t < NT; ++t) {
+            raw_w[t] = *reinterpret_cast<device const uint4*>(wptr[t] + w_col);
+            raw_s[t] = sptr[t][g];
+            raw_b[t] = bptr[t][g];
+        }
+
+        const ulong xo = ulong(64u * g);
+        const uint4 va = *reinterpret_cast<device const uint4*>(xh_base + xo);
+        const uint4 vb = *reinterpret_cast<device const uint4*>(xh_base + K_ul + xo);
+        const half4 ha0 = as_type<half4>(va.xy);
+        const half4 ha1 = as_type<half4>(va.zw);
+        const half4 hb0 = as_type<half4>(vb.xy);
+        const half4 hb1 = as_type<half4>(vb.zw);
+        const float2 sum_r = *reinterpret_cast<device const float2*>(
+            row_sums + ulong(g * 16u + m0 + fn)
+        );
+
+        simdgroup_matrix<float, 8, 8> P[NT];
+        uint2 p0[NT];
+        uint2 p1[NT];
+        #pragma unroll
+        for (uint t = 0u; t < NT; ++t) {
+            P[t] = simdgroup_matrix<float, 8, 8>(0.0f);
+            p0[t] = uint2(raw_w[t].x, raw_w[t].z);
+            p1[t] = uint2(raw_w[t].y, raw_w[t].w);
+        }
+
+        #pragma unroll
+        for (uint s = 0u; s < 4u; ++s) {
+            simdgroup_half8x8 b;
+            reinterpret_cast<thread half2&>(b.thread_elements()) = half2(ha0[s], hb0[s]);
+            #pragma unroll
+            for (uint t = 0u; t < NT; ++t) {
+                simdgroup_half8x8 a;
+                uint pair = (p0[t].x & 0xFFu) | ((p0[t].y & 0xFFu) << 16u) | 0x64006400u;
+                reinterpret_cast<thread half2&>(a.thread_elements()) =
+                    as_type<half2>(pair) - half2(1152.0h);
+                p0[t] >>= 8u;
+                simdgroup_multiply_accumulate(P[t], a, b, P[t]);
+            }
+        }
+
+        #pragma unroll
+        for (uint s = 0u; s < 4u; ++s) {
+            simdgroup_half8x8 b;
+            reinterpret_cast<thread half2&>(b.thread_elements()) = half2(ha1[s], hb1[s]);
+            #pragma unroll
+            for (uint t = 0u; t < NT; ++t) {
+                simdgroup_half8x8 a;
+                uint pair = (p1[t].x & 0xFFu) | ((p1[t].y & 0xFFu) << 16u) | 0x64006400u;
+                reinterpret_cast<thread half2&>(a.thread_elements()) =
+                    as_type<half2>(pair) - half2(1152.0h);
+                p1[t] >>= 8u;
+                simdgroup_multiply_accumulate(P[t], a, b, P[t]);
+            }
+        }
+
+        #pragma unroll
+        for (uint t = 0u; t < NT; ++t) {
+            float s_val = q68_bf16_to_f32(raw_s[t]);
+            float bi_adj = fma(s_val, 128.0f, q68_bf16_to_f32(raw_b[t]));
+            const float2 pv = reinterpret_cast<thread float2&>(P[t].thread_elements());
+            acc[t] = fma(float2(bi_adj), sum_r, fma(float2(s_val), pv, acc[t]));
+        }
+    }
+
+    const uint tg_base = sgi * (NT * 64u);
+    #pragma unroll
+    for (uint t = 0u; t < NT; ++t) {
+        const uint c_local = 8u * t + fm;
+        part[tg_base + fn * (8u * NT) + c_local] = acc[t].x;
+        part[tg_base + (fn + 1u) * (8u * NT) + c_local] = acc[t].y;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const ulong slice_stride = ulong(R) * N_ul;
+    for (uint i = sgi * 32u + l; i < NT * 64u; i += S * 32u) {
+        float v = 0.0f;
+        #pragma unroll
+        for (uint q = 0u; q < S; ++q) {
+            v += part[q * (NT * 64u) + i];
+        }
+        const uint row = m0 + i / (8u * NT);
+        const uint col = n0 + i % (8u * NT);
+        if (row < R && col < N) {
+            if constexpr (KS == 1u) {
+                out[ulong(row) * N_ul + ulong(col)] = v;
+            } else {
+                out[ulong(ks) * slice_stride + ulong(row) * N_ul + ulong(col)] = v;
+            }
+        }
+    }
+}
+
+kernel void q8_matmul_skinny_f16_r1_n1_s4(device const half* x_half [[buffer(0)]],
+                                          device const float* row_sums [[buffer(1)]],
+                                          device const uint* packed [[buffer(2)]],
+                                          device const ushort* scales [[buffer(3)]],
+                                          device const ushort* biases [[buffer(4)]],
+                                          device float* out [[buffer(5)]],
+                                          constant uint3& dims [[buffer(6)]],
+                                          uint2 group [[threadgroup_position_in_grid]],
+                                          uint sgi [[simdgroup_index_in_threadgroup]],
+                                          uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float part[4u * 1u * 64u];
+    q8_matmul_skinny_f16_tile<1u, 4u, 1u>(
+        x_half, row_sums, packed, scales, biases, out, dims, group, sgi, lane, part
+    );
+}
+
+kernel void q8_matmul_skinny_f16_r1_n2_s4(device const half* x_half [[buffer(0)]],
+                                          device const float* row_sums [[buffer(1)]],
+                                          device const uint* packed [[buffer(2)]],
+                                          device const ushort* scales [[buffer(3)]],
+                                          device const ushort* biases [[buffer(4)]],
+                                          device float* out [[buffer(5)]],
+                                          constant uint3& dims [[buffer(6)]],
+                                          uint2 group [[threadgroup_position_in_grid]],
+                                          uint sgi [[simdgroup_index_in_threadgroup]],
+                                          uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float part[4u * 2u * 64u];
+    q8_matmul_skinny_f16_tile<2u, 4u, 1u>(
+        x_half, row_sums, packed, scales, biases, out, dims, group, sgi, lane, part
+    );
+}
+
+kernel void q8_matmul_skinny_f16_r1_n2_s8(device const half* x_half [[buffer(0)]],
+                                          device const float* row_sums [[buffer(1)]],
+                                          device const uint* packed [[buffer(2)]],
+                                          device const ushort* scales [[buffer(3)]],
+                                          device const ushort* biases [[buffer(4)]],
+                                          device float* out [[buffer(5)]],
+                                          constant uint3& dims [[buffer(6)]],
+                                          uint2 group [[threadgroup_position_in_grid]],
+                                          uint sgi [[simdgroup_index_in_threadgroup]],
+                                          uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float part[8u * 2u * 64u];
+    q8_matmul_skinny_f16_tile<2u, 8u, 1u>(
+        x_half, row_sums, packed, scales, biases, out, dims, group, sgi, lane, part
+    );
+}
+
+kernel void q8_matmul_skinny_f16_r1_n2_ks4(device const half* x_half [[buffer(0)]],
+                                           device const float* row_sums [[buffer(1)]],
+                                           device const uint* packed [[buffer(2)]],
+                                           device const ushort* scales [[buffer(3)]],
+                                           device const ushort* biases [[buffer(4)]],
+                                           device float* partials [[buffer(5)]],
+                                           constant uint3& dims [[buffer(6)]],
+                                           uint2 group [[threadgroup_position_in_grid]],
+                                           uint sgi [[simdgroup_index_in_threadgroup]],
+                                           uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float part[4u * 2u * 64u];
+    q8_matmul_skinny_f16_tile<2u, 4u, 4u>(
+        x_half, row_sums, packed, scales, biases, partials, dims, group, sgi, lane, part
+    );
+}
+
+kernel void q8_matmul_skinny_splitk_reduce(device const float* partials [[buffer(0)]],
+                                           device float* out [[buffer(1)]],
+                                           constant uint3& dims [[buffer(2)]], // (R, N, KS)
+                                           uint tgpig [[threadgroup_position_in_grid]],
+                                           uint tid [[thread_index_in_threadgroup]]) {
+    const uint R = dims.x;
+    const uint N = dims.y;
+    const uint ks_count = dims.z;
+    const ulong slice_stride = ulong(R) * ulong(N);
+    const ulong idx = ulong(tgpig) * 128ul + ulong(tid);
+    if (slice_stride == 0ul || idx >= slice_stride) {
+        return;
+    }
+    float acc = 0.0f;
+    for (uint ks = 0u; ks < ks_count; ++ks) {
+        acc += partials[ulong(ks) * slice_stride + idx];
+    }
+    out[idx] = acc;
+}
+
+kernel void q8_matmul_skinny_f16_fused2_r1_n1_s4(device const half* x_half [[buffer(0)]],
+                                                 device const float* row_sums [[buffer(1)]],
+                                                 device const uint* packed0 [[buffer(2)]],
+                                                 device const ushort* scales0 [[buffer(3)]],
+                                                 device const ushort* biases0 [[buffer(4)]],
+                                                 device float* out0 [[buffer(5)]],
+                                                 device const uint* packed1 [[buffer(6)]],
+                                                 device const ushort* scales1 [[buffer(7)]],
+                                                 device const ushort* biases1 [[buffer(8)]],
+                                                 device float* out1 [[buffer(9)]],
+                                                 constant uint4& dims [[buffer(10)]], // (R, N0, N1, K)
+                                                 uint2 group [[threadgroup_position_in_grid]],
+                                                 uint sgi [[simdgroup_index_in_threadgroup]],
+                                                 uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float part[4u * 1u * 64u];
+    const uint gx0 = (dims.y + 7u) >> 3u;
+    const bool second = group.x >= gx0;
+    device const uint* p = second ? packed1 : packed0;
+    device const ushort* s = second ? scales1 : scales0;
+    device const ushort* b = second ? biases1 : biases0;
+    device float* o = second ? out1 : out0;
+    const uint n = second ? dims.z : dims.y;
+    const uint2 g = second ? uint2(group.x - gx0, group.y) : group;
+    const uint3 d = uint3(dims.x, n, dims.w);
+    q8_matmul_skinny_f16_tile<1u, 4u, 1u>(
+        x_half, row_sums, p, s, b, o, d, g, sgi, lane, part
+    );
+}
+
+kernel void q8_matmul_skinny_f16_fused3_r1_n1_s4(device const half* x_half [[buffer(0)]],
+                                                 device const float* row_sums [[buffer(1)]],
+                                                 device const uint* packed0 [[buffer(2)]],
+                                                 device const ushort* scales0 [[buffer(3)]],
+                                                 device const ushort* biases0 [[buffer(4)]],
+                                                 device float* out0 [[buffer(5)]],
+                                                 device const uint* packed1 [[buffer(6)]],
+                                                 device const ushort* scales1 [[buffer(7)]],
+                                                 device const ushort* biases1 [[buffer(8)]],
+                                                 device float* out1 [[buffer(9)]],
+                                                 device const uint* packed2 [[buffer(10)]],
+                                                 device const ushort* scales2 [[buffer(11)]],
+                                                 device const ushort* biases2 [[buffer(12)]],
+                                                 device float* out2 [[buffer(13)]],
+                                                 constant uint4& dims0 [[buffer(14)]], // (R, N0, N1, N2)
+                                                 constant uint& K [[buffer(15)]],
+                                                 uint2 group [[threadgroup_position_in_grid]],
+                                                 uint sgi [[simdgroup_index_in_threadgroup]],
+                                                 uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float part[4u * 1u * 64u];
+    const uint gx0 = (dims0.y + 7u) >> 3u;
+    const uint gx1 = (dims0.z + 7u) >> 3u;
+    device const uint* p = packed0;
+    device const ushort* s = scales0;
+    device const ushort* b = biases0;
+    device float* o = out0;
+    uint n = dims0.y;
+    uint gx = group.x;
+    if (group.x >= gx0 + gx1) {
+        p = packed2;
+        s = scales2;
+        b = biases2;
+        o = out2;
+        n = dims0.w;
+        gx = group.x - (gx0 + gx1);
+    } else if (group.x >= gx0) {
+        p = packed1;
+        s = scales1;
+        b = biases1;
+        o = out1;
+        n = dims0.z;
+        gx = group.x - gx0;
+    }
+    const uint3 d = uint3(dims0.x, n, K);
+    q8_matmul_skinny_f16_tile<1u, 4u, 1u>(
+        x_half, row_sums, p, s, b, o, d, uint2(gx, group.y), sgi, lane, part
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Tiled Half-Operand HMMA Multi-Row Prefill Kernels: `q6_matmul_mma` & `q8_matmul_mma`
 // ---------------------------------------------------------------------------

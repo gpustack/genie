@@ -142,6 +142,8 @@ pub const MOE_GEMV_W2_Q4_HW2_BF16_R16_KERNEL: &str = "moe_gemv_w2_q4_hw2_bf16_r1
 pub const MOE_GEMV_W13_SITU_Q4_MMA_R8_KERNEL: &str = "moe_gemv_w13_situ_q4_mma_r8";
 /// Hybrid half-warp + `simdgroup_half8x8` MMA (`32` cols/TG) Q4G64 `w2` BF16 `expert_y` (`M <= 8`).
 pub const MOE_GEMV_W2_Q4_MMA_BF16_R8_KERNEL: &str = "moe_gemv_w2_q4_mma_bf16_r8";
+/// Quarter-warp (`16` cols/TG, coalesced `uint4`) Q4G64 `w2` BF16 `expert_y` indirect GEMV (`M <= 8`).
+pub const MOE_GEMV_W2_Q4_QW_BF16_R8_KERNEL: &str = "moe_gemv_w2_q4_qw_bf16_r8";
 /// Unpadded `[0..count)` `FP32 -> BF16` copy kernel.
 pub const COPY_F32_TO_BF16_VEC4_KERNEL: &str = "copy_f32_to_bf16_vec4";
 /// Unpadded `[0..count)` `BF16 -> BF16` copy kernel.
@@ -870,6 +872,13 @@ fn encode_moe_indirect_gemv_impl(
     let max_tile_tokens: u32 = if chunk_m8 { 8 } else { 0 };
     let w13_use_m1 = num_tokens == 1 && matches!(w13, MoeExpertWeights::Affine { .. });
     let w13_use_c2_r16 = both_q4_fast && num_tokens > 8 && !chunk_m8;
+    let use_q4_w2_qw_r8 = both_q4_fast
+        && (2..=8).contains(&num_tokens)
+        && !encoder.device.supports_moe_tensor_gemm()
+        && encoder
+            .device
+            .pipelines
+            .contains_key(MOE_GEMV_W2_Q4_QW_BF16_R8_KERNEL);
     let w2_use_m1 =
         !both_q4_fast && num_tokens == 1 && matches!(w2, MoeExpertWeights::Affine { .. });
     let w13_gx = if w13_use_c2_r16 || w13_use_m1 {
@@ -1114,6 +1123,7 @@ fn encode_moe_indirect_gemv_impl(
                 }
             } else if num_tokens <= 8 || chunk_m8 {
                 match bits {
+                    4 if use_q4_w2_qw_r8 => MOE_GEMV_W2_Q4_QW_BF16_R8_KERNEL,
                     4 if both_q4_fast => MOE_GEMV_W2_Q4_HW2_BF16_R8_KERNEL,
                     4 => "moe_gemv_w2_q4_m8",
                     5 => "moe_gemv_w2_q5_m8",
@@ -2434,6 +2444,13 @@ pub fn encode_moe_indirect_gemv_wave(
     let max_tile_tokens: u32 = if chunk_m8 { 8 } else { 0 };
     let w13_use_m1 = num_tokens == 1 && matches!(w13, MoeExpertWeights::Affine { .. });
     let w13_use_c2_r16 = both_q4_fast && num_tokens > 8 && !chunk_m8;
+    let use_q4_w2_qw_r8 = both_q4_fast
+        && (2..=8).contains(&num_tokens)
+        && !encoder.device.supports_moe_tensor_gemm()
+        && encoder
+            .device
+            .pipelines
+            .contains_key(MOE_GEMV_W2_Q4_QW_BF16_R8_KERNEL);
     let w2_use_m1 =
         !both_q4_fast && num_tokens == 1 && matches!(w2, MoeExpertWeights::Affine { .. });
     let w13_gx = if w13_use_c2_r16 || w13_use_m1 {
@@ -2575,6 +2592,7 @@ pub fn encode_moe_indirect_gemv_wave(
                 }
             } else if num_tokens <= 8 || chunk_m8 {
                 match bits {
+                    4 if use_q4_w2_qw_r8 => MOE_GEMV_W2_Q4_QW_BF16_R8_KERNEL,
                     4 if both_q4_fast => MOE_GEMV_W2_Q4_HW2_BF16_R8_KERNEL,
                     4 => "moe_gemv_w2_q4_m8",
                     5 => "moe_gemv_w2_q5_m8",
