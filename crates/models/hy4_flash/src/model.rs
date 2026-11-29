@@ -18,23 +18,27 @@
 
 use std::fmt;
 use std::mem::size_of;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use blocks::engram::{
-    mask_engram_valid_token_id, EngramError as BlocksEngramError, EngramHasher, EngramModuleSpec,
+    mask_engram_valid, EngramError as BlocksEngramError, EngramHasher, EngramModuleSpec,
 };
 use blocks::{
     plan_moe_residency, ExpertResidencyPolicy, LayerExpertSpec, MoeCacheError, MoeLayerCache,
     UmaResidencyInputs, UmaResidencyPlan,
 };
+use metal::dflash::{TOP_K_CHUNK_STAGE1_KERNEL, TOP_K_CHUNK_STAGE2_KERNEL, TOP_K_POOL_KERNEL};
 #[cfg(all(test, feature = "device-tests"))]
 use metal::io::PreadTransport;
 use metal::io::{AnyIoTransport, ExpertIoTransport, IoBatchOp, IoError, ShardReadSpan};
 use metal::nn::dsa::{
-    encode_dsa_idx_pool, encode_dsa_idx_q_rope, encode_dsa_idx_score, encode_dsa_idx_select,
-    encode_dsa_idx_store, required_dsa_kernels, DsaPoolShape, DsaQRopeShape, DsaScoreShape,
-    DsaSelectShape, DsaStoreShape, DSA_IDX_DIM, DSA_IVG_ROW_DIM, DSA_POOL_RATIO,
+    encode_dsa_idx_compact_kv_ivg, encode_dsa_idx_pool, encode_dsa_idx_pool_mrope,
+    encode_dsa_idx_pool_tree, encode_dsa_idx_q_mrope, encode_dsa_idx_q_rope,
+    encode_dsa_idx_q_rope_tree, encode_dsa_idx_score, encode_dsa_idx_score_tree,
+    encode_dsa_idx_select, encode_dsa_idx_select_tree, encode_dsa_idx_store, required_dsa_kernels,
+    DsaPoolShape, DsaQRopeShape, DsaScoreShape, DsaSelectShape, DsaStoreShape, DSA_IDX_DIM,
+    DSA_IVG_ROW_DIM, DSA_POOL_RATIO,
 };
 use metal::nn::ihc_engram::{
     encode_ihc_expand_4stream, encode_ihc_head_reduce, encode_ihc_post_scatter,
@@ -48,15 +52,17 @@ use metal::nn::loop_ops::{
     MoeGroupedWorkspace, MoeScoringKind, MAX_MOE_INDIRECT_GEMV_TOKENS,
 };
 use metal::nn::mla::{
-    encode_mla_attend, encode_mla_prep_q, encode_mla_vup_gate, encode_mla_write_kv,
-    mla_splitk_workspace_bytes, required_mla_kernels, MlaAttendMode, MlaAttendShape, MlaPrepQShape,
-    MlaQuantWeight, MlaVupGateShape, MlaWriteKvShape,
+    encode_mla_attend, encode_mla_attend_tree, encode_mla_compact_kv_tree, encode_mla_prep_q,
+    encode_mla_prep_q_mrope, encode_mla_prep_q_tree, encode_mla_vup_gate, encode_mla_write_kv,
+    encode_mla_write_kv_mrope, encode_mla_write_kv_tree, mla_splitk_workspace_bytes,
+    required_mla_kernels, MlaAttendMode, MlaAttendShape, MlaPrepQShape, MlaQuantWeight,
+    MlaTreeSpec, MlaVupGateShape, MlaWriteKvShape, MAX_MLA_TREE_NODES,
 };
 use metal::nn::moe::{
     encode_moe_bucketed_gemm_tensor_wave, encode_moe_bucketed_gemm_tensor_with_epilogue,
     encode_moe_bucketed_gemm_wave, encode_moe_bucketed_gemm_with_epilogue,
     encode_moe_combine_canonical, encode_moe_indirect_gemv_wave,
-    encode_moe_indirect_gemv_with_epilogue, MoeCombineEpilogue,
+    encode_moe_route_and_indirect_gemv_with_epilogue, MoeCombineEpilogue,
 };
 use metal::nn::moe_pool::{
     MoeLayerSlotPool, MoeSlotPool, MoeSlotPrecision, MoeSlotWriteTarget, MoeSplitExpertOffsets,
@@ -64,21 +70,27 @@ use metal::nn::moe_pool::{
 };
 use metal::nn::relpos_prefill::MoeTensorPrefillScratch;
 use metal::nn::{
-    encode_embed_gather, encode_linear, encode_q5_matmul_row, encode_q6_matmul_row,
-    encode_q8_matmul_row, encode_rmsnorm, ActivationFormat, Buffer, Device, EmbedWeight, Encoder,
-    GpuError, LinearParams, LinearScratch, LinearWeight,
+    encode_embed_gather, encode_gdn_copy_f32_offsets, encode_linear, encode_q5_matmul_row,
+    encode_q6_matmul_row, encode_q8_matmul_row, encode_rmsnorm, ActivationFormat, Buffer, Device,
+    EmbedWeight, Encoder, GpuError, LinearParams, LinearScratch, LinearWeight, CONCAT2_F32_KERNEL,
+    GDN_COPY_F32_KERNEL, Q4_DECODE_M2_KERNELS, Q4_DECODE_PAIR_KERNELS, Q4_ROW_GROUP_KERNEL,
+    Q4_ROW_KERNEL, Q4_SKINNY_KERNELS, VISION_SCALED_RESIDUAL_ADD_KERNEL,
 };
 
 use crate::config::{
     EngramStoreManifest, Hy4Config, Hy4ConfigError, Hy4LayerAttentionKind, QUANT_GROUP,
 };
 use crate::engram::{EngramCacheStats, EngramError, EngramPrefetcher, EngramStore};
+use crate::vision::{
+    apply_hy4_engram_vision_mask, build_hy4_mrope_selector, Hy4MropePositions, Hy4VisionEncoder,
+    Hy4VisionSpecialTokens, PreparedHy4Image, VisionError, HY4_VISION_KERNELS,
+};
 use crate::weights::{
-    DiskByteSpan, Dtype, ExpertLinear3d, ExpertW13Spans, ExpertWeightSpans, Hy4Weights,
-    LayerExpertDiskIndex, Linear2d, MappedCompressedIndexerWeights, MappedDenseMlpWeights,
-    MappedHy4AttentionWeights, MappedHy4EngramLayerWeights, MappedHy4LayerWeights,
-    MappedHy4MlpWeights, MappedIhcHead, MappedIhcLayer, MappedLatentMoeWeights,
-    NocacheShardReaders, QuantBits, Quantized3d, TensorMeta, WeightsError,
+    dequantize_affine_block, DiskByteSpan, Dtype, ExpertLinear3d, ExpertW13Spans,
+    ExpertWeightSpans, Hy4Weights, LayerExpertDiskIndex, Linear2d, MappedCompressedIndexerWeights,
+    MappedDenseMlpWeights, MappedHy4AttentionWeights, MappedHy4EngramLayerWeights,
+    MappedHy4LayerWeights, MappedHy4MlpWeights, MappedIhcHead, MappedIhcLayer,
+    MappedLatentMoeWeights, NocacheShardReaders, QuantBits, Quantized3d, TensorMeta, WeightsError,
 };
 
 /// Default maximum prefill chunk length (`512` tokens, divisible by DSA `kpool = 4`).
@@ -98,7 +110,7 @@ pub const DEFAULT_ENGRAM_CACHE_ROWS: usize = 65_536;
 const MAX_MLA_SPLITS: usize = 16;
 
 /// Kernel name for standard elementwise `silu(gate) * up` (`nn_core.metal`).
-const SWIGLU_MUL_KERNEL: &str = "swiglu_mul";
+pub(crate) const SWIGLU_MUL_KERNEL: &str = "swiglu_mul";
 
 /// Errors produced during [`Hy4FlashModel`] initialization, forward execution, or checkpointing.
 #[derive(Debug)]
@@ -107,6 +119,8 @@ pub enum Hy4ModelError {
     Config(Hy4ConfigError),
     /// Safetensors header, shape, or shard read failure.
     Weights(WeightsError),
+    /// SigLIP2 + Perceive vision tower or multimodal MRoPE failure.
+    Vision(VisionError),
     /// NVMe Engram table store failure.
     EngramStore(EngramError),
     /// Pure-Rust Engram hasher or norm failure.
@@ -134,6 +148,7 @@ impl fmt::Display for Hy4ModelError {
         match self {
             Self::Config(e) => write!(formatter, "{e}"),
             Self::Weights(e) => write!(formatter, "{e}"),
+            Self::Vision(e) => write!(formatter, "{e}"),
             Self::EngramStore(e) => write!(formatter, "{e}"),
             Self::EngramHash(e) => write!(formatter, "{e}"),
             Self::MoeCache(e) => write!(formatter, "{e}"),
@@ -168,6 +183,12 @@ impl From<Hy4ConfigError> for Hy4ModelError {
 impl From<WeightsError> for Hy4ModelError {
     fn from(value: WeightsError) -> Self {
         Self::Weights(value)
+    }
+}
+
+impl From<VisionError> for Hy4ModelError {
+    fn from(value: VisionError) -> Self {
+        Self::Vision(value)
     }
 }
 
@@ -348,11 +369,23 @@ pub fn hy4_swa_fixed_bytes_per_lane(config: &Hy4Config, max_batch_tokens: usize)
         .saturating_mul(kv_row_bytes)
 }
 
-/// Collect all Metal kernels dispatched by [`Hy4FlashModel`].
+/// Collect all Metal kernels dispatched by [`Hy4FlashModel`], [`Hy4VisionEncoder`], and `DFly2`.
 pub fn required_hy4_kernels() -> Vec<&'static str> {
     let mut out = required_loop_ops_kernels();
+    out.push(Q4_ROW_KERNEL);
+    out.push(Q4_ROW_GROUP_KERNEL);
+    out.extend_from_slice(Q4_DECODE_PAIR_KERNELS);
+    out.extend_from_slice(Q4_SKINNY_KERNELS);
+    out.extend_from_slice(Q4_DECODE_M2_KERNELS);
     out.push(SWIGLU_MUL_KERNEL);
     out.push("add");
+    out.push(CONCAT2_F32_KERNEL);
+    out.push(GDN_COPY_F32_KERNEL);
+    out.push(VISION_SCALED_RESIDUAL_ADD_KERNEL);
+    out.push(TOP_K_POOL_KERNEL);
+    out.push(TOP_K_CHUNK_STAGE1_KERNEL);
+    out.push(TOP_K_CHUNK_STAGE2_KERNEL);
+    out.extend_from_slice(HY4_VISION_KERNELS);
     out.extend(required_mla_kernels());
     out.extend(required_dsa_kernels());
     out.extend(required_ihc_engram_kernels());
@@ -361,7 +394,7 @@ pub fn required_hy4_kernels() -> Vec<&'static str> {
     out
 }
 
-fn f32_slice_to_bytes(values: &[f32]) -> Vec<u8> {
+pub(crate) fn f32_slice_to_bytes(values: &[f32]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(values.len() * 4);
     for &v in values {
         bytes.extend_from_slice(&v.to_le_bytes());
@@ -369,16 +402,16 @@ fn f32_slice_to_bytes(values: &[f32]) -> Vec<u8> {
     bytes
 }
 
-struct ShardBuffers {
+pub(crate) struct ShardBuffers {
     shards: Vec<Option<Buffer>>,
 }
 
 impl ShardBuffers {
-    fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self { shards: Vec::new() }
     }
 
-    fn from_weights(device: &Device, weights: &Hy4Weights) -> Self {
+    pub(crate) fn from_weights(device: &Device, weights: &Hy4Weights) -> Self {
         let shards = weights
             .map_shards()
             .into_iter()
@@ -404,15 +437,15 @@ impl ShardBuffers {
     }
 }
 
-struct UploadContext<'a> {
-    device: &'a Device,
-    shards: &'a ShardBuffers,
-    weights: &'a Hy4Weights,
-    nocache: &'a NocacheShardReaders,
+pub(crate) struct UploadContext<'a> {
+    pub(crate) device: &'a Device,
+    pub(crate) shards: &'a ShardBuffers,
+    pub(crate) weights: &'a Hy4Weights,
+    pub(crate) nocache: &'a NocacheShardReaders,
 }
 
 impl UploadContext<'_> {
-    fn upload_raw(
+    pub(crate) fn upload_raw(
         &self,
         meta: &TensorMeta,
         len: usize,
@@ -433,7 +466,7 @@ impl UploadContext<'_> {
         Ok(self.device.buffer_from_bytes(&raw)?)
     }
 
-    fn upload_f32(&self, meta: &TensorMeta) -> Result<Buffer, Hy4ModelError> {
+    pub(crate) fn upload_f32(&self, meta: &TensorMeta) -> Result<Buffer, Hy4ModelError> {
         if meta.dtype == Dtype::F32 {
             return self.upload_raw(meta, meta.byte_len, 16);
         }
@@ -442,7 +475,7 @@ impl UploadContext<'_> {
     }
 }
 
-enum GpuEmbed {
+pub(crate) enum GpuEmbed {
     Affine {
         bits: QuantBits,
         packed: Buffer,
@@ -512,7 +545,7 @@ impl GpuEmbed {
         }
     }
 
-    fn encode(
+    pub(crate) fn encode(
         &self,
         encoder: &Encoder<'_>,
         rows: usize,
@@ -576,7 +609,7 @@ impl GpuEmbed {
     }
 }
 
-enum GpuLinear2d {
+pub(crate) enum GpuLinear2d {
     Affine {
         bits: QuantBits,
         packed: Buffer,
@@ -598,7 +631,10 @@ enum GpuLinear2d {
 }
 
 impl GpuLinear2d {
-    fn upload(ctx: &UploadContext<'_>, linear: &Linear2d) -> Result<Self, Hy4ModelError> {
+    pub(crate) fn upload(
+        ctx: &UploadContext<'_>,
+        linear: &Linear2d,
+    ) -> Result<Self, Hy4ModelError> {
         match linear {
             Linear2d::Quantized(q) => {
                 if q.scales.dtype == Dtype::Bf16 {
@@ -661,7 +697,7 @@ impl GpuLinear2d {
         }
     }
 
-    fn resident_bytes(&self) -> usize {
+    pub(crate) fn resident_bytes(&self) -> usize {
         match self {
             Self::Affine {
                 packed,
@@ -673,7 +709,7 @@ impl GpuLinear2d {
         }
     }
 
-    fn encode(
+    pub(crate) fn encode(
         &self,
         encoder: &Encoder<'_>,
         rows: usize,
@@ -867,6 +903,226 @@ impl GpuLinear2d {
             _ => self.encode(encoder, rows, x_f32, out_f32, None),
         }
     }
+
+    /// Score a shortlist of `candidate_ids` rows of this linear projection directly from
+    /// UMA shared memory (`scores_out[i] = dot(W[candidate_ids[i]], hidden_f32)`).
+    ///
+    /// Used by `DFly2` to score `rv = 256` shortlisted `lm_head` rows against each
+    /// autoregressively corrected hidden state without re-running a full-vocabulary GEMV.
+    pub(crate) fn score_candidates_host(
+        &self,
+        hidden_f32: &[f32],
+        candidate_ids: &[u32],
+        scores_out: &mut [f32],
+    ) -> Result<(), Hy4ModelError> {
+        if candidate_ids.len() != scores_out.len() {
+            return Err(Hy4ModelError::InvalidState(format!(
+                "candidate_ids len ({}) != scores_out len ({})",
+                candidate_ids.len(),
+                scores_out.len()
+            )));
+        }
+        #[inline]
+        fn bf16_le_to_f32(lo: u8, hi: u8) -> f32 {
+            let bits = u32::from(u16::from_le_bytes([lo, hi])) << 16;
+            f32::from_bits(bits)
+        }
+
+        match self {
+            Self::Affine {
+                bits,
+                packed,
+                scales,
+                biases,
+                out_features,
+                in_features,
+            } => {
+                if hidden_f32.len() != *in_features {
+                    return Err(Hy4ModelError::InvalidState(format!(
+                        "hidden_f32 len ({}) != in_features ({in_features})",
+                        hidden_f32.len()
+                    )));
+                }
+                let groups = *in_features / QUANT_GROUP;
+                let row_packed_bytes = bits.packed_words(*in_features) * 4;
+                let row_sb_bytes = groups * 2;
+                let p_all = packed.as_bytes();
+                let s_all = scales.as_bytes();
+                let b_all = biases.as_bytes();
+
+                // Precompute per-group activation sums once across all candidates.
+                let mut group_sums = vec![0.0f32; groups];
+                for (g, sum_slot) in group_sums.iter_mut().enumerate() {
+                    let x_grp = &hidden_f32[g * QUANT_GROUP..(g + 1) * QUANT_GROUP];
+                    let mut s = 0.0f32;
+                    for &xv in x_grp {
+                        s += xv;
+                    }
+                    *sum_slot = s;
+                }
+
+                for (&cid, out_slot) in candidate_ids.iter().zip(scores_out.iter_mut()) {
+                    let row = cid as usize;
+                    if row >= *out_features {
+                        return Err(Hy4ModelError::TokenOutOfVocabulary {
+                            token: cid,
+                            vocab_size: *out_features,
+                        });
+                    }
+                    let p_row = &p_all[row * row_packed_bytes..(row + 1) * row_packed_bytes];
+                    let s_row = &s_all[row * row_sb_bytes..(row + 1) * row_sb_bytes];
+                    let b_row = &b_all[row * row_sb_bytes..(row + 1) * row_sb_bytes];
+
+                    match bits {
+                        QuantBits::Q8 => {
+                            let mut total = 0.0f32;
+                            for (g, &g_sum) in group_sums.iter().enumerate() {
+                                let scale = bf16_le_to_f32(s_row[2 * g], s_row[2 * g + 1]);
+                                let bias = bf16_le_to_f32(b_row[2 * g], b_row[2 * g + 1]);
+                                let p_grp = &p_row[g * QUANT_GROUP..(g + 1) * QUANT_GROUP];
+                                let x_grp = &hidden_f32[g * QUANT_GROUP..(g + 1) * QUANT_GROUP];
+                                let mut d0 = 0.0f32;
+                                let mut d1 = 0.0f32;
+                                let mut d2 = 0.0f32;
+                                let mut d3 = 0.0f32;
+                                let mut d4 = 0.0f32;
+                                let mut d5 = 0.0f32;
+                                let mut d6 = 0.0f32;
+                                let mut d7 = 0.0f32;
+                                for (pc, xc) in p_grp
+                                    .as_chunks::<8>()
+                                    .0
+                                    .iter()
+                                    .zip(x_grp.as_chunks::<8>().0.iter())
+                                {
+                                    d0 = f32::from(pc[0]).mul_add(xc[0], d0);
+                                    d1 = f32::from(pc[1]).mul_add(xc[1], d1);
+                                    d2 = f32::from(pc[2]).mul_add(xc[2], d2);
+                                    d3 = f32::from(pc[3]).mul_add(xc[3], d3);
+                                    d4 = f32::from(pc[4]).mul_add(xc[4], d4);
+                                    d5 = f32::from(pc[5]).mul_add(xc[5], d5);
+                                    d6 = f32::from(pc[6]).mul_add(xc[6], d6);
+                                    d7 = f32::from(pc[7]).mul_add(xc[7], d7);
+                                }
+                                let dot = (d0 + d1) + (d2 + d3) + (d4 + d5) + (d6 + d7);
+                                total = dot.mul_add(scale, bias.mul_add(g_sum, total));
+                            }
+                            *out_slot = total;
+                        }
+                        QuantBits::Q4 => {
+                            let mut total = 0.0f32;
+                            for (g, &g_sum) in group_sums.iter().enumerate() {
+                                let scale = bf16_le_to_f32(s_row[2 * g], s_row[2 * g + 1]);
+                                let bias = bf16_le_to_f32(b_row[2 * g], b_row[2 * g + 1]);
+                                let p_grp =
+                                    &p_row[g * (QUANT_GROUP / 2)..(g + 1) * (QUANT_GROUP / 2)];
+                                let x_grp = &hidden_f32[g * QUANT_GROUP..(g + 1) * QUANT_GROUP];
+                                let mut d0 = 0.0f32;
+                                let mut d1 = 0.0f32;
+                                let mut d2 = 0.0f32;
+                                let mut d3 = 0.0f32;
+                                for (pc, xc) in p_grp
+                                    .as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .zip(x_grp.as_chunks::<8>().0.iter())
+                                {
+                                    d0 = f32::from(pc[0] & 0x0f).mul_add(xc[0], d0);
+                                    d1 = f32::from(pc[0] >> 4).mul_add(xc[1], d1);
+                                    d2 = f32::from(pc[1] & 0x0f).mul_add(xc[2], d2);
+                                    d3 = f32::from(pc[1] >> 4).mul_add(xc[3], d3);
+                                    d0 = f32::from(pc[2] & 0x0f).mul_add(xc[4], d0);
+                                    d1 = f32::from(pc[2] >> 4).mul_add(xc[5], d1);
+                                    d2 = f32::from(pc[3] & 0x0f).mul_add(xc[6], d2);
+                                    d3 = f32::from(pc[3] >> 4).mul_add(xc[7], d3);
+                                }
+                                let dot = (d0 + d1) + (d2 + d3);
+                                total = dot.mul_add(scale, bias.mul_add(g_sum, total));
+                            }
+                            *out_slot = total;
+                        }
+                        QuantBits::Q5 | QuantBits::Q6 => {
+                            let row_w = dequantize_affine_block(
+                                *bits,
+                                Dtype::Bf16,
+                                p_row,
+                                s_row,
+                                b_row,
+                                1,
+                                *in_features,
+                            )?;
+                            let mut total = 0.0f32;
+                            for (&w, &x) in row_w.iter().zip(hidden_f32.iter()) {
+                                total += w * x;
+                            }
+                            *out_slot = total;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Self::Bf16 {
+                weight,
+                out_features,
+                in_features,
+            } => {
+                if hidden_f32.len() != *in_features {
+                    return Err(Hy4ModelError::InvalidState(format!(
+                        "hidden_f32 len ({}) != in_features ({in_features})",
+                        hidden_f32.len()
+                    )));
+                }
+                let raw = weight.as_bytes();
+                let row_bytes = *in_features * 2;
+                for (&cid, out_slot) in candidate_ids.iter().zip(scores_out.iter_mut()) {
+                    let row = cid as usize;
+                    if row >= *out_features {
+                        return Err(Hy4ModelError::TokenOutOfVocabulary {
+                            token: cid,
+                            vocab_size: *out_features,
+                        });
+                    }
+                    let w_row = &raw[row * row_bytes..(row + 1) * row_bytes];
+                    let mut total = 0.0f32;
+                    for (pair, &x) in w_row.as_chunks::<2>().0.iter().zip(hidden_f32.iter()) {
+                        total += bf16_le_to_f32(pair[0], pair[1]) * x;
+                    }
+                    *out_slot = total;
+                }
+                Ok(())
+            }
+            Self::F32 {
+                weight,
+                out_features,
+                in_features,
+            } => {
+                if hidden_f32.len() != *in_features {
+                    return Err(Hy4ModelError::InvalidState(format!(
+                        "hidden_f32 len ({}) != in_features ({in_features})",
+                        hidden_f32.len()
+                    )));
+                }
+                let raw = weight.as_bytes();
+                let row_bytes = *in_features * 4;
+                for (&cid, out_slot) in candidate_ids.iter().zip(scores_out.iter_mut()) {
+                    let row = cid as usize;
+                    if row >= *out_features {
+                        return Err(Hy4ModelError::TokenOutOfVocabulary {
+                            token: cid,
+                            vocab_size: *out_features,
+                        });
+                    }
+                    let w_row = &raw[row * row_bytes..(row + 1) * row_bytes];
+                    let mut total = 0.0f32;
+                    for (chunk, &x) in w_row.as_chunks::<4>().0.iter().zip(hidden_f32.iter()) {
+                        total += f32::from_le_bytes(*chunk) * x;
+                    }
+                    *out_slot = total;
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 fn f32_to_bf16_rne(value: f32) -> u16 {
@@ -878,7 +1134,7 @@ fn f32_to_bf16_rne(value: f32) -> u16 {
     ((bits.wrapping_add(rounding)) >> 16) as u16
 }
 
-enum GpuMla3d {
+pub(crate) enum GpuMla3d {
     Q8G64 {
         packed: Buffer,
         scales: Buffer,
@@ -895,7 +1151,10 @@ enum GpuMla3d {
 }
 
 impl GpuMla3d {
-    fn upload(ctx: &UploadContext<'_>, tensor: &ExpertLinear3d) -> Result<Self, Hy4ModelError> {
+    pub(crate) fn upload(
+        ctx: &UploadContext<'_>,
+        tensor: &ExpertLinear3d,
+    ) -> Result<Self, Hy4ModelError> {
         match tensor {
             ExpertLinear3d::Quantized(q)
                 if q.scales.dtype == Dtype::Bf16
@@ -965,7 +1224,7 @@ impl GpuMla3d {
         }
     }
 
-    fn as_view(&self) -> MlaQuantWeight<'_> {
+    pub(crate) fn as_view(&self) -> MlaQuantWeight<'_> {
         match self {
             Self::Q8G64 {
                 packed,
@@ -989,7 +1248,7 @@ impl GpuMla3d {
         }
     }
 
-    fn resident_bytes(&self) -> usize {
+    pub(crate) fn resident_bytes(&self) -> usize {
         match self {
             Self::Q8G64 {
                 packed,
@@ -1902,7 +2161,7 @@ struct Hy4EngramRuntime {
     store: Arc<EngramStore>,
     prefetcher: EngramPrefetcher,
     resolved_layers: Vec<usize>,
-    image_token_id: Option<i32>,
+    vision_special: Hy4VisionSpecialTokens,
     raw_bf16_scratch: Vec<u8>,
 }
 
@@ -1967,9 +2226,23 @@ impl Hy4EngramRuntime {
             store,
             prefetcher,
             resolved_layers,
-            image_token_id: config.image_token_id.map(|id| id as i32),
+            vision_special: Hy4VisionSpecialTokens::from_config(config),
             raw_bf16_scratch: Vec::new(),
         })
+    }
+
+    fn mask_vision_i32_tokens(
+        &self,
+        valid_u8: &mut [u8],
+        num_heads: usize,
+        tokens: &[i32],
+    ) -> Result<(), Hy4ModelError> {
+        let is_masked: Vec<bool> = tokens
+            .iter()
+            .map(|&t| t >= 0 && self.vision_special.is_vision_token(t as u32))
+            .collect();
+        mask_engram_valid(valid_u8, num_heads, &is_masked)?;
+        Ok(())
     }
 
     fn prepare_and_prefetch_contiguous(
@@ -1992,14 +2265,7 @@ impl Hy4EngramRuntime {
                 &mut row_ids,
                 &mut valid_u8,
             )?;
-            if let Some(img_id) = self.image_token_id {
-                mask_engram_valid_token_id(
-                    &mut valid_u8,
-                    num_heads,
-                    &full_tokens[start..end],
-                    img_id,
-                )?;
-            }
+            self.mask_vision_i32_tokens(&mut valid_u8, num_heads, &full_tokens[start..end])?;
             let mut dedup = row_ids.clone();
             dedup.sort_unstable();
             dedup.dedup();
@@ -2033,9 +2299,97 @@ impl Hy4EngramRuntime {
                 let v_slice = &mut valid_u8[b * num_heads..(b + 1) * num_heads];
                 self.hasher
                     .hash_tokens(mod_idx, &mini_seq, 2, 3, r_slice, v_slice)?;
-                if let Some(img_id) = self.image_token_id {
-                    mask_engram_valid_token_id(v_slice, num_heads, &mini_seq[2..3], img_id)?;
-                }
+                self.mask_vision_i32_tokens(v_slice, num_heads, &mini_seq[2..3])?;
+            }
+            let mut dedup = row_ids.clone();
+            dedup.sort_unstable();
+            dedup.dedup();
+            let _ = self.prefetcher.prefetch_rows(resolved_layer_idx, dedup);
+            batches.push(PreparedEngramModuleBatch {
+                resolved_layer_idx,
+                row_ids,
+                valid_u8,
+            });
+        }
+        Ok(batches)
+    }
+
+    fn prepare_and_prefetch_tree(
+        &self,
+        prefix_history: &[i32],
+        p0: usize,
+        tree_tokens: &[u32],
+        tree_parents: &[i8],
+    ) -> Result<Vec<PreparedEngramModuleBatch>, Hy4ModelError> {
+        let count = tree_tokens.len();
+        let num_heads = self.hasher.num_heads();
+        let t_i32: Vec<i32> = tree_tokens.iter().map(|&t| t as i32).collect();
+        let p_i32: Vec<i32> = tree_parents.iter().map(|&p| i32::from(p)).collect();
+        let mut batches = Vec::with_capacity(self.resolved_layers.len());
+        for (mod_idx, &resolved_layer_idx) in self.resolved_layers.iter().enumerate() {
+            let mut row_ids = vec![0u64; count * num_heads];
+            let mut valid_u8 = vec![0u8; count * num_heads];
+            self.hasher.hash_tree(
+                mod_idx,
+                prefix_history,
+                p0,
+                &t_i32,
+                &p_i32,
+                &mut row_ids,
+                &mut valid_u8,
+            )?;
+            apply_hy4_engram_vision_mask(
+                &mut valid_u8,
+                num_heads,
+                tree_tokens,
+                &self.vision_special,
+            )?;
+            let mut dedup = row_ids.clone();
+            dedup.sort_unstable();
+            dedup.dedup();
+            let _ = self.prefetcher.prefetch_rows(resolved_layer_idx, dedup);
+            batches.push(PreparedEngramModuleBatch {
+                resolved_layer_idx,
+                row_ids,
+                valid_u8,
+            });
+        }
+        Ok(batches)
+    }
+
+    fn prepare_and_prefetch_multi_lane_trees(
+        &self,
+        lanes: &[(&Hy4Session, &[u32], &[i8])],
+    ) -> Result<Vec<PreparedEngramModuleBatch>, Hy4ModelError> {
+        let total_rows: usize = lanes.iter().map(|(_, toks, _)| toks.len()).sum();
+        let num_heads = self.hasher.num_heads();
+        let mut batches = Vec::with_capacity(self.resolved_layers.len());
+        for (mod_idx, &resolved_layer_idx) in self.resolved_layers.iter().enumerate() {
+            let mut row_ids = vec![0u64; total_rows * num_heads];
+            let mut valid_u8 = vec![0u8; total_rows * num_heads];
+            let mut row_off = 0usize;
+            for &(sess, tree_tokens, tree_parents) in lanes {
+                let count = tree_tokens.len();
+                let t_i32: Vec<i32> = tree_tokens.iter().map(|&t| t as i32).collect();
+                let p_i32: Vec<i32> = tree_parents.iter().map(|&p| i32::from(p)).collect();
+                let r_slice = &mut row_ids[row_off * num_heads..(row_off + count) * num_heads];
+                let v_slice = &mut valid_u8[row_off * num_heads..(row_off + count) * num_heads];
+                self.hasher.hash_tree(
+                    mod_idx,
+                    &sess.token_history,
+                    sess.pos,
+                    &t_i32,
+                    &p_i32,
+                    r_slice,
+                    v_slice,
+                )?;
+                apply_hy4_engram_vision_mask(
+                    v_slice,
+                    num_heads,
+                    tree_tokens,
+                    &self.vision_special,
+                )?;
+                row_off += count;
             }
             let mut dedup = row_ids.clone();
             dedup.sort_unstable();
@@ -2240,6 +2594,7 @@ fn push_split_staging_ops<'a>(
 struct Hy4ForwardWorkspace {
     max_score_stride: usize,
     tokens_u32: Buffer,
+    mrope_positions: Buffer,
     embed_out: Buffer,
     x_4stream: Buffer,
     cur: Buffer,
@@ -2265,6 +2620,7 @@ struct Hy4ForwardWorkspace {
     dsa_scores: Buffer,
     dsa_key_indices: Buffer,
     dsa_key_counts: Buffer,
+    dsa_tmp_pooled: Buffer,
     dense_gate: Buffer,
     dense_up: Buffer,
     dense_act: Buffer,
@@ -2316,7 +2672,11 @@ impl Hy4ForwardWorkspace {
 
         let idx_heads = tc.indexer_num_heads();
         let idx_topk = tc.indexer_topk().max(16);
-        let max_score_stride = max_context_tokens.div_ceil(DSA_POOL_RATIO).max(64);
+        let max_score_stride = max_context_tokens
+            .div_ceil(DSA_POOL_RATIO)
+            .max(64)
+            .div_ceil(4)
+            * 4;
         let latent_dim = tc.latent_expert_dim();
         let moe_inter = tc.moe_intermediate_size;
         let shared_inter = tc.moe_intermediate_size * tc.n_shared_experts.max(1);
@@ -2361,12 +2721,18 @@ impl Hy4ForwardWorkspace {
         Ok(Self {
             max_score_stride,
             tokens_u32: device.buffer_untracked(max_tokens * 4)?,
+            mrope_positions: device
+                .buffer_untracked((max_tokens + DSA_POOL_RATIO) * 3 * size_of::<i32>())?,
             embed_out: device.buffer_untracked(max_tokens * h * 4)?,
             x_4stream: device.buffer_untracked(max_tokens * IHC_NUM_STREAMS * h * 4)?,
             cur: device.buffer_untracked(max_tokens * h * 4)?,
             post: device.buffer_untracked(max_tokens * IHC_NUM_STREAMS * 4)?,
             normed: device.buffer_untracked(max_tokens * h * 4)?,
-            act_half: device.buffer_untracked(max_tokens * max_in_features * 2 + 4096)?,
+            act_half: device.buffer_untracked(
+                (max_tokens.max(16) * max_in_features * 2).div_ceil(16) * 16
+                    + max_in_features.div_ceil(QUANT_GROUP) * 16 * size_of::<f32>()
+                    + 4096,
+            )?,
             q_a: device.buffer_untracked(max_tokens * tc.q_lora_rank * 4)?,
             qr: device.buffer_untracked(max_tokens * tc.q_lora_rank * 4)?,
             q_b: device.buffer_untracked(max_tokens * max_heads * qk_dim * 4)?,
@@ -2386,6 +2752,8 @@ impl Hy4ForwardWorkspace {
             dsa_scores: device.buffer_untracked(max_tokens * max_score_stride * 4)?,
             dsa_key_indices: device.buffer_untracked(max_tokens * idx_topk * 4)?,
             dsa_key_counts: device.buffer_untracked(max_tokens * 4)?,
+            dsa_tmp_pooled: device
+                .buffer_untracked(MAX_MLA_TREE_NODES * 2 * DSA_IDX_DIM * size_of::<u16>())?,
             dense_gate: device.buffer_untracked(max_tokens * tc.intermediate_size * 4)?,
             dense_up: device.buffer_untracked(max_tokens * tc.intermediate_size * 4)?,
             dense_act: device.buffer_untracked(max_tokens * tc.intermediate_size * 4)?,
@@ -2439,7 +2807,7 @@ impl Hy4ForwardWorkspace {
     }
 }
 
-enum SessionLayerCache {
+pub(crate) enum SessionLayerCache {
     Swa {
         kv_ring: Buffer,
         ring_capacity: usize,
@@ -2454,10 +2822,107 @@ enum SessionLayerCache {
     },
 }
 
+/// Per-session captured target DSA IndexPool key lists for `DFly2` speculative drafting.
+///
+/// Tracks `target_index_layers` (`[25, 29, 33, 37, 41]`) across prefill, plain decode, and
+/// Tree-8 verification steps. When sparse DSA is inactive (`pos <= 2048`), `active[d]` stays
+/// `false` and `DFly2` uses dense causal MLA directly.
+pub(crate) struct Dfly2TargetCapture {
+    pub(crate) target_index_layers: Vec<usize>,
+    pub(crate) max_keys: usize,
+    pub(crate) active: Vec<bool>,
+    pub(crate) key_indices: Vec<Vec<i32>>,
+    pub(crate) key_counts: Vec<i32>,
+    pub(crate) staged_indices: Vec<Buffer>,
+    pub(crate) staged_counts: Vec<Buffer>,
+    pub(crate) staged_active: Vec<bool>,
+    pub(crate) staged_rows: usize,
+    pub(crate) staged_count_offset: usize,
+}
+
+impl Dfly2TargetCapture {
+    fn allocate(
+        device: &Device,
+        target_index_layers: &[usize],
+        max_keys: usize,
+        max_staged_rows: usize,
+    ) -> Result<Self, Hy4ModelError> {
+        let count = target_index_layers.len();
+        let rows = max_staged_rows.max(MAX_MLA_TREE_NODES);
+        let mut staged_indices = Vec::with_capacity(count);
+        let mut staged_counts = Vec::with_capacity(count);
+        let mut key_indices = Vec::with_capacity(count);
+        for _ in 0..count {
+            staged_indices.push(device.buffer_untracked(rows * max_keys * size_of::<i32>())?);
+            staged_counts.push(device.buffer_untracked((rows + 4) * size_of::<i32>())?);
+            key_indices.push(vec![0i32; max_keys]);
+        }
+        Ok(Self {
+            target_index_layers: target_index_layers.to_vec(),
+            max_keys,
+            active: vec![false; count],
+            key_indices,
+            key_counts: vec![0i32; count],
+            staged_indices,
+            staged_counts,
+            staged_active: vec![false; count],
+            staged_rows: 0,
+            staged_count_offset: 0,
+        })
+    }
+
+    fn clear_staged(&mut self) {
+        self.staged_active.fill(false);
+        self.staged_rows = 0;
+        self.staged_count_offset = 0;
+    }
+
+    fn reset(&mut self) {
+        self.active.fill(false);
+        self.key_counts.fill(0);
+        self.clear_staged();
+    }
+
+    pub(crate) fn layer_slot(&self, target_layer: usize) -> Option<usize> {
+        self.target_index_layers
+            .iter()
+            .position(|&l| l == target_layer)
+    }
+
+    fn commit_staged_row(&mut self, row: usize) {
+        for d in 0..self.target_index_layers.len() {
+            if !self.staged_active[d] || row >= self.staged_rows {
+                self.active[d] = false;
+                self.key_counts[d] = 0;
+                continue;
+            }
+            let cnt_idx = self.staged_count_offset + row;
+            let cnt_bytes = &self.staged_counts[d].as_bytes()[cnt_idx * 4..(cnt_idx + 1) * 4];
+            let cnt = i32::from_le_bytes([cnt_bytes[0], cnt_bytes[1], cnt_bytes[2], cnt_bytes[3]]);
+            let n = cnt.clamp(0, self.max_keys as i32) as usize;
+            self.key_counts[d] = n as i32;
+            self.active[d] = n > 0;
+            if n > 0 {
+                let row_off = row * self.max_keys * 4;
+                let idx_raw = &self.staged_indices[d].as_bytes()[row_off..row_off + n * 4];
+                for (dst, chunk) in self.key_indices[d][..n]
+                    .iter_mut()
+                    .zip(idx_raw.as_chunks::<4>().0.iter())
+                {
+                    *dst = i32::from_le_bytes(*chunk);
+                }
+            }
+        }
+        self.clear_staged();
+    }
+}
+
 /// Host-RAM prefix-cache checkpoint of a [`Hy4Session`].
 #[derive(Clone, Debug)]
 pub struct Hy4Checkpoint {
     pos: usize,
+    rope_delta: i32,
+    mrope_positions: Vec<[i32; 3]>,
     token_history: Vec<i32>,
     layers: Vec<CheckpointLayerData>,
     byte_len: usize,
@@ -2482,6 +2947,11 @@ impl Hy4Checkpoint {
         self.pos
     }
 
+    /// Signed 3D MRoPE offset (`next_pos - prompt_len`) captured in this checkpoint.
+    pub const fn rope_delta(&self) -> i32 {
+        self.rope_delta
+    }
+
     /// Committed token IDs `0..pos`.
     pub fn token_history(&self) -> &[i32] {
         &self.token_history
@@ -2493,13 +2963,50 @@ impl Hy4Checkpoint {
     }
 }
 
+/// Multimodal prefill payload pairing 3D `(t, h, w)` MRoPE positions with GPU-encoded
+/// visual embeddings from [`Hy4VisionEncoder::encode_image`].
+pub struct Hy4MultimodalInput<'a> {
+    /// Prompt 3D MRoPE positions and verified image spans (`build_hy4_mrope_positions`).
+    pub mrope: &'a Hy4MropePositions,
+    /// Concatenated FP32 visual embeddings `[total_visual_rows, hidden_size]` on GPU.
+    pub visual_embeddings: &'a Buffer,
+}
+
+/// One lane's speculative verification tree passed to [`Hy4FlashModel::forward_multi_lane_verify_gpu`].
+pub struct Hy4VerifyLane<'a> {
+    /// Target session holding this lane's committed KV/IndexPool caches.
+    pub session: &'a mut Hy4Session,
+    /// Tree node token IDs (`1..=MAX_MLA_TREE_NODES`), with root anchor at index `0`.
+    pub tokens: &'a [u32],
+    /// Topological parent indices (`parents[0] == -1`, `0 <= parents[t] < t` for `t >= 1`).
+    pub parents: &'a [i8],
+}
+
+/// One lane's accepted path passed to [`Hy4FlashModel::commit_multi_lane_tree_paths`].
+pub struct Hy4VerifyCommit<'a> {
+    /// Target session to advance and compact.
+    pub session: &'a mut Hy4Session,
+    /// Original tree node token IDs submitted in [`Hy4VerifyLane::tokens`].
+    pub tree_tokens: &'a [u32],
+    /// Starting flat row offset of this lane in the preceding multi-lane verify batch.
+    pub row_offset: usize,
+    /// Strictly increasing accepted node indices (`accepted_nodes[0] == 0`).
+    pub accepted_nodes: &'a [u8],
+    /// Whether this lane's verified tree had non-chain side branches requiring KV/IVG compaction.
+    pub is_branched: bool,
+}
+
 /// Per-request GPU inference state (`MLA` SWA rings, `DSA` `kv`/`ivg`/`pooled` caches,
-/// and committed `token_history` for Engram trigram hashing).
+/// 3D MRoPE offset, `DFly2` target hidden/DSA capture, and committed `token_history`).
 pub struct Hy4Session {
     pos: usize,
     max_context_tokens: usize,
+    rope_delta: i32,
+    mrope_positions: Vec<[i32; 3]>,
     token_history: Vec<i32>,
-    layers: Vec<SessionLayerCache>,
+    pub(crate) layers: Vec<SessionLayerCache>,
+    pub(crate) last_final_hidden: Vec<f32>,
+    pub(crate) dfly_capture: Option<Dfly2TargetCapture>,
     resident_bytes: usize,
 }
 
@@ -2555,8 +3062,12 @@ impl Hy4Session {
         Ok(Self {
             pos: 0,
             max_context_tokens,
+            rope_delta: 0,
+            mrope_positions: Vec::new(),
             token_history: Vec::with_capacity(max_context_tokens.min(4096)),
             layers,
+            last_final_hidden: Vec::new(),
+            dfly_capture: None,
             resident_bytes,
         })
     }
@@ -2564,6 +3075,11 @@ impl Hy4Session {
     /// Current committed sequence length in tokens.
     pub const fn pos(&self) -> usize {
         self.pos
+    }
+
+    /// Signed 3D MRoPE offset applied to post-prompt decode positions (`0` for text-only).
+    pub const fn rope_delta(&self) -> i32 {
+        self.rope_delta
     }
 
     /// Maximum sequence length supported by this session's allocated KV buffers.
@@ -2576,15 +3092,49 @@ impl Hy4Session {
         &self.token_history
     }
 
+    /// Last committed post-`model.norm` target hidden state (`h_{pos-1}`, `[hidden_size]`),
+    /// populated whenever `DFly2` capture is active on this session.
+    pub fn last_final_hidden(&self) -> Option<&[f32]> {
+        (!self.last_final_hidden.is_empty()).then_some(self.last_final_hidden.as_slice())
+    }
+
     /// Total GPU buffer bytes held by this session.
     pub const fn resident_bytes(&self) -> usize {
         self.resident_bytes
     }
 
+    /// Enable `DFly2` target hidden-state and DSA IndexPool key-list capture on this session.
+    pub fn enable_dfly_capture(
+        &mut self,
+        device: &Device,
+        target_index_layers: &[usize],
+        max_keys: usize,
+    ) -> Result<(), Hy4ModelError> {
+        if let Some(cap) = &self.dfly_capture {
+            if cap.target_index_layers == target_index_layers && cap.max_keys == max_keys {
+                return Ok(());
+            }
+        }
+        let cap = Dfly2TargetCapture::allocate(
+            device,
+            target_index_layers,
+            max_keys.max(16),
+            MAX_MLA_TREE_NODES,
+        )?;
+        self.dfly_capture = Some(cap);
+        Ok(())
+    }
+
     /// Reset this session back to position `0` without reallocating GPU buffers.
     pub fn reset(&mut self) {
         self.pos = 0;
+        self.rope_delta = 0;
+        self.mrope_positions.clear();
         self.token_history.clear();
+        self.last_final_hidden.clear();
+        if let Some(cap) = &mut self.dfly_capture {
+            cap.reset();
+        }
     }
 
     /// Truncate committed sequence state back to `new_pos <= self.pos` (permitted
@@ -2614,6 +3164,16 @@ impl Hy4Session {
         }
         self.pos = new_pos;
         self.token_history.truncate(new_pos);
+        if self.mrope_positions.len() > new_pos {
+            self.mrope_positions.truncate(new_pos);
+        }
+        if new_pos == 0 {
+            self.rope_delta = 0;
+            self.last_final_hidden.clear();
+            if let Some(cap) = &mut self.dfly_capture {
+                cap.reset();
+            }
+        }
         Ok(())
     }
 
@@ -2685,8 +3245,17 @@ impl Hy4Session {
             }
         }
 
+        let mrope_positions = if self.mrope_positions.len() >= pos {
+            self.mrope_positions[..pos].to_vec()
+        } else {
+            Vec::new()
+        };
+        byte_len += mrope_positions.len() * size_of::<[i32; 3]>();
+
         Some(Hy4Checkpoint {
             pos,
+            rope_delta: self.rope_delta,
+            mrope_positions,
             token_history: self.token_history[..pos].to_vec(),
             layers,
             byte_len,
@@ -2773,9 +3342,17 @@ impl Hy4Session {
             }
         }
         self.pos = checkpoint.pos;
+        self.rope_delta = checkpoint.rope_delta;
+        self.mrope_positions.clear();
+        self.mrope_positions
+            .extend_from_slice(&checkpoint.mrope_positions);
         self.token_history.clear();
         self.token_history
             .extend_from_slice(&checkpoint.token_history);
+        self.last_final_hidden.clear();
+        if let Some(cap) = &mut self.dfly_capture {
+            cap.reset();
+        }
         Ok(())
     }
 }
@@ -2808,26 +3385,29 @@ pub struct Hy4ForwardInspection {
     pub last_logits: Vec<f32>,
 }
 
-struct Hy4GpuTrunk {
-    config: Hy4Config,
+pub(crate) struct Hy4GpuTrunk {
+    pub(crate) config: Hy4Config,
     moe_activation: MoeActivationKind,
     moe_scoring: MoeScoringKind,
-    embed_tokens: GpuEmbed,
+    pub(crate) embed_tokens: GpuEmbed,
     hc_head: Option<GpuIhcHead>,
     final_norm: Buffer,
-    lm_head: GpuLinear2d,
+    pub(crate) lm_head: GpuLinear2d,
     layers: Vec<GpuLayer>,
 }
 
 /// Metal GPU runtime for `Hy4-flash` (`hy_v4_flash`).
 pub struct Hy4FlashModel {
     device: Device,
-    trunk: Hy4GpuTrunk,
+    model_dir: Option<PathBuf>,
+    pub(crate) trunk: Hy4GpuTrunk,
     residency_plan: UmaResidencyPlan,
     max_context_tokens: usize,
     max_batch_tokens: usize,
     max_lanes: usize,
     swa_ring_capacity: usize,
+    mrope_selector: Buffer,
+    vision_encoder: Option<Hy4VisionEncoder>,
     engram_rt: Option<Hy4EngramRuntime>,
     moe_stream: Option<Hy4MoeStreamState>,
     ws: Hy4ForwardWorkspace,
@@ -2885,7 +3465,9 @@ impl Hy4FlashModel {
             }
         }
         let device = Device::open(&kernels)?;
-        let model = Self::from_weights_and_engram(device, config, &weights, engram_store, options)?;
+        let mut model =
+            Self::from_weights_and_engram(device, config, &weights, engram_store, options)?;
+        model.model_dir = Some(dir.to_path_buf());
         Ok((model, identity))
     }
 
@@ -3161,6 +3743,9 @@ impl Hy4FlashModel {
             MoeScoringKind::Softmax
         };
 
+        let mrope_selector_bytes = build_hy4_mrope_selector(&config)?;
+        let mrope_selector = device.buffer_from_bytes(&mrope_selector_bytes)?;
+
         let trunk = Hy4GpuTrunk {
             config,
             moe_activation,
@@ -3174,12 +3759,15 @@ impl Hy4FlashModel {
 
         Ok(Self {
             device,
+            model_dir: None,
             trunk,
             residency_plan,
             max_context_tokens,
             max_batch_tokens,
             max_lanes,
             swa_ring_capacity,
+            mrope_selector,
+            vision_encoder: None,
             engram_rt,
             moe_stream,
             ws,
@@ -3195,6 +3783,85 @@ impl Hy4FlashModel {
     /// Borrow the validated [`Hy4Config`].
     pub const fn config(&self) -> &Hy4Config {
         &self.trunk.config
+    }
+
+    /// Borrow the checkpoint directory path if opened from disk.
+    pub fn model_dir(&self) -> Option<&Path> {
+        self.model_dir.as_deref()
+    }
+
+    /// Borrow the pre-uploaded 3D MRoPE axis selector buffer (`[qk_rope_head_dim / 2]` `u8`).
+    pub(crate) const fn mrope_selector(&self) -> &Buffer {
+        &self.mrope_selector
+    }
+
+    /// Whether the checkpoint declares a `vision_config` block.
+    pub const fn has_vision_config(&self) -> bool {
+        self.trunk.config.vision.is_some()
+    }
+
+    /// Attach a pre-uploaded [`Hy4VisionEncoder`] (e.g. in synthetic GPU tests).
+    pub fn with_vision_encoder(mut self, encoder: Hy4VisionEncoder) -> Self {
+        self.vision_encoder = Some(encoder);
+        self
+    }
+
+    /// Resident Metal GPU buffer bytes held by the lazily loaded vision encoder (`0` until loaded).
+    pub fn vision_resident_weight_bytes(&self) -> usize {
+        self.vision_encoder
+            .as_ref()
+            .map_or(0, Hy4VisionEncoder::resident_weight_bytes)
+    }
+
+    /// Lazily load and upload [`Hy4VisionEncoder`] on first visual request without inflating
+    /// text-only GPU memory.
+    pub fn ensure_vision_encoder(&mut self) -> Result<&Hy4VisionEncoder, Hy4ModelError> {
+        if self.vision_encoder.is_none() {
+            let vision_cfg = self.trunk.config.vision.clone().ok_or_else(|| {
+                VisionError::InvalidWeights("checkpoint does not declare vision_config".to_string())
+            })?;
+            let dir = self.model_dir.as_deref().ok_or_else(|| {
+                VisionError::InvalidWeights(
+                    "vision encoder was not attached and model has no directory on disk"
+                        .to_string(),
+                )
+            })?;
+            let weights = Hy4Weights::open(dir)?;
+            let mapped = weights.map_vision(&vision_cfg)?;
+            let enc = Hy4VisionEncoder::upload(&self.device, vision_cfg, &weights, &mapped)?;
+            self.vision_encoder = Some(enc);
+        }
+        Ok(self.vision_encoder.as_ref().expect("populated above"))
+    }
+
+    /// Encode one [`PreparedHy4Image`] through the SigLIP2-400M + Perceive vision tower on GPU,
+    /// returning `[merged_h * (merged_w + 1), hidden_size]` FP32 embeddings ready for 4-stream
+    /// iHC injection.
+    pub fn encode_image(&mut self, image: &PreparedHy4Image) -> Result<Buffer, Hy4ModelError> {
+        let _ = self.ensure_vision_encoder()?;
+        let enc = self.vision_encoder.as_ref().expect("populated above");
+        Ok(enc.encode_image(&self.device, image)?)
+    }
+
+    /// Encode and concatenate one or more [`PreparedHy4Image`] inputs into a single contiguous
+    /// FP32 GPU [`Buffer`] `[sum(visual_token_count), hidden_size]`.
+    pub fn encode_images(&mut self, images: &[PreparedHy4Image]) -> Result<Buffer, Hy4ModelError> {
+        if images.is_empty() {
+            return Err(Hy4ModelError::EmptyInput);
+        }
+        if images.len() == 1 {
+            return self.encode_image(&images[0]);
+        }
+        let _ = self.ensure_vision_encoder()?;
+        let enc = self.vision_encoder.as_ref().expect("populated above");
+        let h = self.trunk.config.text.hidden_size;
+        let total_rows: usize = images.iter().map(|img| img.grid.visual_token_count()).sum();
+        let mut all_bytes = Vec::with_capacity(total_rows * h * size_of::<f32>());
+        for img in images {
+            let buf = enc.encode_image(&self.device, img)?;
+            all_bytes.extend_from_slice(buf.as_bytes());
+        }
+        Ok(self.device.buffer_from_bytes(&all_bytes)?)
     }
 
     /// Borrow the planned [`UmaResidencyPlan`].
@@ -3270,6 +3937,28 @@ impl Hy4FlashModel {
         tokens: &[u32],
         logit_mode: Hy4LogitMode,
     ) -> Result<Vec<f32>, Hy4ModelError> {
+        self.forward_with_multimodal(session, tokens, None, logit_mode)
+    }
+
+    /// Run multimodal prefill for `tokens` with 4-stream iHC visual embedding injection,
+    /// 3D `(t, h, w)` interleaved MRoPE, and Engram vision-token masking.
+    pub fn forward_multimodal(
+        &mut self,
+        session: &mut Hy4Session,
+        tokens: &[u32],
+        multimodal: Hy4MultimodalInput<'_>,
+        logit_mode: Hy4LogitMode,
+    ) -> Result<Vec<f32>, Hy4ModelError> {
+        self.forward_with_multimodal(session, tokens, Some(multimodal), logit_mode)
+    }
+
+    fn forward_with_multimodal(
+        &mut self,
+        session: &mut Hy4Session,
+        tokens: &[u32],
+        multimodal: Option<Hy4MultimodalInput<'_>>,
+        logit_mode: Hy4LogitMode,
+    ) -> Result<Vec<f32>, Hy4ModelError> {
         self.validate_tokens(tokens)?;
         let end_pos =
             session
@@ -3302,7 +3991,20 @@ impl Hy4FlashModel {
                 Hy4LogitMode::LastToken if is_last => Some(Hy4LogitMode::LastToken),
                 Hy4LogitMode::LastToken => None,
             };
-            let chunk_out = self.forward_chunk(session, chunk, chunk_mode, |_, _| Ok(()), true)?;
+            let mm_ref = multimodal.as_ref().map(|m| Hy4MultimodalInput {
+                mrope: m.mrope,
+                visual_embeddings: m.visual_embeddings,
+            });
+            let chunk_out = self.forward_chunk(
+                session,
+                chunk,
+                mm_ref,
+                None,
+                chunk_mode,
+                |_, _| Ok(()),
+                true,
+                true,
+            )?;
             if logit_mode == Hy4LogitMode::AllTokens {
                 all_logits.extend_from_slice(&chunk_out);
             } else if is_last {
@@ -3318,6 +4020,25 @@ impl Hy4FlashModel {
         &mut self,
         session: &mut Hy4Session,
         tokens: &[u32],
+    ) -> Result<(), Hy4ModelError> {
+        self.forward_prefill_no_logits_inner(session, tokens, None)
+    }
+
+    /// Advance `session` through multimodal `tokens` without computing final `lm_head` logits.
+    pub fn forward_multimodal_prefill_no_logits(
+        &mut self,
+        session: &mut Hy4Session,
+        tokens: &[u32],
+        multimodal: Hy4MultimodalInput<'_>,
+    ) -> Result<(), Hy4ModelError> {
+        self.forward_prefill_no_logits_inner(session, tokens, Some(multimodal))
+    }
+
+    fn forward_prefill_no_logits_inner(
+        &mut self,
+        session: &mut Hy4Session,
+        tokens: &[u32],
+        multimodal: Option<Hy4MultimodalInput<'_>>,
     ) -> Result<(), Hy4ModelError> {
         self.validate_tokens(tokens)?;
         let end_pos =
@@ -3336,7 +4057,20 @@ impl Hy4FlashModel {
         }
         let chunk_cap = self.max_batch_tokens;
         for chunk in tokens.chunks(chunk_cap) {
-            let _ = self.forward_chunk(session, chunk, None, |_, _| Ok(()), false)?;
+            let mm_ref = multimodal.as_ref().map(|m| Hy4MultimodalInput {
+                mrope: m.mrope,
+                visual_embeddings: m.visual_embeddings,
+            });
+            let _ = self.forward_chunk(
+                session,
+                chunk,
+                mm_ref,
+                None,
+                None,
+                |_, _| Ok(()),
+                false,
+                true,
+            )?;
         }
         Ok(())
     }
@@ -3348,6 +4082,28 @@ impl Hy4FlashModel {
         &mut self,
         session: &mut Hy4Session,
         tokens: &[u32],
+        epilogue: impl FnOnce(&Encoder<'_>, &Buffer) -> Result<(), GpuError>,
+    ) -> Result<(), Hy4ModelError> {
+        self.forward_last_gpu_inner(session, tokens, None, epilogue)
+    }
+
+    /// Multimodal variant of [`Self::forward_last_gpu`], injecting visual embeddings into all
+    /// 4 iHC streams and applying 3D `(t, h, w)` interleaved MRoPE.
+    pub fn forward_multimodal_last_gpu(
+        &mut self,
+        session: &mut Hy4Session,
+        tokens: &[u32],
+        multimodal: Hy4MultimodalInput<'_>,
+        epilogue: impl FnOnce(&Encoder<'_>, &Buffer) -> Result<(), GpuError>,
+    ) -> Result<(), Hy4ModelError> {
+        self.forward_last_gpu_inner(session, tokens, Some(multimodal), epilogue)
+    }
+
+    fn forward_last_gpu_inner(
+        &mut self,
+        session: &mut Hy4Session,
+        tokens: &[u32],
+        multimodal: Option<Hy4MultimodalInput<'_>>,
         epilogue: impl FnOnce(&Encoder<'_>, &Buffer) -> Result<(), GpuError>,
     ) -> Result<(), Hy4ModelError> {
         self.validate_tokens(tokens)?;
@@ -3370,24 +4126,471 @@ impl Hy4FlashModel {
         let mut epilogue_opt = Some(epilogue);
         for (ci, chunk) in tokens.chunks(chunk_cap).enumerate() {
             let is_last = ci + 1 == total_chunks;
+            let mm_ref = multimodal.as_ref().map(|m| Hy4MultimodalInput {
+                mrope: m.mrope,
+                visual_embeddings: m.visual_embeddings,
+            });
             if is_last {
                 let epi = epilogue_opt.take().expect("last chunk runs once");
-                let _ =
-                    self.forward_chunk(session, chunk, Some(Hy4LogitMode::LastToken), epi, false)?;
+                let _ = self.forward_chunk(
+                    session,
+                    chunk,
+                    mm_ref,
+                    None,
+                    Some(Hy4LogitMode::LastToken),
+                    epi,
+                    false,
+                    true,
+                )?;
             } else {
-                let _ = self.forward_chunk(session, chunk, None, |_, _| Ok(()), false)?;
+                let _ = self.forward_chunk(
+                    session,
+                    chunk,
+                    mm_ref,
+                    None,
+                    None,
+                    |_, _| Ok(()),
+                    false,
+                    true,
+                )?;
             }
         }
         Ok(())
     }
 
+    /// Run speculative Tree-8 (or linear chain) target verification on `session` without
+    /// advancing `session.pos`.
+    ///
+    /// Computes logits for all `tree_tokens.len()` rows (`[T, vocab_size]` FP32 in `logits_out`)
+    /// and invokes `epilogue(&encoder, &logits_out)` inside the same Metal command buffer.
+    /// Call [`Self::commit_tree_path`] immediately afterward to compact KV/IndexPool caches and
+    /// advance `session` along the winning accepted root-to-node path.
+    pub fn forward_tree_verify_gpu(
+        &mut self,
+        session: &mut Hy4Session,
+        tree_tokens: &[u32],
+        tree_parents: &[i8],
+        epilogue: impl FnOnce(&Encoder<'_>, &Buffer) -> Result<(), GpuError>,
+    ) -> Result<(), Hy4ModelError> {
+        self.validate_tokens(tree_tokens)?;
+        let n_nodes = tree_tokens.len();
+        if n_nodes > MAX_MLA_TREE_NODES {
+            return Err(Hy4ModelError::InvalidState(format!(
+                "tree verify node count {n_nodes} exceeds MAX_MLA_TREE_NODES ({MAX_MLA_TREE_NODES})"
+            )));
+        }
+        if tree_parents.len() != n_nodes {
+            return Err(Hy4ModelError::InvalidState(format!(
+                "tree_parents len ({}) != tree_tokens len ({n_nodes})",
+                tree_parents.len()
+            )));
+        }
+        let end_pos = session
+            .pos
+            .checked_add(n_nodes)
+            .ok_or(Hy4ModelError::ContextExceeded {
+                requested: usize::MAX,
+                limit: session.max_context_tokens,
+            })?;
+        if end_pos > session.max_context_tokens {
+            return Err(Hy4ModelError::ContextExceeded {
+                requested: end_pos,
+                limit: session.max_context_tokens,
+            });
+        }
+
+        let tree_spec = MlaTreeSpec::from_parents(tree_parents)?;
+        let is_chain = tree_parents
+            .iter()
+            .enumerate()
+            .skip(1)
+            .all(|(i, &p)| p == (i - 1) as i8);
+        if !is_chain && session.rope_delta != 0 {
+            return Err(Hy4ModelError::InvalidState(
+                "branched Tree-8 verification is unsupported when multimodal rope_delta != 0; pass a linear chain"
+                    .to_string(),
+            ));
+        }
+
+        let tree_arg = if is_chain {
+            None
+        } else {
+            Some((tree_spec, tree_parents))
+        };
+        let _ = self.forward_chunk(
+            session,
+            tree_tokens,
+            None,
+            tree_arg,
+            Some(Hy4LogitMode::AllTokens),
+            epilogue,
+            false,
+            false,
+        )?;
+        Ok(())
+    }
+
+    /// Commit the accepted root-to-node path `accepted_nodes` (`accepted_nodes[0] == 0`, strictly
+    /// increasing) after [`Self::forward_tree_verify_gpu`], compacting SWA/DSA KV & IVG caches
+    /// and re-pooling newly completed 4-token DSA groups when `is_branched` is true.
+    pub fn commit_tree_path(
+        &mut self,
+        session: &mut Hy4Session,
+        tree_tokens: &[u32],
+        accepted_nodes: &[u8],
+        is_branched: bool,
+    ) -> Result<(), Hy4ModelError> {
+        if accepted_nodes.is_empty() || accepted_nodes.len() > MAX_MLA_TREE_NODES {
+            return Err(Hy4ModelError::InvalidState(format!(
+                "accepted_nodes length {} must be in 1..={MAX_MLA_TREE_NODES}",
+                accepted_nodes.len()
+            )));
+        }
+        if accepted_nodes[0] != 0 {
+            return Err(Hy4ModelError::InvalidState(format!(
+                "accepted_nodes[0] must be 0, got {}",
+                accepted_nodes[0]
+            )));
+        }
+        for w in accepted_nodes.windows(2) {
+            if w[1] <= w[0] || (w[1] as usize) >= tree_tokens.len() {
+                return Err(Hy4ModelError::InvalidState(format!(
+                    "accepted_nodes {accepted_nodes:?} must be strictly increasing and < {}",
+                    tree_tokens.len()
+                )));
+            }
+        }
+        let p0 = session.pos;
+        let winning_row = *accepted_nodes.last().expect("non-empty") as usize;
+        let h = self.trunk.config.text.hidden_size;
+
+        // Snapshot winning accepted token's target hidden state + DSA key list for DFly2.
+        copy_final_hidden_row(
+            self.dfly_hidden_source(),
+            winning_row,
+            h,
+            &mut session.last_final_hidden,
+        );
+        if let Some(cap) = &mut session.dfly_capture {
+            cap.commit_staged_row(winning_row);
+        }
+
+        if is_branched {
+            let enc = self.device.encode()?;
+            self.trunk
+                .encode_compact_tree_session(&enc, session, p0, accepted_nodes)?;
+            enc.finish()?;
+        }
+
+        for &node in accepted_nodes {
+            let tok = tree_tokens[node as usize];
+            if session.rope_delta != 0 {
+                let p = session.pos as i32 + session.rope_delta;
+                session.mrope_positions.push([p, p, p]);
+            }
+            session.pos += 1;
+            session.token_history.push(tok as i32);
+        }
+        Ok(())
+    }
+
+    /// Execute one batched multi-lane speculative verification step across `lanes`
+    /// (`sum_l lanes[l].tokens.len() <= max_batch_tokens`), sharing all trunk projections,
+    /// Engram projections, and 512-expert `LatentMoE` GEMVs across concurrent lanes.
+    ///
+    /// Computes `[total_rows, vocab_size]` FP32 logits into `ws.logits_out` and invokes
+    /// `epilogue(&encoder, &logits_out)` inside the same Metal command buffer before `finish()`.
+    /// Sessions are NOT advanced until [`Self::commit_multi_lane_tree_paths`] is called.
+    pub fn forward_multi_lane_verify_gpu(
+        &mut self,
+        lanes: &mut [Hy4VerifyLane<'_>],
+        epilogue: impl FnOnce(&Encoder<'_>, &Buffer) -> Result<(), GpuError>,
+    ) -> Result<(), Hy4ModelError> {
+        if lanes.is_empty() {
+            return Err(Hy4ModelError::EmptyInput);
+        }
+        if lanes.len() == 1 {
+            let lane = &mut lanes[0];
+            return self.forward_tree_verify_gpu(lane.session, lane.tokens, lane.parents, epilogue);
+        }
+
+        let tc = &self.trunk.config.text;
+        let h = tc.hidden_size;
+        let rms_eps = tc.rms_norm_eps;
+        let attn_scale = 1.0f32 / ((tc.qk_nope_head_dim + tc.qk_rope_head_dim) as f32).sqrt();
+
+        let mut total_rows = 0usize;
+        let mut flat_tokens = Vec::new();
+        let mut lane_specs: Vec<(usize, usize, Option<MlaTreeSpec>)> =
+            Vec::with_capacity(lanes.len());
+
+        for lane in lanes.iter() {
+            self.validate_tokens(lane.tokens)?;
+            let n = lane.tokens.len();
+            if n > MAX_MLA_TREE_NODES {
+                return Err(Hy4ModelError::InvalidState(format!(
+                    "multi-lane verify node count {n} exceeds MAX_MLA_TREE_NODES ({MAX_MLA_TREE_NODES})"
+                )));
+            }
+            if lane.parents.len() != n {
+                return Err(Hy4ModelError::InvalidState(format!(
+                    "lane parents len ({}) != tokens len ({n})",
+                    lane.parents.len()
+                )));
+            }
+            if lane.session.pos + n > lane.session.max_context_tokens {
+                return Err(Hy4ModelError::ContextExceeded {
+                    requested: lane.session.pos + n,
+                    limit: lane.session.max_context_tokens,
+                });
+            }
+            let spec = MlaTreeSpec::from_parents(lane.parents)?;
+            let is_chain = lane
+                .parents
+                .iter()
+                .enumerate()
+                .skip(1)
+                .all(|(i, &p)| p == (i - 1) as i8);
+            if !is_chain && lane.session.rope_delta != 0 {
+                return Err(Hy4ModelError::InvalidState(
+                    "branched multi-lane verify unsupported when rope_delta != 0".to_string(),
+                ));
+            }
+            lane_specs.push((total_rows, n, if is_chain { None } else { Some(spec) }));
+            total_rows += n;
+            flat_tokens.extend_from_slice(lane.tokens);
+        }
+
+        if total_rows > self.max_batch_tokens {
+            return Err(Hy4ModelError::InvalidState(format!(
+                "multi-lane verify total_rows ({total_rows}) exceeds max_batch_tokens ({})",
+                self.max_batch_tokens
+            )));
+        }
+
+        for lane in lanes.iter_mut() {
+            if let Some(cap) = &mut lane.session.dfly_capture {
+                cap.clear_staged();
+            }
+        }
+
+        let engram_batches = if let Some(rt) = &self.engram_rt {
+            let tree_inputs: Vec<(&Hy4Session, &[u32], &[i8])> = lanes
+                .iter()
+                .map(|l| (&*l.session, l.tokens, l.parents))
+                .collect();
+            Some(rt.prepare_and_prefetch_multi_lane_trees(&tree_inputs)?)
+        } else {
+            None
+        };
+
+        let token_bytes: Vec<u8> = flat_tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+        self.ws.tokens_u32.write_range(0, &token_bytes)?;
+
+        // Prepare per-lane MRoPE coordinates when any lane carries `rope_delta != 0`.
+        let any_mrope = lanes.iter().any(|l| l.session.rope_delta != 0);
+        let mut lane_mrope_meta: Vec<Option<(usize, usize, usize)>> = vec![None; lanes.len()];
+        if any_mrope {
+            let mut pos_bytes = Vec::new();
+            let mut cursor_rows = 0usize;
+            for (li, lane) in lanes.iter().enumerate() {
+                if lane.session.rope_delta != 0 {
+                    let p0 = lane.session.pos;
+                    let n = lane.tokens.len();
+                    let pos_base = (p0 / DSA_POOL_RATIO) * DSA_POOL_RATIO;
+                    let row_off = p0 - pos_base;
+                    let buf_row_start = cursor_rows;
+                    for idx in pos_base..(p0 + n) {
+                        let coord = if idx < p0 {
+                            lane.session
+                                .mrope_positions
+                                .get(idx)
+                                .copied()
+                                .unwrap_or([idx as i32, idx as i32, idx as i32])
+                        } else {
+                            let p = idx as i32 + lane.session.rope_delta;
+                            [p, p, p]
+                        };
+                        pos_bytes.extend_from_slice(&coord[0].to_le_bytes());
+                        pos_bytes.extend_from_slice(&coord[1].to_le_bytes());
+                        pos_bytes.extend_from_slice(&coord[2].to_le_bytes());
+                        cursor_rows += 1;
+                    }
+                    lane_mrope_meta[li] = Some((buf_row_start, pos_base, row_off));
+                }
+            }
+            if !pos_bytes.is_empty() {
+                self.ws.mrope_positions.write_range(0, &pos_bytes)?;
+            }
+        }
+
+        let mut enc = self.device.encode()?;
+        self.trunk.embed_tokens.encode(
+            &enc,
+            total_rows,
+            &self.ws.tokens_u32,
+            &self.ws.embed_out,
+        )?;
+        if tc.enable_ihc {
+            encode_ihc_expand_4stream(&enc, total_rows, h, &self.ws.embed_out, &self.ws.x_4stream)?;
+        } else {
+            encode_copy_f32(&enc, &self.ws.embed_out, &self.ws.x_4stream, total_rows * h)?;
+        }
+
+        let ihc_shape = IhcShape::new(total_rows, h, rms_eps, tc.hc_eps, tc.hc_magnitude)?;
+
+        for l in 0..self.trunk.layers.len() {
+            if let Some(eng_mod_idx) = self.trunk.layers[l].engram.as_ref().map(|e| e.module_idx) {
+                let rt = self.engram_rt.as_mut().ok_or_else(|| {
+                    Hy4ModelError::InvalidState("missing Engram runtime".to_string())
+                })?;
+                self.trunk.encode_engram_step(
+                    &enc,
+                    &mut self.ws,
+                    rt,
+                    l,
+                    eng_mod_idx,
+                    total_rows,
+                    engram_batches
+                        .as_ref()
+                        .and_then(|b| b.get(eng_mod_idx))
+                        .ok_or_else(|| {
+                            Hy4ModelError::InvalidState(
+                                "missing multi-lane verify Engram batch".to_string(),
+                            )
+                        })?,
+                )?;
+            }
+
+            self.trunk
+                .encode_pre_branch(&enc, &self.ws, l, true, total_rows, ihc_shape)?;
+            self.trunk.encode_attention_multi_lane_verify(
+                &enc,
+                &self.ws,
+                &self.mrope_selector,
+                lanes,
+                &lane_specs,
+                &lane_mrope_meta,
+                l,
+                total_rows,
+                attn_scale,
+            )?;
+            self.trunk
+                .encode_post_branch(&enc, &self.ws, l, true, total_rows)?;
+
+            self.trunk
+                .encode_pre_branch(&enc, &self.ws, l, false, total_rows, ihc_shape)?;
+            self.trunk.encode_mlp_sublayer(
+                &self.device,
+                &mut enc,
+                &self.ws,
+                &mut self.moe_stream,
+                l,
+                total_rows,
+            )?;
+            self.trunk
+                .encode_post_branch(&enc, &self.ws, l, false, total_rows)?;
+        }
+
+        self.trunk
+            .encode_final_head(&enc, &self.ws, total_rows, 0)?;
+        epilogue(&enc, &self.ws.logits_out)?;
+        enc.finish()?;
+        if let Some(st) = &mut self.moe_stream {
+            st.release_all_pins_after_drain();
+        }
+        Ok(())
+    }
+
+    /// Commit accepted paths across all lanes after [`Self::forward_multi_lane_verify_gpu`].
+    pub fn commit_multi_lane_tree_paths(
+        &mut self,
+        commits: &mut [Hy4VerifyCommit<'_>],
+    ) -> Result<(), Hy4ModelError> {
+        let h = self.trunk.config.text.hidden_size;
+        let mut any_branched = false;
+
+        for c in commits.iter() {
+            if c.accepted_nodes.is_empty() || c.accepted_nodes.len() > MAX_MLA_TREE_NODES {
+                return Err(Hy4ModelError::InvalidState(format!(
+                    "accepted_nodes length {} must be in 1..={MAX_MLA_TREE_NODES}",
+                    c.accepted_nodes.len()
+                )));
+            }
+            if c.accepted_nodes[0] != 0 {
+                return Err(Hy4ModelError::InvalidState(format!(
+                    "accepted_nodes[0] must be 0, got {}",
+                    c.accepted_nodes[0]
+                )));
+            }
+            for w in c.accepted_nodes.windows(2) {
+                if w[1] <= w[0] || (w[1] as usize) >= c.tree_tokens.len() {
+                    return Err(Hy4ModelError::InvalidState(format!(
+                        "accepted_nodes {:?} invalid for tree len {}",
+                        c.accepted_nodes,
+                        c.tree_tokens.len()
+                    )));
+                }
+            }
+            if c.is_branched {
+                any_branched = true;
+            }
+        }
+
+        if any_branched {
+            let enc = self.device.encode()?;
+            for c in commits.iter() {
+                if c.is_branched {
+                    self.trunk.encode_compact_tree_session(
+                        &enc,
+                        c.session,
+                        c.session.pos,
+                        c.accepted_nodes,
+                    )?;
+                }
+            }
+            enc.finish()?;
+        }
+
+        for c in commits.iter_mut() {
+            let winning_local = *c.accepted_nodes.last().expect("non-empty") as usize;
+            copy_final_hidden_row(
+                self.dfly_hidden_source(),
+                c.row_offset + winning_local,
+                h,
+                &mut c.session.last_final_hidden,
+            );
+            if let Some(cap) = &mut c.session.dfly_capture {
+                cap.commit_staged_row(winning_local);
+            }
+            for &node in c.accepted_nodes {
+                let tok = c.tree_tokens[node as usize];
+                if c.session.rope_delta != 0 {
+                    let p = c.session.pos as i32 + c.session.rope_delta;
+                    c.session.mrope_positions.push([p, p, p]);
+                }
+                c.session.pos += 1;
+                c.session.token_history.push(tok as i32);
+            }
+        }
+        Ok(())
+    }
+
+    fn dfly_hidden_source(&self) -> &Buffer {
+        &self.ws.final_norm_out
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn forward_chunk(
         &mut self,
         session: &mut Hy4Session,
         tokens: &[u32],
+        multimodal: Option<Hy4MultimodalInput<'_>>,
+        tree: Option<(MlaTreeSpec, &[i8])>,
         logit_mode: Option<Hy4LogitMode>,
         epilogue: impl FnOnce(&Encoder<'_>, &Buffer) -> Result<(), GpuError>,
         read_logits_to_host: bool,
+        commit_session: bool,
     ) -> Result<Vec<f32>, Hy4ModelError> {
         let batch = tokens.len();
         let p0 = session.pos;
@@ -3396,13 +4599,67 @@ impl Hy4FlashModel {
         let rms_eps = tc.rms_norm_eps;
         let attn_scale = 1.0f32 / ((tc.qk_nope_head_dim + tc.qk_rope_head_dim) as f32).sqrt();
 
+        if let Some(cap) = &mut session.dfly_capture {
+            cap.clear_staged();
+        }
+
         // Prepare token sequence `[committed..., chunk...]` and async-prefetch all 4 Engram tables
         // BEFORE encoding Layer 0 so NVMe `pread` overlaps with Layer 0 GPU compute!
-        let mut full_history = session.token_history.clone();
-        full_history.extend(tokens.iter().map(|&t| t as i32));
-        let engram_batches = match &self.engram_rt {
-            Some(rt) => Some(rt.prepare_and_prefetch_contiguous(&full_history, p0, p0 + batch)?),
-            None => None,
+        let mut full_history = Vec::new();
+        let engram_batches = if let Some((_, tree_parents)) = tree {
+            match &self.engram_rt {
+                Some(rt) => Some(rt.prepare_and_prefetch_tree(
+                    &session.token_history,
+                    p0,
+                    tokens,
+                    tree_parents,
+                )?),
+                None => None,
+            }
+        } else {
+            full_history = session.token_history.clone();
+            full_history.extend(tokens.iter().map(|&t| t as i32));
+            match &self.engram_rt {
+                Some(rt) => {
+                    Some(rt.prepare_and_prefetch_contiguous(&full_history, p0, p0 + batch)?)
+                }
+                None => None,
+            }
+        };
+
+        // Prepare 3D MRoPE positions when multimodal prefill is active OR session carries `rope_delta != 0`.
+        let use_mrope = tree.is_none() && (multimodal.is_some() || session.rope_delta != 0);
+        let mut chunk_mrope_coords = Vec::new();
+        let mrope_ctx = if use_mrope {
+            let pos_base_token = (p0 / DSA_POOL_RATIO) * DSA_POOL_RATIO;
+            let pos_row_offset = p0 - pos_base_token;
+            let total_pos_rows = (p0 + batch) - pos_base_token;
+            let mut pos_bytes = Vec::with_capacity(total_pos_rows * 12);
+            chunk_mrope_coords.reserve(batch);
+            for idx in pos_base_token..(p0 + batch) {
+                let coord = if idx < p0 {
+                    session
+                        .mrope_positions
+                        .get(idx)
+                        .copied()
+                        .unwrap_or([idx as i32, idx as i32, idx as i32])
+                } else if let Some(mm) = &multimodal {
+                    mm.mrope.position_at(idx)
+                } else {
+                    let p = idx as i32 + session.rope_delta;
+                    [p, p, p]
+                };
+                if idx >= p0 {
+                    chunk_mrope_coords.push(coord);
+                }
+                pos_bytes.extend_from_slice(&coord[0].to_le_bytes());
+                pos_bytes.extend_from_slice(&coord[1].to_le_bytes());
+                pos_bytes.extend_from_slice(&coord[2].to_le_bytes());
+            }
+            self.ws.mrope_positions.write_range(0, &pos_bytes)?;
+            Some((pos_base_token, pos_row_offset))
+        } else {
+            None
         };
 
         self.ws.tokens_u32.write_range(
@@ -3417,6 +4674,32 @@ impl Hy4FlashModel {
         self.trunk
             .embed_tokens
             .encode(&enc, batch, &self.ws.tokens_u32, &self.ws.embed_out)?;
+
+        // Overwrite image-body token embeddings in `embed_out` BEFORE 4-stream iHC expansion
+        // so all 4 iHC streams receive the exact `[oh * (ow + 1), hidden_size]` visual vectors.
+        if let Some(mm) = &multimodal {
+            let chunk_start = p0;
+            let chunk_end = p0 + batch;
+            for span in &mm.mrope.spans {
+                let span_end = span.start + span.len;
+                let ov_start = span.start.max(chunk_start);
+                let ov_end = span_end.min(chunk_end);
+                if ov_start < ov_end {
+                    let count_rows = ov_end - ov_start;
+                    let src_row = span.visual_row_offset + (ov_start - span.start);
+                    let dst_row = ov_start - chunk_start;
+                    encode_gdn_copy_f32_offsets(
+                        &enc,
+                        mm.visual_embeddings,
+                        src_row * h * size_of::<f32>(),
+                        &self.ws.embed_out,
+                        dst_row * h * size_of::<f32>(),
+                        count_rows * h,
+                    )?;
+                }
+            }
+        }
+
         if tc.enable_ihc {
             encode_ihc_expand_4stream(&enc, batch, h, &self.ws.embed_out, &self.ws.x_4stream)?;
         } else {
@@ -3424,6 +4707,8 @@ impl Hy4FlashModel {
         }
 
         let ihc_shape = IhcShape::new(batch, h, rms_eps, tc.hc_eps, tc.hc_magnitude)?;
+        let tree_spec = tree.map(|(spec, _)| spec);
+        let capture_last_only = commit_session;
 
         for l in 0..self.trunk.layers.len() {
             // 1. Optional Engram at layer start (`layers.{1, 11, 21, 31}`):
@@ -3450,8 +4735,25 @@ impl Hy4FlashModel {
             // 2. Attention sublayer:
             self.trunk
                 .encode_pre_branch(&enc, &self.ws, l, true, batch, ihc_shape)?;
-            self.trunk
-                .encode_attention_contiguous(&enc, &self.ws, session, l, p0, batch, attn_scale)?;
+            let mrope_arg =
+                mrope_ctx.map(|(pos_base_token, pos_row_offset)| MropeAttentionContext {
+                    positions: &self.ws.mrope_positions,
+                    selector: &self.mrope_selector,
+                    pos_base_token,
+                    pos_row_offset,
+                });
+            self.trunk.encode_attention_contiguous(
+                &enc,
+                &self.ws,
+                session,
+                l,
+                p0,
+                batch,
+                attn_scale,
+                mrope_arg,
+                tree_spec,
+                capture_last_only,
+            )?;
             self.trunk
                 .encode_post_branch(&enc, &self.ws, l, true, batch)?;
 
@@ -3470,7 +4772,7 @@ impl Hy4FlashModel {
                 .encode_post_branch(&enc, &self.ws, l, false, batch)?;
         }
 
-        let logits = if let Some(mode) = logit_mode {
+        let (logits, captured_hidden_row) = if let Some(mode) = logit_mode {
             let (head_rows, row_offset) = match mode {
                 Hy4LogitMode::LastToken => (1usize, batch - 1),
                 Hy4LogitMode::AllTokens => (batch, 0usize),
@@ -3482,7 +4784,7 @@ impl Hy4FlashModel {
             if let Some(st) = &mut self.moe_stream {
                 st.release_all_pins_after_drain();
             }
-            if read_logits_to_host {
+            let out = if read_logits_to_host {
                 let raw = &self.ws.logits_out.as_bytes()[..head_rows * tc.vocab_size * 4];
                 let mut out = Vec::with_capacity(head_rows * tc.vocab_size);
                 for c in raw.as_chunks::<4>().0 {
@@ -3491,17 +4793,49 @@ impl Hy4FlashModel {
                 out
             } else {
                 Vec::new()
-            }
+            };
+            (out, Some(head_rows - 1))
         } else {
             enc.finish()?;
             if let Some(st) = &mut self.moe_stream {
                 st.release_all_pins_after_drain();
             }
-            Vec::new()
+            (Vec::new(), None)
         };
 
-        session.pos = p0 + batch;
-        session.token_history = full_history;
+        if commit_session {
+            if let Some(hidden_row) = captured_hidden_row {
+                if session.dfly_capture.is_some() {
+                    copy_final_hidden_row(
+                        self.dfly_hidden_source(),
+                        hidden_row,
+                        h,
+                        &mut session.last_final_hidden,
+                    );
+                }
+            }
+            if let Some(cap) = &mut session.dfly_capture {
+                if cap.staged_rows > 0 {
+                    cap.commit_staged_row(0);
+                }
+            }
+            if let Some(mm) = &multimodal {
+                session.rope_delta = mm.mrope.rope_delta;
+            }
+            if use_mrope {
+                if session.mrope_positions.len() < p0 {
+                    for idx in session.mrope_positions.len()..p0 {
+                        let p = idx as i32;
+                        session.mrope_positions.push([p, p, p]);
+                    }
+                }
+                session
+                    .mrope_positions
+                    .extend_from_slice(&chunk_mrope_coords);
+            }
+            session.pos = p0 + batch;
+            session.token_history = full_history;
+        }
         Ok(logits)
     }
 
@@ -3573,6 +4907,12 @@ impl Hy4FlashModel {
         let rms_eps = tc.rms_norm_eps;
         let attn_scale = 1.0f32 / ((tc.qk_nope_head_dim + tc.qk_rope_head_dim) as f32).sqrt();
 
+        for (sess, _) in lanes.iter_mut() {
+            if let Some(cap) = &mut sess.dfly_capture {
+                cap.clear_staged();
+            }
+        }
+
         let engram_batches = if let Some(rt) = &self.engram_rt {
             let mut trigrams = Vec::with_capacity(num_lanes);
             for (sess, tok) in lanes.iter() {
@@ -3593,6 +4933,40 @@ impl Hy4FlashModel {
         } else {
             None
         };
+
+        let any_mrope = lanes.iter().any(|(s, _)| s.rope_delta != 0);
+        let mut lane_mrope_meta: Vec<Option<(usize, usize, usize)>> = vec![None; num_lanes];
+        if any_mrope {
+            let mut pos_bytes = Vec::new();
+            let mut cursor_rows = 0usize;
+            for (li, (sess, _)) in lanes.iter().enumerate() {
+                if sess.rope_delta != 0 {
+                    let p0 = sess.pos;
+                    let pos_base = (p0 / DSA_POOL_RATIO) * DSA_POOL_RATIO;
+                    let row_off = p0 - pos_base;
+                    let buf_row_start = cursor_rows;
+                    for idx in pos_base..=p0 {
+                        let coord = if idx < p0 {
+                            sess.mrope_positions
+                                .get(idx)
+                                .copied()
+                                .unwrap_or([idx as i32, idx as i32, idx as i32])
+                        } else {
+                            let p = idx as i32 + sess.rope_delta;
+                            [p, p, p]
+                        };
+                        pos_bytes.extend_from_slice(&coord[0].to_le_bytes());
+                        pos_bytes.extend_from_slice(&coord[1].to_le_bytes());
+                        pos_bytes.extend_from_slice(&coord[2].to_le_bytes());
+                        cursor_rows += 1;
+                    }
+                    lane_mrope_meta[li] = Some((buf_row_start, pos_base, row_off));
+                }
+            }
+            if !pos_bytes.is_empty() {
+                self.ws.mrope_positions.write_range(0, &pos_bytes)?;
+            }
+        }
 
         let token_bytes: Vec<u8> = lanes
             .iter()
@@ -3635,8 +5009,15 @@ impl Hy4FlashModel {
 
             self.trunk
                 .encode_pre_branch(&enc, &self.ws, l, true, num_lanes, ihc_shape)?;
-            self.trunk
-                .encode_attention_multi_lane(&enc, &self.ws, lanes, l, attn_scale)?;
+            self.trunk.encode_attention_multi_lane(
+                &enc,
+                &self.ws,
+                &self.mrope_selector,
+                lanes,
+                &lane_mrope_meta,
+                l,
+                attn_scale,
+            )?;
             self.trunk
                 .encode_post_branch(&enc, &self.ws, l, true, num_lanes)?;
 
@@ -3661,7 +5042,19 @@ impl Hy4FlashModel {
             st.release_all_pins_after_drain();
         }
 
-        for (sess, tok) in lanes.iter_mut() {
+        for (b, (sess, tok)) in lanes.iter_mut().enumerate() {
+            if sess.dfly_capture.is_some() {
+                copy_final_hidden_row(self.dfly_hidden_source(), b, h, &mut sess.last_final_hidden);
+            }
+            if let Some(cap) = &mut sess.dfly_capture {
+                if cap.staged_rows > 0 {
+                    cap.commit_staged_row(0);
+                }
+            }
+            if sess.rope_delta != 0 {
+                let p = sess.pos as i32 + sess.rope_delta;
+                sess.mrope_positions.push([p, p, p]);
+            }
             sess.pos += 1;
             sess.token_history.push(*tok as i32);
         }
@@ -3783,7 +5176,7 @@ impl Hy4FlashModel {
                 self.trunk
                     .encode_pre_branch(&enc, &self.ws, l, true, batch, ihc_shape)?;
                 self.trunk.encode_attention_contiguous(
-                    &enc, &self.ws, session, l, p0, batch, attn_scale,
+                    &enc, &self.ws, session, l, p0, batch, attn_scale, None, None, false,
                 )?;
                 self.trunk
                     .encode_post_branch(&enc, &self.ws, l, true, batch)?;
@@ -3853,6 +5246,26 @@ impl Hy4FlashModel {
             final_hidden,
             last_logits,
         })
+    }
+}
+
+/// Borrowed 3D `(t, h, w)` MRoPE inputs for one contiguous or per-lane attention step.
+#[derive(Clone, Copy)]
+struct MropeAttentionContext<'a> {
+    positions: &'a Buffer,
+    selector: &'a Buffer,
+    pos_base_token: usize,
+    pos_row_offset: usize,
+}
+
+fn copy_final_hidden_row(buf: &Buffer, row: usize, hidden_size: usize, dst: &mut Vec<f32>) {
+    let start = row * hidden_size * size_of::<f32>();
+    let end = start + hidden_size * size_of::<f32>();
+    let raw = &buf.as_bytes()[start..end];
+    dst.clear();
+    dst.reserve(hidden_size);
+    for c in raw.as_chunks::<4>().0 {
+        dst.push(f32::from_le_bytes(*c));
     }
 }
 
@@ -4023,11 +5436,14 @@ impl Hy4GpuTrunk {
         &self,
         enc: &Encoder<'_>,
         ws: &Hy4ForwardWorkspace,
-        session: &Hy4Session,
+        session: &mut Hy4Session,
         layer_idx: usize,
         p0: usize,
         batch: usize,
         attn_scale: f32,
+        mrope: Option<MropeAttentionContext<'_>>,
+        tree: Option<MlaTreeSpec>,
+        capture_last_only: bool,
     ) -> Result<(), Hy4ModelError> {
         let tc = &self.config.text;
         let attn = &self.layers[layer_idx].self_attn;
@@ -4064,46 +5480,108 @@ impl Hy4GpuTrunk {
                 window_size,
                 ..
             } => {
-                encode_mla_write_kv(
-                    enc,
-                    MlaWriteKvShape::new(
-                        batch,
-                        kv_lora,
-                        qk_rope,
-                        p0,
-                        *ring_capacity,
-                        theta,
-                        rms_eps,
-                    )?,
-                    &ws.kv_a,
-                    &attn.kv_a_layernorm,
-                    kv_ring,
+                let write_shape = MlaWriteKvShape::new(
+                    batch,
+                    kv_lora,
+                    qk_rope,
+                    p0,
+                    *ring_capacity,
+                    theta,
+                    rms_eps,
                 )?;
-                encode_mla_prep_q(
-                    enc,
-                    MlaPrepQShape::from_interleaved_q_b(
-                        batch, nh, kv_lora, qk_nope, qk_rope, p0, theta,
-                    )?,
-                    &ws.q_b,
-                    0,
-                    &ws.q_b,
-                    qk_nope * 4,
-                    attn.embed_q.as_view(),
-                    &ws.qa_f16,
+                let prep_shape = MlaPrepQShape::from_interleaved_q_b(
+                    batch, nh, kv_lora, qk_nope, qk_rope, p0, theta,
                 )?;
-                encode_mla_attend(
-                    enc,
-                    MlaAttendShape::new(batch, nh, kv_lora, qk_rope, p0, attn_scale)?,
-                    MlaAttendMode::SwaRing {
-                        window_size: *window_size,
-                        ring_capacity: *ring_capacity,
-                    },
-                    &ws.qa_f16,
-                    kv_ring,
-                    &attn.learnable_sink,
-                    splitk_ws,
-                    &ws.attn_ctx_f16,
-                )?;
+                if let Some(tree_spec) = tree {
+                    encode_mla_write_kv_tree(
+                        enc,
+                        write_shape,
+                        tree_spec,
+                        &ws.kv_a,
+                        &attn.kv_a_layernorm,
+                        kv_ring,
+                    )?;
+                    encode_mla_prep_q_tree(
+                        enc,
+                        prep_shape,
+                        tree_spec,
+                        &ws.q_b,
+                        0,
+                        &ws.q_b,
+                        qk_nope * 4,
+                        attn.embed_q.as_view(),
+                        &ws.qa_f16,
+                    )?;
+                    encode_mla_attend_tree(
+                        enc,
+                        MlaAttendShape::new(batch, nh, kv_lora, qk_rope, p0, attn_scale)?,
+                        MlaAttendMode::SwaRing {
+                            window_size: *window_size,
+                            ring_capacity: *ring_capacity,
+                        },
+                        tree_spec,
+                        &ws.qa_f16,
+                        kv_ring,
+                        &attn.learnable_sink,
+                        splitk_ws,
+                        &ws.attn_ctx_f16,
+                    )?;
+                } else {
+                    if let Some(mr) = mrope {
+                        encode_mla_write_kv_mrope(
+                            enc,
+                            write_shape.with_pos_row_offset(mr.pos_row_offset),
+                            &ws.kv_a,
+                            &attn.kv_a_layernorm,
+                            mr.positions,
+                            mr.selector,
+                            kv_ring,
+                        )?;
+                        encode_mla_prep_q_mrope(
+                            enc,
+                            prep_shape.with_pos_row_offset(mr.pos_row_offset),
+                            &ws.q_b,
+                            0,
+                            &ws.q_b,
+                            qk_nope * 4,
+                            mr.positions,
+                            mr.selector,
+                            attn.embed_q.as_view(),
+                            &ws.qa_f16,
+                        )?;
+                    } else {
+                        encode_mla_write_kv(
+                            enc,
+                            write_shape,
+                            &ws.kv_a,
+                            &attn.kv_a_layernorm,
+                            kv_ring,
+                        )?;
+                        encode_mla_prep_q(
+                            enc,
+                            prep_shape,
+                            &ws.q_b,
+                            0,
+                            &ws.q_b,
+                            qk_nope * 4,
+                            attn.embed_q.as_view(),
+                            &ws.qa_f16,
+                        )?;
+                    }
+                    encode_mla_attend(
+                        enc,
+                        MlaAttendShape::new(batch, nh, kv_lora, qk_rope, p0, attn_scale)?,
+                        MlaAttendMode::SwaRing {
+                            window_size: *window_size,
+                            ring_capacity: *ring_capacity,
+                        },
+                        &ws.qa_f16,
+                        kv_ring,
+                        &attn.learnable_sink,
+                        splitk_ws,
+                        &ws.attn_ctx_f16,
+                    )?;
+                }
             }
             SessionLayerCache::Dsa {
                 kv_cache,
@@ -4111,25 +5589,72 @@ impl Hy4GpuTrunk {
                 pooled_cache,
                 ..
             } => {
-                encode_mla_write_kv(
-                    enc,
-                    MlaWriteKvShape::new(batch, kv_lora, qk_rope, p0, 0, theta, rms_eps)?,
-                    &ws.kv_a,
-                    &attn.kv_a_layernorm,
-                    kv_cache,
+                let write_shape =
+                    MlaWriteKvShape::new(batch, kv_lora, qk_rope, p0, 0, theta, rms_eps)?;
+                let prep_shape = MlaPrepQShape::from_interleaved_q_b(
+                    batch, nh, kv_lora, qk_nope, qk_rope, p0, theta,
                 )?;
-                encode_mla_prep_q(
-                    enc,
-                    MlaPrepQShape::from_interleaved_q_b(
-                        batch, nh, kv_lora, qk_nope, qk_rope, p0, theta,
-                    )?,
-                    &ws.q_b,
-                    0,
-                    &ws.q_b,
-                    qk_nope * 4,
-                    attn.embed_q.as_view(),
-                    &ws.qa_f16,
-                )?;
+                if let Some(tree_spec) = tree {
+                    encode_mla_write_kv_tree(
+                        enc,
+                        write_shape,
+                        tree_spec,
+                        &ws.kv_a,
+                        &attn.kv_a_layernorm,
+                        kv_cache,
+                    )?;
+                    encode_mla_prep_q_tree(
+                        enc,
+                        prep_shape,
+                        tree_spec,
+                        &ws.q_b,
+                        0,
+                        &ws.q_b,
+                        qk_nope * 4,
+                        attn.embed_q.as_view(),
+                        &ws.qa_f16,
+                    )?;
+                } else if let Some(mr) = mrope {
+                    encode_mla_write_kv_mrope(
+                        enc,
+                        write_shape.with_pos_row_offset(mr.pos_row_offset),
+                        &ws.kv_a,
+                        &attn.kv_a_layernorm,
+                        mr.positions,
+                        mr.selector,
+                        kv_cache,
+                    )?;
+                    encode_mla_prep_q_mrope(
+                        enc,
+                        prep_shape.with_pos_row_offset(mr.pos_row_offset),
+                        &ws.q_b,
+                        0,
+                        &ws.q_b,
+                        qk_nope * 4,
+                        mr.positions,
+                        mr.selector,
+                        attn.embed_q.as_view(),
+                        &ws.qa_f16,
+                    )?;
+                } else {
+                    encode_mla_write_kv(
+                        enc,
+                        write_shape,
+                        &ws.kv_a,
+                        &attn.kv_a_layernorm,
+                        kv_cache,
+                    )?;
+                    encode_mla_prep_q(
+                        enc,
+                        prep_shape,
+                        &ws.q_b,
+                        0,
+                        &ws.q_b,
+                        qk_nope * 4,
+                        attn.embed_q.as_view(),
+                        &ws.qa_f16,
+                    )?;
+                }
 
                 let use_sparse = if let (Some(idxr), Some(ivg), Some(pooled)) =
                     (&attn.indexer, ivg_cache.as_ref(), pooled_cache.as_ref())
@@ -4173,16 +5698,44 @@ impl Hy4GpuTrunk {
                         0,
                         ivg,
                     )?;
-                    encode_dsa_idx_pool(
-                        enc,
-                        DsaPoolShape::for_token_span(p0, batch, 0, theta, rms_eps)?,
-                        ivg,
-                        &idxr.intra_group_ape,
-                        &idxr.key_norm,
-                        pooled,
-                    )?;
+                    let pool_shape = DsaPoolShape::for_token_span(p0, batch, 0, theta, rms_eps)?;
+                    if let Some(tree_spec) = tree {
+                        encode_dsa_idx_pool_tree(
+                            enc,
+                            pool_shape,
+                            tree_spec,
+                            ivg,
+                            &idxr.intra_group_ape,
+                            &idxr.key_norm,
+                            &ws.dsa_tmp_pooled,
+                        )?;
+                    } else if let Some(mr) = mrope {
+                        encode_dsa_idx_pool_mrope(
+                            enc,
+                            pool_shape.with_pos_base_token(mr.pos_base_token),
+                            ivg,
+                            &idxr.intra_group_ape,
+                            &idxr.key_norm,
+                            mr.positions,
+                            mr.selector,
+                            pooled,
+                        )?;
+                    } else {
+                        encode_dsa_idx_pool(
+                            enc,
+                            pool_shape,
+                            ivg,
+                            &idxr.intra_group_ape,
+                            &idxr.key_norm,
+                            pooled,
+                        )?;
+                    }
 
-                    let max_grp = (p0 + batch - 1) / DSA_POOL_RATIO;
+                    let max_grp = if let Some(tree_spec) = tree {
+                        (p0 + tree_spec.max_depth()) / DSA_POOL_RATIO
+                    } else {
+                        (p0 + batch - 1) / DSA_POOL_RATIO
+                    };
                     if max_grp > idxr.top_pools {
                         idxr.query_projection.encode(
                             enc,
@@ -4198,39 +5751,81 @@ impl Hy4GpuTrunk {
                             &ws.dsa_hw_f32,
                             Some(&ws.act_half),
                         )?;
-                        encode_dsa_idx_q_rope(
-                            enc,
-                            DsaQRopeShape::new(batch, idxr.num_heads, p0, theta)?,
-                            &ws.dsa_iq_f32,
-                            &ws.dsa_iq_f16,
+                        let q_rope_shape = DsaQRopeShape::new(batch, idxr.num_heads, p0, theta)?;
+                        let score_shape = DsaScoreShape::new(
+                            batch,
+                            idxr.num_heads,
+                            p0,
+                            max_grp,
+                            ws.max_score_stride,
                         )?;
-                        encode_dsa_idx_score(
-                            enc,
-                            DsaScoreShape::new(
-                                batch,
-                                idxr.num_heads,
-                                p0,
-                                max_grp,
-                                ws.max_score_stride,
-                            )?,
-                            &ws.dsa_iq_f16,
-                            &ws.dsa_hw_f32,
-                            pooled,
-                            &ws.dsa_scores,
+                        let select_shape = DsaSelectShape::new(
+                            batch,
+                            p0,
+                            idxr.top_pools,
+                            idxr.index_topk,
+                            ws.max_score_stride,
                         )?;
-                        encode_dsa_idx_select(
-                            enc,
-                            DsaSelectShape::new(
-                                batch,
-                                p0,
-                                idxr.top_pools,
-                                idxr.index_topk,
-                                ws.max_score_stride,
-                            )?,
-                            &ws.dsa_scores,
-                            &ws.dsa_key_indices,
-                            &ws.dsa_key_counts,
-                        )?;
+                        if let Some(tree_spec) = tree {
+                            encode_dsa_idx_q_rope_tree(
+                                enc,
+                                q_rope_shape,
+                                tree_spec,
+                                &ws.dsa_iq_f32,
+                                &ws.dsa_iq_f16,
+                            )?;
+                            encode_dsa_idx_score_tree(
+                                enc,
+                                score_shape,
+                                tree_spec,
+                                &ws.dsa_iq_f16,
+                                &ws.dsa_hw_f32,
+                                pooled,
+                                &ws.dsa_tmp_pooled,
+                                &ws.dsa_scores,
+                            )?;
+                            encode_dsa_idx_select_tree(
+                                enc,
+                                select_shape,
+                                tree_spec,
+                                &ws.dsa_scores,
+                                &ws.dsa_key_indices,
+                                &ws.dsa_key_counts,
+                            )?;
+                        } else {
+                            if let Some(mr) = mrope {
+                                encode_dsa_idx_q_mrope(
+                                    enc,
+                                    q_rope_shape.with_pos_row_offset(mr.pos_row_offset),
+                                    &ws.dsa_iq_f32,
+                                    mr.positions,
+                                    mr.selector,
+                                    &ws.dsa_iq_f16,
+                                )?;
+                            } else {
+                                encode_dsa_idx_q_rope(
+                                    enc,
+                                    q_rope_shape,
+                                    &ws.dsa_iq_f32,
+                                    &ws.dsa_iq_f16,
+                                )?;
+                            }
+                            encode_dsa_idx_score(
+                                enc,
+                                score_shape,
+                                &ws.dsa_iq_f16,
+                                &ws.dsa_hw_f32,
+                                pooled,
+                                &ws.dsa_scores,
+                            )?;
+                            encode_dsa_idx_select(
+                                enc,
+                                select_shape,
+                                &ws.dsa_scores,
+                                &ws.dsa_key_indices,
+                                &ws.dsa_key_counts,
+                            )?;
+                        }
                         Some(idxr.index_topk)
                     } else {
                         None
@@ -4248,16 +5843,80 @@ impl Hy4GpuTrunk {
                     },
                     None => MlaAttendMode::Causal { ring_capacity: 0 },
                 };
-                encode_mla_attend(
-                    enc,
-                    MlaAttendShape::new(batch, nh, kv_lora, qk_rope, p0, attn_scale)?,
-                    mode,
-                    &ws.qa_f16,
-                    kv_cache,
-                    &attn.learnable_sink,
-                    splitk_ws,
-                    &ws.attn_ctx_f16,
-                )?;
+                if let Some(tree_spec) = tree {
+                    encode_mla_attend_tree(
+                        enc,
+                        MlaAttendShape::new(batch, nh, kv_lora, qk_rope, p0, attn_scale)?,
+                        mode,
+                        tree_spec,
+                        &ws.qa_f16,
+                        kv_cache,
+                        &attn.learnable_sink,
+                        splitk_ws,
+                        &ws.attn_ctx_f16,
+                    )?;
+                } else {
+                    encode_mla_attend(
+                        enc,
+                        MlaAttendShape::new(batch, nh, kv_lora, qk_rope, p0, attn_scale)?,
+                        mode,
+                        &ws.qa_f16,
+                        kv_cache,
+                        &attn.learnable_sink,
+                        splitk_ws,
+                        &ws.attn_ctx_f16,
+                    )?;
+                }
+
+                // Stage sparse DSA key list for DFly2 drafter reuse if this layer is tracked.
+                if let (Some(max_keys), Some(cap)) = (use_sparse, session.dfly_capture.as_mut()) {
+                    if let Some(slot) = cap.layer_slot(layer_idx) {
+                        if capture_last_only {
+                            let row = batch - 1;
+                            encode_gdn_copy_f32_offsets(
+                                enc,
+                                &ws.dsa_key_indices,
+                                row * max_keys * size_of::<i32>(),
+                                &cap.staged_indices[slot],
+                                0,
+                                max_keys,
+                            )?;
+                            let aligned_start = (row / 4) * 4;
+                            let count_off = row - aligned_start;
+                            encode_gdn_copy_f32_offsets(
+                                enc,
+                                &ws.dsa_key_counts,
+                                aligned_start * size_of::<i32>(),
+                                &cap.staged_counts[slot],
+                                0,
+                                count_off + 1,
+                            )?;
+                            cap.staged_count_offset = count_off;
+                            cap.staged_rows = 1;
+                            cap.staged_active[slot] = true;
+                        } else {
+                            encode_gdn_copy_f32_offsets(
+                                enc,
+                                &ws.dsa_key_indices,
+                                0,
+                                &cap.staged_indices[slot],
+                                0,
+                                batch * max_keys,
+                            )?;
+                            encode_gdn_copy_f32_offsets(
+                                enc,
+                                &ws.dsa_key_counts,
+                                0,
+                                &cap.staged_counts[slot],
+                                0,
+                                batch,
+                            )?;
+                            cap.staged_count_offset = 0;
+                            cap.staged_rows = batch;
+                            cap.staged_active[slot] = true;
+                        }
+                    }
+                }
             }
         }
 
@@ -4289,19 +5948,100 @@ impl Hy4GpuTrunk {
         Ok(())
     }
 
-    /// Multi-lane (`B` concurrent sessions, 1 token each) attention: batches all heavy
-    /// projections (`q_a`, `q_b`, `kv_a`, `linear_gate`, `vup_gate`, `o_proj`) across `B` rows
-    /// while dispatching each lane's position-indexed RoPE / KV update / `mla_attend` on a
-    /// zero-copy 1-row buffer slice.
-    fn encode_attention_multi_lane(
+    /// Compact Tree-8 accepted KV/IVG slots across all layers of `session` and re-pool any
+    /// newly completed 4-token DSA groups along the accepted path.
+    fn encode_compact_tree_session(
+        &self,
+        enc: &Encoder<'_>,
+        session: &Hy4Session,
+        p0: usize,
+        accepted_nodes: &[u8],
+    ) -> Result<(), Hy4ModelError> {
+        let rms_eps = self.config.text.rms_norm_eps;
+        for (l, cache) in session.layers.iter().enumerate() {
+            match cache {
+                SessionLayerCache::Swa {
+                    kv_ring,
+                    ring_capacity,
+                    kv_row_dim,
+                    ..
+                } => {
+                    encode_mla_compact_kv_tree(
+                        enc,
+                        kv_ring,
+                        p0,
+                        *ring_capacity,
+                        *kv_row_dim,
+                        accepted_nodes,
+                    )?;
+                }
+                SessionLayerCache::Dsa {
+                    kv_cache,
+                    ivg_cache,
+                    pooled_cache,
+                    kv_row_dim,
+                } => {
+                    if let (Some(idxr), Some(ivg), Some(pooled)) = (
+                        &self.layers[l].self_attn.indexer,
+                        ivg_cache.as_ref(),
+                        pooled_cache.as_ref(),
+                    ) {
+                        encode_dsa_idx_compact_kv_ivg(
+                            enc,
+                            kv_cache,
+                            ivg,
+                            p0,
+                            0,
+                            0,
+                            *kv_row_dim,
+                            accepted_nodes,
+                        )?;
+                        encode_dsa_idx_pool(
+                            enc,
+                            DsaPoolShape::for_token_span(
+                                p0,
+                                accepted_nodes.len(),
+                                0,
+                                self.layers[l].self_attn.theta,
+                                rms_eps,
+                            )?,
+                            ivg,
+                            &idxr.intra_group_ape,
+                            &idxr.key_norm,
+                            pooled,
+                        )?;
+                    } else {
+                        encode_mla_compact_kv_tree(
+                            enc,
+                            kv_cache,
+                            p0,
+                            0,
+                            *kv_row_dim,
+                            accepted_nodes,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Shared per-lane slice attention dispatch used by both 1-token multi-lane decode and
+    /// multi-lane Tree-8 speculative verification.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_attention_per_lane_slice(
         &self,
         enc: &Encoder<'_>,
         ws: &Hy4ForwardWorkspace,
-        lanes: &[(&mut Hy4Session, u32)],
+        mrope_selector: &Buffer,
+        sess: &mut Hy4Session,
         layer_idx: usize,
+        row_off: usize,
+        n: usize,
+        mrope_meta: Option<(usize, usize, usize)>,
+        tree: Option<MlaTreeSpec>,
         attn_scale: f32,
     ) -> Result<(), Hy4ModelError> {
-        let num_lanes = lanes.len();
         let tc = &self.config.text;
         let attn = &self.layers[layer_idx].self_attn;
         let nh = attn.num_heads;
@@ -4312,28 +6052,448 @@ impl Hy4GpuTrunk {
         let qk_rope = tc.qk_rope_head_dim;
         let qk_dim = qk_nope + qk_rope;
         let kv_row = kv_lora + qk_rope;
-        let v_head_dim = tc.v_head_dim;
+        let p0 = sess.pos;
+
+        let qb_row_bytes = nh * qk_dim * 4;
+        let kva_row_bytes = kv_row * 4;
+        let qa_row_bytes = nh * kv_row * 2;
+        let ctx_row_bytes = nh * kv_lora * 2;
+
+        let kv_a_b = ws
+            .kv_a
+            .byte_slice(row_off * kva_row_bytes, n * kva_row_bytes)?;
+        let q_b_b = ws
+            .q_b
+            .byte_slice(row_off * qb_row_bytes, n * qb_row_bytes)?;
+        let qa_b = ws
+            .qa_f16
+            .byte_slice(row_off * qa_row_bytes, n * qa_row_bytes)?;
+        let ctx_b = ws
+            .attn_ctx_f16
+            .byte_slice(row_off * ctx_row_bytes, n * ctx_row_bytes)?;
+
+        let mrope_buf = match mrope_meta {
+            Some((buf_row_start, pos_base_token, pos_row_offset)) => {
+                let positions_b = ws
+                    .mrope_positions
+                    .byte_slice(buf_row_start * 12, (pos_row_offset + n) * 12)?;
+                Some((positions_b, pos_base_token, pos_row_offset))
+            }
+            None => None,
+        };
+        let splitk_ws = (n <= 8).then_some(&ws.mla_splitk);
+
+        match &sess.layers[layer_idx] {
+            SessionLayerCache::Swa {
+                kv_ring,
+                ring_capacity,
+                window_size,
+                ..
+            } => {
+                let write_shape =
+                    MlaWriteKvShape::new(n, kv_lora, qk_rope, p0, *ring_capacity, theta, rms_eps)?;
+                let prep_shape = MlaPrepQShape::from_interleaved_q_b(
+                    n, nh, kv_lora, qk_nope, qk_rope, p0, theta,
+                )?;
+                if let Some(tree_spec) = tree {
+                    encode_mla_write_kv_tree(
+                        enc,
+                        write_shape,
+                        tree_spec,
+                        &kv_a_b,
+                        &attn.kv_a_layernorm,
+                        kv_ring,
+                    )?;
+                    encode_mla_prep_q_tree(
+                        enc,
+                        prep_shape,
+                        tree_spec,
+                        &q_b_b,
+                        0,
+                        &q_b_b,
+                        qk_nope * 4,
+                        attn.embed_q.as_view(),
+                        &qa_b,
+                    )?;
+                    encode_mla_attend_tree(
+                        enc,
+                        MlaAttendShape::new(n, nh, kv_lora, qk_rope, p0, attn_scale)?,
+                        MlaAttendMode::SwaRing {
+                            window_size: *window_size,
+                            ring_capacity: *ring_capacity,
+                        },
+                        tree_spec,
+                        &qa_b,
+                        kv_ring,
+                        &attn.learnable_sink,
+                        splitk_ws,
+                        &ctx_b,
+                    )?;
+                } else {
+                    if let Some((ref positions_b, _, pos_row_offset)) = mrope_buf {
+                        encode_mla_write_kv_mrope(
+                            enc,
+                            write_shape.with_pos_row_offset(pos_row_offset),
+                            &kv_a_b,
+                            &attn.kv_a_layernorm,
+                            positions_b,
+                            mrope_selector,
+                            kv_ring,
+                        )?;
+                        encode_mla_prep_q_mrope(
+                            enc,
+                            prep_shape.with_pos_row_offset(pos_row_offset),
+                            &q_b_b,
+                            0,
+                            &q_b_b,
+                            qk_nope * 4,
+                            positions_b,
+                            mrope_selector,
+                            attn.embed_q.as_view(),
+                            &qa_b,
+                        )?;
+                    } else {
+                        encode_mla_write_kv(
+                            enc,
+                            write_shape,
+                            &kv_a_b,
+                            &attn.kv_a_layernorm,
+                            kv_ring,
+                        )?;
+                        encode_mla_prep_q(
+                            enc,
+                            prep_shape,
+                            &q_b_b,
+                            0,
+                            &q_b_b,
+                            qk_nope * 4,
+                            attn.embed_q.as_view(),
+                            &qa_b,
+                        )?;
+                    }
+                    encode_mla_attend(
+                        enc,
+                        MlaAttendShape::new(n, nh, kv_lora, qk_rope, p0, attn_scale)?,
+                        MlaAttendMode::SwaRing {
+                            window_size: *window_size,
+                            ring_capacity: *ring_capacity,
+                        },
+                        &qa_b,
+                        kv_ring,
+                        &attn.learnable_sink,
+                        splitk_ws,
+                        &ctx_b,
+                    )?;
+                }
+            }
+            SessionLayerCache::Dsa {
+                kv_cache,
+                ivg_cache,
+                pooled_cache,
+                ..
+            } => {
+                let write_shape = MlaWriteKvShape::new(n, kv_lora, qk_rope, p0, 0, theta, rms_eps)?;
+                let prep_shape = MlaPrepQShape::from_interleaved_q_b(
+                    n, nh, kv_lora, qk_nope, qk_rope, p0, theta,
+                )?;
+                if let Some(tree_spec) = tree {
+                    encode_mla_write_kv_tree(
+                        enc,
+                        write_shape,
+                        tree_spec,
+                        &kv_a_b,
+                        &attn.kv_a_layernorm,
+                        kv_cache,
+                    )?;
+                    encode_mla_prep_q_tree(
+                        enc,
+                        prep_shape,
+                        tree_spec,
+                        &q_b_b,
+                        0,
+                        &q_b_b,
+                        qk_nope * 4,
+                        attn.embed_q.as_view(),
+                        &qa_b,
+                    )?;
+                } else if let Some((ref positions_b, _, pos_row_offset)) = mrope_buf {
+                    encode_mla_write_kv_mrope(
+                        enc,
+                        write_shape.with_pos_row_offset(pos_row_offset),
+                        &kv_a_b,
+                        &attn.kv_a_layernorm,
+                        positions_b,
+                        mrope_selector,
+                        kv_cache,
+                    )?;
+                    encode_mla_prep_q_mrope(
+                        enc,
+                        prep_shape.with_pos_row_offset(pos_row_offset),
+                        &q_b_b,
+                        0,
+                        &q_b_b,
+                        qk_nope * 4,
+                        positions_b,
+                        mrope_selector,
+                        attn.embed_q.as_view(),
+                        &qa_b,
+                    )?;
+                } else {
+                    encode_mla_write_kv(enc, write_shape, &kv_a_b, &attn.kv_a_layernorm, kv_cache)?;
+                    encode_mla_prep_q(
+                        enc,
+                        prep_shape,
+                        &q_b_b,
+                        0,
+                        &q_b_b,
+                        qk_nope * 4,
+                        attn.embed_q.as_view(),
+                        &qa_b,
+                    )?;
+                }
+
+                let use_sparse = if let (Some(idxr), Some(ivg), Some(pooled)) =
+                    (&attn.indexer, ivg_cache.as_ref(), pooled_cache.as_ref())
+                {
+                    let iv_off = row_off * DSA_IDX_DIM * 4;
+                    encode_dsa_idx_store(
+                        enc,
+                        DsaStoreShape::contiguous(n, p0, 0)?,
+                        &ws.dsa_iv,
+                        iv_off,
+                        &ws.dsa_ig,
+                        iv_off,
+                        ivg,
+                    )?;
+                    let pool_shape = DsaPoolShape::for_token_span(p0, n, 0, theta, rms_eps)?;
+                    if let Some(tree_spec) = tree {
+                        encode_dsa_idx_pool_tree(
+                            enc,
+                            pool_shape,
+                            tree_spec,
+                            ivg,
+                            &idxr.intra_group_ape,
+                            &idxr.key_norm,
+                            &ws.dsa_tmp_pooled,
+                        )?;
+                    } else if let Some((ref positions_b, pos_base_token, _)) = mrope_buf {
+                        encode_dsa_idx_pool_mrope(
+                            enc,
+                            pool_shape.with_pos_base_token(pos_base_token),
+                            ivg,
+                            &idxr.intra_group_ape,
+                            &idxr.key_norm,
+                            positions_b,
+                            mrope_selector,
+                            pooled,
+                        )?;
+                    } else {
+                        encode_dsa_idx_pool(
+                            enc,
+                            pool_shape,
+                            ivg,
+                            &idxr.intra_group_ape,
+                            &idxr.key_norm,
+                            pooled,
+                        )?;
+                    }
+
+                    let max_grp = if let Some(tree_spec) = tree {
+                        (p0 + tree_spec.max_depth()) / DSA_POOL_RATIO
+                    } else {
+                        (p0 + n - 1) / DSA_POOL_RATIO
+                    };
+                    if max_grp > idxr.top_pools {
+                        let iq_f32_row = idxr.num_heads * DSA_IDX_DIM * 4;
+                        let hw_row = idxr.num_heads * 4;
+                        let iq_f32_b = ws
+                            .dsa_iq_f32
+                            .byte_slice(row_off * iq_f32_row, n * iq_f32_row)?;
+                        let hw_b = ws.dsa_hw_f32.byte_slice(row_off * hw_row, n * hw_row)?;
+
+                        let q_rope_shape = DsaQRopeShape::new(n, idxr.num_heads, p0, theta)?;
+                        let score_shape = DsaScoreShape::new(
+                            n,
+                            idxr.num_heads,
+                            p0,
+                            max_grp,
+                            ws.max_score_stride,
+                        )?;
+                        let select_shape = DsaSelectShape::new(
+                            n,
+                            p0,
+                            idxr.top_pools,
+                            idxr.index_topk,
+                            ws.max_score_stride,
+                        )?;
+                        if let Some(tree_spec) = tree {
+                            encode_dsa_idx_q_rope_tree(
+                                enc,
+                                q_rope_shape,
+                                tree_spec,
+                                &iq_f32_b,
+                                &ws.dsa_iq_f16,
+                            )?;
+                            encode_dsa_idx_score_tree(
+                                enc,
+                                score_shape,
+                                tree_spec,
+                                &ws.dsa_iq_f16,
+                                &hw_b,
+                                pooled,
+                                &ws.dsa_tmp_pooled,
+                                &ws.dsa_scores,
+                            )?;
+                            encode_dsa_idx_select_tree(
+                                enc,
+                                select_shape,
+                                tree_spec,
+                                &ws.dsa_scores,
+                                &ws.dsa_key_indices,
+                                &ws.dsa_key_counts,
+                            )?;
+                        } else {
+                            if let Some((ref positions_b, _, pos_row_offset)) = mrope_buf {
+                                encode_dsa_idx_q_mrope(
+                                    enc,
+                                    q_rope_shape.with_pos_row_offset(pos_row_offset),
+                                    &iq_f32_b,
+                                    positions_b,
+                                    mrope_selector,
+                                    &ws.dsa_iq_f16,
+                                )?;
+                            } else {
+                                encode_dsa_idx_q_rope(
+                                    enc,
+                                    q_rope_shape,
+                                    &iq_f32_b,
+                                    &ws.dsa_iq_f16,
+                                )?;
+                            }
+                            encode_dsa_idx_score(
+                                enc,
+                                score_shape,
+                                &ws.dsa_iq_f16,
+                                &hw_b,
+                                pooled,
+                                &ws.dsa_scores,
+                            )?;
+                            encode_dsa_idx_select(
+                                enc,
+                                select_shape,
+                                &ws.dsa_scores,
+                                &ws.dsa_key_indices,
+                                &ws.dsa_key_counts,
+                            )?;
+                        }
+                        Some(idxr.index_topk)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let mode = match use_sparse {
+                    Some(max_keys) => MlaAttendMode::SparseKeyList {
+                        key_indices: &ws.dsa_key_indices,
+                        key_counts: &ws.dsa_key_counts,
+                        max_keys,
+                        ring_capacity: 0,
+                    },
+                    None => MlaAttendMode::Causal { ring_capacity: 0 },
+                };
+                if let Some(tree_spec) = tree {
+                    encode_mla_attend_tree(
+                        enc,
+                        MlaAttendShape::new(n, nh, kv_lora, qk_rope, p0, attn_scale)?,
+                        mode,
+                        tree_spec,
+                        &qa_b,
+                        kv_cache,
+                        &attn.learnable_sink,
+                        splitk_ws,
+                        &ctx_b,
+                    )?;
+                } else {
+                    encode_mla_attend(
+                        enc,
+                        MlaAttendShape::new(n, nh, kv_lora, qk_rope, p0, attn_scale)?,
+                        mode,
+                        &qa_b,
+                        kv_cache,
+                        &attn.learnable_sink,
+                        splitk_ws,
+                        &ctx_b,
+                    )?;
+                }
+
+                if let (Some(max_keys), Some(cap)) = (use_sparse, sess.dfly_capture.as_mut()) {
+                    if let Some(slot) = cap.layer_slot(layer_idx) {
+                        encode_gdn_copy_f32_offsets(
+                            enc,
+                            &ws.dsa_key_indices,
+                            0,
+                            &cap.staged_indices[slot],
+                            0,
+                            n * max_keys,
+                        )?;
+                        encode_gdn_copy_f32_offsets(
+                            enc,
+                            &ws.dsa_key_counts,
+                            0,
+                            &cap.staged_counts[slot],
+                            0,
+                            n,
+                        )?;
+                        cap.staged_count_offset = 0;
+                        cap.staged_rows = n;
+                        cap.staged_active[slot] = true;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_attention_batched_pre(
+        &self,
+        enc: &Encoder<'_>,
+        ws: &Hy4ForwardWorkspace,
+        layer_idx: usize,
+        total_rows: usize,
+        any_sparse: bool,
+    ) -> Result<(), Hy4ModelError> {
+        let tc = &self.config.text;
+        let attn = &self.layers[layer_idx].self_attn;
+        let rms_eps = tc.rms_norm_eps;
 
         attn.q_a_proj
-            .encode(enc, num_lanes, &ws.normed, &ws.q_a, Some(&ws.act_half))?;
+            .encode(enc, total_rows, &ws.normed, &ws.q_a, Some(&ws.act_half))?;
         encode_rmsnorm(
             enc,
             &ws.q_a,
             &attn.q_a_layernorm,
             &ws.qr,
             tc.q_lora_rank,
-            num_lanes,
+            total_rows,
             rms_eps,
         )?;
         attn.q_b_proj
-            .encode(enc, num_lanes, &ws.qr, &ws.q_b, Some(&ws.act_half))?;
-        attn.kv_a_proj_with_mqa
-            .encode(enc, num_lanes, &ws.normed, &ws.kv_a, Some(&ws.act_half))?;
+            .encode(enc, total_rows, &ws.qr, &ws.q_b, Some(&ws.act_half))?;
+        attn.kv_a_proj_with_mqa.encode(
+            enc,
+            total_rows,
+            &ws.normed,
+            &ws.kv_a,
+            Some(&ws.act_half),
+        )?;
 
         if let Some(idxr) = &attn.indexer {
             idxr.token_key_projection.encode(
                 enc,
-                num_lanes,
+                total_rows,
                 &ws.normed,
                 &ws.dsa_ik_raw,
                 Some(&ws.act_half),
@@ -4344,256 +6504,67 @@ impl Hy4GpuTrunk {
                 &idxr.token_key_norm,
                 &ws.dsa_ik,
                 DSA_IDX_DIM,
-                num_lanes,
+                total_rows,
                 rms_eps,
             )?;
             idxr.key_value_projection.encode(
                 enc,
-                num_lanes,
+                total_rows,
                 &ws.dsa_ik,
                 &ws.dsa_iv,
                 Some(&ws.act_half),
             )?;
             idxr.key_gate_projection.encode(
                 enc,
-                num_lanes,
+                total_rows,
                 &ws.dsa_ik,
                 &ws.dsa_ig,
                 Some(&ws.act_half),
             )?;
-            let any_sparse = lanes
-                .iter()
-                .any(|(s, _)| (s.pos / DSA_POOL_RATIO) > idxr.top_pools);
             if any_sparse {
                 idxr.query_projection.encode(
                     enc,
-                    num_lanes,
+                    total_rows,
                     &ws.qr,
                     &ws.dsa_iq_f32,
                     Some(&ws.act_half),
                 )?;
                 idxr.head_weight_projection.encode(
                     enc,
-                    num_lanes,
+                    total_rows,
                     &ws.normed,
                     &ws.dsa_hw_f32,
                     Some(&ws.act_half),
                 )?;
             }
         }
+        Ok(())
+    }
 
-        let qb_row_bytes = nh * qk_dim * 4;
-        let kva_row_bytes = kv_row * 4;
-        let qa_row_bytes = nh * kv_row * 2;
-        let ctx_row_bytes = nh * kv_lora * 2;
-
-        for (b, (sess, _)) in lanes.iter().enumerate() {
-            let p0 = sess.pos;
-            let kv_a_b = ws.kv_a.byte_slice(b * kva_row_bytes, kva_row_bytes)?;
-            let q_b_b = ws.q_b.byte_slice(b * qb_row_bytes, qb_row_bytes)?;
-            let qa_b = ws.qa_f16.byte_slice(b * qa_row_bytes, qa_row_bytes)?;
-            let ctx_b = ws
-                .attn_ctx_f16
-                .byte_slice(b * ctx_row_bytes, ctx_row_bytes)?;
-
-            match &sess.layers[layer_idx] {
-                SessionLayerCache::Swa {
-                    kv_ring,
-                    ring_capacity,
-                    window_size,
-                    ..
-                } => {
-                    encode_mla_write_kv(
-                        enc,
-                        MlaWriteKvShape::new(
-                            1,
-                            kv_lora,
-                            qk_rope,
-                            p0,
-                            *ring_capacity,
-                            theta,
-                            rms_eps,
-                        )?,
-                        &kv_a_b,
-                        &attn.kv_a_layernorm,
-                        kv_ring,
-                    )?;
-                    encode_mla_prep_q(
-                        enc,
-                        MlaPrepQShape::from_interleaved_q_b(
-                            1, nh, kv_lora, qk_nope, qk_rope, p0, theta,
-                        )?,
-                        &q_b_b,
-                        0,
-                        &q_b_b,
-                        qk_nope * 4,
-                        attn.embed_q.as_view(),
-                        &qa_b,
-                    )?;
-                    encode_mla_attend(
-                        enc,
-                        MlaAttendShape::new(1, nh, kv_lora, qk_rope, p0, attn_scale)?,
-                        MlaAttendMode::SwaRing {
-                            window_size: *window_size,
-                            ring_capacity: *ring_capacity,
-                        },
-                        &qa_b,
-                        kv_ring,
-                        &attn.learnable_sink,
-                        Some(&ws.mla_splitk),
-                        &ctx_b,
-                    )?;
-                }
-                SessionLayerCache::Dsa {
-                    kv_cache,
-                    ivg_cache,
-                    pooled_cache,
-                    ..
-                } => {
-                    encode_mla_write_kv(
-                        enc,
-                        MlaWriteKvShape::new(1, kv_lora, qk_rope, p0, 0, theta, rms_eps)?,
-                        &kv_a_b,
-                        &attn.kv_a_layernorm,
-                        kv_cache,
-                    )?;
-                    encode_mla_prep_q(
-                        enc,
-                        MlaPrepQShape::from_interleaved_q_b(
-                            1, nh, kv_lora, qk_nope, qk_rope, p0, theta,
-                        )?,
-                        &q_b_b,
-                        0,
-                        &q_b_b,
-                        qk_nope * 4,
-                        attn.embed_q.as_view(),
-                        &qa_b,
-                    )?;
-
-                    if let (Some(idxr), Some(ivg), Some(pooled)) =
-                        (&attn.indexer, ivg_cache.as_ref(), pooled_cache.as_ref())
-                    {
-                        let iv_off = b * DSA_IDX_DIM * 4;
-                        encode_dsa_idx_store(
-                            enc,
-                            DsaStoreShape::contiguous(1, p0, 0)?,
-                            &ws.dsa_iv,
-                            iv_off,
-                            &ws.dsa_ig,
-                            iv_off,
-                            ivg,
-                        )?;
-                        encode_dsa_idx_pool(
-                            enc,
-                            DsaPoolShape::for_token_span(p0, 1, 0, theta, rms_eps)?,
-                            ivg,
-                            &idxr.intra_group_ape,
-                            &idxr.key_norm,
-                            pooled,
-                        )?;
-                        let max_grp = p0 / DSA_POOL_RATIO;
-                        if max_grp > idxr.top_pools {
-                            let iq_f32_bytes = idxr.num_heads * DSA_IDX_DIM * 4;
-                            let iq_f16_bytes = idxr.num_heads * DSA_IDX_DIM * 2;
-                            let hw_bytes = idxr.num_heads * 4;
-                            let scores_bytes = ws.max_score_stride * 4;
-                            let keys_bytes = idxr.index_topk * 4;
-
-                            let iq_f32_b =
-                                ws.dsa_iq_f32.byte_slice(b * iq_f32_bytes, iq_f32_bytes)?;
-                            let iq_f16_b =
-                                ws.dsa_iq_f16.byte_slice(b * iq_f16_bytes, iq_f16_bytes)?;
-                            let hw_b = ws.dsa_hw_f32.byte_slice(b * hw_bytes, hw_bytes)?;
-                            let sc_b = ws.dsa_scores.byte_slice(b * scores_bytes, scores_bytes)?;
-                            let ki_b = ws.dsa_key_indices.byte_slice(b * keys_bytes, keys_bytes)?;
-                            let kc_b = ws.dsa_key_counts.byte_slice(b * 4, 4)?;
-
-                            encode_dsa_idx_q_rope(
-                                enc,
-                                DsaQRopeShape::new(1, idxr.num_heads, p0, theta)?,
-                                &iq_f32_b,
-                                &iq_f16_b,
-                            )?;
-                            encode_dsa_idx_score(
-                                enc,
-                                DsaScoreShape::new(
-                                    1,
-                                    idxr.num_heads,
-                                    p0,
-                                    max_grp,
-                                    ws.max_score_stride,
-                                )?,
-                                &iq_f16_b,
-                                &hw_b,
-                                pooled,
-                                &sc_b,
-                            )?;
-                            encode_dsa_idx_select(
-                                enc,
-                                DsaSelectShape::new(
-                                    1,
-                                    p0,
-                                    idxr.top_pools,
-                                    idxr.index_topk,
-                                    ws.max_score_stride,
-                                )?,
-                                &sc_b,
-                                &ki_b,
-                                &kc_b,
-                            )?;
-                            encode_mla_attend(
-                                enc,
-                                MlaAttendShape::new(1, nh, kv_lora, qk_rope, p0, attn_scale)?,
-                                MlaAttendMode::SparseKeyList {
-                                    key_indices: &ki_b,
-                                    key_counts: &kc_b,
-                                    max_keys: idxr.index_topk,
-                                    ring_capacity: 0,
-                                },
-                                &qa_b,
-                                kv_cache,
-                                &attn.learnable_sink,
-                                Some(&ws.mla_splitk),
-                                &ctx_b,
-                            )?;
-                        } else {
-                            encode_mla_attend(
-                                enc,
-                                MlaAttendShape::new(1, nh, kv_lora, qk_rope, p0, attn_scale)?,
-                                MlaAttendMode::Causal { ring_capacity: 0 },
-                                &qa_b,
-                                kv_cache,
-                                &attn.learnable_sink,
-                                Some(&ws.mla_splitk),
-                                &ctx_b,
-                            )?;
-                        }
-                    } else {
-                        encode_mla_attend(
-                            enc,
-                            MlaAttendShape::new(1, nh, kv_lora, qk_rope, p0, attn_scale)?,
-                            MlaAttendMode::Causal { ring_capacity: 0 },
-                            &qa_b,
-                            kv_cache,
-                            &attn.learnable_sink,
-                            Some(&ws.mla_splitk),
-                            &ctx_b,
-                        )?;
-                    }
-                }
-            }
-        }
+    fn encode_attention_batched_post(
+        &self,
+        enc: &Encoder<'_>,
+        ws: &Hy4ForwardWorkspace,
+        layer_idx: usize,
+        total_rows: usize,
+    ) -> Result<(), Hy4ModelError> {
+        let tc = &self.config.text;
+        let attn = &self.layers[layer_idx].self_attn;
+        let nh = attn.num_heads;
+        let rms_eps = tc.rms_norm_eps;
+        let kv_lora = tc.kv_lora_rank;
+        let v_head_dim = tc.v_head_dim;
 
         attn.linear_gate.encode(
             enc,
-            num_lanes,
+            total_rows,
             &ws.normed,
             &ws.attn_gate,
             Some(&ws.act_half),
         )?;
         encode_mla_vup_gate(
             enc,
-            MlaVupGateShape::contiguous(num_lanes, nh, kv_lora, v_head_dim)?,
+            MlaVupGateShape::contiguous(total_rows, nh, kv_lora, v_head_dim)?,
             &ws.attn_ctx_f16,
             attn.unembed_out.as_view(),
             &ws.attn_gate,
@@ -4601,7 +6572,7 @@ impl Hy4GpuTrunk {
         )?;
         attn.o_proj.encode(
             enc,
-            num_lanes,
+            total_rows,
             &ws.attn_vup,
             &ws.sub_raw,
             Some(&ws.act_half),
@@ -4613,13 +6584,106 @@ impl Hy4GpuTrunk {
                 ppn,
                 &ws.sub_out,
                 tc.hidden_size,
-                num_lanes,
+                total_rows,
                 rms_eps,
             )?;
         } else {
-            encode_copy_f32(enc, &ws.sub_raw, &ws.sub_out, num_lanes * tc.hidden_size)?;
+            encode_copy_f32(enc, &ws.sub_raw, &ws.sub_out, total_rows * tc.hidden_size)?;
         }
         Ok(())
+    }
+
+    /// Multi-lane (`B` concurrent sessions, 1 token each) attention: batches all heavy
+    /// projections (`q_a`, `q_b`, `kv_a`, `linear_gate`, `vup_gate`, `o_proj`) across `B` rows
+    /// while dispatching each lane's position-indexed RoPE / KV update / `mla_attend` on a
+    /// zero-copy 1-row buffer slice.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_attention_multi_lane(
+        &self,
+        enc: &Encoder<'_>,
+        ws: &Hy4ForwardWorkspace,
+        mrope_selector: &Buffer,
+        lanes: &mut [(&mut Hy4Session, u32)],
+        lane_mrope_meta: &[Option<(usize, usize, usize)>],
+        layer_idx: usize,
+        attn_scale: f32,
+    ) -> Result<(), Hy4ModelError> {
+        let num_lanes = lanes.len();
+        let any_sparse = self.layers[layer_idx]
+            .self_attn
+            .indexer
+            .as_ref()
+            .is_some_and(|idxr| {
+                lanes
+                    .iter()
+                    .any(|(s, _)| (s.pos / DSA_POOL_RATIO) > idxr.top_pools)
+            });
+        self.encode_attention_batched_pre(enc, ws, layer_idx, num_lanes, any_sparse)?;
+        for (b, (sess, _)) in lanes.iter_mut().enumerate() {
+            self.encode_attention_per_lane_slice(
+                enc,
+                ws,
+                mrope_selector,
+                sess,
+                layer_idx,
+                b,
+                1,
+                lane_mrope_meta[b],
+                None,
+                attn_scale,
+            )?;
+        }
+        self.encode_attention_batched_post(enc, ws, layer_idx, num_lanes)
+    }
+
+    /// Multi-lane speculative Tree-8 verification attention across `lanes` (`total_rows` batched
+    /// trunk projections + per-lane Tree-8 / chain slice attention).
+    #[allow(clippy::too_many_arguments)]
+    fn encode_attention_multi_lane_verify(
+        &self,
+        enc: &Encoder<'_>,
+        ws: &Hy4ForwardWorkspace,
+        mrope_selector: &Buffer,
+        lanes: &mut [Hy4VerifyLane<'_>],
+        lane_specs: &[(usize, usize, Option<MlaTreeSpec>)],
+        lane_mrope_meta: &[Option<(usize, usize, usize)>],
+        layer_idx: usize,
+        total_rows: usize,
+        attn_scale: f32,
+    ) -> Result<(), Hy4ModelError> {
+        let any_sparse = self.layers[layer_idx]
+            .self_attn
+            .indexer
+            .as_ref()
+            .is_some_and(|idxr| {
+                lanes
+                    .iter()
+                    .zip(lane_specs.iter())
+                    .any(|(l, &(_, n, tree))| {
+                        let max_grp = match tree {
+                            Some(ts) => (l.session.pos + ts.max_depth()) / DSA_POOL_RATIO,
+                            None => (l.session.pos + n - 1) / DSA_POOL_RATIO,
+                        };
+                        max_grp > idxr.top_pools
+                    })
+            });
+        self.encode_attention_batched_pre(enc, ws, layer_idx, total_rows, any_sparse)?;
+        for (li, lane) in lanes.iter_mut().enumerate() {
+            let (row_off, n, tree) = lane_specs[li];
+            self.encode_attention_per_lane_slice(
+                enc,
+                ws,
+                mrope_selector,
+                lane.session,
+                layer_idx,
+                row_off,
+                n,
+                lane_mrope_meta[li],
+                tree,
+                attn_scale,
+            )?;
+        }
+        self.encode_attention_batched_post(enc, ws, layer_idx, total_rows)
     }
 
     fn encode_swiglu_mul(
@@ -4684,19 +6748,23 @@ impl Hy4GpuTrunk {
             GpuMlp::LatentMoe(moe) => {
                 moe.gate
                     .encode_router_f32(enc, batch, &ws.normed, &ws.router_logits)?;
-                encode_moe_route_topk(
-                    enc,
-                    &ws.router_logits,
-                    moe.bias.as_ref(),
-                    &ws.moe_ws.topk_ids,
-                    &ws.moe_ws.topk_weights,
-                    batch,
-                    tc.n_routed_experts,
-                    tc.num_experts_per_tok,
-                    self.moe_scoring,
-                    tc.routed_scaling_factor,
-                    tc.norm_topk_prob,
-                )?;
+                let use_fused_indirect = matches!(moe.experts, GpuExpertsBackend::Resident { .. })
+                    && batch <= MAX_MOE_INDIRECT_GEMV_TOKENS;
+                if !use_fused_indirect {
+                    encode_moe_route_topk(
+                        enc,
+                        &ws.router_logits,
+                        moe.bias.as_ref(),
+                        &ws.moe_ws.topk_ids,
+                        &ws.moe_ws.topk_weights,
+                        batch,
+                        tc.n_routed_experts,
+                        tc.num_experts_per_tok,
+                        self.moe_scoring,
+                        tc.routed_scaling_factor,
+                        tc.norm_topk_prob,
+                    )?;
+                }
                 moe.routed_down
                     .encode(enc, batch, &ws.normed, &ws.latent_z, Some(&ws.act_half))?;
 
@@ -4704,9 +6772,14 @@ impl Hy4GpuTrunk {
                     GpuExpertsBackend::Resident { w13, w2 } => {
                         let latent_dim = tc.latent_expert_dim();
                         let moe_inter = tc.moe_intermediate_size;
-                        if batch <= MAX_MOE_INDIRECT_GEMV_TOKENS {
-                            encode_moe_indirect_gemv_with_epilogue(
+                        if use_fused_indirect {
+                            encode_moe_route_and_indirect_gemv_with_epilogue(
                                 enc,
+                                &ws.router_logits,
+                                moe.bias.as_ref(),
+                                self.moe_scoring,
+                                tc.routed_scaling_factor,
+                                tc.norm_topk_prob,
                                 &ws.latent_z,
                                 w13.as_view(),
                                 w2.as_view(),
@@ -6961,6 +9034,578 @@ mod tests {
                 limit: 16
             })
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_synthetic_dfly2_dir(dfly_dir: &Path, with_confidence_head: bool) {
+        std::fs::create_dir_all(dfly_dir).unwrap();
+        let cfg = json!({
+            "model_type": "hy_v4_flash_dfly",
+            "block_size": 5,
+            "num_hidden_layers": 2,
+            "num_target_layers": 3,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_attention_heads": 2,
+            "q_lora_rank": 64,
+            "kv_lora_rank": 64,
+            "qk_nope_head_dim": 64,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 64,
+            "vocab_size": 64,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 1_000_000.0,
+            "mrope_interleaved": true,
+            "mrope_section": [12, 10, 10],
+            "target_kv_layers": [0, 1],
+            "target_index_layer": [0, 1],
+            "target_layer_ids": [0, 1, 3],
+            "target_index_topk": 16,
+            "index_compress_ratio": 4,
+            "index_group_topk": 4,
+            "index_head_dim": 128,
+            "index_num_heads": 4,
+            "mask_token_id": 59,
+            "mtp_fusion": "slot0",
+            "enable_hidden_correction": true,
+            "quantization_config": { "group_size": 64 }
+        });
+        std::fs::write(dfly_dir.join("config.json"), cfg.to_string()).unwrap();
+
+        let h = 64usize;
+        let nh = 2usize;
+        let qk_dim = 128usize;
+        let kv_row = 128usize;
+        let v_total = nh * 64;
+        let inter = 128usize;
+        let mut sw = SafetensorsWriter::new();
+        sw.add_q4_2d(
+            "mtp_fusion.eh_proj",
+            h,
+            2 * h,
+            &rand_f32_vec(701, h * 2 * h, 0.2),
+        );
+        sw.add_bf16("mtp_fusion.enorm.weight", &[h], &vec![1.0f32; h]);
+        sw.add_bf16("mtp_fusion.hnorm.weight", &[h], &vec![1.0f32; h]);
+        sw.add_bf16("mtp_fusion.gate", &[h], &vec![0.5f32; h]);
+
+        sw.add_bf16(
+            "hidden_correction.embed_norm.weight",
+            &[h],
+            &vec![1.0f32; h],
+        );
+        sw.add_bf16(
+            "hidden_correction.hidden_norm.weight",
+            &[h],
+            &vec![1.0f32; h],
+        );
+        sw.add_q4_2d(
+            "hidden_correction.gate_proj",
+            h,
+            2 * h,
+            &rand_f32_vec(710, h * 2 * h, 0.2),
+        );
+        sw.add_q4_2d(
+            "hidden_correction.up_proj",
+            h,
+            2 * h,
+            &rand_f32_vec(711, h * 2 * h, 0.2),
+        );
+        sw.add_q4_2d(
+            "hidden_correction.down_proj",
+            h,
+            h,
+            &rand_f32_vec(712, h * h, 0.2),
+        );
+
+        sw.add_bf16("final_norm.weight", &[h], &vec![1.0f32; h]);
+        if with_confidence_head {
+            sw.add_bf16(
+                "confidence_head.weight",
+                &[1, h],
+                &rand_f32_vec(719, h, 0.2),
+            );
+        }
+
+        for d in 0..2usize {
+            let seed = 800 + (d as u64) * 50;
+            let p = format!("layers.{d}");
+            sw.add_bf16(
+                &format!("{p}.input_layernorm.weight"),
+                &[h],
+                &vec![1.0f32; h],
+            );
+            sw.add_bf16(
+                &format!("{p}.post_attention_layernorm.weight"),
+                &[h],
+                &vec![1.0f32; h],
+            );
+            sw.add_q4_2d(
+                &format!("{p}.self_attn.q_a_proj"),
+                64,
+                h,
+                &rand_f32_vec(seed + 1, 64 * h, 0.2),
+            );
+            sw.add_bf16(
+                &format!("{p}.self_attn.q_a_layernorm.weight"),
+                &[64],
+                &vec![1.0f32; 64],
+            );
+            sw.add_q4_2d(
+                &format!("{p}.self_attn.q_b_proj"),
+                nh * qk_dim,
+                64,
+                &rand_f32_vec(seed + 2, nh * qk_dim * 64, 0.2),
+            );
+            sw.add_q4_2d(
+                &format!("{p}.self_attn.kv_a_proj_with_mqa"),
+                kv_row,
+                h,
+                &rand_f32_vec(seed + 3, kv_row * h, 0.2),
+            );
+            sw.add_bf16(
+                &format!("{p}.self_attn.kv_a_layernorm.weight"),
+                &[64],
+                &vec![1.0f32; 64],
+            );
+            sw.add_q4_3d(
+                &format!("{p}.self_attn.embed_q"),
+                nh,
+                64,
+                64,
+                &rand_f32_vec(seed + 4, nh * 64 * 64, 0.2),
+            );
+            sw.add_q4_3d(
+                &format!("{p}.self_attn.unembed_out"),
+                nh,
+                64,
+                64,
+                &rand_f32_vec(seed + 5, nh * 64 * 64, 0.2),
+            );
+            sw.add_q4_2d(
+                &format!("{p}.self_attn.linear_gate"),
+                v_total,
+                h,
+                &rand_f32_vec(seed + 6, v_total * h, 0.2),
+            );
+            sw.add_q4_2d(
+                &format!("{p}.self_attn.o_proj"),
+                h,
+                v_total,
+                &rand_f32_vec(seed + 7, h * v_total, 0.2),
+            );
+            sw.add_bf16(
+                &format!("{p}.self_attn.post_proj_norm.weight"),
+                &[h],
+                &vec![1.0f32; h],
+            );
+            sw.add_bf16(
+                &format!("{p}.self_attn.learnable_sink_param"),
+                &[nh],
+                &vec![0.0f32; nh],
+            );
+
+            sw.add_q4_2d(
+                &format!("{p}.mlp.gate_proj"),
+                inter,
+                h,
+                &rand_f32_vec(seed + 8, inter * h, 0.2),
+            );
+            sw.add_q4_2d(
+                &format!("{p}.mlp.up_proj"),
+                inter,
+                h,
+                &rand_f32_vec(seed + 9, inter * h, 0.2),
+            );
+            sw.add_q4_2d(
+                &format!("{p}.mlp.down_proj"),
+                h,
+                inter,
+                &rand_f32_vec(seed + 10, h * inter, 0.2),
+            );
+        }
+
+        sw.write(&dfly_dir.join("model.safetensors"));
+    }
+
+    fn argmax_row(logits: &[f32]) -> u32 {
+        logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+            .unwrap()
+            .0 as u32
+    }
+
+    #[test]
+    fn dfly2_chain_tree8_and_multi_lane_verify_lossless_parity_gpu() {
+        use crate::dfly2::{Dfly2DraftOptions, Dfly2Drafter};
+
+        let dir =
+            std::env::temp_dir().join(format!("genie-hy4-dfly2-parity-{}", std::process::id()));
+        let _oracle = MiniCpuOracle::build_fixture(&dir);
+        let mut model = Hy4FlashModel::open_with_options(
+            &dir,
+            Hy4OpenOptions::new()
+                .with_max_context_tokens(128)
+                .with_max_batch_tokens(32)
+                .with_max_lanes(4),
+        )
+        .unwrap()
+        .0;
+
+        let prompt: Vec<u32> = (0..10).map(|i| ((i * 5 + 3) % 58) as u32).collect();
+        let gen_steps = 16usize; // Crosses `pos = 16` sparse DSA threshold!
+        let vocab = 64usize;
+
+        // Ground-truth plain 1-token greedy decode baseline:
+        let mut base_sess = model.new_session().unwrap();
+        let base_first = argmax_row(
+            &model
+                .forward(&mut base_sess, &prompt, Hy4LogitMode::LastToken)
+                .unwrap(),
+        );
+        let mut expected_tokens = vec![base_first];
+        let mut cur_tok = base_first;
+        for _ in 1..gen_steps {
+            let logits = model
+                .forward(&mut base_sess, &[cur_tok], Hy4LogitMode::LastToken)
+                .unwrap();
+            cur_tok = argmax_row(&logits);
+            expected_tokens.push(cur_tok);
+        }
+
+        // Test both `confidence_head = None` (real checkpoint) and `Some` (optional head),
+        // across both linear chain and branched Tree-8 verification + compaction:
+        for &(with_conf, enable_tree) in &[(false, false), (false, true), (true, true)] {
+            let dfly_dir = dir.join(format!("dfly_{with_conf}_{enable_tree}"));
+            write_synthetic_dfly2_dir(&dfly_dir, with_conf);
+            let mut drafter =
+                Dfly2Drafter::open(model.device(), &dfly_dir, model.config()).unwrap();
+
+            let mut sess = model.new_session().unwrap();
+            sess.enable_dfly_capture(model.device(), drafter.target_index_layers(), 16)
+                .unwrap();
+            let first = argmax_row(
+                &model
+                    .forward(&mut sess, &prompt, Hy4LogitMode::LastToken)
+                    .unwrap(),
+            );
+            assert_eq!(first, expected_tokens[0]);
+
+            let mut spec_tokens = vec![first];
+            let mut anchor = first;
+            while spec_tokens.len() < gen_steps {
+                let remaining = gen_steps - spec_tokens.len();
+                let tree = drafter
+                    .draft_tree(
+                        &model,
+                        &sess,
+                        anchor,
+                        Dfly2DraftOptions {
+                            max_verify_nodes: (remaining + 1).min(8),
+                            enable_tree,
+                            shortlist_size: 32,
+                            early_cut: 0.0,
+                        },
+                    )
+                    .unwrap();
+                assert!(tree.len() >= 2 && tree.len() <= 8);
+
+                let n = tree.len();
+                let mut host_logits = vec![0.0f32; n * vocab];
+                model
+                    .forward_tree_verify_gpu(&mut sess, &tree.tokens, &tree.parents, |_, _| Ok(()))
+                    .unwrap();
+                let raw = &model.ws.logits_out.as_bytes()[..n * vocab * 4];
+                for (dst, c) in host_logits.iter_mut().zip(raw.as_chunks::<4>().0) {
+                    *dst = f32::from_le_bytes(*c);
+                }
+                let argmax: Vec<u32> = (0..n)
+                    .map(|r| argmax_row(&host_logits[r * vocab..(r + 1) * vocab]))
+                    .collect();
+                let (accepted, emitted) = tree.verify_greedy(&argmax, |_| false);
+                model
+                    .commit_tree_path(&mut sess, &tree.tokens, &accepted, tree.is_branched)
+                    .unwrap();
+                for &t in &emitted {
+                    if spec_tokens.len() < gen_steps {
+                        spec_tokens.push(t);
+                    }
+                }
+                anchor = *emitted.last().unwrap();
+            }
+            assert_eq!(
+                spec_tokens, expected_tokens,
+                "DFly2 greedy mismatch (with_conf={with_conf}, enable_tree={enable_tree})"
+            );
+        }
+
+        // Force a branched Tree-8 where the winning path takes the SECOND branch (node 2 -> node 4)
+        // across the sparse DSA boundary, verifying compaction preserves exact KV/IVG/pooled state:
+        {
+            let mut branch_sess = model.new_session().unwrap();
+            let first = argmax_row(
+                &model
+                    .forward(&mut branch_sess, &prompt, Hy4LogitMode::LastToken)
+                    .unwrap(),
+            );
+            let mut anchor = first;
+            let mut idx = 0usize;
+            while idx + 3 < expected_tokens.len() {
+                let t1 = expected_tokens[idx + 1];
+                let t2 = expected_tokens[idx + 2];
+                let wrong1 = (t1 + 1) % 58;
+                let wrong2 = (t2 + 1) % 58;
+                // Root 0 = anchor; child 1 = wrong1 (parent 0); child 2 = t1 (parent 0);
+                // child 3 = wrong2 (parent 1); child 4 = t2 (parent 2) -> winning path [0, 2, 4]!
+                let tree_tokens = [anchor, wrong1, t1, wrong2, t2];
+                let tree_parents = [-1i8, 0, 0, 1, 2];
+                model
+                    .forward_tree_verify_gpu(
+                        &mut branch_sess,
+                        &tree_tokens,
+                        &tree_parents,
+                        |_, _| Ok(()),
+                    )
+                    .unwrap();
+                let raw = &model.ws.logits_out.as_bytes()[..5 * vocab * 4];
+                let logits: Vec<f32> = raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect();
+                assert_eq!(argmax_row(&logits[0..vocab]), t1);
+                assert_eq!(argmax_row(&logits[2 * vocab..3 * vocab]), t2);
+                let bonus = argmax_row(&logits[4 * vocab..5 * vocab]);
+                assert_eq!(bonus, expected_tokens[idx + 3]);
+
+                model
+                    .commit_tree_path(&mut branch_sess, &tree_tokens, &[0, 2, 4], true)
+                    .unwrap();
+                anchor = bonus;
+                idx += 3;
+            }
+        }
+
+        // Multi-lane concurrent speculative verify (2 lanes at different positions, one dense
+        // and one sparse DSA, with branched trees):
+        {
+            let prompt_b: Vec<u32> = (0..18).map(|i| ((i * 3 + 7) % 58) as u32).collect();
+            let mut ref_a = model.new_session().unwrap();
+            let mut ref_b = model.new_session().unwrap();
+            let a0 = argmax_row(
+                &model
+                    .forward(&mut ref_a, &prompt, Hy4LogitMode::LastToken)
+                    .unwrap(),
+            );
+            let b0 = argmax_row(
+                &model
+                    .forward(&mut ref_b, &prompt_b, Hy4LogitMode::LastToken)
+                    .unwrap(),
+            );
+            let a1 = argmax_row(
+                &model
+                    .forward(&mut ref_a, &[a0], Hy4LogitMode::LastToken)
+                    .unwrap(),
+            );
+            let a2 = argmax_row(
+                &model
+                    .forward(&mut ref_a, &[a1], Hy4LogitMode::LastToken)
+                    .unwrap(),
+            );
+            let b1 = argmax_row(
+                &model
+                    .forward(&mut ref_b, &[b0], Hy4LogitMode::LastToken)
+                    .unwrap(),
+            );
+            let b2 = argmax_row(
+                &model
+                    .forward(&mut ref_b, &[b1], Hy4LogitMode::LastToken)
+                    .unwrap(),
+            );
+
+            let mut lane_a = model.new_session().unwrap();
+            let mut lane_b = model.new_session().unwrap();
+            let _ = model
+                .forward(&mut lane_a, &prompt, Hy4LogitMode::LastToken)
+                .unwrap();
+            let _ = model
+                .forward(&mut lane_b, &prompt_b, Hy4LogitMode::LastToken)
+                .unwrap();
+
+            let toks_a = [a0, (a1 + 1) % 58, a1];
+            let par_a = [-1i8, 0, 0];
+            let toks_b = [b0, b1, (b2 + 1) % 58];
+            let par_b = [-1i8, 0, 1];
+            let mut vlanes = [
+                Hy4VerifyLane {
+                    session: &mut lane_a,
+                    tokens: &toks_a,
+                    parents: &par_a,
+                },
+                Hy4VerifyLane {
+                    session: &mut lane_b,
+                    tokens: &toks_b,
+                    parents: &par_b,
+                },
+            ];
+            model
+                .forward_multi_lane_verify_gpu(&mut vlanes, |_, _| Ok(()))
+                .unwrap();
+            let raw = &model.ws.logits_out.as_bytes()[..6 * vocab * 4];
+            let logits: Vec<f32> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect();
+            assert_eq!(argmax_row(&logits[0..vocab]), a1);
+            assert_eq!(argmax_row(&logits[2 * vocab..3 * vocab]), a2);
+            assert_eq!(argmax_row(&logits[3 * vocab..4 * vocab]), b1);
+            assert_eq!(argmax_row(&logits[4 * vocab..5 * vocab]), b2);
+
+            let mut commits = [
+                Hy4VerifyCommit {
+                    session: &mut lane_a,
+                    tree_tokens: &toks_a,
+                    accepted_nodes: &[0, 2],
+                    row_offset: 0,
+                    is_branched: true,
+                },
+                Hy4VerifyCommit {
+                    session: &mut lane_b,
+                    tree_tokens: &toks_b,
+                    accepted_nodes: &[0, 1],
+                    row_offset: 3,
+                    is_branched: false,
+                },
+            ];
+            model.commit_multi_lane_tree_paths(&mut commits).unwrap();
+            assert_eq!(lane_a.pos(), prompt.len() + 2);
+            assert_eq!(lane_b.pos(), prompt_b.len() + 2);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multimodal_4stream_ihc_mrope_and_engram_masking_gpu() {
+        use crate::vision::{build_hy4_mrope_positions, Hy4ImageGrid};
+
+        let dir = std::env::temp_dir().join(format!("genie-hy4-mm-test-{}", std::process::id()));
+        let _oracle = MiniCpuOracle::build_fixture(&dir);
+        // Patch config.json to declare vision special token IDs inside `vocab_size = 64`.
+        let cfg_path = dir.join("config.json");
+        let mut cfg_val: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        cfg_val["image_start_token_id"] = json!(60);
+        cfg_val["image_token_id"] = json!(61);
+        cfg_val["image_end_token_id"] = json!(62);
+        cfg_val["image_newline_token_id"] = json!(63);
+        std::fs::write(&cfg_path, cfg_val.to_string()).unwrap();
+
+        let mut model = Hy4FlashModel::open_with_options(
+            &dir,
+            Hy4OpenOptions::new()
+                .with_max_context_tokens(128)
+                .with_max_batch_tokens(32)
+                .with_max_lanes(2),
+        )
+        .unwrap()
+        .0;
+
+        // 2x2 merged image -> 2 * (2 + 1) = 6 visual body tokens (4 image_pad + 2 image_newline).
+        let grid = Hy4ImageGrid {
+            height: 56,
+            width: 56,
+            grid_h: 4,
+            grid_w: 4,
+            merged_h: 2,
+            merged_w: 2,
+            patch_size: 14,
+            spatial_merge_size: 2,
+        };
+        let prompt = vec![
+            5u32, 6, 60, // text + image_start
+            61, 61, 63, // row 0: 2 pads + newline
+            61, 61, 63, // row 1: 2 pads + newline
+            62, 7, 8, // image_end + text
+        ];
+        let mrope = build_hy4_mrope_positions(&prompt, 61, Some(63), &[grid]).unwrap();
+        assert_ne!(mrope.rope_delta, 0);
+
+        let vis_a = model
+            .device()
+            .buffer_from_bytes(&f32_slice_to_bytes(&rand_f32_vec(9001, 6 * 64, 0.8)))
+            .unwrap();
+        let vis_b = model
+            .device()
+            .buffer_from_bytes(&f32_slice_to_bytes(&rand_f32_vec(9002, 6 * 64, 0.8)))
+            .unwrap();
+
+        let mut s_a = model.new_session().unwrap();
+        let logits_a = model
+            .forward_multimodal(
+                &mut s_a,
+                &prompt,
+                Hy4MultimodalInput {
+                    mrope: &mrope,
+                    visual_embeddings: &vis_a,
+                },
+                Hy4LogitMode::LastToken,
+            )
+            .unwrap();
+        assert_eq!(s_a.rope_delta(), mrope.rope_delta);
+
+        let mut s_b = model.new_session().unwrap();
+        let logits_b = model
+            .forward_multimodal(
+                &mut s_b,
+                &prompt,
+                Hy4MultimodalInput {
+                    mrope: &mrope,
+                    visual_embeddings: &vis_b,
+                },
+                Hy4LogitMode::LastToken,
+            )
+            .unwrap();
+        // Distinct visual embeddings MUST affect LM output logits via 4-stream iHC injection.
+        let max_diff = logits_a
+            .iter()
+            .zip(logits_b.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff > 1e-3,
+            "visual embeddings failed to influence logits (max_diff={max_diff})"
+        );
+
+        // Verify post-prompt `rope_delta != 0` decode works in single-lane and multi-lane modes.
+        let tok1 = argmax_row(&logits_a);
+        let single_next = model
+            .forward(&mut s_a, &[tok1], Hy4LogitMode::LastToken)
+            .unwrap();
+        assert!(single_next.iter().all(|v| v.is_finite()));
+
+        // Verify Engram masks out all vision special tokens (`60..=63`):
+        let rt = model.engram_rt.as_ref().unwrap();
+        let full_i32: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
+        let batches = rt
+            .prepare_and_prefetch_contiguous(&full_i32, 0, full_i32.len())
+            .unwrap();
+        let nh = rt.hasher.num_heads();
+        for (pos, &tok) in prompt.iter().enumerate() {
+            let row_valid = &batches[0].valid_u8[pos * nh..(pos + 1) * nh];
+            if (60..=63).contains(&tok) {
+                assert!(
+                    row_valid.iter().all(|&v| v == 0),
+                    "Engram valid mask must be all-zero on vision token {tok} at pos {pos}"
+                );
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

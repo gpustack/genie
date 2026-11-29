@@ -3128,7 +3128,8 @@ impl Hy4Weights {
         })
     }
 
-    fn map_vision(
+    /// Resolve and validate `vision_tower.*` weights against [`crate::config::Hy4VisionConfig`].
+    pub fn map_vision(
         &self,
         vc: &crate::config::Hy4VisionConfig,
     ) -> Result<MappedHy4VisionWeights, WeightsError> {

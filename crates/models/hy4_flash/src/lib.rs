@@ -8,6 +8,7 @@
 
 pub mod chat;
 pub mod config;
+pub mod dfly2;
 pub mod engram;
 pub(crate) mod mmap;
 pub mod model;
@@ -31,6 +32,10 @@ pub use config::{
     DEFAULT_DFLY2_MASK_TOKEN_ID, DEFAULT_EOS_TOKEN_ID, DEFAULT_PAD_TOKEN_ID, DFLY2_MODEL_TYPE,
     MODEL_TYPE, QUANT_GROUP, QUANT_MODE,
 };
+pub use dfly2::{
+    discover_dfly2_dir, Dfly2Discovery, Dfly2DraftOptions, Dfly2DraftTree, Dfly2Drafter,
+    DEFAULT_DFLY2_EARLY_CUT, DEFAULT_DFLY2_SHORTLIST_SIZE,
+};
 pub use engram::{
     EngramBatchStats, EngramCacheStats, EngramError, EngramPrefetcher, EngramRowSource,
     EngramStore, NvmeEngramSource,
@@ -38,8 +43,9 @@ pub use engram::{
 pub use model::{
     hy4_kv_bytes_per_token, hy4_swa_fixed_bytes_per_lane, required_hy4_kernels, Hy4Checkpoint,
     Hy4FlashModel, Hy4ForwardInspection, Hy4LayerTrace, Hy4LogitMode, Hy4ModelError,
-    Hy4OpenOptions, Hy4Session, DEFAULT_ENGRAM_CACHE_ROWS, DEFAULT_HY4_MAX_BATCH_TOKENS,
-    DEFAULT_HY4_MAX_CONTEXT_TOKENS, DEFAULT_HY4_MAX_LANES,
+    Hy4MultimodalInput, Hy4OpenOptions, Hy4Session, Hy4VerifyCommit, Hy4VerifyLane,
+    DEFAULT_ENGRAM_CACHE_ROWS, DEFAULT_HY4_MAX_BATCH_TOKENS, DEFAULT_HY4_MAX_CONTEXT_TOKENS,
+    DEFAULT_HY4_MAX_LANES,
 };
 pub use vision::{
     apply_hy4_engram_vision_mask, build_hy4_engram_valid_mask, build_hy4_mrope_positions,
