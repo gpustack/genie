@@ -37,8 +37,8 @@ pub use dfly2::{
     DEFAULT_DFLY2_EARLY_CUT, DEFAULT_DFLY2_SHORTLIST_SIZE,
 };
 pub use engram::{
-    EngramBatchStats, EngramCacheStats, EngramError, EngramPrefetcher, EngramRowSource,
-    EngramStore, NvmeEngramSource,
+    EngramBatchStats, EngramCacheStats, EngramError, EngramPrefetchTicket, EngramPrefetcher,
+    EngramRowSource, EngramStore, NvmeEngramSource, DEFAULT_ENGRAM_PREAD_THREADS,
 };
 pub use model::{
     hy4_kv_bytes_per_token, hy4_swa_fixed_bytes_per_lane, required_hy4_kernels, Hy4Checkpoint,

@@ -71,16 +71,21 @@ use metal::nn::moe_pool::{
 use metal::nn::relpos_prefill::MoeTensorPrefillScratch;
 use metal::nn::{
     encode_embed_gather, encode_gdn_copy_f32_offsets, encode_linear, encode_q5_matmul_row,
-    encode_q6_matmul_row, encode_q8_matmul_row, encode_rmsnorm, ActivationFormat, Buffer, Device,
-    EmbedWeight, Encoder, GpuError, LinearParams, LinearScratch, LinearWeight, CONCAT2_F32_KERNEL,
-    GDN_COPY_F32_KERNEL, Q4_DECODE_M2_KERNELS, Q4_DECODE_PAIR_KERNELS, Q4_ROW_GROUP_KERNEL,
-    Q4_ROW_KERNEL, Q4_SKINNY_KERNELS, VISION_SCALED_RESIDUAL_ADD_KERNEL,
+    encode_q6_matmul_row, encode_q8_matmul_row, encode_q8_matmul_skinny_f16,
+    encode_q8_matmul_skinny_f16_fused2, encode_q8_matmul_skinny_f16_fused3, encode_rmsnorm,
+    encode_skinny_f32_to_f16_rowsums, encode_swiglu_f32_to_f16_rowsums, ActivationFormat, Buffer,
+    Device, EmbedWeight, Encoder, GpuError, LinearParams, LinearScratch, LinearWeight,
+    CONCAT2_F32_KERNEL, GDN_COPY_F32_KERNEL, Q4_DECODE_M2_KERNELS, Q4_DECODE_PAIR_KERNELS,
+    Q4_ROW_GROUP_KERNEL, Q4_ROW_KERNEL, Q4_SKINNY_KERNELS, Q8_SKINNY_F16_KERNELS,
+    VISION_SCALED_RESIDUAL_ADD_KERNEL,
 };
 
 use crate::config::{
     EngramStoreManifest, Hy4Config, Hy4ConfigError, Hy4LayerAttentionKind, QUANT_GROUP,
 };
-use crate::engram::{EngramCacheStats, EngramError, EngramPrefetcher, EngramStore};
+use crate::engram::{
+    EngramCacheStats, EngramError, EngramPrefetchTicket, EngramPrefetcher, EngramStore,
+};
 use crate::vision::{
     apply_hy4_engram_vision_mask, build_hy4_mrope_selector, Hy4MropePositions, Hy4VisionEncoder,
     Hy4VisionSpecialTokens, PreparedHy4Image, VisionError, HY4_VISION_KERNELS,
@@ -376,6 +381,7 @@ pub fn required_hy4_kernels() -> Vec<&'static str> {
     out.push(Q4_ROW_GROUP_KERNEL);
     out.extend_from_slice(Q4_DECODE_PAIR_KERNELS);
     out.extend_from_slice(Q4_SKINNY_KERNELS);
+    out.extend_from_slice(Q8_SKINNY_F16_KERNELS);
     out.extend_from_slice(Q4_DECODE_M2_KERNELS);
     out.push(SWIGLU_MUL_KERNEL);
     out.push("add");
@@ -609,6 +615,13 @@ impl GpuEmbed {
     }
 }
 
+fn use_apple8_q8_skinny_f16(encoder: &Encoder<'_>, rows: usize) -> bool {
+    (2..=8).contains(&rows)
+        && !encoder.supports_q8_tensor_matmul()
+        && !encoder.supports_moe_tensor_gemm()
+        && encoder.supports_q8_skinny()
+}
+
 pub(crate) enum GpuLinear2d {
     Affine {
         bits: QuantBits,
@@ -707,6 +720,62 @@ impl GpuLinear2d {
             } => packed.len() + scales.len() + biases.len(),
             Self::Bf16 { weight, .. } | Self::F32 { weight, .. } => weight.len(),
         }
+    }
+
+    pub(crate) fn as_q8_skinny_f16_parts(
+        &self,
+    ) -> Option<(&Buffer, &Buffer, &Buffer, usize, usize)> {
+        match self {
+            Self::Affine {
+                bits: QuantBits::Q8,
+                packed,
+                scales,
+                biases,
+                out_features,
+                in_features,
+            } if *out_features >= 64 && in_features.is_multiple_of(QUANT_GROUP) => {
+                Some((packed, scales, biases, *out_features, *in_features))
+            }
+            _ => None,
+        }
+    }
+
+    fn encode_with_ws(
+        &self,
+        encoder: &Encoder<'_>,
+        rows: usize,
+        x_f32: &Buffer,
+        out_f32: &Buffer,
+        ws: &Hy4ForwardWorkspace,
+    ) -> Result<(), GpuError> {
+        if use_apple8_q8_skinny_f16(encoder, rows) {
+            if let Some((packed, scales, biases, out_features, in_features)) =
+                self.as_q8_skinny_f16_parts()
+            {
+                encode_skinny_f32_to_f16_rowsums(
+                    encoder,
+                    rows,
+                    in_features,
+                    x_f32,
+                    &ws.act_half,
+                    &ws.skinny_row_sums,
+                )?;
+                return encode_q8_matmul_skinny_f16(
+                    encoder,
+                    rows,
+                    out_features,
+                    in_features,
+                    &ws.act_half,
+                    &ws.skinny_row_sums,
+                    packed,
+                    scales,
+                    biases,
+                    Some(&ws.q8_ks4_partials),
+                    out_f32,
+                );
+            }
+        }
+        self.encode(encoder, rows, x_f32, out_f32, Some(&ws.act_half))
     }
 
     pub(crate) fn encode(
@@ -2154,6 +2223,7 @@ struct PreparedEngramModuleBatch {
     resolved_layer_idx: usize,
     row_ids: Vec<u64>,
     valid_u8: Vec<u8>,
+    prefetch_ticket: Option<EngramPrefetchTicket>,
 }
 
 struct Hy4EngramRuntime {
@@ -2266,14 +2336,15 @@ impl Hy4EngramRuntime {
                 &mut valid_u8,
             )?;
             self.mask_vision_i32_tokens(&mut valid_u8, num_heads, &full_tokens[start..end])?;
-            let mut dedup = row_ids.clone();
-            dedup.sort_unstable();
-            dedup.dedup();
-            let _ = self.prefetcher.prefetch_rows(resolved_layer_idx, dedup);
+            let prefetch_ticket = self
+                .prefetcher
+                .prefetch_rows_ticket(resolved_layer_idx, &row_ids)
+                .ok();
             batches.push(PreparedEngramModuleBatch {
                 resolved_layer_idx,
                 row_ids,
                 valid_u8,
+                prefetch_ticket,
             });
         }
         Ok(batches)
@@ -2301,14 +2372,15 @@ impl Hy4EngramRuntime {
                     .hash_tokens(mod_idx, &mini_seq, 2, 3, r_slice, v_slice)?;
                 self.mask_vision_i32_tokens(v_slice, num_heads, &mini_seq[2..3])?;
             }
-            let mut dedup = row_ids.clone();
-            dedup.sort_unstable();
-            dedup.dedup();
-            let _ = self.prefetcher.prefetch_rows(resolved_layer_idx, dedup);
+            let prefetch_ticket = self
+                .prefetcher
+                .prefetch_rows_ticket(resolved_layer_idx, &row_ids)
+                .ok();
             batches.push(PreparedEngramModuleBatch {
                 resolved_layer_idx,
                 row_ids,
                 valid_u8,
+                prefetch_ticket,
             });
         }
         Ok(batches)
@@ -2344,14 +2416,15 @@ impl Hy4EngramRuntime {
                 tree_tokens,
                 &self.vision_special,
             )?;
-            let mut dedup = row_ids.clone();
-            dedup.sort_unstable();
-            dedup.dedup();
-            let _ = self.prefetcher.prefetch_rows(resolved_layer_idx, dedup);
+            let prefetch_ticket = self
+                .prefetcher
+                .prefetch_rows_ticket(resolved_layer_idx, &row_ids)
+                .ok();
             batches.push(PreparedEngramModuleBatch {
                 resolved_layer_idx,
                 row_ids,
                 valid_u8,
+                prefetch_ticket,
             });
         }
         Ok(batches)
@@ -2391,14 +2464,15 @@ impl Hy4EngramRuntime {
                 )?;
                 row_off += count;
             }
-            let mut dedup = row_ids.clone();
-            dedup.sort_unstable();
-            dedup.dedup();
-            let _ = self.prefetcher.prefetch_rows(resolved_layer_idx, dedup);
+            let prefetch_ticket = self
+                .prefetcher
+                .prefetch_rows_ticket(resolved_layer_idx, &row_ids)
+                .ok();
             batches.push(PreparedEngramModuleBatch {
                 resolved_layer_idx,
                 row_ids,
                 valid_u8,
+                prefetch_ticket,
             });
         }
         Ok(batches)
@@ -2601,6 +2675,8 @@ struct Hy4ForwardWorkspace {
     post: Buffer,
     normed: Buffer,
     act_half: Buffer,
+    skinny_row_sums: Buffer,
+    q8_ks4_partials: Buffer,
     q_a: Buffer,
     qr: Buffer,
     q_b: Buffer,
@@ -2664,11 +2740,16 @@ impl Hy4ForwardWorkspace {
         let qk_dim = tc.qk_nope_head_dim + tc.qk_rope_head_dim;
         let kv_row = tc.kv_lora_rank + tc.qk_rope_head_dim;
         let max_v_total = max_heads * tc.v_head_dim;
+        let engram_heads = tc.engram_num_orders() * tc.engram_n_head_per_ngram.unwrap_or(8);
+        let engram_in = tc.engram_num_orders() * tc.engram_n_embed_per_ngram.unwrap_or(768);
         let max_in_features = h
             .max(max_v_total)
             .max(tc.intermediate_size)
             .max(tc.latent_expert_dim())
-            .max(tc.moe_intermediate_size);
+            .max(tc.moe_intermediate_size)
+            .max(engram_in)
+            .max(tc.q_lora_rank)
+            .max(DSA_IDX_DIM);
 
         let idx_heads = tc.indexer_num_heads();
         let idx_topk = tc.indexer_topk().max(16);
@@ -2680,9 +2761,6 @@ impl Hy4ForwardWorkspace {
         let latent_dim = tc.latent_expert_dim();
         let moe_inter = tc.moe_intermediate_size;
         let shared_inter = tc.moe_intermediate_size * tc.n_shared_experts.max(1);
-
-        let engram_heads = tc.engram_num_orders() * tc.engram_n_head_per_ngram.unwrap_or(8);
-        let engram_in = tc.engram_num_orders() * tc.engram_n_embed_per_ngram.unwrap_or(768);
 
         let mut engram_raw_slots = Vec::with_capacity(engram_module_count);
         let mut engram_valid_slots = Vec::with_capacity(engram_module_count);
@@ -2733,6 +2811,11 @@ impl Hy4ForwardWorkspace {
                     + max_in_features.div_ceil(QUANT_GROUP) * 16 * size_of::<f32>()
                     + 4096,
             )?,
+            skinny_row_sums: device.buffer_untracked(
+                (max_in_features.div_ceil(QUANT_GROUP) * 16 * size_of::<f32>()).max(64),
+            )?,
+            q8_ks4_partials: device
+                .buffer_untracked((4 * 8 * h.max(4096) * size_of::<f32>()).max(64))?,
             q_a: device.buffer_untracked(max_tokens * tc.q_lora_rank * 4)?,
             qr: device.buffer_untracked(max_tokens * tc.q_lora_rank * 4)?,
             q_b: device.buffer_untracked(max_tokens * max_heads * qk_dim * 4)?,
@@ -4441,6 +4524,13 @@ impl Hy4FlashModel {
 
         for l in 0..self.trunk.layers.len() {
             if let Some(eng_mod_idx) = self.trunk.layers[l].engram.as_ref().map(|e| e.module_idx) {
+                if total_rows <= MAX_MOE_INDIRECT_GEMV_TOKENS
+                    && self.moe_stream.is_none()
+                    && l > 0
+                    && eng_mod_idx <= 1
+                {
+                    enc.flush_nonblocking()?;
+                }
                 let rt = self.engram_rt.as_mut().ok_or_else(|| {
                     Hy4ModelError::InvalidState("missing Engram runtime".to_string())
                 })?;
@@ -4713,6 +4803,13 @@ impl Hy4FlashModel {
         for l in 0..self.trunk.layers.len() {
             // 1. Optional Engram at layer start (`layers.{1, 11, 21, 31}`):
             if let Some(eng_mod_idx) = self.trunk.layers[l].engram.as_ref().map(|e| e.module_idx) {
+                if batch <= MAX_MOE_INDIRECT_GEMV_TOKENS
+                    && self.moe_stream.is_none()
+                    && l > 0
+                    && eng_mod_idx <= 1
+                {
+                    enc.flush_nonblocking()?;
+                }
                 let rt = self.engram_rt.as_mut().ok_or_else(|| {
                     Hy4ModelError::InvalidState("missing Engram runtime".to_string())
                 })?;
@@ -4988,6 +5085,13 @@ impl Hy4FlashModel {
 
         for l in 0..self.trunk.layers.len() {
             if let Some(eng_mod_idx) = self.trunk.layers[l].engram.as_ref().map(|e| e.module_idx) {
+                if num_lanes <= MAX_MOE_INDIRECT_GEMV_TOKENS
+                    && self.moe_stream.is_none()
+                    && l > 0
+                    && eng_mod_idx <= 1
+                {
+                    enc.flush_nonblocking()?;
+                }
                 let rt = self.engram_rt.as_mut().ok_or_else(|| {
                     Hy4ModelError::InvalidState("missing Engram runtime".to_string())
                 })?;
@@ -5290,11 +5394,15 @@ impl Hy4GpuTrunk {
         if rt.raw_bf16_scratch.len() < needed_bytes {
             rt.raw_bf16_scratch.resize(needed_bytes, 0);
         }
-        rt.store.fetch_rows_into(
-            prepared.resolved_layer_idx,
-            &prepared.row_ids,
-            &mut rt.raw_bf16_scratch[..needed_bytes],
-        )?;
+        if let Some(ticket) = &prepared.prefetch_ticket {
+            ticket.scatter_into(&prepared.row_ids, &mut rt.raw_bf16_scratch[..needed_bytes])?;
+        } else {
+            rt.store.fetch_rows_into(
+                prepared.resolved_layer_idx,
+                &prepared.row_ids,
+                &mut rt.raw_bf16_scratch[..needed_bytes],
+            )?;
+        }
 
         ws.engram_raw_slots[eng_mod_idx].write_range(0, &rt.raw_bf16_scratch[..needed_bytes])?;
         ws.engram_valid_slots[eng_mod_idx].write_range(0, &prepared.valid_u8)?;
@@ -5310,22 +5418,100 @@ impl Hy4GpuTrunk {
             &ws.engram_normed,
         )?;
 
-        for s in 0..IHC_NUM_STREAMS {
-            eng.key_projs[s].encode(
-                enc,
-                batch,
-                &ws.engram_normed,
-                &ws.engram_keys[s],
-                Some(&ws.act_half),
-            )?;
+        let used_apple8_engram = if use_apple8_q8_skinny_f16(enc, batch) {
+            if let (
+                Some((p0, s0, b0, o0, k0)),
+                Some((p1, s1, b1, o1, k1)),
+                Some((p2, s2, b2, o2, k2)),
+                Some((p3, s3, b3, o3, k3)),
+                Some((pv, sv, bv, ov, kv)),
+            ) = (
+                eng.key_projs[0].as_q8_skinny_f16_parts(),
+                eng.key_projs[1].as_q8_skinny_f16_parts(),
+                eng.key_projs[2].as_q8_skinny_f16_parts(),
+                eng.key_projs[3].as_q8_skinny_f16_parts(),
+                eng.value_proj.as_q8_skinny_f16_parts(),
+            ) {
+                if k0 == k1
+                    && k0 == k2
+                    && k0 == k3
+                    && k0 == kv
+                    && o0 <= 4096
+                    && o1 <= 4096
+                    && o2 <= 4096
+                    && o3 <= 4096
+                    && ov <= 4096
+                {
+                    encode_skinny_f32_to_f16_rowsums(
+                        enc,
+                        batch,
+                        k0,
+                        &ws.engram_normed,
+                        &ws.act_half,
+                        &ws.skinny_row_sums,
+                    )?;
+                    encode_q8_matmul_skinny_f16_fused3(
+                        enc,
+                        batch,
+                        o0,
+                        o1,
+                        o2,
+                        k0,
+                        &ws.act_half,
+                        &ws.skinny_row_sums,
+                        p0,
+                        s0,
+                        b0,
+                        &ws.engram_keys[0],
+                        p1,
+                        s1,
+                        b1,
+                        &ws.engram_keys[1],
+                        p2,
+                        s2,
+                        b2,
+                        &ws.engram_keys[2],
+                    )?;
+                    encode_q8_matmul_skinny_f16_fused2(
+                        enc,
+                        batch,
+                        o3,
+                        ov,
+                        k0,
+                        &ws.act_half,
+                        &ws.skinny_row_sums,
+                        p3,
+                        s3,
+                        b3,
+                        &ws.engram_keys[3],
+                        pv,
+                        sv,
+                        bv,
+                        &ws.engram_val,
+                    )?;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !used_apple8_engram {
+            for s in 0..IHC_NUM_STREAMS {
+                eng.key_projs[s].encode_with_ws(
+                    enc,
+                    batch,
+                    &ws.engram_normed,
+                    &ws.engram_keys[s],
+                    ws,
+                )?;
+            }
+            eng.value_proj
+                .encode_with_ws(enc, batch, &ws.engram_normed, &ws.engram_val, ws)?;
         }
-        eng.value_proj.encode(
-            enc,
-            batch,
-            &ws.engram_normed,
-            &ws.engram_val,
-            Some(&ws.act_half),
-        )?;
 
         let gate_shape = NgramGateShape::new(
             batch,
@@ -5431,6 +5617,301 @@ impl Hy4GpuTrunk {
         Ok(())
     }
 
+    /// Encode the shared `ws.normed` and `ws.qr` projections of an attention sublayer.
+    ///
+    /// Returns `(normed_fused_done, qr_fused_done)`: when `true` (Apple8 `2 <= rows <= 8`
+    /// `Q8G64`), `q_a_proj`, `kv_a_proj_with_mqa`, `linear_gate` (and `token_key_projection`
+    /// when `dsa_idx_active`) were already computed from a single `ws.normed -> (act_half,
+    /// skinny_row_sums)` conversion, and `q_b_proj` (plus `query_projection` when
+    /// `dsa_sparse_active`) was computed from a single `ws.qr` conversion. When `false`,
+    /// callers execute the original projection sequence unchanged.
+    fn try_encode_apple8_attention_pre(
+        &self,
+        enc: &Encoder<'_>,
+        ws: &Hy4ForwardWorkspace,
+        layer_idx: usize,
+        rows: usize,
+        dsa_idx_active: bool,
+        dsa_sparse_active: bool,
+    ) -> Result<(bool, bool), Hy4ModelError> {
+        if !use_apple8_q8_skinny_f16(enc, rows) {
+            return Ok((false, false));
+        }
+        let tc = &self.config.text;
+        let attn = &self.layers[layer_idx].self_attn;
+        let rms_eps = tc.rms_norm_eps;
+
+        let normed_done = match (
+            attn.q_a_proj.as_q8_skinny_f16_parts(),
+            attn.kv_a_proj_with_mqa.as_q8_skinny_f16_parts(),
+            attn.linear_gate.as_q8_skinny_f16_parts(),
+        ) {
+            (
+                Some((p_qa, s_qa, b_qa, o_qa, k_qa)),
+                Some((p_kv, s_kv, b_kv, o_kv, k_kv)),
+                Some((p_lg, s_lg, b_lg, o_lg, k_lg)),
+            ) if k_qa == k_kv && k_qa == k_lg && o_qa <= 4096 && o_kv <= 4096 => {
+                if dsa_idx_active {
+                    if let Some((p_tk, s_tk, b_tk, o_tk, k_tk)) = attn
+                        .indexer
+                        .as_ref()
+                        .and_then(|idxr| idxr.token_key_projection.as_q8_skinny_f16_parts())
+                    {
+                        if k_tk == k_qa && o_tk <= 4096 {
+                            encode_skinny_f32_to_f16_rowsums(
+                                enc,
+                                rows,
+                                k_qa,
+                                &ws.normed,
+                                &ws.act_half,
+                                &ws.skinny_row_sums,
+                            )?;
+                            encode_q8_matmul_skinny_f16_fused3(
+                                enc,
+                                rows,
+                                o_qa,
+                                o_kv,
+                                o_tk,
+                                k_qa,
+                                &ws.act_half,
+                                &ws.skinny_row_sums,
+                                p_qa,
+                                s_qa,
+                                b_qa,
+                                &ws.q_a,
+                                p_kv,
+                                s_kv,
+                                b_kv,
+                                &ws.kv_a,
+                                p_tk,
+                                s_tk,
+                                b_tk,
+                                &ws.dsa_ik_raw,
+                            )?;
+                            encode_q8_matmul_skinny_f16(
+                                enc,
+                                rows,
+                                o_lg,
+                                k_lg,
+                                &ws.act_half,
+                                &ws.skinny_row_sums,
+                                p_lg,
+                                s_lg,
+                                b_lg,
+                                Some(&ws.q8_ks4_partials),
+                                &ws.attn_gate,
+                            )?;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    encode_skinny_f32_to_f16_rowsums(
+                        enc,
+                        rows,
+                        k_qa,
+                        &ws.normed,
+                        &ws.act_half,
+                        &ws.skinny_row_sums,
+                    )?;
+                    if o_lg <= 4096 {
+                        encode_q8_matmul_skinny_f16_fused3(
+                            enc,
+                            rows,
+                            o_qa,
+                            o_kv,
+                            o_lg,
+                            k_qa,
+                            &ws.act_half,
+                            &ws.skinny_row_sums,
+                            p_qa,
+                            s_qa,
+                            b_qa,
+                            &ws.q_a,
+                            p_kv,
+                            s_kv,
+                            b_kv,
+                            &ws.kv_a,
+                            p_lg,
+                            s_lg,
+                            b_lg,
+                            &ws.attn_gate,
+                        )?;
+                    } else {
+                        encode_q8_matmul_skinny_f16_fused2(
+                            enc,
+                            rows,
+                            o_qa,
+                            o_kv,
+                            k_qa,
+                            &ws.act_half,
+                            &ws.skinny_row_sums,
+                            p_qa,
+                            s_qa,
+                            b_qa,
+                            &ws.q_a,
+                            p_kv,
+                            s_kv,
+                            b_kv,
+                            &ws.kv_a,
+                        )?;
+                        encode_q8_matmul_skinny_f16(
+                            enc,
+                            rows,
+                            o_lg,
+                            k_lg,
+                            &ws.act_half,
+                            &ws.skinny_row_sums,
+                            p_lg,
+                            s_lg,
+                            b_lg,
+                            Some(&ws.q8_ks4_partials),
+                            &ws.attn_gate,
+                        )?;
+                    }
+                    true
+                }
+            }
+            _ => false,
+        };
+
+        if !normed_done {
+            return Ok((false, false));
+        }
+
+        encode_rmsnorm(
+            enc,
+            &ws.q_a,
+            &attn.q_a_layernorm,
+            &ws.qr,
+            tc.q_lora_rank,
+            rows,
+            rms_eps,
+        )?;
+
+        let qr_done =
+            if let Some((p_qb, s_qb, b_qb, o_qb, k_qb)) = attn.q_b_proj.as_q8_skinny_f16_parts() {
+                encode_skinny_f32_to_f16_rowsums(
+                    enc,
+                    rows,
+                    k_qb,
+                    &ws.qr,
+                    &ws.act_half,
+                    &ws.skinny_row_sums,
+                )?;
+                if dsa_sparse_active {
+                    if let Some((p_iq, s_iq, b_iq, o_iq, k_iq)) = attn
+                        .indexer
+                        .as_ref()
+                        .and_then(|idxr| idxr.query_projection.as_q8_skinny_f16_parts())
+                    {
+                        if k_iq == k_qb && (k_qb < 2048 || (o_qb <= 4096 && o_iq <= 4096)) {
+                            encode_q8_matmul_skinny_f16_fused2(
+                                enc,
+                                rows,
+                                o_qb,
+                                o_iq,
+                                k_qb,
+                                &ws.act_half,
+                                &ws.skinny_row_sums,
+                                p_qb,
+                                s_qb,
+                                b_qb,
+                                &ws.q_b,
+                                p_iq,
+                                s_iq,
+                                b_iq,
+                                &ws.dsa_iq_f32,
+                            )?;
+                            true
+                        } else if k_iq == k_qb {
+                            encode_q8_matmul_skinny_f16(
+                                enc,
+                                rows,
+                                o_qb,
+                                k_qb,
+                                &ws.act_half,
+                                &ws.skinny_row_sums,
+                                p_qb,
+                                s_qb,
+                                b_qb,
+                                Some(&ws.q8_ks4_partials),
+                                &ws.q_b,
+                            )?;
+                            encode_q8_matmul_skinny_f16(
+                                enc,
+                                rows,
+                                o_iq,
+                                k_iq,
+                                &ws.act_half,
+                                &ws.skinny_row_sums,
+                                p_iq,
+                                s_iq,
+                                b_iq,
+                                Some(&ws.q8_ks4_partials),
+                                &ws.dsa_iq_f32,
+                            )?;
+                            true
+                        } else {
+                            encode_q8_matmul_skinny_f16(
+                                enc,
+                                rows,
+                                o_qb,
+                                k_qb,
+                                &ws.act_half,
+                                &ws.skinny_row_sums,
+                                p_qb,
+                                s_qb,
+                                b_qb,
+                                Some(&ws.q8_ks4_partials),
+                                &ws.q_b,
+                            )?;
+                            false
+                        }
+                    } else {
+                        encode_q8_matmul_skinny_f16(
+                            enc,
+                            rows,
+                            o_qb,
+                            k_qb,
+                            &ws.act_half,
+                            &ws.skinny_row_sums,
+                            p_qb,
+                            s_qb,
+                            b_qb,
+                            Some(&ws.q8_ks4_partials),
+                            &ws.q_b,
+                        )?;
+                        false
+                    }
+                } else {
+                    encode_q8_matmul_skinny_f16(
+                        enc,
+                        rows,
+                        o_qb,
+                        k_qb,
+                        &ws.act_half,
+                        &ws.skinny_row_sums,
+                        p_qb,
+                        s_qb,
+                        b_qb,
+                        Some(&ws.q8_ks4_partials),
+                        &ws.q_b,
+                    )?;
+                    true
+                }
+            } else {
+                attn.q_b_proj
+                    .encode(enc, rows, &ws.qr, &ws.q_b, Some(&ws.act_half))?;
+                false
+            };
+
+        Ok((true, qr_done))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn encode_attention_contiguous(
         &self,
@@ -5455,21 +5936,51 @@ impl Hy4GpuTrunk {
         let qk_rope = tc.qk_rope_head_dim;
         let v_head_dim = tc.v_head_dim;
 
-        attn.q_a_proj
-            .encode(enc, batch, &ws.normed, &ws.q_a, Some(&ws.act_half))?;
-        encode_rmsnorm(
+        let (dsa_idx_active, dsa_sparse_active) = match (&session.layers[layer_idx], &attn.indexer)
+        {
+            (
+                SessionLayerCache::Dsa {
+                    ivg_cache: Some(_),
+                    pooled_cache: Some(_),
+                    ..
+                },
+                Some(idxr),
+            ) => {
+                let max_grp = if let Some(tree_spec) = tree {
+                    (p0 + tree_spec.max_depth()) / DSA_POOL_RATIO
+                } else {
+                    (p0 + batch - 1) / DSA_POOL_RATIO
+                };
+                (true, max_grp > idxr.top_pools)
+            }
+            _ => (false, false),
+        };
+
+        let (normed_fused, qr_fused) = self.try_encode_apple8_attention_pre(
             enc,
-            &ws.q_a,
-            &attn.q_a_layernorm,
-            &ws.qr,
-            tc.q_lora_rank,
+            ws,
+            layer_idx,
             batch,
-            rms_eps,
+            dsa_idx_active,
+            dsa_sparse_active,
         )?;
-        attn.q_b_proj
-            .encode(enc, batch, &ws.qr, &ws.q_b, Some(&ws.act_half))?;
-        attn.kv_a_proj_with_mqa
-            .encode(enc, batch, &ws.normed, &ws.kv_a, Some(&ws.act_half))?;
+        if !normed_fused {
+            attn.q_a_proj
+                .encode_with_ws(enc, batch, &ws.normed, &ws.q_a, ws)?;
+            encode_rmsnorm(
+                enc,
+                &ws.q_a,
+                &attn.q_a_layernorm,
+                &ws.qr,
+                tc.q_lora_rank,
+                batch,
+                rms_eps,
+            )?;
+            attn.q_b_proj
+                .encode_with_ws(enc, batch, &ws.qr, &ws.q_b, ws)?;
+            attn.kv_a_proj_with_mqa
+                .encode_with_ws(enc, batch, &ws.normed, &ws.kv_a, ws)?;
+        }
 
         let splitk_ws = (batch <= 8).then_some(&ws.mla_splitk);
 
@@ -5659,13 +6170,15 @@ impl Hy4GpuTrunk {
                 let use_sparse = if let (Some(idxr), Some(ivg), Some(pooled)) =
                     (&attn.indexer, ivg_cache.as_ref(), pooled_cache.as_ref())
                 {
-                    idxr.token_key_projection.encode(
-                        enc,
-                        batch,
-                        &ws.normed,
-                        &ws.dsa_ik_raw,
-                        Some(&ws.act_half),
-                    )?;
+                    if !normed_fused {
+                        idxr.token_key_projection.encode_with_ws(
+                            enc,
+                            batch,
+                            &ws.normed,
+                            &ws.dsa_ik_raw,
+                            ws,
+                        )?;
+                    }
                     encode_rmsnorm(
                         enc,
                         &ws.dsa_ik_raw,
@@ -5675,20 +6188,10 @@ impl Hy4GpuTrunk {
                         batch,
                         rms_eps,
                     )?;
-                    idxr.key_value_projection.encode(
-                        enc,
-                        batch,
-                        &ws.dsa_ik,
-                        &ws.dsa_iv,
-                        Some(&ws.act_half),
-                    )?;
-                    idxr.key_gate_projection.encode(
-                        enc,
-                        batch,
-                        &ws.dsa_ik,
-                        &ws.dsa_ig,
-                        Some(&ws.act_half),
-                    )?;
+                    idxr.key_value_projection
+                        .encode_with_ws(enc, batch, &ws.dsa_ik, &ws.dsa_iv, ws)?;
+                    idxr.key_gate_projection
+                        .encode_with_ws(enc, batch, &ws.dsa_ik, &ws.dsa_ig, ws)?;
                     encode_dsa_idx_store(
                         enc,
                         DsaStoreShape::contiguous(batch, p0, 0)?,
@@ -5737,13 +6240,15 @@ impl Hy4GpuTrunk {
                         (p0 + batch - 1) / DSA_POOL_RATIO
                     };
                     if max_grp > idxr.top_pools {
-                        idxr.query_projection.encode(
-                            enc,
-                            batch,
-                            &ws.qr,
-                            &ws.dsa_iq_f32,
-                            Some(&ws.act_half),
-                        )?;
+                        if !qr_fused {
+                            idxr.query_projection.encode_with_ws(
+                                enc,
+                                batch,
+                                &ws.qr,
+                                &ws.dsa_iq_f32,
+                                ws,
+                            )?;
+                        }
                         idxr.head_weight_projection.encode(
                             enc,
                             batch,
@@ -5920,8 +6425,10 @@ impl Hy4GpuTrunk {
             }
         }
 
-        attn.linear_gate
-            .encode(enc, batch, &ws.normed, &ws.attn_gate, Some(&ws.act_half))?;
+        if !normed_fused {
+            attn.linear_gate
+                .encode_with_ws(enc, batch, &ws.normed, &ws.attn_gate, ws)?;
+        }
         encode_mla_vup_gate(
             enc,
             MlaVupGateShape::contiguous(batch, nh, kv_lora, v_head_dim)?,
@@ -5931,7 +6438,7 @@ impl Hy4GpuTrunk {
             &ws.attn_vup,
         )?;
         attn.o_proj
-            .encode(enc, batch, &ws.attn_vup, &ws.sub_raw, Some(&ws.act_half))?;
+            .encode_with_ws(enc, batch, &ws.attn_vup, &ws.sub_raw, ws)?;
         if let Some(ppn) = &attn.post_proj_norm {
             encode_rmsnorm(
                 enc,
@@ -6464,40 +6971,47 @@ impl Hy4GpuTrunk {
         layer_idx: usize,
         total_rows: usize,
         any_sparse: bool,
-    ) -> Result<(), Hy4ModelError> {
+    ) -> Result<bool, Hy4ModelError> {
         let tc = &self.config.text;
         let attn = &self.layers[layer_idx].self_attn;
         let rms_eps = tc.rms_norm_eps;
 
-        attn.q_a_proj
-            .encode(enc, total_rows, &ws.normed, &ws.q_a, Some(&ws.act_half))?;
-        encode_rmsnorm(
+        let (normed_fused, qr_fused) = self.try_encode_apple8_attention_pre(
             enc,
-            &ws.q_a,
-            &attn.q_a_layernorm,
-            &ws.qr,
-            tc.q_lora_rank,
+            ws,
+            layer_idx,
             total_rows,
-            rms_eps,
+            attn.indexer.is_some(),
+            any_sparse,
         )?;
-        attn.q_b_proj
-            .encode(enc, total_rows, &ws.qr, &ws.q_b, Some(&ws.act_half))?;
-        attn.kv_a_proj_with_mqa.encode(
-            enc,
-            total_rows,
-            &ws.normed,
-            &ws.kv_a,
-            Some(&ws.act_half),
-        )?;
+        if !normed_fused {
+            attn.q_a_proj
+                .encode_with_ws(enc, total_rows, &ws.normed, &ws.q_a, ws)?;
+            encode_rmsnorm(
+                enc,
+                &ws.q_a,
+                &attn.q_a_layernorm,
+                &ws.qr,
+                tc.q_lora_rank,
+                total_rows,
+                rms_eps,
+            )?;
+            attn.q_b_proj
+                .encode_with_ws(enc, total_rows, &ws.qr, &ws.q_b, ws)?;
+            attn.kv_a_proj_with_mqa
+                .encode_with_ws(enc, total_rows, &ws.normed, &ws.kv_a, ws)?;
+        }
 
         if let Some(idxr) = &attn.indexer {
-            idxr.token_key_projection.encode(
-                enc,
-                total_rows,
-                &ws.normed,
-                &ws.dsa_ik_raw,
-                Some(&ws.act_half),
-            )?;
+            if !normed_fused {
+                idxr.token_key_projection.encode_with_ws(
+                    enc,
+                    total_rows,
+                    &ws.normed,
+                    &ws.dsa_ik_raw,
+                    ws,
+                )?;
+            }
             encode_rmsnorm(
                 enc,
                 &ws.dsa_ik_raw,
@@ -6507,28 +7021,20 @@ impl Hy4GpuTrunk {
                 total_rows,
                 rms_eps,
             )?;
-            idxr.key_value_projection.encode(
-                enc,
-                total_rows,
-                &ws.dsa_ik,
-                &ws.dsa_iv,
-                Some(&ws.act_half),
-            )?;
-            idxr.key_gate_projection.encode(
-                enc,
-                total_rows,
-                &ws.dsa_ik,
-                &ws.dsa_ig,
-                Some(&ws.act_half),
-            )?;
+            idxr.key_value_projection
+                .encode_with_ws(enc, total_rows, &ws.dsa_ik, &ws.dsa_iv, ws)?;
+            idxr.key_gate_projection
+                .encode_with_ws(enc, total_rows, &ws.dsa_ik, &ws.dsa_ig, ws)?;
             if any_sparse {
-                idxr.query_projection.encode(
-                    enc,
-                    total_rows,
-                    &ws.qr,
-                    &ws.dsa_iq_f32,
-                    Some(&ws.act_half),
-                )?;
+                if !qr_fused {
+                    idxr.query_projection.encode_with_ws(
+                        enc,
+                        total_rows,
+                        &ws.qr,
+                        &ws.dsa_iq_f32,
+                        ws,
+                    )?;
+                }
                 idxr.head_weight_projection.encode(
                     enc,
                     total_rows,
@@ -6538,7 +7044,7 @@ impl Hy4GpuTrunk {
                 )?;
             }
         }
-        Ok(())
+        Ok(normed_fused)
     }
 
     fn encode_attention_batched_post(
@@ -6547,6 +7053,7 @@ impl Hy4GpuTrunk {
         ws: &Hy4ForwardWorkspace,
         layer_idx: usize,
         total_rows: usize,
+        normed_fused: bool,
     ) -> Result<(), Hy4ModelError> {
         let tc = &self.config.text;
         let attn = &self.layers[layer_idx].self_attn;
@@ -6555,13 +7062,10 @@ impl Hy4GpuTrunk {
         let kv_lora = tc.kv_lora_rank;
         let v_head_dim = tc.v_head_dim;
 
-        attn.linear_gate.encode(
-            enc,
-            total_rows,
-            &ws.normed,
-            &ws.attn_gate,
-            Some(&ws.act_half),
-        )?;
+        if !normed_fused {
+            attn.linear_gate
+                .encode_with_ws(enc, total_rows, &ws.normed, &ws.attn_gate, ws)?;
+        }
         encode_mla_vup_gate(
             enc,
             MlaVupGateShape::contiguous(total_rows, nh, kv_lora, v_head_dim)?,
@@ -6570,13 +7074,8 @@ impl Hy4GpuTrunk {
             &ws.attn_gate,
             &ws.attn_vup,
         )?;
-        attn.o_proj.encode(
-            enc,
-            total_rows,
-            &ws.attn_vup,
-            &ws.sub_raw,
-            Some(&ws.act_half),
-        )?;
+        attn.o_proj
+            .encode_with_ws(enc, total_rows, &ws.attn_vup, &ws.sub_raw, ws)?;
         if let Some(ppn) = &attn.post_proj_norm {
             encode_rmsnorm(
                 enc,
@@ -6618,7 +7117,8 @@ impl Hy4GpuTrunk {
                     .iter()
                     .any(|(s, _)| (s.pos / DSA_POOL_RATIO) > idxr.top_pools)
             });
-        self.encode_attention_batched_pre(enc, ws, layer_idx, num_lanes, any_sparse)?;
+        let normed_fused =
+            self.encode_attention_batched_pre(enc, ws, layer_idx, num_lanes, any_sparse)?;
         for (b, (sess, _)) in lanes.iter_mut().enumerate() {
             self.encode_attention_per_lane_slice(
                 enc,
@@ -6633,7 +7133,7 @@ impl Hy4GpuTrunk {
                 attn_scale,
             )?;
         }
-        self.encode_attention_batched_post(enc, ws, layer_idx, num_lanes)
+        self.encode_attention_batched_post(enc, ws, layer_idx, num_lanes, normed_fused)
     }
 
     /// Multi-lane speculative Tree-8 verification attention across `lanes` (`total_rows` batched
@@ -6667,7 +7167,8 @@ impl Hy4GpuTrunk {
                         max_grp > idxr.top_pools
                     })
             });
-        self.encode_attention_batched_pre(enc, ws, layer_idx, total_rows, any_sparse)?;
+        let normed_fused =
+            self.encode_attention_batched_pre(enc, ws, layer_idx, total_rows, any_sparse)?;
         for (li, lane) in lanes.iter_mut().enumerate() {
             let (row_off, n, tree) = lane_specs[li];
             self.encode_attention_per_lane_slice(
@@ -6683,7 +7184,7 @@ impl Hy4GpuTrunk {
                 attn_scale,
             )?;
         }
-        self.encode_attention_batched_post(enc, ws, layer_idx, total_rows)
+        self.encode_attention_batched_post(enc, ws, layer_idx, total_rows, normed_fused)
     }
 
     fn encode_swiglu_mul(
@@ -6712,32 +7213,134 @@ impl Hy4GpuTrunk {
         let h = tc.hidden_size;
         let rms_eps = tc.rms_norm_eps;
 
+        let mut shared_gate_up_done = false;
         let streamed_pool_idx = match &self.layers[layer_idx].mlp {
             GpuMlp::Dense(dense) => {
-                dense.gate_proj.encode(
-                    enc,
-                    batch,
-                    &ws.normed,
-                    &ws.dense_gate,
-                    Some(&ws.act_half),
-                )?;
-                dense
-                    .up_proj
-                    .encode(enc, batch, &ws.normed, &ws.dense_up, Some(&ws.act_half))?;
-                Self::encode_swiglu_mul(
-                    enc,
-                    &ws.dense_gate,
-                    &ws.dense_up,
-                    &ws.dense_act,
-                    batch * dense.intermediate_size,
-                )?;
-                dense.down_proj.encode(
-                    enc,
-                    batch,
-                    &ws.dense_act,
-                    &ws.sub_raw,
-                    Some(&ws.act_half),
-                )?;
+                let mut dense_gu_done = false;
+                if use_apple8_q8_skinny_f16(enc, batch) {
+                    if let (Some((pg, sg, bg, og, kg)), Some((pu, su, bu, ou, ku))) = (
+                        dense.gate_proj.as_q8_skinny_f16_parts(),
+                        dense.up_proj.as_q8_skinny_f16_parts(),
+                    ) {
+                        if kg == ku {
+                            encode_skinny_f32_to_f16_rowsums(
+                                enc,
+                                batch,
+                                kg,
+                                &ws.normed,
+                                &ws.act_half,
+                                &ws.skinny_row_sums,
+                            )?;
+                            if og <= 4096 && ou <= 4096 {
+                                encode_q8_matmul_skinny_f16_fused2(
+                                    enc,
+                                    batch,
+                                    og,
+                                    ou,
+                                    kg,
+                                    &ws.act_half,
+                                    &ws.skinny_row_sums,
+                                    pg,
+                                    sg,
+                                    bg,
+                                    &ws.dense_gate,
+                                    pu,
+                                    su,
+                                    bu,
+                                    &ws.dense_up,
+                                )?;
+                            } else {
+                                encode_q8_matmul_skinny_f16(
+                                    enc,
+                                    batch,
+                                    og,
+                                    kg,
+                                    &ws.act_half,
+                                    &ws.skinny_row_sums,
+                                    pg,
+                                    sg,
+                                    bg,
+                                    Some(&ws.q8_ks4_partials),
+                                    &ws.dense_gate,
+                                )?;
+                                encode_q8_matmul_skinny_f16(
+                                    enc,
+                                    batch,
+                                    ou,
+                                    ku,
+                                    &ws.act_half,
+                                    &ws.skinny_row_sums,
+                                    pu,
+                                    su,
+                                    bu,
+                                    Some(&ws.q8_ks4_partials),
+                                    &ws.dense_up,
+                                )?;
+                            }
+                            dense_gu_done = true;
+                        }
+                    }
+                }
+                if !dense_gu_done {
+                    dense
+                        .gate_proj
+                        .encode_with_ws(enc, batch, &ws.normed, &ws.dense_gate, ws)?;
+                    dense
+                        .up_proj
+                        .encode_with_ws(enc, batch, &ws.normed, &ws.dense_up, ws)?;
+                }
+                if use_apple8_q8_skinny_f16(enc, batch) {
+                    if let Some((pd, sd, bd, od, kd)) = dense.down_proj.as_q8_skinny_f16_parts() {
+                        encode_swiglu_f32_to_f16_rowsums(
+                            enc,
+                            batch,
+                            kd,
+                            &ws.dense_gate,
+                            &ws.dense_up,
+                            &ws.act_half,
+                            &ws.skinny_row_sums,
+                        )?;
+                        encode_q8_matmul_skinny_f16(
+                            enc,
+                            batch,
+                            od,
+                            kd,
+                            &ws.act_half,
+                            &ws.skinny_row_sums,
+                            pd,
+                            sd,
+                            bd,
+                            Some(&ws.q8_ks4_partials),
+                            &ws.sub_raw,
+                        )?;
+                    } else {
+                        Self::encode_swiglu_mul(
+                            enc,
+                            &ws.dense_gate,
+                            &ws.dense_up,
+                            &ws.dense_act,
+                            batch * dense.intermediate_size,
+                        )?;
+                        dense.down_proj.encode_with_ws(
+                            enc,
+                            batch,
+                            &ws.dense_act,
+                            &ws.sub_raw,
+                            ws,
+                        )?;
+                    }
+                } else {
+                    Self::encode_swiglu_mul(
+                        enc,
+                        &ws.dense_gate,
+                        &ws.dense_up,
+                        &ws.dense_act,
+                        batch * dense.intermediate_size,
+                    )?;
+                    dense
+                        .down_proj
+                        .encode_with_ws(enc, batch, &ws.dense_act, &ws.sub_raw, ws)?;
+                }
                 if let Some(pn) = &dense.post_norm {
                     encode_rmsnorm(enc, &ws.sub_raw, pn, &ws.sub_out, h, batch, rms_eps)?;
                 } else {
@@ -6765,8 +7368,61 @@ impl Hy4GpuTrunk {
                         tc.norm_topk_prob,
                     )?;
                 }
-                moe.routed_down
-                    .encode(enc, batch, &ws.normed, &ws.latent_z, Some(&ws.act_half))?;
+                let mut routed_down_done = false;
+                if use_apple8_q8_skinny_f16(enc, batch) {
+                    if let (
+                        Some((prd, srd, brd, ord, krd)),
+                        Some((psg, ssg, bsg, osg, ksg)),
+                        Some((psu, ssu, bsu, osu, ksu)),
+                    ) = (
+                        moe.routed_down.as_q8_skinny_f16_parts(),
+                        moe.shared_experts
+                            .as_ref()
+                            .and_then(|sh| sh.gate_proj.as_q8_skinny_f16_parts()),
+                        moe.shared_experts
+                            .as_ref()
+                            .and_then(|sh| sh.up_proj.as_q8_skinny_f16_parts()),
+                    ) {
+                        if krd == ksg && krd == ksu && ord <= 4096 && osg <= 4096 && osu <= 4096 {
+                            encode_skinny_f32_to_f16_rowsums(
+                                enc,
+                                batch,
+                                krd,
+                                &ws.normed,
+                                &ws.act_half,
+                                &ws.skinny_row_sums,
+                            )?;
+                            encode_q8_matmul_skinny_f16_fused3(
+                                enc,
+                                batch,
+                                ord,
+                                osg,
+                                osu,
+                                krd,
+                                &ws.act_half,
+                                &ws.skinny_row_sums,
+                                prd,
+                                srd,
+                                brd,
+                                &ws.latent_z,
+                                psg,
+                                ssg,
+                                bsg,
+                                &ws.shared_gate,
+                                psu,
+                                ssu,
+                                bsu,
+                                &ws.shared_up,
+                            )?;
+                            routed_down_done = true;
+                            shared_gate_up_done = true;
+                        }
+                    }
+                }
+                if !routed_down_done {
+                    moe.routed_down
+                        .encode_with_ws(enc, batch, &ws.normed, &ws.latent_z, ws)?;
+                }
 
                 match &moe.experts {
                     GpuExpertsBackend::Resident { w13, w2 } => {
@@ -6838,33 +7494,62 @@ impl Hy4GpuTrunk {
         let GpuMlp::LatentMoe(moe) = &self.layers[layer_idx].mlp else {
             unreachable!()
         };
-        moe.routed_up.encode(
-            enc,
-            batch,
-            &ws.latent_z_out,
-            &ws.moe_up_out,
-            Some(&ws.act_half),
-        )?;
+        moe.routed_up
+            .encode_with_ws(enc, batch, &ws.latent_z_out, &ws.moe_up_out, ws)?;
 
         if let Some(sh) = &moe.shared_experts {
-            sh.gate_proj
-                .encode(enc, batch, &ws.normed, &ws.shared_gate, Some(&ws.act_half))?;
-            sh.up_proj
-                .encode(enc, batch, &ws.normed, &ws.shared_up, Some(&ws.act_half))?;
-            Self::encode_swiglu_mul(
-                enc,
-                &ws.shared_gate,
-                &ws.shared_up,
-                &ws.shared_act,
-                batch * sh.intermediate_size,
-            )?;
-            sh.down_proj.encode(
-                enc,
-                batch,
-                &ws.shared_act,
-                &ws.shared_out,
-                Some(&ws.act_half),
-            )?;
+            if !shared_gate_up_done {
+                sh.gate_proj
+                    .encode_with_ws(enc, batch, &ws.normed, &ws.shared_gate, ws)?;
+                sh.up_proj
+                    .encode_with_ws(enc, batch, &ws.normed, &ws.shared_up, ws)?;
+            }
+            if use_apple8_q8_skinny_f16(enc, batch) {
+                if let Some((pd, sd, bd, od, kd)) = sh.down_proj.as_q8_skinny_f16_parts() {
+                    encode_swiglu_f32_to_f16_rowsums(
+                        enc,
+                        batch,
+                        kd,
+                        &ws.shared_gate,
+                        &ws.shared_up,
+                        &ws.act_half,
+                        &ws.skinny_row_sums,
+                    )?;
+                    encode_q8_matmul_skinny_f16(
+                        enc,
+                        batch,
+                        od,
+                        kd,
+                        &ws.act_half,
+                        &ws.skinny_row_sums,
+                        pd,
+                        sd,
+                        bd,
+                        Some(&ws.q8_ks4_partials),
+                        &ws.shared_out,
+                    )?;
+                } else {
+                    Self::encode_swiglu_mul(
+                        enc,
+                        &ws.shared_gate,
+                        &ws.shared_up,
+                        &ws.shared_act,
+                        batch * sh.intermediate_size,
+                    )?;
+                    sh.down_proj
+                        .encode_with_ws(enc, batch, &ws.shared_act, &ws.shared_out, ws)?;
+                }
+            } else {
+                Self::encode_swiglu_mul(
+                    enc,
+                    &ws.shared_gate,
+                    &ws.shared_up,
+                    &ws.shared_act,
+                    batch * sh.intermediate_size,
+                )?;
+                sh.down_proj
+                    .encode_with_ws(enc, batch, &ws.shared_act, &ws.shared_out, ws)?;
+            }
             encode_add_f32(enc, &ws.moe_up_out, &ws.shared_out, &ws.sub_raw, batch * h)?;
         } else {
             encode_copy_f32(enc, &ws.moe_up_out, &ws.sub_raw, batch * h)?;
@@ -7109,13 +7794,8 @@ impl Hy4GpuTrunk {
                 tc.rms_norm_eps,
             )?;
         }
-        self.lm_head.encode(
-            enc,
-            rows,
-            &ws.final_norm_out,
-            &ws.logits_out,
-            Some(&ws.act_half),
-        )?;
+        self.lm_head
+            .encode_with_ws(enc, rows, &ws.final_norm_out, &ws.logits_out, ws)?;
         Ok(())
     }
 }
@@ -8881,9 +9561,19 @@ mod tests {
         let chunked_last = chunked_model
             .forward(&mut sess_chunked, &seq, Hy4LogitMode::LastToken)
             .unwrap();
+        let cos_chunked = cosine_similarity(&chunked_last, &m1_last);
+        let chunked_tol = if chunked_model.device().supports_mla_tensor() {
+            0.99999
+        } else {
+            assert!(
+                cosine_similarity(&chunked_last, &insp.last_logits) >= 0.99999,
+                "Apple8 chunked prefill (M=8 _mma) disagreed with T=24 _mma prefill"
+            );
+            0.99998
+        };
         assert!(
-            cosine_similarity(&chunked_last, &m1_last) >= 0.99999,
-            "chunked prefill disagreed with M=1 decode"
+            cos_chunked >= chunked_tol,
+            "chunked prefill disagreed with M=1 decode: cos_sim={cos_chunked}"
         );
 
         // 4. Prefix-cache `Hy4Checkpoint` snapshot after 18 tokens (post-SWA wrap + unaligned 18 = 4*4 + 2 DSA tail!)
