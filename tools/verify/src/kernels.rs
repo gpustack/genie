@@ -43,6 +43,8 @@ use metal::nn::{
 };
 use serde::{Deserialize, Serialize};
 
+mod mla_moe_suites;
+
 /// Every kernel verification suite supported by `genie-verify kernels`.
 pub const KERNEL_SUITES: &[&str] = &[
     "q4_decode_pair",
@@ -60,6 +62,10 @@ pub const KERNEL_SUITES: &[&str] = &[
     "q6_q8_affine",
     "linear_matrix",
     "moe_matrix",
+    "mla_absorbed",
+    "dsa_indexer",
+    "ihc_engram",
+    "moe_e512_clamped",
 ];
 
 /// Full JSON report emitted by `genie-verify kernels`.
@@ -174,6 +180,10 @@ fn run_one_suite(name: &str, inject_perturbation: bool) -> SuiteResult {
         "q6_q8_affine" => verify_q6_q8_affine_suite(inject_perturbation),
         "linear_matrix" => verify_linear_matrix(inject_perturbation),
         "moe_matrix" => verify_moe_matrix(inject_perturbation),
+        "mla_absorbed" => mla_moe_suites::verify_mla_absorbed(inject_perturbation),
+        "dsa_indexer" => mla_moe_suites::verify_dsa_indexer(inject_perturbation),
+        "ihc_engram" => mla_moe_suites::verify_ihc_engram(inject_perturbation),
+        "moe_e512_clamped" => mla_moe_suites::verify_moe_e512_clamped(inject_perturbation),
         other => Err(format!("unknown suite '{other}'")),
     };
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -3888,6 +3898,54 @@ mod w4a8_verify_tests {
         assert!(
             verify_moe_matrix(true).is_err(),
             "negative control perturbation on moe_matrix suite must be rejected"
+        );
+    }
+
+    #[test]
+    fn mla_absorbed_gate_passes_clean_and_rejects_perturbed_output() {
+        assert!(
+            mla_moe_suites::verify_mla_absorbed(false).is_ok(),
+            "clean mla_absorbed suite must pass parity checks"
+        );
+        assert!(
+            mla_moe_suites::verify_mla_absorbed(true).is_err(),
+            "negative control perturbation on mla_absorbed suite must be rejected"
+        );
+    }
+
+    #[test]
+    fn dsa_indexer_gate_passes_clean_and_rejects_perturbed_output() {
+        assert!(
+            mla_moe_suites::verify_dsa_indexer(false).is_ok(),
+            "clean dsa_indexer suite must pass parity checks"
+        );
+        assert!(
+            mla_moe_suites::verify_dsa_indexer(true).is_err(),
+            "negative control perturbation on dsa_indexer suite must be rejected"
+        );
+    }
+
+    #[test]
+    fn ihc_engram_gate_passes_clean_and_rejects_perturbed_output() {
+        assert!(
+            mla_moe_suites::verify_ihc_engram(false).is_ok(),
+            "clean ihc_engram suite must pass parity checks"
+        );
+        assert!(
+            mla_moe_suites::verify_ihc_engram(true).is_err(),
+            "negative control perturbation on ihc_engram suite must be rejected"
+        );
+    }
+
+    #[test]
+    fn moe_e512_clamped_gate_passes_clean_and_rejects_unclamped_swiglu() {
+        assert!(
+            mla_moe_suites::verify_moe_e512_clamped(false).is_ok(),
+            "clean moe_e512_clamped suite must pass parity checks"
+        );
+        assert!(
+            mla_moe_suites::verify_moe_e512_clamped(true).is_err(),
+            "negative control unclamped SwiGLU on moe_e512_clamped suite must be rejected"
         );
     }
 }

@@ -225,12 +225,12 @@ fn an_unknown_command_is_refused() {
 }
 
 #[test]
-fn the_kernels_list_prints_all_fifteen_suites() {
+fn the_kernels_list_prints_all_nineteen_suites() {
     let (status, stdout, stderr) = run(&["kernels", "--list"]);
     assert_eq!(status, Some(0), "kernels --list failed: {stderr}");
     let suites: Value = serde_json::from_str(&stdout).expect("the list is JSON");
     let suites = suites.as_array().expect("the list is an array");
-    assert_eq!(suites.len(), 15);
+    assert_eq!(suites.len(), 19);
     let names: Vec<&str> = suites
         .iter()
         .map(|s| s.as_str().expect("suite name is string"))
@@ -251,6 +251,10 @@ fn the_kernels_list_prints_all_fifteen_suites() {
         "q6_q8_affine",
         "linear_matrix",
         "moe_matrix",
+        "mla_absorbed",
+        "dsa_indexer",
+        "ihc_engram",
+        "moe_e512_clamped",
     ] {
         assert!(names.contains(&expected), "missing suite {expected}");
     }
@@ -275,12 +279,21 @@ fn the_kernels_entry_passes_on_real_gpu() {
     let suites_skipped = report["suites_skipped"]
         .as_u64()
         .expect("suites_skipped is u64");
-    assert_eq!(suites_run + suites_skipped, 15);
+    assert_eq!(suites_run + suites_skipped, 19);
 }
 
 #[test]
 fn the_kernels_negative_control_is_rejected() {
-    for suite in ["rmsnorm", "q6_q8_affine", "linear_matrix", "moe_matrix"] {
+    for suite in [
+        "rmsnorm",
+        "q6_q8_affine",
+        "linear_matrix",
+        "moe_matrix",
+        "mla_absorbed",
+        "dsa_indexer",
+        "ihc_engram",
+        "moe_e512_clamped",
+    ] {
         let (status, stdout, stderr) = run(&["kernels", "--kernel", suite, "--negative-control"]);
         assert_eq!(
             status,
