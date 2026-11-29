@@ -208,6 +208,10 @@ pub enum ExpertLinear3d {
         weight: TensorMeta,
         shape: (usize, usize, usize),
     },
+    /// Single `[num_experts, 2 * half_out, in]` tensor whose rows within each
+    /// expert are split-halves (`0..half_out` = `gate`, `half_out..2*half_out` = `up`),
+    /// as stored by HF and MLX `switch_mlp.gate_up_proj` / `experts.gate_up_proj`.
+    SplitHalves(Box<ExpertLinear3d>),
     SplitInterleaved {
         gate: Box<ExpertLinear3d>,
         up: Box<ExpertLinear3d>,
@@ -220,6 +224,7 @@ impl ExpertLinear3d {
         match self {
             Self::Quantized(q) => q.shape,
             Self::Dense { shape, .. } => *shape,
+            Self::SplitHalves(inner) => inner.shape(),
             Self::SplitInterleaved { gate, .. } => {
                 let (e, half_out, in_f) = gate.shape();
                 (e, half_out * 2, in_f)
@@ -232,6 +237,7 @@ impl ExpertLinear3d {
         match self {
             Self::Quantized(q) => q.packed.byte_len + q.scales.byte_len + q.biases.byte_len,
             Self::Dense { weight, .. } => weight.byte_len,
+            Self::SplitHalves(inner) => inner.byte_len(),
             Self::SplitInterleaved { gate, up } => gate.byte_len() + up.byte_len(),
         }
     }
@@ -644,9 +650,55 @@ impl ExpertMatrixDiskLayout {
     }
 }
 
+fn split_span_in_half(
+    span: DiskByteSpan,
+    key: &str,
+    shard_info: &[(PathBuf, u64)],
+) -> Result<(DiskByteSpan, DiskByteSpan), WeightsError> {
+    if !span.byte_len.is_multiple_of(2) {
+        let path = shard_info
+            .get(span.shard_index)
+            .map(|(p, _)| p.clone())
+            .unwrap_or_default();
+        return Err(WeightsError::CorruptSpan {
+            path,
+            key: key.to_string(),
+        });
+    }
+    let half = span.byte_len / 2;
+    let up_offset =
+        span.file_offset
+            .checked_add(half as u64)
+            .ok_or_else(|| WeightsError::CorruptSpan {
+                path: shard_info
+                    .get(span.shard_index)
+                    .map(|(p, _)| p.clone())
+                    .unwrap_or_default(),
+                key: key.to_string(),
+            })?;
+    Ok((
+        DiskByteSpan {
+            shard_index: span.shard_index,
+            file_offset: span.file_offset,
+            byte_len: half,
+        },
+        DiskByteSpan {
+            shard_index: span.shard_index,
+            file_offset: up_offset,
+            byte_len: half,
+        },
+    ))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ExpertW13DiskLayout {
     Fused(Box<ExpertMatrixDiskLayout>),
+    SplitHalves {
+        inner: Box<ExpertMatrixDiskLayout>,
+        half_rows: usize,
+        packed_row_bytes: usize,
+        sb_row_bytes: usize,
+    },
     Split {
         gate: Box<ExpertMatrixDiskLayout>,
         up: Box<ExpertMatrixDiskLayout>,
@@ -668,6 +720,38 @@ impl ExpertW13DiskLayout {
             ExpertLinear3d::Dense { weight, shape } => Ok(Self::Fused(Box::new(
                 ExpertMatrixDiskLayout::from_dense(weight, *shape, shard_info)?,
             ))),
+            ExpertLinear3d::SplitHalves(inner) => {
+                let (_, two_half_rows, _) = inner.shape();
+                if two_half_rows == 0 || !two_half_rows.is_multiple_of(2) {
+                    return Err(WeightsError::ShapeDisagreement {
+                        key: "<split_halves_experts>".to_string(),
+                        reason: format!(
+                            "split-halves gate_up_proj out_features={two_half_rows} must be non-zero and even"
+                        ),
+                    });
+                }
+                let inner_layout = match inner.as_ref() {
+                    ExpertLinear3d::Quantized(q) => {
+                        ExpertMatrixDiskLayout::from_quantized(q, shard_info)?
+                    }
+                    ExpertLinear3d::Dense { weight, shape } => {
+                        ExpertMatrixDiskLayout::from_dense(weight, *shape, shard_info)?
+                    }
+                    ExpertLinear3d::SplitHalves(_) | ExpertLinear3d::SplitInterleaved { .. } => {
+                        return Err(WeightsError::ShapeDisagreement {
+                            key: "<split_halves_experts>".to_string(),
+                            reason: "nested SplitHalves is not supported".to_string(),
+                        });
+                    }
+                };
+                let (packed_row_bytes, sb_row_bytes) = inner_layout.row_bytes();
+                Ok(Self::SplitHalves {
+                    inner: Box::new(inner_layout),
+                    half_rows: two_half_rows / 2,
+                    packed_row_bytes,
+                    sb_row_bytes,
+                })
+            }
             ExpertLinear3d::SplitInterleaved { gate, up } => {
                 if gate.shape() != up.shape() {
                     return Err(WeightsError::ShapeDisagreement {
@@ -687,7 +771,7 @@ impl ExpertW13DiskLayout {
                     ExpertLinear3d::Dense { weight, shape } => {
                         ExpertMatrixDiskLayout::from_dense(weight, *shape, shard_info)?
                     }
-                    ExpertLinear3d::SplitInterleaved { .. } => {
+                    ExpertLinear3d::SplitHalves(_) | ExpertLinear3d::SplitInterleaved { .. } => {
                         return Err(WeightsError::ShapeDisagreement {
                             key: "<split_experts>".to_string(),
                             reason: "nested SplitInterleaved is not supported".to_string(),
@@ -701,7 +785,7 @@ impl ExpertW13DiskLayout {
                     ExpertLinear3d::Dense { weight, shape } => {
                         ExpertMatrixDiskLayout::from_dense(weight, *shape, shard_info)?
                     }
-                    ExpertLinear3d::SplitInterleaved { .. } => {
+                    ExpertLinear3d::SplitHalves(_) | ExpertLinear3d::SplitInterleaved { .. } => {
                         return Err(WeightsError::ShapeDisagreement {
                             key: "<split_experts>".to_string(),
                             reason: "nested SplitInterleaved is not supported".to_string(),
@@ -738,6 +822,7 @@ impl ExpertW13DiskLayout {
     fn primary_key(&self) -> &str {
         match self {
             Self::Fused(m) => m.primary_key(),
+            Self::SplitHalves { inner, .. } => inner.primary_key(),
             Self::Split { gate, .. } => gate.primary_key(),
         }
     }
@@ -745,6 +830,7 @@ impl ExpertW13DiskLayout {
     fn slot_bytes_per_expert(&self) -> usize {
         match self {
             Self::Fused(m) => m.bytes_per_expert(),
+            Self::SplitHalves { inner, .. } => inner.bytes_per_expert(),
             Self::Split { gate, up, .. } => gate.bytes_per_expert() + up.bytes_per_expert(),
         }
     }
@@ -752,6 +838,7 @@ impl ExpertW13DiskLayout {
     fn staging_bytes_per_expert(&self) -> usize {
         match self {
             Self::Fused(_) => 0,
+            Self::SplitHalves { inner, .. } => inner.bytes_per_expert(),
             Self::Split { gate, up, .. } => gate.bytes_per_expert() + up.bytes_per_expert(),
         }
     }
@@ -768,6 +855,62 @@ impl ExpertW13DiskLayout {
                 num_experts,
                 shard_info,
             )?)),
+            Self::SplitHalves {
+                inner,
+                half_rows,
+                packed_row_bytes,
+                sb_row_bytes,
+            } => {
+                let key = inner.primary_key();
+                let full = inner.spans_for(expert_id, num_experts, shard_info)?;
+                let (gate, up) = match full {
+                    ExpertWeightSpans::Affine {
+                        bits,
+                        packed,
+                        scales,
+                        biases,
+                    } => {
+                        let (gp, up_p) = split_span_in_half(packed, key, shard_info)?;
+                        let (gs, up_s) = split_span_in_half(scales, key, shard_info)?;
+                        let (gb, up_b) = split_span_in_half(biases, key, shard_info)?;
+                        (
+                            ExpertWeightSpans::Affine {
+                                bits,
+                                packed: gp,
+                                scales: gs,
+                                biases: gb,
+                            },
+                            ExpertWeightSpans::Affine {
+                                bits,
+                                packed: up_p,
+                                scales: up_s,
+                                biases: up_b,
+                            },
+                        )
+                    }
+                    ExpertWeightSpans::Bf16 { weight } => {
+                        let (gw, uw) = split_span_in_half(weight, key, shard_info)?;
+                        (
+                            ExpertWeightSpans::Bf16 { weight: gw },
+                            ExpertWeightSpans::Bf16 { weight: uw },
+                        )
+                    }
+                    ExpertWeightSpans::F32 { weight } => {
+                        let (gw, uw) = split_span_in_half(weight, key, shard_info)?;
+                        (
+                            ExpertWeightSpans::F32 { weight: gw },
+                            ExpertWeightSpans::F32 { weight: uw },
+                        )
+                    }
+                };
+                Ok(ExpertW13Spans::Split {
+                    gate,
+                    up,
+                    half_rows: *half_rows,
+                    packed_row_bytes: *packed_row_bytes,
+                    sb_row_bytes: *sb_row_bytes,
+                })
+            }
             Self::Split {
                 gate,
                 up,
@@ -822,14 +965,17 @@ impl LayerExpertDiskIndex {
             ExpertLinear3d::Dense { weight, shape } => {
                 ExpertMatrixDiskLayout::from_dense(weight, *shape, &shard_info)?
             }
-            ExpertLinear3d::SplitInterleaved { .. } => {
+            ExpertLinear3d::SplitHalves(_) | ExpertLinear3d::SplitInterleaved { .. } => {
                 return Err(WeightsError::ShapeDisagreement {
                     key: "<w2>".to_string(),
-                    reason: "w2 cannot be SplitInterleaved".to_string(),
+                    reason: "w2 cannot be SplitHalves or SplitInterleaved".to_string(),
                 });
             }
         };
-        let w13_is_split = matches!(w13_layout, ExpertW13DiskLayout::Split { .. });
+        let w13_is_split = matches!(
+            w13_layout,
+            ExpertW13DiskLayout::Split { .. } | ExpertW13DiskLayout::SplitHalves { .. }
+        );
         let bytes_per_expert = w13_layout
             .slot_bytes_per_expert()
             .checked_add(w2_layout.bytes_per_expert())
@@ -1382,6 +1528,84 @@ fn discover_root_safetensors(directory: &Path) -> Result<Vec<String>, WeightsErr
     Ok(shards)
 }
 
+/// Page-cache-bypassing `pread` handles over root safetensors shards.
+pub(crate) struct NocacheShardReaders {
+    files: Vec<(PathBuf, File)>,
+}
+
+impl NocacheShardReaders {
+    /// Read `dst.len()` bytes from `(shard_index, file_offset)` via `pread`.
+    pub(crate) fn read_exact_at(
+        &self,
+        shard_index: usize,
+        file_offset: u64,
+        key: &str,
+        dst: &mut [u8],
+    ) -> Result<(), WeightsError> {
+        let (path, file) =
+            self.files
+                .get(shard_index)
+                .ok_or_else(|| WeightsError::CorruptSpan {
+                    path: PathBuf::new(),
+                    key: key.to_string(),
+                })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            file.read_exact_at(dst, file_offset)
+                .map_err(|source| WeightsError::Io {
+                    path: path.clone(),
+                    source,
+                })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (file, file_offset, dst);
+            Err(WeightsError::Io {
+                path: path.clone(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "NocacheShardReaders requires Unix FileExt::read_exact_at",
+                ),
+            })
+        }
+    }
+
+    /// Read a sub-slice `[rel_offset .. rel_offset + len]` of `meta` into a fresh `Vec<u8>`.
+    pub(crate) fn read_slice(
+        &self,
+        meta: &TensorMeta,
+        rel_offset: usize,
+        len: usize,
+    ) -> Result<Vec<u8>, WeightsError> {
+        let path = self
+            .files
+            .get(meta.shard_index)
+            .map(|(p, _)| p.clone())
+            .unwrap_or_default();
+        let end = rel_offset
+            .checked_add(len)
+            .ok_or_else(|| WeightsError::CorruptSpan {
+                path: path.clone(),
+                key: meta.name.clone(),
+            })?;
+        if end > meta.byte_len {
+            return Err(WeightsError::CorruptSpan {
+                path,
+                key: meta.name.clone(),
+            });
+        }
+        let mut out = vec![0u8; len];
+        self.read_exact_at(
+            meta.shard_index,
+            meta.file_offset + rel_offset as u64,
+            &meta.name,
+            &mut out,
+        )?;
+        Ok(out)
+    }
+}
+
 /// Validated safetensors directory handle for `Hy4-flash` or `DFly2` checkpoints.
 #[derive(Debug, Clone)]
 pub struct Hy4Weights {
@@ -1512,6 +1736,21 @@ impl Hy4Weights {
             .iter()
             .map(|path| crate::mmap::MappedShard::open(path).ok())
             .collect()
+    }
+
+    /// Open every root safetensors shard with `F_NOCACHE` + `F_RDAHEAD = 0` for
+    /// page-cache-bypassing `pread` uploads when row-interleaving or streaming.
+    pub(crate) fn open_nocache_readers(&self) -> Result<NocacheShardReaders, WeightsError> {
+        let mut files = Vec::with_capacity(self.shard_paths.len());
+        for path in &self.shard_paths {
+            let file =
+                crate::mmap::open_nocache_readonly(path).map_err(|source| WeightsError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+            files.push((path.clone(), file));
+        }
+        Ok(NocacheShardReaders { files })
     }
 
     pub fn len(&self) -> usize {
@@ -2143,13 +2382,37 @@ impl Hy4Weights {
         moe_inter: usize,
         latent_dim: usize,
     ) -> Result<(ExpertLinear3d, ExpertLinear3d), WeightsError> {
-        let fused_w13_cands = [
+        let pre_interleaved_cands = [
+            format!("language_model.model.layers.{layer_idx}.mlp.switch_mlp.w13.weight"),
+            format!("model.layers.{layer_idx}.mlp.switch_mlp.w13.weight"),
+            format!("language_model.model.layers.{layer_idx}.mlp.experts.w13.weight"),
+            format!("model.layers.{layer_idx}.mlp.experts.w13.weight"),
+        ];
+        let pre_interleaved_refs: Vec<&str> =
+            pre_interleaved_cands.iter().map(String::as_str).collect();
+        let split_halves_cands = [
             format!("language_model.model.layers.{layer_idx}.mlp.switch_mlp.gate_up_proj.weight"),
             format!("model.layers.{layer_idx}.mlp.switch_mlp.gate_up_proj.weight"),
+            format!("language_model.model.layers.{layer_idx}.mlp.experts.gate_up_proj.weight"),
+            format!("model.layers.{layer_idx}.mlp.experts.gate_up_proj.weight"),
         ];
-        let fused_refs: Vec<&str> = fused_w13_cands.iter().map(String::as_str).collect();
-        let w13 = if self.tensor_any(&fused_refs).is_some() {
-            self.resolve_linear_3d(&fused_w13_cands, num_experts, moe_inter * 2, latent_dim)?
+        let split_halves_refs: Vec<&str> = split_halves_cands.iter().map(String::as_str).collect();
+
+        let w13 = if self.tensor_any(&pre_interleaved_refs).is_some() {
+            self.resolve_linear_3d(
+                &pre_interleaved_cands,
+                num_experts,
+                moe_inter * 2,
+                latent_dim,
+            )?
+        } else if self.tensor_any(&split_halves_refs).is_some() {
+            let raw = self.resolve_linear_3d(
+                &split_halves_cands,
+                num_experts,
+                moe_inter * 2,
+                latent_dim,
+            )?;
+            ExpertLinear3d::SplitHalves(Box::new(raw))
         } else {
             let gate = self.resolve_linear_3d(
                 &[
@@ -2180,8 +2443,12 @@ impl Hy4Weights {
         };
         let w2 = self.resolve_linear_3d(
             &[
+                format!("language_model.model.layers.{layer_idx}.mlp.switch_mlp.w2.weight"),
+                format!("model.layers.{layer_idx}.mlp.switch_mlp.w2.weight"),
                 format!("language_model.model.layers.{layer_idx}.mlp.switch_mlp.down_proj.weight"),
                 format!("model.layers.{layer_idx}.mlp.switch_mlp.down_proj.weight"),
+                format!("language_model.model.layers.{layer_idx}.mlp.experts.down_proj.weight"),
+                format!("model.layers.{layer_idx}.mlp.experts.down_proj.weight"),
             ],
             num_experts,
             latent_dim,

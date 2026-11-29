@@ -22,6 +22,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sha2 = "0.10.9"
 unicode-normalization = "0.1.25"
+vision = { path = "../../vision" }
 
 # The workspace ban on `unsafe` is a forbid and cannot be overridden, so
 # this crate states `deny` here and enforces `#![forbid(unsafe_code)]` at the

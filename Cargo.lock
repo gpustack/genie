@@ -669,6 +669,7 @@ dependencies = [
  "ane",
  "cache",
  "dflash2",
+ "hy4_flash",
  "inkling2",
  "metal",
  "qwen3_5",
@@ -877,6 +878,7 @@ dependencies = [
  "dflash2",
  "engine",
  "hf-hub",
+ "hy4_flash",
  "inkling2",
  "metal",
  "qwen3_5",
@@ -1119,6 +1121,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "unicode-normalization",
+ "vision",
 ]
 
 [[package]]

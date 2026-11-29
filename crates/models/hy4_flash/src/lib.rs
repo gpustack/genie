@@ -10,6 +10,8 @@ pub mod chat;
 pub mod config;
 pub mod engram;
 pub(crate) mod mmap;
+pub mod model;
+pub mod vision;
 pub mod weights;
 
 pub use chat::{
@@ -32,6 +34,23 @@ pub use config::{
 pub use engram::{
     EngramBatchStats, EngramCacheStats, EngramError, EngramPrefetcher, EngramRowSource,
     EngramStore, NvmeEngramSource,
+};
+pub use model::{
+    hy4_kv_bytes_per_token, hy4_swa_fixed_bytes_per_lane, required_hy4_kernels, Hy4Checkpoint,
+    Hy4FlashModel, Hy4ForwardInspection, Hy4LayerTrace, Hy4LogitMode, Hy4ModelError,
+    Hy4OpenOptions, Hy4Session, DEFAULT_ENGRAM_CACHE_ROWS, DEFAULT_HY4_MAX_BATCH_TOKENS,
+    DEFAULT_HY4_MAX_CONTEXT_TOKENS, DEFAULT_HY4_MAX_LANES,
+};
+pub use vision::{
+    apply_hy4_engram_vision_mask, build_hy4_engram_valid_mask, build_hy4_mrope_positions,
+    build_hy4_mrope_selector, erf_f64, gelu_exact_f64, gelu_tanh_f64,
+    interpolate_position_embedding, prepare_aligned_rgb_image, prepare_encoded_image,
+    prepare_rgb_image, resolve_position_grid_layout, smart_resize, Hy4ImageGrid, Hy4ImageSpan,
+    Hy4MropePositions, Hy4VisionEncoder, Hy4VisionLayerCpuWeights, Hy4VisionReference,
+    Hy4VisionSpecialTokens, Hy4VisionTrace, PreparedHy4Image, VisionError,
+    DEFAULT_IMAGE_END_TOKEN_ID, DEFAULT_IMAGE_NEWLINE_TOKEN_ID, DEFAULT_IMAGE_START_TOKEN_ID,
+    DEFAULT_IMAGE_TOKEN_ID, DEFAULT_MAX_PIXELS, DEFAULT_MIN_PIXELS, HY4_VISION_KERNELS,
+    MAX_ASPECT_RATIO,
 };
 pub use weights::{
     dequantize_affine_block, CheckpointPrecision, Dfly2Weights, DiskByteSpan, Dtype,
