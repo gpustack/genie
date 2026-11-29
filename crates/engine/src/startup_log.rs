@@ -379,6 +379,12 @@ pub fn detect_weight_format(directory: &Path) -> String {
             if let Some(q) = val
                 .get("quantization")
                 .or_else(|| val.get("quantization_config"))
+                .or_else(|| {
+                    val.get("text_config").and_then(|t| {
+                        t.get("quantization")
+                            .or_else(|| t.get("quantization_config"))
+                    })
+                })
                 .and_then(serde_json::Value::as_object)
             {
                 let bits = q.get("bits").and_then(serde_json::Value::as_u64);

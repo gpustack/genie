@@ -427,7 +427,17 @@ impl Engine {
     /// Open the device, compile every kernel, upload the model, and start the
     /// execution thread. Nothing else uploads weights.
     pub fn open(directory: &Path, config: EngineConfig) -> Result<Self, EngineError> {
-        Self::spawn(directory.to_path_buf(), config, crate::resident::load)
+        Self::spawn(directory.to_path_buf(), config, |directory, config| {
+            if crate::hy4_flash_resident::is_hy4_flash_directory(directory) {
+                return crate::hy4_flash_resident::load_hy4_flash_with_pressure_and_options(
+                    directory,
+                    config,
+                    Arc::new(MacOsMemoryPressure::default()),
+                    crate::EngineOpenOptions::default(),
+                );
+            }
+            crate::resident::load(directory, config)
+        })
     }
 
     /// Open a serving resident with an explicit single-token MLP preference.
@@ -448,6 +458,14 @@ impl Engine {
         options: crate::EngineOpenOptions,
     ) -> Result<Self, EngineError> {
         Self::spawn(directory.to_path_buf(), config, move |directory, config| {
+            if crate::hy4_flash_resident::is_hy4_flash_directory(directory) {
+                return crate::hy4_flash_resident::load_hy4_flash_with_pressure_and_options(
+                    directory,
+                    config,
+                    Arc::new(MacOsMemoryPressure::default()),
+                    options,
+                );
+            }
             crate::resident::load_with_full_options(directory, config, None, mlp, options)
         })
     }
@@ -463,6 +481,14 @@ impl Engine {
         cold: Option<crate::prefix_cache::ColdCacheConfig>,
     ) -> Result<Self, EngineError> {
         Self::spawn(directory.to_path_buf(), config, move |directory, config| {
+            if crate::hy4_flash_resident::is_hy4_flash_directory(directory) {
+                return crate::hy4_flash_resident::load_hy4_flash_with_pressure_and_options(
+                    directory,
+                    config,
+                    Arc::new(MacOsMemoryPressure::default()),
+                    crate::EngineOpenOptions::default(),
+                );
+            }
             crate::resident::load_with_options(directory, config, cold, crate::DecodeMlp::default())
         })
     }
@@ -480,6 +506,14 @@ impl Engine {
             config,
             pressure,
             move |directory, config| {
+                if crate::hy4_flash_resident::is_hy4_flash_directory(directory) {
+                    return crate::hy4_flash_resident::load_hy4_flash_with_pressure_and_options(
+                        directory,
+                        config,
+                        pressure_for_resident,
+                        crate::EngineOpenOptions::default(),
+                    );
+                }
                 crate::resident::load_with_pressure(
                     directory,
                     config,

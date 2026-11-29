@@ -96,6 +96,28 @@ impl ThinkingBoundary {
         })
     }
 
+    /// Resolve a `ThinkingBoundary` for `Hy4-flash` (`<think:opensource>` / `</think:opensource>`).
+    ///
+    /// Returns `None` when `close_id` (`</think:opensource>`) is absent from the tokenizer.
+    pub fn from_hy4_flash(
+        open_id: Option<u32>,
+        close_id: Option<u32>,
+        close_inject_tokens: Vec<u32>,
+    ) -> Option<Self> {
+        let close = close_id?;
+        let inject = if close_inject_tokens.is_empty() {
+            vec![close]
+        } else {
+            close_inject_tokens
+        };
+        Some(Self {
+            open_tokens: open_id.into_iter().collect(),
+            close_tokens: vec![close],
+            close_inject_tokens: inject,
+            starts_in_thinking_by_default: true,
+        })
+    }
+
     /// Determine whether generation starts inside thinking for `prompt_tokens`.
     ///
     /// Handles:
@@ -636,5 +658,26 @@ mod tests {
             ThinkingStepOutcome::TriggerClose
         );
         assert_eq!(state.take_pending_close(), vec![200_010, 200_001, 200_004]);
+    }
+
+    #[test]
+    fn hy4_flash_boundary_handles_think_and_no_think_prompts() {
+        let b =
+            ThinkingBoundary::from_hy4_flash(Some(120_029), Some(120_030), vec![198, 120_030, 198])
+                .expect("hy4 boundary");
+        let think_prompt = vec![120_000, 10, 120_001, 120_029];
+        let no_think_prompt = vec![120_000, 10, 120_001, 120_029, 120_030];
+
+        assert!(b.starts_in_thinking_for_prompt(true, None, &think_prompt));
+        assert!(!b.starts_in_thinking_for_prompt(true, None, &no_think_prompt));
+        assert!(!b.starts_in_thinking_for_prompt(true, Some(false), &think_prompt));
+
+        let mut state = b
+            .build_budget_state(true, None, Some(2), &think_prompt)
+            .expect("budget=2 active");
+        assert!(state.is_in_thinking());
+        assert_eq!(state.observe_token(42), ThinkingStepOutcome::Continue);
+        assert_eq!(state.observe_token(43), ThinkingStepOutcome::TriggerClose);
+        assert_eq!(state.take_pending_close(), vec![198, 120_030, 198]);
     }
 }
