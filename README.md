@@ -112,14 +112,32 @@ See [docs/serve.md](./docs/serve.md#server-flags) for the full configuration ref
 
 ### Connect Coding Agents & SDKs
 
-- **Claude Code (Anthropic Messages API)**:
+- **Claude Code (`~/.claude/settings.json`)**:
 
-  ```sh
-  ANTHROPIC_BASE_URL=http://127.0.0.1:8000 \
-  ANTHROPIC_API_KEY=local \
-  ANTHROPIC_MODEL=genie \
-  claude
+  ```json
+  {
+    "env": {
+      "ANTHROPIC_BASE_URL": "http://127.0.0.1:8000",
+      "ANTHROPIC_AUTH_TOKEN": "local",
+      "ANTHROPIC_MODEL": "genie"
+    }
+  }
   ```
+
+- **Codex (`~/.codex/config.toml`)**:
+
+  ```toml
+  model = "genie"
+  model_provider = "genie"
+
+  [model_providers.genie]
+  name = "Genie"
+  base_url = "http://127.0.0.1:8000/v1"
+  wire_api = "responses"
+  requires_openai_auth = true
+  ```
+
+  > OpenAI-compatible clients (`OPENAI_BASE_URL` / `base_url`) require the `/v1` suffix (`http://127.0.0.1:8000/v1`), whereas Anthropic clients (`ANTHROPIC_BASE_URL`) omit `/v1`.
 
 - **OpenAI Chat Completions / Responses API**:
 

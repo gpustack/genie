@@ -240,6 +240,37 @@ OpenAI endpoints (`/v1/models`, `/v1/chat/completions`, `/v1/responses`) return 
 
 Reserved error shapes defined in [crates/server/src/error.rs](../crates/server/src/error.rs) (`headers_too_large`, `content_length_required`, `chunked_not_supported`, `malformed_request`, `http_version_not_supported`) are not emitted by the HTTP layer.
 
+### Coding Agent Configuration
+
+#### Claude Code
+
+Create or edit `~/.claude/settings.json` (note that `ANTHROPIC_BASE_URL` omits `/v1`):
+
+```json
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:8000",
+    "ANTHROPIC_AUTH_TOKEN": "local",
+    "ANTHROPIC_MODEL": "genie"
+  }
+}
+```
+
+#### Codex
+
+Create or edit `~/.codex/config.toml` (note that OpenAI-compatible `base_url` requires the `/v1` suffix):
+
+```toml
+model = "genie"
+model_provider = "genie"
+
+[model_providers.genie]
+name = "Genie"
+base_url = "http://127.0.0.1:8000/v1"
+wire_api = "responses"
+requires_openai_auth = true
+```
+
 ### HTTP Examples
 
 List the served model and its sampling limits:
@@ -254,7 +285,7 @@ Send a non-streaming chat completion request:
 curl -s http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "my-model",
+    "model": "genie",
     "messages": [{"role": "user", "content": "Explain prefix caching in one sentence."}],
     "max_tokens": 64,
     "temperature": 0.0
@@ -267,7 +298,7 @@ Send a streaming chat completion request:
 curl -N http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "my-model",
+    "model": "genie",
     "messages": [{"role": "user", "content": "Count from 1 to 5."}],
     "stream": true
   }'
