@@ -1995,8 +1995,6 @@ impl Drain {
     }
 }
 
-/// One request's decode state.
-///
 /// Empty EOS set used when a request sets `ignore_eos = true`.
 static EMPTY_EOS: BTreeSet<u32> = BTreeSet::new();
 
@@ -2008,6 +2006,8 @@ fn effective_eos(eos: &BTreeSet<u32>, ignore_eos: bool) -> &BTreeSet<u32> {
     }
 }
 
+/// One request's decode state.
+///
 /// The resident serves a group of requests together, so everything the decode
 /// loop touches is per request and lives here: two requests in a group must
 /// not share a sampler, a history, a text filter or a drain. A field on the

@@ -144,21 +144,29 @@ fn to_sampler_params(p: SamplingParams) -> sampling::Params {
     }
 }
 
-fn map_gpu_error(err: GpuError) -> GenerationError {
+fn map_gpu_error_ref(err: &GpuError) -> GenerationError {
     match err {
         GpuError::NoCandidates => GenerationError::NoCandidates,
         other => GenerationError::Device(other.to_string()),
     }
 }
 
-fn map_hy4_error(err: Hy4ModelError) -> GenerationError {
+fn map_gpu_error(err: GpuError) -> GenerationError {
+    map_gpu_error_ref(&err)
+}
+
+fn map_hy4_error_ref(err: &Hy4ModelError) -> GenerationError {
     match err {
-        Hy4ModelError::Gpu(g) => map_gpu_error(g),
+        Hy4ModelError::Gpu(g) => map_gpu_error_ref(g),
         Hy4ModelError::TokenOutOfVocabulary { token, vocab_size } => invalid(format!(
             "token {token} out of vocabulary range 0..{vocab_size}"
         )),
         other => GenerationError::Device(other.to_string()),
     }
+}
+
+fn map_hy4_error(err: Hy4ModelError) -> GenerationError {
+    map_hy4_error_ref(&err)
 }
 
 fn stable_hash64(salt: &str, model_key: &str, weights_key: &str) -> u64 {
@@ -2195,8 +2203,7 @@ impl Hy4FlashResident {
             for _ in 0..num_lanes {
                 let lane = active_lanes.remove(0);
                 let events = Arc::clone(&lane.job.events);
-                lane.job
-                    .fail(map_hy4_error(Hy4ModelError::InvalidState(err.to_string())));
+                lane.job.fail(map_hy4_error_ref(&err));
                 intake.forget_job(&events);
                 self.recycle(lane.session, lane.sampler);
             }
@@ -2268,8 +2275,7 @@ impl Hy4FlashResident {
             for _ in 0..num_lanes {
                 let lane = active_lanes.remove(0);
                 let events = Arc::clone(&lane.job.events);
-                lane.job
-                    .fail(map_hy4_error(Hy4ModelError::InvalidState(err.to_string())));
+                lane.job.fail(map_hy4_error_ref(&err));
                 intake.forget_job(&events);
                 self.recycle(lane.session, lane.sampler);
             }
@@ -2414,8 +2420,7 @@ impl Hy4FlashResident {
             for _ in 0..num_lanes {
                 let lane = active_lanes.remove(0);
                 let events = Arc::clone(&lane.job.events);
-                lane.job
-                    .fail(map_hy4_error(Hy4ModelError::InvalidState(err.to_string())));
+                lane.job.fail(map_hy4_error_ref(&err));
                 intake.forget_job(&events);
                 self.recycle(lane.session, lane.sampler);
             }

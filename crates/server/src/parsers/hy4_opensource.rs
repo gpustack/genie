@@ -338,6 +338,7 @@ impl NativeToolParser for Hy4OpensourceToolParser {
         } else if self.in_tool_calls
             || self.raw.contains(CALLS_OPEN)
             || self.raw.contains(CALL_OPEN)
+            || trailing_prefix_hold(&self.raw, &[CALLS_OPEN, CALL_OPEN, THINK_OPEN]) > 0
         {
             truncated = true;
         } else if !self.raw.is_empty() {
@@ -490,6 +491,19 @@ mod tests {
         assert!(
             truncated,
             "unclosed </tool_calls:opensource> must report truncation"
+        );
+
+        let mut partial_tag = Box::new(Hy4OpensourceToolParser::new(false));
+        let first = partial_tag.feed("hello <tool_call:open").unwrap();
+        assert_eq!(first, vec![Outcome::Content("hello ".to_string())]);
+        let (tail, partial_truncated) = partial_tag.finish();
+        assert!(
+            partial_truncated,
+            "trailing partial opening tag must report truncation"
+        );
+        assert!(
+            tail.is_empty(),
+            "partial opening tag must not leak as assistant content"
         );
 
         for bad in [

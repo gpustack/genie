@@ -446,10 +446,9 @@ fn cpu_mla_vup_gate_f64(
 fn check_rel_l2_cos(
     label: &str,
     reference: &[f32],
-    candidate: &mut [f32],
+    candidate: &[f32],
     max_rel_l2: f64,
     min_cos: f64,
-    inject_perturbation: bool,
 ) -> Result<(f32, f32), String> {
     if reference.len() != candidate.len() {
         return Err(format!(
@@ -462,9 +461,6 @@ fn check_rel_l2_cos(
         .iter()
         .fold(0.0f32, |acc, &v| acc.max(v.abs()))
         .max(1.0);
-    if inject_perturbation && !candidate.is_empty() {
-        candidate[0] += 10.0 + largest;
-    }
 
     let mut dot = 0.0f64;
     let mut na = 0.0f64;
@@ -2120,12 +2116,19 @@ pub(super) fn verify_dsa_indexer(inject_perturbation: bool) -> Result<SuiteOutco
         .map_err(|e| gpu_err("tie dsa_idx_select", e))?;
         enc.finish().map_err(|e| gpu_err("finish tie", e))?;
         let count = read_i32_vec(&counts_buf, 1)?[0] as usize;
-        if count != 2048 {
-            return Err(format!("dsa_idx_select tie stress count={count} != 2048"));
+        let top_tokens = DEFAULT_DSA_TOP_POOLS * DSA_POOL_RATIO;
+        let tail_start = (p0 / DSA_POOL_RATIO) * DSA_POOL_RATIO;
+        let tail_len = p0 + 1 - tail_start;
+        let expected_count = (top_tokens + tail_len).min(DEFAULT_DSA_MAX_KEYS);
+        if count != expected_count {
+            return Err(format!(
+                "dsa_idx_select tie stress count={count} != {expected_count}"
+            ));
         }
         let keys = read_i32_vec(&keys_buf, count)?;
-        let expected_head: Vec<i32> = (0..2044).collect();
-        if keys[..2044] != expected_head[..] || keys[2044..2048] != [2496, 2497, 2498, 2499] {
+        let expected_head: Vec<i32> = (0..top_tokens as i32).collect();
+        let expected_tail: Vec<i32> = (tail_start as i32..=p0 as i32).collect();
+        if keys[..top_tokens] != expected_head[..] || keys[top_tokens..count] != expected_tail[..] {
             return Err(
                 "dsa_idx_select +0.0/-0.0 tie stress failed canonical ascending order".into(),
             );
@@ -2216,9 +2219,10 @@ pub(super) fn verify_dsa_indexer(inject_perturbation: bool) -> Result<SuiteOutco
 
         let tree_counts = read_i32_vec(&counts_tree_buf, 8)?;
         let tree_keys = read_i32_vec(&keys_tree_buf, 8 * DEFAULT_DSA_MAX_KEYS)?;
-        let expected_node7: Vec<i32> = (0..26).collect();
-        if tree_counts[7] != 26
-            || tree_keys[7 * DEFAULT_DSA_MAX_KEYS..7 * DEFAULT_DSA_MAX_KEYS + 26]
+        let expected_node7_len = p0_tree + usize::from(tree.depths()[7]) + 1;
+        let expected_node7: Vec<i32> = (0..expected_node7_len as i32).collect();
+        if tree_counts[7] as usize != expected_node7_len
+            || tree_keys[7 * DEFAULT_DSA_MAX_KEYS..7 * DEFAULT_DSA_MAX_KEYS + expected_node7_len]
                 != expected_node7[..]
         {
             return Err("dsa_idx_select_tree node 7 mismatch".into());
@@ -3029,7 +3033,7 @@ pub(super) fn verify_moe_e512_clamped(inject_perturbation: bool) -> Result<Suite
         .map_err(|e| gpu_err("moe_route_topk_e512", e))?;
         enc.finish().map_err(|e| gpu_err("finish route", e))?;
 
-        let (exp_ids, mut exp_wts, _) =
+        let (exp_ids, exp_wts, _) =
             cpu_route_and_moe(&vec![0.0; t_r * D], &logits_host, t_r, scoring, Some(10.0));
         let got_ids = ws.topk_ids.read_u32().map_err(|e| gpu_err("read ids", e))?;
         let mut got_wts = ws
@@ -3047,7 +3051,6 @@ pub(super) fn verify_moe_e512_clamped(inject_perturbation: bool) -> Result<Suite
             1.0e-5,
             false,
         )?;
-        let _ = &mut exp_wts;
         worst_abs = worst_abs.max(a);
         worst_rel = worst_rel.max(r);
         cases += 1;
@@ -3075,14 +3078,12 @@ pub(super) fn verify_moe_e512_clamped(inject_perturbation: bool) -> Result<Suite
             cpu_route_and_moe(&x_host, &logits_host, tokens, MoeScoringKind::Sigmoid, None);
 
         // Negative control invariant: ensure fixture triggers clamping AND unclamped fails parity.
-        let mut unclamped_probe = ref_unclamped.clone();
         if check_rel_l2_cos(
             "unclamped_probe",
             &ref_clamped,
-            &mut unclamped_probe,
+            &ref_unclamped,
             5.0e-3,
             0.9999,
-            false,
         )
         .is_ok()
         {
@@ -3125,14 +3126,13 @@ pub(super) fn verify_moe_e512_clamped(inject_perturbation: bool) -> Result<Suite
         .map_err(|e| gpu_err("fused e512 gemv", e))?;
         enc.finish().map_err(|e| gpu_err("finish fused gemv", e))?;
 
-        let mut got_fused = out_fused.read_f32().map_err(|e| gpu_err("read fused", e))?;
+        let got_fused = out_fused.read_f32().map_err(|e| gpu_err("read fused", e))?;
         let (a, r) = check_rel_l2_cos(
             &format!("moe_e512_fused_gemv(M={tokens})"),
             &ref_clamped,
-            &mut got_fused,
+            &got_fused,
             5.0e-3,
             0.9999,
-            false,
         )?;
         worst_abs = worst_abs.max(a);
         worst_rel = worst_rel.max(r);
@@ -3147,14 +3147,13 @@ pub(super) fn verify_moe_e512_clamped(inject_perturbation: bool) -> Result<Suite
         encode_moe_indirect_gemv(&enc, &x_buf, w13, w2, &ws, &out_plain, tokens, clamped_act)
             .map_err(|e| gpu_err("plain e512 gemv", e))?;
         enc.finish().map_err(|e| gpu_err("finish plain gemv", e))?;
-        let mut got_plain = out_plain.read_f32().map_err(|e| gpu_err("read plain", e))?;
+        let got_plain = out_plain.read_f32().map_err(|e| gpu_err("read plain", e))?;
         let (a2, r2) = check_rel_l2_cos(
             &format!("moe_e512_plain_gemv(M={tokens})"),
             &ref_clamped,
-            &mut got_plain,
+            &got_plain,
             5.0e-5,
             0.999_999,
-            false,
         )?;
         worst_abs = worst_abs.max(a2);
         worst_rel = worst_rel.max(r2);
@@ -3200,14 +3199,13 @@ pub(super) fn verify_moe_e512_clamped(inject_perturbation: bool) -> Result<Suite
         encode_moe_bucketed_gemm(&enc, &x_buf, w13, w2, &ws, &out_gemm, tokens, clamped_act)
             .map_err(|e| gpu_err("bucketed gemm", e))?;
         enc.finish().map_err(|e| gpu_err("finish gemm", e))?;
-        let mut got_gemm = out_gemm.read_f32().map_err(|e| gpu_err("read gemm", e))?;
+        let got_gemm = out_gemm.read_f32().map_err(|e| gpu_err("read gemm", e))?;
         let (a, r) = check_rel_l2_cos(
             &format!("moe_e512_hmma_gemm(M={tokens})"),
             &ref_clamped,
-            &mut got_gemm,
+            &got_gemm,
             5.0e-3,
             0.9999,
-            false,
         )?;
         worst_abs = worst_abs.max(a);
         worst_rel = worst_rel.max(r);
@@ -3237,16 +3235,15 @@ pub(super) fn verify_moe_e512_clamped(inject_perturbation: bool) -> Result<Suite
             )
             .map_err(|e| gpu_err("tensor gemm", e))?;
             enc.finish().map_err(|e| gpu_err("finish tensor gemm", e))?;
-            let mut got_tensor = out_tensor
+            let got_tensor = out_tensor
                 .read_f32()
                 .map_err(|e| gpu_err("read tensor", e))?;
             let (at, rt) = check_rel_l2_cos(
                 &format!("moe_e512_tensor_fp16(M={tokens})"),
                 &ref_clamped,
-                &mut got_tensor,
+                &got_tensor,
                 5.0e-3,
                 0.9999,
-                false,
             )?;
             worst_abs = worst_abs.max(at);
             worst_rel = worst_rel.max(rt);
@@ -3276,14 +3273,13 @@ pub(super) fn verify_moe_e512_clamped(inject_perturbation: bool) -> Result<Suite
                 )
                 .map_err(|e| gpu_err("w4a8 gemm", e))?;
                 enc.finish().map_err(|e| gpu_err("finish w4a8 gemm", e))?;
-                let mut got_w4a8 = out_w4a8.read_f32().map_err(|e| gpu_err("read w4a8", e))?;
+                let got_w4a8 = out_w4a8.read_f32().map_err(|e| gpu_err("read w4a8", e))?;
                 let (aw, rw) = check_rel_l2_cos(
                     &format!("moe_e512_tensor_w4a8(M={tokens})"),
                     &ref_clamped,
-                    &mut got_w4a8,
+                    &got_w4a8,
                     6.0e-2,
                     0.995,
-                    false,
                 )?;
                 worst_abs = worst_abs.max(aw);
                 worst_rel = worst_rel.max(rw);

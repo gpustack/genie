@@ -2222,7 +2222,13 @@ fn read_speculative_subdir_from_config(model_dir: &Path) -> Option<PathBuf> {
     {
         return None;
     }
-    Some(model_dir.join(rel))
+    let candidate = model_dir.join(rel);
+    let root_canon = std::fs::canonicalize(model_dir).ok()?;
+    let cand_canon = std::fs::canonicalize(&candidate).ok()?;
+    if !cand_canon.starts_with(&root_canon) {
+        return None;
+    }
+    Some(candidate)
 }
 
 /// Discover a bundled speculative drafter directory containing `config.json`.
