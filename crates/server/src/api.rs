@@ -258,7 +258,12 @@ async fn messages(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
     if shared.shutdown.load(Ordering::SeqCst) {
         return AnthropicError::from_api_error(&ApiError::shutting_down()).into_response();
     }
-    let request = match anthropic::parse_messages_request(&body, &shared.model_id, &shared.limits) {
+    let request = match anthropic::parse_messages_request_for_format(
+        &body,
+        &shared.model_id,
+        &shared.limits,
+        shared.output_format,
+    ) {
         Ok(request) => request,
         Err(error) => return error.into_response(),
     };
@@ -331,8 +336,12 @@ async fn responses_handler(State(shared): State<Arc<Shared>>, body: Bytes) -> Re
     if shared.shutdown.load(Ordering::SeqCst) {
         return error_response(&ApiError::shutting_down());
     }
-    let request = match responses::parse_responses_request(&body, &shared.model_id, &shared.limits)
-    {
+    let request = match responses::parse_responses_request_for_format(
+        &body,
+        &shared.model_id,
+        &shared.limits,
+        shared.output_format,
+    ) {
         Ok(request) => request,
         Err(error) => return error_response(&error),
     };

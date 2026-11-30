@@ -45,10 +45,37 @@ impl OutputFormat {
     /// Accepted `reasoning_effort` strings for `/v1/chat/completions` on this format.
     pub fn reasoning_efforts(self) -> &'static [&'static str] {
         match self {
-            Self::QwenXml => &["xhigh", "medium", "low"],
+            Self::QwenXml => &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
             Self::Hy4Opensource => &[
-                "max", "high", "no_think", "xhigh", "medium", "low", "none", "minimal",
+                "no_think", "none", "minimal", "low", "medium", "high", "xhigh", "max",
             ],
+        }
+    }
+
+    /// Normalize a wire `reasoning_effort` / `output_config.effort` / `reasoning.effort`
+    /// string into `(enable_thinking_override, canonical_effort)` for this output format.
+    ///
+    /// Returns `None` if `raw` is not a recognized effort level for this format.
+    pub fn normalize_reasoning_effort(
+        self,
+        raw: &str,
+    ) -> Option<(Option<bool>, Option<&'static str>)> {
+        match self {
+            Self::QwenXml => match raw {
+                "none" | "no_think" => Some((Some(false), None)),
+                "minimal" | "low" => Some((None, Some("low"))),
+                "medium" => Some((None, Some("medium"))),
+                "high" | "xhigh" | "max" => Some((None, Some("xhigh"))),
+                _ => None,
+            },
+            Self::Hy4Opensource => match raw {
+                "none" | "no_think" => Some((Some(false), Some("no_think"))),
+                "minimal" | "low" => Some((None, Some("low"))),
+                "medium" => Some((None, Some("medium"))),
+                "high" => Some((None, Some("high"))),
+                "xhigh" | "max" => Some((None, Some("max"))),
+                _ => None,
+            },
         }
     }
 }

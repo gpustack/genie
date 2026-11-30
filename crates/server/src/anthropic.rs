@@ -101,6 +101,7 @@ pub struct AnthropicRequest {
     pub tools: Vec<ToolSpec>,
     pub tool_choice: ResolvedToolChoice,
     pub enable_thinking: Option<bool>,
+    pub reasoning_effort: Option<String>,
     pub thinking_budget: Option<usize>,
     pub estimated_input_tokens: u64,
 }
@@ -141,7 +142,7 @@ impl AnthropicRequest {
             tools,
             tool_choice,
             enable_thinking: self.enable_thinking,
-            reasoning_effort: None,
+            reasoning_effort: self.reasoning_effort,
             thinking_budget: self.thinking_budget,
             ignore_eos: false,
         }
@@ -154,7 +155,24 @@ pub fn parse_messages_request(
     served_model: &str,
     limits: &Limits,
 ) -> Result<AnthropicRequest, AnthropicError> {
-    parse_request_inner(body, served_model, limits, true)
+    parse_request_inner(
+        body,
+        served_model,
+        limits,
+        true,
+        crate::parsers::OutputFormat::QwenXml,
+    )
+}
+
+/// Parse and validate an Anthropic `POST /v1/messages` request using the served
+/// model's [`crate::parsers::OutputFormat`].
+pub fn parse_messages_request_for_format(
+    body: &[u8],
+    served_model: &str,
+    limits: &Limits,
+    output_format: crate::parsers::OutputFormat,
+) -> Result<AnthropicRequest, AnthropicError> {
+    parse_request_inner(body, served_model, limits, true, output_format)
 }
 
 /// Parse and validate an Anthropic `POST /v1/messages/count_tokens` request.
@@ -163,7 +181,13 @@ pub fn parse_count_tokens_request(
     served_model: &str,
     limits: &Limits,
 ) -> Result<AnthropicRequest, AnthropicError> {
-    parse_request_inner(body, served_model, limits, false)
+    parse_request_inner(
+        body,
+        served_model,
+        limits,
+        false,
+        crate::parsers::OutputFormat::QwenXml,
+    )
 }
 
 fn parse_request_inner(
@@ -171,6 +195,7 @@ fn parse_request_inner(
     served_model: &str,
     limits: &Limits,
     require_max_tokens: bool,
+    output_format: crate::parsers::OutputFormat,
 ) -> Result<AnthropicRequest, AnthropicError> {
     let document: Value = serde_json::from_slice(body)
         .map_err(|err| AnthropicError::from_api_error(&ApiError::invalid_json(err.to_string())))?;
@@ -239,14 +264,28 @@ fn parse_request_inner(
             AnthropicError::new(400, "invalid_request_error", "'stream' must be a boolean")
         })?,
     };
-    let (enable_thinking, thinking_budget) = parse_thinking(object.get("thinking"))?;
+    let (thinking_enabled, thinking_budget) = parse_thinking(object.get("thinking"))?;
+    let (effort_enable_thinking, effort_value) =
+        parse_output_config_effort(object.get("output_config"), output_format)?;
+    let (enable_thinking, reasoning_effort) = match (thinking_enabled, effort_enable_thinking) {
+        (Some(false), _) => (Some(false), None),
+        (Some(true), Some(false)) => {
+            return Err(AnthropicError::new(
+                400,
+                "invalid_request_error",
+                "'output_config.effort' disables thinking, which conflicts with 'thinking.type' = 'enabled'",
+            ));
+        }
+        (None, Some(false)) => (Some(false), effort_value),
+        (et, _) => (et, effort_value),
+    };
     let history_policy = parse_anthropic_context_management(object.get("context_management"))?;
     prune_thinking_history(&mut messages, history_policy);
 
     // Benign metadata fields sent by Claude Code (`metadata`, `betas`,
-    // `service_tier`, `cache_control`, `output_config`, `speed`, `container`,
-    // `mcp_servers`, `anthropic_version`) are ignored intentionally so coding
-    // agents do not fail with 400.
+    // `service_tier`, `cache_control`, `speed`, `container`, `mcp_servers`,
+    // `anthropic_version`, and non-effort keys inside `output_config`) are
+    // ignored intentionally so coding agents do not fail with 400.
 
     let estimated_input_tokens = estimate_input_tokens(&messages, &tools);
 
@@ -262,6 +301,7 @@ fn parse_request_inner(
         tools,
         tool_choice,
         enable_thinking,
+        reasoning_effort,
         thinking_budget,
         estimated_input_tokens,
     })
@@ -1060,6 +1100,42 @@ fn parse_thinking(value: Option<&Value>) -> Result<(Option<bool>, Option<usize>)
     }
 }
 
+fn parse_output_config_effort(
+    value: Option<&Value>,
+    output_format: crate::parsers::OutputFormat,
+) -> Result<(Option<bool>, Option<String>), AnthropicError> {
+    let Some(value) = value else {
+        return Ok((None, None));
+    };
+    if value.is_null() {
+        return Ok((None, None));
+    }
+    let obj = value.as_object().ok_or_else(|| {
+        AnthropicError::new(
+            400,
+            "invalid_request_error",
+            "'output_config' must be an object",
+        )
+    })?;
+    let Some(effort_val) = obj.get("effort") else {
+        return Ok((None, None));
+    };
+    if effort_val.is_null() {
+        return Ok((None, None));
+    }
+    let effort = effort_val.as_str().ok_or_else(|| {
+        AnthropicError::new(
+            400,
+            "invalid_request_error",
+            "'output_config.effort' must be a string",
+        )
+    })?;
+    Ok(output_format
+        .normalize_reasoning_effort(effort)
+        .map(|(et, norm)| (et, norm.map(str::to_string)))
+        .unwrap_or((None, None)))
+}
+
 /// Deterministic, tokenizer-free input token estimate for `/v1/messages/count_tokens`
 /// and `message_start` SSE usage headers.
 ///
@@ -1572,5 +1648,82 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(bad_budget.status, 400);
+    }
+
+    #[test]
+    fn anthropic_parses_output_config_effort_across_formats() {
+        let limits = Limits::default();
+        let make = |extra: &str| {
+            format!(
+                r#"{{"model":"m","max_tokens":128,{extra}"messages":[{{"role":"user","content":"hi"}}]}}"#
+            )
+        };
+
+        // QwenXml maps standard Anthropic efforts (`low`/`medium`/`high`/`max`).
+        let high = parse_messages_request(
+            make(r#""thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"#).as_bytes(),
+            "m",
+            &limits,
+        )
+        .unwrap();
+        assert_eq!(high.reasoning_effort.as_deref(), Some("xhigh"));
+        assert_eq!(
+            high.into_generate().reasoning_effort.as_deref(),
+            Some("xhigh")
+        );
+
+        let low = parse_messages_request(
+            make(r#""output_config":{"effort":"low","format":{"type":"json_schema"}},"#).as_bytes(),
+            "m",
+            &limits,
+        )
+        .unwrap();
+        assert_eq!(low.reasoning_effort.as_deref(), Some("low"));
+
+        // Hy4Opensource preserves distinct native `high` vs `max`.
+        let hy4_high = parse_messages_request_for_format(
+            make(r#""output_config":{"effort":"high"},"#).as_bytes(),
+            "m",
+            &limits,
+            crate::parsers::OutputFormat::Hy4Opensource,
+        )
+        .unwrap();
+        assert_eq!(hy4_high.reasoning_effort.as_deref(), Some("high"));
+        let hy4_max = parse_messages_request_for_format(
+            make(r#""output_config":{"effort":"max"},"#).as_bytes(),
+            "m",
+            &limits,
+            crate::parsers::OutputFormat::Hy4Opensource,
+        )
+        .unwrap();
+        assert_eq!(hy4_max.reasoning_effort.as_deref(), Some("max"));
+
+        // Explicit `thinking.type: disabled` overrides effort.
+        let disabled = parse_messages_request(
+            make(r#""thinking":{"type":"disabled"},"output_config":{"effort":"high"},"#).as_bytes(),
+            "m",
+            &limits,
+        )
+        .unwrap();
+        assert_eq!(disabled.enable_thinking, Some(false));
+        assert_eq!(disabled.reasoning_effort, None);
+
+        // `output_config.effort: none` conflicts with `thinking.type: enabled`.
+        let conflict = parse_messages_request(
+            make(r#""thinking":{"type":"enabled","budget_tokens":64},"output_config":{"effort":"none"},"#).as_bytes(),
+            "m",
+            &limits,
+        )
+        .unwrap_err();
+        assert_eq!(conflict.status, 400);
+
+        // Non-string effort returns 400.
+        let bad_type = parse_messages_request(
+            make(r#""output_config":{"effort":123},"#).as_bytes(),
+            "m",
+            &limits,
+        )
+        .unwrap_err();
+        assert_eq!(bad_type.status, 400);
     }
 }

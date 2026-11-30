@@ -100,6 +100,22 @@ pub fn parse_responses_request(
     served_model: &str,
     limits: &Limits,
 ) -> Result<ResponsesRequest, ApiError> {
+    parse_responses_request_for_format(
+        body,
+        served_model,
+        limits,
+        crate::parsers::OutputFormat::QwenXml,
+    )
+}
+
+/// Parse and validate a stateless OpenAI `POST /v1/responses` request using the
+/// served model's [`crate::parsers::OutputFormat`].
+pub fn parse_responses_request_for_format(
+    body: &[u8],
+    served_model: &str,
+    limits: &Limits,
+    output_format: crate::parsers::OutputFormat,
+) -> Result<ResponsesRequest, ApiError> {
     let document: Value =
         serde_json::from_slice(body).map_err(|err| ApiError::invalid_json(err.to_string()))?;
     let object = document.as_object().ok_or_else(|| {
@@ -193,7 +209,7 @@ pub fn parse_responses_request(
         enable_thinking,
         effort: reasoning_effort,
         budget_tokens: reasoning_budget,
-    } = parse_reasoning(object.get("reasoning"))?;
+    } = parse_reasoning(object.get("reasoning"), output_format)?;
     let top_thinking_budget =
         parse_optional_non_negative_usize(object.get("thinking_budget"), "thinking_budget", true)?;
     let thinking_budget = merge_non_conflicting_usize(
@@ -237,7 +253,10 @@ struct ParsedReasoning {
     budget_tokens: Option<usize>,
 }
 
-fn parse_reasoning(value: Option<&Value>) -> Result<ParsedReasoning, ApiError> {
+fn parse_reasoning(
+    value: Option<&Value>,
+    output_format: crate::parsers::OutputFormat,
+) -> Result<ParsedReasoning, ApiError> {
     let empty = ParsedReasoning {
         enable_thinking: None,
         effort: None,
@@ -277,13 +296,10 @@ fn parse_reasoning(value: Option<&Value>) -> Result<ParsedReasoning, ApiError> {
             "'reasoning.effort' must be a string".into(),
         )
     })?;
-    let (enable_thinking, effort) = match effort {
-        "none" | "no_think" => (Some(false), None),
-        "minimal" | "low" => (None, Some("low".to_string())),
-        "medium" => (None, Some("medium".to_string())),
-        "high" | "xhigh" | "max" => (None, Some("xhigh".to_string())),
-        _ => (None, None),
-    };
+    let (enable_thinking, effort) = output_format
+        .normalize_reasoning_effort(effort)
+        .map(|(et, norm)| (et, norm.map(str::to_string)))
+        .unwrap_or((None, None));
     Ok(ParsedReasoning {
         enable_thinking,
         effort,

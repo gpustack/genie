@@ -289,8 +289,8 @@ pub fn parse_chat_request_for_format(
         "preserve_thinking",
         "chat_template_kwargs.preserve_thinking",
     )?;
-    let reasoning_effort = match object.get("reasoning_effort") {
-        None => None,
+    let (effort_enable_thinking, reasoning_effort) = match object.get("reasoning_effort") {
+        None | Some(Value::Null) => (None, None),
         Some(value) => {
             let text = value.as_str().ok_or_else(|| {
                 ApiError::invalid_value(
@@ -308,9 +308,18 @@ pub fn parse_chat_request_for_format(
                     ),
                 ));
             }
-            Some(text.to_string())
+            let (et, norm) = output_format
+                .normalize_reasoning_effort(text)
+                .expect("allow-listed reasoning_effort must normalize");
+            (et, norm.map(str::to_string))
         }
     };
+    let enable_thinking = merge_non_conflicting_bool(
+        enable_thinking,
+        effort_enable_thinking,
+        "enable_thinking",
+        "reasoning_effort",
+    )?;
     let banned_tokens = match object.get("banned_tokens") {
         None => None,
         Some(value) => {
@@ -2069,6 +2078,35 @@ mod tests {
             parse(&good).unwrap().reasoning_effort.as_deref(),
             Some("medium")
         );
+
+        // Standard OpenAI effort aliases normalize cleanly on QwenXml.
+        let high =
+            base_body().replace(r#""messages":"#, r#""reasoning_effort":"high","messages":"#);
+        assert_eq!(
+            parse(&high).unwrap().reasoning_effort.as_deref(),
+            Some("xhigh")
+        );
+        let minimal = base_body().replace(
+            r#""messages":"#,
+            r#""reasoning_effort":"minimal","messages":"#,
+        );
+        assert_eq!(
+            parse(&minimal).unwrap().reasoning_effort.as_deref(),
+            Some("low")
+        );
+        let none =
+            base_body().replace(r#""messages":"#, r#""reasoning_effort":"none","messages":"#);
+        let parsed_none = parse(&none).unwrap();
+        assert_eq!(parsed_none.enable_thinking, Some(false));
+        assert_eq!(parsed_none.reasoning_effort, None);
+
+        // Conflicting `enable_thinking: true` + `reasoning_effort: "none"` returns 400.
+        let conflict = base_body().replace(
+            r#""messages":"#,
+            r#""enable_thinking":true,"reasoning_effort":"none","messages":"#,
+        );
+        assert_eq!(parse_error(&conflict).code, "invalid_value");
+
         let bad = base_body().replace(
             r#""messages":"#,
             r#""reasoning_effort":"extreme","messages":"#,
