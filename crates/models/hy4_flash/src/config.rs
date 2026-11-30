@@ -486,6 +486,8 @@ pub struct Hy4TextConfig {
     #[serde(default)]
     pub speculative_config: Option<Hy4SpeculativeConfig>,
     #[serde(default)]
+    pub dfly_block_size: Option<usize>,
+    #[serde(default)]
     pub dfly_num_hidden_layers: Option<usize>,
     #[serde(default)]
     pub dfly_target_kv_layers: Option<Vec<usize>>,
@@ -1449,6 +1451,83 @@ impl Dfly2Config {
         };
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Synthesize a validated [`Dfly2Config`] directly from the target
+    /// checkpoint's root `config.json` (`dfly_*` and `speculative_config`
+    /// fields) when DFly2 weights live inline in `model.safetensors.index.json`
+    /// (`model.dfly_layers.*`) or root `dfly.safetensors` without a separate
+    /// `dfly/config.json`.
+    pub fn from_target_config(target: &Hy4Config) -> Result<Option<Self>, Hy4ConfigError> {
+        let tc = &target.text;
+        let Some(num_hidden_layers) = tc.dfly_num_hidden_layers.filter(|&n| n > 0) else {
+            return Ok(None);
+        };
+        let target_kv_layers = match &tc.dfly_target_kv_layers {
+            Some(v) if !v.is_empty() => v.clone(),
+            _ => return Ok(None),
+        };
+        let target_index_layer = match &tc.dfly_target_index_layer {
+            Some(v) if !v.is_empty() => v.clone(),
+            _ => target_kv_layers.clone(),
+        };
+        let block_size = tc
+            .dfly_block_size
+            .or_else(|| {
+                tc.speculative_config
+                    .as_ref()
+                    .and_then(|s| s.num_speculative_tokens)
+                    .map(|n| n + 1)
+            })
+            .unwrap_or(6);
+        let rope_params = tc
+            .rope_parameters
+            .get("deepseek_sparse_attention")
+            .or_else(|| tc.rope_parameters.get("full_attention"))
+            .or_else(|| tc.rope_parameters.values().next());
+        let rope_theta = rope_params.map_or(10_000_000.0, |r| r.rope_theta);
+        let mrope_interleaved = rope_params.is_none_or(|r| r.mrope_interleaved);
+        let mrope_section = rope_params.map_or([12, 10, 10], |r| r.mrope_section);
+
+        let cfg = Self {
+            model_type: DFLY2_MODEL_TYPE.to_string(),
+            block_size,
+            num_hidden_layers,
+            num_target_layers: tc.num_hidden_layers,
+            hidden_size: tc.hidden_size,
+            intermediate_size: tc.intermediate_size,
+            num_attention_heads: tc.num_attention_heads,
+            q_lora_rank: tc.q_lora_rank,
+            kv_lora_rank: tc.kv_lora_rank,
+            qk_nope_head_dim: tc.qk_nope_head_dim,
+            qk_rope_head_dim: tc.qk_rope_head_dim,
+            v_head_dim: tc.v_head_dim,
+            vocab_size: Some(tc.vocab_size),
+            rms_norm_eps: tc.rms_norm_eps,
+            rope_theta,
+            mrope_interleaved,
+            mrope_section,
+            target_layer_ids: target_kv_layers.clone(),
+            target_kv_layers,
+            target_index_layer,
+            target_index_topk: tc.dfly_target_index_topk.unwrap_or(2048),
+            index_compress_ratio: tc.indexer_compress_ratio(),
+            index_group_topk: tc.compressed_indexer_group_topk.unwrap_or(512),
+            index_head_dim: tc.indexer_head_dim(),
+            index_num_heads: tc.indexer_num_heads(),
+            mask_token_id: tc.dfly_mask_token_id.unwrap_or(DEFAULT_DFLY2_MASK_TOKEN_ID),
+            mtp_fusion: tc
+                .dfly_mtp_fusion
+                .clone()
+                .unwrap_or_else(|| "slot0".to_string()),
+            enable_hidden_correction: tc.dfly_enable_hidden_correction.unwrap_or(true),
+            context_local_window: tc.dfly_context_local_window,
+            final_hidden_layer_id: None,
+            quant_group_size: None,
+        };
+        cfg.validate()?;
+        cfg.validate_against_target(target)?;
+        Ok(Some(cfg))
     }
 
     /// Validate structural invariants of [`Dfly2Config`].

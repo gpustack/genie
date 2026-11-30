@@ -670,11 +670,19 @@ fn probe_auto_context_input(
         let swa_bytes_per_layer = hy4_flash::hy4_swa_fixed_bytes_per_lane(&cfg, 2048)
             .checked_div(swa_layers)
             .unwrap_or(0) as u64;
+        let drafter_weight_bytes =
+            drafter_dir.map_or(0, |d| match hy4_flash::discover_dfly2_dir(d) {
+                hy4_flash::Dfly2Discovery::Found {
+                    estimated_weight_bytes,
+                    ..
+                } => estimated_weight_bytes as u64,
+                _ => directory_weight_bytes(d),
+            });
         return Ok(AutoContextInput {
             total_uma_bytes,
             working_set_bytes,
             model_weight_bytes,
-            drafter_weight_bytes: drafter_dir.map_or(0, directory_weight_bytes),
+            drafter_weight_bytes,
             max_position_embeddings: cfg.text.max_position_embeddings,
             full_attention_layers: dsa_layers,
             kv_heads: 1,
@@ -2335,6 +2343,11 @@ fn discover_model_speculator(model_dir: &Path) -> Option<PathBuf> {
         let dfly_candidate = model_dir.join(HY4_DFLY_SUBDIR);
         if dfly_candidate.is_dir() && dfly_candidate.join("config.json").is_file() {
             return Some(dfly_candidate);
+        }
+        if let hy4_flash::Dfly2Discovery::Found { dir, .. } =
+            hy4_flash::discover_dfly2_dir(model_dir)
+        {
+            return Some(dir);
         }
     }
     None

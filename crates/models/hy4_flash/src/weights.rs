@@ -1749,21 +1749,243 @@ impl Hy4Weights {
         &self.shard_paths
     }
 
+    /// Open a single standalone `.safetensors` file (for example root `dfly.safetensors`).
+    pub fn open_single_file(file_path: &Path) -> Result<Self, WeightsError> {
+        let dir = file_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let precision =
+            read_directory_precision(&dir).unwrap_or(CheckpointPrecision::UnquantizedOrMixed);
+        let parsed = parse_shard_header(file_path, 0)?;
+        let tensors = parsed
+            .into_iter()
+            .filter(|(k, _)| !k.starts_with(PAD_PREFIX))
+            .collect();
+        Ok(Self {
+            directory: dir,
+            precision,
+            shard_paths: vec![file_path.to_path_buf()],
+            tensors,
+        })
+    }
+
+    /// Open only the shards and tensors from `model.safetensors.index.json` (or
+    /// `index.json`) whose tensor key satisfies `predicate`.
+    ///
+    /// Returns `Ok(None)` when no index file exists or zero tensors match.
+    pub fn open_filtered(
+        directory: &Path,
+        predicate: impl Fn(&str) -> bool,
+    ) -> Result<Option<Self>, WeightsError> {
+        let idx_path = if directory.join("index.json").is_file() {
+            directory.join("index.json")
+        } else if directory.join("model.safetensors.index.json").is_file() {
+            directory.join("model.safetensors.index.json")
+        } else {
+            return Ok(None);
+        };
+        let bytes = std::fs::read(&idx_path).map_err(|err| WeightsError::Index {
+            path: idx_path.clone(),
+            reason: format!("cannot read {}: {err}", idx_path.display()),
+        })?;
+        let parsed: SafetensorsIndex =
+            serde_json::from_slice(&bytes).map_err(|err| WeightsError::Index {
+                path: idx_path.clone(),
+                reason: format!("invalid {}: {err}", idx_path.display()),
+            })?;
+        let matched: Vec<(String, String)> = parsed
+            .weight_map
+            .into_iter()
+            .filter(|(k, _)| !k.starts_with(PAD_PREFIX) && predicate(k))
+            .collect();
+        if matched.is_empty() {
+            return Ok(None);
+        }
+        let mut shard_names: Vec<String> = matched.iter().map(|(_, s)| s.clone()).collect();
+        shard_names.sort();
+        shard_names.dedup();
+
+        let precision =
+            read_directory_precision(directory).unwrap_or(CheckpointPrecision::UnquantizedOrMixed);
+        let mut shard_paths = Vec::with_capacity(shard_names.len());
+        let mut all_shard_tensors = Vec::with_capacity(shard_names.len());
+        for (idx, shard_name) in shard_names.iter().enumerate() {
+            let shard_path = directory.join(shard_name);
+            let header = parse_shard_header(&shard_path, idx)?;
+            shard_paths.push(shard_path);
+            all_shard_tensors.push(header);
+        }
+        let mut tensors = BTreeMap::new();
+        for (tensor_key, owner_name) in matched {
+            let shard_idx = shard_names
+                .binary_search(&owner_name)
+                .map_err(|_| WeightsError::MissingTensor(tensor_key.clone()))?;
+            let meta = all_shard_tensors[shard_idx]
+                .get(&tensor_key)
+                .cloned()
+                .ok_or_else(|| WeightsError::MissingTensor(tensor_key.clone()))?;
+            tensors.insert(tensor_key, meta);
+        }
+        Ok(Some(Self {
+            directory: directory.to_path_buf(),
+            precision,
+            shard_paths,
+            tensors,
+        }))
+    }
+
+    /// Resolve an inline Engram embedding table for `resolved_layer_idx` (0-based)
+    /// when stored inside `model.safetensors.index.json` shards (BF16 or affine quantized).
+    pub fn resolve_inline_engram_embedding(
+        &self,
+        resolved_layer_idx: usize,
+        expected_dim: usize,
+    ) -> Result<Option<InlineEngramEmbedding>, WeightsError> {
+        let prefixes = [
+            format!(
+                "language_model.model.layers.{resolved_layer_idx}.engram_layer.multi_head_embedding.embedding"
+            ),
+            format!(
+                "model.layers.{resolved_layer_idx}.engram_layer.multi_head_embedding.embedding"
+            ),
+        ];
+        for prefix in &prefixes {
+            let weight_key = format!("{prefix}.weight");
+            let Some(weight) = self.tensors.get(&weight_key).cloned() else {
+                continue;
+            };
+            let path = self.shard_paths[weight.shard_index].clone();
+            let scales_key = format!("{prefix}.scales");
+            let biases_key = format!("{prefix}.biases");
+            if let (Some(scales), Some(biases)) = (
+                self.tensors.get(&scales_key).cloned(),
+                self.tensors.get(&biases_key).cloned(),
+            ) {
+                if weight.dtype != Dtype::U32 || weight.shape.len() != 2 {
+                    return Err(WeightsError::ShapeDisagreement {
+                        key: weight.name,
+                        reason: format!(
+                            "expected 2D U32 quantized engram embedding, got {:?} {:?}",
+                            weight.dtype, weight.shape
+                        ),
+                    });
+                }
+                let rows = weight.shape[0];
+                let packed_cols = weight.shape[1];
+                if scales.shape.len() != 2
+                    || biases.shape.len() != 2
+                    || scales.shape[0] != rows
+                    || biases.shape[0] != rows
+                    || scales.shape[1] != biases.shape[1]
+                    || scales.shape[1] == 0
+                {
+                    return Err(WeightsError::ShapeDisagreement {
+                        key: scales.name,
+                        reason: format!(
+                            "expected [{rows}, num_groups] matching biases, got scales {:?}, biases {:?}",
+                            scales.shape, biases.shape
+                        ),
+                    });
+                }
+                if weight.shard_index != scales.shard_index
+                    || weight.shard_index != biases.shard_index
+                {
+                    return Err(WeightsError::Header {
+                        path,
+                        reason: format!(
+                            "inline quantized engram '{prefix}' tensors span multiple shards"
+                        ),
+                    });
+                }
+                let num_groups = scales.shape[1];
+                if expected_dim == 0 || !expected_dim.is_multiple_of(num_groups) {
+                    return Err(WeightsError::ShapeDisagreement {
+                        key: scales.name,
+                        reason: format!(
+                            "num_groups={num_groups} does not divide dim={expected_dim}"
+                        ),
+                    });
+                }
+                let group_size = expected_dim / num_groups;
+                let total_bits = packed_cols * 32;
+                if !total_bits.is_multiple_of(expected_dim) {
+                    return Err(WeightsError::ShapeDisagreement {
+                        key: weight.name,
+                        reason: format!(
+                            "packed_cols={packed_cols} does not pack dim={expected_dim}"
+                        ),
+                    });
+                }
+                let bits = (total_bits / expected_dim) as u32;
+                if !matches!(bits, 4 | 8) {
+                    return Err(WeightsError::ShapeDisagreement {
+                        key: weight.name,
+                        reason: format!("unsupported affine {bits}-bit engram (supported: 4 or 8)"),
+                    });
+                }
+                return Ok(Some(InlineEngramEmbedding::QuantizedAffine {
+                    layer: resolved_layer_idx,
+                    path,
+                    weight,
+                    scales,
+                    biases,
+                    bits,
+                    group_size,
+                    dim: expected_dim,
+                }));
+            }
+            if weight.dtype != Dtype::Bf16
+                || weight.shape.len() != 2
+                || weight.shape[1] != expected_dim
+            {
+                return Err(WeightsError::ShapeDisagreement {
+                    key: weight.name,
+                    reason: format!(
+                        "expected BF16 [rows, {expected_dim}], got {:?} {:?}",
+                        weight.dtype, weight.shape
+                    ),
+                });
+            }
+            return Ok(Some(InlineEngramEmbedding::Bf16 {
+                layer: resolved_layer_idx,
+                path,
+                weight,
+            }));
+        }
+        Ok(None)
+    }
+
     /// Map each shard copy-on-write for zero-copy Metal GPU buffer views.
     ///
-    /// Note: only root model shards (never external `engrams/*.safetensors`) are mapped.
+    /// Note: skips shards containing inline NVMe Engram tables (which can be
+    /// 30–118 GiB and are read row-by-row via `F_NOCACHE` `pread` instead).
     /// Failed shards log a warning and return `None` so callers fall back to `F_NOCACHE` `pread`.
     pub(crate) fn map_shards(&self) -> Vec<Option<crate::mmap::MappedShard>> {
+        let mut engram_shards = vec![false; self.shard_paths.len()];
+        for (key, meta) in &self.tensors {
+            if is_engram_embedding_tensor(key) {
+                if let Some(slot) = engram_shards.get_mut(meta.shard_index) {
+                    *slot = true;
+                }
+            }
+        }
         self.shard_paths
             .iter()
-            .map(|path| match crate::mmap::MappedShard::open(path) {
-                Ok(mapped) => Some(mapped),
-                Err(err) => {
-                    eprintln!(
-                        "genie: warning: mmap failed for shard {} ({err}); falling back to F_NOCACHE pread",
-                        path.display()
-                    );
-                    None
+            .enumerate()
+            .map(|(idx, path)| {
+                if engram_shards[idx] {
+                    return None;
+                }
+                match crate::mmap::MappedShard::open(path) {
+                    Ok(mapped) => Some(mapped),
+                    Err(err) => {
+                        eprintln!(
+                            "genie: warning: mmap failed for shard {} ({err}); falling back to F_NOCACHE pread",
+                            path.display()
+                        );
+                        None
+                    }
                 }
             })
             .collect()
@@ -2028,21 +2250,36 @@ impl Hy4Weights {
         }
     }
 
-    /// Sum of `byte_len` across all indexed non-padding tensors in the model shards.
+    /// Sum of `byte_len` across all indexed non-padding target-model tensors.
     ///
-    /// Strictly excludes external NVMe Engram tables (`engrams/*.safetensors`).
+    /// Excludes external/inline NVMe Engram embedding tables and inline `DFly2`
+    /// drafter weights so GPU residency estimates only count target model weights.
     pub fn total_weight_bytes(&self) -> usize {
+        self.tensors
+            .iter()
+            .filter(|(k, _)| !is_engram_embedding_tensor(k) && !is_dfly_tensor(k))
+            .map(|(_, meta)| meta.byte_len)
+            .fold(0usize, usize::saturating_add)
+    }
+
+    /// Sum of `byte_len` across every indexed tensor in this `Hy4Weights` handle
+    /// without filtering (used by dedicated `Dfly2Weights` handles).
+    pub(crate) fn raw_tensor_bytes(&self) -> usize {
         self.tensors
             .values()
             .map(|meta| meta.byte_len)
             .fold(0usize, usize::saturating_add)
     }
 
-    /// Sum of `byte_len` across all indexed `vision_tower.*` (or `vision_model.*`) tensors.
+    /// Sum of `byte_len` across all indexed `vision_tower.*`, `vision_model.*`, or `vit.*` tensors.
     pub fn vision_weight_bytes(&self) -> usize {
         self.tensors
             .iter()
-            .filter(|(k, _)| k.starts_with("vision_tower.") || k.starts_with("vision_model."))
+            .filter(|(k, _)| {
+                k.starts_with("vision_tower.")
+                    || k.starts_with("vision_model.")
+                    || k.starts_with("vit.")
+            })
             .map(|(_, meta)| meta.byte_len)
             .fold(0usize, usize::saturating_add)
     }
@@ -2580,6 +2817,40 @@ impl Hy4Weights {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_mla_kv_b(
+        &self,
+        embed_q_cands: &[String],
+        unembed_out_cands: &[String],
+        kv_b_cands: &[String],
+        num_heads: usize,
+        qk_nope_head_dim: usize,
+        v_head_dim: usize,
+        kv_lora_rank: usize,
+    ) -> Result<MappedMlaKvB, WeightsError> {
+        let embed_refs: Vec<&str> = embed_q_cands.iter().map(String::as_str).collect();
+        if self.tensor_any(&embed_refs).is_some() {
+            let embed_q =
+                self.resolve_linear_3d(embed_q_cands, num_heads, kv_lora_rank, qk_nope_head_dim)?;
+            let unembed_out =
+                self.resolve_linear_3d(unembed_out_cands, num_heads, v_head_dim, kv_lora_rank)?;
+            Ok(MappedMlaKvB::Split {
+                embed_q: Box::new(embed_q),
+                unembed_out: Box::new(unembed_out),
+            })
+        } else {
+            let out_features = num_heads * (qk_nope_head_dim + v_head_dim);
+            let kv_b_proj = self.resolve_linear_2d(kv_b_cands, out_features, kv_lora_rank)?;
+            Ok(MappedMlaKvB::Fused {
+                kv_b_proj: Box::new(kv_b_proj),
+                num_heads,
+                qk_nope_head_dim,
+                v_head_dim,
+                kv_lora_rank,
+            })
+        }
+    }
+
     fn resolve_compressed_indexer(
         &self,
         prefix: &str,
@@ -2594,69 +2865,55 @@ impl Hy4Weights {
 
         let p0 = format!("{prefix}.self_attn.compressed_indexer");
         let p1 = format!("{alt_prefix}.self_attn.compressed_indexer");
+        let p2 = format!("{prefix}.self_attn.indexer");
+        let p3 = format!("{alt_prefix}.self_attn.indexer");
+        let cands = |suffix: &str| {
+            vec![
+                format!("{p0}.{suffix}"),
+                format!("{p1}.{suffix}"),
+                format!("{p2}.{suffix}"),
+                format!("{p3}.{suffix}"),
+            ]
+        };
 
         Ok(MappedCompressedIndexerWeights {
             query_projection: self.resolve_linear_2d(
-                &[
-                    format!("{p0}.query_projection.weight"),
-                    format!("{p1}.query_projection.weight"),
-                ],
+                &cands("query_projection.weight"),
                 idx_heads * idx_dim,
                 q_rank,
             )?,
             head_weight_projection: self.resolve_linear_2d(
-                &[
-                    format!("{p0}.head_weight_projection.weight"),
-                    format!("{p1}.head_weight_projection.weight"),
-                ],
+                &cands("head_weight_projection.weight"),
                 idx_heads,
                 hidden,
             )?,
             token_key_projection: self.resolve_linear_2d(
-                &[
-                    format!("{p0}.token_key_projection.weight"),
-                    format!("{p1}.token_key_projection.weight"),
-                ],
+                &cands("token_key_projection.weight"),
                 idx_dim,
                 hidden,
             )?,
             token_key_norm: self.resolve_tensor_exact(
-                &[
-                    format!("{p0}.token_key_norm.weight"),
-                    format!("{p1}.token_key_norm.weight"),
-                ],
+                &cands("token_key_norm.weight"),
                 Some(&[idx_dim]),
                 &[Dtype::Bf16, Dtype::F32],
             )?,
             key_gate_projection: self.resolve_linear_2d(
-                &[
-                    format!("{p0}.key_gate_projection.weight"),
-                    format!("{p1}.key_gate_projection.weight"),
-                ],
+                &cands("key_gate_projection.weight"),
                 idx_dim,
                 idx_dim,
             )?,
             key_value_projection: self.resolve_linear_2d(
-                &[
-                    format!("{p0}.key_value_projection.weight"),
-                    format!("{p1}.key_value_projection.weight"),
-                ],
+                &cands("key_value_projection.weight"),
                 idx_dim,
                 idx_dim,
             )?,
             key_norm: self.resolve_tensor_exact(
-                &[
-                    format!("{p0}.key_norm.weight"),
-                    format!("{p1}.key_norm.weight"),
-                ],
+                &cands("key_norm.weight"),
                 Some(&[idx_dim]),
                 &[Dtype::Bf16, Dtype::F32],
             )?,
             intra_group_ape: self.resolve_tensor_exact(
-                &[
-                    format!("{p0}.intra_group_ape"),
-                    format!("{p1}.intra_group_ape"),
-                ],
+                &cands("intra_group_ape"),
                 Some(&[ratio, idx_dim]),
                 &[Dtype::F32, Dtype::Bf16],
             )?,
@@ -2979,21 +3236,21 @@ impl Hy4Weights {
                     Some(&[tc.kv_lora_rank]),
                     &[Dtype::Bf16, Dtype::F32],
                 )?,
-                embed_q: self.resolve_linear_3d(
+                kv_b: self.resolve_mla_kv_b(
                     &[
                         format!("{p0}.self_attn.embed_q.weight"),
                         format!("{p1}.self_attn.embed_q.weight"),
                     ],
-                    heads,
-                    tc.kv_lora_rank,
-                    tc.qk_nope_head_dim,
-                )?,
-                unembed_out: self.resolve_linear_3d(
                     &[
                         format!("{p0}.self_attn.unembed_out.weight"),
                         format!("{p1}.self_attn.unembed_out.weight"),
                     ],
+                    &[
+                        format!("{p0}.self_attn.kv_b_proj.weight"),
+                        format!("{p1}.self_attn.kv_b_proj.weight"),
+                    ],
                     heads,
+                    tc.qk_nope_head_dim,
                     tc.v_head_dim,
                     tc.kv_lora_rank,
                 )?,
@@ -3002,6 +3259,8 @@ impl Hy4Weights {
                         &[
                             format!("{p0}.self_attn.linear_gate.weight"),
                             format!("{p1}.self_attn.linear_gate.weight"),
+                            format!("{p0}.self_attn.gate_proj.weight"),
+                            format!("{p1}.self_attn.gate_proj.weight"),
                         ],
                         v_total,
                         tc.hidden_size,
@@ -3041,6 +3300,8 @@ impl Hy4Weights {
                         &[
                             format!("{p0}.self_attn.learnable_sink_param"),
                             format!("{p1}.self_attn.learnable_sink_param"),
+                            format!("{p0}.self_attn.sinks"),
+                            format!("{p1}.self_attn.sinks"),
                         ],
                         Some(&[heads]),
                         &[Dtype::F32, Dtype::Bf16],
@@ -3464,6 +3725,59 @@ pub struct MappedCompressedIndexerWeights {
     pub intra_group_ape: TensorMeta,
 }
 
+/// Whether a safetensors key belongs to an inline NVMe Engram embedding table
+/// (`model.layers.{L}.engram_layer.multi_head_embedding.embedding.*`).
+pub fn is_engram_embedding_tensor(name: &str) -> bool {
+    name.contains(".engram_layer.multi_head_embedding.embedding.")
+}
+
+/// Whether a safetensors key belongs to inline `DFly2` speculative drafter
+/// weights (`model.dfly_layers.*` or `dfly_layers.*`).
+pub fn is_dfly_tensor(name: &str) -> bool {
+    name.starts_with("model.dfly_layers.") || name.starts_with("dfly_layers.")
+}
+
+/// Resolved inline Engram embedding table stored inside a checkpoint shard
+/// indexed by `model.safetensors.index.json`.
+#[derive(Debug, Clone)]
+pub enum InlineEngramEmbedding {
+    /// Unquantized BF16 table (`[num_rows, dim]`).
+    Bf16 {
+        layer: usize,
+        path: PathBuf,
+        weight: TensorMeta,
+    },
+    /// Affine quantized table (`U32` packed `[num_rows, packed_cols]` +
+    /// `BF16`/`F16`/`F32` `scales` & `biases` `[num_rows, num_groups]`).
+    QuantizedAffine {
+        layer: usize,
+        path: PathBuf,
+        weight: TensorMeta,
+        scales: TensorMeta,
+        biases: TensorMeta,
+        bits: u32,
+        group_size: usize,
+        dim: usize,
+    },
+}
+
+/// MLA `kv_b` projection in either pre-split absorbed 3D layout (`embed_q` +
+/// `unembed_out`) or fused 2D `kv_b_proj` layout (`[heads*(qk_nope+v_dim), kv_lora_rank]`).
+#[derive(Debug, Clone)]
+pub enum MappedMlaKvB {
+    Split {
+        embed_q: Box<ExpertLinear3d>,
+        unembed_out: Box<ExpertLinear3d>,
+    },
+    Fused {
+        kv_b_proj: Box<Linear2d>,
+        num_heads: usize,
+        qk_nope_head_dim: usize,
+        v_head_dim: usize,
+        kv_lora_rank: usize,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct MappedHy4AttentionWeights {
     pub q_a_proj: Linear2d,
@@ -3471,8 +3785,7 @@ pub struct MappedHy4AttentionWeights {
     pub q_b_proj: Linear2d,
     pub kv_a_proj_with_mqa: Linear2d,
     pub kv_a_layernorm: TensorMeta,
-    pub embed_q: ExpertLinear3d,
-    pub unembed_out: ExpertLinear3d,
+    pub kv_b: MappedMlaKvB,
     pub linear_gate: Option<Linear2d>,
     pub o_proj: Linear2d,
     pub post_proj_norm: Option<TensorMeta>,
@@ -3575,15 +3888,31 @@ impl Dfly2Weights {
         Ok(Self { inner })
     }
 
+    /// Open inline `model.dfly_layers.*` weights from `model.safetensors.index.json`
+    /// (opening only the shard(s) containing DFly2 tensors) or standalone root
+    /// `<model_dir>/dfly.safetensors`. Returns `Ok(None)` when neither exists.
+    pub fn open_inline_or_root(model_dir: &Path) -> Result<Option<Self>, WeightsError> {
+        let root_dfly = model_dir.join("dfly.safetensors");
+        if root_dfly.is_file() {
+            let inner = Hy4Weights::open_single_file(&root_dfly)?;
+            return Ok(Some(Self { inner }));
+        }
+        match Hy4Weights::open_filtered(model_dir, is_dfly_tensor)? {
+            Some(inner) => Ok(Some(Self { inner })),
+            None => Ok(None),
+        }
+    }
+
     pub fn total_weight_bytes(&self) -> usize {
-        self.inner.total_weight_bytes()
+        self.inner.raw_tensor_bytes()
     }
 
     pub fn inner(&self) -> &Hy4Weights {
         &self.inner
     }
 
-    /// Map and validate `dfly/model.safetensors` tensors against [`Dfly2Config`].
+    /// Map and validate `dfly/model.safetensors`, root `dfly.safetensors`, or
+    /// inline `model.dfly_layers.*` tensors against [`Dfly2Config`].
     pub fn map_architecture(
         &self,
         config: &Dfly2Config,
@@ -3593,24 +3922,32 @@ impl Dfly2Weights {
         let q_out = heads * (config.qk_nope_head_dim + config.qk_rope_head_dim);
         let v_total = heads * config.v_head_dim;
 
+        let root_cands = |suffix: &str| {
+            vec![
+                suffix.to_string(),
+                format!("model.dfly_layers.{suffix}"),
+                format!("dfly_layers.{suffix}"),
+            ]
+        };
+
         let mtp_fusion = MappedDfly2MtpFusion {
             eh_proj: self.inner.resolve_linear_2d(
-                &["mtp_fusion.eh_proj.weight".to_string()],
+                &root_cands("mtp_fusion.eh_proj.weight"),
                 h,
                 2 * h,
             )?,
             enorm: self.inner.resolve_tensor_exact(
-                &["mtp_fusion.enorm.weight".to_string()],
+                &root_cands("mtp_fusion.enorm.weight"),
                 Some(&[h]),
                 &[Dtype::Bf16, Dtype::F32],
             )?,
             hnorm: self.inner.resolve_tensor_exact(
-                &["mtp_fusion.hnorm.weight".to_string()],
+                &root_cands("mtp_fusion.hnorm.weight"),
                 Some(&[h]),
                 &[Dtype::Bf16, Dtype::F32],
             )?,
             gate: self.inner.resolve_tensor_exact(
-                &["mtp_fusion.gate".to_string()],
+                &root_cands("mtp_fusion.gate"),
                 Some(&[h]),
                 &[Dtype::Bf16, Dtype::F32],
             )?,
@@ -3619,27 +3956,27 @@ impl Dfly2Weights {
         let hidden_correction = if config.enable_hidden_correction {
             Some(MappedDfly2HiddenCorrection {
                 embed_norm: self.inner.resolve_tensor_exact(
-                    &["hidden_correction.embed_norm.weight".to_string()],
+                    &root_cands("hidden_correction.embed_norm.weight"),
                     Some(&[h]),
                     &[Dtype::Bf16, Dtype::F32],
                 )?,
                 hidden_norm: self.inner.resolve_tensor_exact(
-                    &["hidden_correction.hidden_norm.weight".to_string()],
+                    &root_cands("hidden_correction.hidden_norm.weight"),
                     Some(&[h]),
                     &[Dtype::Bf16, Dtype::F32],
                 )?,
                 gate_proj: self.inner.resolve_linear_2d(
-                    &["hidden_correction.gate_proj.weight".to_string()],
+                    &root_cands("hidden_correction.gate_proj.weight"),
                     h,
                     2 * h,
                 )?,
                 up_proj: self.inner.resolve_linear_2d(
-                    &["hidden_correction.up_proj.weight".to_string()],
+                    &root_cands("hidden_correction.up_proj.weight"),
                     h,
                     2 * h,
                 )?,
                 down_proj: self.inner.resolve_linear_2d(
-                    &["hidden_correction.down_proj.weight".to_string()],
+                    &root_cands("hidden_correction.down_proj.weight"),
                     h,
                     h,
                 )?,
@@ -3649,96 +3986,95 @@ impl Dfly2Weights {
         };
 
         let final_norm = self.inner.resolve_tensor_exact(
-            &["final_norm.weight".to_string()],
+            &root_cands("final_norm.weight"),
             Some(&[h]),
             &[Dtype::Bf16, Dtype::F32],
         )?;
 
-        let confidence_head = if self
-            .inner
-            .tensor_any(&["confidence_head.weight", "confidence_head.proj.weight"])
-            .is_some()
-        {
-            Some(self.inner.resolve_linear_2d(
-                &[
-                    "confidence_head.weight".to_string(),
-                    "confidence_head.proj.weight".to_string(),
-                ],
-                1,
-                h,
-            )?)
+        let conf_cands = [
+            "confidence_head.weight".to_string(),
+            "confidence_head.proj.weight".to_string(),
+            "model.dfly_layers.confidence_head.weight".to_string(),
+            "model.dfly_layers.confidence_head.proj.weight".to_string(),
+            "dfly_layers.confidence_head.weight".to_string(),
+            "dfly_layers.confidence_head.proj.weight".to_string(),
+        ];
+        let conf_refs: Vec<&str> = conf_cands.iter().map(String::as_str).collect();
+        let confidence_head = if self.inner.tensor_any(&conf_refs).is_some() {
+            Some(self.inner.resolve_linear_2d(&conf_cands, 1, h)?)
         } else {
             None
         };
 
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for i in 0..config.num_hidden_layers {
-            let p = format!("layers.{i}");
+            let lc = |suffix: &str| {
+                vec![
+                    format!("layers.{i}.{suffix}"),
+                    format!("model.dfly_layers.{i}.{suffix}"),
+                    format!("dfly_layers.{i}.{suffix}"),
+                ]
+            };
             let input_layernorm = self.inner.resolve_tensor_exact(
-                &[format!("{p}.input_layernorm.weight")],
+                &lc("input_layernorm.weight"),
                 Some(&[h]),
                 &[Dtype::Bf16, Dtype::F32],
             )?;
             let post_attention_layernorm = self.inner.resolve_tensor_exact(
-                &[format!("{p}.post_attention_layernorm.weight")],
+                &lc("post_attention_layernorm.weight"),
                 Some(&[h]),
                 &[Dtype::Bf16, Dtype::F32],
             )?;
+            let mut gate_cands = lc("self_attn.linear_gate.weight");
+            gate_cands.extend(lc("self_attn.gate_proj.weight"));
+            let mut sink_cands = lc("self_attn.learnable_sink_param");
+            sink_cands.extend(lc("self_attn.sinks"));
             let self_attn = MappedHy4AttentionWeights {
                 q_a_proj: self.inner.resolve_linear_2d(
-                    &[format!("{p}.self_attn.q_a_proj.weight")],
+                    &lc("self_attn.q_a_proj.weight"),
                     config.q_lora_rank,
                     h,
                 )?,
                 q_a_layernorm: self.inner.resolve_tensor_exact(
-                    &[format!("{p}.self_attn.q_a_layernorm.weight")],
+                    &lc("self_attn.q_a_layernorm.weight"),
                     Some(&[config.q_lora_rank]),
                     &[Dtype::Bf16, Dtype::F32],
                 )?,
                 q_b_proj: self.inner.resolve_linear_2d(
-                    &[format!("{p}.self_attn.q_b_proj.weight")],
+                    &lc("self_attn.q_b_proj.weight"),
                     q_out,
                     config.q_lora_rank,
                 )?,
                 kv_a_proj_with_mqa: self.inner.resolve_linear_2d(
-                    &[format!("{p}.self_attn.kv_a_proj_with_mqa.weight")],
+                    &lc("self_attn.kv_a_proj_with_mqa.weight"),
                     config.kv_lora_rank + config.qk_rope_head_dim,
                     h,
                 )?,
                 kv_a_layernorm: self.inner.resolve_tensor_exact(
-                    &[format!("{p}.self_attn.kv_a_layernorm.weight")],
+                    &lc("self_attn.kv_a_layernorm.weight"),
                     Some(&[config.kv_lora_rank]),
                     &[Dtype::Bf16, Dtype::F32],
                 )?,
-                embed_q: self.inner.resolve_linear_3d(
-                    &[format!("{p}.self_attn.embed_q.weight")],
+                kv_b: self.inner.resolve_mla_kv_b(
+                    &lc("self_attn.embed_q.weight"),
+                    &lc("self_attn.unembed_out.weight"),
+                    &lc("self_attn.kv_b_proj.weight"),
                     heads,
-                    config.kv_lora_rank,
                     config.qk_nope_head_dim,
-                )?,
-                unembed_out: self.inner.resolve_linear_3d(
-                    &[format!("{p}.self_attn.unembed_out.weight")],
-                    heads,
                     config.v_head_dim,
                     config.kv_lora_rank,
                 )?,
-                linear_gate: Some(self.inner.resolve_linear_2d(
-                    &[format!("{p}.self_attn.linear_gate.weight")],
-                    v_total,
-                    h,
-                )?),
-                o_proj: self.inner.resolve_linear_2d(
-                    &[format!("{p}.self_attn.o_proj.weight")],
-                    h,
-                    v_total,
-                )?,
+                linear_gate: Some(self.inner.resolve_linear_2d(&gate_cands, v_total, h)?),
+                o_proj: self
+                    .inner
+                    .resolve_linear_2d(&lc("self_attn.o_proj.weight"), h, v_total)?,
                 post_proj_norm: self.inner.resolve_optional_tensor(
-                    &[format!("{p}.self_attn.post_proj_norm.weight")],
+                    &lc("self_attn.post_proj_norm.weight"),
                     Some(&[h]),
                     &[Dtype::Bf16, Dtype::F32],
                 )?,
                 learnable_sink_param: self.inner.resolve_optional_tensor(
-                    &[format!("{p}.self_attn.learnable_sink_param")],
+                    &sink_cands,
                     Some(&[heads]),
                     &[Dtype::Bf16, Dtype::F32],
                 )?,
@@ -3746,17 +4082,17 @@ impl Dfly2Weights {
             };
             let mlp = MappedDenseMlpWeights {
                 gate_proj: self.inner.resolve_linear_2d(
-                    &[format!("{p}.mlp.gate_proj.weight")],
+                    &lc("mlp.gate_proj.weight"),
                     config.intermediate_size,
                     h,
                 )?,
                 up_proj: self.inner.resolve_linear_2d(
-                    &[format!("{p}.mlp.up_proj.weight")],
+                    &lc("mlp.up_proj.weight"),
                     config.intermediate_size,
                     h,
                 )?,
                 down_proj: self.inner.resolve_linear_2d(
-                    &[format!("{p}.mlp.down_proj.weight")],
+                    &lc("mlp.down_proj.weight"),
                     h,
                     config.intermediate_size,
                 )?,

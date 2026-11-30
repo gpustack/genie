@@ -82,9 +82,7 @@ use metal::nn::{
     VISION_SCALED_RESIDUAL_ADD_KERNEL,
 };
 
-use crate::config::{
-    EngramStoreManifest, Hy4Config, Hy4ConfigError, Hy4LayerAttentionKind, QUANT_GROUP,
-};
+use crate::config::{Hy4Config, Hy4ConfigError, Hy4LayerAttentionKind, QUANT_GROUP};
 use crate::engram::{
     EngramCacheStats, EngramError, EngramPrefetchTicket, EngramPrefetcher, EngramStore,
 };
@@ -97,7 +95,8 @@ use crate::weights::{
     ExpertWeightSpans, Hy4Weights, LayerExpertDiskIndex, Linear2d, MappedCompressedIndexerWeights,
     MappedDenseMlpWeights, MappedHy4AttentionWeights, MappedHy4EngramLayerWeights,
     MappedHy4LayerWeights, MappedHy4MlpWeights, MappedIhcHead, MappedIhcLayer,
-    MappedLatentMoeWeights, NocacheShardReaders, QuantBits, Quantized3d, TensorMeta, WeightsError,
+    MappedLatentMoeWeights, MappedMlaKvB, NocacheShardReaders, QuantBits, Quantized3d, TensorMeta,
+    WeightsError,
 };
 
 /// Default maximum prefill chunk length (`512` tokens, divisible by DSA `kpool = 4`).
@@ -1295,6 +1294,94 @@ impl GpuMla3d {
         }
     }
 
+    /// Upload MLA `embed_q` (`[heads, kv_lora_rank, qk_nope_head_dim]`) and
+    /// `unembed_out` (`[heads, v_head_dim, kv_lora_rank]`) from either pre-split
+    /// 3D tensors or a fused 2D `kv_b_proj` (`[heads * (qk_nope + v_dim), kv_lora_rank]`).
+    pub(crate) fn upload_kv_b(
+        ctx: &UploadContext<'_>,
+        kv_b: &MappedMlaKvB,
+    ) -> Result<(Self, Self), Hy4ModelError> {
+        match kv_b {
+            MappedMlaKvB::Split {
+                embed_q,
+                unembed_out,
+            } => Ok((Self::upload(ctx, embed_q)?, Self::upload(ctx, unembed_out)?)),
+            MappedMlaKvB::Fused {
+                kv_b_proj,
+                num_heads,
+                qk_nope_head_dim,
+                v_head_dim,
+                kv_lora_rank,
+            } => {
+                let rows = *num_heads * (*qk_nope_head_dim + *v_head_dim);
+                let cols = *kv_lora_rank;
+                let bf16_matrix: Vec<u16> = match kv_b_proj.as_ref() {
+                    Linear2d::Dense { weight, .. } if weight.dtype == Dtype::Bf16 => {
+                        let raw = ctx.nocache.read_slice(weight, 0, weight.byte_len)?;
+                        raw.as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|&c| u16::from_le_bytes(c))
+                            .collect()
+                    }
+                    Linear2d::Dense { weight, .. } => {
+                        let vals = ctx.weights.read_f32(weight)?;
+                        vals.into_iter().map(f32_to_bf16_rne).collect()
+                    }
+                    Linear2d::Quantized(q) => {
+                        let p = ctx.nocache.read_slice(&q.packed, 0, q.packed.byte_len)?;
+                        let s = ctx.nocache.read_slice(&q.scales, 0, q.scales.byte_len)?;
+                        let b = ctx.nocache.read_slice(&q.biases, 0, q.biases.byte_len)?;
+                        let vals = dequantize_affine_block(
+                            q.bits,
+                            q.scales.dtype,
+                            &p,
+                            &s,
+                            &b,
+                            rows,
+                            cols,
+                        )?;
+                        vals.into_iter().map(f32_to_bf16_rne).collect()
+                    }
+                };
+
+                let head_stride = *qk_nope_head_dim + *v_head_dim;
+                let mut embed_q_bytes =
+                    Vec::with_capacity(*num_heads * *kv_lora_rank * *qk_nope_head_dim * 2);
+                let mut unembed_bytes =
+                    Vec::with_capacity(*num_heads * *v_head_dim * *kv_lora_rank * 2);
+
+                for h in 0..*num_heads {
+                    let head_row_base = h * head_stride;
+                    // `embed_q[h]` is `W_UK[h]^T` with shape `[kv_lora_rank, qk_nope_head_dim]`.
+                    for r in 0..*kv_lora_rank {
+                        for d in 0..*qk_nope_head_dim {
+                            let val = bf16_matrix[(head_row_base + d) * cols + r];
+                            embed_q_bytes.extend_from_slice(&val.to_le_bytes());
+                        }
+                    }
+                    // `unembed_out[h]` is `W_UV[h]` with shape `[v_head_dim, kv_lora_rank]`.
+                    for v in 0..*v_head_dim {
+                        let row_start = (head_row_base + *qk_nope_head_dim + v) * cols;
+                        for r in 0..*kv_lora_rank {
+                            let val = bf16_matrix[row_start + r];
+                            unembed_bytes.extend_from_slice(&val.to_le_bytes());
+                        }
+                    }
+                }
+
+                Ok((
+                    Self::Bf16 {
+                        weights: ctx.device.buffer_from_bytes(&embed_q_bytes)?,
+                    },
+                    Self::Bf16 {
+                        weights: ctx.device.buffer_from_bytes(&unembed_bytes)?,
+                    },
+                ))
+            }
+        }
+    }
+
     pub(crate) fn as_view(&self) -> MlaQuantWeight<'_> {
         match self {
             Self::Q8G64 {
@@ -1878,6 +1965,7 @@ impl GpuAttention {
             None => None,
         };
 
+        let (embed_q, unembed_out) = GpuMla3d::upload_kv_b(ctx, &mapped.kv_b)?;
         Ok(Self {
             num_heads,
             theta,
@@ -1886,8 +1974,8 @@ impl GpuAttention {
             q_b_proj: GpuLinear2d::upload(ctx, &mapped.q_b_proj)?,
             kv_a_proj_with_mqa: GpuLinear2d::upload(ctx, &mapped.kv_a_proj_with_mqa)?,
             kv_a_layernorm: ctx.upload_f32(&mapped.kv_a_layernorm)?,
-            embed_q: GpuMla3d::upload(ctx, &mapped.embed_q)?,
-            unembed_out: GpuMla3d::upload(ctx, &mapped.unembed_out)?,
+            embed_q,
+            unembed_out,
             linear_gate: GpuLinear2d::upload(ctx, linear_gate_meta)?,
             o_proj: GpuLinear2d::upload(ctx, &mapped.o_proj)?,
             post_proj_norm,
@@ -3654,25 +3742,13 @@ impl Hy4FlashModel {
         };
 
         let engram_store = if !config.text.engram_layer_ids.is_empty() {
-            let manifest_rel = config
-                .text
-                .engram_storage
-                .as_ref()
-                .map_or("engram-store.json", |s| s.manifest.as_str());
-            let manifest = EngramStoreManifest::from_file(&dir.join(manifest_rel))?;
-            let cfg_rows = config
-                .text
-                .engram_storage
-                .as_ref()
-                .map_or(0, |s| s.cache_rows)
-                .max(manifest.cache_rows);
-            let default_rows = if cfg_rows > 0 {
-                cfg_rows
-            } else {
-                DEFAULT_ENGRAM_CACHE_ROWS
-            };
-            let cache_rows = options.engram_cache_rows.unwrap_or(default_rows);
-            Some(Arc::new(EngramStore::open(dir, &manifest, cache_rows)?))
+            Some(Arc::new(EngramStore::open_auto(
+                dir,
+                &config,
+                &weights,
+                options.engram_cache_rows,
+                DEFAULT_ENGRAM_CACHE_ROWS,
+            )?))
         } else {
             None
         };

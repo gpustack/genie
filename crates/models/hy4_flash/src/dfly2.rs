@@ -184,63 +184,115 @@ fn read_speculative_subdir_from_config(model_dir: &Path) -> Option<PathBuf> {
     Some(model_dir.join(rel))
 }
 
-/// Fail-open discovery of a `DFly2` drafter directory without loading GPU weights.
+/// Fail-open discovery of a `DFly2` drafter without loading GPU weights.
 ///
 /// Accepts either an explicit drafter directory (whose `config.json` parses as [`Dfly2Config`])
 /// or a model root directory, probing in order:
 /// 1. `<dir>/speculator/` (Genie convention),
-/// 2. `<dir>/<speculative_config.model>` when declared in `<dir>/config.json`,
-/// 3. `<dir>/dfly/` (upstream `Hy4-flash` layout).
+/// 2. `<dir>/<speculative_config.model>` when declared in `<dir>/config.json` as a directory,
+/// 3. `<dir>/dfly/` (bundled subdirectory layout),
+/// 4. Inline `model.dfly_layers.*` in `<dir>/model.safetensors.index.json` or standalone
+///    `<dir>/dfly.safetensors` backed by `dfly_*` fields in `<dir>/config.json`.
 pub fn discover_dfly2_dir(model_or_dfly_dir: &Path) -> Dfly2Discovery {
     let direct_cfg = model_or_dfly_dir.join("config.json");
     let candidate_dir = if direct_cfg.is_file() && Dfly2Config::from_file(&direct_cfg).is_ok() {
-        model_or_dfly_dir.to_path_buf()
+        Some(model_or_dfly_dir.to_path_buf())
     } else if model_or_dfly_dir.join("speculator").is_dir() {
-        model_or_dfly_dir.join("speculator")
+        Some(model_or_dfly_dir.join("speculator"))
     } else if let Some(cfg_sub) =
         read_speculative_subdir_from_config(model_or_dfly_dir).filter(|p| p.is_dir())
     {
-        cfg_sub
+        Some(cfg_sub)
+    } else if model_or_dfly_dir.join("dfly").is_dir() {
+        Some(model_or_dfly_dir.join("dfly"))
     } else {
-        model_or_dfly_dir.join("dfly")
+        None
     };
 
-    if !candidate_dir.is_dir() {
-        return Dfly2Discovery::Absent;
-    }
-    let cfg_path = candidate_dir.join("config.json");
-    if !cfg_path.is_file() {
-        return Dfly2Discovery::Invalid {
-            dir: candidate_dir,
-            reason: "missing dfly/config.json".to_string(),
-        };
-    }
-    let config = match Dfly2Config::from_file(&cfg_path) {
-        Ok(c) => c,
-        Err(err) => {
+    if let Some(candidate_dir) = candidate_dir {
+        let cfg_path = candidate_dir.join("config.json");
+        if !cfg_path.is_file() {
             return Dfly2Discovery::Invalid {
                 dir: candidate_dir,
-                reason: format!("invalid dfly/config.json: {err}"),
+                reason: "missing dfly/config.json".to_string(),
+            };
+        }
+        let config = match Dfly2Config::from_file(&cfg_path) {
+            Ok(c) => c,
+            Err(err) => {
+                return Dfly2Discovery::Invalid {
+                    dir: candidate_dir,
+                    reason: format!("invalid dfly/config.json: {err}"),
+                };
+            }
+        };
+        let weights = match Dfly2Weights::open(&candidate_dir) {
+            Ok(w) => w,
+            Err(err) => {
+                return Dfly2Discovery::Invalid {
+                    dir: candidate_dir,
+                    reason: format!("invalid dfly safetensors: {err}"),
+                };
+            }
+        };
+        if let Err(err) = weights.map_architecture(&config) {
+            return Dfly2Discovery::Invalid {
+                dir: candidate_dir,
+                reason: format!("dfly tensor validation failed: {err}"),
+            };
+        }
+        return Dfly2Discovery::Found {
+            dir: candidate_dir,
+            config: Box::new(config),
+            estimated_weight_bytes: weights.total_weight_bytes(),
+        };
+    }
+
+    // Fallback: inline `model.dfly_layers.*` in `model.safetensors.index.json`
+    // or standalone root `dfly.safetensors` alongside target `config.json`.
+    let weights = match Dfly2Weights::open_inline_or_root(model_or_dfly_dir) {
+        Ok(Some(w)) => w,
+        Ok(None) => return Dfly2Discovery::Absent,
+        Err(err) => {
+            return Dfly2Discovery::Invalid {
+                dir: model_or_dfly_dir.to_path_buf(),
+                reason: format!("invalid inline dfly safetensors: {err}"),
             };
         }
     };
-    let weights = match Dfly2Weights::open(&candidate_dir) {
-        Ok(w) => w,
+    let target_cfg = match Hy4Config::from_file(&direct_cfg) {
+        Ok(c) => c,
         Err(err) => {
             return Dfly2Discovery::Invalid {
-                dir: candidate_dir,
-                reason: format!("invalid dfly safetensors: {err}"),
+                dir: model_or_dfly_dir.to_path_buf(),
+                reason: format!("invalid target config.json for inline dfly: {err}"),
+            };
+        }
+    };
+    let config = match Dfly2Config::from_target_config(&target_cfg) {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            return Dfly2Discovery::Invalid {
+                dir: model_or_dfly_dir.to_path_buf(),
+                reason: "inline dfly tensors present without dfly_* fields in config.json"
+                    .to_string(),
+            };
+        }
+        Err(err) => {
+            return Dfly2Discovery::Invalid {
+                dir: model_or_dfly_dir.to_path_buf(),
+                reason: format!("invalid inline dfly config in config.json: {err}"),
             };
         }
     };
     if let Err(err) = weights.map_architecture(&config) {
         return Dfly2Discovery::Invalid {
-            dir: candidate_dir,
-            reason: format!("dfly tensor validation failed: {err}"),
+            dir: model_or_dfly_dir.to_path_buf(),
+            reason: format!("inline dfly tensor validation failed: {err}"),
         };
     }
     Dfly2Discovery::Found {
-        dir: candidate_dir,
+        dir: model_or_dfly_dir.to_path_buf(),
         config: Box::new(config),
         estimated_weight_bytes: weights.total_weight_bytes(),
     }
@@ -340,6 +392,7 @@ impl GpuDfly2Layer {
                 .device
                 .buffer_from_bytes(&f32_slice_to_bytes(&vec![f32::NEG_INFINITY; num_heads]))?,
         };
+        let (embed_q, unembed_out) = GpuMla3d::upload_kv_b(ctx, &mapped.self_attn.kv_b)?;
         Ok(Self {
             input_layernorm: ctx.upload_f32(&mapped.input_layernorm)?,
             post_attention_layernorm: ctx.upload_f32(&mapped.post_attention_layernorm)?,
@@ -348,8 +401,8 @@ impl GpuDfly2Layer {
             q_b_proj: GpuLinear2d::upload(ctx, &mapped.self_attn.q_b_proj)?,
             kv_a_proj_with_mqa: GpuLinear2d::upload(ctx, &mapped.self_attn.kv_a_proj_with_mqa)?,
             kv_a_layernorm: ctx.upload_f32(&mapped.self_attn.kv_a_layernorm)?,
-            embed_q: GpuMla3d::upload(ctx, &mapped.self_attn.embed_q)?,
-            unembed_out: GpuMla3d::upload(ctx, &mapped.self_attn.unembed_out)?,
+            embed_q,
+            unembed_out,
             linear_gate: GpuLinear2d::upload(ctx, linear_gate_meta)?,
             o_proj: GpuLinear2d::upload(ctx, &mapped.self_attn.o_proj)?,
             post_proj_norm,
@@ -532,9 +585,25 @@ impl Dfly2Drafter {
         target_config: &Hy4Config,
     ) -> Result<Self, Hy4ModelError> {
         let dir = dfly_dir.as_ref();
-        let config = Dfly2Config::from_file(&dir.join("config.json"))?;
+        let cfg_path = dir.join("config.json");
+        let (config, weights) = if let Ok(standalone) = Dfly2Config::from_file(&cfg_path) {
+            (standalone, Dfly2Weights::open(dir)?)
+        } else {
+            let inline_cfg = Dfly2Config::from_target_config(target_config)?.ok_or_else(|| {
+                Hy4ModelError::InvalidState(format!(
+                    "directory {} has neither dfly/config.json nor inline dfly_* config",
+                    dir.display()
+                ))
+            })?;
+            let inline_weights = Dfly2Weights::open_inline_or_root(dir)?.ok_or_else(|| {
+                Hy4ModelError::InvalidState(format!(
+                    "directory {} has no inline model.dfly_layers.* or dfly.safetensors weights",
+                    dir.display()
+                ))
+            })?;
+            (inline_cfg, inline_weights)
+        };
         Self::validate_target_compatibility(&config, target_config)?;
-        let weights = Dfly2Weights::open(dir)?;
         let mapped = weights.map_architecture(&config)?;
         Self::from_mapped(device, config, &weights, &mapped, target_config)
     }
@@ -1512,5 +1581,292 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_test_dfly_safetensors(path: &Path, tensors: &[(&str, &str, &[usize])]) {
+        let mut header = serde_json::Map::new();
+        let mut offset = 0usize;
+        let mut total_bytes = 0usize;
+        for &(name, dtype, shape) in tensors {
+            let elems: usize = shape.iter().product();
+            let elem_bytes = match dtype {
+                "BF16" => 2,
+                "F32" => 4,
+                _ => unreachable!(),
+            };
+            let len = elems * elem_bytes;
+            let start = offset;
+            let end = start + len;
+            offset = end;
+            total_bytes += len;
+            header.insert(
+                name.to_string(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+        }
+        let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+        let mut raw = Vec::with_capacity(8 + header_bytes.len() + total_bytes);
+        raw.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        raw.extend_from_slice(&header_bytes);
+        raw.resize(raw.len() + total_bytes, 0);
+        std::fs::write(path, raw).unwrap();
+    }
+
+    #[test]
+    fn discovers_inline_index_and_root_dfly_safetensors_with_fused_kv_b_proj() {
+        let base = std::env::temp_dir().join(format!("genie-dfly2-inline-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Minimal 2-layer target config with inline 1-layer DFly2 metadata (nace-ai style).
+        let target_cfg_json = serde_json::json!({
+            "model_type": "hy_v4_flash",
+            "architectures": ["HYV4FlashForCausalLM"],
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "moe_intermediate_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "qk_nope_head_dim": 32,
+            "qk_rope_head_dim": 32,
+            "v_head_dim": 64,
+            "q_lora_rank": 64,
+            "kv_lora_rank": 64,
+            "sliding_window": 128,
+            "max_position_embeddings": 1024,
+            "vocab_size": 256,
+            "swa_pattern": [0, 0],
+            "layer_types": ["deepseek_sparse_attention", "deepseek_sparse_attention"],
+            "mlp_layer_types": ["dense", "sparse"],
+            "rope_parameters": {
+                "deepseek_sparse_attention": {
+                    "rope_theta": 10000000.0,
+                    "mrope_interleaved": true,
+                    "mrope_section": [6, 5, 5]
+                }
+            },
+            "use_mla": true,
+            "use_dsa": true,
+            "gated_mla": true,
+            "n_routed_experts": 4,
+            "num_experts_per_tok": 2,
+            "speculative_config": {
+                "method": "dfly",
+                "model": "dfly",
+                "num_speculative_tokens": 5
+            },
+            "dfly_num_hidden_layers": 1,
+            "dfly_target_kv_layers": [1],
+            "dfly_target_index_layer": [1],
+            "dfly_target_index_topk": 64,
+            "dfly_mask_token_id": 10,
+            "dfly_mtp_fusion": "slot0",
+            "dfly_enable_hidden_correction": true
+        })
+        .to_string();
+
+        // Fused `kv_b_proj` (`[heads*(qk_nope+v_dim), kv_lora_rank]` = `[2*(32+64), 64]` = `[192, 64]`)
+        // under `model.dfly_layers.*` (matching `nace-ai/model-dfly.safetensors`).
+        let dfly_tensors: Vec<(&str, &str, &[usize])> = vec![
+            (
+                "model.dfly_layers.mtp_fusion.eh_proj.weight",
+                "BF16",
+                &[128, 256],
+            ),
+            ("model.dfly_layers.mtp_fusion.enorm.weight", "BF16", &[128]),
+            ("model.dfly_layers.mtp_fusion.hnorm.weight", "BF16", &[128]),
+            ("model.dfly_layers.mtp_fusion.gate", "BF16", &[128]),
+            (
+                "model.dfly_layers.hidden_correction.embed_norm.weight",
+                "BF16",
+                &[128],
+            ),
+            (
+                "model.dfly_layers.hidden_correction.hidden_norm.weight",
+                "BF16",
+                &[128],
+            ),
+            (
+                "model.dfly_layers.hidden_correction.gate_proj.weight",
+                "BF16",
+                &[128, 256],
+            ),
+            (
+                "model.dfly_layers.hidden_correction.up_proj.weight",
+                "BF16",
+                &[128, 256],
+            ),
+            (
+                "model.dfly_layers.hidden_correction.down_proj.weight",
+                "BF16",
+                &[128, 128],
+            ),
+            ("model.dfly_layers.final_norm.weight", "BF16", &[128]),
+            (
+                "model.dfly_layers.confidence_head.proj.weight",
+                "BF16",
+                &[1, 128],
+            ),
+            ("model.dfly_layers.0.input_layernorm.weight", "BF16", &[128]),
+            (
+                "model.dfly_layers.0.post_attention_layernorm.weight",
+                "BF16",
+                &[128],
+            ),
+            (
+                "model.dfly_layers.0.self_attn.q_a_proj.weight",
+                "BF16",
+                &[64, 128],
+            ),
+            (
+                "model.dfly_layers.0.self_attn.q_a_layernorm.weight",
+                "BF16",
+                &[64],
+            ),
+            (
+                "model.dfly_layers.0.self_attn.q_b_proj.weight",
+                "BF16",
+                &[128, 64],
+            ),
+            (
+                "model.dfly_layers.0.self_attn.kv_a_proj_with_mqa.weight",
+                "BF16",
+                &[96, 128],
+            ),
+            (
+                "model.dfly_layers.0.self_attn.kv_a_layernorm.weight",
+                "BF16",
+                &[64],
+            ),
+            (
+                "model.dfly_layers.0.self_attn.kv_b_proj.weight",
+                "BF16",
+                &[192, 64],
+            ),
+            (
+                "model.dfly_layers.0.self_attn.linear_gate.weight",
+                "BF16",
+                &[128, 128],
+            ),
+            (
+                "model.dfly_layers.0.self_attn.o_proj.weight",
+                "BF16",
+                &[128, 128],
+            ),
+            (
+                "model.dfly_layers.0.self_attn.post_proj_norm.weight",
+                "BF16",
+                &[128],
+            ),
+            (
+                "model.dfly_layers.0.self_attn.learnable_sink_param",
+                "BF16",
+                &[2],
+            ),
+            (
+                "model.dfly_layers.0.mlp.gate_proj.weight",
+                "BF16",
+                &[256, 128],
+            ),
+            (
+                "model.dfly_layers.0.mlp.up_proj.weight",
+                "BF16",
+                &[256, 128],
+            ),
+            (
+                "model.dfly_layers.0.mlp.down_proj.weight",
+                "BF16",
+                &[128, 256],
+            ),
+        ];
+
+        // 1. Inline `model.safetensors.index.json` layout (`nace-ai` style).
+        let inline_dir = base.join("inline");
+        std::fs::create_dir_all(&inline_dir).unwrap();
+        std::fs::write(inline_dir.join("config.json"), &target_cfg_json).unwrap();
+        write_test_dfly_safetensors(&inline_dir.join("model-dfly.safetensors"), &dfly_tensors);
+        write_test_dfly_safetensors(
+            &inline_dir.join("model-00001.safetensors"),
+            &[("model.norm.weight", "BF16", &[128])],
+        );
+        let mut weight_map = serde_json::Map::new();
+        for &(name, _, _) in &dfly_tensors {
+            weight_map.insert(
+                name.to_string(),
+                serde_json::Value::String("model-dfly.safetensors".to_string()),
+            );
+        }
+        weight_map.insert(
+            "model.norm.weight".to_string(),
+            serde_json::Value::String("model-00001.safetensors".to_string()),
+        );
+        std::fs::write(
+            inline_dir.join("model.safetensors.index.json"),
+            serde_json::json!({ "weight_map": weight_map }).to_string(),
+        )
+        .unwrap();
+
+        let disc_inline = discover_dfly2_dir(&inline_dir);
+        let (found_cfg, est_bytes) = match disc_inline {
+            Dfly2Discovery::Found {
+                dir,
+                config,
+                estimated_weight_bytes,
+            } => {
+                assert_eq!(dir, inline_dir);
+                (config, estimated_weight_bytes)
+            }
+            other => panic!("expected inline Found, got {other:?}"),
+        };
+        assert_eq!(found_cfg.block_size, 6);
+        assert_eq!(found_cfg.num_hidden_layers, 1);
+        assert!(est_bytes > 0);
+        let w = Dfly2Weights::open_inline_or_root(&inline_dir)
+            .unwrap()
+            .unwrap();
+        let mapped = w.map_architecture(&found_cfg).unwrap();
+        assert!(matches!(
+            mapped.layers[0].self_attn.kv_b,
+            crate::weights::MappedMlaKvB::Fused { .. }
+        ));
+        assert!(mapped.confidence_head.is_some());
+
+        // 2. Standalone root `dfly.safetensors` layout.
+        let root_dir = base.join("root_dfly");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        std::fs::write(root_dir.join("config.json"), &target_cfg_json).unwrap();
+        write_test_dfly_safetensors(&root_dir.join("dfly.safetensors"), &dfly_tensors);
+        assert!(matches!(
+            discover_dfly2_dir(&root_dir),
+            Dfly2Discovery::Found { .. }
+        ));
+
+        // 3. Negative control: `dfly_*` in config.json but NO dfly tensors anywhere -> Absent.
+        let absent_dir = base.join("absent_dfly");
+        std::fs::create_dir_all(&absent_dir).unwrap();
+        std::fs::write(absent_dir.join("config.json"), &target_cfg_json).unwrap();
+        write_test_dfly_safetensors(
+            &absent_dir.join("model-00001.safetensors"),
+            &[("model.norm.weight", "BF16", &[128])],
+        );
+        std::fs::write(
+            absent_dir.join("model.safetensors.index.json"),
+            serde_json::json!({
+                "weight_map": { "model.norm.weight": "model-00001.safetensors" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(matches!(
+            discover_dfly2_dir(&absent_dir),
+            Dfly2Discovery::Absent
+        ));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

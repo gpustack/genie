@@ -15,7 +15,8 @@ use std::thread::JoinHandle;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 
-use crate::config::{EngramStoreManifest, Hy4ConfigError};
+use crate::config::{EngramStoreManifest, Hy4Config, Hy4ConfigError};
+use crate::weights::{Dtype, Hy4Weights, InlineEngramEmbedding, TensorMeta};
 
 /// Default persistent NVMe `pread` worker count (`QD = 16` saturates random 192 B NVMe IOPS).
 pub const DEFAULT_ENGRAM_PREAD_THREADS: usize = 16;
@@ -216,6 +217,66 @@ impl NvmeEngramSource {
         Ok(Self { tables })
     }
 
+    /// Open inline BF16 Engram tables indexed directly in `model.safetensors.index.json`
+    /// (`model.layers.{L}.engram_layer.multi_head_embedding.embedding.weight`).
+    pub fn open_inline_bf16(entries: &[(usize, PathBuf, TensorMeta)]) -> Result<Self, EngramError> {
+        let mut tables = Vec::with_capacity(entries.len());
+        for (layer, path, meta) in entries {
+            if meta.dtype != Dtype::Bf16 || meta.shape.len() != 2 {
+                return Err(EngramError::Io {
+                    path: path.clone(),
+                    reason: format!(
+                        "inline BF16 engram table '{}' has invalid dtype/shape {:?} {:?}",
+                        meta.name, meta.dtype, meta.shape
+                    ),
+                });
+            }
+            let num_rows = u64::try_from(meta.shape[0]).map_err(|_| EngramError::Io {
+                path: path.clone(),
+                reason: "row count overflows u64".to_string(),
+            })?;
+            let dim = meta.shape[1];
+            let row_bytes = dim.checked_mul(2).ok_or_else(|| EngramError::Io {
+                path: path.clone(),
+                reason: "row_bytes overflows usize".to_string(),
+            })?;
+            let file_len = std::fs::metadata(path)
+                .map_err(|err| EngramError::Io {
+                    path: path.clone(),
+                    reason: err.to_string(),
+                })?
+                .len();
+            let expected_end = meta
+                .file_offset
+                .checked_add(num_rows.saturating_mul(row_bytes as u64))
+                .ok_or_else(|| EngramError::Io {
+                    path: path.clone(),
+                    reason: "engram end offset overflows u64".to_string(),
+                })?;
+            if file_len < expected_end {
+                return Err(EngramError::FileTooShort {
+                    path: path.clone(),
+                    expected_end,
+                    file_len,
+                });
+            }
+            let file = crate::mmap::open_nocache_readonly(path).map_err(|err| EngramError::Io {
+                path: path.clone(),
+                reason: err.to_string(),
+            })?;
+            tables.push(OpenedEngramTable {
+                layer: *layer,
+                dim,
+                num_rows,
+                row_bytes,
+                base_offset: meta.file_offset,
+                path: path.clone(),
+                file,
+            });
+        }
+        Ok(Self { tables })
+    }
+
     fn table(&self, table_index: usize) -> Result<&OpenedEngramTable, EngramError> {
         self.tables
             .get(table_index)
@@ -290,6 +351,296 @@ impl EngramRowSource for NvmeEngramSource {
                 path: table.path.clone(),
                 reason: "NvmeEngramSource requires Unix FileExt::read_exact_at".to_string(),
             });
+        }
+        Ok(())
+    }
+}
+
+struct OpenedQuantizedEngramTable {
+    layer: usize,
+    dim: usize,
+    num_rows: u64,
+    bits: u32,
+    group_size: usize,
+    num_groups: usize,
+    packed_row_bytes: usize,
+    sb_dtype: Dtype,
+    sb_row_bytes: usize,
+    weight_offset: u64,
+    scales_offset: u64,
+    biases_offset: u64,
+    path: PathBuf,
+    file: File,
+}
+
+/// Page-cache-bypassing NVMe `pread` reader for inline affine-quantized Engram
+/// tables (`model.layers.{L}.engram_layer.multi_head_embedding.embedding.{weight,scales,biases}`)
+/// with on-the-fly row dequantization to BF16 (`dim * 2` bytes per row).
+pub struct QuantizedAffineEngramSource {
+    tables: Vec<OpenedQuantizedEngramTable>,
+}
+
+impl QuantizedAffineEngramSource {
+    /// Open inline quantized Engram tables backed by safetensors shards using
+    /// `O_RDONLY` + `F_NOCACHE` + `F_RDAHEAD = 0`.
+    pub fn open(entries: &[InlineEngramEmbedding]) -> Result<Self, EngramError> {
+        let mut tables = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let InlineEngramEmbedding::QuantizedAffine {
+                layer,
+                path,
+                weight,
+                scales,
+                biases,
+                bits,
+                group_size,
+                dim,
+            } = entry
+            else {
+                return Err(EngramError::Io {
+                    path: PathBuf::from("engram"),
+                    reason: "QuantizedAffineEngramSource requires quantized inline entries"
+                        .to_string(),
+                });
+            };
+            if scales.dtype != biases.dtype
+                || !matches!(scales.dtype, Dtype::Bf16 | Dtype::F16 | Dtype::F32)
+            {
+                return Err(EngramError::Io {
+                    path: path.clone(),
+                    reason: format!(
+                        "unsupported quantized engram scale/bias dtype {:?}/{:?}",
+                        scales.dtype, biases.dtype
+                    ),
+                });
+            }
+            let num_rows = u64::try_from(weight.shape[0]).map_err(|_| EngramError::Io {
+                path: path.clone(),
+                reason: "row count overflows u64".to_string(),
+            })?;
+            let packed_row_bytes = weight.shape[1] * 4;
+            let num_groups = scales.shape[1];
+            let sb_elem_bytes = match scales.dtype {
+                Dtype::Bf16 | Dtype::F16 => 2usize,
+                Dtype::F32 => 4usize,
+                _ => unreachable!(),
+            };
+            let sb_row_bytes = num_groups * sb_elem_bytes;
+            let file_len = std::fs::metadata(path)
+                .map_err(|err| EngramError::Io {
+                    path: path.clone(),
+                    reason: err.to_string(),
+                })?
+                .len();
+            for (base, span_row) in [
+                (weight.file_offset, packed_row_bytes as u64),
+                (scales.file_offset, sb_row_bytes as u64),
+                (biases.file_offset, sb_row_bytes as u64),
+            ] {
+                let expected_end = base
+                    .checked_add(num_rows.saturating_mul(span_row))
+                    .ok_or_else(|| EngramError::Io {
+                        path: path.clone(),
+                        reason: "quantized engram offset overflow".to_string(),
+                    })?;
+                if file_len < expected_end {
+                    return Err(EngramError::FileTooShort {
+                        path: path.clone(),
+                        expected_end,
+                        file_len,
+                    });
+                }
+            }
+            let file = crate::mmap::open_nocache_readonly(path).map_err(|err| EngramError::Io {
+                path: path.clone(),
+                reason: err.to_string(),
+            })?;
+            tables.push(OpenedQuantizedEngramTable {
+                layer: *layer,
+                dim: *dim,
+                num_rows,
+                bits: *bits,
+                group_size: *group_size,
+                num_groups,
+                packed_row_bytes,
+                sb_dtype: scales.dtype,
+                sb_row_bytes,
+                weight_offset: weight.file_offset,
+                scales_offset: scales.file_offset,
+                biases_offset: biases.file_offset,
+                path: path.clone(),
+                file,
+            });
+        }
+        Ok(Self { tables })
+    }
+
+    fn table(&self, table_index: usize) -> Result<&OpenedQuantizedEngramTable, EngramError> {
+        self.tables
+            .get(table_index)
+            .ok_or(EngramError::InvalidTableIndex {
+                index: table_index,
+                count: self.tables.len(),
+            })
+    }
+}
+
+fn decode_scalar(dtype: Dtype, bytes: &[u8]) -> f32 {
+    match dtype {
+        Dtype::Bf16 => {
+            let bits = u16::from_le_bytes([bytes[0], bytes[1]]);
+            f32::from_bits(u32::from(bits) << 16)
+        }
+        Dtype::F32 => f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        Dtype::F16 => {
+            let h = u16::from_le_bytes([bytes[0], bytes[1]]);
+            let sign = u32::from((h >> 15) & 1) << 31;
+            let exp = u32::from((h >> 10) & 0x1F);
+            let frac = u32::from(h & 0x3FF);
+            let bits = if exp == 0 {
+                if frac == 0 {
+                    sign
+                } else {
+                    let mut m = frac;
+                    let mut e = 127 - 14;
+                    while (m & 0x400) == 0 {
+                        m <<= 1;
+                        e -= 1;
+                    }
+                    sign | (e << 23) | ((m & 0x3FF) << 13)
+                }
+            } else if exp == 31 {
+                sign | (0xFF << 23) | (frac << 13)
+            } else {
+                sign | ((exp + 127 - 15) << 23) | (frac << 13)
+            };
+            f32::from_bits(bits)
+        }
+        _ => 0.0,
+    }
+}
+
+fn f32_to_bf16_rne_engram(val: f32) -> u16 {
+    let bits = val.to_bits();
+    if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
+        return ((bits >> 16) | 0x0040) as u16;
+    }
+    let lsb = (bits >> 16) & 1;
+    let rounded = bits.wrapping_add(0x7FFF + lsb);
+    (rounded >> 16) as u16
+}
+
+impl EngramRowSource for QuantizedAffineEngramSource {
+    fn table_count(&self) -> usize {
+        self.tables.len()
+    }
+
+    fn table_layer(&self, table_index: usize) -> Result<usize, EngramError> {
+        Ok(self.table(table_index)?.layer)
+    }
+
+    fn table_dim(&self, table_index: usize) -> Result<usize, EngramError> {
+        Ok(self.table(table_index)?.dim)
+    }
+
+    fn table_rows(&self, table_index: usize) -> Result<u64, EngramError> {
+        Ok(self.table(table_index)?.num_rows)
+    }
+
+    fn row_bytes(&self, table_index: usize) -> Result<usize, EngramError> {
+        Ok(self.table(table_index)?.dim * 2)
+    }
+
+    fn read_row_raw(
+        &self,
+        table_index: usize,
+        row: u64,
+        dst: &mut [u8],
+    ) -> Result<(), EngramError> {
+        let table = self.table(table_index)?;
+        let expected_row_bytes = table.dim * 2;
+        if dst.len() != expected_row_bytes {
+            return Err(EngramError::LengthMismatch {
+                expected: expected_row_bytes,
+                actual: dst.len(),
+            });
+        }
+        if row >= table.num_rows {
+            return Err(EngramError::RowOutOfBounds {
+                layer: table.layer,
+                row,
+                num_rows: table.num_rows,
+            });
+        }
+
+        let mut packed_buf = vec![0u8; table.packed_row_bytes];
+        let mut scales_buf = vec![0u8; table.sb_row_bytes];
+        let mut biases_buf = vec![0u8; table.sb_row_bytes];
+
+        let w_off = table.weight_offset + row * (table.packed_row_bytes as u64);
+        let s_off = table.scales_offset + row * (table.sb_row_bytes as u64);
+        let b_off = table.biases_offset + row * (table.sb_row_bytes as u64);
+
+        #[cfg(unix)]
+        {
+            table
+                .file
+                .read_exact_at(&mut packed_buf, w_off)
+                .map_err(|err| EngramError::Io {
+                    path: table.path.clone(),
+                    reason: err.to_string(),
+                })?;
+            table
+                .file
+                .read_exact_at(&mut scales_buf, s_off)
+                .map_err(|err| EngramError::Io {
+                    path: table.path.clone(),
+                    reason: err.to_string(),
+                })?;
+            table
+                .file
+                .read_exact_at(&mut biases_buf, b_off)
+                .map_err(|err| EngramError::Io {
+                    path: table.path.clone(),
+                    reason: err.to_string(),
+                })?;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (w_off, s_off, b_off);
+            return Err(EngramError::Io {
+                path: table.path.clone(),
+                reason: "QuantizedAffineEngramSource requires Unix FileExt::read_exact_at"
+                    .to_string(),
+            });
+        }
+
+        let sb_stride = table.sb_row_bytes / table.num_groups;
+        let vals_per_word = 32 / (table.bits as usize);
+        let mask = (1u32 << table.bits) - 1;
+
+        for j in 0..table.dim {
+            let word_idx = j / vals_per_word;
+            let lane = j % vals_per_word;
+            let word = u32::from_le_bytes([
+                packed_buf[word_idx * 4],
+                packed_buf[word_idx * 4 + 1],
+                packed_buf[word_idx * 4 + 2],
+                packed_buf[word_idx * 4 + 3],
+            ]);
+            let q = ((word >> (lane * (table.bits as usize))) & mask) as f32;
+            let g = j / table.group_size;
+            let scale = decode_scalar(
+                table.sb_dtype,
+                &scales_buf[g * sb_stride..(g + 1) * sb_stride],
+            );
+            let bias = decode_scalar(
+                table.sb_dtype,
+                &biases_buf[g * sb_stride..(g + 1) * sb_stride],
+            );
+            let bf16 = f32_to_bf16_rne_engram(q * scale + bias).to_le_bytes();
+            dst[j * 2] = bf16[0];
+            dst[j * 2 + 1] = bf16[1];
         }
         Ok(())
     }
@@ -759,6 +1110,103 @@ impl EngramStore {
             DEFAULT_ENGRAM_PREAD_THREADS,
             true,
         )
+    }
+
+    /// Auto-discover and open an NVMe-backed [`EngramStore`] for `checkpoint_dir`:
+    ///
+    /// 1. External manifest (`engram-store.json` or `engram_storage.manifest`),
+    /// 2. Inline safetensors tables indexed in `model.safetensors.index.json`
+    ///    (`model.layers.{L}.engram_layer.multi_head_embedding.embedding.*`),
+    ///    supporting both BF16 and affine quantized (`Q4`/`Q8`) layouts.
+    pub fn open_auto(
+        checkpoint_dir: &Path,
+        config: &Hy4Config,
+        weights: &Hy4Weights,
+        cache_capacity_rows: Option<usize>,
+        default_cache_rows: usize,
+    ) -> Result<Self, EngramError> {
+        let manifest_rel = config
+            .text
+            .engram_storage
+            .as_ref()
+            .map_or("engram-store.json", |s| s.manifest.as_str());
+        let manifest_path = checkpoint_dir.join(manifest_rel);
+        if manifest_path.is_file() {
+            let manifest = EngramStoreManifest::from_file(&manifest_path)?;
+            let cfg_rows = config
+                .text
+                .engram_storage
+                .as_ref()
+                .map_or(0, |s| s.cache_rows)
+                .max(manifest.cache_rows);
+            let effective_rows = cache_capacity_rows.unwrap_or(if cfg_rows > 0 {
+                cfg_rows
+            } else {
+                default_cache_rows
+            });
+            return Self::open(checkpoint_dir, &manifest, effective_rows);
+        }
+
+        let effective_rows = cache_capacity_rows.unwrap_or(default_cache_rows);
+        let expected_dim = config.text.engram_n_embed_per_ngram.unwrap_or(768)
+            / config.text.engram_n_head_per_ngram.unwrap_or(8).max(1);
+
+        let mut bf16_entries = Vec::new();
+        let mut quant_entries = Vec::new();
+        for &declared_id in &config.text.engram_layer_ids {
+            // Mirror `Hy4Weights::resolve_engram_layer`: checkpoints declare
+            // 1-indexed `engram_layer_ids: [2, 12, 22, 32]` while storing
+            // safetensors under 0-indexed `layers.{1, 11, 21, 31}.engram_layer.*`.
+            let candidates: Vec<usize> = if declared_id > 0 {
+                vec![declared_id - 1, declared_id]
+            } else {
+                vec![0]
+            };
+            let mut found = None;
+            for cand in candidates {
+                if let Some(entry) = weights
+                    .resolve_inline_engram_embedding(cand, expected_dim)
+                    .map_err(|err| EngramError::Io {
+                        path: checkpoint_dir.to_path_buf(),
+                        reason: err.to_string(),
+                    })?
+                {
+                    found = Some(entry);
+                    break;
+                }
+            }
+            match found {
+                Some(InlineEngramEmbedding::Bf16 {
+                    layer,
+                    path,
+                    weight,
+                }) => bf16_entries.push((layer, path, weight)),
+                Some(entry @ InlineEngramEmbedding::QuantizedAffine { .. }) => {
+                    quant_entries.push(entry);
+                }
+                None => {
+                    // Fall back to returning the standard missing-manifest error so
+                    // error messages stay consistent when neither layout is present.
+                    let _ = EngramStoreManifest::from_file(&manifest_path)?;
+                    return Err(EngramError::UnknownLayer { layer: declared_id });
+                }
+            }
+        }
+
+        let source: Arc<dyn EngramRowSource> =
+            if !quant_entries.is_empty() && bf16_entries.is_empty() {
+                Arc::new(QuantizedAffineEngramSource::open(&quant_entries)?)
+            } else if !bf16_entries.is_empty() && quant_entries.is_empty() {
+                Arc::new(NvmeEngramSource::open_inline_bf16(&bf16_entries)?)
+            } else {
+                return Err(EngramError::Io {
+                    path: checkpoint_dir.to_path_buf(),
+                    reason: "mixed BF16 and quantized inline Engram tables are not supported"
+                        .to_string(),
+                });
+            };
+
+        Self::build_internal(source, effective_rows, DEFAULT_ENGRAM_PREAD_THREADS, true)
     }
 
     /// Construct an [`EngramStore`] around any [`EngramRowSource`] implementation
@@ -1874,5 +2322,198 @@ mod tests {
             source.max_in_flight.load(Ordering::Acquire),
             DEFAULT_ENGRAM_PREAD_THREADS
         );
+    }
+
+    fn write_test_safetensors(path: &Path, tensors: &[(&str, &str, &[usize], &[u8])]) {
+        let mut header = serde_json::Map::new();
+        let mut offset = 0usize;
+        let mut body = Vec::new();
+        for &(name, dtype, shape, data) in tensors {
+            let start = offset;
+            let end = start + data.len();
+            offset = end;
+            body.extend_from_slice(data);
+            header.insert(
+                name.to_string(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+        }
+        let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+        let mut raw = Vec::with_capacity(8 + header_bytes.len() + body.len());
+        raw.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        raw.extend_from_slice(&header_bytes);
+        raw.extend_from_slice(&body);
+        std::fs::write(path, raw).unwrap();
+    }
+
+    fn minimal_engram_hy4_config_json() -> String {
+        serde_json::json!({
+            "model_type": "hy_v4_flash",
+            "architectures": ["HYV4FlashForCausalLM"],
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "moe_intermediate_size": 64,
+            "num_hidden_layers": 3,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "qk_nope_head_dim": 32,
+            "qk_rope_head_dim": 32,
+            "v_head_dim": 64,
+            "q_lora_rank": 64,
+            "kv_lora_rank": 64,
+            "sliding_window": 128,
+            "max_position_embeddings": 1024,
+            "vocab_size": 256,
+            "swa_pattern": [0, 0, 0],
+            "layer_types": ["deepseek_sparse_attention", "deepseek_sparse_attention", "deepseek_sparse_attention"],
+            "mlp_layer_types": ["dense", "sparse", "sparse"],
+            "rope_parameters": {
+                "deepseek_sparse_attention": {
+                    "rope_theta": 10000000.0,
+                    "mrope_interleaved": true,
+                    "mrope_section": [6, 5, 5]
+                }
+            },
+            "use_mla": true,
+            "use_dsa": true,
+            "gated_mla": true,
+            "engram_layer_ids": [2],
+            "engram_max_ngram_size": 3,
+            "engram_n_embed_per_ngram": 768,
+            "engram_n_head_per_ngram": 8,
+            "engram_layer_head_vocab_sizes": { "2": [[2], [2]] },
+            "n_routed_experts": 4,
+            "num_experts_per_tok": 2
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn open_auto_reads_inline_bf16_and_quantized_q4g32_engram_tables() {
+        let base = std::env::temp_dir().join(format!("genie-engram-inline-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cfg = Hy4Config::from_json(&minimal_engram_hy4_config_json()).unwrap();
+
+        // 1. Inline BF16 layout (Mihai-LeanZero style: `model-engram-01.safetensors`).
+        let bf16_dir = base.join("bf16");
+        std::fs::create_dir_all(&bf16_dir).unwrap();
+        let rows = 4usize;
+        let dim = 96usize;
+        let mut bf16_bytes = Vec::with_capacity(rows * dim * 2);
+        for r in 0..rows {
+            for c in 0..dim {
+                let val = (r as f32) * 0.5 + (c as f32) * 0.01;
+                bf16_bytes.extend_from_slice(&f32_to_bf16_rne_engram(val).to_le_bytes());
+            }
+        }
+        let key = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight";
+        write_test_safetensors(
+            &bf16_dir.join("model-engram-01.safetensors"),
+            &[(key, "BF16", &[rows, dim], &bf16_bytes)],
+        );
+        let dummy_bytes = [0u8; 8];
+        write_test_safetensors(
+            &bf16_dir.join("model-00001.safetensors"),
+            &[("model.norm.weight", "BF16", &[4], &dummy_bytes)],
+        );
+        std::fs::write(
+            bf16_dir.join("model.safetensors.index.json"),
+            serde_json::json!({
+                "weight_map": {
+                    key: "model-engram-01.safetensors",
+                    "model.norm.weight": "model-00001.safetensors",
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let weights_bf16 = Hy4Weights::open(&bf16_dir).unwrap();
+        // Target GPU weight byte accounting excludes inline Engram tables.
+        assert_eq!(weights_bf16.total_weight_bytes(), dummy_bytes.len());
+        let store_bf16 =
+            EngramStore::open_auto(&bf16_dir, &cfg, &weights_bf16, Some(8), 8).unwrap();
+        let mut out = vec![0u8; 2 * dim * 2];
+        store_bf16.fetch_rows_into(1, &[0, 3], &mut out).unwrap();
+        assert_eq!(&out[0..dim * 2], &bf16_bytes[0..dim * 2]);
+        assert_eq!(&out[dim * 2..], &bf16_bytes[3 * dim * 2..4 * dim * 2]);
+
+        // 2. Inline affine Q4G32 layout (nace-ai style: `model-engram-L01.safetensors`).
+        let q4_dir = base.join("q4g32");
+        std::fs::create_dir_all(&q4_dir).unwrap();
+        let packed_cols = 12usize; // 96 * 4 / 32
+        let num_groups = 3usize; // 96 / 32
+        let mut packed_bytes = Vec::with_capacity(rows * packed_cols * 4);
+        let mut scales_bytes = Vec::with_capacity(rows * num_groups * 2);
+        let mut biases_bytes = Vec::with_capacity(rows * num_groups * 2);
+        for r in 0..rows {
+            for w in 0..packed_cols {
+                let mut word = 0u32;
+                for lane in 0..8 {
+                    let q = ((r + w + lane) & 0xF) as u32;
+                    word |= q << (lane * 4);
+                }
+                packed_bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            for g in 0..num_groups {
+                let sc = 0.25 * (g as f32 + 1.0);
+                let bi = -1.0 + 0.5 * (r as f32);
+                scales_bytes.extend_from_slice(&f32_to_bf16_rne_engram(sc).to_le_bytes());
+                biases_bytes.extend_from_slice(&f32_to_bf16_rne_engram(bi).to_le_bytes());
+            }
+        }
+        let w_key = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight";
+        let s_key = "model.layers.1.engram_layer.multi_head_embedding.embedding.scales";
+        let b_key = "model.layers.1.engram_layer.multi_head_embedding.embedding.biases";
+        write_test_safetensors(
+            &q4_dir.join("model-engram-L01.safetensors"),
+            &[
+                (b_key, "BF16", &[rows, num_groups], &biases_bytes),
+                (s_key, "BF16", &[rows, num_groups], &scales_bytes),
+                (w_key, "U32", &[rows, packed_cols], &packed_bytes),
+            ],
+        );
+        std::fs::write(
+            q4_dir.join("model.safetensors.index.json"),
+            serde_json::json!({
+                "weight_map": {
+                    w_key: "model-engram-L01.safetensors",
+                    s_key: "model-engram-L01.safetensors",
+                    b_key: "model-engram-L01.safetensors",
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let weights_q4 = Hy4Weights::open(&q4_dir).unwrap();
+        assert_eq!(weights_q4.total_weight_bytes(), 0);
+        let store_q4 = EngramStore::open_auto(&q4_dir, &cfg, &weights_q4, Some(8), 8).unwrap();
+        let mut q4_out = vec![0u8; dim * 2];
+        store_q4.fetch_rows_into(1, &[2], &mut q4_out).unwrap();
+        for c in 0..dim {
+            let word_idx = c / 8;
+            let lane = c % 8;
+            let q = ((2 + word_idx + lane) & 0xF) as f32;
+            let g = c / 32;
+            let expected = q * (0.25 * (g as f32 + 1.0)) + (-1.0 + 0.5 * 2.0);
+            let got = decode_scalar(Dtype::Bf16, &q4_out[c * 2..c * 2 + 2]);
+            assert!(
+                (got - expected).abs() <= 1e-2,
+                "row 2 col {c}: got {got}, expected {expected}"
+            );
+        }
+        // Negative control: OOB row is rejected.
+        assert!(matches!(
+            store_q4.fetch_rows_into(1, &[rows as u64], &mut q4_out),
+            Err(EngramError::RowOutOfBounds { .. })
+        ));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
