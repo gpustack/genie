@@ -29,15 +29,15 @@ Read the [Serving Guide](./docs/serve.md), [Benchmarking Guide](./docs/bench.md)
 
 ## Supported Models
 
-Genie supports the following official upstream model architectures and checkpoints on Hugging Face (compatible affine group-64 MLX, Genie dynamic, and `uzu` quantizations of these architectures are loaded directly):
+Genie supports the following official upstream model architectures and checkpoints on Hugging Face:
 
 | Model | Upstream Weights (Hugging Face) | Architecture (`model_type`) | Modalities | Continuous Batching & Prefix Cache | Speculative Decoding |
 | --- | --- | --- | --- | --- | --- |
-| **Hy4-Flash** | [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-flash) | Sparse LatentMoE (512E top-16) + MLA/DSA/SWA + iHC/Engram (`hy_v4_flash`) | Text + Vision | Yes | DFly2 (bundled) |
 | **Inkling-2-Mini** | [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | Looped Sparse MoE + SWA/ShortConv (`inkling2_loop`) | Text + Vision | Yes | DFlash2 |
+| **Hy4-Flash** | [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-flash) | Sparse LatentMoE (512E top-16) + MLA/DSA/SWA + iHC/Engram (`hy_v4_flash`) | Text + Vision | Yes | DFly2 (bundled) |
 | **Qwen3.8-27B** | [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) | Dense Hybrid GDN + Full Attn (`qwen3_5`) | Text + Vision | Yes | DFlash2 |
 
-> Compatible quantizations (`Q4G64`, `Q5G64`, `Q6G64`, `Q8G64`, mixed `BF16`, and `uzu` Block-32 Hadamard checkpoints — including [`inferencerlabs/Hy4-flash-MLX-Q4s`](https://huggingface.co/inferencerlabs/Hy4-flash-MLX-Q4s) with NVMe-streamed Engram tables and bundled `dfly/` drafter) can be served directly via `--model` / `--model-hf`, or converted from upstream weights with [docs/convert.md](./docs/convert.md).
+> Ready-to-run checkpoints are available in the [`gpustack/genie` Hugging Face collection](https://huggingface.co/collections/gpustack/genie). Other MLX-compatible affine group-64 checkpoints (`Q4G64`, `Q5G64`, `Q6G64`, `Q8G64`, mixed `BF16`) and `uzu` Block-32 Hadamard checkpoints of these architectures are also supported.
 
 ## Benchmarks
 
