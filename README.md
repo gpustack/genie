@@ -74,8 +74,12 @@ genie start --model-hf gpustack/Qwen3.8-27B-Coder390/q5-dynamic
 # or with a local model directory:
 genie start --model /path/to/qwen3.8-27b-4bit
 
-# Inspect the running launchd service:
+# Inspect the running launchd service (status, PID, endpoint, and log path):
 genie ps
+
+# Follow background service logs (startup, model loading, and runtime logs):
+tail -f ~/Library/Logs/genie/genie.err.log
+# Standard output is written to ~/Library/Logs/genie/genie.out.log
 
 # Stop and unload the launchd service (no-op if nothing is running):
 genie stop
@@ -93,7 +97,17 @@ genie serve --model-hf gpustack/Qwen3.8-27B-Coder390/q5-dynamic
 genie serve --model-hf owner/model --speculative-hf owner/drafter
 ```
 
-Genie automatically computes a 1024-aligned `--context` from available unified memory, enables the hot radix prefix cache, serves up to `8` concurrent requests, and loads `/path/to/qwen3.8-27b-4bit/speculator/` if present.
+Genie binds `0.0.0.0:8000` by default, automatically computes a 1024-aligned `--context` from available unified memory, enables the hot radix prefix cache, serves up to `8` concurrent requests, and loads `/path/to/qwen3.8-27b-4bit/speculator/` if present.
+
+### Configuration Options
+
+Run `genie --help` to view all CLI flags (shared by `genie serve` and `genie start`), their 1:1 `GENIE_<OPTION>` environment variable equivalents (for example `--port` → `GENIE_PORT`, `--kv-format` → `GENIE_KV_FORMAT`), and runtime `GENIE_*` / `HF_*` variables:
+
+```sh
+genie --help
+```
+
+See [docs/serve.md](./docs/serve.md#server-flags) for the full configuration reference, including sampling overrides, speculative decoding, prefix caching, and environment variables.
 
 ### Connect Coding Agents & SDKs
 
