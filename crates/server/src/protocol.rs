@@ -289,37 +289,44 @@ pub fn parse_chat_request_for_format(
         "preserve_thinking",
         "chat_template_kwargs.preserve_thinking",
     )?;
-    let (effort_enable_thinking, reasoning_effort) = match object.get("reasoning_effort") {
-        None | Some(Value::Null) => (None, None),
-        Some(value) => {
-            let text = value.as_str().ok_or_else(|| {
-                ApiError::invalid_value(
-                    "reasoning_effort",
-                    "'reasoning_effort' must be a string".into(),
-                )
-            })?;
-            let allowed_efforts = output_format.reasoning_efforts();
-            if !allowed_efforts.contains(&text) {
-                return Err(ApiError::invalid_value(
-                    "reasoning_effort",
-                    format!(
-                        "'reasoning_effort' must be one of {}; the current model supports no other values",
-                        allowed_efforts.join(", ")
-                    ),
-                ));
-            }
-            let (et, norm) = output_format
-                .normalize_reasoning_effort(text)
-                .expect("allow-listed reasoning_effort must normalize");
-            (et, norm.map(str::to_string))
-        }
-    };
+    let (effort_enable_thinking, top_reasoning_effort) = parse_reasoning_effort_field(
+        object.get("reasoning_effort"),
+        "reasoning_effort",
+        output_format,
+    )?;
+    let parsed_reasoning = parse_chat_reasoning_object(object.get("reasoning"), output_format)?;
     let enable_thinking = merge_non_conflicting_bool(
         enable_thinking,
         effort_enable_thinking,
         "enable_thinking",
         "reasoning_effort",
     )?;
+    let enable_thinking = merge_non_conflicting_bool(
+        enable_thinking,
+        parsed_reasoning.enable_thinking,
+        "enable_thinking",
+        "reasoning",
+    )?;
+    let reasoning_effort = match (top_reasoning_effort, parsed_reasoning.effort) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(ApiError::invalid_value(
+                "reasoning.effort",
+                format!("'reasoning_effort' ({a}) and 'reasoning.effort' ({b}) disagree"),
+            ));
+        }
+        (Some(a), _) => Some(a),
+        (None, b) => b,
+    };
+    let thinking_budget = match (thinking_budget, parsed_reasoning.thinking_budget) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(ApiError::invalid_value(
+                "reasoning.max_tokens",
+                format!("'thinking_budget' ({a}) and 'reasoning.max_tokens' ({b}) disagree"),
+            ));
+        }
+        (Some(a), _) => Some(a),
+        (None, b) => b,
+    };
     let banned_tokens = match object.get("banned_tokens") {
         None => None,
         Some(value) => {
@@ -478,11 +485,111 @@ fn is_accepted_field(key: &str) -> bool {
             | "tools"
             | "tool_choice"
             | "enable_thinking"
+            | "reasoning"
             | "reasoning_effort"
             | "thinking_budget"
             | "preserve_thinking"
             | "chat_template_kwargs"
     )
+}
+
+fn parse_reasoning_effort_field(
+    value: Option<&Value>,
+    param: &str,
+    output_format: crate::parsers::OutputFormat,
+) -> Result<(Option<bool>, Option<String>), ApiError> {
+    match value {
+        None | Some(Value::Null) => Ok((None, None)),
+        Some(value) => {
+            let text = value.as_str().ok_or_else(|| {
+                ApiError::invalid_value(param, format!("'{param}' must be a string"))
+            })?;
+            let allowed_efforts = output_format.reasoning_efforts();
+            if !allowed_efforts.contains(&text) {
+                return Err(ApiError::invalid_value(
+                    param,
+                    format!(
+                        "'{param}' must be one of {}; the current model supports no other values",
+                        allowed_efforts.join(", ")
+                    ),
+                ));
+            }
+            let (et, norm) = output_format
+                .normalize_reasoning_effort(text)
+                .expect("allow-listed reasoning effort must normalize");
+            Ok((et, norm.map(str::to_string)))
+        }
+    }
+}
+
+#[derive(Default)]
+struct ParsedChatReasoning {
+    enable_thinking: Option<bool>,
+    effort: Option<String>,
+    thinking_budget: Option<usize>,
+}
+
+/// Parse an optional OpenAI/OpenRouter-style `reasoning` object on
+/// `/v1/chat/completions` (`effort`, `enabled`, `max_tokens`/`budget_tokens`,
+/// `summary`, `exclude`).
+fn parse_chat_reasoning_object(
+    value: Option<&Value>,
+    output_format: crate::parsers::OutputFormat,
+) -> Result<ParsedChatReasoning, ApiError> {
+    let Some(value) = value else {
+        return Ok(ParsedChatReasoning::default());
+    };
+    if value.is_null() {
+        return Ok(ParsedChatReasoning::default());
+    }
+    let obj = value.as_object().ok_or_else(|| {
+        ApiError::invalid_value("reasoning", "'reasoning' must be a JSON object".into())
+    })?;
+
+    let (effort_enable, effort) =
+        parse_reasoning_effort_field(obj.get("effort"), "reasoning.effort", output_format)?;
+    let explicit_enabled = parse_optional_bool(obj.get("enabled"), "reasoning.enabled", true)?;
+    let max_tokens =
+        parse_optional_non_negative_usize(obj.get("max_tokens"), "reasoning.max_tokens", true)?;
+    let budget_tokens = parse_optional_non_negative_usize(
+        obj.get("budget_tokens"),
+        "reasoning.budget_tokens",
+        true,
+    )?;
+    if let Some(summary) = obj.get("summary") {
+        if !summary.is_null() && !summary.is_string() {
+            return Err(ApiError::invalid_value(
+                "reasoning.summary",
+                "'reasoning.summary' must be a string or null".into(),
+            ));
+        }
+    }
+    let _ = parse_optional_bool(obj.get("exclude"), "reasoning.exclude", true)?;
+
+    let enable_thinking = merge_non_conflicting_bool(
+        explicit_enabled,
+        effort_enable,
+        "reasoning.enabled",
+        "reasoning.effort",
+    )?;
+    let thinking_budget = match (max_tokens, budget_tokens) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(ApiError::invalid_value(
+                "reasoning.budget_tokens",
+                format!(
+                    "'reasoning.max_tokens' ({a}) and 'reasoning.budget_tokens' ({b}) disagree"
+                ),
+            ));
+        }
+        (Some(a), _) => Some(a),
+        (None, b) => b,
+    };
+
+    Ok(ParsedChatReasoning {
+        enable_thinking,
+        effort,
+        thinking_budget,
+    })
 }
 
 impl ChatRequest {
@@ -2764,5 +2871,46 @@ mod tests {
             assert_eq!(err.code, "invalid_value");
             assert_eq!(err.param.as_deref(), Some("ignore_eos"));
         }
+    }
+
+    #[test]
+    fn chat_reasoning_object_parses_effort_enabled_and_budget() {
+        let with_effort = parse(
+            r#"{"model":"m","reasoning":{"effort":"high","summary":"auto"},"messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(with_effort.reasoning_effort.as_deref(), Some("xhigh"));
+        assert_eq!(with_effort.enable_thinking, None);
+
+        let disabled = parse(
+            r#"{"model":"m","reasoning":{"enabled":false},"messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(disabled.enable_thinking, Some(false));
+
+        let with_budget = parse(
+            r#"{"model":"m","reasoning":{"effort":"low","max_tokens":256,"exclude":false},"messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(with_budget.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(with_budget.thinking_budget, Some(256));
+
+        let null_reasoning =
+            parse(r#"{"model":"m","reasoning":null,"messages":[{"role":"user","content":"hi"}]}"#)
+                .unwrap();
+        assert_eq!(null_reasoning.reasoning_effort, None);
+        assert_eq!(null_reasoning.enable_thinking, None);
+
+        let conflict = parse_error(
+            r#"{"model":"m","reasoning_effort":"low","reasoning":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert_eq!(conflict.status, 400);
+        assert_eq!(conflict.code, "invalid_value");
+
+        let bad_type = parse_error(
+            r#"{"model":"m","reasoning":"high","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert_eq!(bad_type.status, 400);
+        assert_eq!(bad_type.param.as_deref(), Some("reasoning"));
     }
 }
