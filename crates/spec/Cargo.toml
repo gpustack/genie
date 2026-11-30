@@ -34,11 +34,11 @@ required-features = ["acceptance"]
 # `engine` depends on `spec`, and cargo allows that here because the edge is a
 # dev-dependency: it is used to compile this crate's tests and never by the
 # library itself.
-engine = { path = "../engine" }
+engine = { path = "../engine", default-features = false }
 # The sweep counts its own input with the tokenizer **on disk**, not with the
 # engine's own report, so the two numbers are independent. Reading it back
 # through the engine would compare the engine's field with itself.
-qwen3_5 = { path = "../models/qwen3_5" }
+qwen3_5 = { path = "../models/qwen3_5", default-features = false }
 
 [dependencies]
 # The block loop reads the drafter's selection and hands the block loop a compact

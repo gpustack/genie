@@ -31,11 +31,11 @@ ane-prefill = [
 # widths, so the mapping cannot drift away from the tower it describes. This
 # is a workspace path dependency already resolved by the lock: it adds no new
 # third-party entry and moves no version.
-qwen3_5 = { path = "../qwen3_5" }
+qwen3_5 = { path = "../qwen3_5", default-features = false }
 
 # The prefill lane's encode helpers, buffers, shared events and zero-copy
 # buffers come from the workspace's own Metal runtime. Both are in the lock.
-metal = { path = "../../metal", optional = true }
+metal = { path = "../../metal", default-features = false, optional = true }
 mtl = { package = "mtl-rs", version = "0.2.2", optional = true }
 
 # The private interface's messages raise NSExceptions the way any Objective-C

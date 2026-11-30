@@ -28,11 +28,24 @@ function test_workspace() {
 function test_cpu() {
   ensure_fixture_q4
   genie::log::info "running device-free workspace tests"
-  cargo test --workspace --exclude metal --exclude qwen3_5 --exclude engine --exclude inkling2 --exclude genie-verify
-  cargo test -p metal --no-default-features --lib
-  cargo test -p qwen3_5 --no-default-features --lib
-  cargo test -p engine --no-default-features --lib
-  cargo test -p inkling2 --no-default-features --lib
+  # Keep the exact same `--workspace --no-default-features --exclude genie-verify`
+  # package selection across both invocations so Cargo reuses one unified feature
+  # graph without recompiling dependencies between unit and integration targets.
+  local common_args=(--workspace --no-default-features --exclude genie-verify)
+  cargo test "${common_args[@]}" --lib --bins
+  cargo test "${common_args[@]}" \
+    --test ane_ffn_device \
+    --test package \
+    --test tower \
+    --test config_geometry \
+    --test ledger_coverage \
+    --test norm_shape \
+    --test review_controls \
+    --test values \
+    --test vision_parity \
+    --test agent_protocols \
+    --test http_api \
+    --test pipeline_bench
 }
 
 function test_convert() {

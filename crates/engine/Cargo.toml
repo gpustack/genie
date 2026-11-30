@@ -28,8 +28,8 @@ required-features = ["acceptance"]
 [dependencies]
 # The resident model, its tokenizer and its chat template. The engine opens
 # them on the execution thread and never moves them off it.
-qwen3_5 = { path = "../models/qwen3_5" }
-inkling2 = { path = "../models/inkling2" }
+qwen3_5 = { path = "../models/qwen3_5", default-features = false }
+inkling2 = { path = "../models/inkling2", default-features = false }
 hy4_flash = { path = "../models/hy4_flash", default-features = false }
 # The visual front end. Decoding, geometry and the position table live here;
 # the tower that executes a plan is model logic and stays in `qwen3_5`. The
@@ -51,7 +51,7 @@ dflash2 = { path = "../models/dflash2" }
 # The device layer, used only to tell one device error apart from the rest so
 # a fully masked row is reported as the request's failure. It never appears in
 # this crate's public API, which is why the handle can carry no Metal type.
-metal = { path = "../metal" }
+metal = { path = "../metal", default-features = false }
 # The Neural Engine lane of the prefill's dense feed-forward. The engine only
 # constructs and installs it when a caller asks for `--ane-prefill`; the lane
 # builds, verifies and retires on its own terms. The feature is additive: a

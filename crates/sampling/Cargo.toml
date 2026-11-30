@@ -17,7 +17,7 @@ acceptance = []
 # The sampler dispatches the same kernels the decode path does, so it depends
 # on the device layer rather than reaching around it. It shares the model's
 # device through a borrow, so the whole step runs against one queue.
-metal = { path = "../metal" }
+metal = { path = "../metal", default-features = false }
 
 # The workspace ban on `unsafe` is a forbid. Only `metal::nn` opts back in,
 # and only for the checked device copies it documents.

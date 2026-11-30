@@ -40,7 +40,7 @@ default = ["device-tests", "model-dir-tests"]
 # The text stack drives the device directly: every kernel it needs is
 # a `metal::nn` dispatch, so it depends on the device layer rather than
 # reaching around it.
-metal = { path = "../../metal" }
+metal = { path = "../../metal", default-features = false }
 # The pre-tokenizer split is a real Unicode-aware pattern that contains a
 # negative look-ahead, which the plain `regex` engine does not support, so
 # the crate carries the engine that does.

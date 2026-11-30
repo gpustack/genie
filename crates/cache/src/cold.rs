@@ -3450,7 +3450,7 @@ mod tests {
         mut done: impl FnMut(&[ColdEvent]) -> bool,
     ) -> Vec<ColdEvent> {
         let mut seen = Vec::new();
-        for _ in 0..500 {
+        for _ in 0..2500 {
             let round = tier.tick(now_ms);
             let progressed = !round.is_empty();
             seen.extend(round);

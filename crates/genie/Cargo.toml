@@ -6,12 +6,12 @@ license.workspace = true
 publish = false
 
 [dependencies]
-engine = { path = "../engine" }
+engine = { path = "../engine", default-features = false }
 # The version surface reports the digest of the kernel library this binary
 # carries, and the crate that embeds those bytes owns the one digest rule.
-metal = { path = "../metal" }
-qwen3_5 = { path = "../models/qwen3_5" }
-inkling2 = { path = "../models/inkling2" }
+metal = { path = "../metal", default-features = false }
+qwen3_5 = { path = "../models/qwen3_5", default-features = false }
+inkling2 = { path = "../models/inkling2", default-features = false }
 hy4_flash = { path = "../models/hy4_flash", default-features = false }
 dflash2 = { path = "../models/dflash2" }
 sampling = { path = "../sampling" }
