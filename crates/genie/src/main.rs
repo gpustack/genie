@@ -15,6 +15,7 @@
 
 mod adapter;
 mod hub;
+mod launchd;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -89,7 +90,7 @@ genie serve (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
   --model-hf         Hugging Face Hub repo (and optional /subdir and @revision)
                      downloaded into the standard HF Hub cache via hf-hub/Xet;
                      mutually exclusive with --model (env: GENIE_MODEL_HF)
-  --host             the address to bind; defaults to 127.0.0.1
+  --host             the address to bind; defaults to 0.0.0.0
   --port             the port to bind; defaults to 8000
   --context          how many tokens the caches hold, or \"auto\" (default: auto,
                      UMA-aware and 1024-aligned)
@@ -173,6 +174,23 @@ Hot prefix cache (genie serve only; ON by default, disable with --no-prefix-cach
   be overridden individually unless --no-prefix-cache is set. The gated-delta
   chunk is fixed at one token because this model advances that state one token
   per forward.
+
+genie start (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
+               [same options as `genie serve`]
+
+  Install and start Genie as a macOS LaunchAgent (`ai.gpustack.genie`) with
+  auto-start on login (`RunAtLoad = true`). Accepts the exact same options and
+  `GENIE_*` environment variables as `genie serve`. Logs are written to
+  `~/Library/Logs/genie/genie.{out,err}.log`.
+
+genie ps
+
+  Show Genie services registered or running in macOS `launchd`.
+
+genie stop
+
+  Stop and unload the managed Genie LaunchAgent (`ai.gpustack.genie`).
+  Exits cleanly without error if no Genie service is running.
 
 Environment variables:
   Every CLI option above (except repeatable --image and --frames) can also be
@@ -980,6 +998,15 @@ fn run(arguments: &[String]) -> Result<(), String> {
     }
     if first == "serve" {
         return serve_command(&arguments[1..]);
+    }
+    if first == "start" {
+        return start_command(&arguments[1..]);
+    }
+    if first == "stop" {
+        return stop_command(&arguments[1..]);
+    }
+    if first == "ps" {
+        return ps_command(&arguments[1..]);
     }
     if first != "generate" {
         return Err(format!("unknown subcommand '{first}'\n\n{USAGE}"));
@@ -3354,12 +3381,131 @@ struct ServeOptions {
 }
 
 fn serve_command(arguments: &[String]) -> Result<(), String> {
+    if arguments.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{USAGE}");
+        return Ok(());
+    }
     let options = parse_serve_with_env(arguments, env_lookup)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|error| format!("cannot start the async runtime: {error}"))?;
     runtime.block_on(serve_async(options))
+}
+
+fn validate_start_arguments(
+    arguments: &[String],
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<ServeOptions, String> {
+    let options = parse_serve_with_env(arguments, &env)?;
+    let _ = resolve_expert_residency_policy(
+        options.disable_expert_streaming,
+        env(EXPERT_CACHE_BYTES_ENV).as_deref(),
+    )?;
+    let _ = options
+        .prefix_cache
+        .clone()
+        .into_config(options.context.unwrap_or(1024), None)?;
+    if let ModelSource::LocalDir(ref dir) = options.model {
+        if !dir.is_dir() {
+            return Err(format!(
+                "model directory '{}' does not exist",
+                dir.display()
+            ));
+        }
+    }
+    if let Some(ref drafter) = options.speculative.drafter {
+        if !drafter.is_dir() {
+            return Err(format!(
+                "speculative drafter directory '{}' does not exist",
+                drafter.display()
+            ));
+        }
+    }
+    Ok(options)
+}
+
+fn start_command(arguments: &[String]) -> Result<(), String> {
+    if arguments.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{USAGE}");
+        return Ok(());
+    }
+    let _options = validate_start_arguments(arguments, env_lookup)?;
+    let cwd = std::env::current_dir()
+        .map_err(|err| format!("failed to resolve current directory: {err}"))?;
+    let exe = std::env::current_exe()
+        .map_err(|err| format!("failed to resolve genie binary path: {err}"))?;
+    let paths = launchd::LaunchdPaths::current_user(launchd::DEFAULT_LAUNCHD_LABEL)?;
+    let env_vars = launchd::collect_launchd_env(std::env::vars(), &cwd, &paths.home_dir);
+
+    let outcome = launchd::start_service(
+        &launchd::SystemLaunchctl,
+        &paths,
+        launchd::DEFAULT_LAUNCHD_LABEL,
+        &exe,
+        arguments,
+        &cwd,
+        env_vars,
+    )?;
+
+    let pid_text = outcome
+        .pid
+        .map(|p| format!(", pid={p}"))
+        .unwrap_or_default();
+    println!(
+        "genie: started launchd service {} (state={}{pid_text})",
+        outcome.label, outcome.state
+    );
+    println!(
+        "genie: endpoint: {} (model: {})",
+        outcome.endpoint, outcome.model
+    );
+    println!(
+        "genie: plist: {} (autostart: enabled)",
+        outcome.plist_path.display()
+    );
+    println!("genie: logs: {}", outcome.stderr_log_path.display());
+    Ok(())
+}
+
+fn stop_command(arguments: &[String]) -> Result<(), String> {
+    if arguments.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{USAGE}");
+        return Ok(());
+    }
+    if let Some(extra) = arguments.first() {
+        return Err(format!("unknown option '{extra}'\n\n{USAGE}"));
+    }
+    let paths = launchd::LaunchdPaths::current_user(launchd::DEFAULT_LAUNCHD_LABEL)?;
+    let outcome = launchd::stop_service(
+        &launchd::SystemLaunchctl,
+        &paths,
+        launchd::DEFAULT_LAUNCHD_LABEL,
+    )?;
+    if outcome.was_active || outcome.removed_plist {
+        println!("genie: stopped launchd service {}", outcome.label);
+    } else {
+        println!("genie: no launchd service running");
+    }
+    Ok(())
+}
+
+fn ps_command(arguments: &[String]) -> Result<(), String> {
+    if arguments.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{USAGE}");
+        return Ok(());
+    }
+    if let Some(extra) = arguments.first() {
+        return Err(format!("unknown option '{extra}'\n\n{USAGE}"));
+    }
+    let paths = launchd::LaunchdPaths::current_user(launchd::DEFAULT_LAUNCHD_LABEL)?;
+    let services = launchd::list_services(
+        &launchd::SystemLaunchctl,
+        &paths,
+        launchd::DEFAULT_LAUNCHD_LABEL,
+    )?;
+    println!("{}", launchd::format_ps_table(&services));
+    Ok(())
 }
 
 async fn serve_async(mut options: ServeOptions) -> Result<(), String> {
@@ -3484,7 +3630,7 @@ fn parse_serve_with_env(
     let (arguments, env_arg_count) = prepend_env_args(SERVE_ENV_FLAGS, env, arguments)?;
     let mut model_sources = ExclusiveSource::default();
     let mut speculative_sources = ExclusiveSource::default();
-    let mut host = "127.0.0.1".to_string();
+    let mut host = "0.0.0.0".to_string();
     let mut port = 8000u16;
     let mut context: Option<usize> = None;
     let mut kv_format = KvFormat::Bf16;
@@ -6429,5 +6575,53 @@ mod tests {
         assert!(flags_off.into_config_for_model(&dir).unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_stop_ps_usage_and_argument_validation() {
+        assert!(USAGE.contains("genie start"));
+        assert!(USAGE.contains("genie ps"));
+        assert!(USAGE.contains("genie stop"));
+
+        // Default serve/start host is `0.0.0.0` unless overridden.
+        let default_host = parse_serve(&arguments(&["--model", "/tmp/model"])).unwrap();
+        assert_eq!(default_host.host, "0.0.0.0");
+
+        // `start` shares `serve`'s exact CLI validation contract.
+        let ok = validate_start_arguments(
+            &[
+                "--model-hf".to_string(),
+                "gpustack/Qwen3.8-27B-Coder390/q5-dynamic".to_string(),
+                "--host".to_string(),
+                "0.0.0.0".to_string(),
+                "--port".to_string(),
+                "9000".to_string(),
+                "--concurrency".to_string(),
+                "4".to_string(),
+            ],
+            |_| None,
+        )
+        .expect("valid serve args pass start validation");
+        assert_eq!(ok.host, "0.0.0.0");
+        assert_eq!(ok.port, 9000);
+        assert_eq!(ok.concurrency, 4);
+
+        assert!(validate_start_arguments(&[], |_| None).is_err());
+        assert!(validate_start_arguments(&["--bogus-flag".to_string()], |_| None).is_err());
+        assert!(validate_start_arguments(
+            &[
+                "--model".to_string(),
+                "/nonexistent/genie/model/dir".to_string(),
+            ],
+            |_| None,
+        )
+        .is_err());
+
+        // `stop` and `ps` reject unknown options and accept `--help`.
+        assert!(run(&["stop".to_string(), "--help".to_string()]).is_ok());
+        assert!(run(&["ps".to_string(), "--help".to_string()]).is_ok());
+        assert!(run(&["start".to_string(), "--help".to_string()]).is_ok());
+        assert!(run(&["stop".to_string(), "--unknown".to_string()]).is_err());
+        assert!(run(&["ps".to_string(), "--unknown".to_string()]).is_err());
     }
 }
