@@ -124,22 +124,19 @@ pub struct ChatRequest {
     pub preserve_thinking: Option<bool>,
 }
 
-/// Fields the OpenAI protocol defines that this server does not implement.
+/// Semantic OpenAI capabilities this server does not implement.
 ///
-/// Each one gets a named rejection instead of a silent ignore. Tools and
-/// the thinking controls are supported and therefore validated above.
+/// Each one gets a named rejection instead of a silent ignore when omitting it
+/// would violate the caller's output contract. Harmless metadata and unknown
+/// extension fields (such as `user`, `metadata`, `store`, `service_tier`,
+/// `parallel_tool_calls`, or provider-specific keys) are ignored cleanly.
 const UNSUPPORTED_FIELDS: &[&str] = &[
-    "parallel_tool_calls",
     "functions",
     "function_call",
     "response_format",
     "logprobs",
     "top_logprobs",
     "logit_bias",
-    "user",
-    "service_tier",
-    "metadata",
-    "store",
     "modalities",
     "audio",
     "prediction",
@@ -179,11 +176,11 @@ pub fn parse_chat_request_for_format(
         ApiError::invalid_value("body", "the request body must be a JSON object".into())
     })?;
 
-    // Field presence pass: reject unsupported and unknown fields before any
-    // value is looked at, so a request full of mistakes reports the
-    // capability problem first.
-    for (key, _) in object {
-        if is_accepted_field(key) {
+    // Capability pass: explicitly reject unsupported output-contract fields
+    // while ignoring unknown extension fields and harmless metadata (matching
+    // `/v1/messages` and `/v1/responses`).
+    for (key, value) in object {
+        if value.is_null() {
             continue;
         }
         if UNSUPPORTED_FIELDS.contains(&key.as_str()) {
@@ -192,7 +189,6 @@ pub fn parse_chat_request_for_format(
                 format!("'{key}' is not supported by this server"),
             ));
         }
-        return Err(ApiError::unknown_parameter(key));
     }
 
     let model = string_field(object.get("model"), "model")?;
@@ -458,39 +454,6 @@ fn parse_stream_options(value: Option<&Value>) -> Result<Option<StreamOptions>, 
         false,
     )?;
     Ok(Some(StreamOptions { include_usage }))
-}
-
-fn is_accepted_field(key: &str) -> bool {
-    matches!(
-        key,
-        "model"
-            | "messages"
-            | "temperature"
-            | "top_p"
-            | "top_k"
-            | "min_p"
-            | "repetition_penalty"
-            | "presence_penalty"
-            | "frequency_penalty"
-            | "max_tokens"
-            | "max_completion_tokens"
-            | "stop"
-            | "seed"
-            | "stream"
-            | "stream_options"
-            | "ignore_eos"
-            | "n"
-            | "banned_tokens"
-            | "suffix_repetition_length"
-            | "tools"
-            | "tool_choice"
-            | "enable_thinking"
-            | "reasoning"
-            | "reasoning_effort"
-            | "thinking_budget"
-            | "preserve_thinking"
-            | "chat_template_kwargs"
-    )
 }
 
 fn parse_reasoning_effort_field(
@@ -1922,7 +1885,7 @@ mod tests {
 
     #[test]
     fn unsupported_capabilities_are_rejected_by_name() {
-        for field in ["parallel_tool_calls", "response_format", "logprobs"] {
+        for field in ["response_format", "logprobs", "logit_bias"] {
             let body =
                 base_body().replace(r#""messages":"#, &format!(r#""{field}":{{}},"messages":"#));
             let error = parse_error(&body);
@@ -2136,11 +2099,13 @@ mod tests {
     }
 
     #[test]
-    fn unknown_fields_are_rejected() {
-        let body = base_body().replace(r#""messages":"#, r#""totally_new":1,"messages":"#);
-        let error = parse_error(&body);
-        assert_eq!(error.code, "unknown_parameter");
-        assert_eq!(error.param.as_deref(), Some("totally_new"));
+    fn unknown_and_metadata_fields_are_ignored_tolerantly() {
+        let body = base_body().replace(
+            r#""messages":"#,
+            r#""totally_new":1,"user":"u1","metadata":{"k":"v"},"store":false,"service_tier":"default","parallel_tool_calls":true,"response_format":null,"messages":"#,
+        );
+        let req = parse(&body).expect("unknown and harmless metadata fields should be ignored");
+        assert_eq!(req.model, "m");
     }
 
     #[test]

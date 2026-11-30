@@ -175,7 +175,7 @@ Aligned with both the OpenAI Models API and Anthropic Models API:
 
 ### `POST /v1/chat/completions`
 
-Request validation uses a strict allowlist: unknown fields return `400 unknown_parameter`, and known-but-unsupported OpenAI fields (such as `parallel_tool_calls`, `response_format`, `logprobs`, or `n` other than `1`) return `400 unsupported_parameter`.
+Request validation ignores unknown extension fields and harmless metadata (such as `user`, `metadata`, `store`, `service_tier`, or `parallel_tool_calls`), while explicitly rejecting unimplemented output-contract fields (such as `response_format`, `logprobs`, `logit_bias`, or `n` other than `1`) with `400 unsupported_parameter`.
 
 Accepted top-level fields:
 

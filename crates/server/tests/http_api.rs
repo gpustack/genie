@@ -672,11 +672,6 @@ async fn invalid_requests_are_rejected_with_stable_errors() {
             Some("messages[0].content[0].text".into()),
         ),
         (
-            base.replacen("{", "{\"bogus\": 1,", 1),
-            "unknown_parameter",
-            Some("bogus".into()),
-        ),
-        (
             json!({"model": "other", "messages": [{"role": "user", "content": "hi"}]}).to_string(),
             "model_not_found",
             None,
