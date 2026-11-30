@@ -36,6 +36,9 @@ pub const DEFAULT_PAD_TOKEN_ID: u32 = 120_002;
 /// Default `DFly2` mask token ID (`<｜hy_place▁holder▁no▁120009｜>`).
 pub const DEFAULT_DFLY2_MASK_TOKEN_ID: u32 = 120_009;
 
+/// Maximum supported `DFly2` drafter hidden layers.
+pub const MAX_DFLY_LAYERS: usize = 16;
+
 /// Errors returned when reading or validating `Hy4-flash` configuration files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Hy4ConfigError {
@@ -140,18 +143,26 @@ impl Hy4QuantizationConfig {
                 })?
                 .to_string(),
         };
-        let bits = obj
+        let bits_u64 = obj
             .get("bits")
             .and_then(serde_json::Value::as_u64)
             .ok_or_else(|| Hy4ConfigError::MissingField {
                 field: "quantization.bits".to_string(),
-            })? as u32;
-        let group_size = obj
+            })?;
+        let bits = u32::try_from(bits_u64).map_err(|_| Hy4ConfigError::Invalid {
+            field: "quantization.bits".to_string(),
+            reason: format!("value {bits_u64} out of u32 range"),
+        })?;
+        let group_size_u64 = obj
             .get("group_size")
             .and_then(serde_json::Value::as_u64)
             .ok_or_else(|| Hy4ConfigError::MissingField {
                 field: "quantization.group_size".to_string(),
-            })? as usize;
+            })?;
+        let group_size = usize::try_from(group_size_u64).map_err(|_| Hy4ConfigError::Invalid {
+            field: "quantization.group_size".to_string(),
+            reason: format!("value {group_size_u64} out of usize range"),
+        })?;
 
         validate_quant_tuple("quantization", &mode, bits, group_size)?;
 
@@ -186,17 +197,29 @@ impl Hy4QuantizationConfig {
                     };
                     let ov_bits = match ov.get("bits") {
                         None => bits,
-                        Some(v) => v.as_u64().ok_or_else(|| Hy4ConfigError::Invalid {
-                            field: format!("quantization.{key}.bits"),
-                            reason: "must be an integer".to_string(),
-                        })? as u32,
+                        Some(v) => {
+                            let raw = v.as_u64().ok_or_else(|| Hy4ConfigError::Invalid {
+                                field: format!("quantization.{key}.bits"),
+                                reason: "must be an integer".to_string(),
+                            })?;
+                            u32::try_from(raw).map_err(|_| Hy4ConfigError::Invalid {
+                                field: format!("quantization.{key}.bits"),
+                                reason: format!("value {raw} out of u32 range"),
+                            })?
+                        }
                     };
                     let ov_group = match ov.get("group_size") {
                         None => group_size,
-                        Some(v) => v.as_u64().ok_or_else(|| Hy4ConfigError::Invalid {
-                            field: format!("quantization.{key}.group_size"),
-                            reason: "must be an integer".to_string(),
-                        })? as usize,
+                        Some(v) => {
+                            let raw = v.as_u64().ok_or_else(|| Hy4ConfigError::Invalid {
+                                field: format!("quantization.{key}.group_size"),
+                                reason: "must be an integer".to_string(),
+                            })?;
+                            usize::try_from(raw).map_err(|_| Hy4ConfigError::Invalid {
+                                field: format!("quantization.{key}.group_size"),
+                                reason: format!("value {raw} out of usize range"),
+                            })?
+                        }
                     };
                     validate_quant_tuple(
                         &format!("quantization.{key}"),
@@ -593,6 +616,14 @@ impl Hy4TextConfig {
                 });
             }
         }
+        if let Some(swa_heads) = self.swa_num_attention_heads {
+            if swa_heads == 0 {
+                return Err(Hy4ConfigError::Invalid {
+                    field: "text_config.swa_num_attention_heads".to_string(),
+                    reason: "must be non-zero when present".to_string(),
+                });
+            }
+        }
         if !self.rms_norm_eps.is_finite() || self.rms_norm_eps <= 0.0 {
             return Err(Hy4ConfigError::Invalid {
                 field: "text_config.rms_norm_eps".to_string(),
@@ -759,6 +790,17 @@ impl Hy4TextConfig {
                     field: "text_config.engram".to_string(),
                     reason: "engram_n_embed_per_ngram and engram_n_head_per_ngram must be > 0"
                         .to_string(),
+                });
+            }
+        }
+        if let Some(storage) = &self.engram_storage {
+            if !is_safe_relative_path(&storage.manifest) {
+                return Err(Hy4ConfigError::Invalid {
+                    field: "text_config.engram_storage.manifest".to_string(),
+                    reason: format!(
+                        "manifest '{}' must be a safe relative path",
+                        storage.manifest
+                    ),
                 });
             }
         }
@@ -1443,6 +1485,15 @@ impl Dfly2Config {
                 });
             }
         }
+        if self.num_hidden_layers > MAX_DFLY_LAYERS {
+            return Err(Hy4ConfigError::Invalid {
+                field: "dfly.num_hidden_layers".to_string(),
+                reason: format!(
+                    "must be <= {MAX_DFLY_LAYERS}, got {}",
+                    self.num_hidden_layers
+                ),
+            });
+        }
         if self.mtp_fusion != "slot0" {
             return Err(Hy4ConfigError::Invalid {
                 field: "dfly.mtp_fusion".to_string(),
@@ -2048,5 +2099,42 @@ mod tests {
             "tables": [{"layer": 1, "dim": 96, "weight": {"file": "a.safetensors", "offset": 0, "dtype": "BF16", "shape": [10, 96]}}]
         }"#;
         assert!(EngramStoreManifest::from_json(bad_engram).is_err());
+
+        let mut bad_manifest: serde_json::Value =
+            serde_json::from_str(&real_hy4_config_json()).unwrap();
+        bad_manifest["text_config"]["engram_storage"] = json!({"manifest": "../escape.json"});
+        assert!(matches!(
+            Hy4Config::from_json(&bad_manifest.to_string()),
+            Err(Hy4ConfigError::Invalid { field, .. })
+                if field == "text_config.engram_storage.manifest"
+        ));
+
+        let mut bad_swa_heads: serde_json::Value =
+            serde_json::from_str(&real_hy4_config_json()).unwrap();
+        bad_swa_heads["text_config"]["swa_num_attention_heads"] = json!(0);
+        assert!(matches!(
+            Hy4Config::from_json(&bad_swa_heads.to_string()),
+            Err(Hy4ConfigError::Invalid { field, .. })
+                if field == "text_config.swa_num_attention_heads"
+        ));
+
+        let mut overflow_bits: serde_json::Value =
+            serde_json::from_str(&real_hy4_config_json()).unwrap();
+        overflow_bits["quantization"]["bits"] = json!(u64::from(u32::MAX) + 5);
+        assert!(matches!(
+            Hy4Config::from_json(&overflow_bits.to_string()),
+            Err(Hy4ConfigError::Invalid { field, .. }) if field == "quantization.bits"
+        ));
+
+        let mut too_many_dfly: serde_json::Value =
+            serde_json::from_str(&real_dfly_config_json()).unwrap();
+        let over = MAX_DFLY_LAYERS + 1;
+        too_many_dfly["num_hidden_layers"] = json!(over);
+        too_many_dfly["target_kv_layers"] = json!(vec![0usize; over]);
+        too_many_dfly["target_index_layer"] = json!(vec![0usize; over]);
+        assert!(matches!(
+            Dfly2Config::from_json(&too_many_dfly.to_string()),
+            Err(Hy4ConfigError::Invalid { field, .. }) if field == "dfly.num_hidden_layers"
+        ));
     }
 }

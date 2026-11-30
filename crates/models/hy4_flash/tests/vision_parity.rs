@@ -214,11 +214,17 @@ impl SafetensorsBuilder {
 }
 
 struct SyntheticVisionFixture {
-    _dir: PathBuf,
+    dir: PathBuf,
     config: Hy4Config,
     vision_config: Hy4VisionConfig,
     weights: Hy4Weights,
     mapped_vision: MappedHy4VisionWeights,
+}
+
+impl Drop for SyntheticVisionFixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -592,7 +598,7 @@ fn build_synthetic_vision_fixture(spec: MiniVisionSpec) -> SyntheticVisionFixtur
     let mapped_vision = mapped.vision.expect("mapped vision weights");
 
     SyntheticVisionFixture {
-        _dir: dir,
+        dir,
         config,
         vision_config,
         weights,

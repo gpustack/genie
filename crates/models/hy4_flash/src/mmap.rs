@@ -54,11 +54,12 @@ impl MappedShard {
     pub(crate) fn open(path: &Path) -> std::io::Result<Self> {
         let file = File::open(path)?;
         // SAFETY: `MmapOptions::map_copy` requires the underlying file to keep
-        // its length and contents while mapped. The file handle is opened
-        // read-only, `map_copy` uses `MAP_PRIVATE` so nothing can mutate the
-        // file on disk while still satisfying Metal's `STORAGE_MODE_SHARED`
-        // protection flags over shared clean page-cache pages, and `MappedShard`
-        // never mutates the mapped bytes. The `Arc<MmapMut>` stays alive inside
+        // its length and contents while mapped (same trust assumption as all
+        // `mmap`-based safetensors loaders in Genie). `map_copy` creates a
+        // private `MAP_PRIVATE` mapping so nothing can mutate the file on disk
+        // while satisfying Metal's `STORAGE_MODE_SHARED` protection flags over
+        // shared clean page-cache pages, and `MappedShard` exposes no mutable
+        // access to the mapped bytes. The `Arc<MmapMut>` stays alive inside
         // Metal's zero-copy buffer deallocator until the last view drops.
         let map = Arc::new(unsafe { MmapOptions::new().map_copy(&file) }?);
         let len = map.len();
@@ -71,20 +72,22 @@ impl MappedShard {
         Ok(Self { map, aligned_len })
     }
 
-    /// Mapping length rounded up to the OS page size for `newBufferWithBytesNoCopy`.
-    #[allow(dead_code)]
+    /// Page-rounded kernel mapping length required by `newBufferWithBytesNoCopy`.
+    ///
+    /// POSIX `mmap` maps whole OS pages (zero-filling the final partial page),
+    /// and `UploadContext::upload_raw` sub-views are strictly bounded to each
+    /// tensor's validated `[file_offset .. file_offset + byte_len]` within `file_len`.
     pub(crate) fn aligned_mapping_len(&self) -> usize {
         self.aligned_len
     }
 
     /// Clone the `Arc` backing this shard mapping for a Metal buffer deallocator.
-    #[allow(dead_code)]
     pub(crate) fn mapping_clone(&self) -> Arc<MmapMut> {
         Arc::clone(&self.map)
     }
 
     /// Borrow the mapped bytes as a read-only slice.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn as_slice(&self) -> &[u8] {
         &self.map
     }

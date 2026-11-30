@@ -1352,9 +1352,10 @@ impl EngramPrefetcher {
                 return Err(EngramError::PrefetchClosed);
             }
         }
-        let Ok(batch) = self.shared.store.begin_prefetch_batch(layer, &rows, false) else {
-            return Ok(());
-        };
+        let batch = self
+            .shared
+            .store
+            .begin_prefetch_batch(layer, &rows, false)?;
         let Some(pread_job) = batch.job else {
             return Ok(());
         };

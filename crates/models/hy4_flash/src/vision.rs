@@ -1302,9 +1302,11 @@ impl GpuVisionLinear {
                     })
                 }
                 _ => {
+                    // Preserve exact values (matching the CPU reference) instead of
+                    // silently rounding non-BF16 dtypes such as F16 down to BF16.
                     let vals = weights.read_f32(weight)?;
-                    Ok(Self::Bf16 {
-                        weight: device.buffer_from_bytes(&f32_slice_to_bf16_le_bytes(&vals))?,
+                    Ok(Self::F32 {
+                        weight: device.buffer_from_bytes(&f32_slice_to_le_bytes(&vals))?,
                         out_features: shape.0,
                         in_features: shape.1,
                     })
@@ -1320,15 +1322,15 @@ impl GpuVisionLinear {
         out_features: usize,
         in_features: usize,
     ) -> Result<Self, VisionError> {
-        if dtype == Dtype::F32 {
-            Ok(Self::F32 {
-                weight: device.buffer_from_bytes(&f32_slice_to_le_bytes(values))?,
+        if dtype == Dtype::Bf16 {
+            Ok(Self::Bf16 {
+                weight: device.buffer_from_bytes(&f32_slice_to_bf16_le_bytes(values))?,
                 out_features,
                 in_features,
             })
         } else {
-            Ok(Self::Bf16 {
-                weight: device.buffer_from_bytes(&f32_slice_to_bf16_le_bytes(values))?,
+            Ok(Self::F32 {
+                weight: device.buffer_from_bytes(&f32_slice_to_le_bytes(values))?,
                 out_features,
                 in_features,
             })

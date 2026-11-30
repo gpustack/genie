@@ -299,18 +299,16 @@ fn split_pair(text: &str) -> (String, String) {
     }
 }
 
-fn pieces_by_id(vocab: &HashMap<String, u32>) -> Vec<Option<Box<str>>> {
-    let bound = vocab.len().saturating_mul(4).saturating_add(1024);
-    let mut pieces: Vec<Option<Box<str>>> = Vec::new();
+fn pieces_by_id(
+    vocab: &HashMap<String, u32>,
+    added: &HashMap<String, u32>,
+) -> HashMap<u32, (Box<str>, bool)> {
+    let mut pieces = HashMap::with_capacity(vocab.len() + added.len());
     for (piece, &id) in vocab {
-        let slot = id as usize;
-        if slot >= bound {
-            continue;
-        }
-        if slot >= pieces.len() {
-            pieces.resize(slot + 1, None);
-        }
-        pieces[slot] = Some(piece.as_str().into());
+        pieces.insert(id, (piece.as_str().into(), false));
+    }
+    for (piece, &id) in added {
+        pieces.insert(id, (piece.as_str().into(), true));
     }
     pieces
 }
@@ -349,7 +347,7 @@ fn byte_alphabet() -> ([char; 256], HashMap<char, u8>) {
 /// Byte-level BPE tokenizer loaded from `Hy4-flash`'s `tokenizer.json`.
 pub struct Hy4Tokenizer {
     vocab: HashMap<String, u32>,
-    pieces: Vec<Option<Box<str>>>,
+    pieces: HashMap<u32, (Box<str>, bool)>,
     ranks: HashMap<(String, String), u32>,
     added: HashMap<String, u32>,
     scan: Vec<(String, u32)>,
@@ -417,7 +415,7 @@ impl Hy4Tokenizer {
 
         let (byte_to_char, char_to_byte) = byte_alphabet();
         Ok(Self {
-            pieces: pieces_by_id(&parsed.model.vocab),
+            pieces: pieces_by_id(&parsed.model.vocab, &added),
             vocab: parsed.model.vocab,
             ranks,
             added,
@@ -579,22 +577,11 @@ impl Hy4Tokenizer {
     pub fn decode_bytes(&self, tokens: &[u32]) -> Result<Vec<u8>, ChatError> {
         let mut bytes = Vec::new();
         for &token in tokens {
-            let piece = match self.pieces.get(token as usize).and_then(|p| p.as_deref()) {
-                Some(p) => p,
-                None => self
-                    .added
-                    .iter()
-                    .find(|(_, &id)| id == token)
-                    .map(|(p, _)| p.as_str())
-                    .or_else(|| {
-                        self.vocab
-                            .iter()
-                            .find(|(_, &id)| id == token)
-                            .map(|(p, _)| p.as_str())
-                    })
-                    .ok_or_else(|| ChatError::UnknownPiece(token.to_string()))?,
-            };
-            if self.added.get(piece).copied() == Some(token) {
+            let (piece, is_added) = self
+                .pieces
+                .get(&token)
+                .ok_or_else(|| ChatError::UnknownPiece(token.to_string()))?;
+            if *is_added {
                 bytes.extend_from_slice(piece.as_bytes());
                 continue;
             }

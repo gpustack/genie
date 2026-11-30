@@ -29,7 +29,7 @@ use metal::nn::{
     GpuError,
 };
 
-use crate::config::{Dfly2Config, Hy4Config, Hy4LayerAttentionKind, QUANT_GROUP};
+use crate::config::{Dfly2Config, Hy4Config, Hy4LayerAttentionKind, MAX_DFLY_LAYERS, QUANT_GROUP};
 use crate::model::{
     f32_slice_to_bytes, GpuLinear2d, GpuMla3d, Hy4FlashModel, Hy4ModelError, Hy4Session,
     SessionLayerCache, ShardBuffers, UploadContext, SWIGLU_MUL_KERNEL,
@@ -121,7 +121,9 @@ impl Dfly2DraftTree {
         argmax_tokens: &[u32],
         is_stop: impl Fn(u32) -> bool,
     ) -> (Vec<u8>, Vec<u32>) {
-        debug_assert_eq!(argmax_tokens.len(), self.tokens.len());
+        if argmax_tokens.len() != self.tokens.len() || self.tokens.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
         let mut accepted_nodes = Vec::with_capacity(self.tokens.len());
         let mut emitted = Vec::with_capacity(self.tokens.len());
         let mut cur = 0usize;
@@ -896,7 +898,7 @@ impl Dfly2Drafter {
         }
 
         // 2. Build per-layer sparse key lists `[captured_keys[0..n], a, ..., a+j]` when active.
-        let mut layer_use_sparse = [false; 16];
+        let mut layer_use_sparse = [false; MAX_DFLY_LAYERS];
         let lstride = self.ws.list_stride;
         if let Some(cap) = &session.dfly_capture {
             for (d, &idx_layer) in self.config.target_index_layer.iter().enumerate() {
@@ -1486,6 +1488,10 @@ mod tests {
         let (acc_eos, emitted_eos) = tree.verify_greedy(&[25, 99, 1, 88, 99], |t| t == 1);
         assert_eq!(acc_eos, vec![0, 2]);
         assert_eq!(emitted_eos, vec![25, 1]);
+
+        // Mismatched argmax length returns empty without panicking.
+        let (acc_bad, emitted_bad) = tree.verify_greedy(&[25], |_| false);
+        assert!(acc_bad.is_empty() && emitted_bad.is_empty());
     }
 
     #[test]

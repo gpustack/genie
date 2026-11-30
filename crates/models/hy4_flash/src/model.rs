@@ -3740,9 +3740,7 @@ impl Hy4FlashModel {
             .non_expert_weight_bytes_from_index(&disk_index)
             .saturating_sub(weights.vision_weight_bytes());
         let session_kv_bytes = hy4_swa_fixed_bytes_per_lane(&config, max_batch_tokens)
-            .saturating_add(
-                hy4_kv_bytes_per_token(&config).saturating_mul(max_context_tokens.min(8192)),
-            );
+            .saturating_add(hy4_kv_bytes_per_token(&config).saturating_mul(max_context_tokens));
         let ws_est_bytes =
             Hy4ForwardWorkspace::estimated_bytes(&config, max_batch_tokens, max_context_tokens);
         let fixed_non_expert_bytes = trunk_weight_bytes
@@ -5360,6 +5358,12 @@ impl Hy4FlashModel {
                 requested: end_pos,
                 limit: session.max_context_tokens,
             });
+        }
+        if session.rope_delta != 0 {
+            return Err(Hy4ModelError::InvalidState(format!(
+                "forward_inspect does not support multimodal MRoPE sessions (rope_delta={})",
+                session.rope_delta
+            )));
         }
 
         let p0 = session.pos;
@@ -9841,11 +9845,15 @@ mod tests {
         let chunked_tol = if chunked_model.device().supports_mla_tensor() {
             0.99999
         } else {
+            // On Apple7/Apple8, `M = 8` uses FP32 `mla_prep_q_q8_decode` (`decode_cutoff = 8`)
+            // and MoE GEMV while `T = 24` uses FP16 `mla_prep_q_q8_mma` and HMMA MoE GEMM,
+            // so allow the FP32-vs-FP16 HMMA rounding margin (`cos_sim >= 0.99995`).
+            let cos_vs_full = cosine_similarity(&chunked_last, &insp.last_logits);
             assert!(
-                cosine_similarity(&chunked_last, &insp.last_logits) >= 0.99999,
-                "Apple8 chunked prefill (M=8 _mma) disagreed with T=24 _mma prefill"
+                cos_vs_full >= 0.99995,
+                "Apple8 chunked prefill (M=8) disagreed with T=24 _mma prefill: cos_sim={cos_vs_full}"
             );
-            0.99998
+            0.99995
         };
         assert!(
             cos_chunked >= chunked_tol,

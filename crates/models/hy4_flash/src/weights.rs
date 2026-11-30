@@ -1310,6 +1310,28 @@ fn parse_shard_header(
         );
     }
 
+    // Reject overlapping tensor byte spans within the same shard.
+    let mut spans: Vec<(u64, u64, &str)> = tensors
+        .values()
+        .filter(|meta| meta.byte_len > 0)
+        .map(|meta| {
+            (
+                meta.file_offset,
+                meta.file_offset + meta.byte_len as u64,
+                meta.name.as_str(),
+            )
+        })
+        .collect();
+    spans.sort_unstable_by_key(|&(start, end, _)| (start, end));
+    for pair in spans.windows(2) {
+        if pair[1].0 < pair[0].1 {
+            return Err(WeightsError::CorruptSpan {
+                path: path.to_path_buf(),
+                key: pair[1].2.to_string(),
+            });
+        }
+    }
+
     Ok(tensors)
 }
 
@@ -1730,11 +1752,20 @@ impl Hy4Weights {
     /// Map each shard copy-on-write for zero-copy Metal GPU buffer views.
     ///
     /// Note: only root model shards (never external `engrams/*.safetensors`) are mapped.
-    #[allow(dead_code)]
+    /// Failed shards log a warning and return `None` so callers fall back to `F_NOCACHE` `pread`.
     pub(crate) fn map_shards(&self) -> Vec<Option<crate::mmap::MappedShard>> {
         self.shard_paths
             .iter()
-            .map(|path| crate::mmap::MappedShard::open(path).ok())
+            .map(|path| match crate::mmap::MappedShard::open(path) {
+                Ok(mapped) => Some(mapped),
+                Err(err) => {
+                    eprintln!(
+                        "genie: warning: mmap failed for shard {} ({err}); falling back to F_NOCACHE pread",
+                        path.display()
+                    );
+                    None
+                }
+            })
             .collect()
     }
 
@@ -1827,24 +1858,37 @@ impl Hy4Weights {
         rel_offset: usize,
         len: usize,
     ) -> Result<Vec<u8>, WeightsError> {
+        let path =
+            self.shard_paths
+                .get(meta.shard_index)
+                .ok_or_else(|| WeightsError::CorruptSpan {
+                    path: self.directory.clone(),
+                    key: meta.name.clone(),
+                })?;
         let end = rel_offset
             .checked_add(len)
             .ok_or_else(|| WeightsError::CorruptSpan {
-                path: self.shard_paths[meta.shard_index].clone(),
+                path: path.clone(),
                 key: meta.name.clone(),
             })?;
         if end > meta.byte_len {
             return Err(WeightsError::CorruptSpan {
-                path: self.shard_paths[meta.shard_index].clone(),
+                path: path.clone(),
                 key: meta.name.clone(),
             });
         }
-        let path = &self.shard_paths[meta.shard_index];
         let mut file = File::open(path).map_err(|source| WeightsError::Io {
             path: path.clone(),
             source,
         })?;
-        file.seek(SeekFrom::Start(meta.file_offset + rel_offset as u64))
+        let seek_offset = meta
+            .file_offset
+            .checked_add(rel_offset as u64)
+            .ok_or_else(|| WeightsError::CorruptSpan {
+                path: path.clone(),
+                key: meta.name.clone(),
+            })?;
+        file.seek(SeekFrom::Start(seek_offset))
             .map_err(|source| WeightsError::Io {
                 path: path.clone(),
                 source,
@@ -1916,8 +1960,26 @@ impl Hy4Weights {
         }
         match linear {
             Linear2d::Dense { weight, .. } => {
-                let row_bytes = cols * weight.dtype.width();
-                let raw = self.read_slice(weight, row_index * row_bytes, row_bytes)?;
+                let err_path = || {
+                    self.shard_paths
+                        .get(weight.shard_index)
+                        .cloned()
+                        .unwrap_or_else(|| self.directory.clone())
+                };
+                let row_bytes = cols.checked_mul(weight.dtype.width()).ok_or_else(|| {
+                    WeightsError::CorruptSpan {
+                        path: err_path(),
+                        key: weight.name.clone(),
+                    }
+                })?;
+                let row_offset =
+                    row_index
+                        .checked_mul(row_bytes)
+                        .ok_or_else(|| WeightsError::CorruptSpan {
+                            path: err_path(),
+                            key: weight.name.clone(),
+                        })?;
+                let raw = self.read_slice(weight, row_offset, row_bytes)?;
                 decode_float_bytes(weight.dtype, &raw).map_err(|reason| {
                     WeightsError::ShapeDisagreement {
                         key: weight.name.clone(),
@@ -1926,11 +1988,41 @@ impl Hy4Weights {
                 })
             }
             Linear2d::Quantized(q) => {
-                let p_stride = q.bits.packed_words(cols) * 4;
-                let sb_stride = (cols / QUANT_GROUP) * q.scales.dtype.width();
-                let p = self.read_slice(&q.packed, row_index * p_stride, p_stride)?;
-                let s = self.read_slice(&q.scales, row_index * sb_stride, sb_stride)?;
-                let b = self.read_slice(&q.biases, row_index * sb_stride, sb_stride)?;
+                let err_path = |meta: &TensorMeta| {
+                    self.shard_paths
+                        .get(meta.shard_index)
+                        .cloned()
+                        .unwrap_or_else(|| self.directory.clone())
+                };
+                let p_stride = q.bits.packed_words(cols).checked_mul(4).ok_or_else(|| {
+                    WeightsError::CorruptSpan {
+                        path: err_path(&q.packed),
+                        key: q.packed.name.clone(),
+                    }
+                })?;
+                let sb_stride = (cols / QUANT_GROUP)
+                    .checked_mul(q.scales.dtype.width())
+                    .ok_or_else(|| WeightsError::CorruptSpan {
+                        path: err_path(&q.scales),
+                        key: q.scales.name.clone(),
+                    })?;
+                let p_offset =
+                    row_index
+                        .checked_mul(p_stride)
+                        .ok_or_else(|| WeightsError::CorruptSpan {
+                            path: err_path(&q.packed),
+                            key: q.packed.name.clone(),
+                        })?;
+                let sb_offset =
+                    row_index
+                        .checked_mul(sb_stride)
+                        .ok_or_else(|| WeightsError::CorruptSpan {
+                            path: err_path(&q.scales),
+                            key: q.scales.name.clone(),
+                        })?;
+                let p = self.read_slice(&q.packed, p_offset, p_stride)?;
+                let s = self.read_slice(&q.scales, sb_offset, sb_stride)?;
+                let b = self.read_slice(&q.biases, sb_offset, sb_stride)?;
                 dequantize_affine_block(q.bits, q.scales.dtype, &p, &s, &b, 1, cols)
             }
         }
@@ -4521,5 +4613,26 @@ mod tests {
             Err(WeightsError::IncompleteModule { missing, .. }) if missing == "scales"
         ));
         let _ = std::fs::remove_dir_all(&dir);
+
+        // 3. Reject overlapping tensor data_offsets inside a shard.
+        let overlap_dir =
+            std::env::temp_dir().join(format!("genie-hy4-overlap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&overlap_dir);
+        std::fs::create_dir_all(&overlap_dir).unwrap();
+        let header = serde_json::json!({
+            "a": {"dtype": "F32", "shape": [4], "data_offsets": [0, 16]},
+            "b": {"dtype": "F32", "shape": [4], "data_offsets": [8, 24]}
+        })
+        .to_string();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        raw.extend_from_slice(header.as_bytes());
+        raw.extend_from_slice(&[0u8; 24]);
+        std::fs::write(overlap_dir.join("model.safetensors"), raw).unwrap();
+        assert!(matches!(
+            Hy4Weights::open(&overlap_dir),
+            Err(WeightsError::CorruptSpan { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&overlap_dir);
     }
 }
