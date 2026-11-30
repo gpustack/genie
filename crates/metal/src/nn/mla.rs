@@ -1860,6 +1860,10 @@ pub fn encode_mla_vup_gate_with_backend(
     let params = shape.to_bytes();
     encoder.bind(0, ctx);
 
+    // On non-TensorOps (Apple8) devices, `mla_vup_gate_q8_mma` beats `_decode`
+    // for `M = 4..=8` (`3.89 -> 3.01 ms/verify` across 42 layers), whereas
+    // `mla_prep_q_q8_mma` regresses (`1.86 -> 2.35 ms/verify`) so `prep_q`
+    // intentionally keeps `decode_cutoff = 8`.
     let decode_cutoff =
         if matches!(backend, MlaBackend::Auto) && encoder.device().supports_mla_tensor() {
             8

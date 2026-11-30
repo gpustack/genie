@@ -812,6 +812,16 @@ pub fn encode_moe_indirect_gemv_with_epilogue(
     )
 }
 
+fn should_use_q4_w2_qw_r8(encoder: &Encoder<'_>, both_q4_fast: bool, num_tokens: usize) -> bool {
+    both_q4_fast
+        && (2..=8).contains(&num_tokens)
+        && !encoder.device.supports_moe_tensor_gemm()
+        && encoder
+            .device
+            .pipelines
+            .contains_key(MOE_GEMV_W2_Q4_QW_BF16_R8_KERNEL)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_moe_indirect_gemv_impl(
     encoder: &Encoder<'_>,
@@ -872,13 +882,7 @@ fn encode_moe_indirect_gemv_impl(
     let max_tile_tokens: u32 = if chunk_m8 { 8 } else { 0 };
     let w13_use_m1 = num_tokens == 1 && matches!(w13, MoeExpertWeights::Affine { .. });
     let w13_use_c2_r16 = both_q4_fast && num_tokens > 8 && !chunk_m8;
-    let use_q4_w2_qw_r8 = both_q4_fast
-        && (2..=8).contains(&num_tokens)
-        && !encoder.device.supports_moe_tensor_gemm()
-        && encoder
-            .device
-            .pipelines
-            .contains_key(MOE_GEMV_W2_Q4_QW_BF16_R8_KERNEL);
+    let use_q4_w2_qw_r8 = should_use_q4_w2_qw_r8(encoder, both_q4_fast, num_tokens);
     let w2_use_m1 =
         !both_q4_fast && num_tokens == 1 && matches!(w2, MoeExpertWeights::Affine { .. });
     let w13_gx = if w13_use_c2_r16 || w13_use_m1 {
@@ -2444,13 +2448,7 @@ pub fn encode_moe_indirect_gemv_wave(
     let max_tile_tokens: u32 = if chunk_m8 { 8 } else { 0 };
     let w13_use_m1 = num_tokens == 1 && matches!(w13, MoeExpertWeights::Affine { .. });
     let w13_use_c2_r16 = both_q4_fast && num_tokens > 8 && !chunk_m8;
-    let use_q4_w2_qw_r8 = both_q4_fast
-        && (2..=8).contains(&num_tokens)
-        && !encoder.device.supports_moe_tensor_gemm()
-        && encoder
-            .device
-            .pipelines
-            .contains_key(MOE_GEMV_W2_Q4_QW_BF16_R8_KERNEL);
+    let use_q4_w2_qw_r8 = should_use_q4_w2_qw_r8(encoder, both_q4_fast, num_tokens);
     let w2_use_m1 =
         !both_q4_fast && num_tokens == 1 && matches!(w2, MoeExpertWeights::Affine { .. });
     let w13_gx = if w13_use_c2_r16 || w13_use_m1 {

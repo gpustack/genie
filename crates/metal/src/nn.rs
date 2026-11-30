@@ -3234,12 +3234,16 @@ impl Encoder<'_> {
     /// subsequent host work (such as parallel NVMe `pread`s or later layer
     /// encoding) overlaps with early GPU execution.
     ///
+    /// Callers must invoke this only at dispatch boundaries where subsequent
+    /// dispatches bind all required buffer and byte slots explicitly (argument
+    /// replay is only active under per-family / per-kernel splitting, where
+    /// this method is a no-op).
+    ///
     /// Unlike [`Self::flush_command_buffer`], this remains active under unsplit
     /// attribution (`Split::Off`), recording the extra command buffer on the
     /// [`Instrument`](crate::attribution::Instrument) so `wall_seconds`,
     /// `gpu_seconds`, and `gap_seconds` reflect overlapped execution inside a
-    /// single forward record. When per-family or per-kernel splitting is active,
-    /// rotation already commits at dispatch boundaries so this is a no-op.
+    /// single forward record.
     pub fn flush_nonblocking(&self) -> Result<(), GpuError> {
         if self
             .setting
@@ -3250,10 +3254,12 @@ impl Encoder<'_> {
         }
         let closed = {
             let mut open = self.open.borrow_mut();
-            let Some(buffer) = open.take() else {
+            if open.is_none() {
                 return Ok(());
-            };
-            buffer.encoder.end_encoding();
+            }
+            // Create the replacement command buffer and encoder before ending
+            // the current buffer so a `NoDevice` failure never drops encoded
+            // work or strands `self.open` as `None`.
             let next_command = self
                 .device
                 .queue
@@ -3263,6 +3269,8 @@ impl Encoder<'_> {
             let next_encoder = next_command
                 .compute_command_encoder()
                 .ok_or(GpuError::NoDevice)?;
+            let buffer = open.take().expect("checked above");
+            buffer.encoder.end_encoding();
             if let Some(setting) = &self.setting {
                 setting.instrument.record_buffer();
             }
@@ -3281,7 +3289,6 @@ impl Encoder<'_> {
             kernel: None,
             command: closed.command,
         });
-        self.replay_arguments();
         Ok(())
     }
 
