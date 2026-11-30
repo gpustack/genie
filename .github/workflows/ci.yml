@@ -186,11 +186,8 @@ jobs:
         with:
           name: genie-dist
           path: dist
-      # Idempotent publish: uses CI_NPM_TOKEN when provided (for initial package bootstrap) and
-      # falls back to npm Trusted Publishers (OIDC id-token: write) when CI_NPM_TOKEN is unset.
+      # Idempotent passwordless publish via npm Trusted Publishers (OIDC id-token: write).
       - name: Publish @gpustack/genie to npmjs.com
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.CI_NPM_TOKEN }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           if npm view "@gpustack/genie@${VERSION}" version --prefer-online >/dev/null 2>&1; then
@@ -201,12 +198,5 @@ jobs:
             DIST_TAG="next"
           else
             DIST_TAG="latest"
-          fi
-          if [[ -n "${NODE_AUTH_TOKEN:-}" ]]; then
-            NPMRC_TMP="$(mktemp "${RUNNER_TEMP}/npmrc.XXXXXX")"
-            chmod 600 "${NPMRC_TMP}"
-            printf '//registry.npmjs.org/:_authToken=%s\n' "${NODE_AUTH_TOKEN}" > "${NPMRC_TMP}"
-            trap 'rm -f "${NPMRC_TMP}"' EXIT
-            export NPM_CONFIG_USERCONFIG="${NPMRC_TMP}"
           fi
           npm publish "./dist/gpustack-genie-${VERSION}.tgz" --provenance --access public --ignore-scripts --tag "${DIST_TAG}"
