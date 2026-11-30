@@ -116,7 +116,8 @@ See [docs/serve.md](./docs/serve.md#server-flags) for the full configuration ref
   ```sh
   ANTHROPIC_BASE_URL=http://127.0.0.1:8000 \
   ANTHROPIC_API_KEY=local \
-  claude --model qwen3.8-27b-4bit
+  ANTHROPIC_MODEL=genie \
+  claude
   ```
 
 - **OpenAI Chat Completions / Responses API**:
@@ -124,7 +125,7 @@ See [docs/serve.md](./docs/serve.md#server-flags) for the full configuration ref
   ```sh
   curl -s http://127.0.0.1:8000/v1/chat/completions \
     -H 'Content-Type: application/json' \
-    -d '{"model":"qwen3.8-27b-4bit","messages":[{"role":"user","content":"Hello!"}],"stream":true}'
+    -d '{"model":"genie","messages":[{"role":"user","content":"Hello!"}],"stream":true}'
   ```
 
 - **Single-Prompt CLI Generation**:

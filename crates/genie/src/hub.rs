@@ -61,6 +61,7 @@ impl HfRepoSpec {
     /// Uses `<repo_name>` when no subdirectory is selected, or
     /// `<repo_name>-<subdir>` with `/` replaced by `-` so `/v1/models/{model_id}`
     /// stays a single URL path segment and never falls back to a snapshot SHA.
+    #[cfg(test)]
     pub fn default_model_id(&self) -> String {
         match &self.subdir {
             Some(subdir) => format!("{}-{}", self.repo_name, subdir.replace('/', "-")),

@@ -62,6 +62,7 @@ If `chat_template.jinja` is absent, `genie serve` falls back to `chat_template` 
 | --- | --- | --- |
 | `--model <directory>` | required (or `--model-hf`) | Local quantized model directory loaded once and kept resident (mutually exclusive with `--model-hf`) |
 | `--model-hf <owner/repo[/subdir][@rev]>` | required (or `--model`) | Download/reuse a model (or single subdirectory) from Hugging Face Hub in the standard HF cache (env: `GENIE_MODEL_HF`; mutually exclusive with `--model`) |
+| `--served-model-name <name>` | `genie` | Model identifier advertised by `/v1/models` and matched on OpenAI and Anthropic requests (env: `GENIE_SERVED_MODEL_NAME`) |
 | `--host <addr>` | `0.0.0.0` | Bind address |
 | `--port <n>` | `8000` | Bind port |
 | `--context <n\|auto>` | `auto` (UMA-aware, 1024-aligned) | Token cache capacity (`>= 1`) or `auto` to size automatically from unified memory headroom and model weights (clamped to `[1024, min(max_position_embeddings, 131072)]`) |

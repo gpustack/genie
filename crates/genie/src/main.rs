@@ -84,12 +84,16 @@ genie generate (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
   alone; reporting it decodes no pixels.
 
 genie serve (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
-               [--host <addr>] [--port <n>] [--context <n|auto>] [--concurrency <n>]
+               [--served-model-name <name>] [--host <addr>] [--port <n>]
+               [--context <n|auto>] [--concurrency <n>]
 
   --model            the same directory, loaded once and kept resident
   --model-hf         Hugging Face Hub repo (and optional /subdir and @revision)
                      downloaded into the standard HF Hub cache via hf-hub/Xet;
                      mutually exclusive with --model (env: GENIE_MODEL_HF)
+  --served-model-name
+                     model identifier advertised by /v1/models and matched on
+                     OpenAI / Anthropic requests; defaults to \"genie\"
   --host             the address to bind; defaults to 0.0.0.0
   --port             the port to bind; defaults to 8000
   --context          how many tokens the caches hold, or \"auto\" (default: auto,
@@ -2653,6 +2657,11 @@ const SERVE_ENV_FLAGS: &[EnvFlagSpec] = &[
         is_bool: false,
     },
     EnvFlagSpec {
+        flag: "--served-model-name",
+        env_var: "GENIE_SERVED_MODEL_NAME",
+        is_bool: false,
+    },
+    EnvFlagSpec {
         flag: "--host",
         env_var: "GENIE_HOST",
         is_bool: false,
@@ -3396,9 +3405,12 @@ fn refuse_visual_inference() -> String {
 }
 
 /// The parsed `genie serve` command line.
+const DEFAULT_SERVED_MODEL_NAME: &str = "genie";
+
 #[derive(Debug)]
 struct ServeOptions {
     model: ModelSource,
+    served_model_name: String,
     host: String,
     port: u16,
     context: Option<usize>,
@@ -3566,17 +3578,12 @@ async fn serve_async(mut options: ServeOptions) -> Result<(), String> {
     )
     .await
     .map_err(|err| err.to_string())?;
-    let (model_dir, model_id) = match (&options.model, downloaded_model) {
-        (ModelSource::LocalDir(path), _) => {
-            let id = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "model".to_string());
-            (path.clone(), id)
-        }
-        (ModelSource::HfRepo(spec), Some(path)) => (path, spec.default_model_id()),
+    let model_dir = match (&options.model, downloaded_model) {
+        (ModelSource::LocalDir(path), _) => path.clone(),
+        (ModelSource::HfRepo(_), Some(path)) => path,
         (ModelSource::HfRepo(_), None) => unreachable!("HF model spec must resolve to a path"),
     };
+    let model_id = options.served_model_name.clone();
     if let Some(drafter_path) = downloaded_drafter {
         options.speculative.drafter = Some(drafter_path);
         options.speculative.drafter_hf = None;
@@ -3674,6 +3681,7 @@ fn parse_serve_with_env(
     let (arguments, env_arg_count) = prepend_env_args(SERVE_ENV_FLAGS, env, arguments)?;
     let mut model_sources = ExclusiveSource::default();
     let mut speculative_sources = ExclusiveSource::default();
+    let mut served_model_name = DEFAULT_SERVED_MODEL_NAME.to_string();
     let mut host = "0.0.0.0".to_string();
     let mut port = 8000u16;
     let mut context: Option<usize> = None;
@@ -3774,6 +3782,10 @@ fn parse_serve_with_env(
             "--no-gpu-keepalive" => {
                 gpu_keepalive = false;
                 index += 1;
+            }
+            "--served-model-name" => {
+                served_model_name = value()?;
+                index += 2;
             }
             "--host" => {
                 host = value()?;
@@ -3900,6 +3912,9 @@ fn parse_serve_with_env(
     if kv_pool_bytes == Some(0) {
         return Err("--kv-pool-bytes must be at least 1".to_string());
     }
+    if served_model_name.trim().is_empty() {
+        return Err("--served-model-name must not be empty".to_string());
+    }
     if concurrency == 0 {
         return Err("--concurrency must be at least 1 (got 0)".to_string());
     }
@@ -3910,6 +3925,7 @@ fn parse_serve_with_env(
         disable_expert_streaming,
         gpu_keepalive,
         model,
+        served_model_name,
         host,
         port,
         context,
@@ -6675,9 +6691,33 @@ mod tests {
         assert!(USAGE.contains("genie ps"));
         assert!(USAGE.contains("genie stop"));
 
-        // Default serve/start host is `0.0.0.0` unless overridden.
+        // Default serve/start host is `0.0.0.0` and served model name is `"genie"`.
         let default_host = parse_serve(&arguments(&["--model", "/tmp/model"])).unwrap();
         assert_eq!(default_host.host, "0.0.0.0");
+        assert_eq!(default_host.served_model_name, "genie");
+
+        // `--served-model-name` honors CLI override, `GENIE_SERVED_MODEL_NAME`, and rejects blanks.
+        let from_env = parse_serve_with_env(&arguments(&["--model", "/tmp/model"]), |k| match k {
+            "GENIE_SERVED_MODEL_NAME" => Some("my-qwen".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(from_env.served_model_name, "my-qwen");
+
+        let cli_over_env = parse_serve_with_env(
+            &arguments(&["--model", "/tmp/model", "--served-model-name", "coder"]),
+            |k| match k {
+                "GENIE_SERVED_MODEL_NAME" => Some("my-qwen".to_string()),
+                _ => None,
+            },
+        )
+        .unwrap();
+        assert_eq!(cli_over_env.served_model_name, "coder");
+
+        assert!(
+            parse_serve(&arguments(&["--model", "/tmp/model", "--served-model-name", "   "]))
+                .is_err()
+        );
 
         // `start` shares `serve`'s exact CLI validation contract.
         let ok = validate_start_arguments(
