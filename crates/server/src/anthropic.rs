@@ -222,10 +222,7 @@ fn parse_request_inner(
     let raw_messages = object
         .get("messages")
         .ok_or_else(|| AnthropicError::from_api_error(&ApiError::missing_parameter("messages")))?;
-    let mut messages = parse_anthropic_messages(raw_messages)?;
-    if let Some(system) = system_message {
-        messages.insert(0, system);
-    }
+    let mut messages = parse_anthropic_messages(raw_messages, system_message)?;
 
     let tools = match object.get("tools") {
         None | Some(Value::Null) => Vec::new(),
@@ -414,7 +411,10 @@ fn parse_system(value: Option<&Value>) -> Result<Option<Message>, AnthropicError
     }
 }
 
-fn parse_anthropic_messages(value: &Value) -> Result<Vec<Message>, AnthropicError> {
+fn parse_anthropic_messages(
+    value: &Value,
+    top_level_system: Option<Message>,
+) -> Result<Vec<Message>, AnthropicError> {
     let array = value.as_array().ok_or_else(|| {
         AnthropicError::new(400, "invalid_request_error", "'messages' must be an array")
     })?;
@@ -426,7 +426,18 @@ fn parse_anthropic_messages(value: &Value) -> Result<Vec<Message>, AnthropicErro
         ));
     }
 
-    let mut out = Vec::with_capacity(array.len());
+    let mut leading_system_texts: Vec<String> = Vec::new();
+    if let Some(sys) = top_level_system {
+        for part in sys.content.parts() {
+            if let ContentPart::Text(t) = part {
+                if !t.as_str().is_empty() {
+                    leading_system_texts.push(t.as_str().to_string());
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(array.len() + 1);
     let mut known_tool_ids: HashSet<String> = HashSet::new();
 
     for (index, entry) in array.iter().enumerate() {
@@ -444,11 +455,13 @@ fn parse_anthropic_messages(value: &Value) -> Result<Vec<Message>, AnthropicErro
                 format!("messages[{index}].role must be a string"),
             )
         })?;
-        if !matches!(role, "user" | "assistant") {
+        if !matches!(role, "user" | "assistant" | "system" | "developer") {
             return Err(AnthropicError::new(
                 400,
                 "invalid_request_error",
-                format!("messages[{index}].role = '{role}' is invalid; use 'user' or 'assistant'"),
+                format!(
+                    "messages[{index}].role = '{role}' is invalid; use 'user', 'assistant', or 'system'"
+                ),
             ));
         }
 
@@ -459,6 +472,29 @@ fn parse_anthropic_messages(value: &Value) -> Result<Vec<Message>, AnthropicErro
                 format!("messages[{index}].content is required"),
             )
         })?;
+
+        if matches!(role, "system" | "developer") {
+            let text = parse_system_content_in_message(content_val, index)?;
+            if !text.is_empty() {
+                if out.is_empty() {
+                    // Leading system messages fold into the single leading system turn.
+                    leading_system_texts.push(text);
+                } else {
+                    // Mid-conversation system reminders (for example Claude Code hooks or
+                    // context notes) stay in chronological order as a user turn so templates
+                    // that require system messages only at index 0 never fail and the
+                    // leading radix prefix cache stays intact.
+                    out.push(Message {
+                        role: Role::User,
+                        content: Content::text(text),
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                        reasoning_content: None,
+                    });
+                }
+            }
+            continue;
+        }
 
         match content_val {
             Value::String(text) => {
@@ -498,7 +534,73 @@ fn parse_anthropic_messages(value: &Value) -> Result<Vec<Message>, AnthropicErro
         }
     }
 
+    if !leading_system_texts.is_empty() {
+        out.insert(
+            0,
+            Message {
+                role: Role::System,
+                content: Content::text(leading_system_texts.join("\n\n")),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                reasoning_content: None,
+            },
+        );
+    }
+
     Ok(out)
+}
+
+fn parse_system_content_in_message(
+    content: &Value,
+    msg_index: usize,
+) -> Result<String, AnthropicError> {
+    match content {
+        Value::String(text) => Ok(text.clone()),
+        Value::Array(blocks) => {
+            let mut texts = Vec::new();
+            for (block_idx, block) in blocks.iter().enumerate() {
+                let obj = block.as_object().ok_or_else(|| {
+                    AnthropicError::new(
+                        400,
+                        "invalid_request_error",
+                        format!("messages[{msg_index}].content[{block_idx}] must be an object"),
+                    )
+                })?;
+                let kind = obj.get("type").and_then(Value::as_str).ok_or_else(|| {
+                    AnthropicError::new(
+                        400,
+                        "invalid_request_error",
+                        format!("messages[{msg_index}].content[{block_idx}].type must be a string"),
+                    )
+                })?;
+                if kind != "text" {
+                    return Err(AnthropicError::new(
+                        400,
+                        "invalid_request_error",
+                        format!(
+                            "messages[{msg_index}].content[{block_idx}].type = '{kind}' is not supported in system messages; use 'text'"
+                        ),
+                    ));
+                }
+                let text = obj.get("text").and_then(Value::as_str).ok_or_else(|| {
+                    AnthropicError::new(
+                        400,
+                        "invalid_request_error",
+                        format!("messages[{msg_index}].content[{block_idx}].text must be a string"),
+                    )
+                })?;
+                if !text.is_empty() {
+                    texts.push(text);
+                }
+            }
+            Ok(texts.join("\n\n"))
+        }
+        _ => Err(AnthropicError::new(
+            400,
+            "invalid_request_error",
+            format!("messages[{msg_index}].content must be a string or an array"),
+        )),
+    }
 }
 
 fn parse_assistant_blocks(
@@ -1725,5 +1827,60 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(bad_type.status, 400);
+    }
+
+    #[test]
+    fn accepts_leading_and_mid_conversation_system_messages() {
+        let limits = Limits::default();
+        // Leading system message in `messages` merges with top-level `system`, while
+        // mid-conversation `role: "system"` stays in chronological order as `Role::User`
+        // so strict leading-system Jinja templates and prefix caching both work.
+        let body = json!({
+            "model": "model",
+            "max_tokens": 64,
+            "system": "Top system.",
+            "messages": [
+                {"role": "system", "content": "Leading message system."},
+                {"role": "user", "content": "Hello"},
+                {"role": "system", "content": [{"type": "text", "text": "<system-reminder>Check tests</system-reminder>"}]},
+                {"role": "assistant", "content": "Hi"},
+                {"role": "developer", "content": "Keep answers short."},
+                {"role": "user", "content": "Continue"}
+            ]
+        })
+        .to_string();
+
+        let req = parse_messages_request(body.as_bytes(), "model", &limits).unwrap();
+        assert_eq!(req.messages.len(), 6);
+        assert_eq!(req.messages[0].role, Role::System);
+        assert_eq!(
+            req.messages[0].content,
+            Content::text("Top system.\n\nLeading message system.")
+        );
+        assert_eq!(req.messages[1].role, Role::User);
+        assert_eq!(req.messages[1].content, Content::text("Hello"));
+        assert_eq!(req.messages[2].role, Role::User);
+        assert_eq!(
+            req.messages[2].content,
+            Content::text("<system-reminder>Check tests</system-reminder>")
+        );
+        assert_eq!(req.messages[3].role, Role::Assistant);
+        assert_eq!(req.messages[4].role, Role::User);
+        assert_eq!(
+            req.messages[4].content,
+            Content::text("Keep answers short.")
+        );
+        assert_eq!(req.messages[5].role, Role::User);
+        assert_eq!(req.messages[5].content, Content::text("Continue"));
+
+        // Unknown roles still return 400.
+        let bad_role = json!({
+            "model": "model",
+            "max_tokens": 64,
+            "messages": [{"role": "tool", "content": "nope"}]
+        })
+        .to_string();
+        let err = parse_messages_request(bad_role.as_bytes(), "model", &limits).unwrap_err();
+        assert_eq!(err.status, 400);
     }
 }
