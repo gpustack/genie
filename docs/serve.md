@@ -19,6 +19,25 @@ genie --help
 
 `--version` (`-V`) prints the binary version and the SHA-256 digests of the embedded `metallib` and `apple8-mlp metallib` libraries without opening a GPU device. `--help` (`-h`) prints CLI usage.
 
+## Background Service (`genie start` / `ps` / `stop`)
+
+Genie includes built-in macOS `launchd` LaunchAgent management under the per-user label `ai.gpustack.genie` (`~/Library/LaunchAgents/ai.gpustack.genie.plist`):
+
+```sh
+# Install and start in the background with auto-start on login (accepts all `genie serve` flags and GENIE_* env vars):
+genie start --model-hf gpustack/Qwen3.8-27B-Coder390/q5-dynamic --port 8000
+
+# Inspect running or registered Genie launchd services:
+genie ps
+
+# Stop, unload, and remove the LaunchAgent (exits cleanly if nothing is running):
+genie stop
+```
+
+- `genie start` validates all `genie serve` flags up front, resolves relative local paths (`--model`, `--speculative`, `--prefix-cache-cold-dir`) to absolute paths, captures active `GENIE_*` / `HF_*` / proxy environment variables into the plist, sets `RunAtLoad = true` (auto-start on login) and `ProcessType = Interactive`, replaces any existing `ai.gpustack.genie` instance, and logs to `~/Library/Logs/genie/genie.{out,err}.log`.
+- `genie stop` gracefully terminates and unloads `ai.gpustack.genie` via `launchctl bootout` and removes the plist so it does not restart on login. When no service is running, it exits with status `0`.
+- `genie ps` queries `launchd` and reports the service label, live state, PID, endpoint, autostart status, configured model, and log path.
+
 ## `genie serve`
 
 Start the OpenAI-compatible HTTP server with a resident quantized model directory or a Hugging Face Hub repository:
@@ -43,7 +62,7 @@ If `chat_template.jinja` is absent, `genie serve` falls back to `chat_template` 
 | --- | --- | --- |
 | `--model <directory>` | required (or `--model-hf`) | Local quantized model directory loaded once and kept resident (mutually exclusive with `--model-hf`) |
 | `--model-hf <owner/repo[/subdir][@rev]>` | required (or `--model`) | Download/reuse a model (or single subdirectory) from Hugging Face Hub in the standard HF cache (env: `GENIE_MODEL_HF`; mutually exclusive with `--model`) |
-| `--host <addr>` | `127.0.0.1` | Bind address |
+| `--host <addr>` | `0.0.0.0` | Bind address |
 | `--port <n>` | `8000` | Bind port |
 | `--context <n\|auto>` | `auto` (UMA-aware, 1024-aligned) | Token cache capacity (`>= 1`) or `auto` to size automatically from unified memory headroom and model weights (clamped to `[1024, min(max_position_embeddings, 131072)]`) |
 | `--kv-format <fmt>` | `bf16` | Full-attention KV cache precision: `bf16` (2x smaller than `fp32`, default), `int8` (~4x smaller with per-token per-head scales), or `fp32` (reference). Gated DeltaNet states always stay `fp32` |

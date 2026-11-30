@@ -64,24 +64,24 @@ npm install -g --ignore-scripts @gpustack/genie
 npx @gpustack/genie --version
 ```
 
-### Build from Source
+### Run as a Background Service (macOS LaunchAgent)
 
-Requires macOS on Apple Silicon with Rust and the Xcode Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`):
-
-```sh
-make build
-# Release binary: target/release/genie
-```
-
-To build the standalone release tarball and local `@gpustack/genie` npm package:
+`genie start` accepts the exact same options as `genie serve`, installs a per-user macOS LaunchAgent (`ai.gpustack.genie`) with auto-start on login, and writes logs to `~/Library/Logs/genie/`:
 
 ```sh
-make package
-# Or install the local npm package globally:
-make package install
+# Start in the background (auto-starts on login):
+genie start --model-hf gpustack/Qwen3.8-27B-Coder390/q5-dynamic
+# or with a local model directory:
+genie start --model /path/to/qwen3.8-27b-4bit
+
+# Inspect the running launchd service:
+genie ps
+
+# Stop and unload the launchd service (no-op if nothing is running):
+genie stop
 ```
 
-### Serve a Model (Zero-Config Agent Ready)
+### Serve in the Foreground
 
 Point `genie serve` at a local directory or directly at a Hugging Face Hub repository (`--model-hf` downloads via `hf-hub` / Xet into the standard `~/.cache/huggingface/hub` cache):
 
@@ -118,15 +118,6 @@ Genie automatically computes a 1024-aligned `--context` from available unified m
   ```sh
   genie generate --model /path/to/qwen3.8-27b-4bit --prompt "Explain Metal simdgroups:" --max-tokens 128
   ```
-
-## Documentation
-
-- [Documentation Index](./docs/README.md)
-- [Serving and Generation](./docs/serve.md) — full CLI flags, environment variables, and OpenAI / Anthropic HTTP API reference
-- [Model Conversion](./docs/convert.md) — quantization presets, AWQ calibration, and drafter bundling
-- [Benchmarking & Results](./docs/bench.md) — cross-engine methodology, factory-default matrix, and dual-chip results
-- [Kernel Verification Tool (`tools/verify`)](./tools/verify/README.md) — local Metal GPU verification suites
-- [Contributing](./CONTRIBUTING.md) — build, lint, test, and release gates (`make help`)
 
 ## License
 

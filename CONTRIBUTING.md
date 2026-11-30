@@ -61,6 +61,23 @@ Signed-off-by: Jane Contributor <jane@example.com>
 - **Automated by `make lint commits`**: Validates presence of the `Signed-off-by:` trailer and verifies that every body line does not exceed 72 characters.
 - **Enforced by human review**: Verifies imperative mood, lowercase subject, absence of trailing periods, and accurate issue references.
 
+## Building from Source
+
+Building requires macOS on Apple Silicon (`arm64`) with Rust and the Xcode Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`):
+
+```sh
+make build
+# Release binary: target/release/genie
+```
+
+To build the standalone release tarball and local `@gpustack/genie` npm package:
+
+```sh
+make package
+# Or install the local npm package globally:
+make package install
+```
+
 ## Running the Developer Gate
 
 Before submitting changes, run the repository checks:
