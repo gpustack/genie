@@ -458,6 +458,9 @@ fn resolve_auto_context(input: AutoContextInput) -> AutoContextDecision {
         aligned.clamp(AUTO_CONTEXT_ALIGN, upper)
     };
 
+    let prefix_cache_budget_bytes =
+        ensure_min_one_prefix_budget(&input, context, prefix_cache_budget_bytes);
+
     AutoContextDecision {
         context,
         usable_uma_bytes,
@@ -465,6 +468,47 @@ fn resolve_auto_context(input: AutoContextInput) -> AutoContextDecision {
         kv_bytes_per_token,
         prefix_cache_budget_bytes,
     }
+}
+
+/// Conservative upper bound on the byte footprint of one full-context stored
+/// prefix (paged full-attention KV including `int8` scales + Gated DeltaNet
+/// recurrent/convolution snapshot) so adaptive `--prefix-cache-hot-bytes` never
+/// falls below `PrefixCacheError::BudgetBelowOnePrefix`.
+fn min_one_prefix_store_bytes(input: &AutoContextInput, context: usize) -> u64 {
+    let kv_bytes = if input.full_attention_layers == 0 || input.kv_heads == 0 || input.head_dim == 0
+    {
+        0
+    } else {
+        let pages = context.div_ceil(DEFAULT_KV_PAGE_SIZE) as u64;
+        if let Ok(layout) = metal::kv_pool::KvPoolLayout::new(
+            input.kv_format,
+            input.full_attention_layers,
+            DEFAULT_KV_PAGE_SIZE,
+            input.kv_heads,
+            input.head_dim,
+        ) {
+            (layout.slot_bytes() as u64).saturating_mul(pages)
+        } else {
+            let per_tok = (input.full_attention_layers as u64)
+                .saturating_mul(2)
+                .saturating_mul(input.kv_heads as u64)
+                .saturating_mul(input.head_dim as u64)
+                .saturating_mul(input.kv_format.element_bytes() as u64);
+            per_tok.saturating_mul(context as u64)
+        }
+    };
+    let snapshot_bytes =
+        (input.gdn_layers as u64).saturating_mul(input.gdn_state_bytes_per_layer);
+    kv_bytes.saturating_add(snapshot_bytes)
+}
+
+/// Raise an adaptive prefix-cache hot budget when needed so it can always hold
+/// at least one full-context stored prefix for `context`.
+fn ensure_min_one_prefix_budget(input: &AutoContextInput, context: usize, budget: u64) -> u64 {
+    if !input.prefix_cache_enabled {
+        return budget;
+    }
+    budget.max(min_one_prefix_store_bytes(input, context))
 }
 
 /// FP32 recurrent + convolution state footprint per Gated DeltaNet layer.
@@ -843,7 +887,7 @@ fn resolve_context_and_warn(
                 if let Some(warning) = format_uma_weight_warning(&input, &decision) {
                     eprintln!("{warning}");
                 }
-                decision.prefix_cache_budget_bytes
+                ensure_min_one_prefix_budget(&input, explicit, decision.prefix_cache_budget_bytes)
             });
             Ok((explicit, budget))
         }
@@ -5552,6 +5596,54 @@ mod tests {
             line.starts_with(&format!("genie: auto context={} (UMA 64.0 GiB, weights 16.0 GiB, KV 64.0 KiB/tok, bf16, concurrency 8)", mac64.context)),
             "unexpected summary line: {line}"
         );
+    }
+
+    #[test]
+    fn adaptive_prefix_budget_always_holds_one_full_prefix() {
+        // Reproduces the 64 GiB Mac + 19.3 GiB Qwen3.8-27B zero-config startup case where
+        // remaining_bytes/4 (~5.55 GiB) fell below one stored prefix at auto context=112640
+        // (~7.46 GiB = 112640 * 64 KiB + 48 GDN snapshots).
+        let qwen27b_dynamic = AutoContextInput {
+            total_uma_bytes: 64 * GIB,
+            working_set_bytes: 48 * GIB,
+            model_weight_bytes: (19.3 * GIB as f64) as u64,
+            drafter_weight_bytes: 0,
+            max_position_embeddings: 262_144,
+            full_attention_layers: 16,
+            kv_heads: 4,
+            head_dim: 256,
+            kv_format: KvFormat::Bf16,
+            gdn_layers: 48,
+            gdn_state_bytes_per_layer: 3_145_728,
+            concurrency: 8,
+            prefix_cache_enabled: true,
+            mode: AutoContextMode::Serve,
+            expert_streaming_expected: false,
+        };
+        let dec = resolve_auto_context(qwen27b_dynamic);
+        let one_prefix = min_one_prefix_store_bytes(&qwen27b_dynamic, dec.context);
+        assert!(
+            dec.prefix_cache_budget_bytes >= one_prefix,
+            "auto hot budget ({}) must hold one full-context prefix ({one_prefix}) at context={}",
+            dec.prefix_cache_budget_bytes,
+            dec.context
+        );
+
+        // Explicit --context larger than auto context must also raise adaptive budget cleanly,
+        // including INT8 KV per-head scale bytes.
+        for kv_format in [KvFormat::Bf16, KvFormat::Int8, KvFormat::Fp32] {
+            let mut input = qwen27b_dynamic;
+            input.kv_format = kv_format;
+            let dec = resolve_auto_context(input);
+            let explicit_ctx = 131_072;
+            let adjusted =
+                ensure_min_one_prefix_budget(&input, explicit_ctx, dec.prefix_cache_budget_bytes);
+            let min_bytes = min_one_prefix_store_bytes(&input, explicit_ctx);
+            assert!(
+                adjusted >= min_bytes,
+                "explicit context budget ({adjusted}) < one prefix ({min_bytes}) for {kv_format}"
+            );
+        }
     }
 
     #[test]
