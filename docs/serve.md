@@ -19,7 +19,7 @@ genie --help
 
 `--version` (`-V`) prints the binary version and the SHA-256 digests of the embedded `metallib` and `apple8-mlp metallib` libraries without opening a GPU device. `--help` (`-h`) prints CLI usage.
 
-## Background Service (`genie start` / `ps` / `stop`)
+## Background Service (`genie start` / `ps` / `logs` / `stop`)
 
 Genie includes built-in macOS `launchd` LaunchAgent management under the per-user label `ai.gpustack.genie` (`~/Library/LaunchAgents/ai.gpustack.genie.plist`):
 
@@ -30,11 +30,17 @@ genie start --model-hf gpustack/Qwen3.8-27B-Coder390/q5-dynamic --port 8000
 # Inspect running or registered Genie launchd services:
 genie ps
 
+# Show recent logs (default: last 1h) or stream live from Apple Unified Logging:
+genie logs
+genie logs -f
+genie logs --last 15m -f
+
 # Stop, unload, and remove the LaunchAgent (exits cleanly if nothing is running):
 genie stop
 ```
 
-- `genie start` validates all `genie serve` flags up front, resolves relative local paths (`--model`, `--speculative`, `--prefix-cache-cold-dir`) to absolute paths, captures active `GENIE_*` / `HF_*` / proxy environment variables into the plist, sets `RunAtLoad = true` (auto-start on login) and `ProcessType = Interactive`, replaces any existing `ai.gpustack.genie` instance, and logs to `~/Library/Logs/genie/genie.{out,err}.log`.
+- `genie start` validates all `genie serve` flags up front, resolves relative local paths (`--model`, `--speculative`, `--prefix-cache-cold-dir`) to absolute paths, captures active `GENIE_*` / `HF_*` / proxy environment variables into the plist, sets `RunAtLoad = true` (auto-start on login), `ProcessType = Interactive`, and `GENIE_LOG_SINK=oslog` so only the background service forwards output into Apple Unified Logging (`subsystem == "ai.gpustack.genie"`, `category == "serve"`) while foreground `genie serve` continues writing directly to terminal `stderr`. Logs are also mirrored to `~/Library/Logs/genie/genie.{out,err}.log`.
+- `genie logs [-f|--follow] [--last <duration>]` queries or streams macOS Apple Unified Logging via `/usr/bin/log` for `subsystem == "ai.gpustack.genie"` (also visible in Console.app).
 - `genie stop` gracefully terminates and unloads `ai.gpustack.genie` via `launchctl bootout` and removes the plist so it does not restart on login. When no service is running, it exits with status `0`.
 - `genie ps` queries `launchd` and reports the service label, live state, PID, endpoint, autostart status, configured model, and log path.
 

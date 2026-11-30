@@ -66,7 +66,7 @@ npx @gpustack/genie --version
 
 ### Run as a Background Service (macOS LaunchAgent)
 
-`genie start` accepts the exact same options as `genie serve`, installs a per-user macOS LaunchAgent (`ai.gpustack.genie`) with auto-start on login, and writes logs to `~/Library/Logs/genie/`:
+`genie start` accepts the exact same options as `genie serve`, installs a per-user macOS LaunchAgent (`ai.gpustack.genie`) with auto-start on login, and routes logs to macOS Apple Unified Logging (`subsystem == "ai.gpustack.genie"`) as well as `~/Library/Logs/genie/`:
 
 ```sh
 # Start in the background (auto-starts on login):
@@ -77,9 +77,10 @@ genie start --model /path/to/qwen3.8-27b-4bit
 # Inspect the running launchd service (status, PID, endpoint, and log path):
 genie ps
 
-# Follow background service logs (startup, model loading, and runtime logs):
-tail -f ~/Library/Logs/genie/genie.err.log
-# Standard output is written to ~/Library/Logs/genie/genie.out.log
+# View recent background logs or stream them live (Apple Unified Logging):
+genie logs
+genie logs -f
+# Fallback log files are also mirrored to ~/Library/Logs/genie/genie.{out,err}.log
 
 # Stop and unload the launchd service (no-op if nothing is running):
 genie stop

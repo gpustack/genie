@@ -16,6 +16,7 @@
 mod adapter;
 mod hub;
 mod launchd;
+mod oslog;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -184,8 +185,14 @@ genie start (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
 
   Install and start Genie as a macOS LaunchAgent (`ai.gpustack.genie`) with
   auto-start on login (`RunAtLoad = true`). Accepts the exact same options and
-  `GENIE_*` environment variables as `genie serve`. Logs are written to
-  `~/Library/Logs/genie/genie.{out,err}.log`.
+  `GENIE_*` environment variables as `genie serve`. Logs are routed to Apple
+  Unified Logging (`subsystem == \"ai.gpustack.genie\"`, query via `genie logs`)
+  and mirrored to `~/Library/Logs/genie/genie.{out,err}.log`.
+
+genie logs [-f|--follow] [--last <duration>]
+
+  Show or stream background service logs from macOS Apple Unified Logging
+  (`subsystem == \"ai.gpustack.genie\"`). Defaults to `--last 1h`.
 
 genie ps
 
@@ -501,8 +508,7 @@ fn min_one_prefix_store_bytes(input: &AutoContextInput, context: usize) -> u64 {
             per_tok.saturating_mul(context as u64)
         }
     };
-    let snapshot_bytes =
-        (input.gdn_layers as u64).saturating_mul(input.gdn_state_bytes_per_layer);
+    let snapshot_bytes = (input.gdn_layers as u64).saturating_mul(input.gdn_state_bytes_per_layer);
     kv_bytes.saturating_add(snapshot_bytes)
 }
 
@@ -1055,6 +1061,9 @@ fn run(arguments: &[String]) -> Result<(), String> {
     }
     if first == "ps" {
         return ps_command(&arguments[1..]);
+    }
+    if first == "logs" {
+        return logs_command(&arguments[1..]);
     }
     if first != "generate" {
         return Err(format!("unknown subcommand '{first}'\n\n{USAGE}"));
@@ -3441,6 +3450,9 @@ fn serve_command(arguments: &[String]) -> Result<(), String> {
         print!("{USAGE}");
         return Ok(());
     }
+    if oslog::should_supervise_oslog(env_lookup) {
+        return oslog::run_oslog_supervised_serve(arguments);
+    }
     let options = parse_serve_with_env(arguments, env_lookup)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -3520,8 +3532,21 @@ fn start_command(arguments: &[String]) -> Result<(), String> {
         "genie: plist: {} (autostart: enabled)",
         outcome.plist_path.display()
     );
-    println!("genie: logs: {}", outcome.stderr_log_path.display());
+    println!(
+        "genie: logs: `genie logs -f` (Apple Unified Logging: {}; file: {})",
+        oslog::OSLOG_SUBSYSTEM,
+        outcome.stderr_log_path.display()
+    );
     Ok(())
+}
+
+fn logs_command(arguments: &[String]) -> Result<(), String> {
+    if arguments.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{USAGE}");
+        return Ok(());
+    }
+    let options = oslog::parse_logs_args(arguments)?;
+    oslog::run_logs(&options)
 }
 
 fn stop_command(arguments: &[String]) -> Result<(), String> {
@@ -6714,10 +6739,13 @@ mod tests {
         .unwrap();
         assert_eq!(cli_over_env.served_model_name, "coder");
 
-        assert!(
-            parse_serve(&arguments(&["--model", "/tmp/model", "--served-model-name", "   "]))
-                .is_err()
-        );
+        assert!(parse_serve(&arguments(&[
+            "--model",
+            "/tmp/model",
+            "--served-model-name",
+            "   "
+        ]))
+        .is_err());
 
         // `start` shares `serve`'s exact CLI validation contract.
         let ok = validate_start_arguments(

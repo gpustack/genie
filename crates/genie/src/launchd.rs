@@ -668,10 +668,16 @@ pub fn start_service(
     binary_path: &Path,
     serve_args: &[String],
     cwd: &Path,
-    env_vars: BTreeMap<String, String>,
+    mut env_vars: BTreeMap<String, String>,
 ) -> Result<StartOutcome, String> {
     require_macos()?;
     let uid = runner.current_uid()?;
+
+    // Route launchd-managed service output into Apple Unified Logging by default
+    // without affecting foreground `genie serve`.
+    env_vars
+        .entry(crate::oslog::LOG_SINK_ENV.to_string())
+        .or_insert_with(|| crate::oslog::LOG_SINK_OSLOG.to_string());
 
     std::fs::create_dir_all(&paths.launch_agents_dir).map_err(|err| {
         format!(

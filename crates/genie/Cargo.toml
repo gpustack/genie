@@ -31,7 +31,9 @@ vision = { path = "../vision" }
 name = "genie"
 path = "src/main.rs"
 
-# The workspace bans `unsafe` by default. Only `metal::nn` opts back in,
-# and only for the checked device copies it documents.
-[lints]
-workspace = true
+# The workspace ban on `unsafe` is a forbid and cannot be overridden, so
+# this crate states `deny` here and isolates its only FFI calls (Apple's
+# `<os/log.h>` unified logging bridge) inside `src/oslog.rs`.
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
