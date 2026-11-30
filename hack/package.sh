@@ -101,11 +101,12 @@ package_release() {
 
   bash "${ROOT_DIR}/hack/build.sh"
   local binary="${ROOT_DIR}/target/release/${BINARY_NAME}"
-  local version
+  local version release_version
   version="$(manifest_version)"
+  release_version="${PACKAGE_VERSION:-${version}}"
   verify_standalone "${binary}" "${version}"
 
-  local dir_name="${BINARY_NAME}-${version}"
+  local dir_name="${BINARY_NAME}-${release_version}"
   local stage_root="${WORKDIR}/stage/${dir_name}"
   mkdir -p "${stage_root}"
   cp "${binary}" "${stage_root}/${BINARY_NAME}"
@@ -124,7 +125,7 @@ package_release() {
     genie::log::fatal "staged binary magic '${magic}' != expected Mach-O '${MACHO_MAGIC}'"
   fi
 
-  local archive_name="${BINARY_NAME}-${version}-${TARGET_TRIPLE}.tar.gz"
+  local archive_name="${BINARY_NAME}-${release_version}-${TARGET_TRIPLE}.tar.gz"
   local uncompressed="${WORKDIR}/${archive_name%.tar.gz}.tar"
   COPYFILE_DISABLE=1 tar -cf "${uncompressed}" -C "${WORKDIR}/stage" "${dir_name}"
   gzip -n -9 -c "${uncompressed}" > "${OUTPUT_DIR}/${archive_name}"
@@ -134,10 +135,9 @@ package_release() {
   printf '%s  %s\n' "${digest}" "${archive_name}" > "${OUTPUT_DIR}/${archive_name}.sha256"
   genie::log::info "wrote ${OUTPUT_DIR}/${archive_name} (sha256 ${digest})"
 
-  local npm_version="${PACKAGE_VERSION:-${version}}"
   command -v node >/dev/null 2>&1 || genie::log::fatal "node was not found on PATH"
   node "${ROOT_DIR}/hack/lib/pack-npm.mjs" \
-    --version "${npm_version}" \
+    --version "${release_version}" \
     --binary "${binary}" \
     --out-dir "${OUTPUT_DIR}"
 }
