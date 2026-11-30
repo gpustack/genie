@@ -15,15 +15,15 @@ Read the [Serving Guide](./docs/serve.md), [Benchmarking Guide](./docs/bench.md)
 ![Genie Architecture Overview](./docs/assets/diagrams/architecture.svg)
 
 - **Clients & Agents**: OpenAI Chat/Responses, Anthropic Messages (Claude Code / Codex CLI), and local CLI streaming text and vision from a single binary.
-- **Genie Runtime**: Iteration-level continuous batching (`1..=8`), Longest Prefix Match (LPM) scheduling, multi-lane DFlash2 speculative decoding, native Metal vision towers, and a zero-copy radix prefix cache spanning UMA and NVMe SSD.
+- **Genie Runtime**: Iteration-level continuous batching (`1..=8`), Longest Prefix Match (LPM) scheduling, multi-lane DFlash2 / DFly2 speculative decoding, UMA-aware NVMe MoE & Engram streaming, native Metal vision towers, and a zero-copy radix prefix cache spanning UMA and NVMe SSD.
 - **Apple AI Suite & MLX Weights**: Built on Metal (GPU) with chip-routed M1–M5 kernels and optional Core ML (ANE) prefill on Apple9, directly loading MLX-compatible (`Q4` / `Q5` / `Q6` / `Q8` / `BF16`) weights.
 - **Apple Silicon Base**: Runs natively across MacBook Pro, Mac mini, Mac Studio, and Mac Pro on Unified Memory (UMA) and local NVMe SSD.
 
 ## Highlights
 
-- **Zero-config agent serving**: `genie serve --model <dir>` or `--model-hf <repo>` automatically sizes `--context` from unified memory headroom, enables the zero-copy radix prefix cache, continuous batching (`--concurrency 1..=8`), GPU residency keepalive, and `<model>/speculator/` auto-discovery.
-- **Native Apple Silicon Metal & ANE execution**: Ships a single binary with hardware-routed kernels across M1–M5 — Metal 4 TensorOps (`BF16` and optional `W4A8` `int8`), software-pipelined half-MMA prefill, grouped sparse-MoE GEMV/GEMM, native multimodal vision towers, and startup-frozen Apple9 Neural Engine prefill.
-- **Multi-lane DFlash2 speculative decoding**: Directly loads shared `BF16` or `FP8` DFlash2 drafters and self-probes each chip's Roofline ratio to scale multi-lane speculative batching automatically with exact greedy parity.
+- **Zero-config agent serving**: `genie serve --model <dir>` or `--model-hf <repo>` automatically sizes `--context` from unified memory headroom, enables UMA-aware NVMe expert streaming when sparse-MoE weights exceed working-set memory, activates the zero-copy radix prefix cache, continuous batching (`--concurrency 1..=8`), GPU residency keepalive, and `<model>/speculator/` or `<model>/dfly/` auto-discovery.
+- **Native Apple Silicon Metal & ANE execution**: Ships a single binary with hardware-routed kernels across M1–M5 — Metal 4 TensorOps (`BF16` and optional `W4A8` `int8`), software-pipelined half-MMA prefill, absorbed MLA & DSA sparse attention, grouped sparse-MoE GEMV/GEMM, native multimodal vision towers, and startup-frozen Apple9 Neural Engine prefill.
+- **Multi-lane DFlash2 & DFly2 speculative decoding**: Directly loads shared `BF16`/`FP8` DFlash2 drafters and bundled `DFly2` drafters, self-probing each chip's Roofline ratio to scale speculative verification automatically with lossless greedy parity.
 - **Broad checkpoint compatibility**: Directly serves `mlx-community` affine group-64 checkpoints (`Q4`/`Q5`/`Q6`/`Q8`/`BF16`), Genie dynamic checkpoints (`tools/convert`), and `uzu` Block-32 Hadamard checkpoints.
 - **Built-in GPU verification**: Explicit, wildcard-free dispatch matrices (`crates/metal/src/nn/linear_dispatch.rs`) verified on local Apple Silicon via `make verify` against CPU references and negative controls.
 
@@ -33,10 +33,11 @@ Genie supports the following official upstream model architectures and checkpoin
 
 | Model | Upstream Weights (Hugging Face) | Architecture (`model_type`) | Modalities | Continuous Batching & Prefix Cache | Speculative Decoding |
 | --- | --- | --- | --- | --- | --- |
+| **Hy4-Flash** | [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-flash) | Sparse LatentMoE (512E top-16) + MLA/DSA/SWA + iHC/Engram (`hy_v4_flash`) | Text + Vision | Yes | DFly2 (bundled) |
 | **Inkling-2-Mini** | [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | Looped Sparse MoE + SWA/ShortConv (`inkling2_loop`) | Text + Vision | Yes | DFlash2 |
 | **Qwen3.8-27B** | [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) | Dense Hybrid GDN + Full Attn (`qwen3_5`) | Text + Vision | Yes | DFlash2 |
 
-> Compatible quantizations (`Q4G64`, `Q5G64`, `Q6G64`, `Q8G64`, mixed `BF16`, and `uzu` Block-32 Hadamard checkpoints) can be served directly via `--model` / `--model-hf`, or converted from upstream weights with [docs/convert.md](./docs/convert.md).
+> Compatible quantizations (`Q4G64`, `Q5G64`, `Q6G64`, `Q8G64`, mixed `BF16`, and `uzu` Block-32 Hadamard checkpoints — including [`inferencerlabs/Hy4-flash-MLX-Q4s`](https://huggingface.co/inferencerlabs/Hy4-flash-MLX-Q4s) with NVMe-streamed Engram tables and bundled `dfly/` drafter) can be served directly via `--model` / `--model-hf`, or converted from upstream weights with [docs/convert.md](./docs/convert.md).
 
 ## Benchmarks
 

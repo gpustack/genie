@@ -143,6 +143,7 @@ impl AnthropicRequest {
             enable_thinking: self.enable_thinking,
             reasoning_effort: None,
             thinking_budget: self.thinking_budget,
+            ignore_eos: false,
         }
     }
 }

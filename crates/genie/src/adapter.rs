@@ -24,6 +24,7 @@ use server::engine::{
 #[derive(Debug, Clone)]
 pub struct ResidentEngine {
     inner: engine::Engine,
+    output_format: server::parsers::OutputFormat,
 }
 
 impl ResidentEngine {
@@ -48,9 +49,17 @@ impl ResidentEngine {
         mlp: engine::DecodeMlp,
         options: engine::EngineOpenOptions,
     ) -> Result<Self, String> {
+        let output_format = if engine::is_hy4_flash_directory(directory) {
+            server::parsers::OutputFormat::Hy4Opensource
+        } else {
+            server::parsers::OutputFormat::QwenXml
+        };
         let inner = engine::Engine::open_with_options(directory, config, mlp, options)
             .map_err(|error| error.to_string())?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            output_format,
+        })
     }
 }
 
@@ -96,6 +105,10 @@ impl Engine for ResidentEngine {
 
     fn context_size(&self) -> usize {
         self.inner.info().context
+    }
+
+    fn output_format(&self) -> server::parsers::OutputFormat {
+        self.output_format
     }
 }
 
@@ -317,6 +330,7 @@ fn build_request(params: GenerateParams) -> engine::GenerationRequest {
         enable_thinking: params.enable_thinking,
         reasoning_effort: params.reasoning_effort.clone(),
         thinking_budget: params.thinking_budget,
+        ignore_eos: params.ignore_eos,
     };
     for message in &params.messages {
         let content = map_content(&message.content);
@@ -472,5 +486,33 @@ mod tests {
         assert_eq!(failure.kind, EngineErrorKind::PromptTooLong);
         assert!(failure.message.contains("99"));
         assert!(failure.message.contains("64"));
+    }
+
+    #[test]
+    fn build_request_forwards_ignore_eos_flag() {
+        let base_params = GenerateParams {
+            messages: vec![server::engine::Message {
+                role: ServerRole::User,
+                content: server::engine::Content::text("hi"),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                reasoning_content: None,
+            }],
+            sampling: server::engine::SamplingOverrides::default(),
+            max_tokens: 16,
+            stop: Vec::new(),
+            seed: None,
+            tools: Vec::new(),
+            tool_choice: ToolChoiceDirective::Auto,
+            enable_thinking: None,
+            reasoning_effort: None,
+            thinking_budget: None,
+            ignore_eos: false,
+        };
+        assert!(!build_request(base_params.clone()).ignore_eos);
+
+        let mut ignored = base_params;
+        ignored.ignore_eos = true;
+        assert!(build_request(ignored).ignore_eos);
     }
 }

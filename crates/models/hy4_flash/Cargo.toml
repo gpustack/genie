@@ -1,0 +1,33 @@
+[package]
+name = "hy4_flash"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# Tests that open a real Metal device. On by default for local `cargo test --workspace`;
+# disabled on device-free CI runners via `--no-default-features`.
+device-tests = []
+default = ["device-tests"]
+
+[dependencies]
+blocks = { path = "../blocks" }
+fancy-regex = "0.14.0"
+memmap2 = "0.9.11"
+metal = { path = "../../metal", default-features = false }
+minijinja = { version = "2.24.0", features = ["preserve_order", "serde"] }
+minijinja-contrib = { version = "2.24.0", features = ["pycompat"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+sha2 = "0.10.9"
+unicode-normalization = "0.1.25"
+vision = { path = "../../vision" }
+
+# The workspace ban on `unsafe` is a forbid and cannot be overridden, so
+# this crate states `deny` here and enforces `#![forbid(unsafe_code)]` at the
+# top of every module except `src/mmap.rs`, which isolates `memmap2` file
+# mapping, `getpagesize`, and macOS `F_NOCACHE`/`F_RDAHEAD` `fcntl`.
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"

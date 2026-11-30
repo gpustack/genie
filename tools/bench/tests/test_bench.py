@@ -264,7 +264,7 @@ class BenchSuiteTests(unittest.TestCase):
 
     def test_dflash2_draft_cache_reuse_and_hf_hub_discovery(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             paths = BenchPaths(home=root / "bench", repo_root=root)
             hf_hub = root / "hf-hub"
             model = MODEL_CATALOG["qwen3.8-27b"]
@@ -1628,7 +1628,7 @@ class BenchSuiteTests(unittest.TestCase):
 
     def test_inkling_2_mini_cache_layout_arm_planning_and_dry_run(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             paths = BenchPaths(home=root / "bench", repo_root=root)
             ink = MODEL_CATALOG["inkling-2-mini"]
 
@@ -1717,7 +1717,7 @@ class BenchSuiteTests(unittest.TestCase):
 
     def test_inkling_2_mini_vision_suites_planning_and_dry_run(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             paths = BenchPaths(home=root / "bench", repo_root=root)
             ink = MODEL_CATALOG["inkling-2-mini"]
 
@@ -1824,6 +1824,112 @@ class BenchSuiteTests(unittest.TestCase):
             self.assertFalse((ink_dir / "gguf").is_symlink())
             self.assertTrue(gguf_sentinel.is_file())
             self.assertEqual(gguf_sentinel.read_bytes(), b"KEEP-GGUF")
+
+    def test_hy4_flash_catalog_entry_and_bundled_dfly2_planning(self) -> None:
+        hy4 = MODEL_CATALOG["hy4-flash"]
+        self.assertEqual(hy4.display_name, "Hy4-Flash (MLX Q4s)")
+        self.assertEqual(hy4.mlx_repo, "inferencerlabs/Hy4-flash-MLX-Q4s")
+        self.assertEqual(hy4.base_repo, "tencent/Hy4-flash")
+        self.assertEqual(hy4.dflash2_genie_repo, "inferencerlabs/Hy4-flash-MLX-Q4s")
+        self.assertEqual(hy4.dflash2_genie_subdir, "dfly")
+        self.assertEqual(hy4.bundled_speculator_subdir, "dfly")
+        self.assertEqual(hy4.speculator_label, "dfly2")
+        self.assertIsNone(hy4.unsupported_engine_reason("genie"))
+        for rival in ("llama.cpp", "mlx-lm", "mlx-dspark", "uzu", "splash"):
+            self.assertIn("hy_v4_flash", hy4.unsupported_engine_reason(rival) or "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            paths = BenchPaths(home=root / "bench", repo_root=root)
+            ckpt = root / "Hy4-flash-MLX-Q4s"
+            ckpt.mkdir(parents=True)
+            (ckpt / "config.json").write_text(json.dumps({"model_type": "hy_v4_flash"}))
+            (ckpt / "tokenizer.json").write_text("{}")
+            (ckpt / "model-00001.safetensors").write_bytes(b"HY4")
+            dfly = ckpt / "dfly"
+            dfly.mkdir()
+            (dfly / "config.json").write_text(json.dumps({"model_type": "hy_v4_flash_dfly"}))
+            (dfly / "model.safetensors").write_bytes(b"DFLY2")
+
+            cfg = BenchConfig(
+                paths=paths,
+                model=hy4,
+                engines=("genie", "llama.cpp", "mlx-lm", "splash"),
+                speculative_mode="both",
+                model_overrides={"genie": ckpt},
+                dry_run=True,
+            )
+            model_paths = prepare_models(cfg, model=hy4)
+            draft_paths = prepare_drafts(cfg, model=hy4, model_paths=model_paths)
+            self.assertEqual(model_paths["genie"], ckpt)
+            self.assertEqual(draft_paths["genie"], dfly)
+            self.assertIsNone(model_paths["llama.cpp"])
+            self.assertIsNone(model_paths["mlx-lm"])
+            self.assertIsNone(model_paths["splash"])
+
+            arms = plan_arms(cfg, hy4, model_paths, draft_paths)
+            by_name = {a.display_name: a for a in arms}
+            self.assertIsNone(by_name["genie"].skip_reason)
+            self.assertEqual(by_name["genie"].variant, "baseline")
+            self.assertIsNone(by_name["genie+dfly2"].skip_reason)
+            self.assertEqual(by_name["genie+dfly2"].variant, "dfly2")
+            self.assertEqual(by_name["genie+dfly2"].draft_path, dfly)
+            self.assertIsNotNone(by_name["llama.cpp"].skip_reason)
+            self.assertIsNotNone(by_name["splash"].skip_reason)
+
+            # Report speedup & alignment handle variant="dfly2" and sparse-MoE hy_v4_flash cleanly.
+            from bench.runner import describe_arm_alignment
+
+            genie_bin = BuiltEngine("genie", Path("/bin/genie"), root, "abc123", "0.1")
+            cmd_spec, _, _ = server_command(
+                genie_bin,
+                ckpt,
+                8000,
+                cfg,
+                prefix_cache=False,
+                model=hy4,
+                draft_path=dfly,
+                dflash2=True,
+            )
+            self.assertIn("--speculative", cmd_spec)
+            self.assertEqual(cmd_spec[cmd_spec.index("--speculative") + 1], str(dfly))
+            align = describe_arm_alignment("genie", hy4.key, cmd_spec, cfg, prefix_cache=False)
+            self.assertEqual(align["ane"], "off (sparse-MoE)")
+            self.assertEqual(align["state_format"], "n/a")
+
+            comps = compute_dflash2_comparisons([
+                {
+                    "model": hy4.key,
+                    "model_display_name": hy4.display_name,
+                    "engine": "genie",
+                    "variant": "baseline",
+                    "display_name": "genie",
+                    "metrics": {"decode_tok_s": 28.0, "decode_ttft_ms": 120.0},
+                },
+                {
+                    "model": hy4.key,
+                    "model_display_name": hy4.display_name,
+                    "engine": "genie",
+                    "variant": "dfly2",
+                    "display_name": "genie+dfly2",
+                    "metrics": {"decode_tok_s": 56.0, "decode_ttft_ms": 132.0},
+                },
+            ])
+            self.assertEqual(len(comps), 1)
+            self.assertAlmostEqual(comps[0]["decode_speedup_x"], 2.0, places=3)
+
+            rc = bench_main([
+                "--home",
+                str(paths.home),
+                "--model",
+                "hy4-flash",
+                "--engines",
+                "genie,llama.cpp",
+                "--speculative-mode",
+                "both",
+                "--dry-run",
+            ])
+            self.assertEqual(rc, 0)
 
 
 if __name__ == "__main__":

@@ -669,6 +669,7 @@ dependencies = [
  "ane",
  "cache",
  "dflash2",
+ "hy4_flash",
  "inkling2",
  "metal",
  "qwen3_5",
@@ -877,6 +878,7 @@ dependencies = [
  "dflash2",
  "engine",
  "hf-hub",
+ "hy4_flash",
  "inkling2",
  "metal",
  "qwen3_5",
@@ -1104,6 +1106,23 @@ name = "humantime"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "15cdd26707701c53297e2fa6afb323d55fbc1d0810c3aec078ae3ef0424c3c15"
+
+[[package]]
+name = "hy4_flash"
+version = "0.0.0"
+dependencies = [
+ "blocks",
+ "fancy-regex",
+ "memmap2",
+ "metal",
+ "minijinja",
+ "minijinja-contrib",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "unicode-normalization",
+ "vision",
+]
 
 [[package]]
 name = "hybrid-array"

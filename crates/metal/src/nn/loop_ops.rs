@@ -10,8 +10,12 @@ use super::{
 };
 use crate::metallib::{LOOP_OPS_KERNELS, MOE_GROUPED_KERNEL_FUNCTIONS};
 
-/// Maximum routed experts per layer supported by the single-TG GPU planners.
-pub const MAX_MOE_EXPERTS: usize = 256;
+/// Maximum routed experts per layer supported by the baseline `256`-thread GPU planners.
+pub const MAX_MOE_EXPERTS_BASE: usize = 256;
+
+/// Maximum routed experts per layer supported by the single-TG GPU planners
+/// (`<= 256` uses baseline `256`-thread kernels; `257..=512` uses additive `512`-thread kernels).
+pub const MAX_MOE_EXPERTS: usize = 512;
 
 /// Maximum `top_k` per token supported by `moe_route_topk_f32`.
 pub const MAX_MOE_TOPK: usize = 32;
@@ -101,6 +105,29 @@ pub const MOE_SCATTER_WAVE_Y_F32_KERNEL: &str = "moe_scatter_wave_y_f32";
 pub const MOE_SCATTER_WAVE_Y_BF16_KERNEL: &str = "moe_scatter_wave_y_bf16";
 /// Staged split `gate`/`up` (`u16` row elements) interleave into `pool.w13` slots (`nn_moe_grouped.metal`).
 pub const MOE_INTERLEAVE_W13_SLOTS_KERNEL: &str = "moe_interleave_w13_slots";
+/// Additive `257..=512`-expert deterministic top-k router (`nn_moe_grouped.metal`).
+pub const MOE_ROUTE_TOPK_E512_F32_KERNEL: &str = "moe_route_topk_e512_f32";
+/// Additive `257..=512`-expert single-TG (`512`-thread) indirect GEMV planner (`nn_moe_grouped.metal`).
+pub const MOE_PLAN_INDIRECT_GEMV_E512_KERNEL: &str = "moe_plan_indirect_gemv_e512";
+/// Additive `257..=512`-expert fused single-TG (`512`-thread) router + indirect GEMV planner (`nn_moe_grouped.metal`).
+pub const MOE_ROUTE_TOPK_PLAN_INDIRECT_GEMV_E512_F32_KERNEL: &str =
+    "moe_route_topk_plan_indirect_gemv_e512_f32";
+/// Additive `257..=512`-expert 3-bucket `{64, 32, 16}` exclusive scan and indirect grid emitter (`nn_moe_grouped.metal`).
+pub const MOE_SCAN_E512_KERNEL: &str = "moe_scan_and_emit_buckets_e512";
+/// Additive `257..=512`-expert 4-bucket `{128, 64, 32, 16}` exclusive scan and indirect grid emitter (`nn_moe_grouped.metal`).
+pub const MOE_SCAN_4B_E512_KERNEL: &str = "moe_scan_and_emit_buckets_4b_e512";
+/// Additive `257..=512`-expert single-TG (`512`-thread) zero-atomic 4-bucket planner for `num_tokens <= 128` (`nn_moe_grouped.metal`).
+pub const MOE_PLAN_TENSOR_4B_SMALL_E512_KERNEL: &str = "moe_plan_tensor_4b_small_e512";
+
+/// All additive `257..=512`-expert MoE router/planner/scan kernels (`nn_moe_grouped.metal`).
+pub const MOE_E512_KERNELS: &[&str] = &[
+    MOE_ROUTE_TOPK_E512_F32_KERNEL,
+    MOE_PLAN_INDIRECT_GEMV_E512_KERNEL,
+    MOE_ROUTE_TOPK_PLAN_INDIRECT_GEMV_E512_F32_KERNEL,
+    MOE_SCAN_E512_KERNEL,
+    MOE_SCAN_4B_E512_KERNEL,
+    MOE_PLAN_TENSOR_4B_SMALL_E512_KERNEL,
+];
 
 /// Attention feature bitmask flags matching `nn_loop_ops.metal`.
 pub const ATTN_FLAG_SINKS: u32 = 1 << 0;
@@ -240,6 +267,11 @@ pub fn required_loop_ops_kernels() -> Vec<&'static str> {
         }
     }
     for &extra in super::relpos_prefill::MOE_TENSOR_KERNELS {
+        if !names.contains(&extra) {
+            names.push(extra);
+        }
+    }
+    for &extra in MOE_E512_KERNELS {
         if !names.contains(&extra) {
             names.push(extra);
         }
@@ -3377,11 +3409,18 @@ pub enum MoeScoringKind {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MoeActivationKind {
     SwiGlu,
-    Situ { gate_softcap: f32, up_softcap: f32 },
+    Situ {
+        gate_softcap: f32,
+        up_softcap: f32,
+    },
+    /// Clamped SwiGLU (`min(silu(gate), limit) * clamp(up, -limit, limit)`).
+    ClampedSwiGlu {
+        limit: f32,
+    },
 }
 
 impl MoeActivationKind {
-    fn as_raw(self) -> Result<(u32, f32, f32), GpuError> {
+    pub(crate) fn as_raw(self) -> Result<(u32, f32, f32), GpuError> {
         match self {
             Self::SwiGlu => Ok((0, 1.0, 1.0)),
             Self::Situ {
@@ -3398,6 +3437,14 @@ impl MoeActivationKind {
                     ));
                 }
                 Ok((1, gate_softcap, up_softcap))
+            }
+            Self::ClampedSwiGlu { limit } => {
+                if !limit.is_finite() || limit <= 0.0 {
+                    return Err(GpuError::Encode(
+                        "ClampedSwiGlu limit must be finite and strictly positive".into(),
+                    ));
+                }
+                Ok((2, limit, limit))
             }
         }
     }
@@ -3633,7 +3680,12 @@ pub fn encode_moe_route_topk(
     encoder.bind(2, topk_ids);
     encoder.bind(3, topk_weights);
     encoder.set_bytes(4, &params);
-    encoder.dispatch_threadgroups("moe_route_topk_f32", num_tokens.div_ceil(4), 1, 128)
+    let kernel = if num_experts <= MAX_MOE_EXPERTS_BASE {
+        "moe_route_topk_f32"
+    } else {
+        MOE_ROUTE_TOPK_E512_F32_KERNEL
+    };
+    encoder.dispatch_threadgroups(kernel, num_tokens.div_ceil(4), 1, 128)
 }
 
 /// Encode Decode / Small-Batch (`num_tokens <= 16`) Indirect Grouped MoE GEMV
@@ -3697,7 +3749,12 @@ pub fn encode_moe_indirect_gemv(
     encoder.bind(6, &ws.assign_to_grouped);
     encoder.bind(7, &ws.indirect_args);
     encoder.set_bytes(8, &plan_params);
-    encoder.dispatch_threadgroups("moe_plan_indirect_gemv", 1, 1, 256)?;
+    let (plan_kernel, plan_threads) = if ws.num_experts <= MAX_MOE_EXPERTS_BASE {
+        ("moe_plan_indirect_gemv", 256)
+    } else {
+        (MOE_PLAN_INDIRECT_GEMV_E512_KERNEL, 512)
+    };
+    encoder.dispatch_threadgroups(plan_kernel, 1, 1, plan_threads)?;
 
     let mut exec_params = Vec::with_capacity(32);
     push_u32(&mut exec_params, num_tokens as u32);
@@ -3935,7 +3992,12 @@ pub fn encode_moe_bucketed_gemm(
     encoder.bind(4, &ws.tiles_16);
     encoder.bind(5, &ws.indirect_args);
     encoder.set_bytes(6, &plan_params);
-    encoder.dispatch_threadgroups("moe_scan_and_emit_buckets", 1, 1, 256)?;
+    let (scan_kernel, scan_threads) = if ws.num_experts <= MAX_MOE_EXPERTS_BASE {
+        ("moe_scan_and_emit_buckets", 256)
+    } else {
+        (MOE_SCAN_E512_KERNEL, 512)
+    };
+    encoder.dispatch_threadgroups(scan_kernel, 1, 1, scan_threads)?;
 
     encoder.bind(0, &ws.topk_ids);
     encoder.bind(1, &ws.topk_weights);

@@ -17,8 +17,10 @@ Never jump straight to fused prefill or speculative decoding. Pass each rung in 
    - Common silent divergence sources to check immediately:
      - Residual stream or RMSNorm accidentally truncated to FP16/BF16 (must stay FP32!).
      - Router gate or low-rank loop/HC projections truncated to FP16 (check discrete top-k expert IDs match 100%).
-     - Interleaved vs half-split RoPE / MRoPE (`mrope_interleaved: true` vs `false`), attention scale (`1/sqrt(d)` vs custom), `qk_norm`, `learnable_sink`, or `swiglu_limit` / softcap order.
-     - Quantization packing order (`U32` MLX little-endian affine `w * scale + bias`, `group_size = 64`).
+     - Interleaved vs half-split RoPE / MRoPE (`mrope_interleaved: true` vs `false`), attention scale (`1/sqrt(d)` vs custom), `qk_norm`, `learnable_sink`, or `swiglu_limit` / softcap order (`ClampedSwiGlu` NaN-preserving ternary bounds).
+     - Quantization packing order (`U32` MLX little-endian affine `w * scale + bias`, `group_size = 64`), **signed/negative affine `scales`** (valid in MLX checkpoints), and **split-halves `[0..I, I..2I]` vs row-interleaved `[g0, u0, ...]` `switch_mlp.gate_up_proj`** (check Layer 1 empirically; de-split via `F_NOCACHE` `pread` per expert).
+     - Vision adapter differences: unused `position_embedding` CLS row 0 (`128^2 + 1`), PyTorch `align_corners=False` `scale_factor=(g+0.1)/edge` bilinear resampling, MLX NHWC vs PyTorch NCHW Conv2d layout, ViT `GELU(tanh)` vs adapter `GELU(erf)`, and vision-token masking for external Engram tables.
+     - Speculator tap & normalization differences: check optional `confidence_head` presence, raw vs sigmoid `mtp_fusion.gate` tensor stats, and whether target `h_{a-1}` taps **post-`model.norm`** vs pre-norm (`tau = 4.80` vs `4.02` tokens/step empirical delta).
 3. **Rung 3 — End-to-End `M = 1` Greedy Parity (`temperature = 0`)**:
    - Compare 64–128 generated tokens against the reference engine on identical tokenized prompts.
    - Target: **`100.0%` greedy prefix match** on factory (`bf16` KV / `bf16` act) mode.
@@ -41,8 +43,9 @@ Never jump straight to fused prefill or speculative decoding. Pass each rung in 
 ## 3. Mandatory Merge Gates
 
 ```sh
-make lint          # cargo fmt, clippy -D warnings, zero-warning metallib, verify-specs.py
-make test          # workspace CPU & harness tests
-make verify        # all shipped Metal GPU kernel suites
-make verify gate   # confirms negative controls are rejected
+make build metallib  # rebuild genie*.metallib with zero warnings + verify dual-tier sidecars
+make lint            # cargo fmt, clippy -D warnings, metallib gate, verify-specs.py
+make test            # workspace CPU & harness tests
+make verify          # all 19 shipped Metal GPU kernel suites
+make verify gate     # confirms negative controls are rejected
 ```

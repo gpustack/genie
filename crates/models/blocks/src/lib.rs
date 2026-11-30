@@ -20,13 +20,32 @@
 //!   optional head-shared dynamic taps with an `O(1)` speculative verify ring.
 //! - [`attn_res`] — block depth attention residuals (`AttnRes`) mixing normed
 //!   checkpoint blocks against learned per-layer queries.
+//! - [`ihc`] — multi-stream Implicit Hyper-Connections (`iHC`) pre/post/head
+//!   reductions and residual stream helpers.
+//! - [`engram`] — deterministic N-gram Engram rolling-XOR hashing (linear &
+//!   speculative tree), bounded host-RAM Clock LRU row cache, and CPU apply
+//!   reference.
 
 pub mod attn_res;
+pub mod engram;
+pub mod ihc;
 pub mod looped;
 pub mod moe;
 pub mod moe_cache;
 pub mod shortconv;
 pub mod swa;
+
+pub use engram::{
+    bf16_to_f32, derive_engram_multipliers, engram_apply, engram_gate_apply, engram_norm_rows,
+    f32_to_bf16, mask_engram_valid, mask_engram_valid_token_id, EngramApplyWeights,
+    EngramCacheStats, EngramClockCache, EngramError, EngramHasher, EngramModuleSpec, EngramRowKey,
+    DEFAULT_ENGRAM_HEADS, DEFAULT_ENGRAM_HEADS_PER_NGRAM, DEFAULT_ENGRAM_NGRAM_SIZE,
+    ENGRAM_CACHE_SLOT_BYTES, ENGRAM_EPS, ENGRAM_GATE_FLOOR, ENGRAM_ROW_DIM, ENGRAM_SEED_STRIDE,
+};
+pub use ihc::{
+    hc_expand_streams, hc_head, hc_post, hc_post_in_place, hc_pre, IhcConfig, IhcError,
+    DEFAULT_HC_EPS, DEFAULT_HC_MAGNITUDE, DEFAULT_HC_MULT, DEFAULT_HC_RMS_NORM_EPS,
+};
 
 pub use moe_cache::{
     plan_moe_residency, visit_weights_from_schedule, ExpertResidencyMode, ExpertResidencyPolicy,

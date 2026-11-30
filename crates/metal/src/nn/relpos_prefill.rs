@@ -12,7 +12,7 @@ use super::loop_ops::{
     RelPosPagedLaneSlice, ATTN_FLAG_BF16_KV, ATTN_FLAG_CLIP_KEYS, ATTN_FLAG_GATE,
     ATTN_FLAG_LOG_SCALE, ATTN_FLAG_NORM_V, ATTN_FLAG_Q_CLIP, ATTN_FLAG_Q_SCALE, ATTN_FLAG_REL_CLIP,
     ATTN_FLAG_REL_POS, ATTN_FLAG_REL_SCALE, ATTN_FLAG_SINKS, ATTN_RELPOS_BF16_KV_REDUCE_KERNEL,
-    MAX_BATCHED_STATE_LANES,
+    MAX_BATCHED_STATE_LANES, MAX_MOE_EXPERTS, MAX_MOE_EXPERTS_BASE, MOE_SCAN_4B_E512_KERNEL,
 };
 use super::{
     encode_bf16_to_i8_g64, encode_f32_to_f16, encode_f32_to_i8_g64, w4a8_codes_bytes,
@@ -319,7 +319,7 @@ impl MoeTensorPrefillScratch {
         let x_half_bytes = checked_f16_bytes(padded_assign, hidden_size, "x_grouped_half")?;
         let inter_half_bytes =
             checked_f16_bytes(padded_assign, max_inter_cols, "inter_padded_half")?;
-        let max_tiles_128 = max_assign.div_ceil(32) + 256;
+        let max_tiles_128 = max_assign.div_ceil(32) + MAX_MOE_EXPERTS;
         let tiles_128_bytes = max_tiles_128 * 16;
 
         Ok(Self {
@@ -494,6 +494,11 @@ pub fn encode_moe_bucketed_gemm_tensor(
             ws.max_tokens()
         )));
     }
+    if num_experts == 0 || num_experts > MAX_MOE_EXPERTS {
+        return Err(GpuError::Encode(format!(
+            "encode_moe_bucketed_gemm_tensor requires num_experts in 1..={MAX_MOE_EXPERTS}, got {num_experts}"
+        )));
+    }
     let total_assign = num_tokens
         .checked_mul(top_k)
         .ok_or_else(|| GpuError::Encode("total_assign overflow".into()))?;
@@ -520,24 +525,7 @@ pub fn encode_moe_bucketed_gemm_tensor(
     )?;
     validate_moe_tensor_weights(w2, num_experts, hidden_size, intermediate_size, "MoE w2")?;
 
-    let (act_kind, gate_sc, up_sc) = match activation {
-        MoeActivationKind::SwiGlu => (0u32, 1.0f32, 1.0f32),
-        MoeActivationKind::Situ {
-            gate_softcap,
-            up_softcap,
-        } => {
-            if !gate_softcap.is_finite()
-                || gate_softcap <= 0.0
-                || !up_softcap.is_finite()
-                || up_softcap <= 0.0
-            {
-                return Err(GpuError::Encode(
-                    "SITU softcaps must be finite and strictly positive".into(),
-                ));
-            }
-            (1u32, gate_softcap, up_softcap)
-        }
-    };
+    let (act_kind, gate_sc, up_sc) = activation.as_raw()?;
 
     let both_q4 = matches!(w13, MoeExpertWeights::Affine { bits: 4, .. })
         && matches!(w2, MoeExpertWeights::Affine { bits: 4, .. });
@@ -579,7 +567,12 @@ pub fn encode_moe_bucketed_gemm_tensor(
     encoder.bind(6, &ws.indirect_args);
     encoder.bind(7, &scratch.indirect_args_128);
     encoder.set_bytes(8, &plan_params);
-    encoder.dispatch_threadgroups(MOE_SCAN_4B_KERNEL, 1, 1, 256)?;
+    let (scan_kernel, scan_threads) = if num_experts <= MAX_MOE_EXPERTS_BASE {
+        (MOE_SCAN_4B_KERNEL, 256)
+    } else {
+        (MOE_SCAN_4B_E512_KERNEL, 512)
+    };
+    encoder.dispatch_threadgroups(scan_kernel, 1, 1, scan_threads)?;
 
     encoder.bind(0, &ws.topk_ids);
     encoder.bind(1, &ws.topk_weights);
@@ -841,6 +834,11 @@ pub fn encode_moe_bucketed_gemm_tensor_w4a8(
             ws.max_tokens().min(scratch.max_tokens())
         )));
     }
+    if num_experts == 0 || num_experts > MAX_MOE_EXPERTS {
+        return Err(GpuError::Encode(format!(
+            "encode_moe_bucketed_gemm_tensor_w4a8 requires num_experts in 1..={MAX_MOE_EXPERTS}, got {num_experts}"
+        )));
+    }
     let total_assign = num_tokens
         .checked_mul(top_k)
         .ok_or_else(|| GpuError::Encode("total_assign overflow".into()))?;
@@ -892,24 +890,7 @@ pub fn encode_moe_bucketed_gemm_tensor_w4a8(
         "MoE W4A8 w2",
     )?;
 
-    let (act_kind, gate_sc, up_sc) = match activation {
-        MoeActivationKind::SwiGlu => (0u32, 1.0f32, 1.0f32),
-        MoeActivationKind::Situ {
-            gate_softcap,
-            up_softcap,
-        } => {
-            if !gate_softcap.is_finite()
-                || gate_softcap <= 0.0
-                || !up_softcap.is_finite()
-                || up_softcap <= 0.0
-            {
-                return Err(GpuError::Encode(
-                    "SITU softcaps must be finite and strictly positive".into(),
-                ));
-            }
-            (1u32, gate_softcap, up_softcap)
-        }
-    };
+    let (act_kind, gate_sc, up_sc) = activation.as_raw()?;
 
     let w13_gx = (2 * intermediate_size).div_ceil(64);
     let w2_gx = hidden_size.div_ceil(64);
@@ -945,7 +926,12 @@ pub fn encode_moe_bucketed_gemm_tensor_w4a8(
     encoder.bind(6, &ws.indirect_args);
     encoder.bind(7, &scratch.indirect_args_128);
     encoder.set_bytes(8, &plan_params);
-    encoder.dispatch_threadgroups(MOE_SCAN_4B_KERNEL, 1, 1, 256)?;
+    let (scan_kernel, scan_threads) = if num_experts <= MAX_MOE_EXPERTS_BASE {
+        (MOE_SCAN_4B_KERNEL, 256)
+    } else {
+        (MOE_SCAN_4B_E512_KERNEL, 512)
+    };
+    encoder.dispatch_threadgroups(scan_kernel, 1, 1, scan_threads)?;
 
     encoder.bind(0, &ws.topk_ids);
     encoder.bind(1, &ws.topk_weights);

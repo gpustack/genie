@@ -323,7 +323,7 @@ def main(argv: list[str] | None = None) -> int:
     prepared: dict[str, tuple[dict[str, Path | None], dict[str, Path | None]]] = {}
     for model in config.models:
         model_paths = prepare_models(config, built_bins, model=model)
-        draft_paths = prepare_drafts(config, model=model)
+        draft_paths = prepare_drafts(config, model=model, model_paths=model_paths)
         prepared[model.key] = (model_paths, draft_paths)
 
     if config.prepare_only:

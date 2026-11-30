@@ -837,6 +837,11 @@ pub struct GenerationRequest {
     /// `None` leaves thinking unbounded. `Some(0)` disables thinking or closes
     /// the thinking region immediately before emitting thinking tokens.
     pub thinking_budget: Option<usize>,
+    /// Suppress stopping on end-of-sequence tokens when `true`.
+    ///
+    /// Generation continues until `max_tokens`, context exhaustion, or an
+    /// explicit user `stop` string.
+    pub ignore_eos: bool,
 }
 
 impl GenerationRequest {
@@ -854,6 +859,7 @@ impl GenerationRequest {
             enable_thinking: None,
             reasoning_effort: None,
             thinking_budget: None,
+            ignore_eos: false,
         }
     }
 
@@ -2426,5 +2432,11 @@ mod tests {
             ::vision::limits::MAX_MERGED_TOKENS,
             "the restated bound must stay equal to the one it mirrors"
         );
+    }
+
+    #[test]
+    fn ignore_eos_defaults_to_false_on_generation_request() {
+        assert!(!GenerationRequest::from_user("hi").ignore_eos);
+        assert!(!GenerationRequest::from_prompt("hi").ignore_eos);
     }
 }

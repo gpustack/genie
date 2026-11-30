@@ -75,6 +75,7 @@
 mod config;
 mod engine;
 mod error;
+mod hy4_flash_resident;
 mod info;
 mod inkling_resident;
 mod memory_guard;
@@ -99,6 +100,7 @@ pub use config::{
 };
 pub use engine::{Engine, EVENT_QUEUE_CAPACITY, GROUP_LIMIT};
 pub use error::{EngineError, GenerationError};
+pub use hy4_flash_resident::is_hy4_flash_directory;
 pub use info::EngineInfo;
 pub use memory_guard::{
     MacOsMemoryPressure, MemoryGuard, MemoryPressureLevel, MemoryPressureSource, ShedAction,

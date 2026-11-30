@@ -5720,7 +5720,7 @@ struct MoeTensorExecParams {
     uint num_tokens;
     uint hidden_size;
     uint intermediate_size;
-    uint act_kind;         // 0 = SwiGLU, 1 = SITU
+    uint act_kind;         // 0 = SwiGLU, 1 = SITU, 2 = ClampedSwiGLU
     float gate_softcap;
     float up_softcap;
     uint pad0;
@@ -5748,6 +5748,13 @@ inline float nn_tensor_eval_pair(float gate,
     const float sig = nn_tensor_sigmoid(gate);
     if (act_kind == 0u) {
         return (gate * sig) * up;
+    }
+    if (act_kind == 2u) {
+        const float lim = gate_softcap;
+        const float sg = gate * sig;
+        const float silu_clamped = (sg > lim) ? lim : sg;
+        const float up_clamped = (up < -lim) ? -lim : ((up > lim) ? lim : up);
+        return silu_clamped * up_clamped;
     }
     const float gt = nn_tensor_tanh_clamped(gate / gate_softcap);
     const float ut = nn_tensor_tanh_clamped(up / up_softcap);

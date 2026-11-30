@@ -1,0 +1,7 @@
+# Supported GPU families for kernel nn_mla_tensor.
+#
+# Apple10+ Metal 4 `mpp::tensor_ops::matmul2d` Absorbed MLA kernels (Flash-MLA,
+# Split-K decode/Tree-8 verify, and per-head Q8G64/Q4G64/BF16 q-absorb / v-up).
+apple10
+apple11
+metal4

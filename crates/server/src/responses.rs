@@ -89,6 +89,7 @@ impl ResponsesRequest {
             ),
             reasoning_effort: self.reasoning_effort,
             thinking_budget: self.thinking_budget,
+            ignore_eos: false,
         }
     }
 }
@@ -277,10 +278,10 @@ fn parse_reasoning(value: Option<&Value>) -> Result<ParsedReasoning, ApiError> {
         )
     })?;
     let (enable_thinking, effort) = match effort {
-        "none" => (Some(false), None),
+        "none" | "no_think" => (Some(false), None),
         "minimal" | "low" => (None, Some("low".to_string())),
         "medium" => (None, Some("medium".to_string())),
-        "high" | "xhigh" => (None, Some("xhigh".to_string())),
+        "high" | "xhigh" | "max" => (None, Some("xhigh".to_string())),
         _ => (None, None),
     };
     Ok(ParsedReasoning {

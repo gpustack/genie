@@ -245,6 +245,16 @@ pub const TENSOR_KERNEL_FUNCTIONS: &[&str] = &[
     "relpos_prep_q_gqa_f16",
     "attn_relpos_paged_tensor_gqa_hd128",
     "attn_relpos_paged_tensor_gqa_int8_hd128",
+    "mla_attend_tensor_f16",
+    "mla_attend_tensor_tree_f16",
+    "mla_attend_tensor_splitk_part_f16",
+    "mla_attend_tensor_splitk_part_tree_f16",
+    "mla_prep_q_q8_tensor",
+    "mla_prep_q_q4_tensor",
+    "mla_prep_q_bf16_tensor",
+    "mla_vup_gate_q8_tensor",
+    "mla_vup_gate_q4_tensor",
+    "mla_vup_gate_bf16_tensor",
 ];
 
 /// The MSL functions committed unconditionally in `nn_linear.metal`.
@@ -387,6 +397,13 @@ pub const Q6_Q8_KERNEL_FUNCTIONS: &[&str] = &[
     "q8_matmul_row",
     "q8_matmul_skinny",
     "q8_matmul_mma",
+    "q8_matmul_skinny_f16_r1_n1_s4",
+    "q8_matmul_skinny_f16_r1_n2_s4",
+    "q8_matmul_skinny_f16_r1_n2_s8",
+    "q8_matmul_skinny_f16_r1_n2_ks4",
+    "q8_matmul_skinny_splitk_reduce",
+    "q8_matmul_skinny_f16_fused2_r1_n1_s4",
+    "q8_matmul_skinny_f16_fused3_r1_n1_s4",
 ];
 
 /// The file stem whose sidecar declares the looped-block, ShortConv, RelPos attention, and SITU kernels.
@@ -559,6 +576,7 @@ pub const MOE_GROUPED_KERNEL_FUNCTIONS: &[&str] = &[
     "moe_gemv_w2_q4_hw2_bf16_r16",
     "moe_gemv_w13_situ_q4_mma_r8",
     "moe_gemv_w2_q4_mma_bf16_r8",
+    "moe_gemv_w2_q4_qw_bf16_r8",
     "moe_scatter_wave_y_f32",
     "moe_scatter_wave_y_bf16",
     "moe_interleave_w13_slots",
@@ -617,6 +635,20 @@ pub const TREE_ATTN_KERNEL_FUNCTIONS: &[&str] = &[
     "kv_compact_tree_paged_bf16",
     "kv_compact_tree_paged_int8",
 ];
+
+/// The file stem whose sidecar declares the universal absorbed MLA and
+/// trailing interleaved RoPE/MRoPE kernels.
+pub const MLA_KERNEL_STEM: &str = "nn_mla";
+
+/// The file stem whose sidecar declares the Apple10+ Metal 4 `matmul2d`
+/// absorbed MLA kernels.
+pub const MLA_TENSOR_KERNEL_STEM: &str = "nn_mla_tensor";
+
+/// The file stem whose sidecar declares the compressed IndexPool DSA kernels.
+pub const DSA_INDEXER_KERNEL_STEM: &str = "nn_dsa_indexer";
+
+/// The file stem whose sidecar declares the 4-stream iHC and Engram kernels.
+pub const IHC_ENGRAM_KERNEL_STEM: &str = "nn_ihc_engram";
 
 /// The GPU families the selection table declares for one kernel.
 ///
@@ -903,5 +935,39 @@ mod tests {
                 .any(|f| f == "metal4"),
             "the table does not name the family metal4"
         );
+    }
+
+    #[test]
+    fn mla_dsa_and_ihc_sidecars_gate_universal_vs_tensor_families() {
+        for stem in [
+            super::MLA_KERNEL_STEM,
+            super::DSA_INDEXER_KERNEL_STEM,
+            super::IHC_ENGRAM_KERNEL_STEM,
+        ] {
+            for family in ["apple7", "apple8", "apple9", "apple10", "apple11", "mac2"] {
+                assert!(
+                    kernel_serves_family(stem, family),
+                    "universal stem {stem} does not serve {family}"
+                );
+            }
+        }
+        assert!(kernel_serves_family(
+            super::MLA_TENSOR_KERNEL_STEM,
+            "metal4"
+        ));
+        assert!(kernel_serves_family(
+            super::MLA_TENSOR_KERNEL_STEM,
+            "apple10"
+        ));
+        assert!(kernel_serves_family(
+            super::MLA_TENSOR_KERNEL_STEM,
+            "apple11"
+        ));
+        for excluded in ["apple7", "apple8", "apple9", "mac2"] {
+            assert!(
+                !kernel_serves_family(super::MLA_TENSOR_KERNEL_STEM, excluded),
+                "nn_mla_tensor must not serve {excluded}"
+            );
+        }
     }
 }

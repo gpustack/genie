@@ -1967,3 +1967,163 @@ async fn a_visual_request_with_http_url_non_image_or_404_returns_400() {
     token.cancel();
     handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn chat_stream_options_controls_final_usage_chunk_and_rejects_bad_shapes() {
+    let engine = FakeEngine::new();
+    let (addr, token, handle) = spawn_server(engine.clone(), Limits::default()).await;
+
+    let parse_sse_events = |raw: &str| -> Vec<Value> {
+        let lines = data_lines(raw);
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some("[DONE]"),
+            "raw={raw}"
+        );
+        lines[..lines.len() - 1]
+            .iter()
+            .map(|line| serde_json::from_str(line).expect("valid SSE JSON"))
+            .collect()
+    };
+
+    // 1. include_usage: false omits `usage` from the final SSE chunk.
+    engine.push_fixed(vec![
+        StreamEvent::Delta("hi".to_string()),
+        StreamEvent::Finished {
+            reason: FinishReason::Stop,
+            usage: Usage::new(12, 3).with_cache(8, 4),
+        },
+    ]);
+    let req_false = serde_json::json!({
+        "model": MODEL,
+        "stream_options": {"include_usage": false},
+        "messages": [{"role": "user", "content": "hello"}]
+    })
+    .to_string();
+    let mut stream = connect(addr).await;
+    stream
+        .write_all(post_bytes(&req_false, true).as_bytes())
+        .await
+        .unwrap();
+    let raw = read_until(&mut stream, "data: [DONE]\n\n").await;
+    let events = parse_sse_events(&raw);
+    assert!(
+        events.iter().all(|ev| ev.get("usage").is_none()),
+        "include_usage=false must omit usage from all SSE chunks: {events:?}"
+    );
+    assert_eq!(
+        events.last().unwrap()["choices"][0]["finish_reason"],
+        "stop"
+    );
+
+    // 2. include_usage: true (and omitted) preserves final usage with cached_tokens.
+    for stream_options in [Some(serde_json::json!({"include_usage": true})), None] {
+        engine.push_fixed(vec![
+            StreamEvent::Delta("hi".to_string()),
+            StreamEvent::Finished {
+                reason: FinishReason::Stop,
+                usage: Usage::new(12, 3).with_cache(8, 4),
+            },
+        ]);
+        let mut payload = serde_json::json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        if let Some(opts) = stream_options {
+            payload["stream_options"] = opts;
+        }
+        let mut stream = connect(addr).await;
+        stream
+            .write_all(post_bytes(&payload.to_string(), true).as_bytes())
+            .await
+            .unwrap();
+        let raw = read_until(&mut stream, "data: [DONE]\n\n").await;
+        let events = parse_sse_events(&raw);
+        let final_ev = events.last().expect("final SSE chunk");
+        assert_eq!(final_ev["usage"]["prompt_tokens"], 12);
+        assert_eq!(final_ev["usage"]["completion_tokens"], 3);
+        assert_eq!(
+            final_ev["usage"]["prompt_tokens_details"]["cached_tokens"],
+            8
+        );
+    }
+
+    // 3. Invalid shapes return 400.
+    for bad in [
+        serde_json::json!({
+            "model": MODEL,
+            "stream": true,
+            "stream_options": "bad",
+            "messages": [{"role": "user", "content": "hello"}]
+        }),
+        serde_json::json!({
+            "model": MODEL,
+            "stream": true,
+            "stream_options": {"bogus": true},
+            "messages": [{"role": "user", "content": "hello"}]
+        }),
+    ] {
+        let (status, body) = post_json(addr, &bad.to_string()).await;
+        assert_eq!(status, 400, "body={body}");
+    }
+
+    token.cancel();
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn chat_max_completion_tokens_and_ignore_eos_wire_end_to_end() {
+    let engine = FakeEngine::new();
+    let (addr, token, handle) = spawn_server(engine.clone(), Limits::default()).await;
+
+    engine.push_fixed(hello_events());
+    let req_ok = serde_json::json!({
+        "model": MODEL,
+        "max_completion_tokens": 42,
+        "ignore_eos": true,
+        "messages": [{"role": "user", "content": "hello"}]
+    })
+    .to_string();
+    let (status, body) = post_json(addr, &req_ok).await;
+    assert_eq!(status, 200, "body={body}");
+    let params = engine.last_params().expect("submit stored params");
+    assert_eq!(params.max_tokens, 42);
+    assert!(params.ignore_eos);
+
+    // Matching max_tokens + max_completion_tokens succeeds, ignore_eos defaults to false.
+    engine.push_fixed(hello_events());
+    let req_same = serde_json::json!({
+        "model": MODEL,
+        "max_tokens": 42,
+        "max_completion_tokens": 42,
+        "messages": [{"role": "user", "content": "hello"}]
+    })
+    .to_string();
+    let (status, body) = post_json(addr, &req_same).await;
+    assert_eq!(status, 200, "body={body}");
+    let params = engine.last_params().expect("submit stored params");
+    assert_eq!(params.max_tokens, 42);
+    assert!(!params.ignore_eos);
+
+    // Mismatched max_tokens + max_completion_tokens or non-bool ignore_eos returns 400.
+    for bad in [
+        serde_json::json!({
+            "model": MODEL,
+            "max_tokens": 16,
+            "max_completion_tokens": 32,
+            "messages": [{"role": "user", "content": "hello"}]
+        }),
+        serde_json::json!({
+            "model": MODEL,
+            "ignore_eos": "yes",
+            "messages": [{"role": "user", "content": "hello"}]
+        }),
+    ] {
+        let (status, body) = post_json(addr, &bad.to_string()).await;
+        assert_eq!(status, 400, "body={body}");
+        assert_eq!(body["error"]["code"], "invalid_value");
+    }
+
+    token.cancel();
+    handle.await.unwrap();
+}

@@ -13,8 +13,11 @@ use super::loop_ops::{
     ATTN_FLAG_LOG_SCALE, ATTN_FLAG_NORM_V, ATTN_FLAG_Q_CLIP, ATTN_FLAG_Q_SCALE, ATTN_FLAG_REL_CLIP,
     ATTN_FLAG_REL_POS, ATTN_FLAG_REL_SCALE, ATTN_FLAG_SINKS, ATTN_RELPOS_BF16_KV_REDUCE_KERNEL,
     ATTN_RES_SPLIT_SCRATCH_FLOATS_PER_ROW, MAX_ATTN_RES_QUERIES, MAX_ATTN_RES_STATES,
-    MAX_BATCHED_STATE_LANES, MAX_LOOP_CTRL_RANK, MAX_MOE_EXPERTS, MAX_MOE_INDIRECT_GEMV_TOKENS,
-    MAX_RELPOS_DIM, MAX_RELPOS_HEAD_DIM, MAX_SHORTCONV_BATCHED_ROWS,
+    MAX_BATCHED_STATE_LANES, MAX_LOOP_CTRL_RANK, MAX_MOE_EXPERTS, MAX_MOE_EXPERTS_BASE,
+    MAX_MOE_INDIRECT_GEMV_TOKENS, MAX_RELPOS_DIM, MAX_RELPOS_HEAD_DIM, MAX_SHORTCONV_BATCHED_ROWS,
+    MOE_PLAN_INDIRECT_GEMV_E512_KERNEL, MOE_PLAN_TENSOR_4B_SMALL_E512_KERNEL,
+    MOE_ROUTE_TOPK_PLAN_INDIRECT_GEMV_E512_F32_KERNEL, MOE_SCAN_4B_E512_KERNEL,
+    MOE_SCAN_E512_KERNEL,
 };
 use super::relpos_prefill::{
     encode_moe_gather_x_half, encode_relpos_paged_attention_mma_gqa_bq8_batched,
@@ -139,6 +142,8 @@ pub const MOE_GEMV_W2_Q4_HW2_BF16_R16_KERNEL: &str = "moe_gemv_w2_q4_hw2_bf16_r1
 pub const MOE_GEMV_W13_SITU_Q4_MMA_R8_KERNEL: &str = "moe_gemv_w13_situ_q4_mma_r8";
 /// Hybrid half-warp + `simdgroup_half8x8` MMA (`32` cols/TG) Q4G64 `w2` BF16 `expert_y` (`M <= 8`).
 pub const MOE_GEMV_W2_Q4_MMA_BF16_R8_KERNEL: &str = "moe_gemv_w2_q4_mma_bf16_r8";
+/// Quarter-warp (`16` cols/TG, coalesced `uint4`) Q4G64 `w2` BF16 `expert_y` indirect GEMV (`M <= 8`).
+pub const MOE_GEMV_W2_Q4_QW_BF16_R8_KERNEL: &str = "moe_gemv_w2_q4_qw_bf16_r8";
 /// Unpadded `[0..count)` `FP32 -> BF16` copy kernel.
 pub const COPY_F32_TO_BF16_VEC4_KERNEL: &str = "copy_f32_to_bf16_vec4";
 /// Unpadded `[0..count)` `BF16 -> BF16` copy kernel.
@@ -669,23 +674,55 @@ fn validate_moe_weights_common(
 }
 
 fn activation_raw(act: MoeActivationKind) -> Result<(u32, f32, f32), GpuError> {
-    match act {
-        MoeActivationKind::SwiGlu => Ok((0, 1.0, 1.0)),
-        MoeActivationKind::Situ {
-            gate_softcap,
-            up_softcap,
-        } => {
-            if !gate_softcap.is_finite()
-                || gate_softcap <= 0.0
-                || !up_softcap.is_finite()
-                || up_softcap <= 0.0
-            {
-                return Err(GpuError::Encode(
-                    "SITU softcaps must be finite and strictly positive".into(),
-                ));
-            }
-            Ok((1, gate_softcap, up_softcap))
-        }
+    act.as_raw()
+}
+
+fn validate_moe_expert_count(num_experts: usize, label: &str) -> Result<(), GpuError> {
+    if num_experts == 0 || num_experts > MAX_MOE_EXPERTS {
+        return Err(GpuError::Encode(format!(
+            "{label} requires num_experts in 1..={MAX_MOE_EXPERTS}, got {num_experts}"
+        )));
+    }
+    Ok(())
+}
+
+fn moe_plan_indirect_gemv_kernel(num_experts: usize) -> (&'static str, usize) {
+    if num_experts <= MAX_MOE_EXPERTS_BASE {
+        ("moe_plan_indirect_gemv", 256)
+    } else {
+        (MOE_PLAN_INDIRECT_GEMV_E512_KERNEL, 512)
+    }
+}
+
+fn moe_route_plan_indirect_gemv_kernel(num_experts: usize) -> (&'static str, usize) {
+    if num_experts <= MAX_MOE_EXPERTS_BASE {
+        (MOE_ROUTE_TOPK_PLAN_INDIRECT_GEMV_F32_KERNEL, 256)
+    } else {
+        (MOE_ROUTE_TOPK_PLAN_INDIRECT_GEMV_E512_F32_KERNEL, 512)
+    }
+}
+
+fn moe_scan_3b_kernel(num_experts: usize) -> (&'static str, usize) {
+    if num_experts <= MAX_MOE_EXPERTS_BASE {
+        ("moe_scan_and_emit_buckets", 256)
+    } else {
+        (MOE_SCAN_E512_KERNEL, 512)
+    }
+}
+
+fn moe_scan_4b_kernel(num_experts: usize) -> (&'static str, usize) {
+    if num_experts <= MAX_MOE_EXPERTS_BASE {
+        (MOE_SCAN_4B_KERNEL, 256)
+    } else {
+        (MOE_SCAN_4B_E512_KERNEL, 512)
+    }
+}
+
+fn moe_plan_4b_small_kernel(num_experts: usize) -> (&'static str, usize) {
+    if num_experts <= MAX_MOE_EXPERTS_BASE {
+        (MOE_PLAN_TENSOR_4B_SMALL_KERNEL, 256)
+    } else {
+        (MOE_PLAN_TENSOR_4B_SMALL_E512_KERNEL, 512)
     }
 }
 
@@ -775,6 +812,16 @@ pub fn encode_moe_indirect_gemv_with_epilogue(
     )
 }
 
+fn should_use_q4_w2_qw_r8(encoder: &Encoder<'_>, both_q4_fast: bool, num_tokens: usize) -> bool {
+    both_q4_fast
+        && (2..=8).contains(&num_tokens)
+        && !encoder.device.supports_moe_tensor_gemm()
+        && encoder
+            .device
+            .pipelines
+            .contains_key(MOE_GEMV_W2_Q4_QW_BF16_R8_KERNEL)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_moe_indirect_gemv_impl(
     encoder: &Encoder<'_>,
@@ -797,6 +844,7 @@ fn encode_moe_indirect_gemv_impl(
             "encode_moe_indirect_gemv_with_epilogue requires 1..={MAX_MOE_INDIRECT_GEMV_TOKENS} tokens, got {num_tokens}"
         )));
     }
+    validate_moe_expert_count(num_experts, "encode_moe_indirect_gemv_with_epilogue")?;
     check_buf_bytes(
         x,
         checked_f32_bytes(num_tokens, hidden_size, "MoE GEMV x")?,
@@ -834,6 +882,7 @@ fn encode_moe_indirect_gemv_impl(
     let max_tile_tokens: u32 = if chunk_m8 { 8 } else { 0 };
     let w13_use_m1 = num_tokens == 1 && matches!(w13, MoeExpertWeights::Affine { .. });
     let w13_use_c2_r16 = both_q4_fast && num_tokens > 8 && !chunk_m8;
+    let use_q4_w2_qw_r8 = should_use_q4_w2_qw_r8(encoder, both_q4_fast, num_tokens);
     let w2_use_m1 =
         !both_q4_fast && num_tokens == 1 && matches!(w2, MoeExpertWeights::Affine { .. });
     let w13_gx = if w13_use_c2_r16 || w13_use_m1 {
@@ -881,11 +930,8 @@ fn encode_moe_indirect_gemv_impl(
             }
             None => (router.logits, 0u32),
         };
-        if encoder
-            .device
-            .pipelines
-            .contains_key(MOE_ROUTE_TOPK_PLAN_INDIRECT_GEMV_F32_KERNEL)
-        {
+        let (fused_kernel, fused_threads) = moe_route_plan_indirect_gemv_kernel(num_experts);
+        if encoder.device.pipelines.contains_key(fused_kernel) {
             let mut rp = Vec::with_capacity(48);
             push_u32(&mut rp, num_tokens as u32);
             push_u32(&mut rp, num_experts as u32);
@@ -917,12 +963,7 @@ fn encode_moe_indirect_gemv_impl(
             encoder.bind(8, &ws.assign_to_grouped);
             encoder.bind(9, &ws.indirect_args);
             encoder.set_bytes(10, &rp);
-            encoder.dispatch_threadgroups(
-                MOE_ROUTE_TOPK_PLAN_INDIRECT_GEMV_F32_KERNEL,
-                1,
-                1,
-                256,
-            )?;
+            encoder.dispatch_threadgroups(fused_kernel, 1, 1, fused_threads)?;
         } else {
             super::loop_ops::encode_moe_route_topk(
                 encoder,
@@ -955,7 +996,8 @@ fn encode_moe_indirect_gemv_impl(
             encoder.bind(6, &ws.assign_to_grouped);
             encoder.bind(7, &ws.indirect_args);
             encoder.set_bytes(8, &plan_params);
-            encoder.dispatch_threadgroups("moe_plan_indirect_gemv", 1, 1, 256)?;
+            let (plan_kernel, plan_threads) = moe_plan_indirect_gemv_kernel(num_experts);
+            encoder.dispatch_threadgroups(plan_kernel, 1, 1, plan_threads)?;
         }
     } else {
         let mut plan_params = Vec::with_capacity(32);
@@ -977,7 +1019,8 @@ fn encode_moe_indirect_gemv_impl(
         encoder.bind(6, &ws.assign_to_grouped);
         encoder.bind(7, &ws.indirect_args);
         encoder.set_bytes(8, &plan_params);
-        encoder.dispatch_threadgroups("moe_plan_indirect_gemv", 1, 1, 256)?;
+        let (plan_kernel, plan_threads) = moe_plan_indirect_gemv_kernel(num_experts);
+        encoder.dispatch_threadgroups(plan_kernel, 1, 1, plan_threads)?;
     }
 
     let mut exec_params = Vec::with_capacity(32);
@@ -1084,6 +1127,7 @@ fn encode_moe_indirect_gemv_impl(
                 }
             } else if num_tokens <= 8 || chunk_m8 {
                 match bits {
+                    4 if use_q4_w2_qw_r8 => MOE_GEMV_W2_Q4_QW_BF16_R8_KERNEL,
                     4 if both_q4_fast => MOE_GEMV_W2_Q4_HW2_BF16_R8_KERNEL,
                     4 => "moe_gemv_w2_q4_m8",
                     5 => "moe_gemv_w2_q5_m8",
@@ -1177,6 +1221,7 @@ pub fn encode_moe_bucketed_gemm_with_epilogue(
             ws.max_tokens()
         )));
     }
+    validate_moe_expert_count(num_experts, "encode_moe_bucketed_gemm_with_epilogue")?;
     check_buf_bytes(
         x,
         checked_f32_bytes(num_tokens, hidden_size, "MoE GEMM x")?,
@@ -1226,7 +1271,8 @@ pub fn encode_moe_bucketed_gemm_with_epilogue(
     encoder.bind(4, &ws.tiles_16);
     encoder.bind(5, &ws.indirect_args);
     encoder.set_bytes(6, &plan_params);
-    encoder.dispatch_threadgroups("moe_scan_and_emit_buckets", 1, 1, 256)?;
+    let (scan_kernel, scan_threads) = moe_scan_3b_kernel(num_experts);
+    encoder.dispatch_threadgroups(scan_kernel, 1, 1, scan_threads)?;
 
     encoder.bind(0, &ws.topk_ids);
     encoder.bind(1, &ws.topk_weights);
@@ -1531,6 +1577,7 @@ fn encode_moe_bucketed_gemm_tensor_inner(
             ws.max_tokens()
         )));
     }
+    validate_moe_expert_count(num_experts, "encode_moe_bucketed_gemm_tensor_with_epilogue")?;
     let total_assign = num_tokens
         .checked_mul(top_k)
         .ok_or_else(|| GpuError::Encode("total_assign overflow".into()))?;
@@ -1615,7 +1662,8 @@ fn encode_moe_bucketed_gemm_tensor_inner(
         encoder.bind(10, &ws.indirect_args);
         encoder.bind(11, &scratch.indirect_args_128);
         encoder.set_bytes(12, &plan_params);
-        encoder.dispatch_threadgroups(MOE_PLAN_TENSOR_4B_SMALL_KERNEL, 1, 1, 256)?;
+        let (small_kernel, small_threads) = moe_plan_4b_small_kernel(num_experts);
+        encoder.dispatch_threadgroups(small_kernel, 1, 1, small_threads)?;
     } else {
         encoder.bind(0, &ws.topk_ids);
         encoder.bind(1, &ws.expert_counts);
@@ -1631,7 +1679,8 @@ fn encode_moe_bucketed_gemm_tensor_inner(
         encoder.bind(6, &ws.indirect_args);
         encoder.bind(7, &scratch.indirect_args_128);
         encoder.set_bytes(8, &plan_params);
-        encoder.dispatch_threadgroups(MOE_SCAN_4B_KERNEL, 1, 1, 256)?;
+        let (scan_kernel, scan_threads) = moe_scan_4b_kernel(num_experts);
+        encoder.dispatch_threadgroups(scan_kernel, 1, 1, scan_threads)?;
 
         encoder.bind(0, &ws.topk_ids);
         encoder.bind(1, &ws.topk_weights);
@@ -2000,6 +2049,10 @@ pub fn encode_moe_bucketed_gemm_tensor_w4a8_with_epilogue(
             ws.max_tokens().min(scratch.max_tokens())
         )));
     }
+    validate_moe_expert_count(
+        num_experts,
+        "encode_moe_bucketed_gemm_tensor_w4a8_with_epilogue",
+    )?;
     let total_assign = num_tokens
         .checked_mul(top_k)
         .ok_or_else(|| GpuError::Encode("total_assign overflow".into()))?;
@@ -2092,7 +2145,8 @@ pub fn encode_moe_bucketed_gemm_tensor_w4a8_with_epilogue(
         encoder.bind(10, &ws.indirect_args);
         encoder.bind(11, &scratch.indirect_args_128);
         encoder.set_bytes(12, &plan_params);
-        encoder.dispatch_threadgroups(MOE_PLAN_TENSOR_4B_SMALL_KERNEL, 1, 1, 256)?;
+        let (small_kernel, small_threads) = moe_plan_4b_small_kernel(num_experts);
+        encoder.dispatch_threadgroups(small_kernel, 1, 1, small_threads)?;
     } else {
         encoder.bind(0, &ws.topk_ids);
         encoder.bind(1, &ws.expert_counts);
@@ -2108,7 +2162,8 @@ pub fn encode_moe_bucketed_gemm_tensor_w4a8_with_epilogue(
         encoder.bind(6, &ws.indirect_args);
         encoder.bind(7, &scratch.indirect_args_128);
         encoder.set_bytes(8, &plan_params);
-        encoder.dispatch_threadgroups(MOE_SCAN_4B_KERNEL, 1, 1, 256)?;
+        let (scan_kernel, scan_threads) = moe_scan_4b_kernel(num_experts);
+        encoder.dispatch_threadgroups(scan_kernel, 1, 1, scan_threads)?;
 
         encoder.bind(0, &ws.topk_ids);
         encoder.bind(1, &ws.topk_weights);
@@ -2393,6 +2448,7 @@ pub fn encode_moe_indirect_gemv_wave(
     let max_tile_tokens: u32 = if chunk_m8 { 8 } else { 0 };
     let w13_use_m1 = num_tokens == 1 && matches!(w13, MoeExpertWeights::Affine { .. });
     let w13_use_c2_r16 = both_q4_fast && num_tokens > 8 && !chunk_m8;
+    let use_q4_w2_qw_r8 = should_use_q4_w2_qw_r8(encoder, both_q4_fast, num_tokens);
     let w2_use_m1 =
         !both_q4_fast && num_tokens == 1 && matches!(w2, MoeExpertWeights::Affine { .. });
     let w13_gx = if w13_use_c2_r16 || w13_use_m1 {
@@ -2427,7 +2483,8 @@ pub fn encode_moe_indirect_gemv_wave(
     encoder.bind(6, &ws.assign_to_grouped);
     encoder.bind(7, &ws.indirect_args);
     encoder.set_bytes(8, &plan_params);
-    encoder.dispatch_threadgroups("moe_plan_indirect_gemv", 1, 1, 256)?;
+    let (plan_kernel, plan_threads) = moe_plan_indirect_gemv_kernel(slot_count);
+    encoder.dispatch_threadgroups(plan_kernel, 1, 1, plan_threads)?;
 
     let mut exec_params = Vec::with_capacity(32);
     push_u32(&mut exec_params, num_tokens as u32);
@@ -2533,6 +2590,7 @@ pub fn encode_moe_indirect_gemv_wave(
                 }
             } else if num_tokens <= 8 || chunk_m8 {
                 match bits {
+                    4 if use_q4_w2_qw_r8 => MOE_GEMV_W2_Q4_QW_BF16_R8_KERNEL,
                     4 if both_q4_fast => MOE_GEMV_W2_Q4_HW2_BF16_R8_KERNEL,
                     4 => "moe_gemv_w2_q4_m8",
                     5 => "moe_gemv_w2_q5_m8",
@@ -2697,7 +2755,8 @@ pub fn encode_moe_bucketed_gemm_wave(
     encoder.bind(4, &ws.tiles_16);
     encoder.bind(5, &ws.indirect_args);
     encoder.set_bytes(6, &plan_params);
-    encoder.dispatch_threadgroups("moe_scan_and_emit_buckets", 1, 1, 256)?;
+    let (scan_kernel, scan_threads) = moe_scan_3b_kernel(slot_count);
+    encoder.dispatch_threadgroups(scan_kernel, 1, 1, scan_threads)?;
 
     encoder.bind(0, topk_ids_buf);
     encoder.bind(1, &ws.topk_weights);
@@ -3022,7 +3081,8 @@ pub fn encode_moe_bucketed_gemm_tensor_wave(
         encoder.bind(10, &ws.indirect_args);
         encoder.bind(11, &scratch.indirect_args_128);
         encoder.set_bytes(12, &plan_params);
-        encoder.dispatch_threadgroups(MOE_PLAN_TENSOR_4B_SMALL_KERNEL, 1, 1, 256)?;
+        let (small_kernel, small_threads) = moe_plan_4b_small_kernel(slot_count);
+        encoder.dispatch_threadgroups(small_kernel, 1, 1, small_threads)?;
     } else {
         encoder.bind(0, topk_ids_buf);
         encoder.bind(1, &ws.expert_counts);
@@ -3038,7 +3098,8 @@ pub fn encode_moe_bucketed_gemm_tensor_wave(
         encoder.bind(6, &ws.indirect_args);
         encoder.bind(7, &scratch.indirect_args_128);
         encoder.set_bytes(8, &plan_params);
-        encoder.dispatch_threadgroups(MOE_SCAN_4B_KERNEL, 1, 1, 256)?;
+        let (scan_kernel, scan_threads) = moe_scan_4b_kernel(slot_count);
+        encoder.dispatch_threadgroups(scan_kernel, 1, 1, scan_threads)?;
 
         encoder.bind(0, topk_ids_buf);
         encoder.bind(1, &ws.topk_weights);
@@ -3493,7 +3554,8 @@ pub fn encode_moe_bucketed_gemm_tensor_w4a8_wave(
         encoder.bind(10, &ws.indirect_args);
         encoder.bind(11, &scratch.indirect_args_128);
         encoder.set_bytes(12, &plan_params);
-        encoder.dispatch_threadgroups(MOE_PLAN_TENSOR_4B_SMALL_KERNEL, 1, 1, 256)?;
+        let (small_kernel, small_threads) = moe_plan_4b_small_kernel(slot_count);
+        encoder.dispatch_threadgroups(small_kernel, 1, 1, small_threads)?;
     } else {
         encoder.bind(0, topk_ids_buf);
         encoder.bind(1, &ws.expert_counts);
@@ -3509,7 +3571,8 @@ pub fn encode_moe_bucketed_gemm_tensor_w4a8_wave(
         encoder.bind(6, &ws.indirect_args);
         encoder.bind(7, &scratch.indirect_args_128);
         encoder.set_bytes(8, &plan_params);
-        encoder.dispatch_threadgroups(MOE_SCAN_4B_KERNEL, 1, 1, 256)?;
+        let (scan_kernel, scan_threads) = moe_scan_4b_kernel(slot_count);
+        encoder.dispatch_threadgroups(scan_kernel, 1, 1, scan_threads)?;
 
         encoder.bind(0, topk_ids_buf);
         encoder.bind(1, &ws.topk_weights);
@@ -7245,6 +7308,482 @@ mod tests {
                 let t = enc.finish_timed().unwrap();
                 let ms = (t.gpu_end_seconds - t.gpu_start_seconds) * 1000.0;
                 eprintln!("[SWEEP T={tokens:4} x 48L] m128_cut={cut:10} -> {ms:6.2} ms");
+            }
+        }
+    }
+
+    #[test]
+    fn moe_512_experts_router_and_clamped_swiglu_gemv_gemm_tensor_parity() {
+        use super::super::loop_ops::{
+            encode_moe_bucketed_gemm, encode_moe_indirect_gemv, encode_moe_route_topk,
+            required_loop_ops_kernels, MOE_E512_KERNELS,
+        };
+
+        let kernels = required_loop_ops_kernels();
+        for &k in MOE_E512_KERNELS {
+            assert!(
+                kernels.contains(&k),
+                "required_loop_ops_kernels missing {k}"
+            );
+        }
+        let Ok(device) = Device::open(&kernels) else {
+            return;
+        };
+
+        let num_experts = 512usize;
+        let top_k = 16usize;
+        let d = 64usize;
+        let inter = 64usize;
+        let limit = 10.0f32;
+        let route_scale = 3.998f32;
+        let clamped_act = MoeActivationKind::ClampedSwiGlu { limit };
+
+        // Error-path validation for invalid ClampedSwiGlu limits and >512 experts.
+        assert!(MoeActivationKind::ClampedSwiGlu { limit: 0.0 }
+            .as_raw()
+            .is_err());
+        assert!(MoeActivationKind::ClampedSwiGlu { limit: -2.0 }
+            .as_raw()
+            .is_err());
+        assert!(MoeActivationKind::ClampedSwiGlu { limit: f32::NAN }
+            .as_raw()
+            .is_err());
+        assert!(MoeGroupedWorkspace::allocate(&device, 4, 513, 16, d, inter).is_err());
+
+        // Helper: deterministic PRNG and FP16 conversion for exact Q4G64 dequant reference.
+        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+        let mut next_f32 = |scale: f32| -> f32 {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            let u = rng.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            let unit = ((u >> 40) as f32) / ((1u32 << 24) as f32);
+            (unit * 2.0 - 1.0) * scale
+        };
+        let bf16_to_f32 = |bits: u16| -> f32 { f32::from_bits(u32::from(bits) << 16) };
+        let f32_to_bf16 = |val: f32| -> u16 {
+            let bits = val.to_bits();
+            let rounding = 0x7FFF + ((bits >> 16) & 1);
+            (bits.wrapping_add(rounding) >> 16) as u16
+        };
+
+        // Build deterministic Q4G64 weights (BF16 scales/biases) for all 512 experts with large scale on w13
+        // so silu(gate) > 10.0 and |up| > 10.0 trigger ClampedSwiGlu on every token!
+        let make_q4_weights = |out_f: usize, in_f: usize, scale_amp: f32, seed_xor: u64| {
+            let groups = in_f / 64;
+            let total_rows = num_experts * out_f;
+            let mut packed = vec![0u32; total_rows * groups * 8];
+            let mut scales_u16 = vec![0u16; total_rows * groups];
+            let mut biases_u16 = vec![0u16; total_rows * groups];
+            let mut dequant = vec![0.0f64; total_rows * in_f];
+            let mut st = seed_xor ^ 0xA5A5_5A5A_1357_2468u64;
+            for r in 0..total_rows {
+                for g in 0..groups {
+                    st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    let sc_raw = scale_amp * (0.5 + (((st >> 32) & 0xFF) as f32) / 255.0);
+                    let sc_b = f32_to_bf16(sc_raw);
+                    let bi_b = f32_to_bf16(-7.5 * sc_raw);
+                    scales_u16[r * groups + g] = sc_b;
+                    biases_u16[r * groups + g] = bi_b;
+                    let sc = f64::from(bf16_to_f32(sc_b));
+                    let bi = f64::from(bf16_to_f32(bi_b));
+                    for w in 0..8 {
+                        st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        let word = (st >> 16) as u32;
+                        packed[(r * groups + g) * 8 + w] = word;
+                        for n in 0..8 {
+                            let q = ((word >> (n * 4)) & 0xF) as f64;
+                            dequant[r * in_f + g * 64 + w * 8 + n] = q * sc + bi;
+                        }
+                    }
+                }
+            }
+            let p_bytes: Vec<u8> = packed.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let s_bytes: Vec<u8> = scales_u16.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let b_bytes: Vec<u8> = biases_u16.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let mut bp = device.buffer(p_bytes.len()).unwrap();
+            let mut bs = device.buffer(s_bytes.len()).unwrap();
+            let mut bb = device.buffer(b_bytes.len()).unwrap();
+            bp.write_bytes(&p_bytes).unwrap();
+            bs.write_bytes(&s_bytes).unwrap();
+            bb.write_bytes(&b_bytes).unwrap();
+            (bp, bs, bb, dequant)
+        };
+
+        // Large w13 scale (0.35) pushes dot products past +-25 so clamping at 10.0 is heavily active.
+        let (w13_p, w13_s, w13_b, w13_ref) = make_q4_weights(2 * inter, d, 0.35, 0x11);
+        let (w2_p, w2_s, w2_b, w2_ref) = make_q4_weights(d, inter, 0.04, 0x22);
+        let w13 = MoeExpertWeights::Affine {
+            bits: 4,
+            packed: &w13_p,
+            scales: &w13_s,
+            biases: &w13_b,
+        };
+        let w2 = MoeExpertWeights::Affine {
+            bits: 4,
+            packed: &w2_p,
+            scales: &w2_s,
+            biases: &w2_b,
+        };
+
+        let max_t = 140usize; // exercises > 128 (3-pass hist + scan_4b_e512 + place) and <= 128 (plan_4b_small_e512)
+        let ws =
+            MoeGroupedWorkspace::allocate(&device, max_t, num_experts, top_k, d, inter).unwrap();
+        let scratch =
+            MoeTensorPrefillScratch::allocate_with_inter(&device, max_t, top_k, d, inter).unwrap();
+
+        let bias_host: Vec<f32> = (0..num_experts).map(|_| next_f32(0.15)).collect();
+        let bias_buf = buf_f32(&device, &bias_host);
+
+        // FP64 reference router + MoE forward (supports clamped and unclamped SwiGLU).
+        let cpu_route_and_moe = |x_host: &[f32],
+                                 logits_host: &[f32],
+                                 tokens: usize,
+                                 scoring: MoeScoringKind,
+                                 clamp_lim: Option<f64>|
+         -> (Vec<u32>, Vec<f32>, Vec<f32>) {
+            let mut ids = Vec::with_capacity(tokens * top_k);
+            let mut wts = Vec::with_capacity(tokens * top_k);
+            let mut out = vec![0.0f32; tokens * d];
+            for tok in 0..tokens {
+                let row = &logits_host[tok * num_experts..(tok + 1) * num_experts];
+                let probs: Vec<f64> = match scoring {
+                    MoeScoringKind::Sigmoid => row
+                        .iter()
+                        .map(|&z| 1.0 / (1.0 + (-f64::from(z)).exp()))
+                        .collect(),
+                    MoeScoringKind::Softmax => {
+                        let m = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let exps: Vec<f64> =
+                            row.iter().map(|&z| (f64::from(z - m)).exp()).collect();
+                        let s: f64 = exps.iter().sum();
+                        exps.into_iter().map(|e| e / s).collect()
+                    }
+                };
+                let mut pairs: Vec<(usize, f64, f64)> = probs
+                    .iter()
+                    .enumerate()
+                    .map(|(e, &p)| (e, p + f64::from(bias_host[e]), p))
+                    .collect();
+                pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let chosen = &pairs[..top_k];
+                let wsum: f64 = chosen.iter().map(|c| c.2).sum();
+                let sc = f64::from(route_scale) / wsum.max(1e-20);
+
+                let mut tok_acc = vec![0.0f64; d];
+                for &(eid, _, pr) in chosen {
+                    let wt = pr * sc;
+                    ids.push(eid as u32);
+                    wts.push(wt as f32);
+                    let mut h = vec![0.0f64; inter];
+                    for (c, hc) in h.iter_mut().enumerate() {
+                        let rg = (eid * 2 * inter + 2 * c) * d;
+                        let ru = rg + d;
+                        let mut g_acc = 0.0f64;
+                        let mut u_acc = 0.0f64;
+                        for k in 0..d {
+                            let xv = f64::from(x_host[tok * d + k]);
+                            g_acc += xv * w13_ref[rg + k];
+                            u_acc += xv * w13_ref[ru + k];
+                        }
+                        let silu = g_acc / (1.0 + (-g_acc).exp());
+                        *hc = match clamp_lim {
+                            Some(lim) => silu.min(lim) * u_acc.clamp(-lim, lim),
+                            None => silu * u_acc,
+                        };
+                    }
+                    for (col, acc_col) in tok_acc.iter_mut().enumerate() {
+                        let r2 = (eid * d + col) * inter;
+                        let mut acc = 0.0f64;
+                        for (k, &hk) in h.iter().enumerate() {
+                            acc += hk * w2_ref[r2 + k];
+                        }
+                        *acc_col += acc * wt;
+                    }
+                }
+                for col in 0..d {
+                    out[tok * d + col] = tok_acc[col] as f32;
+                }
+            }
+            (ids, wts, out)
+        };
+
+        // 1. Router exact parity on E=512, top_k=16 (Sigmoid + Softmax, including explicit ties > 256).
+        for scoring in [MoeScoringKind::Sigmoid, MoeScoringKind::Softmax] {
+            let t_r = 5usize;
+            let mut logits_host: Vec<f32> = (0..t_r * num_experts).map(|_| next_f32(2.5)).collect();
+            // Inject explicit tie among high expert IDs (300, 412, 511) on token 0 to check deterministic tie-break.
+            logits_host[300] = 9.0;
+            logits_host[412] = 9.0;
+            logits_host[511] = 9.0;
+            let logits_buf = buf_f32(&device, &logits_host);
+            let enc = device.encode().unwrap();
+            encode_moe_route_topk(
+                &enc,
+                &logits_buf,
+                Some(&bias_buf),
+                &ws.topk_ids,
+                &ws.topk_weights,
+                t_r,
+                num_experts,
+                top_k,
+                scoring,
+                route_scale,
+                true,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            let (exp_ids, exp_wts, _) =
+                cpu_route_and_moe(&vec![0.0; t_r * d], &logits_host, t_r, scoring, Some(10.0));
+            let got_ids = ws.topk_ids.read_u32().unwrap();
+            let got_wts = ws.topk_weights.read_f32().unwrap();
+            assert_eq!(
+                &got_ids[..t_r * top_k],
+                &exp_ids[..],
+                "512-expert router topk_ids mismatch ({scoring:?})"
+            );
+            let max_w_diff = got_wts[..t_r * top_k]
+                .iter()
+                .zip(exp_wts.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_w_diff < 1e-5,
+                "512-expert router weights mismatch max_diff={max_w_diff} ({scoring:?})"
+            );
+            // Verify high experts (> 256) were genuinely selected.
+            assert!(
+                exp_ids.iter().any(|&e| e >= 256),
+                "test fixture must select experts >= 256"
+            );
+        }
+
+        let check_parity = |got: &[f32],
+                            reference: &[f32],
+                            max_rel_l2: f64,
+                            min_cos: f64,
+                            label: &str| {
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            let mut err_sq = 0.0f64;
+            let mut max_abs = 0.0f64;
+            for (&a, &b) in got.iter().zip(reference.iter()) {
+                let af = f64::from(a);
+                let bf = f64::from(b);
+                dot += af * bf;
+                na += af * af;
+                nb += bf * bf;
+                let diff = (af - bf).abs();
+                err_sq += diff * diff;
+                max_abs = max_abs.max(diff);
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt());
+            let rel_l2 = err_sq.sqrt() / nb.sqrt().max(1e-12);
+            assert!(
+                    rel_l2 <= max_rel_l2 && cos >= min_cos,
+                    "{label}: rel_l2={rel_l2:.6} max_abs={max_abs:.6} cos={cos:.6} (max_rel_l2={max_rel_l2}, min_cos={min_cos})"
+                );
+        };
+
+        // 2. Decode/small-batch GEMV (M = 1, 5, 13): both fused router+plan_e512 and separate plan_e512.
+        for &tokens in &[1usize, 5usize, 13usize] {
+            let x_host: Vec<f32> = (0..tokens * d).map(|_| next_f32(3.0)).collect();
+            let logits_host: Vec<f32> = (0..tokens * num_experts).map(|_| next_f32(2.0)).collect();
+            let x_buf = buf_f32(&device, &x_host);
+            let logits_buf = buf_f32(&device, &logits_host);
+            let (_, _, ref_clamped) = cpu_route_and_moe(
+                &x_host,
+                &logits_host,
+                tokens,
+                MoeScoringKind::Sigmoid,
+                Some(f64::from(limit)),
+            );
+            let (_, _, ref_unclamped) =
+                cpu_route_and_moe(&x_host, &logits_host, tokens, MoeScoringKind::Sigmoid, None);
+            // Confirm clamp is actively exercised on this fixture!
+            let clamp_delta = ref_clamped
+                .iter()
+                .zip(ref_unclamped.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                clamp_delta > 1.0,
+                "fixture must exercise ClampedSwiGlu clamping (delta={clamp_delta})"
+            );
+
+            // 2a. Fused router + plan_e512 + indirect GEMV (both_q4_fast writes BF16 expert_y).
+            let out_fused = device.buffer(tokens * d * 4).unwrap();
+            let enc = device.encode().unwrap();
+            encode_moe_route_and_indirect_gemv_with_epilogue(
+                &enc,
+                &logits_buf,
+                Some(&bias_buf),
+                MoeScoringKind::Sigmoid,
+                route_scale,
+                true,
+                &x_buf,
+                w13,
+                w2,
+                &ws,
+                tokens,
+                num_experts,
+                top_k,
+                d,
+                inter,
+                clamped_act,
+                MoeCombineEpilogue::PlainOut(&out_fused),
+            )
+            .unwrap();
+            enc.finish().unwrap();
+            let got_fused = out_fused.read_f32().unwrap();
+            check_parity(
+                &got_fused,
+                &ref_clamped,
+                5.0e-3,
+                0.9999,
+                &format!("E=512 fused GEMV ClampedSwiGlu M={tokens}"),
+            );
+            // Negative control: unclamped SwiGLU reference must NOT pass tolerance!
+            let unclamped_diff = got_fused
+                .iter()
+                .zip(ref_unclamped.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(unclamped_diff > 1.0, "negative control failed");
+
+            // 2b. Standalone `encode_moe_indirect_gemv` (FP32 expert_y, exercises `moe_plan_indirect_gemv_e512`).
+            let out_plain = device.buffer(tokens * d * 4).unwrap();
+            let enc = device.encode().unwrap();
+            encode_moe_indirect_gemv(&enc, &x_buf, w13, w2, &ws, &out_plain, tokens, clamped_act)
+                .unwrap();
+            enc.finish().unwrap();
+            let got_plain = out_plain.read_f32().unwrap();
+            check_parity(
+                &got_plain,
+                &ref_clamped,
+                5.0e-5,
+                0.999_999,
+                &format!("E=512 plain FP32 GEMV ClampedSwiGlu M={tokens}"),
+            );
+        }
+
+        // 3. Prefill Bucketed GEMM (M = 24 <= 128 AND M = 140 > 128):
+        //    - Universal half8x8 (`moe_scan_and_emit_buckets_e512`)
+        //    - Apple10 TensorOps FP16 (`moe_plan_tensor_4b_small_e512` at M=24 & `moe_scan_and_emit_buckets_4b_e512` at M=140)
+        //    - Apple10 TensorOps W4A8 (`nn_tensor_eval_pair` ClampedSwiGlu)
+        for &tokens in &[24usize, 140usize] {
+            let x_host: Vec<f32> = (0..tokens * d).map(|_| next_f32(3.0)).collect();
+            let logits_host: Vec<f32> = (0..tokens * num_experts).map(|_| next_f32(2.0)).collect();
+            let x_buf = buf_f32(&device, &x_host);
+            let logits_buf = buf_f32(&device, &logits_host);
+            let (_, _, ref_clamped) = cpu_route_and_moe(
+                &x_host,
+                &logits_host,
+                tokens,
+                MoeScoringKind::Sigmoid,
+                Some(f64::from(limit)),
+            );
+
+            let enc = device.encode().unwrap();
+            encode_moe_route_topk(
+                &enc,
+                &logits_buf,
+                Some(&bias_buf),
+                &ws.topk_ids,
+                &ws.topk_weights,
+                tokens,
+                num_experts,
+                top_k,
+                MoeScoringKind::Sigmoid,
+                route_scale,
+                true,
+            )
+            .unwrap();
+            let out_gemm = device.buffer(tokens * d * 4).unwrap();
+            encode_moe_bucketed_gemm(&enc, &x_buf, w13, w2, &ws, &out_gemm, tokens, clamped_act)
+                .unwrap();
+            enc.finish().unwrap();
+            let got_gemm = out_gemm.read_f32().unwrap();
+            check_parity(
+                &got_gemm,
+                &ref_clamped,
+                5.0e-3,
+                0.9999,
+                &format!("E=512 half8x8 GEMM ClampedSwiGlu M={tokens}"),
+            );
+            // Negative control: unclamped SwiGLU reference must NOT pass GEMM tolerance.
+            let (_, _, ref_unclamped_gemm) =
+                cpu_route_and_moe(&x_host, &logits_host, tokens, MoeScoringKind::Sigmoid, None);
+            let unclamped_gemm_diff = got_gemm
+                .iter()
+                .zip(ref_unclamped_gemm.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                unclamped_gemm_diff > 1.0,
+                "GEMM negative control failed (diff={unclamped_gemm_diff})"
+            );
+
+            if device.supports_moe_tensor_gemm() {
+                let out_tensor = device.buffer(tokens * d * 4).unwrap();
+                let enc = device.encode().unwrap();
+                encode_moe_bucketed_gemm_tensor_with_epilogue(
+                    &enc,
+                    &x_buf,
+                    w13,
+                    w2,
+                    &ws,
+                    &scratch,
+                    tokens,
+                    num_experts,
+                    top_k,
+                    d,
+                    inter,
+                    clamped_act,
+                    MoeCombineEpilogue::PlainOut(&out_tensor),
+                )
+                .unwrap();
+                enc.finish().unwrap();
+                let got_tensor = out_tensor.read_f32().unwrap();
+                check_parity(
+                    &got_tensor,
+                    &ref_clamped,
+                    5.0e-3,
+                    0.9999,
+                    &format!("E=512 TensorOps FP16 GEMM ClampedSwiGlu M={tokens}"),
+                );
+
+                if device.supports_w4a8_tensor_matmul() {
+                    let out_w4a8 = device.buffer(tokens * d * 4).unwrap();
+                    let enc = device.encode().unwrap();
+                    encode_moe_bucketed_gemm_tensor_w4a8_with_epilogue(
+                        &enc,
+                        &x_buf,
+                        w13,
+                        w2,
+                        &ws,
+                        &scratch,
+                        tokens,
+                        num_experts,
+                        top_k,
+                        d,
+                        inter,
+                        clamped_act,
+                        MoeCombineEpilogue::PlainOut(&out_w4a8),
+                    )
+                    .unwrap();
+                    enc.finish().unwrap();
+                    let got_w4a8 = out_w4a8.read_f32().unwrap();
+                    check_parity(
+                        &got_w4a8,
+                        &ref_clamped,
+                        6.0e-2,
+                        0.995,
+                        &format!("E=512 TensorOps W4A8 GEMM ClampedSwiGlu M={tokens}"),
+                    );
+                }
             }
         }
     }

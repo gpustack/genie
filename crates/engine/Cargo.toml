@@ -30,6 +30,7 @@ required-features = ["acceptance"]
 # them on the execution thread and never moves them off it.
 qwen3_5 = { path = "../models/qwen3_5" }
 inkling2 = { path = "../models/inkling2" }
+hy4_flash = { path = "../models/hy4_flash", default-features = false }
 # The visual front end. Decoding, geometry and the position table live here;
 # the tower that executes a plan is model logic and stays in `qwen3_5`. The
 # engine depends on both, so the graph stays acyclic and the seam is plain data.

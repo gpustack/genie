@@ -63,6 +63,8 @@ pub struct Shared {
     pub created: u64,
     pub engine: Arc<dyn Engine>,
     pub limits: Limits,
+    /// Native output format emitted by the served model's chat template.
+    pub output_format: parsers::OutputFormat,
     /// Set once shutdown starts; handlers stop admitting work and the
     /// producer stops pulling.
     pub shutdown: AtomicBool,
@@ -79,15 +81,23 @@ impl Shared {
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_secs())
             .unwrap_or(0);
+        let output_format = engine.output_format();
         Self {
             model_id,
             created,
             engine,
             limits,
+            output_format,
             shutdown: AtomicBool::new(false),
             active: Mutex::new(Vec::new()),
             keep_alive_us: AtomicU64::new(DEFAULT_KEEP_ALIVE_INTERVAL.as_micros() as u64),
         }
+    }
+
+    /// Override the native output parser format (for tests or custom adapters).
+    pub fn with_output_format(mut self, output_format: parsers::OutputFormat) -> Self {
+        self.output_format = output_format;
+        self
     }
 
     /// Configure the SSE keep-alive interval (for tests or custom deployments).
@@ -181,22 +191,40 @@ async fn model_by_id(
     json_response(StatusCode::OK, body)
 }
 
+fn request_starts_in_thinking(params: &GenerateParams) -> bool {
+    params.enable_thinking != Some(false)
+        && !matches!(
+            params.reasoning_effort.as_deref(),
+            Some("no_think" | "none")
+        )
+}
+
 async fn chat(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
     if shared.shutdown.load(Ordering::SeqCst) {
         return error_response(&ApiError::shutting_down());
     }
-    let request = match protocol::parse_chat_request(&body, &shared.model_id, &shared.limits) {
+    let request = match protocol::parse_chat_request_for_format(
+        &body,
+        &shared.model_id,
+        &shared.limits,
+        shared.output_format,
+    ) {
         Ok(request) => request,
         Err(error) => return error_response(&error),
     };
     let wants_stream = request.stream;
+    let include_usage = request
+        .stream_options
+        .and_then(|opts| opts.include_usage)
+        .unwrap_or(true);
     let filtered_tools = request.filtered_tools();
     let choice = request.tool_choice.clone();
     let params = request.into_generate();
     // The template treats an unset thinking switch as enabled, and its
-    // generation prompt then opens `<think>` — so the output starts in
-    // reasoning exactly when the resolved switch is not explicitly off.
-    let starts_in_thinking = params.enable_thinking != Some(false);
+    // generation prompt then opens `<think>` / `<think:opensource>` — so the
+    // output starts in reasoning when neither `enable_thinking` nor
+    // `reasoning_effort` explicitly disables thinking.
+    let starts_in_thinking = request_starts_in_thinking(&params);
 
     let (receiver, cancel) = match start_generation(
         &shared,
@@ -220,7 +248,7 @@ async fn chat(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
     let keep_alive = shared.keep_alive_interval();
 
     if wants_stream {
-        chat_streaming_response(receiver, render, cancel, keep_alive)
+        chat_streaming_response(receiver, render, include_usage, cancel, keep_alive)
     } else {
         chat_collected_response(receiver, render).await
     }
@@ -239,7 +267,7 @@ async fn messages(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
     let filtered_tools = request.filtered_tools();
     let choice = request.tool_choice.clone();
     let params = request.into_generate();
-    let starts_in_thinking = params.enable_thinking != Some(false);
+    let starts_in_thinking = request_starts_in_thinking(&params);
 
     let (receiver, cancel) = match start_generation(
         &shared,
@@ -312,7 +340,7 @@ async fn responses_handler(State(shared): State<Arc<Shared>>, body: Bytes) -> Re
     let filtered_tools = request.filtered_tools();
     let choice = request.tool_choice.clone();
     let params = request.into_generate();
-    let starts_in_thinking = params.enable_thinking != Some(false);
+    let starts_in_thinking = request_starts_in_thinking(&params);
 
     let (receiver, cancel) = match start_generation(
         &shared,
@@ -570,7 +598,7 @@ async fn start_generation(
     let assembler = Assembler::new(
         filtered_tools,
         choice,
-        parsers::parser_for_current_model(starts_in_thinking),
+        parsers::parser_for_format(shared.output_format, starts_in_thinking),
     );
     let producer_cancel = cancel.clone();
     let producer_timer = timer.clone();
@@ -985,6 +1013,7 @@ async fn chat_collected_response(
 
 struct ChatSseState {
     render: Render,
+    include_usage: bool,
 }
 
 impl SseMapper for ChatSseState {
@@ -1036,7 +1065,7 @@ impl SseMapper for ChatSseState {
                 &self.render.model,
                 serde_json::json!({}),
                 Some(stop),
-                Some(&usage),
+                self.include_usage.then_some(&usage),
                 Some(&timings),
             ),
             StreamItem::Failed { code, message, .. } => protocol::stream_error_json(&message, code),
@@ -1053,11 +1082,18 @@ impl SseMapper for ChatSseState {
 fn chat_streaming_response(
     receiver: tokio::sync::mpsc::Receiver<StreamItem>,
     render: Render,
+    include_usage: bool,
     cancel: CancelToken,
     keep_alive: Duration,
 ) -> Response {
     sse_keep_alive_response(
-        SseAdapter::new(receiver, ChatSseState { render }),
+        SseAdapter::new(
+            receiver,
+            ChatSseState {
+                render,
+                include_usage,
+            },
+        ),
         cancel,
         keep_alive,
     )

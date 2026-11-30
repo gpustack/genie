@@ -12,6 +12,7 @@ engine = { path = "../engine" }
 metal = { path = "../metal" }
 qwen3_5 = { path = "../models/qwen3_5" }
 inkling2 = { path = "../models/inkling2" }
+hy4_flash = { path = "../models/hy4_flash", default-features = false }
 dflash2 = { path = "../models/dflash2" }
 sampling = { path = "../sampling" }
 spec = { path = "../spec" }

@@ -187,13 +187,13 @@ text {
   <text class="sub" x="340" y="240">Zero-Copy KV &amp; Vision</text>
   <text class="sub" x="340" y="258">UMA Hot · SSD Cold</text>
 
-  <!-- 3. DFlash2 & Vision -->
+  <!-- 3. Speculative & Vision -->
   <rect x="594" y="186" width="252" height="90" rx="11" fill="var(--surface-muted)" stroke="var(--stroke)" stroke-width="1"/>
   <g fill="none" stroke="var(--amber)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
     <path d="M616 203 L610 211 H615 L613.5 218 L621 209 H616 Z"/>
   </g>
-  <text class="title" x="632" y="214">DFlash2 &amp; Vision</text>
-  <text class="sub" x="610" y="240">Multi-Lane Speculation</text>
+  <text class="title" x="632" y="214">Speculative &amp; Vision</text>
+  <text class="sub" x="610" y="240">Multi-Lane DFlash2 · DFly2</text>
   <text class="sub" x="610" y="258">Native Metal ViT · MoE</text>
 </g>
 

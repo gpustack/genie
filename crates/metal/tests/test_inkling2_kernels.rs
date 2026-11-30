@@ -136,7 +136,7 @@ fn sidecars_and_metallib_entries_register_all_loop_ops_and_moe_kernels() {
         }
     }
     assert_eq!(LOOP_OPS_KERNELS.len(), 61);
-    assert_eq!(MOE_GROUPED_KERNEL_FUNCTIONS.len(), 87);
+    assert_eq!(MOE_GROUPED_KERNEL_FUNCTIONS.len(), 88);
     let req = required_loop_ops_kernels();
     for k in [
         "moe_scatter_wave_y_f32",

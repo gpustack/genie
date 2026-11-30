@@ -497,6 +497,11 @@ fn directory_weight_bytes(directory: &Path) -> u64 {
     0
 }
 
+/// Detect whether `directory/config.json` declares a `Hy4-flash` (`hy_v4_flash`) checkpoint.
+fn is_hy4_flash_model(directory: &Path) -> bool {
+    engine::is_hy4_flash_directory(directory)
+}
+
 /// Detect whether `directory/config.json` declares an `Inkling2Loop` checkpoint.
 fn is_inkling2_model(directory: &Path) -> bool {
     let Ok(doc) = std::fs::read_to_string(directory.join("config.json")) else {
@@ -540,6 +545,77 @@ fn probe_auto_context_input(
         .ok()
         .map(|device| device.recommended_max_working_set_bytes())
         .unwrap_or_else(|| ((u128::from(total_uma_bytes) * 3) / 4) as u64);
+
+    if is_hy4_flash_model(model_dir) {
+        let cfg = hy4_flash::Hy4Config::from_json(&document)
+            .map_err(|error| format!("cannot use the model's config: {error}"))?;
+        let uma_three_quarters = ((u128::from(total_uma_bytes) * 3) / 4) as u64;
+        let usable_uma_bytes = if total_uma_bytes == 0 {
+            working_set_bytes
+        } else if working_set_bytes == 0 {
+            uma_three_quarters
+        } else {
+            working_set_bytes.min(uma_three_quarters)
+        };
+        // Strictly exclude the ~118 GiB NVMe Engram tables (`engrams/*.safetensors`)
+        // and unloaded vision tower weights from resident GPU weight budgeting.
+        let (model_weight_bytes, expert_streaming_expected) = match hy4_flash::Hy4Weights::open(
+            model_dir,
+        )
+        .and_then(|weights| {
+            let index = weights.build_expert_disk_index(&cfg)?;
+            let total_expert = weights.total_routed_expert_bytes(&cfg)?;
+            let non_expert = weights
+                .non_expert_weight_bytes_from_index(&index)
+                .saturating_sub(weights.vision_weight_bytes());
+            Ok((non_expert as u64, total_expert as u64))
+        }) {
+            Ok((non_expert, total_expert)) => {
+                let gpu_disk_bytes = non_expert.saturating_add(total_expert);
+                effective_moe_weight_bytes(
+                    gpu_disk_bytes,
+                    non_expert,
+                    total_expert,
+                    usable_uma_bytes,
+                    total_uma_bytes,
+                    expert_residency,
+                )
+            }
+            Err(err) => {
+                eprintln!(
+                    "genie: warning: could not inspect Hy4 MoE spans for auto-context ({err}); budgeting top-level safetensors"
+                );
+                (directory_weight_bytes(model_dir), false)
+            }
+        };
+        let swa_layers = (0..cfg.text.num_hidden_layers)
+            .filter(|&layer_idx| cfg.text.is_swa_layer(layer_idx))
+            .count();
+        let dsa_layers = cfg.text.num_hidden_layers.saturating_sub(swa_layers);
+        let dsa_bytes_per_layer_tok = hy4_flash::hy4_kv_bytes_per_token(&cfg)
+            .checked_div(dsa_layers)
+            .unwrap_or(0);
+        let swa_bytes_per_layer = hy4_flash::hy4_swa_fixed_bytes_per_lane(&cfg, 2048)
+            .checked_div(swa_layers)
+            .unwrap_or(0) as u64;
+        return Ok(AutoContextInput {
+            total_uma_bytes,
+            working_set_bytes,
+            model_weight_bytes,
+            drafter_weight_bytes: drafter_dir.map_or(0, directory_weight_bytes),
+            max_position_embeddings: cfg.text.max_position_embeddings,
+            full_attention_layers: dsa_layers,
+            kv_heads: 1,
+            head_dim: dsa_bytes_per_layer_tok.div_ceil(4),
+            kv_format: KvFormat::Bf16,
+            gdn_layers: swa_layers,
+            gdn_state_bytes_per_layer: swa_bytes_per_layer,
+            concurrency,
+            prefix_cache_enabled,
+            mode,
+            expert_streaming_expected,
+        });
+    }
 
     if is_inkling2_model(model_dir) {
         let cfg = inkling2::Inkling2Config::from_json(&document)
@@ -942,7 +1018,27 @@ fn run(arguments: &[String]) -> Result<(), String> {
         for line in plan_visuals(&options.visuals, patch_geometry(&model_dir)?)? {
             eprintln!("genie: {line}");
         }
-        return Err(refuse_visual_inference());
+        if !is_hy4_flash_model(&model_dir) {
+            return Err(refuse_visual_inference());
+        }
+        if options
+            .visuals
+            .iter()
+            .any(|v| v.kind != VisualInputKind::Image)
+        {
+            return Err(
+                "Hy4-flash currently supports --image inputs only (--frames is not supported yet)"
+                    .to_string(),
+            );
+        }
+    }
+
+    if is_hy4_flash_model(&model_dir) {
+        let spec_config = options
+            .speculative
+            .clone()
+            .into_config_for_model(&model_dir)?;
+        return generate_via_engine(&model_dir, &options, spec_config, expert_residency);
     }
 
     let tokenizer_document = std::fs::read_to_string(model_dir.join("tokenizer.json"))
@@ -1296,7 +1392,16 @@ fn stop_tokens(directory: &std::path::Path) -> std::collections::BTreeSet<u32> {
         ids.extend(stop_ids.0);
     }
     if let Ok(document) = std::fs::read_to_string(directory.join("config.json")) {
-        if is_inkling2_model(directory) {
+        if is_hy4_flash_model(directory) {
+            if let Ok(config) = hy4_flash::Hy4Config::from_json(&document) {
+                if let Some(eos) = config.eos_token_id {
+                    ids.extend(eos.to_set());
+                }
+                if let Some(eos) = config.text.eos_token_id {
+                    ids.extend(eos.to_set());
+                }
+            }
+        } else if is_inkling2_model(directory) {
             if let Ok(config) = inkling2::Inkling2Config::from_json(&document) {
                 ids.extend(config.stop_ids());
             }
@@ -1351,7 +1456,41 @@ fn generate_via_engine(
             .with_expert_residency(expert_residency),
     )
     .map_err(|error| format!("cannot open the model: {error}"))?;
-    let mut req = engine::GenerationRequest::from_prompt(&options.prompt);
+    let mut req = if options.visuals.is_empty() {
+        engine::GenerationRequest::from_prompt(&options.prompt)
+    } else {
+        let mut parts = Vec::with_capacity(options.visuals.len() + 1);
+        for visual in &options.visuals {
+            if visual.kind != VisualInputKind::Image {
+                eng.shutdown();
+                return Err(
+                    "only --image inputs are supported for multimodal generation".to_string(),
+                );
+            }
+            let bytes = std::fs::read(&visual.source).map_err(|error| {
+                eng.shutdown();
+                format!("cannot read image '{}': {error}", visual.source.display())
+            })?;
+            parts.push(engine::ContentPart::Visual(engine::VisualPart {
+                kind: engine::VisualKind::Image,
+                frames: vec![engine::RawFrame {
+                    seconds: 0.0,
+                    source: engine::VisualSource::Inline(bytes),
+                }],
+            }));
+        }
+        if !options.prompt.is_empty() {
+            parts.push(engine::ContentPart::Text(engine::TextPart::from(
+                options.prompt.clone(),
+            )));
+        }
+        let mut chat_req = engine::GenerationRequest::from_user("");
+        chat_req.messages = vec![engine::Message::with_content(
+            engine::Role::User,
+            engine::Content::from_parts(parts),
+        )];
+        chat_req
+    };
     req.max_tokens = Some(u32::try_from(options.max_tokens).unwrap_or(u32::MAX));
     req.sampling.temperature = Some(0.0);
     let stream = eng
@@ -2065,14 +2204,56 @@ impl PrefixCacheFlags {
 /// Default subdirectory inside `--model` probed for a bundled DFlash2 drafter.
 const MODEL_SPECULATOR_SUBDIR: &str = "speculator";
 
-/// Discover `<model>/speculator/` when it is a directory containing `config.json`.
-fn discover_model_speculator(model_dir: &Path) -> Option<PathBuf> {
-    let candidate = model_dir.join(MODEL_SPECULATOR_SUBDIR);
-    if candidate.is_dir() && candidate.join("config.json").is_file() {
-        Some(candidate)
-    } else {
-        None
+/// Default subdirectory inside a `Hy4-flash` `--model` probed for a bundled `DFly2` drafter.
+const HY4_DFLY_SUBDIR: &str = "dfly";
+
+/// Parse a safe relative subdirectory from `config.json`'s `speculative_config.model`
+/// (rejecting absolute paths or `..` traversal components).
+fn read_speculative_subdir_from_config(model_dir: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(model_dir.join("config.json")).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let subdir = val.get("speculative_config")?.get("model")?.as_str()?;
+    let rel = Path::new(subdir);
+    if subdir.is_empty()
+        || rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
     }
+    let candidate = model_dir.join(rel);
+    let root_canon = std::fs::canonicalize(model_dir).ok()?;
+    let cand_canon = std::fs::canonicalize(&candidate).ok()?;
+    if !cand_canon.starts_with(&root_canon) {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// Discover a bundled speculative drafter directory containing `config.json`.
+///
+/// Precedence:
+/// 1. `<model>/speculator/` (Genie convention),
+/// 2. `<model>/<speculative_config.model>` when declared in `config.json`,
+/// 3. `<model>/dfly/` for `Hy4-flash` checkpoints.
+fn discover_model_speculator(model_dir: &Path) -> Option<PathBuf> {
+    let spec_candidate = model_dir.join(MODEL_SPECULATOR_SUBDIR);
+    if spec_candidate.is_dir() && spec_candidate.join("config.json").is_file() {
+        return Some(spec_candidate);
+    }
+    if let Some(cfg_candidate) = read_speculative_subdir_from_config(model_dir) {
+        if cfg_candidate.is_dir() && cfg_candidate.join("config.json").is_file() {
+            return Some(cfg_candidate);
+        }
+    }
+    if is_hy4_flash_model(model_dir) {
+        let dfly_candidate = model_dir.join(HY4_DFLY_SUBDIR);
+        if dfly_candidate.is_dir() && dfly_candidate.join("config.json").is_file() {
+            return Some(dfly_candidate);
+        }
+    }
+    None
 }
 
 /// Speculative decoding's flags.
@@ -2858,6 +3039,24 @@ struct ProbedSource {
 fn patch_geometry(model: &Path) -> Result<PatchGeometry, String> {
     let document = std::fs::read_to_string(model.join("config.json"))
         .map_err(|error| format!("cannot read the model's config: {error}"))?;
+    if is_hy4_flash_model(model) {
+        let cfg = hy4_flash::Hy4Config::from_json(&document)
+            .map_err(|error| format!("cannot use the model's config: {error}"))?;
+        let declared = cfg.vision.ok_or_else(|| {
+            "the model's visual surface refuses: language-model-only checkpoint has no vision_config"
+                .to_string()
+        })?;
+        let edge = |name: &str, value: usize| {
+            u32::try_from(value)
+                .map_err(|_| format!("the surface's {name} {value} does not fit u32"))
+        };
+        return PatchGeometry::new(
+            edge("patch_size", declared.patch_size)?,
+            1,
+            edge("spatial_merge_size", declared.spatial_merge_size)?,
+        )
+        .map_err(|error| format!("the model's patch geometry refuses: {error}"));
+    }
     if is_inkling2_model(model) {
         let cfg = inkling2::Inkling2Config::from_json(&document)
             .map_err(|error| format!("cannot use the model's config: {error}"))?;
@@ -5482,6 +5681,171 @@ mod tests {
     }
 
     #[test]
+    fn hy4_auto_context_excludes_nvme_engrams_and_uses_dsa_kv_rate() {
+        let model_dir = TempDir::new("hy4-auto-ctx");
+        let cfg = r#"{
+            "architectures": ["HYV4FlashForConditionalGeneration"],
+            "model_type": "hy_v4_flash",
+            "vision_config": {
+                "model_type": "hy_v4_flash",
+                "hidden_size": 1152,
+                "intermediate_size": 4304,
+                "num_hidden_layers": 27,
+                "num_attention_heads": 16,
+                "patch_size": 16,
+                "spatial_merge_size": 2,
+                "out_hidden_size": 128,
+                "interpolate_mode": "bilinear",
+                "rope_2d_theta": 10000.0,
+                "perceive_pre_norm": true,
+                "min_image_size": 128,
+                "max_image_size": 2048
+            },
+            "text_config": {
+                "model_type": "hy_v4_flash",
+                "vocab_size": 32,
+                "hidden_size": 128,
+                "intermediate_size": 256,
+                "moe_intermediate_size": 64,
+                "routed_expert_hidden_size": 64,
+                "num_hidden_layers": 2,
+                "first_k_dense_replace": 1,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 1,
+                "swa_num_attention_heads": 64,
+                "head_dim": 128,
+                "q_lora_rank": 1536,
+                "kv_lora_rank": 512,
+                "qk_nope_head_dim": 128,
+                "qk_rope_head_dim": 64,
+                "qk_head_dim": 192,
+                "v_head_dim": 128,
+                "sliding_window": 512,
+                "max_position_embeddings": 262144,
+                "rms_norm_eps": 1e-5,
+                "swa_pattern": [1, 0],
+                "layer_types": ["sliding_attention", "deepseek_sparse_attention"],
+                "mlp_layer_types": ["dense", "sparse"],
+                "rope_parameters": {
+                    "deepseek_sparse_attention": {
+                        "rope_theta": 1000000.0,
+                        "rope_type": "default",
+                        "mrope_interleaved": true,
+                        "mrope_section": [12, 10, 10]
+                    },
+                    "sliding_attention": {
+                        "rope_theta": 10000.0,
+                        "rope_type": "default",
+                        "mrope_interleaved": true,
+                        "mrope_section": [12, 10, 10]
+                    }
+                },
+                "use_mla": true,
+                "use_dsa": true,
+                "gated_mla": true,
+                "learnable_sink": true,
+                "sandwich_norm": true,
+                "use_compressed_indexer": true,
+                "compressed_indexer_num_attention_heads": 32,
+                "compressed_indexer_head_dim": 128,
+                "compressed_indexer_compress_ratio": 4,
+                "compressed_indexer_candidate_topk": 2048,
+                "index_topk": 2048,
+                "enable_ihc": true,
+                "hc_mult": 4,
+                "hc_eps": 1e-6,
+                "hc_magnitude": 2.0,
+                "n_routed_experts": 2,
+                "num_experts_per_tok": 2,
+                "n_shared_experts": 1,
+                "swiglu_limit": 10.0,
+                "routed_scaling_factor": 3.998,
+                "norm_topk_prob": true,
+                "moe_router_use_sigmoid": true,
+                "moe_router_enable_expert_bias": true,
+                "eos_token_id": [29, 30]
+            }
+        }"#;
+        model_dir.write("config.json", cfg.as_bytes());
+
+        // Write a tiny valid safetensors shard (`57,344` B GPU weights + `512` B vision)
+        // alongside a 4 MiB `engrams/engram_01.safetensors` file that MUST NOT be counted.
+        let tensors: &[(&str, &[usize])] = &[
+            ("language_model.model.embed_tokens.weight", &[32, 128]),
+            ("vision_tower.patch_embed.weight", &[16, 16]),
+            (
+                "language_model.model.layers.1.mlp.switch_mlp.gate_up_proj.weight",
+                &[2, 128, 64],
+            ),
+            (
+                "language_model.model.layers.1.mlp.switch_mlp.down_proj.weight",
+                &[2, 64, 64],
+            ),
+        ];
+        let mut header_map = serde_json::Map::new();
+        let mut offset = 0usize;
+        for (name, shape) in tensors {
+            let elems: usize = shape.iter().product();
+            let byte_len = elems * 2;
+            header_map.insert(
+                (*name).to_string(),
+                serde_json::json!({
+                    "dtype": "BF16",
+                    "shape": shape,
+                    "data_offsets": [offset, offset + byte_len],
+                }),
+            );
+            offset += byte_len;
+        }
+        let header_bytes = serde_json::Value::Object(header_map)
+            .to_string()
+            .into_bytes();
+        let mut st_bytes = Vec::with_capacity(8 + header_bytes.len() + offset);
+        st_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        st_bytes.extend_from_slice(&header_bytes);
+        st_bytes.resize(8 + header_bytes.len() + offset, 0u8);
+        model_dir.write("model.safetensors", &st_bytes);
+
+        std::fs::create_dir_all(model_dir.path().join("engrams")).unwrap();
+        std::fs::write(
+            model_dir.path().join("engrams/engram_01.safetensors"),
+            vec![0u8; 4 * 1024 * 1024],
+        )
+        .unwrap();
+
+        assert!(is_hy4_flash_model(model_dir.path()));
+        let parsed_cfg = hy4_flash::Hy4Config::from_json(cfg).unwrap();
+        let stops = stop_tokens(model_dir.path());
+        assert!(stops.contains(&29));
+        assert!(stops.contains(&30));
+
+        let geom = patch_geometry(model_dir.path()).expect("Hy4 patch geometry");
+        assert_eq!(geom.patch_size(), 16);
+        assert_eq!(geom.temporal_patch_size(), 1);
+        assert_eq!(geom.spatial_merge_size(), 2);
+
+        let input = probe_auto_context_input(
+            model_dir.path(),
+            None,
+            KvFormat::Int8, // DSA IndexPool stays FP16 + Q8_0 (1728 B/tok/layer) regardless of --kv-format
+            1,
+            true,
+            AutoContextMode::Serve,
+            inkling2::ExpertResidencyPolicy::ForceResident,
+        )
+        .expect("probes Hy4 auto-context");
+        assert_eq!(
+            input.model_weight_bytes, 57_344,
+            "must exclude 4 MiB engrams/*.safetensors and 512 B vision_tower.*"
+        );
+        let decision = resolve_auto_context(input);
+        assert_eq!(
+            decision.kv_bytes_per_token,
+            hy4_flash::hy4_kv_bytes_per_token(&parsed_cfg) as u64
+        );
+    }
+
+    #[test]
     fn hf_flags_parse_validate_mutual_exclusion_and_honor_env_precedence() {
         // Basic serve & generate parsing with --model-hf and --speculative-hf.
         let serve_hf = parse_serve(&arguments(&[
@@ -6000,5 +6364,70 @@ mod tests {
                 .expect("non-expert trunk exceeding usable UMA must emit UMA warning");
             assert!(impossible_warn.contains("exceed recommended GPU working set"));
         }
+    }
+
+    #[test]
+    fn discover_model_speculator_probes_hy4_dfly_and_honors_no_speculative() {
+        let dir = std::env::temp_dir().join(format!("genie-hy4-dfly-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dfly")).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type": "hy_v4_flash", "text_config": {"model_type": "hy_v4_flash"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("dfly/config.json"),
+            r#"{"model_type": "hy_v4_flash_dfly"}"#,
+        )
+        .unwrap();
+
+        let found = discover_model_speculator(&dir).expect("should auto-discover dfly/");
+        assert_eq!(found, dir.join("dfly"));
+
+        // `speculative_config.model` custom subdir takes precedence over default `dfly/`.
+        std::fs::create_dir_all(dir.join("custom_draft")).unwrap();
+        std::fs::write(
+            dir.join("custom_draft/config.json"),
+            r#"{"model_type": "hy_v4_flash_dfly"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type": "hy_v4_flash", "speculative_config": {"model": "custom_draft"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            discover_model_speculator(&dir),
+            Some(dir.join("custom_draft"))
+        );
+
+        // Genie `<model>/speculator/` convention takes highest precedence.
+        std::fs::create_dir_all(dir.join("speculator")).unwrap();
+        std::fs::write(
+            dir.join("speculator/config.json"),
+            r#"{"model_type": "hy_v4_flash_dfly"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            discover_model_speculator(&dir),
+            Some(dir.join("speculator"))
+        );
+
+        let flags_default = SpeculativeFlags::default();
+        let cfg = flags_default
+            .into_config_for_model(&dir)
+            .unwrap()
+            .expect("fail-open speculator config");
+        assert_eq!(cfg.drafter, dir.join("speculator"));
+        assert!(cfg.fail_open);
+
+        let flags_off = SpeculativeFlags {
+            disabled: true,
+            ..Default::default()
+        };
+        assert!(flags_off.into_config_for_model(&dir).unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

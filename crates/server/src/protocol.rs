@@ -77,12 +77,18 @@ pub enum ResolvedToolChoice {
     Named(String),
 }
 
+/// OpenAI `stream_options` configuration for `/v1/chat/completions`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamOptions {
+    pub include_usage: Option<bool>,
+}
+
 /// A validated chat completion request.
 ///
 /// `max_tokens` is filled with the context capacity when the request omits
-/// it; sampling fields stay `None` so the engine's own merge order
-/// (request, launch overrides, model configuration, neutral default)
-/// decides the effective values.
+/// both `max_tokens` and `max_completion_tokens`; sampling fields stay `None`
+/// so the engine's own merge order (request, launch overrides, model
+/// configuration, neutral default) decides the effective values.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChatRequest {
     pub model: String,
@@ -98,6 +104,8 @@ pub struct ChatRequest {
     pub stop: Vec<String>,
     pub seed: Option<u64>,
     pub stream: bool,
+    pub stream_options: Option<StreamOptions>,
+    pub ignore_eos: bool,
     /// Token identifiers the model must not emit. Identifiers, not text:
     /// mapping text to identifiers is the tokenizer's job engine-side.
     pub banned_tokens: Option<Vec<u32>>,
@@ -128,7 +136,6 @@ const UNSUPPORTED_FIELDS: &[&str] = &[
     "logprobs",
     "top_logprobs",
     "logit_bias",
-    "stream_options",
     "user",
     "service_tier",
     "metadata",
@@ -141,11 +148,6 @@ const UNSUPPORTED_FIELDS: &[&str] = &[
     "echo",
 ];
 
-/// The reasoning effort values the current model's template accepts.
-///
-/// These are the values this model supports today, not a cross-model claim.
-const REASONING_EFFORTS: &[&str] = &["xhigh", "medium", "low"];
-
 /// Parse and validate a chat completion request body.
 ///
 /// The body must be a JSON object whose every field is known; the first
@@ -155,6 +157,21 @@ pub fn parse_chat_request(
     body: &[u8],
     served_model: &str,
     limits: &Limits,
+) -> Result<ChatRequest, ApiError> {
+    parse_chat_request_for_format(
+        body,
+        served_model,
+        limits,
+        crate::parsers::OutputFormat::QwenXml,
+    )
+}
+
+/// Parse and validate a chat completion request body for a specific template [`crate::parsers::OutputFormat`].
+pub fn parse_chat_request_for_format(
+    body: &[u8],
+    served_model: &str,
+    limits: &Limits,
+    output_format: crate::parsers::OutputFormat,
 ) -> Result<ChatRequest, ApiError> {
     let document: Value =
         serde_json::from_slice(body).map_err(|error| ApiError::invalid_json(error.to_string()))?;
@@ -218,33 +235,22 @@ pub fn parse_chat_request(
         Some(k) => Some(k),
     };
 
-    let max_tokens = match object.get("max_tokens") {
-        None => limits.context,
-        Some(value) => {
-            let field = "max_tokens";
-            let number = value.as_u64().ok_or_else(|| {
-                ApiError::invalid_value(field, "'max_tokens' must be a non-negative integer".into())
-            })?;
-            if number < 1 {
-                return Err(ApiError::invalid_value(
-                    field,
-                    "'max_tokens' must be at least 1".into(),
-                ));
-            }
-            let number = usize::try_from(number).map_err(|_| {
-                ApiError::invalid_value(field, "'max_tokens' is out of range".into())
-            })?;
-            if number > limits.context {
-                return Err(ApiError::invalid_value(
-                    field,
-                    format!(
-                        "'max_tokens' is {number} but the server context holds only {} tokens",
-                        limits.context
-                    ),
-                ));
-            }
-            number
+    let max_tokens_explicit =
+        parse_token_limit(object.get("max_tokens"), "max_tokens", limits.context)?;
+    let max_completion_tokens = parse_token_limit(
+        object.get("max_completion_tokens"),
+        "max_completion_tokens",
+        limits.context,
+    )?;
+    let max_tokens = match (max_tokens_explicit, max_completion_tokens) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(ApiError::invalid_value(
+                "max_completion_tokens",
+                "'max_completion_tokens' conflicts with 'max_tokens'".into(),
+            ));
         }
+        (Some(a), _) | (None, Some(a)) => a,
+        (None, None) => limits.context,
     };
 
     let stop = parse_stop(object.get("stop"), limits)?;
@@ -260,6 +266,9 @@ pub fn parse_chat_request(
             ApiError::invalid_value("stream", "'stream' must be a boolean".into())
         })?,
     };
+    let stream_options = parse_stream_options(object.get("stream_options"))?;
+    let ignore_eos =
+        parse_optional_bool(object.get("ignore_eos"), "ignore_eos", false)?.unwrap_or(false);
     let top_enable_thinking =
         parse_optional_bool(object.get("enable_thinking"), "enable_thinking", false)?;
     let thinking_budget =
@@ -289,12 +298,13 @@ pub fn parse_chat_request(
                     "'reasoning_effort' must be a string".into(),
                 )
             })?;
-            if !REASONING_EFFORTS.contains(&text) {
+            let allowed_efforts = output_format.reasoning_efforts();
+            if !allowed_efforts.contains(&text) {
                 return Err(ApiError::invalid_value(
                     "reasoning_effort",
                     format!(
                         "'reasoning_effort' must be one of {}; the current model supports no other values",
-                        REASONING_EFFORTS.join(", ")
+                        allowed_efforts.join(", ")
                     ),
                 ));
             }
@@ -374,6 +384,8 @@ pub fn parse_chat_request(
         stop,
         seed,
         stream,
+        stream_options,
+        ignore_eos,
         banned_tokens,
         suffix_repetition_length,
         tools,
@@ -383,6 +395,53 @@ pub fn parse_chat_request(
         thinking_budget,
         preserve_thinking,
     })
+}
+
+fn parse_token_limit(
+    value: Option<&Value>,
+    field: &str,
+    max_context: usize,
+) -> Result<Option<usize>, ApiError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let number = value.as_u64().ok_or_else(|| {
+        ApiError::invalid_value(field, format!("'{field}' must be a non-negative integer"))
+    })?;
+    if number < 1 {
+        return Err(ApiError::invalid_value(
+            field,
+            format!("'{field}' must be at least 1"),
+        ));
+    }
+    let number = usize::try_from(number)
+        .map_err(|_| ApiError::invalid_value(field, format!("'{field}' is out of range")))?;
+    if number > max_context {
+        return Err(ApiError::invalid_value(
+            field,
+            format!("'{field}' is {number} but the server context holds only {max_context} tokens"),
+        ));
+    }
+    Ok(Some(number))
+}
+
+fn parse_stream_options(value: Option<&Value>) -> Result<Option<StreamOptions>, ApiError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let object = value.as_object().ok_or_else(|| {
+        ApiError::invalid_value(
+            "stream_options",
+            "'stream_options' must be an object".into(),
+        )
+    })?;
+    reject_undeclared(object.keys(), "stream_options.", &["include_usage"])?;
+    let include_usage = parse_optional_bool(
+        object.get("include_usage"),
+        "stream_options.include_usage",
+        false,
+    )?;
+    Ok(Some(StreamOptions { include_usage }))
 }
 
 fn is_accepted_field(key: &str) -> bool {
@@ -398,9 +457,12 @@ fn is_accepted_field(key: &str) -> bool {
             | "presence_penalty"
             | "frequency_penalty"
             | "max_tokens"
+            | "max_completion_tokens"
             | "stop"
             | "seed"
             | "stream"
+            | "stream_options"
+            | "ignore_eos"
             | "n"
             | "banned_tokens"
             | "suffix_repetition_length"
@@ -501,6 +563,7 @@ impl ChatRequest {
             ),
             reasoning_effort: self.reasoning_effort,
             thinking_budget: self.thinking_budget,
+            ignore_eos: self.ignore_eos,
         }
     }
 }
@@ -1743,12 +1806,7 @@ mod tests {
 
     #[test]
     fn unsupported_capabilities_are_rejected_by_name() {
-        for field in [
-            "parallel_tool_calls",
-            "response_format",
-            "logprobs",
-            "stream_options",
-        ] {
+        for field in ["parallel_tool_calls", "response_format", "logprobs"] {
             let body =
                 base_body().replace(r#""messages":"#, &format!(r#""{field}":{{}},"messages":"#));
             let error = parse_error(&body);
@@ -2543,5 +2601,130 @@ mod tests {
         );
         assert_eq!(bad_kwarg.status, 400);
         assert_eq!(bad_kwarg.code, "unsupported_parameter");
+    }
+
+    #[test]
+    fn stream_options_parses_valid_shapes_and_rejects_bad_inputs() {
+        let omitted = parse(&base_body()).unwrap();
+        assert_eq!(omitted.stream_options, None);
+
+        let empty_obj = parse(
+            r#"{"model":"m","stream":true,"stream_options":{},"messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            empty_obj.stream_options,
+            Some(StreamOptions {
+                include_usage: None
+            })
+        );
+
+        let with_false = parse(
+            r#"{"model":"m","stream":true,"stream_options":{"include_usage":false},"messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            with_false.stream_options,
+            Some(StreamOptions {
+                include_usage: Some(false)
+            })
+        );
+
+        let with_true = parse(
+            r#"{"model":"m","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            with_true.stream_options,
+            Some(StreamOptions {
+                include_usage: Some(true)
+            })
+        );
+
+        for bad in ["null", "true", "[]", r#""include_usage""#, "42"] {
+            let body = format!(
+                r#"{{"model":"m","stream_options":{bad},"messages":[{{"role":"user","content":"hi"}}]}}"#
+            );
+            let err = parse_error(&body);
+            assert_eq!(err.status, 400, "stream_options={bad}");
+            assert_eq!(err.code, "invalid_value");
+            assert_eq!(err.param.as_deref(), Some("stream_options"));
+        }
+
+        let bad_nested = parse_error(
+            r#"{"model":"m","stream_options":{"include_usage":"yes"},"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert_eq!(bad_nested.status, 400);
+        assert_eq!(bad_nested.code, "invalid_value");
+        assert_eq!(
+            bad_nested.param.as_deref(),
+            Some("stream_options.include_usage")
+        );
+
+        let unknown_nested = parse_error(
+            r#"{"model":"m","stream_options":{"unknown_key":true},"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert_eq!(unknown_nested.status, 400);
+        assert_eq!(unknown_nested.code, "unsupported_parameter");
+        assert_eq!(
+            unknown_nested.param.as_deref(),
+            Some("stream_options.unknown_key")
+        );
+    }
+
+    #[test]
+    fn max_completion_tokens_aliases_and_validates_against_max_tokens() {
+        let alias_only = parse(
+            r#"{"model":"m","max_completion_tokens":128,"messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(alias_only.max_tokens, 128);
+        assert_eq!(alias_only.into_generate().max_tokens, 128);
+
+        let identical = parse(
+            r#"{"model":"m","max_tokens":64,"max_completion_tokens":64,"messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(identical.max_tokens, 64);
+
+        let conflict = parse_error(
+            r#"{"model":"m","max_tokens":64,"max_completion_tokens":128,"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert_eq!(conflict.status, 400);
+        assert_eq!(conflict.code, "invalid_value");
+        assert_eq!(conflict.param.as_deref(), Some("max_completion_tokens"));
+
+        for bad in ["0", "-5", "\"64\"", "513"] {
+            let body = format!(
+                r#"{{"model":"m","max_completion_tokens":{bad},"messages":[{{"role":"user","content":"hi"}}]}}"#
+            );
+            let err = parse_error(&body);
+            assert_eq!(err.status, 400, "max_completion_tokens={bad}");
+            assert_eq!(err.code, "invalid_value");
+            assert_eq!(err.param.as_deref(), Some("max_completion_tokens"));
+        }
+    }
+
+    #[test]
+    fn ignore_eos_defaults_false_propagates_and_rejects_non_booleans() {
+        let default_req = parse(&base_body()).unwrap();
+        assert!(!default_req.ignore_eos);
+        assert!(!default_req.into_generate().ignore_eos);
+
+        let true_req =
+            parse(r#"{"model":"m","ignore_eos":true,"messages":[{"role":"user","content":"hi"}]}"#)
+                .unwrap();
+        assert!(true_req.ignore_eos);
+        assert!(true_req.into_generate().ignore_eos);
+
+        for bad in ["null", "1", "\"true\"", "{}"] {
+            let body = format!(
+                r#"{{"model":"m","ignore_eos":{bad},"messages":[{{"role":"user","content":"hi"}}]}}"#
+            );
+            let err = parse_error(&body);
+            assert_eq!(err.status, 400, "ignore_eos={bad}");
+            assert_eq!(err.code, "invalid_value");
+            assert_eq!(err.param.as_deref(), Some("ignore_eos"));
+        }
     }
 }

@@ -3350,6 +3350,7 @@ struct ActiveRun {
     anchor: u32,
     queued: VecDeque<u32>,
     thinking_budget: Option<ThinkingBudgetState>,
+    ignore_eos: bool,
 }
 
 impl ActiveRun {
@@ -3383,6 +3384,9 @@ enum AdmitOutcome {
     Prefilling(Box<PrefillTask>),
     Active(Box<ActiveRun>),
 }
+
+/// Empty EOS set used when a request sets `ignore_eos = true`.
+static EMPTY_EOS: BTreeSet<u32> = BTreeSet::new();
 
 pub(crate) struct InklingResident {
     tokenizer: Tokenizer,
@@ -3922,6 +3926,14 @@ fn convert_messages<'a>(
 }
 
 impl InklingResident {
+    fn effective_eos(&self, ignore_eos: bool) -> &BTreeSet<u32> {
+        if ignore_eos {
+            &EMPTY_EOS
+        } else {
+            &self.eos
+        }
+    }
+
     fn prepare_raw_images(
         &self,
         raw_images: &[&[u8]],
@@ -4296,6 +4308,7 @@ impl InklingResident {
     fn promote_prefill_task(&self, task: PrefillTask) -> ActiveRun {
         let prompt_len = task.prompt_tokens.len();
         let max_tokens = task.job.request.max_tokens.map(|m| m as usize);
+        let ignore_eos = task.job.request.ignore_eos;
         let starts_in_thinking = task.job.request.enable_thinking != Some(false);
         let chat_adapter = task
             .is_chat
@@ -4329,6 +4342,7 @@ impl InklingResident {
             anchor,
             queued: VecDeque::new(),
             thinking_budget,
+            ignore_eos,
         }
     }
 
@@ -4980,7 +4994,8 @@ impl InklingResident {
                 if (!ckpt_depths.is_empty() || needs_spec_commit)
                     && (task.visual_spans.is_empty() || !needs_spec_commit || eff_chunk_len > 900)
                     && !task.job.is_cancelled()
-                    && drawn_toks.iter().all(|t| !self.eos.contains(t))
+                    && (task.job.request.ignore_eos
+                        || drawn_toks.iter().all(|t| !self.eos.contains(t)))
                     && task
                         .job
                         .request
@@ -5710,7 +5725,7 @@ impl InklingResident {
                             st = RunState::Finish(FinishReason::Cancelled, None);
                             break;
                         }
-                        if self.eos.contains(&tok) {
+                        if !run.ignore_eos && self.eos.contains(&tok) {
                             st = RunState::Finish(FinishReason::Eos, None);
                             break;
                         }
@@ -5917,7 +5932,7 @@ impl InklingResident {
                 }
 
                 for &tok in inject {
-                    if self.eos.contains(&tok) {
+                    if !run.ignore_eos && self.eos.contains(&tok) {
                         return CloseOutcome::Finish(FinishReason::Eos, None);
                     }
                     let piece = match self.tokenizer.decode_bytes(&[tok]) {
@@ -6310,8 +6325,11 @@ impl InklingResident {
                         Err(other) => return Err(map_gpu_error(other)),
                     }
                 }
-                let ver =
-                    verify_tree_greedy_with_stops(&tree, &target_next, StopIds::new(&self.eos));
+                let ver = verify_tree_greedy_with_stops(
+                    &tree,
+                    &target_next,
+                    StopIds::new(self.effective_eos(run.ignore_eos)),
+                );
                 if let Some(spec) = &mut self.speculator {
                     spec.verify_budget.observe_step(1, w, verify_us);
                     if let Some(scored) = &scored_opt {
@@ -6498,13 +6516,14 @@ impl InklingResident {
             self.decode_forward_count += 1;
         }
 
+        let eos_stops = self.effective_eos(run.ignore_eos);
         let (mut emitted, mut accepted) = if can_batch {
             let outcomes = run
                 .sampler
                 .read_draw_rows_outcomes(w)
                 .map_err(map_gpu_error)?;
             Self::resolve_verify_draws_from_outcomes(
-                &self.eos,
+                eos_stops,
                 run.sampler.is_greedy(),
                 outcomes,
                 &proposals,
@@ -6513,7 +6532,7 @@ impl InklingResident {
             let logits_buf = self.model.logits_buffer_rows(w).map_err(map_model_error)?;
             Self::resolve_verify_draws_sequential(
                 self.model.device(),
-                &self.eos,
+                eos_stops,
                 &mut run.sampler,
                 &logits_buf,
                 &proposals,
@@ -7018,7 +7037,7 @@ impl InklingResident {
                 let ver = verify_tree_greedy_with_stops(
                     &trees_per_lane[i],
                     &target_next,
-                    StopIds::new(&self.eos),
+                    StopIds::new(self.effective_eos(active[i].ignore_eos)),
                 );
                 if let Some(sc) = &scored_per_lane[i] {
                     all_labels.extend(sc.collect_labels(
@@ -7301,10 +7320,11 @@ impl InklingResident {
         for i in 0..num_lanes {
             let w = verify_inputs[i].len();
             let props = &per_lane_proposals[i];
+            let eos_stops = self.effective_eos(active[i].ignore_eos);
             let res = if can_batch_flags[i] {
                 match active[i].sampler.read_draw_rows_outcomes(w) {
                     Ok(outcomes) => Self::resolve_verify_draws_from_outcomes(
-                        &self.eos,
+                        eos_stops,
                         active[i].sampler.is_greedy(),
                         outcomes,
                         props,
@@ -7316,7 +7336,7 @@ impl InklingResident {
                 match logits_all.f32_rows(lane_offsets[i], w, vocab_eff) {
                     Ok(lane_logits) => Self::resolve_verify_draws_sequential(
                         self.model.device(),
-                        &self.eos,
+                        eos_stops,
                         &mut active[i].sampler,
                         &lane_logits,
                         props,

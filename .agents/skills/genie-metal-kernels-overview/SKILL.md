@@ -41,7 +41,8 @@ Modeled after ForgeKernel's `hw_kb`, this repository skill is Genie's **living, 
     │   ├── ane_heterogeneous_ffn.md
     │   ├── moe_grouped_gemm_and_tiering.md
     │   ├── segment_bidirectional_attention.md
-    │   └── looped_moe_batched_state_and_f32_mma.md
+    │   ├── looped_moe_batched_state_and_f32_mma.md
+    │   └── mla_dsa_ihc_and_e512_moe.md
     ├── apple8/                                  # Apple8 (M2 / M2 Ultra) verified hardware recipes
     │   ├── index.md
     │   └── simdgroup_half_mma.md
@@ -60,18 +61,18 @@ Modeled after ForgeKernel's `hw_kb`, this repository skill is Genie's **living, 
 All Metal shaders live under `crates/metal/kernels/` and are routed from `crates/metal/src/nn.rs` using two orthogonal gates resolved once at device open:
 
 1. **Primary routing table**: `crates/metal/kernels/machines.table` (`machine <gpu-family> <metal-version>` → selected kernel stems).
-2. **Secondary eligibility sidecar**: `<stem>.family` beside every `.metal` file (restricts which `(MTLGPUFamily, Metal)` targets may compile/run that library).
+2. **Secondary eligibility sidecars**: `<stem>.family` beside every `.metal` file (restricts which `(MTLGPUFamily, Metal)` targets may compile/run that library) and `<stem>.tensor` sidecars routing Apple10+ Metal 4 `mpp::tensor_ops` shaders exclusively into `genie-tensor.metallib` (`-std=metal4.0`).
 3. **Hardware-keyed pipeline cache**: `crates/metal/src/cache/schema.rs` (`NamespaceIdentity`: `metallib_digest`, `os_build`, `gpu_name`, `gpu_registry_id`, `gpu_family`).
 
 | Kernel Group | Files in `crates/metal/kernels/` | Role |
 | --- | --- | --- |
 | **Q4 Decode & Small-Batch** | `nn_linear.metal`, `nn_linear_row.metal`, `nn_mlp_fused.metal` | `M = 1` memory-bound GEMV (`q4_decode_pair`, `fused3`, `gdn4`, `6144_add`), `M = 2..8` skinny HMMA (`S=8` on Apple10, `ks4` on Apple8) |
 | **Q4 Half-MMA & Tiled Prefill** | `nn_linear_half.metal` | `simdgroup_matrix` FP16/BF16 prefill (`r64c64t128`, `wide_gemm`, two-pass `q4_dequant_f16_tiled` + `f16_matmul_mma_tiled`) for non-TensorOps families (`apple8`) |
-| **Metal 4 TensorOps Prefill & Verify** | `nn_linear_tensor.metal`, `nn_quant_tensor.metal` (+ `.tensor`) | Apple10 `mpp::tensor_ops::matmul2d` FP16 (`58.7 TFLOPS`, zero-SRAM `m32`, 5-way fused `q6_matmul_tensor_split5`, mixed `half × bfloat -> float` `bf16_f16a_matmul_tensor{,_m64}`), zero-staging row-major W4A8 (`75.3 TFLOPS` dense + 4-bucket `{128,64,32,16}` Grouped MoE `1.541 ms/L`), load-time `512 B` MXU-repacked `Q4G64`/`Q4G32` W4A8 (`104.5 TFLOPS` `M128`, `M16Sk8`/`M32Sk2` verify, fused `fwht32`), direct-DMA `INT8 QK^T` paged prefill attention, `256`-thread `matmul2d` WY GDN scan, & `attn_relpos_{,paged_}tensor_hd128` |
+| **Metal 4 TensorOps Prefill & Verify** | `nn_linear_tensor.{metal,tensor}`, `nn_mla_tensor.{metal,tensor}`, `nn_quant_tensor.{metal,tensor}`, `nn_vision_tensor.{metal,tensor}` | Apple10 `mpp::tensor_ops::matmul2d` FP16 (`58.7 TFLOPS`, zero-SRAM `m32`, 5-way fused `q6_matmul_tensor_split5`, mixed `half × bfloat -> float` `bf16_f16a_matmul_tensor{,_m64}`), zero-staging row-major W4A8 (`75.3 TFLOPS` dense + 4-bucket `{128,64,32,16}` Grouped MoE `1.541 ms/L`), load-time `512 B` MXU-repacked `Q4G64`/`Q4G32` W4A8 (`104.5 TFLOPS` `M128`, `M16Sk8`/`M32Sk2` verify, fused `fwht32`), Absorbed MLA `matmul2d` (`10.6×`), direct-DMA `INT8 QK^T` / `bfloat` Split-KV paged attention, `256`-thread `matmul2d` WY GDN scan, & `attn_relpos_{,paged_}tensor_hd128` |
 | **Higher-Bit & Dense Linear** | `nn_linear_q5.metal`, `nn_linear_q6_q8.metal`, `nn_bf16.metal` | `Q5G64` (`10 u32/group`), `Q6G64`, `Q8G64` (`M=1` `_row`, `M=2..8` `4 KiB` HMMA `_skinny`, `M>=9` `_mma`), and dense `BF16` linear/embedding kernels (`bf16_matmul_mma` `64×64×32` HMMA fallback + `bf16_matmul_tensor` on Apple10) |
 | **Online Hadamard (`fwht32`)** | `nn_fwht32.metal` | Register-only 5-stage `simd_shuffle_xor` Block-32 Walsh-Hadamard standalone & fused quantizer/SwiGLU/gating bridges (`0 B` SRAM) |
-| **Sparse MoE Grouped GEMV/GEMM** | `nn_moe_grouped.metal` | Zero-atomic GPU-indirect Grouped MoE GEMV (`M <= 16`, fused `moe_route_topk_plan_indirect_gemv_f32` + non-TensorOps `chunk_m8`), single-wave `only_m16` (`T = 17..=32`) & `{128, 64, 32, 16}` Bucketed Grouped MoE GEMM + `moe_combine_shortconv_batched_bf16` across `Q4/Q5/Q6/Q8/BF16/F32` |
-| **Attention, Conv & Recurrence** | `nn_attn.metal`, `nn_attn_paged.metal`, `nn_gdn.metal`, `nn_mrope.metal`, `nn_loop_ops.metal`, `nn_attn_relpos_prefill.metal`, `nn_state_codec.metal` | Paged/decode/prefill/SWA/RelPos attention (`Bf16` & `Int8` KV + tree masks), FP32 WY-chunked linear-attention recurrence, multi-axis RoPE, 4-tap `ShortConv`, softcapped gated activations, 3-way batched `R=64` loop controllers, block-32 `INT8`/`BF16` dormant state codec |
+| **Sparse MoE Grouped GEMV/GEMM** | `nn_moe_grouped.metal` | Zero-atomic GPU-indirect Grouped MoE GEMV (`M <= 16`, up to `512` experts `16`-SG routers/planners, fused `moe_route_topk_plan_indirect_gemv_e512_f32`), single-wave `only_m16` & `{128, 64, 32, 16}` Bucketed Grouped MoE GEMM (`ClampedSwiGlu` + `moe_combine_shortconv_batched_bf16`) across `Q4/Q5/Q6/Q8/BF16/F32` |
+| **Attention, MLA, Indexer, HC & Recurrence** | `nn_attn.metal`, `nn_attn_paged.metal`, `nn_mla.metal`, `nn_dsa_indexer.metal`, `nn_ihc_engram.metal`, `nn_gdn.metal`, `nn_mrope.metal`, `nn_loop_ops.metal`, `nn_attn_relpos_prefill.metal`, `nn_state_codec.metal` | Paged/decode/prefill/SWA/RelPos/Absorbed MLA (`576`-dim latent KV + tree masks), compressed sparse top-K indexer (`-ffast-math`-safe radix keys), 4-stream hyper-connection reductions (`Split-K` wide float4) + N-gram table gating, FP32 WY-chunked linear-attention recurrence, multi-axis RoPE/MRoPE, 4-tap `ShortConv`, softcapped gated activations, 3-way batched `R=64` loop controllers, block-32 `INT8`/`BF16` dormant state codec |
 | **Speculative Draft & Verify** | `dflash.metal` | Parallel block-diffusion draft attention (8-simdgroup split-K online softmax), block-strided conv/gather, two-range subset top-K, and 8-simdgroup coalesced edge scoring |
 | **Core, Vision, Sampling & ANE** | `nn_core.metal`, `nn_vision.metal`, `sampling.metal`, `ane_ffn.metal`, `pattern.metal`, `scale.metal` | RMSNorm, activation/quant fusion, ViT ops, GPU sampling, heterogeneous ANE FFN handoff |
 
@@ -127,6 +128,7 @@ Follow this hardware-first, blast-radius-safe loop every time:
 | Long-context decode / draft attention stalled on 1 simdgroup | `references/common/splitk_online_softmax.md` |
 | Sequential linear-attention / delta-rule recurrence dominating prefill | `references/common/chunked_wy_recurrence.md` |
 | Compact GPU `INT8`/`BF16` recurrent prefix-state codecs & zero-split multi-checkpoint capture | `references/common/state_codec_and_prefix_checkpoints.md` |
+| Absorbed MLA (`matmul2d` `10.6×`), `AGXMetalG17X` `32,768 B` TG limit, `-ffast-math` signed-zero radix sort, `E=512` `16`-SG scans/`ClampedSwiGlu` & Apple8 Split-K wide reduction (`2.73×`) | `references/common/mla_dsa_ihc_and_e512_moe.md` |
 | Idle server TTFT spike (`+300–450 ms` after `>= 1.5 s` quiet on M1–M5) | `references/common/gpu_residency_keepalive.md` |
 | Heterogeneous GPU:ANE split FFN prefill auto-calibration & idle release/restore | `references/common/ane_heterogeneous_ffn.md` |
 | Sparse MoE Indirect Grouped GEMV (`M <= 16`), Layer-First `{64,32,16}` Grouped GEMM (`T > 16`), UMA residency & SSD tiering | `references/common/moe_grouped_gemm_and_tiering.md` |
