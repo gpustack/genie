@@ -25,7 +25,7 @@ Genie includes built-in macOS `launchd` LaunchAgent management under the per-use
 
 ```sh
 # Install and start in the background with auto-start on login (accepts all `genie serve` flags and GENIE_* env vars):
-genie start --model-hf gpustack/Qwen3.8-27B-Coder390/q5-dynamic --port 8000
+genie start --model-hf gpustack/Qwen3.8-27B-Coder390-MLX-5bit-dynamic --port 8000
 
 # Inspect running or registered Genie launchd services:
 genie ps

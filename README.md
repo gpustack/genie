@@ -70,7 +70,7 @@ npx @gpustack/genie --version
 
 ```sh
 # Start in the background (auto-starts on login):
-genie start --model-hf gpustack/Qwen3.8-27B-Coder390/q5-dynamic
+genie start --model-hf gpustack/Qwen3.8-27B-Coder390-MLX-5bit-dynamic
 # or with a local model directory:
 genie start --model /path/to/qwen3.8-27b-4bit
 
@@ -93,7 +93,7 @@ Point `genie serve` at a local directory or directly at a Hugging Face Hub repos
 ```sh
 genie serve --model /path/to/qwen3.8-27b-4bit
 # or download directly from Hugging Face Hub (supports optional /subdir and @revision):
-genie serve --model-hf gpustack/Qwen3.8-27B-Coder390/q5-dynamic
+genie serve --model-hf gpustack/Qwen3.8-27B-Coder390-MLX-5bit-dynamic
 # optionally pair with a separate Hugging Face DFlash2 drafter:
 genie serve --model-hf owner/model --speculative-hf owner/drafter
 ```
@@ -107,6 +107,29 @@ Run `genie --help` to view all CLI flags (shared by `genie serve` and `genie sta
 ```sh
 genie --help
 ```
+
+#### Example: Tuned Coding-Agent Setup (64 GiB Mac)
+
+For long-context coding agents running a dense 27B checkpoint (such as `Qwen3.8-27B-Coder390`) alongside desktop apps on a 64 GiB Mac:
+
+```sh
+genie start \
+  --model-hf gpustack/Qwen3.8-27B-Coder390-MLX-4bit-dynamic \
+  --kv-format int8 \
+  --context 98304 \
+  --concurrency 2 \
+  --temperature 0.6 \
+  --top-p 0.95 \
+  --top-k 20 \
+  --prefix-cache-ttl-ms 1800000
+```
+
+- `--kv-format int8`: halves full-attention KV memory and long-prompt read bandwidth, preventing macOS memory-pressure evictions of the prefix cache.
+- `--context 98304`: bounds per-request context cleanly (use `65536` if you want extra desktop headroom).
+- `--concurrency 2`: trims unused Gated DeltaNet state reservations from the default `8` slots for single-user agent sessions.
+- `--temperature 0.6 --top-p 0.95 --top-k 20`: overrides `temperature: 1.0` checkpoint defaults to improve code stability and DFlash2 speculative acceptance rate.
+- `--prefix-cache-ttl-ms 1800000`: extends hot prefix-cache retention from 10 minutes to 30 minutes across editing pauses.
+- `--model-hf` caches weights under `~/.cache/huggingface/hub` automatically; when passing `--model <dir>`, keep local directories under `~/.cache/` (outside `~/Documents`, `~/Desktop`, and `~/Downloads`) to avoid repeated macOS TCC folder prompts after upgrading the binary.
 
 See [docs/serve.md](./docs/serve.md#server-flags) for the full configuration reference, including sampling overrides, speculative decoding, prefix caching, and environment variables.
 
@@ -137,7 +160,27 @@ See [docs/serve.md](./docs/serve.md#server-flags) for the full configuration ref
   requires_openai_auth = true
   ```
 
-  > OpenAI-compatible clients (`OPENAI_BASE_URL` / `base_url`) require the `/v1` suffix (`http://127.0.0.1:8000/v1`), whereas Anthropic clients (`ANTHROPIC_BASE_URL`) omit `/v1`.
+- **Pi (`~/.pi/agent/models.json`)**:
+
+  ```json
+  {
+    "providers": {
+      "genie": {
+        "api": "openai-completions",
+        "baseUrl": "http://127.0.0.1:8000/v1",
+        "apiKey": "local",
+        "models": [
+          {
+            "id": "genie",
+            "reasoning": true,
+            "contextWindow": 98304,
+            "promptCache": { "short": 1800 }
+          }
+        ]
+      }
+    }
+  }
+  ```
 
 - **OpenAI Chat Completions / Responses API**:
 
@@ -150,8 +193,10 @@ See [docs/serve.md](./docs/serve.md#server-flags) for the full configuration ref
 - **Single-Prompt CLI Generation**:
 
   ```sh
-  genie generate --model /path/to/qwen3.8-27b-4bit --prompt "Explain Metal simdgroups:" --max-tokens 128
+  genie generate --model-hf gpustack/Qwen3.8-27B-Coder390-MLX-4bit-dynamic --prompt "Explain Metal simdgroups:" --max-tokens 128
   ```
+
+> OpenAI-compatible clients (`OPENAI_BASE_URL` / `base_url`) require the `/v1` suffix (`http://127.0.0.1:8000/v1`), whereas Anthropic clients (`ANTHROPIC_BASE_URL`) omit `/v1`.
 
 ## License
 
