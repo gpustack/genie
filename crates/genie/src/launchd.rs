@@ -342,9 +342,11 @@ pub fn render_launchd_plist(
     xml.push_str("    <true/>\n");
     xml.push_str("    <key>KeepAlive</key>\n");
     xml.push_str("    <dict>\n");
-    xml.push_str("        <key>SuccessfulExit</key>\n");
-    xml.push_str("        <false/>\n");
+    xml.push_str("        <key>Crashed</key>\n");
+    xml.push_str("        <true/>\n");
     xml.push_str("    </dict>\n");
+    xml.push_str("    <key>ThrottleInterval</key>\n");
+    xml.push_str("    <integer>10</integer>\n");
     xml.push_str("    <key>ProcessType</key>\n");
     xml.push_str("    <string>Interactive</string>\n");
     xml.push_str("    <key>WorkingDirectory</key>\n");
@@ -1070,6 +1072,9 @@ mod tests {
 
         let xml = render_launchd_plist(DEFAULT_LAUNCHD_LABEL, &args, &env, &paths);
         assert!(xml.contains("<key>RunAtLoad</key>\n    <true/>"));
+        assert!(xml.contains("<key>Crashed</key>\n        <true/>"));
+        assert!(!xml.contains("SuccessfulExit"));
+        assert!(xml.contains("<key>ThrottleInterval</key>\n    <integer>10</integer>"));
         assert!(xml.contains("<key>ProcessType</key>\n    <string>Interactive</string>"));
         assert!(xml.contains("/models/a&amp;b &lt;test&gt;"));
 

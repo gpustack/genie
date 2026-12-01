@@ -106,9 +106,10 @@ genie serve (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
                      int8, auto, or fp32; residual stream, RMSNorm, and GDN stay fp32
   --cached-state-format
                      prefix cache Gated DeltaNet recurrent snapshot format:
-                     exact (default, bf16) or int8 (block-32 int8 + bf16 scale)
-  --kv-pool-bytes    explicit byte ceiling for the unified Metal KV page pool;
-                     auto-sized by default
+                     exact (bf16) or int8 (block-32 int8 + bf16 scale); defaults
+                     to int8 when --kv-format int8, exact otherwise
+  --kv-pool-bytes    explicit ceiling for the unified Metal KV page pool
+                     (bytes or K/M/G/T suffix); auto-sized by default
   --no-ane-accelerate
                      disable the Neural Engine prefill lane above for resident
                      prefills (Apple9+ auto-calibrated on dense models; pure GPU
@@ -162,18 +163,22 @@ Launch sampling overrides (a request beats these, these beat the model):
 
 Hot prefix cache (genie serve only; ON by default, disable with --no-prefix-cache):
   --no-prefix-cache                  disable zero-copy radix prefix reuse and LPM
-                                     request scheduling
+                                     request scheduling (disables hot and cold tiers)
+  --no-prefix-cache-cold             disable the default cold tier SSD store while
+                                     keeping the in-memory hot prefix cache active
   --prefix-cache-page-size <n>       tokens per physical KV page (default: 32)
-  --prefix-cache-hot-bytes <n>       byte ceiling for retained hot pages
-                                     (default: 25% of remaining UMA headroom, 1-16 GiB)
-  --prefix-cache-ttl-ms <n>          how long a page survives untouched in ms
-                                     (default: 600000)
-  --prefix-cache-peak-headroom <n>   transient bytes admitted above hot-bytes
-                                     (default: matches adaptive hot-bytes budget)
-  --prefix-cache-session-cap <n>     per-session ceiling (default: hot + headroom)
+  --prefix-cache-hot-bytes <size>    ceiling for retained hot pages (bytes or K/M/G/T;
+                                     default: 25% of remaining UMA headroom, 1-16 GiB)
+  --prefix-cache-ttl <duration>      how long a page survives untouched (ms or
+                                     s/m/h suffix; default: 30m)
+  --prefix-cache-peak-headroom <size> transient bytes admitted above hot-bytes
+                                     (bytes or K/M/G/T; default: matches hot-bytes)
+  --prefix-cache-session-cap <size>  per-session ceiling (bytes or K/M/G/T;
+                                     default: hot + headroom)
   --prefix-cache-salt <text>         namespace salt (default: \"genie\")
-  --prefix-cache-cold-dir <path>     cold tier SSD directory (off unless set)
-  --prefix-cache-disk-quota <bytes>  cold tier SSD quota in bytes (default: 4 GiB)
+  --prefix-cache-cold-dir <path>     cold tier SSD directory (default in serve/start:
+                                     ~/.cache/genie/prefix-cache)
+  --prefix-cache-disk-quota <size>   cold tier SSD quota (bytes or K/M/G/T; default: 4 GiB)
 
   Prefix caching runs automatically with adaptive defaults; every value flag can
   be overridden individually unless --no-prefix-cache is set. The gated-delta
@@ -258,12 +263,12 @@ const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * 1024 * 1024;
 const AUTO_CONTEXT_ALIGN: usize = 1024;
 const AUTO_CONTEXT_CAP: usize = 131_072;
-const DEFAULT_PREFIX_CACHE_TTL_MS: u64 = 600_000;
+const DEFAULT_PREFIX_CACHE_TTL_MS: u64 = 1_800_000;
 const EXPERT_CACHE_BYTES_ENV: &str = "GENIE_EXPERT_CACHE_BYTES";
 
-/// Parse a positive byte size string with optional case-insensitive binary suffix
+/// Parse a non-negative integer byte size string with optional case-insensitive binary suffix
 /// (`B`, `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, `G`/`GB`/`GiB`, `T`/`TB`/`TiB`).
-fn parse_byte_size(raw: &str) -> Result<usize, String> {
+fn parse_byte_size_u64(raw: &str, allow_zero: bool) -> Result<u64, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("byte size must not be empty".to_string());
@@ -276,24 +281,41 @@ fn parse_byte_size(raw: &str) -> Result<usize, String> {
         return Err(format!("invalid byte size '{raw}'"));
     }
     let value = num_str
-        .parse::<usize>()
-        .map_err(|_| format!("byte size '{raw}' overflows usize"))?;
-    if value == 0 {
-        return Err("byte size must be at least 1".to_string());
-    }
-    let multiplier: usize = match suffix_raw.trim().to_ascii_uppercase().as_str() {
+        .parse::<u64>()
+        .map_err(|_| format!("byte size '{raw}' overflows u64"))?;
+    let multiplier: u64 = match suffix_raw.trim().to_ascii_uppercase().as_str() {
         "" | "B" => 1,
         "K" | "KB" | "KIB" => 1024,
         "M" | "MB" | "MIB" => 1024 * 1024,
         "G" | "GB" | "GIB" => 1024 * 1024 * 1024,
-        "T" | "TB" | "TIB" => 1024usize
+        "T" | "TB" | "TIB" => 1024u64
             .checked_pow(4)
-            .ok_or_else(|| format!("byte size '{raw}' overflows usize"))?,
+            .ok_or_else(|| format!("byte size '{raw}' overflows u64"))?,
         _ => return Err(format!("unknown byte-size suffix in '{raw}'")),
     };
-    value
+    let bytes = value
         .checked_mul(multiplier)
-        .ok_or_else(|| format!("byte size '{raw}' overflows usize"))
+        .ok_or_else(|| format!("byte size '{raw}' overflows u64"))?;
+    if !allow_zero && bytes == 0 {
+        return Err("byte size must be at least 1".to_string());
+    }
+    Ok(bytes)
+}
+
+/// Parse a positive byte size string with optional case-insensitive binary suffix
+/// (`B`, `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, `G`/`GB`/`GiB`, `T`/`TB`/`TiB`).
+fn parse_byte_size(raw: &str) -> Result<usize, String> {
+    let bytes = parse_byte_size_u64(raw, false)?;
+    usize::try_from(bytes).map_err(|_| format!("byte size '{raw}' overflows usize"))
+}
+
+/// Default `--cached-state-format` derived from `--kv-format` when the caller
+/// did not explicitly specify `--cached-state-format` / `GENIE_CACHED_STATE_FORMAT`.
+fn derive_cached_state_format(kv_format: KvFormat) -> engine::CachedStateFormat {
+    match kv_format {
+        KvFormat::Int8 => engine::CachedStateFormat::Int8,
+        KvFormat::Bf16 | KvFormat::Fp32 => engine::CachedStateFormat::Exact,
+    }
 }
 
 /// Resolve the routed MoE expert UMA residency policy from `--no-expert-streaming`
@@ -937,12 +959,28 @@ fn serve_queue_capacity(concurrency: usize) -> usize {
 
 /// Parse `--context <n|auto>` (`None` selects automatic UMA-aware sizing).
 fn parse_context_arg(raw: &str) -> Result<Option<usize>, String> {
-    if raw.eq_ignore_ascii_case("auto") {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("auto") {
         return Ok(None);
     }
-    raw.parse::<usize>()
+    if let Ok(value) = trimmed.parse::<usize>() {
+        return Ok(Some(value));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (num_str, mult) = if let Some(prefix) = lower.strip_suffix('k') {
+        (prefix, 1024usize)
+    } else if let Some(prefix) = lower.strip_suffix('m') {
+        (prefix, 1024usize * 1024)
+    } else {
+        return Err("--context needs a number (optional k/m suffix) or \"auto\"".to_string());
+    };
+    let count = num_str
+        .parse::<usize>()
+        .map_err(|_| "--context needs a number (optional k/m suffix) or \"auto\"".to_string())?;
+    count
+        .checked_mul(mult)
         .map(Some)
-        .map_err(|_| "--context needs a number or \"auto\"".to_string())
+        .ok_or_else(|| format!("--context value '{raw}' overflows usize"))
 }
 
 /// Model or drafter weight source: either a local directory or a Hugging Face Hub repo spec.
@@ -2111,9 +2149,53 @@ fn generate_inkling2(
 /// The hot prefix cache is ON by default and disabled explicitly with
 /// `--no-prefix-cache`. Every tuning knob can be overridden individually;
 /// combining `--no-prefix-cache` with any `--prefix-cache-*` flag is rejected.
+const DEFAULT_COLD_CACHE_REL_DIR: &str = ".cache/genie/prefix-cache";
+
+fn default_cold_cache_dir(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let home = env("HOME")?;
+    if home.trim().is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(home).join(DEFAULT_COLD_CACHE_REL_DIR))
+}
+
+fn parse_duration_ms(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("duration must not be empty".to_string());
+    }
+    let split_at = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let (digits, suffix) = trimmed.split_at(split_at);
+    if digits.is_empty() {
+        return Err(format!(
+            "invalid duration '{raw}' (expected milliseconds or an s/m/h suffix such as 30m or 1h)"
+        ));
+    }
+    let value = digits
+        .parse::<u64>()
+        .map_err(|_| format!("invalid duration '{raw}'"))?;
+    let multiplier: u64 = match suffix.to_ascii_lowercase().as_str() {
+        "" | "ms" => 1,
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        _ => {
+            return Err(format!(
+                "invalid duration unit '{suffix}' in '{raw}' (expected ms, s, m, or h)"
+            ))
+        }
+    };
+    value
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("duration '{raw}' overflows u64 milliseconds"))
+}
+
 #[derive(Debug, Clone, Default)]
 struct PrefixCacheFlags {
     disabled: bool,
+    cold_disabled: bool,
     page_size: Option<usize>,
     hot_bytes: Option<u64>,
     ttl_ms: Option<u64>,
@@ -2121,10 +2203,20 @@ struct PrefixCacheFlags {
     session_cap: Option<u64>,
     salt: Option<String>,
     cold_dir: Option<PathBuf>,
+    default_cold_dir: Option<PathBuf>,
     cold_disk_quota: Option<u64>,
 }
 
 impl PrefixCacheFlags {
+    /// Whether this configuration will fall back to the default cold-tier path
+    /// rather than an operator-specified `--prefix-cache-cold-dir`.
+    fn uses_default_cold_dir(&self) -> bool {
+        !self.disabled
+            && !self.cold_disabled
+            && self.cold_dir.is_none()
+            && self.default_cold_dir.is_some()
+    }
+
     /// Build the engine's configuration, or `None` when `--no-prefix-cache` was given.
     ///
     /// When enabled, `recommended_budget_bytes` (derived from remaining UMA headroom)
@@ -2137,9 +2229,10 @@ impl PrefixCacheFlags {
     ) -> Result<Option<engine::PrefixCacheConfig>, String> {
         if self.disabled {
             let conflicting = [
+                (self.cold_disabled, "--no-prefix-cache-cold"),
                 (self.page_size.is_some(), "--prefix-cache-page-size"),
                 (self.hot_bytes.is_some(), "--prefix-cache-hot-bytes"),
-                (self.ttl_ms.is_some(), "--prefix-cache-ttl-ms"),
+                (self.ttl_ms.is_some(), "--prefix-cache-ttl"),
                 (self.peak_headroom.is_some(), "--prefix-cache-peak-headroom"),
                 (self.session_cap.is_some(), "--prefix-cache-session-cap"),
                 (self.salt.is_some(), "--prefix-cache-salt"),
@@ -2153,10 +2246,29 @@ impl PrefixCacheFlags {
             }
             return Ok(None);
         }
-        if self.cold_disk_quota.is_some() && self.cold_dir.is_none() {
+        if self.cold_disabled {
+            if self.cold_dir.is_some() {
+                return Err(
+                    "--prefix-cache-cold-dir cannot be combined with --no-prefix-cache-cold"
+                        .to_string(),
+                );
+            }
+            if self.cold_disk_quota.is_some() {
+                return Err(
+                    "--prefix-cache-disk-quota cannot be combined with --no-prefix-cache-cold"
+                        .to_string(),
+                );
+            }
+        }
+        let cold_dir = if self.cold_disabled {
+            None
+        } else {
+            self.cold_dir.or(self.default_cold_dir)
+        };
+        if self.cold_disk_quota.is_some() && cold_dir.is_none() {
             return Err("--prefix-cache-disk-quota requires --prefix-cache-cold-dir".to_string());
         }
-        if let Some(dir) = &self.cold_dir {
+        if let Some(dir) = &cold_dir {
             if dir.as_os_str().is_empty() {
                 return Err("--prefix-cache-cold-dir must not be empty".to_string());
             }
@@ -2164,7 +2276,7 @@ impl PrefixCacheFlags {
         if self.cold_disk_quota == Some(0) {
             return Err("--prefix-cache-disk-quota must be at least 1".to_string());
         }
-        let cold_disk_quota = self.cold_dir.as_ref().map(|_| {
+        let cold_disk_quota = cold_dir.as_ref().map(|_| {
             self.cold_disk_quota
                 .unwrap_or(engine::PrefixCacheConfig::DEFAULT_COLD_DISK_QUOTA)
         });
@@ -2212,7 +2324,7 @@ impl PrefixCacheFlags {
             admission_total_bytes: total,
             admission_session_bytes: session,
             salt,
-            cold_dir: self.cold_dir,
+            cold_dir,
             cold_disk_quota,
         }))
     }
@@ -2222,14 +2334,21 @@ impl PrefixCacheFlags {
     /// Returns whether the flag was a prefix-cache flag, so each subcommand's
     /// own match does not have to repeat the list.
     fn take(&mut self, flag: &str, value: Option<&str>) -> Result<bool, String> {
-        let number = |name: &str| -> Result<u64, String> {
+        let duration_ms = |name: &str| -> Result<u64, String> {
             let raw = value.ok_or_else(|| format!("{name} needs a value"))?;
-            raw.parse::<u64>()
-                .map_err(|_| format!("{name} needs a whole number of bytes or milliseconds"))
+            parse_duration_ms(raw).map_err(|error| format!("{name}: {error}"))
+        };
+        let byte_size = |name: &str| -> Result<u64, String> {
+            let raw = value.ok_or_else(|| format!("{name} needs a value"))?;
+            parse_byte_size_u64(raw, true).map_err(|error| format!("{name}: {error}"))
         };
         match flag {
             "--no-prefix-cache" => {
                 self.disabled = true;
+                Ok(true)
+            }
+            "--no-prefix-cache-cold" => {
+                self.cold_disabled = true;
                 Ok(true)
             }
             "--prefix-cache-page-size" => {
@@ -2241,19 +2360,19 @@ impl PrefixCacheFlags {
                 Ok(true)
             }
             "--prefix-cache-hot-bytes" => {
-                self.hot_bytes = Some(number("--prefix-cache-hot-bytes")?);
+                self.hot_bytes = Some(byte_size("--prefix-cache-hot-bytes")?);
                 Ok(true)
             }
-            "--prefix-cache-ttl-ms" => {
-                self.ttl_ms = Some(number("--prefix-cache-ttl-ms")?);
+            "--prefix-cache-ttl" => {
+                self.ttl_ms = Some(duration_ms("--prefix-cache-ttl")?);
                 Ok(true)
             }
             "--prefix-cache-peak-headroom" => {
-                self.peak_headroom = Some(number("--prefix-cache-peak-headroom")?);
+                self.peak_headroom = Some(byte_size("--prefix-cache-peak-headroom")?);
                 Ok(true)
             }
             "--prefix-cache-session-cap" => {
-                self.session_cap = Some(number("--prefix-cache-session-cap")?);
+                self.session_cap = Some(byte_size("--prefix-cache-session-cap")?);
                 Ok(true)
             }
             "--prefix-cache-salt" => {
@@ -2273,7 +2392,7 @@ impl PrefixCacheFlags {
                 Ok(true)
             }
             "--prefix-cache-disk-quota" => {
-                let quota = number("--prefix-cache-disk-quota")?;
+                let quota = byte_size("--prefix-cache-disk-quota")?;
                 if quota == 0 {
                     return Err("--prefix-cache-disk-quota must be at least 1".to_string());
                 }
@@ -2794,6 +2913,11 @@ const SERVE_ENV_FLAGS: &[EnvFlagSpec] = &[
         is_bool: true,
     },
     EnvFlagSpec {
+        flag: "--no-prefix-cache-cold",
+        env_var: "GENIE_NO_PREFIX_CACHE_COLD",
+        is_bool: true,
+    },
+    EnvFlagSpec {
         flag: "--prefix-cache-page-size",
         env_var: "GENIE_PREFIX_CACHE_PAGE_SIZE",
         is_bool: false,
@@ -2804,8 +2928,8 @@ const SERVE_ENV_FLAGS: &[EnvFlagSpec] = &[
         is_bool: false,
     },
     EnvFlagSpec {
-        flag: "--prefix-cache-ttl-ms",
-        env_var: "GENIE_PREFIX_CACHE_TTL_MS",
+        flag: "--prefix-cache-ttl",
+        env_var: "GENIE_PREFIX_CACHE_TTL",
         is_bool: false,
     },
     EnvFlagSpec {
@@ -2935,7 +3059,7 @@ fn parse_with_env(
     let mut context: Option<usize> = None;
     let mut kv_format = KvFormat::Bf16;
     let mut activation_format = engine::ActivationFormat::default();
-    let mut cached_state_format = engine::CachedStateFormat::default();
+    let mut cached_state_format: Option<engine::CachedStateFormat> = None;
     let mut kv_pool_bytes = None;
     let mut disable_ane_accelerate = false;
     let mut disable_expert_streaming = false;
@@ -3028,16 +3152,18 @@ fn parse_with_env(
                 index += 2;
             }
             "--cached-state-format" => {
-                cached_state_format = value()?
-                    .parse::<engine::CachedStateFormat>()
-                    .map_err(|error| format!("--cached-state-format: {error}"))?;
+                cached_state_format = Some(
+                    value()?
+                        .parse::<engine::CachedStateFormat>()
+                        .map_err(|error| format!("--cached-state-format: {error}"))?,
+                );
                 index += 2;
             }
             "--kv-pool-bytes" => {
-                kv_pool_bytes =
-                    Some(value()?.parse::<u64>().map_err(|_| {
-                        "--kv-pool-bytes needs a whole number of bytes".to_string()
-                    })?);
+                kv_pool_bytes = Some(
+                    parse_byte_size_u64(&value()?, true)
+                        .map_err(|error| format!("--kv-pool-bytes: {error}"))?,
+                );
                 index += 2;
             }
             // Both visual flags repeat, and the order they repeat in is the
@@ -3085,6 +3211,8 @@ fn parse_with_env(
         return Err("--kv-pool-bytes must be at least 1".to_string());
     }
     speculative.validate_before_download(true)?;
+    let cached_state_format =
+        cached_state_format.unwrap_or_else(|| derive_cached_state_format(kv_format));
     Ok(Options {
         model,
         prompt,
@@ -3641,6 +3769,7 @@ async fn serve_async(mut options: ServeOptions) -> Result<(), String> {
         expert_residency,
     )?;
     let disable_speculative = options.speculative.disabled;
+    let cold_dir_optional = options.prefix_cache.uses_default_cold_dir();
     let engine = adapter::ResidentEngine::open_with_options(
         &model_dir,
         engine::EngineConfig {
@@ -3663,7 +3792,8 @@ async fn serve_async(mut options: ServeOptions) -> Result<(), String> {
         engine::EngineOpenOptions::default()
             .with_cached_state_format(options.cached_state_format)
             .with_disable_speculative(disable_speculative)
-            .with_expert_residency(expert_residency),
+            .with_expert_residency(expert_residency)
+            .with_cold_dir_optional(cold_dir_optional),
     )?;
     let limits = server::Limits {
         context,
@@ -3716,7 +3846,7 @@ fn parse_serve_with_env(
     arguments: &[String],
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<ServeOptions, String> {
-    let (arguments, env_arg_count) = prepend_env_args(SERVE_ENV_FLAGS, env, arguments)?;
+    let (arguments, env_arg_count) = prepend_env_args(SERVE_ENV_FLAGS, &env, arguments)?;
     let mut model_sources = ExclusiveSource::default();
     let mut speculative_sources = ExclusiveSource::default();
     let mut served_model_name = DEFAULT_SERVED_MODEL_NAME.to_string();
@@ -3725,11 +3855,14 @@ fn parse_serve_with_env(
     let mut context: Option<usize> = None;
     let mut kv_format = KvFormat::Bf16;
     let mut activation_format = engine::ActivationFormat::default();
-    let mut cached_state_format = engine::CachedStateFormat::default();
+    let mut cached_state_format: Option<engine::CachedStateFormat> = None;
     let mut kv_pool_bytes = None;
     let mut concurrency = engine::GROUP_LIMIT;
     let mut ignore_model_generation_config = false;
-    let mut prefix_cache = PrefixCacheFlags::default();
+    let mut prefix_cache = PrefixCacheFlags {
+        default_cold_dir: default_cold_cache_dir(&env),
+        ..PrefixCacheFlags::default()
+    };
     let mut speculative = SpeculativeFlags::default();
     let mut disable_ane_accelerate = false;
     let mut disable_expert_streaming = false;
@@ -3852,16 +3985,18 @@ fn parse_serve_with_env(
                 index += 2;
             }
             "--cached-state-format" => {
-                cached_state_format = value()?
-                    .parse::<engine::CachedStateFormat>()
-                    .map_err(|error| format!("--cached-state-format: {error}"))?;
+                cached_state_format = Some(
+                    value()?
+                        .parse::<engine::CachedStateFormat>()
+                        .map_err(|error| format!("--cached-state-format: {error}"))?,
+                );
                 index += 2;
             }
             "--kv-pool-bytes" => {
-                kv_pool_bytes =
-                    Some(value()?.parse::<u64>().map_err(|_| {
-                        "--kv-pool-bytes needs a whole number of bytes".to_string()
-                    })?);
+                kv_pool_bytes = Some(
+                    parse_byte_size_u64(&value()?, true)
+                        .map_err(|error| format!("--kv-pool-bytes: {error}"))?,
+                );
                 index += 2;
             }
             "--concurrency" => {
@@ -3956,6 +4091,8 @@ fn parse_serve_with_env(
     if concurrency == 0 {
         return Err("--concurrency must be at least 1 (got 0)".to_string());
     }
+    let cached_state_format =
+        cached_state_format.unwrap_or_else(|| derive_cached_state_format(kv_format));
     Ok(ServeOptions {
         prefix_cache,
         speculative,
@@ -5041,6 +5178,120 @@ mod tests {
     }
 
     #[test]
+    fn cached_state_format_derives_from_kv_format_and_honors_explicit_override() {
+        let int8_derived = parse_serve(&arguments(&["--model", "m", "--kv-format", "int8"]))
+            .expect("int8 kv serve");
+        assert_eq!(
+            int8_derived.cached_state_format,
+            engine::CachedStateFormat::Int8
+        );
+
+        let fp32_derived = parse_serve(&arguments(&["--model", "m", "--kv-format", "fp32"]))
+            .expect("fp32 kv serve");
+        assert_eq!(
+            fp32_derived.cached_state_format,
+            engine::CachedStateFormat::Exact
+        );
+
+        let cli_override = parse_serve(&arguments(&[
+            "--model",
+            "m",
+            "--kv-format",
+            "int8",
+            "--cached-state-format",
+            "exact",
+        ]))
+        .expect("explicit cached state override");
+        assert_eq!(
+            cli_override.cached_state_format,
+            engine::CachedStateFormat::Exact
+        );
+
+        let env_override =
+            parse_serve_with_env(&arguments(&["--model", "m", "--kv-format", "int8"]), |k| {
+                (k == "GENIE_CACHED_STATE_FORMAT").then(|| "exact".to_string())
+            })
+            .expect("env cached state override");
+        assert_eq!(
+            env_override.cached_state_format,
+            engine::CachedStateFormat::Exact
+        );
+
+        let gen_derived = parse(&arguments(&[
+            "--model",
+            "m",
+            "--prompt",
+            "hi",
+            "--kv-format",
+            "int8",
+        ]))
+        .expect("int8 kv generate");
+        assert_eq!(
+            gen_derived.cached_state_format,
+            engine::CachedStateFormat::Int8
+        );
+
+        let gen_override = parse(&arguments(&[
+            "--model",
+            "m",
+            "--prompt",
+            "hi",
+            "--kv-format",
+            "int8",
+            "--cached-state-format",
+            "exact",
+        ]))
+        .expect("generate explicit override");
+        assert_eq!(
+            gen_override.cached_state_format,
+            engine::CachedStateFormat::Exact
+        );
+    }
+
+    #[test]
+    fn byte_size_and_context_flags_accept_human_suffixes() {
+        let parsed = parse_serve(&arguments(&[
+            "--model",
+            "m",
+            "--context",
+            "128k",
+            "--kv-pool-bytes",
+            "3584m",
+            "--prefix-cache-hot-bytes",
+            "4G",
+            "--prefix-cache-peak-headroom",
+            "512m",
+            "--prefix-cache-session-cap",
+            "4608MiB",
+            "--prefix-cache-cold-dir",
+            "/tmp/genie-cold",
+            "--prefix-cache-disk-quota",
+            "8gb",
+        ]))
+        .expect("human suffix flags parse");
+        assert_eq!(parsed.context, Some(131_072));
+        assert_eq!(parsed.kv_pool_bytes, Some(3584 * MIB));
+        assert_eq!(parsed.prefix_cache.hot_bytes, Some(4 * GIB));
+        assert_eq!(parsed.prefix_cache.peak_headroom, Some(512 * MIB));
+        assert_eq!(parsed.prefix_cache.session_cap, Some(4608 * MIB));
+        assert_eq!(parsed.prefix_cache.cold_disk_quota, Some(8 * GIB));
+
+        let ctx_256k = parse_serve(&arguments(&["--model", "m", "--context", "256K"]))
+            .expect("256K context parses");
+        assert_eq!(ctx_256k.context, Some(262_144));
+
+        assert!(parse_serve(&arguments(&[
+            "--model",
+            "m",
+            "--prefix-cache-hot-bytes",
+            "4x"
+        ]))
+        .is_err());
+        assert!(parse_serve(&arguments(&["--model", "m", "--kv-pool-bytes", "1.5"])).is_err());
+        assert!(parse_serve(&arguments(&["--model", "m", "--context", "128g"])).is_err());
+    }
+
+    #[test]
     fn prefix_cache_is_on_by_default_and_honors_opt_out_and_overrides() {
         // Default `genie serve` enables prefix cache with 10-minute TTL and adaptive budget.
         let default_cfg = parse_serve(&arguments(&["--model", "m"]))
@@ -5051,7 +5302,7 @@ mod tests {
             .expect("prefix cache enabled by default");
         assert_eq!(default_cfg.page_size, DEFAULT_KV_PAGE_SIZE);
         assert_eq!(default_cfg.hot_bytes, 6 * GIB);
-        assert_eq!(default_cfg.ttl_ms, 600_000);
+        assert_eq!(default_cfg.ttl_ms, 1_800_000);
         assert_eq!(default_cfg.salt, "genie");
         assert_eq!(default_cfg.admission_total_bytes, 12 * GIB);
 
@@ -5163,7 +5414,7 @@ mod tests {
             ("--prefix-cache-disk-quota", "1048576"),
             ("--prefix-cache-hot-bytes", "1048576"),
             ("--prefix-cache-page-size", "32"),
-            ("--prefix-cache-ttl-ms", "60000"),
+            ("--prefix-cache-ttl", "60000"),
             ("--prefix-cache-peak-headroom", "1048576"),
             ("--prefix-cache-session-cap", "2097152"),
             ("--prefix-cache-salt", "custom"),
@@ -5220,6 +5471,132 @@ mod tests {
             "not-a-number",
         ]))
         .is_err());
+
+        // When HOME is present, `serve` enables the default SSD cold tier automatically,
+        // accepts `--prefix-cache-disk-quota` standalone, and supports `--no-prefix-cache-cold`.
+        let home_env = |key: &str| {
+            if key == "HOME" {
+                Some("/tmp/genie-test-home".to_string())
+            } else {
+                None
+            }
+        };
+        let serve_default =
+            parse_serve_with_env(&arguments(&["--model", "m"]), home_env).expect("serve parses");
+        assert!(serve_default.prefix_cache.uses_default_cold_dir());
+        let serve_default_cfg = serve_default
+            .prefix_cache
+            .into_config(4096, None)
+            .expect("validates")
+            .expect("enabled");
+        assert_eq!(
+            serve_default_cfg.cold_dir,
+            Some(PathBuf::from(
+                "/tmp/genie-test-home/.cache/genie/prefix-cache"
+            ))
+        );
+        assert_eq!(
+            serve_default_cfg.cold_disk_quota,
+            Some(4 * 1024 * 1024 * 1024)
+        );
+
+        let serve_quota_only = parse_serve_with_env(
+            &arguments(&["--model", "m", "--prefix-cache-disk-quota", "8g"]),
+            home_env,
+        )
+        .expect("quota-only parses");
+        assert!(serve_quota_only.prefix_cache.uses_default_cold_dir());
+        let serve_quota_cfg = serve_quota_only
+            .prefix_cache
+            .into_config(4096, None)
+            .expect("quota-only validates")
+            .expect("enabled");
+        assert_eq!(
+            serve_quota_cfg.cold_dir,
+            Some(PathBuf::from(
+                "/tmp/genie-test-home/.cache/genie/prefix-cache"
+            ))
+        );
+        assert_eq!(serve_quota_cfg.cold_disk_quota, Some(8 * GIB));
+
+        let serve_no_cold = parse_serve_with_env(
+            &arguments(&["--model", "m", "--no-prefix-cache-cold"]),
+            home_env,
+        )
+        .expect("no-cold parses");
+        assert!(!serve_no_cold.prefix_cache.uses_default_cold_dir());
+        let serve_no_cold_cfg = serve_no_cold
+            .prefix_cache
+            .into_config(4096, None)
+            .expect("no-cold validates")
+            .expect("hot remains enabled");
+        assert_eq!(serve_no_cold_cfg.cold_dir, None);
+        assert_eq!(serve_no_cold_cfg.cold_disk_quota, None);
+
+        // Combining --no-prefix-cache-cold with cold flags or --no-prefix-cache fails.
+        for args in [
+            &[
+                "--model",
+                "m",
+                "--no-prefix-cache-cold",
+                "--prefix-cache-cold-dir",
+                "/tmp/c",
+            ][..],
+            &[
+                "--model",
+                "m",
+                "--no-prefix-cache-cold",
+                "--prefix-cache-disk-quota",
+                "8g",
+            ][..],
+            &[
+                "--model",
+                "m",
+                "--no-prefix-cache",
+                "--no-prefix-cache-cold",
+            ][..],
+        ] {
+            assert!(
+                parse_serve_with_env(&arguments(args), home_env)
+                    .expect("parses")
+                    .prefix_cache
+                    .into_config(4096, None)
+                    .is_err(),
+                "expected conflict for {args:?}"
+            );
+        }
+
+        // Explicit cold-dir overrides default and marks uses_default_cold_dir = false.
+        let serve_explicit = parse_serve_with_env(
+            &arguments(&["--model", "m", "--prefix-cache-cold-dir", "/tmp/explicit"]),
+            home_env,
+        )
+        .expect("explicit parses");
+        assert!(!serve_explicit.prefix_cache.uses_default_cold_dir());
+
+        // Human-readable duration suffixes for --prefix-cache-ttl.
+        for (raw, expected_ms) in [
+            ("0", 0u64),
+            ("500", 500),
+            ("500ms", 500),
+            ("45s", 45_000),
+            ("30m", 1_800_000),
+            ("2H", 7_200_000),
+        ] {
+            let cfg = parse_serve(&arguments(&["--model", "m", "--prefix-cache-ttl", raw]))
+                .expect("ttl parses")
+                .prefix_cache
+                .into_config(4096, None)
+                .expect("ttl validates")
+                .expect("enabled");
+            assert_eq!(cfg.ttl_ms, expected_ms, "raw={raw}");
+        }
+        for bad in ["", "30d", "1.5m", "-5s", "abc"] {
+            assert!(
+                parse_serve(&arguments(&["--model", "m", "--prefix-cache-ttl", bad])).is_err(),
+                "expected invalid ttl for {bad:?}"
+            );
+        }
     }
 
     #[test]
@@ -5409,7 +5786,7 @@ mod tests {
             ("GENIE_NO_PREFIX_CACHE", "0"),
             ("GENIE_PREFIX_CACHE_PAGE_SIZE", "64"),
             ("GENIE_PREFIX_CACHE_HOT_BYTES", "4194304"),
-            ("GENIE_PREFIX_CACHE_TTL_MS", "60000"),
+            ("GENIE_PREFIX_CACHE_TTL", "60000"),
             ("GENIE_PREFIX_CACHE_PEAK_HEADROOM", "2097152"),
             ("GENIE_PREFIX_CACHE_SESSION_CAP", "6291456"),
             ("GENIE_PREFIX_CACHE_SALT", "env-salt"),

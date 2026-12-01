@@ -168,6 +168,14 @@ pub fn classify_log_level(line: &str) -> u8 {
     }
 }
 
+/// Whether a classified log level should also be mirrored to `StandardErrorPath`
+/// (`genie.err.log`). Only error lines are mirrored so healthy background
+/// operation keeps `genie.err.log` at 0 bytes while still capturing runtime
+/// errors and pre-startup crashes alongside Apple Unified Logging.
+pub fn should_mirror_to_error_log(level: u8) -> bool {
+    level == OS_LOG_LEVEL_ERROR
+}
+
 /// Sanitize a log line into a valid NUL-free C string for `os_log`.
 fn sanitize_c_message(line: &str) -> CString {
     if !line.as_bytes().contains(&0) {
@@ -233,7 +241,7 @@ mod sys {
 
 /// Supervise a child `genie serve` process under `launchd`, forwarding every
 /// stdout/stderr line into Apple Unified Logging (`subsystem == "ai.gpustack.genie"`)
-/// while mirroring lines to our own stdout/stderr fallback logs.
+/// while mirroring only error-level lines to `stderr` (`genie.err.log`).
 pub fn run_oslog_supervised_serve(serve_args: &[String]) -> Result<(), String> {
     let exe = std::env::current_exe()
         .map_err(|err| format!("failed to resolve genie binary path: {err}"))?;
@@ -254,11 +262,14 @@ pub fn run_oslog_supervised_serve(serve_args: &[String]) -> Result<(), String> {
         let log = Arc::clone(&logger);
         thread::spawn(move || {
             let reader = BufReader::new(pipe);
-            let mut out = std::io::stdout().lock();
             for line in reader.lines().map_while(Result::ok) {
-                log.emit(classify_log_level(&line), &line);
-                let _ = writeln!(out, "{line}");
-                let _ = out.flush();
+                let level = classify_log_level(&line);
+                log.emit(level, &line);
+                if should_mirror_to_error_log(level) {
+                    let mut err = std::io::stderr().lock();
+                    let _ = writeln!(err, "{line}");
+                    let _ = err.flush();
+                }
             }
         })
     });
@@ -267,11 +278,14 @@ pub fn run_oslog_supervised_serve(serve_args: &[String]) -> Result<(), String> {
         let log = Arc::clone(&logger);
         thread::spawn(move || {
             let reader = BufReader::new(pipe);
-            let mut err = std::io::stderr().lock();
             for line in reader.lines().map_while(Result::ok) {
-                log.emit(classify_log_level(&line), &line);
-                let _ = writeln!(err, "{line}");
-                let _ = err.flush();
+                let level = classify_log_level(&line);
+                log.emit(level, &line);
+                if should_mirror_to_error_log(level) {
+                    let mut err = std::io::stderr().lock();
+                    let _ = writeln!(err, "{line}");
+                    let _ = err.flush();
+                }
             }
         })
     });
@@ -418,17 +432,16 @@ mod tests {
 
     #[test]
     fn classify_log_level_distinguishes_errors_and_default() {
-        assert_eq!(
-            classify_log_level("genie: serving model 'genie' on 0.0.0.0:8000"),
-            OS_LOG_LEVEL_DEFAULT
-        );
-        assert_eq!(
-            classify_log_level("genie: error: failed to open model"),
-            OS_LOG_LEVEL_ERROR
-        );
-        assert_eq!(
-            classify_log_level("thread 'main' panicked at foo.rs:1"),
-            OS_LOG_LEVEL_ERROR
-        );
+        let info = classify_log_level("genie: serving model 'genie' on 0.0.0.0:8000");
+        assert_eq!(info, OS_LOG_LEVEL_DEFAULT);
+        assert!(!should_mirror_to_error_log(info));
+
+        let err = classify_log_level("genie: error: failed to open model");
+        assert_eq!(err, OS_LOG_LEVEL_ERROR);
+        assert!(should_mirror_to_error_log(err));
+
+        let panic = classify_log_level("thread 'main' panicked at foo.rs:1");
+        assert_eq!(panic, OS_LOG_LEVEL_ERROR);
+        assert!(should_mirror_to_error_log(panic));
     }
 }
