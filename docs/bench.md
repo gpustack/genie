@@ -346,7 +346,7 @@ fi
 
 #### 2. Qwen3.8-27B (4-bit) — Multi-Turn Prefix Similarity, Prefix Cache ON, `conc = 8`
 
-Turn-2 prefill throughput on `~3900`-token branching prompts sharing `0%`–`80%` prefix (`1×` / `8×` total `tok/s`). Both baseline and `+dflash2` arms are reported for `genie` so `+dflash2` comparisons against `splash+dflash2` are strictly 1:1 on the same checkpoint and `BF16` drafter:
+Turn-2 prefill throughput on `~3900`-token branching prompts sharing `0%`–`80%` prefix (`1×` / `8×` total `tok/s`). Both baseline and `+dflash2` arms are reported for `genie` so `+dflash2` comparisons against `splash+dflash2` are strictly 1:1 on the same checkpoint and `BF16` drafter. `mlx-dspark` and `llama.cpp` are benchmarked in baseline mode for `conc = 8` multi-turn (`mlx-dspark+dflash2` is single-lane `--max-batch 1` and cannot batch `8×`, and `llama.cpp` cannot rewind GDN state on mid-turn branches regardless of drafter):
 
 | Engine | Config Basis | 0% Cold (`1×` / `8×`) | 20% Sim (`1×` / `8×`) | 50% Sim (`1×` / `8×`) | 80% Sim (`1×` / `8×`) | 80% 8× Wall | Peak RSS (`GiB`) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
