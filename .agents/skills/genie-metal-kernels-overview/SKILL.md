@@ -23,7 +23,7 @@ Modeled after ForgeKernel's `hw_kb`, this repository skill is Genie's **living, 
 ├── SKILL.md                                     # Kernel map, workflow & living-KB rules
 └── references/
     ├── TEMPLATE.md                              # Mandatory schema for every kernel/hardware card
-    ├── hardware-profiles.md                     # Verified M1–M5 specs, rooflines & M_ridge(W, A)
+    ├── hardware_profiles.md                     # Verified M1–M5 specs, rooflines & M_ridge(W, A)
     ├── common/                                  # Cross-family kernels, dataflow, tiling & scheduling
     │   ├── index.md
     │   ├── kernel_generality_and_blast_radius.md
@@ -34,16 +34,18 @@ Modeled after ForgeKernel's `hw_kb`, this repository skill is Genie's **living, 
     │   ├── q4_decode_coalescing.md
     │   ├── q5_g64_unpack.md
     │   ├── q568_decode_and_skinny_hmma.md
+    │   ├── narrow_bf16_f32_mma_and_stacked_views.md
     │   ├── fwht32_incoherence.md
     │   ├── splitk_online_softmax.md
     │   ├── chunked_wy_recurrence.md
-    │   ├── gpu_residency_keepalive.md
-    │   ├── ane_heterogeneous_ffn.md
-    │   ├── moe_grouped_gemm_and_tiering.md
+    │   ├── state_codec_and_prefix_checkpoints.md
+    │   ├── paged_relpos_attention_and_batched_state.md
     │   ├── segment_bidirectional_attention.md
-    │   ├── looped_moe_batched_state_and_f32_mma.md
-    │   ├── mla_dsa_ihc_and_e512_moe.md
-    │   └── radix_select_sampling.md
+    │   ├── mla_dsa_and_hyper_connections.md
+    │   ├── moe_grouped_gemm_and_tiering.md
+    │   ├── radix_select_sampling.md
+    │   ├── gpu_residency_keepalive.md
+    │   └── ane_heterogeneous_ffn.md
     ├── apple8/                                  # Apple8 (M2 / M2 Ultra) verified hardware recipes
     │   ├── index.md
     │   └── simdgroup_half_mma.md
@@ -51,8 +53,9 @@ Modeled after ForgeKernel's `hw_kb`, this repository skill is Genie's **living, 
         ├── index.md
         ├── metal4_tensor_ops_fp16.md
         ├── metal4_w4a8_int8.md
-        ├── mxu_repacked_w4a8_and_tensor_prefill.md
-        └── apple10_skinny_s8.md
+        ├── metal4_w4a8_repacked.md
+        ├── metal4_tensor_attention_and_gdn.md
+        └── skinny_s8_and_m32_verify.md
 ```
 
 ---
@@ -89,7 +92,7 @@ Follow this hardware-first, blast-radius-safe loop every time:
    - **Tier 2 (`crates/models/<model>/`)**: keep model-specific glue kernels (architecture-peculiar vision patching/CLS/LayerScale, hardcoded channel fusions, custom depth/loop controllers, checkpoint adapters) isolated inside that model's own crate to contain blast radius. Promote to `crates/metal` only when reused across distinct architectures with a fully parameterized interface.
 2. **Sense the Real Hardware First**
    - Query `MTLDevice` for **both** orthogonal axes (`MTLGPUFamily` generation + `Metal` stack version), AND account for the device's **actual compute-to-bandwidth ratio** (not just chip generation; different SKUs within the same family have different core/BW ratios and thermal envelopes).
-   - Read `references/hardware-profiles.md`, `references/common/index.md`, and the matching `references/<arch>/index.md` **before** designing a tile, schedule, or batch budget.
+   - Read `references/hardware_profiles.md`, `references/common/index.md`, and the matching `references/<arch>/index.md` **before** designing a tile, schedule, or batch budget.
 3. **Profile Amdahl Breakdown Before Optimizing Any Kernel**
    - Never guess the bottleneck. Measure the end-to-end phase split first (linear GEMMs vs attention vs recurrent linear-attention/SSM vs norm/conv/barriers).
    - Compute the **Roofline ridge point** `M_ridge(W, A)` (`references/common/bitwidth_aware_tiling.md`) to classify the target shape as **memory-bandwidth bound** (`M << M_ridge`), **transition** (`M ~ M_ridge`), or **compute/ALU bound** (`M >> M_ridge`).
@@ -123,21 +126,23 @@ Follow this hardware-first, blast-radius-safe loop every time:
 | Choosing `(BM, BN, BK, SG_M, SG_N)` for `Q4`/`Q5`/`Q6`/`Q8`/`BF16` × `A8`/`A16`/`A32` | `references/common/bitwidth_aware_tiling.md` |
 | Self-probing device compute/BW ratio & sizing parallel verify budgets (`apple8` vs `apple10`) | `references/common/roofline_probe_and_spec_budget.md` |
 | Deciding zero-copy `mmap` row-major vs load-time tile repacking (AoSoA) | `references/common/layout_soa_aos_aosoa.md` |
-| Single-token decode (`M = 1`) or small-batch (`M = 2..8`) under-utilizing DRAM BW | `references/common/q4_decode_coalescing.md` + `references/common/q568_decode_and_skinny_hmma.md` + `references/apple10/apple10_skinny_s8.md` |
+| Single-token decode (`M = 1`) or small-batch (`M = 2..8`) under-utilizing DRAM BW | `references/common/q4_decode_coalescing.md` + `references/common/q568_decode_and_skinny_hmma.md` + `references/apple10/skinny_s8_and_m32_verify.md` |
 | Unpacking `Q5G64` (`10 u32 / 64 weights`), `Q6G64`/`Q8G64` skinny HMMA, or hitting TG SRAM occupancy cliffs | `references/common/q5_g64_unpack.md` + `references/common/q568_decode_and_skinny_hmma.md` |
+| Narrow FP32-input BF16 projections (`16×16×32` `simdgroup_float8x8`), low-rank `R=64` loop controllers, stacked `Q6G64` views & depth `AttnRes` mixing | `references/common/narrow_bf16_f32_mma_and_stacked_views.md` |
 | Register-only online Block-32 Walsh-Hadamard (`fwht32`) & fused quantizer bridges | `references/common/fwht32_incoherence.md` |
 | Long-context decode / draft attention stalled on 1 simdgroup | `references/common/splitk_online_softmax.md` |
 | Sequential linear-attention / delta-rule recurrence dominating prefill | `references/common/chunked_wy_recurrence.md` |
 | Compact GPU `INT8`/`BF16` recurrent prefix-state codecs & zero-split multi-checkpoint capture | `references/common/state_codec_and_prefix_checkpoints.md` |
-| Absorbed MLA (`matmul2d` `10.6×`), `AGXMetalG17X` `32,768 B` TG limit, `-ffast-math` signed-zero radix sort, `E=512` `16`-SG scans/`ClampedSwiGlu` & Apple8 Split-K wide reduction (`2.73×`) | `references/common/mla_dsa_ihc_and_e512_moe.md` |
+| Dual-pool O(1) SWA + Global zero-copy paged RelPos attention (`Bf16`/`Int8`), single-pass `sg4`, & multi-lane `ShortConv` state fusion | `references/common/paged_relpos_attention_and_batched_state.md` |
+| Absorbed MLA (`matmul2d` `10.6×`), `AGXMetalG17X` `32,768 B` TG limit, `-ffast-math` signed-zero radix sort & Apple8 Split-K wide multi-stream reduction (`2.73×`) | `references/common/mla_dsa_and_hyper_connections.md` |
 | Stochastic GPU sampling (`temperature > 0`, `top_k`, `top_p`) slow on large vocabularies (`V >= 150K`) or 8-row verify blocks | `references/common/radix_select_sampling.md` |
 | Idle server TTFT spike (`+300–450 ms` after `>= 1.5 s` quiet on M1–M5) | `references/common/gpu_residency_keepalive.md` |
 | Heterogeneous GPU:ANE split FFN prefill auto-calibration & idle release/restore | `references/common/ane_heterogeneous_ffn.md` |
-| Sparse MoE Indirect Grouped GEMV (`M <= 16`), Layer-First `{64,32,16}` Grouped GEMM (`T > 16`), UMA residency & SSD tiering | `references/common/moe_grouped_gemm_and_tiering.md` |
+| Sparse MoE Indirect Grouped GEMV (`M <= 16`), Layer-First `{128,64,32,16}` Grouped GEMM (`512`-expert `16`-SG scans, `ClampedSwiGlu`, `1024/2112`-row cold prefill), UMA residency & SSD tiering | `references/common/moe_grouped_gemm_and_tiering.md` |
 | Bidirectional `cu_seqlens` segment attention (`4096×16×72`), register-budget vs L1-streamed `q4` online softmax | `references/common/segment_bidirectional_attention.md` |
-| Narrow FP32-input BF16 projections (`16×16×32` `simdgroup_float8x8`), low-rank `R=64` loop controllers, stacked `Q6G64` views, dual-pool O(1) SWA + Global zero-copy paged RelPos attention & `1024`-row MoE prefill | `references/common/looped_moe_batched_state_and_f32_mma.md` |
 | Apple8 (`M2 / M2 Ultra`) half-MMA prefill, two-pass tiled F16 GEMM, skinny decode & AMX co-prefill | `references/apple8/simdgroup_half_mma.md` |
 | Apple10 (`M5 / M5 Max`) Metal 4 FP16/BF16 TensorOps (`mpp::tensor_ops`) & zero-SRAM `m32` | `references/apple10/metal4_tensor_ops_fp16.md` |
-| Apple10 (`M5 / M5 Max`) Metal 4 W4A8 (`int8 × int8 → int32`) prefill, `m64` verify & SDK gotchas | `references/apple10/metal4_w4a8_int8.md` |
-| Apple10 (`M5 / M5 Max`) load-time `512 B` MXU-repacked `Q4G64`/`Q4G32` W4A8 (`104.5 TFLOPS`), `M16Sk8`/`M32Sk2` verify, `<104`-VGPR RHT `fwht32`, deferred `BF16` residual fusion & `matmul2d` paged attention / WY GDN | `references/apple10/mxu_repacked_w4a8_and_tensor_prefill.md` |
+| Apple10 (`M5 / M5 Max`) Metal 4 zero-staging W4A8 (`int8 × int8 → int32`) prefill, `m64` verify & SDK gotchas | `references/apple10/metal4_w4a8_int8.md` |
+| Apple10 (`M5 / M5 Max`) load-time `512 B` MXU-repacked `Q4G64`/`Q4G32` W4A8 (`104.5 TFLOPS`), `M16Sk8`/`M32Sk2` verify, `<104`-VGPR RHT `fwht32` & deferred `BF16` residual fusion | `references/apple10/metal4_w4a8_repacked.md` |
+| Apple10 (`M5 / M5 Max`) direct-DMA `INT8 QK^T` paged FlashAttention, `256`-thread `matmul2d` Chunk-64 WY GDN prefill & tree-parallel `W <= 16` WY GDN verify | `references/apple10/metal4_tensor_attention_and_gdn.md` |
 | Adding or updating a GPU-certified kernel/hardware recipe card | `references/TEMPLATE.md` |
