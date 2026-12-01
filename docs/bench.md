@@ -1,6 +1,6 @@
 # Benchmarking
 
-[tools/bench/](../tools/bench/) is a single-command cross-engine benchmark suite for Apple Silicon comparing **`genie`**, **`llama.cpp`**, **`mlx-lm`**, **`mlx-dspark`**, **`uzu`**, **`splash`**, and **`strata`** — including **baseline vs `+dflash2` speculative decoding** and **multi-model cross-comparisons** — over their OpenAI-compatible HTTP APIs.
+[tools/bench/](../tools/bench/) is a single-command cross-engine benchmark suite for Apple Silicon comparing **`genie`**, **`llama.cpp`**, **`mlx-lm`**, **`mlx-dspark`**, **`uzu`**, and **`splash`** (with standalone **`strata`** comparisons also included for `Inkling-2-Mini`) — including **baseline vs `+dflash2` speculative decoding** and **multi-model cross-comparisons** — over their OpenAI-compatible HTTP APIs.
 
 ## Quick Start
 
@@ -74,7 +74,7 @@ $BENCH_HOME/
     └── logs/                       # Per-(model, arm) engine server logs
 ```
 
-Models and DFlash2 drafters are downloaded once and reused on subsequent runs. To point an engine at an existing local target model, drafter checkpoint, or prebuilt binary, pass `--model-dir`, `--draft-dir`, or `--engine-bin`:
+Models and DFlash2 drafters are downloaded once and reused on subsequent runs. (`strata` manages its own proprietary `.strt` model files and standalone `strata-inkling` runtime outside `$BENCH_HOME`; its `Inkling-2-Mini` tables below are measured over its OpenAI-compatible HTTP endpoint using the same suites.) To point an engine at an existing local target model, drafter checkpoint, or prebuilt binary, pass `--model-dir`, `--draft-dir`, or `--engine-bin`:
 
 ```sh
 python3 tools/bench/run.py \
