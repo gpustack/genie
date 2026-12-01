@@ -3639,7 +3639,18 @@ fn start_command(arguments: &[String]) -> Result<(), String> {
         print!("{USAGE}");
         return Ok(());
     }
-    let _options = validate_start_arguments(arguments, env_lookup)?;
+    let options = validate_start_arguments(arguments, env_lookup)?;
+    // Download Hugging Face checkpoints in the foreground before starting the
+    // background LaunchAgent so the user sees live progress and the daemon
+    // boots immediately from local cache.
+    let model_hf = match &options.model {
+        ModelSource::HfRepo(spec) => Some(spec),
+        ModelSource::LocalDir(_) => None,
+    };
+    let drafter_hf = options.speculative.drafter_hf.as_ref();
+    if model_hf.is_some() || drafter_hf.is_some() {
+        hub::download_hf_specs_blocking(model_hf, drafter_hf).map_err(|err| err.to_string())?;
+    }
     let cwd = std::env::current_dir()
         .map_err(|err| format!("failed to resolve current directory: {err}"))?;
     let exe = std::env::current_exe()

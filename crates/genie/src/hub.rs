@@ -4,13 +4,14 @@
 //! `$HF_HOME/hub`, or `~/.cache/huggingface/hub`) using the exact snapshot/blob
 //! layout shared by `hf`, `mlx-lm`, `mlx-vlm`, and `transformers`.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use hf_hub::progress::{DownloadEvent, FileStatus, ProgressEvent, ProgressHandler};
+use hf_hub::progress::{DownloadEvent, ProgressEvent, ProgressHandler};
 use hf_hub::HFClient;
 
 /// Standard Hugging Face environment variable for offline cache-only resolution.
@@ -296,13 +297,17 @@ fn format_bytes(bytes: u64) -> String {
 }
 
 struct ProgressState {
+    started_at: Instant,
     last_reported_at: Option<Instant>,
     total_bytes: u64,
+    saw_aggregate: bool,
+    file_bytes: HashMap<String, u64>,
 }
 
 /// Concise, throttled stderr progress handler for `hf-hub` snapshot downloads.
 ///
-/// Never logs tokens or credentials and never blocks the download tasks.
+/// Handles both Xet (`AggregateProgress`) and HTTP/mirror (`Progress { files }`)
+/// download paths. Never logs tokens or credentials and never blocks tasks.
 struct HfProgressReporter {
     label: String,
     start_seen: AtomicBool,
@@ -317,8 +322,11 @@ impl HfProgressReporter {
             start_seen: AtomicBool::new(false),
             total_files: AtomicUsize::new(0),
             state: Mutex::new(ProgressState {
+                started_at: Instant::now(),
                 last_reported_at: None,
                 total_bytes: 0,
+                saw_aggregate: false,
+                file_bytes: HashMap::new(),
             }),
         }
     }
@@ -327,6 +335,28 @@ impl HfProgressReporter {
         self.start_seen
             .load(Ordering::Acquire)
             .then(|| self.total_files.load(Ordering::Acquire))
+    }
+
+    fn emit_line(&self, completed: u64, total: u64, rate: Option<f64>) {
+        if total == 0 {
+            return;
+        }
+        let pct = (completed as f64 / total as f64 * 100.0).min(100.0);
+        match rate {
+            Some(bps) if bps > 0.0 => eprintln!(
+                "genie: downloading {}: {}/{} ({pct:.0}%, {}/s)",
+                self.label,
+                format_bytes(completed),
+                format_bytes(total),
+                format_bytes(bps as u64),
+            ),
+            _ => eprintln!(
+                "genie: downloading {}: {}/{} ({pct:.0}%)",
+                self.label,
+                format_bytes(completed),
+                format_bytes(total),
+            ),
+        }
     }
 }
 
@@ -342,9 +372,13 @@ impl ProgressHandler for HfProgressReporter {
             } => {
                 self.total_files.store(*total_files, Ordering::Release);
                 self.start_seen.store(true, Ordering::Release);
+                let now = Instant::now();
                 if let Ok(mut guard) = self.state.lock() {
+                    guard.started_at = now;
                     guard.total_bytes = *total_bytes;
-                    guard.last_reported_at = Some(Instant::now());
+                    guard.last_reported_at = Some(now);
+                    guard.saw_aggregate = false;
+                    guard.file_bytes.clear();
                 }
                 if *total_bytes > 0 {
                     eprintln!(
@@ -367,66 +401,63 @@ impl ProgressHandler for HfProgressReporter {
                 bytes_per_sec,
             } => {
                 let now = Instant::now();
-                let should_emit = match self.state.lock() {
+                let emit = match self.state.lock() {
                     Ok(mut guard) => {
+                        guard.saw_aggregate = true;
                         let done = *total_bytes > 0 && *bytes_completed >= *total_bytes;
                         let elapsed_ok = guard
                             .last_reported_at
                             .is_none_or(|prev| now.duration_since(prev) >= PROGRESS_INTERVAL);
                         if done || elapsed_ok {
                             guard.last_reported_at = Some(now);
-                            true
+                            let rate = bytes_per_sec.filter(|r| *r > 0.0).or_else(|| {
+                                let secs = now.duration_since(guard.started_at).as_secs_f64();
+                                (secs > 0.1).then(|| *bytes_completed as f64 / secs)
+                            });
+                            Some((*bytes_completed, *total_bytes, rate))
                         } else {
-                            false
+                            None
                         }
                     }
-                    Err(_) => false,
+                    Err(_) => None,
                 };
-                if should_emit && *total_bytes > 0 {
-                    let pct = (*bytes_completed as f64 / *total_bytes as f64 * 100.0).min(100.0);
-                    match bytes_per_sec {
-                        Some(rate) if *rate > 0.0 => eprintln!(
-                            "genie: downloading {}: {}/{} ({pct:.0}%, {}/s)",
-                            self.label,
-                            format_bytes(*bytes_completed),
-                            format_bytes(*total_bytes),
-                            format_bytes(*rate as u64),
-                        ),
-                        _ => eprintln!(
-                            "genie: downloading {}: {}/{} ({pct:.0}%)",
-                            self.label,
-                            format_bytes(*bytes_completed),
-                            format_bytes(*total_bytes),
-                        ),
-                    }
+                if let Some((completed, total, rate)) = emit {
+                    self.emit_line(completed, total, rate);
                 }
             }
             DownloadEvent::Progress { files } => {
                 let now = Instant::now();
-                for file in files {
-                    if file.status == FileStatus::Complete && file.total_bytes > 0 {
-                        let should_emit = match self.state.lock() {
-                            Ok(mut guard) => {
-                                let elapsed_ok = guard.last_reported_at.is_none_or(|prev| {
-                                    now.duration_since(prev) >= PROGRESS_INTERVAL
-                                });
-                                if elapsed_ok {
-                                    guard.last_reported_at = Some(now);
-                                    true
-                                } else {
-                                    false
-                                }
+                let emit = match self.state.lock() {
+                    Ok(mut guard) => {
+                        for file in files {
+                            let entry = guard.file_bytes.entry(file.filename.clone()).or_insert(0);
+                            if file.bytes_completed > *entry {
+                                *entry = file.bytes_completed;
                             }
-                            Err(_) => false,
-                        };
-                        if should_emit {
-                            eprintln!(
-                                "genie: downloaded {} ({})",
-                                file.filename,
-                                format_bytes(file.total_bytes),
-                            );
+                        }
+                        if guard.saw_aggregate {
+                            None
+                        } else {
+                            let completed: u64 = guard.file_bytes.values().copied().sum();
+                            let total = guard.total_bytes.max(completed);
+                            let done = total > 0 && completed >= total;
+                            let elapsed_ok = guard
+                                .last_reported_at
+                                .is_none_or(|prev| now.duration_since(prev) >= PROGRESS_INTERVAL);
+                            if total > 0 && (done || elapsed_ok) {
+                                guard.last_reported_at = Some(now);
+                                let secs = now.duration_since(guard.started_at).as_secs_f64();
+                                let rate = (secs > 0.1).then(|| completed as f64 / secs);
+                                Some((completed, total, rate))
+                            } else {
+                                None
+                            }
                         }
                     }
+                    Err(_) => None,
+                };
+                if let Some((completed, total, rate)) = emit {
+                    self.emit_line(completed, total, rate);
                 }
             }
             DownloadEvent::Complete => {
@@ -657,5 +688,36 @@ mod tests {
         assert_eq!(format_bytes(2048), "2.0 KiB");
         assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MiB");
         assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.00 GiB");
+    }
+
+    #[test]
+    fn progress_reporter_aggregates_per_file_http_progress_without_xet_aggregate() {
+        use hf_hub::progress::{FileProgress, FileStatus};
+
+        let reporter = HfProgressReporter::new("owner/repo".to_string());
+        reporter.on_progress(&ProgressEvent::Download(DownloadEvent::Start {
+            total_files: 2,
+            total_bytes: 1000,
+        }));
+        reporter.on_progress(&ProgressEvent::Download(DownloadEvent::Progress {
+            files: vec![FileProgress {
+                filename: "a.safetensors".to_string(),
+                bytes_completed: 400,
+                total_bytes: 600,
+                status: FileStatus::InProgress,
+            }],
+        }));
+        reporter.on_progress(&ProgressEvent::Download(DownloadEvent::Progress {
+            files: vec![FileProgress {
+                filename: "b.safetensors".to_string(),
+                bytes_completed: 250,
+                total_bytes: 400,
+                status: FileStatus::InProgress,
+            }],
+        }));
+
+        let guard = reporter.state.lock().expect("state lock");
+        assert!(!guard.saw_aggregate);
+        assert_eq!(guard.file_bytes.values().copied().sum::<u64>(), 650);
     }
 }
