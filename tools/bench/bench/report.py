@@ -459,6 +459,56 @@ def _has_alignment_metadata(results: list[dict]) -> bool:
     return any(isinstance(row.get("alignment"), dict) for row in results)
 
 
+def _has_agentx_metrics(results: list[dict]) -> bool:
+    return any(
+        any(k.startswith("agentx_") for k in (row.get("metrics") or {}))
+        for row in results
+    )
+
+
+def _render_agentx_table(results: list[dict]) -> list[str]:
+    lines = [
+        "| Engine | Mode | Dataset | Duration / Conc | Requests (Err) | TTFT p50 / p90 (ms) | ITL p50 / p90 (ms) | Output (tok/s) | Per-User (tok/s) | Cache Hit | Valid |",
+        "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+    ]
+    for row in results:
+        m = row.get("metrics") or {}
+        if not any(k.startswith("agentx_") for k in m):
+            continue
+        dataset = str(m.get("agentx_dataset") or "—")
+        dur = m.get("agentx_duration_s")
+        conc = m.get("agentx_concurrency")
+        dur_conc = f"{dur}s / c={conc}" if dur is not None and conc is not None else "—"
+        reqs = m.get("agentx_requests")
+        errs = m.get("agentx_error_requests", 0)
+        req_cell = f"{reqs} ({errs})" if reqs is not None else "—"
+        ttft_p50 = m.get("agentx_ttft_p50_ms")
+        ttft_p90 = m.get("agentx_ttft_p90_ms")
+        ttft_cell = (
+            f"{ttft_p50:.1f} / {ttft_p90:.1f}"
+            if ttft_p50 is not None and ttft_p90 is not None
+            else _fmt(ttft_p50)
+        )
+        itl_p50 = m.get("agentx_itl_p50_ms")
+        itl_p90 = m.get("agentx_itl_p90_ms")
+        itl_cell = (
+            f"{itl_p50:.2f} / {itl_p90:.2f}"
+            if itl_p50 is not None and itl_p90 is not None
+            else _fmt(itl_p50)
+        )
+        cache_pct = m.get("agentx_cache_hit_pct")
+        cache_hit = f"{float(cache_pct):.1f}%" if cache_pct is not None else "—"
+        valid = "yes" if m.get("agentx_submission_valid") else "probe (<900s)"
+        lines.append(
+            f"| {_row_label(row)} | {_row_mode(row)} | `{dataset}` | {dur_conc} "
+            f"| {req_cell} | {ttft_cell} | {itl_cell} "
+            f"| {_fmt(m.get('agentx_output_tok_s'))} "
+            f"| {_fmt(m.get('agentx_per_user_tok_s'))} "
+            f"| {cache_hit} | {valid} |"
+        )
+    return lines
+
+
 def _render_alignment_table(results: list[dict]) -> list[str]:
     lines = [
         "| Engine | Mode | Config Basis | KV / State / Act | ANE | Prefix Cache | Concurrency | Key Server Flags |",
@@ -528,6 +578,14 @@ def render_markdown(
         ])
         lines.extend(_render_vision_table(results, concurrency))
 
+    if _has_agentx_metrics(results):
+        lines.extend([
+            "",
+            "## AgentX Long-Horizon Coding Replay",
+            "",
+        ])
+        lines.extend(_render_agentx_table(results))
+
     if _has_alignment_metadata(results):
         lines.extend([
             "",
@@ -587,6 +645,13 @@ def render_multi_model_markdown(
                 "",
             ])
             lines.extend(_render_vision_table(model_rows, concurrency))
+        if _has_agentx_metrics(model_rows):
+            lines.extend([
+                "",
+                f"### {model.display_name} (`{model.key}`) — AgentX Long-Horizon Coding Replay",
+                "",
+            ])
+            lines.extend(_render_agentx_table(model_rows))
         if _has_alignment_metadata(model_rows):
             lines.extend([
                 "",

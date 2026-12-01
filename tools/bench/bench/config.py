@@ -10,10 +10,16 @@ import subprocess
 
 
 DEFAULT_BENCH_HOME = Path.home() / ".cache" / "genie-bench"
-ALL_ENGINES = ("genie", "llama.cpp", "mlx-lm", "mlx-dspark", "uzu", "splash")
+ALL_ENGINES = ("genie", "llama.cpp", "mlx-lm", "mlx-dspark", "uzu", "splash", "strata")
+STRATA_PRESETS = ("default", "m5-exact", "m5-fast")
 DEFAULT_TEXT_SUITES = ("prefill", "decode", "cached", "concurrent", "multiturn")
 VISION_SUITES = ("vision", "vision_concurrent")
-ALL_SUITES = DEFAULT_TEXT_SUITES + VISION_SUITES
+AGENTX_SUITES = ("agentx",)
+ALL_SUITES = DEFAULT_TEXT_SUITES + VISION_SUITES + AGENTX_SUITES
+DEFAULT_AGENTX_DATASET = "semianalysis_cc_traces_weka_062126"
+DEFAULT_AGENTX_DURATION_S = 900
+DEFAULT_AGENTX_CONCURRENCY = 2
+DEFAULT_AGENTX_CONTEXT_LENGTH = 131072
 SPECULATIVE_MODES = ("off", "on", "both")
 PREFIX_CACHE_MODES = ("auto", "on", "off")
 DFLASH2_FORMATS = ("genie-fp8", "gguf", "bf16")
@@ -41,6 +47,10 @@ class ModelSpec:
     uzu_model_id: str = ""
     # Optional Splash direct model selector (defaults to local GGUF path)
     splash_model: str = ""
+    # Optional Strata proprietary `.strata` pack repository and filenames
+    strata_repo: str = ""
+    strata_file: str = ""
+    strata_vision_file: str = ""
     # Verified DFlash2 drafter repositories and checkpoint selectors
     dflash2_genie_repo: str = ""
     dflash2_genie_subdir: str = ""
@@ -87,6 +97,9 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         dflash2_gguf_repo="z-lab/Qwen3.8-27B-DFlash2-GGUF",
         dflash2_gguf_file="Qwen3.8-27B-DFlash2-Q8_0.gguf",
         dflash2_bf16_repo="incoai/Qwen3.8-27B-DFlash2",
+        unsupported_engines=(
+            ("strata", "strata-inkling only supports Inkling-2-Mini (.strata)"),
+        ),
     ),
     "qwen3.5-9b": ModelSpec(
         key="qwen3.5-9b",
@@ -98,6 +111,9 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         base_repo="Qwen/Qwen3.5-9B",
         uzu_model_id="trymirai/Qwen3.5-9B-M",
         splash_model="unsloth/Qwen3.5-9B-GGUF:Q4_K_M",
+        unsupported_engines=(
+            ("strata", "strata-inkling only supports Inkling-2-Mini (.strata)"),
+        ),
     ),
     "qwen3.5-27b": ModelSpec(
         key="qwen3.5-27b",
@@ -109,6 +125,9 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         base_repo="Qwen/Qwen3.5-27B",
         uzu_model_id="",
         splash_model="unsloth/Qwen3.5-27B-GGUF:Q4_K_M",
+        unsupported_engines=(
+            ("strata", "strata-inkling only supports Inkling-2-Mini (.strata)"),
+        ),
     ),
     "qwen3.6-35b-a3b": ModelSpec(
         key="qwen3.6-35b-a3b",
@@ -121,6 +140,9 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         uzu_model_id="",
         splash_model="unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M",
         dflash2_bf16_repo="incoai/Qwen3.6-35B-A3B-DFlash2",
+        unsupported_engines=(
+            ("strata", "strata-inkling only supports Inkling-2-Mini (.strata)"),
+        ),
     ),
     "inkling-2-mini": ModelSpec(
         key="inkling-2-mini",
@@ -132,6 +154,9 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         base_repo="thinkingmachines/Inkling-2-Mini",
         uzu_model_id="",
         splash_model="unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M",
+        strata_repo="strata-engine/Inkling-2-Mini-Strata",
+        strata_file="Inkling-2-Mini-SQ-20.strata",
+        strata_vision_file="Inkling-2-Mini-Vision.strata",
         dflash2_bf16_repo="incoai/Inkling-2-Mini-DFlash2",
         unsupported_engines=(
             ("mlx-lm", "mlx-lm does not support inkling2_loop architecture"),
@@ -175,6 +200,10 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
             (
                 "splash",
                 "splash does not support hy_v4_flash architecture (Engram + DFly2)",
+            ),
+            (
+                "strata",
+                "strata-inkling only supports Inkling-2-Mini (.strata)",
             ),
         ),
     ),
@@ -256,6 +285,16 @@ ENGINE_REPOS: dict[str, EngineRepo] = {
         default_concurrency="4",
         vision_support="mlx-or-mmproj",
     ),
+    "strata": EngineRepo(
+        name="strata",
+        repo_url="https://github.com/Niko1221/Strata.git",
+        model_format="strata",
+        dflash2_mode="toggleable",
+        draft_format="",
+        kv_cache_default="fp16/fp16 (fp8 under M5 FAST)",
+        default_concurrency="8 (--parallel)",
+        vision_support="native",
+    ),
 }
 
 
@@ -322,10 +361,17 @@ class BenchConfig:
     force_drafter: bool = False
     splash_disable_ane: bool = False
     splash_aligned: bool = False
+    strata_preset: str = "default"
     genie_activation_format: str | None = None
     genie_kv_format: str | None = None
     genie_cached_state_format: str | None = None
     genie_no_ane_accelerate: bool = False
+    genie_prefix_cache_cold: bool = False
+    genie_prefix_cache_disk_quota: str = "8g"
+    agentx_dataset: str = DEFAULT_AGENTX_DATASET
+    agentx_duration_s: int = DEFAULT_AGENTX_DURATION_S
+    agentx_concurrency: int = DEFAULT_AGENTX_CONCURRENCY
+    agentx_bin: Path | None = None
     update_engines: bool = True
     skip_build: bool = False
     prepare_only: bool = False
@@ -361,10 +407,17 @@ class BenchConfig:
         force_drafter: bool = False,
         splash_disable_ane: bool = False,
         splash_aligned: bool = False,
+        strata_preset: str = "default",
         genie_activation_format: str | None = None,
         genie_kv_format: str | None = None,
         genie_cached_state_format: str | None = None,
         genie_no_ane_accelerate: bool = False,
+        genie_prefix_cache_cold: bool = False,
+        genie_prefix_cache_disk_quota: str = "8g",
+        agentx_dataset: str = DEFAULT_AGENTX_DATASET,
+        agentx_duration_s: int = DEFAULT_AGENTX_DURATION_S,
+        agentx_concurrency: int = DEFAULT_AGENTX_CONCURRENCY,
+        agentx_bin: Path | None = None,
         update_engines: bool = True,
         skip_build: bool = False,
         prepare_only: bool = False,
@@ -414,6 +467,14 @@ class BenchConfig:
                 f"invalid genie_cached_state_format {genie_cached_state_format!r}; "
                 f"expected one of {GENIE_CACHED_STATE_FORMATS}"
             )
+        if strata_preset not in STRATA_PRESETS:
+            raise ValueError(
+                f"invalid strata_preset {strata_preset!r}; expected one of {STRATA_PRESETS}"
+            )
+        if agentx_duration_s < 1:
+            raise ValueError(f"agentx_duration_s must be >= 1, got {agentx_duration_s!r}")
+        if agentx_concurrency < 1:
+            raise ValueError(f"agentx_concurrency must be >= 1, got {agentx_concurrency!r}")
         if concurrencies is not None:
             resolved_concurrencies = tuple(int(c) for c in concurrencies)
             if not resolved_concurrencies or any(c < 1 for c in resolved_concurrencies):
@@ -444,10 +505,17 @@ class BenchConfig:
         self.force_drafter = force_drafter
         self.splash_disable_ane = splash_disable_ane
         self.splash_aligned = splash_aligned
+        self.strata_preset = strata_preset
         self.genie_activation_format = genie_activation_format
         self.genie_kv_format = genie_kv_format
         self.genie_cached_state_format = genie_cached_state_format
         self.genie_no_ane_accelerate = genie_no_ane_accelerate
+        self.genie_prefix_cache_cold = bool(genie_prefix_cache_cold)
+        self.genie_prefix_cache_disk_quota = str(genie_prefix_cache_disk_quota)
+        self.agentx_dataset = agentx_dataset
+        self.agentx_duration_s = int(agentx_duration_s)
+        self.agentx_concurrency = int(agentx_concurrency)
+        self.agentx_bin = Path(agentx_bin) if agentx_bin is not None else None
         self.update_engines = update_engines
         self.skip_build = skip_build
         self.prepare_only = prepare_only

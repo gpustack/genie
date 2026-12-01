@@ -66,6 +66,18 @@ def _hf_snapshot_candidates(repo_id: str) -> list[Path]:
     return candidates
 
 
+def _link_hf_snapshot(dest: Path, target: Path, *, dry_run: bool = False) -> Path:
+    """Expose a reused HF Hub snapshot at `dest` via a symlink so `$BENCH_HOME/models/...` paths stay valid."""
+
+    if not dry_run and not dest.exists() and not dest.is_symlink():
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.symlink_to(target)
+        except OSError:
+            pass
+    return target
+
+
 def _run(cmd: list[str], env: dict[str, str] | None = None, dry_run: bool = False) -> None:
     print(f"[models] $ {' '.join(cmd)}")
     if dry_run:
@@ -207,6 +219,11 @@ def ensure_mlx(config: BenchConfig, model: ModelSpec) -> Path:
             f"No upstream mlx_repo configured for {model.key}; "
             f"pass --model-dir genie=/path/to/{model.key}."
         )
+    for snap in _hf_snapshot_candidates(model.mlx_repo):
+        if is_mlx_ready(snap):
+            linked = _link_hf_snapshot(dest, snap, dry_run=config.dry_run)
+            print(f"[models] reuse cached MLX model from HF Hub cache: {linked}")
+            return linked
     cli = _hf_cli(dry_run=config.dry_run)
     if cli is None:
         raise RuntimeError(
@@ -258,8 +275,9 @@ def ensure_uzu(config: BenchConfig, model: ModelSpec, uzu_bin: Path | None = Non
 
     for snap in _hf_snapshot_candidates(model.uzu_model_id):
         if is_uzu_ready(snap):
-            print(f"[models] reuse cached uzu model from HF Hub cache: {snap}")
-            return snap
+            linked = _link_hf_snapshot(dest, snap, dry_run=config.dry_run)
+            print(f"[models] reuse cached uzu model from HF Hub cache: {linked}")
+            return linked
 
     cli = _hf_cli(dry_run=config.dry_run)
     if cli is not None:
@@ -284,6 +302,80 @@ def ensure_uzu(config: BenchConfig, model: ModelSpec, uzu_bin: Path | None = Non
     )
 
 
+def is_strata_ready(dest: Path, filename: str) -> bool:
+    if not filename:
+        return False
+    target = dest / filename
+    return target.is_file() and target.stat().st_size > 0
+
+
+def ensure_strata(config: BenchConfig, model: ModelSpec) -> Path | None:
+    """Download or reuse the model's proprietary `.strata` pack under `$BENCH_HOME/models/<model>/strata/`."""
+
+    if not model.strata_repo or not model.strata_file:
+        print(f"[models] no upstream strata pack configured for {model.key}; strata arm will be skipped")
+        return None
+    dest = config.paths.model_format_dir("strata", model.key)
+    target = dest / model.strata_file
+    if is_strata_ready(dest, model.strata_file):
+        print(f"[models] reuse cached strata pack: {target}")
+        return target
+
+    for snap in _hf_snapshot_candidates(model.strata_repo):
+        if is_strata_ready(snap, model.strata_file):
+            _link_hf_snapshot(dest, snap, dry_run=config.dry_run)
+            snap_file = snap / model.strata_file
+            print(f"[models] reuse cached strata pack from HF Hub cache: {snap_file}")
+            return snap_file
+
+    cli = _hf_cli(dry_run=config.dry_run)
+    if cli is None:
+        raise RuntimeError(
+            "Neither `hf` nor `huggingface-cli` was found on PATH. "
+            "Install huggingface_hub or pass --model-dir strata=/path/to/model.strata."
+        )
+    if not config.dry_run:
+        dest.mkdir(parents=True, exist_ok=True)
+    _run(
+        [*cli, model.strata_repo, model.strata_file, "--local-dir", str(dest)],
+        dry_run=config.dry_run,
+    )
+    if not config.dry_run:
+        if not is_strata_ready(dest, model.strata_file):
+            raise RuntimeError(f"strata download completed but {target} is missing or empty")
+        _write_marker(dest, {"format": "strata", "repo": model.strata_repo, "file": model.strata_file})
+    return target
+
+
+def ensure_strata_vision(config: BenchConfig, model: ModelSpec) -> Path | None:
+    """Download the model's optional `.strata` vision pack when vision suites run."""
+
+    if not model.strata_repo or not model.strata_vision_file:
+        return None
+    dest = config.paths.model_format_dir("strata", model.key)
+    target = dest / model.strata_vision_file
+    if is_strata_ready(dest, model.strata_vision_file):
+        print(f"[models] reuse cached strata vision pack: {target}")
+        return target
+
+    cli = _hf_cli(dry_run=config.dry_run)
+    if cli is None:
+        print(
+            f"[models] skipping optional strata vision download for {model.key}: "
+            "neither `hf` nor `huggingface-cli` was found on PATH"
+        )
+        return None
+    if not config.dry_run:
+        dest.mkdir(parents=True, exist_ok=True)
+    _run(
+        [*cli, model.strata_repo, model.strata_vision_file, "--local-dir", str(dest)],
+        dry_run=config.dry_run,
+    )
+    if not config.dry_run and not is_strata_ready(dest, model.strata_vision_file):
+        raise RuntimeError(f"strata vision download completed but {target} is missing or empty")
+    return target
+
+
 def ensure_dflash2_genie(config: BenchConfig, model: ModelSpec) -> Path | None:
     """Ensure Genie's FP8+BF16 DFlash2 drafter directory is available locally."""
 
@@ -304,8 +396,9 @@ def ensure_dflash2_genie(config: BenchConfig, model: ModelSpec) -> Path | None:
     for snap in _hf_snapshot_candidates(model.dflash2_genie_repo):
         candidate = snap / subdir if subdir else snap
         if is_dflash2_dir_ready(candidate):
-            print(f"[models] reuse cached Genie DFlash2 drafter from HF Hub cache: {candidate}")
-            return candidate
+            linked = _link_hf_snapshot(base_dest, candidate, dry_run=config.dry_run)
+            print(f"[models] reuse cached Genie DFlash2 drafter from HF Hub cache: {linked}")
+            return linked
 
     cli = _hf_cli(dry_run=config.dry_run)
     if cli is None:
@@ -400,8 +493,9 @@ def ensure_dflash2_bf16(config: BenchConfig, model: ModelSpec) -> Path | None:
 
     for snap in _hf_snapshot_candidates(model.dflash2_bf16_repo):
         if is_dflash2_dir_ready(snap):
-            print(f"[models] reuse cached DFlash2 BF16 drafter from HF Hub cache: {snap}")
-            return snap
+            linked = _link_hf_snapshot(dest, snap, dry_run=config.dry_run)
+            print(f"[models] reuse cached DFlash2 BF16 drafter from HF Hub cache: {linked}")
+            return linked
 
     cli = _hf_cli(dry_run=config.dry_run)
     if cli is None:
@@ -477,10 +571,17 @@ def prepare_models(
                 path = memo_by_fmt["mlx"]
             else:
                 path = ensure_genie(config, active_model)
-                if path is not None and is_mlx_ready(path) and not is_genie_ready(path):
+                if path is not None and (
+                    (config.dry_run and path == config.paths.model_format_dir("mlx", active_model.key))
+                    or (is_mlx_ready(path) and not is_genie_ready(path))
+                ):
                     memo_by_fmt["mlx"] = path
         elif fmt == "uzu":
             path = ensure_uzu(config, active_model, built_bins.get("uzu"))
+        elif fmt == "strata":
+            path = ensure_strata(config, active_model)
+            if vision_requested and path is not None:
+                ensure_strata_vision(config, active_model)
         else:
             raise ValueError(f"unsupported model format: {fmt}")
 

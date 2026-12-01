@@ -20,6 +20,10 @@ from bench.config import (
     ALL_SUITES,
     BenchConfig,
     BenchPaths,
+    DEFAULT_AGENTX_CONCURRENCY,
+    DEFAULT_AGENTX_CONTEXT_LENGTH,
+    DEFAULT_AGENTX_DATASET,
+    DEFAULT_AGENTX_DURATION_S,
     DEFAULT_TEXT_SUITES,
     GENIE_ACTIVATION_FORMATS,
     GENIE_CACHED_STATE_FORMATS,
@@ -27,6 +31,7 @@ from bench.config import (
     MODEL_CATALOG,
     PREFIX_CACHE_MODES,
     SPECULATIVE_MODES,
+    STRATA_PRESETS,
     detect_host_info,
     resolve_bench_home,
 )
@@ -84,11 +89,44 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--suites",
-        default=",".join(DEFAULT_TEXT_SUITES),
+        default=None,
         help=(
             f"Comma-separated benchmark suites (choices: {','.join(ALL_SUITES)}; "
-            f"default: {','.join(DEFAULT_TEXT_SUITES)})."
+            f"default: {','.join(DEFAULT_TEXT_SUITES)}, or 'agentx' when --agentx is set)."
         ),
+    )
+    parser.add_argument(
+        "--agentx",
+        action="store_true",
+        help=(
+            "Enable the InferenceX AgentX long-horizon coding trace replay suite "
+            "(runs only 'agentx' if --suites is omitted, and raises default --context to 131072)."
+        ),
+    )
+    parser.add_argument(
+        "--agentx-dataset",
+        default=DEFAULT_AGENTX_DATASET,
+        help=f"AgentX public dataset name (default: {DEFAULT_AGENTX_DATASET}).",
+    )
+    parser.add_argument(
+        "--agentx-duration",
+        type=int,
+        default=DEFAULT_AGENTX_DURATION_S,
+        help=(
+            f"AgentX benchmark duration in seconds (default: {DEFAULT_AGENTX_DURATION_S}; "
+            "values < 900 automatically add --unsafe-override for quick local probes)."
+        ),
+    )
+    parser.add_argument(
+        "--agentx-concurrency",
+        type=int,
+        default=DEFAULT_AGENTX_CONCURRENCY,
+        help=f"AgentX concurrent trajectory lanes (default: {DEFAULT_AGENTX_CONCURRENCY}).",
+    )
+    parser.add_argument(
+        "--agentx-bin",
+        default=None,
+        help="Optional preinstalled `agentx` executable path (defaults to PATH or `uv tool run --from agentx-harness agentx`).",
     )
     parser.add_argument(
         "--vision-size",
@@ -126,7 +164,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Pass explicit concurrency flags (-np N for llama.cpp, --max-batch N for mlx-dspark baseline) to match max concurrency.",
     )
     parser.add_argument("--reps", type=int, default=3, help="Measured repetitions per workload (default: 3).")
-    parser.add_argument("--context", type=int, default=8192, help="Server context capacity (default: 8192).")
+    parser.add_argument(
+        "--context",
+        type=int,
+        default=None,
+        help=(
+            f"Server context capacity (default: 8192, or {DEFAULT_AGENTX_CONTEXT_LENGTH} when agentx suite is active)."
+        ),
+    )
     parser.add_argument("--no-update", action="store_true", help="Do not git-pull existing engine checkouts.")
     parser.add_argument("--skip-build", action="store_true", help="Reuse existing compiled engine binaries without rebuilding.")
     parser.add_argument("--prepare-only", action="store_true", help="Only prepare models, drafters, and engines; skip HTTP runs.")
@@ -152,6 +197,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Pass aligned precision/verification flags (--kv-format bf16 --state-format fp32 --activations bf16 --verify-rows all) to splash serve.",
     )
     parser.add_argument(
+        "--strata-preset",
+        default="default",
+        choices=STRATA_PRESETS,
+        help="Strata runtime preset: default (SQv2-20), m5-exact (STRATA_INK_M5MAX_EXACT=1), or m5-fast (STRATA_INK_M5MAX=1, lossy).",
+    )
+    parser.add_argument(
         "--genie-activation-format",
         default=None,
         choices=GENIE_ACTIVATION_FORMATS,
@@ -173,6 +224,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--genie-no-ane-accelerate",
         action="store_true",
         help="Forward --no-ane-accelerate to genie serve for explicit pure-GPU comparisons.",
+    )
+    parser.add_argument(
+        "--genie-prefix-cache-cold",
+        action="store_true",
+        help="Enable Genie's scoped SSD cold prefix-cache tier inside a fresh per-run directory under logs/.",
+    )
+    parser.add_argument(
+        "--genie-prefix-cache-disk-quota",
+        default="8g",
+        help="Cold-tier SSD quota forwarded to genie serve when --genie-prefix-cache-cold is set (default: 8g).",
     )
     parser.add_argument(
         "--model-dir",
@@ -226,12 +287,28 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
         if e not in ALL_ENGINES:
             parser.error(f"unknown engine {e!r}; choose from {', '.join(ALL_ENGINES)}")
 
-    suites = tuple(s.strip() for s in args.suites.split(",") if s.strip())
+    if args.suites is None:
+        suites = ("agentx",) if args.agentx else DEFAULT_TEXT_SUITES
+    else:
+        parsed_suites = [s.strip() for s in args.suites.split(",") if s.strip()]
+        if args.agentx and "agentx" not in parsed_suites:
+            parsed_suites.append("agentx")
+        suites = tuple(parsed_suites)
     if not suites:
         parser.error("--suites requires at least one suite")
     for s in suites:
         if s not in ALL_SUITES:
             parser.error(f"unknown suite {s!r}; choose from {', '.join(ALL_SUITES)}")
+
+    if args.agentx_duration < 1:
+        parser.error("--agentx-duration must be >= 1")
+    if args.agentx_concurrency < 1:
+        parser.error("--agentx-concurrency must be >= 1")
+    context_length = (
+        args.context
+        if args.context is not None
+        else (DEFAULT_AGENTX_CONTEXT_LENGTH if "agentx" in suites else 8192)
+    )
 
     prefill_lengths = tuple(int(x.strip()) for x in args.prefill_lengths.split(",") if x.strip())
     try:
@@ -271,15 +348,22 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
         concurrencies=concurrencies,
         align_concurrency=args.align_concurrency,
         reps=args.reps,
-        context_length=args.context,
+        context_length=context_length,
         speculative_mode=args.speculative_mode,
         force_drafter=args.force_drafter,
         splash_disable_ane=args.splash_disable_ane,
         splash_aligned=args.splash_aligned,
+        strata_preset=args.strata_preset,
         genie_activation_format=args.genie_activation_format,
         genie_kv_format=args.genie_kv_format,
         genie_cached_state_format=args.genie_cached_state_format,
         genie_no_ane_accelerate=args.genie_no_ane_accelerate,
+        genie_prefix_cache_cold=args.genie_prefix_cache_cold,
+        genie_prefix_cache_disk_quota=args.genie_prefix_cache_disk_quota,
+        agentx_dataset=args.agentx_dataset,
+        agentx_duration_s=args.agentx_duration,
+        agentx_concurrency=args.agentx_concurrency,
+        agentx_bin=Path(args.agentx_bin) if args.agentx_bin else None,
         update_engines=not args.no_update,
         skip_build=args.skip_build,
         prepare_only=args.prepare_only,

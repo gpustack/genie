@@ -376,6 +376,7 @@ class BenchSuiteTests(unittest.TestCase):
                     ("mlx-dspark", "baseline", False, None),
                     ("uzu", "baseline", False, None),
                     ("splash+dflash2", "dflash2 (always-on)", True, None),
+                    ("strata", "baseline", False, "strata-inkling only supports Inkling-2-Mini (.strata)"),
                 ],
             )
             # uzu with <model>/speculator/ detected even under "off"
@@ -397,6 +398,7 @@ class BenchSuiteTests(unittest.TestCase):
                     ("mlx-dspark+dflash2", "dflash2", True, False),
                     ("uzu (bundled-spec)", "bundled-speculator", False, False),
                     ("splash+dflash2", "dflash2 (always-on)", True, False),
+                    ("strata", "baseline", False, True),
                 ],
             )
             mlx_arm_on = next(a for a in arms_on if a.engine == "mlx-lm")
@@ -417,6 +419,7 @@ class BenchSuiteTests(unittest.TestCase):
                     "mlx-dspark+dflash2",
                     "uzu (bundled-spec)",
                     "splash+dflash2",
+                    "strata",
                 ],
             )
 
@@ -1654,6 +1657,11 @@ class BenchSuiteTests(unittest.TestCase):
             (fp8_draft / "config.json").write_text("{}")
             (fp8_draft / "model.safetensors").write_bytes(b"FP8-DRAFT")
 
+            strata_dir = paths.model_format_dir("strata", ink.key)
+            strata_dir.mkdir(parents=True)
+            strata_file = strata_dir / ink.strata_file
+            strata_file.write_bytes(b"STRATA-INK")
+
             with mock.patch("bench.models._run", side_effect=AssertionError("unexpected download")):
                 cfg = BenchConfig(paths=paths, model=ink, speculative_mode="both")
                 model_paths = prepare_models(cfg, model=ink)
@@ -1663,6 +1671,7 @@ class BenchSuiteTests(unittest.TestCase):
             self.assertEqual(model_paths["mlx-dspark"], mlx_dyn)
             self.assertEqual(model_paths["llama.cpp"], gguf_file)
             self.assertEqual(model_paths["splash"], gguf_file)
+            self.assertEqual(model_paths["strata"], strata_file)
             self.assertIsNone(model_paths["mlx-lm"])
             self.assertIsNone(model_paths["uzu"])
 
@@ -1687,6 +1696,8 @@ class BenchSuiteTests(unittest.TestCase):
                     "mlx-dspark+dflash2",
                     "uzu",
                     "splash+dflash2",
+                    "strata",
+                    "strata+dflash2",
                 ],
             )
             self.assertIsNone(by_name["genie"].skip_reason)
@@ -1930,6 +1941,217 @@ class BenchSuiteTests(unittest.TestCase):
                 "--dry-run",
             ])
             self.assertEqual(rc, 0)
+
+    def test_agentx_cli_command_export_parsing_and_report(self) -> None:
+        from bench.agentx import (
+            build_agentx_command,
+            parse_agentx_export,
+            resolve_agentx_tokenizer,
+        )
+
+        # 1. --agentx switches default suite to ("agentx",) and default context to 131072.
+        cfg_only = parse_config(["--home", "/tmp/test-agentx", "--agentx"])
+        self.assertEqual(cfg_only.suites, ("agentx",))
+        self.assertEqual(cfg_only.context_length, 131072)
+        self.assertEqual(cfg_only.agentx_duration_s, 900)
+        self.assertEqual(cfg_only.agentx_concurrency, 2)
+
+        # 2. --agentx appends to explicit --suites and respects explicit --context.
+        cfg_combo = parse_config([
+            "--home",
+            "/tmp/test-agentx",
+            "--suites",
+            "decode",
+            "--agentx",
+            "--context",
+            "65536",
+            "--agentx-duration",
+            "180",
+            "--agentx-concurrency",
+            "4",
+        ])
+        self.assertEqual(cfg_combo.suites, ("decode", "agentx"))
+        self.assertEqual(cfg_combo.context_length, 65536)
+        self.assertEqual(cfg_combo.agentx_duration_s, 180)
+        self.assertEqual(cfg_combo.agentx_concurrency, 4)
+
+        # 2b. --genie-prefix-cache-cold passes isolated cold dir + disk quota instead of --no-prefix-cache-cold.
+        cfg_cold = parse_config([
+            "--home",
+            "/tmp/test-agentx",
+            "--agentx",
+            "--genie-prefix-cache-cold",
+            "--genie-prefix-cache-disk-quota",
+            "12g",
+        ])
+        self.assertTrue(cfg_cold.genie_prefix_cache_cold)
+        self.assertEqual(cfg_cold.genie_prefix_cache_disk_quota, "12g")
+        cold_cmd, _, _ = server_command(
+            BuiltEngine("genie", Path("/bin/genie"), Path("/repo"), "abc", "0.1"),
+            Path("/m"),
+            8000,
+            cfg_cold,
+            prefix_cache=True,
+            prefix_cache_cold_dir=Path("/tmp/test-agentx/logs/cold"),
+        )
+        self.assertNotIn("--no-prefix-cache-cold", cold_cmd)
+        self.assertIn("--prefix-cache-cold-dir", cold_cmd)
+        self.assertIn("--prefix-cache-disk-quota", cold_cmd)
+        self.assertEqual(cold_cmd[cold_cmd.index("--prefix-cache-disk-quota") + 1], "12g")
+
+        # 3. Official >=900s command has no --unsafe-override; short <900s probe adds it + warmup=2.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ckpt = root / "model"
+            ckpt.mkdir()
+            (ckpt / "tokenizer.json").write_text("{}", encoding="utf-8")
+            q38 = MODEL_CATALOG["qwen3.8-27b"]
+            self.assertEqual(resolve_agentx_tokenizer(ckpt, q38), str(ckpt))
+
+            official_cmd = build_agentx_command(
+                ["agentx"],
+                base_url="http://127.0.0.1:8000",
+                served_model="genie",
+                tokenizer=str(ckpt),
+                artifact_dir=root / "art-official",
+                duration_s=900,
+                concurrency=2,
+                max_context_length=131072,
+            )
+            self.assertIn("--scenario", official_cmd)
+            self.assertNotIn("--unsafe-override", official_cmd)
+            self.assertIn("--max-context-length", official_cmd)
+
+            probe_cmd = build_agentx_command(
+                ["agentx"],
+                base_url="http://127.0.0.1:8000",
+                served_model="genie",
+                tokenizer=str(ckpt),
+                artifact_dir=root / "art-probe",
+                duration_s=180,
+                concurrency=2,
+                max_context_length=131072,
+            )
+            self.assertIn("--unsafe-override", probe_cmd)
+            self.assertIn("--warmup-requests-per-lane", probe_cmd)
+            self.assertEqual(probe_cmd[probe_cmd.index("--warmup-requests-per-lane") + 1], "2")
+
+            # 4. Unit-aware JSON export parsing and Markdown report rendering.
+            export_file = root / "art-probe" / "profile_export_aiperf.json"
+            export_file.parent.mkdir(parents=True, exist_ok=True)
+            export_file.write_text(
+                json.dumps({
+                    "time_to_first_token": {"unit": "ms", "p50": 412.5, "p90": 980.2, "p99": 1520.0},
+                    "inter_token_latency": {"unit": "ms", "p50": 18.4, "p90": 26.1},
+                    "output_token_throughput": {"unit": "tokens/sec", "avg": 92.4},
+                    "output_token_throughput_per_user": {"unit": "tokens/sec/user", "p50": 48.2},
+                    "request_throughput": {"unit": "requests/sec", "avg": 0.42},
+                    "request_count": {"unit": "requests", "avg": 75},
+                    "error_request_count": {"unit": "requests", "avg": 0},
+                    "total_usage_prompt_tokens": {"unit": "tokens", "avg": 500000},
+                    "total_usage_completion_tokens": {"unit": "tokens", "avg": 16600},
+                    "total_usage_prompt_cache_read_tokens": {"unit": "tokens", "avg": 425000},
+                    "run_metadata": {"submission_valid": False},
+                }),
+                encoding="utf-8",
+            )
+            parsed = parse_agentx_export(
+                export_file,
+                dataset="semianalysis_cc_traces_weka_062126",
+                duration_s=180,
+                concurrency=2,
+            )
+            self.assertEqual(parsed["agentx_requests"], 75)
+            self.assertAlmostEqual(parsed["agentx_ttft_p50_ms"], 412.5)
+            self.assertAlmostEqual(parsed["agentx_cache_hit_pct"], 85.0)
+            self.assertFalse(parsed["agentx_submission_valid"])
+
+            md = render_markdown(
+                q38.display_name,
+                {"chip": "Apple M5 Max", "memory_gib": 64, "os": "macOS"},
+                [
+                    {
+                        "model": q38.key,
+                        "engine": "genie",
+                        "variant": "dflash2",
+                        "display_name": "genie+dflash2",
+                        "dflash2": True,
+                        "git_sha": "abc123",
+                        "metrics": parsed,
+                    }
+                ],
+                (512, 2048),
+                (2,),
+            )
+            self.assertIn("## AgentX Long-Horizon Coding Replay", md)
+            self.assertIn("85.0%", md)
+            self.assertIn("probe (<900s)", md)
+
+    def test_strata_catalog_model_prepare_server_cmd_and_presets(self) -> None:
+        from bench.runner import describe_arm_alignment, strata_serve_config
+
+        ink = MODEL_CATALOG["inkling-2-mini"]
+        q38 = MODEL_CATALOG["qwen3.8-27b"]
+        self.assertEqual(ink.strata_repo, "strata-engine/Inkling-2-Mini-Strata")
+        self.assertEqual(ink.strata_file, "Inkling-2-Mini-SQ-20.strata")
+        self.assertEqual(ink.strata_vision_file, "Inkling-2-Mini-Vision.strata")
+        self.assertIsNotNone(q38.unsupported_engine_reason("strata"))
+        self.assertIsNone(ink.unsupported_engine_reason("strata"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = BenchPaths(root / "bench", root / "repo")
+            strata_dir = paths.model_format_dir("strata", ink.key)
+            strata_dir.mkdir(parents=True)
+            main_pack = strata_dir / ink.strata_file
+            vision_pack = strata_dir / ink.strata_vision_file
+            main_pack.write_bytes(b"STRATA")
+            vision_pack.write_bytes(b"VISION")
+
+            cfg = parse_config([
+                "--home",
+                str(paths.home),
+                "--model",
+                "inkling-2-mini",
+                "--engines",
+                "strata",
+                "--strata-preset",
+                "m5-fast",
+                "--speculative-mode",
+                "both",
+                "--concurrencies",
+                "2,4,8",
+                "--align-concurrency",
+            ])
+            self.assertEqual(cfg.strata_preset, "m5-fast")
+            resolved = prepare_models(cfg, {}, model=ink)
+            self.assertEqual(resolved["strata"], main_pack.resolve())
+            drafts = prepare_drafts(cfg, model=ink, model_paths=resolved)
+            arms = plan_arms(cfg, ink, resolved, drafts)
+            self.assertEqual([a.display_name for a in arms], ["strata", "strata+dflash2"])
+
+            eng = BuiltEngine(
+                "strata",
+                root / "strata" / "build-inkling" / "strata-inkling",
+                root / "strata",
+                "4560d0379",
+                "strata-inkling 0.1.70",
+            )
+            serve_cfg, env_fast = strata_serve_config(
+                eng, main_pack, 8000, cfg, model=ink, dflash2=True
+            )
+            self.assertEqual(env_fast, {"STRATA_INK_M5MAX": "1"})
+            self.assertIn("--draft", serve_cfg["args"])
+            self.assertEqual(serve_cfg["args"][serve_cfg["args"].index("--draft") + 1], "on")
+            self.assertIn("--vision", serve_cfg["args"])
+            cmd, served_id, env_cmd = server_command(
+                eng, main_pack, 8000, cfg, prefix_cache=False, model=ink, dflash2=True
+            )
+            self.assertEqual(served_id, "inkling-2-mini")
+            self.assertEqual(env_cmd, {"STRATA_INK_M5MAX": "1"})
+            self.assertIn("--engine", cmd)
+            align = describe_arm_alignment("strata", ink.key, cmd, cfg, prefix_cache=False)
+            self.assertIn("M5 FAST", align["config_basis"])
 
 
 if __name__ == "__main__":

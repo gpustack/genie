@@ -227,6 +227,63 @@ def build_splash(config: BenchConfig) -> BuiltEngine:
     )
 
 
+def build_strata(config: BenchConfig) -> BuiltEngine:
+    dest = config.paths.engine_dir("strata")
+    if "strata" in config.engine_bins:
+        exe = config.engine_bins["strata"].expanduser().resolve()
+        return BuiltEngine("strata", exe, dest, _git_head(dest), _probe_version([str(exe), "--version"], config.dry_run))
+
+    _sync_git_repo(
+        "strata",
+        ENGINE_REPOS["strata"].repo_url,
+        dest,
+        config.update_engines,
+        config.engine_pins.get("strata"),
+        config.dry_run,
+    )
+    build_dir = dest / "build-inkling"
+    exe = build_dir / "strata-inkling"
+    if not config.skip_build or not exe.is_file():
+        jobs = str(os.cpu_count() or 8)
+        cmake_cmd = [
+            "cmake",
+            "-S",
+            str(dest / "engine" / "src" / "inkling2"),
+            "-B",
+            str(build_dir),
+            "-DCMAKE_BUILD_TYPE=Release",
+        ]
+        if shutil.which("ninja"):
+            cmake_cmd.extend(["-G", "Ninja"])
+        _run(cmake_cmd, cwd=dest, dry_run=config.dry_run)
+        _run(
+            ["cmake", "--build", str(build_dir), "--target", "strata-inkling", "-j", jobs],
+            cwd=dest,
+            dry_run=config.dry_run,
+        )
+
+    venv = dest / ".venv"
+    py = venv / "bin" / "python"
+    reqs = dest / "terminal" / "requirements.txt"
+    if (not config.skip_build or not py.is_file()) and (config.dry_run or reqs.is_file()):
+        if shutil.which("uv"):
+            if not venv.exists():
+                _run(["uv", "venv", str(venv), "--python", "3.11"], dry_run=config.dry_run)
+            _run(["uv", "pip", "install", "--python", str(py), "-r", str(reqs)], dry_run=config.dry_run)
+        else:
+            if not venv.exists():
+                _run(["python3", "-m", "venv", str(venv)], dry_run=config.dry_run)
+            _run([str(py), "-m", "pip", "install", "-r", str(reqs)], dry_run=config.dry_run)
+
+    return BuiltEngine(
+        name="strata",
+        executable=exe,
+        source_dir=dest,
+        git_sha=_git_head(dest),
+        version_text=_probe_version([str(exe), "--version"], config.dry_run),
+    )
+
+
 BUILDERS = {
     "genie": build_genie,
     "llama.cpp": build_llamacpp,
@@ -234,6 +291,7 @@ BUILDERS = {
     "mlx-dspark": build_mlxdspark,
     "uzu": build_uzu,
     "splash": build_splash,
+    "strata": build_strata,
 }
 
 

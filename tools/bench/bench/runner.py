@@ -14,10 +14,17 @@ import signal
 import socket
 import statistics
 import subprocess
+import sys
 import time
 from typing import Iterator
 import uuid
 
+from .agentx import (
+    build_agentx_command,
+    resolve_agentx_command,
+    resolve_agentx_tokenizer,
+    run_agentx_suite,
+)
 from .config import BenchConfig, ENGINE_REPOS, ModelSpec, VISION_SUITES
 from .engines import BuiltEngine
 from .vision import (
@@ -218,7 +225,7 @@ def plan_arms(
                     )
                 )
             if spec_mode in ("on", "both"):
-                if dpath is not None:
+                if dpath is not None or engine == "strata":
                     arms.append(
                         BenchArm(
                             engine=engine,
@@ -320,6 +327,82 @@ def plan_arms(
     return arms
 
 
+def _effective_max_concurrency(config: BenchConfig) -> int:
+    """Resolve target concurrency across concurrent and agentx suites."""
+
+    if config.suites == ("agentx",):
+        return max(1, int(config.agentx_concurrency))
+    base = max(config.concurrencies) if config.concurrencies else config.concurrency
+    if "agentx" in config.suites:
+        return max(1, int(base), int(config.agentx_concurrency))
+    return max(1, int(base))
+
+
+def strata_serve_config(
+    engine: BuiltEngine,
+    model_path: Path,
+    port: int,
+    config: BenchConfig,
+    *,
+    model: ModelSpec | None = None,
+    dflash2: bool = False,
+) -> tuple[dict, dict[str, str]]:
+    """Build Strata `terminal/serve/server.py` JSON config dict and env overrides."""
+
+    active_model = model or config.model
+    native_file = model_path
+    if model_path.is_dir():
+        if active_model.strata_file and (model_path / active_model.strata_file).is_file():
+            native_file = model_path / active_model.strata_file
+        else:
+            candidates = sorted(
+                p for p in model_path.glob("*.strata") if "vision" not in p.name.lower()
+            )
+            if candidates:
+                native_file = candidates[0]
+            elif active_model.strata_file:
+                native_file = model_path / active_model.strata_file
+
+    max_conc = max(1, min(_effective_max_concurrency(config), 64))
+    args = [
+        "--serve",
+        "--native",
+        str(native_file),
+        "--max-context",
+        str(config.context_length),
+        "--parallel",
+        str(max_conc),
+        "--draft",
+        "on" if dflash2 else "off",
+    ]
+    vision_file: Path | None = None
+    if active_model.strata_vision_file:
+        cand = native_file.parent / active_model.strata_vision_file
+        if cand.is_file():
+            vision_file = cand
+    if vision_file is not None:
+        args.extend(["--vision", str(vision_file)])
+
+    cfg_dict = {
+        "exe": str(engine.executable),
+        "args": args,
+        "tokenizer": str(native_file.parent / "tokenizer"),
+        "model_name": active_model.key,
+        "host": "127.0.0.1",
+        "port": int(port),
+    }
+
+    env_overrides: dict[str, str] = {}
+    if config.strata_preset == "m5-exact":
+        env_overrides = {
+            "STRATA_INK_M5MAX": "1",
+            "STRATA_INK_M5MAX_EXACT": "1",
+        }
+    elif config.strata_preset == "m5-fast":
+        env_overrides = {"STRATA_INK_M5MAX": "1"}
+    return cfg_dict, env_overrides
+
+
 def server_command(
     engine: BuiltEngine,
     model_path: Path,
@@ -329,6 +412,8 @@ def server_command(
     model: ModelSpec | None = None,
     draft_path: Path | None = None,
     dflash2: bool = False,
+    strata_config_path: Path | None = None,
+    prefix_cache_cold_dir: Path | None = None,
 ) -> tuple[list[str], str, dict[str, str]]:
     """Build the OpenAI HTTP server launch command, served model ID, and env overrides."""
 
@@ -356,7 +441,7 @@ def server_command(
         else:
             cmd.append("--no-speculative")
         if config.align_concurrency:
-            max_conc = max(1, min(max(config.concurrencies), 8))
+            max_conc = max(1, min(_effective_max_concurrency(config), 8))
             cmd.extend(["--concurrency", str(max_conc)])
         if config.genie_activation_format is not None:
             cmd.extend(["--activation-format", config.genie_activation_format])
@@ -367,21 +452,38 @@ def server_command(
         if config.genie_no_ane_accelerate:
             cmd.append("--no-ane-accelerate")
         if prefix_cache:
-            # Use Genie's shipped 32-token page size and UMA-adaptive hot/peak/session
-            # budgets rather than capping 8x concurrent multi-turn runs at 4 GiB.
-            cmd.extend([
-                "--prefix-cache-page-size",
-                "32",
-                "--prefix-cache-salt",
-                "genie-bench",
-            ])
+            if config.genie_prefix_cache_cold:
+                cold_dir = prefix_cache_cold_dir or (
+                    config.paths.home / "prefix-cache-cold" / active_model.key
+                )
+                cmd.extend([
+                    "--prefix-cache-cold-dir",
+                    str(cold_dir),
+                    "--prefix-cache-disk-quota",
+                    config.genie_prefix_cache_disk_quota,
+                    "--prefix-cache-page-size",
+                    "32",
+                    "--prefix-cache-salt",
+                    "genie-bench",
+                ])
+            else:
+                # Use Genie's shipped 32-token page size and UMA-adaptive hot/peak/session
+                # budgets in RAM only (--no-prefix-cache-cold prevents cross-run SSD reuse
+                # from polluting cold 0% turns in repeated benchmark runs).
+                cmd.extend([
+                    "--no-prefix-cache-cold",
+                    "--prefix-cache-page-size",
+                    "32",
+                    "--prefix-cache-salt",
+                    "genie-bench",
+                ])
         else:
             cmd.append("--no-prefix-cache")
         env_overrides = {"GENIE_SPEC_FORCE": "1"} if (dflash2 and config.force_drafter) else {}
         return cmd, model_path.name, env_overrides
 
     if name == "llama.cpp":
-        max_conc = max(config.concurrencies) if config.align_concurrency else 1
+        max_conc = _effective_max_concurrency(config) if config.align_concurrency else 1
         llama_ctx = config.context_length * max_conc if config.align_concurrency else config.context_length
         cmd = [
             exe,
@@ -513,6 +615,38 @@ def server_command(
             cmd.append("--disable-ane")
         return cmd, served_id, {}
 
+    if name == "strata":
+        max_conc = max(1, min(_effective_max_concurrency(config), 64))
+        _, env_overrides = strata_serve_config(
+            engine,
+            model_path,
+            port,
+            config,
+            model=active_model,
+            dflash2=dflash2,
+        )
+        venv_py = engine.source_dir / ".venv" / "bin" / "python"
+        py_bin = str(venv_py) if venv_py.is_file() else sys.executable
+        server_py = engine.source_dir / "terminal" / "serve" / "server.py"
+        cfg_file = strata_config_path or (
+            engine.source_dir / f"strata-serve-{config.strata_preset}.json"
+        )
+        cmd = [
+            py_bin,
+            str(server_py),
+            "--engine",
+            "strata",
+            "--config",
+            str(cfg_file),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--parallel",
+            str(max_conc),
+        ]
+        return cmd, active_model.key, env_overrides
+
     raise ValueError(f"unsupported engine: {name}")
 
 
@@ -530,6 +664,7 @@ def _compact_server_flags(cmd: list[str]) -> str:
         "-md",
         "--host",
         "--port",
+        "--prefix-cache-cold-dir",
     }
     out: list[str] = []
     idx = 1
@@ -564,7 +699,7 @@ def describe_arm_alignment(
 
     is_inkling2 = model_key == "inkling-2-mini"
     is_sparse_moe = model_key in ("inkling-2-mini", "hy4-flash")
-    max_conc = max(config.concurrencies) if config.concurrencies else config.concurrency
+    max_conc = _effective_max_concurrency(config)
     prefix_str = "on" if prefix_cache else "off"
 
     if engine_name == "genie":
@@ -602,7 +737,11 @@ def describe_arm_alignment(
             "activation_format": act,
             "verify_rows": "adaptive",
             "ane": ane,
-            "prefix_cache": prefix_str,
+            "prefix_cache": (
+                f"on (RAM + SSD {config.genie_prefix_cache_disk_quota})"
+                if (prefix_cache and config.genie_prefix_cache_cold)
+                else prefix_str
+            ),
             "concurrency": conc,
             "flags": _compact_server_flags(cmd),
         }
@@ -643,6 +782,32 @@ def describe_arm_alignment(
             "ane": ane,
             "prefix_cache": prefix_str if prefix_cache else "disk off (--max-cache-disk 0)",
             "concurrency": conc,
+            "flags": _compact_server_flags(cmd),
+        }
+
+    if engine_name == "strata":
+        preset = config.strata_preset
+        if preset == "m5-fast":
+            kv = "fp8"
+            act = "int8 + Q8/SF4 (lossy)"
+            basis = "M5 FAST (.strata INT8 + FP8 KV + Q8/SF4, lossy)"
+        elif preset == "m5-exact":
+            kv = "fp16"
+            act = "bf16"
+            basis = "M5 EXACT (.strata exact preset, fp16 KV)"
+        else:
+            kv = "fp16"
+            act = "bf16"
+            basis = "factory (.strata SQv2-20, fp16 KV)"
+        return {
+            "config_basis": basis,
+            "kv_format": kv,
+            "state_format": "n/a",
+            "activation_format": act,
+            "verify_rows": "bundled" if preset == "m5-fast" else "off",
+            "ane": "off (pure GPU)",
+            "prefix_cache": "no cross-req radix",
+            "concurrency": str(max(1, min(max_conc, 64))),
             "flags": _compact_server_flags(cmd),
         }
 
@@ -955,11 +1120,11 @@ def benchmark_engine(
         need_prefix_cache = False
     else:
         need_prefix_cache = any(
-            s in config.suites for s in ("cached", "multiturn", "vision")
+            s in config.suites for s in ("cached", "multiturn", "vision", "agentx")
         )
     vision_only = bool(config.suites) and all(s in VISION_SUITES for s in config.suites)
     if config.dry_run:
-        cmd, _, env_overrides = server_command(
+        cmd, default_model_id, env_overrides = server_command(
             engine,
             model_path,
             8000,
@@ -975,6 +1140,27 @@ def benchmark_engine(
         env_prefix = " ".join(f"{k}={v}" for k, v in env_overrides.items())
         rendered = f"{env_prefix} {' '.join(cmd)}".strip()
         print(f"[bench] [dry-run] ({active_model.key}) {active_arm.display_name} $ {rendered}")
+        if "agentx" in config.suites:
+            agentx_base = [str(config.agentx_bin)] if config.agentx_bin else ["agentx"]
+            try:
+                agentx_base = resolve_agentx_command(config.agentx_bin)
+            except RuntimeError:
+                pass
+            agentx_cmd = build_agentx_command(
+                agentx_base,
+                base_url="http://127.0.0.1:8000",
+                served_model=default_model_id,
+                tokenizer=resolve_agentx_tokenizer(model_path, active_model),
+                artifact_dir=log_dir / f"agentx-{_safe_log_slug(active_model.key)}-{_safe_log_slug(active_arm.display_name)}",
+                dataset=config.agentx_dataset,
+                duration_s=config.agentx_duration_s,
+                concurrency=config.agentx_concurrency,
+                max_context_length=config.context_length,
+            )
+            print(
+                f"[bench] [dry-run] [agentx] ({active_model.key}) "
+                f"{active_arm.display_name} $ {' '.join(agentx_cmd)}"
+            )
         return {
             **row_base,
             "config_basis": alignment["config_basis"],
@@ -988,6 +1174,27 @@ def benchmark_engine(
 
     log_dir.mkdir(parents=True, exist_ok=True)
     port = free_loopback_port()
+    strata_cfg_path: Path | None = None
+    if engine.name == "strata":
+        strata_cfg_path = (
+            log_dir
+            / f"{_safe_log_slug(active_model.key)}-{_safe_log_slug(active_arm.display_name)}-strata.json"
+        )
+        cfg_dict, _ = strata_serve_config(
+            engine,
+            model_path,
+            port,
+            config,
+            model=active_model,
+            dflash2=active_arm.dflash2,
+        )
+        strata_cfg_path.write_text(json.dumps(cfg_dict, indent=2) + "\n", encoding="utf-8")
+    cold_cache_dir: Path | None = None
+    if engine.name == "genie" and need_prefix_cache and config.genie_prefix_cache_cold:
+        cold_cache_dir = (
+            log_dir
+            / f"prefix-cache-cold-{_safe_log_slug(active_model.key)}-{_safe_log_slug(active_arm.display_name)}"
+        )
     cmd, default_model_id, env_overrides = server_command(
         engine,
         model_path,
@@ -997,6 +1204,8 @@ def benchmark_engine(
         model=active_model,
         draft_path=active_arm.draft_path,
         dflash2=active_arm.dflash2,
+        strata_config_path=strata_cfg_path,
+        prefix_cache_cold_dir=cold_cache_dir,
     )
     alignment = describe_arm_alignment(
         engine.name, active_model.key, cmd, config, need_prefix_cache
@@ -1478,6 +1687,27 @@ def benchmark_engine(
                         f"[bench] skipping vision suites for ({active_model.key}) "
                         f"{active_arm.display_name}: {vision_skipped_reason}"
                     )
+
+            if "agentx" in config.suites:
+                agentx_dir = (
+                    log_dir
+                    / f"agentx-{_safe_log_slug(active_model.key)}-{_safe_log_slug(active_arm.display_name)}"
+                )
+                agentx_metrics, agentx_peak_rss = run_agentx_suite(
+                    base_url=f"http://127.0.0.1:{port}",
+                    served_model=model_id,
+                    model_path=model_path,
+                    model=active_model,
+                    artifact_dir=agentx_dir,
+                    dataset=config.agentx_dataset,
+                    duration_s=config.agentx_duration_s,
+                    concurrency=config.agentx_concurrency,
+                    max_context_length=config.context_length,
+                    explicit_bin=config.agentx_bin,
+                    sample_rss_fn=lambda: sample_rss_kib(proc.pid),
+                )
+                metrics.update(agentx_metrics)
+                peak_rss_kib = max(peak_rss_kib, agentx_peak_rss)
 
             metrics["peak_rss_gib"] = round(peak_rss_kib / (1024 * 1024), 2)
             if vision_only and vision_skipped_reason is not None:
