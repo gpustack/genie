@@ -1,6 +1,6 @@
 # Benchmarking
 
-[tools/bench/](../tools/bench/) is a single-command cross-engine benchmark suite for Apple Silicon comparing **`genie`**, **`llama.cpp`**, **`mlx-lm`**, **`mlx-dspark`**, **`uzu`**, and **`splash`** (with standalone **`strata`** comparisons also included for `Inkling-2-Mini`) — including **baseline vs `+dflash2` speculative decoding** and **multi-model cross-comparisons** — over their OpenAI-compatible HTTP APIs.
+[tools/bench/](../tools/bench/) is a single-command cross-engine benchmark suite for Apple Silicon that cross-validates **`genie`** against other local inference engines over their OpenAI-compatible HTTP APIs.
 
 ## Quick Start
 
@@ -41,7 +41,7 @@ All result tables and benchmark charts follow a strict naming convention so conf
 
 - **Bare engine name** (e.g., `genie`, `uzu`, `splash`, `mlx-dspark`, `mlx-lm`, `llama.cpp`, and their `+dflash2` variants): runs with that engine's own factory defaults (with suite-level context window, concurrency, and prefix-cache on/off controls documented per table).
 - **`genie (<engine> config)` / `genie+dflash2 (<engine> config)`**: `genie` adjusted to match `<engine>`'s factory configuration and checkpoint — for example:
-  - `genie (uzu config)`: `genie` loading the exact `trymirai/Qwen3.8-27B-M` checkpoint with `--genie-kv-format bf16 --genie-activation-format bf16 --genie-no-ane-accelerate` (and matching speculative drafter when comparing `+dflash2`).
+  - `genie (uzu config)`: `genie` natively loads `uzu` Block-32 Hadamard checkpoints (such as the exact `trymirai/Qwen3.8-27B-M` directory) with `--genie-kv-format bf16 --genie-activation-format bf16 --genie-no-ane-accelerate` (and matching speculative drafter when comparing `+dflash2`).
   - `genie+dflash2 (splash config)`: `genie` loading the same checkpoint + DFlash2 drafter as `splash` with `--genie-kv-format int8 --genie-activation-format int8` (plus `--genie-cached-state-format int8` on hybrid GDN models such as `Qwen3.8-27B` to match `splash`'s default `int8` cached states) and aligned concurrency / prefix-cache flags.
 - **`<engine> (genie config)` / `<engine>+dflash2 (genie config)`**: `<engine>` adjusted to match `genie`'s factory defaults — for example:
   - `splash+dflash2 (genie config)`: `splash` configured with `--splash-aligned --splash-disable-ane` (`--kv-format bf16 --state-format fp32 --cached-states exact --activations bf16 --verify-rows all --disable-ane` on hybrid dense models; `--kv-format bf16 --activations bf16 --verify-rows all` on sparse-MoE `Inkling-2-Mini`) to match `genie`'s exact `bf16` KV / `fp32` live state / `exact` cached state / `bf16` activation defaults on pure GPU. Passing `--splash-disable-ane` alone without `--splash-aligned` keeps `splash`'s default `int8` KV, `auto` W4A8 activations, and `auto` verify rows and is recorded as `factory + GPU-only`, never `(genie config)`.
@@ -57,8 +57,9 @@ $BENCH_HOME/
 ├── models/
 │   └── <model>/
 │       ├── mlx/                    # Target MLX 4-bit shared by genie, mlx-lm, and mlx-dspark
-│       ├── gguf/                   # Target GGUF shared by llama.cpp and splash
+│       ├── gguf/                   # Target GGUF (+ mmproj-BF16.gguf) shared by llama.cpp and splash
 │       ├── uzu/                    # Mirai model bundle used by uzu
+│       ├── strata/                 # Proprietary .strata packs (+ Vision .strata) used by strata
 │       ├── genie/                  # Optional pre-converted Genie Q4G64 override
 │       ├── dflash2-bf16/           # Shared DFlash2 drafter for genie, mlx-dspark, and splash
 │       └── dflash2-gguf/           # llama.cpp GGUF DFlash2 drafter
@@ -67,14 +68,15 @@ $BENCH_HOME/
 │   ├── mlx-lm/                     # Cloned/pulled latest source + isolated venv
 │   ├── mlx-dspark/                 # Cloned/pulled latest source + isolated venv
 │   ├── uzu/                        # Cloned/pulled latest source + cargo release build
-│   └── splash/                     # Cloned/pulled latest source + make build
+│   ├── splash/                     # Cloned/pulled latest source + make build
+│   └── strata/                     # Cloned/pulled latest source + strata-inkling CMake build + venv
 └── results/<timestamp>-<models>/
     ├── summary.md                  # Per-model tables + Cross-Model DFlash2 Summary
     ├── results.json                # Raw samples, dflash2_comparisons, engine SHAs, host info
-    └── logs/                       # Per-(model, arm) engine server logs
+    └── logs/                       # Per-(model, arm) engine server logs (+ AgentX artifacts)
 ```
 
-Models and DFlash2 drafters are downloaded once and reused on subsequent runs. (`strata` manages its own proprietary `.strt` model files and standalone `strata-inkling` runtime outside `$BENCH_HOME`; its `Inkling-2-Mini` tables below are measured over its OpenAI-compatible HTTP endpoint using the same suites.) To point an engine at an existing local target model, drafter checkpoint, or prebuilt binary, pass `--model-dir`, `--draft-dir`, or `--engine-bin`:
+Models and DFlash2 drafters are downloaded once and reused on subsequent runs. To point an engine at an existing local target model, drafter checkpoint, or prebuilt binary, pass `--model-dir`, `--draft-dir`, or `--engine-bin`:
 
 ```sh
 python3 tools/bench/run.py \
@@ -96,9 +98,12 @@ python3 tools/bench/run.py \
 | `--home <dir>` | `$BENCH_HOME` or `~/.cache/genie-bench` | Unified cache root for models, drafters, engines, and results |
 | `--model <key>` | `qwen3.8-27b` | Single catalog model (`qwen3.8-27b`, `inkling-2-mini`, `qwen3.5-9b`, `qwen3.5-27b`, `qwen3.6-35b-a3b`) |
 | `--models <list>` | none (uses `--model`) | Comma-separated catalog models for multi-model runs (overrides `--model`) |
-| `--engines <list>` | `genie,llama.cpp,mlx-lm,mlx-dspark,uzu,splash` | Comma-separated engines to benchmark |
+| `--engines <list>` | `genie,llama.cpp,mlx-lm,mlx-dspark,uzu,splash,strata` | Comma-separated engines to benchmark |
 | `--speculative-mode <mode>` | `both` | `off` (baseline where toggleable), `on` (`+dflash2` arms only), or `both` |
-| `--suites <list>` | `prefill,decode,cached,concurrent` | Comma-separated workload suites (`prefill`, `decode`, `cached`, `concurrent`, `multiturn`, `vision`, `vision_concurrent`) |
+| `--suites <list>` | `prefill,decode,cached,concurrent,multiturn` | Comma-separated workload suites (`prefill`, `decode`, `cached`, `concurrent`, `multiturn`, `vision`, `vision_concurrent`, `agentx`) |
+| `--agentx` | off | Opt-in InferenceX AgentX long-horizon coding replay (`semianalysis_cc_traces_weka_062126`; defaults `--context` to `131072`) |
+| `--agentx-duration <secs>` | `900` | AgentX profiling duration in seconds (`< 900` adds `--unsafe-override` for quick local probes) |
+| `--agentx-concurrency <n>` | `2` | AgentX concurrent trajectory lanes |
 | `--prefix-cache <mode>` | `auto` | Server prefix-cache mode (`auto`, `on`, or `off`) |
 | `--prefill-lengths <list>` | `512,2048` | Prompt token sizes for cold prefill |
 | `--decode-tokens <n>` | `128` | Generated tokens per decode request |
@@ -115,8 +120,11 @@ python3 tools/bench/run.py \
 | `--genie-activation-format <fmt>` | none (engine default `bf16`) | Forward `--activation-format <bf16\|int8\|auto\|fp32>` to `genie serve` |
 | `--genie-cached-state-format <fmt>` | none (follows `--kv-format`: `exact` for `bf16`/`fp32`, `int8` for `int8`) | Forward `--cached-state-format <exact\|int8>` to `genie serve` (dormant GDN snapshot format) |
 | `--genie-no-ane-accelerate` | off | Forward `--no-ane-accelerate` to `genie serve` for explicit pure-GPU comparisons |
+| `--genie-prefix-cache-cold` | off | Enable Genie's scoped SSD cold prefix-cache tier inside an isolated per-run directory under `logs/` |
+| `--genie-prefix-cache-disk-quota <size>` | `8g` | Cold-tier SSD quota forwarded to `genie serve` when `--genie-prefix-cache-cold` is set |
 | `--splash-aligned` | off | Pass aligned precision/verification flags (`--kv-format bf16 --activations bf16 --verify-rows all`, plus `--state-format fp32 --cached-states exact` on hybrid models) to `splash serve` |
 | `--splash-disable-ane` | off | Pass `--disable-ane` to `splash serve` for GPU-only prefill comparisons (combine with `--splash-aligned` for `splash+dflash2 (genie config)`) |
+| `--strata-preset <preset>` | `default` | Strata preset: `default` (`SQv2-20`), `m5-exact` (`STRATA_INK_M5MAX_EXACT=1`), or `m5-fast` (`STRATA_INK_M5MAX=1`, lossy) |
 | `--no-update` | off | Skip `git pull` on existing engine checkouts |
 | `--skip-build` | off | Reuse already compiled binaries without rebuilding |
 | `--prepare-only` | off | Download models/drafters and build engines without running HTTP suites |
@@ -139,6 +147,21 @@ python3 tools/bench/run.py \
 
 Results below were collected over local loopback OpenAI-compatible HTTP endpoints (`ctx = 8192`, `temperature = 0`, 1 warmup + 3 measured repetitions, median reported) across **latest upstream engine builds** aligned on both **Apple M5 Max** and **Apple M2 Ultra**.
 
+### Checkpoint Selection
+
+To keep cross-engine comparisons fair, `tools/bench/` shares identical upstream MLX checkpoints and DFlash2 drafters wherever engines support the same format, and uses each engine's official native format otherwise:
+
+| Model | Shared MLX 4-bit (`genie`, `splash`, `mlx-lm`, `mlx-dspark`) | Shared DFlash2 / DFly2 Drafter | Native Alternative Formats |
+| --- | --- | --- | --- |
+| **Qwen3.8-27B** | [`mlx-community/Qwen3.8-27B-4bit`](https://huggingface.co/mlx-community/Qwen3.8-27B-4bit) | [`incoai/Qwen3.8-27B-DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2) (`BF16`) | `llama.cpp`: [`unsloth/Qwen3.8-27B-GGUF`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) (`UD-Q4_K_M` + `mmproj-BF16.gguf`) + [`z-lab/Qwen3.8-27B-DFlash2-GGUF`](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2-GGUF) (`Q8_0`)<br>`uzu` (and `genie (uzu config)`): [`trymirai/Qwen3.8-27B-M`](https://huggingface.co/trymirai/Qwen3.8-27B-M) |
+| **Inkling-2-Mini** | [`mlx-community/Inkling-2-Mini-4bit`](https://huggingface.co/mlx-community/Inkling-2-Mini-4bit) (and dynamic [`gpustack/Inkling-2-Mini-MLX-4bit-dynamic`](https://huggingface.co/gpustack/Inkling-2-Mini-MLX-4bit-dynamic) with bundled `FP8` drafter) | [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) (`BF16`) | `llama.cpp`: [`unsloth/Inkling-2-Mini-GGUF`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (`UD-Q4_K_M` + `mmproj-BF16.gguf`)<br>`strata`: [`strata-engine/Inkling-2-Mini-Strata`](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) (`Inkling-2-Mini-SQ-20.strata` + `Inkling-2-Mini-Vision.strata`) |
+| **Hy4-Flash** | [`inferencerlabs/Hy4-flash-MLX-Q4s`](https://huggingface.co/inferencerlabs/Hy4-flash-MLX-Q4s) (`genie`) | Bundled `dfly/` inside [`inferencerlabs/Hy4-flash-MLX-Q4s`](https://huggingface.co/inferencerlabs/Hy4-flash-MLX-Q4s) |  |
+
+**Choosing between uniform `Q4G64` and dynamic mixed-precision checkpoints**:
+
+- **Uniform `Q4G64` MLX checkpoints** (e.g., [`mlx-community/Qwen3.8-27B-4bit`](https://huggingface.co/mlx-community/Qwen3.8-27B-4bit) paired with [`incoai/Qwen3.8-27B-DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2)) are used in the cross-engine tables below for 1:1 weight parity across MLX-compatible engines and automatically unlock Apple9+ ANE prefill acceleration on dense `qwen3_5` models.
+- **Genie dynamic mixed-precision checkpoints** in the [`gpustack/genie`](https://huggingface.co/collections/gpustack/genie) Hugging Face collection (such as [`gpustack/Qwen3.8-27B-Coder390-MLX-4bit-dynamic`](https://huggingface.co/gpustack/Qwen3.8-27B-Coder390-MLX-4bit-dynamic), [`gpustack/Qwen3.8-27B-Coder390-MLX-5bit-dynamic`](https://huggingface.co/gpustack/Qwen3.8-27B-Coder390-MLX-5bit-dynamic), and [`gpustack/Inkling-2-Mini-MLX-4bit-dynamic`](https://huggingface.co/gpustack/Inkling-2-Mini-MLX-4bit-dynamic)) are converted with [`tools/convert/`](../tools/convert/) to preserve higher bit-width on sensitive projections and ship with bundled `speculator/` weights. They run pure GPU on dense models and are intended for coding-agent or production workloads that prioritize higher output precision over ANE prefill.
+
 ### Tested Engine Versions & Reproducibility
 
 | Engine | Version / Commit | Weights (`Qwen3.8-27B` 4-bit) | KV / State Precision | DFlash2 Drafter (`block = 8`) | Unsupported / Skipped Workloads (Exact Reasons) |
@@ -155,12 +178,16 @@ Results below were collected over local loopback OpenAI-compatible HTTP endpoint
 
 The single self-contained script below builds `genie`, downloads and caches all target checkpoints and DFlash2 drafters into `$BENCH_HOME/models/`, clones and builds all rival engines into `$BENCH_HOME/engines/` (pinned to the tested commits above), and executes every factory and config-aligned benchmark leg reported in the tables below. Set `RUN_SPLASH=0` on non-Metal-4 hosts (Apple7/8/9, such as M2 Ultra):
 
+<details>
+<summary>Show full reproduction script (Qwen3.8-27B + Inkling-2-Mini across all engines)</summary>
+
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
 
 BENCH_HOME="${BENCH_HOME:-$HOME/.cache/genie-bench}"
-RUN_SPLASH="${RUN_SPLASH:-1}"   # Set RUN_SPLASH=0 on M1-M4 (non-Metal-4 hosts)
+RUN_SPLASH="${RUN_SPLASH:-1}"              # Set RUN_SPLASH=0 on M1-M4 (non-Metal-4 hosts)
+RUN_STRATA="${RUN_STRATA:-${RUN_SPLASH}}"  # Set RUN_STRATA=1 to include Strata (.strata) on Inkling-2-Mini
 BENCH="python3 tools/bench/run.py --home ${BENCH_HOME}"
 
 # ---------------------------------------------------------------------------
@@ -179,20 +206,31 @@ if [[ "${RUN_SPLASH}" == "1" ]]; then
   PREPARE_ENGINES="${PREPARE_ENGINES},splash"
   PIN_FLAGS+=(--pin splash=d40c250)
 fi
+if [[ "${RUN_STRATA}" == "1" ]]; then
+  PREPARE_ENGINES="${PREPARE_ENGINES},strata"
+  PIN_FLAGS+=(--pin strata=4560d0379)
+fi
 
 ${BENCH} \
   --models qwen3.8-27b,inkling-2-mini \
   --engines "${PREPARE_ENGINES}" \
+  --suites prefill,decode,concurrent,multiturn,vision,vision_concurrent \
   --speculative-mode both \
   "${PIN_FLAGS[@]}" \
   --prepare-only
 
 # Shared Inkling-2-Mini checkpoint + shared BF16 DFlash2 drafter
 # (`incoai/Inkling-2-Mini-DFlash2`) used 1:1 across genie, splash, and
-# mlx-dspark. To also benchmark genie's optional compact FP8 e4m3 drafter
-# (`gpustack/Inkling-2-Mini-MLX-4bit-dynamic/speculator`), override
-# INKLING_DFLASH2_GENIE on an extra Table 3 run.
-INKLING_MLX="${INKLING_MLX:-${BENCH_HOME}/models/inkling-2-mini/mlx-q4-dynamic}"
+# mlx-dspark. Override INKLING_MLX to benchmark a custom dynamic checkpoint
+# (such as `gpustack/Inkling-2-Mini-MLX-4bit-dynamic`), or override
+# INKLING_DFLASH2_GENIE for genie's optional compact FP8 e4m3 drafter.
+if [[ -z "${INKLING_MLX:-}" ]]; then
+  if [[ -d "${BENCH_HOME}/models/inkling-2-mini/mlx-q4-dynamic" ]]; then
+    INKLING_MLX="${BENCH_HOME}/models/inkling-2-mini/mlx-q4-dynamic"
+  else
+    INKLING_MLX="${BENCH_HOME}/models/inkling-2-mini/mlx"
+  fi
+fi
 INKLING_DFLASH2_BF16="${BENCH_HOME}/models/inkling-2-mini/dflash2-bf16"
 INKLING_DFLASH2_GENIE="${INKLING_DFLASH2_GENIE:-${INKLING_DFLASH2_BF16}}"
 
@@ -326,6 +364,53 @@ if [[ "${RUN_SPLASH}" == "1" ]]; then
       ${EXTRA} --suites vision,vision_concurrent --concurrencies 2,4,8 --prefix-cache on "${RUN_FLAGS[@]}"
   done
 fi
+
+if [[ "${RUN_STRATA}" == "1" ]]; then
+  # strata (.strata SQv2-20 default; add M5 EXACT and lossy M5 FAST + DFlash2 on Apple M5 Max)
+  STRATA_EXACT_PRESETS=(default)
+  if [[ "${RUN_SPLASH}" == "1" ]]; then
+    STRATA_EXACT_PRESETS+=(m5-exact)
+  fi
+  for PRESET in "${STRATA_EXACT_PRESETS[@]}"; do
+    ${BENCH} --model inkling-2-mini --engines strata --strata-preset "${PRESET}" \
+      --speculative-mode off --suites prefill,decode,concurrent --concurrencies 2,4,8 \
+      --prefix-cache off "${RUN_FLAGS[@]}"
+    ${BENCH} --model inkling-2-mini --engines strata --strata-preset "${PRESET}" \
+      --speculative-mode off --suites multiturn --concurrencies 8 --prefix-cache on "${RUN_FLAGS[@]}"
+    ${BENCH} --model inkling-2-mini --engines strata --strata-preset "${PRESET}" \
+      --speculative-mode off --suites vision,vision_concurrent --concurrencies 2,4,8 \
+      --prefix-cache on "${RUN_FLAGS[@]}"
+  done
+  if [[ "${RUN_SPLASH}" == "1" ]]; then
+    ${BENCH} --model inkling-2-mini --engines strata --strata-preset m5-fast \
+      --speculative-mode on --suites prefill,decode,concurrent --concurrencies 2,4,8 \
+      --prefix-cache off "${RUN_FLAGS[@]}"
+    ${BENCH} --model inkling-2-mini --engines strata --strata-preset m5-fast \
+      --speculative-mode on --suites multiturn --concurrencies 8 --prefix-cache on "${RUN_FLAGS[@]}"
+    ${BENCH} --model inkling-2-mini --engines strata --strata-preset m5-fast \
+      --speculative-mode on --suites vision,vision_concurrent --concurrencies 2,4,8 \
+      --prefix-cache on "${RUN_FLAGS[@]}"
+  fi
+fi
+```
+
+</details>
+
+#### Optional: InferenceX AgentX Long-Horizon Coding Replay (`--agentx`)
+
+Enable `--agentx` to replay SemiAnalysis / InferenceX multi-turn coding traces (`semianalysis_cc_traces_weka_062126`) with subagent branches via `agentx-harness` (`uv tool run --from agentx-harness agentx`). When `--agentx` is enabled without `--suites`, `tools/bench/run.py` runs only the `agentx` suite, enables RAM prefix caching, and raises the default server `--context` to `131072`:
+
+```bash
+# Official submission-valid AgentX run (>= 900s steady-state floor, RAM + SSD cold tier)
+python3 tools/bench/run.py --model qwen3.8-27b --engines genie \
+  --speculative-mode on --agentx --agentx-duration 900 --agentx-concurrency 2 \
+  --genie-kv-format int8 --genie-prefix-cache-cold --genie-prefix-cache-disk-quota 8g \
+  --align-concurrency --skip-build --no-update
+
+# Short local verification probe (< 900s automatically passes --unsafe-override)
+python3 tools/bench/run.py --model inkling-2-mini --engines genie \
+  --speculative-mode on --agentx --agentx-duration 180 --agentx-concurrency 2 \
+  --genie-kv-format int8 --align-concurrency --skip-build --no-update
 ```
 
 ---
@@ -373,7 +458,7 @@ Turn-2 prefill throughput on `~3900`-token branching prompts sharing `0%`–`80%
 
 #### 4. Qwen3.8-27B — Same-Model PK on `uzu` Checkpoint (`trymirai/Qwen3.8-27B-M`), Prefix Cache OFF, `conc = 1`
 
-Both engines load the exact same `trymirai/Qwen3.8-27B-M` checkpoint directory (`bf16` KV / `bf16` act / `fp32` GDN / pure GPU); `genie+dflash2 (uzu config)` pairs the shared `dflash2-bf16` drafter and `genie+dflash2 (uzu bundled)` loads the checkpoint's bundled 4-bit Weaver speculator directly:
+`genie` natively supports `uzu` Block-32 Hadamard weights, so both engines load the exact same `trymirai/Qwen3.8-27B-M` checkpoint directory (`bf16` KV / `bf16` act / `fp32` GDN / pure GPU); `genie+dflash2 (uzu config)` pairs the shared `dflash2-bf16` drafter and `genie+dflash2 (uzu bundled)` loads the checkpoint's bundled 4-bit Weaver speculator directly:
 
 | Engine | Config Basis | Prefill 512 (`tok/s` / `ms`) | Prefill 2048 (`tok/s` / `ms`) | Decode 1× (`tok/s`) | 2× / 4× / 8× Total (`tok/s`) | Peak RSS (`GiB`) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -539,7 +624,7 @@ Both engines load the exact same `trymirai/Qwen3.8-27B-M` checkpoint directory (
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **`genie`** | factory (`bf16` KV / dual-pool radix) | **`964 ms`** | `50.10` | **`1,651 ms`** / `36.5` / `3.5 s` | **`2,837 ms`** / **`41.9`** / **`6.1 s`** | **`5,351 ms`** / **`48.3`** / **`10.6 s`** | **`228 ms`** (**`151.5 tok/s`**) | **`16.19`** |
 | **`genie+dflash2`** | factory (`bf16` KV / dual-pool radix) | `986 ms` | **`74.18`** | `2,054 ms` / **`39.0`** / **`3.3 s`** | `3,989 ms` / `41.1` / `6.2 s` | `7,123 ms` / `42.0` / `12.2 s` | `234 ms` (`144.3 tok/s`) | `16.98` |
-| `llama.cpp` | factory (`mmproj-BF16`, `f16` KV) | `2,232 ms` | `30.73` | — | — | — | `632 ms` (—) | `22.05` |
+| `llama.cpp` | factory (`mmproj-BF16`, `f16` KV) | `2,232 ms` | `30.73` |  |  |  | `632 ms` | `22.05` |
 
 ## Harness Unit Tests
 
