@@ -16,28 +16,26 @@
 //!    is about to be discarded.
 //! 2. `sample_temperature` — one division. A request with temperature zero
 //!    skips to the greedy argmax and runs none of the rest.
-//! 3. `sample_prepare` and a descending bitonic sort — the scores themselves,
-//!    largest first, padded to a power of two.
-//! 4. `sample_threshold` — the top-k and top-p cutoffs, each read directly
-//!    out of the sorted array.
+//! 3. 4-pass MSB 8-bit radix selection (`sample_radix_topk_*` and
+//!    `sample_radix_topp_*`) — finds exact rank and nucleus score cutoffs
+//!    directly over the vocabulary in 4 coalesced passes without sorting the
+//!    full vocabulary.
+//! 4. `sample_threshold` — masks scores strictly below the top-k / top-p
+//!    cutoff.
 //! 5. `sample_minp` — the relative floor, in the logit domain.
-//! 6. `sample_draw` — a Gumbel-maximum sample, then an argmax over the
-//!    perturbed row.
+//! 6. `sample_draw` — a Gumbel-maximum sample, then a coalesced argmax over
+//!    the perturbed row.
 //!
-//! # Why a sort
+//! # Why MSB radix selection
 //!
-//! The top-k cutoff is the value at rank `k - 1`. The top-p cutoff is the
-//! value at the rank where the cumulative mass first reaches the threshold.
-//! Both are rank queries over the sorted scores, so both are direct reads once
-//! the scores are sorted. A bracketed bisection would approximate a value
-//! instead of answering the rank question, and on rows whose scores sit
-//! adjacent together it can stop on the wrong side of a boundary.
-//!
-//! The sort runs whenever either filter is on, which is the cost of the
-//! cutoff being the definition rather than an approach to it. Sorting the
-//! scores rather than their exponentials is what keeps the boundary exact: an
-//! exponent can underflow to zero and a logarithm of it cannot come back, so a
-//! row of `0, -1000, -1001` would keep all three under a top-k of two.
+//! The top-k cutoff is the exact IEEE-754 score at rank `k - 1`, and the top-p
+//! cutoff is the exact score where cumulative probability mass first reaches
+//! the threshold. An 8-bit MSB radix select narrows the 32-bit order-preserving
+//! descending key by 8 bits per pass (4 passes total), producing the exact
+//! score boundary without bitonic-sorting `262,144` entries (which took 171
+//! passes per filter). Operating in score bit-space rather than exponentials
+//! preserves exact rank ordering even when tail scores underflow (`0, -1000,
+//! -1001`) or share an exponential (`0.0` and `f32::from_bits(1)`).
 //!
 //! Both cutoffs mask on the value with a strict `<`, so a score exactly at
 //! the cutoff survives and every score tied with the boundary survives too.
@@ -64,6 +62,11 @@ use std::collections::BTreeSet;
 
 use metal::nn::{Buffer, Device, Encoder, GpuError};
 
+const SAMPLE_RADIX_TOPK_PARTIAL_KERNEL: &str = "sample_radix_topk_partial";
+const SAMPLE_RADIX_TOPK_STEP_KERNEL: &str = "sample_radix_topk_step";
+const SAMPLE_RADIX_TOPP_PARTIAL_KERNEL: &str = "sample_radix_topp_partial";
+const SAMPLE_RADIX_TOPP_STEP_KERNEL: &str = "sample_radix_topp_step";
+
 /// Every kernel the sampling path dispatches.
 ///
 /// The device must have compiled all of them. They are not part of the model's
@@ -89,6 +92,10 @@ pub const KERNELS: &[&str] = &[
     "sample_count_update",
     "sample_argmax_rows_partial",
     "sample_argmax_rows_final",
+    SAMPLE_RADIX_TOPK_PARTIAL_KERNEL,
+    SAMPLE_RADIX_TOPK_STEP_KERNEL,
+    SAMPLE_RADIX_TOPP_PARTIAL_KERNEL,
+    SAMPLE_RADIX_TOPP_STEP_KERNEL,
 ];
 
 /// The argmax kernels the final draw reduces with. They come from the model's
@@ -105,15 +112,29 @@ const SAMPLE_ARGMAX_LANES: usize = 256;
 /// Parallel column tiles per row for `sample_argmax_rows_partial`.
 const SAMPLE_ARGMAX_TILES: usize = 8;
 
+/// Threads per threadgroup for 8-bit MSB radix selection (`256` buckets).
+const SAMPLE_RADIX_LANES: usize = 256;
+
+/// Maximum parallel tiles for 8-bit MSB radix histograms (`64 KiB` partial table).
+const SAMPLE_RADIX_MAX_TILES: usize = 64;
+
+/// Target elements per radix histogram tile before scaling up threadgroup count.
+const SAMPLE_RADIX_ELEMS_PER_TILE: usize = 2048;
+
 const _: () = assert!(BATCH_DRAW_CAPACITY * SAMPLE_ARGMAX_TILES <= LANES);
+
+/// Number of parallel histogram tiles to launch for a given vocabulary size.
+fn radix_tiles(vocab: usize) -> usize {
+    vocab
+        .div_ceil(SAMPLE_RADIX_ELEMS_PER_TILE)
+        .clamp(1, SAMPLE_RADIX_MAX_TILES)
+}
 
 /// The window value that means "count the whole request".
 pub const WHOLE_REQUEST: usize = usize::MAX;
 
-/// The smallest padded length the sort will work on.
-///
-/// A bitonic network needs a power of two, and the reduction needs at least one
-/// block per lane, so the padded length is the larger of the two.
+/// The smallest padded length the legacy bitonic sort works on.
+#[cfg(test)]
 fn padded(vocab: usize) -> usize {
     let mut length = LANES.max(2);
     while length < vocab {
@@ -123,57 +144,37 @@ fn padded(vocab: usize) -> usize {
 }
 
 /// How many compare-exchange passes a descending bitonic network runs.
-///
-/// A network over a power-of-two length runs `log2(n)` merges, and the merge of
-/// size `run` runs `log2(run)` passes, so the total is
-/// `log2(n) * (log2(n) + 1) / 2`. Nine levels give 45 passes and eighteen give
-/// 171, and both are odd, which is why the sorted result is not always where the
-/// network started.
+#[cfg(test)]
 fn sort_passes(sorted_len: usize) -> usize {
     let levels = sorted_len.trailing_zeros() as usize;
     levels * (levels + 1) / 2
 }
 
 /// Whether that many passes leave the sorted scores in `sort_a`.
-///
-/// The network starts in `sort_a` and every stage moves the data across, so an
-/// even number of passes brings it back and an odd one leaves it in `sort_b`.
-/// [`Sampler::encode_sort`] and its test both read this rather than each
-/// writing the parity out for itself. They once did, and the two disagreed by
-/// an inverted `!` in the assertion: the loop returned `false` for the 171
-/// passes of a 262144-entry network while the assertion expected `true`, so
-/// every debug build that reached the sort would have panicked on every
-/// length. One predicate is what stops that from being expressible.
+#[cfg(test)]
 fn sorted_lands_in_a(passes: usize) -> bool {
     passes.is_multiple_of(2)
 }
 
 /// Which of the two sort buffers holds the data between passes.
-///
-/// Every stage reads one buffer and writes the other, so each pass moves the
-/// data across. The count is kept here rather than recomputed from the parity of
-/// [`sort_passes`] so that the loop and its own arithmetic are checked against
-/// each other instead of one standing in for the other.
+#[cfg(test)]
 #[derive(Debug)]
 struct PingPong {
-    /// Whether the data currently sits in `sort_a`.
     in_a: bool,
 }
 
+#[cfg(test)]
 impl PingPong {
-    /// The network starts from the array `sample_prepare` filled.
     fn new() -> Self {
         Self { in_a: true }
     }
 
-    /// The two buffers one stage reads and writes, and the move that follows.
     fn next_stage(&mut self) -> (bool, bool) {
         let read = self.in_a;
         self.in_a = !read;
         (read, !read)
     }
 
-    /// Whether the sorted scores ended up in `sort_a`.
     fn result_is_a(&self) -> bool {
         self.in_a
     }
@@ -268,11 +269,6 @@ const BATCH_DRAW_STRIDE_BYTES: usize = 256;
 /// up only when the lanes disagree.
 struct Scratch {
     scores: Buffer,
-    /// The array the sort orders, and its partner. A bitonic stage reads one
-    /// and writes the other, and an odd number of passes leaves the result in
-    /// the partner.
-    sort_a: Buffer,
-    sort_b: Buffer,
     counts: Buffer,
     banned: Buffer,
 
@@ -280,7 +276,12 @@ struct Scratch {
     max_partial: Buffer,
     /// One word in total.
     largest: Buffer,
-    block_sums: Buffer,
+    /// Per-tile 256-bin radix histogram (top-k) or 64-bit mass low words (top-p).
+    radix_partial_lo: Buffer,
+    /// Per-tile 256-bin 64-bit mass high words (top-p).
+    radix_partial_hi: Buffer,
+    /// 4-word device-resident radix search state `[prefix, rem_lo, rem_hi, active]`.
+    radix_state: Buffer,
     cutoff: Buffer,
     chosen: Buffer,
     valid: Buffer,
@@ -298,17 +299,18 @@ impl Scratch {
     fn new(device: &Device, vocab: usize) -> Result<Self, GpuError> {
         let floats = |count: usize| -> Result<Buffer, GpuError> { device.buffer(count * 4) };
         let words = vocab.div_ceil(32).max(1);
-        let sorted = padded(vocab);
+        let tiles = radix_tiles(vocab);
+        let radix_partial_bytes = tiles * SAMPLE_RADIX_LANES * 4;
         let batch_bytes = BATCH_DRAW_CAPACITY * BATCH_DRAW_STRIDE_BYTES;
         Ok(Self {
             scores: floats(vocab)?,
-            sort_a: floats(sorted)?,
-            sort_b: floats(sorted)?,
             counts: device.buffer(vocab * 4)?,
             banned: device.buffer(words * 4)?,
             max_partial: floats(LANES)?,
             largest: floats(1)?,
-            block_sums: floats(LANES)?,
+            radix_partial_lo: device.buffer(radix_partial_bytes)?,
+            radix_partial_hi: device.buffer(radix_partial_bytes)?,
+            radix_state: device.buffer(4 * 4)?,
             cutoff: floats(1)?,
             chosen: device.buffer(4)?,
             valid: device.buffer(4)?,
@@ -328,7 +330,7 @@ pub struct Sampler {
     scratch: Scratch,
     params: Params,
     vocab: usize,
-    sorted_len: usize,
+    radix_tiles: usize,
     seed: u64,
     /// Whether at least one in-range token is currently masked in `scratch.banned`.
     has_banned: bool,
@@ -569,7 +571,7 @@ impl Sampler {
             scratch: Scratch::new(device, vocab)?,
             params: Params::default(),
             vocab,
-            sorted_len: padded(vocab),
+            radix_tiles: radix_tiles(vocab),
             seed: 0,
             has_banned: false,
             history: History::new(vocab),
@@ -1022,108 +1024,69 @@ impl Sampler {
         encoder.dispatch("sample_max_final", 1, 1, 1)
     }
 
-    /// `sample_prepare(scores, sorted, vocab, n)` followed by the bitonic
-    /// network. Returns whether the sorted scores are in `sort_a`.
-    ///
-    /// The network moves the data between the two buffers on every pass, and it
-    /// runs an odd number of passes at every length this build uses, so the
-    /// result is normally in `sort_b`. A caller that read `sort_a` on faith
-    /// would have read the input order.
-    fn encode_sort(&self, encoder: &Encoder) -> Result<bool, GpuError> {
-        encoder.bind(0, &self.scratch.scores);
-        encoder.bind(1, &self.scratch.sort_a);
-        encoder.set_u32(2, self.vocab as u32);
-        encoder.set_u32(3, self.sorted_len as u32);
-        encoder.dispatch("sample_prepare", self.sorted_len, 1, 1)?;
-
-        // A bitonic network of a power-of-two length runs log2(n) outer
-        // steps of log2(n) inner steps, each one a compare-exchange pass that
-        // reads one buffer and writes the other.
-        let mut position = PingPong::new();
-        let mut run = 2usize;
-        while run <= self.sorted_len {
-            let mut stride = run / 2;
-            while stride > 0 {
-                let (read_a, _) = position.next_stage();
-                let (read, write) = if read_a {
-                    (&self.scratch.sort_a, &self.scratch.sort_b)
-                } else {
-                    (&self.scratch.sort_b, &self.scratch.sort_a)
-                };
-                encoder.bind(0, read);
-                encoder.bind(1, write);
-                encoder.set_u32(2, self.sorted_len as u32);
-                encoder.set_u32(3, run as u32);
-                encoder.set_u32(4, stride as u32);
-                encoder.dispatch("bitonic_step", self.sorted_len, 1, 1)?;
-                // The pair index guards with `partner <= index`, so one of
-                // each pair returns. Dispatching the whole length is simpler
-                // than halving the grid and mapping the index back.
-                stride /= 2;
-            }
-            run *= 2;
-        }
-        // The loop moved the data and the closed form says how many times. The
-        // two agreeing is what makes the returned buffer trustworthy, so the
-        // check lives in the code and not only in a test. Both sides read
-        // `sorted_lands_in_a`, so they cannot be written to disagree.
-        debug_assert_eq!(
-            position.result_is_a(),
-            sorted_lands_in_a(sort_passes(self.sorted_len)),
-            "the ping-pong count disagrees with the pass count for {}",
-            self.sorted_len
-        );
-        Ok(position.result_is_a())
-    }
-
-    /// The buffer the sort left the scores in.
-    fn sorted_buffer(&self, in_a: bool) -> &Buffer {
-        if in_a {
-            &self.scratch.sort_a
-        } else {
-            &self.scratch.sort_b
-        }
-    }
-
-    /// `sample_rank_cutoff(sorted, cutoff, n, rank)` then
+    /// 4-pass MSB 8-bit radix selection for exact top-k cutoff, followed by
     /// `sample_threshold(scores, vocab, cutoff)`.
     fn encode_top_k(&mut self, encoder: &Encoder) -> Result<(), GpuError> {
-        let in_a = self.encode_sort(encoder)?;
+        let rank = self.params.top_k.saturating_sub(1).max(0) as u32;
+        let tiles = self.radix_tiles;
+        for pass in 0..4u32 {
+            encoder.bind(0, &self.scratch.scores);
+            encoder.bind(1, &self.scratch.radix_partial_lo);
+            encoder.bind(2, &self.scratch.radix_state);
+            encoder.set_u32x4(3, [self.vocab as u32, tiles as u32, pass, 0]);
+            encoder.dispatch_threadgroups(
+                SAMPLE_RADIX_TOPK_PARTIAL_KERNEL,
+                tiles,
+                1,
+                SAMPLE_RADIX_LANES,
+            )?;
 
-        encoder.bind(0, self.sorted_buffer(in_a));
-        encoder.bind(1, &self.scratch.cutoff);
-        encoder.set_u32(2, self.sorted_len as u32);
-        encoder.set_u32(3, self.params.top_k.saturating_sub(1).max(0) as u32);
-        encoder.dispatch("sample_rank_cutoff", 1, 1, 1)?;
+            encoder.bind(0, &self.scratch.radix_partial_lo);
+            encoder.bind(1, &self.scratch.radix_state);
+            encoder.bind(2, &self.scratch.cutoff);
+            encoder.set_u32x4(3, [tiles as u32, pass, rank, 0]);
+            encoder.dispatch_threadgroups(
+                SAMPLE_RADIX_TOPK_STEP_KERNEL,
+                1,
+                1,
+                SAMPLE_RADIX_LANES,
+            )?;
+        }
         self.encode_threshold(encoder)
     }
 
-    /// `sample_block_sums(sorted, sums, largest, shape)`, then
-    /// `sample_nucleus(sorted, sums, cutoff, largest, threshold, n, lanes)`, then
-    /// the same cutoff-to-score and mask pair the top-k path uses.
-    ///
-    /// The nucleus is taken over the survivors of the top-k step, so the sort
-    /// runs again when both filters are on. The first sort's prefix is not
-    /// reused: the tie rule can leave more survivors than `top_k`, and those
-    /// extras sit outside the prefix the first sort would have kept.
+    /// 4-pass MSB 8-bit radix selection with 64-bit fixed-point probability
+    /// mass (`SCALE = 2^30`) for exact top-p nucleus cutoff, followed by
+    /// `sample_threshold(scores, vocab, cutoff)`.
     fn encode_top_p(&mut self, encoder: &Encoder) -> Result<(), GpuError> {
-        let in_a = self.encode_sort(encoder)?;
-        let sorted = self.sorted_buffer(in_a);
+        let tiles = self.radix_tiles;
+        for pass in 0..4u32 {
+            encoder.bind(0, &self.scratch.scores);
+            encoder.bind(1, &self.scratch.largest);
+            encoder.bind(2, &self.scratch.radix_partial_lo);
+            encoder.bind(3, &self.scratch.radix_partial_hi);
+            encoder.bind(4, &self.scratch.radix_state);
+            encoder.set_u32x4(5, [self.vocab as u32, tiles as u32, pass, 0]);
+            encoder.dispatch_threadgroups(
+                SAMPLE_RADIX_TOPP_PARTIAL_KERNEL,
+                tiles,
+                1,
+                SAMPLE_RADIX_LANES,
+            )?;
 
-        encoder.bind(0, sorted);
-        encoder.bind(1, &self.scratch.block_sums);
-        encoder.bind(2, &self.scratch.largest);
-        encoder.set_u32x2(3, [self.sorted_len as u32, LANES as u32]);
-        encoder.dispatch("sample_block_sums", LANES, 1, 1)?;
-
-        encoder.bind(0, sorted);
-        encoder.bind(1, &self.scratch.block_sums);
-        encoder.bind(2, &self.scratch.cutoff);
-        encoder.bind(3, &self.scratch.largest);
-        encoder.set_f32(4, self.params.top_p);
-        encoder.set_u32(5, self.sorted_len as u32);
-        encoder.set_u32(6, LANES as u32);
-        encoder.dispatch("sample_nucleus", 1, 1, 1)?;
+            encoder.bind(0, &self.scratch.radix_partial_lo);
+            encoder.bind(1, &self.scratch.radix_partial_hi);
+            encoder.bind(2, &self.scratch.radix_state);
+            encoder.bind(3, &self.scratch.cutoff);
+            encoder.set_f32(4, self.params.top_p);
+            encoder.set_u32x2(5, [tiles as u32, pass]);
+            encoder.dispatch_threadgroups(
+                SAMPLE_RADIX_TOPP_STEP_KERNEL,
+                1,
+                1,
+                SAMPLE_RADIX_LANES,
+            )?;
+        }
         self.encode_threshold(encoder)
     }
 
@@ -1466,6 +1429,10 @@ mod tests {
         }
         assert!(KERNELS.contains(&"bitonic_step"));
         assert!(KERNELS.contains(&"sample_nucleus"));
+        assert!(KERNELS.contains(&SAMPLE_RADIX_TOPK_PARTIAL_KERNEL));
+        assert!(KERNELS.contains(&SAMPLE_RADIX_TOPK_STEP_KERNEL));
+        assert!(KERNELS.contains(&SAMPLE_RADIX_TOPP_PARTIAL_KERNEL));
+        assert!(KERNELS.contains(&SAMPLE_RADIX_TOPP_STEP_KERNEL));
         for kernel in ARGMAX_KERNELS {
             assert!(!KERNELS.contains(kernel), "{kernel} belongs to the model");
         }
@@ -1884,6 +1851,375 @@ mod tests {
                 (Err(GpuError::NoCandidates), Err(GpuError::NoCandidates)) => {}
                 other => panic!("single vs batch mismatch row {r}: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn radix_topk_and_topp_edge_cases_match_cpu_reference() {
+        let mut kernels = KERNELS.to_vec();
+        kernels.extend_from_slice(ARGMAX_KERNELS);
+        let Ok(device) = Device::open(&kernels) else {
+            return;
+        };
+
+        let check_case = |label: &str,
+                          logits_host: &[f32],
+                          params: Params,
+                          banned: &BTreeSet<u32>| {
+            let vocab = logits_host.len();
+            let logits_bytes: Vec<u8> = logits_host.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let logits = device
+                .buffer_from_bytes(&logits_bytes)
+                .expect("logits upload");
+            let mut sampler = Sampler::new(&device, vocab).expect("sampler");
+            let zero_counts = vec![0u32; vocab];
+
+            for seed in [1u64, 7, 42, 0xDEAD_BEEF] {
+                sampler.reset(params, banned, seed).expect("reset");
+                let gpu = sampler.sample(&device, &logits, 3);
+                let cpu = reference::sample(&reference::Input {
+                    logits: logits_host,
+                    counts: &zero_counts,
+                    banned,
+                    params,
+                    seed,
+                    step: 3,
+                });
+                match (gpu, cpu) {
+                    (Ok(g), Ok(c)) => assert_eq!(g, c, "{label} seed={seed}"),
+                    (Err(GpuError::NoCandidates), Err(reference::ReferenceError::NoCandidates)) => {
+                    }
+                    other => panic!("{label} seed={seed} mismatch: {other:?}"),
+                }
+            }
+        };
+
+        let no_bans = BTreeSet::new();
+
+        // 1. Underflowing tail under top_k=2 must keep [0.0, -1000.0] and drop -1001.0.
+        check_case(
+            "underflow_topk_2",
+            &[0.0, -1000.0, -1001.0],
+            Params {
+                temperature: 1.0,
+                top_k: 2,
+                ..Default::default()
+            },
+            &no_bans,
+        );
+
+        // 2. Underflowing tail under top_p=0.9 keeps only 0.0.
+        check_case(
+            "underflow_topp_0.9",
+            &[0.0, -1000.0, -1001.0],
+            Params {
+                temperature: 1.0,
+                top_p: 0.9,
+                ..Default::default()
+            },
+            &no_bans,
+        );
+
+        // 3. Adjacent subnormal float & +0.0 sharing exp()=1.0 under top_p=0.75.
+        check_case(
+            "shared_weight_subnormal",
+            &[0.0, f32::from_bits(1)],
+            Params {
+                temperature: 1.0,
+                top_p: 0.75,
+                ..Default::default()
+            },
+            &no_bans,
+        );
+
+        // 4. Signed-zero canonicalization: -0.0 and +0.0 must tie identically.
+        check_case(
+            "signed_zero_tie",
+            &[-0.0, 0.0, -1.0, -2.0],
+            Params {
+                temperature: 1.0,
+                top_k: 1,
+                ..Default::default()
+            },
+            &no_bans,
+        );
+
+        // 5. All-tied boundary keeps every tied candidate.
+        check_case(
+            "all_tied_topp_0.25",
+            &[1.0; 16],
+            Params {
+                temperature: 0.8,
+                top_p: 0.25,
+                ..Default::default()
+            },
+            &no_bans,
+        );
+
+        // 6. top_k larger than vocab and larger than finite survivors.
+        check_case(
+            "topk_exceeds_finite",
+            &[f32::NEG_INFINITY, 2.5, f32::NAN, -1.5, f32::INFINITY],
+            Params {
+                temperature: 0.7,
+                top_k: 100,
+                top_p: 0.95,
+                ..Default::default()
+            },
+            &no_bans,
+        );
+
+        // 7. All banned -> NoCandidates under top_k + top_p.
+        let all_banned: BTreeSet<u32> = (0..8).collect();
+        check_case(
+            "all_banned_topk_topp",
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+            Params {
+                temperature: 0.6,
+                top_k: 4,
+                top_p: 0.9,
+                ..Default::default()
+            },
+            &all_banned,
+        );
+    }
+
+    #[test]
+    fn radix_sampling_matches_cpu_reference_on_large_production_vocabs() {
+        let mut kernels = KERNELS.to_vec();
+        kernels.extend_from_slice(ARGMAX_KERNELS);
+        let Ok(device) = Device::open(&kernels) else {
+            return;
+        };
+
+        let no_bans = BTreeSet::new();
+        // Exercise both Qwen3.8-27B (248,320) and Inkling-2-Mini (201,024) vocab sizes.
+        for vocab in [201_024usize, 248_320usize] {
+            let rows = 8usize;
+            let mut logits_host = vec![0.0f32; rows * vocab];
+            for r in 0..rows {
+                for v in 0..vocab {
+                    // Deterministic pseudo-realistic logit landscape: low background
+                    // plus ~64 active candidates with distinct scores and intentional ties.
+                    let h = ((v as u64)
+                        .wrapping_mul(0x9E37_79B9)
+                        .wrapping_add((r as u64) * 0xBF58_476D))
+                        >> 32;
+                    let base = -8.0 + ((h & 0xFF) as f32) * 0.025;
+                    logits_host[r * vocab + v] = base;
+                }
+                // Plant sharp top candidates across distant tiles.
+                for rank in 0..48usize {
+                    let idx = ((rank * 4_999) + r * 313) % vocab;
+                    let score = 14.0 - (rank as f32) * 0.17;
+                    logits_host[r * vocab + idx] = score;
+                }
+                // Plant an exact tie at rank 19..21 (top_k=20 boundary).
+                let tie_score = logits_host[r * vocab + (((19 * 4_999) + r * 313) % vocab)];
+                logits_host[r * vocab + ((r * 17 + 5) % vocab)] = tie_score;
+            }
+            let logits_bytes: Vec<u8> = logits_host.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let logits = device
+                .buffer_from_bytes(&logits_bytes)
+                .expect("logits upload");
+            let zero_counts = vec![0u32; vocab];
+
+            let configs = [
+                (
+                    "topk_only",
+                    Params {
+                        temperature: 0.6,
+                        top_k: 20,
+                        top_p: 1.0,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "topp_only",
+                    Params {
+                        temperature: 0.6,
+                        top_k: 0,
+                        top_p: 0.95,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "topk_and_topp_and_minp",
+                    Params {
+                        temperature: 0.6,
+                        top_k: 20,
+                        top_p: 0.95,
+                        min_p: 0.02,
+                        ..Default::default()
+                    },
+                ),
+            ];
+
+            let mut sampler = Sampler::new(&device, vocab).expect("sampler");
+            for (name, params) in configs {
+                sampler.reset(params, &no_bans, 0x1234_5678).expect("reset");
+                let gpu_outcomes = sampler
+                    .draw_rows_outcomes(&device, &logits, rows, 100)
+                    .expect("draw_rows_outcomes");
+                for (r, outcome) in gpu_outcomes.iter().enumerate() {
+                    let expected = reference::sample(&reference::Input {
+                        logits: &logits_host[r * vocab..(r + 1) * vocab],
+                        counts: &zero_counts,
+                        banned: &no_bans,
+                        params,
+                        seed: 0x1234_5678,
+                        step: 100 + r as u64,
+                    })
+                    .expect("cpu candidate");
+                    assert_eq!(
+                        outcome.as_ref().copied().expect("gpu candidate"),
+                        expected,
+                        "vocab={vocab} config={name} row={r}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "hardware microbenchmark comparing radix-select vs legacy bitonic sampling"]
+    fn bench_radix_vs_bitonic_sampling() {
+        let mut kernels = KERNELS.to_vec();
+        kernels.extend_from_slice(ARGMAX_KERNELS);
+        let device = Device::open(&kernels).expect("metal device");
+        let no_bans = BTreeSet::new();
+        let params = Params {
+            temperature: 0.6,
+            top_k: 20,
+            top_p: 0.95,
+            ..Default::default()
+        };
+
+        for vocab in [201_024usize, 248_320usize] {
+            let sorted_len = padded(vocab);
+            let rows = 8usize;
+            let mut logits_host = vec![0.0f32; rows * vocab];
+            for r in 0..rows {
+                for v in 0..vocab {
+                    logits_host[r * vocab + v] = -8.0 + ((v % 97) as f32) * 0.05;
+                }
+                for rank in 0..40usize {
+                    let idx = ((rank * 4_999) + r * 313) % vocab;
+                    logits_host[r * vocab + idx] = 12.0 - (rank as f32) * 0.2;
+                }
+            }
+            let logits_bytes: Vec<u8> = logits_host.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let logits = device
+                .buffer_from_bytes(&logits_bytes)
+                .expect("logits upload");
+
+            let mut sampler = Sampler::new(&device, vocab).expect("sampler");
+            sampler.reset(params, &no_bans, 42).expect("reset");
+
+            // Legacy bitonic scratch for apples-to-apples comparison of top_k + top_p cutoffs.
+            let sort_a = device.buffer(sorted_len * 4).expect("sort_a");
+            let sort_b = device.buffer(sorted_len * 4).expect("sort_b");
+            let block_sums = device.buffer(LANES * 4).expect("block_sums");
+            let legacy_run = |sampler: &mut Sampler, row_count: usize| -> f64 {
+                let mut times = Vec::with_capacity(20);
+                for iter in 0..25 {
+                    let t0 = std::time::Instant::now();
+                    let enc = device.encode().expect("encode");
+                    for r in 0..row_count {
+                        sampler.encode_penalties_at(&enc, &logits, r).expect("pen");
+                        sampler.encode_temperature(&enc).expect("temp");
+                        sampler.encode_maximum(&enc).expect("max");
+                        // Legacy bitonic top_k + top_p (2 full sorts).
+                        for is_top_p in [false, true] {
+                            enc.bind(0, &sampler.scratch.scores);
+                            enc.bind(1, &sort_a);
+                            enc.set_u32(2, vocab as u32);
+                            enc.set_u32(3, sorted_len as u32);
+                            enc.dispatch("sample_prepare", sorted_len, 1, 1)
+                                .expect("prep");
+                            let mut pos = PingPong::new();
+                            let mut run = 2usize;
+                            while run <= sorted_len {
+                                let mut stride = run / 2;
+                                while stride > 0 {
+                                    let (read_a, _) = pos.next_stage();
+                                    let (rd, wr) = if read_a {
+                                        (&sort_a, &sort_b)
+                                    } else {
+                                        (&sort_b, &sort_a)
+                                    };
+                                    enc.bind(0, rd);
+                                    enc.bind(1, wr);
+                                    enc.set_u32(2, sorted_len as u32);
+                                    enc.set_u32(3, run as u32);
+                                    enc.set_u32(4, stride as u32);
+                                    enc.dispatch("bitonic_step", sorted_len, 1, 1)
+                                        .expect("bitonic");
+                                    stride /= 2;
+                                }
+                                run *= 2;
+                            }
+                            let sorted = if pos.result_is_a() { &sort_a } else { &sort_b };
+                            if !is_top_p {
+                                enc.bind(0, sorted);
+                                enc.bind(1, &sampler.scratch.cutoff);
+                                enc.set_u32(2, sorted_len as u32);
+                                enc.set_u32(3, 19);
+                                enc.dispatch("sample_rank_cutoff", 1, 1, 1).expect("rank");
+                            } else {
+                                enc.bind(0, sorted);
+                                enc.bind(1, &block_sums);
+                                enc.bind(2, &sampler.scratch.largest);
+                                enc.set_u32x2(3, [sorted_len as u32, LANES as u32]);
+                                enc.dispatch("sample_block_sums", LANES, 1, 1)
+                                    .expect("bsums");
+                                enc.bind(0, sorted);
+                                enc.bind(1, &block_sums);
+                                enc.bind(2, &sampler.scratch.cutoff);
+                                enc.bind(3, &sampler.scratch.largest);
+                                enc.set_f32(4, params.top_p);
+                                enc.set_u32(5, sorted_len as u32);
+                                enc.set_u32(6, LANES as u32);
+                                enc.dispatch("sample_nucleus", 1, 1, 1).expect("nuc");
+                            }
+                            sampler.encode_threshold(&enc).expect("thresh");
+                        }
+                        sampler.encode_draw(&enc, r as u64).expect("draw");
+                        sampler.encode_argmax(&enc).expect("argmax");
+                    }
+                    enc.finish().expect("finish");
+                    if iter >= 5 {
+                        times.push(t0.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+                times.sort_by(|a, b| a.total_cmp(b));
+                times[times.len() / 2]
+            };
+
+            let radix_run = |sampler: &mut Sampler, row_count: usize| -> f64 {
+                let mut times = Vec::with_capacity(20);
+                for iter in 0..25 {
+                    let t0 = std::time::Instant::now();
+                    let _ = sampler
+                        .draw_rows_outcomes(&device, &logits, row_count, 0)
+                        .expect("radix draw");
+                    if iter >= 5 {
+                        times.push(t0.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+                times.sort_by(|a, b| a.total_cmp(b));
+                times[times.len() / 2]
+            };
+
+            let leg_1 = legacy_run(&mut sampler, 1);
+            let rad_1 = radix_run(&mut sampler, 1);
+            let leg_8 = legacy_run(&mut sampler, 8);
+            let rad_8 = radix_run(&mut sampler, 8);
+            eprintln!(
+                "BENCH vocab={vocab}: 1-row bitonic={leg_1:.3}ms radix={rad_1:.3}ms ({:.2}x) | 8-row bitonic={leg_8:.3}ms radix={rad_8:.3}ms ({:.2}x)",
+                leg_1 / rad_1,
+                leg_8 / rad_8
+            );
         }
     }
 }

@@ -42,7 +42,8 @@ Modeled after ForgeKernel's `hw_kb`, this repository skill is Genie's **living, 
     │   ├── moe_grouped_gemm_and_tiering.md
     │   ├── segment_bidirectional_attention.md
     │   ├── looped_moe_batched_state_and_f32_mma.md
-    │   └── mla_dsa_ihc_and_e512_moe.md
+    │   ├── mla_dsa_ihc_and_e512_moe.md
+    │   └── radix_select_sampling.md
     ├── apple8/                                  # Apple8 (M2 / M2 Ultra) verified hardware recipes
     │   ├── index.md
     │   └── simdgroup_half_mma.md
@@ -129,6 +130,7 @@ Follow this hardware-first, blast-radius-safe loop every time:
 | Sequential linear-attention / delta-rule recurrence dominating prefill | `references/common/chunked_wy_recurrence.md` |
 | Compact GPU `INT8`/`BF16` recurrent prefix-state codecs & zero-split multi-checkpoint capture | `references/common/state_codec_and_prefix_checkpoints.md` |
 | Absorbed MLA (`matmul2d` `10.6×`), `AGXMetalG17X` `32,768 B` TG limit, `-ffast-math` signed-zero radix sort, `E=512` `16`-SG scans/`ClampedSwiGlu` & Apple8 Split-K wide reduction (`2.73×`) | `references/common/mla_dsa_ihc_and_e512_moe.md` |
+| Stochastic GPU sampling (`temperature > 0`, `top_k`, `top_p`) slow on large vocabularies (`V >= 150K`) or 8-row verify blocks | `references/common/radix_select_sampling.md` |
 | Idle server TTFT spike (`+300–450 ms` after `>= 1.5 s` quiet on M1–M5) | `references/common/gpu_residency_keepalive.md` |
 | Heterogeneous GPU:ANE split FFN prefill auto-calibration & idle release/restore | `references/common/ane_heterogeneous_ffn.md` |
 | Sparse MoE Indirect Grouped GEMV (`M <= 16`), Layer-First `{64,32,16}` Grouped GEMM (`T > 16`), UMA residency & SSD tiering | `references/common/moe_grouped_gemm_and_tiering.md` |

@@ -100,7 +100,7 @@ kernel void sample_temperature(device float* scores        [[buffer(0)]],
 // The maximum, on the device
 // ---------------------------------------------------------------------------
 
-// One lane per chunk, each keeping the largest finite score it saw.
+// One lane per coalesced stride, each keeping the largest finite score it saw.
 //
 // A masked score is negative infinity and is skipped rather than propagated,
 // so a row that is entirely banned produces a maximum of negative infinity
@@ -111,16 +111,13 @@ kernel void sample_max_partial(device const float* scores [[buffer(0)]],
                                uint lane [[thread_position_in_grid]]) {
     uint count = shape.x;
     uint lanes = shape.y;
-    if (lane >= lanes) {
+    if (lane >= lanes || lanes == 0u) {
         return;
     }
-    uint per = (count + lanes - 1u) / lanes;
-    uint begin = lane * per;
-    uint end = min(begin + per, count);
     float best = -INFINITY;
-    for (uint i = begin; i < end; ++i) {
+    for (uint i = lane; i < count; i += lanes) {
         float value = scores[i];
-        if (isfinite(value)) {
+        if ((as_type<uint>(value) & 0x7F800000u) != 0x7F800000u) {
             best = max(best, value);
         }
     }
@@ -612,5 +609,427 @@ kernel void sample_argmax_rows_final(device const float* partial_val [[buffer(0)
     } else {
         chosen_out[out_pos] = 0u;
         valid_out[out_pos] = 0u;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4-pass MSB 8-bit Radix-Select for exact Top-K and Top-P cutoffs
+// ---------------------------------------------------------------------------
+//
+// Replaces the O(V log^2 V) full-vocabulary bitonic sort (171 passes per
+// filter at V = 248,320) with 4 coalesced 8-bit radix passes over the raw
+// score row (Apple7-Apple10+ compatible, <= 2 KiB threadgroup SRAM):
+//   - `sample_radix_topk_partial` + `sample_radix_topk_step`: exact k-th
+//     largest finite FP32 score in 4 passes.
+//   - `sample_radix_topp_partial` + `sample_radix_topp_step`: exact nucleus
+//     score boundary using deterministic 64-bit fixed-point mass (`SCALE=2^30`)
+//     accumulated with carry-safe 32-bit threadgroup atomics.
+
+constant uint SAMPLE_RADIX_LANES = 256u;
+constant uint SAMPLE_RADIX_SIMDGROUPS = SAMPLE_RADIX_LANES / 32u;
+
+inline bool sample_is_finite(float f) {
+    return (as_type<uint>(f) & 0x7F800000u) != 0x7F800000u;
+}
+
+// Order-preserving descending bijection from finite IEEE-754 float to uint32.
+// Larger finite floats map to smaller uint32 keys so bucket 0 holds the largest
+// scores. `-0.0f` is canonicalized to `+0.0f` in integer bit-space so Metal
+// `-ffast-math` cannot fold away `(f == 0.0f) ? 0.0f : f`.
+inline uint sample_float_to_desc_key(float f) {
+    uint b = as_type<uint>(f);
+    b = ((b & 0x7FFFFFFFu) == 0u) ? 0u : b;
+    uint asc = b ^ ((b >> 31u) != 0u ? 0xFFFFFFFFu : 0x80000000u);
+    return ~asc;
+}
+
+inline float sample_desc_key_to_float(uint desc_key) {
+    uint asc = ~desc_key;
+    uint b = asc ^ ((asc >> 31u) != 0u ? 0x80000000u : 0xFFFFFFFFu);
+    return as_type<float>(b);
+}
+
+inline void sample_radix_topp_accumulate(threadgroup atomic_uint* tg_lo,
+                                         threadgroup atomic_uint* tg_hi,
+                                         uint bucket,
+                                         float v,
+                                         float offset) {
+    float d = v - offset;
+    if (!(d >= -21.5f)) {
+        return;
+    }
+    float w = min(exp(d), 1.0f);
+    uint q = uint(w * 0x1.0p30f + 0.5f);
+    if (q == 0u) {
+        return;
+    }
+    uint old_lo = atomic_fetch_add_explicit(&tg_lo[bucket], q, memory_order_relaxed);
+    if (old_lo + q < old_lo) {
+        atomic_fetch_add_explicit(&tg_hi[bucket], 1u, memory_order_relaxed);
+    }
+}
+
+// Exact `ceil(total * top_p)` in 64-bit integer arithmetic without fp64.
+// `top_p * 2^32` is an exact exponent shift in float32 for `top_p < 1.0f`.
+inline ulong sample_mul_u64_q32_ceil(ulong total, float top_p) {
+    if (top_p <= 0.0f) {
+        return 1ul;
+    }
+    if (top_p >= 1.0f) {
+        return total;
+    }
+    ulong p_q32 = ulong(top_p * 0x1.0p32f);
+    ulong hi = (total >> 32u) * p_q32;
+    ulong lo = (total & 0xFFFFFFFFul) * p_q32;
+    ulong prod = hi + (lo >> 32u) + (((lo & 0xFFFFFFFFul) != 0ul) ? 1ul : 0ul);
+    return clamp(prod, 1ul, total);
+}
+
+// Dispatched as `(tiles, 1, 1)` threadgroups of 256 threads.
+// `shape = uint4(vocab, tiles, pass, 0)`.
+// `state = [prefix_key, remaining_rank, active, 0]`.
+kernel void sample_radix_topk_partial(device const float* scores [[buffer(0)]],
+                                      device uint* hist_partial  [[buffer(1)]],
+                                      device const uint* state   [[buffer(2)]],
+                                      constant uint4& shape      [[buffer(3)]],
+                                      uint tile                  [[threadgroup_position_in_grid]],
+                                      uint lane                  [[thread_index_in_threadgroup]]) {
+    uint vocab = shape.x;
+    uint tiles = shape.y;
+    uint pass = shape.z;
+    if (tile >= tiles || tiles == 0u || lane >= SAMPLE_RADIX_LANES) {
+        return;
+    }
+    if (pass > 0u && state[2] == 0u) {
+        return;
+    }
+
+    threadgroup atomic_uint tg_hist[256];
+    atomic_store_explicit(&tg_hist[lane], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint elems_per_tile = (vocab + tiles - 1u) / tiles;
+    uint begin = tile * elems_per_tile;
+    uint end = min(begin + elems_per_tile, vocab);
+    uint shift = 24u - pass * 8u;
+
+    if (pass == 0u) {
+        uint i = begin + lane;
+        for (; i + 3u * SAMPLE_RADIX_LANES < end; i += 4u * SAMPLE_RADIX_LANES) {
+            float v0 = scores[i];
+            float v1 = scores[i + SAMPLE_RADIX_LANES];
+            float v2 = scores[i + 2u * SAMPLE_RADIX_LANES];
+            float v3 = scores[i + 3u * SAMPLE_RADIX_LANES];
+            if (sample_is_finite(v0)) {
+                atomic_fetch_add_explicit(&tg_hist[(sample_float_to_desc_key(v0) >> 24u) & 0xFFu], 1u, memory_order_relaxed);
+            }
+            if (sample_is_finite(v1)) {
+                atomic_fetch_add_explicit(&tg_hist[(sample_float_to_desc_key(v1) >> 24u) & 0xFFu], 1u, memory_order_relaxed);
+            }
+            if (sample_is_finite(v2)) {
+                atomic_fetch_add_explicit(&tg_hist[(sample_float_to_desc_key(v2) >> 24u) & 0xFFu], 1u, memory_order_relaxed);
+            }
+            if (sample_is_finite(v3)) {
+                atomic_fetch_add_explicit(&tg_hist[(sample_float_to_desc_key(v3) >> 24u) & 0xFFu], 1u, memory_order_relaxed);
+            }
+        }
+        for (; i < end; i += SAMPLE_RADIX_LANES) {
+            float v = scores[i];
+            if (sample_is_finite(v)) {
+                atomic_fetch_add_explicit(&tg_hist[(sample_float_to_desc_key(v) >> 24u) & 0xFFu], 1u, memory_order_relaxed);
+            }
+        }
+    } else {
+        uint prefix_key = state[0];
+        uint prefix_mask = (~0u) << (32u - pass * 8u);
+        uint i = begin + lane;
+        for (; i + 3u * SAMPLE_RADIX_LANES < end; i += 4u * SAMPLE_RADIX_LANES) {
+            float v0 = scores[i];
+            float v1 = scores[i + SAMPLE_RADIX_LANES];
+            float v2 = scores[i + 2u * SAMPLE_RADIX_LANES];
+            float v3 = scores[i + 3u * SAMPLE_RADIX_LANES];
+            if (sample_is_finite(v0)) {
+                uint key = sample_float_to_desc_key(v0);
+                if ((key & prefix_mask) == prefix_key) {
+                    atomic_fetch_add_explicit(&tg_hist[(key >> shift) & 0xFFu], 1u, memory_order_relaxed);
+                }
+            }
+            if (sample_is_finite(v1)) {
+                uint key = sample_float_to_desc_key(v1);
+                if ((key & prefix_mask) == prefix_key) {
+                    atomic_fetch_add_explicit(&tg_hist[(key >> shift) & 0xFFu], 1u, memory_order_relaxed);
+                }
+            }
+            if (sample_is_finite(v2)) {
+                uint key = sample_float_to_desc_key(v2);
+                if ((key & prefix_mask) == prefix_key) {
+                    atomic_fetch_add_explicit(&tg_hist[(key >> shift) & 0xFFu], 1u, memory_order_relaxed);
+                }
+            }
+            if (sample_is_finite(v3)) {
+                uint key = sample_float_to_desc_key(v3);
+                if ((key & prefix_mask) == prefix_key) {
+                    atomic_fetch_add_explicit(&tg_hist[(key >> shift) & 0xFFu], 1u, memory_order_relaxed);
+                }
+            }
+        }
+        for (; i < end; i += SAMPLE_RADIX_LANES) {
+            float v = scores[i];
+            if (sample_is_finite(v)) {
+                uint key = sample_float_to_desc_key(v);
+                if ((key & prefix_mask) == prefix_key) {
+                    atomic_fetch_add_explicit(&tg_hist[(key >> shift) & 0xFFu], 1u, memory_order_relaxed);
+                }
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    hist_partial[tile * 256u + lane] = atomic_load_explicit(&tg_hist[lane], memory_order_relaxed);
+}
+
+// Dispatched as 1 threadgroup of 256 threads.
+// `shape = uint4(tiles, pass, rank, 0)`.
+kernel void sample_radix_topk_step(device const uint* hist_partial [[buffer(0)]],
+                                   device uint* state              [[buffer(1)]],
+                                   device float* cutoff            [[buffer(2)]],
+                                   constant uint4& shape           [[buffer(3)]],
+                                   uint lane                       [[thread_index_in_threadgroup]]) {
+    uint tiles = shape.x;
+    uint pass = shape.y;
+    uint rank = shape.z;
+    if (lane >= SAMPLE_RADIX_LANES) {
+        return;
+    }
+    uint active = (pass == 0u) ? 1u : state[2];
+    if (active == 0u) {
+        return;
+    }
+    // Load prior pass state before the threadgroup barrier so no simdgroup can
+    // observe the winning lane's update to `state` in this same pass.
+    uint prev_prefix = (pass == 0u) ? 0u : state[0];
+    uint target_rank = (pass == 0u) ? rank : state[1];
+
+    uint count = 0u;
+    for (uint t = 0u; t < tiles; ++t) {
+        count += hist_partial[t * 256u + lane];
+    }
+
+    uint sg_incl = simd_prefix_inclusive_sum(count);
+    threadgroup uint sg_totals[SAMPLE_RADIX_SIMDGROUPS];
+    uint sg = lane >> 5u;
+    uint sg_lane = lane & 31u;
+    if (sg_lane == 31u) {
+        sg_totals[sg] = sg_incl;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint sg_offset = 0u;
+    for (uint s = 0u; s < sg; ++s) {
+        sg_offset += sg_totals[s];
+    }
+    uint total_all = 0u;
+    for (uint s = 0u; s < SAMPLE_RADIX_SIMDGROUPS; ++s) {
+        total_all += sg_totals[s];
+    }
+
+    uint incl = sg_offset + sg_incl;
+    uint excl = incl - count;
+
+    if (pass == 0u && (total_all == 0u || rank >= total_all)) {
+        if (lane == 0u) {
+            cutoff[0] = -INFINITY;
+            state[2] = 0u;
+        }
+        return;
+    }
+
+    if (excl <= target_rank && target_rank < incl) {
+        uint shift = 24u - pass * 8u;
+        uint next_prefix = prev_prefix | (lane << shift);
+        state[0] = next_prefix;
+        state[1] = target_rank - excl;
+        state[2] = 1u;
+        if (pass == 3u) {
+            cutoff[0] = sample_desc_key_to_float(next_prefix);
+        }
+    }
+}
+
+// Dispatched as `(tiles, 1, 1)` threadgroups of 256 threads.
+// `shape = uint4(vocab, tiles, pass, 0)`.
+// `state = [prefix_key, remaining_want_lo, remaining_want_hi, active]`.
+kernel void sample_radix_topp_partial(device const float* scores   [[buffer(0)]],
+                                      device const float* largest  [[buffer(1)]],
+                                      device uint* mass_lo_partial [[buffer(2)]],
+                                      device uint* mass_hi_partial [[buffer(3)]],
+                                      device const uint* state     [[buffer(4)]],
+                                      constant uint4& shape        [[buffer(5)]],
+                                      uint tile                    [[threadgroup_position_in_grid]],
+                                      uint lane                    [[thread_index_in_threadgroup]]) {
+    uint vocab = shape.x;
+    uint tiles = shape.y;
+    uint pass = shape.z;
+    if (tile >= tiles || tiles == 0u || lane >= SAMPLE_RADIX_LANES) {
+        return;
+    }
+    if (pass > 0u && state[3] == 0u) {
+        return;
+    }
+
+    threadgroup atomic_uint tg_lo[256];
+    threadgroup atomic_uint tg_hi[256];
+    atomic_store_explicit(&tg_lo[lane], 0u, memory_order_relaxed);
+    atomic_store_explicit(&tg_hi[lane], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float offset = largest[0];
+    if (sample_is_finite(offset)) {
+        uint elems_per_tile = (vocab + tiles - 1u) / tiles;
+        uint begin = tile * elems_per_tile;
+        uint end = min(begin + elems_per_tile, vocab);
+        uint shift = 24u - pass * 8u;
+
+        if (pass == 0u) {
+            uint i = begin + lane;
+            for (; i + 3u * SAMPLE_RADIX_LANES < end; i += 4u * SAMPLE_RADIX_LANES) {
+                float v0 = scores[i];
+                float v1 = scores[i + SAMPLE_RADIX_LANES];
+                float v2 = scores[i + 2u * SAMPLE_RADIX_LANES];
+                float v3 = scores[i + 3u * SAMPLE_RADIX_LANES];
+                if (sample_is_finite(v0)) {
+                    sample_radix_topp_accumulate(tg_lo, tg_hi, (sample_float_to_desc_key(v0) >> 24u) & 0xFFu, v0, offset);
+                }
+                if (sample_is_finite(v1)) {
+                    sample_radix_topp_accumulate(tg_lo, tg_hi, (sample_float_to_desc_key(v1) >> 24u) & 0xFFu, v1, offset);
+                }
+                if (sample_is_finite(v2)) {
+                    sample_radix_topp_accumulate(tg_lo, tg_hi, (sample_float_to_desc_key(v2) >> 24u) & 0xFFu, v2, offset);
+                }
+                if (sample_is_finite(v3)) {
+                    sample_radix_topp_accumulate(tg_lo, tg_hi, (sample_float_to_desc_key(v3) >> 24u) & 0xFFu, v3, offset);
+                }
+            }
+            for (; i < end; i += SAMPLE_RADIX_LANES) {
+                float v = scores[i];
+                if (sample_is_finite(v)) {
+                    sample_radix_topp_accumulate(tg_lo, tg_hi, (sample_float_to_desc_key(v) >> 24u) & 0xFFu, v, offset);
+                }
+            }
+        } else {
+            uint prefix_key = state[0];
+            uint prefix_mask = (~0u) << (32u - pass * 8u);
+            uint i = begin + lane;
+            for (; i + 3u * SAMPLE_RADIX_LANES < end; i += 4u * SAMPLE_RADIX_LANES) {
+                float v0 = scores[i];
+                float v1 = scores[i + SAMPLE_RADIX_LANES];
+                float v2 = scores[i + 2u * SAMPLE_RADIX_LANES];
+                float v3 = scores[i + 3u * SAMPLE_RADIX_LANES];
+                if (sample_is_finite(v0)) {
+                    uint key = sample_float_to_desc_key(v0);
+                    if ((key & prefix_mask) == prefix_key) {
+                        sample_radix_topp_accumulate(tg_lo, tg_hi, (key >> shift) & 0xFFu, v0, offset);
+                    }
+                }
+                if (sample_is_finite(v1)) {
+                    uint key = sample_float_to_desc_key(v1);
+                    if ((key & prefix_mask) == prefix_key) {
+                        sample_radix_topp_accumulate(tg_lo, tg_hi, (key >> shift) & 0xFFu, v1, offset);
+                    }
+                }
+                if (sample_is_finite(v2)) {
+                    uint key = sample_float_to_desc_key(v2);
+                    if ((key & prefix_mask) == prefix_key) {
+                        sample_radix_topp_accumulate(tg_lo, tg_hi, (key >> shift) & 0xFFu, v2, offset);
+                    }
+                }
+                if (sample_is_finite(v3)) {
+                    uint key = sample_float_to_desc_key(v3);
+                    if ((key & prefix_mask) == prefix_key) {
+                        sample_radix_topp_accumulate(tg_lo, tg_hi, (key >> shift) & 0xFFu, v3, offset);
+                    }
+                }
+            }
+            for (; i < end; i += SAMPLE_RADIX_LANES) {
+                float v = scores[i];
+                if (sample_is_finite(v)) {
+                    uint key = sample_float_to_desc_key(v);
+                    if ((key & prefix_mask) == prefix_key) {
+                        sample_radix_topp_accumulate(tg_lo, tg_hi, (key >> shift) & 0xFFu, v, offset);
+                    }
+                }
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint dst = tile * 256u + lane;
+    mass_lo_partial[dst] = atomic_load_explicit(&tg_lo[lane], memory_order_relaxed);
+    mass_hi_partial[dst] = atomic_load_explicit(&tg_hi[lane], memory_order_relaxed);
+}
+
+// Dispatched as 1 threadgroup of 256 threads.
+// `shape = uint2(tiles, pass)`.
+kernel void sample_radix_topp_step(device const uint* mass_lo_partial [[buffer(0)]],
+                                   device const uint* mass_hi_partial [[buffer(1)]],
+                                   device uint* state                 [[buffer(2)]],
+                                   device float* cutoff               [[buffer(3)]],
+                                   constant float& top_p              [[buffer(4)]],
+                                   constant uint2& shape              [[buffer(5)]],
+                                   uint lane                          [[thread_index_in_threadgroup]]) {
+    uint tiles = shape.x;
+    uint pass = shape.y;
+    if (lane >= SAMPLE_RADIX_LANES) {
+        return;
+    }
+    uint active = (pass == 0u) ? 1u : state[3];
+    if (active == 0u) {
+        return;
+    }
+    // Load prior pass state before the scan barriers so no simdgroup observes
+    // the winning lane's write to `state` in this same pass.
+    uint prev_prefix = (pass == 0u) ? 0u : state[0];
+    ulong prev_want = (pass == 0u) ? 0ul : ((ulong(state[2]) << 32u) | ulong(state[1]));
+
+    ulong bucket_mass = 0ul;
+    for (uint t = 0u; t < tiles; ++t) {
+        uint idx = t * 256u + lane;
+        bucket_mass += (ulong(mass_hi_partial[idx]) << 32u) | ulong(mass_lo_partial[idx]);
+    }
+
+    threadgroup ulong tg_mass[256];
+    tg_mass[lane] = bucket_mass;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+        ulong addend = (lane >= offset) ? tg_mass[lane - offset] : 0ul;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tg_mass[lane] += addend;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    ulong incl = tg_mass[lane];
+    ulong excl = incl - bucket_mass;
+    ulong total_mass = tg_mass[255];
+
+    if (pass == 0u && total_mass == 0ul) {
+        if (lane == 0u) {
+            cutoff[0] = -INFINITY;
+            state[3] = 0u;
+        }
+        return;
+    }
+
+    ulong remaining_want = (pass == 0u) ? sample_mul_u64_q32_ceil(total_mass, top_p) : prev_want;
+    if (excl < remaining_want && remaining_want <= incl) {
+        uint shift = 24u - pass * 8u;
+        uint next_prefix = prev_prefix | (lane << shift);
+        ulong next_want = remaining_want - excl;
+        state[0] = next_prefix;
+        state[1] = uint(next_want & 0xFFFFFFFFul);
+        state[2] = uint(next_want >> 32u);
+        state[3] = 1u;
+        if (pass == 3u) {
+            cutoff[0] = sample_desc_key_to_float(next_prefix);
+        }
     }
 }
