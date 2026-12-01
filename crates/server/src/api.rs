@@ -347,6 +347,7 @@ async fn responses_handler(State(shared): State<Arc<Shared>>, body: Bytes) -> Re
     };
     let wants_stream = request.stream;
     let filtered_tools = request.filtered_tools();
+    let tool_namespaces = request.tool_namespaces.clone();
     let choice = request.tool_choice.clone();
     let params = request.into_generate();
     let starts_in_thinking = request_starts_in_thinking(&params);
@@ -371,13 +372,21 @@ async fn responses_handler(State(shared): State<Arc<Shared>>, body: Bytes) -> Re
     let keep_alive = shared.keep_alive_interval();
 
     if wants_stream {
-        let state = ResponsesSseState::new(id, created_at, model);
+        let state = ResponsesSseState::with_namespaces(id, created_at, model, tool_namespaces);
         sse_keep_alive_response(SseAdapter::new(receiver, state), cancel, keep_alive)
     } else {
         match collect_stream_items(receiver).await {
             Ok((message, stop, usage, _timings)) => json_response(
                 StatusCode::OK,
-                responses::response_json(&id, created_at, &model, &message, stop, &usage),
+                responses::response_json_with_namespaces(
+                    &id,
+                    created_at,
+                    &model,
+                    &message,
+                    stop,
+                    &usage,
+                    &tool_namespaces,
+                ),
             ),
             Err(CollectedFailure::Failed {
                 kind,

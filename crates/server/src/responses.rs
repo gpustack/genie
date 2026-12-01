@@ -5,7 +5,7 @@
 //! [`crate::engine::GenerateParams`], explicitly rejects stateful
 //! `previous_response_id`, and renders Response JSON and SSE event streams.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -29,6 +29,10 @@ use crate::thinking::{
 };
 use crate::Limits;
 
+/// Maps flattened model-facing tool names (`<namespace>__<name>`) back to their
+/// wire `(namespace, name)` pairs for `/v1/responses` function-call output.
+pub type ToolNamespaces = HashMap<String, (String, String)>;
+
 /// A validated stateless OpenAI `/v1/responses` request.
 #[derive(Debug, Clone)]
 pub struct ResponsesRequest {
@@ -39,6 +43,7 @@ pub struct ResponsesRequest {
     pub top_p: Option<f64>,
     pub stream: bool,
     pub tools: Vec<ToolSpec>,
+    pub tool_namespaces: ToolNamespaces,
     pub tool_choice: ResolvedToolChoice,
     pub enable_thinking: Option<bool>,
     pub reasoning_effort: Option<String>,
@@ -164,9 +169,10 @@ pub fn parse_responses_request_for_format(
             },
         );
     }
+    let messages = normalize_system_messages(messages);
 
-    let tools = match object.get("tools") {
-        None | Some(Value::Null) => Vec::new(),
+    let (tools, tool_namespaces) = match object.get("tools") {
+        None | Some(Value::Null) => (Vec::new(), ToolNamespaces::new()),
         Some(value) => parse_flat_tools(value)?,
     };
     let tool_choice = match object.get("tool_choice") {
@@ -239,6 +245,7 @@ pub fn parse_responses_request_for_format(
         top_p,
         stream,
         tools,
+        tool_namespaces,
         tool_choice,
         enable_thinking,
         reasoning_effort,
@@ -429,13 +436,29 @@ fn parse_input_items(items: &[Value]) -> Result<Vec<Message>, ApiError> {
                         "must not be empty".into(),
                     ));
                 }
-                let name = string_field(obj.get("name"), &format!("input[{index}].name"))?;
-                if name.is_empty() {
+                let raw_name = string_field(obj.get("name"), &format!("input[{index}].name"))?;
+                if raw_name.is_empty() {
                     return Err(ApiError::invalid_value(
                         format!("input[{index}].name"),
                         "must not be empty".into(),
                     ));
                 }
+                let name = match obj.get("namespace") {
+                    None | Some(Value::Null) => raw_name,
+                    Some(val) => {
+                        let ns = val.as_str().ok_or_else(|| {
+                            ApiError::invalid_value(
+                                format!("input[{index}].namespace"),
+                                "must be a string".into(),
+                            )
+                        })?;
+                        if ns.is_empty() {
+                            raw_name
+                        } else {
+                            qualified_tool_name(ns, &raw_name)
+                        }
+                    }
+                };
                 let args_str =
                     string_field(obj.get("arguments"), &format!("input[{index}].arguments"))?;
                 let arguments: Value = serde_json::from_str(&args_str).map_err(|err| {
@@ -634,68 +657,219 @@ fn parse_item_content(value: &Value, index: usize, role: Role) -> Result<Content
     }
 }
 
-fn parse_flat_tools(value: &Value) -> Result<Vec<ToolSpec>, ApiError> {
+fn qualified_tool_name(namespace: &str, name: &str) -> String {
+    format!("{namespace}__{name}")
+}
+
+fn is_ignored_hosted_tool(kind: &str) -> bool {
+    kind == "web_search" || kind == "web_search_preview" || kind.starts_with("web_search_preview_")
+}
+
+fn content_plain_text(content: &Content) -> String {
+    let mut text = String::new();
+    for part in content.parts() {
+        if let ContentPart::Text(segment) = part {
+            text.push_str(segment.as_str());
+        }
+    }
+    text
+}
+
+/// Normalize system/developer messages so templates that require at most one
+/// leading `Role::System` turn (such as Qwen3.5) never reject Codex payloads:
+/// - Merge leading consecutive `Role::System` turns (including `instructions`
+///   and leading `developer` messages) into a single `messages[0]` system turn.
+/// - Downgrade mid-conversation `Role::System` turns (occurring after any
+///   `user`, `assistant`, or `tool` turn) to `Role::User` while preserving text.
+fn normalize_system_messages(messages: Vec<Message>) -> Vec<Message> {
+    let mut out: Vec<Message> = Vec::with_capacity(messages.len());
+    let mut leading_system: Vec<String> = Vec::new();
+    let mut seen_non_system = false;
+
+    for mut msg in messages {
+        if msg.role == Role::System {
+            if !seen_non_system {
+                let text = content_plain_text(&msg.content);
+                if !text.is_empty() {
+                    leading_system.push(text);
+                }
+            } else {
+                msg.role = Role::User;
+                out.push(msg);
+            }
+        } else {
+            if !seen_non_system && !leading_system.is_empty() {
+                out.push(Message {
+                    role: Role::System,
+                    content: Content::text(leading_system.join("\n\n")),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    reasoning_content: None,
+                });
+                leading_system.clear();
+            }
+            seen_non_system = true;
+            out.push(msg);
+        }
+    }
+
+    if !leading_system.is_empty() {
+        out.push(Message {
+            role: Role::System,
+            content: Content::text(leading_system.join("\n\n")),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            reasoning_content: None,
+        });
+    }
+
+    out
+}
+
+fn parse_function_tool(
+    obj: &serde_json::Map<String, Value>,
+    field_prefix: &str,
+) -> Result<ToolSpec, ApiError> {
+    let at = |field: &str| format!("{field_prefix}.{field}");
+    let name = string_field(obj.get("name"), &at("name"))?;
+    if name.is_empty() {
+        return Err(ApiError::invalid_value(
+            at("name"),
+            "must not be empty".into(),
+        ));
+    }
+    let description = match obj.get("description") {
+        None | Some(Value::Null) => None,
+        Some(val) => Some(
+            val.as_str()
+                .ok_or_else(|| {
+                    ApiError::invalid_value(at("description"), "must be a string".into())
+                })?
+                .to_string(),
+        ),
+    };
+    let parameters = match obj.get("parameters") {
+        None | Some(Value::Null) => None,
+        Some(val) => {
+            if !val.is_object() {
+                return Err(ApiError::invalid_value(
+                    at("parameters"),
+                    "must be a JSON Schema object".into(),
+                ));
+            }
+            Some(val.clone())
+        }
+    };
+    Ok(ToolSpec {
+        name,
+        description,
+        parameters,
+    })
+}
+
+fn push_unique_tool(
+    tools: &mut Vec<ToolSpec>,
+    tool: ToolSpec,
+    name_field: &str,
+) -> Result<(), ApiError> {
+    if tools.iter().any(|existing| existing.name == tool.name) {
+        return Err(ApiError::invalid_value(
+            name_field,
+            format!("'{}' is defined more than once", tool.name),
+        ));
+    }
+    tools.push(tool);
+    Ok(())
+}
+
+fn parse_flat_tools(value: &Value) -> Result<(Vec<ToolSpec>, ToolNamespaces), ApiError> {
     let array = value
         .as_array()
         .ok_or_else(|| ApiError::invalid_value("tools", "'tools' must be an array".into()))?;
     let mut tools = Vec::with_capacity(array.len());
+    let mut namespaces = ToolNamespaces::new();
     for (index, entry) in array.iter().enumerate() {
-        let at = |field: &str| format!("tools[{index}].{field}");
-        let obj = entry.as_object().ok_or_else(|| {
-            ApiError::invalid_value(format!("tools[{index}]"), "must be an object".into())
-        })?;
+        let prefix = format!("tools[{index}]");
+        let at = |field: &str| format!("{prefix}.{field}");
+        let obj = entry
+            .as_object()
+            .ok_or_else(|| ApiError::invalid_value(&prefix, "must be an object".into()))?;
         let kind = obj
             .get("type")
             .and_then(Value::as_str)
             .ok_or_else(|| ApiError::missing_parameter(at("type")))?;
-        if kind != "function" {
-            return Err(ApiError::unsupported_parameter(
-                at("type"),
-                format!("only 'function' tools are supported (got '{kind}')"),
-            ));
-        }
-        let name = string_field(obj.get("name"), &at("name"))?;
-        if name.is_empty() {
-            return Err(ApiError::invalid_value(
-                at("name"),
-                "must not be empty".into(),
-            ));
-        }
-        if tools.iter().any(|tool: &ToolSpec| tool.name == name) {
-            return Err(ApiError::invalid_value(
-                at("name"),
-                format!("'{name}' is defined more than once"),
-            ));
-        }
-        let description = match obj.get("description") {
-            None | Some(Value::Null) => None,
-            Some(val) => Some(
-                val.as_str()
-                    .ok_or_else(|| {
-                        ApiError::invalid_value(at("description"), "must be a string".into())
-                    })?
-                    .to_string(),
-            ),
-        };
-        let parameters = match obj.get("parameters") {
-            None | Some(Value::Null) => None,
-            Some(val) => {
-                if !val.is_object() {
+        match kind {
+            "function" => {
+                let tool = parse_function_tool(obj, &prefix)?;
+                push_unique_tool(&mut tools, tool, &at("name"))?;
+            }
+            "namespace" => {
+                let ns_name = string_field(obj.get("name"), &at("name"))?;
+                if ns_name.is_empty() {
                     return Err(ApiError::invalid_value(
-                        at("parameters"),
-                        "must be a JSON Schema object".into(),
+                        at("name"),
+                        "must not be empty".into(),
                     ));
                 }
-                Some(val.clone())
+                let ns_desc = match obj.get("description") {
+                    None | Some(Value::Null) => None,
+                    Some(val) => Some(
+                        val.as_str()
+                            .ok_or_else(|| {
+                                ApiError::invalid_value(
+                                    at("description"),
+                                    "must be a string".into(),
+                                )
+                            })?
+                            .to_string(),
+                    ),
+                };
+                let inner_tools = obj.get("tools").and_then(Value::as_array).ok_or_else(|| {
+                    ApiError::invalid_value(at("tools"), "must be an array".into())
+                })?;
+                for (inner_idx, inner_entry) in inner_tools.iter().enumerate() {
+                    let inner_prefix = format!("{prefix}.tools[{inner_idx}]");
+                    let inner_at = |field: &str| format!("{inner_prefix}.{field}");
+                    let inner_obj = inner_entry.as_object().ok_or_else(|| {
+                        ApiError::invalid_value(&inner_prefix, "must be an object".into())
+                    })?;
+                    let inner_kind = inner_obj
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| ApiError::missing_parameter(inner_at("type")))?;
+                    if is_ignored_hosted_tool(inner_kind) {
+                        continue;
+                    }
+                    if inner_kind != "function" {
+                        return Err(ApiError::unsupported_parameter(
+                            inner_at("type"),
+                            format!("only 'function' tools are supported (got '{inner_kind}')"),
+                        ));
+                    }
+                    let mut tool = parse_function_tool(inner_obj, &inner_prefix)?;
+                    let orig_name = tool.name.clone();
+                    let flat_name = qualified_tool_name(&ns_name, &orig_name);
+                    if tool.description.is_none() {
+                        tool.description = ns_desc.clone();
+                    }
+                    tool.name = flat_name.clone();
+                    push_unique_tool(&mut tools, tool, &inner_at("name"))?;
+                    namespaces.insert(flat_name, (ns_name.clone(), orig_name));
+                }
             }
-        };
-        tools.push(ToolSpec {
-            name,
-            description,
-            parameters,
-        });
+            other if is_ignored_hosted_tool(other) => {
+                // Local inference cannot execute OpenAI hosted search tools; skip them
+                // so Codex sessions with default web_search enabled stay functional.
+            }
+            other => {
+                return Err(ApiError::unsupported_parameter(
+                    at("type"),
+                    format!("only 'function' and 'namespace' tools are supported (got '{other}')"),
+                ));
+            }
+        }
     }
-    Ok(tools)
+    Ok((tools, namespaces))
 }
 
 fn parse_responses_tool_choice(
@@ -719,7 +893,7 @@ fn parse_responses_tool_choice(
                     "only '{\"type\": \"function\", \"name\": ...}' choices are supported".into(),
                 ));
             }
-            let name = obj
+            let raw_name = obj
                 .get("name")
                 .or_else(|| obj.get("function").and_then(|f| f.get("name")))
                 .and_then(Value::as_str)
@@ -729,13 +903,26 @@ fn parse_responses_tool_choice(
                         "'name' must name one provided tool".into(),
                     )
                 })?;
-            if !tools.iter().any(|tool| tool.name == name) {
+            let namespace = match obj.get("namespace") {
+                None | Some(Value::Null) => None,
+                Some(val) => {
+                    let ns = val.as_str().ok_or_else(|| {
+                        ApiError::invalid_value("tool_choice.namespace", "must be a string".into())
+                    })?;
+                    (!ns.is_empty()).then_some(ns)
+                }
+            };
+            let resolved_name = match namespace {
+                Some(ns) => qualified_tool_name(ns, raw_name),
+                None => raw_name.to_string(),
+            };
+            if !tools.iter().any(|tool| tool.name == resolved_name) {
                 return Err(ApiError::invalid_value(
                     "tool_choice",
-                    format!("function '{name}' is not defined in tools"),
+                    format!("function '{raw_name}' is not defined in tools"),
                 ));
             }
-            Ok(ResolvedToolChoice::Named(name.to_string()))
+            Ok(ResolvedToolChoice::Named(resolved_name))
         }
         _ => Err(ApiError::invalid_value(
             "tool_choice",
@@ -777,6 +964,36 @@ fn usage_json(usage: &Usage) -> Value {
     })
 }
 
+fn wire_function_call_item(
+    item_id: &str,
+    call_id: &str,
+    status: &str,
+    flat_name: &str,
+    arguments: &str,
+    namespaces: &ToolNamespaces,
+) -> Value {
+    if let Some((namespace, name)) = namespaces.get(flat_name) {
+        json!({
+            "id": item_id,
+            "type": "function_call",
+            "status": status,
+            "call_id": call_id,
+            "namespace": namespace,
+            "name": name,
+            "arguments": arguments,
+        })
+    } else {
+        json!({
+            "id": item_id,
+            "type": "function_call",
+            "status": status,
+            "call_id": call_id,
+            "name": flat_name,
+            "arguments": arguments,
+        })
+    }
+}
+
 /// Render a non-streaming OpenAI Responses API JSON body.
 pub fn response_json(
     id: &str,
@@ -785,6 +1002,28 @@ pub fn response_json(
     message: &AssistantMessage,
     stop: CompletionStop,
     usage: &Usage,
+) -> String {
+    response_json_with_namespaces(
+        id,
+        created_at,
+        model,
+        message,
+        stop,
+        usage,
+        &ToolNamespaces::new(),
+    )
+}
+
+/// Render a non-streaming OpenAI Responses API JSON body, restoring structured
+/// `(namespace, name)` fields for calls declared inside `type: "namespace"` tools.
+pub fn response_json_with_namespaces(
+    id: &str,
+    created_at: u64,
+    model: &str,
+    message: &AssistantMessage,
+    stop: CompletionStop,
+    usage: &Usage,
+    namespaces: &ToolNamespaces,
 ) -> String {
     let mut output: Vec<Value> = Vec::new();
     if let Some(reasoning) = &message.reasoning_content {
@@ -815,14 +1054,15 @@ pub fn response_json(
         let call_id = call["id"].as_str().unwrap_or("call_0");
         let name = call["function"]["name"].as_str().unwrap_or("");
         let arguments = call["function"]["arguments"].as_str().unwrap_or("{}");
-        output.push(json!({
-            "id": unique_id("fc_"),
-            "type": "function_call",
-            "status": "completed",
-            "call_id": call_id,
-            "name": name,
-            "arguments": arguments,
-        }));
+        let item_id = unique_id("fc_");
+        output.push(wire_function_call_item(
+            &item_id,
+            call_id,
+            "completed",
+            name,
+            arguments,
+            namespaces,
+        ));
     }
 
     let (status, incomplete_details) = status_and_incomplete(stop);
@@ -873,6 +1113,7 @@ pub(crate) struct ResponsesSseState {
     id: String,
     created_at: u64,
     model: String,
+    tool_namespaces: ToolNamespaces,
     seq: u64,
     next_output_index: usize,
     active: Option<ActiveItem>,
@@ -881,11 +1122,22 @@ pub(crate) struct ResponsesSseState {
 }
 
 impl ResponsesSseState {
+    #[allow(dead_code)]
     pub fn new(id: String, created_at: u64, model: String) -> Self {
+        Self::with_namespaces(id, created_at, model, ToolNamespaces::new())
+    }
+
+    pub fn with_namespaces(
+        id: String,
+        created_at: u64,
+        model: String,
+        tool_namespaces: ToolNamespaces,
+    ) -> Self {
         Self {
             id,
             created_at,
             model,
+            tool_namespaces,
             seq: 0,
             next_output_index: 0,
             active: None,
@@ -1155,18 +1407,19 @@ impl ResponsesSseState {
                     .unwrap_or("{}")
                     .to_string();
 
+                let added_item = wire_function_call_item(
+                    &item_id,
+                    &call_id,
+                    "in_progress",
+                    &name,
+                    "",
+                    &self.tool_namespaces,
+                );
                 self.emit(
                     "response.output_item.added",
                     json!({
                         "output_index": output_index,
-                        "item": {
-                            "id": item_id,
-                            "type": "function_call",
-                            "status": "in_progress",
-                            "call_id": call_id,
-                            "name": name,
-                            "arguments": "",
-                        }
+                        "item": added_item,
                     }),
                     out,
                 );
@@ -1188,14 +1441,14 @@ impl ResponsesSseState {
                     }),
                     out,
                 );
-                let completed = json!({
-                    "id": item_id,
-                    "type": "function_call",
-                    "status": "completed",
-                    "call_id": call_id,
-                    "name": name,
-                    "arguments": arguments,
-                });
+                let completed = wire_function_call_item(
+                    &item_id,
+                    &call_id,
+                    "completed",
+                    &name,
+                    &arguments,
+                    &self.tool_namespaces,
+                );
                 self.emit(
                     "response.output_item.done",
                     json!({
@@ -1362,5 +1615,204 @@ mod tests {
         .unwrap_err();
         assert_eq!(neg.status, 400);
         assert_eq!(neg.param.as_deref(), Some("reasoning.budget_tokens"));
+    }
+
+    #[test]
+    fn responses_expands_namespace_tools_ignores_web_search_and_restores_wire_namespace() {
+        let limits = Limits::default();
+        let req = parse_responses_request(
+            br#"{
+                "model": "m",
+                "input": [
+                    {"type": "message", "role": "user", "content": "spawn helper"},
+                    {
+                        "type": "function_call",
+                        "call_id": "call_1",
+                        "namespace": "multi_agent_v1",
+                        "name": "spawn_agent",
+                        "arguments": "{\"prompt\":\"hi\"}"
+                    },
+                    {
+                        "type": "function_call_output",
+                        "call_id": "call_1",
+                        "output": "ok"
+                    }
+                ],
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "exec_command",
+                        "description": "Run shell command",
+                        "parameters": {"type": "object"}
+                    },
+                    {
+                        "type": "namespace",
+                        "name": "multi_agent_v1",
+                        "description": "Subagent tools",
+                        "tools": [
+                            {
+                                "type": "function",
+                                "name": "spawn_agent",
+                                "description": "Spawn a worker",
+                                "parameters": {"type": "object"}
+                            },
+                            {
+                                "type": "function",
+                                "name": "wait_agent",
+                                "parameters": {"type": "object"}
+                            }
+                        ]
+                    },
+                    {
+                        "type": "web_search",
+                        "external_web_access": true
+                    }
+                ],
+                "tool_choice": {
+                    "type": "function",
+                    "namespace": "multi_agent_v1",
+                    "name": "spawn_agent"
+                }
+            }"#,
+            "m",
+            &limits,
+        )
+        .unwrap();
+
+        let names: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "exec_command",
+                "multi_agent_v1__spawn_agent",
+                "multi_agent_v1__wait_agent"
+            ]
+        );
+        // Inner tool without its own description inherits the namespace description.
+        assert_eq!(req.tools[2].description.as_deref(), Some("Subagent tools"));
+        assert_eq!(
+            req.tool_choice,
+            ResolvedToolChoice::Named("multi_agent_v1__spawn_agent".into())
+        );
+        // Historical function_call carrying `namespace` normalizes to the same qualified name.
+        assert_eq!(
+            req.messages[1].tool_calls[0].name,
+            "multi_agent_v1__spawn_agent"
+        );
+
+        // Non-streaming response restores structured `(namespace, name)` on namespaced calls
+        // and omits `namespace` on top-level function calls.
+        let body = response_json_with_namespaces(
+            "resp_ns",
+            1,
+            "m",
+            &AssistantMessage {
+                content: String::new(),
+                reasoning_content: None,
+                tool_calls: vec![
+                    json!({
+                        "id": "call_a",
+                        "function": {
+                            "name": "multi_agent_v1__spawn_agent",
+                            "arguments": "{\"prompt\":\"go\"}"
+                        }
+                    }),
+                    json!({
+                        "id": "call_b",
+                        "function": {
+                            "name": "exec_command",
+                            "arguments": "{\"cmd\":\"ls\"}"
+                        }
+                    }),
+                ],
+            },
+            CompletionStop::ToolCalls,
+            &Usage::new(10, 5),
+            &req.tool_namespaces,
+        );
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["output"][0]["type"], "function_call");
+        assert_eq!(parsed["output"][0]["namespace"], "multi_agent_v1");
+        assert_eq!(parsed["output"][0]["name"], "spawn_agent");
+        assert_eq!(parsed["output"][1]["type"], "function_call");
+        assert!(parsed["output"][1].get("namespace").is_none());
+        assert_eq!(parsed["output"][1]["name"], "exec_command");
+
+        // Streaming SSE state also restores `(namespace, name)` on completed output items.
+        let mut sse = ResponsesSseState::with_namespaces(
+            "resp_sse".into(),
+            1,
+            "m".into(),
+            req.tool_namespaces.clone(),
+        );
+        let mut events = VecDeque::new();
+        let mut ended = false;
+        sse.on_item(
+            StreamItem::ToolCall(json!({
+                "id": "call_s",
+                "function": {
+                    "name": "multi_agent_v1__wait_agent",
+                    "arguments": "{}"
+                }
+            })),
+            &mut events,
+            &mut ended,
+        );
+        assert_eq!(sse.completed_items.len(), 1);
+        assert_eq!(sse.completed_items[0]["namespace"], "multi_agent_v1");
+        assert_eq!(sse.completed_items[0]["name"], "wait_agent");
+
+        // Unknown non-hosted tool types are still rejected with 400.
+        let err = parse_responses_request(
+            br#"{"model":"m","input":"hi","tools":[{"type":"bogus_tool"}]}"#,
+            "m",
+            &limits,
+        )
+        .unwrap_err();
+        assert_eq!(err.status, 400);
+        assert_eq!(err.param.as_deref(), Some("tools[0].type"));
+    }
+
+    #[test]
+    fn responses_normalizes_multiple_leading_and_mid_conversation_developer_messages() {
+        let limits = Limits::default();
+        let req = parse_responses_request(
+            br#"{
+                "model": "m",
+                "instructions": "Top instructions",
+                "input": [
+                    {"type": "message", "role": "developer", "content": "Policy A"},
+                    {"type": "message", "role": "developer", "content": "Policy B"},
+                    {"type": "message", "role": "user", "content": "Hello"},
+                    {"type": "message", "role": "assistant", "content": "Hi"},
+                    {"type": "message", "role": "developer", "content": "Mid-turn sandbox update"},
+                    {"type": "message", "role": "user", "content": "Run check"}
+                ]
+            }"#,
+            "m",
+            &limits,
+        )
+        .unwrap();
+
+        assert_eq!(req.messages.len(), 5);
+        assert_eq!(req.messages[0].role, Role::System);
+        assert_eq!(
+            content_plain_text(&req.messages[0].content),
+            "Top instructions\n\nPolicy A\n\nPolicy B"
+        );
+        assert_eq!(req.messages[1].role, Role::User);
+        assert_eq!(req.messages[2].role, Role::Assistant);
+        // Mid-conversation developer message is downgraded to User so system only appears at index 0.
+        assert_eq!(req.messages[3].role, Role::User);
+        assert_eq!(
+            content_plain_text(&req.messages[3].content),
+            "Mid-turn sandbox update"
+        );
+        assert_eq!(req.messages[4].role, Role::User);
+        assert!(req
+            .messages
+            .iter()
+            .skip(1)
+            .all(|msg| msg.role != Role::System));
     }
 }
