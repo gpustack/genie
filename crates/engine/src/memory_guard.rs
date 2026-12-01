@@ -6,9 +6,16 @@
 //!
 //! Policy:
 //! - `Normal` (`level <= 1`): normal operation.
-//! - `Warn` (`level == 2`): shed 50% of evictable (unpinned) prefix-cache entries.
+//! - `Warn` (`level == 2`): shed 50% of evictable (unpinned) prefix-cache
+//!   entries on the rising edge. A sustained `Warn` re-arms after
+//!   [`DEFAULT_WARN_REARM_INTERVAL`] and trims 25%, but never below
+//!   [`WARN_LIVE_FLOOR_FRACTION`] of the cache's hot budget: once the live
+//!   bytes sit at or under that floor, a sustained `Warn` sheds nothing
+//!   instead of draining the cache to zero.
 //! - `Critical` (`level >= 4`): shed 100% of evictable (unpinned) prefix-cache
 //!   entries and reject new request admissions with `Overloaded` (HTTP 503).
+//!   `Critical` re-arms after [`DEFAULT_REARM_INTERVAL`] and bypasses the
+//!   `Warn` floor.
 
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -21,8 +28,25 @@ use crate::prefix_cache::PrefixCache;
 /// Default minimum interval between OS `sysctlbyname` polls.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Default re-arm cooldown before shedding again at the same elevated level.
+/// Default re-arm cooldown before shedding again at a sustained `Critical`.
 pub const DEFAULT_REARM_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Default re-arm cooldown before shedding again at a sustained `Warn`.
+///
+/// macOS reports `Warn` while the desktop is under memory pressure, and that
+/// level persists across user pauses. A short cooldown re-sheds the cache on
+/// every poll, wiping a multi-gigabyte prefix cache to nothing in seconds and
+/// turning the next request into a full miss. A minute between sustained
+/// `Warn` trims sheds memory when the OS asks for it without draining reuse.
+pub const DEFAULT_WARN_REARM_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The share of the hot budget a sustained `Warn` keeps alive.
+///
+/// Once the live bytes sit at or under this share of the cache's hot budget,
+/// a sustained `Warn` sheds nothing. The rising edge and `Critical` ignore
+/// the floor: the first shed after `Normal` must make room, and `Critical`
+/// clears everything.
+pub const WARN_LIVE_FLOOR_FRACTION: f64 = 0.25;
 
 /// macOS VM pressure level reported by `kern.memorystatus_vm_pressure_level`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -130,7 +154,8 @@ impl MemoryPressureSource for MacOsMemoryPressure {
 /// Outcome of enforcing memory-pressure policy on the prefix cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShedAction {
-    /// Proactive 50% eviction of unpinned hot cache entries under `Warn`.
+    /// Eviction of unpinned hot cache entries under `Warn`: 50% on the rising
+    /// edge, 25% on a sustained re-arm that is still above the live-byte floor.
     TrimWarn(GcReport),
     /// Aggressive 100% eviction of unpinned hot cache entries under `Critical`.
     ClearCritical(GcReport),
@@ -142,6 +167,7 @@ pub struct MemoryGuard {
     last_acted: MemoryPressureLevel,
     last_shed_at: Option<Instant>,
     rearm_interval: Duration,
+    warn_rearm_interval: Duration,
 }
 
 impl std::fmt::Debug for MemoryGuard {
@@ -149,19 +175,35 @@ impl std::fmt::Debug for MemoryGuard {
         f.debug_struct("MemoryGuard")
             .field("last_acted", &self.last_acted)
             .field("rearm_interval", &self.rearm_interval)
+            .field("warn_rearm_interval", &self.warn_rearm_interval)
             .finish()
     }
 }
 
 impl MemoryGuard {
-    /// Build a guard reading from `source` with [`DEFAULT_REARM_INTERVAL`].
+    /// Build a guard reading from `source` with [`DEFAULT_REARM_INTERVAL`] for
+    /// sustained `Critical` and [`DEFAULT_WARN_REARM_INTERVAL`] for sustained
+    /// `Warn`.
     pub fn new(source: Arc<dyn MemoryPressureSource>) -> Self {
         Self {
             source,
             last_acted: MemoryPressureLevel::Normal,
             last_shed_at: None,
             rearm_interval: DEFAULT_REARM_INTERVAL,
+            warn_rearm_interval: DEFAULT_WARN_REARM_INTERVAL,
         }
+    }
+
+    /// Override the re-arm cooldown used at a sustained `Critical`.
+    pub fn with_rearm_interval(mut self, interval: Duration) -> Self {
+        self.rearm_interval = interval;
+        self
+    }
+
+    /// Override the re-arm cooldown used at a sustained `Warn`.
+    pub fn with_warn_rearm_interval(mut self, interval: Duration) -> Self {
+        self.warn_rearm_interval = interval;
+        self
     }
 
     /// Build a guard using the real throttled macOS memory-pressure source.
@@ -185,16 +227,39 @@ impl MemoryGuard {
         }
 
         let rising = current > self.last_acted;
-        let rearmed = self
-            .last_shed_at
-            .is_some_and(|at| at.elapsed() >= self.rearm_interval);
+        // Each level re-arms on its own cooldown: sustained `Warn` waits a
+        // minute between trims, sustained `Critical` waits five seconds.
+        let interval = match current {
+            MemoryPressureLevel::Warn => self.warn_rearm_interval,
+            MemoryPressureLevel::Critical => self.rearm_interval,
+            MemoryPressureLevel::Normal => unreachable!(),
+        };
+        let rearmed = self.last_shed_at.is_some_and(|at| at.elapsed() >= interval);
         if !rising && !rearmed {
+            return None;
+        }
+
+        // A sustained `Warn` must not drain the cache below its floor: once
+        // the live bytes sit at or under the floor share of the hot budget,
+        // the OS has what it asked for and the cache keeps what it can. The
+        // rising edge and `Critical` ignore the floor, because the first shed
+        // after `Normal` must make room and `Critical` clears everything.
+        let warn_floor_held = current == MemoryPressureLevel::Warn
+            && !rising
+            && prefix.as_ref().is_some_and(|cache| {
+                let floor = (cache.hot_bytes() as f64 * WARN_LIVE_FLOOR_FRACTION) as u64;
+                cache.live_bytes() <= floor
+            });
+        if warn_floor_held {
+            self.last_acted = current;
+            self.last_shed_at = Some(Instant::now());
             return None;
         }
 
         let fraction = match current {
             MemoryPressureLevel::Normal => unreachable!(),
-            MemoryPressureLevel::Warn => 0.5,
+            MemoryPressureLevel::Warn if rising => 0.5,
+            MemoryPressureLevel::Warn => 0.25,
             MemoryPressureLevel::Critical => 1.0,
         };
 
@@ -304,5 +369,176 @@ mod tests {
 
         src.set(MemoryPressureLevel::Warn);
         assert!(matches!(guard.enforce(None), Some(ShedAction::TrimWarn(_))));
+    }
+
+    /// Bytes one stored prefix of the fixture holds: one page plus its GDN
+    /// snapshot. Read from the fixture layout so the tests size their budgets
+    /// from the real numbers rather than a guess.
+    fn unit_bytes() -> u64 {
+        let layout = crate::test_support::layout(32);
+        layout.page_bytes() as u64
+            + layout.convolution_bytes() as u64
+            + layout.recurrent_bytes() as u64
+    }
+
+    /// Eight equal 32-token prefixes, each holding one page plus its GDN
+    /// snapshot. The caller sizes the hot budget from [`unit_bytes`].
+    fn cache_with_eight_prefixes(cache: &mut PrefixCache) -> u64 {
+        let ns = cache.derive_namespace("genie");
+        let page_bytes = cache.layout().page_bytes();
+        let conv_bytes = cache.layout().convolution_bytes();
+        let rec_bytes = cache.layout().recurrent_bytes();
+        let unit = page_bytes as u64 + conv_bytes as u64 + rec_bytes as u64;
+        for i in 0..8u32 {
+            let base = (i + 1) * 100;
+            let tokens: Vec<u32> = (base..base + 32).collect();
+            let page = cache::page::Page::new(u64::from(i), vec![i as u8; page_bytes]);
+            let snap = cache::restore::Snapshot::complete(
+                32,
+                cache::restore::GatedDelta::new(vec![0u8; conv_bytes], vec![0u8; rec_bytes])
+                    .expect("gdn snapshot"),
+            );
+            cache
+                .store(&ns, &tokens, &[page], Some(snap), u64::from(i + 1))
+                .expect("store");
+        }
+        unit
+    }
+
+    #[test]
+    fn sustained_warn_trims_quarter_until_the_live_byte_floor() {
+        use crate::test_support;
+
+        let unit = unit_bytes();
+        let layout = test_support::layout(32);
+        let budget = 11 * unit;
+        assert!(
+            crate::prefix_cache::store_bytes(&layout) <= budget,
+            "the budget must hold one full prefix"
+        );
+        let mut cache = test_support::cache_under_test(budget);
+        cache_with_eight_prefixes(&mut cache);
+        assert_eq!(cache.live_bytes(), 8 * unit);
+
+        let src = Arc::new(TestSource::new(MemoryPressureLevel::Normal));
+        let mut guard =
+            MemoryGuard::new(src.clone()).with_warn_rearm_interval(Duration::from_millis(50));
+        assert!(guard.enforce(Some(&mut cache)).is_none());
+
+        // The rising edge sheds 50% of the eight prefixes.
+        src.set(MemoryPressureLevel::Warn);
+        let action = guard.enforce(Some(&mut cache)).expect("rising warn sheds");
+        assert!(matches!(action, ShedAction::TrimWarn(r) if r.evicted == 4));
+        assert_eq!(cache.live_bytes(), 4 * unit);
+
+        // A sustained `Warn` inside the re-arm cooldown sheds nothing.
+        assert!(guard.enforce(Some(&mut cache)).is_none());
+
+        // After the `Warn` re-arm interval it trims a quarter: one of four.
+        std::thread::sleep(Duration::from_millis(60));
+        let action = guard
+            .enforce(Some(&mut cache))
+            .expect("sustained warn trims");
+        assert!(matches!(action, ShedAction::TrimWarn(r) if r.evicted == 1));
+        assert_eq!(cache.live_bytes(), 3 * unit);
+
+        // Further re-arms keep trimming a quarter each until the live-byte
+        // floor holds, and the floor stops the drain above zero.
+        let mut extra = 0;
+        loop {
+            std::thread::sleep(Duration::from_millis(60));
+            match guard.enforce(Some(&mut cache)) {
+                Some(ShedAction::TrimWarn(_)) => extra += 1,
+                Some(_) => panic!("sustained warn must only trim, not clear"),
+                None => break,
+            }
+            assert!(cache.live_bytes() > 0, "the floor keeps bytes alive");
+        }
+        assert!(
+            extra >= 1,
+            "the floor must be reached after at least one more trim"
+        );
+        assert!(
+            cache.live_bytes() > 0,
+            "a sustained Warn must not drain the cache to zero"
+        );
+    }
+
+    #[test]
+    fn sustained_warn_uses_the_warn_interval_not_the_critical_one() {
+        use crate::test_support;
+
+        let unit = unit_bytes();
+        let mut cache = test_support::cache_under_test(11 * unit);
+        cache_with_eight_prefixes(&mut cache);
+
+        let src = Arc::new(TestSource::new(MemoryPressureLevel::Normal));
+        // The `Warn` re-arm is set to 200 ms, well under the five-second
+        // `Critical` re-arm. A sustained `Warn` that trims after ~230 ms is
+        // using the `Warn` interval; the old code re-armed it on the
+        // `Critical` one and would still be cooling down.
+        let mut guard =
+            MemoryGuard::new(src.clone()).with_warn_rearm_interval(Duration::from_millis(200));
+        src.set(MemoryPressureLevel::Warn);
+        let action = guard.enforce(Some(&mut cache)).expect("rising warn sheds");
+        assert!(matches!(action, ShedAction::TrimWarn(r) if r.evicted == 4));
+
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(guard.enforce(Some(&mut cache)).is_none());
+        assert_eq!(cache.live_bytes(), 4 * unit);
+
+        std::thread::sleep(Duration::from_millis(180));
+        let action = guard
+            .enforce(Some(&mut cache))
+            .expect("sustained warn trims");
+        assert!(matches!(action, ShedAction::TrimWarn(r) if r.evicted == 1));
+        assert_eq!(cache.live_bytes(), 3 * unit);
+    }
+
+    #[test]
+    fn critical_clears_immediately_and_bypasses_the_warn_floor() {
+        use crate::test_support;
+
+        // Two prefixes (2 * unit) already sit under the 2.5-unit floor of the
+        // ten-unit budget, where a sustained `Warn` would stop shedding.
+        let unit = unit_bytes();
+        let mut cache = test_support::cache_under_test(11 * unit);
+        let ns = cache.derive_namespace("genie");
+        let page_bytes = cache.layout().page_bytes();
+        let conv_bytes = cache.layout().convolution_bytes();
+        let rec_bytes = cache.layout().recurrent_bytes();
+        for i in 0..2u32 {
+            let base = (i + 1) * 100;
+            let tokens: Vec<u32> = (base..base + 32).collect();
+            let page = cache::page::Page::new(u64::from(i), vec![i as u8; page_bytes]);
+            let snap = cache::restore::Snapshot::complete(
+                32,
+                cache::restore::GatedDelta::new(vec![0u8; conv_bytes], vec![0u8; rec_bytes])
+                    .expect("gdn snapshot"),
+            );
+            cache
+                .store(&ns, &tokens, &[page], Some(snap), u64::from(i + 1))
+                .expect("store");
+        }
+        assert!(2 * unit <= (cache.hot_bytes() as f64 * WARN_LIVE_FLOOR_FRACTION) as u64);
+
+        let src = Arc::new(TestSource::new(MemoryPressureLevel::Normal));
+        let mut guard =
+            MemoryGuard::new(src.clone()).with_rearm_interval(Duration::from_millis(50));
+
+        // A rising `Critical` clears everything, floor or no floor.
+        src.set(MemoryPressureLevel::Critical);
+        let action = guard.enforce(Some(&mut cache)).expect("critical clears");
+        assert!(matches!(action, ShedAction::ClearCritical(r) if r.evicted == 2));
+        assert_eq!(cache.live_bytes(), 0);
+
+        // A sustained `Critical` re-arms on the short interval, not the
+        // minute-long `Warn` one.
+        assert!(guard.enforce(Some(&mut cache)).is_none());
+        std::thread::sleep(Duration::from_millis(60));
+        let action = guard
+            .enforce(Some(&mut cache))
+            .expect("sustained critical re-clears");
+        assert!(matches!(action, ShedAction::ClearCritical(_)));
     }
 }

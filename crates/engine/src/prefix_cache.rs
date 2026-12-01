@@ -907,17 +907,21 @@ impl PrefixCache {
             .map_err(PrefixCacheError::RetainedRefused)?;
 
         // The cold tier, when one is named (either via the explicit `cold`
-        // argument or via `config.cold_dir`). It carries the tree's own page
-        // size and grid, because a payload written under one layout cannot be
-        // read back under another, and the two tiers are read by the same
-        // request.
+        // argument or via `config.cold_dir`). When opened from `config.cold_dir`,
+        // scope the on-disk root to the deterministic `(model, weights, layout,
+        // salt)` digest subdirectory so quota accounting, eviction, and startup
+        // recovery only touch this model/layout's own cache entries.
         let derived_cold = match cold {
             Some(settings) => Some(settings.clone()),
-            None => config.cold_dir.as_ref().map(|root| ColdCacheConfig {
-                root: root.clone(),
-                disk_quota: config
-                    .cold_disk_quota
-                    .unwrap_or(PrefixCacheConfig::DEFAULT_COLD_DISK_QUOTA),
+            None => config.cold_dir.as_ref().map(|base_root| {
+                let instance_ns = facts.namespace(&layout, &config.salt);
+                let instance_id = cache::cold::NamespaceDigest::of(&instance_ns).as_hex();
+                ColdCacheConfig {
+                    root: base_root.join(instance_id),
+                    disk_quota: config
+                        .cold_disk_quota
+                        .unwrap_or(PrefixCacheConfig::DEFAULT_COLD_DISK_QUOTA),
+                }
             }),
         };
         let cold = match derived_cold.as_ref() {
@@ -980,6 +984,16 @@ impl PrefixCache {
     /// The codec this cache's snapshots travel through.
     pub fn codec(&self) -> &GdnCodec {
         &self.codec
+    }
+
+    /// Bytes the tree holds right now.
+    pub fn live_bytes(&self) -> u64 {
+        self.cache.stats().live_bytes
+    }
+
+    /// Root directory of the active Cold Tier SSD store, or `None` when hot-only.
+    pub fn cold_root(&self) -> Option<&std::path::Path> {
+        self.cold.as_ref().and_then(|state| state.tier.root())
     }
 
     /// What the tree holds, and how it has been doing.
@@ -2511,5 +2525,105 @@ mod tests {
         assert!(!cache.has_cold(), "no tier was named");
         assert_eq!(cache.cold_disk_bytes(), 0, "and it holds nothing");
         assert_eq!(cache.cold_reserved_bytes(), 0, "and reserves nothing");
+    }
+
+    #[test]
+    fn cold_dir_scopes_root_and_quota_by_model_weights_layout_salt() {
+        use metal::kv_pool::KvFormat;
+        let base =
+            std::env::temp_dir().join(format!("genie-cold-scoped-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let text = fixture();
+        let make_cfg = |salt: &str| PrefixCacheConfig {
+            page_size: 4,
+            gdn_chunk: 1,
+            hot_bytes: 512 * 1024,
+            ttl_ms: 60_000,
+            admission_total_bytes: 1024 * 1024,
+            admission_session_bytes: 1024 * 1024,
+            salt: salt.to_string(),
+            cold_dir: Some(base.clone()),
+            cold_disk_quota: Some(16 * 1024 * 1024),
+        };
+        let facts_a = NamespaceFacts {
+            model: "qwen3_5/64/4".to_string(),
+            weights: "weights-a".to_string(),
+        };
+        let facts_b = NamespaceFacts {
+            model: "qwen3_5/64/4".to_string(),
+            weights: "weights-b".to_string(),
+        };
+
+        let mut c1 = PrefixCache::new_with_cold_and_format(
+            &make_cfg("genie"),
+            &facts_a,
+            &text,
+            64,
+            None,
+            KvFormat::Bf16,
+        )
+        .expect("open c1");
+        let r1 = c1.cold_root().expect("c1 cold root").to_path_buf();
+        assert_eq!(r1.parent(), Some(base.as_path()));
+        c1.shutdown_cold();
+
+        // Reopening with identical (model, weights, layout, salt) resolves to the same root.
+        let mut c1_reopen = PrefixCache::new_with_cold_and_format(
+            &make_cfg("genie"),
+            &facts_a,
+            &text,
+            64,
+            None,
+            KvFormat::Bf16,
+        )
+        .expect("reopen c1");
+        assert_eq!(c1_reopen.cold_root(), Some(r1.as_path()));
+        c1_reopen.shutdown_cold();
+
+        // Changing weights, kv_format, or salt each yields a disjoint scoped subdirectory.
+        let mut c_weights = PrefixCache::new_with_cold_and_format(
+            &make_cfg("genie"),
+            &facts_b,
+            &text,
+            64,
+            None,
+            KvFormat::Bf16,
+        )
+        .expect("open c_weights");
+        let r_weights = c_weights.cold_root().expect("weights root").to_path_buf();
+        c_weights.shutdown_cold();
+
+        let mut c_kv = PrefixCache::new_with_cold_and_format(
+            &make_cfg("genie"),
+            &facts_a,
+            &text,
+            64,
+            None,
+            KvFormat::Int8,
+        )
+        .expect("open c_kv");
+        let r_kv = c_kv.cold_root().expect("kv root").to_path_buf();
+        c_kv.shutdown_cold();
+
+        let mut c_salt = PrefixCache::new_with_cold_and_format(
+            &make_cfg("other-salt"),
+            &facts_a,
+            &text,
+            64,
+            None,
+            KvFormat::Bf16,
+        )
+        .expect("open c_salt");
+        let r_salt = c_salt.cold_root().expect("salt root").to_path_buf();
+        c_salt.shutdown_cold();
+
+        assert_ne!(r1, r_weights);
+        assert_ne!(r1, r_kv);
+        assert_ne!(r1, r_salt);
+        assert_ne!(r_weights, r_kv);
+        assert_ne!(r_weights, r_salt);
+        assert_ne!(r_kv, r_salt);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

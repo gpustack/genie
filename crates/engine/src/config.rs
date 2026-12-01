@@ -24,6 +24,11 @@ pub struct EngineOpenOptions {
     /// Routed MoE expert UMA residency policy (`Auto` default, `ForceResident`,
     /// or `CappedBytes`).
     pub expert_residency: ExpertResidencyPolicy,
+    /// When `true`, a failure to open `prefix_cache.cold_dir` (for example,
+    /// because another running instance already holds the default directory
+    /// lock or the directory is unwritable) logs a warning and falls back to
+    /// hot-only prefix caching instead of aborting startup.
+    pub cold_dir_optional: bool,
 }
 
 impl EngineOpenOptions {
@@ -42,6 +47,12 @@ impl EngineOpenOptions {
     /// Return a copy configured with `policy`.
     pub fn with_expert_residency(mut self, policy: ExpertResidencyPolicy) -> Self {
         self.expert_residency = policy;
+        self
+    }
+
+    /// Return a copy configured with `optional` cold-tier fallback.
+    pub fn with_cold_dir_optional(mut self, optional: bool) -> Self {
+        self.cold_dir_optional = optional;
         self
     }
 }

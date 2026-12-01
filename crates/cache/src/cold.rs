@@ -2663,6 +2663,15 @@ impl ColdTier {
         }
     }
 
+    /// Root directory of this persistent tier, or `None` when disabled.
+    pub fn root(&self) -> Option<&Path> {
+        if self.store.is_some() {
+            self.config.root()
+        } else {
+            None
+        }
+    }
+
     /// The file this tier wrote a payload into.
     ///
     /// A measurement seam. The tier's own files are not named anywhere else,

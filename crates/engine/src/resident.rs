@@ -52,7 +52,7 @@ use crate::config::EngineConfig;
 use crate::engine::{ContinuousIntake, Job, PrefixAffinity, Resident};
 use crate::error::{EngineError, GenerationError};
 use crate::info::EngineInfo;
-use crate::memory_guard::{MacOsMemoryPressure, MemoryGuard, MemoryPressureSource};
+use crate::memory_guard::{MacOsMemoryPressure, MemoryGuard, MemoryPressureSource, ShedAction};
 use crate::prefix_cache::{
     cold_refusal_is_ordinary, ColdCacheConfig, NamespaceFacts, PrefixCache, PrefixCacheError,
     ReuseTelemetry,
@@ -2355,18 +2355,44 @@ pub(crate) fn load_with_pressure_and_options(
                 ),
                 weights: identity.to_string(),
             };
-            Some(
-                PrefixCache::new_with_cold_and_formats(
-                    prefix_config,
-                    &facts,
-                    model.config(),
-                    model.context(),
-                    cold.as_ref(),
-                    model.kv_format(),
-                    options.cached_state_format,
-                )
-                .map_err(|error| EngineError::Model(error.to_string()))?,
-            )
+            let prefix_cache = match PrefixCache::new_with_cold_and_formats(
+                prefix_config,
+                &facts,
+                model.config(),
+                model.context(),
+                cold.as_ref(),
+                model.kv_format(),
+                options.cached_state_format,
+            ) {
+                Ok(cache) => cache,
+                Err(crate::prefix_cache::PrefixCacheError::Cold(error))
+                    if cold.is_none()
+                        && options.cold_dir_optional
+                        && prefix_config.cold_dir.is_some() =>
+                {
+                    if let Some(dir) = &prefix_config.cold_dir {
+                        eprintln!(
+                            "genie: warning: default cold prefix cache '{}' unavailable ({error}); continuing with hot tier only",
+                            dir.display()
+                        );
+                    }
+                    let mut fallback = prefix_config.clone();
+                    fallback.cold_dir = None;
+                    fallback.cold_disk_quota = None;
+                    PrefixCache::new_with_cold_and_formats(
+                        &fallback,
+                        &facts,
+                        model.config(),
+                        model.context(),
+                        None,
+                        model.kv_format(),
+                        options.cached_state_format,
+                    )
+                    .map_err(|err| EngineError::Model(err.to_string()))?
+                }
+                Err(error) => return Err(EngineError::Model(error.to_string())),
+            };
+            Some(prefix_cache)
         }
         (Some(_), None) => {
             return Err(EngineError::Model(
@@ -2771,15 +2797,10 @@ pub(crate) fn load_with_pressure_and_options(
         Some(prefix_cfg) => crate::startup_log::PrefixCacheSummary::On {
             page_size: prefix_cfg.page_size,
             hot_budget_bytes: prefix_cfg.hot_bytes,
-            cold_tier: cold
+            cold_tier: resident
+                .prefix
                 .as_ref()
-                .map(|c| c.root.display().to_string())
-                .or_else(|| {
-                    prefix_cfg
-                        .cold_dir
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                }),
+                .and_then(|cache| cache.cold_root().map(|p| p.display().to_string())),
         },
         None => crate::startup_log::PrefixCacheSummary::Off,
     };
@@ -3182,7 +3203,19 @@ const _: () = {
 impl QwenResident {
     /// Enforce macOS memory-pressure policy against the hot prefix cache.
     fn check_memory_pressure(&mut self) {
-        if self.memory_guard.enforce(self.prefix.as_mut()).is_some() {
+        let Some(action) = self.memory_guard.enforce(self.prefix.as_mut()) else {
+            return;
+        };
+        // The drafter and checkpoint caches are cleared only when the main
+        // cache actually shed bytes: a `Critical` clear, or a `Warn` trim that
+        // evicted at least one entry. A sustained `Warn` that hit the
+        // live-byte floor sheds nothing and must not wipe caches the main
+        // tree kept.
+        let should_clear = match &action {
+            ShedAction::ClearCritical(_) => true,
+            ShedAction::TrimWarn(report) => report.evicted > 0,
+        };
+        if should_clear {
             self.drafter_prefix_cache.clear();
             self.checkpoint_meta_cache.clear();
         }
