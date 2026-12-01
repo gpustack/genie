@@ -27,17 +27,17 @@ Read the [Serving Guide](./docs/serve.md), [Benchmarking Guide](./docs/bench.md)
 - **Broad checkpoint compatibility**: Directly serves `mlx-community` affine group-64 checkpoints (`Q4`/`Q5`/`Q6`/`Q8`/`BF16`), Genie dynamic checkpoints (`tools/convert`), and `uzu` Block-32 Hadamard checkpoints.
 - **Built-in GPU verification**: Explicit, wildcard-free dispatch matrices (`crates/metal/src/nn/linear_dispatch.rs`) verified on local Apple Silicon via `make verify` against CPU references and negative controls.
 
-## Supported Models
+## Supported Models & Hardware Requirements
 
-Genie supports the following official upstream model architectures and checkpoints on Hugging Face:
+Genie supports the following upstream model architectures on Apple Silicon (`arm64`, macOS 11+):
 
-| Model | Upstream Weights (Hugging Face) | Architecture (`model_type`) | Modalities | Continuous Batching & Prefix Cache | Speculative Decoding |
-| --- | --- | --- | --- | --- | --- |
-| **Inkling-2-Mini** | [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | Looped Sparse MoE + SWA/ShortConv (`inkling2_loop`) | Text + Vision | Yes | DFlash2 |
-| **Hy4-Flash** | [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-flash) | Sparse LatentMoE (512E top-16) + MLA/DSA/SWA + iHC/Engram (`hy_v4_flash`) | Text + Vision | Yes | DFly2 (bundled) |
-| **Qwen3.8-27B** | [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) | Dense Hybrid GDN + Full Attn (`qwen3_5`) | Text + Vision | Yes | DFlash2 |
+| Model | Upstream Weights | Architecture | 4-bit Size (+Drafter) | Min / Recommended UMA | Min Free Disk | Modalities | Speculative |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **Inkling-2-Mini** | [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | Looped Sparse MoE (`inkling2_loop`) | ~15.7 GiB | 16 GiB (NVMe streamed) / 24–32 GiB+ | ~25 GiB | Text + Vision | DFlash2 |
+| **Qwen3.8-27B** | [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) | Dense Hybrid GDN + Full Attn (`qwen3_5`) | ~19.2 GiB | 32 GiB / 48–64 GiB+ | ~30 GiB | Text + Vision | DFlash2 |
+| **Hy4-Flash** | [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-flash) | Sparse LatentMoE + MLA/DSA + Engram (`hy_v4_flash`) | ~86 GiB (+118 GiB Engram on SSD) | 64 GiB (NVMe streamed) / 128–192 GiB | ~220 GiB | Text + Vision | DFly2 |
 
-> Ready-to-run checkpoints are available in the [`gpustack/genie` Hugging Face collection](https://huggingface.co/collections/gpustack/genie). Other MLX-compatible affine group-64 checkpoints (`Q4G64`, `Q5G64`, `Q6G64`, `Q8G64`, mixed `BF16`) and `uzu` Block-32 Hadamard checkpoints of these architectures are also supported.
+> Ready-to-run checkpoints are hosted in the [`gpustack/genie` Hugging Face collection](https://huggingface.co/collections/gpustack/genie). Other MLX-compatible affine group-64 checkpoints (`Q4G64`–`Q8G64`, `BF16`) and `uzu` Block-32 Hadamard checkpoints of these architectures also work out of the box.
 
 ## Benchmarks
 
@@ -49,89 +49,106 @@ Genie supports the following official upstream model architectures and checkpoin
 
 [![Qwen3.8-27B (4-bit) Dual-Chip Benchmark](./docs/assets/diagrams/bench-qwen3.8-27b.svg)](./docs/bench.md#apple-m5-max-64-gib-unified-memory-40-gpu-cores)
 
-See [docs/bench.md](./docs/bench.md#benchmark-results) for full tables, the [Engine Factory Defaults & Alignment Matrix](./docs/bench.md#engine-factory-defaults--alignment-matrix), and the [Comparison Labeling Convention](./docs/bench.md#comparison-labeling-convention).
+See [docs/bench.md](./docs/bench.md#benchmark-results) for full tables and reproduction scripts.
 
 ## Quick Start
 
-### Install via npm
+### Install
 
-Requires macOS on Apple Silicon (`arm64`, macOS 11+) and Node.js 18+:
+Requires Apple Silicon Mac (macOS 11+) and Node.js 18+:
 
 ```sh
 npm install -g --ignore-scripts @gpustack/genie
 # or: pnpm add -g --ignore-scripts @gpustack/genie
-# or run directly without installing:
-npx @gpustack/genie --version
 ```
 
-### Run as a Background Service (macOS LaunchAgent)
-
-`genie start` accepts the exact same options as `genie serve`, installs a per-user macOS LaunchAgent (`ai.gpustack.genie`) with auto-start on login, and routes logs to macOS Apple Unified Logging (`subsystem == "ai.gpustack.genie"`) as well as `~/Library/Logs/genie/`:
+### Start (in Background)
 
 ```sh
-# Start in the background (auto-starts on login):
-genie start --model-hf gpustack/Qwen3.8-27B-Coder390-MLX-5bit-dynamic
-# or with a local model directory:
-genie start --model /path/to/qwen3.8-27b-4bit
+genie start --model-hf gpustack/Qwen3.8-27B-Coder390-MLX-4bit-dynamic
 
-# Inspect the running launchd service (status, PID, endpoint, and log path):
-genie ps
-
-# View recent background logs or stream them live (Apple Unified Logging):
-genie logs
-genie logs -f
-# Fallback log files are also mirrored to ~/Library/Logs/genie/genie.{out,err}.log
-
-# Stop and unload the launchd service (no-op if nothing is running):
-genie stop
+genie ps       # status, PID, endpoint, and log path
+genie logs -f  # stream logs
+genie stop     # stop the service
 ```
 
-### Serve in the Foreground
-
-Point `genie serve` at a local directory or directly at a Hugging Face Hub repository (`--model-hf` downloads via `hf-hub` / Xet into the standard `~/.cache/huggingface/hub` cache):
+### Serve (in Foreground)
 
 ```sh
-genie serve --model /path/to/qwen3.8-27b-4bit
-# or download directly from Hugging Face Hub (supports optional /subdir and @revision):
-genie serve --model-hf gpustack/Qwen3.8-27B-Coder390-MLX-5bit-dynamic
-# optionally pair with a separate Hugging Face DFlash2 drafter:
-genie serve --model-hf owner/model --speculative-hf owner/drafter
+genie serve --model-hf gpustack/Qwen3.8-27B-Coder390-MLX-4bit-dynamic
+# or from a local checkpoint directory:
+genie serve --model /path/to/checkpoint
 ```
 
-Genie binds `0.0.0.0:8000` by default, automatically computes a 1024-aligned `--context` from available unified memory, enables the hot radix prefix cache, serves up to `8` concurrent requests, and loads `/path/to/qwen3.8-27b-4bit/speculator/` if present.
+Binds `0.0.0.0:8000` by default, sizes `--context` automatically from UMA headroom, enables radix prefix caching, and auto-loads bundled `<model>/speculator/` or `<model>/dfly/`.
 
-### Configuration Options
+### Configuration
 
-Run `genie --help` to view all CLI flags (shared by `genie serve` and `genie start`), their 1:1 `GENIE_<OPTION>` environment variable equivalents (for example `--port` → `GENIE_PORT`, `--kv-format` → `GENIE_KV_FORMAT`), and runtime `GENIE_*` / `HF_*` variables:
+**Recommended minimum hardware**: **16 GiB Unified Memory** (8 GiB Macs do not have enough UMA headroom for these models). For coding agents, **96K–128K** context (`--context 96k` / `128k`) with `--kv-format int8` is recommended to avoid frequent context compaction.
 
-```sh
-genie --help
-```
+When a sparse-MoE model (`Inkling-2-Mini`, `Hy4-Flash`) exceeds available UMA, Genie **automatically** enables NVMe expert streaming. Set `GENIE_EXPERT_CACHE_BYTES` to pin a smaller expert cache when sharing memory with an IDE/browser, or pass `--no-expert-streaming` to force full residency.
 
-#### Example: Tuned Coding-Agent Setup (64 GiB Mac)
+#### Recommended Coding-Agent Presets
 
-For long-context coding agents running a dense 27B checkpoint (such as `Qwen3.8-27B-Coder390`) alongside desktop apps on a 64 GiB Mac:
+- **16 GiB Mac (minimum — `Inkling-2-Mini` streamed MoE, 96K context)**:
 
-```sh
-genie start \
-  --model-hf gpustack/Qwen3.8-27B-Coder390-MLX-4bit-dynamic \
-  --kv-format int8 \
-  --context 98304 \
-  --concurrency 2 \
-  --temperature 0.6 \
-  --top-p 0.95 \
-  --top-k 20 \
-  --prefix-cache-ttl-ms 1800000
-```
+  ```sh
+  GENIE_EXPERT_CACHE_BYTES=4g genie start \
+    --model-hf gpustack/Inkling-2-Mini-MLX-4bit-dynamic \
+    --kv-format int8 \
+    --context 96k \
+    --concurrency 1 \
+    --temperature 0.6 --top-p 0.95 --top-k 20
+  ```
 
-- `--kv-format int8`: halves full-attention KV memory and long-prompt read bandwidth, preventing macOS memory-pressure evictions of the prefix cache.
-- `--context 98304`: bounds per-request context cleanly (use `65536` if you want extra desktop headroom).
-- `--concurrency 2`: trims unused Gated DeltaNet state reservations from the default `8` slots for single-user agent sessions.
-- `--temperature 0.6 --top-p 0.95 --top-k 20`: overrides `temperature: 1.0` checkpoint defaults to improve code stability and DFlash2 speculative acceptance rate.
-- `--prefix-cache-ttl-ms 1800000`: extends hot prefix-cache retention from 10 minutes to 30 minutes across editing pauses.
-- `--model-hf` caches weights under `~/.cache/huggingface/hub` automatically; when passing `--model <dir>`, keep local directories under `~/.cache/` (outside `~/Documents`, `~/Desktop`, and `~/Downloads`) to avoid repeated macOS TCC folder prompts after upgrading the binary.
+- **24–32 GiB Mac (`Inkling-2-Mini` full resident, 96K–128K context)**:
 
-See [docs/serve.md](./docs/serve.md#server-flags) for the full configuration reference, including sampling overrides, speculative decoding, prefix caching, and environment variables.
+  ```sh
+  genie start \
+    --model-hf gpustack/Inkling-2-Mini-MLX-4bit-dynamic \
+    --kv-format int8 \
+    --context 128k \
+    --concurrency 2 \
+    --temperature 0.6 --top-p 0.95 --top-k 20
+  ```
+  *(On 32 GiB Macs, `Qwen3.8-27B` 4-bit also fits with `--context 96k --kv-format int8 --concurrency 1`.)*
+
+- **48–64 GiB Mac (`Qwen3.8-27B` 4-bit, 128K context)**:
+
+  ```sh
+  genie start \
+    --model-hf gpustack/Qwen3.8-27B-Coder390-MLX-4bit-dynamic \
+    --kv-format int8 \
+    --context 128k \
+    --concurrency 2 \
+    --temperature 0.6 --top-p 0.95 --top-k 20 \
+    --prefix-cache-disk-quota 8g
+  ```
+  *(64 GiB Macs can also run `Hy4-Flash` via streamed MoE with `GENIE_EXPERT_CACHE_BYTES=24g --context 96k --kv-format int8 --concurrency 1`.)*
+
+- **96–128 GiB Mac (`Qwen3.8-27B` 5-bit at 256K context, or `Hy4-Flash` at 128K)**:
+
+  ```sh
+  genie start \
+    --model-hf gpustack/Qwen3.8-27B-Coder390-MLX-5bit-dynamic \
+    --kv-format int8 \
+    --context 256k \
+    --concurrency 4 \
+    --temperature 0.6 --top-p 0.95 --top-k 20
+  ```
+
+- **192–512 GiB Mac (`Hy4-Flash` full resident, 128K–256K context)**:
+
+  ```sh
+  genie start \
+    --model /path/to/hy4-flash \
+    --kv-format int8 \
+    --context 256k \
+    --concurrency 4 \
+    --temperature 0.6 --top-p 0.95 --top-k 20
+  ```
+
+See [docs/serve.md](./docs/serve.md#server-flags) or run `genie --help` for all flags, environment variables, and tuning details.
 
 ### Connect Coding Agents & SDKs
 
@@ -173,7 +190,7 @@ See [docs/serve.md](./docs/serve.md#server-flags) for the full configuration ref
           {
             "id": "genie",
             "reasoning": true,
-            "contextWindow": 98304,
+            "contextWindow": 131072,
             "promptCache": { "short": 1800 }
           }
         ]
@@ -182,17 +199,13 @@ See [docs/serve.md](./docs/serve.md#server-flags) for the full configuration ref
   }
   ```
 
-- **OpenAI Chat Completions / Responses API**:
+- **OpenAI API / Single-Prompt CLI**:
 
   ```sh
   curl -s http://127.0.0.1:8000/v1/chat/completions \
     -H 'Content-Type: application/json' \
     -d '{"model":"genie","messages":[{"role":"user","content":"Hello!"}],"stream":true}'
-  ```
 
-- **Single-Prompt CLI Generation**:
-
-  ```sh
   genie generate --model-hf gpustack/Qwen3.8-27B-Coder390-MLX-4bit-dynamic --prompt "Explain Metal simdgroups:" --max-tokens 128
   ```
 

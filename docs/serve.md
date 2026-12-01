@@ -39,7 +39,7 @@ genie logs --last 15m -f
 genie stop
 ```
 
-- `genie start` validates all `genie serve` flags up front, resolves relative local paths (`--model`, `--speculative`, `--prefix-cache-cold-dir`) to absolute paths, captures active `GENIE_*` / `HF_*` / proxy environment variables into the plist, sets `RunAtLoad = true` (auto-start on login), `ProcessType = Interactive`, and `GENIE_LOG_SINK=oslog` so only the background service forwards output into Apple Unified Logging (`subsystem == "ai.gpustack.genie"`, `category == "serve"`) while foreground `genie serve` continues writing directly to terminal `stderr`. Logs are also mirrored to `~/Library/Logs/genie/genie.{out,err}.log`.
+- `genie start` validates all `genie serve` flags up front, resolves relative local paths (`--model`, `--speculative`, `--prefix-cache-cold-dir`) to absolute paths, captures active `GENIE_*` / `HF_*` / proxy environment variables into the plist, sets `RunAtLoad = true` (auto-start on login), `ProcessType = Interactive`, and `GENIE_LOG_SINK=oslog` so only the background service forwards output into Apple Unified Logging (`subsystem == "ai.gpustack.genie"`, `category == "serve"`) while foreground `genie serve` continues writing directly to terminal `stderr`. Error lines and pre-startup crashes are also mirrored to `~/Library/Logs/genie/genie.err.log` (which stays 0 bytes during healthy operation).
 - `genie logs [-f|--follow] [--last <duration>]` queries or streams macOS Apple Unified Logging via `/usr/bin/log` for `subsystem == "ai.gpustack.genie"` (also visible in Console.app).
 - `genie stop` gracefully terminates and unloads `ai.gpustack.genie` via `launchctl bootout` and removes the plist so it does not restart on login. When no service is running, it exits with status `0`.
 - `genie ps` queries `launchd` and reports the service label, live state, PID, endpoint, autostart status, configured model, and log path.
@@ -64,6 +64,8 @@ If `chat_template.jinja` is absent, `genie serve` falls back to `chat_template` 
 
 ### Server Flags
 
+All byte-size flags (`--kv-pool-bytes`, `--prefix-cache-hot-bytes`, `--prefix-cache-peak-headroom`, `--prefix-cache-session-cap`, `--prefix-cache-disk-quota`) accept either raw integer bytes or binary suffixes (`k`/`kb`/`kib`, `m`/`mb`/`mib`, `g`/`gb`/`gib`, `t`/`tb`/`tib`, case-insensitive, e.g., `4g`, `512m`). `--context` also accepts `k`/`m` token suffixes (e.g., `128k` = `131072`, `256k` = `262144`).
+
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--model <directory>` | required (or `--model-hf`) | Local quantized model directory loaded once and kept resident (mutually exclusive with `--model-hf`) |
@@ -71,14 +73,30 @@ If `chat_template.jinja` is absent, `genie serve` falls back to `chat_template` 
 | `--served-model-name <name>` | `genie` | Model identifier advertised by `/v1/models` and matched on OpenAI and Anthropic requests (env: `GENIE_SERVED_MODEL_NAME`) |
 | `--host <addr>` | `0.0.0.0` | Bind address |
 | `--port <n>` | `8000` | Bind port |
-| `--context <n\|auto>` | `auto` (UMA-aware, 1024-aligned) | Token cache capacity (`>= 1`) or `auto` to size automatically from unified memory headroom and model weights (clamped to `[1024, min(max_position_embeddings, 131072)]`) |
-| `--kv-format <fmt>` | `bf16` | Full-attention KV cache precision: `bf16` (2x smaller than `fp32`, default), `int8` (~4x smaller with per-token per-head scales), or `fp32` (reference). Gated DeltaNet states always stay `fp32` |
+| `--context <n\|auto>` | `auto` (UMA-aware, 1024-aligned) | Token cache capacity (`>= 1`, supports `k`/`m` suffix like `128k`, `256k`) or `auto` to size automatically from unified memory headroom and model weights (clamped to `[1024, min(max_position_embeddings, 131072)]`) |
+| `--kv-format <fmt>` | `bf16` | Full-attention KV cache precision: `bf16` (default), `int8` (halves KV memory and long-prompt read bandwidth), or `fp32` (reference). Live Gated DeltaNet states always stay `fp32` |
+| `--cached-state-format <fmt>` | follows `--kv-format` (`int8` when `--kv-format int8`, `exact` otherwise) | Prefix-cache Gated DeltaNet recurrent snapshot format: `exact` (`bf16`) or `int8` (block-32 `int8` + `bf16` scale). Explicitly passing this flag always overrides the derived default |
 | `--activation-format <fmt>` | `bf16` | Prefill intermediate activation precision: `bf16` (default: BF16 MLP intermediates + fused SwiGLU + shared half-activation conversion), `int8` (Metal 4 W4A8 activation path on Apple10+), or `fp32` (strict FP32 reference). Residual stream, RMSNorm reductions, and GDN states always stay `fp32` |
-| `--kv-pool-bytes <n>` | auto-sized | Explicit byte ceiling for the unified Metal physical KV page pool (`>= 1`) |
+| `--kv-pool-bytes <size>` | auto-sized | Explicit ceiling for the unified Metal physical KV page pool (`>= 1`; raw bytes or `k`/`m`/`g`/`t` suffix) |
 | `--concurrency <n>` | `8` | Maximum concurrent active and prefilling requests (`1..=8`); waiting queue capacity scales automatically (`max(16, concurrency * 4)`) |
 | `--no-ane-accelerate` | off | Disable the startup-calibrated Neural Engine prefill lane (Apple9+ auto-calibrated on dense Q4G64 models; pure GPU on Apple7/8 and sparse-MoE); see [Neural Engine Prefill](#neural-engine-prefill) |
 | `--no-expert-streaming` | off | Opt out of automatic UMA-aware NVMe MoE expert streaming and keep all routed experts resident in unified memory (`GENIE_NO_EXPERT_STREAMING=1`; cannot be combined with `GENIE_EXPERT_CACHE_BYTES`) |
 | `--no-generation-config` | off | Skip the model's `generation_config.json` and use neutral sampling defaults |
+
+#### Flag Relationships & Local Desktop Tuning
+
+Most local users only need a few coupled knobs; everything else is auto-sized at startup:
+
+- **`--kv-format` ↔ `--cached-state-format` ↔ `--context`**: Setting `--kv-format int8` halves full-attention KV memory (`64 KiB` → `32 KiB/tok` on `Qwen3.8-27B`) and automatically selects `--cached-state-format int8` to halve Gated DeltaNet prefix snapshots (`~81 MiB` → `~40 MiB` per checkpoint). At `128k` context (`131072`), one `Qwen3.8-27B` session takes `4.0 GiB` of `int8` KV (`8.0 GiB` at `256k`).
+- **`--concurrency` ↔ GDN state memory**: Each concurrent slot reserves live `fp32` recurrent state on hybrid GDN models. For single-user coding agents, `--concurrency 2` frees unused slot reservations for desktop apps and prefix cache.
+- **`--prefix-cache-cold-dir` ↔ `--prefix-cache-disk-quota`**: In `genie serve` and `genie start`, the SSD Cold Tier is **on by default** at `~/.cache/genie/prefix-cache` with a `4g` per-model quota (pass `--prefix-cache-disk-quota 8g` for multiple long sessions, or `--no-prefix-cache-cold` to keep prefix caching in memory only). Each `(model, weights, layout, salt)` identity is automatically stored under its own digest subdirectory inside `--prefix-cache-cold-dir`, so disk accounting and eviction only affect that model configuration's cache. If you intentionally run two instances of the **exact same** model/layout/salt concurrently, give each a distinct `--prefix-cache-salt` or `--prefix-cache-cold-dir` (or pass `--no-prefix-cache-cold`).
+- **`--temperature` ↔ Speculative Decoding**: Checkpoints that ship `temperature: 1.0` reduce DFlash2 acceptance rate and force full sampling; `--temperature 0.6 --top-p 0.95 --top-k 20` stabilizes code output and improves decode speed.
+- **Local macOS desktop rule of thumb** (minimum recommended: **16 GiB UMA**; coding agents benefit from `96k`–`128k` context to avoid frequent compaction):
+  - **16 GiB Mac**: `Inkling-2-Mini` 4-bit via streamed MoE + `GENIE_EXPERT_CACHE_BYTES=4g` and `--kv-format int8 --context 96k --concurrency 1` (MoE expert streaming also engages automatically without setting the cap).
+  - **24–32 GiB Mac**: `Inkling-2-Mini` 4-bit full resident + `--kv-format int8 --context 128k --concurrency 2` (on 32 GiB Macs, `Qwen3.8-27B` 4-bit also fits at `--context 96k --kv-format int8 --concurrency 1`).
+  - **48–64 GiB Mac**: `Qwen3.8-27B` 4-bit + `--kv-format int8 --context 128k --concurrency 2 --prefix-cache-disk-quota 8g` (64 GiB Macs can also run `Hy4-Flash` via streamed MoE with `GENIE_EXPERT_CACHE_BYTES=24g --context 96k --kv-format int8 --concurrency 1`).
+  - **96–128 GiB Mac**: `Qwen3.8-27B` 5-bit at `--kv-format int8 --context 256k --concurrency 4`, or `Hy4-Flash` at `--context 128k`.
+  - **192–512 GiB Mac**: `Hy4-Flash` full resident at `--kv-format int8 --context 256k --concurrency 4`.
 
 Optimal per-chip kernels (including fused decode MLP and paired decode projections) are enabled automatically by hardware routing.
 
@@ -115,21 +133,22 @@ When `<model>/speculator/config.json` (DFlash2) or `<model>/dfly/config.json` (`
 
 ### Hot Prefix Cache Flags
 
-The hot prefix cache is **ON by default** in `genie serve` (disable with `--no-prefix-cache`). Full-attention KV pages live in a unified Metal `MTLStorageModeShared` physical page pool (`KvPagePool`), so radix prefix hits attach existing GPU page handles directly into the request's page table with zero KV byte copies, and waiting bursts use Longest Prefix Match (LPM) scheduling with a bounded starvation guard.
+The hot prefix cache and SSD cold tier are **ON by default** in `genie serve` and `genie start` (disable both with `--no-prefix-cache`, or disable only the SSD cold tier with `--no-prefix-cache-cold`). Full-attention KV pages live in a unified Metal `MTLStorageModeShared` physical page pool (`KvPagePool`), so radix prefix hits attach existing GPU page handles directly into the request's page table with zero KV byte copies, and waiting bursts use Longest Prefix Match (LPM) scheduling with a bounded starvation guard.
 
-By default `genie serve` uses adaptive agent-coding defaults (`page_size=32`, `hot_bytes` and `peak_headroom` sized to 25% of remaining UMA headroom clamped to `[1 GiB, 16 GiB]`, `ttl_ms=600000`, `session_cap=hot_bytes+peak_headroom`, `salt="genie"`). Every value flag remains individually overridable (combining `--no-prefix-cache` with any `--prefix-cache-*` flag is rejected):
+By default `genie serve` uses adaptive agent-coding defaults (`page_size=32`, `hot_bytes` and `peak_headroom` sized to 25% of remaining UMA headroom clamped to `[1 GiB, 16 GiB]`, `ttl=30m`, `session_cap=hot_bytes+peak_headroom`, `salt="genie"`, `cold_dir=~/.cache/genie/prefix-cache/<id>`, `disk_quota=4g` per `(model, weights, layout, salt)` identity). Every value flag remains individually overridable (combining `--no-prefix-cache` with any `--prefix-cache-*` flag is rejected; if running two concurrent instances of the exact same model/layout/salt, pass a distinct `--prefix-cache-salt` or `--prefix-cache-cold-dir`, or `--no-prefix-cache-cold`):
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--no-prefix-cache` | off (cache enabled) | Disable zero-copy radix prefix reuse and LPM request scheduling |
+| `--no-prefix-cache` | off (cache enabled) | Disable zero-copy radix prefix reuse (both hot and cold tiers) and LPM request scheduling |
+| `--no-prefix-cache-cold` | off (cold tier enabled in `serve`/`start`) | Disable the default Cold Tier SSD store while keeping the in-memory hot prefix cache active |
 | `--prefix-cache-page-size <n>` | `32` | Tokens per physical KV page (`>= 1`) |
-| `--prefix-cache-hot-bytes <n>` | 25% remaining UMA (`1–16 GiB`) | Byte ceiling for retained hot pages |
-| `--prefix-cache-ttl-ms <n>` | `600000` (10 min) | How long a page survives untouched in milliseconds |
-| `--prefix-cache-peak-headroom <n>` | matches adaptive `hot-bytes` | Transient bytes admitted above `hot-bytes` |
-| `--prefix-cache-session-cap <n>` | `hot-bytes + peak-headroom` | Per-session admission ceiling in bytes |
+| `--prefix-cache-hot-bytes <size>` | 25% remaining UMA (`1–16 GiB`) | Ceiling for retained hot pages (raw bytes or `k`/`m`/`g`/`t` suffix, e.g., `4g`) |
+| `--prefix-cache-ttl <duration>` | `30m` (`1800000ms`) | How long a page survives untouched (milliseconds or `ms`/`s`/`m`/`h` suffix, e.g., `30m`, `2h`) |
+| `--prefix-cache-peak-headroom <size>` | matches adaptive `hot-bytes` | Transient bytes admitted above `hot-bytes` (raw bytes or `k`/`m`/`g`/`t` suffix) |
+| `--prefix-cache-session-cap <size>` | `hot-bytes + peak-headroom` | Per-session admission ceiling (raw bytes or `k`/`m`/`g`/`t` suffix) |
 | `--prefix-cache-salt <text>` | `"genie"` | Non-empty namespace salt |
-| `--prefix-cache-cold-dir <path>` | unset (off) | Cold Tier SSD directory for persisting evicted prefixes across restarts |
-| `--prefix-cache-disk-quota <bytes>` | `4 GiB` (`4294967296`) when cold dir is set | Disk byte ceiling for the Cold Tier SSD store (`>= 1`; requires `--prefix-cache-cold-dir`) |
+| `--prefix-cache-cold-dir <path>` | `~/.cache/genie/prefix-cache` (`serve`/`start`) | Cold Tier SSD directory for persisting evicted prefixes across restarts (automatically falls back to hot-only if the default path is unavailable) |
+| `--prefix-cache-disk-quota <size>` | `4 GiB` (`4g`) | Disk ceiling for the Cold Tier SSD store (`>= 1`; raw bytes or `k`/`m`/`g`/`t` suffix) |
 
 ### Environment Variables
 
