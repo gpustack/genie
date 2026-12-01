@@ -96,50 +96,53 @@ When a sparse-MoE model (`Inkling-2-Mini`, `Hy4-Flash`) exceeds available UMA, G
 
 #### Recommended Coding-Agent Presets
 
-These presets use dynamic mixed-precision checkpoints from [`gpustack/genie`](https://huggingface.co/collections/gpustack/genie) (bundled `speculator/`) for coding-agent output quality and [`inferencerlabs/Hy4-flash-MLX-Q4s`](https://huggingface.co/inferencerlabs/Hy4-flash-MLX-Q4s) (bundled `dfly/`) for `Hy4-Flash`. To run the uniform 4-bit MLX + `incoai` DFlash2 pairs used in benchmarks (e.g., to enable Apple9+ ANE prefill on `Qwen3.8-27B`), see [Checkpoint Selection](./docs/bench.md#checkpoint-selection).
+These presets use the same `mlx-community` + `incoai` DFlash2 checkpoints and [`inferencerlabs/Hy4-flash-MLX-Q4s`](https://huggingface.co/inferencerlabs/Hy4-flash-MLX-Q4s) reported in [Checkpoint Selection](./docs/bench.md#checkpoint-selection) so you can reproduce benchmark throughput out of the box.
 
 - **16 GiB Mac (minimum — `Inkling-2-Mini` streamed MoE, 96K context)**:
 
   ```sh
   GENIE_EXPERT_CACHE_BYTES=4g genie start \
-    --model-hf gpustack/Inkling-2-Mini-MLX-4bit-dynamic \
+    --model-hf mlx-community/Inkling-2-Mini-4bit \
+    --speculative-hf incoai/Inkling-2-Mini-DFlash2 \
     --kv-format int8 \
     --context 96k \
     --concurrency 1 \
     --temperature 0.6 --top-p 0.95 --top-k 20
   ```
-  *(Uniform 4-bit alternative: `--model-hf mlx-community/Inkling-2-Mini-4bit --speculative-hf incoai/Inkling-2-Mini-DFlash2`.)*
 
 - **24–32 GiB Mac (`Inkling-2-Mini` full resident, 96K–128K context)**:
 
   ```sh
   genie start \
-    --model-hf gpustack/Inkling-2-Mini-MLX-4bit-dynamic \
+    --model-hf mlx-community/Inkling-2-Mini-4bit \
+    --speculative-hf incoai/Inkling-2-Mini-DFlash2 \
     --kv-format int8 \
     --context 128k \
     --concurrency 2 \
     --temperature 0.6 --top-p 0.95 --top-k 20
   ```
-  *(On 32 GiB Macs, `Qwen3.8-27B` 4-bit — `mlx-community/Qwen3.8-27B-4bit` with `--speculative-hf incoai/Qwen3.8-27B-DFlash2`, or `gpustack/Qwen3.8-27B-Coder390-MLX-4bit-dynamic` — also fits with `--context 96k --kv-format int8 --concurrency 1`.)*
+  *(On 32 GiB Macs, `mlx-community/Qwen3.8-27B-4bit` with `--speculative-hf incoai/Qwen3.8-27B-DFlash2` also fits with `--context 96k --kv-format int8 --concurrency 1`.)*
 
 - **48–64 GiB Mac (`Qwen3.8-27B` 4-bit, 128K context)**:
 
   ```sh
   genie start \
-    --model-hf gpustack/Qwen3.8-27B-Coder390-MLX-4bit-dynamic \
+    --model-hf mlx-community/Qwen3.8-27B-4bit \
+    --speculative-hf incoai/Qwen3.8-27B-DFlash2 \
     --kv-format int8 \
     --context 128k \
     --concurrency 2 \
     --temperature 0.6 --top-p 0.95 --top-k 20 \
     --prefix-cache-disk-quota 8g
   ```
-  *(Swap `--model-hf mlx-community/Qwen3.8-27B-4bit --speculative-hf incoai/Qwen3.8-27B-DFlash2` for uniform `Q4G64` with Apple9+ ANE prefill; 64 GiB Macs can also run `inferencerlabs/Hy4-flash-MLX-Q4s` via streamed MoE with `GENIE_EXPERT_CACHE_BYTES=24g --context 96k --kv-format int8 --concurrency 1`.)*
+  *(64 GiB Macs can also run `inferencerlabs/Hy4-flash-MLX-Q4s` via streamed MoE with `GENIE_EXPERT_CACHE_BYTES=24g --context 96k --kv-format int8 --concurrency 1`.)*
 
-- **96–128 GiB Mac (`Qwen3.8-27B` 5-bit at 256K context, or `Hy4-Flash` at 128K)**:
+- **96–128 GiB Mac (`Qwen3.8-27B` 8-bit at 256K context, or `Hy4-Flash` at 128K)**:
 
   ```sh
   genie start \
-    --model-hf gpustack/Qwen3.8-27B-Coder390-MLX-5bit-dynamic \
+    --model-hf mlx-community/Qwen3.8-27B-8bit \
+    --speculative-hf incoai/Qwen3.8-27B-DFlash2 \
     --kv-format int8 \
     --context 256k \
     --concurrency 4 \
