@@ -10,6 +10,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import statistics
@@ -203,8 +204,12 @@ def plan_arms(
                 continue
 
         if cap == "toggleable":
-            spec_label = model.speculator_label or "dflash2"
-            spec_pretty = "DFly2" if spec_label == "dfly2" else "DFlash2"
+            if engine == "omlx" and config.omlx_spec_method == "mtp":
+                spec_label = "mtp"
+                spec_pretty = "Lightning MTP"
+            else:
+                spec_label = model.speculator_label or "dflash2"
+                spec_pretty = "DFly2" if spec_label == "dfly2" else "DFlash2"
             if dpath is None and model.bundled_speculator_subdir:
                 bundled = mpath / model.bundled_speculator_subdir
                 if config.dry_run or (
@@ -225,7 +230,11 @@ def plan_arms(
                     )
                 )
             if spec_mode in ("on", "both"):
-                if dpath is not None or engine == "strata":
+                if (
+                    dpath is not None
+                    or engine == "strata"
+                    or (engine == "omlx" and config.omlx_spec_method == "mtp")
+                ):
                     arms.append(
                         BenchArm(
                             engine=engine,
@@ -233,7 +242,7 @@ def plan_arms(
                             display_name=f"{engine}+{spec_label}",
                             dflash2=True,
                             model_path=mpath,
-                            draft_path=dpath,
+                            draft_path=None if (engine == "omlx" and config.omlx_spec_method == "mtp") else dpath,
                         )
                     )
                 else:
@@ -288,7 +297,7 @@ def plan_arms(
                 BenchArm(
                     engine=engine,
                     variant="bundled-speculator" if has_bundled else "baseline",
-                    display_name=f"{engine} (bundled-spec)" if has_bundled else engine,
+                    display_name=f"{engine} (bundled df2)" if has_bundled else engine,
                     dflash2=False,
                     model_path=mpath,
                     draft_path=None,
@@ -403,6 +412,54 @@ def strata_serve_config(
     return cfg_dict, env_overrides
 
 
+def omlx_model_settings(
+    config: BenchConfig,
+    *,
+    model: ModelSpec | None = None,
+    draft_path: Path | None = None,
+    dflash2: bool = False,
+) -> dict:
+    """Build isolated oMLX `model_settings.json` (v3) payload for one benchmark arm."""
+
+    active_model = model or config.model
+    entry: dict[str, object] = {
+        "max_context_window": int(config.context_length),
+        "dflash_enabled": False,
+        "mtp_enabled": False,
+        "vlm_mtp_enabled": False,
+        "qwen35_ane_prefill_enabled": bool(config.omlx_ane_prefill),
+        "turboquant_kv_enabled": False,
+    }
+    if config.omlx_a8_prefill:
+        entry["a8_prefill_enabled"] = True
+
+    kv_fmt = config.omlx_kv_format
+    if kv_fmt == "affine8":
+        entry["turboquant_kv_enabled"] = True
+        entry["turboquant_kv_scheme"] = "affine8"
+        entry["turboquant_kv_bits"] = 8
+    elif kv_fmt == "affine4":
+        entry["turboquant_kv_enabled"] = True
+        entry["turboquant_kv_scheme"] = "affine4"
+        entry["turboquant_kv_bits"] = 4
+    elif kv_fmt == "turboquant":
+        entry["turboquant_kv_enabled"] = True
+        entry["turboquant_kv_scheme"] = "turboquant"
+        entry["turboquant_kv_bits"] = 4
+
+    if dflash2:
+        if config.omlx_spec_method == "mtp":
+            entry["mtp_enabled"] = True
+        else:
+            if draft_path is None:
+                raise ValueError("omlx dflash2 mode requires draft_path")
+            entry["dflash_enabled"] = True
+            entry["dflash_draft_model"] = str(draft_path)
+            entry["dflash_block_size"] = 8
+
+    return {"version": 3, "models": {active_model.key: entry}}
+
+
 def server_command(
     engine: BuiltEngine,
     model_path: Path,
@@ -414,6 +471,11 @@ def server_command(
     dflash2: bool = False,
     strata_config_path: Path | None = None,
     prefix_cache_cold_dir: Path | None = None,
+    omlx_base_dir: Path | None = None,
+    omlx_models_dir: Path | None = None,
+    omlx_ssd_dir: Path | None = None,
+    splash_cache_dir: Path | None = None,
+    dspark_cache_dir: Path | None = None,
 ) -> tuple[list[str], str, dict[str, str]]:
     """Build the OpenAI HTTP server launch command, served model ID, and env overrides."""
 
@@ -498,7 +560,7 @@ def server_command(
             "-ngl",
             "999",
             "-fa",
-            "on",
+            "auto",
         ]
         if config.align_concurrency:
             cmd.extend(["-np", str(max_conc)])
@@ -558,10 +620,14 @@ def server_command(
             if draft_path is None:
                 raise ValueError("mlx-dspark dflash2 mode requires draft_path")
             cmd.extend(["--drafter", str(draft_path), "--max-draft", "7"])
-        elif config.align_concurrency and max(config.concurrencies) > 1:
-            cmd.extend(["--max-batch", str(max(config.concurrencies))])
+        if config.align_concurrency and _effective_max_concurrency(config) > 1:
+            cmd.extend(["--max-batch", str(_effective_max_concurrency(config))])
+        if config.mlx_dspark_kv_bits is not None:
+            cmd.extend(["--kv-bits", str(config.mlx_dspark_kv_bits)])
         if not prefix_cache:
             cmd.append("--no-prefix-cache")
+        elif dspark_cache_dir is not None:
+            cmd.extend(["--prefix-cache-dir", str(dspark_cache_dir)])
         return cmd, model_path.name, {}
 
     if name == "uzu":
@@ -608,8 +674,16 @@ def server_command(
             cmd.extend(["--activations", "bf16", "--verify-rows", "all"])
         if not prefix_cache:
             cmd.extend(["--max-cache-disk", "0"])
+        elif splash_cache_dir is not None:
+            cmd.extend([
+                "--persistent-cache",
+                "--cache-dir",
+                str(splash_cache_dir),
+                "--max-cache-disk",
+                config.splash_ssd_cache_quota,
+            ])
         if config.align_concurrency:
-            max_conc = max(1, min(max(config.concurrencies), 8))
+            max_conc = max(1, min(_effective_max_concurrency(config), 8))
             cmd.extend(["--max-concurrent-requests", str(max_conc)])
         if config.splash_disable_ane and not is_inkling2:
             cmd.append("--disable-ane")
@@ -647,6 +721,42 @@ def server_command(
         ]
         return cmd, active_model.key, env_overrides
 
+    if name == "omlx":
+        base_dir = omlx_base_dir or (config.paths.home / "omlx-base" / active_model.key)
+        models_dir = omlx_models_dir or (config.paths.home / "omlx-models" / active_model.key)
+        ssd_dir = omlx_ssd_dir or (base_dir / "ssd-cache")
+        cmd = [
+            exe,
+            "serve",
+            "--headless",
+            "--no-hf-cache",
+            "--model-dir",
+            str(models_dir),
+            "--base-path",
+            str(base_dir),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+        ]
+        if config.align_concurrency:
+            max_conc = max(1, min(_effective_max_concurrency(config), 32))
+            cmd.extend(["--max-concurrent-requests", str(max_conc)])
+        if prefix_cache:
+            cmd.extend([
+                "--paged-ssd-cache-dir",
+                str(ssd_dir),
+                "--paged-ssd-cache-max-size",
+                config.omlx_ssd_cache_quota,
+                "--hot-cache-max-size",
+                config.omlx_hot_cache_size,
+            ])
+            if config.omlx_ssd_cache or "agentx" in config.suites:
+                cmd.append("--hot-cache-write-through")
+        else:
+            cmd.append("--no-cache")
+        return cmd, active_model.key, {"OMLX_BASE_PATH": str(base_dir)}
+
     raise ValueError(f"unsupported engine: {name}")
 
 
@@ -665,6 +775,10 @@ def _compact_server_flags(cmd: list[str]) -> str:
         "--host",
         "--port",
         "--prefix-cache-cold-dir",
+        "--base-path",
+        "--paged-ssd-cache-dir",
+        "--cache-dir",
+        "--prefix-cache-dir",
     }
     out: list[str] = []
     idx = 1
@@ -808,6 +922,33 @@ def describe_arm_alignment(
             "ane": "off (pure GPU)",
             "prefix_cache": "no cross-req radix",
             "concurrency": str(max(1, min(max_conc, 64))),
+            "flags": _compact_server_flags(cmd),
+        }
+
+    if engine_name == "omlx":
+        kv = config.omlx_kv_format or "bf16"
+        act = "int8 (a8 prefill)" if config.omlx_a8_prefill else "bf16"
+        ane = "on (qwen35 ANE)" if config.omlx_ane_prefill else "off (factory)"
+        conc = str(max(1, min(max_conc, 32))) if config.align_concurrency else "default (8)"
+        state_desc = "n/a" if is_sparse_moe else "fp32/bf16 (mlx-lm)"
+        if prefix_cache:
+            wt = " + write-through" if (config.omlx_ssd_cache or "agentx" in config.suites) else ""
+            pc_desc = f"on (hot {config.omlx_hot_cache_size} + SSD {config.omlx_ssd_cache_quota}{wt})"
+        else:
+            pc_desc = "off (--no-cache)"
+        if kv == "bf16" and not config.omlx_a8_prefill and not config.omlx_ane_prefill:
+            basis = f"factory ({kv} KV / bf16 act / spec={config.omlx_spec_method})"
+        else:
+            basis = f"custom ({kv} KV / {act} / spec={config.omlx_spec_method})"
+        return {
+            "config_basis": basis,
+            "kv_format": kv,
+            "state_format": state_desc,
+            "activation_format": act,
+            "verify_rows": config.omlx_spec_method,
+            "ane": ane,
+            "prefix_cache": pc_desc,
+            "concurrency": conc,
             "flags": _compact_server_flags(cmd),
         }
 
@@ -1195,6 +1336,41 @@ def benchmark_engine(
             log_dir
             / f"prefix-cache-cold-{_safe_log_slug(active_model.key)}-{_safe_log_slug(active_arm.display_name)}"
         )
+    splash_cache_dir: Path | None = None
+    if engine.name == "splash" and need_prefix_cache and "agentx" in config.suites:
+        splash_cache_dir = (
+            log_dir
+            / f"splash-cache-{_safe_log_slug(active_model.key)}-{_safe_log_slug(active_arm.display_name)}"
+        )
+    dspark_cache_dir: Path | None = None
+    if engine.name == "mlx-dspark" and need_prefix_cache and "agentx" in config.suites:
+        dspark_cache_dir = (
+            log_dir
+            / f"dspark-cache-{_safe_log_slug(active_model.key)}-{_safe_log_slug(active_arm.display_name)}"
+        )
+    omlx_base_dir: Path | None = None
+    omlx_models_dir: Path | None = None
+    omlx_ssd_dir: Path | None = None
+    if engine.name == "omlx":
+        arm_slug = f"{_safe_log_slug(active_model.key)}-{_safe_log_slug(active_arm.display_name)}"
+        omlx_base_dir = log_dir / f"omlx-base-{arm_slug}"
+        omlx_models_dir = log_dir / f"omlx-models-{arm_slug}"
+        omlx_ssd_dir = log_dir / f"omlx-ssd-{arm_slug}"
+        omlx_base_dir.mkdir(parents=True, exist_ok=True)
+        omlx_models_dir.mkdir(parents=True, exist_ok=True)
+        link_path = omlx_models_dir / active_model.key
+        if link_path.is_symlink() or link_path.exists():
+            link_path.unlink()
+        link_path.symlink_to(model_path.resolve())
+        ms_payload = omlx_model_settings(
+            config,
+            model=active_model,
+            draft_path=active_arm.draft_path,
+            dflash2=active_arm.dflash2,
+        )
+        (omlx_base_dir / "model_settings.json").write_text(
+            json.dumps(ms_payload, indent=2) + "\n", encoding="utf-8"
+        )
     cmd, default_model_id, env_overrides = server_command(
         engine,
         model_path,
@@ -1206,6 +1382,11 @@ def benchmark_engine(
         dflash2=active_arm.dflash2,
         strata_config_path=strata_cfg_path,
         prefix_cache_cold_dir=cold_cache_dir,
+        omlx_base_dir=omlx_base_dir,
+        omlx_models_dir=omlx_models_dir,
+        omlx_ssd_dir=omlx_ssd_dir,
+        splash_cache_dir=splash_cache_dir,
+        dspark_cache_dir=dspark_cache_dir,
     )
     alignment = describe_arm_alignment(
         engine.name, active_model.key, cmd, config, need_prefix_cache
@@ -1225,7 +1406,7 @@ def benchmark_engine(
             advertised = wait_server_ready(port, proc, config.ready_timeout_s)
             model_id = advertised or default_model_id
 
-            include_usage = engine.name in ("mlx-lm", "mlx-dspark", "splash")
+            include_usage = engine.name in ("mlx-lm", "mlx-dspark", "splash", "omlx")
             use_cache_salt = (engine.name == "splash") and (not need_prefix_cache)
 
             def _next_salt() -> str | None:
@@ -1705,6 +1886,10 @@ def benchmark_engine(
                     max_context_length=config.context_length,
                     explicit_bin=config.agentx_bin,
                     sample_rss_fn=lambda: sample_rss_kib(proc.pid),
+                    temperature=config.agentx_temperature,
+                    top_p=config.agentx_top_p,
+                    top_k=config.agentx_top_k,
+                    seed=config.agentx_seed,
                 )
                 metrics.update(agentx_metrics)
                 peak_rss_kib = max(peak_rss_kib, agentx_peak_rss)
@@ -1722,6 +1907,14 @@ def benchmark_engine(
             print(f"[bench] ERROR ({active_model.key}) {active_arm.display_name}: {error_reason}")
         finally:
             _stop_server(proc)
+            for cache_dir in (cold_cache_dir, omlx_ssd_dir, splash_cache_dir, dspark_cache_dir):
+                if cache_dir is not None and cache_dir.is_dir():
+                    total_bytes = sum(
+                        p.stat().st_size for p in cache_dir.rglob("*") if p.is_file()
+                    )
+                    if total_bytes > 0 and "ssd_cache_gib" not in metrics:
+                        metrics["ssd_cache_gib"] = round(total_bytes / (1024**3), 2)
+                    shutil.rmtree(cache_dir, ignore_errors=True)
 
     if status == "error" and log_path.is_file():
         tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]

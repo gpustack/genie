@@ -33,12 +33,14 @@ from bench.report import (
 from bench.runner import (
     VisionUnsupportedError,
     benchmark_engine,
+    describe_arm_alignment,
     detect_vision_capability,
     make_multiturn_prompts,
     make_prompt,
     make_synthetic_png,
     make_vision_messages,
     make_vision_multiturn_messages,
+    omlx_model_settings,
     plan_arms,
     png_to_data_url,
     sample_rss_kib,
@@ -354,6 +356,7 @@ class BenchSuiteTests(unittest.TestCase):
                 "mlx-dspark": root / "mlx",
                 "uzu": uzu_plain,
                 "splash": root / "model.gguf",
+                "omlx": root / "mlx",
             }
             draft_paths_q38 = {
                 "genie": root / "draft-fp8",
@@ -362,6 +365,7 @@ class BenchSuiteTests(unittest.TestCase):
                 "mlx-dspark": root / "draft-bf16",
                 "uzu": None,
                 "splash": root / "draft-bf16",
+                "omlx": root / "draft-bf16",
             }
 
             # 1. speculative_mode == "off"
@@ -377,6 +381,7 @@ class BenchSuiteTests(unittest.TestCase):
                     ("uzu", "baseline", False, None),
                     ("splash+dflash2", "dflash2 (always-on)", True, None),
                     ("strata", "baseline", False, "strata-inkling only supports Inkling-2-Mini (.strata)"),
+                    ("omlx", "baseline", False, None),
                 ],
             )
             # uzu with <model>/speculator/ detected even under "off"
@@ -384,7 +389,7 @@ class BenchSuiteTests(unittest.TestCase):
                 cfg_off, q38, {**model_paths, "uzu": uzu_bundled}, draft_paths_q38
             )
             uzu_arm = next(a for a in arms_off_bundled if a.engine == "uzu")
-            self.assertEqual((uzu_arm.display_name, uzu_arm.variant), ("uzu (bundled-spec)", "bundled-speculator"))
+            self.assertEqual((uzu_arm.display_name, uzu_arm.variant), ("uzu (bundled df2)", "bundled-speculator"))
 
             # 2. speculative_mode == "on"
             cfg_on = BenchConfig(paths=paths, model=q38, speculative_mode="on")
@@ -396,9 +401,10 @@ class BenchSuiteTests(unittest.TestCase):
                     ("llama.cpp+dflash2", "dflash2", True, False),
                     ("mlx-lm", "dflash2", False, True),
                     ("mlx-dspark+dflash2", "dflash2", True, False),
-                    ("uzu (bundled-spec)", "bundled-speculator", False, False),
+                    ("uzu (bundled df2)", "bundled-speculator", False, False),
                     ("splash+dflash2", "dflash2 (always-on)", True, False),
                     ("strata", "baseline", False, True),
+                    ("omlx+dflash2", "dflash2", True, False),
                 ],
             )
             mlx_arm_on = next(a for a in arms_on if a.engine == "mlx-lm")
@@ -417,9 +423,11 @@ class BenchSuiteTests(unittest.TestCase):
                     "mlx-lm",
                     "mlx-dspark",
                     "mlx-dspark+dflash2",
-                    "uzu (bundled-spec)",
+                    "uzu (bundled df2)",
                     "splash+dflash2",
                     "strata",
+                    "omlx",
+                    "omlx+dflash2",
                 ],
             )
 
@@ -523,7 +531,7 @@ class BenchSuiteTests(unittest.TestCase):
                 "-ngl",
                 "999",
                 "-fa",
-                "on",
+                "auto",
                 "-md",
                 "/d/dflash2.gguf",
                 "--spec-type",
@@ -618,6 +626,8 @@ class BenchSuiteTests(unittest.TestCase):
                 "/d/bf16",
                 "--max-draft",
                 "7",
+                "--max-batch",
+                "8",
             ],
         )
         cmd_l_aligned, _, _ = server_command(
@@ -893,6 +903,8 @@ class BenchSuiteTests(unittest.TestCase):
             (512, 2048),
             4,
         )
+        self.assertIn("| Engine | Mode | Version / SHA | E2E Latency (s) |", single_md)
+        self.assertIn("| Decode 1× (tok/s) | DFlash2 Speedup | Cached TTFT | Decode 4× (tok/s) |", single_md)
         self.assertIn("| genie | baseline | `8c87c379` |", single_md)
         self.assertIn("| genie+dflash2 | dflash2 | `8c87c379` |", single_md)
         self.assertIn("| splash+dflash2 | dflash2 (always-on) | `1988a72f` |", single_md)
@@ -1531,8 +1543,8 @@ class BenchSuiteTests(unittest.TestCase):
                     )
                     self.assertIn("## Multimodal Vision Benchmark", md)
                     self.assertIn("64x64", md)
-                    self.assertIn("2× Cold (p50 TTFT / agg tok/s / wall)", md)
-                    self.assertIn("2× Reuse (p50 TTFT / agg tok/s)", md)
+                    self.assertIn("Cold 2× (p50 TTFT / agg tok/s / wall)", md)
+                    self.assertIn("Reuse 2× (p50 TTFT / agg tok/s)", md)
                     self.assertIn("vision skipped:", md)
         finally:
             server.shutdown()
@@ -1698,8 +1710,13 @@ class BenchSuiteTests(unittest.TestCase):
                     "splash+dflash2",
                     "strata",
                     "strata+dflash2",
+                    "omlx",
+                    "omlx+dflash2",
                 ],
             )
+            self.assertIsNone(by_name["omlx"].skip_reason)
+            self.assertIn("inkling2_loop", by_name["omlx+dflash2"].skip_reason or "")
+            self.assertIsNone(draft_paths["omlx"])
             self.assertIsNone(by_name["genie"].skip_reason)
             self.assertIsNone(by_name["genie+dflash2"].skip_reason)
             self.assertEqual(by_name["genie+dflash2"].draft_path, fp8_draft)
@@ -2152,6 +2169,339 @@ class BenchSuiteTests(unittest.TestCase):
             self.assertIn("--engine", cmd)
             align = describe_arm_alignment("strata", ink.key, cmd, cfg, prefix_cache=False)
             self.assertIn("M5 FAST", align["config_basis"])
+
+    def test_omlx_cli_settings_server_cmd_alignment_and_planning(self) -> None:
+        q38 = MODEL_CATALOG["qwen3.8-27b"]
+        hy4 = MODEL_CATALOG["hy4-flash"]
+        self.assertEqual(ENGINE_REPOS["omlx"].model_format, "mlx")
+        self.assertEqual(ENGINE_REPOS["omlx"].draft_format, "bf16")
+        self.assertEqual(ENGINE_REPOS["omlx"].dflash2_mode, "toggleable")
+        self.assertIn("engrams", hy4.unsupported_engine_reason("omlx") or "")
+
+        # Reject invalid oMLX CLI knobs.
+        for bad_argv in (
+            ["--omlx-kv-format", "fp8"],
+            ["--omlx-spec-method", "eagle"],
+        ):
+            with self.subTest(bad_argv=bad_argv), mock.patch("sys.stderr", new=io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    parse_config(bad_argv)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            paths = BenchPaths(root / "bench", root / "repo")
+            mlx_dir = paths.model_format_dir("mlx", q38.key)
+            mlx_dir.mkdir(parents=True)
+            (mlx_dir / "config.json").write_text("{}")
+            (mlx_dir / "tokenizer.json").write_text("{}")
+            (mlx_dir / "model.safetensors").write_bytes(b"MLX")
+            bf16_draft = paths.draft_dir("bf16", q38.key)
+            bf16_draft.mkdir(parents=True)
+            (bf16_draft / "config.json").write_text("{}")
+            (bf16_draft / "model.safetensors").write_bytes(b"BF16")
+
+            cfg_dflash = parse_config([
+                "--home",
+                str(paths.home),
+                "--model",
+                "qwen3.8-27b",
+                "--engines",
+                "omlx",
+                "--speculative-mode",
+                "both",
+                "--concurrencies",
+                "2,4,8",
+                "--align-concurrency",
+            ])
+            self.assertIsNone(cfg_dflash.omlx_kv_format)
+            self.assertEqual(cfg_dflash.omlx_spec_method, "dflash2")
+            with mock.patch("bench.models._run", side_effect=AssertionError("unexpected download")):
+                m_paths = prepare_models(cfg_dflash, model=q38)
+                d_paths = prepare_drafts(cfg_dflash, model=q38)
+            self.assertEqual(m_paths["omlx"], mlx_dir)
+            self.assertEqual(d_paths["omlx"], bf16_draft)
+            arms = plan_arms(cfg_dflash, q38, m_paths, d_paths)
+            self.assertEqual([a.display_name for a in arms], ["omlx", "omlx+dflash2"])
+
+            ms_base = omlx_model_settings(cfg_dflash, model=q38, dflash2=False)
+            self.assertEqual(ms_base["version"], 3)
+            self.assertFalse(ms_base["models"][q38.key]["dflash_enabled"])
+            self.assertFalse(ms_base["models"][q38.key]["turboquant_kv_enabled"])
+
+            ms_df = omlx_model_settings(cfg_dflash, model=q38, draft_path=bf16_draft, dflash2=True)
+            self.assertTrue(ms_df["models"][q38.key]["dflash_enabled"])
+            self.assertEqual(ms_df["models"][q38.key]["dflash_draft_model"], str(bf16_draft))
+            self.assertEqual(ms_df["models"][q38.key]["dflash_block_size"], 8)
+
+            eng = BuiltEngine("omlx", root / "omlx" / ".venv" / "bin" / "omlx", root / "omlx", "bc55984", "0.8.4")
+            base_dir = root / "base"
+            models_dir = root / "models-link"
+            ssd_dir = root / "ssd"
+            cmd_off, served_id, env_off = server_command(
+                eng,
+                mlx_dir,
+                8123,
+                cfg_dflash,
+                prefix_cache=False,
+                model=q38,
+                draft_path=bf16_draft,
+                dflash2=True,
+                omlx_base_dir=base_dir,
+                omlx_models_dir=models_dir,
+                omlx_ssd_dir=ssd_dir,
+            )
+            self.assertEqual(served_id, "qwen3.8-27b")
+            self.assertEqual(env_off, {"OMLX_BASE_PATH": str(base_dir)})
+            self.assertIn("--no-cache", cmd_off)
+            self.assertIn("--headless", cmd_off)
+            self.assertIn("--max-concurrent-requests", cmd_off)
+            self.assertNotIn("--paged-ssd-cache-dir", cmd_off)
+            align_off = describe_arm_alignment("omlx", q38.key, cmd_off, cfg_dflash, prefix_cache=False)
+            self.assertIn("factory (bf16 KV", align_off["config_basis"])
+            self.assertEqual(align_off["prefix_cache"], "off (--no-cache)")
+
+            # AgentX / SSD + affine8 + MTP configuration skips BF16 draft download and sets write-through.
+            cfg_mtp = parse_config([
+                "--home",
+                str(paths.home),
+                "--model",
+                "qwen3.8-27b",
+                "--engines",
+                "omlx",
+                "--suites",
+                "agentx",
+                "--speculative-mode",
+                "both",
+                "--omlx-kv-format",
+                "affine8",
+                "--omlx-spec-method",
+                "mtp",
+                "--omlx-hot-cache-size",
+                "8GB",
+                "--omlx-ssd-cache",
+                "--omlx-ssd-cache-quota",
+                "8GB",
+            ])
+            with mock.patch("bench.models._run", side_effect=AssertionError("unexpected download")):
+                d_mtp = prepare_drafts(cfg_mtp, model=q38)
+            self.assertIsNone(d_mtp["omlx"])
+            arms_mtp = plan_arms(cfg_mtp, q38, m_paths, d_mtp)
+            self.assertEqual(
+                [(a.display_name, a.variant, a.draft_path) for a in arms_mtp],
+                [("omlx", "baseline", None), ("omlx+mtp", "mtp", None)],
+            )
+            ms_mtp = omlx_model_settings(cfg_mtp, model=q38, dflash2=True)
+            entry_mtp = ms_mtp["models"][q38.key]
+            self.assertTrue(entry_mtp["mtp_enabled"])
+            self.assertFalse(entry_mtp["dflash_enabled"])
+            self.assertTrue(entry_mtp["turboquant_kv_enabled"])
+            self.assertEqual(entry_mtp["turboquant_kv_scheme"], "affine8")
+            self.assertEqual(entry_mtp["turboquant_kv_bits"], 8)
+
+            cmd_on, _, _ = server_command(
+                eng,
+                mlx_dir,
+                8123,
+                cfg_mtp,
+                prefix_cache=True,
+                model=q38,
+                dflash2=True,
+                omlx_base_dir=base_dir,
+                omlx_models_dir=models_dir,
+                omlx_ssd_dir=ssd_dir,
+            )
+            self.assertNotIn("--no-cache", cmd_on)
+            self.assertIn("--paged-ssd-cache-dir", cmd_on)
+            self.assertIn("--hot-cache-write-through", cmd_on)
+            align_on = describe_arm_alignment("omlx", q38.key, cmd_on, cfg_mtp, prefix_cache=True)
+            self.assertIn("affine8 KV", align_on["config_basis"])
+            self.assertIn("write-through", align_on["prefix_cache"])
+
+            # Report speedup table picks up `mtp` variant cleanly.
+            comps = compute_dflash2_comparisons([
+                {"model": "qwen3.8-27b", "engine": "omlx", "variant": "baseline", "metrics": {"decode_tok_s": 50.0}},
+                {"model": "qwen3.8-27b", "engine": "omlx", "variant": "mtp", "metrics": {"decode_tok_s": 100.0}},
+            ])
+            self.assertEqual(len(comps), 1)
+            self.assertEqual(comps[0]["decode_speedup_x"], 2.0)
+
+            # Leading newline from oMLX reasoning parser still scores 100.0% greedy match.
+            agree = compute_greedy_agreement([
+                {"model": "qwen3.8-27b", "engine": "genie", "variant": "baseline", "display_name": "genie", "metrics": {"decode_greedy_prefix": "Hello world"}},
+                {"model": "qwen3.8-27b", "engine": "omlx", "variant": "baseline", "display_name": "omlx", "metrics": {"decode_greedy_prefix": "\nHello world"}},
+            ])
+            self.assertEqual(agree["omlx"], "100.0%")
+
+            # AgentX fixed sampling knobs forward --extra-inputs and --random-seed cleanly.
+            from bench.agentx import build_agentx_command
+
+            cfg_ax = parse_config([
+                "--home",
+                str(paths.home),
+                "--model",
+                "qwen3.8-27b",
+                "--engines",
+                "genie,omlx,mlx-dspark,splash",
+                "--agentx",
+                "--agentx-duration",
+                "300",
+                "--agentx-concurrency",
+                "2",
+                "--agentx-temperature",
+                "0.6",
+                "--agentx-top-p",
+                "0.95",
+                "--agentx-top-k",
+                "20",
+                "--agentx-seed",
+                "42",
+                "--mlx-dspark-kv-bits",
+                "8",
+                "--splash-ssd-cache-quota",
+                "8G",
+            ])
+            ax_cmd = build_agentx_command(
+                ["agentx"],
+                base_url="http://127.0.0.1:8000",
+                served_model="qwen3.8-27b",
+                tokenizer=str(mlx_dir),
+                artifact_dir=root / "ax-out",
+                duration_s=cfg_ax.agentx_duration_s,
+                concurrency=cfg_ax.agentx_concurrency,
+                max_context_length=cfg_ax.context_length,
+                temperature=cfg_ax.agentx_temperature,
+                top_p=cfg_ax.agentx_top_p,
+                top_k=cfg_ax.agentx_top_k,
+                seed=cfg_ax.agentx_seed,
+            )
+            self.assertIn("--random-seed", ax_cmd)
+            self.assertEqual(ax_cmd[ax_cmd.index("--random-seed") + 1], "42")
+            self.assertIn("--extra-inputs", ax_cmd)
+            extra = json.loads(ax_cmd[ax_cmd.index("--extra-inputs") + 1])
+            self.assertEqual(extra, {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "seed": 42})
+
+            # Splash and mlx-dspark receive isolated SSD cache flags during AgentX.
+            eng_splash = BuiltEngine("splash", root / "splash", root, "abc", "1.0")
+            scmd, _, _ = server_command(
+                eng_splash,
+                mlx_dir,
+                8123,
+                cfg_ax,
+                prefix_cache=True,
+                model=q38,
+                draft_path=bf16_draft,
+                dflash2=True,
+                splash_cache_dir=root / "splash-ssd",
+            )
+            self.assertIn("--persistent-cache", scmd)
+            self.assertIn("--cache-dir", scmd)
+            self.assertIn("--max-cache-disk", scmd)
+            self.assertEqual(scmd[scmd.index("--max-cache-disk") + 1], "8G")
+
+            eng_dspark = BuiltEngine("mlx-dspark", root / "mlx-dspark", root, "abc", "1.0")
+            dcmd, _, _ = server_command(
+                eng_dspark,
+                mlx_dir,
+                8123,
+                cfg_ax,
+                prefix_cache=True,
+                model=q38,
+                dflash2=False,
+                dspark_cache_dir=root / "dspark-ssd",
+            )
+            self.assertIn("--kv-bits", dcmd)
+            self.assertEqual(dcmd[dcmd.index("--kv-bits") + 1], "8")
+            self.assertIn("--prefix-cache-dir", dcmd)
+
+            cfg_cd_default = parse_config(["--home", str(paths.home)])
+            self.assertEqual(cfg_cd_default.cooldown_s, 30.0)
+            cfg_cd = parse_config(["--home", str(paths.home), "--cooldown-s", "0"])
+            self.assertEqual(cfg_cd.cooldown_s, 0.0)
+            with self.assertRaises(ValueError):
+                BenchConfig(paths=paths, model=q38, cooldown_s=-5.0)
+
+    def test_profile_resolution_conflict_rejection_and_reproduce_sh_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            # 1. native profile: each engine keeps its own true factory defaults (no splash coercion).
+            cfg_native = parse_config(
+                ["--home", str(home), "--model", "qwen3.8-27b", "--engines", "genie,splash", "--agentx", "--profile", "native"]
+            )
+            self.assertEqual(cfg_native.profile, "native")
+            self.assertEqual(cfg_native.genie_kv_format, "bf16")
+            self.assertEqual(cfg_native.genie_activation_format, "bf16")
+            self.assertEqual(cfg_native.genie_cached_state_format, "exact")
+            self.assertFalse(cfg_native.splash_aligned)
+            self.assertFalse(cfg_native.splash_disable_ane)
+            self.assertEqual(cfg_native.strata_preset, "default")
+
+            # 2. genie profile: aligns splash/omlx/strata to genie's exact bf16 GPU baseline.
+            cfg_qwen_genie = parse_config(
+                ["--home", str(home), "--model", "qwen3.8-27b", "--engines", "genie,splash,omlx", "--agentx", "--profile", "genie"]
+            )
+            self.assertEqual(cfg_qwen_genie.profile, "genie")
+            self.assertEqual(cfg_qwen_genie.genie_kv_format, "bf16")
+            self.assertEqual(cfg_qwen_genie.genie_activation_format, "bf16")
+            self.assertEqual(cfg_qwen_genie.genie_cached_state_format, "exact")
+            self.assertTrue(cfg_qwen_genie.splash_aligned)
+            self.assertTrue(cfg_qwen_genie.splash_disable_ane)
+            self.assertEqual(cfg_qwen_genie.omlx_kv_format, "bf16")
+            self.assertEqual(cfg_qwen_genie.strata_preset, "m5-exact")
+
+            # 3. splash profile: aligns genie/omlx/strata/mlx-dspark to splash's int8/W4A8/ANE config.
+            cfg_ink_splash = parse_config(
+                ["--home", str(home), "--model", "inkling-2-mini", "--engines", "genie,omlx,mlx-dspark", "--agentx", "--profile", "splash"]
+            )
+            self.assertEqual(cfg_ink_splash.profile, "splash")
+            self.assertEqual(cfg_ink_splash.genie_kv_format, "int8")
+            self.assertEqual(cfg_ink_splash.genie_activation_format, "auto")
+            self.assertIsNone(cfg_ink_splash.genie_cached_state_format)
+            self.assertFalse(cfg_ink_splash.splash_aligned)
+            self.assertEqual(cfg_ink_splash.omlx_kv_format, "affine8")
+            self.assertTrue(cfg_ink_splash.omlx_ane_prefill)
+            self.assertTrue(cfg_ink_splash.omlx_a8_prefill)
+            self.assertEqual(cfg_ink_splash.strata_preset, "m5-fast")
+            self.assertEqual(cfg_ink_splash.mlx_dspark_kv_bits, 8)
+            self.assertTrue(cfg_ink_splash.genie_prefix_cache_cold)
+            self.assertTrue(cfg_ink_splash.force_drafter)
+            self.assertTrue(cfg_ink_splash.align_concurrency)
+            self.assertEqual(cfg_ink_splash.prefix_cache_mode, "on")
+            self.assertEqual(cfg_ink_splash.agentx_temperature, 0.6)
+            self.assertEqual(cfg_ink_splash.agentx_top_p, 0.95)
+            self.assertEqual(cfg_ink_splash.agentx_top_k, 20)
+            self.assertEqual(cfg_ink_splash.agentx_seed, 42)
+
+            # 4. uzu profile: auto-binds genie to uzu checkpoint + pure GPU (ANE off).
+            cfg_qwen_uzu = parse_config(
+                ["--home", str(home), "--model", "qwen3.8-27b", "--engines", "genie,uzu", "--profile", "uzu"]
+            )
+            self.assertEqual(cfg_qwen_uzu.profile, "uzu")
+            self.assertEqual(cfg_qwen_uzu.genie_kv_format, "bf16")
+            self.assertEqual(cfg_qwen_uzu.genie_activation_format, "bf16")
+            self.assertTrue(cfg_qwen_uzu.genie_no_ane_accelerate)
+            self.assertEqual(
+                cfg_qwen_uzu.model_overrides["genie"],
+                (home / "models" / "qwen3.8-27b" / "uzu").resolve(),
+            )
+
+            # Conflicting manual flags or unsupported uzu model must fail fast.
+            for bad_args in (
+                ["--home", str(home), "--model", "inkling-2-mini", "--engines", "genie", "--profile", "splash", "--genie-activation-format", "bf16"],
+                ["--home", str(home), "--model", "qwen3.8-27b", "--engines", "splash", "--profile", "native", "--splash-aligned"],
+                ["--home", str(home), "--model", "inkling-2-mini", "--engines", "genie", "--profile", "uzu"],
+            ):
+                with self.assertRaises(SystemExit):
+                    parse_config(bad_args)
+
+            # reproduce.sh uses --profile native/genie/splash/uzu with no stale --profile factory.
+            repro = (Path(__file__).resolve().parents[1] / "reproduce.sh").read_text(encoding="utf-8")
+            self.assertIn("--profile uzu", repro)
+            agentx_section = repro.split('if [[ "${RUN_AGENTX}" == "1" ]]; then', 1)[1]
+            self.assertIn("--profile splash", agentx_section)
+            self.assertIn("--profile genie", agentx_section)
+            self.assertIn("--profile native", agentx_section)
+            self.assertNotIn("--profile factory", repro)
+            self.assertNotIn("--genie-kv-format int8 --genie-activation-format bf16", agentx_section)
 
 
 if __name__ == "__main__":

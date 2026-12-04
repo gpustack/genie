@@ -26,7 +26,7 @@ Never jump straight to fused prefill or speculative decoding. Pass each rung in 
    - Target: **`100.0%` greedy prefix match** on factory (`bf16` KV / `bf16` act) mode.
 4. **Rung 4 — Prefill, Prefix-Cache, Concurrency & Speculative Parity**:
    - **Prefill vs token-by-token**: chunked prefill (`M = 64, 512, 2048`) must produce the exact same greedy continuation as sequential `M = 1` steps.
-   - **Cold vs Radix prefix replay**: 0% / 20% / 50% / 80% multi-turn prefix reuse must match cold greedy output `100.0%` (including SWA/ShortConv/GDN/IHC checkpoint restore).
+   - **Cold vs Radix prefix replay & SSD Cold Tier**: 0% / 20% / 50% / 80% multi-turn prefix reuse must match cold greedy output `100.0%` (including SWA/ShortConv/GDN/MLA/DSA checkpoint restore). Also verify SSD `ColdTier` end-to-end: (a) hot eviction + cold restore greedy parity, (b) corrupt cold record (outer CRC or inner codec) fail-open without panics, (c) restart recovery across `Drop` + reopen, and (d) zero disk state when `--no-prefix-cache-cold` is set.
    - **Plain vs Speculative (`+dflash2` / `+mtp` / `+dfly2`)**: greedy output must match `100.0%` across single-stream (`1×`) and multi-lane (`2×/4×/8×`) verification and rollback.
    - **FullResident vs Streamed MoE**: under tight synthetic caps (`GENIE_EXPERT_CACHE_BYTES` at `50%`, `25%`, and `slots == top_k`), greedy output must match `FullResident` `100.0%`.
 

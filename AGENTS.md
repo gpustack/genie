@@ -13,19 +13,22 @@ Genie is a macOS inference engine for Apple Silicon. It ships as one Rust binary
 - `crates/spec/` — speculative decoding.
 - `crates/vision/` — visual input processing.
 - `crates/server/` — API protocols and request handling.
-- `tools/` — development tools: `bench/` for multi-engine performance benchmarks, `convert/` for model conversion, and `verify/` for operator/replay/shadow verification gates.
+- `tools/` — development tools: `bench/` for multi-engine performance benchmarks, `convert/` for model conversion, and `verify/` for shipped Metal kernel correctness and negative-control verification (`make verify`).
 - `hack/` — scripts behind the Makefile and developer checks.
 - `docs/` — usage guides for serving, conversion, and benchmarking.
 - `specs/` — specifications named `yyyy-MM-dd-slug.md` by initial creation date.
 
 ## Architecture
 
-Keep scheduling in the engine, device access in Metal, and model logic in model modules.
-The main inference path uses the GPU. Prefill acceleration is frozen at startup: Apple9+ (M3/M4/M5 and newer) runs cached Roofline auto-calibration for the Neural Engine lane on dense Q4G64 FFN models (enabling it only when net speedup meets the 5% threshold and UMA headroom holds; `--no-ane-accelerate` disables it); Apple7/Apple8 and sparse-MoE models run pure GPU.
-Workspace libraries are internal. Do not add Python bindings or external library targets.
+Keep scheduling in `crates/engine`, model-agnostic device access and kernels in `crates/metal`, and architecture-specific logic in `crates/models/<model>/`.
+The main inference path runs on Metal GPU (with startup-calibrated ANE prefill where eligible). Workspace libraries are internal; do not add Python bindings or external library targets.
 
-Read `specs/` for acceptance criteria.
-The directory map describes module responsibilities. Check source before claiming a feature is implemented.
+Read the owning repository skill before changing a subsystem, and check `specs/` and source code before claiming behavior:
+
+- **Architecture & crate map**: [`.agents/skills/genie-overview/SKILL.md`](.agents/skills/genie-overview/SKILL.md)
+- **Metal kernels, hardware routing & Roofline KB**: [`.agents/skills/genie-metal-kernels-overview/SKILL.md`](.agents/skills/genie-metal-kernels-overview/SKILL.md)
+- **New model bring-up (KV, prefix cache + SSD cold tier, speculators, parity)**: [`.agents/skills/genie-model-bringup/SKILL.md`](.agents/skills/genie-model-bringup/SKILL.md)
+- **Code review / Issues & PRs / Release**: [`.agents/skills/genie-code-review/SKILL.md`](.agents/skills/genie-code-review/SKILL.md), [`.agents/skills/genie-issue-pr/SKILL.md`](.agents/skills/genie-issue-pr/SKILL.md), [`.agents/skills/genie-release/SKILL.md`](.agents/skills/genie-release/SKILL.md)
 
 ## Finding sources
 

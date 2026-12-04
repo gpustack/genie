@@ -18,6 +18,7 @@ import time
 from bench.config import (
     ALL_ENGINES,
     ALL_SUITES,
+    BENCH_PROFILES,
     BenchConfig,
     BenchPaths,
     DEFAULT_AGENTX_CONCURRENCY,
@@ -29,11 +30,15 @@ from bench.config import (
     GENIE_CACHED_STATE_FORMATS,
     GENIE_KV_FORMATS,
     MODEL_CATALOG,
+    OMLX_KV_FORMATS,
+    OMLX_SPEC_METHODS,
     PREFIX_CACHE_MODES,
     SPECULATIVE_MODES,
     STRATA_PRESETS,
     detect_host_info,
+    format_bench_profiles_table,
     resolve_bench_home,
+    resolve_bench_profile,
 )
 from bench.engines import prepare_engines
 from bench.models import clean_models, prepare_drafts, prepare_models
@@ -129,6 +134,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional preinstalled `agentx` executable path (defaults to PATH or `uv tool run --from agentx-harness agentx`).",
     )
     parser.add_argument(
+        "--agentx-temperature",
+        type=float,
+        default=None,
+        help="Fixed sampling temperature sent in every AgentX request via --extra-inputs.",
+    )
+    parser.add_argument(
+        "--agentx-top-p",
+        type=float,
+        default=None,
+        help="Fixed nucleus top_p sent in every AgentX request via --extra-inputs.",
+    )
+    parser.add_argument(
+        "--agentx-top-k",
+        type=int,
+        default=None,
+        help="Fixed top_k sent in every AgentX request via --extra-inputs.",
+    )
+    parser.add_argument(
+        "--agentx-seed",
+        type=int,
+        default=None,
+        help="Fixed RNG seed sent via AgentX --random-seed and --extra-inputs.",
+    )
+    parser.add_argument(
         "--vision-size",
         default="1024x1024",
         help="Synthetic image WIDTHxHEIGHT for vision suites (default: 1024x1024; e.g. 1280x720).",
@@ -165,6 +194,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--reps", type=int, default=3, help="Measured repetitions per workload (default: 3).")
     parser.add_argument(
+        "--cooldown-s",
+        type=float,
+        default=30.0,
+        help="Thermal cooldown interval in seconds between consecutive executed arms (default: 30; pass 0 to disable).",
+    )
+    parser.add_argument(
         "--context",
         type=int,
         default=None,
@@ -197,10 +232,77 @@ def build_parser() -> argparse.ArgumentParser:
         help="Pass aligned precision/verification flags (--kv-format bf16 --state-format fp32 --activations bf16 --verify-rows all) to splash serve.",
     )
     parser.add_argument(
+        "--splash-ssd-cache-quota",
+        default="8G",
+        help="Splash --max-cache-disk quota during AgentX runs (default: 8G).",
+    )
+    parser.add_argument(
+        "--mlx-dspark-kv-bits",
+        type=int,
+        default=None,
+        choices=(0, 4, 8),
+        help="Optional --kv-bits value forwarded to mlx-dspark serve (0=bf16, 4, or 8).",
+    )
+    parser.add_argument(
         "--strata-preset",
         default="default",
         choices=STRATA_PRESETS,
         help="Strata runtime preset: default (SQv2-20), m5-exact (STRATA_INK_M5MAX_EXACT=1), or m5-fast (STRATA_INK_M5MAX=1, lossy).",
+    )
+    parser.add_argument(
+        "--omlx-kv-format",
+        default=None,
+        choices=OMLX_KV_FORMATS,
+        help="Optional oMLX KV precision override in model_settings.json (bf16 factory default; affine8 aligns with Genie int8 KV).",
+    )
+    parser.add_argument(
+        "--omlx-spec-method",
+        default="dflash2",
+        choices=OMLX_SPEC_METHODS,
+        help="Speculative method for oMLX +spec arm: dflash2 (shared BF16 drafter, default) or mtp (native Lightning MTP).",
+    )
+    parser.add_argument(
+        "--omlx-hot-cache-size",
+        default="8GB",
+        help="oMLX --hot-cache-max-size budget when prefix cache is enabled (default: 8GB).",
+    )
+    parser.add_argument(
+        "--omlx-ssd-cache",
+        action="store_true",
+        help="Enable oMLX --hot-cache-write-through SSD caching explicitly (also enabled automatically for AgentX).",
+    )
+    parser.add_argument(
+        "--omlx-ssd-cache-quota",
+        default="8GB",
+        help="oMLX --paged-ssd-cache-max-size quota when prefix cache is enabled (default: 8GB).",
+    )
+    parser.add_argument(
+        "--omlx-ane-prefill",
+        action="store_true",
+        help="Opt into oMLX qwen35_ane_prefill_enabled=true in model_settings.json.",
+    )
+    parser.add_argument(
+        "--omlx-a8-prefill",
+        action="store_true",
+        help="Opt into oMLX a8_prefill_enabled=true in model_settings.json.",
+    )
+    parser.add_argument(
+        "--profile",
+        default=None,
+        choices=BENCH_PROFILES,
+        help=(
+            "Named benchmark alignment profile: "
+            "native (each engine's factory defaults), "
+            "genie (align all engines to genie's bf16/exact GPU baseline), "
+            "splash (align all engines to splash's int8/W4A8/ANE config), or "
+            "uzu (same-model uzu checkpoint pure-GPU PK). "
+            "Rejects conflicting manual precision flags."
+        ),
+    )
+    parser.add_argument(
+        "--list-profiles",
+        action="store_true",
+        help="Print all named --profile definitions and exit.",
     )
     parser.add_argument(
         "--genie-activation-format",
@@ -334,9 +436,103 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
     except argparse.ArgumentTypeError as exc:
         parser.error(str(exc))
 
+    genie_kv_format = args.genie_kv_format
+    genie_activation_format = args.genie_activation_format
+    genie_cached_state_format = args.genie_cached_state_format
+    genie_no_ane_accelerate = args.genie_no_ane_accelerate
+    splash_aligned = args.splash_aligned
+    splash_disable_ane = args.splash_disable_ane
+    splash_ssd_cache_quota = args.splash_ssd_cache_quota
+    omlx_kv_format = args.omlx_kv_format
+    omlx_ane_prefill = args.omlx_ane_prefill
+    omlx_a8_prefill = args.omlx_a8_prefill
+    strata_preset = args.strata_preset
+    mlx_dspark_kv_bits = args.mlx_dspark_kv_bits
+    prefix_cache_mode = args.prefix_cache
+    align_concurrency = args.align_concurrency
+    force_drafter = args.force_drafter
+    genie_prefix_cache_cold = args.genie_prefix_cache_cold
+    genie_prefix_cache_disk_quota = args.genie_prefix_cache_disk_quota
+    agentx_temperature = args.agentx_temperature
+    agentx_top_p = args.agentx_top_p
+    agentx_top_k = args.agentx_top_k
+    agentx_seed = args.agentx_seed
+
+    if args.profile is not None:
+        prof = resolve_bench_profile(args.profile, tuple(m.key for m in models), suites)
+        for flag_name, cur_val, prof_key in (
+            ("--genie-kv-format", genie_kv_format, "genie_kv_format"),
+            ("--genie-activation-format", genie_activation_format, "genie_activation_format"),
+            ("--genie-cached-state-format", genie_cached_state_format, "genie_cached_state_format"),
+            ("--omlx-kv-format", omlx_kv_format, "omlx_kv_format"),
+            ("--mlx-dspark-kv-bits", mlx_dspark_kv_bits, "mlx_dspark_kv_bits"),
+        ):
+            expected = prof[prof_key]
+            if expected is not None and cur_val is not None and cur_val != expected:
+                parser.error(
+                    f"cannot combine --profile {args.profile} with conflicting {flag_name}={cur_val} "
+                    f"(profile requires {expected!r}); omit --profile for custom precision flags"
+                )
+        if not bool(prof["splash_aligned"]) and (splash_aligned or splash_disable_ane):
+            parser.error(
+                f"cannot combine --profile {args.profile} with --splash-aligned or --splash-disable-ane; "
+                "use --profile genie or omit --profile"
+            )
+        if strata_preset != "default" and strata_preset != str(prof["strata_preset"]):
+            parser.error(
+                f"cannot combine --profile {args.profile} with conflicting --strata-preset={strata_preset} "
+                f"(profile requires {prof['strata_preset']!r}); omit --profile for custom strata presets"
+            )
+        if bool(prof["genie_use_uzu_checkpoint"]):
+            if len(models) > 1 and "genie" not in model_overrides:
+                parser.error(
+                    "--profile uzu with multiple --models requires explicit --model-dir genie=<path> "
+                    "or a single --model"
+                )
+            if "genie" in engines and "genie" not in model_overrides:
+                target_model = models[0]
+                if not target_model.uzu_model_id:
+                    parser.error(
+                        f"--profile uzu is unsupported for model {target_model.key!r} "
+                        "(no uzu_model_id in catalog); pass --model-dir genie=<path> or choose another profile"
+                    )
+                model_overrides["genie"] = paths.model_format_dir("uzu", target_model.key)
+        genie_kv_format = prof["genie_kv_format"]  # type: ignore[assignment]
+        genie_activation_format = prof["genie_activation_format"]  # type: ignore[assignment]
+        genie_cached_state_format = prof["genie_cached_state_format"]  # type: ignore[assignment]
+        genie_no_ane_accelerate = genie_no_ane_accelerate or bool(prof["genie_no_ane_accelerate"])
+        splash_aligned = bool(prof["splash_aligned"])
+        splash_disable_ane = bool(prof["splash_disable_ane"])
+        if prof["omlx_kv_format"] is not None:
+            omlx_kv_format = str(prof["omlx_kv_format"])
+        omlx_ane_prefill = omlx_ane_prefill or bool(prof["omlx_ane_prefill"])
+        omlx_a8_prefill = omlx_a8_prefill or bool(prof["omlx_a8_prefill"])
+        strata_preset = str(prof["strata_preset"])
+        if prof["mlx_dspark_kv_bits"] is not None:
+            mlx_dspark_kv_bits = int(prof["mlx_dspark_kv_bits"])  # type: ignore[arg-type]
+        if "agentx" in suites:
+            if prefix_cache_mode == "auto":
+                prefix_cache_mode = str(prof["prefix_cache_mode"])
+            align_concurrency = True
+            force_drafter = True
+            genie_prefix_cache_cold = True
+            if genie_prefix_cache_disk_quota == "8g":
+                genie_prefix_cache_disk_quota = str(prof["genie_prefix_cache_disk_quota"])
+            if splash_ssd_cache_quota == "8G":
+                splash_ssd_cache_quota = str(prof["splash_ssd_cache_quota"])
+            if agentx_temperature is None:
+                agentx_temperature = float(prof["agentx_temperature"])  # type: ignore[arg-type]
+            if agentx_top_p is None:
+                agentx_top_p = float(prof["agentx_top_p"])  # type: ignore[arg-type]
+            if agentx_top_k is None:
+                agentx_top_k = int(prof["agentx_top_k"])  # type: ignore[arg-type]
+            if agentx_seed is None:
+                agentx_seed = int(prof["agentx_seed"])  # type: ignore[arg-type]
+
     return BenchConfig(
         paths=paths,
         models=models,
+        profile=args.profile,
         engines=engines,
         suites=suites,
         prefill_lengths=prefill_lengths,
@@ -344,26 +540,40 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
         cached_prompt_tokens=args.cached_prompt_tokens,
         vision_size=vision_size,
         vision_max_tokens=args.vision_max_tokens,
-        prefix_cache_mode=args.prefix_cache,
+        prefix_cache_mode=prefix_cache_mode,
         concurrencies=concurrencies,
-        align_concurrency=args.align_concurrency,
+        align_concurrency=align_concurrency,
         reps=args.reps,
+        cooldown_s=args.cooldown_s,
         context_length=context_length,
         speculative_mode=args.speculative_mode,
-        force_drafter=args.force_drafter,
-        splash_disable_ane=args.splash_disable_ane,
-        splash_aligned=args.splash_aligned,
-        strata_preset=args.strata_preset,
-        genie_activation_format=args.genie_activation_format,
-        genie_kv_format=args.genie_kv_format,
-        genie_cached_state_format=args.genie_cached_state_format,
-        genie_no_ane_accelerate=args.genie_no_ane_accelerate,
-        genie_prefix_cache_cold=args.genie_prefix_cache_cold,
-        genie_prefix_cache_disk_quota=args.genie_prefix_cache_disk_quota,
+        force_drafter=force_drafter,
+        splash_disable_ane=splash_disable_ane,
+        splash_aligned=splash_aligned,
+        splash_ssd_cache_quota=splash_ssd_cache_quota,
+        mlx_dspark_kv_bits=mlx_dspark_kv_bits,
+        strata_preset=strata_preset,
+        omlx_kv_format=omlx_kv_format,
+        omlx_spec_method=args.omlx_spec_method,
+        omlx_hot_cache_size=args.omlx_hot_cache_size,
+        omlx_ssd_cache=args.omlx_ssd_cache,
+        omlx_ssd_cache_quota=args.omlx_ssd_cache_quota,
+        omlx_ane_prefill=omlx_ane_prefill,
+        omlx_a8_prefill=omlx_a8_prefill,
+        genie_activation_format=genie_activation_format,
+        genie_kv_format=genie_kv_format,
+        genie_cached_state_format=genie_cached_state_format,
+        genie_no_ane_accelerate=genie_no_ane_accelerate,
+        genie_prefix_cache_cold=genie_prefix_cache_cold,
+        genie_prefix_cache_disk_quota=genie_prefix_cache_disk_quota,
         agentx_dataset=args.agentx_dataset,
         agentx_duration_s=args.agentx_duration,
         agentx_concurrency=args.agentx_concurrency,
         agentx_bin=Path(args.agentx_bin) if args.agentx_bin else None,
+        agentx_temperature=agentx_temperature,
+        agentx_top_p=agentx_top_p,
+        agentx_top_k=agentx_top_k,
+        agentx_seed=agentx_seed,
         update_engines=not args.no_update,
         skip_build=args.skip_build,
         prepare_only=args.prepare_only,
@@ -378,6 +588,9 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = sys.argv[1:] if argv is None else argv
+    if "--list-profiles" in raw_argv:
+        print(format_bench_profiles_table())
+        return 0
     config = parse_config(raw_argv)
     if config.clean_models:
         explicit_model_filter = any(
@@ -399,7 +612,10 @@ def main(argv: list[str] | None = None) -> int:
     model_keys = ",".join(m.key for m in config.models)
     print(
         f"[bench] home={config.paths.home} models={model_keys} "
-        f"engines={','.join(config.engines)} speculative_mode={config.speculative_mode}"
+        f"engines={','.join(config.engines)} speculative_mode={config.speculative_mode} "
+        f"profile={config.profile or 'custom'} "
+        f"genie=(kv={config.genie_kv_format or 'default'},act={config.genie_activation_format or 'default'},"
+        f"state={config.genie_cached_state_format or 'default'},cold={config.genie_prefix_cache_cold})"
     )
 
     built = prepare_engines(config)
@@ -420,11 +636,19 @@ def main(argv: list[str] | None = None) -> int:
     log_dir = out_dir / "logs"
 
     results: list[dict] = []
+    ran_live_arm = False
     with exclusive_lock(config.paths.lock_file):
         for model in config.models:
             model_paths, draft_paths = prepared[model.key]
             arms = plan_arms(config, model, model_paths, draft_paths)
             for arm in arms:
+                is_live = (not config.dry_run) and (arm.skip_reason is None) and (arm.model_path is not None)
+                if is_live and ran_live_arm and config.cooldown_s > 0:
+                    print(
+                        f"[bench] cooling down {config.cooldown_s:g}s before "
+                        f"({model.key}) {arm.display_name}..."
+                    )
+                    time.sleep(config.cooldown_s)
                 results.append(
                     benchmark_engine(
                         built[arm.engine],
@@ -435,6 +659,8 @@ def main(argv: list[str] | None = None) -> int:
                         arm=arm,
                     )
                 )
+                if is_live:
+                    ran_live_arm = True
 
     title_model = (
         config.model.display_name

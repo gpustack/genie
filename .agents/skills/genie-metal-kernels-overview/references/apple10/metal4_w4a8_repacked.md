@@ -33,6 +33,15 @@ Eliminate the `75.3 TFLOPS` scalar nibble-unpack / metadata-gather ceiling of ro
     - `M = 16`: row-major W4A8 `11.60 TF (0.246 ms)` | **MXU `M16Sk8` `25.50 TF (0.112 ms, 2.20×)`**
     - `M = 32`: row-major W4A8 `16.39 TF (0.348 ms)` | **MXU `M32Sk2` `42.31 TF (0.135 ms, 2.58×)`**
     - `M = 2048`: row-major W4A8 `68.12 TF (5.359 ms)` | **MXU `M128` `91.52–94.29 TF (3.872 ms, 1.38×)`**
+- **Exact-FP16 `W4A16_MXU` MLP Sweep (`5120 -> 17408 -> 5120` `Q4G64`, `apple10 / metal4`, `w4a16_mxu` vs row-major `f16_fused`) `[MEASURED]`**:
+  - `q4_matmul_w4a16_mxu_{m16,m16_sk8,m32}` (`16×32` split-K / `32×32`) and 1-pass `q4_matmul_w4a16_mxu_gate_up_swiglu_f16_m16_sk4` (`M <= 16`) consume the exact same load-time `512 B` repacked `MxuQ4Weight` tiles (`encode_f32_to_f16_g64_sum`) without INT8 activation quantization:
+    - `M = 8`: **`367.3` vs `738.4 us` (`-50.3%`)**
+    - `M = 16`: **`380.1` vs `609.2 us` (`-37.6%`)**
+    - `M = 32`: **`492.5` vs `654.6 us` (`-24.8%`)**
+    - `M = 64`: **`787.2` vs `903.0 us` (`-12.8%`)**
+    - `M = 512`: **`5,218.9` vs `5,409.7 us` (`-3.5%`)**
+    - `M = 1024`: `10,461.3` vs `10,389.1 us` (`+0.7%`, parity)
+  - Under `--activation-format bf16`, routing small-batch verify (`rows <= 32`) to `W4A16_MXU` preserves exact FP16 semantics without regressing `rows >= 33` row-major `q4_f16_fused` prefill; when UMA headroom pressure triggers `MxuOnlyQ4` (releasing duplicate row-major affine buffers and saving **`~13.8 GiB`** on `64L H = 5120 I = 17408` `27B`-class models), `W4A16_MXU` serves all `rows >= 2` with parity (`max_abs < 1.5e-2`) while `--activation-format auto|int8` stays on `W4A8_MXU`. `[MEASURED]`
 
 ## When Needed (Trigger)
 - Apple10 (`MTLGPUFamily::Apple10` + `Metal4`, `device.supports_w4a8_mxu()`), `Q4G64` or `Q4G32` weights (both affine `scale+bias` under `--activation-format int8|auto` and zero-point + two-sided Block-32 RHT weights under `bf16|int8|auto`):
@@ -42,7 +51,7 @@ Eliminate the `75.3 TFLOPS` scalar nibble-unpack / metadata-gather ceiling of ro
   - **`M >= 65` (prefill)**: `M128` (`128` threads, `BM=128, BN=32`, `0 B` SRAM, `4×` intra-TG L1 weight broadcast, `WALK=8` Morton/swizzled L2 tile walk) + automatic second-launch `M16Sk8`/`M16Sk4` split only when `rows > 128` has a tiny spillover `rows % 128 in 1..=16`.
 - **When NOT to use**:
   - Do **NOT** dispatch on `apple7`/`apple8`/`apple9` (no `mpp::tensor_ops` INT8 Neural Accelerators; gated by `nn_quant_tensor.family` `apple10 metal4` and `supports_w4a8_mxu()`).
-  - Do **NOT** use W4A8 when `--activation-format fp32` is requested or on non-RHT `bf16` mode (`M <= 32` non-RHT `bf16` stays on FP16 `skinny_f16` / `q4_matmul_tensor_m32`).
+  - Do **NOT** use W4A8 when `--activation-format fp32` is requested or on non-RHT `bf16` mode (`--activation-format bf16` uses exact-FP16 `W4A16_MXU` for `rows <= 32` — or all `rows >= 2` under `MxuOnlyQ4` — and row-major `q4_f16_fused` when duplicate `Affine` buffers remain resident at `rows >= 33`).
   - Keep narrow `out_features <= 64` scalar gates (`N = 48`) out of wide `BN = 32` W4A8 tiles unless concatenated into a wide fused projection (`qkv_z_ba_mxu`).
 
 ## Data Orchestration & Minimal MSL Pattern

@@ -10,8 +10,10 @@ import subprocess
 
 
 DEFAULT_BENCH_HOME = Path.home() / ".cache" / "genie-bench"
-ALL_ENGINES = ("genie", "llama.cpp", "mlx-lm", "mlx-dspark", "uzu", "splash", "strata")
+ALL_ENGINES = ("genie", "llama.cpp", "mlx-lm", "mlx-dspark", "uzu", "splash", "strata", "omlx")
 STRATA_PRESETS = ("default", "m5-exact", "m5-fast")
+OMLX_KV_FORMATS = ("bf16", "affine8", "affine4", "turboquant")
+OMLX_SPEC_METHODS = ("dflash2", "mtp")
 DEFAULT_TEXT_SUITES = ("prefill", "decode", "cached", "concurrent", "multiturn")
 VISION_SUITES = ("vision", "vision_concurrent")
 AGENTX_SUITES = ("agentx",)
@@ -26,6 +28,145 @@ DFLASH2_FORMATS = ("genie-fp8", "gguf", "bf16")
 GENIE_ACTIVATION_FORMATS = ("bf16", "fp32", "int8", "auto")
 GENIE_KV_FORMATS = ("bf16", "int8", "fp32")
 GENIE_CACHED_STATE_FORMATS = ("exact", "int8")
+BENCH_PROFILES = ("native", "genie", "splash", "uzu")
+AGENTX_CANONICAL_SAMPLING = {
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "top_k": 20,
+    "seed": 42,
+}
+
+
+@dataclass(frozen=True)
+class ProfileSpec:
+    """Declarative benchmark alignment profile specification."""
+
+    name: str
+    summary: str
+    genie_kv_format: str
+    genie_activation_format: str
+    genie_cached_state_gdn: str | None
+    genie_no_ane_accelerate: bool = False
+    genie_use_uzu_checkpoint: bool = False
+    splash_aligned: bool = False
+    splash_disable_ane_on_gdn: bool = False
+    omlx_kv_format: str | None = None
+    omlx_ane_prefill: bool = False
+    omlx_a8_prefill: bool = False
+    strata_preset: str = "default"
+    mlx_dspark_kv_bits: int | None = None
+
+
+PROFILE_SPECS: dict[str, ProfileSpec] = {
+    "native": ProfileSpec(
+        name="native",
+        summary="Each engine's own factory defaults (no cross-engine coercion)",
+        genie_kv_format="bf16",
+        genie_activation_format="bf16",
+        genie_cached_state_gdn="exact",
+        splash_aligned=False,
+        splash_disable_ane_on_gdn=False,
+        strata_preset="default",
+    ),
+    "genie": ProfileSpec(
+        name="genie",
+        summary="Align all engines to genie's exact baseline (bf16 KV/act, exact GDN, GPU)",
+        genie_kv_format="bf16",
+        genie_activation_format="bf16",
+        genie_cached_state_gdn="exact",
+        splash_aligned=True,
+        splash_disable_ane_on_gdn=True,
+        omlx_kv_format="bf16",
+        strata_preset="m5-exact",
+    ),
+    "splash": ProfileSpec(
+        name="splash",
+        summary="Align all engines to splash's quantized throughput config (int8 KV, auto W4A8, int8 GDN, ANE)",
+        genie_kv_format="int8",
+        genie_activation_format="auto",
+        genie_cached_state_gdn="int8",
+        splash_aligned=False,
+        splash_disable_ane_on_gdn=False,
+        omlx_kv_format="affine8",
+        omlx_ane_prefill=True,
+        omlx_a8_prefill=True,
+        strata_preset="m5-fast",
+        mlx_dspark_kv_bits=8,
+    ),
+    "uzu": ProfileSpec(
+        name="uzu",
+        summary="Same-model uzu checkpoint pure-GPU PK (bf16 KV/act, genie on uzu weights, ANE off)",
+        genie_kv_format="bf16",
+        genie_activation_format="bf16",
+        genie_cached_state_gdn="exact",
+        genie_no_ane_accelerate=True,
+        genie_use_uzu_checkpoint=True,
+        splash_aligned=False,
+        splash_disable_ane_on_gdn=False,
+        strata_preset="default",
+    ),
+}
+
+
+def format_bench_profiles_table() -> str:
+    """Render a concise human-readable summary of all named benchmark profiles."""
+    lines = ["Named benchmark profiles (--profile <name>):"]
+    for name in BENCH_PROFILES:
+        spec = PROFILE_SPECS[name]
+        lines.append(f"  {spec.name:<8} {spec.summary}")
+    return "\n".join(lines)
+
+
+def model_has_gdn_cached_state(model_key: str) -> bool:
+    """Return True for hybrid GDN/recurrent architectures supporting --cached-state-format."""
+    return model_key.startswith("qwen3.")
+
+
+def resolve_bench_profile(
+    profile: str,
+    model_keys: tuple[str, ...],
+    suites: tuple[str, ...],
+) -> dict[str, object]:
+    """Resolve canonical precision/cache/sampling flags for a named benchmark profile.
+
+    Keeping profile definitions in one table prevents CLI drift between
+    docs/bench.md, tools/bench/reproduce.sh, and ad-hoc verification runs.
+    """
+    if profile not in PROFILE_SPECS:
+        raise ValueError(f"invalid profile {profile!r}; expected one of {BENCH_PROFILES}")
+    spec = PROFILE_SPECS[profile]
+    has_gdn = any(model_has_gdn_cached_state(k) for k in model_keys)
+    is_agentx = "agentx" in suites
+    resolved: dict[str, object] = {
+        "genie_kv_format": spec.genie_kv_format,
+        "genie_activation_format": spec.genie_activation_format,
+        "genie_cached_state_format": spec.genie_cached_state_gdn if has_gdn else None,
+        "genie_no_ane_accelerate": spec.genie_no_ane_accelerate,
+        "genie_use_uzu_checkpoint": spec.genie_use_uzu_checkpoint,
+        "splash_aligned": spec.splash_aligned,
+        "splash_disable_ane": spec.splash_disable_ane_on_gdn and has_gdn,
+        "omlx_kv_format": spec.omlx_kv_format,
+        "omlx_ane_prefill": spec.omlx_ane_prefill,
+        "omlx_a8_prefill": spec.omlx_a8_prefill,
+        "strata_preset": spec.strata_preset,
+        "mlx_dspark_kv_bits": spec.mlx_dspark_kv_bits,
+    }
+    if is_agentx:
+        resolved.update(
+            {
+                "prefix_cache_mode": "on",
+                "align_concurrency": True,
+                "force_drafter": True,
+                "genie_prefix_cache_cold": True,
+                "genie_prefix_cache_disk_quota": "8g",
+                "splash_ssd_cache_quota": "8G",
+                "agentx_temperature": AGENTX_CANONICAL_SAMPLING["temperature"],
+                "agentx_top_p": AGENTX_CANONICAL_SAMPLING["top_p"],
+                "agentx_top_k": AGENTX_CANONICAL_SAMPLING["top_k"],
+                "agentx_seed": AGENTX_CANONICAL_SAMPLING["seed"],
+            }
+        )
+    return resolved
 
 
 @dataclass(frozen=True)
@@ -167,6 +308,10 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
                 "llama.cpp",
                 "llama.cpp does not support DFlash2 speculative decoding on inkling2_loop",
             ),
+            (
+                "omlx",
+                "oMLX does not support external DFlash2 on inkling2_loop (requires bundled mtp.safetensors)",
+            ),
         ),
     ),
     "hy4-flash": ModelSpec(
@@ -204,6 +349,10 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
             (
                 "strata",
                 "strata-inkling only supports Inkling-2-Mini (.strata)",
+            ),
+            (
+                "omlx",
+                "oMLX model discovery does not recognize Hy4-flash-MLX-Q4s engrams/ shard layout without a top-level safetensors index",
             ),
         ),
     ),
@@ -295,6 +444,16 @@ ENGINE_REPOS: dict[str, EngineRepo] = {
         default_concurrency="8 (--parallel)",
         vision_support="native",
     ),
+    "omlx": EngineRepo(
+        name="omlx",
+        repo_url="https://github.com/jundot/omlx.git",
+        model_format="mlx",
+        dflash2_mode="toggleable",
+        draft_format="bf16",
+        kv_cache_default="bf16/bf16",
+        default_concurrency="8 (--max-concurrent-requests 8)",
+        vision_support="native",
+    ),
 }
 
 
@@ -362,6 +521,13 @@ class BenchConfig:
     splash_disable_ane: bool = False
     splash_aligned: bool = False
     strata_preset: str = "default"
+    omlx_kv_format: str | None = None
+    omlx_spec_method: str = "dflash2"
+    omlx_hot_cache_size: str = "8GB"
+    omlx_ssd_cache_quota: str = "8GB"
+    omlx_ssd_cache: bool = False
+    omlx_ane_prefill: bool = False
+    omlx_a8_prefill: bool = False
     genie_activation_format: str | None = None
     genie_kv_format: str | None = None
     genie_cached_state_format: str | None = None
@@ -383,6 +549,7 @@ class BenchConfig:
     engine_pins: dict[str, str] = field(default_factory=dict)
     ready_timeout_s: float = 180.0
     request_timeout_s: float = 300.0
+    profile: str | None = None
 
     def __init__(
         self,
@@ -390,6 +557,7 @@ class BenchConfig:
         models: tuple[ModelSpec, ...] | list[ModelSpec] | None = None,
         *,
         model: ModelSpec | None = None,
+        profile: str | None = None,
         engines: tuple[str, ...] = ALL_ENGINES,
         suites: tuple[str, ...] = DEFAULT_TEXT_SUITES,
         prefill_lengths: tuple[int, ...] = (512, 2048),
@@ -407,7 +575,16 @@ class BenchConfig:
         force_drafter: bool = False,
         splash_disable_ane: bool = False,
         splash_aligned: bool = False,
+        splash_ssd_cache_quota: str = "8G",
+        mlx_dspark_kv_bits: int | None = None,
         strata_preset: str = "default",
+        omlx_kv_format: str | None = None,
+        omlx_spec_method: str = "dflash2",
+        omlx_hot_cache_size: str = "8GB",
+        omlx_ssd_cache_quota: str = "8GB",
+        omlx_ssd_cache: bool = False,
+        omlx_ane_prefill: bool = False,
+        omlx_a8_prefill: bool = False,
         genie_activation_format: str | None = None,
         genie_kv_format: str | None = None,
         genie_cached_state_format: str | None = None,
@@ -418,6 +595,10 @@ class BenchConfig:
         agentx_duration_s: int = DEFAULT_AGENTX_DURATION_S,
         agentx_concurrency: int = DEFAULT_AGENTX_CONCURRENCY,
         agentx_bin: Path | None = None,
+        agentx_temperature: float | None = None,
+        agentx_top_p: float | None = None,
+        agentx_top_k: int | None = None,
+        agentx_seed: int | None = None,
         update_engines: bool = True,
         skip_build: bool = False,
         prepare_only: bool = False,
@@ -429,6 +610,7 @@ class BenchConfig:
         engine_pins: dict[str, str] | None = None,
         ready_timeout_s: float = 180.0,
         request_timeout_s: float = 300.0,
+        cooldown_s: float = 30.0,
     ) -> None:
         if models is not None and model is not None:
             raise ValueError("pass either `models` or `model` to BenchConfig, not both")
@@ -471,10 +653,30 @@ class BenchConfig:
             raise ValueError(
                 f"invalid strata_preset {strata_preset!r}; expected one of {STRATA_PRESETS}"
             )
+        if omlx_kv_format is not None and omlx_kv_format not in OMLX_KV_FORMATS:
+            raise ValueError(
+                f"invalid omlx_kv_format {omlx_kv_format!r}; expected one of {OMLX_KV_FORMATS}"
+            )
+        if omlx_spec_method not in OMLX_SPEC_METHODS:
+            raise ValueError(
+                f"invalid omlx_spec_method {omlx_spec_method!r}; expected one of {OMLX_SPEC_METHODS}"
+            )
         if agentx_duration_s < 1:
             raise ValueError(f"agentx_duration_s must be >= 1, got {agentx_duration_s!r}")
         if agentx_concurrency < 1:
             raise ValueError(f"agentx_concurrency must be >= 1, got {agentx_concurrency!r}")
+        if mlx_dspark_kv_bits is not None and mlx_dspark_kv_bits not in (0, 4, 8):
+            raise ValueError(f"mlx_dspark_kv_bits must be one of (0, 4, 8), got {mlx_dspark_kv_bits!r}")
+        if agentx_temperature is not None and agentx_temperature < 0.0:
+            raise ValueError(f"agentx_temperature must be >= 0, got {agentx_temperature!r}")
+        if agentx_top_p is not None and not (0.0 < agentx_top_p <= 1.0):
+            raise ValueError(f"agentx_top_p must be in (0, 1], got {agentx_top_p!r}")
+        if agentx_top_k is not None and agentx_top_k < 0:
+            raise ValueError(f"agentx_top_k must be >= 0, got {agentx_top_k!r}")
+        if cooldown_s < 0.0:
+            raise ValueError(f"cooldown_s must be >= 0, got {cooldown_s!r}")
+        if profile is not None and profile not in BENCH_PROFILES:
+            raise ValueError(f"invalid profile {profile!r}; expected one of {BENCH_PROFILES}")
         if concurrencies is not None:
             resolved_concurrencies = tuple(int(c) for c in concurrencies)
             if not resolved_concurrencies or any(c < 1 for c in resolved_concurrencies):
@@ -505,7 +707,16 @@ class BenchConfig:
         self.force_drafter = force_drafter
         self.splash_disable_ane = splash_disable_ane
         self.splash_aligned = splash_aligned
+        self.splash_ssd_cache_quota = str(splash_ssd_cache_quota)
+        self.mlx_dspark_kv_bits = mlx_dspark_kv_bits
         self.strata_preset = strata_preset
+        self.omlx_kv_format = omlx_kv_format
+        self.omlx_spec_method = omlx_spec_method
+        self.omlx_hot_cache_size = str(omlx_hot_cache_size)
+        self.omlx_ssd_cache_quota = str(omlx_ssd_cache_quota)
+        self.omlx_ssd_cache = bool(omlx_ssd_cache)
+        self.omlx_ane_prefill = bool(omlx_ane_prefill)
+        self.omlx_a8_prefill = bool(omlx_a8_prefill)
         self.genie_activation_format = genie_activation_format
         self.genie_kv_format = genie_kv_format
         self.genie_cached_state_format = genie_cached_state_format
@@ -516,6 +727,10 @@ class BenchConfig:
         self.agentx_duration_s = int(agentx_duration_s)
         self.agentx_concurrency = int(agentx_concurrency)
         self.agentx_bin = Path(agentx_bin) if agentx_bin is not None else None
+        self.agentx_temperature = float(agentx_temperature) if agentx_temperature is not None else None
+        self.agentx_top_p = float(agentx_top_p) if agentx_top_p is not None else None
+        self.agentx_top_k = int(agentx_top_k) if agentx_top_k is not None else None
+        self.agentx_seed = int(agentx_seed) if agentx_seed is not None else None
         self.update_engines = update_engines
         self.skip_build = skip_build
         self.prepare_only = prepare_only
@@ -527,6 +742,8 @@ class BenchConfig:
         self.engine_pins = dict(engine_pins) if engine_pins else {}
         self.ready_timeout_s = ready_timeout_s
         self.request_timeout_s = request_timeout_s
+        self.cooldown_s = float(cooldown_s)
+        self.profile = profile
 
     @property
     def model(self) -> ModelSpec:

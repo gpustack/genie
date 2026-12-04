@@ -28,7 +28,7 @@ Drive a deterministic Genie release from preflight verification, metallib digest
      3. Pushing any branch or tag to a remote (`git push`),
      4. Creating, editing, deleting, or promoting a GitHub Release (`gh release create` / `gh release edit` / `gh release delete`).
 4. **Honest hardware and verification boundaries**:
-   - Every release note must include a `## Verification & Known Boundaries` section naming the exact Apple Silicon hardware and macOS version verified, distinguishing CI device-free checks (`make test cpu`), local Metal kernel verification (`make verify` + `make verify gate`), and any unverified chip families or disabled release stages (such as `publish-npm` while Stage 2 npm publication remains gated off).
+   - Every release note must include a `## Verification & Known Boundaries` section naming the exact Apple Silicon hardware and macOS version verified, distinguishing CI device-free checks (`make test cpu`), local Metal kernel verification (`make verify` + `make verify negative-control`), and any unverified chip families or disabled release stages (such as `publish-npm` while Stage 2 npm publication remains gated off).
 5. **Protected `.github/workflows/` invariant**:
    - `.github/workflows/` must maintain least-privilege `permissions` and consist only of regular non-symlink `.yml`/`.yaml` files.
 
@@ -72,7 +72,7 @@ Note: Only `crates/genie` carries the public release SemVer; internal workspace 
 
 ### Phase 2: Full Deterministic Local Verification & Packaging Gate (Read-Only)
 
-Run the complete Genie lint, CPU/converter/harness tests, Metal kernel verification, operator gate, and standalone release packaging on Apple Silicon:
+Run the complete Genie lint, CPU/converter/harness tests, shipped Metal kernel verification, negative-control check, and standalone release packaging on Apple Silicon:
 
 ```bash
 make lint \
@@ -80,7 +80,7 @@ make lint \
   && make test convert \
   && make test harness \
   && make verify \
-  && make verify gate \
+  && make verify negative-control \
   && PACKAGE_VERSION="${VER#v}" make package
 ```
 

@@ -55,6 +55,7 @@ Modeled after ForgeKernel's `hw_kb`, this repository skill is Genie's **living, 
         ├── metal4_w4a8_int8.md
         ├── metal4_w4a8_repacked.md
         ├── metal4_tensor_attention_and_gdn.md
+        ├── relpos_split_kv_attention.md
         └── skinny_s8_and_m32_verify.md
 ```
 
@@ -144,5 +145,6 @@ Follow this hardware-first, blast-radius-safe loop every time:
 | Apple10 (`M5 / M5 Max`) Metal 4 FP16/BF16 TensorOps (`mpp::tensor_ops`) & zero-SRAM `m32` | `references/apple10/metal4_tensor_ops_fp16.md` |
 | Apple10 (`M5 / M5 Max`) Metal 4 zero-staging W4A8 (`int8 × int8 → int32`) prefill, `m64` verify & SDK gotchas | `references/apple10/metal4_w4a8_int8.md` |
 | Apple10 (`M5 / M5 Max`) load-time `512 B` MXU-repacked `Q4G64`/`Q4G32` W4A8 (`104.5 TFLOPS`), `M16Sk8`/`M32Sk2` verify, `<104`-VGPR RHT `fwht32` & deferred `BF16` residual fusion | `references/apple10/metal4_w4a8_repacked.md` |
-| Apple10 (`M5 / M5 Max`) direct-DMA `INT8 QK^T` paged FlashAttention, `256`-thread `matmul2d` Chunk-64 WY GDN prefill & tree-parallel `W <= 16` WY GDN verify | `references/apple10/metal4_tensor_attention_and_gdn.md` |
+| Apple10 (`M5 / M5 Max`) direct-DMA `INT8 QK^T` paged FlashAttention (causal & tree Split-KV), `256`-thread `matmul2d` Chunk-64 WY GDN prefill & tree-parallel `W <= 16` WY GDN verify | `references/apple10/metal4_tensor_attention_and_gdn.md` |
+| Apple10 (`M5 / M5 Max`) Split-KV GQA-shared `INT8` paged RelPos tensor attention (single-lane & `b8` batched, causal & tree) | `references/apple10/relpos_split_kv_attention.md` |
 | Adding or updating a GPU-certified kernel/hardware recipe card | `references/TEMPLATE.md` |

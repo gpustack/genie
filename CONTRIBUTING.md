@@ -78,6 +78,39 @@ make package
 make package install
 ```
 
+### Cross-Version macOS and Metal Compatibility
+
+`genie` ships a single `arm64` macOS binary that adapts to the host OS and GPU generation at runtime:
+
+| Support Tier | macOS / Metal | Runtime Capabilities |
+| --- | --- | --- |
+| **Recommended** | **macOS 26.0+ (Tahoe / Metal 4.0)** | Full Metal 4 tensor-operations acceleration (`genie-tensor.metallib`) on Apple10+ (M5 / M5 Max), `MTLResidencySet` residency sets, and peak prefill/decode throughput. |
+| **Compatible (Enhanced)** | **macOS 15.0+ (Sequoia / Metal 3.2)** | Baseline Metal 3.1 kernel library (`genie.metallib`) plus hardware `MTLResidencySet` support. |
+| **Compatible (Minimum)** | **macOS 14.0+ (Sonoma / Metal 3.1)** | Baseline Metal 3.1 kernel library (`genie.metallib`) with graceful no-op fallback when `MTLResidencySet` is absent (resources stay bound per-encoder and via `use_resource`). |
+
+> **Upgrade note:** macOS 26.0+ (Metal 4.0) is strongly recommended for the best performance and driver stability. If you experience degraded throughput or Metal driver/runtime errors on an older macOS release (macOS 14.x or 15.x), upgrade macOS to the latest supported release.
+
+#### Per-Library Metal Compilation Targets
+
+[`hack/lib/build-metallib.sh`](hack/lib/build-metallib.sh) compiles embedded kernel libraries with explicit per-library language and OS targets so a binary built on macOS 26+ remains loadable on macOS 14.0+:
+
+- **`genie.metallib` and `genie-mlp-fused.metallib`**: compiled with `-std=metal3.1 -mmacosx-version-min=14.0 -Wno-c++17-extensions` (AIR 2.6 / macOS 14.0). Loaded on all supported macOS versions.
+- **`genie-tensor.metallib`**: compiled with `-std=metal4.0 -mmacosx-version-min=26.0` (AIR 2.8 / macOS 26.0). Loaded only at runtime when the device reports Apple10+ and `MTLGPUFamilyMetal4`.
+
+#### Deployment Target and Verification
+
+Both [`hack/build.sh`](hack/build.sh) (`make build`) and [`hack/package.sh`](hack/package.sh) (`make package`) default to `MACOSX_DEPLOYMENT_TARGET=14.0` (overridable via the environment) so the Mach-O binary carries `minos 14.0`. `make package` automatically verifies both the Mach-O minimum OS version and the embedded metallib targets. You can run the same checks manually:
+
+```sh
+# 1. Verify the Mach-O binary targets macOS 14.0 (minos <= 14.0)
+otool -l target/release/genie | grep -A 4 LC_BUILD_VERSION
+
+# 2. Rebuild and verify metallib Metal 3.1 (macOS 14.0) vs Metal 4.0 (macOS 26.0) targets
+bash hack/lib/build-metallib.sh /tmp/genie-metallib-check
+python3 hack/lib/verify-metallib.py --check-targets /tmp/genie-metallib-check
+xcrun metal-vtool -show /tmp/genie-metallib-check/genie.metallib | head -n 12
+```
+
 ## Running the Developer Gate
 
 Before submitting changes, run the repository checks:

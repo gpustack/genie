@@ -391,7 +391,7 @@ class ShardMappingTests(FixtureTests):
             {"source": SOURCE_TWO, "source_sha256": SOURCE_TWO_SHA},
         )
 
-    def test_layer_58_is_split_twelve_and_two_by_ownership(self):
+    def test_layer_58_is_split_12_and_2_by_ownership(self):
         first = output_name(SOURCE_ONE)
         second = output_name(SOURCE_TWO)
         in_first = sorted(

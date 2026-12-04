@@ -15,13 +15,13 @@ Read the [Serving Guide](./docs/serve.md), [Benchmarking Guide](./docs/bench.md)
 ![Genie Architecture Overview](./docs/assets/diagrams/architecture.svg)
 
 - **Clients & Agents**: OpenAI Chat/Responses, Anthropic Messages (Claude Code / Codex CLI), and local CLI streaming text and vision from a single binary.
-- **Genie Runtime**: Iteration-level continuous batching (`1..=8`), Longest Prefix Match (LPM) scheduling, multi-lane DFlash2 / DFly2 speculative decoding, UMA-aware NVMe MoE & Engram streaming, native Metal vision towers, and a zero-copy radix prefix cache spanning UMA and NVMe SSD.
+- **Genie Runtime**: Iteration-level continuous batching (default `8`), Longest Prefix Match (LPM) scheduling, multi-lane DFlash2 / DFly2 speculative decoding, UMA-aware NVMe MoE & Engram streaming, native Metal vision towers, and a zero-copy radix prefix cache spanning UMA and NVMe SSD.
 - **Apple AI Suite & MLX Weights**: Built on Metal (GPU) with chip-routed M1–M5 kernels and optional Core ML (ANE) prefill on Apple9, directly loading MLX-compatible (`Q4` / `Q5` / `Q6` / `Q8` / `BF16`) weights.
 - **Apple Silicon Base**: Runs natively across MacBook Pro, Mac mini, Mac Studio, and Mac Pro on Unified Memory (UMA) and local NVMe SSD.
 
 ## Highlights
 
-- **Zero-config agent serving**: `genie serve --model <dir>` or `--model-hf <repo>` automatically sizes `--context` from unified memory headroom, enables UMA-aware NVMe expert streaming when sparse-MoE weights exceed working-set memory, activates the zero-copy radix prefix cache, continuous batching (`--concurrency 1..=8`), GPU residency keepalive, and `<model>/speculator/` or `<model>/dfly/` auto-discovery.
+- **Zero-config agent serving**: `genie serve --model <dir>` or `--model-hf <repo>` automatically sizes `--context` from unified memory headroom, enables UMA-aware NVMe expert streaming when sparse-MoE weights exceed working-set memory, activates the zero-copy radix prefix cache, continuous batching (`--concurrency 8` by default), GPU residency keepalive, and `<model>/speculator/` or `<model>/dfly/` auto-discovery.
 - **Native Apple Silicon Metal & ANE execution**: Ships a single binary with hardware-routed kernels across M1–M5 — Metal 4 TensorOps (`BF16` and optional `W4A8` `int8`), software-pipelined half-MMA prefill, absorbed MLA & DSA sparse attention, grouped sparse-MoE GEMV/GEMM, native multimodal vision towers, and startup-frozen Apple9 Neural Engine prefill.
 - **Multi-lane DFlash2 & DFly2 speculative decoding**: Directly loads shared `BF16`/`FP8` DFlash2 drafters and bundled `DFly2` drafters, self-probing each chip's Roofline ratio to scale speculative verification automatically with lossless greedy parity.
 - **Broad checkpoint compatibility**: Directly serves `mlx-community` affine group-64 checkpoints (`Q4`/`Q5`/`Q6`/`Q8`/`BF16`) and Genie dynamic checkpoints (`tools/convert`).
@@ -29,7 +29,9 @@ Read the [Serving Guide](./docs/serve.md), [Benchmarking Guide](./docs/bench.md)
 
 ## Supported Models & Hardware Requirements
 
-Genie supports the following upstream model architectures on Apple Silicon (`arm64`, macOS 11+):
+Genie runs natively on Apple Silicon (`arm64`) as a single binary targeting **macOS 14.0+ (Sonoma, Metal 3.1+)**, with **macOS 26.0+ (Tahoe, Metal 4.0)** recommended for full Metal 4 TensorOps acceleration on Apple10+ (M5 / M5 Max):
+
+> **macOS compatibility note:** macOS 26.0+ (Metal 4.0) is strongly recommended for the best performance and driver stability. macOS 15.0+ (Metal 3.2) runs the Metal 3.1 kernel library with `MTLResidencySet`, and macOS 14.0+ (Metal 3.1) runs the Metal 3.1 kernel library with a graceful residency fallback. If you experience degraded throughput or Metal driver/runtime errors on macOS 14.x or 15.x, upgrade macOS to the latest supported release.
 
 | Model | Upstream Weights | Architecture | 4-bit Size (+Drafter) | Min / Recommended UMA | Min Free Disk | Modalities | Speculative |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -41,21 +43,25 @@ Genie supports the following upstream model architectures on Apple Silicon (`arm
 
 ## Benchmarks
 
-### Inkling-2-Mini (4-bit Looped MoE) — Apple M5 Max & M2 Ultra
+### Don't Lie with tok/s — Real-World AgentX Coding Replay
 
-[![Inkling-2-Mini (4-bit Looped MoE) Dual-Chip Benchmark](./docs/assets/diagrams/bench-inkling2-mini.svg)](./docs/bench.md#inkling-2-mini-4-bit-looped-moe-inkling2_loop--apple-m5-max)
+[![Don't Lie with tok/s — AgentX Long-Horizon Coding Replay](./docs/assets/diagrams/bench-agentx.svg)](./docs/bench.md#dont-lie-with-toks--agentx-long-horizon-coding-replay)
 
-### Qwen3.8-27B (4-bit) — Apple M5 Max & M2 Ultra
+### Inkling-2-Mini (4-bit Looped MoE)
 
-[![Qwen3.8-27B (4-bit) Dual-Chip Benchmark](./docs/assets/diagrams/bench-qwen3.8-27b.svg)](./docs/bench.md#apple-m5-max-64-gib-unified-memory-40-gpu-cores)
+[![Inkling-2-Mini (4-bit Looped MoE) Benchmark](./docs/assets/diagrams/bench-inkling2-mini.svg)](./docs/bench.md#inkling-2-mini-4-bit-looped-moe-inkling2_loop--apple-m5-max)
 
-See [docs/bench.md](./docs/bench.md#benchmark-results) for full tables and reproduction scripts.
+### Qwen3.8-27B (4-bit)
+
+[![Qwen3.8-27B (4-bit) Benchmark](./docs/assets/diagrams/bench-qwen3.8-27b.svg)](./docs/bench.md#apple-m5-max-64-gib-unified-memory-40-gpu-cores)
+
+See [docs/bench.md](./docs/bench.md#benchmark-results) for full tables, fairness methodology, and reproduction scripts.
 
 ## Quick Start
 
 ### Install
 
-Requires Apple Silicon Mac (macOS 11+) and Node.js 18+:
+Requires Apple Silicon Mac (macOS 14.0+ compatible, macOS 26.0+ recommended) and Node.js 18+:
 
 ```sh
 npm install -g --ignore-scripts @gpustack/genie
@@ -88,15 +94,29 @@ genie serve --model /path/to/checkpoint
 
 Binds `0.0.0.0:8000` by default, sizes `--context` automatically from UMA headroom, enables radix prefix caching, and auto-loads bundled `<model>/speculator/` or `<model>/dfly/` when `--speculative-hf` is not set.
 
+### Generate
+
+Runs a one-shot prompt and exits without keeping the model resident in memory:
+
+```sh
+genie generate \
+  --model-hf mlx-community/Qwen3.8-27B-4bit \
+  --speculative-hf incoai/Qwen3.8-27B-DFlash2 \
+  --prompt "Explain Metal simdgroups:" \
+  --max-tokens 128
+```
+
 ### Configuration
 
 **Recommended minimum hardware**: **16 GiB Unified Memory** (8 GiB Macs do not have enough UMA headroom for these models). For coding agents, **96K–128K** context (`--context 96k` / `128k`) with `--kv-format int8` is recommended to avoid frequent context compaction.
+
+**Tuning `--concurrency`**: `genie serve` defaults to `--concurrency 8`, which has negligible compute overhead when fewer requests are active, but pre-reserves per-slot state, lookup, capture, and SWA buffers for all 8 slots. On long-context (`96K–128K`) or tight-UMA setups (e.g., 16–64 GiB Macs running 1–2 concurrent agents), lower `--concurrency` to match your actual parallel sessions (such as `--concurrency 1` or `2`) to free unified memory for `--context auto`, keep a larger hot prefix cache, and avoid macOS memory pressure or disabling the speculative drafter.
 
 When a sparse-MoE model (`Inkling-2-Mini`, `Hy4-Flash`) exceeds available UMA, Genie **automatically** enables NVMe expert streaming. Set `GENIE_EXPERT_CACHE_BYTES` to pin a smaller expert cache when sharing memory with an IDE/browser, or pass `--no-expert-streaming` to force full residency.
 
 #### Recommended Coding-Agent Presets
 
-These presets use the same `mlx-community` + `incoai` DFlash2 checkpoints and [`inferencerlabs/Hy4-flash-MLX-Q4s`](https://huggingface.co/inferencerlabs/Hy4-flash-MLX-Q4s) reported in [Checkpoint Selection](./docs/bench.md#checkpoint-selection) so you can reproduce benchmark throughput out of the box.
+These presets use the same `mlx-community` + `incoai` DFlash2 checkpoints reported in [Checkpoint Selection](./docs/bench.md#checkpoint-selection), plus [`inferencerlabs/Hy4-flash-MLX-Q4s`](https://huggingface.co/inferencerlabs/Hy4-flash-MLX-Q4s) for 64–512 GiB MoE deployments, so you can reproduce benchmark throughput out of the box.
 
 - **16 GiB Mac (minimum — `Inkling-2-Mini` streamed MoE, 96K context)**:
 
@@ -166,6 +186,8 @@ See [docs/serve.md](./docs/serve.md#server-flags) or run `genie --help` for all 
 
 ### Connect Coding Agents & SDKs
 
+By default, any model started with `genie` is served under the model name `genie` (override with `--served-model-name`).
+
 - **Claude Code (`~/.claude/settings.json`)**:
 
   ```json
@@ -212,18 +234,6 @@ See [docs/serve.md](./docs/serve.md#server-flags) or run `genie --help` for all 
     }
   }
   ```
-
-- **OpenAI API / Single-Prompt CLI**:
-
-  ```sh
-  curl -s http://127.0.0.1:8000/v1/chat/completions \
-    -H 'Content-Type: application/json' \
-    -d '{"model":"genie","messages":[{"role":"user","content":"Hello!"}],"stream":true}'
-
-  genie generate --model-hf gpustack/Qwen3.8-27B-Coder390-MLX-4bit-dynamic --prompt "Explain Metal simdgroups:" --max-tokens 128
-  ```
-
-> OpenAI-compatible clients (`OPENAI_BASE_URL` / `base_url`) require the `/v1` suffix (`http://127.0.0.1:8000/v1`), whereas Anthropic clients (`ANTHROPIC_BASE_URL`) omit `/v1`.
 
 ## License
 

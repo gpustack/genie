@@ -70,10 +70,11 @@ Read [`references/parity_and_verification.md`](./references/parity_and_verificat
 2. Compare layer-by-layer hidden states (embedding, post-attn, post-MLP/MoE, final logits) against an independent reference (Python `mlx`/`transformers` or FP64 CPU oracle) on deterministic prompts.
 3. Gate: **`100.0%` greedy token agreement (`temp = 0`) across short + long + edge prompts before writing any fused/batched/prefill optimization**.
 
-### Phase 4 — Batched Prefill, Paged KV & Radix Prefix Cache
+### Phase 4 — Batched Prefill, Paged KV, Radix Prefix Cache & SSD Cold Tier
 1. Add chunked prefill with `LogitMode::LastRowPerLane` (avoid `[T, V]` `lm_head` waste) and reuse `x_half` / `x_i8` across sibling projections.
 2. Back attention with `KvPagePool` (`page_size = 32`, `Bf16` default + optional `Int8`), copy-on-write tail pages, and `O(1)` SWA page reclamation (`Arc<PhysicalPage>` without holding long-lived `PrefixLease` locks).
-3. Capture compact checkpoints for any non-KV state (GDN recurrent state, ShortConv lags, hyper-connection state) at turn boundaries and LCP anchors; verify `100.0%` greedy parity between cold prefill and prefix-cache replay.
+3. Capture compact checkpoints for any non-KV state (GDN recurrent state, ShortConv lags, hyper-connection/MLA/DSA state) at turn boundaries and LCP anchors; verify `100.0%` greedy parity between cold prefill and prefix-cache replay.
+4. **Wire SSD Cold Tier (`cache::cold::ColdTier`)**: provide a versioned, bounds-checked `to_bytes`/`from_bytes` codec for the architecture's prefix pages/checkpoints, scope the on-disk directory by deterministic `NamespaceDigest` over `(model, weights, layout, salt)`, honor `cold_dir_optional` fallback and `--no-prefix-cache-cold` / `--prefix-cache-disk-quota`, report `PrefixCacheSummary.cold_tier`, perform bounded first-turn adopt polling strictly outside decode, flush cleanly on `Drop`, and verify hot-eviction restore parity, corrupt-record fail-open, and restart recovery.
 
 ### Phase 5 — Continuous Batching, Engine & Multi-Protocol Server Wiring
 Wire all user-facing boundaries listed in [`references/architecture_touchpoints.md`](./references/architecture_touchpoints.md):
@@ -89,11 +90,11 @@ Read [`references/speculative_and_streaming.md`](./references/speculative_and_st
 
 ### Phase 7 — Converter, Verification Gates, Benchmarks & Living KB
 1. **Converter (`tools/convert/`)**: add mixed-precision manifest/preset + AWQ calibration compatibility if converting from BF16.
-2. **Verification (`tools/verify/`)**: add deterministic GPU kernel suite(s) vs FP64/FP32 reference + negative control (`make verify` and `make verify gate`).
+2. **Verification (`tools/verify/`)**: add deterministic GPU kernel suite(s) vs FP64/FP32 reference + negative control (`make verify` and `make verify negative-control`).
 3. **Benchmarks (`tools/bench/`)**: add catalog entry (prefill, decode, multiturn prefix cache, concurrent, optional vision & speculative arms) and test on both Apple10 (M5 Max) and Apple8 (M2 Ultra) when available.
 4. **Final Gates**:
    - `make build metallib` (zero-warning rebuild + `hack/lib/verify-metallib.py` dual-tier validation)
    - `make lint` (`cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, metallib gate, `verify-specs.py`)
    - `make test`
-   - `make verify && make verify gate`
+   - `make verify && make verify negative-control`
 5. **Living KB Back-Propagation**: record every new hardware-verified Metal kernel finding, tile sweep, SDK gotcha, or refutation into `.agents/skills/genie-metal-kernels-overview/`.

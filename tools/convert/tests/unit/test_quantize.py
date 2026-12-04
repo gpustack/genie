@@ -87,7 +87,7 @@ class QuantizedSpecsTest(unittest.TestCase):
         self.assertEqual(scales.name, base + SCALES_SUFFIX)
         self.assertEqual(biases.name, base + BIASES_SUFFIX)
 
-    def test_packing_arithmetic_is_one_word_per_eight_values(self):
+    def test_packing_arithmetic_is_1_word_per_8_values(self):
         packed, _, _ = quantized_specs(
             KEY, "BF16", (48, 5120), group_size=64, bits=4
         )

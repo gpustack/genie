@@ -2,6 +2,18 @@
 
 The `genie` binary runs local inference on Apple Silicon using embedded Metal kernel libraries.
 
+## System Requirements
+
+`genie` ships a single `arm64` macOS binary that adapts to the host OS and GPU family at runtime:
+
+| Support Tier | macOS / Metal | Runtime Capabilities |
+| --- | --- | --- |
+| **Recommended** | **macOS 26.0+ (Tahoe / Metal 4.0)** | Full Metal 4 tensor-operations acceleration (`genie-tensor.metallib`) on Apple10+ (M5 / M5 Max), `MTLResidencySet` residency sets, and peak prefill/decode throughput. |
+| **Compatible (Enhanced)** | **macOS 15.0+ (Sequoia / Metal 3.2)** | Baseline Metal 3.1 kernel library (`genie.metallib`) plus hardware `MTLResidencySet` support. |
+| **Compatible (Minimum)** | **macOS 14.0+ (Sonoma / Metal 3.1)** | Baseline Metal 3.1 kernel library (`genie.metallib`) with graceful no-op fallback when `MTLResidencySet` is absent. |
+
+> **Upgrade note:** macOS 26.0+ (Metal 4.0) is strongly recommended for the best performance and driver stability. If you experience degraded throughput or Metal driver/runtime errors on an older macOS release (macOS 14.x or 15.x), upgrade macOS to the latest supported release.
+
 Build from a repository checkout:
 
 ```sh
@@ -30,17 +42,19 @@ genie start --model-hf gpustack/Qwen3.8-27B-Coder390-MLX-5bit-dynamic --port 800
 # Inspect running or registered Genie launchd services:
 genie ps
 
-# Show recent logs (default: last 1h) or stream live from Apple Unified Logging:
+# Show recent logs (default: last 1h, level: info) or stream live from Apple Unified Logging:
 genie logs
 genie logs -f
 genie logs --last 15m -f
+genie logs --level warn
+genie logs --level error -f
 
 # Stop, unload, and remove the LaunchAgent (exits cleanly if nothing is running):
 genie stop
 ```
 
-- `genie start` validates all `genie serve` flags up front, resolves relative local paths (`--model`, `--speculative`, `--prefix-cache-cold-dir`) to absolute paths, captures active `GENIE_*` / `HF_*` / proxy environment variables into the plist, sets `RunAtLoad = true` (auto-start on login), `ProcessType = Interactive`, and `GENIE_LOG_SINK=oslog` so only the background service forwards output into Apple Unified Logging (`subsystem == "ai.gpustack.genie"`, `category == "serve"`) while foreground `genie serve` continues writing directly to terminal `stderr`. Error lines and pre-startup crashes are also mirrored to `~/Library/Logs/genie/genie.err.log` (which stays 0 bytes during healthy operation).
-- `genie logs [-f|--follow] [--last <duration>]` queries or streams macOS Apple Unified Logging via `/usr/bin/log` for `subsystem == "ai.gpustack.genie"` (also visible in Console.app).
+- `genie start` validates all `genie serve` flags up front, resolves relative local paths (`--model`, `--speculative`, `--prefix-cache-cold-dir`) to absolute paths, captures active `GENIE_*` / `HF_*` / proxy environment variables into the plist, sets `RunAtLoad = true` (auto-start on login), `ProcessType = Interactive`, and `GENIE_LOG_SINK=oslog` so only the background service forwards output into Apple Unified Logging (`subsystem == "ai.gpustack.genie"`, `category == "serve"`) filtered by `--log-level` / `GENIE_LOG_LEVEL` (default: `info`) while foreground `genie serve` continues writing directly to terminal `stderr`. Error lines and pre-startup crashes are also mirrored to `~/Library/Logs/genie/genie.err.log` (which stays 0 bytes during healthy operation).
+- `genie logs [-f|--follow] [--last <duration>] [--level <error|warn|info|debug>]` queries or streams macOS Apple Unified Logging via `/usr/bin/log --style ndjson` for `subsystem == "ai.gpustack.genie"`, strips system banner headers and process prefixes, filters by `--level` (default: `info`; `default` is accepted as an alias), and prints clean lines formatted as `YYYY-MM-DD HH:MM:SS.mmm [LEVEL] <message>` (logs are also visible in Console.app).
 - `genie stop` gracefully terminates and unloads `ai.gpustack.genie` via `launchctl bootout` and removes the plist so it does not restart on login. When no service is running, it exits with status `0`.
 - `genie ps` queries `launchd` and reports the service label, live state, PID, endpoint, autostart status, configured model, and log path.
 
@@ -78,9 +92,11 @@ All byte-size flags (`--kv-pool-bytes`, `--prefix-cache-hot-bytes`, `--prefix-ca
 | `--cached-state-format <fmt>` | follows `--kv-format` (`int8` when `--kv-format int8`, `exact` otherwise) | Prefix-cache Gated DeltaNet recurrent snapshot format: `exact` (`bf16`) or `int8` (block-32 `int8` + `bf16` scale). Explicitly passing this flag always overrides the derived default |
 | `--activation-format <fmt>` | `bf16` | Prefill intermediate activation precision: `bf16` (default: BF16 MLP intermediates + fused SwiGLU + shared half-activation conversion), `int8` (Metal 4 W4A8 activation path on Apple10+), or `fp32` (strict FP32 reference). Residual stream, RMSNorm reductions, and GDN states always stay `fp32` |
 | `--kv-pool-bytes <size>` | auto-sized | Explicit ceiling for the unified Metal physical KV page pool (`>= 1`; raw bytes or `k`/`m`/`g`/`t` suffix) |
-| `--concurrency <n>` | `8` | Maximum concurrent active and prefilling requests (`1..=8`); waiting queue capacity scales automatically (`max(16, concurrency * 4)`) |
+| `--concurrency <n>` | `8` | Maximum concurrent active and prefilling requests (`>= 1`, default `8`); waiting queue capacity scales automatically (`max(16, concurrency * 4)`) |
+| `--log-level <level>` | `info` | Server log verbosity: `error`, `warn`, `info` (default), or `debug` (env: `GENIE_LOG_LEVEL`). Controls both foreground `genie serve` startup/diagnostic verbosity and background `genie start` Apple Unified Logging emission (`error` → `OS_LOG_TYPE_ERROR`, `warn`/`info` → persisted `OS_LOG_TYPE_DEFAULT`, `debug` → `OS_LOG_TYPE_DEBUG`) |
 | `--no-ane-accelerate` | off | Disable the startup-calibrated Neural Engine prefill lane (Apple9+ auto-calibrated on dense Q4G64 models; pure GPU on Apple7/8 and sparse-MoE); see [Neural Engine Prefill](#neural-engine-prefill) |
 | `--no-expert-streaming` | off | Opt out of automatic UMA-aware NVMe MoE expert streaming and keep all routed experts resident in unified memory (`GENIE_NO_EXPERT_STREAMING=1`; cannot be combined with `GENIE_EXPERT_CACHE_BYTES`) |
+| `--no-async-schedule` | off | Disable asynchronous CPU/GPU/ANE pipeline scheduling across all overlap paths (1-step GPU lookahead double-buffered decode, ANE FFN co-prefill, background mid-GDN checkpoint assembly, background visual preprocessing / ViT tower prefetch, `Hy4-flash` background `EngramPrefetcher` workers, and mid-forward non-blocking command-buffer splits) and fall back to strict synchronous step-by-step execution (`GENIE_NO_ASYNC_SCHEDULE=1`) |
 | `--no-generation-config` | off | Skip the model's `generation_config.json` and use neutral sampling defaults |
 
 #### Flag Relationships & Local Desktop Tuning
@@ -89,7 +105,8 @@ Most local users only need a few coupled knobs; everything else is auto-sized at
 
 - **`--kv-format` ↔ `--cached-state-format` ↔ `--context`**: Setting `--kv-format int8` halves full-attention KV memory (`64 KiB` → `32 KiB/tok` on `Qwen3.8-27B`) and automatically selects `--cached-state-format int8` to halve Gated DeltaNet prefix snapshots (`~81 MiB` → `~40 MiB` per checkpoint). At `128k` context (`131072`), one `Qwen3.8-27B` session takes `4.0 GiB` of `int8` KV (`8.0 GiB` at `256k`).
 - **`--concurrency` ↔ GDN state memory**: Each concurrent slot reserves live `fp32` recurrent state on hybrid GDN models. For single-user coding agents, `--concurrency 2` frees unused slot reservations for desktop apps and prefix cache.
-- **`--prefix-cache-cold-dir` ↔ `--prefix-cache-disk-quota`**: In `genie serve` and `genie start`, the SSD Cold Tier is **on by default** at `~/.cache/genie/prefix-cache` with a `4g` per-model quota (pass `--prefix-cache-disk-quota 8g` for multiple long sessions, or `--no-prefix-cache-cold` to keep prefix caching in memory only). Each `(model, weights, layout, salt)` identity is automatically stored under its own digest subdirectory inside `--prefix-cache-cold-dir`, so disk accounting and eviction only affect that model configuration's cache. If you intentionally run two instances of the **exact same** model/layout/salt concurrently, give each a distinct `--prefix-cache-salt` or `--prefix-cache-cold-dir` (or pass `--no-prefix-cache-cold`).
+- **`--prefix-cache-cold-dir` ↔ `--prefix-cache-disk-quota`**: In `genie serve` and `genie start`, the SSD Cold Tier is **on by default across all supported architectures (`qwen3_5`, `inkling2_loop`, `hy_v4_flash`)** at `~/.cache/genie/prefix-cache` with a `4g` per-model quota (pass `--prefix-cache-disk-quota 8g` for multiple long sessions, or `--no-prefix-cache-cold` to keep prefix caching in memory only). Each `(model, weights, layout, salt)` identity is automatically stored under its own digest subdirectory inside `--prefix-cache-cold-dir`, so disk accounting, eviction, and restart recovery only affect that model configuration's cache. If you intentionally run two instances of the **exact same** model/layout/salt concurrently, give each a distinct `--prefix-cache-salt` or `--prefix-cache-cold-dir` (or pass `--no-prefix-cache-cold`).
+- **`--concurrency` ↔ Long-Context Memory Headroom**: `genie serve` defaults to `--concurrency 8`. Idle slots add negligible GPU compute overhead, but startup reserves per-slot GDN/SWA/lookup/capture buffers and memory-gate headroom proportional to `--concurrency`. On long-context (`96k`–`128k`) or tight-UMA Macs (16–64 GiB) running only 1–2 simultaneous agents, lower `--concurrency` (e.g. `--concurrency 1` or `2`) to expand `--context auto` and the adaptive hot prefix cache budget while reducing macOS memory pressure.
 - **`--temperature` ↔ Speculative Decoding**: Checkpoints that ship `temperature: 1.0` reduce DFlash2 acceptance rate and force full sampling; `--temperature 0.6 --top-p 0.95 --top-k 20` stabilizes code output and improves decode speed.
 - **Local macOS desktop rule of thumb** (minimum recommended: **16 GiB UMA**; coding agents benefit from `96k`–`128k` context to avoid frequent compaction):
   - **16 GiB Mac**: `Inkling-2-Mini` 4-bit via streamed MoE + `GENIE_EXPERT_CACHE_BYTES=4g` and `--kv-format int8 --context 96k --concurrency 1` (MoE expert streaming also engages automatically without setting the cap).
@@ -118,7 +135,7 @@ Precedence per field is: **request > launch override > `generation_config.json` 
 
 ### Speculative Decoding Flags
 
-When `<model>/speculator/config.json` (DFlash2) or `<model>/dfly/config.json` (`hy_v4_flash` bundled `DFly2`) exists inside the model directory, `genie serve` automatically attempts to load it (unless `--no-speculative` is passed) and logs a warning while falling back to baseline decode if loading fails or does not fit device memory. Passing an explicit `--speculative <directory>` overrides auto-discovery and fails fast on invalid paths. Both unquantized `DFlash2-BF16` checkpoints (selectively quantized on load to `Q4G64` with `*_conv`, `candidate_selector`, and norms preserved in `BF16`), `DFlash2-FP8` checkpoints, and bundled `DFly2` checkpoints are supported directly. Passing `--speculative-auto`, `--speculative-min-proposals`, `--speculative-max-proposals`, or `--speculative-lookup-window` without an explicit or auto-discovered drafter is rejected.
+When `<model>/speculator/config.json` (DFlash2) or `<model>/dfly/config.json` (`hy_v4_flash` bundled `DFly2`) exists inside the model directory, `genie serve` automatically attempts to load it (unless `--no-speculative` is passed) and logs a warning while falling back to baseline decode if loading fails or does not fit device memory. Passing an explicit `--speculative <directory>` overrides auto-discovery and fails fast on invalid paths. Both unquantized `DFlash2-BF16` checkpoints (selectively quantized on load to `Q4G64` with `*_conv`, `candidate_selector`, and norms preserved in `BF16`), `DFlash2-FP8` checkpoints, and bundled `DFly2` checkpoints are supported directly. Passing `--speculative-auto`, `--speculative-min-proposals`, or `--speculative-max-proposals` without an explicit or auto-discovered drafter is rejected; `--speculative-lookup-window` and `--no-speculative-lookup` work with both explicit and auto-discovered drafters (and are rejected only when combined with `--no-speculative`).
 
 | Flag | Default | Description |
 | --- | --- | --- |
@@ -127,8 +144,9 @@ When `<model>/speculator/config.json` (DFlash2) or `<model>/dfly/config.json` (`
 | `--no-speculative` | off | Disable `<model>/speculator/` and `<model>/dfly/` auto-discovery |
 | `--speculative-auto` | off (forced when drafter active) | Run bounded `Baseline -> Probe -> Decide` per-request policy instead of forcing speculation on every request |
 | `--speculative-min-proposals <n>` | `1` | Minimum proposals a walk must yield before keeping its block (`>= 1`) |
-| `--speculative-max-proposals <n>` | drafter `block_size - 1` | Maximum draft proposals verified per round (`>= min`, clamped to `block_size - 1`) |
-| `--speculative-lookup-window <n>` | `8` | Prompt-lookup fallback back-search window in tokens (`>= 1`) |
+| `--speculative-max-proposals <n>` | auto (Roofline + online acceptance) | Upper bound on draft proposals verified per round (`>= min`; omit for automatic Roofline-calibrated tree sizing; explicit values clamp to hardware tree cap `15` or linear-chain `block_size - 1`) |
+| `--speculative-lookup-window <n\|k>` | `131072` (`128k`) | Trailing-window suffix automaton (SAM) lookup capacity in tokens (`0` disables lookup; accepts `k`/`m` suffixes like `32k`, `64k`, `128k`; env: `GENIE_SPECULATIVE_LOOKUP_WINDOW`; deducted from `--context auto` UMA headroom) |
+| `--no-speculative-lookup` | off | Disable suffix automaton prompt-lookup completely (equivalent to `--speculative-lookup-window 0` with zero SAM allocation; env: `GENIE_NO_SPECULATIVE_LOOKUP=1`; conflicts with non-zero `--speculative-lookup-window`) |
 | `--speculative-confidence <f>` | unset (ungated) | Stop the draft walk early below this confidence |
 
 ### Hot Prefix Cache Flags
@@ -159,15 +177,25 @@ Non-CLI runtime environment variables are grouped by domain:
 | Domain | Variable | Effect |
 | --- | --- | --- |
 | `CACHE` | `GENIE_CACHE_DIR=<path>` | Override the cache directory (defaults to `$XDG_CACHE_HOME/genie` or `$HOME/.cache/genie`) |
+| `METAL` | `AGX_RELAX_CDM_CTXSTORE_TIMEOUT=<0\|1>` | Relax the Apple Silicon AGX compute context-store watchdog timeout for long-context prefill kernels. Genie defaults this to `1` internally before initializing Metal unless already set by the user (set `AGX_RELAX_CDM_CTXSTORE_TIMEOUT=0` to disable) |
 | `MOE` | `GENIE_EXPERT_CACHE_BYTES=<size>` | Synthetic byte cap (`4G`, `3500M`, `900MiB`, or raw bytes; all suffixes `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, `G`/`GB`/`GiB`, `T`/`TB`/`TiB` use binary multiples of 1024) on routed MoE expert slot pools + shared staging, forcing streamed mode below full residency |
 | `MOE` | `GENIE_MOE_STREAM_STATS=1` | Print per-forward and summary streamed-MoE hit/miss, wave, fence, staging-drain, and NVMe I/O statistics to stderr (`hy_v4_flash`) |
 | `IO` | `GENIE_IO_TRANSPORT=<mode>` | NVMe shard transport for streamed MoE experts: `auto` (default, prefers `MTLIOCommandQueue`), `metal`, or `pread` (`F_NOCACHE` + `F_RDAHEAD=0` fallback) |
 | `ANE` | `GENIE_ANE_SHARE=<n>` | Units of intermediate channels the ANE prefill lane takes, in whole blocks of 512; unset takes the default share |
+| `ANE` | `GENIE_ANE_FORCE=1` | Bypass the startup Roofline net-gain threshold and force ANE prefill calibration/enablement when eligible (`--no-ane-accelerate` still takes precedence) |
+| `PREFILL` | `GENIE_CPU_COPREFILL=<0\|1>` | Override CPU AMX co-prefill assistance for eligible wide-GEMM dense prefill blocks (`1`/`true`/`on` or `0`/`false`/`off`) |
 | `KERNEL` | `GENIE_KERNEL_DISABLE=<list>` | Comma-separated tokens (`fused_mlp`, `q4_decode_pair`, `gdn_decode_opt`, `skinny_qmm`, `multirow_attn`, `decode_batch`) to disable optional kernel or batched-decode paths for A/B benchmarks |
 | `SPEC` | `GENIE_SPEC_FORCE=1` | Forces the drafter memory-fit gate open for measurements (`--speculative` / `GENIE_SPECULATIVE` is still required) |
+| `SPEC` | `GENIE_SPEC_TREE=<0\|1>` | Enable/disable branching speculative tree drafting and verification (`1` by default; `0`/`false`/`off`/`no` forces linear chains) |
+| `SPEC` | `GENIE_SPEC_MAX_LANES=<n>` | Override maximum concurrent lanes verified per speculative batch cycle (`0` or `1` disables multi-lane speculative batching) |
+| `SPEC` | `GENIE_DFLASH_FULL_VOCAB=1` | Force full-vocabulary scoring in DFlash2 instead of adaptive vocabulary subsetting |
+| `SPEC` | `GENIE_INKLING_SPEC_TREE=<0\|1>` | Override branching speculative tree verification on `inkling2_loop` (`1` by default) |
+| `SPEC` | `GENIE_INKLING_SPEC_MAX_PROPOSALS=<n>` | Override default single-lane max drafted proposals on `inkling2_loop` when `--speculative-max-proposals` is unset |
+| `SPEC` | `GENIE_INKLING_SPEC_CUM_CONF=<f>` | Enable cumulative confidence gating (`> 0.0`) on `inkling2_loop` when `--speculative-confidence` is unset |
 | `SPEC` | `GENIE_SPEC_STATS=1` | Print per-request speculative decoding acceptance (`tau`), draft, and verify timing summaries to stderr (`hy_v4_flash`) |
 | `TRACE` | `GENIE_TRACE_PROBE` | When set, prints `genie-server: ttft <ms\|none>, total <ms>`, KV pool summary, and engine group scheduling trace on `serve`, or prompt/logit diagnostics on `generate` |
 | `TRACE` | `GENIE_TRACE_ATTRIBUTION=<spec>` | Write forward attribution records: `<path>` (single command buffer), `split:<path>` (family split), or `kernel:<path>` (per-kernel split) |
+| `HF` | `HF_TOKEN`, `HF_HOME`, `HF_HUB_CACHE`, `HF_ENDPOINT`, `HF_HUB_OFFLINE` | Standard Hugging Face Hub credentials, cache directory, mirror endpoint, and offline-mode settings used by `--model-hf` and `--speculative-hf` |
 
 `SIGINT` and `SIGTERM` stop accepting new connections, cancel active generations at the next token boundary, and shut down within `15s`.
 
@@ -339,6 +367,8 @@ genie generate --model-hf <owner/repo[/subdir][@rev]> --prompt <text> [--max-tok
 | `--speculative <directory>` | `<model>/speculator/` or `<model>/dfly/` if present | Explicit local drafter checkpoint directory (mutually exclusive with `--speculative-hf`) |
 | `--speculative-hf <owner/repo[/subdir][@rev]>` | unset | Download/reuse a drafter from Hugging Face Hub in the standard HF cache (env: `GENIE_SPECULATIVE_HF`) |
 | `--no-speculative` | off | Disable `<model>/speculator/` and `<model>/dfly/` auto-discovery |
+| `--speculative-lookup-window <n\|k>` | `131072` (`128k`) | Trailing-window suffix automaton (SAM) lookup capacity in tokens (`0` disables lookup; accepts `k`/`m` suffixes; env: `GENIE_SPECULATIVE_LOOKUP_WINDOW`) |
+| `--no-speculative-lookup` | off | Disable suffix automaton prompt-lookup completely (`GENIE_NO_SPECULATIVE_LOOKUP=1`) |
 | `--prompt <text>` | required | Raw text prompt to continue |
 | `--max-tokens <n>` | `32` | Tokens to generate (`>= 1`) |
 | `--context <n\|auto>` | `auto` (UMA-aware, 1024-aligned) | Token cache capacity (`>= 1`) or `auto` |
@@ -346,6 +376,7 @@ genie generate --model-hf <owner/repo[/subdir][@rev]> --prompt <text> [--max-tok
 | `--kv-pool-bytes <n>` | auto-sized | Explicit byte ceiling for the unified Metal physical KV page pool (`>= 1`) |
 | `--no-ane-accelerate` | off | Disable the startup-calibrated Neural Engine prefill lane below |
 | `--no-expert-streaming` | off | Opt out of automatic UMA-aware NVMe MoE expert streaming (`GENIE_NO_EXPERT_STREAMING=1`; cannot be combined with `GENIE_EXPERT_CACHE_BYTES`) |
+| `--no-async-schedule` | off | Disable asynchronous CPU/GPU/ANE pipeline overlap (ANE co-prefill, 1-step GPU lookahead, background `EngramPrefetcher`, and mid-forward non-blocking command-buffer splits) and run strict synchronous step-by-step execution (`GENIE_NO_ASYNC_SCHEDULE=1`) |
 | `--image <path>` | none | PNG, JPEG, or WebP file (repeatable, max 16 images) |
 | `--frames <directory>` | none | Directory of same-sized image frames sorted by filename byte order at 2 fps (repeatable) |
 

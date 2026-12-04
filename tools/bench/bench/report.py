@@ -72,13 +72,14 @@ def _compute_row_agreements(results: list[dict]) -> list[str]:
         if not ref_prefix:
             continue
 
+        ref_norm = ref_prefix.lstrip()
         for idx in indices:
-            pref = str(results[idx].get("metrics", {}).get("decode_greedy_prefix", ""))
+            pref = str(results[idx].get("metrics", {}).get("decode_greedy_prefix", "")).lstrip()
             if not pref:
                 out[idx] = "—"
                 continue
-            limit = min(len(ref_prefix), len(pref))
-            matched = sum(1 for a, b in zip(ref_prefix[:limit], pref[:limit]) if a == b)
+            limit = min(len(ref_norm), len(pref))
+            matched = sum(1 for a, b in zip(ref_norm[:limit], pref[:limit]) if a == b)
             pct = 100.0 * matched / limit if limit else 0.0
             out[idx] = f"{pct:.1f}%"
 
@@ -120,7 +121,7 @@ def compute_dflash2_comparisons(results: list[dict]) -> list[dict]:
 
         baseline_row = next((r for r in rows if r.get("variant", "baseline") == "baseline"), None)
         dflash2_row = next(
-            (r for r in rows if r.get("variant") in ("dflash2", "dfly2", "dflash2 (always-on)")),
+            (r for r in rows if r.get("variant") in ("dflash2", "dfly2", "mtp", "dflash2 (always-on)")),
             None,
         )
         bundled_row = next((r for r in rows if r.get("variant") == "bundled-speculator"), None)
@@ -225,6 +226,19 @@ def _normalize_concurrencies(concurrency: int | tuple[int, ...] | list[int]) -> 
     return tuple(int(c) for c in concurrency)
 
 
+def _compute_e2e_latency_s(metrics: dict, prefill_lengths: tuple[int, ...]) -> float | None:
+    """Derived 2048-in + 256-out end-to-end latency in seconds (`2048 / prefill_2048 + 256 / decode`)."""
+
+    decode = metrics.get("decode_tok_s")
+    if decode is None or float(decode) <= 0:
+        return None
+    target_len = 2048 if 2048 in prefill_lengths else (prefill_lengths[-1] if prefill_lengths else 2048)
+    prefill = metrics.get(f"prefill_{target_len}_tok_s")
+    if prefill is None or float(prefill) <= 0:
+        return None
+    return (float(target_len) / float(prefill)) + (256.0 / float(decode))
+
+
 def _render_model_table(
     results: list[dict],
     prefill_lengths: tuple[int, ...],
@@ -237,12 +251,12 @@ def _render_model_table(
     }
 
     lines = [
-        "| Engine | Mode | Version / SHA | "
+        "| Engine | Mode | Version / SHA | E2E Latency (s) | "
         + " | ".join(f"Prefill {n} (tok/s / TTFT)" for n in prefill_lengths)
-        + " | Decode (tok/s) | DFlash2 Speedup | Cached TTFT | "
-        + " | ".join(f"{c}× Concurrent (tok/s)" for c in concurrencies)
+        + " | Decode 1× (tok/s) | DFlash2 Speedup | Cached TTFT | "
+        + " | ".join(f"Decode {c}× (tok/s)" for c in concurrencies)
         + " | Peak RSS | Greedy Match |",
-        "| --- | --- | --- | "
+        "| --- | --- | --- | ---: | "
         + " | ".join("---:" for _ in prefill_lengths)
         + " | ---: | ---: | ---: | "
         + " | ".join("---:" for _ in concurrencies)
@@ -252,6 +266,8 @@ def _render_model_table(
     skipped_notes: list[str] = []
     for row, match in zip(results, agreements):
         m = row.get("metrics", {})
+        e2e_s = _compute_e2e_latency_s(m, prefill_lengths)
+        e2e_cell = f"{e2e_s:.2f} s" if e2e_s is not None else "—"
         prefill_cells = []
         for n in prefill_lengths:
             rate = m.get(f"prefill_{n}_tok_s")
@@ -271,7 +287,7 @@ def _render_model_table(
             speedup_str = _format_speedup_cell(comp["decode_speedup_x"], comp["decode_speedup_pct"])
 
         lines.append(
-            f"| {label} | {mode} | `{ver}` | "
+            f"| {label} | {mode} | `{ver}` | {e2e_cell} | "
             + " | ".join(prefill_cells)
             + f" | {_fmt(m.get('decode_tok_s'))}"
             + f" | {speedup_str}"
@@ -361,11 +377,11 @@ def _render_vision_table(
     ]
     aligns = ["---", "---", "---", "---:", "---:", "---:"]
     for c in concurrencies:
-        cols.append(f"{c}× Cold (p50 TTFT / agg tok/s / wall)")
+        cols.append(f"Cold {c}× (p50 TTFT / agg tok/s / wall)")
         aligns.append("---:")
     if has_reuse_conc:
         for c in concurrencies:
-            cols.append(f"{c}× Reuse (p50 TTFT / agg tok/s)")
+            cols.append(f"Reuse {c}× (p50 TTFT / agg tok/s)")
             aligns.append("---:")
     cols.append("Peak RSS")
     aligns.append("---:")
@@ -425,8 +441,8 @@ def _render_vision_table(
 def _render_multiturn_table(results: list[dict]) -> list[str]:
     sims = (0, 20, 50, 80)
     lines = [
-        "| Engine | Mode | 0% Cold (1× / 8× tok/s) | 20% Sim (1× / 8× tok/s) "
-        "| 50% Sim (1× / 8× tok/s) | 80% Sim (1× / 8× tok/s) | 80% 8× Wall | Peak RSS |",
+        "| Engine | Mode | Multi-Turn 0% (1× / 8× tok/s) | Multi-Turn 20% (1× / 8× tok/s) "
+        "| Multi-Turn 50% (1× / 8× tok/s) | Multi-Turn 80% (1× / 8× tok/s) | 80% 8× Wall | Peak RSS |",
         "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for row in results:
@@ -468,8 +484,8 @@ def _has_agentx_metrics(results: list[dict]) -> bool:
 
 def _render_agentx_table(results: list[dict]) -> list[str]:
     lines = [
-        "| Engine | Mode | Dataset | Duration / Conc | Requests (Err) | TTFT p50 / p90 (ms) | ITL p50 / p90 (ms) | Output (tok/s) | Per-User (tok/s) | Cache Hit | Valid |",
-        "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+        "| Engine | Mode | TTFT p50 / p90 (ms) | ITL p50 / p90 (ms) | Per-User (tok/s) | Output (tok/s) | Cache Hit | Requests (Err) | Dataset | Duration / Conc | Valid |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |",
     ]
     for row in results:
         m = row.get("metrics") or {}
@@ -500,11 +516,12 @@ def _render_agentx_table(results: list[dict]) -> list[str]:
         cache_hit = f"{float(cache_pct):.1f}%" if cache_pct is not None else "—"
         valid = "yes" if m.get("agentx_submission_valid") else "probe (<900s)"
         lines.append(
-            f"| {_row_label(row)} | {_row_mode(row)} | `{dataset}` | {dur_conc} "
-            f"| {req_cell} | {ttft_cell} | {itl_cell} "
-            f"| {_fmt(m.get('agentx_output_tok_s'))} "
+            f"| {_row_label(row)} | {_row_mode(row)} "
+            f"| {ttft_cell} | {itl_cell} "
             f"| {_fmt(m.get('agentx_per_user_tok_s'))} "
-            f"| {cache_hit} | {valid} |"
+            f"| {_fmt(m.get('agentx_output_tok_s'))} "
+            f"| {cache_hit} | {req_cell} "
+            f"| `{dataset}` | {dur_conc} | {valid} |"
         )
     return lines
 

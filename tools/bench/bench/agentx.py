@@ -61,6 +61,10 @@ def build_agentx_command(
     concurrency: int = DEFAULT_AGENTX_CONCURRENCY,
     max_context_length: int | None = None,
     warmup_requests_per_lane: int | None = None,
+    temperature: float | None = None,
+    top_p: float | None = None,
+    top_k: int | None = None,
+    seed: int | None = None,
 ) -> list[str]:
     """Build an `agentx profile --scenario agentx` command.
 
@@ -94,6 +98,18 @@ def build_agentx_command(
     ]
     if max_context_length is not None and max_context_length > 0:
         cmd.extend(["--max-context-length", str(max_context_length)])
+    extra_inputs: dict[str, float | int] = {}
+    if temperature is not None:
+        extra_inputs["temperature"] = float(temperature)
+    if top_p is not None:
+        extra_inputs["top_p"] = float(top_p)
+    if top_k is not None:
+        extra_inputs["top_k"] = int(top_k)
+    if seed is not None:
+        extra_inputs["seed"] = int(seed)
+        cmd.extend(["--random-seed", str(int(seed))])
+    if extra_inputs:
+        cmd.extend(["--extra-inputs", json.dumps(extra_inputs, separators=(",", ":"))])
     if duration_s < OFFICIAL_AGENTX_MIN_DURATION_S:
         cmd.append("--unsafe-override")
         effective_warmup = (
@@ -257,6 +273,10 @@ def run_agentx_suite(
     max_context_length: int | None = None,
     explicit_bin: Path | None = None,
     sample_rss_fn: Callable[[], int] | None = None,
+    temperature: float | None = None,
+    top_p: float | None = None,
+    top_k: int | None = None,
+    seed: int | None = None,
 ) -> tuple[dict[str, float | int | str | bool], int]:
     """Run InferenceX AgentX against a live OpenAI-compatible server and parse artifacts."""
 
@@ -273,23 +293,54 @@ def run_agentx_suite(
         duration_s=duration_s,
         concurrency=concurrency,
         max_context_length=max_context_length,
+        temperature=temperature,
+        top_p=top_p,
+        top_k=top_k,
+        seed=seed,
     )
     log_path = artifact_dir / "agentx.log"
     print(f"[bench] [agentx] $ {' '.join(cmd)}")
 
     env = dict(os.environ)
     env.setdefault("TOKENIZERS_PARALLELISM", "false")
+    env.setdefault("AIPERF_DATASET_WEKA_PARALLEL_WORKERS", "0")
 
     peak_rss_kib = 0
-    with log_path.open("w", encoding="utf-8") as log_file:
-        proc = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT, env=env)
-        while proc.poll() is None:
+    max_attempts = 40
+    returncode = 1
+    for attempt in range(1, max_attempts + 1):
+        if attempt > 1:
+            for child in list(artifact_dir.iterdir()):
+                if child.is_dir():
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    child.unlink(missing_ok=True)
+            time.sleep(0.5 + 0.35 * (attempt % 5))
+        with log_path.open("w", encoding="utf-8") as log_file:
+            proc = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT, env=env)
+            while proc.poll() is None:
+                if sample_rss_fn is not None:
+                    peak_rss_kib = max(peak_rss_kib, sample_rss_fn())
+                time.sleep(1.0)
             if sample_rss_fn is not None:
                 peak_rss_kib = max(peak_rss_kib, sample_rss_fn())
-            time.sleep(1.0)
-        if sample_rss_fn is not None:
-            peak_rss_kib = max(peak_rss_kib, sample_rss_fn())
-        returncode = proc.returncode
+            returncode = proc.returncode
+        if returncode == 0:
+            break
+        aiperf_log = artifact_dir / "logs" / "aiperf.log"
+        if (
+            attempt < max_attempts
+            and aiperf_log.is_file()
+            and "has no attribute '_conversation_cache'"
+            in aiperf_log.read_text(encoding="utf-8", errors="replace")
+        ):
+            print(
+                f"[bench] [agentx] retrying after transient AIPerf Worker startup race "
+                f"(attempt {attempt}/{max_attempts})..."
+            )
+            time.sleep(0.5)
+            continue
+        break
 
     if returncode != 0:
         tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]

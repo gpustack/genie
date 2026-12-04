@@ -62,7 +62,7 @@ Relates #
 <!-- Confirm verification steps performed locally: -->
 - [ ] `make lint` passed cleanly
 - [ ] `make test cpu` / `make test` passed cleanly
-- [ ] `make verify` and `make verify gate` passed cleanly (required for Metal kernel changes)
+- [ ] `make verify` and `make verify negative-control` passed cleanly (required for Metal kernel changes)
 - [ ] `make lint commits <base>` passed cleanly (Conventional Commits, <= 72 char body lines, DCO `Signed-off-by`)
 
 #### Does this PR introduce a user-facing change?

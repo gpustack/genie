@@ -309,6 +309,58 @@ def is_strata_ready(dest: Path, filename: str) -> bool:
     return target.is_file() and target.stat().st_size > 0
 
 
+def _ensure_strata_tokenizer_files(
+    config: BenchConfig,
+    model: ModelSpec,
+    dest: Path,
+    *,
+    allow_download: bool = False,
+) -> None:
+    """Ensure companion `tokenizer.json` and `chat_template.jinja` sit beside a `.strata` pack.
+
+    Strata's `server.py` auto-builds `tokenizer/vocab.json` from companion HF files when a
+    `.strata` pack omits an embedded `tokenizer_json` blob (e.g. `Inkling-2-Mini-SQ-20.strata`).
+    """
+
+    if config.dry_run or (dest / "tokenizer" / "vocab.json").is_file():
+        return
+    required = ("tokenizer.json", "chat_template.jinja")
+    if all((dest / name).is_file() for name in required):
+        return
+
+    dest.mkdir(parents=True, exist_ok=True)
+    search_dirs: list[Path] = []
+    for fmt in ("mlx", "mlx-q4-dynamic"):
+        cand = config.paths.model_format_dir(fmt, model.key)
+        if cand.is_dir():
+            search_dirs.append(cand)
+    for override in config.model_overrides.values():
+        p = Path(override).expanduser()
+        if p.is_dir():
+            search_dirs.append(p)
+    if model.mlx_repo:
+        search_dirs.extend(_hf_snapshot_candidates(model.mlx_repo))
+
+    for name in required:
+        dst = dest / name
+        if dst.is_file():
+            continue
+        for src_dir in search_dirs:
+            src = src_dir / name
+            if src.is_file():
+                shutil.copy2(src, dst)
+                break
+
+    missing = [name for name in required if not (dest / name).is_file()]
+    if allow_download and missing and model.mlx_repo:
+        cli = _hf_cli(dry_run=config.dry_run)
+        if cli is not None:
+            _run(
+                [*cli, model.mlx_repo, *missing, "--local-dir", str(dest)],
+                dry_run=config.dry_run,
+            )
+
+
 def ensure_strata(config: BenchConfig, model: ModelSpec) -> Path | None:
     """Download or reuse the model's proprietary `.strata` pack under `$BENCH_HOME/models/<model>/strata/`."""
 
@@ -319,6 +371,7 @@ def ensure_strata(config: BenchConfig, model: ModelSpec) -> Path | None:
     target = dest / model.strata_file
     if is_strata_ready(dest, model.strata_file):
         print(f"[models] reuse cached strata pack: {target}")
+        _ensure_strata_tokenizer_files(config, model, dest, allow_download=False)
         return target
 
     for snap in _hf_snapshot_candidates(model.strata_repo):
@@ -326,6 +379,7 @@ def ensure_strata(config: BenchConfig, model: ModelSpec) -> Path | None:
             _link_hf_snapshot(dest, snap, dry_run=config.dry_run)
             snap_file = snap / model.strata_file
             print(f"[models] reuse cached strata pack from HF Hub cache: {snap_file}")
+            _ensure_strata_tokenizer_files(config, model, dest, allow_download=False)
             return snap_file
 
     cli = _hf_cli(dry_run=config.dry_run)
@@ -344,6 +398,7 @@ def ensure_strata(config: BenchConfig, model: ModelSpec) -> Path | None:
         if not is_strata_ready(dest, model.strata_file):
             raise RuntimeError(f"strata download completed but {target} is missing or empty")
         _write_marker(dest, {"format": "strata", "repo": model.strata_repo, "file": model.strata_file})
+        _ensure_strata_tokenizer_files(config, model, dest, allow_download=True)
     return target
 
 
@@ -608,6 +663,9 @@ def prepare_drafts(
 
         repo_meta = ENGINE_REPOS[engine]
         mode = repo_meta.dflash2_mode
+        if engine == "omlx" and config.omlx_spec_method == "mtp":
+            resolved[engine] = None
+            continue
         needs_draft = mode == "always-on" or (
             mode == "toggleable" and config.speculative_mode in ("on", "both")
         )
