@@ -22,7 +22,9 @@
 //! transient bytes are released only once those bytes are gone.
 
 use cache::admission::{Admission, AdmissionError, PeakRequest, Reservation, SessionId};
-use cache::cold::{ColdConfig, ColdError, ColdEvent, ColdRestore, ColdTier};
+use cache::cold::{
+    ColdConfig, ColdError, ColdEvent, ColdRestore, ColdTier, EvictionPolicy, NamespaceDigest,
+};
 use cache::evict::{GcReport, Stats};
 use cache::fence::Fence;
 use cache::page::{Page, PageBacking, PageRef};
@@ -1479,6 +1481,9 @@ impl PrefixCache {
                     return;
                 }
                 state.persisted.remove(&fingerprint);
+            }
+            if state.tier.has_record_at_or_deeper(&cold_ns, tokens.len()) {
+                return;
             }
         }
         let matched = self.cache.match_prefix(&ns, &tokens, access_ms);
@@ -3117,6 +3122,35 @@ impl PrefixCache {
         )
     }
 
+    fn hot_cold_depths(
+        cache: &CacheTree,
+        tracked_entries: &[TrackedPrefixEntry],
+    ) -> HashMap<NamespaceDigest, usize> {
+        let mut depths: HashMap<NamespaceDigest, usize> = HashMap::new();
+        for entry in tracked_entries {
+            if entry.tokens.len() < cache::cold::MIN_RESTORE_TOKENS {
+                continue;
+            }
+            let live_depth = cache
+                .match_depth_hint(&entry.namespace, &entry.tokens)
+                .min(entry.tokens.len());
+            if live_depth < cache::cold::MIN_RESTORE_TOKENS {
+                continue;
+            }
+            let cold_ns = cold_record_namespace(
+                &entry.namespace,
+                &entry.tokens,
+                cache::cold::MIN_RESTORE_TOKENS,
+            );
+            let digest = NamespaceDigest::of(&cold_ns);
+            depths
+                .entry(digest)
+                .and_modify(|max_depth| *max_depth = (*max_depth).max(live_depth))
+                .or_insert(live_depth);
+        }
+        depths
+    }
+
     fn submit_restore_point_to_cold(
         &mut self,
         namespace: &Namespace,
@@ -3151,6 +3185,23 @@ impl PrefixCache {
             state.persisted.remove(&fingerprint);
         }
 
+        // Depth-monotonicity guard: never clobber a deeper published or
+        // in-flight cold record in the same namespace with a shallower backup
+        // (for example when a shallower ancestor leaf is evicted after a
+        // deeper descendant already spilled to SSD). Hot-resident explicit
+        // persists still allow same-depth sibling updates with a distinct
+        // full-prefix fingerprint while blocking strictly deeper records.
+        let min_blocking_depth = if hot_resident {
+            depth.checked_add(1)
+        } else {
+            Some(depth)
+        };
+        if min_blocking_depth
+            .is_some_and(|min_depth| state.tier.has_record_at_or_deeper(&cold_ns, min_depth))
+        {
+            return Ok(());
+        }
+
         let point = cache::cold::RestorePoint::new(
             &cold_ns,
             matched_tokens,
@@ -3160,32 +3211,6 @@ impl PrefixCache {
             grid,
         )?;
         let demand = point.disk_demand();
-        let quota = state.tier.config().disk_quota().unwrap_or(0);
-        let committed = state
-            .tier
-            .disk_bytes()
-            .saturating_add(state.tier.reserved_bytes());
-        let free_quota = quota.saturating_sub(committed);
-        let cold_digest = cache::cold::NamespaceDigest::of(&cold_ns);
-        let same_ns_in_flight = state
-            .in_flight_writes
-            .values()
-            .any(|fp| fp.digest == cold_digest);
-        // Existing shallower on-disk record in the SAME conversation namespace.
-        // When evicting same-namespace shallower records alone frees enough
-        // quota for `demand` (touching zero other sessions), allow the deeper
-        // snapshot to supersede its shallower disk ancestor cleanly.
-        let same_ns_reclaimable = if !same_ns_in_flight && depth > 0 {
-            state
-                .tier
-                .adopt_candidate_bytes(&cold_ns, depth - 1)
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        let same_ns_evict_fits = demand <= quota
-            && same_ns_reclaimable > 0
-            && free_quota.saturating_add(same_ns_reclaimable) >= demand;
         let has_recent_same_ns_record = state
             .tier
             .adopt_candidate_bytes_deeper(
@@ -3201,32 +3226,64 @@ impl PrefixCache {
                 .is_some();
 
         // When `disk_quota` is full:
-        // 1. If evicting older same-namespace records alone covers `demand`
-        //    (and either we are spilling on hot eviction or the conversation
-        //    grew meaningfully), supersede the shallower same-lineage record
-        //    via `reserve_evicting_for(demand, Some(&cold_ns))`.
-        // 2. Otherwise, if the prefix is still `hot_resident` and already has a
-        //    recent or `> depth / 2` cold record, skip evicting a *different*
-        //    session's cold records.
-        // 3. Otherwise (e.g. `hot_resident == false` eviction spillover or no
-        //    adequate cold backup), evict same-namespace first then LRU cold.
+        // 1. If `hot_resident == true` and we already have a recent or
+        //    `> depth / 2` backup on SSD, never evict another session — only
+        //    supersede our own shallower record when it fits on its own and
+        //    growth warrants it.
+        // 2. If `hot_resident == true` with no adequate SSD backup, allow
+        //    evicting our own stale records or other sessions' hot-redundant
+        //    SSD copies, NEVER cold-only records belonging to evicted sessions.
+        // 3. If `hot_resident == false` (hot-eviction spillover), evict own
+        //    shallower records first, then other hot-resident sessions'
+        //    redundant SSD copies, and only fall back to LRU cold-only records
+        //    when still required.
         let reservation = match state.tier.reserve(demand) {
             Ok(reservation) => reservation,
-            Err(ColdError::QuotaExceeded { .. })
-                if same_ns_evict_fits
-                    && (!hot_resident
-                        || depth <= COLD_INCREMENTAL_REFRESH_STRIDE_TOKENS
-                        || !has_recent_same_ns_record) =>
-            {
-                state.tier.reserve_evicting_for(demand, Some(&cold_ns))?
-            }
-            Err(ColdError::QuotaExceeded { .. })
-                if hot_resident && (has_recent_same_ns_record || has_half_depth_same_ns_record) =>
-            {
-                return Ok(());
+            Err(ColdError::QuotaExceeded { .. }) if hot_resident => {
+                if has_recent_same_ns_record || has_half_depth_same_ns_record {
+                    if depth > COLD_INCREMENTAL_REFRESH_STRIDE_TOKENS && has_recent_same_ns_record {
+                        return Ok(());
+                    }
+                    let same_ns_only = EvictionPolicy {
+                        prefer_namespace: Some(&cold_ns),
+                        hot_depths: None,
+                        allow_cold_only_eviction: false,
+                    };
+                    match state
+                        .tier
+                        .reserve_evicting_with_policy(demand, same_ns_only)
+                    {
+                        Ok(reservation) => reservation,
+                        Err(ColdError::QuotaExceeded { .. }) => return Ok(()),
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    let hot_depths = Self::hot_cold_depths(&self.cache, &self.tracked_entries);
+                    let protect_cold_only = EvictionPolicy {
+                        prefer_namespace: Some(&cold_ns),
+                        hot_depths: Some(&hot_depths),
+                        allow_cold_only_eviction: false,
+                    };
+                    match state
+                        .tier
+                        .reserve_evicting_with_policy(demand, protect_cold_only)
+                    {
+                        Ok(reservation) => reservation,
+                        Err(ColdError::QuotaExceeded { .. }) => return Ok(()),
+                        Err(error) => return Err(error),
+                    }
+                }
             }
             Err(ColdError::QuotaExceeded { .. }) => {
-                state.tier.reserve_evicting_for(demand, Some(&cold_ns))?
+                let hot_depths = Self::hot_cold_depths(&self.cache, &self.tracked_entries);
+                let spill_policy = EvictionPolicy {
+                    prefer_namespace: Some(&cold_ns),
+                    hot_depths: Some(&hot_depths),
+                    allow_cold_only_eviction: true,
+                };
+                state
+                    .tier
+                    .reserve_evicting_with_policy(demand, spill_policy)?
             }
             Err(error) => return Err(error),
         };
@@ -5650,6 +5707,293 @@ mod tests {
         };
         assert_eq!(resolved.matched_tokens(), depth);
         assert_eq!(resolved.snapshot_depth(), Some(depth));
+
+        cache.shutdown_cold();
+        let _ = std::fs::remove_dir_all(&cold_dir);
+    }
+
+    #[test]
+    fn hot_resident_persist_protects_cold_only_victim_and_shallow_eviction_preserves_deeper_backup()
+    {
+        let cold_dir = std::env::temp_dir().join(format!(
+            "engine-cold-spill-protect-e2e-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cold_dir);
+        std::fs::create_dir_all(&cold_dir).expect("cold dir");
+
+        let text = fixture();
+        let page_size = 32usize;
+        let max_tokens = 4_096usize;
+        let layout = StateLayout::new(&text, max_tokens, page_size).expect("legal layout");
+        let page_bytes = layout.page_bytes();
+        let snap_bytes = layout.snapshot_bytes();
+
+        // Two distinct multi-turn sessions mirroring the 102K + 75K contention
+        // under tight hot RAM (~1.3 sessions) and tight SSD quota (~1.2 sessions):
+        // - Session 1 starts at 2048 (64p), grows to 3072 (96p), then 3328 (104p).
+        // - Session 2 starts at 2048 (64p) and grows to 2560 (80p) before being
+        //   evicted from hot RAM by Session 1.
+        let s1_base_depth = cache::cold::MIN_RESTORE_TOKENS; // 2048 = 64p
+        let s1_grow1_depth = 3_072usize; // 96p
+        let s1_grow2_depth = 3_328usize; // 104p
+        let s2_anc_depth = cache::cold::MIN_RESTORE_TOKENS; // 2048 = 64p
+        let s2_deep_depth = 2_560usize; // 80p
+
+        let s1_grow2: Vec<u32> = (10_000..10_000 + s1_grow2_depth as u32).collect();
+        let s1_grow1 = s1_grow2[..s1_grow1_depth].to_vec();
+        let s1_base = s1_grow2[..s1_base_depth].to_vec();
+
+        let s2_deep: Vec<u32> = (60_000..60_000 + s2_deep_depth as u32).collect();
+        let s2_anc = s2_deep[..s2_anc_depth].to_vec();
+
+        let make_pages = |seed: u64, count: usize, fill: u8| -> Vec<PageRef> {
+            (0..count)
+                .map(|idx| {
+                    Page::new(
+                        seed + idx as u64,
+                        vec![fill.wrapping_add(idx as u8); page_bytes],
+                    )
+                })
+                .collect()
+        };
+        let make_snap = |d: usize, fill: u8| {
+            cache::restore::Snapshot::complete(
+                d,
+                CacheGatedDelta {
+                    convolution: vec![fill; 3 * 1536],
+                    recurrent: vec![fill.wrapping_add(1); 3 * 2048],
+                },
+            )
+        };
+
+        // Hot budget holds Session 1 base (64p) + Session 2 deep (80p) = 144p + 3 snaps
+        // cleanly (~1.35 sessions), but CANNOT hold Session 1 grow1 (96p) + Session 2
+        // (80p) = 176p, nor Session 1 grow1 (96p) + Session 2 ancestor (64p) = 160p,
+        // forcing Stage 4 eviction of BOTH `s2_deep` AND `s2_anc`!
+        let hot_bytes = ((152 * page_bytes + 4 * snap_bytes) as u64).max(store_bytes(&layout));
+        assert!(
+            ((64 + 80) * page_bytes + 3 * snap_bytes) as u64 <= hot_bytes,
+            "hot budget must hold initial Session 1 + Session 2"
+        );
+        assert!(
+            ((96 + 64) * page_bytes) as u64 > hot_bytes,
+            "hot budget must force full eviction of Session 2 (deep leaf + shallow ancestor)"
+        );
+
+        // Compute exact ColdTier disk demands and size SSD quota to ~1.2 sessions:
+        // fits one full session (`s1_grow2` OR `s2_deep`), NOT both simultaneously.
+        let ns_probe = facts().namespace(&layout, "genie");
+        let s1_cold_ns =
+            super::cold_record_namespace(&ns_probe, &s1_grow2, cache::cold::MIN_RESTORE_TOKENS);
+        let s2_cold_ns =
+            super::cold_record_namespace(&ns_probe, &s2_deep, cache::cold::MIN_RESTORE_TOKENS);
+        let s1_grow2_demand = cache::cold::RestorePoint::disk_demand_of(
+            &s1_cold_ns,
+            s1_grow2_depth,
+            &make_pages(1_000, s1_grow2_depth / page_size, 0x10),
+            Some(&make_snap(s1_grow2_depth, 0x13)),
+        );
+        let s2_deep_demand = cache::cold::RestorePoint::disk_demand_of(
+            &s2_cold_ns,
+            s2_deep_depth,
+            &make_pages(5_000, s2_deep_depth / page_size, 0x50),
+            Some(&make_snap(s2_deep_depth, 0x52)),
+        );
+        let disk_quota = s1_grow2_demand + s2_deep_demand / 2;
+        assert!(disk_quota > s1_grow2_demand && disk_quota > s2_deep_demand);
+        assert!(
+            s1_grow2_demand + s2_deep_demand > disk_quota,
+            "SSD quota must NOT hold Session 1 (grow2) and Session 2 (deep) simultaneously"
+        );
+
+        let config = PrefixCacheConfig {
+            page_size,
+            gdn_chunk: 1,
+            hot_bytes,
+            ttl_ms: 60_000,
+            admission_total_bytes: hot_bytes * 4,
+            admission_session_bytes: hot_bytes * 4,
+            salt: "genie".to_string(),
+            cold_dir: None,
+            cold_disk_quota: None,
+        };
+        let cold = super::ColdCacheConfig {
+            root: cold_dir.clone(),
+            disk_quota,
+        };
+        let mut cache =
+            PrefixCache::new_with_cold(&config, &facts(), &text, max_tokens, Some(&cold))
+                .expect("cache");
+        let ns = cache.derive_namespace("genie");
+
+        // 1. Prime Session 1 (2048) in hot RAM and persist its redundant copy to SSD.
+        cache
+            .store(
+                &ns,
+                &s1_base,
+                &make_pages(1_000, s1_base_depth / page_size, 0x10),
+                Some(make_snap(s1_base_depth, 0x11)),
+                100,
+            )
+            .expect("store s1 base");
+        cache
+            .persist_to_cold(&ns, &s1_base, 100)
+            .expect("persist s1 base");
+        for _ in 0..400 {
+            cache.poll_cold(100);
+            if cache.cold_counters().persisted >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(cache.cold_counters().persisted, 1);
+
+        // 2. Prime Session 2 ancestor (2048) then deeper leaf (2560) in hot RAM.
+        cache
+            .store(
+                &ns,
+                &s2_anc,
+                &make_pages(5_000, s2_anc_depth / page_size, 0x50),
+                Some(make_snap(s2_anc_depth, 0x51)),
+                200,
+            )
+            .expect("store s2 anc");
+        cache
+            .store(
+                &ns,
+                &s2_deep,
+                &make_pages(5_000, s2_deep_depth / page_size, 0x50),
+                Some(make_snap(s2_deep_depth, 0x52)),
+                250,
+            )
+            .expect("store s2 deep");
+        assert_eq!(cache.match_depth_hint(&ns, &s1_base), s1_base_depth);
+        assert_eq!(cache.match_depth_hint(&ns, &s2_deep), s2_deep_depth);
+
+        // 3. Session 1 grows to 3072 -> overflows `hot_bytes` and evicts Session 2
+        //    (first `s2_deep` = 2560, which spills to SSD and evicts hot-redundant
+        //    `s1_base`; then `s2_anc` = 2048, which MUST NOT clobber 2560 on SSD!).
+        cache
+            .store(
+                &ns,
+                &s1_grow1,
+                &make_pages(1_000, s1_grow1_depth / page_size, 0x10),
+                Some(make_snap(s1_grow1_depth, 0x12)),
+                300,
+            )
+            .expect("store s1 grow1 evicting s2");
+        for _ in 0..400 {
+            cache.poll_cold(300);
+            if cache.cold_counters().persisted >= 2 && cache.cold_reserved_bytes() == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            cache.match_depth_hint(&ns, &s2_deep),
+            0,
+            "Session 2 must be fully evicted from hot RAM"
+        );
+        assert_eq!(
+            cache.match_depth_hint(&ns, &s1_grow1),
+            s1_grow1_depth,
+            "Session 1 must remain hot in RAM"
+        );
+        assert_eq!(
+            cache.cold_counters().persisted,
+            2,
+            "only Session 2 deep leaf (2560) should spill; shallower 2048 ancestor must be skipped"
+        );
+
+        // 4. Session 1 (`hot_resident = true`, currently has NO record on SSD!) grows
+        //    to 3328 and calls `persist_to_cold` -> MUST NOT evict cold-only Session 2!
+        let evicted_before_s1_persist = cache.cold_counters().evicted;
+        let persisted_before_s1_persist = cache.cold_counters().persisted;
+        cache
+            .store(
+                &ns,
+                &s1_grow2,
+                &make_pages(1_000, s1_grow2_depth / page_size, 0x10),
+                Some(make_snap(s1_grow2_depth, 0x13)),
+                400,
+            )
+            .expect("store s1 grow2");
+        cache
+            .persist_to_cold(&ns, &s1_grow2, 400)
+            .expect("hot-resident persist must skip cleanly when only cold-only records remain");
+        for _ in 0..30 {
+            cache.poll_cold(400);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            cache.cold_counters().evicted,
+            evicted_before_s1_persist,
+            "hot-resident Session 1 persist must NOT evict cold-only Session 2 from SSD"
+        );
+        assert_eq!(
+            cache.cold_counters().persisted,
+            persisted_before_s1_persist,
+            "hot-resident Session 1 must not write over cold-only Session 2 under tight quota"
+        );
+
+        // 5. Direct shallower spill of Session 2 ancestor (2048) must also be ignored
+        //    so deeper 2560 backup on SSD is never clobbered.
+        cache
+            .persist_direct_to_cold(
+                &ns,
+                &s2_anc,
+                &make_pages(5_000, s2_anc_depth / page_size, 0x50),
+                Some(make_snap(s2_anc_depth, 0x51)),
+                450,
+            )
+            .expect("shallower direct spill skipped by depth-monotonicity guard");
+        for _ in 0..30 {
+            cache.poll_cold(450);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(cache.cold_counters().persisted, persisted_before_s1_persist);
+
+        // 6. Pin Session 1 (3328) in hot RAM while Session 2 resumes (`s2_deep + 64`
+        //    new tokens): `poll_match_with_cold_fallback` MUST adopt Session 2's full
+        //    2560-token backup cleanly via `PrefixMatch::Cold` (zero cold miss) without
+        //    evicting pinned Session 1!
+        let matched_s1 = cache.match_prefix(&ns, &s1_grow2, 500);
+        assert_eq!(matched_s1.matched_tokens(), s1_grow2_depth);
+        let mut guard_s1 = cache.begin(&ns, &matched_s1);
+
+        let mut s2_resume = s2_deep.clone();
+        s2_resume.extend(90_000..90_064);
+        let mut deadline = None;
+        let resumed_s2 = loop {
+            match cache.poll_match_with_cold_fallback(&ns, &s2_resume, 550, deadline) {
+                super::ColdMatchPoll::Ready(found) => break found,
+                super::ColdMatchPoll::Pending { deadline: dl } => {
+                    deadline = Some(dl);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        assert!(
+            matches!(resumed_s2, super::PrefixMatch::Cold(_)),
+            "while Session 1 is pinned and fills hot_bytes, Session 2 must adopt via PrefixMatch::Cold"
+        );
+        assert_eq!(resumed_s2.matched_tokens(), s2_deep_depth);
+        assert_eq!(resumed_s2.snapshot_depth(), Some(s2_deep_depth));
+        assert_eq!(
+            cache.match_depth_hint(&ns, &s1_grow2),
+            s1_grow2_depth,
+            "pinned Session 1 must remain intact in hot RAM"
+        );
+        drop(resumed_s2);
+        drop(matched_s1);
+        guard_s1.settle(&mut cache).expect("settle s1 guard");
+
+        // 7. After Session 1 unpins and hot cache clears, Session 2 promotes cleanly to Hot.
+        cache.evict_fraction(1.0).expect("clear hot cache");
+        let promoted_s2 = cache.match_with_cold(&ns, &s2_resume, 600);
+        assert_eq!(promoted_s2.matched_tokens(), s2_deep_depth);
+        assert_eq!(promoted_s2.snapshot_depth(), Some(s2_deep_depth));
 
         cache.shutdown_cold();
         let _ = std::fs::remove_dir_all(&cold_dir);

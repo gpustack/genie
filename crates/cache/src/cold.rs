@@ -3365,6 +3365,31 @@ struct RecordIndex {
     generation: u64,
 }
 
+/// Policy controlling which cold records may be evicted to satisfy a disk
+/// quota reservation and in what priority order.
+///
+/// Eligible records are reclaimed in strict tier order:
+/// 1. Records belonging to `prefer_namespace` (same conversation lineage).
+/// 2. Records in another namespace whose depth is still backed in the hot tier
+///    (`hot_depths[digest] >= record.depth`).
+/// 3. Cold-only records (no hot-tier copy at or deeper than `record.depth`),
+///    only when `allow_cold_only_eviction` is `true`.
+///
+/// Within each tier, least-recently-used records (breaking ties by shallower
+/// depth) are evicted first.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EvictionPolicy<'a> {
+    /// Namespace whose own records are always evicted first when eligible.
+    pub prefer_namespace: Option<&'a Namespace>,
+    /// Maximum live hot-tier depth per cold namespace digest. Records with
+    /// `record.depth <= hot_depth` are treated as hot-redundant and evicted
+    /// ahead of cold-only records.
+    pub hot_depths: Option<&'a HashMap<NamespaceDigest, usize>>,
+    /// Whether cold-only records may be evicted when higher-priority tiers do
+    /// not free enough quota.
+    pub allow_cold_only_eviction: bool,
+}
+
 /// The cold tier.
 ///
 /// Off until a configuration says otherwise. Every method that could touch the
@@ -3618,6 +3643,19 @@ impl ColdTier {
             .any(|record| record.digest == digest && record.depth == depth)
     }
 
+    /// Whether `namespace` currently has a published or in-flight cold record
+    /// at depth `>= min_depth`.
+    pub fn has_record_at_or_deeper(&self, namespace: &Namespace, min_depth: usize) -> bool {
+        if !self.is_enabled() {
+            return false;
+        }
+        let digest = NamespaceDigest::of(namespace);
+        self.records
+            .iter()
+            .chain(self.in_flight_records.values())
+            .any(|record| record.digest == digest && record.depth >= min_depth)
+    }
+
     /// Reserve `demand` bytes against the disk quota, evicting least-recently-used
     /// cold records (breaking ties by shallower depth first) when the quota is full.
     ///
@@ -3646,6 +3684,29 @@ impl ColdTier {
         demand: u64,
         prefer_namespace: Option<&Namespace>,
     ) -> Result<DiskReservation, ColdError> {
+        self.reserve_evicting_with_policy(
+            demand,
+            EvictionPolicy {
+                prefer_namespace,
+                hot_depths: None,
+                allow_cold_only_eviction: true,
+            },
+        )
+    }
+
+    /// Reserve `demand` bytes against the disk quota, evicting eligible cold
+    /// records according to `policy` when the quota is full.
+    ///
+    /// Records whose namespace currently has an in-flight adoption or whose exact
+    /// `(digest, depth)` has an in-flight write are skipped. If `demand` itself
+    /// exceeds the configured disk quota, or if the policy-eligible records cannot
+    /// collectively free enough quota for `demand`, zero records are evicted and
+    /// `ColdError::QuotaExceeded` is returned immediately.
+    pub fn reserve_evicting_with_policy(
+        &mut self,
+        demand: u64,
+        policy: EvictionPolicy<'_>,
+    ) -> Result<DiskReservation, ColdError> {
         match self.reserve(demand) {
             Ok(reservation) => return Ok(reservation),
             Err(ColdError::QuotaExceeded { .. }) => {}
@@ -3664,12 +3725,12 @@ impl ColdTier {
             return Err(ColdError::Disabled);
         };
         let entry_limit = self.config.queue_entries().saturating_add(64);
-        let prefer_digest = prefer_namespace.map(NamespaceDigest::of);
+        let prefer_digest = policy.prefer_namespace.map(NamespaceDigest::of);
 
-        let mut victims: Vec<(u64, usize, NamespaceDigest, u64)> =
+        let mut victims: Vec<(u8, u64, usize, NamespaceDigest, u64)> =
             self.records
                 .iter()
-                .filter(|record| {
+                .filter_map(|record| {
                     let adopt_in_flight = self
                         .outstanding_adopts
                         .values()
@@ -3677,29 +3738,40 @@ impl ColdTier {
                     let write_in_flight = self.in_flight_records.values().any(|active| {
                         active.digest == record.digest && active.depth == record.depth
                     });
-                    !adopt_in_flight && !write_in_flight
-                })
-                .map(|record| {
-                    (
+                    if adopt_in_flight || write_in_flight {
+                        return None;
+                    }
+                    let tier = if prefer_digest == Some(record.digest) {
+                        0u8
+                    } else if policy.hot_depths.is_some_and(|hot| {
+                        hot.get(&record.digest).copied().unwrap_or(0) >= record.depth
+                    }) {
+                        1u8
+                    } else if policy.allow_cold_only_eviction {
+                        2u8
+                    } else {
+                        return None;
+                    };
+                    Some((
+                        tier,
                         record.last_used_ms,
                         record.depth,
                         record.digest,
                         record.disk_bytes,
-                    )
+                    ))
                 })
                 .collect();
-        victims.sort_unstable_by_key(|&(last_used_ms, depth, digest, _)| {
-            (prefer_digest != Some(digest), last_used_ms, depth)
-        });
+        victims
+            .sort_unstable_by_key(|&(tier, last_used_ms, depth, _, _)| (tier, last_used_ms, depth));
 
         let committed = account.used().saturating_add(account.pending());
         let needed = committed.saturating_add(demand).saturating_sub(quota);
-        let available_evict: u64 = victims.iter().map(|v| v.3).sum();
+        let available_evict: u64 = victims.iter().map(|v| v.4).sum();
         if available_evict < needed {
             return self.reserve(demand);
         }
 
-        for (_, depth, digest, victim_bytes) in victims {
+        for (_, _, depth, digest, victim_bytes) in victims {
             if let Ok(reservation) = self.reserve(demand) {
                 return Ok(reservation);
             }
@@ -7908,6 +7980,214 @@ mod tests {
             after_read > after_write,
             "file_prepare hook must run on payload read"
         );
+        tier.shutdown();
+    }
+
+    #[test]
+    fn reserve_evicting_with_policy_orders_same_ns_then_hot_redundant_and_protects_cold_only() {
+        let fixture = Fixture::new("reserve-evicting-policy");
+        let ns_cold_only =
+            Namespace::new("qwen3.5-27b", "bf16", "gdn48-full16").with_salt("cold-only");
+        let ns_hot_other =
+            Namespace::new("qwen3.5-27b", "bf16", "gdn48-full16").with_salt("hot-other");
+        let ns_self = Namespace::new("qwen3.5-27b", "bf16", "gdn48-full16").with_salt("self");
+        let ns_new = Namespace::new("qwen3.5-27b", "bf16", "gdn48-full16").with_salt("new");
+
+        let mk = |ns: &Namespace, count: usize| {
+            let depth = count * PAGE_SIZE;
+            RestorePoint::new(ns, &tokens(depth), &pages(count), None, PAGE_SIZE, GRID)
+                .expect("point")
+        };
+        let p_cold = mk(&ns_cold_only, 3);
+        let p_hot = mk(&ns_hot_other, 3);
+        let p_self_small = mk(&ns_self, 3);
+        let p_self_big = mk(&ns_self, 6);
+        let p_new_small = mk(&ns_new, 6);
+        let p_new_huge = mk(&ns_new, 9);
+
+        // Quota fits all three 3-page records (9 pages total).
+        let quota = p_cold.disk_demand() + p_hot.disk_demand() + p_self_small.disk_demand() + 64;
+        assert!(
+            p_cold.disk_demand() + p_self_big.disk_demand() <= quota,
+            "quota must hold ns_cold_only (3p) + p_self_big (6p)"
+        );
+        let config = ColdConfig::builder()
+            .persistent_restore()
+            .root(fixture.root.clone())
+            .disk_quota(quota)
+            .page_size(PAGE_SIZE)
+            .grid(GRID)
+            .min_tokens(PAGE_SIZE)
+            .write_delay_ms(0)
+            .build()
+            .expect("config");
+        let mut tier = ColdTier::open(config).expect("open");
+
+        // Persist ns_cold_only FIRST (t=100, oldest!), ns_hot_other at t=200, ns_self at t=300.
+        let r1 = tier.reserve(p_cold.disk_demand()).expect("res cold");
+        tier.submit(p_cold, r1, 100).expect("submit cold");
+        assert_eq!(persisted(&pump(&mut tier, 100, 1)), 1);
+
+        let r2 = tier.reserve(p_hot.disk_demand()).expect("res hot");
+        tier.submit(p_hot, r2, 200).expect("submit hot");
+        assert_eq!(persisted(&pump(&mut tier, 200, 1)), 1);
+
+        let r3 = tier.reserve(p_self_small.disk_demand()).expect("res self");
+        tier.submit(p_self_small, r3, 300).expect("submit self");
+        assert_eq!(persisted(&pump(&mut tier, 300, 1)), 1);
+
+        // 1. With `allow_cold_only_eviction = false` and `ns_hot_other` hot-resident at depth >= 24,
+        //    admitting `p_self_big` (6p) evicts `ns_self` (Tier 0) + `ns_hot_other` (Tier 1) and
+        //    PRESERVES older `ns_cold_only` (t=100)!
+        let mut hot_depths = HashMap::new();
+        hot_depths.insert(NamespaceDigest::of(&ns_hot_other), 3 * PAGE_SIZE);
+        let r_big = tier
+            .reserve_evicting_with_policy(
+                p_self_big.disk_demand(),
+                EvictionPolicy {
+                    prefer_namespace: Some(&ns_self),
+                    hot_depths: Some(&hot_depths),
+                    allow_cold_only_eviction: false,
+                },
+            )
+            .expect("same-ns + hot-redundant reclamation must satisfy demand");
+        assert_eq!(tier.counters().evicted, 2);
+        assert!(!tier.contains_record(&ns_self, 3 * PAGE_SIZE));
+        assert!(!tier.contains_record(&ns_hot_other, 3 * PAGE_SIZE));
+        assert!(
+            tier.contains_record(&ns_cold_only, 3 * PAGE_SIZE),
+            "cold-only record must survive even though it is globally oldest"
+        );
+        tier.submit(p_self_big, r_big, 400).expect("submit big");
+        assert_eq!(persisted(&pump(&mut tier, 400, 1)), 1);
+        assert!(tier.contains_record(&ns_self, 6 * PAGE_SIZE));
+
+        // 2. When `allow_cold_only_eviction = false` and only cold-only records remain (or hot
+        //    RAM holds only a shallower ancestor < record.depth), zero records are evicted and
+        //    `QuotaExceeded` is returned atomically.
+        let mut shallow_hot = HashMap::new();
+        shallow_hot.insert(NamespaceDigest::of(&ns_cold_only), 2 * PAGE_SIZE); // 16 < 24!
+        shallow_hot.insert(NamespaceDigest::of(&ns_self), 4 * PAGE_SIZE); // 32 < 48!
+        let refused = tier.reserve_evicting_with_policy(
+            p_new_small.disk_demand(),
+            EvictionPolicy {
+                prefer_namespace: Some(&ns_new),
+                hot_depths: Some(&shallow_hot),
+                allow_cold_only_eviction: false,
+            },
+        );
+        assert!(matches!(refused, Err(ColdError::QuotaExceeded { .. })));
+        assert_eq!(
+            tier.counters().evicted,
+            2,
+            "refused policy reservation must evict zero records"
+        );
+        assert!(tier.contains_record(&ns_cold_only, 3 * PAGE_SIZE));
+        assert!(tier.contains_record(&ns_self, 6 * PAGE_SIZE));
+
+        // 3. With `allow_cold_only_eviction = true` and `ns_self` hot-redundant at depth 48,
+        //    admitting `p_new_small` (6p) evicts hot-redundant `ns_self` (Tier 1) first and
+        //    still spares cold-only `ns_cold_only` (Tier 2).
+        let mut self_hot = HashMap::new();
+        self_hot.insert(NamespaceDigest::of(&ns_self), 6 * PAGE_SIZE);
+        let r_new = tier
+            .reserve_evicting_with_policy(
+                p_new_small.disk_demand(),
+                EvictionPolicy {
+                    prefer_namespace: Some(&ns_new),
+                    hot_depths: Some(&self_hot),
+                    allow_cold_only_eviction: true,
+                },
+            )
+            .expect("evict hot-redundant ns_self before cold-only");
+        assert_eq!(tier.counters().evicted, 3);
+        assert!(!tier.contains_record(&ns_self, 6 * PAGE_SIZE));
+        assert!(
+            tier.contains_record(&ns_cold_only, 3 * PAGE_SIZE),
+            "hot-redundant record must be evicted ahead of older cold-only record"
+        );
+        tier.submit(p_new_small, r_new, 500).expect("submit new");
+        assert_eq!(persisted(&pump(&mut tier, 500, 1)), 1);
+
+        // 4. With `allow_cold_only_eviction = true`, when higher tiers do not free enough space,
+        //    cold-only records are evicted as a last resort so hot-eviction spillover succeeds.
+        let r_huge = tier
+            .reserve_evicting_with_policy(
+                p_new_huge.disk_demand(),
+                EvictionPolicy {
+                    prefer_namespace: Some(&ns_new),
+                    hot_depths: Some(&HashMap::new()),
+                    allow_cold_only_eviction: true,
+                },
+            )
+            .expect("cold-only fallback must allow spillover to succeed");
+        assert_eq!(tier.counters().evicted, 5);
+        assert!(!tier.contains_record(&ns_new, 6 * PAGE_SIZE));
+        assert!(!tier.contains_record(&ns_cold_only, 3 * PAGE_SIZE));
+        tier.submit(p_new_huge, r_huge, 600).expect("submit huge");
+        assert_eq!(persisted(&pump(&mut tier, 600, 1)), 1);
+        assert!(tier.contains_record(&ns_new, 9 * PAGE_SIZE));
+        assert!(tier.disk_bytes() <= quota);
+
+        tier.shutdown();
+    }
+
+    #[test]
+    fn has_record_at_or_deeper_checks_published_and_in_flight_records() {
+        let fixture = Fixture::new("has-record-at-or-deeper");
+        let ns_a = Namespace::new("qwen3.5-27b", "bf16", "gdn48-full16").with_salt("depth-a");
+        let ns_b = Namespace::new("qwen3.5-27b", "bf16", "gdn48-full16").with_salt("depth-b");
+
+        let disabled = ColdTier::open(ColdConfig::disabled()).expect("disabled");
+        assert!(!disabled.has_record_at_or_deeper(&ns_a, 1));
+
+        let p_a =
+            RestorePoint::new(&ns_a, &tokens(48), &pages(6), None, PAGE_SIZE, GRID).expect("a");
+        let config = ColdConfig::builder()
+            .persistent_restore()
+            .root(fixture.root.clone())
+            .disk_quota(p_a.disk_demand() * 4)
+            .page_size(PAGE_SIZE)
+            .grid(GRID)
+            .min_tokens(PAGE_SIZE)
+            .write_delay_ms(WRITE_DELAY_MS)
+            .build()
+            .expect("config");
+        let mut tier = ColdTier::open(config).expect("open");
+        let store = tier.store.as_ref().expect("store").clone();
+
+        assert!(!tier.has_record_at_or_deeper(&ns_a, 24));
+
+        // Pause writer so the 48-token record remains strictly in-flight.
+        store.pause_writes.store(true, Ordering::Release);
+        let res = tier.reserve(p_a.disk_demand()).expect("reserve");
+        tier.submit(p_a, res, 100).expect("submit");
+        assert_eq!(tier.pending_entries(), 1);
+        assert!(!tier.contains_record(&ns_a, 48));
+        assert!(
+            tier.has_record_at_or_deeper(&ns_a, 24),
+            "in-flight 48-token record must satisfy shallower min_depth 24"
+        );
+        assert!(
+            tier.has_record_at_or_deeper(&ns_a, 48),
+            "in-flight 48-token record must satisfy exact min_depth 48"
+        );
+        assert!(
+            !tier.has_record_at_or_deeper(&ns_a, 49),
+            "in-flight 48-token record must not satisfy deeper min_depth 49"
+        );
+        assert!(!tier.has_record_at_or_deeper(&ns_b, 24));
+
+        // Unblock writer and publish to `self.records`.
+        store.pause_writes.store(false, Ordering::Release);
+        assert_eq!(persisted(&pump(&mut tier, 100 + WRITE_DELAY_MS, 1)), 1);
+        assert_eq!(tier.pending_entries(), 0);
+        assert!(tier.contains_record(&ns_a, 48));
+        assert!(tier.has_record_at_or_deeper(&ns_a, 24));
+        assert!(tier.has_record_at_or_deeper(&ns_a, 48));
+        assert!(!tier.has_record_at_or_deeper(&ns_a, 49));
+        assert!(!tier.has_record_at_or_deeper(&ns_b, 24));
+
         tier.shutdown();
     }
 }

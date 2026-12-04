@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cache::cold::{
-    ColdConfig, ColdError, ColdEvent, ColdRestore, ColdTier, Crc32c, NamespaceDigest, RestorePoint,
-    DEFAULT_QUEUE_BYTES,
+    ColdConfig, ColdError, ColdEvent, ColdRestore, ColdTier, Crc32c, EvictionPolicy,
+    NamespaceDigest, RestorePoint, DEFAULT_QUEUE_BYTES,
 };
 use cache::page::{Page, PageRef};
 use cache::Namespace;
@@ -965,6 +965,13 @@ impl<C: PrefixCheckpointBytes> Hy4PrefixCache<C> {
                 }
                 state.persisted.remove(&fingerprint);
             }
+            if prefix_tokens
+                .len()
+                .checked_add(1)
+                .is_some_and(|min_depth| state.tier.has_record_at_or_deeper(&record_ns, min_depth))
+            {
+                return;
+            }
         }
         let Some(encoded) = checkpoint.to_cold_bytes() else {
             return;
@@ -973,9 +980,33 @@ impl<C: PrefixCheckpointBytes> Hy4PrefixCache<C> {
         let pages = chunk_checkpoint_into_pages(encoded, page_count);
         let demand = RestorePoint::disk_demand_of(&record_ns, prefix_tokens.len(), &pages, None);
 
+        let mut hot_depths: HashMap<NamespaceDigest, usize> = HashMap::new();
+        for entry in &self.entries {
+            if entry.tokens.len() < min_tokens {
+                continue;
+            }
+            let entry_ns = cold_record_namespace(
+                &self.namespace,
+                &entry.tokens,
+                cache::cold::MIN_RESTORE_TOKENS,
+            );
+            let digest = NamespaceDigest::of(&entry_ns);
+            hot_depths
+                .entry(digest)
+                .and_modify(|max_depth| *max_depth = (*max_depth).max(entry.tokens.len()))
+                .or_insert(entry.tokens.len());
+        }
+
         let submit_res = (|| -> Result<(), ColdError> {
             let state = self.cold.as_mut().ok_or(ColdError::Disabled)?;
-            let reservation = state.tier.reserve_evicting_for(demand, Some(&record_ns))?;
+            let reservation = state.tier.reserve_evicting_with_policy(
+                demand,
+                EvictionPolicy {
+                    prefer_namespace: Some(&record_ns),
+                    hot_depths: Some(&hot_depths),
+                    allow_cold_only_eviction: false,
+                },
+            )?;
             let point = RestorePoint::new(
                 &record_ns,
                 prefix_tokens,
@@ -1189,6 +1220,91 @@ mod hy4_prefix_cache_cold_dedup_tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(cache.cold.as_ref().unwrap().tier.counters().persisted, 4);
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hy4_prefix_cache_hot_insert_protects_cold_only_record_and_depth_monotonicity() {
+        let dir = std::env::temp_dir().join(format!(
+            "genie-hy4-cold-protect-{}-{}",
+            std::process::id(),
+            cold_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let tokens_b: Vec<u32> = (50_000..52_048).collect();
+        let tokens_a: Vec<u32> = (10_000..12_048).collect();
+        let ckpt_b = Arc::new(ColdCodecFakeCkpt {
+            tokens: tokens_b.clone(),
+            tag: 1,
+        });
+        let ckpt_a = Arc::new(ColdCodecFakeCkpt {
+            tokens: tokens_a.clone(),
+            tag: 2,
+        });
+
+        // Compute exact disk demand for one checkpoint and size SSD quota for
+        // one full record (not two), and hot RAM for one checkpoint (not two).
+        let base_ns = Namespace::new("hy4_flash/2", "w1", "layout").with_salt("hy4-protect");
+        let ns_b = cold_record_namespace(&base_ns, &tokens_b, cache::cold::MIN_RESTORE_TOKENS);
+        let encoded_b = ckpt_b.to_cold_bytes().expect("encode b");
+        let pages_b = chunk_checkpoint_into_pages(encoded_b, tokens_b.len() / 16);
+        let one_demand = RestorePoint::disk_demand_of(&ns_b, tokens_b.len(), &pages_b, None);
+        let one_hot = ckpt_b.byte_len() as u64;
+
+        let cfg = PrefixCacheConfig {
+            page_size: 16,
+            gdn_chunk: 1,
+            hot_bytes: one_hot,
+            ttl_ms: 60_000,
+            admission_total_bytes: one_hot * 4,
+            admission_session_bytes: one_hot * 4,
+            salt: "hy4-protect".to_string(),
+            cold_dir: Some(dir.clone()),
+            cold_disk_quota: Some(one_demand + one_demand / 2),
+        };
+        let mut cache: Hy4PrefixCache<ColdCodecFakeCkpt> =
+            Hy4PrefixCache::open(&cfg, "hy4_flash/2", "w1", "layout", None).expect("open");
+
+        // 1. Insert Session B -> resident in RAM and persisted to SSD.
+        assert!(cache.insert(tokens_b.clone(), Arc::clone(&ckpt_b)));
+        for _ in 0..400 {
+            cache.poll_cold(cold_unix_ms());
+            if cache
+                .cold
+                .as_ref()
+                .is_some_and(|s| s.tier.counters().persisted >= 1 && s.tier.pending_entries() == 0)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(cache.cold.as_ref().unwrap().tier.counters().persisted, 1);
+
+        // 2. Insert Session A -> evicts Session B from hot RAM (so B is now cold-only!),
+        //    then calls `persist_to_cold_async` while A is hot-resident -> MUST NOT evict
+        //    cold-only Session B from SSD!
+        assert!(cache.insert(tokens_a, Arc::clone(&ckpt_a)));
+        for _ in 0..20 {
+            cache.poll_cold(cold_unix_ms());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            cache.cold.as_ref().unwrap().tier.counters().evicted,
+            0,
+            "hot-resident Session A must not evict cold-only Session B from SSD"
+        );
+        assert!(
+            cache
+                .cold
+                .as_ref()
+                .unwrap()
+                .tier
+                .contains_record(&ns_b, 2048),
+            "cold-only Session B must remain intact on SSD"
+        );
+
         drop(cache);
         let _ = std::fs::remove_dir_all(&dir);
     }
