@@ -180,13 +180,23 @@ fn memory_guard_sheds_warn_and_critical_and_preserves_pinned_pool_pages() {
         ),
         weights: model.weight_identity().expect("identity").to_string(),
     };
+    let layout = qwen3_5::prefix::StateLayout::new_with_format(
+        model.config(),
+        context,
+        page_size,
+        KvFormat::Bf16,
+    )
+    .expect("state layout");
+    let unit = (layout.page_bytes() + layout.snapshot_bytes()) as u64;
+    let hot_bytes =
+        ((layout.pages() * layout.page_bytes() + layout.snapshot_bytes()) as u64).max(4 * unit);
     let config = PrefixCacheConfig {
         page_size,
         gdn_chunk: 1,
-        hot_bytes: 64 * 1024 * 1024,
+        hot_bytes,
         ttl_ms: 60_000,
-        admission_total_bytes: 128 * 1024 * 1024,
-        admission_session_bytes: 128 * 1024 * 1024,
+        admission_total_bytes: hot_bytes * 4,
+        admission_session_bytes: hot_bytes * 4,
         salt: "mem-guard-test".to_string(),
         cold_dir: None,
         cold_disk_quota: None,

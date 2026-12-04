@@ -16,6 +16,9 @@ void genie_os_log_emit(os_log_t log, uint8_t level, const char *message) {
         case 1:
             os_log_info(log, "%{public}s", message);
             break;
+        case 2:
+            os_log_debug(log, "%{public}s", message);
+            break;
         default:
             os_log(log, "%{public}s", message);
             break;

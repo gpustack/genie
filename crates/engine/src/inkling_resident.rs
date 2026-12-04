@@ -7,21 +7,34 @@
 use std::any::Any;
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use cache::cold::{
+    ColdConfig, ColdEvent, ColdRestore, ColdTier, NamespaceDigest, RestorePoint,
+    DEFAULT_QUEUE_BYTES,
+};
 use cache::{
     CacheConfig, GatedDelta as CacheGatedDelta, Namespace, Page, PageBacking, PageRef,
     PrefixCache as RadixPrefixCache, Snapshot as CacheSnapshot,
 };
+use dflash2::config::SelectorSoftcapMode;
 use dflash2::model::{BatchContextCommit, BatchDraftLane, DrafterBatchScratch, PendingCommitSpec};
-use dflash2::selector::{AcceptanceCalibration, DraftTree, LookupChain, ScoredDraftTree};
+use dflash2::selector::{
+    AcceptanceCalibration, CalibrationLabel, DraftTree, LookupAcceptance, LookupAgreement,
+    LookupChain, LookupObservation, ScoredDraftTree, CALIBRATION_POSITIONS,
+};
 use dflash2::{
     Drafter, DrafterContext, DrafterContextSnapshot, DrafterScratch, TargetVocabulary,
     STANDALONE_DRAFTER_KERNELS,
+};
+use inkling2::model::{
+    ExpertHotsetProfile, ExpertHotsetTracker, Inkling2GpuTreeBuffers, Inkling2GpuTreeCompaction,
+    Inkling2GpuTreeLane, EXPERT_HOTSET_FILENAME,
 };
 use inkling2::{
     expand_image_placeholder_tokens, prepare_rgb_image, raw_image_digest, render_chat_prompt,
@@ -32,7 +45,13 @@ use inkling2::{
     DEFAULT_MAX_MERGED_TOKENS, MODEL_TYPE, SCONV_TREE_SPEC_CAPACITY, TEXT_MODEL_TYPE,
 };
 use metal::dflash::WalkGate;
-use metal::kv_pool::PhysicalPage;
+use metal::kv_pool::{KvPagePool, PhysicalPage};
+use metal::nn::draft_select_tree::{
+    encode_draft_select_tree, DraftSelectSoftcapMode, DraftSelectTreeLaneDesc,
+    DraftSelectTreeShape, DraftSelectTreeWorkspace, SpecTreeRejectMeta, DRAFT_SELECT_MAX_NODES,
+    DRAFT_SELECT_MAX_POSITIONS, DRAFT_SELECT_MAX_TOP_K, DRAFT_SELECT_MAX_WIDTH,
+    DRAFT_SELECT_TREE_KERNELS,
+};
 use metal::nn::{Buffer, GpuError};
 use qwen3_5::generation::GenerationDefaults;
 use qwen3_5::tokenizer::Tokenizer;
@@ -41,7 +60,8 @@ use sampling::verify_match::{verify_match, RowDraw, StopIds};
 use sampling::Sampler;
 use spec::{
     degrade, verify_tree_greedy_with_stops, Degraded, DeviceReport, Enablement, GateBytes,
-    LaneVerifyInput, LookupWindow, MemoryGate, VerifyBudget, VerifyBudgetConfig, VerifyCostRegime,
+    LaneVerifyInput, LookupIndex, LookupWindow, MemoryGate, VerifyBudget, VerifyBudgetConfig,
+    VerifyCostRegime,
 };
 
 use crate::config::{EngineConfig, EngineOpenOptions, SpeculativeConfig};
@@ -49,13 +69,15 @@ use crate::engine::{ContinuousIntake, Job, PrefixAffinity, Resident};
 use crate::error::{invalid, EngineError, GenerationError};
 use crate::info::EngineInfo;
 use crate::memory_guard::{MemoryGuard, MemoryPressureLevel, MemoryPressureSource};
-use crate::prefix_cache::PrefixCacheConfig;
+use crate::prefix_cache::{cold_refusal_is_ordinary, PrefixCacheConfig};
 use crate::request::{
     ContentPart, GenerationRequest, Message, Role, ToolChoice, VisualKind, VisualSource,
 };
+use crate::resident::{thinking_budget_might_trigger, AsyncDecodeMode};
 use crate::sampling::{
     SamplingOverrides, SamplingParams, SamplingResolution, SUFFIX_REPETITION_ALL,
 };
+use crate::speculative::{resolve_spec_reject_chain, to_spec_draft_steps};
 use crate::stream::{FinishReason, Outcome};
 use crate::thinking::{ThinkingBoundary, ThinkingBudgetState};
 
@@ -64,24 +86,41 @@ const TOKENIZER_FILE: &str = "tokenizer.json";
 /// Interleaved prefill chunk size when active decode lanes are running concurrently,
 /// bounding streaming inter-token latency (ITL).
 const PREFILL_BLOCK_ROWS: usize = 512;
-/// Cold MoE prefill chunk size when no decode lanes are active and unified memory
-/// pressure is normal (`2112` tokens keeps `1055`-token `prefill_512` in 1 pass and
-/// `4191`-token `prefill_2048` in 2 passes instead of 4, halving MoE weight streaming
-/// passes and saturating `m128` TensorOps tiles with ~132 tokens/expert).
+/// Minimum rows required for a long-KV (`>= 16K`) chunk to update the `ms/row`
+/// EWMA; contended `64+`-row chunks continue updating while tiny deltas (`< 64`)
+/// do not skew marginal per-row estimates.
+const MIN_LONG_KV_EWMA_OBSERVATION_ROWS: usize = 256;
+/// Target contended prefill chunk duration (ms) for 128-expert sparse MoE:
+/// amortizes fixed per-chunk expert streaming across `256..=512` rows (`~130..210 ms`)
+/// without stalling concurrent decode lanes or entering a sub-256-row MoE thrash loop.
+const SPARSE_MOE_CONTENDED_DECODE_GAP_MS: f64 = 240.0;
+const SPARSE_MOE_MIN_CONTENDED_ROWS: usize = 256;
+const RENDERED_TOKEN_CACHE_CAPACITY: usize = 8;
+/// Uncontended MoE prefill chunk size when no decode lanes are active and unified
+/// memory pressure is normal (`2112` tokens keeps medium prompts in fewer weight
+/// streaming passes while saturating `m128` TensorOps tiles per active expert).
 const PREFILL_COLD_BLOCK_ROWS: usize = 2112;
 const MAX_INTERMEDIATE_CHECKPOINTS: usize = 32;
 const FALLBACK_CHECKPOINT_STRIDE: usize = 256;
 const MIN_INTERMEDIATE_CHECKPOINT_GAP: usize = 256;
 const MIN_END_MESSAGE_CHECKPOINT_GAP: usize = 128;
 /// Cap total hot zero-copy KV page + `ShortConv` checkpoint bytes retained by
-/// [`InklingPrefixCache`]'s Radix Tree so multi-turn Peak RSS stays bounded
-/// strictly within the pre-allocated `KvPagePool` hot-cache budget while holding
-/// full `4K–6K` multi-checkpoint trunks without tip self-eviction.
-const MAX_INKLING_PREFIX_CACHE_BYTES: usize = 1_536 * 1024 * 1024;
+/// [`InklingPrefixCache`]'s Radix Tree so multi-turn and long-horizon (128K)
+/// Peak RSS stays bounded within `resolve_auto_context`'s 16 GiB upper clamp
+/// while holding multi-branch long-context prefixes without hot-tier thrashing.
+const MAX_INKLING_PREFIX_CACHE_BYTES: usize = 16 * 1024 * 1024 * 1024;
 const PREPARED_IMAGE_CACHE_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 const VISUAL_FEATURE_CACHE_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+const COLD_PAGE_MAGIC: [u8; 4] = *b"IKPG";
+const COLD_PAGE_VERSION: u32 = 1;
+const COLD_PAGE_HEADER_BYTES: usize = 20;
+const COLD_PAGE_FLAG_HAS_GLOBAL: u8 = 1 << 0;
+const COLD_PAGE_FLAG_HAS_LOCAL: u8 = 1 << 1;
+const COLD_SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_DEFERRED_COLD_PERSISTS: usize = 16;
+const COLD_INCREMENTAL_REFRESH_STRIDE_TOKENS: usize = 16_384;
 /// Maximum total verify rows that stay on the register-tiled `_m8` Indirect MoE GEMV
-/// fast path across both Apple8 (M2 Ultra) and Apple10+ (M5 Max).
+/// fast path across Apple8 and Apple10+ GPUs.
 const FAST_INDIRECT_MOE_ROW_BUDGET: usize = 8;
 
 /// Environment override (`GENIE_INKLING_SPEC_MAX_PROPOSALS`) tuning the default
@@ -98,6 +137,10 @@ const INKLING_SPEC_CUM_CONF_ENV: &str = "GENIE_INKLING_SPEC_CUM_CONF";
 /// `ScoredDraftTree` verification instead of calibrated linear-chain `VerifyBudget`.
 const INKLING_SPEC_TREE_ENV: &str = "GENIE_INKLING_SPEC_TREE";
 
+/// Environment override (`GENIE_INKLING_SPEC_1SYNC=0|false|off`) disabling the
+/// single-command-buffer 1-sync/round GPU tree speculative pipeline.
+const INKLING_SPEC_1SYNC_ENV: &str = "GENIE_INKLING_SPEC_1SYNC";
+
 fn spec_tree_enabled() -> bool {
     std::env::var(INKLING_SPEC_TREE_ENV).ok().is_none_or(|v| {
         !matches!(
@@ -107,8 +150,25 @@ fn spec_tree_enabled() -> bool {
     })
 }
 
+fn spec_1sync_enabled() -> bool {
+    std::env::var(INKLING_SPEC_1SYNC_ENV).ok().is_none_or(|v| {
+        !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off"
+        )
+    })
+}
+
 /// Default `1x` Sparse-MoE proposal ceiling when not overridden on the CLI.
 const DEFAULT_INKLING_SINGLE_LANE_MAX_PROPOSALS: usize = 7;
+
+/// Maximum drafted proposals (`W = 16`, 1 anchor + 15 drafted nodes) for non-lookup
+/// multi-child stochastic trees at `concurrency <= 2`.
+const STOCHASTIC_BRANCH_MAX_NODES: usize = 15;
+
+/// Maximum number of younger shorter prefills allowed to overtake a waiting
+/// prefill before it becomes overdue and runs next.
+const MAX_PREFILL_OVERTAKES: u32 = 3;
 
 /// Resolve the per-lane speculative proposal cap for `num_lanes >= 2` chain fallback.
 ///
@@ -166,7 +226,7 @@ fn plan_inkling_checkpoint_depths(
 
     let mut candidates = Vec::new();
     if let Some(end_msg) = end_message {
-        for (idx, &tok) in prompt_tokens[..reusable].iter().enumerate() {
+        for (idx, &tok) in prompt_tokens[..reusable].iter().enumerate().skip(restored) {
             if tok == end_msg {
                 let aligned = ((idx + 1) / page) * page;
                 let prev = candidates.last().copied().unwrap_or(restored);
@@ -242,7 +302,8 @@ fn inkling_device_kernels() -> Vec<&'static str> {
         .iter()
         .copied()
         .chain(sampling::ARGMAX_KERNELS.iter().copied())
-        .chain(STANDALONE_DRAFTER_KERNELS.iter().copied());
+        .chain(STANDALONE_DRAFTER_KERNELS.iter().copied())
+        .chain(DRAFT_SELECT_TREE_KERNELS.iter().copied());
     let mut kernels = Vec::new();
     for name in merged {
         if !kernels.contains(&name) {
@@ -304,9 +365,13 @@ const SINGLE_LANE_PRIOR_CALIBRATION: AcceptanceCalibration = AcceptanceCalibrati
 const INKLING_CALIBRATION_MAX_LABELS: usize = 4096;
 const INKLING_CALIBRATION_REFIT_CYCLES: u64 = 16;
 const INKLING_SINGLE_REFIT_CYCLES: u64 = 64;
+const INKLING_STALE_DEPTH_CYCLES: u64 = 32;
+const INKLING_STALE_DEPTH_RELAX_STEP: f32 = 0.05;
 
 /// Rolling online MAP logistic calibration tracker regularized toward `prior`
-/// (avoiding over-optimistic uncalibrated priors across multi-lane vs single-lane verify).
+/// (avoiding over-optimistic uncalibrated priors across multi-lane vs single-lane verify),
+/// with mild stale-depth relaxation so transient bursts of hard prose cannot permanently
+/// starve deep tree positions.
 struct InklingCalibrationTracker {
     labels: Vec<dflash2::selector::CalibrationLabel>,
     cursor: usize,
@@ -315,6 +380,8 @@ struct InklingCalibrationTracker {
     max_drift: f32,
     prior: AcceptanceCalibration,
     current: AcceptanceCalibration,
+    cycles_since_observed: [u64; dflash2::selector::CALIBRATION_POSITIONS],
+    stale_relax_bonus: [f32; dflash2::selector::CALIBRATION_POSITIONS],
 }
 
 fn is_valid_cal_label(label: &dflash2::selector::CalibrationLabel) -> bool {
@@ -334,23 +401,48 @@ impl InklingCalibrationTracker {
             max_drift: max_drift.max(0.0),
             prior,
             current: prior,
+            cycles_since_observed: [0; dflash2::selector::CALIBRATION_POSITIONS],
+            stale_relax_bonus: [0.0; dflash2::selector::CALIBRATION_POSITIONS],
         }
     }
 
     fn calibration(&self) -> AcceptanceCalibration {
-        self.current
+        let mut cal = self.current;
+        for pos in 0..dflash2::selector::CALIBRATION_POSITIONS {
+            let bonus = self.stale_relax_bonus[pos];
+            if bonus > 0.0 && cal.intercepts[pos] < self.prior.intercepts[pos] {
+                cal.intercepts[pos] = (cal.intercepts[pos] + bonus).min(self.prior.intercepts[pos]);
+            }
+        }
+        cal
     }
 
     fn observe_cycle(&mut self, cycle_labels: &[dflash2::selector::CalibrationLabel]) {
+        let mut seen = [false; dflash2::selector::CALIBRATION_POSITIONS];
         for &label in cycle_labels {
             if !is_valid_cal_label(&label) {
                 continue;
             }
+            seen[label.position] = true;
             if self.labels.len() < INKLING_CALIBRATION_MAX_LABELS {
                 self.labels.push(label);
             } else {
                 self.labels[self.cursor] = label;
                 self.cursor = (self.cursor + 1) % INKLING_CALIBRATION_MAX_LABELS;
+            }
+        }
+        for (pos, &was_seen) in seen.iter().enumerate() {
+            if was_seen {
+                self.cycles_since_observed[pos] = 0;
+                self.stale_relax_bonus[pos] = 0.0;
+            } else {
+                self.cycles_since_observed[pos] = self.cycles_since_observed[pos].saturating_add(1);
+                if self.cycles_since_observed[pos] >= INKLING_STALE_DEPTH_CYCLES
+                    && self.cycles_since_observed[pos].is_multiple_of(INKLING_STALE_DEPTH_CYCLES)
+                {
+                    self.stale_relax_bonus[pos] =
+                        (self.stale_relax_bonus[pos] + INKLING_STALE_DEPTH_RELAX_STEP).min(2.0);
+                }
             }
         }
         self.cycles = self.cycles.saturating_add(1);
@@ -544,22 +636,152 @@ fn fit_inkling_calibration(
     }
 }
 
+#[allow(clippy::large_enum_variant)]
+enum InklingDraftedTree {
+    Greedy {
+        scored: Option<ScoredDraftTree>,
+        tree: DraftTree,
+        new_to_raw: Vec<usize>,
+    },
+    Stochastic {
+        sampled: dflash2::SampledDraftTree,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LookupChainHint {
+    match_tokens: usize,
+    avail_len: usize,
+    is_stochastic: bool,
+}
+
+/// Startup-measured target verify step latencies (ms) at canonical widths
+/// (`W in {4, 8, 10, 16}`), replacing hand-tuned `attn_factor` / `moe_scale`
+/// ratios with real per-device measurements.
+#[derive(Debug, Clone, Copy)]
+struct MeasuredStepCosts {
+    w4_ms: f64,
+    w8_ms: f64,
+    w10_ms: f64,
+    w16_ms: f64,
+}
+
+impl MeasuredStepCosts {
+    fn measure(model: &mut Inkling2Model) -> Option<Self> {
+        let t = &model.config().text;
+        if t.num_hidden_layers < 8 || t.vocab_size == 0 {
+            return None;
+        }
+        let vocab = t.vocab_size;
+        let mut session = model.new_session_with_spec_capacity(16).ok()?;
+        let seed_toks = [1u32, 2, 3, 4, 5, 6, 7, 8];
+        let seed_par = [-1i32, 0, 1, 2, 3, 4, 5, 6];
+        {
+            let mut lanes = [Inkling2TreeLane {
+                session: &mut session,
+                tokens: &seed_toks,
+                parent: &seed_par,
+            }];
+            model.forward_trees_with(&mut lanes, |_, _| Ok(())).ok()?;
+        }
+
+        let mut time_width = |w: usize| -> Option<f64> {
+            let toks: Vec<u32> = (0..w).map(|r| (((r + 1) * 997) % vocab) as u32).collect();
+            let par: Vec<i32> = (0..w)
+                .map(|r| if r == 0 { -1 } else { (r - 1) as i32 })
+                .collect();
+            // 1 warmup + 3 timed runs, taking median to filter scheduler jitter.
+            let mut samples = [0.0f64; 3];
+            for rep in 0..4usize {
+                let t0 = Instant::now();
+                {
+                    let mut lanes = [Inkling2TreeLane {
+                        session: &mut session,
+                        tokens: &toks,
+                        parent: &par,
+                    }];
+                    model.forward_trees_with(&mut lanes, |_, _| Ok(())).ok()?;
+                }
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+                session.rewind_tail(w).ok()?;
+                if rep > 0 {
+                    samples[rep - 1] = elapsed_ms;
+                }
+            }
+            samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            Some(samples[1].max(0.5))
+        };
+
+        let w4_ms = time_width(4)?;
+        let w8_ms = time_width(8)?;
+        let w10_ms = time_width(10)?;
+        let w16_ms = time_width(16)?;
+        eprintln!(
+            "genie: spec step costs (measured): w4={w4_ms:.2}ms w8={w8_ms:.2}ms w10={w10_ms:.2}ms w16={w16_ms:.2}ms"
+        );
+        Some(Self {
+            w4_ms,
+            w8_ms,
+            w10_ms,
+            w16_ms,
+        })
+    }
+
+    #[inline]
+    fn base_ms(&self, w: usize) -> f64 {
+        let wf = w.max(1) as f64;
+        if w <= 4 {
+            let slope = ((self.w8_ms - self.w4_ms) / 4.0).max(0.0);
+            (self.w4_ms - slope * (4.0 - wf)).max(self.w4_ms * 0.65)
+        } else if w <= 8 {
+            self.w4_ms + (self.w8_ms - self.w4_ms) * ((wf - 4.0) / 4.0)
+        } else if w <= 10 {
+            self.w8_ms + (self.w10_ms - self.w8_ms) * ((wf - 8.0) / 2.0)
+        } else if w <= 16 {
+            self.w10_ms + (self.w16_ms - self.w10_ms) * ((wf - 10.0) / 6.0)
+        } else {
+            let slope = ((self.w16_ms - self.w10_ms) / 6.0).max(0.0);
+            self.w16_ms + slope * (wf - 16.0)
+        }
+    }
+}
+
 struct InklingSpeculator {
     drafter: Drafter,
     qwen_capture: QwenCapturePlan,
     scratch: DrafterScratch,
     batch_scratch: Option<DrafterBatchScratch>,
+    gpu_tree_ws: Option<DraftSelectTreeWorkspace>,
+    measured_step_costs: Option<MeasuredStepCosts>,
     min_proposals: usize,
     max_proposals: usize,
+    explicit_max_proposals: Option<usize>,
     single_lane_max_proposals: usize,
     confidence_threshold: Option<f32>,
     cumulative_confidence_gate: bool,
     lookup: LookupWindow,
+    suffix_lookup_window: usize,
+    lookup_acceptance: LookupAcceptance,
     mask_token_id: u32,
     tree_verify_supported: bool,
     calibration_tracker: InklingCalibrationTracker,
     single_lane_tracker: InklingCalibrationTracker,
+    sampled_calibration_tracker: dflash2::selector::CalibrationTracker,
+    ema_accept_succ: f32,
+    ema_accept_trials: f32,
     verify_budget: VerifyBudget,
+}
+
+#[cfg(test)]
+fn build_run_lookup_index(
+    prompt_tokens: &[u32],
+    max_tokens: Option<usize>,
+    lookup_window: usize,
+) -> LookupIndex {
+    if lookup_window == 0 || max_tokens.is_some_and(|m| m <= 1) {
+        return LookupIndex::with_window(0);
+    }
+    LookupIndex::from_tokens_with_window(prompt_tokens, lookup_window)
 }
 
 impl InklingSpeculator {
@@ -728,12 +950,13 @@ impl InklingSpeculator {
             .new_scratch(model.device())
             .map_err(|e| EngineError::Device(e.to_string()))?;
 
+        let tree_hard_cap = metal::nn::loop_ops::MAX_SHORTCONV_BATCHED_ROWS - 1;
         let max_prop_cap = dcfg.max_proposals().max(1);
         let max_proposals = spec_cfg
             .max_proposals
             .map_or(max_prop_cap, |m| m.min(max_prop_cap));
         let single_lane_max_proposals = match spec_cfg.max_proposals {
-            Some(_) => max_proposals,
+            Some(m) => m.min(tree_hard_cap),
             None => {
                 let env_cap = std::env::var(INKLING_SPEC_MAX_PROPOSALS_ENV)
                     .ok()
@@ -760,24 +983,32 @@ impl InklingSpeculator {
                 }
             }
         };
-        let min_proposals = spec_cfg.min_proposals.clamp(1, max_proposals);
-        let lookup = LookupWindow::new(spec_cfg.lookup.window, max_proposals);
         let tree_verify_supported = model.supports_tree_verify();
         let has_moe_tensor = model.device().supports_moe_tensor_gemm();
         let w4a8_active = model.activation_format().uses_w4a8_prefill()
             && model.device().supports_w4a8_tensor_matmul()
             && model.config().text.hidden_size < 512;
-        let max_tree_nodes = if spec_tree_enabled()
-            && tree_verify_supported
-            && has_moe_tensor
-            && spec_cfg.max_proposals.is_none()
-            && std::env::var_os(INKLING_SPEC_MAX_PROPOSALS_ENV).is_none()
-            && dcfg.block_size >= 8
-        {
-            metal::nn::loop_ops::MAX_SHORTCONV_BATCHED_ROWS - 1
-        } else {
-            single_lane_max_proposals.max(max_proposals)
+        let max_tree_nodes = match spec_cfg.max_proposals {
+            Some(explicit) if spec_tree_enabled() && tree_verify_supported => {
+                explicit.min(tree_hard_cap)
+            }
+            _ if spec_tree_enabled()
+                && tree_verify_supported
+                && has_moe_tensor
+                && std::env::var_os(INKLING_SPEC_MAX_PROPOSALS_ENV).is_none()
+                && dcfg.block_size >= 8 =>
+            {
+                tree_hard_cap
+            }
+            _ => single_lane_max_proposals.max(max_proposals),
         };
+        let eff_max_proposals = max_proposals.max(max_tree_nodes);
+        let min_proposals = if eff_max_proposals == 0 {
+            1
+        } else {
+            spec_cfg.min_proposals.clamp(1, eff_max_proposals)
+        };
+        let lookup = LookupWindow::new(spec_cfg.lookup.window, eff_max_proposals.max(1));
         let regime = if has_moe_tensor {
             VerifyCostRegime::looped_moe_128_top8_tensor(w4a8_active)
         } else {
@@ -785,24 +1016,48 @@ impl InklingSpeculator {
         };
         let verify_budget = VerifyBudget::new(VerifyBudgetConfig {
             max_lanes: max_concurrency.clamp(1, spec::MAX_VERIFY_LANES),
-            max_lane_proposals: max_tree_nodes,
-            max_total_rows: capture_rows.min(spec::MAX_VERIFY_LANES * 16),
+            max_lane_proposals: max_tree_nodes.max(1),
+            max_total_rows: capture_rows
+                .min(spec::MAX_VERIFY_LANES * metal::nn::loop_ops::MAX_SHORTCONV_BATCHED_ROWS),
             draft_overhead_ratio: if has_moe_tensor { 0.14 } else { 0.15 },
             min_node_probability: if has_moe_tensor { 0.04 } else { 0.10 },
             regime,
         });
+
+        let gpu_tree_ws = if model.device().supports_draft_select_tree()
+            && model.device().supports_pack_relpos_gpu_tree_inputs()
+        {
+            let ws_lanes = max_concurrency.clamp(1, spec::MAX_VERIFY_LANES);
+            Some(
+                DraftSelectTreeWorkspace::new(model.device(), ws_lanes)
+                    .map_err(|e| EngineError::Device(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+
+        let measured_step_costs = if tree_verify_supported {
+            MeasuredStepCosts::measure(model)
+        } else {
+            None
+        };
 
         Ok(Self {
             drafter,
             qwen_capture,
             scratch,
             batch_scratch: None,
+            gpu_tree_ws,
+            measured_step_costs,
             min_proposals,
             max_proposals,
+            explicit_max_proposals: spec_cfg.max_proposals,
             single_lane_max_proposals,
             confidence_threshold,
             cumulative_confidence_gate,
             lookup,
+            suffix_lookup_window: spec_cfg.suffix_lookup_window(),
+            lookup_acceptance: LookupAcceptance::new(),
             mask_token_id,
             tree_verify_supported,
             calibration_tracker: InklingCalibrationTracker::new(
@@ -815,6 +1070,9 @@ impl InklingSpeculator {
                 INKLING_SINGLE_REFIT_CYCLES,
                 0.02,
             ),
+            sampled_calibration_tracker: dflash2::selector::CalibrationTracker::new(),
+            ema_accept_succ: 3.0,
+            ema_accept_trials: 4.0,
             verify_budget,
         })
     }
@@ -879,6 +1137,34 @@ impl InklingSpeculator {
         labels: &[dflash2::selector::CalibrationLabel],
     ) {
         self.single_lane_tracker.observe_cycle(labels);
+    }
+
+    fn sampled_calibration(&self) -> AcceptanceCalibration {
+        self.sampled_calibration_tracker.sampled_calibration()
+    }
+
+    fn observe_sampled_calibration_cycle(
+        &mut self,
+        labels: &[dflash2::selector::CalibrationLabel],
+    ) {
+        self.sampled_calibration_tracker
+            .observe_sampled_cycle(labels);
+    }
+
+    /// Online `(base_step_ms, per_pass_ms_per_1k_kv, ref_rows)` measured by
+    /// [`VerifyBudget`] when a positive KV-pass slope is available for `num_lanes`.
+    fn online_kv_pass_cost(&self, num_lanes: usize) -> Option<(f64, f64, usize)> {
+        let per_pass_ms = self.verify_budget.per_pass_ms_per_1k_kv();
+        let base_step_ms = self.verify_budget.kv_pass_tracker().base_step_ms();
+        if !per_pass_ms.is_finite()
+            || per_pass_ms <= 0.0
+            || !base_step_ms.is_finite()
+            || base_step_ms <= 0.0
+        {
+            return None;
+        }
+        let ref_rows = (8 * num_lanes).clamp(num_lanes.max(1), 32);
+        Some((base_step_ms, per_pass_ms, ref_rows))
     }
 
     fn new_lane(&self, device: &metal::nn::Device) -> Result<InklingSpecLane, GenerationError> {
@@ -1111,6 +1397,46 @@ impl InklingSpeculator {
         }
     }
 
+    fn query_lookup_index(
+        lookup_index: &LookupIndex,
+        anchor: u32,
+        cap: usize,
+    ) -> Option<spec::SuffixMatch> {
+        if cap == 0 || lookup_index.len() < spec::MIN_SUFFIX_MATCH_TOKENS {
+            return None;
+        }
+        if lookup_index.tokens().last() == Some(&anchor) {
+            lookup_index.longest_suffix_match(cap)
+        } else {
+            lookup_index.longest_suffix_match_with_anchor(anchor, cap)
+        }
+    }
+
+    fn select_lookup_match_for_tree(
+        lookup_index: &LookupIndex,
+        anchor: u32,
+        lookup_cap: usize,
+        base_cap: usize,
+        is_stochastic: bool,
+        acceptance: &LookupAcceptance,
+    ) -> (Option<spec::SuffixMatch>, bool) {
+        let suffix_match = Self::query_lookup_index(lookup_index, anchor, lookup_cap).filter(|m| {
+            m.match_tokens >= spec::MIN_SUFFIX_MATCH_TOKENS
+                && acceptance.allows_lookup(is_stochastic, m.match_tokens)
+        });
+        let is_long_lookup = suffix_match.as_ref().is_some_and(|m| {
+            m.proposals.len() > base_cap
+                && acceptance.allows_wide_extension(is_stochastic, m.match_tokens)
+        });
+        (suffix_match, is_long_lookup)
+    }
+
+    fn observe_lookup_observations(&mut self, observations: &[LookupObservation]) {
+        self.lookup_acceptance.observe_batch(observations);
+        self.lookup_acceptance.tick_cycle();
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draft_single_lane(
         &mut self,
         model: &Inkling2Model,
@@ -1118,6 +1444,7 @@ impl InklingSpeculator {
         anchor: u32,
         rotary_pos: u64,
         history: &[u32],
+        lookup_index: &LookupIndex,
         max_allowed: usize,
     ) -> Result<Vec<u32>, GenerationError> {
         let cap = self.single_lane_max_proposals.min(max_allowed);
@@ -1213,18 +1540,55 @@ impl InklingSpeculator {
         if self.cumulative_confidence_gate && history.len() > spec::MIN_SUFFIX_MATCH_TOKENS {
             let ext_cap = self.max_proposals.min(max_allowed);
             if tokens.len() < ext_cap {
-                if let Some(m) = spec::find_longest_suffix_match(
-                    &history[..history.len() - 1],
-                    &[],
-                    anchor,
-                    ext_cap,
-                ) {
-                    if m.match_tokens >= 8
+                if let Some(m) = Self::query_lookup_index(lookup_index, anchor, ext_cap) {
+                    if self.lookup_acceptance.allows_lookup(false, m.match_tokens)
                         && m.proposals.len() > tokens.len()
                         && m.proposals.starts_with(&tokens)
                     {
-                        tokens.extend_from_slice(&m.proposals[tokens.len()..]);
-                        return Ok(self.fallback_or_truncate(tokens, history, ext_cap));
+                        let cur_len = tokens.len();
+                        let max_len = m.proposals.len().min(ext_cap);
+                        let base_w = 1 + cur_len;
+                        let base_gain = 1.0 + cur_len as f64;
+                        let base_cost = f64::from(Self::single_lane_linear_round_cost_for_kv(
+                            base_w,
+                            history.len(),
+                        ))
+                        .max(1.0e-6);
+                        let prefix_surv = (0..cur_len).fold(1.0f64, |acc, d| {
+                            acc * f64::from(self.lookup_acceptance.rate(
+                                false,
+                                m.match_tokens,
+                                d,
+                                LookupAgreement::Top,
+                            ))
+                            .clamp(1.0e-4, 1.0)
+                        });
+                        let mut best_len = cur_len;
+                        let mut best_tps = base_gain / base_cost;
+                        for cand_len in (cur_len + 1)..=max_len {
+                            let marg = self.lookup_acceptance.marginal_chain_gain_above(
+                                false,
+                                m.match_tokens,
+                                max_len,
+                                base_w,
+                                1 + cand_len,
+                            ) / prefix_surv.max(1.0e-4);
+                            let cand_gain = (base_gain + marg).min(1.0 + cand_len as f64);
+                            let cand_cost = f64::from(Self::single_lane_linear_round_cost_for_kv(
+                                1 + cand_len,
+                                history.len(),
+                            ))
+                            .max(1.0e-6);
+                            let tps = cand_gain / cand_cost;
+                            if tps > best_tps {
+                                best_tps = tps;
+                                best_len = cand_len;
+                            }
+                        }
+                        if best_len > cur_len {
+                            tokens.extend_from_slice(&m.proposals[cur_len..best_len]);
+                            return Ok(self.fallback_or_truncate(tokens, history, ext_cap));
+                        }
                     }
                 }
             }
@@ -1308,7 +1672,7 @@ impl InklingSpeculator {
         mut tokens: Vec<u32>,
         confs: &[f32],
         anchor: u32,
-        history: &[u32],
+        lookup_index: &LookupIndex,
         cap: usize,
         cal: AcceptanceCalibration,
     ) -> (Vec<u32>, Vec<f32>, Vec<Option<f32>>) {
@@ -1340,33 +1704,35 @@ impl InklingSpeculator {
             step_logits.push(None);
         }
 
-        if history.len() > spec::MIN_SUFFIX_MATCH_TOKENS {
-            if let Some(m) =
-                spec::find_longest_suffix_match(&history[..history.len() - 1], &[], anchor, cap)
+        if let Some(m) = Self::query_lookup_index(lookup_index, anchor, cap) {
+            if self.lookup_acceptance.allows_lookup(false, m.match_tokens)
+                && !m.proposals.is_empty()
             {
-                if m.match_tokens >= 4 && !m.proposals.is_empty() {
-                    let common = tokens
-                        .iter()
-                        .zip(m.proposals.iter())
-                        .take_while(|(a, b)| a == b)
-                        .count();
-                    for (pos, est) in estimates.iter_mut().enumerate().take(common) {
-                        let lk_surv = 0.94f32.powi((pos + 1) as i32);
-                        *est = (*est).max(lk_surv);
+                let common = tokens
+                    .iter()
+                    .zip(m.proposals.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                for (pos, est) in estimates.iter_mut().enumerate().take(common) {
+                    let lk_surv = 0.94f32.powi((pos + 1) as i32);
+                    if lk_surv > *est {
+                        *est = lk_surv;
+                        // Exclude lookup-boosted verbatim edges from neural calibration.
+                        step_logits[pos] = None;
                     }
-                    if common == tokens.len() && m.proposals.len() > tokens.len() {
-                        let extra_end = m.proposals.len().min(cap);
-                        for (pos, &tok) in m
-                            .proposals
-                            .iter()
-                            .enumerate()
-                            .take(extra_end)
-                            .skip(tokens.len())
-                        {
-                            tokens.push(tok);
-                            estimates.push(0.92f32.powi((pos + 1) as i32));
-                            step_logits.push(None);
-                        }
+                }
+                if common == tokens.len() && m.proposals.len() > tokens.len() {
+                    let extra_end = m.proposals.len().min(cap);
+                    for (pos, &tok) in m
+                        .proposals
+                        .iter()
+                        .enumerate()
+                        .take(extra_end)
+                        .skip(tokens.len())
+                    {
+                        tokens.push(tok);
+                        estimates.push(0.92f32.powi((pos + 1) as i32));
+                        step_logits.push(None);
                     }
                 }
             }
@@ -1408,6 +1774,7 @@ impl InklingSpeculator {
         anchor: u32,
         rotary_pos: u64,
         history: &[u32],
+        lookup_index: &LookupIndex,
         max_allowed: usize,
         remaining_tokens: Option<usize>,
     ) -> Result<(Vec<u32>, Vec<Option<f32>>), GenerationError> {
@@ -1516,8 +1883,14 @@ impl InklingSpeculator {
             .collect();
 
         let cal = self.active_calibration();
-        let (mut tokens, estimates, mut step_logits) = self
-            .build_calibrated_chain_candidates(raw_tokens, &confs, anchor, history, cand_cap, cal);
+        let (mut tokens, estimates, mut step_logits) = self.build_calibrated_chain_candidates(
+            raw_tokens,
+            &confs,
+            anchor,
+            lookup_index,
+            cand_cap,
+            cal,
+        );
         let plan = self.verify_budget.allocate(&[LaneVerifyInput {
             estimates: &estimates,
             max_proposals: cand_cap,
@@ -1558,6 +1931,7 @@ impl InklingSpeculator {
             u32,
             u64,
             &[u32],
+            &LookupIndex,
             usize,
             Option<usize>,
         )],
@@ -1576,7 +1950,7 @@ impl InklingSpeculator {
         let mask_id = self.mask_token_id;
         let lane_tokens: Vec<Vec<u32>> = requests
             .iter()
-            .map(|&(_, _, anchor, _, _, _, _)| {
+            .map(|&(_, _, anchor, _, _, _, _, _)| {
                 let mut v = vec![mask_id; block_size];
                 v[0] = anchor;
                 v
@@ -1591,7 +1965,7 @@ impl InklingSpeculator {
             let mut batch_lanes: Vec<BatchDraftLane<'_>> = requests
                 .iter_mut()
                 .zip(lane_tokens.iter())
-                .map(|((_, lane, _, rpos, _, _, _), toks)| {
+                .map(|((_, lane, _, rpos, _, _, _, _), toks)| {
                     let pending_commit = lane.pending_commit.take().map(|c| PendingCommitSpec {
                         slot_row_offset: c.slot_row_offset,
                         rows: c.rows,
@@ -1630,7 +2004,7 @@ impl InklingSpeculator {
             vec![None; total_active_lanes];
         let mut history_by_active: Vec<Option<(&[u32], usize)>> = vec![None; total_active_lanes];
 
-        for (req_idx, (raw, &(act_idx, _, anchor, _, history, max_allowed, _))) in
+        for (req_idx, (raw, &(act_idx, _, anchor, _, history, lookup_index, max_allowed, _))) in
             raw_chains.into_iter().zip(requests.iter()).enumerate()
         {
             let cap = cand_cap_global.min(max_allowed);
@@ -1643,7 +2017,7 @@ impl InklingSpeculator {
                 .map(|c| f32::from_le_bytes(*c))
                 .collect();
             let (toks, ests, logits) =
-                self.build_calibrated_chain_candidates(raw, &confs, anchor, history, cap, cal);
+                self.build_calibrated_chain_candidates(raw, &confs, anchor, lookup_index, cap, cal);
             cands_by_active[act_idx] = Some((toks, ests, logits, cap));
             history_by_active[act_idx] = Some((history, cap));
         }
@@ -1716,6 +2090,155 @@ impl InklingSpeculator {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draft_single_sampled_chain(
+        &mut self,
+        model: &Inkling2Model,
+        session: &mut Inkling2GpuSession,
+        mut pending_compaction: Option<PendingTreeCompaction>,
+        lane: &mut InklingSpecLane,
+        anchor: u32,
+        rotary_pos: u64,
+        max_allowed: usize,
+        cfg: dflash2::DraftSampleConfig,
+    ) -> Result<Option<dflash2::SampledDraftChain>, GenerationError> {
+        let block_size = self.drafter.config().block_size;
+        let cap = self
+            .single_lane_max_proposals
+            .min(max_allowed)
+            .min(block_size.saturating_sub(1));
+        if cap == 0 || block_size <= 1 {
+            let mut slice = [lane];
+            if let Some(ptc) = pending_compaction.take() {
+                let mut single = [inkling2::Inkling2TreeCompaction {
+                    session,
+                    snapshot: &ptc.snapshot,
+                    accepted_rows: &ptc.accepted_rows,
+                    capture_row_offset: ptc.capture_row_offset,
+                }];
+                self.flush_compactions_and_pending_lanes(model, &mut single, &mut slice)?;
+            } else {
+                self.flush_pending_lanes(model, &mut slice)?;
+            }
+            return Ok(None);
+        }
+
+        let vocab_size = self.drafter.geometry().vocab_size;
+        let mut block_tokens = vec![self.mask_token_id; block_size];
+        block_tokens[0] = anchor;
+        self.scratch
+            .write_validated_tokens(&block_tokens, vocab_size)
+            .map_err(|e| GenerationError::Device(e.to_string()))?;
+
+        let pending = lane.pending_commit.take();
+        if let Some(c) = pending {
+            if c.rows > block_size {
+                if let Some(ptc) = pending_compaction.take() {
+                    model
+                        .compact_accepted_tree(session, &ptc.snapshot, &ptc.accepted_rows)
+                        .map_err(map_model_error)?;
+                }
+                self.commit_captured_for_lane(
+                    model,
+                    lane,
+                    c.slot_row_offset,
+                    c.rows,
+                    c.rotary_base,
+                )?;
+            }
+        }
+
+        let vocab = TargetVocabulary::borrow_inkling2(model.vocabulary_ref());
+        let enc = model
+            .device()
+            .encode()
+            .map_err(|e| GenerationError::Device(e.to_string()))?;
+        let mut had_non_contig = false;
+        let comp_res: Result<(), GenerationError> = if let Some(ref ptc) = pending_compaction {
+            let single = [inkling2::Inkling2TreeCompaction {
+                session,
+                snapshot: &ptc.snapshot,
+                accepted_rows: &ptc.accepted_rows,
+                capture_row_offset: ptc.capture_row_offset,
+            }];
+            match model.encode_compact_accepted_trees(&enc, &single) {
+                Ok(flag) => {
+                    had_non_contig = flag;
+                    Ok(())
+                }
+                Err(e) => Err(map_model_error(e)),
+            }
+        } else {
+            Ok(())
+        };
+        let commit_res = comp_res.and_then(|()| {
+            if let Some(c) = pending.filter(|c| c.rows <= block_size) {
+                let Some(cap_plan) = model.capture_plan() else {
+                    return Err(GenerationError::Device(
+                        "missing Inkling2 capture plan for speculative commit".to_string(),
+                    ));
+                };
+                self.drafter
+                    .encode_commit_captured_slots_small(
+                        &enc,
+                        &mut self.scratch,
+                        &mut lane.context,
+                        cap_plan.visit_ids(),
+                        cap_plan.width(),
+                        cap_plan.max_rows(),
+                        cap_plan.slots(),
+                        c.slot_row_offset,
+                        c.rows,
+                        c.rotary_base,
+                    )
+                    .map_err(|e| GenerationError::Device(e.to_string()))
+            } else {
+                Ok(())
+            }
+        });
+        let fwd = commit_res
+            .and_then(|()| {
+                self.drafter
+                    .forward(
+                        &enc,
+                        &mut self.scratch,
+                        &lane.context,
+                        &vocab,
+                        rotary_pos,
+                        block_size,
+                    )
+                    .map_err(|e| GenerationError::Device(e.to_string()))
+            })
+            .and_then(|()| {
+                self.drafter
+                    .select_tree_scores(&enc, &self.scratch)
+                    .map_err(|e| GenerationError::Device(e.to_string()))
+            });
+        let fin = enc.finish();
+        fwd?;
+        fin.map_err(|e| GenerationError::Device(e.to_string()))?;
+        if let Some(ptc) = pending_compaction.take() {
+            let mut single = [inkling2::Inkling2TreeCompaction {
+                session,
+                snapshot: &ptc.snapshot,
+                accepted_rows: &ptc.accepted_rows,
+                capture_row_offset: ptc.capture_row_offset,
+            }];
+            model
+                .finish_compact_accepted_trees(&mut single, had_non_contig)
+                .map_err(map_model_error)?;
+        }
+
+        let chain = self
+            .drafter
+            .read_sampled_draft_chain(&self.scratch, anchor, cap, cfg)
+            .map_err(|e| GenerationError::Device(e.to_string()))?;
+        if chain.drafted() == 0 {
+            return Ok(None);
+        }
+        Ok(Some(chain))
+    }
+
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn draft_single_scored_tree(
         &mut self,
@@ -1726,15 +2249,28 @@ impl InklingSpeculator {
         anchor: u32,
         rotary_pos: u64,
         history: &[u32],
+        lookup_index: &LookupIndex,
         max_allowed: usize,
         remaining_tokens: Option<usize>,
         num_active_lanes: usize,
-    ) -> Result<Option<(Option<ScoredDraftTree>, DraftTree, Vec<usize>)>, GenerationError> {
-        let lookup_max = self
+        sample_cfg: Option<dflash2::DraftSampleConfig>,
+    ) -> Result<Option<InklingDraftedTree>, GenerationError> {
+        let max_tree_cap = metal::nn::loop_ops::MAX_SHORTCONV_BATCHED_ROWS - 1;
+        let budget_lane_cap = self
             .verify_budget
-            .max_candidate_proposals_per_lane(num_active_lanes)
-            .min(max_allowed);
-        let base_cand_cap = self.single_lane_max_proposals.min(lookup_max);
+            .max_candidate_proposals_per_lane(num_active_lanes);
+        let lookup_max = match self.explicit_max_proposals {
+            Some(explicit) => explicit.min(max_tree_cap).min(max_allowed),
+            None if num_active_lanes <= 2 && self.tree_verify_supported => max_tree_cap
+                .min(self.verify_budget.config().max_lane_proposals)
+                .max(budget_lane_cap)
+                .min(max_allowed),
+            None => budget_lane_cap.min(max_allowed),
+        };
+        let base_cand_cap = self
+            .single_lane_max_proposals
+            .min(budget_lane_cap)
+            .min(lookup_max);
         let block_size = self.drafter.config().block_size;
         if base_cand_cap == 0 || block_size <= 1 {
             let mut slice = [lane];
@@ -1866,41 +2402,39 @@ impl InklingSpeculator {
                 .map_err(map_model_error)?;
         }
 
-        let suffix_match = (history.len() > spec::MIN_SUFFIX_MATCH_TOKENS)
-            .then(|| {
-                spec::find_longest_suffix_match(
-                    &history[..history.len() - 1],
-                    &[],
-                    anchor,
-                    lookup_max,
-                )
-            })
-            .flatten();
+        let is_stochastic = sample_cfg.is_some();
+        let (suffix_match, is_long_lookup) = Self::select_lookup_match_for_tree(
+            lookup_index,
+            anchor,
+            lookup_max,
+            base_cand_cap,
+            is_stochastic,
+            &self.lookup_acceptance,
+        );
         // Extract up to `lookup_max` (`15` on TensorOps targets, `7` on non-TensorOps) calibrated
         // best-first candidates so off-spine branches never crowd out deep greedy-spine slots, and
         // price `w = 2..=8` (`_m8`) vs `w = 9..=16` (`c2_r16` + 2nd `b8` Split-KV pass) against
-        // measured M5 Max sunk-drafter round latencies.
-        let is_long_lookup = matches!(
-            &suffix_match,
-            Some(m) if m.match_tokens >= 6 && m.proposals.len() > base_cand_cap
-        );
+        // calibrated Apple10 TensorOps sunk-drafter round latencies.
         let cand_cap = match &suffix_match {
             Some(m) if is_long_lookup => m.proposals.len().min(lookup_max),
             _ => base_cand_cap,
         };
-        let raw_cand_cap = if !is_long_lookup && num_active_lanes == 1 && self.tree_verify_supported
+        let raw_cand_cap = if !is_long_lookup
+            && (num_active_lanes == 1 || (is_stochastic && num_active_lanes <= 2))
+            && self.tree_verify_supported
         {
             cand_cap.max(lookup_max).max(15)
         } else {
             cand_cap
         };
-        let lookup_ref = suffix_match
-            .as_ref()
-            .filter(|m| num_active_lanes > 1 || m.match_tokens >= 6)
-            .map(|m| LookupChain {
-                match_tokens: m.match_tokens,
-                proposals: &m.proposals[..m.proposals.len().min(raw_cand_cap)],
-            });
+        let lookup_prop_cap = raw_cand_cap.max(lookup_max);
+        let lookup_ref = suffix_match.as_ref().map(|m| {
+            LookupChain::with_acceptance(
+                m.match_tokens,
+                &m.proposals[..m.proposals.len().min(lookup_prop_cap)],
+                &self.lookup_acceptance,
+            )
+        });
         let calibration = if num_active_lanes == 1 {
             self.single_lane_calibration()
         } else {
@@ -1909,15 +2443,96 @@ impl InklingSpeculator {
         let scored = self
             .drafter
             .read_scored_draft_tree(&self.scratch, anchor, raw_cand_cap, calibration, lookup_ref)
-            .map_err(|e| GenerationError::Device(e.to_string()))?;
+            .map_err(|e| GenerationError::Device(e.to_string()))?
+            .with_sampled_calibration(self.sampled_calibration());
 
         let rem_max = remaining_tokens
             .map_or(lookup_max, |rem| rem.saturating_sub(1))
             .min(lookup_max);
-        if !is_long_lookup && num_active_lanes == 1 && self.confidence_threshold.is_none() {
+
+        if let Some(cfg) = sample_cfg {
+            let draft_slots = block_size.saturating_sub(1);
+            let lookup_avail_nodes = suffix_match.as_ref().map_or(0, |m| m.proposals.len());
+            let max_cand = if let Some(explicit) = self.explicit_max_proposals {
+                explicit.min(max_tree_cap).min(rem_max)
+            } else if self.tree_verify_supported && num_active_lanes <= 2 {
+                STOCHASTIC_BRANCH_MAX_NODES
+                    .max(cand_cap)
+                    .max(lookup_avail_nodes)
+                    .min(max_tree_cap)
+                    .min(rem_max)
+            } else {
+                cand_cap.min(rem_max)
+            };
+            let est = scored.stochastic_node_estimates(cfg, max_cand);
+            let online_kv = self.online_kv_pass_cost(1);
+            let keep_nodes = match self.explicit_max_proposals {
+                Some(explicit) => explicit.min(max_cand).min(est.len()),
+                None if num_active_lanes <= 2 && self.confidence_threshold.is_none() => {
+                    Self::select_single_lane_stochastic_nodes_for_budget(
+                        &est,
+                        max_cand,
+                        self.min_proposals,
+                        history.len(),
+                        draft_slots,
+                        lookup_avail_nodes,
+                        model.kv_format(),
+                        online_kv,
+                    )
+                }
+                None => {
+                    let plan = self.verify_budget.allocate_with_contexts(
+                        &[LaneVerifyInput {
+                            estimates: &est,
+                            max_proposals: max_cand,
+                            remaining_tokens,
+                        }],
+                        1,
+                        &[history.len()],
+                    );
+                    plan.proposals_per_lane.first().copied().unwrap_or(0)
+                }
+            };
+            if keep_nodes >= self.min_proposals {
+                let sampled = scored.to_stochastic_tree(keep_nodes, cfg);
+                if sampled.drafted() >= self.min_proposals {
+                    return Ok(Some(InklingDraftedTree::Stochastic { sampled }));
+                }
+            }
+            return match degrade(&self.lookup, history, history.len(), false) {
+                Degraded::Verify(mut lk) => {
+                    if lk.tokens.len() > base_cand_cap {
+                        lk.tokens.truncate(base_cand_cap);
+                    }
+                    if lk.tokens.is_empty() {
+                        Ok(None)
+                    } else {
+                        let sampled = Self::chain_to_sampled_tree(anchor, &lk.tokens);
+                        Ok(Some(InklingDraftedTree::Stochastic { sampled }))
+                    }
+                }
+                Degraded::SingleRow => Ok(None),
+            };
+        }
+
+        if let Some(explicit) = self.explicit_max_proposals {
+            let keep = explicit
+                .min(max_tree_cap)
+                .min(rem_max)
+                .min(scored.max_drafted());
+            if keep >= self.min_proposals {
+                let (raw_tree, raw_map) = scored.to_tree_with_labels(keep);
+                let (tree, new_to_raw) = Self::reorder_tree_greedy_spine_first(&raw_tree, &raw_map);
+                return Ok(Some(InklingDraftedTree::Greedy {
+                    scored: Some(scored),
+                    tree,
+                    new_to_raw,
+                }));
+            }
+        } else if !is_long_lookup && num_active_lanes == 1 && self.confidence_threshold.is_none() {
             let linear_cap = base_cand_cap.min(rem_max);
             let branch_cap = if self.tree_verify_supported {
-                12usize.min(rem_max).max(linear_cap)
+                max_tree_cap.min(rem_max).max(linear_cap)
             } else {
                 linear_cap
             };
@@ -1926,22 +2541,34 @@ impl InklingSpeculator {
                 linear_cap,
                 branch_cap,
                 self.min_proposals,
-                false,
+                history.len() >= 512,
             ) {
-                return Ok(Some((Some(scored), tree, new_to_raw)));
+                return Ok(Some(InklingDraftedTree::Greedy {
+                    scored: Some(scored),
+                    tree,
+                    new_to_raw,
+                }));
             }
         } else {
             let estimates = scored.node_estimates();
             let capped_estimates = &estimates[..estimates.len().min(cand_cap)];
-            let plan = self.verify_budget.allocate(&[LaneVerifyInput {
-                estimates: capped_estimates,
-                max_proposals: cand_cap,
-                remaining_tokens,
-            }]);
+            let plan = self.verify_budget.allocate_with_contexts(
+                &[LaneVerifyInput {
+                    estimates: capped_estimates,
+                    max_proposals: cand_cap,
+                    remaining_tokens,
+                }],
+                1,
+                &[history.len()],
+            );
             let plan_keep = plan.proposals_per_lane.first().copied().unwrap_or(0);
             if plan_keep >= self.min_proposals {
                 let (tree, new_to_raw) = scored.to_tree_with_labels(plan_keep);
-                return Ok(Some((Some(scored), tree, new_to_raw)));
+                return Ok(Some(InklingDraftedTree::Greedy {
+                    scored: Some(scored),
+                    tree,
+                    new_to_raw,
+                }));
             }
         }
         match degrade(&self.lookup, history, history.len(), false) {
@@ -1953,34 +2580,386 @@ impl InklingSpeculator {
                     Ok(None)
                 } else {
                     let tree = Self::chain_to_linear_tree(anchor, &lk.tokens);
-                    Ok(Some((None, tree, Vec::new())))
+                    Ok(Some(InklingDraftedTree::Greedy {
+                        scored: None,
+                        tree,
+                        new_to_raw: Vec::new(),
+                    }))
                 }
             }
             Degraded::SingleRow => Ok(None),
         }
     }
 
-    fn single_lane_linear_round_cost(w: usize, long_ctx: bool) -> f32 {
-        let rows = w.max(1);
-        if rows == 1 {
-            1.0
-        } else if rows <= 8 {
-            // Measured M5 Max sunk-drafter round cost with visit-2 command flush (`16.8 ms` at
-            // `w=1` -> `19.8 ms` at `w=2` -> `28.8 ms` at `w=8`, `+0.088`/row inside `_m8`).
-            1.18 + 0.088 * ((rows - 2) as f32)
-        } else if long_ctx {
-            // At `seq_len >= 512` (e.g. `733`-token VLM prompts), fixed Split-KV + DFlash2 context
-            // overhead dilutes the `_m8 -> BM=16` relative step step-up (`~1.08x` vs `w=8`).
-            1.85 + 0.025 * ((rows - 9) as f32)
-        } else {
-            // Single `BM = 16` TensorOps tile (`moe_gemm_w13_situ_q4_idx_tensor_m16` +
-            // `q6_sg_tensor_m32` + 2-pass `b8` Split-KV, `~34.5 ms` at `w=9` -> `~38.5 ms` at `w=16`).
-            2.04 + 0.036 * ((rows - 9) as f32)
+    fn chain_to_sampled_tree(anchor: u32, proposals: &[u32]) -> dflash2::SampledDraftTree {
+        let tree = Self::chain_to_linear_tree(anchor, proposals);
+        let w = tree.width();
+        let mut nodes = Vec::with_capacity(w);
+        for r in 0..w {
+            if r + 1 < w {
+                let tok = tree.tokens[r + 1];
+                nodes.push(dflash2::SampledTreeNode {
+                    cand_ids: vec![tok],
+                    children: vec![dflash2::SampledTreeChild {
+                        child_row: r + 1,
+                        cand_slot: 0,
+                        cand_probs: vec![1.0],
+                    }],
+                });
+            } else {
+                nodes.push(dflash2::SampledTreeNode::default());
+            }
+        }
+        dflash2::SampledDraftTree {
+            tree,
+            nodes,
+            lookup_feedback: None,
         }
     }
 
+    #[cfg(test)]
+    fn select_single_lane_stochastic_nodes(
+        estimates: &[f32],
+        max_nodes: usize,
+        min_proposals: usize,
+        kv_tokens: usize,
+    ) -> usize {
+        Self::select_single_lane_stochastic_nodes_for_drafter(
+            estimates,
+            max_nodes,
+            min_proposals,
+            kv_tokens,
+            7,
+            0,
+            metal::kv_pool::KvFormat::Int8,
+        )
+    }
+
+    #[cfg(test)]
+    fn select_single_lane_stochastic_nodes_for_drafter(
+        estimates: &[f32],
+        max_nodes: usize,
+        min_proposals: usize,
+        kv_tokens: usize,
+        draft_slots: usize,
+        lookup_avail_nodes: usize,
+        kv_format: metal::kv_pool::KvFormat,
+    ) -> usize {
+        Self::select_single_lane_stochastic_nodes_for_budget(
+            estimates,
+            max_nodes,
+            min_proposals,
+            kv_tokens,
+            draft_slots,
+            lookup_avail_nodes,
+            kv_format,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_single_lane_stochastic_nodes_for_budget(
+        estimates: &[f32],
+        max_nodes: usize,
+        min_proposals: usize,
+        kv_tokens: usize,
+        draft_slots: usize,
+        lookup_avail_nodes: usize,
+        kv_format: metal::kv_pool::KvFormat,
+        online_kv_pass_cost: Option<(f64, f64, usize)>,
+    ) -> usize {
+        // Multi-child stochastic trees scale up to `STOCHASTIC_BRANCH_MAX_NODES` (`W = 16`)
+        // on pure drafter candidates and up to `lookup_avail_nodes` (`W <= 32`) when a
+        // lookup continuation chain provides calibrated nodes whose marginal `cum_e / step_cost`
+        // strictly beats smaller `W`.
+        let slot_cap = if draft_slots <= 7 {
+            max_nodes.min(STOCHASTIC_BRANCH_MAX_NODES.max(lookup_avail_nodes))
+        } else {
+            max_nodes
+        };
+        let cap = slot_cap.min(estimates.len());
+        if cap < min_proposals {
+            return 0;
+        }
+        let step_cost = |w: usize| -> f64 {
+            if let Some((base_step_ms, per_pass_ms, ref_rows)) = online_kv_pass_cost {
+                if kv_tokens > 0 {
+                    let ref_rel = f64::from(Self::single_lane_tree_round_cost_for_kv_and_format(
+                        ref_rows.max(1),
+                        0,
+                        kv_format,
+                    ))
+                    .max(1.0e-3);
+                    let w_rel = f64::from(Self::single_lane_tree_round_cost_for_kv_and_format(
+                        w, 0, kv_format,
+                    ))
+                    .max(1.0e-3);
+                    let compute_ms = base_step_ms * (w_rel / ref_rel);
+                    // `BQ=32` covers `w <= 10` in one tile (`GQA=3`), `BQ=64` covers
+                    // `w = 11..=21` in one tile (~1.25x KV cost), and `w = 22..=32` uses
+                    // two `BQ=64` tiles (~2.0x KV cost).
+                    let attn_factor = if w <= 10 {
+                        1.0
+                    } else if w <= 21 {
+                        1.25
+                    } else {
+                        2.0
+                    };
+                    let passes_1k = attn_factor * (kv_tokens as f64 / 1_000.0);
+                    return (compute_ms + per_pass_ms * passes_1k).max(1.0e-6);
+                }
+            }
+            f64::from(Self::single_lane_tree_round_cost_for_kv_and_format(
+                w, kv_tokens, kv_format,
+            ))
+            .max(1.0e-6)
+        };
+        let mut cum_e = 1.0f64;
+        let mut best_k = 0usize;
+        let mut best_eff = 1.0f64 / step_cost(1);
+        for (idx, &est) in estimates.iter().take(cap).enumerate() {
+            let k = idx + 1;
+            if !est.is_finite() || est < 0.06 {
+                break;
+            }
+            cum_e += f64::from(est.clamp(0.0, 1.0));
+            if k < min_proposals {
+                continue;
+            }
+            let eff = cum_e / step_cost(1 + k);
+            if eff > best_eff {
+                best_eff = eff;
+                best_k = k;
+            }
+        }
+        best_k
+    }
+
+    fn single_lane_linear_round_cost(w: usize, long_ctx: bool) -> f32 {
+        Self::single_lane_linear_round_cost_for_kv(w, if long_ctx { 1024 } else { 0 })
+    }
+
+    fn single_lane_linear_round_cost_for_kv(w: usize, kv_tokens: usize) -> f32 {
+        Self::single_lane_linear_round_cost_for_kv_and_format(
+            w,
+            kv_tokens,
+            metal::kv_pool::KvFormat::Int8,
+        )
+    }
+
+    fn single_lane_linear_round_cost_for_kv_and_format(
+        w: usize,
+        kv_tokens: usize,
+        kv_format: metal::kv_pool::KvFormat,
+    ) -> f32 {
+        let rows = w.max(1);
+        if rows == 1 {
+            return 1.0;
+        }
+        if rows <= 8 {
+            return 1.14 + 0.052 * ((rows - 2) as f32);
+        }
+        let deep_kv = kv_tokens >= 8_192;
+        let long_ctx = kv_tokens >= 512;
+        let wide_kv_bytes = kv_format.element_bytes() >= 2;
+        // Crossing `w = 8 -> 16` switches from skinny projections and single-pass
+        // GQA Split-KV into wider MoE tiles and multi-group attention, with
+        // higher KV bandwidth pressure when `kv_format` uses >= 2 bytes/element.
+        let (base9, slope9) = if deep_kv && wide_kv_bytes {
+            (1.78f32, 0.040f32)
+        } else if deep_kv {
+            (1.55f32, 0.030f32)
+        } else if long_ctx {
+            (1.49f32, 0.025f32)
+        } else {
+            (1.52f32, 0.0285f32)
+        };
+        let mut c = base9 + slope9 * ((rows.min(16) - 9) as f32);
+        if rows > 16 {
+            let r17 = rows.min(21) - 16;
+            c += 0.10 + 0.038 * (r17 as f32);
+        }
+        if rows > 21 {
+            // Second `BQ = 64` GQA Split-KV `q_block` doubles global KV DRAM reads.
+            let r22 = rows.min(32) - 21;
+            let (q2_base, q2_slope) = if deep_kv && wide_kv_bytes {
+                (0.26f32, 0.052f32)
+            } else {
+                (0.18f32, 0.042f32)
+            };
+            c += q2_base + q2_slope * (r22 as f32);
+        }
+        if rows > 32 {
+            let r33 = rows - 32;
+            c += 0.22 + 0.048 * (r33 as f32);
+        }
+        c
+    }
+
     fn single_lane_tree_round_cost(w: usize, long_ctx: bool) -> f32 {
-        Self::single_lane_linear_round_cost(w, long_ctx) + if w <= 8 { 0.010 } else { 0.025 }
+        Self::single_lane_tree_round_cost_for_kv(w, if long_ctx { 1024 } else { 0 })
+    }
+
+    fn single_lane_tree_round_cost_for_kv(w: usize, kv_tokens: usize) -> f32 {
+        Self::single_lane_tree_round_cost_for_kv_and_format(
+            w,
+            kv_tokens,
+            metal::kv_pool::KvFormat::Int8,
+        )
+    }
+
+    fn single_lane_tree_round_cost_for_kv_and_format(
+        w: usize,
+        kv_tokens: usize,
+        kv_format: metal::kv_pool::KvFormat,
+    ) -> f32 {
+        Self::single_lane_linear_round_cost_for_kv_and_format(w, kv_tokens, kv_format)
+            + if w <= 8 { 0.010 } else { 0.015 }
+    }
+
+    fn two_lane_tree_round_cost_for_kv(
+        total_rows: usize,
+        max_kv_tokens: usize,
+        kv_format: metal::kv_pool::KvFormat,
+    ) -> f32 {
+        let rows = total_rows.max(2);
+        let deep_kv = max_kv_tokens >= 8_192;
+        let long_ctx = max_kv_tokens >= 512;
+        let wide_kv_bytes = kv_format.element_bytes() >= 2;
+        if rows <= 2 {
+            1.0
+        } else if rows <= 16 {
+            if long_ctx {
+                1.29 + 0.0185 * ((rows - 3) as f32)
+            } else {
+                1.31 + 0.0195 * ((rows - 3) as f32)
+            }
+        } else if rows <= 32 {
+            let (base17, slope17) = if deep_kv && wide_kv_bytes {
+                (1.74f32, 0.032f32)
+            } else if deep_kv {
+                (1.59f32, 0.0235f32)
+            } else if long_ctx {
+                (1.56f32, 0.0245f32)
+            } else {
+                (1.59f32, 0.0255f32)
+            };
+            base17 + slope17 * ((rows - 17) as f32)
+        } else if deep_kv && wide_kv_bytes {
+            2.26 + 0.036 * ((rows - 33) as f32)
+        } else if deep_kv {
+            2.12 + 0.032 * ((rows - 33) as f32)
+        } else if long_ctx {
+            1.97 + 0.028 * ((rows - 33) as f32)
+        } else {
+            2.01 + 0.029 * ((rows - 33) as f32)
+        }
+    }
+
+    #[cfg(test)]
+    fn select_two_lane_stochastic_proposals_for_kv(
+        est_vecs: &[Vec<f32>],
+        lane_caps: &[usize],
+        min_proposals: usize,
+        max_total_rows: usize,
+        max_kv_tokens: usize,
+        kv_format: metal::kv_pool::KvFormat,
+    ) -> Vec<usize> {
+        Self::select_two_lane_stochastic_proposals_for_budget(
+            est_vecs,
+            lane_caps,
+            min_proposals,
+            max_total_rows,
+            [max_kv_tokens, max_kv_tokens],
+            kv_format,
+            None,
+        )
+    }
+
+    fn select_two_lane_stochastic_proposals_for_budget(
+        est_vecs: &[Vec<f32>],
+        lane_caps: &[usize],
+        min_proposals: usize,
+        max_total_rows: usize,
+        lane_kv_tokens: [usize; 2],
+        kv_format: metal::kv_pool::KvFormat,
+        online_kv_pass_cost: Option<(f64, f64, usize)>,
+    ) -> Vec<usize> {
+        debug_assert_eq!(est_vecs.len(), 2);
+        debug_assert_eq!(lane_caps.len(), 2);
+        let max_lane_cap = metal::nn::loop_ops::MAX_SHORTCONV_BATCHED_ROWS - 1;
+        let row_limit =
+            max_total_rows.clamp(2, 2 * metal::nn::loop_ops::MAX_SHORTCONV_BATCHED_ROWS);
+        let caps = [
+            lane_caps[0].min(est_vecs[0].len()).min(max_lane_cap),
+            lane_caps[1].min(est_vecs[1].len()).min(max_lane_cap),
+        ];
+        let max_kv_tokens = lane_kv_tokens[0].max(lane_kv_tokens[1]);
+        let pair_cost = |cur: [usize; 2]| -> f64 {
+            let total_rows = 2 + cur[0] + cur[1];
+            if let Some((base_step_ms, per_pass_ms, ref_rows)) = online_kv_pass_cost {
+                if max_kv_tokens > 0 {
+                    let ref_rel = f64::from(Self::two_lane_tree_round_cost_for_kv(
+                        ref_rows.max(2),
+                        0,
+                        kv_format,
+                    ))
+                    .max(1.0e-3);
+                    let w_rel = f64::from(Self::two_lane_tree_round_cost_for_kv(
+                        total_rows, 0, kv_format,
+                    ))
+                    .max(1.0e-3);
+                    let compute_ms = base_step_ms * (w_rel / ref_rel);
+                    let passes_1k = (spec::verify_budget::kv_passes_for_rows(1 + cur[0]) as f64)
+                        * (lane_kv_tokens[0] as f64 / 1_000.0)
+                        + (spec::verify_budget::kv_passes_for_rows(1 + cur[1]) as f64)
+                            * (lane_kv_tokens[1] as f64 / 1_000.0);
+                    return (compute_ms + per_pass_ms * passes_1k).max(1.0e-6);
+                }
+            }
+            f64::from(Self::two_lane_tree_round_cost_for_kv(
+                total_rows,
+                max_kv_tokens,
+                kv_format,
+            ))
+            .max(1.0e-6)
+        };
+        let mut cur = [0usize; 2];
+        let mut best = [0usize; 2];
+        let mut sum_e = 2.0f64;
+        let mut best_eff = 2.0f64 / pair_cost([0, 0]);
+        while 2 + cur[0] + cur[1] < row_limit {
+            let next_a = (cur[0] < caps[0])
+                .then(|| est_vecs[0][cur[0]])
+                .filter(|p| p.is_finite() && *p >= 0.06);
+            let next_b = (cur[1] < caps[1])
+                .then(|| est_vecs[1][cur[1]])
+                .filter(|p| p.is_finite() && *p >= 0.06);
+            let (pick, p) = match (next_a, next_b) {
+                (Some(pa), Some(pb)) => {
+                    if pa > pb || (pa == pb && cur[0] <= cur[1]) {
+                        (0usize, pa)
+                    } else {
+                        (1usize, pb)
+                    }
+                }
+                (Some(pa), None) => (0usize, pa),
+                (None, Some(pb)) => (1usize, pb),
+                (None, None) => break,
+            };
+            cur[pick] += 1;
+            sum_e += f64::from(p.clamp(0.0, 1.0));
+            let valid = (cur[0] == 0 || cur[0] >= min_proposals)
+                && (cur[1] == 0 || cur[1] >= min_proposals);
+            if valid {
+                let eff = sum_e / pair_cost(cur);
+                if eff > best_eff {
+                    best_eff = eff;
+                    best = cur;
+                }
+            }
+        }
+        vec![best[0], best[1]]
     }
 
     /// Reorder `tree` so the primary greedy spine (`min_by_key(new_to_raw)` from root) occupies
@@ -2340,8 +3319,7 @@ impl InklingSpeculator {
         ))
     }
 
-    #[allow(clippy::type_complexity)]
-    fn draft_scored_trees_batch(
+    fn draft_sampled_chains_batch(
         &mut self,
         model: &Inkling2Model,
         total_active_lanes: usize,
@@ -2351,76 +3329,34 @@ impl InklingSpeculator {
             &mut InklingSpecLane,
             u32,
             u64,
-            &[u32],
             usize,
-            Option<usize>,
+            dflash2::DraftSampleConfig,
         )],
-        all_remaining: &[Option<usize>],
-    ) -> Result<Vec<Option<(Option<ScoredDraftTree>, DraftTree, Vec<usize>)>>, GenerationError>
-    {
+    ) -> Result<Vec<Option<dflash2::SampledDraftChain>>, GenerationError> {
         let block_size = self.drafter.config().block_size;
         if requests.is_empty() || block_size <= 1 {
-            return Ok(vec![None; total_active_lanes]);
+            return Ok((0..total_active_lanes).map(|_| None).collect());
         }
-
         let _ = self.ensure_batch_scratch(model.device(), requests.len())?;
-        let cand_cap_global = self
-            .verify_budget
-            .max_candidate_proposals_per_lane(total_active_lanes);
-        let lookup_cap_global = if total_active_lanes <= 2 { 13 } else { 11 }
-            .min(self.verify_budget.config().max_lane_proposals)
-            .max(cand_cap_global);
-        let base_lane_cap = self.max_proposals.min(cand_cap_global);
         let mask_id = self.mask_token_id;
+        let max_prop = self.max_proposals.min(block_size.saturating_sub(1));
         let mut lane_tokens = Vec::with_capacity(requests.len());
-        let mut max_nodes_per_lane = Vec::with_capacity(requests.len());
-        let mut suffix_matches = Vec::with_capacity(requests.len());
-
-        for &(_, _, anchor, _, history, max_allowed, _) in requests.iter() {
+        let mut max_steps_per_lane = Vec::with_capacity(requests.len());
+        let mut cfgs = Vec::with_capacity(requests.len());
+        for &(_, _, anchor, _, max_allowed, cfg) in requests.iter() {
             let mut v = vec![mask_id; block_size];
             v[0] = anchor;
             lane_tokens.push(v);
-            let lookup_lim = lookup_cap_global.min(max_allowed).max(1);
-            let sm = (history.len() > spec::MIN_SUFFIX_MATCH_TOKENS)
-                .then(|| {
-                    spec::find_longest_suffix_match(
-                        &history[..history.len() - 1],
-                        &[],
-                        anchor,
-                        lookup_lim,
-                    )
-                })
-                .flatten();
-            let base_lcap = base_lane_cap.min(max_allowed).max(1);
-            let lcap = match &sm {
-                Some(m) if m.match_tokens >= 6 && m.proposals.len() > base_lcap => {
-                    m.proposals.len().min(lookup_lim)
-                }
-                _ => base_lcap,
-            };
-            max_nodes_per_lane.push(lcap);
-            suffix_matches.push(sm);
+            max_steps_per_lane.push(max_prop.min(max_allowed).max(1));
+            cfgs.push(cfg);
         }
-
-        let lookup_refs: Vec<Option<LookupChain<'_>>> = suffix_matches
-            .iter()
-            .zip(max_nodes_per_lane.iter())
-            .map(|(opt, &lcap)| {
-                opt.as_ref().map(|m| LookupChain {
-                    match_tokens: m.match_tokens,
-                    proposals: &m.proposals[..m.proposals.len().min(lcap)],
-                })
-            })
-            .collect();
-        let calibration = self.active_calibration();
         let vocab = TargetVocabulary::borrow_inkling2(model.vocabulary_ref());
-
-        let scored_trees = {
+        let chains = {
             let bs = self.batch_scratch.as_mut().expect("allocated above");
             let mut batch_lanes: Vec<BatchDraftLane<'_>> = requests
                 .iter_mut()
                 .zip(lane_tokens.iter())
-                .map(|((_, lane, _, rpos, _, _, _), toks)| {
+                .map(|((_, lane, _, rpos, _, _), toks)| {
                     let pending_commit = lane.pending_commit.take().map(|c| PendingCommitSpec {
                         slot_row_offset: c.slot_row_offset,
                         rows: c.rows,
@@ -2436,14 +3372,229 @@ impl InklingSpeculator {
                 })
                 .collect();
             self.drafter
-                .commit_and_draft_scored_trees_batch_with_lookup(
+                .commit_and_draft_sampled_chains_batch(
                     bs,
                     Some(&self.qwen_capture),
                     extra_commits,
                     &mut batch_lanes,
                     &vocab,
+                    &max_steps_per_lane,
+                    &cfgs,
+                )
+                .map_err(|e| GenerationError::Device(e.to_string()))?
+        };
+        let mut out = vec![None; total_active_lanes];
+        for (chain, &(act_idx, _, _, _, _, _)) in chains.into_iter().zip(requests.iter()) {
+            if chain.drafted() > 0 {
+                out[act_idx] = Some(chain);
+            }
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn draft_scored_trees_batch(
+        &mut self,
+        model: &Inkling2Model,
+        compactions: &mut [inkling2::Inkling2TreeCompaction<'_>],
+        total_active_lanes: usize,
+        extra_commits: &mut [BatchContextCommit<'_>],
+        requests: &mut [(
+            usize,
+            &mut InklingSpecLane,
+            u32,
+            u64,
+            &[u32],
+            &LookupIndex,
+            usize,
+            Option<usize>,
+        )],
+        all_remaining: &[Option<usize>],
+        sample_cfgs: &[Option<dflash2::DraftSampleConfig>],
+    ) -> Result<Vec<Option<InklingDraftedTree>>, GenerationError> {
+        let block_size = self.drafter.config().block_size;
+        if requests.is_empty() || block_size <= 1 {
+            if !compactions.is_empty() {
+                model
+                    .compact_accepted_trees(compactions)
+                    .map_err(map_model_error)?;
+            }
+            return Ok((0..total_active_lanes).map(|_| None).collect());
+        }
+
+        let _ = self.ensure_batch_scratch(model.device(), requests.len())?;
+        let max_tree_cap = metal::nn::loop_ops::MAX_SHORTCONV_BATCHED_ROWS - 1;
+        let cand_cap_global = match self.explicit_max_proposals {
+            Some(exp) => exp.min(max_tree_cap),
+            None => self
+                .verify_budget
+                .max_candidate_proposals_per_lane(total_active_lanes),
+        };
+        let lookup_cap_global = if total_active_lanes <= 2 {
+            max_tree_cap
+        } else {
+            11
+        }
+        .min(self.verify_budget.config().max_lane_proposals)
+        .max(cand_cap_global);
+        let base_lane_cap = if total_active_lanes <= 2 && self.tree_verify_supported {
+            cand_cap_global
+        } else {
+            self.max_proposals.min(cand_cap_global)
+        };
+        let mask_id = self.mask_token_id;
+        let mut lane_tokens = Vec::with_capacity(requests.len());
+        let mut anchors = Vec::with_capacity(requests.len());
+        let mut max_nodes_per_lane = Vec::with_capacity(requests.len());
+        let mut suffix_matches = Vec::with_capacity(requests.len());
+        let mut lane_kv_tokens = vec![0usize; total_active_lanes];
+
+        for &(act_idx, _, anchor, _, history, lookup_index, max_allowed, _) in requests.iter() {
+            let mut v = vec![mask_id; block_size];
+            v[0] = anchor;
+            lane_tokens.push(v);
+            anchors.push(anchor);
+            if act_idx < lane_kv_tokens.len() {
+                lane_kv_tokens[act_idx] = history.len();
+            }
+            let lookup_lim = lookup_cap_global.min(max_allowed);
+            if lookup_lim == 0 {
+                max_nodes_per_lane.push(0);
+                suffix_matches.push(None);
+                continue;
+            }
+            let is_stochastic = sample_cfgs.get(act_idx).and_then(|c| *c).is_some();
+            let base_lcap = base_lane_cap.min(max_allowed).max(1);
+            let (sm, _) = Self::select_lookup_match_for_tree(
+                lookup_index,
+                anchor,
+                lookup_lim,
+                base_lcap,
+                is_stochastic,
+                &self.lookup_acceptance,
+            );
+            let lookup_tail_gain = sm.as_ref().map_or(0.0, |m| {
+                self.lookup_acceptance.marginal_chain_gain_above(
+                    is_stochastic,
+                    m.match_tokens,
+                    m.proposals.len(),
+                    1 + base_lcap,
+                    1 + m.proposals.len().min(lookup_lim),
+                )
+            });
+            let lcap = match &sm {
+                Some(m) if lookup_tail_gain > 0.20 => m.proposals.len().min(lookup_lim),
+                _ if self.explicit_max_proposals.is_some() => lookup_lim,
+                _ if is_stochastic && total_active_lanes <= 2 && self.tree_verify_supported => {
+                    STOCHASTIC_BRANCH_MAX_NODES.max(base_lcap).min(lookup_lim)
+                }
+                _ => base_lcap,
+            };
+            max_nodes_per_lane.push(lcap);
+            suffix_matches.push(sm);
+        }
+
+        let lookup_refs: Vec<Option<LookupChain<'_>>> = suffix_matches
+            .iter()
+            .zip(max_nodes_per_lane.iter())
+            .map(|(opt, &lcap)| {
+                opt.as_ref().map(|m| {
+                    LookupChain::with_acceptance(
+                        m.match_tokens,
+                        &m.proposals[..m.proposals.len().min(lcap)],
+                        &self.lookup_acceptance,
+                    )
+                })
+            })
+            .collect();
+        let calibration = self.active_calibration();
+        let sampled_calibration = self.sampled_calibration();
+        let vocab = TargetVocabulary::borrow_inkling2(model.vocabulary_ref());
+        let active_slots = max_nodes_per_lane
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(1)
+            .clamp(1, self.drafter.selector_geometry().positions);
+
+        // Fuse any pending tree compaction, deferred multi-lane drafter context
+        // commits, batched drafter forward, and selector scoring into ONE Metal CB.
+        let scored_trees = {
+            let bs = self.batch_scratch.as_mut().expect("allocated above");
+            let mut batch_lanes: Vec<BatchDraftLane<'_>> = requests
+                .iter_mut()
+                .zip(lane_tokens.iter())
+                .map(|((_, lane, _, rpos, _, _, _, _), toks)| {
+                    let pending_commit = lane.pending_commit.take().map(|c| PendingCommitSpec {
+                        slot_row_offset: c.slot_row_offset,
+                        rows: c.rows,
+                        rotary_base: c.rotary_base,
+                    });
+                    BatchDraftLane {
+                        context: &mut lane.context,
+                        pending_commit,
+                        tokens: toks,
+                        rotary_position: *rpos,
+                        allow_vocab_subset: false,
+                    }
+                })
+                .collect();
+            let prepared = self
+                .drafter
+                .prepare_batch_tree_scores(
+                    bs,
+                    extra_commits,
+                    &mut batch_lanes,
+                    &vocab,
+                    active_slots,
+                )
+                .map_err(|e| GenerationError::Device(e.to_string()))?;
+            let enc = model
+                .device()
+                .encode()
+                .map_err(|e| GenerationError::Device(e.to_string()))?;
+            let mut had_non_contig = false;
+            let comp_res: Result<(), GenerationError> = if !compactions.is_empty() {
+                match model.encode_compact_accepted_trees(&enc, compactions) {
+                    Ok(flag) => {
+                        had_non_contig = flag;
+                        Ok(())
+                    }
+                    Err(e) => Err(map_model_error(e)),
+                }
+            } else {
+                Ok(())
+            };
+            let draft_res = comp_res.and_then(|()| {
+                self.drafter
+                    .encode_batch_tree_scores(
+                        &enc,
+                        bs,
+                        &prepared,
+                        Some(&self.qwen_capture),
+                        extra_commits,
+                        &mut batch_lanes,
+                        &vocab,
+                        "draft_scored_trees_batch",
+                    )
+                    .map_err(|e| GenerationError::Device(e.to_string()))
+            });
+            let fin = enc.finish();
+            draft_res?;
+            fin.map_err(|e| GenerationError::Device(e.to_string()))?;
+            if !compactions.is_empty() {
+                model
+                    .finish_compact_accepted_trees(compactions, had_non_contig)
+                    .map_err(map_model_error)?;
+            }
+            self.drafter
+                .read_scored_trees_batch_with_lookup(
+                    bs,
+                    &prepared,
+                    &anchors,
                     &max_nodes_per_lane,
                     calibration,
+                    Some(sampled_calibration),
                     &lookup_refs,
                 )
                 .map_err(|e| GenerationError::Device(e.to_string()))?
@@ -2451,7 +3602,7 @@ impl InklingSpeculator {
 
         let mut scored_by_active: Vec<Option<(ScoredDraftTree, usize)>> =
             vec![None; total_active_lanes];
-        for ((scored, &lcap), &(act_idx, _, _, _, _, _, _)) in scored_trees
+        for ((scored, &lcap), &(act_idx, _, _, _, _, _, _, _)) in scored_trees
             .into_iter()
             .zip(max_nodes_per_lane.iter())
             .zip(requests.iter())
@@ -2484,27 +3635,102 @@ impl InklingSpeculator {
             }
         }
         let use_shared_tree_ests = distinct_lanes <= 1 && total_active_lanes > 1;
-        let budget_inputs: Vec<LaneVerifyInput<'_>> = (0..total_active_lanes)
-            .map(|i| match &scored_by_active[i] {
-                Some((sc, cap)) => LaneVerifyInput {
-                    estimates: sc.node_estimates(),
-                    max_proposals: *cap,
-                    remaining_tokens: all_remaining[i],
+        let est_vecs: Vec<Vec<f32>> = (0..total_active_lanes)
+            .map(
+                |i| match (&scored_by_active[i], sample_cfgs.get(i).and_then(|c| *c)) {
+                    (Some((sc, cap)), Some(cfg)) => sc.stochastic_node_estimates(cfg, *cap),
+                    (Some((sc, cap)), None) => {
+                        let est = sc.node_estimates();
+                        est[..est.len().min(*cap)].to_vec()
+                    }
+                    (None, _) => Vec::new(),
                 },
-                None => LaneVerifyInput {
-                    estimates: &[],
-                    max_proposals: 0,
-                    remaining_tokens: all_remaining[i],
-                },
-            })
+            )
             .collect();
-        let plan = self
-            .verify_budget
-            .allocate_with_distinct_lanes(&budget_inputs, distinct_lanes.max(1));
+
+        let proposals_per_lane: Vec<usize> = if let Some(explicit) = self.explicit_max_proposals {
+            let max_total = self
+                .verify_budget
+                .config()
+                .max_total_rows
+                .max(total_active_lanes);
+            let mut out: Vec<usize> = (0..total_active_lanes)
+                .map(|i| {
+                    let rem_cap = all_remaining[i].map_or(usize::MAX, |r| r.saturating_sub(1));
+                    est_vecs[i]
+                        .len()
+                        .min(explicit.min(max_tree_cap))
+                        .min(rem_cap)
+                })
+                .collect();
+            while total_active_lanes + out.iter().sum::<usize>() > max_total {
+                let Some((victim, _)) = out.iter().enumerate().filter(|(_, &c)| c > 0).min_by(
+                    |&(a, &ca), &(b, &cb)| {
+                        est_vecs[a][ca - 1]
+                            .total_cmp(&est_vecs[b][cb - 1])
+                            .then_with(|| cb.cmp(&ca))
+                    },
+                ) else {
+                    break;
+                };
+                out[victim] -= 1;
+            }
+            out
+        } else if total_active_lanes == 2
+            && distinct_lanes == 2
+            && self.confidence_threshold.is_none()
+            && self.tree_verify_supported
+            && model.device().supports_moe_tensor_gemm()
+            && sample_cfgs.iter().take(2).any(|c| c.is_some())
+        {
+            let lane_caps: Vec<usize> = (0..2)
+                .map(|i| {
+                    let rem_cap = all_remaining[i].map_or(usize::MAX, |r| r.saturating_sub(1));
+                    scored_by_active[i]
+                        .as_ref()
+                        .map_or(0, |(_, cap)| *cap)
+                        .min(max_tree_cap)
+                        .min(rem_cap)
+                })
+                .collect();
+            let pair_kv_tokens = [
+                lane_kv_tokens.first().copied().unwrap_or(0),
+                lane_kv_tokens.get(1).copied().unwrap_or(0),
+            ];
+            let max_total = self.verify_budget.config().max_total_rows.max(2);
+            let online_kv = self.online_kv_pass_cost(2);
+            Self::select_two_lane_stochastic_proposals_for_budget(
+                &est_vecs,
+                &lane_caps,
+                self.min_proposals,
+                max_total,
+                pair_kv_tokens,
+                model.kv_format(),
+                online_kv,
+            )
+        } else {
+            let budget_inputs: Vec<LaneVerifyInput<'_>> = (0..total_active_lanes)
+                .map(|i| match &scored_by_active[i] {
+                    Some((_, cap)) => LaneVerifyInput {
+                        estimates: &est_vecs[i],
+                        max_proposals: *cap,
+                        remaining_tokens: all_remaining[i],
+                    },
+                    None => LaneVerifyInput {
+                        estimates: &[],
+                        max_proposals: 0,
+                        remaining_tokens: all_remaining[i],
+                    },
+                })
+                .collect();
+            self.verify_budget
+                .allocate_with_contexts(&budget_inputs, distinct_lanes.max(1), &lane_kv_tokens)
+                .proposals_per_lane
+        };
 
         let mut history_by_active: Vec<Option<(u32, &[u32], usize)>> =
             vec![None; total_active_lanes];
-        for &(act_idx, _, anchor, _, history, max_allowed, _) in requests.iter() {
+        for &(act_idx, _, anchor, _, history, _, max_allowed, _) in requests.iter() {
             history_by_active[act_idx] = Some((anchor, history, cand_cap_global.min(max_allowed)));
         }
 
@@ -2516,7 +3742,12 @@ impl InklingSpeculator {
         let mut sum_spine_e = 0.0f32;
         let mut sum_branch_e = 0.0f32;
         for (i, slot) in scored_by_active.iter().enumerate().take(total_active_lanes) {
-            let keep = plan.proposals_per_lane.get(i).copied().unwrap_or(0);
+            let keep = proposals_per_lane.get(i).copied().unwrap_or(0);
+            if sample_cfgs.get(i).and_then(|c| *c).is_some() {
+                spine_choices.push(None);
+                branch_choices.push(None);
+                continue;
+            }
             if let Some((ref scored, _)) = *slot {
                 if keep >= self.min_proposals {
                     let ests = scored.node_estimates();
@@ -2546,10 +3777,46 @@ impl InklingSpeculator {
         } else {
             1.090
         };
-        let allow_batch_branches = sum_branch_e > sum_spine_e * branch_overhead;
+        let allow_batch_branches =
+            self.explicit_max_proposals.is_some() || sum_branch_e > sum_spine_e * branch_overhead;
 
         let mut result = Vec::with_capacity(total_active_lanes);
         for i in 0..total_active_lanes {
+            if let Some(cfg) = sample_cfgs.get(i).and_then(|c| *c) {
+                let keep = proposals_per_lane.get(i).copied().unwrap_or(0);
+                if let Some((scored, _)) = scored_by_active[i].take() {
+                    if keep >= self.min_proposals {
+                        let sampled = scored.to_stochastic_tree(keep, cfg);
+                        if sampled.drafted() >= self.min_proposals {
+                            result.push(Some(InklingDraftedTree::Stochastic { sampled }));
+                            continue;
+                        }
+                    }
+                    if let Some((anchor, history, cap)) = history_by_active[i] {
+                        match degrade(&self.lookup, history, history.len(), false) {
+                            Degraded::Verify(mut lk) => {
+                                let lk_cap = cap.min(2);
+                                if lk.tokens.len() > lk_cap {
+                                    lk.tokens.truncate(lk_cap);
+                                }
+                                if lk.tokens.is_empty() {
+                                    result.push(None);
+                                } else {
+                                    let sampled = Self::chain_to_sampled_tree(anchor, &lk.tokens);
+                                    result.push(Some(InklingDraftedTree::Stochastic { sampled }));
+                                }
+                            }
+                            Degraded::SingleRow => result.push(None),
+                        }
+                    } else {
+                        result.push(None);
+                    }
+                } else {
+                    result.push(None);
+                }
+                continue;
+            }
+
             let chosen_tree = if allow_batch_branches {
                 branch_choices[i].take()
             } else {
@@ -2557,7 +3824,11 @@ impl InklingSpeculator {
             };
             match (scored_by_active[i].take(), chosen_tree) {
                 (Some((scored, _)), Some((tree, new_to_raw, _))) => {
-                    result.push(Some((Some(scored), tree, new_to_raw)));
+                    result.push(Some(InklingDraftedTree::Greedy {
+                        scored: Some(scored),
+                        tree,
+                        new_to_raw,
+                    }));
                 }
                 (Some(_), None) => {
                     if let Some((anchor, history, cap)) = history_by_active[i] {
@@ -2571,7 +3842,11 @@ impl InklingSpeculator {
                                     result.push(None);
                                 } else {
                                     let tree = Self::chain_to_linear_tree(anchor, &lk.tokens);
-                                    result.push(Some((None, tree, Vec::new())));
+                                    result.push(Some(InklingDraftedTree::Greedy {
+                                        scored: None,
+                                        tree,
+                                        new_to_raw: Vec::new(),
+                                    }));
                                 }
                             }
                             Degraded::SingleRow => result.push(None),
@@ -2584,6 +3859,1027 @@ impl InklingSpeculator {
             }
         }
         Ok(result)
+    }
+
+    fn can_use_1sync_tree_gpu(&self, model: &Inkling2Model, num_lanes: usize) -> bool {
+        if num_lanes == 0
+            || num_lanes > metal::nn::loop_ops::MAX_BATCHED_STATE_LANES
+            || !self.tree_verify_supported
+            || self.confidence_threshold.is_some()
+            || self.drafter.config().block_size <= 1
+        {
+            return false;
+        }
+        let sel = self.drafter.selector_geometry();
+        if sel.positions == 0
+            || sel.positions > DRAFT_SELECT_MAX_POSITIONS
+            || sel.candidates == 0
+            || sel.candidates > DRAFT_SELECT_MAX_TOP_K
+        {
+            return false;
+        }
+        let Some(ws) = self.gpu_tree_ws.as_ref() else {
+            return false;
+        };
+        if num_lanes > ws.max_lanes {
+            return false;
+        }
+        model.device().supports_draft_select_tree()
+            && model.device().supports_pack_relpos_gpu_tree_inputs()
+    }
+
+    fn lookup_rates_table(&self, is_stochastic: bool, match_tokens: usize) -> [[f32; 4]; 6] {
+        self.lookup_acceptance
+            .rate_table(is_stochastic, match_tokens)
+    }
+
+    fn gpu_softcap_mode(&self) -> DraftSelectSoftcapMode {
+        match self.drafter.config().selector_softcap_mode {
+            SelectorSoftcapMode::BeforeCorrection => DraftSelectSoftcapMode::BeforeCorrection,
+            SelectorSoftcapMode::AfterCorrection => DraftSelectSoftcapMode::AfterCorrection,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_gpu_tree_lane_desc(
+        &self,
+        num_active_lanes: usize,
+        anchor: u32,
+        max_nodes: usize,
+        slots: usize,
+        sample_cfg: Option<dflash2::DraftSampleConfig>,
+        suffix_match: Option<&spec::SuffixMatch>,
+        marginal_cost_floor: f32,
+        min_nodes: usize,
+    ) -> DraftSelectTreeLaneDesc {
+        let top_k = self.drafter.selector_geometry().candidates;
+        let max_nodes = max_nodes.min(DRAFT_SELECT_MAX_NODES);
+        let slots = slots.min(DRAFT_SELECT_MAX_POSITIONS);
+        let mut desc = match sample_cfg {
+            Some(cfg) => {
+                let cal = self.sampled_calibration();
+                DraftSelectTreeLaneDesc::stochastic(
+                    anchor,
+                    max_nodes,
+                    slots,
+                    top_k,
+                    cfg.temperature,
+                    cfg.top_k,
+                    cfg.top_p,
+                    cfg.min_p,
+                    cfg.seed,
+                    cfg.step_base,
+                    cal.slope,
+                    cal.intercepts,
+                )
+            }
+            None => {
+                let cal = if num_active_lanes == 1 {
+                    self.single_lane_calibration()
+                } else {
+                    self.active_calibration()
+                };
+                DraftSelectTreeLaneDesc::greedy(
+                    anchor,
+                    max_nodes,
+                    slots,
+                    top_k,
+                    cal.slope,
+                    cal.intercepts,
+                )
+            }
+        }
+        .with_softcap(
+            self.drafter.config().final_logit_softcapping,
+            self.gpu_softcap_mode(),
+        )
+        .with_marginal_cost_pruning(marginal_cost_floor, min_nodes);
+        if let Some(m) = suffix_match {
+            let is_stochastic = sample_cfg.is_some();
+            let take = m.proposals.len().min(max_nodes);
+            if take > 0 && m.match_tokens >= spec::MIN_SUFFIX_MATCH_TOKENS {
+                desc = desc.with_lookup(
+                    m.match_tokens,
+                    &m.proposals[..take],
+                    self.lookup_rates_table(is_stochastic, m.match_tokens),
+                );
+            }
+        }
+        desc
+    }
+
+    fn accept_prob(&self) -> f32 {
+        (self.ema_accept_succ / self.ema_accept_trials.max(1.0e-3)).clamp(0.15, 0.96)
+    }
+
+    fn observe_1sync_accept(&mut self, accepted_drafts: usize, max_depth: usize) {
+        let depth = max_depth.max(accepted_drafts);
+        let censored = depth > 0 && accepted_drafts >= depth;
+        let trials = accepted_drafts + usize::from(!censored);
+        if trials == 0 {
+            return;
+        }
+        self.ema_accept_succ = 0.85 * self.ema_accept_succ + (accepted_drafts as f32);
+        self.ema_accept_trials = 0.85 * self.ema_accept_trials + (trials as f32);
+    }
+
+    /// Expected emitted tokens for a tree of `n` draft nodes (`W = 1 + n`) given
+    /// right-censored per-step geometric acceptance probability `p`.
+    fn expected_1sync_tree_gain(n: usize, p: f64, is_compact_drafter: bool) -> f64 {
+        let d = if is_compact_drafter { n.min(7) } else { n };
+        let chain = if p >= 0.999 {
+            1.0 + d as f64
+        } else {
+            (1.0 - p.powi((d + 1) as i32)) / (1.0 - p)
+        };
+        if n <= 7 || !is_compact_drafter {
+            return chain.min(1.0 + n as f64);
+        }
+        // Extra nodes (`W = 9..=16`) add depth-1/depth-2 fallback sibling branches whose
+        // value scales with observed chain length above the low-acceptance floor (`ema > 1.6`).
+        let extra = (n - 7) as f64;
+        let active_ema = ((chain - 1.0).max(0.0) - 1.6).max(0.0);
+        let b1 = 0.16 * (extra / 2.0).clamp(0.0, 1.0);
+        let b2 = 0.10 * ((extra - 2.0) / 2.0).clamp(0.0, 1.0);
+        let b3 = 0.08 * ((extra - 4.0) / 4.0).clamp(0.0, 1.0);
+        let branch_sum = active_ema * (b1 + b2 + b3);
+        (chain + branch_sum).min(1.0 + n as f64)
+    }
+
+    #[inline]
+    fn expected_1sync_lane_tokens(
+        n: usize,
+        p: f64,
+        is_compact_drafter: bool,
+        lookup: Option<LookupChainHint>,
+        lookup_acceptance: &LookupAcceptance,
+    ) -> f64 {
+        match lookup {
+            Some(h) => lookup_acceptance.expected_tree_total_tokens(
+                h.is_stochastic,
+                h.match_tokens,
+                h.avail_len,
+                1 + n,
+                |d| Self::expected_1sync_tree_gain(d, p, is_compact_drafter),
+            ),
+            None => Self::expected_1sync_tree_gain(n, p, is_compact_drafter),
+        }
+    }
+
+    #[inline]
+    fn single_lane_1sync_cost(
+        w: usize,
+        kv_tokens: usize,
+        kv_format: metal::kv_pool::KvFormat,
+        online_kv: Option<(f64, f64, usize)>,
+        measured_costs: Option<MeasuredStepCosts>,
+    ) -> (f64, f64) {
+        if let Some(mc) = measured_costs {
+            let base_w = mc.base_ms(w).max(0.5);
+            let prev_w = mc.base_ms(w.saturating_sub(1).max(1));
+            // Global KV DRAM scan cost (`1.0x` per pass across `W <= 16`; `W > 16` adds
+            // `BQ = 64` scan tiles proportionally). Prefer online measured slope when present,
+            // otherwise use physical DRAM bandwidth floor (`~0.033 ms/1K` int8, `0.066 ms/1K` bf16).
+            let default_slope = if kv_format.element_bytes() >= 2 {
+                0.066
+            } else {
+                0.033
+            };
+            let per_pass_ms = online_kv
+                .map(|(_, raw_slope, _)| raw_slope.clamp(default_slope * 0.5, default_slope * 3.0))
+                .unwrap_or(default_slope);
+            let kv_passes = if w <= 16 {
+                1.0
+            } else {
+                1.0 + ((w - 16) as f64) / 32.0
+            };
+            let total =
+                (base_w + per_pass_ms * kv_passes * (kv_tokens as f64 / 1_000.0)).max(1.0e-6);
+            let delta = (base_w - prev_w).max(0.0);
+            return (total, delta);
+        }
+        let moe_frac =
+            |rows: usize| -> f64 { 1.0 - (120.0f64 / 128.0f64).powi(rows.clamp(1, 64) as i32) };
+        let moe_scale = |rows: usize, ref_rows: usize| -> f64 {
+            let f_r = moe_frac(rows);
+            let f_ref = moe_frac(ref_rows).max(1.0e-3);
+            let gemv_adj = if rows <= 4 { 0.97 } else { 1.0 };
+            (0.58 + 0.42 * (f_r / f_ref)) * gemv_adj
+        };
+        let attn_factor = if w <= 10 {
+            1.0
+        } else if w <= 16 {
+            1.15
+        } else {
+            1.35
+        };
+        if let Some((base_ms, raw_per_pass_ms, ref_rows)) = online_kv {
+            if kv_tokens > 0 {
+                let ref_r = ref_rows.max(1);
+                let scale = moe_scale(w, ref_r);
+                let max_slope = if kv_format.element_bytes() >= 2 {
+                    base_ms * 0.030
+                } else {
+                    base_ms * 0.015
+                };
+                let per_pass_ms = raw_per_pass_ms.min(max_slope);
+                let total = (base_ms * scale
+                    + per_pass_ms * attn_factor * (kv_tokens as f64 / 1_000.0))
+                    .max(1.0e-6);
+                let delta_moe = base_ms
+                    * 0.24
+                    * ((moe_frac(w) - moe_frac(w.saturating_sub(1).max(1))).max(0.0)
+                        / moe_frac(ref_r).max(1.0e-3));
+                return (total, delta_moe);
+            }
+        }
+        let base = f64::from(Self::single_lane_tree_round_cost_for_kv_and_format(
+            8, 0, kv_format,
+        ))
+        .max(1.0e-3);
+        let kv_term = (f64::from(Self::single_lane_tree_round_cost_for_kv_and_format(
+            8, kv_tokens, kv_format,
+        )) - base)
+            .max(0.0);
+        let total = (base * moe_scale(w, 8) + kv_term * attn_factor).max(1.0e-6);
+        let delta_moe = base
+            * 0.24
+            * ((moe_frac(w) - moe_frac(w.saturating_sub(1).max(1))).max(0.0)
+                / moe_frac(8).max(1.0e-3));
+        (total, delta_moe)
+    }
+
+    /// Whether a suffix-lookup match exceeding the 1-sync `W = 16` (`15`-node) descriptor
+    /// cap yields strictly higher expected throughput on the 2-sync `W = 17..=32` tree
+    /// path after accounting for the second command-buffer synchronization and KV pass cost.
+    #[allow(clippy::too_many_arguments)]
+    fn should_yield_1sync_to_wide_2sync_for_budget(
+        lookup_acceptance: &LookupAcceptance,
+        lookup: LookupChainHint,
+        max_2sync_nodes: usize,
+        kv_tokens: usize,
+        kv_format: metal::kv_pool::KvFormat,
+        online_kv: Option<(f64, f64, usize)>,
+        measured_costs: Option<MeasuredStepCosts>,
+        p_draft: f64,
+        is_compact_drafter: bool,
+    ) -> bool {
+        let cap_nodes = lookup.avail_len.min(max_2sync_nodes);
+        if cap_nodes <= DRAFT_SELECT_MAX_NODES {
+            return false;
+        }
+        let p = p_draft.clamp(0.15, 0.96);
+        let gain_16 = Self::expected_1sync_lane_tokens(
+            DRAFT_SELECT_MAX_NODES,
+            p,
+            is_compact_drafter,
+            Some(lookup),
+            lookup_acceptance,
+        );
+        let (cost_16, _) = Self::single_lane_1sync_cost(
+            1 + DRAFT_SELECT_MAX_NODES,
+            kv_tokens,
+            kv_format,
+            online_kv,
+            measured_costs,
+        );
+        let tps_16 = gain_16 / cost_16;
+        // Second command buffer + host tree readback adds ~2% round overhead on top of
+        // `single_lane_1sync_cost(w, kv)`.
+        const EXTRA_SYNC_OVERHEAD: f64 = 1.02;
+        for n in (DRAFT_SELECT_MAX_NODES + 1)..=cap_nodes {
+            let gain_w = Self::expected_1sync_lane_tokens(
+                n,
+                p,
+                is_compact_drafter,
+                Some(lookup),
+                lookup_acceptance,
+            );
+            let (cost_w, _) = Self::single_lane_1sync_cost(
+                1 + n,
+                kv_tokens,
+                kv_format,
+                online_kv,
+                measured_costs,
+            );
+            if gain_w / (cost_w * EXTRA_SYNC_OVERHEAD) > tps_16 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn should_yield_1sync_to_wide_2sync(
+        &self,
+        num_lanes: usize,
+        lookup: LookupChainHint,
+        max_2sync_nodes: usize,
+        kv_tokens: usize,
+        kv_format: metal::kv_pool::KvFormat,
+        lane_accept_prob: f32,
+    ) -> bool {
+        Self::should_yield_1sync_to_wide_2sync_for_budget(
+            &self.lookup_acceptance,
+            lookup,
+            max_2sync_nodes,
+            kv_tokens,
+            kv_format,
+            self.online_kv_pass_cost(num_lanes),
+            self.measured_step_costs,
+            f64::from(lane_accept_prob),
+            self.drafter.config().block_size <= 8,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn choose_1sync_single_lane_for_budget(
+        explicit_max_proposals: Option<usize>,
+        lookup_acceptance: &LookupAcceptance,
+        is_compact_drafter: bool,
+        default_accept_prob: f32,
+        online_kv: Option<(f64, f64, usize)>,
+        measured_costs: Option<MeasuredStepCosts>,
+        max_allowed: usize,
+        remaining_tokens: Option<usize>,
+        kv_tokens: usize,
+        kv_format: metal::kv_pool::KvFormat,
+        lookup: Option<LookupChainHint>,
+        lane_accept_prob: Option<f32>,
+    ) -> (usize, f32) {
+        let rem_cap = remaining_tokens
+            .map_or(DRAFT_SELECT_MAX_NODES, |rem| rem.saturating_sub(1))
+            .min(max_allowed)
+            .min(DRAFT_SELECT_MAX_NODES);
+        if rem_cap == 0 {
+            return (0, 0.0);
+        }
+        if let Some(explicit) = explicit_max_proposals {
+            return (explicit.min(rem_cap), 0.0);
+        }
+        let p = f64::from(
+            lane_accept_prob
+                .unwrap_or(default_accept_prob)
+                .clamp(0.15, 0.96),
+        );
+        if rem_cap == 1 {
+            let (cost_w, delta_w) =
+                Self::single_lane_1sync_cost(2, kv_tokens, kv_format, online_kv, measured_costs);
+            let gain = Self::expected_1sync_lane_tokens(
+                1,
+                p,
+                is_compact_drafter,
+                lookup,
+                lookup_acceptance,
+            );
+            let floor = DraftSelectTreeLaneDesc::compute_marginal_cost_floor(delta_w, cost_w, gain);
+            return (1, floor);
+        }
+        // Hardware tile floor: `q6_matmul_sg_tensor_sk4_r8` / `split5_sk4_r8` (`rows <= 8`),
+        // `relpos_paged_int8_tensor_gqa_split` (`b8`), and `block_size = 8` drafter all run
+        // flat across `W <= 8`, so pricing searches `n in min_n..=rem_cap` (`min_n = min(7, rem_cap)`).
+        let min_n = 7usize.min(rem_cap);
+        let mut best_nodes = min_n;
+        let mut best_tps = f64::NEG_INFINITY;
+        let mut best_gain = 1.0f64;
+        let mut best_cost = 1.0f64;
+        let mut best_delta = 0.0f64;
+        for n in min_n..=rem_cap {
+            let w = 1 + n;
+            let gain = Self::expected_1sync_lane_tokens(
+                n,
+                p,
+                is_compact_drafter,
+                lookup,
+                lookup_acceptance,
+            );
+            let (cost_w, delta_w) =
+                Self::single_lane_1sync_cost(w, kv_tokens, kv_format, online_kv, measured_costs);
+            let tps = gain / cost_w;
+            if tps > best_tps {
+                best_tps = tps;
+                best_nodes = n;
+                best_gain = gain;
+                best_cost = cost_w;
+                best_delta = delta_w;
+            }
+        }
+        let floor =
+            DraftSelectTreeLaneDesc::compute_marginal_cost_floor(best_delta, best_cost, best_gain);
+        (best_nodes, floor)
+    }
+
+    /// Choose fixed pre-draft per-lane `(max_nodes, marginal_cost_floor)` (`W = 1 + max_nodes <= 16`)
+    /// for single-lane 1-sync/round speculative tree verification.
+    fn plan_1sync_single_lane(
+        &self,
+        max_allowed: usize,
+        remaining_tokens: Option<usize>,
+        kv_tokens: usize,
+        kv_format: metal::kv_pool::KvFormat,
+        lookup: Option<LookupChainHint>,
+        lane_accept_prob: Option<f32>,
+    ) -> (usize, f32) {
+        Self::choose_1sync_single_lane_for_budget(
+            self.explicit_max_proposals,
+            &self.lookup_acceptance,
+            self.drafter.config().block_size <= 8,
+            self.accept_prob(),
+            self.online_kv_pass_cost(1),
+            self.measured_step_costs,
+            max_allowed,
+            remaining_tokens,
+            kv_tokens,
+            kv_format,
+            lookup,
+            lane_accept_prob,
+        )
+    }
+
+    /// Choose fixed pre-draft per-lane `max_nodes` (`W = 1 + max_nodes <= 16`) for
+    /// single-lane 1-sync/round speculative tree verification.
+    #[cfg(test)]
+    fn choose_1sync_single_lane_max_nodes(
+        &self,
+        max_allowed: usize,
+        remaining_tokens: Option<usize>,
+        kv_tokens: usize,
+        kv_format: metal::kv_pool::KvFormat,
+        lookup: Option<LookupChainHint>,
+        lane_accept_prob: Option<f32>,
+    ) -> usize {
+        self.plan_1sync_single_lane(
+            max_allowed,
+            remaining_tokens,
+            kv_tokens,
+            kv_format,
+            lookup,
+            lane_accept_prob,
+        )
+        .0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn choose_1sync_multi_lane_for_budget(
+        explicit_max_proposals: Option<usize>,
+        lookup_acceptance: &LookupAcceptance,
+        is_compact_drafter: bool,
+        default_accept_prob: f32,
+        online_kv: Option<(f64, f64, usize)>,
+        measured_costs: Option<MeasuredStepCosts>,
+        per_lane_budget_cap: usize,
+        num_lanes: usize,
+        proposal_rooms: &[usize],
+        remaining_tokens: &[Option<usize>],
+        kv_tokens: &[usize],
+        kv_format: metal::kv_pool::KvFormat,
+        lookups: &[Option<LookupChainHint>],
+        lane_accept_probs: Option<&[f32]>,
+    ) -> (Vec<usize>, Vec<f32>) {
+        let mut caps = Vec::with_capacity(num_lanes);
+        for i in 0..num_lanes {
+            let rem_cap = remaining_tokens[i]
+                .map_or(DRAFT_SELECT_MAX_NODES, |rem| rem.saturating_sub(1))
+                .min(proposal_rooms[i])
+                .min(DRAFT_SELECT_MAX_NODES);
+            caps.push(rem_cap);
+        }
+        if let Some(explicit) = explicit_max_proposals {
+            return (
+                caps.into_iter().map(|c| explicit.min(c)).collect(),
+                vec![0.0; num_lanes],
+            );
+        }
+
+        let lane_p = |i: usize| -> f64 {
+            f64::from(
+                lane_accept_probs
+                    .and_then(|e| e.get(i).copied())
+                    .unwrap_or(default_accept_prob)
+                    .clamp(0.15, 0.96),
+            )
+        };
+        let lane_lookup =
+            |i: usize| -> Option<LookupChainHint> { lookups.get(i).copied().flatten() };
+
+        if num_lanes == 2 {
+            let max_kv = kv_tokens[0].max(kv_tokens[1]);
+            let moe_frac =
+                |rows: usize| -> f64 { 1.0 - (120.0f64 / 128.0f64).powi(rows.clamp(1, 64) as i32) };
+            let moe_scale = |rows: usize, ref_rows: usize| -> f64 {
+                let f_r = moe_frac(rows);
+                let f_ref = moe_frac(ref_rows).max(1.0e-3);
+                0.55 + 0.45 * (f_r / f_ref)
+            };
+            let lane_attn_f = |w: usize| -> f64 {
+                if w <= 10 {
+                    1.0
+                } else if w <= 16 {
+                    1.15
+                } else {
+                    1.35
+                }
+            };
+            let pair_cost = |w0: usize, w1: usize| -> (f64, f64) {
+                let total_rows = w0 + w1;
+                if let Some(mc) = measured_costs {
+                    let base_t = mc.base_ms(total_rows).max(0.5);
+                    let prev_t = mc.base_ms(total_rows.saturating_sub(1).max(2));
+                    let default_slope = if kv_format.element_bytes() >= 2 {
+                        0.066
+                    } else {
+                        0.033
+                    };
+                    let per_pass_ms = online_kv
+                        .map(|(_, raw_slope, _)| {
+                            raw_slope.clamp(default_slope * 0.5, default_slope * 3.0)
+                        })
+                        .unwrap_or(default_slope);
+                    let kv_1k = (kv_tokens[0] + kv_tokens[1]) as f64 / 1_000.0;
+                    let total = (base_t + per_pass_ms * kv_1k).max(1.0e-6);
+                    let delta = (base_t - prev_t).max(0.0);
+                    return (total, delta);
+                }
+                let weighted_kv = lane_attn_f(w0) * (kv_tokens[0] as f64)
+                    + lane_attn_f(w1) * (kv_tokens[1] as f64);
+                if let Some((base_ms, raw_per_pass_ms, ref_rows)) = online_kv {
+                    if max_kv > 0 {
+                        let ref_r = ref_rows.max(2);
+                        let scale = moe_scale(total_rows, ref_r);
+                        let max_slope = if kv_format.element_bytes() >= 2 {
+                            base_ms * 0.030
+                        } else {
+                            base_ms * 0.015
+                        };
+                        let per_pass_ms = raw_per_pass_ms.min(max_slope);
+                        let kv_1k = weighted_kv / 1_000.0;
+                        let total = (base_ms * scale + per_pass_ms * kv_1k).max(1.0e-6);
+                        let delta = base_ms
+                            * 0.25
+                            * ((moe_frac(total_rows)
+                                - moe_frac(total_rows.saturating_sub(1).max(2)))
+                            .max(0.0)
+                                / moe_frac(ref_r).max(1.0e-3));
+                        return (total, delta);
+                    }
+                }
+                let base =
+                    f64::from(Self::two_lane_tree_round_cost_for_kv(16, 0, kv_format)).max(1.0e-3);
+                let kv_term =
+                    (f64::from(Self::two_lane_tree_round_cost_for_kv(24, max_kv, kv_format))
+                        - f64::from(Self::two_lane_tree_round_cost_for_kv(24, 0, kv_format)))
+                    .max(0.0);
+                let kv_scale = weighted_kv / (2.0 * (max_kv.max(1) as f64));
+                let total =
+                    (base * moe_scale(total_rows, 16) + kv_term * kv_scale.max(0.5)).max(1.0e-6);
+                let delta = base
+                    * 0.25
+                    * ((moe_frac(total_rows) - moe_frac(total_rows.saturating_sub(1).max(2)))
+                        .max(0.0)
+                        / moe_frac(16).max(1.0e-3));
+                (total, delta)
+            };
+
+            let p0 = lane_p(0);
+            let p1 = lane_p(1);
+            let l0 = lane_lookup(0);
+            let l1 = lane_lookup(1);
+
+            let mut gains0 = [1.0f64; DRAFT_SELECT_MAX_NODES + 1];
+            let mut gains1 = [1.0f64; DRAFT_SELECT_MAX_NODES + 1];
+            for (n, slot) in gains0.iter_mut().enumerate().take(caps[0] + 1).skip(1) {
+                *slot = Self::expected_1sync_lane_tokens(
+                    n,
+                    p0,
+                    is_compact_drafter,
+                    l0,
+                    lookup_acceptance,
+                );
+            }
+            for (n, slot) in gains1.iter_mut().enumerate().take(caps[1] + 1).skip(1) {
+                *slot = Self::expected_1sync_lane_tokens(
+                    n,
+                    p1,
+                    is_compact_drafter,
+                    l1,
+                    lookup_acceptance,
+                );
+            }
+
+            if caps[0] == 0 || caps[1] == 0 {
+                return (vec![caps[0], caps[1]], vec![0.0, 0.0]);
+            }
+
+            let min_n0 = 7usize.min(caps[0]);
+            let min_n1 = 7usize.min(caps[1]);
+            let mut best = [min_n0, min_n1];
+            let mut best_tps = f64::NEG_INFINITY;
+            let mut best_cost = 1.0f64;
+            let mut best_delta = 0.0f64;
+            for (n0, &gain0) in gains0.iter().enumerate().take(caps[0] + 1).skip(min_n0) {
+                for (n1, &gain1) in gains1.iter().enumerate().take(caps[1] + 1).skip(min_n1) {
+                    let gain = gain0 + gain1;
+                    let (cost, delta) = pair_cost(1 + n0, 1 + n1);
+                    let tps = gain / cost;
+                    if tps > best_tps {
+                        best_tps = tps;
+                        best = [n0, n1];
+                        best_cost = cost;
+                        best_delta = delta;
+                    }
+                }
+            }
+            let f0 = DraftSelectTreeLaneDesc::compute_marginal_cost_floor(
+                best_delta,
+                best_cost,
+                gains0[best[0]],
+            );
+            let f1 = DraftSelectTreeLaneDesc::compute_marginal_cost_floor(
+                best_delta,
+                best_cost,
+                gains1[best[1]],
+            );
+            return (vec![best[0], best[1]], vec![f0, f1]);
+        }
+
+        // General `c >= 3`: allocate up to `num_lanes * per_lane_cap` total proposals
+        // dynamically across lanes by marginal `gain / batch_cost`.
+        let per_lane_cap = per_lane_budget_cap.clamp(1, DRAFT_SELECT_MAX_NODES);
+        let max_total_proposals = (num_lanes * per_lane_cap)
+            .max(num_lanes)
+            .min(caps.iter().sum());
+        let mut nodes: Vec<usize> = caps.iter().map(|&c| usize::from(c > 0)).collect();
+        let mut gain_tables: Vec<[f64; DRAFT_SELECT_MAX_NODES + 1]> = Vec::with_capacity(num_lanes);
+        for (i, &cap_i) in caps.iter().enumerate().take(num_lanes) {
+            let p_i = lane_p(i);
+            let l_i = lane_lookup(i);
+            let mut tbl = [1.0f64; DRAFT_SELECT_MAX_NODES + 1];
+            for (n, slot) in tbl.iter_mut().enumerate().take(cap_i + 1).skip(1) {
+                *slot = Self::expected_1sync_lane_tokens(
+                    n,
+                    p_i,
+                    is_compact_drafter,
+                    l_i,
+                    lookup_acceptance,
+                );
+            }
+            gain_tables.push(tbl);
+        }
+        let batch_cost = |cur_nodes: &[usize]| -> (f64, f64) {
+            let total_rows: usize = cur_nodes.iter().map(|&n| 1 + n).sum();
+            let any_bq64 = cur_nodes.iter().any(|&n| 1 + n > 10);
+            let attn_f = if any_bq64 { 1.25 } else { 1.0 };
+            let moe_frac = |rows: usize| -> f64 {
+                1.0 - (120.0f64 / 128.0f64).powi(rows.clamp(1, 128) as i32)
+            };
+            let ref_r = (num_lanes * 4).max(num_lanes);
+            let f_ref = moe_frac(ref_r).max(1.0e-3);
+            let scale = 0.42 + 0.58 * (moe_frac(total_rows) / f_ref);
+            let sum_kv_1k: f64 = kv_tokens.iter().map(|&k| k as f64 / 1_000.0).sum();
+            let kv_weight = if kv_format.element_bytes() >= 2 {
+                0.008
+            } else {
+                0.004
+            };
+            let total = (scale + kv_weight * attn_f * sum_kv_1k).max(1.0e-6);
+            let delta = 0.25
+                * ((moe_frac(total_rows) - moe_frac(total_rows.saturating_sub(1).max(num_lanes)))
+                    .max(0.0)
+                    / f_ref);
+            (total, delta)
+        };
+        let mut cur_gain: f64 = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| gain_tables[i][n])
+            .sum();
+        let (mut cur_cost, mut cur_delta) = batch_cost(&nodes);
+        let mut cur_tps = cur_gain / cur_cost;
+        loop {
+            let used: usize = nodes.iter().sum();
+            if used >= max_total_proposals {
+                break;
+            }
+            let rem = max_total_proposals - used;
+            let mut best_step: Option<(usize, usize, f64, f64, f64, f64)> = None;
+            for i in 0..num_lanes {
+                let max_n = caps[i].min(nodes[i] + rem);
+                for cand_n in (nodes[i] + 1)..=max_n {
+                    let next_gain = cur_gain - gain_tables[i][nodes[i]] + gain_tables[i][cand_n];
+                    let prev_n = nodes[i];
+                    nodes[i] = cand_n;
+                    let (next_cost, next_delta) = batch_cost(&nodes);
+                    nodes[i] = prev_n;
+                    let next_tps = next_gain / next_cost;
+                    if next_tps > cur_tps
+                        && best_step.is_none_or(|(_, _, _, _, _, bt)| next_tps > bt)
+                    {
+                        best_step = Some((i, cand_n, next_gain, next_cost, next_delta, next_tps));
+                    }
+                }
+            }
+            if let Some((wi, wn, wg, wc, wd, wt)) = best_step {
+                nodes[wi] = wn;
+                cur_gain = wg;
+                cur_cost = wc;
+                cur_delta = wd;
+                cur_tps = wt;
+            } else {
+                break;
+            }
+        }
+        let floors: Vec<f32> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| {
+                DraftSelectTreeLaneDesc::compute_marginal_cost_floor(
+                    cur_delta,
+                    cur_cost,
+                    gain_tables[i][n],
+                )
+            })
+            .collect();
+        (nodes, floors)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_1sync_multi_lane(
+        &self,
+        num_lanes: usize,
+        proposal_rooms: &[usize],
+        remaining_tokens: &[Option<usize>],
+        kv_tokens: &[usize],
+        kv_format: metal::kv_pool::KvFormat,
+        lookups: &[Option<LookupChainHint>],
+        lane_accept_probs: Option<&[f32]>,
+    ) -> (Vec<usize>, Vec<f32>) {
+        let per_lane_cap = self
+            .verify_budget
+            .max_candidate_proposals_per_lane(num_lanes)
+            .min(DRAFT_SELECT_MAX_NODES);
+        Self::choose_1sync_multi_lane_for_budget(
+            self.explicit_max_proposals,
+            &self.lookup_acceptance,
+            self.drafter.config().block_size <= 8,
+            self.accept_prob(),
+            self.online_kv_pass_cost(num_lanes),
+            self.measured_step_costs,
+            per_lane_cap,
+            num_lanes,
+            proposal_rooms,
+            remaining_tokens,
+            kv_tokens,
+            kv_format,
+            lookups,
+            lane_accept_probs,
+        )
+    }
+
+    /// Choose fixed pre-draft per-lane `max_nodes` (`W_i = 1 + max_nodes_i <= 16`) for
+    /// multi-lane (`c >= 2`) 1-sync/round speculative tree verification.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn choose_1sync_multi_lane_max_nodes(
+        &self,
+        num_lanes: usize,
+        proposal_rooms: &[usize],
+        remaining_tokens: &[Option<usize>],
+        kv_tokens: &[usize],
+        kv_format: metal::kv_pool::KvFormat,
+        lookups: &[Option<LookupChainHint>],
+        lane_accept_probs: Option<&[f32]>,
+    ) -> Vec<usize> {
+        self.plan_1sync_multi_lane(
+            num_lanes,
+            proposal_rooms,
+            remaining_tokens,
+            kv_tokens,
+            kv_format,
+            lookups,
+            lane_accept_probs,
+        )
+        .0
+    }
+
+    fn read_gpu_tree_from_ws(
+        ws: &DraftSelectTreeWorkspace,
+        lane_idx: usize,
+        fixed_width: usize,
+    ) -> DraftTree {
+        let width_bytes = ws.verify_width.as_bytes();
+        let raw_w = u32::from_le_bytes([
+            width_bytes[lane_idx * 4],
+            width_bytes[lane_idx * 4 + 1],
+            width_bytes[lane_idx * 4 + 2],
+            width_bytes[lane_idx * 4 + 3],
+        ]) as usize;
+        let actual_w = raw_w.clamp(1, fixed_width.min(DRAFT_SELECT_MAX_WIDTH));
+        let base = lane_idx * DRAFT_SELECT_MAX_WIDTH;
+        let tok_bytes = ws.verify_tokens.as_bytes();
+        let par_bytes = ws.verify_parent.as_bytes();
+        let dep_bytes = ws.verify_depths.as_bytes();
+
+        let mut tokens = Vec::with_capacity(actual_w);
+        let mut parent = Vec::with_capacity(actual_w);
+        let mut depths = Vec::with_capacity(actual_w);
+        let mut children = vec![Vec::new(); actual_w];
+
+        for r in 0..actual_w {
+            let off = (base + r) * 4;
+            tokens.push(u32::from_le_bytes([
+                tok_bytes[off],
+                tok_bytes[off + 1],
+                tok_bytes[off + 2],
+                tok_bytes[off + 3],
+            ]));
+            let p = i32::from_le_bytes([
+                par_bytes[off],
+                par_bytes[off + 1],
+                par_bytes[off + 2],
+                par_bytes[off + 3],
+            ]);
+            parent.push(p);
+            depths.push(u32::from_le_bytes([
+                dep_bytes[off],
+                dep_bytes[off + 1],
+                dep_bytes[off + 2],
+                dep_bytes[off + 3],
+            ]));
+            if r > 0 && p >= 0 && (p as usize) < r {
+                children[p as usize].push(r);
+            }
+        }
+        DraftTree {
+            tokens,
+            parent,
+            depths,
+            children,
+        }
+    }
+
+    fn collect_sampled_labels_from_gpu_meta(
+        ws: &DraftSelectTreeWorkspace,
+        lane_idx: usize,
+        tree: &DraftTree,
+        accepted_rows: &[usize],
+        target_next: &[u32],
+    ) -> Vec<CalibrationLabel> {
+        let meta_off = SpecTreeRejectMeta::lane_byte_offset(lane_idx);
+        let meta_raw = &ws.spec_meta.as_bytes()
+            [meta_off..meta_off + metal::nn::draft_select_tree::SPEC_TREE_REJECT_META_BYTES];
+        let Ok(meta) = SpecTreeRejectMeta::from_bytes(meta_raw) else {
+            return Vec::new();
+        };
+        let w = tree.width();
+        let mut out = Vec::new();
+        for &parent_row in accepted_rows {
+            if parent_row >= w || parent_row >= target_next.len() {
+                continue;
+            }
+            let num_cands = meta.row_meta[parent_row][0] as usize;
+            let num_children = meta.row_meta[parent_row][1] as usize;
+            let edge_offset = meta.row_meta[parent_row][2] as usize;
+            if num_children == 0
+                || num_cands <= 1
+                || edge_offset >= DRAFT_SELECT_MAX_WIDTH
+                || edge_offset + num_children > DRAFT_SELECT_MAX_WIDTH
+            {
+                continue;
+            }
+            let base_probs = &meta.cand_probs[edge_offset];
+            let selected = target_next[parent_row];
+            let mut rem_cap = 1.0f32;
+            for j in 0..num_children {
+                let child_row = meta.edge_meta[edge_offset + j][0] as usize;
+                let cand_slot = meta.edge_meta[edge_offset + j][1] as usize;
+                if child_row >= w {
+                    continue;
+                }
+                let pos = (tree.depths[child_row] as usize).saturating_sub(1);
+                if pos >= CALIBRATION_POSITIONS {
+                    continue;
+                }
+                let q = base_probs.get(cand_slot).copied().unwrap_or(0.0);
+                if q > 0.0 && q <= 1.0 && rem_cap > 0.0 {
+                    let qc = q.clamp(1.0e-6, 1.0 - 1.0e-6);
+                    let logit_q = (qc / (1.0 - qc)).ln();
+                    let accepted = tree.tokens[child_row] == selected;
+                    out.push(CalibrationLabel {
+                        position: pos,
+                        logit_q,
+                        accepted,
+                        cap: rem_cap.clamp(0.0, 1.0),
+                    });
+                    rem_cap = (rem_cap - q).max(0.0);
+                }
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_lookup_obs_from_selector_bufs(
+        &self,
+        ids_buf: &Buffer,
+        unary_buf: &Buffer,
+        pairs_buf: &Buffer,
+        ids_byte_off: usize,
+        unary_byte_off: usize,
+        pairs_byte_off: usize,
+        slots: usize,
+        top_k: usize,
+        suffix_match: &spec::SuffixMatch,
+        emitted_tokens: &[u32],
+        is_stochastic: bool,
+    ) -> Vec<LookupObservation> {
+        if suffix_match.match_tokens < spec::MIN_SUFFIX_MATCH_TOKENS
+            || suffix_match.proposals.is_empty()
+            || emitted_tokens.is_empty()
+        {
+            return Vec::new();
+        }
+        let ids_raw = ids_buf.as_bytes();
+        let unary_raw = unary_buf.as_bytes();
+        let pairs_raw = pairs_buf.as_bytes();
+        let softcap = self.drafter.config().final_logit_softcapping;
+        let mode = self.drafter.config().selector_softcap_mode;
+        let read_u32 = |raw: &[u8], off: usize| -> u32 {
+            u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
+        };
+        let read_f32 = |raw: &[u8], off: usize| -> f32 {
+            f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
+        };
+        let score_edge = |u: f32, p: f32| -> f32 {
+            match softcap {
+                Some(cap) if cap > 0.0 && cap.is_finite() => match mode {
+                    SelectorSoftcapMode::BeforeCorrection => cap * (u / cap).tanh() + p,
+                    SelectorSoftcapMode::AfterCorrection => cap * ((u + p) / cap).tanh(),
+                },
+                _ => u + p,
+            }
+        };
+
+        let limit = suffix_match.proposals.len().min(emitted_tokens.len());
+        let mut out = Vec::with_capacity(limit);
+        let mut parent_cand_opt = (slots > 0 && top_k > 0).then_some(0usize);
+        for (depth, (&emitted, &ltok)) in emitted_tokens
+            .iter()
+            .zip(suffix_match.proposals.iter())
+            .take(limit)
+            .enumerate()
+        {
+            let agreement = if depth < slots && top_k > 0 {
+                let mut cand_pos = None;
+                let mut best_k = 0usize;
+                let mut best_s = f32::NEG_INFINITY;
+                let mut top_tok = None;
+                for k in 0..top_k {
+                    let cid = read_u32(ids_raw, ids_byte_off + (depth * top_k + k) * 4);
+                    if cand_pos.is_none() && cid == ltok {
+                        cand_pos = Some(k);
+                    }
+                    if let Some(pc) = parent_cand_opt {
+                        let u = read_f32(unary_raw, unary_byte_off + (depth * top_k + k) * 4);
+                        let p = read_f32(
+                            pairs_raw,
+                            pairs_byte_off + ((depth * top_k + pc) * top_k + k) * 4,
+                        );
+                        let s = score_edge(u, p);
+                        if s.is_finite() && s > best_s {
+                            best_s = s;
+                            best_k = k;
+                            top_tok = Some(cid);
+                        }
+                    } else if k == 0 {
+                        top_tok = Some(cid);
+                    }
+                }
+                let agr = if top_tok == Some(ltok) {
+                    LookupAgreement::Top
+                } else if cand_pos.is_some() {
+                    LookupAgreement::Candidate
+                } else {
+                    LookupAgreement::Absent
+                };
+                parent_cand_opt = cand_pos;
+                let _ = best_k;
+                agr
+            } else {
+                parent_cand_opt = None;
+                LookupAgreement::Unknown
+            };
+            let accepted = emitted == ltok;
+            out.push(LookupObservation {
+                is_stochastic,
+                match_tokens: suffix_match.match_tokens,
+                depth,
+                agreement,
+                accepted,
+            });
+            if !accepted {
+                break;
+            }
+        }
+        out
     }
 }
 
@@ -2847,6 +5143,30 @@ fn encode_drafter_snapshot_opt(snap: Option<&DrafterContextSnapshot>) -> Vec<u8>
     out
 }
 
+fn decode_drafter_snapshot_for_depth(
+    bytes: &[u8],
+    depth: usize,
+) -> Result<Option<DrafterContextSnapshot>, ()> {
+    Ok(decode_drafter_snapshot_opt(bytes)?.filter(|ds| ds.committed as usize == depth))
+}
+
+/// Whether a prefill chunk must capture and commit hidden states to the
+/// drafter's KV ring.
+///
+/// Even `max_tokens == Some(1)` warmup / prefix-building requests must keep
+/// `lane.context.committed` synchronized across every chunk up to their final
+/// planned prefix checkpoint (`has_remaining_ckpts`), so restoring that
+/// checkpoint in a later turn preserves `synced_len() == snap_pos` and enables
+/// speculative decoding immediately.
+const fn prefill_needs_spec_commit(
+    has_spec: bool,
+    has_lane: bool,
+    has_remaining_ckpts: bool,
+    max_tokens: Option<u32>,
+) -> bool {
+    has_spec && has_lane && (has_remaining_ckpts || !matches!(max_tokens, Some(m) if m <= 1))
+}
+
 fn decode_drafter_snapshot_opt(bytes: &[u8]) -> Result<Option<DrafterContextSnapshot>, ()> {
     let Some(&tag) = bytes.first() else {
         return Err(());
@@ -2893,6 +5213,191 @@ fn decode_drafter_snapshot_opt(bytes: &[u8]) -> Result<Option<DrafterContextSnap
     }))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InklingColdPageError {
+    PayloadTooLarge { kind: &'static str, len: usize },
+    TruncatedHeader { len: usize },
+    InvalidMagic,
+    UnsupportedVersion { found: u32 },
+    InvalidFlags { flags: u8 },
+    NonZeroReserved,
+    UnexpectedLengthForAbsent { kind: &'static str, len: usize },
+    LengthMismatch { expected: usize, found: usize },
+}
+
+impl fmt::Display for InklingColdPageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PayloadTooLarge { kind, len } => {
+                write!(f, "cold {kind} page slice too large ({len} bytes)")
+            }
+            Self::TruncatedHeader { len } => {
+                write!(
+                    f,
+                    "cold page payload header truncated ({len} < {COLD_PAGE_HEADER_BYTES} bytes)"
+                )
+            }
+            Self::InvalidMagic => f.write_str("invalid cold page payload magic"),
+            Self::UnsupportedVersion { found } => {
+                write!(f, "unsupported cold page payload version {found}")
+            }
+            Self::InvalidFlags { flags } => {
+                write!(f, "invalid cold page payload flags 0x{flags:02x}")
+            }
+            Self::NonZeroReserved => f.write_str("non-zero reserved bytes in cold page header"),
+            Self::UnexpectedLengthForAbsent { kind, len } => {
+                write!(
+                    f,
+                    "cold page header declares {len} bytes for absent {kind} slice"
+                )
+            }
+            Self::LengthMismatch { expected, found } => {
+                write!(
+                    f,
+                    "cold page payload length mismatch: expected {expected} bytes, found {found}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for InklingColdPageError {}
+
+/// Deterministic versioned per-page cold-tier payload carrying a `Global` KV
+/// page byte slice and an optional `Local` SWA KV page byte slice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InklingColdPagePayload<'a> {
+    global: Option<&'a [u8]>,
+    local: Option<&'a [u8]>,
+}
+
+impl<'a> InklingColdPagePayload<'a> {
+    fn to_bytes(&self) -> Result<Vec<u8>, InklingColdPageError> {
+        let mut flags = 0u8;
+        let global_bytes = match self.global {
+            Some(bytes) => {
+                flags |= COLD_PAGE_FLAG_HAS_GLOBAL;
+                bytes
+            }
+            None => &[],
+        };
+        let local_bytes = match self.local {
+            Some(bytes) => {
+                flags |= COLD_PAGE_FLAG_HAS_LOCAL;
+                bytes
+            }
+            None => &[],
+        };
+        let global_len = u32::try_from(global_bytes.len()).map_err(|_| {
+            InklingColdPageError::PayloadTooLarge {
+                kind: "global",
+                len: global_bytes.len(),
+            }
+        })?;
+        let local_len = u32::try_from(local_bytes.len()).map_err(|_| {
+            InklingColdPageError::PayloadTooLarge {
+                kind: "local",
+                len: local_bytes.len(),
+            }
+        })?;
+        let total = COLD_PAGE_HEADER_BYTES
+            .checked_add(global_bytes.len())
+            .and_then(|n| n.checked_add(local_bytes.len()))
+            .ok_or(InklingColdPageError::PayloadTooLarge {
+                kind: "combined",
+                len: usize::MAX,
+            })?;
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&COLD_PAGE_MAGIC);
+        out.extend_from_slice(&COLD_PAGE_VERSION.to_le_bytes());
+        out.push(flags);
+        out.extend_from_slice(&[0u8; 3]);
+        out.extend_from_slice(&global_len.to_le_bytes());
+        out.extend_from_slice(&local_len.to_le_bytes());
+        out.extend_from_slice(global_bytes);
+        out.extend_from_slice(local_bytes);
+        Ok(out)
+    }
+
+    fn from_bytes(bytes: &'a [u8]) -> Result<Self, InklingColdPageError> {
+        if bytes.len() < COLD_PAGE_HEADER_BYTES {
+            return Err(InklingColdPageError::TruncatedHeader { len: bytes.len() });
+        }
+        if bytes[0..4] != COLD_PAGE_MAGIC {
+            return Err(InklingColdPageError::InvalidMagic);
+        }
+        let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        if version != COLD_PAGE_VERSION {
+            return Err(InklingColdPageError::UnsupportedVersion { found: version });
+        }
+        let flags = bytes[8];
+        if flags & !(COLD_PAGE_FLAG_HAS_GLOBAL | COLD_PAGE_FLAG_HAS_LOCAL) != 0 {
+            return Err(InklingColdPageError::InvalidFlags { flags });
+        }
+        if bytes[9..12] != [0u8; 3] {
+            return Err(InklingColdPageError::NonZeroReserved);
+        }
+        let has_global = (flags & COLD_PAGE_FLAG_HAS_GLOBAL) != 0;
+        let has_local = (flags & COLD_PAGE_FLAG_HAS_LOCAL) != 0;
+        let global_len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+        let local_len = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+        if !has_global && global_len != 0 {
+            return Err(InklingColdPageError::UnexpectedLengthForAbsent {
+                kind: "global",
+                len: global_len,
+            });
+        }
+        if !has_local && local_len != 0 {
+            return Err(InklingColdPageError::UnexpectedLengthForAbsent {
+                kind: "local",
+                len: local_len,
+            });
+        }
+        let global_end = COLD_PAGE_HEADER_BYTES.checked_add(global_len).ok_or(
+            InklingColdPageError::LengthMismatch {
+                expected: usize::MAX,
+                found: bytes.len(),
+            },
+        )?;
+        let local_end =
+            global_end
+                .checked_add(local_len)
+                .ok_or(InklingColdPageError::LengthMismatch {
+                    expected: usize::MAX,
+                    found: bytes.len(),
+                })?;
+        if local_end != bytes.len() {
+            return Err(InklingColdPageError::LengthMismatch {
+                expected: local_end,
+                found: bytes.len(),
+            });
+        }
+        let global = has_global.then_some(&bytes[COLD_PAGE_HEADER_BYTES..global_end]);
+        let local = has_local.then_some(&bytes[global_end..local_end]);
+        Ok(Self { global, local })
+    }
+}
+
+use crate::prefix_cache::{
+    cold_record_namespace, cold_unix_ms, ColdCheckpointFingerprint, COLD_ADOPT_POLL_INTERVAL,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColdPersistMode {
+    Skip,
+    Immediate,
+    Defer,
+}
+
+struct InklingColdState {
+    tier: ColdTier,
+    outstanding: Option<u64>,
+    ready: Option<ColdRestore>,
+    in_flight_writes: HashMap<u64, ColdCheckpointFingerprint>,
+    persisted: HashSet<ColdCheckpointFingerprint>,
+    deferred_persists: VecDeque<(bool, Vec<u32>)>,
+}
+
 struct InklingRadixRestored {
     depth: usize,
     global_pages: Vec<Arc<PhysicalPage>>,
@@ -2902,9 +5407,26 @@ struct InklingRadixRestored {
     drafter: Option<DrafterContextSnapshot>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InklingPrefixEntryKind {
+    Ordinary,
+    Checkpoint,
+}
+
+#[derive(Clone, Debug)]
+struct TrackedInklingPrefix {
+    with_drafter: bool,
+    key_tokens: Vec<u32>,
+    kind: InklingPrefixEntryKind,
+    last_access_ms: u64,
+    recency_seq: u64,
+    intermediate_depths: Vec<usize>,
+}
+
 /// Zero-copy Radix prefix cache backed by [`cache::PrefixCache`] + dual-tier
 /// [`KvPagePool`] physical pages (`Global` `[0..depth)` + `Local` SWA `[depth - W .. depth)`)
-/// and compact exact-FP32 [`Inkling2ShortConvCheckpoint`] sidecars.
+/// and compact exact-FP32 [`Inkling2ShortConvCheckpoint`] sidecars, with optional
+/// [`ColdTier`] SSD spillover and restart recovery.
 struct InklingPrefixCache {
     page_size: usize,
     hot_bytes: usize,
@@ -2916,6 +5438,10 @@ struct InklingPrefixCache {
     epoch: Instant,
     next_page_id: u64,
     inner: RadixPrefixCache,
+    cold: Option<InklingColdState>,
+    tracked_entries: Vec<TrackedInklingPrefix>,
+    next_recency_seq: u64,
+    max_protected_branches: usize,
 }
 
 impl InklingPrefixCache {
@@ -2937,7 +5463,16 @@ impl InklingPrefixCache {
             epoch: Instant::now(),
             next_page_id: 1,
             inner,
+            cold: None,
+            tracked_entries: Vec::new(),
+            next_recency_seq: 0,
+            max_protected_branches: 1,
         }
+    }
+
+    fn with_max_protected_branches(mut self, max_protected_branches: usize) -> Self {
+        self.max_protected_branches = max_protected_branches.max(1);
+        self
     }
 
     fn with_model_facts(
@@ -2954,59 +5489,1594 @@ impl InklingPrefixCache {
         self
     }
 
+    fn open_cold(
+        &mut self,
+        cfg: &PrefixCacheConfig,
+        cold_dir_optional: bool,
+    ) -> Result<(), EngineError> {
+        if cfg.cold_disk_quota == Some(0) {
+            return Err(EngineError::Model(
+                "the cold tier disk quota is refused: the cold tier disk quota must be at least 1 byte"
+                    .to_string(),
+            ));
+        }
+        if cfg.cold_dir.is_none() && cfg.cold_disk_quota.is_some() {
+            return Err(EngineError::Model(
+                "the cold tier disk quota is refused: cold_disk_quota requires cold_dir to be set"
+                    .to_string(),
+            ));
+        }
+        let Some(base_root) = &cfg.cold_dir else {
+            self.cold = None;
+            return Ok(());
+        };
+        if base_root.as_os_str().is_empty() {
+            return Err(EngineError::Model(
+                "the cold tier directory is refused: the cold tier directory must not be empty"
+                    .to_string(),
+            ));
+        }
+
+        let instance_ns = self.instance_namespace();
+        let scoped_root = base_root.join(NamespaceDigest::of(&instance_ns).as_hex());
+        let disk_quota = cfg
+            .cold_disk_quota
+            .unwrap_or(PrefixCacheConfig::DEFAULT_COLD_DISK_QUOTA);
+        let queue_bytes = disk_quota.max(DEFAULT_QUEUE_BYTES);
+        let cold_cfg = ColdConfig::builder()
+            .persistent_restore()
+            .root(scoped_root)
+            .disk_quota(disk_quota)
+            .queue_bytes(queue_bytes)
+            .write_delay_ms(0)
+            .page_size(self.page_size)
+            .grid(self.page_size)
+            .file_prepare(metal::io::configure_cold_file_nocache)
+            .build()
+            .map_err(|err| {
+                EngineError::Model(format!("the cold tier configuration is refused: {err}"))
+            })?;
+
+        match ColdTier::open(cold_cfg) {
+            Ok(tier) => {
+                self.cold = Some(InklingColdState {
+                    tier,
+                    outstanding: None,
+                    ready: None,
+                    in_flight_writes: HashMap::new(),
+                    persisted: HashSet::new(),
+                    deferred_persists: VecDeque::new(),
+                });
+                Ok(())
+            }
+            Err(err) if cold_dir_optional => {
+                eprintln!(
+                    "genie: warning: default cold prefix cache '{}' unavailable ({err}); continuing with hot tier only",
+                    base_root.display()
+                );
+                self.cold = None;
+                Ok(())
+            }
+            Err(err) => Err(EngineError::Model(format!(
+                "the cold tier refused an operation: {err}"
+            ))),
+        }
+    }
+
+    fn cold_root(&self) -> Option<&Path> {
+        self.cold.as_ref().and_then(|state| state.tier.root())
+    }
+
     fn now_ms(&self) -> u64 {
         u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    fn namespace(&self, with_drafter: bool) -> Namespace {
-        let kv_tag = if with_drafter {
-            format!("global-local-{}+dflash2", self.kv_format.as_str())
+    fn layout_tag(&self, with_drafter: bool) -> String {
+        if with_drafter {
+            format!(
+                "global-local-{}-w{}-p{}+dflash2",
+                self.kv_format.as_str(),
+                self.sliding_window,
+                self.page_size
+            )
         } else {
-            format!("global-local-{}", self.kv_format.as_str())
-        };
-        Namespace::new(&self.model_key, &self.weights_key, &kv_tag).with_salt(&self.salt)
+            format!(
+                "global-local-{}-w{}-p{}",
+                self.kv_format.as_str(),
+                self.sliding_window,
+                self.page_size
+            )
+        }
     }
 
-    fn evict_fraction(&mut self, fraction: f64) {
+    fn instance_namespace(&self) -> Namespace {
+        let layout_tag = self.layout_tag(false);
+        Namespace::new(&self.model_key, &self.weights_key, &layout_tag).with_salt(&self.salt)
+    }
+
+    fn namespace(&self, with_drafter: bool) -> Namespace {
+        let layout_tag = self.layout_tag(with_drafter);
+        Namespace::new(&self.model_key, &self.weights_key, &layout_tag).with_salt(&self.salt)
+    }
+
+    fn cold_namespace(&self, with_drafter: bool, key_tokens: &[u32]) -> Namespace {
+        let hot_ns = self.namespace(with_drafter);
+        cold_record_namespace(&hot_ns, key_tokens, cache::cold::MIN_RESTORE_TOKENS)
+    }
+
+    fn evict_fraction(&mut self, fraction: f64) -> cache::evict::GcReport {
         if fraction <= 0.0 {
-            return;
+            return cache::evict::GcReport {
+                live_bytes: self.inner.stats().live_bytes,
+                ..cache::evict::GcReport::default()
+            };
         }
         let clamped = (fraction as f32).clamp(0.0, 1.0);
-        let _ = self.inner.evict_fraction(clamped);
+        let rep = self.inner.evict_fraction(clamped).unwrap_or_default();
+        self.prune_dead_tracked_entries();
+        rep
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.next_recency_seq = self.next_recency_seq.saturating_add(1);
+        self.next_recency_seq
+    }
+
+    fn prune_dead_tracked_entries(&mut self) {
+        let ns_plain = self.namespace(false);
+        let ns_draft = self.namespace(true);
+        let inner = &self.inner;
+        self.tracked_entries.retain_mut(|entry| {
+            let ns = if entry.with_drafter {
+                &ns_draft
+            } else {
+                &ns_plain
+            };
+            if entry.key_tokens.is_empty()
+                || inner.match_depth_hint(ns, &entry.key_tokens) < entry.key_tokens.len()
+            {
+                return false;
+            }
+            entry
+                .intermediate_depths
+                .retain(|&d| d < entry.key_tokens.len());
+            true
+        });
+    }
+
+    fn record_tracked_entry(
+        &mut self,
+        with_drafter: bool,
+        stored_tokens: &[u32],
+        now_ms: u64,
+        kind: InklingPrefixEntryKind,
+    ) {
+        if stored_tokens.is_empty() {
+            return;
+        }
+        self.prune_dead_tracked_entries();
+        let seq = self.next_seq();
+        if let Some(existing) = self.tracked_entries.iter_mut().find(|entry| {
+            entry.with_drafter == with_drafter && entry.key_tokens.as_slice() == stored_tokens
+        }) {
+            existing.last_access_ms = now_ms;
+            existing.recency_seq = seq;
+            if kind == InklingPrefixEntryKind::Ordinary {
+                existing.kind = InklingPrefixEntryKind::Ordinary;
+            }
+            return;
+        }
+        let mut inherited_depths: Vec<usize> = Vec::new();
+        for anc in &self.tracked_entries {
+            if anc.with_drafter == with_drafter
+                && anc.key_tokens.len() < stored_tokens.len()
+                && stored_tokens.starts_with(&anc.key_tokens)
+            {
+                inherited_depths.extend_from_slice(&anc.intermediate_depths);
+                if anc.kind == InklingPrefixEntryKind::Checkpoint {
+                    inherited_depths.push(anc.key_tokens.len());
+                }
+            }
+        }
+        inherited_depths.sort_unstable();
+        inherited_depths.dedup();
+        inherited_depths.retain(|&d| d > 0 && d < stored_tokens.len());
+        if kind == InklingPrefixEntryKind::Checkpoint {
+            for desc in &mut self.tracked_entries {
+                if desc.with_drafter == with_drafter
+                    && desc.key_tokens.len() > stored_tokens.len()
+                    && desc.key_tokens.starts_with(stored_tokens)
+                    && !desc.intermediate_depths.contains(&stored_tokens.len())
+                {
+                    desc.intermediate_depths.push(stored_tokens.len());
+                    desc.intermediate_depths.sort_unstable();
+                }
+            }
+        }
+        self.tracked_entries.push(TrackedInklingPrefix {
+            with_drafter,
+            key_tokens: stored_tokens.to_vec(),
+            kind,
+            last_access_ms: now_ms,
+            recency_seq: seq,
+            intermediate_depths: inherited_depths,
+        });
+    }
+
+    fn touch_tracked_prefix(&mut self, with_drafter: bool, matched_tokens: &[u32], now_ms: u64) {
+        if matched_tokens.is_empty() {
+            return;
+        }
+        let seq = self.next_seq();
+        for entry in &mut self.tracked_entries {
+            if entry.with_drafter == with_drafter && entry.key_tokens.as_slice() == matched_tokens {
+                entry.last_access_ms = now_ms;
+                entry.recency_seq = seq;
+            }
+        }
+    }
+
+    fn live_leaf_indices(&self) -> Vec<usize> {
+        let mut leaves = Vec::new();
+        for (i, entry) in self.tracked_entries.iter().enumerate() {
+            let has_descendant = self.tracked_entries.iter().enumerate().any(|(j, other)| {
+                i != j
+                    && other.with_drafter == entry.with_drafter
+                    && other.key_tokens.len() > entry.key_tokens.len()
+                    && other.key_tokens.starts_with(&entry.key_tokens)
+            });
+            if !has_descendant {
+                leaves.push(i);
+            }
+        }
+        leaves
+    }
+
+    /// Whether two tracked entries belong to the same conversation branch (sharing
+    /// at least 75% of the shorter entry's token prefix, e.g. multi-turn replay tails
+    /// that diverge only in the newly generated assistant suffix).
+    fn same_conversation_branch(&self, a: usize, b: usize) -> bool {
+        let ea = &self.tracked_entries[a];
+        let eb = &self.tracked_entries[b];
+        if ea.with_drafter != eb.with_drafter {
+            return false;
+        }
+        let min_len = ea.key_tokens.len().min(eb.key_tokens.len());
+        if min_len < self.page_size {
+            return false;
+        }
+        let common = ea
+            .key_tokens
+            .iter()
+            .zip(eb.key_tokens.iter())
+            .take_while(|(x, y)| x == y)
+            .count();
+        common.saturating_mul(4) >= min_len.saturating_mul(3)
+    }
+
+    /// Whether `victim` is a superseded sibling tail of a conversation that already
+    /// has a newer or deeper live entry in RAM sharing at least 75% of its prefix.
+    /// Evicting such a tail only releases its short divergent suffix while the shared
+    /// conversation trunk remains hot, so persisting the whole prefix to ColdTier would
+    /// waste CPU time and evict distinct conversations from disk quota.
+    fn is_superseded_sibling_leaf(&self, victim: usize) -> bool {
+        let Some(v) = self.tracked_entries.get(victim) else {
+            return false;
+        };
+        self.tracked_entries.iter().enumerate().any(|(j, other)| {
+            j != victim
+                && self.same_conversation_branch(victim, j)
+                && (other.recency_seq > v.recency_seq
+                    || other.key_tokens.len() > v.key_tokens.len())
+        })
+    }
+
+    /// Select up to `max_protected_branches` distinct live leaf resume points,
+    /// prioritizing one newest `Ordinary` leaf per distinct conversation first so
+    /// divergent turn tails of one active session never crowd out concurrent sessions,
+    /// then filling any remaining slots with secondary `Ordinary` or `Checkpoint` leaves.
+    fn select_resume_point_indices(&self, leaves: &[usize]) -> Vec<usize> {
+        let limit = self.max_protected_branches.max(1);
+        let mut ordinary: Vec<usize> = leaves
+            .iter()
+            .copied()
+            .filter(|&i| self.tracked_entries[i].kind == InklingPrefixEntryKind::Ordinary)
+            .collect();
+        ordinary.sort_by(|&a, &b| {
+            let ea = &self.tracked_entries[a];
+            let eb = &self.tracked_entries[b];
+            (eb.recency_seq, eb.key_tokens.len()).cmp(&(ea.recency_seq, ea.key_tokens.len()))
+        });
+        let mut selected = Vec::with_capacity(limit);
+        let mut secondary = Vec::new();
+        for idx in ordinary {
+            if selected.len() >= limit {
+                break;
+            }
+            if selected
+                .iter()
+                .any(|&s| self.same_conversation_branch(idx, s))
+            {
+                secondary.push(idx);
+            } else {
+                selected.push(idx);
+            }
+        }
+        for idx in secondary {
+            if selected.len() >= limit {
+                break;
+            }
+            selected.push(idx);
+        }
+        if selected.len() >= limit {
+            return selected;
+        }
+        let mut checkpoints: Vec<usize> = leaves
+            .iter()
+            .copied()
+            .filter(|&i| self.tracked_entries[i].kind != InklingPrefixEntryKind::Ordinary)
+            .collect();
+        checkpoints.sort_by(|&a, &b| {
+            let ea = &self.tracked_entries[a];
+            let eb = &self.tracked_entries[b];
+            (eb.recency_seq, eb.key_tokens.len()).cmp(&(ea.recency_seq, ea.key_tokens.len()))
+        });
+        let need = limit.saturating_sub(selected.len());
+        selected.extend(checkpoints.into_iter().take(need));
+        selected
+    }
+
+    #[cfg(test)]
+    fn select_resume_point_index(&self, leaves: &[usize]) -> Option<usize> {
+        self.select_resume_point_indices(leaves).first().copied()
+    }
+
+    #[cfg(test)]
+    fn resume_point_tokens(&self) -> Option<&[u32]> {
+        let leaves = self.live_leaf_indices();
+        let idx = self.select_resume_point_index(&leaves)?;
+        Some(self.tracked_entries[idx].key_tokens.as_slice())
+    }
+
+    #[cfg(test)]
+    fn protected_resume_point_tokens(&self) -> Vec<&[u32]> {
+        let leaves = self.live_leaf_indices();
+        self.select_resume_point_indices(&leaves)
+            .into_iter()
+            .map(|idx| self.tracked_entries[idx].key_tokens.as_slice())
+            .collect()
+    }
+
+    fn lock_entries_temporarily(&mut self, indices: &[usize]) -> Vec<cache::PrefixLease> {
+        let mut leases = Vec::with_capacity(indices.len());
+        for &idx in indices {
+            if let Some(entry) = self.tracked_entries.get(idx) {
+                let ns = self.namespace(entry.with_drafter);
+                let matched = self
+                    .inner
+                    .match_prefix(&ns, &entry.key_tokens, entry.last_access_ms);
+                if matched.matched_tokens() > 0 {
+                    leases.push(self.inner.lock(&matched));
+                }
+            }
+        }
+        leases
+    }
+
+    fn release_temporary_leases(&mut self, leases: Vec<cache::PrefixLease>) {
+        for lease in leases {
+            let _ = self.inner.release(lease);
+        }
+    }
+
+    fn entry_has_freeable_payload(&mut self, idx: usize) -> bool {
+        let baseline = self.inner.stats().retained_bytes;
+        if baseline == 0 {
+            return true;
+        }
+        let with_drafter = self.tracked_entries[idx].with_drafter;
+        let tokens = self.tracked_entries[idx].key_tokens.clone();
+        let access_ms = self.tracked_entries[idx].last_access_ms;
+        let ns = self.namespace(with_drafter);
+        let probe = self.inner.match_prefix(&ns, &tokens, access_ms);
+        let after = self.inner.stats().retained_bytes;
+        drop(probe);
+        after > baseline
+    }
+
+    fn estimated_exclusive_entry_bytes(&mut self, target_idx: usize) -> u64 {
+        let page_size = self.page_size.max(1);
+        let with_drafter = self.tracked_entries[target_idx].with_drafter;
+        let tokens = self.tracked_entries[target_idx].key_tokens.clone();
+        let access_ms = self.tracked_entries[target_idx].last_access_ms;
+        let intermediate = self.tracked_entries[target_idx].intermediate_depths.clone();
+        let mut shared_depth = 0usize;
+        for (j, other) in self.tracked_entries.iter().enumerate() {
+            if j == target_idx || other.with_drafter != with_drafter {
+                continue;
+            }
+            let common = tokens
+                .iter()
+                .zip(other.key_tokens.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            shared_depth = shared_depth.max((common / page_size) * page_size);
+        }
+        let shared_pages = shared_depth / page_size;
+        let ns = self.namespace(with_drafter);
+        let matched = self.inner.match_prefix(&ns, &tokens, access_ms);
+        let mut bytes: u64 = matched
+            .pages()
+            .iter()
+            .skip(shared_pages)
+            .map(|p| p.bytes() as u64)
+            .sum();
+        if let Some(snap) = matched.snapshot().filter(|s| s.depth() > shared_depth) {
+            bytes = bytes.saturating_add(snap.bytes());
+        }
+        drop(matched);
+        for d in intermediate {
+            if d > shared_depth && d < tokens.len() {
+                let sub = self.inner.match_prefix(&ns, &tokens[..d], access_ms);
+                if let Some(snap) = sub.snapshot().filter(|s| s.depth() == d) {
+                    bytes = bytes.saturating_add(snap.bytes());
+                }
+            }
+        }
+        bytes
+    }
+
+    /// Persist a tracked entry to `ColdTier` with `hot_resident = false` before
+    /// evicting it from RAM so subsequent turns can restore cleanly from SSD.
+    fn persist_tracked_entry_to_cold(&mut self, idx: usize) {
+        if self.cold.is_none() {
+            return;
+        }
+        let Some(entry) = self.tracked_entries.get(idx).cloned() else {
+            return;
+        };
+        let depth = entry.key_tokens.len();
+        if depth == 0 {
+            return;
+        }
+        let hot_ns = self.namespace(entry.with_drafter);
+        let matched = self
+            .inner
+            .match_prefix(&hot_ns, &entry.key_tokens, entry.last_access_ms);
+        if matched.matched_tokens() != depth {
+            return;
+        }
+        let Some(snapshot) = matched.snapshot().filter(|s| s.depth() == depth).cloned() else {
+            return;
+        };
+        let pages: Vec<PageRef> = matched.pages().to_vec();
+        drop(matched);
+        let cold_ns = self.cold_namespace(entry.with_drafter, &entry.key_tokens);
+        self.persist_checkpoint_to_cold(
+            &cold_ns,
+            &entry.key_tokens,
+            &pages,
+            &snapshot,
+            false,
+            cold_unix_ms(),
+        );
+    }
+
+    /// Evict a single tracked leaf while locking all other tracked entries.
+    fn evict_one_tracked_leaf(
+        &mut self,
+        victim: usize,
+        persist_cold: bool,
+        trigger: &str,
+        role: &str,
+    ) -> cache::evict::GcReport {
+        if victim >= self.tracked_entries.len() {
+            return cache::evict::GcReport::default();
+        }
+        let victim_kind = self.tracked_entries[victim].kind;
+        let victim_depth = self.tracked_entries[victim].key_tokens.len();
+        if persist_cold {
+            self.persist_tracked_entry_to_cold(victim);
+        }
+        let lock_indices: Vec<usize> = (0..self.tracked_entries.len())
+            .filter(|&j| j != victim)
+            .collect();
+        let leases = self.lock_entries_temporarily(&lock_indices);
+        let rep = self.inner.evict_fraction(1.0).unwrap_or_default();
+        self.release_temporary_leases(leases);
+        if rep.evicted > 0 {
+            self.tracked_entries.remove(victim);
+            if victim_kind == InklingPrefixEntryKind::Ordinary {
+                eprintln!(
+                    "genie: inkling cache: evict_ordinary_leaf trigger={trigger} role={role} depth={victim_depth} evicted={} persist_cold={persist_cold} live_bytes={} budget_bytes={}",
+                    rep.evicted,
+                    self.inner.stats().live_bytes,
+                    self.hot_bytes,
+                );
+            }
+        }
+        rep
+    }
+
+    /// Strip intermediate ancestor snapshots and detach expired sliding-window
+    /// `local_page` references strictly above branch fork points while keeping
+    /// all live conversation leaf resume points intact.
+    ///
+    /// When `strip_superseded_ordinary` is `false`, only `Checkpoint` ancestors
+    /// are stripped; when `true`, superseded linear `Ordinary` turn ancestors
+    /// strictly above any shared fork point are also stripped.
+    fn strip_branch_ancestors(
+        &mut self,
+        max_shed_bytes: u64,
+        cap_bytes: u64,
+        strip_superseded_ordinary: bool,
+        pool_target: Option<(&KvPagePool, &KvPagePool, usize, usize)>,
+    ) -> cache::evict::GcReport {
+        if max_shed_bytes == 0 || cap_bytes == 0 {
+            return cache::evict::GcReport::default();
+        }
+        self.prune_dead_tracked_entries();
+        let mut leaf_indices = self.live_leaf_indices();
+        leaf_indices.sort_by_key(|&i| {
+            let e = &self.tracked_entries[i];
+            (e.last_access_ms, e.recency_seq)
+        });
+        let leaf_keys: Vec<(bool, Vec<u32>)> = leaf_indices
+            .into_iter()
+            .map(|i| {
+                let e = &self.tracked_entries[i];
+                (e.with_drafter, e.key_tokens.clone())
+            })
+            .collect();
+
+        let page_size = self.page_size.max(1);
+        let mut total_evicted = 0usize;
+        let mut total_evicted_bytes = 0u64;
+        let mut total_freed_bytes = 0u64;
+        let mut shed_bytes = 0u64;
+
+        for (leaf_with_drafter, leaf_tokens) in leaf_keys {
+            if shed_bytes >= cap_bytes || shed_bytes >= max_shed_bytes {
+                break;
+            }
+            if let Some((g_pool, l_pool, need_g, need_l)) = pool_target {
+                if g_pool.free_pages() >= need_g && l_pool.free_pages() >= need_l {
+                    break;
+                }
+            }
+            let Some(leaf_idx) = self
+                .tracked_entries
+                .iter()
+                .position(|e| e.with_drafter == leaf_with_drafter && e.key_tokens == leaf_tokens)
+            else {
+                continue;
+            };
+            let leaf_access = self.tracked_entries[leaf_idx].last_access_ms;
+            let mut protected_floor = 0usize;
+            for (j, other) in self.tracked_entries.iter().enumerate() {
+                if j == leaf_idx || other.with_drafter != leaf_with_drafter {
+                    continue;
+                }
+                if leaf_tokens.starts_with(&other.key_tokens) {
+                    if !strip_superseded_ordinary && other.kind == InklingPrefixEntryKind::Ordinary
+                    {
+                        protected_floor = protected_floor.max(other.key_tokens.len());
+                    }
+                } else {
+                    let common = leaf_tokens
+                        .iter()
+                        .zip(other.key_tokens.iter())
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    protected_floor = protected_floor.max((common / page_size) * page_size);
+                }
+            }
+
+            let mut removable_depths: Vec<usize> = self.tracked_entries[leaf_idx]
+                .intermediate_depths
+                .iter()
+                .copied()
+                .filter(|&d| d > protected_floor && d < leaf_tokens.len())
+                .collect();
+            let mut ordinary_depths = HashSet::new();
+            for (j, other) in self.tracked_entries.iter().enumerate() {
+                if j == leaf_idx || other.with_drafter != leaf_with_drafter {
+                    continue;
+                }
+                let kind_removable =
+                    strip_superseded_ordinary || other.kind == InklingPrefixEntryKind::Checkpoint;
+                if kind_removable
+                    && other.key_tokens.len() > protected_floor
+                    && other.key_tokens.len() < leaf_tokens.len()
+                    && leaf_tokens.starts_with(&other.key_tokens)
+                {
+                    removable_depths.push(other.key_tokens.len());
+                    if other.kind == InklingPrefixEntryKind::Ordinary {
+                        ordinary_depths.insert(other.key_tokens.len());
+                    }
+                }
+            }
+            removable_depths.sort_unstable();
+            removable_depths.dedup();
+
+            let leaf_ns = self.namespace(leaf_with_drafter);
+            let full_match = self.inner.match_prefix(&leaf_ns, &leaf_tokens, leaf_access);
+            if full_match.matched_tokens() < leaf_tokens.len() {
+                continue;
+            }
+            let pages = full_match.pages().to_vec();
+            let leaf_snap = full_match
+                .snapshot()
+                .filter(|s| s.depth() == leaf_tokens.len())
+                .cloned();
+            drop(full_match);
+
+            let mut snap_entries: Vec<(usize, CacheSnapshot)> = Vec::new();
+            for &d in &removable_depths {
+                let sub = self
+                    .inner
+                    .match_prefix(&leaf_ns, &leaf_tokens[..d], leaf_access);
+                if let Some(s) = sub.snapshot().filter(|s| s.depth() == d).cloned() {
+                    snap_entries.push((d, s));
+                }
+            }
+
+            let mut dropped_depths = HashSet::new();
+            let mut stripped_snap_bytes = 0u64;
+            for &(d, ref s) in &snap_entries {
+                let sb = s.bytes();
+                if stripped_snap_bytes.saturating_add(sb)
+                    > max_shed_bytes.saturating_sub(shed_bytes)
+                {
+                    break;
+                }
+                if shed_bytes.saturating_add(stripped_snap_bytes) >= cap_bytes {
+                    break;
+                }
+                dropped_depths.insert(d);
+                stripped_snap_bytes = stripped_snap_bytes.saturating_add(sb);
+            }
+
+            // Compute pages still covered by the sliding window of the leaf or any
+            // retained ancestor snapshot; pages strictly past `protected_floor`
+            // outside those windows can drop their `local_page` immediately.
+            let num_pages = leaf_tokens.len() / page_size;
+            let protected_floor_pages = (protected_floor / page_size).min(num_pages);
+            let mut local_needed = vec![false; num_pages];
+            let mark_window = |depth: usize, needed: &mut [bool]| {
+                let end_page = (depth / page_size).min(needed.len());
+                let start_page =
+                    (depth.saturating_sub(self.sliding_window) / page_size).min(end_page);
+                for flag in &mut needed[start_page..end_page] {
+                    *flag = true;
+                }
+            };
+            mark_window(leaf_tokens.len(), &mut local_needed);
+            for &(d, _) in &snap_entries {
+                if !dropped_depths.contains(&d) {
+                    mark_window(d, &mut local_needed);
+                }
+            }
+            for (j, other) in self.tracked_entries.iter().enumerate() {
+                if j == leaf_idx || other.with_drafter != leaf_with_drafter {
+                    continue;
+                }
+                if other.key_tokens.len() < leaf_tokens.len()
+                    && leaf_tokens.starts_with(&other.key_tokens)
+                    && !dropped_depths.contains(&other.key_tokens.len())
+                {
+                    mark_window(other.key_tokens.len(), &mut local_needed);
+                }
+            }
+
+            let mut rebuilt_pages = Vec::with_capacity(pages.len());
+            let mut dropped_local_bytes = 0u64;
+            let mut dropped_local_pages = 0usize;
+            for (p_idx, page_ref) in pages.iter().enumerate() {
+                let can_strip_local = p_idx >= protected_floor_pages
+                    && p_idx < local_needed.len()
+                    && !local_needed[p_idx];
+                if can_strip_local {
+                    if let Some(backing) = page_ref
+                        .backing()
+                        .and_then(|b| b.as_any().downcast_ref::<InklingPageBacking>())
+                    {
+                        if let Some(lp) = backing.local_page() {
+                            let lb = lp.len() as u64;
+                            let next_shed = stripped_snap_bytes
+                                .saturating_add(dropped_local_bytes)
+                                .saturating_add(lb);
+                            if next_shed <= max_shed_bytes.saturating_sub(shed_bytes) {
+                                let pid = self.next_page_id;
+                                self.next_page_id += 1;
+                                rebuilt_pages.push(Page::from_backing(
+                                    pid,
+                                    Arc::new(InklingPageBacking::new(backing.global_page(), None)),
+                                ));
+                                dropped_local_bytes = dropped_local_bytes.saturating_add(lb);
+                                dropped_local_pages += 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                rebuilt_pages.push(Arc::clone(page_ref));
+            }
+
+            if dropped_depths.is_empty() && dropped_local_pages == 0 {
+                continue;
+            }
+
+            if strip_superseded_ordinary && self.cold.is_some() {
+                if let Some(&(d, ref snap)) = snap_entries
+                    .iter()
+                    .filter(|&&(d, _)| dropped_depths.contains(&d) && ordinary_depths.contains(&d))
+                    .max_by_key(|&&(d, _)| d)
+                {
+                    let n_pages = d / page_size;
+                    if n_pages <= pages.len() {
+                        let cold_ns = self.cold_namespace(leaf_with_drafter, &leaf_tokens[..d]);
+                        let persist_now = cold_unix_ms();
+                        self.poll_cold(persist_now);
+                        let cold_digest = NamespaceDigest::of(&cold_ns);
+                        let refresh_floor =
+                            d.saturating_sub(COLD_INCREMENTAL_REFRESH_STRIDE_TOKENS);
+                        let already_covered = self.cold.as_ref().is_some_and(|state| {
+                            state
+                                .in_flight_writes
+                                .values()
+                                .any(|fp| fp.digest == cold_digest && fp.depth >= refresh_floor)
+                                || state
+                                    .tier
+                                    .adopt_candidate_bytes_deeper(
+                                        &cold_ns,
+                                        refresh_floor.saturating_sub(1),
+                                        usize::MAX,
+                                    )
+                                    .is_some()
+                        });
+                        if !already_covered {
+                            self.persist_checkpoint_to_cold(
+                                &cold_ns,
+                                &leaf_tokens[..d],
+                                &pages[..n_pages],
+                                snap,
+                                false,
+                                persist_now,
+                            );
+                        }
+                    }
+                }
+            }
+
+            let lock_indices: Vec<usize> = (0..self.tracked_entries.len())
+                .filter(|&j| {
+                    j != leaf_idx && {
+                        let other = &self.tracked_entries[j];
+                        !(other.with_drafter == leaf_with_drafter
+                            && other.key_tokens.len() > protected_floor
+                            && other.key_tokens.len() < leaf_tokens.len()
+                            && leaf_tokens.starts_with(&other.key_tokens)
+                            && (dropped_depths.contains(&other.key_tokens.len())
+                                || (strip_superseded_ordinary
+                                    || other.kind == InklingPrefixEntryKind::Checkpoint)))
+                    }
+                })
+                .collect();
+            let leases = self.lock_entries_temporarily(&lock_indices);
+            let _ = self.inner.evict_fraction(1.0);
+            let reinserted = self
+                .inner
+                .insert(&leaf_ns, &leaf_tokens, &rebuilt_pages, leaf_snap)
+                .is_ok();
+            if reinserted {
+                for (d, snap) in snap_entries {
+                    if !dropped_depths.contains(&d) {
+                        let _ = self.inner.attach_checkpoint(&leaf_ns, &leaf_tokens, snap);
+                    }
+                }
+                drop(self.inner.match_prefix(&leaf_ns, &leaf_tokens, leaf_access));
+            }
+            self.release_temporary_leases(leases);
+            drop(rebuilt_pages);
+            drop(pages);
+            let reclaim = self.inner.evict_fraction(0.0).unwrap_or_default();
+
+            if reinserted {
+                let drop_count = dropped_depths
+                    .len()
+                    .max(usize::from(dropped_local_pages > 0));
+                if let Some(entry) = self
+                    .tracked_entries
+                    .iter_mut()
+                    .find(|e| e.with_drafter == leaf_with_drafter && e.key_tokens == leaf_tokens)
+                {
+                    entry
+                        .intermediate_depths
+                        .retain(|d| !dropped_depths.contains(d));
+                }
+                self.tracked_entries.retain(|other| {
+                    !(other.with_drafter == leaf_with_drafter
+                        && dropped_depths.contains(&other.key_tokens.len())
+                        && other.key_tokens.len() < leaf_tokens.len()
+                        && leaf_tokens.starts_with(&other.key_tokens)
+                        && (strip_superseded_ordinary
+                            || other.kind == InklingPrefixEntryKind::Checkpoint))
+                });
+                let total_step_bytes = stripped_snap_bytes.saturating_add(dropped_local_bytes);
+                shed_bytes = shed_bytes.saturating_add(total_step_bytes);
+                total_evicted += drop_count;
+                total_evicted_bytes = total_evicted_bytes.saturating_add(total_step_bytes);
+                total_freed_bytes = total_freed_bytes.saturating_add(reclaim.freed_bytes);
+            }
+        }
+
+        cache::evict::GcReport {
+            evicted: total_evicted,
+            evicted_bytes: total_evicted_bytes,
+            freed_bytes: total_freed_bytes,
+            retained_bytes: 0,
+            live_bytes: self.inner.stats().live_bytes,
+            skipped: 0,
+        }
+    }
+
+    /// Reclaim GPU KV pool pages in staged order so up to `max_protected_branches`
+    /// distinct conversation resume points stay hot in RAM:
+    /// 1. Strip disposable intermediate `Checkpoint` ancestors + expired `local_page`s.
+    /// 2. Strip superseded linear `Ordinary` ancestors + expired `local_page`s.
+    /// 3. Evict standalone disposable `Checkpoint` leaves (excluding protected branches).
+    /// 4. Evict unprotected `Ordinary` leaves (persisting to `ColdTier` first).
+    /// 5. Only if the pool is still below `needed_global`/`needed_local`, persist and
+    ///    evict the oldest protected leaf so the active request can make forward progress.
+    fn reclaim_for_pool_headroom(
+        &mut self,
+        global_pool: &Arc<KvPagePool>,
+        local_pool: &Arc<KvPagePool>,
+        needed_global: usize,
+        needed_local: usize,
+    ) {
+        let now_ms = self.now_ms();
+        self.poll_cold(cold_unix_ms());
+        self.drain_deferred_cold_persists();
+        let _ = self.inner.gc(now_ms);
+        let _ = self.inner.evict_fraction(0.0);
+
+        let satisfied = |g: &Arc<KvPagePool>, l: &Arc<KvPagePool>| -> bool {
+            g.free_pages() >= needed_global && l.free_pages() >= needed_local
+        };
+        if satisfied(global_pool, local_pool) {
+            return;
+        }
+
+        // Stage 1: Strip disposable intermediate `Checkpoint` ancestors + expired local pages.
+        let pool_target = Some((
+            global_pool.as_ref(),
+            local_pool.as_ref(),
+            needed_global,
+            needed_local,
+        ));
+        let _ = self.strip_branch_ancestors(u64::MAX, u64::MAX, false, pool_target);
+        if satisfied(global_pool, local_pool) {
+            return;
+        }
+
+        // Stage 2: Strip superseded linear `Ordinary` ancestors + expired local pages.
+        let _ = self.strip_branch_ancestors(u64::MAX, u64::MAX, true, pool_target);
+        if satisfied(global_pool, local_pool) {
+            return;
+        }
+
+        // Stage 3: Evict standalone disposable `Checkpoint` leaves (excluding protected branches).
+        loop {
+            if satisfied(global_pool, local_pool) {
+                break;
+            }
+            self.prune_dead_tracked_entries();
+            let leaves = self.live_leaf_indices();
+            let protected = self.select_resume_point_indices(&leaves);
+            let mut candidates: Vec<usize> = leaves
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    !protected.contains(&i)
+                        && self.tracked_entries[i].kind == InklingPrefixEntryKind::Checkpoint
+                })
+                .collect();
+            candidates.sort_by_key(|&i| {
+                let e = &self.tracked_entries[i];
+                (e.last_access_ms, e.recency_seq)
+            });
+            let Some(victim) = candidates
+                .into_iter()
+                .find(|&cand| self.entry_has_freeable_payload(cand))
+            else {
+                break;
+            };
+            let rep = self.evict_one_tracked_leaf(
+                victim,
+                false,
+                "reclaim_for_pool_headroom:stage3",
+                "unprotected_checkpoint",
+            );
+            if rep.evicted == 0 {
+                break;
+            }
+        }
+        if satisfied(global_pool, local_pool) {
+            return;
+        }
+
+        // Stage 4: Evict unprotected `Ordinary` leaves oldest-first (persisting distinct
+        // conversations to ColdTier, while skipping redundant cold writes for superseded
+        // same-conversation sibling tails).
+        let mut evicted_any_ordinary = false;
+        loop {
+            if satisfied(global_pool, local_pool) {
+                break;
+            }
+            self.prune_dead_tracked_entries();
+            let leaves = self.live_leaf_indices();
+            let protected = self.select_resume_point_indices(&leaves);
+            let mut candidates: Vec<usize> = leaves
+                .iter()
+                .copied()
+                .filter(|&i| !protected.contains(&i))
+                .collect();
+            candidates.sort_by_key(|&i| {
+                let e = &self.tracked_entries[i];
+                (e.last_access_ms, e.recency_seq)
+            });
+            let Some(victim) = candidates
+                .into_iter()
+                .find(|&cand| self.entry_has_freeable_payload(cand))
+            else {
+                break;
+            };
+            let persist_cold = !self.is_superseded_sibling_leaf(victim);
+            let rep = self.evict_one_tracked_leaf(
+                victim,
+                persist_cold,
+                "reclaim_for_pool_headroom:stage4",
+                "unprotected_ordinary",
+            );
+            if rep.evicted == 0 {
+                break;
+            }
+            evicted_any_ordinary = true;
+        }
+        // Evicting divergent turn tails unpins their shared-trunk fork points; re-strip
+        // newly expired local SWA pages before falling back to Stage 5 protected eviction.
+        if evicted_any_ordinary && !satisfied(global_pool, local_pool) {
+            let _ = self.strip_branch_ancestors(u64::MAX, u64::MAX, true, pool_target);
+        }
+        if satisfied(global_pool, local_pool) {
+            return;
+        }
+
+        // Stage 5: Last resort when the physical pool cannot simultaneously hold
+        // active execution plus all protected branches — persist oldest protected
+        // leaf to ColdTier before evicting it so it restores cleanly on return.
+        loop {
+            if satisfied(global_pool, local_pool) {
+                break;
+            }
+            self.prune_dead_tracked_entries();
+            let mut leaves = self.live_leaf_indices();
+            leaves.sort_by_key(|&i| {
+                let e = &self.tracked_entries[i];
+                (e.last_access_ms, e.recency_seq)
+            });
+            let Some(victim) = leaves
+                .into_iter()
+                .find(|&cand| self.entry_has_freeable_payload(cand))
+            else {
+                break;
+            };
+            let victim_depth = self.tracked_entries[victim].key_tokens.len();
+            let victim_role = match self.tracked_entries[victim].kind {
+                InklingPrefixEntryKind::Ordinary => "protected_ordinary",
+                InklingPrefixEntryKind::Checkpoint => "protected_checkpoint",
+            };
+            let persist_cold = !self.is_superseded_sibling_leaf(victim);
+            let rep = self.evict_one_tracked_leaf(
+                victim,
+                persist_cold,
+                "reclaim_for_pool_headroom:stage5",
+                victim_role,
+            );
+            if rep.evicted == 0 {
+                break;
+            }
+            eprintln!(
+                "genie: inkling cache: reclaim_for_pool_headroom trigger=stage5 role={victim_role} depth={victim_depth} evicted={} persist_cold={persist_cold} live_bytes={} budget_bytes={} global_free={}/{} local_free={}/{}",
+                rep.evicted,
+                self.inner.stats().live_bytes,
+                self.hot_bytes,
+                global_pool.free_pages(),
+                needed_global,
+                local_pool.free_pages(),
+                needed_local,
+            );
+        }
+        if satisfied(global_pool, local_pool) {
+            return;
+        }
+
+        // Fallback for any untracked entries still occupying pool pages.
+        for frac in [0.10f64, 0.25, 0.50, 1.0] {
+            if satisfied(global_pool, local_pool) || self.inner.stats().live_bytes == 0 {
+                break;
+            }
+            let rep = self.evict_fraction(frac);
+            if rep.evicted > 0 {
+                eprintln!(
+                    "genie: inkling cache: reclaim_for_pool_headroom trigger=stage5_untracked_fallback role=untracked frac={frac:.2} evicted={} live_bytes={} budget_bytes={} global_free={}/{} local_free={}/{}",
+                    rep.evicted,
+                    rep.live_bytes,
+                    self.hot_bytes,
+                    global_pool.free_pages(),
+                    needed_global,
+                    local_pool.free_pages(),
+                    needed_local,
+                );
+            }
+        }
+    }
+
+    /// Bring `live_bytes` back within `hot_bytes` without letting blind tree GC
+    /// evict protected branch resume points before disposable checkpoints or
+    /// superseded linear ancestors are shed.
+    fn reclaim_for_hot_budget(&mut self) {
+        self.reclaim_for_hot_budget_with_headroom(0);
+    }
+
+    /// Bring `live_bytes` back within `hot_bytes - headroom_bytes` in staged order:
+    /// disposable checkpoints and superseded ancestors first, then unprotected leaves,
+    /// and finally (only on true overflow) persisting oldest protected leaves to
+    /// `ColdTier` before evicting them so blind `self.inner.gc` does not drop them
+    /// without a cold backup.
+    fn reclaim_for_hot_budget_with_headroom(&mut self, headroom_bytes: u64) {
+        let hot_limit = self.hot_bytes as u64;
+        let target_limit = hot_limit.saturating_sub(headroom_bytes);
+        if self.inner.stats().live_bytes <= target_limit {
+            return;
+        }
+        let _ = self.strip_branch_ancestors(u64::MAX, u64::MAX, false, None);
+        if self.inner.stats().live_bytes <= target_limit {
+            return;
+        }
+        let _ = self.strip_branch_ancestors(u64::MAX, u64::MAX, true, None);
+        if self.inner.stats().live_bytes <= target_limit {
+            return;
+        }
+        let mut evicted_any_ordinary = false;
+        for checkpoint_only in [true, false] {
+            loop {
+                if self.inner.stats().live_bytes <= target_limit {
+                    return;
+                }
+                self.prune_dead_tracked_entries();
+                let leaves = self.live_leaf_indices();
+                let protected = self.select_resume_point_indices(&leaves);
+                let mut candidates: Vec<usize> = leaves
+                    .iter()
+                    .copied()
+                    .filter(|&i| {
+                        !protected.contains(&i)
+                            && (!checkpoint_only
+                                || self.tracked_entries[i].kind
+                                    == InklingPrefixEntryKind::Checkpoint)
+                    })
+                    .collect();
+                candidates.sort_by_key(|&i| {
+                    let e = &self.tracked_entries[i];
+                    (e.last_access_ms, e.recency_seq)
+                });
+                let Some(victim) = candidates
+                    .into_iter()
+                    .find(|&cand| self.entry_has_freeable_payload(cand))
+                else {
+                    break;
+                };
+                let persist_cold = !checkpoint_only && !self.is_superseded_sibling_leaf(victim);
+                let role = if checkpoint_only {
+                    "unprotected_checkpoint"
+                } else {
+                    "unprotected_ordinary"
+                };
+                let rep = self.evict_one_tracked_leaf(
+                    victim,
+                    persist_cold,
+                    "reclaim_for_hot_budget",
+                    role,
+                );
+                if rep.evicted == 0 {
+                    break;
+                }
+                if !checkpoint_only {
+                    evicted_any_ordinary = true;
+                }
+            }
+        }
+        if evicted_any_ordinary && self.inner.stats().live_bytes > target_limit {
+            let _ = self.strip_branch_ancestors(u64::MAX, u64::MAX, true, None);
+        }
+        if self.inner.stats().live_bytes > target_limit {
+            let live_before = self.inner.stats().live_bytes;
+            let mut evicted_count = 0usize;
+            let mut evicted_depths = Vec::new();
+            while self.inner.stats().live_bytes > target_limit {
+                self.prune_dead_tracked_entries();
+                let mut leaves = self.live_leaf_indices();
+                leaves.sort_by_key(|&i| {
+                    let e = &self.tracked_entries[i];
+                    (e.last_access_ms, e.recency_seq)
+                });
+                let Some(victim) = leaves
+                    .into_iter()
+                    .find(|&cand| self.entry_has_freeable_payload(cand))
+                else {
+                    break;
+                };
+                let victim_depth = self.tracked_entries[victim].key_tokens.len();
+                let victim_role = match self.tracked_entries[victim].kind {
+                    InklingPrefixEntryKind::Ordinary => "protected_ordinary",
+                    InklingPrefixEntryKind::Checkpoint => "protected_checkpoint",
+                };
+                let persist_cold = !self.is_superseded_sibling_leaf(victim);
+                let rep = self.evict_one_tracked_leaf(
+                    victim,
+                    persist_cold,
+                    "reclaim_for_hot_budget:overflow",
+                    victim_role,
+                );
+                if rep.evicted == 0 {
+                    break;
+                }
+                evicted_count += rep.evicted;
+                evicted_depths.push(victim_depth);
+            }
+            eprintln!(
+                "genie: inkling cache: reclaim_for_hot_budget trigger=overflow role=protected_leaf evicted={evicted_count} depths={evicted_depths:?} live_bytes={live_before}->{} budget_bytes={hot_limit} target_bytes={target_limit}",
+                self.inner.stats().live_bytes,
+            );
+        }
+    }
+
+    fn evict_warn_bytes(&mut self, max_shed_bytes: u64) -> cache::evict::GcReport {
+        let initial = self.inner.evict_fraction(0.0).unwrap_or_default();
+        self.prune_dead_tracked_entries();
+        let stats = self.inner.stats();
+        let freeable = stats.live_bytes.saturating_sub(stats.retained_bytes);
+        let cap_bytes = if freeable == 0 || max_shed_bytes == 0 {
+            0
+        } else {
+            ((freeable as f64 * crate::memory_guard::WARN_DEFICIT_SHED_FRACTION).floor() as u64)
+                .clamp(1, max_shed_bytes)
+        };
+        if cap_bytes == 0 {
+            return cache::evict::GcReport {
+                live_bytes: self.inner.stats().live_bytes,
+                ..initial
+            };
+        }
+
+        let mut total_evicted = 0usize;
+        let mut total_evicted_bytes = 0u64;
+        let mut total_freed_bytes = initial.freed_bytes;
+        let mut total_retained_bytes = 0u64;
+        let mut total_skipped = 0usize;
+        let mut shed_bytes = 0u64;
+
+        // Pass 1a: Evict standalone disposable `Checkpoint` leaves (excluding protected branches).
+        loop {
+            if shed_bytes >= cap_bytes {
+                break;
+            }
+            self.prune_dead_tracked_entries();
+            let leaves = self.live_leaf_indices();
+            let protected = self.select_resume_point_indices(&leaves);
+            let mut candidates: Vec<usize> = leaves
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    !protected.contains(&i)
+                        && self.tracked_entries[i].kind == InklingPrefixEntryKind::Checkpoint
+                })
+                .collect();
+            candidates.sort_by_key(|&i| {
+                let e = &self.tracked_entries[i];
+                (e.last_access_ms, e.recency_seq)
+            });
+            let mut chosen = None;
+            for cand in candidates {
+                if self.entry_has_freeable_payload(cand) {
+                    chosen = Some(cand);
+                    break;
+                }
+            }
+            let Some(victim) = chosen else {
+                break;
+            };
+            let est_bytes = self.estimated_exclusive_entry_bytes(victim);
+            if est_bytes > max_shed_bytes.saturating_sub(shed_bytes) {
+                break;
+            }
+            if shed_bytes > 0 && shed_bytes.saturating_add(est_bytes) > cap_bytes {
+                break;
+            }
+            let rep = self.evict_one_tracked_leaf(
+                victim,
+                false,
+                "evict_warn_bytes:pass1a",
+                "unprotected_checkpoint",
+            );
+            if rep.evicted == 0 {
+                break;
+            }
+            shed_bytes = shed_bytes.saturating_add(rep.evicted_bytes);
+            total_evicted += rep.evicted;
+            total_evicted_bytes = total_evicted_bytes.saturating_add(rep.evicted_bytes);
+            total_freed_bytes = total_freed_bytes.saturating_add(rep.freed_bytes);
+            total_retained_bytes = total_retained_bytes.saturating_add(rep.retained_bytes);
+            total_skipped = total_skipped.max(rep.skipped);
+        }
+
+        // Pass 1b: Strip disposable intermediate `Checkpoint` ancestors + expired local pages.
+        if shed_bytes < cap_bytes {
+            let rep = self.strip_branch_ancestors(
+                max_shed_bytes.saturating_sub(shed_bytes),
+                cap_bytes.saturating_sub(shed_bytes),
+                false,
+                None,
+            );
+            shed_bytes = shed_bytes.saturating_add(rep.evicted_bytes);
+            total_evicted += rep.evicted;
+            total_evicted_bytes = total_evicted_bytes.saturating_add(rep.evicted_bytes);
+            total_freed_bytes = total_freed_bytes.saturating_add(rep.freed_bytes);
+        }
+
+        // Pass 1c: Strip superseded linear `Ordinary` ancestors + expired local pages.
+        if shed_bytes < cap_bytes {
+            let rep = self.strip_branch_ancestors(
+                max_shed_bytes.saturating_sub(shed_bytes),
+                cap_bytes.saturating_sub(shed_bytes),
+                true,
+                None,
+            );
+            shed_bytes = shed_bytes.saturating_add(rep.evicted_bytes);
+            total_evicted += rep.evicted;
+            total_evicted_bytes = total_evicted_bytes.saturating_add(rep.evicted_bytes);
+            total_freed_bytes = total_freed_bytes.saturating_add(rep.freed_bytes);
+        }
+
+        // Pass 2: Evict oldest unprotected `Ordinary` leaves while protecting up to
+        // `max_protected_branches` distinct conversation resume points.
+        loop {
+            if shed_bytes >= cap_bytes {
+                break;
+            }
+            self.prune_dead_tracked_entries();
+            let leaves = self.live_leaf_indices();
+            let protected = self.select_resume_point_indices(&leaves);
+            let mut candidates: Vec<usize> = leaves
+                .iter()
+                .copied()
+                .filter(|&i| !protected.contains(&i))
+                .collect();
+            candidates.sort_by_key(|&i| {
+                let e = &self.tracked_entries[i];
+                (e.last_access_ms, e.recency_seq)
+            });
+            let mut chosen = None;
+            for cand in candidates {
+                if self.entry_has_freeable_payload(cand) {
+                    chosen = Some(cand);
+                    break;
+                }
+            }
+            let Some(victim) = chosen else {
+                total_skipped = total_skipped.max(leaves.len());
+                break;
+            };
+            let est_bytes = self.estimated_exclusive_entry_bytes(victim);
+            if est_bytes > max_shed_bytes.saturating_sub(shed_bytes) {
+                break;
+            }
+            if shed_bytes > 0 && shed_bytes.saturating_add(est_bytes) > cap_bytes {
+                break;
+            }
+            let persist_cold = !self.is_superseded_sibling_leaf(victim);
+            let rep = self.evict_one_tracked_leaf(
+                victim,
+                persist_cold,
+                "evict_warn_bytes:pass2",
+                "unprotected_ordinary",
+            );
+            if rep.evicted == 0 {
+                total_skipped = total_skipped.max(rep.skipped);
+                break;
+            }
+            shed_bytes = shed_bytes.saturating_add(rep.evicted_bytes);
+            total_evicted += rep.evicted;
+            total_evicted_bytes = total_evicted_bytes.saturating_add(rep.evicted_bytes);
+            total_freed_bytes = total_freed_bytes.saturating_add(rep.freed_bytes);
+            total_retained_bytes = total_retained_bytes.saturating_add(rep.retained_bytes);
+            total_skipped = total_skipped.max(rep.skipped);
+        }
+
+        self.prune_dead_tracked_entries();
+        cache::evict::GcReport {
+            evicted: total_evicted,
+            evicted_bytes: total_evicted_bytes,
+            freed_bytes: total_freed_bytes,
+            retained_bytes: total_retained_bytes,
+            live_bytes: self.inner.stats().live_bytes,
+            skipped: total_skipped,
+        }
     }
 
     fn stats(&self) -> cache::Stats {
         self.inner.stats()
     }
 
-    fn probe_longest_match(
+    fn poll_cold(&mut self, now_ms: u64) {
+        let Some(state) = self.cold.as_mut() else {
+            return;
+        };
+        for event in state.tier.tick(now_ms) {
+            match event {
+                ColdEvent::Persisted { request, .. } => {
+                    if let Some(fp) = state.in_flight_writes.remove(&request) {
+                        state.persisted.retain(|existing| {
+                            !(existing.digest == fp.digest && existing.depth == fp.depth)
+                        });
+                        state.persisted.insert(fp);
+                    }
+                }
+                ColdEvent::WriteFailed { request, .. } => {
+                    state.in_flight_writes.remove(&request);
+                }
+                ColdEvent::Adopted {
+                    request, restore, ..
+                } => {
+                    if restore.invalidated() > 0 {
+                        let digest = NamespaceDigest::of(restore.namespace());
+                        state.persisted.retain(|fp| fp.digest != digest);
+                    }
+                    if state.outstanding == Some(request) {
+                        state.outstanding = None;
+                        if restore.depth() > 0 {
+                            state.ready = Some(*restore);
+                        }
+                    }
+                }
+                ColdEvent::Collected { .. } => {
+                    state.persisted.clear();
+                }
+                ColdEvent::CollectFailed { .. } | ColdEvent::WriteRatePaused { .. } => {}
+            }
+        }
+    }
+
+    fn drain_deferred_cold_persists(&mut self) {
+        let pending: Vec<(bool, Vec<u32>)> = match self.cold.as_mut() {
+            Some(state) if !state.deferred_persists.is_empty() => {
+                state.deferred_persists.drain(..).collect()
+            }
+            _ => return,
+        };
+        let hot_now_ms = self.now_ms();
+        let cold_now_ms = cold_unix_ms();
+        for (with_drafter, key_tokens) in pending {
+            let depth = key_tokens.len();
+            let hot_ns = self.namespace(with_drafter);
+            let matched = self.inner.match_prefix(&hot_ns, &key_tokens, hot_now_ms);
+            if matched.matched_tokens() != depth {
+                continue;
+            }
+            let Some(snapshot) = matched.snapshot().filter(|s| s.depth() == depth).cloned() else {
+                continue;
+            };
+            let pages: Vec<PageRef> = matched.pages().to_vec();
+            drop(matched);
+            let cold_ns = self.cold_namespace(with_drafter, &key_tokens);
+            self.persist_checkpoint_to_cold(
+                &cold_ns,
+                &key_tokens,
+                &pages,
+                &snapshot,
+                true,
+                cold_now_ms,
+            );
+        }
+    }
+
+    fn persist_checkpoint_to_cold(
         &mut self,
-        prompt_tokens: &[u32],
-        visual_spans: &[VisualPrefixSpan],
+        cold_ns: &Namespace,
+        tokens: &[u32],
+        pages: &[PageRef],
+        snapshot: &CacheSnapshot,
+        hot_resident: bool,
+        now_ms: u64,
+    ) {
+        self.poll_cold(now_ms);
+        let Some(state) = self.cold.as_mut() else {
+            return;
+        };
+        let depth = tokens.len();
+        if depth < state.tier.config().min_tokens() || !depth.is_multiple_of(self.page_size) {
+            return;
+        }
+        let num_pages = depth / self.page_size;
+        if pages.len() < num_pages {
+            return;
+        }
+        let fingerprint = ColdCheckpointFingerprint::of(cold_ns, tokens);
+        if state.in_flight_writes.values().any(|fp| fp == &fingerprint) {
+            return;
+        }
+        if state.persisted.contains(&fingerprint) {
+            if state.tier.contains_record(cold_ns, depth) {
+                return;
+            }
+            state.persisted.remove(&fingerprint);
+        }
+
+        // Coalesce minor turn-by-turn cold refreshes when the prefix is already
+        // live in `hot_bytes` and this conversation bucket already has an
+        // in-flight or persisted checkpoint within `COLD_INCREMENTAL_REFRESH_STRIDE_TOKENS`,
+        // avoiding full-prefix CPU serialization and preserving `disk_quota` for
+        // concurrent conversations.
+        let refresh_floor = depth.saturating_sub(COLD_INCREMENTAL_REFRESH_STRIDE_TOKENS);
+        if hot_resident
+            && (state
+                .in_flight_writes
+                .values()
+                .any(|fp| fp.digest == fingerprint.digest && fp.depth >= refresh_floor)
+                || state
+                    .tier
+                    .adopt_candidate_bytes_deeper(cold_ns, refresh_floor, usize::MAX)
+                    .is_some())
+        {
+            return;
+        }
+
+        let local_base_page =
+            (depth.saturating_sub(self.sliding_window) / self.page_size).min(num_pages);
+        let mut cold_pages = Vec::with_capacity(num_pages);
+        for (p_idx, page_ref) in pages[..num_pages].iter().enumerate() {
+            let Some(backing) = page_ref
+                .backing()
+                .and_then(|b| b.as_any().downcast_ref::<InklingPageBacking>())
+            else {
+                return;
+            };
+            let Some(gp) = backing.global_page() else {
+                return;
+            };
+            let lp = if p_idx >= local_base_page {
+                match backing.local_page() {
+                    Some(lp) => Some(lp),
+                    None => return,
+                }
+            } else {
+                None
+            };
+            let payload = InklingColdPagePayload {
+                global: Some(gp.as_bytes()),
+                local: lp.as_deref().map(PhysicalPage::as_bytes),
+            };
+            let Ok(encoded) = payload.to_bytes() else {
+                return;
+            };
+            cold_pages.push(Page::new(p_idx as u64, encoded));
+        }
+
+        let demand = RestorePoint::disk_demand_of(cold_ns, depth, &cold_pages, Some(snapshot));
+        let reservation = match state.tier.reserve(demand) {
+            Ok(res) => res,
+            Err(cache::cold::ColdError::QuotaExceeded { .. })
+                if state
+                    .tier
+                    .adopt_candidate_bytes_deeper(cold_ns, refresh_floor, usize::MAX)
+                    .is_some()
+                    || (hot_resident
+                        && depth >= 2 * COLD_INCREMENTAL_REFRESH_STRIDE_TOKENS
+                        && state
+                            .tier
+                            .adopt_candidate_bytes_deeper(cold_ns, depth / 2, usize::MAX)
+                            .is_some()) =>
+            {
+                return;
+            }
+            Err(cache::cold::ColdError::QuotaExceeded { .. }) => {
+                match state.tier.reserve_evicting_for(demand, Some(cold_ns)) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        if !cold_refusal_is_ordinary(&err) {
+                            eprintln!("genie: warning: cold tier declined reservation: {err}");
+                        }
+                        return;
+                    }
+                }
+            }
+            Err(err) => {
+                if !cold_refusal_is_ordinary(&err) {
+                    eprintln!("genie: warning: cold tier declined reservation: {err}");
+                }
+                return;
+            }
+        };
+        let point = match RestorePoint::new(
+            cold_ns,
+            tokens,
+            &cold_pages,
+            Some(snapshot.clone()),
+            self.page_size,
+            self.page_size,
+        ) {
+            Ok(pt) => pt,
+            Err(err) => {
+                if !cold_refusal_is_ordinary(&err) {
+                    eprintln!("genie: warning: cold tier declined restore point: {err}");
+                }
+                return;
+            }
+        };
+        match state.tier.submit(point, reservation, now_ms) {
+            Ok(request) => {
+                state.in_flight_writes.insert(request, fingerprint);
+                self.poll_cold(now_ms);
+            }
+            Err(err) => {
+                if !cold_refusal_is_ordinary(&err) {
+                    eprintln!("genie: warning: cold tier declined submission: {err}");
+                }
+            }
+        }
+    }
+
+    fn shutdown_cold(&mut self) {
+        if self.cold.is_some() {
+            self.drain_deferred_cold_persists();
+        }
+        let Some(mut state) = self.cold.take() else {
+            return;
+        };
+        if state.tier.pending_entries() > 0 {
+            let flush_ms = cold_unix_ms()
+                .saturating_add(state.tier.config().write_delay_ms())
+                .saturating_add(1);
+            let deadline = Instant::now() + COLD_SHUTDOWN_FLUSH_TIMEOUT;
+            while state.tier.pending_entries() > 0 && Instant::now() < deadline {
+                let _ = state.tier.tick(flush_ms);
+                if state.tier.pending_entries() == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        state.tier.shutdown();
+    }
+
+    fn extract_hot_restore(
+        &self,
+        matched: &cache::Restore,
         require_drafter: bool,
     ) -> Option<InklingRadixRestored> {
-        if prompt_tokens.len() < 2 {
-            return None;
-        }
-        let reusable = prompt_tokens.len() - 1;
-        let query_len = (reusable / self.page_size) * self.page_size;
-        if query_len == 0 {
-            return None;
-        }
-        let now_ms = self.now_ms();
-        let _ = self.inner.gc(now_ms);
-        let ns = self.namespace(require_drafter);
-        let key_tokens = build_cache_key_tokens(prompt_tokens, visual_spans);
-        let matched = self
-            .inner
-            .match_prefix(&ns, &key_tokens[..query_len], now_ms);
         let snap = matched.snapshot()?;
         let depth = snap.depth();
         if depth == 0 || !depth.is_multiple_of(self.page_size) {
             return None;
         }
         let shortconv = Inkling2ShortConvCheckpoint::from_bytes(&snap.state().convolution).ok()?;
-        let drafter = decode_drafter_snapshot_opt(&snap.state().recurrent).ok()?;
+        if shortconv.seq_len() != depth {
+            return None;
+        }
+        let drafter = decode_drafter_snapshot_for_depth(&snap.state().recurrent, depth).ok()?;
         if require_drafter && drafter.is_none() {
             return None;
         }
@@ -3042,6 +7112,440 @@ impl InklingPrefixCache {
             shortconv,
             drafter,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn materialize_and_promote_cold(
+        &mut self,
+        hot_ns: &Namespace,
+        query_tokens: &[u32],
+        restore: &ColdRestore,
+        require_drafter: bool,
+        global_pool: &Arc<KvPagePool>,
+        local_pool: &Arc<KvPagePool>,
+        now_ms: u64,
+    ) -> Option<InklingRadixRestored> {
+        let depth = restore.depth();
+        if depth == 0
+            || depth > query_tokens.len()
+            || !depth.is_multiple_of(self.page_size)
+            || !query_tokens.starts_with(restore.tokens())
+        {
+            return None;
+        }
+        let snap = restore.snapshot()?;
+        if snap.depth() != depth {
+            return None;
+        }
+        let shortconv = match Inkling2ShortConvCheckpoint::from_bytes(&snap.state().convolution) {
+            Ok(sc) if sc.seq_len() == depth => sc,
+            _ => return None,
+        };
+        let drafter = decode_drafter_snapshot_for_depth(&snap.state().recurrent, depth).ok()?;
+        if require_drafter && drafter.is_none() {
+            return None;
+        }
+
+        let num_pages = depth / self.page_size;
+        if restore.pages().len() < num_pages {
+            return None;
+        }
+        let local_base_page =
+            (depth.saturating_sub(self.sliding_window) / self.page_size).min(num_pages);
+        let global_slot_bytes = global_pool.layout().slot_bytes();
+        let local_slot_bytes = local_pool.layout().slot_bytes();
+
+        // Validate every page payload before evicting hot entries or allocating GPU slots.
+        let mut decoded_pages: Vec<(&[u8], Option<&[u8]>)> = Vec::with_capacity(num_pages);
+        for (p_idx, page_ref) in restore.pages()[..num_pages].iter().enumerate() {
+            let payload = InklingColdPagePayload::from_bytes(page_ref.as_bytes()).ok()?;
+            let g_bytes = payload.global?;
+            if g_bytes.len() != global_slot_bytes {
+                return None;
+            }
+            let l_bytes = if p_idx >= local_base_page {
+                let lb = payload.local?;
+                if lb.len() != local_slot_bytes {
+                    return None;
+                }
+                Some(lb)
+            } else {
+                if let Some(lb) = payload.local {
+                    if lb.len() != local_slot_bytes {
+                        return None;
+                    }
+                }
+                None
+            };
+            decoded_pages.push((g_bytes, l_bytes));
+        }
+
+        // Check how many fresh GPU slots are needed while reusing any hot prefix pages.
+        let (mut reuse_count, mut needed_global, mut needed_local) = {
+            let existing = self
+                .inner
+                .match_prefix(hot_ns, &query_tokens[..depth], now_ms);
+            let existing_pages = existing.pages();
+            let mut reusable = 0usize;
+            let mut missing_local_in_reused = 0usize;
+            for (p_idx, page_ref) in existing_pages.iter().take(num_pages).enumerate() {
+                let Some(backing) = page_ref
+                    .backing()
+                    .and_then(|b| b.as_any().downcast_ref::<InklingPageBacking>())
+                else {
+                    break;
+                };
+                if backing.global_page().is_none() {
+                    break;
+                }
+                if p_idx >= local_base_page && backing.local_page().is_none() {
+                    missing_local_in_reused += 1;
+                }
+                reusable += 1;
+            }
+            let new_global = num_pages - reusable;
+            let new_local_tail = num_pages.saturating_sub(reusable.max(local_base_page));
+            (
+                reusable,
+                new_global,
+                missing_local_in_reused + new_local_tail,
+            )
+        };
+
+        if global_pool.free_pages() < needed_global || local_pool.free_pages() < needed_local {
+            self.reclaim_for_pool_headroom(global_pool, local_pool, needed_global, needed_local);
+            // Recompute reuse count after eviction.
+            let existing = self
+                .inner
+                .match_prefix(hot_ns, &query_tokens[..depth], now_ms);
+            let existing_pages = existing.pages();
+            let mut reusable = 0usize;
+            let mut missing_local_in_reused = 0usize;
+            for (p_idx, page_ref) in existing_pages.iter().take(num_pages).enumerate() {
+                let Some(backing) = page_ref
+                    .backing()
+                    .and_then(|b| b.as_any().downcast_ref::<InklingPageBacking>())
+                else {
+                    break;
+                };
+                if backing.global_page().is_none() {
+                    break;
+                }
+                if p_idx >= local_base_page && backing.local_page().is_none() {
+                    missing_local_in_reused += 1;
+                }
+                reusable += 1;
+            }
+            reuse_count = reusable;
+            needed_global = num_pages - reuse_count;
+            needed_local = missing_local_in_reused
+                + num_pages.saturating_sub(reuse_count.max(local_base_page));
+            if global_pool.free_pages() < needed_global || local_pool.free_pages() < needed_local {
+                return None;
+            }
+        }
+
+        // Materialize all GPU physical pages before mutating any shared backing or the tree.
+        let existing_pages: Vec<PageRef> = {
+            let existing = self
+                .inner
+                .match_prefix(hot_ns, &query_tokens[..depth], now_ms);
+            existing.pages()[..reuse_count].to_vec()
+        };
+        let mut global_pages = Vec::with_capacity(num_pages);
+        let mut local_pages = Vec::with_capacity(num_pages - local_base_page);
+        let mut reused_local_updates: Vec<(usize, Arc<PhysicalPage>)> = Vec::new();
+        let mut fresh_pages: Vec<(Arc<PhysicalPage>, Option<Arc<PhysicalPage>>)> =
+            Vec::with_capacity(num_pages - reuse_count);
+
+        for (p_idx, &(g_bytes, l_bytes_opt)) in decoded_pages.iter().enumerate() {
+            if p_idx < reuse_count {
+                let backing = existing_pages[p_idx]
+                    .backing()?
+                    .as_any()
+                    .downcast_ref::<InklingPageBacking>()?;
+                let gp = backing.global_page()?;
+                global_pages.push(gp);
+                if p_idx >= local_base_page {
+                    if let Some(lp) = backing.local_page() {
+                        local_pages.push(lp);
+                    } else {
+                        let lb = l_bytes_opt?;
+                        let lp = Arc::new(local_pool.allocate().ok()?);
+                        lp.write_bytes(lb).ok()?;
+                        reused_local_updates.push((p_idx, Arc::clone(&lp)));
+                        local_pages.push(lp);
+                    }
+                }
+            } else {
+                let gp = Arc::new(global_pool.allocate().ok()?);
+                gp.write_bytes(g_bytes).ok()?;
+                let lp = if p_idx >= local_base_page {
+                    let lb = l_bytes_opt?;
+                    let page = Arc::new(local_pool.allocate().ok()?);
+                    page.write_bytes(lb).ok()?;
+                    local_pages.push(Arc::clone(&page));
+                    Some(page)
+                } else {
+                    None
+                };
+                global_pages.push(Arc::clone(&gp));
+                fresh_pages.push((gp, lp));
+            }
+        }
+
+        for (p_idx, lp) in reused_local_updates {
+            if let Some(backing) = existing_pages[p_idx]
+                .backing()
+                .and_then(|b| b.as_any().downcast_ref::<InklingPageBacking>())
+            {
+                backing.ensure_local_page(&lp);
+            }
+        }
+
+        let mut tree_pages = Vec::with_capacity(num_pages);
+        for page_ref in existing_pages {
+            tree_pages.push(page_ref);
+        }
+        for (gp, lp) in fresh_pages {
+            let pid = self.next_page_id;
+            self.next_page_id += 1;
+            tree_pages.push(Page::from_backing(
+                pid,
+                Arc::new(InklingPageBacking::new(Some(gp), lp)),
+            ));
+        }
+
+        let incoming_bytes: u64 = tree_pages
+            .iter()
+            .skip(reuse_count)
+            .map(|p| p.bytes() as u64)
+            .sum::<u64>()
+            .saturating_add(snap.bytes());
+        let hot_limit = self.hot_bytes as u64;
+        if self.inner.stats().live_bytes.saturating_add(incoming_bytes) > hot_limit {
+            self.reclaim_for_hot_budget_with_headroom(incoming_bytes);
+            if self.inner.stats().live_bytes.saturating_add(incoming_bytes) > hot_limit {
+                let _ = self.inner.gc_with_headroom(now_ms, incoming_bytes);
+            }
+        }
+        if self.inner.stats().live_bytes.saturating_add(incoming_bytes) <= hot_limit
+            && self
+                .inner
+                .insert(
+                    hot_ns,
+                    &query_tokens[..depth],
+                    &tree_pages,
+                    Some(snap.clone()),
+                )
+                .is_ok()
+        {
+            drop(
+                self.inner
+                    .match_prefix(hot_ns, &query_tokens[..depth], now_ms),
+            );
+            self.record_tracked_entry(
+                require_drafter,
+                &query_tokens[..depth],
+                now_ms,
+                InklingPrefixEntryKind::Ordinary,
+            );
+        }
+        drop(tree_pages);
+
+        Some(InklingRadixRestored {
+            depth,
+            global_pages,
+            local_base_page,
+            local_pages,
+            shortconv,
+            drafter,
+        })
+    }
+
+    fn probe_longest_match(
+        &mut self,
+        prompt_tokens: &[u32],
+        visual_spans: &[VisualPrefixSpan],
+        require_drafter: bool,
+        global_pool: &Arc<KvPagePool>,
+        local_pool: &Arc<KvPagePool>,
+        allow_cold_wait: bool,
+    ) -> Option<InklingRadixRestored> {
+        if prompt_tokens.len() < 2 {
+            return None;
+        }
+        let reusable = prompt_tokens.len() - 1;
+        let query_len = (reusable / self.page_size) * self.page_size;
+        if query_len == 0 {
+            return None;
+        }
+        let now_ms = self.now_ms();
+        self.poll_cold(cold_unix_ms());
+        self.drain_deferred_cold_persists();
+        let _ = self.inner.gc(now_ms);
+
+        let hot_ns = self.namespace(require_drafter);
+        let key_tokens = build_cache_key_tokens(prompt_tokens, visual_spans);
+        let query_tokens = &key_tokens[..query_len];
+        let matched = self.inner.match_prefix(&hot_ns, query_tokens, now_ms);
+        let ram_hit = self.extract_hot_restore(&matched, require_drafter);
+        drop(matched);
+        let ram_depth = ram_hit.as_ref().map_or(0, |h| h.depth);
+        if ram_depth > 0 {
+            self.touch_tracked_prefix(require_drafter, &query_tokens[..ram_depth], now_ms);
+        }
+        if ram_depth >= query_len {
+            return ram_hit;
+        }
+
+        let cold_ns = self.cold_namespace(require_drafter, query_tokens);
+        // If this conversation already has an in-flight SSD persistence deeper than `ram_depth`
+        // (e.g. just spilled during another branch's eviction), wait boundedly for the write to
+        // land so `ColdTier` adoption restores the full checkpoint instead of re-prefilling.
+        if allow_cold_wait {
+            let cold_digest = NamespaceDigest::of(&cold_ns);
+            let has_deeper_write = self.cold.as_ref().is_some_and(|state| {
+                state.in_flight_writes.values().any(|fp| {
+                    fp.digest == cold_digest && fp.depth > ram_depth && fp.depth <= query_len
+                })
+            });
+            if has_deeper_write {
+                let write_deadline = Instant::now() + cache::cold::MIN_ADOPT_TIMEOUT;
+                while Instant::now() < write_deadline {
+                    self.poll_cold(cold_unix_ms());
+                    let still_writing = self.cold.as_ref().is_some_and(|state| {
+                        state.in_flight_writes.values().any(|fp| {
+                            fp.digest == cold_digest
+                                && fp.depth > ram_depth
+                                && fp.depth <= query_len
+                        })
+                    });
+                    if !still_writing {
+                        break;
+                    }
+                    std::thread::sleep(COLD_ADOPT_POLL_INTERVAL);
+                }
+            }
+        }
+        let Some((min_tokens, suggested, has_ready, has_outstanding)) =
+            self.cold.as_ref().map(|state| {
+                (
+                    state.tier.config().min_tokens(),
+                    state
+                        .tier
+                        .suggested_adopt_timeout_deeper(&cold_ns, ram_depth, query_len),
+                    state.ready.is_some(),
+                    state.outstanding.is_some(),
+                )
+            })
+        else {
+            return ram_hit;
+        };
+        if query_len < min_tokens || (suggested.is_none() && !has_ready && !has_outstanding) {
+            return ram_hit;
+        }
+
+        let matches_request = |restore: &ColdRestore| -> bool {
+            restore.namespace() == &cold_ns
+                && restore.depth() > ram_depth
+                && restore.depth() <= query_len
+                && query_tokens.starts_with(restore.tokens())
+        };
+
+        let mut candidate = self.cold.as_mut().and_then(|state| {
+            let ready = state.ready.take()?;
+            matches_request(&ready).then_some(ready)
+        });
+
+        if candidate.is_none()
+            && allow_cold_wait
+            && (suggested.is_some() || self.cold.as_ref().is_some_and(|c| c.outstanding.is_some()))
+        {
+            let timeout = suggested.unwrap_or(cache::cold::MIN_ADOPT_TIMEOUT);
+            let deadline = Instant::now() + timeout;
+            // If an earlier timed-out adoption is still outstanding, wait boundedly for it to clear.
+            while self.cold.as_ref().is_some_and(|c| c.outstanding.is_some())
+                && Instant::now() < deadline
+            {
+                self.poll_cold(cold_unix_ms());
+                if self.cold.as_ref().is_none_or(|c| c.outstanding.is_none()) {
+                    break;
+                }
+                std::thread::sleep(COLD_ADOPT_POLL_INTERVAL);
+            }
+            candidate = self.cold.as_mut().and_then(|state| {
+                let ready = state.ready.take()?;
+                matches_request(&ready).then_some(ready)
+            });
+
+            if candidate.is_none() && suggested.is_some() && Instant::now() < deadline {
+                let adopt_now = cold_unix_ms();
+                let issued = if let Some(state) = self.cold.as_mut() {
+                    if state.outstanding.is_none() {
+                        match self.inner.adopt_cold(
+                            &mut state.tier,
+                            &cold_ns,
+                            query_tokens,
+                            adopt_now,
+                        ) {
+                            Ok(req_id) => {
+                                state.outstanding = Some(req_id);
+                                true
+                            }
+                            Err(err) => {
+                                if !cold_refusal_is_ordinary(&err) {
+                                    eprintln!("genie: warning: cold tier refused adoption: {err}");
+                                }
+                                false
+                            }
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+
+                if issued {
+                    while self.cold.as_ref().is_some_and(|c| c.outstanding.is_some()) {
+                        self.poll_cold(cold_unix_ms());
+                        if self.cold.as_ref().is_none_or(|c| c.outstanding.is_none()) {
+                            break;
+                        }
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        std::thread::sleep(COLD_ADOPT_POLL_INTERVAL);
+                    }
+                    candidate = self.cold.as_mut().and_then(|state| {
+                        let ready = state.ready.take()?;
+                        matches_request(&ready).then_some(ready)
+                    });
+                }
+            }
+        }
+
+        if let Some(restore) = candidate {
+            let promote_now = self.now_ms();
+            if let Some(cold_hit) = self.materialize_and_promote_cold(
+                &hot_ns,
+                query_tokens,
+                &restore,
+                require_drafter,
+                global_pool,
+                local_pool,
+                promote_now,
+            ) {
+                return Some(cold_hit);
+            }
+            eprintln!(
+                "genie: warning: cold prefix restore at depth {} failed validation or page materialization; falling back cleanly",
+                restore.depth()
+            );
+        }
+
+        ram_hit
     }
 
     fn probe_affinity(
@@ -3086,6 +7590,7 @@ impl InklingPrefixCache {
         shortconv: &Inkling2ShortConvCheckpoint,
         drafter: Option<&DrafterContextSnapshot>,
         with_drafter: bool,
+        cold_mode: ColdPersistMode,
     ) {
         if depth == 0 || depth > prompt_tokens.len() || !depth.is_multiple_of(self.page_size) {
             return;
@@ -3147,18 +7652,282 @@ impl InklingPrefixCache {
                 recurrent: encode_drafter_snapshot_opt(drafter),
             },
         );
-        if self
+        let hot_resident = self
             .inner
-            .insert(&ns, &key_tokens[..depth], &pages, Some(snapshot))
-            .is_ok()
-        {
+            .insert(&ns, &key_tokens[..depth], &pages, Some(snapshot.clone()))
+            .is_ok();
+        if hot_resident {
             // `Tree::insert` initializes new segments with `last_access = 0`; touch the
             // newly inserted path at `now_ms` before running `gc` so checkpoints inserted
             // after `now_ms > ttl_ms` are not treated as stale or cold leaves.
             drop(self.inner.match_prefix(&ns, &key_tokens[..depth], now_ms));
+            let terminal_depth = (prompt_tokens.len().saturating_sub(1) / self.page_size)
+                .saturating_mul(self.page_size);
+            let kind = if depth >= terminal_depth {
+                InklingPrefixEntryKind::Ordinary
+            } else {
+                InklingPrefixEntryKind::Checkpoint
+            };
+            self.record_tracked_entry(with_drafter, &key_tokens[..depth], now_ms, kind);
         }
+
+        match cold_mode {
+            ColdPersistMode::Skip => {}
+            ColdPersistMode::Immediate => {
+                let cold_ns = self.cold_namespace(with_drafter, &key_tokens[..depth]);
+                self.persist_checkpoint_to_cold(
+                    &cold_ns,
+                    &key_tokens[..depth],
+                    &pages,
+                    &snapshot,
+                    hot_resident,
+                    cold_unix_ms(),
+                );
+            }
+            ColdPersistMode::Defer => {
+                if let Some(state) = self.cold.as_mut() {
+                    if depth >= state.tier.config().min_tokens() {
+                        if state.deferred_persists.len() >= MAX_DEFERRED_COLD_PERSISTS {
+                            state.deferred_persists.pop_front();
+                        }
+                        state
+                            .deferred_persists
+                            .push_back((with_drafter, key_tokens[..depth].to_vec()));
+                    }
+                }
+            }
+        }
+
         drop(pages);
+        self.reclaim_for_hot_budget();
         let _ = self.inner.gc(now_ms);
+    }
+}
+
+impl Drop for InklingPrefixCache {
+    fn drop(&mut self) {
+        self.shutdown_cold();
+    }
+}
+
+#[cfg(test)]
+mod inkling_prefix_cache_cold_wave1_tests {
+    use super::*;
+
+    #[test]
+    fn inkling_prefix_cache_uses_unix_ms_and_2048_token_cold_bucketing() {
+        assert!(
+            cold_unix_ms() >= 1_700_000_000_000,
+            "ColdTier timestamps must use real Unix epoch milliseconds"
+        );
+        let cfg = PrefixCacheConfig {
+            page_size: 32,
+            gdn_chunk: 1,
+            hot_bytes: 32 * 1024 * 1024,
+            ttl_ms: 60_000,
+            admission_total_bytes: 64 * 1024 * 1024,
+            admission_session_bytes: 64 * 1024 * 1024,
+            salt: "wave1".to_string(),
+            cold_dir: None,
+            cold_disk_quota: None,
+        };
+        let cache = InklingPrefixCache::new(&cfg).with_model_facts(
+            1024,
+            metal::kv_pool::KvFormat::Bf16,
+            "inkling2/4/2".to_string(),
+            "w1".to_string(),
+        );
+        let mut a: Vec<u32> = (0..2112).collect();
+        let mut b = a.clone();
+        b[2080] = 999_999;
+        assert_eq!(
+            cache.cold_namespace(false, &a),
+            cache.cold_namespace(false, &b),
+            "prefixes sharing the first 2048 tokens must map to the same cold bucket"
+        );
+        a[64] = 777_777;
+        assert_ne!(
+            cache.cold_namespace(false, &a),
+            cache.cold_namespace(false, &b),
+            "prefixes diverging inside the first 2048 tokens must map to disjoint cold buckets"
+        );
+    }
+
+    #[test]
+    fn max_tokens_1_prefill_keeps_drafter_synced_and_rejects_mismatched_depth() {
+        // Multi-chunk `max_tokens = 1` warmup requests with pending prefix checkpoints
+        // must still commit drafter context on non-checkpoint chunks so the snapshot
+        // depth matches `ds.committed`.
+        assert!(prefill_needs_spec_commit(true, true, true, Some(1)));
+        assert!(!prefill_needs_spec_commit(true, true, false, Some(1)));
+        assert!(prefill_needs_spec_commit(true, true, false, Some(16)));
+        assert!(prefill_needs_spec_commit(true, true, false, None));
+        assert!(!prefill_needs_spec_commit(false, true, true, None));
+
+        let good = DrafterContextSnapshot {
+            committed: 49_056,
+            active_rows: 4096,
+            keys: vec![vec![1u8; 8]],
+            values: vec![vec![2u8; 8]],
+        };
+        let encoded_good = encode_drafter_snapshot_opt(Some(&good));
+        assert!(decode_drafter_snapshot_for_depth(&encoded_good, 49_056)
+            .unwrap()
+            .is_some());
+        assert!(decode_drafter_snapshot_for_depth(&encoded_good, 68_608)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn inkling_cold_persistence_coalesces_incremental_turns_and_preserves_sibling() {
+        let Ok(device) = metal::nn::Device::open(&[]) else {
+            return;
+        };
+        let cold_dir = std::env::temp_dir().join(format!(
+            "inkling-cold-coalesce-preserve-sibling-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cold_dir);
+        std::fs::create_dir_all(&cold_dir).expect("cold dir");
+
+        let pool_layout =
+            metal::kv_pool::KvPoolLayout::new(metal::kv_pool::KvFormat::Int8, 2, 32, 2, 64)
+                .expect("pool layout");
+        let global_pool =
+            Arc::new(metal::kv_pool::KvPagePool::new(&device, pool_layout, 512).expect("g pool"));
+        let local_pool =
+            Arc::new(metal::kv_pool::KvPagePool::new(&device, pool_layout, 512).expect("l pool"));
+
+        let base_depth = cache::cold::MIN_RESTORE_TOKENS; // 2048 tokens = 64 pages
+        let make_tree_pages = |seed: u64, count: usize| -> Vec<PageRef> {
+            (0..count)
+                .map(|idx| {
+                    let gp = Arc::new(global_pool.allocate().expect("alloc gp"));
+                    let lp = Arc::new(local_pool.allocate().expect("alloc lp"));
+                    Page::from_backing(
+                        seed + idx as u64,
+                        Arc::new(InklingPageBacking::new(Some(gp), Some(lp))),
+                    )
+                })
+                .collect()
+        };
+        let make_snap = |depth: usize| {
+            CacheSnapshot::complete(
+                depth,
+                CacheGatedDelta::new(vec![1u8; 64], vec![2u8; 64]).expect("valid snapshot blobs"),
+            )
+        };
+
+        // Measure exact on-disk byte demand of one 2048-token checkpoint and
+        // size `disk_quota` to hold two conversations cleanly, but not a third.
+        let probe_pages = make_tree_pages(1, 64);
+        let probe_snap = make_snap(base_depth);
+        let probe_payload = InklingColdPagePayload {
+            global: Some(&vec![0u8; pool_layout.slot_bytes()]),
+            local: Some(&vec![0u8; pool_layout.slot_bytes()]),
+        }
+        .to_bytes()
+        .expect("encode cold page");
+        let cold_probe_pages: Vec<PageRef> = (0..64)
+            .map(|i| Page::new(i, probe_payload.clone()))
+            .collect();
+        let dummy_ns = Namespace::new("inkling2/4/2", "w1", "layout").with_salt("s");
+        let one_demand = RestorePoint::disk_demand_of(
+            &dummy_ns,
+            base_depth,
+            &cold_probe_pages,
+            Some(&probe_snap),
+        );
+        drop(probe_pages);
+
+        let cfg = PrefixCacheConfig {
+            page_size: 32,
+            gdn_chunk: 1,
+            hot_bytes: 64 * 1024 * 1024,
+            ttl_ms: 60_000,
+            admission_total_bytes: 128 * 1024 * 1024,
+            admission_session_bytes: 128 * 1024 * 1024,
+            salt: "coalesce".to_string(),
+            cold_dir: Some(cold_dir.clone()),
+            cold_disk_quota: Some(one_demand * 2 + 16 * 1024),
+        };
+        let mut cache = InklingPrefixCache::new(&cfg).with_model_facts(
+            1024,
+            metal::kv_pool::KvFormat::Int8,
+            "inkling2/4/2".to_string(),
+            "w1".to_string(),
+        );
+        cache.open_cold(&cfg, false).expect("open cold tier");
+
+        let conv_b: Vec<u32> = (50_000..50_000 + base_depth as u32).collect();
+        let conv_a: Vec<u32> = (10_000..10_000 + base_depth as u32).collect();
+        let pages_b = make_tree_pages(1_000, 64);
+        let pages_a = make_tree_pages(2_000, 64);
+        let ns_b = cache.cold_namespace(false, &conv_b);
+        let ns_a = cache.cold_namespace(false, &conv_a);
+
+        cache.persist_checkpoint_to_cold(
+            &ns_b,
+            &conv_b,
+            &pages_b,
+            &make_snap(base_depth),
+            true,
+            100,
+        );
+        cache.persist_checkpoint_to_cold(
+            &ns_a,
+            &conv_a,
+            &pages_a,
+            &make_snap(base_depth),
+            true,
+            200,
+        );
+        for _ in 0..400 {
+            cache.poll_cold(200);
+            if cache
+                .cold
+                .as_ref()
+                .is_some_and(|s| s.tier.counters().persisted >= 2)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(cache.cold.as_ref().unwrap().tier.counters().persisted, 2);
+
+        // Conversation A advances by +256 tokens (`hot_resident = true`, within
+        // `COLD_INCREMENTAL_REFRESH_STRIDE_TOKENS`): must coalesce without
+        // writing a 3rd record or evicting Conversation B from SSD!
+        let mut conv_a_t2 = conv_a.clone();
+        conv_a_t2.extend(80_000..80_256);
+        let pages_a_t2 = make_tree_pages(3_000, 72);
+        cache.persist_checkpoint_to_cold(
+            &ns_a,
+            &conv_a_t2,
+            &pages_a_t2,
+            &make_snap(base_depth + 256),
+            true,
+            300,
+        );
+        cache.poll_cold(300);
+        assert_eq!(
+            cache.cold.as_ref().unwrap().tier.counters().evicted,
+            0,
+            "incremental hot turn must not evict sibling Conversation B from Cold Tier SSD"
+        );
+        assert!(
+            cache
+                .cold
+                .as_ref()
+                .unwrap()
+                .tier
+                .contains_record(&ns_b, base_depth),
+            "Conversation B's Cold Tier record must remain intact on disk"
+        );
+
+        cache.shutdown_cold();
+        let _ = std::fs::remove_dir_all(&cold_dir);
     }
 }
 
@@ -3306,7 +8075,9 @@ struct PrefillTask {
     ckpt_idx: usize,
     cursor: usize,
     prefill_end: usize,
-    enqueued_at: std::time::Instant,
+    submission_order: u64,
+    overtaken: u32,
+    lookup_index: crate::scheduler_policy::AsyncLookupIndex,
 }
 
 struct PendingPrefillCheckpoints {
@@ -3346,14 +8117,33 @@ struct ActiveRun {
     chat_adapter: Option<InklingStreamAdapter>,
     text_filter: StreamTextFilter,
     all_tokens: Vec<u32>,
+    lookup_index: crate::scheduler_policy::AsyncLookupIndex,
     generated: Vec<u32>,
     anchor: u32,
     queued: VecDeque<u32>,
     thinking_budget: Option<ThinkingBudgetState>,
     ignore_eos: bool,
+    ema_accept_succ: f32,
+    ema_accept_trials: f32,
+    spec_stats: crate::scheduler_policy::SpecRunStats,
 }
 
 impl ActiveRun {
+    fn accept_prob(&self) -> f32 {
+        (self.ema_accept_succ / self.ema_accept_trials.max(1.0e-3)).clamp(0.15, 0.96)
+    }
+
+    fn observe_accept_rate(&mut self, accepted_drafts: usize, max_depth: usize) {
+        let depth = max_depth.max(accepted_drafts);
+        let censored = depth > 0 && accepted_drafts >= depth;
+        let trials = accepted_drafts + usize::from(!censored);
+        if trials == 0 {
+            return;
+        }
+        self.ema_accept_succ = 0.80 * self.ema_accept_succ + (accepted_drafts as f32);
+        self.ema_accept_trials = 0.80 * self.ema_accept_trials + (trials as f32);
+    }
+
     fn logical_seq_len(&self) -> usize {
         match &self.pending_tree_compaction {
             Some(p) => p.snapshot.seq_len() + p.accepted_rows.len(),
@@ -3388,6 +8178,236 @@ enum AdmitOutcome {
 /// Empty EOS set used when a request sets `ignore_eos = true`.
 static EMPTY_EOS: BTreeSet<u32> = BTreeSet::new();
 
+struct CachedRenderedTokens {
+    rendered: String,
+    tokens: Vec<u32>,
+    end_message_boundaries: Vec<(usize, usize)>,
+}
+
+struct RenderedPromptTokenCache {
+    entries: VecDeque<CachedRenderedTokens>,
+    capacity: usize,
+}
+
+fn collect_end_message_boundaries(
+    rendered: &str,
+    tokens: &[u32],
+    end_message_id: Option<u32>,
+) -> Option<Vec<(usize, usize)>> {
+    let end_id = end_message_id?;
+    let tok_str = inkling2::chat::TOK_END_MESSAGE;
+    let byte_ends: Vec<usize> = rendered
+        .match_indices(tok_str)
+        .map(|(pos, _)| pos + tok_str.len())
+        .collect();
+    let tok_ends: Vec<usize> = tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &tok)| (tok == end_id).then_some(idx + 1))
+        .collect();
+    if byte_ends.len() != tok_ends.len() {
+        return None;
+    }
+    Some(byte_ends.into_iter().zip(tok_ends).collect())
+}
+
+impl RenderedPromptTokenCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: VecDeque::with_capacity(capacity),
+            capacity,
+        }
+    }
+
+    fn insert_front(&mut self, item: CachedRenderedTokens) {
+        if self.capacity == 0 || item.tokens.is_empty() {
+            return;
+        }
+        if self.entries.len() >= self.capacity {
+            self.entries.pop_back();
+        }
+        self.entries.push_front(item);
+    }
+
+    fn encode_rendered(
+        &mut self,
+        tokenizer: &Tokenizer,
+        end_message_id: Option<u32>,
+        rendered: &str,
+    ) -> Result<Vec<u32>, GenerationError> {
+        let mut exact_hit: Option<usize> = None;
+        let mut best_prefix: Option<(usize, usize, usize)> = None;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let common_bytes = entry
+                .rendered
+                .as_bytes()
+                .iter()
+                .zip(rendered.as_bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            if common_bytes == rendered.len() && entry.rendered.len() == rendered.len() {
+                exact_hit = Some(idx);
+                break;
+            }
+            let pos = entry
+                .end_message_boundaries
+                .partition_point(|&(b, _)| b <= common_bytes);
+            if pos > 0 {
+                let (byte_end, tok_end) = entry.end_message_boundaries[pos - 1];
+                if byte_end > 0 && best_prefix.is_none_or(|(_, best_b, _)| byte_end > best_b) {
+                    best_prefix = Some((idx, byte_end, tok_end));
+                }
+            }
+        }
+
+        if let Some(idx) = exact_hit {
+            if idx > 0 {
+                if let Some(hit) = self.entries.remove(idx) {
+                    self.entries.push_front(hit);
+                }
+            }
+            return Ok(self.entries[0].tokens.clone());
+        }
+
+        if let Some((idx, byte_end, tok_end)) = best_prefix {
+            let suffix_str = &rendered[byte_end..];
+            let suffix_tokens = if suffix_str.is_empty() {
+                Vec::new()
+            } else {
+                tokenizer
+                    .encode(suffix_str)
+                    .map_err(|e| GenerationError::Tokenizer(e.to_string()))?
+            };
+            if let Some(rel_bounds) =
+                collect_end_message_boundaries(suffix_str, &suffix_tokens, end_message_id)
+            {
+                let mut tokens = Vec::with_capacity(tok_end + suffix_tokens.len());
+                tokens.extend_from_slice(&self.entries[idx].tokens[..tok_end]);
+                tokens.extend_from_slice(&suffix_tokens);
+                let keep_count = self.entries[idx]
+                    .end_message_boundaries
+                    .partition_point(|&(b, _)| b <= byte_end);
+                let mut boundaries = Vec::with_capacity(keep_count + rel_bounds.len());
+                boundaries
+                    .extend_from_slice(&self.entries[idx].end_message_boundaries[..keep_count]);
+                for (rb, rt) in rel_bounds {
+                    boundaries.push((byte_end + rb, tok_end + rt));
+                }
+                self.insert_front(CachedRenderedTokens {
+                    rendered: rendered.to_owned(),
+                    tokens: tokens.clone(),
+                    end_message_boundaries: boundaries,
+                });
+                return Ok(tokens);
+            }
+        }
+
+        let tokens = tokenizer
+            .encode(rendered)
+            .map_err(|e| GenerationError::Tokenizer(e.to_string()))?;
+        let end_message_boundaries =
+            collect_end_message_boundaries(rendered, &tokens, end_message_id).unwrap_or_default();
+        self.insert_front(CachedRenderedTokens {
+            rendered: rendered.to_owned(),
+            tokens: tokens.clone(),
+            end_message_boundaries,
+        });
+        Ok(tokens)
+    }
+}
+
+fn task_prefill_chunk_budget(
+    tracker: &crate::scheduler_policy::PrefillLatencyTracker,
+    uncontended: bool,
+    critical_pressure: bool,
+    cursor_kv_tokens: usize,
+) -> (usize, bool) {
+    if uncontended {
+        return (PREFILL_COLD_BLOCK_ROWS, true);
+    }
+    if critical_pressure {
+        return (PREFILL_BLOCK_ROWS, false);
+    }
+    let block_cap = tracker.contended_chunk_rows(
+        crate::scheduler_policy::MAX_CONTENDED_CHUNK_ROWS,
+        cursor_kv_tokens,
+        1,
+        PREFILL_COLD_BLOCK_ROWS,
+    );
+    (block_cap, false)
+}
+
+fn should_observe_prefill_ewma(rows: usize, kv_tokens: usize) -> bool {
+    kv_tokens < crate::scheduler_policy::SHORT_KV_MAX_TOKENS
+        || rows >= MIN_LONG_KV_EWMA_OBSERVATION_ROWS
+}
+
+/// Runnable prefill task summary for SRPT scheduling with bounded overtake aging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SrptPrefillCandidate {
+    slot_index: usize,
+    remaining_prefill_tokens: usize,
+    submission_order: u64,
+    overtaken: u32,
+    is_visual_leader: bool,
+}
+
+/// Order runnable prefill tasks so:
+/// 1. Visual checkpoint leaders blocking same-image peers go first (oldest first).
+/// 2. Overdue tasks (`overtaken >= max_overtakes`) go ahead of non-overdue tasks,
+///    oldest `submission_order` first.
+/// 3. Non-overdue tasks run by smallest `remaining_prefill_tokens` (SRPT),
+///    breaking ties by oldest `submission_order`.
+fn prefill_leads_before(
+    a: &SrptPrefillCandidate,
+    b: &SrptPrefillCandidate,
+    max_overtakes: u32,
+) -> bool {
+    if a.is_visual_leader != b.is_visual_leader {
+        return a.is_visual_leader;
+    }
+    if a.is_visual_leader && b.is_visual_leader {
+        return a.submission_order < b.submission_order;
+    }
+    let a_overdue = a.overtaken >= max_overtakes;
+    let b_overdue = b.overtaken >= max_overtakes;
+    if a_overdue != b_overdue {
+        return a_overdue;
+    }
+    if !a_overdue && a.remaining_prefill_tokens != b.remaining_prefill_tokens {
+        return a.remaining_prefill_tokens < b.remaining_prefill_tokens;
+    }
+    a.submission_order < b.submission_order
+}
+
+/// Select the leading prefill slot under [`prefill_leads_before`].
+fn select_srpt_prefill_slot(
+    candidates: &[SrptPrefillCandidate],
+    max_overtakes: u32,
+) -> Option<usize> {
+    let mut best = candidates.first()?;
+    for cand in candidates.iter().skip(1) {
+        if prefill_leads_before(cand, best, max_overtakes) {
+            best = cand;
+        }
+    }
+    Some(best.slot_index)
+}
+
+/// Increment `overtaken` (capped at `max_overtakes`) for every waiting prefill
+/// submitted strictly earlier than `youngest_served_order`.
+fn record_prefill_overtakes(
+    waiting: &mut VecDeque<PrefillTask>,
+    youngest_served_order: u64,
+    max_overtakes: u32,
+) {
+    for task in waiting.iter_mut() {
+        if task.submission_order < youngest_served_order && task.overtaken < max_overtakes {
+            task.overtaken += 1;
+        }
+    }
+}
+
 pub(crate) struct InklingResident {
     tokenizer: Tokenizer,
     specials: InklingSpecialTokenIds,
@@ -3398,6 +8418,8 @@ pub(crate) struct InklingResident {
     speculator: Option<InklingSpeculator>,
     spec_max_lanes: usize,
     prefix_cache: Option<InklingPrefixCache>,
+    expert_hotset: Option<ExpertHotsetTracker>,
+    rendered_token_cache: RefCell<RenderedPromptTokenCache>,
     prepared_image_cache: RefCell<InklingPreparedImageCache>,
     visual_feature_cache: InklingVisualFeatureCache,
     memory_guard: MemoryGuard,
@@ -3405,10 +8427,17 @@ pub(crate) struct InklingResident {
     thinking_boundary: Option<ThinkingBoundary>,
     startup_overrides: SamplingOverrides,
     model_sampling: SamplingOverrides,
+    async_decode: AsyncDecodeMode,
     info: EngineInfo,
     prefill_latency: crate::scheduler_policy::PrefillLatencyTracker,
+    time_debt: crate::scheduler_policy::TimeDebtController,
+    next_prefill_order: u64,
     #[cfg(test)]
     decode_forward_count: usize,
+    #[cfg(test)]
+    spec_1sync_steps: usize,
+    #[cfg(test)]
+    disable_1sync_for_test: bool,
     #[cfg(all(test, feature = "device-tests"))]
     speculative_batch_steps: usize,
 }
@@ -3680,14 +8709,48 @@ pub(crate) fn load_inkling_resident_with_options(
         inkling_cfg.text.num_hidden_layers, inkling_cfg.text.loop_config.num_passes
     );
     let weights_key = weight_identity.unwrap_or_else(|| "default".to_string());
-    let prefix_cache = config.prefix_cache.as_ref().map(|cfg| {
-        InklingPrefixCache::new(cfg).with_model_facts(
-            inkling_cfg.text.sliding_window_size,
-            config.kv_format,
-            model_key,
-            weights_key,
-        )
-    });
+    let prefix_cache = match &config.prefix_cache {
+        Some(cfg) => {
+            let mut cache = InklingPrefixCache::new(cfg)
+                .with_model_facts(
+                    inkling_cfg.text.sliding_window_size,
+                    config.kv_format,
+                    model_key,
+                    weights_key.clone(),
+                )
+                .with_max_protected_branches(config.max_concurrency.max(2));
+            cache.open_cold(cfg, options.cold_dir_optional)?;
+            Some(cache)
+        }
+        None => None,
+    };
+    let expert_hotset = if model.is_expert_streamed() {
+        prefix_cache
+            .as_ref()
+            .and_then(|cache| cache.cold_root().map(Path::to_path_buf))
+            .map(|root| {
+                let path = root.join(EXPERT_HOTSET_FILENAME);
+                if let Some((num_layers, num_experts)) = model.expert_hotset_geometry() {
+                    if let Some(profile) = ExpertHotsetProfile::load_validated(
+                        &path,
+                        &weights_key,
+                        num_layers,
+                        num_experts,
+                    ) {
+                        let count = model.prewarm_expert_hotset(&profile);
+                        if count > 0 {
+                            eprintln!(
+                                "genie: expert-hotset: prewarmed {count} experts from {}",
+                                path.display()
+                            );
+                        }
+                    }
+                }
+                ExpertHotsetTracker::new(path, weights_key.clone())
+            })
+    } else {
+        None
+    };
     let full_attn_layers = inkling_cfg
         .text
         .num_hidden_layers
@@ -3743,7 +8806,9 @@ pub(crate) fn load_inkling_resident_with_options(
         Some(prefix_cfg) => crate::startup_log::PrefixCacheSummary::On {
             page_size: prefix_cfg.page_size,
             hot_budget_bytes: hot_bytes_capped,
-            cold_tier: None,
+            cold_tier: prefix_cache
+                .as_ref()
+                .and_then(|cache| cache.cold_root().map(|p| p.display().to_string())),
         },
         None => crate::startup_log::PrefixCacheSummary::Off,
     };
@@ -3779,6 +8844,7 @@ pub(crate) fn load_inkling_resident_with_options(
         speculator,
         spec_max_lanes,
         prefix_cache,
+        expert_hotset,
         prepared_image_cache: RefCell::new(InklingPreparedImageCache::new(
             PREPARED_IMAGE_CACHE_BUDGET_BYTES,
         )),
@@ -3788,16 +8854,38 @@ pub(crate) fn load_inkling_resident_with_options(
         thinking_boundary,
         startup_overrides: config.overrides.clone(),
         model_sampling,
+        async_decode: AsyncDecodeMode::from_disable_flag(options.disable_async_schedule),
         info,
-        prefill_latency: crate::scheduler_policy::PrefillLatencyTracker::default(),
+        prefill_latency: crate::scheduler_policy::PrefillLatencyTracker::new(
+            SPARSE_MOE_CONTENDED_DECODE_GAP_MS,
+        )
+        .with_min_contended_rows(SPARSE_MOE_MIN_CONTENDED_ROWS),
+        time_debt: crate::scheduler_policy::TimeDebtController::default(),
+        next_prefill_order: 0,
+        rendered_token_cache: RefCell::new(RenderedPromptTokenCache::new(
+            RENDERED_TOKEN_CACHE_CAPACITY,
+        )),
         #[cfg(test)]
         decode_forward_count: 0,
+        #[cfg(test)]
+        spec_1sync_steps: 0,
+        #[cfg(test)]
+        disable_1sync_for_test: false,
         #[cfg(all(test, feature = "device-tests"))]
         speculative_batch_steps: 0,
     })
 }
 
 fn to_sampler_params(p: SamplingParams) -> sampling::Params {
+    let has_penalty =
+        p.repetition_penalty != 1.0 || p.presence_penalty != 0.0 || p.frequency_penalty != 0.0;
+    let suffix_repetition_length = if !cfg!(feature = "acceptance") && !has_penalty {
+        0
+    } else if p.suffix_repetition_length == SUFFIX_REPETITION_ALL {
+        sampling::WHOLE_REQUEST
+    } else {
+        p.suffix_repetition_length
+    };
     sampling::Params {
         temperature: p.temperature,
         top_k: p.top_k,
@@ -3806,11 +8894,7 @@ fn to_sampler_params(p: SamplingParams) -> sampling::Params {
         repetition_penalty: p.repetition_penalty,
         presence_penalty: p.presence_penalty,
         frequency_penalty: p.frequency_penalty,
-        suffix_repetition_length: if p.suffix_repetition_length == SUFFIX_REPETITION_ALL {
-            sampling::WHOLE_REQUEST
-        } else {
-            p.suffix_repetition_length
-        },
+        suffix_repetition_length,
     }
 }
 
@@ -3972,7 +9056,7 @@ impl InklingResident {
         };
 
         type DecodedImageItem = (usize, [u8; 32], Arc<PreparedInklingImage>);
-        let decoded: Vec<DecodedImageItem> = if misses.len() <= 1 {
+        let decoded: Vec<DecodedImageItem> = if misses.len() <= 1 || !self.async_decode.is_full() {
             let mut out = Vec::with_capacity(misses.len());
             for (idx, digest, bytes) in misses {
                 out.push((idx, digest, decode_one(bytes)?));
@@ -4064,10 +9148,11 @@ impl InklingResident {
             enable_thinking: request.enable_thinking,
         };
         let rendered = render_chat_prompt(&turns, &opts).map_err(|e| invalid(e.to_string()))?;
-        let raw_tokens = self
-            .tokenizer
-            .encode(&rendered)
-            .map_err(|e| GenerationError::Tokenizer(e.to_string()))?;
+        let raw_tokens = self.rendered_token_cache.borrow_mut().encode_rendered(
+            &self.tokenizer,
+            self.specials.end_message,
+            &rendered,
+        )?;
         if raw_tokens.is_empty() {
             return Err(invalid("rendered chat prompt produced zero tokens"));
         }
@@ -4260,11 +9345,22 @@ impl InklingResident {
         prefix_cache: &mut Option<InklingPrefixCache>,
         speculator: &Option<InklingSpeculator>,
         run: &mut ActiveRun,
+        allow_cold_persist: bool,
     ) {
         let Some(pending) = run.pending_checkpoints.take() else {
             return;
         };
         let prompt_tokens = &run.all_tokens[..run.prompt_len];
+        let last_idx = pending.entries.len().saturating_sub(1);
+        let cold_mode_for = |idx: usize| -> ColdPersistMode {
+            if idx != last_idx {
+                ColdPersistMode::Skip
+            } else if allow_cold_persist {
+                ColdPersistMode::Immediate
+            } else {
+                ColdPersistMode::Defer
+            }
+        };
         if pending.with_drafter {
             if let (Some(spec), Some(lane), Some(cache)) = (
                 speculator.as_ref(),
@@ -4273,7 +9369,7 @@ impl InklingResident {
             ) {
                 let saved_committed = lane.context.committed.max(pending.full_committed);
                 let geom = spec.drafter.geometry();
-                for (d, sconv) in &pending.entries {
+                for (idx, (d, sconv)) in pending.entries.iter().enumerate() {
                     lane.context.committed = *d as u64;
                     if let Ok(dsnap) = lane.context.snapshot(&geom) {
                         cache.insert_checkpoint(
@@ -4284,13 +9380,14 @@ impl InklingResident {
                             sconv,
                             Some(&dsnap),
                             true,
+                            cold_mode_for(idx),
                         );
                     }
                 }
                 lane.context.committed = saved_committed;
             }
         } else if let Some(cache) = prefix_cache.as_mut() {
-            for (d, sconv) in &pending.entries {
+            for (idx, (d, sconv)) in pending.entries.iter().enumerate() {
                 cache.insert_checkpoint(
                     prompt_tokens,
                     &pending.visual_keys,
@@ -4299,6 +9396,7 @@ impl InklingResident {
                     sconv,
                     None,
                     false,
+                    cold_mode_for(idx),
                 );
             }
         }
@@ -4323,6 +9421,8 @@ impl InklingResident {
                 &task.prompt_tokens,
             )
         });
+        let mut lookup_index = task.lookup_index;
+        let _ = lookup_index.poll_ready();
         ActiveRun {
             job: task.job,
             session: task.session,
@@ -4338,28 +9438,45 @@ impl InklingResident {
             chat_adapter,
             text_filter,
             all_tokens: task.prompt_tokens,
+            lookup_index,
             generated: Vec::new(),
             anchor,
             queued: VecDeque::new(),
             thinking_budget,
             ignore_eos,
+            ema_accept_succ: 3.0,
+            ema_accept_trials: 4.0,
+            spec_stats: crate::scheduler_policy::SpecRunStats::default(),
         }
     }
 
     fn ensure_kv_pool_headroom(&mut self, needed_tokens: usize) {
         let page = self.model.page_size().max(1);
-        let needed_pages = needed_tokens.div_ceil(page).saturating_add(4);
-        for frac in [0.25, 0.50, 0.75, 1.0] {
-            let g_free = self.model.global_kv_pool().free_pages();
-            let l_free = self.model.local_kv_pool().free_pages();
-            if g_free >= needed_pages && l_free >= needed_pages {
-                break;
-            }
-            let Some(cache) = &mut self.prefix_cache else {
-                break;
-            };
-            cache.evict_fraction(frac);
+        let needed_global = needed_tokens.div_ceil(page).saturating_add(4);
+        // Local SWA layers hold at most one sliding window plus the active prefill/verify
+        // chunk and holdback; capping `needed_local` prevents a multi-thousand-token
+        // global delta from demanding more pages than `local_kv_pool` physically owns
+        // and flushing protected multi-branch prefix entries.
+        let swa_window_tokens = self
+            .prefix_cache
+            .as_ref()
+            .map_or(1024usize, |c| c.sliding_window);
+        let max_local_tokens = swa_window_tokens.saturating_add(2048);
+        let g_pool = self.model.global_kv_pool();
+        let l_pool = self.model.local_kv_pool();
+        let local_capacity = l_pool.free_pages().saturating_add(l_pool.used_pages());
+        let needed_local = needed_tokens
+            .min(max_local_tokens)
+            .div_ceil(page)
+            .saturating_add(4)
+            .min(local_capacity.saturating_sub(1).max(1));
+        if g_pool.free_pages() >= needed_global && l_pool.free_pages() >= needed_local {
+            return;
         }
+        let Some(cache) = &mut self.prefix_cache else {
+            return;
+        };
+        cache.reclaim_for_pool_headroom(g_pool, l_pool, needed_global, needed_local);
     }
 
     fn prewarm_pending_images(&self, pending: &VecDeque<Job>, max_jobs: usize) {
@@ -4504,17 +9621,25 @@ impl InklingResident {
             forget(intake);
             return AdmitOutcome::Settled;
         }
-        for &tok in &prompt_tokens {
-            sampler.push_history(tok);
+        if !sampler.can_batch_rows() {
+            for &tok in &prompt_tokens {
+                sampler.push_history(tok);
+            }
         }
 
         let visual_keys: Vec<VisualPrefixSpan> = prepared_visuals.iter().map(|s| s.key).collect();
         let has_spec = self.speculator.is_some();
         let mut cached_tokens = 0usize;
-        let restored = self
-            .prefix_cache
-            .as_mut()
-            .and_then(|cache| cache.probe_longest_match(&prompt_tokens, &visual_keys, has_spec));
+        let restored = self.prefix_cache.as_mut().and_then(|cache| {
+            cache.probe_longest_match(
+                &prompt_tokens,
+                &visual_keys,
+                has_spec,
+                self.model.global_kv_pool(),
+                self.model.local_kv_pool(),
+                true,
+            )
+        });
         if let Some(hit) = restored {
             if let Err(err) = session.restore_paged_prefix(
                 &self.model,
@@ -4607,6 +9732,17 @@ impl InklingResident {
         } else {
             Vec::new()
         };
+        let lookup_window = self
+            .speculator
+            .as_ref()
+            .map_or(0, |spec| spec.suffix_lookup_window);
+        let lookup_index = crate::scheduler_policy::AsyncLookupIndex::new(
+            &prompt_tokens,
+            job.request.max_tokens.map(|m| m as usize),
+            lookup_window,
+        );
+        self.next_prefill_order = self.next_prefill_order.saturating_add(1);
+        let submission_order = self.next_prefill_order;
         let task = PrefillTask {
             job,
             session,
@@ -4621,7 +9757,9 @@ impl InklingResident {
             ckpt_idx: 0,
             cursor: cached_tokens,
             prefill_end,
-            enqueued_at: std::time::Instant::now(),
+            submission_order,
+            overtaken: 0,
+            lookup_index,
         };
         if task.cursor >= task.prefill_end {
             AdmitOutcome::Active(Box::new(self.promote_prefill_task(task)))
@@ -4647,7 +9785,14 @@ impl InklingResident {
             .prefix_cache
             .as_mut()
             .and_then(|cache| {
-                cache.probe_longest_match(&task.prompt_tokens, &visual_keys, has_spec)
+                cache.probe_longest_match(
+                    &task.prompt_tokens,
+                    &visual_keys,
+                    has_spec,
+                    self.model.global_kv_pool(),
+                    self.model.local_kv_pool(),
+                    false,
+                )
             })
             .filter(|h| h.depth > task.cursor && h.depth <= task.prefill_end)
         else {
@@ -4732,7 +9877,7 @@ impl InklingResident {
                 Self::flush_run_pending_prefill_spec(model, speculator, run)?;
             }
             if run.should_flush_checkpoints_early(speculator) {
-                Self::flush_run_pending_checkpoints(prefix_cache, speculator, run);
+                Self::flush_run_pending_checkpoints(prefix_cache, speculator, run, false);
             }
         }
         let mut taken_ptcs: Vec<(usize, PendingTreeCompaction)> = Vec::new();
@@ -4900,9 +10045,13 @@ impl InklingResident {
             task.session.set_checkpoint_holdback_tokens(holdback);
         }
 
-        let needs_spec_commit = self.speculator.is_some()
-            && task.spec_lane.is_some()
-            && (!ckpt_depths.is_empty() || task.job.request.max_tokens.is_none_or(|m| m > 1));
+        let has_remaining_ckpts = task.ckpt_idx < task.checkpoints.len();
+        let needs_spec_commit = prefill_needs_spec_commit(
+            self.speculator.is_some(),
+            task.spec_lane.is_some(),
+            has_remaining_ckpts,
+            task.job.request.max_tokens,
+        );
         if needs_spec_commit {
             self.model.set_capture_enabled(true);
             let min_cap_rows = chunk_len.saturating_add(spec_tail).saturating_add(2);
@@ -4983,9 +10132,15 @@ impl InklingResident {
                 (None, 0, ckpts)
             };
 
+            let fwd_elapsed_ms = fwd_t0.elapsed().as_secs_f64() * 1000.0;
+            if !active.is_empty() {
+                self.time_debt.record_contended_prefill(fwd_elapsed_ms);
+            }
             let eff_chunk_len = chunk_len.saturating_add(committed_extra);
-            self.prefill_latency
-                .observe(eff_chunk_len, fwd_t0.elapsed().as_secs_f64() * 1000.0);
+            if should_observe_prefill_ewma(eff_chunk_len, chunk_start) {
+                self.prefill_latency
+                    .observe_at_kv(eff_chunk_len, chunk_start, fwd_elapsed_ms);
+            }
             let eff_chunk_end = chunk_end.saturating_add(committed_extra);
 
             // Stream non-terminal initial token(s) immediately before post-prefill drafter commit
@@ -5125,11 +10280,23 @@ impl InklingResident {
                         });
                     } else {
                         let geom = spec.drafter.geometry();
-                        for (&d, sconv) in ckpt_depths.iter().zip(sconv_ckpts.iter()) {
+                        let last_idx = ckpt_depths.len().saturating_sub(1);
+                        for (idx, (&d, sconv)) in
+                            ckpt_depths.iter().zip(sconv_ckpts.iter()).enumerate()
+                        {
                             lane.context.committed = d as u64;
                             let dsnap = lane.context.snapshot(&geom).ok();
                             if let Some(ds) = dsnap.as_ref() {
                                 if let Some(cache) = &mut self.prefix_cache {
+                                    let terminal_depth =
+                                        (task.prompt_tokens.len().saturating_sub(1)
+                                            / cache.page_size)
+                                            .saturating_mul(cache.page_size);
+                                    let cold_mode = if idx == last_idx && d >= terminal_depth {
+                                        ColdPersistMode::Immediate
+                                    } else {
+                                        ColdPersistMode::Skip
+                                    };
                                     cache.insert_checkpoint(
                                         &task.prompt_tokens,
                                         &visual_keys,
@@ -5138,6 +10305,7 @@ impl InklingResident {
                                         sconv,
                                         Some(ds),
                                         true,
+                                        cold_mode,
                                     );
                                     task.cache_creation_tokens =
                                         d.saturating_sub(task.cached_tokens);
@@ -5162,7 +10330,8 @@ impl InklingResident {
                 });
             } else {
                 let mut committed_rel = 0usize;
-                for (&d, sconv) in ckpt_depths.iter().zip(sconv_ckpts.iter()) {
+                let last_idx = ckpt_depths.len().saturating_sub(1);
+                for (idx, (&d, sconv)) in ckpt_depths.iter().zip(sconv_ckpts.iter()).enumerate() {
                     let rel_d = d - chunk_start;
                     let dsnap =
                         if let (Some(spec), Some(lane)) = (&self.speculator, &mut task.spec_lane) {
@@ -5180,6 +10349,14 @@ impl InklingResident {
                         };
                     if !has_spec || dsnap.is_some() {
                         if let Some(cache) = &mut self.prefix_cache {
+                            let terminal_depth = (task.prompt_tokens.len().saturating_sub(1)
+                                / cache.page_size)
+                                .saturating_mul(cache.page_size);
+                            let cold_mode = if idx == last_idx && d >= terminal_depth {
+                                ColdPersistMode::Immediate
+                            } else {
+                                ColdPersistMode::Skip
+                            };
                             cache.insert_checkpoint(
                                 &task.prompt_tokens,
                                 &visual_keys,
@@ -5188,6 +10365,7 @@ impl InklingResident {
                                 sconv,
                                 dsnap.as_ref(),
                                 has_spec,
+                                cold_mode,
                             );
                             task.cache_creation_tokens = d.saturating_sub(task.cached_tokens);
                         }
@@ -5237,6 +10415,7 @@ impl InklingResident {
                     for tok in drawn_toks {
                         run.generated.push(tok);
                         run.all_tokens.push(tok);
+                        run.lookup_index.push_token(tok);
                         run.sampler.push_history(tok);
                         run.anchor = tok;
                     }
@@ -5424,7 +10603,9 @@ impl InklingResident {
         let any_needs_spec = self.speculator.is_some()
             && group.iter().any(|(task, _, is_fused)| {
                 task.spec_lane.is_some()
-                    && (!*is_fused || task.job.request.max_tokens.is_none_or(|m| m > 1))
+                    && (!*is_fused
+                        || task.ckpt_idx < task.checkpoints.len()
+                        || task.job.request.max_tokens.is_none_or(|m| m > 1))
             });
         let can_defer_group_spec = any_needs_spec
             && active.is_empty()
@@ -5520,8 +10701,19 @@ impl InklingResident {
             }
             return;
         }
-        self.prefill_latency
-            .observe(total_rows, fwd_t0.elapsed().as_secs_f64() * 1000.0);
+        let fwd_elapsed_ms = fwd_t0.elapsed().as_secs_f64() * 1000.0;
+        if !active.is_empty() {
+            self.time_debt.record_contended_prefill(fwd_elapsed_ms);
+        }
+        let group_max_kv = group
+            .iter()
+            .map(|(task, _, _)| task.cursor)
+            .max()
+            .unwrap_or(0);
+        if should_observe_prefill_ewma(total_rows, group_max_kv) {
+            self.prefill_latency
+                .observe_at_kv(total_rows, group_max_kv, fwd_elapsed_ms);
+        }
 
         #[cfg(test)]
         if any_fused_final {
@@ -5566,8 +10758,9 @@ impl InklingResident {
                 }
             };
             let eff_rows = base_rows + drawn_opt.as_ref().map_or(0, |(_, ex)| *ex);
-            let lane_needs_spec =
-                !is_fused_final || task.job.request.max_tokens.is_none_or(|m| m > 1);
+            let lane_needs_spec = !is_fused_final
+                || task.ckpt_idx < task.checkpoints.len()
+                || task.job.request.max_tokens.is_none_or(|m| m > 1);
             let mut deferred_pspec: Option<PendingPrefillSpecCommit> = None;
             let commit_res = if lane_needs_spec {
                 if defer_group_ok {
@@ -5670,6 +10863,8 @@ impl InklingResident {
         {
             outcome.token_ids = Some(generated);
         }
+        run.spec_stats
+            .emit_summary("inkling2", run.prompt_len, generated_count);
         run.job.finish(outcome);
         if let Some(i) = intake.as_deref_mut() {
             i.forget_job(&events);
@@ -5679,9 +10874,34 @@ impl InklingResident {
         // request admitted on this resident thread still sees every checkpoint hot in cache.
         if finish_reason != FinishReason::Cancelled {
             let _ = Self::flush_run_pending_prefill_spec(&self.model, &self.speculator, &mut run);
-            Self::flush_run_pending_checkpoints(&mut self.prefix_cache, &self.speculator, &mut run);
+            Self::flush_run_pending_checkpoints(
+                &mut self.prefix_cache,
+                &self.speculator,
+                &mut run,
+                true,
+            );
+            if let Some(cache) = &mut self.prefix_cache {
+                cache.drain_deferred_cold_persists();
+            }
         }
         self.recycle_active_run(run);
+        self.maybe_save_expert_hotset(false);
+    }
+
+    fn maybe_save_expert_hotset(&mut self, force_shutdown: bool) {
+        let Some(tracker) = self.expert_hotset.as_mut() else {
+            return;
+        };
+        let routed_tokens = self.model.expert_hotset_routed_tokens();
+        let model = &self.model;
+        if let Err(err) = tracker.maybe_save(routed_tokens, force_shutdown, |digest, min_tokens| {
+            model.export_expert_hotset(digest, min_tokens)
+        }) {
+            eprintln!(
+                "genie: warning: failed to save expert hotset '{}': {err}",
+                tracker.path().display()
+            );
+        }
     }
 
     fn fail_active_run(
@@ -5696,6 +10916,15 @@ impl InklingResident {
             i.forget_job(&events);
         }
         self.recycle_active_run(run);
+    }
+
+    /// Whether heavyweight 1-step GPU lookahead double-buffered decode (`Full`)
+    /// is eligible at the resident level (plain non-speculative decode with
+    /// resident MoE weights and no active hidden-state capture).
+    fn can_use_full_lookahead(&self) -> bool {
+        self.async_decode.is_full()
+            && self.speculator.is_none()
+            && self.model.supports_lookahead_decode()
     }
 
     /// Drain emitted tokens on `active`, settling and recycling any finished,
@@ -5745,6 +10974,7 @@ impl InklingResident {
                         }
                         run.generated.push(tok);
                         run.all_tokens.push(tok);
+                        run.lookup_index.push_token(tok);
                         run.sampler.push_history(tok);
                         run.anchor = tok;
 
@@ -5767,13 +10997,6 @@ impl InklingResident {
                                     break;
                                 }
                             }
-                            if run.should_flush_checkpoints_early(&self.speculator) {
-                                Self::flush_run_pending_checkpoints(
-                                    &mut self.prefix_cache,
-                                    &self.speculator,
-                                    run,
-                                );
-                            }
                         } else if run.pending_prefill_spec.is_some() && run.generated.len() >= 16 {
                             if let Err(err) = Self::flush_run_pending_prefill_spec(
                                 &self.model,
@@ -5791,6 +11014,7 @@ impl InklingResident {
                                 &mut self.prefix_cache,
                                 &self.speculator,
                                 run,
+                                false,
                             );
                         }
                         if let Some(limit) = run.max_tokens {
@@ -5950,6 +11174,7 @@ impl InklingResident {
                     }
                     run.generated.push(tok);
                     run.all_tokens.push(tok);
+                    run.lookup_index.push_token(tok);
                     run.sampler.push_history(tok);
                     run.anchor = tok;
 
@@ -6076,7 +11301,875 @@ impl InklingResident {
         Ok((ver.emitted, ver.accepted))
     }
 
+    fn try_step_single_speculative_1sync(
+        &mut self,
+        run: &mut ActiveRun,
+        snap_pos: usize,
+        max_spec_proposals: usize,
+        remaining_opt: Option<usize>,
+        step_base: u64,
+    ) -> Result<bool, GenerationError> {
+        if !spec_1sync_enabled() {
+            return Ok(false);
+        }
+        #[cfg(test)]
+        if self.disable_1sync_for_test {
+            return Ok(false);
+        }
+        let is_stochastic = !run.sampler.is_greedy();
+        if is_stochastic && !run.sampler.can_use_gpu_meta_tree_reject() {
+            return Ok(false);
+        }
+        if run.spec_lane.is_none() {
+            return Ok(false);
+        }
+        let Some(spec) = self.speculator.as_mut() else {
+            return Ok(false);
+        };
+        if !spec.can_use_1sync_tree_gpu(&self.model, 1) {
+            return Ok(false);
+        }
+
+        let wide_tree_cap =
+            (metal::nn::loop_ops::MAX_SHORTCONV_BATCHED_ROWS - 1).min(max_spec_proposals);
+        let max_tree_cap = DRAFT_SELECT_MAX_NODES.min(max_spec_proposals);
+        let base_cap = spec.single_lane_max_proposals.min(max_tree_cap);
+        let (mut suffix_match, _) = InklingSpeculator::select_lookup_match_for_tree(
+            run.lookup_index.as_ready_or_empty(),
+            run.anchor,
+            wide_tree_cap,
+            base_cap,
+            is_stochastic,
+            &spec.lookup_acceptance,
+        );
+        let kv_format = self.model.kv_format();
+        let lane_prob = run.accept_prob();
+        // Yield to the 2-sync `W <= 32` tree path only when `E[gain(W)] / cost_2sync(W, kv)`
+        // strictly beats the 1-sync `W <= 16` ceiling.
+        let max_2sync_nodes = remaining_opt.map_or(wide_tree_cap, |rem| {
+            rem.saturating_sub(1).min(wide_tree_cap)
+        });
+        if spec.explicit_max_proposals.is_none()
+            && max_2sync_nodes > DRAFT_SELECT_MAX_NODES
+            && suffix_match.as_ref().is_some_and(|m| {
+                spec.should_yield_1sync_to_wide_2sync(
+                    1,
+                    LookupChainHint {
+                        match_tokens: m.match_tokens,
+                        avail_len: m.proposals.len(),
+                        is_stochastic,
+                    },
+                    max_2sync_nodes,
+                    snap_pos,
+                    kv_format,
+                    lane_prob,
+                )
+            })
+        {
+            return Ok(false);
+        }
+        if let Some(m) = suffix_match.as_mut() {
+            m.proposals.truncate(max_tree_cap);
+        }
+        let lookup_hint = suffix_match.as_ref().map(|m| LookupChainHint {
+            match_tokens: m.match_tokens,
+            avail_len: m.proposals.len(),
+            is_stochastic,
+        });
+        let (max_nodes, _marginal_cost_floor) = spec.plan_1sync_single_lane(
+            max_spec_proposals,
+            remaining_opt,
+            snap_pos,
+            kv_format,
+            lookup_hint,
+            Some(lane_prob),
+        );
+        if max_nodes == 0 {
+            return Ok(false);
+        }
+        let fixed_w = 1 + max_nodes;
+        let block_size = spec.drafter.config().block_size;
+        let sel = spec.drafter.selector_geometry();
+        let vocab_size = spec.drafter.geometry().vocab_size;
+
+        // Flush unaligned host-ring compaction or oversized (> block_size) commit if present.
+        if run.pending_tree_compaction.is_some() && !run.session.has_sconv_arena() {
+            if let Some(ptc) = run.pending_tree_compaction.take() {
+                self.model
+                    .compact_accepted_tree(&mut run.session, &ptc.snapshot, &ptc.accepted_rows)
+                    .map_err(map_model_error)?;
+            }
+        }
+        let lane_has_large_commit = run
+            .spec_lane
+            .as_ref()
+            .and_then(|l| l.pending_commit)
+            .is_some_and(|c| c.rows > block_size);
+        if lane_has_large_commit {
+            if let Some(ptc) = run.pending_tree_compaction.take() {
+                self.model
+                    .compact_accepted_tree(&mut run.session, &ptc.snapshot, &ptc.accepted_rows)
+                    .map_err(map_model_error)?;
+            }
+            if let Some(lane) = run.spec_lane.as_mut() {
+                if let Some(c) = lane.pending_commit.take() {
+                    spec.commit_captured_for_lane(
+                        &self.model,
+                        lane,
+                        c.slot_row_offset,
+                        c.rows,
+                        c.rotary_base,
+                    )?;
+                }
+            }
+        }
+
+        // Stage drafter block tokens `[anchor, mask, ...]`.
+        if block_size <= 16 {
+            let mut stack_tokens = [spec.mask_token_id; 16];
+            stack_tokens[0] = run.anchor;
+            spec.scratch
+                .write_validated_tokens(&stack_tokens[..block_size], vocab_size)
+                .map_err(|e| GenerationError::Device(e.to_string()))?;
+        } else {
+            let mut block_tokens = vec![spec.mask_token_id; block_size];
+            block_tokens[0] = run.anchor;
+            spec.scratch
+                .write_validated_tokens(&block_tokens, vocab_size)
+                .map_err(|e| GenerationError::Device(e.to_string()))?;
+        }
+
+        let sample_cfg = is_stochastic.then(|| {
+            let p = run.sampler.params();
+            dflash2::DraftSampleConfig {
+                temperature: p.temperature,
+                top_k: p.top_k,
+                top_p: p.top_p,
+                min_p: p.min_p,
+                seed: run.sampler.seed(),
+                step_base,
+            }
+        });
+        // Target verify executes the fixed `fixed_w = 1 + max_nodes` grid already
+        // priced by `plan_1sync_single_lane`, so keep all paid candidates (`floor = 0.0`).
+        let lane_desc = spec.build_gpu_tree_lane_desc(
+            1,
+            run.anchor,
+            max_nodes,
+            sel.positions,
+            sample_cfg,
+            suffix_match.as_ref(),
+            0.0,
+            1,
+        );
+        spec.gpu_tree_ws
+            .as_mut()
+            .expect("checked in can_use_1sync_tree_gpu")
+            .write_lane_descs(&[lane_desc])
+            .map_err(map_gpu_error)?;
+
+        let ptc_opt = run.pending_tree_compaction.take();
+        let spec_lane = run.spec_lane.as_mut().expect("checked above");
+        let pending_commit = spec_lane.pending_commit.take();
+        let shape = DraftSelectTreeShape::new(1, sel.positions, sel.candidates, is_stochastic)
+            .map_err(map_gpu_error)?;
+
+        let t_round = Instant::now();
+        let mut snapshots = {
+            let drafter = &spec.drafter;
+            let scratch = &mut spec.scratch;
+            let gpu_ws = spec
+                .gpu_tree_ws
+                .as_ref()
+                .expect("checked in can_use_1sync_tree_gpu");
+            let gpu_tree_bufs = Inkling2GpuTreeBuffers {
+                verify_tokens: &gpu_ws.verify_tokens,
+                verify_parent: &gpu_ws.verify_parent,
+                verify_depths: &gpu_ws.verify_depths,
+                verify_anc_masks: &gpu_ws.verify_anc_masks,
+                verify_width: &gpu_ws.verify_width,
+            };
+            let spec_meta_buf = &gpu_ws.spec_meta;
+            let mut gpu_lane = [Inkling2GpuTreeLane {
+                session: &mut run.session,
+                width: fixed_w,
+                pending_compaction: ptc_opt.as_ref().map(|ptc| Inkling2GpuTreeCompaction {
+                    snapshot: &ptc.snapshot,
+                    accepted_rows: &ptc.accepted_rows,
+                    capture_row_offset: ptc.capture_row_offset,
+                }),
+            }];
+            let sampler = &mut run.sampler;
+            self.model
+                .forward_tree_batched_from_gpu_tree_with(
+                    &mut gpu_lane,
+                    gpu_tree_bufs,
+                    |enc, vocab_ref, cap_plan| {
+                        if let Some(c) = pending_commit {
+                            let cap = cap_plan.ok_or_else(|| {
+                                GpuError::Encode(
+                                    "missing Inkling2 capture plan for 1-sync speculative commit"
+                                        .to_owned(),
+                                )
+                            })?;
+                            drafter
+                                .encode_commit_captured_slots_small(
+                                    enc,
+                                    scratch,
+                                    &mut spec_lane.context,
+                                    cap.visit_ids(),
+                                    cap.width(),
+                                    cap.max_rows(),
+                                    cap.slots(),
+                                    c.slot_row_offset,
+                                    c.rows,
+                                    c.rotary_base,
+                                )
+                                .map_err(|e| GpuError::Encode(e.to_string()))?;
+                        }
+                        let vocab = TargetVocabulary::borrow_inkling2(vocab_ref);
+                        drafter
+                            .forward(
+                                enc,
+                                scratch,
+                                &spec_lane.context,
+                                &vocab,
+                                snap_pos as u64,
+                                block_size,
+                            )
+                            .map_err(|e| GpuError::Encode(e.to_string()))?;
+                        drafter
+                            .select_tree_scores(enc, scratch)
+                            .map_err(|e| GpuError::Encode(e.to_string()))?;
+                        encode_draft_select_tree(
+                            enc,
+                            shape,
+                            gpu_ws.buffers(
+                                &scratch.select_ids,
+                                &scratch.select_unary,
+                                &scratch.select_pairs,
+                            ),
+                        )
+                    },
+                    |enc, logits| {
+                        if is_stochastic {
+                            sampler.encode_spec_tree_reject_rows_from_gpu_meta(
+                                enc,
+                                logits,
+                                0,
+                                spec_meta_buf,
+                                0,
+                                fixed_w,
+                                step_base,
+                            )
+                        } else {
+                            sampler.encode_draw_rows(enc, logits, 0, fixed_w, step_base)
+                        }
+                    },
+                )
+                .map_err(map_model_error)?
+        };
+        let round_us = t_round.elapsed().as_secs_f64() * 1.0e6;
+        #[cfg(test)]
+        {
+            self.decode_forward_count += 1;
+            self.spec_1sync_steps += 1;
+        }
+
+        let snapshot = snapshots.pop().expect("one snapshot for single lane");
+        let gpu_ws = spec
+            .gpu_tree_ws
+            .as_ref()
+            .expect("checked in can_use_1sync_tree_gpu");
+        let tree = InklingSpeculator::read_gpu_tree_from_ws(gpu_ws, 0, fixed_w);
+        let actual_w = tree.width();
+        let empty_eos = BTreeSet::new();
+        let eos_stops = if run.ignore_eos {
+            &empty_eos
+        } else {
+            &self.eos
+        };
+
+        let (accepted_rows, emitted, sampled_labels) = if is_stochastic {
+            let outcomes = run
+                .sampler
+                .read_spec_tree_reject_outcomes_from_gpu_meta(actual_w)
+                .map_err(map_gpu_error)?;
+            let walk = crate::speculative::resolve_spec_tree_walk(&tree, &outcomes, eos_stops)?;
+            let mut target_next = vec![0u32; actual_w];
+            for (&row, &tok) in walk.accepted_rows.iter().zip(walk.emitted.iter()) {
+                if row < target_next.len() {
+                    target_next[row] = tok;
+                }
+            }
+            let labels = InklingSpeculator::collect_sampled_labels_from_gpu_meta(
+                gpu_ws,
+                0,
+                &tree,
+                &walk.accepted_rows,
+                &target_next,
+            );
+            (walk.accepted_rows, walk.emitted, labels)
+        } else {
+            let outcomes = run
+                .sampler
+                .read_draw_rows_outcomes(actual_w)
+                .map_err(map_gpu_error)?;
+            let mut target_next = Vec::with_capacity(actual_w);
+            for (idx, res) in outcomes.into_iter().enumerate() {
+                match res {
+                    Ok(tok) => target_next.push(tok),
+                    Err(GpuError::NoCandidates) if idx == 0 => {
+                        return Err(GenerationError::NoCandidates);
+                    }
+                    Err(GpuError::NoCandidates) => target_next.push(tree.tokens[0]),
+                    Err(other) => return Err(map_gpu_error(other)),
+                }
+            }
+            let ver = verify_tree_greedy_with_stops(&tree, &target_next, StopIds::new(eos_stops));
+            (ver.accepted_rows, ver.emitted_tokens, Vec::new())
+        };
+
+        let lookup_obs = suffix_match.as_ref().map_or_else(Vec::new, |m| {
+            spec.collect_lookup_obs_from_selector_bufs(
+                &spec.scratch.select_ids,
+                &spec.scratch.select_unary,
+                &spec.scratch.select_pairs,
+                0,
+                0,
+                0,
+                sel.positions,
+                sel.candidates,
+                m,
+                &emitted,
+                is_stochastic,
+            )
+        });
+        spec.verify_budget
+            .observe_step_with_contexts(&[fixed_w], &[snap_pos], round_us);
+        let accepted_drafts = accepted_rows.len().saturating_sub(1);
+        let max_depth = tree.depths.iter().copied().max().unwrap_or(0) as usize;
+        spec.observe_1sync_accept(accepted_drafts, max_depth);
+        run.observe_accept_rate(accepted_drafts, max_depth);
+        run.spec_stats
+            .record_round(true, false, fixed_w, emitted.len(), round_us);
+        spec.observe_lookup_observations(&lookup_obs);
+        if !sampled_labels.is_empty() {
+            spec.observe_sampled_calibration_cycle(&sampled_labels);
+        }
+
+        let keep_inputs = accepted_rows.len();
+        let is_contiguous_prefix = accepted_rows.iter().enumerate().all(|(idx, &r)| idx == r);
+        if !is_contiguous_prefix {
+            run.pending_tree_compaction = Some(PendingTreeCompaction {
+                snapshot,
+                accepted_rows,
+                capture_row_offset: 0,
+            });
+        } else if keep_inputs < fixed_w {
+            run.session
+                .rewind_keep(&snapshot, keep_inputs)
+                .map_err(map_model_error)?;
+        }
+        if let Some(lane) = &mut run.spec_lane {
+            lane.defer_commit(0, keep_inputs, snap_pos as u64);
+        }
+        run.queued.extend(emitted);
+        Ok(true)
+    }
+
+    fn try_step_batch_speculative_1sync(
+        &mut self,
+        active: &mut Vec<ActiveRun>,
+        intake: &mut Option<&mut ContinuousIntake<'_>>,
+        proposal_rooms: &[usize],
+        all_remaining: &[Option<usize>],
+        sample_cfgs: &[Option<dflash2::DraftSampleConfig>],
+    ) -> Result<bool, GenerationError> {
+        if !spec_1sync_enabled() {
+            return Ok(false);
+        }
+        #[cfg(test)]
+        if self.disable_1sync_for_test {
+            return Ok(false);
+        }
+        let num_lanes = active.len();
+        if num_lanes < 2 || proposal_rooms.contains(&0) {
+            return Ok(false);
+        }
+        if !active
+            .iter()
+            .all(|r| r.sampler.is_greedy() || r.sampler.can_use_gpu_meta_tree_reject())
+        {
+            return Ok(false);
+        }
+        {
+            let Some(spec) = self.speculator.as_mut() else {
+                return Ok(false);
+            };
+            if !spec.can_use_1sync_tree_gpu(&self.model, num_lanes) {
+                return Ok(false);
+            }
+            let sel = spec.drafter.selector_geometry();
+            if !(sel.positions * sel.candidates).is_multiple_of(4) {
+                return Ok(false);
+            }
+            let _ = spec.ensure_batch_scratch(self.model.device(), num_lanes)?;
+        }
+
+        // Flush any pending prefill commits, early checkpoints, or unaligned-arena compactions.
+        for run in active.iter_mut() {
+            if run.pending_prefill_spec.is_some() {
+                Self::flush_run_pending_prefill_spec(&self.model, &self.speculator, run)?;
+            }
+            if run.should_flush_checkpoints_early(&self.speculator) {
+                if let Some(ptc) = run.pending_tree_compaction.take() {
+                    self.model
+                        .compact_accepted_tree(&mut run.session, &ptc.snapshot, &ptc.accepted_rows)
+                        .map_err(map_model_error)?;
+                }
+                Self::flush_run_pending_checkpoints(
+                    &mut self.prefix_cache,
+                    &self.speculator,
+                    run,
+                    false,
+                );
+            } else if run.pending_tree_compaction.is_some() && !run.session.has_sconv_arena() {
+                if let Some(ptc) = run.pending_tree_compaction.take() {
+                    self.model
+                        .compact_accepted_tree(&mut run.session, &ptc.snapshot, &ptc.accepted_rows)
+                        .map_err(map_model_error)?;
+                }
+            }
+        }
+
+        let spec = self.speculator.as_mut().expect("checked above");
+        let block_size = spec.drafter.config().block_size;
+        let sel = spec.drafter.selector_geometry();
+        let snap_positions: Vec<usize> = active.iter().map(ActiveRun::logical_seq_len).collect();
+        let step_bases: Vec<u64> = active.iter().map(|r| r.generated.len() as u64).collect();
+        let is_stochastic_lane: Vec<bool> = sample_cfgs.iter().map(Option::is_some).collect();
+        let any_stochastic = is_stochastic_lane.iter().any(|&s| s);
+
+        let mut suffix_matches = Vec::with_capacity(num_lanes);
+        let mut lookup_hints = Vec::with_capacity(num_lanes);
+        let mut kv_tokens = Vec::with_capacity(num_lanes);
+        let kv_format = self.model.kv_format();
+        let base_cap_global = spec
+            .verify_budget
+            .max_candidate_proposals_per_lane(num_lanes)
+            .min(DRAFT_SELECT_MAX_NODES);
+        for (i, run) in active.iter().enumerate() {
+            kv_tokens.push(snap_positions[i]);
+            let wide_lookup_lim =
+                (metal::nn::loop_ops::MAX_SHORTCONV_BATCHED_ROWS - 1).min(proposal_rooms[i]);
+            let lookup_lim = DRAFT_SELECT_MAX_NODES.min(proposal_rooms[i]);
+            let base_lcap = base_cap_global.min(lookup_lim).max(1);
+            let (mut sm, _) = InklingSpeculator::select_lookup_match_for_tree(
+                run.lookup_index.as_ready_or_empty(),
+                run.anchor,
+                wide_lookup_lim,
+                base_lcap,
+                is_stochastic_lane[i],
+                &spec.lookup_acceptance,
+            );
+            let max_2sync_i = all_remaining[i].map_or(wide_lookup_lim, |rem| {
+                rem.saturating_sub(1).min(wide_lookup_lim)
+            });
+            if spec.explicit_max_proposals.is_none()
+                && max_2sync_i > DRAFT_SELECT_MAX_NODES
+                && sm.as_ref().is_some_and(|m| {
+                    spec.should_yield_1sync_to_wide_2sync(
+                        num_lanes,
+                        LookupChainHint {
+                            match_tokens: m.match_tokens,
+                            avail_len: m.proposals.len(),
+                            is_stochastic: is_stochastic_lane[i],
+                        },
+                        max_2sync_i,
+                        snap_positions[i],
+                        kv_format,
+                        run.accept_prob(),
+                    )
+                })
+            {
+                return Ok(false);
+            }
+            if let Some(m) = sm.as_mut() {
+                m.proposals.truncate(lookup_lim);
+            }
+            let hint = sm.as_ref().map(|m| LookupChainHint {
+                match_tokens: m.match_tokens,
+                avail_len: m.proposals.len(),
+                is_stochastic: is_stochastic_lane[i],
+            });
+            suffix_matches.push(sm);
+            lookup_hints.push(hint);
+        }
+
+        let lane_probs: Vec<f32> = active.iter().map(ActiveRun::accept_prob).collect();
+        let (max_nodes_per_lane, _marginal_cost_floors) = spec.plan_1sync_multi_lane(
+            num_lanes,
+            proposal_rooms,
+            all_remaining,
+            &kv_tokens,
+            kv_format,
+            &lookup_hints,
+            Some(&lane_probs),
+        );
+        if max_nodes_per_lane.contains(&0) {
+            return Ok(false);
+        }
+        let fixed_widths: Vec<usize> = max_nodes_per_lane.iter().map(|&n| 1 + n).collect();
+        let mut lane_offsets = Vec::with_capacity(num_lanes);
+        let mut total_rows = 0usize;
+        for &w in &fixed_widths {
+            lane_offsets.push(total_rows);
+            total_rows += w;
+        }
+        let active_slots = max_nodes_per_lane
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(1)
+            .clamp(1, sel.positions);
+
+        let mask_id = spec.mask_token_id;
+        let mut lane_tokens = Vec::with_capacity(num_lanes);
+        let mut lane_descs = Vec::with_capacity(num_lanes);
+        for (i, run) in active.iter().enumerate() {
+            let mut toks = vec![mask_id; block_size];
+            toks[0] = run.anchor;
+            lane_tokens.push(toks);
+            lane_descs.push(spec.build_gpu_tree_lane_desc(
+                num_lanes,
+                run.anchor,
+                max_nodes_per_lane[i],
+                active_slots,
+                sample_cfgs[i],
+                suffix_matches[i].as_ref(),
+                0.0,
+                1,
+            ));
+        }
+        spec.gpu_tree_ws
+            .as_mut()
+            .expect("checked in can_use_1sync_tree_gpu")
+            .write_lane_descs(&lane_descs)
+            .map_err(map_gpu_error)?;
+
+        let taken_ptcs: Vec<Option<PendingTreeCompaction>> = active
+            .iter_mut()
+            .map(|r| r.pending_tree_compaction.take())
+            .collect();
+        let shape =
+            DraftSelectTreeShape::new(num_lanes, sel.positions, sel.candidates, any_stochastic)
+                .map_err(map_gpu_error)?;
+
+        let t_round = Instant::now();
+        let snapshots = {
+            let mut gpu_tree_lanes = Vec::with_capacity(num_lanes);
+            let mut batch_lanes = Vec::with_capacity(num_lanes);
+            let mut samplers = Vec::with_capacity(num_lanes);
+            for (i, run) in active.iter_mut().enumerate() {
+                let slane = run.spec_lane.as_mut().expect("checked above");
+                let pending_commit = slane.pending_commit.take().map(|c| PendingCommitSpec {
+                    slot_row_offset: c.slot_row_offset,
+                    rows: c.rows,
+                    rotary_base: c.rotary_base,
+                });
+                batch_lanes.push(BatchDraftLane {
+                    context: &mut slane.context,
+                    pending_commit,
+                    tokens: &lane_tokens[i],
+                    rotary_position: snap_positions[i] as u64,
+                    allow_vocab_subset: false,
+                });
+                gpu_tree_lanes.push(Inkling2GpuTreeLane {
+                    session: &mut run.session,
+                    width: fixed_widths[i],
+                    pending_compaction: taken_ptcs[i].as_ref().map(|ptc| {
+                        Inkling2GpuTreeCompaction {
+                            snapshot: &ptc.snapshot,
+                            accepted_rows: &ptc.accepted_rows,
+                            capture_row_offset: ptc.capture_row_offset,
+                        }
+                    }),
+                });
+                samplers.push(&mut run.sampler);
+            }
+
+            let drafter = &spec.drafter;
+            let qwen_capture = &spec.qwen_capture;
+            let bs = spec.batch_scratch.as_mut().expect("allocated above");
+            let prepared = {
+                let vocab = TargetVocabulary::borrow_inkling2(self.model.vocabulary_ref());
+                drafter
+                    .prepare_batch_tree_scores(bs, &mut [], &mut batch_lanes, &vocab, active_slots)
+                    .map_err(|e| GenerationError::Device(e.to_string()))?
+            };
+            let gpu_ws = spec
+                .gpu_tree_ws
+                .as_ref()
+                .expect("checked in can_use_1sync_tree_gpu");
+            let gpu_tree_bufs = Inkling2GpuTreeBuffers {
+                verify_tokens: &gpu_ws.verify_tokens,
+                verify_parent: &gpu_ws.verify_parent,
+                verify_depths: &gpu_ws.verify_depths,
+                verify_anc_masks: &gpu_ws.verify_anc_masks,
+                verify_width: &gpu_ws.verify_width,
+            };
+            let spec_meta_buf = &gpu_ws.spec_meta;
+
+            self.model
+                .forward_tree_batched_from_gpu_tree_with(
+                    &mut gpu_tree_lanes,
+                    gpu_tree_bufs,
+                    |enc, vocab_ref, _cap_plan| {
+                        let vocab = TargetVocabulary::borrow_inkling2(vocab_ref);
+                        drafter
+                            .encode_batch_tree_scores(
+                                enc,
+                                bs,
+                                &prepared,
+                                Some(qwen_capture),
+                                &mut [],
+                                &mut batch_lanes,
+                                &vocab,
+                                "try_step_batch_speculative_1sync",
+                            )
+                            .map_err(|e| GpuError::Encode(e.to_string()))?;
+                        encode_draft_select_tree(
+                            enc,
+                            shape,
+                            gpu_ws.buffers(&bs.select_ids, &bs.select_unary, &bs.select_pairs),
+                        )
+                    },
+                    |enc, logits| {
+                        for i in 0..num_lanes {
+                            if is_stochastic_lane[i] {
+                                samplers[i].encode_spec_tree_reject_rows_from_gpu_meta(
+                                    enc,
+                                    logits,
+                                    lane_offsets[i],
+                                    spec_meta_buf,
+                                    SpecTreeRejectMeta::lane_byte_offset(i),
+                                    fixed_widths[i],
+                                    step_bases[i],
+                                )?;
+                            } else {
+                                samplers[i].encode_draw_rows(
+                                    enc,
+                                    logits,
+                                    lane_offsets[i],
+                                    fixed_widths[i],
+                                    step_bases[i],
+                                )?;
+                            }
+                        }
+                        Ok(())
+                    },
+                )
+                .map_err(map_model_error)?
+        };
+        let round_us = t_round.elapsed().as_secs_f64() * 1.0e6;
+        #[cfg(test)]
+        {
+            self.decode_forward_count += 1;
+            self.spec_1sync_steps += 1;
+        }
+
+        let mut failed_lanes: Vec<(usize, GenerationError)> = Vec::new();
+        let mut all_sampled_labels = Vec::new();
+        let mut all_lookup_obs = Vec::new();
+        let mut accepted_rows_all: Vec<Option<Vec<usize>>> = vec![None; num_lanes];
+        let mut emitted_all: Vec<Option<Vec<u32>>> = vec![None; num_lanes];
+        let mut max_depths_all: Vec<usize> = vec![0; num_lanes];
+        let mut lane_accept_obs: Vec<(usize, usize)> = Vec::with_capacity(num_lanes);
+
+        {
+            let spec = self.speculator.as_ref().expect("checked above");
+            let gpu_ws = spec
+                .gpu_tree_ws
+                .as_ref()
+                .expect("checked in can_use_1sync_tree_gpu");
+            let bs = spec.batch_scratch.as_ref().expect("allocated above");
+            let id_stride = sel.positions * sel.candidates * 4;
+            let pair_stride = id_stride * sel.candidates;
+            for i in 0..num_lanes {
+                let tree = InklingSpeculator::read_gpu_tree_from_ws(gpu_ws, i, fixed_widths[i]);
+                let actual_w = tree.width();
+                let max_depth = tree.depths.iter().copied().max().unwrap_or(0) as usize;
+                max_depths_all[i] = max_depth;
+                let eos_stops = self.effective_eos(active[i].ignore_eos);
+                if is_stochastic_lane[i] {
+                    let outcomes = match active[i]
+                        .sampler
+                        .read_spec_tree_reject_outcomes_from_gpu_meta(actual_w)
+                    {
+                        Ok(o) => o,
+                        Err(e) => {
+                            failed_lanes.push((i, map_gpu_error(e)));
+                            continue;
+                        }
+                    };
+                    let walk = match crate::speculative::resolve_spec_tree_walk(
+                        &tree, &outcomes, eos_stops,
+                    ) {
+                        Ok(w) => w,
+                        Err(e) => {
+                            failed_lanes.push((i, e));
+                            continue;
+                        }
+                    };
+                    let mut target_next = vec![0u32; actual_w];
+                    for (&row, &tok) in walk.accepted_rows.iter().zip(walk.emitted.iter()) {
+                        if row < target_next.len() {
+                            target_next[row] = tok;
+                        }
+                    }
+                    all_sampled_labels.extend(
+                        InklingSpeculator::collect_sampled_labels_from_gpu_meta(
+                            gpu_ws,
+                            i,
+                            &tree,
+                            &walk.accepted_rows,
+                            &target_next,
+                        ),
+                    );
+                    if let Some(m) = suffix_matches[i].as_ref() {
+                        all_lookup_obs.extend(spec.collect_lookup_obs_from_selector_bufs(
+                            &bs.select_ids,
+                            &bs.select_unary,
+                            &bs.select_pairs,
+                            i * id_stride,
+                            i * id_stride,
+                            i * pair_stride,
+                            active_slots,
+                            sel.candidates,
+                            m,
+                            &walk.emitted,
+                            true,
+                        ));
+                    }
+                    lane_accept_obs.push((walk.accepted_rows.len().saturating_sub(1), max_depth));
+                    accepted_rows_all[i] = Some(walk.accepted_rows);
+                    emitted_all[i] = Some(walk.emitted);
+                } else {
+                    let outcomes = match active[i].sampler.read_draw_rows_outcomes(actual_w) {
+                        Ok(o) => o,
+                        Err(e) => {
+                            failed_lanes.push((i, map_gpu_error(e)));
+                            continue;
+                        }
+                    };
+                    let mut target_next = Vec::with_capacity(actual_w);
+                    let mut failed_first = false;
+                    let mut fatal_err: Option<GenerationError> = None;
+                    for (r_idx, res) in outcomes.into_iter().enumerate() {
+                        match res {
+                            Ok(tok) => target_next.push(tok),
+                            Err(GpuError::NoCandidates) if r_idx == 0 => {
+                                failed_first = true;
+                                break;
+                            }
+                            Err(GpuError::NoCandidates) => target_next.push(tree.tokens[0]),
+                            Err(other) => {
+                                fatal_err = Some(map_gpu_error(other));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(err) = fatal_err {
+                        failed_lanes.push((i, err));
+                        continue;
+                    }
+                    if failed_first || target_next.len() < actual_w {
+                        failed_lanes.push((i, GenerationError::NoCandidates));
+                        continue;
+                    }
+                    let ver =
+                        verify_tree_greedy_with_stops(&tree, &target_next, StopIds::new(eos_stops));
+                    if let Some(m) = suffix_matches[i].as_ref() {
+                        all_lookup_obs.extend(spec.collect_lookup_obs_from_selector_bufs(
+                            &bs.select_ids,
+                            &bs.select_unary,
+                            &bs.select_pairs,
+                            i * id_stride,
+                            i * id_stride,
+                            i * pair_stride,
+                            active_slots,
+                            sel.candidates,
+                            m,
+                            &ver.emitted_tokens,
+                            false,
+                        ));
+                    }
+                    lane_accept_obs.push((ver.accepted_rows.len().saturating_sub(1), max_depth));
+                    accepted_rows_all[i] = Some(ver.accepted_rows);
+                    emitted_all[i] = Some(ver.emitted_tokens);
+                }
+            }
+        }
+
+        if let Some(spec) = &mut self.speculator {
+            spec.verify_budget
+                .observe_step_with_contexts(&fixed_widths, &snap_positions, round_us);
+            for &(accepted, depth) in &lane_accept_obs {
+                spec.observe_1sync_accept(accepted, depth);
+            }
+            if !all_sampled_labels.is_empty() {
+                spec.observe_sampled_calibration_cycle(&all_sampled_labels);
+            }
+            spec.observe_lookup_observations(&all_lookup_obs);
+        }
+
+        let mut snapshots_iter: Vec<Option<inkling2::Inkling2GpuSnapshot>> =
+            snapshots.into_iter().map(Some).collect();
+        for (i, run) in active.iter_mut().enumerate() {
+            if let Some(acc_rows) = accepted_rows_all[i].take() {
+                let fixed_w = fixed_widths[i];
+                let keep_len = acc_rows.len();
+                let accepted_drafts = keep_len.saturating_sub(1);
+                run.observe_accept_rate(accepted_drafts, max_depths_all[i]);
+                let emitted_len = emitted_all[i].as_ref().map_or(keep_len, Vec::len);
+                run.spec_stats
+                    .record_round(true, false, fixed_w, emitted_len, round_us);
+                let is_contiguous_prefix = acc_rows.iter().enumerate().all(|(idx, &r)| idx == r);
+                let snap = snapshots_iter[i].take().expect("one snapshot per lane");
+                if !is_contiguous_prefix {
+                    run.pending_tree_compaction = Some(PendingTreeCompaction {
+                        snapshot: snap,
+                        accepted_rows: acc_rows,
+                        capture_row_offset: lane_offsets[i],
+                    });
+                } else if keep_len < fixed_w {
+                    run.session
+                        .rewind_keep(&snap, keep_len)
+                        .map_err(map_model_error)?;
+                }
+                if let Some(emitted) = emitted_all[i].take() {
+                    if let Some(slane) = &mut run.spec_lane {
+                        slane.defer_commit(lane_offsets[i], keep_len, snap_positions[i] as u64);
+                    }
+                    run.queued.extend(emitted);
+                }
+            }
+        }
+
+        for (idx, err) in failed_lanes.into_iter().rev() {
+            let run = active.remove(idx);
+            self.fail_active_run(run, err, intake);
+        }
+        #[cfg(all(test, feature = "device-tests"))]
+        {
+            self.speculative_batch_steps += 1;
+        }
+        Ok(true)
+    }
+
     fn step_single_speculative(&mut self, run: &mut ActiveRun) -> Result<(), GenerationError> {
+        let _ = run.lookup_index.poll_ready();
         if let Some(mut pspec) = run.pending_prefill_spec.take() {
             let expected_seq = pspec
                 .chunk_start
@@ -6208,7 +12301,12 @@ impl InklingResident {
                     .compact_accepted_tree(&mut run.session, &ptc.snapshot, &ptc.accepted_rows)
                     .map_err(map_model_error)?;
             }
-            Self::flush_run_pending_checkpoints(&mut self.prefix_cache, &self.speculator, run);
+            Self::flush_run_pending_checkpoints(
+                &mut self.prefix_cache,
+                &self.speculator,
+                run,
+                false,
+            );
         }
         let context_limit = self.info.context;
         let snap_pos = run.logical_seq_len();
@@ -6235,17 +12333,122 @@ impl InklingResident {
         }
 
         let step_base = run.generated.len() as u64;
+
         let use_tree = spec_tree_enabled()
             && self.model.device().supports_moe_tensor_gemm()
             && self
                 .speculator
                 .as_ref()
                 .is_some_and(|s| s.tree_verify_supported)
-            && run.sampler.is_greedy()
             && run.sampler.can_batch_rows();
 
-        if use_tree && was_synced && max_spec_proposals >= 1 {
+        let use_sampled_chain = !use_tree
+            && !run.sampler.is_greedy()
+            && run.sampler.can_batch_rows()
+            && self.speculator.is_some();
+        if use_sampled_chain && was_synced && max_spec_proposals >= 1 {
             let ptc_opt = run.pending_tree_compaction.take();
+            let p = run.sampler.params();
+            let cfg = dflash2::DraftSampleConfig {
+                temperature: p.temperature,
+                top_k: p.top_k,
+                top_p: p.top_p,
+                min_p: p.min_p,
+                seed: run.sampler.seed(),
+                step_base,
+            };
+            let drafted_chain = if let (Some(spec), Some(lane)) =
+                (&mut self.speculator, &mut run.spec_lane)
+            {
+                spec.draft_single_sampled_chain(
+                    &self.model,
+                    &mut run.session,
+                    ptc_opt,
+                    lane,
+                    run.anchor,
+                    snap_pos as u64,
+                    max_spec_proposals,
+                    cfg,
+                )?
+            } else {
+                if let Some(ptc) = ptc_opt {
+                    self.model
+                        .compact_accepted_tree(&mut run.session, &ptc.snapshot, &ptc.accepted_rows)
+                        .map_err(map_model_error)?;
+                }
+                None
+            };
+            if let Some(chain) = drafted_chain {
+                let chain_tokens = chain.tokens();
+                let w = chain_tokens.len();
+                let spec_steps = to_spec_draft_steps(&chain);
+                let snapshot = run.session.snapshot_for_draft(w);
+                let t_verify = Instant::now();
+                {
+                    let mut batch_lane = [Inkling2BatchLane {
+                        session: &mut run.session,
+                        tokens: &chain_tokens,
+                    }];
+                    let sampler = &mut run.sampler;
+                    self.model
+                        .forward_lanes_with(&mut batch_lane, |enc, logits| {
+                            sampler.encode_spec_reject_rows(enc, logits, 0, &spec_steps, step_base)
+                        })
+                        .map_err(map_model_error)?;
+                }
+                let verify_us = t_verify.elapsed().as_secs_f64() * 1.0e6;
+                #[cfg(test)]
+                {
+                    self.decode_forward_count += 1;
+                }
+                let (outcomes, bonus) = run
+                    .sampler
+                    .read_spec_reject_outcomes(&spec_steps)
+                    .map_err(map_gpu_error)?;
+                let eos_stops = self.effective_eos(run.ignore_eos);
+                let (emitted, keep_inputs) =
+                    resolve_spec_reject_chain(&outcomes, bonus, eos_stops)?;
+                if let Some(spec) = &mut self.speculator {
+                    spec.verify_budget
+                        .observe_step_with_contexts(&[w], &[snap_pos], verify_us);
+                }
+                run.spec_stats
+                    .record_round(false, true, w, emitted.len(), verify_us);
+                if keep_inputs < w {
+                    run.session
+                        .rewind_keep(&snapshot, keep_inputs)
+                        .map_err(map_model_error)?;
+                }
+                if let Some(lane) = &mut run.spec_lane {
+                    lane.defer_commit(0, keep_inputs, snap_pos as u64);
+                }
+                run.queued.extend(emitted);
+                return Ok(());
+            }
+        }
+
+        if use_tree && was_synced && max_spec_proposals >= 1 {
+            if self.try_step_single_speculative_1sync(
+                run,
+                snap_pos,
+                max_spec_proposals,
+                remaining_opt,
+                step_base,
+            )? {
+                return Ok(());
+            }
+            let ptc_opt = run.pending_tree_compaction.take();
+            let sample_cfg = (!run.sampler.is_greedy()).then(|| {
+                let p = run.sampler.params();
+                dflash2::DraftSampleConfig {
+                    temperature: p.temperature,
+                    top_k: p.top_k,
+                    top_p: p.top_p,
+                    min_p: p.min_p,
+                    seed: run.sampler.seed(),
+                    step_base,
+                }
+            });
             let drafted = if let (Some(spec), Some(lane)) =
                 (&mut self.speculator, &mut run.spec_lane)
             {
@@ -6257,9 +12460,11 @@ impl InklingResident {
                     run.anchor,
                     snap_pos as u64,
                     &run.all_tokens,
+                    run.lookup_index.as_ready_or_empty(),
                     max_spec_proposals,
                     remaining_opt,
                     1,
+                    sample_cfg,
                 )?
             } else {
                 if let Some(ptc) = ptc_opt {
@@ -6269,120 +12474,252 @@ impl InklingResident {
                 }
                 None
             };
-            if let Some((scored_opt, tree, new_to_raw)) = drafted {
-                let w = tree.width();
-                let is_linear_tree = tree
-                    .parent
-                    .iter()
-                    .enumerate()
-                    .all(|(idx, &p)| p == idx as i32 - 1);
-                let snapshot = run.session.snapshot_for_draft(w);
-                let t_verify = Instant::now();
-                if is_linear_tree {
-                    let mut batch_lane = [Inkling2BatchLane {
-                        session: &mut run.session,
-                        tokens: &tree.tokens,
-                    }];
-                    let sampler = &mut run.sampler;
-                    self.model
-                        .forward_lanes_with(&mut batch_lane, |enc, logits| {
-                            sampler.encode_draw_rows(enc, logits, 0, w, step_base)
-                        })
-                        .map_err(map_model_error)?;
-                } else {
-                    let mut tree_lane = [Inkling2TreeLane {
-                        session: &mut run.session,
-                        tokens: &tree.tokens,
-                        parent: &tree.parent,
-                    }];
-                    let sampler = &mut run.sampler;
-                    self.model
-                        .forward_trees_with(&mut tree_lane, |enc, logits| {
-                            sampler.encode_draw_rows(enc, logits, 0, w, step_base)
-                        })
-                        .map_err(map_model_error)?;
-                }
-                let verify_us = t_verify.elapsed().as_secs_f64() * 1.0e6;
-                #[cfg(test)]
-                {
-                    self.decode_forward_count += 1;
-                }
-
-                let outcomes = run
-                    .sampler
-                    .read_draw_rows_outcomes(w)
-                    .map_err(map_gpu_error)?;
-                let mut target_next = Vec::with_capacity(w);
-                for (idx, res) in outcomes.into_iter().enumerate() {
-                    match res {
-                        Ok(tok) => target_next.push(tok),
-                        Err(GpuError::NoCandidates) if idx == 0 => {
-                            return Err(GenerationError::NoCandidates);
-                        }
-                        Err(GpuError::NoCandidates) => {
-                            target_next.push(tree.tokens[0]);
-                        }
-                        Err(other) => return Err(map_gpu_error(other)),
+            match drafted {
+                Some(InklingDraftedTree::Stochastic { sampled }) => {
+                    let w = sampled.width();
+                    let is_linear_tree = sampled.is_chain();
+                    let spec_nodes = crate::speculative::to_spec_tree_nodes(&sampled);
+                    let tree_steps: Vec<u64> = sampled
+                        .tree
+                        .depths
+                        .iter()
+                        .map(|&d| step_base + u64::from(d))
+                        .collect();
+                    let snapshot = run.session.snapshot_for_draft(w);
+                    let t_verify = Instant::now();
+                    if is_linear_tree {
+                        let mut batch_lane = [Inkling2BatchLane {
+                            session: &mut run.session,
+                            tokens: &sampled.tree.tokens,
+                        }];
+                        let sampler = &mut run.sampler;
+                        self.model
+                            .forward_lanes_with(&mut batch_lane, |enc, logits| {
+                                sampler.encode_spec_tree_reject_rows(
+                                    enc,
+                                    logits,
+                                    0,
+                                    &spec_nodes,
+                                    &tree_steps,
+                                )
+                            })
+                            .map_err(map_model_error)?;
+                    } else {
+                        let mut tree_lane = [Inkling2TreeLane {
+                            session: &mut run.session,
+                            tokens: &sampled.tree.tokens,
+                            parent: &sampled.tree.parent,
+                        }];
+                        let sampler = &mut run.sampler;
+                        self.model
+                            .forward_trees_with(&mut tree_lane, |enc, logits| {
+                                sampler.encode_spec_tree_reject_rows(
+                                    enc,
+                                    logits,
+                                    0,
+                                    &spec_nodes,
+                                    &tree_steps,
+                                )
+                            })
+                            .map_err(map_model_error)?;
                     }
-                }
-                let ver = verify_tree_greedy_with_stops(
-                    &tree,
-                    &target_next,
-                    StopIds::new(self.effective_eos(run.ignore_eos)),
-                );
-                if let Some(spec) = &mut self.speculator {
-                    spec.verify_budget.observe_step(1, w, verify_us);
-                    if let Some(scored) = &scored_opt {
-                        let labels = scored.collect_labels(
-                            &tree,
-                            &new_to_raw,
-                            &ver.accepted_rows,
-                            &target_next,
-                        );
-                        spec.observe_single_lane_calibration_cycle(&labels);
+                    let verify_us = t_verify.elapsed().as_secs_f64() * 1.0e6;
+                    #[cfg(test)]
+                    {
+                        self.decode_forward_count += 1;
                     }
-                }
 
-                let keep_inputs = ver.accepted_rows.len();
-                let is_contiguous_prefix = ver
-                    .accepted_rows
-                    .iter()
-                    .enumerate()
-                    .all(|(idx, &r)| idx == r);
-                if !is_contiguous_prefix {
-                    run.pending_tree_compaction = Some(PendingTreeCompaction {
-                        snapshot,
-                        accepted_rows: ver.accepted_rows,
-                        capture_row_offset: 0,
-                    });
-                } else if keep_inputs < w {
-                    run.session
-                        .rewind_keep(&snapshot, keep_inputs)
-                        .map_err(map_model_error)?;
+                    let outcomes = run
+                        .sampler
+                        .read_spec_tree_reject_outcomes(&spec_nodes)
+                        .map_err(map_gpu_error)?;
+                    let eos_stops = self.effective_eos(run.ignore_eos);
+                    let walk = crate::speculative::resolve_spec_tree_walk(
+                        &sampled.tree,
+                        &outcomes,
+                        eos_stops,
+                    )?;
+                    run.spec_stats
+                        .record_round(false, true, w, walk.emitted.len(), verify_us);
+                    if let Some(spec) = &mut self.speculator {
+                        spec.verify_budget
+                            .observe_step_with_contexts(&[w], &[snap_pos], verify_us);
+                        let lookup_obs = sampled.collect_lookup_observations(&walk.emitted);
+                        spec.observe_lookup_observations(&lookup_obs);
+                        let mut target_next = vec![0u32; w];
+                        for (&row, &tok) in walk.accepted_rows.iter().zip(walk.emitted.iter()) {
+                            if row < target_next.len() {
+                                target_next[row] = tok;
+                            }
+                        }
+                        let sampled_labels =
+                            sampled.collect_labels(&walk.accepted_rows, &target_next);
+                        if !sampled_labels.is_empty() {
+                            spec.observe_sampled_calibration_cycle(&sampled_labels);
+                        }
+                    }
+
+                    let keep_inputs = walk.accepted_rows.len();
+                    let is_contiguous_prefix = walk
+                        .accepted_rows
+                        .iter()
+                        .enumerate()
+                        .all(|(idx, &r)| idx == r);
+                    if !is_contiguous_prefix {
+                        run.pending_tree_compaction = Some(PendingTreeCompaction {
+                            snapshot,
+                            accepted_rows: walk.accepted_rows,
+                            capture_row_offset: 0,
+                        });
+                    } else if keep_inputs < w {
+                        run.session
+                            .rewind_keep(&snapshot, keep_inputs)
+                            .map_err(map_model_error)?;
+                    }
+                    if let Some(lane) = &mut run.spec_lane {
+                        lane.defer_commit(0, keep_inputs, snap_pos as u64);
+                    }
+                    run.queued.extend(walk.emitted);
+                    return Ok(());
                 }
-                if let Some(lane) = &mut run.spec_lane {
-                    lane.defer_commit(0, keep_inputs, snap_pos as u64);
+                Some(InklingDraftedTree::Greedy {
+                    scored: scored_opt,
+                    tree,
+                    new_to_raw,
+                }) => {
+                    let w = tree.width();
+                    let is_linear_tree = tree
+                        .parent
+                        .iter()
+                        .enumerate()
+                        .all(|(idx, &p)| p == idx as i32 - 1);
+                    let snapshot = run.session.snapshot_for_draft(w);
+                    let t_verify = Instant::now();
+                    if is_linear_tree {
+                        let mut batch_lane = [Inkling2BatchLane {
+                            session: &mut run.session,
+                            tokens: &tree.tokens,
+                        }];
+                        let sampler = &mut run.sampler;
+                        self.model
+                            .forward_lanes_with(&mut batch_lane, |enc, logits| {
+                                sampler.encode_draw_rows(enc, logits, 0, w, step_base)
+                            })
+                            .map_err(map_model_error)?;
+                    } else {
+                        let mut tree_lane = [Inkling2TreeLane {
+                            session: &mut run.session,
+                            tokens: &tree.tokens,
+                            parent: &tree.parent,
+                        }];
+                        let tree_steps: Vec<u64> =
+                            tree.depths.iter().map(|&d| step_base + d as u64).collect();
+                        let sampler = &mut run.sampler;
+                        self.model
+                            .forward_trees_with(&mut tree_lane, |enc, logits| {
+                                sampler.encode_draw_rows_with_steps(enc, logits, 0, &tree_steps)
+                            })
+                            .map_err(map_model_error)?;
+                    }
+                    let verify_us = t_verify.elapsed().as_secs_f64() * 1.0e6;
+                    #[cfg(test)]
+                    {
+                        self.decode_forward_count += 1;
+                    }
+
+                    let outcomes = run
+                        .sampler
+                        .read_draw_rows_outcomes(w)
+                        .map_err(map_gpu_error)?;
+                    let mut target_next = Vec::with_capacity(w);
+                    for (idx, res) in outcomes.into_iter().enumerate() {
+                        match res {
+                            Ok(tok) => target_next.push(tok),
+                            Err(GpuError::NoCandidates) if idx == 0 => {
+                                return Err(GenerationError::NoCandidates);
+                            }
+                            Err(GpuError::NoCandidates) => {
+                                target_next.push(tree.tokens[0]);
+                            }
+                            Err(other) => return Err(map_gpu_error(other)),
+                        }
+                    }
+                    let ver = verify_tree_greedy_with_stops(
+                        &tree,
+                        &target_next,
+                        StopIds::new(self.effective_eos(run.ignore_eos)),
+                    );
+                    run.spec_stats.record_round(
+                        false,
+                        true,
+                        w,
+                        ver.emitted_tokens.len(),
+                        verify_us,
+                    );
+                    if let Some(spec) = &mut self.speculator {
+                        spec.verify_budget
+                            .observe_step_with_contexts(&[w], &[snap_pos], verify_us);
+                        if let Some(scored) = &scored_opt {
+                            let labels = scored.collect_labels(
+                                &tree,
+                                &new_to_raw,
+                                &ver.accepted_rows,
+                                &target_next,
+                            );
+                            spec.observe_single_lane_calibration_cycle(&labels);
+                            let lookup_obs =
+                                scored.collect_lookup_observations(&ver.emitted_tokens, false);
+                            spec.observe_lookup_observations(&lookup_obs);
+                        } else {
+                            spec.observe_lookup_observations(&[]);
+                        }
+                    }
+
+                    let keep_inputs = ver.accepted_rows.len();
+                    let is_contiguous_prefix = ver
+                        .accepted_rows
+                        .iter()
+                        .enumerate()
+                        .all(|(idx, &r)| idx == r);
+                    if !is_contiguous_prefix {
+                        run.pending_tree_compaction = Some(PendingTreeCompaction {
+                            snapshot,
+                            accepted_rows: ver.accepted_rows,
+                            capture_row_offset: 0,
+                        });
+                    } else if keep_inputs < w {
+                        run.session
+                            .rewind_keep(&snapshot, keep_inputs)
+                            .map_err(map_model_error)?;
+                    }
+                    if let Some(lane) = &mut run.spec_lane {
+                        lane.defer_commit(0, keep_inputs, snap_pos as u64);
+                    }
+                    run.queued.extend(ver.emitted_tokens);
+                    return Ok(());
                 }
-                run.queued.extend(ver.emitted_tokens);
-                return Ok(());
+                None => {}
             }
 
             // `draft_single_scored_tree` already flushed any pending compaction + commit and chose 1-row decode:
             let anchor = run.anchor;
             let t_verify = Instant::now();
-            let mut batch_lane = [Inkling2BatchLane {
-                session: &mut run.session,
-                tokens: std::slice::from_ref(&anchor),
-            }];
-            let sampler = &mut run.sampler;
-            self.model
-                .forward_lanes_with(&mut batch_lane, |enc, logits| {
-                    sampler.encode_row(enc, logits, 0, step_base)
-                })
-                .map_err(map_model_error)?;
+            {
+                let mut batch_lane = [Inkling2BatchLane {
+                    session: &mut run.session,
+                    tokens: std::slice::from_ref(&anchor),
+                }];
+                let sampler = &mut run.sampler;
+                self.model
+                    .forward_lanes_with(&mut batch_lane, |enc, logits| {
+                        sampler.encode_row(enc, logits, 0, step_base)
+                    })
+                    .map_err(map_model_error)?;
+            }
             let verify_us = t_verify.elapsed().as_secs_f64() * 1.0e6;
             if let Some(spec) = &mut self.speculator {
-                spec.verify_budget.observe_step(1, 1, verify_us);
+                spec.verify_budget
+                    .observe_step_with_contexts(&[1], &[snap_pos], verify_us);
             }
             #[cfg(test)]
             {
@@ -6413,7 +12750,7 @@ impl InklingResident {
             }
         }
 
-        let use_calibrated_chain = run.sampler.is_greedy()
+        let use_calibrated_chain = run.sampler.can_batch_rows()
             && self
                 .speculator
                 .as_ref()
@@ -6427,6 +12764,7 @@ impl InklingResident {
                         run.anchor,
                         snap_pos as u64,
                         &run.all_tokens,
+                        run.lookup_index.as_ready_or_empty(),
                         max_spec_proposals,
                         remaining_opt,
                     )?
@@ -6437,6 +12775,7 @@ impl InklingResident {
                         run.anchor,
                         snap_pos as u64,
                         &run.all_tokens,
+                        run.lookup_index.as_ready_or_empty(),
                         max_spec_proposals,
                     )?;
                     (toks, Vec::new())
@@ -6455,19 +12794,22 @@ impl InklingResident {
         if proposals.is_empty() {
             let anchor = run.anchor;
             let t_verify = Instant::now();
-            let mut batch_lane = [Inkling2BatchLane {
-                session: &mut run.session,
-                tokens: std::slice::from_ref(&anchor),
-            }];
-            let sampler = &mut run.sampler;
-            self.model
-                .forward_lanes_with(&mut batch_lane, |enc, logits| {
-                    sampler.encode_row(enc, logits, 0, step_base)
-                })
-                .map_err(map_model_error)?;
+            {
+                let mut batch_lane = [Inkling2BatchLane {
+                    session: &mut run.session,
+                    tokens: std::slice::from_ref(&anchor),
+                }];
+                let sampler = &mut run.sampler;
+                self.model
+                    .forward_lanes_with(&mut batch_lane, |enc, logits| {
+                        sampler.encode_row(enc, logits, 0, step_base)
+                    })
+                    .map_err(map_model_error)?;
+            }
             let verify_us = t_verify.elapsed().as_secs_f64() * 1.0e6;
             if let Some(spec) = &mut self.speculator {
-                spec.verify_budget.observe_step(1, 1, verify_us);
+                spec.verify_budget
+                    .observe_step_with_contexts(&[1], &[snap_pos], verify_us);
             }
             #[cfg(test)]
             {
@@ -6509,7 +12851,8 @@ impl InklingResident {
         }
         let verify_us = t_verify.elapsed().as_secs_f64() * 1.0e6;
         if let Some(spec) = &mut self.speculator {
-            spec.verify_budget.observe_step(1, w, verify_us);
+            spec.verify_budget
+                .observe_step_with_contexts(&[w], &[snap_pos], verify_us);
         }
         #[cfg(test)]
         {
@@ -6771,55 +13114,8 @@ impl InklingResident {
 
         let num_lanes = active.len();
         let draftable_count = proposal_rooms.iter().filter(|&&r| r >= 1).count();
-        if draftable_count <= 1 {
-            // Single-draftable-lane case: flush all pending commits in one encoder first.
-            Self::flush_active_pending_commits(
-                &mut self.prefix_cache,
-                &mut self.speculator,
-                &self.model,
-                active,
-            )?;
-        } else {
-            // Multi-lane batched case (`draftable_count >= 2`): flush only prefill-scale
-            // commits and any non-contiguous tree compactions up front, keeping per-step
-            // `lane.pending_commit` slices deferred so `commit_and_draft_*_batch` fuses
-            // all lanes' `capture_projection` + `kv_fused` + DFlash2 draft in ONE CB!
-            let mut taken_ptcs: Vec<(usize, PendingTreeCompaction)> = Vec::new();
-            for (i, run) in active.iter_mut().enumerate() {
-                if run.pending_prefill_spec.is_some() {
-                    Self::flush_run_pending_prefill_spec(&self.model, &self.speculator, run)?;
-                }
-                if run.should_flush_checkpoints_early(&self.speculator) {
-                    Self::flush_run_pending_checkpoints(
-                        &mut self.prefix_cache,
-                        &self.speculator,
-                        run,
-                    );
-                }
-                if let Some(ptc) = run.pending_tree_compaction.take() {
-                    taken_ptcs.push((i, ptc));
-                }
-            }
-            if !taken_ptcs.is_empty() {
-                let mut comps = Vec::with_capacity(taken_ptcs.len());
-                let mut rest: &mut [ActiveRun] = active;
-                let mut prev = 0usize;
-                for (idx, ptc) in &taken_ptcs {
-                    let (_, after_prev) = rest.split_at_mut(*idx - prev);
-                    let (cur, tail) = after_prev.split_first_mut().unwrap();
-                    rest = tail;
-                    prev = *idx + 1;
-                    comps.push(inkling2::Inkling2TreeCompaction {
-                        session: &mut cur.session,
-                        snapshot: &ptc.snapshot,
-                        accepted_rows: &ptc.accepted_rows,
-                        capture_row_offset: ptc.capture_row_offset,
-                    });
-                }
-                self.model
-                    .compact_accepted_trees(&mut comps)
-                    .map_err(map_model_error)?;
-            }
+        for run in active.iter_mut() {
+            let _ = run.lookup_index.poll_ready();
         }
 
         let use_tree = spec_tree_enabled()
@@ -6829,48 +13125,177 @@ impl InklingResident {
                 .as_ref()
                 .is_some_and(|s| s.tree_verify_supported)
             && num_lanes <= metal::nn::loop_ops::MAX_BATCHED_STATE_LANES
-            && active
-                .iter()
-                .all(|r| r.sampler.is_greedy() && r.sampler.can_batch_rows());
+            && active.iter().all(|r| r.sampler.can_batch_rows());
 
         if use_tree {
             let all_remaining: Vec<Option<usize>> = active
                 .iter()
                 .map(|r| r.max_tokens.map(|m| m.saturating_sub(r.generated.len())))
                 .collect();
+            let sample_cfgs: Vec<Option<dflash2::DraftSampleConfig>> = active
+                .iter()
+                .map(|r| {
+                    (!r.sampler.is_greedy()).then(|| {
+                        let p = r.sampler.params();
+                        dflash2::DraftSampleConfig {
+                            temperature: p.temperature,
+                            top_k: p.top_k,
+                            top_p: p.top_p,
+                            min_p: p.min_p,
+                            seed: r.sampler.seed(),
+                            step_base: r.generated.len() as u64,
+                        }
+                    })
+                })
+                .collect();
+
+            if draftable_count == num_lanes
+                && self.try_step_batch_speculative_1sync(
+                    active,
+                    intake,
+                    &proposal_rooms,
+                    &all_remaining,
+                    &sample_cfgs,
+                )?
+            {
+                return Ok(true);
+            }
+
             let drafted_trees = if draftable_count == 1 {
                 let idx = proposal_rooms.iter().position(|&r| r >= 1).unwrap();
+                // Flush prefill-scale commits and any non-draftable lanes' deferred work first,
+                // keeping the single draftable lane's tree compaction + commit fused inside
+                // `draft_single_scored_tree`'s single Metal command buffer.
+                for run in active.iter_mut() {
+                    if run.pending_prefill_spec.is_some() {
+                        Self::flush_run_pending_prefill_spec(&self.model, &self.speculator, run)?;
+                    }
+                    if run.should_flush_checkpoints_early(&self.speculator) {
+                        Self::flush_run_pending_checkpoints(
+                            &mut self.prefix_cache,
+                            &self.speculator,
+                            run,
+                            false,
+                        );
+                    }
+                }
+                let mut other_ptcs: Vec<(usize, PendingTreeCompaction)> = Vec::new();
+                for (i, run) in active.iter_mut().enumerate() {
+                    if i != idx {
+                        if let Some(ptc) = run.pending_tree_compaction.take() {
+                            other_ptcs.push((i, ptc));
+                        }
+                    }
+                }
+                {
+                    let spec = self.speculator.as_mut().expect("checked above");
+                    let mut comps = Vec::with_capacity(other_ptcs.len());
+                    let mut other_lanes: Vec<&mut InklingSpecLane> = Vec::new();
+                    let mut ptc_iter = other_ptcs.iter().peekable();
+                    for (i, run) in active.iter_mut().enumerate() {
+                        if i == idx {
+                            continue;
+                        }
+                        if let Some((_, ptc)) = ptc_iter.next_if(|(p_idx, _)| *p_idx == i) {
+                            comps.push(inkling2::Inkling2TreeCompaction {
+                                session: &mut run.session,
+                                snapshot: &ptc.snapshot,
+                                accepted_rows: &ptc.accepted_rows,
+                                capture_row_offset: ptc.capture_row_offset,
+                            });
+                        }
+                        if let Some(lane) = run.spec_lane.as_mut() {
+                            if lane.pending_commit.is_some() {
+                                other_lanes.push(lane);
+                            }
+                        }
+                    }
+                    if !comps.is_empty() || !other_lanes.is_empty() {
+                        spec.flush_compactions_and_pending_lanes(
+                            &self.model,
+                            &mut comps,
+                            &mut other_lanes,
+                        )?;
+                    }
+                }
                 let run = &mut active[idx];
-                let rpos = run.session.seq_len() as u64;
+                let rpos = run.logical_seq_len() as u64;
+                let ptc_opt = run.pending_tree_compaction.take();
                 let spec = self.speculator.as_mut().expect("checked above");
                 let lane = run.spec_lane.as_mut().expect("checked above");
                 let single = spec.draft_single_scored_tree(
                     &self.model,
                     &mut run.session,
-                    None,
+                    ptc_opt,
                     lane,
                     run.anchor,
                     rpos,
                     &run.all_tokens,
+                    run.lookup_index.as_ready_or_empty(),
                     proposal_rooms[idx],
                     all_remaining[idx],
                     num_lanes,
+                    sample_cfgs[idx],
                 )?;
-                let mut v = vec![None; num_lanes];
+                let mut v: Vec<Option<InklingDraftedTree>> = (0..num_lanes).map(|_| None).collect();
                 v[idx] = single;
                 v
             } else {
+                // Keep per-step tree compactions and deferred drafter commits fused inside
+                // `draft_scored_trees_batch`'s single Metal command buffer.
+                for run in active.iter_mut() {
+                    if run.pending_prefill_spec.is_some() {
+                        Self::flush_run_pending_prefill_spec(&self.model, &self.speculator, run)?;
+                    }
+                    if run.should_flush_checkpoints_early(&self.speculator) {
+                        Self::flush_run_pending_checkpoints(
+                            &mut self.prefix_cache,
+                            &self.speculator,
+                            run,
+                            false,
+                        );
+                    }
+                }
+                let logical_seq_lens: Vec<usize> =
+                    active.iter().map(ActiveRun::logical_seq_len).collect();
+                let taken_ptcs: Vec<Option<PendingTreeCompaction>> = active
+                    .iter_mut()
+                    .map(|r| r.pending_tree_compaction.take())
+                    .collect();
                 let spec = self.speculator.as_mut().expect("checked above");
+                let mut comps = Vec::new();
                 let mut extra_commits = Vec::new();
                 let mut reqs = Vec::with_capacity(draftable_count);
-                for (idx, (run, &room)) in active.iter_mut().zip(proposal_rooms.iter()).enumerate()
+                for (idx, ((run, &room), ptc_opt)) in active
+                    .iter_mut()
+                    .zip(proposal_rooms.iter())
+                    .zip(taken_ptcs.iter())
+                    .enumerate()
                 {
-                    let rpos = run.session.seq_len() as u64;
+                    if let Some(ptc) = ptc_opt {
+                        comps.push(inkling2::Inkling2TreeCompaction {
+                            session: &mut run.session,
+                            snapshot: &ptc.snapshot,
+                            accepted_rows: &ptc.accepted_rows,
+                            capture_row_offset: ptc.capture_row_offset,
+                        });
+                    }
+                    let rpos = logical_seq_lens[idx] as u64;
                     let anchor = run.anchor;
                     let history: &[u32] = &run.all_tokens;
+                    let lookup_index = run.lookup_index.as_ready_or_empty();
                     let lane = run.spec_lane.as_mut().expect("checked above");
                     if room >= 1 {
-                        reqs.push((idx, lane, anchor, rpos, history, room, all_remaining[idx]));
+                        reqs.push((
+                            idx,
+                            lane,
+                            anchor,
+                            rpos,
+                            history,
+                            lookup_index,
+                            room,
+                            all_remaining[idx],
+                        ));
                     } else if let Some(c) = lane.pending_commit.take() {
                         if c.rows > 0 {
                             extra_commits.push(BatchContextCommit {
@@ -6886,10 +13311,12 @@ impl InklingResident {
                 }
                 spec.draft_scored_trees_batch(
                     &self.model,
+                    &mut comps,
                     num_lanes,
                     &mut extra_commits,
                     &mut reqs,
                     &all_remaining,
+                    &sample_cfgs,
                 )?
             };
 
@@ -6900,6 +13327,10 @@ impl InklingResident {
             let mut trees_per_lane = Vec::with_capacity(num_lanes);
             let mut scored_per_lane = Vec::with_capacity(num_lanes);
             let mut maps_per_lane = Vec::with_capacity(num_lanes);
+            let mut sampled_per_lane: Vec<Option<dflash2::SampledDraftTree>> =
+                Vec::with_capacity(num_lanes);
+            let mut spec_nodes_per_lane: Vec<Option<Vec<sampling::SpecTreeNode>>> =
+                Vec::with_capacity(num_lanes);
             let mut lane_offsets = Vec::with_capacity(num_lanes);
             let mut snap_positions = Vec::with_capacity(num_lanes);
             let mut snapshots = Vec::with_capacity(num_lanes);
@@ -6907,12 +13338,29 @@ impl InklingResident {
             let mut total_rows = 0usize;
 
             for (run, item) in active.iter().zip(drafted_trees) {
-                let (sc_opt, tree, map) = match item {
-                    Some((sc, tr, mp)) => (sc, tr, mp),
+                let (sc_opt, tree, map, sampled_opt, spec_nodes_opt) = match item {
+                    Some(InklingDraftedTree::Greedy {
+                        scored,
+                        tree,
+                        new_to_raw,
+                    }) => (scored, tree, new_to_raw, None, None),
+                    Some(InklingDraftedTree::Stochastic { sampled }) => {
+                        let nodes = crate::speculative::to_spec_tree_nodes(&sampled);
+                        let tree = sampled.tree.clone();
+                        (None, tree, Vec::new(), Some(sampled), Some(nodes))
+                    }
+                    None if !run.sampler.is_greedy() => {
+                        let sampled = InklingSpeculator::chain_to_sampled_tree(run.anchor, &[]);
+                        let nodes = crate::speculative::to_spec_tree_nodes(&sampled);
+                        let tree = sampled.tree.clone();
+                        (None, tree, Vec::new(), Some(sampled), Some(nodes))
+                    }
                     None => (
                         None,
                         InklingSpeculator::chain_to_linear_tree(run.anchor, &[]),
                         Vec::new(),
+                        None,
+                        None,
                     ),
                 };
                 let w = tree.width();
@@ -6924,6 +13372,8 @@ impl InklingResident {
                 trees_per_lane.push(tree);
                 scored_per_lane.push(sc_opt);
                 maps_per_lane.push(map);
+                sampled_per_lane.push(sampled_opt);
+                spec_nodes_per_lane.push(spec_nodes_opt);
             }
 
             let all_linear = trees_per_lane.iter().all(|tr| {
@@ -6946,13 +13396,28 @@ impl InklingResident {
                 self.model
                     .forward_lanes_with(&mut batch_lanes, |enc, logits| {
                         for i in 0..num_lanes {
-                            samplers[i].encode_draw_rows(
-                                enc,
-                                logits,
-                                lane_offsets[i],
-                                trees_per_lane[i].width(),
-                                step_bases[i],
-                            )?;
+                            if let Some(ref spec_nodes) = spec_nodes_per_lane[i] {
+                                let tree_steps: Vec<u64> = trees_per_lane[i]
+                                    .depths
+                                    .iter()
+                                    .map(|&d| step_bases[i] + u64::from(d))
+                                    .collect();
+                                samplers[i].encode_spec_tree_reject_rows(
+                                    enc,
+                                    logits,
+                                    lane_offsets[i],
+                                    spec_nodes,
+                                    &tree_steps,
+                                )?;
+                            } else {
+                                samplers[i].encode_draw_rows(
+                                    enc,
+                                    logits,
+                                    lane_offsets[i],
+                                    trees_per_lane[i].width(),
+                                    step_bases[i],
+                                )?;
+                            }
                         }
                         Ok(())
                     })
@@ -6971,13 +13436,27 @@ impl InklingResident {
                 self.model
                     .forward_trees_with(&mut tree_lanes, |enc, logits| {
                         for i in 0..num_lanes {
-                            samplers[i].encode_draw_rows(
-                                enc,
-                                logits,
-                                lane_offsets[i],
-                                trees_per_lane[i].width(),
-                                step_bases[i],
-                            )?;
+                            let tree_steps: Vec<u64> = trees_per_lane[i]
+                                .depths
+                                .iter()
+                                .map(|&d| step_bases[i] + u64::from(d))
+                                .collect();
+                            if let Some(ref spec_nodes) = spec_nodes_per_lane[i] {
+                                samplers[i].encode_spec_tree_reject_rows(
+                                    enc,
+                                    logits,
+                                    lane_offsets[i],
+                                    spec_nodes,
+                                    &tree_steps,
+                                )?;
+                            } else {
+                                samplers[i].encode_draw_rows_with_steps(
+                                    enc,
+                                    logits,
+                                    lane_offsets[i],
+                                    &tree_steps,
+                                )?;
+                            }
                         }
                         Ok(())
                     })
@@ -6985,8 +13464,12 @@ impl InklingResident {
             }
             let verify_us = t_verify.elapsed().as_secs_f64() * 1.0e6;
             if let Some(spec) = &mut self.speculator {
-                spec.verify_budget
-                    .observe_step(num_lanes, total_rows, verify_us);
+                let lane_rows: Vec<usize> = trees_per_lane.iter().map(DraftTree::width).collect();
+                spec.verify_budget.observe_step_with_contexts(
+                    &lane_rows,
+                    &snap_positions,
+                    verify_us,
+                );
             }
             #[cfg(test)]
             {
@@ -6996,9 +13479,52 @@ impl InklingResident {
             let mut accepted_rows_all: Vec<Option<Vec<usize>>> = vec![None; num_lanes];
             let mut emitted_all: Vec<Option<Vec<u32>>> = vec![None; num_lanes];
             let mut all_labels = Vec::new();
+            let mut all_sampled_labels = Vec::new();
+            let mut all_lookup_obs = Vec::new();
             let mut failed_lanes: Vec<(usize, GenerationError)> = Vec::new();
 
             for i in 0..num_lanes {
+                if let Some(ref spec_nodes) = spec_nodes_per_lane[i] {
+                    let outcomes =
+                        match active[i].sampler.read_spec_tree_reject_outcomes(spec_nodes) {
+                            Ok(o) => o,
+                            Err(e) => {
+                                failed_lanes.push((i, map_gpu_error(e)));
+                                continue;
+                            }
+                        };
+                    let eos_stops = self.effective_eos(active[i].ignore_eos);
+                    match crate::speculative::resolve_spec_tree_walk(
+                        &trees_per_lane[i],
+                        &outcomes,
+                        eos_stops,
+                    ) {
+                        Ok(walk) => {
+                            if let Some(sampled) = &sampled_per_lane[i] {
+                                all_lookup_obs
+                                    .extend(sampled.collect_lookup_observations(&walk.emitted));
+                                let mut target_next = vec![0u32; sampled.width()];
+                                for (&row, &tok) in
+                                    walk.accepted_rows.iter().zip(walk.emitted.iter())
+                                {
+                                    if row < target_next.len() {
+                                        target_next[row] = tok;
+                                    }
+                                }
+                                all_sampled_labels.extend(
+                                    sampled.collect_labels(&walk.accepted_rows, &target_next),
+                                );
+                            }
+                            accepted_rows_all[i] = Some(walk.accepted_rows);
+                            emitted_all[i] = Some(walk.emitted);
+                        }
+                        Err(err) => {
+                            failed_lanes.push((i, err));
+                        }
+                    }
+                    continue;
+                }
+
                 let w = trees_per_lane[i].width();
                 let outcomes = match active[i].sampler.read_draw_rows_outcomes(w) {
                     Ok(o) => o,
@@ -7046,15 +13572,21 @@ impl InklingResident {
                         &ver.accepted_rows,
                         &target_next,
                     ));
+                    all_lookup_obs
+                        .extend(sc.collect_lookup_observations(&ver.emitted_tokens, false));
                 }
                 accepted_rows_all[i] = Some(ver.accepted_rows);
                 emitted_all[i] = Some(ver.emitted_tokens);
             }
 
-            if !all_labels.is_empty() {
-                if let Some(spec) = &mut self.speculator {
+            if let Some(spec) = &mut self.speculator {
+                if !all_labels.is_empty() {
                     spec.observe_calibration_cycle(&all_labels);
                 }
+                if !all_sampled_labels.is_empty() {
+                    spec.observe_sampled_calibration_cycle(&all_sampled_labels);
+                }
+                spec.observe_lookup_observations(&all_lookup_obs);
             }
 
             // Defer GPU compaction for lanes that diverged onto a non-contiguous side branch
@@ -7100,8 +13632,227 @@ impl InklingResident {
             return Ok(true);
         }
 
+        if draftable_count <= 1 {
+            Self::flush_active_pending_commits(
+                &mut self.prefix_cache,
+                &mut self.speculator,
+                &self.model,
+                active,
+            )?;
+        } else {
+            let mut taken_ptcs: Vec<(usize, PendingTreeCompaction)> = Vec::new();
+            for (i, run) in active.iter_mut().enumerate() {
+                if run.pending_prefill_spec.is_some() {
+                    Self::flush_run_pending_prefill_spec(&self.model, &self.speculator, run)?;
+                }
+                if run.should_flush_checkpoints_early(&self.speculator) {
+                    Self::flush_run_pending_checkpoints(
+                        &mut self.prefix_cache,
+                        &self.speculator,
+                        run,
+                        false,
+                    );
+                }
+                if let Some(ptc) = run.pending_tree_compaction.take() {
+                    taken_ptcs.push((i, ptc));
+                }
+            }
+            if !taken_ptcs.is_empty() {
+                let mut comps = Vec::with_capacity(taken_ptcs.len());
+                let mut rest: &mut [ActiveRun] = active;
+                let mut prev = 0usize;
+                for (idx, ptc) in &taken_ptcs {
+                    let (_, after_prev) = rest.split_at_mut(*idx - prev);
+                    let (cur, tail) = after_prev.split_first_mut().unwrap();
+                    rest = tail;
+                    prev = *idx + 1;
+                    comps.push(inkling2::Inkling2TreeCompaction {
+                        session: &mut cur.session,
+                        snapshot: &ptc.snapshot,
+                        accepted_rows: &ptc.accepted_rows,
+                        capture_row_offset: ptc.capture_row_offset,
+                    });
+                }
+                self.model
+                    .compact_accepted_trees(&mut comps)
+                    .map_err(map_model_error)?;
+            }
+        }
+
+        // Fallback stochastic chain when `!use_tree` (e.g. `GENIE_SPEC_TREE=0`):
+        let all_sampled_chain = active
+            .iter()
+            .all(|r| !r.sampler.is_greedy() && r.sampler.can_batch_rows());
+        if all_sampled_chain && draftable_count >= 1 {
+            let drafted_chains: Vec<Option<dflash2::SampledDraftChain>> = {
+                let spec = self.speculator.as_mut().expect("checked above");
+                let mut extra_commits = Vec::new();
+                let mut reqs = Vec::with_capacity(draftable_count);
+                for (idx, (run, &room)) in active.iter_mut().zip(proposal_rooms.iter()).enumerate()
+                {
+                    let rpos = run.session.seq_len() as u64;
+                    let anchor = run.anchor;
+                    let p = run.sampler.params();
+                    let cfg = dflash2::DraftSampleConfig {
+                        temperature: p.temperature,
+                        top_k: p.top_k,
+                        top_p: p.top_p,
+                        min_p: p.min_p,
+                        seed: run.sampler.seed(),
+                        step_base: run.generated.len() as u64,
+                    };
+                    let lane = run.spec_lane.as_mut().expect("checked above");
+                    if room >= 1 {
+                        reqs.push((idx, lane, anchor, rpos, room, cfg));
+                    } else if let Some(c) = lane.pending_commit.take() {
+                        if c.rows > 0 {
+                            extra_commits.push(BatchContextCommit {
+                                context: &mut lane.context,
+                                commit: PendingCommitSpec {
+                                    slot_row_offset: c.slot_row_offset,
+                                    rows: c.rows,
+                                    rotary_base: c.rotary_base,
+                                },
+                            });
+                        }
+                    }
+                }
+                spec.draft_sampled_chains_batch(
+                    &self.model,
+                    num_lanes,
+                    &mut extra_commits,
+                    &mut reqs,
+                )?
+            };
+            if drafted_chains.iter().any(Option::is_some) {
+                let mut tokens_per_lane: Vec<Vec<u32>> = Vec::with_capacity(num_lanes);
+                let mut steps_per_lane: Vec<Option<Vec<sampling::SpecDraftStep>>> =
+                    Vec::with_capacity(num_lanes);
+                let mut lane_offsets = Vec::with_capacity(num_lanes);
+                let mut snap_positions = Vec::with_capacity(num_lanes);
+                let mut snapshots = Vec::with_capacity(num_lanes);
+                let mut step_bases = Vec::with_capacity(num_lanes);
+                let mut total_rows = 0usize;
+                for (run, opt_chain) in active.iter().zip(drafted_chains.iter()) {
+                    let (toks, steps_opt) = match opt_chain {
+                        Some(ch) => (ch.tokens(), Some(to_spec_draft_steps(ch))),
+                        None => (vec![run.anchor], None),
+                    };
+                    let w = toks.len();
+                    lane_offsets.push(total_rows);
+                    total_rows += w;
+                    snap_positions.push(run.session.seq_len());
+                    snapshots.push(run.session.snapshot_for_draft(w));
+                    step_bases.push(run.generated.len() as u64);
+                    tokens_per_lane.push(toks);
+                    steps_per_lane.push(steps_opt);
+                }
+                let t_verify = Instant::now();
+                {
+                    let mut batch_lanes = Vec::with_capacity(num_lanes);
+                    let mut samplers = Vec::with_capacity(num_lanes);
+                    for (run, toks) in active.iter_mut().zip(tokens_per_lane.iter()) {
+                        batch_lanes.push(Inkling2BatchLane {
+                            session: &mut run.session,
+                            tokens: toks,
+                        });
+                        samplers.push(&mut run.sampler);
+                    }
+                    self.model
+                        .forward_lanes_with(&mut batch_lanes, |enc, logits| {
+                            for i in 0..num_lanes {
+                                if let Some(steps) = &steps_per_lane[i] {
+                                    samplers[i].encode_spec_reject_rows(
+                                        enc,
+                                        logits,
+                                        lane_offsets[i],
+                                        steps,
+                                        step_bases[i],
+                                    )?;
+                                } else {
+                                    samplers[i].encode_draw_rows(
+                                        enc,
+                                        logits,
+                                        lane_offsets[i],
+                                        1,
+                                        step_bases[i],
+                                    )?;
+                                }
+                            }
+                            Ok(())
+                        })
+                        .map_err(map_model_error)?;
+                }
+                let verify_us = t_verify.elapsed().as_secs_f64() * 1.0e6;
+                if let Some(spec) = &mut self.speculator {
+                    spec.verify_budget
+                        .observe_step(num_lanes, total_rows, verify_us);
+                }
+                #[cfg(test)]
+                {
+                    self.decode_forward_count += 1;
+                }
+                let mut failed_lanes: Vec<(usize, GenerationError)> = Vec::new();
+                let mut snapshots_iter: Vec<Option<inkling2::Inkling2GpuSnapshot>> =
+                    snapshots.into_iter().map(Some).collect();
+                for (i, run) in active.iter_mut().enumerate() {
+                    let w = tokens_per_lane[i].len();
+                    let res: Result<(Vec<u32>, usize), GenerationError> =
+                        if let Some(steps) = &steps_per_lane[i] {
+                            match run.sampler.read_spec_reject_outcomes(steps) {
+                                Ok((outcomes, bonus)) => resolve_spec_reject_chain(
+                                    &outcomes,
+                                    bonus,
+                                    self.effective_eos(run.ignore_eos),
+                                ),
+                                Err(e) => Err(map_gpu_error(e)),
+                            }
+                        } else {
+                            match run.sampler.read_draw_rows_outcomes(1) {
+                                Ok(mut v) => match v.pop() {
+                                    Some(Ok(tok)) => Ok((vec![tok], 1)),
+                                    Some(Err(GpuError::NoCandidates)) | None => {
+                                        Err(GenerationError::NoCandidates)
+                                    }
+                                    Some(Err(e)) => Err(map_gpu_error(e)),
+                                },
+                                Err(e) => Err(map_gpu_error(e)),
+                            }
+                        };
+                    match res {
+                        Ok((emitted, keep_len)) => {
+                            let snap = snapshots_iter[i].take().expect("one snapshot per lane");
+                            if keep_len < w {
+                                run.session
+                                    .rewind_keep(&snap, keep_len)
+                                    .map_err(map_model_error)?;
+                            }
+                            if let Some(slane) = &mut run.spec_lane {
+                                slane.defer_commit(
+                                    lane_offsets[i],
+                                    keep_len,
+                                    snap_positions[i] as u64,
+                                );
+                            }
+                            run.queued.extend(emitted);
+                        }
+                        Err(err) => failed_lanes.push((i, err)),
+                    }
+                }
+                for (idx, err) in failed_lanes.into_iter().rev() {
+                    let run = active.remove(idx);
+                    self.fail_active_run(run, err, intake);
+                }
+                #[cfg(all(test, feature = "device-tests"))]
+                {
+                    self.speculative_batch_steps += 1;
+                }
+                return Ok(true);
+            }
+        }
+
         // 2. Calibrated linear-chain speculative drafting (`VerifyBudget` + `CalibrationTracker`):
-        let use_calibrated_chain = active.iter().all(|r| r.sampler.is_greedy())
+        let use_calibrated_chain = active.iter().all(|r| r.sampler.can_batch_rows())
             && self
                 .speculator
                 .as_ref()
@@ -7137,6 +13888,7 @@ impl InklingResident {
                     run.anchor,
                     rpos,
                     &run.all_tokens,
+                    run.lookup_index.as_ready_or_empty(),
                     proposal_rooms[idx].min(lane_prop_cap),
                     all_remaining[idx],
                 )?;
@@ -7149,6 +13901,7 @@ impl InklingResident {
                     run.anchor,
                     rpos,
                     &run.all_tokens,
+                    run.lookup_index.as_ready_or_empty(),
                     proposal_rooms[idx].min(lane_prop_cap),
                 )?;
             }
@@ -7162,6 +13915,7 @@ impl InklingResident {
                     let rpos = run.session.seq_len() as u64;
                     let anchor = run.anchor;
                     let history: &[u32] = &run.all_tokens;
+                    let lookup_index = run.lookup_index.as_ready_or_empty();
                     let lane = run.spec_lane.as_mut().expect("checked above");
                     if room >= 1 {
                         reqs.push((
@@ -7170,6 +13924,7 @@ impl InklingResident {
                             anchor,
                             rpos,
                             history,
+                            lookup_index,
                             room.min(lane_prop_cap),
                             all_remaining[idx],
                         ));
@@ -7492,11 +14247,12 @@ impl InklingResident {
                     .as_ref()
                     .is_some_and(|l| l.synced_len() == pre_pos);
                 let anchor = run.anchor;
-                let step = run.generated.len() as u64;
+                let eff_gen = run.generated.len();
+                let step = eff_gen as u64;
                 let rem_room = run
                     .max_tokens
-                    .map_or(usize::MAX, |m| m.saturating_sub(run.generated.len()));
-                if run.generated.len() == 1
+                    .map_or(usize::MAX, |m| m.saturating_sub(eff_gen));
+                if eff_gen == 1
                     && rem_room >= 2
                     && pre_pos.saturating_add(2) <= self.info.context
                     && run.chat_adapter.is_some()
@@ -7512,16 +14268,18 @@ impl InklingResident {
                     {
                         let pair = [anchor, think_id];
                         let snap = run.session.snapshot_for_draft(2);
-                        let mut batch_lane = [Inkling2BatchLane {
-                            session: &mut run.session,
-                            tokens: &pair,
-                        }];
-                        let sampler = &mut run.sampler;
-                        self.model
-                            .forward_lanes_with(&mut batch_lane, |enc, logits| {
-                                sampler.encode_draw_rows(enc, logits, 0, 2, step)
-                            })
-                            .map_err(map_model_error)?;
+                        {
+                            let mut batch_lane = [Inkling2BatchLane {
+                                session: &mut run.session,
+                                tokens: &pair,
+                            }];
+                            let sampler = &mut run.sampler;
+                            self.model
+                                .forward_lanes_with(&mut batch_lane, |enc, logits| {
+                                    sampler.encode_draw_rows(enc, logits, 0, 2, step)
+                                })
+                                .map_err(map_model_error)?;
+                        }
                         let mut outcomes = run
                             .sampler
                             .read_draw_rows_outcomes(2)
@@ -7557,16 +14315,18 @@ impl InklingResident {
                         return Ok((d0, None));
                     }
                 }
-                let mut batch_lane = [Inkling2BatchLane {
-                    session: &mut run.session,
-                    tokens: std::slice::from_ref(&anchor),
-                }];
-                let sampler = &mut run.sampler;
-                self.model
-                    .forward_lanes_with(&mut batch_lane, |enc, logits| {
-                        sampler.encode_row(enc, logits, 0, step)
-                    })
-                    .map_err(map_model_error)?;
+                {
+                    let mut batch_lane = [Inkling2BatchLane {
+                        session: &mut run.session,
+                        tokens: std::slice::from_ref(&anchor),
+                    }];
+                    let sampler = &mut run.sampler;
+                    self.model
+                        .forward_lanes_with(&mut batch_lane, |enc, logits| {
+                            sampler.encode_row(enc, logits, 0, step)
+                        })
+                        .map_err(map_model_error)?;
+                }
                 let tok = run.sampler.chosen().map_err(map_gpu_error)?;
                 if let Some(slane) = &mut run.spec_lane {
                     if synced {
@@ -7596,6 +14356,328 @@ impl InklingResident {
             }
         }
         Ok(())
+    }
+
+    fn can_enter_lookahead_decode(
+        &self,
+        active: &[ActiveRun],
+        prefilling: &VecDeque<PrefillTask>,
+        pending: &VecDeque<Job>,
+    ) -> bool {
+        if !self.can_use_full_lookahead()
+            || !prefilling.is_empty()
+            || !pending.is_empty()
+            || active.is_empty()
+        {
+            return false;
+        }
+        if active.len() > 1 && (!decode_batch_enabled() || active.len() > 8) {
+            return false;
+        }
+        if active.len() == 1 {
+            let run = &active[0];
+            let eff_gen = run.generated.len();
+            let rem_room = run
+                .max_tokens
+                .map_or(usize::MAX, |m| m.saturating_sub(eff_gen));
+            let uses_thinking_pair_fast_path = eff_gen == 1
+                && rem_room >= 2
+                && run.session.seq_len().saturating_add(2) <= self.info.context
+                && run.chat_adapter.is_some()
+                && run.job.request.enable_thinking != Some(false)
+                && self.specials.message_model == Some(run.anchor)
+                && run.sampler.is_greedy()
+                && run.sampler.can_batch_rows()
+                && self
+                    .specials
+                    .content_thinking
+                    .is_some_and(|id| !self.eos.contains(&id));
+            if uses_thinking_pair_fast_path {
+                return false;
+            }
+        }
+        let context_limit = self.info.context;
+        active.iter().all(|run| {
+            run.sampler.can_batch_rows()
+                && run.queued.is_empty()
+                && run.pending_prefill_spec.is_none()
+                && run.pending_checkpoints.is_none()
+                && run.spec_lane.is_none()
+                && !run.job.is_cancelled()
+                && run
+                    .max_tokens
+                    .is_none_or(|limit| run.generated.len() < limit)
+                && run.session.seq_len() < context_limit
+                && run
+                    .thinking_budget
+                    .as_ref()
+                    .is_none_or(|tb| !tb.has_pending_close())
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn run_lookahead_decode_lanes(
+        &mut self,
+        active: &mut Vec<ActiveRun>,
+        pending: &mut VecDeque<Job>,
+        intake: &mut Option<&mut ContinuousIntake<'_>>,
+    ) -> Result<(), GenerationError> {
+        enum LookaheadLaneState {
+            Live,
+            TriggerThinkingClose,
+            Finish(FinishReason, Option<String>),
+            Fail(GenerationError),
+        }
+
+        let cap = self.pool_cap();
+        let num_lanes = active.len();
+        let mut cur_slot = 0usize;
+        let anchors: Vec<u32> = active.iter().map(|r| r.anchor).collect();
+        let steps: Vec<u64> = active.iter().map(|r| r.generated.len() as u64).collect();
+
+        let mut pending_cur = {
+            let mut batch_lanes = Vec::with_capacity(num_lanes);
+            let mut samplers = Vec::with_capacity(num_lanes);
+            for (run, anchor_ref) in active.iter_mut().zip(anchors.iter()) {
+                batch_lanes.push(Inkling2BatchLane {
+                    session: &mut run.session,
+                    tokens: std::slice::from_ref(anchor_ref),
+                });
+                samplers.push(&mut run.sampler);
+            }
+            self.model
+                .forward_lanes_slot_deferred(&mut batch_lanes, cur_slot, |enc, logits| {
+                    for (row, sampler) in samplers.iter_mut().enumerate() {
+                        sampler.encode_row_to_slot(enc, logits, row, steps[row], cur_slot)?;
+                    }
+                    Ok(())
+                })
+                .map_err(map_model_error)?
+        };
+        #[cfg(test)]
+        {
+            self.decode_forward_count += 1;
+        }
+
+        loop {
+            let free_slots = cap.saturating_sub(num_lanes + pending.len());
+            if free_slots > 0 {
+                if let Some(i) = intake.as_deref_mut() {
+                    let newly_admitted = i.try_admit(self, free_slots);
+                    pending.extend(newly_admitted);
+                }
+            }
+
+            let context_limit = self.info.context;
+            let can_lookahead = pending.is_empty()
+                && active.iter().all(|run| {
+                    !run.job.is_cancelled()
+                        && run
+                            .max_tokens
+                            .is_none_or(|limit| run.generated.len() + 1 < limit)
+                        && run.session.seq_len().saturating_add(2) <= context_limit
+                        && run
+                            .thinking_budget
+                            .as_ref()
+                            .is_none_or(|tb| !thinking_budget_might_trigger(tb, 1))
+                });
+
+            let next_slot = 1 - cur_slot;
+            let pending_next = if can_lookahead {
+                self.ensure_kv_pool_headroom(num_lanes.saturating_mul(8));
+                let token_bufs: Vec<metal::nn::Buffer> = active
+                    .iter()
+                    .map(|r| r.sampler.chosen_buffer(cur_slot).clone())
+                    .collect();
+                let next_steps: Vec<u64> = active
+                    .iter()
+                    .map(|r| (r.generated.len() + 1) as u64)
+                    .collect();
+                let next_res = if num_lanes == 1 {
+                    let run = &mut active[0];
+                    let sampler = &mut run.sampler;
+                    self.model.forward_single_lane_from_token_buf_deferred(
+                        &mut run.session,
+                        &token_bufs[0],
+                        1,
+                        next_slot,
+                        |enc, logits| sampler.encode_to_slot(enc, logits, next_steps[0], next_slot),
+                    )
+                } else {
+                    let mut sessions = Vec::with_capacity(num_lanes);
+                    let mut samplers = Vec::with_capacity(num_lanes);
+                    for run in active.iter_mut() {
+                        sessions.push(&mut run.session);
+                        samplers.push(&mut run.sampler);
+                    }
+                    self.model.forward_lanes_from_token_bufs_deferred(
+                        &mut sessions,
+                        &token_bufs,
+                        1,
+                        next_slot,
+                        |enc, logits| {
+                            for (row, sampler) in samplers.iter_mut().enumerate() {
+                                sampler.encode_row_to_slot(
+                                    enc,
+                                    logits,
+                                    row,
+                                    next_steps[row],
+                                    next_slot,
+                                )?;
+                            }
+                            Ok(())
+                        },
+                    )
+                };
+                match next_res {
+                    Ok(d) => {
+                        #[cfg(test)]
+                        {
+                            self.decode_forward_count += 1;
+                        }
+                        Some(d)
+                    }
+                    Err(err) => {
+                        let _ = self.model.finish_deferred_lanes(pending_cur, &mut []);
+                        return Err(map_model_error(err));
+                    }
+                }
+            } else {
+                None
+            };
+
+            let wait_cur = {
+                let mut sessions: Vec<&mut Inkling2GpuSession> =
+                    active.iter_mut().map(|r| &mut r.session).collect();
+                self.model.finish_deferred_lanes(pending_cur, &mut sessions)
+            };
+            if let Err(err) = wait_cur {
+                if let Some(pn) = pending_next {
+                    let _ = self.model.finish_deferred_lanes(pn, &mut []);
+                }
+                return Err(map_model_error(err));
+            }
+
+            let mut lane_states = Vec::with_capacity(num_lanes);
+            for run in active.iter_mut() {
+                let st = match run.sampler.chosen_at(cur_slot) {
+                    Err(err) => LookaheadLaneState::Fail(map_gpu_error(err)),
+                    Ok(tok) => {
+                        if run.job.is_cancelled() {
+                            LookaheadLaneState::Finish(FinishReason::Cancelled, None)
+                        } else if !run.ignore_eos && self.eos.contains(&tok) {
+                            LookaheadLaneState::Finish(FinishReason::Eos, None)
+                        } else {
+                            match self.tokenizer.decode_bytes(&[tok]) {
+                                Err(err) => LookaheadLaneState::Fail(GenerationError::Tokenizer(
+                                    err.to_string(),
+                                )),
+                                Ok(piece) => {
+                                    if let Some(adapter) = &mut run.chat_adapter {
+                                        let mut adapted = Vec::new();
+                                        adapter.push_token(tok, &piece, &mut adapted);
+                                        run.text_filter.push_all(&adapted);
+                                    } else {
+                                        run.text_filter.push_all(&piece);
+                                    }
+                                    run.generated.push(tok);
+                                    run.all_tokens.push(tok);
+                                    run.lookup_index.push_token(tok);
+                                    run.sampler.push_history(tok);
+                                    run.anchor = tok;
+
+                                    if let Some(stop) = run.text_filter.take_stopped() {
+                                        LookaheadLaneState::Finish(
+                                            FinishReason::StopString,
+                                            Some(stop),
+                                        )
+                                    } else if run
+                                        .text_filter
+                                        .take_ready()
+                                        .is_some_and(|chunk_text| !run.job.send_chunk(chunk_text))
+                                    {
+                                        LookaheadLaneState::Finish(FinishReason::Cancelled, None)
+                                    } else if run
+                                        .max_tokens
+                                        .is_some_and(|limit| run.generated.len() >= limit)
+                                    {
+                                        LookaheadLaneState::Finish(FinishReason::MaxTokens, None)
+                                    } else if run.thinking_budget.as_mut().is_some_and(|tb| {
+                                        tb.observe_token(tok)
+                                            == crate::thinking::ThinkingStepOutcome::TriggerClose
+                                    }) {
+                                        LookaheadLaneState::TriggerThinkingClose
+                                    } else if run.session.seq_len() >= context_limit {
+                                        LookaheadLaneState::Finish(FinishReason::ContextFull, None)
+                                    } else {
+                                        LookaheadLaneState::Live
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+                lane_states.push(st);
+            }
+
+            let all_live = lane_states
+                .iter()
+                .all(|st| matches!(st, LookaheadLaneState::Live));
+            if all_live && pending.is_empty() {
+                if let Some(pn) = pending_next {
+                    self.enforce_memory_pressure();
+                    pending_cur = pn;
+                    cur_slot = next_slot;
+                    continue;
+                }
+            }
+
+            if let Some(pn) = pending_next {
+                let wait_next = {
+                    let mut selective: Vec<Option<&mut Inkling2GpuSession>> = active
+                        .iter_mut()
+                        .zip(lane_states.iter())
+                        .map(|(r, st)| {
+                            matches!(st, LookaheadLaneState::Live).then_some(&mut r.session)
+                        })
+                        .collect();
+                    self.model
+                        .finish_deferred_lanes_selective(pn, &mut selective)
+                };
+                wait_next.map_err(map_model_error)?;
+
+                for (row, st) in lane_states.iter_mut().enumerate() {
+                    if matches!(st, LookaheadLaneState::Live) {
+                        match active[row].sampler.chosen_at(next_slot) {
+                            Ok(next_tok) => active[row].queued.push_back(next_tok),
+                            Err(err) => *st = LookaheadLaneState::Fail(map_gpu_error(err)),
+                        }
+                    }
+                }
+            }
+
+            let mut any_thinking_close = false;
+            for (row, st) in lane_states.into_iter().enumerate().rev() {
+                match st {
+                    LookaheadLaneState::Live => {}
+                    LookaheadLaneState::TriggerThinkingClose => {
+                        any_thinking_close = true;
+                    }
+                    LookaheadLaneState::Finish(reason, stop) => {
+                        let run = active.remove(row);
+                        self.finish_active_run(run, reason, stop, intake);
+                    }
+                    LookaheadLaneState::Fail(err) => {
+                        let run = active.remove(row);
+                        self.fail_active_run(run, err, intake);
+                    }
+                }
+            }
+            if any_thinking_close {
+                self.inject_pending_thinking_closures(active, intake);
+            }
+            return Ok(());
+        }
     }
 
     fn fail_all_in_flight(
@@ -7730,6 +14812,7 @@ impl InklingResident {
                             &mut self.prefix_cache,
                             &self.speculator,
                             run,
+                            true,
                         );
                     }
                 }
@@ -7755,10 +14838,20 @@ impl InklingResident {
                 job.mark_started();
                 let in_flight =
                     burst_total.max(active.len() + prefilling.len() + pending.len() + 1);
+                let t_admit = Instant::now();
+                let had_active_decode = !active.is_empty();
                 match self.admit_job(job, in_flight, &mut intake) {
                     AdmitOutcome::Settled => {}
                     AdmitOutcome::Prefilling(task) => prefilling.push_back(*task),
                     AdmitOutcome::Active(run) => active.push(*run),
+                }
+                if had_active_decode {
+                    let admit_ms = t_admit.elapsed().as_secs_f64() * 1_000.0;
+                    // Credit expensive prefix-cache/SSD restore latency into decode time
+                    // debt so active decoders run before the newly admitted prefill chunk.
+                    if admit_ms >= 25.0 {
+                        self.time_debt.record_contended_prefill(admit_ms);
+                    }
                 }
             }
 
@@ -7768,30 +14861,31 @@ impl InklingResident {
 
             // 3. Prefill scheduling:
             // - When `active` is empty (no live decode streams yet) and unified memory
-            //   pressure is normal, advance up to `PREFILL_COLD_BLOCK_ROWS` (`1088`) rows
+            //   pressure is normal, advance up to `PREFILL_COLD_BLOCK_ROWS` rows
             //   per pass with balanced tail splitting.
-            // - When `active` is non-empty, cap interleaved prefill passes via the EWMA
-            //   latency tracker (bounded by `PREFILL_BLOCK_ROWS`) so streaming ITL stays
-            //   within target.
-            let uncontended =
-                active.is_empty() && self.memory_guard.level() != MemoryPressureLevel::Critical;
-            let prefill_block_cap = if uncontended {
-                PREFILL_COLD_BLOCK_ROWS
-            } else {
-                self.prefill_latency
-                    .interleaved_chunk_limit(PREFILL_BLOCK_ROWS)
-            };
+            // - When `active` is non-empty, size contended chunks around `150 ms`
+            //   within `[64, 2048]` and hold prefill while `time_debt` owes
+            //   back-to-back decode rounds (`decode_share * prefill_ms`).
+            self.time_debt.drop_if_uncontended(!active.is_empty());
+            let critical_pressure = self.memory_guard.level() == MemoryPressureLevel::Critical;
+            let uncontended = active.is_empty() && !critical_pressure;
+            let hold_prefill_for_decode = !active.is_empty() && self.time_debt.owes_decode();
             let mut max_prefill_passes = if active.is_empty() {
                 prefilling.len()
+            } else if hold_prefill_for_decode {
+                0
             } else {
                 usize::from(!prefilling.is_empty())
             };
             let mut prefill_passes = 0usize;
             while prefill_passes < max_prefill_passes {
+                if uncontended && !active.is_empty() {
+                    break;
+                }
                 let next_idx = if prefilling.len() <= 1 {
                     0
                 } else {
-                    let candidates: Vec<crate::scheduler_policy::PrefillCandidate> = prefilling
+                    let candidates: Vec<SrptPrefillCandidate> = prefilling
                         .iter()
                         .enumerate()
                         .map(|(i, t)| {
@@ -7808,20 +14902,16 @@ impl InklingResident {
                                                 .any(|ts| ts.key.digest == os.key.digest)
                                         })
                                 });
-                            crate::scheduler_policy::PrefillCandidate {
+                            SrptPrefillCandidate {
                                 slot_index: i,
-                                remaining_rows: t.prefill_end.saturating_sub(t.cursor),
-                                enqueued_at: t.enqueued_at,
+                                remaining_prefill_tokens: t.prefill_end.saturating_sub(t.cursor),
+                                submission_order: t.submission_order,
+                                overtaken: t.overtaken,
                                 is_visual_leader,
                             }
                         })
                         .collect();
-                    crate::scheduler_policy::select_next_prefill_slot(
-                        &candidates,
-                        std::time::Instant::now(),
-                        crate::scheduler_policy::DEFAULT_SRPT_AGING_WINDOW,
-                    )
-                    .unwrap_or(0)
+                    select_srpt_prefill_slot(&candidates, MAX_PREFILL_OVERTAKES).unwrap_or(0)
                 };
                 let Some(mut task) = prefilling.remove(next_idx) else {
                     break;
@@ -7841,9 +14931,21 @@ impl InklingResident {
                 }
                 self.try_advance_prefill_task_from_cache(&mut task);
                 prefill_passes += 1;
+                let (task_block_cap, task_balanced) = task_prefill_chunk_budget(
+                    &self.prefill_latency,
+                    uncontended,
+                    critical_pressure,
+                    task.cursor,
+                );
                 let (chunk_end, is_fused_final, has_visual) =
-                    Self::next_prefill_plan(&task, prefill_block_cap, uncontended);
+                    Self::next_prefill_plan(&task, task_block_cap, task_balanced);
                 if has_visual {
+                    task.overtaken = 0;
+                    record_prefill_overtakes(
+                        &mut prefilling,
+                        task.submission_order,
+                        MAX_PREFILL_OVERTAKES,
+                    );
                     self.step_prefill_visual_chunk(
                         task,
                         chunk_end,
@@ -7861,7 +14963,7 @@ impl InklingResident {
                         let page = self.model.page_size().max(1);
                         let base_cursor = task.cursor;
                         let task_max_aligned =
-                            ((task.prefill_end / page) * page).min(base_cursor + prefill_block_cap);
+                            ((task.prefill_end / page) * page).min(base_cursor + task_block_cap);
                         if task_max_aligned >= base_cursor + page {
                             let mut matching_peers = 0usize;
                             let mut shared_end = task_max_aligned;
@@ -7915,6 +15017,12 @@ impl InklingResident {
                                 if active.is_empty() {
                                     max_prefill_passes = max_prefill_passes.saturating_add(1);
                                 }
+                                task.overtaken = 0;
+                                record_prefill_overtakes(
+                                    &mut prefilling,
+                                    task.submission_order,
+                                    MAX_PREFILL_OVERTAKES,
+                                );
                                 self.step_single_prefill_chunk(
                                     task,
                                     shared_end,
@@ -7941,13 +15049,10 @@ impl InklingResident {
                         .checkpoints
                         .get(task.ckpt_idx)
                         .is_some_and(|&d| d > task.cursor && d <= chunk_end);
-                    let pack_cap = if !first_has_ckpt
-                        && packed_rows <= 160
-                        && self.memory_guard.level() != MemoryPressureLevel::Critical
-                    {
+                    let pack_cap = if !first_has_ckpt && packed_rows <= 160 && !critical_pressure {
                         PREFILL_COLD_BLOCK_ROWS
                     } else {
-                        prefill_block_cap
+                        task_block_cap
                     };
                     let mut group = vec![(task, chunk_end, is_fused_final)];
                     if decode_batch_enabled() && !first_has_ckpt && packed_rows < pack_cap {
@@ -7970,8 +15075,14 @@ impl InklingResident {
                                 continue;
                             }
                             self.try_advance_prefill_task_from_cache(&mut next_task);
+                            let (next_block_cap, _) = task_prefill_chunk_budget(
+                                &self.prefill_latency,
+                                false,
+                                critical_pressure,
+                                next_task.cursor,
+                            );
                             let (n_end, n_fused, n_vis) =
-                                Self::next_prefill_plan(&next_task, prefill_block_cap, false);
+                                Self::next_prefill_plan(&next_task, next_block_cap, false);
                             let n_rows = n_end - next_task.cursor;
                             if !n_vis
                                 && (next_task.cached_tokens > 0 || next_task.cursor > 0)
@@ -7983,7 +15094,15 @@ impl InklingResident {
                                 .checkpoints
                                 .get(next_task.ckpt_idx)
                                 .is_some_and(|&d| d > next_task.cursor && d <= n_end);
-                            if !n_vis && !next_has_ckpt && packed_rows + n_rows <= pack_cap {
+                            // Avoid delaying a finishing short prefill with an unfinished
+                            // deep-KV peer's full-context attention scan.
+                            let deep_kv_non_finishing =
+                                is_fused_final && !n_fused && next_task.cursor >= 8_192;
+                            if !n_vis
+                                && !next_has_ckpt
+                                && !deep_kv_non_finishing
+                                && packed_rows + n_rows <= pack_cap
+                            {
                                 packed_rows += n_rows;
                                 group.push((next_task, n_end, n_fused));
                                 if packed_rows == pack_cap {
@@ -7997,13 +15116,26 @@ impl InklingResident {
                             prefilling.push_front(s);
                         }
                     }
+                    let mut youngest_served_order = 0u64;
+                    for (served_task, _, _) in &mut group {
+                        served_task.overtaken = 0;
+                        youngest_served_order =
+                            youngest_served_order.max(served_task.submission_order);
+                    }
+                    record_prefill_overtakes(
+                        &mut prefilling,
+                        youngest_served_order,
+                        MAX_PREFILL_OVERTAKES,
+                    );
                     self.step_prefill_text_group(group, &mut active, &mut prefilling, &mut intake);
                 }
             }
 
             // Settle any newly promoted lane that has `max_tokens == Some(0)`, cancelled,
             // or already emitted Token 0 via fused final prefill.
-            self.drain_and_settle_active(&mut active, &mut intake);
+            if prefill_passes > 0 || active.iter().any(|r| !r.queued.is_empty()) {
+                self.drain_and_settle_active(&mut active, &mut intake);
+            }
             if active.is_empty() {
                 continue;
             }
@@ -8011,27 +15143,33 @@ impl InklingResident {
             self.ensure_kv_pool_headroom(active.len().saturating_mul(8));
 
             // 4. Advance active decode / speculative verification lanes together.
-            let step_outcome: Result<(), GenerationError> =
-                if active.len() == 1 && prefilling.is_empty() && self.speculator.is_some() {
-                    let res = self.step_single_speculative(&mut active[0]);
-                    if let Err(err) = res {
-                        let run = active.remove(0);
-                        self.fail_active_run(run, err, &mut intake);
-                    }
-                    Ok(())
-                } else if active.len() >= 2
-                    && prefilling.is_empty()
-                    && decode_batch_enabled()
-                    && self.speculator.is_some()
-                {
-                    match self.try_step_speculative_batch(&mut active, &mut intake) {
-                        Ok(true) => Ok(()),
-                        Ok(false) => self.step_decode_lanes(&mut active, &mut intake),
-                        Err(err) => Err(err),
-                    }
-                } else {
-                    self.step_decode_lanes(&mut active, &mut intake)
-                };
+            // Keep isolated-`InklingSpecLane` speculation active while concurrent
+            // requests are chunk-prefilling (`step_prefill_*` flushes any active
+            // deferred commits before writing into the shared capture buffer).
+            let decode_t0 = Instant::now();
+            let step_outcome: Result<(), GenerationError> = if active.len() == 1
+                && self.speculator.is_some()
+                && (prefilling.is_empty() || active[0].spec_lane.is_some())
+            {
+                let res = self.step_single_speculative(&mut active[0]);
+                if let Err(err) = res {
+                    let run = active.remove(0);
+                    self.fail_active_run(run, err, &mut intake);
+                }
+                Ok(())
+            } else if active.len() >= 2 && decode_batch_enabled() && self.speculator.is_some() {
+                match self.try_step_speculative_batch(&mut active, &mut intake) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => self.step_decode_lanes(&mut active, &mut intake),
+                    Err(err) => Err(err),
+                }
+            } else if self.can_enter_lookahead_decode(&active, &prefilling, &pending) {
+                self.run_lookahead_decode_lanes(&mut active, &mut pending, &mut intake)
+            } else {
+                self.step_decode_lanes(&mut active, &mut intake)
+            };
+            self.time_debt
+                .record_decode_round(decode_t0.elapsed().as_secs_f64() * 1000.0);
 
             if let Err(err) = step_outcome {
                 self.fail_all_in_flight(
@@ -8045,16 +15183,29 @@ impl InklingResident {
             }
 
             self.drain_and_settle_active(&mut active, &mut intake);
+            self.time_debt.drop_if_uncontended(!active.is_empty());
         }
+        self.maybe_save_expert_hotset(false);
     }
 
     fn enforce_memory_pressure(&mut self) {
+        let had_prior_warn = self.memory_guard.has_prior_warn_shed();
         match self.memory_guard.enforce(None) {
             None => {}
             Some(crate::memory_guard::ShedAction::TrimWarn(_)) => {
                 if let Some(cache) = &mut self.prefix_cache {
-                    if cache.stats().live_bytes > (cache.hot_bytes / 2) as u64 {
-                        cache.evict_fraction(0.25);
+                    let live_before = cache.stats().live_bytes;
+                    let floor = (cache.hot_bytes as f64
+                        * crate::memory_guard::WARN_LIVE_FLOOR_FRACTION)
+                        as u64;
+                    if !had_prior_warn || live_before > floor {
+                        let rep = cache.evict_warn_bytes(crate::memory_guard::WARN_MAX_SHED_BYTES);
+                        if rep.evicted > 0 {
+                            eprintln!(
+                                "genie: inkling cache: enforce_memory_pressure trigger=TrimWarn role=warn_shed evicted={} live_bytes={live_before}->{} budget_bytes={} floor_bytes={floor}",
+                                rep.evicted, rep.live_bytes, cache.hot_bytes
+                            );
+                        }
                     }
                 }
                 self.free_sessions.truncate(4);
@@ -8063,7 +15214,19 @@ impl InklingResident {
             }
             Some(crate::memory_guard::ShedAction::ClearCritical(_)) => {
                 if let Some(cache) = &mut self.prefix_cache {
-                    cache.evict_fraction(1.0);
+                    let live_before = cache.stats().live_bytes;
+                    let leaf_depths: Vec<usize> = cache
+                        .live_leaf_indices()
+                        .into_iter()
+                        .map(|i| cache.tracked_entries[i].key_tokens.len())
+                        .collect();
+                    let rep = cache.evict_fraction(1.0);
+                    if rep.evicted > 0 || live_before > 0 {
+                        eprintln!(
+                            "genie: inkling cache: enforce_memory_pressure trigger=ClearCritical role=all_evictable evicted={} depths={leaf_depths:?} live_bytes={live_before}->{} budget_bytes={}",
+                            rep.evicted, rep.live_bytes, cache.hot_bytes
+                        );
+                    }
                 }
                 self.visual_feature_cache.evict_fraction(1.0);
                 self.prepared_image_cache.borrow_mut().evict_fraction(1.0);
@@ -8073,6 +15236,12 @@ impl InklingResident {
                 let _ = self.model.trim_workspace(PREFILL_BLOCK_ROWS);
             }
         }
+    }
+}
+
+impl Drop for InklingResident {
+    fn drop(&mut self) {
+        self.maybe_save_expert_hotset(true);
     }
 }
 
@@ -9707,10 +16876,10 @@ mod tests {
         let cfg = PrefixCacheConfig {
             page_size: 32,
             gdn_chunk: 1,
-            hot_bytes: 16 * 1024 * 1024 * 1024,
+            hot_bytes: 32 * 1024 * 1024 * 1024,
             ttl_ms: 60_000,
-            admission_total_bytes: 16 * 1024 * 1024 * 1024,
-            admission_session_bytes: 16 * 1024 * 1024 * 1024,
+            admission_total_bytes: 32 * 1024 * 1024 * 1024,
+            admission_session_bytes: 32 * 1024 * 1024 * 1024,
             salt: "rss-cap".to_string(),
             cold_dir: None,
             cold_disk_quota: None,
@@ -9725,6 +16894,458 @@ mod tests {
         };
         let small = super::InklingPrefixCache::new(&small_cfg);
         assert_eq!(small.hot_bytes, 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn inkling_cold_page_payload_roundtrip() {
+        use super::InklingColdPagePayload;
+
+        let global: Vec<u8> = (0..128u8)
+            .map(|i| i.wrapping_mul(3).wrapping_add(7))
+            .collect();
+        let local: Vec<u8> = (0..64u8)
+            .map(|i| i.wrapping_mul(5).wrapping_add(11))
+            .collect();
+
+        let both = InklingColdPagePayload {
+            global: Some(&global),
+            local: Some(&local),
+        };
+        let encoded_both = both.to_bytes().expect("encodes dual-pool payload");
+        let decoded_both =
+            InklingColdPagePayload::from_bytes(&encoded_both).expect("decodes dual-pool payload");
+        assert_eq!(decoded_both, both);
+
+        let global_only = InklingColdPagePayload {
+            global: Some(&global),
+            local: None,
+        };
+        let encoded_global = global_only.to_bytes().expect("encodes global-only payload");
+        let decoded_global = InklingColdPagePayload::from_bytes(&encoded_global)
+            .expect("decodes global-only payload");
+        assert_eq!(decoded_global, global_only);
+
+        let empty_present = InklingColdPagePayload {
+            global: Some(&[]),
+            local: Some(&[]),
+        };
+        let encoded_empty = empty_present.to_bytes().expect("encodes empty slices");
+        let decoded_empty =
+            InklingColdPagePayload::from_bytes(&encoded_empty).expect("decodes empty slices");
+        assert_eq!(decoded_empty, empty_present);
+    }
+
+    #[test]
+    fn inkling_cold_page_payload_rejects_corrupt_inputs() {
+        use super::{InklingColdPageError, InklingColdPagePayload};
+
+        assert_eq!(
+            InklingColdPagePayload::from_bytes(&[0u8; 10]),
+            Err(InklingColdPageError::TruncatedHeader { len: 10 })
+        );
+
+        let valid = InklingColdPagePayload {
+            global: Some(&[1, 2, 3, 4]),
+            local: Some(&[5, 6]),
+        }
+        .to_bytes()
+        .expect("encodes valid payload");
+
+        let mut bad_magic = valid.clone();
+        bad_magic[0] ^= 0xFF;
+        assert_eq!(
+            InklingColdPagePayload::from_bytes(&bad_magic),
+            Err(InklingColdPageError::InvalidMagic)
+        );
+
+        let mut bad_version = valid.clone();
+        bad_version[4..8].copy_from_slice(&99u32.to_le_bytes());
+        assert_eq!(
+            InklingColdPagePayload::from_bytes(&bad_version),
+            Err(InklingColdPageError::UnsupportedVersion { found: 99 })
+        );
+
+        let mut bad_flags = valid.clone();
+        bad_flags[8] |= 0x80;
+        assert_eq!(
+            InklingColdPagePayload::from_bytes(&bad_flags),
+            Err(InklingColdPageError::InvalidFlags {
+                flags: bad_flags[8]
+            })
+        );
+
+        let mut bad_reserved = valid.clone();
+        bad_reserved[10] = 1;
+        assert_eq!(
+            InklingColdPagePayload::from_bytes(&bad_reserved),
+            Err(InklingColdPageError::NonZeroReserved)
+        );
+
+        let mut absent_with_len = valid.clone();
+        absent_with_len[8] = super::COLD_PAGE_FLAG_HAS_GLOBAL; // clear local flag, local_len still 2
+        assert_eq!(
+            InklingColdPagePayload::from_bytes(&absent_with_len),
+            Err(InklingColdPageError::UnexpectedLengthForAbsent {
+                kind: "local",
+                len: 2,
+            })
+        );
+
+        let truncated = &valid[..valid.len() - 1];
+        assert!(matches!(
+            InklingColdPagePayload::from_bytes(truncated),
+            Err(InklingColdPageError::LengthMismatch { .. })
+        ));
+
+        let mut trailing = valid.clone();
+        trailing.push(0xAA);
+        assert!(matches!(
+            InklingColdPagePayload::from_bytes(&trailing),
+            Err(InklingColdPageError::LengthMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn inkling_cold_tier_namespace_scoping_isolates_facts_and_prompts() {
+        let base =
+            std::env::temp_dir().join(format!("genie-inkling-cold-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let make_cfg = |page_size: usize, salt: &str| PrefixCacheConfig {
+            page_size,
+            gdn_chunk: 1,
+            hot_bytes: 32 * 1024 * 1024,
+            ttl_ms: 60_000,
+            admission_total_bytes: 64 * 1024 * 1024,
+            admission_session_bytes: 64 * 1024 * 1024,
+            salt: salt.to_string(),
+            cold_dir: Some(base.clone()),
+            cold_disk_quota: Some(16 * 1024 * 1024),
+        };
+        let open_root = |page_size: usize,
+                         salt: &str,
+                         sw: usize,
+                         kv: KvFormat,
+                         model: &str,
+                         weights: &str|
+         -> PathBuf {
+            let cfg = make_cfg(page_size, salt);
+            let mut cache = super::InklingPrefixCache::new(&cfg).with_model_facts(
+                sw,
+                kv,
+                model.to_string(),
+                weights.to_string(),
+            );
+            cache.open_cold(&cfg, false).expect("opens cold tier");
+            let root = cache.cold_root().expect("cold root present").to_path_buf();
+            assert!(root.starts_with(&base));
+            assert_ne!(root, base);
+            cache.shutdown_cold();
+            root
+        };
+
+        let r_base = open_root(32, "s1", 1024, KvFormat::Bf16, "inkling2/4/2", "w1");
+        let r_same = open_root(32, "s1", 1024, KvFormat::Bf16, "inkling2/4/2", "w1");
+        assert_eq!(r_base, r_same, "identical facts must reopen same cold root");
+
+        let r_model = open_root(32, "s1", 1024, KvFormat::Bf16, "inkling2/8/2", "w1");
+        let r_weights = open_root(32, "s1", 1024, KvFormat::Bf16, "inkling2/4/2", "w2");
+        let r_kv = open_root(32, "s1", 1024, KvFormat::Int8, "inkling2/4/2", "w1");
+        let r_sw = open_root(32, "s1", 2048, KvFormat::Bf16, "inkling2/4/2", "w1");
+        let r_page = open_root(64, "s1", 1024, KvFormat::Bf16, "inkling2/4/2", "w1");
+        let r_salt = open_root(32, "s2", 1024, KvFormat::Bf16, "inkling2/4/2", "w1");
+
+        let unique: std::collections::HashSet<PathBuf> =
+            [r_base, r_model, r_weights, r_kv, r_sw, r_page, r_salt]
+                .into_iter()
+                .collect();
+        assert_eq!(
+            unique.len(),
+            7,
+            "model, weights, kv_format, sliding_window, page_size, and salt must isolate cold roots"
+        );
+
+        let cfg = make_cfg(32, "s1");
+        let cache = super::InklingPrefixCache::new(&cfg).with_model_facts(
+            1024,
+            KvFormat::Bf16,
+            "inkling2/4/2".to_string(),
+            "w1".to_string(),
+        );
+        let prompt_a1: Vec<u32> = (0..cache::cold::MIN_RESTORE_TOKENS as u32).collect();
+        let mut prompt_a2 = prompt_a1.clone();
+        prompt_a2.extend_from_slice(&[999, 1000]);
+        let prompt_b: Vec<u32> = (100..(100 + cache::cold::MIN_RESTORE_TOKENS as u32)).collect();
+        assert_eq!(
+            cache.cold_namespace(false, &prompt_a1),
+            cache.cold_namespace(false, &prompt_a2),
+            "shared 2048-token prefix must land in the same cold bucket"
+        );
+        assert_ne!(
+            cache.cold_namespace(false, &prompt_a1),
+            cache.cold_namespace(false, &prompt_b),
+            "distinct 2048-token prefixes must land in disjoint cold buckets"
+        );
+        assert_ne!(
+            cache.cold_namespace(false, &prompt_a1),
+            cache.cold_namespace(true, &prompt_a1),
+            "drafter and non-drafter namespaces must be disjoint"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inkling_cold_tier_off_and_optional_fallback() {
+        let base =
+            std::env::temp_dir().join(format!("genie-inkling-cold-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Cold disabled (`cold_dir: None`) must not create any directory.
+        let off_cfg = PrefixCacheConfig {
+            page_size: 32,
+            gdn_chunk: 1,
+            hot_bytes: 32 * 1024 * 1024,
+            ttl_ms: 60_000,
+            admission_total_bytes: 64 * 1024 * 1024,
+            admission_session_bytes: 64 * 1024 * 1024,
+            salt: "cold-off".to_string(),
+            cold_dir: None,
+            cold_disk_quota: None,
+        };
+        let mut off_cache = super::InklingPrefixCache::new(&off_cfg);
+        off_cache
+            .open_cold(&off_cfg, false)
+            .expect("cold-off succeeds");
+        assert!(off_cache.cold_root().is_none());
+        assert!(!base.exists());
+
+        // Quota without cold_dir and zero quota must be rejected.
+        let mut bad_quota = off_cfg.clone();
+        bad_quota.cold_disk_quota = Some(1024);
+        assert!(off_cache.open_cold(&bad_quota, true).is_err());
+
+        let mut zero_quota = off_cfg.clone();
+        zero_quota.cold_dir = Some(base.join("dir"));
+        zero_quota.cold_disk_quota = Some(0);
+        assert!(off_cache.open_cold(&zero_quota, true).is_err());
+
+        // Unopenable cold_dir (parent is a regular file): optional falls back, explicit errors.
+        std::fs::create_dir_all(&base).unwrap();
+        let blocker_file = base.join("not-a-dir");
+        std::fs::write(&blocker_file, b"file").unwrap();
+        let invalid_dir = blocker_file.join("cold");
+        let invalid_cfg = PrefixCacheConfig {
+            cold_dir: Some(invalid_dir),
+            cold_disk_quota: Some(1024 * 1024),
+            ..off_cfg
+        };
+        let mut explicit_cache = super::InklingPrefixCache::new(&invalid_cfg);
+        assert!(
+            explicit_cache.open_cold(&invalid_cfg, false).is_err(),
+            "explicit cold_dir failure must return error"
+        );
+
+        let mut optional_cache = super::InklingPrefixCache::new(&invalid_cfg);
+        optional_cache
+            .open_cold(&invalid_cfg, true)
+            .expect("optional default cold_dir failure must fall back cleanly to RAM-only");
+        assert!(optional_cache.cold_root().is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn inkling_cold_tier_expert_hotset_gating_and_prewarm_parity() {
+        use crate::config::{EngineOpenOptions, ExpertResidencyPolicy};
+        use crate::engine::{Job, Resident};
+        use crate::memory_guard::{MemoryPressureLevel, MemoryPressureSource};
+        use crate::stream::{Cancel, EventQueue};
+        use inkling2::model::{
+            ExpertHotsetProfile, LayerHotset, EXPERT_HOTSET_FILENAME, EXPERT_HOTSET_VERSION,
+        };
+        use std::sync::Arc;
+
+        struct NormalPressure;
+        impl MemoryPressureSource for NormalPressure {
+            fn level(&self) -> MemoryPressureLevel {
+                MemoryPressureLevel::Normal
+            }
+        }
+
+        let _gpu_guard = INKLING_GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let (model_dir, _draft_dir) = write_synthetic_inkling_and_dflash("hotset-gate");
+        let base_dir = model_dir.parent().unwrap().to_path_buf();
+        let cold_dir = base_dir.join("cold");
+
+        let greedy_req = || {
+            let mut req = GenerationRequest::from_user("hello hotset world");
+            req.max_tokens = Some(6);
+            req.sampling = SamplingOverrides {
+                temperature: Some(0.0),
+                ..SamplingOverrides::default()
+            };
+            req
+        };
+
+        let run_greedy_text = |resident: &mut super::InklingResident| -> String {
+            let cancel = Cancel::new();
+            let events = Arc::new(EventQueue::new(32, cancel.clone()));
+            let stream = crate::Stream::new(Arc::clone(&events), cancel.clone());
+            let job = Job {
+                request: greedy_req(),
+                events,
+                cancel,
+            };
+            resident.run(job);
+            let (out, _outcome) = collect_stream(stream);
+            out
+        };
+
+        let prefix_with_cold = PrefixCacheConfig {
+            page_size: 8,
+            gdn_chunk: 1,
+            hot_bytes: 32 * 1024 * 1024,
+            ttl_ms: 60_000,
+            admission_total_bytes: 64 * 1024 * 1024,
+            admission_session_bytes: 64 * 1024 * 1024,
+            salt: "hotset-gate".to_string(),
+            cold_dir: Some(cold_dir.clone()),
+            cold_disk_quota: Some(16 * 1024 * 1024),
+        };
+        let prefix_no_cold = PrefixCacheConfig {
+            cold_dir: None,
+            cold_disk_quota: None,
+            ..prefix_with_cold.clone()
+        };
+
+        let make_cfg = |prefix_cache: PrefixCacheConfig| EngineConfig {
+            context: 64,
+            queue_capacity: 8,
+            max_concurrency: 1,
+            ignore_model_generation_config: true,
+            overrides: SamplingOverrides {
+                temperature: Some(0.0),
+                ..Default::default()
+            },
+            prefix_cache: Some(prefix_cache),
+            speculative: None,
+            disable_ane_accelerate: true,
+            kv_format: KvFormat::Fp32,
+            kv_pool_bytes: None,
+            activation_format: ActivationFormat::Fp32,
+            gpu_keepalive: false,
+        };
+
+        // 1. FullResident + cold_dir=Some(...) must keep expert_hotset=None and NEVER create expert-hotset.json.
+        let full_cfg = make_cfg(prefix_with_cold);
+        let (full_text, scoped_cold_root, weights_digest) = {
+            let mut resident = super::load_inkling_resident_with_options(
+                &model_dir,
+                &full_cfg,
+                Arc::new(NormalPressure),
+                EngineOpenOptions::default(),
+            )
+            .unwrap();
+            assert!(!resident.model.is_expert_streamed());
+            assert!(
+                resident.expert_hotset.is_none(),
+                "FullResident must disable expert hotset persistence"
+            );
+            let root = resident
+                .prefix_cache
+                .as_ref()
+                .and_then(|c| c.cold_root().map(Path::to_path_buf))
+                .expect("cold root present");
+            let digest = resident
+                .prefix_cache
+                .as_ref()
+                .map(|c| c.weights_key.clone())
+                .unwrap();
+            let text = run_greedy_text(&mut resident);
+            (text, root, digest)
+        };
+        assert!(
+            !scoped_cold_root.join(EXPERT_HOTSET_FILENAME).exists(),
+            "FullResident must never create expert-hotset.json"
+        );
+
+        // Compute synthetic streamed byte cap (2 slots/layer < 4 experts/layer -> Streamed).
+        let weights = inkling2::Inkling2Weights::open(&model_dir).unwrap();
+        let total_expert_bytes = weights.total_routed_expert_bytes().unwrap();
+        let streamed_cap = total_expert_bytes / 2;
+
+        // 2. Streamed + cold_dir=None must keep expert_hotset=None and NEVER create expert-hotset.json.
+        let no_cold_cfg = make_cfg(prefix_no_cold);
+        {
+            let mut resident = super::load_inkling_resident_with_options(
+                &model_dir,
+                &no_cold_cfg,
+                Arc::new(NormalPressure),
+                EngineOpenOptions::default()
+                    .with_expert_residency(ExpertResidencyPolicy::CappedBytes(streamed_cap)),
+            )
+            .unwrap();
+            assert!(resident.model.is_expert_streamed());
+            assert!(
+                resident.expert_hotset.is_none(),
+                "cold_dir=None must disable expert hotset persistence"
+            );
+            let text = run_greedy_text(&mut resident);
+            assert_eq!(
+                text, full_text,
+                "Streamed without cold_dir must match FullResident"
+            );
+        }
+        assert!(
+            !scoped_cold_root.join(EXPERT_HOTSET_FILENAME).exists(),
+            "cold_dir=None must never create expert-hotset.json"
+        );
+
+        // 3. Streamed + cold_dir=Some(...) loads validated expert-hotset.json on startup,
+        //    prewarms Probation slots, and produces 100.0% bit-exact greedy parity vs FullResident.
+        let hotset_path = scoped_cold_root.join(EXPERT_HOTSET_FILENAME);
+        let seeded_profile = ExpertHotsetProfile {
+            version: EXPERT_HOTSET_VERSION,
+            weights_digest,
+            num_layers: 4,
+            num_experts: 4,
+            layers: (0..4)
+                .map(|layer| LayerHotset {
+                    layer,
+                    hot_experts: vec![0, 1],
+                })
+                .collect(),
+        };
+        seeded_profile.save_atomic(&hotset_path).unwrap();
+
+        {
+            let mut resident = super::load_inkling_resident_with_options(
+                &model_dir,
+                &full_cfg,
+                Arc::new(NormalPressure),
+                EngineOpenOptions::default()
+                    .with_expert_residency(ExpertResidencyPolicy::CappedBytes(streamed_cap)),
+            )
+            .unwrap();
+            assert!(resident.model.is_expert_streamed());
+            assert_eq!(
+                resident.expert_hotset.as_ref().map(|s| s.path()),
+                Some(hotset_path.as_path())
+            );
+            let prewarmed_text = run_greedy_text(&mut resident);
+            assert_eq!(
+                prewarmed_text, full_text,
+                "Streamed resident prewarmed from expert-hotset.json must match FullResident bit-exactly"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 
     #[cfg(feature = "device-tests")]
@@ -9917,12 +17538,11 @@ mod tests {
 
     #[cfg(feature = "device-tests")]
     #[test]
-    fn inkling2_splash_config_int8_kv_and_int8_activations_match_dflash2_greedy_with_prefix_cache()
-    {
+    fn inkling2_int8_kv_and_int8_activations_match_dflash2_greedy_with_prefix_cache() {
         let _gpu_guard = INKLING_GPU_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let (model_dir, draft_dir) = write_synthetic_inkling_and_dflash("splash-int8");
+        let (model_dir, draft_dir) = write_synthetic_inkling_and_dflash("int8-kv-act");
         let base_dir = model_dir.parent().unwrap().to_path_buf();
 
         let prefix_cfg = PrefixCacheConfig {
@@ -9932,7 +17552,7 @@ mod tests {
             ttl_ms: 60_000,
             admission_total_bytes: 64 * 1024 * 1024,
             admission_session_bytes: 64 * 1024 * 1024,
-            salt: "splash-int8".to_string(),
+            salt: "int8-kv-act".to_string(),
             cold_dir: None,
             cold_disk_quota: None,
         };
@@ -10008,6 +17628,3324 @@ mod tests {
         assert_eq!(spec_text_2, base_text);
 
         spec_engine.shutdown();
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn inkling2_async_decode_full_matches_sync_plain_batched_speculative_and_stop_strings() {
+        use std::sync::Arc;
+
+        use crate::engine::{Job, Resident};
+        use crate::memory_guard::MacOsMemoryPressure;
+        use crate::resident::AsyncDecodeMode;
+        use crate::stream::{Cancel, EventQueue, Outcome, Stream};
+
+        let _gpu_guard = INKLING_GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (model_dir, draft_dir) = write_synthetic_inkling_and_dflash("async-full-parity");
+        let base_dir = model_dir.parent().unwrap().to_path_buf();
+
+        let make_job = |req: GenerationRequest| -> (Job, Stream) {
+            let cancel = Cancel::new();
+            let events = Arc::new(EventQueue::new(64, cancel.clone()));
+            let stream = Stream::new(Arc::clone(&events), cancel.clone());
+            (
+                Job {
+                    request: req,
+                    events,
+                    cancel,
+                },
+                stream,
+            )
+        };
+        let drain_stream = |stream: Stream| -> (String, Outcome) {
+            let mut text = String::new();
+            while let Some(ev) = stream.next_event() {
+                match ev {
+                    StreamEvent::Chunk { text: piece } => text.push_str(&piece),
+                    StreamEvent::Done(out) => return (text, out),
+                    StreamEvent::Failed(err) => panic!("generation failed: {err}"),
+                }
+            }
+            panic!("stream ended without Done");
+        };
+        let make_req = |prompt: &str, max_tokens: u32, stop: Option<Vec<String>>| {
+            let mut r = GenerationRequest::from_prompt(prompt);
+            r.max_tokens = Some(max_tokens);
+            r.sampling.temperature = Some(0.0);
+            r.stop = stop;
+            r
+        };
+        let assert_eq_res = |lhs: &(String, Outcome), rhs: &(String, Outcome), ctx: &str| {
+            assert_eq!(lhs.0, rhs.0, "{ctx}: text mismatch");
+            assert_eq!(
+                lhs.1.finish_reason, rhs.1.finish_reason,
+                "{ctx}: finish_reason mismatch"
+            );
+            assert_eq!(
+                lhs.1.prompt_tokens, rhs.1.prompt_tokens,
+                "{ctx}: prompt_tokens mismatch"
+            );
+            assert_eq!(
+                lhs.1.generated_tokens, rhs.1.generated_tokens,
+                "{ctx}: generated_tokens mismatch"
+            );
+            assert_eq!(
+                lhs.1.stop_string, rhs.1.stop_string,
+                "{ctx}: stop_string mismatch"
+            );
+        };
+
+        let plain_cfg = EngineConfig {
+            context: 128,
+            queue_capacity: 8,
+            max_concurrency: 4,
+            ignore_model_generation_config: true,
+            overrides: SamplingOverrides {
+                temperature: Some(0.0),
+                ..Default::default()
+            },
+            prefix_cache: None,
+            speculative: None,
+            disable_ane_accelerate: true,
+            kv_format: KvFormat::Bf16,
+            kv_pool_bytes: None,
+            activation_format: ActivationFormat::Bf16,
+            gpu_keepalive: false,
+        };
+        let mut plain_res = super::load_inkling_resident(
+            &model_dir,
+            &plain_cfg,
+            Arc::new(MacOsMemoryPressure::default()),
+        )
+        .expect("open plain InklingResident");
+
+        // 1. Single-lane greedy & exact forward count (zero extra tail forwards):
+        plain_res.async_decode = AsyncDecodeMode::Sync;
+        super::TEST_EMITTED_TOKENS.lock().unwrap().clear();
+        let before_gs = plain_res.decode_forwards();
+        let (j_gs, s_gs) = make_job(make_req("abcdefghij", 12, None));
+        plain_res.run(j_gs);
+        let fwd_gs = plain_res.decode_forwards() - before_gs;
+        let res_gs = drain_stream(s_gs);
+        assert_eq!(res_gs.1.generated_tokens, 12);
+        let emitted_sync_ids = super::TEST_EMITTED_TOKENS
+            .lock()
+            .unwrap()
+            .last()
+            .expect("captured emitted tokens")
+            .1
+            .clone();
+
+        plain_res.async_decode = AsyncDecodeMode::Full;
+        let before_gf = plain_res.decode_forwards();
+        let (j_gf, s_gf) = make_job(make_req("abcdefghij", 12, None));
+        plain_res.run(j_gf);
+        let fwd_gf = plain_res.decode_forwards() - before_gf;
+        let res_gf = drain_stream(s_gf);
+        assert_eq_res(&res_gf, &res_gs, "Inkling 1x greedy Full");
+        assert_eq!(
+            fwd_gf, fwd_gs,
+            "Full lookahead must execute zero extra tail forwards"
+        );
+
+        // 2. `max_tokens == 1` executes zero extra decode forwards in Full mode:
+        plain_res.async_decode = AsyncDecodeMode::Sync;
+        let before_s1 = plain_res.decode_forwards();
+        let (j_s1, s_s1) = make_job(make_req("abcdefghij", 1, None));
+        plain_res.run(j_s1);
+        let fwd_s1 = plain_res.decode_forwards() - before_s1;
+        let (s1_text, s1_out) = drain_stream(s_s1);
+        assert_eq!(s1_out.generated_tokens, 1);
+
+        plain_res.async_decode = AsyncDecodeMode::Full;
+        let before_f1 = plain_res.decode_forwards();
+        let (j_f1, s_f1) = make_job(make_req("abcdefghij", 1, None));
+        plain_res.run(j_f1);
+        let fwd_f1 = plain_res.decode_forwards() - before_f1;
+        let (f1_text, f1_out) = drain_stream(s_f1);
+        assert_eq!(f1_text, s1_text);
+        assert_eq!(f1_out.generated_tokens, 1);
+        assert_eq!(
+            fwd_f1, fwd_s1,
+            "max_tokens=1 must launch zero extra decode forwards vs Sync"
+        );
+
+        // 3. Mid-stream stop-string in 2x batched decode (`Sync` vs `Full`):
+        let chars: Vec<char> = res_gs.0.chars().collect();
+        let stop_str: String = chars[chars.len() / 2..chars.len() / 2 + 2].iter().collect();
+
+        plain_res.async_decode = AsyncDecodeMode::Sync;
+        let (jb0s, sb0s) = make_job(make_req("abcdefghij", 12, Some(vec![stop_str.clone()])));
+        let (jb1s, sb1s) = make_job(make_req("klmnopqrst", 12, None));
+        plain_res.run_group(vec![jb0s, jb1s]);
+        let b0_sync = drain_stream(sb0s);
+        let b1_sync = drain_stream(sb1s);
+        assert_eq!(b0_sync.1.finish_reason, FinishReason::StopString);
+
+        plain_res.async_decode = AsyncDecodeMode::Full;
+        let (jb0f, sb0f) = make_job(make_req("abcdefghij", 12, Some(vec![stop_str.clone()])));
+        let (jb1f, sb1f) = make_job(make_req("klmnopqrst", 12, None));
+        plain_res.run_group(vec![jb0f, jb1f]);
+        assert_eq_res(&drain_stream(sb0f), &b0_sync, "Inkling 2x lane0 Full");
+        assert_eq_res(&drain_stream(sb1f), &b1_sync, "Inkling 2x lane1 Full");
+
+        // 4. Seeded stochastic (`temp = 0.7`, `top_k = 16`, `top_p = 0.9`, `seed = 42`)
+        // AND dynamic repetition penalty fallback (`repetition_penalty = 1.2`):
+        let make_stoch_req = |prompt: &str, max_tokens: u32, rep_pen: Option<f32>| {
+            let mut r = GenerationRequest::from_prompt(prompt);
+            r.max_tokens = Some(max_tokens);
+            r.seed = Some(42);
+            r.sampling.temperature = Some(0.7);
+            r.sampling.top_k = Some(16);
+            r.sampling.top_p = Some(0.9);
+            r.sampling.repetition_penalty = rep_pen;
+            r
+        };
+        let mut stoch_runs = Vec::new();
+        let mut pen_runs = Vec::new();
+        for mode in [AsyncDecodeMode::Sync, AsyncDecodeMode::Full] {
+            plain_res.async_decode = mode;
+            let (js, ss) = make_job(make_stoch_req("abcdefghij", 11, None));
+            plain_res.run(js);
+            stoch_runs.push(drain_stream(ss));
+
+            let (jp, sp) = make_job(make_stoch_req("abcdefghij", 11, Some(1.2)));
+            plain_res.run(jp);
+            pen_runs.push(drain_stream(sp));
+        }
+        assert_eq_res(&stoch_runs[1], &stoch_runs[0], "Inkling stochastic Full");
+        assert_eq_res(&pen_runs[1], &pen_runs[0], "Inkling rep_penalty Full");
+
+        // 5. Early EOS while `pending_next` is in flight + immediate reuse of the recycled
+        // session on a 2nd request (verifying zero Global KV / Local SWA / ShortConv corruption!),
+        // plus 4x batched staggered early-EOS + stop-string:
+        let early_eos_tok = emitted_sync_ids
+            .iter()
+            .copied()
+            .skip(4)
+            .find(|id| !plain_res.eos.contains(id))
+            .expect("mid-stream emitted token id for early EOS");
+
+        plain_res.async_decode = AsyncDecodeMode::Sync;
+        let (j_klm_ref, s_klm_ref) = make_job(make_req("klmnopqrst", 12, None));
+        plain_res.run(j_klm_ref);
+        let klm_ref_sync = drain_stream(s_klm_ref);
+
+        plain_res.free_sessions.truncate(1);
+        plain_res.eos.insert(early_eos_tok);
+        let mut eos_runs = Vec::new();
+        for mode in [AsyncDecodeMode::Sync, AsyncDecodeMode::Full] {
+            plain_res.async_decode = mode;
+            plain_res.free_sessions.truncate(1);
+            let (je, se) = make_job(make_req("abcdefghij", 12, None));
+            plain_res.run(je);
+            let out = drain_stream(se);
+            assert_eq!(out.1.finish_reason, FinishReason::Eos);
+            assert!(out.1.generated_tokens < 12);
+            eos_runs.push(out);
+        }
+        assert_eq_res(&eos_runs[1], &eos_runs[0], "Inkling early EOS Full");
+
+        // 4x concurrent batch (`Sync` vs `Full`) with staggered early EOS (lane 0),
+        // stop-string (lane 1), seeded stochastic (lane 2), and full greedy (lane 3):
+        let run_4x = |res: &mut super::InklingResident, mode: AsyncDecodeMode| {
+            res.async_decode = mode;
+            let r0 = make_req("abcdefghij", 12, None); // hits `early_eos_tok`
+            let mut r1 = make_req("abcdefghij", 12, Some(vec![stop_str.clone()]));
+            r1.ignore_eos = true;
+            let mut r2 = make_stoch_req("klmnopqrst", 9, None);
+            r2.ignore_eos = true;
+            let mut r3 = make_req("klmnopqrst", 12, None);
+            r3.ignore_eos = true;
+            let (j0, s0) = make_job(r0);
+            let (j1, s1) = make_job(r1);
+            let (j2, s2) = make_job(r2);
+            let (j3, s3) = make_job(r3);
+            let before = res.decode_forwards();
+            res.run_group(vec![j0, j1, j2, j3]);
+            let fwds = res.decode_forwards() - before;
+            (
+                [
+                    drain_stream(s0),
+                    drain_stream(s1),
+                    drain_stream(s2),
+                    drain_stream(s3),
+                ],
+                fwds,
+            )
+        };
+        let (b4_sync, fwd4_sync) = run_4x(&mut plain_res, AsyncDecodeMode::Sync);
+        let (b4_full, fwd4_full) = run_4x(&mut plain_res, AsyncDecodeMode::Full);
+        assert_eq!(b4_sync[0].1.finish_reason, FinishReason::Eos);
+        assert_eq!(b4_sync[1].1.finish_reason, FinishReason::StopString);
+        for li in 0..4 {
+            assert_eq_res(
+                &b4_full[li],
+                &b4_sync[li],
+                &format!("Inkling 4x l{li} Full"),
+            );
+        }
+        assert_eq!(
+            fwd4_full, fwd4_sync,
+            "surviving lanes in 4x staggered batch must keep pending_next without wasting forwards"
+        );
+
+        // Immediate reuse of recycled single session right after early-EOS Full lookahead rollback:
+        plain_res.free_sessions.truncate(1);
+        plain_res.async_decode = AsyncDecodeMode::Full;
+        let (j_eos_f, s_eos_f) = make_job(make_req("abcdefghij", 12, None));
+        plain_res.run(j_eos_f);
+        assert_eq!(drain_stream(s_eos_f).1.finish_reason, FinishReason::Eos);
+        plain_res.eos.remove(&early_eos_tok);
+        assert_eq!(plain_res.free_sessions.len(), 1);
+
+        let (j_reuse, s_reuse) = make_job(make_req("klmnopqrst", 12, None));
+        plain_res.run(j_reuse);
+        let reuse_out = drain_stream(s_reuse);
+        assert_eq_res(
+            &reuse_out,
+            &klm_ref_sync,
+            "Inkling session reuse immediately after early-EOS Full rollback",
+        );
+
+        // 6. Client mid-stream cancellation while `pending_next` is in flight + immediate reuse:
+        plain_res.free_sessions.truncate(1);
+        plain_res.async_decode = AsyncDecodeMode::Full;
+        let (j_cancel, s_cancel) = make_job(make_req("abcdefghij", 24, None));
+        let cancel_handle = j_cancel.cancel.clone();
+        let reader = std::thread::spawn(move || {
+            let mut chunks = 0usize;
+            while let Some(ev) = s_cancel.next_event() {
+                match ev {
+                    StreamEvent::Chunk { .. } => {
+                        chunks += 1;
+                        if chunks == 2 {
+                            cancel_handle.cancel();
+                        }
+                    }
+                    StreamEvent::Done(out) => return out,
+                    StreamEvent::Failed(err) => panic!("cancelled stream failed: {err}"),
+                }
+            }
+            panic!("cancelled stream ended without Done");
+        });
+        plain_res.run(j_cancel);
+        let cancel_out = reader.join().expect("join cancel reader");
+        assert_eq!(cancel_out.finish_reason, FinishReason::Cancelled);
+        assert!(cancel_out.generated_tokens < 24);
+
+        let (j_after_cancel, s_after_cancel) = make_job(make_req("klmnopqrst", 12, None));
+        plain_res.run(j_after_cancel);
+        assert_eq_res(
+            &drain_stream(s_after_cancel),
+            &klm_ref_sync,
+            "Inkling session reuse immediately after mid-stream Full cancellation",
+        );
+
+        // 7. Single-lane & 2x multi-lane DFlash2 speculative decode + stop-string (`Sync` vs `Full`):
+        let mut spec_cfg = SpeculativeConfig::new(&draft_dir);
+        spec_cfg.enablement = spec::Enablement::Forced;
+        spec_cfg.min_proposals = 1;
+        let spec_engine_cfg = EngineConfig {
+            speculative: Some(spec_cfg),
+            ..plain_cfg
+        };
+        let mut spec_res = super::load_inkling_resident(
+            &model_dir,
+            &spec_engine_cfg,
+            Arc::new(MacOsMemoryPressure::default()),
+        )
+        .expect("open speculative InklingResident");
+
+        spec_res.async_decode = AsyncDecodeMode::Sync;
+        let (js1, ss1) = make_job(make_req("abcdefghij", 12, Some(vec![stop_str.clone()])));
+        spec_res.run(js1);
+        let sp1_sync = drain_stream(ss1);
+
+        spec_res.async_decode = AsyncDecodeMode::Full;
+        let (jf1, sf1) = make_job(make_req("abcdefghij", 12, Some(vec![stop_str.clone()])));
+        spec_res.run(jf1);
+        let sp1_full = drain_stream(sf1);
+        assert_eq_res(&sp1_full, &sp1_sync, "Inkling 1x DFlash2 Full");
+        assert_eq_res(&sp1_full, &b0_sync, "Inkling 1x DFlash2 vs plain");
+
+        spec_res.async_decode = AsyncDecodeMode::Sync;
+        let (jsm0, ssm0) = make_job(make_req("abcdefghij", 12, Some(vec![stop_str.clone()])));
+        let (jsm1, ssm1) = make_job(make_req("klmnopqrst", 12, None));
+        spec_res.run_group(vec![jsm0, jsm1]);
+        let sm0_sync = drain_stream(ssm0);
+        let sm1_sync = drain_stream(ssm1);
+
+        spec_res.async_decode = AsyncDecodeMode::Full;
+        let (jfm0, sfm0) = make_job(make_req("abcdefghij", 12, Some(vec![stop_str])));
+        let (jfm1, sfm1) = make_job(make_req("klmnopqrst", 12, None));
+        spec_res.run_group(vec![jfm0, jfm1]);
+        assert_eq_res(
+            &drain_stream(sfm0),
+            &sm0_sync,
+            "Inkling 2x DFlash2 Full fallback lane0",
+        );
+        assert_eq_res(
+            &drain_stream(sfm1),
+            &sm1_sync,
+            "Inkling 2x DFlash2 Full fallback lane1",
+        );
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn inkling_lookup_gate_lowers_to_three_tokens_isolates_concurrent_runs_and_adapts() {
+        use super::{InklingSpeculator, LookupAcceptance, LookupIndex, LookupObservation};
+
+        let mut acceptance = LookupAcceptance::new();
+
+        // 1. Concurrent c = 2 isolated `LookupIndex` instances with 3, 4, 5, and 6+ token matches.
+        let mut run0 = LookupIndex::from_tokens(&[
+            1, 2, 3, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 1, 2, 3,
+        ]);
+        let mut run1 = LookupIndex::from_tokens(&[
+            11, 12, 13, 14, 15, 16, 601, 602, 603, 604, 605, 606, 607, 608, 609, 610, 11, 12, 13,
+            14, 15, 16,
+        ]);
+
+        // Lowered single-lane Inkling gate admits `match_tokens = 3`, stays conservative on wide
+        // extension (`is_long_lookup == false`) until verified, while `match_tokens = 6+` unlocks
+        // wide `W = 16` immediately.
+        let (m3, wide3) =
+            InklingSpeculator::select_lookup_match_for_tree(&run0, 3, 15, 7, false, &acceptance);
+        let m3 = m3.expect("match_tokens=3 must pass lowered Inkling lookup gate");
+        assert_eq!(m3.match_tokens, 3);
+        assert_eq!(m3.proposals[..3], [501, 502, 503]);
+        assert!(
+            !wide3,
+            "unverified 3-token match stays conservative for wide W=16"
+        );
+
+        let (m6, wide6) =
+            InklingSpeculator::select_lookup_match_for_tree(&run1, 16, 15, 7, false, &acceptance);
+        let m6 = m6.expect("match_tokens=6 passes gate");
+        assert_eq!(m6.match_tokens, 6);
+        assert_eq!(m6.proposals[..3], [601, 602, 603]);
+        assert!(wide6, "6-token match with >7 proposals unlocks wide W=16");
+
+        // Incremental updates on run0 (`match_tokens` grows 3 -> 4 -> 5) leave run1 untouched.
+        run0.push_token(501);
+        let (m4, wide4) =
+            InklingSpeculator::select_lookup_match_for_tree(&run0, 501, 15, 7, false, &acceptance);
+        assert_eq!(m4.as_ref().map(|m| m.match_tokens), Some(4));
+        assert!(wide4, "4-token match with >7 proposals unlocks wide W=16");
+
+        run0.push_token(502);
+        let (m5, wide5) =
+            InklingSpeculator::select_lookup_match_for_tree(&run0, 502, 15, 7, false, &acceptance);
+        assert_eq!(m5.as_ref().map(|m| m.match_tokens), Some(5));
+        assert!(wide5, "5-token match with >7 proposals unlocks wide W=16");
+
+        // Run1 is completely unaffected by run0's incremental updates.
+        let (m6_again, _) =
+            InklingSpeculator::select_lookup_match_for_tree(&run1, 16, 15, 7, false, &acceptance);
+        assert_eq!(
+            m6_again.expect("run1 still matches").proposals[..3],
+            [601, 602, 603]
+        );
+        run1.push_token(9999);
+        assert!(InklingSpeculator::select_lookup_match_for_tree(
+            &run1,
+            9999,
+            15,
+            7,
+            false,
+            &acceptance
+        )
+        .0
+        .is_none());
+
+        // 2. Feedback loop: verified full accepts unlock wide extension on `match_tokens = 3`;
+        //    repeated zero-accept rejections in prose close the gate on `match_tokens = 3`.
+        let run_short = LookupIndex::from_tokens(&[
+            1, 2, 3, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 1, 2, 3,
+        ]);
+        for _ in 0..4 {
+            acceptance.observe(LookupObservation {
+                is_stochastic: false,
+                match_tokens: 3,
+                depth: 0,
+                agreement: dflash2::selector::LookupAgreement::Top,
+                accepted: true,
+            });
+        }
+        let (_, wide3_after_accept) = InklingSpeculator::select_lookup_match_for_tree(
+            &run_short,
+            3,
+            15,
+            7,
+            false,
+            &acceptance,
+        );
+        assert!(
+            wide3_after_accept,
+            "verified 3-token code accepts unlock wide W=16 extension"
+        );
+
+        let mut prose_acceptance = LookupAcceptance::new();
+        for _ in 0..16 {
+            prose_acceptance.observe(LookupObservation {
+                is_stochastic: false,
+                match_tokens: 3,
+                depth: 0,
+                agreement: dflash2::selector::LookupAgreement::Absent,
+                accepted: false,
+            });
+        }
+        let (m3_suppressed, wide3_suppressed) = InklingSpeculator::select_lookup_match_for_tree(
+            &run_short,
+            3,
+            15,
+            7,
+            false,
+            &prose_acceptance,
+        );
+        assert!(
+            m3_suppressed.is_none() && !wide3_suppressed,
+            "prose rejections must suppress 3-token lookup gate"
+        );
+    }
+
+    #[test]
+    fn inkling_lookup_index_skips_build_on_max_tokens_one_or_zero_window() {
+        use super::build_run_lookup_index;
+
+        let prompt: Vec<u32> = (0..10_000u32).collect();
+
+        // `max_tokens == Some(1)` skips SAM allocation completely (zero warmup overhead).
+        let idx_one = build_run_lookup_index(&prompt, Some(1), spec::DEFAULT_LOOKUP_WINDOW_TOKENS);
+        assert!(idx_one.is_disabled());
+        assert_eq!(idx_one.estimated_heap_bytes(), 0);
+        assert_eq!(idx_one.longest_suffix_match(15), None);
+
+        // `max_tokens == Some(0)` also skips SAM allocation.
+        let idx_zero_tok =
+            build_run_lookup_index(&prompt, Some(0), spec::DEFAULT_LOOKUP_WINDOW_TOKENS);
+        assert!(idx_zero_tok.is_disabled());
+        assert_eq!(idx_zero_tok.estimated_heap_bytes(), 0);
+
+        // `lookup_window == 0` (`--no-speculative-lookup` / `--speculative-lookup-window 0`)
+        // skips SAM allocation even for long generations.
+        let idx_disabled = build_run_lookup_index(&prompt, Some(256), 0);
+        assert!(idx_disabled.is_disabled());
+        assert_eq!(idx_disabled.estimated_heap_bytes(), 0);
+
+        // Normal generation (`max_tokens == None` or `>= 2`) indexes up to `lookup_window`.
+        let idx_active = build_run_lookup_index(&prompt, Some(64), 4_096);
+        assert!(!idx_active.is_disabled());
+        assert_eq!(idx_active.len(), 4_096);
+    }
+
+    #[test]
+    fn inkling_calibration_tracker_stale_depth_relaxation_and_lookup_isolation() {
+        use super::{
+            InklingCalibrationTracker, INKLING_PRIOR_CALIBRATION, INKLING_STALE_DEPTH_CYCLES,
+        };
+        use dflash2::selector::{
+            best_first_scored_tree_with_lookup, AcceptanceCalibration, CalibrationLabel,
+            LookupChain,
+        };
+
+        // 1. Stale-depth relaxation: depress deep position `pos = 4` via hard-prose rejections,
+        //    then starve `pos = 4` (only observing `pos = 0`). Relaxation must gently lift
+        //    `pos = 4` back toward `prior.intercepts[4]` without overshooting the prior, and
+        //    reset immediately when fresh `pos = 4` observations resume.
+        let mut tracker = InklingCalibrationTracker::new(INKLING_PRIOR_CALIBRATION, 16, 0.30);
+        let prior_p4 = INKLING_PRIOR_CALIBRATION.intercepts[4];
+        for _ in 0..16 {
+            tracker.observe_cycle(&[
+                CalibrationLabel {
+                    position: 0,
+                    logit_q: 1.0,
+                    accepted: true,
+                    cap: 1.0,
+                },
+                CalibrationLabel {
+                    position: 4,
+                    logit_q: 1.5,
+                    accepted: false,
+                    cap: 1.0,
+                },
+                CalibrationLabel {
+                    position: 4,
+                    logit_q: 1.5,
+                    accepted: false,
+                    cap: 1.0,
+                },
+            ]);
+        }
+        let depressed_p4 = tracker.calibration().intercepts[4];
+        assert!(
+            depressed_p4 < prior_p4 - 0.02,
+            "hard-prose rejections must depress pos=4 intercept ({depressed_p4} vs prior {prior_p4})"
+        );
+
+        // Starve `pos = 4` for 4 stale intervals while `pos = 0` stays active (including refits).
+        let shallow_only = [CalibrationLabel {
+            position: 0,
+            logit_q: 1.0,
+            accepted: true,
+            cap: 1.0,
+        }];
+        for _ in 0..(INKLING_STALE_DEPTH_CYCLES * 4) {
+            tracker.observe_cycle(&shallow_only);
+        }
+        let relaxed_p4 = tracker.calibration().intercepts[4];
+        assert!(
+            relaxed_p4 > depressed_p4,
+            "stale-depth relaxation must recover starved pos=4 ({relaxed_p4} vs depressed {depressed_p4})"
+        );
+        assert!(
+            relaxed_p4 <= prior_p4 + 1e-6,
+            "stale-depth relaxation must never overshoot prior ({relaxed_p4} > {prior_p4})"
+        );
+
+        // Fresh observation on `pos = 4` clears the stale bonus immediately.
+        tracker.observe_cycle(&[CalibrationLabel {
+            position: 4,
+            logit_q: 1.0,
+            accepted: false,
+            cap: 1.0,
+        }]);
+        assert_eq!(tracker.stale_relax_bonus[4], 0.0);
+
+        // 2. Lookup calibration isolation: repeated verbatim lookup hits on a low-confidence
+        //    drafter lattice must NOT inflate `InklingCalibrationTracker` estimates.
+        let mut isolated = InklingCalibrationTracker::new(INKLING_PRIOR_CALIBRATION, 8, 0.20);
+        let cand: Vec<u32> = vec![10, 11, 20, 21];
+        let scores = vec![0.0f32; 2 * 2 * 2];
+        let scored = best_first_scored_tree_with_lookup(
+            50,
+            &cand,
+            &scores,
+            2,
+            2,
+            4,
+            AcceptanceCalibration::default(),
+            Some(LookupChain::new(24, &[10, 20, 901, 902])),
+        );
+        let (tree, map) = scored.to_tree_with_labels(4);
+        let mut target_next = vec![0u32; tree.width()];
+        target_next[0] = 10;
+        for (dst, &tok) in target_next.iter_mut().zip(&tree.tokens).skip(1) {
+            *dst = match tok {
+                10 => 20,
+                20 => 901,
+                901 => 902,
+                _ => 9999,
+            };
+        }
+        let (accepted_rows, _) = tree.walk_greedy(&target_next);
+        let labels = scored.collect_labels(&tree, &map, &accepted_rows, &target_next);
+        for _ in 0..16 {
+            isolated.observe_cycle(&labels);
+        }
+        assert!(
+            isolated.calibration().intercepts[0] <= INKLING_PRIOR_CALIBRATION.intercepts[0] + 1e-5,
+            "verbatim lookup hits must not inflate neural pos=0 intercept: {}",
+            isolated.calibration().intercepts[0]
+        );
+    }
+
+    #[test]
+    fn task_prefill_chunk_budget_clamps_contended_chunks_to_moe_floor_and_target() {
+        use super::{
+            should_observe_prefill_ewma, task_prefill_chunk_budget, PREFILL_COLD_BLOCK_ROWS,
+            SPARSE_MOE_CONTENDED_DECODE_GAP_MS, SPARSE_MOE_MIN_CONTENDED_ROWS,
+        };
+        let mut tracker =
+            crate::scheduler_policy::PrefillLatencyTracker::new(SPARSE_MOE_CONTENDED_DECODE_GAP_MS)
+                .with_min_contended_rows(SPARSE_MOE_MIN_CONTENDED_ROWS);
+
+        // 1. Before any EWMA sample, contended chunks start at `256` rows,
+        //    while uncontended cold prefill uses `PREFILL_COLD_BLOCK_ROWS = 2112`.
+        assert_eq!(
+            task_prefill_chunk_budget(&tracker, false, false, 4_096),
+            (256, false)
+        );
+        assert_eq!(
+            task_prefill_chunk_budget(&tracker, false, false, 68_000),
+            (256, false)
+        );
+        assert_eq!(
+            task_prefill_chunk_budget(&tracker, true, false, 4_096),
+            (PREFILL_COLD_BLOCK_ROWS, true)
+        );
+
+        // 2. Small long-KV delta chunks (`< 256` rows) do not poison the long-KV EWMA
+        //    with fixed 128-expert streaming overhead.
+        assert!(!should_observe_prefill_ewma(64, 70_000));
+        assert!(should_observe_prefill_ewma(256, 70_000));
+        assert!(should_observe_prefill_ewma(512, 70_000));
+        assert!(should_observe_prefill_ewma(64, 4_096));
+
+        // 3. Measured long-KV `~0.375 ms/row` sizes contended chunks to `640` rows (`240 / 0.375`),
+        //    ultra-fast short-KV (`0.05 ms/row`) caps at `2048`, slow (`2.0 ms/row`) floors at
+        //    `SPARSE_MOE_MIN_CONTENDED_ROWS = 256`, and `Critical` memory pressure clamps to `512`.
+        tracker.observe_at_kv(512, 68_000, 192.0);
+        assert_eq!(
+            task_prefill_chunk_budget(&tracker, false, false, 68_000),
+            (640, false)
+        );
+        assert_eq!(
+            task_prefill_chunk_budget(&tracker, false, true, 68_000),
+            (512, false)
+        );
+        tracker.observe_at_kv(512, 4_096, 25.6);
+        assert_eq!(
+            task_prefill_chunk_budget(&tracker, false, false, 4_096),
+            (2_048, false)
+        );
+        let mut slow_tracker =
+            crate::scheduler_policy::PrefillLatencyTracker::new(SPARSE_MOE_CONTENDED_DECODE_GAP_MS)
+                .with_min_contended_rows(SPARSE_MOE_MIN_CONTENDED_ROWS);
+        slow_tracker.observe_at_kv(512, 68_000, 1_024.0);
+        assert_eq!(
+            task_prefill_chunk_budget(&slow_tracker, false, false, 68_000),
+            (256, false)
+        );
+    }
+
+    #[test]
+    fn stochastic_selector_widens_to_w16_on_branch_lift_and_narrows_on_kv_cost() {
+        use super::InklingSpeculator;
+        use metal::kv_pool::KvFormat;
+
+        // 1. Short-context linear cost tracks `1.184x` at `w = 16`, while
+        //    deep-KV (`>= 8K`) prices 2-byte (`Bf16`) KV above 1-byte (`Int8`) KV.
+        let c8 = InklingSpeculator::single_lane_linear_round_cost(8, false);
+        let c16 = InklingSpeculator::single_lane_linear_round_cost(16, false);
+        let ratio = c16 / c8;
+        assert!(
+            (ratio - (28.9 / 24.4)).abs() < 0.02,
+            "short-context w=16 / w=8 cost ratio ({ratio:.4}) must match 1.1844"
+        );
+        let c16_deep_i8 = InklingSpeculator::single_lane_linear_round_cost_for_kv_and_format(
+            16,
+            32_768,
+            KvFormat::Int8,
+        );
+        let c16_deep_bf16 = InklingSpeculator::single_lane_linear_round_cost_for_kv_and_format(
+            16,
+            32_768,
+            KvFormat::Bf16,
+        );
+        assert!(
+            c16_deep_i8 > c16 && c16_deep_bf16 > c16_deep_i8,
+            "deep-KV round cost must exceed short-context and price Bf16 KV above Int8 KV ({c16:.3} < {c16_deep_i8:.3} < {c16_deep_bf16:.3})"
+        );
+
+        let est_15: Vec<f32> = vec![
+            0.78, 0.64, 0.52, 0.44, 0.36, 0.30, 0.25, 0.22, 0.19, 0.17, 0.15, 0.14, 0.12, 0.11,
+            0.10,
+        ];
+        // 2. With 4-child branching lift (`+28%` expected tokens past `k = 7`),
+        //    1-byte `Int8` KV widens cleanly to `W = 16` (`15` drafted nodes) even
+        //    without wide suffix lookup, while 2-byte `Bf16` KV at deep context or
+        //    weak marginal tails narrow cleanly back to `W <= 8` (`<= 7` nodes).
+        for kv_tokens in [1_024usize, 65_536] {
+            let wide_i8 = InklingSpeculator::select_single_lane_stochastic_nodes_for_drafter(
+                &est_15,
+                15,
+                1,
+                kv_tokens,
+                7,
+                0,
+                KvFormat::Int8,
+            );
+            assert_eq!(
+                wide_i8, 15,
+                "Int8 KV 4-child branching tree must widen to 15 nodes (W=16) at kv={kv_tokens}"
+            );
+        }
+        let deep_bf16 = InklingSpeculator::select_single_lane_stochastic_nodes_for_drafter(
+            &est_15,
+            15,
+            1,
+            65_536,
+            7,
+            0,
+            KvFormat::Bf16,
+        );
+        assert!(
+            deep_bf16 <= 7,
+            "deep-KV Bf16 must narrow back to <= 7 nodes when branching lift does not beat KV cost, got {deep_bf16}"
+        );
+        let weak_tail_15: Vec<f32> = vec![
+            0.78, 0.64, 0.52, 0.44, 0.36, 0.30, 0.25, 0.08, 0.08, 0.07, 0.07, 0.07, 0.06, 0.06,
+            0.06,
+        ];
+        let weak_keep = InklingSpeculator::select_single_lane_stochastic_nodes_for_drafter(
+            &weak_tail_15,
+            15,
+            1,
+            65_536,
+            7,
+            0,
+            KvFormat::Int8,
+        );
+        assert!(
+            weak_keep <= 7,
+            "weak off-spine tail must stay compact (<= 7 nodes), got {weak_keep}"
+        );
+
+        // Online measured KV-pass slope drives widening vs narrowing directly:
+        // low per-pass KV slope (`0.025 ms / 1k KV`) widens `est_15` (`+28%` lift)
+        // to `15` nodes (`W = 16`), whereas a steep per-pass slope (`0.30 ms / 1k KV`)
+        // narrows back to `<= 7`.
+        let low_slope_keep = InklingSpeculator::select_single_lane_stochastic_nodes_for_budget(
+            &est_15,
+            15,
+            1,
+            96_000,
+            7,
+            0,
+            KvFormat::Int8,
+            Some((25.0, 0.025, 8)),
+        );
+        assert_eq!(
+            low_slope_keep, 15,
+            "low online KV-pass slope must unlock 15 nodes (W=16), got {low_slope_keep}"
+        );
+        let high_slope_keep = InklingSpeculator::select_single_lane_stochastic_nodes_for_budget(
+            &est_15,
+            15,
+            1,
+            96_000,
+            7,
+            0,
+            KvFormat::Int8,
+            Some((25.0, 0.30, 8)),
+        );
+        assert!(
+            high_slope_keep <= 9,
+            "high online KV-pass slope must narrow into single BQ=32 tile (<= 9 nodes / W<=10), got {high_slope_keep}"
+        );
+
+        // 3. Long high-acceptance suffix lookup chains (`lookup_avail_nodes = 24`) unlock `W = 17..=32`.
+        let lookup_24 = vec![0.92f32; 24];
+        for kv_fmt in [KvFormat::Int8, KvFormat::Bf16] {
+            let wide_keep = InklingSpeculator::select_single_lane_stochastic_nodes_for_drafter(
+                &lookup_24, 31, 1, 65_536, 7, 24, kv_fmt,
+            );
+            assert!(
+                wide_keep >= 16,
+                "wide suffix lookup must unlock W>=17 even at deep KV ({kv_fmt:?}), got k={wide_keep}"
+            );
+        }
+
+        // High-entropy tail (`est < 0.06` past depth 5) still stops early without wasting rows.
+        let noisy_est: Vec<f32> = vec![0.65, 0.42, 0.28, 0.18, 0.11, 0.05, 0.04, 0.03];
+        let noisy_keep =
+            InklingSpeculator::select_single_lane_stochastic_nodes(&noisy_est, 15, 1, 1_024);
+        assert!(
+            noisy_keep <= 5,
+            "noisy stochastic tail must stay compact (<= 5 proposals), got {noisy_keep}"
+        );
+
+        // 4. Two-lane (`concurrency = 2`) stochastic allocator widens both lanes
+        //    to `W = 16` (`15` proposals/lane) on `Int8` KV when 4-child branching
+        //    lift (`+44%`) beats the `2x16 / 2x8` cost (including online KV-pass
+        //    latency), and narrows cleanly when KV-pass cost exceeds the lift.
+        let est_branch_15: Vec<f32> = vec![
+            0.76, 0.62, 0.50, 0.42, 0.36, 0.31, 0.28, 0.27, 0.26, 0.25, 0.24, 0.23, 0.22, 0.21,
+            0.20,
+        ];
+        let int8_pair = InklingSpeculator::select_two_lane_stochastic_proposals_for_budget(
+            &[est_branch_15.clone(), est_branch_15.clone()],
+            &[15, 15],
+            1,
+            64,
+            [96_000, 96_000],
+            KvFormat::Int8,
+            Some((30.0, 0.03, 16)),
+        );
+        assert_eq!(
+            int8_pair,
+            vec![15, 15],
+            "concurrency=2 Int8 stochastic lanes with 4-child branching lift must widen to [15, 15]"
+        );
+        let heavy_kv_pair = InklingSpeculator::select_two_lane_stochastic_proposals_for_budget(
+            &[est_branch_15, est_15.clone()],
+            &[15, 15],
+            1,
+            64,
+            [96_000, 96_000],
+            KvFormat::Int8,
+            Some((30.0, 0.30, 16)),
+        );
+        assert!(
+            heavy_kv_pair[0] <= 7 && heavy_kv_pair[1] <= 7,
+            "concurrency=2 lanes under steep KV-pass cost must narrow to <= 7/lane, got {heavy_kv_pair:?}"
+        );
+
+        let non_lookup_pair = InklingSpeculator::select_two_lane_stochastic_proposals_for_kv(
+            &[est_15.clone(), est_15.clone()],
+            &[7, 7],
+            1,
+            32,
+            65_536,
+            KvFormat::Bf16,
+        );
+        assert_eq!(non_lookup_pair, vec![7, 7]);
+        assert!(2 + non_lookup_pair[0] + non_lookup_pair[1] <= 16);
+
+        let lookup_31 = vec![0.92f32; 31];
+        let mixed_lookup_pair = InklingSpeculator::select_two_lane_stochastic_proposals_for_kv(
+            &[lookup_31, est_15],
+            &[31, 7],
+            1,
+            256,
+            65_536,
+            KvFormat::Bf16,
+        );
+        assert!(
+            mixed_lookup_pair[0] >= 20 && mixed_lookup_pair[0] <= 31,
+            "wide-lookup lane at concurrency=2 must expand into 20..=31 proposals, got {mixed_lookup_pair:?}"
+        );
+        assert!(
+            mixed_lookup_pair[1] <= 7,
+            "non-lookup sibling lane must remain <= 7 proposals, got {mixed_lookup_pair:?}"
+        );
+    }
+
+    #[test]
+    fn choose_1sync_single_and_multi_lane_prices_lookup_gain_and_asymmetric_c2_yield() {
+        use super::{InklingSpeculator, LookupChainHint};
+        use dflash2::selector::{LookupAcceptance, LookupObservation};
+        use dflash2::LookupAgreement;
+        use metal::kv_pool::KvFormat;
+
+        let mut acc = LookupAcceptance::new();
+        // Record rejected 3-token coincidences in prose alongside accepted 16-token repeats.
+        for _ in 0..12 {
+            acc.observe(LookupObservation {
+                is_stochastic: false,
+                match_tokens: 3,
+                depth: 0,
+                agreement: LookupAgreement::Unknown,
+                accepted: false,
+            });
+            for d in 0..12 {
+                acc.observe(LookupObservation {
+                    is_stochastic: false,
+                    match_tokens: 16,
+                    depth: d,
+                    agreement: LookupAgreement::Unknown,
+                    accepted: true,
+                });
+            }
+        }
+
+        // 1. Short 3-token coincidence (`match_tokens = 3`) prices naturally within the single
+        //    `BQ = 32` tile (`W <= 10`, `max_nodes = 3..=9`) on cold prior and drops to the
+        //    `W = 8` (`7` nodes) floor after prose rejections — never jumping to `W = 16`.
+        let cold = LookupAcceptance::new();
+        let (cold_short_nodes, cold_short_floor) =
+            InklingSpeculator::choose_1sync_single_lane_for_budget(
+                None,
+                &cold,
+                true,
+                0.55,
+                Some((22.0, 0.04, 8)),
+                None,
+                15,
+                None,
+                16_384,
+                KvFormat::Int8,
+                Some(LookupChainHint {
+                    match_tokens: 3,
+                    avail_len: 15,
+                    is_stochastic: false,
+                }),
+                Some(0.45),
+            );
+        assert!(
+            (3..=9).contains(&cold_short_nodes),
+            "cold 3-token lookup coincidence must stay within single BQ=32 tile (3..=9 nodes), got {cold_short_nodes}"
+        );
+        assert!(cold_short_floor > 0.0);
+
+        let (rej_short_nodes, _) = InklingSpeculator::choose_1sync_single_lane_for_budget(
+            None,
+            &acc,
+            true,
+            0.55,
+            Some((22.0, 0.04, 8)),
+            None,
+            15,
+            None,
+            16_384,
+            KvFormat::Int8,
+            Some(LookupChainHint {
+                match_tokens: 3,
+                avail_len: 15,
+                is_stochastic: false,
+            }),
+            Some(0.50),
+        );
+        assert_eq!(
+            rej_short_nodes, 7,
+            "learned rejected 3-token lookup must stay at the W=8 r8/b8 tile floor (7 nodes), got {rej_short_nodes}"
+        );
+
+        // 2. Genuine high-acceptance lookup chain (`match_tokens = 16`) widens to W = 16 (`15` nodes)
+        //    at normal KV, and yields to 2-sync W = 17..32 ONLY when W > 16 strictly beats W = 16.
+        let long_hint = LookupChainHint {
+            match_tokens: 16,
+            avail_len: 28,
+            is_stochastic: false,
+        };
+        let (long_nodes, _) = InklingSpeculator::choose_1sync_single_lane_for_budget(
+            None,
+            &acc,
+            true,
+            0.55,
+            Some((22.0, 0.04, 8)),
+            None,
+            15,
+            None,
+            8_192,
+            KvFormat::Int8,
+            Some(long_hint),
+            Some(0.45),
+        );
+        assert_eq!(long_nodes, 15);
+        assert!(
+            InklingSpeculator::should_yield_1sync_to_wide_2sync_for_budget(
+                &acc,
+                long_hint,
+                31,
+                8_192,
+                KvFormat::Int8,
+                Some((22.0, 0.04, 8)),
+                None,
+                0.45,
+                true,
+            ),
+            "verified 16-token repeat at 8K Int8 KV must unlock 2-sync W=17..32"
+        );
+        assert!(
+            !InklingSpeculator::should_yield_1sync_to_wide_2sync_for_budget(
+                &cold,
+                LookupChainHint {
+                    match_tokens: 3,
+                    avail_len: 28,
+                    is_stochastic: false,
+                },
+                31,
+                8_192,
+                KvFormat::Int8,
+                Some((22.0, 0.04, 8)),
+                None,
+                0.45,
+                true,
+            ),
+            "3-token coincidence must never yield 1-sync to 2-sync W>16"
+        );
+
+        // 3. Dynamic c = 2 cross-lane allocation: both lanes preserve the `W = 8` (`r8`/`b8`)
+        //    hardware tile floor, while a verbatim lookup lane widens to `W = 16` without
+        //    bloating its peer beyond `W = 8`.
+        let (c2_asym, c2_floors) = InklingSpeculator::choose_1sync_multi_lane_for_budget(
+            None,
+            &acc,
+            true,
+            0.60,
+            Some((28.0, 0.02, 16)),
+            None,
+            7,
+            2,
+            &[15, 15],
+            &[None, None],
+            &[4_096, 4_096],
+            KvFormat::Int8,
+            &[None, None],
+            Some(&[0.92, 0.62]),
+        );
+        let w_asym = [1 + c2_asym[0], 1 + c2_asym[1]];
+        assert!(
+            w_asym[0] >= w_asym[1] && w_asym[1] == 8,
+            "c=2 low-yield peer must stay at the W=8 r8/b8 tile floor, got widths {w_asym:?} (nodes {c2_asym:?})"
+        );
+        assert!(c2_floors[0] >= c2_floors[1] && c2_floors[1] > 0.0);
+
+        let (c2_lookup_asym, _) = InklingSpeculator::choose_1sync_multi_lane_for_budget(
+            None,
+            &acc,
+            true,
+            0.60,
+            Some((28.0, 0.03, 16)),
+            None,
+            7,
+            2,
+            &[15, 15],
+            &[None, None],
+            &[16_384, 16_384],
+            KvFormat::Int8,
+            &[Some(long_hint), None],
+            Some(&[0.85, 0.50]),
+        );
+        assert!(
+            c2_lookup_asym[0] == 15 && c2_lookup_asym[1] == 7,
+            "c=2 lookup lane must widen to 15 nodes (W=16) while peer stays at 7 nodes (W=8), got {c2_lookup_asym:?}"
+        );
+
+        // Explicit max_proposals disables dynamic pruning (`floor == 0.0`).
+        let (exp_nodes, exp_floors) = InklingSpeculator::choose_1sync_multi_lane_for_budget(
+            Some(6),
+            &acc,
+            true,
+            0.60,
+            None,
+            None,
+            7,
+            2,
+            &[15, 15],
+            &[None, None],
+            &[4_096, 4_096],
+            KvFormat::Int8,
+            &[None, None],
+            None,
+        );
+        assert_eq!(exp_nodes, vec![6, 6]);
+        assert_eq!(exp_floors, vec![0.0, 0.0]);
+    }
+
+    #[test]
+    fn measured_step_costs_interpolates_and_prices_wide_lookup_at_deep_kv() {
+        use super::{InklingSpeculator, LookupChainHint, MeasuredStepCosts};
+        use dflash2::selector::{LookupAcceptance, LookupObservation};
+        use dflash2::LookupAgreement;
+        use metal::kv_pool::KvFormat;
+
+        let mc = MeasuredStepCosts {
+            w4_ms: 22.0,
+            w8_ms: 25.6,
+            w10_ms: 28.5,
+            w16_ms: 31.5,
+        };
+        assert!((mc.base_ms(4) - 22.0).abs() < 1e-6);
+        assert!((mc.base_ms(8) - 25.6).abs() < 1e-6);
+        assert!((mc.base_ms(9) - 27.05).abs() < 1e-6);
+        assert!((mc.base_ms(10) - 28.5).abs() < 1e-6);
+        assert!((mc.base_ms(13) - 30.0).abs() < 1e-6);
+        assert!((mc.base_ms(16) - 31.5).abs() < 1e-6);
+        assert!((mc.base_ms(22) - 34.5).abs() < 1e-6);
+
+        let mut acc = LookupAcceptance::new();
+        for _ in 0..12 {
+            for d in 0..16 {
+                acc.observe(LookupObservation {
+                    is_stochastic: false,
+                    match_tokens: 16,
+                    depth: d,
+                    agreement: LookupAgreement::Unknown,
+                    accepted: true,
+                });
+            }
+        }
+
+        // Normal non-lookup p=0.75 stays at the W=8 (`7` nodes) tile floor instead of
+        // paying the W>8 step jump without sufficient acceptance lift.
+        let (normal_nodes, _) = InklingSpeculator::choose_1sync_single_lane_for_budget(
+            None,
+            &acc,
+            true,
+            0.75,
+            Some((25.6, 0.035, 8)),
+            Some(mc),
+            15,
+            None,
+            100_000,
+            KvFormat::Int8,
+            None,
+            Some(0.75),
+        );
+        assert_eq!(
+            normal_nodes, 7,
+            "normal p=0.75 under measured costs must stay at W=8 (7 nodes), got {normal_nodes}"
+        );
+
+        // Verified 16-token suffix lookup at 100K KV widens cleanly to W=16 (`15` nodes)
+        // because global KV scan stays 1.0x across W<=16 under MeasuredStepCosts.
+        let long_hint = LookupChainHint {
+            match_tokens: 16,
+            avail_len: 28,
+            is_stochastic: false,
+        };
+        let (lookup_nodes, _) = InklingSpeculator::choose_1sync_single_lane_for_budget(
+            None,
+            &acc,
+            true,
+            0.60,
+            Some((25.6, 0.035, 8)),
+            Some(mc),
+            15,
+            None,
+            100_000,
+            KvFormat::Int8,
+            Some(long_hint),
+            Some(0.60),
+        );
+        assert_eq!(
+            lookup_nodes, 15,
+            "verified 16-token lookup at 100K KV must widen to W=16 (15 nodes), got {lookup_nodes}"
+        );
+    }
+
+    #[test]
+    fn sampled_calibration_feedback_loop_adapts_stochastic_tree_estimates() {
+        use dflash2::selector::{
+            best_first_scored_tree_with_lookup, AcceptanceCalibration, CalibrationTracker,
+        };
+        use dflash2::DraftSampleConfig;
+
+        let slots = 4usize;
+        let top_k = 4usize;
+        let mut cand = Vec::with_capacity(slots * top_k);
+        for s in 0..slots {
+            for k in 0..top_k {
+                cand.push((100 + s * 10 + k) as u32);
+            }
+        }
+        let mut scores = vec![0.0f32; slots * top_k * top_k];
+        for s in 0..slots {
+            for p in 0..top_k {
+                let base = (s * top_k + p) * top_k;
+                scores[base] = 2.0;
+                scores[base + 1] = 1.6;
+                scores[base + 2] = 1.2;
+                scores[base + 3] = 0.8;
+            }
+        }
+
+        let greedy_cal = super::INKLING_PRIOR_CALIBRATION;
+        let mut tracker = CalibrationTracker::new();
+        let initial_sampled = tracker.sampled_calibration();
+        assert_eq!(initial_sampled, AcceptanceCalibration::sampled_default());
+
+        let cfg = DraftSampleConfig {
+            temperature: 0.6,
+            top_k: 0,
+            top_p: 0.95,
+            min_p: 0.0,
+            seed: 42,
+            step_base: 0,
+        };
+
+        let scored_before = best_first_scored_tree_with_lookup(
+            1, &cand, &scores, slots, top_k, 15, greedy_cal, None,
+        )
+        .with_sampled_calibration(initial_sampled);
+        assert_eq!(scored_before.sampled_calibration(), initial_sampled);
+        let est_before = scored_before.stochastic_node_estimates(cfg, 15);
+        assert!(
+            est_before.len() >= 8,
+            "4-child stochastic tree must expand past 7 nodes when capped at 15, got {}",
+            est_before.len()
+        );
+        let sampled_tree = scored_before.to_stochastic_tree(12, cfg);
+
+        // Simulate 16 verification cycles where every drafted child of the root
+        // is rejected (target selects an off-tree token), driving the sampled
+        // calibration downward without mutating greedy calibration.
+        let mut target_next = vec![999_999u32; sampled_tree.width()];
+        let accepted_rows = vec![0usize];
+        let reject_labels = sampled_tree.collect_labels(&accepted_rows, &target_next);
+        assert!(
+            !reject_labels.is_empty(),
+            "sampled tree must emit calibration labels for root children"
+        );
+        for _ in 0..16 {
+            tracker.observe_sampled_cycle(&reject_labels);
+        }
+        let lowered_sampled = tracker.sampled_calibration();
+        assert!(
+            lowered_sampled.intercepts[0] < initial_sampled.intercepts[0],
+            "repeated rejections must lower sampled pos=0 intercept ({} vs {})",
+            lowered_sampled.intercepts[0],
+            initial_sampled.intercepts[0]
+        );
+        assert_eq!(
+            tracker.calibration(),
+            AcceptanceCalibration::default(),
+            "sampled observations must never mutate greedy calibration"
+        );
+
+        let scored_after = best_first_scored_tree_with_lookup(
+            1, &cand, &scores, slots, top_k, 15, greedy_cal, None,
+        )
+        .with_sampled_calibration(lowered_sampled);
+        let est_after = scored_after.stochastic_node_estimates(cfg, 15);
+        assert!(
+            est_after[0] < est_before[0],
+            "lowered sampled calibration must reduce stochastic node estimates ({} < {})",
+            est_after[0],
+            est_before[0]
+        );
+
+        // Conversely, consistent acceptances on the first child lift sampled calibration.
+        let mut high_tracker = CalibrationTracker::new();
+        let first_child_row = sampled_tree.nodes[0].children[0].child_row;
+        target_next[0] = sampled_tree.tree.tokens[first_child_row];
+        let accept_labels = sampled_tree.collect_labels(&accepted_rows, &target_next);
+        for _ in 0..16 {
+            high_tracker.observe_sampled_cycle(&accept_labels);
+        }
+        assert!(
+            high_tracker.sampled_calibration().intercepts[0] > lowered_sampled.intercepts[0],
+            "accepted children must calibrate higher than rejected children"
+        );
+    }
+
+    #[test]
+    fn srpt_prefill_overtaking_is_bounded_by_max_overtakes() {
+        use super::{select_srpt_prefill_slot, SrptPrefillCandidate, MAX_PREFILL_OVERTAKES};
+
+        assert_eq!(MAX_PREFILL_OVERTAKES, 3);
+
+        // Long prefill arrives first (order=1) and runs for several chunks before a
+        // short prompt arrives (order=2): short must overtake long immediately.
+        let mut long_overtaken = 0u32;
+        for overtake_round in 0..MAX_PREFILL_OVERTAKES {
+            let short_order = 2 + u64::from(overtake_round);
+            let candidates = [
+                SrptPrefillCandidate {
+                    slot_index: 0,
+                    remaining_prefill_tokens: 90_000,
+                    submission_order: 1,
+                    overtaken: long_overtaken,
+                    is_visual_leader: false,
+                },
+                SrptPrefillCandidate {
+                    slot_index: 1,
+                    remaining_prefill_tokens: 480,
+                    submission_order: short_order,
+                    overtaken: 0,
+                    is_visual_leader: false,
+                },
+            ];
+            let picked = select_srpt_prefill_slot(&candidates, MAX_PREFILL_OVERTAKES);
+            assert_eq!(
+                picked,
+                Some(1),
+                "short prompt must overtake long prompt on overtake {overtake_round}"
+            );
+            long_overtaken += 1;
+        }
+
+        // Once long has been overtaken `MAX_PREFILL_OVERTAKES` (3) times in a row,
+        // it becomes overdue and beats the next short arrival so it never starves.
+        let overdue_candidates = [
+            SrptPrefillCandidate {
+                slot_index: 0,
+                remaining_prefill_tokens: 90_000,
+                submission_order: 1,
+                overtaken: long_overtaken,
+                is_visual_leader: false,
+            },
+            SrptPrefillCandidate {
+                slot_index: 1,
+                remaining_prefill_tokens: 128,
+                submission_order: 5,
+                overtaken: 0,
+                is_visual_leader: false,
+            },
+        ];
+        assert_eq!(
+            select_srpt_prefill_slot(&overdue_candidates, MAX_PREFILL_OVERTAKES),
+            Some(0),
+            "overdue long prefill must preempt short arrival at max_overtakes"
+        );
+
+        // Two overdue tasks break ties by oldest `submission_order`.
+        let dual_overdue = [
+            SrptPrefillCandidate {
+                slot_index: 0,
+                remaining_prefill_tokens: 4_096,
+                submission_order: 10,
+                overtaken: MAX_PREFILL_OVERTAKES,
+                is_visual_leader: false,
+            },
+            SrptPrefillCandidate {
+                slot_index: 1,
+                remaining_prefill_tokens: 60_000,
+                submission_order: 3,
+                overtaken: MAX_PREFILL_OVERTAKES,
+                is_visual_leader: false,
+            },
+        ];
+        assert_eq!(
+            select_srpt_prefill_slot(&dual_overdue, MAX_PREFILL_OVERTAKES),
+            Some(1),
+            "oldest overdue prefill must lead"
+        );
+
+        // Visual checkpoint leaders blocking same-image peers still lead first.
+        let visual_candidates = [
+            SrptPrefillCandidate {
+                slot_index: 0,
+                remaining_prefill_tokens: 128,
+                submission_order: 1,
+                overtaken: MAX_PREFILL_OVERTAKES,
+                is_visual_leader: false,
+            },
+            SrptPrefillCandidate {
+                slot_index: 1,
+                remaining_prefill_tokens: 2_048,
+                submission_order: 2,
+                overtaken: 0,
+                is_visual_leader: true,
+            },
+        ];
+        assert_eq!(
+            select_srpt_prefill_slot(&visual_candidates, MAX_PREFILL_OVERTAKES),
+            Some(1),
+            "visual checkpoint leader must run ahead of peers"
+        );
+    }
+
+    #[test]
+    fn rendered_prompt_token_cache_and_penalty_free_sampler_params_match_invariants() {
+        use super::{
+            to_sampler_params, RenderedPromptTokenCache, SamplingParams, Tokenizer,
+            SUFFIX_REPETITION_ALL,
+        };
+        // 1. Penalty-free `to_sampler_params` sets `suffix_repetition_length = 0` so 100K-token
+        //    prompts skip O(N) CPU history ingestion & 800 KB per-step sync clones, while
+        //    active penalties preserve `WHOLE_REQUEST` / explicit windows.
+        let mut base = SamplingParams {
+            temperature: 0.6,
+            top_k: 0,
+            top_p: 0.95,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            suffix_repetition_length: SUFFIX_REPETITION_ALL,
+        };
+        let sp_clean = to_sampler_params(base);
+        if !cfg!(feature = "acceptance") {
+            assert_eq!(sp_clean.suffix_repetition_length, 0);
+        }
+        base.presence_penalty = 0.2;
+        let sp_pen = to_sampler_params(base);
+        assert_eq!(sp_pen.suffix_repetition_length, sampling::WHOLE_REQUEST);
+
+        // 2. Incremental `<|end_message|>` tokenization matches full `Tokenizer::encode` bit-for-bit
+        //    across multi-turn continuations, tool JSON payloads, and concurrent branches.
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                {"id": 200005, "content": "<|message_system|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 200006, "content": "<|message_user|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 200007, "content": "<|message_model|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 200008, "content": "<|end_message|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 200009, "content": "<|content_text|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 200010, "content": "<|content_thinking|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "Split", "pattern": {"Regex": "\\S+|\\s+"}},
+            "post_processor": null,
+            "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+            "model": {
+                "type": "BPE",
+                "dropout": null,
+                "unk_token": null,
+                "continuing_subword_prefix": null,
+                "end_of_word_suffix": null,
+                "fuse_unk": false,
+                "byte_fallback": false,
+                "vocab": {
+                    "G": 0, "e": 1, "n": 2, "i": 3, "Ġ": 4, "a": 5, "b": 6, "c": 7,
+                    "1": 8, "2": 9, "+": 10, "=": 11, "?": 12, "Ċ": 13, ":": 14,
+                    "Ge": 15, "ni": 16, "Geni": 17, "Genie": 18, "Ġa": 19, "bc": 20
+                },
+                "merges": [
+                    ["G", "e"], ["n", "i"], ["Ge", "ni"], ["Geni", "e"], ["Ġ", "a"], ["b", "c"]
+                ]
+            }
+        });
+        let tokenizer =
+            Tokenizer::from_json(&tok_json.to_string()).expect("synthetic BPE tokenizer");
+        let end_id = tokenizer.id_of(inkling2::chat::TOK_END_MESSAGE);
+        assert_eq!(end_id, Some(200008));
+
+        let mut cache = RenderedPromptTokenCache::new(4);
+        let turn1 = "<|message_system|><|content_text|>Genie\n1+2=?<|end_message|><|message_user|><|content_text|> abc<|end_message|>";
+        let turn2_a = format!(
+            "{turn1}<|message_model|><|content_thinking|>Genie\n<|end_message|><|message_user|><|content_text|>1+2=2?<|end_message|>"
+        );
+        let turn2_b = format!(
+            "{turn1}<|message_model|><|content_text|> abc\nGenie<|end_message|><|message_user|><|content_text|>Genie?<|end_message|>"
+        );
+        let turn3_a = format!(
+            "{turn2_a}<|message_model|><|content_text|>Genie abc<|end_message|><|message_user|><|content_text|>?=?<|end_message|>"
+        );
+
+        for prompt in [
+            turn1,
+            turn2_a.as_str(),
+            turn2_a.as_str(),
+            turn2_b.as_str(),
+            turn3_a.as_str(),
+        ] {
+            let got = cache.encode_rendered(&tokenizer, end_id, prompt).unwrap();
+            let want = tokenizer.encode(prompt).unwrap();
+            assert_eq!(got, want, "incremental cache diverged for {prompt:?}");
+        }
+    }
+
+    #[derive(Debug)]
+    struct SyntheticInklingPage {
+        len_bytes: usize,
+    }
+
+    impl super::PageBacking for SyntheticInklingPage {
+        fn len(&self) -> usize {
+            self.len_bytes
+        }
+
+        fn as_bytes(&self) -> &[u8] {
+            &[]
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    fn inkling_prefix_cache_warn_evicts_checkpoints_first_caps_at_1gib_and_keeps_resume_point() {
+        use super::{
+            Arc, CacheGatedDelta, CacheSnapshot, InklingPrefixCache, InklingPrefixEntryKind, Page,
+            PageRef, PrefixCacheConfig,
+        };
+        use crate::memory_guard::WARN_MAX_SHED_BYTES;
+
+        let cfg = PrefixCacheConfig {
+            page_size: 16,
+            gdn_chunk: 16,
+            hot_bytes: 8 * 1024 * 1024 * 1024,
+            ttl_ms: 600_000,
+            salt: "test".to_string(),
+            cold_dir: None,
+            cold_disk_quota: None,
+            admission_total_bytes: 16 * 1024 * 1024 * 1024,
+            admission_session_bytes: 8 * 1024 * 1024 * 1024,
+        };
+        let mut cache = InklingPrefixCache::new(&cfg);
+        let ns = cache.namespace(false);
+        let mib = 1024 * 1024usize;
+
+        let insert_synthetic = |cache: &mut InklingPrefixCache,
+                                id_base: u64,
+                                tokens: &[u32],
+                                page_bytes: usize,
+                                snap_bytes: usize,
+                                now_ms: u64,
+                                kind: InklingPrefixEntryKind| {
+            let pages: Vec<PageRef> = (0..(tokens.len() / 16))
+                .map(|p| {
+                    Page::from_backing(
+                        id_base + p as u64,
+                        Arc::new(SyntheticInklingPage {
+                            len_bytes: page_bytes,
+                        }),
+                    )
+                })
+                .collect();
+            let snap = CacheSnapshot::complete(
+                tokens.len(),
+                CacheGatedDelta {
+                    convolution: vec![1u8; snap_bytes / 2],
+                    recurrent: vec![2u8; snap_bytes - snap_bytes / 2],
+                },
+            );
+            cache
+                .inner
+                .insert(&ns, tokens, &pages, Some(snap))
+                .expect("insert synthetic inkling entry");
+            drop(cache.inner.match_prefix(&ns, tokens, now_ms));
+            cache.record_tracked_entry(false, tokens, now_ms, kind);
+        };
+
+        // 1. Seed 10 large ordinary branches (`600 MiB` each = `6 GiB` total) plus one
+        //    disposable checkpoint leaf (`200 MiB`): first `Warn` tick must shed the
+        //    disposable checkpoint first and never exceed `WARN_MAX_SHED_BYTES` (`1 GiB`).
+        for i in 0..10u32 {
+            let toks: Vec<u32> = ((i + 1) * 100..(i + 1) * 100 + 16).collect();
+            insert_synthetic(
+                &mut cache,
+                u64::from(i) * 10 + 1,
+                &toks,
+                600 * mib,
+                4096,
+                u64::from(i + 1),
+                InklingPrefixEntryKind::Ordinary,
+            );
+        }
+        let ckpt_toks: Vec<u32> = (9_000..9_016).collect();
+        insert_synthetic(
+            &mut cache,
+            900,
+            &ckpt_toks,
+            200 * mib,
+            4096,
+            50,
+            InklingPrefixEntryKind::Checkpoint,
+        );
+        let newest_ordinary: Vec<u32> = (1_000..1_016).collect();
+        assert_eq!(
+            cache.resume_point_tokens(),
+            Some(newest_ordinary.as_slice())
+        );
+
+        let rep1 = cache.evict_warn_bytes(WARN_MAX_SHED_BYTES);
+        assert!(
+            rep1.evicted_bytes <= WARN_MAX_SHED_BYTES,
+            "InklingPrefixCache Warn shed {} bytes (> 1 GiB)",
+            rep1.evicted_bytes
+        );
+        assert_eq!(cache.inner.match_depth_hint(&ns, &ckpt_toks), 0);
+        assert_eq!(cache.inner.match_depth_hint(&ns, &newest_ordinary), 16);
+
+        // Drain all older branches via repeated `Warn` ticks; `newest_ordinary`
+        // (`keepResumePoint`) must survive every `Warn` trim and only clear on `1.0`.
+        for _ in 0..12 {
+            let r = cache.evict_warn_bytes(WARN_MAX_SHED_BYTES);
+            assert!(r.evicted_bytes <= WARN_MAX_SHED_BYTES);
+        }
+        assert_eq!(cache.inner.match_depth_hint(&ns, &newest_ordinary), 16);
+        assert_eq!(
+            cache.resume_point_tokens(),
+            Some(newest_ordinary.as_slice())
+        );
+
+        cache.evict_fraction(1.0);
+        assert_eq!(cache.stats().live_bytes, 0);
+    }
+
+    #[test]
+    fn inkling_prefix_cache_retains_two_distinct_branches_and_reclaims_superseded_ancestors() {
+        use super::{
+            Arc, CacheGatedDelta, CacheSnapshot, InklingPageBacking, InklingPrefixCache,
+            InklingPrefixEntryKind, Page, PageRef, PrefixCacheConfig,
+        };
+        use crate::memory_guard::WARN_MAX_SHED_BYTES;
+        use metal::kv_pool::{KvFormat, KvPagePool, KvPoolLayout};
+
+        let cfg = PrefixCacheConfig {
+            page_size: 16,
+            gdn_chunk: 16,
+            hot_bytes: 8 * 1024 * 1024 * 1024,
+            ttl_ms: 600_000,
+            salt: "multi-branch-test".to_string(),
+            cold_dir: None,
+            cold_disk_quota: None,
+            admission_total_bytes: 16 * 1024 * 1024 * 1024,
+            admission_session_bytes: 8 * 1024 * 1024 * 1024,
+        };
+        // Protect `concurrency = 2` distinct conversation branches with a 32-token
+        // (2-page) sliding window.
+        let mut cache = InklingPrefixCache::new(&cfg)
+            .with_model_facts(
+                32,
+                KvFormat::Int8,
+                "inkling2/test".to_string(),
+                "weights".to_string(),
+            )
+            .with_max_protected_branches(2);
+        let ns = cache.namespace(false);
+        let mib = 1024 * 1024usize;
+
+        let insert_synthetic = |cache: &mut InklingPrefixCache,
+                                id_base: u64,
+                                tokens: &[u32],
+                                page_bytes: usize,
+                                snap_bytes: usize,
+                                now_ms: u64,
+                                kind: InklingPrefixEntryKind| {
+            let pages: Vec<PageRef> = (0..(tokens.len() / 16))
+                .map(|p| {
+                    Page::from_backing(
+                        id_base + p as u64,
+                        Arc::new(SyntheticInklingPage {
+                            len_bytes: page_bytes,
+                        }),
+                    )
+                })
+                .collect();
+            let snap = CacheSnapshot::complete(
+                tokens.len(),
+                CacheGatedDelta {
+                    convolution: vec![1u8; snap_bytes / 2],
+                    recurrent: vec![2u8; snap_bytes - snap_bytes / 2],
+                },
+            );
+            cache
+                .inner
+                .insert(&ns, tokens, &pages, Some(snap))
+                .expect("insert synthetic branch entry");
+            drop(cache.inner.match_prefix(&ns, tokens, now_ms));
+            cache.record_tracked_entry(false, tokens, now_ms, kind);
+        };
+
+        // Branch A (older conversation resume point) + Branch B (active multi-turn
+        // conversation with intermediate checkpoints + superseded turns) + Branch C
+        // (stale third branch) + standalone disposable checkpoint.
+        let branch_a: Vec<u32> = (10_000..10_064).collect();
+        let branch_c: Vec<u32> = (30_000..30_064).collect();
+        let branch_b_full: Vec<u32> = (20_000..20_096).collect();
+        let disposable_ckpt: Vec<u32> = (40_000..40_016).collect();
+
+        insert_synthetic(
+            &mut cache,
+            100,
+            &branch_c,
+            150 * mib,
+            4096,
+            1,
+            InklingPrefixEntryKind::Ordinary,
+        );
+        insert_synthetic(
+            &mut cache,
+            200,
+            &branch_a,
+            150 * mib,
+            4096,
+            10,
+            InklingPrefixEntryKind::Ordinary,
+        );
+        // Simulate Branch B advancing through intermediate checkpoint and multiple turns.
+        insert_synthetic(
+            &mut cache,
+            300,
+            &branch_b_full[..32],
+            150 * mib,
+            16 * mib,
+            20,
+            InklingPrefixEntryKind::Checkpoint,
+        );
+        insert_synthetic(
+            &mut cache,
+            300,
+            &branch_b_full[..64],
+            150 * mib,
+            16 * mib,
+            30,
+            InklingPrefixEntryKind::Ordinary,
+        );
+        insert_synthetic(
+            &mut cache,
+            300,
+            &branch_b_full[..96],
+            150 * mib,
+            4096,
+            40,
+            InklingPrefixEntryKind::Ordinary,
+        );
+        insert_synthetic(
+            &mut cache,
+            400,
+            &disposable_ckpt,
+            200 * mib,
+            4096,
+            50,
+            InklingPrefixEntryKind::Checkpoint,
+        );
+
+        let protected = cache.protected_resume_point_tokens();
+        assert_eq!(protected.len(), 2);
+        assert!(protected.contains(&branch_a.as_slice()));
+        assert!(protected.contains(&branch_b_full.as_slice()));
+
+        // Repeated Warn trims must shed the standalone disposable checkpoint, Branch B's
+        // intermediate checkpoints / superseded turns, and stale Branch C — while keeping
+        // BOTH Branch A and Branch B's resume points hot in RAM.
+        for _ in 0..8 {
+            let r = cache.evict_warn_bytes(WARN_MAX_SHED_BYTES);
+            assert!(r.evicted_bytes <= WARN_MAX_SHED_BYTES);
+        }
+        assert_eq!(cache.inner.match_depth_hint(&ns, &disposable_ckpt), 0);
+        assert_eq!(cache.inner.match_depth_hint(&ns, &branch_c), 0);
+        assert_eq!(
+            cache.inner.match_depth_hint(&ns, &branch_a),
+            branch_a.len(),
+            "Branch A resume point must stay hot across Warn eviction"
+        );
+        assert_eq!(
+            cache.inner.match_depth_hint(&ns, &branch_b_full),
+            branch_b_full.len(),
+            "Branch B resume point must stay hot across Warn eviction"
+        );
+
+        // Now verify real `KvPagePool` local-page reclamation: when Branch B accumulates
+        // superseded multi-turn local SWA pages that exhaust `local_pool`,
+        // `reclaim_for_pool_headroom` strips Branch B's expired ancestor local pages
+        // WITHOUT evicting Branch A!
+        let Ok(device) = metal::nn::Device::open(&[]) else {
+            return;
+        };
+        let global_layout = KvPoolLayout::new(KvFormat::Int8, 1, 16, 2, 16).unwrap();
+        let local_layout = KvPoolLayout::new(KvFormat::Int8, 1, 16, 2, 16).unwrap();
+        let global_pool = Arc::new(KvPagePool::new(&device, global_layout, 32).unwrap());
+        let local_pool = Arc::new(KvPagePool::new(&device, local_layout, 12).unwrap());
+
+        let mut pool_cache = InklingPrefixCache::new(&cfg)
+            .with_model_facts(
+                32,
+                KvFormat::Int8,
+                "inkling2/pool-test".to_string(),
+                "weights".to_string(),
+            )
+            .with_max_protected_branches(2);
+        let pns = pool_cache.namespace(false);
+        let make_snap = |depth: usize| {
+            CacheSnapshot::complete(
+                depth,
+                CacheGatedDelta {
+                    convolution: vec![1u8; 64],
+                    recurrent: vec![0u8; 16],
+                },
+            )
+        };
+
+        // Branch A (4 pages = 64 tokens, 2 local pages at tail [2..4)).
+        let a_toks: Vec<u32> = (1_000..1_064).collect();
+        let a_pages: Vec<PageRef> = (0..4)
+            .map(|p| {
+                let gp = Arc::new(global_pool.allocate().unwrap());
+                let lp = (p >= 2).then(|| Arc::new(local_pool.allocate().unwrap()));
+                let pid = pool_cache.next_page_id;
+                pool_cache.next_page_id += 1;
+                Page::from_backing(pid, Arc::new(InklingPageBacking::new(Some(gp), lp)))
+            })
+            .collect();
+        pool_cache
+            .inner
+            .insert(&pns, &a_toks, &a_pages, Some(make_snap(64)))
+            .unwrap();
+        drop(pool_cache.inner.match_prefix(&pns, &a_toks, 1));
+        pool_cache.record_tracked_entry(false, &a_toks, 1, InklingPrefixEntryKind::Ordinary);
+        drop(a_pages);
+
+        // Branch B advances across 4 turns (32 -> 64 -> 96 -> 128 tokens), attaching 2
+        // local pages per turn (8 local pages total + 2 from Branch A = 10/12 used!).
+        let b_full: Vec<u32> = (2_000..2_128).collect();
+        let mut b_pages: Vec<PageRef> = Vec::new();
+        for turn in 1..=4usize {
+            let depth = turn * 32;
+            for _ in 0..2 {
+                let gp = Arc::new(global_pool.allocate().unwrap());
+                let lp = Some(Arc::new(local_pool.allocate().unwrap()));
+                let pid = pool_cache.next_page_id;
+                pool_cache.next_page_id += 1;
+                b_pages.push(Page::from_backing(
+                    pid,
+                    Arc::new(InklingPageBacking::new(Some(gp), lp)),
+                ));
+            }
+            pool_cache
+                .inner
+                .insert(&pns, &b_full[..depth], &b_pages, Some(make_snap(depth)))
+                .unwrap();
+            drop(
+                pool_cache
+                    .inner
+                    .match_prefix(&pns, &b_full[..depth], turn as u64 + 10),
+            );
+            pool_cache.record_tracked_entry(
+                false,
+                &b_full[..depth],
+                turn as u64 + 10,
+                InklingPrefixEntryKind::Ordinary,
+            );
+        }
+        drop(b_pages);
+
+        assert_eq!(
+            local_pool.free_pages(),
+            2,
+            "10 of 12 local pages should be occupied before ancestor reclamation"
+        );
+
+        // Request 6 free local pages: Stage 2 must reclaim Branch B's 6 expired ancestor
+        // local pages (freeing 2 -> 8 free pages) while keeping BOTH Branch A (64 tokens)
+        // and Branch B (128 tokens) 100% hot with intact tail local pages!
+        pool_cache.reclaim_for_pool_headroom(&global_pool, &local_pool, 2, 6);
+        assert!(
+            local_pool.free_pages() >= 6,
+            "reclaiming superseded ancestors must free expired local pages (free={})",
+            local_pool.free_pages()
+        );
+        assert_eq!(
+            pool_cache.inner.match_depth_hint(&pns, &a_toks),
+            64,
+            "Branch A must remain 100% hot in RAM"
+        );
+        assert_eq!(
+            pool_cache.inner.match_depth_hint(&pns, &b_full),
+            128,
+            "Branch B must remain 100% hot in RAM"
+        );
+        // Verify Branch A and Branch B both still have intact local pages on their
+        // active sliding windows (`[len - 32 .. len)`).
+        let a_match = pool_cache.inner.match_prefix(&pns, &a_toks, 100);
+        assert_eq!(a_match.matched_tokens(), 64);
+        assert!(a_match.pages()[2..4].iter().all(|p| {
+            p.backing()
+                .and_then(|b| b.as_any().downcast_ref::<InklingPageBacking>())
+                .is_some_and(|ib| ib.local_page().is_some())
+        }));
+        drop(a_match);
+        let b_match = pool_cache.inner.match_prefix(&pns, &b_full, 100);
+        assert_eq!(b_match.matched_tokens(), 128);
+        assert!(b_match.pages()[6..8].iter().all(|p| {
+            p.backing()
+                .and_then(|b| b.as_any().downcast_ref::<InklingPageBacking>())
+                .is_some_and(|ib| ib.local_page().is_some())
+        }));
+        assert!(
+            b_match.pages()[0..6].iter().all(|p| {
+                p.backing()
+                    .and_then(|b| b.as_any().downcast_ref::<InklingPageBacking>())
+                    .is_some_and(|ib| ib.local_page().is_none())
+            }),
+            "Branch B's expired ancestor pages must have released their local_page references"
+        );
+        drop(b_match);
+    }
+
+    #[test]
+    fn inkling_prefix_cache_protects_distinct_session_across_divergent_sibling_tails() {
+        use std::sync::Arc;
+
+        use cache::page::Page;
+        use metal::kv_pool::{KvFormat, KvPagePool, KvPoolLayout};
+
+        use super::{
+            CacheGatedDelta, CacheSnapshot, InklingPageBacking, InklingPrefixCache,
+            InklingPrefixEntryKind,
+        };
+        use crate::PrefixCacheConfig;
+
+        let Ok(device) = metal::nn::Device::open(&[]) else {
+            return;
+        };
+        let cfg = PrefixCacheConfig {
+            page_size: 16,
+            gdn_chunk: 16,
+            hot_bytes: 8 * 1024 * 1024 * 1024,
+            ttl_ms: 600_000,
+            salt: "sibling-tail-test".to_string(),
+            cold_dir: None,
+            cold_disk_quota: None,
+            admission_total_bytes: 16 * 1024 * 1024 * 1024,
+            admission_session_bytes: 8 * 1024 * 1024 * 1024,
+        };
+        let mut cache = InklingPrefixCache::new(&cfg)
+            .with_model_facts(
+                32,
+                KvFormat::Bf16,
+                "inkling2/sibling-tail".to_string(),
+                "weights".to_string(),
+            )
+            .with_max_protected_branches(2);
+        let ns = cache.namespace(false);
+
+        let global_layout = KvPoolLayout::new(KvFormat::Bf16, 1, 16, 2, 16).unwrap();
+        let local_layout = KvPoolLayout::new(KvFormat::Bf16, 1, 16, 2, 16).unwrap();
+        let global_pool = KvPagePool::new(&device, global_layout, 64).unwrap();
+        let local_pool = KvPagePool::new(&device, local_layout, 16).unwrap();
+        let make_snap = |depth: usize| {
+            CacheSnapshot::complete(
+                depth,
+                CacheGatedDelta {
+                    convolution: vec![1u8; 64],
+                    recurrent: vec![0u8; 16],
+                },
+            )
+        };
+
+        // Session A (distinct older conversation, 64 tokens = 4 global + 2 local pages).
+        let sess_a: Vec<u32> = (100_000..100_064).collect();
+        let a_pages: Vec<cache::page::PageRef> = (0..4usize)
+            .map(|p| {
+                let gp = Some(Arc::new(global_pool.allocate().unwrap()));
+                let lp = (p >= 2).then(|| Arc::new(local_pool.allocate().unwrap()));
+                let pid = cache.next_page_id;
+                cache.next_page_id += 1;
+                Page::from_backing(pid, Arc::new(InklingPageBacking::new(gp, lp)))
+            })
+            .collect();
+        cache
+            .inner
+            .insert(&ns, &sess_a, &a_pages, Some(make_snap(64)))
+            .unwrap();
+        drop(cache.inner.match_prefix(&ns, &sess_a, 1));
+        cache.record_tracked_entry(false, &sess_a, 1, InklingPrefixEntryKind::Ordinary);
+        drop(a_pages);
+
+        // Session B advances across 4 multi-turn replay steps where each completed turn
+        // appends a divergent assistant output page (making each earlier turn a sibling leaf
+        // sharing >= 75% of its prefix with the newer Session B turns).
+        let b_trunk: Vec<u32> = (200_000..200_160).collect();
+        let mut shared_b_pages: Vec<cache::page::PageRef> = Vec::new();
+        for turn in 0..4usize {
+            let prompt_depth = 64 + turn * 32; // 64, 96, 128, 160
+            let prompt_pages = prompt_depth / 16;
+            while shared_b_pages.len() < prompt_pages {
+                let gp = Some(Arc::new(global_pool.allocate().unwrap()));
+                let lp = Some(Arc::new(local_pool.allocate().unwrap()));
+                let pid = cache.next_page_id;
+                cache.next_page_id += 1;
+                shared_b_pages.push(Page::from_backing(
+                    pid,
+                    Arc::new(InklingPageBacking::new(gp, lp)),
+                ));
+            }
+            let mut turn_toks = b_trunk[..prompt_depth].to_vec();
+            let gen_base = 500_000u32 + (turn as u32) * 100;
+            turn_toks.extend(gen_base..(gen_base + 16));
+            let mut turn_pages = shared_b_pages.clone();
+            let gp = Some(Arc::new(global_pool.allocate().unwrap()));
+            let lp = Some(Arc::new(local_pool.allocate().unwrap()));
+            let pid = cache.next_page_id;
+            cache.next_page_id += 1;
+            turn_pages.push(Page::from_backing(
+                pid,
+                Arc::new(InklingPageBacking::new(gp, lp)),
+            ));
+            let t_depth = turn_toks.len();
+            cache
+                .inner
+                .insert(&ns, &turn_toks, &turn_pages, Some(make_snap(t_depth)))
+                .unwrap();
+            drop(cache.inner.match_prefix(&ns, &turn_toks, 10 + turn as u64));
+            cache.record_tracked_entry(
+                false,
+                &turn_toks,
+                10 + turn as u64,
+                InklingPrefixEntryKind::Ordinary,
+            );
+        }
+        drop(shared_b_pages);
+
+        // `select_resume_point_indices` must protect Session A AND Session B's newest leaf
+        // (never filling both protected slots with two divergent sibling tails of Session B).
+        let protected = cache.protected_resume_point_tokens();
+        assert_eq!(protected.len(), 2);
+        assert!(
+            protected.contains(&sess_a.as_slice()),
+            "distinct Session A must stay protected despite Session B's 4 divergent sibling tails"
+        );
+
+        // Exhaust local pool and reclaim 8 free local pages: Stage 4 must evict Session B's
+        // stale sibling tails and re-strip newly unpinned shared-trunk local pages WITHOUT
+        // evicting Session A!
+        cache.reclaim_for_pool_headroom(&global_pool, &local_pool, 2, 8);
+        assert!(
+            local_pool.free_pages() >= 8,
+            "reclaiming stale sibling tails + trunk local pages must free >= 8 local pages (got {})",
+            local_pool.free_pages()
+        );
+        assert_eq!(
+            cache.inner.match_depth_hint(&ns, &sess_a),
+            64,
+            "distinct Session A must remain 100% hot in RAM after Session B sibling reclamation"
+        );
+    }
+
+    #[test]
+    fn inkling_prefix_cache_reclaim_stops_at_pool_target_and_persists_stripped_ordinary_to_cold() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use cache::page::{Page, PageRef};
+        use metal::kv_pool::{KvPagePool, KvPoolLayout};
+
+        use super::{
+            cold_unix_ms, CacheGatedDelta, CacheSnapshot, InklingPageBacking, InklingPrefixCache,
+            InklingPrefixEntryKind,
+        };
+
+        let Ok(device) = metal::nn::Device::open(&[]) else {
+            return;
+        };
+        let page_size = 32usize;
+        let base_depth = cache::cold::MIN_RESTORE_TOKENS; // 2048 tokens = 64 pages
+        let turn2_depth = base_depth + 256; // 2304 tokens = 72 pages
+        let turn3_depth = base_depth + 512; // 2560 tokens = 80 pages
+        let pool_layout = KvPoolLayout::new(KvFormat::Int8, 1, page_size, 1, 16).unwrap();
+        let global_pool = Arc::new(KvPagePool::new(&device, pool_layout, 256).unwrap());
+        let local_pool = Arc::new(KvPagePool::new(&device, pool_layout, 128).unwrap());
+
+        let cold_dir =
+            std::env::temp_dir().join(format!("genie-inkling-strip-cold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cold_dir);
+
+        let cfg = PrefixCacheConfig {
+            page_size,
+            gdn_chunk: 1,
+            hot_bytes: 64 * 1024 * 1024,
+            ttl_ms: 600_000,
+            admission_total_bytes: 128 * 1024 * 1024,
+            admission_session_bytes: 128 * 1024 * 1024,
+            salt: "strip-cold".to_string(),
+            cold_dir: Some(cold_dir.clone()),
+            cold_disk_quota: Some(128 * 1024 * 1024),
+        };
+        let mut cache = InklingPrefixCache::new(&cfg)
+            .with_model_facts(
+                256,
+                KvFormat::Int8,
+                "inkling2/strip-cold".to_string(),
+                "w1".to_string(),
+            )
+            .with_max_protected_branches(2);
+        cache.open_cold(&cfg, false).expect("open cold tier");
+        let ns = cache.namespace(false);
+        let make_snap = |depth: usize| {
+            CacheSnapshot::complete(
+                depth,
+                CacheGatedDelta {
+                    convolution: vec![1u8; 64],
+                    recurrent: vec![0u8; 16],
+                },
+            )
+        };
+
+        // Branch A (older): advances base_depth -> turn2_depth -> turn3_depth.
+        // Only `base_depth` was initially written to ColdTier; `turn2_depth` is within
+        // the incremental stride and lives hot-only until stripped.
+        let a_full: Vec<u32> = (10_000..10_000 + turn3_depth as u32).collect();
+        let mut a_pages: Vec<PageRef> = Vec::new();
+        for (turn_idx, depth) in [base_depth, turn2_depth, turn3_depth]
+            .into_iter()
+            .enumerate()
+        {
+            let target_pages = depth / page_size;
+            while a_pages.len() < target_pages {
+                let p = a_pages.len();
+                let gp = Arc::new(global_pool.allocate().unwrap());
+                let lp = (p >= (base_depth - 256) / page_size)
+                    .then(|| Arc::new(local_pool.allocate().unwrap()));
+                let pid = cache.next_page_id;
+                cache.next_page_id += 1;
+                a_pages.push(Page::from_backing(
+                    pid,
+                    Arc::new(InklingPageBacking::new(Some(gp), lp)),
+                ));
+            }
+            let snap = make_snap(depth);
+            cache
+                .inner
+                .insert(&ns, &a_full[..depth], &a_pages, Some(snap.clone()))
+                .unwrap();
+            drop(
+                cache
+                    .inner
+                    .match_prefix(&ns, &a_full[..depth], turn_idx as u64 + 1),
+            );
+            cache.record_tracked_entry(
+                false,
+                &a_full[..depth],
+                turn_idx as u64 + 1,
+                InklingPrefixEntryKind::Ordinary,
+            );
+            if depth == base_depth {
+                let cold_ns = cache.cold_namespace(false, &a_full[..depth]);
+                cache.persist_checkpoint_to_cold(
+                    &cold_ns,
+                    &a_full[..depth],
+                    &a_pages,
+                    &snap,
+                    true,
+                    cold_unix_ms(),
+                );
+            }
+        }
+        drop(a_pages);
+
+        // Branch B (newer): also has a superseded Ordinary ancestor (base_depth -> turn2_depth).
+        let b_full: Vec<u32> = (50_000..50_000 + turn2_depth as u32).collect();
+        let mut b_pages: Vec<PageRef> = Vec::new();
+        for (turn_idx, depth) in [base_depth, turn2_depth].into_iter().enumerate() {
+            let target_pages = depth / page_size;
+            while b_pages.len() < target_pages {
+                let p = b_pages.len();
+                let gp = Arc::new(global_pool.allocate().unwrap());
+                let lp = (p >= (base_depth - 256) / page_size)
+                    .then(|| Arc::new(local_pool.allocate().unwrap()));
+                let pid = cache.next_page_id;
+                cache.next_page_id += 1;
+                b_pages.push(Page::from_backing(
+                    pid,
+                    Arc::new(InklingPageBacking::new(Some(gp), lp)),
+                ));
+            }
+            let snap = make_snap(depth);
+            cache
+                .inner
+                .insert(&ns, &b_full[..depth], &b_pages, Some(snap))
+                .unwrap();
+            drop(
+                cache
+                    .inner
+                    .match_prefix(&ns, &b_full[..depth], turn_idx as u64 + 20),
+            );
+            cache.record_tracked_entry(
+                false,
+                &b_full[..depth],
+                turn_idx as u64 + 20,
+                InklingPrefixEntryKind::Ordinary,
+            );
+        }
+        drop(b_pages);
+
+        // Wait for initial base_depth cold write to flush.
+        for _ in 0..200 {
+            cache.poll_cold(cold_unix_ms() + 60_000);
+            if cache
+                .cold
+                .as_ref()
+                .is_some_and(|c| c.in_flight_writes.is_empty())
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Request just 8 more free local pages than currently available:
+        // Stage 2 strips Branch A's superseded ancestors (freeing 16 local pages),
+        // skips re-persisting `turn2_depth` because `base_depth` is already on SSD
+        // within `COLD_INCREMENTAL_REFRESH_STRIDE_TOKENS`, AND stops before
+        // touching Branch B's superseded ancestor `base_depth`.
+        let cold_ns_a = cache.cold_namespace(false, &a_full[..turn2_depth]);
+        assert!(
+            cache
+                .cold
+                .as_ref()
+                .unwrap()
+                .tier
+                .contains_record(&cold_ns_a, base_depth),
+            "initial base_depth record must be present on SSD before reclamation"
+        );
+        let persisted_before = cache.cold.as_ref().unwrap().tier.counters().persisted;
+        let needed_local = local_pool.free_pages() + 8;
+        cache.reclaim_for_pool_headroom(&global_pool, &local_pool, 0, needed_local);
+        assert!(
+            local_pool.free_pages() >= needed_local,
+            "pool reclamation must reach needed_local"
+        );
+        // Branch B's ancestor at `base_depth` must remain intact because pool_target
+        // was satisfied after stripping Branch A alone.
+        let b_sub = cache.inner.match_prefix(&ns, &b_full[..base_depth], 100);
+        assert_eq!(
+            b_sub.snapshot().map(|s| s.depth()),
+            Some(base_depth),
+            "reclaim_for_pool_headroom must stop stripping once pool_target is met"
+        );
+        drop(b_sub);
+
+        assert!(
+            cache.cold.as_ref().unwrap().in_flight_writes.is_empty(),
+            "stripping a superseded Ordinary ancestor already covered within refresh stride must not queue a redundant cold write"
+        );
+        cache.poll_cold(cold_unix_ms() + 60_000);
+        assert_eq!(
+            cache.cold.as_ref().unwrap().tier.counters().persisted,
+            persisted_before,
+            "redundant cold write within refresh stride must be skipped"
+        );
+        assert!(
+            cache
+                .cold
+                .as_ref()
+                .unwrap()
+                .tier
+                .contains_record(&cold_ns_a, base_depth),
+            "existing cold record at base_depth must remain intact"
+        );
+        assert!(
+            !cache
+                .cold
+                .as_ref()
+                .unwrap()
+                .tier
+                .contains_record(&cold_ns_a, turn2_depth),
+            "turn2_depth within refresh stride must be coalesced"
+        );
+
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&cold_dir);
+    }
+
+    #[test]
+    fn inkling_prefix_cache_strip_branch_ancestors_coalesces_to_deepest_ordinary_ancestor() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use cache::page::{Page, PageRef};
+        use metal::kv_pool::{KvPagePool, KvPoolLayout};
+
+        use super::{
+            cold_unix_ms, CacheGatedDelta, CacheSnapshot, InklingPageBacking, InklingPrefixCache,
+            InklingPrefixEntryKind,
+        };
+
+        let Ok(device) = metal::nn::Device::open(&[]) else {
+            return;
+        };
+        let page_size = 32usize;
+        let d1 = cache::cold::MIN_RESTORE_TOKENS; // 2048
+        let d2 = d1 + 256; // 2304
+        let d3 = d1 + 512; // 2560 (deepest stripped Ordinary ancestor)
+        let d4 = d1 + 768; // 2816 (live leaf)
+        let d5 = d1 + 1024; // 3072 (subsequent turn within stride of d3)
+        let pool_layout = KvPoolLayout::new(KvFormat::Int8, 1, page_size, 1, 16).unwrap();
+        let global_pool = Arc::new(KvPagePool::new(&device, pool_layout, 256).unwrap());
+        let local_pool = Arc::new(KvPagePool::new(&device, pool_layout, 256).unwrap());
+
+        let cold_dir = std::env::temp_dir().join(format!(
+            "genie-inkling-strip-coalesce-deepest-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cold_dir);
+
+        let cfg = PrefixCacheConfig {
+            page_size,
+            gdn_chunk: 1,
+            hot_bytes: 64 * 1024 * 1024,
+            ttl_ms: 600_000,
+            admission_total_bytes: 128 * 1024 * 1024,
+            admission_session_bytes: 128 * 1024 * 1024,
+            salt: "strip-coalesce-deepest".to_string(),
+            cold_dir: Some(cold_dir.clone()),
+            cold_disk_quota: Some(128 * 1024 * 1024),
+        };
+        let mut cache = InklingPrefixCache::new(&cfg)
+            .with_model_facts(
+                256,
+                KvFormat::Int8,
+                "inkling2/strip-coalesce".to_string(),
+                "w1".to_string(),
+            )
+            .with_max_protected_branches(2);
+        cache.open_cold(&cfg, false).expect("open cold tier");
+        let ns = cache.namespace(false);
+        let make_snap = |depth: usize| {
+            CacheSnapshot::complete(
+                depth,
+                CacheGatedDelta {
+                    convolution: vec![1u8; 64],
+                    recurrent: vec![0u8; 16],
+                },
+            )
+        };
+
+        // Branch has NO cold record yet and accumulates 3 superseded Ordinary ancestors
+        // (d1, d2, d3) underneath leaf d4.
+        let full: Vec<u32> = (30_000..30_000 + d5 as u32).collect();
+        let mut pages: Vec<PageRef> = Vec::new();
+        for (turn_idx, depth) in [d1, d2, d3, d4].into_iter().enumerate() {
+            let target_pages = depth / page_size;
+            while pages.len() < target_pages {
+                let p = pages.len();
+                let gp = Arc::new(global_pool.allocate().unwrap());
+                let lp =
+                    (p >= (d1 - 256) / page_size).then(|| Arc::new(local_pool.allocate().unwrap()));
+                let pid = cache.next_page_id;
+                cache.next_page_id += 1;
+                pages.push(Page::from_backing(
+                    pid,
+                    Arc::new(InklingPageBacking::new(Some(gp), lp)),
+                ));
+            }
+            cache
+                .inner
+                .insert(&ns, &full[..depth], &pages, Some(make_snap(depth)))
+                .unwrap();
+            drop(
+                cache
+                    .inner
+                    .match_prefix(&ns, &full[..depth], turn_idx as u64 + 1),
+            );
+            cache.record_tracked_entry(
+                false,
+                &full[..depth],
+                turn_idx as u64 + 1,
+                InklingPrefixEntryKind::Ordinary,
+            );
+        }
+
+        // Stripping superseded Ordinary ancestors must persist ONLY the deepest one (`d3`).
+        let _ = cache.strip_branch_ancestors(u64::MAX, u64::MAX, true, None);
+        let cold_ns = cache.cold_namespace(false, &full[..d3]);
+        for _ in 0..400 {
+            cache.poll_cold(cold_unix_ms() + 60_000);
+            if cache
+                .cold
+                .as_ref()
+                .is_some_and(|c| c.in_flight_writes.is_empty() && c.tier.counters().persisted >= 1)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let cold = cache.cold.as_ref().unwrap();
+        assert_eq!(
+            cold.tier.counters().persisted,
+            1,
+            "strip_branch_ancestors must persist at most the single deepest Ordinary ancestor"
+        );
+        assert!(cold.tier.contains_record(&cold_ns, d3));
+        assert!(!cold.tier.contains_record(&cold_ns, d1));
+        assert!(!cold.tier.contains_record(&cold_ns, d2));
+
+        // Advance to d5 so d4 becomes a superseded Ordinary ancestor within
+        // `COLD_INCREMENTAL_REFRESH_STRIDE_TOKENS` of `d3`: stripping must skip cold persistence.
+        let target_pages = d5 / page_size;
+        while pages.len() < target_pages {
+            let gp = Arc::new(global_pool.allocate().unwrap());
+            let lp = Some(Arc::new(local_pool.allocate().unwrap()));
+            let pid = cache.next_page_id;
+            cache.next_page_id += 1;
+            pages.push(Page::from_backing(
+                pid,
+                Arc::new(InklingPageBacking::new(Some(gp), lp)),
+            ));
+        }
+        cache
+            .inner
+            .insert(&ns, &full[..d5], &pages, Some(make_snap(d5)))
+            .unwrap();
+        drop(cache.inner.match_prefix(&ns, &full[..d5], 10));
+        cache.record_tracked_entry(false, &full[..d5], 10, InklingPrefixEntryKind::Ordinary);
+        drop(pages);
+
+        let _ = cache.strip_branch_ancestors(u64::MAX, u64::MAX, true, None);
+        cache.poll_cold(cold_unix_ms() + 60_000);
+        let cold = cache.cold.as_ref().unwrap();
+        assert!(cold.in_flight_writes.is_empty());
+        assert_eq!(
+            cold.tier.counters().persisted,
+            1,
+            "ancestor within refresh stride of existing cold record must not trigger another write"
+        );
+        assert!(!cold.tier.contains_record(&cold_ns, d4));
+
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&cold_dir);
+    }
+
+    #[test]
+    fn inkling_prefix_cache_reclaim_for_hot_budget_strips_ancestors_and_persists_overflow_to_cold()
+    {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use cache::page::{Page, PageRef};
+        use metal::kv_pool::{KvPagePool, KvPoolLayout};
+
+        use super::{
+            cold_unix_ms, CacheGatedDelta, CacheSnapshot, InklingPageBacking, InklingPrefixCache,
+            InklingPrefixEntryKind,
+        };
+
+        let Ok(device) = metal::nn::Device::open(&[]) else {
+            return;
+        };
+        let page_size = 32usize;
+        let base_depth = cache::cold::MIN_RESTORE_TOKENS; // 2048 tokens = 64 pages
+        let s1_turn2 = base_depth + 256; // 2304 tokens = 72 pages
+        let s1_turn3 = base_depth + 512; // 2560 tokens = 80 pages
+        let global_layout = KvPoolLayout::new(KvFormat::Int8, 1, page_size, 1, 16).unwrap();
+        let local_layout = KvPoolLayout::new(KvFormat::Int8, 4, page_size, 1, 16).unwrap();
+        let global_pool = Arc::new(KvPagePool::new(&device, global_layout, 512).unwrap());
+        let local_pool = Arc::new(KvPagePool::new(&device, local_layout, 512).unwrap());
+        let g_slot = global_layout.slot_bytes() as u64;
+        let l_slot = local_layout.slot_bytes() as u64;
+
+        let cold_dir = std::env::temp_dir().join(format!(
+            "genie-inkling-hot-budget-overflow-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cold_dir);
+
+        // Size `hot_bytes` to fit clean Session-2 (64g + 8l) + clean Session-1 (80g + 8l)
+        // plus modest headroom, but NOT Session-1 with 16 extra expired ancestor local pages.
+        let clean_both = (64 + 80) * g_slot + (8 + 8) * l_slot + 4096;
+        let cfg = PrefixCacheConfig {
+            page_size,
+            gdn_chunk: 1,
+            hot_bytes: clean_both + 4 * l_slot,
+            ttl_ms: 600_000,
+            admission_total_bytes: 64 * 1024 * 1024,
+            admission_session_bytes: 64 * 1024 * 1024,
+            salt: "hot-budget-overflow".to_string(),
+            cold_dir: Some(cold_dir.clone()),
+            cold_disk_quota: Some(128 * 1024 * 1024),
+        };
+        let mut cache = InklingPrefixCache::new(&cfg)
+            .with_model_facts(
+                256,
+                KvFormat::Int8,
+                "inkling2/hot-budget".to_string(),
+                "w1".to_string(),
+            )
+            .with_max_protected_branches(2);
+        cache.open_cold(&cfg, false).expect("open cold tier");
+        let ns = cache.namespace(false);
+        let make_snap = |depth: usize| {
+            CacheSnapshot::complete(
+                depth,
+                CacheGatedDelta {
+                    convolution: vec![1u8; 64],
+                    recurrent: vec![0u8; 16],
+                },
+            )
+        };
+
+        // Session-2 (older leaf, 64 global + 8 local pages).
+        let s2_toks: Vec<u32> = (10_000..10_000 + base_depth as u32).collect();
+        let s2_pages: Vec<PageRef> = (0..64usize)
+            .map(|p| {
+                let gp = Arc::new(global_pool.allocate().unwrap());
+                let lp = (p >= 56).then(|| Arc::new(local_pool.allocate().unwrap()));
+                let pid = cache.next_page_id;
+                cache.next_page_id += 1;
+                Page::from_backing(pid, Arc::new(InklingPageBacking::new(Some(gp), lp)))
+            })
+            .collect();
+        cache
+            .inner
+            .insert(&ns, &s2_toks, &s2_pages, Some(make_snap(base_depth)))
+            .unwrap();
+        drop(cache.inner.match_prefix(&ns, &s2_toks, 1));
+        cache.record_tracked_entry(false, &s2_toks, 1, InklingPrefixEntryKind::Ordinary);
+        drop(s2_pages);
+
+        // Session-1 advances across 3 turns, retaining expired local pages on pages [56..72).
+        let s1_toks: Vec<u32> = (50_000..50_000 + s1_turn3 as u32).collect();
+        let mut s1_pages: Vec<PageRef> = Vec::new();
+        for (turn_idx, depth) in [base_depth, s1_turn2, s1_turn3].into_iter().enumerate() {
+            let target_pages = depth / page_size;
+            while s1_pages.len() < target_pages {
+                let p = s1_pages.len();
+                let gp = Arc::new(global_pool.allocate().unwrap());
+                let lp = (p >= 56).then(|| Arc::new(local_pool.allocate().unwrap()));
+                let pid = cache.next_page_id;
+                cache.next_page_id += 1;
+                s1_pages.push(Page::from_backing(
+                    pid,
+                    Arc::new(InklingPageBacking::new(Some(gp), lp)),
+                ));
+            }
+            cache
+                .inner
+                .insert(&ns, &s1_toks[..depth], &s1_pages, Some(make_snap(depth)))
+                .unwrap();
+            drop(
+                cache
+                    .inner
+                    .match_prefix(&ns, &s1_toks[..depth], turn_idx as u64 + 10),
+            );
+            cache.record_tracked_entry(
+                false,
+                &s1_toks[..depth],
+                turn_idx as u64 + 10,
+                InklingPrefixEntryKind::Ordinary,
+            );
+        }
+        drop(s1_pages);
+
+        assert!(
+            cache.inner.stats().live_bytes > cache.hot_bytes as u64,
+            "expired ancestor local pages should push live_bytes past hot_bytes"
+        );
+
+        // Part A: `reclaim_for_hot_budget_with_headroom` strips Session-1's superseded
+        // ancestors FIRST, bringing live_bytes under budget while keeping Session-2 hot!
+        cache.reclaim_for_hot_budget_with_headroom(2 * l_slot);
+        assert!(
+            cache.inner.stats().live_bytes <= (cache.hot_bytes as u64).saturating_sub(2 * l_slot),
+            "reclaim_for_hot_budget_with_headroom must meet target headroom by stripping ancestors"
+        );
+        assert_eq!(
+            cache.inner.match_depth_hint(&ns, &s2_toks),
+            base_depth,
+            "Session-2 must stay 100% hot in RAM when stripping Session-1 ancestors satisfies budget"
+        );
+        assert_eq!(
+            cache.inner.match_depth_hint(&ns, &s1_toks),
+            s1_turn3,
+            "Session-1 leaf must stay 100% hot in RAM"
+        );
+
+        // Part B: Request headroom so large that BOTH clean protected leaves cannot fit.
+        // Stage 5 overflow must persist Session-2 to ColdTier BEFORE evicting it from RAM.
+        let s1_only_bytes = 80 * g_slot + 8 * l_slot + 2048;
+        let overflow_headroom = (cache.hot_bytes as u64).saturating_sub(s1_only_bytes);
+        cache.reclaim_for_hot_budget_with_headroom(overflow_headroom);
+        assert!(
+            cache.inner.stats().live_bytes <= s1_only_bytes,
+            "Stage 5 overflow must reclaim down to target budget"
+        );
+        assert_eq!(
+            cache.inner.match_depth_hint(&ns, &s2_toks),
+            0,
+            "oldest protected leaf (Session-2) must be the overflow victim"
+        );
+        assert_eq!(
+            cache.inner.match_depth_hint(&ns, &s1_toks),
+            s1_turn3,
+            "newer protected leaf (Session-1) must remain hot"
+        );
+
+        let cold_ns_s2 = cache.cold_namespace(false, &s2_toks);
+        let mut s2_persisted = false;
+        for _ in 0..400 {
+            cache.poll_cold(cold_unix_ms() + 60_000);
+            if cache
+                .cold
+                .as_ref()
+                .is_some_and(|c| c.tier.contains_record(&cold_ns_s2, base_depth))
+            {
+                s2_persisted = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            s2_persisted,
+            "hot-budget overflow must persist the evicted protected leaf (Session-2) to ColdTier"
+        );
+
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&cold_dir);
+    }
+
+    /// Build a synthetic `head_dim = 128`, `GQA = 2`, `sconv_kernel_size = 4` `Inkling2Loop`
+    /// and `DFlash2` (`block_size = 8`, `selector_top_k = 8`) fixture exercising the full
+    /// tree-verify and 1-sync single-CB GPU pipeline.
+    fn write_synthetic_inkling_hd128_and_dflash(tag: &str) -> (PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!(
+            "genie-engine-inkling2-hd128-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let model_dir = base.join("model");
+        let draft_dir = base.join("drafter");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::create_dir_all(&draft_dir).unwrap();
+
+        let d = 128usize;
+        let h_q = 2usize;
+        let h_kv = 1usize;
+        let hd = 128usize;
+        let q_dim = h_q * hd;
+        let kv_dim = h_kv * hd;
+        let d_rel = 16usize;
+        let r_dim = h_q * d_rel;
+        let vocab_pad = 320usize;
+        let vocab_eff = 268usize;
+        let num_layers = 4usize;
+
+        let cfg = json!({
+            "architectures": ["Inkling2LoopForConditionalGeneration"],
+            "model_type": "inkling2_loop",
+            "eos_token_id": 262,
+            "text_config": {
+                "model_type": "inkling2_loop_text",
+                "model_max_length": 256,
+                "hidden_size": d,
+                "num_hidden_layers": num_layers,
+                "vocab_size": vocab_pad,
+                "unpadded_vocab_size": vocab_eff,
+                "num_attention_heads": h_q,
+                "num_key_value_heads": h_kv,
+                "head_dim": hd,
+                "d_rel": d_rel,
+                "rel_extent": 16,
+                "log_scaling_n_floor": 2,
+                "log_scaling_alpha": 0.12,
+                "rms_norm_eps": 1e-6,
+                "qk_l2_clip_threshold": 22.627416997969522,
+                "rel_l2_clip_threshold": 8.0,
+                "local_layer_ids": [0, 2],
+                "sconv_kernel_size": 4,
+                "final_logit_softcapping": 30.0,
+                "sliding_window_size": 16,
+                "n_layers_per_attn_res_block": 2,
+                "attn_res_normalize_values": true,
+                "n_routed_experts": 4,
+                "num_experts_per_tok": 2,
+                "intermediate_size": 64,
+                "mlp_gate_softcap": 4.0,
+                "mlp_up_softcap": 25.0,
+                "route_scale": 8.0,
+                "use_gate_bias": true,
+                "loop_config": {
+                    "core_start": 1,
+                    "core_end": 3,
+                    "num_passes": 2,
+                    "gate_rank": 16,
+                    "is_varloop": false
+                }
+            }
+        });
+        std::fs::write(model_dir.join("config.json"), cfg.to_string()).unwrap();
+        write_minimal_tokenizer(&model_dir);
+
+        let mut sw = SafetensorsWriter::new();
+        sw.add_bf16_det(
+            "model.language_model.embed_tokens.weight",
+            &[vocab_pad, d],
+            10,
+            0.3,
+        );
+        sw.add_norm("model.language_model.embed_norm.weight", d);
+        sw.add_norm("model.language_model.norm.weight", d);
+        sw.add_bf16_det("lm_head.weight", &[vocab_pad, d], 20, 0.3);
+        sw.add_f32_const("model.language_model.final_input.query", &[d], 0.1);
+        sw.add_f32_const("model.language_model.message_input.query", &[2, 4, d], 0.1);
+
+        for l in 0..num_layers {
+            let p = format!("model.language_model.layers.{l}");
+            let is_local = l == 0 || l == 2;
+            if is_local {
+                sw.add_norm(&format!("{p}.input_layernorm.weight"), d);
+                if l > 0 {
+                    sw.add_f32_const(&format!("{p}.attention_input.query"), &[d], 0.1);
+                }
+                sw.add_bf16_det(
+                    &format!("{p}.self_attn.k_sconv.conv1d.weight"),
+                    &[kv_dim, 4, 1],
+                    30 + l as u64,
+                    0.2,
+                );
+                sw.add_bf16_det(
+                    &format!("{p}.self_attn.v_sconv.conv1d.weight"),
+                    &[kv_dim, 4, 1],
+                    40 + l as u64,
+                    0.2,
+                );
+            } else {
+                sw.add_norm(&format!("{p}.q_input_layernorm.weight"), d);
+                sw.add_norm(&format!("{p}.k_input_layernorm.weight"), d);
+                sw.add_norm(&format!("{p}.v_input_layernorm.weight"), d);
+                sw.add_f32_const(&format!("{p}.attention_input.query"), &[3, d], 0.1);
+                sw.add_bf16_det(
+                    &format!("{p}.self_attn.k_sconv.static_weight"),
+                    &[4, kv_dim],
+                    50 + l as u64,
+                    0.2,
+                );
+                sw.add_bf16_det(
+                    &format!("{p}.self_attn.v_sconv.static_weight"),
+                    &[4, kv_dim],
+                    60 + l as u64,
+                    0.2,
+                );
+                sw.add_bf16_det(
+                    &format!("{p}.self_attn.k_sconv.weight_proj.weight"),
+                    &[4 * h_kv, d],
+                    70 + l as u64,
+                    0.2,
+                );
+                sw.add_bf16_det(
+                    &format!("{p}.self_attn.v_sconv.weight_proj.weight"),
+                    &[4 * h_kv, d],
+                    80 + l as u64,
+                    0.2,
+                );
+            }
+            sw.add_f32_const(&format!("{p}.mlp_input.query"), &[d], 0.1);
+            sw.add_bf16_det(
+                &format!("{p}.self_attn.q_proj.weight"),
+                &[q_dim, d],
+                100 + l as u64,
+                0.2,
+            );
+            sw.add_bf16_det(
+                &format!("{p}.self_attn.k_proj.weight"),
+                &[kv_dim, d],
+                110 + l as u64,
+                0.2,
+            );
+            sw.add_bf16_det(
+                &format!("{p}.self_attn.v_proj.weight"),
+                &[kv_dim, d],
+                120 + l as u64,
+                0.2,
+            );
+            sw.add_bf16_det(
+                &format!("{p}.self_attn.r_proj.weight"),
+                &[r_dim, d],
+                130 + l as u64,
+                0.2,
+            );
+            sw.add_bf16_det(
+                &format!("{p}.self_attn.sink_proj.weight"),
+                &[h_q, d],
+                140 + l as u64,
+                0.2,
+            );
+            sw.add_bf16_det(
+                &format!("{p}.self_attn.gate_proj.weight"),
+                &[q_dim, d],
+                150 + l as u64,
+                0.2,
+            );
+            sw.add_bf16_det(
+                &format!("{p}.self_attn.o_proj.weight"),
+                &[d, q_dim],
+                160 + l as u64,
+                0.2,
+            );
+            sw.add_f32_const(&format!("{p}.self_attn.q_l2_clip.scale"), &[q_dim], 1.0);
+            sw.add_f32_const(&format!("{p}.self_attn.rel_l2_clip.scale"), &[r_dim], 1.0);
+            sw.add_bf16_det(
+                &format!("{p}.self_attn.rel_logits_proj.proj"),
+                &[d_rel, 16],
+                170 + l as u64,
+                0.2,
+            );
+            sw.add_bf16_det(
+                &format!("{p}.post_attention_convolution.conv1d.weight"),
+                &[d, 4, 1],
+                180 + l as u64,
+                0.2,
+            );
+            sw.add_bf16_det(
+                &format!("{p}.post_mlp_convolution.conv1d.weight"),
+                &[d, 4, 1],
+                190 + l as u64,
+                0.2,
+            );
+            sw.add_norm(&format!("{p}.post_attention_layernorm.weight"), d);
+            sw.add_bf16_det(
+                &format!("{p}.mlp.gate.weight"),
+                &[4, d],
+                200 + l as u64,
+                0.2,
+            );
+            sw.add_f32_const(&format!("{p}.mlp.gate.e_score_correction_bias"), &[4], 0.0);
+            sw.add_bf16_det(
+                &format!("{p}.mlp.experts.gate_up_proj.weight"),
+                &[4, 128, d],
+                210 + l as u64,
+                0.2,
+            );
+            sw.add_bf16_det(
+                &format!("{p}.mlp.experts.down_proj.weight"),
+                &[4, d, 64],
+                220 + l as u64,
+                0.2,
+            );
+            if (1..3).contains(&l) {
+                for role in [
+                    "q_message_gate",
+                    "k_message_gate",
+                    "v_message_gate",
+                    "mlp_message_gate",
+                ] {
+                    sw.add_bf16_det(
+                        &format!("{p}.{role}.down_proj.weight"),
+                        &[16, 2 * d],
+                        230 + l as u64,
+                        0.2,
+                    );
+                    sw.add_bf16_det(
+                        &format!("{p}.{role}.forget_gate_proj.weight"),
+                        &[d, 16],
+                        240 + l as u64,
+                        0.2,
+                    );
+                    sw.add_bf16_det(
+                        &format!("{p}.{role}.message_gate_proj.weight"),
+                        &[d, 16],
+                        250 + l as u64,
+                        0.2,
+                    );
+                }
+            }
+        }
+        sw.save(&model_dir.join("model.safetensors"));
+
+        let dflash_cfg = json!({
+            "architectures": ["DFlash2DraftModel"],
+            "dtype": "bfloat16",
+            "hidden_size": d,
+            "intermediate_size": 128,
+            "is_causal": false,
+            "max_position_embeddings": 256,
+            "num_attention_heads": 32,
+            "num_hidden_layers": 1,
+            "num_key_value_heads": 8,
+            "num_target_layers": 6,
+            "sliding_window": 64,
+            "tie_word_embeddings": false,
+            "vocab_size": vocab_pad,
+            "rope_parameters": {
+                "rope_theta": 10000.0,
+                "rope_type": "default"
+            },
+            "dflash_config": {
+                "block_size": 8,
+                "conv_group_size": 16,
+                "conv_kernel_size": 2,
+                "mask_token_id": 267,
+                "selector_rank": 32,
+                "selector_top_k": 8,
+                "target_layer_ids": [0, 3, 6],
+                "final_logit_softcapping": 30.0,
+                "selector_softcap_mode": "after_correction"
+            }
+        });
+        std::fs::write(draft_dir.join("config.json"), dflash_cfg.to_string()).unwrap();
+
+        let mut dw = SafetensorsWriter::new();
+        let groups = d / 16; // 8
+        let dyn_w = 2 * 2 * groups; // 32
+        dw.add_bf16_det("fc.weight", &[d, 3 * d], 301, 0.2);
+        dw.add_norm("hidden_norm.weight", d);
+        dw.add_norm("norm.weight", d);
+        dw.add_bf16_det(
+            "candidate_selector.hidden_projection.weight",
+            &[32, d],
+            302,
+            0.2,
+        );
+        dw.add_bf16_det(
+            "candidate_selector.predecessor_codebook",
+            &[vocab_pad, 32],
+            303,
+            0.2,
+        );
+        dw.add_bf16_det(
+            "candidate_selector.successor_codebook",
+            &[vocab_pad, 32],
+            304,
+            0.2,
+        );
+        dw.add_norm("layers.0.input_layernorm.weight", d);
+        dw.add_bf16_det("layers.0.self_attn.q_proj.weight", &[4096, d], 310, 0.15);
+        dw.add_bf16_det("layers.0.self_attn.k_proj.weight", &[1024, d], 311, 0.15);
+        dw.add_bf16_det("layers.0.self_attn.v_proj.weight", &[1024, d], 312, 0.15);
+        dw.add_norm("layers.0.self_attn.q_norm.weight", 128);
+        dw.add_norm("layers.0.self_attn.k_norm.weight", 128);
+        dw.add_bf16_det("layers.0.self_attn.o_proj.weight", &[d, 4096], 313, 0.15);
+        dw.add_bf16_det("layers.0.attention_conv.base_kernel", &[2, 2, d], 314, 0.1);
+        dw.add_bf16_det(
+            "layers.0.attention_conv.kernel_projection.weight",
+            &[dyn_w, d],
+            315,
+            0.1,
+        );
+        dw.add_norm("layers.0.post_attention_layernorm.weight", d);
+        dw.add_bf16_det("layers.0.mlp_conv.base_kernel", &[2, 2, d], 316, 0.1);
+        dw.add_bf16_det(
+            "layers.0.mlp_conv.kernel_projection.weight",
+            &[dyn_w, d],
+            317,
+            0.1,
+        );
+        dw.add_bf16_det("layers.0.mlp.gate_proj.weight", &[128, d], 318, 0.15);
+        dw.add_bf16_det("layers.0.mlp.up_proj.weight", &[128, d], 319, 0.15);
+        dw.add_bf16_det("layers.0.mlp.down_proj.weight", &[d, 128], 320, 0.15);
+        dw.save(&draft_dir.join("model.safetensors"));
+
+        (model_dir, draft_dir)
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn inkling2_1sync_gpu_tree_matches_2sync_bit_for_bit_greedy_stochastic_and_c2() {
+        use std::sync::Arc;
+
+        use crate::engine::{Job, Resident};
+        use crate::memory_guard::MacOsMemoryPressure;
+        use crate::stream::{Cancel, EventQueue, Stream};
+
+        let _gpu_guard = INKLING_GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (model_dir, draft_dir) = write_synthetic_inkling_hd128_and_dflash("1sync-parity");
+        let base_dir = model_dir.parent().unwrap().to_path_buf();
+
+        let make_cfg = || {
+            let mut spec_cfg = SpeculativeConfig::new(&draft_dir);
+            spec_cfg.enablement = spec::Enablement::Forced;
+            spec_cfg.min_proposals = 1;
+            spec_cfg.max_proposals = Some(7);
+            spec_cfg.fail_open = false;
+            EngineConfig {
+                context: 128,
+                queue_capacity: 8,
+                max_concurrency: 2,
+                ignore_model_generation_config: true,
+                overrides: SamplingOverrides::default(),
+                prefix_cache: None,
+                speculative: Some(spec_cfg),
+                disable_ane_accelerate: true,
+                kv_format: KvFormat::Int8,
+                kv_pool_bytes: None,
+                activation_format: ActivationFormat::Bf16,
+                gpu_keepalive: false,
+            }
+        };
+
+        let Ok(mut res_1sync) = super::load_inkling_resident(
+            &model_dir,
+            &make_cfg(),
+            Arc::new(MacOsMemoryPressure::default()),
+        ) else {
+            let _ = std::fs::remove_dir_all(&base_dir);
+            return;
+        };
+        if !res_1sync.model.device().supports_moe_tensor_gemm()
+            || !res_1sync.model.device().supports_draft_select_tree()
+            || !res_1sync
+                .model
+                .device()
+                .supports_pack_relpos_gpu_tree_inputs()
+        {
+            let _ = std::fs::remove_dir_all(&base_dir);
+            return;
+        }
+        let mut res_2sync = super::load_inkling_resident(
+            &model_dir,
+            &make_cfg(),
+            Arc::new(MacOsMemoryPressure::default()),
+        )
+        .expect("open 2-sync InklingResident");
+        res_2sync.disable_1sync_for_test = true;
+
+        let make_job = |req: GenerationRequest| -> (Job, Stream) {
+            let cancel = Cancel::new();
+            let events = Arc::new(EventQueue::new(64, cancel.clone()));
+            let stream = Stream::new(Arc::clone(&events), cancel.clone());
+            (
+                Job {
+                    request: req,
+                    events,
+                    cancel,
+                },
+                stream,
+            )
+        };
+        let make_greedy = |prompt: &str, max_tokens: u32| {
+            let mut r = GenerationRequest::from_prompt(prompt);
+            r.max_tokens = Some(max_tokens);
+            r.sampling.temperature = Some(0.0);
+            r
+        };
+        let make_stoch = |prompt: &str, max_tokens: u32, seed: u64| {
+            let mut r = GenerationRequest::from_prompt(prompt);
+            r.max_tokens = Some(max_tokens);
+            r.sampling.temperature = Some(0.6);
+            r.sampling.top_p = Some(0.95);
+            r.sampling.top_k = Some(20);
+            r.seed = Some(seed);
+            r
+        };
+
+        // 1. Single-lane (c=1) multi-round greedy (T=0): bit-for-bit token ID & text parity.
+        {
+            super::TEST_EMITTED_TOKENS.lock().unwrap().clear();
+            let before_1s = res_1sync.spec_1sync_steps;
+            let (j1, s1) = make_job(make_greedy("abcdefghij", 20));
+            res_1sync.run(j1);
+            let out1 = collect_stream(s1);
+            let ids1 = super::TEST_EMITTED_TOKENS
+                .lock()
+                .unwrap()
+                .last()
+                .expect("captured 1-sync greedy tokens")
+                .1
+                .clone();
+            assert!(
+                res_1sync.spec_1sync_steps > before_1s,
+                "c=1 greedy must execute 1-sync GPU tree steps"
+            );
+
+            let (j2, s2) = make_job(make_greedy("abcdefghij", 20));
+            res_2sync.run(j2);
+            let out2 = collect_stream(s2);
+            let ids2 = super::TEST_EMITTED_TOKENS
+                .lock()
+                .unwrap()
+                .last()
+                .expect("captured 2-sync greedy tokens")
+                .1
+                .clone();
+            assert_eq!(res_2sync.spec_1sync_steps, 0);
+            assert_eq!(
+                ids1, ids2,
+                "c=1 greedy token IDs mismatch (1-sync vs 2-sync)"
+            );
+            assert_eq!(
+                out1.0, out2.0,
+                "c=1 greedy text mismatch (1-sync vs 2-sync)"
+            );
+            assert_eq!(out1.1.generated_tokens, out2.1.generated_tokens);
+        }
+
+        // 2. Single-lane (c=1) multi-round stochastic (T=0.6, top_p=0.95, top_k=20, seed=42):
+        // bit-for-bit token ID & text parity across multiple rounds.
+        {
+            super::TEST_EMITTED_TOKENS.lock().unwrap().clear();
+            let before_1s = res_1sync.spec_1sync_steps;
+            let (j1, s1) = make_job(make_stoch("klmnopqrst", 20, 42));
+            res_1sync.run(j1);
+            let out1 = collect_stream(s1);
+            let ids1 = super::TEST_EMITTED_TOKENS
+                .lock()
+                .unwrap()
+                .last()
+                .expect("captured 1-sync stochastic tokens")
+                .1
+                .clone();
+            assert!(
+                res_1sync.spec_1sync_steps > before_1s,
+                "c=1 stochastic must execute 1-sync GPU tree steps"
+            );
+
+            let (j2, s2) = make_job(make_stoch("klmnopqrst", 20, 42));
+            res_2sync.run(j2);
+            let out2 = collect_stream(s2);
+            let ids2 = super::TEST_EMITTED_TOKENS
+                .lock()
+                .unwrap()
+                .last()
+                .expect("captured 2-sync stochastic tokens")
+                .1
+                .clone();
+            assert_eq!(res_2sync.spec_1sync_steps, 0);
+            assert_eq!(
+                ids1, ids2,
+                "c=1 stochastic token IDs mismatch (1-sync vs 2-sync)"
+            );
+            assert_eq!(
+                out1.0, out2.0,
+                "c=1 stochastic text mismatch (1-sync vs 2-sync)"
+            );
+            assert_eq!(out1.1.generated_tokens, out2.1.generated_tokens);
+        }
+
+        // 3. Concurrent (c=2) multi-round greedy (T=0): bit-for-bit parity on both lanes.
+        {
+            let before_1s = res_1sync.spec_1sync_steps;
+            let (j1a, s1a) = make_job(make_greedy("abcdef", 16));
+            let (j1b, s1b) = make_job(make_greedy("zyxwvu", 16));
+            res_1sync.run_group(vec![j1a, j1b]);
+            let o1a = collect_stream(s1a);
+            let o1b = collect_stream(s1b);
+            assert!(
+                res_1sync.spec_1sync_steps > before_1s,
+                "c=2 greedy must execute 1-sync batched GPU tree steps"
+            );
+
+            let (j2a, s2a) = make_job(make_greedy("abcdef", 16));
+            let (j2b, s2b) = make_job(make_greedy("zyxwvu", 16));
+            res_2sync.run_group(vec![j2a, j2b]);
+            let o2a = collect_stream(s2a);
+            let o2b = collect_stream(s2b);
+            assert_eq!(res_2sync.spec_1sync_steps, 0);
+            assert_eq!(o1a.0, o2a.0, "c=2 greedy lane 0 mismatch");
+            assert_eq!(o1b.0, o2b.0, "c=2 greedy lane 1 mismatch");
+        }
+
+        // 4. Concurrent (c=2) multi-round stochastic (T=0.6, top_p=0.95, top_k=20, seed=42/99):
+        // bit-for-bit parity on both lanes.
+        {
+            let before_1s = res_1sync.spec_1sync_steps;
+            let (j1a, s1a) = make_job(make_stoch("mnopqr", 16, 42));
+            let (j1b, s1b) = make_job(make_stoch("stuvwx", 16, 99));
+            res_1sync.run_group(vec![j1a, j1b]);
+            let o1a = collect_stream(s1a);
+            let o1b = collect_stream(s1b);
+            assert!(
+                res_1sync.spec_1sync_steps > before_1s,
+                "c=2 stochastic must execute 1-sync batched GPU tree steps"
+            );
+
+            let (j2a, s2a) = make_job(make_stoch("mnopqr", 16, 42));
+            let (j2b, s2b) = make_job(make_stoch("stuvwx", 16, 99));
+            res_2sync.run_group(vec![j2a, j2b]);
+            let o2a = collect_stream(s2a);
+            let o2b = collect_stream(s2b);
+            assert_eq!(res_2sync.spec_1sync_steps, 0);
+            assert_eq!(o1a.0, o2a.0, "c=2 stochastic lane 0 mismatch");
+            assert_eq!(o1b.0, o2b.0, "c=2 stochastic lane 1 mismatch");
+        }
+
+        // 5. Verify automatic 1-sync width selection policy (low accept prob -> sub-8 compact
+        // `W=3..=5`, high accept prob -> widens `W >= 10`, right-censored recovery climbs out
+        // of small `W`, wide lookup -> `W=16`, capped by `remaining_tokens`).
+        {
+            use super::LookupChainHint;
+            let spec = res_1sync.speculator.as_mut().expect("speculator attached");
+            spec.explicit_max_proposals = None;
+            // Isolate deterministic policy assertions from tiny `context=128` GPU timing noise
+            // accumulated during sections 1..4 above.
+            spec.verify_budget = spec::VerifyBudget::new(*spec.verify_budget.config());
+            let c1_low = spec.choose_1sync_single_lane_max_nodes(
+                15,
+                None,
+                65_536,
+                KvFormat::Int8,
+                None,
+                Some(0.55),
+            );
+            assert_eq!(
+                c1_low, 7,
+                "c=1 low-p sparse MoE without wide lookup must sit at the W=8 hardware tile floor (got max_nodes={c1_low})"
+            );
+            assert!(
+                spec.choose_1sync_single_lane_max_nodes(
+                    15,
+                    None,
+                    4_096,
+                    KvFormat::Int8,
+                    None,
+                    Some(0.88),
+                ) >= 9,
+                "c=1 high-p short-KV drafter must widen beyond W=8"
+            );
+            assert_eq!(
+                spec.choose_1sync_single_lane_max_nodes(
+                    15,
+                    None,
+                    4_096,
+                    KvFormat::Int8,
+                    Some(LookupChainHint {
+                        match_tokens: 16,
+                        avail_len: 15,
+                        is_stochastic: false,
+                    }),
+                    Some(0.45),
+                ),
+                15,
+                "c=1 high-acceptance suffix lookup must widen to W=16 (max_nodes=15)"
+            );
+            assert_eq!(
+                spec.choose_1sync_single_lane_max_nodes(
+                    15,
+                    Some(5),
+                    4_096,
+                    KvFormat::Int8,
+                    None,
+                    Some(0.88),
+                ),
+                4,
+                "c=1 INT8 KV must cap max_nodes by remaining_tokens - 1"
+            );
+            // Right-censored recovery: repeated full-chain accepts at small `W=4` (`max_depth=3`)
+            // must climb `accept_prob` without censoring lock-in and re-expand `W >= 8`.
+            spec.ema_accept_succ = 2.0;
+            spec.ema_accept_trials = 3.6;
+            let p_before = spec.accept_prob();
+            for _ in 0..3 {
+                spec.observe_1sync_accept(3, 3);
+            }
+            assert!(
+                spec.accept_prob() > p_before + 0.25,
+                "right-censored 3/3 accepts must lift p from {p_before:.3}, got {:.3}",
+                spec.accept_prob()
+            );
+            assert!(
+                spec.choose_1sync_single_lane_max_nodes(
+                    15,
+                    None,
+                    4_096,
+                    KvFormat::Int8,
+                    None,
+                    None
+                ) >= 7,
+                "recovered p={:.3} must re-expand beyond W=4",
+                spec.accept_prob()
+            );
+
+            spec.ema_accept_succ = 2.0;
+            spec.ema_accept_trials = 3.6;
+            let c2_long_bf16 = spec.choose_1sync_multi_lane_max_nodes(
+                2,
+                &[15, 15],
+                &[None, None],
+                &[32_768, 32_768],
+                KvFormat::Bf16,
+                &[None, None],
+                Some(&[0.55, 0.55]),
+            );
+            assert_eq!(
+                c2_long_bf16,
+                vec![7, 7],
+                "c=2 deep BF16 KV with low accept prob must sit at the W=8 hardware floor, got {c2_long_bf16:?}"
+            );
+            let c2_asym = spec.choose_1sync_multi_lane_max_nodes(
+                2,
+                &[15, 15],
+                &[None, None],
+                &[4_096, 4_096],
+                KvFormat::Int8,
+                &[None, None],
+                Some(&[0.88, 0.55]),
+            );
+            assert!(
+                c2_asym[0] > c2_asym[1] && c2_asym[1] == 7,
+                "c=2 asymmetric accept probs must allocate wider budget to lane 0 while lane 1 stays at W=8 floor: got {c2_asym:?}"
+            );
+            let c2_wide_lookup = spec.choose_1sync_multi_lane_max_nodes(
+                2,
+                &[15, 15],
+                &[None, None],
+                &[32_768, 32_768],
+                KvFormat::Bf16,
+                &[
+                    Some(LookupChainHint {
+                        match_tokens: 16,
+                        avail_len: 15,
+                        is_stochastic: false,
+                    }),
+                    None,
+                ],
+                Some(&[0.55, 0.55]),
+            );
+            assert!(
+                c2_wide_lookup[0] == 15 && c2_wide_lookup[1] <= 7,
+                "c=2 high-acceptance lookup lane must expand to W=16 while low-p peer stays compact (<= W=8): got {c2_wide_lookup:?}"
+            );
+            let c2_high_p = spec.choose_1sync_multi_lane_max_nodes(
+                2,
+                &[15, 15],
+                &[None, None],
+                &[4_096, 4_096],
+                KvFormat::Int8,
+                &[None, None],
+                Some(&[0.88, 0.88]),
+            );
+            assert!(
+                c2_high_p[0] >= 9 && c2_high_p[1] >= 9,
+                "c=2 short-KV high-p lanes must widen beyond W=8 via shared MoE amortization: got {c2_high_p:?}"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

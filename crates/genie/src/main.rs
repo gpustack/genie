@@ -69,6 +69,12 @@ genie generate (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
   --no-expert-streaming
                 disable automatic UMA-aware NVMe streaming for sparse MoE routed
                 experts and keep all experts resident (env: GENIE_NO_EXPERT_STREAMING=1)
+  --no-async-schedule
+                disable asynchronous CPU/GPU/ANE pipeline scheduling (1-step GPU
+                lookahead, background checkpoint assembly, ANE co-prefill, visual
+                preprocessing/ViT prefetch, Hy4-flash Engram prefetcher, and
+                mid-forward non-blocking splits) and run strictly synchronous
+                step-by-step execution (env: GENIE_NO_ASYNC_SCHEDULE=1)
   --image       a PNG, JPEG or WebP file planned as one image. Give it more
                 than once for several images; the request admits at most 16
   --frames      a directory of image files, read in byte order of file name
@@ -121,8 +127,17 @@ genie serve (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
   --no-gpu-keepalive
                      disable the 250 ms idle GPU residency keep-alive heartbeat
                      (on by default in serve to prevent macOS AGX unwiring stalls)
+  --no-async-schedule
+                     disable asynchronous CPU/GPU/ANE pipeline scheduling (1-step
+                     GPU lookahead, background checkpoint assembly, ANE co-prefill,
+                     visual preprocessing/ViT prefetch, Hy4-flash Engram
+                     prefetcher, and mid-forward non-blocking splits) and run
+                     strictly synchronous step-by-step execution (env:
+                     GENIE_NO_ASYNC_SCHEDULE=1)
   --concurrency      maximum concurrent active/prefilling requests (>= 1;
                      defaults to 8)
+  --log-level <lvl>  server log verbosity: error, warn, info (default), debug
+                     (env: GENIE_LOG_LEVEL)
   --no-generation-config
                      skip the model's generation_config.json and use neutral
                      sampling defaults
@@ -150,9 +165,16 @@ genie serve (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
   --speculative-min-proposals how many proposals a walk must yield before its
                               block is kept at all; defaults to 1
   --speculative-max-proposals upper bound on draft proposals verified per round
-                              (clamped to the drafter's block_size - 1)
-  --speculative-lookup-window how many tokens back the prompt-lookup fallback
-                              searches; defaults to 8
+                              (unset: automatic Roofline / acceptance-rate tree
+                              width up to 15; explicit N clamped to drafter/tree cap)
+  --speculative-lookup-window <n|k>
+                              trailing token window for online suffix lookup
+                              (accepts k/m suffixes e.g. 32k, 64k, 128k; 0
+                              disables suffix lookup; defaults to 128k / 131072;
+                              env: GENIE_SPECULATIVE_LOOKUP_WINDOW)
+  --no-speculative-lookup     disable suffix lookup completely (equivalent to
+                              --speculative-lookup-window 0 with zero SAM
+                              allocation; env: GENIE_NO_SPECULATIVE_LOOKUP)
   --speculative-confidence    stop the walk early below this confidence; unset by
                               default, which runs the walk ungated
 
@@ -194,10 +216,11 @@ genie start (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
   Unified Logging (`subsystem == \"ai.gpustack.genie\"`, query via `genie logs`)
   and mirrored to `~/Library/Logs/genie/genie.{out,err}.log`.
 
-genie logs [-f|--follow] [--last <duration>]
+genie logs [-f|--follow] [--last <duration>] [--level <error|warn|info|debug>]
 
   Show or stream background service logs from macOS Apple Unified Logging
-  (`subsystem == \"ai.gpustack.genie\"`). Defaults to `--last 1h`.
+  (`subsystem == \"ai.gpustack.genie\"`) formatted as clean Genie log lines.
+  Defaults to `--last 1h --level info`.
 
 genie ps
 
@@ -423,6 +446,7 @@ struct AutoContextInput {
     prefix_cache_enabled: bool,
     mode: AutoContextMode,
     expert_streaming_expected: bool,
+    lookup_window_tokens: usize,
 }
 
 /// Resolved automatic `--context` and adaptive prefix-cache budget.
@@ -452,14 +476,22 @@ fn resolve_auto_context(input: AutoContextInput) -> AutoContextDecision {
     let gdn_bytes = (input.concurrency as u64)
         .saturating_mul(input.gdn_layers as u64)
         .saturating_mul(input.gdn_state_bytes_per_layer);
-    let fixed_bytes = input
+    let base_fixed_bytes = input
         .model_weight_bytes
         .saturating_add(input.drafter_weight_bytes)
         .saturating_add(gdn_bytes)
         .saturating_add(scratch_reserve)
         .saturating_add(os_reserve);
-    let remaining_bytes = usable_uma_bytes.saturating_sub(fixed_bytes);
-    let prefix_cache_budget_bytes = (remaining_bytes / 4).clamp(GIB, 16 * GIB);
+    let base_remaining_bytes = usable_uma_bytes.saturating_sub(base_fixed_bytes);
+
+    let lookup_bytes_for_context = |candidate_context: usize| -> u64 {
+        if input.lookup_window_tokens == 0 || input.concurrency == 0 || candidate_context == 0 {
+            return 0;
+        }
+        let effective_window = input.lookup_window_tokens.min(candidate_context);
+        let per_slot = spec::LookupIndex::max_estimated_bytes_for_window(effective_window) as u64;
+        (input.concurrency as u64).saturating_mul(per_slot)
+    };
 
     let max_pos = if input.max_position_embeddings == 0 {
         AUTO_CONTEXT_CAP
@@ -485,12 +517,37 @@ fn resolve_auto_context(input: AutoContextInput) -> AutoContextDecision {
             (AutoContextMode::Serve, true) => 3,
         };
         let denom = kv_bytes_per_token.saturating_mul(pool_factor).max(1);
-        let raw_tokens = (remaining_bytes / denom).min(usize::MAX as u64) as usize;
-        let aligned = (raw_tokens / AUTO_CONTEXT_ALIGN) * AUTO_CONTEXT_ALIGN;
-        let upper = (cap / AUTO_CONTEXT_ALIGN) * AUTO_CONTEXT_ALIGN;
-        aligned.clamp(AUTO_CONTEXT_ALIGN, upper)
+        let max_steps = (cap / AUTO_CONTEXT_ALIGN).max(1);
+        // `lookup_bytes_for_context(ctx) + ctx * denom` is strictly increasing in `ctx`,
+        // so binary search finds the exact largest 1024-aligned context that fits UMA.
+        let mut lo = 1usize;
+        let mut hi = max_steps;
+        let mut best = 1usize;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let cand_ctx = mid * AUTO_CONTEXT_ALIGN;
+            let needed = lookup_bytes_for_context(cand_ctx)
+                .saturating_add((cand_ctx as u64).saturating_mul(denom));
+            if needed <= base_remaining_bytes {
+                best = mid;
+                lo = mid + 1;
+            } else if mid == 1 {
+                break;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        best * AUTO_CONTEXT_ALIGN
     };
 
+    let lookup_bytes = lookup_bytes_for_context(context);
+    let remaining_bytes = base_remaining_bytes.saturating_sub(lookup_bytes);
+    let budget_divisor = if input.mode == AutoContextMode::Serve && input.concurrency >= 2 {
+        2
+    } else {
+        3
+    };
+    let prefix_cache_budget_bytes = (remaining_bytes / budget_divisor).clamp(GIB, 16 * GIB);
     let prefix_cache_budget_bytes =
         ensure_min_one_prefix_budget(&input, context, prefix_cache_budget_bytes);
 
@@ -622,6 +679,7 @@ fn is_inkling2_model(directory: &Path) -> bool {
 }
 
 /// Probe host UMA limits and checkpoint metadata to build an [`AutoContextInput`].
+#[allow(clippy::too_many_arguments)]
 fn probe_auto_context_input(
     model_dir: &Path,
     drafter_dir: Option<&Path>,
@@ -630,6 +688,7 @@ fn probe_auto_context_input(
     prefix_cache_enabled: bool,
     mode: AutoContextMode,
     expert_residency: inkling2::ExpertResidencyPolicy,
+    lookup_window_tokens: usize,
 ) -> Result<AutoContextInput, String> {
     let document = std::fs::read_to_string(model_dir.join("config.json"))
         .map_err(|error| format!("cannot read the model's config: {error}"))?;
@@ -716,6 +775,7 @@ fn probe_auto_context_input(
             prefix_cache_enabled,
             mode,
             expert_streaming_expected,
+            lookup_window_tokens,
         });
     }
 
@@ -737,10 +797,18 @@ fn probe_auto_context_input(
             })
             .count();
         let local_visits = total_visits.saturating_sub(global_visits);
-        let swa_bytes_per_visit = (cfg.text.sliding_window_size as u64)
-            .saturating_mul(2)
-            .saturating_mul(cfg.text.kv_dim() as u64)
-            .saturating_mul(4);
+        let swa_elem_bytes = kv_format.element_bytes() as u64;
+        let swa_scale_bytes_per_tok = if kv_format == KvFormat::Int8 {
+            // Per-head (k_scale, v_scale) float2 pairs in `KvPoolLayout::Int8`.
+            (cfg.text.num_key_value_heads as u64).saturating_mul(8)
+        } else {
+            0
+        };
+        let swa_bytes_per_visit = (cfg.text.sliding_window_size as u64).saturating_mul(
+            2u64.saturating_mul(cfg.text.kv_dim() as u64)
+                .saturating_mul(swa_elem_bytes)
+                .saturating_add(swa_scale_bytes_per_tok),
+        );
         let sconv_slots = (cfg.text.sconv_kernel_size + 16) as u64;
         let sconv_bytes_per_visit = sconv_slots
             .saturating_mul((2 * cfg.text.kv_dim() + 2 * cfg.text.hidden_size) as u64)
@@ -790,13 +858,14 @@ fn probe_auto_context_input(
             full_attention_layers: global_visits,
             kv_heads: cfg.text.num_key_value_heads,
             head_dim: cfg.text.head_dim,
-            kv_format: KvFormat::Fp32,
+            kv_format,
             gdn_layers: local_visits,
             gdn_state_bytes_per_layer: swa_bytes_per_visit.saturating_add(sconv_bytes_per_visit),
             concurrency,
             prefix_cache_enabled,
             mode,
             expert_streaming_expected,
+            lookup_window_tokens,
         });
     }
 
@@ -824,6 +893,7 @@ fn probe_auto_context_input(
         prefix_cache_enabled,
         mode,
         expert_streaming_expected: false,
+        lookup_window_tokens,
     })
 }
 
@@ -909,6 +979,7 @@ fn resolve_context_and_warn(
     prefix_cache_enabled: bool,
     mode: AutoContextMode,
     expert_residency: inkling2::ExpertResidencyPolicy,
+    lookup_window_tokens: usize,
 ) -> Result<(usize, Option<u64>), String> {
     match explicit_context {
         Some(explicit) => {
@@ -920,6 +991,7 @@ fn resolve_context_and_warn(
                 prefix_cache_enabled,
                 mode,
                 expert_residency,
+                lookup_window_tokens,
             )
             .ok()
             .map(|input| {
@@ -940,6 +1012,7 @@ fn resolve_context_and_warn(
                 prefix_cache_enabled,
                 mode,
                 expert_residency,
+                lookup_window_tokens,
             )?;
             let decision = resolve_auto_context(input);
             eprintln!("{}", format_auto_context_summary(&input, &decision));
@@ -1076,6 +1149,9 @@ struct Options {
     /// Disable automatic UMA-aware NVMe streaming for sparse MoE routed experts
     /// (`--no-expert-streaming` / `GENIE_NO_EXPERT_STREAMING=1`).
     disable_expert_streaming: bool,
+    /// Disable asynchronous CPU/GPU/ANE pipeline scheduling
+    /// (`--no-async-schedule` / `GENIE_NO_ASYNC_SCHEDULE=1`).
+    disable_async_schedule: bool,
     /// Optional speculative decoding flags for `genie generate`.
     speculative: SpeculativeFlags,
     /// The visual inputs, in the order the command line gave them. Empty is a
@@ -1242,9 +1318,10 @@ fn run(arguments: &[String]) -> Result<(), String> {
         false,
         AutoContextMode::Generate,
         expert_residency,
+        0,
     )?;
-    let startup_prefill_plan =
-        metal::nn::system_prefill_acceleration(options.disable_ane_accelerate);
+    let disable_ane_prefill = options.disable_ane_accelerate || options.disable_async_schedule;
+    let startup_prefill_plan = metal::nn::system_prefill_acceleration(disable_ane_prefill);
     let mut model = Model::open_with_kv(
         &model_dir,
         context,
@@ -1261,11 +1338,15 @@ fn run(arguments: &[String]) -> Result<(), String> {
     .map_err(|error| format!("cannot open the model: {error}"))?;
     model.set_activation_format(options.activation_format);
     // Prefill acceleration is frozen once at startup from the device family,
-    // cached Roofline calibration, and `--no-ane-accelerate`. Any build,
-    // verify, or runtime failure retires the ANE lane for the process's life
-    // while generation continues on the GPU.
+    // cached Roofline calibration, `--no-ane-accelerate`, and `--no-async-schedule`.
+    // Any build, verify, or runtime failure retires the ANE lane for the process's
+    // life while generation continues on the GPU.
     let prefill_summary = if options.disable_ane_accelerate {
         engine::startup_log::PrefillAccelerationSummary::gpu_disabled_flag()
+    } else if options.disable_async_schedule {
+        engine::startup_log::PrefillAccelerationSummary::gpu_reason(
+            "disabled (--no-async-schedule)",
+        )
     } else if qwen3_5::Weights::is_uzu_directory(&model_dir) {
         engine::startup_log::PrefillAccelerationSummary::gpu_reason("rht-incoherence weights")
     } else if model.device().prefill_acceleration(false)
@@ -1549,6 +1630,13 @@ fn generate_via_engine(
     expert_residency: inkling2::ExpertResidencyPolicy,
 ) -> Result<(), String> {
     let drafter_dir = spec_config.as_ref().map(|s| s.drafter.as_path());
+    let lookup_window_tokens = if options.max_tokens <= 1 {
+        0
+    } else {
+        spec_config
+            .as_ref()
+            .map_or(0, engine::SpeculativeConfig::suffix_lookup_window)
+    };
     let (context, _) = resolve_context_and_warn(
         options.context,
         model_dir,
@@ -1558,6 +1646,7 @@ fn generate_via_engine(
         false,
         AutoContextMode::Generate,
         expert_residency,
+        lookup_window_tokens,
     )?;
     let cfg = engine::EngineConfig {
         context,
@@ -1583,7 +1672,8 @@ fn generate_via_engine(
         engine::EngineOpenOptions::default()
             .with_cached_state_format(options.cached_state_format)
             .with_disable_speculative(options.speculative.disabled)
-            .with_expert_residency(expert_residency),
+            .with_expert_residency(expert_residency)
+            .with_disable_async_schedule(options.disable_async_schedule),
     )
     .map_err(|error| format!("cannot open the model: {error}"))?;
     let mut req = if options.visuals.is_empty() {
@@ -1674,6 +1764,13 @@ fn generate_inkling2(
     );
 
     let drafter_dir = spec_config.as_ref().map(|s| s.drafter.as_path());
+    let lookup_window_tokens = if options.max_tokens <= 1 {
+        0
+    } else {
+        spec_config
+            .as_ref()
+            .map_or(0, engine::SpeculativeConfig::suffix_lookup_window)
+    };
     let (context, _) = resolve_context_and_warn(
         options.context,
         model_dir,
@@ -1683,6 +1780,7 @@ fn generate_inkling2(
         false,
         AutoContextMode::Generate,
         expert_residency,
+        lookup_window_tokens,
     )?;
     if prompt.len() >= context {
         return Err(format!(
@@ -1727,6 +1825,11 @@ fn generate_inkling2(
             Err(err) => return Err(err),
         }
     }
+    // `generate_inkling2` executes strictly synchronous GPU prefill/decode
+    // steps (no deferred lookahead or background overlap threads), so
+    // `options.disable_async_schedule` requires no extra toggle here.
+    let _ = options.disable_async_schedule;
+
     let (mut model, _) = inkling2::Inkling2Model::open_with_options(
         model_dir,
         inkling2::Inkling2OpenOptions::new()
@@ -2227,6 +2330,18 @@ impl PrefixCacheFlags {
         context: usize,
         recommended_budget_bytes: Option<u64>,
     ) -> Result<Option<engine::PrefixCacheConfig>, String> {
+        self.into_config_for_concurrency(context, recommended_budget_bytes, 1)
+    }
+
+    /// Build the engine's prefix-cache configuration, scaling the default
+    /// admission transient peak headroom for `concurrency` simultaneous lanes
+    /// when `--prefix-cache-peak-headroom` is not explicitly set.
+    fn into_config_for_concurrency(
+        self,
+        context: usize,
+        recommended_budget_bytes: Option<u64>,
+        concurrency: usize,
+    ) -> Result<Option<engine::PrefixCacheConfig>, String> {
         if self.disabled {
             let conflicting = [
                 (self.cold_disabled, "--no-prefix-cache-cold"),
@@ -2288,7 +2403,9 @@ impl PrefixCacheFlags {
         let page_size = self.page_size.unwrap_or(DEFAULT_KV_PAGE_SIZE);
         let hot_bytes = self.hot_bytes.unwrap_or(default_budget);
         let ttl_ms = self.ttl_ms.unwrap_or(DEFAULT_PREFIX_CACHE_TTL_MS);
-        let peak_headroom = self.peak_headroom.unwrap_or(default_budget);
+        let peak_headroom = self
+            .peak_headroom
+            .unwrap_or_else(|| default_budget.saturating_mul((concurrency as u64).clamp(1, 4)));
         let session_cap = self
             .session_cap
             .unwrap_or_else(|| hot_bytes.saturating_add(peak_headroom));
@@ -2481,6 +2598,7 @@ fn discover_model_speculator(model_dir: &Path) -> Option<PathBuf> {
 #[derive(Debug, Clone, Default)]
 struct SpeculativeFlags {
     disabled: bool,
+    disable_lookup: bool,
     drafter: Option<PathBuf>,
     drafter_hf: Option<hub::HfRepoSpec>,
     automatic: bool,
@@ -2496,6 +2614,10 @@ impl SpeculativeFlags {
         match flag {
             "--no-speculative" => {
                 self.disabled = true;
+                Ok(true)
+            }
+            "--no-speculative-lookup" => {
+                self.disable_lookup = true;
                 Ok(true)
             }
             "--speculative" => {
@@ -2523,7 +2645,7 @@ impl SpeculativeFlags {
                 Ok(true)
             }
             "--speculative-lookup-window" => {
-                self.lookup_window = Some(usize_of(flag, value)?);
+                self.lookup_window = Some(parse_lookup_window_arg(flag, value)?);
                 Ok(true)
             }
             "--speculative-confidence" => {
@@ -2538,6 +2660,7 @@ impl SpeculativeFlags {
     fn consumes_value(flag: &str) -> bool {
         flag != "--speculative-auto"
             && flag != "--no-speculative"
+            && flag != "--no-speculative-lookup"
             && (flag.starts_with("--speculative-") || flag == "--speculative")
     }
 
@@ -2547,6 +2670,7 @@ impl SpeculativeFlags {
             || self.min_proposals.is_some()
             || self.max_proposals.is_some()
             || self.lookup_window.is_some()
+            || self.disable_lookup
             || self.confidence.is_some();
         if self.drafter.is_some() && self.drafter_hf.is_some() {
             return Err("--speculative and --speculative-hf cannot be combined".to_string());
@@ -2554,19 +2678,27 @@ impl SpeculativeFlags {
         if self.disabled {
             if self.drafter.is_some() || self.drafter_hf.is_some() || has_knobs {
                 return Err(
-                    "--no-speculative cannot be combined with --speculative or --speculative-hf options"
+                    "--no-speculative cannot be combined with --speculative, --speculative-hf, \
+                     or speculative lookup options"
                         .to_string(),
                 );
             }
             return Ok(());
         }
+        if self.disable_lookup && self.lookup_window.is_some_and(|w| w > 0) {
+            return Err(
+                "--no-speculative-lookup cannot be combined with a non-zero \
+                 --speculative-lookup-window"
+                    .to_string(),
+            );
+        }
+        // Note: `--speculative-lookup-window` and `--no-speculative-lookup` are intentionally
+        // deferred until `into_config_for_model` so they work seamlessly with auto-discovered
+        // `<model>/speculator/` directories in both `generate` and `serve`.
         if require_explicit_for_knobs
             && self.drafter.is_none()
             && self.drafter_hf.is_none()
-            && (self.automatic
-                || self.min_proposals.is_some()
-                || self.max_proposals.is_some()
-                || self.lookup_window.is_some())
+            && (self.automatic || self.min_proposals.is_some() || self.max_proposals.is_some())
         {
             return Err(
                 "a speculative setting was given without --speculative <drafter directory> \
@@ -2591,12 +2723,17 @@ impl SpeculativeFlags {
                 );
             }
         }
-        if let Some(window) = self.lookup_window {
-            if window == 0 {
-                return Err("--speculative-lookup-window must be at least 1".to_string());
-            }
-        }
         Ok(())
+    }
+
+    /// Effective online SAM suffix-lookup window for UMA budgeting (`0` when
+    /// speculation or suffix lookup is disabled, or no drafter is resolved).
+    fn effective_lookup_window(&self, has_drafter: bool) -> usize {
+        if self.disabled || self.disable_lookup || !has_drafter {
+            return 0;
+        }
+        self.lookup_window
+            .unwrap_or(spec::DEFAULT_LOOKUP_WINDOW_TOKENS)
     }
 
     /// Resolve the drafter path for `model_dir` along with whether it was
@@ -2658,13 +2795,41 @@ impl SpeculativeFlags {
         };
         config.min_proposals = self.min_proposals.unwrap_or(1);
         config.max_proposals = self.max_proposals;
-        if let Some(window) = self.lookup_window {
+        if self.disable_lookup {
+            config.suffix_lookup_window = 0;
+            config.lookup = engine::LookupWindow::new(0, 0);
+        } else if let Some(window) = self.lookup_window {
+            config.suffix_lookup_window = window;
             config.lookup = engine::LookupWindow::new(window, window);
         }
         config.confidence_threshold = self.confidence;
         config.fail_open = fail_open;
         Ok(Some(config))
     }
+}
+
+/// Parse `--speculative-lookup-window <n|k>` accepting plain token counts (`0`,
+/// `65536`) or binary `k`/`m` suffixes (`32k`, `64k`, `1m`).
+fn parse_lookup_window_arg(flag: &str, value: Option<&str>) -> Result<usize, String> {
+    let raw = value.ok_or_else(|| format!("{flag} needs a value"))?;
+    let trimmed = raw.trim();
+    if let Ok(n) = trimmed.parse::<usize>() {
+        return Ok(n);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (num_str, mult) = if let Some(prefix) = lower.strip_suffix('k') {
+        (prefix, 1024usize)
+    } else if let Some(prefix) = lower.strip_suffix('m') {
+        (prefix, 1024usize * 1024)
+    } else {
+        return Err(format!("{flag} needs a number (optional k/m suffix)"));
+    };
+    let count = num_str
+        .parse::<usize>()
+        .map_err(|_| format!("{flag} needs a number (optional k/m suffix)"))?;
+    count
+        .checked_mul(mult)
+        .ok_or_else(|| format!("{flag} value '{raw}' overflows usize"))
 }
 
 fn usize_of(flag: &str, value: Option<&str>) -> Result<usize, String> {
@@ -2745,6 +2910,11 @@ const GENERATE_ENV_FLAGS: &[EnvFlagSpec] = &[
         is_bool: true,
     },
     EnvFlagSpec {
+        flag: "--no-async-schedule",
+        env_var: "GENIE_NO_ASYNC_SCHEDULE",
+        is_bool: true,
+    },
+    EnvFlagSpec {
         flag: "--speculative",
         env_var: "GENIE_SPECULATIVE",
         is_bool: false,
@@ -2780,6 +2950,11 @@ const GENERATE_ENV_FLAGS: &[EnvFlagSpec] = &[
         is_bool: false,
     },
     EnvFlagSpec {
+        flag: "--no-speculative-lookup",
+        env_var: "GENIE_NO_SPECULATIVE_LOOKUP",
+        is_bool: true,
+    },
+    EnvFlagSpec {
         flag: "--speculative-confidence",
         env_var: "GENIE_SPECULATIVE_CONFIDENCE",
         is_bool: false,
@@ -2800,6 +2975,11 @@ const SERVE_ENV_FLAGS: &[EnvFlagSpec] = &[
     EnvFlagSpec {
         flag: "--served-model-name",
         env_var: "GENIE_SERVED_MODEL_NAME",
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--log-level",
+        env_var: "GENIE_LOG_LEVEL",
         is_bool: false,
     },
     EnvFlagSpec {
@@ -2845,6 +3025,11 @@ const SERVE_ENV_FLAGS: &[EnvFlagSpec] = &[
     EnvFlagSpec {
         flag: "--no-expert-streaming",
         env_var: "GENIE_NO_EXPERT_STREAMING",
+        is_bool: true,
+    },
+    EnvFlagSpec {
+        flag: "--no-async-schedule",
+        env_var: "GENIE_NO_ASYNC_SCHEDULE",
         is_bool: true,
     },
     EnvFlagSpec {
@@ -2993,6 +3178,11 @@ const SERVE_ENV_FLAGS: &[EnvFlagSpec] = &[
         is_bool: false,
     },
     EnvFlagSpec {
+        flag: "--no-speculative-lookup",
+        env_var: "GENIE_NO_SPECULATIVE_LOOKUP",
+        is_bool: true,
+    },
+    EnvFlagSpec {
         flag: "--speculative-confidence",
         env_var: "GENIE_SPECULATIVE_CONFIDENCE",
         is_bool: false,
@@ -3063,6 +3253,7 @@ fn parse_with_env(
     let mut kv_pool_bytes = None;
     let mut disable_ane_accelerate = false;
     let mut disable_expert_streaming = false;
+    let mut disable_async_schedule = false;
     let mut speculative = SpeculativeFlags::default();
     let mut visuals: Vec<VisualInput> = Vec::new();
 
@@ -3127,6 +3318,10 @@ fn parse_with_env(
             }
             "--no-expert-streaming" => {
                 disable_expert_streaming = true;
+                index += 1;
+            }
+            "--no-async-schedule" => {
+                disable_async_schedule = true;
                 index += 1;
             }
             "--max-tokens" => {
@@ -3224,6 +3419,7 @@ fn parse_with_env(
         kv_pool_bytes,
         disable_ane_accelerate,
         disable_expert_streaming,
+        disable_async_schedule,
         speculative,
         visuals,
     })
@@ -3569,6 +3765,7 @@ struct ServeOptions {
     cached_state_format: engine::CachedStateFormat,
     kv_pool_bytes: Option<u64>,
     concurrency: usize,
+    log_level: oslog::LogLevel,
     ignore_model_generation_config: bool,
     overrides: engine::SamplingOverrides,
     /// The hot prefix cache's flags (ON by default unless `--no-prefix-cache`).
@@ -3581,6 +3778,9 @@ struct ServeOptions {
     /// Disable automatic UMA-aware NVMe streaming for sparse MoE routed experts
     /// (`--no-expert-streaming` / `GENIE_NO_EXPERT_STREAMING=1`).
     disable_expert_streaming: bool,
+    /// Disable asynchronous CPU/GPU/ANE pipeline scheduling
+    /// (`--no-async-schedule` / `GENIE_NO_ASYNC_SCHEDULE=1`).
+    disable_async_schedule: bool,
     /// Keep resident GPU allocations wired across idle gaps (`true` by default;
     /// disabled with `--no-gpu-keepalive` or `GENIE_NO_GPU_KEEPALIVE=1`).
     gpu_keepalive: bool,
@@ -3592,7 +3792,8 @@ fn serve_command(arguments: &[String]) -> Result<(), String> {
         return Ok(());
     }
     if oslog::should_supervise_oslog(env_lookup) {
-        return oslog::run_oslog_supervised_serve(arguments);
+        let log_level = oslog::resolve_serve_log_level(arguments, env_lookup)?;
+        return oslog::run_oslog_supervised_serve(arguments, log_level);
     }
     let options = parse_serve_with_env(arguments, env_lookup)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -3768,6 +3969,9 @@ async fn serve_async(mut options: ServeOptions) -> Result<(), String> {
 
     let resolved_drafter = options.speculative.resolve_drafter(&model_dir);
     let drafter_dir = resolved_drafter.as_ref().map(|(path, _)| path.as_path());
+    let lookup_window_tokens = options
+        .speculative
+        .effective_lookup_window(drafter_dir.is_some());
     let prefix_cache_enabled = !options.prefix_cache.disabled;
     let (context, recommended_prefix_budget) = resolve_context_and_warn(
         options.context,
@@ -3778,6 +3982,7 @@ async fn serve_async(mut options: ServeOptions) -> Result<(), String> {
         prefix_cache_enabled,
         AutoContextMode::Serve,
         expert_residency,
+        lookup_window_tokens,
     )?;
     let disable_speculative = options.speculative.disabled;
     let cold_dir_optional = options.prefix_cache.uses_default_cold_dir();
@@ -3789,9 +3994,11 @@ async fn serve_async(mut options: ServeOptions) -> Result<(), String> {
             max_concurrency: options.concurrency,
             ignore_model_generation_config: options.ignore_model_generation_config,
             overrides: options.overrides,
-            prefix_cache: options
-                .prefix_cache
-                .into_config(context, recommended_prefix_budget)?,
+            prefix_cache: options.prefix_cache.into_config_for_concurrency(
+                context,
+                recommended_prefix_budget,
+                options.concurrency,
+            )?,
             speculative: options.speculative.into_config_for_model(&model_dir)?,
             disable_ane_accelerate: options.disable_ane_accelerate,
             kv_format: options.kv_format,
@@ -3804,7 +4011,8 @@ async fn serve_async(mut options: ServeOptions) -> Result<(), String> {
             .with_cached_state_format(options.cached_state_format)
             .with_disable_speculative(disable_speculative)
             .with_expert_residency(expert_residency)
-            .with_cold_dir_optional(cold_dir_optional),
+            .with_cold_dir_optional(cold_dir_optional)
+            .with_disable_async_schedule(options.disable_async_schedule),
     )?;
     let limits = server::Limits {
         context,
@@ -3831,21 +4039,44 @@ async fn serve_async(mut options: ServeOptions) -> Result<(), String> {
         }
         shutdown_token.cancel();
     });
-    eprintln!(
-        "genie: serving model '{model_id}' on {}:{}",
-        options.host, options.port
-    );
-    server::serve::serve(
-        Arc::new(engine),
-        &server::serve::ServeConfig {
-            host: options.host,
-            port: options.port,
-            model_id,
-            limits,
-        },
-        token,
+    if options.log_level.allows(oslog::LogLevel::Info) {
+        eprintln!(
+            "genie: serving model '{model_id}' on {}:{} (log_level={})",
+            options.host,
+            options.port,
+            options.log_level.as_str()
+        );
+    }
+    let engine = Arc::new(engine);
+    let engine_handle = Arc::clone(&engine);
+    finish_serve_and_shutdown(
+        server::serve::serve(
+            engine,
+            &server::serve::ServeConfig {
+                host: options.host,
+                port: options.port,
+                model_id,
+                limits,
+            },
+            token,
+        ),
+        move || engine_handle.shutdown(),
     )
     .await
+}
+
+/// Await the HTTP server future and always run `shutdown_fn` on a blocking
+/// thread before returning so `"genie-engine"` joins cleanly, `ColdTier`
+/// flushes pending writes and removes `v1/TRIAL`, and streamed MoE residents
+/// persist `expert-hotset.json` reliably on both `Ok` and `Err` exits.
+async fn finish_serve_and_shutdown<F, Fut>(serve_fut: Fut, shutdown_fn: F) -> Result<(), String>
+where
+    Fut: std::future::Future<Output = Result<(), String>>,
+    F: FnOnce() + Send + 'static,
+{
+    let serve_result = serve_fut.await;
+    let _ = tokio::task::spawn_blocking(shutdown_fn).await;
+    serve_result
 }
 
 #[cfg(test)]
@@ -3869,6 +4100,7 @@ fn parse_serve_with_env(
     let mut cached_state_format: Option<engine::CachedStateFormat> = None;
     let mut kv_pool_bytes = None;
     let mut concurrency = engine::GROUP_LIMIT;
+    let mut log_level = oslog::LogLevel::Info;
     let mut ignore_model_generation_config = false;
     let mut prefix_cache = PrefixCacheFlags {
         default_cold_dir: default_cold_cache_dir(&env),
@@ -3877,6 +4109,7 @@ fn parse_serve_with_env(
     let mut speculative = SpeculativeFlags::default();
     let mut disable_ane_accelerate = false;
     let mut disable_expert_streaming = false;
+    let mut disable_async_schedule = false;
     let mut gpu_keepalive = true;
     let mut overrides = engine::SamplingOverrides::default();
 
@@ -3961,6 +4194,10 @@ fn parse_serve_with_env(
                 disable_expert_streaming = true;
                 index += 1;
             }
+            "--no-async-schedule" => {
+                disable_async_schedule = true;
+                index += 1;
+            }
             "--no-gpu-keepalive" => {
                 gpu_keepalive = false;
                 index += 1;
@@ -3977,6 +4214,10 @@ fn parse_serve_with_env(
                 port = value()?
                     .parse()
                     .map_err(|_| "--port needs a number".to_string())?;
+                index += 2;
+            }
+            "--log-level" => {
+                log_level = oslog::LogLevel::parse(&value()?)?;
                 index += 2;
             }
             "--context" => {
@@ -4109,6 +4350,7 @@ fn parse_serve_with_env(
         speculative,
         disable_ane_accelerate,
         disable_expert_streaming,
+        disable_async_schedule,
         gpu_keepalive,
         model,
         served_model_name,
@@ -4120,6 +4362,7 @@ fn parse_serve_with_env(
         cached_state_format,
         kv_pool_bytes,
         concurrency,
+        log_level,
         ignore_model_generation_config,
         overrides,
     })
@@ -4976,6 +5219,7 @@ mod tests {
             "--speculative-min-proposals",
             "--speculative-max-proposals",
             "--speculative-lookup-window",
+            "--no-speculative-lookup",
             "--speculative-confidence",
         ] {
             assert!(USAGE.contains(flag), "USAGE documents the flag '{flag}'");
@@ -5316,6 +5560,18 @@ mod tests {
         assert_eq!(default_cfg.ttl_ms, 1_800_000);
         assert_eq!(default_cfg.salt, "genie");
         assert_eq!(default_cfg.admission_total_bytes, 12 * GIB);
+
+        // Multi-concurrency serve scales transient admission peak headroom
+        // without changing hot_bytes so simultaneous long-context lanes are not
+        // falsely declined by a single-lane default.
+        let conc2_cfg = parse_serve(&arguments(&["--model", "m", "--concurrency", "2"]))
+            .expect("concurrency 2 serve parses")
+            .prefix_cache
+            .into_config_for_concurrency(131_072, Some(6 * GIB), 2)
+            .expect("concurrency 2 builds valid config")
+            .expect("prefix cache enabled");
+        assert_eq!(conc2_cfg.hot_bytes, 6 * GIB);
+        assert_eq!(conc2_cfg.admission_total_bytes, 18 * GIB);
 
         // Fallback without UMA headroom clamps default budget to [1 GiB, 8 GiB].
         let fallback_small = parse_serve(&arguments(&["--model", "m"]))
@@ -5963,6 +6219,7 @@ mod tests {
             prefix_cache_enabled: prefix_cache,
             mode,
             expert_streaming_expected: false,
+            lookup_window_tokens: 0,
         };
 
         // 192 GiB M2 Ultra -> saturates at 131072 cap and 16 GiB cache budget cap.
@@ -6061,6 +6318,7 @@ mod tests {
             prefix_cache_enabled: true,
             mode: AutoContextMode::Serve,
             expert_streaming_expected: false,
+            lookup_window_tokens: 0,
         };
         let dec = resolve_auto_context(qwen27b_dynamic);
         let one_prefix = min_one_prefix_store_bytes(&qwen27b_dynamic, dec.context);
@@ -6086,6 +6344,51 @@ mod tests {
                 "explicit context budget ({adjusted}) < one prefix ({min_bytes}) for {kv_format}"
             );
         }
+
+        // Serve concurrency >= 2 on 64 GiB UMA (`kv_format = bf16`) uses
+        // `(remaining_bytes / 2).clamp(1 GiB, 16 GiB)` (~11.9 GiB) so two concurrent
+        // long-context `bf16` prefixes fit in hot RAM simultaneously, while
+        // `concurrency <= 1` and `Generate` preserve `remaining_bytes / 3`.
+        let qwen27b_c2 = AutoContextInput {
+            total_uma_bytes: 64 * GIB,
+            working_set_bytes: 48 * GIB,
+            model_weight_bytes: (15.6 * GIB as f64) as u64,
+            drafter_weight_bytes: (0.9 * GIB as f64) as u64,
+            max_position_embeddings: 262_144,
+            full_attention_layers: 16,
+            kv_heads: 4,
+            head_dim: 256,
+            kv_format: KvFormat::Bf16,
+            gdn_layers: 48,
+            gdn_state_bytes_per_layer: 3_268_608,
+            concurrency: 2,
+            prefix_cache_enabled: true,
+            mode: AutoContextMode::Serve,
+            expert_streaming_expected: false,
+            lookup_window_tokens: 0,
+        };
+        let dec_c2 = resolve_auto_context(qwen27b_c2);
+        let two_long_prefixes = 2 * min_one_prefix_store_bytes(&qwen27b_c2, 75_008);
+        assert!(
+            dec_c2.prefix_cache_budget_bytes >= two_long_prefixes
+                && dec_c2.prefix_cache_budget_bytes <= 16 * GIB,
+            "Serve c=2 adaptive budget ({}) must fit two long-context bf16 prefixes ({two_long_prefixes})",
+            dec_c2.prefix_cache_budget_bytes
+        );
+
+        let qwen27b_c1 = AutoContextInput {
+            concurrency: 1,
+            ..qwen27b_c2
+        };
+        let dec_c1 = resolve_auto_context(qwen27b_c1);
+        assert_eq!(
+            dec_c1.prefix_cache_budget_bytes,
+            ensure_min_one_prefix_budget(
+                &qwen27b_c1,
+                dec_c1.context,
+                (dec_c1.remaining_bytes / 3).clamp(GIB, 16 * GIB)
+            )
+        );
     }
 
     #[test]
@@ -6106,6 +6409,7 @@ mod tests {
             prefix_cache_enabled: false,
             mode: AutoContextMode::Generate,
             expert_streaming_expected: false,
+            lookup_window_tokens: 0,
         };
 
         // Fits cleanly inside working set -> no warning.
@@ -6236,6 +6540,292 @@ mod tests {
     }
 
     #[test]
+    fn speculative_lookup_window_and_no_speculative_lookup_cli_and_autodiscovery() {
+        let model_dir = TempDir::new("auto-spec-lookup");
+        model_dir.write("config.json", b"{}");
+        std::fs::create_dir_all(model_dir.path().join("speculator")).expect("create speculator");
+        std::fs::write(model_dir.path().join("speculator/config.json"), b"{}")
+            .expect("write speculator config");
+
+        // Default with auto-discovered `<model>/speculator/`: SAM suffix lookup defaults to 64K
+        // while preserving `LookupWindow::default()` (8) for existing acceptance contracts.
+        let default_opts =
+            parse_serve(&arguments(&["--model", model_dir.path().to_str().unwrap()]))
+                .expect("default serve parses");
+        let default_cfg = default_opts
+            .speculative
+            .into_config_for_model(model_dir.path())
+            .expect("resolves")
+            .expect("auto-discovered");
+        assert_eq!(default_cfg.suffix_lookup_window(), 131_072);
+        assert_eq!(default_cfg.lookup, engine::LookupWindow::default());
+
+        // `--speculative-lookup-window` accepts `32k`, `64k`, `65536`, and `0` with auto-discovery
+        // in both `serve` and `generate`.
+        for (raw, expected) in [
+            ("32k", 32_768usize),
+            ("64k", 65_536),
+            ("65536", 65_536),
+            ("0", 0),
+        ] {
+            let serve_opts = parse_serve(&arguments(&[
+                "--model",
+                model_dir.path().to_str().unwrap(),
+                "--speculative-lookup-window",
+                raw,
+            ]))
+            .unwrap_or_else(|e| panic!("serve --speculative-lookup-window {raw} failed: {e}"));
+            let cfg = serve_opts
+                .speculative
+                .into_config_for_model(model_dir.path())
+                .expect("resolves")
+                .expect("auto-discovered");
+            assert_eq!(cfg.suffix_lookup_window(), expected);
+            assert_eq!(cfg.lookup, engine::LookupWindow::new(expected, expected));
+
+            let gen_opts = parse(&arguments(&[
+                "--model",
+                model_dir.path().to_str().unwrap(),
+                "--prompt",
+                "hello",
+                "--speculative-lookup-window",
+                raw,
+            ]))
+            .unwrap_or_else(|e| panic!("generate --speculative-lookup-window {raw} failed: {e}"));
+            let gen_cfg = gen_opts
+                .speculative
+                .into_config_for_model(model_dir.path())
+                .expect("resolves")
+                .expect("auto-discovered");
+            assert_eq!(gen_cfg.suffix_lookup_window(), expected);
+        }
+
+        // `--no-speculative-lookup` (CLI + env) disables suffix lookup (`suffix_lookup_window = 0`)
+        // with auto-discovered `<model>/speculator/` in both `serve` and `generate`.
+        let no_lookup_serve = parse_serve(&arguments(&[
+            "--model",
+            model_dir.path().to_str().unwrap(),
+            "--no-speculative-lookup",
+        ]))
+        .expect("serve --no-speculative-lookup parses");
+        let cfg = no_lookup_serve
+            .speculative
+            .into_config_for_model(model_dir.path())
+            .expect("resolves")
+            .expect("auto-discovered");
+        assert_eq!(cfg.suffix_lookup_window(), 0);
+        assert_eq!(cfg.lookup, engine::LookupWindow::new(0, 0));
+
+        let no_lookup_gen = parse(&arguments(&[
+            "--model",
+            model_dir.path().to_str().unwrap(),
+            "--prompt",
+            "hello",
+            "--no-speculative-lookup",
+        ]))
+        .expect("generate --no-speculative-lookup parses");
+        let gen_cfg = no_lookup_gen
+            .speculative
+            .into_config_for_model(model_dir.path())
+            .expect("resolves")
+            .expect("auto-discovered");
+        assert_eq!(gen_cfg.suffix_lookup_window(), 0);
+
+        let env_disabled = parse_serve_with_env(
+            &arguments(&["--model", model_dir.path().to_str().unwrap()]),
+            |k| (k == "GENIE_NO_SPECULATIVE_LOOKUP").then(|| "1".to_string()),
+        )
+        .expect("GENIE_NO_SPECULATIVE_LOOKUP=1 parses");
+        let env_cfg = env_disabled
+            .speculative
+            .into_config_for_model(model_dir.path())
+            .expect("resolves")
+            .expect("auto-discovered");
+        assert_eq!(env_cfg.suffix_lookup_window(), 0);
+
+        let env_window = parse_serve_with_env(
+            &arguments(&["--model", model_dir.path().to_str().unwrap()]),
+            |k| (k == "GENIE_SPECULATIVE_LOOKUP_WINDOW").then(|| "32k".to_string()),
+        )
+        .expect("GENIE_SPECULATIVE_LOOKUP_WINDOW=32k parses");
+        let env_win_cfg = env_window
+            .speculative
+            .into_config_for_model(model_dir.path())
+            .expect("resolves")
+            .expect("auto-discovered");
+        assert_eq!(env_win_cfg.suffix_lookup_window(), 32_768);
+
+        // Conflicts: `--no-speculative` with lookup flags, and `--no-speculative-lookup` with
+        // non-zero `--speculative-lookup-window`, are cleanly rejected.
+        let conflict_a = parse_serve(&arguments(&[
+            "--model",
+            model_dir.path().to_str().unwrap(),
+            "--no-speculative",
+            "--speculative-lookup-window",
+            "32k",
+        ]))
+        .expect("parses");
+        assert!(conflict_a
+            .speculative
+            .into_config_for_model(model_dir.path())
+            .unwrap_err()
+            .contains("--no-speculative"));
+
+        let conflict_b = parse_serve(&arguments(&[
+            "--model",
+            model_dir.path().to_str().unwrap(),
+            "--no-speculative",
+            "--no-speculative-lookup",
+        ]))
+        .expect("parses");
+        assert!(conflict_b
+            .speculative
+            .into_config_for_model(model_dir.path())
+            .unwrap_err()
+            .contains("--no-speculative"));
+
+        let conflict_c = parse_serve(&arguments(&[
+            "--model",
+            model_dir.path().to_str().unwrap(),
+            "--no-speculative-lookup",
+            "--speculative-lookup-window",
+            "32k",
+        ]))
+        .expect("parses");
+        assert!(conflict_c
+            .speculative
+            .into_config_for_model(model_dir.path())
+            .unwrap_err()
+            .contains("--no-speculative-lookup"));
+
+        // Invalid value is rejected with clear message.
+        let bad = parse_serve(&arguments(&[
+            "--model",
+            model_dir.path().to_str().unwrap(),
+            "--speculative-lookup-window",
+            "not-a-size",
+        ]));
+        assert!(bad.unwrap_err().contains("--speculative-lookup-window"));
+    }
+
+    #[test]
+    fn auto_context_budgets_lookup_index_ram_and_recovers_with_no_speculative_lookup() {
+        let model_dir = TempDir::new("auto-ctx-lookup-uma");
+        model_dir.write("config.json", b"{}");
+        std::fs::create_dir_all(model_dir.path().join("speculator")).expect("create speculator");
+        std::fs::write(model_dir.path().join("speculator/config.json"), b"{}")
+            .expect("write speculator config");
+
+        // Resolve lookup window from CLI flags for default (64K), explicit 128K, and disabled.
+        let default_opts = parse_serve(&arguments(&[
+            "--model",
+            model_dir.path().to_str().unwrap(),
+            "--concurrency",
+            "64",
+        ]))
+        .expect("default serve parses");
+        let default_window = default_opts.speculative.effective_lookup_window(
+            default_opts
+                .speculative
+                .resolve_drafter(model_dir.path())
+                .is_some(),
+        );
+        assert_eq!(default_window, spec::DEFAULT_LOOKUP_WINDOW_TOKENS);
+
+        let large_opts = parse_serve(&arguments(&[
+            "--model",
+            model_dir.path().to_str().unwrap(),
+            "--concurrency",
+            "64",
+            "--speculative-lookup-window",
+            "128k",
+        ]))
+        .expect("128k serve parses");
+        let large_window = large_opts.speculative.effective_lookup_window(
+            large_opts
+                .speculative
+                .resolve_drafter(model_dir.path())
+                .is_some(),
+        );
+        assert_eq!(large_window, 131_072);
+
+        let disabled_opts = parse_serve(&arguments(&[
+            "--model",
+            model_dir.path().to_str().unwrap(),
+            "--concurrency",
+            "64",
+            "--no-speculative-lookup",
+        ]))
+        .expect("--no-speculative-lookup serve parses");
+        let disabled_window = disabled_opts.speculative.effective_lookup_window(
+            disabled_opts
+                .speculative
+                .resolve_drafter(model_dir.path())
+                .is_some(),
+        );
+        assert_eq!(disabled_window, 0);
+
+        // High-concurrency 64 GiB UMA scenario: large `concurrency * lookup_window`
+        // reserves substantial SAM RAM (~1.2–2.4 GiB), shrinking auto-context and
+        // prefix-cache budget, and disabling lookup (`--no-speculative-lookup`) recovers both.
+        let base = AutoContextInput {
+            total_uma_bytes: 64 * GIB,
+            working_set_bytes: 48 * GIB,
+            model_weight_bytes: 20 * GIB,
+            drafter_weight_bytes: 2 * GIB,
+            max_position_embeddings: 262_144,
+            full_attention_layers: 16,
+            kv_heads: 4,
+            head_dim: 256,
+            kv_format: KvFormat::Bf16,
+            gdn_layers: 48,
+            gdn_state_bytes_per_layer: 2 * MIB,
+            concurrency: 64,
+            prefix_cache_enabled: true,
+            mode: AutoContextMode::Serve,
+            expert_streaming_expected: false,
+            lookup_window_tokens: disabled_window,
+        };
+        let dec_no_lookup = resolve_auto_context(base);
+        let dec_default = resolve_auto_context(AutoContextInput {
+            lookup_window_tokens: default_window,
+            ..base
+        });
+        let dec_large = resolve_auto_context(AutoContextInput {
+            lookup_window_tokens: large_window,
+            ..base
+        });
+
+        assert!(
+            dec_default.context < dec_no_lookup.context,
+            "64-concurrency 64K LookupIndex RAM must shrink auto-context (default={} vs disabled={})",
+            dec_default.context,
+            dec_no_lookup.context
+        );
+        assert!(
+            dec_large.context <= dec_default.context,
+            "128K LookupIndex window must shrink auto-context at least as much as 64K (128k={} vs 64k={})",
+            dec_large.context,
+            dec_default.context
+        );
+        assert!(
+            dec_default.remaining_bytes < dec_no_lookup.remaining_bytes,
+            "remaining UMA headroom must reflect LookupIndex reservation"
+        );
+        assert!(
+            dec_default.prefix_cache_budget_bytes <= dec_no_lookup.prefix_cache_budget_bytes,
+            "prefix-cache budget must reflect LookupIndex reservation"
+        );
+
+        // Exact recovery when `--no-speculative-lookup` resets `lookup_window_tokens = 0`.
+        let dec_recovered = resolve_auto_context(AutoContextInput {
+            lookup_window_tokens: disabled_window,
+            ..base
+        });
+        assert_eq!(dec_recovered, dec_no_lookup);
+    }
+
+    #[test]
     fn gpu_keepalive_defaults_on_in_serve_and_honors_flag_and_env() {
         let default_serve = parse_serve(&arguments(&["--model", "m"])).expect("default serve");
         assert!(
@@ -6334,14 +6924,50 @@ mod tests {
             true,
             AutoContextMode::Serve,
             inkling2::ExpertResidencyPolicy::Auto,
+            0,
         )
         .expect("probes Inkling2 auto-context");
         assert_eq!(input.full_attention_layers, 8);
         assert_eq!(input.gdn_layers, 40);
-        assert_eq!(input.kv_format, KvFormat::Fp32);
+        assert_eq!(input.kv_format, KvFormat::Bf16);
         let decision = resolve_auto_context(input);
-        assert_eq!(decision.kv_bytes_per_token, 8 * 2 * 8 * 128 * 4);
+        assert_eq!(decision.kv_bytes_per_token, 8 * 2 * 8 * 128 * 2);
         assert_eq!(decision.context % 1024, 0);
+
+        let input_int8 = probe_auto_context_input(
+            model_dir.path(),
+            None,
+            KvFormat::Int8,
+            2,
+            true,
+            AutoContextMode::Serve,
+            inkling2::ExpertResidencyPolicy::Auto,
+            0,
+        )
+        .expect("probes Inkling2 Int8 auto-context");
+        assert_eq!(input_int8.kv_format, KvFormat::Int8);
+        assert!(
+            input_int8.gdn_state_bytes_per_layer < input.gdn_state_bytes_per_layer,
+            "Int8 SWA state estimate ({}) must be smaller than Bf16 ({})",
+            input_int8.gdn_state_bytes_per_layer,
+            input.gdn_state_bytes_per_layer
+        );
+        let int8_64g = AutoContextInput {
+            total_uma_bytes: 64 * GIB,
+            working_set_bytes: 48 * GIB,
+            model_weight_bytes: 16 * GIB,
+            drafter_weight_bytes: 1536 * MIB,
+            ..input_int8
+        };
+        let dec_int8 = resolve_auto_context(int8_64g);
+        assert_eq!(dec_int8.kv_bytes_per_token, 8 * 2 * 8 * 128);
+        let budget_131k =
+            ensure_min_one_prefix_budget(&int8_64g, 131_072, dec_int8.prefix_cache_budget_bytes);
+        assert!(
+            budget_131k >= 5 * GIB,
+            "64 GiB UMA Inkling2 Int8 prefix budget should exceed 5 GiB, got {} MiB",
+            budget_131k / MIB
+        );
 
         let gen_opts = parse(&arguments(&[
             "--model",
@@ -6512,6 +7138,7 @@ mod tests {
             true,
             AutoContextMode::Serve,
             inkling2::ExpertResidencyPolicy::ForceResident,
+            0,
         )
         .expect("probes Hy4 auto-context");
         assert_eq!(
@@ -6766,6 +7393,85 @@ mod tests {
     }
 
     #[test]
+    fn no_async_schedule_parses_in_generate_and_serve_with_env_precedence() {
+        let gen_default =
+            parse(&arguments(&["--model", "m", "--prompt", "hi"])).expect("generate default");
+        assert!(!gen_default.disable_async_schedule);
+
+        let gen_cli = parse(&arguments(&[
+            "--model",
+            "m",
+            "--prompt",
+            "hi",
+            "--no-async-schedule",
+        ]))
+        .expect("generate --no-async-schedule");
+        assert!(gen_cli.disable_async_schedule);
+
+        let gen_env = parse_with_env(&arguments(&["--model", "m", "--prompt", "hi"]), |k| {
+            (k == "GENIE_NO_ASYNC_SCHEDULE").then(|| "1".to_string())
+        })
+        .expect("generate GENIE_NO_ASYNC_SCHEDULE=1");
+        assert!(gen_env.disable_async_schedule);
+
+        let serve_default = parse_serve(&arguments(&["--model", "m"])).expect("serve default");
+        assert!(!serve_default.disable_async_schedule);
+
+        let serve_cli = parse_serve(&arguments(&["--model", "m", "--no-async-schedule"]))
+            .expect("serve --no-async-schedule");
+        assert!(serve_cli.disable_async_schedule);
+
+        let serve_env = parse_serve_with_env(&arguments(&["--model", "m"]), |k| {
+            (k == "GENIE_NO_ASYNC_SCHEDULE").then(|| "true".to_string())
+        })
+        .expect("serve GENIE_NO_ASYNC_SCHEDULE=true");
+        assert!(serve_env.disable_async_schedule);
+
+        for gated in [
+            "background checkpoint assembly",
+            "ANE co-prefill",
+            "ViT prefetch",
+            "Hy4-flash Engram",
+            "mid-forward non-blocking splits",
+        ] {
+            assert_eq!(
+                USAGE.matches(gated).count(),
+                2,
+                "both generate and serve --no-async-schedule help blocks must list '{gated}'"
+            );
+        }
+    }
+
+    #[test]
+    fn finish_serve_and_shutdown_runs_on_ok_and_err_teardown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test tokio runtime");
+
+        let ok_calls = Arc::new(AtomicUsize::new(0));
+        let ok_calls_worker = Arc::clone(&ok_calls);
+        let ok_res = rt.block_on(finish_serve_and_shutdown(async { Ok(()) }, move || {
+            ok_calls_worker.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(ok_res, Ok(()));
+        assert_eq!(ok_calls.load(Ordering::SeqCst), 1);
+
+        let err_calls = Arc::new(AtomicUsize::new(0));
+        let err_calls_worker = Arc::clone(&err_calls);
+        let err_res = rt.block_on(finish_serve_and_shutdown(
+            async { Err("listener failed".to_string()) },
+            move || {
+                err_calls_worker.fetch_add(1, Ordering::SeqCst);
+            },
+        ));
+        assert_eq!(err_res, Err("listener failed".to_string()));
+        assert_eq!(err_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn no_expert_streaming_parses_in_generate_and_serve_with_env_precedence() {
         let gen_default =
             parse(&arguments(&["--model", "m", "--prompt", "hi"])).expect("generate default");
@@ -6916,6 +7622,7 @@ mod tests {
                     prefix_cache_enabled: mode == AutoContextMode::Serve,
                     mode,
                     expert_streaming_expected,
+                    lookup_window_tokens: 0,
                 }
             };
 

@@ -35,6 +35,7 @@ use qwen3_5::model::Model;
 use qwen3_5::prefix::{self, GatedDelta, StateLayout};
 use qwen3_5::CachedStateFormat;
 use std::any::Any;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -367,6 +368,75 @@ pub fn cold_refusal_is_ordinary(error: &ColdError) -> bool {
     )
 }
 
+/// Polling interval while waiting for an outstanding Cold Tier adoption.
+pub(crate) const COLD_ADOPT_POLL_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(1);
+
+/// Maximum bounded wait when flushing pending Cold Tier writes on clean shutdown.
+const COLD_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Deterministic 64-bit token-sequence hash split into independent 32-bit halves.
+fn deterministic_token_hash_pair(tokens: &[u32]) -> (u32, u32) {
+    let mut lo = cache::cold::Crc32c::new();
+    let mut hi = cache::cold::Crc32c::new();
+    hi.update(&[0x5a, 0xa5, 0x3c, 0xc3]);
+    for (idx, &tok) in tokens.iter().enumerate() {
+        lo.update(&tok.to_le_bytes());
+        let mixed = tok
+            .wrapping_mul(0x9e37_79b9)
+            .rotate_left(13)
+            .wrapping_add(idx as u32);
+        hi.update(&mixed.to_be_bytes());
+    }
+    (lo.finish(), hi.finish())
+}
+
+/// Full-prefix checkpoint fingerprint used to deduplicate in-flight and
+/// persisted Cold Tier writes without suppressing sibling branches that share
+/// the same bucket namespace and depth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ColdCheckpointFingerprint {
+    pub(crate) digest: cache::cold::NamespaceDigest,
+    pub(crate) depth: usize,
+    pub(crate) token_hash_lo: u32,
+    pub(crate) token_hash_hi: u32,
+}
+
+impl ColdCheckpointFingerprint {
+    pub(crate) fn of(namespace: &Namespace, tokens: &[u32]) -> Self {
+        let (token_hash_lo, token_hash_hi) = deterministic_token_hash_pair(tokens);
+        Self {
+            digest: cache::cold::NamespaceDigest::of(namespace),
+            depth: tokens.len(),
+            token_hash_lo,
+            token_hash_hi,
+        }
+    }
+}
+
+/// Wall-clock milliseconds since the Unix epoch for Cold Tier retention and
+/// cache expiry timestamps.
+pub(crate) fn cold_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Derive the per-prefix-bucket cold namespace over `tokens[..bucket_tokens.min(tokens.len())]`
+/// so conversations that diverge inside the minimum restore depth (`2048` tokens)
+/// never collide on `{depth}.pay` or contend in the same cold directory.
+pub(crate) fn cold_record_namespace(
+    namespace: &Namespace,
+    tokens: &[u32],
+    bucket_tokens: usize,
+) -> Namespace {
+    let bucket_len = bucket_tokens.min(tokens.len());
+    let (lo, hi) = deterministic_token_hash_pair(&tokens[..bucket_len]);
+    let salt = format!("{}:{lo:08x}{hi:08x}", namespace.salt());
+    Namespace::new(namespace.model(), namespace.weights(), namespace.layout()).with_salt(salt)
+}
+
 /// The cold tier's configuration, carrying the tree's own layout.
 ///
 /// The two tiers are read by the same request, so a payload written under one
@@ -382,8 +452,11 @@ fn cold_config(
         .persistent_restore()
         .root(settings.root.clone())
         .disk_quota(settings.disk_quota)
+        .queue_bytes(settings.disk_quota.max(cache::cold::DEFAULT_QUEUE_BYTES))
+        .write_delay_ms(0)
         .page_size(cache.page_size())
         .grid(cache.grid())
+        .file_prepare(metal::io::configure_cold_file_nocache)
         .build()
         .map_err(|error| PrefixCacheError::Configuration {
             what: "cold tier configuration",
@@ -658,6 +731,7 @@ pub struct ReuseTelemetry {
 /// against reuse until the write that reads them is finished. There is no state
 /// in which one is released and the other is not.
 pub struct RestoreGuard {
+    lease_id: u64,
     lease: Option<PrefixLease>,
     fence: Option<Fence>,
     settled: bool,
@@ -667,6 +741,7 @@ impl RestoreGuard {
     /// Hold a lease and open the operation it covers.
     pub fn new(lease: PrefixLease, fence: Fence) -> Self {
         Self {
+            lease_id: lease.id(),
             lease: Some(lease),
             fence: Some(fence),
             settled: false,
@@ -690,6 +765,7 @@ impl RestoreGuard {
         if self.settled {
             return Ok(());
         }
+        cache.active_leases.remove(&self.lease_id);
         if let Some(lease) = self.lease.take() {
             cache.cache.release(lease)?;
         }
@@ -710,6 +786,7 @@ impl RestoreGuard {
         if self.settled {
             return Ok(());
         }
+        cache.active_leases.remove(&self.lease_id);
         if let Some(lease) = self.lease.take() {
             cache.cache.release(lease)?;
         }
@@ -719,6 +796,80 @@ impl RestoreGuard {
         self.settled = true;
         Ok(())
     }
+}
+
+/// Matched prefix carrier from either the hot radix tree or a direct Cold Tier
+/// SSD adoption when hot memory is pinned at capacity.
+#[derive(Debug)]
+pub enum PrefixMatch {
+    /// Prefix matched in (or promoted into) the hot radix tree.
+    Hot(Restore),
+    /// Prefix adopted directly from the Cold Tier SSD without hot promotion
+    /// because active retained pages temporarily filled `hot_bytes`.
+    Cold(Box<ColdRestore>),
+}
+
+impl PrefixMatch {
+    /// Page-aligned tokens matched by this carrier.
+    pub fn matched_tokens(&self) -> usize {
+        match self {
+            Self::Hot(restore) => restore.matched_tokens(),
+            Self::Cold(cold) => cold.depth(),
+        }
+    }
+
+    /// Longest common token prefix length observed in the radix tree (or cold depth).
+    pub fn lcp_tokens(&self) -> usize {
+        match self {
+            Self::Hot(restore) => restore.lcp_tokens(),
+            Self::Cold(cold) => cold.depth(),
+        }
+    }
+
+    /// Depth of the newest complete recurrent snapshot carried by this match.
+    pub fn snapshot_depth(&self) -> Option<usize> {
+        match self {
+            Self::Hot(restore) => restore.snapshot_depth(),
+            Self::Cold(cold) => cold.snapshot().map(Snapshot::depth),
+        }
+    }
+}
+
+/// Non-blocking outcome of consulting the hot radix tree and Cold Tier SSD.
+#[derive(Debug)]
+pub enum ColdMatchPoll {
+    /// No deeper cold candidate exists (or cold adopt settled/timed out);
+    /// caller may proceed immediately with this hot or direct-cold match.
+    Ready(PrefixMatch),
+    /// A deeper cold candidate exists on SSD and background I/O + CRC32C
+    /// verification is still in flight. Callers on the scheduler thread must
+    /// yield to active decode lanes and re-poll on subsequent ticks until
+    /// [`Self::Ready`] rather than sleeping synchronously.
+    Pending {
+        /// Deadline by which the caller stops waiting and falls back to the
+        /// hot radix match if SSD I/O stalls.
+        deadline: std::time::Instant,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefixEntryKind {
+    /// Reusable conversation resume point (`store` at full prompt boundary or
+    /// promoted by a subsequent `match_prefix` hit).
+    Ordinary,
+    /// Disposable intermediate checkpoint (`store_checkpoint` or unpromoted
+    /// mid-prefill boundary).
+    Checkpoint,
+}
+
+#[derive(Debug, Clone)]
+struct TrackedPrefixEntry {
+    namespace: Namespace,
+    tokens: Vec<u32>,
+    kind: PrefixEntryKind,
+    last_access_ms: u64,
+    recency_seq: u64,
+    intermediate_depths: Vec<usize>,
 }
 
 /// The hot prefix cache, with its per-request namespace derivations, codec
@@ -761,6 +912,14 @@ pub struct PrefixCache {
     peak_reserved: u64,
     /// The cold tier behind this cache, when one is configured.
     cold: Option<ColdState>,
+    tracked_entries: Vec<TrackedPrefixEntry>,
+    next_recency_seq: u64,
+    recent_matches: HashMap<(Namespace, usize), Vec<u32>>,
+    active_leases: HashMap<u64, (Namespace, Vec<u32>)>,
+    /// Maximum distinct conversation resume leaves protected from hot-budget GC
+    /// and `MemoryGuard` `Warn` trimming (configured to `max_concurrency.max(2)`
+    /// on multi-session residents; defaults to `1`).
+    max_protected_branches: usize,
 }
 
 /// The cold tier's state inside the cache.
@@ -774,6 +933,12 @@ struct ColdState {
     outstanding: Option<u64>,
     /// The answer that arrived and has not been used.
     ready: Option<ColdRestore>,
+    /// Accepted cold-tier write requests still in flight, keyed by ticket.
+    in_flight_writes: HashMap<u64, ColdCheckpointFingerprint>,
+    /// Full-prefix fingerprints known to be persisted on disk.
+    persisted: HashSet<ColdCheckpointFingerprint>,
+    /// Highest scheduler clock observed by this cold tier, used on `Drop` flush.
+    last_clock_ms: u64,
 }
 
 impl PrefixCache {
@@ -930,6 +1095,9 @@ impl PrefixCache {
                 tier: ColdTier::open(cold_config(settings, &cache_config)?)?,
                 outstanding: None,
                 ready: None,
+                in_flight_writes: HashMap::new(),
+                persisted: HashSet::new(),
+                last_clock_ms: 0,
             }),
         };
 
@@ -944,7 +1112,31 @@ impl PrefixCache {
             peak_reserved: config.hot_bytes,
             layout,
             cold,
+            tracked_entries: Vec::new(),
+            next_recency_seq: 0,
+            recent_matches: HashMap::new(),
+            active_leases: HashMap::new(),
+            max_protected_branches: 1,
         })
+    }
+
+    /// Configure the maximum number of distinct conversation resume leaves
+    /// protected from hot-budget GC and `MemoryGuard` `Warn` trimming.
+    pub fn with_max_protected_branches(mut self, max_protected_branches: usize) -> Self {
+        self.max_protected_branches = max_protected_branches.max(1);
+        self
+    }
+
+    /// Update the maximum number of distinct conversation resume leaves
+    /// protected from hot-budget GC and `MemoryGuard` `Warn` trimming.
+    pub fn set_max_protected_branches(&mut self, max_protected_branches: usize) {
+        self.max_protected_branches = max_protected_branches.max(1);
+    }
+
+    /// Current maximum number of distinct conversation resume leaves protected
+    /// during hot-budget GC and `MemoryGuard` `Warn` trimming.
+    pub const fn max_protected_branches(&self) -> usize {
+        self.max_protected_branches
     }
 
     /// The facts this cache derives per-request namespaces from.
@@ -991,6 +1183,13 @@ impl PrefixCache {
         self.cache.stats().live_bytes
     }
 
+    /// Bytes in the hot tree that have no external strong reference and can be
+    /// reclaimed immediately by eviction.
+    pub fn freeable_live_bytes(&self) -> u64 {
+        let stats = self.cache.stats();
+        stats.live_bytes.saturating_sub(stats.retained_bytes)
+    }
+
     /// Root directory of the active Cold Tier SSD store, or `None` when hot-only.
     pub fn cold_root(&self) -> Option<&std::path::Path> {
         self.cold.as_ref().and_then(|state| state.tier.root())
@@ -1001,19 +1200,698 @@ impl PrefixCache {
         self.cache.stats()
     }
 
+    fn drain_cold_events(&mut self) {
+        if let Some(clock_ms) = self.cold.as_ref().map(|state| state.last_clock_ms) {
+            self.poll_cold(clock_ms);
+        }
+    }
+
     /// Run a collection pass and return what it reclaimed.
-    ///
-    /// # Errors
-    ///
-    /// Returns the cache's own error when a pass could not run.
     pub fn collect(&mut self, now_ms: u64) -> Result<GcReport, PrefixCacheError> {
-        Ok(self.cache.gc(now_ms)?)
+        self.drain_cold_events();
+        let report = self.cache.gc(now_ms)?;
+        self.prune_dead_tracked_entries();
+        Ok(report)
     }
 
     /// Proactively evict `fraction` (`0.0..=1.0`) of evictable (unpinned,
     /// unlocked) hot cache entries in LRU order.
     pub fn evict_fraction(&mut self, fraction: f32) -> Result<GcReport, PrefixCacheError> {
-        Ok(self.cache.evict_fraction(fraction)?)
+        self.drain_cold_events();
+        let report = self.cache.evict_fraction(fraction)?;
+        if fraction > 0.0 {
+            self.prune_dead_tracked_entries();
+        }
+        Ok(report)
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.next_recency_seq = self.next_recency_seq.saturating_add(1);
+        self.next_recency_seq
+    }
+
+    fn prune_dead_tracked_entries(&mut self) {
+        let cache = &self.cache;
+        self.tracked_entries.retain_mut(|entry| {
+            if entry.tokens.is_empty()
+                || cache.match_depth_hint(&entry.namespace, &entry.tokens) < entry.tokens.len()
+            {
+                return false;
+            }
+            entry
+                .intermediate_depths
+                .retain(|&d| d < entry.tokens.len());
+            true
+        });
+    }
+
+    fn record_stored_entry(
+        &mut self,
+        namespace: &Namespace,
+        stored_tokens: &[u32],
+        now_ms: u64,
+        kind: PrefixEntryKind,
+    ) {
+        if stored_tokens.is_empty() {
+            return;
+        }
+        self.prune_dead_tracked_entries();
+        let seq = self.next_seq();
+        if let Some(existing) = self
+            .tracked_entries
+            .iter_mut()
+            .find(|entry| entry.namespace == *namespace && entry.tokens.as_slice() == stored_tokens)
+        {
+            existing.last_access_ms = now_ms;
+            existing.recency_seq = seq;
+            if kind == PrefixEntryKind::Ordinary {
+                existing.kind = PrefixEntryKind::Ordinary;
+            }
+            return;
+        }
+        let mut inherited_depths: Vec<usize> = Vec::new();
+        for anc in &self.tracked_entries {
+            if anc.namespace == *namespace
+                && anc.tokens.len() < stored_tokens.len()
+                && stored_tokens.starts_with(&anc.tokens)
+            {
+                inherited_depths.extend_from_slice(&anc.intermediate_depths);
+                if anc.kind == PrefixEntryKind::Checkpoint {
+                    inherited_depths.push(anc.tokens.len());
+                }
+            }
+        }
+        inherited_depths.sort_unstable();
+        inherited_depths.dedup();
+        inherited_depths.retain(|&d| d > 0 && d < stored_tokens.len());
+        self.tracked_entries.push(TrackedPrefixEntry {
+            namespace: namespace.clone(),
+            tokens: stored_tokens.to_vec(),
+            kind,
+            last_access_ms: now_ms,
+            recency_seq: seq,
+            intermediate_depths: inherited_depths,
+        });
+    }
+
+    fn is_entry_leased(&self, idx: usize) -> bool {
+        let entry = &self.tracked_entries[idx];
+        self.active_leases.values().any(|(ns, toks)| {
+            ns == &entry.namespace
+                && toks.len() >= entry.tokens.len()
+                && toks.starts_with(&entry.tokens)
+        })
+    }
+
+    fn live_leaf_indices(&self) -> Vec<usize> {
+        let mut leaves = Vec::new();
+        for (i, entry) in self.tracked_entries.iter().enumerate() {
+            let has_descendant = self.tracked_entries.iter().enumerate().any(|(j, other)| {
+                i != j
+                    && other.namespace == entry.namespace
+                    && other.tokens.len() > entry.tokens.len()
+                    && other.tokens.starts_with(&entry.tokens)
+            });
+            if !has_descendant {
+                leaves.push(i);
+            }
+        }
+        leaves
+    }
+
+    /// Whether two tracked entries belong to the same conversation lineage
+    /// (same namespace and sharing at least 75% of the shorter entry's token
+    /// prefix, e.g. multi-turn continuations that diverge only in the trailing
+    /// assistant suffix).
+    fn same_conversation_branch(&self, a: usize, b: usize) -> bool {
+        let ea = &self.tracked_entries[a];
+        let eb = &self.tracked_entries[b];
+        if ea.namespace != eb.namespace {
+            return false;
+        }
+        let page_size = self.cache.config().page_size().max(1);
+        let min_len = ea.tokens.len().min(eb.tokens.len());
+        if min_len < page_size {
+            return false;
+        }
+        let common = ea
+            .tokens
+            .iter()
+            .zip(eb.tokens.iter())
+            .take_while(|(x, y)| x == y)
+            .count();
+        common.saturating_mul(4) >= min_len.saturating_mul(3)
+    }
+
+    /// Whether `victim` is a superseded sibling tail of a conversation that
+    /// already has a newer or deeper live entry in RAM sharing at least 75% of
+    /// its prefix.
+    fn is_superseded_sibling_leaf(&self, victim: usize) -> bool {
+        let Some(v) = self.tracked_entries.get(victim) else {
+            return false;
+        };
+        self.tracked_entries.iter().enumerate().any(|(j, other)| {
+            j != victim
+                && self.same_conversation_branch(victim, j)
+                && (other.recency_seq > v.recency_seq || other.tokens.len() > v.tokens.len())
+        })
+    }
+
+    /// Select up to `max_protected` distinct unleased live leaf resume points,
+    /// prioritizing one newest `Ordinary` leaf per distinct conversation first
+    /// so divergent turn tails of one active session never crowd out concurrent
+    /// sessions, then filling remaining slots with secondary `Ordinary` or
+    /// `Checkpoint` leaves.
+    fn select_resume_point_indices(&self, leaves: &[usize], max_protected: usize) -> Vec<usize> {
+        let limit = max_protected.max(1);
+        let mut ordinary: Vec<usize> = leaves
+            .iter()
+            .copied()
+            .filter(|&i| {
+                !self.is_entry_leased(i)
+                    && self.tracked_entries[i].kind == PrefixEntryKind::Ordinary
+            })
+            .collect();
+        ordinary.sort_by(|&a, &b| {
+            let ea = &self.tracked_entries[a];
+            let eb = &self.tracked_entries[b];
+            (eb.recency_seq, eb.tokens.len()).cmp(&(ea.recency_seq, ea.tokens.len()))
+        });
+        let mut selected = Vec::with_capacity(limit);
+        let mut secondary = Vec::new();
+        for idx in ordinary {
+            if selected.len() >= limit {
+                break;
+            }
+            if selected
+                .iter()
+                .any(|&s| self.same_conversation_branch(idx, s))
+            {
+                secondary.push(idx);
+            } else {
+                selected.push(idx);
+            }
+        }
+        for idx in secondary {
+            if selected.len() >= limit {
+                break;
+            }
+            selected.push(idx);
+        }
+        if selected.len() >= limit {
+            return selected;
+        }
+        let mut checkpoints: Vec<usize> = leaves
+            .iter()
+            .copied()
+            .filter(|&i| {
+                !self.is_entry_leased(i)
+                    && self.tracked_entries[i].kind != PrefixEntryKind::Ordinary
+            })
+            .collect();
+        checkpoints.sort_by(|&a, &b| {
+            let ea = &self.tracked_entries[a];
+            let eb = &self.tracked_entries[b];
+            (eb.recency_seq, eb.tokens.len()).cmp(&(ea.recency_seq, ea.tokens.len()))
+        });
+        let need = limit.saturating_sub(selected.len());
+        selected.extend(checkpoints.into_iter().take(need));
+        selected
+    }
+
+    /// Newest unpinned leaf resume point protected during `Warn` shedding.
+    pub fn resume_point(&self) -> Option<(&Namespace, &[u32])> {
+        let leaves = self.live_leaf_indices();
+        let idx = self
+            .select_resume_point_indices(&leaves, self.max_protected_branches)
+            .first()
+            .copied()?;
+        let entry = &self.tracked_entries[idx];
+        Some((&entry.namespace, entry.tokens.as_slice()))
+    }
+
+    /// All unpinned conversation resume points currently protected during
+    /// hot-budget GC and `Warn` shedding (up to [`Self::max_protected_branches`]).
+    pub fn resume_points(&self) -> Vec<(&Namespace, &[u32])> {
+        let leaves = self.live_leaf_indices();
+        self.select_resume_point_indices(&leaves, self.max_protected_branches)
+            .into_iter()
+            .map(|idx| {
+                let entry = &self.tracked_entries[idx];
+                (&entry.namespace, entry.tokens.as_slice())
+            })
+            .collect()
+    }
+
+    /// Persist an unbacked `Ordinary` leaf to `ColdTier` with `hot_resident = false`
+    /// before removing it from hot RAM so concurrent multi-turn sessions can
+    /// restore from SSD instead of suffering full re-prefill.
+    fn spill_victim_to_cold_before_evict(&mut self, victim: usize, now_ms: u64) {
+        const DETACH_HOST_COPY_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+        if self.cold.is_none() {
+            return;
+        }
+        let Some(entry) = self.tracked_entries.get(victim) else {
+            return;
+        };
+        if entry.kind != PrefixEntryKind::Ordinary || self.is_superseded_sibling_leaf(victim) {
+            return;
+        }
+        let ns = entry.namespace.clone();
+        let tokens = entry.tokens.clone();
+        let access_ms = entry.last_access_ms;
+        if tokens.len() < cache::cold::MIN_RESTORE_TOKENS {
+            return;
+        }
+        let cold_ns = cold_record_namespace(&ns, &tokens, cache::cold::MIN_RESTORE_TOKENS);
+        let fingerprint = ColdCheckpointFingerprint::of(&cold_ns, &tokens);
+        if let Some(state) = self.cold.as_mut() {
+            if state
+                .in_flight_writes
+                .values()
+                .any(|in_flight| *in_flight == fingerprint)
+            {
+                return;
+            }
+            if state.persisted.contains(&fingerprint) {
+                if state.tier.contains_record(&cold_ns, tokens.len()) {
+                    return;
+                }
+                state.persisted.remove(&fingerprint);
+            }
+        }
+        let matched = self.cache.match_prefix(&ns, &tokens, access_ms);
+        let depth = matched.matched_tokens();
+        if depth < tokens.len() || depth < cache::cold::MIN_RESTORE_TOKENS {
+            return;
+        }
+        let raw_pages = matched.pages();
+        let all_host_pages = raw_pages.iter().all(|p| p.slot_id().is_none());
+        let total_page_bytes: u64 = raw_pages.iter().map(|p| p.bytes() as u64).sum();
+        let (pages, snapshot) = if all_host_pages && total_page_bytes <= DETACH_HOST_COPY_MAX_BYTES
+        {
+            // Detach small host-backed pages/snapshots from the radix tree's weak
+            // registry so hot eviction immediately frees `live_bytes` while ColdTier
+            // writes asynchronously.
+            let detached_pages: Vec<PageRef> = raw_pages
+                .iter()
+                .map(|p| Page::new(p.id().index(), p.as_bytes().to_vec()))
+                .collect();
+            let detached_snap = matched.snapshot().map(|s| {
+                let gdn = s.state();
+                Snapshot::complete(
+                    s.depth(),
+                    CacheGatedDelta {
+                        convolution: gdn.convolution.clone(),
+                        recurrent: gdn.recurrent.clone(),
+                    },
+                )
+            });
+            (detached_pages, detached_snap)
+        } else {
+            (raw_pages.to_vec(), matched.snapshot().cloned())
+        };
+        drop(matched);
+        let clock_ms = self
+            .cold
+            .as_ref()
+            .map_or(now_ms, |s| s.last_clock_ms.max(now_ms))
+            .max(access_ms);
+        let _ = self.submit_restore_point_to_cold(
+            &ns,
+            &tokens[..depth],
+            &pages,
+            snapshot,
+            false,
+            clock_ms,
+        );
+    }
+
+    fn lock_entries_temporarily(&mut self, indices: &[usize]) -> Vec<PrefixLease> {
+        let mut leases = Vec::with_capacity(indices.len());
+        for &idx in indices {
+            if let Some(entry) = self.tracked_entries.get(idx) {
+                let matched =
+                    self.cache
+                        .match_prefix(&entry.namespace, &entry.tokens, entry.last_access_ms);
+                if matched.matched_tokens() > 0 {
+                    leases.push(self.cache.lock(&matched));
+                }
+            }
+        }
+        leases
+    }
+
+    fn release_temporary_leases(&mut self, leases: Vec<PrefixLease>) {
+        for lease in leases {
+            let _ = self.cache.release(lease);
+        }
+    }
+
+    fn max_shared_depth_with_other_tracked(&self, target_idx: usize) -> usize {
+        let page_size = self.cache.config().page_size().max(1);
+        let target = &self.tracked_entries[target_idx];
+        let mut max_shared = 0usize;
+        for (j, other) in self.tracked_entries.iter().enumerate() {
+            if j == target_idx || other.namespace != target.namespace {
+                continue;
+            }
+            let common = target
+                .tokens
+                .iter()
+                .zip(other.tokens.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let aligned = (common / page_size) * page_size;
+            max_shared = max_shared.max(aligned);
+        }
+        max_shared
+    }
+
+    fn estimated_exclusive_entry_bytes(&mut self, target_idx: usize) -> u64 {
+        let page_size = self.cache.config().page_size().max(1);
+        let shared_depth = self.max_shared_depth_with_other_tracked(target_idx);
+        let shared_pages = shared_depth / page_size;
+        let ns = self.tracked_entries[target_idx].namespace.clone();
+        let tokens = self.tracked_entries[target_idx].tokens.clone();
+        let access_ms = self.tracked_entries[target_idx].last_access_ms;
+        let intermediate = self.tracked_entries[target_idx].intermediate_depths.clone();
+        let matched = self.cache.match_prefix(&ns, &tokens, access_ms);
+        let mut bytes: u64 = matched
+            .pages()
+            .iter()
+            .skip(shared_pages)
+            .map(|p| p.bytes() as u64)
+            .sum();
+        if let Some(snap) = matched.snapshot().filter(|s| s.depth() > shared_depth) {
+            bytes = bytes.saturating_add(snap.bytes());
+        }
+        drop(matched);
+        for d in intermediate {
+            if d > shared_depth && d < tokens.len() {
+                let sub = self.cache.match_prefix(&ns, &tokens[..d], access_ms);
+                if let Some(snap) = sub.snapshot().filter(|s| s.depth() == d) {
+                    bytes = bytes.saturating_add(snap.bytes());
+                }
+            }
+        }
+        bytes
+    }
+
+    fn entry_has_freeable_payload(&mut self, idx: usize) -> bool {
+        let baseline = self.cache.stats().retained_bytes;
+        if baseline == 0 {
+            return true;
+        }
+        let ns = self.tracked_entries[idx].namespace.clone();
+        let tokens = self.tracked_entries[idx].tokens.clone();
+        let access_ms = self.tracked_entries[idx].last_access_ms;
+        let probe = self.cache.match_prefix(&ns, &tokens, access_ms);
+        let after = self.cache.stats().retained_bytes;
+        drop(probe);
+        after > baseline
+    }
+
+    /// Incrementally shed up to `target_bytes` (strictly capped by `max_bytes`)
+    /// under `MemoryPressureLevel::Warn`:
+    /// 1. Evict disposable intermediate checkpoints (`store_checkpoint` leaves
+    ///    and intermediate `attach_checkpoint` snapshots) first,
+    /// 2. Evict oldest unlocked ordinary states next,
+    /// 3. Always preserve the newest unpinned conversation resume point
+    ///    (`keepResumePoint`).
+    pub fn evict_warn_bytes(
+        &mut self,
+        target_bytes: u64,
+        max_bytes: u64,
+    ) -> Result<GcReport, PrefixCacheError> {
+        self.drain_cold_events();
+        let initial = self.cache.evict_fraction(0.0)?;
+        self.prune_dead_tracked_entries();
+        let cap_bytes = target_bytes.min(max_bytes);
+        if cap_bytes == 0 {
+            return Ok(GcReport {
+                live_bytes: self.cache.stats().live_bytes,
+                ..initial
+            });
+        }
+
+        let mut total_evicted = 0usize;
+        let mut total_evicted_bytes = 0u64;
+        let mut total_freed_bytes = initial.freed_bytes;
+        let mut total_retained_bytes = 0u64;
+        let mut total_skipped = 0usize;
+        let mut shed_bytes = 0u64;
+
+        // Pass 1a: Evict standalone disposable `Checkpoint` leaves (excluding protected resume points).
+        loop {
+            if shed_bytes >= cap_bytes {
+                break;
+            }
+            self.prune_dead_tracked_entries();
+            let leaves = self.live_leaf_indices();
+            let protected = self.select_resume_point_indices(&leaves, self.max_protected_branches);
+            let mut candidates: Vec<usize> = leaves
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    !protected.contains(&i)
+                        && !self.is_entry_leased(i)
+                        && self.tracked_entries[i].kind == PrefixEntryKind::Checkpoint
+                })
+                .collect();
+            candidates.sort_by_key(|&i| {
+                let e = &self.tracked_entries[i];
+                (e.last_access_ms, e.recency_seq)
+            });
+            let mut chosen = None;
+            for cand in candidates {
+                if self.entry_has_freeable_payload(cand) {
+                    chosen = Some(cand);
+                    break;
+                }
+            }
+            let Some(victim) = chosen else {
+                break;
+            };
+            let est_bytes = self.estimated_exclusive_entry_bytes(victim);
+            if est_bytes > max_bytes.saturating_sub(shed_bytes) {
+                break;
+            }
+            if shed_bytes > 0 && shed_bytes.saturating_add(est_bytes) > cap_bytes {
+                break;
+            }
+            let lock_indices: Vec<usize> = (0..self.tracked_entries.len())
+                .filter(|&j| j != victim)
+                .collect();
+            let leases = self.lock_entries_temporarily(&lock_indices);
+            let rep = self.cache.evict_fraction(1.0)?;
+            self.release_temporary_leases(leases);
+            if rep.evicted == 0 {
+                break;
+            }
+            shed_bytes = shed_bytes.saturating_add(rep.evicted_bytes);
+            total_evicted += rep.evicted;
+            total_evicted_bytes = total_evicted_bytes.saturating_add(rep.evicted_bytes);
+            total_freed_bytes = total_freed_bytes.saturating_add(rep.freed_bytes);
+            total_retained_bytes = total_retained_bytes.saturating_add(rep.retained_bytes);
+            total_skipped = total_skipped.max(rep.skipped);
+            self.tracked_entries.remove(victim);
+        }
+
+        // Pass 1b: Strip disposable intermediate ancestor snapshots (`attach_checkpoint`
+        // or ancestor `Checkpoint` entries) on unleased chains while keeping leaf
+        // conversation resume points intact.
+        let snap_bytes = self.layout.snapshot_bytes() as u64;
+        if shed_bytes < cap_bytes && snap_bytes > 0 {
+            self.prune_dead_tracked_entries();
+            let leaves = self.live_leaf_indices();
+            let mut leaf_order = leaves;
+            leaf_order.sort_by_key(|&i| {
+                let e = &self.tracked_entries[i];
+                (e.last_access_ms, e.recency_seq)
+            });
+            for leaf_idx in leaf_order {
+                if shed_bytes >= cap_bytes {
+                    break;
+                }
+                if self.is_entry_leased(leaf_idx) {
+                    continue;
+                }
+                let leaf_ns = self.tracked_entries[leaf_idx].namespace.clone();
+                let leaf_tokens = self.tracked_entries[leaf_idx].tokens.clone();
+                let leaf_access = self.tracked_entries[leaf_idx].last_access_ms;
+                // Only strip intermediate snapshots above any fork shared with other leaves
+                // and above any ordinary ancestor turn.
+                let mut protected_floor = 0usize;
+                for (j, other) in self.tracked_entries.iter().enumerate() {
+                    if j == leaf_idx || other.namespace != leaf_ns {
+                        continue;
+                    }
+                    if leaf_tokens.starts_with(&other.tokens) {
+                        if other.kind == PrefixEntryKind::Ordinary || self.is_entry_leased(j) {
+                            protected_floor = protected_floor.max(other.tokens.len());
+                        }
+                    } else {
+                        let common = leaf_tokens
+                            .iter()
+                            .zip(other.tokens.iter())
+                            .take_while(|(a, b)| a == b)
+                            .count();
+                        protected_floor = protected_floor.max(common);
+                    }
+                }
+                let mut removable_depths: Vec<usize> = self.tracked_entries[leaf_idx]
+                    .intermediate_depths
+                    .iter()
+                    .copied()
+                    .filter(|&d| d > protected_floor && d < leaf_tokens.len())
+                    .collect();
+                removable_depths.sort_unstable();
+                removable_depths.dedup();
+                if removable_depths.is_empty() {
+                    continue;
+                }
+                let max_affords = (max_bytes.saturating_sub(shed_bytes) / snap_bytes) as usize;
+                if max_affords == 0 {
+                    break;
+                }
+                let needed = (cap_bytes.saturating_sub(shed_bytes)).div_ceil(snap_bytes) as usize;
+                let drop_count = removable_depths.len().min(max_affords).min(needed.max(1));
+                let kept_depths: Vec<usize> = removable_depths[drop_count..].to_vec();
+
+                let full_match = self.cache.match_prefix(&leaf_ns, &leaf_tokens, leaf_access);
+                if full_match.matched_tokens() < leaf_tokens.len() {
+                    continue;
+                }
+                let pages = full_match.pages().to_vec();
+                let leaf_snap = full_match
+                    .snapshot()
+                    .filter(|s| s.depth() == leaf_tokens.len())
+                    .cloned();
+                drop(full_match);
+
+                let mut kept_snaps: Vec<(usize, Snapshot)> = Vec::with_capacity(kept_depths.len());
+                for &d in &kept_depths {
+                    let sub_match =
+                        self.cache
+                            .match_prefix(&leaf_ns, &leaf_tokens[..d], leaf_access);
+                    if let Some(s) = sub_match.snapshot().filter(|s| s.depth() == d).cloned() {
+                        kept_snaps.push((d, s));
+                    }
+                }
+
+                let lock_indices: Vec<usize> = (0..self.tracked_entries.len())
+                    .filter(|&j| {
+                        j != leaf_idx && {
+                            let other = &self.tracked_entries[j];
+                            !(other.namespace == leaf_ns
+                                && other.kind == PrefixEntryKind::Checkpoint
+                                && other.tokens.len() > protected_floor
+                                && leaf_tokens.starts_with(&other.tokens))
+                        }
+                    })
+                    .collect();
+                let leases = self.lock_entries_temporarily(&lock_indices);
+                let _ = self.cache.evict_fraction(1.0)?;
+                let reinsert = self.cache.insert(&leaf_ns, &leaf_tokens, &pages, leaf_snap);
+                if reinsert.is_ok() {
+                    for (_, snap) in kept_snaps {
+                        let _ = self.cache.attach_checkpoint(&leaf_ns, &leaf_tokens, snap);
+                    }
+                    self.cache.touch(&leaf_ns, &leaf_tokens, leaf_access);
+                }
+                self.release_temporary_leases(leases);
+                drop(pages);
+                let reclaim = self.cache.evict_fraction(0.0)?;
+
+                let dropped_set: HashSet<usize> =
+                    removable_depths[..drop_count].iter().copied().collect();
+                self.tracked_entries[leaf_idx]
+                    .intermediate_depths
+                    .retain(|d| !dropped_set.contains(d));
+                self.tracked_entries.retain(|other| {
+                    !(other.namespace == leaf_ns
+                        && other.kind == PrefixEntryKind::Checkpoint
+                        && dropped_set.contains(&other.tokens.len())
+                        && leaf_tokens.starts_with(&other.tokens))
+                });
+
+                let stripped_bytes = snap_bytes.saturating_mul(drop_count as u64);
+                shed_bytes = shed_bytes.saturating_add(stripped_bytes);
+                total_evicted += drop_count;
+                total_evicted_bytes = total_evicted_bytes.saturating_add(stripped_bytes);
+                total_freed_bytes = total_freed_bytes.saturating_add(reclaim.freed_bytes);
+            }
+        }
+
+        // Pass 2: Evict oldest unlocked `Ordinary` leaves while protecting up to
+        // `max_protected_branches` distinct conversation resume points, spilling
+        // unbacked `Ordinary` victims to `ColdTier` before removing them from RAM.
+        loop {
+            if shed_bytes >= cap_bytes {
+                break;
+            }
+            self.prune_dead_tracked_entries();
+            let leaves = self.live_leaf_indices();
+            let protected = self.select_resume_point_indices(&leaves, self.max_protected_branches);
+            let mut candidates: Vec<usize> = leaves
+                .iter()
+                .copied()
+                .filter(|&i| !protected.contains(&i) && !self.is_entry_leased(i))
+                .collect();
+            candidates.sort_by_key(|&i| {
+                let e = &self.tracked_entries[i];
+                (e.last_access_ms, e.recency_seq)
+            });
+            let mut chosen = None;
+            for cand in candidates {
+                if self.entry_has_freeable_payload(cand) {
+                    chosen = Some(cand);
+                    break;
+                }
+            }
+            let Some(victim) = chosen else {
+                total_skipped = total_skipped.max(leaves.len());
+                break;
+            };
+            let est_bytes = self.estimated_exclusive_entry_bytes(victim);
+            if est_bytes > max_bytes.saturating_sub(shed_bytes) {
+                break;
+            }
+            if shed_bytes > 0 && shed_bytes.saturating_add(est_bytes) > cap_bytes {
+                break;
+            }
+            let spill_clock = self.tracked_entries[victim].last_access_ms;
+            self.spill_victim_to_cold_before_evict(victim, spill_clock);
+            let lock_indices: Vec<usize> = (0..self.tracked_entries.len())
+                .filter(|&j| j != victim)
+                .collect();
+            let leases = self.lock_entries_temporarily(&lock_indices);
+            let rep = self.cache.evict_fraction(1.0)?;
+            self.release_temporary_leases(leases);
+            if rep.evicted == 0 {
+                total_skipped = total_skipped.max(rep.skipped);
+                break;
+            }
+            shed_bytes = shed_bytes.saturating_add(rep.evicted_bytes);
+            total_evicted += rep.evicted;
+            total_evicted_bytes = total_evicted_bytes.saturating_add(rep.evicted_bytes);
+            total_freed_bytes = total_freed_bytes.saturating_add(rep.freed_bytes);
+            total_retained_bytes = total_retained_bytes.saturating_add(rep.retained_bytes);
+            total_skipped = total_skipped.max(rep.skipped);
+            self.tracked_entries.remove(victim);
+        }
+
+        self.prune_dead_tracked_entries();
+        Ok(GcReport {
+            evicted: total_evicted,
+            evicted_bytes: total_evicted_bytes,
+            freed_bytes: total_freed_bytes,
+            retained_bytes: total_retained_bytes,
+            live_bytes: self.cache.stats().live_bytes,
+            skipped: total_skipped,
+        })
     }
 
     /// Read-only count of cached prefix tokens matching `tokens`, for
@@ -1039,7 +1917,26 @@ impl PrefixCache {
     /// namespace will not silently produce a hit through a different
     /// salt.
     pub fn match_prefix(&mut self, namespace: &Namespace, tokens: &[u32], now_ms: u64) -> Restore {
-        self.cache.match_prefix(namespace, tokens, now_ms)
+        let restore = self.cache.match_prefix(namespace, tokens, now_ms);
+        let matched = restore.matched_tokens();
+        if matched > 0 && matched <= tokens.len() {
+            self.recent_matches
+                .insert((namespace.clone(), matched), tokens[..matched].to_vec());
+            let seq = self.next_seq();
+            for entry in &mut self.tracked_entries {
+                if entry.namespace == *namespace
+                    && entry.tokens.len() <= matched
+                    && tokens[..matched].starts_with(&entry.tokens)
+                {
+                    entry.last_access_ms = now_ms;
+                    entry.recency_seq = seq;
+                    if entry.tokens.len() == matched {
+                        entry.kind = PrefixEntryKind::Ordinary;
+                    }
+                }
+            }
+        }
+        restore
     }
 
     /// Hold `matched` against collection and open the operation it covers,
@@ -1060,6 +1957,16 @@ impl PrefixCache {
             "begin's namespace must agree with the matched prefix's namespace"
         );
         let lease = self.cache.lock(matched);
+        if matched.matched_tokens() > 0 {
+            if let Some(toks) = self
+                .recent_matches
+                .get(&(namespace.clone(), matched.matched_tokens()))
+                .cloned()
+            {
+                self.active_leases
+                    .insert(lease.id(), (namespace.clone(), toks));
+            }
+        }
         let fence = self.cache.begin_operation(matched);
         RestoreGuard::new(lease, fence)
     }
@@ -1174,6 +2081,70 @@ impl PrefixCache {
         })
     }
 
+    /// Restore both tracks directly from an unpromoted [`ColdRestore`] into
+    /// `model` when `hot_bytes` is temporarily saturated by externally retained
+    /// pages.
+    pub fn restore_cold(
+        &self,
+        model: &mut Model,
+        matched: &ColdRestore,
+    ) -> Result<ReuseTelemetry, PrefixCacheError> {
+        let Some(snapshot) = matched.snapshot() else {
+            return Err(PrefixCacheError::Configuration {
+                what: "restore",
+                reason: "this cold match carries no gated-delta snapshot".to_string(),
+            });
+        };
+        let depth = snapshot.depth();
+        self.codec
+            .check(snapshot.state(), self.codec.layout_identity())?;
+        let needed_pages = depth / self.layout.page_size();
+        if matched.pages().len() < needed_pages {
+            return Err(PrefixCacheError::Configuration {
+                what: "restore",
+                reason: format!(
+                    "cold match holds {} pages for depth {depth}",
+                    matched.pages().len()
+                ),
+            });
+        }
+        let pages = &matched.pages()[..needed_pages];
+        let page_bytes = self.layout.page_bytes();
+        for (index, page) in pages.iter().enumerate() {
+            if page.bytes() != page_bytes {
+                return Err(PrefixCacheError::State(qwen3_5::StateError::PageLength {
+                    page_index: index,
+                    wanted: page_bytes,
+                    found: page.bytes(),
+                }));
+            }
+        }
+
+        prefix::restore_gated_delta_from_slices(
+            model,
+            &self.layout,
+            &snapshot.state().convolution,
+            &snapshot.state().recurrent,
+        )?;
+        for (index, page) in pages.iter().enumerate() {
+            prefix::restore_page(model, &self.layout, index, page.as_bytes())?;
+        }
+        model
+            .restore_position(depth, 0)
+            .map_err(|error| PrefixCacheError::Configuration {
+                what: "restore",
+                reason: format!("the model could not take the restored position: {error}"),
+            })?;
+        let replayed = matched.depth().saturating_sub(depth);
+        Ok(ReuseTelemetry {
+            matched: matched.depth(),
+            restored: depth,
+            replayed,
+            hit: true,
+            stored: 0,
+        })
+    }
+
     /// Capture one page out of the model's own state with zero KV byte copies.
     ///
     /// Clones the `Arc<PhysicalPage>` handle from the model's unified page pool
@@ -1249,14 +2220,26 @@ impl PrefixCache {
         snapshot: Snapshot,
         now_ms: u64,
     ) -> Result<bool, PrefixCacheError> {
+        self.drain_cold_events();
+        let _ = self.cache.evict_fraction(0.0);
         // Keep the parent run stamped before any budget-triggered GC pass so a
         // freshly inserted prefix (`last_access == 0` under Unix-epoch clocks)
         // is never evicted out from under its own intermediate checkpoints.
         self.cache.touch(namespace, tokens, now_ms);
         let incoming = snapshot.bytes();
-        let live = self.cache.stats().live_bytes;
-        if live.saturating_add(incoming) > self.hot_bytes {
-            self.cache.gc_with_headroom(now_ms, incoming)?;
+        let stats = self.cache.stats();
+        if stats.live_bytes.saturating_add(incoming) > self.hot_bytes {
+            // Externally retained bytes remain charged in `live_bytes` even if
+            // removed from the radix tree, so skip destructive GC when eviction
+            // cannot possibly bring `live_bytes + incoming` within `hot_bytes`.
+            if stats.retained_bytes.saturating_add(incoming) > self.hot_bytes {
+                return Err(PrefixCacheError::OverBudget {
+                    live: stats.live_bytes,
+                    incoming,
+                    budget: self.hot_bytes,
+                });
+            }
+            self.reclaim_hot_headroom(now_ms, incoming, namespace, tokens)?;
         }
         let live = self.cache.stats().live_bytes;
         if live.saturating_add(incoming) > self.hot_bytes {
@@ -1266,28 +2249,58 @@ impl PrefixCache {
                 budget: self.hot_bytes,
             });
         }
+        let depth = snapshot.depth();
         let attached = self.cache.attach_checkpoint(namespace, tokens, snapshot)?;
         if attached {
             self.cache.touch(namespace, tokens, now_ms);
+            self.prune_dead_tracked_entries();
+            let prefix_slice = &tokens[..depth];
+            let mut attached_to_descendant = false;
+            for entry in &mut self.tracked_entries {
+                if entry.namespace == *namespace
+                    && entry.tokens.len() > depth
+                    && entry.tokens.starts_with(prefix_slice)
+                {
+                    if let Err(pos) = entry.intermediate_depths.binary_search(&depth) {
+                        entry.intermediate_depths.insert(pos, depth);
+                    }
+                    attached_to_descendant = true;
+                }
+            }
+            if !attached_to_descendant {
+                self.record_stored_entry(
+                    namespace,
+                    prefix_slice,
+                    now_ms,
+                    PrefixEntryKind::Checkpoint,
+                );
+            }
         }
         Ok(attached)
     }
 
-    /// Store a captured prefix, or say the budget cannot hold it.
-    ///
-    /// The pages outlive this call, so the standing reservation is what covers
-    /// them. A store that would push the tree past the budget that reservation
-    /// covers is **refused**: adding it anyway would mean storing payload no
-    /// reservation was ever taken for, and the standing charge would stop
-    /// describing what is actually resident. One collection pass runs first,
-    /// because a tree holding something stale may make room without the caller
-    /// losing anything.
-    ///
-    /// # Errors
-    ///
-    /// Returns the cache's own error when the tokens and pages disagree or the
-    /// snapshot is off the grid, and [`PrefixCacheError::OverBudget`] when the
-    /// result would not fit.
+    /// Store a disposable intermediate checkpoint prefix so `Warn` trimming
+    /// reclaims it ahead of ordinary conversation resume points.
+    pub fn store_checkpoint(
+        &mut self,
+        namespace: &Namespace,
+        tokens: &[u32],
+        pages: &[PageRef],
+        snapshot: Option<Snapshot>,
+        now_ms: u64,
+    ) -> Result<Inserted, PrefixCacheError> {
+        self.store_with_kind(
+            namespace,
+            tokens,
+            pages,
+            snapshot,
+            now_ms,
+            PrefixEntryKind::Checkpoint,
+        )
+    }
+
+    /// Store a captured prefix, or return `OverBudget` when `hot_bytes` cannot
+    /// hold it.
     pub fn store(
         &mut self,
         namespace: &Namespace,
@@ -1296,15 +2309,385 @@ impl PrefixCache {
         snapshot: Option<Snapshot>,
         now_ms: u64,
     ) -> Result<Inserted, PrefixCacheError> {
-        let incoming: u64 = pages.iter().map(|page| page.bytes() as u64).sum::<u64>()
-            + snapshot.as_ref().map_or(0, |state| state.bytes());
+        self.store_with_kind(
+            namespace,
+            tokens,
+            pages,
+            snapshot,
+            now_ms,
+            PrefixEntryKind::Ordinary,
+        )
+    }
 
-        let live = self.cache.stats().live_bytes;
-        if live.saturating_add(incoming) > self.hot_bytes {
-            // Make room the cheap way before refusing. The report is read but
-            // not acted on here: a tree that could not meet its budget is a
-            // cache miss, not a failed request, and the store is what decides.
-            self.cache.gc_with_headroom(now_ms, incoming)?;
+    /// Staged hot-budget reclamation before storing an incoming prefix or
+    /// checkpoint:
+    /// 1. Evict standalone disposable `Checkpoint` leaves (excluding protected
+    ///    conversation resume points and ancestors of `preserve_tokens`).
+    /// 2. Strip disposable intermediate ancestor snapshots while keeping all
+    ///    conversation resume leaves intact.
+    /// 3. Evict unprotected `Ordinary` leaves oldest-first, spilling unbacked
+    ///    distinct conversations to `ColdTier` (`hot_resident = false`) first.
+    /// 4. Last resort: if `live + incoming > hot_bytes` still holds, evict the
+    ///    oldest protected non-ancestor leaf after spilling it to `ColdTier`.
+    /// 5. Fallback to raw `gc_with_headroom_preserving` for any untracked nodes.
+    fn reclaim_hot_headroom(
+        &mut self,
+        now_ms: u64,
+        incoming: u64,
+        preserve_ns: &Namespace,
+        preserve_tokens: &[u32],
+    ) -> Result<(), PrefixCacheError> {
+        let hot_bytes = self.hot_bytes;
+        let has_headroom = |cache: &CacheTree| -> bool {
+            cache.stats().live_bytes.saturating_add(incoming) <= hot_bytes
+        };
+        if has_headroom(&self.cache) {
+            return Ok(());
+        }
+
+        let is_preserved_ancestor = |entry: &TrackedPrefixEntry| -> bool {
+            entry.namespace == *preserve_ns && preserve_tokens.starts_with(&entry.tokens)
+        };
+
+        // Stage 1: Evict standalone disposable `Checkpoint` leaves.
+        loop {
+            if has_headroom(&self.cache) {
+                return Ok(());
+            }
+            self.prune_dead_tracked_entries();
+            let leaves = self.live_leaf_indices();
+            let protected = self.select_resume_point_indices(&leaves, self.max_protected_branches);
+            let mut candidates: Vec<usize> = leaves
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    !protected.contains(&i)
+                        && !self.is_entry_leased(i)
+                        && !is_preserved_ancestor(&self.tracked_entries[i])
+                        && self.tracked_entries[i].kind == PrefixEntryKind::Checkpoint
+                })
+                .collect();
+            candidates.sort_by_key(|&i| {
+                let e = &self.tracked_entries[i];
+                (e.last_access_ms, e.recency_seq)
+            });
+            let Some(victim) = candidates
+                .into_iter()
+                .find(|&cand| self.entry_has_freeable_payload(cand))
+            else {
+                break;
+            };
+            let lock_indices: Vec<usize> = (0..self.tracked_entries.len())
+                .filter(|&j| j != victim)
+                .collect();
+            let mut leases = self.lock_entries_temporarily(&lock_indices);
+            let preserve_match = self
+                .cache
+                .match_prefix(preserve_ns, preserve_tokens, now_ms);
+            if preserve_match.matched_tokens() > 0 {
+                leases.push(self.cache.lock(&preserve_match));
+            }
+            drop(preserve_match);
+            let rep = self.cache.evict_fraction(1.0)?;
+            self.release_temporary_leases(leases);
+            if rep.evicted == 0 {
+                break;
+            }
+            self.tracked_entries.remove(victim);
+        }
+
+        // Stage 2: Strip disposable intermediate ancestor snapshots.
+        let snap_bytes = self.layout.snapshot_bytes() as u64;
+        if !has_headroom(&self.cache) && snap_bytes > 0 {
+            self.prune_dead_tracked_entries();
+            let mut leaf_order = self.live_leaf_indices();
+            leaf_order.sort_by_key(|&i| {
+                let e = &self.tracked_entries[i];
+                (e.last_access_ms, e.recency_seq)
+            });
+            for leaf_idx in leaf_order {
+                if has_headroom(&self.cache) {
+                    return Ok(());
+                }
+                if leaf_idx >= self.tracked_entries.len() || self.is_entry_leased(leaf_idx) {
+                    continue;
+                }
+                let leaf_ns = self.tracked_entries[leaf_idx].namespace.clone();
+                let leaf_tokens = self.tracked_entries[leaf_idx].tokens.clone();
+                let leaf_access = self.tracked_entries[leaf_idx].last_access_ms;
+                let mut protected_floor = 0usize;
+                for (j, other) in self.tracked_entries.iter().enumerate() {
+                    if j == leaf_idx || other.namespace != leaf_ns {
+                        continue;
+                    }
+                    if leaf_tokens.starts_with(&other.tokens) {
+                        if other.kind == PrefixEntryKind::Ordinary || self.is_entry_leased(j) {
+                            protected_floor = protected_floor.max(other.tokens.len());
+                        }
+                    } else {
+                        let common = leaf_tokens
+                            .iter()
+                            .zip(other.tokens.iter())
+                            .take_while(|(a, b)| a == b)
+                            .count();
+                        protected_floor = protected_floor.max(common);
+                    }
+                }
+                if leaf_ns == *preserve_ns {
+                    let common = leaf_tokens
+                        .iter()
+                        .zip(preserve_tokens.iter())
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    protected_floor = protected_floor.max(common);
+                }
+                let mut removable_depths: Vec<usize> = self.tracked_entries[leaf_idx]
+                    .intermediate_depths
+                    .iter()
+                    .copied()
+                    .filter(|&d| d > protected_floor && d < leaf_tokens.len())
+                    .collect();
+                removable_depths.sort_unstable();
+                removable_depths.dedup();
+                if removable_depths.is_empty() {
+                    continue;
+                }
+                let deficit = self
+                    .cache
+                    .stats()
+                    .live_bytes
+                    .saturating_add(incoming)
+                    .saturating_sub(self.hot_bytes);
+                let needed = deficit.div_ceil(snap_bytes) as usize;
+                let drop_count = removable_depths.len().min(needed.max(1));
+                let kept_depths: Vec<usize> = removable_depths[drop_count..].to_vec();
+
+                let full_match = self.cache.match_prefix(&leaf_ns, &leaf_tokens, leaf_access);
+                if full_match.matched_tokens() < leaf_tokens.len() {
+                    continue;
+                }
+                let pages = full_match.pages().to_vec();
+                let leaf_snap = full_match
+                    .snapshot()
+                    .filter(|s| s.depth() == leaf_tokens.len())
+                    .cloned();
+                drop(full_match);
+
+                let mut kept_snaps: Vec<(usize, Snapshot)> = Vec::with_capacity(kept_depths.len());
+                for &d in &kept_depths {
+                    let sub_match =
+                        self.cache
+                            .match_prefix(&leaf_ns, &leaf_tokens[..d], leaf_access);
+                    if let Some(s) = sub_match.snapshot().filter(|s| s.depth() == d).cloned() {
+                        kept_snaps.push((d, s));
+                    }
+                }
+
+                let lock_indices: Vec<usize> = (0..self.tracked_entries.len())
+                    .filter(|&j| {
+                        j != leaf_idx && {
+                            let other = &self.tracked_entries[j];
+                            !(other.namespace == leaf_ns
+                                && other.kind == PrefixEntryKind::Checkpoint
+                                && other.tokens.len() > protected_floor
+                                && leaf_tokens.starts_with(&other.tokens))
+                        }
+                    })
+                    .collect();
+                let mut leases = self.lock_entries_temporarily(&lock_indices);
+                let preserve_match = self
+                    .cache
+                    .match_prefix(preserve_ns, preserve_tokens, now_ms);
+                if preserve_match.matched_tokens() > 0 {
+                    leases.push(self.cache.lock(&preserve_match));
+                }
+                drop(preserve_match);
+                let _ = self.cache.evict_fraction(1.0)?;
+                let reinsert = self.cache.insert(&leaf_ns, &leaf_tokens, &pages, leaf_snap);
+                if reinsert.is_ok() {
+                    for (_, snap) in kept_snaps {
+                        let _ = self.cache.attach_checkpoint(&leaf_ns, &leaf_tokens, snap);
+                    }
+                    self.cache.touch(&leaf_ns, &leaf_tokens, leaf_access);
+                }
+                self.release_temporary_leases(leases);
+                drop(pages);
+                let _ = self.cache.evict_fraction(0.0)?;
+
+                let dropped_set: HashSet<usize> =
+                    removable_depths[..drop_count].iter().copied().collect();
+                self.tracked_entries[leaf_idx]
+                    .intermediate_depths
+                    .retain(|d| !dropped_set.contains(d));
+                self.tracked_entries.retain(|other| {
+                    !(other.namespace == leaf_ns
+                        && other.kind == PrefixEntryKind::Checkpoint
+                        && dropped_set.contains(&other.tokens.len())
+                        && leaf_tokens.starts_with(&other.tokens))
+                });
+            }
+        }
+
+        // Stage 3: Evict unprotected `Ordinary` leaves oldest-first, spilling
+        // unbacked distinct conversations to `ColdTier` before eviction.
+        loop {
+            if has_headroom(&self.cache) {
+                return Ok(());
+            }
+            self.prune_dead_tracked_entries();
+            let leaves = self.live_leaf_indices();
+            let protected = self.select_resume_point_indices(&leaves, self.max_protected_branches);
+            let mut candidates: Vec<usize> = leaves
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    !protected.contains(&i)
+                        && !self.is_entry_leased(i)
+                        && !is_preserved_ancestor(&self.tracked_entries[i])
+                })
+                .collect();
+            candidates.sort_by_key(|&i| {
+                let e = &self.tracked_entries[i];
+                (e.last_access_ms, e.recency_seq)
+            });
+            let Some(victim) = candidates
+                .into_iter()
+                .find(|&cand| self.entry_has_freeable_payload(cand))
+            else {
+                break;
+            };
+            self.spill_victim_to_cold_before_evict(victim, now_ms);
+            let lock_indices: Vec<usize> = (0..self.tracked_entries.len())
+                .filter(|&j| j != victim)
+                .collect();
+            let mut leases = self.lock_entries_temporarily(&lock_indices);
+            let preserve_match = self
+                .cache
+                .match_prefix(preserve_ns, preserve_tokens, now_ms);
+            if preserve_match.matched_tokens() > 0 {
+                leases.push(self.cache.lock(&preserve_match));
+            }
+            drop(preserve_match);
+            let rep = self.cache.evict_fraction(1.0)?;
+            self.release_temporary_leases(leases);
+            if rep.evicted == 0 {
+                break;
+            }
+            self.tracked_entries.remove(victim);
+        }
+
+        // Stage 4: Last resort when the hot budget cannot hold the incoming
+        // store alongside all protected conversation resume points — spill the
+        // oldest protected non-ancestor leaf to `ColdTier` before evicting it.
+        loop {
+            if has_headroom(&self.cache) {
+                return Ok(());
+            }
+            self.prune_dead_tracked_entries();
+            let leaves = self.live_leaf_indices();
+            let mut candidates: Vec<usize> = leaves
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    !self.is_entry_leased(i) && !is_preserved_ancestor(&self.tracked_entries[i])
+                })
+                .collect();
+            candidates.sort_by_key(|&i| {
+                let e = &self.tracked_entries[i];
+                (e.last_access_ms, e.recency_seq)
+            });
+            let Some(victim) = candidates
+                .into_iter()
+                .find(|&cand| self.entry_has_freeable_payload(cand))
+            else {
+                break;
+            };
+            self.spill_victim_to_cold_before_evict(victim, now_ms);
+            let lock_indices: Vec<usize> = (0..self.tracked_entries.len())
+                .filter(|&j| j != victim)
+                .collect();
+            let mut leases = self.lock_entries_temporarily(&lock_indices);
+            let preserve_match = self
+                .cache
+                .match_prefix(preserve_ns, preserve_tokens, now_ms);
+            if preserve_match.matched_tokens() > 0 {
+                leases.push(self.cache.lock(&preserve_match));
+            }
+            drop(preserve_match);
+            let rep = self.cache.evict_fraction(1.0)?;
+            self.release_temporary_leases(leases);
+            if rep.evicted == 0 {
+                break;
+            }
+            self.tracked_entries.remove(victim);
+        }
+
+        // Stage 5: Fallback for any untracked nodes in the underlying radix tree.
+        if !has_headroom(&self.cache) {
+            self.cache.gc_with_headroom_preserving(
+                now_ms,
+                incoming,
+                preserve_ns,
+                preserve_tokens,
+            )?;
+            self.prune_dead_tracked_entries();
+        }
+        Ok(())
+    }
+
+    fn store_with_kind(
+        &mut self,
+        namespace: &Namespace,
+        tokens: &[u32],
+        pages: &[PageRef],
+        snapshot: Option<Snapshot>,
+        now_ms: u64,
+        kind: PrefixEntryKind,
+    ) -> Result<Inserted, PrefixCacheError> {
+        self.drain_cold_events();
+        let _ = self.cache.evict_fraction(0.0);
+        let page_size = self.cache.config().page_size();
+        let storeable = (tokens.len() / page_size) * page_size;
+        let needed_pages = (storeable / page_size).min(pages.len());
+        let snapshot_bytes = snapshot.as_ref().map_or(0, |state| state.bytes());
+        let compute_incoming = |cache: &CacheTree| -> u64 {
+            let shared_pages = if storeable > 0 {
+                (cache.match_depth_hint(namespace, &tokens[..storeable]) / page_size)
+                    .min(needed_pages)
+            } else {
+                0
+            };
+            pages[shared_pages..needed_pages]
+                .iter()
+                .map(|page| page.bytes() as u64)
+                .sum::<u64>()
+                .saturating_add(snapshot_bytes)
+        };
+
+        // Mark already-resident ancestor segments as recently used so any GC
+        // pass below prefers evicting unrelated cold branches instead of the
+        // prefix this store extends.
+        self.cache.touch(namespace, tokens, now_ms);
+        let mut incoming = compute_incoming(&self.cache);
+
+        let stats = self.cache.stats();
+        if stats.live_bytes.saturating_add(incoming) > self.hot_bytes {
+            // Externally retained bytes stay charged in `live_bytes` even after
+            // tree removal; refuse early without destroying unlocked sibling
+            // branches when eviction cannot satisfy `incoming` within `hot_bytes`.
+            if stats.retained_bytes.saturating_add(incoming) > self.hot_bytes {
+                return Err(PrefixCacheError::OverBudget {
+                    live: stats.live_bytes,
+                    incoming,
+                    budget: self.hot_bytes,
+                });
+            }
+            // Reclaim headroom in staged order (disposable checkpoints,
+            // intermediate snapshots, unprotected ordinary leaves spilled to
+            // ColdTier, then last-resort protected leaves spilled to ColdTier)
+            // while preserving any already-resident ancestor chain of `tokens`.
+            self.reclaim_hot_headroom(now_ms, incoming, namespace, tokens)?;
+            incoming = compute_incoming(&self.cache);
         }
 
         let live = self.cache.stats().live_bytes;
@@ -1318,6 +2701,9 @@ impl PrefixCache {
 
         let inserted = self.cache.insert(namespace, tokens, pages, snapshot)?;
         self.cache.touch(namespace, tokens, now_ms);
+        if storeable > 0 {
+            self.record_stored_entry(namespace, &tokens[..storeable], now_ms, kind);
+        }
         Ok(inserted)
     }
 
@@ -1343,16 +2729,38 @@ impl PrefixCache {
         let Some(state) = self.cold.as_mut() else {
             return;
         };
+        state.last_clock_ms = state.last_clock_ms.max(now_ms);
         for event in state.tier.tick(now_ms) {
-            let ColdEvent::Adopted {
-                request, restore, ..
-            } = event
-            else {
-                continue;
-            };
-            if state.outstanding == Some(request) {
-                state.outstanding = None;
-                state.ready = Some(*restore);
+            match event {
+                ColdEvent::Persisted { request, .. } => {
+                    if let Some(fp) = state.in_flight_writes.remove(&request) {
+                        state.persisted.retain(|existing| {
+                            !(existing.digest == fp.digest && existing.depth == fp.depth)
+                        });
+                        state.persisted.insert(fp);
+                    }
+                }
+                ColdEvent::WriteFailed { request, .. } => {
+                    state.in_flight_writes.remove(&request);
+                }
+                ColdEvent::Adopted {
+                    request, restore, ..
+                } => {
+                    if restore.invalidated() > 0 {
+                        let digest = cache::cold::NamespaceDigest::of(restore.namespace());
+                        state.persisted.retain(|fp| fp.digest != digest);
+                    }
+                    if state.outstanding == Some(request) {
+                        state.outstanding = None;
+                        if restore.depth() > 0 {
+                            state.ready = Some(*restore);
+                        }
+                    }
+                }
+                ColdEvent::Collected { .. } => {
+                    state.persisted.clear();
+                }
+                ColdEvent::CollectFailed { .. } | ColdEvent::WriteRatePaused { .. } => {}
             }
         }
     }
@@ -1367,12 +2775,14 @@ impl PrefixCache {
         let Some(state) = self.cold.as_mut() else {
             return false;
         };
+        state.last_clock_ms = state.last_clock_ms.max(now_ms);
         if state.outstanding.is_some() {
             return true;
         }
+        let cold_ns = cold_record_namespace(namespace, tokens, cache::cold::MIN_RESTORE_TOKENS);
         match self
             .cache
-            .adopt_cold(&mut state.tier, namespace, tokens, now_ms)
+            .adopt_cold(&mut state.tier, &cold_ns, tokens, now_ms)
         {
             Ok(request) => {
                 state.outstanding = Some(request);
@@ -1405,7 +2815,8 @@ impl PrefixCache {
         if ready.depth() == 0 {
             return false;
         }
-        if ready.namespace() != namespace || !tokens.starts_with(ready.tokens()) {
+        let cold_ns = cold_record_namespace(namespace, tokens, cache::cold::MIN_RESTORE_TOKENS);
+        if ready.namespace() != &cold_ns || !tokens.starts_with(ready.tokens()) {
             // The answer is for another request. It is dropped rather than
             // held, and the next question asks again.
             return false;
@@ -1424,8 +2835,8 @@ impl PrefixCache {
     /// The match this request restores from, with the cold tier consulted.
     ///
     /// The cold tier holds what the tree cannot. It is asked only when the
-    /// tree cannot serve the prompt at all, because a tree that already holds
-    /// the prefix has no use for a copy of it on disk. An answer that has
+    /// tree cannot serve the full aligned prompt, because a tree that already
+    /// holds the prefix has no use for a copy of it on disk. An answer that has
     /// arrived is promoted into the tree, so the match this returns is the
     /// tree's own match with the cold tier's pages in it.
     pub fn match_with_cold(
@@ -1438,44 +2849,391 @@ impl PrefixCache {
         // that is already waiting is promoted into this request's tree.
         self.poll_cold(now_ms);
         let found = self.match_prefix(namespace, tokens, now_ms);
-        if found.matched_tokens() > 0 {
+        let grid = self.cache.config().grid().max(1);
+        let query_len = (tokens.len() / grid) * grid;
+        if found.matched_tokens() >= query_len {
             return found;
         }
-        // The tree has nothing for this prompt. Ask the cold tier whether
-        // something deeper survives on disk, and promote an answer that has
-        // already arrived.
-        self.ask_cold(namespace, tokens, now_ms);
-        self.promote_cold(namespace, tokens, now_ms);
-        self.match_prefix(namespace, tokens, now_ms)
+
+        let hot_restorable = found.snapshot_depth().unwrap_or(0);
+        let cold_ns = cold_record_namespace(namespace, tokens, cache::cold::MIN_RESTORE_TOKENS);
+        let Some((suggested, has_ready, has_outstanding)) = self.cold.as_ref().map(|state| {
+            (
+                state
+                    .tier
+                    .suggested_adopt_timeout_deeper(&cold_ns, hot_restorable, query_len),
+                state.ready.is_some(),
+                state.outstanding.is_some(),
+            )
+        }) else {
+            return found;
+        };
+        if suggested.is_none() && !has_ready && !has_outstanding {
+            return found;
+        }
+
+        if has_ready && self.promote_cold(namespace, tokens, now_ms) {
+            return self.match_prefix(namespace, tokens, now_ms);
+        }
+        if suggested.is_none()
+            && self
+                .cold
+                .as_ref()
+                .is_none_or(|state| state.outstanding.is_none())
+        {
+            return found;
+        }
+
+        let timeout = suggested.unwrap_or(cache::cold::MIN_ADOPT_TIMEOUT);
+        let deadline = std::time::Instant::now() + timeout;
+
+        // Drain any prior outstanding adoption within the shared deadline.
+        if self
+            .cold
+            .as_ref()
+            .is_some_and(|state| state.outstanding.is_some())
+        {
+            while self
+                .cold
+                .as_ref()
+                .is_some_and(|state| state.outstanding.is_some())
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(COLD_ADOPT_POLL_INTERVAL);
+                self.poll_cold(now_ms);
+            }
+            if self.promote_cold(namespace, tokens, now_ms) {
+                return self.match_prefix(namespace, tokens, now_ms);
+            }
+        }
+
+        // Issue a new adoption only when the in-memory index has a candidate and
+        // time remains under the shared deadline.
+        if suggested.is_some()
+            && std::time::Instant::now() < deadline
+            && self
+                .cold
+                .as_ref()
+                .is_some_and(|state| state.outstanding.is_none())
+            && self.ask_cold(namespace, tokens, now_ms)
+        {
+            while self
+                .cold
+                .as_ref()
+                .is_some_and(|state| state.outstanding.is_some())
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(COLD_ADOPT_POLL_INTERVAL);
+                self.poll_cold(now_ms);
+            }
+            if self.promote_cold(namespace, tokens, now_ms) {
+                return self.match_prefix(namespace, tokens, now_ms);
+            }
+        }
+        found
     }
 
-    /// Offer a stored prefix to the cold tier.
+    fn promote_or_keep_cold(
+        &mut self,
+        namespace: &Namespace,
+        tokens: &[u32],
+        hot_restorable: usize,
+        now_ms: u64,
+    ) -> Option<PrefixMatch> {
+        let cold_ns = cold_record_namespace(namespace, tokens, cache::cold::MIN_RESTORE_TOKENS);
+        let ready = {
+            let state = self.cold.as_mut()?;
+            let peek = state.ready.as_ref()?;
+            if peek.depth() == 0 {
+                let _ = state.ready.take();
+                return None;
+            }
+            if peek.namespace() != &cold_ns || !tokens.starts_with(peek.tokens()) {
+                return None;
+            }
+            state.ready.take()?
+        };
+        let pages = ready.pages().to_vec();
+        let snapshot = ready.snapshot().cloned();
+        match self.store(namespace, ready.tokens(), &pages, snapshot, now_ms) {
+            Ok(_) => Some(PrefixMatch::Hot(
+                self.match_prefix(namespace, tokens, now_ms),
+            )),
+            Err(PrefixCacheError::OverBudget { .. })
+                if ready.snapshot().is_some_and(|s| s.depth() > hot_restorable) =>
+            {
+                Some(PrefixMatch::Cold(Box::new(ready)))
+            }
+            Err(error) => {
+                eprintln!("genie: the cold tier's answer did not fit the hot budget: {error}");
+                None
+            }
+        }
+    }
+
+    /// Non-blockingly consult the hot radix tree and Cold Tier SSD.
     ///
-    /// The cold tier holds what the tree cannot: a prefix that outlives the
-    /// tree's budget, or the tree itself. Offering it is best-effort — the
-    /// tier refuses what it cannot hold, and a refusal is a miss rather than a
-    /// failed request.
-    ///
-    /// # Errors
-    ///
-    /// Propagates whatever the cold tier refused by.
+    /// Never sleeps on the caller's thread: if a deeper Cold Tier record exists
+    /// on SSD and background I/O + CRC32C verification has not completed yet,
+    /// initiates the asynchronous adoption (if none is outstanding) and returns
+    /// [`ColdMatchPoll::Pending`] with a bounded deadline so the scheduler can
+    /// keep running active decode rounds and re-poll on subsequent ticks.
+    pub fn poll_match_with_cold_fallback(
+        &mut self,
+        namespace: &Namespace,
+        tokens: &[u32],
+        now_ms: u64,
+        deadline: Option<std::time::Instant>,
+    ) -> ColdMatchPoll {
+        self.poll_cold(now_ms);
+        let found = self.match_prefix(namespace, tokens, now_ms);
+        let grid = self.cache.config().grid().max(1);
+        let query_len = (tokens.len() / grid) * grid;
+        if found.matched_tokens() >= query_len {
+            return ColdMatchPoll::Ready(PrefixMatch::Hot(found));
+        }
+
+        let hot_restorable = found.snapshot_depth().unwrap_or(0);
+        let cold_ns = cold_record_namespace(namespace, tokens, cache::cold::MIN_RESTORE_TOKENS);
+        let Some((suggested, has_ready, has_outstanding)) = self.cold.as_ref().map(|state| {
+            (
+                state
+                    .tier
+                    .suggested_adopt_timeout_deeper(&cold_ns, hot_restorable, query_len),
+                state.ready.is_some(),
+                state.outstanding.is_some(),
+            )
+        }) else {
+            return ColdMatchPoll::Ready(PrefixMatch::Hot(found));
+        };
+        if suggested.is_none() && !has_ready && !has_outstanding {
+            return ColdMatchPoll::Ready(PrefixMatch::Hot(found));
+        }
+
+        if has_ready {
+            if let Some(promoted) =
+                self.promote_or_keep_cold(namespace, tokens, hot_restorable, now_ms)
+            {
+                return ColdMatchPoll::Ready(promoted);
+            }
+        }
+        let now_instant = std::time::Instant::now();
+        let effective_deadline = deadline
+            .unwrap_or_else(|| now_instant + suggested.unwrap_or(cache::cold::MIN_ADOPT_TIMEOUT));
+        if now_instant >= effective_deadline {
+            return ColdMatchPoll::Ready(PrefixMatch::Hot(found));
+        }
+
+        if self
+            .cold
+            .as_ref()
+            .is_some_and(|state| state.outstanding.is_some())
+        {
+            return ColdMatchPoll::Pending {
+                deadline: effective_deadline,
+            };
+        }
+
+        if suggested.is_some() && self.ask_cold(namespace, tokens, now_ms) {
+            self.poll_cold(now_ms);
+            if let Some(promoted) =
+                self.promote_or_keep_cold(namespace, tokens, hot_restorable, now_ms)
+            {
+                return ColdMatchPoll::Ready(promoted);
+            }
+            if self
+                .cold
+                .as_ref()
+                .is_some_and(|state| state.outstanding.is_some())
+            {
+                return ColdMatchPoll::Pending {
+                    deadline: effective_deadline,
+                };
+            }
+        }
+        ColdMatchPoll::Ready(PrefixMatch::Hot(found))
+    }
+
+    /// Offer a stored hot prefix to the Cold Tier SSD.
     pub fn persist_to_cold(
         &mut self,
         namespace: &Namespace,
         tokens: &[u32],
         now_ms: u64,
     ) -> Result<(), ColdError> {
+        self.poll_cold(now_ms);
+        if self.cold.is_none() {
+            return Ok(());
+        }
+        let matched = self.cache.match_prefix(namespace, tokens, now_ms);
+        let depth = matched.matched_tokens();
+        if depth == 0 {
+            return Ok(());
+        }
+        if depth > tokens.len() {
+            return Err(ColdError::TokensDiffer { depth });
+        }
+        let matched_tokens = &tokens[..depth];
+        let pages = matched.pages().to_vec();
+        let snapshot = matched.snapshot().cloned();
+        drop(matched);
+        self.submit_restore_point_to_cold(namespace, matched_tokens, &pages, snapshot, true, now_ms)
+    }
+
+    /// Persist a captured prefix directly to the Cold Tier SSD when `hot_bytes`
+    /// cannot hold it in the hot radix tree (for example under `OverBudget`).
+    pub fn persist_direct_to_cold(
+        &mut self,
+        namespace: &Namespace,
+        tokens: &[u32],
+        pages: &[PageRef],
+        snapshot: Option<Snapshot>,
+        now_ms: u64,
+    ) -> Result<(), ColdError> {
+        self.poll_cold(now_ms);
+        if self.cold.is_none() {
+            return Ok(());
+        }
+        let page_size = self.cache.config().page_size();
+        if page_size == 0 {
+            return Err(ColdError::ZeroPageSize);
+        }
+        let storeable = (tokens.len() / page_size) * page_size;
+        let needed_pages = (storeable / page_size).min(pages.len());
+        let aligned_depth = needed_pages * page_size;
+        if aligned_depth == 0 {
+            return Ok(());
+        }
+        let aligned_tokens = &tokens[..aligned_depth];
+        let aligned_pages = &pages[..needed_pages];
+        let aligned_snapshot = snapshot.filter(|s| s.depth() <= aligned_depth);
+        self.submit_restore_point_to_cold(
+            namespace,
+            aligned_tokens,
+            aligned_pages,
+            aligned_snapshot,
+            false,
+            now_ms,
+        )
+    }
+
+    fn submit_restore_point_to_cold(
+        &mut self,
+        namespace: &Namespace,
+        matched_tokens: &[u32],
+        pages: &[PageRef],
+        snapshot: Option<Snapshot>,
+        hot_resident: bool,
+        now_ms: u64,
+    ) -> Result<(), ColdError> {
+        const COLD_INCREMENTAL_REFRESH_STRIDE_TOKENS: usize = 16_384;
+
+        let depth = matched_tokens.len();
+        let page_size = self.cache.config().page_size();
+        let grid = self.cache.config().grid();
+        let cold_ns =
+            cold_record_namespace(namespace, matched_tokens, cache::cold::MIN_RESTORE_TOKENS);
+        let fingerprint = ColdCheckpointFingerprint::of(&cold_ns, matched_tokens);
         let Some(state) = self.cold.as_mut() else {
             return Ok(());
         };
-        // The tier's own binding wants the match, because the match is what
-        // says which pages and which checkpoint the prefix is.
-        let matched = self.cache.match_prefix(namespace, tokens, now_ms);
-        if matched.matched_tokens() == 0 {
+        if state
+            .in_flight_writes
+            .values()
+            .any(|in_flight| *in_flight == fingerprint)
+        {
             return Ok(());
         }
-        self.cache
-            .persist_cold(&mut state.tier, &matched, tokens, now_ms)?;
+        if state.persisted.contains(&fingerprint) {
+            if state.tier.contains_record(&cold_ns, depth) {
+                return Ok(());
+            }
+            state.persisted.remove(&fingerprint);
+        }
+
+        let point = cache::cold::RestorePoint::new(
+            &cold_ns,
+            matched_tokens,
+            pages,
+            snapshot,
+            page_size,
+            grid,
+        )?;
+        let demand = point.disk_demand();
+        let quota = state.tier.config().disk_quota().unwrap_or(0);
+        let committed = state
+            .tier
+            .disk_bytes()
+            .saturating_add(state.tier.reserved_bytes());
+        let free_quota = quota.saturating_sub(committed);
+        let cold_digest = cache::cold::NamespaceDigest::of(&cold_ns);
+        let same_ns_in_flight = state
+            .in_flight_writes
+            .values()
+            .any(|fp| fp.digest == cold_digest);
+        // Existing shallower on-disk record in the SAME conversation namespace.
+        // When evicting same-namespace shallower records alone frees enough
+        // quota for `demand` (touching zero other sessions), allow the deeper
+        // snapshot to supersede its shallower disk ancestor cleanly.
+        let same_ns_reclaimable = if !same_ns_in_flight && depth > 0 {
+            state
+                .tier
+                .adopt_candidate_bytes(&cold_ns, depth - 1)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let same_ns_evict_fits = demand <= quota
+            && same_ns_reclaimable > 0
+            && free_quota.saturating_add(same_ns_reclaimable) >= demand;
+        let has_recent_same_ns_record = state
+            .tier
+            .adopt_candidate_bytes_deeper(
+                &cold_ns,
+                depth.saturating_sub(COLD_INCREMENTAL_REFRESH_STRIDE_TOKENS),
+                usize::MAX,
+            )
+            .is_some();
+        let has_half_depth_same_ns_record = depth >= 2 * COLD_INCREMENTAL_REFRESH_STRIDE_TOKENS
+            && state
+                .tier
+                .adopt_candidate_bytes_deeper(&cold_ns, depth / 2, usize::MAX)
+                .is_some();
+
+        // When `disk_quota` is full:
+        // 1. If evicting older same-namespace records alone covers `demand`
+        //    (and either we are spilling on hot eviction or the conversation
+        //    grew meaningfully), supersede the shallower same-lineage record
+        //    via `reserve_evicting_for(demand, Some(&cold_ns))`.
+        // 2. Otherwise, if the prefix is still `hot_resident` and already has a
+        //    recent or `> depth / 2` cold record, skip evicting a *different*
+        //    session's cold records.
+        // 3. Otherwise (e.g. `hot_resident == false` eviction spillover or no
+        //    adequate cold backup), evict same-namespace first then LRU cold.
+        let reservation = match state.tier.reserve(demand) {
+            Ok(reservation) => reservation,
+            Err(ColdError::QuotaExceeded { .. })
+                if same_ns_evict_fits
+                    && (!hot_resident
+                        || depth <= COLD_INCREMENTAL_REFRESH_STRIDE_TOKENS
+                        || !has_recent_same_ns_record) =>
+            {
+                state.tier.reserve_evicting_for(demand, Some(&cold_ns))?
+            }
+            Err(ColdError::QuotaExceeded { .. })
+                if hot_resident && (has_recent_same_ns_record || has_half_depth_same_ns_record) =>
+            {
+                return Ok(());
+            }
+            Err(ColdError::QuotaExceeded { .. }) => {
+                state.tier.reserve_evicting_for(demand, Some(&cold_ns))?
+            }
+            Err(error) => return Err(error),
+        };
+        state.last_clock_ms = state.last_clock_ms.max(now_ms);
+        let request = state.tier.submit(point, reservation, now_ms)?;
+        state.in_flight_writes.insert(request, fingerprint);
+        self.poll_cold(now_ms);
         Ok(())
     }
 
@@ -1515,18 +3273,27 @@ impl PrefixCache {
             .map_or_default(|state| state.tier.counters())
     }
 
-    /// A clean exit for the cold tier.
-    ///
-    /// The tier leaves a trial marker when it opens, and the next start reads
-    /// it: a start that finds the marker knows the previous start did not
-    /// reach a clean exit, and it begins with an empty tree. Dropping this
-    /// cache stops the tier's worker but leaves the marker, so a restart
-    /// would find nothing. A clean exit is an explicit shutdown, and it is
-    /// what makes the tier's records survive one.
+    /// Flush pending Cold Tier work (up to 5 seconds) and clear `v1/TRIAL` so
+    /// the next process start preserves persisted checkpoints.
     pub fn shutdown_cold(&mut self) {
-        if let Some(state) = self.cold.take() {
-            state.tier.shutdown();
+        let Some(mut state) = self.cold.take() else {
+            return;
+        };
+        if state.tier.pending_entries() > 0 {
+            let flush_ms = state
+                .last_clock_ms
+                .saturating_add(state.tier.config().write_delay_ms())
+                .saturating_add(1);
+            let deadline = std::time::Instant::now() + COLD_SHUTDOWN_TIMEOUT;
+            while state.tier.pending_entries() > 0 && std::time::Instant::now() < deadline {
+                let _ = state.tier.tick(flush_ms);
+                if state.tier.pending_entries() == 0 {
+                    break;
+                }
+                std::thread::sleep(COLD_ADOPT_POLL_INTERVAL);
+            }
         }
+        state.tier.shutdown();
     }
 
     /// The ceiling on what the tree may hold.
@@ -1618,6 +3385,12 @@ impl PrefixCache {
     /// `hot_bytes` that would leave no room above it for a request's peak.
     pub fn retained_ceiling(&self) -> u64 {
         self.hot_bytes
+    }
+}
+
+impl Drop for PrefixCache {
+    fn drop(&mut self) {
+        self.shutdown_cold();
     }
 }
 
@@ -2349,6 +4122,47 @@ mod tests {
         );
     }
 
+    /// Extending a resident prefix past half of `hot_bytes` only charges the
+    /// newly appended pages, never double-counting the shared ancestor pages.
+    #[test]
+    fn storing_a_growing_prefix_past_half_budget_counts_only_new_pages() {
+        let mut cache = cache_under_test(512 * 1024);
+        let page_size = cache.layout().page_size();
+        let page_bytes = cache.layout().page_bytes();
+        let total_capacity_pages = (hot_budget(&cache) as usize) / page_bytes;
+        let first_pages = (total_capacity_pages * 6) / 10;
+        let grown_pages = (total_capacity_pages * 9) / 10;
+        assert!(
+            first_pages * 2 > total_capacity_pages && grown_pages <= total_capacity_pages,
+            "fixture must exceed half budget on turn 1 and fit whole budget on turn 2"
+        );
+
+        let ns = cache.derive_namespace("agent-session");
+        let tokens: Vec<u32> = (0..(grown_pages * page_size) as u32).collect();
+        let pages: Vec<PageRef> = (0..grown_pages as u64)
+            .map(|id| Page::new(id, vec![0u8; page_bytes]))
+            .collect();
+
+        cache
+            .store(
+                &ns,
+                &tokens[..first_pages * page_size],
+                &pages[..first_pages],
+                None,
+                1_000,
+            )
+            .expect("initial 60% prefix fits");
+        cache
+            .store(&ns, &tokens, &pages, None, 2_000)
+            .expect("90% extension sharing 60% prefix must not double-count shared pages");
+        assert!(cache.standing_covers_live());
+        assert_eq!(
+            cache.stats().live_bytes,
+            (grown_pages * page_bytes) as u64,
+            "live bytes equal the exact deduplicated prefix size"
+        );
+    }
+
     /// This model's gated-delta state advances one token per forward, so the
     /// chunk that describes it is one token and the grid is the page size.
     /// Passing the page size as the chunk would describe a chunk the model does
@@ -2625,5 +4439,1219 @@ mod tests {
         assert_ne!(r_kv, r_salt);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn persist_to_cold_dedupes_in_flight_and_persisted_prefixes() {
+        let root = Root::new("persist-dedupe");
+        let layout = layout(32);
+        let namespace = facts().namespace(&layout, "genie");
+        let depth = 2048usize;
+        let tokens: Vec<u32> = (0..depth as u32).collect();
+        let page_bytes = layout.page_bytes();
+        let pages: Vec<PageRef> = (0..(depth / 32))
+            .map(|idx| Page::new(idx as u64, vec![5u8; page_bytes]))
+            .collect();
+        let snapshot = cache::restore::Snapshot::complete(
+            depth,
+            CacheGatedDelta {
+                convolution: vec![1u8; 3 * 1536],
+                recurrent: vec![2u8; 3 * 2048],
+            },
+        );
+
+        let mut cache = cache_with_cold(&root, 8 << 20);
+        cache
+            .store(&namespace, &tokens, &pages, Some(snapshot), 0)
+            .expect("store in hot tree");
+
+        // Rapid back-to-back persist calls for the same (digest, depth) must
+        // enqueue at most one cold write while in flight and after completion.
+        cache
+            .persist_to_cold(&namespace, &tokens, 0)
+            .expect("first persist");
+        cache
+            .persist_to_cold(&namespace, &tokens, 0)
+            .expect("duplicate in-flight persist skipped");
+
+        for _ in 0..400 {
+            cache.poll_cold(0);
+            if cache.cold_counters().persisted > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(cache.cold_counters().persisted, 1);
+
+        cache
+            .persist_to_cold(&namespace, &tokens, 1_000)
+            .expect("duplicate post-persist call skipped");
+        for _ in 0..20 {
+            cache.poll_cold(1_000);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            cache.cold_counters().persisted,
+            1,
+            "already-persisted prefix must not be written a second time"
+        );
+
+        // Advancing past cold namespace expiry collects the record and clears
+        // the dedupe set so subsequent persistence succeeds again.
+        let expired_at = cache::cold::NAMESPACE_EXPIRY_MS + 10_000;
+        for _ in 0..400 {
+            cache.poll_cold(expired_at);
+            if cache.cold_counters().expired > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(cache.cold_counters().expired, 1);
+
+        cache
+            .persist_to_cold(&namespace, &tokens, expired_at + 1)
+            .expect("re-persist after collection");
+        for _ in 0..400 {
+            cache.poll_cold(expired_at + 1);
+            if cache.cold_counters().persisted >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(cache.cold_counters().persisted, 2);
+        cache.shutdown_cold();
+    }
+
+    #[test]
+    fn match_with_cold_skips_disk_adopt_on_unindexed_namespace() {
+        let root = Root::new("miss-zero-wakeup");
+        let layout = layout(32);
+        let namespace = facts().namespace(&layout, "genie");
+        let stored_tokens: Vec<u32> = (0..64).collect();
+        leave_a_prefix_on_disk(&root, &namespace, &stored_tokens);
+
+        let mut cache = cache_with_cold(&root, 512 * 1024);
+        assert!(cache.cold_disk_bytes() > 0);
+
+        // Query a completely different prefix bucket: `suggested_adopt_timeout`
+        // is `None`, so `match_with_cold` must return immediately without
+        // issuing a disk adoption.
+        let unrelated_tokens: Vec<u32> = (10_000..10_064).collect();
+        let found = cache.match_with_cold(&namespace, &unrelated_tokens, 0);
+        assert_eq!(found.matched_tokens(), 0);
+        assert_eq!(
+            cache.cold_counters().adopted,
+            0,
+            "cold miss with no indexed candidate must issue zero disk adoptions"
+        );
+        cache.shutdown_cold();
+    }
+
+    #[test]
+    fn drop_flushes_pending_cold_writes_and_clears_trial_marker() {
+        let root = Root::new("drop-flushes-and-clears-trial");
+        let layout = layout(32);
+        let namespace = facts().namespace(&layout, "genie");
+        let depth = 2048usize;
+        let tokens: Vec<u32> = (0..depth as u32).collect();
+        let page_bytes = layout.page_bytes();
+        let pages: Vec<PageRef> = (0..(depth / 32))
+            .map(|idx| Page::new(idx as u64, vec![3u8; page_bytes]))
+            .collect();
+        let snapshot = cache::restore::Snapshot::complete(
+            depth,
+            CacheGatedDelta {
+                convolution: vec![1u8; 3 * 1536],
+                recurrent: vec![2u8; 3 * 2048],
+            },
+        );
+
+        let cold_root = {
+            let mut cache = cache_with_cold(&root, 8 << 20);
+            let dir = cache.cold_root().expect("cold root").to_path_buf();
+            assert!(
+                dir.join("v1/TRIAL").exists(),
+                "live ColdTier holds TRIAL marker"
+            );
+            cache
+                .store(&namespace, &tokens, &pages, Some(snapshot), 500)
+                .expect("store in hot tree");
+            cache
+                .persist_to_cold(&namespace, &tokens, 500)
+                .expect("enqueue cold persist");
+            // Drop `PrefixCache` directly without calling `shutdown_cold()`.
+            dir
+        };
+
+        assert!(
+            !cold_root.join("v1/TRIAL").exists(),
+            "Drop for PrefixCache must remove v1/TRIAL on clean teardown"
+        );
+
+        let mut reopened = cache_with_cold(&root, 8 << 20);
+        let restored = reopened.match_with_cold(&namespace, &tokens, 1_000);
+        assert_eq!(
+            restored.matched_tokens(),
+            depth,
+            "prefix flushed on Drop must survive restart without TRIAL wipe"
+        );
+    }
+
+    #[test]
+    fn bucket_2048_and_full_prefix_fingerprint_preserve_sibling_branches() {
+        let root = Root::new("sibling-bucket-fingerprint");
+        let layout = layout(32);
+        let namespace = facts().namespace(&layout, "genie");
+
+        // 1. Prompts sharing only a short system header (< 2048 tokens) land in
+        // disjoint cold buckets under `MIN_RESTORE_TOKENS` bucketing.
+        let mut short_shared_a: Vec<u32> = (0..2048).collect();
+        let mut short_shared_b = short_shared_a.clone();
+        short_shared_a[64] = 11_111;
+        short_shared_b[64] = 22_222;
+        assert_ne!(
+            super::cold_record_namespace(
+                &namespace,
+                &short_shared_a,
+                cache::cold::MIN_RESTORE_TOKENS
+            ),
+            super::cold_record_namespace(
+                &namespace,
+                &short_shared_b,
+                cache::cold::MIN_RESTORE_TOKENS
+            ),
+            "conversations diverging inside the first 2048 tokens must get disjoint cold buckets"
+        );
+
+        // 2. Two 2112-token branches sharing their first 2048 tokens share a cold
+        // bucket, but `ColdCheckpointFingerprint` must NOT suppress branch B after
+        // branch A persists at the same depth (2112), and a divergent sibling query
+        // must NOT delete the valid persisted record on disk.
+        let depth = 2112usize;
+        let branch_a: Vec<u32> = (0..depth as u32).collect();
+        let mut branch_b = branch_a.clone();
+        branch_b[2080] = 77_777;
+        let mut branch_c = branch_a.clone();
+        branch_c[2080] = 88_888;
+
+        let page_bytes = layout.page_bytes();
+        let make_pages = |fill: u8| -> Vec<PageRef> {
+            (0..(depth / 32))
+                .map(|idx| Page::new(idx as u64, vec![fill; page_bytes]))
+                .collect()
+        };
+        let make_snap = |d: usize| {
+            cache::restore::Snapshot::complete(
+                d,
+                CacheGatedDelta {
+                    convolution: vec![1u8; 3 * 1536],
+                    recurrent: vec![2u8; 3 * 2048],
+                },
+            )
+        };
+
+        let mut cache = cache_with_cold(&root, 16 << 20);
+        cache
+            .store(
+                &namespace,
+                &branch_a,
+                &make_pages(0xaa),
+                Some(make_snap(depth)),
+                100,
+            )
+            .expect("store branch A");
+        cache
+            .persist_to_cold(&namespace, &branch_a, 100)
+            .expect("persist branch A");
+        for _ in 0..400 {
+            cache.poll_cold(100);
+            if cache.cold_counters().persisted >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(cache.cold_counters().persisted, 1);
+
+        // Branch B has identical `(digest, depth)` as Branch A, so old `(digest, depth)`
+        // deduplication suppressed it. Full-prefix `ColdCheckpointFingerprint` lets B persist.
+        cache
+            .store(
+                &namespace,
+                &branch_b,
+                &make_pages(0xbb),
+                Some(make_snap(depth)),
+                200,
+            )
+            .expect("store branch B");
+        cache
+            .persist_to_cold(&namespace, &branch_b, 200)
+            .expect("persist branch B");
+        for _ in 0..400 {
+            cache.poll_cold(200);
+            if cache.cold_counters().persisted >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            cache.cold_counters().persisted,
+            2,
+            "sibling branch at same depth must not be suppressed by ColdCheckpointFingerprint"
+        );
+
+        // Evict hot cache, query divergent sibling C (which misses on `TokensDiffer`),
+        // then query B and confirm B's checkpoint was preserved intact on disk!
+        cache.evict_fraction(1.0).expect("evict hot tree");
+        let miss_c = cache.match_with_cold(&namespace, &branch_c, 300);
+        assert_eq!(miss_c.matched_tokens(), 0);
+        assert_eq!(cache.cold_counters().invalidated, 0);
+
+        let hit_b = cache.match_with_cold(&namespace, &branch_b, 400);
+        assert_eq!(
+            hit_b.matched_tokens(),
+            depth,
+            "branch B must remain intact on disk after sibling C missed with TokensDiffer"
+        );
+    }
+
+    #[test]
+    fn match_with_cold_restores_in_flight_checkpoint_after_hot_eviction_and_flushes_on_shutdown() {
+        let root = Root::new("prefix-cache-inflight-raw-shutdown");
+        let layout = layout(32);
+        let namespace = facts().namespace(&layout, "genie");
+        let page_size = 32usize;
+        let depth = cache::cold::MIN_RESTORE_TOKENS; // 2048 tokens = 64 pages
+        let pages_len = depth / page_size;
+        let tokens: Vec<u32> = (0..depth as u32).map(|i| 500 + i).collect();
+        let page_bytes = layout.page_bytes();
+        let pages: Vec<PageRef> = (0..pages_len)
+            .map(|idx| Page::new(idx as u64, vec![(idx & 0xff) as u8; page_bytes]))
+            .collect();
+        let make_snap = |d: usize| {
+            cache::restore::Snapshot::complete(
+                d,
+                CacheGatedDelta {
+                    convolution: vec![1u8; 3 * 1536],
+                    recurrent: vec![2u8; 3 * 2048],
+                },
+            )
+        };
+
+        {
+            let mut cache = cache_with_cold(&root, 16 << 20);
+            let t0 = std::time::Instant::now();
+            cache
+                .store(&namespace, &tokens, &pages, Some(make_snap(depth)), 100)
+                .expect("hot store");
+            for sub_page in 1..pages_len {
+                let sub_d = sub_page * page_size;
+                cache
+                    .attach_checkpoint(&namespace, &tokens[..sub_d], make_snap(sub_d), 100)
+                    .expect("intermediate checkpoint");
+            }
+            cache
+                .persist_to_cold(&namespace, &tokens, 100)
+                .expect("async cold enqueue");
+            let enqueue_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert!(
+                enqueue_ms < 250.0,
+                "foreground store + 63 intermediate checkpoints + async cold enqueue took {enqueue_ms:.2}ms"
+            );
+
+            // Evict 100% of hot cache immediately after `persist_to_cold`!
+            cache.evict_fraction(1.0).expect("evict hot tree");
+            assert_eq!(
+                cache
+                    .match_prefix(&namespace, &tokens, 110)
+                    .matched_tokens(),
+                0
+            );
+
+            // Read-after-write MUST hit immediately (via in-flight buffer or disk)!
+            let restored = cache.match_with_cold(&namespace, &tokens, 120);
+            assert_eq!(restored.matched_tokens(), depth);
+            assert_eq!(restored.snapshot_depth(), Some(depth));
+
+            // Clean shutdown flushes pending cold writes and clears `v1/TRIAL`.
+            cache.shutdown_cold();
+        }
+
+        // Reopen fresh cache: flushed checkpoint survives on SSD!
+        let mut reopened = cache_with_cold(&root, 16 << 20);
+        let restored_disk = reopened.match_with_cold(&namespace, &tokens, 20_000);
+        assert_eq!(restored_disk.matched_tokens(), depth);
+        assert_eq!(restored_disk.snapshot_depth(), Some(depth));
+        reopened.shutdown_cold();
+    }
+
+    #[test]
+    fn store_and_attach_checkpoint_preserve_own_unpinned_ancestor_under_concurrent_pin() {
+        let text = fixture();
+        let layout = StateLayout::new(&text, 128, 32).expect("legal layout");
+        let page_bytes = layout.page_bytes();
+        let snap_bytes = layout.snapshot_bytes();
+        let make_snap = |d: usize| {
+            cache::restore::Snapshot::complete(
+                d,
+                CacheGatedDelta {
+                    convolution: vec![1u8; 3 * 1536],
+                    recurrent: vec![2u8; 3 * 2048],
+                },
+            )
+        };
+        // Budget fits 4 pages + 2 snapshots (>= 128-token context minimum = 4 pages + 1 snap,
+        // and exact sum of Branch A = 2 pages + 1 snap plus Branch B = 2 pages + 1 snap).
+        let hot_bytes = (4 * page_bytes + 2 * snap_bytes) as u64;
+        let config = PrefixCacheConfig {
+            page_size: 32,
+            gdn_chunk: 1,
+            hot_bytes,
+            ttl_ms: 60_000,
+            admission_total_bytes: hot_bytes * 4,
+            admission_session_bytes: hot_bytes * 4,
+            salt: "genie".to_string(),
+            cold_dir: None,
+            cold_disk_quota: None,
+        };
+        let mut cache = PrefixCache::new(&config, &facts(), &text, 128).expect("prefix cache");
+        let ns = cache.derive_namespace("genie");
+
+        // Branch A (64 tokens = 2 pages) stored and pinned by an active RestoreGuard.
+        let toks_a: Vec<u32> = (1_000..1_064).collect();
+        let pages_a: Vec<PageRef> = (0..2)
+            .map(|i| Page::new(i, vec![0xa0 + i as u8; page_bytes]))
+            .collect();
+        cache
+            .store(&ns, &toks_a, &pages_a, Some(make_snap(64)), 100)
+            .expect("store branch A");
+        let matched_a = cache.match_prefix(&ns, &toks_a, 110);
+        let mut guard_a = cache.begin(&ns, &matched_a);
+
+        // Branch B ancestor (64 tokens = 2 pages) stored and unpinned, filling hot_bytes.
+        let toks_b_anc: Vec<u32> = (2_000..2_064).collect();
+        let pages_b_anc: Vec<PageRef> = (0..2)
+            .map(|i| Page::new(10 + i, vec![0xb0 + i as u8; page_bytes]))
+            .collect();
+        cache
+            .store(&ns, &toks_b_anc, &pages_b_anc, Some(make_snap(64)), 200)
+            .expect("store branch B ancestor");
+        assert_eq!(cache.live_bytes(), hot_bytes);
+
+        // Extending Branch B to 96 tokens (+1 page + 1 snapshot) exceeds `hot_bytes` because
+        // Branch A is pinned. `store` must refuse cleanly with `OverBudget` using the SMALL
+        // delta `incoming` (1 page + 1 snap) and MUST NOT evict Branch B's 64-token ancestor!
+        let mut toks_b_ext = toks_b_anc.clone();
+        toks_b_ext.extend(2_064..2_096);
+        let mut pages_b_ext = pages_b_anc.clone();
+        pages_b_ext.push(Page::new(12, vec![0xb2; page_bytes]));
+        let err = cache
+            .store(&ns, &toks_b_ext, &pages_b_ext, Some(make_snap(96)), 300)
+            .expect_err("over budget while sibling A is pinned");
+        match err {
+            PrefixCacheError::OverBudget { incoming, .. } => {
+                assert_eq!(
+                    incoming,
+                    (page_bytes + snap_bytes) as u64,
+                    "incoming must remain the 1-page delta rather than exploding after self-eviction"
+                );
+            }
+            other => panic!("expected OverBudget, got {other:?}"),
+        }
+        assert_eq!(
+            cache.match_prefix(&ns, &toks_b_ext, 310).matched_tokens(),
+            64,
+            "Branch B's 64-token ancestor prefix must remain resident in the hot cache"
+        );
+
+        // Likewise `attach_checkpoint` at depth 32 on Branch B must not self-evict Branch B!
+        let attach_err = cache
+            .attach_checkpoint(&ns, &toks_b_anc, make_snap(32), 320)
+            .expect_err("attach over budget while sibling A is pinned");
+        assert!(matches!(attach_err, PrefixCacheError::OverBudget { .. }));
+        assert_eq!(
+            cache.match_prefix(&ns, &toks_b_anc, 330).matched_tokens(),
+            64,
+            "attach_checkpoint must preserve Branch B's resident prefix"
+        );
+
+        guard_a.settle(&mut cache).expect("settle guard A");
+    }
+
+    #[test]
+    fn persist_to_cold_skips_minor_incremental_overwrite_when_disk_quota_is_full() {
+        let cold_dir = std::env::temp_dir().join(format!(
+            "engine-cold-incremental-preserve-sibling-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cold_dir);
+        std::fs::create_dir_all(&cold_dir).expect("cold dir");
+
+        let text = fixture();
+        let layout = StateLayout::new(&text, 4_096, 32).expect("legal layout");
+        let page_bytes = layout.page_bytes();
+        let snap_bytes = layout.snapshot_bytes();
+        let make_pages = |seed: u64, count: usize| -> Vec<PageRef> {
+            (0..count)
+                .map(|idx| Page::new(seed + idx as u64, vec![(idx & 0xff) as u8; page_bytes]))
+                .collect()
+        };
+        let make_snap = |d: usize| {
+            cache::restore::Snapshot::complete(
+                d,
+                CacheGatedDelta {
+                    convolution: vec![1u8; 3 * 1536],
+                    recurrent: vec![2u8; 3 * 2048],
+                },
+            )
+        };
+
+        let base_depth = cache::cold::MIN_RESTORE_TOKENS; // 2048 tokens = 64 pages
+        let conv_a_t1: Vec<u32> = (10_000..10_000 + base_depth as u32).collect();
+        let conv_b_t1: Vec<u32> = (50_000..50_000 + base_depth as u32).collect();
+
+        // Size disk quota to fit two 2048-token records cleanly, but NOT a third 2304-token record.
+        let one_record_approx = (64 * page_bytes + snap_bytes + 16 * 1024) as u64;
+        let disk_quota = one_record_approx * 2 + 32 * 1024;
+        let config = PrefixCacheConfig {
+            page_size: 32,
+            gdn_chunk: 1,
+            hot_bytes: 32 << 20,
+            ttl_ms: 60_000,
+            admission_total_bytes: 64 << 20,
+            admission_session_bytes: 64 << 20,
+            salt: "genie".to_string(),
+            cold_dir: None,
+            cold_disk_quota: None,
+        };
+        let cold = super::ColdCacheConfig {
+            root: cold_dir.clone(),
+            disk_quota,
+        };
+        let mut cache = PrefixCache::new_with_cold(&config, &facts(), &text, 4_096, Some(&cold))
+            .expect("cache");
+        let namespace = cache.derive_namespace("genie");
+
+        // Persist Conversation B (warmup, t=100) and Conversation A (t=200).
+        cache
+            .store(
+                &namespace,
+                &conv_b_t1,
+                &make_pages(1_000, 64),
+                Some(make_snap(base_depth)),
+                100,
+            )
+            .expect("store B");
+        cache
+            .persist_to_cold(&namespace, &conv_b_t1, 100)
+            .expect("persist B");
+        cache
+            .store(
+                &namespace,
+                &conv_a_t1,
+                &make_pages(2_000, 64),
+                Some(make_snap(base_depth)),
+                200,
+            )
+            .expect("store A");
+        cache
+            .persist_to_cold(&namespace, &conv_a_t1, 200)
+            .expect("persist A");
+        for _ in 0..400 {
+            cache.poll_cold(200);
+            if cache.cold_counters().persisted >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(cache.cold_counters().persisted, 2);
+
+        // Conversation A advances by +256 tokens (2304 tokens, well within 16K refresh stride).
+        // Disk quota cannot fit a 3rd record without evicting Conversation B; `persist_to_cold`
+        // must skip the minor refresh and preserve Conversation B on SSD!
+        let mut conv_a_t2 = conv_a_t1.clone();
+        conv_a_t2.extend(30_000..30_256);
+        cache
+            .store(
+                &namespace,
+                &conv_a_t2,
+                &make_pages(2_000, 72),
+                Some(make_snap(base_depth + 256)),
+                300,
+            )
+            .expect("store A turn 2");
+        cache
+            .persist_to_cold(&namespace, &conv_a_t2, 300)
+            .expect("minor incremental cold persist coalesced");
+
+        cache.evict_fraction(1.0).expect("evict hot cache");
+        let restored_b = cache.match_with_cold(&namespace, &conv_b_t1, 400);
+        assert_eq!(
+            restored_b.matched_tokens(),
+            base_depth,
+            "Conversation B's cold checkpoint must survive Conversation A's minor hot turn"
+        );
+        cache.shutdown_cold();
+        let _ = std::fs::remove_dir_all(&cold_dir);
+    }
+
+    #[test]
+    fn over_budget_store_preserves_retained_sibling_and_spills_direct_to_cold() {
+        let cold_dir = std::env::temp_dir().join(format!(
+            "engine-overbudget-direct-cold-spill-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cold_dir);
+        std::fs::create_dir_all(&cold_dir).expect("cold dir");
+
+        let text = fixture();
+        let depth = cache::cold::MIN_RESTORE_TOKENS; // 2048 tokens = 64 pages
+        let layout = StateLayout::new(&text, depth + 64, 32).expect("legal layout");
+        let page_bytes = layout.page_bytes();
+        let snap_bytes = layout.snapshot_bytes();
+        let one_prefix_bytes = (64 * page_bytes + snap_bytes) as u64;
+        let hot_bytes = store_bytes(&layout);
+        assert!(
+            hot_bytes < one_prefix_bytes * 2,
+            "hot budget must hold one full prefix but not two simultaneous prefixes"
+        );
+
+        let config = PrefixCacheConfig {
+            page_size: 32,
+            gdn_chunk: 1,
+            hot_bytes,
+            ttl_ms: 60_000,
+            admission_total_bytes: hot_bytes * 2,
+            admission_session_bytes: hot_bytes * 2,
+            salt: "genie".to_string(),
+            cold_dir: None,
+            cold_disk_quota: None,
+        };
+        let cold = super::ColdCacheConfig {
+            root: cold_dir.clone(),
+            disk_quota: one_prefix_bytes * 4,
+        };
+        let mut cache =
+            PrefixCache::new_with_cold(&config, &facts(), &text, depth + 64, Some(&cold))
+                .expect("cache");
+        let namespace = cache.derive_namespace("genie");
+
+        let make_pages = |seed: u64, fill: u8| -> Vec<PageRef> {
+            (0..64)
+                .map(|idx| Page::new(seed + idx, vec![fill.wrapping_add(idx as u8); page_bytes]))
+                .collect()
+        };
+        let make_snap = |fill: u8| {
+            cache::restore::Snapshot::complete(
+                depth,
+                CacheGatedDelta {
+                    convolution: vec![fill; 3 * 1536],
+                    recurrent: vec![fill.wrapping_add(1); 3 * 2048],
+                },
+            )
+        };
+
+        let conv_a: Vec<u32> = (10_000..10_000 + depth as u32).collect();
+        let conv_b: Vec<u32> = (50_000..50_000 + depth as u32).collect();
+
+        cache
+            .store(
+                &namespace,
+                &conv_a,
+                &make_pages(1_000, 0x11),
+                Some(make_snap(0x21)),
+                100,
+            )
+            .expect("store A in hot cache");
+        // Hold an external `Restore` on Conversation A so its bytes are retained.
+        let retained_a = cache.match_prefix(&namespace, &conv_a, 110);
+        assert_eq!(retained_a.matched_tokens(), depth);
+
+        // Conversation B exceeds `hot_bytes` while A is externally retained:
+        // `store` must return `OverBudget` WITHOUT evicting Conversation A's
+        // radix-tree branch, and `persist_direct_to_cold` must spill B to SSD.
+        let pages_b = make_pages(5_000, 0x55);
+        let snap_b = make_snap(0x65);
+        let err = cache
+            .store(&namespace, &conv_b, &pages_b, Some(snap_b.clone()), 200)
+            .expect_err("B must be refused by hot budget while A is retained");
+        assert!(matches!(err, PrefixCacheError::OverBudget { .. }));
+        assert_eq!(
+            cache.match_depth_hint(&namespace, &conv_a),
+            depth,
+            "failing OverBudget store must not destroy Conversation A's hot radix branch"
+        );
+
+        cache
+            .persist_direct_to_cold(&namespace, &conv_b, &pages_b, Some(snap_b), 200)
+            .expect("spill OverBudget prefix directly to Cold Tier");
+        for _ in 0..400 {
+            cache.poll_cold(200);
+            if cache.cold_counters().persisted >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(cache.cold_counters().persisted, 1);
+
+        // Even while Conversation A remains retained in `hot_bytes`, a follow-up
+        // turn on Conversation B must recover all `depth` tokens via direct Cold
+        // Tier fallback instead of suffering a cold miss.
+        let mut conv_b_next = conv_b.clone();
+        conv_b_next.extend(90_000..90_064);
+        let mut adopt_deadline = None;
+        let fallback_hit = loop {
+            match cache.poll_match_with_cold_fallback(&namespace, &conv_b_next, 300, adopt_deadline)
+            {
+                super::ColdMatchPoll::Ready(found) => break found,
+                super::ColdMatchPoll::Pending { deadline } => {
+                    adopt_deadline = Some(deadline);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        assert_eq!(fallback_hit.matched_tokens(), depth);
+        assert_eq!(fallback_hit.snapshot_depth(), Some(depth));
+        assert!(matches!(fallback_hit, super::PrefixMatch::Cold(_)));
+        drop(fallback_hit);
+
+        // Once Conversation A's external handle drops and hot cache clears,
+        // `match_with_cold` promotes Conversation B cleanly into the hot tree.
+        drop(retained_a);
+        cache.evict_fraction(1.0).expect("evict hot cache");
+        let promoted_b = cache.match_with_cold(&namespace, &conv_b_next, 400);
+        assert_eq!(promoted_b.matched_tokens(), depth);
+        assert_eq!(promoted_b.snapshot_depth(), Some(depth));
+
+        cache.shutdown_cold();
+        let _ = std::fs::remove_dir_all(&cold_dir);
+    }
+
+    #[test]
+    fn evict_warn_bytes_sheds_disposable_checkpoints_before_ordinary_and_keeps_resume_point() {
+        use crate::test_support;
+
+        let layout = test_support::layout(32);
+        let page_bytes = layout.page_bytes();
+        let conv_bytes = layout.convolution_bytes();
+        let rec_bytes = layout.recurrent_bytes();
+        let snap_bytes = (conv_bytes + rec_bytes) as u64;
+        let unit = page_bytes as u64 + snap_bytes;
+        let mut cache = test_support::cache_under_test(24 * unit);
+        let ns = cache.derive_namespace("genie");
+
+        let make_snap = |depth: usize, fill: u8| {
+            cache::restore::Snapshot::complete(
+                depth,
+                cache::restore::GatedDelta::new(vec![fill; conv_bytes], vec![fill; rec_bytes])
+                    .expect("valid snapshot"),
+            )
+        };
+
+        // 1. Old ordinary branch (`32` tokens, `t = 10`).
+        let old_branch: Vec<u32> = (1_000..1_032).collect();
+        let old_pages = [cache::page::Page::new(1, vec![1u8; page_bytes])];
+        cache
+            .store(&ns, &old_branch, &old_pages, Some(make_snap(32, 1)), 10)
+            .expect("store old ordinary branch");
+
+        // 2. Standalone disposable checkpoint leaf (`32` tokens, `t = 20` — newer than
+        //    `old_branch`, yet still evicted BEFORE `old_branch` because it is disposable).
+        let ckpt_leaf: Vec<u32> = (2_000..2_032).collect();
+        let ckpt_pages = [cache::page::Page::new(2, vec![2u8; page_bytes])];
+        cache
+            .store_checkpoint(&ns, &ckpt_leaf, &ckpt_pages, Some(make_snap(32, 2)), 20)
+            .expect("store disposable checkpoint leaf");
+
+        // 3. Newest ordinary conversation branch (`96` tokens = 3 pages, `t = 30`) with
+        //    two intermediate `attach_checkpoint` snapshots at `32` and `64`.
+        let resume_branch: Vec<u32> = (3_000..3_096).collect();
+        let resume_pages = [
+            cache::page::Page::new(3, vec![3u8; page_bytes]),
+            cache::page::Page::new(4, vec![4u8; page_bytes]),
+            cache::page::Page::new(5, vec![5u8; page_bytes]),
+        ];
+        cache
+            .store(
+                &ns,
+                &resume_branch,
+                &resume_pages,
+                Some(make_snap(96, 3)),
+                30,
+            )
+            .expect("store newest ordinary branch");
+        assert!(cache
+            .attach_checkpoint(&ns, &resume_branch[..32], make_snap(32, 4), 30)
+            .expect("attach intermediate checkpoint 32"));
+        assert!(cache
+            .attach_checkpoint(&ns, &resume_branch[..64], make_snap(64, 5), 30)
+            .expect("attach intermediate checkpoint 64"));
+
+        assert_eq!(cache.resume_point(), Some((&ns, resume_branch.as_slice())));
+
+        // Pass 1a: Shed `unit` bytes -> evicts `ckpt_leaf` first; `old_branch` and
+        // `resume_branch` both survive intact.
+        let r1 = cache
+            .evict_warn_bytes(unit, 1024 * 1024 * 1024)
+            .expect("pass 1a warn trim");
+        assert!(r1.evicted >= 1);
+        assert_eq!(cache.match_depth_hint(&ns, &ckpt_leaf), 0);
+        assert_eq!(cache.match_depth_hint(&ns, &old_branch), 32);
+        assert_eq!(cache.match_depth_hint(&ns, &resume_branch), 96);
+
+        // Pass 1b: Shed `2 * snap_bytes` -> strips the two intermediate checkpoints on
+        // `resume_branch` before touching `old_branch`, while keeping `resume_branch`
+        // leaf at depth `96` completely restore-capable.
+        let r2 = cache
+            .evict_warn_bytes(2 * snap_bytes, 1024 * 1024 * 1024)
+            .expect("pass 1b intermediate snapshot strip");
+        assert_eq!(r2.evicted, 2);
+        assert_eq!(cache.match_depth_hint(&ns, &old_branch), 32);
+        let m32 = cache.match_prefix(&ns, &resume_branch[..32], 31);
+        assert!(
+            m32.snapshot().is_none(),
+            "intermediate snapshot at 32 stripped"
+        );
+        drop(m32);
+        let m96 = cache.match_prefix(&ns, &resume_branch, 31);
+        assert_eq!(m96.matched_tokens(), 96);
+        assert_eq!(m96.snapshot().map(|s| s.depth()), Some(96));
+        drop(m96);
+
+        // Pass 2: Even when asked to shed up to 1 GiB, `old_branch` is evicted while
+        // `resume_branch` (`keepResumePoint`) survives unharmed.
+        let r3 = cache
+            .evict_warn_bytes(1024 * 1024 * 1024, 1024 * 1024 * 1024)
+            .expect("pass 2 ordinary trim");
+        assert!(r3.evicted >= 1);
+        assert_eq!(cache.match_depth_hint(&ns, &old_branch), 0);
+        assert_eq!(cache.match_depth_hint(&ns, &resume_branch), 96);
+        assert_eq!(cache.resume_point(), Some((&ns, resume_branch.as_slice())));
+
+        // Repeated Warn with only `keepResumePoint` left evicts zero entries.
+        let r4 = cache
+            .evict_warn_bytes(1024 * 1024 * 1024, 1024 * 1024 * 1024)
+            .expect("keepResumePoint protected");
+        assert_eq!(r4.evicted, 0);
+        assert_eq!(cache.match_depth_hint(&ns, &resume_branch), 96);
+    }
+
+    #[test]
+    fn multi_session_protection_preserves_concurrent_sessions_and_spills_evicted_ordinary_to_cold()
+    {
+        let cold_dir =
+            std::env::temp_dir().join(format!("engine-multi-session-spill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cold_dir);
+        std::fs::create_dir_all(&cold_dir).expect("cold dir");
+
+        let text = fixture();
+        let depth = cache::cold::MIN_RESTORE_TOKENS; // 2048 tokens = 64 pages
+        let layout = StateLayout::new(&text, 4_096, 32).expect("legal layout");
+        let page_bytes = layout.page_bytes();
+        let snap_bytes = layout.snapshot_bytes();
+        let one_prefix_bytes = (64 * page_bytes + snap_bytes) as u64;
+        // Budget fits ~3 full 2048-token sessions cleanly, plus room for a 4th only after eviction.
+        let hot_bytes = (one_prefix_bytes * 3 + snap_bytes as u64 * 2).max(store_bytes(&layout));
+
+        let config = PrefixCacheConfig {
+            page_size: 32,
+            gdn_chunk: 1,
+            hot_bytes,
+            ttl_ms: 60_000,
+            admission_total_bytes: hot_bytes * 4,
+            admission_session_bytes: hot_bytes * 4,
+            salt: "genie".to_string(),
+            cold_dir: None,
+            cold_disk_quota: None,
+        };
+        let cold = super::ColdCacheConfig {
+            root: cold_dir.clone(),
+            disk_quota: one_prefix_bytes * 8,
+        };
+        let mut cache = PrefixCache::new_with_cold(&config, &facts(), &text, 4_096, Some(&cold))
+            .expect("cache")
+            .with_max_protected_branches(2);
+        let ns = cache.derive_namespace("genie");
+
+        let make_pages = |seed: u64, count: usize, fill: u8| -> Vec<PageRef> {
+            (0..count)
+                .map(|idx| {
+                    Page::new(
+                        seed + idx as u64,
+                        vec![fill.wrapping_add(idx as u8); page_bytes],
+                    )
+                })
+                .collect()
+        };
+        let make_snap = |d: usize, fill: u8| {
+            cache::restore::Snapshot::complete(
+                d,
+                CacheGatedDelta {
+                    convolution: vec![fill; 3 * 1536],
+                    recurrent: vec![fill.wrapping_add(1); 3 * 2048],
+                },
+            )
+        };
+
+        let s3: Vec<u32> = (10_000..10_000 + depth as u32).collect();
+        let s2: Vec<u32> = (40_000..40_000 + depth as u32).collect();
+        let s1: Vec<u32> = (70_000..70_000 + depth as u32).collect();
+
+        // Store Session-3 (oldest), Session-2, and Session-1 (newest) WITHOUT
+        // calling `persist_to_cold` explicitly (all unbacked in RAM!).
+        cache
+            .store(
+                &ns,
+                &s3,
+                &make_pages(1_000, 64, 0x10),
+                Some(make_snap(depth, 1)),
+                100,
+            )
+            .expect("store s3");
+        cache
+            .store(
+                &ns,
+                &s2,
+                &make_pages(2_000, 64, 0x20),
+                Some(make_snap(depth, 2)),
+                200,
+            )
+            .expect("store s2");
+        cache
+            .store(
+                &ns,
+                &s1,
+                &make_pages(3_000, 64, 0x30),
+                Some(make_snap(depth, 3)),
+                300,
+            )
+            .expect("store s1");
+
+        // With `max_protected_branches == 2`, BOTH Session-1 and Session-2 are
+        // protected resume points (not just Session-1!).
+        let protected = cache.resume_points();
+        assert_eq!(protected.len(), 2);
+        assert!(protected.iter().any(|(_, toks)| *toks == s1.as_slice()));
+        assert!(protected.iter().any(|(_, toks)| *toks == s2.as_slice()));
+
+        // `evict_warn_bytes` evicts Session-3 while keeping BOTH Session-1 AND
+        // Session-2 hot in RAM, AND spills unbacked Session-3 to ColdTier first!
+        let warn_rep = cache
+            .evict_warn_bytes(one_prefix_bytes * 4, one_prefix_bytes * 4)
+            .expect("warn eviction");
+        assert!(warn_rep.evicted >= 1);
+        assert_eq!(
+            cache.match_depth_hint(&ns, &s3),
+            0,
+            "Session-3 evicted from hot RAM"
+        );
+        assert_eq!(
+            cache.match_depth_hint(&ns, &s2),
+            depth,
+            "Session-2 protected in hot RAM"
+        );
+        assert_eq!(
+            cache.match_depth_hint(&ns, &s1),
+            depth,
+            "Session-1 protected in hot RAM"
+        );
+
+        for _ in 0..400 {
+            cache.poll_cold(400);
+            if cache.cold_counters().persisted >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            cache.cold_counters().persisted >= 1,
+            "evicted unbacked Session-3 must have spilled to ColdTier before hot removal"
+        );
+
+        // Now store Session-4 overflowing `hot_bytes`: staged hot-budget GC must
+        // spill the evicted protected Session-2 leaf to ColdTier before removing
+        // it from RAM so Session-2 is never lost!
+        let s4: Vec<u32> = (100_000..100_000 + depth as u32).collect();
+        let s5: Vec<u32> = (130_000..130_000 + depth as u32).collect();
+        cache
+            .store(
+                &ns,
+                &s4,
+                &make_pages(4_000, 64, 0x40),
+                Some(make_snap(depth, 4)),
+                500,
+            )
+            .expect("store s4");
+        cache
+            .store(
+                &ns,
+                &s5,
+                &make_pages(5_000, 64, 0x50),
+                Some(make_snap(depth, 5)),
+                600,
+            )
+            .expect("store s5 overflowing hot_bytes");
+
+        for _ in 0..400 {
+            cache.poll_cold(700);
+            if cache.cold_counters().persisted >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            cache.cold_counters().persisted >= 2,
+            "hot-budget GC must spill unbacked evicted Session-2 to ColdTier"
+        );
+
+        // Verify Session-2 restores cleanly from ColdTier via non-blocking poll!
+        let mut deadline = None;
+        let s2_restored = loop {
+            match cache.poll_match_with_cold_fallback(&ns, &s2, 800, deadline) {
+                super::ColdMatchPoll::Ready(found) => break found,
+                super::ColdMatchPoll::Pending { deadline: dl } => {
+                    deadline = Some(dl);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        assert_eq!(s2_restored.matched_tokens(), depth);
+        assert_eq!(s2_restored.snapshot_depth(), Some(depth));
+
+        cache.shutdown_cold();
+        let _ = std::fs::remove_dir_all(&cold_dir);
+    }
+
+    #[test]
+    fn submit_restore_point_to_cold_supersedes_same_namespace_without_evicting_sibling() {
+        let cold_dir = std::env::temp_dir().join(format!(
+            "engine-cold-same-ns-supersede-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cold_dir);
+        std::fs::create_dir_all(&cold_dir).expect("cold dir");
+
+        let text = fixture();
+        let layout = StateLayout::new(&text, 4_096, 32).expect("legal layout");
+        let page_bytes = layout.page_bytes();
+        let snap_bytes = layout.snapshot_bytes();
+        let make_pages = |seed: u64, count: usize| -> Vec<PageRef> {
+            (0..count)
+                .map(|idx| Page::new(seed + idx as u64, vec![(idx & 0xff) as u8; page_bytes]))
+                .collect()
+        };
+        let make_snap = |d: usize| {
+            cache::restore::Snapshot::complete(
+                d,
+                CacheGatedDelta {
+                    convolution: vec![1u8; 3 * 1536],
+                    recurrent: vec![2u8; 3 * 2048],
+                },
+            )
+        };
+
+        let base_depth = cache::cold::MIN_RESTORE_TOKENS; // 2048 tokens = 64 pages
+        let deeper_depth = base_depth + 1_024; // 3072 tokens = 96 pages
+        let conv_b: Vec<u32> = (10_000..10_000 + base_depth as u32).collect();
+        let conv_a_t1: Vec<u32> = (50_000..50_000 + base_depth as u32).collect();
+        let mut conv_a_t2 = conv_a_t1.clone();
+        conv_a_t2.extend(80_000..80_000 + 1_024);
+
+        let rec_2048 = (64 * page_bytes + snap_bytes + 16 * 1024) as u64;
+        let rec_3072 = (96 * page_bytes + snap_bytes + 16 * 1024) as u64;
+        // Quota fits conv_b (2048) + conv_a_t2 (3072), but NOT conv_b + conv_a_t1 + conv_a_t2.
+        let disk_quota = rec_2048 + rec_3072 + 64 * 1024;
+        let config = PrefixCacheConfig {
+            page_size: 32,
+            gdn_chunk: 1,
+            hot_bytes: 32 << 20,
+            ttl_ms: 60_000,
+            admission_total_bytes: 64 << 20,
+            admission_session_bytes: 64 << 20,
+            salt: "genie".to_string(),
+            cold_dir: None,
+            cold_disk_quota: None,
+        };
+        let cold = super::ColdCacheConfig {
+            root: cold_dir.clone(),
+            disk_quota,
+        };
+        let mut cache = PrefixCache::new_with_cold(&config, &facts(), &text, 4_096, Some(&cold))
+            .expect("cache");
+        let ns = cache.derive_namespace("genie");
+
+        cache
+            .store(
+                &ns,
+                &conv_b,
+                &make_pages(1_000, 64),
+                Some(make_snap(base_depth)),
+                100,
+            )
+            .expect("store B");
+        cache.persist_to_cold(&ns, &conv_b, 100).expect("persist B");
+        cache
+            .store(
+                &ns,
+                &conv_a_t1,
+                &make_pages(2_000, 64),
+                Some(make_snap(base_depth)),
+                200,
+            )
+            .expect("store A t1");
+        cache
+            .persist_to_cold(&ns, &conv_a_t1, 200)
+            .expect("persist A t1");
+        for _ in 0..400 {
+            cache.poll_cold(200);
+            if cache.cold_counters().persisted >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(cache.cold_counters().persisted, 2);
+
+        // Now conv_a grows to 3072 tokens: evicting conv_a's own older 2048 record
+        // frees enough quota so 3072 supersedes 2048 cleanly WITHOUT evicting conv_b!
+        cache
+            .store(
+                &ns,
+                &conv_a_t2,
+                &make_pages(2_000, 96),
+                Some(make_snap(deeper_depth)),
+                300,
+            )
+            .expect("store A t2");
+        cache
+            .persist_to_cold(&ns, &conv_a_t2, 300)
+            .expect("persist A t2 supersedes same-namespace ancestor");
+        for _ in 0..400 {
+            cache.poll_cold(300);
+            if cache.cold_counters().persisted >= 3 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            cache.cold_counters().persisted,
+            3,
+            "deeper same-lineage record must supersede shallower ancestor instead of being dropped"
+        );
+
+        cache.evict_fraction(1.0).expect("clear hot cache");
+        let restored_a = cache.match_with_cold(&ns, &conv_a_t2, 400);
+        assert_eq!(restored_a.matched_tokens(), deeper_depth);
+        let restored_b = cache.match_with_cold(&ns, &conv_b, 400);
+        assert_eq!(
+            restored_b.matched_tokens(),
+            base_depth,
+            "sibling Conversation B must survive same-namespace replacement"
+        );
+
+        cache.shutdown_cold();
+        let _ = std::fs::remove_dir_all(&cold_dir);
+    }
+
+    #[test]
+    fn poll_match_with_cold_fallback_is_nonblocking_and_honors_expired_deadline() {
+        let cold_dir = std::env::temp_dir().join(format!(
+            "engine-cold-nonblocking-poll-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cold_dir);
+        std::fs::create_dir_all(&cold_dir).expect("cold dir");
+
+        let text = fixture();
+        let depth = cache::cold::MIN_RESTORE_TOKENS;
+        let layout = StateLayout::new(&text, 4_096, 32).expect("legal layout");
+        let page_bytes = layout.page_bytes();
+        let pages: Vec<PageRef> = (0..64)
+            .map(|idx| Page::new(idx as u64, vec![(idx & 0xff) as u8; page_bytes]))
+            .collect();
+        let snap = cache::restore::Snapshot::complete(
+            depth,
+            CacheGatedDelta {
+                convolution: vec![3u8; 3 * 1536],
+                recurrent: vec![4u8; 3 * 2048],
+            },
+        );
+        let tokens: Vec<u32> = (20_000..20_000 + depth as u32).collect();
+
+        let config = PrefixCacheConfig {
+            page_size: 32,
+            gdn_chunk: 1,
+            hot_bytes: 32 << 20,
+            ttl_ms: 60_000,
+            admission_total_bytes: 64 << 20,
+            admission_session_bytes: 64 << 20,
+            salt: "genie".to_string(),
+            cold_dir: None,
+            cold_disk_quota: None,
+        };
+        let cold = super::ColdCacheConfig {
+            root: cold_dir.clone(),
+            disk_quota: 32 << 20,
+        };
+        let mut cache = PrefixCache::new_with_cold(&config, &facts(), &text, 4_096, Some(&cold))
+            .expect("cache");
+        let ns = cache.derive_namespace("genie");
+        cache
+            .store(&ns, &tokens, &pages, Some(snap), 100)
+            .expect("store");
+        cache.persist_to_cold(&ns, &tokens, 100).expect("persist");
+        for _ in 0..400 {
+            cache.poll_cold(100);
+            if cache.cold_counters().persisted >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(cache.cold_counters().persisted, 1);
+        cache.evict_fraction(1.0).expect("clear hot");
+
+        // Negative control: an already-expired deadline returns Ready(Hot(miss))
+        // immediately without blocking or issuing an adopt.
+        let expired = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(std::time::Instant::now);
+        let t0 = std::time::Instant::now();
+        let expired_res = cache.poll_match_with_cold_fallback(&ns, &tokens, 200, Some(expired));
+        assert!(t0.elapsed() < Duration::from_millis(50));
+        match expired_res {
+            super::ColdMatchPoll::Ready(m) => assert_eq!(m.matched_tokens(), 0),
+            super::ColdMatchPoll::Pending { .. } => {
+                panic!("expired deadline must not stay pending")
+            }
+        }
+
+        // Non-blocking poll initiates background adopt and settles without blocking.
+        let t_start = std::time::Instant::now();
+        let first = cache.poll_match_with_cold_fallback(&ns, &tokens, 300, None);
+        assert!(
+            t_start.elapsed() < Duration::from_millis(50),
+            "single poll_match_with_cold_fallback call must return immediately without sleeping"
+        );
+        let mut deadline = match first {
+            super::ColdMatchPoll::Ready(found) => {
+                assert_eq!(found.matched_tokens(), depth);
+                cache.shutdown_cold();
+                let _ = std::fs::remove_dir_all(&cold_dir);
+                return;
+            }
+            super::ColdMatchPoll::Pending { deadline } => deadline,
+        };
+        let resolved = loop {
+            match cache.poll_match_with_cold_fallback(&ns, &tokens, 300, Some(deadline)) {
+                super::ColdMatchPoll::Ready(found) => break found,
+                super::ColdMatchPoll::Pending { deadline: dl } => {
+                    deadline = dl;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        assert_eq!(resolved.matched_tokens(), depth);
+        assert_eq!(resolved.snapshot_depth(), Some(depth));
+
+        cache.shutdown_cold();
+        let _ = std::fs::remove_dir_all(&cold_dir);
     }
 }

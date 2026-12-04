@@ -6,9 +6,7 @@
 //! assembler that renders parsed calls into OpenAI shapes, and the
 //! selection point for the model family the server was started with.
 //!
-//! The layout mirrors how per-model handling is organized upstream
-//! (transformers per-model implementations, vLLM's `tool_parsers/`): one
-//! sibling module per output format, named after the format it parses.
+//! Each output format lives in its own sibling module named after the format it parses.
 //! Supporting a future template family means one new sibling module here
 //! and one arm in [`parser_for_current_model`] — the assembler, the
 //! protocol layer, and the engine trait do not change.

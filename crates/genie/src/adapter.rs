@@ -61,6 +61,11 @@ impl ResidentEngine {
             output_format,
         })
     }
+
+    /// Shut down the underlying [`engine::Engine`] and join its execution thread.
+    pub fn shutdown(&self) {
+        self.inner.shutdown();
+    }
 }
 
 impl Engine for ResidentEngine {

@@ -7,11 +7,21 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeSet, VecDeque};
+use std::fmt;
+use std::fs::File;
 use std::hash::{Hash, Hasher};
+use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use cache::cold::{
+    ColdConfig, ColdError, ColdEvent, ColdRestore, ColdTier, Crc32c, NamespaceDigest, RestorePoint,
+    DEFAULT_QUEUE_BYTES,
+};
+use cache::page::{Page, PageRef};
+use cache::Namespace;
+use hy4_flash::model::{ExpertHotsetProfile, ExpertHotsetTracker, EXPERT_HOTSET_FILENAME};
 use hy4_flash::{
     build_hy4_mrope_positions, discover_dfly2_dir, expand_image_placeholders,
     prepare_encoded_image, Dfly2Discovery, Dfly2DraftOptions, Dfly2DraftTree, Dfly2Drafter,
@@ -33,7 +43,7 @@ use crate::engine::{ContinuousIntake, Job, PrefixAffinity, Resident};
 use crate::error::{invalid, EngineError, GenerationError};
 use crate::info::EngineInfo;
 use crate::memory_guard::{MemoryGuard, MemoryPressureSource};
-use crate::prefix_cache::PrefixCacheConfig;
+use crate::prefix_cache::{cold_refusal_is_ordinary, PrefixCacheConfig};
 use crate::request::{
     ContentPart, GenerationRequest, Message, Role, ToolChoice, VisualKind, VisualSource,
     REASONING_EFFORTS,
@@ -169,11 +179,28 @@ fn map_hy4_error(err: Hy4ModelError) -> GenerationError {
     map_hy4_error_ref(&err)
 }
 
-fn stable_hash64(salt: &str, model_key: &str, weights_key: &str) -> u64 {
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+
+use crate::prefix_cache::{
+    cold_record_namespace, cold_unix_ms, ColdCheckpointFingerprint, COLD_ADOPT_POLL_INTERVAL,
+};
+
+/// Maximum time to drain queued Cold Tier writes during clean resident shutdown.
+const COLD_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum safetensors header bytes folded into the fast checkpoint fingerprint.
+const MAX_SAFETENSORS_HEADER_BYTES: usize = 1024 * 1024;
+
+/// Leading tensor payload sample bytes folded into the fast checkpoint fingerprint.
+const MAX_SHARD_SAMPLE_BYTES: usize = 4096;
+
+fn stable_hash64(salt: &str, model_key: &str, weights_key: &str, layout_key: &str) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     salt.hash(&mut hasher);
     model_key.hash(&mut hasher);
     weights_key.hash(&mut hasher);
+    layout_key.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -192,13 +219,140 @@ fn hash_token_page(namespace_hash: u64, tokens: &[u32]) -> u64 {
     }
 }
 
-trait PrefixCheckpointBytes {
+fn hy4_layout_tag(hy4_cfg: &Hy4Config, page_size: usize) -> String {
+    let tc = &hy4_cfg.text;
+    let swa_layers = (0..tc.num_hidden_layers)
+        .filter(|&l| tc.is_swa_layer(l))
+        .count();
+    let dsa_layers = tc.num_hidden_layers.saturating_sub(swa_layers);
+    format!(
+        "kv=fp16-mla/ckpt=v1/layers={}/swa={}/dsa={}/win={}/kvlora={}/qkrope={}/idx={}/page={}",
+        tc.num_hidden_layers,
+        swa_layers,
+        dsa_layers,
+        tc.sliding_window,
+        tc.kv_lora_rank,
+        tc.qk_rope_head_dim,
+        u8::from(tc.use_dsa && tc.use_compressed_indexer),
+        page_size.max(1),
+    )
+}
+
+/// Derive a deterministic weight identity without scanning multi-gigabyte shards.
+fn derive_hy4_weights_key(directory: &Path, weight_identity: Option<String>) -> String {
+    if let Some(id) = weight_identity.filter(|s| !s.is_empty()) {
+        return id;
+    }
+    let mut states = [Crc32c::new(), Crc32c::new(), Crc32c::new(), Crc32c::new()];
+    for (idx, state) in states.iter_mut().enumerate() {
+        state.update(&[b'h', b'y', b'4', b'w', idx as u8]);
+    }
+    let feed = |states: &mut [Crc32c; 4], bytes: &[u8]| {
+        let len_le = (bytes.len() as u64).to_le_bytes();
+        for state in states.iter_mut() {
+            state.update(&len_le);
+            state.update(bytes);
+        }
+    };
+
+    if let Ok(cfg_bytes) = std::fs::read(directory.join(CONFIG_FILE)) {
+        feed(&mut states, &cfg_bytes);
+    }
+    if let Ok(eng_bytes) = std::fs::read(directory.join("engram-store.json")) {
+        feed(&mut states, &eng_bytes);
+    }
+    if let Ok(entries) = std::fs::read_dir(directory) {
+        let mut shard_names: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let path = e.path();
+                if path.extension().and_then(|x| x.to_str()) == Some("safetensors") {
+                    e.file_name().to_str().map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        shard_names.sort();
+        for (shard_idx, name) in shard_names.iter().enumerate() {
+            feed(&mut states, name.as_bytes());
+            let path = directory.join(name);
+            if let Ok(mut file) = File::open(&path) {
+                let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                feed(&mut states, &file_len.to_le_bytes());
+                let mut len_buf = [0u8; 8];
+                if file.read_exact(&mut len_buf).is_ok() {
+                    feed(&mut states, &len_buf);
+                    let header_len = usize::try_from(u64::from_le_bytes(len_buf))
+                        .unwrap_or(MAX_SAFETENSORS_HEADER_BYTES)
+                        .min(MAX_SAFETENSORS_HEADER_BYTES);
+                    let mut header = vec![0u8; header_len];
+                    let n = file.read(&mut header).unwrap_or(0);
+                    feed(&mut states, &header[..n]);
+                    if shard_idx == 0 {
+                        let mut sample = [0u8; MAX_SHARD_SAMPLE_BYTES];
+                        let sn = file.read(&mut sample).unwrap_or(0);
+                        feed(&mut states, &sample[..sn]);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut hex = String::with_capacity(40);
+    hex.push_str("hy4fast-");
+    for state in states {
+        for byte in state.finish().to_le_bytes() {
+            let _ = write!(hex, "{byte:02x}");
+        }
+    }
+    hex
+}
+
+trait PrefixCheckpointBytes: Sized {
     fn byte_len(&self) -> usize;
+
+    fn checkpoint_pos(&self) -> Option<usize> {
+        None
+    }
+
+    fn matches_tokens(&self, _tokens: &[u32]) -> bool {
+        true
+    }
+
+    fn to_cold_bytes(&self) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn from_cold_bytes(_bytes: &[u8]) -> Result<Self, String> {
+        Err("checkpoint binary codec is not implemented for this type".to_string())
+    }
 }
 
 impl PrefixCheckpointBytes for Hy4Checkpoint {
     fn byte_len(&self) -> usize {
         Hy4Checkpoint::byte_len(self)
+    }
+
+    fn checkpoint_pos(&self) -> Option<usize> {
+        Some(Hy4Checkpoint::pos(self))
+    }
+
+    fn matches_tokens(&self, tokens: &[u32]) -> bool {
+        self.token_history().len() == tokens.len()
+            && self
+                .token_history()
+                .iter()
+                .zip(tokens.iter())
+                .all(|(&saved, &tok)| saved == tok as i32)
+    }
+
+    fn to_cold_bytes(&self) -> Option<Vec<u8>> {
+        Some(self.to_bytes())
+    }
+
+    fn from_cold_bytes(bytes: &[u8]) -> Result<Self, String> {
+        Self::from_bytes(bytes).map_err(|err| err.to_string())
     }
 }
 
@@ -216,6 +370,53 @@ fn resolve_hy4_prefix_budget_bytes(
     }
 }
 
+#[derive(Debug)]
+enum Hy4PrefixOpenError {
+    InvalidConfig(String),
+    Cold(ColdError),
+}
+
+impl fmt::Display for Hy4PrefixOpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidConfig(reason) => f.write_str(reason),
+            Self::Cold(err) => write!(f, "the cold tier refused an operation: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for Hy4PrefixOpenError {}
+
+struct OutstandingColdAdopt {
+    request_id: u64,
+    tokens: Vec<u32>,
+}
+
+struct Hy4ColdState {
+    tier: ColdTier,
+    outstanding_adopt: Option<OutstandingColdAdopt>,
+    ready_restore: Option<ColdRestore>,
+    in_flight_writes: HashMap<u64, ColdCheckpointFingerprint>,
+    persisted: HashSet<ColdCheckpointFingerprint>,
+}
+
+fn chunk_checkpoint_into_pages(bytes: Vec<u8>, page_count: usize) -> Vec<PageRef> {
+    let count = page_count.max(1);
+    if count == 1 {
+        return vec![Page::new(0, bytes)];
+    }
+    let base = bytes.len() / count;
+    let rem = bytes.len() % count;
+    let mut offset = 0usize;
+    let mut pages = Vec::with_capacity(count);
+    for idx in 0..count {
+        let len = base + usize::from(idx < rem);
+        pages.push(Page::new(idx as u64, bytes[offset..offset + len].to_vec()));
+        offset += len;
+    }
+    pages
+}
+
 struct CachedHy4PrefixEntry<C = Hy4Checkpoint> {
     namespace_hash: u64,
     tokens: Vec<u32>,
@@ -223,43 +424,182 @@ struct CachedHy4PrefixEntry<C = Hy4Checkpoint> {
     last_used_at: Instant,
 }
 
-/// Bounded LRU host-RAM [`Hy4Checkpoint`] prefix cache with TTL expiry and
-/// macOS VM memory-pressure shedding.
+/// Bounded LRU host-RAM [`Hy4Checkpoint`] prefix cache with TTL expiry,
+/// macOS VM memory-pressure shedding, and optional `ColdTier` SSD backing.
 struct Hy4PrefixCache<C = Hy4Checkpoint> {
     page_size: usize,
     hot_budget_bytes: usize,
     session_admission_bytes: usize,
     ttl: Duration,
+    namespace: Namespace,
     namespace_hash: u64,
     live_bytes: usize,
     entries: VecDeque<CachedHy4PrefixEntry<C>>,
+    cold: Option<Hy4ColdState>,
+}
+
+impl<C> Hy4PrefixCache<C> {
+    fn cold_root(&self) -> Option<&Path> {
+        self.cold.as_ref().and_then(|state| state.tier.root())
+    }
+
+    fn poll_cold(&mut self, now_ms: u64) {
+        let Some(state) = self.cold.as_mut() else {
+            return;
+        };
+        for event in state.tier.tick(now_ms) {
+            match event {
+                ColdEvent::Persisted { request, .. } => {
+                    if let Some(fp) = state.in_flight_writes.remove(&request) {
+                        state.persisted.retain(|existing| {
+                            !(existing.digest == fp.digest && existing.depth == fp.depth)
+                        });
+                        state.persisted.insert(fp);
+                    }
+                }
+                ColdEvent::WriteFailed { request, .. } => {
+                    state.in_flight_writes.remove(&request);
+                }
+                ColdEvent::Adopted {
+                    request, restore, ..
+                } => {
+                    if restore.invalidated() > 0 {
+                        let digest = NamespaceDigest::of(restore.namespace());
+                        state.persisted.retain(|fp| fp.digest != digest);
+                    }
+                    if state
+                        .outstanding_adopt
+                        .as_ref()
+                        .is_some_and(|pending| pending.request_id == request)
+                    {
+                        state.outstanding_adopt = None;
+                        state.ready_restore = Some(*restore);
+                    }
+                }
+                ColdEvent::Collected { .. } => {
+                    state.persisted.clear();
+                }
+                ColdEvent::CollectFailed { .. } | ColdEvent::WriteRatePaused { .. } => {}
+            }
+        }
+    }
+
+    fn shutdown_cold(&mut self) {
+        let Some(mut state) = self.cold.take() else {
+            return;
+        };
+        let flush_ms = cold_unix_ms()
+            .saturating_add(state.tier.config().write_delay_ms())
+            .saturating_add(1);
+        let deadline = Instant::now() + COLD_SHUTDOWN_TIMEOUT;
+        while state.tier.pending_entries() > 0 && Instant::now() < deadline {
+            let _ = state.tier.tick(flush_ms);
+            if state.tier.pending_entries() == 0 {
+                break;
+            }
+            std::thread::sleep(COLD_ADOPT_POLL_INTERVAL);
+        }
+        let _ = state.tier.tick(flush_ms);
+        state.tier.shutdown();
+    }
+}
+
+impl<C> Drop for Hy4PrefixCache<C> {
+    fn drop(&mut self) {
+        self.shutdown_cold();
+    }
 }
 
 impl<C: PrefixCheckpointBytes> Hy4PrefixCache<C> {
     #[cfg(test)]
     fn new(cfg: &PrefixCacheConfig, model_key: &str, weights_key: &str) -> Self {
-        Self::new_with_cap(cfg, model_key, weights_key, None)
+        Self::open(
+            cfg,
+            model_key,
+            weights_key,
+            "kv=fp16-mla/ckpt=v1/layers=40",
+            None,
+        )
+        .expect("valid test prefix cache config")
     }
 
-    fn new_with_cap(
+    fn open(
         cfg: &PrefixCacheConfig,
         model_key: &str,
         weights_key: &str,
+        layout_key: &str,
         uma_safe_cap_bytes: Option<usize>,
-    ) -> Self {
+    ) -> Result<Self, Hy4PrefixOpenError> {
+        if cfg.salt.is_empty() {
+            return Err(Hy4PrefixOpenError::InvalidConfig(
+                "the namespace salt must not be empty".to_string(),
+            ));
+        }
+        if let Some(dir) = &cfg.cold_dir {
+            if dir.as_os_str().is_empty() {
+                return Err(Hy4PrefixOpenError::InvalidConfig(
+                    "the cold tier directory must not be empty".to_string(),
+                ));
+            }
+        }
+        if cfg.cold_disk_quota == Some(0) {
+            return Err(Hy4PrefixOpenError::InvalidConfig(
+                "the cold tier disk quota must be at least 1 byte".to_string(),
+            ));
+        }
+        if cfg.cold_dir.is_none() && cfg.cold_disk_quota.is_some() {
+            return Err(Hy4PrefixOpenError::InvalidConfig(
+                "cold_disk_quota requires cold_dir to be set".to_string(),
+            ));
+        }
+
         let page_size = cfg.page_size.max(1);
         let hot_budget_bytes = resolve_hy4_prefix_budget_bytes(cfg, uma_safe_cap_bytes);
         let session_admission_bytes =
             usize::try_from(cfg.admission_session_bytes).unwrap_or(usize::MAX);
-        Self {
+        let namespace = Namespace::new(model_key, weights_key, layout_key).with_salt(&cfg.salt);
+        let namespace_hash = stable_hash64(&cfg.salt, model_key, weights_key, layout_key);
+
+        let cold = match &cfg.cold_dir {
+            None => None,
+            Some(base_root) => {
+                let scoped_root = base_root.join(NamespaceDigest::of(&namespace).as_hex());
+                let disk_quota = cfg
+                    .cold_disk_quota
+                    .unwrap_or(PrefixCacheConfig::DEFAULT_COLD_DISK_QUOTA);
+                let cold_cfg = ColdConfig::builder()
+                    .persistent_restore()
+                    .root(scoped_root)
+                    .disk_quota(disk_quota)
+                    .queue_bytes(disk_quota.max(DEFAULT_QUEUE_BYTES))
+                    .page_size(page_size)
+                    .grid(page_size)
+                    .write_delay_ms(0)
+                    .file_prepare(metal::io::configure_cold_file_nocache)
+                    .build()
+                    .map_err(|err| Hy4PrefixOpenError::InvalidConfig(err.to_string()))?;
+                let tier = ColdTier::open(cold_cfg).map_err(Hy4PrefixOpenError::Cold)?;
+                Some(Hy4ColdState {
+                    tier,
+                    outstanding_adopt: None,
+                    ready_restore: None,
+                    in_flight_writes: HashMap::new(),
+                    persisted: HashSet::new(),
+                })
+            }
+        };
+
+        Ok(Self {
             page_size,
             hot_budget_bytes,
             session_admission_bytes,
             ttl: Duration::from_millis(cfg.ttl_ms.max(1)),
-            namespace_hash: stable_hash64(&cfg.salt, model_key, weights_key),
+            namespace,
+            namespace_hash,
             live_bytes: 0,
             entries: VecDeque::new(),
-        }
+            cold,
+        })
     }
 
     fn purge_expired(&mut self, now: Instant) {
@@ -275,8 +615,191 @@ impl<C: PrefixCheckpointBytes> Hy4PrefixCache<C> {
         self.live_bytes = live_bytes;
     }
 
+    fn decode_and_promote_cold(
+        &mut self,
+        ready: ColdRestore,
+        expected_record_ns: &Namespace,
+        query_tokens: &[u32],
+        min_useful_depth: usize,
+        now: Instant,
+    ) -> Option<(usize, Arc<C>)> {
+        if !ready.is_hit() || !ready.is_verified() {
+            return None;
+        }
+        let matched_depth = ready.depth();
+        if matched_depth <= min_useful_depth
+            || ready.namespace() != expected_record_ns
+            || !query_tokens.starts_with(ready.tokens())
+        {
+            return None;
+        }
+        let total_bytes: usize = ready.pages().iter().map(|p| p.bytes()).sum();
+        let mut raw = Vec::with_capacity(total_bytes);
+        for page in ready.pages() {
+            raw.extend_from_slice(page.as_bytes());
+        }
+        let decoded = match C::from_cold_bytes(&raw) {
+            Ok(ckpt) => ckpt,
+            Err(err) => {
+                eprintln!(
+                    "genie: warning: ignoring corrupt cold Hy4 checkpoint at depth {matched_depth}: {err}"
+                );
+                return None;
+            }
+        };
+        if let Some(ckpt_pos) = decoded.checkpoint_pos() {
+            if ckpt_pos != matched_depth {
+                eprintln!(
+                    "genie: warning: ignoring cold Hy4 checkpoint whose pos ({ckpt_pos}) disagrees with matched depth ({matched_depth})"
+                );
+                return None;
+            }
+        }
+        if !decoded.matches_tokens(ready.tokens()) {
+            eprintln!(
+                "genie: warning: ignoring cold Hy4 checkpoint whose token_history disagrees with matched prefix at depth {matched_depth}"
+            );
+            return None;
+        }
+        let ckpt_arc = Arc::new(decoded);
+        let _ = self.insert_hot_only(ready.tokens().to_vec(), Arc::clone(&ckpt_arc), now);
+        Some((matched_depth, ckpt_arc))
+    }
+
+    fn adopt_from_cold(
+        &mut self,
+        query_tokens: &[u32],
+        min_useful_depth: usize,
+        now: Instant,
+    ) -> Option<(usize, Arc<C>)> {
+        let cold_ns = cold_record_namespace(
+            &self.namespace,
+            query_tokens,
+            cache::cold::MIN_RESTORE_TOKENS,
+        );
+        let query_len = (query_tokens.len() / self.page_size) * self.page_size;
+        let (suggested, has_ready, has_outstanding) = self.cold.as_ref().map(|state| {
+            (
+                state
+                    .tier
+                    .suggested_adopt_timeout_deeper(&cold_ns, min_useful_depth, query_len),
+                state.ready_restore.is_some(),
+                state.outstanding_adopt.is_some(),
+            )
+        })?;
+        if suggested.is_none() && !has_ready && !has_outstanding {
+            return None;
+        }
+
+        if let Some(ready) = self
+            .cold
+            .as_mut()
+            .and_then(|state| state.ready_restore.take())
+        {
+            if let Some(hit) =
+                self.decode_and_promote_cold(ready, &cold_ns, query_tokens, min_useful_depth, now)
+            {
+                return Some(hit);
+            }
+        }
+
+        if suggested.is_none()
+            && self
+                .cold
+                .as_ref()
+                .is_none_or(|state| state.outstanding_adopt.is_none())
+        {
+            return None;
+        }
+
+        let timeout = suggested.unwrap_or(cache::cold::MIN_ADOPT_TIMEOUT);
+        let deadline = Instant::now() + timeout;
+
+        let mut issued_for_current = self
+            .cold
+            .as_ref()
+            .and_then(|s| s.outstanding_adopt.as_ref())
+            .is_some_and(|pending| pending.tokens == query_tokens);
+
+        let enqueue_for_query = |this: &mut Self| -> bool {
+            let now_ms = cold_unix_ms();
+            let Some(state) = this.cold.as_mut() else {
+                return false;
+            };
+            if state.outstanding_adopt.is_some() {
+                return true;
+            }
+            match state.tier.adopt(&cold_ns, query_tokens, now_ms) {
+                Ok(request_id) => {
+                    state.outstanding_adopt = Some(OutstandingColdAdopt {
+                        request_id,
+                        tokens: query_tokens.to_vec(),
+                    });
+                    true
+                }
+                Err(err) => {
+                    if !cold_refusal_is_ordinary(&err) {
+                        eprintln!("genie: the cold tier refused this Hy4 adoption: {err}");
+                    }
+                    false
+                }
+            }
+        };
+
+        if self
+            .cold
+            .as_ref()
+            .is_some_and(|s| s.outstanding_adopt.is_none())
+        {
+            if suggested.is_none() || !enqueue_for_query(self) {
+                return None;
+            }
+            issued_for_current = true;
+        }
+
+        loop {
+            self.poll_cold(cold_unix_ms());
+            if let Some(ready) = self
+                .cold
+                .as_mut()
+                .and_then(|state| state.ready_restore.take())
+            {
+                if let Some(hit) = self.decode_and_promote_cold(
+                    ready,
+                    &cold_ns,
+                    query_tokens,
+                    min_useful_depth,
+                    now,
+                ) {
+                    return Some(hit);
+                }
+                if issued_for_current || suggested.is_none() {
+                    return None;
+                }
+                if Instant::now() >= deadline || !enqueue_for_query(self) {
+                    return None;
+                }
+                issued_for_current = true;
+            }
+
+            let still_waiting = self
+                .cold
+                .as_ref()
+                .is_some_and(|state| state.outstanding_adopt.is_some());
+            if !still_waiting {
+                return None;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            std::thread::sleep(COLD_ADOPT_POLL_INTERVAL.min(remaining));
+        }
+    }
+
     /// Match the longest valid cached prefix strictly shorter than `prompt_tokens.len()`.
     fn match_longest(&mut self, prompt_tokens: &[u32]) -> Option<(usize, Arc<C>)> {
+        self.poll_cold(cold_unix_ms());
         if prompt_tokens.len() < 2 {
             return None;
         }
@@ -296,6 +819,21 @@ impl<C: PrefixCheckpointBytes> Hy4PrefixCache<C> {
             {
                 best_len = depth;
                 best_idx = Some(idx);
+            }
+        }
+
+        if let Some(min_cold_tokens) = self
+            .cold
+            .as_ref()
+            .map(|state| state.tier.config().min_tokens())
+        {
+            let max_cold_depth = (max_reusable / self.page_size) * self.page_size;
+            if max_cold_depth >= min_cold_tokens && best_len < max_cold_depth {
+                if let Some(cold_hit) =
+                    self.adopt_from_cold(&prompt_tokens[..max_reusable], best_len, now)
+                {
+                    return Some(cold_hit);
+                }
             }
         }
 
@@ -341,7 +879,12 @@ impl<C: PrefixCheckpointBytes> Hy4PrefixCache<C> {
         }
     }
 
-    fn insert(&mut self, prefix_tokens: Vec<u32>, checkpoint: Arc<C>) -> bool {
+    fn insert_hot_only(
+        &mut self,
+        prefix_tokens: Vec<u32>,
+        checkpoint: Arc<C>,
+        now: Instant,
+    ) -> bool {
         let bytes = checkpoint.byte_len();
         if prefix_tokens.is_empty()
             || bytes == 0
@@ -350,7 +893,6 @@ impl<C: PrefixCheckpointBytes> Hy4PrefixCache<C> {
         {
             return false;
         }
-        let now = Instant::now();
         self.purge_expired(now);
         let ns = self.namespace_hash;
 
@@ -390,6 +932,81 @@ impl<C: PrefixCheckpointBytes> Hy4PrefixCache<C> {
         true
     }
 
+    fn persist_to_cold_async(&mut self, prefix_tokens: &[u32], checkpoint: &C) {
+        if self.cold.is_none() {
+            return;
+        }
+        let now_ms = cold_unix_ms();
+        self.poll_cold(now_ms);
+        let min_tokens = match self.cold.as_ref() {
+            Some(state) => state.tier.config().min_tokens(),
+            None => return,
+        };
+        if prefix_tokens.len() < min_tokens || !prefix_tokens.len().is_multiple_of(self.page_size) {
+            return;
+        }
+        let record_ns = cold_record_namespace(
+            &self.namespace,
+            prefix_tokens,
+            cache::cold::MIN_RESTORE_TOKENS,
+        );
+        let fingerprint = ColdCheckpointFingerprint::of(&record_ns, prefix_tokens);
+        if let Some(state) = self.cold.as_mut() {
+            if state
+                .in_flight_writes
+                .values()
+                .any(|in_flight| *in_flight == fingerprint)
+            {
+                return;
+            }
+            if state.persisted.contains(&fingerprint) {
+                if state.tier.contains_record(&record_ns, prefix_tokens.len()) {
+                    return;
+                }
+                state.persisted.remove(&fingerprint);
+            }
+        }
+        let Some(encoded) = checkpoint.to_cold_bytes() else {
+            return;
+        };
+        let page_count = prefix_tokens.len() / self.page_size;
+        let pages = chunk_checkpoint_into_pages(encoded, page_count);
+        let demand = RestorePoint::disk_demand_of(&record_ns, prefix_tokens.len(), &pages, None);
+
+        let submit_res = (|| -> Result<(), ColdError> {
+            let state = self.cold.as_mut().ok_or(ColdError::Disabled)?;
+            let reservation = state.tier.reserve_evicting_for(demand, Some(&record_ns))?;
+            let point = RestorePoint::new(
+                &record_ns,
+                prefix_tokens,
+                &pages,
+                None,
+                self.page_size,
+                self.page_size,
+            )?;
+            let request = state.tier.submit(point, reservation, now_ms)?;
+            state.in_flight_writes.insert(request, fingerprint);
+            Ok(())
+        })();
+
+        if let Err(err) = submit_res {
+            if !cold_refusal_is_ordinary(&err) {
+                eprintln!("genie: the cold tier declined this Hy4 prefix: {err}");
+            }
+            return;
+        }
+        self.poll_cold(now_ms);
+    }
+
+    fn insert(&mut self, prefix_tokens: Vec<u32>, checkpoint: Arc<C>) -> bool {
+        let now = Instant::now();
+        if !self.insert_hot_only(prefix_tokens.clone(), Arc::clone(&checkpoint), now) {
+            return false;
+        }
+        self.persist_to_cold_async(&prefix_tokens, &checkpoint);
+        true
+    }
+
     fn evict_fraction(&mut self, fraction: f64) {
         if self.entries.is_empty() || fraction <= 0.0 {
             return;
@@ -407,6 +1024,173 @@ impl<C: PrefixCheckpointBytes> Hy4PrefixCache<C> {
                     .saturating_sub(evicted.checkpoint.byte_len());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod hy4_prefix_cache_cold_dedup_tests {
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ColdCodecFakeCkpt {
+        tokens: Vec<u32>,
+        tag: u8,
+    }
+
+    impl PrefixCheckpointBytes for ColdCodecFakeCkpt {
+        fn byte_len(&self) -> usize {
+            16 + self.tokens.len() * 4
+        }
+
+        fn checkpoint_pos(&self) -> Option<usize> {
+            Some(self.tokens.len())
+        }
+
+        fn matches_tokens(&self, tokens: &[u32]) -> bool {
+            self.tokens == tokens
+        }
+
+        fn to_cold_bytes(&self) -> Option<Vec<u8>> {
+            let mut out = Vec::with_capacity(5 + self.tokens.len() * 4);
+            out.push(self.tag);
+            out.extend_from_slice(&(self.tokens.len() as u32).to_le_bytes());
+            for &tok in &self.tokens {
+                out.extend_from_slice(&tok.to_le_bytes());
+            }
+            Some(out)
+        }
+
+        fn from_cold_bytes(bytes: &[u8]) -> Result<Self, String> {
+            if bytes.len() < 5 {
+                return Err("short".to_string());
+            }
+            let tag = bytes[0];
+            let len = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as usize;
+            if bytes.len() != 5 + len * 4 {
+                return Err("len mismatch".to_string());
+            }
+            let mut tokens = Vec::with_capacity(len);
+            for &chunk in bytes[5..].as_chunks::<4>().0 {
+                tokens.push(u32::from_le_bytes(chunk));
+            }
+            Ok(Self { tokens, tag })
+        }
+    }
+
+    #[test]
+    fn hy4_prefix_cache_persist_dedupes_and_heals_across_events() {
+        let dir = std::env::temp_dir().join(format!(
+            "genie-hy4-cold-dedup-{}-{}",
+            std::process::id(),
+            cold_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = PrefixCacheConfig {
+            page_size: 16,
+            gdn_chunk: 1,
+            hot_bytes: 4 * 1024 * 1024,
+            ttl_ms: 60_000,
+            admission_total_bytes: 8 * 1024 * 1024,
+            admission_session_bytes: 8 * 1024 * 1024,
+            salt: "hy4-dedup".to_string(),
+            cold_dir: Some(dir.clone()),
+            cold_disk_quota: Some(16 * 1024 * 1024),
+        };
+        let mut cache: Hy4PrefixCache<ColdCodecFakeCkpt> =
+            Hy4PrefixCache::open(&cfg, "hy4_flash/2", "w1", "layout", None).expect("open");
+
+        let tokens_a: Vec<u32> = (0..2048).collect();
+        let ckpt_a = Arc::new(ColdCodecFakeCkpt {
+            tokens: tokens_a.clone(),
+            tag: 1,
+        });
+
+        // Back-to-back inserts of identical prefix must persist once.
+        assert!(cache.insert(tokens_a.clone(), Arc::clone(&ckpt_a)));
+        assert!(cache.insert(tokens_a.clone(), Arc::clone(&ckpt_a)));
+        for _ in 0..400 {
+            cache.poll_cold(cold_unix_ms());
+            if cache
+                .cold
+                .as_ref()
+                .is_some_and(|s| s.tier.counters().persisted > 0 && s.tier.pending_entries() == 0)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            cache.cold.as_ref().unwrap().tier.counters().persisted,
+            1,
+            "in-flight and persisted fingerprints must deduplicate identical writes"
+        );
+        assert!(cache.insert(tokens_a.clone(), Arc::clone(&ckpt_a)));
+        for _ in 0..20 {
+            cache.poll_cold(cold_unix_ms());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(cache.cold.as_ref().unwrap().tier.counters().persisted, 1);
+
+        // Sibling branch sharing first 2048 tokens at depth 2064 (and another sibling
+        // at the same depth 2064) must NOT be suppressed.
+        let branch_1: Vec<u32> = (0..2064).collect();
+        let mut branch_2 = branch_1.clone();
+        branch_2[2050] = 99_999;
+        assert!(cache.insert(
+            branch_1.clone(),
+            Arc::new(ColdCodecFakeCkpt {
+                tokens: branch_1,
+                tag: 2
+            })
+        ));
+        assert!(cache.insert(
+            branch_2.clone(),
+            Arc::new(ColdCodecFakeCkpt {
+                tokens: branch_2,
+                tag: 3
+            })
+        ));
+        for _ in 0..400 {
+            cache.poll_cold(cold_unix_ms());
+            if cache
+                .cold
+                .as_ref()
+                .is_some_and(|s| s.tier.counters().persisted >= 3 && s.tier.pending_entries() == 0)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(cache.cold.as_ref().unwrap().tier.counters().persisted, 3);
+
+        // Advancing past cold expiry clears `persisted` so `tokens_a` can persist again.
+        let future_ms = cold_unix_ms() + cache::cold::NAMESPACE_EXPIRY_MS + 10_000;
+        for _ in 0..400 {
+            cache.poll_cold(future_ms);
+            if cache
+                .cold
+                .as_ref()
+                .is_some_and(|s| s.tier.counters().expired >= 2)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(cache.insert(tokens_a, ckpt_a));
+        for _ in 0..400 {
+            cache.poll_cold(future_ms + 1);
+            if cache
+                .cold
+                .as_ref()
+                .is_some_and(|s| s.tier.counters().persisted >= 4)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(cache.cold.as_ref().unwrap().tier.counters().persisted, 4);
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -910,6 +1694,7 @@ pub(crate) struct Hy4FlashResident {
     free_sessions: Vec<Hy4Session>,
     free_samplers: Vec<Sampler>,
     prefix_cache: Option<Mutex<Hy4PrefixCache>>,
+    expert_hotset: Option<ExpertHotsetTracker>,
     memory_guard: MemoryGuard,
     eos: BTreeSet<u32>,
     turn_end_id: Option<u32>,
@@ -1009,7 +1794,7 @@ pub(crate) fn load_hy4_flash_resident(
     // `Hy4PrefixCache` is strictly process-local and owned 1:1 by this resident
     // model instance; skipping a second 85 GiB full-shard SHA-256 pass avoids
     // ~100s of redundant I/O and prevents polluting UMA page cache at startup.
-    let (model, weight_identity) = Hy4FlashModel::open_with_options(
+    let (mut model, weight_identity) = Hy4FlashModel::open_with_options(
         directory,
         Hy4OpenOptions::new()
             .with_max_context_tokens(config.context)
@@ -1017,7 +1802,8 @@ pub(crate) fn load_hy4_flash_resident(
             .with_max_lanes(max_lanes)
             .with_extra_kernels(&extra_kernels)
             .with_compute_identity(false)
-            .with_residency_policy(options.expert_residency),
+            .with_residency_policy(options.expert_residency)
+            .with_disable_async_schedule(options.disable_async_schedule),
     )
     .map_err(|err| match err {
         Hy4ModelError::Gpu(g) => EngineError::Device(g.to_string()),
@@ -1058,7 +1844,7 @@ pub(crate) fn load_hy4_flash_resident(
     }
 
     let model_key = format!("hy4_flash/{}", hy4_cfg.text.num_hidden_layers);
-    let weights_key = weight_identity.unwrap_or_else(|| "default".to_string());
+    let weights_key = derive_hy4_weights_key(directory, weight_identity);
     let working_set =
         usize::try_from(model.device().recommended_max_working_set_bytes()).unwrap_or(usize::MAX);
     let resident_bytes = model
@@ -1069,14 +1855,51 @@ pub(crate) fn load_hy4_flash_resident(
         MAX_HY4_PREFIX_CACHE_BYTES,
         MAX_CONFIGURED_HY4_PREFIX_CACHE_BYTES,
     );
-    let prefix_cache = config.prefix_cache.as_ref().map(|pcfg| {
-        Mutex::new(Hy4PrefixCache::new_with_cap(
-            pcfg,
-            &model_key,
-            &weights_key,
-            Some(uma_safe_cap),
-        ))
-    });
+    let prefix_cache = match &config.prefix_cache {
+        Some(pcfg) => {
+            let layout_tag = hy4_layout_tag(&hy4_cfg, pcfg.page_size);
+            let cache = match Hy4PrefixCache::open(
+                pcfg,
+                &model_key,
+                &weights_key,
+                &layout_tag,
+                Some(uma_safe_cap),
+            ) {
+                Ok(cache) => cache,
+                Err(Hy4PrefixOpenError::Cold(cold_err))
+                    if options.cold_dir_optional && pcfg.cold_dir.is_some() =>
+                {
+                    if let Some(dir) = &pcfg.cold_dir {
+                        eprintln!(
+                            "genie: warning: default cold prefix cache '{}' unavailable ({cold_err}); continuing with hot tier only",
+                            dir.display()
+                        );
+                    }
+                    let mut fallback = pcfg.clone();
+                    fallback.cold_dir = None;
+                    fallback.cold_disk_quota = None;
+                    Hy4PrefixCache::open(
+                        &fallback,
+                        &model_key,
+                        &weights_key,
+                        &layout_tag,
+                        Some(uma_safe_cap),
+                    )
+                    .map_err(|err| EngineError::InvalidConfig(err.to_string()))?
+                }
+                Err(Hy4PrefixOpenError::Cold(cold_err)) => {
+                    return Err(EngineError::Model(format!(
+                        "the cold tier refused an operation: {cold_err}"
+                    )));
+                }
+                Err(Hy4PrefixOpenError::InvalidConfig(msg)) => {
+                    return Err(EngineError::InvalidConfig(msg));
+                }
+            };
+            Some(Mutex::new(cache))
+        }
+        None => None,
+    };
 
     let full_attention_layers = (0..hy4_cfg.text.num_hidden_layers)
         .filter(|&l| !hy4_cfg.text.is_swa_layer(l))
@@ -1101,11 +1924,43 @@ pub(crate) fn load_hy4_flash_resident(
         device_name: model.device().name().to_string(),
     };
 
+    let cold_root = prefix_cache.as_ref().and_then(|mtx| {
+        mtx.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cold_root()
+            .map(Path::to_path_buf)
+    });
+    let expert_hotset = if model.is_expert_streamed() {
+        cold_root.as_ref().map(|root| {
+            let path = root.join(EXPERT_HOTSET_FILENAME);
+            if let Some((num_layers, num_experts)) = model.expert_hotset_geometry() {
+                if let Some(profile) = ExpertHotsetProfile::load_validated(
+                    &path,
+                    &weights_key,
+                    num_layers,
+                    num_experts,
+                ) {
+                    let count = model.prewarm_expert_hotset(&profile);
+                    if count > 0 {
+                        eprintln!(
+                            "genie: expert-hotset: prewarmed {count} experts from {}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+            ExpertHotsetTracker::new(path, weights_key.clone())
+        })
+    } else {
+        None
+    };
+
+    let cold_tier_summary = cold_root.as_ref().map(|p| p.display().to_string());
     let prefix_cache_summary = match &config.prefix_cache {
         Some(pcfg) => crate::startup_log::PrefixCacheSummary::On {
             page_size: pcfg.page_size,
             hot_budget_bytes: resolve_hy4_prefix_budget_bytes(pcfg, Some(uma_safe_cap)) as u64,
-            cold_tier: None,
+            cold_tier: cold_tier_summary,
         },
         None => crate::startup_log::PrefixCacheSummary::Off,
     };
@@ -1144,6 +1999,7 @@ pub(crate) fn load_hy4_flash_resident(
         free_sessions: vec![initial_session],
         free_samplers: vec![initial_sampler],
         prefix_cache,
+        expert_hotset,
         memory_guard: MemoryGuard::new(pressure),
         eos,
         turn_end_id,
@@ -1899,10 +2755,27 @@ impl Hy4FlashResident {
         lane.job.finish(outcome);
         intake.forget_job(&events);
         self.recycle(lane.session, lane.sampler);
+        self.maybe_save_expert_hotset(false);
+    }
+
+    fn maybe_save_expert_hotset(&mut self, force_shutdown: bool) {
+        let Some(tracker) = self.expert_hotset.as_mut() else {
+            return;
+        };
+        let routed_tokens = self.model.expert_hotset_routed_tokens();
+        let model = &self.model;
+        if let Err(err) = tracker.maybe_save(routed_tokens, force_shutdown, |digest, min_tokens| {
+            model.export_expert_hotset(digest, min_tokens)
+        }) {
+            eprintln!(
+                "genie: warning: failed to save expert hotset '{}': {err}",
+                tracker.path().display()
+            );
+        }
     }
 
     fn lane_max_spec_proposals(&self, lane: &ActiveHy4Lane, cap: usize) -> usize {
-        if !lane.sampler.is_greedy() || !lane.sampler.can_batch_rows() {
+        if !lane.sampler.can_batch_rows() {
             return 0;
         }
         if lane
@@ -1974,13 +2847,14 @@ impl Hy4FlashResident {
         let verify_res = {
             let lane_mut = &mut active_lanes[0];
             let step = lane_mut.step;
+            let tree_steps: Vec<u64> = tree.depths.iter().map(|&d| step + d as u64).collect();
             let sampler_ref = &mut lane_mut.sampler;
             self.model.forward_tree_verify_gpu(
                 &mut lane_mut.session,
                 &tree.tokens,
                 &tree.parents,
                 |enc, logits_buf| {
-                    sampler_ref.encode_draw_rows(enc, logits_buf, 0, verify_rows, step)
+                    sampler_ref.encode_draw_rows_with_steps(enc, logits_buf, 0, &tree_steps)
                 },
             )
         };
@@ -2170,7 +3044,7 @@ impl Hy4FlashResident {
         let verify_res = {
             let slice = &mut active_lanes[..num_lanes];
             let mut verify_lanes: Vec<Hy4VerifyLane<'_>> = Vec::with_capacity(num_lanes);
-            let mut samplers_and_spans: Vec<(&mut Sampler, usize, usize, u64)> =
+            let mut samplers_and_spans: Vec<(&mut Sampler, usize, Vec<u64>)> =
                 Vec::with_capacity(num_lanes);
             for (li, lane) in slice.iter_mut().enumerate() {
                 verify_lanes.push(Hy4VerifyLane {
@@ -2178,17 +3052,17 @@ impl Hy4FlashResident {
                     tokens: &trees[li].tokens,
                     parents: &trees[li].parents,
                 });
-                samplers_and_spans.push((
-                    &mut lane.sampler,
-                    row_offsets[li],
-                    trees[li].len(),
-                    lane.step,
-                ));
+                let tree_steps: Vec<u64> = trees[li]
+                    .depths
+                    .iter()
+                    .map(|&d| lane.step + d as u64)
+                    .collect();
+                samplers_and_spans.push((&mut lane.sampler, row_offsets[li], tree_steps));
             }
             self.model
                 .forward_multi_lane_verify_gpu(&mut verify_lanes, |enc, logits_buf| {
-                    for (sampler, row_off, n, step) in samplers_and_spans.iter_mut() {
-                        sampler.encode_draw_rows(enc, logits_buf, *row_off, *n, *step)?;
+                    for (sampler, row_off, steps) in samplers_and_spans.iter_mut() {
+                        sampler.encode_draw_rows_with_steps(enc, logits_buf, *row_off, steps)?;
                     }
                     Ok(())
                 })
@@ -2494,6 +3368,12 @@ fn truncate_draft_tree(tree: &mut Dfly2DraftTree, new_len: usize) {
         .any(|(i, &p)| p != (i - 1) as i8);
 }
 
+impl Drop for Hy4FlashResident {
+    fn drop(&mut self) {
+        self.maybe_save_expert_hotset(true);
+    }
+}
+
 impl Resident for Hy4FlashResident {
     fn info(&self) -> EngineInfo {
         self.info.clone()
@@ -2524,6 +3404,10 @@ impl Resident for Hy4FlashResident {
     }
 
     fn on_memory_pressure(&mut self) {
+        if let Some(cache_mtx) = &self.prefix_cache {
+            let mut cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
+            cache.poll_cold(cold_unix_ms());
+        }
         let Some(action) = self.memory_guard.enforce(None) else {
             return;
         };
@@ -2595,6 +3479,7 @@ impl Resident for Hy4FlashResident {
                 self.step_decode_lanes(&mut active_lanes, intake);
             }
         }
+        self.maybe_save_expert_hotset(false);
     }
 
     #[cfg(test)]
@@ -2845,6 +3730,336 @@ mod tests {
         assert_eq!(
             resolve_hy4_prefix_budget_bytes(&configured, Some(MAX_HY4_PREFIX_CACHE_BYTES)),
             MAX_HY4_PREFIX_CACHE_BYTES
+        );
+    }
+
+    struct TempColdDir {
+        path: std::path::PathBuf,
+    }
+
+    impl TempColdDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "genie-hy4-unit-cold-{tag}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            Self { path }
+        }
+    }
+
+    impl Drop for TempColdDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn build_synthetic_hy4_checkpoint(tokens: &[u32], seed: u8) -> Hy4Checkpoint {
+        let pos = tokens.len();
+        let row_bytes = 16usize; // kv_row_dim = 8 f16s
+        let window_size = 8usize;
+        let keep = pos.min(window_size);
+        let start_pos = pos - keep;
+        let swa_bytes: Vec<u8> = (0..(keep * row_bytes))
+            .map(|i| seed.wrapping_add((i % 251) as u8))
+            .collect();
+        let dsa_kv: Vec<u8> = (0..(pos * row_bytes))
+            .map(|i| seed.wrapping_mul(3).wrapping_add((i % 239) as u8))
+            .collect();
+        let byte_len = pos * 4 + pos * 12 + swa_bytes.len() + dsa_kv.len();
+
+        let mut wire = Vec::new();
+        wire.extend_from_slice(b"HY4CKPT\0");
+        wire.extend_from_slice(&1u16.to_le_bytes());
+        wire.extend_from_slice(&(byte_len as u64).to_le_bytes());
+        wire.extend_from_slice(&(pos as u64).to_le_bytes());
+        wire.extend_from_slice(&0i32.to_le_bytes());
+        wire.extend_from_slice(&(pos as u64).to_le_bytes());
+        for i in 0..pos as i32 {
+            wire.extend_from_slice(&i.to_le_bytes());
+            wire.extend_from_slice(&i.to_le_bytes());
+            wire.extend_from_slice(&i.to_le_bytes());
+        }
+        wire.extend_from_slice(&(pos as u64).to_le_bytes());
+        for &tok in tokens {
+            wire.extend_from_slice(&(tok as i32).to_le_bytes());
+        }
+        wire.extend_from_slice(&2u32.to_le_bytes());
+        // Layer 0: SWA
+        wire.push(0u8);
+        wire.extend_from_slice(&(start_pos as u64).to_le_bytes());
+        wire.extend_from_slice(&(swa_bytes.len() as u64).to_le_bytes());
+        wire.extend_from_slice(&swa_bytes);
+        // Layer 1: DSA (without compressed indexer)
+        wire.push(1u8);
+        wire.extend_from_slice(&(dsa_kv.len() as u64).to_le_bytes());
+        wire.extend_from_slice(&dsa_kv);
+        wire.extend_from_slice(&0u64.to_le_bytes());
+        wire.extend_from_slice(&0u64.to_le_bytes());
+
+        Hy4Checkpoint::from_bytes(&wire).expect("synthetic Hy4Checkpoint must be valid")
+    }
+
+    fn wait_until_cold_persisted<C>(cache: &mut Hy4PrefixCache<C>) {
+        for _ in 0..500 {
+            cache.poll_cold(cold_unix_ms());
+            let done = cache
+                .cold
+                .as_ref()
+                .is_some_and(|s| s.tier.counters().persisted > 0 && s.tier.pending_entries() == 0);
+            if done {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("timed out waiting for ColdTier persistence");
+    }
+
+    #[test]
+    fn hy4_prefix_cache_cold_off_creates_zero_disk_state_and_validates_config() {
+        let unused_dir = TempColdDir::new("cold-off");
+        assert!(!unused_dir.path.exists());
+
+        let cfg_off = test_prefix_cache_config(1024 * 1024, 2 * 1024 * 1024);
+        let cache_off: Hy4PrefixCache<Hy4Checkpoint> = Hy4PrefixCache::open(
+            &cfg_off,
+            "hy4_flash/3",
+            "weights-a",
+            "kv=fp16-mla/ckpt=v1/layers=3",
+            None,
+        )
+        .expect("cold-off open must succeed");
+        assert!(cache_off.cold_root().is_none());
+        assert!(!unused_dir.path.exists(), "cold-off must not touch disk");
+        drop(cache_off);
+
+        // Invalid cold configurations are rejected cleanly.
+        let mut bad_quota = cfg_off.clone();
+        bad_quota.cold_disk_quota = Some(1024);
+        assert!(Hy4PrefixCache::<Hy4Checkpoint>::open(
+            &bad_quota,
+            "hy4_flash/3",
+            "weights-a",
+            "kv=fp16-mla/ckpt=v1/layers=3",
+            None,
+        )
+        .is_err());
+
+        let active_dir = TempColdDir::new("scoping");
+        let mut cfg_on = cfg_off;
+        cfg_on.cold_dir = Some(active_dir.path.clone());
+        cfg_on.cold_disk_quota = Some(16 * 1024 * 1024);
+
+        let expected_ns =
+            Namespace::new("hy4_flash/3", "weights-a", "kv=fp16-mla/ckpt=v1/layers=3")
+                .with_salt(&cfg_on.salt);
+        let expected_root = active_dir
+            .path
+            .join(NamespaceDigest::of(&expected_ns).as_hex());
+
+        let cache_a: Hy4PrefixCache<Hy4Checkpoint> = Hy4PrefixCache::open(
+            &cfg_on,
+            "hy4_flash/3",
+            "weights-a",
+            "kv=fp16-mla/ckpt=v1/layers=3",
+            None,
+        )
+        .expect("open cold-on cache A");
+        assert_eq!(cache_a.cold_root(), Some(expected_root.as_path()));
+
+        let cache_b: Hy4PrefixCache<Hy4Checkpoint> = Hy4PrefixCache::open(
+            &cfg_on,
+            "hy4_flash/3",
+            "weights-b",
+            "kv=fp16-mla/ckpt=v1/layers=3",
+            None,
+        )
+        .expect("open cold-on cache B");
+        assert_ne!(cache_a.cold_root(), cache_b.cold_root());
+    }
+
+    #[test]
+    fn hy4_prefix_cache_eviction_cold_restore_deeper_match_and_restart() {
+        let cold_dir = TempColdDir::new("evict-restart");
+        let tokens_a: Vec<u32> = (0..2050).map(|i| 10 + (i % 50) as u32).collect();
+        let tokens_b: Vec<u32> = (0..2050).map(|i| 100 + (i % 50) as u32).collect();
+        let ckpt_a = build_synthetic_hy4_checkpoint(&tokens_a[..2048], 0x11);
+        let ckpt_b = build_synthetic_hy4_checkpoint(&tokens_b[..2048], 0x22);
+        let ckpt_a_short = build_synthetic_hy4_checkpoint(&tokens_a[..512], 0x33);
+
+        // Hot budget holds strictly 1 full 2048-token checkpoint (plus room for a 512-token one).
+        let hot_bytes = (ckpt_a.byte_len() + ckpt_a_short.byte_len() + 64) as u64;
+        let cfg = PrefixCacheConfig {
+            page_size: 16,
+            gdn_chunk: 1,
+            hot_bytes,
+            ttl_ms: 60_000,
+            admission_total_bytes: hot_bytes * 4,
+            admission_session_bytes: hot_bytes * 4,
+            salt: "unit-cold-salt".to_string(),
+            cold_dir: Some(cold_dir.path.clone()),
+            cold_disk_quota: Some(32 * 1024 * 1024),
+        };
+        let layout = "kv=fp16-mla/ckpt=v1/layers=2/page=16";
+
+        {
+            let mut cache: Hy4PrefixCache<Hy4Checkpoint> =
+                Hy4PrefixCache::open(&cfg, "hy4_flash/2", "w1", layout, None).expect("open cache");
+            assert!(cache.insert(tokens_a[..2048].to_vec(), Arc::new(ckpt_a.clone())));
+            wait_until_cold_persisted(&mut cache);
+
+            // Insert conversation B -> evicts conversation A from hot RAM!
+            assert!(cache.insert(tokens_b[..2048].to_vec(), Arc::new(ckpt_b.clone())));
+            assert_eq!(cache.entries.len(), 1);
+            assert_eq!(cache.entries[0].tokens, &tokens_b[..2048]);
+
+            // Query conversation A -> restores 2048 tokens from ColdTier on first call and promotes to RAM.
+            let (depth_a, restored_a) = cache
+                .match_longest(&tokens_a)
+                .expect("cold-evicted conversation A must restore on first request");
+            assert_eq!(depth_a, 2048);
+            assert_eq!(*restored_a, ckpt_a);
+            assert_eq!(cache.entries.len(), 1);
+            assert_eq!(cache.entries[0].tokens, &tokens_a[..2048]);
+
+            // Evict A again via B, then place a strictly shorter 512-token ancestor of A in RAM:
+            // `match_longest` must consult ColdTier for the deeper 2048-token checkpoint and supersede 512!
+            assert!(cache.insert(tokens_b[..2048].to_vec(), Arc::new(ckpt_b.clone())));
+            assert!(cache.insert(tokens_a[..512].to_vec(), Arc::new(ckpt_a_short)));
+            assert_eq!(cache.entries.len(), 2);
+            let (deeper_len, deeper_ckpt) = cache
+                .match_longest(&tokens_a)
+                .expect("deeper SSD checkpoint must win over shorter RAM match");
+            assert_eq!(deeper_len, 2048);
+            assert_eq!(*deeper_ckpt, ckpt_a);
+
+            // Drop `cache` directly (without manual shutdown_cold) to verify `Drop` flushes & clears TRIAL!
+        }
+
+        // Reopen fresh cache on the same `cold_dir`: RAM starts empty, both A and B survive on SSD!
+        let mut reopened: Hy4PrefixCache<Hy4Checkpoint> =
+            Hy4PrefixCache::open(&cfg, "hy4_flash/2", "w1", layout, None).expect("reopen cache");
+        assert!(reopened.entries.is_empty());
+
+        let (rec_b_len, rec_b) = reopened
+            .match_longest(&tokens_b)
+            .expect("conversation B must recover across process restart");
+        assert_eq!(rec_b_len, 2048);
+        assert_eq!(*rec_b, ckpt_b);
+
+        let (rec_a_len, rec_a) = reopened
+            .match_longest(&tokens_a)
+            .expect("conversation A must recover across process restart");
+        assert_eq!(rec_a_len, 2048);
+        assert_eq!(*rec_a, ckpt_a);
+    }
+
+    fn find_largest_pay_file(root: &Path) -> Option<std::path::PathBuf> {
+        let mut best: Option<(u64, std::path::PathBuf)> = None;
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().and_then(|x| x.to_str()) == Some("pay") {
+                    if let Ok(meta) = entry.metadata() {
+                        if best.as_ref().is_none_or(|(len, _)| meta.len() > *len) {
+                            best = Some((meta.len(), path));
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|(_, p)| p)
+    }
+
+    #[test]
+    fn hy4_prefix_cache_corrupt_cold_payload_and_corrupt_checkpoint_fail_open() {
+        // 1. Corrupt `.pay` file failing outer CRC32C -> clean miss.
+        let crc_dir = TempColdDir::new("corrupt-crc");
+        let tokens: Vec<u32> = (0..2050).map(|i| 5 + (i % 40) as u32).collect();
+        let ckpt = build_synthetic_hy4_checkpoint(&tokens[..2048], 0x44);
+        let cfg = PrefixCacheConfig {
+            page_size: 16,
+            gdn_chunk: 1,
+            hot_bytes: (ckpt.byte_len() * 2) as u64,
+            ttl_ms: 60_000,
+            admission_total_bytes: (ckpt.byte_len() * 8) as u64,
+            admission_session_bytes: (ckpt.byte_len() * 8) as u64,
+            salt: "corrupt-test".to_string(),
+            cold_dir: Some(crc_dir.path.clone()),
+            cold_disk_quota: Some(32 * 1024 * 1024),
+        };
+        let layout = "kv=fp16-mla/ckpt=v1/layers=2/page=16";
+        {
+            let mut cache: Hy4PrefixCache<Hy4Checkpoint> =
+                Hy4PrefixCache::open(&cfg, "hy4_flash/2", "w1", layout, None).unwrap();
+            assert!(cache.insert(tokens[..2048].to_vec(), Arc::new(ckpt.clone())));
+            wait_until_cold_persisted(&mut cache);
+        }
+
+        let pay = find_largest_pay_file(&crc_dir.path).expect("persisted .pay file");
+        let mut raw = std::fs::read(&pay).unwrap();
+        let mid = raw.len() / 2;
+        raw[mid] ^= 0xff;
+        std::fs::write(&pay, &raw).unwrap();
+
+        {
+            let mut reopened: Hy4PrefixCache<Hy4Checkpoint> =
+                Hy4PrefixCache::open(&cfg, "hy4_flash/2", "w1", layout, None).unwrap();
+            assert!(
+                reopened.match_longest(&tokens).is_none(),
+                "CRC-corrupted cold record must fail open as a clean miss"
+            );
+        }
+
+        // 2. Valid outer ColdTier CRC32C carrying corrupted inner `Hy4Checkpoint` bytes -> clean miss.
+        let inner_dir = TempColdDir::new("corrupt-inner");
+        let mut inner_cfg = cfg;
+        inner_cfg.cold_dir = Some(inner_dir.path.clone());
+        let ns = Namespace::new("hy4_flash/2", "w1", layout).with_salt(&inner_cfg.salt);
+        let scoped_root = inner_dir.path.join(NamespaceDigest::of(&ns).as_hex());
+        let record_ns = cold_record_namespace(&ns, &tokens[..2048], 2048);
+        {
+            let cold_cfg = ColdConfig::builder()
+                .persistent_restore()
+                .root(scoped_root)
+                .disk_quota(32 * 1024 * 1024)
+                .page_size(16)
+                .grid(16)
+                .write_delay_ms(0)
+                .build()
+                .unwrap();
+            let mut tier = ColdTier::open(cold_cfg).unwrap();
+            let bogus_pages = chunk_checkpoint_into_pages(vec![0xba; 4096], 2048 / 16);
+            let demand = RestorePoint::disk_demand_of(&record_ns, 2048, &bogus_pages, None);
+            let res = tier.reserve(demand).unwrap();
+            let pt =
+                RestorePoint::new(&record_ns, &tokens[..2048], &bogus_pages, None, 16, 16).unwrap();
+            let now_ms = cold_unix_ms();
+            tier.submit(pt, res, now_ms).unwrap();
+            for _ in 0..200 {
+                let _ = tier.tick(now_ms);
+                if tier.counters().persisted > 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(tier.counters().persisted > 0);
+            tier.shutdown();
+        }
+
+        let mut cache_bad_inner: Hy4PrefixCache<Hy4Checkpoint> =
+            Hy4PrefixCache::open(&inner_cfg, "hy4_flash/2", "w1", layout, None).unwrap();
+        assert!(
+            cache_bad_inner.match_longest(&tokens).is_none(),
+            "corrupt inner Hy4Checkpoint payload must fail open as a clean miss"
         );
     }
 }

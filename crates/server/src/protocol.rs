@@ -124,32 +124,16 @@ pub struct ChatRequest {
     pub preserve_thinking: Option<bool>,
 }
 
-/// Semantic OpenAI capabilities this server does not implement.
-///
-/// Each one gets a named rejection instead of a silent ignore when omitting it
-/// would violate the caller's output contract. Harmless metadata and unknown
-/// extension fields (such as `user`, `metadata`, `store`, `service_tier`,
-/// `parallel_tool_calls`, or provider-specific keys) are ignored cleanly.
-const UNSUPPORTED_FIELDS: &[&str] = &[
-    "functions",
-    "function_call",
-    "response_format",
-    "logprobs",
-    "top_logprobs",
-    "logit_bias",
-    "modalities",
-    "audio",
-    "prediction",
-    "web_search_options",
-    "best_of",
-    "echo",
-];
-
 /// Parse and validate a chat completion request body.
 ///
-/// The body must be a JSON object whose every field is known; the first
-/// rejection in a fixed order wins, so identical input always produces the
-/// identical error.
+/// Protocol compatibility policy (matching `/v1/messages`, `/v1/responses`,
+/// and standard OpenAI-compatible local servers):
+/// - Extract only the fields Genie actually consumes; never validate or reject
+///   fields Genie does not care about (no closed-world key allow-lists, no
+///   top-level `UNSUPPORTED_FIELDS` blacklists, no `#[serde(deny_unknown_fields)]`),
+///   and treat explicit `null` on optional fields identically to omission.
+/// - Leave prompt formatting and model-specific turn structure to the model's
+///   `chat_template.jinja` renderer.
 pub fn parse_chat_request(
     body: &[u8],
     served_model: &str,
@@ -176,21 +160,6 @@ pub fn parse_chat_request_for_format(
         ApiError::invalid_value("body", "the request body must be a JSON object".into())
     })?;
 
-    // Capability pass: explicitly reject unsupported output-contract fields
-    // while ignoring unknown extension fields and harmless metadata (matching
-    // `/v1/messages` and `/v1/responses`).
-    for (key, value) in object {
-        if value.is_null() {
-            continue;
-        }
-        if UNSUPPORTED_FIELDS.contains(&key.as_str()) {
-            return Err(ApiError::unsupported_parameter(
-                key,
-                format!("'{key}' is not supported by this server"),
-            ));
-        }
-    }
-
     let model = string_field(object.get("model"), "model")?;
     if model != served_model {
         return Err(ApiError::model_not_found(&model));
@@ -202,13 +171,13 @@ pub fn parse_chat_request_for_format(
     let messages = parse_messages(messages)?;
 
     let tools = match object.get("tools") {
-        None => Vec::new(),
+        None | Some(Value::Null) => Vec::new(),
         Some(value) => parse_tools(value)?,
     };
     // An unstated choice behaves like auto: the model may answer in prose
     // or call one of the tools it was offered, matching the engine default.
     let tool_choice = match object.get("tool_choice") {
-        None => ResolvedToolChoice::Auto,
+        None | Some(Value::Null) => ResolvedToolChoice::Auto,
         Some(value) => parse_tool_choice(value, &tools)?,
     };
 
@@ -251,26 +220,26 @@ pub fn parse_chat_request_for_format(
 
     let stop = parse_stop(object.get("stop"), limits)?;
     let seed = match object.get("seed") {
-        None => None,
+        None | Some(Value::Null) => None,
         Some(value) => Some(value.as_u64().ok_or_else(|| {
             ApiError::invalid_value("seed", "'seed' must be a non-negative integer".into())
         })?),
     };
     let stream = match object.get("stream") {
-        None => false,
+        None | Some(Value::Null) => false,
         Some(value) => value.as_bool().ok_or_else(|| {
             ApiError::invalid_value("stream", "'stream' must be a boolean".into())
         })?,
     };
     let stream_options = parse_stream_options(object.get("stream_options"))?;
     let ignore_eos =
-        parse_optional_bool(object.get("ignore_eos"), "ignore_eos", false)?.unwrap_or(false);
+        parse_optional_bool(object.get("ignore_eos"), "ignore_eos", true)?.unwrap_or(false);
     let top_enable_thinking =
-        parse_optional_bool(object.get("enable_thinking"), "enable_thinking", false)?;
+        parse_optional_bool(object.get("enable_thinking"), "enable_thinking", true)?;
     let thinking_budget =
-        parse_optional_non_negative_usize(object.get("thinking_budget"), "thinking_budget", false)?;
+        parse_optional_non_negative_usize(object.get("thinking_budget"), "thinking_budget", true)?;
     let top_preserve_thinking =
-        parse_optional_bool(object.get("preserve_thinking"), "preserve_thinking", false)?;
+        parse_optional_bool(object.get("preserve_thinking"), "preserve_thinking", true)?;
     let (kw_enable_thinking, kw_preserve_thinking) =
         parse_chat_template_kwargs(object.get("chat_template_kwargs"))?;
     let enable_thinking = merge_non_conflicting_bool(
@@ -324,7 +293,7 @@ pub fn parse_chat_request_for_format(
         (None, b) => b,
     };
     let banned_tokens = match object.get("banned_tokens") {
-        None => None,
+        None | Some(Value::Null) => None,
         Some(value) => {
             let list = value.as_array().ok_or_else(|| {
                 ApiError::invalid_value(
@@ -354,7 +323,7 @@ pub fn parse_chat_request_for_format(
         }
     };
     let suffix_repetition_length = match object.get("suffix_repetition_length") {
-        None => None,
+        None | Some(Value::Null) => None,
         Some(value) => Some(value.as_u64().ok_or_else(|| {
             ApiError::invalid_value(
                 "suffix_repetition_length",
@@ -372,13 +341,15 @@ pub fn parse_chat_request_for_format(
         })?),
     };
     if let Some(value) = object.get("n") {
-        let one = value.as_u64() == Some(1);
-        if !one {
-            return Err(ApiError::unsupported_parameter(
-                "n",
-                "'n' greater than 1 is not supported by this server; one choice is generated"
-                    .into(),
-            ));
+        if !value.is_null() {
+            let one = value.as_u64() == Some(1);
+            if !one {
+                return Err(ApiError::unsupported_parameter(
+                    "n",
+                    "'n' greater than 1 is not supported by this server; one choice is generated"
+                        .into(),
+                ));
+            }
         }
     }
 
@@ -417,6 +388,9 @@ fn parse_token_limit(
     let Some(value) = value else {
         return Ok(None);
     };
+    if value.is_null() {
+        return Ok(None);
+    }
     let number = value.as_u64().ok_or_else(|| {
         ApiError::invalid_value(field, format!("'{field}' must be a non-negative integer"))
     })?;
@@ -441,17 +415,19 @@ fn parse_stream_options(value: Option<&Value>) -> Result<Option<StreamOptions>, 
     let Some(value) = value else {
         return Ok(None);
     };
+    if value.is_null() {
+        return Ok(None);
+    }
     let object = value.as_object().ok_or_else(|| {
         ApiError::invalid_value(
             "stream_options",
             "'stream_options' must be an object".into(),
         )
     })?;
-    reject_undeclared(object.keys(), "stream_options.", &["include_usage"])?;
     let include_usage = parse_optional_bool(
         object.get("include_usage"),
         "stream_options.include_usage",
-        false,
+        true,
     )?;
     Ok(Some(StreamOptions { include_usage }))
 }
@@ -676,30 +652,38 @@ fn parse_messages(value: &Value) -> Result<Vec<ChatMessage>, ApiError> {
         })?;
         let role = parse_role(message.get("role"), index)?;
         let at = |field: &str| format!("messages[{index}].{field}");
-        for key in message.keys() {
-            let allowed: &[&str] = match role {
-                MessageRole::System | MessageRole::User => &["role", "content"],
-                MessageRole::Assistant => &["role", "content", "tool_calls", "reasoning_content"],
-                MessageRole::Tool => &["role", "content", "tool_call_id"],
-            };
-            if allowed.contains(&key.as_str()) {
+        for (key, value) in message {
+            if value.is_null() {
                 continue;
             }
-            let detail = if key == "tool_calls" || key == "function_call" {
-                format!(
+            let unsupported_detail = match key.as_str() {
+                "function_call" => Some(format!(
                     "{} is not supported; this server serves text chat with function tools only",
                     at(key)
-                )
-            } else if key == "reasoning_content" {
-                "reasoning_content is only accepted on assistant messages".to_string()
-            } else {
-                format!("{} is not supported by this server", at(key))
+                )),
+                "tool_calls" if role != MessageRole::Assistant => Some(format!(
+                    "{} is not supported; this server serves text chat with function tools only",
+                    at(key)
+                )),
+                "reasoning_content" if role != MessageRole::Assistant => {
+                    Some("reasoning_content is only accepted on assistant messages".to_string())
+                }
+                "tool_call_id" if role != MessageRole::Tool => {
+                    Some(format!("{} is only accepted on tool messages", at(key)))
+                }
+                "audio" => Some(format!("{} is not supported by this server", at(key))),
+                // Unknown client extension / metadata fields (e.g. `name`,
+                // `cache_control`, `startsNewUserRequest`) are ignored
+                // tolerantly, matching top-level request parsing.
+                _ => None,
             };
-            return Err(ApiError::unsupported_parameter(at(key), detail));
+            if let Some(detail) = unsupported_detail {
+                return Err(ApiError::unsupported_parameter(at(key), detail));
+            }
         }
         let reasoning_content = if role == MessageRole::Assistant {
             match message.get("reasoning_content") {
-                None => None,
+                None | Some(Value::Null) => None,
                 Some(value) => Some(
                     value
                         .as_str()
@@ -721,12 +705,6 @@ fn parse_messages(value: &Value) -> Result<Vec<ChatMessage>, ApiError> {
         } else {
             Vec::new()
         };
-        if role == MessageRole::Assistant && content_is_blank(&content) && tool_calls.is_empty() {
-            return Err(ApiError::invalid_value(
-                at("content"),
-                "an assistant message must have content or tool_calls".into(),
-            ));
-        }
         let tool_call_id = if role == MessageRole::Tool {
             let id = string_field(message.get("tool_call_id"), &at("tool_call_id"))?;
             if id.is_empty() {
@@ -735,14 +713,10 @@ fn parse_messages(value: &Value) -> Result<Vec<ChatMessage>, ApiError> {
                     "must not be empty".into(),
                 ));
             }
-            if !known_tool_call_ids.contains(&id) {
-                return Err(ApiError::invalid_value(
-                    at("tool_call_id"),
-                    format!(
-                        "'{id}' does not reference a tool_call from an earlier assistant message"
-                    ),
-                ));
-            }
+            // Do not reject when `id` is absent from `known_tool_call_ids`:
+            // coding agents that compact or slide conversation history can
+            // retain a recent tool result whose originating assistant call was
+            // trimmed out of the window.
             Some(id)
         } else {
             None
@@ -764,19 +738,19 @@ fn parse_role(value: Option<&Value>, index: usize) -> Result<MessageRole, ApiErr
         .and_then(|value| value.as_str())
         .ok_or_else(|| ApiError::invalid_value(&field, "must be a string".into()))?;
     match text {
-        "system" => Ok(MessageRole::System),
+        "system" | "developer" => Ok(MessageRole::System),
         "user" => Ok(MessageRole::User),
         "assistant" => Ok(MessageRole::Assistant),
         "tool" => Ok(MessageRole::Tool),
         other => Err(ApiError::invalid_value(
             &field,
-            format!("'{other}' is not supported; use system, user, assistant or tool"),
+            format!("'{other}' is not supported; use system, developer, user, assistant or tool"),
         )),
     }
 }
 
 /// Message content: a string for every role, with `null` allowed on an
-/// assistant message that carries tool calls instead, **or** an array of
+/// assistant or tool message, **or** an array of
 /// ordered text and visual parts when the request carries multimodal
 /// content. The array form supports `text` / `image_url` /
 /// `frame_sequence` parts (D3: the OpenAI multimodal wire shape, with a
@@ -795,11 +769,7 @@ fn parse_content(
     let field = format!("messages[{index}].content");
     match value {
         None | Some(Value::Null) => {
-            if role == MessageRole::Assistant {
-                // An assistant message with no body can be followed by
-                // tool calls. The structured form is "no parts"; the
-                // legacy check `content.is_empty()` still applies to
-                // this state.
+            if matches!(role, MessageRole::Assistant | MessageRole::Tool) {
                 Ok(Content::default())
             } else {
                 Err(ApiError::missing_parameter(&field))
@@ -861,7 +831,6 @@ fn parse_content_parts(
             })?;
         match kind {
             "text" => {
-                reject_undeclared(object.keys(), &at(""), &["type", "text"])?;
                 let text_field = at("text");
                 let text = object
                     .get("text")
@@ -880,7 +849,6 @@ fn parse_content_parts(
                 )));
             }
             "image_url" => {
-                reject_undeclared(object.keys(), &at(""), &["type", "image_url"])?;
                 if role != MessageRole::User {
                     return Err(ApiError::unsupported_parameter(
                         &type_field,
@@ -903,7 +871,6 @@ fn parse_content_parts(
                 }));
             }
             "frame_sequence" => {
-                reject_undeclared(object.keys(), &at(""), &["type", "frames"])?;
                 if role != MessageRole::User {
                     return Err(ApiError::unsupported_parameter(
                         &type_field,
@@ -933,24 +900,6 @@ fn parse_content_parts(
     Ok(Content::from_parts(out))
 }
 
-/// Reject any undeclared fields in a part object, by name, to keep
-/// the wire form a closed set. The `at` closure builds the `param` path
-/// the error message points at.
-fn reject_undeclared<'a, I>(keys: I, at: &str, allowed: &[&str]) -> Result<(), ApiError>
-where
-    I: IntoIterator<Item = &'a String>,
-{
-    for key in keys {
-        if !allowed.contains(&key.as_str()) {
-            return Err(ApiError::unsupported_parameter(
-                format!("{at}{key}"),
-                format!("{at}{key} is not supported by this server"),
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// Parse a single `image_url` object into a `VisualSource`. The
 /// `image_url_field` is the full path the error message points at
 /// (e.g. `messages[0].content[1].image_url.url`).
@@ -964,11 +913,6 @@ pub(crate) fn parse_image_url(
             format!("'{image_url_field}' must be an object"),
         )
     })?;
-    reject_undeclared(
-        object.keys(),
-        &format!("{image_url_field}."),
-        &["url", "detail"],
-    )?;
     if let Some(detail) = object.get("detail") {
         if !detail.is_null() {
             let detail_field = format!("{image_url_field}.detail");
@@ -1054,24 +998,6 @@ pub(crate) fn parse_image_url(
     }
 }
 
-/// True when a `Content` carries no prose and no visual. The legacy
-/// `content.is_empty()` check on the string form becomes "no parts,
-/// or every part is an empty text" on the structured form. A
-/// `Content::default()` (no parts) is the structured form of an
-/// assistant's `content: null` and the only way an assistant message
-/// fails this check.
-fn content_is_blank(content: &Content) -> bool {
-    if content.parts().is_empty() {
-        return true;
-    }
-    content.parts().iter().all(|part| match part {
-        ContentPart::Text(text) => text.as_str().is_empty(),
-        // A visual part is never "blank": even a single frame is a
-        // meaningful payload.
-        ContentPart::Visual(_) => false,
-    })
-}
-
 /// Parse the `frames` array of a `frame_sequence` part.
 fn parse_frame_sequence_frames(
     value: &Value,
@@ -1099,7 +1025,6 @@ fn parse_frame_sequence_frames(
         let object = frame
             .as_object()
             .ok_or_else(|| ApiError::invalid_value(at(""), "must be an object".into()))?;
-        reject_undeclared(object.keys(), &at(""), &["seconds", "image_url"])?;
         let seconds_field = at("seconds");
         let seconds_value = object
             .get("seconds")
@@ -1210,6 +1135,9 @@ fn parse_assistant_tool_calls(
     let Some(value) = value else {
         return Ok(Vec::new());
     };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
     let array = value.as_array().ok_or_else(|| {
         ApiError::invalid_value(
             format!("messages[{index}].tool_calls"),
@@ -1225,14 +1153,6 @@ fn parse_assistant_tool_calls(
                 "must be an object".into(),
             )
         })?;
-        for key in call.keys() {
-            if !matches!(key.as_str(), "id" | "type" | "function") {
-                return Err(ApiError::unsupported_parameter(
-                    at(key),
-                    format!("{} is not supported by this server", at(key)),
-                ));
-            }
-        }
         let id = string_field(call.get("id"), &at("id"))?;
         if id.is_empty() {
             return Err(ApiError::invalid_value(
@@ -1260,19 +1180,32 @@ fn parse_assistant_tool_calls(
                 "must not be empty".into(),
             ));
         }
-        let arguments_value = string_field(function.get("arguments"), &at("function.arguments"))?;
-        let arguments: Value = serde_json::from_str(&arguments_value).map_err(|error| {
-            ApiError::invalid_value(
-                at("function.arguments"),
-                format!("must be a JSON object encoded as a string: {error}"),
-            )
-        })?;
-        if !arguments.is_object() {
-            return Err(ApiError::invalid_value(
-                at("function.arguments"),
-                "must be a JSON object encoded as a string".into(),
-            ));
-        }
+        let arguments: Value = match function.get("arguments") {
+            None | Some(Value::Null) => Value::Object(Map::new()),
+            Some(Value::Object(map)) => Value::Object(map.clone()),
+            Some(Value::String(raw)) => {
+                if raw.trim().is_empty() {
+                    Value::Object(Map::new())
+                } else {
+                    match serde_json::from_str::<Value>(raw) {
+                        Ok(Value::Object(map)) => Value::Object(map),
+                        // History echoed back after a truncated or malformed
+                        // tool call must not permanently wedge the session.
+                        _ => {
+                            let mut wrapper = Map::new();
+                            wrapper.insert("_raw".into(), Value::String(raw.clone()));
+                            Value::Object(wrapper)
+                        }
+                    }
+                }
+            }
+            Some(_) => {
+                return Err(ApiError::invalid_value(
+                    at("function.arguments"),
+                    "must be a JSON object encoded as a string".into(),
+                ));
+            }
+        };
         if !known_ids.insert(id.clone()) {
             return Err(ApiError::invalid_value(
                 at("id"),
@@ -1312,14 +1245,9 @@ fn parse_tools(value: &Value) -> Result<Vec<ToolSpec>, ApiError> {
             .get("function")
             .and_then(|value| value.as_object())
             .ok_or_else(|| ApiError::missing_parameter(at("function")))?;
-        for key in function.keys() {
-            if !matches!(key.as_str(), "name" | "description" | "parameters") {
-                return Err(ApiError::unsupported_parameter(
-                    at(&format!("function.{key}")),
-                    format!("tools[{index}].function.{key} is not supported by this server"),
-                ));
-            }
-        }
+        // Tolerate harmless client/SDK metadata on function tool specs
+        // (such as `strict` or `cache_control`), matching the enclosing tool
+        // object and top-level request handling.
         let name = string_field(function.get("name"), &at("function.name"))?;
         if name.is_empty() {
             return Err(ApiError::invalid_value(
@@ -1334,7 +1262,7 @@ fn parse_tools(value: &Value) -> Result<Vec<ToolSpec>, ApiError> {
             ));
         }
         let description = match function.get("description") {
-            None => None,
+            None | Some(Value::Null) => None,
             Some(value) => Some(
                 value
                     .as_str()
@@ -1348,7 +1276,7 @@ fn parse_tools(value: &Value) -> Result<Vec<ToolSpec>, ApiError> {
             ),
         };
         let parameters = match function.get("parameters") {
-            None => None,
+            None | Some(Value::Null) => None,
             Some(value) => {
                 if !value.is_object() {
                     return Err(ApiError::invalid_value(
@@ -1434,6 +1362,9 @@ pub(crate) fn sampling_number(
     let Some(value) = object.get(field) else {
         return Ok(None);
     };
+    if value.is_null() {
+        return Ok(None);
+    }
     let number = value
         .as_f64()
         .ok_or_else(|| ApiError::invalid_value(field, format!("'{field}' must be a number")))?;
@@ -1463,6 +1394,9 @@ fn sampling_f32_above(
     let Some(value) = object.get(field) else {
         return Ok(None);
     };
+    if value.is_null() {
+        return Ok(None);
+    }
     let number = value
         .as_f64()
         .ok_or_else(|| ApiError::invalid_value(field, format!("'{field}' must be a number")))?;
@@ -1483,6 +1417,9 @@ pub(crate) fn integer_u32(
     let Some(value) = object.get(field) else {
         return Ok(None);
     };
+    if value.is_null() {
+        return Ok(None);
+    }
     let number = value.as_u64().ok_or_else(|| {
         ApiError::invalid_value(field, format!("'{field}' must be a non-negative integer"))
     })?;
@@ -1495,6 +1432,9 @@ pub(crate) fn parse_stop(value: Option<&Value>, limits: &Limits) -> Result<Vec<S
     let Some(value) = value else {
         return Ok(Vec::new());
     };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
     let list: Vec<String> = match value {
         Value::String(text) => vec![text.clone()],
         Value::Array(items) => {
@@ -1884,13 +1824,22 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_capabilities_are_rejected_by_name() {
-        for field in ["response_format", "logprobs", "logit_bias"] {
-            let body =
-                base_body().replace(r#""messages":"#, &format!(r#""{field}":{{}},"messages":"#));
-            let error = parse_error(&body);
-            assert_eq!(error.status, 400);
-            assert_eq!(error.code, "unsupported_parameter");
+    fn unimplemented_top_level_fields_are_ignored_tolerantly() {
+        for extra in [
+            r#""response_format":{"type":"text"}"#,
+            r#""logprobs":false"#,
+            r#""logit_bias":{}"#,
+            r#""modalities":["text"]"#,
+            r#""prediction":{"type":"content","content":"x"}"#,
+            r#""web_search_options":{}"#,
+            r#""best_of":1"#,
+            r#""echo":false"#,
+        ] {
+            let body = base_body().replace(r#""messages":"#, &format!(r#"{extra},"messages":"#));
+            let req = parse(&body).unwrap_or_else(|err| {
+                panic!("unimplemented field {extra} should be ignored: {err:?}")
+            });
+            assert_eq!(req.model, "m");
         }
     }
 
@@ -2077,12 +2026,12 @@ mod tests {
     }
 
     #[test]
-    fn array_content_part_with_undeclared_field_is_unsupported() {
-        let error = parse_error(
-            r#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hi","extra":"x"}]}]}"#,
-        );
-        assert_eq!(error.code, "unsupported_parameter");
-        assert_eq!(error.param.as_deref(), Some("messages[0].content[0].extra"),);
+    fn array_content_part_ignores_unknown_metadata_fields() {
+        let req = parse(
+            r#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hi","extra":"x","cache_control":{"type":"ephemeral"}}]}]}"#,
+        )
+        .expect("unknown extension fields inside content parts should be ignored tolerantly");
+        assert_eq!(req.messages[0].content, Content::text("hi"));
     }
 
     #[test]
@@ -2106,6 +2055,33 @@ mod tests {
         );
         let req = parse(&body).expect("unknown and harmless metadata fields should be ignored");
         assert_eq!(req.model, "m");
+    }
+
+    #[test]
+    fn message_and_tool_client_extension_fields_are_ignored_tolerantly() {
+        let body = r#"{
+            "model":"m",
+            "messages":[
+                {"role":"system","content":[{"type":"text","text":"sys","cache_control":{"type":"ephemeral"}}],"name":"sys_bot"},
+                {"role":"user","content":"hi","startsNewUserRequest":true,"cache_control":{"type":"ephemeral"}},
+                {"role":"assistant","content":null,"reasoning_content":null,"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read","arguments":"{}"}}]},
+                {"role":"tool","tool_call_id":"c1","name":"read","content":"ok"}
+            ],
+            "tools":[{"type":"function","cache_control":{"type":"ephemeral"},"function":{"name":"read","description":"read file","parameters":{"type":"object"},"strict":true}}]
+        }"#;
+        let req = parse(body).expect("client extension metadata on messages/tools should pass");
+        assert_eq!(req.messages.len(), 4);
+        assert_eq!(req.tools.len(), 1);
+
+        // Misplaced or unsupported semantic message fields remain rejected.
+        for bad in [
+            r#"{"model":"m","messages":[{"role":"user","content":"hi","function_call":{"name":"f"}}]}"#,
+            r#"{"model":"m","messages":[{"role":"user","content":"hi","tool_calls":[]}]}"#,
+            r#"{"model":"m","messages":[{"role":"user","content":"hi","tool_call_id":"c1"}]}"#,
+            r#"{"model":"m","messages":[{"role":"user","content":"hi","audio":{"id":"a1"}}]}"#,
+        ] {
+            assert_eq!(parse_error(bad).code, "unsupported_parameter", "case={bad}");
+        }
     }
 
     #[test]
@@ -2322,47 +2298,96 @@ mod tests {
     }
 
     #[test]
-    fn tool_results_must_reference_a_prior_call() {
+    fn tool_results_tolerate_pruned_history_and_reject_empty_id() {
         let orphan = r#"{"model":"m","messages":[
             {"role":"user","content":"hi"},
             {"role":"tool","tool_call_id":"call_missing","content":"20C"}]}"#;
-        let error = parse_error(orphan);
-        assert_eq!(error.param.as_deref(), Some("messages[1].tool_call_id"));
+        let req = parse(orphan).expect("pruned-history tool results should be tolerated");
+        assert_eq!(
+            req.messages[1].tool_call_id.as_deref(),
+            Some("call_missing")
+        );
+
+        let empty_id = r#"{"model":"m","messages":[
+            {"role":"user","content":"hi"},
+            {"role":"tool","tool_call_id":"","content":"20C"}]}"#;
+        assert_eq!(
+            parse_error(empty_id).param.as_deref(),
+            Some("messages[1].tool_call_id")
+        );
     }
 
     #[test]
-    fn tool_call_arguments_must_be_an_object_string() {
+    fn tool_call_arguments_tolerate_malformed_history_and_reject_wrong_json_type() {
         let number_arguments = r#"{"model":"m","messages":[
             {"role":"user","content":"hi"},
             {"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function",
              "function":{"name":"weather","arguments":"42"}}]}]}"#;
-        assert_eq!(
-            parse_error(number_arguments).param.as_deref(),
-            Some("messages[1].tool_calls[0].function.arguments")
-        );
+        let req =
+            parse(number_arguments).expect("non-object historical arguments should fall back");
+        assert_eq!(req.messages[1].tool_calls[0].arguments["_raw"], "42");
+
         let broken = r#"{"model":"m","messages":[
             {"role":"user","content":"hi"},
             {"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function",
              "function":{"name":"weather","arguments":"{city}"}}]}]}"#;
+        let req = parse(broken).expect("truncated historical arguments should fall back");
+        assert_eq!(req.messages[1].tool_calls[0].arguments["_raw"], "{city}");
+
+        let bad_type = r#"{"model":"m","messages":[
+            {"role":"user","content":"hi"},
+            {"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function",
+             "function":{"name":"weather","arguments":42}}]}]}"#;
         assert_eq!(
-            parse_error(broken).param.as_deref(),
+            parse_error(bad_type).param.as_deref(),
             Some("messages[1].tool_calls[0].function.arguments")
         );
     }
 
     #[test]
-    fn assistant_content_may_be_null_only_with_tool_calls() {
-        let bare_null = r#"{"model":"m","messages":[
-            {"role":"assistant","content":null}]}"#;
-        assert_eq!(
-            parse_error(bare_null).param.as_deref(),
-            Some("messages[0].content")
+    fn assistant_content_and_developer_role_and_null_optionals_are_tolerated() {
+        let body = r#"{
+            "model":"m",
+            "temperature":null,
+            "top_p":null,
+            "top_k":null,
+            "min_p":null,
+            "repetition_penalty":null,
+            "presence_penalty":null,
+            "frequency_penalty":null,
+            "max_tokens":null,
+            "max_completion_tokens":null,
+            "stop":null,
+            "seed":null,
+            "stream":null,
+            "stream_options":null,
+            "ignore_eos":null,
+            "enable_thinking":null,
+            "thinking_budget":null,
+            "preserve_thinking":null,
+            "chat_template_kwargs":null,
+            "banned_tokens":null,
+            "suffix_repetition_length":null,
+            "n":null,
+            "tools":null,
+            "tool_choice":null,
+            "messages":[
+                {"role":"developer","content":"be helpful"},
+                {"role":"user","content":"hi"},
+                {"role":"assistant","content":null,"reasoning_content":"partial thought"},
+                {"role":"assistant","content":null,"tool_calls":null}
+            ]
+        }"#;
+        let request = parse(body).expect(
+            "developer role, null optionals, and blank/reasoning-only assistant turns should pass",
         );
-        let with_calls = r#"{"model":"m","messages":[
-            {"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function",
-             "function":{"name":"f","arguments":"{}"}}]}]}"#;
-        let request = parse(with_calls).unwrap();
-        assert_eq!(request.messages[0].content, Content::default());
+        assert_eq!(request.messages[0].role, MessageRole::System);
+        assert_eq!(request.messages[2].content, Content::default());
+        assert_eq!(
+            request.messages[2].reasoning_content.as_deref(),
+            Some("partial thought")
+        );
+        assert_eq!(request.messages[3].content, Content::default());
     }
 
     #[test]
@@ -2705,12 +2730,12 @@ mod tests {
             assert_eq!(err.param.as_deref(), Some("thinking_budget"));
         }
 
-        // Unsupported key inside chat_template_kwargs rejects with 400.
-        let bad_kwarg = parse_error(
-            r#"{"model":"m","chat_template_kwargs":{"unknown_flag":true},"messages":[{"role":"user","content":"hi"}]}"#,
-        );
-        assert_eq!(bad_kwarg.status, 400);
-        assert_eq!(bad_kwarg.code, "unsupported_parameter");
+        // Unknown keys inside chat_template_kwargs are ignored tolerantly.
+        let extra_kwarg = parse(
+            r#"{"model":"m","chat_template_kwargs":{"enable_thinking":false,"unknown_flag":true},"messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .expect("unknown chat_template_kwargs keys should be ignored");
+        assert_eq!(extra_kwarg.enable_thinking, Some(false));
     }
 
     #[test]
@@ -2751,7 +2776,7 @@ mod tests {
             })
         );
 
-        for bad in ["null", "true", "[]", r#""include_usage""#, "42"] {
+        for bad in ["true", "[]", r#""include_usage""#, "42"] {
             let body = format!(
                 r#"{{"model":"m","stream_options":{bad},"messages":[{{"role":"user","content":"hi"}}]}}"#
             );
@@ -2771,14 +2796,15 @@ mod tests {
             Some("stream_options.include_usage")
         );
 
-        let unknown_nested = parse_error(
-            r#"{"model":"m","stream_options":{"unknown_key":true},"messages":[{"role":"user","content":"hi"}]}"#,
-        );
-        assert_eq!(unknown_nested.status, 400);
-        assert_eq!(unknown_nested.code, "unsupported_parameter");
+        let unknown_nested = parse(
+            r#"{"model":"m","stream_options":{"include_usage":true,"unknown_key":true},"messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .expect("unknown stream_options keys should be ignored tolerantly");
         assert_eq!(
-            unknown_nested.param.as_deref(),
-            Some("stream_options.unknown_key")
+            unknown_nested.stream_options,
+            Some(StreamOptions {
+                include_usage: Some(true)
+            })
         );
     }
 
@@ -2827,7 +2853,7 @@ mod tests {
         assert!(true_req.ignore_eos);
         assert!(true_req.into_generate().ignore_eos);
 
-        for bad in ["null", "1", "\"true\"", "{}"] {
+        for bad in ["1", "\"true\"", "{}"] {
             let body = format!(
                 r#"{{"model":"m","ignore_eos":{bad},"messages":[{{"role":"user","content":"hi"}}]}}"#
             );

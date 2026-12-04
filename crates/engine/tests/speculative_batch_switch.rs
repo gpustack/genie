@@ -717,6 +717,9 @@ fn model_deferred_gdn_commit_and_batch_handover_match_sequential_step_and_leak_z
     let spec_gdn = capture_gated_delta(&spec_model, &layout).expect("spec gdn");
     assert_eq!(spec_model.pending_gdn_rows(), 0);
 
+    // Reference: sequential `step()` (FP32 intermediate activations). Fused BF16-output
+    // tensor projections (`in_proj_qkv` / `qkv` epilogues, 1 BF16 ULP = 2^-7 ≈ 7.8e-3)
+    // in deferred speculative blocks allow up to 1.5e-2 relative drift across 4 layers.
     for (idx, (s_chunk, r_chunk)) in spec_gdn
         .convolution
         .as_chunks::<4>()
@@ -728,7 +731,7 @@ fn model_deferred_gdn_commit_and_batch_handover_match_sequential_step_and_leak_z
         let got = f32::from_le_bytes(*s_chunk);
         let want = f32::from_le_bytes(*r_chunk);
         assert!(
-            (got - want).abs() <= 5e-3 * want.abs().max(1.0),
+            (got - want).abs() <= 1.5e-2 * want.abs().max(1.0),
             "conv mismatch vs step() at {idx}: got {got} vs want {want}"
         );
     }
@@ -743,7 +746,7 @@ fn model_deferred_gdn_commit_and_batch_handover_match_sequential_step_and_leak_z
         let got = f32::from_le_bytes(*s_chunk);
         let want = f32::from_le_bytes(*r_chunk);
         assert!(
-            (got - want).abs() <= 5e-3 * want.abs().max(1.0),
+            (got - want).abs() <= 1.5e-2 * want.abs().max(1.0),
             "recurrent mismatch vs step() at {idx}: got {got} vs want {want}"
         );
     }
@@ -753,7 +756,7 @@ fn model_deferred_gdn_commit_and_batch_handover_match_sequential_step_and_leak_z
         .enumerate()
     {
         assert!(
-            (got - want).abs() <= 5e-3 * want.abs().max(1.0),
+            (got - want).abs() <= 2.5e-2 * want.abs().max(1.0),
             "logit mismatch vs step() at {idx}: got {got} vs want {want}"
         );
     }

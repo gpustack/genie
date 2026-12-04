@@ -731,6 +731,7 @@ impl Engine {
         let worker = std::thread::Builder::new()
             .name("genie-engine".to_string())
             .spawn(move || {
+                metal::os::set_current_thread_user_interactive_qos();
                 let resident = match load(&directory, &config) {
                     Ok(resident) => resident,
                     Err(error) => {

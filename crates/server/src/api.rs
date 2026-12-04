@@ -578,6 +578,7 @@ async fn start_generation(
             .any(|part| matches!(part, ContentPart::Visual(_)))
     });
 
+    let ignore_eos = params.ignore_eos;
     let cancel: CancelToken = Arc::new(AtomicBool::new(false));
     let submitted = {
         let engine = shared.engine.clone();
@@ -630,6 +631,7 @@ async fn start_generation(
             producer_shared,
             assembler,
             producer_timer,
+            ignore_eos,
         );
     });
 
@@ -793,6 +795,7 @@ enum ProducerEnd {
 /// the engine never keeps generating for a gone client. A send failure is
 /// the disconnect signal: the response stream has been dropped, which
 /// happens exactly when the client goes away.
+#[allow(clippy::too_many_arguments)]
 fn producer(
     job: &mut TimedJob,
     sender: &tokio::sync::mpsc::Sender<StreamItem>,
@@ -801,6 +804,7 @@ fn producer(
     shared: Arc<Shared>,
     mut assembler: Assembler,
     timer: Arc<RequestTimer>,
+    ignore_eos: bool,
 ) {
     let end = loop {
         if shared.shutdown.load(Ordering::SeqCst) {
@@ -811,7 +815,11 @@ fn producer(
             Ok(Some(crate::engine::StreamEvent::Delta(text))) => {
                 let events = match assembler.on_text(&text) {
                     Ok(events) => events,
-                    Err(failure) => break ProducerEnd::Failed(failure),
+                    Err(_) if ignore_eos => vec![OutEvent::Content(text)],
+                    Err(failure) => {
+                        cancel.store(true, Ordering::SeqCst);
+                        break ProducerEnd::Failed(failure);
+                    }
                 };
                 let mut disconnected = false;
                 for event in events {
@@ -828,6 +836,13 @@ fn producer(
             Ok(Some(crate::engine::StreamEvent::Finished { reason, usage })) => {
                 let (events, stop) = match assembler.finish(reason) {
                     Ok(result) => result,
+                    Err(_) if ignore_eos => (
+                        Vec::new(),
+                        match reason {
+                            crate::engine::FinishReason::Stop => CompletionStop::Stop,
+                            crate::engine::FinishReason::Length => CompletionStop::Length,
+                        },
+                    ),
                     Err(failure) => break ProducerEnd::Failed(failure),
                 };
                 let mut disconnected = false;

@@ -29,6 +29,11 @@ pub struct EngineOpenOptions {
     /// lock or the directory is unwritable) logs a warning and falls back to
     /// hot-only prefix caching instead of aborting startup.
     pub cold_dir_optional: bool,
+    /// Disable asynchronous CPU/GPU/ANE pipeline scheduling (`--no-async-schedule` /
+    /// `GENIE_NO_ASYNC_SCHEDULE=1`) and fall back to strict synchronous
+    /// step-by-step execution (disabling 1-step GPU lookahead and background
+    /// checkpoint overlap).
+    pub disable_async_schedule: bool,
 }
 
 impl EngineOpenOptions {
@@ -53,6 +58,12 @@ impl EngineOpenOptions {
     /// Return a copy configured with `optional` cold-tier fallback.
     pub fn with_cold_dir_optional(mut self, optional: bool) -> Self {
         self.cold_dir_optional = optional;
+        self
+    }
+
+    /// Return a copy configured with `disable_async_schedule`.
+    pub fn with_disable_async_schedule(mut self, disable: bool) -> Self {
+        self.disable_async_schedule = disable;
         self
     }
 }
@@ -151,6 +162,12 @@ pub struct SpeculativeConfig {
     pub enablement: spec::Enablement,
     /// The prompt-lookup fallback's window.
     pub lookup: spec::LookupWindow,
+    /// Trailing token window indexed by the online Suffix Automaton (`LookupIndex`)
+    /// for variable-length suffix lookup alongside the neural drafter.
+    ///
+    /// Defaults to [`spec::DEFAULT_LOOKUP_WINDOW_TOKENS`] (`131_072` / `128K` tokens).
+    /// Setting `0` completely disables suffix lookup with zero SAM allocation.
+    pub suffix_lookup_window: usize,
     /// How many proposals a walk must yield before its block is kept at all.
     pub min_proposals: usize,
     /// Optional upper bound on proposals verified per speculative round.
@@ -181,6 +198,7 @@ impl SpeculativeConfig {
             drafter: drafter.into(),
             enablement: spec::Enablement::Disabled,
             lookup: spec::LookupWindow::default(),
+            suffix_lookup_window: spec::DEFAULT_LOOKUP_WINDOW_TOKENS,
             min_proposals: 1,
             max_proposals: None,
             confidence_threshold: None,
@@ -206,6 +224,11 @@ impl SpeculativeConfig {
     /// The lookup window's back-search depth, in tokens.
     pub fn lookup_window(&self) -> usize {
         self.lookup.window
+    }
+
+    /// The online Suffix Automaton's trailing token window (`0` disables suffix lookup).
+    pub fn suffix_lookup_window(&self) -> usize {
+        self.suffix_lookup_window
     }
 
     /// The memory budget, as a plain option the policy can be built from.

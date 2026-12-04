@@ -170,7 +170,12 @@ pub fn leave_a_prefix_on_disk(root: &Root, namespace: &Namespace, tokens: &[u32]
             .expect("a legal configuration"),
     )
     .expect("opens");
-    let point = RestorePoint::new(namespace, tokens, &pages, Some(snapshot), 32, 32)
+    let cold_ns = crate::prefix_cache::cold_record_namespace(
+        namespace,
+        tokens,
+        cache::cold::MIN_RESTORE_TOKENS,
+    );
+    let point = RestorePoint::new(&cold_ns, tokens, &pages, Some(snapshot), 32, 32)
         .expect("a whole-page point");
     let reservation = tier.reserve(point.disk_demand()).expect("inside the quota");
     tier.submit(point, reservation, 0)

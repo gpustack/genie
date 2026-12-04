@@ -107,30 +107,24 @@ pub fn parse_chat_template_kwargs(
     let Some(value) = value else {
         return Ok((None, None));
     };
+    if value.is_null() {
+        return Ok((None, None));
+    }
     let object = value.as_object().ok_or_else(|| {
         ApiError::invalid_value(
             "chat_template_kwargs",
             "'chat_template_kwargs' must be an object".into(),
         )
     })?;
-    for key in object.keys() {
-        if !matches!(key.as_str(), "enable_thinking" | "preserve_thinking") {
-            let field = format!("chat_template_kwargs.{key}");
-            return Err(ApiError::unsupported_parameter(
-                field.clone(),
-                format!("'{field}' is not supported by this server"),
-            ));
-        }
-    }
     let enable_thinking = parse_optional_bool(
         object.get("enable_thinking"),
         "chat_template_kwargs.enable_thinking",
-        false,
+        true,
     )?;
     let preserve_thinking = parse_optional_bool(
         object.get("preserve_thinking"),
         "chat_template_kwargs.preserve_thinking",
-        false,
+        true,
     )?;
     Ok((enable_thinking, preserve_thinking))
 }

@@ -656,9 +656,9 @@ async fn invalid_requests_are_rejected_with_stable_errors() {
     let base = base_body();
     let cases: Vec<(String, &str, Option<String>)> = vec![
         (
-            base.replacen("{", "{\"response_format\": {},", 1),
+            base.replacen("{", "{\"n\": 2,", 1),
             "unsupported_parameter",
-            Some("response_format".into()),
+            Some("n".into()),
         ),
         (
             // Array content is now parsed (T13). A text part that
@@ -1220,6 +1220,57 @@ async fn a_malformed_block_fails_as_malformed_tool_call() {
     let (status, error) = post_json(addr, &body).await;
     assert_eq!(status, 500);
     assert_eq!(error["error"]["code"], "malformed_tool_call");
+    token.cancel();
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn ignore_eos_sse_survives_malformed_tool_block_and_emits_usage() {
+    let engine = FakeEngine::new();
+    engine.push_fixed(vec![
+        StreamEvent::Delta("prefix ".to_string()),
+        StreamEvent::Delta("<tool_call>\ngarbage</tool_call>\n".to_string()),
+        StreamEvent::Delta("trailing prose".to_string()),
+        StreamEvent::Finished {
+            reason: FinishReason::Length,
+            usage: Usage::new(10, 42),
+        },
+    ]);
+    let body = prose_body().replacen(
+        "{",
+        &format!(
+            "{{\"tools\": [{}],\"ignore_eos\":true,\"stream_options\":{{\"include_usage\":true}},",
+            weather_tool()
+        ),
+        1,
+    );
+    let (addr, token, handle) = spawn_server(engine, Limits::default()).await;
+    let mut stream = connect(addr).await;
+    stream
+        .write_all(post_bytes(&body, true).as_bytes())
+        .await
+        .unwrap();
+    let raw = read_until(&mut stream, "data: [DONE]\n\n").await;
+    let lines = data_lines(&raw);
+    assert_eq!(lines[lines.len() - 1], "[DONE]");
+    let chunks: Vec<Value> = lines[..lines.len() - 1]
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let content: String = chunks
+        .iter()
+        .filter_map(|chunk| chunk["choices"][0]["delta"]["content"].as_str())
+        .collect();
+    assert!(
+        content.contains("trailing prose"),
+        "stream must continue past malformed block when ignore_eos is set: {content}"
+    );
+    let usage_chunk = chunks
+        .iter()
+        .find(|chunk| !chunk["usage"].is_null())
+        .unwrap_or_else(|| panic!("missing final usage chunk: {raw}"));
+    assert_eq!(usage_chunk["usage"]["prompt_tokens"], 10);
+    assert_eq!(usage_chunk["usage"]["completion_tokens"], 42);
     token.cancel();
     handle.await.unwrap();
 }
@@ -2043,7 +2094,7 @@ async fn chat_stream_options_controls_final_usage_chunk_and_rejects_bad_shapes()
         );
     }
 
-    // 3. Invalid shapes return 400.
+    // 3. Invalid shapes for Genie-consumed fields return 400; unknown keys are ignored.
     for bad in [
         serde_json::json!({
             "model": MODEL,
@@ -2054,13 +2105,24 @@ async fn chat_stream_options_controls_final_usage_chunk_and_rejects_bad_shapes()
         serde_json::json!({
             "model": MODEL,
             "stream": true,
-            "stream_options": {"bogus": true},
+            "stream_options": {"include_usage": "yes"},
             "messages": [{"role": "user", "content": "hello"}]
         }),
     ] {
         let (status, body) = post_json(addr, &bad.to_string()).await;
         assert_eq!(status, 400, "body={body}");
     }
+
+    engine.push_fixed(hello_events());
+    let req_unknown = serde_json::json!({
+        "model": MODEL,
+        "stream": true,
+        "stream_options": {"bogus": true},
+        "messages": [{"role": "user", "content": "hello"}]
+    })
+    .to_string();
+    let (status, body) = post_json(addr, &req_unknown).await;
+    assert_eq!(status, 200, "body={body}");
 
     token.cancel();
     handle.await.unwrap();
