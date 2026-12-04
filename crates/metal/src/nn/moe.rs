@@ -9802,7 +9802,7 @@ mod tests {
         };
         let x_all = device.buffer_from_bytes(&f32_to_bytes(&x_host)).unwrap();
         let x_half_all = device.buffer(max_tokens * d * 2).unwrap();
-        {
+        if scratch.is_some() {
             let enc = device.encode().unwrap();
             encode_f32_to_f16(&enc, &x_all, &x_half_all, max_tokens, d).unwrap();
             enc.finish().unwrap();
