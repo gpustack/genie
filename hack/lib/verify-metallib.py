@@ -260,30 +260,44 @@ def parse_metallib_header(path):
     }
 
 
-def inspect_vtool_metal_versions(path):
-    """Return the set of (metal_major, metal_minor) reported by xcrun metal-vtool."""
-    probe = subprocess.run(
-        ["xcrun", "metal-vtool", "-show", str(path)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if probe.returncode != 0:
-        raise ValueError(
-            f"xcrun metal-vtool -show {path.name} failed (exit {probe.returncode}): "
-            f"{probe.stderr.strip()}"
-        )
+def inspect_metallib_metal_versions(path):
+    """Return the set of (metal_major, metal_minor) from MTLB function VERS tags.
+
+    Reading the binary MTLB function table directly is independent of
+    `metal-vtool` text output differences across Xcode versions.
+    """
+    data = Path(path).read_bytes()
+    if len(data) < 40 or data[:4] != b"MTLB":
+        raise ValueError(f"{path.name}: not a valid MTLB metallib")
+    _, fn_off, fn_sz = struct.unpack_from("<QQQ", data, 16)
+    end = fn_off + fn_sz
+    if fn_off < 40 or fn_sz < 4 or end > len(data):
+        raise ValueError(f"{path.name}: invalid MTLB function list range")
     versions = set()
-    cur_major = None
-    for line in probe.stdout.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("MetalMajorVersion "):
-            cur_major = int(stripped.split()[-1])
-        elif stripped.startswith("MetalMinorVersion ") and cur_major is not None:
-            versions.add((cur_major, int(stripped.split()[-1])))
-            cur_major = None
+    pos = fn_off + 4
+    while pos + 4 <= end:
+        entry_sz = struct.unpack_from("<I", data, pos)[0]
+        if entry_sz == 0:
+            break
+        cur = pos + 4
+        entry_end = min(pos + entry_sz, end)
+        while cur + 4 <= entry_end:
+            tag = data[cur : cur + 4]
+            cur += 4
+            if tag == b"ENDT":
+                break
+            if cur + 2 > entry_end:
+                break
+            tlen = struct.unpack_from("<H", data, cur)[0]
+            cur += 2
+            payload = data[cur : cur + tlen]
+            cur += tlen
+            if tag == b"VERS" and len(payload) >= 8:
+                _, _, metal_major, metal_minor = struct.unpack("<HHHH", payload[:8])
+                versions.add((metal_major, metal_minor))
+        pos += entry_sz
     if not versions:
-        raise ValueError(f"{path.name}: metal-vtool reported no Metal language versions")
+        raise ValueError(f"{path.name}: MTLB function table reported no Metal language versions")
     return versions
 
 
@@ -301,7 +315,7 @@ def check_library_target(path, expected):
             f"{path.name}: expected macOS {exp_major}.{exp_minor}, got "
             f"{header['platform_major']}.{header['platform_minor']}"
         )
-    versions = inspect_vtool_metal_versions(path)
+    versions = inspect_metallib_metal_versions(path)
     if versions != {exp_metal}:
         raise ValueError(
             f"{path.name}: expected Metal {exp_metal[0]}.{exp_metal[1]}, got {sorted(versions)}"

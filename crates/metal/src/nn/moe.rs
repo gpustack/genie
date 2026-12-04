@@ -9590,6 +9590,9 @@ mod tests {
         const UNALIGNED_OFFSET: usize = 9;
 
         let mut kernels = required_loop_ops_kernels();
+        if !kernels.contains(&crate::nn::F32_TO_F16_KERNEL) {
+            kernels.push(crate::nn::F32_TO_F16_KERNEL);
+        }
         for &k in crate::metallib::MOE_SPLIT_GROUPED_KERNELS {
             if !kernels.contains(&k) {
                 kernels.push(k);
