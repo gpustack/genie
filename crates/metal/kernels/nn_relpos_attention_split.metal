@@ -1031,6 +1031,11 @@ inline void attn_relpos_paged_int8_tensor_gqa_split_hd128_impl(
             auto dev_v = tensor(v_dev, extents<int, int(D), int(N)>{}, array<int, 2>{1, int(kv_dim)});
             pv32.run(pt_band, dev_v, out_acc);
         }
+        // Barrier #3 (!REL_T16): drain `pv32` across warps before the next page's
+        // cross-warp `kv_scales_sh` / `rel_proj_sh` stores (`REL_T16` uses per-warp staging).
+        if constexpr (!REL_T16) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
     // Coalesced hardware cooperative epilogue via `sh.u.out_tile[16, 128]` (unioned with `sh.u.work`).
