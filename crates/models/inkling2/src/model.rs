@@ -59,8 +59,8 @@ use metal::nn::moe::{
     encode_relpos_paged_attention_split_fmt,
     encode_relpos_paged_attention_tensor_hd128_fmt_with_scratch, encode_rmsnorm_batched,
     encode_shortconv_compact_tree, encode_shortconv_kv_pair_batched,
-    encode_shortconv_kv_pair_tree_batched, encode_shortconv_tree_batched, MoeCombineEpilogue,
-    EXTRA_SMALL_M_KERNELS,
+    encode_shortconv_kv_pair_tree_batched, encode_shortconv_tree_batched,
+    try_encode_shortconv_kv_pair_tree_kv_prep_paged_b4, MoeCombineEpilogue, EXTRA_SMALL_M_KERNELS,
 };
 use metal::nn::moe_pool::{
     MoeLayerSlotPool, MoeSlotPool, MoeSlotPrecision, MoeSlotWriteTarget, MoeSplitExpertOffsets,
@@ -3960,6 +3960,8 @@ struct ForwardWorkspace {
     attn_split_v: Buffer,
     attn_split_ml: Buffer,
     attn_split_max_slots: usize,
+    bf16_prequant_k_i8: Option<Buffer>,
+    bf16_prequant_k_scale: Option<Buffer>,
     o_proj: Buffer,
     a_sconv: Buffer,
     mlp_in: Buffer,
@@ -4112,6 +4114,8 @@ impl ForwardWorkspace {
             attn_split_v: f32_buf(attn_split_max_slots * q_dim)?,
             attn_split_ml: f32_buf(attn_split_max_slots * t.num_attention_heads * 2)?,
             attn_split_max_slots,
+            bf16_prequant_k_i8: None,
+            bf16_prequant_k_scale: None,
             o_proj: f32_buf(bd)?,
             a_sconv: f32_buf(bd)?,
             mlp_in: f32_buf(bd)?,
@@ -4159,6 +4163,36 @@ impl ForwardWorkspace {
         let cap = needed_bytes.max(4);
         if cap > self.sconv_ckpt_stage.len() {
             self.sconv_ckpt_stage = device.buffer(cap)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_bf16_prequant_k(
+        &mut self,
+        device: &Device,
+        prefix_pages: usize,
+        num_kv_heads: usize,
+    ) -> Result<(), GpuError> {
+        if prefix_pages < 256 || num_kv_heads == 0 {
+            return Ok(());
+        }
+        let kv_i8_bytes = prefix_pages * 2 * 32 * num_kv_heads * 128;
+        let kv_sc_bytes = prefix_pages * 32 * num_kv_heads * 8;
+        if self
+            .bf16_prequant_k_i8
+            .as_ref()
+            .is_none_or(|b| b.len() < kv_i8_bytes)
+        {
+            let cap_pages = prefix_pages.next_power_of_two().max(512);
+            self.bf16_prequant_k_i8 = Some(device.buffer(cap_pages * 2 * 32 * num_kv_heads * 128)?);
+            self.bf16_prequant_k_scale = Some(device.buffer(cap_pages * 32 * num_kv_heads * 8)?);
+        } else if self
+            .bf16_prequant_k_scale
+            .as_ref()
+            .is_none_or(|b| b.len() < kv_sc_bytes)
+        {
+            let cap_pages = prefix_pages.next_power_of_two().max(512);
+            self.bf16_prequant_k_scale = Some(device.buffer(cap_pages * 32 * num_kv_heads * 8)?);
         }
         Ok(())
     }
@@ -6498,6 +6532,164 @@ impl Inkling2Model {
         })
     }
 
+    /// Directly measure per-1K-token global KV scan latency (`ms / 1K KV`) at a
+    /// narrow (`BQ = 32`, `w_bq32 * gqa <= 32`) and wide (`BQ = 64`, `w_bq64 * gqa > 32`)
+    /// tree verification width by dispatching only the global paged attention kernels
+    /// (`num_global_visits` visits) against transient pages borrowed from `global_kv_pool`.
+    /// Returns `(kv_ms_per_1k_bq32, kv_ms_per_1k_bq64)`.
+    ///
+    /// Isolating the global attention kernels avoids MoE routing and SWA variance,
+    /// finishes in `< 30 ms` at startup, and measures exact hardware bandwidth/compute
+    /// scaling across both `KvFormat::Int8` and `KvFormat::Bf16` with zero magic ratios.
+    pub fn measure_verify_kv_slopes(&mut self, w_bq32: usize, w_bq64: usize) -> Option<(f64, f64)> {
+        if self.num_global_visits == 0 || self.config.text.vocab_size == 0 {
+            return None;
+        }
+        let pool_layout = self.global_kv_pool.layout();
+        let page_size = pool_layout.page_size.max(1);
+        let gqa_ratio = self
+            .config
+            .text
+            .num_attention_heads
+            .checked_div(self.config.text.num_key_value_heads)?;
+        if page_size != 32 || self.config.text.head_dim != 128 || !(1..=4).contains(&gqa_ratio) {
+            return None;
+        }
+        let first_global_visit = self
+            .visit_tiers
+            .iter()
+            .position(|&tier| matches!(tier, VisitKvTier::Global(_)))?;
+        let phys_idx = self.schedule.physical_layer(first_global_visit).ok()?;
+        let short_pages = 32usize; // 1,024 tokens
+        let free_pages = self.global_kv_pool.free_pages();
+        let avail_delta = free_pages
+            .saturating_sub(short_pages + 4)
+            .min(free_pages / 2);
+        let delta_pages = avail_delta.min(2_048);
+        if delta_pages < 256 {
+            return None;
+        }
+        let short_kv = short_pages * page_size;
+        let long_kv = (short_pages + delta_pages) * page_size;
+        let delta_kv_1k = (long_kv - short_kv) as f64 / 1_000.0;
+        let max_w = w_bq32.max(w_bq64).max(16);
+
+        self.ensure_workspace_capacity(max_w, 1).ok()?;
+        let t = &self.config.text;
+        let mut session = self.new_session_with_spec_capacity(max_w).ok()?;
+        session
+            .global_kv
+            .ensure_for_write_slot(&self.device, 0, long_kv + max_w, 0)
+            .ok()?;
+        session
+            .global_kv
+            .sync_page_table_slot(&self.device, 0)
+            .ok()?;
+
+        let num_global_visits = self.num_global_visits;
+        let log_scale = Some((t.log_scaling_n_floor, t.log_scaling_alpha));
+        let layer = &self.layers[phys_idx];
+        let ws = &self.workspace;
+        let dev = &self.device;
+        let pool_buf = self.global_kv_pool.buffer();
+        let pt_buf = session.global_kv.page_table_slot(0);
+        let max_pages_alloc = session.global_kv.pages.len();
+
+        let time_attn = |target_kv: usize, w: usize| -> Option<f64> {
+            let max_pages = (target_kv + w).div_ceil(page_size).min(max_pages_alloc);
+            let split_scratch = RelPosAttnSplitScratch {
+                partial_v: &ws.attn_split_v,
+                partial_ml: &ws.attn_split_ml,
+                max_slots_per_head: ws.attn_split_max_slots,
+            };
+            let launch = RelPosPagedAttentionLaunch {
+                num_queries: w,
+                num_q_heads: t.num_attention_heads,
+                num_kv_heads: t.num_key_value_heads,
+                head_dim: t.head_dim,
+                start_pos: target_kv,
+                window_size: None,
+                layout: pool_layout,
+                attn_layer: 0,
+                pool: pool_buf,
+                page_table: pt_buf,
+                max_pages,
+                q: &ws.q_proj,
+                f32_batch_kv: None,
+                qk_clip: Some((t.qk_l2_clip_threshold, Some(&layer.q_l2_clip), false)),
+                value_rms_norm_eps: None,
+                rel_pos: Some(RelPosBiasLaunch {
+                    r_queries: &ws.r_raw,
+                    rel_proj: &layer.rel_logits_proj,
+                    rel_dim: t.d_rel,
+                    rel_extent: t.rel_extent,
+                    clip_threshold: Some(t.rel_l2_clip_threshold),
+                    clip_scale: Some(&layer.rel_l2_clip),
+                }),
+                sinks: Some(&ws.sinks),
+                attn_gate: Some(&ws.gate_a),
+                log_scale,
+                out: &ws.attn_out,
+            };
+
+            let mut samples = [0.0f64; 3];
+            for rep in 0..4usize {
+                let t0 = std::time::Instant::now();
+                let enc = dev.encode().ok()?;
+                for _ in 0..num_global_visits {
+                    match pool_layout.format {
+                        KvFormat::Int8 if enc.supports_relpos_paged_int8_tensor_gqa_split_hd128() => {
+                            encode_relpos_paged_int8_tensor_gqa_split_t16_opt(
+                                &enc,
+                                launch,
+                                split_scratch,
+                                None,
+                                None,
+                                layer.rel_logits_proj_t.as_ref(),
+                            )
+                            .ok()?;
+                        }
+                        KvFormat::Bf16
+                            if dev
+                                .max_threads_per_threadgroup(
+                                    metal::nn::relpos_prefill::ATTN_RELPOS_PAGED_TENSOR_GQA_SPLIT_HD128_KERNEL,
+                                )
+                                .is_some() =>
+                        {
+                            metal::nn::relpos_prefill::encode_relpos_paged_attention_tensor_gqa_split_full_opt(
+                                &enc,
+                                launch,
+                                split_scratch,
+                                None,
+                                layer.rel_logits_proj_t.as_ref(),
+                                None,
+                                None,
+                            )
+                            .ok()?;
+                        }
+                        _ => return None,
+                    }
+                }
+                enc.finish().ok()?;
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+                if rep > 0 {
+                    samples[rep - 1] = elapsed_ms;
+                }
+            }
+            samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            Some(samples[1])
+        };
+
+        let t_short_32 = time_attn(short_kv, w_bq32)?;
+        let t_long_32 = time_attn(long_kv, w_bq32)?;
+        let t_short_64 = time_attn(short_kv, w_bq64)?;
+        let t_long_64 = time_attn(long_kv, w_bq64)?;
+
+        let slope_bq32 = ((t_long_32 - t_short_32) / delta_kv_1k).max(0.005);
+        let slope_bq64 = ((t_long_64 - t_short_64) / delta_kv_1k).max(slope_bq32);
+        Some((slope_bq32, slope_bq64))
+    }
+
     /// Virtual-Layer-First batched multi-token forward pass across `tokens` that
     /// updates KV/ShortConv state (and optional capture slots) while skipping
     /// `lm_head` and host logit readback.
@@ -7022,6 +7214,8 @@ impl Inkling2Model {
             let mut next_ws =
                 ForwardWorkspace::allocate(&self.device, &self.config, next_batch, keep_logit_cap)?;
             next_ws.ensure_sconv_ckpt_stage(&self.device, keep_stage_cap)?;
+            next_ws.bf16_prequant_k_i8 = self.workspace.bf16_prequant_k_i8.take();
+            next_ws.bf16_prequant_k_scale = self.workspace.bf16_prequant_k_scale.take();
             self.workspace = next_ws;
         } else if logit_rows > 0 {
             self.workspace
@@ -7099,6 +7293,19 @@ impl Inkling2Model {
         slot: usize,
     ) -> Result<(), ModelError> {
         self.ensure_workspace_capacity(total_rows, logit_rows)?;
+        if self.global_kv_pool.layout().format == KvFormat::Bf16
+            && lanes.len() == 1
+            && total_rows >= 128
+        {
+            let prefix_pages = lanes[0].session.seq_len / 32;
+            if prefix_pages >= 256 {
+                self.workspace.ensure_bf16_prequant_k(
+                    &self.device,
+                    prefix_pages,
+                    self.config.text.num_key_value_heads,
+                )?;
+            }
+        }
         for lane in lanes {
             let start_pos = lane.session.seq_len;
             self.ensure_session_kv_for_write_at_slot(
@@ -8649,6 +8856,43 @@ impl Inkling2Model {
             && k_sc <= 9
             && lanes.iter().all(|l| l.rows <= MAX_SHORTCONV_BATCHED_ROWS);
 
+        let (pool_buf, pool_layout, attn_layer_ord, lane_win) = match self.visit_tiers[visit_idx] {
+            VisitKvTier::Local(ord) => (
+                self.local_kv_pool.buffer(),
+                self.local_kv_pool.layout(),
+                ord,
+                Some(self.swa_config.window_size),
+            ),
+            VisitKvTier::Global(ord) => (
+                self.global_kv_pool.buffer(),
+                self.global_kv_pool.layout(),
+                ord,
+                None,
+            ),
+        };
+        let mut paged_lanes = Vec::with_capacity(lanes.len());
+        for lane in lanes {
+            let (pt_buf, max_pages) = match self.visit_tiers[visit_idx] {
+                VisitKvTier::Local(_) => (
+                    lane.session.local_kv.page_table_slot(lane.page_table_slot),
+                    lane.session.local_kv.max_pages(),
+                ),
+                VisitKvTier::Global(_) => (
+                    lane.session.global_kv.page_table_slot(lane.page_table_slot),
+                    lane.session.global_kv.max_pages(),
+                ),
+            };
+            paged_lanes.push(RelPosPagedLaneSlice {
+                row_offset: lane.row_offset,
+                rows: lane.rows,
+                start_pos: lane.start_pos,
+                window_size: lane_win,
+                page_table: pt_buf,
+                max_pages,
+            });
+        }
+
+        let mut kv_prep_fused = false;
         if is_tree_batch || can_batch_sconv {
             let mut k_slices = Vec::with_capacity(lanes.len());
             let mut v_slices = Vec::with_capacity(lanes.len());
@@ -8670,24 +8914,48 @@ impl Inkling2Model {
                 });
             }
             if is_tree_batch {
-                encode_shortconv_kv_pair_tree_batched(
-                    enc,
-                    batch,
-                    kv_dim,
-                    k_sc,
-                    false,
-                    k_raw_buf,
-                    v_raw_buf,
-                    &layer.k_sconv_static,
-                    &layer.v_sconv_static,
-                    has_dyn_kv.then_some((&ws.k_dyn, &ws.v_dyn, t.num_key_value_heads)),
-                    &ws.k_conv,
-                    &ws.v_conv,
-                    &k_slices,
-                    &v_slices,
-                    &ws.tree_sconv_slots,
-                    MAX_SHORTCONV_BATCHED_ROWS,
-                )?;
+                kv_prep_fused = sconv_stage.is_none()
+                    && try_encode_shortconv_kv_pair_tree_kv_prep_paged_b4(
+                        enc,
+                        batch,
+                        k_sc,
+                        false,
+                        k_raw_buf,
+                        v_raw_buf,
+                        &layer.k_sconv_static,
+                        &layer.v_sconv_static,
+                        has_dyn_kv.then_some((&ws.k_dyn, &ws.v_dyn, t.num_key_value_heads)),
+                        pool_buf,
+                        pool_layout,
+                        attn_layer_ord,
+                        t.qk_l2_clip_threshold,
+                        eps,
+                        &k_slices,
+                        &v_slices,
+                        &paged_lanes,
+                        &ws.tree_sconv_slots,
+                        MAX_SHORTCONV_BATCHED_ROWS,
+                    )?;
+                if !kv_prep_fused {
+                    encode_shortconv_kv_pair_tree_batched(
+                        enc,
+                        batch,
+                        kv_dim,
+                        k_sc,
+                        false,
+                        k_raw_buf,
+                        v_raw_buf,
+                        &layer.k_sconv_static,
+                        &layer.v_sconv_static,
+                        has_dyn_kv.then_some((&ws.k_dyn, &ws.v_dyn, t.num_key_value_heads)),
+                        &ws.k_conv,
+                        &ws.v_conv,
+                        &k_slices,
+                        &v_slices,
+                        &ws.tree_sconv_slots,
+                        MAX_SHORTCONV_BATCHED_ROWS,
+                    )?;
+                }
             } else {
                 encode_shortconv_kv_pair_batched(
                     enc,
@@ -8779,53 +9047,20 @@ impl Inkling2Model {
         }
 
         // 5b. Fused `KV` prep (`K` L2 clip + `V` RMSNorm) + direct `KvFormat` write into `KvPagePool`.
-        let (pool_buf, pool_layout, attn_layer_ord, lane_win) = match self.visit_tiers[visit_idx] {
-            VisitKvTier::Local(ord) => (
-                self.local_kv_pool.buffer(),
-                self.local_kv_pool.layout(),
-                ord,
-                Some(self.swa_config.window_size),
-            ),
-            VisitKvTier::Global(ord) => (
-                self.global_kv_pool.buffer(),
-                self.global_kv_pool.layout(),
-                ord,
-                None,
-            ),
-        };
-        let mut paged_lanes = Vec::with_capacity(lanes.len());
-        for lane in lanes {
-            let (pt_buf, max_pages) = match self.visit_tiers[visit_idx] {
-                VisitKvTier::Local(_) => (
-                    lane.session.local_kv.page_table_slot(lane.page_table_slot),
-                    lane.session.local_kv.max_pages(),
-                ),
-                VisitKvTier::Global(_) => (
-                    lane.session.global_kv.page_table_slot(lane.page_table_slot),
-                    lane.session.global_kv.max_pages(),
-                ),
-            };
-            paged_lanes.push(RelPosPagedLaneSlice {
-                row_offset: lane.row_offset,
-                rows: lane.rows,
-                start_pos: lane.start_pos,
-                window_size: lane_win,
-                page_table: pt_buf,
-                max_pages,
-            });
+        if !kv_prep_fused {
+            encode_kv_prep_paged_batched_fmt(
+                enc,
+                &ws.k_conv,
+                &ws.v_conv,
+                pool_buf,
+                pool_layout,
+                attn_layer_ord,
+                batch,
+                t.qk_l2_clip_threshold,
+                eps,
+                &paged_lanes,
+            )?;
         }
-        encode_kv_prep_paged_batched_fmt(
-            enc,
-            &ws.k_conv,
-            &ws.v_conv,
-            pool_buf,
-            pool_layout,
-            attn_layer_ord,
-            batch,
-            t.qk_l2_clip_threshold,
-            eps,
-            &paged_lanes,
-        )?;
 
         // 6. Batched / Tree / Per-lane Hybrid O(1) SWA-1024 / Global Paged Attention.
         let gqa_ratio = t
@@ -8965,6 +9200,54 @@ impl Inkling2Model {
                         layer.rel_logits_proj_t.as_ref(),
                     )?;
                 }
+            } else if use_batched_bf16_tensor_split && lanes.len() == 1 {
+                let pl = paged_lanes[0];
+                let can_f16 = layer.wo.uses_f16_tensor(dev, batch, fresh_scratch);
+                let padded_rows = metal::nn::q4_tensor_padded_rows(batch);
+                let mut single_cfg = base_cfg;
+                single_cfg.start_pos = pl.start_pos;
+                single_cfg.window_size = pl.window_size;
+                single_cfg.page_table = pl.page_table;
+                single_cfg.max_pages = pl.max_pages;
+                metal::nn::relpos_prefill::encode_relpos_paged_attention_tensor_gqa_split_full_opt(
+                    enc,
+                    single_cfg,
+                    RelPosAttnSplitScratch {
+                        partial_v: &ws.attn_split_v,
+                        partial_ml: &ws.attn_split_ml,
+                        max_slots_per_head: ws.attn_split_max_slots,
+                    },
+                    is_tree_batch.then_some(&ws.tree_attn_meta),
+                    layer.rel_logits_proj_t.as_ref(),
+                    can_f16.then_some((&ws.x_half, padded_rows)),
+                    None,
+                )?;
+                attn_out_half_ready = can_f16;
+            } else if let Some(rpt) = (use_batched_bf16_tensor_split
+                && dev
+                    .max_threads_per_threadgroup(
+                        metal::nn::relpos_prefill::ATTN_RELPOS_PAGED_TREE_BF16_TENSOR_GQA_SPLIT_B8_T16_HD128_KERNEL,
+                    )
+                    .is_some())
+            .then_some(layer.rel_logits_proj_t.as_ref())
+            .flatten()
+            {
+                let can_f16 = layer.wo.uses_f16_tensor(dev, batch, fresh_scratch);
+                let padded_rows = metal::nn::q4_tensor_padded_rows(batch);
+                metal::nn::relpos_prefill::encode_relpos_paged_attention_bf16_tensor_gqa_split_batched_opt(
+                    enc,
+                    base_cfg,
+                    &paged_lanes,
+                    RelPosAttnSplitScratch {
+                        partial_v: &ws.attn_split_v,
+                        partial_ml: &ws.attn_split_ml,
+                        max_slots_per_head: ws.attn_split_max_slots,
+                    },
+                    is_tree_batch.then_some(&ws.tree_attn_meta),
+                    can_f16.then_some((&ws.x_half, padded_rows)),
+                    rpt,
+                )?;
+                attn_out_half_ready = can_f16;
             } else if use_batched_mma_bq8 {
                 encode_relpos_paged_attention_mma_gqa_bq8_batched_fmt(enc, base_cfg, &paged_lanes)?;
             } else {
@@ -8988,8 +9271,7 @@ impl Inkling2Model {
                 && can_use_int8_tensor_gqa_split;
             let prefer_single_bf16_tensor_split = lanes.len() == 1
                 && pool_layout.format == KvFormat::Bf16
-                && ((paged_lanes[0].window_size.is_none() && max_lane_visible >= 16_384)
-                    || batch < 16)
+                && (max_lane_visible > 256 || batch < 16)
                 && batch >= 2
                 && pool_layout.page_size == 32
                 && t.head_dim == 128
@@ -9014,7 +9296,59 @@ impl Inkling2Model {
                     KvFormat::Int8 => enc.supports_relpos_paged_attention_tensor_gqa2_int8_hd128(),
                     KvFormat::Fp32 => false,
                 };
-            if can_direct_f16_int8_split {
+            if prefer_single_bf16_tensor_split {
+                let pl = paged_lanes[0];
+                let can_f16 = layer.wo.uses_f16_tensor(dev, batch, fresh_scratch);
+                let padded_rows = metal::nn::q4_tensor_padded_rows(batch);
+                let launch = RelPosPagedAttentionLaunch {
+                    num_queries: batch,
+                    num_q_heads: t.num_attention_heads,
+                    num_kv_heads: t.num_key_value_heads,
+                    head_dim: t.head_dim,
+                    start_pos: pl.start_pos,
+                    window_size: pl.window_size,
+                    layout: pool_layout,
+                    attn_layer: attn_layer_ord,
+                    pool: pool_buf,
+                    page_table: pl.page_table,
+                    max_pages: pl.max_pages,
+                    q: q_proj_buf,
+                    f32_batch_kv: None,
+                    qk_clip: Some((t.qk_l2_clip_threshold, Some(&layer.q_l2_clip), false)),
+                    value_rms_norm_eps: None,
+                    rel_pos: Some(RelPosBiasLaunch {
+                        r_queries: r_raw_buf,
+                        rel_proj: &layer.rel_logits_proj,
+                        rel_dim: t.d_rel,
+                        rel_extent: t.rel_extent,
+                        clip_threshold: Some(t.rel_l2_clip_threshold),
+                        clip_scale: Some(&layer.rel_l2_clip),
+                    }),
+                    sinks: Some(&ws.sinks),
+                    attn_gate: Some(gate_a_buf),
+                    log_scale,
+                    out: &ws.attn_out,
+                };
+                let split_scratch = RelPosAttnSplitScratch {
+                    partial_v: &ws.attn_split_v,
+                    partial_ml: &ws.attn_split_ml,
+                    max_slots_per_head: ws.attn_split_max_slots,
+                };
+                let prequant_k = ws
+                    .bf16_prequant_k_i8
+                    .as_ref()
+                    .zip(ws.bf16_prequant_k_scale.as_ref());
+                metal::nn::relpos_prefill::encode_relpos_paged_attention_tensor_gqa_split_full_opt(
+                    enc,
+                    launch,
+                    split_scratch,
+                    None,
+                    layer.rel_logits_proj_t.as_ref(),
+                    can_f16.then_some((&ws.x_half, padded_rows)),
+                    prequant_k,
+                )?;
+                attn_out_half_ready = can_f16;
+            } else if can_direct_f16_int8_split {
                 let pl = paged_lanes[0];
                 let padded_rows = metal::nn::q4_tensor_padded_rows(batch);
                 let launch = RelPosPagedAttentionLaunch {

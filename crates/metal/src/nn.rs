@@ -837,6 +837,9 @@ pub struct Device {
     overrides: KernelOverrides,
     /// Resident buffer registry and optional background GPU keep-alive thread.
     keepalive: keepalive::KeepAliveController,
+    /// Lazily allocated Split-KV scratch `(partial_v, partial_ml)` for Metal 4
+    /// `dflash_draft_attention_bf16_tensor_gqa4_split_hd128`.
+    draft_attn_split_scratch: std::sync::OnceLock<(Buffer, Buffer)>,
 }
 
 #[cfg(feature = "acceptance")]
@@ -1053,10 +1056,19 @@ impl Device {
                 relpos_prefill::ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_HD128_KERNEL,
                 relpos_prefill::ATTN_RELPOS_PAGED_TREE_BF16_TENSOR_GQA64_SPLIT_HD128_KERNEL,
                 relpos_prefill::ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_PREFIX_HD128_KERNEL,
+                relpos_prefill::ATTN_RELPOS_PAGED_BF16_TENSOR_GQA128_SPLIT_PREFIX_HD128_KERNEL,
                 relpos_prefill::ATTN_RELPOS_PAGED_TENSOR_GQA_SPLIT_T16_HD128_KERNEL,
                 relpos_prefill::ATTN_RELPOS_PAGED_TREE_TENSOR_GQA_SPLIT_T16_HD128_KERNEL,
                 relpos_prefill::ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_T16_HD128_KERNEL,
                 relpos_prefill::ATTN_RELPOS_PAGED_TREE_BF16_TENSOR_GQA64_SPLIT_T16_HD128_KERNEL,
+                relpos_prefill::ATTN_RELPOS_PAGED_BF16_TENSOR_GQA_SPLIT_B8_T16_HD128_KERNEL,
+                relpos_prefill::ATTN_RELPOS_PAGED_TREE_BF16_TENSOR_GQA_SPLIT_B8_T16_HD128_KERNEL,
+                relpos_prefill::ATTN_RELPOS_PAGED_BF16_TENSOR_GQA_SPLIT_PREFIX_B8_HD128_KERNEL,
+                relpos_prefill::ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_B8_T16_HD128_KERNEL,
+                relpos_prefill::ATTN_RELPOS_PAGED_TREE_BF16_TENSOR_GQA64_SPLIT_B8_T16_HD128_KERNEL,
+                relpos_prefill::ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_PREFIX_B8_HD128_KERNEL,
+                relpos_prefill::RELPOS_PREQUANT_KV_BF16_TO_I8_HD128_KERNEL,
+                relpos_prefill::ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_PREFIX_KV_I8_HD128_KERNEL,
                 relpos_prefill::RELPOS_PREP_Q_GQA_F16_KERNEL,
                 relpos_prefill::ATTN_RELPOS_PAGED_TENSOR_GQA_HD128_KERNEL,
                 moe::ATTN_RELPOS_PAGED_MMA_INT8_HD128_KERNEL,
@@ -1137,6 +1149,16 @@ impl Device {
                 }
             }
         }
+        if kernels.contains(&crate::dflash::DRAFT_ATTENTION_KERNEL) {
+            for &name in &[
+                crate::dflash::DRAFT_ATTENTION_BF16_TENSOR_GQA4_SPLIT_HD128_KERNEL,
+                crate::dflash::DRAFT_ATTENTION_SPLIT_REDUCE_HD128_KERNEL,
+            ] {
+                if !kernels.contains(&name) && !wrapper_fallbacks.contains(&name) {
+                    wrapper_fallbacks.push(name);
+                }
+            }
+        }
         if kernels.contains(&VISION_SEG_ATTENTION_KERNEL) {
             for &name in VISION_SEG_ATTENTION_MMA_KERNELS
                 .iter()
@@ -1205,7 +1227,26 @@ impl Device {
             routing,
             overrides: KernelOverrides::from_env(),
             keepalive: keepalive::KeepAliveController::new(),
+            draft_attn_split_scratch: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Lazily allocate the Split-KV partial scratch `(partial_v, partial_ml)`
+    /// for `dflash_draft_attention_bf16_tensor_gqa4_split_hd128`
+    /// (`rows <= 8, qheads <= 64, splits <= 16`).
+    pub(crate) fn draft_attn_split_scratch(&self) -> Result<(&Buffer, &Buffer), GpuError> {
+        if let Some((v, ml)) = self.draft_attn_split_scratch.get() {
+            return Ok((v, ml));
+        }
+        const MAX_SLOTS: usize = 8 * 64 * 16;
+        let partial_v = self.buffer(MAX_SLOTS * 128 * size_of::<f32>())?;
+        let partial_ml = self.buffer(MAX_SLOTS * 2 * size_of::<f32>())?;
+        let _ = self.draft_attn_split_scratch.set((partial_v, partial_ml));
+        let (v, ml) = self
+            .draft_attn_split_scratch
+            .get()
+            .expect("draft_attn_split_scratch initialized");
+        Ok((v, ml))
     }
 
     /// Start the background macOS GPU residency keep-alive thread for this device.

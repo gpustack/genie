@@ -3083,10 +3083,10 @@ kernel void q8_matmul_sg_tensor_m32(device const half* x [[buffer(0)]],       //
         const half2 bi3 = half2(half(nn_tensor_bf16_to_f32(bu3)));
 
         const ulong w_off = ulong(g * 16u);
-        const uint4 wv0 = uint4(*reinterpret_cast<device const packed_uint4*>(w_ptr[0] + w_off));
-        const uint4 wv1 = uint4(*reinterpret_cast<device const packed_uint4*>(w_ptr[1] + w_off));
-        const uint4 wv2 = uint4(*reinterpret_cast<device const packed_uint4*>(w_ptr[2] + w_off));
-        const uint4 wv3 = uint4(*reinterpret_cast<device const packed_uint4*>(w_ptr[3] + w_off));
+        const uint4 wv0 = *reinterpret_cast<device const uint4*>(w_ptr[0] + w_off);
+        const uint4 wv1 = *reinterpret_cast<device const uint4*>(w_ptr[1] + w_off);
+        const uint4 wv2 = *reinterpret_cast<device const uint4*>(w_ptr[2] + w_off);
+        const uint4 wv3 = *reinterpret_cast<device const uint4*>(w_ptr[3] + w_off);
 
         const ulong a_base = ulong(g * 64u);
         NN_Q8_SG_STEP(a_base, 0u, wv0.x, wv1.x, wv2.x, wv3.x, sc0, bi0, sc1, bi1, sc2, bi2, sc3, bi3)
@@ -3118,6 +3118,167 @@ kernel void q8_matmul_sg_tensor_m32(device const half* x [[buffer(0)]],       //
                     if (c_local + j < tile_cols) {
                         row_out[c_local + j] = acc[e0 + int(j)];
                     }
+                }
+            }
+        }
+    }
+}
+
+/// 4-way Split-K (`128` threads / `4` simdgroups, `BM = 16, BN = 32`, `8 KiB` TG SRAM)
+/// `Q8G64` TensorOps matmul for `rows <= 16` wide-N projections (e.g. `lm_head`).
+kernel void q8_matmul_sg_tensor_sk4_m16(device const half* x [[buffer(0)]],       // [padded rows, in], half
+                                        device const uint* packed [[buffer(1)]],   // [out, in / 4]
+                                        device const ushort* scales [[buffer(2)]], // [out, in / 64]
+                                        device const ushort* biases [[buffer(3)]], // [out, in / 64]
+                                        device float* out [[buffer(4)]],           // [rows, out]
+                                        constant uint4& dims [[buffer(5)]],        // (rows, out, in, 0)
+                                        uint2 tgpig [[threadgroup_position_in_grid]],
+                                        ushort lane [[thread_index_in_simdgroup]],
+                                        ushort sg [[simdgroup_index_in_threadgroup]],
+                                        uint tid [[thread_index_in_threadgroup]]) {
+    constexpr int FRAG_M = 16;
+    constexpr int FRAG_N = 32;
+    constexpr int FRAG_K = 16;
+    constexpr uint SK = 4u;
+
+    const uint rows = dims.x;
+    const uint out_features = dims.y;
+    const uint in_features = dims.z;
+    const uint col_base = tgpig.x * 32u;
+    if (rows == 0u || col_base >= out_features) {
+        return;
+    }
+
+    const uint words_per_row = in_features >> 2u;
+    const uint groups_per_row = in_features >> 6u;
+    const uint qid = uint(lane >> 2u);
+    const uint cx = (qid & 2u) | uint(lane & 1u);
+    const uint cy = (qid & 4u) | uint((lane >> 1u) & 3u);
+
+    constexpr auto desc = matmul2d_descriptor(
+        FRAG_M,
+        FRAG_N,
+        FRAG_K,
+        false,
+        true,
+        false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+
+    device const uint* w_ptr[4];
+    #pragma unroll
+    for (uint q = 0u; q < 4u; ++q) {
+        const uint n_q = min(col_base + cy + 8u * q, out_features - 1u);
+        w_ptr[q] = packed + ulong(n_q) * ulong(words_per_row) + ulong(cx * 4u);
+    }
+
+    const uint col_lane = col_base + uint(lane);
+    const bool valid_col_lane = (col_lane < out_features);
+    const ulong sb_off = ulong(valid_col_lane ? col_lane : (out_features - 1u)) * ulong(groups_per_row);
+    device const ushort* s_lane_ptr = scales + sb_off;
+    device const ushort* b_lane_ptr = biases + sb_off;
+
+    const bool has_r0 = (cy < rows);
+    const bool has_r1 = (cy + 8u < rows);
+    device const half* a_ptr0 = x + ulong(min(cy, rows - 1u)) * ulong(in_features) + ulong(cx * 16u);
+    device const half* a_ptr1 = x + ulong(min(cy + 8u, rows - 1u)) * ulong(in_features) + ulong(cx * 16u);
+
+    using ct_a_t = decltype(op.template get_left_input_cooperative_tensor<half, half, float>());
+    using ct_b_t = decltype(op.template get_right_input_cooperative_tensor<half, half, float>());
+    auto ct_a = op.template get_left_input_cooperative_tensor<half, half, float>();
+    auto ct_b = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto acc = op.template get_destination_cooperative_tensor<ct_a_t, ct_b_t, float>();
+
+    #define NN_Q8_SK4_ZERO(I) acc[I] = 0.0f;
+    NN_Q8_SK4_ZERO(0)  NN_Q8_SK4_ZERO(1)  NN_Q8_SK4_ZERO(2)  NN_Q8_SK4_ZERO(3)
+    NN_Q8_SK4_ZERO(4)  NN_Q8_SK4_ZERO(5)  NN_Q8_SK4_ZERO(6)  NN_Q8_SK4_ZERO(7)
+    NN_Q8_SK4_ZERO(8)  NN_Q8_SK4_ZERO(9)  NN_Q8_SK4_ZERO(10) NN_Q8_SK4_ZERO(11)
+    NN_Q8_SK4_ZERO(12) NN_Q8_SK4_ZERO(13) NN_Q8_SK4_ZERO(14) NN_Q8_SK4_ZERO(15)
+    #undef NN_Q8_SK4_ZERO
+
+    #define NN_Q8_SK4_STEP(A_BASE, T_IDX, W0, W1, W2, W3, SC0, BI0, SC1, BI1, SC2, BI2, SC3, BI3) \
+        { \
+            const half4 db0 = nn_tensor_q8_unpack4((W0), (SC0), (BI0)); \
+            const half4 db1 = nn_tensor_q8_unpack4((W1), (SC1), (BI1)); \
+            const half4 db2 = nn_tensor_q8_unpack4((W2), (SC2), (BI2)); \
+            const half4 db3 = nn_tensor_q8_unpack4((W3), (SC3), (BI3)); \
+            ct_b[0]  = db0.x; ct_b[1]  = db0.y; ct_b[2]  = db0.z; ct_b[3]  = db0.w; \
+            ct_b[4]  = db1.x; ct_b[5]  = db1.y; ct_b[6]  = db1.z; ct_b[7]  = db1.w; \
+            ct_b[8]  = db2.x; ct_b[9]  = db2.y; ct_b[10] = db2.z; ct_b[11] = db2.w; \
+            ct_b[12] = db3.x; ct_b[13] = db3.y; ct_b[14] = db3.z; ct_b[15] = db3.w; \
+            const ulong a_off = (A_BASE) + ulong((T_IDX) * 4u); \
+            const half4 a0 = has_r0 ? *reinterpret_cast<device const half4*>(a_ptr0 + a_off) : half4(0.0h); \
+            const half4 a1 = has_r1 ? *reinterpret_cast<device const half4*>(a_ptr1 + a_off) : half4(0.0h); \
+            ct_a[0] = a0.x; ct_a[1] = a0.y; ct_a[2] = a0.z; ct_a[3] = a0.w; \
+            ct_a[4] = a1.x; ct_a[5] = a1.y; ct_a[6] = a1.z; ct_a[7] = a1.w; \
+            op.run(ct_a, ct_b, acc); \
+        }
+
+    for (uint g = uint(sg); g < groups_per_row; g += SK) {
+        const ushort s_u16 = valid_col_lane ? s_lane_ptr[g] : ushort(0u);
+        const ushort b_u16 = valid_col_lane ? b_lane_ptr[g] : ushort(0u);
+        const ushort su0 = simd_shuffle(s_u16, ushort(cy));
+        const ushort bu0 = simd_shuffle(b_u16, ushort(cy));
+        const ushort su1 = simd_shuffle(s_u16, ushort(cy + 8u));
+        const ushort bu1 = simd_shuffle(b_u16, ushort(cy + 8u));
+        const ushort su2 = simd_shuffle(s_u16, ushort(cy + 16u));
+        const ushort bu2 = simd_shuffle(b_u16, ushort(cy + 16u));
+        const ushort su3 = simd_shuffle(s_u16, ushort(cy + 24u));
+        const ushort bu3 = simd_shuffle(b_u16, ushort(cy + 24u));
+        const half2 sc0 = half2(half(nn_tensor_bf16_to_f32(su0)));
+        const half2 bi0 = half2(half(nn_tensor_bf16_to_f32(bu0)));
+        const half2 sc1 = half2(half(nn_tensor_bf16_to_f32(su1)));
+        const half2 bi1 = half2(half(nn_tensor_bf16_to_f32(bu1)));
+        const half2 sc2 = half2(half(nn_tensor_bf16_to_f32(su2)));
+        const half2 bi2 = half2(half(nn_tensor_bf16_to_f32(bu2)));
+        const half2 sc3 = half2(half(nn_tensor_bf16_to_f32(su3)));
+        const half2 bi3 = half2(half(nn_tensor_bf16_to_f32(bu3)));
+
+        const ulong w_off = ulong(g * 16u);
+        const uint4 wv0 = *reinterpret_cast<device const uint4*>(w_ptr[0] + w_off);
+        const uint4 wv1 = *reinterpret_cast<device const uint4*>(w_ptr[1] + w_off);
+        const uint4 wv2 = *reinterpret_cast<device const uint4*>(w_ptr[2] + w_off);
+        const uint4 wv3 = *reinterpret_cast<device const uint4*>(w_ptr[3] + w_off);
+
+        const ulong a_base = ulong(g * 64u);
+        NN_Q8_SK4_STEP(a_base, 0u, wv0.x, wv1.x, wv2.x, wv3.x, sc0, bi0, sc1, bi1, sc2, bi2, sc3, bi3)
+        NN_Q8_SK4_STEP(a_base, 1u, wv0.y, wv1.y, wv2.y, wv3.y, sc0, bi0, sc1, bi1, sc2, bi2, sc3, bi3)
+        NN_Q8_SK4_STEP(a_base, 2u, wv0.z, wv1.z, wv2.z, wv3.z, sc0, bi0, sc1, bi1, sc2, bi2, sc3, bi3)
+        NN_Q8_SK4_STEP(a_base, 3u, wv0.w, wv1.w, wv2.w, wv3.w, sc0, bi0, sc1, bi1, sc2, bi2, sc3, bi3)
+    }
+    #undef NN_Q8_SK4_STEP
+
+    threadgroup float4 part4[SK * 128u];
+    const uint sg_base4 = uint(sg) * 128u;
+    #pragma unroll
+    for (uint r = 0u; r < 2u; ++r) {
+        const uint r_local = r * 8u + cy;
+        #pragma unroll
+        for (uint half_n = 0u; half_n < 2u; ++half_n) {
+            const uint c4_local = cx + half_n * 4u;
+            const int e0 = int(half_n * 8u + r * 4u);
+            part4[sg_base4 + r_local * 8u + c4_local] =
+                float4(acc[e0 + 0], acc[e0 + 1], acc[e0 + 2], acc[e0 + 3]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint r_out = tid >> 3u;
+    const uint c4_out = tid & 7u;
+    const uint c_out = c4_out * 4u;
+    const uint tile_cols = min(32u, out_features - col_base);
+    if (r_out < rows && c_out < tile_cols) {
+        const float4 sum = part4[0u * 128u + tid] + part4[1u * 128u + tid]
+                         + part4[2u * 128u + tid] + part4[3u * 128u + tid];
+        device float* row_out = out + ulong(r_out) * ulong(out_features) + ulong(col_base);
+        if (((out_features & 3u) == 0u) && (c_out + 3u < tile_cols)) {
+            *reinterpret_cast<device float4*>(row_out + c_out) = sum;
+        } else {
+            const float sv[4] = { sum.x, sum.y, sum.z, sum.w };
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                if (c_out + j < tile_cols) {
+                    row_out[c_out + j] = sv[j];
                 }
             }
         }
@@ -3501,19 +3662,24 @@ kernel void bf16_f16a_matmul_tensor_sk4_m16(device const half* x [[buffer(0)]],
     }
 }
 
-/// Batched (`grid.z = 0..gates`) intra-TG Split-K (`SK = 4`, `BM = 16, BN = 16`, `128` threads/TG,
-/// `4 KiB` TG SRAM) Metal 4 mixed FP16 activation x BF16 weight -> FP16 matmul with FP32 accumulation
-/// for small-batch low-rank projections (`rows <= 32, in_features >= 512`).
-kernel void loop_down_bf16_f16a_batched_f16out_tensor_sk4_m16(device const half* x [[buffer(0)]],
-                                                              device const bfloat* weight [[buffer(1)]],
-                                                              device half* out [[buffer(2)]],
-                                                              constant uint4& dims [[buffer(3)]],
-                                                              uint3 grid [[threadgroup_position_in_grid]],
-                                                              uint tid [[thread_index_in_threadgroup]],
-                                                              uint sg [[simdgroup_index_in_threadgroup]]) {
+/// Batched (`grid.z = 0..gates`) intra-TG Split-K (`SK in {4, 8}`, `BM = 16, BN = 8`,
+/// `SK * 32` threads/TG, `2-4 KiB` TG SRAM) Metal 4 mixed FP16 activation x BF16 weight -> FP16
+/// matmul with FP32 accumulation for small-batch low-rank projections (`rows <= 32, in_features >= 512`).
+template <uint SK>
+inline __attribute__((always_inline)) void loop_down_bf16_f16a_batched_f16out_tensor_sk_m16_impl(
+    device const half* x,
+    device const bfloat* weight,
+    device half* out,
+    constant uint4& dims,
+    uint3 grid,
+    uint tid,
+    uint sg,
+    threadgroup float (*partial)[16u * 8u]
+) {
+    static_assert(SK == 4u || SK == 8u, "SK must be 4 or 8");
     constexpr uint BM = 16u;
     constexpr uint BN = 8u;
-    constexpr uint SK = 4u;
+    constexpr uint THREADS = SK * 32u;
     const uint rows = dims.x;
     const uint out_features = dims.y;
     const uint in_features = dims.z;
@@ -3521,11 +3687,10 @@ kernel void loop_down_bf16_f16a_batched_f16out_tensor_sk4_m16(device const half*
     const uint g = grid.z;
     const uint col_base = grid.x * BN;
     const uint row_base = grid.y * BM;
-    if (g >= gates || row_base >= rows || col_base >= out_features) {
+    if (g >= gates || row_base >= rows || col_base >= out_features || sg >= SK) {
         return;
     }
 
-    threadgroup float partial[SK][BM * BN];
     const uint tile_rows = min(BM, rows - row_base);
     const uint tile_cols = min(BN, out_features - col_base);
     const uint k_chunk = (((in_features + SK - 1u) / SK) + 15u) & ~15u;
@@ -3574,15 +3739,40 @@ kernel void loop_down_bf16_f16a_batched_f16out_tensor_sk4_m16(device const half*
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint e = tid; e < BM * BN; e += 128u) {
+    for (uint e = tid; e < BM * BN; e += THREADS) {
         const uint lr = e / BN;
         const uint lc = e - lr * BN;
         if (lr < tile_rows && lc < tile_cols) {
-            const float sum = (partial[0][e] + partial[1][e]) + (partial[2][e] + partial[3][e]);
+            float sum = (partial[0][e] + partial[1][e]) + (partial[2][e] + partial[3][e]);
+            if constexpr (SK == 8u) {
+                sum += (partial[4][e] + partial[5][e]) + (partial[6][e] + partial[7][e]);
+            }
             outg[ulong(row_base + lr) * ulong(out_features) + ulong(col_base + lc)] =
                 half(clamp(sum, -65504.0f, 65504.0f));
         }
     }
+}
+
+kernel void loop_down_bf16_f16a_batched_f16out_tensor_sk4_m16(device const half* x [[buffer(0)]],
+                                                              device const bfloat* weight [[buffer(1)]],
+                                                              device half* out [[buffer(2)]],
+                                                              constant uint4& dims [[buffer(3)]],
+                                                              uint3 grid [[threadgroup_position_in_grid]],
+                                                              uint tid [[thread_index_in_threadgroup]],
+                                                              uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[4u][16u * 8u];
+    loop_down_bf16_f16a_batched_f16out_tensor_sk_m16_impl<4u>(x, weight, out, dims, grid, tid, sg, partial);
+}
+
+kernel void loop_down_bf16_f16a_batched_f16out_tensor_sk8_m16(device const half* x [[buffer(0)]],
+                                                              device const bfloat* weight [[buffer(1)]],
+                                                              device half* out [[buffer(2)]],
+                                                              constant uint4& dims [[buffer(3)]],
+                                                              uint3 grid [[threadgroup_position_in_grid]],
+                                                              uint tid [[thread_index_in_threadgroup]],
+                                                              uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[8u][16u * 8u];
+    loop_down_bf16_f16a_batched_f16out_tensor_sk_m16_impl<8u>(x, weight, out, dims, grid, tid, sg, partial);
 }
 
 /// Batched (`grid.z = 0..gates`) zero-SRAM, zero-barrier Metal 4 TensorOps loop-controller
@@ -10596,6 +10786,19 @@ inline void attn_relpos_paged_bf16_tensor_gqa_split_hd128_impl(
     if (kvh >= p.num_kv_heads || q_start >= total_q_rows || slot_split >= splits) {
         return;
     }
+    const bool out_f16 = (p.flags & INK2T_ATTN_FLAG_OUT_F16) != 0u;
+    if (splits == 1u && out_f16 && q_block == 0u && sp.prefix_page_end > p.num_queries) {
+        device half* out_h = reinterpret_cast<device half*>(out);
+        const ulong q_dim_z = ulong(p.num_q_heads) * ulong(D);
+        const uint head_cols4 = (n_rep * uint(D)) >> 2u;
+        const ulong base_h_col = ulong(kvh * n_rep) * ulong(D);
+        for (uint pr = p.num_queries; pr < sp.prefix_page_end; ++pr) {
+            device half* dst_row = out_h + ulong(pr) * q_dim_z + base_h_col;
+            for (uint c4 = tid; c4 < head_cols4; c4 += uint(THREADS)) {
+                reinterpret_cast<device half4*>(dst_row)[c4] = half4(0.0h);
+            }
+        }
+    }
 
     const uint sg = tid >> 5u;
     const uint lane = tid & 31u;
@@ -11193,7 +11396,7 @@ inline void attn_relpos_paged_bf16_tensor_gqa_split_hd128_impl(
                 const float inv_denom = sh.row_meta[qr];
                 const ulong row_off = ulong(qi_i) * q_dim + ulong(h_i) * ulong(D);
                 device const float4* gate4 = reinterpret_cast<device const float4*>(attn_gate + row_off);
-                device float4* dst4 = reinterpret_cast<device float4*>(out + row_off);
+                device half* out_h = reinterpret_cast<device half*>(out);
                 #pragma unroll
                 for (uint u = 0u; u < V4_PER_THREAD; ++u) {
                     const uint c4 = u * TPR + ep_part;
@@ -11206,7 +11409,12 @@ inline void attn_relpos_paged_bf16_tensor_gqa_split_hd128_impl(
                             nn_tensor_sigmoid(g.z),
                             nn_tensor_sigmoid(g.w));
                     }
-                    dst4[c4] = val;
+                    if (out_f16) {
+                        reinterpret_cast<device half4*>(out_h + row_off)[c4] =
+                            half4(clamp(val, float4(-65504.0f), float4(65504.0f)));
+                    } else {
+                        reinterpret_cast<device float4*>(out + row_off)[c4] = val;
+                    }
                 }
             }
         }
@@ -11782,6 +11990,41 @@ DEFINE_RELPOS_BF16_SPLIT_KERNELS(
     attn_relpos_paged_tree_bf16_tensor_gqa64_split_hd128,
     attn_relpos_paged_bf16_tensor_gqa64_split_prefix_hd128)
 
+// `BQ = 128` (`256` threads/TG = `8` warps, `16.5 KiB` SRAM with coalesced `int4` `smem_v`):
+// halves global KV DRAM traffic during long-context delta prefill (`num_queries * gqa_ratio >= 256`).
+kernel void attn_relpos_paged_bf16_tensor_gqa128_split_prefix_hd128(
+    device const float* q [[buffer(0)]],
+    device const uchar* pool [[buffer(1)]],
+    device const uint* page_table [[buffer(2)]],
+    device const float* q_scale [[buffer(3)]],
+    device float* partial_v [[buffer(4)]],
+    device float* partial_ml [[buffer(5)]],
+    device const uint2* tree_meta [[buffer(6)]],
+    constant RelPosTensorPagedSplitAttnParams& sp [[buffer(7)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    alignas(16) threadgroup RelPosBf16SplitShared<128u, true> sh;
+    const uint local_splits = max(sp.split_range >> 16u, 1u);
+    const uint n_rep = max(sp.paged.base.num_q_heads / max(sp.paged.base.num_kv_heads, 1u), 1u);
+    const uint q_blocks = max((sp.paged.base.num_queries * n_rep + 127u) / 128u, 1u);
+    uint kvh, local_split, q_block;
+    if (q_blocks == 1u) {
+        kvh = group.x % sp.paged.base.num_kv_heads;
+        local_split = group.x / sp.paged.base.num_kv_heads;
+        q_block = 0u;
+    } else {
+        const uint q_ord = group.x % q_blocks;
+        q_block = (q_blocks - 1u) - q_ord;
+        const uint ks = group.x / q_blocks;
+        kvh = ks / local_splits;
+        local_split = ks % local_splits;
+    }
+    attn_relpos_paged_bf16_tensor_gqa_split_prefix_hd128_impl<8u, false, true>(
+        q, pool, page_table, q_scale, partial_v, partial_ml, tree_meta,
+        sp, kvh, local_split, q_block, sh, tid);
+}
+
 // Transposed `[rel_extent, 16]` `rel_proj` (`REL_T16 = true`) BF16 Split-KV specializations:
 DEFINE_RELPOS_BF16_SPLIT_T16_PAIR(
     2u, false,
@@ -11791,6 +12034,744 @@ DEFINE_RELPOS_BF16_SPLIT_T16_PAIR(
     4u, false,
     attn_relpos_paged_bf16_tensor_gqa64_split_t16_hd128,
     attn_relpos_paged_tree_bf16_tensor_gqa64_split_t16_hd128)
+
+// Batched (`1..=8` lanes) BF16 Split-KV T16 + pure-prefix wrappers: eliminate serial per-lane
+// launches (`96x -> 48x` tail/SWA, `16x -> 8x` prefix) on multi-lane decode/verify.
+struct RelPosTensorPagedSplitBatchedParams {
+    RelPosTensorPagedSplitAttnParams split;
+    uint num_lanes;
+    uint max_q_blocks;
+    uint pad0;
+    uint pad1;
+};
+
+static_assert(sizeof(RelPosTensorPagedSplitBatchedParams) == 112u, "bf16 batched split params must be 112B");
+
+inline uint relpos_bf16_safe_prefix_end_pages(uint start_pos, uint flags, uint d_rel, uint rel_extent, uint max_pages) {
+    const bool has_rel = ((flags & INK2T_ATTN_FLAG_REL_POS) != 0u) && (d_rel > 0u);
+    const uint rel_min = has_rel
+        ? ((start_pos + 1u > rel_extent) ? (start_pos + 1u - rel_extent) : 0u)
+        : start_pos;
+    const uint safe_end = min(start_pos, rel_min);
+    return min(safe_end >> 5u, max_pages);
+}
+
+template <bool TREE_MODE, ushort NUM_BANDS, bool REL_T16>
+inline void attn_relpos_paged_bf16_tensor_gqa_split_b8_entry(
+    device const float* q,
+    device const uchar* pool,
+    device const float* r_queries,
+    device const float* rel_proj,
+    device const float* q_scale,
+    device const float* r_scale,
+    device const float* sinks,
+    device const float* attn_gate,
+    device float* partial_v,
+    device float* partial_ml,
+    device float* out,
+    device const uint* page_table0,
+    device const uint* page_table1,
+    device const uint* page_table2,
+    device const uint* page_table3,
+    device const uint* page_table4,
+    device const uint* page_table5,
+    device const uint* page_table6,
+    device const uint* page_table7,
+    device const uint2* tree_meta,
+    constant RelPosTensorPagedSplitBatchedParams& bp,
+    constant uint4* lane_meta,
+    constant uint* lane_max_pages,
+    uint2 group,
+    uint tid,
+    threadgroup RelPosBf16FullSplitShared<NUM_BANDS * 16u, false, REL_T16>& sh
+) {
+    constexpr uint BQ = uint(NUM_BANDS) * 16u;
+    constexpr uint THREADS = uint(NUM_BANDS) * 32u;
+
+    RelPosTensorPagedSplitAttnParams sp = bp.split;
+    const uint splits = max(sp.paged.base.pad0, 1u);
+    const uint split_offset = sp.split_range & 0xFFFFu;
+    const uint local_splits = max(sp.split_range >> 16u, 1u);
+    const uint max_q_blocks = max(bp.max_q_blocks, 1u);
+    uint kvh, local_split, q_ord;
+    if (max_q_blocks == 1u) {
+        kvh = group.x % sp.paged.base.num_kv_heads;
+        local_split = group.x / sp.paged.base.num_kv_heads;
+        q_ord = 0u;
+    } else {
+        q_ord = group.x % max_q_blocks;
+        const uint ks = group.x / max_q_blocks;
+        kvh = ks / local_splits;
+        local_split = ks % local_splits;
+    }
+    const uint lane_idx = group.y;
+    if (kvh >= sp.paged.base.num_kv_heads || local_split >= local_splits || lane_idx >= bp.num_lanes || sp.paged.base.head_dim != 128u || sp.paged.base.num_kv_heads == 0u) {
+        return;
+    }
+
+    const uint4 meta = lane_meta[lane_idx];
+    const uint row_off = meta.x;
+    const uint lane_rows = meta.y;
+    const uint n_rep = sp.paged.base.num_q_heads / sp.paged.base.num_kv_heads;
+    const uint lane_q_blocks = max((lane_rows * n_rep + BQ - 1u) / BQ, 1u);
+    if (q_ord >= lane_q_blocks) {
+        return;
+    }
+    const uint q_block = (lane_q_blocks - 1u) - q_ord;
+
+    const uint total_batch_rows = sp.paged.base.num_queries;
+    const bool out_f16 = (sp.paged.base.flags & INK2T_ATTN_FLAG_OUT_F16) != 0u;
+    if (splits == 1u && out_f16 && lane_idx == 0u && q_block == 0u && sp.prefix_page_end > total_batch_rows) {
+        device half* out_h = reinterpret_cast<device half*>(out);
+        const ulong q_dim = ulong(sp.paged.base.num_q_heads) * 128ul;
+        const uint head_cols4 = (n_rep * 128u) >> 2u;
+        const ulong base_h_col = ulong(kvh * n_rep) * 128ul;
+        for (uint pr = total_batch_rows; pr < sp.prefix_page_end; ++pr) {
+            device half* dst_row = out_h + ulong(pr) * q_dim + base_h_col;
+            for (uint c4 = tid; c4 < head_cols4; c4 += THREADS) {
+                reinterpret_cast<device half4*>(dst_row)[c4] = half4(0.0h);
+            }
+        }
+    }
+
+    sp.paged.base.num_queries = lane_rows;
+    sp.paged.base.start_pos = meta.z;
+    sp.paged.base.window_size = meta.w;
+    sp.paged.max_pages = lane_max_pages[lane_idx];
+    if (splits == 1u) {
+        sp.prefix_page_end = 0u;
+    } else if (split_offset > 0u) {
+        sp.prefix_page_end = relpos_bf16_safe_prefix_end_pages(
+            sp.paged.base.start_pos, sp.paged.base.flags, sp.paged.base.d_rel, sp.paged.base.rel_extent, sp.paged.max_pages);
+    }
+
+    device const uint* pt = page_table0;
+    switch (lane_idx) {
+        case 1u: pt = page_table1; break;
+        case 2u: pt = page_table2; break;
+        case 3u: pt = page_table3; break;
+        case 4u: pt = page_table4; break;
+        case 5u: pt = page_table5; break;
+        case 6u: pt = page_table6; break;
+        case 7u: pt = page_table7; break;
+        default: break;
+    }
+
+    const ulong q_dim = ulong(sp.paged.base.num_q_heads) * 128ul;
+    const ulong r_dim = ulong(sp.paged.base.num_q_heads) * ulong(sp.paged.base.d_rel);
+    const ulong split_slots = ulong(row_off) * ulong(sp.paged.base.num_q_heads) * ulong(splits);
+
+    device const float* q_l = q + ulong(row_off) * q_dim;
+    device const float* rq_l = r_queries + ulong(row_off) * r_dim;
+    device const float* sk_l = sinks + ulong(row_off) * ulong(sp.paged.base.num_q_heads);
+    device const float* gt_l = attn_gate + ulong(row_off) * q_dim;
+    device float* pv_l = partial_v + split_slots * 128ul;
+    device float* pml_l = partial_ml + split_slots * 2ul;
+    device float* out_l = out_f16
+        ? reinterpret_cast<device float*>(reinterpret_cast<device half*>(out) + ulong(row_off) * q_dim)
+        : (out + ulong(row_off) * q_dim);
+    device const uint2* ltree = TREE_MODE ? (tree_meta + ulong(lane_idx) * 32ul) : nullptr;
+
+    attn_relpos_paged_bf16_tensor_gqa_split_hd128_impl<TREE_MODE, NUM_BANDS, false, REL_T16>(
+        q_l, pool, pt, rq_l, rel_proj, q_scale, r_scale, sk_l, gt_l,
+        pv_l, pml_l, out_l, ltree, sp, kvh, local_split, q_block, sh, tid);
+}
+
+template <ushort NUM_BANDS, bool PFX_V_SRAM>
+inline void attn_relpos_paged_bf16_tensor_gqa_split_prefix_b8_entry(
+    device const float* q,
+    device const uchar* pool,
+    device const float* q_scale,
+    device float* partial_v,
+    device float* partial_ml,
+    device const uint* page_table0,
+    device const uint* page_table1,
+    device const uint* page_table2,
+    device const uint* page_table3,
+    device const uint* page_table4,
+    device const uint* page_table5,
+    device const uint* page_table6,
+    device const uint* page_table7,
+    device const uint2* tree_meta,
+    constant RelPosTensorPagedSplitBatchedParams& bp,
+    constant uint4* lane_meta,
+    constant uint* lane_max_pages,
+    uint2 group,
+    uint tid,
+    threadgroup RelPosBf16SplitShared<NUM_BANDS * 16u, PFX_V_SRAM>& sh
+) {
+    constexpr uint BQ = uint(NUM_BANDS) * 16u;
+
+    RelPosTensorPagedSplitAttnParams sp = bp.split;
+    const uint total_splits = max(sp.paged.base.pad0, 1u);
+    const uint local_splits = max(sp.split_range >> 16u, 1u);
+    const uint max_q_blocks = max(bp.max_q_blocks, 1u);
+    uint kvh, local_split, q_ord;
+    if (max_q_blocks == 1u) {
+        kvh = group.x % sp.paged.base.num_kv_heads;
+        local_split = group.x / sp.paged.base.num_kv_heads;
+        q_ord = 0u;
+    } else {
+        q_ord = group.x % max_q_blocks;
+        const uint ks = group.x / max_q_blocks;
+        kvh = ks / local_splits;
+        local_split = ks % local_splits;
+    }
+    const uint lane_idx = group.y;
+    if (kvh >= sp.paged.base.num_kv_heads || local_split >= local_splits || lane_idx >= bp.num_lanes || sp.paged.base.head_dim != 128u || sp.paged.base.num_kv_heads == 0u) {
+        return;
+    }
+
+    const uint4 meta = lane_meta[lane_idx];
+    const uint row_off = meta.x;
+    const uint lane_rows = meta.y;
+    const uint n_rep = sp.paged.base.num_q_heads / sp.paged.base.num_kv_heads;
+    const uint lane_q_blocks = max((lane_rows * n_rep + BQ - 1u) / BQ, 1u);
+    if (q_ord >= lane_q_blocks) {
+        return;
+    }
+    const uint q_block = (lane_q_blocks - 1u) - q_ord;
+
+    sp.paged.base.num_queries = lane_rows;
+    sp.paged.base.start_pos = meta.z;
+    sp.paged.base.window_size = meta.w;
+    sp.paged.max_pages = lane_max_pages[lane_idx];
+    sp.prefix_page_end = relpos_bf16_safe_prefix_end_pages(
+        sp.paged.base.start_pos, sp.paged.base.flags, sp.paged.base.d_rel, sp.paged.base.rel_extent, sp.paged.max_pages);
+    sp.paged.base.pad1 = max((sp.prefix_page_end + local_splits - 1u) / local_splits, 1u);
+
+    device const uint* pt = page_table0;
+    switch (lane_idx) {
+        case 1u: pt = page_table1; break;
+        case 2u: pt = page_table2; break;
+        case 3u: pt = page_table3; break;
+        case 4u: pt = page_table4; break;
+        case 5u: pt = page_table5; break;
+        case 6u: pt = page_table6; break;
+        case 7u: pt = page_table7; break;
+        default: break;
+    }
+
+    const ulong q_dim = ulong(sp.paged.base.num_q_heads) * 128ul;
+    const ulong split_slots = ulong(row_off) * ulong(sp.paged.base.num_q_heads) * ulong(total_splits);
+    device const float* q_l = q + ulong(row_off) * q_dim;
+    device float* pv_l = partial_v + split_slots * 128ul;
+    device float* pml_l = partial_ml + split_slots * 2ul;
+    const bool has_tree_meta = (sp.paged.base.flags & (1u << 17u)) != 0u;
+    device const uint2* ltree = has_tree_meta ? (tree_meta + ulong(lane_idx) * 32ul) : tree_meta;
+
+    attn_relpos_paged_bf16_tensor_gqa_split_prefix_hd128_impl<NUM_BANDS, false, PFX_V_SRAM>(
+        q_l, pool, pt, q_scale, pv_l, pml_l, ltree, sp, kvh, local_split, q_block, sh, tid);
+}
+
+#define DEFINE_RELPOS_BF16_SPLIT_B8_SET(NUM_BANDS, PFX_V_SRAM, STEM)                                 \
+    kernel void attn_relpos_paged_bf16_tensor_##STEM##_split_b8_t16_hd128(                           \
+        device const float* q [[buffer(0)]],                                                         \
+        device const uchar* pool [[buffer(1)]],                                                      \
+        device const float* r_queries [[buffer(2)]],                                                 \
+        device const float* rel_proj [[buffer(3)]],                                                  \
+        device const float* q_scale [[buffer(4)]],                                                   \
+        device const float* r_scale [[buffer(5)]],                                                   \
+        device const float* sinks [[buffer(6)]],                                                     \
+        device const float* attn_gate [[buffer(7)]],                                                 \
+        device float* partial_v [[buffer(8)]],                                                       \
+        device float* partial_ml [[buffer(9)]],                                                      \
+        device float* out [[buffer(10)]],                                                            \
+        device const uint* page_table0 [[buffer(11)]],                                               \
+        device const uint* page_table1 [[buffer(12)]],                                               \
+        device const uint* page_table2 [[buffer(13)]],                                               \
+        device const uint* page_table3 [[buffer(14)]],                                               \
+        device const uint* page_table4 [[buffer(15)]],                                               \
+        device const uint* page_table5 [[buffer(16)]],                                               \
+        device const uint* page_table6 [[buffer(17)]],                                               \
+        device const uint* page_table7 [[buffer(18)]],                                               \
+        constant RelPosTensorPagedSplitBatchedParams& bp [[buffer(19)]],                             \
+        constant uint4* lane_meta [[buffer(20)]],                                                    \
+        constant uint* lane_max_pages [[buffer(21)]],                                                \
+        uint2 group [[threadgroup_position_in_grid]],                                                \
+        uint tid [[thread_index_in_threadgroup]]                                                     \
+    ) {                                                                                              \
+        alignas(16) threadgroup RelPosBf16FullSplitShared<(NUM_BANDS) * 16u, false, true> sh;        \
+        attn_relpos_paged_bf16_tensor_gqa_split_b8_entry<false, (NUM_BANDS), true>(                  \
+            q, pool, r_queries, rel_proj, q_scale, r_scale, sinks, attn_gate,                        \
+            partial_v, partial_ml, out,                                                              \
+            page_table0, page_table1, page_table2, page_table3,                                      \
+            page_table4, page_table5, page_table6, page_table7,                                      \
+            nullptr, bp, lane_meta, lane_max_pages, group, tid, sh);                                 \
+    }                                                                                                \
+                                                                                                     \
+    kernel void attn_relpos_paged_tree_bf16_tensor_##STEM##_split_b8_t16_hd128(                      \
+        device const float* q [[buffer(0)]],                                                         \
+        device const uchar* pool [[buffer(1)]],                                                      \
+        device const float* r_queries [[buffer(2)]],                                                 \
+        device const float* rel_proj [[buffer(3)]],                                                  \
+        device const float* q_scale [[buffer(4)]],                                                   \
+        device const float* r_scale [[buffer(5)]],                                                   \
+        device const float* sinks [[buffer(6)]],                                                     \
+        device const float* attn_gate [[buffer(7)]],                                                 \
+        device float* partial_v [[buffer(8)]],                                                       \
+        device float* partial_ml [[buffer(9)]],                                                      \
+        device float* out [[buffer(10)]],                                                            \
+        device const uint* page_table0 [[buffer(11)]],                                               \
+        device const uint* page_table1 [[buffer(12)]],                                               \
+        device const uint* page_table2 [[buffer(13)]],                                               \
+        device const uint* page_table3 [[buffer(14)]],                                               \
+        device const uint* page_table4 [[buffer(15)]],                                               \
+        device const uint* page_table5 [[buffer(16)]],                                               \
+        device const uint* page_table6 [[buffer(17)]],                                               \
+        device const uint* page_table7 [[buffer(18)]],                                               \
+        device const uint2* tree_meta [[buffer(19)]],                                                \
+        constant RelPosTensorPagedSplitBatchedParams& bp [[buffer(20)]],                             \
+        constant uint4* lane_meta [[buffer(21)]],                                                    \
+        constant uint* lane_max_pages [[buffer(22)]],                                                \
+        uint2 group [[threadgroup_position_in_grid]],                                                \
+        uint tid [[thread_index_in_threadgroup]]                                                     \
+    ) {                                                                                              \
+        alignas(16) threadgroup RelPosBf16FullSplitShared<(NUM_BANDS) * 16u, false, true> sh;        \
+        attn_relpos_paged_bf16_tensor_gqa_split_b8_entry<true, (NUM_BANDS), true>(                   \
+            q, pool, r_queries, rel_proj, q_scale, r_scale, sinks, attn_gate,                        \
+            partial_v, partial_ml, out,                                                              \
+            page_table0, page_table1, page_table2, page_table3,                                      \
+            page_table4, page_table5, page_table6, page_table7,                                      \
+            tree_meta, bp, lane_meta, lane_max_pages, group, tid, sh);                               \
+    }                                                                                                \
+                                                                                                     \
+    kernel void attn_relpos_paged_bf16_tensor_##STEM##_split_prefix_b8_hd128(                        \
+        device const float* q [[buffer(0)]],                                                         \
+        device const uchar* pool [[buffer(1)]],                                                      \
+        device const float* q_scale [[buffer(2)]],                                                   \
+        device float* partial_v [[buffer(3)]],                                                       \
+        device float* partial_ml [[buffer(4)]],                                                      \
+        device const uint* page_table0 [[buffer(5)]],                                                \
+        device const uint* page_table1 [[buffer(6)]],                                                \
+        device const uint* page_table2 [[buffer(7)]],                                                \
+        device const uint* page_table3 [[buffer(8)]],                                                \
+        device const uint* page_table4 [[buffer(9)]],                                                \
+        device const uint* page_table5 [[buffer(10)]],                                               \
+        device const uint* page_table6 [[buffer(11)]],                                               \
+        device const uint* page_table7 [[buffer(12)]],                                               \
+        device const uint2* tree_meta [[buffer(13)]],                                                \
+        constant RelPosTensorPagedSplitBatchedParams& bp [[buffer(14)]],                             \
+        constant uint4* lane_meta [[buffer(15)]],                                                    \
+        constant uint* lane_max_pages [[buffer(16)]],                                                \
+        uint2 group [[threadgroup_position_in_grid]],                                                \
+        uint tid [[thread_index_in_threadgroup]]                                                     \
+    ) {                                                                                              \
+        alignas(16) threadgroup RelPosBf16SplitShared<(NUM_BANDS) * 16u, (PFX_V_SRAM)> sh;           \
+        attn_relpos_paged_bf16_tensor_gqa_split_prefix_b8_entry<(NUM_BANDS), (PFX_V_SRAM)>(          \
+            q, pool, q_scale, partial_v, partial_ml,                                                 \
+            page_table0, page_table1, page_table2, page_table3,                                      \
+            page_table4, page_table5, page_table6, page_table7,                                      \
+            tree_meta, bp, lane_meta, lane_max_pages, group, tid, sh);                               \
+    }
+
+DEFINE_RELPOS_BF16_SPLIT_B8_SET(2u, false, gqa)
+DEFINE_RELPOS_BF16_SPLIT_B8_SET(4u, true, gqa64)
+#undef DEFINE_RELPOS_BF16_SPLIT_B8_SET
+
+// Pre-quantize BF16 paged prefix `K` into contiguous per-token symmetric `int8` + FP32 scale
+// so long-context BF16 delta prefill can run `127 TFLOPS` `qk_i8` + exact `bfloat` `V`.
+struct RelPosPrequantKvBf16Params {
+    ulong slot_bytes;
+    uint k_offset;
+    uint v_offset;
+    uint num_kv_heads;
+    uint prefix_pages;
+};
+
+static_assert(sizeof(RelPosPrequantKvBf16Params) == 24u, "RelPosPrequantKvBf16Params must be 24B");
+
+// Pre-quantize both K and V of frozen BF16 prefix pages into page-interleaved contiguous INT8
+// (`[pg, 0/1 (K/V), 32, kv_dim]`) and `float2(k_scale, v_scale)` per `(abs_tok, kvh)` in one pass.
+kernel void relpos_prequant_kv_bf16_to_i8_hd128(
+    device const uchar* pool [[buffer(0)]],
+    device const uint* page_table [[buffer(1)]],
+    device int8_t* kv_i8_out [[buffer(2)]],
+    device float2* kv_scale_out [[buffer(3)]],
+    constant RelPosPrequantKvBf16Params& p [[buffer(4)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint kvh = group.x;
+    const uint pg = group.y;
+    if (kvh >= p.num_kv_heads || pg >= p.prefix_pages) {
+        return;
+    }
+    const uint sg = tid >> 5u;   // 0..7 (8 warps = 4 tokens/warp across 32-token page)
+    const uint lane = tid & 31u; // 0..31 -> 4 dims/lane = 128 dims
+    const uint phys = page_table[pg];
+    const ulong kv_dim = ulong(p.num_kv_heads) * 128ul;
+    const ulong kvh_off = ulong(kvh) * 128ul;
+    const ulong page_slot = ulong(phys) * p.slot_bytes;
+    device const bfloat* k_src = reinterpret_cast<device const bfloat*>(
+        pool + page_slot + ulong(p.k_offset) + kvh_off);
+    device const bfloat* v_src = reinterpret_cast<device const bfloat*>(
+        pool + page_slot + ulong(p.v_offset) + kvh_off);
+    const ulong k_page_base = (ulong(pg) * 2ul + 0ul) * 32ul * kv_dim + kvh_off;
+    const ulong v_page_base = (ulong(pg) * 2ul + 1ul) * 32ul * kv_dim + kvh_off;
+
+    #pragma unroll
+    for (uint u = 0u; u < 4u; ++u) {
+        const uint tok = sg * 4u + u;
+        const ulong tok_off = ulong(tok) * kv_dim;
+        const bfloat4 kb = *reinterpret_cast<device const bfloat4*>(k_src + tok_off + ulong(lane) * 4ul);
+        const float4 kf = float4(kb);
+        const float4 ka = fabs(kf);
+        const float k_amax = simd_max(max(max(ka.x, ka.y), max(ka.z, ka.w)));
+        const float k_sc = max(k_amax, 1.0e-8f) / 127.0f;
+        const float4 kqf = clamp(rint(kf * (1.0f / k_sc)), -127.0f, 127.0f);
+        reinterpret_cast<device char4*>(kv_i8_out + k_page_base + tok_off)[lane] =
+            char4(char(kqf.x), char(kqf.y), char(kqf.z), char(kqf.w));
+
+        const bfloat4 vb = *reinterpret_cast<device const bfloat4*>(v_src + tok_off + ulong(lane) * 4ul);
+        const float4 vf = float4(vb);
+        const float4 va = fabs(vf);
+        const float v_amax = simd_max(max(max(va.x, va.y), max(va.z, va.w)));
+        const float v_sc = max(v_amax, 1.0e-8f) / 127.0f;
+        const float4 vqf = clamp(rint(vf * (1.0f / v_sc)), -127.0f, 127.0f);
+        reinterpret_cast<device char4*>(kv_i8_out + v_page_base + tok_off)[lane] =
+            char4(char(vqf.x), char(vqf.y), char(vqf.z), char(vqf.w));
+
+        if (lane == 0u) {
+            const ulong abs_tok = ulong(pg) * 32ul + ulong(tok);
+            kv_scale_out[abs_tok * ulong(p.num_kv_heads) + ulong(kvh)] = float2(k_sc, v_sc);
+        }
+    }
+}
+
+struct RelPosBf16SplitPrefixKvI8Shared {
+    union Stage {
+        float  q_sc_init[64u];
+        bfloat smem_p[64u * 32u];
+    } stage;
+    float  k_scale_sh[32u];
+    float  v_scale_sh[32u];
+    float  row_meta[64u];
+    alignas(16) int8_t v_i8[32u * 128u];
+};
+
+// Pure-prefix `BQ = 64` (`4` warps, `8.5 KiB` SRAM -> 3 TGs/core!) Split-KV kernel over
+// pre-quantized contiguous page-interleaved `INT8` `K`+`V` (`127 TFLOPS` `qk_i8` + `bfloat x int8` `pv32`).
+kernel void attn_relpos_paged_bf16_tensor_gqa64_split_prefix_kv_i8_hd128(
+    device const float* q [[buffer(0)]],
+    device const float* q_scale [[buffer(1)]],
+    device const int8_t* kv_i8 [[buffer(2)]],
+    device const float2* kv_scale [[buffer(3)]],
+    device float* partial_v [[buffer(4)]],
+    device float* partial_ml [[buffer(5)]],
+    constant RelPosTensorPagedSplitAttnParams& sp [[buffer(6)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    alignas(16) threadgroup RelPosBf16SplitPrefixKvI8Shared sh;
+    constexpr ushort M_SG = 16u;
+    constexpr ushort BQ = 64u;
+    constexpr ushort THREADS = 128u;
+    constexpr ushort N = 32u;
+    constexpr ushort D = 128u;
+
+    const RelPosTensorPagedAttnParams pp = sp.paged;
+    const RelPosTensorAttnParams p = pp.base;
+    const uint total_splits = max(p.pad0, 1u);
+    const uint pages_per_split = max(p.pad1, 1u);
+    const uint local_splits = max(sp.split_range >> 16u, 1u);
+    const uint slot_split = (sp.split_range & 0xFFFFu) + 0u;
+    if (p.num_queries == 0u || p.num_kv_heads == 0u || p.head_dim != uint(D) || pp.page_size != 32u) {
+        return;
+    }
+    const uint n_rep = p.num_q_heads / p.num_kv_heads;
+    if (n_rep == 0u || n_rep > 4u || p.num_q_heads != n_rep * p.num_kv_heads) {
+        return;
+    }
+    const uint total_q_rows = p.num_queries * n_rep;
+    const uint q_blocks = max((total_q_rows + uint(BQ) - 1u) / uint(BQ), 1u);
+    uint kvh, local_split, q_block;
+    if (q_blocks == 1u) {
+        kvh = group.x % p.num_kv_heads;
+        local_split = group.x / p.num_kv_heads;
+        q_block = 0u;
+    } else {
+        const uint q_ord = group.x % q_blocks;
+        q_block = (q_blocks - 1u) - q_ord;
+        const uint ks = group.x / q_blocks;
+        kvh = ks / local_splits;
+        local_split = ks % local_splits;
+    }
+    const uint my_slot_split = slot_split + local_split;
+    const uint q_start = q_block * uint(BQ);
+    if (kvh >= p.num_kv_heads || q_start >= total_q_rows || my_slot_split >= total_splits) {
+        return;
+    }
+
+    const uint page_lo = local_split * pages_per_split;
+    const uint page_hi = min(sp.prefix_page_end, page_lo + pages_per_split);
+    if (page_lo >= page_hi) {
+        if (tid < uint(BQ)) {
+            const uint qf = q_start + tid;
+            if (qf < total_q_rows) {
+                const uint qi = qf / n_rep;
+                const uint h = kvh * n_rep + (qf % n_rep);
+                const ulong slot = (ulong(qi) * ulong(p.num_q_heads) + ulong(h)) * ulong(total_splits) + ulong(my_slot_split);
+                partial_ml[slot * 2ul + 0ul] = -INFINITY;
+                partial_ml[slot * 2ul + 1ul] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    const ulong q_dim = ulong(p.num_q_heads) * ulong(D);
+    const ulong kv_dim = ulong(p.num_kv_heads) * ulong(D);
+    const ulong kvh_off = ulong(kvh) * ulong(D);
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint row_base = sg * uint(M_SG);
+    const uint qid = lane >> 2u;
+    const uint cx = (qid & 2u) | (lane & 1u);
+    const uint cy = (qid & 4u) | ((lane >> 1u) & 3u);
+
+    const bool has_q_scale = (p.flags & INK2T_ATTN_FLAG_Q_SCALE) != 0u;
+    const bool has_q_clip = (p.flags & INK2T_ATTN_FLAG_Q_CLIP) != 0u;
+    const bool has_log_scale = (p.flags & INK2T_ATTN_FLAG_LOG_SCALE) != 0u;
+
+    {
+        const uint p_row = tid >> 1u;
+        const uint p_part = tid & 1u;
+        const uint p_qf = q_start + p_row;
+        const bool p_valid = (p_qf < total_q_rows);
+        const uint p_qi = p_valid ? (p_qf / n_rep) : 0u;
+        const uint p_h = kvh * n_rep + (p_valid ? (p_qf % n_rep) : 0u);
+        const uint p_pos = p.start_pos + p_qi;
+        float p_tau = 1.0f;
+        if (p_valid && has_log_scale) {
+            const float ratio = float(p_pos + 1u) / float(p.log_n_floor);
+            p_tau = 1.0f + p.log_alpha * precise::log(max(1.0f, ratio));
+        }
+        float q_sq = 0.0f;
+        float q_amax = 0.0f;
+        if (p_valid) {
+            device const float4* qrow4 = reinterpret_cast<device const float4*>(q + ulong(p_qi) * q_dim + ulong(p_h) * ulong(D));
+            device const float4* qsc4 = reinterpret_cast<device const float4*>(q_scale + ulong(p_h) * ulong(D));
+            #pragma unroll
+            for (uint u = 0u; u < 16u; ++u) {
+                const uint v_i = u * 2u + p_part;
+                float4 val = qrow4[v_i];
+                if (has_q_scale) {
+                    val *= qsc4[v_i];
+                }
+                const float4 av = fabs(val);
+                q_amax = max(q_amax, max(max(av.x, av.y), max(av.z, av.w)));
+                if (has_q_clip) {
+                    q_sq = fma(val.x, val.x, fma(val.y, val.y, fma(val.z, val.z, fma(val.w, val.w, q_sq))));
+                }
+            }
+        }
+        q_amax = max(q_amax, simd_shuffle_xor(q_amax, 1u));
+        if (has_q_clip) {
+            q_sq += simd_shuffle_xor(q_sq, 1u);
+        }
+        float q_fac = p_tau * INK2T_INV_SQRT_HD;
+        if (has_q_clip) {
+            q_fac *= min(1.0f, p.qk_clip_threshold / (sqrt(q_sq) + 1.0e-6f));
+        }
+        const bool q_nz = p_valid && (q_amax > 0x1p-100f) && (q_fac > 0.0f);
+        if (p_part == 0u) {
+            sh.stage.q_sc_init[p_row] = q_nz ? ((q_amax * (1.0f / 127.0f)) * q_fac * INK2T_LOG2E) : 0.0f;
+            sh.row_meta[p_row] = q_nz ? (127.0f / q_amax) : 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const bool band_active = (q_start + row_base < total_q_rows);
+    auto pt_band = tensor(&sh.stage.smem_p[row_base * uint(N)], extents<int, int(N), int(M_SG)>{}, array<int, 2>{1, int(N)});
+    auto smem_v_t = tensor(&sh.v_i8[0], extents<int, int(D), int(N)>{}, array<int, 2>{1, int(D)});
+
+    constexpr auto qk_desc = matmul2d_descriptor(
+        int(M_SG), int(N), int(D), false, true, true, matmul2d_descriptor::mode::multiply);
+    constexpr auto pv_desc = matmul2d_descriptor(
+        int(M_SG), int(D), int(N), false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<qk_desc, execution_simdgroup> qk_i8;
+    matmul2d<pv_desc, execution_simdgroup> pv_i8;
+
+    using q_ct_i8_t = decltype(qk_i8.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>());
+    auto q_ct_i8 = qk_i8.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    if (band_active) {
+        #define NN_RPBF_KVI8_LOAD_Q(I) \
+            if (ushort(I) < q_ct_i8.get_capacity()) { \
+                if (!q_ct_i8.is_valid_element(ushort(I))) { \
+                    q_ct_i8[ushort(I)] = int8_t(0); \
+                } else { \
+                    auto idx = q_ct_i8.get_multidimensional_index(ushort(I)); \
+                    const uint qr = row_base + uint(idx[1]); \
+                    const float q_inv = sh.row_meta[qr]; \
+                    if (q_inv > 0.0f) { \
+                        const uint qf = q_start + qr; \
+                        const uint qi_c = qf / n_rep; \
+                        const uint h_c = kvh * n_rep + (qf % n_rep); \
+                        const uint d_c = uint(idx[0]); \
+                        float v = q[ulong(qi_c) * q_dim + ulong(h_c) * ulong(D) + ulong(d_c)]; \
+                        if (has_q_scale) { \
+                            v *= q_scale[ulong(h_c) * ulong(D) + ulong(d_c)]; \
+                        } \
+                        q_ct_i8[ushort(I)] = int8_t(clamp(rint(v * q_inv), -127.0f, 127.0f)); \
+                    } else { \
+                        q_ct_i8[ushort(I)] = int8_t(0); \
+                    } \
+                } \
+            }
+        NN_RPBF_CT64(NN_RPBF_KVI8_LOAD_Q)
+        #undef NN_RPBF_KVI8_LOAD_Q
+    }
+
+    auto out_acc = pv_i8.template get_destination_cooperative_tensor<decltype(pt_band), decltype(smem_v_t), float>();
+    #define NN_RPBF_KVI8_ZERO(I) \
+        if (ushort(I) < out_acc.get_capacity() && out_acc.is_valid_element(ushort(I))) { \
+            out_acc[ushort(I)] = 0.0f; \
+        }
+    NN_RPBF_CT64(NN_RPBF_KVI8_ZERO)
+    #undef NN_RPBF_KVI8_ZERO
+
+    const uint qr0 = row_base + cy;
+    const uint qr1 = qr0 + 8u;
+    const float q_sc0_l2e = sh.stage.q_sc_init[qr0];
+    const float q_sc1_l2e = sh.stage.q_sc_init[qr1];
+    const uint qf0 = q_start + qr0;
+    const uint qf1 = q_start + qr1;
+    const bool q_val0 = (qf0 < total_q_rows);
+    const bool q_val1 = (qf1 < total_q_rows);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float running_max0 = -INFINITY;
+    float running_sum0 = 0.0f;
+    float running_max1 = -INFINITY;
+    float running_sum1 = 0.0f;
+    threadgroup bfloat4* smem_p4 = reinterpret_cast<threadgroup bfloat4*>(sh.stage.smem_p);
+    const uint k_lo0 = cx * 4u;
+    const uint k_hi0 = 16u + cx * 4u;
+
+    for (uint pg = page_lo; pg < page_hi; ++pg) {
+        if (tid >= uint(THREADS) - uint(N)) {
+            const uint s_i = tid - (uint(THREADS) - uint(N));
+            const ulong abs_tok = ulong(pg) * 32ul + ulong(s_i);
+            const float2 sc2 = kv_scale[abs_tok * ulong(p.num_kv_heads) + ulong(kvh)];
+            sh.k_scale_sh[s_i] = sc2.x;
+            sh.v_scale_sh[s_i] = sc2.y;
+        }
+        device int8_t* k_dev = const_cast<device int8_t*>(
+            kv_i8 + (ulong(pg) * 2ul + 0ul) * 32ul * kv_dim + kvh_off);
+        auto dev_k = tensor(k_dev, extents<int, int(D), int(N)>{}, array<int, 2>{1, int(kv_dim)});
+        auto scores_i32 = qk_i8.template get_destination_cooperative_tensor<q_ct_i8_t, decltype(dev_k), int32_t>();
+        if (band_active) {
+            qk_i8.run(q_ct_i8, dev_k, scores_i32);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        device const int8_t* v_src = kv_i8 + (ulong(pg) * 2ul + 1ul) * 32ul * kv_dim + kvh_off;
+        for (uint v4 = tid; v4 < 256u; v4 += uint(THREADS)) {
+            const uint tok = v4 >> 3u;
+            const uint col4 = v4 & 7u;
+            reinterpret_cast<threadgroup int4*>(sh.v_i8)[v4] =
+                *reinterpret_cast<device const int4*>(v_src + ulong(tok) * kv_dim + ulong(col4) * 16ul);
+        }
+
+        bool sg_any_rescale = false;
+        if (band_active) {
+            const float4 ks_lo = *reinterpret_cast<threadgroup const float4*>(&sh.k_scale_sh[k_lo0]);
+            const float4 ks_hi = *reinterpret_cast<threadgroup const float4*>(&sh.k_scale_sh[k_hi0]);
+            const float4 vs_lo = *reinterpret_cast<threadgroup const float4*>(&sh.v_scale_sh[k_lo0]);
+            const float4 vs_hi = *reinterpret_cast<threadgroup const float4*>(&sh.v_scale_sh[k_hi0]);
+            bool any_rsc = false;
+            #define RELPOS_BF16_KVI8_ROW(QR, Q_VAL, Q_SC, S_LO0, S_HI0, RUN_MAX, RUN_SUM)                                   \
+                do {                                                                                                        \
+                    const float4 lv_lo = float4(int4(scores_i32[S_LO0 + 0], scores_i32[S_LO0 + 1], scores_i32[S_LO0 + 2], scores_i32[S_LO0 + 3])) * ((Q_SC) * ks_lo); \
+                    const float4 lv_hi = float4(int4(scores_i32[S_HI0 + 0], scores_i32[S_HI0 + 1], scores_i32[S_HI0 + 2], scores_i32[S_HI0 + 3])) * ((Q_SC) * ks_hi); \
+                    float tmax = max(max(max(lv_lo.x, lv_lo.y), max(lv_lo.z, lv_lo.w)), max(max(lv_hi.x, lv_hi.y), max(lv_hi.z, lv_hi.w))); \
+                    tmax = max(tmax, simd_shuffle_xor(tmax, 1u));                                                           \
+                    tmax = max(tmax, simd_shuffle_xor(tmax, 8u));                                                           \
+                    bool do_rescale = false;                                                                                \
+                    float rescale = 1.0f;                                                                                   \
+                    float next_max = (RUN_MAX);                                                                             \
+                    if (Q_VAL) {                                                                                            \
+                        if (next_max == -INFINITY) {                                                                        \
+                            next_max = tmax;                                                                                \
+                        } else if (tmax > next_max + RELPOS_BF16_SPLIT_LAZY_MAX_STEP) {                                     \
+                            next_max = tmax;                                                                                \
+                            rescale = exp2((RUN_MAX) - next_max);                                                           \
+                            do_rescale = true;                                                                              \
+                        }                                                                                                   \
+                    }                                                                                                       \
+                    const float4 ex_lo = (Q_VAL) ? exp2(lv_lo - next_max) : float4(0.0f);                                   \
+                    const float4 ex_hi = (Q_VAL) ? exp2(lv_hi - next_max) : float4(0.0f);                                   \
+                    float tsum = (ex_lo.x + ex_hi.x) + (ex_lo.y + ex_hi.y) + (ex_lo.z + ex_hi.z) + (ex_lo.w + ex_hi.w);     \
+                    tsum += simd_shuffle_xor(tsum, 1u);                                                                     \
+                    tsum += simd_shuffle_xor(tsum, 8u);                                                                     \
+                    (RUN_SUM) = (do_rescale ? ((RUN_SUM) * rescale) : (RUN_SUM)) + tsum;                                    \
+                    (RUN_MAX) = next_max;                                                                                   \
+                    smem_p4[(QR) * 8u + cx] = bfloat4(ex_lo * vs_lo);                                                       \
+                    smem_p4[(QR) * 8u + 4u + cx] = bfloat4(ex_hi * vs_hi);                                                  \
+                    if ((lane & 9u) == 0u) {                                                                                \
+                        sh.row_meta[(QR)] = do_rescale ? rescale : 1.0f;                                                    \
+                    }                                                                                                       \
+                    any_rsc = any_rsc || do_rescale;                                                                        \
+                } while (false)
+
+            RELPOS_BF16_KVI8_ROW(qr0, q_val0, q_sc0_l2e, 0, 8, running_max0, running_sum0);
+            RELPOS_BF16_KVI8_ROW(qr1, q_val1, q_sc1_l2e, 4, 12, running_max1, running_sum1);
+            #undef RELPOS_BF16_KVI8_ROW
+            sg_any_rescale = simd_any(any_rsc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (band_active) {
+            if (sg_any_rescale) {
+                #define NN_RPBF_KVI8_RESCALE(I) \
+                    if (ushort(I) < out_acc.get_capacity() && out_acc.is_valid_element(ushort(I))) { \
+                        auto idx = out_acc.get_multidimensional_index(ushort(I)); \
+                        const float rsc = sh.row_meta[row_base + uint(idx[1])]; \
+                        if (rsc != 1.0f) { \
+                            out_acc[ushort(I)] *= rsc; \
+                        } \
+                    }
+                NN_RPBF_CT64(NN_RPBF_KVI8_RESCALE)
+                #undef NN_RPBF_KVI8_RESCALE
+            }
+            pv_i8.run(pt_band, smem_v_t, out_acc);
+        }
+    }
+
+    if (!band_active) {
+        return;
+    }
+    #define NN_RPBF_KVI8_STORE(I) \
+        if (ushort(I) < out_acc.get_capacity() && out_acc.is_valid_element(ushort(I))) { \
+            auto idx = out_acc.get_multidimensional_index(ushort(I)); \
+            const uint qf = q_start + row_base + uint(idx[1]); \
+            if (qf < total_q_rows) { \
+                const uint qi_i = qf / n_rep; \
+                const uint h_i = kvh * n_rep + (qf % n_rep); \
+                const uint d_i = uint(idx[0]); \
+                const ulong slot = (ulong(qi_i) * ulong(p.num_q_heads) + ulong(h_i)) * ulong(total_splits) + ulong(my_slot_split); \
+                partial_v[slot * ulong(D) + ulong(d_i)] = out_acc[ushort(I)]; \
+            } \
+        }
+    NN_RPBF_CT64(NN_RPBF_KVI8_STORE)
+    #undef NN_RPBF_KVI8_STORE
+    if ((lane & 9u) == 0u) {
+        if (q_val0) {
+            const uint qi0 = qf0 / n_rep;
+            const uint h0 = kvh * n_rep + (qf0 % n_rep);
+            const ulong slot0 = (ulong(qi0) * ulong(p.num_q_heads) + ulong(h0)) * ulong(total_splits) + ulong(my_slot_split);
+            partial_ml[slot0 * 2ul + 0ul] = running_max0;
+            partial_ml[slot0 * 2ul + 1ul] = running_sum0;
+        }
+        if (q_val1) {
+            const uint qi1 = qf1 / n_rep;
+            const uint h1 = kvh * n_rep + (qf1 % n_rep);
+            const ulong slot1 = (ulong(qi1) * ulong(p.num_q_heads) + ulong(h1)) * ulong(total_splits) + ulong(my_slot_split);
+            partial_ml[slot1 * 2ul + 0ul] = running_max1;
+            partial_ml[slot1 * 2ul + 1ul] = running_sum1;
+        }
+    }
+}
 
 #undef DEFINE_RELPOS_BF16_SPLIT_T16_PAIR
 #undef DEFINE_RELPOS_BF16_SPLIT_KERNELS
@@ -13077,4 +14058,414 @@ kernel void attn_relpos_paged_tensor_gqa_int8_hd128(device const half* q_packed 
             }
         }
     }
+}
+
+struct DflashDraftAttnSplitShared {
+    bfloat smem_p[32u * 32u];
+    float row_meta[32u];
+    alignas(16) bfloat tail_kv[32u * 128u];
+};
+
+// Metal 4 TensorOps Split-KV non-causal block attention over BF16 context rings (`rows <= 8`,
+// `repeat == 4`, `head_dim == 128`). One `BQ = 32` (`2` simdgroups x `16`) tile covers all
+// `rows * 4 <= 32` query vectors per KV head so each ring token is read once instead of `ceil(rows/2)`
+// times, and `S` splits saturate all GPU cores without any barrier inside the full-ring main loop.
+kernel void dflash_draft_attention_bf16_tensor_gqa4_split_hd128(
+    device const float* q [[buffer(0)]],
+    device const bfloat* ring_k [[buffer(1)]],
+    device const bfloat* ring_v [[buffer(2)]],
+    device const float* block_k [[buffer(3)]],
+    device const float* block_v [[buffer(4)]],
+    device float* partial_v [[buffer(5)]],
+    device float* partial_ml [[buffer(6)]],
+    constant uint4& dims [[buffer(7)]],   // (rows, qheads, head_dim, window)
+    constant uint4& shape [[buffer(8)]],  // (kheads, context, splits, 0)
+    constant float& scale [[buffer(9)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    alignas(16) threadgroup DflashDraftAttnSplitShared sh;
+    constexpr ushort M_SG = 16u;
+    constexpr ushort N = 32u;
+    constexpr ushort D = 128u;
+    constexpr uint THREADS = 64u;
+
+    const uint rows = dims.x;
+    const uint qheads = dims.y;
+    const uint head_dim = dims.z;
+    const uint kheads = shape.x;
+    const uint context = shape.y;
+    const uint splits = max(shape.z, 1u);
+    const uint split_id = group.x;
+    const uint kvh = group.y;
+    if (rows == 0u || rows > 8u || kheads == 0u || head_dim != uint(D) || qheads != kheads * 4u
+        || split_id >= splits || kvh >= kheads) {
+        return;
+    }
+
+    const uint total_q_rows = rows * 4u;
+    const uint visible = context + rows;
+    const uint tiles_total = (visible + uint(N) - 1u) / uint(N);
+    const uint tiles_per_split = (tiles_total + splits - 1u) / splits;
+    const uint tile_lo = split_id * tiles_per_split;
+    const uint tile_hi = min(tiles_total, tile_lo + tiles_per_split);
+
+    if (tile_lo >= tile_hi || visible == 0u) {
+        if (tid < total_q_rows) {
+            const uint qi = tid >> 2u;
+            const uint h = kvh * 4u + (tid & 3u);
+            const ulong slot = (ulong(qi) * ulong(qheads) + ulong(h)) * ulong(splits) + ulong(split_id);
+            partial_ml[slot * 2ul + 0ul] = -INFINITY;
+            partial_ml[slot * 2ul + 1ul] = 0.0f;
+        }
+        return;
+    }
+
+    const ulong q_dim = ulong(qheads) * ulong(D);
+    const ulong kv_dim = ulong(kheads) * ulong(D);
+    const ulong kvh_off = ulong(kvh) * ulong(D);
+    const float scale_log2e = scale * 1.4426950408889634f;
+
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint row_base = sg * uint(M_SG);
+    const bool band_active = (row_base < total_q_rows);
+    const uint qid = lane >> 2u;
+    const uint cx = (qid & 2u) | (lane & 1u);
+    const uint cy = (qid & 4u) | ((lane >> 1u) & 3u);
+
+    auto pt_band = tensor(&sh.smem_p[row_base * uint(N)], extents<int, int(N), int(M_SG)>{}, array<int, 2>{1, int(N)});
+    auto smem_kv_t = tensor(&sh.tail_kv[0], extents<int, int(D), int(N)>{}, array<int, 2>{1, int(D)});
+
+    constexpr auto qk_desc = matmul2d_descriptor(
+        int(M_SG), int(N), int(D), false, true, true, matmul2d_descriptor::mode::multiply);
+    constexpr auto pv_desc = matmul2d_descriptor(
+        int(M_SG), int(D), int(N), false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<qk_desc, execution_simdgroup> qk_bf;
+    matmul2d<pv_desc, execution_simdgroup> pv_bf;
+
+    #define DFLASH_ATTN_CT8(BASE, BODY) \
+        BODY((BASE) + 0u) BODY((BASE) + 1u) BODY((BASE) + 2u) BODY((BASE) + 3u) \
+        BODY((BASE) + 4u) BODY((BASE) + 5u) BODY((BASE) + 6u) BODY((BASE) + 7u)
+    #define DFLASH_ATTN_CT64(BODY) \
+        DFLASH_ATTN_CT8(0u, BODY)  DFLASH_ATTN_CT8(8u, BODY)  \
+        DFLASH_ATTN_CT8(16u, BODY) DFLASH_ATTN_CT8(24u, BODY) \
+        DFLASH_ATTN_CT8(32u, BODY) DFLASH_ATTN_CT8(40u, BODY) \
+        DFLASH_ATTN_CT8(48u, BODY) DFLASH_ATTN_CT8(56u, BODY)
+
+    using q_ct_t = decltype(qk_bf.template get_left_input_cooperative_tensor<bfloat, bfloat, float>());
+    auto q_ct = qk_bf.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    if (band_active) {
+        #define DFLASH_LOAD_Q(I) \
+            if (ushort(I) < q_ct.get_capacity()) { \
+                if (!q_ct.is_valid_element(ushort(I))) { \
+                    q_ct[ushort(I)] = bfloat(0.0f); \
+                } else { \
+                    auto idx = q_ct.get_multidimensional_index(ushort(I)); \
+                    const uint qf = row_base + uint(idx[1]); \
+                    if (qf < total_q_rows) { \
+                        const uint qi_c = qf >> 2u; \
+                        const uint h_c = kvh * 4u + (qf & 3u); \
+                        const uint d_c = uint(idx[0]); \
+                        q_ct[ushort(I)] = bfloat(q[ulong(qi_c) * q_dim + ulong(h_c) * ulong(D) + ulong(d_c)] * scale_log2e); \
+                    } else { \
+                        q_ct[ushort(I)] = bfloat(0.0f); \
+                    } \
+                } \
+            }
+        DFLASH_ATTN_CT64(DFLASH_LOAD_Q)
+        #undef DFLASH_LOAD_Q
+    }
+
+    auto out_acc = pv_bf.template get_destination_cooperative_tensor<decltype(pt_band), decltype(smem_kv_t), float>();
+    #define DFLASH_ZERO_OUT(I) \
+        if (ushort(I) < out_acc.get_capacity() && out_acc.is_valid_element(ushort(I))) { \
+            out_acc[ushort(I)] = 0.0f; \
+        }
+    DFLASH_ATTN_CT64(DFLASH_ZERO_OUT)
+    #undef DFLASH_ZERO_OUT
+
+    const uint qr0 = row_base + cy;
+    const uint qr1 = qr0 + 8u;
+    const bool q_val0 = (qr0 < total_q_rows);
+    const bool q_val1 = (qr1 < total_q_rows);
+    float running_max0 = -INFINITY;
+    float running_sum0 = 0.0f;
+    float running_max1 = -INFINITY;
+    float running_sum1 = 0.0f;
+    threadgroup bfloat4* smem_p4 = reinterpret_cast<threadgroup bfloat4*>(sh.smem_p);
+
+    for (uint tile = tile_lo; tile < tile_hi; ++tile) {
+        const uint j_base = tile * uint(N);
+        const bool fast_ring_tile = (j_base + uint(N) <= context);
+
+        if (fast_ring_tile) {
+            bool sg_any_rescale = false;
+            if (band_active) {
+                device bfloat* k_dev = const_cast<device bfloat*>(ring_k + ulong(j_base) * kv_dim + kvh_off);
+                auto dev_k = tensor(k_dev, extents<int, int(D), int(N)>{}, array<int, 2>{1, int(kv_dim)});
+                auto scores = qk_bf.template get_destination_cooperative_tensor<q_ct_t, decltype(dev_k), float>();
+                qk_bf.run(q_ct, dev_k, scores);
+
+                bool any_rsc = false;
+                #define DFLASH_ATTN_SOFTMAX_ROW(QR, Q_VAL, S_LO0, S_HI0, RUN_MAX, RUN_SUM) \
+                    do { \
+                        const float4 lv_lo = float4(scores[S_LO0 + 0], scores[S_LO0 + 1], scores[S_LO0 + 2], scores[S_LO0 + 3]); \
+                        const float4 lv_hi = float4(scores[S_HI0 + 0], scores[S_HI0 + 1], scores[S_HI0 + 2], scores[S_HI0 + 3]); \
+                        float tmax = max(max(max(lv_lo.x, lv_lo.y), max(lv_lo.z, lv_lo.w)), max(max(lv_hi.x, lv_hi.y), max(lv_hi.z, lv_hi.w))); \
+                        tmax = max(tmax, simd_shuffle_xor(tmax, 1u)); \
+                        tmax = max(tmax, simd_shuffle_xor(tmax, 8u)); \
+                        bool do_rescale = false; \
+                        float rescale = 1.0f; \
+                        float next_max = (RUN_MAX); \
+                        if (Q_VAL) { \
+                            if (next_max == -INFINITY) { \
+                                next_max = tmax; \
+                            } else if (tmax > next_max) { \
+                                next_max = tmax; \
+                                rescale = exp2((RUN_MAX) - next_max); \
+                                do_rescale = true; \
+                            } \
+                        } \
+                        const float4 ex_lo = (Q_VAL) ? exp2(lv_lo - next_max) : float4(0.0f); \
+                        const float4 ex_hi = (Q_VAL) ? exp2(lv_hi - next_max) : float4(0.0f); \
+                        float tsum = (ex_lo.x + ex_hi.x) + (ex_lo.y + ex_hi.y) + (ex_lo.z + ex_hi.z) + (ex_lo.w + ex_hi.w); \
+                        tsum += simd_shuffle_xor(tsum, 1u); \
+                        tsum += simd_shuffle_xor(tsum, 8u); \
+                        (RUN_SUM) = (do_rescale ? ((RUN_SUM) * rescale) : (RUN_SUM)) + tsum; \
+                        (RUN_MAX) = next_max; \
+                        smem_p4[(QR) * 8u + cx] = bfloat4(ex_lo); \
+                        smem_p4[(QR) * 8u + 4u + cx] = bfloat4(ex_hi); \
+                        if ((lane & 9u) == 0u) { \
+                            sh.row_meta[(QR)] = do_rescale ? rescale : 1.0f; \
+                        } \
+                        any_rsc = any_rsc || do_rescale; \
+                    } while (false)
+
+                DFLASH_ATTN_SOFTMAX_ROW(qr0, q_val0, 0, 8, running_max0, running_sum0);
+                DFLASH_ATTN_SOFTMAX_ROW(qr1, q_val1, 4, 12, running_max1, running_sum1);
+                #undef DFLASH_ATTN_SOFTMAX_ROW
+                sg_any_rescale = simd_any(any_rsc);
+            }
+            // Coalesced int4 staging of V (`32 x 128` bf16 = 8 KiB) into TG SRAM avoids
+            // strided non-transposed device-memory loads inside `pv_bf.run`.
+            device const bfloat* v_src = ring_v + ulong(j_base) * kv_dim + kvh_off;
+            for (uint v8 = tid; v8 < 512u; v8 += THREADS) {
+                const uint tok = v8 >> 4u;
+                const uint col8 = v8 & 15u;
+                reinterpret_cast<threadgroup int4*>(sh.tail_kv)[v8] =
+                    *reinterpret_cast<device const int4*>(v_src + ulong(tok) * kv_dim + ulong(col8) * 8ul);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (band_active) {
+                if (sg_any_rescale) {
+                    #define DFLASH_RESCALE_FAST(I) \
+                        if (ushort(I) < out_acc.get_capacity() && out_acc.is_valid_element(ushort(I))) { \
+                            auto idx = out_acc.get_multidimensional_index(ushort(I)); \
+                            const float rsc = sh.row_meta[row_base + uint(idx[1])]; \
+                            if (rsc != 1.0f) { \
+                                out_acc[ushort(I)] *= rsc; \
+                            } \
+                        }
+                    DFLASH_ATTN_CT64(DFLASH_RESCALE_FAST)
+                    #undef DFLASH_RESCALE_FAST
+                }
+                pv_bf.run(pt_band, smem_kv_t, out_acc);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else {
+            // Boundary tile combining trailing BF16 ring slots and FP32 block K/V rows.
+            for (uint u = tid; u < 1024u; u += THREADS) {
+                const uint tok = u >> 5u;
+                const uint col4 = u & 31u;
+                const uint j = j_base + tok;
+                bfloat4 kv = bfloat4(bfloat(0.0f));
+                if (j < context) {
+                    kv = *reinterpret_cast<device const bfloat4*>(ring_k + ulong(j) * kv_dim + kvh_off + ulong(col4) * 4ul);
+                } else if (j < visible) {
+                    const float4 kf = *reinterpret_cast<device const float4*>(block_k + ulong(j - context) * kv_dim + kvh_off + ulong(col4) * 4ul);
+                    kv = bfloat4(kf);
+                }
+                reinterpret_cast<threadgroup bfloat4*>(sh.tail_kv)[u] = kv;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            bool sg_any_rescale = false;
+            if (band_active) {
+                auto scores = qk_bf.template get_destination_cooperative_tensor<q_ct_t, decltype(smem_kv_t), float>();
+                qk_bf.run(q_ct, smem_kv_t, scores);
+
+                const uint c_lo = cx * 4u;
+                const uint c_hi = 16u + cx * 4u;
+                bool any_rsc = false;
+                #define DFLASH_ATTN_SOFTMAX_TAIL_ROW(QR, Q_VAL, S_LO0, S_HI0, RUN_MAX, RUN_SUM) \
+                    do { \
+                        float4 lv_lo = float4( \
+                            (j_base + c_lo + 0u < visible) ? scores[S_LO0 + 0] : -INFINITY, \
+                            (j_base + c_lo + 1u < visible) ? scores[S_LO0 + 1] : -INFINITY, \
+                            (j_base + c_lo + 2u < visible) ? scores[S_LO0 + 2] : -INFINITY, \
+                            (j_base + c_lo + 3u < visible) ? scores[S_LO0 + 3] : -INFINITY); \
+                        float4 lv_hi = float4( \
+                            (j_base + c_hi + 0u < visible) ? scores[S_HI0 + 0] : -INFINITY, \
+                            (j_base + c_hi + 1u < visible) ? scores[S_HI0 + 1] : -INFINITY, \
+                            (j_base + c_hi + 2u < visible) ? scores[S_HI0 + 2] : -INFINITY, \
+                            (j_base + c_hi + 3u < visible) ? scores[S_HI0 + 3] : -INFINITY); \
+                        float tmax = max(max(max(lv_lo.x, lv_lo.y), max(lv_lo.z, lv_lo.w)), max(max(lv_hi.x, lv_hi.y), max(lv_hi.z, lv_hi.w))); \
+                        tmax = max(tmax, simd_shuffle_xor(tmax, 1u)); \
+                        tmax = max(tmax, simd_shuffle_xor(tmax, 8u)); \
+                        bool do_rescale = false; \
+                        float rescale = 1.0f; \
+                        float next_max = (RUN_MAX); \
+                        if ((Q_VAL) && isfinite(tmax)) { \
+                            if (next_max == -INFINITY) { \
+                                next_max = tmax; \
+                            } else if (tmax > next_max) { \
+                                next_max = tmax; \
+                                rescale = exp2((RUN_MAX) - next_max); \
+                                do_rescale = true; \
+                            } \
+                        } \
+                        const bool valid_m = (Q_VAL) && isfinite(next_max); \
+                        const float4 ex_lo = valid_m ? float4( \
+                            (j_base + c_lo + 0u < visible) ? exp2(lv_lo.x - next_max) : 0.0f, \
+                            (j_base + c_lo + 1u < visible) ? exp2(lv_lo.y - next_max) : 0.0f, \
+                            (j_base + c_lo + 2u < visible) ? exp2(lv_lo.z - next_max) : 0.0f, \
+                            (j_base + c_lo + 3u < visible) ? exp2(lv_lo.w - next_max) : 0.0f) : float4(0.0f); \
+                        const float4 ex_hi = valid_m ? float4( \
+                            (j_base + c_hi + 0u < visible) ? exp2(lv_hi.x - next_max) : 0.0f, \
+                            (j_base + c_hi + 1u < visible) ? exp2(lv_hi.y - next_max) : 0.0f, \
+                            (j_base + c_hi + 2u < visible) ? exp2(lv_hi.z - next_max) : 0.0f, \
+                            (j_base + c_hi + 3u < visible) ? exp2(lv_hi.w - next_max) : 0.0f) : float4(0.0f); \
+                        float tsum = (ex_lo.x + ex_hi.x) + (ex_lo.y + ex_hi.y) + (ex_lo.z + ex_hi.z) + (ex_lo.w + ex_hi.w); \
+                        tsum += simd_shuffle_xor(tsum, 1u); \
+                        tsum += simd_shuffle_xor(tsum, 8u); \
+                        (RUN_SUM) = (do_rescale ? ((RUN_SUM) * rescale) : (RUN_SUM)) + tsum; \
+                        (RUN_MAX) = next_max; \
+                        smem_p4[(QR) * 8u + cx] = bfloat4(ex_lo); \
+                        smem_p4[(QR) * 8u + 4u + cx] = bfloat4(ex_hi); \
+                        if ((lane & 9u) == 0u) { \
+                            sh.row_meta[(QR)] = do_rescale ? rescale : 1.0f; \
+                        } \
+                        any_rsc = any_rsc || do_rescale; \
+                    } while (false)
+
+                DFLASH_ATTN_SOFTMAX_TAIL_ROW(qr0, q_val0, 0, 8, running_max0, running_sum0);
+                DFLASH_ATTN_SOFTMAX_TAIL_ROW(qr1, q_val1, 4, 12, running_max1, running_sum1);
+                #undef DFLASH_ATTN_SOFTMAX_TAIL_ROW
+                sg_any_rescale = simd_any(any_rsc);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint u = tid; u < 1024u; u += THREADS) {
+                const uint tok = u >> 5u;
+                const uint col4 = u & 31u;
+                const uint j = j_base + tok;
+                bfloat4 vv = bfloat4(bfloat(0.0f));
+                if (j < context) {
+                    vv = *reinterpret_cast<device const bfloat4*>(ring_v + ulong(j) * kv_dim + kvh_off + ulong(col4) * 4ul);
+                } else if (j < visible) {
+                    const float4 vf = *reinterpret_cast<device const float4*>(block_v + ulong(j - context) * kv_dim + kvh_off + ulong(col4) * 4ul);
+                    vv = bfloat4(vf);
+                }
+                reinterpret_cast<threadgroup bfloat4*>(sh.tail_kv)[u] = vv;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (band_active) {
+                if (sg_any_rescale) {
+                    #define DFLASH_RESCALE_TAIL(I) \
+                        if (ushort(I) < out_acc.get_capacity() && out_acc.is_valid_element(ushort(I))) { \
+                            auto idx = out_acc.get_multidimensional_index(ushort(I)); \
+                            const float rsc = sh.row_meta[row_base + uint(idx[1])]; \
+                            if (rsc != 1.0f) { \
+                                out_acc[ushort(I)] *= rsc; \
+                            } \
+                        }
+                    DFLASH_ATTN_CT64(DFLASH_RESCALE_TAIL)
+                    #undef DFLASH_RESCALE_TAIL
+                }
+                pv_bf.run(pt_band, smem_kv_t, out_acc);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (!band_active) {
+        return;
+    }
+    #define DFLASH_STORE_OUT(I) \
+        if (ushort(I) < out_acc.get_capacity() && out_acc.is_valid_element(ushort(I))) { \
+            auto idx = out_acc.get_multidimensional_index(ushort(I)); \
+            const uint qf = row_base + uint(idx[1]); \
+            if (qf < total_q_rows) { \
+                const uint qi_i = qf >> 2u; \
+                const uint h_i = kvh * 4u + (qf & 3u); \
+                const uint d_i = uint(idx[0]); \
+                const ulong slot = (ulong(qi_i) * ulong(qheads) + ulong(h_i)) * ulong(splits) + ulong(split_id); \
+                partial_v[slot * ulong(D) + ulong(d_i)] = out_acc[ushort(I)]; \
+            } \
+        }
+    DFLASH_ATTN_CT64(DFLASH_STORE_OUT)
+    #undef DFLASH_STORE_OUT
+    #undef DFLASH_ATTN_CT64
+    #undef DFLASH_ATTN_CT8
+    if ((lane & 9u) == 0u) {
+        if (q_val0) {
+            const uint qi0 = qr0 >> 2u;
+            const uint h0 = kvh * 4u + (qr0 & 3u);
+            const ulong slot0 = (ulong(qi0) * ulong(qheads) + ulong(h0)) * ulong(splits) + ulong(split_id);
+            partial_ml[slot0 * 2ul + 0ul] = running_max0;
+            partial_ml[slot0 * 2ul + 1ul] = running_sum0;
+        }
+        if (q_val1) {
+            const uint qi1 = qr1 >> 2u;
+            const uint h1 = kvh * 4u + (qr1 & 3u);
+            const ulong slot1 = (ulong(qi1) * ulong(qheads) + ulong(h1)) * ulong(splits) + ulong(split_id);
+            partial_ml[slot1 * 2ul + 0ul] = running_max1;
+            partial_ml[slot1 * 2ul + 1ul] = running_sum1;
+        }
+    }
+}
+
+kernel void dflash_draft_attention_split_reduce_hd128(
+    device const float* partial_v [[buffer(0)]],
+    device const float* partial_ml [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant uint4& dims [[buffer(3)]], // (rows, qheads, splits, head_dim)
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint row = group.x;
+    const uint h = group.y;
+    const uint rows = dims.x;
+    const uint qheads = dims.y;
+    const uint splits = dims.z;
+    if (row >= rows || h >= qheads || tid >= 128u) {
+        return;
+    }
+    const ulong base_slot = (ulong(row) * ulong(qheads) + ulong(h)) * ulong(splits);
+    float m_max = -INFINITY;
+    for (uint s = 0u; s < splits; ++s) {
+        const float ms = partial_ml[(base_slot + ulong(s)) * 2ul + 0ul];
+        const float ls = partial_ml[(base_slot + ulong(s)) * 2ul + 1ul];
+        if (ls > 0.0f && ms > m_max) {
+            m_max = ms;
+        }
+    }
+    float denom = 0.0f;
+    float acc = 0.0f;
+    if (isfinite(m_max)) {
+        for (uint s = 0u; s < splits; ++s) {
+            const ulong slot = base_slot + ulong(s);
+            const float ms = partial_ml[slot * 2ul + 0ul];
+            const float ls = partial_ml[slot * 2ul + 1ul];
+            if (ls > 0.0f) {
+                const float w = exp2(ms - m_max);
+                denom = fma(w, ls, denom);
+                acc = fma(w, partial_v[slot * 128ul + ulong(tid)], acc);
+            }
+        }
+    }
+    const float val = (denom > 0.0f && isfinite(denom)) ? (acc / denom) : 0.0f;
+    out[(ulong(row) * ulong(qheads) + ulong(h)) * 128ul + ulong(tid)] = val;
 }

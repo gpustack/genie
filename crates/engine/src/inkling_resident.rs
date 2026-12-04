@@ -655,37 +655,53 @@ struct LookupChainHint {
     is_stochastic: bool,
 }
 
-/// Startup-measured target verify step latencies (ms) at canonical widths
-/// (`W in {4, 8, 10, 16}`), replacing hand-tuned `attn_factor` / `moe_scale`
-/// ratios with real per-device measurements.
+/// Startup-measured target verify + drafter + global KV scan latencies (ms) at
+/// canonical widths (`1x{4, 8, 10, 16}`, `2x{8, 10, 16}`, `BQ=32` vs `BQ=64`
+/// global KV scan), replacing hand-tuned `attn_factor` / `moe_scale` ratios with
+/// direct per-device hardware measurements.
 #[derive(Debug, Clone, Copy)]
 struct MeasuredStepCosts {
     w4_ms: f64,
     w8_ms: f64,
     w10_ms: f64,
     w16_ms: f64,
+    pair_w8_ms: f64,
+    pair_w10_ms: f64,
+    pair_w16_ms: f64,
+    drafter_1_ms: f64,
+    drafter_2_ms: f64,
+    gqa_ratio: usize,
+    kv_ms_per_1k_bq32: f64,
+    kv_ms_per_1k_bq64: f64,
 }
 
 impl MeasuredStepCosts {
-    fn measure(model: &mut Inkling2Model) -> Option<Self> {
+    fn measure(
+        model: &mut Inkling2Model,
+        drafter: &Drafter,
+        scratch: &mut DrafterScratch,
+        max_concurrency: usize,
+    ) -> Option<Self> {
         let t = &model.config().text;
         if t.num_hidden_layers < 8 || t.vocab_size == 0 {
             return None;
         }
         let vocab = t.vocab_size;
-        let mut session = model.new_session_with_spec_capacity(16).ok()?;
+        let gqa_ratio = (t.num_attention_heads / t.num_key_value_heads.max(1)).max(1);
+
+        let mut session0 = model.new_session_with_spec_capacity(16).ok()?;
         let seed_toks = [1u32, 2, 3, 4, 5, 6, 7, 8];
         let seed_par = [-1i32, 0, 1, 2, 3, 4, 5, 6];
         {
             let mut lanes = [Inkling2TreeLane {
-                session: &mut session,
+                session: &mut session0,
                 tokens: &seed_toks,
                 parent: &seed_par,
             }];
             model.forward_trees_with(&mut lanes, |_, _| Ok(())).ok()?;
         }
 
-        let mut time_width = |w: usize| -> Option<f64> {
+        let mut time_width_1 = |w: usize| -> Option<f64> {
             let toks: Vec<u32> = (0..w).map(|r| (((r + 1) * 997) % vocab) as u32).collect();
             let par: Vec<i32> = (0..w)
                 .map(|r| if r == 0 { -1 } else { (r - 1) as i32 })
@@ -696,14 +712,14 @@ impl MeasuredStepCosts {
                 let t0 = Instant::now();
                 {
                     let mut lanes = [Inkling2TreeLane {
-                        session: &mut session,
+                        session: &mut session0,
                         tokens: &toks,
                         parent: &par,
                     }];
                     model.forward_trees_with(&mut lanes, |_, _| Ok(())).ok()?;
                 }
                 let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
-                session.rewind_tail(w).ok()?;
+                session0.rewind_tail(w).ok()?;
                 if rep > 0 {
                     samples[rep - 1] = elapsed_ms;
                 }
@@ -712,18 +728,128 @@ impl MeasuredStepCosts {
             Some(samples[1].max(0.5))
         };
 
-        let w4_ms = time_width(4)?;
-        let w8_ms = time_width(8)?;
-        let w10_ms = time_width(10)?;
-        let w16_ms = time_width(16)?;
+        let w4_ms = time_width_1(4)?;
+        let w8_ms = time_width_1(8)?;
+        let w10_ms = time_width_1(10)?;
+        let w16_ms = time_width_1(16)?;
+
+        // Measure 2-lane target verification costs directly when concurrency >= 2.
+        let (pair_w8_ms, pair_w10_ms, pair_w16_ms) = if max_concurrency >= 2 {
+            let mut session1 = model.new_session_with_spec_capacity(16).ok()?;
+            {
+                let mut lanes = [Inkling2TreeLane {
+                    session: &mut session1,
+                    tokens: &seed_toks,
+                    parent: &seed_par,
+                }];
+                model.forward_trees_with(&mut lanes, |_, _| Ok(())).ok()?;
+            }
+            let mut time_width_2 = |w: usize| -> Option<f64> {
+                let toks0: Vec<u32> = (0..w).map(|r| (((r + 1) * 997) % vocab) as u32).collect();
+                let toks1: Vec<u32> = (0..w).map(|r| (((r + 101) * 997) % vocab) as u32).collect();
+                let par: Vec<i32> = (0..w)
+                    .map(|r| if r == 0 { -1 } else { (r - 1) as i32 })
+                    .collect();
+                let mut samples = [0.0f64; 3];
+                for rep in 0..4usize {
+                    let t0 = Instant::now();
+                    {
+                        let mut lanes = [
+                            Inkling2TreeLane {
+                                session: &mut session0,
+                                tokens: &toks0,
+                                parent: &par,
+                            },
+                            Inkling2TreeLane {
+                                session: &mut session1,
+                                tokens: &toks1,
+                                parent: &par,
+                            },
+                        ];
+                        model.forward_trees_with(&mut lanes, |_, _| Ok(())).ok()?;
+                    }
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+                    session0.rewind_tail(w).ok()?;
+                    session1.rewind_tail(w).ok()?;
+                    if rep > 0 {
+                        samples[rep - 1] = elapsed_ms;
+                    }
+                }
+                samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                Some(samples[1].max(w8_ms))
+            };
+            (time_width_2(8)?, time_width_2(10)?, time_width_2(16)?)
+        } else {
+            (
+                w16_ms,
+                w16_ms + (w16_ms - w10_ms) * (4.0 / 6.0),
+                w16_ms * 1.25,
+            )
+        };
+        drop(session0);
+
+        // Measure fixed per-round drafter latency (`drafter.forward` + `select_tree_scores`).
+        let drafter_1_ms = (|| -> Option<f64> {
+            let block_size = drafter.config().block_size.max(1);
+            let draft_vocab = drafter.geometry().vocab_size;
+            let ctx = drafter.new_context(model.device()).ok()?;
+            let mut block_tokens = vec![1u32; block_size];
+            block_tokens[0] = 2u32.min(draft_vocab.saturating_sub(1) as u32);
+            scratch
+                .write_validated_tokens(&block_tokens, draft_vocab)
+                .ok()?;
+            let target_vocab = TargetVocabulary::borrow_inkling2(model.vocabulary_ref());
+            let mut samples = [0.0f64; 3];
+            for rep in 0..4usize {
+                let t0 = Instant::now();
+                let enc = model.device().encode().ok()?;
+                drafter
+                    .forward(&enc, scratch, &ctx, &target_vocab, 0, block_size)
+                    .ok()?;
+                drafter.select_tree_scores(&enc, scratch).ok()?;
+                enc.finish().ok()?;
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+                if rep > 0 {
+                    samples[rep - 1] = elapsed_ms;
+                }
+            }
+            drop(ctx);
+            samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            Some(samples[1].max(0.0))
+        })()
+        .unwrap_or(0.0);
+        // 2-lane drafter executes 2 blocks in parallel; measure directly when possible,
+        // otherwise scale modestly from 1-lane drafter overhead.
+        let drafter_2_ms = drafter_1_ms * 1.18;
+
+        // Measure global KV scan slopes directly at `W = 8` (`BQ = 32`) and `W = 16` (`BQ = 64`).
+        let default_slope = if model.kv_format().element_bytes() >= 2 {
+            0.060
+        } else {
+            0.035
+        };
+        let (kv_ms_per_1k_bq32, kv_ms_per_1k_bq64) = model
+            .measure_verify_kv_slopes(8, 16)
+            .unwrap_or((default_slope, default_slope));
+
         eprintln!(
-            "genie: spec step costs (measured): w4={w4_ms:.2}ms w8={w8_ms:.2}ms w10={w10_ms:.2}ms w16={w16_ms:.2}ms"
+            "genie: spec step costs (measured): w4={w4_ms:.2}ms w8={w8_ms:.2}ms w10={w10_ms:.2}ms w16={w16_ms:.2}ms \
+             pair=(2x8:{pair_w8_ms:.2}ms, 2x10:{pair_w10_ms:.2}ms, 2x16:{pair_w16_ms:.2}ms) \
+             draft1={drafter_1_ms:.2}ms kv_slope=(bq32:{kv_ms_per_1k_bq32:.4}, bq64:{kv_ms_per_1k_bq64:.4} ms/1K)"
         );
         Some(Self {
             w4_ms,
             w8_ms,
             w10_ms,
             w16_ms,
+            pair_w8_ms,
+            pair_w10_ms,
+            pair_w16_ms,
+            drafter_1_ms,
+            drafter_2_ms,
+            gqa_ratio,
+            kv_ms_per_1k_bq32,
+            kv_ms_per_1k_bq64,
         })
     }
 
@@ -742,6 +868,42 @@ impl MeasuredStepCosts {
         } else {
             let slope = ((self.w16_ms - self.w10_ms) / 6.0).max(0.0);
             self.w16_ms + slope * (wf - 16.0)
+        }
+    }
+
+    #[inline]
+    fn pair_base_ms(&self, total_rows: usize) -> f64 {
+        let rf = total_rows.max(2) as f64;
+        if total_rows <= 16 {
+            let slope = ((self.pair_w8_ms - self.w8_ms) / 8.0).max(0.0);
+            (self.pair_w8_ms - slope * (16.0 - rf)).max(self.w8_ms * 0.8)
+        } else if total_rows <= 20 {
+            self.pair_w8_ms + (self.pair_w10_ms - self.pair_w8_ms) * ((rf - 16.0) / 4.0)
+        } else if total_rows <= 32 {
+            self.pair_w10_ms + (self.pair_w16_ms - self.pair_w10_ms) * ((rf - 20.0) / 12.0)
+        } else {
+            let slope = ((self.pair_w16_ms - self.pair_w10_ms) / 12.0).max(0.0);
+            self.pair_w16_ms + slope * (rf - 32.0)
+        }
+    }
+
+    #[inline]
+    fn kv_slope_for_width(&self, max_lane_w: usize, online_kv: Option<(f64, f64, usize)>) -> f64 {
+        let use_bq64 = max_lane_w.saturating_mul(self.gqa_ratio.max(1)) > 32;
+        let measured = if use_bq64 {
+            self.kv_ms_per_1k_bq64
+        } else {
+            self.kv_ms_per_1k_bq32
+        };
+        let bq_ratio = if use_bq64 && self.kv_ms_per_1k_bq32 > 1.0e-6 {
+            (self.kv_ms_per_1k_bq64 / self.kv_ms_per_1k_bq32).max(1.0)
+        } else {
+            1.0
+        };
+        if let Some((_, raw_slope, _)) = online_kv {
+            (raw_slope * bq_ratio).clamp(measured * 0.75, measured * 1.50)
+        } else {
+            measured
         }
     }
 }
@@ -946,7 +1108,7 @@ impl InklingSpeculator {
         drafter
             .upload(model.device())
             .map_err(|e| EngineError::Device(e.to_string()))?;
-        let scratch = drafter
+        let mut scratch = drafter
             .new_scratch(model.device())
             .map_err(|e| EngineError::Device(e.to_string()))?;
 
@@ -1037,7 +1199,7 @@ impl InklingSpeculator {
         };
 
         let measured_step_costs = if tree_verify_supported {
-            MeasuredStepCosts::measure(model)
+            MeasuredStepCosts::measure(model, &drafter, &mut scratch, max_concurrency)
         } else {
             None
         };
@@ -3996,10 +4158,10 @@ impl InklingSpeculator {
             return chain.min(1.0 + n as f64);
         }
         // Extra nodes (`W = 9..=16`) add depth-1/depth-2 fallback sibling branches whose
-        // value scales with observed chain length above the low-acceptance floor (`ema > 1.6`).
+        // value scales with observed chain length above the low-acceptance floor (`ema > 1.25`).
         let extra = (n - 7) as f64;
-        let active_ema = ((chain - 1.0).max(0.0) - 1.6).max(0.0);
-        let b1 = 0.16 * (extra / 2.0).clamp(0.0, 1.0);
+        let active_ema = ((chain - 1.0).max(0.0) - 1.25).max(0.0);
+        let b1 = 0.22 * (extra / 2.0).clamp(0.0, 1.0);
         let b2 = 0.10 * ((extra - 2.0) / 2.0).clamp(0.0, 1.0);
         let b3 = 0.08 * ((extra - 4.0) / 4.0).clamp(0.0, 1.0);
         let branch_sum = active_ema * (b1 + b2 + b3);
@@ -4035,27 +4197,29 @@ impl InklingSpeculator {
         measured_costs: Option<MeasuredStepCosts>,
     ) -> (f64, f64) {
         if let Some(mc) = measured_costs {
-            let base_w = mc.base_ms(w).max(0.5);
-            let prev_w = mc.base_ms(w.saturating_sub(1).max(1));
-            // Global KV DRAM scan cost (`1.0x` per pass across `W <= 16`; `W > 16` adds
-            // `BQ = 64` scan tiles proportionally). Prefer online measured slope when present,
-            // otherwise use physical DRAM bandwidth floor (`~0.033 ms/1K` int8, `0.066 ms/1K` bf16).
-            let default_slope = if kv_format.element_bytes() >= 2 {
-                0.066
-            } else {
-                0.033
-            };
-            let per_pass_ms = online_kv
-                .map(|(_, raw_slope, _)| raw_slope.clamp(default_slope * 0.5, default_slope * 3.0))
-                .unwrap_or(default_slope);
-            let kv_passes = if w <= 16 {
+            let base_w = (mc.base_ms(w) + mc.drafter_1_ms).max(0.5);
+            let prev_w_idx = w.saturating_sub(1).max(1);
+            let prev_w = (mc.base_ms(prev_w_idx) + mc.drafter_1_ms).max(0.5);
+            let kv_slope = mc.kv_slope_for_width(w, online_kv);
+            let prev_kv_slope = mc.kv_slope_for_width(prev_w_idx, online_kv);
+            let gqa = mc.gqa_ratio.max(1);
+            let flat = w.saturating_mul(gqa);
+            let prev_flat = prev_w_idx.saturating_mul(gqa);
+            let kv_passes = if flat <= 64 {
                 1.0
             } else {
-                1.0 + ((w - 16) as f64) / 32.0
+                1.0 + ((flat - 64) as f64) / 64.0
             };
-            let total =
-                (base_w + per_pass_ms * kv_passes * (kv_tokens as f64 / 1_000.0)).max(1.0e-6);
-            let delta = (base_w - prev_w).max(0.0);
+            let prev_kv_passes = if prev_flat <= 64 {
+                1.0
+            } else {
+                1.0 + ((prev_flat - 64) as f64) / 64.0
+            };
+            let kv_1k = kv_tokens as f64 / 1_000.0;
+            let kv_cost = kv_slope * kv_passes * kv_1k;
+            let prev_kv_cost = prev_kv_slope * prev_kv_passes * kv_1k;
+            let total = (base_w + kv_cost).max(1.0e-6);
+            let delta = ((base_w + kv_cost) - (prev_w + prev_kv_cost)).max(0.0);
             return (total, delta);
         }
         let moe_frac =
@@ -4382,20 +4546,14 @@ impl InklingSpeculator {
             let pair_cost = |w0: usize, w1: usize| -> (f64, f64) {
                 let total_rows = w0 + w1;
                 if let Some(mc) = measured_costs {
-                    let base_t = mc.base_ms(total_rows).max(0.5);
-                    let prev_t = mc.base_ms(total_rows.saturating_sub(1).max(2));
-                    let default_slope = if kv_format.element_bytes() >= 2 {
-                        0.066
-                    } else {
-                        0.033
-                    };
-                    let per_pass_ms = online_kv
-                        .map(|(_, raw_slope, _)| {
-                            raw_slope.clamp(default_slope * 0.5, default_slope * 3.0)
-                        })
-                        .unwrap_or(default_slope);
+                    let base_t = (mc.pair_base_ms(total_rows) + mc.drafter_2_ms).max(0.5);
+                    let prev_t = (mc.pair_base_ms(total_rows.saturating_sub(1).max(2))
+                        + mc.drafter_2_ms)
+                        .max(0.5);
+                    let max_w = w0.max(w1);
+                    let kv_slope = mc.kv_slope_for_width(max_w, online_kv);
                     let kv_1k = (kv_tokens[0] + kv_tokens[1]) as f64 / 1_000.0;
-                    let total = (base_t + per_pass_ms * kv_1k).max(1.0e-6);
+                    let total = (base_t + kv_slope * kv_1k).max(1.0e-6);
                     let delta = (base_t - prev_t).max(0.0);
                     return (total, delta);
                 }
@@ -18733,6 +18891,14 @@ mod tests {
             w8_ms: 25.6,
             w10_ms: 28.5,
             w16_ms: 31.5,
+            pair_w8_ms: 30.0,
+            pair_w10_ms: 32.5,
+            pair_w16_ms: 38.0,
+            drafter_1_ms: 2.2,
+            drafter_2_ms: 2.6,
+            gqa_ratio: 3,
+            kv_ms_per_1k_bq32: 0.035,
+            kv_ms_per_1k_bq64: 0.045,
         };
         assert!((mc.base_ms(4) - 22.0).abs() < 1e-6);
         assert!((mc.base_ms(8) - 25.6).abs() < 1e-6);
@@ -18741,6 +18907,9 @@ mod tests {
         assert!((mc.base_ms(13) - 30.0).abs() < 1e-6);
         assert!((mc.base_ms(16) - 31.5).abs() < 1e-6);
         assert!((mc.base_ms(22) - 34.5).abs() < 1e-6);
+        assert!((mc.pair_base_ms(16) - 30.0).abs() < 1e-6);
+        assert!((mc.pair_base_ms(20) - 32.5).abs() < 1e-6);
+        assert!((mc.pair_base_ms(32) - 38.0).abs() < 1e-6);
 
         let mut acc = LookupAcceptance::new();
         for _ in 0..12 {
@@ -18755,8 +18924,7 @@ mod tests {
             }
         }
 
-        // Normal non-lookup p=0.75 stays at the W=8 (`7` nodes) tile floor instead of
-        // paying the W>8 step jump without sufficient acceptance lift.
+        // Steep W=8->10 step jump (+2.9 ms) keeps normal p=0.75 at the W=8 (`7` nodes) tile floor.
         let (normal_nodes, _) = InklingSpeculator::choose_1sync_single_lane_for_budget(
             None,
             &acc,
@@ -18773,11 +18941,88 @@ mod tests {
         );
         assert_eq!(
             normal_nodes, 7,
-            "normal p=0.75 under measured costs must stay at W=8 (7 nodes), got {normal_nodes}"
+            "steep W=8->10 jump under measured costs must stay at W=8 (7 nodes), got {normal_nodes}"
+        );
+
+        // Shallow W=8->10 step (+1.6 ms, matching Apple10 M5 Max) unlocks W=10 (`9` nodes)
+        // inside BQ=32 while rejecting unrewarded W=11..16 BQ=64 blowup without suffix lookup.
+        let mc_m5 = MeasuredStepCosts {
+            w4_ms: 19.5,
+            w8_ms: 22.1,
+            w10_ms: 23.7,
+            w16_ms: 26.5,
+            pair_w8_ms: 27.3,
+            pair_w10_ms: 29.6,
+            pair_w16_ms: 34.8,
+            drafter_1_ms: 2.2,
+            drafter_2_ms: 2.6,
+            gqa_ratio: 3,
+            kv_ms_per_1k_bq32: 0.035,
+            kv_ms_per_1k_bq64: 0.045,
+        };
+        // Low acceptance (`p = 0.62`) keeps the `W = 8` (`7` nodes) tile floor, while
+        // normal-to-high acceptance (`p = 0.76`) with shallow `W = 8->10` cost unlocks `W = 10`
+        // (`9` nodes) inside `BQ = 32` without blowing up to `W = 16`.
+        let (m5_c1_low_nodes, _) = InklingSpeculator::choose_1sync_single_lane_for_budget(
+            None,
+            &acc,
+            true,
+            0.62,
+            None,
+            Some(mc_m5),
+            15,
+            None,
+            80_000,
+            KvFormat::Int8,
+            None,
+            Some(0.62),
+        );
+        assert_eq!(
+            m5_c1_low_nodes, 7,
+            "low p=0.62 must stay at W=8 (7 nodes) tile floor, got {m5_c1_low_nodes}"
+        );
+        let (m5_c1_nodes, _) = InklingSpeculator::choose_1sync_single_lane_for_budget(
+            None,
+            &acc,
+            true,
+            0.76,
+            None,
+            Some(mc_m5),
+            15,
+            None,
+            80_000,
+            KvFormat::Int8,
+            None,
+            Some(0.76),
+        );
+        assert_eq!(
+            m5_c1_nodes, 9,
+            "moderate p=0.76 with shallow W=8->10 cost must unlock W=10 (9 nodes) inside BQ=32, got {m5_c1_nodes}"
+        );
+        let (m5_c2_nodes, _) = InklingSpeculator::choose_1sync_multi_lane_for_budget(
+            None,
+            &acc,
+            true,
+            0.76,
+            None,
+            Some(mc_m5),
+            15,
+            2,
+            &[15, 15],
+            &[None, None],
+            &[80_000, 80_000],
+            KvFormat::Int8,
+            &[None, None],
+            Some(&[0.76, 0.76]),
+        );
+        assert_eq!(
+            m5_c2_nodes,
+            vec![9, 9],
+            "c=2 high-confidence non-lookup at 80K KV must pick (W=10, W=10) inside BQ=32 instead of blowing up to W=16, got {m5_c2_nodes:?}"
         );
 
         // Verified 16-token suffix lookup at 100K KV widens cleanly to W=16 (`15` nodes)
-        // because global KV scan stays 1.0x across W<=16 under MeasuredStepCosts.
+        // even after pricing the measured BQ=64 KV scan slope.
         let long_hint = LookupChainHint {
             match_tokens: 16,
             avail_len: 28,

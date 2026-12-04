@@ -63,6 +63,15 @@ pub const DRAFT_NORM_KERNEL: &str = "dflash_draft_norm";
 /// The kernel that runs the drafter's non-causal block attention.
 pub const DRAFT_ATTENTION_KERNEL: &str = "dflash_draft_attention";
 
+/// Metal 4 TensorOps Split-KV non-causal block attention over BF16 context rings
+/// (`rows <= 8, repeat == 4, head_dim == 128`).
+pub const DRAFT_ATTENTION_BF16_TENSOR_GQA4_SPLIT_HD128_KERNEL: &str =
+    "dflash_draft_attention_bf16_tensor_gqa4_split_hd128";
+
+/// Split-KV reduction for [`DRAFT_ATTENTION_BF16_TENSOR_GQA4_SPLIT_HD128_KERNEL`].
+pub const DRAFT_ATTENTION_SPLIT_REDUCE_HD128_KERNEL: &str =
+    "dflash_draft_attention_split_reduce_hd128";
+
 /// The kernel that writes a block's key and value rows into their ring slots.
 pub const DRAFT_RING_WRITE_KERNEL: &str = "dflash_draft_ring_write";
 
@@ -1561,6 +1570,79 @@ pub fn encode_draft_attention_bf16(
         out,
     )?;
 
+    let use_tensor_split = shape.rows <= 8
+        && shape.head_dim == 128
+        && shape.query_heads == shape.kv_heads * 4
+        && shape.kv_heads <= 16
+        && shape.context_rows >= 256
+        && encoder
+            .device()
+            .max_threads_per_threadgroup(DRAFT_ATTENTION_BF16_TENSOR_GQA4_SPLIT_HD128_KERNEL)
+            .is_some_and(|m| m >= 64)
+        && encoder
+            .device()
+            .max_threads_per_threadgroup(DRAFT_ATTENTION_SPLIT_REDUCE_HD128_KERNEL)
+            .is_some_and(|m| m >= 128);
+    if use_tensor_split {
+        let visible = shape.context_rows.saturating_add(shape.rows);
+        let tiles_total = ceil_div(visible, 32).max(1);
+        let splits = ceil_div(128, shape.kv_heads.max(1))
+            .clamp(1, 16)
+            .min(tiles_total);
+        let (partial_v, partial_ml) = encoder.device().draft_attn_split_scratch()?;
+        encoder.bind(0, query);
+        encoder.bind(1, ring_keys);
+        encoder.bind(2, ring_values);
+        encoder.bind(3, block_keys);
+        encoder.bind(4, block_values);
+        encoder.bind(5, partial_v);
+        encoder.bind(6, partial_ml);
+        encoder.set_u32x4(
+            7,
+            [
+                shape.rows as u32,
+                shape.query_heads as u32,
+                shape.head_dim as u32,
+                shape.window as u32,
+            ],
+        );
+        encoder.set_u32x4(
+            8,
+            [
+                shape.kv_heads as u32,
+                shape.context_rows as u32,
+                splits as u32,
+                0,
+            ],
+        );
+        encoder.set_f32(9, shape.scale());
+        encoder.dispatch_threadgroups(
+            DRAFT_ATTENTION_BF16_TENSOR_GQA4_SPLIT_HD128_KERNEL,
+            splits,
+            shape.kv_heads,
+            64,
+        )?;
+        encoder.bind(0, partial_v);
+        encoder.bind(1, partial_ml);
+        encoder.bind(2, out);
+        encoder.set_u32x4(
+            3,
+            [
+                shape.rows as u32,
+                shape.query_heads as u32,
+                splits as u32,
+                shape.head_dim as u32,
+            ],
+        );
+        encoder.dispatch_threadgroups(
+            DRAFT_ATTENTION_SPLIT_REDUCE_HD128_KERNEL,
+            shape.rows,
+            shape.query_heads,
+            128,
+        )?;
+        return Ok(());
+    }
+
     encoder.bind(0, query);
     encoder.bind(1, ring_keys);
     encoder.bind(2, ring_values);
@@ -2513,6 +2595,83 @@ mod tests {
                 attn_diff <= TOLERANCE_ABS,
                 "2-row shared-KV BF16 draft attention diverged from widened FP32 ring: {attn_diff}"
             );
+        }
+
+        #[test]
+        fn bf16_tensor_split_draft_attention_matches_fp32_reference() {
+            const TOLERANCE_ABS: f32 = 5.0e-3;
+            let device = Device::open(&[DRAFT_ATTENTION_KERNEL]).expect("Metal device");
+            let qheads = 32usize;
+            let kheads = 8usize;
+            let head_dim = 128usize;
+            let window = 2048usize;
+            let kv_dim = kheads * head_dim;
+            let q_dim = qheads * head_dim;
+
+            let rk_bf16_host: Vec<u16> = (0..window * kv_dim)
+                .map(|i| f32_to_bf16_rne_host((((i * 13 + 7) % 89) as f32 - 44.0) * 0.025))
+                .collect();
+            let rv_bf16_host: Vec<u16> = (0..window * kv_dim)
+                .map(|i| f32_to_bf16_rne_host((((i * 29 + 5) % 83) as f32 - 41.0) * 0.025))
+                .collect();
+            let rk_f32_host: Vec<f32> = rk_bf16_host.iter().copied().map(bf16_value).collect();
+            let rv_f32_host: Vec<f32> = rv_bf16_host.iter().copied().map(bf16_value).collect();
+            let rk_bf16_buf = device.buffer_from_bytes(&u16_bytes(&rk_bf16_host)).unwrap();
+            let rv_bf16_buf = device.buffer_from_bytes(&u16_bytes(&rv_bf16_host)).unwrap();
+            let rk_f32_buf = device.buffer_from_bytes(&f32_bytes(&rk_f32_host)).unwrap();
+            let rv_f32_buf = device.buffer_from_bytes(&f32_bytes(&rv_f32_host)).unwrap();
+
+            for &(rows, context_rows) in &[(1usize, 257usize), (5, 513), (7, 2048), (8, 2048)] {
+                let q_host: Vec<f32> = (0..rows * q_dim)
+                    .map(|i| (((i * 17 + 3) % 97) as f32 - 48.0) * 0.03)
+                    .collect();
+                let bk_host: Vec<f32> = (0..rows * kv_dim)
+                    .map(|i| (((i * 23 + 11) % 79) as f32 - 39.0) * 0.03)
+                    .collect();
+                let bv_host: Vec<f32> = (0..rows * kv_dim)
+                    .map(|i| (((i * 31 + 19) % 73) as f32 - 36.0) * 0.03)
+                    .collect();
+                let q_buf = device.buffer_from_bytes(&f32_bytes(&q_host)).unwrap();
+                let bk_buf = device.buffer_from_bytes(&f32_bytes(&bk_host)).unwrap();
+                let bv_buf = device.buffer_from_bytes(&f32_bytes(&bv_host)).unwrap();
+                let shape =
+                    DraftAttentionShape::new(rows, qheads, kheads, head_dim, window, context_rows)
+                        .unwrap();
+                let out_ref = device.buffer(shape.activation_bytes(qheads)).unwrap();
+                let out_fast = device.buffer(shape.activation_bytes(qheads)).unwrap();
+
+                let enc = device.encode().unwrap();
+                encode_draft_attention(
+                    &enc,
+                    shape,
+                    &q_buf,
+                    &rk_f32_buf,
+                    &rv_f32_buf,
+                    &bk_buf,
+                    &bv_buf,
+                    &out_ref,
+                )
+                .unwrap();
+                encode_draft_attention_bf16(
+                    &enc,
+                    shape,
+                    &q_buf,
+                    &rk_bf16_buf,
+                    &rv_bf16_buf,
+                    &bk_buf,
+                    &bv_buf,
+                    &out_fast,
+                )
+                .unwrap();
+                enc.finish().unwrap();
+
+                let diff =
+                    max_abs_diff(&out_ref.read_f32().unwrap(), &out_fast.read_f32().unwrap());
+                assert!(
+                    diff <= TOLERANCE_ABS,
+                    "tensor split draft attention diverged at rows={rows} context={context_rows}: {diff}"
+                );
+            }
         }
 
         #[test]

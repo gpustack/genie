@@ -2156,7 +2156,8 @@ struct RelPosQ6Split5Params {
     uint end4;
 };
 
-inline void q6_matmul_sg_tensor_sk4_core_impl(
+template <uint SK, uint M_BLOCKS>
+inline void q6_matmul_sg_tensor_sk_core_impl(
     device const half* x,
     device const uint* packed,
     device const ushort* scales,
@@ -2206,38 +2207,55 @@ inline void q6_matmul_sg_tensor_sk4_core_impl(
         x + ulong(min(row_base + cy, rows - 1u)) * ulong(in_features) + ulong(cx * 16u);
     device const half* a_ptr1 =
         x + ulong(min(row_base + cy + 8u, rows - 1u)) * ulong(in_features) + ulong(cx * 16u);
+    const bool has_r2 = (M_BLOCKS == 2u) && (row_base + 16u + cy < rows);
+    const bool has_r3 = (M_BLOCKS == 2u) && (row_base + 24u + cy < rows);
+    device const half* a_ptr2 =
+        x + ulong(min(row_base + 16u + cy, rows - 1u)) * ulong(in_features) + ulong(cx * 16u);
+    device const half* a_ptr3 =
+        x + ulong(min(row_base + 24u + cy, rows - 1u)) * ulong(in_features) + ulong(cx * 16u);
 
     using ct_a_t = decltype(op.template get_left_input_cooperative_tensor<half, half, float>());
     using ct_b_t = decltype(op.template get_right_input_cooperative_tensor<half, half, float>());
     auto ct_a = op.template get_left_input_cooperative_tensor<half, half, float>();
     auto ct_b = op.template get_right_input_cooperative_tensor<half, half, float>();
-    auto acc = op.template get_destination_cooperative_tensor<ct_a_t, ct_b_t, float>();
+    auto acc0 = op.template get_destination_cooperative_tensor<ct_a_t, ct_b_t, float>();
+    auto acc1 = op.template get_destination_cooperative_tensor<ct_a_t, ct_b_t, float>();
 
     #pragma unroll
     for (ushort i = 0; i < 16; ++i) {
-        acc[i] = 0.0f;
+        acc0[i] = 0.0f;
+        if constexpr (M_BLOCKS == 2u) {
+            acc1[i] = 0.0f;
+        }
     }
 
-    #define RELPOS_Q6_SK4_STEP(A_BASE, T_IDX, B0, B1, B2, B3, SC0, BI0, SC1, BI1, SC2, BI2, SC3, BI3) \
-        {                                                                                              \
-            const half4 db0 = relpos_tensor_q6_unpack4((B0), (SC0), (BI0));                            \
-            const half4 db1 = relpos_tensor_q6_unpack4((B1), (SC1), (BI1));                            \
-            const half4 db2 = relpos_tensor_q6_unpack4((B2), (SC2), (BI2));                            \
-            const half4 db3 = relpos_tensor_q6_unpack4((B3), (SC3), (BI3));                            \
-            ct_b[0]  = db0.x; ct_b[1]  = db0.y; ct_b[2]  = db0.z; ct_b[3]  = db0.w;                    \
-            ct_b[4]  = db1.x; ct_b[5]  = db1.y; ct_b[6]  = db1.z; ct_b[7]  = db1.w;                    \
-            ct_b[8]  = db2.x; ct_b[9]  = db2.y; ct_b[10] = db2.z; ct_b[11] = db2.w;                    \
-            ct_b[12] = db3.x; ct_b[13] = db3.y; ct_b[14] = db3.z; ct_b[15] = db3.w;                    \
-            const ulong a_off = (A_BASE) + ulong((T_IDX) * 4u);                                        \
+    #define RELPOS_Q6_SK_STEP(A_BASE, T_IDX, B0, B1, B2, B3, SC0, BI0, SC1, BI1, SC2, BI2, SC3, BI3) \
+        {                                                                                             \
+            const half4 db0 = relpos_tensor_q6_unpack4((B0), (SC0), (BI0));                           \
+            const half4 db1 = relpos_tensor_q6_unpack4((B1), (SC1), (BI1));                           \
+            const half4 db2 = relpos_tensor_q6_unpack4((B2), (SC2), (BI2));                           \
+            const half4 db3 = relpos_tensor_q6_unpack4((B3), (SC3), (BI3));                           \
+            ct_b[0]  = db0.x; ct_b[1]  = db0.y; ct_b[2]  = db0.z; ct_b[3]  = db0.w;                   \
+            ct_b[4]  = db1.x; ct_b[5]  = db1.y; ct_b[6]  = db1.z; ct_b[7]  = db1.w;                   \
+            ct_b[8]  = db2.x; ct_b[9]  = db2.y; ct_b[10] = db2.z; ct_b[11] = db2.w;                   \
+            ct_b[12] = db3.x; ct_b[13] = db3.y; ct_b[14] = db3.z; ct_b[15] = db3.w;                   \
+            const ulong a_off = (A_BASE) + ulong((T_IDX) * 4u);                                       \
             const half4 a0 = has_r0 ? *reinterpret_cast<device const half4*>(a_ptr0 + a_off) : half4(0.0h); \
             const half4 a1 = has_r1 ? *reinterpret_cast<device const half4*>(a_ptr1 + a_off) : half4(0.0h); \
-            ct_a[0] = a0.x; ct_a[1] = a0.y; ct_a[2] = a0.z; ct_a[3] = a0.w;                            \
-            ct_a[4] = a1.x; ct_a[5] = a1.y; ct_a[6] = a1.z; ct_a[7] = a1.w;                            \
-            op.run(ct_a, ct_b, acc);                                                                   \
+            ct_a[0] = a0.x; ct_a[1] = a0.y; ct_a[2] = a0.z; ct_a[3] = a0.w;                           \
+            ct_a[4] = a1.x; ct_a[5] = a1.y; ct_a[6] = a1.z; ct_a[7] = a1.w;                           \
+            op.run(ct_a, ct_b, acc0);                                                                 \
+            if constexpr (M_BLOCKS == 2u) {                                                           \
+                const half4 a2 = has_r2 ? *reinterpret_cast<device const half4*>(a_ptr2 + a_off) : half4(0.0h); \
+                const half4 a3 = has_r3 ? *reinterpret_cast<device const half4*>(a_ptr3 + a_off) : half4(0.0h); \
+                ct_a[0] = a2.x; ct_a[1] = a2.y; ct_a[2] = a2.z; ct_a[3] = a2.w;                       \
+                ct_a[4] = a3.x; ct_a[5] = a3.y; ct_a[6] = a3.z; ct_a[7] = a3.w;                       \
+                op.run(ct_a, ct_b, acc1);                                                             \
+            }                                                                                         \
         }
 
     #pragma clang loop unroll_count(2)
-    for (uint g = uint(sg); g < groups_per_row; g += 4u) {
+    for (uint g = uint(sg); g < groups_per_row; g += SK) {
         const ushort s_u16 = valid_col_lane ? s_lane_ptr[g] : ushort(0u);
         const ushort b_u16 = valid_col_lane ? b_lane_ptr[g] : ushort(0u);
         const uint sb = uint(s_u16) | (uint(b_u16) << 16u);
@@ -2269,45 +2287,96 @@ inline void q6_matmul_sg_tensor_sk4_core_impl(
         const uint w32 = w_ptr3[w_off + 2u];
 
         const ulong a_base = ulong(g * 64u);
-        RELPOS_Q6_SK4_STEP(a_base, 0u, w00, w10, w20, w30, sc0, bi0, sc1, bi1, sc2, bi2, sc3, bi3)
-        RELPOS_Q6_SK4_STEP(a_base, 1u, (w00 >> 24u) | (w01 << 8u), (w10 >> 24u) | (w11 << 8u), (w20 >> 24u) | (w21 << 8u), (w30 >> 24u) | (w31 << 8u), sc0, bi0, sc1, bi1, sc2, bi2, sc3, bi3)
-        RELPOS_Q6_SK4_STEP(a_base, 2u, (w01 >> 16u) | (w02 << 16u), (w11 >> 16u) | (w12 << 16u), (w21 >> 16u) | (w22 << 16u), (w31 >> 16u) | (w32 << 16u), sc0, bi0, sc1, bi1, sc2, bi2, sc3, bi3)
-        RELPOS_Q6_SK4_STEP(a_base, 3u, w02 >> 8u, w12 >> 8u, w22 >> 8u, w32 >> 8u, sc0, bi0, sc1, bi1, sc2, bi2, sc3, bi3)
+        RELPOS_Q6_SK_STEP(a_base, 0u, w00, w10, w20, w30, sc0, bi0, sc1, bi1, sc2, bi2, sc3, bi3)
+        RELPOS_Q6_SK_STEP(a_base, 1u, (w00 >> 24u) | (w01 << 8u), (w10 >> 24u) | (w11 << 8u), (w20 >> 24u) | (w21 << 8u), (w30 >> 24u) | (w31 << 8u), sc0, bi0, sc1, bi1, sc2, bi2, sc3, bi3)
+        RELPOS_Q6_SK_STEP(a_base, 2u, (w01 >> 16u) | (w02 << 16u), (w11 >> 16u) | (w12 << 16u), (w21 >> 16u) | (w22 << 16u), (w31 >> 16u) | (w32 << 16u), sc0, bi0, sc1, bi1, sc2, bi2, sc3, bi3)
+        RELPOS_Q6_SK_STEP(a_base, 3u, w02 >> 8u, w12 >> 8u, w22 >> 8u, w32 >> 8u, sc0, bi0, sc1, bi1, sc2, bi2, sc3, bi3)
     }
-    #undef RELPOS_Q6_SK4_STEP
+    #undef RELPOS_Q6_SK_STEP
 
-    const uint sg_base = uint(sg) * 128u;
-    #pragma unroll
-    for (uint r = 0u; r < 2u; ++r) {
-        const uint r_local = r * 8u + cy;
-        #pragma unroll
-        for (uint half_n = 0u; half_n < 2u; ++half_n) {
-            const uint c_vec = half_n * 4u + cx;
-            const int e0 = int(half_n * 8u + r * 4u);
-            part4[sg_base + r_local * 8u + c_vec] =
-                float4(acc[e0 + 0], acc[e0 + 1], acc[e0 + 2], acc[e0 + 3]);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #define RELPOS_Q6_SK_STORE_BLOCK(ACC, MB_ROW_OFF)                                                \
+        do {                                                                                         \
+            const uint blk_base = row_base + (MB_ROW_OFF);                                           \
+            if (blk_base < rows) {                                                                   \
+                const uint tile_rows = min(16u, rows - blk_base);                                    \
+                device float* blk_out = out_ptr + ulong(MB_ROW_OFF) * ulong(out_stride);             \
+                if constexpr (SK == 4u) {                                                            \
+                    const uint sg_base = uint(sg) * 128u;                                            \
+                    _Pragma("unroll")                                                                \
+                    for (uint r = 0u; r < 2u; ++r) {                                                 \
+                        const uint r_local = r * 8u + cy;                                            \
+                        _Pragma("unroll")                                                            \
+                        for (uint half_n = 0u; half_n < 2u; ++half_n) {                              \
+                            const uint c_vec = half_n * 4u + cx;                                     \
+                            const int e0 = int(half_n * 8u + r * 4u);                                \
+                            part4[sg_base + r_local * 8u + c_vec] =                                  \
+                                float4((ACC)[e0 + 0], (ACC)[e0 + 1], (ACC)[e0 + 2], (ACC)[e0 + 3]);  \
+                        }                                                                            \
+                    }                                                                                \
+                    threadgroup_barrier(mem_flags::mem_threadgroup);                                 \
+                    const uint r_out = tid >> 3u;                                                    \
+                    const uint c_out = (tid & 7u) * 4u;                                              \
+                    if (r_out < tile_rows) {                                                         \
+                        const float4 sum4 =                                                          \
+                            (part4[tid] + part4[128u + tid]) + (part4[256u + tid] + part4[384u + tid]); \
+                        device float* row_out = blk_out + ulong(r_out) * ulong(out_stride);          \
+                        if (((out_stride & 3u) == 0u) && (c_out + 3u < tile_cols)) {                 \
+                            *reinterpret_cast<device float4*>(row_out + c_out) = sum4;               \
+                        } else {                                                                     \
+                            _Pragma("unroll")                                                        \
+                            for (uint j = 0u; j < 4u; ++j) {                                         \
+                                if (c_out + j < tile_cols) {                                         \
+                                    row_out[c_out + j] = sum4[j];                                    \
+                                }                                                                    \
+                            }                                                                        \
+                        }                                                                            \
+                    }                                                                                \
+                } else {                                                                             \
+                    const uint sg_base = uint(sg) * 64u;                                             \
+                    _Pragma("unroll")                                                                \
+                    for (uint r = 0u; r < 2u; ++r) {                                                 \
+                        if (r > 0u) {                                                                \
+                            threadgroup_barrier(mem_flags::mem_threadgroup);                         \
+                        }                                                                            \
+                        _Pragma("unroll")                                                            \
+                        for (uint half_n = 0u; half_n < 2u; ++half_n) {                              \
+                            const uint c_vec = half_n * 4u + cx;                                     \
+                            const int e0 = int(half_n * 8u + r * 4u);                                \
+                            part4[sg_base + cy * 8u + c_vec] =                                       \
+                                float4((ACC)[e0 + 0], (ACC)[e0 + 1], (ACC)[e0 + 2], (ACC)[e0 + 3]);  \
+                        }                                                                            \
+                        threadgroup_barrier(mem_flags::mem_threadgroup);                             \
+                        if (tid < 64u) {                                                             \
+                            const uint r_out = r * 8u + (tid >> 3u);                                 \
+                            const uint c_out = (tid & 7u) * 4u;                                      \
+                            if (r_out < tile_rows) {                                                 \
+                                const float4 sum4 =                                                  \
+                                    ((part4[tid] + part4[64u + tid]) + (part4[128u + tid] + part4[192u + tid])) \
+                                    + ((part4[256u + tid] + part4[320u + tid]) + (part4[384u + tid] + part4[448u + tid])); \
+                                device float* row_out = blk_out + ulong(r_out) * ulong(out_stride);  \
+                                if (((out_stride & 3u) == 0u) && (c_out + 3u < tile_cols)) {         \
+                                    *reinterpret_cast<device float4*>(row_out + c_out) = sum4;       \
+                                } else {                                                             \
+                                    _Pragma("unroll")                                                \
+                                    for (uint j = 0u; j < 4u; ++j) {                                 \
+                                        if (c_out + j < tile_cols) {                                 \
+                                            row_out[c_out + j] = sum4[j];                            \
+                                        }                                                            \
+                                    }                                                                \
+                                }                                                                    \
+                            }                                                                        \
+                        }                                                                            \
+                    }                                                                                \
+                }                                                                                    \
+            }                                                                                        \
+        } while (false)
 
-    const uint tile_rows = min(16u, rows - row_base);
-    const uint r_out = tid >> 3u;
-    const uint c_out = (tid & 7u) * 4u;
-    if (r_out < tile_rows) {
-        const float4 sum4 =
-            (part4[tid] + part4[128u + tid]) + (part4[256u + tid] + part4[384u + tid]);
-        device float* row_out = out_ptr + ulong(r_out) * ulong(out_stride);
-        if (((out_stride & 3u) == 0u) && (c_out + 3u < tile_cols)) {
-            *reinterpret_cast<device float4*>(row_out + c_out) = sum4;
-        } else {
-            #pragma unroll
-            for (uint j = 0u; j < 4u; ++j) {
-                if (c_out + j < tile_cols) {
-                    row_out[c_out + j] = sum4[j];
-                }
-            }
-        }
+    RELPOS_Q6_SK_STORE_BLOCK(acc0, 0u);
+    if constexpr (M_BLOCKS == 2u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        RELPOS_Q6_SK_STORE_BLOCK(acc1, 16u);
     }
+    #undef RELPOS_Q6_SK_STORE_BLOCK
 }
 
 kernel void q6_matmul_sg_tensor_sk4_m32(
@@ -2338,9 +2407,96 @@ kernel void q6_matmul_sg_tensor_sk4_m32(
     }
     const uint tile_cols = min(32u, out_features - col_base);
     device float* out_ptr = out + ulong(row_base) * ulong(out_features) + ulong(col_base);
-    q6_matmul_sg_tensor_sk4_core_impl(
+    q6_matmul_sg_tensor_sk_core_impl<4u, 1u>(
         x, packed, scales, biases, out_ptr, rows, out_features, in_features,
         out_features, row_base, col_base, tile_cols, lane, sg, part4);
+}
+
+kernel void q6_matmul_sg_tensor_sk8_m16(
+    device const half* x [[buffer(0)]],
+    device const uint* packed [[buffer(1)]],
+    device const ushort* scales [[buffer(2)]],
+    device const ushort* biases [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant uint4& dims [[buffer(5)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]
+) {
+    alignas(16) threadgroup float4 part4[8u * 64u];
+    const uint rows = dims.x;
+    const uint out_features = dims.y;
+    const uint in_features = dims.z;
+    if (rows == 0u || out_features == 0u || in_features == 0u || sg >= 8u) {
+        return;
+    }
+    const uint col_base = tgpig.x * 32u;
+    if (col_base >= out_features) {
+        return;
+    }
+    const uint tile_cols = min(32u, out_features - col_base);
+    device float* out_ptr = out + ulong(col_base);
+    q6_matmul_sg_tensor_sk_core_impl<8u, 1u>(
+        x, packed, scales, biases, out_ptr, rows, out_features, in_features,
+        out_features, 0u, col_base, tile_cols, lane, sg, part4);
+}
+
+kernel void q6_matmul_sg_tensor_sk4_r32(
+    device const half* x [[buffer(0)]],
+    device const uint* packed [[buffer(1)]],
+    device const ushort* scales [[buffer(2)]],
+    device const ushort* biases [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant uint4& dims [[buffer(5)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]
+) {
+    alignas(16) threadgroup float4 part4[4u * 128u];
+    const uint rows = dims.x;
+    const uint out_features = dims.y;
+    const uint in_features = dims.z;
+    if (rows == 0u || out_features == 0u || in_features == 0u || sg >= 4u) {
+        return;
+    }
+    const uint col_base = tgpig.x * 32u;
+    if (col_base >= out_features) {
+        return;
+    }
+    const uint tile_cols = min(32u, out_features - col_base);
+    device float* out_ptr = out + ulong(col_base);
+    q6_matmul_sg_tensor_sk_core_impl<4u, 2u>(
+        x, packed, scales, biases, out_ptr, rows, out_features, in_features,
+        out_features, 0u, col_base, tile_cols, lane, sg, part4);
+}
+
+kernel void q6_matmul_sg_tensor_sk8_r32(
+    device const half* x [[buffer(0)]],
+    device const uint* packed [[buffer(1)]],
+    device const ushort* scales [[buffer(2)]],
+    device const ushort* biases [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant uint4& dims [[buffer(5)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]
+) {
+    alignas(16) threadgroup float4 part4[8u * 64u];
+    const uint rows = dims.x;
+    const uint out_features = dims.y;
+    const uint in_features = dims.z;
+    if (rows == 0u || out_features == 0u || in_features == 0u || sg >= 8u) {
+        return;
+    }
+    const uint col_base = tgpig.x * 32u;
+    if (col_base >= out_features) {
+        return;
+    }
+    const uint tile_cols = min(32u, out_features - col_base);
+    device float* out_ptr = out + ulong(col_base);
+    q6_matmul_sg_tensor_sk_core_impl<8u, 2u>(
+        x, packed, scales, biases, out_ptr, rows, out_features, in_features,
+        out_features, 0u, col_base, tile_cols, lane, sg, part4);
 }
 
 kernel void q6_matmul_sg_tensor_split5_sk4_m32(
@@ -2399,9 +2555,66 @@ kernel void q6_matmul_sg_tensor_split5_sk4_m32(
     const uint tile_cols = min(32u, sub_end - col_base);
     device float* out_ptr = dst_buf + ulong(row_base) * ulong(sub_width) + ulong(local_col);
 
-    q6_matmul_sg_tensor_sk4_core_impl(
+    q6_matmul_sg_tensor_sk_core_impl<4u, 1u>(
         x, packed, scales, biases, out_ptr, rows, total_out, in_features,
         sub_width, row_base, col_base, tile_cols, lane, sg, part4);
+}
+
+kernel void q6_matmul_sg_tensor_split5_sk4_r32(
+    device const half* x [[buffer(0)]],
+    device const uint* packed [[buffer(1)]],
+    device const ushort* scales [[buffer(2)]],
+    device const ushort* biases [[buffer(3)]],
+    device float* out0 [[buffer(4)]],
+    device float* out1 [[buffer(5)]],
+    device float* out2 [[buffer(6)]],
+    device float* out3 [[buffer(7)]],
+    device float* out4 [[buffer(8)]],
+    constant RelPosQ6Split5Params& p [[buffer(9)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]
+) {
+    alignas(16) threadgroup float4 part4[4u * 128u];
+    const uint rows = p.rows;
+    const uint total_out = p.total_out;
+    const uint in_features = p.in_features;
+    if (rows == 0u || total_out == 0u || in_features == 0u || sg >= 4u) {
+        return;
+    }
+    const uint col_base = tgpig.x * 32u;
+    if (col_base >= total_out) {
+        return;
+    }
+
+    device float* dst_buf = out0;
+    uint sub_start = 0u;
+    uint sub_end = p.end0;
+    if (col_base >= p.end3) {
+        dst_buf = out4;
+        sub_start = p.end3;
+        sub_end = p.end4;
+    } else if (col_base >= p.end2) {
+        dst_buf = out3;
+        sub_start = p.end2;
+        sub_end = p.end3;
+    } else if (col_base >= p.end1) {
+        dst_buf = out2;
+        sub_start = p.end1;
+        sub_end = p.end2;
+    } else if (col_base >= p.end0) {
+        dst_buf = out1;
+        sub_start = p.end0;
+        sub_end = p.end1;
+    }
+    const uint sub_width = sub_end - sub_start;
+    const uint local_col = col_base - sub_start;
+    const uint tile_cols = min(32u, sub_end - col_base);
+    device float* out_ptr = dst_buf + ulong(local_col);
+
+    q6_matmul_sg_tensor_sk_core_impl<4u, 2u>(
+        x, packed, scales, biases, out_ptr, rows, total_out, in_features,
+        sub_width, 0u, col_base, tile_cols, lane, sg, part4);
 }
 
 // ---------------------------------------------------------------------------

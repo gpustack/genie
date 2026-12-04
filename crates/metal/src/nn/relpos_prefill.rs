@@ -84,6 +84,10 @@ pub const ATTN_RELPOS_PAGED_TREE_BF16_TENSOR_GQA64_SPLIT_HD128_KERNEL: &str =
 pub const ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_PREFIX_HD128_KERNEL: &str =
     "attn_relpos_paged_bf16_tensor_gqa64_split_prefix_hd128";
 
+/// Apple10 Metal 4 wide `BQ = 128` (`8` warps) pure-prefix `bfloat` Split-KV paged attention (`D = 128`).
+pub const ATTN_RELPOS_PAGED_BF16_TENSOR_GQA128_SPLIT_PREFIX_HD128_KERNEL: &str =
+    "attn_relpos_paged_bf16_tensor_gqa128_split_prefix_hd128";
+
 /// Transposed `[rel_extent, 16]` `rel_proj` (`REL_T16`) Apple10 Metal 4 `bfloat` Split-KV paged RelPos attention (`D = 128`).
 pub const ATTN_RELPOS_PAGED_TENSOR_GQA_SPLIT_T16_HD128_KERNEL: &str =
     "attn_relpos_paged_tensor_gqa_split_t16_hd128";
@@ -93,6 +97,24 @@ pub const ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_T16_HD128_KERNEL: &str =
     "attn_relpos_paged_bf16_tensor_gqa64_split_t16_hd128";
 pub const ATTN_RELPOS_PAGED_TREE_BF16_TENSOR_GQA64_SPLIT_T16_HD128_KERNEL: &str =
     "attn_relpos_paged_tree_bf16_tensor_gqa64_split_t16_hd128";
+/// Multi-lane (`1..=8`) batched `REL_T16` and pure-prefix Apple10 Metal 4 `bfloat` Split-KV kernels (`D = 128`).
+pub const ATTN_RELPOS_PAGED_BF16_TENSOR_GQA_SPLIT_B8_T16_HD128_KERNEL: &str =
+    "attn_relpos_paged_bf16_tensor_gqa_split_b8_t16_hd128";
+pub const ATTN_RELPOS_PAGED_TREE_BF16_TENSOR_GQA_SPLIT_B8_T16_HD128_KERNEL: &str =
+    "attn_relpos_paged_tree_bf16_tensor_gqa_split_b8_t16_hd128";
+pub const ATTN_RELPOS_PAGED_BF16_TENSOR_GQA_SPLIT_PREFIX_B8_HD128_KERNEL: &str =
+    "attn_relpos_paged_bf16_tensor_gqa_split_prefix_b8_hd128";
+pub const ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_B8_T16_HD128_KERNEL: &str =
+    "attn_relpos_paged_bf16_tensor_gqa64_split_b8_t16_hd128";
+pub const ATTN_RELPOS_PAGED_TREE_BF16_TENSOR_GQA64_SPLIT_B8_T16_HD128_KERNEL: &str =
+    "attn_relpos_paged_tree_bf16_tensor_gqa64_split_b8_t16_hd128";
+pub const ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_PREFIX_B8_HD128_KERNEL: &str =
+    "attn_relpos_paged_bf16_tensor_gqa64_split_prefix_b8_hd128";
+/// Pre-quantize BF16 paged prefix `K` and `V` into page-interleaved contiguous symmetric `INT8` + `float2` scales (`D = 128`).
+pub const RELPOS_PREQUANT_KV_BF16_TO_I8_HD128_KERNEL: &str = "relpos_prequant_kv_bf16_to_i8_hd128";
+/// Pure-prefix `BQ = 64` Split-KV kernel over pre-quantized `INT8` `K`+`V` (`127 TFLOPS` `qk_i8` + `bfloat x int8` `pv32`).
+pub const ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_PREFIX_KV_I8_HD128_KERNEL: &str =
+    "attn_relpos_paged_bf16_tensor_gqa64_split_prefix_kv_i8_hd128";
 
 /// Apple10 Metal 4 GQA (`2..=4`) query pre-pack/scale/clip (`FP32 -> FP16`) kernel.
 pub const RELPOS_PREP_Q_GQA_F16_KERNEL: &str = "relpos_prep_q_gqa_f16";
@@ -1876,6 +1898,7 @@ pub fn encode_relpos_paged_attention_mma_gqa_bq8_batched(
     )
 }
 
+const RELPOS_BF16_SPLIT_FLAG_OUT_F16: u32 = 1u32 << 16;
 const RELPOS_BF16_SPLIT_FLAG_TREE_META: u32 = 1u32 << 17;
 const RELPOS_BF16_SPLIT_NARROW_ROWS: usize = 32;
 const RELPOS_BF16_SPLIT_WIDE_ROWS: usize = 64;
@@ -2065,6 +2088,25 @@ pub fn encode_relpos_paged_attention_tensor_gqa_split_t16_opt(
     tree_meta: Option<&Buffer>,
     rel_proj_t: Option<&Buffer>,
 ) -> Result<(), GpuError> {
+    encode_relpos_paged_attention_tensor_gqa_split_full_opt(
+        encoder, cfg, scratch, tree_meta, rel_proj_t, None, None,
+    )
+}
+
+/// Dispatch Apple10+ Metal 4 direct-DMA `bfloat` Split-KV GQA-shared paged RelPos attention
+/// (`HD = 128`, `page_size == 32`, `1 <= GQA <= 4`, `rel_dim <= 32`) with optional `REL_T16`
+/// transposed `rel_proj`, optional direct zero-padded FP16 output (`out_f16`), and optional
+/// `INT8`-`K` pre-quantization scratch (`(k_i8, k_scale)`) for long-context prefill chunks.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_relpos_paged_attention_tensor_gqa_split_full_opt(
+    encoder: &Encoder<'_>,
+    cfg: RelPosPagedAttentionLaunch<'_>,
+    scratch: RelPosAttnSplitScratch<'_>,
+    tree_meta: Option<&Buffer>,
+    rel_proj_t: Option<&Buffer>,
+    out_f16: Option<(&Buffer, usize)>,
+    prequant_k: Option<(&Buffer, &Buffer)>,
+) -> Result<(), GpuError> {
     check_paged_flash_hd128_invariants(cfg)?;
     if cfg.layout.page_size != 32 {
         return Err(GpuError::Encode(format!(
@@ -2077,6 +2119,13 @@ pub fn encode_relpos_paged_attention_tensor_gqa_split_t16_opt(
         return Err(GpuError::Encode(format!(
             "attn_relpos_paged_tensor_gqa_split_hd128 requires 1 <= GQA <= 4, got {n_rep}"
         )));
+    }
+    if let Some((out_h, pad_align)) = out_f16 {
+        let req_h = pad_align
+            .max(cfg.num_queries)
+            .checked_mul(cfg.num_q_heads * 128 * 2)
+            .ok_or_else(|| GpuError::Encode("bf16 split out_f16 byte overflow".into()))?;
+        check_buf_bytes(out_h, req_h, "bf16 split out_f16")?;
     }
     if let Some(tm) = tree_meta {
         if cfg.num_queries > 32 {
@@ -2130,12 +2179,6 @@ pub fn encode_relpos_paged_attention_tensor_gqa_split_t16_opt(
     } else {
         ATTN_RELPOS_PAGED_TENSOR_GQA_SPLIT_HD128_KERNEL
     };
-    let prefix_kernel = if use_bq64 {
-        ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_PREFIX_HD128_KERNEL
-    } else {
-        ATTN_RELPOS_PAGED_BF16_TENSOR_GQA_SPLIT_PREFIX_HD128_KERNEL
-    };
-
     let k_end_last = cfg.start_pos + cfg.num_queries;
     let tg_k_start_raw = match cfg.window_size {
         Some(w) if cfg.start_pos + 1 > w => cfg.start_pos + 1 - w,
@@ -2152,12 +2195,63 @@ pub fn encode_relpos_paged_attention_tensor_gqa_split_t16_opt(
         0
     };
     let max_tail_pages = tg_page_end.saturating_sub(prefix_pages);
+    let kv_dim = cfg.num_kv_heads * 128;
+    let req_kv_i8_bytes = prefix_pages.saturating_mul(2 * 32 * kv_dim);
+    let req_kv_sc_bytes = prefix_pages.saturating_mul(32 * cfg.num_kv_heads * 8);
+    let active_prequant_k = prequant_k.filter(|&(kv_i8, kv_sc)| {
+        tree_meta.is_none()
+            && cfg.window_size.is_none()
+            && use_bq64
+            && cfg.num_queries >= 128
+            && prefix_pages >= RELPOS_BF16_SPLIT_PREFIX_MIN_PAGES
+            && max_tail_pages > 0
+            && kv_i8.len() >= req_kv_i8_bytes
+            && kv_sc.len() >= req_kv_sc_bytes
+            && dev
+                .max_threads_per_threadgroup(RELPOS_PREQUANT_KV_BF16_TO_I8_HD128_KERNEL)
+                .is_some_and(|m| m >= 256)
+            && dev
+                .max_threads_per_threadgroup(
+                    ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_PREFIX_KV_I8_HD128_KERNEL,
+                )
+                .is_some_and(|m| m >= 128)
+    });
+    let use_bq128_prefix = active_prequant_k.is_none()
+        && cfg.window_size.is_none()
+        && use_bq64
+        && (256..=3072).contains(&flat_rows)
+        && prefix_pages >= RELPOS_BF16_SPLIT_PREFIX_MIN_PAGES
+        && max_tail_pages > 0
+        && dev
+            .max_threads_per_threadgroup(
+                ATTN_RELPOS_PAGED_BF16_TENSOR_GQA128_SPLIT_PREFIX_HD128_KERNEL,
+            )
+            .is_some_and(|m| m >= 256);
+    let prefix_kernel = if active_prequant_k.is_some() {
+        ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_PREFIX_KV_I8_HD128_KERNEL
+    } else if use_bq128_prefix {
+        ATTN_RELPOS_PAGED_BF16_TENSOR_GQA128_SPLIT_PREFIX_HD128_KERNEL
+    } else if use_bq64 {
+        ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_PREFIX_HD128_KERNEL
+    } else {
+        ATTN_RELPOS_PAGED_BF16_TENSOR_GQA_SPLIT_PREFIX_HD128_KERNEL
+    };
+    let prefix_q_blocks = if use_bq128_prefix {
+        flat_rows.div_ceil(128).max(1)
+    } else {
+        q_blocks
+    };
+    let prefix_threads = if use_bq128_prefix {
+        256usize
+    } else {
+        threads_per_tg
+    };
     let allow_prefix_split =
         cfg.window_size.is_none() && dev.max_threads_per_threadgroup(prefix_kernel).is_some();
 
-    let plan = choose_relpos_bf16_tensor_split_plan(
+    let mut plan = choose_relpos_bf16_tensor_split_plan(
         cfg.num_kv_heads,
-        q_blocks,
+        prefix_q_blocks,
         total_pages,
         prefix_pages,
         max_tail_pages,
@@ -2166,6 +2260,19 @@ pub fn encode_relpos_paged_attention_tensor_gqa_split_t16_opt(
         use_bq64,
         allow_prefix_split,
     );
+    if use_bq128_prefix && matches!(plan, RelPosBf16SplitPlan::Unified { .. }) {
+        plan = choose_relpos_bf16_tensor_split_plan(
+            cfg.num_kv_heads,
+            q_blocks,
+            total_pages,
+            prefix_pages,
+            max_tail_pages,
+            cfg.num_queries,
+            scratch.max_slots_per_head,
+            use_bq64,
+            false,
+        );
+    }
 
     let total_splits = match plan {
         RelPosBf16SplitPlan::Unified { splits, .. } => splits,
@@ -2187,6 +2294,14 @@ pub fn encode_relpos_paged_attention_tensor_gqa_split_t16_opt(
         check_buf_bytes(scratch.partial_ml, ml_bytes, "split partial_ml")?;
     }
 
+    let out_f16_flag = if out_f16.is_some() {
+        RELPOS_BF16_SPLIT_FLAG_OUT_F16
+    } else {
+        0u32
+    };
+    let dst_out = out_f16.map_or(cfg.out, |(b, _)| b);
+    let pad_align_u32 = out_f16.map_or(0u32, |(_, pa)| pa as u32);
+
     let make_split_params = |paged_bytes: &[u8],
                              flags_or: u32,
                              split_offset: usize,
@@ -2204,13 +2319,33 @@ pub fn encode_relpos_paged_attention_tensor_gqa_split_t16_opt(
         buf
     };
 
+    let patch_reduce_params = |base_bytes: &[u8]| {
+        let mut buf = base_bytes.to_vec();
+        if out_f16_flag != 0 {
+            let cur = u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]);
+            buf[32..36].copy_from_slice(&(cur | out_f16_flag).to_le_bytes());
+            buf[60..64].copy_from_slice(&pad_align_u32.to_le_bytes());
+        }
+        buf
+    };
+
     match plan {
         RelPosBf16SplitPlan::Unified {
             splits,
             pages_per_split,
         } => {
             let v = validate_relpos_paged_attention(cfg, splits as u32, pages_per_split as u32)?;
-            let sp = make_split_params(&v.paged_params, 0, 0, splits, 0);
+            let sp = make_split_params(
+                &v.paged_params,
+                if splits == 1 { out_f16_flag } else { 0 },
+                0,
+                splits,
+                if splits == 1 && out_f16.is_some() {
+                    pad_align_u32 as usize
+                } else {
+                    0
+                },
+            );
             encoder.bind(0, cfg.q);
             encoder.bind(1, cfg.pool);
             encoder.bind(2, cfg.page_table);
@@ -2222,7 +2357,7 @@ pub fn encode_relpos_paged_attention_tensor_gqa_split_t16_opt(
             encoder.bind(8, v.attn_gate);
             encoder.bind(9, scratch.partial_v);
             encoder.bind(10, scratch.partial_ml);
-            encoder.bind(11, cfg.out);
+            encoder.bind(11, dst_out);
             let grid_x = cfg.num_kv_heads * splits * q_blocks;
             if let Some(tm) = tree_meta {
                 encoder.bind(12, tm);
@@ -2233,12 +2368,13 @@ pub fn encode_relpos_paged_attention_tensor_gqa_split_t16_opt(
             encoder.dispatch_threadgroups(full_kernel, grid_x, 1, threads_per_tg)?;
 
             if splits > 1 {
+                let red_params = patch_reduce_params(&v.base_params);
                 encoder.bind(0, scratch.partial_v);
                 encoder.bind(1, scratch.partial_ml);
                 encoder.bind(2, v.sinks);
                 encoder.bind(3, v.attn_gate);
-                encoder.bind(4, cfg.out);
-                encoder.set_bytes(5, &v.base_params);
+                encoder.bind(4, dst_out);
+                encoder.set_bytes(5, &red_params);
                 encoder.dispatch_threadgroups(
                     ATTN_RELPOS_BF16_KV_REDUCE_KERNEL,
                     cfg.num_q_heads,
@@ -2255,32 +2391,68 @@ pub fn encode_relpos_paged_attention_tensor_gqa_split_t16_opt(
         } => {
             let v_pfx =
                 validate_relpos_paged_attention(cfg, total_splits as u32, prefix_pps as u32)?;
-            let pfx_flags = if tree_meta.is_some() {
-                RELPOS_BF16_SPLIT_FLAG_TREE_META
+            if let Some((kv_i8_buf, kv_sc_buf)) = active_prequant_k {
+                let mut pq_params = Vec::with_capacity(24);
+                pq_params.extend_from_slice(&(cfg.layout.slot_bytes() as u64).to_le_bytes());
+                push_u32(&mut pq_params, cfg.layout.k_offset(cfg.attn_layer));
+                push_u32(&mut pq_params, cfg.layout.v_offset(cfg.attn_layer));
+                push_u32(&mut pq_params, cfg.num_kv_heads as u32);
+                push_u32(&mut pq_params, prefix_pages as u32);
+                encoder.bind(0, cfg.pool);
+                encoder.bind(1, cfg.page_table);
+                encoder.bind(2, kv_i8_buf);
+                encoder.bind(3, kv_sc_buf);
+                encoder.set_bytes(4, &pq_params);
+                encoder.dispatch_threadgroups(
+                    RELPOS_PREQUANT_KV_BF16_TO_I8_HD128_KERNEL,
+                    cfg.num_kv_heads,
+                    prefix_pages,
+                    256,
+                )?;
+
+                let sp_pfx =
+                    make_split_params(&v_pfx.paged_params, 0, 0, prefix_splits, prefix_pages);
+                encoder.bind(0, cfg.q);
+                encoder.bind(1, v_pfx.q_scale);
+                encoder.bind(2, kv_i8_buf);
+                encoder.bind(3, kv_sc_buf);
+                encoder.bind(4, scratch.partial_v);
+                encoder.bind(5, scratch.partial_ml);
+                encoder.set_bytes(6, &sp_pfx);
+                encoder.dispatch_threadgroups(
+                    ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_PREFIX_KV_I8_HD128_KERNEL,
+                    cfg.num_kv_heads * prefix_splits * q_blocks,
+                    1,
+                    128,
+                )?;
             } else {
-                0
-            };
-            let sp_pfx = make_split_params(
-                &v_pfx.paged_params,
-                pfx_flags,
-                0,
-                prefix_splits,
-                prefix_pages,
-            );
-            encoder.bind(0, cfg.q);
-            encoder.bind(1, cfg.pool);
-            encoder.bind(2, cfg.page_table);
-            encoder.bind(3, v_pfx.q_scale);
-            encoder.bind(4, scratch.partial_v);
-            encoder.bind(5, scratch.partial_ml);
-            encoder.bind(6, tree_meta.unwrap_or(cfg.q));
-            encoder.set_bytes(7, &sp_pfx);
-            encoder.dispatch_threadgroups(
-                prefix_kernel,
-                cfg.num_kv_heads * prefix_splits * q_blocks,
-                1,
-                threads_per_tg,
-            )?;
+                let pfx_flags = if tree_meta.is_some() {
+                    RELPOS_BF16_SPLIT_FLAG_TREE_META
+                } else {
+                    0
+                };
+                let sp_pfx = make_split_params(
+                    &v_pfx.paged_params,
+                    pfx_flags,
+                    0,
+                    prefix_splits,
+                    prefix_pages,
+                );
+                encoder.bind(0, cfg.q);
+                encoder.bind(1, cfg.pool);
+                encoder.bind(2, cfg.page_table);
+                encoder.bind(3, v_pfx.q_scale);
+                encoder.bind(4, scratch.partial_v);
+                encoder.bind(5, scratch.partial_ml);
+                encoder.bind(6, tree_meta.unwrap_or(cfg.q));
+                encoder.set_bytes(7, &sp_pfx);
+                encoder.dispatch_threadgroups(
+                    prefix_kernel,
+                    cfg.num_kv_heads * prefix_splits * prefix_q_blocks,
+                    1,
+                    prefix_threads,
+                )?;
+            }
 
             let v_tail =
                 validate_relpos_paged_attention(cfg, total_splits as u32, tail_pps as u32)?;
@@ -2302,7 +2474,7 @@ pub fn encode_relpos_paged_attention_tensor_gqa_split_t16_opt(
             encoder.bind(8, v_tail.attn_gate);
             encoder.bind(9, scratch.partial_v);
             encoder.bind(10, scratch.partial_ml);
-            encoder.bind(11, cfg.out);
+            encoder.bind(11, dst_out);
             if let Some(tm) = tree_meta {
                 encoder.bind(12, tm);
                 encoder.set_bytes(13, &sp_tail);
@@ -2316,16 +2488,373 @@ pub fn encode_relpos_paged_attention_tensor_gqa_split_t16_opt(
                 threads_per_tg,
             )?;
 
+            let red_params = patch_reduce_params(&v_tail.base_params);
             encoder.bind(0, scratch.partial_v);
             encoder.bind(1, scratch.partial_ml);
             encoder.bind(2, v_tail.sinks);
             encoder.bind(3, v_tail.attn_gate);
-            encoder.bind(4, cfg.out);
-            encoder.set_bytes(5, &v_tail.base_params);
+            encoder.bind(4, dst_out);
+            encoder.set_bytes(5, &red_params);
             encoder.dispatch_threadgroups(
                 ATTN_RELPOS_BF16_KV_REDUCE_KERNEL,
                 cfg.num_q_heads,
                 cfg.num_queries,
+                32,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Multi-lane (`1..=8`) batched Apple10+ Metal 4 `bfloat` Split-KV GQA-shared `REL_T16` +
+/// pure-prefix paged RelPos attention (`HD = 128`, `page_size == 32`, `rel_dim == 16`) with
+/// optional direct zero-padded FP16 output (`out_f16`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_relpos_paged_attention_bf16_tensor_gqa_split_batched_opt(
+    encoder: &Encoder<'_>,
+    base_cfg: RelPosPagedAttentionLaunch<'_>,
+    lanes: &[RelPosPagedLaneSlice<'_>],
+    scratch: RelPosAttnSplitScratch<'_>,
+    tree_meta: Option<&Buffer>,
+    out_f16: Option<(&Buffer, usize)>,
+    rel_proj_t: &Buffer,
+) -> Result<(), GpuError> {
+    if lanes.is_empty() || lanes.len() > 8 {
+        return Err(GpuError::Encode(
+            "batched BF16 tensor split attention requires 1..=8 lanes".into(),
+        ));
+    }
+    if lanes.len() == 1 && lanes[0].row_offset == 0 && lanes[0].rows == base_cfg.num_queries {
+        let l = lanes[0];
+        let single_cfg = RelPosPagedAttentionLaunch {
+            start_pos: l.start_pos,
+            window_size: l.window_size,
+            page_table: l.page_table,
+            max_pages: l.max_pages,
+            ..base_cfg
+        };
+        return encode_relpos_paged_attention_tensor_gqa_split_full_opt(
+            encoder,
+            single_cfg,
+            scratch,
+            tree_meta,
+            Some(rel_proj_t),
+            out_f16,
+            None,
+        );
+    }
+    check_paged_flash_hd128_invariants(base_cfg)?;
+    if base_cfg.layout.page_size != 32 {
+        return Err(GpuError::Encode(
+            "batched BF16 tensor split attention requires page_size == 32".into(),
+        ));
+    }
+    let n_rep = base_cfg
+        .num_q_heads
+        .checked_div(base_cfg.num_kv_heads)
+        .unwrap_or(0);
+    if !(1..=4).contains(&n_rep) {
+        return Err(GpuError::Encode(
+            "batched BF16 tensor split attention requires 1 <= GQA <= 4".into(),
+        ));
+    }
+    if let Some((out_h, pad_align)) = out_f16 {
+        let req_h = pad_align
+            .max(base_cfg.num_queries)
+            .checked_mul(base_cfg.num_q_heads * 128 * 2)
+            .ok_or_else(|| GpuError::Encode("batched bf16 split out_f16 overflow".into()))?;
+        check_buf_bytes(out_h, req_h, "batched bf16 split out_f16")?;
+    }
+    if let Some(tm) = tree_meta {
+        let req_tm = lanes
+            .len()
+            .checked_mul(32 * 8)
+            .ok_or_else(|| GpuError::Encode("batched bf16 tree_meta overflow".into()))?;
+        check_buf_bytes(tm, req_tm, "batched bf16 tree_meta")?;
+    }
+
+    let mut max_lane_rows = 0usize;
+    let mut max_total_pages = 1usize;
+    let mut max_prefix_pages = 0usize;
+    let mut max_tail_pages = 0usize;
+    let mut all_global = true;
+    let rel_extent = base_cfg
+        .rel_pos
+        .filter(|r| r.rel_dim > 0)
+        .map(|r| r.rel_extent);
+    let mut lane_meta = Vec::with_capacity(lanes.len() * 16);
+    let mut lane_max_pages = Vec::with_capacity(lanes.len() * 4);
+    for l in lanes {
+        if l.rows == 0 || l.rows > 32 || l.row_offset.saturating_add(l.rows) > base_cfg.num_queries
+        {
+            return Err(GpuError::Encode(
+                "invalid lane bounds for batched BF16 tensor split attention".into(),
+            ));
+        }
+        max_lane_rows = max_lane_rows.max(l.rows);
+        let k_end = l.start_pos + l.rows;
+        let tg_k_start = match l.window_size {
+            Some(w) if l.start_pos + 1 > w => l.start_pos + 1 - w,
+            _ => 0,
+        };
+        let pg_start = tg_k_start / 32;
+        let pg_end = k_end.div_ceil(32).min(l.max_pages);
+        max_total_pages = max_total_pages.max(pg_end.saturating_sub(pg_start).max(1));
+        if l.window_size.is_some() {
+            all_global = false;
+        } else {
+            let pfx = relpos_bf16_safe_prefix_end_pages(l.start_pos, rel_extent, l.max_pages);
+            max_prefix_pages = max_prefix_pages.max(pfx);
+            max_tail_pages = max_tail_pages.max(pg_end.saturating_sub(pfx));
+        }
+        push_u32(&mut lane_meta, l.row_offset as u32);
+        push_u32(&mut lane_meta, l.rows as u32);
+        push_u32(&mut lane_meta, l.start_pos as u32);
+        push_u32(&mut lane_meta, l.window_size.unwrap_or(0) as u32);
+        push_u32(&mut lane_max_pages, l.max_pages as u32);
+    }
+
+    let max_flat_rows = max_lane_rows.saturating_mul(n_rep);
+    let use_bq64 = max_flat_rows > RELPOS_BF16_SPLIT_NARROW_ROWS;
+    let bq_rows = if use_bq64 {
+        RELPOS_BF16_SPLIT_WIDE_ROWS
+    } else {
+        RELPOS_BF16_SPLIT_NARROW_ROWS
+    };
+    let threads_per_tg = if use_bq64 { 128usize } else { 64usize };
+    let max_q_blocks = max_flat_rows.div_ceil(bq_rows).max(1);
+
+    let full_b8_kernel = match (use_bq64, tree_meta.is_some()) {
+        (true, true) => ATTN_RELPOS_PAGED_TREE_BF16_TENSOR_GQA64_SPLIT_B8_T16_HD128_KERNEL,
+        (true, false) => ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_B8_T16_HD128_KERNEL,
+        (false, true) => ATTN_RELPOS_PAGED_TREE_BF16_TENSOR_GQA_SPLIT_B8_T16_HD128_KERNEL,
+        (false, false) => ATTN_RELPOS_PAGED_BF16_TENSOR_GQA_SPLIT_B8_T16_HD128_KERNEL,
+    };
+    let prefix_b8_kernel = if use_bq64 {
+        ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_PREFIX_B8_HD128_KERNEL
+    } else {
+        ATTN_RELPOS_PAGED_BF16_TENSOR_GQA_SPLIT_PREFIX_B8_HD128_KERNEL
+    };
+    let allow_prefix_split = all_global
+        && encoder
+            .device()
+            .max_threads_per_threadgroup(prefix_b8_kernel)
+            .is_some();
+
+    let plan = choose_relpos_bf16_tensor_split_plan(
+        base_cfg.num_kv_heads * lanes.len(),
+        max_q_blocks,
+        max_total_pages,
+        if all_global { max_prefix_pages } else { 0 },
+        if all_global { max_tail_pages } else { 0 },
+        base_cfg.num_queries,
+        scratch.max_slots_per_head,
+        use_bq64,
+        allow_prefix_split,
+    );
+
+    let total_splits = match plan {
+        RelPosBf16SplitPlan::Unified { splits, .. } => splits,
+        RelPosBf16SplitPlan::PrefixTail {
+            prefix_splits,
+            tail_splits,
+            ..
+        } => prefix_splits + tail_splits,
+    };
+
+    let total_slots = base_cfg
+        .num_queries
+        .checked_mul(total_splits)
+        .ok_or_else(|| GpuError::Encode("batched bf16 split slot count overflow".into()))?;
+    if total_splits > 1 {
+        let pv_bytes = checked_f32_bytes(total_slots, base_cfg.num_q_heads * 128, "partial_v")?;
+        let ml_bytes = checked_f32_bytes(total_slots, base_cfg.num_q_heads * 2, "partial_ml")?;
+        check_buf_bytes(scratch.partial_v, pv_bytes, "partial_v")?;
+        check_buf_bytes(scratch.partial_ml, ml_bytes, "partial_ml")?;
+    }
+
+    let out_f16_flag = if out_f16.is_some() {
+        RELPOS_BF16_SPLIT_FLAG_OUT_F16
+    } else {
+        0u32
+    };
+    let dst_out = out_f16.map_or(base_cfg.out, |(b, _)| b);
+    let pad_align_u32 = out_f16.map_or(0u32, |(_, pa)| pa as u32);
+
+    let make_b8_params = |paged_bytes: &[u8],
+                          flags_or: u32,
+                          split_offset: usize,
+                          local_splits: usize,
+                          pfx_end: usize| {
+        let mut buf = Vec::with_capacity(112);
+        buf.extend_from_slice(paged_bytes);
+        if flags_or != 0 {
+            let cur = u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]);
+            buf[32..36].copy_from_slice(&(cur | flags_or).to_le_bytes());
+        }
+        let split_range = ((local_splits as u32) << 16) | ((split_offset as u32) & 0xFFFF);
+        push_u32(&mut buf, split_range);
+        push_u32(&mut buf, pfx_end as u32);
+        push_u32(&mut buf, lanes.len() as u32);
+        push_u32(&mut buf, max_q_blocks as u32);
+        push_u32(&mut buf, 0);
+        push_u32(&mut buf, 0);
+        buf
+    };
+
+    let patch_reduce_params = |base_bytes: &[u8]| {
+        let mut buf = base_bytes.to_vec();
+        if out_f16_flag != 0 {
+            let cur = u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]);
+            buf[32..36].copy_from_slice(&(cur | out_f16_flag).to_le_bytes());
+            buf[60..64].copy_from_slice(&pad_align_u32.to_le_bytes());
+        }
+        buf
+    };
+
+    let fb_pt = lanes[0].page_table;
+    match plan {
+        RelPosBf16SplitPlan::Unified {
+            splits,
+            pages_per_split,
+        } => {
+            let v =
+                validate_relpos_paged_attention(base_cfg, splits as u32, pages_per_split as u32)?;
+            let bp = make_b8_params(
+                &v.paged_params,
+                if splits == 1 { out_f16_flag } else { 0 },
+                0,
+                splits,
+                if splits == 1 && out_f16.is_some() {
+                    pad_align_u32 as usize
+                } else {
+                    0
+                },
+            );
+            encoder.bind(0, base_cfg.q);
+            encoder.bind(1, base_cfg.pool);
+            encoder.bind(2, v.r_queries);
+            encoder.bind(3, rel_proj_t);
+            encoder.bind(4, v.q_scale);
+            encoder.bind(5, v.r_scale);
+            encoder.bind(6, v.sinks);
+            encoder.bind(7, v.attn_gate);
+            encoder.bind(8, scratch.partial_v);
+            encoder.bind(9, scratch.partial_ml);
+            encoder.bind(10, dst_out);
+            for idx in 0..8 {
+                encoder.bind(11 + idx, lanes.get(idx).map_or(fb_pt, |l| l.page_table));
+            }
+            if let Some(tm) = tree_meta {
+                encoder.bind(19, tm);
+                encoder.set_bytes(20, &bp);
+                encoder.set_bytes(21, &lane_meta);
+                encoder.set_bytes(22, &lane_max_pages);
+            } else {
+                encoder.set_bytes(19, &bp);
+                encoder.set_bytes(20, &lane_meta);
+                encoder.set_bytes(21, &lane_max_pages);
+            }
+            encoder.dispatch_threadgroups(
+                full_b8_kernel,
+                base_cfg.num_kv_heads * splits * max_q_blocks,
+                lanes.len(),
+                threads_per_tg,
+            )?;
+            if splits > 1 {
+                let red_params = patch_reduce_params(&v.base_params);
+                encoder.bind(0, scratch.partial_v);
+                encoder.bind(1, scratch.partial_ml);
+                encoder.bind(2, v.sinks);
+                encoder.bind(3, v.attn_gate);
+                encoder.bind(4, dst_out);
+                encoder.set_bytes(5, &red_params);
+                encoder.dispatch_threadgroups(
+                    ATTN_RELPOS_BF16_KV_REDUCE_KERNEL,
+                    base_cfg.num_q_heads,
+                    base_cfg.num_queries,
+                    32,
+                )?;
+            }
+        }
+        RelPosBf16SplitPlan::PrefixTail {
+            prefix_splits,
+            prefix_pps,
+            tail_splits,
+            tail_pps,
+        } => {
+            let v_pfx =
+                validate_relpos_paged_attention(base_cfg, total_splits as u32, prefix_pps as u32)?;
+            let pfx_flags = if tree_meta.is_some() {
+                RELPOS_BF16_SPLIT_FLAG_TREE_META
+            } else {
+                0
+            };
+            let bp_pfx = make_b8_params(&v_pfx.paged_params, pfx_flags, 0, prefix_splits, 0);
+            encoder.bind(0, base_cfg.q);
+            encoder.bind(1, base_cfg.pool);
+            encoder.bind(2, v_pfx.q_scale);
+            encoder.bind(3, scratch.partial_v);
+            encoder.bind(4, scratch.partial_ml);
+            for idx in 0..8 {
+                encoder.bind(5 + idx, lanes.get(idx).map_or(fb_pt, |l| l.page_table));
+            }
+            encoder.bind(13, tree_meta.unwrap_or(base_cfg.q));
+            encoder.set_bytes(14, &bp_pfx);
+            encoder.set_bytes(15, &lane_meta);
+            encoder.set_bytes(16, &lane_max_pages);
+            encoder.dispatch_threadgroups(
+                prefix_b8_kernel,
+                base_cfg.num_kv_heads * prefix_splits * max_q_blocks,
+                lanes.len(),
+                threads_per_tg,
+            )?;
+
+            let v_tail =
+                validate_relpos_paged_attention(base_cfg, total_splits as u32, tail_pps as u32)?;
+            let bp_tail = make_b8_params(&v_tail.paged_params, 0, prefix_splits, tail_splits, 0);
+            encoder.bind(0, base_cfg.q);
+            encoder.bind(1, base_cfg.pool);
+            encoder.bind(2, v_tail.r_queries);
+            encoder.bind(3, rel_proj_t);
+            encoder.bind(4, v_tail.q_scale);
+            encoder.bind(5, v_tail.r_scale);
+            encoder.bind(6, v_tail.sinks);
+            encoder.bind(7, v_tail.attn_gate);
+            encoder.bind(8, scratch.partial_v);
+            encoder.bind(9, scratch.partial_ml);
+            encoder.bind(10, dst_out);
+            for idx in 0..8 {
+                encoder.bind(11 + idx, lanes.get(idx).map_or(fb_pt, |l| l.page_table));
+            }
+            if let Some(tm) = tree_meta {
+                encoder.bind(19, tm);
+                encoder.set_bytes(20, &bp_tail);
+                encoder.set_bytes(21, &lane_meta);
+                encoder.set_bytes(22, &lane_max_pages);
+            } else {
+                encoder.set_bytes(19, &bp_tail);
+                encoder.set_bytes(20, &lane_meta);
+                encoder.set_bytes(21, &lane_max_pages);
+            }
+            encoder.dispatch_threadgroups(
+                full_b8_kernel,
+                base_cfg.num_kv_heads * tail_splits * max_q_blocks,
+                lanes.len(),
+                threads_per_tg,
+            )?;
+
+            let red_params = patch_reduce_params(&v_tail.base_params);
+            encoder.bind(0, scratch.partial_v);
+            encoder.bind(1, scratch.partial_ml);
+            encoder.bind(2, v_tail.sinks);
+            encoder.bind(3, v_tail.attn_gate);
+            encoder.bind(4, dst_out);
+            encoder.set_bytes(5, &red_params);
+            encoder.dispatch_threadgroups(
+                ATTN_RELPOS_BF16_KV_REDUCE_KERNEL,
+                base_cfg.num_q_heads,
+                base_cfg.num_queries,
                 32,
             )?;
         }

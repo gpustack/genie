@@ -1268,6 +1268,8 @@ constant uint INK2_ATTN_FLAG_LOG_SCALE = 1u << 7u;
 constant uint INK2_ATTN_FLAG_CLIP_KEYS = 1u << 8u;
 constant uint INK2_ATTN_FLAG_NORM_V = 1u << 9u;
 // Bit 10 (`ATTN_FLAG_BF16_KV`) is consumed by the FlashAttention-2 prefill kernels.
+// Bit 16 (`ATTN_FLAG_OUT_F16`) writes half output (+ optional zero-padding up to `p.pad1` rows).
+constant uint INK2_ATTN_FLAG_OUT_F16 = 1u << 16u;
 constant float INK2_INV_SQRT_128 = 0.08838834764831845f;
 
 struct RelPosAttnParams {
@@ -2491,7 +2493,20 @@ kernel void attn_relpos_bf16_kv_reduce(device const float* partial_v [[buffer(0)
             ink2_sigmoid_f32(g4.w)
         );
     }
-    reinterpret_cast<device float4*>(out + out_base)[lane] = val;
+    if ((p.flags & INK2_ATTN_FLAG_OUT_F16) != 0u) {
+        device half* out_h = reinterpret_cast<device half*>(out);
+        reinterpret_cast<device half4*>(out_h + out_base)[lane] =
+            half4(clamp(val, float4(-65504.0f), float4(65504.0f)));
+        if (qi == 0u && p.pad1 > p.num_queries) {
+            const ulong q_dim = ulong(p.num_q_heads) * 128ul;
+            const ulong h_off = ulong(h) * 128ul;
+            for (uint pr = p.num_queries; pr < p.pad1; ++pr) {
+                reinterpret_cast<device half4*>(out_h + ulong(pr) * q_dim + h_off)[lane] = half4(0.0h);
+            }
+        }
+    } else {
+        reinterpret_cast<device float4*>(out + out_base)[lane] = val;
+    }
 }
 
 // ---------------------------------------------------------------------------

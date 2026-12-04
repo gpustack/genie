@@ -1446,6 +1446,59 @@ fn q6_q8_sg_tensor_m32_and_hybrid_loop_controllers_match_fp64_oracle() {
                     "q8_matmul_sg_tensor_m32 ({m}x{n}x{k}) failed: max_abs={max_abs8}, scaled={scaled8}"
                 );
             }
+            // Exercise `q8_matmul_sg_tensor_sk4_m16` (`rows <= 16 && in_features >= 1024`) vs FP64 oracle:
+            if m <= 16 {
+                let k_sk4 = 1024usize;
+                let n_sk4 = 190usize;
+                let x = prng_f32(m * k_sk4, 0x7650 + m as u64, 0.5);
+                let x_buf = device.buffer_from_bytes(&f32_bytes(&x)).unwrap();
+                let x_half = device.buffer(q4_tensor_padded_rows(m) * k_sk4 * 2).unwrap();
+                let q8 = prng_u8(n_sk4 * k_sk4, 0x7651 + m as u64, 256);
+                let p8 = pack_q8_words(&q8);
+                let groups_sk4 = n_sk4 * (k_sk4 / 64);
+                let scales8: Vec<u16> = prng_f32(groups_sk4, 0x7652 + m as u64, 0.008)
+                    .into_iter()
+                    .map(|v| f32_to_bf16_rne(v.abs().max(1e-5)))
+                    .collect();
+                let biases8: Vec<u16> = prng_f32(groups_sk4, 0x7653 + m as u64, 0.15)
+                    .into_iter()
+                    .map(f32_to_bf16_rne)
+                    .collect();
+                let mut want8 = vec![0.0f32; m * n_sk4];
+                for r in 0..m {
+                    for c in 0..n_sk4 {
+                        let mut acc = 0.0f64;
+                        for g in 0..(k_sk4 / 64) {
+                            let s = bf16_to_f64(scales8[c * (k_sk4 / 64) + g]);
+                            let b = bf16_to_f64(biases8[c * (k_sk4 / 64) + g]);
+                            for j in 0..64 {
+                                let ki = g * 64 + j;
+                                acc += f64::from(x[r * k_sk4 + ki])
+                                    * (f64::from(q8[c * k_sk4 + ki]) * s + b);
+                            }
+                        }
+                        want8[r * n_sk4 + c] = acc as f32;
+                    }
+                }
+                let p8_buf = device.buffer_from_bytes(&u32_bytes(&p8)).unwrap();
+                let s8_buf = device.buffer_from_bytes(&u16_bytes(&scales8)).unwrap();
+                let b8_buf = device.buffer_from_bytes(&u16_bytes(&biases8)).unwrap();
+                let out8_buf = device.buffer(m * n_sk4 * 4).unwrap();
+                let shape_sk4 = TensorMatmulShape::new(m, n_sk4, k_sk4).unwrap();
+                let enc = device.encode().unwrap();
+                encode_f32_to_f16(&enc, &x_buf, &x_half, m, k_sk4).unwrap();
+                encode_q8_matmul_tensor_f16_fast(
+                    &enc, shape_sk4, &x_half, &p8_buf, &s8_buf, &b8_buf, &out8_buf,
+                )
+                .unwrap();
+                enc.finish().unwrap();
+                let got8 = out8_buf.read_f32().unwrap();
+                let (max_abs8, scaled8, ok8) = check_scaled_tol(&got8, &want8, 2.5e-3);
+                assert!(
+                    ok8,
+                    "q8_matmul_sg_tensor_sk4_m16 ({m}x{n_sk4}x{k_sk4}) failed: max_abs={max_abs8}, scaled={scaled8}"
+                );
+            }
 
             // Split-5 Q6 parity (`[128, 64, 64, 128, 64] = 448` cols) vs contiguous fast Q6:
             let widths = [128usize, 64, 64, 128, 64];
@@ -3031,9 +3084,11 @@ fn q6_sk4_m32_split5_and_tree_shortconv_parity_and_negative_controls() {
             (8, 128, 192),
             (9, 100, 192),
             (16, 160, 576),
+            (16, 100, 1024),
             (17, 100, 192),
             (24, 256, 192),
             (32, 100, 576),
+            (32, 100, 1024),
         ] {
             let seed = 0xE200_u64 ^ ((rows as u64) << 12) ^ (out_features as u64);
             let x_vals = prng_f32(rows * in_features, seed ^ 1, 0.9);
@@ -4032,5 +4087,717 @@ fn relpos_int8_direct_dma_unsplit_gqa64_full_shape_matrix_and_negative_controls(
                 "page_size=16 fallback failed at qi={qi} d={d}: {diff} > {lim}"
             );
         }
+    }
+}
+
+#[test]
+fn shortconv_kv_pair_tree_kv_prep_paged_b4_matches_unfused() {
+    use metal::kv_pool::{KvFormat, KvPoolLayout};
+    use metal::nn::loop_ops::{RelPosPagedLaneSlice, ShortConvLaneSlice};
+    use metal::nn::moe::{
+        encode_kv_prep_paged_batched_fmt, encode_shortconv_kv_pair_tree_batched,
+        try_encode_shortconv_kv_pair_tree_kv_prep_paged_b4, EXTRA_SMALL_M_KERNELS,
+    };
+
+    let mut kernels: Vec<&str> = Vec::new();
+    kernels.extend_from_slice(metal::metallib::LOOP_OPS_KERNELS);
+    kernels.extend_from_slice(EXTRA_SMALL_M_KERNELS);
+    let Ok(device) = Device::open(&kernels) else {
+        return;
+    };
+
+    let kv_heads = 8usize;
+    let head_dim = 128usize;
+    let kv_dim = kv_heads * head_dim;
+    let page_size = 32usize;
+    let num_attn_layers = 2usize;
+    let attn_layer = 1usize;
+    let max_rows_stride = 16usize;
+    let ring_slots = 32usize;
+    let max_pages = 4usize;
+
+    for &(fmt, num_lanes, has_dyn) in &[
+        (KvFormat::Int8, 1usize, true),
+        (KvFormat::Int8, 2usize, true),
+        (KvFormat::Int8, 2usize, false),
+        (KvFormat::Bf16, 1usize, true),
+        (KvFormat::Bf16, 2usize, true),
+        (KvFormat::Bf16, 2usize, false),
+    ] {
+        let layout =
+            KvPoolLayout::new(fmt, num_attn_layers, page_size, kv_heads, head_dim).unwrap();
+        let lane_rows: Vec<usize> = if num_lanes == 1 { vec![8] } else { vec![8, 12] };
+        let lane_starts: Vec<usize> = if num_lanes == 1 {
+            vec![29]
+        } else {
+            vec![29, 60]
+        };
+        let total_tokens: usize = lane_rows.iter().sum();
+
+        let seed =
+            0x51A0_u64 ^ ((num_lanes as u64) << 8) ^ (u64::from(has_dyn) << 4) ^ (fmt as u64);
+        let k_in = device
+            .buffer_from_bytes(&f32_bytes(&prng_f32(total_tokens * kv_dim, seed ^ 1, 1.5)))
+            .unwrap();
+        let v_in = device
+            .buffer_from_bytes(&f32_bytes(&prng_f32(total_tokens * kv_dim, seed ^ 2, 1.5)))
+            .unwrap();
+        let k_sw = device
+            .buffer_from_bytes(&f32_bytes(&prng_f32(kv_dim * 4, seed ^ 3, 0.5)))
+            .unwrap();
+        let v_sw = device
+            .buffer_from_bytes(&f32_bytes(&prng_f32(kv_dim * 4, seed ^ 4, 0.5)))
+            .unwrap();
+        let k_dyn = device
+            .buffer_from_bytes(&f32_bytes(&prng_f32(
+                total_tokens * kv_heads * 4,
+                seed ^ 5,
+                0.4,
+            )))
+            .unwrap();
+        let v_dyn = device
+            .buffer_from_bytes(&f32_bytes(&prng_f32(
+                total_tokens * kv_heads * 4,
+                seed ^ 6,
+                0.4,
+            )))
+            .unwrap();
+
+        // Causal tree slots: mix of linear chain, branching parents, and 0xFFFF_FFFF sentinel.
+        let mut slots_u32 = vec![0xFFFF_FFFFu32; num_lanes * max_rows_stride * 4];
+        for (li, &rows) in lane_rows.iter().enumerate() {
+            for b in 0..rows {
+                let base = (li * max_rows_stride + b) * 4;
+                let parent = if b == 0 {
+                    0u32
+                } else if b % 3 == 0 {
+                    (b / 3) as u32
+                } else {
+                    (b - 1) as u32
+                };
+                slots_u32[base] = if b == 0 && li == 1 {
+                    0xFFFF_FFFFu32
+                } else {
+                    parent % (ring_slots as u32)
+                };
+                slots_u32[base + 1] = if b <= 1 {
+                    0xFFFF_FFFFu32
+                } else {
+                    (parent.saturating_sub(1)) % (ring_slots as u32)
+                };
+                slots_u32[base + 2] = if b <= 2 {
+                    0xFFFF_FFFFu32
+                } else {
+                    (parent.saturating_sub(2)) % (ring_slots as u32)
+                };
+                slots_u32[base + 3] = ((b + 4) % ring_slots) as u32;
+            }
+        }
+        let tree_slots = device.buffer_from_bytes(&u32_bytes(&slots_u32)).unwrap();
+
+        let num_slots = num_lanes * max_pages;
+        let zeros = vec![0u8; num_slots * layout.slot_bytes()];
+        let pool_ref = device.buffer_from_bytes(&zeros).unwrap();
+        let pool_fused = device.buffer_from_bytes(&zeros).unwrap();
+
+        let k_out_ref = device.buffer(total_tokens * kv_dim * 4).unwrap();
+        let v_out_ref = device.buffer(total_tokens * kv_dim * 4).unwrap();
+
+        let mut k_rings_ref = Vec::new();
+        let mut v_rings_ref = Vec::new();
+        let mut k_rings_fused = Vec::new();
+        let mut v_rings_fused = Vec::new();
+        let mut pt_bufs = Vec::new();
+        for li in 0..num_lanes {
+            let kr_init = f32_bytes(&prng_f32(ring_slots * kv_dim, seed ^ (10 + li as u64), 0.7));
+            let vr_init = f32_bytes(&prng_f32(ring_slots * kv_dim, seed ^ (20 + li as u64), 0.7));
+            k_rings_ref.push(device.buffer_from_bytes(&kr_init).unwrap());
+            v_rings_ref.push(device.buffer_from_bytes(&vr_init).unwrap());
+            k_rings_fused.push(device.buffer_from_bytes(&kr_init).unwrap());
+            v_rings_fused.push(device.buffer_from_bytes(&vr_init).unwrap());
+            let pt: Vec<u32> = (0..max_pages)
+                .map(|p| (li * max_pages + p) as u32)
+                .collect();
+            pt_bufs.push(device.buffer_from_bytes(&u32_bytes(&pt)).unwrap());
+        }
+
+        let mut row_off = 0usize;
+        let mut k_slices_ref = Vec::new();
+        let mut v_slices_ref = Vec::new();
+        let mut k_slices_fused = Vec::new();
+        let mut v_slices_fused = Vec::new();
+        let mut paged_lanes = Vec::new();
+        for li in 0..num_lanes {
+            let rows = lane_rows[li];
+            let start_pos = lane_starts[li];
+            k_slices_ref.push(ShortConvLaneSlice {
+                row_offset: row_off,
+                rows,
+                ring_slots,
+                step_offset: start_pos,
+                ring: &k_rings_ref[li],
+            });
+            v_slices_ref.push(ShortConvLaneSlice {
+                row_offset: row_off,
+                rows,
+                ring_slots,
+                step_offset: start_pos,
+                ring: &v_rings_ref[li],
+            });
+            k_slices_fused.push(ShortConvLaneSlice {
+                row_offset: row_off,
+                rows,
+                ring_slots,
+                step_offset: start_pos,
+                ring: &k_rings_fused[li],
+            });
+            v_slices_fused.push(ShortConvLaneSlice {
+                row_offset: row_off,
+                rows,
+                ring_slots,
+                step_offset: start_pos,
+                ring: &v_rings_fused[li],
+            });
+            paged_lanes.push(RelPosPagedLaneSlice {
+                row_offset: row_off,
+                rows,
+                start_pos,
+                window_size: None,
+                page_table: &pt_bufs[li],
+                max_pages,
+            });
+            row_off += rows;
+        }
+
+        let dyn_opt = has_dyn.then_some((&k_dyn, &v_dyn, kv_heads));
+        let k_clip = 6.0f32;
+        let v_eps = 1.0e-6f32;
+
+        let enc = device.encode().unwrap();
+        encode_shortconv_kv_pair_tree_batched(
+            &enc,
+            total_tokens,
+            kv_dim,
+            4,
+            false,
+            &k_in,
+            &v_in,
+            &k_sw,
+            &v_sw,
+            dyn_opt,
+            &k_out_ref,
+            &v_out_ref,
+            &k_slices_ref,
+            &v_slices_ref,
+            &tree_slots,
+            max_rows_stride,
+        )
+        .unwrap();
+        encode_kv_prep_paged_batched_fmt(
+            &enc,
+            &k_out_ref,
+            &v_out_ref,
+            &pool_ref,
+            layout,
+            attn_layer,
+            total_tokens,
+            k_clip,
+            v_eps,
+            &paged_lanes,
+        )
+        .unwrap();
+        let did_fuse = try_encode_shortconv_kv_pair_tree_kv_prep_paged_b4(
+            &enc,
+            total_tokens,
+            4,
+            false,
+            &k_in,
+            &v_in,
+            &k_sw,
+            &v_sw,
+            dyn_opt,
+            &pool_fused,
+            layout,
+            attn_layer,
+            k_clip,
+            v_eps,
+            &k_slices_fused,
+            &v_slices_fused,
+            &paged_lanes,
+            &tree_slots,
+            max_rows_stride,
+        )
+        .unwrap();
+        assert!(
+            did_fuse,
+            "fused kernel must dispatch for {fmt:?} lanes={num_lanes}"
+        );
+        enc.finish().unwrap();
+
+        // Rings must be bit-identical.
+        for li in 0..num_lanes {
+            assert_eq!(
+                k_rings_fused[li].read_f32().unwrap(),
+                k_rings_ref[li].read_f32().unwrap(),
+                "k_ring mismatch fmt={fmt:?} lane={li}"
+            );
+            assert_eq!(
+                v_rings_fused[li].read_f32().unwrap(),
+                v_rings_ref[li].read_f32().unwrap(),
+                "v_ring mismatch fmt={fmt:?} lane={li}"
+            );
+        }
+
+        // Pool contents must match unfused within <= 1 LSB (dot vs scalar fma reduction order).
+        let ref_bytes = pool_ref.read_bytes();
+        let got_bytes = pool_fused.read_bytes();
+        if fmt == KvFormat::Bf16 {
+            assert_eq!(ref_bytes.len(), got_bytes.len());
+            for i in (0..ref_bytes.len()).step_by(2) {
+                let a = u16::from_le_bytes([ref_bytes[i], ref_bytes[i + 1]]);
+                let b = u16::from_le_bytes([got_bytes[i], got_bytes[i + 1]]);
+                assert!(
+                    a.abs_diff(b) <= 1,
+                    "bf16 pool mismatch fmt={fmt:?} lanes={num_lanes} dyn={has_dyn} byte={i}: ref={a:#x} got={b:#x}"
+                );
+            }
+        } else {
+            let mut max_i8_diff = 0i32;
+            for slot in 0..num_slots {
+                let base = slot * layout.slot_bytes();
+                for off in [
+                    layout.k_offset(attn_layer) as usize,
+                    layout.v_offset(attn_layer) as usize,
+                ] {
+                    let len = page_size * kv_dim;
+                    for j in 0..len {
+                        let a = ref_bytes[base + off + j] as i8 as i32;
+                        let b = got_bytes[base + off + j] as i8 as i32;
+                        max_i8_diff = max_i8_diff.max((a - b).abs());
+                    }
+                }
+                for sc_off in [
+                    layout.k_scale_offset(attn_layer) as usize,
+                    layout.v_scale_offset(attn_layer) as usize,
+                ] {
+                    let count = page_size * kv_heads;
+                    for j in 0..count {
+                        let p = base + sc_off + j * 4;
+                        let a = f32::from_le_bytes(ref_bytes[p..p + 4].try_into().unwrap());
+                        let b = f32::from_le_bytes(got_bytes[p..p + 4].try_into().unwrap());
+                        assert!(
+                            (a - b).abs() <= 1.0e-5,
+                            "int8 scale mismatch slot={slot} j={j}: ref={a} got={b}"
+                        );
+                    }
+                }
+            }
+            assert!(
+                max_i8_diff <= 1,
+                "int8 pool diff {max_i8_diff} > 1 for lanes={num_lanes} dyn={has_dyn}"
+            );
+        }
+    }
+}
+
+#[test]
+fn bf16_split_b8_out_f16_gqa128_and_prequant_k_i8_match_reference() {
+    use metal::kv_pool::{KvFormat, KvPoolLayout};
+    use metal::nn::loop_ops::{
+        RelPosAttnSplitScratch, RelPosBiasLaunch, RelPosPagedAttentionLaunch, RelPosPagedLaneSlice,
+    };
+    use metal::nn::relpos_prefill::{
+        encode_relpos_paged_attention_bf16_tensor_gqa_split_batched_opt,
+        encode_relpos_paged_attention_tensor_gqa_split_full_opt,
+        encode_relpos_paged_attention_tensor_gqa_split_t16_opt,
+        ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_PREFIX_KV_I8_HD128_KERNEL,
+        ATTN_RELPOS_PAGED_TREE_BF16_TENSOR_GQA_SPLIT_B8_T16_HD128_KERNEL,
+    };
+
+    let dev = open_prefill_device_with_small_m();
+    if dev
+        .max_threads_per_threadgroup(
+            ATTN_RELPOS_PAGED_TREE_BF16_TENSOR_GQA_SPLIT_B8_T16_HD128_KERNEL,
+        )
+        .is_none()
+        || dev
+            .max_threads_per_threadgroup(
+                ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_PREFIX_KV_I8_HD128_KERNEL,
+            )
+            .is_none()
+    {
+        return;
+    }
+
+    let num_q_heads = 24usize;
+    let num_kv_heads = 8usize;
+    let head_dim = 128usize;
+    let q_dim = num_q_heads * head_dim;
+    let kv_dim = num_kv_heads * head_dim;
+    let page_size = 32usize;
+    let d_rel = 16usize;
+    let rel_extent = 1024usize;
+    let layout = KvPoolLayout::new(KvFormat::Bf16, 1, page_size, num_kv_heads, head_dim).unwrap();
+
+    // Shared layer weights.
+    let q_scale = dev
+        .buffer_from_bytes(&f32_bytes(
+            &prng_f32(q_dim, 0x7101, 0.5)
+                .into_iter()
+                .map(|v| v.abs() + 0.5)
+                .collect::<Vec<_>>(),
+        ))
+        .unwrap();
+    let r_scale = dev
+        .buffer_from_bytes(&f32_bytes(
+            &prng_f32(num_q_heads * d_rel, 0x7102, 0.5)
+                .into_iter()
+                .map(|v| v.abs() + 0.5)
+                .collect::<Vec<_>>(),
+        ))
+        .unwrap();
+    let rel_proj_vals = prng_f32(d_rel * rel_extent, 0x7103, 0.3);
+    let mut rel_proj_t_u16 = vec![0u16; rel_extent * d_rel];
+    for dist in 0..rel_extent {
+        for r in 0..d_rel {
+            rel_proj_t_u16[dist * d_rel + r] =
+                f32_to_bf16_rne(rel_proj_vals[r * rel_extent + dist]);
+        }
+    }
+    let rel_proj = dev.buffer_from_bytes(&f32_bytes(&rel_proj_vals)).unwrap();
+    let rel_proj_t = dev.buffer_from_bytes(&u16_bytes(&rel_proj_t_u16)).unwrap();
+
+    let f16_to_f32 = |bits: u16| -> f32 {
+        let sign = ((bits >> 15) & 1) as u32;
+        let exp = ((bits >> 10) & 0x1F) as u32;
+        let frac = (bits & 0x3FF) as u32;
+        if exp == 0 {
+            if frac == 0 {
+                f32::from_bits(sign << 31)
+            } else {
+                let mut e = -14i32;
+                let mut f = frac;
+                while (f & 0x400) == 0 {
+                    f <<= 1;
+                    e -= 1;
+                }
+                f &= 0x3FF;
+                f32::from_bits((sign << 31) | (((e + 127) as u32) << 23) | (f << 13))
+            }
+        } else if exp == 31 {
+            f32::from_bits((sign << 31) | (0xFF << 23) | (frac << 13))
+        } else {
+            f32::from_bits((sign << 31) | ((exp + 112) << 23) | (frac << 13))
+        }
+    };
+
+    // 1. Batched 2-lane `b8` (`t16` + `prefix` + `out_f16` + zero-padding) vs serial per-lane `t16_opt`.
+    // Test both SWA (`splits=1` and `splits>1`) and Global (`prefix_pages >= 256` -> `PrefixTail`).
+    let max_pages_b8 = 320usize;
+    let total_slots_pool = max_pages_b8 * 2;
+    let mut pool_bytes = vec![0u8; total_slots_pool * layout.slot_bytes()];
+    let mut state = 0xBEEF_u64;
+    for chunk in pool_bytes.as_chunks_mut::<2>().0 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let v = (((state >> 40) & 0xFFFF) as f32 / 65_535.0 - 0.5) * 0.6;
+        chunk.copy_from_slice(&f32_to_bf16_rne(v).to_le_bytes());
+    }
+    let pool_buf = dev.buffer_from_bytes(&pool_bytes).unwrap();
+    let pt0_vec: Vec<u32> = (0..max_pages_b8 as u32).collect();
+    let pt1_vec: Vec<u32> = (max_pages_b8 as u32..(2 * max_pages_b8) as u32).collect();
+    let pt0_buf = dev.buffer_from_bytes(&u32_bytes(&pt0_vec)).unwrap();
+    let pt1_buf = dev.buffer_from_bytes(&u32_bytes(&pt1_vec)).unwrap();
+
+    let max_split_slots = 4096usize;
+    let partial_v = dev.buffer(max_split_slots * q_dim * 4).unwrap();
+    let partial_ml = dev.buffer(max_split_slots * num_q_heads * 2 * 4).unwrap();
+    let scratch = RelPosAttnSplitScratch {
+        partial_v: &partial_v,
+        partial_ml: &partial_ml,
+        max_slots_per_head: max_split_slots,
+    };
+
+    for &(w0, w1, sp0, sp1, win) in &[
+        (8usize, 8usize, 0usize, 10usize, Some(1024usize)), // splits=1 + out_f16 + pad_align
+        (8, 8, 960, 1020, Some(1024)),                      // SWA splits>1 + BQ=32
+        (14, 16, 9500, 9800, None),                         // Global PrefixTail + BQ=64
+    ] {
+        let total_q = w0 + w1;
+        let padded_q = metal::nn::q4_tensor_padded_rows(total_q);
+        let q_buf = dev
+            .buffer_from_bytes(&f32_bytes(&prng_f32(
+                total_q * q_dim,
+                0x7200 + sp0 as u64,
+                0.7,
+            )))
+            .unwrap();
+        let rq_buf = dev
+            .buffer_from_bytes(&f32_bytes(&prng_f32(
+                total_q * num_q_heads * d_rel,
+                0x7201 + sp0 as u64,
+                0.5,
+            )))
+            .unwrap();
+        let sk_buf = dev
+            .buffer_from_bytes(&f32_bytes(&prng_f32(
+                total_q * num_q_heads,
+                0x7202 + sp0 as u64,
+                0.4,
+            )))
+            .unwrap();
+        let gt_buf = dev
+            .buffer_from_bytes(&f32_bytes(&prng_f32(
+                total_q * q_dim,
+                0x7203 + sp0 as u64,
+                1.0,
+            )))
+            .unwrap();
+        let mut tm = vec![0u32; 2 * 32 * 2];
+        for (li, &w) in [w0, w1].iter().enumerate() {
+            for r in 0..w {
+                let depth = r as u32;
+                let mask = if r == 0 { 1u32 } else { (1u32 << (r + 1)) - 1 };
+                tm[(li * 32 + r) * 2] = depth;
+                tm[(li * 32 + r) * 2 + 1] = mask;
+            }
+        }
+        let tm_buf = dev.buffer_from_bytes(&u32_bytes(&tm)).unwrap();
+        let tm0_buf = tm_buf.byte_slice(0, w0 * 8).unwrap();
+        let tm1_buf = tm_buf.byte_slice(32 * 8, w1 * 8).unwrap();
+
+        let out_ref = dev.buffer(total_q * q_dim * 4).unwrap();
+        let mut out_b8_f16 = dev.buffer(padded_q * q_dim * 2).unwrap();
+        out_b8_f16
+            .write_bytes(&vec![0xABu8; padded_q * q_dim * 2])
+            .unwrap();
+
+        let lanes = [
+            RelPosPagedLaneSlice {
+                row_offset: 0,
+                rows: w0,
+                start_pos: sp0,
+                window_size: win,
+                page_table: &pt0_buf,
+                max_pages: max_pages_b8,
+            },
+            RelPosPagedLaneSlice {
+                row_offset: w0,
+                rows: w1,
+                start_pos: sp1,
+                window_size: win,
+                page_table: &pt1_buf,
+                max_pages: max_pages_b8,
+            },
+        ];
+
+        let enc = dev.encode().unwrap();
+        // Serial reference:
+        for (li, l) in lanes.iter().enumerate() {
+            let q_l = q_buf.f32_rows(l.row_offset, l.rows, q_dim).unwrap();
+            let rq_l = rq_buf
+                .f32_rows(l.row_offset, l.rows, num_q_heads * d_rel)
+                .unwrap();
+            let sk_l = sk_buf.f32_rows(l.row_offset, l.rows, num_q_heads).unwrap();
+            let gt_l = gt_buf.f32_rows(l.row_offset, l.rows, q_dim).unwrap();
+            let out_l = out_ref.f32_rows(l.row_offset, l.rows, q_dim).unwrap();
+            let cfg_l = RelPosPagedAttentionLaunch {
+                num_queries: l.rows,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                start_pos: l.start_pos,
+                window_size: l.window_size,
+                layout,
+                attn_layer: 0,
+                pool: &pool_buf,
+                page_table: l.page_table,
+                max_pages: l.max_pages,
+                q: &q_l,
+                f32_batch_kv: None,
+                qk_clip: Some((6.0, Some(&q_scale), false)),
+                value_rms_norm_eps: None,
+                rel_pos: Some(RelPosBiasLaunch {
+                    r_queries: &rq_l,
+                    rel_proj: &rel_proj,
+                    rel_dim: d_rel,
+                    rel_extent,
+                    clip_threshold: Some(6.0),
+                    clip_scale: Some(&r_scale),
+                }),
+                sinks: Some(&sk_l),
+                attn_gate: Some(&gt_l),
+                log_scale: win.is_none().then_some((1024, 0.1)),
+                out: &out_l,
+            };
+            encode_relpos_paged_attention_tensor_gqa_split_t16_opt(
+                &enc,
+                cfg_l,
+                scratch,
+                Some(if li == 0 { &tm0_buf } else { &tm1_buf }),
+                Some(&rel_proj_t),
+            )
+            .unwrap();
+        }
+        // Batched `b8` + `out_f16`:
+        let base_cfg = RelPosPagedAttentionLaunch {
+            num_queries: total_q,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            start_pos: 0,
+            window_size: win,
+            layout,
+            attn_layer: 0,
+            pool: &pool_buf,
+            page_table: &pt0_buf,
+            max_pages: max_pages_b8,
+            q: &q_buf,
+            f32_batch_kv: None,
+            qk_clip: Some((6.0, Some(&q_scale), false)),
+            value_rms_norm_eps: None,
+            rel_pos: Some(RelPosBiasLaunch {
+                r_queries: &rq_buf,
+                rel_proj: &rel_proj,
+                rel_dim: d_rel,
+                rel_extent,
+                clip_threshold: Some(6.0),
+                clip_scale: Some(&r_scale),
+            }),
+            sinks: Some(&sk_buf),
+            attn_gate: Some(&gt_buf),
+            log_scale: win.is_none().then_some((1024, 0.1)),
+            out: &out_ref,
+        };
+        encode_relpos_paged_attention_bf16_tensor_gqa_split_batched_opt(
+            &enc,
+            base_cfg,
+            &lanes,
+            scratch,
+            Some(&tm_buf),
+            Some((&out_b8_f16, padded_q)),
+            &rel_proj_t,
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        let ref_v = out_ref.read_f32().unwrap();
+        let got_bytes = out_b8_f16.read_bytes();
+        let mut max_diff = 0.0f32;
+        for i in 0..(total_q * q_dim) {
+            let h = u16::from_le_bytes([got_bytes[i * 2], got_bytes[i * 2 + 1]]);
+            let g = f16_to_f32(h);
+            max_diff = max_diff.max((g - ref_v[i]).abs());
+        }
+        assert!(
+            max_diff < 5.0e-3,
+            "bf16 b8+out_f16 mismatch (w0={w0}, w1={w1}, sp0={sp0}, win={win:?}): max_diff={max_diff}"
+        );
+        // Zero-padded tail rows must be exact 0.0h.
+        for i in (total_q * q_dim)..(padded_q * q_dim) {
+            let h = u16::from_le_bytes([got_bytes[i * 2], got_bytes[i * 2 + 1]]);
+            assert_eq!(h, 0, "bf16 b8 pad row non-zero at elem {i}: {h:#x}");
+        }
+    }
+
+    // 2. Single-lane `gqa128_split_prefix` (`Q=128`) and `prequant_k_i8` (`Q=256`) vs exact `BF16` `gqa64`.
+    let sp_long = 9_600usize; // 300 pages -> prefix_pages = 268 >= 256
+    let max_pages_long = 320usize;
+    let k_i8_buf = dev.buffer(max_pages_long * 2 * 32 * kv_dim).unwrap();
+    let k_sc_buf = dev.buffer(max_pages_long * 32 * num_kv_heads * 8).unwrap();
+    for &(q_len, use_pq, tol) in &[(128usize, false, 3.0e-3f32), (256usize, true, 1.5e-2f32)] {
+        let q_buf = dev
+            .buffer_from_bytes(&f32_bytes(&prng_f32(
+                q_len * q_dim,
+                0x7300 + q_len as u64,
+                0.7,
+            )))
+            .unwrap();
+        let rq_buf = dev
+            .buffer_from_bytes(&f32_bytes(&prng_f32(
+                q_len * num_q_heads * d_rel,
+                0x7301 + q_len as u64,
+                0.5,
+            )))
+            .unwrap();
+        let sk_buf = dev
+            .buffer_from_bytes(&f32_bytes(&prng_f32(
+                q_len * num_q_heads,
+                0x7302 + q_len as u64,
+                0.4,
+            )))
+            .unwrap();
+        let gt_buf = dev
+            .buffer_from_bytes(&f32_bytes(&prng_f32(
+                q_len * q_dim,
+                0x7303 + q_len as u64,
+                1.0,
+            )))
+            .unwrap();
+        let out_ref = dev.buffer(q_len * q_dim * 4).unwrap();
+        let out_got = dev.buffer(q_len * q_dim * 4).unwrap();
+
+        let cfg_ref = RelPosPagedAttentionLaunch {
+            num_queries: q_len,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            start_pos: sp_long,
+            window_size: None,
+            layout,
+            attn_layer: 0,
+            pool: &pool_buf,
+            page_table: &pt0_buf,
+            max_pages: max_pages_long,
+            q: &q_buf,
+            f32_batch_kv: None,
+            qk_clip: Some((6.0, Some(&q_scale), false)),
+            value_rms_norm_eps: None,
+            rel_pos: Some(RelPosBiasLaunch {
+                r_queries: &rq_buf,
+                rel_proj: &rel_proj,
+                rel_dim: d_rel,
+                rel_extent,
+                clip_threshold: Some(6.0),
+                clip_scale: Some(&r_scale),
+            }),
+            sinks: Some(&sk_buf),
+            attn_gate: Some(&gt_buf),
+            log_scale: Some((1024, 0.1)),
+            out: &out_ref,
+        };
+        let cfg_got = RelPosPagedAttentionLaunch {
+            out: &out_got,
+            ..cfg_ref
+        };
+        let enc = dev.encode().unwrap();
+        encode_relpos_paged_attention_tensor_gqa_split_t16_opt(
+            &enc,
+            cfg_ref,
+            scratch,
+            None,
+            Some(&rel_proj_t),
+        )
+        .unwrap();
+        encode_relpos_paged_attention_tensor_gqa_split_full_opt(
+            &enc,
+            cfg_got,
+            scratch,
+            None,
+            Some(&rel_proj_t),
+            None,
+            use_pq.then_some((&k_i8_buf, &k_sc_buf)),
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        let rv = out_ref.read_f32().unwrap();
+        let gv = out_got.read_f32().unwrap();
+        let max_diff = max_abs_diff(&gv, &rv);
+        assert!(
+            max_diff < tol,
+            "bf16 prefix parity failed (q_len={q_len}, use_pq={use_pq}): max_diff={max_diff} >= {tol}"
+        );
     }
 }

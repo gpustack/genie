@@ -96,8 +96,20 @@ pub const ATTN_RELPOS_PAGED_TREE_INT8_TENSOR_GQA64_SPLIT_B8_T16_HD128_KERNEL: &s
 /// Intra-TG Split-K (`SK = 4`, `BN = 32`) Apple10 Metal 4 `Q6G64` small-M tensor matmul (`rows <= 32`).
 pub const Q6_MATMUL_SG_TENSOR_SK4_M32_KERNEL: &str = "q6_matmul_sg_tensor_sk4_m32";
 
+/// Intra-TG Split-K (`SK = 8`, `BN = 32`, `8 KiB` SRAM) Apple10 Metal 4 `Q6G64` small-M tensor matmul (`rows <= 16`).
+pub const Q6_MATMUL_SG_TENSOR_SK8_M16_KERNEL: &str = "q6_matmul_sg_tensor_sk8_m16";
+
+/// Single-pass `BM = 32` (`SK = 4`, `BN = 32`, `8 KiB` SRAM) Apple10 Metal 4 `Q6G64` tensor matmul (`17 <= rows <= 32`).
+pub const Q6_MATMUL_SG_TENSOR_SK4_R32_KERNEL: &str = "q6_matmul_sg_tensor_sk4_r32";
+
+/// Single-pass `BM = 32` (`SK = 8`, `BN = 32`, `8 KiB` SRAM) Apple10 Metal 4 `Q6G64` tensor matmul (`17 <= rows <= 32`).
+pub const Q6_MATMUL_SG_TENSOR_SK8_R32_KERNEL: &str = "q6_matmul_sg_tensor_sk8_r32";
+
 /// Intra-TG Split-K (`SK = 4`, `BN = 32`) Apple10 Metal 4 `Q6G64` 5-way split tensor matmul (`rows <= 32`).
 pub const Q6_MATMUL_SG_TENSOR_SPLIT5_SK4_M32_KERNEL: &str = "q6_matmul_sg_tensor_split5_sk4_m32";
+
+/// Single-pass `BM = 32` (`SK = 4`, `BN = 32`, `8 KiB` SRAM) Apple10 Metal 4 `Q6G64` 5-way split tensor matmul (`17 <= rows <= 32`).
+pub const Q6_MATMUL_SG_TENSOR_SPLIT5_SK4_R32_KERNEL: &str = "q6_matmul_sg_tensor_split5_sk4_r32";
 
 /// Intra-TG Split-K (`SK = 4`, `BN = 32`) Apple10 Metal 4 `Q4G64` Grouped MoE `w13 + SITU` (`m16`).
 pub const MOE_W13_Q4_TENSOR_SK4_M16_KERNEL: &str = "moe_gemm_w13_situ_q4_tensor_sk4_m16";
@@ -155,7 +167,11 @@ pub const RELPOS_ATTENTION_SPLIT_TENSOR_KERNELS: &[&str] = &[
     ATTN_RELPOS_PAGED_TREE_INT8_TENSOR_GQA64_SPLIT_B8_T16_HD128_KERNEL,
     ATTN_RELPOS_INT8_SPLIT_REDUCE_HD128_KERNEL,
     Q6_MATMUL_SG_TENSOR_SK4_M32_KERNEL,
+    Q6_MATMUL_SG_TENSOR_SK8_M16_KERNEL,
+    Q6_MATMUL_SG_TENSOR_SK4_R32_KERNEL,
+    Q6_MATMUL_SG_TENSOR_SK8_R32_KERNEL,
     Q6_MATMUL_SG_TENSOR_SPLIT5_SK4_M32_KERNEL,
+    Q6_MATMUL_SG_TENSOR_SPLIT5_SK4_R32_KERNEL,
     MOE_W13_Q4_TENSOR_SK4_M16_KERNEL,
     MOE_W13_Q4_IDX_TENSOR_SK4_M16_KERNEL,
     MOE_W2_Q4_TENSOR_SK4_M16_KERNEL,

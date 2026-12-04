@@ -6232,13 +6232,13 @@ MOEG_INLINE void moeg_route_topk_plan_4b_small_impl(
             }
         }
 
-        uint chosen_ids[MOEG_MAX_TOPK];
-        float chosen_probs[MOEG_MAX_TOPK];
         float wsum = 0.0f;
+        const uint out_base = tok * k_sel;
 
         for (uint j = 0u; j < k_sel; ++j) {
             float best_val = -INFINITY;
             uint best_eid = 0xFFFFFFFFu;
+            #pragma unroll
             for (uint s = 0u; s < SLOTS_PER_LANE; ++s) {
                 const uint eid = s * 32u + lane;
                 if (eid < num_e) {
@@ -6267,29 +6267,55 @@ MOEG_INLINE void moeg_route_topk_plan_4b_small_impl(
             if (lane == win_lane) {
                 sel[win_slot] = -INFINITY;
             }
-            chosen_ids[j] = best_eid;
-            chosen_probs[j] = win_prob;
+            if (lane == 0u) {
+                sh_ids[out_base + j] = best_eid;
+                sh_weights[out_base + j] = win_prob;
+                topk_ids[out_base + j] = best_eid;
+            }
             wsum += win_prob;
         }
 
         const float scale =
             (p.norm_topk_prob != 0u) ? (p.route_scale / max(wsum, 1.0e-20f)) : p.route_scale;
-        const uint out_base = tok * k_sel;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
         for (uint j = lane; j < k_sel; j += 32u) {
-            const uint eid = chosen_ids[j];
-            const float wt = chosen_probs[j] * scale;
-            sh_ids[out_base + j] = eid;
+            const float wt = sh_weights[out_base + j] * scale;
             sh_weights[out_base + j] = wt;
-            topk_ids[out_base + j] = eid;
             topk_weights[out_base + j] = wt;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint cnt = 0u;
+    ulong hit_m0 = 0ul;
+    ulong hit_m1 = 0ul;
+    ulong hit_m2 = 0ul;
+    ulong hit_m3 = 0ul;
     if (tid < num_e) {
         const uint vec_end = total_assign & ~3u;
-        for (uint base = 0u; base < vec_end; base += 4u) {
+        const uint fast_end = min(vec_end, 256u);
+        for (uint base = 0u; base < fast_end; base += 4u) {
+            const uint4 ids = *reinterpret_cast<threadgroup const uint4*>(sh_ids + base);
+            const uint m = (uint(ids.x == tid) << 0u)
+                         | (uint(ids.y == tid) << 1u)
+                         | (uint(ids.z == tid) << 2u)
+                         | (uint(ids.w == tid) << 3u);
+            if (m != 0u) {
+                cnt += popcount(m);
+                const ulong bits = ulong(m) << ulong(base & 63u);
+                const uint word = base >> 6u;
+                if (word == 0u) {
+                    hit_m0 |= bits;
+                } else if (word == 1u) {
+                    hit_m1 |= bits;
+                } else if (word == 2u) {
+                    hit_m2 |= bits;
+                } else {
+                    hit_m3 |= bits;
+                }
+            }
+        }
+        for (uint base = fast_end; base < vec_end; base += 4u) {
             const uint4 ids = *reinterpret_cast<threadgroup const uint4*>(sh_ids + base);
             cnt += uint(ids.x == tid) + uint(ids.y == tid)
                  + uint(ids.z == tid) + uint(ids.w == tid);
@@ -6297,6 +6323,19 @@ MOEG_INLINE void moeg_route_topk_plan_4b_small_impl(
         for (uint a = vec_end; a < total_assign; ++a) {
             if (sh_ids[a] == tid) {
                 ++cnt;
+                if (a < 256u) {
+                    const ulong bit = 1ul << ulong(a & 63u);
+                    const uint word = a >> 6u;
+                    if (word == 0u) {
+                        hit_m0 |= bit;
+                    } else if (word == 1u) {
+                        hit_m1 |= bit;
+                    } else if (word == 2u) {
+                        hit_m2 |= bit;
+                    } else {
+                        hit_m3 |= bit;
+                    }
+                }
             }
         }
     }
@@ -6460,29 +6499,49 @@ MOEG_INLINE void moeg_route_topk_plan_4b_small_impl(
             const bool pow2_k = ((k_sel & (k_sel - 1u)) == 0u);
             const uint k_shift = ctz(k_sel);
             uint cursor = base_off;
-            const uint vec_end = total_assign & ~3u;
-            for (uint base = 0u; base < vec_end; base += 4u) {
-                const uint4 ids = *reinterpret_cast<threadgroup const uint4*>(sh_ids + base);
-                uint m = (uint(ids.x == tid) << 0u)
-                       | (uint(ids.y == tid) << 1u)
-                       | (uint(ids.z == tid) << 2u)
-                       | (uint(ids.w == tid) << 3u);
-                while (m != 0u) {
-                    const uint bit = ctz(m);
-                    m &= (m - 1u);
-                    const uint a = base + bit;
-                    grouped_tokens[cursor] = pow2_k ? (a >> k_shift) : (a / k_sel);
-                    grouped_weights[cursor] = sh_weights[a];
-                    assign_to_grouped[a] = cursor;
-                    ++cursor;
+            #define MOEG_EMIT_MASK(WORD_MASK, BASE_A)                                            \
+                do {                                                                             \
+                    ulong mk = (WORD_MASK);                                                      \
+                    while (mk != 0ul) {                                                          \
+                        const uint bit = uint(ctz(mk));                                          \
+                        mk &= (mk - 1ul);                                                        \
+                        const uint a = (BASE_A) + bit;                                           \
+                        grouped_tokens[cursor] = pow2_k ? (a >> k_shift) : (a / k_sel);          \
+                        grouped_weights[cursor] = sh_weights[a];                                 \
+                        assign_to_grouped[a] = cursor;                                           \
+                        ++cursor;                                                                \
+                    }                                                                            \
+                } while (false)
+            MOEG_EMIT_MASK(hit_m0, 0u);
+            MOEG_EMIT_MASK(hit_m1, 64u);
+            MOEG_EMIT_MASK(hit_m2, 128u);
+            MOEG_EMIT_MASK(hit_m3, 192u);
+            #undef MOEG_EMIT_MASK
+            if (total_assign > 256u) {
+                const uint vec_end = total_assign & ~3u;
+                for (uint base = 256u; base < vec_end; base += 4u) {
+                    const uint4 ids = *reinterpret_cast<threadgroup const uint4*>(sh_ids + base);
+                    uint m = (uint(ids.x == tid) << 0u)
+                           | (uint(ids.y == tid) << 1u)
+                           | (uint(ids.z == tid) << 2u)
+                           | (uint(ids.w == tid) << 3u);
+                    while (m != 0u) {
+                        const uint bit = ctz(m);
+                        m &= (m - 1u);
+                        const uint a = base + bit;
+                        grouped_tokens[cursor] = pow2_k ? (a >> k_shift) : (a / k_sel);
+                        grouped_weights[cursor] = sh_weights[a];
+                        assign_to_grouped[a] = cursor;
+                        ++cursor;
+                    }
                 }
-            }
-            for (uint a = vec_end; a < total_assign; ++a) {
-                if (sh_ids[a] == tid) {
-                    grouped_tokens[cursor] = pow2_k ? (a >> k_shift) : (a / k_sel);
-                    grouped_weights[cursor] = sh_weights[a];
-                    assign_to_grouped[a] = cursor;
-                    ++cursor;
+                for (uint a = max(256u, vec_end); a < total_assign; ++a) {
+                    if (sh_ids[a] == tid) {
+                        grouped_tokens[cursor] = pow2_k ? (a >> k_shift) : (a / k_sel);
+                        grouped_weights[cursor] = sh_weights[a];
+                        assign_to_grouped[a] = cursor;
+                        ++cursor;
+                    }
                 }
             }
         }
@@ -6515,11 +6574,19 @@ kernel void moe_route_topk_plan_tensor_4b_small_f32(
     threadgroup uint sg_t32[8];
     threadgroup uint sg_t16[8];
 
-    moeg_route_topk_plan_4b_small_impl<8u, 8u>(
-        logits, bias, topk_ids, topk_weights, expert_offsets, grouped_tokens,
-        grouped_weights, assign_to_grouped, tiles_128, tiles_64, tiles_32, tiles_16,
-        indirect_args, indirect_args_128, p, sh_ids, sh_weights,
-        sg_off, sg_t128, sg_t64, sg_t32, sg_t16, tid);
+    if (p.num_experts <= 128u) {
+        moeg_route_topk_plan_4b_small_impl<8u, 4u>(
+            logits, bias, topk_ids, topk_weights, expert_offsets, grouped_tokens,
+            grouped_weights, assign_to_grouped, tiles_128, tiles_64, tiles_32, tiles_16,
+            indirect_args, indirect_args_128, p, sh_ids, sh_weights,
+            sg_off, sg_t128, sg_t64, sg_t32, sg_t16, tid);
+    } else {
+        moeg_route_topk_plan_4b_small_impl<8u, 8u>(
+            logits, bias, topk_ids, topk_weights, expert_offsets, grouped_tokens,
+            grouped_weights, assign_to_grouped, tiles_128, tiles_64, tiles_32, tiles_16,
+            indirect_args, indirect_args_128, p, sh_ids, sh_weights,
+            sg_off, sg_t128, sg_t64, sg_t32, sg_t16, tid);
+    }
 }
 
 kernel void moe_route_topk_plan_tensor_4b_small_e512_f32(
@@ -6825,6 +6892,264 @@ kernel void shortconv_kv_pair_tree_batched_f32(
         out[idx] = (p.plain_scale == 0u) ? ((cur + acc) * norm_scale) : acc;
         ring[ulong(sl.w) * ulong(c) + ulong(ch)] = cur;
     }
+}
+
+struct ShortConvKvPrepPagedB4Params {
+    ulong slot_bytes;
+    uint k_offset;
+    uint k_scale_offset;
+    uint v_offset;
+    uint v_scale_offset;
+    uint page_size;
+    uint num_kv_heads;
+    uint num_lanes;
+    uint max_rows_stride;
+    uint has_dyn;
+    uint plain_scale;
+    float k_clip_threshold;
+    float v_rms_eps;
+};
+
+static_assert(sizeof(ShortConvKvPrepPagedB4Params) == 56u, "ShortConvKvPrepPagedB4Params must be 56B");
+
+// Fused `K + V` causal-tree 4-tap `ShortConv` (`head_dim == 128`, `1..=4` lanes) +
+// `K` L2-clip + `V` RMSNorm + paged `Int8`/`Bf16` pool write.
+// Grid `(num_kv_heads, num_lanes, 1)`, `32` threads (1 simdgroup = 1 full 128-dim head).
+// Eliminates `ws.k_conv`/`ws.v_conv` DRAM round-trips and one dispatch/barrier per layer visit.
+template <bool IS_INT8>
+MOEG_INLINE void shortconv_kv_pair_tree_kv_prep_paged_b4_impl(
+    device const float* k_in,
+    device const float* v_in,
+    device const float* k_static_w,
+    device const float* v_static_w,
+    device const float* k_dyn,
+    device const float* v_dyn,
+    device uchar* pool,
+    device const uint4* tree_slots,
+    device float* k_ring0,
+    device float* k_ring1,
+    device float* k_ring2,
+    device float* k_ring3,
+    device float* v_ring0,
+    device float* v_ring1,
+    device float* v_ring2,
+    device float* v_ring3,
+    device const uint* page_table0,
+    device const uint* page_table1,
+    device const uint* page_table2,
+    device const uint* page_table3,
+    constant ShortConvKvPrepPagedB4Params& p,
+    constant uint4* lane_meta,
+    uint2 group,
+    uint lane
+) {
+    const uint kh = group.x;
+    const uint lane_idx = group.y;
+    if (kh >= p.num_kv_heads || lane_idx >= p.num_lanes || lane >= 32u) {
+        return;
+    }
+    const uint4 meta = lane_meta[lane_idx];
+    const uint row_off = meta.x;
+    const uint rows = meta.y;
+    const uint start_pos = meta.z;
+    const uint max_pages = meta.w;
+    if (rows == 0u) {
+        return;
+    }
+
+    device float4* k_ring4 = reinterpret_cast<device float4*>(k_ring0);
+    device float4* v_ring4 = reinterpret_cast<device float4*>(v_ring0);
+    device const uint* pt = page_table0;
+    switch (lane_idx) {
+        case 1u:
+            k_ring4 = reinterpret_cast<device float4*>(k_ring1);
+            v_ring4 = reinterpret_cast<device float4*>(v_ring1);
+            pt = page_table1;
+            break;
+        case 2u:
+            k_ring4 = reinterpret_cast<device float4*>(k_ring2);
+            v_ring4 = reinterpret_cast<device float4*>(v_ring2);
+            pt = page_table2;
+            break;
+        case 3u:
+            k_ring4 = reinterpret_cast<device float4*>(k_ring3);
+            v_ring4 = reinterpret_cast<device float4*>(v_ring3);
+            pt = page_table3;
+            break;
+        default:
+            break;
+    }
+
+    const uint d4_total = p.num_kv_heads * 32u;
+    const uint col4_u = kh * 32u + lane;
+    const ulong stride4 = ulong(d4_total);
+    const ulong col4 = ulong(col4_u);
+    const uint kv_dim = p.num_kv_heads * 128u;
+    const float norm_scale = (p.plain_scale == 0u)
+        ? rsqrt(float((p.has_dyn != 0u) ? 9.0f : 5.0f))
+        : 1.0f;
+
+    device const float4* k_sw4 = reinterpret_cast<device const float4*>(k_static_w) + col4 * 4ul;
+    const float4 kc0 = k_sw4[0], kc1 = k_sw4[1], kc2 = k_sw4[2], kc3 = k_sw4[3];
+    const float4 ksw0 = float4(kc0.w, kc1.w, kc2.w, kc3.w);
+    const float4 ksw1 = float4(kc0.z, kc1.z, kc2.z, kc3.z);
+    const float4 ksw2 = float4(kc0.y, kc1.y, kc2.y, kc3.y);
+    const float4 ksw3 = float4(kc0.x, kc1.x, kc2.x, kc3.x);
+
+    device const float4* v_sw4 = reinterpret_cast<device const float4*>(v_static_w) + col4 * 4ul;
+    const float4 vc0 = v_sw4[0], vc1 = v_sw4[1], vc2 = v_sw4[2], vc3 = v_sw4[3];
+    const float4 vsw0 = float4(vc0.w, vc1.w, vc2.w, vc3.w);
+    const float4 vsw1 = float4(vc0.z, vc1.z, vc2.z, vc3.z);
+    const float4 vsw2 = float4(vc0.y, vc1.y, vc2.y, vc3.y);
+    const float4 vsw3 = float4(vc0.x, vc1.x, vc2.x, vc3.x);
+
+    device const float4* k_in4 = reinterpret_cast<device const float4*>(k_in);
+    device const float4* v_in4 = reinterpret_cast<device const float4*>(v_in);
+    device const float4* k_dyn4 = reinterpret_cast<device const float4*>(k_dyn);
+    device const float4* v_dyn4 = reinterpret_cast<device const float4*>(v_dyn);
+    device const uint4* lslots = tree_slots + ulong(lane_idx) * ulong(p.max_rows_stride);
+
+    for (uint b = 0u; b < rows; ++b) {
+        const ulong idx4 = ulong(row_off + b) * stride4 + col4;
+        const float4 k_cur4 = k_in4[idx4];
+        const float4 v_cur4 = v_in4[idx4];
+        const uint4 sl = lslots[b];
+
+        const float4 kp1 = (sl.x != 0xFFFFFFFFu) ? k_ring4[ulong(sl.x) * stride4 + col4] : float4(0.0f);
+        const float4 kp2 = (sl.y != 0xFFFFFFFFu) ? k_ring4[ulong(sl.y) * stride4 + col4] : float4(0.0f);
+        const float4 kp3 = (sl.z != 0xFFFFFFFFu) ? k_ring4[ulong(sl.z) * stride4 + col4] : float4(0.0f);
+        const float4 vp1 = (sl.x != 0xFFFFFFFFu) ? v_ring4[ulong(sl.x) * stride4 + col4] : float4(0.0f);
+        const float4 vp2 = (sl.y != 0xFFFFFFFFu) ? v_ring4[ulong(sl.y) * stride4 + col4] : float4(0.0f);
+        const float4 vp3 = (sl.z != 0xFFFFFFFFu) ? v_ring4[ulong(sl.z) * stride4 + col4] : float4(0.0f);
+
+        float4 kw0 = ksw0, kw1 = ksw1, kw2 = ksw2, kw3 = ksw3;
+        float4 vw0 = vsw0, vw1 = vsw1, vw2 = vsw2, vw3 = vsw3;
+        if (p.has_dyn != 0u) {
+            const ulong dyn_idx = ulong(row_off + b) * ulong(p.num_kv_heads) + ulong(kh);
+            const float4 kdt = k_dyn4[dyn_idx];
+            const float4 vdt = v_dyn4[dyn_idx];
+            kw0 += kdt.x; kw1 += kdt.y; kw2 += kdt.z; kw3 += kdt.w;
+            vw0 += vdt.x; vw1 += vdt.y; vw2 += vdt.z; vw3 += vdt.w;
+        }
+        const float4 k_acc4 = fma(k_cur4, kw0, fma(kp1, kw1, fma(kp2, kw2, kp3 * kw3)));
+        const float4 v_acc4 = fma(v_cur4, vw0, fma(vp1, vw1, fma(vp2, vw2, vp3 * vw3)));
+        const float4 k_val4 = (p.plain_scale == 0u) ? ((k_cur4 + k_acc4) * norm_scale) : k_acc4;
+        const float4 v_val4 = (p.plain_scale == 0u) ? ((v_cur4 + v_acc4) * norm_scale) : v_acc4;
+
+        k_ring4[ulong(sl.w) * stride4 + col4] = k_cur4;
+        v_ring4[ulong(sl.w) * stride4 + col4] = v_cur4;
+
+        const uint abs_pos = start_pos + b;
+        const uint page_idx = (p.page_size == 32u) ? (abs_pos >> 5u) : (abs_pos / p.page_size);
+        if (page_idx >= max_pages) {
+            continue;
+        }
+        const uint in_page = (p.page_size == 32u) ? (abs_pos & 31u) : (abs_pos % p.page_size);
+
+        const float k_sq = simd_sum(dot(k_val4, k_val4));
+        const float v_sq = simd_sum(dot(v_val4, v_val4));
+        const float k_factor = min(1.0f, p.k_clip_threshold / (sqrt(k_sq) + 1.0e-6f));
+        const float v_factor = rsqrt(v_sq * (1.0f / 128.0f) + p.v_rms_eps);
+        const float4 kf4 = k_val4 * k_factor;
+        const float4 vf4 = v_val4 * v_factor;
+
+        const uint slot_id = pt[page_idx];
+        const ulong slot_base = ulong(slot_id) * p.slot_bytes;
+        const ulong elem_off4 = (ulong(in_page) * ulong(kv_dim) + ulong(kh) * 128ul) >> 2u;
+
+        if constexpr (IS_INT8) {
+            const float4 ka = fabs(kf4);
+            const float4 va = fabs(vf4);
+            const float k_amax = simd_max(max(max(ka.x, ka.y), max(ka.z, ka.w)));
+            const float v_amax = simd_max(max(max(va.x, va.y), max(va.z, va.w)));
+            const float k_sc = max(k_amax, 1.0e-8f) / 127.0f;
+            const float v_sc = max(v_amax, 1.0e-8f) / 127.0f;
+            if (lane == 0u) {
+                const ulong sc_idx = ulong(in_page * p.num_kv_heads + kh) * 4ul;
+                *reinterpret_cast<device float*>(pool + slot_base + ulong(p.k_scale_offset) + sc_idx) = k_sc;
+                *reinterpret_cast<device float*>(pool + slot_base + ulong(p.v_scale_offset) + sc_idx) = v_sc;
+            }
+            const float4 kq = clamp(rint(kf4 * (1.0f / k_sc)), -127.0f, 127.0f);
+            const float4 vq = clamp(rint(vf4 * (1.0f / v_sc)), -127.0f, 127.0f);
+            device char4* dst_k4 = reinterpret_cast<device char4*>(pool + slot_base + ulong(p.k_offset)) + elem_off4;
+            device char4* dst_v4 = reinterpret_cast<device char4*>(pool + slot_base + ulong(p.v_offset)) + elem_off4;
+            dst_k4[lane] = char4(char(kq.x), char(kq.y), char(kq.z), char(kq.w));
+            dst_v4[lane] = char4(char(vq.x), char(vq.y), char(vq.z), char(vq.w));
+        } else {
+            device ushort4* dst_k4 = reinterpret_cast<device ushort4*>(pool + slot_base + ulong(p.k_offset)) + elem_off4;
+            device ushort4* dst_v4 = reinterpret_cast<device ushort4*>(pool + slot_base + ulong(p.v_offset)) + elem_off4;
+            dst_k4[lane] = ushort4(
+                moeg_f32_to_bf16(kf4.x), moeg_f32_to_bf16(kf4.y),
+                moeg_f32_to_bf16(kf4.z), moeg_f32_to_bf16(kf4.w));
+            dst_v4[lane] = ushort4(
+                moeg_f32_to_bf16(vf4.x), moeg_f32_to_bf16(vf4.y),
+                moeg_f32_to_bf16(vf4.z), moeg_f32_to_bf16(vf4.w));
+        }
+    }
+}
+
+kernel void shortconv_kv_pair_tree_kv_prep_paged_b4_int8(
+    device const float* k_in [[buffer(0)]],
+    device const float* v_in [[buffer(1)]],
+    device const float* k_static_w [[buffer(2)]],
+    device const float* v_static_w [[buffer(3)]],
+    device const float* k_dyn [[buffer(4)]],
+    device const float* v_dyn [[buffer(5)]],
+    device uchar* pool [[buffer(6)]],
+    device const uint4* tree_slots [[buffer(7)]],
+    device float* k_ring0 [[buffer(8)]],
+    device float* k_ring1 [[buffer(9)]],
+    device float* k_ring2 [[buffer(10)]],
+    device float* k_ring3 [[buffer(11)]],
+    device float* v_ring0 [[buffer(12)]],
+    device float* v_ring1 [[buffer(13)]],
+    device float* v_ring2 [[buffer(14)]],
+    device float* v_ring3 [[buffer(15)]],
+    device const uint* page_table0 [[buffer(16)]],
+    device const uint* page_table1 [[buffer(17)]],
+    device const uint* page_table2 [[buffer(18)]],
+    device const uint* page_table3 [[buffer(19)]],
+    constant ShortConvKvPrepPagedB4Params& p [[buffer(20)]],
+    constant uint4* lane_meta [[buffer(21)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    shortconv_kv_pair_tree_kv_prep_paged_b4_impl<true>(
+        k_in, v_in, k_static_w, v_static_w, k_dyn, v_dyn, pool, tree_slots,
+        k_ring0, k_ring1, k_ring2, k_ring3, v_ring0, v_ring1, v_ring2, v_ring3,
+        page_table0, page_table1, page_table2, page_table3, p, lane_meta, group, lane);
+}
+
+kernel void shortconv_kv_pair_tree_kv_prep_paged_b4_bf16(
+    device const float* k_in [[buffer(0)]],
+    device const float* v_in [[buffer(1)]],
+    device const float* k_static_w [[buffer(2)]],
+    device const float* v_static_w [[buffer(3)]],
+    device const float* k_dyn [[buffer(4)]],
+    device const float* v_dyn [[buffer(5)]],
+    device uchar* pool [[buffer(6)]],
+    device const uint4* tree_slots [[buffer(7)]],
+    device float* k_ring0 [[buffer(8)]],
+    device float* k_ring1 [[buffer(9)]],
+    device float* k_ring2 [[buffer(10)]],
+    device float* k_ring3 [[buffer(11)]],
+    device float* v_ring0 [[buffer(12)]],
+    device float* v_ring1 [[buffer(13)]],
+    device float* v_ring2 [[buffer(14)]],
+    device float* v_ring3 [[buffer(15)]],
+    device const uint* page_table0 [[buffer(16)]],
+    device const uint* page_table1 [[buffer(17)]],
+    device const uint* page_table2 [[buffer(18)]],
+    device const uint* page_table3 [[buffer(19)]],
+    constant ShortConvKvPrepPagedB4Params& p [[buffer(20)]],
+    constant uint4* lane_meta [[buffer(21)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    shortconv_kv_pair_tree_kv_prep_paged_b4_impl<false>(
+        k_in, v_in, k_static_w, v_static_w, k_dyn, v_dyn, pool, tree_slots,
+        k_ring0, k_ring1, k_ring2, k_ring3, v_ring0, v_ring1, v_ring2, v_ring3,
+        page_table0, page_table1, page_table2, page_table3, p, lane_meta, group, lane);
 }
 
 // ---------------------------------------------------------------------------

@@ -66,6 +66,8 @@ pub const LOOP_DOWN_BF16_F16A_BATCHED_F16OUT_TENSOR_M16_KERNEL: &str =
 /// Batched (`1..=4` gates) Apple10 Metal 4 intra-TG Split-K (`SK = 4`, `16 x 16`) BF16 `down` projection writing `half` (`rows <= 32`).
 pub const LOOP_DOWN_BF16_F16A_BATCHED_F16OUT_TENSOR_SK4_M16_KERNEL: &str =
     "loop_down_bf16_f16a_batched_f16out_tensor_sk4_m16";
+pub const LOOP_DOWN_BF16_F16A_BATCHED_F16OUT_TENSOR_SK8_M16_KERNEL: &str =
+    "loop_down_bf16_f16a_batched_f16out_tensor_sk8_m16";
 /// Indexed (`grouped_tokens`) Apple10 Metal 4 `execution_simdgroup` Q4G64 Grouped MoE `w13 + SITU` (`BM = 32`).
 pub const MOE_W13_Q4_IDX_TENSOR_M32_KERNEL: &str = "moe_gemm_w13_situ_q4_idx_tensor_m32";
 /// Indexed (`grouped_tokens`) Apple10 Metal 4 `execution_simdgroup` Q4G64 Grouped MoE `w13 + SITU` (`BM = 16`).
@@ -174,6 +176,7 @@ pub const Q6_MATMUL_SG_TENSOR_SPLIT5_M32_KERNEL: &str = "q6_matmul_sg_tensor_spl
 pub const Q6_MATMUL_SG_TENSOR_SPLIT5_SK4_R8_KERNEL: &str = "q6_matmul_sg_tensor_split5_sk4_r8";
 /// Apple10 Metal 4 zero-SRAM `16 x 32 x 16` `execution_simdgroup` `Q8G64` matmul (`rows <= 32`).
 pub const Q8_MATMUL_SG_TENSOR_M32_KERNEL: &str = "q8_matmul_sg_tensor_m32";
+pub const Q8_MATMUL_SG_TENSOR_SK4_M16_KERNEL: &str = "q8_matmul_sg_tensor_sk4_m16";
 /// Fused single-threadgroup (`256` threads) top-k router + zero-atomic indirect GEMV planner (`num_tokens <= 16`).
 pub const MOE_ROUTE_TOPK_PLAN_INDIRECT_GEMV_F32_KERNEL: &str =
     "moe_route_topk_plan_indirect_gemv_f32";
@@ -187,6 +190,12 @@ pub const MOE_ROUTE_TOPK_PLAN_TENSOR_4B_SMALL_E512_F32_KERNEL: &str =
 pub const SHORTCONV_TREE_VEC4_BATCHED_F32_KERNEL: &str = "shortconv_tree_vec4_batched_f32";
 /// Paired `K + V` multi-lane (`1..=8`) causal-tree `ShortConv` (`kernel_size <= 4`).
 pub const SHORTCONV_KV_PAIR_TREE_BATCHED_F32_KERNEL: &str = "shortconv_kv_pair_tree_batched_f32";
+/// Fused `K + V` causal-tree 4-tap `ShortConv` + `K` clip + `V` RMSNorm + paged `Int8` KV write (`1..=4` lanes, `head_dim == 128`).
+pub const SHORTCONV_KV_PAIR_TREE_KV_PREP_PAGED_B4_INT8_KERNEL: &str =
+    "shortconv_kv_pair_tree_kv_prep_paged_b4_int8";
+/// Fused `K + V` causal-tree 4-tap `ShortConv` + `K` clip + `V` RMSNorm + paged `Bf16` KV write (`1..=4` lanes, `head_dim == 128`).
+pub const SHORTCONV_KV_PAIR_TREE_KV_PREP_PAGED_B4_BF16_KERNEL: &str =
+    "shortconv_kv_pair_tree_kv_prep_paged_b4_bf16";
 
 /// Additive small-batch verify & Split-KV kernels compiled across `nn_moe_grouped.metal` and
 /// `nn_relpos_attention_split.metal`.
@@ -195,6 +204,8 @@ pub const EXTRA_SMALL_M_KERNELS: &[&str] = &[
     MOE_ROUTE_TOPK_PLAN_TENSOR_4B_SMALL_E512_F32_KERNEL,
     SHORTCONV_TREE_VEC4_BATCHED_F32_KERNEL,
     SHORTCONV_KV_PAIR_TREE_BATCHED_F32_KERNEL,
+    SHORTCONV_KV_PAIR_TREE_KV_PREP_PAGED_B4_INT8_KERNEL,
+    SHORTCONV_KV_PAIR_TREE_KV_PREP_PAGED_B4_BF16_KERNEL,
     super::relpos_attention_split::ATTN_RELPOS_PAGED_INT8_TENSOR_GQA_SPLIT_HD128_KERNEL,
     super::relpos_attention_split::ATTN_RELPOS_PAGED_TREE_INT8_TENSOR_GQA_SPLIT_HD128_KERNEL,
     super::relpos_attention_split::ATTN_RELPOS_PAGED_INT8_TENSOR_GQA_SPLIT_B8_HD128_KERNEL,
@@ -213,7 +224,11 @@ pub const EXTRA_SMALL_M_KERNELS: &[&str] = &[
     super::relpos_attention_split::ATTN_RELPOS_PAGED_TREE_INT8_TENSOR_GQA64_SPLIT_B8_T16_HD128_KERNEL,
     super::relpos_attention_split::ATTN_RELPOS_INT8_SPLIT_REDUCE_HD128_KERNEL,
     super::relpos_attention_split::Q6_MATMUL_SG_TENSOR_SK4_M32_KERNEL,
+    super::relpos_attention_split::Q6_MATMUL_SG_TENSOR_SK8_M16_KERNEL,
+    super::relpos_attention_split::Q6_MATMUL_SG_TENSOR_SK4_R32_KERNEL,
+    super::relpos_attention_split::Q6_MATMUL_SG_TENSOR_SK8_R32_KERNEL,
     super::relpos_attention_split::Q6_MATMUL_SG_TENSOR_SPLIT5_SK4_M32_KERNEL,
+    super::relpos_attention_split::Q6_MATMUL_SG_TENSOR_SPLIT5_SK4_R32_KERNEL,
     Q6_MATMUL_SG_TENSOR_SK4_R8_KERNEL,
     Q6_MATMUL_SG_TENSOR_SK8_R8_KERNEL,
     Q6_MATMUL_SG_TENSOR_SPLIT5_SK4_R8_KERNEL,
@@ -6100,12 +6115,23 @@ pub fn encode_loop_controllers_bf16_batched_with_f16_down(
                 .pipelines
                 .contains_key(LOOP_DOWN_BF16_F16A_BATCHED_F16OUT_TENSOR_SK4_M16_KERNEL)
         {
+            let sk_tgs = rank.div_ceil(8) * rows.div_ceil(16) * gates;
+            let use_sk8 = sk_tgs <= 64
+                && two_d >= 1024
+                && encoder
+                    .device
+                    .pipelines
+                    .contains_key(LOOP_DOWN_BF16_F16A_BATCHED_F16OUT_TENSOR_SK8_M16_KERNEL);
             encoder.dispatch_threadgroups3d(
-                LOOP_DOWN_BF16_F16A_BATCHED_F16OUT_TENSOR_SK4_M16_KERNEL,
+                if use_sk8 {
+                    LOOP_DOWN_BF16_F16A_BATCHED_F16OUT_TENSOR_SK8_M16_KERNEL
+                } else {
+                    LOOP_DOWN_BF16_F16A_BATCHED_F16OUT_TENSOR_SK4_M16_KERNEL
+                },
                 rank.div_ceil(8),
                 rows.div_ceil(16),
                 gates,
-                128,
+                if use_sk8 { 256 } else { 128 },
             )?;
         } else {
             let split_k = rank < 256 && two_d >= 256;
@@ -6271,6 +6297,65 @@ pub fn encode_q6_matmul_tensor_f16_fast(
                 (Q6_MATMUL_SG_TENSOR_SK8_R8_KERNEL, 256)
             } else {
                 (Q6_MATMUL_SG_TENSOR_SK4_R8_KERNEL, 128)
+            };
+            encoder.bind(0, x_half);
+            encoder.bind(1, packed);
+            encoder.bind(2, scales);
+            encoder.bind(3, biases);
+            encoder.bind(4, out);
+            encoder.set_u32x4(5, shape.config());
+            return encoder.dispatch_threadgroups(
+                kernel,
+                shape.out_features.div_ceil(32),
+                1,
+                threads,
+            );
+        }
+    }
+    if shape.rows <= 16
+        && shape.out_features <= 2560
+        && (shape.in_features / 64) >= 16
+        && encoder
+            .device
+            .pipelines
+            .contains_key(super::relpos_attention_split::Q6_MATMUL_SG_TENSOR_SK8_M16_KERNEL)
+    {
+        encoder.bind(0, x_half);
+        encoder.bind(1, packed);
+        encoder.bind(2, scales);
+        encoder.bind(3, biases);
+        encoder.bind(4, out);
+        encoder.set_u32x4(5, shape.config());
+        return encoder.dispatch_threadgroups(
+            super::relpos_attention_split::Q6_MATMUL_SG_TENSOR_SK8_M16_KERNEL,
+            shape.out_features.div_ceil(32),
+            1,
+            256,
+        );
+    }
+    if (17..=32).contains(&shape.rows) {
+        let use_sk8_r32 = shape.out_features <= 2560
+            && (shape.in_features / 64) >= 16
+            && encoder
+                .device
+                .pipelines
+                .contains_key(super::relpos_attention_split::Q6_MATMUL_SG_TENSOR_SK8_R32_KERNEL);
+        if use_sk8_r32
+            || encoder
+                .device
+                .pipelines
+                .contains_key(super::relpos_attention_split::Q6_MATMUL_SG_TENSOR_SK4_R32_KERNEL)
+        {
+            let (kernel, threads) = if use_sk8_r32 {
+                (
+                    super::relpos_attention_split::Q6_MATMUL_SG_TENSOR_SK8_R32_KERNEL,
+                    256,
+                )
+            } else {
+                (
+                    super::relpos_attention_split::Q6_MATMUL_SG_TENSOR_SK4_R32_KERNEL,
+                    128,
+                )
             };
             encoder.bind(0, x_half);
             encoder.bind(1, packed);
@@ -6495,6 +6580,18 @@ pub fn encode_q6_matmul_tensor_split5_f16_fast(
                 128,
             );
         }
+        if (17..=32).contains(&shape.rows)
+            && encoder.device.pipelines.contains_key(
+                super::relpos_attention_split::Q6_MATMUL_SG_TENSOR_SPLIT5_SK4_R32_KERNEL,
+            )
+        {
+            return encoder.dispatch_threadgroups(
+                super::relpos_attention_split::Q6_MATMUL_SG_TENSOR_SPLIT5_SK4_R32_KERNEL,
+                shape.out_features.div_ceil(32),
+                1,
+                128,
+            );
+        }
         if encoder
             .device
             .pipelines
@@ -6533,6 +6630,26 @@ pub fn encode_q8_matmul_tensor_f16_fast(
     biases: &Buffer,
     out: &Buffer,
 ) -> Result<(), GpuError> {
+    if shape.rows <= 16
+        && shape.in_features >= 1024
+        && encoder
+            .device
+            .pipelines
+            .contains_key(Q8_MATMUL_SG_TENSOR_SK4_M16_KERNEL)
+    {
+        encoder.bind(0, x_half);
+        encoder.bind(1, packed);
+        encoder.bind(2, scales);
+        encoder.bind(3, biases);
+        encoder.bind(4, out);
+        encoder.set_u32x4(5, shape.config());
+        return encoder.dispatch_threadgroups(
+            Q8_MATMUL_SG_TENSOR_SK4_M16_KERNEL,
+            shape.out_features.div_ceil(32),
+            1,
+            128,
+        );
+    }
     if shape.rows <= 32
         && encoder
             .device
@@ -6905,6 +7022,189 @@ fn validate_relpos_paged_fmt_attention<'a>(
         sinks: sinks_buf,
         attn_gate: gate_buf,
     })
+}
+
+/// Try dispatching the fused `K + V` causal-tree 4-tap `ShortConv` + `K` L2 clip + `V` RMSNorm +
+/// direct paged `Int8`/`Bf16` pool write kernel (`1..=4` lanes, `head_dim == 128`).
+///
+/// Returns `Ok(true)` when the fused kernel was dispatched and `Ok(false)` when callers should fall
+/// back to separate `encode_shortconv_kv_pair_tree_batched` + `encode_kv_prep_paged_batched_fmt`.
+#[allow(clippy::too_many_arguments)]
+pub fn try_encode_shortconv_kv_pair_tree_kv_prep_paged_b4(
+    encoder: &Encoder<'_>,
+    total_tokens: usize,
+    kernel_size: usize,
+    plain_scale: bool,
+    k_in: &Buffer,
+    v_in: &Buffer,
+    k_static_weights: &Buffer,
+    v_static_weights: &Buffer,
+    dynamic_taps: Option<(&Buffer, &Buffer, usize)>,
+    pool: &Buffer,
+    layout: KvPoolLayout,
+    attn_layer: usize,
+    k_clip_threshold: f32,
+    v_rms_eps: f32,
+    k_lanes: &[ShortConvLaneSlice<'_>],
+    v_lanes: &[ShortConvLaneSlice<'_>],
+    paged_lanes: &[RelPosPagedLaneSlice<'_>],
+    tree_slots: &Buffer,
+    max_rows_stride: usize,
+) -> Result<bool, GpuError> {
+    let kernel = match layout.format {
+        KvFormat::Int8 => SHORTCONV_KV_PAIR_TREE_KV_PREP_PAGED_B4_INT8_KERNEL,
+        KvFormat::Bf16 => SHORTCONV_KV_PAIR_TREE_KV_PREP_PAGED_B4_BF16_KERNEL,
+        KvFormat::Fp32 => return Ok(false),
+    };
+    if !encoder.device.pipelines.contains_key(kernel) {
+        return Ok(false);
+    }
+    if kernel_size != 4
+        || layout.head_dim != 128
+        || layout.kv_heads == 0
+        || total_tokens == 0
+        || attn_layer >= layout.num_attn_layers
+        || paged_lanes.is_empty()
+        || paged_lanes.len() > 4
+        || k_lanes.len() != paged_lanes.len()
+        || v_lanes.len() != paged_lanes.len()
+        || max_rows_stride == 0
+    {
+        return Ok(false);
+    }
+    if ((layout.slot_bytes()
+        | layout.k_offset(attn_layer) as usize
+        | layout.v_offset(attn_layer) as usize)
+        & 15)
+        != 0
+    {
+        return Ok(false);
+    }
+    if !k_clip_threshold.is_finite()
+        || k_clip_threshold <= 0.0
+        || !v_rms_eps.is_finite()
+        || v_rms_eps <= 0.0
+    {
+        return Err(GpuError::Encode(
+            "KV prep clip_threshold and v_rms_eps must be finite and positive".into(),
+        ));
+    }
+
+    let kv_dim = layout.kv_heads * layout.head_dim;
+    let in_bytes = checked_f32_bytes(total_tokens, kv_dim, "fused KV shortconv+prep in")?;
+    check_buf_bytes(k_in, in_bytes, "fused KV shortconv+prep k_in")?;
+    check_buf_bytes(v_in, in_bytes, "fused KV shortconv+prep v_in")?;
+    let sw_bytes = checked_f32_bytes(kv_dim, kernel_size, "fused KV shortconv static_w")?;
+    check_buf_bytes(k_static_weights, sw_bytes, "fused KV shortconv k_static_w")?;
+    check_buf_bytes(v_static_weights, sw_bytes, "fused KV shortconv v_static_w")?;
+    if pool.len() < layout.slot_bytes() {
+        return Err(GpuError::Encode(
+            "KV pool buffer smaller than 1 slot".into(),
+        ));
+    }
+    let slots_bytes = paged_lanes
+        .len()
+        .checked_mul(max_rows_stride)
+        .and_then(|n| n.checked_mul(16))
+        .ok_or_else(|| GpuError::Encode("tree_slots size overflow".into()))?;
+    check_buf_bytes(tree_slots, slots_bytes, "fused KV shortconv tree_slots")?;
+
+    let (has_dyn, k_dyn_buf, v_dyn_buf) = match dynamic_taps {
+        Some((kd, vd, num_heads)) => {
+            if num_heads != layout.kv_heads {
+                return Ok(false);
+            }
+            let dyn_bytes = checked_f32_bytes(
+                total_tokens,
+                num_heads * kernel_size,
+                "fused KV shortconv dyn_taps",
+            )?;
+            check_buf_bytes(kd, dyn_bytes, "fused KV shortconv k_dyn")?;
+            check_buf_bytes(vd, dyn_bytes, "fused KV shortconv v_dyn")?;
+            (1u32, kd, vd)
+        }
+        None => (0u32, k_static_weights, v_static_weights),
+    };
+
+    let mut lane_meta = Vec::with_capacity(paged_lanes.len() * 16);
+    for idx in 0..paged_lanes.len() {
+        let kl = &k_lanes[idx];
+        let vl = &v_lanes[idx];
+        let pl = &paged_lanes[idx];
+        if kl.row_offset != pl.row_offset
+            || vl.row_offset != pl.row_offset
+            || kl.rows != pl.rows
+            || vl.rows != pl.rows
+            || pl.rows == 0
+            || pl.rows > max_rows_stride
+            || pl.row_offset.saturating_add(pl.rows) > total_tokens
+        {
+            return Ok(false);
+        }
+        let k_ring_bytes = checked_f32_bytes(kl.ring_slots, kv_dim, "fused KV shortconv k_ring")?;
+        let v_ring_bytes = checked_f32_bytes(vl.ring_slots, kv_dim, "fused KV shortconv v_ring")?;
+        check_buf_bytes(kl.ring, k_ring_bytes, "fused KV shortconv k_ring")?;
+        check_buf_bytes(vl.ring, v_ring_bytes, "fused KV shortconv v_ring")?;
+        let req_pages = (pl.start_pos + pl.rows).div_ceil(layout.page_size);
+        if pl.max_pages < req_pages {
+            return Err(GpuError::Encode(format!(
+                "lane max_pages ({}) < required pages ({req_pages})",
+                pl.max_pages
+            )));
+        }
+        check_buf_bytes(
+            pl.page_table,
+            checked_f32_bytes(pl.max_pages, 1, "lane page_table")?,
+            "lane page_table",
+        )?;
+        push_u32(&mut lane_meta, pl.row_offset as u32);
+        push_u32(&mut lane_meta, pl.rows as u32);
+        push_u32(&mut lane_meta, pl.start_pos as u32);
+        push_u32(&mut lane_meta, pl.max_pages as u32);
+    }
+
+    let mut params = Vec::with_capacity(56);
+    params.extend_from_slice(&(layout.slot_bytes() as u64).to_le_bytes());
+    push_u32(&mut params, layout.k_offset(attn_layer));
+    push_u32(&mut params, layout.k_scale_offset(attn_layer));
+    push_u32(&mut params, layout.v_offset(attn_layer));
+    push_u32(&mut params, layout.v_scale_offset(attn_layer));
+    push_u32(&mut params, layout.page_size as u32);
+    push_u32(&mut params, layout.kv_heads as u32);
+    push_u32(&mut params, paged_lanes.len() as u32);
+    push_u32(&mut params, max_rows_stride as u32);
+    push_u32(&mut params, has_dyn);
+    push_u32(&mut params, u32::from(plain_scale));
+    push_f32(&mut params, k_clip_threshold);
+    push_f32(&mut params, v_rms_eps);
+
+    encoder.bind(0, k_in);
+    encoder.bind(1, v_in);
+    encoder.bind(2, k_static_weights);
+    encoder.bind(3, v_static_weights);
+    encoder.bind(4, k_dyn_buf);
+    encoder.bind(5, v_dyn_buf);
+    encoder.bind(6, pool);
+    encoder.bind(7, tree_slots);
+    let fb_kr = k_lanes[0].ring;
+    let fb_vr = v_lanes[0].ring;
+    let fb_pt = paged_lanes[0].page_table;
+    for idx in 0..4 {
+        encoder.bind(8 + idx, k_lanes.get(idx).map_or(fb_kr, |l| l.ring));
+    }
+    for idx in 0..4 {
+        encoder.bind(12 + idx, v_lanes.get(idx).map_or(fb_vr, |l| l.ring));
+    }
+    for idx in 0..4 {
+        encoder.bind(
+            16 + idx,
+            paged_lanes.get(idx).map_or(fb_pt, |l| l.page_table),
+        );
+    }
+    encoder.set_bytes(20, &params);
+    encoder.set_bytes(21, &lane_meta);
+    encoder.dispatch_threadgroups(kernel, layout.kv_heads, paged_lanes.len(), 32)?;
+    Ok(true)
 }
 
 /// Multi-lane (`>= 1`, chunked in groups of `8`) fused `K` L2 clip + `V` RMSNorm +
