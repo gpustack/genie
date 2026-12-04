@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,9 @@ REQUIRED = {
     "nn_row_variant.rs",
 }
 PRODUCER_KEYS = ("metal-compiler-version", "metal-target-triple")
+METALLIB_PLATFORM_MACOS = 1
+BASELINE_TARGET = ("macos", 14, 0, (3, 1))
+TENSOR_TARGET = ("macos", 26, 0, (4, 0))
 
 
 class Verdict(IntEnum):
@@ -233,6 +237,92 @@ def verify():
     return Verdict.FRESH
 
 
+def parse_metallib_header(path):
+    """Parse the binary MTLB header for platform and deployment version."""
+    data = path.read_bytes()
+    if len(data) < 16 or data[:4] != b"MTLB":
+        raise ValueError(f"{path.name}: not a valid MTLB metallib")
+    file_major_flags, file_minor, file_bugfix, file_type_flags, platform_flags, plat_major, plat_minor, plat_update = struct.unpack(
+        "<HHHBBHBB", data[4:16]
+    )
+    return {
+        "macos_target": bool(file_major_flags & 0x8000),
+        "file_major": file_major_flags & 0x7FFF,
+        "file_minor": file_minor,
+        "file_bugfix": file_bugfix,
+        "stub": bool(file_type_flags & 0x80),
+        "file_type": file_type_flags & 0x7F,
+        "arch_64bit": bool(platform_flags & 0x80),
+        "platform": platform_flags & 0x7F,
+        "platform_major": plat_major,
+        "platform_minor": plat_minor,
+        "platform_update": plat_update,
+    }
+
+
+def inspect_vtool_metal_versions(path):
+    """Return the set of (metal_major, metal_minor) reported by xcrun metal-vtool."""
+    probe = subprocess.run(
+        ["xcrun", "metal-vtool", "-show", str(path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if probe.returncode != 0:
+        raise ValueError(
+            f"xcrun metal-vtool -show {path.name} failed (exit {probe.returncode}): "
+            f"{probe.stderr.strip()}"
+        )
+    versions = set()
+    cur_major = None
+    for line in probe.stdout.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("MetalMajorVersion "):
+            cur_major = int(stripped.split()[-1])
+        elif stripped.startswith("MetalMinorVersion ") and cur_major is not None:
+            versions.add((cur_major, int(stripped.split()[-1])))
+            cur_major = None
+    if not versions:
+        raise ValueError(f"{path.name}: metal-vtool reported no Metal language versions")
+    return versions
+
+
+def check_library_target(path, expected):
+    """Assert that a metallib's MTLB header and Metal language version match expected."""
+    _, exp_major, exp_minor, exp_metal = expected
+    header = parse_metallib_header(path)
+    if header["platform"] != METALLIB_PLATFORM_MACOS or not header["arch_64bit"]:
+        raise ValueError(
+            f"{path.name}: expected 64-bit macOS metallib, got platform={header['platform']} "
+            f"arch_64bit={header['arch_64bit']}"
+        )
+    if (header["platform_major"], header["platform_minor"]) != (exp_major, exp_minor):
+        raise ValueError(
+            f"{path.name}: expected macOS {exp_major}.{exp_minor}, got "
+            f"{header['platform_major']}.{header['platform_minor']}"
+        )
+    versions = inspect_vtool_metal_versions(path)
+    if versions != {exp_metal}:
+        raise ValueError(
+            f"{path.name}: expected Metal {exp_metal[0]}.{exp_metal[1]}, got {sorted(versions)}"
+        )
+    print(
+        f"{path.name}: macOS {header['platform_major']}.{header['platform_minor']} / "
+        f"Metal {exp_metal[0]}.{exp_metal[1]} ok"
+    )
+
+
+def check_targets(directory):
+    """Verify baseline (Metal 3.1 / macOS 14.0) vs tensor (Metal 4.0 / macOS 26.0) targets."""
+    root = Path(directory)
+    check_library_target(root / "genie.metallib", BASELINE_TARGET)
+    mlp = root / "genie-mlp-fused.metallib"
+    if mlp.exists():
+        check_library_target(mlp, BASELINE_TARGET)
+    check_library_target(root / "genie-tensor.metallib", TENSOR_TARGET)
+    return Verdict.FRESH
+
+
 if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["--probe"]:
@@ -241,6 +331,8 @@ if __name__ == "__main__":
         elif sys.argv[1:] == ["--parse-version"]:
             for value in parse_version(sys.stdin.buffer.read().decode("utf-8")):
                 print(value)
+        elif len(sys.argv) == 3 and sys.argv[1] == "--check-targets":
+            sys.exit(check_targets(sys.argv[2]))
         elif sys.argv[1:]:
             raise ValueError("unexpected arguments")
         else:

@@ -1,0 +1,15 @@
+# Supported GPU families for kernel nn_draft_select_tree.
+#
+# This is a declaration committed with the kernel, not a reading of the build
+# machine's device. `hack/build-metallib.sh` generates the selection table from
+# these sidecars so two machines produce the same table from the same tree.
+#
+# Names are Metal GPU family names without the `MTLGPUFamily` prefix, as
+# declared in `MTLDevice.h`. The kernel uses only baseline Metal 3.1 compute
+# features and runs across all Apple7-Apple10+ GPUs.
+apple7
+apple8
+apple9
+apple10
+apple11
+mac2

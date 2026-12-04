@@ -5,6 +5,58 @@
 //! sidecars, and the constants below embed those artifacts directly into the
 //! binary so one `genie` executable runs across Apple Silicon generations.
 
+/// Platform code for `METALLIB_PLATFORM_MACOS` in the binary `MTLB` header.
+pub const METALLIB_PLATFORM_MACOS: u8 = 1;
+
+/// Parsed binary header of a compiled `.metallib` (`MTLB`) container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetallibHeader {
+    /// Whether the header marks a macOS target.
+    pub macos_target: bool,
+    /// Container format major version.
+    pub file_major: u16,
+    /// Container format minor version.
+    pub file_minor: u16,
+    /// Container format bugfix version (7 = Metal 3.1 / AIR 2.6, 8 = Metal 3.2 / AIR 2.7, 9 = Metal 4.0 / AIR 2.8).
+    pub file_bugfix: u16,
+    /// Whether the library targets 64-bit AIR (`air64`).
+    pub arch_64bit: bool,
+    /// Target OS platform identifier (`1` = macOS).
+    pub platform: u8,
+    /// Minimum OS deployment target major version (e.g. `14` for macOS 14.0, `26` for macOS 26.0).
+    pub platform_major: u16,
+    /// Minimum OS deployment target minor version.
+    pub platform_minor: u8,
+    /// Minimum OS deployment target patch/update version.
+    pub platform_update: u8,
+}
+
+/// Parse the 16-byte `MTLB` container header prefix from raw metallib bytes.
+///
+/// Returns `None` when `bytes` is shorter than 16 bytes or does not begin with
+/// the `MTLB` magic word.
+pub fn parse_metallib_header(bytes: &[u8]) -> Option<MetallibHeader> {
+    if bytes.len() < 16 || &bytes[0..4] != b"MTLB" {
+        return None;
+    }
+    let file_major_flags = u16::from_le_bytes([bytes[4], bytes[5]]);
+    let file_minor = u16::from_le_bytes([bytes[6], bytes[7]]);
+    let file_bugfix = u16::from_le_bytes([bytes[8], bytes[9]]);
+    let platform_flags = bytes[11];
+    let platform_major = u16::from_le_bytes([bytes[12], bytes[13]]);
+    Some(MetallibHeader {
+        macos_target: (file_major_flags & 0x8000) != 0,
+        file_major: file_major_flags & 0x7FFF,
+        file_minor,
+        file_bugfix,
+        arch_64bit: (platform_flags & 0x80) != 0,
+        platform: platform_flags & 0x7F,
+        platform_major,
+        platform_minor: bytes[14],
+        platform_update: bytes[15],
+    })
+}
+
 /// The linked metallib carrying every committed kernel that runs everywhere.
 pub const KERNEL_METALLIB: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/kernels-build/genie.metallib"));
@@ -144,10 +196,13 @@ pub const TENSOR_KERNEL_FUNCTIONS: &[&str] = &[
     "q6_matmul_tensor_m64",
     "q6_matmul_tensor_m32",
     "q6_matmul_sg_tensor_m32",
+    "q6_matmul_sg_tensor_sk4_r8",
+    "q6_matmul_sg_tensor_sk8_r8",
     "q6_matmul_tensor_split5",
     "q6_matmul_tensor_split5_m64",
     "q6_matmul_tensor_split5_m32",
     "q6_matmul_sg_tensor_split5_m32",
+    "q6_matmul_sg_tensor_split5_sk4_r8",
     "q6_matmul_tensor_w6a8",
     "q6_matmul_tensor_w6a8_split5",
     "q8_matmul_tensor",
@@ -156,6 +211,7 @@ pub const TENSOR_KERNEL_FUNCTIONS: &[&str] = &[
     "q8_matmul_sg_tensor_m32",
     "bf16_f16a_matmul_tensor",
     "bf16_f16a_matmul_tensor_m64",
+    "bf16_f16a_matmul_tensor_sk4_m16",
     "bf16_f32a_matmul_tensor_s16",
     "bf16_matmul_tensor",
     "bf16_matmul_tensor_m32",
@@ -187,6 +243,7 @@ pub const TENSOR_KERNEL_FUNCTIONS: &[&str] = &[
     "loop_down_bf16_f16a_batched_tensor_m16",
     "loop_down_bf16_f16a_batched_f16out_tensor",
     "loop_down_bf16_f16a_batched_f16out_tensor_m16",
+    "loop_down_bf16_f16a_batched_f16out_tensor_sk4_m16",
     "loop_controller_mix_bf16_f16a_batched_tensor",
     "loop_controller_mix_bf16_f16a_batched_tensor_m16",
     "moe_gemm_w13_situ_q4_tensor_m128",
@@ -235,12 +292,70 @@ pub const TENSOR_KERNEL_FUNCTIONS: &[&str] = &[
     "moe_gemm_w2_bf16_tensor_m32",
     "moe_gemm_w13_situ_bf16_tensor_m16",
     "moe_gemm_w2_bf16_tensor_m16",
+    "moe_gemm_split_gate_up_situ_q4_tensor_m128",
+    "moe_gemm_w2_u8_q4_tensor_m128",
+    "moe_gemm_w2_u8_q4_tensor_bf16_m128",
+    "moe_gemm_split_gate_up_situ_q4_tensor_m64",
+    "moe_gemm_w2_u8_q4_tensor_m64",
+    "moe_gemm_w2_u8_q4_tensor_bf16_m64",
+    "moe_gemm_split_gate_up_situ_q4_tensor_m32",
+    "moe_gemm_split_gate_up_situ_q4_idx_tensor_m32",
+    "moe_gemm_w2_u8_q4_tensor_m32",
+    "moe_gemm_w2_u8_q4_tensor_bf16_m32",
+    "moe_gemm_split_gate_up_situ_q4_tensor_m16",
+    "moe_gemm_split_gate_up_situ_q4_idx_tensor_m16",
+    "moe_gemm_w2_u8_q4_tensor_m16",
+    "moe_gemm_w2_u8_q4_tensor_bf16_m16",
+    "moe_gemm_split_gate_up_situ_q4_w4a8_tensor_m128",
+    "moe_gemm_w2_u8_q4_w4a8_tensor_m128",
+    "moe_gemm_split_gate_up_situ_q4_w4a8_tensor_m64",
+    "moe_gemm_w2_u8_q4_w4a8_tensor_m64",
+    "moe_gemm_split_gate_up_situ_q4_w4a8_tensor_m32",
+    "moe_gemm_w2_u8_q4_w4a8_tensor_m32",
+    "moe_gemm_split_gate_up_situ_q4_w4a8_tensor_m16",
+    "moe_gemm_w2_u8_q4_w4a8_tensor_m16",
+    "moe_gemm_split_gate_up_situ_q5_tensor_m64",
+    "moe_gemm_w2_u8_q5_tensor_m64",
+    "moe_gemm_split_gate_up_situ_q5_tensor_m32",
+    "moe_gemm_w2_u8_q5_tensor_m32",
+    "moe_gemm_split_gate_up_situ_q5_tensor_m16",
+    "moe_gemm_w2_u8_q5_tensor_m16",
+    "moe_gemm_split_gate_up_situ_q6_tensor_m64",
+    "moe_gemm_w2_u8_q6_tensor_m64",
+    "moe_gemm_split_gate_up_situ_q6_tensor_m32",
+    "moe_gemm_w2_u8_q6_tensor_m32",
+    "moe_gemm_split_gate_up_situ_q6_tensor_m16",
+    "moe_gemm_w2_u8_q6_tensor_m16",
+    "moe_gemm_split_gate_up_situ_q8_tensor_m64",
+    "moe_gemm_w2_u8_q8_tensor_m64",
+    "moe_gemm_split_gate_up_situ_q8_tensor_m32",
+    "moe_gemm_w2_u8_q8_tensor_m32",
+    "moe_gemm_split_gate_up_situ_q8_tensor_m16",
+    "moe_gemm_w2_u8_q8_tensor_m16",
+    "moe_gemm_split_gate_up_situ_bf16_tensor_m64",
+    "moe_gemm_w2_u8_bf16_tensor_m64",
+    "moe_gemm_split_gate_up_situ_bf16_tensor_m32",
+    "moe_gemm_w2_u8_bf16_tensor_m32",
+    "moe_gemm_split_gate_up_situ_bf16_tensor_m16",
+    "moe_gemm_w2_u8_bf16_tensor_m16",
+    "moe_gemm_split_gate_up_situ_q4_tensor_sk4_m16",
+    "moe_gemm_split_gate_up_situ_q4_idx_tensor_sk4_m16",
+    "moe_gemm_w2_u8_q4_tensor_sk4_m16",
+    "moe_gemm_w2_u8_q4_tensor_bf16_sk4_m16",
     "attn_relpos_tensor_hd128",
     "attn_relpos_paged_tensor_hd128",
     "attn_relpos_paged_tensor_int8_hd128",
     "attn_relpos_paged_tensor_gqa2_hd128",
     "attn_relpos_paged_tensor_gqa_split_hd128",
     "attn_relpos_paged_tree_tensor_gqa_split_hd128",
+    "attn_relpos_paged_bf16_tensor_gqa_split_prefix_hd128",
+    "attn_relpos_paged_bf16_tensor_gqa64_split_hd128",
+    "attn_relpos_paged_tree_bf16_tensor_gqa64_split_hd128",
+    "attn_relpos_paged_bf16_tensor_gqa64_split_prefix_hd128",
+    "attn_relpos_paged_tensor_gqa_split_t16_hd128",
+    "attn_relpos_paged_tree_tensor_gqa_split_t16_hd128",
+    "attn_relpos_paged_bf16_tensor_gqa64_split_t16_hd128",
+    "attn_relpos_paged_tree_bf16_tensor_gqa64_split_t16_hd128",
     "attn_relpos_paged_tensor_gqa2_int8_hd128",
     "relpos_prep_q_gqa_f16",
     "attn_relpos_paged_tensor_gqa_hd128",
@@ -582,6 +697,75 @@ pub const MOE_GROUPED_KERNEL_FUNCTIONS: &[&str] = &[
     "moe_interleave_w13_slots",
 ];
 
+/// Zero-copy split gate/up and byte-addressed (`u8`) MoE kernels in `nn_moe_grouped.metal`.
+pub const MOE_SPLIT_GROUPED_KERNELS: &[&str] = &[
+    "moe_gemv_split_gate_up_situ_q4",
+    "moe_gemv_split_gate_up_situ_q4_m1",
+    "moe_gemv_split_gate_up_situ_q4_m8",
+    "moe_gemv_w2_u8_q4",
+    "moe_gemv_w2_u8_q4_m1",
+    "moe_gemv_w2_u8_q4_m8",
+    "moe_gemv_split_gate_up_situ_q5",
+    "moe_gemv_split_gate_up_situ_q5_m1",
+    "moe_gemv_split_gate_up_situ_q5_m8",
+    "moe_gemv_w2_u8_q5",
+    "moe_gemv_w2_u8_q5_m1",
+    "moe_gemv_w2_u8_q5_m8",
+    "moe_gemv_split_gate_up_situ_q6",
+    "moe_gemv_split_gate_up_situ_q6_m1",
+    "moe_gemv_split_gate_up_situ_q6_m8",
+    "moe_gemv_w2_u8_q6",
+    "moe_gemv_w2_u8_q6_m1",
+    "moe_gemv_w2_u8_q6_m8",
+    "moe_gemv_split_gate_up_situ_q8",
+    "moe_gemv_split_gate_up_situ_q8_m1",
+    "moe_gemv_split_gate_up_situ_q8_m8",
+    "moe_gemv_w2_u8_q8",
+    "moe_gemv_w2_u8_q8_m1",
+    "moe_gemv_w2_u8_q8_m8",
+    "moe_gemv_split_gate_up_situ_q4_c2_r8",
+    "moe_gemv_split_gate_up_situ_q4_c2_r16",
+    "moe_gemv_w2_u8_q4_hw2_bf16_r1",
+    "moe_gemv_w2_u8_q4_hw2_bf16_r8",
+    "moe_gemv_w2_u8_q4_hw2_bf16_r16",
+    "moe_gemv_split_gate_up_situ_bf16",
+    "moe_gemv_split_gate_up_situ_f32",
+    "moe_gemv_w2_u8_bf16",
+    "moe_gemv_w2_u8_f32",
+    "moe_gemm_split_gate_up_situ_q4_m64",
+    "moe_gemm_w2_u8_q4_m64",
+    "moe_gemm_split_gate_up_situ_q4_m32",
+    "moe_gemm_w2_u8_q4_m32",
+    "moe_gemm_split_gate_up_situ_q4_m16",
+    "moe_gemm_w2_u8_q4_m16",
+    "moe_gemm_split_gate_up_situ_q5_m64",
+    "moe_gemm_w2_u8_q5_m64",
+    "moe_gemm_split_gate_up_situ_q5_m32",
+    "moe_gemm_w2_u8_q5_m32",
+    "moe_gemm_split_gate_up_situ_q5_m16",
+    "moe_gemm_w2_u8_q5_m16",
+    "moe_gemm_split_gate_up_situ_q6_m64",
+    "moe_gemm_w2_u8_q6_m64",
+    "moe_gemm_split_gate_up_situ_q6_m32",
+    "moe_gemm_w2_u8_q6_m32",
+    "moe_gemm_split_gate_up_situ_q6_m16",
+    "moe_gemm_w2_u8_q6_m16",
+    "moe_gemm_split_gate_up_situ_q8_m64",
+    "moe_gemm_w2_u8_q8_m64",
+    "moe_gemm_split_gate_up_situ_q8_m32",
+    "moe_gemm_w2_u8_q8_m32",
+    "moe_gemm_split_gate_up_situ_q8_m16",
+    "moe_gemm_w2_u8_q8_m16",
+    "moe_gemm_split_gate_up_situ_bf16_m64",
+    "moe_gemm_w2_u8_bf16_m64",
+    "moe_gemm_split_gate_up_situ_bf16_m32",
+    "moe_gemm_w2_u8_bf16_m32",
+    "moe_gemm_split_gate_up_situ_bf16_m16",
+    "moe_gemm_w2_u8_bf16_m16",
+    "moe_grouped_f32_split_gate_up_situ",
+    "moe_grouped_f32_w2_u8",
+];
+
 /// The file stem whose sidecar declares the Block-32 Walsh-Hadamard (FWHT32)
 /// online incoherence kernels.
 pub const FWHT32_KERNEL_STEM: &str = "nn_fwht32";
@@ -649,6 +833,21 @@ pub const DSA_INDEXER_KERNEL_STEM: &str = "nn_dsa_indexer";
 
 /// The file stem whose sidecar declares the 4-stream iHC and Engram kernels.
 pub const IHC_ENGRAM_KERNEL_STEM: &str = "nn_ihc_engram";
+
+/// The file stem whose sidecar declares the portable single-threadgroup GPU
+/// speculative draft tree selector (`nn_draft_select_tree.metal`).
+pub const DRAFT_SELECT_TREE_KERNEL_STEM: &str = "nn_draft_select_tree";
+
+/// The MSL functions committed unconditionally in `nn_draft_select_tree.metal`.
+pub const DRAFT_SELECT_TREE_KERNEL_FUNCTIONS: &[&str] = &["draft_select_tree_gpu"];
+
+/// The file stem whose sidecar declares the Apple10+ Metal 4 Split-KV paged
+/// INT8 relative-position attention and GPU tree topology packing kernels
+/// (`nn_relpos_attention_split.metal`).
+pub const RELPOS_ATTENTION_SPLIT_KERNEL_STEM: &str = "nn_relpos_attention_split";
+
+/// The GPU tree topology packing function committed in `nn_relpos_attention_split.metal`.
+pub const RELPOS_ATTENTION_SPLIT_TREE_PACK_FUNCTIONS: &[&str] = &["pack_relpos_gpu_tree_inputs"];
 
 /// The GPU families the selection table declares for one kernel.
 ///
@@ -943,6 +1142,7 @@ mod tests {
             super::MLA_KERNEL_STEM,
             super::DSA_INDEXER_KERNEL_STEM,
             super::IHC_ENGRAM_KERNEL_STEM,
+            super::DRAFT_SELECT_TREE_KERNEL_STEM,
         ] {
             for family in ["apple7", "apple8", "apple9", "apple10", "apple11", "mac2"] {
                 assert!(
@@ -969,5 +1169,46 @@ mod tests {
                 "nn_mla_tensor must not serve {excluded}"
             );
         }
+    }
+
+    #[test]
+    fn embedded_metallibs_target_macos14_metal31_and_macos26_metal40() {
+        let main = super::parse_metallib_header(super::KERNEL_METALLIB)
+            .expect("KERNEL_METALLIB carries a valid MTLB header");
+        assert!(main.macos_target && main.arch_64bit);
+        assert_eq!(main.platform, super::METALLIB_PLATFORM_MACOS);
+        assert_eq!(
+            (main.platform_major, main.platform_minor),
+            (14, 0),
+            "genie.metallib must target macOS 14.0 (Metal 3.1 / AIR 2.6)"
+        );
+        assert_eq!(main.file_bugfix, 7);
+
+        let mlp = super::parse_metallib_header(super::FUSED_MLP_METALLIB)
+            .expect("FUSED_MLP_METALLIB carries a valid MTLB header");
+        assert!(mlp.macos_target && mlp.arch_64bit);
+        assert_eq!(mlp.platform, super::METALLIB_PLATFORM_MACOS);
+        assert_eq!(
+            (mlp.platform_major, mlp.platform_minor),
+            (14, 0),
+            "genie-mlp-fused.metallib must target macOS 14.0 (Metal 3.1 / AIR 2.6)"
+        );
+        assert_eq!(mlp.file_bugfix, 7);
+
+        let tensor = super::parse_metallib_header(super::TENSOR_METALLIB)
+            .expect("TENSOR_METALLIB carries a valid MTLB header");
+        assert!(tensor.macos_target && tensor.arch_64bit);
+        assert_eq!(tensor.platform, super::METALLIB_PLATFORM_MACOS);
+        assert_eq!(
+            (tensor.platform_major, tensor.platform_minor),
+            (26, 0),
+            "genie-tensor.metallib must target macOS 26.0 (Metal 4.0 / AIR 2.8)"
+        );
+        assert_eq!(tensor.file_bugfix, 9);
+
+        // Negative controls for the parser.
+        assert!(super::parse_metallib_header(&[]).is_none());
+        assert!(super::parse_metallib_header(b"MTLBshort").is_none());
+        assert!(super::parse_metallib_header(b"NOPE0123456789ab").is_none());
     }
 }

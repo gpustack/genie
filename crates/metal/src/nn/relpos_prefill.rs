@@ -60,13 +60,39 @@ pub const ATTN_RELPOS_PAGED_TENSOR_HD128_KERNEL: &str = "attn_relpos_paged_tenso
 /// Apple10 Metal 4 GQA-2 (`M = 32, N = 64, D = 128`, `4` SGs) paged FlashAttention-2 kernel.
 pub const ATTN_RELPOS_PAGED_TENSOR_GQA2_HD128_KERNEL: &str = "attn_relpos_paged_tensor_gqa2_hd128";
 
-/// Apple10 Metal 4 direct-DMA `bfloat` Split-KV GQA-shared paged attention (`M = 32, N = 32, D = 128`).
+/// Apple10 Metal 4 direct-DMA `bfloat` Split-KV GQA-shared paged attention (`BQ = 32`, `N = 32`, `D = 128`).
 pub const ATTN_RELPOS_PAGED_TENSOR_GQA_SPLIT_HD128_KERNEL: &str =
     "attn_relpos_paged_tensor_gqa_split_hd128";
 
-/// Apple10 Metal 4 direct-DMA `bfloat` Split-KV GQA-shared paged tree attention (`M = 32, N = 32, D = 128`).
+/// Apple10 Metal 4 direct-DMA `bfloat` Split-KV GQA-shared paged tree attention (`BQ = 32`, `N = 32`, `D = 128`).
 pub const ATTN_RELPOS_PAGED_TREE_TENSOR_GQA_SPLIT_HD128_KERNEL: &str =
     "attn_relpos_paged_tree_tensor_gqa_split_hd128";
+
+/// Apple10 Metal 4 low-VGPR pure-prefix `bfloat` Split-KV paged attention (`BQ = 32`, `2` warps, `D = 128`).
+pub const ATTN_RELPOS_PAGED_BF16_TENSOR_GQA_SPLIT_PREFIX_HD128_KERNEL: &str =
+    "attn_relpos_paged_bf16_tensor_gqa_split_prefix_hd128";
+
+/// Apple10 Metal 4 wide `BQ = 64` (`4` warps) direct-DMA `bfloat` Split-KV paged attention (`D = 128`).
+pub const ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_HD128_KERNEL: &str =
+    "attn_relpos_paged_bf16_tensor_gqa64_split_hd128";
+
+/// Apple10 Metal 4 wide `BQ = 64` (`4` warps) direct-DMA `bfloat` Split-KV paged tree attention (`D = 128`).
+pub const ATTN_RELPOS_PAGED_TREE_BF16_TENSOR_GQA64_SPLIT_HD128_KERNEL: &str =
+    "attn_relpos_paged_tree_bf16_tensor_gqa64_split_hd128";
+
+/// Apple10 Metal 4 low-VGPR pure-prefix `bfloat` Split-KV paged attention (`BQ = 64`, `4` warps, `D = 128`).
+pub const ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_PREFIX_HD128_KERNEL: &str =
+    "attn_relpos_paged_bf16_tensor_gqa64_split_prefix_hd128";
+
+/// Transposed `[rel_extent, 16]` `rel_proj` (`REL_T16`) Apple10 Metal 4 `bfloat` Split-KV paged RelPos attention (`D = 128`).
+pub const ATTN_RELPOS_PAGED_TENSOR_GQA_SPLIT_T16_HD128_KERNEL: &str =
+    "attn_relpos_paged_tensor_gqa_split_t16_hd128";
+pub const ATTN_RELPOS_PAGED_TREE_TENSOR_GQA_SPLIT_T16_HD128_KERNEL: &str =
+    "attn_relpos_paged_tree_tensor_gqa_split_t16_hd128";
+pub const ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_T16_HD128_KERNEL: &str =
+    "attn_relpos_paged_bf16_tensor_gqa64_split_t16_hd128";
+pub const ATTN_RELPOS_PAGED_TREE_BF16_TENSOR_GQA64_SPLIT_T16_HD128_KERNEL: &str =
+    "attn_relpos_paged_tree_bf16_tensor_gqa64_split_t16_hd128";
 
 /// Apple10 Metal 4 GQA (`2..=4`) query pre-pack/scale/clip (`FP32 -> FP16`) kernel.
 pub const RELPOS_PREP_Q_GQA_F16_KERNEL: &str = "relpos_prep_q_gqa_f16";
@@ -124,6 +150,7 @@ pub const MOE_TENSOR_KERNELS: &[&str] = &[
     super::BF16_TO_I8_G64_KERNEL,
     super::BF16_F16A_TENSOR_KERNEL,
     super::BF16_F16A_TENSOR_M64_KERNEL,
+    super::BF16_F16A_TENSOR_SK4_M16_KERNEL,
     super::BF16_F32A_TENSOR_S16_KERNEL,
     super::BF16_TENSOR_KERNEL,
     super::BF16_TENSOR_M32_KERNEL,
@@ -172,6 +199,56 @@ pub const MOE_TENSOR_KERNELS: &[&str] = &[
     "moe_gemm_w2_bf16_tensor_m32",
     "moe_gemm_w13_situ_bf16_tensor_m16",
     "moe_gemm_w2_bf16_tensor_m16",
+    "moe_gemm_split_gate_up_situ_q4_tensor_m128",
+    "moe_gemm_w2_u8_q4_tensor_m128",
+    "moe_gemm_w2_u8_q4_tensor_bf16_m128",
+    "moe_gemm_split_gate_up_situ_q4_tensor_m64",
+    "moe_gemm_w2_u8_q4_tensor_m64",
+    "moe_gemm_w2_u8_q4_tensor_bf16_m64",
+    "moe_gemm_split_gate_up_situ_q4_tensor_m32",
+    "moe_gemm_split_gate_up_situ_q4_idx_tensor_m32",
+    "moe_gemm_w2_u8_q4_tensor_m32",
+    "moe_gemm_w2_u8_q4_tensor_bf16_m32",
+    "moe_gemm_split_gate_up_situ_q4_tensor_m16",
+    "moe_gemm_split_gate_up_situ_q4_idx_tensor_m16",
+    "moe_gemm_w2_u8_q4_tensor_m16",
+    "moe_gemm_w2_u8_q4_tensor_bf16_m16",
+    "moe_gemm_split_gate_up_situ_q4_w4a8_tensor_m128",
+    "moe_gemm_w2_u8_q4_w4a8_tensor_m128",
+    "moe_gemm_split_gate_up_situ_q4_w4a8_tensor_m64",
+    "moe_gemm_w2_u8_q4_w4a8_tensor_m64",
+    "moe_gemm_split_gate_up_situ_q4_w4a8_tensor_m32",
+    "moe_gemm_w2_u8_q4_w4a8_tensor_m32",
+    "moe_gemm_split_gate_up_situ_q4_w4a8_tensor_m16",
+    "moe_gemm_w2_u8_q4_w4a8_tensor_m16",
+    "moe_gemm_split_gate_up_situ_q5_tensor_m64",
+    "moe_gemm_w2_u8_q5_tensor_m64",
+    "moe_gemm_split_gate_up_situ_q5_tensor_m32",
+    "moe_gemm_w2_u8_q5_tensor_m32",
+    "moe_gemm_split_gate_up_situ_q5_tensor_m16",
+    "moe_gemm_w2_u8_q5_tensor_m16",
+    "moe_gemm_split_gate_up_situ_q6_tensor_m64",
+    "moe_gemm_w2_u8_q6_tensor_m64",
+    "moe_gemm_split_gate_up_situ_q6_tensor_m32",
+    "moe_gemm_w2_u8_q6_tensor_m32",
+    "moe_gemm_split_gate_up_situ_q6_tensor_m16",
+    "moe_gemm_w2_u8_q6_tensor_m16",
+    "moe_gemm_split_gate_up_situ_q8_tensor_m64",
+    "moe_gemm_w2_u8_q8_tensor_m64",
+    "moe_gemm_split_gate_up_situ_q8_tensor_m32",
+    "moe_gemm_w2_u8_q8_tensor_m32",
+    "moe_gemm_split_gate_up_situ_q8_tensor_m16",
+    "moe_gemm_w2_u8_q8_tensor_m16",
+    "moe_gemm_split_gate_up_situ_bf16_tensor_m64",
+    "moe_gemm_w2_u8_bf16_tensor_m64",
+    "moe_gemm_split_gate_up_situ_bf16_tensor_m32",
+    "moe_gemm_w2_u8_bf16_tensor_m32",
+    "moe_gemm_split_gate_up_situ_bf16_tensor_m16",
+    "moe_gemm_w2_u8_bf16_tensor_m16",
+    "moe_gemm_split_gate_up_situ_q4_tensor_sk4_m16",
+    "moe_gemm_split_gate_up_situ_q4_idx_tensor_sk4_m16",
+    "moe_gemm_w2_u8_q4_tensor_sk4_m16",
+    "moe_gemm_w2_u8_q4_tensor_bf16_sk4_m16",
 ];
 
 fn push_u32(dst: &mut Vec<u8>, v: u32) {
@@ -1799,14 +1876,194 @@ pub fn encode_relpos_paged_attention_mma_gqa_bq8_batched(
     )
 }
 
-/// Dispatch Apple10 Metal 4 direct-DMA `bfloat` Split-KV GQA-shared paged BF16 attention
+const RELPOS_BF16_SPLIT_FLAG_TREE_META: u32 = 1u32 << 17;
+const RELPOS_BF16_SPLIT_NARROW_ROWS: usize = 32;
+const RELPOS_BF16_SPLIT_WIDE_ROWS: usize = 64;
+const RELPOS_BF16_SPLIT_TARGET_TGS: usize = 160;
+const RELPOS_BF16_SPLIT_MAX_SPLITS: usize = 20;
+const RELPOS_BF16_SPLIT_SATURATED_BASE_GROUPS: usize = 40;
+const RELPOS_BF16_SPLIT_MIN_PAGES_SATURATED: usize = 32;
+const RELPOS_BF16_SPLIT_PREFIX_MIN_PAGES: usize = 256;
+const RELPOS_BF16_SPLIT_WAVE_MIN_PAGES: usize = 512;
+const RELPOS_BF16_SPLIT_WAVE_MIN_PAGES_PER_SPLIT: usize = 128;
+const RELPOS_BF16_SPLIT_WAVE_TARGET_EFF: f64 = 0.90;
+const RELPOS_BF16_SPLIT_WAVE_MIN_EFF_GAIN: f64 = 0.08;
+const RELPOS_BF16_SPLIT_MAX_WAVE_SPLITS: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelPosBf16SplitPlan {
+    Unified {
+        splits: usize,
+        pages_per_split: usize,
+    },
+    PrefixTail {
+        prefix_splits: usize,
+        prefix_pps: usize,
+        tail_splits: usize,
+        tail_pps: usize,
+    },
+}
+
+#[inline]
+fn relpos_bf16_safe_prefix_end_pages(
+    start_pos: usize,
+    rel_extent: Option<usize>,
+    max_pages: usize,
+) -> usize {
+    let rel_min = match rel_extent {
+        Some(re) => (start_pos + 1).saturating_sub(re),
+        None => start_pos,
+    };
+    (start_pos.min(rel_min) / 32).min(max_pages)
+}
+
+#[inline]
+fn choose_bf16_wave_quant_splits(base_groups: usize, pages: usize, hard_cap: usize) -> usize {
+    let wave_cap = hard_cap
+        .min((pages / RELPOS_BF16_SPLIT_WAVE_MIN_PAGES_PER_SPLIT).max(1))
+        .min(RELPOS_BF16_SPLIT_MAX_WAVE_SPLITS);
+    let wave_eff = |s: usize| -> f64 {
+        let total_tgs = base_groups * s;
+        let waves = total_tgs.div_ceil(RELPOS_BF16_SPLIT_TARGET_TGS);
+        (total_tgs as f64) / ((waves * RELPOS_BF16_SPLIT_TARGET_TGS) as f64)
+    };
+    let mut best_s = 1usize;
+    let mut best_eff = wave_eff(1);
+    if best_eff < RELPOS_BF16_SPLIT_WAVE_TARGET_EFF {
+        for s in 2..=wave_cap {
+            let eff = wave_eff(s);
+            if eff >= best_eff + RELPOS_BF16_SPLIT_WAVE_MIN_EFF_GAIN {
+                best_s = s;
+                best_eff = eff;
+                if best_eff >= RELPOS_BF16_SPLIT_WAVE_TARGET_EFF {
+                    break;
+                }
+            }
+        }
+    }
+    best_s
+}
+
+#[allow(clippy::too_many_arguments)]
+fn choose_relpos_bf16_tensor_split_plan(
+    num_kv_heads: usize,
+    q_blocks: usize,
+    total_pages: usize,
+    prefix_pages: usize,
+    max_tail_pages: usize,
+    num_queries: usize,
+    max_slots_per_head: usize,
+    use_bq64: bool,
+    allow_prefix_split: bool,
+) -> RelPosBf16SplitPlan {
+    let base_groups = num_kv_heads.saturating_mul(q_blocks).max(1);
+    let max_splits_from_scratch = (max_slots_per_head / num_queries.max(1)).max(1);
+    // Both `BQ = 32` (`2` warps, `q_ct_bf` 32 VGPRs) and `BQ = 64` (`4` warps) saturate
+    // Apple10 at `160` TGs (`4` TGs/core -> `20` splits at `num_kv_heads == 8, q_blocks == 1`).
+    let target_tgs = RELPOS_BF16_SPLIT_TARGET_TGS;
+    let max_splits_cap = RELPOS_BF16_SPLIT_MAX_SPLITS;
+
+    if allow_prefix_split
+        && prefix_pages >= RELPOS_BF16_SPLIT_PREFIX_MIN_PAGES
+        && max_tail_pages > 0
+    {
+        let tail_want = if base_groups >= RELPOS_BF16_SPLIT_SATURATED_BASE_GROUPS {
+            1
+        } else {
+            (RELPOS_BF16_SPLIT_SATURATED_BASE_GROUPS * 2)
+                .div_ceil(base_groups)
+                .min(max_tail_pages.div_ceil(3))
+                .max(1)
+        };
+        if max_splits_from_scratch > tail_want {
+            let prefix_scratch_cap = max_splits_from_scratch - tail_want;
+            let prefix_pages_cap = if base_groups >= RELPOS_BF16_SPLIT_SATURATED_BASE_GROUPS {
+                (prefix_pages / RELPOS_BF16_SPLIT_MIN_PAGES_SATURATED).max(1)
+            } else {
+                prefix_pages.div_ceil(2).max(1)
+            };
+            let prefix_hard_cap = max_splits_cap
+                .min(prefix_pages_cap)
+                .min(prefix_scratch_cap)
+                .max(1);
+
+            let want_prefix = if prefix_pages >= RELPOS_BF16_SPLIT_WAVE_MIN_PAGES
+                && base_groups >= 80
+                && use_bq64
+            {
+                choose_bf16_wave_quant_splits(base_groups, prefix_pages, prefix_hard_cap)
+            } else if base_groups >= target_tgs {
+                1
+            } else {
+                target_tgs.div_ceil(base_groups).clamp(1, prefix_hard_cap)
+            };
+
+            let prefix_pps = prefix_pages.div_ceil(want_prefix).max(1);
+            let prefix_splits = prefix_pages.div_ceil(prefix_pps).max(1);
+            let tail_pps = max_tail_pages.div_ceil(tail_want).max(1);
+            let tail_splits = max_tail_pages.div_ceil(tail_pps).max(1);
+            if prefix_splits + tail_splits <= max_splits_from_scratch {
+                return RelPosBf16SplitPlan::PrefixTail {
+                    prefix_splits,
+                    prefix_pps,
+                    tail_splits,
+                    tail_pps,
+                };
+            }
+        }
+    }
+
+    let max_splits_from_pages = if base_groups >= RELPOS_BF16_SPLIT_SATURATED_BASE_GROUPS {
+        (total_pages / RELPOS_BF16_SPLIT_MIN_PAGES_SATURATED).max(1)
+    } else {
+        total_pages.div_ceil(2).max(1)
+    };
+    let hard_cap = max_splits_cap
+        .min(max_splits_from_pages)
+        .min(max_splits_from_scratch)
+        .max(1);
+    let want_splits =
+        if total_pages >= RELPOS_BF16_SPLIT_WAVE_MIN_PAGES && base_groups >= 80 && use_bq64 {
+            choose_bf16_wave_quant_splits(base_groups, total_pages, hard_cap)
+        } else if base_groups >= target_tgs {
+            1
+        } else {
+            target_tgs.div_ceil(base_groups).clamp(1, hard_cap)
+        };
+    let pages_per_split = total_pages.div_ceil(want_splits).max(1);
+    let splits = total_pages.div_ceil(pages_per_split).max(1);
+    RelPosBf16SplitPlan::Unified {
+        splits,
+        pages_per_split,
+    }
+}
+
+/// Dispatch Apple10+ Metal 4 direct-DMA `bfloat` Split-KV GQA-shared paged BF16 attention
 /// (`HD = 128`, `page_size == 32`, `1 <= GQA <= 4`, `rel_dim <= 32`), optionally applying
 /// causal-tree ancestor masks (`tree_meta: [num_queries]` `uint2(depth, anc_mask)`).
+///
+/// Automatically selects `BQ = 32` (`2` warps/TG) when `num_queries * gqa_ratio <= 32` and
+/// `BQ = 64` (`4` warps/TG) for larger query sets, and splits long-context global layers
+/// (`window_size == None`, `prefix_pages >= 256`) into a low-VGPR pure-prefix dispatch plus
+/// a short RelPos/boundary tail feeding one unified `attn_relpos_bf16_kv_reduce` pass.
 pub fn encode_relpos_paged_attention_tensor_gqa_split(
     encoder: &Encoder<'_>,
     cfg: RelPosPagedAttentionLaunch<'_>,
     scratch: RelPosAttnSplitScratch<'_>,
     tree_meta: Option<&Buffer>,
+) -> Result<(), GpuError> {
+    encode_relpos_paged_attention_tensor_gqa_split_t16_opt(encoder, cfg, scratch, tree_meta, None)
+}
+
+/// Dispatch Apple10+ Metal 4 direct-DMA `bfloat` Split-KV GQA-shared paged RelPos attention
+/// (`HD = 128`, `page_size == 32`, `1 <= GQA <= 4`, `rel_dim <= 32`), optionally using a
+/// transposed `[rel_extent, 16]` `rel_proj_t` fast path (`REL_T16`) when `rel_dim == 16`.
+pub fn encode_relpos_paged_attention_tensor_gqa_split_t16_opt(
+    encoder: &Encoder<'_>,
+    cfg: RelPosPagedAttentionLaunch<'_>,
+    scratch: RelPosAttnSplitScratch<'_>,
+    tree_meta: Option<&Buffer>,
+    rel_proj_t: Option<&Buffer>,
 ) -> Result<(), GpuError> {
     check_paged_flash_hd128_invariants(cfg)?;
     if cfg.layout.page_size != 32 {
@@ -1822,9 +2079,9 @@ pub fn encode_relpos_paged_attention_tensor_gqa_split(
         )));
     }
     if let Some(tm) = tree_meta {
-        if cfg.num_queries > 16 {
+        if cfg.num_queries > 32 {
             return Err(GpuError::Encode(
-                "tree tensor gqa split paged attention requires num_queries <= 16".into(),
+                "tree tensor gqa split paged attention requires num_queries <= 32".into(),
             ));
         }
         let req_tm = cfg
@@ -1834,91 +2091,244 @@ pub fn encode_relpos_paged_attention_tensor_gqa_split(
         check_buf_bytes(tm, req_tm, "tree_meta")?;
     }
 
-    let m_q = if n_rep <= 2 {
-        16usize
-    } else if n_rep == 3 {
-        10usize
+    let flat_rows = cfg.num_queries.saturating_mul(n_rep);
+    let dev = encoder.device();
+    let full_bq64_kernel_base = if tree_meta.is_some() {
+        ATTN_RELPOS_PAGED_TREE_BF16_TENSOR_GQA64_SPLIT_HD128_KERNEL
     } else {
-        8usize
+        ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_HD128_KERNEL
     };
-    let q_blocks = cfg.num_queries.div_ceil(m_q);
-    let max_splits_from_scratch = (scratch.max_slots_per_head / cfg.num_queries).max(1);
+    let use_bq64 = flat_rows > RELPOS_BF16_SPLIT_NARROW_ROWS
+        && dev
+            .max_threads_per_threadgroup(full_bq64_kernel_base)
+            .is_some();
+    let bq_rows = if use_bq64 {
+        RELPOS_BF16_SPLIT_WIDE_ROWS
+    } else {
+        RELPOS_BF16_SPLIT_NARROW_ROWS
+    };
+    let threads_per_tg = if use_bq64 { 128usize } else { 64usize };
+    let q_blocks = flat_rows.div_ceil(bq_rows).max(1);
+
+    let t16_kernel = match (use_bq64, tree_meta.is_some()) {
+        (true, true) => ATTN_RELPOS_PAGED_TREE_BF16_TENSOR_GQA64_SPLIT_T16_HD128_KERNEL,
+        (true, false) => ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_T16_HD128_KERNEL,
+        (false, true) => ATTN_RELPOS_PAGED_TREE_TENSOR_GQA_SPLIT_T16_HD128_KERNEL,
+        (false, false) => ATTN_RELPOS_PAGED_TENSOR_GQA_SPLIT_T16_HD128_KERNEL,
+    };
+    let active_rel_proj_t = rel_proj_t.filter(|rpt| {
+        cfg.rel_pos
+            .is_some_and(|rp| rp.rel_dim == 16 && rpt.len() >= rp.rel_extent.saturating_mul(16 * 2))
+            && dev.max_threads_per_threadgroup(t16_kernel).is_some()
+    });
+    let full_kernel = if active_rel_proj_t.is_some() {
+        t16_kernel
+    } else if use_bq64 {
+        full_bq64_kernel_base
+    } else if tree_meta.is_some() {
+        ATTN_RELPOS_PAGED_TREE_TENSOR_GQA_SPLIT_HD128_KERNEL
+    } else {
+        ATTN_RELPOS_PAGED_TENSOR_GQA_SPLIT_HD128_KERNEL
+    };
+    let prefix_kernel = if use_bq64 {
+        ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_PREFIX_HD128_KERNEL
+    } else {
+        ATTN_RELPOS_PAGED_BF16_TENSOR_GQA_SPLIT_PREFIX_HD128_KERNEL
+    };
+
     let k_end_last = cfg.start_pos + cfg.num_queries;
     let tg_k_start_raw = match cfg.window_size {
         Some(w) if cfg.start_pos + 1 > w => cfg.start_pos + 1 - w,
         _ => 0,
     };
     let tg_page_start = tg_k_start_raw / 32;
-    let tg_page_end = k_end_last.div_ceil(32);
+    let tg_page_end = k_end_last.div_ceil(32).min(cfg.max_pages);
     let total_pages = tg_page_end.saturating_sub(tg_page_start).max(1);
 
-    // Target ~80–96 threadgroups across `(num_kv_heads * splits, q_blocks)` (2–3 pages/split on
-    // `seq = 733..1024`), saturating 40+ GPU cores while keeping reduce traffic low.
-    let want_splits = 96usize
-        .div_ceil(cfg.num_kv_heads * q_blocks)
-        .clamp(1, 16)
-        .min(total_pages.div_ceil(2))
-        .min(max_splits_from_scratch)
-        .max(1);
-    let pages_per_split = total_pages.div_ceil(want_splits).max(1);
-    let splits = total_pages.div_ceil(pages_per_split).max(1);
+    let rel_extent = cfg.rel_pos.filter(|r| r.rel_dim > 0).map(|r| r.rel_extent);
+    let prefix_pages = if cfg.window_size.is_none() {
+        relpos_bf16_safe_prefix_end_pages(cfg.start_pos, rel_extent, cfg.max_pages)
+    } else {
+        0
+    };
+    let max_tail_pages = tg_page_end.saturating_sub(prefix_pages);
+    let allow_prefix_split =
+        cfg.window_size.is_none() && dev.max_threads_per_threadgroup(prefix_kernel).is_some();
+
+    let plan = choose_relpos_bf16_tensor_split_plan(
+        cfg.num_kv_heads,
+        q_blocks,
+        total_pages,
+        prefix_pages,
+        max_tail_pages,
+        cfg.num_queries,
+        scratch.max_slots_per_head,
+        use_bq64,
+        allow_prefix_split,
+    );
+
+    let total_splits = match plan {
+        RelPosBf16SplitPlan::Unified { splits, .. } => splits,
+        RelPosBf16SplitPlan::PrefixTail {
+            prefix_splits,
+            tail_splits,
+            ..
+        } => prefix_splits + tail_splits,
+    };
 
     let total_slots = cfg
         .num_queries
-        .checked_mul(splits)
+        .checked_mul(total_splits)
         .ok_or_else(|| GpuError::Encode("split-KV tensor slot count overflow".into()))?;
-    if splits > 1 {
+    if total_splits > 1 {
         let pv_bytes = checked_f32_bytes(total_slots, cfg.num_q_heads * 128, "split partial_v")?;
         let ml_bytes = checked_f32_bytes(total_slots, cfg.num_q_heads * 2, "split partial_ml")?;
         check_buf_bytes(scratch.partial_v, pv_bytes, "split partial_v")?;
         check_buf_bytes(scratch.partial_ml, ml_bytes, "split partial_ml")?;
     }
 
-    let v = validate_relpos_paged_attention(cfg, splits as u32, pages_per_split as u32)?;
-    encoder.bind(0, cfg.q);
-    encoder.bind(1, cfg.pool);
-    encoder.bind(2, cfg.page_table);
-    encoder.bind(3, v.r_queries);
-    encoder.bind(4, v.rel_proj);
-    encoder.bind(5, v.q_scale);
-    encoder.bind(6, v.r_scale);
-    encoder.bind(7, v.sinks);
-    encoder.bind(8, v.attn_gate);
-    encoder.bind(9, scratch.partial_v);
-    encoder.bind(10, scratch.partial_ml);
-    encoder.bind(11, cfg.out);
-    if let Some(tm) = tree_meta {
-        encoder.bind(12, tm);
-        encoder.set_bytes(13, &v.paged_params);
-        encoder.dispatch_threadgroups(
-            ATTN_RELPOS_PAGED_TREE_TENSOR_GQA_SPLIT_HD128_KERNEL,
-            cfg.num_kv_heads * splits,
-            q_blocks,
-            128,
-        )?;
-    } else {
-        encoder.set_bytes(12, &v.paged_params);
-        encoder.dispatch_threadgroups(
-            ATTN_RELPOS_PAGED_TENSOR_GQA_SPLIT_HD128_KERNEL,
-            cfg.num_kv_heads * splits,
-            q_blocks,
-            128,
-        )?;
-    }
+    let make_split_params = |paged_bytes: &[u8],
+                             flags_or: u32,
+                             split_offset: usize,
+                             local_splits: usize,
+                             pfx_end: usize| {
+        let mut buf = Vec::with_capacity(96);
+        buf.extend_from_slice(paged_bytes);
+        if flags_or != 0 {
+            let cur = u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]);
+            buf[32..36].copy_from_slice(&(cur | flags_or).to_le_bytes());
+        }
+        let split_range = ((local_splits as u32) << 16) | ((split_offset as u32) & 0xFFFF);
+        push_u32(&mut buf, split_range);
+        push_u32(&mut buf, pfx_end as u32);
+        buf
+    };
 
-    if splits > 1 {
-        encoder.bind(0, scratch.partial_v);
-        encoder.bind(1, scratch.partial_ml);
-        encoder.bind(2, v.sinks);
-        encoder.bind(3, v.attn_gate);
-        encoder.bind(4, cfg.out);
-        encoder.set_bytes(5, &v.base_params);
-        encoder.dispatch_threadgroups(
-            ATTN_RELPOS_BF16_KV_REDUCE_KERNEL,
-            cfg.num_q_heads,
-            cfg.num_queries,
-            32,
-        )?;
+    match plan {
+        RelPosBf16SplitPlan::Unified {
+            splits,
+            pages_per_split,
+        } => {
+            let v = validate_relpos_paged_attention(cfg, splits as u32, pages_per_split as u32)?;
+            let sp = make_split_params(&v.paged_params, 0, 0, splits, 0);
+            encoder.bind(0, cfg.q);
+            encoder.bind(1, cfg.pool);
+            encoder.bind(2, cfg.page_table);
+            encoder.bind(3, v.r_queries);
+            encoder.bind(4, active_rel_proj_t.unwrap_or(v.rel_proj));
+            encoder.bind(5, v.q_scale);
+            encoder.bind(6, v.r_scale);
+            encoder.bind(7, v.sinks);
+            encoder.bind(8, v.attn_gate);
+            encoder.bind(9, scratch.partial_v);
+            encoder.bind(10, scratch.partial_ml);
+            encoder.bind(11, cfg.out);
+            let grid_x = cfg.num_kv_heads * splits * q_blocks;
+            if let Some(tm) = tree_meta {
+                encoder.bind(12, tm);
+                encoder.set_bytes(13, &sp);
+            } else {
+                encoder.set_bytes(12, &sp);
+            }
+            encoder.dispatch_threadgroups(full_kernel, grid_x, 1, threads_per_tg)?;
+
+            if splits > 1 {
+                encoder.bind(0, scratch.partial_v);
+                encoder.bind(1, scratch.partial_ml);
+                encoder.bind(2, v.sinks);
+                encoder.bind(3, v.attn_gate);
+                encoder.bind(4, cfg.out);
+                encoder.set_bytes(5, &v.base_params);
+                encoder.dispatch_threadgroups(
+                    ATTN_RELPOS_BF16_KV_REDUCE_KERNEL,
+                    cfg.num_q_heads,
+                    cfg.num_queries,
+                    32,
+                )?;
+            }
+        }
+        RelPosBf16SplitPlan::PrefixTail {
+            prefix_splits,
+            prefix_pps,
+            tail_splits,
+            tail_pps,
+        } => {
+            let v_pfx =
+                validate_relpos_paged_attention(cfg, total_splits as u32, prefix_pps as u32)?;
+            let pfx_flags = if tree_meta.is_some() {
+                RELPOS_BF16_SPLIT_FLAG_TREE_META
+            } else {
+                0
+            };
+            let sp_pfx = make_split_params(
+                &v_pfx.paged_params,
+                pfx_flags,
+                0,
+                prefix_splits,
+                prefix_pages,
+            );
+            encoder.bind(0, cfg.q);
+            encoder.bind(1, cfg.pool);
+            encoder.bind(2, cfg.page_table);
+            encoder.bind(3, v_pfx.q_scale);
+            encoder.bind(4, scratch.partial_v);
+            encoder.bind(5, scratch.partial_ml);
+            encoder.bind(6, tree_meta.unwrap_or(cfg.q));
+            encoder.set_bytes(7, &sp_pfx);
+            encoder.dispatch_threadgroups(
+                prefix_kernel,
+                cfg.num_kv_heads * prefix_splits * q_blocks,
+                1,
+                threads_per_tg,
+            )?;
+
+            let v_tail =
+                validate_relpos_paged_attention(cfg, total_splits as u32, tail_pps as u32)?;
+            let sp_tail = make_split_params(
+                &v_tail.paged_params,
+                0,
+                prefix_splits,
+                tail_splits,
+                prefix_pages,
+            );
+            encoder.bind(0, cfg.q);
+            encoder.bind(1, cfg.pool);
+            encoder.bind(2, cfg.page_table);
+            encoder.bind(3, v_tail.r_queries);
+            encoder.bind(4, active_rel_proj_t.unwrap_or(v_tail.rel_proj));
+            encoder.bind(5, v_tail.q_scale);
+            encoder.bind(6, v_tail.r_scale);
+            encoder.bind(7, v_tail.sinks);
+            encoder.bind(8, v_tail.attn_gate);
+            encoder.bind(9, scratch.partial_v);
+            encoder.bind(10, scratch.partial_ml);
+            encoder.bind(11, cfg.out);
+            if let Some(tm) = tree_meta {
+                encoder.bind(12, tm);
+                encoder.set_bytes(13, &sp_tail);
+            } else {
+                encoder.set_bytes(12, &sp_tail);
+            }
+            encoder.dispatch_threadgroups(
+                full_kernel,
+                cfg.num_kv_heads * tail_splits * q_blocks,
+                1,
+                threads_per_tg,
+            )?;
+
+            encoder.bind(0, scratch.partial_v);
+            encoder.bind(1, scratch.partial_ml);
+            encoder.bind(2, v_tail.sinks);
+            encoder.bind(3, v_tail.attn_gate);
+            encoder.bind(4, cfg.out);
+            encoder.set_bytes(5, &v_tail.base_params);
+            encoder.dispatch_threadgroups(
+                ATTN_RELPOS_BF16_KV_REDUCE_KERNEL,
+                cfg.num_q_heads,
+                cfg.num_queries,
+                32,
+            )?;
+        }
     }
     Ok(())
 }
@@ -3731,7 +4141,7 @@ mod tests {
             out
         };
 
-        let max_slots = 256usize;
+        let max_slots = 512usize;
         let split_v = device.buffer(max_slots * q_heads * hd * 4).unwrap();
         let split_ml = device.buffer(max_slots * q_heads * 2 * 4).unwrap();
         let split_scratch = RelPosAttnSplitScratch {
@@ -3801,54 +4211,151 @@ mod tests {
             );
         }
 
-        // 2. Branching Tree direct-DMA `bfloat` Split-KV (`M = 12` spanning 2 blocks):
-        let parent: [i32; 12] = [-1, 0, 1, 2, 0, 4, 1, 6, 3, 4, 2, 8];
-        let mut tree_meta = Vec::<(u32, u32)>::with_capacity(parent.len());
-        let mut tm_u32 = Vec::<u32>::with_capacity(parent.len() * 2);
-        for (r, &par) in parent.iter().enumerate() {
-            let (depth, mask) = if par < 0 {
-                (0u32, 1u32 << r)
-            } else {
-                let p = par as usize;
-                (tree_meta[p].0 + 1, tree_meta[p].1 | (1u32 << r))
-            };
-            tree_meta.push((depth, mask));
-            tm_u32.push(depth);
-            tm_u32.push(mask);
+        // 2. Branching Tree direct-DMA `bfloat` Split-KV across `W = 12`, `W = 24`, and `W = 32`
+        //    (spanning up to 4 query blocks and exercising bit 31 of `uint` `anc_mask`):
+        let parents_12: &[i32] = &[-1, 0, 1, 2, 0, 4, 1, 6, 3, 4, 2, 8];
+        let parents_24: &[i32] = &[
+            -1, 0, 1, 2, 0, 4, 1, 6, 3, 4, 2, 8, 5, 12, 7, 14, 9, 16, 10, 18, 11, 20, 13, 22,
+        ];
+        let parents_32: &[i32] = &[
+            -1, 0, 1, 2, 0, 4, 1, 6, 3, 4, 2, 8, 5, 12, 7, 14, 9, 16, 10, 18, 11, 20, 13, 22, 15,
+            24, 17, 26, 19, 28, 21, 30,
+        ];
+        for parent in [parents_12, parents_24, parents_32] {
+            let mut tree_meta = Vec::<(u32, u32)>::with_capacity(parent.len());
+            let mut tm_u32 = Vec::<u32>::with_capacity(parent.len() * 2);
+            for (r, &par) in parent.iter().enumerate() {
+                let (depth, mask) = if par < 0 {
+                    (0u32, 1u32 << r)
+                } else {
+                    let p = par as usize;
+                    (tree_meta[p].0 + 1, tree_meta[p].1 | (1u32 << r))
+                };
+                tree_meta.push((depth, mask));
+                tm_u32.push(depth);
+                tm_u32.push(mask);
+            }
+            let tm_buf = device.buffer_from_bytes(&u32_bytes(&tm_u32)).unwrap();
+            let m_tree = parent.len();
+            let s_pos_tree = total_len - m_tree;
+
+            for (win, use_log) in [(Some(280usize), false), (None, true)] {
+                let q_f = prng_f32(m_tree * q_heads * hd, 0x7101 ^ (m_tree as u64), 0.5);
+                let r_f = prng_f32(m_tree * q_heads * d_rel, 0x7102 ^ (m_tree as u64), 0.45);
+                let s_f = prng_f32(m_tree * q_heads, 0x7103 ^ (m_tree as u64), 1.0);
+                let g_f = prng_f32(m_tree * q_heads * hd, 0x7104 ^ (m_tree as u64), 0.8);
+                let want = cpu_oracle(
+                    &q_f,
+                    &r_f,
+                    &s_f,
+                    &g_f,
+                    m_tree,
+                    s_pos_tree,
+                    win,
+                    use_log,
+                    Some(&tree_meta),
+                );
+
+                let q_b = device.buffer_from_bytes(&f32_bytes(&q_f)).unwrap();
+                let r_b = device.buffer_from_bytes(&f32_bytes(&r_f)).unwrap();
+                let s_b = device.buffer_from_bytes(&f32_bytes(&s_f)).unwrap();
+                let g_b = device.buffer_from_bytes(&f32_bytes(&g_f)).unwrap();
+                let out_b = device.buffer(m_tree * q_heads * hd * 4).unwrap();
+                let cfg = RelPosPagedAttentionLaunch {
+                    num_queries: m_tree,
+                    num_q_heads: q_heads,
+                    num_kv_heads: kv_heads,
+                    head_dim: hd,
+                    start_pos: s_pos_tree,
+                    window_size: win,
+                    layout,
+                    attn_layer,
+                    pool: pool.buffer(),
+                    page_table: &pt_buf,
+                    max_pages: pages_cnt,
+                    q: &q_b,
+                    f32_batch_kv: None,
+                    qk_clip: Some((q_clip_thr, Some(&q_scale_buf), false)),
+                    value_rms_norm_eps: None,
+                    rel_pos: Some(RelPosBiasLaunch {
+                        r_queries: &r_b,
+                        rel_proj: &rel_proj_buf,
+                        rel_dim: d_rel,
+                        rel_extent,
+                        clip_threshold: Some(r_clip_thr),
+                        clip_scale: Some(&r_scale_buf),
+                    }),
+                    sinks: Some(&s_b),
+                    attn_gate: Some(&g_b),
+                    log_scale: use_log.then_some((log_floor, log_alpha)),
+                    out: &out_b,
+                };
+
+                let enc = device.encode().unwrap();
+                encode_relpos_paged_attention_tensor_gqa_split(
+                    &enc,
+                    cfg,
+                    split_scratch,
+                    Some(&tm_buf),
+                )
+                .unwrap();
+                enc.finish().unwrap();
+
+                let diff = max_diff(&out_b.read_f32().unwrap(), &want);
+                assert!(
+                    diff <= 5.0e-3,
+                    "tensor_gqa_split tree (m={m_tree}, win={win:?}, log={use_log}) max_diff={diff} > 5e-3"
+                );
+
+                // Negative control: undersized `tree_meta` buffer must be rejected immediately.
+                let tiny_tm = device.buffer(4).unwrap();
+                let enc_bad = device.encode().unwrap();
+                assert!(encode_relpos_paged_attention_tensor_gqa_split(
+                    &enc_bad,
+                    cfg,
+                    split_scratch,
+                    Some(&tiny_tm),
+                )
+                .is_err());
+                let _ = enc_bad.finish();
+
+                // Negative control on `W = 32`: corrupting `anc_mask` on the final leaf must diverge.
+                if m_tree == 32 && win.is_none() {
+                    let mut bad_tm_u32 = tm_u32.clone();
+                    bad_tm_u32[31 * 2 + 1] = 0xFFFF_FFFFu32;
+                    let bad_tm_buf = device.buffer_from_bytes(&u32_bytes(&bad_tm_u32)).unwrap();
+                    let enc_corrupt = device.encode().unwrap();
+                    encode_relpos_paged_attention_tensor_gqa_split(
+                        &enc_corrupt,
+                        cfg,
+                        split_scratch,
+                        Some(&bad_tm_buf),
+                    )
+                    .unwrap();
+                    enc_corrupt.finish().unwrap();
+                    let corrupt_diff = max_diff(&out_b.read_f32().unwrap(), &want);
+                    assert!(
+                        corrupt_diff > 1.0e-2,
+                        "W=32 corrupted anc_mask negative control must diverge (> 1e-2), got {corrupt_diff}"
+                    );
+                }
+            }
         }
-        let tm_buf = device.buffer_from_bytes(&u32_bytes(&tm_u32)).unwrap();
-        let m_tree = parent.len();
-        let s_pos_tree = total_len - m_tree;
 
-        for (win, use_log) in [(Some(280usize), false), (None, true)] {
-            let q_f = prng_f32(m_tree * q_heads * hd, 0x7101, 0.5);
-            let r_f = prng_f32(m_tree * q_heads * d_rel, 0x7102, 0.45);
-            let s_f = prng_f32(m_tree * q_heads, 0x7103, 1.0);
-            let g_f = prng_f32(m_tree * q_heads * hd, 0x7104, 0.8);
-            let want = cpu_oracle(
-                &q_f,
-                &r_f,
-                &s_f,
-                &g_f,
-                m_tree,
-                s_pos_tree,
-                win,
-                use_log,
-                Some(&tree_meta),
-            );
-
-            let q_b = device.buffer_from_bytes(&f32_bytes(&q_f)).unwrap();
-            let r_b = device.buffer_from_bytes(&f32_bytes(&r_f)).unwrap();
-            let s_b = device.buffer_from_bytes(&f32_bytes(&s_f)).unwrap();
-            let g_b = device.buffer_from_bytes(&f32_bytes(&g_f)).unwrap();
-            let out_b = device.buffer(m_tree * q_heads * hd * 4).unwrap();
-            let cfg = RelPosPagedAttentionLaunch {
-                num_queries: m_tree,
+        // Negative control: `num_queries = 33` in tree mode must be rejected (`> 32`).
+        {
+            let m_over = 33usize;
+            let q_b = device.buffer(m_over * q_heads * hd * 4).unwrap();
+            let r_b = device.buffer(m_over * q_heads * d_rel * 4).unwrap();
+            let out_b = device.buffer(m_over * q_heads * hd * 4).unwrap();
+            let tm_over = device.buffer(m_over * 8).unwrap();
+            let cfg_over = RelPosPagedAttentionLaunch {
+                num_queries: m_over,
                 num_q_heads: q_heads,
                 num_kv_heads: kv_heads,
                 head_dim: hd,
-                start_pos: s_pos_tree,
-                window_size: win,
+                start_pos: total_len - m_over,
+                window_size: None,
                 layout,
                 attn_layer,
                 pool: pool.buffer(),
@@ -3866,35 +4373,1066 @@ mod tests {
                     clip_threshold: Some(r_clip_thr),
                     clip_scale: Some(&r_scale_buf),
                 }),
+                sinks: None,
+                attn_gate: None,
+                log_scale: None,
+                out: &out_b,
+            };
+            let enc_over = device.encode().unwrap();
+            assert!(
+                encode_relpos_paged_attention_tensor_gqa_split(
+                    &enc_over,
+                    cfg_over,
+                    split_scratch,
+                    Some(&tm_over),
+                )
+                .is_err(),
+                "tree mode with num_queries=33 must be rejected"
+            );
+            let _ = enc_over.finish();
+        }
+
+        // 3. Multi-lane (`c = 2`) BF16 batched Metal 4 Tensor Split-KV via
+        //    `encode_relpos_paged_attention_split_batched_fmt`: covers causal `8+8`, `16+16`,
+        //    branching trees `12+16` and `24+32` (per-lane `tree_meta` byte offset `li * 32 * 8`),
+        //    mixed `16+1` (tree + 1-row decode), disjoint page tables, and corrupted lane-1
+        //    `tree_meta` negative control.
+        {
+            use crate::nn::moe::encode_relpos_paged_attention_split_batched_fmt;
+
+            // Build a second independent page table reversing physical page order so both lanes
+            // exercise distinct page tables and distinct KV histories within the same pool.
+            let pt_rev: Vec<u32> = slots.iter().copied().rev().collect();
+            let pt_rev_buf = device.buffer_from_bytes(&u32_bytes(&pt_rev)).unwrap();
+
+            // Helper to compute exact FP64 CPU reference for an arbitrary page table.
+            let pool_bytes_local = pool.buffer().read_bytes();
+            let cpu_oracle_pt = |pt_vec: &[u32],
+                                 q_in: &[f32],
+                                 r_in: &[f32],
+                                 s_in: &[f32],
+                                 g_in: &[f32],
+                                 m: usize,
+                                 start_pos: usize,
+                                 win: Option<usize>,
+                                 use_log: bool,
+                                 tree: Option<&[(u32, u32)]>|
+             -> Vec<f32> {
+                let mut out = vec![0.0f32; m * q_heads * hd];
+                let inv_sqrt = 1.0 / (hd as f64).sqrt();
+                for qi in 0..m {
+                    let (d_q, anc_mask) = match tree {
+                        Some(tm) => (tm[qi].0 as usize, tm[qi].1),
+                        None => (qi, u32::MAX),
+                    };
+                    let pos = start_pos + d_q;
+                    let k_end = pos + 1;
+                    let k_start = match win {
+                        Some(w) if k_end > w => k_end - w,
+                        _ => 0,
+                    };
+                    let tau = if use_log {
+                        let ratio = (pos + 1) as f64 / (log_floor as f64);
+                        1.0 + (log_alpha as f64) * ratio.max(1.0).ln()
+                    } else {
+                        1.0
+                    };
+                    let scan_end = if tree.is_some() { start_pos + m } else { k_end };
+                    for h in 0..q_heads {
+                        let kvh = h / (q_heads / kv_heads);
+                        let mut q_v = [0.0f64; 128];
+                        let mut q_sq = 0.0f64;
+                        for d in 0..hd {
+                            let val = q_in[(qi * q_heads + h) * hd + d] as f64
+                                * q_scale[h * hd + d] as f64;
+                            q_v[d] = val;
+                            q_sq += val * val;
+                        }
+                        let q_fac =
+                            tau * inv_sqrt * ((q_clip_thr as f64) / (q_sq.sqrt() + 1e-6)).min(1.0);
+                        for v in &mut q_v {
+                            *v *= q_fac;
+                        }
+
+                        let mut r_v = vec![0.0f64; d_rel];
+                        let mut r_sq = 0.0f64;
+                        for rc in 0..d_rel {
+                            let val = r_in[(qi * q_heads + h) * d_rel + rc] as f64
+                                * r_scale[h * d_rel + rc] as f64;
+                            r_v[rc] = val;
+                            r_sq += val * val;
+                        }
+                        let r_fac = tau * ((r_clip_thr as f64) / (r_sq.sqrt() + 1e-6)).min(1.0);
+                        for v in &mut r_v {
+                            *v *= r_fac;
+                        }
+
+                        let mut scores = Vec::<(usize, f64)>::new();
+                        let mut max_s = s_in[qi * q_heads + h] as f64;
+                        for k_pos in 0..scan_end {
+                            let (ok, dist) = match tree {
+                                Some(tm) if k_pos >= start_pos => {
+                                    let tj = k_pos - start_pos;
+                                    if tj < m && ((anc_mask >> tj) & 1) != 0 {
+                                        let k_log = start_pos + tm[tj].0 as usize;
+                                        if k_log >= k_start && k_log <= pos {
+                                            (true, pos - k_log)
+                                        } else {
+                                            (false, 0)
+                                        }
+                                    } else {
+                                        (false, 0)
+                                    }
+                                }
+                                _ => {
+                                    if k_pos >= k_start && k_pos <= pos {
+                                        (true, pos - k_pos)
+                                    } else {
+                                        (false, 0)
+                                    }
+                                }
+                            };
+                            if !ok {
+                                continue;
+                            }
+                            let pg = pt_vec[k_pos / page_size] as usize;
+                            let ip = k_pos % page_size;
+                            let k_off = pg * layout.slot_bytes()
+                                + layout.k_offset(attn_layer) as usize
+                                + ((ip * kv_heads + kvh) * hd) * 2;
+                            let mut dot = 0.0f64;
+                            for d in 0..hd {
+                                let bits = u16::from_le_bytes([
+                                    pool_bytes_local[k_off + d * 2],
+                                    pool_bytes_local[k_off + d * 2 + 1],
+                                ]);
+                                dot += q_v[d] * bf16_bits_to_f32(bits) as f64;
+                            }
+                            if dist < rel_extent {
+                                for (rc, &rv) in r_v.iter().enumerate() {
+                                    dot += rv * rel_proj[rc * rel_extent + dist] as f64;
+                                }
+                            }
+                            if dot > max_s {
+                                max_s = dot;
+                            }
+                            scores.push((k_pos, dot));
+                        }
+                        let mut sum = (s_in[qi * q_heads + h] as f64 - max_s).exp();
+                        let mut acc = [0.0f64; 128];
+                        for &(k_pos, sc) in &scores {
+                            let w = (sc - max_s).exp();
+                            sum += w;
+                            let pg = pt_vec[k_pos / page_size] as usize;
+                            let ip = k_pos % page_size;
+                            let v_off = pg * layout.slot_bytes()
+                                + layout.v_offset(attn_layer) as usize
+                                + ((ip * kv_heads + kvh) * hd) * 2;
+                            for d in 0..hd {
+                                let bits = u16::from_le_bytes([
+                                    pool_bytes_local[v_off + d * 2],
+                                    pool_bytes_local[v_off + d * 2 + 1],
+                                ]);
+                                acc[d] += w * bf16_bits_to_f32(bits) as f64;
+                            }
+                        }
+                        let inv_sum = 1.0 / sum;
+                        for d in 0..hd {
+                            let g = g_in[(qi * q_heads + h) * hd + d] as f64;
+                            let sig = 1.0 / (1.0 + (-g).exp());
+                            out[(qi * q_heads + h) * hd + d] = (acc[d] * inv_sum * sig) as f32;
+                        }
+                    }
+                }
+                out
+            };
+
+            let make_tree = |len: usize, seed_flip: bool| -> Vec<(u32, u32)> {
+                let mut tm = Vec::<(u32, u32)>::with_capacity(len);
+                for r in 0..len {
+                    if r == 0 {
+                        tm.push((0u32, 1u32));
+                    } else {
+                        let par = if seed_flip {
+                            (r - 1) / 2
+                        } else {
+                            r.saturating_sub(2)
+                        };
+                        tm.push((tm[par].0 + 1, tm[par].1 | (1u32 << r)));
+                    }
+                }
+                tm
+            };
+
+            type C2Bf16Case = (usize, usize, Option<usize>, Option<usize>, bool, bool);
+            let cases_c2: &[C2Bf16Case] = &[
+                (8, 8, None, None, false, true),
+                (16, 16, Some(280), None, false, false),
+                (12, 16, None, Some(280), true, true),
+                (24, 32, None, None, true, true),
+                (16, 1, None, Some(280), true, false),
+            ];
+            for &(w0, w1, win0, win1, is_tree, use_log) in cases_c2 {
+                let batch = w0 + w1;
+                let sp0 = total_len - w0;
+                let sp1 = total_len - 17 - w1;
+                let q_f = prng_f32(batch * q_heads * hd, 0x8100 ^ (batch as u64), 0.5);
+                let r_f = prng_f32(batch * q_heads * d_rel, 0x8200 ^ (batch as u64), 0.45);
+                let s_f = prng_f32(batch * q_heads, 0x8300 ^ (batch as u64), 1.0);
+                let g_f = prng_f32(batch * q_heads * hd, 0x8400 ^ (batch as u64), 0.8);
+
+                let tm0 = is_tree.then(|| make_tree(w0, false));
+                let tm1 = is_tree.then(|| make_tree(w1, true));
+                let mut tm_flat = vec![0u32; 2 * 32 * 2];
+                if let (Some(t0), Some(t1)) = (tm0.as_ref(), tm1.as_ref()) {
+                    for (r, &(d, m)) in t0.iter().enumerate() {
+                        tm_flat[r * 2] = d;
+                        tm_flat[r * 2 + 1] = m;
+                    }
+                    for (r, &(d, m)) in t1.iter().enumerate() {
+                        tm_flat[(32 + r) * 2] = d;
+                        tm_flat[(32 + r) * 2 + 1] = m;
+                    }
+                }
+                let tm_buf = device.buffer_from_bytes(&u32_bytes(&tm_flat)).unwrap();
+
+                let want0 = cpu_oracle_pt(
+                    &slots,
+                    &q_f[..w0 * q_heads * hd],
+                    &r_f[..w0 * q_heads * d_rel],
+                    &s_f[..w0 * q_heads],
+                    &g_f[..w0 * q_heads * hd],
+                    w0,
+                    sp0,
+                    win0,
+                    use_log,
+                    tm0.as_deref(),
+                );
+                let want1 = cpu_oracle_pt(
+                    &pt_rev,
+                    &q_f[w0 * q_heads * hd..],
+                    &r_f[w0 * q_heads * d_rel..],
+                    &s_f[w0 * q_heads..],
+                    &g_f[w0 * q_heads * hd..],
+                    w1,
+                    sp1,
+                    win1,
+                    use_log,
+                    tm1.as_deref(),
+                );
+
+                let q_b = device.buffer_from_bytes(&f32_bytes(&q_f)).unwrap();
+                let r_b = device.buffer_from_bytes(&f32_bytes(&r_f)).unwrap();
+                let s_b = device.buffer_from_bytes(&f32_bytes(&s_f)).unwrap();
+                let g_b = device.buffer_from_bytes(&f32_bytes(&g_f)).unwrap();
+                let out_b = device.buffer(batch * q_heads * hd * 4).unwrap();
+                let lanes = [
+                    RelPosPagedLaneSlice {
+                        row_offset: 0,
+                        rows: w0,
+                        start_pos: sp0,
+                        window_size: win0,
+                        page_table: &pt_buf,
+                        max_pages: pages_cnt,
+                    },
+                    RelPosPagedLaneSlice {
+                        row_offset: w0,
+                        rows: w1,
+                        start_pos: sp1,
+                        window_size: win1,
+                        page_table: &pt_rev_buf,
+                        max_pages: pages_cnt,
+                    },
+                ];
+                let base_cfg = RelPosPagedAttentionLaunch {
+                    num_queries: batch,
+                    num_q_heads: q_heads,
+                    num_kv_heads: kv_heads,
+                    head_dim: hd,
+                    start_pos: 0,
+                    window_size: None,
+                    layout,
+                    attn_layer,
+                    pool: pool.buffer(),
+                    page_table: &pt_buf,
+                    max_pages: pages_cnt,
+                    q: &q_b,
+                    f32_batch_kv: None,
+                    qk_clip: Some((q_clip_thr, Some(&q_scale_buf), false)),
+                    value_rms_norm_eps: None,
+                    rel_pos: Some(RelPosBiasLaunch {
+                        r_queries: &r_b,
+                        rel_proj: &rel_proj_buf,
+                        rel_dim: d_rel,
+                        rel_extent,
+                        clip_threshold: Some(r_clip_thr),
+                        clip_scale: Some(&r_scale_buf),
+                    }),
+                    sinks: Some(&s_b),
+                    attn_gate: Some(&g_b),
+                    log_scale: use_log.then_some((log_floor, log_alpha)),
+                    out: &out_b,
+                };
+
+                let enc = device.encode().unwrap();
+                encode_relpos_paged_attention_split_batched_fmt(
+                    &enc,
+                    base_cfg,
+                    &lanes,
+                    split_scratch,
+                    is_tree.then_some(&tm_buf),
+                )
+                .unwrap();
+                enc.finish().unwrap();
+
+                let got = out_b.read_f32().unwrap();
+                let d0 = max_diff(&got[..w0 * q_heads * hd], &want0);
+                let d1 = max_diff(&got[w0 * q_heads * hd..], &want1);
+                assert!(
+                    d0 <= 5.0e-3 && d1 <= 5.0e-3,
+                    "BF16 c=2 split_batched (w={w0}+{w1}, tree={is_tree}, log={use_log}) d0={d0} d1={d1} > 5e-3"
+                );
+
+                // Negative control on `24+32` tree: corrupt lane 1's `tree_meta` at byte offset
+                // `1 * 32 * 8` -> lane 1 MUST diverge > 1e-2 while lane 0 stays bit-identical!
+                if w0 == 24 && w1 == 32 && is_tree {
+                    let mut bad_flat = tm_flat.clone();
+                    bad_flat[(32 + 31) * 2 + 1] = 0xFFFF_FFFFu32;
+                    let bad_tm_buf = device.buffer_from_bytes(&u32_bytes(&bad_flat)).unwrap();
+                    let out_bad = device.buffer(batch * q_heads * hd * 4).unwrap();
+                    let bad_cfg = RelPosPagedAttentionLaunch {
+                        out: &out_bad,
+                        ..base_cfg
+                    };
+                    let enc_b = device.encode().unwrap();
+                    encode_relpos_paged_attention_split_batched_fmt(
+                        &enc_b,
+                        bad_cfg,
+                        &lanes,
+                        split_scratch,
+                        Some(&bad_tm_buf),
+                    )
+                    .unwrap();
+                    enc_b.finish().unwrap();
+                    let got_bad = out_bad.read_f32().unwrap();
+                    let lane0_drift =
+                        max_diff(&got_bad[..w0 * q_heads * hd], &got[..w0 * q_heads * hd]);
+                    let lane1_corrupt = max_diff(&got_bad[w0 * q_heads * hd..], &want1);
+                    assert_eq!(
+                        lane0_drift, 0.0,
+                        "lane 1 tree_meta corruption must not affect lane 0"
+                    );
+                    assert!(
+                        lane1_corrupt > 1.0e-2,
+                        "corrupted lane 1 tree_meta at offset 32*8 must diverge > 1e-2, got {lane1_corrupt}"
+                    );
+                }
+            }
+        }
+        drop(pages);
+    }
+
+    #[test]
+    fn choose_relpos_bf16_tensor_split_plan_routes_prefix_tail_wave_and_fallback() {
+        // W = 8 (BQ = 32, q_blocks = 1, 8 KV heads): 160-TG prefix (20 splits) + 80-TG tail (10 splits).
+        assert_eq!(
+            choose_relpos_bf16_tensor_split_plan(8, 1, 2344, 2311, 33, 8, 768, false, true),
+            RelPosBf16SplitPlan::PrefixTail {
+                prefix_splits: 20,
+                prefix_pps: 116,
+                tail_splits: 9,
+                tail_pps: 4,
+            }
+        );
+        // W = 16 (BQ = 64, q_blocks = 1, 8 KV heads): 160-TG prefix (20 splits) + 9 tail splits.
+        assert_eq!(
+            choose_relpos_bf16_tensor_split_plan(8, 1, 2344, 2311, 33, 16, 768, true, true),
+            RelPosBf16SplitPlan::PrefixTail {
+                prefix_splits: 20,
+                prefix_pps: 116,
+                tail_splits: 9,
+                tail_pps: 4,
+            }
+        );
+        // W = 32 (BQ = 64, q_blocks = 2, 8 KV heads): 10 prefix splits (160 TGs) + 5 tail splits.
+        assert_eq!(
+            choose_relpos_bf16_tensor_split_plan(8, 2, 2345, 2311, 34, 32, 768, true, true),
+            RelPosBf16SplitPlan::PrefixTail {
+                prefix_splits: 10,
+                prefix_pps: 232,
+                tail_splits: 5,
+                tail_pps: 7,
+            }
+        );
+        // M = 512 (base_groups = 192): wave-quantized prefix s = 3 (576 TGs, 90% fill) + 1 tail split.
+        assert_eq!(
+            choose_relpos_bf16_tensor_split_plan(8, 24, 2204, 2155, 49, 512, 2048, true, true),
+            RelPosBf16SplitPlan::PrefixTail {
+                prefix_splits: 3,
+                prefix_pps: 719,
+                tail_splits: 1,
+                tail_pps: 49,
+            }
+        );
+        // M = 1024 (base_groups = 384): wave-quantized prefix s = 2 (768 TGs, 96% fill) + 1 tail split.
+        assert_eq!(
+            choose_relpos_bf16_tensor_split_plan(8, 48, 2220, 2155, 65, 1024, 4096, true, true),
+            RelPosBf16SplitPlan::PrefixTail {
+                prefix_splits: 2,
+                prefix_pps: 1078,
+                tail_splits: 1,
+                tail_pps: 65,
+            }
+        );
+        // Short context (`prefix_pages < 256`) stays Unified (`s = 1` on saturated query grids).
+        assert_eq!(
+            choose_relpos_bf16_tensor_split_plan(8, 24, 144, 96, 48, 512, 2048, true, true),
+            RelPosBf16SplitPlan::Unified {
+                splits: 1,
+                pages_per_split: 144,
+            }
+        );
+        // Tight scratch capacity clamps cleanly without overflowing `max_slots_per_head`.
+        let tight = choose_relpos_bf16_tensor_split_plan(8, 1, 2344, 2311, 33, 16, 128, true, true);
+        let used_splits = match tight {
+            RelPosBf16SplitPlan::Unified { splits, .. } => splits,
+            RelPosBf16SplitPlan::PrefixTail {
+                prefix_splits,
+                tail_splits,
+                ..
+            } => prefix_splits + tail_splits,
+        };
+        assert!(
+            used_splits * 16 <= 128,
+            "splits={used_splits} exceeded scratch"
+        );
+    }
+
+    #[test]
+    fn relpos_paged_bf16_tensor_gqa_split_prefix_tail_nan_safe_and_negative_controls() {
+        use super::super::loop_ops::{
+            encode_kv_prep_paged_batched_bf16, required_loop_ops_kernels, RelPosAttnSplitScratch,
+            RelPosBiasLaunch, RelPosPagedAttentionLaunch, RelPosPagedLaneSlice,
+        };
+        use crate::kv_pool::{KvFormat, KvPagePool, KvPoolLayout};
+
+        let device = Device::open(&required_loop_ops_kernels()).unwrap();
+        if device
+            .max_threads_per_threadgroup(
+                ATTN_RELPOS_PAGED_BF16_TENSOR_GQA_SPLIT_PREFIX_HD128_KERNEL,
+            )
+            .is_none()
+            || device
+                .max_threads_per_threadgroup(
+                    ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_PREFIX_HD128_KERNEL,
+                )
+                .is_none()
+        {
+            return;
+        }
+
+        let q_heads = 6usize;
+        let kv_heads = 2usize; // GQA = 3
+        let hd = 128usize;
+        let d_rel = 16usize;
+        let rel_extent = 128usize;
+        let page_size = 32usize;
+        let kv_dim = kv_heads * hd;
+
+        // Unaligned prefix length (`start_pos = 8405`, `8405 % 32 == 21`) guarantees
+        // `prefix_pages = (8405 + 1 - 128) / 32 = 258 >= 256` so `PrefixTail` executes.
+        let start_pos = 8_405usize;
+        let max_m = 32usize;
+        let total_cap = start_pos + max_m;
+        let pages_cnt = total_cap.div_ceil(page_size);
+
+        let layout = KvPoolLayout::new(KvFormat::Bf16, 1, page_size, kv_heads, hd).unwrap();
+        let pool = KvPagePool::new(&device, layout, pages_cnt + 2).unwrap();
+        let mut pages = Vec::with_capacity(pages_cnt);
+        let mut slots = Vec::with_capacity(pages_cnt);
+        for _ in 0..pages_cnt {
+            let p = pool.allocate().unwrap();
+            slots.push(p.slot_id());
+            pages.push(p);
+        }
+        // Reverse physical page order to exercise non-monotonic page tables.
+        slots.reverse();
+        let pt_buf = device.buffer_from_bytes(&u32_bytes(&slots)).unwrap();
+
+        let k_raw = prng_f32(total_cap * kv_dim, 0x9101, 0.35);
+        let v_raw = prng_f32(total_cap * kv_dim, 0x9102, 0.35);
+        let q_scale = prng_f32(q_heads * hd, 0x9104, 0.25)
+            .into_iter()
+            .map(|v| 0.85 + v.abs())
+            .collect::<Vec<_>>();
+        let r_scale = prng_f32(q_heads * d_rel, 0x9105, 0.25)
+            .into_iter()
+            .map(|v| 0.85 + v.abs())
+            .collect::<Vec<_>>();
+        let rel_proj = prng_f32(d_rel * rel_extent, 0x9106, 0.25);
+        let q_clip_thr = 3.5f32;
+        let k_clip_thr = 4.0f32;
+        let r_clip_thr = 2.5f32;
+        let v_eps = 1.0e-5f32;
+        let log_floor = 64usize;
+        let log_alpha = 0.20f32;
+
+        let bf16_rt = |v: f32| -> f32 { f32::from_bits(v.to_bits() & 0xFFFF_0000) };
+        let mut k_ref = vec![0.0f32; total_cap * kv_dim];
+        let mut v_ref = vec![0.0f32; total_cap * kv_dim];
+        for t in 0..total_cap {
+            for kh in 0..kv_heads {
+                let base = t * kv_dim + kh * hd;
+                let mut ksq = 0.0f64;
+                let mut vsq = 0.0f64;
+                for d in 0..hd {
+                    let kv = k_raw[base + d] as f64;
+                    let vv = v_raw[base + d] as f64;
+                    ksq += kv * kv;
+                    vsq += vv * vv;
+                }
+                let kfac = (k_clip_thr as f64 / (ksq.sqrt() + 1.0e-6)).min(1.0);
+                let vinv = 1.0 / (vsq / (hd as f64) + v_eps as f64).sqrt();
+                for d in 0..hd {
+                    k_ref[base + d] = bf16_rt((k_raw[base + d] as f64 * kfac) as f32);
+                    v_ref[base + d] = bf16_rt((v_raw[base + d] as f64 * vinv) as f32);
+                }
+            }
+        }
+
+        let q_scale_buf = device.buffer_from_bytes(&f32_bytes(&q_scale)).unwrap();
+        let r_scale_buf = device.buffer_from_bytes(&f32_bytes(&r_scale)).unwrap();
+        let rel_proj_buf = device.buffer_from_bytes(&f32_bytes(&rel_proj)).unwrap();
+        let max_slots = 1024usize;
+        let partial_v = device.buffer(max_slots * q_heads * hd * 4).unwrap();
+        let partial_ml = device.buffer(max_slots * q_heads * 2 * 4).unwrap();
+        let split_scratch = RelPosAttnSplitScratch {
+            partial_v: &partial_v,
+            partial_ml: &partial_ml,
+            max_slots_per_head: max_slots,
+        };
+
+        let cpu_ref = |q_f: &[f32],
+                       r_f: &[f32],
+                       s_f: &[f32],
+                       g_f: &[f32],
+                       m: usize,
+                       tree: Option<&[(usize, u32)]>|
+         -> Vec<f32> {
+            let mut out = vec![0.0f32; m * q_heads * hd];
+            let k_total = start_pos + m;
+            let inv_sqrt_hd = 1.0f64 / (hd as f64).sqrt();
+            for qi in 0..m {
+                let (dq, anc) = tree.map_or((qi, u32::MAX), |tm| tm[qi]);
+                let pos = start_pos + dq;
+                let tau = 1.0f64
+                    + (log_alpha as f64) * ((pos + 1) as f64 / log_floor as f64).max(1.0).ln();
+                for h in 0..q_heads {
+                    let kh = h / (q_heads / kv_heads);
+                    let q_off = (qi * q_heads + h) * hd;
+                    let mut qv = vec![0.0f64; hd];
+                    let mut qsq = 0.0f64;
+                    for d in 0..hd {
+                        let v = (q_f[q_off + d] * q_scale[h * hd + d]) as f64;
+                        qv[d] = v;
+                        qsq += v * v;
+                    }
+                    let qfac =
+                        tau * inv_sqrt_hd * ((q_clip_thr as f64) / (qsq.sqrt() + 1.0e-6)).min(1.0);
+                    for v in &mut qv {
+                        *v = bf16_rt((*v * qfac) as f32) as f64;
+                    }
+
+                    let r_off = (qi * q_heads + h) * d_rel;
+                    let mut rv = vec![0.0f64; d_rel];
+                    let mut rsq = 0.0f64;
+                    for rc in 0..d_rel {
+                        let v = (r_f[r_off + rc] * r_scale[h * d_rel + rc]) as f64;
+                        rv[rc] = v;
+                        rsq += v * v;
+                    }
+                    let rfac = tau * ((r_clip_thr as f64) / (rsq.sqrt() + 1.0e-6)).min(1.0);
+                    for v in &mut rv {
+                        *v *= rfac;
+                    }
+
+                    let mut scores = Vec::with_capacity(k_total);
+                    let mut max_s = s_f[qi * q_heads + h] as f64;
+                    for k in 0..k_total {
+                        let (vis, dist) = if let Some(tm) = tree {
+                            if k < start_pos {
+                                (true, pos - k)
+                            } else {
+                                let tj = k - start_pos;
+                                if ((anc >> tj) & 1) != 0 {
+                                    let k_log = start_pos + tm[tj].0;
+                                    if k_log <= pos {
+                                        (true, pos - k_log)
+                                    } else {
+                                        (false, 0)
+                                    }
+                                } else {
+                                    (false, 0)
+                                }
+                            }
+                        } else if k <= pos {
+                            (true, pos - k)
+                        } else {
+                            (false, 0)
+                        };
+                        if !vis {
+                            scores.push(f64::NEG_INFINITY);
+                            continue;
+                        }
+                        let k_off = k * kv_dim + kh * hd;
+                        let mut dot = 0.0f64;
+                        for d in 0..hd {
+                            dot += qv[d] * (k_ref[k_off + d] as f64);
+                        }
+                        if dist < rel_extent {
+                            for rc in 0..d_rel {
+                                dot += rv[rc] * (rel_proj[rc * rel_extent + dist] as f64);
+                            }
+                        }
+                        if dot > max_s {
+                            max_s = dot;
+                        }
+                        scores.push(dot);
+                    }
+                    let mut denom = ((s_f[qi * q_heads + h] as f64) - max_s).exp();
+                    let mut acc = vec![0.0f64; hd];
+                    for (k, &sc) in scores.iter().enumerate() {
+                        if sc == f64::NEG_INFINITY {
+                            continue;
+                        }
+                        let w = (sc - max_s).exp();
+                        denom += w;
+                        let v_off = k * kv_dim + kh * hd;
+                        for d in 0..hd {
+                            acc[d] += w * (v_ref[v_off + d] as f64);
+                        }
+                    }
+                    for d in 0..hd {
+                        let g = g_f[q_off + d] as f64;
+                        let sig = 1.0 / (1.0 + (-g).exp());
+                        out[q_off + d] = ((acc[d] / denom) * sig) as f32;
+                    }
+                }
+            }
+            out
+        };
+
+        let k_buf_all = device.buffer_from_bytes(&f32_bytes(&k_raw)).unwrap();
+        let v_buf_all = device.buffer_from_bytes(&f32_bytes(&v_raw)).unwrap();
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+
+        for &(m, is_tree) in &[
+            (8usize, false),
+            (8usize, true),
+            (16usize, false),
+            (16usize, true),
+            (32usize, false),
+            (32usize, true),
+        ] {
+            let valid_len = start_pos + m;
+            let active_pages = valid_len.div_ceil(page_size);
+            // Poison the entire final page with BF16 quiet NaN (`0x7FC0`) BEFORE writing the
+            // `valid_len % page_size` live tokens so unused tail slots hold NaN in both K and V.
+            let last_slot = slots[active_pages - 1] as usize;
+            let slot_bytes = layout.slot_bytes();
+            let mut nan_slot = vec![0u8; slot_bytes];
+            for chunk in nan_slot.as_chunks_mut::<2>().0 {
+                *chunk = 0x7FC0u16.to_le_bytes();
+            }
+            let mut nan_view = pool
+                .buffer()
+                .byte_slice(last_slot * slot_bytes, slot_bytes)
+                .unwrap();
+            nan_view.write_bytes(&nan_slot).unwrap();
+
+            let enc_prep = device.encode().unwrap();
+            encode_kv_prep_paged_batched_bf16(
+                &enc_prep,
+                &k_buf_all,
+                &v_buf_all,
+                pool.buffer(),
+                layout,
+                0,
+                valid_len,
+                k_clip_thr,
+                v_eps,
+                &[RelPosPagedLaneSlice {
+                    row_offset: 0,
+                    rows: valid_len,
+                    start_pos: 0,
+                    window_size: None,
+                    page_table: &pt_buf,
+                    max_pages: pages_cnt,
+                }],
+            )
+            .unwrap();
+            enc_prep.finish().unwrap();
+
+            let q_f = prng_f32(m * q_heads * hd, 0x9201 + m as u64, 0.35);
+            let r_f = prng_f32(m * q_heads * d_rel, 0x9202 + m as u64, 0.35);
+            let s_f = prng_f32(m * q_heads, 0x9203 + m as u64, 0.5);
+            let g_f = prng_f32(m * q_heads * hd, 0x9204 + m as u64, 0.6);
+
+            let tree_pairs: Vec<(usize, u32)> = (0..m)
+                .map(|i| {
+                    if i == 0 {
+                        (0, 1u32)
+                    } else if i % 3 == 1 {
+                        (1, 1u32 | (1u32 << i))
+                    } else {
+                        let parent = i - 1;
+                        let p_mask = if parent == 0 {
+                            1u32
+                        } else if parent % 3 == 1 {
+                            1u32 | (1u32 << parent)
+                        } else {
+                            1u32 | (1u32 << (parent - 1)) | (1u32 << parent)
+                        };
+                        let depth = p_mask.count_ones() as usize;
+                        (depth, p_mask | (1u32 << i))
+                    }
+                })
+                .collect();
+            let mut tm_u32 = Vec::with_capacity(m * 2);
+            for &(d, mask) in &tree_pairs {
+                tm_u32.push(d as u32);
+                tm_u32.push(mask);
+            }
+            let tm_buf = device.buffer_from_bytes(&u32_bytes(&tm_u32)).unwrap();
+
+            let q_b = device.buffer_from_bytes(&f32_bytes(&q_f)).unwrap();
+            let r_b = device.buffer_from_bytes(&f32_bytes(&r_f)).unwrap();
+            let s_b = device.buffer_from_bytes(&f32_bytes(&s_f)).unwrap();
+            let g_b = device.buffer_from_bytes(&f32_bytes(&g_f)).unwrap();
+            let out_b = device.buffer(m * q_heads * hd * 4).unwrap();
+
+            let cfg = RelPosPagedAttentionLaunch {
+                num_queries: m,
+                num_q_heads: q_heads,
+                num_kv_heads: kv_heads,
+                head_dim: hd,
+                start_pos,
+                window_size: None,
+                layout,
+                attn_layer: 0,
+                pool: pool.buffer(),
+                page_table: &pt_buf,
+                max_pages: pages_cnt,
+                q: &q_b,
+                f32_batch_kv: None,
+                qk_clip: Some((q_clip_thr, Some(&q_scale_buf), false)),
+                value_rms_norm_eps: None,
+                rel_pos: Some(RelPosBiasLaunch {
+                    r_queries: &r_b,
+                    rel_proj: &rel_proj_buf,
+                    rel_dim: d_rel,
+                    rel_extent,
+                    clip_threshold: Some(r_clip_thr),
+                    clip_scale: Some(&r_scale_buf),
+                }),
                 sinks: Some(&s_b),
                 attn_gate: Some(&g_b),
-                log_scale: use_log.then_some((log_floor, log_alpha)),
+                log_scale: Some((log_floor, log_alpha)),
                 out: &out_b,
             };
 
             let enc = device.encode().unwrap();
-            encode_relpos_paged_attention_tensor_gqa_split(&enc, cfg, split_scratch, Some(&tm_buf))
-                .unwrap();
-            enc.finish().unwrap();
-
-            let diff = max_diff(&out_b.read_f32().unwrap(), &want);
-            assert!(
-                diff <= 5.0e-3,
-                "tensor_gqa_split tree (win={win:?}, log={use_log}) max_diff={diff} > 5e-3"
-            );
-
-            // Negative control: undersized `tree_meta` buffer must be rejected immediately.
-            let tiny_tm = device.buffer(4).unwrap();
-            let enc_bad = device.encode().unwrap();
-            assert!(encode_relpos_paged_attention_tensor_gqa_split(
-                &enc_bad,
+            encode_relpos_paged_attention_tensor_gqa_split(
+                &enc,
                 cfg,
                 split_scratch,
-                Some(&tiny_tm),
+                is_tree.then_some(&tm_buf),
             )
-            .is_err());
-            let _ = enc_bad.finish();
+            .unwrap();
+            enc.finish().unwrap();
+
+            let got = out_b.read_f32().unwrap();
+            assert!(
+                got.iter().all(|v| v.is_finite()),
+                "NaN/Inf leaked from poisoned tail slots (m={m}, tree={is_tree})"
+            );
+            let want = cpu_ref(
+                &q_f,
+                &r_f,
+                &s_f,
+                &g_f,
+                m,
+                is_tree.then_some(&tree_pairs[..]),
+            );
+            let diff = max_diff(&got, &want);
+            assert!(
+                diff <= 5.0e-3,
+                "BF16 PrefixTail (m={m}, tree={is_tree}, start_pos={start_pos}) max_diff={diff} > 5e-3"
+            );
+
+            // Negative control on `W = 16` tree: corrupt page 0 inside the pure-prefix range
+            // (`< prefix_pages`) and confirm the combined output diverges cleanly (`> 1e-2`).
+            if m == 16 && is_tree {
+                let p0_slot = slots[0] as usize;
+                let mut corrupt_page = vec![0u8; slot_bytes];
+                let big_bf16 = f32_to_bf16_bits(16.0f32).to_le_bytes();
+                for chunk in corrupt_page.as_chunks_mut::<2>().0 {
+                    *chunk = big_bf16;
+                }
+                let mut corrupt_view = pool
+                    .buffer()
+                    .byte_slice(p0_slot * slot_bytes, slot_bytes)
+                    .unwrap();
+                corrupt_view.write_bytes(&corrupt_page).unwrap();
+                let out_corrupt = device.buffer(m * q_heads * hd * 4).unwrap();
+                let cfg_c = RelPosPagedAttentionLaunch {
+                    out: &out_corrupt,
+                    ..cfg
+                };
+                let enc_c = device.encode().unwrap();
+                encode_relpos_paged_attention_tensor_gqa_split(
+                    &enc_c,
+                    cfg_c,
+                    split_scratch,
+                    Some(&tm_buf),
+                )
+                .unwrap();
+                enc_c.finish().unwrap();
+                let corrupt_diff = max_diff(&out_corrupt.read_f32().unwrap(), &want);
+                assert!(
+                    corrupt_diff > 1.0e-2,
+                    "prefix-page corruption negative control must diverge (> 1e-2), got {corrupt_diff}"
+                );
+            }
         }
+        drop(pages);
+    }
+
+    #[test]
+    #[ignore = "GPU performance sweep requiring Apple10 Metal 4 device"]
+    fn bench_relpos_paged_bf16_tensor_gqa_split_sweep() {
+        use super::super::loop_ops::{
+            required_loop_ops_kernels, RelPosAttnSplitScratch, RelPosBiasLaunch,
+            RelPosPagedAttentionLaunch,
+        };
+        use crate::kv_pool::{KvFormat, KvPagePool, KvPoolLayout};
+
+        let device = Device::open(&required_loop_ops_kernels()).unwrap();
+        if device
+            .max_threads_per_threadgroup(ATTN_RELPOS_PAGED_TENSOR_GQA_SPLIT_HD128_KERNEL)
+            .is_none()
+        {
+            return;
+        }
+
+        let q_heads = 24usize;
+        let kv_heads = 8usize;
+        let hd = 128usize;
+        let d_rel = 16usize;
+        let rel_extent = 1024usize;
+        let page_size = 32usize;
+        let max_kv = 75_000usize;
+        let max_q = 1024usize;
+        let max_pages = (max_kv + max_q).div_ceil(page_size);
+
+        let layout = KvPoolLayout::new(KvFormat::Bf16, 1, page_size, kv_heads, hd).unwrap();
+        let pool = KvPagePool::new(&device, layout, max_pages + 4).unwrap();
+        let pages: Vec<_> = (0..max_pages).map(|_| pool.allocate().unwrap()).collect();
+        let pt_u32: Vec<u32> = pages.iter().map(|p| p.slot_id()).collect();
+        let pt_buf = device.buffer_from_bytes(&u32_bytes(&pt_u32)).unwrap();
+
+        let q_buf = device.buffer(max_q * q_heads * hd * 4).unwrap();
+        let r_buf = device.buffer(max_q * q_heads * d_rel * 4).unwrap();
+        let q_scale = device.buffer(q_heads * hd * 4).unwrap();
+        let r_scale = device.buffer(q_heads * d_rel * 4).unwrap();
+        let rel_proj = device.buffer(d_rel * rel_extent * 4).unwrap();
+        let sinks = device.buffer(max_q * q_heads * 4).unwrap();
+        let gate = device.buffer(max_q * q_heads * hd * 4).unwrap();
+        let out_f32 = device.buffer(max_q * q_heads * hd * 4).unwrap();
+        let out_f16 = device.buffer(max_q * q_heads * hd * 2).unwrap();
+
+        let mut tm_u32 = Vec::with_capacity(32 * 2);
+        for i in 0..32u32 {
+            tm_u32.push(i);
+            tm_u32.push(if i == 31 {
+                u32::MAX
+            } else {
+                (1u32 << (i + 1)) - 1
+            });
+        }
+        let tm_buf = device.buffer_from_bytes(&u32_bytes(&tm_u32)).unwrap();
+
+        let max_slots = 3072usize;
+        let partial_v = device.buffer(max_slots * q_heads * hd * 4).unwrap();
+        let partial_ml = device.buffer(max_slots * q_heads * 2 * 4).unwrap();
+        let split_scratch = RelPosAttnSplitScratch {
+            partial_v: &partial_v,
+            partial_ml: &partial_ml,
+            max_slots_per_head: max_slots,
+        };
+        let (_, _, q_packed_bytes) =
+            relpos_gqa_tensor_scratch_plan(max_q, q_heads, kv_heads).unwrap();
+        let q_packed = device.buffer(q_packed_bytes).unwrap();
+
+        let run_bench = |label: &str, iters: usize, f: &dyn Fn()| {
+            for _ in 0..3 {
+                f();
+            }
+            let mut times_ms = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                f();
+                times_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            times_ms.sort_by(|a, b| a.total_cmp(b));
+            let med = times_ms[times_ms.len() / 2];
+            let min = times_ms[0];
+            eprintln!("[bf16_split_bench] {label:<42} min={min:7.3} ms  med={med:7.3} ms");
+        };
+
+        let make_cfg =
+            |m: usize, start_pos: usize, win: Option<usize>| RelPosPagedAttentionLaunch {
+                num_queries: m,
+                num_q_heads: q_heads,
+                num_kv_heads: kv_heads,
+                head_dim: hd,
+                start_pos,
+                window_size: win,
+                layout,
+                attn_layer: 0,
+                pool: pool.buffer(),
+                page_table: &pt_buf,
+                max_pages: (start_pos + m).div_ceil(page_size),
+                q: &q_buf,
+                f32_batch_kv: None,
+                qk_clip: Some((3.5, Some(&q_scale), false)),
+                value_rms_norm_eps: None,
+                rel_pos: Some(RelPosBiasLaunch {
+                    r_queries: &r_buf,
+                    rel_proj: &rel_proj,
+                    rel_dim: d_rel,
+                    rel_extent,
+                    clip_threshold: Some(2.5),
+                    clip_scale: Some(&r_scale),
+                }),
+                sinks: Some(&sinks),
+                attn_gate: Some(&gate),
+                log_scale: win.is_none().then_some((64, 0.25)),
+                out: &out_f32,
+            };
+
+        for &(m, kv, win, is_tree, label) in &[
+            (8, 75_000, None, true, "W=8 tree Global KV=75000 (split)"),
+            (
+                8,
+                75_000,
+                Some(1024),
+                true,
+                "W=8 tree SWA-1024 KV=75000 (split)",
+            ),
+            (16, 75_000, None, true, "W=16 tree Global KV=75000 (split)"),
+            (
+                16,
+                75_000,
+                Some(1024),
+                true,
+                "W=16 tree SWA-1024 KV=75000 (split)",
+            ),
+            (32, 75_000, None, true, "W=32 tree Global KV=75000 (split)"),
+            (
+                512,
+                70_000,
+                None,
+                false,
+                "M=512 causal Global KV=70000 (split)",
+            ),
+            (
+                512,
+                4_096,
+                None,
+                false,
+                "M=512 causal Global KV=4096 (split)",
+            ),
+            (
+                512,
+                70_000,
+                Some(1024),
+                false,
+                "M=512 causal SWA-1024 KV=70000 (split)",
+            ),
+            (
+                1024,
+                70_000,
+                None,
+                false,
+                "M=1024 causal Global KV=70000 (split)",
+            ),
+            (
+                1024,
+                4_096,
+                None,
+                false,
+                "M=1024 causal Global KV=4096 (split)",
+            ),
+        ] {
+            let cfg = make_cfg(m, kv, win);
+            let scratch_for_m = RelPosAttnSplitScratch {
+                max_slots_per_head: 768usize.max(m * 4),
+                ..split_scratch
+            };
+            let iters = if m >= 512 && kv > 8192 { 7 } else { 15 };
+            run_bench(label, iters, &|| {
+                let enc = device.encode().unwrap();
+                encode_relpos_paged_attention_tensor_gqa_split(
+                    &enc,
+                    cfg,
+                    scratch_for_m,
+                    is_tree.then_some(&tm_buf),
+                )
+                .unwrap();
+                enc.finish().unwrap();
+            });
+        }
+
+        // Compare `2x16` per-lane (exact pattern used by batched multi-lane verify).
+        let cfg16 = make_cfg(16, 75_000, None);
+        let scratch16 = RelPosAttnSplitScratch {
+            max_slots_per_head: 768,
+            ..split_scratch
+        };
+        run_bench("W=16+16 (2-lane) tree Global KV=75000", 15, &|| {
+            let enc = device.encode().unwrap();
+            encode_relpos_paged_attention_tensor_gqa_split(&enc, cfg16, scratch16, Some(&tm_buf))
+                .unwrap();
+            encode_relpos_paged_attention_tensor_gqa_split(&enc, cfg16, scratch16, Some(&tm_buf))
+                .unwrap();
+            enc.finish().unwrap();
+        });
+
+        // Baseline unsplit `gqa64` prefill reference at `M = 512, 1024`.
+        for &(m, kv, label) in &[
+            (512, 70_000, "M=512 causal Global KV=70000 (unsplit)"),
+            (512, 4_096, "M=512 causal Global KV=4096 (unsplit)"),
+            (1024, 70_000, "M=1024 causal Global KV=70000 (unsplit)"),
+            (1024, 4_096, "M=1024 causal Global KV=4096 (unsplit)"),
+        ] {
+            let cfg = make_cfg(m, kv, None);
+            let iters = if kv > 8192 { 7 } else { 15 };
+            run_bench(label, iters, &|| {
+                let enc = device.encode().unwrap();
+                encode_relpos_paged_attention_tensor_gqa64_hd128_f16_out(
+                    &enc, cfg, &q_packed, &out_f16, m,
+                )
+                .unwrap();
+                enc.finish().unwrap();
+            });
+        }
+
         drop(pages);
     }
 }

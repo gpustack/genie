@@ -17,12 +17,13 @@ function verify_list() {
   cargo run --quiet --release -p genie-verify -- kernels --list
 }
 
-function verify_gate() {
-  genie::log::info "running S11 operator validation gate smoke check"
-  cargo run --quiet --release -p genie-verify -- gate --operator scale_add --candidate scale_add
-  if cargo run --quiet --release -p genie-verify -- gate --operator scale_add --candidate scale_add_tail; then
-    genie::log::fatal "expected negative control candidate scale_add_tail to be rejected"
+function verify_negative_control() {
+  local suite="${1:-rmsnorm}"
+  genie::log::info "running shipped Metal kernel negative-control check (${suite})"
+  if cargo run --quiet --release -p genie-verify -- kernels --kernel "${suite}" --negative-control >/dev/null; then
+    genie::log::fatal "expected negative control for '${suite}' to be rejected"
   fi
+  genie::log::info "negative control rejected as expected (${suite})"
 }
 
 genie::log::info "+++ VERIFY +++"
@@ -37,14 +38,15 @@ case "${1:-}" in
   list)
     verify_list
     ;;
-  gate)
-    verify_gate
+  negative-control)
+    shift
+    verify_negative_control "${1:-rmsnorm}"
     ;;
   --*)
     verify_kernels "$@"
     ;;
   *)
-    genie::log::fatal "unknown verify target '${1}'; expected: [kernels|list|gate|--kernel ...]"
+    genie::log::fatal "unknown verify target '${1}'; expected: [kernels|list|negative-control|--kernel ...]"
     ;;
 esac
 genie::log::info "--- VERIFY ---"

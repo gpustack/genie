@@ -1,0 +1,13 @@
+# Supported GPU families for kernel nn_relpos_attention_split.
+#
+# This is a declaration committed with the kernel, not a reading of the build
+# machine's device. `hack/build-metallib.sh` generates the selection table from
+# these sidecars so two machines produce the same table from the same tree.
+#
+# The kernel uses Apple10+ Metal 4 `mpp::tensor_ops::matmul2d` matrix units for
+# Split-KV GQA-shared paged INT8 relative-position attention (`HD = 128`).
+# Restricting to `apple10`, `apple11`, and `metal4` guarantees Apple7-Apple9
+# devices never load or dispatch this library.
+apple10
+apple11
+metal4

@@ -106,6 +106,20 @@ readonly IDENTITY_NAME="build-identity.txt"
 readonly VARIANT_NAME="nn_half_variant.rs"
 readonly ROW_VARIANT_NAME="nn_row_variant.rs"
 
+# Per-library Metal language standard and macOS deployment target:
+# - `main` (`genie.metallib`) and `apple8-mlp` (`genie-mlp-fused.metallib`)
+#   target macOS 14.0+ / Metal 3.1 (AIR 2.6) so one shipped binary loads cleanly
+#   on macOS 14 (Sonoma), macOS 15 (Sequoia), and macOS 26+ (Tahoe).
+#   `-Wno-c++17-extensions` silences compile-time `if constexpr` diagnostics
+#   under C++14-based Metal 3.1 (purely front-end lowered into AIR 2.6).
+# - `tensor` (`genie-tensor.metallib`) targets macOS 26.0+ / Metal 4.0 (AIR 2.8)
+#   and is loaded only when the device reports Apple10+ and Metal 4.
+# Explicitly enforce `-ffast-math` so unqualified `exp2`/`log2`/`rsqrt` always lower to hardware
+# `@air.fast_*` intrinsics (identical to `fast::*`, while `precise::*` still lowers to `@air.*`)
+# regardless of future SDK default changes.
+readonly BASELINE_METAL_FLAGS="-std=metal3.1 -mmacosx-version-min=14.0 -ffast-math -Wno-c++17-extensions"
+readonly TENSOR_METAL_FLAGS="-std=metal4.0 -mmacosx-version-min=26.0 -ffast-math"
+
 WORKDIR=""
 OUTPUT_DIR=""
 METAL_COMPILER_VERSION=""
@@ -267,9 +281,15 @@ compile_source() {
     local air="${WORKDIR}/${KERNEL_NAME}.air"
     local err="${WORKDIR}/compile.stderr"
     local status
+    local target_flags=""
+    case "${target}" in
+        tensor) target_flags="${TENSOR_METAL_FLAGS}" ;;
+        main | apple8-mlp) target_flags="${BASELINE_METAL_FLAGS}" ;;
+        *) fail "unknown compile target '${target}' for kernel '${KERNEL_NAME}'" ;;
+    esac
     # The tile variant's macros are the nn_linear_half compile's alone, and
     # the row shape's macros are the nn_linear_row compile's alone; every
-    # other kernel compiles with the command it has always taken.
+    # other kernel compiles with the per-library target flags alone.
     local extra_args=""
     if [ "${KERNEL_NAME}" = "nn_linear_half" ]; then
         # shellcheck disable=SC2086
@@ -278,10 +298,10 @@ compile_source() {
         # shellcheck disable=SC2086
         extra_args="${NN_ROW_VARIANT_FLAGS} ${NN_ROW_FUSED_FLAGS} ${NN_ROW_SPLITK_FLAGS} ${NN_GEMV_P1_FLAGS}"
     fi
-    log "--- compile ${KERNEL_NAME} ---"
-    log "+ xcrun metal -c ${extra_args} ${source} -o ${air}"
+    log "--- compile ${KERNEL_NAME} (${target}) ---"
+    log "+ xcrun metal -c ${target_flags} ${extra_args} ${source} -o ${air}"
     # shellcheck disable=SC2086
-    xcrun metal -c ${extra_args} "${source}" -o "${air}" >"${WORKDIR}/compile.stdout" 2>"${err}"
+    xcrun metal -c ${target_flags} ${extra_args} "${source}" -o "${air}" >"${WORKDIR}/compile.stdout" 2>"${err}"
     status=$?
     log "  exit: ${status}"
     if [ -s "${WORKDIR}/compile.stdout" ]; then

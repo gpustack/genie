@@ -171,6 +171,29 @@ pub const Q4_GEMV_MXU_G64_FWHT32_KERNEL: &str = "q4_gemv_mxu_g64_fwht32";
 pub const Q4_GEMV_MXU_G64_FWHT32_BF16_KERNEL: &str = "q4_gemv_mxu_g64_fwht32_bf16";
 pub const Q4_GEMV_MXU_G64_FWHT32_ADD_KERNEL: &str = "q4_gemv_mxu_g64_fwht32_add";
 
+pub const F32_TO_F16_G64_KERNEL: &str = "f32_to_f16_g64";
+pub const RMSNORM_TO_F16_G64_KERNEL: &str = "rmsnorm_to_f16_g64";
+pub const BF16_ADD_RMSNORM_TO_F16_G64_KERNEL: &str = "bf16_add_rmsnorm_to_f16_g64";
+pub const SWIGLU_CONCAT_BF16_TO_F16_G64_KERNEL: &str = "swiglu_concat_bf16_to_f16_g64";
+pub const SWIGLU_BF16_TO_F16_G64_KERNEL: &str = "swiglu_bf16_to_f16_g64";
+pub const GDN_NORM_GATE_TO_F16_G64_KERNEL: &str = "gdn_norm_gate_to_f16_g64";
+pub const MUL_SIGMOID_TO_F16_G64_KERNEL: &str = "mul_sigmoid_to_f16_g64";
+
+pub const Q4_MATMUL_W4A16_MXU_M16_KERNEL: &str = "q4_matmul_w4a16_mxu_m16";
+pub const Q4_MATMUL_W4A16_MXU_M16_BF16_KERNEL: &str = "q4_matmul_w4a16_mxu_m16_bf16";
+pub const Q4_MATMUL_W4A16_MXU_M16_ADD_KERNEL: &str = "q4_matmul_w4a16_mxu_m16_add";
+pub const Q4_MATMUL_W4A16_MXU_M16_SK8_KERNEL: &str = "q4_matmul_w4a16_mxu_m16_sk8";
+pub const Q4_MATMUL_W4A16_MXU_M16_SK8_BF16_KERNEL: &str = "q4_matmul_w4a16_mxu_m16_sk8_bf16";
+pub const Q4_MATMUL_W4A16_MXU_M16_SK8_ADD_KERNEL: &str = "q4_matmul_w4a16_mxu_m16_sk8_add";
+pub const Q4_MATMUL_W4A16_MXU_M32_KERNEL: &str = "q4_matmul_w4a16_mxu_m32";
+pub const Q4_MATMUL_W4A16_MXU_M32_BF16_KERNEL: &str = "q4_matmul_w4a16_mxu_m32_bf16";
+pub const Q4_MATMUL_W4A16_MXU_M32_ADD_KERNEL: &str = "q4_matmul_w4a16_mxu_m32_add";
+pub const Q4_MATMUL_W4A16_MXU_M128_KERNEL: &str = "q4_matmul_w4a16_mxu_m128";
+pub const Q4_MATMUL_W4A16_MXU_M128_BF16_KERNEL: &str = "q4_matmul_w4a16_mxu_m128_bf16";
+pub const Q4_MATMUL_W4A16_MXU_M128_ADD_KERNEL: &str = "q4_matmul_w4a16_mxu_m128_add";
+pub const Q4_MATMUL_W4A16_MXU_GATE_UP_SWIGLU_F16_M16_SK4_KERNEL: &str =
+    "q4_matmul_w4a16_mxu_gate_up_swiglu_f16_m16_sk4";
+
 pub const Q4_MATMUL_W4A8_MXU_G32_M64_KERNEL: &str = "q4_matmul_w4a8_mxu_g32_m64";
 pub const Q4_MATMUL_W4A8_MXU_G32_M64_BF16_KERNEL: &str = "q4_matmul_w4a8_mxu_g32_m64_bf16";
 pub const Q4_MATMUL_W4A8_MXU_G32_M64_ADD_KERNEL: &str = "q4_matmul_w4a8_mxu_g32_m64_add";
@@ -257,6 +280,15 @@ pub const Q4_GEMV_MXU_G32_FWHT32_KERNEL: &str = "q4_gemv_mxu_g32_fwht32";
 pub const Q4_GEMV_MXU_G32_FWHT32_BF16_KERNEL: &str = "q4_gemv_mxu_g32_fwht32_bf16";
 pub const Q4_GEMV_MXU_G32_FWHT32_ADD_KERNEL: &str = "q4_gemv_mxu_g32_fwht32_add";
 
+pub const Q4_MATMUL_W4A8_MXU_GATE_UP_SWIGLU_I8_M16_SK4_KERNEL: &str =
+    "q4_matmul_w4a8_mxu_gate_up_swiglu_i8_m16_sk4";
+
+/// `flags` bit enabling golden-ratio staggered K-group starts across `n_block`s
+/// in `mxu_q4g64_sg_16x32_splitk` (`M16Sk4`, `M16Sk8`, `M32Sk2`, `M32N64`) and
+/// `q4_matmul_w4a8_mxu_gate_up_swiglu_i8_m16_sk4` so concurrent cores reuse L2/SLC
+/// activations instead of colliding on `g_start`.
+pub const MXU_FLAG_SPREAD_K: u32 = 1 << 3;
+
 pub const ATTENTION_PREFILL_QUANT_K_PAGED_BF16_KERNEL: &str =
     "attention_prefill_quant_k_paged_bf16";
 pub const ATTENTION_PREFILL_TENSOR_PAGED_HD128_BF16_KERNEL: &str =
@@ -265,8 +297,49 @@ pub const ATTENTION_PREFILL_TENSOR_PAGED_HD128_INT8_KERNEL: &str =
     "attention_prefill_tensor_paged_hd128_int8";
 pub const ATTENTION_PREFILL_TENSOR_PAGED_HD256_BF16_KERNEL: &str =
     "attention_prefill_tensor_paged_hd256_bf16";
+/// `Bf16` KV `HD = 256` unsplit causal prefill that always streams the pre-quantized
+/// `INT8` `K` workspace (no inline quantization path, register-resident `out_acc`).
+pub const ATTENTION_PREFILL_TENSOR_PAGED_PREQUANT_HD256_BF16_KERNEL: &str =
+    "attention_prefill_tensor_paged_prequant_hd256_bf16";
+/// `Bf16` KV `HD = 256` Split-KV causal prefill over the pre-quantized `INT8` `K`
+/// workspace (`qk_i8`) with direct-DMA `bfloat` `V`.
+pub const ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_PREQUANT_HD256_BF16_KERNEL: &str =
+    "attention_prefill_tensor_paged_split_prequant_hd256_bf16";
 pub const ATTENTION_PREFILL_TENSOR_PAGED_HD256_INT8_KERNEL: &str =
     "attention_prefill_tensor_paged_hd256_int8";
+pub const ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD128_INT8_KERNEL: &str =
+    "attention_prefill_tensor_paged_split_hd128_int8";
+pub const ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD256_INT8_KERNEL: &str =
+    "attention_prefill_tensor_paged_split_hd256_int8";
+pub const ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ32_HD256_INT8_KERNEL: &str =
+    "attention_prefill_tensor_paged_split_bq32_hd256_int8";
+pub const ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ48_HD256_INT8_KERNEL: &str =
+    "attention_prefill_tensor_paged_split_bq48_hd256_int8";
+pub const ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_HD128_INT8_KERNEL: &str =
+    "attention_prefill_tensor_paged_split_tree_hd128_int8";
+pub const ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_HD256_INT8_KERNEL: &str =
+    "attention_prefill_tensor_paged_split_tree_hd256_int8";
+pub const ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_BQ32_HD256_INT8_KERNEL: &str =
+    "attention_prefill_tensor_paged_split_tree_bq32_hd256_int8";
+pub const ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_BQ48_HD256_INT8_KERNEL: &str =
+    "attention_prefill_tensor_paged_split_tree_bq48_hd256_int8";
+pub const ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD128_BF16_KERNEL: &str =
+    "attention_prefill_tensor_paged_split_hd128_bf16";
+pub const ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD256_BF16_KERNEL: &str =
+    "attention_prefill_tensor_paged_split_hd256_bf16";
+pub const ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ32_HD256_BF16_KERNEL: &str =
+    "attention_prefill_tensor_paged_split_bq32_hd256_bf16";
+pub const ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ48_HD256_BF16_KERNEL: &str =
+    "attention_prefill_tensor_paged_split_bq48_hd256_bf16";
+pub const ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_HD128_BF16_KERNEL: &str =
+    "attention_prefill_tensor_paged_split_tree_hd128_bf16";
+pub const ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_HD256_BF16_KERNEL: &str =
+    "attention_prefill_tensor_paged_split_tree_hd256_bf16";
+pub const ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_BQ32_HD256_BF16_KERNEL: &str =
+    "attention_prefill_tensor_paged_split_tree_bq32_hd256_bf16";
+pub const ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_BQ48_HD256_BF16_KERNEL: &str =
+    "attention_prefill_tensor_paged_split_tree_bq48_hd256_bf16";
+pub const ATTENTION_TENSOR_SPLIT_COMBINE_KERNEL: &str = "attention_tensor_split_combine";
 
 pub const GDN_WY_PREP_TENSOR_C64_KERNEL: &str = "gdn_wy_prep_tensor_c64";
 pub const GDN_WY_SCAN_TENSOR_C64_KERNEL: &str = "gdn_wy_scan_tensor_c64";
@@ -278,6 +351,7 @@ pub const CONV1D_SILU_BF16_STRIDED_KERNEL: &str = "conv1d_silu_bf16_strided";
 pub const SPLIT_Z_GDN_GATES_BF16_KERNEL: &str = "split_z_gdn_gates_bf16";
 pub const GDN_BF16_DEFERRED_PREP_KERNEL: &str = "gdn_bf16_deferred_prep";
 pub const GDN_STEP_TREE_WY_DEFERRED_W16_KERNEL: &str = "gdn_step_tree_wy_deferred_w16";
+pub const PACK_GPU_TREE_VERIFY_INPUTS_KERNEL: &str = "pack_gpu_tree_verify_inputs";
 
 /// Every MSL entry point compiled from `nn_quant_tensor.metal` into `genie-tensor.metallib`.
 pub const QUANT_TENSOR_KERNELS: &[&str] = &[
@@ -343,6 +417,7 @@ pub const QUANT_TENSOR_KERNELS: &[&str] = &[
     Q4_MATMUL_W4A8_MXU_M16_SK8_FWHT32_KERNEL,
     Q4_MATMUL_W4A8_MXU_M16_SK8_FWHT32_BF16_KERNEL,
     Q4_MATMUL_W4A8_MXU_M16_SK8_FWHT32_ADD_KERNEL,
+    Q4_MATMUL_W4A8_MXU_GATE_UP_SWIGLU_I8_M16_SK4_KERNEL,
     Q4_MATMUL_W4A8_MXU_ZP_M128_KERNEL,
     Q4_MATMUL_W4A8_MXU_ZP_M128_BF16_KERNEL,
     Q4_MATMUL_W4A8_MXU_ZP_M128_ADD_KERNEL,
@@ -449,7 +524,26 @@ pub const QUANT_TENSOR_KERNELS: &[&str] = &[
     ATTENTION_PREFILL_TENSOR_PAGED_HD128_BF16_KERNEL,
     ATTENTION_PREFILL_TENSOR_PAGED_HD128_INT8_KERNEL,
     ATTENTION_PREFILL_TENSOR_PAGED_HD256_BF16_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_PREQUANT_HD256_BF16_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_PREQUANT_HD256_BF16_KERNEL,
     ATTENTION_PREFILL_TENSOR_PAGED_HD256_INT8_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD128_INT8_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD256_INT8_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ32_HD256_INT8_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ48_HD256_INT8_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_HD128_INT8_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_HD256_INT8_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_BQ32_HD256_INT8_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_BQ48_HD256_INT8_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD128_BF16_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD256_BF16_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ32_HD256_BF16_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ48_HD256_BF16_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_HD128_BF16_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_HD256_BF16_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_BQ32_HD256_BF16_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_BQ48_HD256_BF16_KERNEL,
+    ATTENTION_TENSOR_SPLIT_COMBINE_KERNEL,
     GDN_WY_PREP_TENSOR_C64_KERNEL,
     GDN_WY_SCAN_TENSOR_C64_KERNEL,
     CONV1D_SILU_PREFILL_VEC4_KERNEL,
@@ -460,7 +554,28 @@ pub const QUANT_TENSOR_KERNELS: &[&str] = &[
     SPLIT_Z_GDN_GATES_BF16_KERNEL,
     GDN_BF16_DEFERRED_PREP_KERNEL,
     GDN_STEP_TREE_WY_DEFERRED_W16_KERNEL,
+    PACK_GPU_TREE_VERIFY_INPUTS_KERNEL,
     MUL_SIGMOID_FWHT32_IN_TO_I8_G64_VEC4_KERNEL,
+    F32_TO_F16_G64_KERNEL,
+    RMSNORM_TO_F16_G64_KERNEL,
+    BF16_ADD_RMSNORM_TO_F16_G64_KERNEL,
+    SWIGLU_CONCAT_BF16_TO_F16_G64_KERNEL,
+    SWIGLU_BF16_TO_F16_G64_KERNEL,
+    GDN_NORM_GATE_TO_F16_G64_KERNEL,
+    MUL_SIGMOID_TO_F16_G64_KERNEL,
+    Q4_MATMUL_W4A16_MXU_M16_KERNEL,
+    Q4_MATMUL_W4A16_MXU_M16_BF16_KERNEL,
+    Q4_MATMUL_W4A16_MXU_M16_ADD_KERNEL,
+    Q4_MATMUL_W4A16_MXU_M16_SK8_KERNEL,
+    Q4_MATMUL_W4A16_MXU_M16_SK8_BF16_KERNEL,
+    Q4_MATMUL_W4A16_MXU_M16_SK8_ADD_KERNEL,
+    Q4_MATMUL_W4A16_MXU_M32_KERNEL,
+    Q4_MATMUL_W4A16_MXU_M32_BF16_KERNEL,
+    Q4_MATMUL_W4A16_MXU_M32_ADD_KERNEL,
+    Q4_MATMUL_W4A16_MXU_M128_KERNEL,
+    Q4_MATMUL_W4A16_MXU_M128_BF16_KERNEL,
+    Q4_MATMUL_W4A16_MXU_M128_ADD_KERNEL,
+    Q4_MATMUL_W4A16_MXU_GATE_UP_SWIGLU_F16_M16_SK4_KERNEL,
 ];
 
 /// Quantization group size of an MXU-repacked 4-bit weight tensor.
@@ -2280,6 +2395,10 @@ fn select_auto_schedule(rows: usize, out_features: usize, in_features: usize) ->
 }
 
 /// Dispatch MXU-repacked `Q4G64` or `Q4G32` W4A8 matmul over pre-quantized `(x_codes, x_scales)`.
+///
+/// Automatically enables golden-ratio Spread K-walk (`MXU_FLAG_SPREAD_K`) on wide/deep
+/// small-`M` verify projections (`rows <= 32 && (out_features >= 12288 || in_features >= 12288)`)
+/// for `Q4G64`, where concurrent cores contend on L2/SLC activations.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_q4_matmul_w4a8_mxu(
     encoder: &Encoder<'_>,
@@ -2293,6 +2412,39 @@ pub fn encode_q4_matmul_w4a8_mxu(
     out_bias_bf16: Option<&Buffer>,
     epilogue: MxuEpilogue<'_>,
     schedule: MxuSchedule,
+) -> Result<(), GpuError> {
+    let spread_k = rows <= 32 && (weight.out_features >= 12288 || in_features >= 12288);
+    encode_q4_matmul_w4a8_mxu_opts(
+        encoder,
+        rows,
+        in_features,
+        x_codes,
+        x_scales,
+        weight,
+        out,
+        out_stride,
+        out_bias_bf16,
+        epilogue,
+        schedule,
+        spread_k,
+    )
+}
+
+/// Dispatch MXU-repacked `Q4G64` or `Q4G32` W4A8 matmul with explicit `spread_k` control.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q4_matmul_w4a8_mxu_opts(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    in_features: usize,
+    x_codes: &Buffer,
+    x_scales: &Buffer,
+    weight: &MxuQ4Weight,
+    out: &Buffer,
+    out_stride: usize,
+    out_bias_bf16: Option<&Buffer>,
+    epilogue: MxuEpilogue<'_>,
+    schedule: MxuSchedule,
+    spread_k: bool,
 ) -> Result<(), GpuError> {
     if rows == 0 {
         return Ok(());
@@ -2361,6 +2513,9 @@ pub fn encode_q4_matmul_w4a8_mxu(
     }
 
     let mut flags = if weight.zero_point { 2u32 } else { 0u32 };
+    if spread_k && weight.group_size == MxuGroupSize::G64 {
+        flags |= MXU_FLAG_SPREAD_K;
+    }
     let bias_buf = if let Some(b) = out_bias_bf16 {
         if b.len() < out_features * 2 {
             return Err(GpuError::Encode(
@@ -2746,6 +2901,644 @@ pub fn encode_q4_matmul_w4a8_mxu(
     }
 }
 
+/// Dispatch fused 1-pass `Q4G64` MXU W4A8 `gate + up + SwiGLU -> i8_g64` directly into
+/// `(out_codes, out_scales)` for verify-width batches (`rows <= 16`).
+///
+/// Expects `gate_up_weight` to hold concatenated `[gate (intermediate), up (intermediate)]`
+/// MXU-repacked `Q4G64` scale-bias weights (`!zero_point`) and `intermediate % 64 == 0`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q4_matmul_w4a8_mxu_gate_up_swiglu_i8(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    intermediate: usize,
+    in_features: usize,
+    x_codes: &Buffer,
+    x_scales: &Buffer,
+    gate_up_weight: &MxuQ4Weight,
+    out_codes: &Buffer,
+    out_scales: &Buffer,
+    spread_k: bool,
+) -> Result<(), GpuError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    if gate_up_weight.group_size != MxuGroupSize::G64 || gate_up_weight.zero_point {
+        return Err(GpuError::Encode(
+            "encode_q4_matmul_w4a8_mxu_gate_up_swiglu_i8 requires Q4G64 scale-bias weights".into(),
+        ));
+    }
+    if rows > 16
+        || intermediate == 0
+        || !intermediate.is_multiple_of(Q4_GROUP)
+        || gate_up_weight.out_features != intermediate * 2
+        || in_features == 0
+        || in_features > gate_up_weight.in_features
+        || !in_features.is_multiple_of(Q4_GROUP)
+    {
+        return Err(GpuError::Encode(format!(
+            "encode_q4_matmul_w4a8_mxu_gate_up_swiglu_i8 invalid dims: rows={rows}, intermediate={intermediate}, in={in_features}, weight_out={}, weight_in={}",
+            gate_up_weight.out_features, gate_up_weight.in_features
+        )));
+    }
+    let storage_rows = w4a8_storage_rows(rows);
+    let need_in_codes = storage_rows * in_features;
+    let need_in_scales = (in_features / Q4_GROUP) * storage_rows * 8;
+    let need_out_codes = super::w4a8_codes_bytes(rows, intermediate);
+    let need_out_scales = super::w4a8_scales_bytes(rows, intermediate);
+    if x_codes.len() < need_in_codes
+        || x_scales.len() < need_in_scales
+        || out_codes.len() < need_out_codes
+        || out_scales.len() < need_out_scales
+    {
+        return Err(GpuError::Encode(format!(
+            "encode_q4_matmul_w4a8_mxu_gate_up_swiglu_i8 buffer too small (in_codes {}/{need_in_codes}, in_scales {}/{need_in_scales}, out_codes {}/{need_out_codes}, out_scales {}/{need_out_scales})",
+            x_codes.len(),
+            x_scales.len(),
+            out_codes.len(),
+            out_scales.len()
+        )));
+    }
+    let k_groups_total = gate_up_weight.in_features / Q4_GROUP;
+    let flags = if spread_k { MXU_FLAG_SPREAD_K } else { 0u32 };
+    encoder.bind(0, x_codes);
+    encoder.bind(1, x_scales);
+    encoder.bind(2, &gate_up_weight.packed);
+    encoder.bind(3, &gate_up_weight.meta);
+    encoder.bind(4, out_codes);
+    encoder.bind(5, out_scales);
+    encoder.set_u32x4(
+        6,
+        [
+            rows as u32,
+            intermediate as u32,
+            in_features as u32,
+            storage_rows as u32,
+        ],
+    );
+    encoder.set_u32x4(7, [k_groups_total as u32, flags, 0, 0]);
+    encoder.dispatch_threadgroups(
+        Q4_MATMUL_W4A8_MXU_GATE_UP_SWIGLU_I8_M16_SK4_KERNEL,
+        intermediate / Q4_GROUP,
+        rows.div_ceil(16),
+        128,
+    )
+}
+
+/// Encode `FP32 -> FP16 + per-64-group exact FP32 sum` for W4A16 MXU verify.
+pub fn encode_f32_to_f16_g64(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    cols: usize,
+    x: &Buffer,
+    x_half: &Buffer,
+    scales: &Buffer,
+) -> Result<(), GpuError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    if cols == 0 || !cols.is_multiple_of(Q4_GROUP) {
+        return Err(GpuError::Encode(format!(
+            "f32_to_f16_g64 cols ({cols}) must be a non-zero multiple of {Q4_GROUP}"
+        )));
+    }
+    let storage_rows = w4a8_storage_rows(rows);
+    if x.len() < rows * cols * 4
+        || x_half.len() < rows * cols * 2
+        || scales.len() < (cols / Q4_GROUP) * storage_rows * 8
+    {
+        return Err(GpuError::Encode("f32_to_f16_g64 buffer too small".into()));
+    }
+    encoder.bind(0, x);
+    encoder.bind(1, x_half);
+    encoder.bind(2, scales);
+    encoder.set_u32x3(3, [rows as u32, cols as u32, storage_rows as u32]);
+    encoder.dispatch_threadgroups(
+        F32_TO_F16_G64_KERNEL,
+        (cols / Q4_GROUP).div_ceil(8),
+        rows.div_ceil(4),
+        128,
+    )
+}
+
+/// Encode fused `RMSNorm(x, weight, eps) -> (x_half, scales)` (plus optional FP32 `normed_out`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_rmsnorm_to_f16_g64(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    cols: usize,
+    eps: f32,
+    x: &Buffer,
+    weight: &Buffer,
+    x_half: &Buffer,
+    scales: &Buffer,
+    normed_out: Option<&Buffer>,
+) -> Result<(), GpuError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    if cols == 0 || !cols.is_multiple_of(Q4_GROUP) {
+        return Err(GpuError::Encode(format!(
+            "rmsnorm_to_f16_g64 cols ({cols}) must be a non-zero multiple of {Q4_GROUP}"
+        )));
+    }
+    let storage_rows = w4a8_storage_rows(rows);
+    if x.len() < rows * cols * 4
+        || weight.len() < cols * 4
+        || x_half.len() < rows * cols * 2
+        || scales.len() < (cols / Q4_GROUP) * storage_rows * 8
+    {
+        return Err(GpuError::Encode(
+            "rmsnorm_to_f16_g64 buffer too small".into(),
+        ));
+    }
+    let (flags, normed_buf) = match normed_out {
+        Some(buf) => {
+            if buf.len() < rows * cols * 4 {
+                return Err(GpuError::Encode(
+                    "rmsnorm_to_f16_g64 normed_out buffer too small".into(),
+                ));
+            }
+            (1u32, buf)
+        }
+        None => (0u32, x),
+    };
+    encoder.bind(0, x);
+    encoder.bind(1, weight);
+    encoder.bind(2, x_half);
+    encoder.bind(3, scales);
+    encoder.bind(4, normed_buf);
+    encoder.set_u32x4(5, [rows as u32, cols as u32, storage_rows as u32, flags]);
+    encoder.set_f32(6, eps);
+    encoder.dispatch_threadgroups(RMSNORM_TO_F16_G64_KERNEL, 1, rows, 256)
+}
+
+/// Encode fused `x += float(projected_bf16); RMSNorm(x, weight, eps) -> (x_half, scales)`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_bf16_add_rmsnorm_to_f16_g64(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    cols: usize,
+    eps: f32,
+    x: &Buffer,
+    projected_bf16: &Buffer,
+    weight: &Buffer,
+    x_half: &Buffer,
+    scales: &Buffer,
+) -> Result<(), GpuError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    if cols == 0 || !cols.is_multiple_of(Q4_GROUP) {
+        return Err(GpuError::Encode(format!(
+            "bf16_add_rmsnorm_to_f16_g64 cols ({cols}) must be a non-zero multiple of {Q4_GROUP}"
+        )));
+    }
+    let storage_rows = w4a8_storage_rows(rows);
+    if x.len() < rows * cols * 4
+        || projected_bf16.len() < rows * cols * 2
+        || weight.len() < cols * 4
+        || x_half.len() < rows * cols * 2
+        || scales.len() < (cols / Q4_GROUP) * storage_rows * 8
+    {
+        return Err(GpuError::Encode(
+            "bf16_add_rmsnorm_to_f16_g64 buffer too small".into(),
+        ));
+    }
+    encoder.bind(0, x);
+    encoder.bind(1, projected_bf16);
+    encoder.bind(2, weight);
+    encoder.bind(3, x_half);
+    encoder.bind(4, scales);
+    encoder.set_u32x3(5, [rows as u32, cols as u32, storage_rows as u32]);
+    encoder.set_f32(6, eps);
+    encoder.dispatch_threadgroups(BF16_ADD_RMSNORM_TO_F16_G64_KERNEL, 1, rows, 256)
+}
+
+/// Encode fused concatenated BF16 `[gate | up]` SwiGLU -> `(x_half, scales)`.
+pub fn encode_swiglu_concat_bf16_to_f16_g64(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    cols: usize,
+    gate_up_bf16: &Buffer,
+    x_half: &Buffer,
+    scales: &Buffer,
+) -> Result<(), GpuError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    if cols == 0 || !cols.is_multiple_of(Q4_GROUP) {
+        return Err(GpuError::Encode(format!(
+            "swiglu_concat_bf16_to_f16_g64 cols ({cols}) must be a non-zero multiple of {Q4_GROUP}"
+        )));
+    }
+    let storage_rows = w4a8_storage_rows(rows);
+    if gate_up_bf16.len() < rows * cols * 4
+        || x_half.len() < rows * cols * 2
+        || scales.len() < (cols / Q4_GROUP) * storage_rows * 8
+    {
+        return Err(GpuError::Encode(
+            "swiglu_concat_bf16_to_f16_g64 buffer too small".into(),
+        ));
+    }
+    encoder.bind(0, gate_up_bf16);
+    encoder.bind(1, x_half);
+    encoder.bind(2, scales);
+    encoder.set_u32x3(3, [rows as u32, cols as u32, storage_rows as u32]);
+    encoder.dispatch_threadgroups(
+        SWIGLU_CONCAT_BF16_TO_F16_G64_KERNEL,
+        (cols / Q4_GROUP).div_ceil(8),
+        rows.div_ceil(4),
+        128,
+    )
+}
+
+/// Encode fused separate BF16 `gate` + `up` SwiGLU -> `(x_half, scales)`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_swiglu_bf16_to_f16_g64(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    cols: usize,
+    gate_bf16: &Buffer,
+    up_bf16: &Buffer,
+    x_half: &Buffer,
+    scales: &Buffer,
+) -> Result<(), GpuError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    if cols == 0 || !cols.is_multiple_of(Q4_GROUP) {
+        return Err(GpuError::Encode(format!(
+            "swiglu_bf16_to_f16_g64 cols ({cols}) must be a non-zero multiple of {Q4_GROUP}"
+        )));
+    }
+    let storage_rows = w4a8_storage_rows(rows);
+    if gate_bf16.len() < rows * cols * 2
+        || up_bf16.len() < rows * cols * 2
+        || x_half.len() < rows * cols * 2
+        || scales.len() < (cols / Q4_GROUP) * storage_rows * 8
+    {
+        return Err(GpuError::Encode(
+            "swiglu_bf16_to_f16_g64 buffer too small".into(),
+        ));
+    }
+    encoder.bind(0, gate_bf16);
+    encoder.bind(1, up_bf16);
+    encoder.bind(2, x_half);
+    encoder.bind(3, scales);
+    encoder.set_u32x3(4, [rows as u32, cols as u32, storage_rows as u32]);
+    encoder.dispatch_threadgroups(
+        SWIGLU_BF16_TO_F16_G64_KERNEL,
+        (cols / Q4_GROUP).div_ceil(8),
+        rows.div_ceil(4),
+        128,
+    )
+}
+
+/// Encode fused GDN per-head gated RMSNorm -> `(x_half, scales)` (`head_dim = 128`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gdn_norm_gate_to_f16_g64_zstrided(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    heads: usize,
+    head_dim: usize,
+    eps: f32,
+    delta_out: &Buffer,
+    delta_is_bf16: bool,
+    z: &Buffer,
+    z_bf16_cfg: Option<(usize, usize)>,
+    norm_weight: &Buffer,
+    x_half: &Buffer,
+    scales: &Buffer,
+) -> Result<(), GpuError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    if heads == 0 || head_dim != 128 {
+        return Err(GpuError::Encode(format!(
+            "gdn_norm_gate_to_f16_g64 requires head_dim=128 and heads>0 (got heads={heads}, head_dim={head_dim})"
+        )));
+    }
+    let cols = heads * head_dim;
+    let storage_rows = w4a8_storage_rows(rows);
+    let delta_bytes = if delta_is_bf16 {
+        rows * cols * 2
+    } else {
+        rows * cols * 4
+    };
+    let (z_word0, z_word1, need_z_bytes) = match z_bf16_cfg {
+        Some((col_off, row_stride)) => {
+            if row_stride < col_off + cols {
+                return Err(GpuError::Encode(
+                    "gdn_norm_gate_to_f16_g64 invalid z strided bounds".into(),
+                ));
+            }
+            (
+                (col_off as u32) | if delta_is_bf16 { 0x8000_0000 } else { 0 },
+                row_stride as u32,
+                rows * row_stride * 2,
+            )
+        }
+        None => (
+            if delta_is_bf16 { 0x8000_0000 } else { 0 },
+            0u32,
+            rows * cols * 4,
+        ),
+    };
+    if delta_out.len() < delta_bytes
+        || z.len() < need_z_bytes
+        || norm_weight.len() < head_dim * 4
+        || x_half.len() < rows * cols * 2
+        || scales.len() < (cols / Q4_GROUP) * storage_rows * 8
+    {
+        return Err(GpuError::Encode(
+            "gdn_norm_gate_to_f16_g64 buffer too small".into(),
+        ));
+    }
+    encoder.bind(0, delta_out);
+    encoder.bind(1, z);
+    encoder.bind(2, norm_weight);
+    encoder.bind(3, x_half);
+    encoder.bind(4, scales);
+    encoder.set_u32x4(
+        5,
+        [
+            rows as u32,
+            heads as u32,
+            head_dim as u32,
+            storage_rows as u32,
+        ],
+    );
+    encoder.set_f32(6, eps);
+    encoder.set_u32x2(7, [z_word0, z_word1]);
+    encoder.dispatch_threadgroups(
+        GDN_NORM_GATE_TO_F16_G64_KERNEL,
+        heads.div_ceil(4),
+        rows,
+        128,
+    )
+}
+
+/// Encode fused `plain * sigmoid(gate)` -> `(x_half, scales)`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_mul_sigmoid_to_f16_g64(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    cols: usize,
+    plain: &Buffer,
+    gate: &Buffer,
+    x_half: &Buffer,
+    scales: &Buffer,
+) -> Result<(), GpuError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    if cols == 0 || !cols.is_multiple_of(Q4_GROUP) {
+        return Err(GpuError::Encode(format!(
+            "mul_sigmoid_to_f16_g64 cols ({cols}) must be a non-zero multiple of {Q4_GROUP}"
+        )));
+    }
+    let storage_rows = w4a8_storage_rows(rows);
+    if plain.len() < rows * cols * 4
+        || gate.len() < rows * cols * 4
+        || x_half.len() < rows * cols * 2
+        || scales.len() < (cols / Q4_GROUP) * storage_rows * 8
+    {
+        return Err(GpuError::Encode(
+            "mul_sigmoid_to_f16_g64 buffer too small".into(),
+        ));
+    }
+    encoder.bind(0, plain);
+    encoder.bind(1, gate);
+    encoder.bind(2, x_half);
+    encoder.bind(3, scales);
+    encoder.set_u32x3(4, [rows as u32, cols as u32, storage_rows as u32]);
+    encoder.dispatch_threadgroups(
+        MUL_SIGMOID_TO_F16_G64_KERNEL,
+        (cols / Q4_GROUP).div_ceil(8),
+        rows.div_ceil(4),
+        128,
+    )
+}
+
+/// Dispatch exact-FP16 (`W4A16`) MXU-repacked `Q4G64` small-batch verify matmul (`rows <= 32`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q4_matmul_w4a16_mxu(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    in_features: usize,
+    x_half: &Buffer,
+    x_scales: &Buffer,
+    weight: &MxuQ4Weight,
+    out: &Buffer,
+    out_stride: usize,
+    out_bias_bf16: Option<&Buffer>,
+    epilogue: MxuEpilogue<'_>,
+) -> Result<(), GpuError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    if weight.group_size != MxuGroupSize::G64 || weight.zero_point {
+        return Err(GpuError::Encode(
+            "encode_q4_matmul_w4a16_mxu requires Q4G64 scale-bias MXU weights".into(),
+        ));
+    }
+    if epilogue.out_signs().is_some() {
+        return Err(GpuError::Encode(
+            "encode_q4_matmul_w4a16_mxu does not support fwht32 epilogues".into(),
+        ));
+    }
+    let out_features = weight.out_features;
+    let out_stride = if out_stride == 0 {
+        out_features
+    } else {
+        out_stride
+    };
+    if in_features == 0
+        || in_features > weight.in_features
+        || !in_features.is_multiple_of(Q4_GROUP)
+        || out_stride < out_features
+    {
+        return Err(GpuError::Encode(format!(
+            "encode_q4_matmul_w4a16_mxu invalid dims: rows={rows}, out={out_features}, out_stride={out_stride}, in={in_features}, weight_in={}",
+            weight.in_features
+        )));
+    }
+    let storage_rows = w4a8_storage_rows(rows);
+    let need_half = rows * in_features * 2;
+    let need_scales = (in_features / Q4_GROUP) * storage_rows * 8;
+    let elem_bytes = if epilogue.is_bf16_out() {
+        size_of::<u16>()
+    } else {
+        size_of::<f32>()
+    };
+    let need_out = ((rows - 1) * out_stride + out_features) * elem_bytes;
+    if x_half.len() < need_half || x_scales.len() < need_scales || out.len() < need_out {
+        return Err(GpuError::Encode(format!(
+            "encode_q4_matmul_w4a16_mxu buffer too small (half {}/{need_half}, scales {}/{need_scales}, out {}/{need_out})",
+            x_half.len(),
+            x_scales.len(),
+            out.len()
+        )));
+    }
+    let spread_k = rows <= 32 && (out_features >= 12288 || in_features >= 12288);
+    let mut flags = if spread_k { MXU_FLAG_SPREAD_K } else { 0u32 };
+    let bias_buf = if let Some(b) = out_bias_bf16 {
+        if b.len() < out_features * 2 {
+            return Err(GpuError::Encode(
+                "encode_q4_matmul_w4a16_mxu bias buffer too small".into(),
+            ));
+        }
+        flags |= 1u32;
+        b
+    } else {
+        out
+    };
+    let use_m16 = rows <= 16;
+    let use_sk8 = use_m16
+        && (in_features >= 8192
+            || out_features.saturating_mul(in_features) >= 5120usize * 12288usize);
+    let (kernel, gx, gy, threads) = if rows > 32 {
+        let k = match epilogue {
+            MxuEpilogue::F32 => Q4_MATMUL_W4A16_MXU_M128_KERNEL,
+            MxuEpilogue::Bf16 => Q4_MATMUL_W4A16_MXU_M128_BF16_KERNEL,
+            MxuEpilogue::AddF32 => Q4_MATMUL_W4A16_MXU_M128_ADD_KERNEL,
+            _ => unreachable!("checked above"),
+        };
+        let col_tiles = out_features.div_ceil(32);
+        let row_tiles = rows.div_ceil(128);
+        let total_tiles = col_tiles * row_tiles;
+        if total_tiles >= 16 {
+            flags |= 16u32 << 8;
+            (k, 16, total_tiles.div_ceil(16), 128)
+        } else {
+            (k, col_tiles, row_tiles, 128)
+        }
+    } else if use_sk8 {
+        let k = match epilogue {
+            MxuEpilogue::F32 => Q4_MATMUL_W4A16_MXU_M16_SK8_KERNEL,
+            MxuEpilogue::Bf16 => Q4_MATMUL_W4A16_MXU_M16_SK8_BF16_KERNEL,
+            MxuEpilogue::AddF32 => Q4_MATMUL_W4A16_MXU_M16_SK8_ADD_KERNEL,
+            _ => unreachable!("checked above"),
+        };
+        (k, out_features.div_ceil(32), rows.div_ceil(16), 256)
+    } else if use_m16 {
+        let k = match epilogue {
+            MxuEpilogue::F32 => Q4_MATMUL_W4A16_MXU_M16_KERNEL,
+            MxuEpilogue::Bf16 => Q4_MATMUL_W4A16_MXU_M16_BF16_KERNEL,
+            MxuEpilogue::AddF32 => Q4_MATMUL_W4A16_MXU_M16_ADD_KERNEL,
+            _ => unreachable!("checked above"),
+        };
+        (k, out_features.div_ceil(32), rows.div_ceil(16), 128)
+    } else {
+        let k = match epilogue {
+            MxuEpilogue::F32 => Q4_MATMUL_W4A16_MXU_M32_KERNEL,
+            MxuEpilogue::Bf16 => Q4_MATMUL_W4A16_MXU_M32_BF16_KERNEL,
+            MxuEpilogue::AddF32 => Q4_MATMUL_W4A16_MXU_M32_ADD_KERNEL,
+            _ => unreachable!("checked above"),
+        };
+        (k, out_features.div_ceil(32), rows.div_ceil(32), 128)
+    };
+    let k_groups_total = weight.in_features / Q4_GROUP;
+    encoder.bind(0, x_half);
+    encoder.bind(1, x_scales);
+    encoder.bind(2, &weight.packed);
+    encoder.bind(3, &weight.meta);
+    encoder.bind(4, out);
+    encoder.bind(5, out);
+    encoder.bind(6, bias_buf);
+    encoder.set_u32x4(
+        7,
+        [
+            rows as u32,
+            out_features as u32,
+            in_features as u32,
+            storage_rows as u32,
+        ],
+    );
+    encoder.set_u32x4(8, [out_stride as u32, k_groups_total as u32, flags, 0]);
+    encoder.dispatch_threadgroups(kernel, gx, gy, threads)
+}
+
+/// Dispatch fused 1-pass `Q4G64` MXU W4A16 `gate + up + SwiGLU -> (out_half, out_scales)` (`rows <= 16`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    intermediate: usize,
+    in_features: usize,
+    x_half: &Buffer,
+    x_scales: &Buffer,
+    gate_up_weight: &MxuQ4Weight,
+    out_half: &Buffer,
+    out_scales: &Buffer,
+    spread_k: bool,
+) -> Result<(), GpuError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    if gate_up_weight.group_size != MxuGroupSize::G64 || gate_up_weight.zero_point {
+        return Err(GpuError::Encode(
+            "encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16 requires Q4G64 scale-bias weights"
+                .into(),
+        ));
+    }
+    if rows > 16
+        || intermediate == 0
+        || !intermediate.is_multiple_of(Q4_GROUP)
+        || gate_up_weight.out_features != intermediate * 2
+        || in_features == 0
+        || in_features > gate_up_weight.in_features
+        || !in_features.is_multiple_of(Q4_GROUP)
+    {
+        return Err(GpuError::Encode(format!(
+            "encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16 invalid dims: rows={rows}, intermediate={intermediate}, in={in_features}, weight_out={}, weight_in={}",
+            gate_up_weight.out_features, gate_up_weight.in_features
+        )));
+    }
+    let storage_rows = w4a8_storage_rows(rows);
+    let need_in_half = rows * in_features * 2;
+    let need_in_scales = (in_features / Q4_GROUP) * storage_rows * 8;
+    let need_out_half = rows * intermediate * 2;
+    let need_out_scales = super::w4a8_scales_bytes(rows, intermediate);
+    if x_half.len() < need_in_half
+        || x_scales.len() < need_in_scales
+        || out_half.len() < need_out_half
+        || out_scales.len() < need_out_scales
+    {
+        return Err(GpuError::Encode(format!(
+            "encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16 buffer too small (in_half {}/{need_in_half}, in_scales {}/{need_in_scales}, out_half {}/{need_out_half}, out_scales {}/{need_out_scales})",
+            x_half.len(),
+            x_scales.len(),
+            out_half.len(),
+            out_scales.len()
+        )));
+    }
+    let k_groups_total = gate_up_weight.in_features / Q4_GROUP;
+    let flags = if spread_k { MXU_FLAG_SPREAD_K } else { 0u32 };
+    encoder.bind(0, x_half);
+    encoder.bind(1, x_scales);
+    encoder.bind(2, &gate_up_weight.packed);
+    encoder.bind(3, &gate_up_weight.meta);
+    encoder.bind(4, out_half);
+    encoder.bind(5, out_scales);
+    encoder.set_u32x4(
+        6,
+        [
+            rows as u32,
+            intermediate as u32,
+            in_features as u32,
+            storage_rows as u32,
+        ],
+    );
+    encoder.set_u32x4(7, [k_groups_total as u32, flags, 0, 0]);
+    encoder.dispatch_threadgroups(
+        Q4_MATMUL_W4A16_MXU_GATE_UP_SWIGLU_F16_M16_SK4_KERNEL,
+        intermediate / Q4_GROUP,
+        rows.div_ceil(16),
+        128,
+    )
+}
+
 /// Dispatch MXU-repacked `Q4G64` or `Q4G32` GEMV (`rows == 1` or tiny row count) over FP32 `x`.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_q4_gemv_mxu(
@@ -2885,17 +3678,37 @@ pub fn encode_q4_gemv_mxu_ext(
 }
 
 /// Query block size (`BQ`) per threadgroup for `attention_prefill_tensor_paged_*`.
-const fn prefill_attn_tensor_bq(_format: crate::kv_pool::KvFormat, _head_dim: usize) -> usize {
-    64
-}
+const PREFILL_ATTN_TENSOR_BQ: usize = 64;
 
 /// Key block size (`BK`) per iteration for `attention_prefill_tensor_paged_*`.
 const PREFILL_ATTN_TENSOR_BK: usize = 32;
 
-/// Threads per threadgroup for `attention_prefill_tensor_paged_*`.
-const fn prefill_attn_tensor_threads(_format: crate::kv_pool::KvFormat, head_dim: usize) -> usize {
-    let slices = if head_dim == 256 { 2 } else { 1 };
-    4 * slices * 32
+/// Threads per threadgroup (`4` query bands * `DepthSlices` * `32`) for `attention_prefill_tensor_paged_*`.
+const fn prefill_attn_tensor_threads(shape: super::AttentionShape) -> usize {
+    if shape.head_dim == 256 {
+        256
+    } else {
+        128
+    }
+}
+
+/// Hardware threadgroup wave capacity on 40-core Apple10 GPUs:
+/// - `Int8` `HD = 256` (`BQ = 64`): `160` TGs (`4` TGs/core at `8.52 KiB` SRAM + `max_threads = 1024`),
+/// - `Bf16` `HD = 256` (`BQ = 64`): `120` TGs (`3` TGs/core at `10.27 KiB` SRAM),
+/// - `HD = 128` (`BQ = 64`): `200` TGs (`5` TGs/core * `4` warps/TG).
+const fn prefill_attn_tensor_wave_tgs(
+    layout: crate::kv_pool::KvPoolLayout,
+    shape: super::AttentionShape,
+) -> usize {
+    if shape.head_dim == 256 {
+        if matches!(layout.format, crate::kv_pool::KvFormat::Int8) {
+            160
+        } else {
+            120
+        }
+    } else {
+        200
+    }
 }
 
 #[repr(C)]
@@ -3010,22 +3823,18 @@ pub fn encode_attention_prefill_tensor_paged_with_scratch(
         )));
     }
     let gqa = shape.qheads / shape.kv_heads;
-    let q_blocks =
-        (shape.tokens * gqa).div_ceil(prefill_attn_tensor_bq(layout.format, shape.head_dim));
-    let total_kv_pad = total_kv.div_ceil(PREFILL_ATTN_TENSOR_BK) * PREFILL_ATTN_TENSOR_BK;
-    let k_scales_bytes =
-        align_up_256(total_kv_pad * shape.kv_heads * size_of::<f32>()).unwrap_or(0);
-    let k_codes_bytes = align_up_256(
-        total_kv_pad
-            .saturating_mul(shape.kv_heads)
-            .saturating_mul(shape.head_dim),
-    )
-    .unwrap_or(0);
+    let q_blocks = (shape.tokens * gqa).div_ceil(PREFILL_ATTN_TENSOR_BQ);
+    let (k_scales_bytes, k_codes_bytes) = prequant_k_workspace_layout(shape);
     let total_ws_bytes = k_scales_bytes.saturating_add(k_codes_bytes);
     let prequant_ws = if layout.format == crate::kv_pool::KvFormat::Bf16 && q_blocks >= 2 {
         k_scratch.filter(|ws| ws.len() >= total_ws_bytes)
     } else {
         None
+    };
+    let kernel = if prequant_ws.is_some() && shape.head_dim == 256 {
+        ATTENTION_PREFILL_TENSOR_PAGED_PREQUANT_HD256_BF16_KERNEL
+    } else {
+        kernel
     };
 
     let mut params = TensorPrefillPagedAttnParams {
@@ -3046,17 +3855,7 @@ pub fn encode_attention_prefill_tensor_paged_with_scratch(
         _pad: if prequant_ws.is_some() { 1 } else { 0 },
     };
     if let Some(ws) = prequant_ws {
-        encoder.bind(0, pool);
-        encoder.bind(1, page_table);
-        encoder.bind_at(2, ws, k_scales_bytes);
-        encoder.bind_at(3, ws, 0);
-        encoder.set_bytes(4, params.as_raw_bytes());
-        encoder.dispatch_threadgroups(
-            ATTENTION_PREFILL_QUANT_K_PAGED_BF16_KERNEL,
-            (total_kv_pad * shape.kv_heads).div_ceil(4),
-            1,
-            128,
-        )?;
+        encode_prequant_k_bf16(encoder, pool, page_table, 0, ws, 0, shape, &params)?;
     } else {
         params._pad = 0;
     }
@@ -3078,7 +3877,1592 @@ pub fn encode_attention_prefill_tensor_paged_with_scratch(
         kernel,
         shape.kv_heads,
         q_blocks,
-        prefill_attn_tensor_threads(layout.format, shape.head_dim),
+        prefill_attn_tensor_threads(shape),
+    )
+}
+
+/// Byte layout `(scales, codes)` of the pre-quantized `K` workspace written by
+/// `attention_prefill_quant_k_paged_bf16`: `f32` per-row scales
+/// `[kv_heads, pad32(total_kv)]` at offset `0`, then `int8_t` codes
+/// `[kv_heads, pad32(total_kv), head_dim]` at offset `scales`, each `256`-byte aligned.
+fn prequant_k_workspace_layout(shape: super::AttentionShape) -> (usize, usize) {
+    let total_kv = shape.offset + shape.tokens;
+    let total_kv_pad = total_kv.div_ceil(PREFILL_ATTN_TENSOR_BK) * PREFILL_ATTN_TENSOR_BK;
+    let k_scales_bytes =
+        align_up_256(total_kv_pad * shape.kv_heads * size_of::<f32>()).unwrap_or(0);
+    let k_codes_bytes = align_up_256(
+        total_kv_pad
+            .saturating_mul(shape.kv_heads)
+            .saturating_mul(shape.head_dim),
+    )
+    .unwrap_or(0);
+    (k_scales_bytes, k_codes_bytes)
+}
+
+/// Encode `attention_prefill_quant_k_paged_bf16` into `ws + ws_byte_offset` using the
+/// [`prequant_k_workspace_layout`] byte layout.
+#[allow(clippy::too_many_arguments)]
+fn encode_prequant_k_bf16(
+    encoder: &Encoder<'_>,
+    pool: &Buffer,
+    page_table: &Buffer,
+    page_table_byte_offset: usize,
+    ws: &Buffer,
+    ws_byte_offset: usize,
+    shape: super::AttentionShape,
+    params: &TensorPrefillPagedAttnParams,
+) -> Result<(), GpuError> {
+    let (k_scales_bytes, _) = prequant_k_workspace_layout(shape);
+    let total_kv = shape.offset + shape.tokens;
+    let total_kv_pad = total_kv.div_ceil(PREFILL_ATTN_TENSOR_BK) * PREFILL_ATTN_TENSOR_BK;
+    encoder.bind(0, pool);
+    encoder.bind_at(1, page_table, page_table_byte_offset);
+    encoder.bind_at(2, ws, ws_byte_offset + k_scales_bytes);
+    encoder.bind_at(3, ws, ws_byte_offset);
+    encoder.set_bytes(4, params.as_raw_bytes());
+    encoder.dispatch_threadgroups(
+        ATTENTION_PREFILL_QUANT_K_PAGED_BF16_KERNEL,
+        (total_kv_pad * shape.kv_heads).div_ceil(4),
+        1,
+        128,
+    )
+}
+
+/// Launch geometry and scratch sizing for Apple10+ Metal 4 Split-KV `INT8`
+/// paged causal tensor FlashAttention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TensorSplitAttnPlan {
+    pub q_blocks: usize,
+    pub splits: usize,
+    pub chunk: usize,
+    pub partial_bytes: usize,
+    pub meta_bytes: usize,
+}
+
+/// Align a Split-KV `partial` or `meta` byte count up to 256 bytes for disjoint
+/// multi-lane scratch sub-allocation.
+pub const fn align_split_scratch_bytes(bytes: usize) -> usize {
+    (bytes + 255) & !255
+}
+
+/// Maximum KV split count supported by the warp-reduced `attention_tensor_split_combine`
+/// fast path (`sh_w[128]`, `4` splits/lane in warp 0).
+pub const MAX_TENSOR_INT8_ATTENTION_SPLITS: usize = 128;
+
+/// Query-band tile height (`BQ = NumBands * 16`) for Apple10+ `INT8` Split-KV
+/// paged tensor FlashAttention (`HD = 256`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TensorSplitQueryTile {
+    /// `NumBands = 2` (`BQ = 32`, `128` threads = `4` warps/TG, `6.39 KiB` SRAM, `2` barriers/page).
+    Bq32,
+    /// `NumBands = 3` (`BQ = 48`, `192` threads = `6` warps/TG, `6.52 KiB` SRAM).
+    Bq48,
+    /// `NumBands = 4` (`BQ = 64`, `256` threads = `8` warps/TG, `8.52 KiB` SRAM).
+    Bq64,
+}
+
+impl TensorSplitQueryTile {
+    pub const fn bq(self) -> usize {
+        match self {
+            Self::Bq32 => 32,
+            Self::Bq48 => 48,
+            Self::Bq64 => 64,
+        }
+    }
+
+    pub const fn threads_hd256(self) -> usize {
+        match self {
+            Self::Bq32 => 128,
+            Self::Bq48 => 192,
+            Self::Bq64 => 256,
+        }
+    }
+
+    /// Physical simultaneous threadgroup wave capacity on 40-core Apple10 (`4` TGs/core = `160` TGs).
+    pub const fn wave_tgs_int8_hd256(self) -> usize {
+        match self {
+            Self::Bq32 => 160,
+            Self::Bq48 => 160,
+            Self::Bq64 => 160,
+        }
+    }
+}
+
+/// Default query tile for Split-KV paged tensor attention:
+/// - `(KvFormat::Int8, HD = 256)`: `Bq32` (`NumBands = 2`, `128` threads = `4` warps/TG).
+/// - `(KvFormat::Bf16, HD = 256)`: `Bq32` for `total_q_rows <= 64` (co-scheduled `qb`
+///   blocks share `bf16` KV in L2/SLC at `452 GB/s` with half the splits/combine cost),
+///   `Bq48` for `65..=96` (`W = 16` at `GQA = 6`: `qb = 2`, `-28.6%` vs `Bq64`), and
+///   `Bq64` above `96`.
+/// - `HD = 128`: `Bq64`.
+const fn default_tensor_split_query_tile(
+    layout: crate::kv_pool::KvPoolLayout,
+    shape: super::AttentionShape,
+) -> TensorSplitQueryTile {
+    if shape.head_dim == 256 {
+        if matches!(layout.format, crate::kv_pool::KvFormat::Int8) {
+            TensorSplitQueryTile::Bq32
+        } else if uses_attention_prefill_tensor_paged_split_prequant(layout, shape) {
+            TensorSplitQueryTile::Bq64
+        } else {
+            let gqa = shape.qheads / shape.kv_heads;
+            let total_q_rows = shape.tokens * gqa;
+            if total_q_rows <= 64 {
+                TensorSplitQueryTile::Bq32
+            } else if total_q_rows <= 96 {
+                TensorSplitQueryTile::Bq48
+            } else {
+                TensorSplitQueryTile::Bq64
+            }
+        }
+    } else {
+        TensorSplitQueryTile::Bq64
+    }
+}
+
+/// Compute the maximum allowable Split-KV split count for `INT8` paged tensor attention
+/// under an explicit caller cap (`<= MAX_TENSOR_INT8_ATTENTION_SPLITS`).
+pub const fn max_splits_for_tensor_int8(
+    shape: super::AttentionShape,
+    max_splits_cap: usize,
+) -> usize {
+    let cap = if max_splits_cap == 0 {
+        1
+    } else if max_splits_cap > MAX_TENSOR_INT8_ATTENTION_SPLITS {
+        MAX_TENSOR_INT8_ATTENTION_SPLITS
+    } else {
+        max_splits_cap
+    };
+    let total_kv = shape.offset + shape.tokens;
+    let min_chunk = 256usize;
+    let max_by_kv = total_kv / min_chunk;
+    let max_by_kv = if max_by_kv == 0 {
+        1
+    } else if max_by_kv > cap {
+        cap
+    } else {
+        max_by_kv
+    };
+    let total_qh = shape.tokens * shape.qheads;
+    let row_partial_bytes = total_qh * shape.head_dim * size_of::<f32>();
+    let row_partial_bytes = if row_partial_bytes == 0 {
+        1
+    } else {
+        row_partial_bytes
+    };
+    let max_by_mem = MAX_TENSOR_SPLIT_PARTIAL_BYTES / row_partial_bytes;
+    let max_by_mem = if max_by_mem == 0 {
+        1
+    } else if max_by_mem > cap {
+        cap
+    } else {
+        max_by_mem
+    };
+    if max_by_kv < max_by_mem {
+        max_by_kv
+    } else {
+        max_by_mem
+    }
+}
+
+const MAX_TENSOR_SPLIT_PARTIAL_BYTES: usize = 72 * 1024 * 1024;
+
+/// Whether `layout` and `shape` satisfy the structural bounds for Apple10+
+/// Metal 4 Split-KV paged causal tensor FlashAttention (`Int8` or `Bf16` KV).
+pub const fn supports_attention_prefill_tensor_paged_split(
+    layout: crate::kv_pool::KvPoolLayout,
+    shape: super::AttentionShape,
+) -> bool {
+    matches!(
+        layout.format,
+        crate::kv_pool::KvFormat::Int8 | crate::kv_pool::KvFormat::Bf16
+    ) && layout.page_size >= PREFILL_ATTN_TENSOR_BK
+        && layout.page_size.is_multiple_of(PREFILL_ATTN_TENSOR_BK)
+        && shape.tokens >= 2
+        && (shape.head_dim == 128 || shape.head_dim == 256)
+        && shape.qheads > 0
+        && shape.kv_heads > 0
+        && shape.qheads.is_multiple_of(shape.kv_heads)
+}
+
+/// Whether `layout` and `shape` satisfy the structural bounds for Apple10+
+/// Metal 4 Split-KV `INT8` paged causal tensor FlashAttention.
+pub const fn supports_attention_prefill_tensor_paged_split_int8(
+    layout: crate::kv_pool::KvPoolLayout,
+    shape: super::AttentionShape,
+) -> bool {
+    matches!(layout.format, crate::kv_pool::KvFormat::Int8)
+        && supports_attention_prefill_tensor_paged_split(layout, shape)
+}
+
+/// Largest row count of the tree-masked Split-KV kernels (`anc_masks[16]`).
+const MAX_SPLIT_TREE_TOKENS: usize = 16;
+
+/// Query rows (`tokens * gqa`) above which `(KvFormat::Bf16, HD = 256)` causal
+/// Split-KV leaves exact `bfloat` `Bq32`/`Bq48` tiles for the `BQ = 64`
+/// pre-quantized `INT8`-`K` kernel.
+const MAX_SPLIT_EXACT_BF16_Q_ROWS: usize = 96;
+
+/// Threadgroup count a pre-quantized `INT8`-`K` Split-KV launch aims for (`4` waves
+/// of `120` resident `256`-thread TGs on 40-core Apple10). More, shorter KV chunks
+/// keep co-scheduled query blocks on the same SLC-resident KV pages; measured flat
+/// to `+3%` between `240` and `960` TGs from `M = 24` to `M = 1024`.
+const SPLIT_PREQUANT_TARGET_TGS: usize = 480;
+
+/// Whether a `(KvFormat::Bf16, HD = 256)` causal Split-KV chunk uses the pre-quantized
+/// `INT8`-`K` + `BF16`-`V` kernel (`attention_prefill_tensor_paged_split_prequant_hd256_bf16`):
+/// more than `16` rows (tree-masked verify stays exact `bfloat`) and more than `96` query
+/// rows. Such plans reserve the `K` workspace at the tail of the partial scratch
+/// ([`TensorSplitAttnPlan::partial_bytes`]).
+pub const fn uses_attention_prefill_tensor_paged_split_prequant(
+    layout: crate::kv_pool::KvPoolLayout,
+    shape: super::AttentionShape,
+) -> bool {
+    matches!(layout.format, crate::kv_pool::KvFormat::Bf16)
+        && shape.head_dim == 256
+        && shape.tokens > MAX_SPLIT_TREE_TOKENS
+        && supports_attention_prefill_tensor_paged_split(layout, shape)
+        && shape.tokens * (shape.qheads / shape.kv_heads) > MAX_SPLIT_EXACT_BF16_Q_ROWS
+}
+
+/// Whether `shape` should route to Split-KV paged tensor attention (`Int8` or
+/// `Bf16` KV) instead of single-split prefill (`splits == 1`) or
+/// `attention_multirow_paged`.
+///
+/// Activates in two regimes:
+/// 1. `(total_kv >= 2048 || (shape.tokens <= 64 && shape.offset >= 1024))` when
+///    the unsplit grid has fewer than one full Apple10 wave (`base_tgs < wave_tgs`,
+///    covering speculative verify `W = 2..16`, short `>= 1K` cached deltas `M <= 64`,
+///    and medium long-KV delta chunks `M <= 256`).
+/// 2. Long-prefix delta/cold chunks (`offset >= 16_384`) when `base_tgs < 3 * wave_tgs`
+///    suffers wave-quantization tail under-occupancy (`< 90%` wave utilization, e.g.
+///    `M = 512` at `80%` unsplit wave utilization), while leaving `M >= 1024` and
+///    short-context `0..16K` `M >= 512` chunks completely unsplit.
+///    `(KvFormat::Bf16, HD = 256)` pre-quantized chunks instead split whenever
+///    `offset >= 16_384` and the partial scratch cap admits `>= 2` splits: SLC-coherent
+///    `qb`-inner KV chunks beat the unsplit kernel at `M = 512..1024`.
+pub const fn uses_attention_prefill_tensor_paged_split(
+    layout: crate::kv_pool::KvPoolLayout,
+    shape: super::AttentionShape,
+) -> bool {
+    if !supports_attention_prefill_tensor_paged_split(layout, shape) {
+        return false;
+    }
+    let total_kv = shape.offset + shape.tokens;
+    let gqa = shape.qheads / shape.kv_heads;
+    let tile = default_tensor_split_query_tile(layout, shape);
+    let bq = tile.bq();
+    let q_blocks = (shape.tokens * gqa).div_ceil(bq);
+    let base_tgs = shape.kv_heads * q_blocks;
+    let wave_tgs = prefill_attn_tensor_wave_tgs(layout, shape);
+    let short_delta_eligible = shape.tokens <= 64 && shape.offset >= 1024;
+    if (total_kv >= 2048 || short_delta_eligible) && base_tgs < wave_tgs {
+        return true;
+    }
+    if uses_attention_prefill_tensor_paged_split_prequant(layout, shape) {
+        return shape.offset >= 16_384
+            && max_splits_for_tensor_int8(shape, MAX_TENSOR_INT8_ATTENTION_SPLITS) >= 2;
+    }
+    let unsplit_waves = base_tgs.div_ceil(wave_tgs);
+    let tail_split_max_tgs = wave_tgs * 3;
+    shape.offset >= 16_384
+        && base_tgs < tail_split_max_tgs
+        && base_tgs * 10 < unsplit_waves * wave_tgs * 9
+}
+
+/// Whether `shape` should route to Split-KV `INT8` paged tensor attention.
+pub const fn uses_attention_prefill_tensor_paged_split_int8(
+    layout: crate::kv_pool::KvPoolLayout,
+    shape: super::AttentionShape,
+) -> bool {
+    supports_attention_prefill_tensor_paged_split_int8(layout, shape)
+        && uses_attention_prefill_tensor_paged_split(layout, shape)
+}
+
+/// Compute wave-aligned Split-KV launch geometry and scratch sizes for
+/// [`encode_attention_prefill_tensor_paged_split_at`].
+pub fn tensor_split_attn_plan(
+    layout: crate::kv_pool::KvPoolLayout,
+    shape: super::AttentionShape,
+) -> Result<TensorSplitAttnPlan, GpuError> {
+    let tile = default_tensor_split_query_tile(layout, shape);
+    let default_cap = if shape.head_dim == 256 {
+        MAX_TENSOR_INT8_ATTENTION_SPLITS
+    } else {
+        32usize
+    };
+    tensor_split_attn_plan_with_options(layout, shape, tile, default_cap)
+}
+
+/// Compute wave-aligned Split-KV launch geometry for an explicit query tile (`Bq32`/`Bq48`/`Bq64`)
+/// and split-count cap (`<= MAX_TENSOR_INT8_ATTENTION_SPLITS`).
+pub fn tensor_split_attn_plan_with_options(
+    layout: crate::kv_pool::KvPoolLayout,
+    shape: super::AttentionShape,
+    tile: TensorSplitQueryTile,
+    max_splits_cap: usize,
+) -> Result<TensorSplitAttnPlan, GpuError> {
+    if !supports_attention_prefill_tensor_paged_split(layout, shape) {
+        return Err(GpuError::Encode(format!(
+            "unsupported split tensor paged attention shape: tokens={} qheads={} kv_heads={} head_dim={} page_size={} format={:?}",
+            shape.tokens,
+            shape.qheads,
+            shape.kv_heads,
+            shape.head_dim,
+            layout.page_size,
+            layout.format
+        )));
+    }
+    let is_int8_hd256 =
+        matches!(layout.format, crate::kv_pool::KvFormat::Int8) && shape.head_dim == 256;
+    let is_bf16_hd256 =
+        matches!(layout.format, crate::kv_pool::KvFormat::Bf16) && shape.head_dim == 256;
+    let prequant = uses_attention_prefill_tensor_paged_split_prequant(layout, shape);
+    let eff_tile = if shape.head_dim == 256 && !prequant {
+        tile
+    } else {
+        TensorSplitQueryTile::Bq64
+    };
+    let gqa = shape.qheads / shape.kv_heads;
+    let bq = eff_tile.bq();
+    let total_q_rows = shape.tokens * gqa;
+    let q_blocks = total_q_rows.div_ceil(bq);
+    let total_kv = shape.offset + shape.tokens;
+    let base_tgs = (shape.kv_heads * q_blocks).max(1);
+    let wave_tgs = if is_int8_hd256 {
+        let phys_wave = eff_tile.wave_tgs_int8_hd256();
+        if matches!(eff_tile, TensorSplitQueryTile::Bq32) && base_tgs < phys_wave {
+            let tail_q_rows = total_q_rows.saturating_sub(q_blocks.saturating_sub(1) * bq);
+            if q_blocks >= 2 && tail_q_rows <= 16 {
+                // Tail `q_block` has 1 dead band (`50%` compute duration), vacating
+                // `(1 / q_blocks)` of TG slots mid-wave so up to `200` TGs complete in 1 wave.
+                200
+            } else if !phys_wave.is_multiple_of(base_tgs) && base_tgs < 24 {
+                // Non-divisible `base_tgs` (`12` at `M = 16, GQA = 6`): `192` TGs (`16` splits)
+                // outperforms `156` TGs (`13` splits) via shorter per-split scan + uncongested tail.
+                192
+            } else {
+                phys_wave
+            }
+        } else {
+            phys_wave
+        }
+    } else if is_bf16_hd256 {
+        // Apple10 allocates 64 KiB TG SRAM per core across resident TGs, so `9.1–10.3 KiB`
+        // `bf16` Split-KV TGs fit 4 TGs/core (`160` TGs/wave) across `Bq32`, `Bq48`, and `Bq64`.
+        160
+    } else {
+        prefill_attn_tensor_wave_tgs(layout, shape)
+    };
+    let splits_cap = max_splits_cap.clamp(1, MAX_TENSOR_INT8_ATTENTION_SPLITS);
+    let max_splits = max_splits_for_tensor_int8(shape, splits_cap);
+    let total_qh = shape.tokens * shape.qheads;
+
+    let mut best_chunk = total_kv.max(1).div_ceil(PREFILL_ATTN_TENSOR_BK) * PREFILL_ATTN_TENSOR_BK;
+    let mut best_splits = 1usize;
+    let mut best_score = u64::MAX;
+
+    let want_two_waves =
+        shape.head_dim != 256 && total_kv >= 8_192 && base_tgs * max_splits >= wave_tgs * 2;
+    if prequant {
+        let cand = SPLIT_PREQUANT_TARGET_TGS
+            .div_ceil(base_tgs)
+            .clamp(1, max_splits);
+        best_chunk = total_kv
+            .div_ceil(cand)
+            .max(1)
+            .div_ceil(PREFILL_ATTN_TENSOR_BK)
+            * PREFILL_ATTN_TENSOR_BK;
+        best_splits = total_kv.div_ceil(best_chunk).max(1);
+    }
+    for cand in (1..=max_splits).filter(|_| !prequant) {
+        let chunk_c = total_kv
+            .div_ceil(cand)
+            .max(1)
+            .div_ceil(PREFILL_ATTN_TENSOR_BK)
+            * PREFILL_ATTN_TENSOR_BK;
+        let eff_s = total_kv.div_ceil(chunk_c).max(1);
+        if eff_s > max_splits {
+            continue;
+        }
+        let tgs = base_tgs * eff_s;
+        let waves = tgs.div_ceil(wave_tgs).max(1);
+        let wave_cost_ppm = ((waves as u64) * 1_000_000) / (eff_s as u64);
+        let single_wave_jitter_ppm = if want_two_waves && tgs < wave_tgs * 2 {
+            15_000u64
+        } else {
+            0u64
+        };
+        let combine_cost_ppm = ((base_tgs as u64) * (eff_s as u64) * 2_000) / (wave_tgs as u64);
+        let score = wave_cost_ppm + single_wave_jitter_ppm + combine_cost_ppm;
+        if score < best_score || (score == best_score && eff_s < best_splits) {
+            best_score = score;
+            best_splits = eff_s;
+            best_chunk = chunk_c;
+        }
+    }
+
+    let splits = best_splits;
+    let chunk = best_chunk;
+    let core_partial_bytes = splits * total_qh * shape.head_dim * size_of::<f32>();
+    let partial_bytes = if prequant {
+        let (k_scales_bytes, k_codes_bytes) = prequant_k_workspace_layout(shape);
+        align_split_scratch_bytes(core_partial_bytes) + k_scales_bytes + k_codes_bytes
+    } else {
+        core_partial_bytes
+    };
+    let meta_bytes = splits * total_qh * 2 * size_of::<f32>();
+    Ok(TensorSplitAttnPlan {
+        q_blocks,
+        splits,
+        chunk,
+        partial_bytes,
+        meta_bytes,
+    })
+}
+
+/// Build an explicit fixed-split-count plan for `INT8` `HD = 256` Split-KV attention
+/// (`splits` in `1..=MAX_TENSOR_INT8_ATTENTION_SPLITS`).
+pub fn tensor_split_attn_plan_fixed_splits(
+    layout: crate::kv_pool::KvPoolLayout,
+    shape: super::AttentionShape,
+    tile: TensorSplitQueryTile,
+    requested_splits: usize,
+) -> Result<TensorSplitAttnPlan, GpuError> {
+    if !supports_attention_prefill_tensor_paged_split_int8(layout, shape) || shape.head_dim != 256 {
+        return Err(GpuError::Encode(
+            "fixed-split tiled tensor attention requires Int8 HD=256".into(),
+        ));
+    }
+    let gqa = shape.qheads / shape.kv_heads;
+    let q_blocks = (shape.tokens * gqa).div_ceil(tile.bq());
+    let total_kv = shape.offset + shape.tokens;
+    let capped = requested_splits.clamp(1, MAX_TENSOR_INT8_ATTENTION_SPLITS);
+    let chunk = total_kv
+        .div_ceil(capped)
+        .max(1)
+        .div_ceil(PREFILL_ATTN_TENSOR_BK)
+        * PREFILL_ATTN_TENSOR_BK;
+    let splits = total_kv.div_ceil(chunk).max(1);
+    let total_qh = shape.tokens * shape.qheads;
+    Ok(TensorSplitAttnPlan {
+        q_blocks,
+        splits,
+        chunk,
+        partial_bytes: splits * total_qh * shape.head_dim * size_of::<f32>(),
+        meta_bytes: splits * total_qh * 2 * size_of::<f32>(),
+    })
+}
+
+/// Encode `INT8` `HD = 256` Split-KV attention (causal or tree-masked) with an explicit
+/// `TensorSplitQueryTile` and precomputed `TensorSplitAttnPlan`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attention_prefill_tensor_paged_split_int8_tiled(
+    encoder: &Encoder<'_>,
+    layout: crate::kv_pool::KvPoolLayout,
+    attn_layer: usize,
+    shape: super::AttentionShape,
+    tile: TensorSplitQueryTile,
+    plan: TensorSplitAttnPlan,
+    anc_masks: Option<&[u32]>,
+    q: &Buffer,
+    pool: &Buffer,
+    page_table: &Buffer,
+    partial: &Buffer,
+    meta: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    if !encoder.supports_w4a8_mxu()
+        || !supports_attention_prefill_tensor_paged_split_int8(layout, shape)
+        || shape.head_dim != 256
+    {
+        return Err(GpuError::Encode(
+            "tiled split int8 tensor attention requires Apple10+ Int8 HD=256".into(),
+        ));
+    }
+    let need_q = shape.tokens * shape.qheads * shape.head_dim * size_of::<f32>();
+    let total_kv = shape.offset + shape.tokens;
+    let need_pages = total_kv.div_ceil(layout.page_size) * size_of::<u32>();
+    if q.len() < need_q
+        || page_table.len() < need_pages
+        || partial.len() < plan.partial_bytes
+        || meta.len() < plan.meta_bytes
+        || out.len() < need_q
+    {
+        return Err(GpuError::Encode(
+            "tiled split int8 tensor attention buffer too small".into(),
+        ));
+    }
+    let params = TensorPrefillPagedAttnParams {
+        slot_bytes: layout.slot_bytes() as u64,
+        k_offset: layout.k_offset(attn_layer),
+        k_scale_offset: layout.k_scale_offset(attn_layer),
+        v_offset: layout.v_offset(attn_layer),
+        v_scale_offset: layout.v_scale_offset(attn_layer),
+        page_size: layout.page_size as u32,
+        tokens: shape.tokens as u32,
+        qheads: shape.qheads as u32,
+        kheads: shape.kv_heads as u32,
+        head_dim: shape.head_dim as u32,
+        offset: shape.offset as u32,
+        splits: plan.splits as u32,
+        chunk: plan.chunk as u32,
+        scale: shape.scale,
+        _pad: 0,
+    };
+    let kernel = match (tile, anc_masks.is_some()) {
+        (TensorSplitQueryTile::Bq32, false) => {
+            ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ32_HD256_INT8_KERNEL
+        }
+        (TensorSplitQueryTile::Bq48, false) => {
+            ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ48_HD256_INT8_KERNEL
+        }
+        (TensorSplitQueryTile::Bq64, false) => {
+            ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD256_INT8_KERNEL
+        }
+        (TensorSplitQueryTile::Bq32, true) => {
+            ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_BQ32_HD256_INT8_KERNEL
+        }
+        (TensorSplitQueryTile::Bq48, true) => {
+            ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_BQ48_HD256_INT8_KERNEL
+        }
+        (TensorSplitQueryTile::Bq64, true) => {
+            ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_HD256_INT8_KERNEL
+        }
+    };
+    encoder.bind(0, q);
+    encoder.bind(1, pool);
+    encoder.bind(2, page_table);
+    encoder.bind(3, partial);
+    encoder.bind(4, meta);
+    encoder.set_bytes(5, params.as_raw_bytes());
+    if let Some(masks) = anc_masks {
+        if masks.len() != shape.tokens || shape.tokens > super::TREE_ATTN_MAX_WIDTH {
+            return Err(GpuError::Encode(
+                "tiled split tree attention invalid anc_masks".into(),
+            ));
+        }
+        let mut masks_arr = [0u32; super::TREE_ATTN_MAX_WIDTH];
+        masks_arr[..masks.len()].copy_from_slice(masks);
+        let mut mask_bytes = [0u8; super::TREE_ATTN_MAX_WIDTH * size_of::<u32>()];
+        for (i, &word) in masks_arr.iter().enumerate() {
+            mask_bytes[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
+        }
+        encoder.set_bytes(6, &mask_bytes);
+    }
+    encoder.dispatch_threadgroups(
+        kernel,
+        shape.kv_heads,
+        plan.q_blocks * plan.splits,
+        tile.threads_hd256(),
+    )?;
+    encode_attention_tensor_split_combine_at(
+        encoder, layout, attn_layer, shape, plan, partial, 0, meta, 0, out, 0,
+    )
+}
+
+/// Encode ONLY the Split-KV partial scan stage of [`encode_attention_prefill_tensor_paged_split_at`]
+/// into `(partial + partial_byte_offset, meta + meta_byte_offset)` so multi-lane callers can issue
+/// all lanes' Split-KV scans back-to-back without buffer-hazard barriers before combining.
+/// Supports both `Int8` and `Bf16` paged KV pools.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attention_prefill_tensor_paged_split_stage_at(
+    encoder: &Encoder<'_>,
+    layout: crate::kv_pool::KvPoolLayout,
+    attn_layer: usize,
+    shape: super::AttentionShape,
+    q: &Buffer,
+    q_byte_offset: usize,
+    pool: &Buffer,
+    page_table: &Buffer,
+    page_table_byte_offset: usize,
+    partial: &Buffer,
+    partial_byte_offset: usize,
+    meta: &Buffer,
+    meta_byte_offset: usize,
+) -> Result<TensorSplitAttnPlan, GpuError> {
+    if !encoder.supports_w4a8_mxu() {
+        return Err(GpuError::Encode(
+            "split tensor paged attention requires Apple10+ Metal 4 MXU".to_string(),
+        ));
+    }
+    let plan = tensor_split_attn_plan(layout, shape)?;
+    let prequant = uses_attention_prefill_tensor_paged_split_prequant(layout, shape);
+    encode_split_stage_with_plan(
+        encoder,
+        layout,
+        attn_layer,
+        shape,
+        plan,
+        prequant,
+        q,
+        q_byte_offset,
+        pool,
+        page_table,
+        page_table_byte_offset,
+        partial,
+        partial_byte_offset,
+        meta,
+        meta_byte_offset,
+    )?;
+    Ok(plan)
+}
+
+/// Encode the causal Split-KV scan for an explicit `plan`. `prequant` selects the
+/// `(KvFormat::Bf16, HD = 256)` pre-quantized `INT8`-`K` kernel, which first writes the `K`
+/// workspace at `partial + partial_byte_offset + align_split_scratch_bytes(core partial)`.
+#[allow(clippy::too_many_arguments)]
+fn encode_split_stage_with_plan(
+    encoder: &Encoder<'_>,
+    layout: crate::kv_pool::KvPoolLayout,
+    attn_layer: usize,
+    shape: super::AttentionShape,
+    plan: TensorSplitAttnPlan,
+    prequant: bool,
+    q: &Buffer,
+    q_byte_offset: usize,
+    pool: &Buffer,
+    page_table: &Buffer,
+    page_table_byte_offset: usize,
+    partial: &Buffer,
+    partial_byte_offset: usize,
+    meta: &Buffer,
+    meta_byte_offset: usize,
+) -> Result<(), GpuError> {
+    let tile = default_tensor_split_query_tile(layout, shape);
+    let (kernel, threads) = match (layout.format, shape.head_dim, tile) {
+        (crate::kv_pool::KvFormat::Bf16, 256, _) if prequant => (
+            ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_PREQUANT_HD256_BF16_KERNEL,
+            TensorSplitQueryTile::Bq64.threads_hd256(),
+        ),
+        (crate::kv_pool::KvFormat::Int8, 128, _) => (
+            ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD128_INT8_KERNEL,
+            prefill_attn_tensor_threads(shape),
+        ),
+        (crate::kv_pool::KvFormat::Int8, 256, TensorSplitQueryTile::Bq32) => (
+            ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ32_HD256_INT8_KERNEL,
+            tile.threads_hd256(),
+        ),
+        (crate::kv_pool::KvFormat::Int8, 256, TensorSplitQueryTile::Bq48) => (
+            ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ48_HD256_INT8_KERNEL,
+            tile.threads_hd256(),
+        ),
+        (crate::kv_pool::KvFormat::Int8, 256, TensorSplitQueryTile::Bq64) => (
+            ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD256_INT8_KERNEL,
+            tile.threads_hd256(),
+        ),
+        (crate::kv_pool::KvFormat::Bf16, 128, _) => (
+            ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD128_BF16_KERNEL,
+            prefill_attn_tensor_threads(shape),
+        ),
+        (crate::kv_pool::KvFormat::Bf16, 256, TensorSplitQueryTile::Bq32) => (
+            ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ32_HD256_BF16_KERNEL,
+            tile.threads_hd256(),
+        ),
+        (crate::kv_pool::KvFormat::Bf16, 256, TensorSplitQueryTile::Bq48) => (
+            ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ48_HD256_BF16_KERNEL,
+            tile.threads_hd256(),
+        ),
+        (crate::kv_pool::KvFormat::Bf16, 256, TensorSplitQueryTile::Bq64) => (
+            ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD256_BF16_KERNEL,
+            tile.threads_hd256(),
+        ),
+        _ => {
+            return Err(GpuError::Encode(format!(
+                "unsupported split tensor paged attention head_dim={} format={:?}",
+                shape.head_dim, layout.format
+            )))
+        }
+    };
+    let need_q = shape.tokens * shape.qheads * shape.head_dim * size_of::<f32>();
+    let total_kv = shape.offset + shape.tokens;
+    let need_pages = total_kv.div_ceil(layout.page_size) * size_of::<u32>();
+    if !partial_byte_offset.is_multiple_of(16)
+        || !meta_byte_offset.is_multiple_of(16)
+        || q_byte_offset + need_q > q.len()
+        || page_table_byte_offset + need_pages > page_table.len()
+        || partial_byte_offset + plan.partial_bytes > partial.len()
+        || meta_byte_offset + plan.meta_bytes > meta.len()
+    {
+        return Err(GpuError::Encode(format!(
+            "split int8 tensor paged attention buffer too small (q {}+{need_q}/{}, pt {}+{need_pages}/{}, partial {}+{}/{}, meta {}+{}/{})",
+            q_byte_offset,
+            q.len(),
+            page_table_byte_offset,
+            page_table.len(),
+            partial_byte_offset,
+            plan.partial_bytes,
+            partial.len(),
+            meta_byte_offset,
+            plan.meta_bytes,
+            meta.len(),
+        )));
+    }
+    let params = TensorPrefillPagedAttnParams {
+        slot_bytes: layout.slot_bytes() as u64,
+        k_offset: layout.k_offset(attn_layer),
+        k_scale_offset: layout.k_scale_offset(attn_layer),
+        v_offset: layout.v_offset(attn_layer),
+        v_scale_offset: layout.v_scale_offset(attn_layer),
+        page_size: layout.page_size as u32,
+        tokens: shape.tokens as u32,
+        qheads: shape.qheads as u32,
+        kheads: shape.kv_heads as u32,
+        head_dim: shape.head_dim as u32,
+        offset: shape.offset as u32,
+        splits: plan.splits as u32,
+        chunk: plan.chunk as u32,
+        scale: shape.scale,
+        _pad: 0,
+    };
+    let ws_byte_offset = partial_byte_offset
+        + align_split_scratch_bytes(
+            plan.splits * shape.tokens * shape.qheads * shape.head_dim * size_of::<f32>(),
+        );
+    if prequant {
+        let (k_scales_bytes, k_codes_bytes) = prequant_k_workspace_layout(shape);
+        if ws_byte_offset + k_scales_bytes + k_codes_bytes
+            > partial_byte_offset + plan.partial_bytes
+        {
+            return Err(GpuError::Encode(format!(
+                "split prequant attention plan reserves {} partial bytes, below the K workspace end {}",
+                plan.partial_bytes,
+                ws_byte_offset - partial_byte_offset + k_scales_bytes + k_codes_bytes
+            )));
+        }
+        encode_prequant_k_bf16(
+            encoder,
+            pool,
+            page_table,
+            page_table_byte_offset,
+            partial,
+            ws_byte_offset,
+            shape,
+            &params,
+        )?;
+    }
+    encoder.bind_at(0, q, q_byte_offset);
+    encoder.bind(1, pool);
+    encoder.bind_at(2, page_table, page_table_byte_offset);
+    encoder.bind_at(3, partial, partial_byte_offset);
+    encoder.bind_at(4, meta, meta_byte_offset);
+    encoder.set_bytes(5, params.as_raw_bytes());
+    if prequant {
+        let (k_scales_bytes, _) = prequant_k_workspace_layout(shape);
+        encoder.bind_at(6, partial, ws_byte_offset + k_scales_bytes);
+        encoder.bind_at(7, partial, ws_byte_offset);
+    }
+    encoder.dispatch_threadgroups(kernel, shape.kv_heads, plan.q_blocks * plan.splits, threads)
+}
+
+/// Encode ONLY the online base-2 softmax combine stage from `(partial + partial_byte_offset,
+/// meta + meta_byte_offset)` into `out + out_byte_offset`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attention_tensor_split_combine_at(
+    encoder: &Encoder<'_>,
+    layout: crate::kv_pool::KvPoolLayout,
+    attn_layer: usize,
+    shape: super::AttentionShape,
+    plan: TensorSplitAttnPlan,
+    partial: &Buffer,
+    partial_byte_offset: usize,
+    meta: &Buffer,
+    meta_byte_offset: usize,
+    out: &Buffer,
+    out_byte_offset: usize,
+) -> Result<(), GpuError> {
+    let need_out = shape.tokens * shape.qheads * shape.head_dim * size_of::<f32>();
+    if !partial_byte_offset.is_multiple_of(16)
+        || !meta_byte_offset.is_multiple_of(16)
+        || partial_byte_offset + plan.partial_bytes > partial.len()
+        || meta_byte_offset + plan.meta_bytes > meta.len()
+        || out_byte_offset + need_out > out.len()
+    {
+        return Err(GpuError::Encode(format!(
+            "split int8 combine buffer too small (out {}+{need_out}/{}, partial {}+{}/{}, meta {}+{}/{})",
+            out_byte_offset,
+            out.len(),
+            partial_byte_offset,
+            plan.partial_bytes,
+            partial.len(),
+            meta_byte_offset,
+            plan.meta_bytes,
+            meta.len(),
+        )));
+    }
+    let params = TensorPrefillPagedAttnParams {
+        slot_bytes: layout.slot_bytes() as u64,
+        k_offset: layout.k_offset(attn_layer),
+        k_scale_offset: layout.k_scale_offset(attn_layer),
+        v_offset: layout.v_offset(attn_layer),
+        v_scale_offset: layout.v_scale_offset(attn_layer),
+        page_size: layout.page_size as u32,
+        tokens: shape.tokens as u32,
+        qheads: shape.qheads as u32,
+        kheads: shape.kv_heads as u32,
+        head_dim: shape.head_dim as u32,
+        offset: shape.offset as u32,
+        splits: plan.splits as u32,
+        chunk: plan.chunk as u32,
+        scale: shape.scale,
+        _pad: 0,
+    };
+    encoder.bind_at(0, partial, partial_byte_offset);
+    encoder.bind_at(1, meta, meta_byte_offset);
+    encoder.bind_at(2, out, out_byte_offset);
+    encoder.set_bytes(3, params.as_raw_bytes());
+    encoder.dispatch_threadgroups(
+        ATTENTION_TENSOR_SPLIT_COMBINE_KERNEL,
+        shape.tokens * shape.qheads,
+        1,
+        shape.head_dim,
+    )
+}
+
+/// `Int8`-only compatibility alias for [`encode_attention_prefill_tensor_paged_split_stage_at`].
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attention_prefill_tensor_paged_split_int8_stage_at(
+    encoder: &Encoder<'_>,
+    layout: crate::kv_pool::KvPoolLayout,
+    attn_layer: usize,
+    shape: super::AttentionShape,
+    q: &Buffer,
+    q_byte_offset: usize,
+    pool: &Buffer,
+    page_table: &Buffer,
+    page_table_byte_offset: usize,
+    partial: &Buffer,
+    partial_byte_offset: usize,
+    meta: &Buffer,
+    meta_byte_offset: usize,
+) -> Result<TensorSplitAttnPlan, GpuError> {
+    if !supports_attention_prefill_tensor_paged_split_int8(layout, shape) {
+        return Err(GpuError::Encode(format!(
+            "unsupported split int8 tensor paged attention format={:?}",
+            layout.format
+        )));
+    }
+    encode_attention_prefill_tensor_paged_split_stage_at(
+        encoder,
+        layout,
+        attn_layer,
+        shape,
+        q,
+        q_byte_offset,
+        pool,
+        page_table,
+        page_table_byte_offset,
+        partial,
+        partial_byte_offset,
+        meta,
+        meta_byte_offset,
+    )
+}
+
+/// Encode Apple10+ Metal 4 Split-KV paged causal tensor FlashAttention (`Int8` or
+/// `Bf16` KV) plus online base-2 softmax combine into `out`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attention_prefill_tensor_paged_split(
+    encoder: &Encoder<'_>,
+    layout: crate::kv_pool::KvPoolLayout,
+    attn_layer: usize,
+    shape: super::AttentionShape,
+    q: &Buffer,
+    pool: &Buffer,
+    page_table: &Buffer,
+    partial: &Buffer,
+    meta: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    encode_attention_prefill_tensor_paged_split_at(
+        encoder, layout, attn_layer, shape, q, 0, pool, page_table, 0, partial, meta, out, 0,
+    )
+}
+
+/// Byte-offset variant of [`encode_attention_prefill_tensor_paged_split`]
+/// for multi-lane batched Q/out/page-table slices without extra buffer views.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attention_prefill_tensor_paged_split_at(
+    encoder: &Encoder<'_>,
+    layout: crate::kv_pool::KvPoolLayout,
+    attn_layer: usize,
+    shape: super::AttentionShape,
+    q: &Buffer,
+    q_byte_offset: usize,
+    pool: &Buffer,
+    page_table: &Buffer,
+    page_table_byte_offset: usize,
+    partial: &Buffer,
+    meta: &Buffer,
+    out: &Buffer,
+    out_byte_offset: usize,
+) -> Result<(), GpuError> {
+    let need_out = shape.tokens * shape.qheads * shape.head_dim * size_of::<f32>();
+    if out_byte_offset + need_out > out.len() {
+        return Err(GpuError::Encode(format!(
+            "split tensor paged attention out buffer too small ({}+{need_out}/{})",
+            out_byte_offset,
+            out.len()
+        )));
+    }
+    let plan = encode_attention_prefill_tensor_paged_split_stage_at(
+        encoder,
+        layout,
+        attn_layer,
+        shape,
+        q,
+        q_byte_offset,
+        pool,
+        page_table,
+        page_table_byte_offset,
+        partial,
+        0,
+        meta,
+        0,
+    )?;
+    encode_attention_tensor_split_combine_at(
+        encoder,
+        layout,
+        attn_layer,
+        shape,
+        plan,
+        partial,
+        0,
+        meta,
+        0,
+        out,
+        out_byte_offset,
+    )
+}
+
+/// Encode Apple10+ Metal 4 Split-KV `INT8` paged causal tensor FlashAttention
+/// plus online base-2 softmax combine into `out`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attention_prefill_tensor_paged_split_int8(
+    encoder: &Encoder<'_>,
+    layout: crate::kv_pool::KvPoolLayout,
+    attn_layer: usize,
+    shape: super::AttentionShape,
+    q: &Buffer,
+    pool: &Buffer,
+    page_table: &Buffer,
+    partial: &Buffer,
+    meta: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    encode_attention_prefill_tensor_paged_split_int8_at(
+        encoder, layout, attn_layer, shape, q, 0, pool, page_table, 0, partial, meta, out, 0,
+    )
+}
+
+/// Byte-offset variant of [`encode_attention_prefill_tensor_paged_split_int8`]
+/// for multi-lane batched Q/out/page-table slices without extra buffer views.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attention_prefill_tensor_paged_split_int8_at(
+    encoder: &Encoder<'_>,
+    layout: crate::kv_pool::KvPoolLayout,
+    attn_layer: usize,
+    shape: super::AttentionShape,
+    q: &Buffer,
+    q_byte_offset: usize,
+    pool: &Buffer,
+    page_table: &Buffer,
+    page_table_byte_offset: usize,
+    partial: &Buffer,
+    meta: &Buffer,
+    out: &Buffer,
+    out_byte_offset: usize,
+) -> Result<(), GpuError> {
+    if !supports_attention_prefill_tensor_paged_split_int8(layout, shape) {
+        return Err(GpuError::Encode(format!(
+            "unsupported split int8 tensor paged attention format={:?}",
+            layout.format
+        )));
+    }
+    encode_attention_prefill_tensor_paged_split_at(
+        encoder,
+        layout,
+        attn_layer,
+        shape,
+        q,
+        q_byte_offset,
+        pool,
+        page_table,
+        page_table_byte_offset,
+        partial,
+        meta,
+        out,
+        out_byte_offset,
+    )
+}
+
+/// Whether `layout` and `shape` satisfy the structural bounds for Apple10+
+/// Metal 4 Split-KV paged tree-masked tensor FlashAttention (`Int8` or `Bf16` KV).
+pub const fn supports_attention_prefill_tensor_paged_split_tree(
+    layout: crate::kv_pool::KvPoolLayout,
+    shape: super::AttentionShape,
+) -> bool {
+    supports_attention_prefill_tensor_paged_split(layout, shape)
+        && shape.tokens <= super::TREE_ATTN_MAX_WIDTH
+}
+
+/// Whether `shape` should route speculative tree verify (`anc_masks`) to
+/// Split-KV paged tensor attention (`Int8` or `Bf16` KV) instead of unsplit
+/// `attention_multirow_paged_tree`.
+pub const fn uses_attention_prefill_tensor_paged_split_tree(
+    layout: crate::kv_pool::KvPoolLayout,
+    shape: super::AttentionShape,
+) -> bool {
+    supports_attention_prefill_tensor_paged_split_tree(layout, shape)
+        && uses_attention_prefill_tensor_paged_split(layout, shape)
+}
+
+/// Whether `layout` and `shape` satisfy the structural bounds for Apple10+
+/// Metal 4 Split-KV `INT8` paged tree-masked tensor FlashAttention.
+pub const fn supports_attention_prefill_tensor_paged_split_tree_int8(
+    layout: crate::kv_pool::KvPoolLayout,
+    shape: super::AttentionShape,
+) -> bool {
+    supports_attention_prefill_tensor_paged_split_int8(layout, shape)
+        && shape.tokens <= super::TREE_ATTN_MAX_WIDTH
+}
+
+/// Whether `shape` should route speculative tree verify (`anc_masks`) to
+/// Split-KV `INT8` paged tensor attention instead of unsplit
+/// `attention_multirow_paged_tree`.
+pub const fn uses_attention_prefill_tensor_paged_split_tree_int8(
+    layout: crate::kv_pool::KvPoolLayout,
+    shape: super::AttentionShape,
+) -> bool {
+    supports_attention_prefill_tensor_paged_split_tree_int8(layout, shape)
+        && uses_attention_prefill_tensor_paged_split_int8(layout, shape)
+}
+
+enum TreeAncMasksArg<'a> {
+    Slice(&'a [u32]),
+    Buffer { buf: &'a Buffer, byte_offset: usize },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_attention_prefill_tensor_paged_split_tree_stage_inner(
+    encoder: &Encoder<'_>,
+    layout: crate::kv_pool::KvPoolLayout,
+    attn_layer: usize,
+    shape: super::AttentionShape,
+    anc_masks: TreeAncMasksArg<'_>,
+    q: &Buffer,
+    q_byte_offset: usize,
+    pool: &Buffer,
+    page_table: &Buffer,
+    page_table_byte_offset: usize,
+    partial: &Buffer,
+    partial_byte_offset: usize,
+    meta: &Buffer,
+    meta_byte_offset: usize,
+) -> Result<TensorSplitAttnPlan, GpuError> {
+    if !encoder.supports_w4a8_mxu() {
+        return Err(GpuError::Encode(
+            "split tree tensor paged attention requires Apple10+ Metal 4 MXU".to_string(),
+        ));
+    }
+    if !supports_attention_prefill_tensor_paged_split_tree(layout, shape) {
+        return Err(GpuError::Encode(format!(
+            "unsupported split tree tensor paged attention shape: tokens={} (max {}) qheads={} kv_heads={} head_dim={} page_size={} format={:?}",
+            shape.tokens,
+            super::TREE_ATTN_MAX_WIDTH,
+            shape.qheads,
+            shape.kv_heads,
+            shape.head_dim,
+            layout.page_size,
+            layout.format
+        )));
+    }
+    let mask_bytes_opt = match anc_masks {
+        TreeAncMasksArg::Slice(slice) => {
+            if slice.len() != shape.tokens {
+                return Err(GpuError::Encode(format!(
+                    "split tree tensor paged attention anc_masks length {} != tokens {}",
+                    slice.len(),
+                    shape.tokens
+                )));
+            }
+            let mut masks_arr = [0u32; super::TREE_ATTN_MAX_WIDTH];
+            masks_arr[..slice.len()].copy_from_slice(slice);
+            let mut mask_bytes = [0u8; super::TREE_ATTN_MAX_WIDTH * size_of::<u32>()];
+            for (i, &word) in masks_arr.iter().enumerate() {
+                mask_bytes[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
+            }
+            Some(mask_bytes)
+        }
+        TreeAncMasksArg::Buffer { buf, byte_offset } => {
+            let need_masks = super::TREE_ATTN_MAX_WIDTH * size_of::<u32>();
+            if !byte_offset.is_multiple_of(16) || byte_offset + need_masks > buf.len() {
+                return Err(GpuError::Encode(format!(
+                    "split tree tensor paged attention anc_masks buffer invalid ({byte_offset}+{need_masks}/{})",
+                    buf.len()
+                )));
+            }
+            None
+        }
+    };
+
+    let plan = tensor_split_attn_plan(layout, shape)?;
+    let tile = default_tensor_split_query_tile(layout, shape);
+    let (kernel, threads) = match (layout.format, shape.head_dim, tile) {
+        (crate::kv_pool::KvFormat::Int8, 128, _) => (
+            ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_HD128_INT8_KERNEL,
+            prefill_attn_tensor_threads(shape),
+        ),
+        (crate::kv_pool::KvFormat::Int8, 256, TensorSplitQueryTile::Bq32) => (
+            ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_BQ32_HD256_INT8_KERNEL,
+            tile.threads_hd256(),
+        ),
+        (crate::kv_pool::KvFormat::Int8, 256, TensorSplitQueryTile::Bq48) => (
+            ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_BQ48_HD256_INT8_KERNEL,
+            tile.threads_hd256(),
+        ),
+        (crate::kv_pool::KvFormat::Int8, 256, TensorSplitQueryTile::Bq64) => (
+            ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_HD256_INT8_KERNEL,
+            tile.threads_hd256(),
+        ),
+        (crate::kv_pool::KvFormat::Bf16, 128, _) => (
+            ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_HD128_BF16_KERNEL,
+            prefill_attn_tensor_threads(shape),
+        ),
+        (crate::kv_pool::KvFormat::Bf16, 256, TensorSplitQueryTile::Bq32) => (
+            ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_BQ32_HD256_BF16_KERNEL,
+            tile.threads_hd256(),
+        ),
+        (crate::kv_pool::KvFormat::Bf16, 256, TensorSplitQueryTile::Bq48) => (
+            ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_BQ48_HD256_BF16_KERNEL,
+            tile.threads_hd256(),
+        ),
+        (crate::kv_pool::KvFormat::Bf16, 256, TensorSplitQueryTile::Bq64) => (
+            ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_HD256_BF16_KERNEL,
+            tile.threads_hd256(),
+        ),
+        _ => unreachable!("checked by supports_attention_prefill_tensor_paged_split_tree"),
+    };
+    let need_q = shape.tokens * shape.qheads * shape.head_dim * size_of::<f32>();
+    let total_kv = shape.offset + shape.tokens;
+    let need_pages = total_kv.div_ceil(layout.page_size) * size_of::<u32>();
+    if !partial_byte_offset.is_multiple_of(16)
+        || !meta_byte_offset.is_multiple_of(16)
+        || q_byte_offset + need_q > q.len()
+        || page_table_byte_offset + need_pages > page_table.len()
+        || partial_byte_offset + plan.partial_bytes > partial.len()
+        || meta_byte_offset + plan.meta_bytes > meta.len()
+    {
+        return Err(GpuError::Encode(format!(
+            "split int8 tree tensor paged attention buffer too small (q {}+{need_q}/{}, pt {}+{need_pages}/{}, partial {}+{}/{}, meta {}+{}/{})",
+            q_byte_offset,
+            q.len(),
+            page_table_byte_offset,
+            page_table.len(),
+            partial_byte_offset,
+            plan.partial_bytes,
+            partial.len(),
+            meta_byte_offset,
+            plan.meta_bytes,
+            meta.len(),
+        )));
+    }
+    let params = TensorPrefillPagedAttnParams {
+        slot_bytes: layout.slot_bytes() as u64,
+        k_offset: layout.k_offset(attn_layer),
+        k_scale_offset: layout.k_scale_offset(attn_layer),
+        v_offset: layout.v_offset(attn_layer),
+        v_scale_offset: layout.v_scale_offset(attn_layer),
+        page_size: layout.page_size as u32,
+        tokens: shape.tokens as u32,
+        qheads: shape.qheads as u32,
+        kheads: shape.kv_heads as u32,
+        head_dim: shape.head_dim as u32,
+        offset: shape.offset as u32,
+        splits: plan.splits as u32,
+        chunk: plan.chunk as u32,
+        scale: shape.scale,
+        _pad: 0,
+    };
+    encoder.bind_at(0, q, q_byte_offset);
+    encoder.bind(1, pool);
+    encoder.bind_at(2, page_table, page_table_byte_offset);
+    encoder.bind_at(3, partial, partial_byte_offset);
+    encoder.bind_at(4, meta, meta_byte_offset);
+    encoder.set_bytes(5, params.as_raw_bytes());
+    match (anc_masks, mask_bytes_opt) {
+        (TreeAncMasksArg::Slice(_), Some(mask_bytes)) => {
+            encoder.set_bytes(6, &mask_bytes);
+        }
+        (TreeAncMasksArg::Buffer { buf, byte_offset }, None) => {
+            encoder.bind_at(6, buf, byte_offset);
+        }
+        _ => unreachable!(),
+    }
+    encoder.dispatch_threadgroups(kernel, shape.kv_heads, plan.q_blocks * plan.splits, threads)?;
+    Ok(plan)
+}
+
+/// Encode ONLY the Split-KV partial scan stage of [`encode_attention_prefill_tensor_paged_split_tree_at`]
+/// into `(partial + partial_byte_offset, meta + meta_byte_offset)` so multi-lane callers can issue
+/// all lanes' tree Split-KV scans back-to-back without buffer-hazard barriers before combining.
+/// Supports both `Int8` and `Bf16` paged KV pools.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attention_prefill_tensor_paged_split_tree_stage_at(
+    encoder: &Encoder<'_>,
+    layout: crate::kv_pool::KvPoolLayout,
+    attn_layer: usize,
+    shape: super::AttentionShape,
+    anc_masks: &[u32],
+    q: &Buffer,
+    q_byte_offset: usize,
+    pool: &Buffer,
+    page_table: &Buffer,
+    page_table_byte_offset: usize,
+    partial: &Buffer,
+    partial_byte_offset: usize,
+    meta: &Buffer,
+    meta_byte_offset: usize,
+) -> Result<TensorSplitAttnPlan, GpuError> {
+    encode_attention_prefill_tensor_paged_split_tree_stage_inner(
+        encoder,
+        layout,
+        attn_layer,
+        shape,
+        TreeAncMasksArg::Slice(anc_masks),
+        q,
+        q_byte_offset,
+        pool,
+        page_table,
+        page_table_byte_offset,
+        partial,
+        partial_byte_offset,
+        meta,
+        meta_byte_offset,
+    )
+}
+
+/// GPU-buffer-backed variant of [`encode_attention_prefill_tensor_paged_split_tree_stage_at`]
+/// reading `anc_masks[0..16]` directly from `(anc_masks_buf + anc_masks_byte_offset)` without
+/// CPU readback between `draft_select_tree_gpu` and target tree attention.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attention_prefill_tensor_paged_split_tree_stage_from_buf_at(
+    encoder: &Encoder<'_>,
+    layout: crate::kv_pool::KvPoolLayout,
+    attn_layer: usize,
+    shape: super::AttentionShape,
+    anc_masks_buf: &Buffer,
+    anc_masks_byte_offset: usize,
+    q: &Buffer,
+    q_byte_offset: usize,
+    pool: &Buffer,
+    page_table: &Buffer,
+    page_table_byte_offset: usize,
+    partial: &Buffer,
+    partial_byte_offset: usize,
+    meta: &Buffer,
+    meta_byte_offset: usize,
+) -> Result<TensorSplitAttnPlan, GpuError> {
+    encode_attention_prefill_tensor_paged_split_tree_stage_inner(
+        encoder,
+        layout,
+        attn_layer,
+        shape,
+        TreeAncMasksArg::Buffer {
+            buf: anc_masks_buf,
+            byte_offset: anc_masks_byte_offset,
+        },
+        q,
+        q_byte_offset,
+        pool,
+        page_table,
+        page_table_byte_offset,
+        partial,
+        partial_byte_offset,
+        meta,
+        meta_byte_offset,
+    )
+}
+
+/// Borrowed GPU buffers for [`encode_pack_gpu_tree_verify_inputs`].
+#[derive(Clone, Copy)]
+pub struct PackGpuTreeVerifyBuffers<'a> {
+    pub verify_tokens: &'a Buffer,
+    pub verify_parent: &'a Buffer,
+    pub verify_depths: &'a Buffer,
+    pub verify_anc_masks: &'a Buffer,
+    pub verify_width: &'a Buffer,
+    pub packed_tokens: &'a Buffer,
+    pub parent_out: &'a Buffer,
+    pub conv_idx_out: &'a Buffer,
+    pub batch_lanes_out: &'a Buffer,
+}
+
+/// Encode `pack_gpu_tree_verify_inputs` (`1` simdgroup = `32` threads per lane)
+/// to convert `draft_select_tree_gpu` outputs directly into contiguous token
+/// IDs, per-lane parent/conv1d gather indices, and in-place `PagedBatchLaneDesc`
+/// `depths`/`ancestor_masks` with zero host readback.
+pub fn encode_pack_gpu_tree_verify_inputs(
+    encoder: &Encoder<'_>,
+    lanes: usize,
+    total_rows: usize,
+    conv_k: usize,
+    conv_stride_elems: usize,
+    batch_lane_stride_words: usize,
+    buffers: PackGpuTreeVerifyBuffers<'_>,
+) -> Result<(), GpuError> {
+    if !encoder.supports_w4a8_mxu() {
+        return Err(GpuError::Encode(
+            "pack_gpu_tree_verify_inputs requires Apple10+ Metal 4 pipeline".to_string(),
+        ));
+    }
+    if lanes == 0 {
+        return Err(GpuError::Encode(
+            "pack_gpu_tree_verify_inputs requires lanes >= 1".to_string(),
+        ));
+    }
+    let max_w = super::draft_select_tree::DRAFT_SELECT_MAX_WIDTH;
+    if conv_k > 0 && conv_stride_elems < max_w * conv_k {
+        return Err(GpuError::Encode(format!(
+            "pack_gpu_tree_verify_inputs conv_stride_elems {conv_stride_elems} < {}",
+            max_w * conv_k
+        )));
+    }
+    if batch_lane_stride_words < crate::kv_pool::PagedBatchLaneDesc::WORDS {
+        return Err(GpuError::Encode(format!(
+            "pack_gpu_tree_verify_inputs batch_lane_stride_words {batch_lane_stride_words} < {}",
+            crate::kv_pool::PagedBatchLaneDesc::WORDS
+        )));
+    }
+    let need_tree = lanes * max_w * size_of::<u32>();
+    let need_width = lanes * size_of::<u32>();
+    let need_packed = total_rows * size_of::<u32>();
+    let need_conv = if conv_k > 0 {
+        lanes * conv_stride_elems * size_of::<i32>()
+    } else {
+        0
+    };
+    let need_batch_lanes = lanes * batch_lane_stride_words * size_of::<u32>();
+    if buffers.verify_tokens.len() < need_tree
+        || buffers.verify_parent.len() < need_tree
+        || buffers.verify_depths.len() < need_tree
+        || buffers.verify_anc_masks.len() < need_tree
+        || buffers.verify_width.len() < need_width
+        || buffers.packed_tokens.len() < need_packed
+        || buffers.parent_out.len() < need_tree
+        || buffers.conv_idx_out.len() < need_conv
+        || buffers.batch_lanes_out.len() < need_batch_lanes
+    {
+        return Err(GpuError::Encode(
+            "pack_gpu_tree_verify_inputs buffer too small".to_string(),
+        ));
+    }
+
+    encoder.bind(0, buffers.verify_tokens);
+    encoder.bind(1, buffers.verify_parent);
+    encoder.bind(2, buffers.verify_depths);
+    encoder.bind(3, buffers.verify_anc_masks);
+    encoder.bind(4, buffers.verify_width);
+    encoder.bind(5, buffers.packed_tokens);
+    encoder.bind(6, buffers.parent_out);
+    encoder.bind(7, buffers.conv_idx_out);
+    encoder.bind(8, buffers.batch_lanes_out);
+    encoder.set_u32x4(
+        9,
+        [
+            lanes as u32,
+            conv_k as u32,
+            conv_stride_elems as u32,
+            batch_lane_stride_words as u32,
+        ],
+    );
+    encoder.dispatch_threadgroups(PACK_GPU_TREE_VERIFY_INPUTS_KERNEL, lanes, 1, 32)
+}
+
+/// `Int8`-only compatibility alias for [`encode_attention_prefill_tensor_paged_split_tree_stage_at`].
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attention_prefill_tensor_paged_split_tree_int8_stage_at(
+    encoder: &Encoder<'_>,
+    layout: crate::kv_pool::KvPoolLayout,
+    attn_layer: usize,
+    shape: super::AttentionShape,
+    anc_masks: &[u32],
+    q: &Buffer,
+    q_byte_offset: usize,
+    pool: &Buffer,
+    page_table: &Buffer,
+    page_table_byte_offset: usize,
+    partial: &Buffer,
+    partial_byte_offset: usize,
+    meta: &Buffer,
+    meta_byte_offset: usize,
+) -> Result<TensorSplitAttnPlan, GpuError> {
+    if !supports_attention_prefill_tensor_paged_split_tree_int8(layout, shape) {
+        return Err(GpuError::Encode(format!(
+            "unsupported split int8 tree tensor paged attention format={:?}",
+            layout.format
+        )));
+    }
+    encode_attention_prefill_tensor_paged_split_tree_stage_at(
+        encoder,
+        layout,
+        attn_layer,
+        shape,
+        anc_masks,
+        q,
+        q_byte_offset,
+        pool,
+        page_table,
+        page_table_byte_offset,
+        partial,
+        partial_byte_offset,
+        meta,
+        meta_byte_offset,
+    )
+}
+
+/// Encode Apple10+ Metal 4 Split-KV paged tree-masked tensor FlashAttention
+/// (`Int8` or `Bf16` KV, `anc_masks`) plus online base-2 softmax combine into `out`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attention_prefill_tensor_paged_split_tree(
+    encoder: &Encoder<'_>,
+    layout: crate::kv_pool::KvPoolLayout,
+    attn_layer: usize,
+    shape: super::AttentionShape,
+    anc_masks: &[u32],
+    q: &Buffer,
+    pool: &Buffer,
+    page_table: &Buffer,
+    partial: &Buffer,
+    meta: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    encode_attention_prefill_tensor_paged_split_tree_at(
+        encoder, layout, attn_layer, shape, anc_masks, q, 0, pool, page_table, 0, partial, meta,
+        out, 0,
+    )
+}
+
+/// Byte-offset variant of [`encode_attention_prefill_tensor_paged_split_tree`]
+/// for multi-lane batched tree verify without extra buffer views.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attention_prefill_tensor_paged_split_tree_at(
+    encoder: &Encoder<'_>,
+    layout: crate::kv_pool::KvPoolLayout,
+    attn_layer: usize,
+    shape: super::AttentionShape,
+    anc_masks: &[u32],
+    q: &Buffer,
+    q_byte_offset: usize,
+    pool: &Buffer,
+    page_table: &Buffer,
+    page_table_byte_offset: usize,
+    partial: &Buffer,
+    meta: &Buffer,
+    out: &Buffer,
+    out_byte_offset: usize,
+) -> Result<(), GpuError> {
+    let need_out = shape.tokens * shape.qheads * shape.head_dim * size_of::<f32>();
+    if out_byte_offset + need_out > out.len() {
+        return Err(GpuError::Encode(format!(
+            "split tree tensor paged attention out buffer too small ({}+{need_out}/{})",
+            out_byte_offset,
+            out.len()
+        )));
+    }
+    let plan = encode_attention_prefill_tensor_paged_split_tree_stage_at(
+        encoder,
+        layout,
+        attn_layer,
+        shape,
+        anc_masks,
+        q,
+        q_byte_offset,
+        pool,
+        page_table,
+        page_table_byte_offset,
+        partial,
+        0,
+        meta,
+        0,
+    )?;
+    encode_attention_tensor_split_combine_at(
+        encoder,
+        layout,
+        attn_layer,
+        shape,
+        plan,
+        partial,
+        0,
+        meta,
+        0,
+        out,
+        out_byte_offset,
+    )
+}
+
+/// Encode Apple10+ Metal 4 Split-KV `INT8` paged tree-masked tensor
+/// FlashAttention (`anc_masks`) plus online base-2 softmax combine into `out`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attention_prefill_tensor_paged_split_tree_int8(
+    encoder: &Encoder<'_>,
+    layout: crate::kv_pool::KvPoolLayout,
+    attn_layer: usize,
+    shape: super::AttentionShape,
+    anc_masks: &[u32],
+    q: &Buffer,
+    pool: &Buffer,
+    page_table: &Buffer,
+    partial: &Buffer,
+    meta: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    encode_attention_prefill_tensor_paged_split_tree_int8_at(
+        encoder, layout, attn_layer, shape, anc_masks, q, 0, pool, page_table, 0, partial, meta,
+        out, 0,
+    )
+}
+
+/// Byte-offset variant of [`encode_attention_prefill_tensor_paged_split_tree_int8`]
+/// for multi-lane batched tree verify without extra buffer views.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attention_prefill_tensor_paged_split_tree_int8_at(
+    encoder: &Encoder<'_>,
+    layout: crate::kv_pool::KvPoolLayout,
+    attn_layer: usize,
+    shape: super::AttentionShape,
+    anc_masks: &[u32],
+    q: &Buffer,
+    q_byte_offset: usize,
+    pool: &Buffer,
+    page_table: &Buffer,
+    page_table_byte_offset: usize,
+    partial: &Buffer,
+    meta: &Buffer,
+    out: &Buffer,
+    out_byte_offset: usize,
+) -> Result<(), GpuError> {
+    if !supports_attention_prefill_tensor_paged_split_tree_int8(layout, shape) {
+        return Err(GpuError::Encode(format!(
+            "unsupported split int8 tree tensor paged attention format={:?}",
+            layout.format
+        )));
+    }
+    encode_attention_prefill_tensor_paged_split_tree_at(
+        encoder,
+        layout,
+        attn_layer,
+        shape,
+        anc_masks,
+        q,
+        q_byte_offset,
+        pool,
+        page_table,
+        page_table_byte_offset,
+        partial,
+        meta,
+        out,
+        out_byte_offset,
     )
 }
 
@@ -3847,6 +6231,58 @@ pub fn encode_gdn_bf16_deferred_prep(
     g_out: &Buffer,
     beta_out: &Buffer,
 ) -> Result<bool, GpuError> {
+    encode_gdn_bf16_deferred_prep_at(
+        encoder,
+        pending_tokens,
+        tokens,
+        conv_dim,
+        z_cols,
+        num_v_heads,
+        num_k_heads,
+        k_head_dim,
+        qzba_bf16,
+        0,
+        pending_qkv,
+        conv_weight,
+        conv_idx,
+        a_log,
+        dt_bias,
+        conv_in_out,
+        conv_out,
+        conv_state,
+        z_out,
+        0,
+        g_out,
+        beta_out,
+    )
+}
+
+/// Byte-offset variant of [`encode_gdn_bf16_deferred_prep`] for multi-lane speculative verify.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gdn_bf16_deferred_prep_at(
+    encoder: &Encoder<'_>,
+    pending_tokens: usize,
+    tokens: usize,
+    conv_dim: usize,
+    z_cols: usize,
+    num_v_heads: usize,
+    num_k_heads: usize,
+    k_head_dim: usize,
+    qzba_bf16: &Buffer,
+    qzba_byte_offset: usize,
+    pending_qkv: &Buffer,
+    conv_weight: &Buffer,
+    conv_idx: Option<&Buffer>,
+    a_log: &Buffer,
+    dt_bias: &Buffer,
+    conv_in_out: &Buffer,
+    conv_out: &Buffer,
+    conv_state: &Buffer,
+    z_out: &Buffer,
+    z_out_byte_offset: usize,
+    g_out: &Buffer,
+    beta_out: &Buffer,
+) -> Result<bool, GpuError> {
     let row_stride = conv_dim + z_cols + 2 * num_v_heads;
     if tokens == 0
         || tokens > 16
@@ -3859,6 +6295,8 @@ pub fn encode_gdn_bf16_deferred_prep(
         || !conv_dim.is_multiple_of(4)
         || !z_cols.is_multiple_of(4)
         || !row_stride.is_multiple_of(4)
+        || !qzba_byte_offset.is_multiple_of(8)
+        || !z_out_byte_offset.is_multiple_of(16)
         || !encoder.supports_w4a8_mxu()
         || encoder
             .device()
@@ -3867,7 +6305,7 @@ pub fn encode_gdn_bf16_deferred_prep(
     {
         return Ok(false);
     }
-    if qzba_bf16.len() < tokens * row_stride * 2
+    if qzba_byte_offset + tokens * row_stride * 2 > qzba_bf16.len()
         || (pending_tokens > 0 && pending_qkv.len() < pending_tokens * conv_dim * 4)
         || conv_weight.len() < conv_dim * 4 * 2
         || a_log.len() < num_v_heads * 4
@@ -3875,7 +6313,7 @@ pub fn encode_gdn_bf16_deferred_prep(
         || conv_in_out.len() < tokens * conv_dim * 4
         || conv_out.len() < tokens * conv_dim * 4
         || conv_state.len() < 3 * conv_dim * 4
-        || z_out.len() < tokens * z_cols * 4
+        || z_out_byte_offset + tokens * z_cols * 4 > z_out.len()
         || g_out.len() < tokens * num_v_heads * 4
         || beta_out.len() < tokens * num_v_heads * 4
     {
@@ -3894,7 +6332,7 @@ pub fn encode_gdn_bf16_deferred_prep(
         (0u32, a_log)
     };
 
-    encoder.bind(0, qzba_bf16);
+    encoder.bind_at(0, qzba_bf16, qzba_byte_offset);
     encoder.bind(1, pending_qkv);
     encoder.bind(2, conv_weight);
     encoder.bind(3, idx_buf);
@@ -3903,7 +6341,7 @@ pub fn encode_gdn_bf16_deferred_prep(
     encoder.bind(6, conv_in_out);
     encoder.bind(7, conv_out);
     encoder.bind(8, conv_state);
-    encoder.bind(9, z_out);
+    encoder.bind_at(9, z_out, z_out_byte_offset);
     encoder.bind(10, g_out);
     encoder.bind(11, beta_out);
     encoder.set_u32x4(
@@ -3951,6 +6389,54 @@ pub fn encode_gdn_bf16_deferred_prep_zskip(
     g_out: &Buffer,
     beta_out: &Buffer,
 ) -> Result<bool, GpuError> {
+    encode_gdn_bf16_deferred_prep_zskip_at(
+        encoder,
+        pending_tokens,
+        tokens,
+        conv_dim,
+        z_cols,
+        num_v_heads,
+        num_k_heads,
+        k_head_dim,
+        qzba_bf16,
+        0,
+        pending_qkv,
+        conv_weight,
+        conv_idx,
+        a_log,
+        dt_bias,
+        conv_in_out,
+        conv_out,
+        conv_state,
+        g_out,
+        beta_out,
+    )
+}
+
+/// Byte-offset variant of [`encode_gdn_bf16_deferred_prep_zskip`] for multi-lane speculative verify.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gdn_bf16_deferred_prep_zskip_at(
+    encoder: &Encoder<'_>,
+    pending_tokens: usize,
+    tokens: usize,
+    conv_dim: usize,
+    z_cols: usize,
+    num_v_heads: usize,
+    num_k_heads: usize,
+    k_head_dim: usize,
+    qzba_bf16: &Buffer,
+    qzba_byte_offset: usize,
+    pending_qkv: &Buffer,
+    conv_weight: &Buffer,
+    conv_idx: Option<&Buffer>,
+    a_log: &Buffer,
+    dt_bias: &Buffer,
+    conv_in_out: &Buffer,
+    conv_out: &Buffer,
+    conv_state: &Buffer,
+    g_out: &Buffer,
+    beta_out: &Buffer,
+) -> Result<bool, GpuError> {
     let row_stride = conv_dim + z_cols + 2 * num_v_heads;
     if tokens == 0
         || tokens > 16
@@ -3963,6 +6449,7 @@ pub fn encode_gdn_bf16_deferred_prep_zskip(
         || !conv_dim.is_multiple_of(4)
         || !z_cols.is_multiple_of(4)
         || !row_stride.is_multiple_of(4)
+        || !qzba_byte_offset.is_multiple_of(8)
         || !encoder.supports_w4a8_mxu()
         || encoder
             .device()
@@ -3971,7 +6458,7 @@ pub fn encode_gdn_bf16_deferred_prep_zskip(
     {
         return Ok(false);
     }
-    if qzba_bf16.len() < tokens * row_stride * 2
+    if qzba_byte_offset + tokens * row_stride * 2 > qzba_bf16.len()
         || (pending_tokens > 0 && pending_qkv.len() < pending_tokens * conv_dim * 4)
         || conv_weight.len() < conv_dim * 4 * 2
         || a_log.len() < num_v_heads * 4
@@ -3998,7 +6485,7 @@ pub fn encode_gdn_bf16_deferred_prep_zskip(
     };
     flags |= 2u32;
 
-    encoder.bind(0, qzba_bf16);
+    encoder.bind_at(0, qzba_bf16, qzba_byte_offset);
     encoder.bind(1, pending_qkv);
     encoder.bind(2, conv_weight);
     encoder.bind(3, idx_buf);
@@ -4007,7 +6494,7 @@ pub fn encode_gdn_bf16_deferred_prep_zskip(
     encoder.bind(6, conv_in_out);
     encoder.bind(7, conv_out);
     encoder.bind(8, conv_state);
-    encoder.bind(9, qzba_bf16);
+    encoder.bind_at(9, qzba_bf16, qzba_byte_offset);
     encoder.bind(10, g_out);
     encoder.bind(11, beta_out);
     encoder.set_u32x4(
@@ -5321,7 +7808,8 @@ mod tests {
                 let b_q = device.buffer_from_bytes(&f32_bytes(&q_host)).unwrap();
                 let b_k = device.buffer_from_bytes(&f32_bytes(&k_host)).unwrap();
                 let b_v = device.buffer_from_bytes(&f32_bytes(&v_host)).unwrap();
-                let b_pool = device.buffer(num_pages * layout.slot_bytes()).unwrap();
+                let poisoned_pool = vec![0xffu8; num_pages * layout.slot_bytes()];
+                let b_pool = device.buffer_from_bytes(&poisoned_pool).unwrap();
                 let b_pt = device
                     .buffer_from_bytes(&u32_bytes(&page_table_host))
                     .unwrap();
@@ -5490,6 +7978,890 @@ mod tests {
                 println!(
                     "=== Attn 16-layer M=1024 off=2048 ({format:?}, GQA 6:1): mma={mma_ms:.2} ms -> gqa_tensor={tensor_ms:.2} ms ({:.2}x) ===",
                     mma_ms / tensor_ms
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn attention_prefill_tensor_paged_split_int8_parity_and_bench() {
+        use crate::kv_pool::{
+            encode_attention_multirow_paged, encode_cache_write_v_paged, encode_rope_k_paged,
+            KvFormat, KvPoolLayout, DEFAULT_KV_PAGE_SIZE, PAGED_KV_KERNELS,
+        };
+        use crate::nn::{AttentionShape, Q4_TENSOR_KERNEL};
+
+        let mut kernels = vec![Q4_TENSOR_KERNEL];
+        kernels.extend_from_slice(PAGED_KV_KERNELS);
+        let Ok(device) = Device::open(&kernels) else {
+            return;
+        };
+        if !device.supports_w4a8_mxu() {
+            return;
+        }
+
+        // Negative controls: reject BF16 format, tokens < 2, and undersized partial buffer.
+        let bf16_layout =
+            KvPoolLayout::new(KvFormat::Bf16, 1, DEFAULT_KV_PAGE_SIZE, 4, 256).unwrap();
+        let int8_layout =
+            KvPoolLayout::new(KvFormat::Int8, 1, DEFAULT_KV_PAGE_SIZE, 4, 256).unwrap();
+        let shape_ok = AttentionShape {
+            tokens: 8,
+            qheads: 24,
+            kv_heads: 4,
+            head_dim: 256,
+            offset: 4096,
+            capacity: 8192,
+            scale: (256.0f32).sqrt().recip(),
+        };
+        assert!(!supports_attention_prefill_tensor_paged_split_int8(
+            bf16_layout,
+            shape_ok
+        ));
+        assert!(uses_attention_prefill_tensor_paged_split_int8(
+            int8_layout,
+            shape_ok
+        ));
+        assert!(!uses_attention_prefill_tensor_paged_split_int8(
+            int8_layout,
+            AttentionShape {
+                tokens: 2048,
+                offset: 0,
+                ..shape_ok
+            }
+        ));
+
+        for &head_dim in &[128usize, 256usize] {
+            let cases: &[(usize, usize)] = if head_dim == 256 {
+                &[(2usize, 1024usize), (8, 4096), (28, 4096), (8, 12_515)]
+            } else {
+                &[(2usize, 1024usize), (8, 4096), (28, 4096)]
+            };
+            for &(tokens, offset) in cases {
+                let qheads = 24usize;
+                let kv_heads = 4usize;
+                let total_kv = offset + tokens;
+                let layout =
+                    KvPoolLayout::new(KvFormat::Int8, 1, DEFAULT_KV_PAGE_SIZE, kv_heads, head_dim)
+                        .unwrap();
+                let num_pages = total_kv.div_ceil(layout.page_size);
+                let page_table_host: Vec<u32> = (0..num_pages).rev().map(|p| p as u32).collect();
+
+                let q_host = prng_f32(
+                    tokens * qheads * head_dim,
+                    0x517cc ^ (head_dim as u64) ^ (tokens as u64),
+                    0.25,
+                );
+                let k_host = prng_f32(
+                    total_kv * kv_heads * head_dim,
+                    0x8a3b1 ^ (head_dim as u64),
+                    0.25,
+                );
+                let v_host = prng_f32(
+                    total_kv * kv_heads * head_dim,
+                    0x9f12e ^ (head_dim as u64),
+                    0.25,
+                );
+                let b_q = device.buffer_from_bytes(&f32_bytes(&q_host)).unwrap();
+                let b_k = device.buffer_from_bytes(&f32_bytes(&k_host)).unwrap();
+                let b_v = device.buffer_from_bytes(&f32_bytes(&v_host)).unwrap();
+                // Poison the entire KV pool with `0xff` so unwritten partial-page tail slots
+                // hold quiet `NaN` (`0xffff_ffff`) in `k_scale`/`v_scale` and `-1` in `int8_t`
+                // `K`/`V` payloads, proving direct-DMA `qk_i8`/`pv32` tail NaN safety.
+                let poisoned_pool = vec![0xffu8; num_pages * layout.slot_bytes()];
+                let b_pool = device.buffer_from_bytes(&poisoned_pool).unwrap();
+                let b_pt = device
+                    .buffer_from_bytes(&u32_bytes(&page_table_host))
+                    .unwrap();
+                let b_ref = device.buffer(tokens * qheads * head_dim * 4).unwrap();
+                let b_got = device.buffer(tokens * qheads * head_dim * 4).unwrap();
+
+                let shape = AttentionShape {
+                    tokens,
+                    qheads,
+                    kv_heads,
+                    head_dim,
+                    offset,
+                    capacity: num_pages * layout.page_size,
+                    scale: (head_dim as f32).sqrt().recip(),
+                };
+                let plan = tensor_split_attn_plan(layout, shape).unwrap();
+                assert!(plan.splits >= 2, "expected multi-split plan, got {plan:?}");
+                if head_dim == 256 && offset == 12_515 {
+                    assert_eq!(
+                        plan.splits, 25,
+                        "expected 25 splits (Bq32 q_blocks=2 -> 200 TGs = 1 Apple10 5-TG/core wave)"
+                    );
+                }
+                let b_partial = device.buffer(plan.partial_bytes).unwrap();
+                let b_meta = device.buffer(plan.meta_bytes).unwrap();
+
+                // Undersized partial buffer must be rejected.
+                {
+                    let tiny = device.buffer(4).unwrap();
+                    let enc = device.encode().unwrap();
+                    assert!(encode_attention_prefill_tensor_paged_split_int8(
+                        &enc, layout, 0, shape, &b_q, &b_pool, &b_pt, &tiny, &b_meta, &b_got,
+                    )
+                    .is_err());
+                    enc.finish().unwrap();
+                }
+
+                let b_mr_partial = device.buffer(32 * 1024 * 1024).unwrap();
+                let b_mr_meta = device.buffer(1024 * 1024).unwrap();
+                let enc = device.encode().unwrap();
+                encode_rope_k_paged(
+                    &enc, layout, 0, &b_k, 0, &b_pool, &b_pt, total_kv, 0, 64, 0, 10_000.0,
+                )
+                .unwrap();
+                encode_cache_write_v_paged(&enc, layout, 0, &b_v, 0, &b_pool, &b_pt, total_kv, 0)
+                    .unwrap();
+                if tokens <= crate::kv_pool::MULTIROW_MAX_Q_LEN {
+                    encode_attention_multirow_paged(
+                        &enc,
+                        layout,
+                        0,
+                        shape,
+                        &b_q,
+                        &b_pool,
+                        &b_pt,
+                        &b_mr_partial,
+                        &b_mr_meta,
+                        &b_ref,
+                    )
+                    .unwrap();
+                } else {
+                    encode_attention_prefill_tensor_paged(
+                        &enc, layout, 0, shape, &b_q, &b_pool, &b_pt, &b_ref,
+                    )
+                    .unwrap();
+                }
+                encode_attention_prefill_tensor_paged_split_int8(
+                    &enc, layout, 0, shape, &b_q, &b_pool, &b_pt, &b_partial, &b_meta, &b_got,
+                )
+                .unwrap();
+                enc.finish().unwrap();
+
+                let got = b_got.read_f32().unwrap();
+                let expected = b_ref.read_f32().unwrap();
+                let mut max_abs = 0.0f32;
+                for (&g, &e) in got.iter().zip(expected.iter()) {
+                    assert!(g.is_finite(), "non-finite split output");
+                    max_abs = max_abs.max((g - e).abs());
+                }
+                assert!(
+                    max_abs <= 1e-3,
+                    "split INT8 tensor parity mismatch (hd={head_dim}, tokens={tokens}, off={offset}, splits={}): max_abs={max_abs}",
+                    plan.splits
+                );
+            }
+        }
+
+        // Long-context 16-layer benchmark (`offset=46848`, `tokens={8, 28}`):
+        // compares Split-KV INT8 tensor attention against unsplit tensor prefill & multirow.
+        if std::env::var("GENIE_BENCH_TENSOR_ATTN").is_ok() {
+            let qheads = 24usize;
+            let kv_heads = 4usize;
+            let head_dim = 256usize;
+            let offset = 46_848usize;
+            for &tokens in &[8usize, 28usize] {
+                let total_kv = offset + tokens;
+                let layout =
+                    KvPoolLayout::new(KvFormat::Int8, 16, DEFAULT_KV_PAGE_SIZE, kv_heads, head_dim)
+                        .unwrap();
+                let num_pages = total_kv.div_ceil(layout.page_size);
+                let pt_host: Vec<u32> = (0..num_pages).map(|p| p as u32).collect();
+                let b_q = device.buffer(tokens * qheads * head_dim * 4).unwrap();
+                let b_pool = device.buffer(num_pages * layout.slot_bytes()).unwrap();
+                let b_pt = device.buffer_from_bytes(&u32_bytes(&pt_host)).unwrap();
+                let b_out = device.buffer(tokens * qheads * head_dim * 4).unwrap();
+                let shape = AttentionShape {
+                    tokens,
+                    qheads,
+                    kv_heads,
+                    head_dim,
+                    offset,
+                    capacity: num_pages * layout.page_size,
+                    scale: (head_dim as f32).sqrt().recip(),
+                };
+                let plan = tensor_split_attn_plan(layout, shape).unwrap();
+                let b_partial = device
+                    .buffer(plan.partial_bytes.max(32 * 1024 * 1024))
+                    .unwrap();
+                let b_meta = device.buffer(plan.meta_bytes.max(1024 * 1024)).unwrap();
+
+                let time_it = |mode: &str| -> f64 {
+                    for _ in 0..2 {
+                        let enc = device.encode().unwrap();
+                        for l in 0..16 {
+                            match mode {
+                                "split_tensor" => encode_attention_prefill_tensor_paged_split_int8(
+                                    &enc, layout, l, shape, &b_q, &b_pool, &b_pt, &b_partial,
+                                    &b_meta, &b_out,
+                                )
+                                .unwrap(),
+                                "unsplit_tensor" => encode_attention_prefill_tensor_paged(
+                                    &enc, layout, l, shape, &b_q, &b_pool, &b_pt, &b_out,
+                                )
+                                .unwrap(),
+                                "multirow" => encode_attention_multirow_paged(
+                                    &enc, layout, l, shape, &b_q, &b_pool, &b_pt, &b_partial,
+                                    &b_meta, &b_out,
+                                )
+                                .unwrap(),
+                                _ => unreachable!(),
+                            }
+                        }
+                        enc.finish().unwrap();
+                    }
+                    let t0 = Instant::now();
+                    let enc = device.encode().unwrap();
+                    for l in 0..16 {
+                        match mode {
+                            "split_tensor" => encode_attention_prefill_tensor_paged_split_int8(
+                                &enc, layout, l, shape, &b_q, &b_pool, &b_pt, &b_partial, &b_meta,
+                                &b_out,
+                            )
+                            .unwrap(),
+                            "unsplit_tensor" => encode_attention_prefill_tensor_paged(
+                                &enc, layout, l, shape, &b_q, &b_pool, &b_pt, &b_out,
+                            )
+                            .unwrap(),
+                            "multirow" => encode_attention_multirow_paged(
+                                &enc, layout, l, shape, &b_q, &b_pool, &b_pt, &b_partial, &b_meta,
+                                &b_out,
+                            )
+                            .unwrap(),
+                            _ => unreachable!(),
+                        }
+                    }
+                    enc.finish().unwrap();
+                    t0.elapsed().as_secs_f64() * 1e3
+                };
+                let split_ms = time_it("split_tensor");
+                if tokens <= crate::kv_pool::MULTIROW_MAX_Q_LEN {
+                    let mr_ms = time_it("multirow");
+                    println!(
+                        "=== 16L Int8 KV=46848 M={tokens}: multirow={mr_ms:.2} ms -> split_tensor(s={})={split_ms:.2} ms ({:.2}x vs multirow) ===",
+                        plan.splits,
+                        mr_ms / split_ms
+                    );
+                } else {
+                    let unsplit_ms = time_it("unsplit_tensor");
+                    println!(
+                        "=== 16L Int8 KV=46848 M={tokens}: unsplit={unsplit_ms:.2} ms -> split_tensor(s={})={split_ms:.2} ms ({:.2}x) ===",
+                        plan.splits,
+                        unsplit_ms / split_ms
+                    );
+                }
+            }
+
+            // Full sweep across short and long context (`M = 8, 16, 28, 145, 512`).
+            for &sweep_off in &[4_096usize, 70_016usize] {
+                for &tokens in &[8usize, 16, 28, 145, 512] {
+                    let total_kv = sweep_off + tokens;
+                    let layout = KvPoolLayout::new(
+                        KvFormat::Int8,
+                        16,
+                        DEFAULT_KV_PAGE_SIZE,
+                        kv_heads,
+                        head_dim,
+                    )
+                    .unwrap();
+                    let num_pages = total_kv.div_ceil(layout.page_size);
+                    let pt_host: Vec<u32> = (0..num_pages).map(|p| p as u32).collect();
+                    let b_q = device.buffer(tokens * qheads * head_dim * 4).unwrap();
+                    let b_pool = device.buffer(num_pages * layout.slot_bytes()).unwrap();
+                    let b_pt = device.buffer_from_bytes(&u32_bytes(&pt_host)).unwrap();
+                    let b_out = device.buffer(tokens * qheads * head_dim * 4).unwrap();
+                    let shape = AttentionShape {
+                        tokens,
+                        qheads,
+                        kv_heads,
+                        head_dim,
+                        offset: sweep_off,
+                        capacity: num_pages * layout.page_size,
+                        scale: (head_dim as f32).sqrt().recip(),
+                    };
+                    let use_split = uses_attention_prefill_tensor_paged_split_int8(layout, shape);
+                    let plan = tensor_split_attn_plan(layout, shape).unwrap();
+                    let b_partial = device
+                        .buffer(plan.partial_bytes.max(32 * 1024 * 1024))
+                        .unwrap();
+                    let b_meta = device.buffer(plan.meta_bytes.max(1024 * 1024)).unwrap();
+
+                    let run_16l = |split_mode: bool| -> f64 {
+                        for _ in 0..2 {
+                            let enc = device.encode().unwrap();
+                            for l in 0..16 {
+                                if split_mode {
+                                    encode_attention_prefill_tensor_paged_split_int8(
+                                        &enc, layout, l, shape, &b_q, &b_pool, &b_pt, &b_partial,
+                                        &b_meta, &b_out,
+                                    )
+                                    .unwrap();
+                                } else {
+                                    encode_attention_prefill_tensor_paged(
+                                        &enc, layout, l, shape, &b_q, &b_pool, &b_pt, &b_out,
+                                    )
+                                    .unwrap();
+                                }
+                            }
+                            enc.finish().unwrap();
+                        }
+                        let mut samples = [0.0f64; 5];
+                        for slot in &mut samples {
+                            let t0 = Instant::now();
+                            let enc = device.encode().unwrap();
+                            for l in 0..16 {
+                                if split_mode {
+                                    encode_attention_prefill_tensor_paged_split_int8(
+                                        &enc, layout, l, shape, &b_q, &b_pool, &b_pt, &b_partial,
+                                        &b_meta, &b_out,
+                                    )
+                                    .unwrap();
+                                } else {
+                                    encode_attention_prefill_tensor_paged(
+                                        &enc, layout, l, shape, &b_q, &b_pool, &b_pt, &b_out,
+                                    )
+                                    .unwrap();
+                                }
+                            }
+                            enc.finish().unwrap();
+                            *slot = t0.elapsed().as_secs_f64() * 1e3;
+                        }
+                        samples.sort_by(|a, b| a.total_cmp(b));
+                        samples[2]
+                    };
+
+                    let ms = run_16l(use_split);
+                    println!(
+                        "=== SWEEP 16L Int8 HD=256 off={sweep_off:5} M={tokens:3} mode={} splits={:2}: {ms:7.2} ms ===",
+                        if use_split { "split  " } else { "unsplit" },
+                        if use_split { plan.splits } else { 1 },
+                    );
+                }
+            }
+
+            // Pipeline occupancy readout for Int8/Bf16 split kernels.
+            use mtl::MTLComputePipelineState;
+            for kname in [
+                ATTENTION_PREFILL_TENSOR_PAGED_HD128_INT8_KERNEL,
+                ATTENTION_PREFILL_TENSOR_PAGED_HD256_INT8_KERNEL,
+                ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD128_INT8_KERNEL,
+                ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD256_INT8_KERNEL,
+                ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD128_BF16_KERNEL,
+                ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD256_BF16_KERNEL,
+            ] {
+                if let Some(pso) = device.pipelines.get(kname) {
+                    println!(
+                        "=== PSO {kname}: max_threads={} static_tg_mem={} ===",
+                        pso.max_total_threads_per_threadgroup(),
+                        pso.static_threadgroup_memory_length(),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn attention_prefill_tensor_paged_split_tree_int8_parity_and_negative_control() {
+        use crate::kv_pool::{
+            encode_cache_write_v_paged, encode_rope_k_paged, KvFormat, KvPoolLayout,
+            DEFAULT_KV_PAGE_SIZE, PAGED_KV_KERNELS,
+        };
+        use crate::nn::{
+            encode_attention_multirow_paged_tree, AttentionShape, PAGED_TREE_ATTN_KERNELS,
+            Q4_TENSOR_KERNEL,
+        };
+
+        let mut kernels = vec![Q4_TENSOR_KERNEL];
+        kernels.extend_from_slice(PAGED_KV_KERNELS);
+        kernels.extend_from_slice(PAGED_TREE_ATTN_KERNELS);
+        let Ok(device) = Device::open(&kernels) else {
+            return;
+        };
+        if !device.supports_w4a8_mxu() {
+            return;
+        }
+
+        // Non-trivial 16-node branching speculative tree (depth 4, sibling branches).
+        const TREE_ANC_MASKS: [u32; 16] = [
+            0b0000_0000_0000_0001, // 0: root
+            0b0000_0000_0000_0011, // 1 <- 0
+            0b0000_0000_0000_0101, // 2 <- 0
+            0b0000_0000_0000_1001, // 3 <- 0
+            0b0000_0000_0001_0011, // 4 <- 1
+            0b0000_0000_0010_0011, // 5 <- 1
+            0b0000_0000_0100_0101, // 6 <- 2
+            0b0000_0000_1000_0101, // 7 <- 2
+            0b0000_0001_0000_1001, // 8 <- 3
+            0b0000_0010_0001_0011, // 9 <- 4
+            0b0000_0100_0001_0011, // 10 <- 4
+            0b0000_1000_0010_0011, // 11 <- 5
+            0b0001_0000_0100_0101, // 12 <- 6
+            0b0010_0000_1000_0101, // 13 <- 7
+            0b0100_0001_0000_1001, // 14 <- 8
+            0b1000_0010_0001_0011, // 15 <- 9
+        ];
+
+        // Structural & routing negative controls.
+        let bf16_layout =
+            KvPoolLayout::new(KvFormat::Bf16, 1, DEFAULT_KV_PAGE_SIZE, 4, 256).unwrap();
+        let int8_layout =
+            KvPoolLayout::new(KvFormat::Int8, 1, DEFAULT_KV_PAGE_SIZE, 4, 256).unwrap();
+        let shape_ok = AttentionShape {
+            tokens: 16,
+            qheads: 24,
+            kv_heads: 4,
+            head_dim: 256,
+            offset: 4096,
+            capacity: 8192,
+            scale: (256.0f32).sqrt().recip(),
+        };
+        assert!(!supports_attention_prefill_tensor_paged_split_tree_int8(
+            bf16_layout,
+            shape_ok
+        ));
+        assert!(!supports_attention_prefill_tensor_paged_split_tree_int8(
+            int8_layout,
+            AttentionShape {
+                tokens: 17,
+                ..shape_ok
+            }
+        ));
+        assert!(uses_attention_prefill_tensor_paged_split_tree_int8(
+            int8_layout,
+            shape_ok
+        ));
+        assert!(!uses_attention_prefill_tensor_paged_split_tree_int8(
+            int8_layout,
+            AttentionShape {
+                offset: 512,
+                ..shape_ok
+            }
+        ));
+
+        // Exact FP32 CPU reference over the paged INT8 KV pool with `anc_masks`.
+        let cpu_tree_ref = |q_host: &[f32],
+                            pool_bytes: &[u8],
+                            page_table: &[u32],
+                            layout: KvPoolLayout,
+                            shape: AttentionShape,
+                            anc_masks: &[u32],
+                            check_tokens: &[usize],
+                            check_heads: &[usize]|
+         -> Vec<(usize, usize, Vec<f32>)> {
+            let gqa = shape.qheads / shape.kv_heads;
+            let total_kv = shape.offset + shape.tokens;
+            let slot_bytes = layout.slot_bytes();
+            let k_off = layout.k_offset(0) as usize;
+            let ks_off = layout.k_scale_offset(0) as usize;
+            let v_off = layout.v_offset(0) as usize;
+            let vs_off = layout.v_scale_offset(0) as usize;
+            let hd = shape.head_dim;
+            let mut results = Vec::with_capacity(check_tokens.len() * check_heads.len());
+
+            for &qi in check_tokens {
+                let mask = anc_masks[qi];
+                for &h in check_heads {
+                    let kvh = h / gqa;
+                    let q_slice =
+                        &q_host[(qi * shape.qheads + h) * hd..(qi * shape.qheads + h + 1) * hd];
+                    let mut m_max = f32::NEG_INFINITY;
+                    let mut denom = 0.0f64;
+                    let mut acc = vec![0.0f64; hd];
+                    for key in 0..total_kv {
+                        let allowed =
+                            key < shape.offset || (((mask >> (key - shape.offset)) & 1u32) != 0);
+                        if !allowed {
+                            continue;
+                        }
+                        let phys = page_table[key / layout.page_size] as usize;
+                        let in_page = key % layout.page_size;
+                        let page_base = phys * slot_bytes;
+                        let head_idx = in_page * shape.kv_heads + kvh;
+                        let ks_pos = page_base + ks_off + head_idx * 4;
+                        let vs_pos = page_base + vs_off + head_idx * 4;
+                        let k_scale =
+                            f32::from_le_bytes(pool_bytes[ks_pos..ks_pos + 4].try_into().unwrap());
+                        let v_scale =
+                            f32::from_le_bytes(pool_bytes[vs_pos..vs_pos + 4].try_into().unwrap());
+                        let k_pos = page_base + k_off + head_idx * hd;
+                        let v_pos = page_base + v_off + head_idx * hd;
+                        let mut dot = 0.0f64;
+                        for d in 0..hd {
+                            let kv = (pool_bytes[k_pos + d] as i8) as f64;
+                            dot += (q_slice[d] as f64) * kv;
+                        }
+                        let score = (dot * (k_scale as f64) * (shape.scale as f64)) as f32;
+                        if score > m_max {
+                            let rsc = if m_max.is_finite() {
+                                ((m_max - score) as f64).exp()
+                            } else {
+                                0.0
+                            };
+                            denom *= rsc;
+                            for a in &mut acc {
+                                *a *= rsc;
+                            }
+                            m_max = score;
+                        }
+                        let w = ((score - m_max) as f64).exp();
+                        denom += w;
+                        let wv = w * (v_scale as f64);
+                        for d in 0..hd {
+                            let vv = (pool_bytes[v_pos + d] as i8) as f64;
+                            acc[d] += wv * vv;
+                        }
+                    }
+                    let inv = if denom > 0.0 { 1.0 / denom } else { 0.0 };
+                    let out_vec: Vec<f32> = acc.into_iter().map(|a| (a * inv) as f32).collect();
+                    results.push((qi, h, out_vec));
+                }
+            }
+            results
+        };
+
+        for &head_dim in &[128usize, 256usize] {
+            for &offset in &[4096usize, 4113usize, 46_848usize] {
+                let tokens = 16usize;
+                let qheads = 24usize;
+                let kv_heads = 4usize;
+                let total_kv = offset + tokens;
+                let layout =
+                    KvPoolLayout::new(KvFormat::Int8, 1, DEFAULT_KV_PAGE_SIZE, kv_heads, head_dim)
+                        .unwrap();
+                let num_pages = total_kv.div_ceil(layout.page_size);
+                // Reversed physical page table exercises non-identity paging across every split.
+                let page_table_host: Vec<u32> = (0..num_pages).rev().map(|p| p as u32).collect();
+
+                let q_host = prng_f32(
+                    tokens * qheads * head_dim,
+                    0x7e31a ^ (head_dim as u64) ^ (offset as u64),
+                    0.25,
+                );
+                let mut k_host = prng_f32(
+                    total_kv * kv_heads * head_dim,
+                    0x2b9c4 ^ (head_dim as u64),
+                    0.20,
+                );
+                let mut v_host = prng_f32(
+                    total_kv * kv_heads * head_dim,
+                    0x4d8e1 ^ (head_dim as u64),
+                    0.25,
+                );
+                // Give tree suffix keys strong, node-distinct signal so softmax puts
+                // substantial mass on visible tree nodes (making branch-mask checks
+                // and corrupted-mask negative controls decisive even at KV = 46,848).
+                let scale = (head_dim as f32).sqrt().recip();
+                // Choose suffix K gain so visible tree nodes carry ~50% softmax mass
+                // against the prefix (`score ~ ln(offset)`), making both parity and
+                // corrupted-mask negative controls decisive at KV=4096 and KV=46848.
+                let suffix_gain = (offset as f32).ln() / (((head_dim - 64) as f32) * 0.02 * scale);
+                for ti in 0..tokens {
+                    let row = offset + ti;
+                    for kvh in 0..kv_heads {
+                        let base = (row * kv_heads + kvh) * head_dim;
+                        let q_base = (ti * qheads + kvh * (qheads / kv_heads)) * head_dim;
+                        for d in 0..head_dim {
+                            // Align suffix K with Q (rotary-safe on d >= 64 tail dims) and
+                            // assign node-distinct V magnitudes so every branch matters.
+                            if d >= 64 {
+                                k_host[base + d] = q_host[q_base + d] * suffix_gain;
+                            }
+                            v_host[base + d] = (((ti as f32) - 7.5) * 0.03)
+                                * if (d + ti) % 2 == 0 { 1.0 } else { -1.0 };
+                        }
+                    }
+                }
+
+                let b_q = device.buffer_from_bytes(&f32_bytes(&q_host)).unwrap();
+                let b_k = device.buffer_from_bytes(&f32_bytes(&k_host)).unwrap();
+                let b_v = device.buffer_from_bytes(&f32_bytes(&v_host)).unwrap();
+                let poisoned_pool = vec![0xffu8; num_pages * layout.slot_bytes()];
+                let b_pool = device.buffer_from_bytes(&poisoned_pool).unwrap();
+                let b_pt = device
+                    .buffer_from_bytes(&u32_bytes(&page_table_host))
+                    .unwrap();
+                let b_got = device.buffer(tokens * qheads * head_dim * 4).unwrap();
+                let b_mr_ref = device.buffer(tokens * qheads * head_dim * 4).unwrap();
+                let b_bad = device.buffer(tokens * qheads * head_dim * 4).unwrap();
+
+                let shape = AttentionShape {
+                    tokens,
+                    qheads,
+                    kv_heads,
+                    head_dim,
+                    offset,
+                    capacity: num_pages * layout.page_size,
+                    scale: (head_dim as f32).sqrt().recip(),
+                };
+                let plan = tensor_split_attn_plan(layout, shape).unwrap();
+                assert!(plan.splits >= 2, "expected multi-split plan, got {plan:?}");
+                let b_partial = device.buffer(plan.partial_bytes).unwrap();
+                let b_meta = device.buffer(plan.meta_bytes).unwrap();
+
+                // Reject mismatched anc_masks length and undersized partial buffer.
+                {
+                    let tiny = device.buffer(4).unwrap();
+                    let enc = device.encode().unwrap();
+                    assert!(encode_attention_prefill_tensor_paged_split_tree_int8(
+                        &enc,
+                        layout,
+                        0,
+                        shape,
+                        &TREE_ANC_MASKS[..15],
+                        &b_q,
+                        &b_pool,
+                        &b_pt,
+                        &b_partial,
+                        &b_meta,
+                        &b_got,
+                    )
+                    .is_err());
+                    assert!(encode_attention_prefill_tensor_paged_split_tree_int8(
+                        &enc,
+                        layout,
+                        0,
+                        shape,
+                        &TREE_ANC_MASKS,
+                        &b_q,
+                        &b_pool,
+                        &b_pt,
+                        &tiny,
+                        &b_meta,
+                        &b_got,
+                    )
+                    .is_err());
+                    enc.finish().unwrap();
+                }
+
+                // Corrupted branch masks for negative control: swap sibling branches
+                // and flip ancestor bits across every tree node.
+                let mut bad_masks = TREE_ANC_MASKS;
+                bad_masks.reverse();
+                for m in &mut bad_masks {
+                    *m ^= 0x5555;
+                }
+
+                let b_mr_partial = device.buffer(32 * 1024 * 1024).unwrap();
+                let b_mr_meta = device.buffer(1024 * 1024).unwrap();
+                let enc = device.encode().unwrap();
+                encode_rope_k_paged(
+                    &enc, layout, 0, &b_k, 0, &b_pool, &b_pt, total_kv, 0, 64, 0, 10_000.0,
+                )
+                .unwrap();
+                encode_cache_write_v_paged(&enc, layout, 0, &b_v, 0, &b_pool, &b_pt, total_kv, 0)
+                    .unwrap();
+                encode_attention_multirow_paged_tree(
+                    &enc,
+                    layout,
+                    0,
+                    shape,
+                    &TREE_ANC_MASKS,
+                    &b_q,
+                    &b_pool,
+                    &b_pt,
+                    &b_mr_partial,
+                    &b_mr_meta,
+                    &b_mr_ref,
+                )
+                .unwrap();
+                encode_attention_prefill_tensor_paged_split_tree_int8(
+                    &enc,
+                    layout,
+                    0,
+                    shape,
+                    &TREE_ANC_MASKS,
+                    &b_q,
+                    &b_pool,
+                    &b_pt,
+                    &b_partial,
+                    &b_meta,
+                    &b_got,
+                )
+                .unwrap();
+                encode_attention_prefill_tensor_paged_split_tree_int8(
+                    &enc, layout, 0, shape, &bad_masks, &b_q, &b_pool, &b_pt, &b_partial, &b_meta,
+                    &b_bad,
+                )
+                .unwrap();
+                enc.finish().unwrap();
+
+                let got = b_got.read_f32().unwrap();
+                let mr_ref = b_mr_ref.read_f32().unwrap();
+                let bad = b_bad.read_f32().unwrap();
+
+                // 1. Full tensor parity vs GPU `attention_multirow_paged_tree`.
+                let mut max_vs_mr = 0.0f32;
+                for (&g, &r) in got.iter().zip(mr_ref.iter()) {
+                    assert!(g.is_finite(), "non-finite split tree output");
+                    max_vs_mr = max_vs_mr.max((g - r).abs());
+                }
+                assert!(
+                    max_vs_mr <= 1e-3,
+                    "split INT8 tree vs multirow_tree mismatch (hd={head_dim}, off={offset}, splits={}): max_abs={max_vs_mr}",
+                    plan.splits
+                );
+
+                // 2. Exact FP32 CPU reference parity across all 16 tree nodes (one head per kv_head,
+                // covering both `qb=0` and partial tail `qb=1` blocks) + corrupted-mask negative control.
+                let pool_bytes = b_pool.read_bytes();
+                let check_heads = [0usize, 6, 12, 18];
+                let all_tokens: Vec<usize> = (0..tokens).collect();
+                let sampled_tokens: [usize; 4] = [0, 5, 11, 15];
+                let check_tokens: &[usize] = if offset >= 16_384 {
+                    &sampled_tokens
+                } else {
+                    &all_tokens
+                };
+                let cpu_expected = cpu_tree_ref(
+                    &q_host,
+                    &pool_bytes,
+                    &page_table_host,
+                    layout,
+                    shape,
+                    &TREE_ANC_MASKS,
+                    check_tokens,
+                    &check_heads,
+                );
+                let mut max_vs_cpu = 0.0f32;
+                let mut bad_max_vs_cpu = 0.0f32;
+                for (qi, h, expected_vec) in &cpu_expected {
+                    let row_off = (*qi * qheads + *h) * head_dim;
+                    for d in 0..head_dim {
+                        max_vs_cpu = max_vs_cpu.max((got[row_off + d] - expected_vec[d]).abs());
+                        bad_max_vs_cpu =
+                            bad_max_vs_cpu.max((bad[row_off + d] - expected_vec[d]).abs());
+                    }
+                }
+                assert!(
+                    max_vs_cpu <= 1e-3,
+                    "split INT8 tree vs FP32 CPU reference mismatch (hd={head_dim}, off={offset}, splits={}): max_abs={max_vs_cpu}",
+                    plan.splits
+                );
+                assert!(
+                    bad_max_vs_cpu > 1e-2,
+                    "negative control failed: corrupted anc_masks stayed within {bad_max_vs_cpu} of FP32 CPU reference (hd={head_dim}, off={offset})"
+                );
+            }
+        }
+
+        // Long-context 16-layer tree benchmark (`offset={46848, 75000}`, `tokens=16`, `HD=256`).
+        if std::env::var("GENIE_BENCH_TENSOR_ATTN").is_ok() {
+            let qheads = 24usize;
+            let kv_heads = 4usize;
+            let head_dim = 256usize;
+            let tokens = 16usize;
+            for &offset in &[46_848usize, 75_000usize] {
+                let total_kv = offset + tokens;
+                let layout =
+                    KvPoolLayout::new(KvFormat::Int8, 16, DEFAULT_KV_PAGE_SIZE, kv_heads, head_dim)
+                        .unwrap();
+                let num_pages = total_kv.div_ceil(layout.page_size);
+                let pt_host: Vec<u32> = (0..num_pages).map(|p| p as u32).collect();
+                let b_q = device.buffer(tokens * qheads * head_dim * 4).unwrap();
+                let b_pool = device.buffer(num_pages * layout.slot_bytes()).unwrap();
+                let b_pt = device.buffer_from_bytes(&u32_bytes(&pt_host)).unwrap();
+                let b_out = device.buffer(tokens * qheads * head_dim * 4).unwrap();
+                let shape = AttentionShape {
+                    tokens,
+                    qheads,
+                    kv_heads,
+                    head_dim,
+                    offset,
+                    capacity: num_pages * layout.page_size,
+                    scale: (head_dim as f32).sqrt().recip(),
+                };
+                let plan = tensor_split_attn_plan(layout, shape).unwrap();
+                let b_partial = device
+                    .buffer(plan.partial_bytes.max(32 * 1024 * 1024))
+                    .unwrap();
+                let b_meta = device.buffer(plan.meta_bytes.max(1024 * 1024)).unwrap();
+
+                let time_it = |split_tree: bool| -> f64 {
+                    for _ in 0..2 {
+                        let enc = device.encode().unwrap();
+                        for l in 0..16 {
+                            if split_tree {
+                                encode_attention_prefill_tensor_paged_split_tree_int8(
+                                    &enc,
+                                    layout,
+                                    l,
+                                    shape,
+                                    &TREE_ANC_MASKS,
+                                    &b_q,
+                                    &b_pool,
+                                    &b_pt,
+                                    &b_partial,
+                                    &b_meta,
+                                    &b_out,
+                                )
+                                .unwrap();
+                            } else {
+                                encode_attention_multirow_paged_tree(
+                                    &enc,
+                                    layout,
+                                    l,
+                                    shape,
+                                    &TREE_ANC_MASKS,
+                                    &b_q,
+                                    &b_pool,
+                                    &b_pt,
+                                    &b_partial,
+                                    &b_meta,
+                                    &b_out,
+                                )
+                                .unwrap();
+                            }
+                        }
+                        enc.finish().unwrap();
+                    }
+                    let t0 = Instant::now();
+                    let enc = device.encode().unwrap();
+                    for l in 0..16 {
+                        if split_tree {
+                            encode_attention_prefill_tensor_paged_split_tree_int8(
+                                &enc,
+                                layout,
+                                l,
+                                shape,
+                                &TREE_ANC_MASKS,
+                                &b_q,
+                                &b_pool,
+                                &b_pt,
+                                &b_partial,
+                                &b_meta,
+                                &b_out,
+                            )
+                            .unwrap();
+                        } else {
+                            encode_attention_multirow_paged_tree(
+                                &enc,
+                                layout,
+                                l,
+                                shape,
+                                &TREE_ANC_MASKS,
+                                &b_q,
+                                &b_pool,
+                                &b_pt,
+                                &b_partial,
+                                &b_meta,
+                                &b_out,
+                            )
+                            .unwrap();
+                        }
+                    }
+                    enc.finish().unwrap();
+                    t0.elapsed().as_secs_f64() * 1e3
+                };
+                let mr_ms = time_it(false);
+                let split_ms = time_it(true);
+                println!(
+                    "=== 16L Int8 Tree KV={offset} M={tokens}: multirow_tree={mr_ms:.2} ms -> split_tree_tensor(s={})={split_ms:.2} ms ({:.2}x) ===",
+                    plan.splits,
+                    mr_ms / split_ms
                 );
             }
         }
@@ -7180,6 +10552,3074 @@ mod tests {
                     assert!(
                         (w - g).abs() <= 1e-4,
                         "Auto tail split mismatch (zp={zp_mode}, rows={tail_r}, idx={i}): got={g}, want={w}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn attention_hd256_int8_prefill_and_split_boundary_matrix_matches_cpu_reference() {
+        use crate::kv_pool::{
+            encode_attention_gqa_paged, KvFormat, KvPoolLayout, DEFAULT_KV_PAGE_SIZE,
+            PAGED_KV_KERNELS,
+        };
+        use crate::nn::{AttentionShape, Q4_TENSOR_KERNEL};
+
+        const TOLERANCE_ABS: f32 = 1.5e-2;
+        const TOLERANCE_REL: f32 = 2.0e-2;
+
+        let mut kernels = vec![Q4_TENSOR_KERNEL];
+        kernels.extend_from_slice(PAGED_KV_KERNELS);
+        let Ok(device) = Device::open(&kernels) else {
+            return;
+        };
+        if !device.supports_w4a8_mxu() {
+            return;
+        }
+
+        let qheads = 12usize;
+        let kv_heads = 2usize;
+        let head_dim = 256usize;
+        let scale = (head_dim as f32).sqrt().recip();
+        let layout =
+            KvPoolLayout::new(KvFormat::Int8, 1, DEFAULT_KV_PAGE_SIZE, kv_heads, head_dim).unwrap();
+
+        // Negative controls: `kv_len = 0, tokens = 0` rejected by `AttentionShape::new`;
+        // `tokens = 1` rejected by tensor prefill/split contracts; unaligned `partial_byte_offset`
+        // and undersized buffers rejected by stage/combine helpers.
+        assert!(
+            AttentionShape::new(0, qheads, head_dim, kv_heads, 0, 1024, scale).is_err(),
+            "zero-query shape must be rejected"
+        );
+        let one_tok_shape =
+            AttentionShape::new(1, qheads, head_dim, kv_heads, 0, 1024, scale).unwrap();
+        assert!(!supports_attention_prefill_tensor_paged(
+            layout,
+            one_tok_shape
+        ));
+        assert!(!supports_attention_prefill_tensor_paged_split_int8(
+            layout,
+            one_tok_shape
+        ));
+
+        // Build 256 distinct physical INT8 KV pages (8,192 physical token slots) with non-uniform
+        // scales so online softmax rescales (`LAZY_MAX_STEP`) and folded `v_scale` are exercised,
+        // then map 2,260 logical pages (`72,320` tokens) onto them via a non-monotonic page table.
+        let num_phys_pages = 256usize;
+        let max_logical_tokens = 70_033usize + 2048usize;
+        let num_logical_pages = max_logical_tokens.div_ceil(layout.page_size);
+        let slot_bytes = layout.slot_bytes();
+        let k_off = layout.k_offset(0) as usize;
+        let ks_off = layout.k_scale_offset(0) as usize;
+        let v_off = layout.v_offset(0) as usize;
+        let vs_off = layout.v_scale_offset(0) as usize;
+
+        let mut pool_host = vec![0u8; num_phys_pages * slot_bytes];
+        for phys in 0..num_phys_pages {
+            let p_base = phys * slot_bytes;
+            for ip in 0..layout.page_size {
+                for kvh in 0..kv_heads {
+                    let tok_id = phys * layout.page_size + ip;
+                    // Periodically inject higher-scale spikes to trigger online-softmax rescales.
+                    let spike = if (tok_id * 13 + kvh * 7).is_multiple_of(97) {
+                        0.055f32
+                    } else {
+                        0.014f32
+                    };
+                    let ks = spike * (0.75 + ((tok_id * 5 + kvh * 3) % 11) as f32 * 0.05);
+                    let vs = 0.009f32 + ((tok_id * 11 + kvh * 5) % 19) as f32 * 0.0035;
+                    let sc_idx = (ip * kv_heads + kvh) * 4;
+                    pool_host[p_base + ks_off + sc_idx..p_base + ks_off + sc_idx + 4]
+                        .copy_from_slice(&ks.to_le_bytes());
+                    pool_host[p_base + vs_off + sc_idx..p_base + vs_off + sc_idx + 4]
+                        .copy_from_slice(&vs.to_le_bytes());
+
+                    let hd_idx = (ip * kv_heads + kvh) * head_dim;
+                    for d in 0..head_dim {
+                        let h1 = ((tok_id as u64)
+                            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                            .wrapping_add((d as u64) * 131 + (kvh as u64) * 17)
+                            >> 56) as i32
+                            - 128;
+                        let h2 = ((tok_id as u64)
+                            .wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                            .wrapping_add((d as u64) * 257 + (kvh as u64) * 31)
+                            >> 56) as i32
+                            - 128;
+                        let kc = h1.clamp(-127, 127) as i8;
+                        let vc = h2.clamp(-127, 127) as i8;
+                        pool_host[p_base + k_off + hd_idx + d] = kc as u8;
+                        pool_host[p_base + v_off + hd_idx + d] = vc as u8;
+                    }
+                }
+            }
+        }
+
+        let pt_host: Vec<u32> = (0..num_logical_pages)
+            .map(|lp| ((lp * 73 + 19) % num_phys_pages) as u32)
+            .collect();
+        let pt_host_lane1: Vec<u32> = (0..num_logical_pages)
+            .map(|lp| ((lp * 41 + 7) % num_phys_pages) as u32)
+            .collect();
+        let mut pt_both = pt_host.clone();
+        pt_both.extend_from_slice(&pt_host_lane1);
+
+        let max_q = 2048usize;
+        let q_host = prng_f32((max_q + 32) * qheads * head_dim, 0x70a1_b2c3, 1.15);
+
+        let b_pool = device.buffer_from_bytes(&pool_host).unwrap();
+        let b_pt = device.buffer_from_bytes(&u32_bytes(&pt_both)).unwrap();
+        let b_q = device.buffer_from_bytes(&f32_bytes(&q_host)).unwrap();
+        let b_out = device.buffer((max_q + 32) * qheads * head_dim * 4).unwrap();
+        let b_partial = device.buffer(MAX_TENSOR_SPLIT_PARTIAL_BYTES).unwrap();
+        let b_meta = device.buffer(4 * 1024 * 1024).unwrap();
+
+        // Negative control on misaligned `partial_byte_offset`.
+        {
+            let bad_sh =
+                AttentionShape::new(8, qheads, head_dim, kv_heads, 4096, 8192, scale).unwrap();
+            let enc = device.encode().unwrap();
+            let err = encode_attention_prefill_tensor_paged_split_int8_stage_at(
+                &enc, layout, 0, bad_sh, &b_q, 0, &b_pool, &b_pt, 0, &b_partial, 8, &b_meta, 0,
+            )
+            .expect_err("misaligned partial_byte_offset must be rejected");
+            assert!(matches!(err, GpuError::Encode(_)));
+            let _ = enc.finish();
+        }
+
+        // Exact FP32 CPU reference over all logical keys `0..k_end` using pre-decoded physical
+        // slot dot products (`8,192` slots) followed by exact sequential `0..k_end` FP32 softmax
+        // and weighted V accumulation over `page_table`.
+        let gqa = qheads / kv_heads;
+        let check_row_head = |got: &[f32],
+                              q_slice: &[f32],
+                              pt: &[u32],
+                              qi: usize,
+                              h: usize,
+                              k_limit: usize,
+                              tree_mask_opt: Option<(usize, u32)>,
+                              ctx: &str| {
+            let kvh = h / gqa;
+            let q_row = &q_slice[(qi * qheads + h) * head_dim..(qi * qheads + h + 1) * head_dim];
+            let num_slots = num_phys_pages * layout.page_size;
+            let mut slot_logits = vec![0.0f32; num_slots];
+            for phys in 0..num_phys_pages {
+                let p_base = phys * slot_bytes;
+                for ip in 0..layout.page_size {
+                    let ks = f32::from_le_bytes(
+                        pool_host[p_base + ks_off + (ip * kv_heads + kvh) * 4
+                            ..p_base + ks_off + (ip * kv_heads + kvh) * 4 + 4]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    let k_ptr = &pool_host[p_base + k_off + (ip * kv_heads + kvh) * head_dim
+                        ..p_base + k_off + (ip * kv_heads + kvh + 1) * head_dim];
+                    let mut dot = 0.0f32;
+                    for d in 0..head_dim {
+                        dot += q_row[d] * (k_ptr[d] as i8 as f32);
+                    }
+                    slot_logits[phys * layout.page_size + ip] = dot * ks * scale;
+                }
+            }
+
+            let mut m_max = f32::NEG_INFINITY;
+            for key in 0..k_limit {
+                if let Some((off, mask)) = tree_mask_opt {
+                    if key >= off && ((mask >> (key - off)) & 1) == 0 {
+                        continue;
+                    }
+                }
+                let slot = (pt[key / layout.page_size] as usize) * layout.page_size
+                    + (key % layout.page_size);
+                m_max = m_max.max(slot_logits[slot]);
+            }
+            let mut slot_weights = vec![0.0f32; num_slots];
+            let mut denom = 0.0f32;
+            for key in 0..k_limit {
+                if let Some((off, mask)) = tree_mask_opt {
+                    if key >= off && ((mask >> (key - off)) & 1) == 0 {
+                        continue;
+                    }
+                }
+                let slot = (pt[key / layout.page_size] as usize) * layout.page_size
+                    + (key % layout.page_size);
+                let w = (slot_logits[slot] - m_max).exp();
+                denom += w;
+                slot_weights[slot] += w;
+            }
+            let inv_denom = if denom > 0.0 { 1.0 / denom } else { 0.0 };
+            let mut ref_out = vec![0.0f32; head_dim];
+            for phys in 0..num_phys_pages {
+                let p_base = phys * slot_bytes;
+                for ip in 0..layout.page_size {
+                    let w = slot_weights[phys * layout.page_size + ip] * inv_denom;
+                    if w == 0.0 {
+                        continue;
+                    }
+                    let vs = f32::from_le_bytes(
+                        pool_host[p_base + vs_off + (ip * kv_heads + kvh) * 4
+                            ..p_base + vs_off + (ip * kv_heads + kvh) * 4 + 4]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    let w_scaled = w * vs;
+                    let v_ptr = &pool_host[p_base + v_off + (ip * kv_heads + kvh) * head_dim
+                        ..p_base + v_off + (ip * kv_heads + kvh + 1) * head_dim];
+                    for d in 0..head_dim {
+                        ref_out[d] += w_scaled * (v_ptr[d] as i8 as f32);
+                    }
+                }
+            }
+
+            let got_row = &got[(qi * qheads + h) * head_dim..(qi * qheads + h + 1) * head_dim];
+            for d in 0..head_dim {
+                let diff = (got_row[d] - ref_out[d]).abs();
+                let limit = TOLERANCE_ABS.max(TOLERANCE_REL * ref_out[d].abs());
+                assert!(
+                    diff <= limit,
+                    "{ctx} qi={qi} h={h} d={d}: got={} ref={} diff={diff} limit={limit}",
+                    got_row[d],
+                    ref_out[d]
+                );
+            }
+        };
+
+        let kv_offsets = [0usize, 1, 30, 31, 32, 33, 4096, 70_000];
+        let query_counts = [1usize, 8, 16, 64, 141, 256, 512, 1024, 2048];
+
+        for &offset in &kv_offsets {
+            for &num_queries in &query_counts {
+                // `offset = 30` is specifically paired with `num_queries = 1` so `total_kv = 31`
+                // (`< 32` single-page partial tail) is covered alongside `offset = 31`.
+                if offset == 30 && num_queries != 1 {
+                    continue;
+                }
+                let total_kv = offset + num_queries;
+                let cap = total_kv.div_ceil(layout.page_size) * layout.page_size;
+                let shape = AttentionShape::new(
+                    num_queries,
+                    qheads,
+                    head_dim,
+                    kv_heads,
+                    offset,
+                    cap,
+                    scale,
+                )
+                .unwrap();
+
+                let mut sample_q = vec![0usize];
+                for &cand in &[
+                    1usize,
+                    7,
+                    8,
+                    15,
+                    16,
+                    63,
+                    64,
+                    95,
+                    96,
+                    140,
+                    num_queries / 2,
+                    num_queries.saturating_sub(1),
+                ] {
+                    if cand < num_queries && !sample_q.contains(&cand) {
+                        sample_q.push(cand);
+                    }
+                }
+
+                if num_queries == 1 {
+                    let enc = device.encode().unwrap();
+                    encode_attention_gqa_paged(
+                        &enc, layout, 0, shape, &b_q, &b_pool, &b_pt, &b_out,
+                    )
+                    .unwrap();
+                    enc.finish().unwrap();
+                    let got = b_out.read_f32().unwrap();
+                    for &h in &[0usize, 5, 6, 11] {
+                        check_row_head(
+                            &got,
+                            &q_host,
+                            &pt_host,
+                            0,
+                            h,
+                            offset + 1,
+                            None,
+                            &format!("gqa_paged(off={offset},q=1,total_kv={total_kv})"),
+                        );
+                    }
+                    continue;
+                }
+
+                // 1. Unsplit `encode_attention_prefill_tensor_paged` when `supports_attention_prefill_tensor_paged`
+                //    holds (`num_queries >= 16`).
+                if supports_attention_prefill_tensor_paged(layout, shape) {
+                    let enc = device.encode().unwrap();
+                    encode_attention_prefill_tensor_paged(
+                        &enc, layout, 0, shape, &b_q, &b_pool, &b_pt, &b_out,
+                    )
+                    .unwrap();
+                    enc.finish().unwrap();
+                    let got = b_out.read_f32().unwrap();
+                    for &qi in &sample_q {
+                        for &h in &[0usize, 7] {
+                            check_row_head(
+                                &got,
+                                &q_host,
+                                &pt_host,
+                                qi,
+                                h,
+                                offset + qi + 1,
+                                None,
+                                &format!("prefill_int8(off={offset},q={num_queries})"),
+                            );
+                        }
+                    }
+                }
+
+                // 2. Split-KV `encode_attention_prefill_tensor_paged_split_int8` whenever scratch fits.
+                let plan = tensor_split_attn_plan(layout, shape).unwrap();
+                if plan.partial_bytes <= b_partial.len() && plan.meta_bytes <= b_meta.len() {
+                    let enc = device.encode().unwrap();
+                    encode_attention_prefill_tensor_paged_split_int8(
+                        &enc, layout, 0, shape, &b_q, &b_pool, &b_pt, &b_partial, &b_meta, &b_out,
+                    )
+                    .unwrap();
+                    enc.finish().unwrap();
+                    let got = b_out.read_f32().unwrap();
+                    for &qi in &sample_q {
+                        for &h in &[0usize, 7] {
+                            check_row_head(
+                                &got,
+                                &q_host,
+                                &pt_host,
+                                qi,
+                                h,
+                                offset + qi + 1,
+                                None,
+                                &format!(
+                                    "split_int8(off={offset},q={num_queries},splits={})",
+                                    plan.splits
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify short-context `offset = 8192, M = 512` and multi-wave `M = 1024` (`256 >= 160` TGs)
+        // stay unsplit while `offset = 70_000, M = 512` (`128 < 160` TGs) uses wave-aligned Split-KV.
+        let qwen_layout =
+            KvPoolLayout::new(KvFormat::Int8, 1, DEFAULT_KV_PAGE_SIZE, 4, 256).unwrap();
+        assert!(!uses_attention_prefill_tensor_paged_split_int8(
+            qwen_layout,
+            AttentionShape::new(512, 24, 256, 4, 8_192, 16_384, scale).unwrap()
+        ));
+        assert!(uses_attention_prefill_tensor_paged_split_int8(
+            qwen_layout,
+            AttentionShape::new(512, 24, 256, 4, 70_000, 81_920, scale).unwrap()
+        ));
+        assert!(!uses_attention_prefill_tensor_paged_split_int8(
+            qwen_layout,
+            AttentionShape::new(1024, 24, 256, 4, 32_768, 81_920, scale).unwrap()
+        ));
+        let plan_w8 = tensor_split_attn_plan(
+            qwen_layout,
+            AttentionShape::new(8, 24, 256, 4, 75_012, 81_920, scale).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(plan_w8.q_blocks, 2);
+        assert_eq!(plan_w8.splits, 25);
+        let plan_w16 = tensor_split_attn_plan(
+            qwen_layout,
+            AttentionShape::new(16, 24, 256, 4, 75_012, 81_920, scale).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(plan_w16.q_blocks, 3);
+        assert_eq!(plan_w16.splits, 16);
+        let plan_m512 = tensor_split_attn_plan(
+            qwen_layout,
+            AttentionShape::new(512, 24, 256, 4, 70_016, 81_920, scale).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(plan_m512.splits, 5);
+        // Verify narrow-KV-head Split-KV scales past 64 splits up to `MAX_TENSOR_INT8_ATTENTION_SPLITS = 128`.
+        let narrow_layout =
+            KvPoolLayout::new(KvFormat::Int8, 1, DEFAULT_KV_PAGE_SIZE, 2, 256).unwrap();
+        let plan_narrow = tensor_split_attn_plan(
+            narrow_layout,
+            AttentionShape::new(4, 12, 256, 2, 75_012, 81_920, scale).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            plan_narrow.splits > 64 && plan_narrow.splits <= 100,
+            "expected >64 splits for 2-KV-head Bq32 wave fill, got {}",
+            plan_narrow.splits
+        );
+        let single_kv_layout =
+            KvPoolLayout::new(KvFormat::Int8, 1, DEFAULT_KV_PAGE_SIZE, 1, 256).unwrap();
+        let plan_single_kv = tensor_split_attn_plan(
+            single_kv_layout,
+            AttentionShape::new(4, 6, 256, 1, 65_532, 81_920, scale).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(plan_single_kv.splits, MAX_TENSOR_INT8_ATTENTION_SPLITS);
+
+        // 3. Overlapped `c = 2` tree verify (`Lane 0: W = 8` on `BQ = 64`, `Lane 1: W = 16` on `BQ = 96`)
+        //    with disjoint `(partial_off, meta_off)` across `offset = 31, 33, 4096, 70_000`.
+        let masks8: [u32; 8] = [
+            0b0000_0001,
+            0b0000_0011,
+            0b0000_0111,
+            0b0000_1111,
+            0b0001_0001,
+            0b0011_0001,
+            0b0100_0011,
+            0b1000_0111,
+        ];
+        let mut masks16 = [0u32; 16];
+        let parent16: [i32; 16] = [-1, 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 8, 9, 10, 12];
+        for r in 0..16 {
+            let bit = 1u32 << r;
+            masks16[r] = if parent16[r] < 0 {
+                bit
+            } else {
+                masks16[parent16[r] as usize] | bit
+            };
+        }
+        for &off0 in &[31usize, 33, 4096, 70_000] {
+            let off1 = off0 + 17;
+            let sh0 = AttentionShape::new(
+                8,
+                qheads,
+                head_dim,
+                kv_heads,
+                off0,
+                (off1 + 32).div_ceil(32) * 32,
+                scale,
+            )
+            .unwrap();
+            let sh1 = AttentionShape::new(
+                16,
+                qheads,
+                head_dim,
+                kv_heads,
+                off1,
+                (off1 + 32).div_ceil(32) * 32,
+                scale,
+            )
+            .unwrap();
+            let q1_elem_off = 8 * qheads * head_dim;
+            let q1_byte_off = q1_elem_off * 4;
+            let pt1_byte_off = num_logical_pages * 4;
+
+            let enc = device.encode().unwrap();
+            let p0 = encode_attention_prefill_tensor_paged_split_tree_int8_stage_at(
+                &enc, layout, 0, sh0, &masks8, &b_q, 0, &b_pool, &b_pt, 0, &b_partial, 0, &b_meta,
+                0,
+            )
+            .unwrap();
+            let part1_off = align_split_scratch_bytes(p0.partial_bytes);
+            let meta1_off = align_split_scratch_bytes(p0.meta_bytes);
+            let p1 = encode_attention_prefill_tensor_paged_split_tree_int8_stage_at(
+                &enc,
+                layout,
+                0,
+                sh1,
+                &masks16,
+                &b_q,
+                q1_byte_off,
+                &b_pool,
+                &b_pt,
+                pt1_byte_off,
+                &b_partial,
+                part1_off,
+                &b_meta,
+                meta1_off,
+            )
+            .unwrap();
+            encode_attention_tensor_split_combine_at(
+                &enc, layout, 0, sh0, p0, &b_partial, 0, &b_meta, 0, &b_out, 0,
+            )
+            .unwrap();
+            encode_attention_tensor_split_combine_at(
+                &enc,
+                layout,
+                0,
+                sh1,
+                p1,
+                &b_partial,
+                part1_off,
+                &b_meta,
+                meta1_off,
+                &b_out,
+                q1_byte_off,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            let got = b_out.read_f32().unwrap();
+            for &qi in &[0usize, 3, 5, 7] {
+                for &h in &[0usize, 7] {
+                    check_row_head(
+                        &got,
+                        &q_host,
+                        &pt_host,
+                        qi,
+                        h,
+                        off0 + 8,
+                        Some((off0, masks8[qi])),
+                        &format!("c2_tree_lane0(off={off0})"),
+                    );
+                }
+            }
+            let got1 = &got[q1_elem_off..q1_elem_off + 16 * qheads * head_dim];
+            let q1_slice = &q_host[q1_elem_off..q1_elem_off + 16 * qheads * head_dim];
+            for &qi in &[0usize, 7, 8, 12, 15] {
+                for &h in &[0usize, 7] {
+                    check_row_head(
+                        got1,
+                        q1_slice,
+                        &pt_host_lane1,
+                        qi,
+                        h,
+                        off1 + 16,
+                        Some((off1, masks16[qi])),
+                        &format!("c2_tree_lane1(off={off1})"),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn attention_prefill_tensor_paged_split_bf16_parity_tree_nan_tail_and_bench() {
+        let Ok(device) = Device::open(&[crate::nn::Q4_TENSOR_KERNEL]) else {
+            return;
+        };
+        if !device.supports_w4a8_mxu() {
+            return;
+        }
+        let f32_to_bf16 = |x: f32| -> u16 { (x.to_bits() >> 16) as u16 };
+        let bf16_to_f32 = |h: u16| -> f32 { f32::from_bits(u32::from(h) << 16) };
+
+        let make_tree_masks = |n: usize| -> Vec<u32> {
+            // Two-branch speculative tree rooted at 0 so sibling masking is strictly exercised.
+            let mut masks = vec![0u32; n];
+            masks[0] = 1u32;
+            for i in 1..n {
+                let parent = if i == 1 || i == (n / 2).max(2) {
+                    0
+                } else {
+                    i - 1
+                };
+                masks[i] = masks[parent] | (1u32 << i);
+            }
+            masks
+        };
+
+        for &(head_dim, qheads, kv_heads) in
+            &[(128usize, 16usize, 4usize), (256usize, 24usize, 4usize)]
+        {
+            let layout = crate::kv_pool::KvPoolLayout::new(
+                crate::kv_pool::KvFormat::Bf16,
+                1,
+                32,
+                kv_heads,
+                head_dim,
+            )
+            .unwrap();
+            let scale = (head_dim as f32).powf(-0.5);
+            let max_kv = 2112usize;
+            let num_pages = max_kv.div_ceil(32);
+
+            let mut pool_bytes = vec![0u8; num_pages * layout.slot_bytes()];
+            // Poison every slot with BF16 NaN (0x7fc0) first so any unmasked tail read fails immediately.
+            for chunk in pool_bytes.as_chunks_mut::<2>().0 {
+                *chunk = 0x7fc0u16.to_le_bytes();
+            }
+            let pt_host: Vec<u32> = (0..num_pages).map(|p| (num_pages - 1 - p) as u32).collect();
+
+            let mut kv_k_f32 = vec![0.0f32; max_kv * kv_heads * head_dim];
+            let mut kv_v_f32 = vec![0.0f32; max_kv * kv_heads * head_dim];
+            let write_kv_range = |pool: &mut [u8],
+                                  k_ref: &mut [f32],
+                                  v_ref: &mut [f32],
+                                  len: usize| {
+                let mut st = 0x51a7_9b3du64 ^ (head_dim as u64);
+                let mut next = || -> f32 {
+                    st = st
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let u = ((st >> 40) as f32) / ((1u32 << 24) as f32);
+                    (u * 2.0 - 1.0) * 0.65
+                };
+                let hbytes = head_dim * 2;
+                let row_bytes = kv_heads * hbytes;
+                for pos in 0..len {
+                    let phys = pt_host[pos / 32] as usize;
+                    let in_page = pos % 32;
+                    let slot = phys * layout.slot_bytes();
+                    for kh in 0..kv_heads {
+                        let k_off =
+                            slot + layout.k_offset(0) as usize + in_page * row_bytes + kh * hbytes;
+                        let v_off =
+                            slot + layout.v_offset(0) as usize + in_page * row_bytes + kh * hbytes;
+                        let base = (pos * kv_heads + kh) * head_dim;
+                        for d in 0..head_dim {
+                            let kf = next();
+                            let vf = next();
+                            let kh16 = f32_to_bf16(kf);
+                            let vh16 = f32_to_bf16(vf);
+                            k_ref[base + d] = bf16_to_f32(kh16);
+                            v_ref[base + d] = bf16_to_f32(vh16);
+                            pool[k_off + d * 2..k_off + d * 2 + 2]
+                                .copy_from_slice(&kh16.to_le_bytes());
+                            pool[v_off + d * 2..v_off + d * 2 + 2]
+                                .copy_from_slice(&vh16.to_le_bytes());
+                        }
+                    }
+                }
+            };
+
+            let cpu_ref = |q_host: &[f32],
+                           k_ref: &[f32],
+                           v_ref: &[f32],
+                           tokens: usize,
+                           offset: usize,
+                           masks: Option<&[u32]>|
+             -> Vec<f32> {
+                let gqa = qheads / kv_heads;
+                let mut out = vec![0.0f32; tokens * qheads * head_dim];
+                let total_kv = offset + tokens;
+                for qi in 0..tokens {
+                    for h in 0..qheads {
+                        let kh = h / gqa;
+                        let q_off = (qi * qheads + h) * head_dim;
+                        let mut scores = vec![f64::NEG_INFINITY; total_kv];
+                        let mut max_s = f64::NEG_INFINITY;
+                        for (kp, score) in scores.iter_mut().enumerate() {
+                            let allow = match masks {
+                                Some(m) => kp < offset || (((m[qi] >> (kp - offset)) & 1u32) != 0),
+                                None => kp <= offset + qi,
+                            };
+                            if !allow {
+                                continue;
+                            }
+                            let k_off = (kp * kv_heads + kh) * head_dim;
+                            let mut dot = 0.0f64;
+                            for d in 0..head_dim {
+                                let qb = bf16_to_f32(f32_to_bf16(q_host[q_off + d])) as f64;
+                                dot += qb * (k_ref[k_off + d] as f64);
+                            }
+                            let s = dot * (scale as f64);
+                            *score = s;
+                            if s > max_s {
+                                max_s = s;
+                            }
+                        }
+                        let mut sum = 0.0f64;
+                        let mut acc = vec![0.0f64; head_dim];
+                        for (kp, &score) in scores.iter().enumerate() {
+                            if !score.is_finite() {
+                                continue;
+                            }
+                            let w = (score - max_s).exp();
+                            sum += w;
+                            let v_off = (kp * kv_heads + kh) * head_dim;
+                            for d in 0..head_dim {
+                                acc[d] += w * (v_ref[v_off + d] as f64);
+                            }
+                        }
+                        let o_off = (qi * qheads + h) * head_dim;
+                        for d in 0..head_dim {
+                            out[o_off + d] = (acc[d] / sum) as f32;
+                        }
+                    }
+                }
+                out
+            };
+
+            let b_pt = device.buffer_from_bytes(&u32_bytes(&pt_host)).unwrap();
+            // Exercise Bq32 (W=4 -> 24 Q-rows), Bq48 (W=8 -> 48 Q-rows), and Bq64
+            // (W=11, 16, 19, 32) across both causal and tree-masked BF16 Split-KV.
+            for &(offset, tokens, test_tree) in &[
+                (2048usize, 4usize, true),
+                (2048usize, 8usize, true),
+                (2048usize, 11usize, true),
+                (2048usize, 16usize, true),
+                (2048usize, 19usize, false),
+                (2048usize, 32usize, false),
+            ] {
+                for chunk in pool_bytes.as_chunks_mut::<2>().0 {
+                    *chunk = 0x7fc0u16.to_le_bytes();
+                }
+                write_kv_range(
+                    &mut pool_bytes,
+                    &mut kv_k_f32,
+                    &mut kv_v_f32,
+                    offset + tokens,
+                );
+                let b_pool = device.buffer_from_bytes(&pool_bytes).unwrap();
+
+                let mut st = 0x9e37_79b9u64 ^ ((head_dim * 31 + tokens) as u64);
+                let q_host: Vec<f32> = (0..tokens * qheads * head_dim)
+                    .map(|_| {
+                        st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        let u = ((st >> 40) as f32) / ((1u32 << 24) as f32);
+                        (u * 2.0 - 1.0) * 0.7
+                    })
+                    .collect();
+                let b_q = device.buffer_from_bytes(&f32_bytes(&q_host)).unwrap();
+                let shape = crate::nn::AttentionShape::new(
+                    tokens, qheads, head_dim, kv_heads, offset, max_kv, scale,
+                )
+                .unwrap();
+                assert!(supports_attention_prefill_tensor_paged_split(layout, shape));
+                assert!(uses_attention_prefill_tensor_paged_split(layout, shape));
+                let plan = tensor_split_attn_plan(layout, shape).unwrap();
+                assert!(plan.splits >= 2);
+                let b_partial = device.buffer(plan.partial_bytes).unwrap();
+                let b_meta = device.buffer(plan.meta_bytes).unwrap();
+                let b_out = device.buffer(tokens * qheads * head_dim * 4).unwrap();
+
+                // 1. Causal Split-KV BF16 parity (with NaN-poisoned tail slots).
+                let enc = device.encode().unwrap();
+                encode_attention_prefill_tensor_paged_split(
+                    &enc, layout, 0, shape, &b_q, &b_pool, &b_pt, &b_partial, &b_meta, &b_out,
+                )
+                .unwrap();
+                enc.finish().unwrap();
+                let got = b_out.read_f32().unwrap();
+                let ref_causal = cpu_ref(&q_host, &kv_k_f32, &kv_v_f32, tokens, offset, None);
+                let max_abs = got
+                    .iter()
+                    .zip(&ref_causal)
+                    .map(|(a, b)| {
+                        assert!(
+                            a.is_finite(),
+                            "non-finite BF16 split output for hd={head_dim} tokens={tokens}"
+                        );
+                        (a - b).abs()
+                    })
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_abs < 3.0e-3,
+                    "BF16 split causal parity failed (hd={head_dim} tokens={tokens} splits={}): max_abs={max_abs:.6}",
+                    plan.splits
+                );
+
+                // 2. Tree-masked Split-KV BF16 parity + negative control.
+                if test_tree {
+                    let masks = make_tree_masks(tokens);
+                    assert!(supports_attention_prefill_tensor_paged_split_tree(
+                        layout, shape
+                    ));
+                    assert!(uses_attention_prefill_tensor_paged_split_tree(
+                        layout, shape
+                    ));
+                    let enc = device.encode().unwrap();
+                    encode_attention_prefill_tensor_paged_split_tree(
+                        &enc, layout, 0, shape, &masks, &b_q, &b_pool, &b_pt, &b_partial, &b_meta,
+                        &b_out,
+                    )
+                    .unwrap();
+                    enc.finish().unwrap();
+                    let got_tree = b_out.read_f32().unwrap();
+                    let ref_tree =
+                        cpu_ref(&q_host, &kv_k_f32, &kv_v_f32, tokens, offset, Some(&masks));
+                    let max_abs_tree = got_tree
+                        .iter()
+                        .zip(&ref_tree)
+                        .map(|(a, b)| {
+                            assert!(a.is_finite(), "non-finite BF16 split tree output");
+                            (a - b).abs()
+                        })
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        max_abs_tree < 3.0e-3,
+                        "BF16 split tree parity failed (hd={head_dim} tokens={tokens}): max_abs={max_abs_tree:.6}"
+                    );
+
+                    // Negative control: corrupt branch-2 root mask so it attends to branch-1 tokens.
+                    let mut bad_masks = masks.clone();
+                    let b2 = (tokens / 2).max(2);
+                    bad_masks[b2] |= 1u32 << 1;
+                    let enc = device.encode().unwrap();
+                    encode_attention_prefill_tensor_paged_split_tree(
+                        &enc, layout, 0, shape, &bad_masks, &b_q, &b_pool, &b_pt, &b_partial,
+                        &b_meta, &b_out,
+                    )
+                    .unwrap();
+                    enc.finish().unwrap();
+                    let got_bad = b_out.read_f32().unwrap();
+                    let diff_neg = got_bad
+                        .iter()
+                        .zip(&ref_tree)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        diff_neg > 1.0e-4,
+                        "BF16 split tree negative control did not diverge: diff={diff_neg:.6}"
+                    );
+                }
+            }
+        }
+
+        if std::env::var("GENIE_BENCH_TENSOR_ATTN").is_ok() {
+            use mtl::MTLComputePipelineState;
+            for kname in [
+                ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ32_HD256_BF16_KERNEL,
+                ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ48_HD256_BF16_KERNEL,
+                ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD256_BF16_KERNEL,
+                ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_BQ32_HD256_BF16_KERNEL,
+                ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_BQ48_HD256_BF16_KERNEL,
+                ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_HD256_BF16_KERNEL,
+            ] {
+                if let Some(pso) = device.pipelines.get(kname) {
+                    println!(
+                        "=== PSO {kname}: max_threads={} static_tg_mem={} ===",
+                        pso.max_total_threads_per_threadgroup(),
+                        pso.static_threadgroup_memory_length(),
+                    );
+                }
+            }
+            let num_layers = 16usize;
+            let qheads = 24usize;
+            let kv_heads = 4usize;
+            let head_dim = 256usize;
+            let kv_len = 65_536usize;
+            let layout = crate::kv_pool::KvPoolLayout::new(
+                crate::kv_pool::KvFormat::Bf16,
+                num_layers,
+                32,
+                kv_heads,
+                head_dim,
+            )
+            .unwrap();
+            let num_pages = kv_len.div_ceil(32);
+            let b_pool = device.buffer(num_pages * layout.slot_bytes()).unwrap();
+            let pt: Vec<u32> = (0..num_pages as u32).collect();
+            let b_pt = device.buffer_from_bytes(&u32_bytes(&pt)).unwrap();
+            let b_q = device.buffer(16 * qheads * head_dim * 4).unwrap();
+            let b_out = device.buffer(16 * qheads * head_dim * 4).unwrap();
+            let b_partial = device.buffer(128 * 16 * qheads * head_dim * 4).unwrap();
+            let b_meta = device.buffer(128 * 16 * qheads * 2 * 4).unwrap();
+            for &rows in &[4usize, 8, 10, 16] {
+                let shape = crate::nn::AttentionShape::new(
+                    rows,
+                    qheads,
+                    head_dim,
+                    kv_heads,
+                    kv_len - rows,
+                    kv_len,
+                    (head_dim as f32).powf(-0.5),
+                )
+                .unwrap();
+                let plan = tensor_split_attn_plan(layout, shape).unwrap();
+                let def_tile = default_tensor_split_query_tile(layout, shape);
+                // Warmup + median of 7
+                for _ in 0..3 {
+                    let enc = device.encode().unwrap();
+                    for l in 0..num_layers {
+                        encode_attention_prefill_tensor_paged_split(
+                            &enc, layout, l, shape, &b_q, &b_pool, &b_pt, &b_partial, &b_meta,
+                            &b_out,
+                        )
+                        .unwrap();
+                    }
+                    enc.finish().unwrap();
+                }
+                let mut times = Vec::new();
+                for _ in 0..7 {
+                    let t0 = std::time::Instant::now();
+                    let enc = device.encode().unwrap();
+                    for l in 0..num_layers {
+                        encode_attention_prefill_tensor_paged_split(
+                            &enc, layout, l, shape, &b_q, &b_pool, &b_pt, &b_partial, &b_meta,
+                            &b_out,
+                        )
+                        .unwrap();
+                    }
+                    enc.finish().unwrap();
+                    times.push(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+                times.sort_by(f64::total_cmp);
+                let med = times[times.len() / 2];
+                let bytes_gb = (num_layers * kv_len * kv_heads * head_dim * 4) as f64 / 1e9;
+                println!(
+                    "BF16 16L 65K W={rows:2}: default={def_tile:?} q_blocks={} splits={:3} med={med:6.2}ms ({:5.1} GB/s)",
+                    plan.q_blocks,
+                    plan.splits,
+                    bytes_gb / (med / 1000.0)
+                );
+                for (tile, kname) in [
+                    (
+                        TensorSplitQueryTile::Bq32,
+                        ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ32_HD256_BF16_KERNEL,
+                    ),
+                    (
+                        TensorSplitQueryTile::Bq48,
+                        ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ48_HD256_BF16_KERNEL,
+                    ),
+                    (
+                        TensorSplitQueryTile::Bq64,
+                        ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD256_BF16_KERNEL,
+                    ),
+                ] {
+                    let q_blocks = (rows * (qheads / kv_heads)).div_ceil(tile.bq());
+                    for &req_s in &[20usize, 30, 40, 60, 80] {
+                        let chunk = kv_len.div_ceil(req_s).div_ceil(PREFILL_ATTN_TENSOR_BK)
+                            * PREFILL_ATTN_TENSOR_BK;
+                        let splits = kv_len.div_ceil(chunk).max(1);
+                        let p = TensorSplitAttnPlan {
+                            q_blocks,
+                            splits,
+                            chunk,
+                            partial_bytes: splits * rows * qheads * head_dim * 4,
+                            meta_bytes: splits * rows * qheads * 8,
+                        };
+                        let mut ts = Vec::new();
+                        for _ in 0..5 {
+                            let t0 = std::time::Instant::now();
+                            let enc = device.encode().unwrap();
+                            for l in 0..num_layers {
+                                let params = TensorPrefillPagedAttnParams {
+                                    slot_bytes: layout.slot_bytes() as u64,
+                                    k_offset: layout.k_offset(l),
+                                    k_scale_offset: layout.k_scale_offset(l),
+                                    v_offset: layout.v_offset(l),
+                                    v_scale_offset: layout.v_scale_offset(l),
+                                    page_size: layout.page_size as u32,
+                                    tokens: shape.tokens as u32,
+                                    qheads: shape.qheads as u32,
+                                    kheads: shape.kv_heads as u32,
+                                    head_dim: shape.head_dim as u32,
+                                    offset: shape.offset as u32,
+                                    splits: p.splits as u32,
+                                    chunk: p.chunk as u32,
+                                    scale: shape.scale,
+                                    _pad: 0,
+                                };
+                                enc.bind(0, &b_q);
+                                enc.bind(1, &b_pool);
+                                enc.bind(2, &b_pt);
+                                enc.bind(3, &b_partial);
+                                enc.bind(4, &b_meta);
+                                enc.set_bytes(5, params.as_raw_bytes());
+                                enc.dispatch_threadgroups(
+                                    kname,
+                                    kv_heads,
+                                    p.q_blocks * p.splits,
+                                    tile.threads_hd256(),
+                                )
+                                .unwrap();
+                                encode_attention_tensor_split_combine_at(
+                                    &enc, layout, l, shape, p, &b_partial, 0, &b_meta, 0, &b_out, 0,
+                                )
+                                .unwrap();
+                            }
+                            enc.finish().unwrap();
+                            ts.push(t0.elapsed().as_secs_f64() * 1000.0);
+                        }
+                        ts.sort_by(f64::total_cmp);
+                        let m = ts[ts.len() / 2];
+                        println!(
+                            "   tile={tile:?} qb={q_blocks} splits={splits:2} tgs={:3} -> {m:6.2}ms ({:5.1} GB/s)",
+                            kv_heads * q_blocks * splits,
+                            bytes_gb / (m / 1000.0)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn split_int8_tiled_bq32_bq48_and_splits128_parity_and_negative_control() {
+        use crate::kv_pool::{
+            encode_attention_paged, encode_cache_write_v_paged, encode_rope_k_paged, KvFormat,
+            KvPoolLayout, DEFAULT_KV_PAGE_SIZE, PAGED_KV_KERNELS,
+        };
+        use crate::nn::{AttentionShape, Q4_TENSOR_KERNEL};
+
+        let mut kernels = vec![Q4_TENSOR_KERNEL];
+        kernels.extend_from_slice(PAGED_KV_KERNELS);
+        let Ok(device) = Device::open(&kernels) else {
+            return;
+        };
+        if !device.supports_w4a8_mxu() {
+            return;
+        }
+
+        let kv_heads = 4usize;
+        let qheads = 24usize;
+        let head_dim = 256usize;
+        let offset = 8160usize;
+        let tokens = 16usize;
+        let total_kv = offset + tokens;
+        let layout =
+            KvPoolLayout::new(KvFormat::Int8, 1, DEFAULT_KV_PAGE_SIZE, kv_heads, head_dim).unwrap();
+        let num_pages = total_kv.div_ceil(layout.page_size);
+        let b_pool = device.buffer(num_pages * layout.slot_bytes()).unwrap();
+        let page_ids: Vec<u32> = (0..num_pages as u32).collect();
+        let pt_bytes: Vec<u8> = page_ids.iter().flat_map(|p| p.to_le_bytes()).collect();
+        let b_pt = device.buffer_from_bytes(&pt_bytes).unwrap();
+
+        let kv_elems = total_kv * kv_heads * head_dim;
+        let mut s = 0x55aa_1357u64;
+        let mut next_f = || -> f32 {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((s >> 40) as i32 - (1 << 23)) as f32) / ((1 << 23) as f32) * 0.6
+        };
+        let k_vals: Vec<f32> = (0..kv_elems).map(|_| next_f()).collect();
+        let v_vals: Vec<f32> = (0..kv_elems).map(|_| next_f()).collect();
+        let b_k = device
+            .buffer_from_bytes(
+                &k_vals
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let b_v = device
+            .buffer_from_bytes(
+                &v_vals
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let enc = device.encode().unwrap();
+        encode_rope_k_paged(
+            &enc, layout, 0, &b_k, 0, &b_pool, &b_pt, total_kv, 0, 0, 0, 10000.0,
+        )
+        .unwrap();
+        encode_cache_write_v_paged(&enc, layout, 0, &b_v, 0, &b_pool, &b_pt, total_kv, 0).unwrap();
+        enc.finish().unwrap();
+
+        let q_vals: Vec<f32> = (0..(tokens * qheads * head_dim))
+            .map(|_| next_f())
+            .collect();
+        let b_q = device
+            .buffer_from_bytes(
+                &q_vals
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+
+        let shape = AttentionShape {
+            tokens,
+            qheads,
+            head_dim,
+            kv_heads,
+            offset,
+            capacity: total_kv + 64,
+            scale: (head_dim as f32).sqrt().recip(),
+        };
+        let out_bytes = tokens * qheads * head_dim * 4;
+        let b_ref = device.buffer(out_bytes).unwrap();
+        let enc = device.encode().unwrap();
+        encode_attention_paged(&enc, layout, 0, shape, &b_q, &b_pool, &b_pt, &b_ref).unwrap();
+        enc.finish().unwrap();
+        let ref_out = b_ref.read_f32().unwrap();
+
+        let max_plan =
+            tensor_split_attn_plan_fixed_splits(layout, shape, TensorSplitQueryTile::Bq32, 128)
+                .unwrap();
+        assert_eq!(max_plan.splits, 128);
+        let b_partial = device.buffer(max_plan.partial_bytes).unwrap();
+        let b_meta = device.buffer(max_plan.meta_bytes).unwrap();
+        let b_out = device.buffer(out_bytes).unwrap();
+
+        for tile in [
+            TensorSplitQueryTile::Bq32,
+            TensorSplitQueryTile::Bq48,
+            TensorSplitQueryTile::Bq64,
+        ] {
+            for splits in [40usize, 64, 96, 128] {
+                let plan =
+                    tensor_split_attn_plan_fixed_splits(layout, shape, tile, splits).unwrap();
+                assert!(plan.splits <= splits && plan.splits >= 32);
+                if splits == 128 {
+                    assert_eq!(plan.splits, 128);
+                }
+                let enc = device.encode().unwrap();
+                encode_attention_prefill_tensor_paged_split_int8_tiled(
+                    &enc, layout, 0, shape, tile, plan, None, &b_q, &b_pool, &b_pt, &b_partial,
+                    &b_meta, &b_out,
+                )
+                .unwrap();
+                enc.finish().unwrap();
+                let got = b_out.read_f32().unwrap();
+                let max_abs = got
+                    .iter()
+                    .zip(&ref_out)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_abs <= 1.5e-2,
+                    "tiled split int8 parity failed (tile={tile:?} splits={splits}): max_abs={max_abs:.6}"
+                );
+            }
+        }
+
+        // Tree mask parity + negative control at splits = 128 on Bq32 and Bq48.
+        let mut masks = vec![0u32; tokens];
+        for (i, mask) in masks.iter_mut().enumerate() {
+            *mask = if i == 0 {
+                1u32
+            } else if i < tokens / 2 {
+                (1u32 << (i + 1)) - 1
+            } else {
+                1u32 | (((1u32 << (i - tokens / 2 + 1)) - 1) << (tokens / 2))
+            };
+        }
+        let plan_ref =
+            tensor_split_attn_plan_fixed_splits(layout, shape, TensorSplitQueryTile::Bq64, 40)
+                .unwrap();
+        let enc = device.encode().unwrap();
+        encode_attention_prefill_tensor_paged_split_int8_tiled(
+            &enc,
+            layout,
+            0,
+            shape,
+            TensorSplitQueryTile::Bq64,
+            plan_ref,
+            Some(&masks),
+            &b_q,
+            &b_pool,
+            &b_pt,
+            &b_partial,
+            &b_meta,
+            &b_ref,
+        )
+        .unwrap();
+        enc.finish().unwrap();
+        let tree_ref = b_ref.read_f32().unwrap();
+        for tile in [TensorSplitQueryTile::Bq32, TensorSplitQueryTile::Bq48] {
+            let plan = tensor_split_attn_plan_fixed_splits(layout, shape, tile, 128).unwrap();
+            let enc = device.encode().unwrap();
+            encode_attention_prefill_tensor_paged_split_int8_tiled(
+                &enc,
+                layout,
+                0,
+                shape,
+                tile,
+                plan,
+                Some(&masks),
+                &b_q,
+                &b_pool,
+                &b_pt,
+                &b_partial,
+                &b_meta,
+                &b_out,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+            let got = b_out.read_f32().unwrap();
+            let max_abs = got
+                .iter()
+                .zip(&tree_ref)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_abs <= 1e-3,
+                "tiled split tree parity failed (tile={tile:?} splits=128): max_abs={max_abs:.6}"
+            );
+        }
+        // Negative control: corrupt branch-2 mask and verify output diverges.
+        let mut bad_masks = masks.clone();
+        bad_masks[tokens / 2] |= 1u32 << 1;
+        let plan_bad =
+            tensor_split_attn_plan_fixed_splits(layout, shape, TensorSplitQueryTile::Bq48, 128)
+                .unwrap();
+        let enc = device.encode().unwrap();
+        encode_attention_prefill_tensor_paged_split_int8_tiled(
+            &enc,
+            layout,
+            0,
+            shape,
+            TensorSplitQueryTile::Bq48,
+            plan_bad,
+            Some(&bad_masks),
+            &b_q,
+            &b_pool,
+            &b_pt,
+            &b_partial,
+            &b_meta,
+            &b_out,
+        )
+        .unwrap();
+        enc.finish().unwrap();
+        let got_bad = b_out.read_f32().unwrap();
+        let diff_neg = got_bad
+            .iter()
+            .zip(&tree_ref)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff_neg > 1e-4,
+            "tiled split tree negative control did not diverge: diff={diff_neg:.6}"
+        );
+    }
+
+    #[test]
+    fn mxu_spread_k_and_fused_gate_up_swiglu_i8_parity_and_negative_control() {
+        use crate::nn::Q4_TENSOR_KERNEL;
+
+        let Ok(device) = Device::open(&[Q4_TENSOR_KERNEL]) else {
+            return;
+        };
+        if !device.supports_w4a8_mxu() {
+            return;
+        }
+
+        let in_features = 512usize;
+        let intermediate = 512usize;
+        let out_features = intermediate * 2;
+        let groups = in_features / 64;
+        let words = in_features / 8;
+
+        let mut packed = Vec::with_capacity(out_features * words * 4);
+        let mut scales = Vec::with_capacity(out_features * groups * 2);
+        let mut biases = Vec::with_capacity(out_features * groups * 2);
+        let mut s = 0x1357_9bdfu64;
+        for r in 0..out_features {
+            for g in 0..groups {
+                let sc = 0.012 + ((r * 7 + g * 3) % 11) as f32 * 0.0015;
+                let bi = -7.5 * sc + (((r + g) % 5) as f32 - 2.0) * 0.001;
+                scales.extend_from_slice(&((sc.to_bits() >> 16) as u16).to_le_bytes());
+                biases.extend_from_slice(&((bi.to_bits() >> 16) as u16).to_le_bytes());
+                for _ in 0..8 {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    packed.extend_from_slice(&((s >> 32) as u32).to_le_bytes());
+                }
+            }
+        }
+        let b_packed = device.buffer_from_bytes(&packed).unwrap();
+        let b_scales = device.buffer_from_bytes(&scales).unwrap();
+        let b_biases = device.buffer_from_bytes(&biases).unwrap();
+        let w_gu = repack_q4_slices_to_mxu(
+            &device,
+            in_features,
+            MxuGroupSize::G64,
+            &[(out_features, &b_packed, &b_scales, &b_biases)],
+        )
+        .unwrap();
+
+        for rows in [1usize, 8, 16, 32] {
+            let x_vals: Vec<f32> = (0..(rows * in_features))
+                .map(|i| (((i * 29 + 11) % 97) as f32 - 48.0) * 0.025)
+                .collect();
+            let b_x = device
+                .buffer_from_bytes(
+                    &x_vals
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            let b_norm = device
+                .buffer_from_bytes(
+                    &vec![1.0f32; in_features]
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            let b_codes = device
+                .buffer(crate::nn::w4a8_codes_bytes(rows, in_features))
+                .unwrap();
+            let b_sc = device
+                .buffer(crate::nn::w4a8_scales_bytes(rows, in_features))
+                .unwrap();
+            let enc = device.encode().unwrap();
+            encode_rmsnorm_to_i8_g64(
+                &enc,
+                rows,
+                in_features,
+                1e-6,
+                &b_x,
+                &b_norm,
+                &b_codes,
+                &b_sc,
+                None,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            // 1. Spread K-walk parity vs lockstep across M16Sk4, M16Sk8, M32Sk2, M32N64.
+            let b_out0 = device.buffer(rows * out_features * 4).unwrap();
+            let b_out1 = device.buffer(rows * out_features * 4).unwrap();
+            for sched in [
+                MxuSchedule::M16Sk4,
+                MxuSchedule::M16Sk8,
+                MxuSchedule::M32Sk2,
+                MxuSchedule::M32N64,
+            ] {
+                let enc = device.encode().unwrap();
+                encode_q4_matmul_w4a8_mxu_opts(
+                    &enc,
+                    rows,
+                    in_features,
+                    &b_codes,
+                    &b_sc,
+                    &w_gu,
+                    &b_out0,
+                    0,
+                    None,
+                    MxuEpilogue::F32,
+                    sched,
+                    false,
+                )
+                .unwrap();
+                encode_q4_matmul_w4a8_mxu_opts(
+                    &enc,
+                    rows,
+                    in_features,
+                    &b_codes,
+                    &b_sc,
+                    &w_gu,
+                    &b_out1,
+                    0,
+                    None,
+                    MxuEpilogue::F32,
+                    sched,
+                    true,
+                )
+                .unwrap();
+                enc.finish().unwrap();
+                let o0 = b_out0.read_f32().unwrap();
+                let o1 = b_out1.read_f32().unwrap();
+                let max_abs = o0
+                    .iter()
+                    .zip(&o1)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_abs <= 1e-4,
+                    "spread_k parity failed (rows={rows} sched={sched:?}): max_abs={max_abs:.6}"
+                );
+            }
+
+            // 2. 1-pass fused gate+up+SwiGLU -> i8_g64 parity vs 2-pass BF16 + swiglu_concat_bf16_to_i8_g64.
+            if rows <= 16 {
+                let b_gu_bf16 = device.buffer(rows * out_features * 2).unwrap();
+                let b_ref_codes = device
+                    .buffer(crate::nn::w4a8_codes_bytes(rows, intermediate))
+                    .unwrap();
+                let b_ref_sc = device
+                    .buffer(crate::nn::w4a8_scales_bytes(rows, intermediate))
+                    .unwrap();
+                let b_got_codes = device
+                    .buffer(crate::nn::w4a8_codes_bytes(rows, intermediate))
+                    .unwrap();
+                let b_got_sc = device
+                    .buffer(crate::nn::w4a8_scales_bytes(rows, intermediate))
+                    .unwrap();
+
+                let enc = device.encode().unwrap();
+                encode_q4_matmul_w4a8_mxu_opts(
+                    &enc,
+                    rows,
+                    in_features,
+                    &b_codes,
+                    &b_sc,
+                    &w_gu,
+                    &b_gu_bf16,
+                    0,
+                    None,
+                    MxuEpilogue::Bf16,
+                    MxuSchedule::M16Sk4,
+                    true,
+                )
+                .unwrap();
+                encode_swiglu_concat_bf16_to_i8_g64(
+                    &enc,
+                    rows,
+                    intermediate,
+                    &b_gu_bf16,
+                    &b_ref_codes,
+                    &b_ref_sc,
+                )
+                .unwrap();
+                encode_q4_matmul_w4a8_mxu_gate_up_swiglu_i8(
+                    &enc,
+                    rows,
+                    intermediate,
+                    in_features,
+                    &b_codes,
+                    &b_sc,
+                    &w_gu,
+                    &b_got_codes,
+                    &b_got_sc,
+                    true,
+                )
+                .unwrap();
+                enc.finish().unwrap();
+
+                let dequant_i8 = |codes_buf: &Buffer, sc_buf: &Buffer| -> Vec<f32> {
+                    let sr = w4a8_storage_rows(rows);
+                    let cbytes = codes_buf.read_bytes();
+                    let svals = sc_buf.read_f32().unwrap();
+                    let mut out = vec![0.0f32; rows * intermediate];
+                    for r in 0..rows {
+                        for col in 0..intermediate {
+                            let g = col / 64;
+                            let sc = svals[(g * sr + r) * 2];
+                            out[r * intermediate + col] =
+                                (cbytes[r * intermediate + col] as i8) as f32 * sc;
+                        }
+                    }
+                    out
+                };
+                let ref_dq = dequant_i8(&b_ref_codes, &b_ref_sc);
+                let got_dq = dequant_i8(&b_got_codes, &b_got_sc);
+                let (mut err2, mut ref2) = (0.0f64, 0.0f64);
+                for (a, b) in got_dq.iter().zip(&ref_dq) {
+                    let d = (*a - *b) as f64;
+                    err2 += d * d;
+                    ref2 += (*b as f64) * (*b as f64);
+                }
+                let rel_rms = (err2 / ref2.max(1e-12)).sqrt();
+                assert!(
+                    rel_rms <= 1.5e-2,
+                    "1-pass gate+up+SwiGLU i8 parity failed (rows={rows}): rel_rms={rel_rms:.6}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual Apple10 GPU microbenchmark for Split-KV INT8 attention query tiles and splits<=128"]
+    fn microbench_split_int8_attention_tiles_and_splits() {
+        use crate::kv_pool::{
+            encode_cache_write_v_paged, encode_rope_k_paged, KvFormat, KvPoolLayout,
+            DEFAULT_KV_PAGE_SIZE, PAGED_KV_KERNELS,
+        };
+        use crate::nn::{AttentionShape, Q4_TENSOR_KERNEL};
+        use std::time::Instant;
+
+        let mut kernels = vec![Q4_TENSOR_KERNEL];
+        kernels.extend_from_slice(PAGED_KV_KERNELS);
+        let Ok(device) = Device::open(&kernels) else {
+            return;
+        };
+        if !device.supports_w4a8_mxu() {
+            return;
+        }
+
+        let kv_heads = 4usize;
+        let qheads = 24usize;
+        let head_dim = 256usize;
+        let max_kv = 131_072usize + 64;
+        let layout =
+            KvPoolLayout::new(KvFormat::Int8, 1, DEFAULT_KV_PAGE_SIZE, kv_heads, head_dim).unwrap();
+        let num_pages = max_kv.div_ceil(layout.page_size);
+        let b_pool = device.buffer(num_pages * layout.slot_bytes()).unwrap();
+        let page_ids: Vec<u32> = (0..num_pages as u32).collect();
+        let pt_bytes: Vec<u8> = page_ids.iter().flat_map(|p| p.to_le_bytes()).collect();
+        let b_pt = device.buffer_from_bytes(&pt_bytes).unwrap();
+        let chunk_kv = 4096usize;
+        let k_vals = vec![0.1f32; chunk_kv * kv_heads * head_dim];
+        let k_bytes: Vec<u8> = k_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let b_k = device.buffer_from_bytes(&k_bytes).unwrap();
+        let enc = device.encode().unwrap();
+        let mut pos = 0usize;
+        while pos < max_kv {
+            let n = chunk_kv.min(max_kv - pos);
+            encode_rope_k_paged(
+                &enc, layout, 0, &b_k, 0, &b_pool, &b_pt, n, pos, 0, 0, 10000.0,
+            )
+            .unwrap();
+            encode_cache_write_v_paged(&enc, layout, 0, &b_k, 0, &b_pool, &b_pt, n, pos).unwrap();
+            pos += n;
+        }
+        enc.finish().unwrap();
+
+        let b_q = device.buffer(32 * qheads * head_dim * 4).unwrap();
+        let b_out = device.buffer(32 * qheads * head_dim * 4).unwrap();
+        let b_partial = device.buffer(128 * 32 * qheads * head_dim * 4).unwrap();
+        let b_meta = device.buffer(128 * 32 * qheads * 2 * 4).unwrap();
+
+        for offset in [65_536usize, 98_304, 131_072] {
+            for tokens in [8usize, 16, 32] {
+                let shape = AttentionShape {
+                    tokens,
+                    qheads,
+                    head_dim,
+                    kv_heads,
+                    offset,
+                    capacity: max_kv,
+                    scale: (head_dim as f32).sqrt().recip(),
+                };
+                println!("=== Attn 16L HD=256 GQA=6 KV={offset} M={tokens} ===");
+                for tile in [
+                    TensorSplitQueryTile::Bq64,
+                    TensorSplitQueryTile::Bq48,
+                    TensorSplitQueryTile::Bq32,
+                ] {
+                    let split_set: &[usize] = match (tile, tokens) {
+                        (TensorSplitQueryTile::Bq64, 8) => &[40, 60, 80, 120, 128],
+                        (TensorSplitQueryTile::Bq48, 8) => &[40, 60, 80, 120, 128],
+                        (TensorSplitQueryTile::Bq32, 8) => &[30, 40, 60, 80, 120],
+                        (TensorSplitQueryTile::Bq64, 16) => &[20, 30, 40, 60, 80],
+                        (TensorSplitQueryTile::Bq48, 16) => &[20, 30, 40, 60, 80],
+                        (TensorSplitQueryTile::Bq32, 16) => &[20, 30, 40, 60, 80],
+                        _ => &[10, 14, 20, 30, 40, 60],
+                    };
+                    let mut line = format!("  {tile:?}:");
+                    for &s_req in split_set {
+                        let plan = tensor_split_attn_plan_fixed_splits(layout, shape, tile, s_req)
+                            .unwrap();
+                        for _ in 0..2 {
+                            let enc = device.encode().unwrap();
+                            encode_attention_prefill_tensor_paged_split_int8_tiled(
+                                &enc, layout, 0, shape, tile, plan, None, &b_q, &b_pool, &b_pt,
+                                &b_partial, &b_meta, &b_out,
+                            )
+                            .unwrap();
+                            enc.finish().unwrap();
+                        }
+                        let mut runs = Vec::with_capacity(5);
+                        for _ in 0..5 {
+                            let t0 = Instant::now();
+                            let enc = device.encode().unwrap();
+                            for _ in 0..16 {
+                                encode_attention_prefill_tensor_paged_split_int8_tiled(
+                                    &enc, layout, 0, shape, tile, plan, None, &b_q, &b_pool, &b_pt,
+                                    &b_partial, &b_meta, &b_out,
+                                )
+                                .unwrap();
+                            }
+                            enc.finish().unwrap();
+                            runs.push(t0.elapsed().as_secs_f64() * 1e3);
+                        }
+                        runs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                        let tgs = kv_heads * plan.q_blocks * plan.splits;
+                        line.push_str(&format!(" s={}({}tg):{:.2}ms", plan.splits, tgs, runs[2]));
+                    }
+                    println!("{line}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual Apple10 GPU microbenchmark for small-M verify linear M=2..32"]
+    fn microbench_verify_linear_small_m_ab() {
+        use crate::nn::{
+            encode_f32_to_f16, encode_q4_matmul_skinny_f16, encode_q4_matmul_skinny_f16_fused2,
+            encode_q4_matmul_tensor_f16, encode_rmsnorm_to_f16_rowsums, TensorMatmulShape,
+            Q4_F16_FUSED_KERNELS, Q4_SKINNY_KERNELS, Q4_TENSOR_KERNEL,
+        };
+        use std::time::Instant;
+
+        let mut kernels = vec![Q4_TENSOR_KERNEL, "f32_to_f16", "rmsnorm_to_f16_rowsums"];
+        kernels.extend_from_slice(Q4_SKINNY_KERNELS);
+        kernels.extend_from_slice(Q4_F16_FUSED_KERNELS);
+        let Ok(device) = Device::open(&kernels) else {
+            return;
+        };
+        if !device.supports_w4a8_mxu() {
+            return;
+        }
+
+        let make_q4 = |out_f: usize, in_f: usize| -> (Buffer, Buffer, Buffer, MxuQ4Weight) {
+            let p = device.buffer(out_f * (in_f / 8) * 4).unwrap();
+            let sc = device.buffer(out_f * (in_f / 64) * 2).unwrap();
+            let bi = device.buffer(out_f * (in_f / 64) * 2).unwrap();
+            let mxu =
+                repack_q4_slices_to_mxu(&device, in_f, MxuGroupSize::G64, &[(out_f, &p, &sc, &bi)])
+                    .unwrap();
+            (p, sc, bi, mxu)
+        };
+
+        // 1. All 4 dense 27B shapes at M = 8, 16, 32: skinny_f16 vs BF16 tensor vs MXU W4A8 (lockstep & spread_k).
+        for (label, in_f, out_f) in [
+            ("5120->17408", 5120usize, 17408usize),
+            ("17408->5120", 17408usize, 5120usize),
+            ("5120->6144", 5120usize, 6144usize),
+            ("5120->12288", 5120usize, 12288usize),
+        ] {
+            let (p, sc, bi, mxu) = make_q4(out_f, in_f);
+            let b_x = device.buffer(32 * in_f * 4).unwrap();
+            let b_norm = device.buffer(in_f * 4).unwrap();
+            let b_f16 = device
+                .buffer(crate::nn::q4_tensor_padded_rows(32) * in_f * 2)
+                .unwrap();
+            let b_rs = device
+                .buffer(crate::nn::skinny_row_sums_bytes(in_f))
+                .unwrap();
+            let b_codes = device
+                .buffer(crate::nn::w4a8_codes_bytes(32, in_f))
+                .unwrap();
+            let b_xsc = device
+                .buffer(crate::nn::w4a8_scales_bytes(32, in_f))
+                .unwrap();
+            let b_out = device.buffer(32 * out_f * 4).unwrap();
+
+            for rows in [2usize, 4, 6, 8, 16, 32] {
+                let enc = device.encode().unwrap();
+                encode_f32_to_f16(&enc, &b_x, &b_f16, rows, in_f).unwrap();
+                if rows <= 8 {
+                    encode_rmsnorm_to_f16_rowsums(
+                        &enc, &b_x, &b_norm, &b_f16, &b_rs, in_f, rows, 1e-6,
+                    )
+                    .unwrap();
+                }
+                encode_rmsnorm_to_i8_g64(
+                    &enc, rows, in_f, 1e-6, &b_x, &b_norm, &b_codes, &b_xsc, None,
+                )
+                .unwrap();
+                enc.finish().unwrap();
+
+                let time_us = |f: &dyn Fn(&Encoder<'_>)| -> f64 {
+                    for _ in 0..3 {
+                        let enc = device.encode().unwrap();
+                        f(&enc);
+                        enc.finish().unwrap();
+                    }
+                    let mut runs = Vec::with_capacity(5);
+                    for _ in 0..5 {
+                        let t0 = Instant::now();
+                        let enc = device.encode().unwrap();
+                        for _ in 0..16 {
+                            f(&enc);
+                        }
+                        enc.finish().unwrap();
+                        runs.push(t0.elapsed().as_secs_f64() * 1e6 / 16.0);
+                    }
+                    runs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    runs[2]
+                };
+
+                let skinny_us = if rows <= 8 {
+                    time_us(&|enc| {
+                        encode_q4_matmul_skinny_f16(
+                            enc, rows, out_f, in_f, &b_f16, &b_rs, &p, &sc, &bi, &b_out,
+                        )
+                        .unwrap();
+                    })
+                } else {
+                    0.0
+                };
+                let f16_m32_us = time_us(&|enc| {
+                    encode_q4_matmul_tensor_f16(
+                        enc,
+                        TensorMatmulShape::new(rows, out_f, in_f).unwrap(),
+                        &b_f16,
+                        &p,
+                        &sc,
+                        &bi,
+                        &b_out,
+                    )
+                    .unwrap();
+                });
+                let mxu_lock_us = time_us(&|enc| {
+                    encode_q4_matmul_w4a8_mxu_opts(
+                        enc,
+                        rows,
+                        in_f,
+                        &b_codes,
+                        &b_xsc,
+                        &mxu,
+                        &b_out,
+                        0,
+                        None,
+                        MxuEpilogue::Bf16,
+                        MxuSchedule::Auto,
+                        false,
+                    )
+                    .unwrap();
+                });
+                let mxu_spr_us = time_us(&|enc| {
+                    encode_q4_matmul_w4a8_mxu_opts(
+                        enc,
+                        rows,
+                        in_f,
+                        &b_codes,
+                        &b_xsc,
+                        &mxu,
+                        &b_out,
+                        0,
+                        None,
+                        MxuEpilogue::Bf16,
+                        MxuSchedule::Auto,
+                        true,
+                    )
+                    .unwrap();
+                });
+                println!(
+                    "shape={label:12} M={rows:2}: skinny={skinny_us:6.1}us f16_m32={f16_m32_us:6.1}us mxu_lock={mxu_lock_us:6.1}us mxu_spread={mxu_spr_us:6.1}us"
+                );
+            }
+        }
+
+        // 2. Cold-DRAM Gate+Up+SwiGLU (3 sets x 100 MiB = 300 MiB >> SLC) at M = 8, 16, 32.
+        let in_f = 5120usize;
+        let inter = 17408usize;
+        let sets = 3usize;
+        let mut g_sets = Vec::with_capacity(sets);
+        let mut u_sets = Vec::with_capacity(sets);
+        let mut gu_sets = Vec::with_capacity(sets);
+        for _ in 0..sets {
+            let (gp, gs, gb, _) = make_q4(inter, in_f);
+            let (up, us, ub, _) = make_q4(inter, in_f);
+            let gu = repack_q4_slices_to_mxu(
+                &device,
+                in_f,
+                MxuGroupSize::G64,
+                &[(inter, &gp, &gs, &gb), (inter, &up, &us, &ub)],
+            )
+            .unwrap();
+            g_sets.push((gp, gs, gb));
+            u_sets.push((up, us, ub));
+            gu_sets.push(gu);
+        }
+        let b_f16 = device
+            .buffer(crate::nn::q4_tensor_padded_rows(32) * in_f * 2)
+            .unwrap();
+        let b_rs = device
+            .buffer(crate::nn::skinny_row_sums_bytes(in_f))
+            .unwrap();
+        let b_codes = device
+            .buffer(crate::nn::w4a8_codes_bytes(32, in_f))
+            .unwrap();
+        let b_xsc = device
+            .buffer(crate::nn::w4a8_scales_bytes(32, in_f))
+            .unwrap();
+        let b_gu_out = device.buffer(32 * inter * 2 * 4).unwrap();
+        let b_up_out = device.buffer(32 * inter * 4).unwrap();
+        let b_out_codes = device
+            .buffer(crate::nn::w4a8_codes_bytes(32, inter))
+            .unwrap();
+        let b_out_sc = device
+            .buffer(crate::nn::w4a8_scales_bytes(32, inter))
+            .unwrap();
+
+        println!("=== Cold-DRAM Gate+Up+SwiGLU (3x100MiB >> SLC, 5120->17408x2) ===");
+        for rows in [2usize, 4, 6, 8, 16, 32] {
+            let bench_cold = |f: &dyn Fn(&Encoder<'_>, usize)| -> f64 {
+                for _ in 0..2 {
+                    let enc = device.encode().unwrap();
+                    for s in 0..sets {
+                        f(&enc, s);
+                    }
+                    enc.finish().unwrap();
+                }
+                let mut runs = Vec::with_capacity(5);
+                for _ in 0..5 {
+                    let t0 = Instant::now();
+                    let enc = device.encode().unwrap();
+                    for rep in 0..(sets * 4) {
+                        f(&enc, rep % sets);
+                    }
+                    enc.finish().unwrap();
+                    runs.push(t0.elapsed().as_secs_f64() * 1e6 / ((sets * 4) as f64));
+                }
+                runs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                runs[2]
+            };
+
+            let skinny2_us = if rows <= 8 {
+                bench_cold(&|enc, s| {
+                    let (gp, gs, gb) = &g_sets[s];
+                    let (up, us, ub) = &u_sets[s];
+                    encode_q4_matmul_skinny_f16_fused2(
+                        enc, rows, inter, inter, in_f, &b_f16, &b_rs, gp, gs, gb, &b_gu_out, up,
+                        us, ub, &b_up_out,
+                    )
+                    .unwrap();
+                })
+            } else {
+                0.0
+            };
+            let twopass_lock_us = bench_cold(&|enc, s| {
+                encode_q4_matmul_w4a8_mxu_opts(
+                    enc,
+                    rows,
+                    in_f,
+                    &b_codes,
+                    &b_xsc,
+                    &gu_sets[s],
+                    &b_gu_out,
+                    0,
+                    None,
+                    MxuEpilogue::Bf16,
+                    MxuSchedule::Auto,
+                    false,
+                )
+                .unwrap();
+                encode_swiglu_concat_bf16_to_i8_g64(
+                    enc,
+                    rows,
+                    inter,
+                    &b_gu_out,
+                    &b_out_codes,
+                    &b_out_sc,
+                )
+                .unwrap();
+            });
+            let twopass_spr_us = bench_cold(&|enc, s| {
+                encode_q4_matmul_w4a8_mxu_opts(
+                    enc,
+                    rows,
+                    in_f,
+                    &b_codes,
+                    &b_xsc,
+                    &gu_sets[s],
+                    &b_gu_out,
+                    0,
+                    None,
+                    MxuEpilogue::Bf16,
+                    MxuSchedule::Auto,
+                    true,
+                )
+                .unwrap();
+                encode_swiglu_concat_bf16_to_i8_g64(
+                    enc,
+                    rows,
+                    inter,
+                    &b_gu_out,
+                    &b_out_codes,
+                    &b_out_sc,
+                )
+                .unwrap();
+            });
+            let onepass_lock_us = if rows <= 16 {
+                bench_cold(&|enc, s| {
+                    encode_q4_matmul_w4a8_mxu_gate_up_swiglu_i8(
+                        enc,
+                        rows,
+                        inter,
+                        in_f,
+                        &b_codes,
+                        &b_xsc,
+                        &gu_sets[s],
+                        &b_out_codes,
+                        &b_out_sc,
+                        false,
+                    )
+                    .unwrap();
+                })
+            } else {
+                0.0
+            };
+            let onepass_spr_us = if rows <= 16 {
+                bench_cold(&|enc, s| {
+                    encode_q4_matmul_w4a8_mxu_gate_up_swiglu_i8(
+                        enc,
+                        rows,
+                        inter,
+                        in_f,
+                        &b_codes,
+                        &b_xsc,
+                        &gu_sets[s],
+                        &b_out_codes,
+                        &b_out_sc,
+                        true,
+                    )
+                    .unwrap();
+                })
+            } else {
+                0.0
+            };
+            println!(
+                "M={rows:2}: skinny_fused2={skinny2_us:6.1}us 2pass_lock={twopass_lock_us:6.1}us 2pass_spread={twopass_spr_us:6.1}us 1pass_lock={onepass_lock_us:6.1}us 1pass_spread={onepass_spr_us:6.1}us"
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_pack_gpu_tree_verify_inputs_matches_cpu_tree_with_tail_padding() {
+        let Ok(device) = Device::open(QUANT_TENSOR_KERNELS) else {
+            return;
+        };
+        if !device.supports_w4a8_mxu() {
+            return;
+        }
+
+        // Reference CPU conv_indices matching `dflash2::selector::DraftTree::conv_indices`.
+        fn cpu_conv_indices(parent: &[i32], conv_k: usize) -> Vec<i32> {
+            let state_rows = conv_k - 1;
+            let mut out = Vec::with_capacity(parent.len() * conv_k);
+            for r in 0..parent.len() {
+                let mut path = Vec::new();
+                let mut cur = r as i32;
+                while cur >= 0 {
+                    path.push(cur as usize);
+                    cur = parent[cur as usize];
+                }
+                path.reverse();
+                let mut seq: Vec<i32> = (0..state_rows as i32).collect();
+                for node in path {
+                    seq.push((state_rows + node) as i32);
+                }
+                out.extend_from_slice(&seq[seq.len() - conv_k..]);
+            }
+            out
+        }
+
+        // Test 3 lanes covering:
+        // - Lane 0: actual_w=10 < fixed_w=16 (branching tree + 6 padded tail slots)
+        // - Lane 1: actual_w=1 < fixed_w=8  (root-only anchor + 7 padded tail slots)
+        // - Lane 2: actual_w=16 == fixed_w=16 (full 16-node branching tree, zero padding)
+        let lanes = 3usize;
+        let conv_k = 4usize;
+        let conv_stride_elems = 16 * conv_k;
+        let batch_stride_words = crate::kv_pool::PagedBatchLaneDesc::WORDS;
+
+        let fixed_widths = [16usize, 8, 16];
+        let row_offsets = [0usize, 16, 24];
+        let total_rows: usize = fixed_widths.iter().sum();
+
+        let lane_specs: [(usize, Vec<u32>, Vec<i32>); 3] = [
+            (
+                10,
+                vec![101, 102, 103, 104, 105, 106, 107, 108, 109, 110],
+                vec![-1, 0, 1, 2, 3, 1, 5, 2, 0, 8],
+            ),
+            (1, vec![201], vec![-1]),
+            (
+                16,
+                (300u32..316u32).collect(),
+                vec![-1, 0, 1, 2, 3, 4, 5, 1, 7, 2, 9, 0, 11, 12, 3, 14],
+            ),
+        ];
+
+        let mut v_tokens = vec![999u32; lanes * 16];
+        let mut v_parent = vec![-7i32; lanes * 16];
+        let mut v_depths = vec![99u32; lanes * 16];
+        let mut v_masks = vec![0u32; lanes * 16];
+        let mut v_width = vec![0u32; lanes];
+
+        let mut exp_packed_tokens = vec![0u32; total_rows];
+        let mut exp_parent = vec![0i32; lanes * 16];
+        let mut exp_depths = vec![0u32; lanes * 16];
+        let mut exp_masks = vec![0u32; lanes * 16];
+        let mut exp_conv = vec![0i32; lanes * conv_stride_elems];
+
+        for l in 0..lanes {
+            let (actual_w, ref toks, ref par) = lane_specs[l];
+            let fixed_w = fixed_widths[l];
+            let row_off = row_offsets[l];
+            v_width[l] = actual_w as u32;
+            let mut dep = vec![0u32; actual_w];
+            let mut msk = vec![0u32; actual_w];
+            msk[0] = 1;
+            for r in 1..actual_w {
+                let p = par[r] as usize;
+                dep[r] = dep[p] + 1;
+                msk[r] = msk[p] | (1u32 << r);
+            }
+            for r in 0..actual_w {
+                v_tokens[l * 16 + r] = toks[r];
+                v_parent[l * 16 + r] = par[r];
+                v_depths[l * 16 + r] = dep[r];
+                v_masks[l * 16 + r] = msk[r];
+            }
+
+            // Expected packed outputs (including padded tail slots r >= actual_w).
+            let mut full_par = vec![0i32; fixed_w];
+            for r in 0..16 {
+                let active = r < actual_w;
+                let p = if r == 0 {
+                    -1
+                } else if active {
+                    par[r]
+                } else {
+                    0
+                };
+                let d = if r == 0 {
+                    0
+                } else if active {
+                    dep[r]
+                } else {
+                    1
+                };
+                let m = if r == 0 {
+                    1
+                } else if active {
+                    msk[r]
+                } else {
+                    1u32 | (1u32 << r)
+                };
+                exp_parent[l * 16 + r] = p;
+                exp_depths[l * 16 + r] = d;
+                exp_masks[l * 16 + r] = m;
+                if r < fixed_w {
+                    exp_packed_tokens[row_off + r] = if active { toks[r] } else { toks[0] };
+                    full_par[r] = p;
+                }
+            }
+            let lane_conv = cpu_conv_indices(&full_par, conv_k);
+            exp_conv[l * conv_stride_elems..l * conv_stride_elems + fixed_w * conv_k]
+                .copy_from_slice(&lane_conv);
+        }
+
+        let to_u32_bytes =
+            |xs: &[u32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let to_i32_bytes =
+            |xs: &[i32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+
+        let mut desc_words = Vec::with_capacity(lanes * batch_stride_words);
+        for l in 0..lanes {
+            crate::kv_pool::PagedBatchLaneDesc {
+                row_offset: row_offsets[l] as u32,
+                rows: fixed_widths[l] as u32,
+                token_base: (100 + l * 50) as u32,
+                rotary_angle: (100 + l * 50) as u32,
+                splits: 1,
+                chunk: 64,
+                partial_offset: 0,
+                meta_offset: 0,
+                depths: [0xDEAD; crate::kv_pool::MULTIROW_MAX_Q_LEN],
+                ancestor_masks: [0xBEEF; crate::kv_pool::MULTIROW_MAX_Q_LEN],
+            }
+            .push_words(&mut desc_words);
+        }
+
+        let b_vtok = device.buffer_from_bytes(&to_u32_bytes(&v_tokens)).unwrap();
+        let b_vpar = device.buffer_from_bytes(&to_i32_bytes(&v_parent)).unwrap();
+        let b_vdep = device.buffer_from_bytes(&to_u32_bytes(&v_depths)).unwrap();
+        let b_vmsk = device.buffer_from_bytes(&to_u32_bytes(&v_masks)).unwrap();
+        let b_vwid = device.buffer_from_bytes(&to_u32_bytes(&v_width)).unwrap();
+        let b_ptok = device.buffer(total_rows * 4).unwrap();
+        let b_pout = device.buffer(lanes * 16 * 4).unwrap();
+        let b_cout = device.buffer(lanes * conv_stride_elems * 4).unwrap();
+        let b_lanes = device
+            .buffer_from_bytes(&to_u32_bytes(&desc_words))
+            .unwrap();
+
+        let encoder = device.encode().unwrap();
+        encode_pack_gpu_tree_verify_inputs(
+            &encoder,
+            lanes,
+            total_rows,
+            conv_k,
+            conv_stride_elems,
+            batch_stride_words,
+            PackGpuTreeVerifyBuffers {
+                verify_tokens: &b_vtok,
+                verify_parent: &b_vpar,
+                verify_depths: &b_vdep,
+                verify_anc_masks: &b_vmsk,
+                verify_width: &b_vwid,
+                packed_tokens: &b_ptok,
+                parent_out: &b_pout,
+                conv_idx_out: &b_cout,
+                batch_lanes_out: &b_lanes,
+            },
+        )
+        .unwrap();
+        encoder.finish().unwrap();
+
+        let got_ptok = b_ptok.read_u32().unwrap();
+        assert_eq!(got_ptok, exp_packed_tokens, "packed_tokens mismatch");
+
+        let got_pout_u32 = b_pout.read_u32().unwrap();
+        let got_pout: Vec<i32> = got_pout_u32.into_iter().map(|v| v as i32).collect();
+        assert_eq!(got_pout, exp_parent, "parent_out mismatch");
+
+        let got_cout_u32 = b_cout.read_u32().unwrap();
+        let got_cout: Vec<i32> = got_cout_u32.into_iter().map(|v| v as i32).collect();
+        for (l, &fixed_w) in fixed_widths.iter().enumerate() {
+            let start = l * conv_stride_elems;
+            let len = fixed_w * conv_k;
+            assert_eq!(
+                &got_cout[start..start + len],
+                &exp_conv[start..start + len],
+                "conv_idx_out mismatch on lane {l}"
+            );
+        }
+
+        let got_lanes = b_lanes.read_u32().unwrap();
+        for l in 0..lanes {
+            let base = l * batch_stride_words;
+            // Header words 0..8 must be untouched.
+            assert_eq!(
+                &got_lanes[base..base + 8],
+                &desc_words[base..base + 8],
+                "lane {l} header words corrupted"
+            );
+            assert_eq!(
+                &got_lanes[base + 8..base + 24],
+                &exp_depths[l * 16..(l + 1) * 16],
+                "lane {l} depths mismatch"
+            );
+            assert_eq!(
+                &got_lanes[base + 24..base + 40],
+                &exp_masks[l * 16..(l + 1) * 16],
+                "lane {l} ancestor_masks mismatch"
+            );
+        }
+
+        // Negative control: rejecting lanes == 0 and undersized output buffers.
+        let bad_enc = device.encode().unwrap();
+        assert!(encode_pack_gpu_tree_verify_inputs(
+            &bad_enc,
+            0,
+            total_rows,
+            conv_k,
+            conv_stride_elems,
+            batch_stride_words,
+            PackGpuTreeVerifyBuffers {
+                verify_tokens: &b_vtok,
+                verify_parent: &b_vpar,
+                verify_depths: &b_vdep,
+                verify_anc_masks: &b_vmsk,
+                verify_width: &b_vwid,
+                packed_tokens: &b_ptok,
+                parent_out: &b_pout,
+                conv_idx_out: &b_cout,
+                batch_lanes_out: &b_lanes,
+            },
+        )
+        .is_err());
+        bad_enc.finish().unwrap();
+    }
+
+    #[test]
+    fn q4_matmul_w4a16_mxu_matches_f32_reference_and_swiglu_across_m16_m32() {
+        let Ok(device) = Device::open(&[crate::nn::Q4_TENSOR_KERNEL]) else {
+            return;
+        };
+        if !device.supports_w4a8_mxu() {
+            return;
+        }
+        let half_to_f32 = |bits: u16| -> f32 {
+            let sign = ((bits >> 15) as u32) << 31;
+            let exp = ((bits >> 10) & 0x1f) as i32;
+            let mant = (bits & 0x03ff) as u32;
+            if exp == 0 {
+                if mant == 0 {
+                    f32::from_bits(sign)
+                } else {
+                    let mut m = mant;
+                    let mut e = -14i32;
+                    while (m & 0x0400) == 0 {
+                        m <<= 1;
+                        e -= 1;
+                    }
+                    m &= 0x03ff;
+                    f32::from_bits(sign | (((e + 127) as u32) << 23) | (m << 13))
+                }
+            } else if exp == 31 {
+                f32::from_bits(sign | (0xffu32 << 23) | (mant << 13))
+            } else {
+                f32::from_bits(sign | (((exp - 15 + 127) as u32) << 23) | (mant << 13))
+            }
+        };
+        let in_features = 512usize;
+        let out_features = 512usize;
+        let k_groups = in_features / Q4_GROUP;
+        let words_per_row = in_features / 8;
+
+        // Deterministic Q4G64 affine weights (scales, biases, nibbles).
+        let mut seed = 0x51a7_9e37_u64;
+        let mut next_u32 = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 32) as u32
+        };
+        let mut packed_g = vec![0u32; out_features * words_per_row];
+        let mut scales_g = vec![0u16; out_features * k_groups];
+        let mut biases_g = vec![0u16; out_features * k_groups];
+        let mut packed_u = vec![0u32; out_features * words_per_row];
+        let mut scales_u = vec![0u16; out_features * k_groups];
+        let mut biases_u = vec![0u16; out_features * k_groups];
+        for v in packed_g.iter_mut().chain(packed_u.iter_mut()) {
+            *v = next_u32();
+        }
+        for s in scales_g.iter_mut().chain(scales_u.iter_mut()) {
+            let f = 0.01 + ((next_u32() % 40) as f32) * 0.002;
+            *s = (f.to_bits() >> 16) as u16;
+        }
+        for b in biases_g.iter_mut().chain(biases_u.iter_mut()) {
+            let f = -0.3 + ((next_u32() % 60) as f32) * 0.01;
+            *b = (f.to_bits() >> 16) as u16;
+        }
+
+        let dequant = |p: &[u32], s: &[u16], b: &[u16]| -> Vec<f32> {
+            let mut w = vec![0.0f32; out_features * in_features];
+            for o in 0..out_features {
+                for g in 0..k_groups {
+                    let sc = f32::from_bits((s[o * k_groups + g] as u32) << 16);
+                    let bi = f32::from_bits((b[o * k_groups + g] as u32) << 16);
+                    for w_i in 0..8 {
+                        let word = p[o * words_per_row + g * 8 + w_i];
+                        for nib in 0..8 {
+                            let q = ((word >> (nib * 4)) & 0xf) as f32;
+                            w[o * in_features + g * 64 + w_i * 8 + nib] = q * sc + bi;
+                        }
+                    }
+                }
+            }
+            w
+        };
+        let w_g = dequant(&packed_g, &scales_g, &biases_g);
+        let w_u = dequant(&packed_u, &scales_u, &biases_u);
+
+        let bg_p = device.buffer_from_bytes(&u32_bytes(&packed_g)).unwrap();
+        let bg_s = device.buffer_from_bytes(&u16_bytes(&scales_g)).unwrap();
+        let bg_b = device.buffer_from_bytes(&u16_bytes(&biases_g)).unwrap();
+        let bu_p = device.buffer_from_bytes(&u32_bytes(&packed_u)).unwrap();
+        let bu_s = device.buffer_from_bytes(&u16_bytes(&scales_u)).unwrap();
+        let bu_b = device.buffer_from_bytes(&u16_bytes(&biases_u)).unwrap();
+
+        let mxu_g = repack_q4_slices_to_mxu(
+            &device,
+            in_features,
+            MxuGroupSize::G64,
+            &[(out_features, &bg_p, &bg_s, &bg_b)],
+        )
+        .unwrap();
+        let mxu_gu = repack_q4_slices_to_mxu(
+            &device,
+            in_features,
+            MxuGroupSize::G64,
+            &[
+                (out_features, &bg_p, &bg_s, &bg_b),
+                (out_features, &bu_p, &bu_s, &bu_b),
+            ],
+        )
+        .unwrap();
+
+        for &rows in &[1usize, 4, 8, 16, 24, 32, 48, 128, 133, 256] {
+            let mut x = vec![0.0f32; rows * in_features];
+            for v in &mut x {
+                *v = ((next_u32() % 2000) as f32 - 1000.0) * 0.003;
+            }
+            let bx = device.buffer_from_bytes(&f32_bytes(&x)).unwrap();
+            let b_half = device.buffer(rows * in_features * 2).unwrap();
+            let b_scales = device.buffer(w4a8_scales_bytes(rows, in_features)).unwrap();
+            let b_out = device.buffer(rows * out_features * 4).unwrap();
+            let b_out_bf16 = device.buffer(rows * out_features * 2).unwrap();
+            let init_res: Vec<f32> = (0..rows * out_features)
+                .map(|i| ((i % 13) as f32 - 6.0) * 0.1)
+                .collect();
+            let b_res = device.buffer_from_bytes(&f32_bytes(&init_res)).unwrap();
+
+            let enc = device.encode().unwrap();
+            encode_f32_to_f16_g64(&enc, rows, in_features, &bx, &b_half, &b_scales).unwrap();
+            encode_q4_matmul_w4a16_mxu(
+                &enc,
+                rows,
+                in_features,
+                &b_half,
+                &b_scales,
+                &mxu_g,
+                &b_out,
+                0,
+                None,
+                MxuEpilogue::F32,
+            )
+            .unwrap();
+            encode_q4_matmul_w4a16_mxu(
+                &enc,
+                rows,
+                in_features,
+                &b_half,
+                &b_scales,
+                &mxu_g,
+                &b_out_bf16,
+                0,
+                None,
+                MxuEpilogue::Bf16,
+            )
+            .unwrap();
+            encode_q4_matmul_w4a16_mxu(
+                &enc,
+                rows,
+                in_features,
+                &b_half,
+                &b_scales,
+                &mxu_g,
+                &b_res,
+                0,
+                None,
+                MxuEpilogue::AddF32,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            let got = b_out.read_f32().unwrap();
+            let got_bf16_bytes = b_out_bf16.read_bytes();
+            let got_bf16: Vec<u16> = got_bf16_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect();
+            let got_res = b_res.read_f32().unwrap();
+            let mut max_err = 0.0f32;
+            let mut max_bf16_err = 0.0f32;
+            let mut max_res_err = 0.0f32;
+            for r in 0..rows {
+                for o in 0..out_features {
+                    let mut ref_v = 0.0f32;
+                    for k in 0..in_features {
+                        ref_v += x[r * in_features + k] * w_g[o * in_features + k];
+                    }
+                    let idx = r * out_features + o;
+                    let f32_tol = 3.0e-2 + 2.0e-3 * ref_v.abs();
+                    assert!(
+                        (got[idx] - ref_v).abs() < f32_tol,
+                        "w4a16_mxu F32 parity failed at rows={rows} r={r} o={o}: got={} ref={ref_v} diff={} tol={f32_tol}",
+                        got[idx],
+                        (got[idx] - ref_v).abs()
+                    );
+                    max_err = max_err.max((got[idx] - ref_v).abs());
+                    let bf = f32::from_bits((got_bf16[idx] as u32) << 16);
+                    let bf_tol = 5.0e-2 + 8.0e-3 * ref_v.abs();
+                    assert!(
+                        (bf - ref_v).abs() < bf_tol,
+                        "w4a16_mxu Bf16 parity failed at rows={rows} r={r} o={o}: got={bf} ref={ref_v} diff={} tol={bf_tol}",
+                        (bf - ref_v).abs()
+                    );
+                    max_bf16_err = max_bf16_err.max((bf - ref_v).abs());
+                    let add_ref = init_res[idx] + ref_v;
+                    let add_tol = 3.0e-2 + 2.0e-3 * add_ref.abs();
+                    assert!(
+                        (got_res[idx] - add_ref).abs() < add_tol,
+                        "w4a16_mxu AddF32 parity failed at rows={rows} r={r} o={o}: got={} ref={add_ref} diff={} tol={add_tol}",
+                        got_res[idx],
+                        (got_res[idx] - add_ref).abs()
+                    );
+                    max_res_err = max_res_err.max((got_res[idx] - add_ref).abs());
+                }
+            }
+            let _ = (max_err, max_bf16_err, max_res_err);
+
+            if rows <= 16 {
+                let b_gu_half = device.buffer(rows * out_features * 2).unwrap();
+                let b_gu_scales = device
+                    .buffer(w4a8_scales_bytes(rows, out_features))
+                    .unwrap();
+                let enc2 = device.encode().unwrap();
+                encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16(
+                    &enc2,
+                    rows,
+                    out_features,
+                    in_features,
+                    &b_half,
+                    &b_scales,
+                    &mxu_gu,
+                    &b_gu_half,
+                    &b_gu_scales,
+                    true,
+                )
+                .unwrap();
+                enc2.finish().unwrap();
+
+                let got_h_bytes = b_gu_half.read_bytes();
+                let got_h: Vec<u16> = got_h_bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| u16::from_le_bytes(c))
+                    .collect();
+                let mut max_sw_err = 0.0f32;
+                for r in 0..rows {
+                    for o in 0..out_features {
+                        let mut rg = 0.0f32;
+                        let mut ru = 0.0f32;
+                        for k in 0..in_features {
+                            let xv = x[r * in_features + k];
+                            rg += xv * w_g[o * in_features + k];
+                            ru += xv * w_u[o * in_features + k];
+                        }
+                        let ref_sw = (rg / (1.0 + (-rg).exp())) * ru;
+                        // `mxu_store_f16_g64_sub16` writes each 16-element tile as
+                        // `[even0..7, odd0..7]` so `W4A16` matmul reads one contiguous `half4`.
+                        let tile = o / 16;
+                        let rem = o % 16;
+                        let phys_o = tile * 16 + (rem % 2) * 8 + (rem / 2);
+                        let got_sw = half_to_f32(got_h[r * out_features + phys_o]);
+                        let sw_tol = 3.0e-2 + 1.0e-2 * (rg.abs() + ru.abs() + ref_sw.abs());
+                        assert!(
+                            (got_sw - ref_sw).abs() < sw_tol,
+                            "w4a16_mxu gate_up_swiglu_f16 parity failed at rows={rows} r={r} o={o}: got={got_sw} ref={ref_sw} rg={rg} ru={ru} diff={} tol={sw_tol}",
+                            (got_sw - ref_sw).abs()
+                        );
+                        max_sw_err = max_sw_err.max((got_sw - ref_sw).abs());
+                    }
+                }
+                let _ = max_sw_err;
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual Apple10 GPU microbenchmark for 16L long-KV INT8 split-tree attention and 48L GDN tree verify"]
+    fn microbench_long_kv_split_tree_and_gdn_w16() {
+        use crate::kv_pool::{
+            encode_cache_write_v_paged, encode_rope_k_paged, KvFormat, KvPoolLayout,
+            DEFAULT_KV_PAGE_SIZE, PAGED_KV_KERNELS,
+        };
+        use crate::nn::{
+            encode_gdn_step_tree_deferred, AttentionShape, GdnTreeDeferredShape, GDN_TREE_KERNELS,
+            Q4_TENSOR_KERNEL,
+        };
+
+        let mut kernels = vec![Q4_TENSOR_KERNEL];
+        kernels.extend_from_slice(PAGED_KV_KERNELS);
+        kernels.extend_from_slice(GDN_TREE_KERNELS);
+        let Ok(device) = Device::open(&kernels) else {
+            return;
+        };
+        if !device.supports_w4a8_mxu() {
+            return;
+        }
+
+        let num_attn_layers = 16usize;
+        let num_kv_heads = 4usize;
+        let num_q_heads = 24usize;
+        let head_dim = 256usize;
+        let max_kv = 98_304usize + 32;
+        let layout = KvPoolLayout::new(
+            KvFormat::Int8,
+            num_attn_layers,
+            DEFAULT_KV_PAGE_SIZE,
+            num_kv_heads,
+            head_dim,
+        )
+        .unwrap();
+        let num_pages = max_kv.div_ceil(layout.page_size);
+        let pool_bytes = num_pages * layout.slot_bytes();
+        let b_pool = device.buffer(pool_bytes).unwrap();
+        let page_ids: Vec<u32> = (0..num_pages as u32).collect();
+        let pt_bytes: Vec<u8> = page_ids.iter().flat_map(|p| p.to_le_bytes()).collect();
+        let b_pt = device.buffer_from_bytes(&pt_bytes).unwrap();
+
+        // Populate all 16 layers with valid INT8 K/V scales on GPU.
+        let chunk_kv = 8192usize;
+        let k_vals = vec![0.05f32; chunk_kv * num_kv_heads * head_dim];
+        let k_bytes: Vec<u8> = k_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let b_k = device.buffer_from_bytes(&k_bytes).unwrap();
+        for layer in 0..num_attn_layers {
+            let enc = device.encode().unwrap();
+            let mut pos = 0usize;
+            while pos < max_kv {
+                let n = chunk_kv.min(max_kv - pos);
+                encode_rope_k_paged(
+                    &enc, layout, layer, &b_k, 0, &b_pool, &b_pt, n, pos, 0, 0, 10000.0,
+                )
+                .unwrap();
+                encode_cache_write_v_paged(&enc, layout, layer, &b_k, 0, &b_pool, &b_pt, n, pos)
+                    .unwrap();
+                pos += n;
+            }
+            enc.finish().unwrap();
+        }
+
+        let q_vals = vec![0.05f32; 32 * num_q_heads * head_dim];
+        let q_bytes: Vec<u8> = q_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let b_q = device.buffer_from_bytes(&q_bytes).unwrap();
+        let b_out = device.buffer(32 * num_q_heads * head_dim * 4).unwrap();
+        let b_partial = device
+            .buffer(128 * 32 * num_q_heads * head_dim * 4)
+            .unwrap();
+        let b_meta = device.buffer(128 * 32 * num_q_heads * 2 * 4).unwrap();
+
+        let full_tree_masks: [u32; 16] = [
+            0b0000_0000_0000_0001,
+            0b0000_0000_0000_0011,
+            0b0000_0000_0000_0101,
+            0b0000_0000_0000_1001,
+            0b0000_0000_0001_0001,
+            0b0000_0000_0010_0011,
+            0b0000_0000_0100_0011,
+            0b0000_0000_1000_0101,
+            0b0000_0001_0000_1001,
+            0b0000_0010_0010_0011,
+            0b0000_0100_0010_0011,
+            0b0000_1000_0100_0011,
+            0b0001_0000_1000_0101,
+            0b0010_0010_0010_0011,
+            0b0100_0100_0010_0011,
+            0b1000_1000_0100_0011,
+        ];
+
+        // DVFS warmup (>20 ms continuous GPU work).
+        for _ in 0..4 {
+            let enc = device.encode().unwrap();
+            let warm_shape = AttentionShape {
+                tokens: 16,
+                qheads: num_q_heads,
+                head_dim,
+                kv_heads: num_kv_heads,
+                offset: 65_536,
+                capacity: max_kv,
+                scale: (head_dim as f32).sqrt().recip(),
+            };
+            for layer in 0..num_attn_layers {
+                encode_attention_prefill_tensor_paged_split_tree(
+                    &enc,
+                    layout,
+                    layer,
+                    warm_shape,
+                    &full_tree_masks[..16],
+                    &b_q,
+                    &b_pool,
+                    &b_pt,
+                    &b_partial,
+                    &b_meta,
+                    &b_out,
+                )
+                .unwrap();
+            }
+            enc.finish().unwrap();
+        }
+
+        println!(
+            "=== 16L Split-Tree INT8 Attention (Hq={num_q_heads}, Hkv={num_kv_heads}, HD={head_dim}, page={}) ===",
+            layout.page_size
+        );
+        for kv_len in [8_192usize, 65_536, 98_304] {
+            for rows in [4usize, 8, 10, 16, 32] {
+                let offset = kv_len - rows;
+                let shape = AttentionShape {
+                    tokens: rows,
+                    qheads: num_q_heads,
+                    head_dim,
+                    kv_heads: num_kv_heads,
+                    offset,
+                    capacity: max_kv,
+                    scale: (head_dim as f32).sqrt().recip(),
+                };
+                let default_plan = tensor_split_attn_plan(layout, shape).unwrap();
+
+                let mut total_samples_ms = Vec::with_capacity(7);
+                for _ in 0..7 {
+                    let enc = device.encode().unwrap();
+                    for layer in 0..num_attn_layers {
+                        if rows <= 16 {
+                            encode_attention_prefill_tensor_paged_split_tree(
+                                &enc,
+                                layout,
+                                layer,
+                                shape,
+                                &full_tree_masks[..rows],
+                                &b_q,
+                                &b_pool,
+                                &b_pt,
+                                &b_partial,
+                                &b_meta,
+                                &b_out,
+                            )
+                            .unwrap();
+                        } else {
+                            encode_attention_prefill_tensor_paged_split(
+                                &enc, layout, layer, shape, &b_q, &b_pool, &b_pt, &b_partial,
+                                &b_meta, &b_out,
+                            )
+                            .unwrap();
+                        }
+                    }
+                    let t = enc.finish_timed().unwrap();
+                    total_samples_ms.push((t.gpu_end_seconds - t.gpu_start_seconds) * 1000.0);
+                }
+                total_samples_ms.sort_by(|a, b| a.total_cmp(b));
+                let med_total_ms = total_samples_ms[3];
+
+                let mut combine_samples_ms = Vec::with_capacity(7);
+                for _ in 0..7 {
+                    let enc = device.encode().unwrap();
+                    for layer in 0..num_attn_layers {
+                        encode_attention_tensor_split_combine_at(
+                            &enc,
+                            layout,
+                            layer,
+                            shape,
+                            default_plan,
+                            &b_partial,
+                            0,
+                            &b_meta,
+                            0,
+                            &b_out,
+                            0,
+                        )
+                        .unwrap();
+                    }
+                    let t = enc.finish_timed().unwrap();
+                    combine_samples_ms.push((t.gpu_end_seconds - t.gpu_start_seconds) * 1000.0);
+                }
+                combine_samples_ms.sort_by(|a, b| a.total_cmp(b));
+                let med_combine_ms = combine_samples_ms[3];
+
+                let kv_bytes_16l = num_attn_layers * kv_len * num_kv_heads * (2 * head_dim + 2 * 4);
+                let gbps = (kv_bytes_16l as f64 / 1e9) / (med_total_ms / 1e3);
+                let tgs = num_kv_heads * default_plan.q_blocks * default_plan.splits;
+                println!(
+                    "  kv_len={kv_len:6} rows={rows:2}: total={med_total_ms:6.3} ms (min={:6.3}), combine={med_combine_ms:5.3} ms, splits={:2} (qb={}, tgs={tgs:3}), kv_bw={gbps:6.2} GB/s",
+                    total_samples_ms[0], default_plan.splits, default_plan.q_blocks
+                );
+
+                if kv_len == 98_304 && (rows == 8 || rows == 10 || rows == 16) {
+                    let masks = &full_tree_masks[..rows];
+                    for tile in [TensorSplitQueryTile::Bq32, TensorSplitQueryTile::Bq64] {
+                        let mut sweep_line = format!("    sweep {tile:?}:");
+                        for &s_req in &[13usize, 16, 20, 25, 26, 30, 40] {
+                            let plan =
+                                tensor_split_attn_plan_fixed_splits(layout, shape, tile, s_req)
+                                    .unwrap();
+                            let mut s_runs = Vec::with_capacity(5);
+                            for _ in 0..5 {
+                                let enc = device.encode().unwrap();
+                                for layer in 0..num_attn_layers {
+                                    encode_attention_prefill_tensor_paged_split_int8_tiled(
+                                        &enc,
+                                        layout,
+                                        layer,
+                                        shape,
+                                        tile,
+                                        plan,
+                                        Some(masks),
+                                        &b_q,
+                                        &b_pool,
+                                        &b_pt,
+                                        &b_partial,
+                                        &b_meta,
+                                        &b_out,
+                                    )
+                                    .unwrap();
+                                }
+                                let t = enc.finish_timed().unwrap();
+                                s_runs.push((t.gpu_end_seconds - t.gpu_start_seconds) * 1000.0);
+                            }
+                            s_runs.sort_by(|a, b| a.total_cmp(b));
+                            let s_tgs = num_kv_heads * plan.q_blocks * plan.splits;
+                            sweep_line.push_str(&format!(
+                                " s={}({}tg):{:.2}",
+                                plan.splits, s_tgs, s_runs[2]
+                            ));
+                        }
+                        println!("{sweep_line}");
+                    }
+                }
+            }
+        }
+
+        // 48 layers of `gdn_step_tree_wy_deferred_w16` across distinct cold-SLC state buffers.
+        let num_gdn_layers = 48usize;
+        let num_v_heads = 48usize;
+        let num_k_heads = 16usize;
+        let gdn_dim = 128usize;
+        let key_total = num_k_heads * gdn_dim;
+        let value_total = num_v_heads * gdn_dim;
+        let conv_stride = 2 * key_total + value_total;
+        let state_bytes_per_layer = num_v_heads * gdn_dim * gdn_dim * 4;
+        let gdn_states: Vec<Buffer> = (0..num_gdn_layers)
+            .map(|_| device.buffer(state_bytes_per_layer).unwrap())
+            .collect();
+        let b_pend_conv = device.buffer(16 * conv_stride * 4).unwrap();
+        let b_pend_g = device.buffer(16 * num_v_heads * 4).unwrap();
+        let b_pend_b = device.buffer(16 * num_v_heads * 4).unwrap();
+        let b_conv = device.buffer(16 * conv_stride * 4).unwrap();
+        let g_vals = vec![0.95f32; 16 * num_v_heads];
+        let g_bytes: Vec<u8> = g_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let b_g = device.buffer_from_bytes(&g_bytes).unwrap();
+        let beta_vals = vec![0.1f32; 16 * num_v_heads];
+        let beta_bytes: Vec<u8> = beta_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let b_beta = device.buffer_from_bytes(&beta_bytes).unwrap();
+        let parent_arr: [i32; 16] = [-1, 0, 0, 0, 0, 1, 1, 2, 3, 5, 5, 6, 7, 9, 10, 11];
+        let par_bytes: Vec<u8> = parent_arr.iter().flat_map(|p| p.to_le_bytes()).collect();
+        let b_parent = device.buffer_from_bytes(&par_bytes).unwrap();
+        let b_gdn_out = device.buffer(16 * value_total * 4).unwrap();
+
+        println!(
+            "=== 48L GDN Tree WY Verify (Hv={num_v_heads}, Hk={num_k_heads}, D={gdn_dim}) ==="
+        );
+        for pending_tokens in [0usize, 4, 8] {
+            for rows in [8usize, 10, 16] {
+                let gdn_shape = GdnTreeDeferredShape::new(
+                    pending_tokens,
+                    rows,
+                    num_v_heads,
+                    gdn_dim,
+                    gdn_dim,
+                    num_k_heads,
+                    key_total,
+                )
+                .unwrap();
+                let mut gdn_runs_ms = Vec::with_capacity(7);
+                for _ in 0..7 {
+                    let enc = device.encode().unwrap();
+                    for state_buf in &gdn_states {
+                        encode_gdn_step_tree_deferred(
+                            &enc,
+                            gdn_shape,
+                            &b_pend_conv,
+                            &b_pend_g,
+                            &b_pend_b,
+                            &b_conv,
+                            &b_g,
+                            &b_beta,
+                            &b_parent,
+                            state_buf,
+                            &b_gdn_out,
+                        )
+                        .unwrap();
+                    }
+                    let t = enc.finish_timed().unwrap();
+                    gdn_runs_ms.push((t.gpu_end_seconds - t.gpu_start_seconds) * 1000.0);
+                }
+                gdn_runs_ms.sort_by(|a, b| a.total_cmp(b));
+                let med_ms = gdn_runs_ms[3];
+                let state_rw_bytes = if pending_tokens > 0 {
+                    num_gdn_layers * state_bytes_per_layer * 2
+                } else {
+                    num_gdn_layers * state_bytes_per_layer
+                };
+                let state_gbps = (state_rw_bytes as f64 / 1e9) / (med_ms / 1e3);
+                println!(
+                    "  pending={pending_tokens:2} rows={rows:2}: 48L={med_ms:6.3} ms (min={:6.3}), state_bw={state_gbps:6.2} GB/s",
+                    gdn_runs_ms[0]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn long_kv_int8_split_tree_parity_and_rejection() {
+        use crate::kv_pool::{
+            encode_cache_write_v_paged, encode_rope_k_paged, KvFormat, KvPoolLayout,
+            DEFAULT_KV_PAGE_SIZE, PAGED_KV_KERNELS,
+        };
+        use crate::nn::{AttentionShape, Q4_TENSOR_KERNEL};
+
+        const TOLERANCE_ABS: f32 = 1.0e-3;
+
+        let mut kernels = vec![Q4_TENSOR_KERNEL];
+        kernels.extend_from_slice(PAGED_KV_KERNELS);
+        let Ok(device) = Device::open(&kernels) else {
+            return;
+        };
+        if !device.supports_w4a8_mxu() {
+            return;
+        }
+
+        let num_kv_heads = 4usize;
+        let num_q_heads = 24usize;
+        let head_dim = 256usize;
+        let page_size = DEFAULT_KV_PAGE_SIZE; // 32
+        let phys_pages = 5usize;
+        let phys_tokens = phys_pages * page_size;
+        let layout =
+            KvPoolLayout::new(KvFormat::Int8, 1, page_size, num_kv_heads, head_dim).unwrap();
+        let b_pool = device.buffer(phys_pages * layout.slot_bytes()).unwrap();
+
+        let mut seed = 0x517cc1b7_u32;
+        let mut next_f32 = || -> f32 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (((seed >> 8) % 2001) as f32 - 1000.0) * 0.0008
+        };
+
+        let k_src: Vec<f32> = (0..phys_tokens * num_kv_heads * head_dim)
+            .map(|_| next_f32())
+            .collect();
+        let v_src: Vec<f32> = (0..phys_tokens * num_kv_heads * head_dim)
+            .map(|_| next_f32())
+            .collect();
+        let b_k = device.buffer_from_bytes(&f32_bytes(&k_src)).unwrap();
+        let b_v = device.buffer_from_bytes(&f32_bytes(&v_src)).unwrap();
+        let init_pt: Vec<u32> = (0..phys_pages as u32).collect();
+        let init_pt_bytes: Vec<u8> = init_pt.iter().flat_map(|p| p.to_le_bytes()).collect();
+        let b_init_pt = device.buffer_from_bytes(&init_pt_bytes).unwrap();
+
+        let enc = device.encode().unwrap();
+        encode_rope_k_paged(
+            &enc,
+            layout,
+            0,
+            &b_k,
+            0,
+            &b_pool,
+            &b_init_pt,
+            phys_tokens,
+            0,
+            0,
+            0,
+            10000.0,
+        )
+        .unwrap();
+        encode_cache_write_v_paged(
+            &enc,
+            layout,
+            0,
+            &b_v,
+            0,
+            &b_pool,
+            &b_init_pt,
+            phys_tokens,
+            0,
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        // Read back the exact GPU-quantized INT8 codes + per-head FP32 scales for the 5 physical pages
+        // so the FP64 reference evaluates the exact quantized KV pool representation across up to 98,304 tokens.
+        let pool_raw = b_pool.read_bytes();
+        let mut phys_k = vec![0.0f64; phys_tokens * num_kv_heads * head_dim];
+        let mut phys_v = vec![0.0f64; phys_tokens * num_kv_heads * head_dim];
+        for p in 0..phys_pages {
+            let slot_base = p * layout.slot_bytes();
+            let k_base = slot_base + layout.k_offset(0) as usize;
+            let ks_base = slot_base + layout.k_scale_offset(0) as usize;
+            let v_base = slot_base + layout.v_offset(0) as usize;
+            let vs_base = slot_base + layout.v_scale_offset(0) as usize;
+            for in_p in 0..page_size {
+                let tok = p * page_size + in_p;
+                for kh in 0..num_kv_heads {
+                    let sc_idx = in_p * num_kv_heads + kh;
+                    let k_sc = f32::from_le_bytes(
+                        pool_raw[ks_base + sc_idx * 4..ks_base + (sc_idx + 1) * 4]
+                            .try_into()
+                            .unwrap(),
+                    ) as f64;
+                    let v_sc = f32::from_le_bytes(
+                        pool_raw[vs_base + sc_idx * 4..vs_base + (sc_idx + 1) * 4]
+                            .try_into()
+                            .unwrap(),
+                    ) as f64;
+                    let vec_idx = (in_p * num_kv_heads + kh) * head_dim;
+                    let dst_idx = (tok * num_kv_heads + kh) * head_dim;
+                    for d in 0..head_dim {
+                        let kc = pool_raw[k_base + vec_idx + d] as i8 as f64;
+                        let vc = pool_raw[v_base + vec_idx + d] as i8 as f64;
+                        phys_k[dst_idx + d] = kc * k_sc;
+                        phys_v[dst_idx + d] = vc * v_sc;
+                    }
+                }
+            }
+        }
+
+        let q_vals: Vec<f32> = (0..32 * num_q_heads * head_dim)
+            .map(|_| next_f32() * 1.5)
+            .collect();
+        let b_q = device.buffer_from_bytes(&f32_bytes(&q_vals)).unwrap();
+        let b_out = device.buffer(32 * num_q_heads * head_dim * 4).unwrap();
+        let b_partial = device
+            .buffer(MAX_TENSOR_INT8_ATTENTION_SPLITS * 32 * num_q_heads * head_dim * 4)
+            .unwrap();
+        let b_meta = device
+            .buffer(MAX_TENSOR_INT8_ATTENTION_SPLITS * 32 * num_q_heads * 2 * 4)
+            .unwrap();
+
+        let tree_masks: [u32; 16] = [
+            0b0000_0000_0000_0001,
+            0b0000_0000_0000_0011,
+            0b0000_0000_0000_0101,
+            0b0000_0000_0000_1001,
+            0b0000_0000_0001_0001,
+            0b0000_0000_0010_0011,
+            0b0000_0000_0100_0011,
+            0b0000_0000_1000_0101,
+            0b0000_0001_0000_1001,
+            0b0000_0010_0010_0011,
+            0b0000_0100_0010_0011,
+            0b0000_1000_0100_0011,
+            0b0001_0000_1000_0101,
+            0b0010_0010_0010_0011,
+            0b0100_0100_0010_0011,
+            0b1000_1000_0100_0011,
+        ];
+
+        // Negative control 1: reject undersized partial buffer.
+        let tiny_partial = device.buffer(64).unwrap();
+        let bad_shape = AttentionShape {
+            tokens: 8,
+            qheads: num_q_heads,
+            head_dim,
+            kv_heads: num_kv_heads,
+            offset: 8184,
+            capacity: 8192,
+            scale: (head_dim as f32).sqrt().recip(),
+        };
+        let bad_plan = tensor_split_attn_plan(layout, bad_shape).unwrap();
+        let bad_enc = device.encode().unwrap();
+        assert!(encode_attention_prefill_tensor_paged_split_int8_tiled(
+            &bad_enc,
+            layout,
+            0,
+            bad_shape,
+            TensorSplitQueryTile::Bq32,
+            bad_plan,
+            Some(&tree_masks[..8]),
+            &b_q,
+            &b_pool,
+            &b_init_pt,
+            &tiny_partial,
+            &b_meta,
+            &b_out,
+        )
+        .is_err());
+        let _ = bad_enc.finish();
+
+        let max_pages = 98_304 / page_size;
+        let mut pt_vec = vec![0u32; max_pages];
+        let scale_f64 = (head_dim as f64).sqrt().recip();
+        let gqa = num_q_heads / num_kv_heads;
+
+        for &kv_len in &[128usize, 8_192, 65_536, 98_304] {
+            let n_pages = kv_len / page_size;
+            let mut prefix_page_counts = [0usize; 4];
+            for (p, pt_slot) in pt_vec.iter_mut().enumerate().take(n_pages - 1) {
+                let phys = ((p * 7 + 3) % 4) as u32;
+                *pt_slot = phys;
+                prefix_page_counts[phys as usize] += 1;
+            }
+            pt_vec[n_pages - 1] = 4;
+            let pt_bytes: Vec<u8> = pt_vec[..n_pages]
+                .iter()
+                .flat_map(|p| p.to_le_bytes())
+                .collect();
+            let b_pt = device.buffer_from_bytes(&pt_bytes).unwrap();
+
+            for &rows in &[4usize, 8, 10, 16, 32] {
+                let offset = kv_len - rows;
+                let shape = AttentionShape {
+                    tokens: rows,
+                    qheads: num_q_heads,
+                    head_dim,
+                    kv_heads: num_kv_heads,
+                    offset,
+                    capacity: kv_len,
+                    scale: (head_dim as f32).sqrt().recip(),
+                };
+                let enc = device.encode().unwrap();
+                if rows <= 16 {
+                    encode_attention_prefill_tensor_paged_split_tree(
+                        &enc,
+                        layout,
+                        0,
+                        shape,
+                        &tree_masks[..rows],
+                        &b_q,
+                        &b_pool,
+                        &b_pt,
+                        &b_partial,
+                        &b_meta,
+                        &b_out,
+                    )
+                    .unwrap();
+                } else {
+                    encode_attention_prefill_tensor_paged_split(
+                        &enc, layout, 0, shape, &b_q, &b_pool, &b_pt, &b_partial, &b_meta, &b_out,
+                    )
+                    .unwrap();
+                }
+                enc.finish().unwrap();
+
+                let got = b_out.read_f32().unwrap();
+                let tail_prefix_slots = page_size - rows;
+                let mut max_diff = 0.0f32;
+                for (qi, &tree_mask) in tree_masks.iter().enumerate().take(rows) {
+                    for qh in 0..num_q_heads {
+                        let kh = qh / gqa;
+                        let q_off = (qi * num_q_heads + qh) * head_dim;
+
+                        let mut scores = [[0.0f64; 32]; 5];
+                        let mut weights_mult = [[0usize; 32]; 5];
+                        let mut max_sc = f64::NEG_INFINITY;
+                        for phys in 0..5 {
+                            for s in 0..page_size {
+                                let mult = if phys < 4 {
+                                    prefix_page_counts[phys]
+                                } else if s < tail_prefix_slots {
+                                    1
+                                } else {
+                                    let ti = s - tail_prefix_slots;
+                                    let vis = if rows <= 16 {
+                                        ((tree_mask >> ti) & 1) != 0
+                                    } else {
+                                        ti <= qi
+                                    };
+                                    usize::from(vis)
+                                };
+                                weights_mult[phys][s] = mult;
+                                if mult > 0 {
+                                    let tok = phys * page_size + s;
+                                    let k_off = (tok * num_kv_heads + kh) * head_dim;
+                                    let mut dot = 0.0f64;
+                                    for d in 0..head_dim {
+                                        dot += (q_vals[q_off + d] as f64) * phys_k[k_off + d];
+                                    }
+                                    let sc = dot * scale_f64;
+                                    scores[phys][s] = sc;
+                                    if sc > max_sc {
+                                        max_sc = sc;
+                                    }
+                                }
+                            }
+                        }
+
+                        let mut denom = 0.0f64;
+                        let mut acc = [0.0f64; 256];
+                        for phys in 0..5 {
+                            for s in 0..page_size {
+                                let mult = weights_mult[phys][s];
+                                if mult == 0 {
+                                    continue;
+                                }
+                                let w = (mult as f64) * (scores[phys][s] - max_sc).exp();
+                                denom += w;
+                                let tok = phys * page_size + s;
+                                let v_off = (tok * num_kv_heads + kh) * head_dim;
+                                for d in 0..head_dim {
+                                    acc[d] += w * phys_v[v_off + d];
+                                }
+                            }
+                        }
+                        let inv_d = 1.0 / denom;
+                        for d in 0..head_dim {
+                            let ref_v = (acc[d] * inv_d) as f32;
+                            max_diff = max_diff.max((got[q_off + d] - ref_v).abs());
+                        }
+                    }
+                }
+                assert!(
+                    max_diff < TOLERANCE_ABS,
+                    "INT8 split attention parity failed at kv_len={kv_len}, rows={rows}: max_diff={max_diff} >= {TOLERANCE_ABS}"
+                );
+
+                // Negative control 2: verify altering tree ancestor mask changes output above tolerance.
+                if kv_len == 128 && rows == 8 {
+                    let mut flipped_masks = tree_masks;
+                    flipped_masks[7] = 0b1000_0000;
+                    let enc2 = device.encode().unwrap();
+                    encode_attention_prefill_tensor_paged_split_tree(
+                        &enc2,
+                        layout,
+                        0,
+                        shape,
+                        &flipped_masks[..rows],
+                        &b_q,
+                        &b_pool,
+                        &b_pt,
+                        &b_partial,
+                        &b_meta,
+                        &b_out,
+                    )
+                    .unwrap();
+                    enc2.finish().unwrap();
+                    let got_flipped = b_out.read_f32().unwrap();
+                    let row7_off = 7 * num_q_heads * head_dim;
+                    let mask_delta = (0..num_q_heads * head_dim)
+                        .map(|i| (got[row7_off + i] - got_flipped[row7_off + i]).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        mask_delta > TOLERANCE_ABS,
+                        "negative control failed: tree mask perturbation did not affect row 7 (delta={mask_delta})"
                     );
                 }
             }

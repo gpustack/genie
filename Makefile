@@ -32,7 +32,7 @@ help:
 	#
 	#   * [dev] `make verify`, run shipped Metal kernel verification (`tools/verify`).
 	#           - `make verify list`, list available kernel verification suites.
-	#           - `make verify gate`, run the S11 operator validation gate smoke check.
+	#           - `make verify negative-control`, verify perturbation rejection on GPU.
 	#
 	#   * [dev] `make package`, build the standalone tarball, sha256, and @gpustack/genie npm package.
 	#           - `make package install`, also install @gpustack/genie locally via npm.

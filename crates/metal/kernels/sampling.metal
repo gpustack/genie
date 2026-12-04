@@ -100,28 +100,66 @@ kernel void sample_temperature(device float* scores        [[buffer(0)]],
 // The maximum, on the device
 // ---------------------------------------------------------------------------
 
-// One lane per coalesced stride, each keeping the largest finite score it saw.
+// Multi-threadgroup tiled maximum over finite scores.
 //
+// Dispatched as `(tiles, 1, 1)` threadgroups of 256 threads (`shape = uint2(count, tiles)`).
 // A masked score is negative infinity and is skipped rather than propagated,
 // so a row that is entirely banned produces a maximum of negative infinity
 // without any invalid arithmetic, and the caller sees that as no candidates.
 kernel void sample_max_partial(device const float* scores [[buffer(0)]],
                                device float* partial      [[buffer(1)]],
                                constant uint2& shape      [[buffer(2)]],
-                               uint lane [[thread_position_in_grid]]) {
+                               uint tile                  [[threadgroup_position_in_grid]],
+                               uint lane                  [[thread_index_in_threadgroup]]) {
     uint count = shape.x;
-    uint lanes = shape.y;
-    if (lane >= lanes || lanes == 0u) {
+    uint tiles = shape.y;
+    if (tile >= tiles || tiles == 0u || lane >= 256u) {
         return;
     }
+    uint elems_per_tile = (count + tiles - 1u) / tiles;
+    uint begin = min(tile * elems_per_tile, count);
+    uint end = min(begin + elems_per_tile, count);
     float best = -INFINITY;
-    for (uint i = lane; i < count; i += lanes) {
+    uint i = begin + lane;
+    for (; i + 3u * 256u < end; i += 4u * 256u) {
+        float v0 = scores[i];
+        float v1 = scores[i + 256u];
+        float v2 = scores[i + 512u];
+        float v3 = scores[i + 768u];
+        if ((as_type<uint>(v0) & 0x7F800000u) != 0x7F800000u) {
+            best = max(best, v0);
+        }
+        if ((as_type<uint>(v1) & 0x7F800000u) != 0x7F800000u) {
+            best = max(best, v1);
+        }
+        if ((as_type<uint>(v2) & 0x7F800000u) != 0x7F800000u) {
+            best = max(best, v2);
+        }
+        if ((as_type<uint>(v3) & 0x7F800000u) != 0x7F800000u) {
+            best = max(best, v3);
+        }
+    }
+    for (; i < end; i += 256u) {
         float value = scores[i];
         if ((as_type<uint>(value) & 0x7F800000u) != 0x7F800000u) {
             best = max(best, value);
         }
     }
-    partial[lane] = best;
+    best = simd_max(best);
+    threadgroup float sg_best[8];
+    uint sg = lane >> 5u;
+    uint sg_lane = lane & 31u;
+    if (sg_lane == 0u) {
+        sg_best[sg] = best;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float v = (sg_lane < 8u) ? sg_best[sg_lane] : -INFINITY;
+        v = simd_max(v);
+        if (sg_lane == 0u) {
+            partial[tile] = v;
+        }
+    }
 }
 
 // A single lane over the partials of a maximum.
@@ -1030,6 +1068,1078 @@ kernel void sample_radix_topp_step(device const uint* mass_lo_partial [[buffer(0
         state[3] = 1u;
         if (pass == 3u) {
             cutoff[0] = sample_desc_key_to_float(next_prefix);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lossless speculative rejection sampling (Leviathan et al., ICML 2023)
+// ---------------------------------------------------------------------------
+
+// Multi-threadgroup tiled sum of `exp(scores[i] - largest[0])` over all finite
+// surviving entries. Dispatched as `(tiles, 1, 1)` threadgroups of 256 threads
+// (`shape = uint2(count, tiles)`), reusing `max_partial` (`tiles` floats).
+kernel void sample_exp_sum_partial(device const float* scores  [[buffer(0)]],
+                                   device const float* largest [[buffer(1)]],
+                                   device float* partial       [[buffer(2)]],
+                                   constant uint2& shape       [[buffer(3)]],
+                                   uint tile                   [[threadgroup_position_in_grid]],
+                                   uint lane                   [[thread_index_in_threadgroup]]) {
+    uint count = shape.x;
+    uint tiles = shape.y;
+    if (tile >= tiles || tiles == 0u || lane >= 256u) {
+        return;
+    }
+    float offset = largest[0];
+    if ((as_type<uint>(offset) & 0x7F800000u) == 0x7F800000u) {
+        if (lane == 0u) {
+            partial[tile] = 0.0f;
+        }
+        return;
+    }
+    uint elems_per_tile = (count + tiles - 1u) / tiles;
+    uint begin = min(tile * elems_per_tile, count);
+    uint end = min(begin + elems_per_tile, count);
+    float sum = 0.0f;
+    uint i = begin + lane;
+    for (; i + 3u * 256u < end; i += 4u * 256u) {
+        float v0 = scores[i];
+        float v1 = scores[i + 256u];
+        float v2 = scores[i + 512u];
+        float v3 = scores[i + 768u];
+        if ((as_type<uint>(v0) & 0x7F800000u) != 0x7F800000u) {
+            sum += exp(v0 - offset);
+        }
+        if ((as_type<uint>(v1) & 0x7F800000u) != 0x7F800000u) {
+            sum += exp(v1 - offset);
+        }
+        if ((as_type<uint>(v2) & 0x7F800000u) != 0x7F800000u) {
+            sum += exp(v2 - offset);
+        }
+        if ((as_type<uint>(v3) & 0x7F800000u) != 0x7F800000u) {
+            sum += exp(v3 - offset);
+        }
+    }
+    for (; i < end; i += 256u) {
+        float value = scores[i];
+        if ((as_type<uint>(value) & 0x7F800000u) != 0x7F800000u) {
+            sum += exp(value - offset);
+        }
+    }
+    sum = simd_sum(sum);
+    threadgroup float sg_sum[8];
+    uint sg = lane >> 5u;
+    uint sg_lane = lane & 31u;
+    if (sg_lane == 0u) {
+        sg_sum[sg] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float v = (sg_lane < 8u) ? sg_sum[sg_lane] : 0.0f;
+        v = simd_sum(v);
+        if (sg_lane == 0u) {
+            partial[tile] = v;
+        }
+    }
+}
+
+// Single-simdgroup Leviathan rejection test + sparse residual rewrite.
+//
+// `meta = uint4(vocab, lanes, draft_token, num_cands)`.
+// Writes `accepted_out[0]`:
+//   - `1u` if `draft_token` is accepted (`u * draft_prob <= p(draft_token)`).
+//   - `0u` if rejected; rewrites `scores[c]` for the `<= 32` drafter candidates
+//     to `largest[0] + log(max(0, exp(scores[c] - largest[0]) - Z * q(c)))`
+//     (or `-INFINITY` when `<= 0`), leaving all non-candidate tokens (`q = 0`)
+//     untouched so the subsequent `sample_draw + argmax` draws exactly from
+//     `norm(max(0, p - q))`.
+//   - `2u` if the target row has no finite surviving candidates (`NoCandidates`).
+kernel void sample_spec_reject(device float* scores             [[buffer(0)]],
+                               device const float* largest      [[buffer(1)]],
+                               device const float* exp_partial  [[buffer(2)]],
+                               device const uint* cand_ids      [[buffer(3)]],
+                               device const float* cand_probs   [[buffer(4)]],
+                               device uint* accepted_out        [[buffer(5)]],
+                               constant uint4& meta             [[buffer(6)]],
+                               constant float& draft_prob       [[buffer(7)]],
+                               constant ulong& seed             [[buffer(8)]],
+                               constant ulong& step             [[buffer(9)]],
+                               uint lane                        [[thread_index_in_threadgroup]]) {
+    uint vocab = meta.x;
+    uint lanes = meta.y;
+    uint draft_token = meta.z;
+    uint num_cands = meta.w;
+
+    float local_sum = 0.0f;
+    for (uint i = lane; i < lanes; i += 32u) {
+        local_sum += exp_partial[i];
+    }
+    float z_sum = simd_sum(local_sum);
+
+    if (lane != 0u) {
+        return;
+    }
+
+    float max_s = largest[0];
+    bool max_finite = (as_type<uint>(max_s) & 0x7F800000u) != 0x7F800000u;
+    if (!max_finite || !(z_sum > 0.0f)) {
+        accepted_out[0] = 2u;
+        return;
+    }
+
+    float p_draft = 0.0f;
+    if (draft_token < vocab) {
+        float s_draft = scores[draft_token];
+        if ((as_type<uint>(s_draft) & 0x7F800000u) != 0x7F800000u) {
+            p_draft = exp(s_draft - max_s) / z_sum;
+        }
+    }
+
+    // Independent SplitMix64 uniform draw in `(0, 1)`.
+    ulong mixed = seed
+        ^ (step * 0x9E3779B97F4A7C15ul)
+        ^ 0xA5A5A5A5A5A5A5A5ul;
+    ulong z = mixed;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ul;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBul;
+    z = z ^ (z >> 31);
+    float u = (float(z >> 41) + 0.5f) * 0x1.0p-23f;
+
+    if (p_draft > 0.0f && u * draft_prob <= p_draft) {
+        accepted_out[0] = 1u;
+        return;
+    }
+
+    accepted_out[0] = 0u;
+    for (uint j = 0u; j < num_cands; ++j) {
+        uint cid = cand_ids[j];
+        float qc = cand_probs[j];
+        if (cid >= vocab || !(qc > 0.0f)) {
+            continue;
+        }
+        float sc = scores[cid];
+        if ((as_type<uint>(sc) & 0x7F800000u) == 0x7F800000u) {
+            continue;
+        }
+        float w = exp(sc - max_s);
+        float res = w - z_sum * qc;
+        scores[cid] = (res > 0.0f) ? (max_s + log(res)) : -INFINITY;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lossless multi-child speculative tree rejection sampling
+// (Miao et al., SpecInfer ASPLOS 2024 Theorem 4.1; Leviathan et al., ICML 2023)
+// ---------------------------------------------------------------------------
+
+constant uint SPEC_TREE_ALL_REJECTED = 0xFFFFFFFFu;
+constant uint SPEC_TREE_NO_CANDIDATES = 0xFFFFFFFEu;
+
+// Copy `scores[cand_ids[lane]]` into `saved_scores[lane]` and mask those
+// candidate slots to `-INFINITY` in `scores` (`lane < 32`) so the subsequent
+// `sample_exp_sum_partial` accumulates exact non-candidate mass `s_outside`
+// without floating-point subtraction cancellation.
+kernel void sample_tree_extract_cands(device float* scores            [[buffer(0)]],
+                                      device const uint* cand_ids     [[buffer(1)]],
+                                      device float* saved_scores      [[buffer(2)]],
+                                      constant uint2& meta            [[buffer(3)]],
+                                      uint lane                       [[thread_position_in_grid]]) {
+    uint vocab = meta.x;
+    uint num_cands = meta.y;
+    if (lane >= 32u) {
+        return;
+    }
+    float saved = -INFINITY;
+    if (lane < num_cands) {
+        uint cid = cand_ids[lane];
+        if (cid < vocab) {
+            saved = scores[cid];
+            scores[cid] = -INFINITY;
+        }
+    }
+    saved_scores[lane] = saved;
+}
+
+// Single-simdgroup sequential multi-child rejection test + sparse residual
+// rewrite in unnormalized weight space (`w = exp(score - max_s)`).
+//
+// `meta = uint4(vocab, lanes, num_cands, num_children)`.
+// `edge_meta[edge_offset + k] = uint2(child_row, child_cand_slot)`.
+// `cand_probs[k * 32 + lane]` holds sibling-conditioned proposal probability
+// `Q_k(cand_ids[lane])` at child step `k`.
+//
+// Writes `accepted_out[0]`:
+//   - `child_row` when child `k` accepts (`u_k * (s_cur * q_child) <= w_child`).
+//   - `SPEC_TREE_ALL_REJECTED` (`0xFFFFFFFFu`) when all proposed children
+//     reject; restores `scores[cand_ids[lane]]` to `max_s + log(w_rem)` (or
+//     `-INFINITY` when `w_rem <= 0`) so a subsequent `sample_draw + argmax`
+//     draws from the exact normalized residual `p_rem` over the full vocabulary.
+//   - `SPEC_TREE_NO_CANDIDATES` (`0xFFFFFFFEu`) when zero finite candidates
+//     survived target filtering.
+kernel void sample_tree_reject(device float* scores             [[buffer(0)]],
+                               device const float* largest      [[buffer(1)]],
+                               device const float* exp_partial  [[buffer(2)]],
+                               device const uint* cand_ids      [[buffer(3)]],
+                               device const float* saved_scores [[buffer(4)]],
+                               device const float* cand_probs   [[buffer(5)]],
+                               device const uint2* edge_meta    [[buffer(6)]],
+                               device uint* accepted_out        [[buffer(7)]],
+                               constant uint4& meta             [[buffer(8)]],
+                               constant uint& edge_offset       [[buffer(9)]],
+                               constant ulong& seed             [[buffer(10)]],
+                               constant ulong& step             [[buffer(11)]],
+                               uint lane                        [[thread_index_in_threadgroup]]) {
+    uint vocab = meta.x;
+    uint lanes = meta.y;
+    uint num_cands = meta.z;
+    uint num_children = meta.w;
+
+    float local_sum = 0.0f;
+    for (uint i = lane; i < lanes; i += 32u) {
+        local_sum += exp_partial[i];
+    }
+    float s_outside = simd_sum(local_sum);
+
+    float max_s = largest[0];
+    bool max_finite = (as_type<uint>(max_s) & 0x7F800000u) != 0x7F800000u;
+    if (!max_finite) {
+        if (lane == 0u) {
+            accepted_out[0] = SPEC_TREE_NO_CANDIDATES;
+        }
+        return;
+    }
+
+    float w_rem = 0.0f;
+    uint cid = 0xFFFFFFFFu;
+    if (lane < num_cands) {
+        cid = cand_ids[lane];
+        float sc = saved_scores[lane];
+        if (cid < vocab && (as_type<uint>(sc) & 0x7F800000u) != 0x7F800000u) {
+            w_rem = exp(sc - max_s);
+        }
+    }
+
+    float s_init = s_outside + simd_sum(w_rem);
+    if (!(s_init > 0.0f)) {
+        if (lane == 0u) {
+            accepted_out[0] = SPEC_TREE_NO_CANDIDATES;
+        }
+        return;
+    }
+
+    for (uint k = 0u; k < num_children; ++k) {
+        float s_cur = s_outside + simd_sum(w_rem);
+        if (!(s_cur > 0.0f)) {
+            if (lane == 0u) {
+                accepted_out[0] = edge_meta[edge_offset + k - 1u].x;
+            }
+            return;
+        }
+
+        uint2 edge = edge_meta[edge_offset + k];
+        uint child_row = edge.x;
+        uint child_slot = edge.y;
+        float q_lane = (lane < num_cands) ? cand_probs[k * 32u + lane] : 0.0f;
+        float w_child = simd_broadcast(w_rem, ushort(child_slot));
+        float q_child = simd_broadcast(q_lane, ushort(child_slot));
+
+        ulong mixed = seed
+            ^ (step * 0x9E3779B97F4A7C15ul)
+            ^ (ulong(k) * 0xBF58476D1CE4E5B9ul)
+            ^ 0xA5A5A5A5A5A5A5A5ul;
+        ulong z = mixed;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ul;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBul;
+        z = z ^ (z >> 31);
+        float u = (float(z >> 41) + 0.5f) * 0x1.0p-23f;
+
+        if (w_child > 0.0f && q_child > 0.0f && u * (s_cur * q_child) <= w_child) {
+            if (lane == 0u) {
+                accepted_out[0] = child_row;
+            }
+            return;
+        }
+
+        if (lane < num_cands && q_lane > 0.0f) {
+            w_rem = max(0.0f, w_rem - s_cur * q_lane);
+        }
+    }
+
+    float s_final = s_outside + simd_sum(w_rem);
+    if (!(s_final > 0.0f)) {
+        if (lane == 0u && num_children > 0u) {
+            accepted_out[0] = edge_meta[edge_offset + num_children - 1u].x;
+        }
+        return;
+    }
+
+    if (lane == 0u) {
+        accepted_out[0] = SPEC_TREE_ALL_REJECTED;
+    }
+    if (lane < num_cands && cid < vocab) {
+        scores[cid] = (w_rem > 0.0f) ? (max_s + log(w_rem)) : -INFINITY;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fused batched top_k <= 32 sampling and multi-child tree rejection
+// ---------------------------------------------------------------------------
+//
+// Two-dispatch batched path for `1 <= top_k <= 32`, `temperature > 0`, and
+// neutral dynamic penalties across `rows <= 32` rows simultaneously:
+//   1. `sample_topk32_partial`: dispatches `(tiles, rows)` threadgroups of 256
+//      threads. Each threadgroup scans its slice of `logits[row, :]` once
+//      (applying banned mask and temperature division), maintains a register-
+//      resident 32-lane sorted top-K per simdgroup with fast threshold skip,
+//      merges the 8 simdgroups, and emits `[rows, tiles, 32]` candidate pairs
+//      plus `partial_excl_max[rows, tiles]`.
+//   2. `sample_topk32_tree_reject`: dispatches `(1, rows)` threadgroups of 256
+//      threads. Merges the `tiles` sorted lists per row into the exact global
+//      top-K (`<= 32`). When no excluded score ties `cutoff = top[top_k - 1]`,
+//      applies exact `top_p`, `min_p`, multi-child rejection sampling, and
+//      Gumbel bonus/residual draw directly in simdgroup 0 without touching
+//      global logits again. On a rare exact boundary tie (`excl_max >= cutoff`),
+//      all 256 threads scan the row once in parallel to count and draw over all
+//      tied tokens so output matches the full-vocabulary reference bit-for-bit.
+
+constant uint SAMPLE_TOPK32_LANES = 256u;
+constant uint SAMPLE_TOPK32_SIMDGROUPS = SAMPLE_TOPK32_LANES / 32u;
+
+inline float sample_canonicalize_zero(float f) {
+    uint b = as_type<uint>(f);
+    return ((b & 0x7FFFFFFFu) == 0u) ? 0.0f : f;
+}
+
+inline uint sample_simd_ballot32(bool pred) {
+    return uint(simd_vote::vote_t(simd_ballot(pred)));
+}
+
+inline float sample_draw_unit(ulong seed, ulong step, uint index) {
+    ulong mixed = seed
+        ^ (step * 0x9E3779B97F4A7C15ul)
+        ^ (ulong(index) * 0xBF58476D1CE4E5B9ul);
+    ulong z = mixed;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ul;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBul;
+    z = z ^ (z >> 31);
+    return (float(z >> 41) + 0.5f) * 0x1.0p-23f;
+}
+
+inline float sample_tree_reject_unit(ulong seed, ulong step, uint child_ord) {
+    ulong mixed = seed
+        ^ (step * 0x9E3779B97F4A7C15ul)
+        ^ (ulong(child_ord) * 0xBF58476D1CE4E5B9ul)
+        ^ 0xA5A5A5A5A5A5A5A5ul;
+    ulong z = mixed;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ul;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBul;
+    z = z ^ (z >> 31);
+    return (float(z >> 41) + 0.5f) * 0x1.0p-23f;
+}
+
+inline void sample_simd_topk_insert(thread float& sg_val,
+                                    thread uint& sg_idx,
+                                    thread float& sg_excl_max,
+                                    uint sg_lane,
+                                    uint k,
+                                    float cv,
+                                    uint ci) {
+    float last_val = simd_broadcast(sg_val, ushort(k - 1u));
+    uint last_idx = simd_broadcast(sg_idx, ushort(k - 1u));
+    bool beats_last = (cv > last_val) || (cv == last_val && ci < last_idx);
+    if (!beats_last) {
+        if (cv == last_val && cv > sg_excl_max) {
+            sg_excl_max = cv;
+        }
+        return;
+    }
+    if (sample_is_finite(last_val) && last_val > sg_excl_max) {
+        sg_excl_max = last_val;
+    }
+    bool goes_before = (cv > sg_val) || (cv == sg_val && ci < sg_idx);
+    float up_val = simd_shuffle_up(sg_val, 1u);
+    uint up_idx = simd_shuffle_up(sg_idx, 1u);
+    uint prev_before_u = simd_shuffle_up(uint(goes_before), 1u);
+    bool prev_before = (sg_lane > 0u) && (prev_before_u != 0u);
+    if (goes_before) {
+        if (!prev_before) {
+            sg_val = cv;
+            sg_idx = ci;
+        } else {
+            sg_val = up_val;
+            sg_idx = up_idx;
+        }
+    }
+}
+
+inline void sample_simd_process_candidate(thread float& sg_val,
+                                          thread uint& sg_idx,
+                                          thread float& sg_excl_max,
+                                          uint sg_lane,
+                                          uint k,
+                                          bool valid,
+                                          float v,
+                                          uint idx) {
+    float thresh = simd_broadcast(sg_val, ushort(k - 1u));
+    uint thresh_idx = simd_broadcast(sg_idx, ushort(k - 1u));
+    bool need = valid && (v > thresh
+        || (v == thresh && (idx < thresh_idx || v > sg_excl_max)));
+    uint mask = sample_simd_ballot32(need);
+    while (mask != 0u) {
+        uint src = ctz(mask);
+        mask &= mask - 1u;
+        float cv = simd_broadcast(v, ushort(src));
+        uint ci = simd_broadcast(idx, ushort(src));
+        sample_simd_topk_insert(sg_val, sg_idx, sg_excl_max, sg_lane, k, cv, ci);
+    }
+}
+
+inline void sample_simd_argmax(thread float& best_val, thread uint& best_idx) {
+    for (uint offset = 16u; offset > 0u; offset >>= 1u) {
+        float ov = simd_shuffle_xor(best_val, offset);
+        uint oi = simd_shuffle_xor(best_idx, offset);
+        if (ov > best_val || (ov == best_val && oi < best_idx)) {
+            best_val = ov;
+            best_idx = oi;
+        }
+    }
+}
+
+// Pass 1: batched per-tile top-K (`1 <= K <= 32`) extraction across `rows` rows.
+// Dispatched as `(tiles, rows)` threadgroups of 256 threads.
+// `meta0 = uint4(vocab, rows, tiles, top_k)`.
+kernel void sample_topk32_partial(device const float* logits   [[buffer(0)]],
+                                  device const uint* banned    [[buffer(1)]],
+                                  device float* partial_val    [[buffer(2)]],
+                                  device uint* partial_idx     [[buffer(3)]],
+                                  device float* partial_excl   [[buffer(4)]],
+                                  constant uint4& meta0        [[buffer(5)]],
+                                  constant uint& has_banned    [[buffer(6)]],
+                                  constant float& temperature  [[buffer(7)]],
+                                  uint2 gid                    [[threadgroup_position_in_grid]],
+                                  uint lane                    [[thread_index_in_threadgroup]]) {
+    uint vocab = meta0.x;
+    uint rows = meta0.y;
+    uint tiles = meta0.z;
+    uint k = meta0.w;
+    uint tile = gid.x;
+    uint row_idx = gid.y;
+    if (tile >= tiles || row_idx >= rows || vocab == 0u || tiles == 0u
+        || k == 0u || k > 32u || lane >= SAMPLE_TOPK32_LANES) {
+        return;
+    }
+
+    uint elems_per_tile = (vocab + tiles - 1u) / tiles;
+    uint begin = min(tile * elems_per_tile, vocab);
+    uint end = min(begin + elems_per_tile, vocab);
+    uint tile_len = end - begin;
+    device const float* row = logits + ulong(row_idx) * ulong(vocab);
+
+    uint sg = lane >> 5u;
+    uint sg_lane = lane & 31u;
+    float sg_val = -INFINITY;
+    uint sg_idx = vocab;
+    float sg_excl_max = -INFINITY;
+
+    uint base = 0u;
+    if (has_banned == 0u) {
+        for (; base + 4u * SAMPLE_TOPK32_LANES <= tile_len; base += 4u * SAMPLE_TOPK32_LANES) {
+            uint i0 = begin + base + lane;
+            uint i1 = i0 + SAMPLE_TOPK32_LANES;
+            uint i2 = i0 + 2u * SAMPLE_TOPK32_LANES;
+            uint i3 = i0 + 3u * SAMPLE_TOPK32_LANES;
+            float v0 = sample_canonicalize_zero(row[i0] / temperature);
+            float v1 = sample_canonicalize_zero(row[i1] / temperature);
+            float v2 = sample_canonicalize_zero(row[i2] / temperature);
+            float v3 = sample_canonicalize_zero(row[i3] / temperature);
+            sample_simd_process_candidate(sg_val, sg_idx, sg_excl_max, sg_lane, k, sample_is_finite(v0), v0, i0);
+            sample_simd_process_candidate(sg_val, sg_idx, sg_excl_max, sg_lane, k, sample_is_finite(v1), v1, i1);
+            sample_simd_process_candidate(sg_val, sg_idx, sg_excl_max, sg_lane, k, sample_is_finite(v2), v2, i2);
+            sample_simd_process_candidate(sg_val, sg_idx, sg_excl_max, sg_lane, k, sample_is_finite(v3), v3, i3);
+        }
+        for (; base < tile_len; base += SAMPLE_TOPK32_LANES) {
+            uint i = begin + base + lane;
+            bool valid = false;
+            float v = -INFINITY;
+            if (i < end) {
+                v = sample_canonicalize_zero(row[i] / temperature);
+                valid = sample_is_finite(v);
+            }
+            sample_simd_process_candidate(sg_val, sg_idx, sg_excl_max, sg_lane, k, valid, v, i);
+        }
+    } else {
+        for (; base < tile_len; base += SAMPLE_TOPK32_LANES) {
+            uint i = begin + base + lane;
+            bool valid = false;
+            float v = -INFINITY;
+            if (i < end && (((banned[i >> 5u] >> (i & 31u)) & 1u) == 0u)) {
+                v = sample_canonicalize_zero(row[i] / temperature);
+                valid = sample_is_finite(v);
+            }
+            sample_simd_process_candidate(sg_val, sg_idx, sg_excl_max, sg_lane, k, valid, v, i);
+        }
+    }
+
+    threadgroup float tg_val[SAMPLE_TOPK32_SIMDGROUPS * 32u];
+    threadgroup uint tg_idx[SAMPLE_TOPK32_SIMDGROUPS * 32u];
+    threadgroup float tg_excl[SAMPLE_TOPK32_SIMDGROUPS];
+    tg_val[sg * 32u + sg_lane] = sg_val;
+    tg_idx[sg * 32u + sg_lane] = sg_idx;
+    if (sg_lane == 0u) {
+        tg_excl[sg] = sg_excl_max;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        for (uint s = 1u; s < SAMPLE_TOPK32_SIMDGROUPS; ++s) {
+            float se = tg_excl[s];
+            if (sample_is_finite(se) && se > sg_excl_max) {
+                sg_excl_max = se;
+            }
+            uint s_base = s * 32u;
+            for (uint j = 0u; j < k; ++j) {
+                float cv = tg_val[s_base + j];
+                uint ci = tg_idx[s_base + j];
+                float thresh = simd_broadcast(sg_val, ushort(k - 1u));
+                if (!sample_is_finite(cv) || cv < thresh) {
+                    break;
+                }
+                sample_simd_topk_insert(sg_val, sg_idx, sg_excl_max, sg_lane, k, cv, ci);
+            }
+        }
+        uint dst_slot = row_idx * tiles + tile;
+        uint dst_base = dst_slot * 32u;
+        partial_val[dst_base + sg_lane] = (sg_lane < k) ? sg_val : -INFINITY;
+        partial_idx[dst_base + sg_lane] = (sg_lane < k) ? sg_idx : vocab;
+        if (sg_lane == 0u) {
+            partial_excl[dst_slot] = sg_excl_max;
+        }
+    }
+}
+
+// Pass 2: batched merge, exact `top_p` / `min_p`, multi-child tree rejection,
+// and Gumbel residual/bonus draw across `rows` rows.
+// Dispatched as `(1, rows)` threadgroups of 256 threads.
+// `meta0 = uint4(vocab, rows, tiles, top_k)`.
+// `meta1 = uint4(has_banned, out_stride_u32, mode_flags, 0)`:
+//   - bit 0 of `mode_flags`: `1` = tree rejection mode, `0` = leaf-only draw
+//   - bit 1 of `mode_flags`: `1` = read `row_steps[row_idx]`, `0` = `base_step + row_idx`
+// `fparams = float3(temperature, top_p, min_p)`.
+kernel void sample_topk32_tree_reject(device const float* logits      [[buffer(0)]],
+                                      device const uint* banned       [[buffer(1)]],
+                                      device const float* partial_val [[buffer(2)]],
+                                      device const uint* partial_idx  [[buffer(3)]],
+                                      device const float* partial_excl [[buffer(4)]],
+                                      device const uint* cand_ids     [[buffer(5)]],
+                                      device const float* cand_probs  [[buffer(6)]],
+                                      device const uint2* edge_meta   [[buffer(7)]],
+                                      device const uint4* row_meta    [[buffer(8)]],
+                                      device const ulong* row_steps   [[buffer(9)]],
+                                      device uint* chosen_out         [[buffer(10)]],
+                                      device uint* valid_out          [[buffer(11)]],
+                                      device uint* accepted_out       [[buffer(12)]],
+                                      constant uint4& meta0           [[buffer(13)]],
+                                      constant uint4& meta1           [[buffer(14)]],
+                                      constant float3& fparams        [[buffer(15)]],
+                                      constant ulong& seed            [[buffer(16)]],
+                                      constant ulong& base_step       [[buffer(17)]],
+                                      uint2 gid                       [[threadgroup_position_in_grid]],
+                                      uint lane                       [[thread_index_in_threadgroup]]) {
+    uint vocab = meta0.x;
+    uint rows = meta0.y;
+    uint tiles = meta0.z;
+    uint k = meta0.w;
+    uint row_idx = gid.y;
+    if (row_idx >= rows || vocab == 0u || tiles == 0u || k == 0u || k > 32u
+        || lane >= SAMPLE_TOPK32_LANES) {
+        return;
+    }
+
+    uint has_banned = meta1.x;
+    uint out_stride = meta1.y;
+    uint mode_flags = meta1.z;
+    bool is_tree_mode = (mode_flags & 1u) != 0u;
+    bool use_step_buf = (mode_flags & 2u) != 0u;
+    bool use_depth_step = (mode_flags & 4u) != 0u;
+    float temperature = fparams.x;
+    float top_p = fparams.y;
+    float min_p = fparams.z;
+
+    uint out_pos = row_idx * out_stride;
+
+    uint num_cands = 0u;
+    uint num_children = 0u;
+    uint edge_offset = 0u;
+    uint row_depth = 0u;
+    if (is_tree_mode) {
+        uint4 rm = row_meta[row_idx];
+        num_cands = rm.x;
+        num_children = rm.y;
+        edge_offset = rm.z;
+        row_depth = rm.w;
+    }
+
+    ulong step = (is_tree_mode && use_depth_step)
+        ? (base_step + ulong(row_depth))
+        : (use_step_buf ? row_steps[row_idx] : (base_step + ulong(row_idx)));
+
+    uint sg = lane >> 5u;
+    uint sg_lane = lane & 31u;
+
+    threadgroup float tg_top_val[32];
+    threadgroup uint tg_top_idx[32];
+    threadgroup uint tg_cands[32];
+    threadgroup uint tg_cand_is_tie[32];
+    threadgroup uint tg_state[2];
+
+    if (sg == 0u) {
+        float sg_val = -INFINITY;
+        uint sg_idx = vocab;
+        float sg_excl_max = -INFINITY;
+
+        for (uint t = 0u; t < tiles; ++t) {
+            uint slot = row_idx * tiles + t;
+            float te = partial_excl[slot];
+            if (sample_is_finite(te) && te > sg_excl_max) {
+                sg_excl_max = te;
+            }
+            uint p_base = slot * 32u;
+            for (uint j = 0u; j < k; ++j) {
+                float cv = partial_val[p_base + j];
+                uint ci = partial_idx[p_base + j];
+                float thresh = simd_broadcast(sg_val, ushort(k - 1u));
+                if (!sample_is_finite(cv) || cv < thresh) {
+                    break;
+                }
+                sample_simd_topk_insert(sg_val, sg_idx, sg_excl_max, sg_lane, k, cv, ci);
+            }
+        }
+
+        uint finite_mask = sample_simd_ballot32(sg_lane < k && sample_is_finite(sg_val));
+        uint n = popcount(finite_mask);
+        float topk_cut = simd_broadcast(sg_val, ushort(k - 1u));
+        uint tie_flag = (n == k && sample_is_finite(sg_excl_max) && sg_excl_max >= topk_cut) ? 1u : 0u;
+
+        tg_top_val[sg_lane] = sg_val;
+        tg_top_idx[sg_lane] = sg_idx;
+        if (num_children > 0u) {
+            tg_cands[sg_lane] = (sg_lane < num_cands) ? cand_ids[row_idx * 32u + sg_lane] : 0xFFFFFFFFu;
+        }
+        tg_cand_is_tie[sg_lane] = 0u;
+        if (sg_lane == 0u) {
+            tg_state[0] = n;
+            tg_state[1] = tie_flag;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint n = tg_state[0];
+    if (n == 0u) {
+        if (lane == 0u) {
+            chosen_out[out_pos] = 0u;
+            valid_out[out_pos] = 0u;
+            if (is_tree_mode) {
+                accepted_out[out_pos] = SPEC_TREE_NO_CANDIDATES;
+            }
+        }
+        return;
+    }
+
+    // Fast path: zero boundary ties outside the global top-K survivors.
+    if (tg_state[1] == 0u) {
+        if (sg != 0u) {
+            return;
+        }
+        float val = (sg_lane < n) ? tg_top_val[sg_lane] : -INFINITY;
+        uint tok = (sg_lane < n) ? tg_top_idx[sg_lane] : vocab;
+        bool alive = (sg_lane < n);
+        float largest = tg_top_val[0];
+
+        // Exact top_p nucleus filter over sorted survivors `0..n`.
+        float w = alive ? exp(val - largest) : 0.0f;
+        if (top_p < 1.0f && n > 1u) {
+            float total_w = simd_sum(w);
+            if (total_w > 0.0f) {
+                float want = top_p * total_w;
+                float incl = simd_prefix_inclusive_sum(w);
+                uint reach_mask = sample_simd_ballot32(alive && incl >= want);
+                uint boundary = (reach_mask != 0u) ? ctz(reach_mask) : (n - 1u);
+                float topp_cut = simd_broadcast(val, ushort(boundary));
+                if (alive && val < topp_cut) {
+                    alive = false;
+                    val = -INFINITY;
+                    w = 0.0f;
+                }
+            }
+        }
+
+        // Exact min_p filter in logit domain.
+        if (min_p > 0.0f) {
+            float floor_score = largest + log(min_p);
+            if (alive && val < floor_score) {
+                alive = false;
+                val = -INFINITY;
+                w = 0.0f;
+            }
+        }
+
+        // Leaf node (or non-tree draw): direct Gumbel-max over alive lanes.
+        if (num_children == 0u) {
+            float g = alive ? (val - log(-log(sample_draw_unit(seed, step, tok)))) : -INFINITY;
+            uint g_idx = alive ? tok : vocab;
+            sample_simd_argmax(g, g_idx);
+            if (sg_lane == 0u) {
+                if (g_idx < vocab) {
+                    chosen_out[out_pos] = g_idx;
+                    valid_out[out_pos] = 1u;
+                    if (is_tree_mode) {
+                        accepted_out[out_pos] = SPEC_TREE_ALL_REJECTED;
+                    }
+                } else {
+                    chosen_out[out_pos] = 0u;
+                    valid_out[out_pos] = 0u;
+                    if (is_tree_mode) {
+                        accepted_out[out_pos] = SPEC_TREE_NO_CANDIDATES;
+                    }
+                }
+            }
+            return;
+        }
+
+        // Internal tree node: exact multi-child sequential rejection sampling.
+        float w_rem = w;
+        float s_init = simd_sum(w_rem);
+        if (!(s_init > 0.0f)) {
+            if (sg_lane == 0u) {
+                accepted_out[out_pos] = SPEC_TREE_NO_CANDIDATES;
+                chosen_out[out_pos] = 0u;
+                valid_out[out_pos] = 0u;
+            }
+            return;
+        }
+
+        uint my_cand_slot = 0xFFFFFFFFu;
+        if (alive) {
+            for (uint c = 0u; c < num_cands; ++c) {
+                if (tg_cands[c] == tok) {
+                    my_cand_slot = c;
+                    break;
+                }
+            }
+        }
+
+        for (uint ch = 0u; ch < num_children; ++ch) {
+            float s_cur = simd_sum(w_rem);
+            if (!(s_cur > 0.0f)) {
+                if (sg_lane == 0u) {
+                    accepted_out[out_pos] = edge_meta[edge_offset + ch - 1u].x;
+                    chosen_out[out_pos] = 0u;
+                    valid_out[out_pos] = 0u;
+                }
+                return;
+            }
+
+            uint2 edge = edge_meta[edge_offset + ch];
+            uint child_row = edge.x;
+            uint child_slot = edge.y;
+            float q_child = cand_probs[(edge_offset + ch) * 32u + child_slot];
+            float w_child = simd_sum((my_cand_slot == child_slot) ? w_rem : 0.0f);
+            float u = sample_tree_reject_unit(seed, step, ch);
+            if (w_child > 0.0f && q_child > 0.0f && u * (s_cur * q_child) <= w_child) {
+                if (sg_lane == 0u) {
+                    accepted_out[out_pos] = child_row;
+                    chosen_out[out_pos] = 0u;
+                    valid_out[out_pos] = 0u;
+                }
+                return;
+            }
+
+            if (my_cand_slot != 0xFFFFFFFFu) {
+                float q_mine = cand_probs[(edge_offset + ch) * 32u + my_cand_slot];
+                if (q_mine > 0.0f) {
+                    w_rem = max(0.0f, w_rem - s_cur * q_mine);
+                }
+            }
+        }
+
+        float s_final = simd_sum(w_rem);
+        if (!(s_final > 0.0f)) {
+            if (sg_lane == 0u) {
+                accepted_out[out_pos] = edge_meta[edge_offset + num_children - 1u].x;
+                chosen_out[out_pos] = 0u;
+                valid_out[out_pos] = 0u;
+            }
+            return;
+        }
+
+        bool res_alive = alive && (w_rem > 0.0f);
+        float res_g = -INFINITY;
+        uint res_idx = vocab;
+        if (res_alive) {
+            float base_score = (my_cand_slot != 0xFFFFFFFFu) ? (largest + log(w_rem)) : val;
+            res_g = base_score - log(-log(sample_draw_unit(seed, step, tok)));
+            res_idx = tok;
+        }
+        sample_simd_argmax(res_g, res_idx);
+        if (sg_lane == 0u) {
+            if (res_idx < vocab) {
+                accepted_out[out_pos] = SPEC_TREE_ALL_REJECTED;
+                chosen_out[out_pos] = res_idx;
+                valid_out[out_pos] = 1u;
+            } else {
+                accepted_out[out_pos] = edge_meta[edge_offset + num_children - 1u].x;
+                chosen_out[out_pos] = 0u;
+                valid_out[out_pos] = 0u;
+            }
+        }
+        return;
+    }
+
+    // Rare exact boundary-tie fallback (`excl_max >= top[k - 1]`):
+    // Every surviving token after `top_k` either lies in the strict prefix
+    // `tg_top_val[0..strict_count] > topk_cut` or equals `topk_cut` exactly.
+    // All 256 threads scan the row once in parallel to count non-candidate ties,
+    // mark candidate ties, and compute the exact Gumbel winner among non-candidate ties.
+    float largest = tg_top_val[0];
+    float topk_cut = tg_top_val[k - 1u];
+    uint strict_count = 0u;
+    while (strict_count < k && tg_top_val[strict_count] > topk_cut) {
+        strict_count += 1u;
+    }
+
+    device const float* row = logits + ulong(row_idx) * ulong(vocab);
+    uint local_non_cand_ties = 0u;
+    float local_best_g = -INFINITY;
+    uint local_best_idx = vocab;
+
+    for (uint base = 0u; base < vocab; base += SAMPLE_TOPK32_LANES) {
+        uint i = base + lane;
+        if (i < vocab) {
+            bool unbanned = (has_banned == 0u) || (((banned[i >> 5u] >> (i & 31u)) & 1u) == 0u);
+            if (unbanned) {
+                float v = sample_canonicalize_zero(row[i] / temperature);
+                if (sample_is_finite(v) && v == topk_cut) {
+                    bool is_cand = false;
+                    if (num_children > 0u) {
+                        for (uint c = 0u; c < num_cands; ++c) {
+                            if (tg_cands[c] == i) {
+                                tg_cand_is_tie[c] = 1u;
+                                is_cand = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!is_cand) {
+                        local_non_cand_ties += 1u;
+                        float g = topk_cut - log(-log(sample_draw_unit(seed, step, i)));
+                        if (g > local_best_g || (g == local_best_g && i < local_best_idx)) {
+                            local_best_g = g;
+                            local_best_idx = i;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    uint sg_ties = simd_sum(local_non_cand_ties);
+    sample_simd_argmax(local_best_g, local_best_idx);
+
+    threadgroup uint tg_sg_ties[SAMPLE_TOPK32_SIMDGROUPS];
+    threadgroup float tg_sg_g[SAMPLE_TOPK32_SIMDGROUPS];
+    threadgroup uint tg_sg_idx[SAMPLE_TOPK32_SIMDGROUPS];
+    if (sg_lane == 0u) {
+        tg_sg_ties[sg] = sg_ties;
+        tg_sg_g[sg] = local_best_g;
+        tg_sg_idx[sg] = local_best_idx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg != 0u) {
+        return;
+    }
+
+    uint non_cand_ties = simd_sum((sg_lane < SAMPLE_TOPK32_SIMDGROUPS) ? tg_sg_ties[sg_lane] : 0u);
+    float best_tie_g = (sg_lane < SAMPLE_TOPK32_SIMDGROUPS) ? tg_sg_g[sg_lane] : -INFINITY;
+    uint best_tie_idx = (sg_lane < SAMPLE_TOPK32_SIMDGROUPS) ? tg_sg_idx[sg_lane] : vocab;
+    sample_simd_argmax(best_tie_g, best_tie_idx);
+    best_tie_g = simd_broadcast(best_tie_g, 0u);
+    best_tie_idx = simd_broadcast(best_tie_idx, 0u);
+
+    uint cand_tie_count = simd_sum((sg_lane < num_cands) ? tg_cand_is_tie[sg_lane] : 0u);
+
+    float s_val = (sg_lane < strict_count) ? tg_top_val[sg_lane] : -INFINITY;
+    uint s_tok = (sg_lane < strict_count) ? tg_top_idx[sg_lane] : vocab;
+    float s_w = (sg_lane < strict_count) ? exp(s_val - largest) : 0.0f;
+    float w_tie = exp(topk_cut - largest);
+    float strict_sum = simd_sum(s_w);
+    float total_w = strict_sum + float(non_cand_ties + cand_tie_count) * w_tie;
+
+    float eff_cut = topk_cut;
+    if (top_p < 1.0f && total_w > 0.0f && strict_count > 0u) {
+        float want = top_p * total_w;
+        float incl = simd_prefix_inclusive_sum(s_w);
+        uint reach_mask = sample_simd_ballot32(sg_lane < strict_count && incl >= want);
+        if (reach_mask != 0u) {
+            uint boundary = ctz(reach_mask);
+            eff_cut = simd_broadcast(s_val, ushort(boundary));
+        }
+    }
+    if (min_p > 0.0f) {
+        float floor_score = largest + log(min_p);
+        eff_cut = max(eff_cut, floor_score);
+    }
+
+    bool ties_survive = !(topk_cut < eff_cut);
+    bool s_alive = (sg_lane < strict_count) && !(s_val < eff_cut);
+
+    if (num_children == 0u) {
+        float g = s_alive ? (s_val - log(-log(sample_draw_unit(seed, step, s_tok)))) : -INFINITY;
+        uint g_idx = s_alive ? s_tok : vocab;
+        sample_simd_argmax(g, g_idx);
+        if (sg_lane == 0u) {
+            if (ties_survive && best_tie_idx < vocab
+                && (best_tie_g > g || (best_tie_g == g && best_tie_idx < g_idx))) {
+                g = best_tie_g;
+                g_idx = best_tie_idx;
+            }
+            if (g_idx < vocab) {
+                chosen_out[out_pos] = g_idx;
+                valid_out[out_pos] = 1u;
+                if (is_tree_mode) {
+                    accepted_out[out_pos] = SPEC_TREE_ALL_REJECTED;
+                }
+            } else {
+                chosen_out[out_pos] = 0u;
+                valid_out[out_pos] = 0u;
+                if (is_tree_mode) {
+                    accepted_out[out_pos] = SPEC_TREE_NO_CANDIDATES;
+                }
+            }
+        }
+        return;
+    }
+
+    // Internal node under boundary tie: track `w_rem_cand` per candidate lane `c < num_cands`
+    // and `s_outside` across all non-candidate surviving strict + tie tokens.
+    bool s_is_cand = false;
+    if (s_alive) {
+        for (uint c = 0u; c < num_cands; ++c) {
+            if (tg_cands[c] == s_tok) {
+                s_is_cand = true;
+                break;
+            }
+        }
+    }
+    float s_outside_strict = simd_sum((s_alive && !s_is_cand) ? s_w : 0.0f);
+    float s_outside = s_outside_strict + (ties_survive ? (float(non_cand_ties) * w_tie) : 0.0f);
+
+    float w_rem_cand = 0.0f;
+    uint my_cid = (sg_lane < num_cands) ? tg_cands[sg_lane] : 0xFFFFFFFFu;
+    if (sg_lane < num_cands && my_cid < vocab) {
+        bool found_strict = false;
+        for (uint j = 0u; j < strict_count; ++j) {
+            if (tg_top_idx[j] == my_cid) {
+                float sc = tg_top_val[j];
+                if (!(sc < eff_cut)) {
+                    w_rem_cand = exp(sc - largest);
+                }
+                found_strict = true;
+                break;
+            }
+        }
+        if (!found_strict && ties_survive && tg_cand_is_tie[sg_lane] != 0u) {
+            w_rem_cand = w_tie;
+        }
+    }
+
+    float s_init = s_outside + simd_sum(w_rem_cand);
+    if (!(s_init > 0.0f)) {
+        if (sg_lane == 0u) {
+            accepted_out[out_pos] = SPEC_TREE_NO_CANDIDATES;
+            chosen_out[out_pos] = 0u;
+            valid_out[out_pos] = 0u;
+        }
+        return;
+    }
+
+    for (uint ch = 0u; ch < num_children; ++ch) {
+        float s_cur = s_outside + simd_sum(w_rem_cand);
+        if (!(s_cur > 0.0f)) {
+            if (sg_lane == 0u) {
+                accepted_out[out_pos] = edge_meta[edge_offset + ch - 1u].x;
+                chosen_out[out_pos] = 0u;
+                valid_out[out_pos] = 0u;
+            }
+            return;
+        }
+
+        uint2 edge = edge_meta[edge_offset + ch];
+        uint child_row = edge.x;
+        uint child_slot = edge.y;
+        float q_lane = (sg_lane < num_cands) ? cand_probs[(edge_offset + ch) * 32u + sg_lane] : 0.0f;
+        float w_child = simd_broadcast(w_rem_cand, ushort(child_slot));
+        float q_child = simd_broadcast(q_lane, ushort(child_slot));
+        float u = sample_tree_reject_unit(seed, step, ch);
+        if (w_child > 0.0f && q_child > 0.0f && u * (s_cur * q_child) <= w_child) {
+            if (sg_lane == 0u) {
+                accepted_out[out_pos] = child_row;
+                chosen_out[out_pos] = 0u;
+                valid_out[out_pos] = 0u;
+            }
+            return;
+        }
+
+        if (sg_lane < num_cands && q_lane > 0.0f) {
+            w_rem_cand = max(0.0f, w_rem_cand - s_cur * q_lane);
+        }
+    }
+
+    float s_final = s_outside + simd_sum(w_rem_cand);
+    if (!(s_final > 0.0f)) {
+        if (sg_lane == 0u) {
+            accepted_out[out_pos] = edge_meta[edge_offset + num_children - 1u].x;
+            chosen_out[out_pos] = 0u;
+            valid_out[out_pos] = 0u;
+        }
+        return;
+    }
+
+    // Compete residual candidates, non-candidate strict tokens, and non-candidate ties.
+    float cand_g = -INFINITY;
+    uint cand_idx = vocab;
+    if (sg_lane < num_cands && my_cid < vocab && w_rem_cand > 0.0f) {
+        cand_g = (largest + log(w_rem_cand)) - log(-log(sample_draw_unit(seed, step, my_cid)));
+        cand_idx = my_cid;
+    }
+    sample_simd_argmax(cand_g, cand_idx);
+
+    float out_g = (s_alive && !s_is_cand)
+        ? (s_val - log(-log(sample_draw_unit(seed, step, s_tok))))
+        : -INFINITY;
+    uint out_idx = (s_alive && !s_is_cand) ? s_tok : vocab;
+    sample_simd_argmax(out_g, out_idx);
+
+    if (sg_lane == 0u) {
+        float win_g = cand_g;
+        uint win_idx = cand_idx;
+        if (out_idx < vocab && (out_g > win_g || (out_g == win_g && out_idx < win_idx))) {
+            win_g = out_g;
+            win_idx = out_idx;
+        }
+        if (ties_survive && best_tie_idx < vocab
+            && (best_tie_g > win_g || (best_tie_g == win_g && best_tie_idx < win_idx))) {
+            win_g = best_tie_g;
+            win_idx = best_tie_idx;
+        }
+        if (win_idx < vocab) {
+            accepted_out[out_pos] = SPEC_TREE_ALL_REJECTED;
+            chosen_out[out_pos] = win_idx;
+            valid_out[out_pos] = 1u;
+        } else {
+            accepted_out[out_pos] = edge_meta[edge_offset + num_children - 1u].x;
+            chosen_out[out_pos] = 0u;
+            valid_out[out_pos] = 0u;
         }
     }
 }

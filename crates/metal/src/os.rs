@@ -137,6 +137,46 @@ pub fn vm_pressure_level() -> Option<u32> {
     None
 }
 
+/// Pin the calling thread to macOS `QOS_CLASS_USER_INTERACTIVE` so the OS
+/// scheduler keeps command-buffer encoding on high-frequency performance cores
+/// instead of demoting sustained inference loops to efficiency cores.
+#[cfg(target_os = "macos")]
+pub fn set_current_thread_user_interactive_qos() {
+    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+    extern "C" {
+        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    }
+    // SAFETY: `pthread_set_qos_class_self_np` operates only on the calling thread
+    // with a documented macOS QoS class constant and zero relative priority.
+    unsafe {
+        let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+}
+
+/// Non-macOS no-op fallback for [`set_current_thread_user_interactive_qos`].
+#[cfg(not(target_os = "macos"))]
+pub fn set_current_thread_user_interactive_qos() {}
+
+/// Set the calling thread to macOS `QOS_CLASS_USER_INITIATED` for latency-sensitive
+/// background I/O (such as cold-tier prefix restore) without competing with
+/// `USER_INTERACTIVE` GPU submission.
+#[cfg(target_os = "macos")]
+pub fn set_current_thread_user_initiated_qos() {
+    const QOS_CLASS_USER_INITIATED: u32 = 0x19;
+    extern "C" {
+        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    }
+    // SAFETY: `pthread_set_qos_class_self_np` operates only on the calling thread
+    // with a documented macOS QoS class constant and zero relative priority.
+    unsafe {
+        let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    }
+}
+
+/// Non-macOS no-op fallback for [`set_current_thread_user_initiated_qos`].
+#[cfg(not(target_os = "macos"))]
+pub fn set_current_thread_user_initiated_qos() {}
+
 /// Read total physical unified memory (`hw.memsize`) in bytes via `sysctlbyname`.
 ///
 /// Returns `Some(bytes)` on macOS, or `None` if unavailable or on non-macOS targets.

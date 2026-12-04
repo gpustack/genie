@@ -1,0 +1,12 @@
+# Supported GPU families for kernel nn_moe_split_tensor.
+#
+# This is a declaration committed with the kernel, not a reading of the build
+# machine's device. `hack/lib/build-metallib.sh` generates the selection table
+# from these sidecars so two machines produce the same table from the same tree.
+#
+# The kernel uses Metal 4 `mpp::tensor_ops::matmul2d` for zero-copy split
+# gate/up and byte-addressed grouped MoE projections, which require Apple10+
+# matrix units and Metal 4.
+apple10
+apple11
+metal4

@@ -100,6 +100,7 @@ pub struct PipelineAcquirer {
 impl PipelineAcquirer {
     /// Open an acquirer over the default device and the committed metallib.
     pub fn new() -> Result<Self, AcquireError> {
+        crate::runtime::ensure_agx_watchdog_env();
         let device = <dyn MTLDevice>::system_default().ok_or(AcquireError::NoDefaultDevice)?;
         Ok(Self::with_device(device))
     }

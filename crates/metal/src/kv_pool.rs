@@ -214,6 +214,138 @@ const fn align64(bytes: usize) -> usize {
     bytes.div_ceil(64) * 64
 }
 
+#[cfg(target_os = "macos")]
+mod darwin_vm {
+    use std::ffi::{c_int, c_void};
+    use std::ptr::NonNull;
+
+    const PROT_READ: c_int = 0x01;
+    const PROT_WRITE: c_int = 0x02;
+    const MAP_PRIVATE: c_int = 0x0002;
+    const MAP_ANON: c_int = 0x1000;
+    const MADV_FREE_REUSABLE: c_int = 7;
+
+    extern "C" {
+        fn getpagesize() -> c_int;
+        fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            offset: i64,
+        ) -> *mut c_void;
+        fn munmap(addr: *mut c_void, len: usize) -> c_int;
+        fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
+    }
+
+    pub(super) fn os_page_size() -> usize {
+        // SAFETY: `getpagesize` is a thread-safe POSIX/BSD query with no preconditions.
+        let size = unsafe { getpagesize() };
+        if size > 0 {
+            size as usize
+        } else if cfg!(target_arch = "aarch64") {
+            16384
+        } else {
+            4096
+        }
+    }
+
+    /// Reserve a page-aligned anonymous virtual arena without faulting physical RAM.
+    pub(super) fn reserve_anonymous(aligned_bytes: usize) -> Option<NonNull<c_void>> {
+        if aligned_bytes == 0 {
+            return None;
+        }
+        // SAFETY: `MAP_PRIVATE | MAP_ANON` with `fd = -1` creates a fresh private
+        // demand-zero anonymous mapping owned exclusively by this caller.
+        let raw = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                aligned_bytes,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        let map_failed = !0usize as *mut c_void;
+        if raw.is_null() || raw == map_failed {
+            return None;
+        }
+        NonNull::new(raw)
+    }
+
+    /// Release an anonymous virtual arena reserved by [`reserve_anonymous`].
+    pub(super) fn unmap_anonymous(ptr: *mut c_void, aligned_bytes: usize) {
+        if !ptr.is_null() && aligned_bytes > 0 {
+            // SAFETY: `ptr` and `aligned_bytes` match the original `mmap` reservation
+            // and are called once from Metal's zero-copy buffer deallocator after the
+            // GPU has finished referencing the buffer.
+            let _ = unsafe { munmap(ptr, aligned_bytes) };
+        }
+    }
+
+    /// Mark an exclusively owned, page-aligned byte subrange as reusable so macOS
+    /// drops its physical footprint without disturbing neighboring slots.
+    pub(super) fn advise_reusable(
+        base: *mut u8,
+        slot_start: usize,
+        slot_bytes: usize,
+        page: usize,
+    ) {
+        if base.is_null() || slot_bytes == 0 || page == 0 {
+            return;
+        }
+        let Some(slot_end) = slot_start.checked_add(slot_bytes) else {
+            return;
+        };
+        let aligned_start = slot_start.div_ceil(page).saturating_mul(page);
+        let aligned_end = (slot_end / page) * page;
+        if aligned_end <= aligned_start {
+            return;
+        }
+        let len = aligned_end - aligned_start;
+        // SAFETY: `[aligned_start..aligned_end)` is strictly contained within this
+        // exclusively owned `[slot_start..slot_end)` slot inside the live anonymous
+        // mapping, and is page-aligned for `madvise(MADV_FREE_REUSABLE)`.
+        unsafe {
+            let _ = madvise(
+                base.add(aligned_start).cast::<c_void>(),
+                len,
+                MADV_FREE_REUSABLE,
+            );
+        }
+    }
+}
+
+fn allocate_pool_buffer(
+    device: &crate::nn::Device,
+    alloc_bytes: usize,
+) -> Result<(Buffer, bool, usize), GpuError> {
+    #[cfg(target_os = "macos")]
+    {
+        let page = darwin_vm::os_page_size();
+        if alloc_bytes >= page {
+            if let Some(aligned_bytes) = alloc_bytes.checked_next_multiple_of(page) {
+                if let Some(ptr) = darwin_vm::reserve_anonymous(aligned_bytes) {
+                    match device.buffer_zero_copy(ptr, aligned_bytes, |raw, len| {
+                        darwin_vm::unmap_anonymous(raw, len);
+                    }) {
+                        Ok(backing) => {
+                            let view = device.buffer_view(&backing, 0, alloc_bytes)?;
+                            return Ok((view, true, page));
+                        }
+                        Err(_) => {
+                            darwin_vm::unmap_anonymous(ptr.as_ptr(), aligned_bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok((device.buffer(alloc_bytes)?, false, 0))
+}
+
 /// Byte offsets of every full-attention layer inside one physical page slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KvPoolLayout {
@@ -319,10 +451,17 @@ impl KvPoolLayout {
 }
 
 /// Shared unified-memory physical page pool for PagedAttention and zero-copy RadixCache.
+///
+/// On macOS, pools of at least one OS VM page reserve an anonymous virtual arena
+/// wrapped via `newBufferWithBytesNoCopy` so untouched tail pages never bloat
+/// startup physical footprint, and released page-aligned slots are returned via
+/// `madvise(MADV_FREE_REUSABLE)`.
 pub struct KvPagePool {
     buffer: Buffer,
     layout: KvPoolLayout,
     capacity_pages: usize,
+    demand_paged: bool,
+    os_page_size: usize,
     free_list: Mutex<Vec<u32>>,
 }
 
@@ -333,6 +472,7 @@ impl fmt::Debug for KvPagePool {
             .field("capacity_pages", &self.capacity_pages)
             .field("free_pages", &self.free_pages())
             .field("slot_bytes", &self.layout.slot_bytes)
+            .field("demand_paged", &self.demand_paged)
             .finish()
     }
 }
@@ -355,15 +495,23 @@ impl KvPagePool {
             .ok_or_else(|| GpuError::Encode("KV page pool byte size overflow".into()))?;
         // A model with 0 full-attention layers still allocates a 64-byte dummy buffer.
         let alloc_bytes = total_bytes.max(64);
-        let buffer = device.buffer(alloc_bytes)?;
+        let (buffer, demand_paged, os_page_size) = allocate_pool_buffer(device, alloc_bytes)?;
         // Store slots in reverse so pop() hands out 0, 1, 2, ... sequentially.
         let free_list: Vec<u32> = (0..capacity_pages as u32).rev().collect();
         Ok(Arc::new(Self {
             buffer,
             layout,
             capacity_pages,
+            demand_paged,
+            os_page_size,
             free_list: Mutex::new(free_list),
         }))
+    }
+
+    /// Whether this pool is backed by a demand-paged virtual arena rather than an
+    /// eagerly wired Metal allocation.
+    pub const fn is_demand_paged(&self) -> bool {
+        self.demand_paged
     }
 
     /// Allocate one physical page slot from the free list.
@@ -424,6 +572,16 @@ impl KvPagePool {
     }
 
     fn release_slot(&self, slot: u32) {
+        #[cfg(target_os = "macos")]
+        if self.demand_paged && self.layout.slot_bytes >= self.os_page_size {
+            let slot_start = (slot as usize).saturating_mul(self.layout.slot_bytes);
+            darwin_vm::advise_reusable(
+                self.buffer.contents_ptr(),
+                slot_start,
+                self.layout.slot_bytes,
+                self.os_page_size,
+            );
+        }
         self.free_list
             .lock()
             .expect("KV page pool lock poisoned")
@@ -1332,5 +1490,64 @@ mod tests {
         assert_eq!(int8.slot_bytes() % 64, 0);
         assert_eq!(int8.k_scale_offset(0), 32 * 4 * 256);
         assert_eq!(int8.v_offset(0), 32 * 4 * 256 + 32 * 4 * 4);
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn demand_paged_kv_pool_supports_allocate_release_and_reuse() {
+        let device = crate::nn::Device::open(&[]).expect("open Metal device");
+        // 8 layers * 2 * (32 * 8 * 128 * 2) = 1 MiB per slot; 256 slots = 256 MiB virtual.
+        let layout = KvPoolLayout::new(KvFormat::Bf16, 8, 32, 8, 128).unwrap();
+        assert_eq!(layout.slot_bytes(), 1024 * 1024);
+        let pool = KvPagePool::new(&device, layout, 256).expect("allocate demand-paged pool");
+        assert_eq!(pool.total_bytes(), 256 * 1024 * 1024);
+        #[cfg(target_os = "macos")]
+        assert!(pool.is_demand_paged());
+
+        let page_a = pool.allocate().expect("allocate slot 0");
+        let page_b = pool.allocate().expect("allocate slot 1");
+        assert_eq!(page_a.slot_id(), 0);
+        assert_eq!(page_b.slot_id(), 1);
+        let pattern_a = vec![0x5Au8; layout.slot_bytes()];
+        let pattern_b = vec![0xA5u8; layout.slot_bytes()];
+        page_a.write_bytes(&pattern_a).expect("write slot 0");
+        page_b.write_bytes(&pattern_b).expect("write slot 1");
+        assert_eq!(page_a.as_bytes(), pattern_a.as_slice());
+        assert_eq!(page_b.as_bytes(), pattern_b.as_slice());
+
+        // Dropping slot 0 invokes `madvise(MADV_FREE_REUSABLE)` on slot 0 only;
+        // neighbor slot 1 must remain completely intact.
+        drop(page_a);
+        assert_eq!(page_b.as_bytes(), pattern_b.as_slice());
+
+        // Re-allocating slot 0 and writing a fresh pattern must succeed cleanly.
+        let page_a2 = pool.allocate().expect("reallocate slot 0");
+        assert_eq!(page_a2.slot_id(), 0);
+        let pattern_a2 = vec![0x3Cu8; layout.slot_bytes()];
+        page_a2.write_bytes(&pattern_a2).expect("rewrite slot 0");
+        assert_eq!(page_a2.as_bytes(), pattern_a2.as_slice());
+        assert_eq!(page_b.as_bytes(), pattern_b.as_slice());
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn subpage_slot_kv_pool_release_preserves_neighbors() {
+        let device = crate::nn::Device::open(&[]).expect("open Metal device");
+        // 1 layer * 2 * (4 * 1 * 32 * 2) = 512 bytes/slot (< 16 KiB OS page).
+        let layout = KvPoolLayout::new(KvFormat::Bf16, 1, 4, 1, 32).unwrap();
+        assert!(layout.slot_bytes() < 4096);
+        let pool = KvPagePool::new(&device, layout, 64).expect("allocate small-slot pool");
+        let p0 = pool.allocate().unwrap();
+        let p1 = pool.allocate().unwrap();
+        let p2 = pool.allocate().unwrap();
+        let d0 = vec![0x11u8; layout.slot_bytes()];
+        let d1 = vec![0x22u8; layout.slot_bytes()];
+        let d2 = vec![0x33u8; layout.slot_bytes()];
+        p0.write_bytes(&d0).unwrap();
+        p1.write_bytes(&d1).unwrap();
+        p2.write_bytes(&d2).unwrap();
+        drop(p1);
+        assert_eq!(p0.as_bytes(), d0.as_slice());
+        assert_eq!(p2.as_bytes(), d2.as_slice());
     }
 }

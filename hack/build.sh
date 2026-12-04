@@ -8,8 +8,10 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 source "${ROOT_DIR}/hack/lib/init.sh"
 cd "${ROOT_DIR}"
 
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+
 function build_binary() {
-  genie::log::info "cargo build --release --locked -p genie"
+  genie::log::info "MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET} cargo build --release --locked -p genie"
   cargo build --release --locked -p genie
   genie::log::info "built ${ROOT_DIR}/target/release/genie"
 }

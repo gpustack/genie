@@ -1,7 +1,8 @@
 //! Build-time Metal kernel library compilation for `crates/metal`.
 //!
 //! Invokes `hack/lib/build-metallib.sh` into `$OUT_DIR/kernels-build` so
-//! `genie.metallib`, `genie-mlp-fused.metallib`, `genie-tensor.metallib`,
+//! `genie.metallib` and `genie-mlp-fused.metallib` (compiled for macOS 14.0+ /
+//! Metal 3.1), `genie-tensor.metallib` (compiled for macOS 26.0+ / Metal 4.0),
 //! `kernels.table`, and the variant Rust constants are generated fresh from
 //! the committed `.metal` sources without storing binary `.metallib` blobs in
 //! git.

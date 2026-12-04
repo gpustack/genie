@@ -264,6 +264,12 @@ fn metallib_registers_all_relpos_prefill_and_tensor_kernels() {
     assert!(TENSOR_KERNEL_FUNCTIONS.contains(&ATTN_RELPOS_PAGED_TENSOR_GQA_HD128_KERNEL));
     assert!(TENSOR_KERNEL_FUNCTIONS
         .contains(&metal::nn::moe::ATTN_RELPOS_PAGED_TENSOR_GQA_INT8_HD128_KERNEL));
+    for &k in metal::nn::relpos_attention_split::RELPOS_ATTENTION_SPLIT_TENSOR_KERNELS {
+        assert!(
+            metal::nn::is_tensor_kernel_name(k),
+            "is_tensor_kernel_name missing {k}"
+        );
+    }
     for &k in MOE_TENSOR_KERNELS {
         assert!(
             TENSOR_KERNEL_FUNCTIONS.contains(&k),
@@ -1759,14 +1765,23 @@ fn gqa_paged_tensor_relpos_bf16_and_int8_match_mma_oracle_and_negative_control()
             );
 
             // Reference: universal `simdgroup_half8x8` paged FlashAttention-2 (`Bf16`/`Int8`);
-            // FP16 `matmul2d` accumulator rounding tolerance <= 3.5e-3.
+            // `Bf16` uses FP16 `matmul2d` (`<= 3.5e-3`), while `Int8` uses symmetric `INT8` `Q`
+            // (`[-127, 127]`) + `bfloat` `P * v_scale` direct-DMA TensorOps (`<= 8.0e-3`).
+            const BF16_TOLERANCE_ABS: f32 = 3.5e-3;
+            const BF16_F16_TOLERANCE_ABS: f32 = 4.0e-3;
+            const INT8_TOLERANCE_ABS: f32 = 8.0e-3;
+            const INT8_F16_TOLERANCE_ABS: f32 = 8.5e-3;
+            let (tol_abs, tol_f16) = match fmt {
+                KvFormat::Int8 => (INT8_TOLERANCE_ABS, INT8_F16_TOLERANCE_ABS),
+                _ => (BF16_TOLERANCE_ABS, BF16_F16_TOLERANCE_ABS),
+            };
             let diff = max_abs_diff(&ten_v, &mma_v);
             let diff_f16 = max_abs_diff(&f16_valid, &mma_v);
             eprintln!(
                 "[PARITY] GQA-{gqa} paged TensorOps ({fmt:?}, window={window:?}): max_abs={diff:.6e}, f16_out_abs={diff_f16:.6e}"
             );
             assert!(
-                diff <= 3.5e-3 && diff_f16 <= 4.0e-3,
+                diff <= tol_abs && diff_f16 <= tol_f16,
                 "GQA-{gqa} paged TensorOps ({fmt:?}, window={window:?}) mismatch vs MMA oracle: max_abs={diff}, f16_out={diff_f16}"
             );
 
@@ -2599,4 +2614,1423 @@ fn moe_pre_half_gather_matches_fp32_gather_and_rejects_short_pre_half() {
     let a = out_f32.read_f32().unwrap();
     let b = out_f16.read_f32().unwrap();
     assert_eq!(a, b, "pre-converted x_half gather must be bit-identical");
+}
+
+fn open_prefill_device_with_small_m() -> Device {
+    let mut kernels = required_loop_ops_kernels();
+    for &k in metal::nn::moe::EXTRA_SMALL_M_KERNELS {
+        if !kernels.contains(&k) {
+            kernels.push(k);
+        }
+    }
+    Device::open(&kernels).expect("open Metal device with Inkling2 small-M verify kernels")
+}
+
+#[test]
+fn moe_verify_sk4_m16_and_fused_router_matrix_and_edge_cases() {
+    const TOLERANCE_REL: f32 = 1.5e-2;
+    const TOLERANCE_ABS: f32 = 2.5e-2;
+
+    let device = open_prefill_device_with_small_m();
+    if !device.supports_moe_tensor_gemm() {
+        return;
+    }
+
+    // Exercise `M = 1, 8, 9, 16, 17, 24, 32` across uniform routing, empty expert buckets,
+    // single-expert saturation, all-experts active, E=256 (`_e512` planner/router),
+    // non-multiple-of-128 dimensions (`d = 192, inter = 96`), and both `x_pre_half` modes.
+    #[derive(Clone, Copy)]
+    enum RouteDistribution {
+        Uniform,
+        SingleExpert(usize),
+        AllExpertsActive,
+        SparseWithEmptyBuckets,
+    }
+
+    #[derive(Clone, Copy)]
+    struct MoeVerifyCase {
+        tokens: usize,
+        experts: usize,
+        top_k: usize,
+        d: usize,
+        inter: usize,
+        dist: RouteDistribution,
+        scoring: MoeScoringKind,
+        act: MoeActivationKind,
+        use_pre_half: bool,
+    }
+
+    let cases: &[MoeVerifyCase] = &[
+        MoeVerifyCase {
+            tokens: 1,
+            experts: 16,
+            top_k: 4,
+            d: 128,
+            inter: 64,
+            dist: RouteDistribution::Uniform,
+            scoring: MoeScoringKind::Sigmoid,
+            act: MoeActivationKind::Situ {
+                gate_softcap: 12.0,
+                up_softcap: 12.0,
+            },
+            use_pre_half: true,
+        },
+        MoeVerifyCase {
+            tokens: 8,
+            experts: 128,
+            top_k: 8,
+            d: 192,
+            inter: 192,
+            dist: RouteDistribution::SparseWithEmptyBuckets,
+            scoring: MoeScoringKind::Sigmoid,
+            act: MoeActivationKind::Situ {
+                gate_softcap: 12.0,
+                up_softcap: 12.0,
+            },
+            use_pre_half: true,
+        },
+        MoeVerifyCase {
+            tokens: 9,
+            experts: 128,
+            top_k: 8,
+            d: 128,
+            inter: 64,
+            dist: RouteDistribution::Uniform,
+            scoring: MoeScoringKind::Sigmoid,
+            act: MoeActivationKind::Situ {
+                gate_softcap: 12.0,
+                up_softcap: 12.0,
+            },
+            use_pre_half: true,
+        },
+        MoeVerifyCase {
+            tokens: 16,
+            experts: 128,
+            top_k: 8,
+            d: 192,
+            inter: 192,
+            dist: RouteDistribution::Uniform,
+            scoring: MoeScoringKind::Sigmoid,
+            act: MoeActivationKind::Situ {
+                gate_softcap: 12.0,
+                up_softcap: 12.0,
+            },
+            use_pre_half: true,
+        },
+        MoeVerifyCase {
+            tokens: 16,
+            experts: 16,
+            top_k: 4,
+            d: 128,
+            inter: 64,
+            dist: RouteDistribution::AllExpertsActive,
+            scoring: MoeScoringKind::Softmax,
+            act: MoeActivationKind::SwiGlu,
+            use_pre_half: false,
+        },
+        MoeVerifyCase {
+            tokens: 17,
+            experts: 128,
+            top_k: 8,
+            d: 128,
+            inter: 64,
+            dist: RouteDistribution::SingleExpert(3),
+            scoring: MoeScoringKind::Sigmoid,
+            act: MoeActivationKind::Situ {
+                gate_softcap: 10.0,
+                up_softcap: 10.0,
+            },
+            use_pre_half: true,
+        },
+        MoeVerifyCase {
+            tokens: 24,
+            experts: 256,
+            top_k: 8,
+            d: 128,
+            inter: 64,
+            dist: RouteDistribution::SparseWithEmptyBuckets,
+            scoring: MoeScoringKind::Sigmoid,
+            act: MoeActivationKind::ClampedSwiGlu { limit: 7.0 },
+            use_pre_half: true,
+        },
+        MoeVerifyCase {
+            tokens: 32,
+            experts: 128,
+            top_k: 8,
+            d: 192,
+            inter: 192,
+            dist: RouteDistribution::Uniform,
+            scoring: MoeScoringKind::Sigmoid,
+            act: MoeActivationKind::Situ {
+                gate_softcap: 12.0,
+                up_softcap: 12.0,
+            },
+            use_pre_half: false,
+        },
+    ];
+
+    for (
+        idx,
+        &MoeVerifyCase {
+            tokens,
+            experts,
+            top_k,
+            d,
+            inter,
+            dist,
+            scoring,
+            act,
+            use_pre_half,
+        },
+    ) in cases.iter().enumerate()
+    {
+        let seed = 0xC400_u64 + (idx as u64) * 37;
+        let x_vals = prng_f32(tokens * d, seed ^ 1, 0.85);
+        let mut logits_vals = prng_f32(tokens * experts, seed ^ 2, 1.2);
+        match dist {
+            RouteDistribution::Uniform => {}
+            RouteDistribution::SingleExpert(hot_e) => {
+                for t in 0..tokens {
+                    for e in 0..experts {
+                        logits_vals[t * experts + e] = -8.0 + (e as f32) * 1.0e-3;
+                    }
+                    for k in 0..top_k {
+                        let e = (hot_e + k) % experts;
+                        logits_vals[t * experts + e] = 10.0 - (k as f32) * 0.25;
+                    }
+                }
+            }
+            RouteDistribution::AllExpertsActive => {
+                for t in 0..tokens {
+                    for e in 0..experts {
+                        logits_vals[t * experts + e] = -5.0;
+                    }
+                    for k in 0..top_k {
+                        let e = (t * top_k + k) % experts;
+                        logits_vals[t * experts + e] = 6.0 - (k as f32) * 0.2;
+                    }
+                }
+            }
+            RouteDistribution::SparseWithEmptyBuckets => {
+                // Force every odd expert empty and cluster assignments heavily on expert 0
+                // (`> 16` assignments in bucket 3 alongside `1..=16` in bucket 0 and `0` in 1..2).
+                for t in 0..tokens {
+                    for e in 0..experts {
+                        logits_vals[t * experts + e] = -10.0;
+                    }
+                    logits_vals[t * experts] = 9.0;
+                    for k in 1..top_k {
+                        let e = ((t + k) * 2) % experts;
+                        logits_vals[t * experts + e] = 4.0 - (k as f32) * 0.15;
+                    }
+                }
+            }
+        }
+        let bias_vals = prng_f32(experts, seed ^ 3, 0.25);
+
+        let w13_bufs = make_affine_expert_weights(&device, 4, experts * 2 * inter, d, seed ^ 4);
+        let w2_bufs = make_affine_expert_weights(&device, 4, experts * d, inter, seed ^ 5);
+        let w13 = MoeExpertWeights::Affine {
+            bits: 4,
+            packed: &w13_bufs.packed,
+            scales: &w13_bufs.scales,
+            biases: &w13_bufs.biases,
+        };
+        let w2 = MoeExpertWeights::Affine {
+            bits: 4,
+            packed: &w2_bufs.packed,
+            scales: &w2_bufs.scales,
+            biases: &w2_bufs.biases,
+        };
+
+        let x_buf = device.buffer_from_bytes(&f32_bytes(&x_vals)).unwrap();
+        let x_half = device
+            .buffer(q4_tensor_padded_rows(tokens) * d * 2)
+            .unwrap();
+        let logits_buf = device.buffer_from_bytes(&f32_bytes(&logits_vals)).unwrap();
+        let bias_buf = device.buffer_from_bytes(&f32_bytes(&bias_vals)).unwrap();
+        let has_bias = matches!(scoring, MoeScoringKind::Sigmoid);
+
+        let ws_ref =
+            MoeGroupedWorkspace::allocate(&device, tokens, experts, top_k, d, inter).unwrap();
+        let ws_new =
+            MoeGroupedWorkspace::allocate(&device, tokens, experts, top_k, d, inter).unwrap();
+        let ts_new =
+            MoeTensorPrefillScratch::allocate_with_inter(&device, tokens, top_k, d, inter).unwrap();
+        let out_ref = device.buffer(tokens * d * 4).unwrap();
+        let out_new = device.buffer(tokens * d * 4).unwrap();
+
+        let enc = device.encode().unwrap();
+        if use_pre_half {
+            metal::nn::encode_f32_to_f16(&enc, &x_buf, &x_half, tokens, d).unwrap();
+        }
+        encode_moe_route_topk(
+            &enc,
+            &logits_buf,
+            has_bias.then_some(&bias_buf),
+            &ws_ref.topk_ids,
+            &ws_ref.topk_weights,
+            tokens,
+            experts,
+            top_k,
+            scoring,
+            2.4,
+            true,
+        )
+        .unwrap();
+        encode_moe_bucketed_gemm(&enc, &x_buf, w13, w2, &ws_ref, &out_ref, tokens, act).unwrap();
+        metal::nn::moe::encode_moe_route_and_bucketed_gemm_tensor_with_x_half_epilogue(
+            &enc,
+            &logits_buf,
+            has_bias.then_some(&bias_buf),
+            scoring,
+            2.4,
+            true,
+            &x_buf,
+            use_pre_half.then_some(&x_half),
+            w13,
+            w2,
+            &ws_new,
+            &ts_new,
+            tokens,
+            experts,
+            top_k,
+            d,
+            inter,
+            act,
+            metal::nn::moe::MoeCombineEpilogue::PlainOut(&out_new),
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        // Router outputs (`topk_ids` & `topk_weights`) written by the fused router+planner
+        // MUST match `encode_moe_route_topk`.
+        let ref_ids = ws_ref.topk_ids.read_u32().unwrap();
+        let new_ids = ws_new.topk_ids.read_u32().unwrap();
+        assert_eq!(
+            &new_ids[..tokens * top_k],
+            &ref_ids[..tokens * top_k],
+            "fused router topk_ids mismatch at case {idx} (M={tokens}, E={experts})"
+        );
+        let ref_w = ws_ref.topk_weights.read_f32().unwrap();
+        let new_w = ws_new.topk_weights.read_f32().unwrap();
+        let w_diff = max_abs_diff(&new_w[..tokens * top_k], &ref_w[..tokens * top_k]);
+        assert!(
+            w_diff <= 1.0e-6,
+            "fused router topk_weights mismatch at case {idx}: {w_diff}"
+        );
+
+        let ref_y = out_ref.read_f32().unwrap();
+        let new_y = out_new.read_f32().unwrap();
+        let (max_abs, scaled, ok) =
+            check_scaled_tol(&new_y[..tokens * d], &ref_y[..tokens * d], TOLERANCE_REL);
+        assert!(
+            ok || max_abs <= TOLERANCE_ABS,
+            "sk4_m16 + fused router parity failed at case {idx} (M={tokens}, E={experts}, d={d}, inter={inter}): max_abs={max_abs:.6}, scaled={scaled:.6}"
+        );
+    }
+
+    // Negative controls: invalid `route_scale <= 0`, `top_k == 0`, and undersized `logits` MUST fail.
+    let tokens = 16usize;
+    let experts = 16usize;
+    let top_k = 4usize;
+    let d = 128usize;
+    let inter = 64usize;
+    let w13_b = make_affine_expert_weights(&device, 4, experts * 2 * inter, d, 0xD101);
+    let w2_b = make_affine_expert_weights(&device, 4, experts * d, inter, 0xD102);
+    let w13 = MoeExpertWeights::Affine {
+        bits: 4,
+        packed: &w13_b.packed,
+        scales: &w13_b.scales,
+        biases: &w13_b.biases,
+    };
+    let w2 = MoeExpertWeights::Affine {
+        bits: 4,
+        packed: &w2_b.packed,
+        scales: &w2_b.scales,
+        biases: &w2_b.biases,
+    };
+    let x_buf = device.buffer(tokens * d * 4).unwrap();
+    let logits_ok = device.buffer(tokens * experts * 4).unwrap();
+    let logits_short = device.buffer(tokens * experts * 4 - 4).unwrap();
+    let ws = MoeGroupedWorkspace::allocate(&device, tokens, experts, top_k, d, inter).unwrap();
+    let ts =
+        MoeTensorPrefillScratch::allocate_with_inter(&device, tokens, top_k, d, inter).unwrap();
+    let out = device.buffer(tokens * d * 4).unwrap();
+
+    let enc1 = device.encode().unwrap();
+    assert!(
+        metal::nn::moe::encode_moe_route_and_bucketed_gemm_tensor_with_x_half_epilogue(
+            &enc1,
+            &logits_ok,
+            None,
+            MoeScoringKind::Sigmoid,
+            0.0, // invalid route_scale
+            true,
+            &x_buf,
+            None,
+            w13,
+            w2,
+            &ws,
+            &ts,
+            tokens,
+            experts,
+            top_k,
+            d,
+            inter,
+            MoeActivationKind::SwiGlu,
+            metal::nn::moe::MoeCombineEpilogue::PlainOut(&out),
+        )
+        .is_err(),
+        "route_scale == 0.0 must be rejected"
+    );
+    let _ = enc1.finish();
+
+    let enc2 = device.encode().unwrap();
+    assert!(
+        metal::nn::moe::encode_moe_route_and_bucketed_gemm_tensor_with_x_half_epilogue(
+            &enc2,
+            &logits_short, // undersized logits
+            None,
+            MoeScoringKind::Sigmoid,
+            1.0,
+            true,
+            &x_buf,
+            None,
+            w13,
+            w2,
+            &ws,
+            &ts,
+            tokens,
+            experts,
+            top_k,
+            d,
+            inter,
+            MoeActivationKind::SwiGlu,
+            metal::nn::moe::MoeCombineEpilogue::PlainOut(&out),
+        )
+        .is_err(),
+        "undersized router logits buffer must be rejected"
+    );
+    let _ = enc2.finish();
+}
+
+#[test]
+fn q6_sk4_m32_split5_and_tree_shortconv_parity_and_negative_controls() {
+    const Q6_TOLERANCE_REL: f32 = 5.0e-3;
+    const SCONV_TOLERANCE_ABS: f32 = 1.0e-6;
+
+    let fast_dev = open_prefill_device_with_small_m();
+    let base_dev = open_prefill_device();
+
+    // 1. Q6 `sk4_m32` & `split5_sk4_m32` parity across `M = 1, 8, 9, 16, 17, 24, 32, 145`
+    //    and non-multiple-of-32 `out_features = 100` (`in_features = 64, 192, 576`).
+    if fast_dev.supports_q6_tensor_matmul() {
+        for &(rows, out_features, in_features) in &[
+            (1usize, 100usize, 64usize),
+            (8, 128, 192),
+            (9, 100, 192),
+            (16, 160, 576),
+            (17, 100, 192),
+            (24, 256, 192),
+            (32, 100, 576),
+        ] {
+            let seed = 0xE200_u64 ^ ((rows as u64) << 12) ^ (out_features as u64);
+            let x_vals = prng_f32(rows * in_features, seed ^ 1, 0.9);
+            let q = prng_u8(out_features * in_features, seed ^ 2, 64);
+            let packed_words = pack_q6_words(&q);
+            let groups = out_features * (in_features / 64);
+            let scales_u16: Vec<u16> = prng_f32(groups, seed ^ 3, 0.02)
+                .iter()
+                .map(|&v| f32_to_bf16_rne(v.abs() + 0.002))
+                .collect();
+            let biases_u16: Vec<u16> = prng_f32(groups, seed ^ 4, 0.05)
+                .iter()
+                .map(|&v| f32_to_bf16_rne(v))
+                .collect();
+
+            let x_buf = fast_dev.buffer_from_bytes(&f32_bytes(&x_vals)).unwrap();
+            let x_half = fast_dev
+                .buffer(q4_tensor_padded_rows(rows) * in_features * 2)
+                .unwrap();
+            let p_buf = fast_dev
+                .buffer_from_bytes(&u32_bytes(&packed_words))
+                .unwrap();
+            let s_buf = fast_dev.buffer_from_bytes(&u16_bytes(&scales_u16)).unwrap();
+            let b_buf = fast_dev.buffer_from_bytes(&u16_bytes(&biases_u16)).unwrap();
+            let out_buf = fast_dev.buffer(rows * out_features * 4).unwrap();
+
+            let shape = TensorMatmulShape::new(rows, out_features, in_features).unwrap();
+            let enc = fast_dev.encode().unwrap();
+            metal::nn::encode_f32_to_f16(&enc, &x_buf, &x_half, rows, in_features).unwrap();
+            metal::nn::moe::encode_q6_matmul_tensor_f16_fast(
+                &enc, shape, &x_half, &p_buf, &s_buf, &b_buf, &out_buf,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            // Exact FP64 CPU reference from quantized weights + FP32 activations:
+            let mut cpu_ref = vec![0.0f32; rows * out_features];
+            let g_per_row = in_features / 64;
+            for r in 0..rows {
+                for n in 0..out_features {
+                    let mut sum = 0.0f64;
+                    for k in 0..in_features {
+                        let g = n * g_per_row + (k / 64);
+                        let sc = bf16_to_f64(scales_u16[g]);
+                        let bi = bf16_to_f64(biases_u16[g]);
+                        let w = f64::from(q[n * in_features + k]) * sc + bi;
+                        sum += f64::from(x_vals[r * in_features + k]) * w;
+                    }
+                    cpu_ref[r * out_features + n] = sum as f32;
+                }
+            }
+
+            let gpu_y = out_buf.read_f32().unwrap();
+            let (max_abs, scaled, ok) = check_scaled_tol(&gpu_y, &cpu_ref, Q6_TOLERANCE_REL);
+            assert!(
+                ok,
+                "q6_matmul_sg_tensor_sk4_m32 failed for ({rows}, {out_features}, {in_features}): max_abs={max_abs:.6}, scaled={scaled:.6}"
+            );
+        }
+
+        // `split5_sk4_m32` across `M = 1, 9, 16, 17, 32` AND hybrid tail `M = 145` (`out = 4096`):
+        for &(rows, widths, in_features) in &[
+            (1usize, [64usize, 64, 64, 64, 64], 192usize),
+            (9, [128, 64, 64, 128, 64], 192),
+            (16, [128, 64, 64, 128, 64], 576),
+            (17, [128, 64, 64, 128, 64], 192),
+            (32, [192, 64, 64, 64, 128], 192),
+            (145, [1536, 512, 512, 768, 768], 128),
+        ] {
+            let total_out: usize = widths.iter().sum();
+            let seed = 0xE900_u64 ^ (rows as u64);
+            let x_vals = prng_f32(rows * in_features, seed ^ 1, 0.75);
+            let q = prng_u8(total_out * in_features, seed ^ 2, 64);
+            let packed_words = pack_q6_words(&q);
+            let groups = total_out * (in_features / 64);
+            let scales_u16: Vec<u16> = prng_f32(groups, seed ^ 3, 0.02)
+                .iter()
+                .map(|&v| f32_to_bf16_rne(v.abs() + 0.002))
+                .collect();
+            let biases_u16: Vec<u16> = prng_f32(groups, seed ^ 4, 0.04)
+                .iter()
+                .map(|&v| f32_to_bf16_rne(v))
+                .collect();
+
+            let x_buf = fast_dev.buffer_from_bytes(&f32_bytes(&x_vals)).unwrap();
+            let x_half = fast_dev
+                .buffer(q4_tensor_padded_rows(rows) * in_features * 2)
+                .unwrap();
+            let p_buf = fast_dev
+                .buffer_from_bytes(&u32_bytes(&packed_words))
+                .unwrap();
+            let s_buf = fast_dev.buffer_from_bytes(&u16_bytes(&scales_u16)).unwrap();
+            let b_buf = fast_dev.buffer_from_bytes(&u16_bytes(&biases_u16)).unwrap();
+
+            let out_full = fast_dev.buffer(rows * total_out * 4).unwrap();
+            let out_splits: Vec<Buffer> = widths
+                .iter()
+                .map(|&w| fast_dev.buffer(rows * w * 4).unwrap())
+                .collect();
+            let out_refs: Vec<(&Buffer, usize)> =
+                out_splits.iter().zip(widths.iter().copied()).collect();
+
+            let shape = TensorMatmulShape::new(rows, total_out, in_features).unwrap();
+            let enc = fast_dev.encode().unwrap();
+            metal::nn::encode_f32_to_f16(&enc, &x_buf, &x_half, rows, in_features).unwrap();
+            metal::nn::moe::encode_q6_matmul_tensor_f16_fast(
+                &enc, shape, &x_half, &p_buf, &s_buf, &b_buf, &out_full,
+            )
+            .unwrap();
+            metal::nn::moe::encode_q6_matmul_tensor_split5_f16_fast(
+                &enc, shape, &x_half, &p_buf, &s_buf, &b_buf, &out_refs,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            let full_y = out_full.read_f32().unwrap();
+            let mut col_off = 0usize;
+            for (s_idx, (s_buf_out, &w)) in out_splits.iter().zip(widths.iter()).enumerate() {
+                let split_y = s_buf_out.read_f32().unwrap();
+                for r in 0..rows {
+                    let exp_slice = &full_y[r * total_out + col_off..r * total_out + col_off + w];
+                    let got_slice = &split_y[r * w..(r + 1) * w];
+                    let diff = max_abs_diff(got_slice, exp_slice);
+                    assert!(
+                        diff <= 1.0e-5,
+                        "split5[{s_idx}] mismatch at rows={rows} row={r}: {diff}"
+                    );
+                }
+                col_off += w;
+            }
+        }
+
+        // Negative controls for Q6 validation gates:
+        let bad_shape = TensorMatmulShape::new(8, 128, 64).unwrap();
+        let short_xh = fast_dev.buffer(8 * 64 * 2 - 2).unwrap();
+        let ok_xh = fast_dev.buffer(8 * 64 * 2).unwrap();
+        let ok_p = fast_dev.buffer(128 * 48).unwrap();
+        let ok_sb = fast_dev.buffer(128 * 2).unwrap();
+        let ok_out = fast_dev.buffer(8 * 128 * 4).unwrap();
+        let enc_bad = fast_dev.encode().unwrap();
+        assert!(
+            metal::nn::moe::encode_q6_matmul_tensor_f16_fast(
+                &enc_bad, bad_shape, &short_xh, &ok_p, &ok_sb, &ok_sb, &ok_out,
+            )
+            .is_err(),
+            "undersized x_half must be rejected by encode_q6_matmul_tensor_f16_fast"
+        );
+        assert!(
+            metal::nn::moe::encode_q6_matmul_tensor_split5_f16_fast(
+                &enc_bad,
+                bad_shape,
+                &ok_xh,
+                &ok_p,
+                &ok_sb,
+                &ok_sb,
+                &[(&ok_out, 64)], // sum 64 != 128 -> must reject!
+            )
+            .is_err(),
+            "mismatched split5 width sum must be rejected"
+        );
+        let _ = enc_bad.finish();
+    }
+
+    // 2. Causal-tree `shortconv_tree_vec4_batched_f32` & `shortconv_kv_pair_tree_batched_f32`
+    //    vs scalar `shortconv_tree_batched_f32` across 1-lane (`16`) and 2-lane (`16 + 16`) trees.
+    let channels = 128usize;
+    let num_heads = 8usize;
+    let kernel_size = 4usize;
+    let ring_slots = 32usize;
+    let max_rows_stride = 16usize;
+    let total_tokens = 32usize;
+
+    let k_in_v = prng_f32(total_tokens * channels, 0xF101, 0.8);
+    let v_in_v = prng_f32(total_tokens * channels, 0xF102, 0.8);
+    let res_v = prng_f32(total_tokens * channels, 0xF103, 0.5);
+    let k_sw_v = prng_f32(channels * kernel_size, 0xF104, 0.4);
+    let v_sw_v = prng_f32(channels * kernel_size, 0xF105, 0.4);
+    let k_dyn_v = prng_f32(total_tokens * num_heads * kernel_size, 0xF106, 0.3);
+    let v_dyn_v = prng_f32(total_tokens * num_heads * kernel_size, 0xF107, 0.3);
+    let ring_init_k0 = prng_f32(ring_slots * channels, 0xF108, 0.6);
+    let ring_init_k1 = prng_f32(ring_slots * channels, 0xF109, 0.6);
+    let ring_init_v0 = prng_f32(ring_slots * channels, 0xF10A, 0.6);
+    let ring_init_v1 = prng_f32(ring_slots * channels, 0xF10B, 0.6);
+
+    // Build 2-lane branching causal-tree lag slots (`16` rows per lane, `4` uints per row).
+    let mut tree_slots_u32 = vec![0u32; 2 * max_rows_stride * 4];
+    for lane in 0..2usize {
+        let step_off = 5 + lane * 7;
+        for r in 0..16usize {
+            let cur = (step_off + r) % ring_slots;
+            let l1 = if r == 0 {
+                (step_off + ring_slots - 1) % ring_slots
+            } else {
+                (step_off + (r - 1) / 2) % ring_slots
+            };
+            let l2 = (step_off + ring_slots - 2 + (r / 3)) % ring_slots;
+            let l3 = (step_off + ring_slots - 3 + (r / 5)) % ring_slots;
+            let base = (lane * max_rows_stride + r) * 4;
+            tree_slots_u32[base] = cur as u32;
+            tree_slots_u32[base + 1] = l1 as u32;
+            tree_slots_u32[base + 2] = l2 as u32;
+            tree_slots_u32[base + 3] = l3 as u32;
+        }
+    }
+
+    // Run scalar reference on `base_dev` and `vec4` + `kv_pair` on `fast_dev`:
+    let bk_in = base_dev.buffer_from_bytes(&f32_bytes(&k_in_v)).unwrap();
+    let bv_in = base_dev.buffer_from_bytes(&f32_bytes(&v_in_v)).unwrap();
+    let bres = base_dev.buffer_from_bytes(&f32_bytes(&res_v)).unwrap();
+    let bk_sw = base_dev.buffer_from_bytes(&f32_bytes(&k_sw_v)).unwrap();
+    let bv_sw = base_dev.buffer_from_bytes(&f32_bytes(&v_sw_v)).unwrap();
+    let bk_dyn = base_dev.buffer_from_bytes(&f32_bytes(&k_dyn_v)).unwrap();
+    let bv_dyn = base_dev.buffer_from_bytes(&f32_bytes(&v_dyn_v)).unwrap();
+    let br_k0 = base_dev
+        .buffer_from_bytes(&f32_bytes(&ring_init_k0))
+        .unwrap();
+    let br_k1 = base_dev
+        .buffer_from_bytes(&f32_bytes(&ring_init_k1))
+        .unwrap();
+    let br_v0 = base_dev
+        .buffer_from_bytes(&f32_bytes(&ring_init_v0))
+        .unwrap();
+    let br_v1 = base_dev
+        .buffer_from_bytes(&f32_bytes(&ring_init_v1))
+        .unwrap();
+    let bslots = base_dev
+        .buffer_from_bytes(&u32_bytes(&tree_slots_u32))
+        .unwrap();
+    let bk_out = base_dev.buffer(total_tokens * channels * 4).unwrap();
+    let bv_out = base_dev.buffer(total_tokens * channels * 4).unwrap();
+    let bres_out = base_dev.buffer(total_tokens * channels * 4).unwrap();
+
+    let fk_in = fast_dev.buffer_from_bytes(&f32_bytes(&k_in_v)).unwrap();
+    let fv_in = fast_dev.buffer_from_bytes(&f32_bytes(&v_in_v)).unwrap();
+    let fres = fast_dev.buffer_from_bytes(&f32_bytes(&res_v)).unwrap();
+    let fk_sw = fast_dev.buffer_from_bytes(&f32_bytes(&k_sw_v)).unwrap();
+    let fv_sw = fast_dev.buffer_from_bytes(&f32_bytes(&v_sw_v)).unwrap();
+    let fk_dyn = fast_dev.buffer_from_bytes(&f32_bytes(&k_dyn_v)).unwrap();
+    let fv_dyn = fast_dev.buffer_from_bytes(&f32_bytes(&v_dyn_v)).unwrap();
+    let fr_k0 = fast_dev
+        .buffer_from_bytes(&f32_bytes(&ring_init_k0))
+        .unwrap();
+    let fr_k1 = fast_dev
+        .buffer_from_bytes(&f32_bytes(&ring_init_k1))
+        .unwrap();
+    let fr_v0 = fast_dev
+        .buffer_from_bytes(&f32_bytes(&ring_init_v0))
+        .unwrap();
+    let fr_v1 = fast_dev
+        .buffer_from_bytes(&f32_bytes(&ring_init_v1))
+        .unwrap();
+    let fslots = fast_dev
+        .buffer_from_bytes(&u32_bytes(&tree_slots_u32))
+        .unwrap();
+    let fk_out = fast_dev.buffer(total_tokens * channels * 4).unwrap();
+    let fv_out = fast_dev.buffer(total_tokens * channels * 4).unwrap();
+    let fres_out = fast_dev.buffer(total_tokens * channels * 4).unwrap();
+
+    let br_res0 = base_dev
+        .buffer_from_bytes(&f32_bytes(&ring_init_k0))
+        .unwrap();
+    let br_res1 = base_dev
+        .buffer_from_bytes(&f32_bytes(&ring_init_k1))
+        .unwrap();
+    let fr_res0 = fast_dev
+        .buffer_from_bytes(&f32_bytes(&ring_init_k0))
+        .unwrap();
+    let fr_res1 = fast_dev
+        .buffer_from_bytes(&f32_bytes(&ring_init_k1))
+        .unwrap();
+
+    let b_k_lanes = [
+        metal::nn::loop_ops::ShortConvLaneSlice {
+            row_offset: 0,
+            rows: 16,
+            ring_slots,
+            step_offset: 5,
+            ring: &br_k0,
+        },
+        metal::nn::loop_ops::ShortConvLaneSlice {
+            row_offset: 16,
+            rows: 16,
+            ring_slots,
+            step_offset: 12,
+            ring: &br_k1,
+        },
+    ];
+    let b_v_lanes = [
+        metal::nn::loop_ops::ShortConvLaneSlice {
+            row_offset: 0,
+            rows: 16,
+            ring_slots,
+            step_offset: 5,
+            ring: &br_v0,
+        },
+        metal::nn::loop_ops::ShortConvLaneSlice {
+            row_offset: 16,
+            rows: 16,
+            ring_slots,
+            step_offset: 12,
+            ring: &br_v1,
+        },
+    ];
+    let b_res_lanes = [
+        metal::nn::loop_ops::ShortConvLaneSlice {
+            row_offset: 0,
+            rows: 16,
+            ring_slots,
+            step_offset: 5,
+            ring: &br_res0,
+        },
+        metal::nn::loop_ops::ShortConvLaneSlice {
+            row_offset: 16,
+            rows: 16,
+            ring_slots,
+            step_offset: 12,
+            ring: &br_res1,
+        },
+    ];
+
+    let f_k_lanes = [
+        metal::nn::loop_ops::ShortConvLaneSlice {
+            row_offset: 0,
+            rows: 16,
+            ring_slots,
+            step_offset: 5,
+            ring: &fr_k0,
+        },
+        metal::nn::loop_ops::ShortConvLaneSlice {
+            row_offset: 16,
+            rows: 16,
+            ring_slots,
+            step_offset: 12,
+            ring: &fr_k1,
+        },
+    ];
+    let f_v_lanes = [
+        metal::nn::loop_ops::ShortConvLaneSlice {
+            row_offset: 0,
+            rows: 16,
+            ring_slots,
+            step_offset: 5,
+            ring: &fr_v0,
+        },
+        metal::nn::loop_ops::ShortConvLaneSlice {
+            row_offset: 16,
+            rows: 16,
+            ring_slots,
+            step_offset: 12,
+            ring: &fr_v1,
+        },
+    ];
+    let f_res_lanes = [
+        metal::nn::loop_ops::ShortConvLaneSlice {
+            row_offset: 0,
+            rows: 16,
+            ring_slots,
+            step_offset: 5,
+            ring: &fr_res0,
+        },
+        metal::nn::loop_ops::ShortConvLaneSlice {
+            row_offset: 16,
+            rows: 16,
+            ring_slots,
+            step_offset: 12,
+            ring: &fr_res1,
+        },
+    ];
+
+    let benc = base_dev.encode().unwrap();
+    metal::nn::moe::encode_shortconv_tree_batched(
+        &benc,
+        total_tokens,
+        channels,
+        kernel_size,
+        true,
+        &bk_in,
+        &bk_sw,
+        Some((&bk_dyn, num_heads)),
+        None,
+        &bk_out,
+        &b_k_lanes,
+        &bslots,
+        max_rows_stride,
+    )
+    .unwrap();
+    metal::nn::moe::encode_shortconv_tree_batched(
+        &benc,
+        total_tokens,
+        channels,
+        kernel_size,
+        true,
+        &bv_in,
+        &bv_sw,
+        Some((&bv_dyn, num_heads)),
+        None,
+        &bv_out,
+        &b_v_lanes,
+        &bslots,
+        max_rows_stride,
+    )
+    .unwrap();
+    metal::nn::moe::encode_shortconv_tree_batched(
+        &benc,
+        total_tokens,
+        channels,
+        kernel_size,
+        false,
+        &bk_in,
+        &bk_sw,
+        None,
+        Some(&bres),
+        &bres_out,
+        &b_res_lanes,
+        &bslots,
+        max_rows_stride,
+    )
+    .unwrap();
+    benc.finish().unwrap();
+
+    let fenc = fast_dev.encode().unwrap();
+    metal::nn::moe::encode_shortconv_kv_pair_tree_batched(
+        &fenc,
+        total_tokens,
+        channels,
+        kernel_size,
+        true,
+        &fk_in,
+        &fv_in,
+        &fk_sw,
+        &fv_sw,
+        Some((&fk_dyn, &fv_dyn, num_heads)),
+        &fk_out,
+        &fv_out,
+        &f_k_lanes,
+        &f_v_lanes,
+        &fslots,
+        max_rows_stride,
+    )
+    .unwrap();
+    metal::nn::moe::encode_shortconv_tree_batched(
+        &fenc,
+        total_tokens,
+        channels,
+        kernel_size,
+        false,
+        &fk_in,
+        &fk_sw,
+        None,
+        Some(&fres),
+        &fres_out,
+        &f_res_lanes,
+        &fslots,
+        max_rows_stride,
+    )
+    .unwrap();
+    fenc.finish().unwrap();
+
+    assert!(
+        max_abs_diff(&fk_out.read_f32().unwrap(), &bk_out.read_f32().unwrap())
+            <= SCONV_TOLERANCE_ABS,
+        "kv_pair_tree k_out mismatch"
+    );
+    assert!(
+        max_abs_diff(&fv_out.read_f32().unwrap(), &bv_out.read_f32().unwrap())
+            <= SCONV_TOLERANCE_ABS,
+        "kv_pair_tree v_out mismatch"
+    );
+    assert!(
+        max_abs_diff(&fr_k0.read_f32().unwrap(), &br_k0.read_f32().unwrap()) <= SCONV_TOLERANCE_ABS,
+        "kv_pair_tree k_ring0 mismatch"
+    );
+    assert!(
+        max_abs_diff(&fr_v1.read_f32().unwrap(), &br_v1.read_f32().unwrap()) <= SCONV_TOLERANCE_ABS,
+        "kv_pair_tree v_ring1 mismatch"
+    );
+    assert!(
+        max_abs_diff(&fres_out.read_f32().unwrap(), &bres_out.read_f32().unwrap())
+            <= SCONV_TOLERANCE_ABS,
+        "shortconv_tree_vec4 residual out mismatch"
+    );
+    assert!(
+        max_abs_diff(&fr_res1.read_f32().unwrap(), &br_res1.read_f32().unwrap())
+            <= SCONV_TOLERANCE_ABS,
+        "shortconv_tree_vec4 ring1 mismatch"
+    );
+
+    // Negative control: mismatched `k_lanes.len() != v_lanes.len()` MUST fail immediately.
+    let enc_bad_sc = fast_dev.encode().unwrap();
+    assert!(
+        metal::nn::moe::encode_shortconv_kv_pair_tree_batched(
+            &enc_bad_sc,
+            total_tokens,
+            channels,
+            kernel_size,
+            true,
+            &fk_in,
+            &fv_in,
+            &fk_sw,
+            &fv_sw,
+            None,
+            &fk_out,
+            &fv_out,
+            &f_k_lanes,
+            &f_v_lanes[..1], // 2 vs 1 -> must reject!
+            &fslots,
+            max_rows_stride,
+        )
+        .is_err(),
+        "mismatched k_lanes vs v_lanes count must be rejected"
+    );
+    let _ = enc_bad_sc.finish();
+}
+
+#[test]
+fn relpos_int8_direct_dma_unsplit_gqa64_full_shape_matrix_and_negative_controls() {
+    use metal::kv_pool::{KvFormat, KvPoolLayout};
+    use metal::nn::loop_ops::{RelPosBiasLaunch, RelPosPagedAttentionLaunch};
+    use metal::nn::moe::{
+        encode_relpos_paged_attention_tensor_gqa64_hd128_fmt_f16_out,
+        encode_relpos_paged_attention_tensor_gqa64_int8_hd128,
+    };
+    use metal::nn::relpos_prefill::relpos_gqa_tensor_scratch_plan;
+
+    const TOLERANCE_ABS: f32 = 1.5e-2;
+    const TOLERANCE_ABS_F16: f32 = 1.8e-2;
+    const TOLERANCE_REL: f32 = 1.5e-2;
+
+    let device = open_prefill_device_with_small_m();
+    if !device.supports_relpos_paged_attention_tensor_gqa_int8_hd128() {
+        eprintln!("[SKIP] device does not support attn_relpos_paged_tensor_gqa_int8_hd128");
+        return;
+    }
+
+    let num_q_heads = 24usize;
+    let num_kv_heads = 8usize;
+    let head_dim = 128usize;
+    let q_dim = num_q_heads * head_dim;
+    let d_rel = 16usize;
+    let rel_extent = 1024usize;
+    let qk_clip_th = 22.627417f32;
+    let rel_clip_th = 8.0f32;
+    let log_scale = Some((8192usize, 0.1f32));
+
+    let q_scale: Vec<f32> = prng_f32(q_dim, 0xA101, 0.4)
+        .into_iter()
+        .map(|v| 0.8 + v.abs())
+        .collect();
+    let r_scale: Vec<f32> = prng_f32(num_q_heads * d_rel, 0xA102, 0.35)
+        .into_iter()
+        .map(|v| 0.85 + v.abs())
+        .collect();
+    let rel_proj = prng_f32(d_rel * rel_extent, 0xA103, 0.35);
+
+    let q_scale_buf = device.buffer_from_bytes(&f32_bytes(&q_scale)).unwrap();
+    let r_scale_buf = device.buffer_from_bytes(&f32_bytes(&r_scale)).unwrap();
+    let rel_proj_buf = device.buffer_from_bytes(&f32_bytes(&rel_proj)).unwrap();
+
+    let populate_pool = |layout: KvPoolLayout,
+                         num_pages: usize,
+                         page_table: &[u32],
+                         total_tokens: usize,
+                         seed: u64|
+     -> Vec<u8> {
+        let mut pool = vec![0u8; num_pages * layout.slot_bytes()];
+        let kv_dim = layout.kv_heads * layout.head_dim;
+        let k_off = layout.k_offset(0) as usize;
+        let k_sc_off = layout.k_scale_offset(0) as usize;
+        let v_off = layout.v_offset(0) as usize;
+        let v_sc_off = layout.v_scale_offset(0) as usize;
+        let mut state = seed;
+        let mut next_u32 = || -> u32 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u32
+        };
+        for t in 0..total_tokens {
+            let pg = t / layout.page_size;
+            let in_pg = t % layout.page_size;
+            let phys = page_table[pg] as usize;
+            let slot_base = phys * layout.slot_bytes();
+            for kvh in 0..layout.kv_heads {
+                let boost = if t + 16 >= total_tokens {
+                    2.0f32
+                } else {
+                    1.0f32
+                };
+                let ks = (0.004f32 + ((next_u32() & 0xFF) as f32) * (0.008f32 / 255.0f32)) * boost;
+                let vs = (0.005f32 + ((next_u32() & 0xFF) as f32) * (0.010f32 / 255.0f32)) * boost;
+                let sc_idx = (in_pg * layout.kv_heads + kvh) * 4;
+                pool[slot_base + k_sc_off + sc_idx..slot_base + k_sc_off + sc_idx + 4]
+                    .copy_from_slice(&ks.to_le_bytes());
+                pool[slot_base + v_sc_off + sc_idx..slot_base + v_sc_off + sc_idx + 4]
+                    .copy_from_slice(&vs.to_le_bytes());
+                let elem_base = in_pg * kv_dim + kvh * layout.head_dim;
+                for d in 0..layout.head_dim {
+                    let r = next_u32();
+                    let kc = (((r & 0xFF) as i32) - 128).clamp(-127, 127) as i8;
+                    let vc = ((((r >> 8) & 0xFF) as i32) - 128).clamp(-127, 127) as i8;
+                    pool[slot_base + k_off + elem_base + d] = kc as u8;
+                    pool[slot_base + v_off + elem_base + d] = vc as u8;
+                }
+            }
+        }
+        pool
+    };
+
+    let cpu_sampled_ref = |q: &[f32],
+                           pool: &[u8],
+                           layout: KvPoolLayout,
+                           page_table: &[u32],
+                           r_q: &[f32],
+                           sinks: &[f32],
+                           gate: &[f32],
+                           num_queries: usize,
+                           sampled_qis: &[usize],
+                           start_pos: usize,
+                           window_size: Option<usize>|
+     -> Vec<(usize, Vec<f32>)> {
+        let kv_dim = num_kv_heads * head_dim;
+        let n_rep = num_q_heads / num_kv_heads;
+        let k_off = layout.k_offset(0) as usize;
+        let k_sc_off = layout.k_scale_offset(0) as usize;
+        let v_off = layout.v_offset(0) as usize;
+        let v_sc_off = layout.v_scale_offset(0) as usize;
+        let inv_sqrt_hd = 1.0f32 / (head_dim as f32).sqrt();
+        let phys_end = start_pos + num_queries;
+        let mut out = Vec::with_capacity(sampled_qis.len());
+        for &qi in sampled_qis {
+            let pos = start_pos + qi;
+            let my_k_end = (pos + 1).min(phys_end);
+            let my_k_start = match window_size {
+                Some(w) if pos + 1 > w => pos + 1 - w,
+                _ => 0,
+            };
+            let tau = match log_scale {
+                Some((nf, alpha)) => 1.0 + alpha * (((pos + 1) as f32 / nf as f32).max(1.0)).ln(),
+                None => 1.0,
+            };
+            let mut row = vec![0.0f32; q_dim];
+            for h in 0..num_q_heads {
+                let kvh = h / n_rep;
+                let q_base = qi * q_dim + h * head_dim;
+                let mut qv = vec![0.0f32; head_dim];
+                let mut q_sq = 0.0f32;
+                for d in 0..head_dim {
+                    let v = q[q_base + d] * q_scale[h * head_dim + d];
+                    qv[d] = v;
+                    q_sq += v * v;
+                }
+                let q_fac = tau * inv_sqrt_hd * (qk_clip_th / (q_sq.sqrt() + 1.0e-6)).min(1.0);
+                for x in &mut qv {
+                    *x *= q_fac;
+                }
+                let r_base = qi * num_q_heads * d_rel + h * d_rel;
+                let mut rv = vec![0.0f32; d_rel];
+                let mut r_sq = 0.0f32;
+                for rc in 0..d_rel {
+                    let v = r_q[r_base + rc] * r_scale[h * d_rel + rc];
+                    rv[rc] = v;
+                    r_sq += v * v;
+                }
+                let r_fac = tau * (rel_clip_th / (r_sq.sqrt() + 1.0e-6)).min(1.0);
+                for x in &mut rv {
+                    *x *= r_fac;
+                }
+                let mut rmax = f64::from(sinks[qi * num_q_heads + h]);
+                let mut rsum = 1.0f64;
+                let mut acc = vec![0.0f64; head_dim];
+                for key in my_k_start..my_k_end {
+                    let dist = pos - key;
+                    let pg = key / layout.page_size;
+                    let in_pg = key % layout.page_size;
+                    let phys = page_table[pg] as usize;
+                    let slot_base = phys * layout.slot_bytes();
+                    let sc_idx = (in_pg * num_kv_heads + kvh) * 4;
+                    let ks = f32::from_le_bytes(
+                        pool[slot_base + k_sc_off + sc_idx..slot_base + k_sc_off + sc_idx + 4]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    let vs = f32::from_le_bytes(
+                        pool[slot_base + v_sc_off + sc_idx..slot_base + v_sc_off + sc_idx + 4]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    let elem_base = in_pg * kv_dim + kvh * head_dim;
+                    let mut dot = 0.0f64;
+                    for d in 0..head_dim {
+                        let kc = pool[slot_base + k_off + elem_base + d] as i8;
+                        dot += f64::from(qv[d]) * (f64::from(kc) * f64::from(ks));
+                    }
+                    if dist < rel_extent {
+                        for rc in 0..d_rel {
+                            dot += f64::from(rv[rc]) * f64::from(rel_proj[rc * rel_extent + dist]);
+                        }
+                    }
+                    if dot > rmax {
+                        let f = (rmax - dot).exp();
+                        rmax = dot;
+                        rsum = rsum * f + 1.0;
+                        for d in 0..head_dim {
+                            let vc = pool[slot_base + v_off + elem_base + d] as i8;
+                            acc[d] = acc[d] * f + f64::from(vc) * f64::from(vs);
+                        }
+                    } else {
+                        let w = (dot - rmax).exp();
+                        rsum += w;
+                        for d in 0..head_dim {
+                            let vc = pool[slot_base + v_off + elem_base + d] as i8;
+                            acc[d] += w * f64::from(vc) * f64::from(vs);
+                        }
+                    }
+                }
+                let inv_d = if rsum > 0.0 { 1.0 / rsum } else { 0.0 };
+                for d in 0..head_dim {
+                    let g = gate[q_base + d];
+                    let sig = 1.0f32 / (1.0f32 + (-g).exp());
+                    row[h * head_dim + d] = (acc[d] * inv_d) as f32 * sig;
+                }
+            }
+            out.push((qi, row));
+        }
+        out
+    };
+
+    let f16_to_f32 = |h: u16| -> f32 {
+        let sign = ((h >> 15) as u32) << 31;
+        let exp = ((h >> 10) & 0x1F) as i32;
+        let mant = (h & 0x03FF) as u32;
+        if exp == 0 {
+            if mant == 0 {
+                f32::from_bits(sign)
+            } else {
+                let v = (mant as f32) * (2.0f32).powi(-24);
+                if sign != 0 {
+                    -v
+                } else {
+                    v
+                }
+            }
+        } else {
+            f32::from_bits(sign | (((exp - 15 + 127) as u32) << 23) | (mant << 13))
+        }
+    };
+
+    let layout32 = KvPoolLayout::new(KvFormat::Int8, 1, 32, num_kv_heads, head_dim).unwrap();
+    let max_tokens: usize = 70_000 + 1_370;
+    let max_pages = max_tokens.div_ceil(32);
+    let pt32: Vec<u32> = (0..max_pages as u32).rev().collect();
+    let pool32_bytes = populate_pool(layout32, max_pages, &pt32, max_tokens, 0xC0DE_7000);
+    let pool32_buf = device.buffer_from_bytes(&pool32_bytes).unwrap();
+    let pt32_buf = device.buffer_from_bytes(&u32_bytes(&pt32)).unwrap();
+
+    let (_, _, max_scratch_bytes) =
+        relpos_gqa_tensor_scratch_plan(1_370, num_q_heads, num_kv_heads).unwrap();
+    let q_packed_scratch = device.buffer(max_scratch_bytes).unwrap();
+
+    let cases: &[(usize, usize, Option<usize>)] = &[
+        (0, 1, None),
+        (1, 2, None),
+        (31, 8, None),
+        (31, 11, None),
+        (32, 16, None),
+        (33, 17, None),
+        (33, 21, None),
+        (512, 32, Some(1024)),
+        (512, 64, None),
+        (512, 145, Some(1024)),
+        (2048, 1370, None),
+        (4096, 512, None),
+        (70_000, 145, Some(1024)),
+        (70_000, 512, None),
+        (70_000, 1370, None),
+    ];
+
+    for &(start_pos, num_queries, window_size) in cases {
+        let req_pages = (start_pos + num_queries).div_ceil(32).max(1);
+        let q = prng_f32(
+            num_queries * q_dim,
+            0xD100 ^ (start_pos as u64) ^ ((num_queries as u64) << 18),
+            0.8,
+        );
+        let r_q = prng_f32(
+            num_queries * num_q_heads * d_rel,
+            0xD200 ^ (num_queries as u64),
+            0.6,
+        );
+        let sinks = prng_f32(num_queries * num_q_heads, 0xD300, 0.5);
+        let gate = prng_f32(num_queries * q_dim, 0xD400, 1.2);
+
+        let q_buf = device.buffer_from_bytes(&f32_bytes(&q)).unwrap();
+        let r_q_buf = device.buffer_from_bytes(&f32_bytes(&r_q)).unwrap();
+        let sinks_buf = device.buffer_from_bytes(&f32_bytes(&sinks)).unwrap();
+        let gate_buf = device.buffer_from_bytes(&f32_bytes(&gate)).unwrap();
+        let out_f32_buf = device.buffer(q.len() * 4).unwrap();
+        let padded_rows = ((num_queries + 7) & !7) + 8;
+        let out_f16_buf = device
+            .buffer_from_bytes(&[0x00u8, 0x3Cu8].repeat(padded_rows * q_dim))
+            .unwrap();
+
+        let launch = RelPosPagedAttentionLaunch {
+            num_queries,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            start_pos,
+            window_size,
+            layout: layout32,
+            attn_layer: 0,
+            pool: &pool32_buf,
+            page_table: &pt32_buf,
+            max_pages: req_pages,
+            q: &q_buf,
+            f32_batch_kv: None,
+            qk_clip: Some((qk_clip_th, Some(&q_scale_buf), false)),
+            value_rms_norm_eps: None,
+            rel_pos: Some(RelPosBiasLaunch {
+                r_queries: &r_q_buf,
+                rel_proj: &rel_proj_buf,
+                rel_dim: d_rel,
+                rel_extent,
+                clip_threshold: Some(rel_clip_th),
+                clip_scale: Some(&r_scale_buf),
+            }),
+            sinks: Some(&sinks_buf),
+            attn_gate: Some(&gate_buf),
+            log_scale,
+            out: &out_f32_buf,
+        };
+
+        let enc = device.encode().unwrap();
+        encode_relpos_paged_attention_tensor_gqa64_int8_hd128(&enc, launch, &q_packed_scratch)
+            .unwrap();
+        encode_relpos_paged_attention_tensor_gqa64_hd128_fmt_f16_out(
+            &enc,
+            launch,
+            &q_packed_scratch,
+            &out_f16_buf,
+            padded_rows,
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        let mut sampled = vec![0usize];
+        for cand in [
+            1usize,
+            7,
+            10,
+            15,
+            16,
+            20,
+            21,
+            31,
+            32,
+            63,
+            64,
+            num_queries / 2,
+            num_queries.saturating_sub(2),
+            num_queries - 1,
+        ] {
+            if cand < num_queries && !sampled.contains(&cand) {
+                sampled.push(cand);
+            }
+        }
+        let refs = cpu_sampled_ref(
+            &q,
+            &pool32_bytes,
+            layout32,
+            &pt32,
+            &r_q,
+            &sinks,
+            &gate,
+            num_queries,
+            &sampled,
+            start_pos,
+            window_size,
+        );
+        let got_f32 = out_f32_buf.read_f32().unwrap();
+        let raw_f16 = out_f16_buf.read_range(0, padded_rows * q_dim * 2).unwrap();
+        let got_f16: Vec<f32> = raw_f16
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| f16_to_f32(u16::from_le_bytes(b)))
+            .collect();
+
+        let mut worst = 0.0f32;
+        for (qi, ref_row) in &refs {
+            let s32 = &got_f32[qi * q_dim..(qi + 1) * q_dim];
+            let s16 = &got_f16[qi * q_dim..(qi + 1) * q_dim];
+            for d in 0..q_dim {
+                let d32 = (s32[d] - ref_row[d]).abs();
+                let d16 = (s16[d] - ref_row[d]).abs();
+                let lim32 = TOLERANCE_ABS.max(TOLERANCE_REL * ref_row[d].abs());
+                let lim16 = TOLERANCE_ABS_F16.max(TOLERANCE_REL * ref_row[d].abs());
+                assert!(
+                    d32 <= lim32,
+                    "unsplit gqa64 F32 failed KV={start_pos} Q={num_queries} qi={qi} d={d}: {d32} > {lim32}"
+                );
+                assert!(
+                    d16 <= lim16,
+                    "unsplit gqa64 F16 failed KV={start_pos} Q={num_queries} qi={qi} d={d}: {d16} > {lim16}"
+                );
+                worst = worst.max(d32);
+            }
+        }
+        assert!(
+            got_f16[num_queries * q_dim..].iter().all(|&v| v == 0.0),
+            "unsplit gqa64 F16 failed to zero-pad tail rows for KV={start_pos} Q={num_queries}"
+        );
+        eprintln!(
+            "[PARITY] unsplit gqa64 INT8 direct-DMA KV={start_pos} Q={num_queries} win={window_size:?}: max_abs={worst:.6e}"
+        );
+    }
+
+    // Also exercise `page_size = 16` (`stage.k_i8` SRAM union fallback path in `attn_relpos_paged_tensor_gqa_int8_hd128`):
+    let layout16 = KvPoolLayout::new(KvFormat::Int8, 1, 16, num_kv_heads, head_dim).unwrap();
+    let pages16 = (35 + 21usize).div_ceil(16);
+    let pt16: Vec<u32> = (0..pages16 as u32).rev().collect();
+    let pool16_bytes = populate_pool(layout16, pages16, &pt16, 35 + 21, 0xC0DE_0016);
+    let pool16_buf = device.buffer_from_bytes(&pool16_bytes).unwrap();
+    let pt16_buf = device.buffer_from_bytes(&u32_bytes(&pt16)).unwrap();
+    let q21 = prng_f32(21 * q_dim, 0xE100, 0.8);
+    let rq21 = prng_f32(21 * num_q_heads * d_rel, 0xE200, 0.6);
+    let sk21 = prng_f32(21 * num_q_heads, 0xE300, 0.5);
+    let gt21 = prng_f32(21 * q_dim, 0xE400, 1.2);
+    let q21_b = device.buffer_from_bytes(&f32_bytes(&q21)).unwrap();
+    let rq21_b = device.buffer_from_bytes(&f32_bytes(&rq21)).unwrap();
+    let sk21_b = device.buffer_from_bytes(&f32_bytes(&sk21)).unwrap();
+    let gt21_b = device.buffer_from_bytes(&f32_bytes(&gt21)).unwrap();
+    let out21_b = device.buffer(21 * q_dim * 4).unwrap();
+    let launch16 = RelPosPagedAttentionLaunch {
+        num_queries: 21,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        start_pos: 35,
+        window_size: None,
+        layout: layout16,
+        attn_layer: 0,
+        pool: &pool16_buf,
+        page_table: &pt16_buf,
+        max_pages: pages16,
+        q: &q21_b,
+        f32_batch_kv: None,
+        qk_clip: Some((qk_clip_th, Some(&q_scale_buf), false)),
+        value_rms_norm_eps: None,
+        rel_pos: Some(RelPosBiasLaunch {
+            r_queries: &rq21_b,
+            rel_proj: &rel_proj_buf,
+            rel_dim: d_rel,
+            rel_extent,
+            clip_threshold: Some(rel_clip_th),
+            clip_scale: Some(&r_scale_buf),
+        }),
+        sinks: Some(&sk21_b),
+        attn_gate: Some(&gt21_b),
+        log_scale,
+        out: &out21_b,
+    };
+    let enc16 = device.encode().unwrap();
+    encode_relpos_paged_attention_tensor_gqa64_int8_hd128(&enc16, launch16, &q_packed_scratch)
+        .unwrap();
+    // Negative control: undersized scratch must fail immediately.
+    let tiny_scratch = device.buffer(64).unwrap();
+    assert!(
+        encode_relpos_paged_attention_tensor_gqa64_int8_hd128(&enc16, launch16, &tiny_scratch)
+            .is_err(),
+        "undersized q_packed_scratch must be rejected"
+    );
+    enc16.finish().unwrap();
+    let got16 = out21_b.read_f32().unwrap();
+    let all_qis: Vec<usize> = (0..21).collect();
+    let ref16 = cpu_sampled_ref(
+        &q21,
+        &pool16_bytes,
+        layout16,
+        &pt16,
+        &rq21,
+        &sk21,
+        &gt21,
+        21,
+        &all_qis,
+        35,
+        None,
+    );
+    for (qi, ref_row) in &ref16 {
+        let s = &got16[qi * q_dim..(qi + 1) * q_dim];
+        for d in 0..q_dim {
+            let diff = (s[d] - ref_row[d]).abs();
+            let lim = TOLERANCE_ABS.max(TOLERANCE_REL * ref_row[d].abs());
+            assert!(
+                diff <= lim,
+                "page_size=16 fallback failed at qi={qi} d={d}: {diff} > {lim}"
+            );
+        }
+    }
 }

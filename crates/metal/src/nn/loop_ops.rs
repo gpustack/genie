@@ -44,7 +44,7 @@ const INDIRECT_ARGS_BYTES: usize = 12;
 pub const MAX_BATCHED_STATE_LANES: usize = 8;
 
 /// Maximum per-lane rows handled by shift-register [`SHORTCONV_BATCHED_F32_KERNEL`].
-pub const MAX_SHORTCONV_BATCHED_ROWS: usize = 16;
+pub const MAX_SHORTCONV_BATCHED_ROWS: usize = 32;
 
 /// Vectorized `float4` logit softcap kernel (`nn_loop_ops.metal`).
 pub const LOGIT_SOFTCAP_VEC4_F32_KERNEL: &str = "logit_softcap_vec4_f32";
@@ -211,6 +211,14 @@ pub fn required_loop_ops_kernels() -> Vec<&'static str> {
         super::relpos_prefill::ATTN_RELPOS_PAGED_TENSOR_GQA2_HD128_KERNEL,
         super::relpos_prefill::ATTN_RELPOS_PAGED_TENSOR_GQA_SPLIT_HD128_KERNEL,
         super::relpos_prefill::ATTN_RELPOS_PAGED_TREE_TENSOR_GQA_SPLIT_HD128_KERNEL,
+        super::relpos_prefill::ATTN_RELPOS_PAGED_BF16_TENSOR_GQA_SPLIT_PREFIX_HD128_KERNEL,
+        super::relpos_prefill::ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_HD128_KERNEL,
+        super::relpos_prefill::ATTN_RELPOS_PAGED_TREE_BF16_TENSOR_GQA64_SPLIT_HD128_KERNEL,
+        super::relpos_prefill::ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_PREFIX_HD128_KERNEL,
+        super::relpos_prefill::ATTN_RELPOS_PAGED_TENSOR_GQA_SPLIT_T16_HD128_KERNEL,
+        super::relpos_prefill::ATTN_RELPOS_PAGED_TREE_TENSOR_GQA_SPLIT_T16_HD128_KERNEL,
+        super::relpos_prefill::ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_T16_HD128_KERNEL,
+        super::relpos_prefill::ATTN_RELPOS_PAGED_TREE_BF16_TENSOR_GQA64_SPLIT_T16_HD128_KERNEL,
         super::relpos_prefill::RELPOS_PREP_Q_GQA_F16_KERNEL,
         super::relpos_prefill::ATTN_RELPOS_PAGED_TENSOR_GQA_HD128_KERNEL,
         super::moe::ATTN_RELPOS_PAGED_MMA_INT8_HD128_KERNEL,
@@ -223,6 +231,7 @@ pub fn required_loop_ops_kernels() -> Vec<&'static str> {
         super::moe::LOOP_DOWN_BF16_F16A_BATCHED_TENSOR_M16_KERNEL,
         super::moe::LOOP_DOWN_BF16_F16A_BATCHED_F16OUT_TENSOR_KERNEL,
         super::moe::LOOP_DOWN_BF16_F16A_BATCHED_F16OUT_TENSOR_M16_KERNEL,
+        super::moe::LOOP_DOWN_BF16_F16A_BATCHED_F16OUT_TENSOR_SK4_M16_KERNEL,
         super::moe::LOOP_DOWN_BF16_F16A_BATCHED_ROW_F16OUT_KERNEL,
         super::moe::LOOP_CONTROLLER_MIX_BF16_F16A_BATCHED_TENSOR_KERNEL,
         super::moe::LOOP_CONTROLLER_MIX_BF16_F16A_BATCHED_TENSOR_M16_KERNEL,

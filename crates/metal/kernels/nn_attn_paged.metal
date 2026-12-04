@@ -3932,6 +3932,8 @@ kernel void attention_multirow_paged_tree(device const float* q [[buffer(0)]],
     }
 }
 
+constant uint PAGED_TREE_KV_COMPACT_MAX_WIDTH = 32u;
+
 struct PagedTreeKvCompactParams {
     ulong slot_bytes;
     uint layer_stride;
@@ -3946,7 +3948,7 @@ struct PagedTreeKvCompactParams {
     uint base_pos;
     uint accepted_count;
     uint _pad;
-    uint accepted_rows[PAGED_TREE_MAX_WIDTH];
+    uchar accepted_rows[PAGED_TREE_KV_COMPACT_MAX_WIDTH];
 };
 
 template <uint FMT>
@@ -3990,7 +3992,7 @@ kernel void kv_compact_tree_paged(device uchar* pool [[buffer(0)]],
     if (kvh >= p.kheads
         || attn_layer >= p.num_layers
         || p.accepted_count <= 1u
-        || p.accepted_count > PAGED_TREE_MAX_WIDTH) {
+        || p.accepted_count > PAGED_TREE_KV_COMPACT_MAX_WIDTH) {
         return;
     }
 
@@ -4002,7 +4004,7 @@ kernel void kv_compact_tree_paged(device uchar* pool [[buffer(0)]],
     const ulong hbytes = kv_head_bytes<FMT>(p.head_dim);
 
     for (uint i = 1u; i < p.accepted_count; ++i) {
-        const uint src_row = p.accepted_rows[i];
+        const uint src_row = uint(p.accepted_rows[i]);
         if (src_row <= i) {
             continue;
         }

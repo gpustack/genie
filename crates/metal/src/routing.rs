@@ -916,4 +916,41 @@ mod tests {
         assert!(super::parse_ane_force_env(Some("YES")));
         assert!(super::parse_ane_force_env(Some("On")));
     }
+
+    #[test]
+    fn metal3_routing_resolves_cleanly_across_apple7_through_apple10_without_tensor_library() {
+        for arch in [Apple7, Apple8, Apple9, Apple10] {
+            let plan = RoutingPlan::resolve(DeviceFacts::stated(arch, Metal3))
+                .expect("Metal 3 routing must resolve cleanly");
+            assert_eq!(
+                plan.origin(),
+                super::RoutingOrigin::Fallback,
+                "Metal 3 chip {arch:?} resolves via Metal 3 fallback"
+            );
+            assert_eq!(
+                plan.kernel_for(super::DECODE_FAMILY),
+                Some(super::ROW_KERNEL_STEM),
+                "Metal 3 chip {arch:?} routes decode_projection to nn_linear_row"
+            );
+            assert_eq!(
+                plan.kernel_for(super::BLOCK_FAMILY),
+                Some(super::SHIPPED_KERNEL_STEM),
+                "Metal 3 chip {arch:?} routes block_projection to universal nn_linear"
+            );
+            assert!(
+                !plan.runs(super::TENSOR_KERNEL_STEM),
+                "Metal 3 chip {arch:?} must never load or run nn_linear_tensor"
+            );
+            assert!(
+                !plan.runs(super::HALF_MMA_KERNEL_STEM),
+                "Metal 3 chip {arch:?} must not route to metal4-gated nn_linear_half"
+            );
+            assert!(!plan.supports_fused_mlp());
+            assert!(!plan.supports_q4_decode_pair());
+            assert!(!plan.supports_wide_gemm());
+            let expected_skinny = matches!(arch, Apple8 | Apple10);
+            assert_eq!(plan.supports_skinny_qmm(), expected_skinny);
+            assert_eq!(plan.supports_decode_m2(), expected_skinny);
+        }
+    }
 }

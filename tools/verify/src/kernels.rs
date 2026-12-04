@@ -43,6 +43,7 @@ use metal::nn::{
 };
 use serde::{Deserialize, Serialize};
 
+mod metal4_tree_suites;
 mod mla_moe_suites;
 
 /// Every kernel verification suite supported by `genie-verify kernels`.
@@ -66,6 +67,11 @@ pub const KERNEL_SUITES: &[&str] = &[
     "dsa_indexer",
     "ihc_engram",
     "moe_e512_clamped",
+    "mxu_w4a8_w4a16",
+    "int8_split_tree_attn_gdn",
+    "q6_r8_and_attn_res",
+    "relpos_split_t16",
+    "draft_select_tree",
 ];
 
 /// Full JSON report emitted by `genie-verify kernels`.
@@ -184,6 +190,13 @@ fn run_one_suite(name: &str, inject_perturbation: bool) -> SuiteResult {
         "dsa_indexer" => mla_moe_suites::verify_dsa_indexer(inject_perturbation),
         "ihc_engram" => mla_moe_suites::verify_ihc_engram(inject_perturbation),
         "moe_e512_clamped" => mla_moe_suites::verify_moe_e512_clamped(inject_perturbation),
+        "mxu_w4a8_w4a16" => metal4_tree_suites::verify_mxu_w4a8_w4a16(inject_perturbation),
+        "int8_split_tree_attn_gdn" => {
+            metal4_tree_suites::verify_int8_split_tree_attn_gdn(inject_perturbation)
+        }
+        "q6_r8_and_attn_res" => metal4_tree_suites::verify_q6_r8_and_attn_res(inject_perturbation),
+        "relpos_split_t16" => metal4_tree_suites::verify_relpos_split_t16(inject_perturbation),
+        "draft_select_tree" => metal4_tree_suites::verify_draft_select_tree(inject_perturbation),
         other => Err(format!("unknown suite '{other}'")),
     };
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;

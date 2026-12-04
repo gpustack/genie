@@ -6,9 +6,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
-# The validation gate, the replay and the shadow timing all live in the
-# device layer, because they are about the device's own kernels. The tool
-# drives them and prints what they say; it holds no logic of its own.
+# Shipped Metal kernel verification runs against the real device and embedded
+# `.metallib` archives exposed by `crates/metal`.
 metal = { path = "../../crates/metal" }
 
 # The reports the tool writes and reads are JSON, so a report can be compared

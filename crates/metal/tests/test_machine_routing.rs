@@ -20,9 +20,8 @@
 //! The Metal 4 tensor operations need the Metal version that carries them, and
 //! only a chip with the matrix units can run them. A gate that asked one of
 //! the two questions would let a device through on the strength of the other.
-//! `llama.cpp` reads both as well: its device code takes the tensor path only
-//! when the device reports `MTLGPUFamilyMetal4` and its name is one of the
-//! chips that carry the matrix units.
+//! Both predicates are required: tensor ops are only enabled when the device
+//! reports `MTLGPUFamilyMetal4` and an architecture family carrying the matrix units.
 //!
 //! # The two machines
 //!
@@ -81,8 +80,7 @@ fn the_m2_ultra_is_routed_to_the_row_kernel_and_not_to_the_tensor_kernel() {
     // The M2 Ultra's own A/B is the row kernel's routing: the row kernel is
     // faster there by 1.687x on the decode's matmul family. The tensor kernel
     // is not routed there: its library needs the Metal 4 matrix units, which
-    // the M2 Ultra does not carry, and llama.cpp's own gate keeps it off that
-    // path.
+    // the M2 Ultra does not carry, so the routing gate keeps it off that path.
     assert!(
         device_serves_kernel(ROW_KERNEL_STEM, M2U_ARCHITECTURE, M2U_METAL_VERSION),
         "the table does not route the M2 Ultra to the simdgroup-per-row kernel, whose own A/B \

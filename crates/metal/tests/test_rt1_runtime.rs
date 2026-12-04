@@ -15,12 +15,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-#[cfg(feature = "device-tests")]
-use metal::metallib::KERNEL_METALLIB;
+use metal::metallib::{
+    parse_metallib_header, FUSED_MLP_METALLIB, KERNEL_METALLIB, METALLIB_PLATFORM_MACOS,
+    TENSOR_METALLIB,
+};
 use metal::os::{os_build, os_build_from_output, OsBuildError, SYSCTL_NAME, SYSCTL_PATH};
 #[cfg(feature = "device-tests")]
 use metal::runtime::{
-    AttachOutcome, MetalRuntime, ALLOCATOR_LABEL, MAX_RESIDENCY_SETS_PER_QUEUE, QUEUE_LABEL,
+    ensure_agx_watchdog_env, new_residency_set_handle, supports_residency_sets, AttachOutcome,
+    MetalRuntime, ResidencySetHandle, AGX_RELAX_CDM_CTXSTORE_TIMEOUT_ENV, ALLOCATOR_LABEL,
+    MAX_RESIDENCY_SETS_PER_QUEUE, QUEUE_LABEL,
 };
 #[cfg(feature = "device-tests")]
 use mtl::prelude::ProtocolObject;
@@ -306,4 +310,59 @@ fn rt3_os_build_helper_is_bounded_and_refuses_to_guess() {
         ),
         "more than one line is not a build string and must fail the identity"
     );
+}
+
+/// Embedded baseline libraries must target macOS 14.0 (Metal 3.1) while the
+/// tensor library stays isolated to macOS 26.0 (Metal 4.0).
+#[test]
+fn rt1_embedded_metallibs_carry_metal31_and_metal40_targets() {
+    let main = parse_metallib_header(KERNEL_METALLIB).expect("valid genie.metallib header");
+    assert_eq!(main.platform, METALLIB_PLATFORM_MACOS);
+    assert_eq!((main.platform_major, main.platform_minor), (14, 0));
+
+    let mlp =
+        parse_metallib_header(FUSED_MLP_METALLIB).expect("valid genie-mlp-fused.metallib header");
+    assert_eq!(mlp.platform, METALLIB_PLATFORM_MACOS);
+    assert_eq!((mlp.platform_major, mlp.platform_minor), (14, 0));
+
+    let tensor =
+        parse_metallib_header(TENSOR_METALLIB).expect("valid genie-tensor.metallib header");
+    assert_eq!(tensor.platform, METALLIB_PLATFORM_MACOS);
+    assert_eq!((tensor.platform_major, tensor.platform_minor), (26, 0));
+}
+
+/// On real hardware, the AGX watchdog env guard and residency-handle adapter
+/// must keep macOS 15+/26+ residency behavior intact while accepting NoOp
+/// handles without consuming queue slots.
+#[test]
+#[cfg(feature = "device-tests")]
+fn rt1_residency_handle_and_agx_watchdog_env_work_on_real_device() {
+    ensure_agx_watchdog_env();
+    assert!(
+        std::env::var_os(AGX_RELAX_CDM_CTXSTORE_TIMEOUT_ENV).is_some(),
+        "ensure_agx_watchdog_env must populate {AGX_RELAX_CDM_CTXSTORE_TIMEOUT_ENV} when unset"
+    );
+
+    let default_device = <dyn MTLDevice>::system_default()
+        .expect("RT-1 needs the real default Metal device, and none opened on this machine");
+    assert!(
+        supports_residency_sets(&default_device),
+        "macOS 15+/26+ Metal device must advertise MTLResidencySet support"
+    );
+
+    let handle =
+        new_residency_set_handle(&default_device).expect("residency handle creation must succeed");
+    assert!(handle.is_active());
+
+    let mut runtime = MetalRuntime::open().expect("the Metal 4 runtime must open on this machine");
+    assert_eq!(
+        runtime.attach_residency_handle(&ResidencySetHandle::NoOp),
+        Ok(AttachOutcome::Unsupported)
+    );
+    assert_eq!(runtime.residency_set_count(), 0);
+    assert_eq!(
+        runtime.attach_residency_handle(&handle),
+        Ok(AttachOutcome::Added)
+    );
+    assert_eq!(runtime.residency_set_count(), 1);
 }

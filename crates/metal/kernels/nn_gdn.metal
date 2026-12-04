@@ -2918,65 +2918,72 @@ inline void gdn_scan_prefill_f32_d128_impl(
     float g_fetch = 0.0f;
     float b_fetch = 0.0f;
 
-    auto fetch = [&](uint start) {
-        #pragma unroll
-        for (uint n = 0u; n < QK_VECS_PER_THREAD; ++n) {
-            const uint elem = (n * THREADS + tid) * 4u;
-            const uint tok = start + (elem >> 7u);
-            const uint d = elem & 127u;
-            if (tok < tokens) {
-                const ulong row_base_off = ulong(tok) * conv_stride;
-                q_fetch[n] = *reinterpret_cast<device const float4*>(conv + row_base_off + q_head_off + ulong(d));
-                k_fetch[n] = *reinterpret_cast<device const float4*>(conv + row_base_off + k_head_off + ulong(d));
-            }
-        }
-        if (tid < 32u) {
-            #pragma unroll
-            for (uint n = 0u; n < V_VECS_PER_LANE0; ++n) {
-                const uint elem = (n * 32u + tid) * 4u;
-                const uint tok = start + (elem >> 4u);
-                const uint r = elem & 15u;
-                if (tok < tokens) {
-                    v_fetch[n] = *reinterpret_cast<device const float4*>(
-                        conv + ulong(tok) * conv_stride + v_head_off + ulong(r));
-                }
-            }
-        }
-        if (tid < Block && start + tid < tokens) {
-            const ulong gi = ulong(start + tid) * ulong(value_heads) + ulong(vh);
-            g_fetch = g_buf[gi];
-            b_fetch = beta_buf[gi];
-        }
-    };
+    // Metal 3.1 (macOS 14) does not allow C++ lambdas; use local block macros
+    // to keep register and threadgroup staging identical to the original loop.
+    #define GDN_SCAN_FETCH(START_TOK)                                                     \
+        do {                                                                              \
+            const uint fetch_start = (START_TOK);                                         \
+            _Pragma("unroll")                                                             \
+            for (uint n = 0u; n < QK_VECS_PER_THREAD; ++n) {                              \
+                const uint elem = (n * THREADS + tid) * 4u;                               \
+                const uint tok = fetch_start + (elem >> 7u);                              \
+                const uint d = elem & 127u;                                               \
+                if (tok < tokens) {                                                       \
+                    const ulong row_base_off = ulong(tok) * conv_stride;                  \
+                    q_fetch[n] = *reinterpret_cast<device const float4*>(                 \
+                        conv + row_base_off + q_head_off + ulong(d));                     \
+                    k_fetch[n] = *reinterpret_cast<device const float4*>(                 \
+                        conv + row_base_off + k_head_off + ulong(d));                     \
+                }                                                                         \
+            }                                                                             \
+            if (tid < 32u) {                                                              \
+                _Pragma("unroll")                                                         \
+                for (uint n = 0u; n < V_VECS_PER_LANE0; ++n) {                            \
+                    const uint elem = (n * 32u + tid) * 4u;                               \
+                    const uint tok = fetch_start + (elem >> 4u);                          \
+                    const uint r = elem & 15u;                                            \
+                    if (tok < tokens) {                                                   \
+                        v_fetch[n] = *reinterpret_cast<device const float4*>(             \
+                            conv + ulong(tok) * conv_stride + v_head_off + ulong(r));     \
+                    }                                                                     \
+                }                                                                         \
+            }                                                                             \
+            if (tid < Block && fetch_start + tid < tokens) {                              \
+                const ulong gi = ulong(fetch_start + tid) * ulong(value_heads) + ulong(vh); \
+                g_fetch = g_buf[gi];                                                      \
+                b_fetch = beta_buf[gi];                                                   \
+            }                                                                             \
+        } while (false)
 
-    auto stage = [&]() {
-        #pragma unroll
-        for (uint n = 0u; n < QK_VECS_PER_THREAD; ++n) {
-            const uint elem = (n * THREADS + tid) * 4u;
-            *reinterpret_cast<threadgroup float4*>(queries + elem) = q_fetch[n];
-            *reinterpret_cast<threadgroup float4*>(keys + elem) = k_fetch[n];
-        }
-        if (tid < 32u) {
-            #pragma unroll
-            for (uint n = 0u; n < V_VECS_PER_LANE0; ++n) {
-                const uint elem = (n * 32u + tid) * 4u;
-                *reinterpret_cast<threadgroup float4*>(values + elem) = v_fetch[n];
-            }
-        }
-        if (tid < Block) {
-            gates[tid] = g_fetch;
-            gates[Block + tid] = b_fetch;
-        }
-    };
+    #define GDN_SCAN_STAGE()                                                              \
+        do {                                                                              \
+            _Pragma("unroll")                                                             \
+            for (uint n = 0u; n < QK_VECS_PER_THREAD; ++n) {                              \
+                const uint elem = (n * THREADS + tid) * 4u;                               \
+                *reinterpret_cast<threadgroup float4*>(queries + elem) = q_fetch[n];      \
+                *reinterpret_cast<threadgroup float4*>(keys + elem) = k_fetch[n];         \
+            }                                                                             \
+            if (tid < 32u) {                                                              \
+                _Pragma("unroll")                                                         \
+                for (uint n = 0u; n < V_VECS_PER_LANE0; ++n) {                            \
+                    const uint elem = (n * 32u + tid) * 4u;                               \
+                    *reinterpret_cast<threadgroup float4*>(values + elem) = v_fetch[n];   \
+                }                                                                         \
+            }                                                                             \
+            if (tid < Block) {                                                            \
+                gates[tid] = g_fetch;                                                     \
+                gates[Block + tid] = b_fetch;                                             \
+            }                                                                             \
+        } while (false)
 
-    fetch(0u);
-    stage();
+    GDN_SCAN_FETCH(0u);
+    GDN_SCAN_STAGE();
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint start = 0u; start < tokens; start += Block) {
         const bool more = (start + Block) < tokens;
         if (more) {
-            fetch(start + Block);
+            GDN_SCAN_FETCH(start + Block);
         }
         const uint count = min(Block, tokens - start);
         for (uint t = 0u; t < count; ++t) {
@@ -3019,10 +3026,12 @@ inline void gdn_scan_prefill_f32_d128_impl(
         }
         if (more) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            stage();
+            GDN_SCAN_STAGE();
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
+    #undef GDN_SCAN_STAGE
+    #undef GDN_SCAN_FETCH
 
     s_ptr[0] = s0;
     s_ptr[1] = s1;

@@ -26,6 +26,7 @@
 //! and each one writes the full padded slot.
 
 pub mod cpu_coprefill;
+pub mod draft_select_tree;
 pub mod dsa;
 mod fused_mlp;
 mod fwht32;
@@ -37,9 +38,23 @@ pub mod mla;
 pub mod moe;
 pub mod moe_pool;
 pub mod quant_tensor;
+pub mod relpos_attention_split;
 pub mod relpos_prefill;
 mod roofline;
 pub mod state_codec;
+pub use draft_select_tree::{
+    encode_draft_select_tree, encode_lane_descs, required_draft_select_tree_kernels,
+    DraftSelectSoftcapMode, DraftSelectTreeBuffers, DraftSelectTreeLaneDesc, DraftSelectTreeShape,
+    DraftSelectTreeWorkspace, SpecTreeRejectMeta, DRAFT_SELECT_CALIBRATION_POSITIONS,
+    DRAFT_SELECT_LANE_DESC_BYTES, DRAFT_SELECT_LOOKUP_AGREEMENTS,
+    DRAFT_SELECT_LOOKUP_DEPTH_BUCKETS, DRAFT_SELECT_MAX_CHILDREN, DRAFT_SELECT_MAX_NODES,
+    DRAFT_SELECT_MAX_POSITIONS, DRAFT_SELECT_MAX_SPEC_CANDS, DRAFT_SELECT_MAX_TOP_K,
+    DRAFT_SELECT_MAX_WIDTH, DRAFT_SELECT_TREE_KERNEL, DRAFT_SELECT_TREE_KERNELS,
+    DRAFT_SELECT_TREE_KERNEL_STEM, SPEC_TREE_REJECT_META_BYTES,
+    SPEC_TREE_REJECT_META_CAND_IDS_OFFSET, SPEC_TREE_REJECT_META_CAND_PROBS_OFFSET,
+    SPEC_TREE_REJECT_META_EDGE_META_OFFSET, SPEC_TREE_REJECT_META_ROW_META_OFFSET,
+    SPEC_TREE_REJECT_META_ROW_STEPS_OFFSET,
+};
 pub use dsa::{
     encode_dsa_idx_compact_kv_ivg, encode_dsa_idx_pool, encode_dsa_idx_pool_mrope,
     encode_dsa_idx_pool_tree, encode_dsa_idx_q_mrope, encode_dsa_idx_q_rope,
@@ -116,32 +131,35 @@ pub use mla::{
 };
 pub use quant_tensor::{
     encode_add_rmsnorm_to_i8_g64, encode_bf16_add_rmsnorm_fwht32_in_to_i8_g64,
-    encode_bf16_add_rmsnorm_to_i8_g64, encode_f32_to_i8_g32, encode_fwht32_in_to_i8_g32,
-    encode_fwht32_out_split4_f32, encode_gdn_bf16_deferred_prep,
-    encode_gdn_bf16_deferred_prep_zskip, encode_gdn_bf16_strided_prep,
-    encode_gdn_bf16_strided_prep_norm, encode_gdn_bf16_strided_prep_norm_zskip,
-    encode_gdn_norm_gate_fwht32_in_to_i8_g64_vec4,
-    encode_gdn_norm_gate_fwht32_in_to_i8_g64_vec4_zstrided, encode_gdn_norm_gate_to_i8_g64,
+    encode_bf16_add_rmsnorm_to_f16_g64, encode_bf16_add_rmsnorm_to_i8_g64, encode_f32_to_f16_g64,
+    encode_f32_to_i8_g32, encode_fwht32_in_to_i8_g32, encode_fwht32_out_split4_f32,
+    encode_gdn_bf16_deferred_prep, encode_gdn_bf16_deferred_prep_zskip,
+    encode_gdn_bf16_strided_prep, encode_gdn_bf16_strided_prep_norm,
+    encode_gdn_bf16_strided_prep_norm_zskip, encode_gdn_norm_gate_fwht32_in_to_i8_g64_vec4,
+    encode_gdn_norm_gate_fwht32_in_to_i8_g64_vec4_zstrided,
+    encode_gdn_norm_gate_to_f16_g64_zstrided, encode_gdn_norm_gate_to_i8_g64,
     encode_gdn_norm_gate_to_i8_g64_zstrided, encode_gdn_wy_tensor_prefill,
     encode_gdn_wy_tensor_prefill_ext, encode_mul_sigmoid_fwht32_in_to_i8_g64_vec4,
-    encode_normalize_qk_warp, encode_q4_gemv_mxu, encode_q4_gemv_mxu_ext,
-    encode_q4_matmul_w4a8_mxu, encode_q4_repack_w4a8_mxu_g32, encode_q4_repack_w4a8_mxu_g64,
-    encode_q4_repack_w4a8_mxu_zp_g32, encode_q4_repack_w4a8_mxu_zp_g64,
-    encode_qgate_split_qknorm_f32, encode_qgate_split_qknorm_rope_f32,
-    encode_qkv_split_qgate_qknorm_bf16, encode_qkv_split_qgate_qknorm_rope_bf16,
-    encode_rmsnorm_affine_to_i8_g32, encode_rmsnorm_fwht32_in_to_i8_g64_reg,
-    encode_rmsnorm_to_i8_g64, encode_split3_bf16_to_f32, encode_split4_bf16_to_f32,
+    encode_mul_sigmoid_to_f16_g64, encode_normalize_qk_warp, encode_q4_gemv_mxu,
+    encode_q4_gemv_mxu_ext, encode_q4_matmul_w4a16_mxu,
+    encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16, encode_q4_matmul_w4a8_mxu,
+    encode_q4_repack_w4a8_mxu_g32, encode_q4_repack_w4a8_mxu_g64, encode_q4_repack_w4a8_mxu_zp_g32,
+    encode_q4_repack_w4a8_mxu_zp_g64, encode_qgate_split_qknorm_f32,
+    encode_qgate_split_qknorm_rope_f32, encode_qkv_split_qgate_qknorm_bf16,
+    encode_qkv_split_qgate_qknorm_rope_bf16, encode_rmsnorm_affine_to_i8_g32,
+    encode_rmsnorm_fwht32_in_to_i8_g64_reg, encode_rmsnorm_to_f16_g64, encode_rmsnorm_to_i8_g64,
+    encode_split3_bf16_to_f32, encode_split4_bf16_to_f32, encode_swiglu_bf16_to_f16_g64,
     encode_swiglu_concat_bf16_fwht32_in_to_i8_g32, encode_swiglu_concat_bf16_fwht32_in_to_i8_g64,
-    encode_swiglu_concat_bf16_to_i8_g64, mxu_q4_bytes, repack_q4_slices_to_mxu,
-    repack_q4_zp_slices_to_mxu, supports_gdn_wy_tensor_prefill, w4a8_g32_scales_bytes, MxuEpilogue,
-    MxuGroupSize, MxuNormShortcut, MxuQ4Weight, MxuSchedule, CONV1D_SILU_BF16_STRIDED_KERNEL,
-    CONV1D_SILU_PREFILL_VEC4_KERNEL, GDN_BF16_DEFERRED_PREP_KERNEL,
-    GDN_NORM_GATE_FWHT32_IN_TO_I8_G64_VEC4_KERNEL, GDN_STEP_TREE_WY_DEFERRED_W16_KERNEL,
-    GDN_WY_PREP_TENSOR_C64_KERNEL, GDN_WY_SCAN_TENSOR_C64_KERNEL,
-    MUL_SIGMOID_FWHT32_IN_TO_I8_G64_VEC4_KERNEL, MXU_OUT_BLOCK, NORMALIZE_QK_WARP_KERNEL,
-    Q4_GROUP32, QGATE_SPLIT_QKNORM_F32_KERNEL, QKV_SPLIT_QGATE_QKNORM_BF16_KERNEL,
-    QUANT_TENSOR_KERNELS, QUANT_TENSOR_KERNEL_STEM, SPLIT3_BF16_TO_F32_KERNEL,
-    SPLIT4_BF16_TO_F32_KERNEL, SPLIT_Z_GDN_GATES_BF16_KERNEL,
+    encode_swiglu_concat_bf16_to_f16_g64, encode_swiglu_concat_bf16_to_i8_g64, mxu_q4_bytes,
+    repack_q4_slices_to_mxu, repack_q4_zp_slices_to_mxu, supports_gdn_wy_tensor_prefill,
+    w4a8_g32_scales_bytes, MxuEpilogue, MxuGroupSize, MxuNormShortcut, MxuQ4Weight, MxuSchedule,
+    CONV1D_SILU_BF16_STRIDED_KERNEL, CONV1D_SILU_PREFILL_VEC4_KERNEL,
+    GDN_BF16_DEFERRED_PREP_KERNEL, GDN_NORM_GATE_FWHT32_IN_TO_I8_G64_VEC4_KERNEL,
+    GDN_STEP_TREE_WY_DEFERRED_W16_KERNEL, GDN_WY_PREP_TENSOR_C64_KERNEL,
+    GDN_WY_SCAN_TENSOR_C64_KERNEL, MUL_SIGMOID_FWHT32_IN_TO_I8_G64_VEC4_KERNEL, MXU_OUT_BLOCK,
+    NORMALIZE_QK_WARP_KERNEL, Q4_GROUP32, QGATE_SPLIT_QKNORM_F32_KERNEL,
+    QKV_SPLIT_QGATE_QKNORM_BF16_KERNEL, QUANT_TENSOR_KERNELS, QUANT_TENSOR_KERNEL_STEM,
+    SPLIT3_BF16_TO_F32_KERNEL, SPLIT4_BF16_TO_F32_KERNEL, SPLIT_Z_GDN_GATES_BF16_KERNEL,
 };
 pub use roofline::{derive_spec_max_lanes, RooflineProfile};
 
@@ -151,6 +169,17 @@ pub use keepalive::{
     KEEPALIVE_MIN_BUFFER_BYTES,
 };
 pub use loop_ops::required_loop_ops_kernels;
+pub use relpos_attention_split::{
+    choose_relpos_int8_tensor_splits, encode_relpos_paged_int8_tensor_gqa_split,
+    encode_relpos_paged_int8_tensor_gqa_split_batched,
+    encode_relpos_paged_int8_tensor_gqa_split_batched_t16_opt,
+    encode_relpos_paged_int8_tensor_gqa_split_t16_opt,
+    ATTN_RELPOS_PAGED_INT8_TENSOR_GQA_SPLIT_B8_HD128_KERNEL,
+    ATTN_RELPOS_PAGED_INT8_TENSOR_GQA_SPLIT_HD128_KERNEL,
+    ATTN_RELPOS_PAGED_TREE_INT8_TENSOR_GQA_SPLIT_B8_HD128_KERNEL,
+    ATTN_RELPOS_PAGED_TREE_INT8_TENSOR_GQA_SPLIT_HD128_KERNEL, RELPOS_ATTENTION_SPLIT_KERNEL_STEM,
+    RELPOS_ATTENTION_SPLIT_TENSOR_KERNELS,
+};
 pub use relpos_prefill::{
     encode_q5_matmul_tensor, encode_q5_matmul_tensor_f16, Q5_TENSOR_KERNEL, Q5_TENSOR_M64_KERNEL,
 };
@@ -256,6 +285,7 @@ pub fn system_prefill_acceleration(disable_ane_accelerate: bool) -> PrefillAccel
     if disable_ane_accelerate {
         return PrefillAccelerationPlan::None;
     }
+    crate::runtime::ensure_agx_watchdog_env();
     let Some(metal) = <dyn MTLDevice>::system_default() else {
         return PrefillAccelerationPlan::None;
     };
@@ -845,6 +875,7 @@ impl Device {
     /// Requested kernels and their dependencies compile eagerly, so a missing
     /// or broken entry is reported at load time.
     pub fn open(kernels: &[&'static str]) -> Result<Self, GpuError> {
+        crate::runtime::ensure_agx_watchdog_env();
         let metal = <dyn MTLDevice>::system_default().ok_or(GpuError::NoDevice)?;
         let queue = metal.new_command_queue().ok_or(GpuError::NoDevice)?;
         let library = metal
@@ -978,6 +1009,7 @@ impl Device {
                 Q8_TENSOR_M32_KERNEL,
                 BF16_F16A_TENSOR_KERNEL,
                 BF16_F16A_TENSOR_M64_KERNEL,
+                BF16_F16A_TENSOR_SK4_M16_KERNEL,
                 BF16_F32A_TENSOR_S16_KERNEL,
                 BF16_TENSOR_KERNEL,
                 BF16_TENSOR_M32_KERNEL,
@@ -1017,6 +1049,14 @@ impl Device {
                 relpos_prefill::ATTN_RELPOS_PAGED_TENSOR_GQA2_HD128_KERNEL,
                 relpos_prefill::ATTN_RELPOS_PAGED_TENSOR_GQA_SPLIT_HD128_KERNEL,
                 relpos_prefill::ATTN_RELPOS_PAGED_TREE_TENSOR_GQA_SPLIT_HD128_KERNEL,
+                relpos_prefill::ATTN_RELPOS_PAGED_BF16_TENSOR_GQA_SPLIT_PREFIX_HD128_KERNEL,
+                relpos_prefill::ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_HD128_KERNEL,
+                relpos_prefill::ATTN_RELPOS_PAGED_TREE_BF16_TENSOR_GQA64_SPLIT_HD128_KERNEL,
+                relpos_prefill::ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_PREFIX_HD128_KERNEL,
+                relpos_prefill::ATTN_RELPOS_PAGED_TENSOR_GQA_SPLIT_T16_HD128_KERNEL,
+                relpos_prefill::ATTN_RELPOS_PAGED_TREE_TENSOR_GQA_SPLIT_T16_HD128_KERNEL,
+                relpos_prefill::ATTN_RELPOS_PAGED_BF16_TENSOR_GQA64_SPLIT_T16_HD128_KERNEL,
+                relpos_prefill::ATTN_RELPOS_PAGED_TREE_BF16_TENSOR_GQA64_SPLIT_T16_HD128_KERNEL,
                 relpos_prefill::RELPOS_PREP_Q_GQA_F16_KERNEL,
                 relpos_prefill::ATTN_RELPOS_PAGED_TENSOR_GQA_HD128_KERNEL,
                 moe::ATTN_RELPOS_PAGED_MMA_INT8_HD128_KERNEL,
@@ -1025,6 +1065,10 @@ impl Device {
                 moe::ATTN_RELPOS_PAGED_TENSOR_INT8_HD128_KERNEL,
                 moe::ATTN_RELPOS_PAGED_TENSOR_GQA2_INT8_HD128_KERNEL,
                 moe::ATTN_RELPOS_PAGED_TENSOR_GQA_INT8_HD128_KERNEL,
+                relpos_attention_split::ATTN_RELPOS_PAGED_INT8_TENSOR_GQA_SPLIT_HD128_KERNEL,
+                relpos_attention_split::ATTN_RELPOS_PAGED_TREE_INT8_TENSOR_GQA_SPLIT_HD128_KERNEL,
+                relpos_attention_split::ATTN_RELPOS_PAGED_INT8_TENSOR_GQA_SPLIT_B8_HD128_KERNEL,
+                relpos_attention_split::ATTN_RELPOS_PAGED_TREE_INT8_TENSOR_GQA_SPLIT_B8_HD128_KERNEL,
             ] {
                 if !kernels.contains(&name) && !wrapper_fallbacks.contains(&name) {
                     wrapper_fallbacks.push(name);
@@ -1130,12 +1174,7 @@ impl Device {
         }
         let mut pipelines = HashMap::with_capacity(kernels.len() + wrapper_fallbacks.len());
         for name in kernels.iter().chain(wrapper_fallbacks.iter()) {
-            let function = if TENSOR_KERNEL_FUNCTIONS.contains(name)
-                || TENSOR_KERNELS.contains(name)
-                || VISION_TENSOR_KERNELS.contains(name)
-                || QUANT_TENSOR_KERNELS.contains(name)
-                || MLA_TENSOR_KERNELS.contains(name)
-            {
+            let function = if is_tensor_kernel_name(name) {
                 // A tensor kernel the device cannot run is not built, and the
                 // pipeline is simply absent. The caller asks the device
                 // whether the tensor path is available and falls back when it
@@ -1384,6 +1423,13 @@ impl Device {
             && self
                 .pipelines
                 .contains_key(moe::ATTN_RELPOS_PAGED_TENSOR_GQA_INT8_HD128_KERNEL)
+            && self.routing.runs(TENSOR_KERNEL_STEM)
+    }
+
+    /// Whether this device compiled the Apple10 Metal 4 `bfloat` Split-KV GQA paged attention pipeline.
+    pub fn supports_relpos_paged_attention_tensor_gqa_split_hd128(&self) -> bool {
+        self.pipelines
+            .contains_key(relpos_prefill::ATTN_RELPOS_PAGED_TENSOR_GQA_SPLIT_HD128_KERNEL)
             && self.routing.runs(TENSOR_KERNEL_STEM)
     }
 
@@ -1769,6 +1815,18 @@ impl Device {
                     && pso.max_total_threads_per_threadgroup() >= Q4_HALF_MMA_WIDE_LANES
             })
         })
+    }
+
+    /// Whether this device compiled the portable single-threadgroup GPU draft
+    /// tree selector (`draft_select_tree_gpu`).
+    pub fn supports_draft_select_tree(&self) -> bool {
+        self.pipelines
+            .get(DRAFT_SELECT_TREE_KERNEL)
+            .is_some_and(|pso| {
+                pso.thread_execution_width() == SIMDGROUP_WIDTH
+                    && pso.max_total_threads_per_threadgroup()
+                        >= draft_select_tree::DRAFT_SELECT_TG_THREADS
+            })
     }
 
     /// The routing plan this device runs with.
@@ -2191,6 +2249,22 @@ impl Device {
 /// outright rather than reporting an error, and the refusal ends the process,
 /// so the constants are supplied here before the pipeline is built.
 ///
+/// Whether `name` lives in `genie-tensor.metallib` (Metal 4.0 / Apple10+ only)
+/// rather than the universal Metal 3.1 `genie.metallib`.
+///
+/// On Metal 3 devices (`routing.runs(TENSOR_KERNEL_STEM) == false`),
+/// `Device::open` skips `TENSOR_METALLIB` completely and omits any kernel for
+/// which this predicate returns `true` so no Metal 4 function is ever compiled
+/// or required on macOS 14/15 or Apple7–Apple9 hardware.
+pub fn is_tensor_kernel_name(name: &str) -> bool {
+    TENSOR_KERNEL_FUNCTIONS.contains(&name)
+        || TENSOR_KERNELS.contains(&name)
+        || VISION_TENSOR_KERNELS.contains(&name)
+        || QUANT_TENSOR_KERNELS.contains(&name)
+        || MLA_TENSOR_KERNELS.contains(&name)
+        || RELPOS_ATTENTION_SPLIT_TENSOR_KERNELS.contains(&name)
+}
+
 /// The values are the committed ones, so the pipeline runs the arithmetic the
 /// validation gate's reference computes.
 fn specialized_function(
@@ -2584,6 +2658,12 @@ impl Encoder<'_> {
             .supports_relpos_paged_attention_tensor_gqa_int8_hd128()
     }
 
+    /// Whether this device runs the Apple10 Metal 4 `bfloat` Split-KV GQA paged attention pipeline.
+    pub fn supports_relpos_paged_attention_tensor_gqa_split_hd128(&self) -> bool {
+        self.device
+            .supports_relpos_paged_attention_tensor_gqa_split_hd128()
+    }
+
     /// Whether this device compiled the Apple10 Metal 4 native
     /// `simdgroup_matrix<bfloat, 8, 8>` BF16 matmul kernel.
     pub fn supports_bf16_bfloat_mma(&self) -> bool {
@@ -2729,6 +2809,12 @@ impl Encoder<'_> {
     /// prefill attention (`prefill_attn_mma`).
     pub fn supports_prefill_attn_mma(&self) -> bool {
         self.device.supports_prefill_attn_mma()
+    }
+
+    /// Whether this encoder's device supports GPU speculative draft tree
+    /// selection (`draft_select_tree_gpu`).
+    pub fn supports_draft_select_tree(&self) -> bool {
+        self.device.supports_draft_select_tree()
     }
 
     /// Bind a kernel and dispatch it over a one-dimensional grid.
@@ -8121,6 +8207,9 @@ impl PagedTreeMultirowAttnParams {
     }
 }
 
+/// Maximum accepted-tree row count supported by [`encode_kv_compact_tree_paged`].
+pub const KV_COMPACT_TREE_MAX_WIDTH: usize = 32;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct PagedTreeKvCompactParams {
@@ -8137,10 +8226,10 @@ struct PagedTreeKvCompactParams {
     base_pos: u32,
     accepted_count: u32,
     _pad: u32,
-    accepted_rows: [u32; TREE_ATTN_MAX_WIDTH],
+    accepted_rows: [u8; KV_COMPACT_TREE_MAX_WIDTH],
 }
 
-const _: () = assert!(std::mem::size_of::<PagedTreeKvCompactParams>() == 120);
+const _: () = assert!(std::mem::size_of::<PagedTreeKvCompactParams>() == 88);
 
 impl PagedTreeKvCompactParams {
     fn as_bytes(&self) -> &[u8] {
@@ -8458,24 +8547,27 @@ pub fn encode_kv_compact_tree_paged(
     if layout.num_attn_layers == 0 || accepted_rows.len() <= 1 {
         return Ok(());
     }
-    if accepted_rows.len() > TREE_ATTN_MAX_WIDTH {
+    if accepted_rows.len() > KV_COMPACT_TREE_MAX_WIDTH {
         return Err(GpuError::Encode(format!(
-            "kv_compact_tree_paged accepted_rows length {} exceeds {TREE_ATTN_MAX_WIDTH}",
+            "kv_compact_tree_paged accepted_rows length {} exceeds {KV_COMPACT_TREE_MAX_WIDTH}",
             accepted_rows.len()
         )));
     }
-    if accepted_rows[0] != 0 || accepted_rows.windows(2).any(|w| w[0] >= w[1]) {
+    if accepted_rows[0] != 0
+        || accepted_rows.windows(2).any(|w| w[0] >= w[1])
+        || accepted_rows.iter().any(|&r| r > usize::from(u8::MAX))
+    {
         return Err(GpuError::Encode(format!(
-            "kv_compact_tree_paged requires strictly increasing accepted_rows starting at 0, got {accepted_rows:?}"
+            "kv_compact_tree_paged requires strictly increasing accepted_rows starting at 0 (<= 255), got {accepted_rows:?}"
         )));
     }
     if accepted_rows.iter().enumerate().all(|(i, &r)| r == i) {
         return Ok(());
     }
 
-    let mut rows_arr = [0u32; TREE_ATTN_MAX_WIDTH];
+    let mut rows_arr = [0u8; KV_COMPACT_TREE_MAX_WIDTH];
     for (i, &r) in accepted_rows.iter().enumerate() {
-        rows_arr[i] = r as u32;
+        rows_arr[i] = r as u8;
     }
     let layer_stride = if layout.num_attn_layers >= 2 {
         layout.k_offset(1) - layout.k_offset(0)
@@ -10971,6 +11063,8 @@ pub const BF16_F16A_TENSOR_KERNEL: &str = "bf16_f16a_matmul_tensor";
 
 /// Medium/small-M (`rows <= 64`) FP16-activation x BF16-weight -> FP32 tensor matmul kernel (`BM = 64`).
 pub const BF16_F16A_TENSOR_M64_KERNEL: &str = "bf16_f16a_matmul_tensor_m64";
+/// Intra-TG Split-K (`SK = 4`, `BM = 16, BN = 16`) Metal 4 FP16-activation x BF16-weight matmul.
+pub const BF16_F16A_TENSOR_SK4_M16_KERNEL: &str = "bf16_f16a_matmul_tensor_sk4_m16";
 
 /// Zero-SRAM, zero-conversion narrow BF16 TensorOps matmul kernel (`BM = 16, BN = 32`, `32` threads/TG).
 pub const BF16_F32A_TENSOR_S16_KERNEL: &str = "bf16_f32a_matmul_tensor_s16";
@@ -11288,7 +11382,20 @@ pub fn encode_bf16_f16a_matmul_tensor_f16(
             out_features as u32,
         ],
     );
-    if out_features <= 32 || rows <= 32 {
+    if rows <= 32
+        && in_features >= 512
+        && encoder
+            .device
+            .pipelines
+            .contains_key(BF16_F16A_TENSOR_SK4_M16_KERNEL)
+    {
+        encoder.dispatch_threadgroups(
+            BF16_F16A_TENSOR_SK4_M16_KERNEL,
+            out_features.div_ceil(16),
+            rows.div_ceil(16),
+            Q4_TENSOR_LANES,
+        )
+    } else if out_features <= 32 || rows <= 32 {
         encoder.dispatch_threadgroups(
             BF16_F16A_TENSOR_M64_KERNEL,
             out_features.div_ceil(32),
@@ -11557,6 +11664,7 @@ pub const TENSOR_KERNELS: &[&str] = &[
     Q8_TENSOR_M32_KERNEL,
     BF16_F16A_TENSOR_KERNEL,
     BF16_F16A_TENSOR_M64_KERNEL,
+    BF16_F16A_TENSOR_SK4_M16_KERNEL,
     BF16_F32A_TENSOR_S16_KERNEL,
     BF16_TENSOR_KERNEL,
     BF16_TENSOR_M32_KERNEL,
@@ -18360,5 +18468,44 @@ mod affine_q6_q8_binding_tests {
         assert_eq!(need_large, 256 * 256 * 2);
         assert!(check_q4_f16_fused_up_swiglu_out(shape_large, need_large - 2).is_err());
         assert!(check_q4_f16_fused_up_swiglu_out(shape_large, need_large).is_ok());
+    }
+
+    #[test]
+    fn metal3_baseline_kernels_are_not_classified_as_tensor_only() {
+        // Core Metal 3.1 kernels across nn_linear, nn_linear_row, nn_moe_grouped,
+        // nn_attn_paged, dflash, and nn_core must resolve from genie.metallib.
+        for baseline in [
+            "q4_matmul",
+            "q4_matmul_mma",
+            "q4_matmul_row",
+            "q4_matmul_row_group",
+            "moe_route_topk_f32",
+            "moe_gemm_w13_situ_q4_m64",
+            "attention_paged_bf16",
+            "f8e4m3_block_matmul",
+            "bf16_matmul",
+            "rmsnorm",
+            "gpu_keepalive_touch",
+        ] {
+            assert!(
+                !is_tensor_kernel_name(baseline),
+                "baseline Metal 3.1 kernel '{baseline}' must not require TENSOR_METALLIB"
+            );
+        }
+
+        // Metal 4.0 tensor-ops kernels across all five .tensor libraries must be
+        // skipped cleanly when TENSOR_METALLIB is not loaded on Metal 3 devices.
+        for tensor in [
+            Q4_TENSOR_KERNEL,
+            MLA_ATTEND_TENSOR_KERNEL,
+            "vision_seg_attention_tensor_fast_d72",
+            ATTN_RELPOS_PAGED_INT8_TENSOR_GQA_SPLIT_HD128_KERNEL,
+            GDN_WY_SCAN_TENSOR_C64_KERNEL,
+        ] {
+            assert!(
+                is_tensor_kernel_name(tensor),
+                "Metal 4 tensor kernel '{tensor}' must be skipped when TENSOR_METALLIB is absent"
+            );
+        }
     }
 }

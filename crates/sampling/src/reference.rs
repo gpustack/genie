@@ -51,6 +51,134 @@ pub enum ReferenceError {
     NoCandidates,
 }
 
+/// One proposed child edge for independent CPU multi-child tree rejection
+/// sampling (`SpecInfer` Theorem 4.1).
+#[derive(Debug, Clone)]
+pub struct TreeChildInput<'a> {
+    /// Identifier of the proposed child node returned on acceptance.
+    pub child_row: usize,
+    /// Slot in `cand_ids` (`< cand_ids.len()`) holding this child's drafted token.
+    pub cand_slot: usize,
+    /// Normalized sibling-conditioned draft distribution `Q_k(c)` aligned with `cand_ids`.
+    pub cand_probs: &'a [f32],
+}
+
+/// Outcome of independent CPU multi-child tree rejection sampling at one node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeNodeOutcome {
+    /// Proposed child edge accepted; holds `TreeChildInput::child_row`.
+    AcceptedChild(usize),
+    /// All proposed children rejected (or leaf node with 0 children); holds the
+    /// exact residual bonus token drawn from `norm(p_rem)`.
+    RejectedBonus(u32),
+}
+
+/// Run lossless multi-child sequential tree rejection sampling on the host
+/// directly in normalized probability space (independent of the GPU's
+/// unnormalized candidate-register implementation).
+///
+/// # Errors
+///
+/// [`ReferenceError::NoCandidates`] when zero finite candidates survive target
+/// filtering.
+pub fn sample_tree_reject_node(
+    input: &Input<'_>,
+    cand_ids: &[u32],
+    children: &[TreeChildInput<'_>],
+) -> Result<TreeNodeOutcome, ReferenceError> {
+    if children.is_empty() {
+        return sample(input).map(TreeNodeOutcome::RejectedBonus);
+    }
+
+    let mut scores = penalize(input);
+    if input.params.is_greedy() {
+        return argmax(&scores)
+            .map(TreeNodeOutcome::RejectedBonus)
+            .ok_or(ReferenceError::NoCandidates);
+    }
+
+    for score in scores.iter_mut() {
+        *score /= input.params.temperature;
+    }
+    if input.params.top_k > 0 {
+        apply_top_k(&mut scores, input.params.top_k as usize);
+    }
+    if input.params.top_p < 1.0 {
+        apply_top_p(&mut scores, input.params.top_p);
+    }
+    if input.params.min_p > 0.0 {
+        apply_min_p(&mut scores, input.params.min_p);
+    }
+
+    let largest = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    if !largest.is_finite() {
+        return Err(ReferenceError::NoCandidates);
+    }
+
+    let mut p_rem: Vec<f32> = scores
+        .iter()
+        .map(|&s| {
+            if s.is_finite() {
+                (s - largest).exp()
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let init_sum: f32 = p_rem.iter().sum();
+    if init_sum <= 0.0 || !init_sum.is_finite() {
+        return Err(ReferenceError::NoCandidates);
+    }
+
+    for (k, child) in children.iter().enumerate() {
+        let cur_sum: f32 = p_rem.iter().sum();
+        if cur_sum <= 0.0 || !cur_sum.is_finite() {
+            return Ok(TreeNodeOutcome::AcceptedChild(children[k - 1].child_row));
+        }
+        for p in &mut p_rem {
+            *p /= cur_sum;
+        }
+
+        let cid = cand_ids[child.cand_slot] as usize;
+        let p_child = p_rem.get(cid).copied().unwrap_or(0.0);
+        let q_child = child.cand_probs[child.cand_slot];
+        let u = tree_reject_uniform(input.seed, input.step, k);
+        if p_child > 0.0 && q_child > 0.0 && u * q_child <= p_child {
+            return Ok(TreeNodeOutcome::AcceptedChild(child.child_row));
+        }
+
+        for (slot, &cand_id) in cand_ids.iter().enumerate() {
+            let idx = cand_id as usize;
+            let q = child.cand_probs.get(slot).copied().unwrap_or(0.0);
+            if idx < p_rem.len() && q > 0.0 {
+                p_rem[idx] = (p_rem[idx] - q).max(0.0);
+            }
+        }
+    }
+
+    let final_sum: f32 = p_rem.iter().sum();
+    if final_sum <= 0.0 || !final_sum.is_finite() {
+        return Ok(TreeNodeOutcome::AcceptedChild(
+            children[children.len() - 1].child_row,
+        ));
+    }
+
+    let mut residual_scores: Vec<f32> = p_rem
+        .into_iter()
+        .map(|p| {
+            if p > 0.0 {
+                (p / final_sum).ln()
+            } else {
+                f32::NEG_INFINITY
+            }
+        })
+        .collect();
+    draw(&mut residual_scores, input.seed, input.step);
+    argmax(&residual_scores)
+        .map(TreeNodeOutcome::RejectedBonus)
+        .ok_or(ReferenceError::NoCandidates)
+}
+
 /// Run the pipeline on the host and return the chosen index.
 ///
 /// # Errors
@@ -213,6 +341,19 @@ fn uniform(seed: u64, step: u64, index: usize) -> f32 {
     let mixed = seed
         ^ step.wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (index as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let mut z = mixed;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    uniform_from(z ^ (z >> 31))
+}
+
+/// Independent counter-based uniform in `(0, 1)` for child rejection step `k`,
+/// matching `sample_tree_reject` (and `sample_spec_reject` when `k == 0`).
+fn tree_reject_uniform(seed: u64, step: u64, child_ord: usize) -> f32 {
+    let mixed = seed
+        ^ step.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (child_ord as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ 0xA5A5_A5A5_A5A5_A5A5;
     let mut z = mixed;
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -418,5 +559,200 @@ mod tests {
         );
         apply_top_p(&mut scores, 0.75);
         assert_eq!(scores, [0.0, tiny]);
+    }
+
+    #[test]
+    fn cpu_multi_child_tree_reject_is_lossless_and_catches_biased_negative_control() {
+        // Reference: Miao et al. (SpecInfer, ASPLOS 2024, Theorem 4.1) exact
+        // sequential multi-child rejection sampling without replacement;
+        // maximum absolute deviation tolerance `TOLERANCE_ABS = 0.015` across
+        // `10,000` independent draws (`> 4 sigma` for multinomial SE <= 0.005).
+        const TOLERANCE_ABS: f64 = 0.015;
+        const DRAWS: u64 = 10_000;
+
+        let vocab = 32usize;
+        let mut logits = vec![-12.0f32; vocab];
+        // Give tokens 0..10 non-trivial logits; ban token 1; let top_k=6,
+        // top_p=0.92, min_p=0.05 filter the tail so multiple filters compose.
+        logits[0] = 2.1;
+        logits[1] = 2.4; // BANNED — drafter proposes this heavily, must have 0% leak!
+        logits[2] = 1.6;
+        logits[3] = 1.25;
+        logits[4] = 0.9;
+        logits[5] = 0.45;
+        logits[6] = 0.05;
+        logits[7] = -0.35; // Filtered out by top_k=6 (after banning token 1, surviving ranks are 0,2,3,4,5,6)
+        logits[8] = -0.9;
+        logits[9] = -1.5;
+
+        let banned: BTreeSet<u32> = [1u32, 8u32].into_iter().collect();
+        let params = Params {
+            temperature: 0.7,
+            top_k: 6,
+            top_p: 0.92,
+            min_p: 0.05,
+            ..Default::default()
+        };
+        let empty_counts = vec![0u32; vocab];
+
+        // Compute exact filtered target distribution `p_exact` using the same
+        // filter rules (`penalize -> / temp -> top_k -> top_p -> min_p`).
+        let mut filtered = penalize(&Input {
+            logits: &logits,
+            counts: &empty_counts,
+            banned: &banned,
+            params,
+            seed: 0,
+            step: 0,
+        });
+        for s in &mut filtered {
+            *s /= params.temperature;
+        }
+        apply_top_k(&mut filtered, params.top_k as usize);
+        apply_top_p(&mut filtered, params.top_p);
+        apply_min_p(&mut filtered, params.min_p);
+        let max_s = filtered.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let weights: Vec<f64> = filtered
+            .iter()
+            .map(|&s| {
+                if s.is_finite() {
+                    f64::from((s - max_s).exp())
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let z_sum: f64 = weights.iter().sum();
+        let p_exact: Vec<f64> = weights.iter().map(|&w| w / z_sum).collect();
+
+        // Construct a skewed drafter distribution over 7 candidates including
+        // banned token 1 and filtered token 7 (`q != p_exact`).
+        let cand_ids = vec![1u32, 0, 2, 3, 4, 5, 7];
+        let base_weights = [0.28f32, 0.14, 0.22, 0.12, 0.09, 0.05, 0.10];
+
+        let mut emitted = vec![0u64; vocab];
+        let mut biased_emitted = vec![0u64; vocab];
+        let mut child_accepts = [0u64; 4];
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let next_u01 = |state: &mut u64| -> f32 {
+            *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            uniform_from(z ^ (z >> 31))
+        };
+
+        for draw_idx in 0..DRAWS {
+            // Sample 4 siblings WITHOUT replacement from `base_weights`.
+            let mut rem_w = base_weights;
+            let mut child_slots = [0usize; 4];
+            let mut child_q: [[f32; 7]; 4] = [[0.0; 7]; 4];
+            for k in 0..4 {
+                let sum_w: f32 = rem_w.iter().sum();
+                for j in 0..7 {
+                    child_q[k][j] = rem_w[j] / sum_w;
+                }
+                let u = next_u01(&mut rng);
+                let mut acc = 0.0f32;
+                let mut picked = 6usize;
+                for (j, &q_val) in child_q[k].iter().enumerate() {
+                    if q_val <= 0.0 {
+                        continue;
+                    }
+                    acc += q_val;
+                    picked = j;
+                    if u <= acc {
+                        break;
+                    }
+                }
+                child_slots[k] = picked;
+                rem_w[picked] = 0.0;
+            }
+
+            let children = [
+                TreeChildInput {
+                    child_row: 0,
+                    cand_slot: child_slots[0],
+                    cand_probs: &child_q[0],
+                },
+                TreeChildInput {
+                    child_row: 1,
+                    cand_slot: child_slots[1],
+                    cand_probs: &child_q[1],
+                },
+                TreeChildInput {
+                    child_row: 2,
+                    cand_slot: child_slots[2],
+                    cand_probs: &child_q[2],
+                },
+                TreeChildInput {
+                    child_row: 3,
+                    cand_slot: child_slots[3],
+                    cand_probs: &child_q[3],
+                },
+            ];
+            let inp = Input {
+                logits: &logits,
+                counts: &empty_counts,
+                banned: &banned,
+                params,
+                seed: 0xC0FF_EE42_u64,
+                step: draw_idx,
+            };
+            let outcome = sample_tree_reject_node(&inp, &cand_ids, &children).expect("valid draw");
+            let tok = match outcome {
+                TreeNodeOutcome::AcceptedChild(k) => {
+                    child_accepts[k] += 1;
+                    cand_ids[child_slots[k]]
+                }
+                TreeNodeOutcome::RejectedBonus(bonus) => bonus,
+            };
+            emitted[tok as usize] += 1;
+
+            // Negative control: buggy verifier that falls back to unadjusted
+            // target `sample(&inp)` instead of `norm(p_rem)` when all 4 children
+            // reject. That double-counts drafted high-q tokens and MUST fail!
+            let biased_tok = match outcome {
+                TreeNodeOutcome::AcceptedChild(k) => cand_ids[child_slots[k]],
+                TreeNodeOutcome::RejectedBonus(_) => sample(&inp).expect("fallback sample"),
+            };
+            biased_emitted[biased_tok as usize] += 1;
+        }
+
+        // 0% leakage on banned and filtered tokens.
+        for (tok, &p) in p_exact.iter().enumerate() {
+            if p == 0.0 {
+                assert_eq!(
+                    emitted[tok], 0,
+                    "filtered/banned token {tok} leaked {} times",
+                    emitted[tok]
+                );
+            }
+        }
+        assert!(
+            child_accepts.iter().sum::<u64>() > 3_000
+                && child_accepts[1] > 0
+                && child_accepts[2] > 0,
+            "multi-child tree must exercise later sibling acceptances: {child_accepts:?}"
+        );
+
+        let mut max_diff = 0.0f64;
+        let mut max_biased_diff = 0.0f64;
+        for (tok, &p) in p_exact.iter().enumerate() {
+            let emp = emitted[tok] as f64 / DRAWS as f64;
+            let diff = (emp - p).abs();
+            max_diff = max_diff.max(diff);
+
+            let biased_emp = biased_emitted[tok] as f64 / DRAWS as f64;
+            max_biased_diff = max_biased_diff.max((biased_emp - p).abs());
+        }
+        assert!(
+            max_diff < TOLERANCE_ABS,
+            "multi-child rejection deviated from exact p: max_diff={max_diff:.4} >= {TOLERANCE_ABS}"
+        );
+        assert!(
+            max_biased_diff > 0.04,
+            "negative control failed to detect unadjusted residual bias: max_biased_diff={max_biased_diff:.4}"
+        );
     }
 }

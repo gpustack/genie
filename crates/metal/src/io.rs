@@ -546,6 +546,28 @@ fn configure_nocache_fd(_file: &File, _path: &Path) -> Result<(), IoError> {
     Ok(())
 }
 
+/// Best-effort macOS `F_NOCACHE` hint for cold-tier SSD prefix-cache payload
+/// files so multi-GiB KV blob reads and writes bypass the unified buffer cache
+/// (UBC) instead of duplicating cold payloads in physical UMA RAM.
+#[cfg(target_os = "macos")]
+pub fn configure_cold_file_nocache(file: &File) {
+    use std::ffi::c_int;
+    use std::os::fd::AsRawFd;
+
+    extern "C" {
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+    }
+
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is a live file descriptor owned by `file`; Darwin `fcntl`
+    // accepts a single `c_int` argument for `F_NOCACHE`. Best-effort: ignore
+    // failures on filesystems that decline `F_NOCACHE`.
+    let _ = unsafe { fcntl(fd, F_NOCACHE, 1 as c_int) };
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn configure_cold_file_nocache(_file: &File) {}
+
 /// Page-cache-bypassing POSIX `pread` fallback transport into shared Metal
 /// buffers.
 pub struct PreadTransport {

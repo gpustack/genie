@@ -30,7 +30,7 @@ use super::{
 };
 
 /// Schema version tag; bump whenever probe shape or derivation thresholds change.
-const ROOFLINE_CACHE_TAG: &str = "roofline-v2";
+const ROOFLINE_CACHE_TAG: &str = "roofline-v3";
 
 /// Representative `Q4G64` projection width for the 3-point micro-probe (~13.1 MiB).
 const PROBE_OUT: usize = 5120;
@@ -102,6 +102,9 @@ fn load_cached_profile(path: &PathBuf, fingerprint: &str) -> Option<RooflineProf
         return None;
     }
     if !(profile.t8_us > 0.0 && profile.t16_us > 0.0 && profile.t32_us > 0.0) {
+        return None;
+    }
+    if profile.t16_us < profile.t8_us * 0.90 || profile.t32_us < profile.t16_us * 0.90 {
         return None;
     }
     if !matches!(profile.recommended_spec_max_lanes, 1 | 2 | 8) {
@@ -233,6 +236,11 @@ impl Device {
             Ok(median_f64(&mut samples))
         };
 
+        // Warm up GPU DVFS clocks and SLC residency before timing M=8 so cold-clock
+        // ramp does not invert t8 > t16 > t32.
+        for _ in 0..3 {
+            let _ = run_once(32)?;
+        }
         let t8_us = measure(8)?;
         let t16_us = measure(16)?;
         let t32_us = measure(32)?;
@@ -294,6 +302,15 @@ mod tests {
         assert_eq!(loaded.recommended_spec_max_lanes, 8);
         // Mismatched fingerprint invalidates cleanly.
         assert!(load_cached_profile(&path, "other-fp").is_none());
+        // Non-monotonic cold-clock probe (`t8 > t16 > t32`) is rejected on load.
+        let inverted = RooflineProfile {
+            t8_us: 189.3,
+            t16_us: 150.2,
+            t32_us: 103.2,
+            ..original
+        };
+        save_cached_profile(&path, &inverted);
+        assert!(load_cached_profile(&path, "fp123").is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }
