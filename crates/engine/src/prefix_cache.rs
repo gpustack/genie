@@ -1322,10 +1322,14 @@ impl PrefixCache {
     }
 
     /// Whether two tracked entries belong to the same conversation lineage
-    /// (same namespace and sharing at least 75% of the shorter entry's token
-    /// prefix, e.g. multi-turn continuations that diverge only in the trailing
-    /// assistant suffix).
+    /// (same namespace, sharing at least 75% of the shorter entry's token
+    /// prefix, AND diverging by at most `MAX_SIBLING_TAIL_DIVERGENCE_TOKENS`
+    /// tokens so multi-turn trailing assistant suffix edits coalesce while
+    /// distinct concurrent sessions branching from a large shared repository
+    /// prefix keep independent resume-point protection).
     fn same_conversation_branch(&self, a: usize, b: usize) -> bool {
+        const MAX_SIBLING_TAIL_DIVERGENCE_TOKENS: usize = 2048;
+
         let ea = &self.tracked_entries[a];
         let eb = &self.tracked_entries[b];
         if ea.namespace != eb.namespace {
@@ -1343,6 +1347,7 @@ impl PrefixCache {
             .take_while(|(x, y)| x == y)
             .count();
         common.saturating_mul(4) >= min_len.saturating_mul(3)
+            && min_len.saturating_sub(common) <= MAX_SIBLING_TAIL_DIVERGENCE_TOKENS
     }
 
     /// Whether `victim` is a superseded sibling tail of a conversation that
@@ -5997,5 +6002,117 @@ mod tests {
 
         cache.shutdown_cold();
         let _ = std::fs::remove_dir_all(&cold_dir);
+    }
+
+    #[test]
+    fn shared_trunk_sessions_diverging_beyond_tail_cap_are_protected_as_distinct_branches() {
+        // Two concurrent sessions sharing a 16K-token repository prefix and
+        // diverging by 3,072 tokens (> 2,048) share 84% > 75% of the shorter
+        // sequence, yet are distinct sessions. Under hot-budget pressure, an
+        // older unrelated primer must be evicted before Session 2's branch.
+        let text = fixture();
+        let page_size = 32usize;
+        let max_tokens = 32_768usize;
+        let layout = StateLayout::new(&text, max_tokens, page_size).expect("legal layout");
+        let page_bytes = layout.page_bytes();
+        let snap_bytes = layout.snapshot_bytes();
+
+        let trunk_pages = 512usize; // 16,384 tokens
+        let tail_pages = 96usize; // 3,072 divergent tokens (> 2,048)
+        let primer_pages = 512usize; // 16,384 tokens (unrelated primer)
+        let grow_pages = 64usize; // 2,048 tokens forcing eviction
+
+        // Budget fits primer + trunk + s1 + s2 (512 + 512 + 96 + 96 = 1216p + 4 snaps),
+        // but NOT + grow (1280p + 5 snaps), forcing eviction of the older primer.
+        let hot_bytes = ((1240 * page_bytes + 5 * snap_bytes) as u64).max(store_bytes(&layout));
+        let cfg = PrefixCacheConfig {
+            page_size,
+            gdn_chunk: 1,
+            hot_bytes,
+            ttl_ms: 60_000,
+            admission_total_bytes: hot_bytes * 4,
+            admission_session_bytes: hot_bytes * 4,
+            salt: "shared-trunk-branches".into(),
+            cold_dir: None,
+            cold_disk_quota: None,
+        };
+        let mut cache = PrefixCache::new(&cfg, &facts(), &text, max_tokens).expect("open cache");
+        cache.set_max_protected_branches(2);
+        let ns = cache.derive_namespace("shared-trunk-branches");
+
+        let make_pages = |seed: u64, count: usize, fill: u8| -> Vec<PageRef> {
+            (0..count)
+                .map(|idx| Page::new(seed + idx as u64, vec![fill; page_bytes]))
+                .collect()
+        };
+        let make_snap = |d: usize, fill: u8| {
+            cache::restore::Snapshot::complete(
+                d,
+                CacheGatedDelta {
+                    convolution: vec![fill; 3 * 1536],
+                    recurrent: vec![fill.wrapping_add(1); 3 * 2048],
+                },
+            )
+        };
+
+        // 1. Old unrelated primer stored at t=100 (oldest entry).
+        let primer_tokens: Vec<u32> =
+            (100_000..100_000 + (primer_pages * page_size) as u32).collect();
+        cache
+            .store(
+                &ns,
+                &primer_tokens,
+                &make_pages(10_000, primer_pages, 1),
+                Some(make_snap(primer_tokens.len(), 1)),
+                100,
+            )
+            .expect("store primer");
+
+        // 2. Shared 16K trunk + Session 2 (diverging by 3,072 tokens) at t=200.
+        let trunk: Vec<u32> = (1..=trunk_pages * page_size).map(|x| x as u32).collect();
+        let trunk_pages_ref = make_pages(20_000, trunk_pages, 2);
+        let mut s2 = trunk.clone();
+        s2.extend(200_000..200_000 + (tail_pages * page_size) as u32);
+        let mut s2_pages_ref = trunk_pages_ref.clone();
+        s2_pages_ref.extend(make_pages(30_000, tail_pages, 3));
+        cache
+            .store(&ns, &s2, &s2_pages_ref, Some(make_snap(s2.len(), 2)), 200)
+            .expect("store s2");
+
+        // 3. Session 1 sharing the same 16K trunk + diverging by 3,072 tokens at t=300.
+        let mut s1 = trunk.clone();
+        s1.extend(300_000..300_000 + (tail_pages * page_size) as u32);
+        let mut s1_pages_ref = trunk_pages_ref.clone();
+        s1_pages_ref.extend(make_pages(40_000, tail_pages, 4));
+        cache
+            .store(&ns, &s1, &s1_pages_ref, Some(make_snap(s1.len(), 3)), 300)
+            .expect("store s1");
+
+        // 4. Session 1 grows at t=400, exceeding hot_bytes -> MUST evict the older
+        //    unrelated primer rather than Session 2's 3,072-token branch!
+        let mut s1_grow = s1.clone();
+        s1_grow.extend(400_000..400_000 + (grow_pages * page_size) as u32);
+        let mut s1_grow_pages = s1_pages_ref.clone();
+        s1_grow_pages.extend(make_pages(50_000, grow_pages, 5));
+        cache
+            .store(
+                &ns,
+                &s1_grow,
+                &s1_grow_pages,
+                Some(make_snap(s1_grow.len(), 4)),
+                400,
+            )
+            .expect("store s1_grow");
+
+        assert_eq!(
+            cache.match_depth_hint(&ns, &s2),
+            s2.len(),
+            "Session 2 must stay resident in hot RAM while older unrelated primer is evicted"
+        );
+        assert_eq!(
+            cache.match_depth_hint(&ns, &primer_tokens),
+            0,
+            "oldest unrelated primer must be evicted first"
+        );
     }
 }
