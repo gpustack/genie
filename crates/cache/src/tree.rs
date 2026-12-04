@@ -26,7 +26,7 @@
 //! hands each half the pages it already owned, so the payload is never copied
 //! and the live byte total does not move.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt;
 use std::sync::{Arc, Weak};
@@ -324,6 +324,40 @@ pub struct Tree {
     /// **state** allocation rather than the snapshot wrapper, so two wrappers
     /// over one state are one allocation and one owner count.
     released_states: BTreeMap<usize, (Weak<GatedDelta>, u64)>,
+    /// Incremental reference counts per distinct `Page` allocation currently in `nodes`.
+    tree_pages: HashMap<usize, TreePageRef>,
+    /// Sum of `bytes` across all distinct allocations in `tree_pages`.
+    tree_page_bytes: u64,
+    /// Incremental reference counts per distinct `Arc<Snapshot>` wrapper in `nodes`.
+    tree_wrappers: HashMap<usize, TreeWrapperRef>,
+    /// Incremental reference counts per distinct `Arc<GatedDelta>` state in `nodes`.
+    tree_states: HashMap<usize, TreeStateRef>,
+    /// Sum of `bytes` across all distinct allocations in `tree_states`.
+    tree_state_bytes: u64,
+    /// Count of live nodes in `nodes` with `lock_ref > 0` (roots included).
+    locked_node_count: usize,
+}
+
+#[derive(Clone, Debug)]
+struct TreePageRef {
+    bytes: u64,
+    tree_refs: usize,
+    weak: Weak<Page>,
+}
+
+#[derive(Clone, Debug)]
+struct TreeWrapperRef {
+    state_addr: usize,
+    tree_refs: usize,
+    weak: Weak<Snapshot>,
+}
+
+#[derive(Clone, Debug)]
+struct TreeStateRef {
+    bytes: u64,
+    distinct_wrappers: usize,
+    total_node_refs: usize,
+    weak: Weak<GatedDelta>,
 }
 
 /// The raw tallies a caller turns into a reported statistic.
@@ -342,21 +376,14 @@ struct Counters {
 /// state can share one shape without either being spelled out twice.
 type Released<T> = Vec<(usize, Weak<T>, u64)>;
 
-/// One page allocation, as the accounting pass sees it.
-#[derive(Clone, Copy, Debug)]
-struct PageView {
-    bytes: u64,
-    tree_refs: usize,
-    externally_held: bool,
-}
-
-/// One checkpoint **state** allocation, as the accounting pass sees it.
-#[derive(Clone, Copy, Debug)]
-struct StateView {
-    bytes: u64,
-    /// Distinct wrappers the tree holds over this state.
-    wrappers: usize,
-    externally_held: bool,
+/// Summary of resident payload counts and bytes read in a single pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AccountingSummary {
+    pub live_pages: usize,
+    pub live_bytes: u64,
+    pub snapshot_bytes: u64,
+    pub retained_bytes: u64,
+    pub locked_nodes: usize,
 }
 
 impl Tree {
@@ -375,6 +402,110 @@ impl Tree {
             counters: Counters::default(),
             released_pages: BTreeMap::new(),
             released_states: BTreeMap::new(),
+            tree_pages: HashMap::new(),
+            tree_page_bytes: 0,
+            tree_wrappers: HashMap::new(),
+            tree_states: HashMap::new(),
+            tree_state_bytes: 0,
+            locked_node_count: 0,
+        }
+    }
+
+    fn track_page_insert(&mut self, page: &PageRef) {
+        let addr = Arc::as_ptr(page) as usize;
+        let bytes = page.bytes() as u64;
+        if let Some(entry) = self.tree_pages.get_mut(&addr) {
+            entry.tree_refs += 1;
+        } else {
+            self.tree_page_bytes += bytes;
+            self.tree_pages.insert(
+                addr,
+                TreePageRef {
+                    bytes,
+                    tree_refs: 1,
+                    weak: Arc::downgrade(page),
+                },
+            );
+        }
+    }
+
+    fn track_page_remove(&mut self, page: &PageRef) -> Option<(usize, Weak<Page>, u64)> {
+        let addr = Arc::as_ptr(page) as usize;
+        let entry = self.tree_pages.get_mut(&addr)?;
+        if entry.tree_refs > 1 {
+            entry.tree_refs -= 1;
+            None
+        } else {
+            let removed = self.tree_pages.remove(&addr)?;
+            self.tree_page_bytes = self.tree_page_bytes.saturating_sub(removed.bytes);
+            Some((addr, removed.weak, removed.bytes))
+        }
+    }
+
+    fn track_snapshot_insert(&mut self, snapshot: &Arc<Snapshot>) {
+        let wrapper_addr = Arc::as_ptr(snapshot) as usize;
+        let state = snapshot.state_arc();
+        let state_addr = Arc::as_ptr(state) as usize;
+        let bytes = state.bytes();
+        let is_new_wrapper = if let Some(w) = self.tree_wrappers.get_mut(&wrapper_addr) {
+            w.tree_refs += 1;
+            false
+        } else {
+            self.tree_wrappers.insert(
+                wrapper_addr,
+                TreeWrapperRef {
+                    state_addr,
+                    tree_refs: 1,
+                    weak: Arc::downgrade(snapshot),
+                },
+            );
+            true
+        };
+        if let Some(s) = self.tree_states.get_mut(&state_addr) {
+            s.total_node_refs += 1;
+            if is_new_wrapper {
+                s.distinct_wrappers += 1;
+            }
+        } else {
+            self.tree_state_bytes += bytes;
+            self.tree_states.insert(
+                state_addr,
+                TreeStateRef {
+                    bytes,
+                    distinct_wrappers: 1,
+                    total_node_refs: 1,
+                    weak: Arc::downgrade(state),
+                },
+            );
+        }
+    }
+
+    fn track_snapshot_remove(
+        &mut self,
+        snapshot: &Arc<Snapshot>,
+    ) -> Option<(usize, Weak<GatedDelta>, u64)> {
+        let wrapper_addr = Arc::as_ptr(snapshot) as usize;
+        let mut wrapper_gone = false;
+        if let Some(w) = self.tree_wrappers.get_mut(&wrapper_addr) {
+            if w.tree_refs > 1 {
+                w.tree_refs -= 1;
+            } else {
+                self.tree_wrappers.remove(&wrapper_addr);
+                wrapper_gone = true;
+            }
+        }
+        let state_addr = Arc::as_ptr(snapshot.state_arc()) as usize;
+        let s = self.tree_states.get_mut(&state_addr)?;
+        if wrapper_gone {
+            s.distinct_wrappers = s.distinct_wrappers.saturating_sub(1);
+        }
+        if s.total_node_refs > 1 {
+            s.total_node_refs -= 1;
+            None
+        } else {
+            let removed = self.tree_states.remove(&state_addr)?;
+            self.tree_state_bytes = self.tree_state_bytes.saturating_sub(removed.bytes);
+            Some((state_addr, removed.weak, removed.bytes))
         }
     }
 
@@ -418,7 +549,13 @@ impl Tree {
     /// Counting is by allocation rather than by identity number, because two
     /// distinct pages can carry the same number and a merge would undercount.
     pub fn live_pages(&self) -> usize {
-        self.distinct_pages().len()
+        let mut count = self.tree_pages.len();
+        for (address, (weak, _)) in &self.released_pages {
+            if !self.tree_pages.contains_key(address) && weak.strong_count() > 0 {
+                count += 1;
+            }
+        }
+        count
     }
 
     /// Every payload byte the tree holds: its pages and its checkpoints' states.
@@ -428,12 +565,29 @@ impl Tree {
     /// budget, and would make a collection report have freed state it never
     /// counted.
     pub fn live_bytes(&self) -> u64 {
-        self.payload_split().live
+        let mut live = self.tree_page_bytes + self.tree_state_bytes;
+        for (address, (weak, bytes)) in &self.released_pages {
+            if !self.tree_pages.contains_key(address) && weak.strong_count() > 0 {
+                live += bytes;
+            }
+        }
+        for (address, (weak, bytes)) in &self.released_states {
+            if !self.tree_states.contains_key(address) && weak.strong_count() > 0 {
+                live += bytes;
+            }
+        }
+        live
     }
 
     /// How much of that is checkpoint state, which has its own byte owner.
     pub fn snapshot_bytes(&self) -> u64 {
-        self.payload_split().snapshots
+        let mut snapshots = self.tree_state_bytes;
+        for (address, (weak, bytes)) in &self.released_states {
+            if !self.tree_states.contains_key(address) && weak.strong_count() > 0 {
+                snapshots += bytes;
+            }
+        }
+        snapshots
     }
 
     /// Payload bytes still alive because something outside the tree holds them.
@@ -446,109 +600,58 @@ impl Tree {
         self.payload_split().retained
     }
 
+    /// Read all accounting fields in one pass without rebuilding per-node maps.
+    pub(crate) fn accounting_summary(&self) -> AccountingSummary {
+        let split = self.payload_split();
+        let mut live_pages = self.tree_pages.len();
+        for (address, (weak, _)) in &self.released_pages {
+            if !self.tree_pages.contains_key(address) && weak.strong_count() > 0 {
+                live_pages += 1;
+            }
+        }
+        AccountingSummary {
+            live_pages,
+            live_bytes: split.live,
+            snapshot_bytes: split.snapshots,
+            retained_bytes: split.retained,
+            locked_nodes: self.locked_node_count,
+        }
+    }
+
     /// Resident payload bytes, split by who holds them.
     fn payload_split(&self) -> PayloadSplit {
-        let mut split = PayloadSplit::default();
+        let mut split = PayloadSplit {
+            live: self.tree_page_bytes + self.tree_state_bytes,
+            retained: 0,
+            snapshots: self.tree_state_bytes,
+        };
 
-        // Pages: one entry per allocation, holding its bytes and how many of
-        // the tree's own references name it. A page shared by a split is
-        // charged once, and its owner count is read from the page's own `Arc`,
-        // which is what an answer and a lease actually hold.
-        let mut pages: BTreeMap<usize, PageView> = BTreeMap::new();
-        // Checkpoints: one entry per **state** allocation, because the state is
-        // what costs bytes, and one entry per wrapper, because the wrapper is
-        // what an answer holds.
-        let mut states: BTreeMap<usize, StateView> = BTreeMap::new();
-        let mut wrappers: BTreeMap<usize, (usize, u64, usize)> = BTreeMap::new();
-
-        for node in &self.nodes {
-            for page in &node.pages {
-                let bytes = page.bytes() as u64;
-                let address = Arc::as_ptr(page) as usize;
-                let view = pages.entry(address).or_insert_with(|| {
-                    split.live += bytes;
-                    PageView {
-                        bytes,
-                        tree_refs: 0,
-                        externally_held: false,
-                    }
-                });
-                view.tree_refs += 1;
-            }
-            if let Some(snapshot) = node.snapshot_handle() {
-                let state = snapshot.state_arc();
-                let bytes = state.bytes();
-                let state_address = Arc::as_ptr(state) as usize;
-                let wrapper_address = Arc::as_ptr(snapshot) as usize;
-                states.entry(state_address).or_insert_with(|| {
-                    split.live += bytes;
-                    split.snapshots += bytes;
-                    StateView {
-                        bytes,
-                        wrappers: 0,
-                        externally_held: false,
-                    }
-                });
-                wrappers
-                    .entry(wrapper_address)
-                    .and_modify(|view| view.2 += 1)
-                    .or_insert((state_address, bytes, 1));
+        for (&address, entry) in &self.tree_pages {
+            if address != 0 && entry.weak.strong_count() > entry.tree_refs {
+                split.retained += entry.bytes;
             }
         }
 
-        // Of the pages the tree holds, the part something outside it also
-        // holds.
-        for node in &self.nodes {
-            for page in &node.pages {
-                let address = Arc::as_ptr(page) as usize;
-                if let Some(view) = pages.get_mut(&address) {
-                    if view.tree_refs == 1 {
-                        view.externally_held = Arc::strong_count(page) > 1;
-                    }
-                }
+        // Checkpoints: a state is externally held if either one of the tree's
+        // `Arc<Snapshot>` wrappers has an external clone (`strong_count > tree_refs`)
+        // or the underlying `Arc<GatedDelta>` has a holder beyond the tree's
+        // distinct wrappers (`strong_count > distinct_wrappers`).
+        let mut ext_states: HashMap<usize, ()> = HashMap::new();
+        for wrapper in self.tree_wrappers.values() {
+            if wrapper.weak.strong_count() > wrapper.tree_refs {
+                ext_states.insert(wrapper.state_addr, ());
+            }
+        }
+        for (&state_addr, state) in &self.tree_states {
+            if ext_states.contains_key(&state_addr)
+                || state.weak.strong_count() > state.distinct_wrappers
+            {
+                split.retained += state.bytes;
             }
         }
 
-        // Of the checkpoint states, the part something outside it also holds.
-        // Two holders have to be looked for, because a caller can hold a
-        // checkpoint in either shape: an `Arc<Snapshot>` clone raises only the
-        // wrapper's count, while a by-value `Snapshot` clone raises the state's.
-        for node in &self.nodes {
-            if let Some(snapshot) = node.snapshot_handle() {
-                let wrapper_address = Arc::as_ptr(snapshot) as usize;
-                let Some((state_address, bytes, held)) = wrappers.get(&wrapper_address) else {
-                    continue;
-                };
-                let view = states
-                    .get_mut(state_address)
-                    .expect("every wrapper has an entry for its state");
-                view.externally_held |= Arc::strong_count(snapshot) > *held;
-                // A value clone of the snapshot is a reference to the state
-                // that no wrapper accounts for.
-                let owned_by_wrappers = view.wrappers.max(*held);
-                view.externally_held |= Arc::strong_count(snapshot.state_arc()) > owned_by_wrappers;
-                view.wrappers = owned_by_wrappers;
-                let _ = bytes;
-            }
-        }
-
-        for (address, view) in &pages {
-            if view.externally_held && *address != 0 {
-                split.retained += view.bytes;
-            }
-        }
-        for view in states.values() {
-            if view.externally_held {
-                split.retained += view.bytes;
-            }
-        }
-
-        // And of the payload the tree gave up, whatever an answer or a lease is
-        // still holding. These are the bytes a collection cannot claim and the
-        // next request must not be promised.
         for (address, (weak, bytes)) in &self.released_pages {
-            if pages.contains_key(address) {
-                // Another segment still names it, so it is already counted.
+            if self.tree_pages.contains_key(address) {
                 continue;
             }
             if weak.strong_count() > 0 {
@@ -557,7 +660,7 @@ impl Tree {
             }
         }
         for (address, (weak, bytes)) in &self.released_states {
-            if states.contains_key(address) {
+            if self.tree_states.contains_key(address) {
                 continue;
             }
             if weak.strong_count() > 0 {
@@ -606,39 +709,6 @@ impl Tree {
         released
     }
 
-    /// The weak handles a segment's payload can be observed by once the tree
-    /// lets go of it.
-    ///
-    /// An associated function rather than a method: the caller is reading a
-    /// segment out of the tree it is about to edit, and a method would borrow
-    /// both at once.
-    fn release_candidates(node: &Node) -> (Released<Page>, Released<GatedDelta>) {
-        let pages = node
-            .pages
-            .iter()
-            .map(|page| {
-                (
-                    Arc::as_ptr(page) as usize,
-                    Arc::downgrade(page),
-                    page.bytes() as u64,
-                )
-            })
-            .collect();
-        let states = node
-            .snapshot
-            .iter()
-            .map(|snapshot| {
-                let state = snapshot.state_arc();
-                (
-                    Arc::as_ptr(state) as usize,
-                    Arc::downgrade(state),
-                    state.bytes(),
-                )
-            })
-            .collect();
-        (pages, states)
-    }
-
     /// Record payload the tree gave up, without keeping it alive.
     fn record_released(&mut self, pages: Released<Page>, states: Released<GatedDelta>) {
         for (address, weak, bytes) in pages {
@@ -662,54 +732,29 @@ impl Tree {
             let bytes = page.bytes() as u64;
             total += bytes;
             let address = Arc::as_ptr(page) as usize;
-            let owned = self
-                .nodes
-                .iter()
-                .filter(|other| {
-                    other
-                        .pages
-                        .iter()
-                        .any(|held| Arc::as_ptr(held) as usize == address)
-                })
-                .count();
+            let owned = self.tree_pages.get(&address).map_or(0, |e| e.tree_refs);
             if Arc::strong_count(page) > owned {
                 external += bytes;
             }
         }
         if let Some(snapshot) = &node.snapshot {
-            // The bytes are the state's, not the wrapper's.
             let state = snapshot.state_arc();
             let bytes = state.bytes();
             total += bytes;
 
             let wrapper_address = Arc::as_ptr(snapshot) as usize;
             let wrappers_held = self
-                .nodes
-                .iter()
-                .filter(|other| {
-                    other
-                        .snapshot_handle()
-                        .is_some_and(|held| Arc::as_ptr(held) as usize == wrapper_address)
-                })
-                .count();
+                .tree_wrappers
+                .get(&wrapper_address)
+                .map_or(0, |w| w.tree_refs);
             let state_address = Arc::as_ptr(state) as usize;
-            let wrappers_over_state = self
-                .nodes
-                .iter()
-                .filter(|other| {
-                    other
-                        .snapshot_handle()
-                        .is_some_and(|held| Arc::as_ptr(held.state_arc()) as usize == state_address)
-                })
-                .count();
+            let distinct_wrappers = self
+                .tree_states
+                .get(&state_address)
+                .map_or(0, |s| s.distinct_wrappers);
 
-            // Two holders have to be looked for, because a caller can hold a
-            // checkpoint in either shape and they raise different counts: an
-            // `Arc<Snapshot>` clone raises only the wrapper's, while a by-value
-            // `Snapshot` clone raises the state's. Reading either one alone
-            // misses a holder, and a missed holder is a byte reported free.
             let held_as_wrapper = Arc::strong_count(snapshot) > wrappers_held;
-            let held_as_state = Arc::strong_count(state) > wrappers_over_state;
+            let held_as_state = Arc::strong_count(state) > distinct_wrappers;
             if held_as_wrapper || held_as_state {
                 external += bytes;
             }
@@ -755,12 +800,17 @@ impl Tree {
         leaves
     }
 
-    /// Every live segment holding at least one lease, the roots included.
-    pub fn locked_nodes(&self) -> usize {
+    /// Count of live non-root leaves currently in the tree.
+    pub(crate) fn live_leaf_count(&self) -> usize {
         self.nodes
             .iter()
-            .filter(|node| node.live && node.lock_ref > 0)
+            .filter(|node| node.live && node.is_leaf() && !node.key.is_empty())
             .count()
+    }
+
+    /// Every live segment holding at least one lease, the roots included.
+    pub fn locked_nodes(&self) -> usize {
+        self.locked_node_count
     }
 
     /// Note that every segment on `path` was just reached, at logical time
@@ -796,18 +846,14 @@ impl Tree {
             });
         }
         let parent = self.node(id).parent().expect("checked above");
-        let key = self.node(id).key().to_vec();
         let page = self.page_size;
-        self.node_mut(parent)
-            .children
-            .remove(&first_page(&key, page).unwrap_or_default());
+        if let Some(first_key) = first_page_slice(self.node(id).key(), page) {
+            let first_owned = first_key.to_vec();
+            self.node_mut(parent)
+                .children
+                .remove(first_owned.as_slice());
+        }
         self.counters.collected_nodes += 1;
-        // A weak handle is taken while the tree still holds the payload, which
-        // is the only moment it can: once the last strong reference is gone the
-        // allocation is unobservable and the budget would under-count bytes
-        // that an answer is still holding.
-        let (released_pages, released_states) = Self::release_candidates(&self.nodes[id.index()]);
-        self.record_released(released_pages, released_states);
         let removed = std::mem::replace(
             &mut self.nodes[id.index()],
             Node {
@@ -822,6 +868,22 @@ impl Tree {
                 live: false,
             },
         );
+        if removed.live && removed.lock_ref > 0 {
+            self.locked_node_count = self.locked_node_count.saturating_sub(1);
+        }
+        let mut released_pages = Released::new();
+        for page_ref in &removed.pages {
+            if let Some(rel) = self.track_page_remove(page_ref) {
+                released_pages.push(rel);
+            }
+        }
+        let mut released_states = Released::new();
+        if let Some(snapshot) = &removed.snapshot {
+            if let Some(rel) = self.track_snapshot_remove(snapshot) {
+                released_states.push(rel);
+            }
+        }
+        self.record_released(released_pages, released_states);
         Ok(removed)
     }
 
@@ -849,8 +911,8 @@ impl Tree {
             return 0;
         };
         let mut total = 0usize;
-        while let Some(child_key) = first_page(&tokens[total..], self.page_size) {
-            let Some(child) = self.node(cursor).children.get(&child_key).copied() else {
+        while let Some(child_key) = first_page_slice(&tokens[total..], self.page_size) {
+            let Some(child) = self.node(cursor).children.get(child_key).copied() else {
                 break;
             };
             let node = self.node(child);
@@ -940,8 +1002,8 @@ impl Tree {
         let mut cursor = root;
         let mut consumed = 0;
 
-        while let Some(child_key) = first_page(&head[consumed..], self.page_size) {
-            let Some(child) = self.node(cursor).children.get(&child_key).copied() else {
+        while let Some(child_key) = first_page_slice(&head[consumed..], self.page_size) {
+            let Some(child) = self.node(cursor).children.get(child_key).copied() else {
                 break;
             };
             let key_len = self.node(child).key().len();
@@ -979,6 +1041,9 @@ impl Tree {
             };
             let key = head[start..start + take].to_vec();
             let owned = pages[start / self.page_size..(start + take) / self.page_size].to_vec();
+            for page_ref in &owned {
+                self.track_page_insert(page_ref);
+            }
             let child_key = first_page(&key, self.page_size).unwrap_or_default();
             let depth = start + take;
             let id = NodeId(self.nodes.len());
@@ -1012,7 +1077,15 @@ impl Tree {
             if *id == root {
                 continue;
             }
-            self.node_mut(*id).add_lock();
+            let was_unlocked = {
+                let node = self.node_mut(*id);
+                let u = node.live && node.lock_ref == 0;
+                node.add_lock();
+                u
+            };
+            if was_unlocked {
+                self.locked_node_count += 1;
+            }
         }
     }
 
@@ -1028,7 +1101,14 @@ impl Tree {
             if id == root {
                 break;
             }
-            self.node_mut(id).drop_lock()?;
+            let became_unlocked = {
+                let node = self.node_mut(id);
+                node.drop_lock()?;
+                node.live && node.lock_ref == 0
+            };
+            if became_unlocked {
+                self.locked_node_count = self.locked_node_count.saturating_sub(1);
+            }
             cursor = self.node(id).parent();
         }
         Ok(())
@@ -1041,6 +1121,7 @@ impl Tree {
         }
         let id = NodeId(self.nodes.len());
         self.nodes.push(Node::empty_root());
+        self.locked_node_count += 1;
         self.roots.insert(namespace.clone(), id);
         id
     }
@@ -1064,7 +1145,14 @@ impl Tree {
         else {
             return Err(SnapshotError::NotASegmentEnd { depth });
         };
-        self.node_mut(id).snapshot = Some(Arc::new(snapshot));
+        let new_arc = Arc::new(snapshot);
+        let old = self.node_mut(id).snapshot.replace(Arc::clone(&new_arc));
+        if let Some(old_arc) = old {
+            if let Some(rel) = self.track_snapshot_remove(&old_arc) {
+                self.record_released(Released::new(), vec![rel]);
+            }
+        }
+        self.track_snapshot_insert(&new_arc);
         Ok(())
     }
 
@@ -1078,8 +1166,8 @@ impl Tree {
         };
         let mut walked = Walked::default();
 
-        while let Some(child_key) = first_page(&tokens[walked.tokens..], self.page_size) {
-            let Some(child) = self.node(cursor).children.get(&child_key).copied() else {
+        while let Some(child_key) = first_page_slice(&tokens[walked.tokens..], self.page_size) {
+            let Some(child) = self.node(cursor).children.get(child_key).copied() else {
                 break;
             };
             let node = self.node(child);
@@ -1106,8 +1194,8 @@ impl Tree {
     fn split_point(&self, namespace: &Namespace, tokens: &[u32]) -> Option<(NodeId, usize)> {
         let mut cursor = self.roots.get(namespace).copied()?;
         let mut consumed = 0usize;
-        while let Some(child_key) = first_page(&tokens[consumed..], self.page_size) {
-            let Some(child) = self.node(cursor).children.get(&child_key).copied() else {
+        while let Some(child_key) = first_page_slice(&tokens[consumed..], self.page_size) {
+            let Some(child) = self.node(cursor).children.get(child_key).copied() else {
                 break;
             };
             let node = self.node(child);
@@ -1158,18 +1246,22 @@ impl Tree {
         let prefix_key = self.node(child).key()[..taken].to_vec();
         let prefix_pages = self.node(child).pages()[..pages_to_prefix].to_vec();
 
+        let inherited_lock = self.node(child).lock_ref;
         let prefix_id = NodeId(self.nodes.len());
         self.nodes.push(Node {
             key: prefix_key,
             pages: prefix_pages,
             children: BTreeMap::new(),
             parent: Some(parent),
-            lock_ref: self.node(child).lock_ref,
+            lock_ref: inherited_lock,
             depth: self.parent_depth_of(child) + taken,
             snapshot: None,
             last_access: self.node(child).last_access,
             live: true,
         });
+        if inherited_lock > 0 {
+            self.locked_node_count += 1;
+        }
 
         let suffix = self.node_mut(child);
         suffix.pages.drain(..pages_to_prefix);
@@ -1188,27 +1280,6 @@ impl Tree {
         prefix_id
     }
 
-    /// Every distinct page allocation the process still holds, with its length.
-    fn distinct_pages(&self) -> BTreeMap<usize, u64> {
-        let mut pages: BTreeMap<usize, u64> = BTreeMap::new();
-        for node in &self.nodes {
-            for page in &node.pages {
-                // The allocation address is the identity that matters: two
-                // distinct pages may carry the same number.
-                pages.insert(Arc::as_ptr(page) as *const u8 as usize, page.bytes() as u64);
-            }
-        }
-        // A page that left the tree but is still held by an answer or a lease is
-        // a page the process holds, so it counts beside the rest rather than
-        // making the page count disagree with the byte count.
-        for (address, (weak, bytes)) in &self.released_pages {
-            if !pages.contains_key(address) && weak.strong_count() > 0 {
-                pages.insert(*address, *bytes);
-            }
-        }
-        pages
-    }
-
     /// Floor a token count to a whole number of pages.
     fn page_floor(&self, tokens: usize) -> usize {
         tokens / self.page_size * self.page_size
@@ -1220,12 +1291,17 @@ impl Tree {
     }
 }
 
-/// The whole first page of `tokens`, or `None` when no whole page is left.
-fn first_page(tokens: &[u32], page_size: usize) -> Option<Vec<u32>> {
+/// Borrowed slice of the first page of `tokens`, avoiding heap allocation on lookups.
+fn first_page_slice(tokens: &[u32], page_size: usize) -> Option<&[u32]> {
     if tokens.len() < page_size {
         return None;
     }
-    Some(tokens[..page_size].to_vec())
+    Some(&tokens[..page_size])
+}
+
+/// The whole first page of `tokens`, or `None` when no whole page is left.
+fn first_page(tokens: &[u32], page_size: usize) -> Option<Vec<u32>> {
+    first_page_slice(tokens, page_size).map(<[u32]>::to_vec)
 }
 
 /// How many leading tokens two runs agree on.

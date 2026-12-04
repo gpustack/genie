@@ -832,7 +832,7 @@ mod tests {
     }
 
     #[test]
-    fn the_rescale_is_exactly_one_over_two_hundred_and_fifty_five() {
+    fn rescale_is_exactly_1_over_255() {
         assert_eq!(RESCALE, 1.0 / 255.0);
         let scaled = rescale_to_unit(&[0, 1, 128, 255]);
         assert_eq!(scaled[0], 0.0);

@@ -29,6 +29,10 @@ use blocks::{
     plan_moe_residency, ExpertResidencyPolicy, LayerExpertSpec, MoeCacheError, MoeLayerCache,
     UmaResidencyInputs, UmaResidencyPlan,
 };
+pub use blocks::{
+    ExpertHotsetProfile, ExpertHotsetTracker, LayerHotset, EXPERT_HOTSET_FILENAME,
+    EXPERT_HOTSET_SAVE_INTERVAL, EXPERT_HOTSET_VERSION, MIN_EXPERT_HOTSET_TOKENS,
+};
 use metal::dflash::{TOP_K_CHUNK_STAGE1_KERNEL, TOP_K_CHUNK_STAGE2_KERNEL, TOP_K_POOL_KERNEL};
 #[cfg(all(test, feature = "device-tests"))]
 use metal::io::PreadTransport;
@@ -258,6 +262,10 @@ pub struct Hy4OpenOptions<'a> {
     pub extra_kernels: &'a [&'static str],
     /// Whether to compute the deterministic SHA-256 `weight_identity`.
     pub compute_identity: bool,
+    /// Disable asynchronous CPU/GPU/Engram overlap (`--no-async-schedule` /
+    /// `GENIE_NO_ASYNC_SCHEDULE=1`): fetch Engram rows synchronously on demand
+    /// and skip non-blocking mid-forward command-buffer splits.
+    pub disable_async_schedule: bool,
     #[cfg(all(test, feature = "device-tests"))]
     pub(crate) force_pread_transport: bool,
 }
@@ -274,6 +282,7 @@ impl Default for Hy4OpenOptions<'_> {
             activation_format: ActivationFormat::Auto,
             extra_kernels: &[],
             compute_identity: false,
+            disable_async_schedule: false,
             #[cfg(all(test, feature = "device-tests"))]
             force_pread_transport: false,
         }
@@ -331,6 +340,12 @@ impl<'a> Hy4OpenOptions<'a> {
     /// Supply extra Metal kernel names to compile onto the device at open time.
     pub const fn with_extra_kernels(mut self, extra_kernels: &'a [&'static str]) -> Self {
         self.extra_kernels = extra_kernels;
+        self
+    }
+
+    /// Disable asynchronous CPU/GPU/Engram overlap (`--no-async-schedule`).
+    pub const fn with_disable_async_schedule(mut self, disable_async_schedule: bool) -> Self {
+        self.disable_async_schedule = disable_async_schedule;
         self
     }
 }
@@ -2319,7 +2334,7 @@ struct PreparedEngramModuleBatch {
 struct Hy4EngramRuntime {
     hasher: EngramHasher,
     store: Arc<EngramStore>,
-    prefetcher: EngramPrefetcher,
+    prefetcher: Option<EngramPrefetcher>,
     resolved_layers: Vec<usize>,
     vision_special: Hy4VisionSpecialTokens,
     raw_bf16_scratch: Vec<u8>,
@@ -2332,6 +2347,7 @@ impl Hy4EngramRuntime {
         lookup_meta: &TensorMeta,
         resolved_layers: Vec<usize>,
         store: Arc<EngramStore>,
+        disable_async_schedule: bool,
     ) -> Result<Self, Hy4ModelError> {
         let tc = &config.text;
         let mut token_map = weights.read_i32(lookup_meta)?;
@@ -2380,7 +2396,8 @@ impl Hy4EngramRuntime {
         }
 
         let hasher = EngramHasher::new(token_map, pad_id, heads_per_ngram, modules)?;
-        let prefetcher = EngramPrefetcher::new(Arc::clone(&store), 8);
+        let prefetcher =
+            (!disable_async_schedule).then(|| EngramPrefetcher::new(Arc::clone(&store), 8));
         Ok(Self {
             hasher,
             store,
@@ -2389,6 +2406,24 @@ impl Hy4EngramRuntime {
             vision_special: Hy4VisionSpecialTokens::from_config(config),
             raw_bf16_scratch: Vec::new(),
         })
+    }
+
+    fn set_disable_async_schedule(&mut self, disable: bool) {
+        if disable {
+            self.prefetcher = None;
+        } else if self.prefetcher.is_none() {
+            self.prefetcher = Some(EngramPrefetcher::new(Arc::clone(&self.store), 8));
+        }
+    }
+
+    fn maybe_prefetch_ticket(
+        &self,
+        resolved_layer_idx: usize,
+        row_ids: &[u64],
+    ) -> Option<EngramPrefetchTicket> {
+        self.prefetcher
+            .as_ref()
+            .and_then(|p| p.prefetch_rows_ticket(resolved_layer_idx, row_ids).ok())
     }
 
     fn mask_vision_i32_tokens(
@@ -2426,10 +2461,7 @@ impl Hy4EngramRuntime {
                 &mut valid_u8,
             )?;
             self.mask_vision_i32_tokens(&mut valid_u8, num_heads, &full_tokens[start..end])?;
-            let prefetch_ticket = self
-                .prefetcher
-                .prefetch_rows_ticket(resolved_layer_idx, &row_ids)
-                .ok();
+            let prefetch_ticket = self.maybe_prefetch_ticket(resolved_layer_idx, &row_ids);
             batches.push(PreparedEngramModuleBatch {
                 resolved_layer_idx,
                 row_ids,
@@ -2462,10 +2494,7 @@ impl Hy4EngramRuntime {
                     .hash_tokens(mod_idx, &mini_seq, 2, 3, r_slice, v_slice)?;
                 self.mask_vision_i32_tokens(v_slice, num_heads, &mini_seq[2..3])?;
             }
-            let prefetch_ticket = self
-                .prefetcher
-                .prefetch_rows_ticket(resolved_layer_idx, &row_ids)
-                .ok();
+            let prefetch_ticket = self.maybe_prefetch_ticket(resolved_layer_idx, &row_ids);
             batches.push(PreparedEngramModuleBatch {
                 resolved_layer_idx,
                 row_ids,
@@ -2506,10 +2535,7 @@ impl Hy4EngramRuntime {
                 tree_tokens,
                 &self.vision_special,
             )?;
-            let prefetch_ticket = self
-                .prefetcher
-                .prefetch_rows_ticket(resolved_layer_idx, &row_ids)
-                .ok();
+            let prefetch_ticket = self.maybe_prefetch_ticket(resolved_layer_idx, &row_ids);
             batches.push(PreparedEngramModuleBatch {
                 resolved_layer_idx,
                 row_ids,
@@ -2554,10 +2580,7 @@ impl Hy4EngramRuntime {
                 )?;
                 row_off += count;
             }
-            let prefetch_ticket = self
-                .prefetcher
-                .prefetch_rows_ticket(resolved_layer_idx, &row_ids)
-                .ok();
+            let prefetch_ticket = self.maybe_prefetch_ticket(resolved_layer_idx, &row_ids);
             batches.push(PreparedEngramModuleBatch {
                 resolved_layer_idx,
                 row_ids,
@@ -2751,6 +2774,24 @@ fn slot_precision_for_layer(idx: &LayerExpertDiskIndex) -> Result<MoeSlotPrecisi
             intermediate_size,
         )?),
     }
+}
+
+fn expert_primary_disk_offset(
+    layer_meta: &LayerExpertDiskIndex,
+    expert_id: usize,
+) -> (usize, u64, usize) {
+    let span_key = |sp: ExpertWeightSpans| match sp {
+        ExpertWeightSpans::Affine { packed, .. } => (packed.shard_index, packed.file_offset),
+        ExpertWeightSpans::Bf16 { weight } | ExpertWeightSpans::F32 { weight } => {
+            (weight.shard_index, weight.file_offset)
+        }
+    };
+    let (shard_idx, file_offset) = match layer_meta.expert_w13(expert_id) {
+        Ok(ExpertW13Spans::Fused(sp)) => span_key(sp),
+        Ok(ExpertW13Spans::Split { gate, .. }) => span_key(gate),
+        Err(_) => (usize::MAX, u64::MAX),
+    };
+    (shard_idx, file_offset, expert_id)
 }
 
 fn push_span_op<'a>(
@@ -3224,8 +3265,186 @@ impl Dfly2TargetCapture {
     }
 }
 
+const HY4_CHECKPOINT_MAGIC: &[u8; 8] = b"HY4CKPT\0";
+const HY4_CHECKPOINT_FORMAT_VERSION: u16 = 1;
+const MAX_HY4_CHECKPOINT_BYTES: usize = 16 * 1024 * 1024 * 1024;
+const MAX_HY4_CHECKPOINT_TOKENS: usize = 1_048_576;
+const MAX_HY4_CHECKPOINT_LAYERS: usize = 1_024;
+const CHECKPOINT_LAYER_TAG_SWA: u8 = 0;
+const CHECKPOINT_LAYER_TAG_DSA: u8 = 1;
+
+/// Why a serialized [`Hy4Checkpoint`] payload could not be decoded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Hy4CheckpointCodecError {
+    /// Leading magic header did not match `HY4CKPT\0`.
+    InvalidMagic,
+    /// Format version is not supported by this build.
+    UnsupportedVersion {
+        /// Version number stored in the header.
+        found: u16,
+    },
+    /// Input ended before a declared header or tensor slice finished.
+    Truncated,
+    /// Unconsumed trailing bytes remained after the last layer record.
+    TrailingBytes {
+        /// Number of unexpected trailing bytes.
+        trailing_bytes: usize,
+    },
+    /// Declared or recomputed payload size exceeded [`MAX_HY4_CHECKPOINT_BYTES`].
+    OversizedPayload {
+        /// Byte count encountered.
+        payload_bytes: u64,
+        /// Maximum permitted byte count.
+        max_bytes: u64,
+    },
+    /// Sequence position exceeded [`MAX_HY4_CHECKPOINT_TOKENS`].
+    OversizedPosition {
+        /// Token position stored in the header.
+        pos_tokens: u64,
+        /// Maximum permitted token position.
+        max_tokens: usize,
+    },
+    /// Layer count was zero or exceeded [`MAX_HY4_CHECKPOINT_LAYERS`].
+    InvalidLayerCount {
+        /// Layer count stored in the header.
+        layer_count: usize,
+        /// Maximum permitted layer count.
+        max_layers: usize,
+    },
+    /// Encountered an unknown `CheckpointLayerData` variant tag.
+    UnknownLayerTag {
+        /// Zero-based layer index.
+        layer_index: usize,
+        /// Unrecognized tag byte.
+        tag: u8,
+    },
+    /// Recomputed host-RAM `byte_len` disagreed with the header's declared `byte_len`.
+    ByteLenMismatch {
+        /// Byte length declared in the header.
+        declared_bytes: u64,
+        /// Byte length recomputed from decoded fields.
+        recomputed_bytes: usize,
+    },
+    /// Structural invariant between `pos`, history, MRoPE, or layer tensor lengths failed.
+    InconsistentPayload(String),
+}
+
+impl fmt::Display for Hy4CheckpointCodecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidMagic => f.write_str("invalid Hy4Checkpoint magic header"),
+            Self::UnsupportedVersion { found } => write!(
+                f,
+                "unsupported Hy4Checkpoint format version {found} (expected {HY4_CHECKPOINT_FORMAT_VERSION})"
+            ),
+            Self::Truncated => f.write_str("truncated Hy4Checkpoint binary payload"),
+            Self::TrailingBytes { trailing_bytes } => write!(
+                f,
+                "Hy4Checkpoint payload has {trailing_bytes} unexpected trailing bytes"
+            ),
+            Self::OversizedPayload {
+                payload_bytes,
+                max_bytes,
+            } => write!(
+                f,
+                "Hy4Checkpoint payload of {payload_bytes} bytes exceeds limit of {max_bytes} bytes"
+            ),
+            Self::OversizedPosition {
+                pos_tokens,
+                max_tokens,
+            } => write!(
+                f,
+                "Hy4Checkpoint position {pos_tokens} exceeds limit of {max_tokens} tokens"
+            ),
+            Self::InvalidLayerCount {
+                layer_count,
+                max_layers,
+            } => write!(
+                f,
+                "invalid Hy4Checkpoint layer count {layer_count} (expected 1..={max_layers})"
+            ),
+            Self::UnknownLayerTag { layer_index, tag } => write!(
+                f,
+                "unknown Hy4Checkpoint layer tag 0x{tag:02x} at layer {layer_index}"
+            ),
+            Self::ByteLenMismatch {
+                declared_bytes,
+                recomputed_bytes,
+            } => write!(
+                f,
+                "Hy4Checkpoint byte_len mismatch: header declared {declared_bytes}, recomputed {recomputed_bytes}"
+            ),
+            Self::InconsistentPayload(reason) => {
+                write!(f, "inconsistent Hy4Checkpoint payload: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Hy4CheckpointCodecError {}
+
+struct CheckpointCursor<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> CheckpointCursor<'a> {
+    const fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, at: 0 }
+    }
+
+    const fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.at)
+    }
+
+    fn take(&mut self, count: usize) -> Result<&'a [u8], Hy4CheckpointCodecError> {
+        let end = self
+            .at
+            .checked_add(count)
+            .filter(|&end| end <= self.bytes.len())
+            .ok_or(Hy4CheckpointCodecError::Truncated)?;
+        let slice = &self.bytes[self.at..end];
+        self.at = end;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, Hy4CheckpointCodecError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn read_u16(&mut self) -> Result<u16, Hy4CheckpointCodecError> {
+        let b = self.take(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn read_u32(&mut self) -> Result<u32, Hy4CheckpointCodecError> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_i32(&mut self) -> Result<i32, Hy4CheckpointCodecError> {
+        let b = self.take(4)?;
+        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, Hy4CheckpointCodecError> {
+        let b = self.take(8)?;
+        let mut arr = [0u8; 8];
+        arr.copy_from_slice(b);
+        Ok(u64::from_le_bytes(arr))
+    }
+
+    fn read_len(&mut self) -> Result<usize, Hy4CheckpointCodecError> {
+        let raw = self.read_u64()?;
+        usize::try_from(raw).map_err(|_| Hy4CheckpointCodecError::OversizedPayload {
+            payload_bytes: raw,
+            max_bytes: MAX_HY4_CHECKPOINT_BYTES as u64,
+        })
+    }
+}
+
 /// Host-RAM prefix-cache checkpoint of a [`Hy4Session`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hy4Checkpoint {
     pos: usize,
     rope_delta: i32,
@@ -3235,7 +3454,7 @@ pub struct Hy4Checkpoint {
     byte_len: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum CheckpointLayerData {
     Swa {
         start_pos: usize,
@@ -3259,14 +3478,343 @@ impl Hy4Checkpoint {
         self.rope_delta
     }
 
+    /// Captured 3D `(t, h, w)` MRoPE positions `0..pos` (or empty when unpopulated).
+    pub fn mrope_positions(&self) -> &[[i32; 3]] {
+        &self.mrope_positions
+    }
+
     /// Committed token IDs `0..pos`.
     pub fn token_history(&self) -> &[i32] {
         &self.token_history
     }
 
+    /// Number of per-layer KV/IndexPool records captured in this checkpoint.
+    pub fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
     /// Exact host-RAM payload footprint in bytes.
     pub const fn byte_len(&self) -> usize {
         self.byte_len
+    }
+
+    /// Serialize this checkpoint into a self-describing versioned little-endian byte buffer.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let header_overhead = 8 + 2 + 8 + 8 + 4 + 8 + 8 + 4 + self.layers.len().saturating_mul(25);
+        let mut out = Vec::with_capacity(self.byte_len.saturating_add(header_overhead));
+        out.extend_from_slice(HY4_CHECKPOINT_MAGIC);
+        out.extend_from_slice(&HY4_CHECKPOINT_FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&(self.byte_len as u64).to_le_bytes());
+        out.extend_from_slice(&(self.pos as u64).to_le_bytes());
+        out.extend_from_slice(&self.rope_delta.to_le_bytes());
+
+        out.extend_from_slice(&(self.mrope_positions.len() as u64).to_le_bytes());
+        for &[t, h, w] in &self.mrope_positions {
+            out.extend_from_slice(&t.to_le_bytes());
+            out.extend_from_slice(&h.to_le_bytes());
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+
+        out.extend_from_slice(&(self.token_history.len() as u64).to_le_bytes());
+        for &tok in &self.token_history {
+            out.extend_from_slice(&tok.to_le_bytes());
+        }
+
+        out.extend_from_slice(&(self.layers.len() as u32).to_le_bytes());
+        for layer in &self.layers {
+            match layer {
+                CheckpointLayerData::Swa {
+                    start_pos,
+                    window_rows_f16,
+                } => {
+                    out.push(CHECKPOINT_LAYER_TAG_SWA);
+                    out.extend_from_slice(&(*start_pos as u64).to_le_bytes());
+                    out.extend_from_slice(&(window_rows_f16.len() as u64).to_le_bytes());
+                    out.extend_from_slice(window_rows_f16);
+                }
+                CheckpointLayerData::Dsa {
+                    kv_f16,
+                    ivg_f16,
+                    pooled_f16,
+                } => {
+                    out.push(CHECKPOINT_LAYER_TAG_DSA);
+                    out.extend_from_slice(&(kv_f16.len() as u64).to_le_bytes());
+                    out.extend_from_slice(kv_f16);
+                    out.extend_from_slice(&(ivg_f16.len() as u64).to_le_bytes());
+                    out.extend_from_slice(ivg_f16);
+                    out.extend_from_slice(&(pooled_f16.len() as u64).to_le_bytes());
+                    out.extend_from_slice(pooled_f16);
+                }
+            }
+        }
+        out
+    }
+
+    /// Decode and strictly validate a serialized [`Hy4Checkpoint`] binary payload.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Hy4CheckpointCodecError> {
+        if bytes.len() > MAX_HY4_CHECKPOINT_BYTES {
+            return Err(Hy4CheckpointCodecError::OversizedPayload {
+                payload_bytes: bytes.len() as u64,
+                max_bytes: MAX_HY4_CHECKPOINT_BYTES as u64,
+            });
+        }
+        let mut cursor = CheckpointCursor::new(bytes);
+        let magic = cursor.take(8)?;
+        if magic != HY4_CHECKPOINT_MAGIC {
+            return Err(Hy4CheckpointCodecError::InvalidMagic);
+        }
+        let version = cursor.read_u16()?;
+        if version != HY4_CHECKPOINT_FORMAT_VERSION {
+            return Err(Hy4CheckpointCodecError::UnsupportedVersion { found: version });
+        }
+
+        let declared_bytes = cursor.read_u64()?;
+        if declared_bytes > MAX_HY4_CHECKPOINT_BYTES as u64 {
+            return Err(Hy4CheckpointCodecError::OversizedPayload {
+                payload_bytes: declared_bytes,
+                max_bytes: MAX_HY4_CHECKPOINT_BYTES as u64,
+            });
+        }
+
+        let raw_pos = cursor.read_u64()?;
+        let pos = usize::try_from(raw_pos)
+            .ok()
+            .filter(|&p| p <= MAX_HY4_CHECKPOINT_TOKENS)
+            .ok_or(Hy4CheckpointCodecError::OversizedPosition {
+                pos_tokens: raw_pos,
+                max_tokens: MAX_HY4_CHECKPOINT_TOKENS,
+            })?;
+        let rope_delta = cursor.read_i32()?;
+
+        let mrope_count = cursor.read_len()?;
+        let mrope_wire_bytes = mrope_count.checked_mul(size_of::<[i32; 3]>()).ok_or(
+            Hy4CheckpointCodecError::OversizedPayload {
+                payload_bytes: u64::MAX,
+                max_bytes: MAX_HY4_CHECKPOINT_BYTES as u64,
+            },
+        )?;
+        let mrope_raw = cursor.take(mrope_wire_bytes)?;
+        if mrope_count != 0 && mrope_count != pos {
+            return Err(Hy4CheckpointCodecError::InconsistentPayload(format!(
+                "mrope_positions length ({mrope_count}) must be 0 or pos ({pos})"
+            )));
+        }
+        let mut mrope_positions = Vec::with_capacity(mrope_count);
+        for triple in mrope_raw.as_chunks::<12>().0 {
+            let t = i32::from_le_bytes([triple[0], triple[1], triple[2], triple[3]]);
+            let h = i32::from_le_bytes([triple[4], triple[5], triple[6], triple[7]]);
+            let w = i32::from_le_bytes([triple[8], triple[9], triple[10], triple[11]]);
+            mrope_positions.push([t, h, w]);
+        }
+
+        let history_count = cursor.read_len()?;
+        let history_wire_bytes = history_count.checked_mul(size_of::<i32>()).ok_or(
+            Hy4CheckpointCodecError::OversizedPayload {
+                payload_bytes: u64::MAX,
+                max_bytes: MAX_HY4_CHECKPOINT_BYTES as u64,
+            },
+        )?;
+        let history_raw = cursor.take(history_wire_bytes)?;
+        if history_count != pos {
+            return Err(Hy4CheckpointCodecError::InconsistentPayload(format!(
+                "token_history length ({history_count}) disagrees with pos ({pos})"
+            )));
+        }
+        let mut token_history = Vec::with_capacity(history_count);
+        for chunk in history_raw.as_chunks::<4>().0 {
+            token_history.push(i32::from_le_bytes(*chunk));
+        }
+
+        let layer_count = cursor.read_u32()? as usize;
+        if layer_count == 0 || layer_count > MAX_HY4_CHECKPOINT_LAYERS {
+            return Err(Hy4CheckpointCodecError::InvalidLayerCount {
+                layer_count,
+                max_layers: MAX_HY4_CHECKPOINT_LAYERS,
+            });
+        }
+        if cursor.remaining() < layer_count {
+            return Err(Hy4CheckpointCodecError::Truncated);
+        }
+
+        let mut recomputed_bytes = history_wire_bytes.checked_add(mrope_wire_bytes).ok_or(
+            Hy4CheckpointCodecError::OversizedPayload {
+                payload_bytes: u64::MAX,
+                max_bytes: MAX_HY4_CHECKPOINT_BYTES as u64,
+            },
+        )?;
+        let mut expected_kv_row_bytes: Option<usize> = None;
+        let mut layers = Vec::with_capacity(layer_count);
+
+        for layer_index in 0..layer_count {
+            let tag = cursor.read_u8()?;
+            match tag {
+                CHECKPOINT_LAYER_TAG_SWA => {
+                    let start_pos = cursor.read_len()?;
+                    let window_bytes_len = cursor.read_len()?;
+                    let window_slice = cursor.take(window_bytes_len)?;
+                    if start_pos > pos {
+                        return Err(Hy4CheckpointCodecError::InconsistentPayload(format!(
+                            "SWA layer {layer_index} start_pos ({start_pos}) exceeds pos ({pos})"
+                        )));
+                    }
+                    let keep = pos - start_pos;
+                    if keep == 0 {
+                        if window_bytes_len != 0 {
+                            return Err(Hy4CheckpointCodecError::InconsistentPayload(format!(
+                                "SWA layer {layer_index} has keep=0 but {window_bytes_len} window bytes"
+                            )));
+                        }
+                    } else {
+                        let min_stride = keep.checked_mul(size_of::<u16>()).ok_or(
+                            Hy4CheckpointCodecError::OversizedPayload {
+                                payload_bytes: u64::MAX,
+                                max_bytes: MAX_HY4_CHECKPOINT_BYTES as u64,
+                            },
+                        )?;
+                        if window_bytes_len == 0 || !window_bytes_len.is_multiple_of(min_stride) {
+                            return Err(Hy4CheckpointCodecError::InconsistentPayload(format!(
+                                "SWA layer {layer_index} window bytes ({window_bytes_len}) is not a positive f16 row multiple of keep ({keep})"
+                            )));
+                        }
+                        let row_bytes = window_bytes_len / keep;
+                        if let Some(prev) = expected_kv_row_bytes {
+                            if prev != row_bytes {
+                                return Err(Hy4CheckpointCodecError::InconsistentPayload(format!(
+                                    "layer {layer_index} kv_row_bytes ({row_bytes}) disagrees with earlier layer ({prev})"
+                                )));
+                            }
+                        } else {
+                            expected_kv_row_bytes = Some(row_bytes);
+                        }
+                    }
+                    recomputed_bytes = recomputed_bytes
+                        .checked_add(window_bytes_len)
+                        .filter(|&sum| sum <= MAX_HY4_CHECKPOINT_BYTES)
+                        .ok_or(Hy4CheckpointCodecError::OversizedPayload {
+                            payload_bytes: (recomputed_bytes as u64)
+                                .saturating_add(window_bytes_len as u64),
+                            max_bytes: MAX_HY4_CHECKPOINT_BYTES as u64,
+                        })?;
+                    layers.push(CheckpointLayerData::Swa {
+                        start_pos,
+                        window_rows_f16: window_slice.to_vec(),
+                    });
+                }
+                CHECKPOINT_LAYER_TAG_DSA => {
+                    let kv_bytes_len = cursor.read_len()?;
+                    let kv_slice = cursor.take(kv_bytes_len)?;
+                    let ivg_bytes_len = cursor.read_len()?;
+                    let ivg_slice = cursor.take(ivg_bytes_len)?;
+                    let pooled_bytes_len = cursor.read_len()?;
+                    let pooled_slice = cursor.take(pooled_bytes_len)?;
+
+                    if pos == 0 {
+                        if kv_bytes_len != 0 || ivg_bytes_len != 0 || pooled_bytes_len != 0 {
+                            return Err(Hy4CheckpointCodecError::InconsistentPayload(format!(
+                                "DSA layer {layer_index} has pos=0 but non-empty KV/indexer slices"
+                            )));
+                        }
+                    } else {
+                        let min_stride = pos.checked_mul(size_of::<u16>()).ok_or(
+                            Hy4CheckpointCodecError::OversizedPayload {
+                                payload_bytes: u64::MAX,
+                                max_bytes: MAX_HY4_CHECKPOINT_BYTES as u64,
+                            },
+                        )?;
+                        if kv_bytes_len == 0 || !kv_bytes_len.is_multiple_of(min_stride) {
+                            return Err(Hy4CheckpointCodecError::InconsistentPayload(format!(
+                                "DSA layer {layer_index} kv_f16 ({kv_bytes_len} bytes) is not a positive f16 row multiple of pos ({pos})"
+                            )));
+                        }
+                        let row_bytes = kv_bytes_len / pos;
+                        if let Some(prev) = expected_kv_row_bytes {
+                            if prev != row_bytes {
+                                return Err(Hy4CheckpointCodecError::InconsistentPayload(format!(
+                                    "layer {layer_index} kv_row_bytes ({row_bytes}) disagrees with earlier layer ({prev})"
+                                )));
+                            }
+                        } else {
+                            expected_kv_row_bytes = Some(row_bytes);
+                        }
+
+                        if ivg_bytes_len == 0 {
+                            if pooled_bytes_len != 0 {
+                                return Err(Hy4CheckpointCodecError::InconsistentPayload(format!(
+                                    "DSA layer {layer_index} has empty ivg_f16 but {pooled_bytes_len} bytes of pooled_f16"
+                                )));
+                            }
+                        } else {
+                            let expected_ivg = pos
+                                .checked_mul(DSA_IVG_ROW_DIM * size_of::<u16>())
+                                .ok_or(Hy4CheckpointCodecError::OversizedPayload {
+                                    payload_bytes: u64::MAX,
+                                    max_bytes: MAX_HY4_CHECKPOINT_BYTES as u64,
+                                })?;
+                            let expected_pooled = (pos / DSA_POOL_RATIO)
+                                .checked_mul(DSA_IDX_DIM * size_of::<u16>())
+                                .ok_or(Hy4CheckpointCodecError::OversizedPayload {
+                                    payload_bytes: u64::MAX,
+                                    max_bytes: MAX_HY4_CHECKPOINT_BYTES as u64,
+                                })?;
+                            if ivg_bytes_len != expected_ivg || pooled_bytes_len != expected_pooled
+                            {
+                                return Err(Hy4CheckpointCodecError::InconsistentPayload(format!(
+                                    "DSA layer {layer_index} indexer byte lengths (ivg={ivg_bytes_len}, pooled={pooled_bytes_len}) disagree with expected (ivg={expected_ivg}, pooled={expected_pooled}) for pos={pos}"
+                                )));
+                            }
+                        }
+                    }
+
+                    let layer_total = kv_bytes_len
+                        .checked_add(ivg_bytes_len)
+                        .and_then(|v| v.checked_add(pooled_bytes_len))
+                        .ok_or(Hy4CheckpointCodecError::OversizedPayload {
+                            payload_bytes: u64::MAX,
+                            max_bytes: MAX_HY4_CHECKPOINT_BYTES as u64,
+                        })?;
+                    recomputed_bytes = recomputed_bytes
+                        .checked_add(layer_total)
+                        .filter(|&sum| sum <= MAX_HY4_CHECKPOINT_BYTES)
+                        .ok_or(Hy4CheckpointCodecError::OversizedPayload {
+                            payload_bytes: (recomputed_bytes as u64)
+                                .saturating_add(layer_total as u64),
+                            max_bytes: MAX_HY4_CHECKPOINT_BYTES as u64,
+                        })?;
+                    layers.push(CheckpointLayerData::Dsa {
+                        kv_f16: kv_slice.to_vec(),
+                        ivg_f16: ivg_slice.to_vec(),
+                        pooled_f16: pooled_slice.to_vec(),
+                    });
+                }
+                other => {
+                    return Err(Hy4CheckpointCodecError::UnknownLayerTag {
+                        layer_index,
+                        tag: other,
+                    });
+                }
+            }
+        }
+
+        if cursor.remaining() != 0 {
+            return Err(Hy4CheckpointCodecError::TrailingBytes {
+                trailing_bytes: cursor.remaining(),
+            });
+        }
+        if declared_bytes != recomputed_bytes as u64 {
+            return Err(Hy4CheckpointCodecError::ByteLenMismatch {
+                declared_bytes,
+                recomputed_bytes,
+            });
+        }
+
+        Ok(Self {
+            pos,
+            rope_delta,
+            mrope_positions,
+            token_history,
+            layers,
+            byte_len: recomputed_bytes,
+        })
     }
 }
 
@@ -3578,6 +4126,22 @@ impl Hy4Session {
                 limit: self.max_context_tokens,
             });
         }
+        if checkpoint.token_history.len() != checkpoint.pos {
+            return Err(Hy4ModelError::InvalidState(format!(
+                "checkpoint token_history length ({}) disagrees with pos ({})",
+                checkpoint.token_history.len(),
+                checkpoint.pos
+            )));
+        }
+        if !checkpoint.mrope_positions.is_empty()
+            && checkpoint.mrope_positions.len() != checkpoint.pos
+        {
+            return Err(Hy4ModelError::InvalidState(format!(
+                "checkpoint mrope_positions length ({}) disagrees with pos ({})",
+                checkpoint.mrope_positions.len(),
+                checkpoint.pos
+            )));
+        }
         if checkpoint.layers.len() != self.layers.len() {
             return Err(Hy4ModelError::InvalidState(format!(
                 "checkpoint layer count ({}) disagrees with session ({})",
@@ -3585,6 +4149,78 @@ impl Hy4Session {
                 self.layers.len()
             )));
         }
+        // Validate every layer's shape and byte length before writing any GPU buffer so
+        // a mismatched checkpoint never leaves the session partially overwritten.
+        for (dst, src) in self.layers.iter().zip(checkpoint.layers.iter()) {
+            match (dst, src) {
+                (
+                    SessionLayerCache::Swa { kv_row_dim, .. },
+                    CheckpointLayerData::Swa {
+                        start_pos,
+                        window_rows_f16,
+                    },
+                ) => {
+                    if *start_pos > checkpoint.pos {
+                        return Err(Hy4ModelError::InvalidState(
+                            "corrupt SWA checkpoint start_pos".to_string(),
+                        ));
+                    }
+                    let row_bytes = *kv_row_dim * 2;
+                    let count = checkpoint.pos - *start_pos;
+                    if window_rows_f16.len() != count * row_bytes {
+                        return Err(Hy4ModelError::InvalidState(
+                            "corrupt SWA checkpoint byte length".to_string(),
+                        ));
+                    }
+                }
+                (
+                    SessionLayerCache::Dsa {
+                        ivg_cache,
+                        pooled_cache,
+                        kv_row_dim,
+                        ..
+                    },
+                    CheckpointLayerData::Dsa {
+                        kv_f16,
+                        ivg_f16,
+                        pooled_f16,
+                    },
+                ) => {
+                    let expected_kv = checkpoint.pos * *kv_row_dim * 2;
+                    if kv_f16.len() != expected_kv {
+                        return Err(Hy4ModelError::InvalidState(
+                            "corrupt DSA checkpoint KV byte length".to_string(),
+                        ));
+                    }
+                    let expected_ivg = if ivg_cache.is_some() {
+                        checkpoint.pos * DSA_IVG_ROW_DIM * 2
+                    } else {
+                        0
+                    };
+                    if ivg_f16.len() != expected_ivg {
+                        return Err(Hy4ModelError::InvalidState(
+                            "corrupt DSA checkpoint IVG byte length".to_string(),
+                        ));
+                    }
+                    let expected_pooled = if pooled_cache.is_some() {
+                        (checkpoint.pos / DSA_POOL_RATIO) * DSA_IDX_DIM * 2
+                    } else {
+                        0
+                    };
+                    if pooled_f16.len() != expected_pooled {
+                        return Err(Hy4ModelError::InvalidState(
+                            "corrupt DSA checkpoint pooled byte length".to_string(),
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(Hy4ModelError::InvalidState(
+                        "checkpoint attention layer kind mismatch".to_string(),
+                    ));
+                }
+            }
+        }
+
         for (dst, src) in self.layers.iter_mut().zip(checkpoint.layers.iter()) {
             match (dst, src) {
                 (
@@ -3600,12 +4236,7 @@ impl Hy4Session {
                     },
                 ) => {
                     let row_bytes = *kv_row_dim * 2;
-                    let count = checkpoint.pos.saturating_sub(*start_pos);
-                    if window_rows_f16.len() != count * row_bytes {
-                        return Err(Hy4ModelError::InvalidState(
-                            "corrupt SWA checkpoint byte length".to_string(),
-                        ));
-                    }
+                    let count = checkpoint.pos - *start_pos;
                     for i in 0..count {
                         let slot = (*start_pos + i) % *ring_capacity;
                         kv_ring.write_range(
@@ -3641,11 +4272,7 @@ impl Hy4Session {
                         }
                     }
                 }
-                _ => {
-                    return Err(Hy4ModelError::InvalidState(
-                        "checkpoint attention layer kind mismatch".to_string(),
-                    ));
-                }
+                _ => unreachable!("layer kinds validated above"),
             }
         }
         self.pos = checkpoint.pos;
@@ -3719,6 +4346,7 @@ pub struct Hy4FlashModel {
     moe_stream: Option<Hy4MoeStreamState>,
     ws: Hy4ForwardWorkspace,
     resident_weight_bytes: usize,
+    disable_async_schedule: bool,
 }
 
 impl Hy4FlashModel {
@@ -3957,6 +4585,7 @@ impl Hy4FlashModel {
                 lookup_meta,
                 resolved_engram_layers,
                 store,
+                options.disable_async_schedule,
             )?)
         } else {
             None
@@ -4093,7 +4722,25 @@ impl Hy4FlashModel {
             moe_stream,
             ws,
             resident_weight_bytes,
+            disable_async_schedule: options.disable_async_schedule,
         })
+    }
+
+    /// Whether asynchronous CPU/GPU/Engram overlap is disabled (`--no-async-schedule`).
+    pub const fn disable_async_schedule(&self) -> bool {
+        self.disable_async_schedule
+    }
+
+    /// Enable or disable asynchronous CPU/GPU/Engram overlap at runtime.
+    ///
+    /// When `true`, drops any background [`EngramPrefetcher`] threads so Engram
+    /// rows are fetched synchronously on demand and skips non-blocking
+    /// mid-forward command-buffer splits.
+    pub fn set_disable_async_schedule(&mut self, disable: bool) {
+        self.disable_async_schedule = disable;
+        if let Some(rt) = self.engram_rt.as_mut() {
+            rt.set_disable_async_schedule(disable);
+        }
     }
 
     /// Borrow the underlying Metal [`Device`].
@@ -4188,6 +4835,164 @@ impl Hy4FlashModel {
     /// Borrow the planned [`UmaResidencyPlan`].
     pub const fn residency_plan(&self) -> &UmaResidencyPlan {
         &self.residency_plan
+    }
+
+    /// Whether routed MoE experts are streamed on demand through `MoeSlotPool`.
+    pub const fn is_expert_streamed(&self) -> bool {
+        self.moe_stream.is_some()
+    }
+
+    /// Streamed MoE hotset geometry `(num_moe_layers, num_experts)`, or `None`
+    /// when all routed experts are `FullResident`.
+    pub fn expert_hotset_geometry(&self) -> Option<(usize, usize)> {
+        let st = self.moe_stream.as_ref()?;
+        let num_layers = st.caches.len();
+        let num_experts = st.caches.first().map_or(0, MoeLayerCache::num_experts);
+        (num_layers > 0 && num_experts > 0).then_some((num_layers, num_experts))
+    }
+
+    /// Total routed tokens observed across streamed MoE caches, or `0` when `FullResident`.
+    pub fn expert_hotset_routed_tokens(&self) -> u64 {
+        let Some(st) = self.moe_stream.as_ref() else {
+            return 0;
+        };
+        st.caches
+            .iter()
+            .map(MoeLayerCache::routed_tokens)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Export a persisted [`ExpertHotsetProfile`] snapshot when streamed and at
+    /// least `min_tokens` routed tokens have been observed.
+    pub fn export_expert_hotset(
+        &self,
+        weights_digest: &str,
+        min_tokens: u64,
+    ) -> Option<ExpertHotsetProfile> {
+        if !self.is_expert_streamed() || self.expert_hotset_routed_tokens() < min_tokens {
+            return None;
+        }
+        let st = self.moe_stream.as_ref()?;
+        Some(ExpertHotsetProfile::from_caches(weights_digest, &st.caches))
+    }
+
+    /// Prewarm free `Probation` slots in `MoeSlotPool` from a validated
+    /// [`ExpertHotsetProfile`], sorting per-layer reads ascending by safetensors
+    /// shard/file offset for sequential NVMe I/O.
+    ///
+    /// Returns the total number of experts successfully loaded across all layers.
+    /// Returns `0` immediately when `FullResident`. Rolls back any failing layer's
+    /// cache state cleanly so `MoeLayerCache` never references uninitialized GPU slots.
+    pub fn prewarm_expert_hotset(&mut self, profile: &ExpertHotsetProfile) -> usize {
+        let Self {
+            ref device,
+            ref mut moe_stream,
+            ..
+        } = *self;
+        let Some(st) = moe_stream.as_mut() else {
+            return 0;
+        };
+        if profile.version != EXPERT_HOTSET_VERSION || profile.num_layers != st.caches.len() {
+            return 0;
+        }
+        let done = st.pool.fence().completed_epoch();
+        for cache in &mut st.caches {
+            cache.advance_completed_epoch(done);
+        }
+
+        let prev_stats_enabled = st.stats_enabled;
+        st.stats_enabled = false;
+        let mut total_prewarmed = 0usize;
+
+        for layer_hotset in &profile.layers {
+            let pool_layer_idx = layer_hotset.layer;
+            if pool_layer_idx >= st.caches.len() || pool_layer_idx >= st.disk_index.len() {
+                continue;
+            }
+            let num_experts = st.caches[pool_layer_idx].num_experts();
+            let slot_count = st.caches[pool_layer_idx].slot_count();
+
+            let mut candidates: Vec<u32> = Vec::with_capacity(slot_count);
+            for &eid in &layer_hotset.hot_experts {
+                if (eid as usize) >= num_experts || st.caches[pool_layer_idx].slot_of(eid).is_some()
+                {
+                    continue;
+                }
+                candidates.push(eid);
+                if candidates.len() >= slot_count {
+                    break;
+                }
+            }
+            if candidates.is_empty() {
+                continue;
+            }
+
+            let saved_cache = st.caches[pool_layer_idx].clone();
+            let mut claimed: Vec<(u32, u32)> = Vec::with_capacity(candidates.len());
+            // Seed in reverse rank order so the hottest experts hold the newest
+            // Probation timestamps if partial eviction occurs before first hit.
+            for &eid in candidates.iter().rev() {
+                match st.caches[pool_layer_idx].seed_probation(eid) {
+                    Ok(Some(slot)) => claimed.push((eid, slot)),
+                    Ok(None) => {
+                        if st.caches[pool_layer_idx].resident_count() >= slot_count {
+                            break;
+                        }
+                    }
+                    Err(_) => continue,
+                }
+            }
+            if claimed.is_empty() {
+                continue;
+            }
+
+            {
+                let layer_meta = &st.disk_index[pool_layer_idx];
+                claimed
+                    .sort_by_key(|&(eid, _)| expert_primary_disk_offset(layer_meta, eid as usize));
+            }
+
+            let Ok(mut enc) = device.encode_plain() else {
+                st.caches[pool_layer_idx] = saved_cache;
+                break;
+            };
+            let mut split_staging_in_flight = false;
+            let mut last_interleave_epoch = 0u64;
+            let load_res = load_hy4_wave_misses(
+                device,
+                &mut enc,
+                st,
+                pool_layer_idx,
+                &claimed,
+                0,
+                0,
+                &mut split_staging_in_flight,
+                &mut last_interleave_epoch,
+            );
+            let finish_res = enc.finish();
+            match (load_res, finish_res) {
+                (Ok(()), Ok(())) => {
+                    total_prewarmed += claimed.len();
+                }
+                (Err(err), Ok(())) => {
+                    eprintln!(
+                        "genie: warning: expert-hotset prewarm failed on layer {pool_layer_idx} ({err}); rolling back layer slots"
+                    );
+                    st.caches[pool_layer_idx] = saved_cache;
+                }
+                (load_r, Err(gpu_err)) => {
+                    eprintln!(
+                        "genie: warning: expert-hotset prewarm GPU drain failed on layer {pool_layer_idx} (load={load_r:?}, gpu={gpu_err}); rolling back layer slots"
+                    );
+                    st.caches[pool_layer_idx] = saved_cache;
+                    break;
+                }
+            }
+        }
+
+        st.stats_enabled = prev_stats_enabled;
+        total_prewarmed
     }
 
     /// Default per-session maximum context capacity in tokens.
@@ -4762,7 +5567,8 @@ impl Hy4FlashModel {
 
         for l in 0..self.trunk.layers.len() {
             if let Some(eng_mod_idx) = self.trunk.layers[l].engram.as_ref().map(|e| e.module_idx) {
-                if total_rows <= MAX_MOE_INDIRECT_GEMV_TOKENS
+                if !self.disable_async_schedule
+                    && total_rows <= MAX_MOE_INDIRECT_GEMV_TOKENS
                     && self.moe_stream.is_none()
                     && l > 0
                     && eng_mod_idx <= 1
@@ -5041,7 +5847,8 @@ impl Hy4FlashModel {
         for l in 0..self.trunk.layers.len() {
             // 1. Optional Engram at layer start (`layers.{1, 11, 21, 31}`):
             if let Some(eng_mod_idx) = self.trunk.layers[l].engram.as_ref().map(|e| e.module_idx) {
-                if batch <= MAX_MOE_INDIRECT_GEMV_TOKENS
+                if !self.disable_async_schedule
+                    && batch <= MAX_MOE_INDIRECT_GEMV_TOKENS
                     && self.moe_stream.is_none()
                     && l > 0
                     && eng_mod_idx <= 1
@@ -5323,7 +6130,8 @@ impl Hy4FlashModel {
 
         for l in 0..self.trunk.layers.len() {
             if let Some(eng_mod_idx) = self.trunk.layers[l].engram.as_ref().map(|e| e.module_idx) {
-                if num_lanes <= MAX_MOE_INDIRECT_GEMV_TOKENS
+                if !self.disable_async_schedule
+                    && num_lanes <= MAX_MOE_INDIRECT_GEMV_TOKENS
                     && self.moe_stream.is_none()
                     && l > 0
                     && eng_mod_idx <= 1
@@ -7858,8 +8666,9 @@ impl Hy4GpuTrunk {
                 ref topk_scratch,
                 ..
             } = *st;
-            caches[pool_layer_idx].plan_step_waves_with_scan(
+            caches[pool_layer_idx].plan_step_waves_with_tokens(
                 topk_scratch,
+                batch,
                 start_epoch,
                 is_prefill_scan,
             )?
@@ -8656,7 +9465,7 @@ mod tests {
         dot / (na.sqrt() * nb.sqrt()).max(1e-30)
     }
 
-    struct MiniCpuOracle {
+    pub(super) struct MiniCpuOracle {
         cfg: Hy4Config,
         embed: Vec<f32>,
         hc_head_base: Vec<f32>,
@@ -8733,7 +9542,7 @@ mod tests {
     }
 
     impl MiniCpuOracle {
-        fn build_fixture(dir: &Path) -> Self {
+        pub(super) fn build_fixture(dir: &Path) -> Self {
             let _ = std::fs::remove_dir_all(dir);
             std::fs::create_dir_all(dir.join("engrams")).unwrap();
 
@@ -10062,6 +10871,95 @@ mod tests {
                 assert_eq!(greedy_f, greedy_s, "streamed greedy mismatch");
                 tok = greedy_f;
             }
+
+            // 6b. Expert hotset export -> atomic JSON save -> validated reload -> Probation prewarm
+            //     -> 100.0% bit-exact greedy parity vs FullResident (both MetalIO & Pread)!
+            assert!(!model.is_expert_streamed());
+            assert!(model.expert_hotset_geometry().is_none());
+            assert_eq!(model.expert_hotset_routed_tokens(), 0);
+            assert!(model.export_expert_hotset("hy4-digest", 1).is_none());
+
+            assert!(streamed.is_expert_streamed());
+            let (hot_layers, hot_experts) = streamed
+                .expert_hotset_geometry()
+                .expect("streamed hy4 geometry");
+            assert_eq!(hot_layers, 2);
+            assert_eq!(hot_experts, 16);
+            assert_eq!(streamed.expert_hotset_routed_tokens(), seq.len() as u64 + 4);
+            assert!(streamed.export_expert_hotset("hy4-digest", 1000).is_none());
+            let exported = streamed
+                .export_expert_hotset("hy4-digest", 16)
+                .expect("hotset exported");
+            let hotset_path = dir.join(EXPERT_HOTSET_FILENAME);
+            exported.save_atomic(&hotset_path).unwrap();
+            let loaded = ExpertHotsetProfile::load_validated(
+                &hotset_path,
+                "hy4-digest",
+                hot_layers,
+                hot_experts,
+            )
+            .expect("validated hy4 hotset reload");
+
+            let mut pre_opts = Hy4OpenOptions::new()
+                .with_max_context_tokens(128)
+                .with_max_batch_tokens(32)
+                .with_residency_policy(ExpertResidencyPolicy::CappedBytes(cap_bytes));
+            pre_opts.force_pread_transport = force_pread;
+            let mut prewarmed = Hy4FlashModel::open_with_options(&dir, pre_opts).unwrap().0;
+            let loaded_count = prewarmed.prewarm_expert_hotset(&loaded);
+            assert!(
+                loaded_count > 0,
+                "expected prewarmed experts for slots={slots} pread={force_pread}"
+            );
+            {
+                let st = prewarmed.moe_stream.as_ref().unwrap();
+                for cache in &st.caches {
+                    assert_eq!(cache.pinned_slot_count(), 0);
+                    for eid in 0..cache.num_experts() as u32 {
+                        assert!(
+                            !cache.is_protected(eid),
+                            "prewarmed hy4 expert {eid} must start in Probation"
+                        );
+                    }
+                }
+            }
+
+            let mut s_pre = prewarmed.new_session().unwrap();
+            let pre_prefill_logits = prewarmed
+                .forward(&mut s_pre, &seq, Hy4LogitMode::LastToken)
+                .unwrap();
+            assert!(
+                cosine_similarity(&pre_prefill_logits, &insp.last_logits) >= 0.99999,
+                "prewarmed hy4 prefill drifted (slots={slots}, pread={force_pread})"
+            );
+            let mut full_dec2 = model.new_session().unwrap();
+            full_dec2
+                .restore_checkpoint(&s_pre.snapshot_checkpoint())
+                .unwrap();
+            let mut tok2 = 11u32;
+            for _ in 0..4 {
+                let lf = model
+                    .forward(&mut full_dec2, &[tok2], Hy4LogitMode::LastToken)
+                    .unwrap();
+                let lp = prewarmed
+                    .forward(&mut s_pre, &[tok2], Hy4LogitMode::LastToken)
+                    .unwrap();
+                assert!(cosine_similarity(&lf, &lp) >= 0.99999);
+                let greedy_f = lf
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .unwrap()
+                    .0 as u32;
+                let greedy_p = lp
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .unwrap()
+                    .0 as u32;
+                assert_eq!(greedy_f, greedy_p, "prewarmed hy4 greedy mismatch");
+                tok2 = greedy_f;
+            }
         }
 
         // 7. Reject OOV tokens and context overflow cleanly without panicking:
@@ -10681,5 +11579,327 @@ mod stream_staging_tests {
         );
         // Zero split bytes (non-split) returns top_k.
         assert_eq!(split_staging_capacity_experts(0, 16, 512), 16);
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_codec_tests {
+    use super::*;
+
+    fn sample_mixed_checkpoint() -> Hy4Checkpoint {
+        let pos = 18usize;
+        let kv_row_dim = 16usize;
+        let row_bytes = kv_row_dim * 2;
+        let swa_start = 10usize;
+        let swa_keep = pos - swa_start;
+        let swa_window: Vec<u8> = (0..(swa_keep * row_bytes))
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        let dsa_kv: Vec<u8> = (0..(pos * row_bytes))
+            .map(|i| ((i * 17 + 3) & 0xff) as u8)
+            .collect();
+        let dsa_ivg: Vec<u8> = (0..(pos * DSA_IVG_ROW_DIM * 2))
+            .map(|i| ((i * 13 + 11) & 0xff) as u8)
+            .collect();
+        let completed_pools = pos / DSA_POOL_RATIO;
+        let dsa_pooled: Vec<u8> = (0..(completed_pools * DSA_IDX_DIM * 2))
+            .map(|i| ((i * 29 + 5) & 0xff) as u8)
+            .collect();
+
+        let mrope_positions: Vec<[i32; 3]> =
+            (0..pos as i32).map(|p| [p, p * 2 - 3, p + 100]).collect();
+        let token_history: Vec<i32> = (0..pos as i32).map(|p| 1000 + p * 7).collect();
+        let byte_len = token_history.len() * size_of::<i32>()
+            + mrope_positions.len() * size_of::<[i32; 3]>()
+            + swa_window.len()
+            + dsa_kv.len()
+            + dsa_ivg.len()
+            + dsa_pooled.len();
+
+        Hy4Checkpoint {
+            pos,
+            rope_delta: -4,
+            mrope_positions,
+            token_history,
+            layers: vec![
+                CheckpointLayerData::Swa {
+                    start_pos: swa_start,
+                    window_rows_f16: swa_window,
+                },
+                CheckpointLayerData::Dsa {
+                    kv_f16: dsa_kv,
+                    ivg_f16: dsa_ivg,
+                    pooled_f16: dsa_pooled,
+                },
+            ],
+            byte_len,
+        }
+    }
+
+    #[test]
+    fn hy4_checkpoint_binary_roundtrip_preserves_all_fields() {
+        let original = sample_mixed_checkpoint();
+        let encoded = original.to_bytes();
+        let decoded = Hy4Checkpoint::from_bytes(&encoded).expect("valid checkpoint must decode");
+        assert_eq!(decoded, original);
+        assert_eq!(decoded.pos(), 18);
+        assert_eq!(decoded.rope_delta(), -4);
+        assert_eq!(decoded.mrope_positions().len(), 18);
+        assert_eq!(decoded.token_history().len(), 18);
+        assert_eq!(decoded.layer_count(), 2);
+        assert_eq!(decoded.byte_len(), original.byte_len());
+
+        // Also test empty mrope_positions + DSA without compressed indexer (`ivg`/`pooled` empty).
+        let pos = 8usize;
+        let row_bytes = 32usize;
+        let kv_only_dsa = vec![0x5au8; pos * row_bytes];
+        let swa_rows = vec![0xa5u8; 4 * row_bytes];
+        let byte_len = pos * size_of::<i32>() + kv_only_dsa.len() + swa_rows.len();
+        let text_ckpt = Hy4Checkpoint {
+            pos,
+            rope_delta: 0,
+            mrope_positions: Vec::new(),
+            token_history: (0..pos as i32).collect(),
+            layers: vec![
+                CheckpointLayerData::Dsa {
+                    kv_f16: kv_only_dsa,
+                    ivg_f16: Vec::new(),
+                    pooled_f16: Vec::new(),
+                },
+                CheckpointLayerData::Swa {
+                    start_pos: 4,
+                    window_rows_f16: swa_rows,
+                },
+            ],
+            byte_len,
+        };
+        let text_bytes = text_ckpt.to_bytes();
+        assert_eq!(
+            Hy4Checkpoint::from_bytes(&text_bytes).expect("text-only checkpoint roundtrip"),
+            text_ckpt
+        );
+
+        // Zero-position checkpoint roundtrip.
+        let zero_ckpt = Hy4Checkpoint {
+            pos: 0,
+            rope_delta: 0,
+            mrope_positions: Vec::new(),
+            token_history: Vec::new(),
+            layers: vec![
+                CheckpointLayerData::Swa {
+                    start_pos: 0,
+                    window_rows_f16: Vec::new(),
+                },
+                CheckpointLayerData::Dsa {
+                    kv_f16: Vec::new(),
+                    ivg_f16: Vec::new(),
+                    pooled_f16: Vec::new(),
+                },
+            ],
+            byte_len: 0,
+        };
+        assert_eq!(
+            Hy4Checkpoint::from_bytes(&zero_ckpt.to_bytes()).expect("zero-pos roundtrip"),
+            zero_ckpt
+        );
+    }
+
+    #[test]
+    fn hy4_checkpoint_rejects_every_truncated_prefix_and_trailing_bytes() {
+        let ckpt = sample_mixed_checkpoint();
+        let encoded = ckpt.to_bytes();
+        for cut in 0..encoded.len() {
+            assert_eq!(
+                Hy4Checkpoint::from_bytes(&encoded[..cut]),
+                Err(Hy4CheckpointCodecError::Truncated),
+                "prefix of length {cut} / {} must fail with Truncated",
+                encoded.len()
+            );
+        }
+
+        let mut with_trailing = encoded.clone();
+        with_trailing.extend_from_slice(&[0xde, 0xad, 0xbe]);
+        assert_eq!(
+            Hy4Checkpoint::from_bytes(&with_trailing),
+            Err(Hy4CheckpointCodecError::TrailingBytes { trailing_bytes: 3 })
+        );
+    }
+
+    #[test]
+    fn hy4_checkpoint_rejects_corrupted_headers_tags_and_inconsistent_lengths() {
+        let base = sample_mixed_checkpoint();
+        let valid = base.to_bytes();
+
+        // 1. Bad magic.
+        let mut bad_magic = valid.clone();
+        bad_magic[0] ^= 0xff;
+        assert_eq!(
+            Hy4Checkpoint::from_bytes(&bad_magic),
+            Err(Hy4CheckpointCodecError::InvalidMagic)
+        );
+
+        // 2. Unsupported version.
+        let mut bad_ver = valid.clone();
+        bad_ver[8..10].copy_from_slice(&99u16.to_le_bytes());
+        assert_eq!(
+            Hy4Checkpoint::from_bytes(&bad_ver),
+            Err(Hy4CheckpointCodecError::UnsupportedVersion { found: 99 })
+        );
+
+        // 3. Oversized declared byte_len.
+        let mut huge_decl = valid.clone();
+        let over = (MAX_HY4_CHECKPOINT_BYTES as u64) + 1;
+        huge_decl[10..18].copy_from_slice(&over.to_le_bytes());
+        assert_eq!(
+            Hy4Checkpoint::from_bytes(&huge_decl),
+            Err(Hy4CheckpointCodecError::OversizedPayload {
+                payload_bytes: over,
+                max_bytes: MAX_HY4_CHECKPOINT_BYTES as u64,
+            })
+        );
+
+        // 4. Declared byte_len mismatch against recomputed payload.
+        let mut mismatch_decl = valid.clone();
+        mismatch_decl[10..18].copy_from_slice(&(base.byte_len() as u64 + 2).to_le_bytes());
+        assert_eq!(
+            Hy4Checkpoint::from_bytes(&mismatch_decl),
+            Err(Hy4CheckpointCodecError::ByteLenMismatch {
+                declared_bytes: base.byte_len() as u64 + 2,
+                recomputed_bytes: base.byte_len(),
+            })
+        );
+
+        // 5. Oversized position.
+        let mut huge_pos = valid.clone();
+        let bad_pos = (MAX_HY4_CHECKPOINT_TOKENS as u64) + 1;
+        huge_pos[18..26].copy_from_slice(&bad_pos.to_le_bytes());
+        assert_eq!(
+            Hy4Checkpoint::from_bytes(&huge_pos),
+            Err(Hy4CheckpointCodecError::OversizedPosition {
+                pos_tokens: bad_pos,
+                max_tokens: MAX_HY4_CHECKPOINT_TOKENS,
+            })
+        );
+
+        // 6. Huge untrusted mrope_positions count (`u64::MAX`) must fail cleanly without OOM/panic.
+        let mut huge_mrope_cnt = valid.clone();
+        huge_mrope_cnt[30..38].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(Hy4Checkpoint::from_bytes(&huge_mrope_cnt).is_err());
+
+        // 7. Inconsistent mrope_positions count (neither 0 nor pos).
+        let mut bad_mrope = base.clone();
+        bad_mrope.mrope_positions.pop();
+        assert!(matches!(
+            Hy4Checkpoint::from_bytes(&bad_mrope.to_bytes()),
+            Err(Hy4CheckpointCodecError::InconsistentPayload(_))
+        ));
+
+        // 8. Inconsistent token_history count (disagrees with pos).
+        let mut bad_hist = base.clone();
+        bad_hist.token_history.pop();
+        assert!(matches!(
+            Hy4Checkpoint::from_bytes(&bad_hist.to_bytes()),
+            Err(Hy4CheckpointCodecError::InconsistentPayload(_))
+        ));
+
+        // 9. Zero layers and excessive layers.
+        let mut zero_layers = base.clone();
+        zero_layers.layers.clear();
+        assert_eq!(
+            Hy4Checkpoint::from_bytes(&zero_layers.to_bytes()),
+            Err(Hy4CheckpointCodecError::InvalidLayerCount {
+                layer_count: 0,
+                max_layers: MAX_HY4_CHECKPOINT_LAYERS,
+            })
+        );
+
+        // 10. Unknown layer tag.
+        let layer_count_off =
+            30 + 8 + base.mrope_positions.len() * 12 + 8 + base.token_history.len() * 4;
+        let first_tag_off = layer_count_off + 4;
+        let mut bad_tag = valid.clone();
+        bad_tag[first_tag_off] = 0x7f;
+        assert_eq!(
+            Hy4Checkpoint::from_bytes(&bad_tag),
+            Err(Hy4CheckpointCodecError::UnknownLayerTag {
+                layer_index: 0,
+                tag: 0x7f,
+            })
+        );
+
+        // 11. SWA start_pos > pos.
+        let mut bad_swa_start = base.clone();
+        bad_swa_start.layers[0] = CheckpointLayerData::Swa {
+            start_pos: base.pos + 1,
+            window_rows_f16: Vec::new(),
+        };
+        assert!(matches!(
+            Hy4Checkpoint::from_bytes(&bad_swa_start.to_bytes()),
+            Err(Hy4CheckpointCodecError::InconsistentPayload(_))
+        ));
+
+        // 12. Mismatched kv_row_bytes across layers.
+        let mut bad_row_dim = base.clone();
+        if let CheckpointLayerData::Swa {
+            start_pos,
+            window_rows_f16,
+        } = &mut bad_row_dim.layers[0]
+        {
+            let keep = base.pos - *start_pos;
+            window_rows_f16.extend(std::iter::repeat_n(0u8, keep * 2));
+        }
+        assert!(matches!(
+            Hy4Checkpoint::from_bytes(&bad_row_dim.to_bytes()),
+            Err(Hy4CheckpointCodecError::InconsistentPayload(_))
+        ));
+
+        // 13. Bad DSA indexer lengths (wrong ivg length).
+        let mut bad_ivg = base;
+        if let CheckpointLayerData::Dsa { ivg_f16, .. } = &mut bad_ivg.layers[1] {
+            ivg_f16.truncate(ivg_f16.len() - 2);
+        }
+        assert!(matches!(
+            Hy4Checkpoint::from_bytes(&bad_ivg.to_bytes()),
+            Err(Hy4CheckpointCodecError::InconsistentPayload(_))
+        ));
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn gpu_captured_hy4_checkpoint_roundtrips_through_bytes_with_bit_exact_logits() {
+        let dir =
+            std::env::temp_dir().join(format!("genie-hy4-ckpt-codec-gpu-{}", std::process::id()));
+        let _oracle = crate::model::tests::MiniCpuOracle::build_fixture(&dir);
+        let mut model = Hy4FlashModel::open_with_options(
+            &dir,
+            Hy4OpenOptions::new()
+                .with_max_context_tokens(128)
+                .with_max_batch_tokens(16)
+                .with_residency_policy(ExpertResidencyPolicy::ForceResident),
+        )
+        .unwrap()
+        .0;
+
+        let seq: Vec<u32> = (0..24).map(|i| ((i * 7 + 3) % 63) as u32).collect();
+        let mut sess_orig = model.new_session().unwrap();
+        let _ = model
+            .forward(&mut sess_orig, &seq[..18], Hy4LogitMode::LastToken)
+            .unwrap();
+        let ckpt = sess_orig.snapshot_checkpoint();
+        let wire = ckpt.to_bytes();
+        let decoded = Hy4Checkpoint::from_bytes(&wire).expect("GPU checkpoint must decode");
+        assert_eq!(decoded, ckpt);
+
+        let logits_orig = model
+            .forward(&mut sess_orig, &seq[18..], Hy4LogitMode::LastToken)
+            .unwrap();
+        let mut sess_restored = model.new_session().unwrap();
+        sess_restored.restore_checkpoint(&decoded).unwrap();
+        let logits_restored = model
+            .forward(&mut sess_restored, &seq[18..], Hy4LogitMode::LastToken)
+            .unwrap();
+        assert_eq!(logits_orig, logits_restored);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

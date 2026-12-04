@@ -21,6 +21,258 @@ const MIN_OBSERVATIONS_FOR_EMPIRICAL: u64 = 4;
 const MIN_ROW_VARIANCE_FOR_SLOPE: f64 = 0.75;
 const EXPLORE_PERIOD_STEPS: u64 = 24;
 
+/// Per-cycle exponential decay (`63/64`, ~44-cycle half-life) for online
+/// KV-pass slope estimation (`per_pass_ms_per_1k_kv`).
+pub const KV_PASS_DECAY: f64 = 63.0 / 64.0;
+
+/// Verify rows covered by a single KV attention pass per lane (`ceil(rows / 8)`).
+pub const KV_PASS_BLOCK_ROWS: usize = 8;
+
+/// Number of full KV attention passes incurred by one lane verifying `rows` rows.
+#[inline]
+pub const fn kv_passes_for_rows(rows: usize) -> usize {
+    let clamped = if rows == 0 { 1 } else { rows };
+    clamped.div_ceil(KV_PASS_BLOCK_ROWS)
+}
+
+/// Split-KV query-block geometry mirroring Metal's `default_tensor_split_query_tile`,
+/// keeping online KV-pass slope calibration and width planning aligned on exact
+/// operator/tile geometry without static magic multipliers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvPassGeometry {
+    /// Legacy/generic `ceil(rows / 8)` pass model (for `BM = 8` indirect-GEMV
+    /// or non-tensor Split-KV attention paths).
+    RowBlock8,
+    /// Paged tensor Split-KV attention geometry parameterized by GQA ratio
+    /// (`num_q_heads / num_kv_heads`), `head_dim`, and whether KV pages use
+    /// `Int8` quantization (`Bq32` at `HD = 256`) vs `Bf16`/`Fp16` (`Bq32`
+    /// for `total_q_rows <= 64`, `Bq48` for `65..=96`, `Bq64` above `96`).
+    TensorSplit {
+        /// Query heads per KV head (`num_q_heads / num_kv_heads`).
+        gqa: usize,
+        /// Attention head dimension (`128` or `256`).
+        head_dim: usize,
+        /// True for `Int8` quantized KV pages, false for `Bf16`/`Fp16`.
+        is_int8: bool,
+    },
+}
+
+impl KvPassGeometry {
+    /// Effective full-KV attention passes incurred by one lane verifying `rows`
+    /// query tokens under this Split-KV tile geometry.
+    ///
+    /// For `HD = 256`:
+    /// - `Bq32` (`tile_bq = 32`, `128` threads/TG): `1` `q_block` (`total_q_rows <= 32`)
+    ///   streams KV once (`1.0` pass); `2` co-scheduled `Bq32` `q_blocks`
+    ///   (`33..=64`, `64` tile rows vs `Bq48`'s `96` tile rows across `2` blocks)
+    ///   account for `(q_blocks * 32) / 48 = 4/3` effective passes.
+    /// - `Bq48` (`tile_bq = 48`, `192` threads/TG, `65..=96` on `Bf16`/`Fp16`):
+    ///   `2` `q_blocks` (`2 * 48 / 48 = 2.0` passes).
+    /// - `Bq64` (`> 96` on `Bf16`/`Fp16`, or `HD != 256`): `ceil(total_q_rows / 64)`.
+    #[inline]
+    pub fn effective_passes(self, rows: usize) -> f64 {
+        let clamped = rows.max(1);
+        match self {
+            Self::RowBlock8 => kv_passes_for_rows(clamped) as f64,
+            Self::TensorSplit {
+                gqa,
+                head_dim,
+                is_int8,
+            } => {
+                let total_q_rows = clamped.saturating_mul(gqa.max(1));
+                if head_dim == 256 {
+                    if is_int8 || total_q_rows <= 64 {
+                        let q_blocks = total_q_rows.div_ceil(32);
+                        ((q_blocks * 32) as f64 / 48.0).max(1.0)
+                    } else if total_q_rows <= 96 {
+                        let q_blocks = total_q_rows.div_ceil(48);
+                        ((q_blocks * 48) as f64 / 48.0).max(1.0)
+                    } else {
+                        total_q_rows.div_ceil(64) as f64
+                    }
+                } else {
+                    total_q_rows.div_ceil(64) as f64
+                }
+            }
+        }
+    }
+}
+
+/// Online exponentially-weighted least-squares tracker for marginal KV
+/// attention pass latency (`ms` per attention pass per `1,000` KV tokens).
+///
+/// Updates from real verification wall-clock timings via origin regression of
+/// `(wall_ms - base_table_ms)` on total KV passes `sum_l passes(rows_l) * (kv_l / 1000)`,
+/// clamping transient OS/GPU stalls at `2x` the current predicted cycle cost so
+/// a single hiccup cannot distort the slope while downward baseline corrections
+/// recover immediately from cold startup PSO-compilation spikes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KvPassCostTracker {
+    passes_times_excess: f64,
+    passes_squared: f64,
+    per_pass_ms_per_1k_kv: f64,
+    base_step_ms: f64,
+    observations: u64,
+    geometry: KvPassGeometry,
+}
+
+impl Default for KvPassCostTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KvPassCostTracker {
+    /// Construct an unmeasured tracker (`per_pass_ms_per_1k_kv == 0.0`) with
+    /// default [`KvPassGeometry::RowBlock8`].
+    pub const fn new() -> Self {
+        Self::with_geometry(KvPassGeometry::RowBlock8)
+    }
+
+    /// Construct an unmeasured tracker parameterized by Split-KV tile `geometry`.
+    pub const fn with_geometry(geometry: KvPassGeometry) -> Self {
+        Self {
+            passes_times_excess: 0.0,
+            passes_squared: 0.0,
+            per_pass_ms_per_1k_kv: 0.0,
+            base_step_ms: 0.0,
+            observations: 0,
+            geometry,
+        }
+    }
+
+    /// Active Split-KV pass geometry used by this tracker.
+    pub const fn geometry(&self) -> KvPassGeometry {
+        self.geometry
+    }
+
+    /// Update the Split-KV pass geometry used by this tracker.
+    pub fn set_geometry(&mut self, geometry: KvPassGeometry) {
+        self.geometry = geometry;
+    }
+
+    /// Learned marginal milliseconds per full KV attention pass per `1,000` KV tokens.
+    pub const fn per_pass_ms_per_1k_kv(&self) -> f64 {
+        self.per_pass_ms_per_1k_kv
+    }
+
+    /// Learned short-context baseline step latency in milliseconds (`0.0` before observation).
+    pub const fn base_step_ms(&self) -> f64 {
+        self.base_step_ms
+    }
+
+    /// Number of valid verification cycles recorded.
+    pub const fn observations(&self) -> u64 {
+        self.observations
+    }
+
+    /// Total KV-history passes in thousands of tokens across active lanes under
+    /// legacy `RowBlock8` (`ceil(max(rows_l, 1) / 8) * (kv_tokens_l / 1000.0)`).
+    pub fn total_passes_1k(lane_rows: &[usize], lane_kv_tokens: &[usize]) -> f64 {
+        Self::total_passes_1k_with_geometry(KvPassGeometry::RowBlock8, lane_rows, lane_kv_tokens)
+    }
+
+    /// Total KV-history passes in thousands of tokens across active lanes under
+    /// an explicit [`KvPassGeometry`].
+    pub fn total_passes_1k_with_geometry(
+        geometry: KvPassGeometry,
+        lane_rows: &[usize],
+        lane_kv_tokens: &[usize],
+    ) -> f64 {
+        let mut passes = 0.0f64;
+        for (&rows, &kv_tokens) in lane_rows.iter().zip(lane_kv_tokens.iter()) {
+            if kv_tokens > 0 {
+                passes += geometry.effective_passes(rows) * (kv_tokens as f64 / 1_000.0);
+            }
+        }
+        passes
+    }
+
+    /// Total KV-history passes in thousands of tokens under this tracker's geometry.
+    pub fn passes_1k(&self, lane_rows: &[usize], lane_kv_tokens: &[usize]) -> f64 {
+        Self::total_passes_1k_with_geometry(self.geometry, lane_rows, lane_kv_tokens)
+    }
+
+    /// Record one completed verification cycle with per-lane row counts, per-lane
+    /// KV lengths, short-context baseline table cost `base_table_ms`, and measured
+    /// wall-clock latency `wall_ms`.
+    pub fn observe(
+        &mut self,
+        lane_rows: &[usize],
+        lane_kv_tokens: &[usize],
+        base_table_ms: f64,
+        wall_ms: f64,
+    ) {
+        if lane_rows.is_empty()
+            || lane_rows.len() != lane_kv_tokens.len()
+            || !base_table_ms.is_finite()
+            || base_table_ms <= 0.0
+            || !wall_ms.is_finite()
+            || wall_ms <= 0.0
+        {
+            return;
+        }
+        if self.base_step_ms <= 0.0 {
+            self.base_step_ms = base_table_ms;
+        } else if self.observations <= 4
+            && (base_table_ms < self.base_step_ms * 0.75 || wall_ms < self.base_step_ms * 0.75)
+        {
+            // A significantly faster real step or downward baseline correction
+            // during early startup proves the previous `base_step_ms` was poisoned
+            // by a cold PSO-compilation spike. Snap `base_step_ms` downward and
+            // clear any poisoned negative regression state so calibration recovers
+            // immediately.
+            self.base_step_ms = base_table_ms.min(wall_ms);
+            if self.passes_times_excess <= 0.0 {
+                self.passes_times_excess = 0.0;
+                self.passes_squared = 0.0;
+                self.per_pass_ms_per_1k_kv = 0.0;
+            }
+        } else {
+            // Symmetric EMA so steady-state `base_step_ms` tracks sustained
+            // thermal DVFS in both directions instead of ratcheting downward on
+            // isolated cool or narrow-tree steps.
+            self.base_step_ms =
+                KV_PASS_DECAY * self.base_step_ms + (1.0 - KV_PASS_DECAY) * base_table_ms;
+        }
+        let effective_base = self.base_step_ms;
+        let passes = self.passes_1k(lane_rows, lane_kv_tokens);
+        if passes <= 0.0 || !passes.is_finite() {
+            self.observations = self.observations.saturating_add(1);
+            return;
+        }
+        let predicted = (effective_base + self.per_pass_ms_per_1k_kv * passes).max(1.0e-3);
+        let capped_wall = wall_ms.min(2.0 * predicted);
+        let excess = capped_wall - effective_base;
+        self.passes_times_excess = KV_PASS_DECAY * self.passes_times_excess + passes * excess;
+        self.passes_squared = KV_PASS_DECAY * self.passes_squared + passes * passes;
+        self.per_pass_ms_per_1k_kv = if self.passes_squared > 0.0 {
+            (self.passes_times_excess / self.passes_squared).max(0.0)
+        } else {
+            0.0
+        };
+        self.observations = self.observations.saturating_add(1);
+    }
+
+    /// Predicted KV-pass latency contribution in milliseconds for `(lane_rows, lane_kv_tokens)`.
+    pub fn pass_cost_ms(&self, lane_rows: &[usize], lane_kv_tokens: &[usize]) -> f64 {
+        if self.per_pass_ms_per_1k_kv <= 0.0 {
+            return 0.0;
+        }
+        self.per_pass_ms_per_1k_kv * self.passes_1k(lane_rows, lane_kv_tokens)
+    }
+
+    /// Total predicted step cost in milliseconds: `base_table_ms + per_pass_ms * kv_passes`.
+    pub fn step_total_ms(
+        &self,
+        base_table_ms: f64,
+        lane_rows: &[usize],
+        lane_kv_tokens: &[usize],
+    ) -> f64 {
+        base_table_ms.max(0.0) + self.pass_cost_ms(lane_rows, lane_kv_tokens)
+    }
+}
+
 /// Target architecture cost regime used to seed [`VerifyBudget`] before and
 /// alongside online step-time observations.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -512,6 +764,8 @@ pub struct VerifyBudgetPlan {
 pub struct VerifyBudget {
     config: VerifyBudgetConfig,
     lines: [CostLine; MAX_VERIFY_LANES],
+    kv_pass_tracker: KvPassCostTracker,
+    base_step_ms_by_lanes: [f64; MAX_VERIFY_LANES],
 }
 
 impl VerifyBudget {
@@ -524,6 +778,8 @@ impl VerifyBudget {
         Self {
             config,
             lines: [CostLine::new(); MAX_VERIFY_LANES],
+            kv_pass_tracker: KvPassCostTracker::new(),
+            base_step_ms_by_lanes: [0.0; MAX_VERIFY_LANES],
         }
     }
 
@@ -535,6 +791,27 @@ impl VerifyBudget {
     /// Update the underlying cost regime (for example when switching activation formats).
     pub fn set_regime(&mut self, regime: VerifyCostRegime) {
         self.config.regime = regime;
+    }
+
+    /// Seed the short-context baseline step latency (`ms`) for `num_lanes` active lanes
+    /// (at `total_rows == num_lanes`, i.e., anchors only).
+    pub fn set_base_step_ms(&mut self, num_lanes: usize, base_step_ms: f64) {
+        if (1..=MAX_VERIFY_LANES).contains(&num_lanes)
+            && base_step_ms.is_finite()
+            && base_step_ms > 0.0
+        {
+            self.base_step_ms_by_lanes[num_lanes - 1] = base_step_ms;
+        }
+    }
+
+    /// Borrow the online KV-pass cost tracker.
+    pub const fn kv_pass_tracker(&self) -> &KvPassCostTracker {
+        &self.kv_pass_tracker
+    }
+
+    /// Current online marginal latency (`ms`) per KV attention pass per `1,000` KV tokens.
+    pub const fn per_pass_ms_per_1k_kv(&self) -> f64 {
+        self.kv_pass_tracker.per_pass_ms_per_1k_kv()
     }
 
     /// Borrow the [`CostLine`] for `num_lanes` (`1..=MAX_VERIFY_LANES`).
@@ -564,8 +841,8 @@ impl VerifyBudget {
                 if indirect_gemv_cap <= register_gemv_cap {
                     match lanes {
                         // Single-lane TensorOps fits `1..=8` rows in 1 `b8` Split-KV pass and
-                        // expands up to `16` rows (`15` proposals) on high-confidence trees or lookup chains.
-                        1 => self.config.max_lane_proposals.min(15),
+                        // expands up to `32` rows (`31` proposals) on wide lookup chains or high-confidence trees.
+                        1 => self.config.max_lane_proposals.min(31),
                         // 2x TensorOps fits `<= 16` rows in 1 `m16` MoE bucket; 3..4x caps at `6`
                         // proposals/lane (`<= 28` rows) to avoid `32`-row disjoint-expert bloat.
                         2 => self.config.max_lane_proposals.min(7),
@@ -611,6 +888,110 @@ impl VerifyBudget {
         if (1..=MAX_VERIFY_LANES).contains(&num_lanes) {
             self.lines[num_lanes - 1].observe_for_lanes(num_lanes, total_rows, verify_us);
         }
+    }
+
+    /// Record an observed verification step duration (`verify_us`) alongside each
+    /// lane's verified row count and active KV length, updating both the per-lane-count
+    /// [`CostLine`] and the online [`KvPassCostTracker`].
+    pub fn observe_step_with_contexts(
+        &mut self,
+        lane_rows: &[usize],
+        lane_kv_tokens: &[usize],
+        verify_us: f64,
+    ) {
+        let num_lanes = lane_rows.len();
+        if !(1..=MAX_VERIFY_LANES).contains(&num_lanes)
+            || lane_kv_tokens.len() != num_lanes
+            || !verify_us.is_finite()
+            || verify_us <= 0.0
+        {
+            return;
+        }
+        let total_rows: usize = lane_rows.iter().map(|&r| r.max(1)).sum();
+        self.observe_step(num_lanes, total_rows, verify_us);
+
+        let wall_ms = verify_us / 1_000.0;
+        let prior_base = self
+            .config
+            .regime
+            .relative_verify_cost_for_lanes(num_lanes, num_lanes)
+            .max(1.0e-3) as f64;
+        let prior_step = self
+            .config
+            .regime
+            .relative_verify_cost_for_lanes(num_lanes, total_rows)
+            .max(1.0e-3) as f64;
+        let rel_step = (prior_step / prior_base).max(1.0);
+        let max_kv = lane_kv_tokens.iter().copied().max().unwrap_or(0);
+        let base_slot = &mut self.base_step_ms_by_lanes[num_lanes - 1];
+        if *base_slot <= 0.0 {
+            if max_kv <= 4_096 {
+                *base_slot = wall_ms / rel_step;
+            }
+        } else if max_kv <= 4_096 {
+            let inferred_base = wall_ms / rel_step;
+            if inferred_base < *base_slot * 0.75 {
+                *base_slot = inferred_base;
+            } else {
+                *base_slot = KV_PASS_DECAY * (*base_slot) + (1.0 - KV_PASS_DECAY) * inferred_base;
+            }
+        } else if wall_ms / rel_step < *base_slot * 0.75 {
+            *base_slot = wall_ms / rel_step;
+        }
+
+        let base_anchor_ms = self.base_step_ms_by_lanes[num_lanes - 1];
+        if base_anchor_ms > 0.0 {
+            let base_table_ms = base_anchor_ms * rel_step;
+            self.kv_pass_tracker
+                .observe(lane_rows, lane_kv_tokens, base_table_ms, wall_ms);
+        }
+    }
+
+    /// Record an observed verification cycle against an explicit short-context
+    /// baseline table latency (`base_table_ms`), directly updating [`KvPassCostTracker`].
+    pub fn observe_step_with_baseline(
+        &mut self,
+        lane_rows: &[usize],
+        lane_kv_tokens: &[usize],
+        base_table_ms: f64,
+        verify_us: f64,
+    ) {
+        let num_lanes = lane_rows.len();
+        if !(1..=MAX_VERIFY_LANES).contains(&num_lanes)
+            || lane_kv_tokens.len() != num_lanes
+            || !base_table_ms.is_finite()
+            || base_table_ms <= 0.0
+            || !verify_us.is_finite()
+            || verify_us <= 0.0
+        {
+            return;
+        }
+        let total_rows: usize = lane_rows.iter().map(|&r| r.max(1)).sum();
+        self.observe_step(num_lanes, total_rows, verify_us);
+        let prior_base = self
+            .config
+            .regime
+            .relative_verify_cost_for_lanes(num_lanes, num_lanes)
+            .max(1.0e-3) as f64;
+        let prior_step = self
+            .config
+            .regime
+            .relative_verify_cost_for_lanes(num_lanes, total_rows)
+            .max(1.0e-3) as f64;
+        let rel_step = (prior_step / prior_base).max(1.0);
+        let inferred_anchor = base_table_ms / rel_step;
+        let base_slot = &mut self.base_step_ms_by_lanes[num_lanes - 1];
+        if *base_slot <= 0.0 {
+            *base_slot = inferred_anchor;
+        } else {
+            *base_slot = KV_PASS_DECAY * (*base_slot) + (1.0 - KV_PASS_DECAY) * inferred_anchor;
+        }
+        self.kv_pass_tracker.observe(
+            lane_rows,
+            lane_kv_tokens,
+            base_table_ms,
+            verify_us / 1_000.0,
+        );
     }
 
     fn prior_verify_cost_interpolated(&self, num_lanes: usize, mean_rows: f64) -> f32 {
@@ -687,7 +1068,7 @@ impl VerifyBudget {
 
     /// Allocate optimal per-lane proposal counts across `lanes` (`1..=MAX_VERIFY_LANES`).
     pub fn allocate(&mut self, lanes: &[LaneVerifyInput<'_>]) -> VerifyBudgetPlan {
-        self.allocate_with_distinct_lanes(lanes, lanes.len())
+        self.allocate_with_contexts(lanes, lanes.len(), &[])
     }
 
     /// Allocate optimal per-lane proposal counts across `lanes`, accounting for
@@ -698,6 +1079,19 @@ impl VerifyBudget {
         &mut self,
         lanes: &[LaneVerifyInput<'_>],
         distinct_lanes: usize,
+    ) -> VerifyBudgetPlan {
+        self.allocate_with_contexts(lanes, distinct_lanes, &[])
+    }
+
+    /// Allocate optimal per-lane proposal counts across `lanes`, pricing both
+    /// compute/expert step cost and online measured KV attention pass cost
+    /// `per_pass_ms_per_1k_kv * sum_l ceil((1 + proposals_l) / 8) * (kv_l / 1000)`
+    /// under one unified `expected_accepted / (step_cost + per_pass_ms * kv_passes)` objective.
+    pub fn allocate_with_contexts(
+        &mut self,
+        lanes: &[LaneVerifyInput<'_>],
+        distinct_lanes: usize,
+        lane_kv_tokens: &[usize],
     ) -> VerifyBudgetPlan {
         let num_lanes = lanes.len();
         if num_lanes == 0 {
@@ -738,19 +1132,54 @@ impl VerifyBudget {
             .map(|&hc| hc.min(per_lane_soft_cap))
             .collect();
 
+        let has_kv_slope = self.kv_pass_tracker.per_pass_ms_per_1k_kv() > 0.0
+            && lane_kv_tokens.len() == num_lanes
+            && lane_kv_tokens.iter().any(|&kv| kv > 0);
+        let base_anchor_ms = if num_lanes <= MAX_VERIFY_LANES {
+            let per_lane_base = self.base_step_ms_by_lanes[num_lanes - 1];
+            if per_lane_base > 0.0 {
+                per_lane_base
+            } else {
+                self.kv_pass_tracker.base_step_ms()
+            }
+        } else {
+            self.kv_pass_tracker.base_step_ms()
+        };
+        let base_round_rel =
+            f64::from(self.total_round_cost_for_distinct(num_lanes, distinct, num_lanes))
+                .max(1.0e-3);
+        let use_measured_kv_ms = has_kv_slope && base_anchor_ms > 0.0;
+        let per_pass_ms = self.kv_pass_tracker.per_pass_ms_per_1k_kv();
+
         let mut cur_props = vec![0usize; num_lanes];
         let mut cur_rows = num_lanes;
         let mut cur_expected: f32 = lane_weights.iter().sum();
         let mut cur_unweighted_expected = num_lanes as f32;
+        let mut cur_passes_1k: f64 = if use_measured_kv_ms {
+            lane_kv_tokens.iter().map(|&kv| kv as f64 / 1_000.0).sum()
+        } else {
+            0.0
+        };
+
+        let eval_cost = |total_rows: usize, passes_1k: f64| -> f64 {
+            let rel =
+                f64::from(self.total_round_cost_for_distinct(num_lanes, distinct, total_rows))
+                    .max(1.0e-3);
+            if use_measured_kv_ms {
+                let step_ms = base_anchor_ms * (rel / base_round_rel);
+                (step_ms + per_pass_ms * passes_1k).max(1.0e-6)
+            } else {
+                rel
+            }
+        };
 
         let mut best_props = cur_props.clone();
         let mut best_rows = cur_rows;
         let mut best_unweighted_expected = cur_unweighted_expected;
-        let mut best_eff =
-            cur_expected / self.total_round_cost_for_distinct(num_lanes, distinct, cur_rows);
+        let mut best_eff = f64::from(cur_expected) / eval_cost(cur_rows, cur_passes_1k);
 
         // Evaluate the full greedy marginal frontier up to `max_total` so non-convex
-        // lookup runs or W4A8 cutoffs are never missed by early stopping.
+        // lookup runs or quantized activation cutoffs are never missed by early stopping.
         while cur_rows < max_total {
             let mut best_lane: Option<usize> = None;
             let mut best_gain = f32::NEG_INFINITY;
@@ -779,13 +1208,22 @@ impl VerifyBudget {
             let Some(win_lane) = best_lane else {
                 break;
             };
+            let prev_lane_rows = 1 + cur_props[win_lane];
             cur_props[win_lane] += 1;
+            let next_lane_rows = 1 + cur_props[win_lane];
+            if use_measured_kv_ms {
+                let delta_passes =
+                    kv_passes_for_rows(next_lane_rows) - kv_passes_for_rows(prev_lane_rows);
+                if delta_passes > 0 {
+                    cur_passes_1k +=
+                        (delta_passes as f64) * (lane_kv_tokens[win_lane] as f64 / 1_000.0);
+                }
+            }
             cur_rows += 1;
             cur_expected += best_gain;
             cur_unweighted_expected += best_raw_p;
 
-            let eff =
-                cur_expected / self.total_round_cost_for_distinct(num_lanes, distinct, cur_rows);
+            let eff = f64::from(cur_expected) / eval_cost(cur_rows, cur_passes_1k);
             if eff >= best_eff {
                 best_eff = eff;
                 best_props.clone_from(&cur_props);
@@ -1238,6 +1676,208 @@ mod tests {
             (4..=12).contains(&p2.total_rows),
             "2x 512-expert Apple8 should stay in 4..=12 rows, got {}",
             p2.total_rows
+        );
+    }
+
+    #[test]
+    fn kv_pass_cost_tracker_learns_slope_resists_stalls_and_prices_second_pass() {
+        assert_eq!(kv_passes_for_rows(0), 1);
+        assert_eq!(kv_passes_for_rows(1), 1);
+        assert_eq!(kv_passes_for_rows(8), 1);
+        assert_eq!(kv_passes_for_rows(9), 2);
+        assert_eq!(kv_passes_for_rows(16), 2);
+        assert_eq!(kv_passes_for_rows(17), 3);
+
+        // True hardware KV pass cost: 0.12 ms per pass per 1K KV tokens
+        // (15.36 ms per 128K pass) on top of a 24.0 ms base table step.
+        let true_slope = 0.12f64;
+        let base_ms = 24.0f64;
+        let mut tracker = KvPassCostTracker::new();
+        for step in 0..80 {
+            let rows = if step % 3 == 0 { 16 } else { 8 };
+            let kv = if step % 2 == 0 { 64_000 } else { 128_000 };
+            let passes = KvPassCostTracker::total_passes_1k(&[rows], &[kv]);
+            let wall = base_ms + true_slope * passes;
+            tracker.observe(&[rows], &[kv], base_ms, wall);
+        }
+        assert!(
+            (tracker.per_pass_ms_per_1k_kv() - true_slope).abs() < 1.0e-4,
+            "tracker must converge to true KV slope {true_slope}, got {}",
+            tracker.per_pass_ms_per_1k_kv()
+        );
+
+        // A single 5x OS/GPU stall must be clamped at 2x predicted cost and barely perturb slope.
+        let before_stall = tracker.per_pass_ms_per_1k_kv();
+        tracker.observe(
+            &[8],
+            &[64_000],
+            base_ms,
+            5.0 * (base_ms + true_slope * 64.0),
+        );
+        let after_stall = tracker.per_pass_ms_per_1k_kv();
+        assert!(
+            (after_stall - before_stall).abs() < 0.015,
+            "2x stall clamp must bound single-cycle hiccup: before={before_stall}, after={after_stall}"
+        );
+
+        // VerifyBudget unified objective: at 128K KV with measured 0.12 ms/1k pass cost,
+        // crossing 8 -> 9 rows adds +15.36 ms (+39%), keeping moderate tails inside 1 pass
+        // (<= 8 rows) while allowing high-confidence verbatim lookup chains to widen to 16 rows.
+        let mut budget = VerifyBudget::new(VerifyBudgetConfig {
+            max_lanes: 4,
+            max_lane_proposals: 15,
+            max_total_rows: 32,
+            draft_overhead_ratio: 0.08,
+            min_node_probability: 0.05,
+            regime: VerifyCostRegime::Dense {
+                per_row_slope: 0.012,
+            },
+        });
+        budget.set_base_step_ms(1, 24.0);
+        for _ in 0..64 {
+            // 1 pass at 128K => 24.0 * 1.084 + 15.36 = 41.376 ms
+            let rel8 = budget.config().regime.relative_verify_cost_for_lanes(1, 8) as f64;
+            let wall_us = (24.0 * rel8 + 0.12 * 128.0) * 1_000.0;
+            budget.observe_step_with_contexts(&[8], &[128_000], wall_us);
+        }
+        assert!(
+            budget.per_pass_ms_per_1k_kv() > 0.10,
+            "VerifyBudget must learn positive KV-pass slope, got {}",
+            budget.per_pass_ms_per_1k_kv()
+        );
+
+        let moderate_tail = [
+            0.90f32, 0.80, 0.70, 0.60, 0.50, 0.40, 0.30, 0.16, 0.14, 0.12, 0.10, 0.09, 0.08, 0.07,
+            0.06,
+        ];
+        let strong_lookup_chain = [
+            0.98f32, 0.97, 0.96, 0.95, 0.94, 0.93, 0.92, 0.90, 0.88, 0.86, 0.84, 0.82, 0.80, 0.78,
+            0.76,
+        ];
+        let plan_mod = budget.allocate_with_contexts(
+            &[LaneVerifyInput {
+                estimates: &moderate_tail,
+                max_proposals: 15,
+                remaining_tokens: Some(256),
+            }],
+            1,
+            &[128_000],
+        );
+        assert!(
+            plan_mod.total_rows <= 8,
+            "moderate tail at 128K KV should stay inside 1 KV pass (<=8 rows), got {}",
+            plan_mod.total_rows
+        );
+        let plan_lookup = budget.allocate_with_contexts(
+            &[LaneVerifyInput {
+                estimates: &strong_lookup_chain,
+                max_proposals: 15,
+                remaining_tokens: Some(256),
+            }],
+            1,
+            &[128_000],
+        );
+        assert_eq!(
+            plan_lookup.total_rows, 16,
+            "high-confidence lookup chain must still widen to 16 rows under unified KV-pass objective"
+        );
+    }
+
+    #[test]
+    fn kv_pass_geometry_matches_split_kv_bq32_bq48_bq64_dispatch() {
+        let bf16_hd256 = KvPassGeometry::TensorSplit {
+            gqa: 6,
+            head_dim: 256,
+            is_int8: false,
+        };
+        // W = 1..=5 (6..=30 Q-rows): Bq32, 1 q_block -> 1.0 pass
+        for w in 1..=5 {
+            assert!(
+                (bf16_hd256.effective_passes(w) - 1.0).abs() < 1.0e-9,
+                "W={w} must be 1.0 pass, got {}",
+                bf16_hd256.effective_passes(w)
+            );
+        }
+        // W = 6..=10 (36..=60 Q-rows): Bq32, 2 co-scheduled q_blocks -> 4/3 passes
+        for w in 6..=10 {
+            assert!(
+                (bf16_hd256.effective_passes(w) - (4.0 / 3.0)).abs() < 1.0e-9,
+                "W={w} must be 4/3 passes, got {}",
+                bf16_hd256.effective_passes(w)
+            );
+        }
+        // W = 11..=16 (66..=96 Q-rows): Bq48, 2 q_blocks -> 2.0 passes
+        for w in 11..=16 {
+            assert!(
+                (bf16_hd256.effective_passes(w) - 2.0).abs() < 1.0e-9,
+                "W={w} must be 2.0 passes, got {}",
+                bf16_hd256.effective_passes(w)
+            );
+        }
+        // W > 16 (> 96 Q-rows): Bq64 -> ceil(W*6/64)
+        assert!((bf16_hd256.effective_passes(22) - 3.0).abs() < 1.0e-9);
+
+        // HD = 128 always uses Bq64.
+        let hd128 = KvPassGeometry::TensorSplit {
+            gqa: 6,
+            head_dim: 128,
+            is_int8: false,
+        };
+        assert!((hd128.effective_passes(10) - 1.0).abs() < 1.0e-9);
+        assert!((hd128.effective_passes(11) - 2.0).abs() < 1.0e-9);
+    }
+
+    #[test]
+    fn kv_pass_cost_tracker_recovers_from_cold_pso_compile_poisoning_at_75k_to_98k() {
+        let geom = KvPassGeometry::TensorSplit {
+            gqa: 6,
+            head_dim: 256,
+            is_int8: false,
+        };
+        let mut tracker = KvPassCostTracker::with_geometry(geom);
+        // Synthetic cold PSO-compile spike on warmup round (`kv = 59`, `W = 3`, `153.76 ms`).
+        tracker.observe(&[3], &[59], 153.76, 153.76);
+        assert!((tracker.base_step_ms() - 153.76).abs() < 1.0e-6);
+
+        // Subsequent real long-KV steps (`75K–98K`, `W = 16`, true `base = 38.0 ms`,
+        // true `per_pass_ms_per_1k_kv = 0.16 ms/pass/1K`).
+        let true_base = 38.0f64;
+        let true_slope = 0.16f64;
+        for step in 0..40 {
+            let kv = if step % 2 == 0 { 75_700 } else { 98_800 };
+            let passes = tracker.passes_1k(&[16], &[kv]);
+            let wall = true_base + true_slope * passes;
+            tracker.observe(&[16], &[kv], true_base, wall);
+        }
+        assert!(
+            (tracker.base_step_ms() - true_base).abs() < 1.0,
+            "base_step_ms must snap down from poisoned 153.76 ms to ~{true_base}, got {}",
+            tracker.base_step_ms()
+        );
+        assert!(
+            (tracker.per_pass_ms_per_1k_kv() - true_slope).abs() < 0.01,
+            "per_pass_ms_per_1k_kv must calibrate to ~{true_slope}, got {}",
+            tracker.per_pass_ms_per_1k_kv()
+        );
+
+        // Steady-state thermal DVFS tracking: an isolated cool step followed by
+        // sustained warmer steps must NOT ratchet `base_step_ms` permanently low.
+        tracker.observe(&[4], &[75_700], 34.0, 42.0);
+        let warm_base = 44.0f64;
+        let warm_slope = 0.08f64;
+        for _ in 0..200 {
+            let passes = tracker.passes_1k(&[16], &[75_700]);
+            tracker.observe(&[16], &[75_700], warm_base, warm_base + warm_slope * passes);
+        }
+        assert!(
+            (tracker.base_step_ms() - warm_base).abs() < 1.0,
+            "base_step_ms must track upward thermal DVFS to ~{warm_base}, got {}",
+            tracker.base_step_ms()
+        );
+        assert!(
+            (tracker.per_pass_ms_per_1k_kv() - warm_slope).abs() < 0.015,
+            "per_pass_ms_per_1k_kv must remain accurate under thermal DVFS (~{warm_slope}), got {}",
+            tracker.per_pass_ms_per_1k_kv()
         );
     }
 }

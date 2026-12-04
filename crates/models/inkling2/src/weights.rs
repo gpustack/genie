@@ -2700,7 +2700,7 @@ impl Inkling2Weights {
     /// 1. `vision_tower.` + `vision_tower.{proj_in,proj_out}` (MLX `mlx-q4-dynamic`)
     /// 2. `model.vision_tower.` + `model.vision_tower.merger.linear_{1,2}` (HF transformers)
     /// 3. `model.visual.backbone.` + `model.visual.{proj_in,proj_out}` (Genie / release)
-    /// 4. `vision_tower.backbone.` + `vision_tower.{proj_in,proj_out}` (oMLX)
+    /// 4. `vision_tower.backbone.` + `vision_tower.{proj_in,proj_out}` (backbone-prefixed MLX)
     ///
     /// Returns `Ok(None)` when no vision tensors exist in the checkpoint.
     pub fn map_vision(

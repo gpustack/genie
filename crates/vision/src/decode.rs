@@ -934,7 +934,7 @@ mod guard_tests {
     }
 
     #[test]
-    fn a_sixteen_bit_rgba_source_is_refused_on_its_native_footprint_before_its_payload() {
+    fn rgba16_source_is_refused_on_native_footprint_before_payload() {
         // 4096x4096 is exactly the source-pixel cap. At the 8 bytes per pixel of
         // a 16-bit RGBA image that is 134 217 728 bytes, twice the decoded-byte
         // cap, so this must be refused on the byte cap — from the header, with

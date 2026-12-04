@@ -31,12 +31,16 @@ pub mod verify_budget;
 
 pub use block_loop::{decide, round, Outcome, Rewind, Round};
 pub use dflash2::model::DraftMode;
-pub use dflash2::selector::{best_first_tree, best_first_tree_from_positions, DraftTree};
+pub use dflash2::selector::{
+    best_first_tree, best_first_tree_from_positions, DraftTree, LookupAcceptance, LookupAgreement,
+    LookupFeedbackMeta, LookupObservation,
+};
 pub use draft::{BlockProposal, DraftBlock, DraftError};
 pub use gate::{DeviceReport, GateBytes, GateDecision, MemoryGate, HEADROOM_BYTES, SPEC_FORCE_ENV};
 pub use lookup::{
-    degrade, find_longest_suffix_match, Degraded, Lookup, LookupError, LookupWindow, SuffixMatch,
-    DEFAULT_WINDOW, MAX_SUFFIX_MATCH_TOKENS, MIN_SUFFIX_MATCH_TOKENS,
+    degrade, find_longest_suffix_match, Degraded, Lookup, LookupError, LookupIndex, LookupWindow,
+    SuffixMatch, DEFAULT_LOOKUP_WINDOW_TOKENS, DEFAULT_WINDOW, MAX_SUFFIX_MATCH_TOKENS,
+    MIN_SUFFIX_MATCH_TOKENS,
 };
 #[cfg(feature = "acceptance")]
 pub use policy::PolicyObservation;
@@ -44,6 +48,7 @@ pub use policy::{Decision, Enablement, Enabler, Policy, PolicyError, Sample};
 pub use selector::{from_selection, propose, Proposal};
 pub use tree::{verify_tree_greedy, verify_tree_greedy_with_stops, TreeVerifyOutcome};
 pub use verify_budget::{
-    CostLine, LaneVerifyInput, VerifyBudget, VerifyBudgetConfig, VerifyBudgetPlan,
-    VerifyCostRegime, MAX_VERIFY_LANES,
+    kv_passes_for_rows, CostLine, KvPassCostTracker, LaneVerifyInput, VerifyBudget,
+    VerifyBudgetConfig, VerifyBudgetPlan, VerifyCostRegime, KV_PASS_BLOCK_ROWS, KV_PASS_DECAY,
+    MAX_VERIFY_LANES,
 };

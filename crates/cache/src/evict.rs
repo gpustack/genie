@@ -12,6 +12,9 @@
 //! is either holding a lease or is pinned by an operation the device has not
 //! finished, and both are a caller decision rather than a cache fault.
 
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
+
 use crate::tree::{NodeId, Tree, TreeError};
 
 /// What one collection pass did.
@@ -91,17 +94,18 @@ impl Stats {
 
 /// Read the tree's current counters.
 pub fn stats(tree: &Tree) -> Stats {
+    let summary = tree.accounting_summary();
     Stats {
         hits: tree.hits(),
         misses: tree.misses(),
         inserted_tokens: tree.inserted_tokens(),
         collected_nodes: tree.collected_nodes(),
         collected_bytes: tree.collected_bytes(),
-        live_pages: tree.live_pages(),
-        live_bytes: tree.live_bytes(),
-        snapshot_bytes: tree.snapshot_bytes(),
-        retained_bytes: tree.retained_bytes(),
-        locked_nodes: tree.locked_nodes(),
+        live_pages: summary.live_pages,
+        live_bytes: summary.live_bytes,
+        snapshot_bytes: summary.snapshot_bytes,
+        retained_bytes: summary.retained_bytes,
+        locked_nodes: summary.locked_nodes,
         pinned_pages: 0,
     }
 }
@@ -144,47 +148,75 @@ where
     // against the time to live, rather than the leaf's reading against a fixed
     // cutoff, keeps a leaf that was never reached from looking stale when the
     // time to live is longer than the clock.
-    loop {
-        let mut drained = 0;
-        for id in tree.leaves() {
-            if tree.node(id).lock_ref() > 0 || is_pinned(id) {
-                skipped += 1;
-                continue;
-            }
-            let age = now_ms.saturating_sub(tree.node(id).last_access());
-            if age > ttl_ms {
-                taken_bytes += take(tree, id)?;
-                evicted += 1;
-                drained += 1;
-                // Same observation as the budget pass: what a removal actually
-                // freed is only readable once the removed segment's payload has
-                // had its last reference dropped.
-                freed_now += tree.prune_released();
-            }
+    let mut stale_queue: VecDeque<NodeId> = VecDeque::new();
+    for id in tree.leaves() {
+        if tree.node(id).lock_ref() > 0 || is_pinned(id) {
+            skipped += 1;
+            continue;
         }
-        // Removing a leaf can leave its parent a leaf, and a parent that
-        // inherited an old reading may itself now be stale.
-        if drained == 0 {
-            break;
+        let age = now_ms.saturating_sub(tree.node(id).last_access());
+        if age > ttl_ms {
+            stale_queue.push_back(id);
+        }
+    }
+    while let Some(id) = stale_queue.pop_front() {
+        if !tree.node(id).is_live() || !tree.node(id).is_leaf() {
+            continue;
+        }
+        let parent = tree.node(id).parent();
+        taken_bytes += take(tree, id)?;
+        evicted += 1;
+        freed_now += tree.prune_released();
+        if let Some(p) = parent {
+            let pnode = tree.node(p);
+            if pnode.is_live() && pnode.parent().is_some() && pnode.is_leaf() {
+                if pnode.lock_ref() > 0 || is_pinned(p) {
+                    skipped += 1;
+                } else if now_ms.saturating_sub(pnode.last_access()) > ttl_ms {
+                    stale_queue.push_back(p);
+                }
+            }
         }
     }
 
-    // `leaves` already returns least-recently-used first, and removing one can
-    // only promote a parent into a leaf, so re-read after every removal.
-    while tree.live_bytes() > budget {
-        let next = tree
-            .leaves()
-            .into_iter()
-            .find(|id| tree.node(*id).lock_ref() == 0 && !is_pinned(*id));
-        let Some(id) = next else {
-            skipped = tree.leaves().len();
-            break;
-        };
-        taken_bytes += take(tree, id)?;
-        evicted += 1;
-        // A page this pass gave up may have been the last reference an earlier
-        // pass left dangling, so the check runs again before the report.
-        freed_now += tree.prune_released();
+    if tree.live_bytes() > budget {
+        let mut heap: BinaryHeap<Reverse<(u64, NodeId)>> = BinaryHeap::new();
+        for index in 0..tree.len() {
+            let id = NodeId::new(index);
+            let node = tree.node(id);
+            if node.is_live()
+                && node.parent().is_some()
+                && node.is_leaf()
+                && node.lock_ref() == 0
+                && !is_pinned(id)
+            {
+                heap.push(Reverse((node.last_access(), id)));
+            }
+        }
+        while tree.live_bytes() > budget {
+            let Some(Reverse((_, id))) = heap.pop() else {
+                skipped = tree.live_leaf_count();
+                break;
+            };
+            if !tree.node(id).is_live() || !tree.node(id).is_leaf() {
+                continue;
+            }
+            let parent = tree.node(id).parent();
+            taken_bytes += take(tree, id)?;
+            evicted += 1;
+            freed_now += tree.prune_released();
+            if let Some(p) = parent {
+                let pnode = tree.node(p);
+                if pnode.is_live()
+                    && pnode.parent().is_some()
+                    && pnode.is_leaf()
+                    && pnode.lock_ref() == 0
+                    && !is_pinned(p)
+                {
+                    heap.push(Reverse((pnode.last_access(), p)));
+                }
+            }
+        }
     }
 
     Ok(GcReport {
@@ -249,18 +281,43 @@ where
     let mut taken_bytes = Taken::default();
     let mut skipped = 0;
 
+    let mut heap: BinaryHeap<Reverse<(u64, NodeId)>> = BinaryHeap::new();
+    for index in 0..tree.len() {
+        let id = NodeId::new(index);
+        let node = tree.node(id);
+        if node.is_live()
+            && node.parent().is_some()
+            && node.is_leaf()
+            && node.lock_ref() == 0
+            && !is_pinned(id)
+        {
+            heap.push(Reverse((node.last_access(), id)));
+        }
+    }
+
     while taken_bytes.given_up < target_evict_bytes {
-        let next = tree
-            .leaves()
-            .into_iter()
-            .find(|id| tree.node(*id).lock_ref() == 0 && !is_pinned(*id));
-        let Some(id) = next else {
-            skipped = tree.leaves().len();
+        let Some(Reverse((_, id))) = heap.pop() else {
+            skipped = tree.live_leaf_count();
             break;
         };
+        if !tree.node(id).is_live() || !tree.node(id).is_leaf() {
+            continue;
+        }
+        let parent = tree.node(id).parent();
         taken_bytes += take(tree, id)?;
         evicted += 1;
         freed_now += tree.prune_released();
+        if let Some(p) = parent {
+            let pnode = tree.node(p);
+            if pnode.is_live()
+                && pnode.parent().is_some()
+                && pnode.is_leaf()
+                && pnode.lock_ref() == 0
+                && !is_pinned(p)
+            {
+                heap.push(Reverse((pnode.last_access(), p)));
+            }
+        }
     }
 
     Ok(GcReport {

@@ -37,10 +37,10 @@
 //! free. And an adoption scans the tier's own tree for candidates, so the tier
 //! is built for a modest number of namespaces rather than for millions.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
@@ -80,6 +80,19 @@ pub const DEFAULT_QUEUE_ENTRIES: usize = 64;
 /// The pending-byte cap used when a caller does not choose one.
 pub const DEFAULT_QUEUE_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Minimum bounded wait when adopting a restore point from the cold tier.
+pub const MIN_ADOPT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Maximum bounded wait when adopting a restore point from the cold tier.
+pub const MAX_ADOPT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(10_000);
+
+/// Fixed base overhead included in [`ColdTier::suggested_adopt_timeout`].
+const ADOPT_BASE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Conservative sequential NVMe read throughput (`500 MiB/s`) used by
+/// [`ColdTier::suggested_adopt_timeout`].
+const ADOPT_READ_BYTES_PER_SEC: u128 = 500 * 1024 * 1024;
+
 /// Identifies a record's on-disk layout: the magic, and the version.
 const RECORD_MAGIC: &[u8; 8] = b"GENCOLD\x01";
 
@@ -114,12 +127,12 @@ const NUDGE_SLOTS: usize = 8;
 // CRC32C
 // ---------------------------------------------------------------------------
 
-/// The reflected CRC-32C table, built once at compile time.
+/// The reflected CRC-32C slicing-by-8 tables, built once at compile time.
 ///
 /// Reflected polynomial `0x82f63b78`, which is the bit reversal of
 /// `0x1edc6f41`, the Castagnoli polynomial.
-const fn crc32c_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
+const fn crc32c_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
     let mut index = 0usize;
     while index < 256 {
         let mut value = index as u32;
@@ -132,13 +145,23 @@ const fn crc32c_table() -> [u32; 256] {
             };
             bit += 1;
         }
-        table[index] = value;
+        tables[0][index] = value;
         index += 1;
     }
-    table
+    let mut slice = 1usize;
+    while slice < 8 {
+        let mut i = 0usize;
+        while i < 256 {
+            let prev = tables[slice - 1][i];
+            tables[slice][i] = (prev >> 8) ^ tables[0][(prev & 0xff) as usize];
+            i += 1;
+        }
+        slice += 1;
+    }
+    tables
 }
 
-static CRC32C_TABLE: [u32; 256] = crc32c_table();
+static CRC32C_TABLES: [[u32; 256]; 8] = crc32c_tables();
 
 /// An incremental CRC32C.
 ///
@@ -170,12 +193,25 @@ impl Crc32c {
         Self { state }
     }
 
-    /// Fold `bytes` into the checksum.
+    /// Fold `bytes` into the checksum using safe slicing-by-8 lookup.
     pub fn update(&mut self, bytes: &[u8]) {
         let mut state = self.state;
-        for byte in bytes {
-            let index = ((state ^ u32::from(*byte)) & 0xff) as usize;
-            state = CRC32C_TABLE[index] ^ (state >> 8);
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for c in chunks {
+            let lo = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) ^ state;
+            let hi = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+            state = CRC32C_TABLES[7][(lo & 0xff) as usize]
+                ^ CRC32C_TABLES[6][((lo >> 8) & 0xff) as usize]
+                ^ CRC32C_TABLES[5][((lo >> 16) & 0xff) as usize]
+                ^ CRC32C_TABLES[4][(lo >> 24) as usize]
+                ^ CRC32C_TABLES[3][(hi & 0xff) as usize]
+                ^ CRC32C_TABLES[2][((hi >> 8) & 0xff) as usize]
+                ^ CRC32C_TABLES[1][((hi >> 16) & 0xff) as usize]
+                ^ CRC32C_TABLES[0][(hi >> 24) as usize];
+        }
+        for &byte in rem {
+            let index = ((state ^ u32::from(byte)) & 0xff) as usize;
+            state = CRC32C_TABLES[0][index] ^ (state >> 8);
         }
         self.state = state;
     }
@@ -184,6 +220,15 @@ impl Crc32c {
     pub fn finish(self) -> u32 {
         self.state ^ 0xffff_ffff
     }
+}
+
+#[cfg(test)]
+fn crc32c_update_scalar(mut state: u32, bytes: &[u8]) -> u32 {
+    for &byte in bytes {
+        let index = ((state ^ u32::from(byte)) & 0xff) as usize;
+        state = CRC32C_TABLES[0][index] ^ (state >> 8);
+    }
+    state
 }
 
 impl Default for Crc32c {
@@ -251,7 +296,7 @@ fn disk_threads() -> Vec<std::thread::ThreadId> {
 /// Built through [`ColdConfigBuilder`] because "persistent restore was asked
 /// for" and "a quota was stated" are two separate statements, and the refusal
 /// has to name the one that is missing.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ColdConfig {
     root: Option<PathBuf>,
     disk_quota: Option<u64>,
@@ -264,7 +309,32 @@ pub struct ColdConfig {
     queue_bytes: u64,
     page_size: usize,
     grid: usize,
+    file_prepare: Option<fn(&File)>,
 }
+
+impl PartialEq for ColdConfig {
+    fn eq(&self, other: &Self) -> bool {
+        let hook_eq = match (self.file_prepare, other.file_prepare) {
+            (Some(a), Some(b)) => std::ptr::fn_addr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        self.root == other.root
+            && self.disk_quota == other.disk_quota
+            && self.persistent == other.persistent
+            && self.min_tokens == other.min_tokens
+            && self.write_delay_ms == other.write_delay_ms
+            && self.expiry_ms == other.expiry_ms
+            && self.write_rate_per_hour == other.write_rate_per_hour
+            && self.queue_entries == other.queue_entries
+            && self.queue_bytes == other.queue_bytes
+            && self.page_size == other.page_size
+            && self.grid == other.grid
+            && hook_eq
+    }
+}
+
+impl Eq for ColdConfig {}
 
 impl ColdConfig {
     /// The configuration every process starts from: the tier is off.
@@ -281,6 +351,7 @@ impl ColdConfig {
             queue_bytes: DEFAULT_QUEUE_BYTES,
             page_size: 0,
             grid: 0,
+            file_prepare: None,
         }
     }
 
@@ -355,6 +426,12 @@ impl ColdConfig {
     pub fn grid(&self) -> usize {
         self.grid
     }
+
+    /// Optional OS-level file-descriptor hook invoked on opened cold payload
+    /// files (for example, macOS `F_NOCACHE` to bypass the unified buffer cache).
+    pub fn file_prepare(&self) -> Option<fn(&File)> {
+        self.file_prepare
+    }
 }
 
 /// Assembling a [`ColdConfig`].
@@ -403,6 +480,13 @@ impl ColdConfigBuilder {
     /// The checkpoint grid records are stamped with.
     pub fn grid(mut self, grid: usize) -> Self {
         self.config.grid = grid;
+        self
+    }
+
+    /// Register an optional hook applied to every opened cold payload [`File`]
+    /// before reading or writing (e.g., setting macOS `F_NOCACHE`).
+    pub fn file_prepare(mut self, hook: fn(&File)) -> Self {
+        self.config.file_prepare = Some(hook);
         self
     }
 
@@ -648,17 +732,7 @@ impl RestorePoint {
         // one id, and keying on the id alone would write the first page's bytes
         // into the second page's slot. That is refused by name here, rather than
         // resolved by guessing which page was meant.
-        let unique = unique_allocations(pages)?;
-        let mut slot_of: HashMap<PageId, u32> = HashMap::with_capacity(unique.len());
-        let mut table = Vec::with_capacity(pages.len());
-        for (index, page) in unique.iter().enumerate() {
-            let slot = u32::try_from(index).map_err(|_| ColdError::TooManyPages)?;
-            slot_of.insert(page.id(), slot);
-        }
-        for page in pages {
-            let slot = slot_of[&page.id()];
-            table.push(slot);
-        }
+        let (unique, table) = unique_allocations_and_table(pages)?;
 
         Ok(Self {
             namespace: namespace.clone(),
@@ -774,28 +848,35 @@ impl RestorePoint {
 /// distinct pages have distinct identities, so a repeated [`PageId`] under two
 /// different allocations is a broken promise, and it is refused by name rather
 /// than resolved by keeping whichever page happened to arrive first.
-fn unique_allocations(pages: &[PageRef]) -> Result<Vec<PageRef>, ColdError> {
+fn unique_allocations_and_table(pages: &[PageRef]) -> Result<(Vec<PageRef>, Vec<u32>), ColdError> {
     let mut unique: Vec<PageRef> = Vec::with_capacity(pages.len());
+    let mut table: Vec<u32> = Vec::with_capacity(pages.len());
     let mut slot_of: HashMap<PageId, u32> = HashMap::with_capacity(pages.len());
     for page in pages {
         match slot_of.get(&page.id()) {
-            Some(slot) => {
-                if !Arc::ptr_eq(&unique[*slot as usize], page) {
+            Some(&slot) => {
+                if !Arc::ptr_eq(&unique[slot as usize], page) {
                     return Err(ColdError::ConflictingPageIdentities {
                         id: page.id(),
-                        first_bytes: unique[*slot as usize].bytes(),
+                        first_bytes: unique[slot as usize].bytes(),
                         second_bytes: page.bytes(),
                     });
                 }
+                table.push(slot);
             }
             None => {
                 let slot = u32::try_from(unique.len()).map_err(|_| ColdError::TooManyPages)?;
                 slot_of.insert(page.id(), slot);
                 unique.push(Arc::clone(page));
+                table.push(slot);
             }
         }
     }
-    Ok(unique)
+    Ok((unique, table))
+}
+
+fn unique_allocations(pages: &[PageRef]) -> Result<Vec<PageRef>, ColdError> {
+    unique_allocations_and_table(pages).map(|(unique, _)| unique)
 }
 
 /// The byte length of a serialised payload.
@@ -1100,6 +1181,19 @@ impl<'a> Cursor<'a> {
 struct Store {
     tree: PathBuf,
     limit: u64,
+    file_prepare: Option<fn(&File)>,
+    #[cfg(test)]
+    pause_writes: Arc<AtomicBool>,
+    #[cfg(test)]
+    writer_blocked: Arc<AtomicBool>,
+    #[cfg(test)]
+    pause_reads: Arc<AtomicBool>,
+    #[cfg(test)]
+    reader_blocked: Arc<AtomicBool>,
+    #[cfg(test)]
+    fail_next_record_publish: Arc<AtomicBool>,
+    #[cfg(test)]
+    fail_next_remove: Arc<AtomicBool>,
 }
 
 impl Store {
@@ -1108,10 +1202,34 @@ impl Store {
     /// The quota is carried here rather than looked up on each read because it
     /// is the bound a read is allowed to trust: nothing this tier wrote could
     /// ever be larger, so a payload that is has not come from a write of ours.
+    #[cfg(test)]
     fn new(root: &Path, limit: u64) -> Self {
+        Self::with_file_prepare(root, limit, None)
+    }
+
+    fn with_file_prepare(root: &Path, limit: u64, file_prepare: Option<fn(&File)>) -> Self {
         Self {
             tree: root.join(TREE_DIR),
             limit,
+            file_prepare,
+            #[cfg(test)]
+            pause_writes: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            writer_blocked: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            pause_reads: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            reader_blocked: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            fail_next_record_publish: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            fail_next_remove: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn prepare_file(&self, file: &File) {
+        if let Some(hook) = self.file_prepare {
+            hook(file);
         }
     }
 
@@ -1234,6 +1352,14 @@ impl Store {
         digest: NamespaceDigest,
     ) -> Result<(u64, u32), ColdError> {
         note_disk_thread();
+        #[cfg(test)]
+        if self.pause_writes.load(Ordering::Acquire) {
+            self.writer_blocked.store(true, Ordering::Release);
+            while self.pause_writes.load(Ordering::Acquire) {
+                thread::sleep(std::time::Duration::from_millis(1));
+            }
+            self.writer_blocked.store(false, Ordering::Release);
+        }
         let final_path = self.payload_path(digest, point.depth());
         self.ensure_no_link(&final_path)?;
         let parent = final_path.parent().ok_or(ColdError::UnusableRoot)?;
@@ -1258,69 +1384,74 @@ impl Store {
         parent: &Path,
     ) -> Result<(u64, u32), ColdError> {
         let mut checksum = Crc32c::new();
-        let mut file = File::create(temporary)?;
+        let file = File::create(temporary)?;
+        self.prepare_file(&file);
+        let mut writer = BufWriter::with_capacity(WRITE_CHUNK_BYTES, file);
         let mut written = 0u64;
 
         let count = u32::try_from(point.tokens().len()).map_err(|_| ColdError::TooManyPages)?;
-        emit(&mut file, &mut checksum, &count.to_le_bytes())?;
+        emit(&mut writer, &mut checksum, &count.to_le_bytes())?;
         written += 4;
         for token in point.tokens() {
-            emit(&mut file, &mut checksum, &token.to_le_bytes())?;
+            emit(&mut writer, &mut checksum, &token.to_le_bytes())?;
             written += 4;
         }
 
         let table_count = u32::try_from(point.table.len()).map_err(|_| ColdError::TooManyPages)?;
-        emit(&mut file, &mut checksum, &table_count.to_le_bytes())?;
+        emit(&mut writer, &mut checksum, &table_count.to_le_bytes())?;
         written += 4;
         for slot in &point.table {
-            emit(&mut file, &mut checksum, &slot.to_le_bytes())?;
+            emit(&mut writer, &mut checksum, &slot.to_le_bytes())?;
             written += 4;
         }
 
         let page_count = u32::try_from(point.unique.len()).map_err(|_| ColdError::TooManyPages)?;
-        emit(&mut file, &mut checksum, &page_count.to_le_bytes())?;
+        emit(&mut writer, &mut checksum, &page_count.to_le_bytes())?;
         written += 4;
         for page in &point.unique {
-            emit(&mut file, &mut checksum, &page.id().index().to_le_bytes())?;
+            emit(&mut writer, &mut checksum, &page.id().index().to_le_bytes())?;
             written += 8;
             let length = u32::try_from(page.bytes()).map_err(|_| ColdError::TooManyPages)?;
-            emit(&mut file, &mut checksum, &length.to_le_bytes())?;
+            emit(&mut writer, &mut checksum, &length.to_le_bytes())?;
             written += 4;
-            // The borrowed view goes straight to the file: persisting a point
-            // copies no page into the tier's own memory.
+            // The borrowed view goes straight to the buffered writer: persisting
+            // a point copies no page into the tier's own memory.
             for chunk in page.as_bytes().chunks(WRITE_CHUNK_BYTES) {
-                emit(&mut file, &mut checksum, chunk)?;
+                emit(&mut writer, &mut checksum, chunk)?;
                 written += chunk.len() as u64;
             }
         }
 
         match point.snapshot() {
             None => {
-                emit(&mut file, &mut checksum, &[0u8])?;
+                emit(&mut writer, &mut checksum, &[0u8])?;
                 written += 1;
             }
             Some(snapshot) => {
-                emit(&mut file, &mut checksum, &[1u8])?;
+                emit(&mut writer, &mut checksum, &[1u8])?;
                 written += 1;
                 let depth = u32::try_from(snapshot.depth()).map_err(|_| ColdError::TooManyPages)?;
-                emit(&mut file, &mut checksum, &depth.to_le_bytes())?;
+                emit(&mut writer, &mut checksum, &depth.to_le_bytes())?;
                 written += 4;
                 let flag = u8::from(snapshot.is_complete());
-                emit(&mut file, &mut checksum, &[flag])?;
+                emit(&mut writer, &mut checksum, &[flag])?;
                 written += 1;
                 for part in [&snapshot.state().convolution, &snapshot.state().recurrent] {
                     let length = u32::try_from(part.len()).map_err(|_| ColdError::TooManyPages)?;
-                    emit(&mut file, &mut checksum, &length.to_le_bytes())?;
+                    emit(&mut writer, &mut checksum, &length.to_le_bytes())?;
                     written += 4;
                     for chunk in part.chunks(WRITE_CHUNK_BYTES) {
-                        emit(&mut file, &mut checksum, chunk)?;
+                        emit(&mut writer, &mut checksum, chunk)?;
                         written += chunk.len() as u64;
                     }
                 }
             }
         }
 
-        file.flush()?;
+        writer.flush()?;
+        let file = writer
+            .into_inner()
+            .map_err(std::io::IntoInnerError::into_error)?;
         file.sync_all()?;
         drop(file);
         fs::rename(temporary, final_path)?;
@@ -1354,6 +1485,14 @@ impl Store {
     /// concern and is left where it was.
     fn read_payload(&self, record: &Record) -> Result<Payload, ColdError> {
         note_disk_thread();
+        #[cfg(test)]
+        if self.pause_reads.load(Ordering::Acquire) {
+            self.reader_blocked.store(true, Ordering::Release);
+            while self.pause_reads.load(Ordering::Acquire) {
+                thread::sleep(std::time::Duration::from_millis(1));
+            }
+            self.reader_blocked.store(false, Ordering::Release);
+        }
         let path = self.payload_path(record.digest, record.depth);
         self.ensure_no_link(&path)?;
 
@@ -1373,7 +1512,9 @@ impl Store {
             });
         }
 
-        let bytes = match read_bounded(&path, expected).map_err(|_| ColdError::PayloadUnreadable)? {
+        let bytes = match read_bounded_with(&path, expected, self.file_prepare)
+            .map_err(|_| ColdError::PayloadUnreadable)?
+        {
             Bounded::Read(bytes) => bytes,
             Bounded::TooLong { found } if found > limit => {
                 // Over the quota as well as over the record, so the quota is what
@@ -1406,13 +1547,67 @@ impl Store {
 
     /// Publish the record that names an already-landed payload.
     fn publish_record(&self, record: &Record) -> Result<u64, ColdError> {
+        #[cfg(test)]
+        if self.fail_next_record_publish.swap(false, Ordering::AcqRel) {
+            return Err(ColdError::UnusableRoot);
+        }
         let path = self.record_path(record.digest, record.depth);
         self.write_durably(&path, &record.encode()?)
+    }
+
+    /// Measure the existing `{depth}.pay` + `{depth}.rec` bytes on disk for
+    /// `(digest, depth)` before an overwrite mutates either file.
+    fn existing_entry_bytes(&self, digest: NamespaceDigest, depth: usize) -> u64 {
+        note_disk_thread();
+        let mut total = 0u64;
+        for path in [
+            self.record_path(digest, depth),
+            self.payload_path(digest, depth),
+        ] {
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if !meta.is_dir() && !meta.file_type().is_symlink() {
+                    total = total.saturating_add(meta.len());
+                }
+            }
+        }
+        total
+    }
+
+    /// Re-read a single published record at `(digest, depth)` while holding its
+    /// per-entry lock so an adoption sees any concurrent overwrite or removal.
+    fn read_record(
+        &self,
+        digest: NamespaceDigest,
+        depth: usize,
+    ) -> Result<Option<Record>, ColdError> {
+        note_disk_thread();
+        let path = self.record_path(digest, depth);
+        self.ensure_no_link(&path)?;
+        let bytes = match read_bounded(&path, MAX_RECORD_BYTES) {
+            Ok(Bounded::Read(bytes)) => bytes,
+            Ok(Bounded::TooLong { .. }) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Ok(None),
+        };
+        let Ok(record) = Record::decode(&bytes) else {
+            return Ok(None);
+        };
+        if record.digest != digest || record.depth != depth {
+            return Ok(None);
+        }
+        Ok(Some(record))
     }
 
     /// Remove a record and its payload, returning the bytes actually freed.
     fn remove(&self, digest: NamespaceDigest, depth: usize) -> Result<u64, ColdError> {
         note_disk_thread();
+        #[cfg(test)]
+        if self.fail_next_remove.swap(false, Ordering::AcqRel) {
+            return Err(ColdError::RemoveFailed {
+                path: self.record_path(digest, depth).display().to_string(),
+                reason: "injected remove fault".to_owned(),
+            });
+        }
         self.ensure_no_link(&self.record_path(digest, depth))?;
         self.ensure_no_link(&self.payload_path(digest, depth))?;
         let mut freed = 0;
@@ -1718,7 +1913,18 @@ enum Bounded {
 /// a record that will not read is truncated, and this helper is not the place to
 /// decide which of those it is looking at.
 fn read_bounded(path: &Path, expected: u64) -> std::io::Result<Bounded> {
+    read_bounded_with(path, expected, None)
+}
+
+fn read_bounded_with(
+    path: &Path,
+    expected: u64,
+    file_prepare: Option<fn(&File)>,
+) -> std::io::Result<Bounded> {
     let mut file = File::open(path)?;
+    if let Some(hook) = file_prepare {
+        hook(&file);
+    }
     let found = file.metadata()?.len();
     if found > expected {
         return Ok(Bounded::TooLong { found });
@@ -1737,19 +1943,24 @@ fn read_bounded(path: &Path, expected: u64) -> std::io::Result<Bounded> {
 }
 
 /// Write `bytes` and fold them into `checksum`.
-fn emit(file: &mut File, checksum: &mut Crc32c, bytes: &[u8]) -> Result<(), ColdError> {
-    file.write_all(bytes)?;
+fn emit<W: Write>(writer: &mut W, checksum: &mut Crc32c, bytes: &[u8]) -> Result<(), ColdError> {
+    writer.write_all(bytes)?;
     checksum.update(bytes);
     Ok(())
 }
 
+/// Monotonic counter keeping concurrent writer and reader temporary files
+/// distinct when refreshing `.rec` metadata alongside background writes.
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
 /// The path the bytes that are still being written live on.
 fn temporary_path(final_path: &Path) -> PathBuf {
+    let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
     let mut name = final_path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "payload".to_owned());
-    name.push_str(".tmp");
+    name.push_str(&format!(".{id}.tmp"));
     final_path.with_file_name(name)
 }
 
@@ -1840,6 +2051,7 @@ struct Payload {
 struct DiskAccount {
     used: AtomicU64,
     pending: AtomicU64,
+    reclaiming: AtomicU64,
     quota: u64,
 }
 
@@ -1848,16 +2060,42 @@ impl DiskAccount {
         Self {
             used: AtomicU64::new(used),
             pending: AtomicU64::new(0),
+            reclaiming: AtomicU64::new(0),
             quota,
         }
     }
 
     fn used(&self) -> u64 {
-        self.used.load(Ordering::Acquire)
+        self.used
+            .load(Ordering::Acquire)
+            .saturating_sub(self.reclaiming.load(Ordering::Acquire))
     }
 
     fn pending(&self) -> u64 {
         self.pending.load(Ordering::Acquire)
+    }
+
+    fn begin_evict(&self, credited: u64) {
+        if credited > 0 {
+            self.reclaiming.fetch_add(credited, Ordering::AcqRel);
+        }
+    }
+
+    fn settle_evict(&self, credited: u64, actual_freed: u64) {
+        if actual_freed > 0 {
+            let _ = self
+                .used
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                    Some(used.saturating_sub(actual_freed))
+                });
+        }
+        if credited > 0 {
+            let _ = self
+                .reclaiming
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |rec| {
+                    Some(rec.saturating_sub(credited))
+                });
+        }
     }
 
     /// Reserve `demand` bytes, or refuse by name.
@@ -1865,7 +2103,7 @@ impl DiskAccount {
     /// This runs **before** the payload is written, so a tier cannot spend past
     /// its quota and discover it afterwards.
     fn reserve(self: &Arc<Self>, demand: u64) -> Result<DiskReservation, ColdError> {
-        let used = self.used.load(Ordering::Acquire);
+        let used = self.used();
         let pending = self.pending.load(Ordering::Acquire);
         let committed = used.saturating_add(pending);
         let total = committed
@@ -1889,14 +2127,49 @@ impl DiskAccount {
         })
     }
 
-    /// Record that a reservation's bytes really landed.
-    fn commit(reservation: &mut DiskReservation, actual: u64) {
+    /// Record that a reservation's bytes really landed, accounting for any
+    /// `prior_bytes` that an overwritten `(digest, depth)` entry already held.
+    fn commit_replacing(reservation: &mut DiskReservation, actual: u64, prior_bytes: u64) {
         reservation
             .account
             .pending
             .fetch_sub(reservation.bytes, Ordering::AcqRel);
-        reservation.account.used.fetch_add(actual, Ordering::AcqRel);
+        let _ = reservation
+            .account
+            .used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                Some(used.saturating_sub(prior_bytes).saturating_add(actual))
+            });
         reservation.settled = true;
+    }
+
+    /// Credit back on-disk bytes actually freed when invalidating or collecting
+    /// a record under its lock.
+    fn credit_freed(&self, freed_bytes: u64) {
+        if freed_bytes == 0 {
+            return;
+        }
+        let _ = self
+            .used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                Some(used.saturating_sub(freed_bytes))
+            });
+    }
+
+    /// Reconcile `used` when an entry with `prior_bytes` on disk is left with
+    /// `remaining_bytes` after a failed record publish and cleanup attempt.
+    fn reconcile_failed_publish(&self, prior_bytes: u64, remaining_bytes: u64) {
+        if prior_bytes == remaining_bytes {
+            return;
+        }
+        let _ = self
+            .used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                Some(
+                    used.saturating_sub(prior_bytes)
+                        .saturating_add(remaining_bytes),
+                )
+            });
     }
 
     /// Give a reservation back without spending it.
@@ -1984,23 +2257,205 @@ impl RateLedger {
 // Work handed to the worker
 // ---------------------------------------------------------------------------
 
-/// One unit of work for the worker.
+/// Coordinates filesystem access between `cache-cold-writer` and
+/// `cache-cold-reader` at per-`(NamespaceDigest, depth)` granularity (and
+/// whole-namespace exclusion for `Collect`), while letting immediate
+/// (`write_delay_ms == 0`) adoptions wait for already-submitted candidate
+/// writes in the same namespace.
+struct RecordLocks {
+    state: std::sync::Mutex<RecordLockState>,
+    changed: std::sync::Condvar,
+    next_generation: AtomicU64,
+}
+
+impl Default for RecordLocks {
+    fn default() -> Self {
+        Self {
+            state: std::sync::Mutex::new(RecordLockState::default()),
+            changed: std::sync::Condvar::new(),
+            next_generation: AtomicU64::new(1),
+        }
+    }
+}
+
+#[derive(Default)]
+struct RecordLockState {
+    active_records: HashSet<(NamespaceDigest, usize)>,
+    active_namespaces: HashSet<NamespaceDigest>,
+    queued_immediate: HashMap<(NamespaceDigest, usize), usize>,
+    closed: bool,
+}
+
+impl RecordLocks {
+    /// Issue a strictly increasing generation while holding `_record_guard` or
+    /// `_ns_guard` so `ColdTier::tick` orders events by true on-disk sequence.
+    fn bump_generation(&self) -> u64 {
+        self.next_generation.fetch_add(1, Ordering::AcqRel)
+    }
+
+    fn lock_record(self: &Arc<Self>, digest: NamespaceDigest, depth: usize) -> RecordLockGuard {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while state.active_namespaces.contains(&digest)
+            || state.active_records.contains(&(digest, depth))
+        {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        state.active_records.insert((digest, depth));
+        drop(state);
+        RecordLockGuard {
+            shared: Arc::clone(self),
+            key: (digest, depth),
+        }
+    }
+
+    fn lock_namespace(self: &Arc<Self>, digest: NamespaceDigest) -> NamespaceLockGuard {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while state.active_namespaces.contains(&digest)
+            || state.active_records.iter().any(|&(d, _)| d == digest)
+        {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        state.active_namespaces.insert(digest);
+        drop(state);
+        NamespaceLockGuard {
+            shared: Arc::clone(self),
+            digest,
+        }
+    }
+
+    fn track_immediate_write(
+        self: &Arc<Self>,
+        digest: NamespaceDigest,
+        depth: usize,
+    ) -> ImmediateWriteGuard {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *state.queued_immediate.entry((digest, depth)).or_insert(0) += 1;
+        drop(state);
+        ImmediateWriteGuard {
+            shared: Arc::clone(self),
+            key: (digest, depth),
+        }
+    }
+
+    fn wait_for_immediate_writes(&self, digest: NamespaceDigest, max_depth: usize) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !state.closed
+            && state
+                .queued_immediate
+                .keys()
+                .any(|&(d, depth)| d == digest && depth <= max_depth)
+        {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.closed = true;
+        drop(state);
+        self.changed.notify_all();
+    }
+}
+
+struct RecordLockGuard {
+    shared: Arc<RecordLocks>,
+    key: (NamespaceDigest, usize),
+}
+
+impl Drop for RecordLockGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.active_records.remove(&self.key);
+        drop(state);
+        self.shared.changed.notify_all();
+    }
+}
+
+struct NamespaceLockGuard {
+    shared: Arc<RecordLocks>,
+    digest: NamespaceDigest,
+}
+
+impl Drop for NamespaceLockGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.active_namespaces.remove(&self.digest);
+        drop(state);
+        self.shared.changed.notify_all();
+    }
+}
+
+struct ImmediateWriteGuard {
+    shared: Arc<RecordLocks>,
+    key: (NamespaceDigest, usize),
+}
+
+impl Drop for ImmediateWriteGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = state.queued_immediate.get_mut(&self.key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.queued_immediate.remove(&self.key);
+            }
+        }
+        drop(state);
+        self.shared.changed.notify_all();
+    }
+}
+
+/// One unit of write-side work for the writer thread.
 ///
-/// The worker owns every disk operation, and nothing a decode step calls ever
-/// produces one of these by doing I/O itself.
-enum Command {
+/// Kept on its own channel so multi-gigabyte payload `fsync` calls never block
+/// foreground `Adopt` reads.
+enum WriteCommand {
     Write {
         request: u64,
-        point: RestorePoint,
+        point: Arc<RestorePoint>,
         reservation: DiskReservation,
         published_ms: u64,
+        immediate_guard: Option<ImmediateWriteGuard>,
     },
-    Adopt {
-        request: u64,
-        namespace: Namespace,
-        tokens: Vec<u32>,
-        page_size: usize,
-        grid: usize,
+    Evict {
+        digest: NamespaceDigest,
+        depth: usize,
+        credited: u64,
     },
     Collect {
         digest: NamespaceDigest,
@@ -2008,6 +2463,18 @@ enum Command {
     },
     /// The clock moved. Re-offer whatever has waited out its delay.
     Flush,
+    Stop,
+}
+
+/// One unit of read-side work for the dedicated reader thread.
+enum ReadCommand {
+    Adopt {
+        request: u64,
+        namespace: Namespace,
+        tokens: Vec<u32>,
+        page_size: usize,
+        grid: usize,
+    },
     Stop,
 }
 
@@ -2104,10 +2571,16 @@ pub struct ColdRestore {
     verified: bool,
     reason: Option<ColdError>,
     invalidated: usize,
+    invalidated_depths: Vec<(usize, u64)>,
 }
 
 impl ColdRestore {
-    fn empty(namespace: Namespace, reason: Option<ColdError>, invalidated: usize) -> Self {
+    fn empty(
+        namespace: Namespace,
+        reason: Option<ColdError>,
+        invalidated: usize,
+        invalidated_depths: Vec<(usize, u64)>,
+    ) -> Self {
         Self {
             namespace,
             tokens: Vec::new(),
@@ -2116,6 +2589,7 @@ impl ColdRestore {
             verified: false,
             reason,
             invalidated,
+            invalidated_depths,
         }
     }
 
@@ -2178,66 +2652,141 @@ impl ColdRestore {
 struct Deferred {
     request: u64,
     due_ms: u64,
-    point: RestorePoint,
+    point: Arc<RestorePoint>,
     reservation: DiskReservation,
+    immediate_guard: Option<ImmediateWriteGuard>,
 }
 
-/// The thread that owns every disk operation.
+type InFlightMap = Arc<std::sync::Mutex<HashMap<u64, Arc<RestorePoint>>>>;
+
+/// Internal ordering stamp paired with a [`ColdEvent`] on the worker channel.
+enum WorkerNote {
+    None,
+    Persisted {
+        generation: u64,
+    },
+    FailedOverwriteCleared {
+        digest: NamespaceDigest,
+        depth: usize,
+        generation: u64,
+    },
+    Collected {
+        digest: NamespaceDigest,
+        depth: usize,
+        generation: u64,
+    },
+}
+
+struct WorkerEvent {
+    event: ColdEvent,
+    note: WorkerNote,
+}
+
+/// Dedicated reader and writer background threads owning every disk operation.
 struct Worker {
-    sender: SyncSender<Command>,
-    receiver: Receiver<ColdEvent>,
-    handle: Option<JoinHandle<()>>,
+    writer_sender: SyncSender<WriteCommand>,
+    reader_sender: SyncSender<ReadCommand>,
+    receiver: Option<Receiver<WorkerEvent>>,
+    writer_handle: Option<JoinHandle<()>>,
+    reader_handle: Option<JoinHandle<()>>,
     clock: Arc<AtomicU64>,
     rate_paused: Arc<AtomicBool>,
+    locks: Arc<RecordLocks>,
+    in_flight_points: InFlightMap,
 }
 
 impl Worker {
     fn start(
         store: Store,
+        account: Arc<DiskAccount>,
         clock: Arc<AtomicU64>,
         entries: usize,
         delay_ms: u64,
         rate_limit: u64,
     ) -> Self {
         // The caller's bound is the outstanding count, which `submit` and
-        // `adopt` check by name. The channel itself carries a few more slots so
-        // that a tick's own nudge cannot fill the transport and make the next
-        // real submission look like pressure it is not: with a queue of one, a
-        // nudge sitting in the only slot would refuse a request the caller had
-        // every right to make.
-        let (command_tx, command_rx) = sync_channel::<Command>(entries + NUDGE_SLOTS);
-        let (event_tx, event_rx) = sync_channel::<ColdEvent>(entries.saturating_mul(4).max(8));
-        let worker_clock = Arc::clone(&clock);
+        // `adopt` check by name. Each channel carries extra headroom so clock
+        // nudges and queued LRU quota evictions never spuriously reject writes.
+        let (writer_tx, writer_rx) =
+            sync_channel::<WriteCommand>((entries + NUDGE_SLOTS).saturating_add(64));
+        let (reader_tx, reader_rx) = sync_channel::<ReadCommand>(entries + NUDGE_SLOTS);
+        let (event_tx, event_rx) = sync_channel::<WorkerEvent>(entries.saturating_mul(8).max(16));
+        let writer_events = event_tx.clone();
+        let reader_events = event_tx;
+        let writer_store = store.clone();
+        let reader_store = store;
+        let writer_account = Arc::clone(&account);
+        let reader_account = account;
+        let writer_clock = Arc::clone(&clock);
+        let reader_clock = Arc::clone(&clock);
         let rate_paused = Arc::new(AtomicBool::new(false));
-        let worker_paused = Arc::clone(&rate_paused);
-        let handle = thread::Builder::new()
-            .name("cache-cold-tier".to_owned())
+        let writer_paused = Arc::clone(&rate_paused);
+        let locks = Arc::new(RecordLocks::default());
+        let writer_locks = Arc::clone(&locks);
+        let reader_locks = Arc::clone(&locks);
+        let in_flight_points: InFlightMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let writer_in_flight = Arc::clone(&in_flight_points);
+        let reader_in_flight = Arc::clone(&in_flight_points);
+        let writer_handle = thread::Builder::new()
+            .name("cache-cold-writer".to_owned())
             .spawn(move || {
-                run_worker(
-                    store,
-                    command_rx,
-                    event_tx,
-                    worker_clock,
-                    worker_paused,
+                run_writer(
+                    writer_store,
+                    writer_account,
+                    writer_rx,
+                    writer_events,
+                    writer_clock,
+                    writer_paused,
+                    writer_locks,
+                    writer_in_flight,
                     delay_ms,
                     rate_limit,
                 );
             })
-            .expect("the cold tier's worker thread could not start");
+            .expect("the cold tier's writer thread could not start");
+        let reader_handle = thread::Builder::new()
+            .name("cache-cold-reader".to_owned())
+            .spawn(move || {
+                run_reader(
+                    reader_store,
+                    reader_account,
+                    reader_rx,
+                    reader_events,
+                    reader_clock,
+                    reader_locks,
+                    reader_in_flight,
+                );
+            })
+            .expect("the cold tier's reader thread could not start");
         Self {
-            sender: command_tx,
-            receiver: event_rx,
-            handle: Some(handle),
+            writer_sender: writer_tx,
+            reader_sender: reader_tx,
+            receiver: Some(event_rx),
+            writer_handle: Some(writer_handle),
+            reader_handle: Some(reader_handle),
             clock,
             rate_paused,
+            locks,
+            in_flight_points,
         }
     }
 
-    fn send(&self, command: Command, entry_limit: usize) -> Result<(), ColdError> {
-        self.sender.try_send(command).map_err(|error| match error {
-            TrySendError::Full(_) => ColdError::QueueFull { limit: entry_limit },
-            TrySendError::Disconnected(_) => ColdError::WorkerGone,
-        })
+    fn send_write(&self, command: WriteCommand, entry_limit: usize) -> Result<(), ColdError> {
+        self.writer_sender
+            .try_send(command)
+            .map_err(|error| match error {
+                TrySendError::Full(_) => ColdError::QueueFull { limit: entry_limit },
+                TrySendError::Disconnected(_) => ColdError::WorkerGone,
+            })
+    }
+
+    fn send_read(&self, command: ReadCommand, entry_limit: usize) -> Result<(), ColdError> {
+        self.reader_sender
+            .try_send(command)
+            .map_err(|error| match error {
+                TrySendError::Full(_) => ColdError::QueueFull { limit: entry_limit },
+                TrySendError::Disconnected(_) => ColdError::WorkerGone,
+            })
     }
 
     /// Offer a clock movement, ignoring a full queue.
@@ -2245,14 +2794,16 @@ impl Worker {
     /// The next tick will offer again, so a dropped flush costs a tick and never
     /// a write.
     fn nudge(&self) {
-        let _ = self.sender.try_send(Command::Flush);
+        let _ = self.writer_sender.try_send(WriteCommand::Flush);
     }
 
-    /// Take everything the worker has finished.
-    fn drain(&self) -> Vec<ColdEvent> {
+    /// Take everything the worker threads have finished.
+    fn drain(&self) -> Vec<WorkerEvent> {
         let mut events = Vec::new();
-        while let Ok(event) = self.receiver.try_recv() {
-            events.push(event);
+        if let Some(receiver) = &self.receiver {
+            while let Ok(event) = receiver.try_recv() {
+                events.push(event);
+            }
         }
         events
     }
@@ -2260,22 +2811,36 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        // The worker is asked to stop and joined, so no file operation outlives
-        // the tier. That is not a clean exit: only `shutdown` is one, and only
-        // `shutdown` clears the trial marker.
-        let _ = self.sender.send(Command::Stop);
-        if let Some(handle) = self.handle.take() {
+        // Both worker threads are asked to stop and joined, so no file operation
+        // outlives the tier. Drop `receiver` before sending `Stop` or joining so
+        // a saturated `event_tx` never blocks either worker thread during Drop.
+        self.locks.close();
+        drop(self.receiver.take());
+        let _ = self.writer_sender.send(WriteCommand::Stop);
+        let _ = self.reader_sender.send(ReadCommand::Stop);
+        if let Some(handle) = self.reader_handle.take() {
             let _ = handle.join();
         }
+        if let Some(handle) = self.writer_handle.take() {
+            let _ = handle.join();
+        }
+        self.in_flight_points
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 }
 
-fn run_worker(
+#[allow(clippy::too_many_arguments)]
+fn run_writer(
     store: Store,
-    commands: Receiver<Command>,
-    events: SyncSender<ColdEvent>,
+    account: Arc<DiskAccount>,
+    commands: Receiver<WriteCommand>,
+    events: SyncSender<WorkerEvent>,
     clock: Arc<AtomicU64>,
     rate_paused: Arc<AtomicBool>,
+    locks: Arc<RecordLocks>,
+    in_flight_points: InFlightMap,
     delay_ms: u64,
     rate_limit: u64,
 ) {
@@ -2289,6 +2854,8 @@ fn run_worker(
             &mut ledger,
             &clock,
             &rate_paused,
+            &locks,
+            &in_flight_points,
             rate_limit,
         );
         let command = match commands.recv() {
@@ -2296,13 +2863,14 @@ fn run_worker(
             Err(_) => return,
         };
         match command {
-            Command::Stop => return,
-            Command::Flush => {}
-            Command::Write {
+            WriteCommand::Stop => return,
+            WriteCommand::Flush => {}
+            WriteCommand::Write {
                 request,
                 point,
                 reservation,
                 published_ms,
+                immediate_guard,
             } => {
                 // The publication delay is waited out before anything is
                 // written, so a prompt that is re-issued inside the window never
@@ -2312,47 +2880,171 @@ fn run_worker(
                     due_ms: published_ms.saturating_add(delay_ms),
                     point,
                     reservation,
+                    immediate_guard,
                 });
             }
-            Command::Adopt {
+            WriteCommand::Evict {
+                digest,
+                depth,
+                credited,
+            } => {
+                let _ns_guard = locks.lock_namespace(digest);
+                let actual_freed = store.remove(digest, depth).unwrap_or(0);
+                let _ = locks.bump_generation();
+                account.settle_evict(credited, actual_freed);
+            }
+            WriteCommand::Collect { digest, depth } => {
+                let remove_result = {
+                    let _ns_guard = locks.lock_namespace(digest);
+                    store.remove(digest, depth).map(|bytes| {
+                        account.credit_freed(bytes);
+                        let generation = locks.bump_generation();
+                        (bytes, generation)
+                    })
+                };
+                match remove_result {
+                    Ok((bytes, generation)) => {
+                        let _ = events.send(WorkerEvent {
+                            event: ColdEvent::Collected { bytes },
+                            note: WorkerNote::Collected {
+                                digest,
+                                depth,
+                                generation,
+                            },
+                        });
+                    }
+                    Err(_) => {
+                        // A cleanup that could not happen is reported as a cleanup
+                        // that could not happen. Reporting it as a failed write
+                        // would settle a submission nobody made.
+                        let _ = events.send(WorkerEvent {
+                            event: ColdEvent::CollectFailed { digest, depth },
+                            note: WorkerNote::None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn best_in_flight_point(
+    in_flight_points: &InFlightMap,
+    namespace: &Namespace,
+    tokens: &[u32],
+    page_size: usize,
+    grid: usize,
+) -> Option<Arc<RestorePoint>> {
+    let guard = in_flight_points
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .values()
+        .filter(|point| {
+            point.namespace() == namespace
+                && point.page_size() == page_size
+                && point.grid() == grid
+                && point.depth() <= tokens.len()
+                && tokens.starts_with(point.tokens())
+        })
+        .max_by_key(|point| point.depth())
+        .cloned()
+}
+
+fn restore_from_in_flight(
+    point: &RestorePoint,
+    invalidated: usize,
+    invalidated_depths: Vec<(usize, u64)>,
+) -> ColdRestore {
+    ColdRestore {
+        namespace: point.namespace().clone(),
+        tokens: point.tokens().to_vec(),
+        pages: point.pages().to_vec(),
+        snapshot: point.snapshot().cloned(),
+        verified: true,
+        reason: None,
+        invalidated,
+        invalidated_depths,
+    }
+}
+
+fn run_reader(
+    store: Store,
+    account: Arc<DiskAccount>,
+    commands: Receiver<ReadCommand>,
+    events: SyncSender<WorkerEvent>,
+    clock: Arc<AtomicU64>,
+    locks: Arc<RecordLocks>,
+    in_flight_points: InFlightMap,
+) {
+    while let Ok(command) = commands.recv() {
+        match command {
+            ReadCommand::Stop => return,
+            ReadCommand::Adopt {
                 request,
                 namespace,
                 tokens,
                 page_size,
                 grid,
             } => {
+                let mem_hit =
+                    best_in_flight_point(&in_flight_points, &namespace, &tokens, page_size, grid);
+                let max_aligned = tokens
+                    .len()
+                    .checked_div(page_size)
+                    .map_or(tokens.len(), |q| q * page_size);
+                if let Some(point) = mem_hit.as_ref().filter(|p| p.depth() >= max_aligned) {
+                    let now = clock.load(Ordering::Acquire);
+                    let restore = restore_from_in_flight(point, 0, Vec::new());
+                    let _ = events.send(WorkerEvent {
+                        event: ColdEvent::Adopted {
+                            request,
+                            restore: Box::new(restore),
+                            at_ms: now,
+                            freed_bytes: 0,
+                        },
+                        note: WorkerNote::None,
+                    });
+                    continue;
+                }
+
+                locks.wait_for_immediate_writes(NamespaceDigest::of(&namespace), tokens.len());
                 let now = clock.load(Ordering::Acquire);
-                let (restore, freed) = adopt(&store, namespace, &tokens, page_size, grid, now);
-                let _ = events.send(ColdEvent::Adopted {
-                    request,
-                    restore: Box::new(restore),
-                    at_ms: now,
-                    freed_bytes: freed,
+                let (mut restore, freed) = adopt(
+                    &store, &account, &locks, namespace, &tokens, page_size, grid, now,
+                );
+                if let Some(point) = mem_hit.filter(|p| p.depth() > restore.depth()) {
+                    restore = restore_from_in_flight(
+                        &point,
+                        restore.invalidated,
+                        restore.invalidated_depths,
+                    );
+                }
+                let _ = events.send(WorkerEvent {
+                    event: ColdEvent::Adopted {
+                        request,
+                        restore: Box::new(restore),
+                        at_ms: now,
+                        freed_bytes: freed,
+                    },
+                    note: WorkerNote::None,
                 });
             }
-            Command::Collect { digest, depth } => match store.remove(digest, depth) {
-                Ok(bytes) => {
-                    let _ = events.send(ColdEvent::Collected { bytes });
-                }
-                Err(_) => {
-                    // A cleanup that could not happen is reported as a cleanup
-                    // that could not happen. Reporting it as a failed write
-                    // would settle a submission nobody made.
-                    let _ = events.send(ColdEvent::CollectFailed { digest, depth });
-                }
-            },
         }
     }
 }
 
 /// Write everything whose publication delay has passed.
+#[allow(clippy::too_many_arguments)]
 fn write_due(
     store: &Store,
-    events: &SyncSender<ColdEvent>,
+    events: &SyncSender<WorkerEvent>,
     deferred: &mut VecDeque<Deferred>,
     ledger: &mut RateLedger,
     clock: &AtomicU64,
     rate_paused: &AtomicBool,
+    locks: &Arc<RecordLocks>,
+    in_flight_points: &InFlightMap,
     rate_limit: u64,
 ) {
     let now = clock.load(Ordering::Acquire);
@@ -2368,35 +3060,105 @@ fn write_due(
         let digest = NamespaceDigest::of(item.point.namespace());
         if !ledger.admit(now, demand, rate_limit) {
             rate_paused.store(true, Ordering::Release);
-            let _ = events.send(ColdEvent::WriteRatePaused { limit: rate_limit });
+            in_flight_points
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&item.request);
+            let _ = events.send(WorkerEvent {
+                event: ColdEvent::WriteRatePaused { limit: rate_limit },
+                note: WorkerNote::None,
+            });
             DiskAccount::release(&mut item.reservation);
-            let _ = events.send(ColdEvent::WriteFailed {
-                request: item.request,
-                depth,
-                error: ColdError::WriteRatePaused { limit: rate_limit },
+            drop(item.immediate_guard.take());
+            let _ = events.send(WorkerEvent {
+                event: ColdEvent::WriteFailed {
+                    request: item.request,
+                    depth,
+                    error: ColdError::WriteRatePaused { limit: rate_limit },
+                },
+                note: WorkerNote::None,
             });
             continue;
         }
         rate_paused.store(false, Ordering::Release);
-        match persist(store, item.point, now) {
-            Ok((payload_bytes, record_bytes)) => {
-                DiskAccount::commit(&mut item.reservation, payload_bytes + record_bytes);
-                let _ = events.send(ColdEvent::Persisted {
-                    request: item.request,
-                    digest,
-                    depth,
-                    bytes: payload_bytes + record_bytes,
-                    at_ms: now,
+        let outcome = {
+            let _record_guard = locks.lock_record(digest, depth);
+            let prior_on_disk = store.existing_entry_bytes(digest, depth);
+            let raw_used = item.reservation.account.used.load(Ordering::Acquire);
+            let quota = item.reservation.account.quota;
+            let write_res = if raw_used
+                .saturating_sub(prior_on_disk)
+                .saturating_add(item.reservation.bytes)
+                > quota
+            {
+                Err((
+                    ColdError::QuotaExceeded {
+                        demand: item.reservation.bytes,
+                        limit: quota,
+                        committed: raw_used,
+                    },
+                    prior_on_disk,
+                    prior_on_disk,
+                ))
+            } else {
+                persist(store, &item.point, now)
+            };
+            let res = match write_res {
+                Ok((payload_bytes, record_bytes, prior_bytes)) => {
+                    let bytes = payload_bytes + record_bytes;
+                    DiskAccount::commit_replacing(&mut item.reservation, bytes, prior_bytes);
+                    let generation = locks.bump_generation();
+                    Ok((bytes, generation))
+                }
+                Err((error, prior_bytes, remaining_bytes)) => {
+                    item.reservation
+                        .account
+                        .reconcile_failed_publish(prior_bytes, remaining_bytes);
+                    DiskAccount::release(&mut item.reservation);
+                    let cleared_gen =
+                        (prior_bytes > 0 && remaining_bytes == 0).then(|| locks.bump_generation());
+                    Err((error, cleared_gen))
+                }
+            };
+            in_flight_points
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&item.request);
+            res
+        };
+        match outcome {
+            Ok((bytes, generation)) => {
+                drop(item.immediate_guard.take());
+                let _ = events.send(WorkerEvent {
+                    event: ColdEvent::Persisted {
+                        request: item.request,
+                        digest,
+                        depth,
+                        bytes,
+                        at_ms: now,
+                    },
+                    note: WorkerNote::Persisted { generation },
                 });
             }
-            Err(error) => {
+            Err((error, cleared_gen)) => {
                 // A write that failed did not spend the rate budget.
                 ledger.refund(now, demand);
-                DiskAccount::release(&mut item.reservation);
-                let _ = events.send(ColdEvent::WriteFailed {
-                    request: item.request,
-                    depth,
-                    error,
+                drop(item.immediate_guard.take());
+                let note = match cleared_gen {
+                    Some(generation) => WorkerNote::FailedOverwriteCleared {
+                        digest,
+                        depth,
+                        generation,
+                    },
+                    None => WorkerNote::None,
+                };
+                let _ = events.send(WorkerEvent {
+                    event: ColdEvent::WriteFailed {
+                        request: item.request,
+                        depth,
+                        error,
+                    },
+                    note,
                 });
             }
         }
@@ -2407,12 +3169,20 @@ fn write_due(
 ///
 /// The order is the contract: a record is never published for a payload that did
 /// not land. The two stages fail differently, on purpose.
-fn persist(store: &Store, point: RestorePoint, now_ms: u64) -> Result<(u64, u64), ColdError> {
+fn persist(
+    store: &Store,
+    point: &RestorePoint,
+    now_ms: u64,
+) -> Result<(u64, u64, u64), (ColdError, u64, u64)> {
     let digest = NamespaceDigest::of(point.namespace());
+    let depth = point.depth();
+    let prior_bytes = store.existing_entry_bytes(digest, depth);
 
-    // Stage one. If this fails the caller's copy is still in memory, and no
-    // record will exist because none is attempted.
-    let (payload_bytes, checksum) = store.write_payload(&point, digest)?;
+    // Stage one. If this fails the caller's copy is still in memory, any prior
+    // entry at `(digest, depth)` is untouched, and no record write is attempted.
+    let (payload_bytes, checksum) = store
+        .write_payload(point, digest)
+        .map_err(|err| (err, prior_bytes, prior_bytes))?;
 
     let record = Record {
         digest,
@@ -2420,7 +3190,7 @@ fn persist(store: &Store, point: RestorePoint, now_ms: u64) -> Result<(u64, u64)
         weights: point.namespace().weights().to_owned(),
         layout: point.namespace().layout().to_owned(),
         salt: point.namespace().salt().to_owned(),
-        depth: point.depth(),
+        depth,
         page_size: point.page_size(),
         grid: point.grid(),
         payload_bytes,
@@ -2433,29 +3203,33 @@ fn persist(store: &Store, point: RestorePoint, now_ms: u64) -> Result<(u64, u64)
     // Stage two. A record write failure must invalidate the payload, or a
     // half-written record could be read back beside it.
     match store.publish_record(&record) {
-        Ok(record_bytes) => Ok((payload_bytes, record_bytes)),
+        Ok(record_bytes) => Ok((payload_bytes, record_bytes, prior_bytes)),
         Err(error) => {
             let _ = store.remove(digest, record.depth);
-            Err(error)
+            let remaining = store.existing_entry_bytes(digest, record.depth);
+            Err((error, prior_bytes, remaining))
         }
     }
 }
 
 /// Find the deepest record that can actually be restored.
 ///
-/// Walks from the deepest candidate down. A candidate that fails to read, fails
-/// its checksum, or disagrees about the namespace, the layout or the tokens is
-/// invalidated, and the walk continues. The answer is therefore the surviving
-/// shorter prefix rather than a failed request.
+/// Walks from the deepest candidate down. A candidate that fails to read or
+/// fails its checksum is invalidated and removed; a valid candidate whose
+/// namespace, layout, or tokens disagree with this query is left intact on disk
+/// for its own session while the walk continues to shorter candidates.
 ///
-/// Every removal made here returns the bytes it **actually** freed, not the
-/// length the record claimed: the files on disk are the truth, and a copy that
-/// was already truncated or grown would otherwise leave the tier's accounting
-/// holding bytes it does not have. The sum is returned so the caller can give
-/// those bytes back exactly once. A removal that fails frees nothing and
-/// returns nothing, so a copy still on disk stays charged to this tier.
+/// Every removal made here credits the bytes it **actually** freed immediately
+/// under `_record_guard`, not the length the record claimed: the files on disk
+/// are the truth, and crediting under the guard keeps concurrent overwrites in
+/// exact lockstep with `DiskAccount::used`. The sum is also returned for event
+/// telemetry. A removal that fails frees nothing, so a copy still on disk stays
+/// charged to this tier.
+#[allow(clippy::too_many_arguments)]
 fn adopt(
     store: &Store,
+    account: &Arc<DiskAccount>,
+    locks: &Arc<RecordLocks>,
     namespace: Namespace,
     tokens: &[u32],
     page_size: usize,
@@ -2465,20 +3239,32 @@ fn adopt(
     let digest = NamespaceDigest::of(&namespace);
     let records = match store.records() {
         Ok((records, _skipped)) => records,
-        Err(error) => return (ColdRestore::empty(namespace, Some(error), 0), 0),
+        Err(error) => return (ColdRestore::empty(namespace, Some(error), 0, Vec::new()), 0),
     };
 
-    let mut candidates: Vec<&Record> = records
+    let mut candidates: Vec<(NamespaceDigest, usize)> = records
         .iter()
         .filter(|record| record.digest == digest && record.depth <= tokens.len())
+        .map(|record| (record.digest, record.depth))
         .collect();
-    candidates.sort_by_key(|record| std::cmp::Reverse(record.depth));
+    candidates.sort_by_key(|&(_, depth)| std::cmp::Reverse(depth));
+    candidates.dedup();
 
     let mut refusal = None;
     let mut invalidated = 0usize;
+    let mut invalidated_depths = Vec::new();
     // The bytes these invalidations actually took off the disk.
     let mut freed = 0u64;
-    for record in candidates {
+    for (candidate_digest, candidate_depth) in candidates {
+        let _record_guard = locks.lock_record(candidate_digest, candidate_depth);
+        let record = match store.read_record(candidate_digest, candidate_depth) {
+            Ok(Some(record)) => record,
+            Ok(None) => continue,
+            Err(error) => {
+                refusal = Some(error);
+                continue;
+            }
+        };
         if let Err(error) = record.check_namespace(&namespace) {
             refusal = Some(error);
             continue;
@@ -2487,21 +3273,20 @@ fn adopt(
             refusal = Some(error);
             continue;
         }
-        match store.read_payload(record) {
+        match store.read_payload(&record) {
             Ok(payload) => {
                 // The record names a depth; the payload holds the tokens. A
-                // record whose payload is a different prefix is not a match,
-                // even though its checksum is good.
+                // verified sibling prefix whose tokens diverge is not a match
+                // for this query, so leave it intact on disk and continue to
+                // shorter candidates.
                 if payload.tokens != tokens[..record.depth] {
                     refusal = Some(ColdError::TokensDiffer {
                         depth: record.depth,
                     });
-                    freed += store.remove(record.digest, record.depth).unwrap_or(0);
-                    invalidated += 1;
                     continue;
                 }
                 let mut refreshed = record.clone();
-                refreshed.set_last_used_ms(now_ms);
+                refreshed.set_last_used_ms(record.last_used_ms.max(now_ms));
                 let _ = store.publish_record(&refreshed);
                 let pages = expand(&payload);
                 return (
@@ -2513,19 +3298,28 @@ fn adopt(
                         verified: true,
                         reason: None,
                         invalidated,
+                        invalidated_depths,
                     },
                     freed,
                 );
             }
             Err(error) => {
                 // The copy is not trustworthy, so it stops being offered.
-                freed += store.remove(record.digest, record.depth).unwrap_or(0);
+                if let Ok(removed) = store.remove(record.digest, record.depth) {
+                    account.credit_freed(removed);
+                    let generation = locks.bump_generation();
+                    freed += removed;
+                    invalidated_depths.push((record.depth, generation));
+                }
                 invalidated += 1;
                 refusal = Some(error);
             }
         }
     }
-    (ColdRestore::empty(namespace, refusal, invalidated), freed)
+    (
+        ColdRestore::empty(namespace, refusal, invalidated, invalidated_depths),
+        freed,
+    )
 }
 
 /// Expand a payload's page table back into one handle per page-sized block.
@@ -2556,6 +3350,8 @@ pub struct ColdCounters {
     pub invalidated: u64,
     /// Records collected for age.
     pub expired: u64,
+    /// Records evicted in LRU order to make room within the disk quota.
+    pub evicted: u64,
 }
 
 /// One record this tier is tracking.
@@ -2565,6 +3361,8 @@ struct RecordIndex {
     depth: usize,
     last_used_ms: u64,
     bytes: u64,
+    disk_bytes: u64,
+    generation: u64,
 }
 
 /// The cold tier.
@@ -2578,12 +3376,22 @@ pub struct ColdTier {
     worker: Option<Worker>,
     account: Option<Arc<DiskAccount>>,
     outstanding: HashMap<u64, u64>,
+    outstanding_adopts: HashMap<u64, NamespaceDigest>,
+    in_flight_records: HashMap<u64, RecordIndex>,
+    record_generations: HashMap<(NamespaceDigest, usize), u64>,
+    in_flight_collects: usize,
     records: Vec<RecordIndex>,
     next_request: u64,
     counters: ColdCounters,
 }
 
 impl ColdTier {
+    /// Minimum bounded wait when adopting a restore point from the cold tier.
+    pub const MIN_ADOPT_TIMEOUT: std::time::Duration = MIN_ADOPT_TIMEOUT;
+
+    /// Maximum bounded wait when adopting a restore point from the cold tier.
+    pub const MAX_ADOPT_TIMEOUT: std::time::Duration = MAX_ADOPT_TIMEOUT;
+
     /// Open the tier.
     ///
     /// A start that finds the trial marker knows the previous start did not exit
@@ -2600,7 +3408,11 @@ impl ColdTier {
             return Ok(Self::off(config));
         }
         let root = config.root().ok_or(ColdError::Disabled)?.to_path_buf();
-        let store = Store::new(&root, config.disk_quota().unwrap_or(0));
+        let store = Store::with_file_prepare(
+            &root,
+            config.disk_quota().unwrap_or(0),
+            config.file_prepare(),
+        );
         // Refuse a tree that is already a link before writing a marker into
         // it, so a start cannot begin somewhere outside the caller's root.
         store.ensure_no_link(&store.tree.clone())?;
@@ -2616,11 +3428,16 @@ impl ColdTier {
             .records()?
             .0
             .into_iter()
-            .map(|record| RecordIndex {
-                digest: record.digest,
-                depth: record.depth,
-                last_used_ms: record.last_used_ms,
-                bytes: record.payload_bytes,
+            .map(|record| {
+                let rec_bytes = record_len(&record.namespace());
+                RecordIndex {
+                    digest: record.digest,
+                    depth: record.depth,
+                    last_used_ms: record.last_used_ms,
+                    bytes: record.payload_bytes,
+                    disk_bytes: record.payload_bytes.saturating_add(rec_bytes),
+                    generation: 0,
+                }
             })
             .collect();
         let used = store.measure()?;
@@ -2628,6 +3445,7 @@ impl ColdTier {
         let clock = Arc::new(AtomicU64::new(0));
         let worker = Worker::start(
             store.clone(),
+            Arc::clone(&account),
             clock,
             config.queue_entries(),
             config.write_delay_ms(),
@@ -2644,6 +3462,10 @@ impl ColdTier {
             worker: Some(worker),
             account: Some(account),
             outstanding: HashMap::new(),
+            outstanding_adopts: HashMap::new(),
+            in_flight_records: HashMap::new(),
+            record_generations: HashMap::new(),
+            in_flight_collects: 0,
             records,
             next_request: 0,
             counters: ColdCounters::default(),
@@ -2657,6 +3479,10 @@ impl ColdTier {
             worker: None,
             account: None,
             outstanding: HashMap::new(),
+            outstanding_adopts: HashMap::new(),
+            in_flight_records: HashMap::new(),
+            record_generations: HashMap::new(),
+            in_flight_collects: 0,
             records: Vec::new(),
             next_request: 0,
             counters: ColdCounters::default(),
@@ -2698,6 +3524,76 @@ impl ColdTier {
         self.worker.is_some()
     }
 
+    /// Byte size of the deepest tracked on-disk record under `namespace` with
+    /// `depth <= max_depth`, using the in-memory record index with zero disk I/O.
+    pub fn adopt_candidate_bytes(&self, namespace: &Namespace, max_depth: usize) -> Option<u64> {
+        self.adopt_candidate_bytes_deeper(namespace, 0, max_depth)
+    }
+
+    /// Byte size of the deepest tracked on-disk record under `namespace` with
+    /// `min_exclusive_depth < depth <= max_depth`, using the in-memory record
+    /// index with zero disk I/O.
+    ///
+    /// Passing the hot tier's already-restorable depth as `min_exclusive_depth`
+    /// prevents issuing redundant multi-gigabyte SSD adoptions on every
+    /// multi-turn continuation whose prior prefix is already resident in RAM.
+    pub fn adopt_candidate_bytes_deeper(
+        &self,
+        namespace: &Namespace,
+        min_exclusive_depth: usize,
+        max_depth: usize,
+    ) -> Option<u64> {
+        if !self.is_enabled() || min_exclusive_depth >= max_depth {
+            return None;
+        }
+        let digest = NamespaceDigest::of(namespace);
+        self.records
+            .iter()
+            .chain(self.in_flight_records.values())
+            .filter(|record| {
+                record.digest == digest
+                    && record.depth > min_exclusive_depth
+                    && record.depth <= max_depth
+            })
+            .max_by_key(|record| record.depth)
+            .map(|record| record.bytes)
+    }
+
+    /// Bounded timeout for adopting the deepest candidate under `namespace` up
+    /// to `max_depth`, or `None` when no matching record exists in the index.
+    ///
+    /// Scales as `300ms + bytes / (500 MiB/s)` clamped to
+    /// `[MIN_ADOPT_TIMEOUT, MAX_ADOPT_TIMEOUT]`.
+    pub fn suggested_adopt_timeout(
+        &self,
+        namespace: &Namespace,
+        max_depth: usize,
+    ) -> Option<std::time::Duration> {
+        self.suggested_adopt_timeout_deeper(namespace, 0, max_depth)
+    }
+
+    /// Bounded timeout for adopting the deepest candidate strictly deeper than
+    /// `min_exclusive_depth` and at most `max_depth`, or `None` when no deeper
+    /// cold record exists.
+    pub fn suggested_adopt_timeout_deeper(
+        &self,
+        namespace: &Namespace,
+        min_exclusive_depth: usize,
+        max_depth: usize,
+    ) -> Option<std::time::Duration> {
+        let bytes = self.adopt_candidate_bytes_deeper(namespace, min_exclusive_depth, max_depth)?;
+        let transfer_ns =
+            u128::from(bytes).saturating_mul(1_000_000_000) / ADOPT_READ_BYTES_PER_SEC;
+        let transfer = u64::try_from(transfer_ns)
+            .map(std::time::Duration::from_nanos)
+            .unwrap_or(MAX_ADOPT_TIMEOUT);
+        Some(
+            ADOPT_BASE_TIMEOUT
+                .saturating_add(transfer)
+                .clamp(MIN_ADOPT_TIMEOUT, MAX_ADOPT_TIMEOUT),
+        )
+    }
+
     /// Reserve disk quota for `demand` bytes.
     ///
     /// Reserved before the payload is written, and held until the worker reports
@@ -2712,6 +3608,122 @@ impl ColdTier {
             .as_ref()
             .ok_or(ColdError::Disabled)?
             .reserve(demand)
+    }
+
+    /// Whether `(namespace, depth)` is currently present in the published cold index.
+    pub fn contains_record(&self, namespace: &Namespace, depth: usize) -> bool {
+        let digest = NamespaceDigest::of(namespace);
+        self.records
+            .iter()
+            .any(|record| record.digest == digest && record.depth == depth)
+    }
+
+    /// Reserve `demand` bytes against the disk quota, evicting least-recently-used
+    /// cold records (breaking ties by shallower depth first) when the quota is full.
+    ///
+    /// Records whose namespace currently has an in-flight adoption or whose exact
+    /// `(digest, depth)` has an in-flight write are skipped. If `demand` itself
+    /// exceeds the configured disk quota, no records are evicted and
+    /// `ColdError::QuotaExceeded` is returned immediately.
+    pub fn reserve_evicting(&mut self, demand: u64) -> Result<DiskReservation, ColdError> {
+        self.reserve_evicting_for(demand, None)
+    }
+
+    /// Reserve `demand` bytes against the disk quota, evicting cold records when
+    /// the quota is full.
+    ///
+    /// When `prefer_namespace` is `Some`, records belonging to that namespace are
+    /// evicted first (ordered by `(last_used_ms, depth)`), falling back to other
+    /// namespaces in `(last_used_ms, depth)` order only if same-namespace
+    /// reclamation cannot satisfy `demand`.
+    ///
+    /// Records whose namespace currently has an in-flight adoption or whose exact
+    /// `(digest, depth)` has an in-flight write are skipped. If `demand` itself
+    /// exceeds the configured disk quota, no records are evicted and
+    /// `ColdError::QuotaExceeded` is returned immediately.
+    pub fn reserve_evicting_for(
+        &mut self,
+        demand: u64,
+        prefer_namespace: Option<&Namespace>,
+    ) -> Result<DiskReservation, ColdError> {
+        match self.reserve(demand) {
+            Ok(reservation) => return Ok(reservation),
+            Err(ColdError::QuotaExceeded { .. }) => {}
+            Err(err) => return Err(err),
+        }
+
+        let quota = self.config.disk_quota().unwrap_or(0);
+        if demand > quota {
+            return self.reserve(demand);
+        }
+
+        let (Some(account), Some(locks)) = (
+            self.account.clone(),
+            self.worker.as_ref().map(|worker| Arc::clone(&worker.locks)),
+        ) else {
+            return Err(ColdError::Disabled);
+        };
+        let entry_limit = self.config.queue_entries().saturating_add(64);
+        let prefer_digest = prefer_namespace.map(NamespaceDigest::of);
+
+        let mut victims: Vec<(u64, usize, NamespaceDigest, u64)> =
+            self.records
+                .iter()
+                .filter(|record| {
+                    let adopt_in_flight = self
+                        .outstanding_adopts
+                        .values()
+                        .any(|&active| active == record.digest);
+                    let write_in_flight = self.in_flight_records.values().any(|active| {
+                        active.digest == record.digest && active.depth == record.depth
+                    });
+                    !adopt_in_flight && !write_in_flight
+                })
+                .map(|record| {
+                    (
+                        record.last_used_ms,
+                        record.depth,
+                        record.digest,
+                        record.disk_bytes,
+                    )
+                })
+                .collect();
+        victims.sort_unstable_by_key(|&(last_used_ms, depth, digest, _)| {
+            (prefer_digest != Some(digest), last_used_ms, depth)
+        });
+
+        let committed = account.used().saturating_add(account.pending());
+        let needed = committed.saturating_add(demand).saturating_sub(quota);
+        let available_evict: u64 = victims.iter().map(|v| v.3).sum();
+        if available_evict < needed {
+            return self.reserve(demand);
+        }
+
+        for (_, depth, digest, victim_bytes) in victims {
+            if let Ok(reservation) = self.reserve(demand) {
+                return Ok(reservation);
+            }
+            let sent = self.worker.as_ref().is_some_and(|worker| {
+                worker
+                    .send_write(
+                        WriteCommand::Evict {
+                            digest,
+                            depth,
+                            credited: victim_bytes,
+                        },
+                        entry_limit,
+                    )
+                    .is_ok()
+            });
+            if sent {
+                account.begin_evict(victim_bytes);
+                let generation = locks.bump_generation();
+                self.prune_record_before(digest, depth, generation);
+                self.counters.evicted += 1;
+            }
+        }
+
+        self.reserve(demand)
     }
 
     /// Offer a restore point for persistence.
@@ -2762,16 +3774,46 @@ impl ColdTier {
 
         let request = self.next_request;
         self.next_request += 1;
-        worker.send(
-            Command::Write {
+        let digest = NamespaceDigest::of(point.namespace());
+        let depth = point.depth();
+        let immediate = self.config.write_delay_ms() == 0;
+        let immediate_guard = immediate.then(|| worker.locks.track_immediate_write(digest, depth));
+        let shared_point = Arc::new(point);
+        worker
+            .in_flight_points
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(request, Arc::clone(&shared_point));
+        worker.clock.fetch_max(now_ms, Ordering::Release);
+        if let Err(err) = worker.send_write(
+            WriteCommand::Write {
                 request,
-                point,
+                point: shared_point,
                 reservation,
                 published_ms: now_ms,
+                immediate_guard,
             },
             entry_limit,
-        )?;
+        ) {
+            worker
+                .in_flight_points
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&request);
+            return Err(err);
+        }
         self.outstanding.insert(request, demand);
+        self.in_flight_records.insert(
+            request,
+            RecordIndex {
+                digest,
+                depth,
+                last_used_ms: now_ms,
+                bytes: demand,
+                disk_bytes: demand,
+                generation: 0,
+            },
+        );
         Ok(request)
     }
 
@@ -2786,7 +3828,7 @@ impl ColdTier {
         &mut self,
         namespace: &Namespace,
         tokens: &[u32],
-        _now_ms: u64,
+        now_ms: u64,
     ) -> Result<u64, ColdError> {
         let entry_limit = self.config.queue_entries();
         let worker = self.worker.as_ref().ok_or(ColdError::Disabled)?;
@@ -2795,8 +3837,10 @@ impl ColdTier {
         }
         let request = self.next_request;
         self.next_request += 1;
-        worker.send(
-            Command::Adopt {
+        let digest = NamespaceDigest::of(namespace);
+        worker.clock.fetch_max(now_ms, Ordering::Release);
+        worker.send_read(
+            ReadCommand::Adopt {
                 request,
                 namespace: namespace.clone(),
                 tokens: tokens.to_vec(),
@@ -2806,7 +3850,148 @@ impl ColdTier {
             entry_limit,
         )?;
         self.outstanding.insert(request, 0);
+        self.outstanding_adopts.insert(request, digest);
         Ok(request)
+    }
+
+    fn prune_record_before(&mut self, digest: NamespaceDigest, depth: usize, generation: u64) {
+        let latest = self
+            .record_generations
+            .get(&(digest, depth))
+            .copied()
+            .unwrap_or(0);
+        if generation > latest {
+            self.record_generations.insert((digest, depth), generation);
+        }
+        self.records.retain(|record| {
+            !(record.digest == digest && record.depth == depth && record.generation < generation)
+        });
+    }
+
+    fn apply_worker_event(&mut self, WorkerEvent { event, note }: WorkerEvent) -> ColdEvent {
+        match &event {
+            ColdEvent::Persisted {
+                request,
+                digest,
+                depth,
+                bytes,
+                at_ms,
+            } => {
+                self.outstanding.remove(request);
+                self.in_flight_records.remove(request);
+                self.counters.persisted += 1;
+                let generation = match note {
+                    WorkerNote::Persisted { generation } => generation,
+                    _ => 0,
+                };
+                let latest = self
+                    .record_generations
+                    .get(&(*digest, *depth))
+                    .copied()
+                    .unwrap_or(0);
+                if generation >= latest {
+                    self.record_generations
+                        .insert((*digest, *depth), generation);
+                    if let Some(record) = self
+                        .records
+                        .iter_mut()
+                        .find(|record| record.digest == *digest && record.depth == *depth)
+                    {
+                        record.last_used_ms = record.last_used_ms.max(*at_ms);
+                        record.bytes = *bytes;
+                        record.disk_bytes = *bytes;
+                        record.generation = generation;
+                    } else {
+                        self.records.push(RecordIndex {
+                            digest: *digest,
+                            depth: *depth,
+                            last_used_ms: *at_ms,
+                            bytes: *bytes,
+                            disk_bytes: *bytes,
+                            generation,
+                        });
+                    }
+                }
+            }
+            ColdEvent::WriteFailed { request, .. } => {
+                self.outstanding.remove(request);
+                self.in_flight_records.remove(request);
+                self.counters.write_failures += 1;
+                if let WorkerNote::FailedOverwriteCleared {
+                    digest,
+                    depth,
+                    generation,
+                } = note
+                {
+                    self.prune_record_before(digest, depth, generation);
+                }
+            }
+            ColdEvent::Adopted {
+                request,
+                restore,
+                at_ms,
+                freed_bytes: _,
+            } => {
+                // A hit, a miss and a refusal are all completed requests. A
+                // ticket left behind here would hold the queue's only slot
+                // for good and refuse work that has nothing to do with
+                // pressure.
+                //
+                // Bytes deleted during invalidation were already credited to
+                // `DiskAccount::used` inside `_record_guard` at removal time;
+                // `freed_bytes` remains on the event for caller telemetry.
+                self.outstanding.remove(request);
+                self.outstanding_adopts.remove(request);
+                self.counters.adopted += 1;
+                if restore.is_verified() {
+                    self.counters.verified += 1;
+                }
+                self.counters.invalidated += restore.invalidated() as u64;
+                if !restore.invalidated_depths.is_empty() {
+                    let digest = NamespaceDigest::of(restore.namespace());
+                    for &(inv_depth, inv_generation) in &restore.invalidated_depths {
+                        self.prune_record_before(digest, inv_depth, inv_generation);
+                    }
+                }
+                // A read marks its record used at the time the worker did
+                // the read, so the expiry measures real use and not how long
+                // the answer took to arrive.
+                if restore.is_hit() {
+                    let digest = NamespaceDigest::of(restore.namespace());
+                    let depth = restore.depth();
+                    if let Some(record) = self
+                        .records
+                        .iter_mut()
+                        .find(|record| record.digest == digest && record.depth == depth)
+                    {
+                        record.last_used_ms = record.last_used_ms.max(*at_ms);
+                    }
+                }
+            }
+            ColdEvent::Collected { .. } => {
+                // Disk bytes were credited inside `_ns_guard` when `remove`
+                // completed on the writer thread.
+                self.in_flight_collects = self.in_flight_collects.saturating_sub(1);
+                self.counters.expired += 1;
+                if let WorkerNote::Collected {
+                    digest,
+                    depth,
+                    generation,
+                } = note
+                {
+                    self.prune_record_before(digest, depth, generation);
+                }
+            }
+            ColdEvent::CollectFailed { .. } => {
+                // Nothing is settled here. This answers no submission, so
+                // no ticket is removed and no pending bytes change; and the
+                // record is still on disk, so the bytes it occupies stay
+                // charged to this tier.
+                self.in_flight_collects = self.in_flight_collects.saturating_sub(1);
+            }
+            ColdEvent::WriteRatePaused { .. } => {}
+        }
+        event
     }
 
     /// The scheduler's tick: hand the worker the time, collect what it finished,
@@ -2819,7 +4004,7 @@ impl ColdTier {
             return Vec::new();
         }
         if let Some(worker) = self.worker.as_ref() {
-            worker.clock.store(now_ms, Ordering::Release);
+            worker.clock.fetch_max(now_ms, Ordering::Release);
             worker.nudge();
         }
 
@@ -2827,93 +4012,17 @@ impl ColdTier {
         // already answered marks its record used before the age test runs. A
         // read still genuinely in flight holds its ticket, which is what keeps
         // its record out of the sweep.
-        let events = self.worker.as_ref().map(Worker::drain).unwrap_or_default();
-        for event in &events {
-            match event {
-                ColdEvent::Persisted {
-                    request,
-                    digest,
-                    depth,
-                    bytes,
-                    at_ms,
-                } => {
-                    self.outstanding.remove(request);
-                    self.counters.persisted += 1;
-                    self.records.push(RecordIndex {
-                        digest: *digest,
-                        depth: *depth,
-                        last_used_ms: *at_ms,
-                        bytes: *bytes,
-                    });
-                }
-                ColdEvent::WriteFailed { request, .. } => {
-                    self.outstanding.remove(request);
-                    self.counters.write_failures += 1;
-                }
-                ColdEvent::Adopted {
-                    request,
-                    restore,
-                    at_ms,
-                    freed_bytes,
-                } => {
-                    // A hit, a miss and a refusal are all completed requests. A
-                    // ticket left behind here would hold the queue's only slot
-                    // for good and refuse work that has nothing to do with
-                    // pressure.
-                    self.outstanding.remove(request);
-                    self.counters.adopted += 1;
-                    if restore.is_verified() {
-                        self.counters.verified += 1;
-                    }
-                    self.counters.invalidated += restore.invalidated() as u64;
-                    // Bytes an invalidation actually deleted are no longer this
-                    // tier's to charge. They are given back once, here, at the
-                    // value the removal measured. A copy that was still on disk
-                    // because its removal failed freed nothing, so it is still
-                    // charged, which is the conservative reading.
-                    if *freed_bytes > 0 {
-                        if let Some(account) = &self.account {
-                            let _ = account.used.try_update(
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
-                                |used| Some(used.saturating_sub(*freed_bytes)),
-                            );
-                        }
-                    }
-                    // A read marks its record used at the time the worker did
-                    // the read, so the expiry measures real use and not how long
-                    // the answer took to arrive.
-                    if restore.is_hit() {
-                        let digest = NamespaceDigest::of(restore.namespace());
-                        let depth = restore.depth();
-                        if let Some(record) = self
-                            .records
-                            .iter_mut()
-                            .find(|record| record.digest == digest && record.depth == depth)
-                        {
-                            record.last_used_ms = *at_ms;
-                        }
-                    }
-                }
-                ColdEvent::Collected { bytes } => {
-                    if let Some(account) = &self.account {
-                        let _ =
-                            account
-                                .used
-                                .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                                    Some(used.saturating_sub(*bytes))
-                                });
-                    }
-                    self.counters.expired += 1;
-                }
-                ColdEvent::CollectFailed { .. } => {
-                    // Nothing is settled here. This answers no submission, so
-                    // no ticket is removed and no pending bytes change; and the
-                    // record is still on disk, so the bytes it occupies stay
-                    // charged to this tier.
-                }
-                ColdEvent::WriteRatePaused { .. } => {}
-            }
+        let worker_events = self.worker.as_ref().map(Worker::drain).unwrap_or_default();
+        let mut events = Vec::with_capacity(worker_events.len());
+        for worker_event in worker_events {
+            events.push(self.apply_worker_event(worker_event));
+        }
+        if self.outstanding.is_empty() && self.in_flight_collects == 0 {
+            self.record_generations.retain(|&(digest, depth), _| {
+                self.records
+                    .iter()
+                    .any(|record| record.digest == digest && record.depth == depth)
+            });
         }
         self.expire(now_ms);
         events
@@ -2929,7 +4038,11 @@ impl ColdTier {
         let mut kept = Vec::with_capacity(self.records.len());
         let mut wanted = Vec::new();
         for record in self.records.drain(..) {
-            if now_ms.saturating_sub(record.last_used_ms) >= expiry {
+            let adopt_in_flight = self
+                .outstanding_adopts
+                .values()
+                .any(|&active| active == record.digest);
+            if !adopt_in_flight && now_ms.saturating_sub(record.last_used_ms) >= expiry {
                 wanted.push(record);
             } else {
                 kept.push(record);
@@ -2939,8 +4052,8 @@ impl ColdTier {
         for record in wanted {
             let sent = self.worker.as_ref().is_some_and(|worker| {
                 worker
-                    .send(
-                        Command::Collect {
+                    .send_write(
+                        WriteCommand::Collect {
                             digest: record.digest,
                             depth: record.depth,
                         },
@@ -2948,7 +4061,9 @@ impl ColdTier {
                     )
                     .is_ok()
             });
-            if !sent {
+            if sent {
+                self.in_flight_collects += 1;
+            } else {
                 // The queue is full. The record stays in the index and is offered
                 // again on the next tick, so nothing is forgotten.
                 self.records.push(record);
@@ -3545,6 +4660,23 @@ mod tests {
         }
         assert_eq!(streamed.finish(), crc32c(&payload));
         assert!(payload.len() > WRITE_CHUNK_BYTES);
+    }
+
+    #[test]
+    fn crc32c_slice8_matches_scalar_across_lengths_and_alignments() {
+        let data: Vec<u8> = (0..65_545usize)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 3)) & 0xff) as u8)
+            .collect();
+        for len in 0..=257 {
+            for offset in 0..8 {
+                let slice = &data[offset..offset + len];
+                let expected = crc32c_update_scalar(0xffff_ffff, slice) ^ 0xffff_ffff;
+                assert_eq!(crc32c(slice), expected, "len={len} offset={offset}");
+            }
+        }
+        let large = &data[3..65_540];
+        let expected_large = crc32c_update_scalar(0xffff_ffff, large) ^ 0xffff_ffff;
+        assert_eq!(crc32c(large), expected_large, "large unaligned slice");
     }
 
     // -- the thresholds -----------------------------------------------------
@@ -5504,5 +6636,1278 @@ mod tests {
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .filter(|name| name.ends_with(".tmp"))
             .collect()
+    }
+
+    #[test]
+    fn suggested_adopt_timeout_scales_with_indexed_bytes_without_disk_io() {
+        let disabled = ColdTier::open(ColdConfig::disabled()).expect("disabled tier opens");
+        assert_eq!(disabled.adopt_candidate_bytes(&namespace(), 64), None);
+        assert_eq!(disabled.suggested_adopt_timeout(&namespace(), 64), None);
+
+        let fixture = Fixture::new("dynamic-adopt-timeout");
+        {
+            let store = fixture.store();
+            let dir = store.namespace_dir(NamespaceDigest::of(&namespace()));
+            fs::create_dir_all(&dir).expect("namespace dir");
+            for (depth, payload_bytes) in [
+                (24usize, 4_096u64),
+                (48, 1 << 30),
+                (72, 2 << 30),
+                (96, 3 << 30),
+                (120, 12 << 30),
+            ] {
+                store
+                    .publish_record(&hand_written_record(depth, payload_bytes, 0))
+                    .expect("publish record");
+            }
+        }
+
+        let tier = ColdTier::open(fixture.config(PAGE_SIZE)).expect("opens");
+        let caller = thread::current().id();
+        let worker = tier.worker.as_ref().expect("worker running");
+        let writer_id = worker
+            .writer_handle
+            .as_ref()
+            .expect("writer handle")
+            .thread()
+            .id();
+        let reader_id = worker
+            .reader_handle
+            .as_ref()
+            .expect("reader handle")
+            .thread()
+            .id();
+        let caller_ops_before = disk_threads()
+            .into_iter()
+            .filter(|&id| id == caller)
+            .count();
+
+        let other_ns = namespace().with_salt("unrelated");
+        assert_eq!(tier.suggested_adopt_timeout(&other_ns, 256), None);
+        assert_eq!(tier.suggested_adopt_timeout(&namespace(), 16), None);
+
+        assert_eq!(tier.adopt_candidate_bytes(&namespace(), 24), Some(4_096));
+        // When hot RAM already holds depth >= 24, no deeper cold record exists up to 36.
+        assert_eq!(
+            tier.adopt_candidate_bytes_deeper(&namespace(), 24, 36),
+            None
+        );
+        assert_eq!(
+            tier.suggested_adopt_timeout_deeper(&namespace(), 24, 36),
+            None
+        );
+        // A strictly deeper cold record at depth 48 is still discovered.
+        assert_eq!(
+            tier.adopt_candidate_bytes_deeper(&namespace(), 24, 60),
+            Some(1 << 30)
+        );
+        assert_eq!(
+            tier.suggested_adopt_timeout(&namespace(), 24),
+            Some(ColdTier::MIN_ADOPT_TIMEOUT)
+        );
+
+        // 1 GiB = 1024 MiB -> 300ms + 1024 / 500s = 300ms + 2048ms = 2348ms.
+        assert_eq!(
+            tier.suggested_adopt_timeout(&namespace(), 48),
+            Some(Duration::from_millis(2_348))
+        );
+        // 2 GiB = 2048 MiB -> 300ms + 4096ms = 4396ms.
+        assert_eq!(
+            tier.suggested_adopt_timeout(&namespace(), 72),
+            Some(Duration::from_millis(4_396))
+        );
+        // 3 GiB = 3072 MiB -> 300ms + 6144ms = 6444ms.
+        assert_eq!(
+            tier.suggested_adopt_timeout(&namespace(), 96),
+            Some(Duration::from_millis(6_444))
+        );
+        // 12 GiB clamps at MAX_ADOPT_TIMEOUT (10s).
+        assert_eq!(
+            tier.suggested_adopt_timeout(&namespace(), 120),
+            Some(ColdTier::MAX_ADOPT_TIMEOUT)
+        );
+        let seen = disk_threads();
+        let caller_ops_after = seen.iter().filter(|&&id| id == caller).count();
+        assert!(
+            caller_ops_after <= caller_ops_before
+                && seen.iter().all(|&id| id != writer_id && id != reader_id),
+            "memory-indexed timeout lookup must perform zero disk I/O"
+        );
+        tier.shutdown();
+    }
+
+    #[test]
+    fn reader_thread_serves_adopt_independently_of_blocked_writer() {
+        let fixture = Fixture::new("reader-priority");
+        let mut tier = ColdTier::open(fixture.config(PAGE_SIZE)).expect("opens");
+        offer(&mut tier, point(3), 0).expect("persist initial record");
+        pump(&mut tier, WRITE_DELAY_MS, 1);
+        assert!(tier.adopt_candidate_bytes(&namespace(), 24).is_some());
+
+        let store = tier.store.as_ref().expect("persistent store").clone();
+        store.pause_writes.store(true, Ordering::Release);
+
+        // Enqueue a second write and advance the clock so `cache-cold-writer`
+        // enters `write_payload` and blocks there.
+        let other = namespace().with_salt("background-writer");
+        let writer_point = RestorePoint::new(&other, &tokens(32), &pages(4), None, PAGE_SIZE, GRID)
+            .expect("writer point");
+        offer(&mut tier, writer_point, 0).expect("enqueue background write");
+        let _ = tier.tick(WRITE_DELAY_MS);
+        for _ in 0..500 {
+            if store.writer_blocked.load(Ordering::Acquire) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            store.writer_blocked.load(Ordering::Acquire),
+            "writer thread must be blocked mid-write"
+        );
+
+        let caller = thread::current().id();
+        let caller_ops_before = disk_threads()
+            .into_iter()
+            .filter(|&id| id == caller)
+            .count();
+
+        // While the writer is blocked, the dedicated reader thread must still
+        // complete `adopt` promptly off the caller thread.
+        tier.adopt(&namespace(), &tokens(24), WRITE_DELAY_MS)
+            .expect("enqueue adopt while writer is blocked");
+        let events = pump_until(&mut tier, WRITE_DELAY_MS, |events| {
+            first_restore(events).is_some()
+        });
+        let restore = first_restore(&events).expect("reader answered while writer was blocked");
+        assert_eq!(restore.depth(), 24);
+        assert!(restore.is_verified());
+        assert_eq!(
+            tier.pending_entries(),
+            1,
+            "the blocked write is still pending on the writer thread"
+        );
+
+        let caller_ops_after = disk_threads()
+            .into_iter()
+            .filter(|&id| id == caller)
+            .count();
+        assert!(
+            caller_ops_after <= caller_ops_before,
+            "caller thread must perform zero disk I/O"
+        );
+
+        store.pause_writes.store(false, Ordering::Release);
+        let settled = pump(&mut tier, WRITE_DELAY_MS, 1);
+        assert_eq!(
+            persisted(&settled),
+            1,
+            "background write finished once unblocked"
+        );
+        tier.shutdown();
+    }
+
+    #[test]
+    fn invalidated_and_overwritten_records_keep_the_in_memory_index_exact() {
+        let fixture = Fixture::new("index-prune");
+        let mut tier = ColdTier::open(fixture.config(PAGE_SIZE)).expect("opens");
+        let store = fixture.store();
+        offer(&mut tier, point(3), 0).expect("depth 24");
+        offer(&mut tier, point(6), 0).expect("depth 48");
+        pump(&mut tier, WRITE_DELAY_MS, 2);
+        let initial_disk = store.measure().expect("measure initial disk");
+        assert_eq!(tier.disk_bytes(), initial_disk);
+
+        // Re-persisting depth 24 updates in place instead of duplicating or leaking quota.
+        offer(&mut tier, point(3), WRITE_DELAY_MS).expect("overwrite depth 24");
+        pump(&mut tier, WRITE_DELAY_MS * 2, 1);
+        assert_eq!(
+            tier.records.len(),
+            2,
+            "overwriting an existing depth must not duplicate its index entry"
+        );
+        assert_eq!(
+            tier.disk_bytes(),
+            store.measure().expect("measure disk after overwrite"),
+            "overwriting an existing depth must keep disk_bytes exact"
+        );
+
+        let bytes_24 = tier
+            .adopt_candidate_bytes(&namespace(), 24)
+            .expect("depth 24 indexed");
+        let bytes_48 = tier
+            .adopt_candidate_bytes(&namespace(), 48)
+            .expect("depth 48 indexed");
+        assert!(bytes_48 > bytes_24);
+
+        // Corrupt depth 48 -> adopt falls back to depth 24 and prunes depth 48
+        // from `self.records`, so subsequent lookup at max_depth=48 sees 24.
+        let digest = NamespaceDigest::of(&namespace());
+        let deep = store.payload_path(digest, 48);
+        let mut raw = fs::read(&deep).expect("read depth 48");
+        raw[0] ^= 0xff;
+        fs::write(&deep, &raw).expect("corrupt depth 48");
+
+        tier.adopt(&namespace(), &tokens(48), WRITE_DELAY_MS * 2)
+            .expect("adopt 48");
+        let events = pump_until(&mut tier, WRITE_DELAY_MS * 2, |events| {
+            first_restore(events).is_some()
+        });
+        assert_eq!(
+            first_restore(&events).expect("fallback restore").depth(),
+            24
+        );
+        assert_eq!(
+            tier.adopt_candidate_bytes(&namespace(), 48),
+            Some(bytes_24),
+            "invalidated depth 48 must be pruned, leaving surviving depth 24"
+        );
+        assert_eq!(
+            tier.disk_bytes(),
+            store
+                .measure()
+                .expect("measure disk after depth 48 removal")
+        );
+
+        // Corrupt depth 24 as well -> adopt misses and prunes depth 24 so
+        // `adopt_candidate_bytes` and `suggested_adopt_timeout` return `None`,
+        // and `disk_bytes()` drops to 0.
+        let shallow = store.payload_path(digest, 24);
+        let mut raw24 = fs::read(&shallow).expect("read depth 24");
+        raw24[0] ^= 0xff;
+        fs::write(&shallow, &raw24).expect("corrupt depth 24");
+
+        tier.adopt(&namespace(), &tokens(24), WRITE_DELAY_MS * 2)
+            .expect("adopt 24");
+        let events2 = pump_until(&mut tier, WRITE_DELAY_MS * 2, |events| {
+            first_restore(events).is_some()
+        });
+        assert!(!first_restore(&events2).expect("miss restore").is_hit());
+        assert_eq!(tier.adopt_candidate_bytes(&namespace(), 48), None);
+        assert_eq!(tier.suggested_adopt_timeout(&namespace(), 48), None);
+        assert_eq!(store.measure().expect("measure empty disk"), 0);
+        assert_eq!(
+            tier.disk_bytes(),
+            0,
+            "removing all records must return disk_bytes to zero"
+        );
+        tier.shutdown();
+    }
+
+    #[test]
+    fn repeated_overwrites_and_failed_publish_keep_disk_bytes_exact() {
+        let fixture = Fixture::new("overwrite-quota-exact");
+        let with_snap = point(3);
+        let without_snap =
+            RestorePoint::new(&namespace(), &tokens(24), &pages(3), None, PAGE_SIZE, GRID)
+                .expect("point without snapshot");
+        // Tight quota: comfortably holds 2x one point (active + in-flight overwrite)
+        // so 6 overwrites would fail with QuotaExceeded if prior bytes leaked.
+        let tight_quota = with_snap.disk_demand() * 2 + 128;
+        let mut tier = ColdTier::open(fixture.config_with_quota(tight_quota)).expect("opens");
+        let store = fixture.store();
+
+        for round in 0..6u64 {
+            let candidate = if round % 2 == 0 {
+                with_snap.clone()
+            } else {
+                without_snap.clone()
+            };
+            let at = round * WRITE_DELAY_MS;
+            offer(&mut tier, candidate, at).expect("overwrite fits tight quota");
+            let events = pump(&mut tier, at + WRITE_DELAY_MS, 1);
+            assert_eq!(persisted(&events), 1);
+            assert_eq!(
+                tier.disk_bytes(),
+                store.measure().expect("measure disk"),
+                "disk_bytes must match actual on-disk bytes after overwrite {round}"
+            );
+        }
+
+        // Expire the overwritten record normally -> disk_bytes drops to 0.
+        let expire_at = 6 * WRITE_DELAY_MS + NAMESPACE_EXPIRY_MS + 1;
+        let expired = pump_until(&mut tier, expire_at, |events| {
+            events
+                .iter()
+                .any(|e| matches!(e, ColdEvent::Collected { .. }))
+        });
+        assert!(expired
+            .iter()
+            .any(|e| matches!(e, ColdEvent::Collected { .. })));
+        assert_eq!(store.measure().expect("measure empty after expiry"), 0);
+        assert_eq!(tier.disk_bytes(), 0);
+
+        // Re-persist depth 24, then inject a `publish_record` failure on the
+        // next overwrite while both `24.pay` and `24.rec` are genuinely on disk:
+        // `write_payload` succeeds, `publish_record` fails, and `store.remove`
+        // cleans up both files, crediting the full `prior_bytes` back to `used`.
+        let resume_at = expire_at + WRITE_DELAY_MS;
+        offer(&mut tier, with_snap.clone(), resume_at).expect("re-persist");
+        pump(&mut tier, resume_at + WRITE_DELAY_MS, 1);
+        assert_eq!(tier.disk_bytes(), store.measure().expect("measure live"));
+        assert!(tier.disk_bytes() > 0);
+
+        let tier_store = tier.store.as_ref().expect("tier store").clone();
+        tier_store
+            .fail_next_record_publish
+            .store(true, Ordering::Release);
+
+        let fail_at = resume_at + WRITE_DELAY_MS * 2;
+        offer(&mut tier, without_snap, fail_at).expect("offer failing overwrite");
+        let fail_events = pump(&mut tier, fail_at + WRITE_DELAY_MS, 1);
+        assert_eq!(persisted(&fail_events), 0);
+        assert_eq!(tier.counters().write_failures, 1);
+        assert_eq!(store.measure().expect("measure after failed publish"), 0);
+        assert_eq!(
+            tier.disk_bytes(),
+            0,
+            "failed publish cleanup on overwrite must credit prior on-disk bytes"
+        );
+        tier.shutdown();
+    }
+
+    #[test]
+    fn tokens_differ_preserves_valid_sibling_record_on_disk() {
+        let fixture = Fixture::new("tokens-differ-preserves-sibling");
+        let mut tier = ColdTier::open(fixture.config(PAGE_SIZE)).expect("opens");
+        let store = fixture.store();
+        let digest = NamespaceDigest::of(&namespace());
+
+        // Persist shared 24-token prefix and Session A's 48-token continuation.
+        offer(&mut tier, point(3), 0).expect("persist depth 24");
+        offer(&mut tier, point(6), 0).expect("persist depth 48");
+        pump(&mut tier, WRITE_DELAY_MS, 2);
+        let baseline_disk = tier.disk_bytes();
+
+        // Session B shares tokens[..24] and diverges in tokens[24..48].
+        let mut session_b = tokens(48);
+        session_b[24] = 999_999;
+        tier.adopt(&namespace(), &session_b, WRITE_DELAY_MS)
+            .expect("adopt session B");
+        let b_events = pump_until(&mut tier, WRITE_DELAY_MS, |events| {
+            first_restore(events).is_some()
+        });
+        let b_restore = first_restore(&b_events).expect("session B answered");
+        assert_eq!(
+            b_restore.depth(),
+            24,
+            "session B must fall back to the shared 24-token ancestor"
+        );
+        assert_eq!(b_restore.invalidated(), 0);
+        assert_eq!(tier.counters().invalidated, 0);
+        assert!(
+            store.payload_path(digest, 48).exists() && store.record_path(digest, 48).exists(),
+            "TokensDiffer must leave Session A's valid 48-token record intact on disk"
+        );
+        assert_eq!(tier.disk_bytes(), baseline_disk);
+
+        // Session C diverges in the first 24 tokens -> clean miss with TokensDiffer,
+        // still leaving both records intact.
+        let mut session_c = tokens(48);
+        session_c[0] = 888_888;
+        tier.adopt(&namespace(), &session_c, WRITE_DELAY_MS)
+            .expect("adopt session C");
+        let c_events = pump_until(&mut tier, WRITE_DELAY_MS, |events| {
+            first_restore(events).is_some()
+        });
+        let c_restore = first_restore(&c_events).expect("session C answered");
+        assert!(!c_restore.is_hit());
+        assert_eq!(c_restore.invalidated(), 0);
+        assert_eq!(tier.counters().invalidated, 0);
+        assert_eq!(
+            c_restore.reason(),
+            Some(&ColdError::TokensDiffer { depth: 24 })
+        );
+
+        // Session A still hits its intact 48-token checkpoint on disk!
+        tier.adopt(&namespace(), &tokens(48), WRITE_DELAY_MS)
+            .expect("re-adopt session A");
+        let a_events = pump_until(&mut tier, WRITE_DELAY_MS, |events| {
+            first_restore(events).is_some()
+        });
+        let a_restore = first_restore(&a_events).expect("session A answered");
+        assert_eq!(a_restore.depth(), 48);
+        assert!(a_restore.is_verified());
+        tier.shutdown();
+    }
+
+    #[test]
+    fn expire_skips_namespace_while_adoption_is_in_flight() {
+        let fixture = Fixture::new("expire-skips-active-adopt");
+        let mut tier = ColdTier::open(fixture.config(PAGE_SIZE)).expect("opens");
+        offer(&mut tier, point(3), 0).expect("persist depth 24");
+        pump(&mut tier, WRITE_DELAY_MS, 1);
+
+        let store = tier.store.as_ref().expect("persistent store").clone();
+        let digest = NamespaceDigest::of(&namespace());
+        store.pause_reads.store(true, Ordering::Release);
+
+        tier.adopt(&namespace(), &tokens(24), WRITE_DELAY_MS)
+            .expect("enqueue adopt");
+        for _ in 0..500 {
+            if store.reader_blocked.load(Ordering::Acquire) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            store.reader_blocked.load(Ordering::Acquire),
+            "reader thread must be mid-adopt"
+        );
+
+        // Advance past expiry while adoption is in flight: `expire()` must skip
+        // this namespace rather than collecting its files under the active reader.
+        let expired_now = WRITE_DELAY_MS + NAMESPACE_EXPIRY_MS + 5_000;
+        let tick_events = tier.tick(expired_now);
+        assert!(
+            !tick_events
+                .iter()
+                .any(|e| matches!(e, ColdEvent::Collected { .. })),
+            "active adoption must keep namespace out of expiry sweep"
+        );
+        assert_eq!(tier.counters().expired, 0);
+        assert!(store.payload_path(digest, 24).exists());
+        assert!(store.record_path(digest, 24).exists());
+
+        // Release the reader: adoption completes cleanly and refreshes `last_used_ms`
+        // to `expired_now`, keeping the record alive.
+        store.pause_reads.store(false, Ordering::Release);
+        let settled = pump_until(&mut tier, expired_now, |events| {
+            first_restore(events).is_some()
+        });
+        let restore = first_restore(&settled).expect("adoption completed");
+        assert_eq!(restore.depth(), 24);
+        assert!(restore.is_verified());
+        assert_eq!(tier.counters().expired, 0);
+        assert!(store.payload_path(digest, 24).exists());
+        assert!(store.record_path(digest, 24).exists());
+        tier.shutdown();
+    }
+
+    #[test]
+    fn submit_nonzero_clock_adopt_and_drop_with_single_entry_queue_never_deadlocks() {
+        // 1. `queue_entries = 1`, `write_delay_ms = 0`, `now_ms > 0`:
+        // `submit` advances `worker.clock` immediately so the write lands on disk
+        // without needing a prior `tick(now_ms)`, and `adopt` + immediate `Drop`
+        // completes without stalling or deadlocking.
+        let fixture = Fixture::new("clock-advance-and-drop");
+        let cfg_one = ColdConfig::builder()
+            .persistent_restore()
+            .root(fixture.root.clone())
+            .disk_quota(1 << 20)
+            .page_size(PAGE_SIZE)
+            .grid(GRID)
+            .min_tokens(PAGE_SIZE)
+            .write_delay_ms(0)
+            .queue_entries(1)
+            .build()
+            .expect("valid single-slot config");
+        let mut tier = ColdTier::open(cfg_one).expect("opens");
+        let store = fixture.store();
+        let digest = NamespaceDigest::of(&namespace());
+
+        offer(&mut tier, point(3), 50_000).expect("submit at now_ms = 50_000");
+        for _ in 0..500 {
+            if store.record_path(digest, 24).exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            store.record_path(digest, 24).exists(),
+            "submit(now_ms > 0) with write_delay_ms=0 must persist without waiting for tick"
+        );
+        let persisted_events = pump(&mut tier, 50_000, 1);
+        assert_eq!(persisted(&persisted_events), 1);
+
+        tier.adopt(&namespace(), &tokens(24), 50_000)
+            .expect("adopt into single-entry queue");
+        drop(tier);
+
+        // 2. `queue_entries = 2`, `write_delay_ms = 0`, `now_ms > 0`:
+        // `submit` followed IMMEDIATELY by `adopt` (before any `tick`) completes
+        // without stalling behind `clock = 0`, and saturating `event_tx` before
+        // `Drop` exits cleanly without deadlock.
+        let fixture_two = Fixture::new("immediate-submit-then-adopt");
+        let cfg_two = ColdConfig::builder()
+            .persistent_restore()
+            .root(fixture_two.root.clone())
+            .disk_quota(2 << 20)
+            .page_size(PAGE_SIZE)
+            .grid(GRID)
+            .min_tokens(PAGE_SIZE)
+            .write_delay_ms(0)
+            .queue_entries(2)
+            .build()
+            .expect("valid two-slot config");
+        let mut tier2 = ColdTier::open(cfg_two).expect("opens");
+        offer(&mut tier2, point(3), 75_000).expect("submit at 75_000");
+        tier2
+            .adopt(&namespace(), &tokens(24), 75_000)
+            .expect("immediate adopt before tick");
+        let both = pump_until(&mut tier2, 75_000, |events| first_restore(events).is_some());
+        let hit = first_restore(&both).expect("immediate adopt hit");
+        assert_eq!(hit.depth(), 24);
+        assert!(hit.is_verified());
+
+        // Saturate `event_tx` without calling `tick` and drop `tier2` directly.
+        if let Some(worker) = tier2.worker.as_ref() {
+            for _ in 0..24 {
+                let _ = worker
+                    .writer_sender
+                    .try_send(WriteCommand::Collect { digest, depth: 999 });
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+        drop(tier2);
+    }
+
+    #[test]
+    fn open_then_adopt_without_prior_tick_advances_clock_and_preserves_record() {
+        let fixture = Fixture::new("open-adopt-without-tick");
+        let base_unix_ms: u64 = 1_700_000_000_000;
+        let cfg = ColdConfig::builder()
+            .persistent_restore()
+            .root(fixture.root.clone())
+            .disk_quota(2 << 20)
+            .page_size(PAGE_SIZE)
+            .grid(GRID)
+            .min_tokens(PAGE_SIZE)
+            .write_delay_ms(0)
+            .build()
+            .expect("valid cold config");
+
+        {
+            let mut writer_tier = ColdTier::open(cfg.clone()).expect("opens first start");
+            offer(&mut writer_tier, point(3), base_unix_ms).expect("persist at unix_ms");
+            let events = pump(&mut writer_tier, base_unix_ms, 1);
+            assert_eq!(persisted(&events), 1);
+            writer_tier.shutdown();
+        }
+
+        // Reopen cold tier (`worker.clock` begins at 0) and immediately call
+        // `adopt(adopt_unix_ms)` WITHOUT calling `tick` first.
+        let mut reopened = ColdTier::open(cfg).expect("reopens cleanly");
+        let store = fixture.store();
+        let digest = NamespaceDigest::of(&namespace());
+        let adopt_unix_ms = base_unix_ms + 5_000;
+        reopened
+            .adopt(&namespace(), &tokens(24), adopt_unix_ms)
+            .expect("adopt without prior tick");
+
+        let events = pump_until(&mut reopened, adopt_unix_ms, |events| {
+            first_restore(events).is_some()
+        });
+        let hit = first_restore(&events).expect("adopt answered");
+        assert_eq!(hit.depth(), 24);
+        assert!(hit.is_verified());
+
+        // Drain any background activity: the adopted record must NOT be stamped
+        // `last_used_ms = 0` or immediately expired at `adopt_unix_ms`.
+        thread::sleep(Duration::from_millis(20));
+        let followup = reopened.tick(adopt_unix_ms);
+        assert!(
+            !followup
+                .iter()
+                .any(|event| matches!(event, ColdEvent::Collected { .. })),
+            "adopt(unix_ms) -> tick(unix_ms) must never expire a freshly adopted record"
+        );
+        assert_eq!(reopened.counters().expired, 0);
+        assert!(reopened.adopt_candidate_bytes(&namespace(), 24).is_some());
+        let on_disk = store
+            .read_record(digest, 24)
+            .expect("read refreshed record")
+            .expect("record remains on disk");
+        assert_eq!(on_disk.last_used_ms(), adopt_unix_ms);
+        reopened.shutdown();
+    }
+
+    #[test]
+    fn backward_tick_after_immediate_submit_never_rolls_back_clock_or_stalls_reader() {
+        let fixture = Fixture::new("backward-tick-monotonic-clock");
+        let cfg = ColdConfig::builder()
+            .persistent_restore()
+            .root(fixture.root.clone())
+            .disk_quota(2 << 20)
+            .page_size(PAGE_SIZE)
+            .grid(GRID)
+            .min_tokens(PAGE_SIZE)
+            .write_delay_ms(0)
+            .build()
+            .expect("valid immediate-write config");
+        let mut tier = ColdTier::open(cfg).expect("opens");
+        let store = tier.store.as_ref().expect("persistent store").clone();
+
+        // Pause the writer on depth 24 so depth 48 stays queued in `deferred`
+        // with `due_ms = t`, then issue a backward `tick(t - 1000)` + `adopt(48)`.
+        store.pause_writes.store(true, Ordering::Release);
+        let t = 100_000u64;
+        offer(&mut tier, point(3), t).expect("submit depth 24 at t");
+        for _ in 0..500 {
+            if store.writer_blocked.load(Ordering::Acquire) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(store.writer_blocked.load(Ordering::Acquire));
+
+        offer(&mut tier, point(6), t).expect("submit depth 48 at t while writer paused");
+        let _ = tier.tick(t - 1_000);
+        tier.adopt(&namespace(), &tokens(48), t - 1_000)
+            .expect("adopt depth 48 across backward tick");
+
+        // Unblock the writer and keep ticking only at `t - 1000`: monotonic
+        // `fetch_max` keeps `worker.clock == t` so `deferred` drains `point(6)`
+        // and releases `ImmediateWriteGuard` without stalling the reader.
+        store.pause_writes.store(false, Ordering::Release);
+        let events = pump_until(&mut tier, t - 1_000, |events| {
+            first_restore(events).is_some()
+        });
+        let hit = first_restore(&events).expect("adopt completed without stalling");
+        assert_eq!(hit.depth(), 48);
+        assert!(hit.is_verified());
+        for _ in 0..500 {
+            if tier.pending_entries() == 0 {
+                break;
+            }
+            let _ = tier.tick(t - 1_000);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(tier.pending_entries(), 0);
+        assert_eq!(tier.counters().persisted, 2);
+        tier.shutdown();
+    }
+
+    #[test]
+    fn overwrite_invalidation_and_double_fault_keep_disk_bytes_and_index_exact() {
+        let fixture = Fixture::new("guard-accounting-and-generations");
+        let with_snap = point(3);
+        let without_snap =
+            RestorePoint::new(&namespace(), &tokens(24), &pages(3), None, PAGE_SIZE, GRID)
+                .expect("point without snapshot");
+        let cfg = ColdConfig::builder()
+            .persistent_restore()
+            .root(fixture.root.clone())
+            .disk_quota(with_snap.disk_demand() * 4)
+            .page_size(PAGE_SIZE)
+            .grid(GRID)
+            .min_tokens(PAGE_SIZE)
+            .write_delay_ms(0)
+            .build()
+            .expect("valid immediate-write config");
+        let mut tier = ColdTier::open(cfg).expect("opens");
+        let store = tier.store.as_ref().expect("persistent store").clone();
+        let digest = NamespaceDigest::of(&namespace());
+
+        // 1. Immediate invalidation + overwrite BEFORE `tick()` drains either:
+        // `adopt` credits freed bytes under `_record_guard`, and the immediate
+        // overwrite sees `prior_bytes == 0` under `_record_guard` without leaking
+        // or double-subtracting in `tick()`.
+        offer(&mut tier, with_snap.clone(), 10_000).expect("initial persist");
+        let _ = pump(&mut tier, 10_000, 1);
+        assert_eq!(tier.disk_bytes(), store.measure().expect("measure initial"));
+
+        let payload_file = store.payload_path(digest, 24);
+        let mut raw = fs::read(&payload_file).expect("read payload");
+        raw[0] ^= 0xff;
+        fs::write(&payload_file, &raw).expect("corrupt payload");
+
+        tier.adopt(&namespace(), &tokens(24), 11_000)
+            .expect("enqueue invalidating adopt");
+        for _ in 0..500 {
+            if !store.record_path(digest, 24).exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            !store.record_path(digest, 24).exists(),
+            "reader invalidated corrupt record before tick"
+        );
+
+        // Overwrite depth 24 before calling `tick` so both `Adopted(freed > 0)`
+        // and `Persisted` settle together without double-subtracting `used`.
+        offer(&mut tier, without_snap.clone(), 12_000).expect("overwrite before tick");
+        let settled = pump(&mut tier, 12_000, 2);
+        assert!(settled.iter().any(|event| matches!(
+            event,
+            ColdEvent::Adopted { freed_bytes, .. } if *freed_bytes > 0
+        )));
+        assert_eq!(persisted(&settled), 1);
+        let expected_bytes = store.measure().expect("measure after overwrite");
+        assert!(expected_bytes > 0);
+        assert_eq!(
+            tier.disk_bytes(),
+            expected_bytes,
+            "disk_bytes must match actual on-disk bytes with zero double-subtraction or leak"
+        );
+        assert_eq!(
+            tier.adopt_candidate_bytes(&namespace(), 24),
+            Some(expected_bytes),
+            "newer overwrite must survive in self.records after earlier invalidation"
+        );
+
+        // 2. Out-of-order `WorkerEvent` generations on `ColdTier`:
+        // (a) `Persisted(gen = 10)` arriving BEFORE stale `Adopted(inv_gen = 9)`
+        //     keeps the newer `gen = 10` record.
+        // (b) `Adopted(inv_gen = 12)` arriving BEFORE stale `Persisted(gen = 11)`
+        //     ignores the stale `Persisted(gen = 11)` so deleted records never resurrect.
+        tier.outstanding.insert(900, 0);
+        tier.outstanding.insert(901, 0);
+        tier.outstanding_adopts.insert(901, digest);
+        let _ = tier.apply_worker_event(WorkerEvent {
+            event: ColdEvent::Persisted {
+                request: 900,
+                digest,
+                depth: 48,
+                bytes: 4_096,
+                at_ms: 20_000,
+            },
+            note: WorkerNote::Persisted { generation: 10 },
+        });
+        let _ = tier.apply_worker_event(WorkerEvent {
+            event: ColdEvent::Adopted {
+                request: 901,
+                restore: Box::new(ColdRestore::empty(
+                    namespace(),
+                    Some(ColdError::ChecksumMismatch { depth: 48 }),
+                    1,
+                    vec![(48, 9)],
+                )),
+                at_ms: 19_500,
+                freed_bytes: 4_096,
+            },
+            note: WorkerNote::None,
+        });
+        assert_eq!(
+            tier.adopt_candidate_bytes(&namespace(), 48),
+            Some(4_096),
+            "stale invalidation (gen 9 < gen 10) must not prune newer persisted record"
+        );
+
+        tier.outstanding.insert(902, 0);
+        tier.outstanding_adopts.insert(902, digest);
+        tier.outstanding.insert(903, 0);
+        let _ = tier.apply_worker_event(WorkerEvent {
+            event: ColdEvent::Adopted {
+                request: 902,
+                restore: Box::new(ColdRestore::empty(
+                    namespace(),
+                    Some(ColdError::ChecksumMismatch { depth: 48 }),
+                    1,
+                    vec![(48, 12)],
+                )),
+                at_ms: 21_000,
+                freed_bytes: 4_096,
+            },
+            note: WorkerNote::None,
+        });
+        let _ = tier.apply_worker_event(WorkerEvent {
+            event: ColdEvent::Persisted {
+                request: 903,
+                digest,
+                depth: 48,
+                bytes: 4_096,
+                at_ms: 20_500,
+            },
+            note: WorkerNote::Persisted { generation: 11 },
+        });
+        assert_eq!(
+            tier.adopt_candidate_bytes(&namespace(), 24),
+            Some(expected_bytes)
+        );
+        assert_eq!(
+            tier.adopt_candidate_bytes(&namespace(), 48),
+            Some(expected_bytes),
+            "stale Persisted (gen 11 < inv_gen 12) must not resurrect invalidated depth 48"
+        );
+
+        // 3. Double-fault (`publish_record` fails AND cleanup `store.remove` fails):
+        // both fresh write (`prior_bytes == 0`, depth 48) and overwrite
+        // (`prior_bytes > 0`, depth 24) keep `tier.disk_bytes() == store.measure()`.
+        store
+            .fail_next_record_publish
+            .store(true, Ordering::Release);
+        store.fail_next_remove.store(true, Ordering::Release);
+        offer(&mut tier, point(6), 30_000).expect("offer fresh double-fault write at depth 48");
+        let fresh_fail = pump(&mut tier, 30_000, 1);
+        assert_eq!(persisted(&fresh_fail), 0);
+        assert_eq!(
+            tier.disk_bytes(),
+            store
+                .measure()
+                .expect("measure after fresh double-fault write"),
+            "double-fault on fresh write must charge remaining orphan payload bytes"
+        );
+
+        store
+            .fail_next_record_publish
+            .store(true, Ordering::Release);
+        store.fail_next_remove.store(true, Ordering::Release);
+        offer(&mut tier, with_snap, 31_000).expect("offer overwrite double-fault at depth 24");
+        let overwrite_fail = pump(&mut tier, 31_000, 1);
+        assert_eq!(persisted(&overwrite_fail), 0);
+        assert_eq!(
+            tier.disk_bytes(),
+            store
+                .measure()
+                .expect("measure after overwrite double-fault"),
+            "double-fault on overwrite must reconcile prior_bytes -> remaining_bytes exactly"
+        );
+        tier.shutdown();
+    }
+
+    #[test]
+    fn reserve_evicting_frees_lru_records_on_quota_pressure() {
+        let fixture = Fixture::new("reserve-evicting-lru");
+        let ns_a = Namespace::new("qwen3.5-27b", "affine4-g64", "gdn48-full16").with_salt("conv-a");
+        let ns_b = Namespace::new("qwen3.5-27b", "affine4-g64", "gdn48-full16").with_salt("conv-b");
+        let ns_c = Namespace::new("qwen3.5-27b", "affine4-g64", "gdn48-full16").with_salt("conv-c");
+
+        let mk = |ns: &Namespace, count: usize| {
+            let depth = count * PAGE_SIZE;
+            RestorePoint::new(ns, &tokens(depth), &pages(count), None, PAGE_SIZE, GRID)
+                .expect("point")
+        };
+        let p_a1 = mk(&ns_a, 3);
+        let p_b = mk(&ns_b, 3);
+        let p_a2 = mk(&ns_a, 6);
+        let p_c = mk(&ns_c, 3);
+
+        // Quota fits a1 + b, but adding a2 requires evicting the oldest LRU record (a1).
+        let quota = p_a1.disk_demand() + p_b.disk_demand() + p_a2.disk_demand() / 2;
+        let config = ColdConfig::builder()
+            .persistent_restore()
+            .root(fixture.root.clone())
+            .disk_quota(quota)
+            .page_size(PAGE_SIZE)
+            .grid(GRID)
+            .min_tokens(PAGE_SIZE)
+            .write_delay_ms(0)
+            .build()
+            .expect("config");
+        let mut tier = ColdTier::open(config).expect("open");
+
+        let r1 = tier.reserve_evicting(p_a1.disk_demand()).expect("res a1");
+        tier.submit(p_a1, r1, 100).expect("submit a1");
+        assert_eq!(persisted(&pump(&mut tier, 100, 1)), 1);
+
+        let r2 = tier.reserve_evicting(p_b.disk_demand()).expect("res b");
+        tier.submit(p_b, r2, 200).expect("submit b");
+        assert_eq!(persisted(&pump(&mut tier, 200, 1)), 1);
+
+        // Plain `reserve` refuses because quota is full.
+        assert!(matches!(
+            tier.reserve(p_a2.disk_demand()),
+            Err(ColdError::QuotaExceeded { .. })
+        ));
+        // `reserve_evicting` evicts oldest LRU record (ns_a, depth 24) and succeeds.
+        let r3 = tier.reserve_evicting(p_a2.disk_demand()).expect("res a2");
+        assert_eq!(tier.counters().evicted, 1);
+        assert!(!tier.contains_record(&ns_a, 3 * PAGE_SIZE));
+        assert!(tier.contains_record(&ns_b, 3 * PAGE_SIZE));
+        tier.submit(p_a2, r3, 300).expect("submit a2");
+        assert_eq!(persisted(&pump(&mut tier, 300, 1)), 1);
+        assert!(tier.contains_record(&ns_a, 6 * PAGE_SIZE));
+        assert!(tier.disk_bytes() <= quota);
+
+        // Persisting ns_c evicts oldest remaining record (ns_b, depth 24).
+        let r4 = tier.reserve_evicting(p_c.disk_demand()).expect("res c");
+        assert_eq!(tier.counters().evicted, 2);
+        assert!(!tier.contains_record(&ns_b, 3 * PAGE_SIZE));
+        assert!(tier.contains_record(&ns_a, 6 * PAGE_SIZE));
+        tier.submit(p_c, r4, 400).expect("submit c");
+        assert_eq!(persisted(&pump(&mut tier, 400, 1)), 1);
+        assert!(tier.contains_record(&ns_c, 3 * PAGE_SIZE));
+        assert!(tier.disk_bytes() <= quota);
+
+        tier.shutdown();
+    }
+
+    #[test]
+    fn reserve_evicting_skips_active_adoption_and_oversized_demand() {
+        let fixture = Fixture::new("reserve-evicting-guards");
+        let ns_a =
+            Namespace::new("qwen3.5-27b", "affine4-g64", "gdn48-full16").with_salt("guard-a");
+        let ns_b =
+            Namespace::new("qwen3.5-27b", "affine4-g64", "gdn48-full16").with_salt("guard-b");
+
+        let p_a =
+            RestorePoint::new(&ns_a, &tokens(24), &pages(3), None, PAGE_SIZE, GRID).expect("a");
+        let p_b =
+            RestorePoint::new(&ns_b, &tokens(24), &pages(3), None, PAGE_SIZE, GRID).expect("b");
+        let demand = p_a.disk_demand();
+        let quota = demand + demand / 2;
+
+        let config = ColdConfig::builder()
+            .persistent_restore()
+            .root(fixture.root.clone())
+            .disk_quota(quota)
+            .page_size(PAGE_SIZE)
+            .grid(GRID)
+            .min_tokens(PAGE_SIZE)
+            .write_delay_ms(0)
+            .build()
+            .expect("config");
+        let mut tier = ColdTier::open(config).expect("open");
+
+        let r1 = tier.reserve_evicting(demand).expect("res a");
+        tier.submit(p_a, r1, 100).expect("submit a");
+        assert_eq!(persisted(&pump(&mut tier, 100, 1)), 1);
+
+        // Demand larger than total quota must fail without evicting existing records.
+        assert!(matches!(
+            tier.reserve_evicting(quota + 1),
+            Err(ColdError::QuotaExceeded { .. })
+        ));
+        assert_eq!(tier.counters().evicted, 0);
+        assert!(tier.contains_record(&ns_a, 24));
+
+        // Active adoption on ns_a must protect ns_a from LRU eviction.
+        tier.outstanding_adopts
+            .insert(999, NamespaceDigest::of(&ns_a));
+        assert!(matches!(
+            tier.reserve_evicting(p_b.disk_demand()),
+            Err(ColdError::QuotaExceeded { .. })
+        ));
+        assert_eq!(tier.counters().evicted, 0);
+        assert!(tier.contains_record(&ns_a, 24));
+
+        // Once adoption finishes, ns_a can be evicted cleanly.
+        tier.outstanding_adopts.remove(&999);
+        let r2 = tier.reserve_evicting(p_b.disk_demand()).expect("res b");
+        assert_eq!(tier.counters().evicted, 1);
+        assert!(!tier.contains_record(&ns_a, 24));
+        tier.submit(p_b, r2, 200).expect("submit b");
+        assert_eq!(persisted(&pump(&mut tier, 200, 1)), 1);
+        assert!(tier.contains_record(&ns_b, 24));
+        tier.shutdown();
+    }
+
+    #[test]
+    fn reserve_evicting_for_prefers_same_namespace_before_older_other_namespace() {
+        let fixture = Fixture::new("reserve-evicting-for-same-ns");
+        let ns_older =
+            Namespace::new("inkling2", "bf16", "global-local").with_salt("session-older");
+        let ns_growing =
+            Namespace::new("inkling2", "bf16", "global-local").with_salt("session-growing");
+
+        let mk = |ns: &Namespace, count: usize| {
+            let depth = count * PAGE_SIZE;
+            RestorePoint::new(ns, &tokens(depth), &pages(count), None, PAGE_SIZE, GRID)
+                .expect("point")
+        };
+        let p_other = mk(&ns_older, 3);
+        let p_grow_1 = mk(&ns_growing, 3);
+        let p_grow_2 = mk(&ns_growing, 4);
+
+        // Quota fits p_other + p_grow_1, and fits p_other + p_grow_2 once p_grow_1 is evicted,
+        // but cannot fit all three simultaneously.
+        let quota = p_other.disk_demand() + p_grow_2.disk_demand() + 64;
+        let config = ColdConfig::builder()
+            .persistent_restore()
+            .root(fixture.root.clone())
+            .disk_quota(quota)
+            .page_size(PAGE_SIZE)
+            .grid(GRID)
+            .min_tokens(PAGE_SIZE)
+            .write_delay_ms(0)
+            .build()
+            .expect("config");
+        let mut tier = ColdTier::open(config).expect("open");
+
+        // Persist ns_older FIRST (timestamp 100) so it is globally older than ns_growing (200).
+        let r_other = tier
+            .reserve_evicting_for(p_other.disk_demand(), Some(&ns_older))
+            .expect("res older");
+        tier.submit(p_other, r_other, 100).expect("submit older");
+        assert_eq!(persisted(&pump(&mut tier, 100, 1)), 1);
+
+        let r_g1 = tier
+            .reserve_evicting_for(p_grow_1.disk_demand(), Some(&ns_growing))
+            .expect("res grow 1");
+        tier.submit(p_grow_1, r_g1, 200).expect("submit grow 1");
+        assert_eq!(persisted(&pump(&mut tier, 200, 1)), 1);
+
+        // Growing ns_growing must evict its own superseded record (depth 24, ts 200)
+        // instead of evicting the older record in ns_older (depth 24, ts 100).
+        let r_g2 = tier
+            .reserve_evicting_for(p_grow_2.disk_demand(), Some(&ns_growing))
+            .expect("res grow 2");
+        assert_eq!(tier.counters().evicted, 1);
+        assert!(
+            !tier.contains_record(&ns_growing, 3 * PAGE_SIZE),
+            "superseded same-namespace record must be evicted first"
+        );
+        assert!(
+            tier.contains_record(&ns_older, 3 * PAGE_SIZE),
+            "older record in another namespace must be preserved when same-namespace space suffices"
+        );
+        tier.submit(p_grow_2, r_g2, 300).expect("submit grow 2");
+        assert_eq!(persisted(&pump(&mut tier, 300, 1)), 1);
+        assert!(tier.contains_record(&ns_growing, 4 * PAGE_SIZE));
+        assert!(tier.contains_record(&ns_older, 3 * PAGE_SIZE));
+        assert!(tier.disk_bytes() <= quota);
+
+        tier.shutdown();
+    }
+
+    #[test]
+    fn reserve_evicting_for_falls_back_to_oldest_other_namespace_when_needed() {
+        let fixture = Fixture::new("reserve-evicting-for-fallback");
+        let ns_oldest = Namespace::new("inkling2", "bf16", "global-local").with_salt("oldest");
+        let ns_newer = Namespace::new("inkling2", "bf16", "global-local").with_salt("newer");
+        let ns_growing = Namespace::new("inkling2", "bf16", "global-local").with_salt("growing");
+
+        let mk = |ns: &Namespace, count: usize| {
+            let depth = count * PAGE_SIZE;
+            RestorePoint::new(ns, &tokens(depth), &pages(count), None, PAGE_SIZE, GRID)
+                .expect("point")
+        };
+        let p_oldest = mk(&ns_oldest, 3);
+        let p_newer = mk(&ns_newer, 3);
+        let p_grow_1 = mk(&ns_growing, 3);
+        let p_grow_big = mk(&ns_growing, 6);
+
+        // Quota fits all three 3-page records (9 pages total), so admitting a 6-page record
+        // for ns_growing requires evicting BOTH ns_growing's own 3-page record AND one
+        // other-namespace 3-page record (must pick ns_oldest, preserving ns_newer).
+        let quota = p_oldest.disk_demand() + p_newer.disk_demand() + p_grow_1.disk_demand() + 64;
+        assert!(
+            p_newer.disk_demand() + p_grow_big.disk_demand() <= quota,
+            "quota must accommodate ns_newer + p_grow_big after evicting ns_growing + ns_oldest"
+        );
+        let config = ColdConfig::builder()
+            .persistent_restore()
+            .root(fixture.root.clone())
+            .disk_quota(quota)
+            .page_size(PAGE_SIZE)
+            .grid(GRID)
+            .min_tokens(PAGE_SIZE)
+            .write_delay_ms(0)
+            .build()
+            .expect("config");
+        let mut tier = ColdTier::open(config).expect("open");
+
+        let r1 = tier
+            .reserve_evicting_for(p_oldest.disk_demand(), Some(&ns_oldest))
+            .expect("res oldest");
+        tier.submit(p_oldest, r1, 100).expect("submit oldest");
+        assert_eq!(persisted(&pump(&mut tier, 100, 1)), 1);
+
+        let r2 = tier
+            .reserve_evicting_for(p_newer.disk_demand(), Some(&ns_newer))
+            .expect("res newer");
+        tier.submit(p_newer, r2, 200).expect("submit newer");
+        assert_eq!(persisted(&pump(&mut tier, 200, 1)), 1);
+
+        let r3 = tier
+            .reserve_evicting_for(p_grow_1.disk_demand(), Some(&ns_growing))
+            .expect("res grow 1");
+        tier.submit(p_grow_1, r3, 300).expect("submit grow 1");
+        assert_eq!(persisted(&pump(&mut tier, 300, 1)), 1);
+
+        let r4 = tier
+            .reserve_evicting_for(p_grow_big.disk_demand(), Some(&ns_growing))
+            .expect("res grow big");
+        assert_eq!(tier.counters().evicted, 2);
+        assert!(
+            !tier.contains_record(&ns_growing, 3 * PAGE_SIZE),
+            "same-namespace superseded record must be evicted first"
+        );
+        assert!(
+            !tier.contains_record(&ns_oldest, 3 * PAGE_SIZE),
+            "cross-namespace fallback must evict the oldest other-namespace record"
+        );
+        assert!(
+            tier.contains_record(&ns_newer, 3 * PAGE_SIZE),
+            "newer other-namespace record must remain intact"
+        );
+        tier.submit(p_grow_big, r4, 400).expect("submit grow big");
+        assert_eq!(persisted(&pump(&mut tier, 400, 1)), 1);
+        assert!(tier.contains_record(&ns_growing, 6 * PAGE_SIZE));
+        assert!(tier.contains_record(&ns_newer, 3 * PAGE_SIZE));
+        assert!(tier.disk_bytes() <= quota);
+
+        tier.shutdown();
+    }
+
+    #[test]
+    fn in_flight_write_buffer_serves_read_after_write_while_writer_blocked_and_evicts_off_caller_thread(
+    ) {
+        let fixture = Fixture::new("inflight-raw-and-async-evict");
+        let ns_a = Namespace::new("qwen3.5-27b", "affine4-g64", "gdn48-full16").with_salt("raw-a");
+        let ns_b = Namespace::new("qwen3.5-27b", "affine4-g64", "gdn48-full16").with_salt("raw-b");
+
+        let p_a =
+            RestorePoint::new(&ns_a, &tokens(24), &pages(3), None, PAGE_SIZE, GRID).expect("a");
+        let p_b = RestorePoint::new(
+            &ns_b,
+            &tokens(48),
+            &pages(6),
+            Some(Snapshot::complete(
+                48,
+                GatedDelta::new(vec![3u8; 16], vec![7u8; 32]).expect("state"),
+            )),
+            PAGE_SIZE,
+            GRID,
+        )
+        .expect("b");
+
+        let quota = p_a.disk_demand() + p_b.disk_demand() / 2;
+        let config = ColdConfig::builder()
+            .persistent_restore()
+            .root(fixture.root.clone())
+            .disk_quota(quota)
+            .page_size(PAGE_SIZE)
+            .grid(GRID)
+            .min_tokens(PAGE_SIZE)
+            .write_delay_ms(WRITE_DELAY_MS)
+            .build()
+            .expect("config");
+        let mut tier = ColdTier::open(config).expect("open");
+        let store = tier.store.as_ref().expect("persistent store").clone();
+
+        // Persist ns_a first so quota is occupied.
+        let r_a = tier.reserve_evicting(p_a.disk_demand()).expect("res a");
+        tier.submit(p_a, r_a, 100).expect("submit a");
+        assert_eq!(persisted(&pump(&mut tier, 100 + WRITE_DELAY_MS, 1)), 1);
+
+        // Clear recorded disk threads, block writer I/O, then call `reserve_evicting`
+        // + `submit(p_b)` on caller thread: ZERO caller disk operations may occur,
+        // and `adopt` must immediately serve `p_b` from the in-flight buffer even
+        // while `write_delay_ms` has NOT elapsed and `pause_writes` is active!
+        clear_disk_threads();
+        store.pause_writes.store(true, Ordering::Release);
+        let caller = thread::current().id();
+
+        let r_b = tier
+            .reserve_evicting(p_b.disk_demand())
+            .expect("evict a for b");
+        assert_eq!(tier.counters().evicted, 1);
+        tier.submit(p_b, r_b, 200).expect("submit b");
+        assert!(
+            tier.suggested_adopt_timeout_deeper(&ns_b, 0, 48).is_some(),
+            "in-flight write must be visible to suggested_adopt_timeout_deeper immediately"
+        );
+        let caller_disk_ops = disk_threads()
+            .into_iter()
+            .filter(|&id| id == caller)
+            .count();
+        assert_eq!(
+            caller_disk_ops, 0,
+            "reserve_evicting + submit must perform zero disk operations on caller thread"
+        );
+
+        // Negative control: mismatched token tail at depth 48 must miss (not falsely hit).
+        let mut wrong_tokens = tokens(48);
+        wrong_tokens[47] ^= 0x55aa;
+        tier.adopt(&ns_b, &wrong_tokens, 210).expect("adopt wrong");
+        let wrong_events = pump_until(&mut tier, 210, |events| first_restore(events).is_some());
+        assert!(!first_restore(&wrong_events)
+            .expect("wrong restore")
+            .is_hit());
+
+        // Matching read-after-write hits in-flight buffer immediately while writer is paused!
+        tier.adopt(&ns_b, &tokens(48), 220)
+            .expect("adopt b in-flight");
+        let hit_events = pump_until(&mut tier, 220, |events| first_restore(events).is_some());
+        let hit = first_restore(&hit_events).expect("in-flight restore");
+        assert_eq!(hit.depth(), 48);
+        assert!(hit.is_verified());
+        assert_eq!(hit.snapshot().map(Snapshot::depth), Some(48));
+        assert_eq!(tier.pending_entries(), 1, "write is still in flight");
+
+        // Unblock writer and advance past publication delay: background Evict + Write land cleanly.
+        store.pause_writes.store(false, Ordering::Release);
+        let settled = pump(&mut tier, 200 + WRITE_DELAY_MS, 1);
+        assert_eq!(persisted(&settled), 1);
+        assert!(tier.disk_bytes() <= quota);
+        assert_eq!(
+            tier.disk_bytes(),
+            store.measure().expect("measure settled"),
+            "disk_bytes matches actual on-disk bytes after async eviction + write"
+        );
+
+        // Negative control on failed background eviction: if `remove` fails on disk,
+        // subsequent over-quota write aborts cleanly with `QuotaExceeded` instead of
+        // exceeding `quota` on disk.
+        let ns_c = Namespace::new("qwen3.5-27b", "affine4-g64", "gdn48-full16").with_salt("raw-c");
+        let p_c =
+            RestorePoint::new(&ns_c, &tokens(24), &pages(3), None, PAGE_SIZE, GRID).expect("c");
+        store.fail_next_remove.store(true, Ordering::Release);
+        let r_c = tier
+            .reserve_evicting(p_c.disk_demand())
+            .expect("optimistic res c");
+        tier.submit(p_c, r_c, 30_000).expect("submit c");
+        let failed_c = pump(&mut tier, 30_000 + WRITE_DELAY_MS, 1);
+        assert!(
+            failed_c.iter().any(|ev| matches!(
+                ev,
+                ColdEvent::WriteFailed {
+                    error: ColdError::QuotaExceeded { .. },
+                    ..
+                }
+            )),
+            "failed background eviction must abort over-quota write with QuotaExceeded"
+        );
+        assert!(store.measure().expect("measure after failed evict") <= quota);
+        tier.shutdown();
+    }
+
+    #[test]
+    fn file_prepare_hook_runs_on_cold_payload_write_and_read() {
+        use std::sync::atomic::AtomicUsize;
+
+        static PREPARE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn count_prepare(_file: &File) {
+            PREPARE_CALLS.fetch_add(1, Ordering::AcqRel);
+        }
+
+        let fixture = Fixture::new("file_prepare_hook");
+        let before = PREPARE_CALLS.load(Ordering::Acquire);
+        let cfg = ColdConfig::builder()
+            .persistent_restore()
+            .root(&fixture.root)
+            .disk_quota(16 * 1024 * 1024)
+            .page_size(PAGE_SIZE)
+            .grid(GRID)
+            .min_tokens(16)
+            .write_delay_ms(0)
+            .file_prepare(count_prepare)
+            .build()
+            .expect("cold config with file_prepare");
+        let mut tier = ColdTier::open(cfg).expect("open cold tier");
+        let ns = Namespace::new("qwen3.5-27b", "affine4-g64", "gdn48-full16").with_salt("nocache");
+        let toks = tokens(24);
+        let point = RestorePoint::new(&ns, &toks, &pages(3), None, PAGE_SIZE, GRID).expect("point");
+        let res = tier.reserve(point.disk_demand()).expect("reserve");
+        tier.submit(point, res, 1_000).expect("submit");
+        let persisted = pump(&mut tier, 1_000, 1);
+        assert!(
+            persisted
+                .iter()
+                .any(|ev| matches!(ev, ColdEvent::Persisted { .. })),
+            "expected cold write to persist"
+        );
+        let after_write = PREPARE_CALLS.load(Ordering::Acquire);
+        assert!(
+            after_write > before,
+            "file_prepare hook must run on payload write"
+        );
+
+        let _req = tier.adopt(&ns, &toks, 2_000);
+        let adopted = pump(&mut tier, 2_000, 1);
+        assert!(
+            adopted
+                .iter()
+                .any(|ev| matches!(ev, ColdEvent::Adopted { .. })),
+            "expected cold read to adopt"
+        );
+        let after_read = PREPARE_CALLS.load(Ordering::Acquire);
+        assert!(
+            after_read > after_write,
+            "file_prepare hook must run on payload read"
+        );
+        tier.shutdown();
     }
 }

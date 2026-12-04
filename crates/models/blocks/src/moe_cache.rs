@@ -12,12 +12,42 @@
 //!   completion-epoch pinning so NVMe DMA never races in-flight GPU waves.
 
 use std::fmt;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 
 use crate::looped::LoopSchedule;
 
 /// Sentinel slot index indicating an expert is not resident (or excluded from
 /// the current execution wave).
 pub const SLOT_ABSENT: u32 = u32::MAX;
+
+/// Current on-disk schema version for [`ExpertHotsetProfile`].
+pub const EXPERT_HOTSET_VERSION: u32 = 1;
+
+/// Filename for the per-checkpoint streamed MoE hot-expert profile inside the
+/// scoped cold-tier cache directory.
+pub const EXPERT_HOTSET_FILENAME: &str = "expert-hotset.json";
+
+/// Minimum routed tokens required before exporting or saving a hotset profile.
+pub const MIN_EXPERT_HOTSET_TOKENS: u64 = 4_096;
+
+/// Minimum wall-clock interval between periodic hotset profile saves during
+/// serving.
+pub const EXPERT_HOTSET_SAVE_INTERVAL: Duration = Duration::from_secs(600);
+
+/// Routed-token interval between `0.5x` exponential decay passes over
+/// [`MoeLayerCache`] online expert hotness scores.
+const HOTSET_DECAY_INTERVAL_TOKENS: u64 = 4_096;
+
+/// Upper bound on hotset JSON file size accepted by [`ExpertHotsetProfile::load_validated`].
+const MAX_HOTSET_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Process-unique counter for atomic hotset temporary filenames.
+static HOTSET_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum saturating frequency counter for S3-FIFO / frequency-weighted Clock.
 const MAX_SLOT_FREQ: u8 = 3;
@@ -512,6 +542,9 @@ pub struct MoeLayerCache {
     protected_limit: usize,
     completed_epoch: u64,
     access_clock: u64,
+    expert_scores: Vec<f32>,
+    routed_tokens: u64,
+    tokens_since_decay: u64,
 }
 
 impl MoeLayerCache {
@@ -558,6 +591,9 @@ impl MoeLayerCache {
             protected_limit,
             completed_epoch: 0,
             access_clock: 0,
+            expert_scores: vec![0.0; num_experts],
+            routed_tokens: 0,
+            tokens_since_decay: 0,
         })
     }
 
@@ -631,13 +667,72 @@ impl MoeLayerCache {
             .count()
     }
 
+    /// Total tokens routed through this layer cache.
+    pub fn routed_tokens(&self) -> u64 {
+        self.routed_tokens
+    }
+
+    /// Return up to `limit` expert IDs with strictly positive exponentially-decayed
+    /// routing score, sorted descending by score then ascending by expert ID.
+    pub fn ranked_hot_experts(&self, limit: usize) -> Vec<u32> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut ranked: Vec<(u32, f32)> = self
+            .expert_scores
+            .iter()
+            .enumerate()
+            .filter_map(|(eid, &score)| {
+                (score.is_finite() && score > 0.0).then_some((eid as u32, score))
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(limit);
+        ranked.into_iter().map(|(eid, _)| eid).collect()
+    }
+
+    /// Seed `expert_id` into a free GPU slot strictly inside the `Probation` zone
+    /// (`freq = 0`, unpinned) so prewarmed experts promote on their first real hit
+    /// yet evict cleanly under domain shift without sticking in `Protected`.
+    ///
+    /// Returns `Ok(Some(slot))` when a free slot was claimed, `Ok(None)` when
+    /// `expert_id` is already resident or no free slots remain, and
+    /// `Err(MoeCacheError::InvalidConfig)` when `expert_id >= num_experts`.
+    pub fn seed_probation(&mut self, expert_id: u32) -> Result<Option<u32>, MoeCacheError> {
+        let eid = expert_id as usize;
+        if eid >= self.num_experts {
+            return Err(MoeCacheError::InvalidConfig(format!(
+                "expert_id {expert_id} out of bounds for num_experts {}",
+                self.num_experts
+            )));
+        }
+        if self.slot_table[eid] != SLOT_ABSENT {
+            return Ok(None);
+        }
+        let Some(free_slot) = self.slot_to_expert.iter().position(Option::is_none) else {
+            return Ok(None);
+        };
+
+        self.slot_table[eid] = free_slot as u32;
+        self.slot_to_expert[free_slot] = Some(expert_id);
+        self.resident_count += 1;
+        self.access_clock = self.access_clock.wrapping_add(1);
+        self.meta[free_slot] = SlotMeta {
+            tier: SlotTier::Probation,
+            freq: 0,
+            last_touch: self.access_clock,
+        };
+        self.pin_epoch[free_slot] = 0;
+        Ok(Some(free_slot as u32))
+    }
+
     /// Plan execution waves for `topk_ids` starting at `next_epoch`.
     pub fn plan_step_waves(
         &mut self,
         topk_ids: &[u32],
         next_epoch: u64,
     ) -> Result<Vec<StreamedWavePlan>, MoeCacheError> {
-        self.plan_step_waves_with_scan(topk_ids, next_epoch, false)
+        self.plan_step_waves_with_tokens(topk_ids, 1, next_epoch, false)
     }
 
     /// Plan execution waves for `topk_ids` starting at `next_epoch`, with an
@@ -646,6 +741,19 @@ impl MoeLayerCache {
     pub fn plan_step_waves_with_scan(
         &mut self,
         topk_ids: &[u32],
+        next_epoch: u64,
+        is_prefill_scan: bool,
+    ) -> Result<Vec<StreamedWavePlan>, MoeCacheError> {
+        self.plan_step_waves_with_tokens(topk_ids, 1, next_epoch, is_prefill_scan)
+    }
+
+    /// Plan execution waves for `topk_ids` covering `num_tokens` active rows
+    /// starting at `next_epoch`, accumulating exponentially-decayed online
+    /// routing scores for every selected expert occurrence.
+    pub fn plan_step_waves_with_tokens(
+        &mut self,
+        topk_ids: &[u32],
+        num_tokens: usize,
         next_epoch: u64,
         is_prefill_scan: bool,
     ) -> Result<Vec<StreamedWavePlan>, MoeCacheError> {
@@ -675,6 +783,7 @@ impl MoeLayerCache {
         if unique_experts.is_empty() {
             return Ok(Vec::new());
         }
+        self.record_routing_observation(topk_ids, num_tokens);
         unique_experts.sort_unstable();
         unique_experts.dedup();
 
@@ -952,6 +1061,24 @@ impl MoeLayerCache {
         best_slot
     }
 
+    fn record_routing_observation(&mut self, topk_ids: &[u32], num_tokens: usize) {
+        for &eid in topk_ids {
+            self.expert_scores[eid as usize] += 1.0;
+        }
+        let tokens = num_tokens.max(1) as u64;
+        self.routed_tokens = self.routed_tokens.saturating_add(tokens);
+        self.tokens_since_decay = self.tokens_since_decay.saturating_add(tokens);
+        while self.tokens_since_decay >= HOTSET_DECAY_INTERVAL_TOKENS {
+            self.tokens_since_decay -= HOTSET_DECAY_INTERVAL_TOKENS;
+            for score in &mut self.expert_scores {
+                *score *= 0.5;
+                if *score < 1.0e-6 {
+                    *score = 0.0;
+                }
+            }
+        }
+    }
+
     fn install_expert(&mut self, slot: usize, expert_id: u32, wave_epoch: u64) {
         if let Some(old_eid) = self.slot_to_expert[slot] {
             self.slot_table[old_eid as usize] = SLOT_ABSENT;
@@ -971,6 +1098,234 @@ impl MoeLayerCache {
             last_touch: self.access_clock,
         };
         self.pin_epoch[slot] = wave_epoch;
+    }
+}
+
+/// Ranked hot routed-expert IDs for one streamed MoE layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerHotset {
+    /// Zero-based streamed MoE layer index.
+    pub layer: usize,
+    /// Expert IDs ordered from hottest to coldest.
+    pub hot_experts: Vec<u32>,
+}
+
+/// Persisted streamed-MoE hot-expert profile used to prewarm probation slots at startup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpertHotsetProfile {
+    /// Schema version ([`EXPERT_HOTSET_VERSION`]).
+    pub version: u32,
+    /// Checkpoint weight digest binding this profile to one exact weights set.
+    pub weights_digest: String,
+    /// Number of streamed MoE layers expected by the model.
+    pub num_layers: usize,
+    /// Number of routed experts per MoE layer.
+    pub num_experts: usize,
+    /// Per-layer ranked hot expert lists.
+    pub layers: Vec<LayerHotset>,
+}
+
+impl ExpertHotsetProfile {
+    /// Snapshot ranked hot experts from every streamed layer cache (capped at
+    /// each layer's resident slot count).
+    pub fn from_caches(weights_digest: impl Into<String>, caches: &[MoeLayerCache]) -> Self {
+        let num_layers = caches.len();
+        let num_experts = caches.first().map_or(0, MoeLayerCache::num_experts);
+        let layers = caches
+            .iter()
+            .enumerate()
+            .map(|(layer, cache)| LayerHotset {
+                layer,
+                hot_experts: cache.ranked_hot_experts(cache.slot_count()),
+            })
+            .collect();
+        Self {
+            version: EXPERT_HOTSET_VERSION,
+            weights_digest: weights_digest.into(),
+            num_layers,
+            num_experts,
+            layers,
+        }
+    }
+
+    /// Atomically serialize this profile to `path` via a sibling temporary file
+    /// and `rename`, creating parent directories if needed and cleaning up the
+    /// temporary file on error.
+    pub fn save_atomic(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let encoded = serde_json::to_vec_pretty(self)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+
+        let seq = HOTSET_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(EXPERT_HOTSET_FILENAME);
+        let tmp_name = format!("{file_name}.tmp.{}.{seq}", std::process::id());
+        let tmp_path = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+            _ => PathBuf::from(tmp_name),
+        };
+
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            file.write_all(&encoded)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        write_result
+    }
+
+    /// Load and validate a persisted hotset profile fail-open.
+    ///
+    /// Returns `None` on missing/unreadable files, oversized or malformed JSON,
+    /// schema/digest/geometry mismatch, duplicate layer indices, or out-of-range
+    /// expert IDs. Deduplicates `hot_experts` per layer while preserving rank order.
+    pub fn load_validated(
+        path: &Path,
+        expected_weights_digest: &str,
+        expected_num_layers: usize,
+        expected_num_experts: usize,
+    ) -> Option<Self> {
+        if expected_num_layers == 0 || expected_num_experts == 0 {
+            return None;
+        }
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_HOTSET_FILE_BYTES {
+            return None;
+        }
+        let bytes = std::fs::read(path).ok()?;
+        let mut profile: Self = serde_json::from_slice(&bytes).ok()?;
+        if profile.version != EXPERT_HOTSET_VERSION
+            || profile.weights_digest != expected_weights_digest
+            || profile.num_layers != expected_num_layers
+            || profile.num_experts != expected_num_experts
+            || profile.layers.len() > expected_num_layers
+        {
+            return None;
+        }
+
+        let mut seen_layers = vec![false; expected_num_layers];
+        let mut seen_experts = vec![false; expected_num_experts];
+        for layer_hotset in &mut profile.layers {
+            if layer_hotset.layer >= expected_num_layers || seen_layers[layer_hotset.layer] {
+                return None;
+            }
+            seen_layers[layer_hotset.layer] = true;
+
+            let mut deduped = Vec::with_capacity(layer_hotset.hot_experts.len());
+            for &eid in &layer_hotset.hot_experts {
+                let idx = eid as usize;
+                if idx >= expected_num_experts {
+                    return None;
+                }
+                if !seen_experts[idx] {
+                    seen_experts[idx] = true;
+                    deduped.push(eid);
+                }
+            }
+            for &eid in &deduped {
+                seen_experts[eid as usize] = false;
+            }
+            layer_hotset.hot_experts = deduped;
+        }
+
+        Some(profile)
+    }
+}
+
+/// Periodic and shutdown persistence tracker for streamed MoE `expert-hotset.json`.
+///
+/// Enforces [`MIN_EXPERT_HOTSET_TOKENS`] and [`EXPERT_HOTSET_SAVE_INTERVAL`] so
+/// serving backends avoid redundant disk writes while still flushing updated
+/// hot-expert rankings cleanly on shutdown.
+#[derive(Debug)]
+pub struct ExpertHotsetTracker {
+    path: PathBuf,
+    weights_digest: String,
+    last_saved_tokens: u64,
+    last_saved_at: Option<Instant>,
+}
+
+impl ExpertHotsetTracker {
+    /// Create a tracker writing atomic snapshots to `path` bound to `weights_digest`.
+    pub fn new(path: impl Into<PathBuf>, weights_digest: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            weights_digest: weights_digest.into(),
+            last_saved_tokens: 0,
+            last_saved_at: None,
+        }
+    }
+
+    /// Destination path for `expert-hotset.json`.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Weight digest bound to persisted profiles.
+    pub fn weights_digest(&self) -> &str {
+        &self.weights_digest
+    }
+
+    /// Routed token count recorded at the most recent successful save.
+    pub fn last_saved_tokens(&self) -> u64 {
+        self.last_saved_tokens
+    }
+
+    /// Persist a new hotset snapshot when the token threshold and save interval
+    /// (or `force_shutdown`) allow it.
+    ///
+    /// Returns `Ok(true)` when a profile was written, `Ok(false)` when skipped,
+    /// or `Err` if atomic persistence failed (advancing `last_saved_at` to avoid
+    /// tight retry loops on persistent I/O errors).
+    pub fn maybe_save<F>(
+        &mut self,
+        routed_tokens: u64,
+        force_shutdown: bool,
+        export_fn: F,
+    ) -> std::io::Result<bool>
+    where
+        F: FnOnce(&str, u64) -> Option<ExpertHotsetProfile>,
+    {
+        let should_save = if force_shutdown {
+            routed_tokens >= MIN_EXPERT_HOTSET_TOKENS && routed_tokens > self.last_saved_tokens
+        } else {
+            routed_tokens.saturating_sub(self.last_saved_tokens) >= MIN_EXPERT_HOTSET_TOKENS
+                && self
+                    .last_saved_at
+                    .is_none_or(|t| t.elapsed() >= EXPERT_HOTSET_SAVE_INTERVAL)
+        };
+        if !should_save {
+            return Ok(false);
+        }
+        let Some(profile) = export_fn(&self.weights_digest, MIN_EXPERT_HOTSET_TOKENS) else {
+            return Ok(false);
+        };
+        match profile.save_atomic(&self.path) {
+            Ok(()) => {
+                self.last_saved_tokens = routed_tokens;
+                self.last_saved_at = Some(Instant::now());
+                Ok(true)
+            }
+            Err(err) => {
+                self.last_saved_at = Some(Instant::now());
+                Err(err)
+            }
+        }
     }
 }
 
@@ -1758,5 +2113,320 @@ mod tests {
             assert!(covered.into_iter().all(|c| c));
             assert_cache_invariants(&cache);
         }
+    }
+
+    #[test]
+    fn hotset_tracker_exponential_decay_ranking_and_determinism() {
+        let mut cache = MoeLayerCache::new(64, 8).unwrap();
+        assert_eq!(cache.routed_tokens(), 0);
+        assert!(cache.ranked_hot_experts(8).is_empty());
+
+        // Tie-breaking must sort descending by score, then ascending by expert ID.
+        let mut ep = 1u64;
+        let w = cache
+            .plan_step_waves_with_tokens(&[10, 3, 10, 7, 3, 2], 4, ep, false)
+            .unwrap();
+        ep = w.last().unwrap().wave_epoch + 1;
+        cache.advance_completed_epoch(ep - 1);
+        assert_eq!(cache.routed_tokens(), 4);
+        // Scores: expert 3 -> 2.0, expert 10 -> 2.0, expert 2 -> 1.0, expert 7 -> 1.0.
+        assert_eq!(cache.ranked_hot_experts(10), vec![3, 10, 2, 7]);
+        assert_eq!(cache.ranked_hot_experts(2), vec![3, 10]);
+        assert!(cache.ranked_hot_experts(0).is_empty());
+
+        // Phase A: heavily hit expert 5 (100 occurrences) before decay.
+        for _ in 0..100 {
+            let w = cache
+                .plan_step_waves_with_tokens(&[5], 1, ep, false)
+                .unwrap();
+            ep = w.last().unwrap().wave_epoch + 1;
+            cache.advance_completed_epoch(ep - 1);
+        }
+        assert_eq!(cache.ranked_hot_experts(1), vec![5]);
+
+        // Phase B: advance across 3 full decay intervals (3 * 4096 tokens) hitting expert 42.
+        // Old expert 5 decays by 0.5^3 = 12.5, while expert 42 accumulates fresh weight and wins.
+        for _ in 0..3 {
+            let w = cache
+                .plan_step_waves_with_tokens(
+                    &[42; 32],
+                    HOTSET_DECAY_INTERVAL_TOKENS as usize,
+                    ep,
+                    false,
+                )
+                .unwrap();
+            ep = w.last().unwrap().wave_epoch + 1;
+            cache.advance_completed_epoch(ep - 1);
+        }
+        assert_eq!(
+            cache.routed_tokens(),
+            4 + 100 + 3 * HOTSET_DECAY_INTERVAL_TOKENS
+        );
+        let ranked = cache.ranked_hot_experts(2);
+        assert_eq!(ranked, vec![42, 5]);
+        // Scores must remain strictly finite and bounded after repeated decay.
+        assert!(cache
+            .expert_scores
+            .iter()
+            .all(|&s| s.is_finite() && s >= 0.0));
+        assert!(cache.expert_scores[42] < 64.0);
+        assert_cache_invariants(&cache);
+    }
+
+    #[test]
+    fn seed_probation_invariants_first_hit_promotion_and_domain_shift_eviction() {
+        let mut cache = MoeLayerCache::new(64, 8).unwrap();
+
+        // Reject out-of-range expert IDs without mutating cache state.
+        assert!(matches!(
+            cache.seed_probation(64),
+            Err(MoeCacheError::InvalidConfig(_))
+        ));
+        assert_eq!(cache.resident_count(), 0);
+
+        // Seed all 8 slots into Probation (freq=0, unpinned, NOT Protected).
+        let seeded: [u32; 8] = [10, 11, 12, 13, 14, 15, 16, 17];
+        for (expected_slot, &eid) in seeded.iter().enumerate() {
+            assert_eq!(
+                cache.seed_probation(eid).unwrap(),
+                Some(expected_slot as u32)
+            );
+            assert_eq!(cache.slot_of(eid), Some(expected_slot as u32));
+            assert!(
+                !cache.is_protected(eid),
+                "seeded expert {eid} must stay in Probation, not Protected"
+            );
+            assert_eq!(cache.meta[expected_slot].freq, 0);
+        }
+        assert_eq!(cache.resident_count(), 8);
+        assert_eq!(cache.pinned_slot_count(), 0);
+        assert_cache_invariants(&cache);
+
+        // Seeding an already-resident expert or when full returns Ok(None).
+        assert_eq!(cache.seed_probation(10).unwrap(), None);
+        assert_eq!(cache.seed_probation(20).unwrap(), None);
+        assert_cache_invariants(&cache);
+
+        // 1st real decode hit on seeded experts [10, 11] hits with 0 loads and promotes to Protected!
+        let hit_waves = cache.plan_step_waves(&[10, 11], 1).unwrap();
+        assert_eq!(hit_waves.len(), 1);
+        assert!(hit_waves[0].loads.is_empty());
+        assert!(!hit_waves[0].requires_fence_before_load);
+        assert!(cache.is_protected(10));
+        assert!(cache.is_protected(11));
+        assert_cache_invariants(&cache);
+        cache.advance_completed_epoch(1);
+
+        // Domain shift on a freshly seeded cache: every unhit seeded expert evicts cleanly
+        // with zero fence and zero stickiness in Protected.
+        let mut shifted = MoeLayerCache::new(64, 8).unwrap();
+        for &eid in &seeded {
+            assert!(shifted.seed_probation(eid).unwrap().is_some());
+        }
+        let new_domain: [u32; 8] = [30, 31, 32, 33, 34, 35, 36, 37];
+        let shift_waves = shifted.plan_step_waves(&new_domain, 1).unwrap();
+        assert_eq!(shift_waves.len(), 1);
+        assert!(!shift_waves[0].requires_fence_before_load);
+        assert_eq!(shift_waves[0].loads.len(), 8);
+        for &old_eid in &seeded {
+            assert!(
+                shifted.slot_of(old_eid).is_none(),
+                "stale seeded expert {old_eid} must evict cleanly on domain shift"
+            );
+        }
+        for &new_eid in &new_domain {
+            assert!(shifted.slot_of(new_eid).is_some());
+        }
+        assert_cache_invariants(&shifted);
+    }
+
+    #[test]
+    fn expert_hotset_profile_atomic_save_load_validation_and_fail_open() {
+        let base =
+            std::env::temp_dir().join(format!("genie-hotset-profile-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let path = base.join("nested").join(EXPERT_HOTSET_FILENAME);
+
+        // Missing file fails open with None.
+        assert!(ExpertHotsetProfile::load_validated(&path, "sha-abc", 2, 16).is_none());
+
+        // Build profile from live caches (capped at each layer's slot_count).
+        let mut c0 = MoeLayerCache::new(16, 3).unwrap();
+        let mut c1 = MoeLayerCache::new(16, 2).unwrap();
+        let _ = c0.plan_step_waves(&[9, 9, 4, 2, 1, 0], 1).unwrap();
+        let _ = c1.plan_step_waves(&[15, 7, 7, 3], 1).unwrap();
+        let profile = ExpertHotsetProfile::from_caches("sha-abc", &[c0, c1]);
+        assert_eq!(profile.version, EXPERT_HOTSET_VERSION);
+        assert_eq!(profile.num_layers, 2);
+        assert_eq!(profile.num_experts, 16);
+        assert_eq!(profile.layers[0].hot_experts, vec![9, 0, 1]);
+        assert_eq!(profile.layers[1].hot_experts, vec![7, 3]);
+
+        // Atomic save creates parent dirs and leaves zero stray temp files.
+        profile.save_atomic(&path).expect("atomic save succeeds");
+        assert!(path.is_file());
+        let siblings: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(siblings.len(), 1);
+
+        // Validated roundtrip succeeds.
+        let loaded = ExpertHotsetProfile::load_validated(&path, "sha-abc", 2, 16)
+            .expect("valid profile must load");
+        assert_eq!(loaded, profile);
+
+        // Wrong digest, layer count, or expert count fail open.
+        assert!(ExpertHotsetProfile::load_validated(&path, "sha-other", 2, 16).is_none());
+        assert!(ExpertHotsetProfile::load_validated(&path, "sha-abc", 3, 16).is_none());
+        assert!(ExpertHotsetProfile::load_validated(&path, "sha-abc", 2, 32).is_none());
+        assert!(ExpertHotsetProfile::load_validated(&path, "sha-abc", 0, 16).is_none());
+
+        // Wrong schema version fails open.
+        let mut bad_ver = profile.clone();
+        bad_ver.version = EXPERT_HOTSET_VERSION + 1;
+        bad_ver.save_atomic(&path).unwrap();
+        assert!(ExpertHotsetProfile::load_validated(&path, "sha-abc", 2, 16).is_none());
+
+        // Duplicate layer indices fail open.
+        let dup_layers = ExpertHotsetProfile {
+            version: EXPERT_HOTSET_VERSION,
+            weights_digest: "sha-abc".to_string(),
+            num_layers: 2,
+            num_experts: 16,
+            layers: vec![
+                LayerHotset {
+                    layer: 0,
+                    hot_experts: vec![1, 2],
+                },
+                LayerHotset {
+                    layer: 0,
+                    hot_experts: vec![3, 4],
+                },
+            ],
+        };
+        dup_layers.save_atomic(&path).unwrap();
+        assert!(ExpertHotsetProfile::load_validated(&path, "sha-abc", 2, 16).is_none());
+
+        // Out-of-range expert ID fails open.
+        let oob_expert = ExpertHotsetProfile {
+            version: EXPERT_HOTSET_VERSION,
+            weights_digest: "sha-abc".to_string(),
+            num_layers: 2,
+            num_experts: 16,
+            layers: vec![LayerHotset {
+                layer: 0,
+                hot_experts: vec![1, 16],
+            }],
+        };
+        oob_expert.save_atomic(&path).unwrap();
+        assert!(ExpertHotsetProfile::load_validated(&path, "sha-abc", 2, 16).is_none());
+
+        // Duplicate expert IDs within a layer are deduplicated preserving rank order.
+        let dup_experts = ExpertHotsetProfile {
+            version: EXPERT_HOTSET_VERSION,
+            weights_digest: "sha-abc".to_string(),
+            num_layers: 2,
+            num_experts: 16,
+            layers: vec![LayerHotset {
+                layer: 1,
+                hot_experts: vec![12, 5, 12, 3, 5, 12],
+            }],
+        };
+        dup_experts.save_atomic(&path).unwrap();
+        let deduped = ExpertHotsetProfile::load_validated(&path, "sha-abc", 2, 16)
+            .expect("duplicate experts deduplicate cleanly");
+        assert_eq!(deduped.layers[0].hot_experts, vec![12, 5, 3]);
+
+        // Corrupt JSON fails open.
+        std::fs::write(&path, b"{not valid json").unwrap();
+        assert!(ExpertHotsetProfile::load_validated(&path, "sha-abc", 2, 16).is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn expert_hotset_tracker_enforces_token_threshold_interval_and_forced_shutdown() {
+        let base =
+            std::env::temp_dir().join(format!("genie-hotset-tracker-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let path = base.join(EXPERT_HOTSET_FILENAME);
+        let mut tracker = ExpertHotsetTracker::new(&path, "sha-tracker");
+        assert_eq!(tracker.path(), path.as_path());
+        assert_eq!(tracker.weights_digest(), "sha-tracker");
+        assert_eq!(tracker.last_saved_tokens(), 0);
+
+        let sample_profile = |digest: &str, hot: Vec<u32>| ExpertHotsetProfile {
+            version: EXPERT_HOTSET_VERSION,
+            weights_digest: digest.to_string(),
+            num_layers: 1,
+            num_experts: 8,
+            layers: vec![LayerHotset {
+                layer: 0,
+                hot_experts: hot,
+            }],
+        };
+
+        // Below MIN_EXPERT_HOTSET_TOKENS: neither periodic nor forced save triggers.
+        assert!(!tracker
+            .maybe_save(MIN_EXPERT_HOTSET_TOKENS - 1, false, |d, _| {
+                Some(sample_profile(d, vec![1]))
+            })
+            .unwrap());
+        assert!(!tracker
+            .maybe_save(MIN_EXPERT_HOTSET_TOKENS - 1, true, |d, _| {
+                Some(sample_profile(d, vec![1]))
+            })
+            .unwrap());
+        assert!(!path.exists());
+
+        // Reaching threshold triggers the first periodic save.
+        assert!(tracker
+            .maybe_save(MIN_EXPERT_HOTSET_TOKENS, false, |d, min_t| {
+                assert_eq!(min_t, MIN_EXPERT_HOTSET_TOKENS);
+                Some(sample_profile(d, vec![3, 1]))
+            })
+            .unwrap());
+        assert_eq!(tracker.last_saved_tokens(), MIN_EXPERT_HOTSET_TOKENS);
+        assert_eq!(
+            ExpertHotsetProfile::load_validated(&path, "sha-tracker", 1, 8)
+                .unwrap()
+                .layers[0]
+                .hot_experts,
+            vec![3, 1]
+        );
+
+        // Within EXPERT_HOTSET_SAVE_INTERVAL: periodic save is throttled even with many new tokens.
+        assert!(!tracker
+            .maybe_save(MIN_EXPERT_HOTSET_TOKENS * 4, false, |d, _| {
+                Some(sample_profile(d, vec![5, 2]))
+            })
+            .unwrap());
+        assert_eq!(tracker.last_saved_tokens(), MIN_EXPERT_HOTSET_TOKENS);
+
+        // Forced shutdown with no new tokens since last save skips redundant write.
+        assert!(!tracker
+            .maybe_save(MIN_EXPERT_HOTSET_TOKENS, true, |d, _| {
+                Some(sample_profile(d, vec![5, 2]))
+            })
+            .unwrap());
+
+        // Forced shutdown with new tokens flushes despite interval cooldown.
+        assert!(tracker
+            .maybe_save(MIN_EXPERT_HOTSET_TOKENS + 64, true, |d, _| {
+                Some(sample_profile(d, vec![6, 4]))
+            })
+            .unwrap());
+        assert_eq!(tracker.last_saved_tokens(), MIN_EXPERT_HOTSET_TOKENS + 64);
+        assert_eq!(
+            ExpertHotsetProfile::load_validated(&path, "sha-tracker", 1, 8)
+                .unwrap()
+                .layers[0]
+                .hot_experts,
+            vec![6, 4]
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

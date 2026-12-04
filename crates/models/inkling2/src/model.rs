@@ -21,12 +21,17 @@ use blocks::{
     plan_moe_residency, visit_weights_from_schedule, ExpertResidencyMode, ExpertResidencyPolicy,
     LayerExpertSpec, MoeCacheError, MoeLayerCache, UmaResidencyInputs, UmaResidencyPlan,
 };
+pub use blocks::{
+    ExpertHotsetProfile, ExpertHotsetTracker, LayerHotset, EXPERT_HOTSET_FILENAME,
+    EXPERT_HOTSET_SAVE_INTERVAL, EXPERT_HOTSET_VERSION, MIN_EXPERT_HOTSET_TOKENS,
+};
 #[cfg(all(test, feature = "device-tests"))]
 use metal::io::PreadTransport;
 use metal::io::{
     AnyIoTransport, ExpertIoTransport, IoBatchOp, IoError, IoSubmission, IoWaitFence, ShardReadSpan,
 };
 use metal::kv_pool::{KvFormat, KvPagePool, KvPoolLayout, PhysicalPage, DEFAULT_KV_PAGE_SIZE};
+use metal::nn::draft_select_tree::DRAFT_SELECT_MAX_WIDTH;
 use metal::nn::loop_ops::{
     encode_bf16_matmul_f32, encode_bf16_matmul_f32_mma, encode_bf16_matmul_row_f32,
     encode_copy_f32, encode_logit_softcap, encode_loop_controller_apply,
@@ -49,15 +54,23 @@ use metal::nn::moe::{
     encode_moe_indirect_gemv_wave, encode_moe_indirect_gemv_with_epilogue,
     encode_q6_matmul_tensor_f16_fast, encode_q6_matmul_tensor_split5_f16_fast,
     encode_q8_matmul_tensor_f16_fast, encode_relpos_paged_attention_mma_gqa_bq8_batched_fmt,
-    encode_relpos_paged_attention_mma_hd128_fmt, encode_relpos_paged_attention_split_batched_fmt,
+    encode_relpos_paged_attention_mma_hd128_fmt,
+    encode_relpos_paged_attention_split_batched_fmt_t16_opt,
     encode_relpos_paged_attention_split_fmt,
     encode_relpos_paged_attention_tensor_hd128_fmt_with_scratch, encode_rmsnorm_batched,
-    encode_shortconv_compact_tree, encode_shortconv_kv_pair_batched, encode_shortconv_tree_batched,
-    MoeCombineEpilogue,
+    encode_shortconv_compact_tree, encode_shortconv_kv_pair_batched,
+    encode_shortconv_kv_pair_tree_batched, encode_shortconv_tree_batched, MoeCombineEpilogue,
+    EXTRA_SMALL_M_KERNELS,
 };
 use metal::nn::moe_pool::{
     MoeLayerSlotPool, MoeSlotPool, MoeSlotPrecision, MoeSlotWriteTarget, MoeSplitExpertOffsets,
     MoeSplitStagingBuffer, MoeStreamWorkspace,
+};
+use metal::nn::relpos_attention_split::{
+    encode_pack_relpos_gpu_tree_inputs, encode_relpos_paged_int8_tensor_gqa_split_batched_t16_opt,
+    encode_relpos_paged_int8_tensor_gqa_split_t16_opt, RelPosGpuTreePackBuffers,
+    RelPosGpuTreePackLane, ATTN_RELPOS_INT8_SPLIT_REDUCE_HD128_KERNEL,
+    MOE_W13_Q4_IDX_TENSOR_SK4_M16_KERNEL, RELPOS_ATTENTION_SPLIT_TENSOR_KERNELS,
 };
 use metal::nn::relpos_prefill::{MoeTensorPrefillScratch, MAX_RELPOS_FLASH_DIM};
 use metal::nn::{
@@ -66,8 +79,9 @@ use metal::nn::{
     encode_f32_to_i8_g64, encode_kv_compact_tree_paged, encode_linear, encode_q4_matmul_mma_half,
     encode_q4_matmul_tensor_f16, encode_q4_matmul_tensor_w4a8_i8, encode_q5_matmul_row,
     encode_q6_matmul_row, encode_q8_matmul_row, encode_rmsnorm, q4_tensor_padded_rows,
-    w4a8_codes_bytes, w4a8_scales_bytes, ActivationFormat, Buffer, Device, EmbedWeight, Encoder,
-    GpuError, HalfMmaMatmulShape, LinearParams, LinearScratch, LinearWeight, TensorMatmulShape,
+    w4a8_codes_bytes, w4a8_scales_bytes, ActivationFormat, Buffer, DeferredCommit, Device,
+    EmbedWeight, Encoder, GpuError, HalfMmaMatmulShape, LinearParams, LinearScratch, LinearWeight,
+    TensorMatmulShape,
 };
 
 use crate::config::{ConfigError, Inkling2Config, Inkling2VisionConfig};
@@ -80,9 +94,9 @@ use crate::weights::{
     QuantBits, TensorMeta, WeightsError, QUANT_GROUP,
 };
 
-/// Recommended `ShortConv` speculative ring capacity (`20` slots -> `ring_slots = 24` on `K = 4`)
-/// supporting up to `16`-node branching verify trees without wrapping past committed lag state.
-pub const SCONV_TREE_SPEC_CAPACITY: usize = 20;
+/// Recommended `ShortConv` speculative ring capacity (`36` slots -> `ring_slots = 40` on `K = 4`)
+/// supporting up to `32`-node branching verify trees without wrapping past committed lag state.
+pub const SCONV_TREE_SPEC_CAPACITY: usize = 36;
 
 /// Errors produced during `Inkling2Model` GPU initialization, forward execution, or rollback.
 #[derive(Debug)]
@@ -734,8 +748,8 @@ impl GpuLinear2d {
         }
     }
 
-    fn bf16_f16a_has_occupancy(rows: usize, _out_features: usize) -> bool {
-        rows > 32
+    fn bf16_f16a_has_occupancy(rows: usize, out_features: usize) -> bool {
+        rows > 32 || (rows > 16 && out_features >= 64)
     }
 
     fn uses_f16_tensor(
@@ -753,7 +767,7 @@ impl GpuLinear2d {
             } if *out_features >= 64 => match bits {
                 QuantBits::Q4 => rows > 8 && device.supports_tensor_matmul(),
                 QuantBits::Q5 => rows > 8 && device.supports_q5_tensor_matmul(),
-                QuantBits::Q6 => rows > 8 && device.supports_q6_tensor_matmul(),
+                QuantBits::Q6 => rows >= 2 && device.supports_q6_tensor_matmul(),
                 QuantBits::Q8 => rows > 8 && device.supports_q8_tensor_matmul(),
             },
             Self::Bf16 {
@@ -794,7 +808,7 @@ impl GpuLinear2d {
         if !dev.supports_q6_tensor_matmul() {
             return Ok(false);
         }
-        if rows <= 8
+        if rows < 2
             || !scratch.allow_f16_prefill
             || !outputs.iter().all(|&(_, w)| w > 0 && w.is_multiple_of(64))
         {
@@ -962,7 +976,7 @@ impl GpuLinear2d {
                     QuantBits::Q6 => {
                         if *out_features < 64 {
                             encode_q6_matmul_row(encoder, rows, *out_features, *in_features, bufs)
-                        } else if rows > 8 && dev.supports_q6_tensor_matmul() {
+                        } else if rows >= 2 && dev.supports_q6_tensor_matmul() {
                             if let Some(sc) = scratch.filter(|sc| sc.allow_f16_prefill) {
                                 let shape =
                                     TensorMatmulShape::new(rows, *out_features, *in_features)?;
@@ -1105,15 +1119,27 @@ impl GpuLinear2d {
                             );
                         }
                     }
-                    encode_bf16_matmul_f32_mma(
-                        encoder,
-                        rows,
-                        *out_features,
-                        *in_features,
-                        x,
-                        weight,
-                        out,
-                    )
+                    if rows <= 32 && *out_features < 256 && *in_features >= 256 {
+                        encode_bf16_matmul_row_f32(
+                            encoder,
+                            rows,
+                            *out_features,
+                            *in_features,
+                            x,
+                            weight,
+                            out,
+                        )
+                    } else {
+                        encode_bf16_matmul_f32_mma(
+                            encoder,
+                            rows,
+                            *out_features,
+                            *in_features,
+                            x,
+                            weight,
+                            out,
+                        )
+                    }
                 } else if rows <= 16
                     && in_features.is_multiple_of(32)
                     && dev.supports_bf16_bfloat_mma()
@@ -1218,6 +1244,23 @@ enum GpuExperts3d {
     F32 {
         weight: Buffer,
     },
+    SplitAffine {
+        bits: u32,
+        gate_packed: Buffer,
+        gate_scales: Buffer,
+        gate_biases: Buffer,
+        up_packed: Buffer,
+        up_scales: Buffer,
+        up_biases: Buffer,
+    },
+    SplitBf16 {
+        gate: Buffer,
+        up: Buffer,
+    },
+    SplitF32 {
+        gate: Buffer,
+        up: Buffer,
+    },
 }
 
 fn interleave_3d_bytes(
@@ -1248,7 +1291,15 @@ impl GpuExperts3d {
         shards: &ShardBuffers,
         weights: &Inkling2Weights,
         experts: &ExpertLinear3d,
+        allow_unaligned_zero_copy: bool,
     ) -> Result<Self, ModelError> {
+        let split_supported = device.supports_split_moe();
+        let (packed_align, scale_align, dense_align) =
+            if allow_unaligned_zero_copy && split_supported {
+                (1, 1, 1)
+            } else {
+                (16, 4, 16)
+            };
         match experts {
             ExpertLinear3d::Quantized(q) => Ok(Self::Affine {
                 bits: q.bits.bits(),
@@ -1258,7 +1309,7 @@ impl GpuExperts3d {
                     weights,
                     &q.packed,
                     q.packed.byte_len,
-                    16,
+                    packed_align,
                 )?,
                 scales: upload_tensor_slice(
                     device,
@@ -1266,7 +1317,7 @@ impl GpuExperts3d {
                     weights,
                     &q.scales,
                     q.scales.byte_len,
-                    4,
+                    scale_align,
                 )?,
                 biases: upload_tensor_slice(
                     device,
@@ -1274,7 +1325,7 @@ impl GpuExperts3d {
                     weights,
                     &q.biases,
                     q.biases.byte_len,
-                    4,
+                    scale_align,
                 )?,
             }),
             ExpertLinear3d::Dense { weight, .. } => {
@@ -1286,7 +1337,18 @@ impl GpuExperts3d {
                             weights,
                             weight,
                             weight.byte_len,
-                            16,
+                            dense_align,
+                        )?,
+                    })
+                } else if weight.dtype == Dtype::F32 {
+                    Ok(Self::F32 {
+                        weight: upload_tensor_slice(
+                            device,
+                            shards,
+                            weights,
+                            weight,
+                            weight.byte_len,
+                            dense_align,
                         )?,
                     })
                 } else {
@@ -1297,24 +1359,78 @@ impl GpuExperts3d {
             }
             ExpertLinear3d::SplitInterleaved { gate, up } => match (gate.as_ref(), up.as_ref()) {
                 (ExpertLinear3d::Quantized(qg), ExpertLinear3d::Quantized(qu)) => {
-                    let (num_exp, half_rows, in_f) = qg.shape;
-                    let p_row = qg.bits.packed_words(in_f) * 4;
-                    let sb_row = (in_f / QUANT_GROUP) * 2;
-                    let pg = weights.read_slice(&qg.packed, 0, qg.packed.byte_len)?;
-                    let pu = weights.read_slice(&qu.packed, 0, qu.packed.byte_len)?;
-                    let sg = weights.read_slice(&qg.scales, 0, qg.scales.byte_len)?;
-                    let su = weights.read_slice(&qu.scales, 0, qu.scales.byte_len)?;
-                    let bg = weights.read_slice(&qg.biases, 0, qg.biases.byte_len)?;
-                    let bu = weights.read_slice(&qu.biases, 0, qu.biases.byte_len)?;
-                    let p = interleave_3d_bytes(&pg, &pu, num_exp, half_rows, p_row);
-                    let s = interleave_3d_bytes(&sg, &su, num_exp, half_rows, sb_row);
-                    let b = interleave_3d_bytes(&bg, &bu, num_exp, half_rows, sb_row);
-                    Ok(Self::Affine {
-                        bits: qg.bits.bits(),
-                        packed: device.buffer_from_bytes(&p)?,
-                        scales: device.buffer_from_bytes(&s)?,
-                        biases: device.buffer_from_bytes(&b)?,
-                    })
+                    if split_supported {
+                        Ok(Self::SplitAffine {
+                            bits: qg.bits.bits(),
+                            gate_packed: upload_tensor_slice(
+                                device,
+                                shards,
+                                weights,
+                                &qg.packed,
+                                qg.packed.byte_len,
+                                1,
+                            )?,
+                            gate_scales: upload_tensor_slice(
+                                device,
+                                shards,
+                                weights,
+                                &qg.scales,
+                                qg.scales.byte_len,
+                                1,
+                            )?,
+                            gate_biases: upload_tensor_slice(
+                                device,
+                                shards,
+                                weights,
+                                &qg.biases,
+                                qg.biases.byte_len,
+                                1,
+                            )?,
+                            up_packed: upload_tensor_slice(
+                                device,
+                                shards,
+                                weights,
+                                &qu.packed,
+                                qu.packed.byte_len,
+                                1,
+                            )?,
+                            up_scales: upload_tensor_slice(
+                                device,
+                                shards,
+                                weights,
+                                &qu.scales,
+                                qu.scales.byte_len,
+                                1,
+                            )?,
+                            up_biases: upload_tensor_slice(
+                                device,
+                                shards,
+                                weights,
+                                &qu.biases,
+                                qu.biases.byte_len,
+                                1,
+                            )?,
+                        })
+                    } else {
+                        let (num_exp, half_rows, in_f) = qg.shape;
+                        let p_row = qg.bits.packed_words(in_f) * 4;
+                        let sb_row = (in_f / QUANT_GROUP) * 2;
+                        let pg = weights.read_slice(&qg.packed, 0, qg.packed.byte_len)?;
+                        let pu = weights.read_slice(&qu.packed, 0, qu.packed.byte_len)?;
+                        let sg = weights.read_slice(&qg.scales, 0, qg.scales.byte_len)?;
+                        let su = weights.read_slice(&qu.scales, 0, qu.scales.byte_len)?;
+                        let bg = weights.read_slice(&qg.biases, 0, qg.biases.byte_len)?;
+                        let bu = weights.read_slice(&qu.biases, 0, qu.biases.byte_len)?;
+                        let p = interleave_3d_bytes(&pg, &pu, num_exp, half_rows, p_row);
+                        let s = interleave_3d_bytes(&sg, &su, num_exp, half_rows, sb_row);
+                        let b = interleave_3d_bytes(&bg, &bu, num_exp, half_rows, sb_row);
+                        Ok(Self::Affine {
+                            bits: qg.bits.bits(),
+                            packed: device.buffer_from_bytes(&p)?,
+                            scales: device.buffer_from_bytes(&s)?,
+                            biases: device.buffer_from_bytes(&b)?,
+                        })
+                    }
                 }
                 (
                     ExpertLinear3d::Dense {
@@ -1323,7 +1439,43 @@ impl GpuExperts3d {
                     },
                     ExpertLinear3d::Dense { weight: wu, .. },
                 ) => {
-                    if wg.dtype == Dtype::Bf16 && wu.dtype == Dtype::Bf16 {
+                    if split_supported {
+                        if wg.dtype == Dtype::Bf16 && wu.dtype == Dtype::Bf16 {
+                            Ok(Self::SplitBf16 {
+                                gate: upload_tensor_slice(
+                                    device,
+                                    shards,
+                                    weights,
+                                    wg,
+                                    wg.byte_len,
+                                    1,
+                                )?,
+                                up: upload_tensor_slice(
+                                    device,
+                                    shards,
+                                    weights,
+                                    wu,
+                                    wu.byte_len,
+                                    1,
+                                )?,
+                            })
+                        } else {
+                            let gate_buf = if wg.dtype == Dtype::F32 {
+                                upload_tensor_slice(device, shards, weights, wg, wg.byte_len, 1)?
+                            } else {
+                                upload_f32_tensor(device, shards, weights, wg)?
+                            };
+                            let up_buf = if wu.dtype == Dtype::F32 {
+                                upload_tensor_slice(device, shards, weights, wu, wu.byte_len, 1)?
+                            } else {
+                                upload_f32_tensor(device, shards, weights, wu)?
+                            };
+                            Ok(Self::SplitF32 {
+                                gate: gate_buf,
+                                up: up_buf,
+                            })
+                        }
+                    } else if wg.dtype == Dtype::Bf16 && wu.dtype == Dtype::Bf16 {
                         let raw_g = weights.read_slice(wg, 0, wg.byte_len)?;
                         let raw_u = weights.read_slice(wu, 0, wu.byte_len)?;
                         let raw =
@@ -1350,6 +1502,17 @@ impl GpuExperts3d {
         }
     }
 
+    fn is_affine(&self) -> bool {
+        matches!(self, Self::Affine { .. } | Self::SplitAffine { .. })
+    }
+
+    fn is_q4(&self) -> bool {
+        matches!(
+            self,
+            Self::Affine { bits: 4, .. } | Self::SplitAffine { bits: 4, .. }
+        )
+    }
+
     fn as_view(&self) -> MoeExpertWeights<'_> {
         match self {
             Self::Affine {
@@ -1365,6 +1528,36 @@ impl GpuExperts3d {
             },
             Self::Bf16 { weight } => MoeExpertWeights::Bf16 { weight },
             Self::F32 { weight } => MoeExpertWeights::F32 { weight },
+            Self::SplitAffine { .. } | Self::SplitBf16 { .. } | Self::SplitF32 { .. } => {
+                unreachable!("split gate/up experts must use as_w13_view")
+            }
+        }
+    }
+
+    fn as_w13_view(&self) -> metal::nn::moe::MoeW13Weights<'_> {
+        match self {
+            Self::Affine { .. } | Self::Bf16 { .. } | Self::F32 { .. } => {
+                metal::nn::moe::MoeW13Weights::Interleaved(self.as_view())
+            }
+            Self::SplitAffine {
+                bits,
+                gate_packed,
+                gate_scales,
+                gate_biases,
+                up_packed,
+                up_scales,
+                up_biases,
+            } => metal::nn::moe::MoeW13Weights::SplitAffine {
+                bits: *bits,
+                gate_packed,
+                gate_scales,
+                gate_biases,
+                up_packed,
+                up_scales,
+                up_biases,
+            },
+            Self::SplitBf16 { gate, up } => metal::nn::moe::MoeW13Weights::SplitBf16 { gate, up },
+            Self::SplitF32 { gate, up } => metal::nn::moe::MoeW13Weights::SplitF32 { gate, up },
         }
     }
 
@@ -1377,14 +1570,31 @@ impl GpuExperts3d {
                 ..
             } => packed.len() + scales.len() + biases.len(),
             Self::Bf16 { weight } | Self::F32 { weight } => weight.len(),
+            Self::SplitAffine {
+                gate_packed,
+                gate_scales,
+                gate_biases,
+                up_packed,
+                up_scales,
+                up_biases,
+                ..
+            } => {
+                gate_packed.len()
+                    + gate_scales.len()
+                    + gate_biases.len()
+                    + up_packed.len()
+                    + up_scales.len()
+                    + up_biases.len()
+            }
+            Self::SplitBf16 { gate, up } | Self::SplitF32 { gate, up } => gate.len() + up.len(),
         }
     }
 }
 
 enum GpuExpertsBackend {
     Resident {
-        w13: GpuExperts3d,
-        w2: GpuExperts3d,
+        w13: Box<GpuExperts3d>,
+        w2: Box<GpuExperts3d>,
     },
     Streamed {
         pool_layer_idx: usize,
@@ -1500,6 +1710,24 @@ fn slot_precision_for_layer(
         .into());
     }
     Ok(precision)
+}
+
+fn expert_primary_disk_offset(
+    layer_meta: &LayerExpertDiskIndex,
+    expert_id: usize,
+) -> (usize, u64, usize) {
+    let span_key = |sp: ExpertWeightSpans| match sp {
+        ExpertWeightSpans::Affine { packed, .. } => (packed.shard_index, packed.file_offset),
+        ExpertWeightSpans::Bf16 { weight } | ExpertWeightSpans::F32 { weight } => {
+            (weight.shard_index, weight.file_offset)
+        }
+    };
+    let (shard_idx, file_offset) = match layer_meta.expert_w13(expert_id) {
+        Ok(ExpertW13Spans::Fused(sp)) => span_key(sp),
+        Ok(ExpertW13Spans::Split { gate, .. }) => span_key(gate),
+        Err(_) => (usize::MAX, u64::MAX),
+    };
+    (shard_idx, file_offset, expert_id)
 }
 
 fn push_weight_span_ops<'a>(
@@ -2040,6 +2268,7 @@ struct GpuLayer {
     q_l2_clip: Buffer,
     rel_l2_clip: Buffer,
     rel_logits_proj: Buffer,
+    rel_logits_proj_t: Option<Buffer>,
     k_sconv_static: Buffer,
     v_sconv_static: Buffer,
     kv_sconv_dyn_proj: Option<(GpuLinear2d, GpuLinear2d)>,
@@ -2173,9 +2402,37 @@ struct VisitGpuState {
 /// `1.6 GiB` of unused intermediate prefill logits).
 const INITIAL_LOGIT_ROWS_CAPACITY: usize = 64;
 
-/// Maximum `num_queries * splits` slots per query head allocated for split-KV
-/// decode/verify attention scratch (`128 * 24 * 128 * 4 B = 1.5 MiB` on Mini).
-const ATTN_SPLIT_MAX_SLOTS_PER_HEAD: usize = 128;
+/// Minimum `num_queries * splits` slots per query head allocated for split-KV
+/// attention scratch (`768` covers `49` prefix+tail splits up to `num_queries = 15`,
+/// `29` splits up to `num_queries = 26`, and `15` splits up to `num_queries = 51`).
+const ATTN_SPLIT_MAX_SLOTS_PER_HEAD: usize = 768;
+
+#[inline]
+fn compute_attn_split_max_slots(max_batch: usize) -> usize {
+    ATTN_SPLIT_MAX_SLOTS_PER_HEAD
+        .max(max_batch.saturating_mul(4).min(6_144))
+        .max(max_batch)
+}
+
+/// Compute extra hot-cache global pages from `prefix_hot_bytes`, scaling cleanly
+/// with `base_ctx_pages` for long-context (`64K-128K`) prefix caching while
+/// keeping short-context (`<= 4K`) pools compact.
+fn compute_hot_global_pages(
+    num_global_visits: usize,
+    hot_bytes: usize,
+    slot_bytes: usize,
+    base_ctx_pages: usize,
+) -> usize {
+    if num_global_visits == 0 || hot_bytes == 0 {
+        return 0;
+    }
+    let max_hot_global = if base_ctx_pages >= 2_048 {
+        base_ctx_pages.saturating_mul(2)
+    } else {
+        base_ctx_pages.max(96)
+    };
+    (hot_bytes / 2 / slot_bytes.max(1)).clamp(8, max_hot_global)
+}
 
 /// Magic header (`"IKSC"`, v1) for serialized [`Inkling2ShortConvCheckpoint`] sidecars.
 const SCONV_CKPT_MAGIC: [u8; 4] = *b"IKSC";
@@ -2194,28 +2451,36 @@ struct SessionGlobalKvTable {
     pool: Arc<KvPagePool>,
     pages: Vec<Arc<PhysicalPage>>,
     slot_ids: Vec<u32>,
-    page_table_buf: Buffer,
-    table_cap_pages: usize,
-    dirty: bool,
+    page_table_bufs: [Buffer; 2],
+    table_cap_pages: [usize; 2],
+    dirty: [bool; 2],
 }
 
 impl SessionGlobalKvTable {
     fn new(device: &Device, pool: Arc<KvPagePool>) -> Result<Self, GpuError> {
-        let table_cap_pages = 64usize;
+        let cap = 64usize;
         Ok(Self {
             pool,
             pages: Vec::new(),
             slot_ids: Vec::new(),
-            page_table_buf: device.buffer(table_cap_pages * 4)?,
-            table_cap_pages,
-            dirty: false,
+            page_table_bufs: [device.buffer(cap * 4)?, device.buffer(cap * 4)?],
+            table_cap_pages: [cap, cap],
+            dirty: [false, false],
         })
+    }
+
+    fn page_table_slot(&self, slot: usize) -> &Buffer {
+        &self.page_table_bufs[slot & 1]
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = [true, true];
     }
 
     fn reset(&mut self) {
         self.pages.clear();
         self.slot_ids.clear();
-        self.dirty = true;
+        self.mark_dirty();
     }
 
     fn truncate_to_position(&mut self, seq_len: usize) {
@@ -2224,35 +2489,41 @@ impl SessionGlobalKvTable {
         if self.pages.len() > keep_pages {
             self.pages.truncate(keep_pages);
             self.slot_ids.truncate(keep_pages);
-            self.dirty = true;
+            self.mark_dirty();
         }
     }
 
     fn sync_page_table(&mut self, device: &Device) -> Result<(), GpuError> {
+        self.sync_page_table_slot(device, 0)
+    }
+
+    fn sync_page_table_slot(&mut self, device: &Device, slot: usize) -> Result<(), GpuError> {
+        let idx = slot & 1;
         let needed_cap = self.slot_ids.len().max(1);
-        if needed_cap > self.table_cap_pages {
+        if needed_cap > self.table_cap_pages[idx] {
             let next_cap = needed_cap.next_power_of_two().max(64);
-            self.page_table_buf = device.buffer(next_cap * 4)?;
-            self.table_cap_pages = next_cap;
-            self.dirty = true;
+            self.page_table_bufs[idx] = device.buffer(next_cap * 4)?;
+            self.table_cap_pages[idx] = next_cap;
+            self.dirty[idx] = true;
         }
-        if self.dirty {
+        if self.dirty[idx] {
             if self.slot_ids.is_empty() {
-                self.page_table_buf.write_range(0, &[0u8; 4])?;
+                self.page_table_bufs[idx].write_range(0, &[0u8; 4])?;
             } else {
                 let raw = u32_slice_to_bytes(&self.slot_ids);
-                self.page_table_buf.write_range(0, &raw)?;
+                self.page_table_bufs[idx].write_range(0, &raw)?;
             }
-            self.dirty = false;
+            self.dirty[idx] = false;
         }
         Ok(())
     }
 
-    fn ensure_for_write(
+    fn ensure_for_write_slot(
         &mut self,
         device: &Device,
         start_pos: usize,
         rows: usize,
+        slot: usize,
     ) -> Result<(), GpuError> {
         let page_size = self.pool.layout().page_size;
         let end_pos = start_pos
@@ -2267,16 +2538,16 @@ impl SessionGlobalKvTable {
                 fresh.write_bytes(self.pages[p].as_bytes())?;
                 self.slot_ids[p] = fresh.slot_id();
                 self.pages[p] = Arc::new(fresh);
-                self.dirty = true;
+                self.mark_dirty();
             }
         }
         while self.pages.len() < needed_pages {
             let page = Arc::new(self.pool.allocate()?);
             self.slot_ids.push(page.slot_id());
             self.pages.push(page);
-            self.dirty = true;
+            self.mark_dirty();
         }
-        self.sync_page_table(device)
+        self.sync_page_table_slot(device, slot)
     }
 
     fn max_pages(&self) -> usize {
@@ -2296,9 +2567,9 @@ struct SessionLocalSwaKvTable {
     base_page: usize,
     pages: VecDeque<Arc<PhysicalPage>>,
     slot_ids: Vec<u32>,
-    page_table_buf: Buffer,
-    table_cap_pages: usize,
-    dirty: bool,
+    page_table_bufs: [Buffer; 2],
+    table_cap_pages: [usize; 2],
+    dirty: [bool; 2],
 }
 
 impl SessionLocalSwaKvTable {
@@ -2308,7 +2579,7 @@ impl SessionLocalSwaKvTable {
         window_size: usize,
         spec_capacity: usize,
     ) -> Result<Self, GpuError> {
-        let table_cap_pages = 64usize;
+        let cap = 64usize;
         Ok(Self {
             pool,
             window_size,
@@ -2316,10 +2587,18 @@ impl SessionLocalSwaKvTable {
             base_page: 0,
             pages: VecDeque::new(),
             slot_ids: Vec::new(),
-            page_table_buf: device.buffer(table_cap_pages * 4)?,
-            table_cap_pages,
-            dirty: false,
+            page_table_bufs: [device.buffer(cap * 4)?, device.buffer(cap * 4)?],
+            table_cap_pages: [cap, cap],
+            dirty: [false, false],
         })
+    }
+
+    fn page_table_slot(&self, slot: usize) -> &Buffer {
+        &self.page_table_bufs[slot & 1]
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = [true, true];
     }
 
     fn total_mapped_pages(&self) -> usize {
@@ -2330,7 +2609,7 @@ impl SessionLocalSwaKvTable {
         self.pages.clear();
         self.slot_ids.clear();
         self.base_page = 0;
-        self.dirty = true;
+        self.mark_dirty();
     }
 
     fn truncate_to_position(&mut self, seq_len: usize) {
@@ -2340,13 +2619,13 @@ impl SessionLocalSwaKvTable {
             self.pages.clear();
             self.base_page = keep_pages;
             self.slot_ids.truncate(keep_pages);
-            self.dirty = true;
+            self.mark_dirty();
         } else {
             let want_live = keep_pages - self.base_page;
             if self.pages.len() > want_live {
                 self.pages.truncate(want_live);
                 self.slot_ids.truncate(keep_pages);
-                self.dirty = true;
+                self.mark_dirty();
             }
         }
     }
@@ -2358,35 +2637,41 @@ impl SessionLocalSwaKvTable {
             let _dropped = self.pages.pop_front();
             self.slot_ids[self.base_page] = 0;
             self.base_page += 1;
-            self.dirty = true;
+            self.mark_dirty();
         }
     }
 
     fn sync_page_table(&mut self, device: &Device) -> Result<(), GpuError> {
+        self.sync_page_table_slot(device, 0)
+    }
+
+    fn sync_page_table_slot(&mut self, device: &Device, slot: usize) -> Result<(), GpuError> {
+        let idx = slot & 1;
         let needed_cap = self.slot_ids.len().max(1);
-        if needed_cap > self.table_cap_pages {
+        if needed_cap > self.table_cap_pages[idx] {
             let next_cap = needed_cap.next_power_of_two().max(64);
-            self.page_table_buf = device.buffer(next_cap * 4)?;
-            self.table_cap_pages = next_cap;
-            self.dirty = true;
+            self.page_table_bufs[idx] = device.buffer(next_cap * 4)?;
+            self.table_cap_pages[idx] = next_cap;
+            self.dirty[idx] = true;
         }
-        if self.dirty {
+        if self.dirty[idx] {
             if self.slot_ids.is_empty() {
-                self.page_table_buf.write_range(0, &[0u8; 4])?;
+                self.page_table_bufs[idx].write_range(0, &[0u8; 4])?;
             } else {
                 let raw = u32_slice_to_bytes(&self.slot_ids);
-                self.page_table_buf.write_range(0, &raw)?;
+                self.page_table_bufs[idx].write_range(0, &raw)?;
             }
-            self.dirty = false;
+            self.dirty[idx] = false;
         }
         Ok(())
     }
 
-    fn ensure_for_write(
+    fn ensure_for_write_slot(
         &mut self,
         device: &Device,
         start_pos: usize,
         rows: usize,
+        slot: usize,
     ) -> Result<(), GpuError> {
         let page_size = self.pool.layout().page_size;
         let end_pos = start_pos
@@ -2402,16 +2687,16 @@ impl SessionLocalSwaKvTable {
                 fresh.write_bytes(self.pages[dq_idx].as_bytes())?;
                 self.slot_ids[p] = fresh.slot_id();
                 self.pages[dq_idx] = Arc::new(fresh);
-                self.dirty = true;
+                self.mark_dirty();
             }
         }
         while self.total_mapped_pages() < needed_pages {
             let page = Arc::new(self.pool.allocate()?);
             self.slot_ids.push(page.slot_id());
             self.pages.push_back(page);
-            self.dirty = true;
+            self.mark_dirty();
         }
-        self.sync_page_table(device)
+        self.sync_page_table_slot(device, slot)
     }
 
     fn max_pages(&self) -> usize {
@@ -2837,7 +3122,7 @@ impl Inkling2GpuSession {
             self.global_kv.slot_ids.push(p.slot_id());
             self.global_kv.pages.push(Arc::clone(p));
         }
-        self.global_kv.dirty = true;
+        self.global_kv.mark_dirty();
         self.global_kv.sync_page_table(&model.device)?;
 
         self.local_kv.pages.clear();
@@ -2848,7 +3133,7 @@ impl Inkling2GpuSession {
             self.local_kv.slot_ids.push(p.slot_id());
             self.local_kv.pages.push_back(Arc::clone(p));
         }
-        self.local_kv.dirty = true;
+        self.local_kv.mark_dirty();
         self.local_kv.sync_page_table(&model.device)?;
 
         self.seq_len = seq_len;
@@ -2895,13 +3180,15 @@ impl Inkling2GpuSession {
     /// Clear all GPU state back to position `0` and shrink any grown `page_table` buffers.
     pub fn reset_and_shrink(&mut self, model: &Inkling2Model) -> Result<(), ModelError> {
         self.reset();
-        if self.global_kv.table_cap_pages > 64 {
-            self.global_kv.page_table_buf = model.device.buffer(64 * 4)?;
-            self.global_kv.table_cap_pages = 64;
-        }
-        if self.local_kv.table_cap_pages > 64 {
-            self.local_kv.page_table_buf = model.device.buffer(64 * 4)?;
-            self.local_kv.table_cap_pages = 64;
+        for s in 0..2 {
+            if self.global_kv.table_cap_pages[s] > 64 {
+                self.global_kv.page_table_bufs[s] = model.device.buffer(64 * 4)?;
+                self.global_kv.table_cap_pages[s] = 64;
+            }
+            if self.local_kv.table_cap_pages[s] > 64 {
+                self.local_kv.page_table_bufs[s] = model.device.buffer(64 * 4)?;
+                self.local_kv.table_cap_pages[s] = 64;
+            }
         }
         Ok(())
     }
@@ -2976,6 +3263,12 @@ impl Inkling2GpuSession {
             visits,
         };
         self.rewind_keep(&snap, 0)
+    }
+
+    /// Whether this session packs all `ShortConv` rings into a single contiguous GPU arena,
+    /// enabling encoder-only deferred tree compaction inside a single Metal command buffer.
+    pub fn has_sconv_arena(&self) -> bool {
+        self.sconv_arena.is_some()
     }
 
     /// Capture an O(1) zero-KV-copy bounded-window speculative snapshot across all virtual visits.
@@ -3295,7 +3588,8 @@ impl Inkling2GpuSession {
         let end_page = seq_len.div_ceil(g_layout.page_size);
 
         if seq_len > 0 && self.num_global_visits_active() {
-            self.global_kv.ensure_for_write(&model.device, 0, seq_len)?;
+            self.global_kv
+                .ensure_for_write_slot(&model.device, 0, seq_len, 0)?;
             for p in &self.global_kv.pages {
                 p.zero();
             }
@@ -3310,7 +3604,7 @@ impl Inkling2GpuSession {
                 self.local_kv.slot_ids.push(page.slot_id());
                 self.local_kv.pages.push_back(page);
             }
-            self.local_kv.dirty = true;
+            self.local_kv.mark_dirty();
             self.local_kv.sync_page_table(&model.device)?;
         }
 
@@ -3545,7 +3839,17 @@ impl<'a> Inkling2VocabRef<'a> {
         input: &Buffer,
         out: &Buffer,
     ) -> Result<(), GpuError> {
-        let can_use_half = rows > 8
+        let q6_small_m = rows >= 2
+            && matches!(
+                self.lm_head,
+                GpuLinear2d::Affine {
+                    bits: QuantBits::Q6,
+                    out_features,
+                    ..
+                } if *out_features >= 64
+            )
+            && encoder.device().supports_q6_tensor_matmul();
+        let can_use_half = (rows > 8 || q6_small_m)
             && self.x_half.len()
                 >= q4_tensor_padded_rows(rows).saturating_mul(self.hidden_size()) * 2;
         let scratch = can_use_half.then(|| {
@@ -3616,6 +3920,7 @@ struct ForwardWorkspace {
     max_blocks: usize,
     logit_rows_cap: usize,
     token_ids: Buffer,
+    token_ids_alt: Buffer,
     cur: Buffer,
     prelude_cur: Buffer,
     bank_out: Buffer,
@@ -3691,7 +3996,7 @@ impl ForwardWorkspace {
         let bd = max_batch.saturating_mul(d);
         let max_in_f = (2 * d).max(q_dim).div_ceil(64) * 64;
         let padded_rows = q4_tensor_padded_rows(max_batch);
-        let attn_split_max_slots = ATTN_SPLIT_MAX_SLOTS_PER_HEAD.max(max_batch);
+        let attn_split_max_slots = compute_attn_split_max_slots(max_batch);
         let max_assign = max_batch.saturating_mul(t.num_experts_per_tok);
 
         let f32_elems = bd.saturating_mul(16 + 2 * max_blocks)
@@ -3706,13 +4011,13 @@ impl ForwardWorkspace {
             + max_assign * (t.intermediate_size + d + 3);
         let mut bytes = f32_elems.saturating_mul(4);
         bytes = bytes
-            .saturating_add(max_batch * 4)
+            .saturating_add(2 * max_batch * 4)
             .saturating_add(padded_rows * max_in_f * 4)
             .saturating_add(3 * padded_rows * d * 2)
             .saturating_add(w4a8_codes_bytes(max_batch, max_in_f).max(64))
             .saturating_add(w4a8_scales_bytes(max_batch, max_in_f).max(64))
             .saturating_add(MAX_BATCHED_STATE_LANES * MAX_SHORTCONV_BATCHED_ROWS * 16)
-            .saturating_add(MAX_BATCHED_STATE_LANES * 16 * 8);
+            .saturating_add(MAX_BATCHED_STATE_LANES * MAX_SHORTCONV_BATCHED_ROWS * 8);
         if device.supports_moe_tensor_gemm() {
             let tensor_assign = max_assign + 128;
             bytes = bytes
@@ -3748,7 +4053,7 @@ impl ForwardWorkspace {
         let bd = max_batch * d;
         let max_in_f = (2 * d).max(q_dim).div_ceil(64) * 64;
         let padded_rows = q4_tensor_padded_rows(max_batch);
-        let attn_split_max_slots = ATTN_SPLIT_MAX_SLOTS_PER_HEAD.max(max_batch);
+        let attn_split_max_slots = compute_attn_split_max_slots(max_batch);
 
         let moe_tensor = if device.supports_moe_tensor_gemm() {
             Some(MoeTensorPrefillScratch::allocate_with_inter(
@@ -3767,6 +4072,7 @@ impl ForwardWorkspace {
             max_blocks,
             logit_rows_cap,
             token_ids: device.buffer(max_batch * 4)?,
+            token_ids_alt: device.buffer(max_batch * 4)?,
             cur: f32_buf(bd)?,
             prelude_cur: f32_buf(bd)?,
             bank_out: f32_buf(bd)?,
@@ -3817,7 +4123,8 @@ impl ForwardWorkspace {
             sconv_ckpt_stage: device.buffer(4)?,
             tree_sconv_slots: device
                 .buffer(MAX_BATCHED_STATE_LANES * MAX_SHORTCONV_BATCHED_ROWS * 16)?,
-            tree_attn_meta: device.buffer(MAX_BATCHED_STATE_LANES * 16 * 8)?,
+            tree_attn_meta: device
+                .buffer(MAX_BATCHED_STATE_LANES * MAX_SHORTCONV_BATCHED_ROWS * 8)?,
             moe: MoeGroupedWorkspace::allocate(
                 device,
                 max_batch,
@@ -3854,6 +4161,22 @@ impl ForwardWorkspace {
             self.sconv_ckpt_stage = device.buffer(cap)?;
         }
         Ok(())
+    }
+
+    fn token_ids_slot(&self, slot: usize) -> &Buffer {
+        if slot & 1 == 0 {
+            &self.token_ids
+        } else {
+            &self.token_ids_alt
+        }
+    }
+
+    fn token_ids_slot_mut(&mut self, slot: usize) -> &mut Buffer {
+        if slot & 1 == 0 {
+            &mut self.token_ids
+        } else {
+            &mut self.token_ids_alt
+        }
     }
 }
 
@@ -3905,6 +4228,15 @@ pub struct Inkling2TreeLane<'a> {
     pub parent: &'a [i32],
 }
 
+/// A committed-but-not-yet-waited GPU forward pass returned by
+/// [`Inkling2Model::forward_lanes_slot_deferred`],
+/// [`Inkling2Model::forward_single_lane_from_token_buf_deferred`], or
+/// [`Inkling2Model::forward_lanes_from_token_bufs_deferred`].
+pub struct Inkling2DeferredForward {
+    commit: DeferredCommit,
+    lane_rows: Vec<usize>,
+}
+
 /// Accepted-branch compaction descriptor for [`Inkling2Model::compact_accepted_trees`].
 pub struct Inkling2TreeCompaction<'a> {
     /// Session that just executed [`Inkling2Model::forward_trees_with`].
@@ -3917,10 +4249,53 @@ pub struct Inkling2TreeCompaction<'a> {
     pub capture_row_offset: usize,
 }
 
+/// Optional deferred tree compaction descriptor attached to one lane of
+/// [`Inkling2Model::forward_tree_batched_from_gpu_tree_with`].
+#[derive(Clone, Copy)]
+pub struct Inkling2GpuTreeCompaction<'a> {
+    /// Pre-verify snapshot captured immediately before the previous verify pass.
+    pub snapshot: &'a Inkling2GpuSnapshot,
+    /// Strictly increasing accepted tree row indices starting at `0` (`1 <= len <= 16`).
+    pub accepted_rows: &'a [usize],
+    /// Starting row offset of this lane in [`Inkling2CapturePlan`] slots (`0` for single-lane).
+    pub capture_row_offset: usize,
+}
+
+/// Input specification for one active lane in
+/// [`Inkling2Model::forward_tree_batched_from_gpu_tree_with`].
+pub struct Inkling2GpuTreeLane<'a> {
+    /// Isolated per-sequence GPU KV, SWA ring, and ShortConv state.
+    pub session: &'a mut Inkling2GpuSession,
+    /// Fixed pre-draft verification width reserved for this lane (`1..=16`).
+    pub width: usize,
+    /// Optional previous-round non-contiguous compaction fused onto the same encoder
+    /// before `before_verify` and target verification execute.
+    pub pending_compaction: Option<Inkling2GpuTreeCompaction<'a>>,
+}
+
+/// Borrowed GPU buffers populated by `draft_select_tree_gpu` and consumed directly
+/// on GPU by [`Inkling2Model::forward_tree_batched_from_gpu_tree_with`].
+#[derive(Clone, Copy)]
+pub struct Inkling2GpuTreeBuffers<'a> {
+    pub verify_tokens: &'a Buffer,
+    pub verify_parent: &'a Buffer,
+    pub verify_depths: &'a Buffer,
+    pub verify_anc_masks: &'a Buffer,
+    pub verify_width: &'a Buffer,
+}
+
 struct LaneExecSpec<'a> {
     session: &'a Inkling2GpuSession,
     row_offset: usize,
     rows: usize,
+    start_pos: usize,
+    page_table_slot: usize,
+}
+
+#[derive(Clone, Copy)]
+enum InklingTokenInput<'a> {
+    WorkspaceSlot(usize),
+    GpuBufs(&'a [Buffer]),
 }
 
 /// Options controlling KV pool sizing, precompiled kernels, identity hashing,
@@ -4025,6 +4400,8 @@ pub struct Inkling2Model {
     vision: Option<Inkling2VisionTower>,
     workspace: ForwardWorkspace,
     capture: Option<Inkling2CapturePlan>,
+    #[cfg(test)]
+    test_gemv_max_tokens: Option<usize>,
 }
 
 fn tree_lag_slot(
@@ -4174,7 +4551,7 @@ impl Inkling2Model {
         let mut flat_tokens = Vec::with_capacity(total_rows);
         if any_branching {
             let mut sconv_slots_u32 = vec![0u32; lanes.len() * MAX_SHORTCONV_BATCHED_ROWS * 4];
-            let mut attn_meta_u32 = vec![0u32; lanes.len() * 16 * 2];
+            let mut attn_meta_u32 = vec![0u32; lanes.len() * MAX_SHORTCONV_BATCHED_ROWS * 2];
 
             for (li, lane) in lanes.iter().enumerate() {
                 flat_tokens.extend_from_slice(lane.tokens);
@@ -4206,7 +4583,7 @@ impl Inkling2Model {
                         tree_lag_slot(r, 3, lane.parent, start_step, ring_slots);
                     sconv_slots_u32[sc_base + 3] = ((start_step + r) % ring_slots) as u32;
 
-                    let am_base = (li * 16 + r) * 2;
+                    let am_base = (li * MAX_SHORTCONV_BATCHED_ROWS + r) * 2;
                     attn_meta_u32[am_base] = depths[r];
                     attn_meta_u32[am_base + 1] = masks[r];
                 }
@@ -4232,6 +4609,8 @@ impl Inkling2Model {
                     session: lane.session,
                     row_offset: row_off,
                     rows,
+                    start_pos: lane.session.seq_len,
+                    page_table_slot: 0,
                 });
                 row_off += rows;
             }
@@ -4244,6 +4623,7 @@ impl Inkling2Model {
                 self.encode_forward_graph(
                     &mut enc,
                     &specs,
+                    InklingTokenInput::WorkspaceSlot(0),
                     &[],
                     total_rows,
                     LogitMode::AllRows,
@@ -4267,91 +4647,397 @@ impl Inkling2Model {
                 return Err(err.into());
             }
             self.advance_moe_completed_epochs();
-        }
 
-        for lane in lanes.iter_mut() {
-            let rows = lane.tokens.len();
-            for visit in &mut lane.session.visits {
-                visit.k_sconv_meta.step_count += rows;
-                visit.v_sconv_meta.step_count += rows;
-                visit.attn_sconv_meta.step_count += rows;
-                visit.mlp_sconv_meta.step_count += rows;
+            for lane in lanes.iter_mut() {
+                let rows = lane.tokens.len();
+                for visit in &mut lane.session.visits {
+                    visit.k_sconv_meta.step_count += rows;
+                    visit.v_sconv_meta.step_count += rows;
+                    visit.attn_sconv_meta.step_count += rows;
+                    visit.mlp_sconv_meta.step_count += rows;
+                }
+                lane.session.seq_len += rows;
+                let retain = lane
+                    .session
+                    .local_kv
+                    .retain_tokens
+                    .saturating_add(lane.session.checkpoint_holdback_tokens);
+                let min_live = lane.session.seq_len.saturating_sub(retain);
+                lane.session.local_kv.trim_before_token(min_live);
             }
-            lane.session.seq_len += rows;
-            let retain = lane
-                .session
-                .local_kv
-                .retain_tokens
-                .saturating_add(lane.session.checkpoint_holdback_tokens);
-            let min_live = lane.session.seq_len.saturating_sub(retain);
-            lane.session.local_kv.trim_before_token(min_live);
+            Ok(())
         }
-        Ok(())
     }
 
-    /// Validate `lanes` and encode accepted-tree KV page (`Global` + `Local` SWA),
-    /// `ShortConv` arena, and capture-slot compactions onto an caller-supplied `enc`
-    /// without closing the command buffer (enabling fusion with the next drafter pass).
+    /// Execute a full 1-sync/round speculative tree verification step in ONE Metal command
+    /// buffer with zero host readback between drafting and target verification:
     ///
-    /// Call [`Self::finish_compact_accepted_trees`] after `enc.finish()` succeeds to
-    /// advance/rewind CPU session metadata.
-    pub fn encode_compact_accepted_trees(
+    /// 1. Fuses any per-lane `pending_compaction` (KV pages, `ShortConv` arena, capture slots),
+    /// 2. Invokes `before_verify(enc, vocab_ref, capture_plan)` on the same open `Encoder`
+    ///    (for DFlash2 deferred context commits, drafter forward, `select_tree_scores`, and
+    ///    `encode_draft_select_tree`),
+    /// 3. Packs `gpu_tree` outputs directly into `ws.token_ids`, `ws.tree_attn_meta`, and
+    ///    `ws.tree_sconv_slots` via `pack_relpos_gpu_tree_inputs`,
+    /// 4. Executes the Virtual-Layer-First target tree forward pass (`encode_forward_graph`),
+    /// 5. Invokes `after_logits(enc, logits)` on the same open `Encoder` (for GPU rejection
+    ///    sampling or greedy argmax), and
+    /// 6. Performs ONE single `enc.finish()` sync, returning the per-lane pre-verify snapshots
+    ///    anchored at each lane's logical start position.
+    pub fn forward_tree_batched_from_gpu_tree_with<FB, FA>(
+        &mut self,
+        lanes: &mut [Inkling2GpuTreeLane<'_>],
+        gpu_tree: Inkling2GpuTreeBuffers<'_>,
+        before_verify: FB,
+        after_logits: FA,
+    ) -> Result<Vec<Inkling2GpuSnapshot>, ModelError>
+    where
+        FB: FnOnce(
+            &Encoder<'_>,
+            Inkling2VocabRef<'_>,
+            Option<&Inkling2CapturePlan>,
+        ) -> Result<(), GpuError>,
+        FA: FnOnce(&Encoder<'_>, &Buffer) -> Result<(), GpuError>,
+    {
+        if lanes.is_empty() {
+            return Err(ModelError::EmptyInput);
+        }
+        if lanes.len() > MAX_BATCHED_STATE_LANES {
+            return Err(ModelError::InvalidRollback(format!(
+                "forward_tree_batched_from_gpu_tree_with supports at most {MAX_BATCHED_STATE_LANES} lanes, got {}",
+                lanes.len()
+            )));
+        }
+        if !self.device.supports_pack_relpos_gpu_tree_inputs() {
+            return Err(ModelError::Gpu(GpuError::Encode(
+                "pack_relpos_gpu_tree_inputs kernel is not loaded on this device".into(),
+            )));
+        }
+        let t = &self.config.text;
+        let gqa_ratio = t
+            .num_attention_heads
+            .checked_div(t.num_key_value_heads)
+            .unwrap_or(0);
+        if t.head_dim != 128 || !(1..=4).contains(&gqa_ratio) || t.sconv_kernel_size > 4 {
+            return Err(ModelError::InvalidRollback(format!(
+                "forward_tree_batched_from_gpu_tree_with requires head_dim=128, 1<=GQA<=4, sconv_kernel_size<=4 (got hd={}, gqa={gqa_ratio}, k={})",
+                t.head_dim, t.sconv_kernel_size
+            )));
+        }
+        let total_visits = self.schedule.total_virtual_layers()?;
+        let k_sc = t.sconv_kernel_size;
+
+        let mut total_rows = 0usize;
+        let mut start_positions = Vec::with_capacity(lanes.len());
+        let mut snapshots = Vec::with_capacity(lanes.len());
+        let mut pack_lanes = Vec::with_capacity(lanes.len());
+
+        for lane in lanes.iter() {
+            let w = lane.width;
+            if w == 0 {
+                return Err(ModelError::EmptyInput);
+            }
+            if w > DRAFT_SELECT_MAX_WIDTH {
+                return Err(ModelError::InvalidRollback(format!(
+                    "GPU tree lane width {w} exceeds DRAFT_SELECT_MAX_WIDTH ({DRAFT_SELECT_MAX_WIDTH})"
+                )));
+            }
+            if lane.session.visits.len() != total_visits {
+                return Err(ModelError::InvalidRollback(
+                    "session visit count does not match model schedule".into(),
+                ));
+            }
+            if !Arc::ptr_eq(&lane.session.global_kv.pool, &self.global_kv_pool)
+                || !Arc::ptr_eq(&lane.session.local_kv.pool, &self.local_kv_pool)
+            {
+                return Err(ModelError::InvalidRollback(
+                    "session KV page pools belong to a different Inkling2Model instance".into(),
+                ));
+            }
+            let (start_pos, snap) = if let Some(ptc) = lane.pending_compaction {
+                if ptc.accepted_rows.is_empty()
+                    || ptc.accepted_rows.len() > MAX_SHORTCONV_BATCHED_ROWS
+                    || ptc.accepted_rows[0] != 0
+                    || ptc.accepted_rows.windows(2).any(|pair| pair[0] >= pair[1])
+                {
+                    return Err(ModelError::InvalidRollback(format!(
+                        "fused compaction requires strictly increasing accepted_rows[0]==0 (<= {MAX_SHORTCONV_BATCHED_ROWS}), got {:?}",
+                        ptc.accepted_rows
+                    )));
+                }
+                if ptc.snapshot.visits.len() != total_visits {
+                    return Err(ModelError::InvalidRollback(
+                        "compaction snapshot visit count mismatch".into(),
+                    ));
+                }
+                let drafted = lane
+                    .session
+                    .seq_len
+                    .checked_sub(ptc.snapshot.seq_len)
+                    .ok_or_else(|| {
+                        ModelError::InvalidRollback(
+                            "compaction snapshot seq_len exceeds session seq_len".into(),
+                        )
+                    })?;
+                let max_row = *ptc.accepted_rows.last().unwrap_or(&0);
+                if max_row >= drafted {
+                    return Err(ModelError::InvalidRollback(format!(
+                        "accepted tree row {max_row} >= verified width {drafted}"
+                    )));
+                }
+                let is_non_contig = ptc.accepted_rows.iter().enumerate().any(|(i, &r)| r != i);
+                if is_non_contig && !lane.session.has_sconv_arena() {
+                    return Err(ModelError::InvalidRollback(
+                        "fused single-CB tree compaction requires session sconv_arena".into(),
+                    ));
+                }
+                if let Some((v0, s0)) = lane.session.visits.first().zip(ptc.snapshot.visits.first())
+                {
+                    let mut probe = v0.k_sconv_meta;
+                    probe.rewind_keep(s0.k_sconv_step, ptc.accepted_rows.len())?;
+                }
+                let keep = ptc.accepted_rows.len();
+                let logical_pos = ptc
+                    .snapshot
+                    .seq_len
+                    .checked_add(keep)
+                    .ok_or(SwaError::SizeOverflow)?;
+                let next_snap = Inkling2GpuSnapshot {
+                    seq_len: logical_pos,
+                    max_draft_tokens: w,
+                    swa_window_size: lane.session.swa_config.window_size,
+                    visits: ptc
+                        .snapshot
+                        .visits
+                        .iter()
+                        .map(|v| VisitGpuSnapshot {
+                            k_sconv_step: v.k_sconv_step + keep,
+                            v_sconv_step: v.v_sconv_step + keep,
+                            attn_sconv_step: v.attn_sconv_step + keep,
+                            mlp_sconv_step: v.mlp_sconv_step + keep,
+                        })
+                        .collect(),
+                };
+                (logical_pos, next_snap)
+            } else {
+                (lane.session.seq_len, lane.session.snapshot_for_draft(w))
+            };
+
+            let ring_slots = if let Some(v0) = lane.session.visits.first() {
+                let min_slots = k_sc.saturating_sub(1).saturating_add(w);
+                if v0.k_sconv_meta.ring_slots < min_slots || v0.k_sconv_meta.spec_capacity < w {
+                    return Err(ModelError::InvalidRollback(format!(
+                        "session ShortConv spec_capacity ({}) too small for GPU tree width {w}",
+                        v0.k_sconv_meta.spec_capacity
+                    )));
+                }
+                v0.k_sconv_meta.ring_slots
+            } else {
+                MAX_SHORTCONV_BATCHED_ROWS + 4
+            };
+
+            pack_lanes.push(RelPosGpuTreePackLane {
+                fixed_width: w,
+                row_offset: total_rows,
+                start_step: start_pos,
+                ring_slots,
+            });
+            start_positions.push(start_pos);
+            snapshots.push(snap);
+            total_rows = total_rows.checked_add(w).ok_or(SwaError::SizeOverflow)?;
+        }
+
+        self.ensure_workspace_capacity(total_rows, total_rows)?;
+        for (lane, &start_pos) in lanes.iter_mut().zip(start_positions.iter()) {
+            self.ensure_session_kv_for_write_at_slot(lane.session, start_pos, lane.width, 0)?;
+        }
+
+        let _guard = self.device.active_work_guard();
+        {
+            let mut specs = Vec::with_capacity(lanes.len());
+            let mut comp_items: Vec<(&Inkling2GpuSession, &Inkling2GpuSnapshot, &[usize], usize)> =
+                Vec::new();
+            let mut row_off = 0usize;
+            for (lane, &start_pos) in lanes.iter().zip(start_positions.iter()) {
+                if let Some(ptc) = lane.pending_compaction {
+                    comp_items.push((
+                        &*lane.session,
+                        ptc.snapshot,
+                        ptc.accepted_rows,
+                        ptc.capture_row_offset,
+                    ));
+                }
+                specs.push(LaneExecSpec {
+                    session: lane.session,
+                    row_offset: row_off,
+                    rows: lane.width,
+                    start_pos,
+                    page_table_slot: 0,
+                });
+                row_off += lane.width;
+            }
+            // Two-part overlapped submission on the serial Metal queue:
+            // Part 1 encodes previous-round compaction, drafter forward, and GPU tree
+            // selection and commits immediately (`finish_deferred`) so the GPU starts
+            // executing Part 1 while this thread encodes Part 2 (target verify + GPU
+            // rejection sampling) in parallel, hiding CPU command-encoding latency.
+            let part1_enc = if self.moe_stream.is_some() {
+                self.device.encode_plain()?
+            } else {
+                self.device.encode()?
+            };
+            let part1_res = (|| -> Result<(), ModelError> {
+                if !comp_items.is_empty() {
+                    let _ = self.encode_compact_accepted_trees_ref(&part1_enc, &comp_items)?;
+                }
+                before_verify(&part1_enc, self.vocabulary_ref(), self.capture.as_ref())?;
+                Ok(())
+            })();
+            if let Err(err) = part1_res {
+                if part1_enc.finish().is_ok() {
+                    self.release_moe_pins_after_drain();
+                } else {
+                    self.poison_moe_stream();
+                }
+                return Err(err);
+            }
+            let part1_commit = match part1_enc.finish_deferred() {
+                Ok(handle) => handle,
+                Err(err) => {
+                    self.poison_moe_stream();
+                    return Err(err.into());
+                }
+            };
+
+            let mut enc = if self.moe_stream.is_some() {
+                self.device.encode_plain()?
+            } else {
+                self.device.encode()?
+            };
+            let encode_res = (|| -> Result<(), ModelError> {
+                encode_pack_relpos_gpu_tree_inputs(
+                    &enc,
+                    &pack_lanes,
+                    RelPosGpuTreePackBuffers {
+                        verify_tokens: gpu_tree.verify_tokens,
+                        verify_parent: gpu_tree.verify_parent,
+                        verify_depths: gpu_tree.verify_depths,
+                        verify_anc_masks: gpu_tree.verify_anc_masks,
+                        verify_width: gpu_tree.verify_width,
+                        token_ids: &self.workspace.token_ids,
+                        tree_attn_meta: &self.workspace.tree_attn_meta,
+                        tree_sconv_slots: &self.workspace.tree_sconv_slots,
+                    },
+                )?;
+                self.encode_forward_graph(
+                    &mut enc,
+                    &specs,
+                    InklingTokenInput::WorkspaceSlot(0),
+                    &[],
+                    total_rows,
+                    LogitMode::AllRows,
+                    None,
+                    true,
+                )?;
+                let logits = self.logits_buffer_rows(total_rows.max(1))?;
+                after_logits(&enc, &logits)?;
+                Ok(())
+            })();
+            if let Err(err) = encode_res {
+                let part2_ok = enc.finish().is_ok();
+                let part1_ok = part1_commit.wait().is_ok();
+                if part2_ok && part1_ok {
+                    self.release_moe_pins_after_drain();
+                } else {
+                    self.poison_moe_stream();
+                }
+                return Err(err);
+            }
+            if let Err(err) = enc.finish() {
+                let _ = part1_commit.wait();
+                self.poison_moe_stream();
+                return Err(err.into());
+            }
+            if let Err(err) = part1_commit.wait() {
+                self.poison_moe_stream();
+                return Err(err.into());
+            }
+            self.advance_moe_completed_epochs();
+
+            for (lane, snap) in lanes.iter_mut().zip(snapshots.iter()) {
+                let old_seq_len = lane.session.seq_len;
+                let rows = lane.width;
+                let new_seq_len = snap.seq_len + rows;
+                for (visit, sv) in lane.session.visits.iter_mut().zip(snap.visits.iter()) {
+                    visit.k_sconv_meta.step_count = sv.k_sconv_step + rows;
+                    visit.v_sconv_meta.step_count = sv.v_sconv_step + rows;
+                    visit.attn_sconv_meta.step_count = sv.attn_sconv_step + rows;
+                    visit.mlp_sconv_meta.step_count = sv.mlp_sconv_step + rows;
+                }
+                lane.session.seq_len = new_seq_len;
+                if new_seq_len < old_seq_len {
+                    lane.session.global_kv.truncate_to_position(new_seq_len);
+                    lane.session.local_kv.truncate_to_position(new_seq_len);
+                }
+                let retain = lane
+                    .session
+                    .local_kv
+                    .retain_tokens
+                    .saturating_add(lane.session.checkpoint_holdback_tokens);
+                let min_live = lane.session.seq_len.saturating_sub(retain);
+                lane.session.local_kv.trim_before_token(min_live);
+            }
+            Ok(snapshots)
+        }
+    }
+
+    fn encode_compact_accepted_trees_ref(
         &self,
         enc: &Encoder<'_>,
-        lanes: &[Inkling2TreeCompaction<'_>],
+        lanes: &[(&Inkling2GpuSession, &Inkling2GpuSnapshot, &[usize], usize)],
     ) -> Result<bool, ModelError> {
         let total_visits = self.schedule.total_virtual_layers()?;
         let mut any_non_contiguous = false;
-        for item in lanes.iter() {
-            if item.accepted_rows.is_empty()
-                || item.accepted_rows.len() > MAX_SHORTCONV_BATCHED_ROWS
-                || item.accepted_rows[0] != 0
-                || item.accepted_rows.windows(2).any(|w| w[0] >= w[1])
+        for &(session, snapshot, accepted_rows, _) in lanes.iter() {
+            if accepted_rows.is_empty()
+                || accepted_rows.len() > MAX_SHORTCONV_BATCHED_ROWS
+                || accepted_rows[0] != 0
+                || accepted_rows.windows(2).any(|w| w[0] >= w[1])
             {
                 return Err(ModelError::InvalidRollback(format!(
-                    "compact_accepted_trees requires strictly increasing accepted_rows[0]==0 (<= {MAX_SHORTCONV_BATCHED_ROWS}), got {:?}",
-                    item.accepted_rows
+                    "compact_accepted_trees requires strictly increasing accepted_rows[0]==0 (<= {MAX_SHORTCONV_BATCHED_ROWS}), got {accepted_rows:?}"
                 )));
             }
-            if item.session.visits.len() != total_visits
-                || item.snapshot.visits.len() != total_visits
-            {
+            if session.visits.len() != total_visits || snapshot.visits.len() != total_visits {
                 return Err(ModelError::InvalidRollback(
                     "session or snapshot visit count mismatch in compact_accepted_trees".into(),
                 ));
             }
-            if !Arc::ptr_eq(&item.session.global_kv.pool, &self.global_kv_pool)
-                || !Arc::ptr_eq(&item.session.local_kv.pool, &self.local_kv_pool)
+            if !Arc::ptr_eq(&session.global_kv.pool, &self.global_kv_pool)
+                || !Arc::ptr_eq(&session.local_kv.pool, &self.local_kv_pool)
             {
                 return Err(ModelError::InvalidRollback(
                     "session KV pools belong to a different Inkling2Model instance".into(),
                 ));
             }
-            let drafted = item
-                .session
+            let drafted = session
                 .seq_len
-                .checked_sub(item.snapshot.seq_len)
+                .checked_sub(snapshot.seq_len)
                 .ok_or_else(|| {
                     ModelError::InvalidRollback(
                         "snapshot seq_len exceeds session seq_len in compact_accepted_trees".into(),
                     )
                 })?;
-            let max_row = *item.accepted_rows.last().unwrap_or(&0);
+            let max_row = *accepted_rows.last().unwrap_or(&0);
             if max_row >= drafted {
                 return Err(ModelError::InvalidRollback(format!(
                     "accepted tree row {max_row} >= verified width {drafted}"
                 )));
             }
-            if let Some((v0, s0)) = item
-                .session
-                .visits
-                .first()
-                .zip(item.snapshot.visits.first())
-            {
+            if let Some((v0, s0)) = session.visits.first().zip(snapshot.visits.first()) {
                 let mut probe = v0.k_sconv_meta;
-                probe.rewind_keep(s0.k_sconv_step, item.accepted_rows.len())?;
+                probe.rewind_keep(s0.k_sconv_step, accepted_rows.len())?;
             }
-            if item.accepted_rows.iter().enumerate().any(|(i, &r)| r != i) {
+            if accepted_rows.iter().enumerate().any(|(i, &r)| r != i) {
                 any_non_contiguous = true;
             }
         }
@@ -4359,19 +5045,19 @@ impl Inkling2Model {
             return Ok(false);
         }
 
-        for item in lanes.iter() {
-            if item.accepted_rows.iter().enumerate().all(|(i, &r)| r == i) {
+        for &(session, snapshot, accepted_rows, _) in lanes.iter() {
+            if accepted_rows.iter().enumerate().all(|(i, &r)| r == i) {
                 continue;
             }
-            let base_pos = item.snapshot.seq_len;
+            let base_pos = snapshot.seq_len;
             if self.num_global_visits > 0 {
                 encode_kv_compact_tree_paged(
                     enc,
                     self.global_kv_pool.layout(),
                     self.global_kv_pool.buffer(),
-                    &item.session.global_kv.page_table_buf,
+                    session.global_kv.page_table_slot(0),
                     base_pos,
-                    item.accepted_rows,
+                    accepted_rows,
                 )?;
             }
             if self.num_local_visits > 0 {
@@ -4379,14 +5065,13 @@ impl Inkling2Model {
                     enc,
                     self.local_kv_pool.layout(),
                     self.local_kv_pool.buffer(),
-                    &item.session.local_kv.page_table_buf,
+                    session.local_kv.page_table_slot(0),
                     base_pos,
-                    item.accepted_rows,
+                    accepted_rows,
                 )?;
             }
-            if let Some(arena) = &item.session.sconv_arena {
-                let ring_slots = item
-                    .session
+            if let Some(arena) = &session.sconv_arena {
+                let ring_slots = session
                     .visits
                     .first()
                     .map_or(1, |v| v.k_sconv_meta.ring_slots);
@@ -4394,12 +5079,12 @@ impl Inkling2Model {
                     enc,
                     arena,
                     2 * total_visits,
-                    item.session.kv_dim,
+                    session.kv_dim,
                     2 * total_visits,
                     self.config.text.hidden_size,
                     ring_slots,
                     base_pos,
-                    item.accepted_rows,
+                    accepted_rows,
                 )?;
             }
         }
@@ -4407,19 +5092,17 @@ impl Inkling2Model {
             let d = cap.hidden_size;
             for slot in &cap.slots {
                 let mut stage_row = 0usize;
-                for item in lanes.iter() {
-                    if item.accepted_rows.iter().enumerate().all(|(i, &r)| r == i) {
+                for &(_, _, accepted_rows, capture_row_offset) in lanes.iter() {
+                    if accepted_rows.iter().enumerate().all(|(i, &r)| r == i) {
                         continue;
                     }
-                    let tail = item.accepted_rows.len() - 1;
-                    if item
-                        .capture_row_offset
-                        .saturating_add(*item.accepted_rows.last().unwrap_or(&0) + 1)
+                    let tail = accepted_rows.len() - 1;
+                    if capture_row_offset.saturating_add(*accepted_rows.last().unwrap_or(&0) + 1)
                         <= cap.max_rows
                         && stage_row + tail <= 3 * self.workspace.max_batch
                     {
-                        for (k_idx, &src_r) in item.accepted_rows[1..].iter().enumerate() {
-                            let src = slot.f32_rows(item.capture_row_offset + src_r, 1, d)?;
+                        for (k_idx, &src_r) in accepted_rows[1..].iter().enumerate() {
+                            let src = slot.f32_rows(capture_row_offset + src_r, 1, d)?;
                             let dst =
                                 self.workspace
                                     .attn_in_buf
@@ -4433,19 +5116,18 @@ impl Inkling2Model {
                     enc.buffer_barrier(&self.workspace.attn_in_buf);
                     enc.buffer_barrier(slot);
                     let mut stage_cursor = 0usize;
-                    for item in lanes.iter() {
-                        if item.accepted_rows.iter().enumerate().all(|(i, &r)| r == i) {
+                    for &(_, _, accepted_rows, capture_row_offset) in lanes.iter() {
+                        if accepted_rows.iter().enumerate().all(|(i, &r)| r == i) {
                             continue;
                         }
-                        let tail = item.accepted_rows.len() - 1;
-                        if item
-                            .capture_row_offset
-                            .saturating_add(*item.accepted_rows.last().unwrap_or(&0) + 1)
+                        let tail = accepted_rows.len() - 1;
+                        if capture_row_offset
+                            .saturating_add(*accepted_rows.last().unwrap_or(&0) + 1)
                             <= cap.max_rows
                             && stage_cursor + tail <= 3 * self.workspace.max_batch
                         {
                             let src = self.workspace.attn_in_buf.f32_rows(stage_cursor, tail, d)?;
-                            let dst = slot.f32_rows(item.capture_row_offset + 1, tail, d)?;
+                            let dst = slot.f32_rows(capture_row_offset + 1, tail, d)?;
                             encode_copy_f32(enc, &src, &dst, tail * d)?;
                             stage_cursor += tail;
                         }
@@ -4455,6 +5137,31 @@ impl Inkling2Model {
             }
         }
         Ok(true)
+    }
+
+    /// Validate `lanes` and encode accepted-tree KV page (`Global` + `Local` SWA),
+    /// `ShortConv` arena, and capture-slot compactions onto an caller-supplied `enc`
+    /// without closing the command buffer (enabling fusion with the next drafter pass).
+    ///
+    /// Call [`Self::finish_compact_accepted_trees`] after `enc.finish()` succeeds to
+    /// advance/rewind CPU session metadata.
+    pub fn encode_compact_accepted_trees(
+        &self,
+        enc: &Encoder<'_>,
+        lanes: &[Inkling2TreeCompaction<'_>],
+    ) -> Result<bool, ModelError> {
+        let refs: Vec<(&Inkling2GpuSession, &Inkling2GpuSnapshot, &[usize], usize)> = lanes
+            .iter()
+            .map(|item| {
+                (
+                    &*item.session,
+                    item.snapshot,
+                    item.accepted_rows,
+                    item.capture_row_offset,
+                )
+            })
+            .collect();
+        self.encode_compact_accepted_trees_ref(enc, &refs)
     }
 
     /// Finalize host fallback ring compaction (when `sconv_arena` is unaligned) and rewind
@@ -4625,6 +5332,21 @@ impl Inkling2Model {
             None
         };
         let mut kernels = required_loop_ops_kernels();
+        for &k in EXTRA_SMALL_M_KERNELS {
+            if !kernels.contains(&k) {
+                kernels.push(k);
+            }
+        }
+        for &k in RELPOS_ATTENTION_SPLIT_TENSOR_KERNELS {
+            if !kernels.contains(&k) {
+                kernels.push(k);
+            }
+        }
+        for &k in metal::metallib::MOE_SPLIT_GROUPED_KERNELS {
+            if !kernels.contains(&k) {
+                kernels.push(k);
+            }
+        }
         let has_vision_weights = match &config.vision {
             Some(vis_cfg) => weights.map_vision(vis_cfg)?.is_some(),
             None => false,
@@ -4767,15 +5489,17 @@ impl Inkling2Model {
         let base_ctx_pages = kv_config.context_limit.div_ceil(page_size).max(4);
         let hot_bytes = usize::try_from(kv_config.prefix_hot_bytes).unwrap_or(usize::MAX);
         let per_lane_global = base_ctx_pages.min(96);
-        let hot_global_pages = if num_global_visits == 0 || hot_bytes == 0 {
-            0
-        } else {
-            (hot_bytes / 4 / global_layout.slot_bytes().max(1)).clamp(8, 96)
-        };
+        let hot_global_pages = compute_hot_global_pages(
+            num_global_visits,
+            hot_bytes,
+            global_layout.slot_bytes(),
+            base_ctx_pages,
+        );
+        let max_hot_local = base_ctx_pages.clamp(1024, 2048);
         let hot_local_pages = if num_local_visits == 0 || hot_bytes == 0 {
             0
         } else {
-            (hot_bytes / 2 / local_layout.slot_bytes().max(1)).clamp(16, 144)
+            (hot_bytes / 2 / local_layout.slot_bytes().max(1)).clamp(16, max_hot_local)
         };
 
         let global_pages = kv_config.global_pages.unwrap_or_else(|| {
@@ -4990,8 +5714,20 @@ impl Inkling2Model {
                 }
             } else {
                 GpuExpertsBackend::Resident {
-                    w13: GpuExperts3d::upload(&device, &shards, weights, &ml.experts_w13)?,
-                    w2: GpuExperts3d::upload(&device, &shards, weights, &ml.experts_w2)?,
+                    w13: Box::new(GpuExperts3d::upload(
+                        &device,
+                        &shards,
+                        weights,
+                        &ml.experts_w13,
+                        false,
+                    )?),
+                    w2: Box::new(GpuExperts3d::upload(
+                        &device,
+                        &shards,
+                        weights,
+                        &ml.experts_w2,
+                        true,
+                    )?),
                 }
             };
 
@@ -5023,6 +5759,26 @@ impl Inkling2Model {
                     t.d_rel,
                 )?,
                 rel_logits_proj: upload_f32_tensor(&device, &shards, weights, &ml.rel_logits_proj)?,
+                rel_logits_proj_t: if t.d_rel == 16 && t.rel_extent > 0 {
+                    let vals = weights.read_f32(&ml.rel_logits_proj)?;
+                    if vals.len() == 16 * t.rel_extent {
+                        let mut transposed_bf16 = vec![0u8; vals.len() * 2];
+                        for dist in 0..t.rel_extent {
+                            for d_idx in 0..16 {
+                                let bits = vals[d_idx * t.rel_extent + dist].to_bits();
+                                let bf16 = ((bits.wrapping_add(0x7FFFu32 + ((bits >> 16) & 1u32)))
+                                    >> 16) as u16;
+                                let off = (dist * 16 + d_idx) * 2;
+                                transposed_bf16[off..off + 2].copy_from_slice(&bf16.to_le_bytes());
+                            }
+                        }
+                        Some(device.buffer_from_bytes(&transposed_bf16)?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                },
                 k_sconv_static,
                 v_sconv_static,
                 kv_sconv_dyn_proj,
@@ -5135,6 +5891,8 @@ impl Inkling2Model {
             vision,
             workspace,
             capture: None,
+            #[cfg(test)]
+            test_gemv_max_tokens: None,
         })
     }
 
@@ -5146,6 +5904,167 @@ impl Inkling2Model {
     /// Resolved startup UMA residency plan for this model's routed experts.
     pub const fn residency_plan(&self) -> &UmaResidencyPlan {
         &self.residency_plan
+    }
+
+    /// Whether routed MoE experts are streamed on demand through `MoeSlotPool`.
+    pub fn is_expert_streamed(&self) -> bool {
+        self.moe_stream.is_some()
+    }
+
+    /// Streamed MoE hotset geometry `(num_moe_layers, num_experts)`, or `None`
+    /// when all routed experts are `FullResident`.
+    pub fn expert_hotset_geometry(&self) -> Option<(usize, usize)> {
+        let stream_ref = self.moe_stream.as_ref()?;
+        let st = stream_ref.borrow();
+        let num_layers = st.caches.len();
+        let num_experts = st.caches.first().map_or(0, MoeLayerCache::num_experts);
+        (num_layers > 0 && num_experts > 0).then_some((num_layers, num_experts))
+    }
+
+    /// Total routed tokens observed across streamed MoE caches (normalized by
+    /// per-layer virtual visit count on looped schedules), or `0` when `FullResident`.
+    pub fn expert_hotset_routed_tokens(&self) -> u64 {
+        let Some(stream_ref) = self.moe_stream.as_ref() else {
+            return 0;
+        };
+        let st = stream_ref.borrow();
+        st.caches
+            .iter()
+            .enumerate()
+            .map(|(layer_idx, cache)| {
+                let visits = self
+                    .schedule
+                    .layer_visit_count(layer_idx)
+                    .unwrap_or(1)
+                    .max(1) as u64;
+                cache.routed_tokens() / visits
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Export a persisted [`ExpertHotsetProfile`] snapshot when streamed and at
+    /// least `min_tokens` routed tokens have been observed.
+    pub fn export_expert_hotset(
+        &self,
+        weights_digest: &str,
+        min_tokens: u64,
+    ) -> Option<ExpertHotsetProfile> {
+        if !self.is_expert_streamed() || self.expert_hotset_routed_tokens() < min_tokens {
+            return None;
+        }
+        let st = self.moe_stream.as_ref()?.borrow();
+        Some(ExpertHotsetProfile::from_caches(weights_digest, &st.caches))
+    }
+
+    /// Prewarm free `Probation` slots in `MoeSlotPool` from a validated
+    /// [`ExpertHotsetProfile`], sorting per-layer reads ascending by safetensors
+    /// shard/file offset for sequential NVMe I/O.
+    ///
+    /// Returns the total number of experts successfully loaded across all layers.
+    /// Returns `0` immediately when `FullResident`. Rolls back any failing layer's
+    /// cache state cleanly so `MoeLayerCache` never references uninitialized GPU slots.
+    pub fn prewarm_expert_hotset(&mut self, profile: &ExpertHotsetProfile) -> usize {
+        let Some(stream_ref) = self.moe_stream.as_ref() else {
+            return 0;
+        };
+        let mut st = stream_ref.borrow_mut();
+        if st.poisoned
+            || profile.version != EXPERT_HOTSET_VERSION
+            || profile.num_layers != st.caches.len()
+        {
+            return 0;
+        }
+        st.advance_all_completed_epochs();
+
+        let mut total_prewarmed = 0usize;
+        for layer_hotset in &profile.layers {
+            let pool_layer_idx = layer_hotset.layer;
+            if pool_layer_idx >= st.caches.len() || pool_layer_idx >= st.disk_index.len() {
+                continue;
+            }
+            let num_experts = st.caches[pool_layer_idx].num_experts();
+            let slot_count = st.caches[pool_layer_idx].slot_count();
+
+            let mut candidates: Vec<u32> = Vec::with_capacity(slot_count);
+            for &eid in &layer_hotset.hot_experts {
+                if (eid as usize) >= num_experts || st.caches[pool_layer_idx].slot_of(eid).is_some()
+                {
+                    continue;
+                }
+                candidates.push(eid);
+                if candidates.len() >= slot_count {
+                    break;
+                }
+            }
+            if candidates.is_empty() {
+                continue;
+            }
+
+            let saved_cache = st.caches[pool_layer_idx].clone();
+            let mut claimed: Vec<(u32, u32)> = Vec::with_capacity(candidates.len());
+            // Seed in reverse rank order so the hottest experts hold the newest
+            // Probation timestamps if partial eviction occurs before first hit.
+            for &eid in candidates.iter().rev() {
+                match st.caches[pool_layer_idx].seed_probation(eid) {
+                    Ok(Some(slot)) => claimed.push((eid, slot)),
+                    Ok(None) => {
+                        if st.caches[pool_layer_idx].resident_count() >= slot_count {
+                            break;
+                        }
+                    }
+                    Err(_) => continue,
+                }
+            }
+            if claimed.is_empty() {
+                continue;
+            }
+
+            {
+                let layer_meta = &st.disk_index[pool_layer_idx];
+                claimed
+                    .sort_by_key(|&(eid, _)| expert_primary_disk_offset(layer_meta, eid as usize));
+            }
+
+            let Ok(mut enc) = self.device.encode_plain() else {
+                st.caches[pool_layer_idx] = saved_cache;
+                break;
+            };
+            let mut split_staging_in_flight = false;
+            let mut last_interleave_epoch = 0u64;
+            let load_res = load_wave_misses_into_pool(
+                &self.device,
+                &mut enc,
+                &mut st,
+                pool_layer_idx,
+                &claimed,
+                0,
+                0,
+                &mut split_staging_in_flight,
+                &mut last_interleave_epoch,
+            );
+            let finish_res = enc.finish();
+            match (load_res, finish_res) {
+                (Ok(()), Ok(())) => {
+                    total_prewarmed += claimed.len();
+                }
+                (Err(err), Ok(())) => {
+                    eprintln!(
+                        "genie: warning: expert-hotset prewarm failed on layer {pool_layer_idx} ({err}); rolling back layer slots"
+                    );
+                    st.caches[pool_layer_idx] = saved_cache;
+                }
+                (load_r, Err(gpu_err)) => {
+                    eprintln!(
+                        "genie: warning: expert-hotset prewarm GPU drain failed on layer {pool_layer_idx} (load={load_r:?}, gpu={gpu_err}); rolling back layer slots"
+                    );
+                    st.caches[pool_layer_idx] = saved_cache;
+                    st.mark_poisoned();
+                    break;
+                }
+            }
+        }
+        total_prewarmed
     }
 
     /// Dual-tier paged KV pool sizing configuration.
@@ -5275,6 +6194,7 @@ impl Inkling2Model {
                 + l.q_l2_clip.len()
                 + l.rel_l2_clip.len()
                 + l.rel_logits_proj.len()
+                + l.rel_logits_proj_t.as_ref().map_or(0, |b| b.len())
                 + l.k_sconv_static.len()
                 + l.v_sconv_static.len()
                 + l.attn_sconv.len()
@@ -5318,9 +6238,8 @@ impl Inkling2Model {
     }
 
     /// Arm GPU hidden-state capture at the specified virtual visit indices (`0..total_visits`
-    /// captures the residual stream `ws.cur` entering `visit_id`, matching Inkling's
-    /// `set_dspark_layers_to_capture` / `set_dflash_layers_to_capture` convention;
-    /// `total_visits` captures post-final-norm `ws.h_norm`).
+    /// captures the residual stream `ws.cur` entering `visit_id`, matching the DFlash
+    /// layer-capture convention; `total_visits` captures post-final-norm `ws.h_norm`).
     pub fn configure_capture(
         &mut self,
         visit_ids: &[usize],
@@ -5803,6 +6722,225 @@ impl Inkling2Model {
         self.run_lanes_internal(lanes, &[], LogitMode::AllRows, None, Some(after_logits))
     }
 
+    /// Whether all routed MoE experts are fixed in UMA (`moe_stream` is inactive).
+    pub fn is_moe_resident(&self) -> bool {
+        self.moe_stream.is_none()
+    }
+
+    /// Whether hidden-state capture slots are currently enabled on this model.
+    pub fn has_active_capture(&self) -> bool {
+        self.capture.as_ref().is_some_and(|c| c.enabled)
+    }
+
+    /// Whether 1-step GPU lookahead decode is supported without host-GPU hazards.
+    pub fn supports_lookahead_decode(&self) -> bool {
+        self.is_moe_resident() && !self.has_active_capture()
+    }
+
+    /// Slot-indexed deferred variant of [`Self::forward_lanes_with`] using
+    /// double-buffered `slot & 1` host token and KV page-table buffers.
+    pub fn forward_lanes_slot_deferred<F>(
+        &mut self,
+        lanes: &mut [Inkling2BatchLane<'_>],
+        slot: usize,
+        after_logits: F,
+    ) -> Result<Inkling2DeferredForward, ModelError>
+    where
+        F: FnOnce(&Encoder<'_>, &Buffer) -> Result<(), GpuError>,
+    {
+        self.run_lanes_encode_deferred_slot(
+            lanes,
+            slot,
+            &[],
+            LogitMode::AllRows,
+            None,
+            Some(after_logits),
+        )
+    }
+
+    /// Encode and commit a 1-token single-lane decode step reading the input token ID
+    /// directly from GPU `token_buf` (`u32` at byte offset `0`) at logical position
+    /// `session.seq_len() + pos_offset`, using double-buffered `slot & 1` KV page tables.
+    pub fn forward_single_lane_from_token_buf_deferred<F>(
+        &mut self,
+        session: &mut Inkling2GpuSession,
+        token_buf: &Buffer,
+        pos_offset: usize,
+        slot: usize,
+        after_logits: F,
+    ) -> Result<Inkling2DeferredForward, ModelError>
+    where
+        F: FnOnce(&Encoder<'_>, &Buffer) -> Result<(), GpuError>,
+    {
+        let token_bufs = std::slice::from_ref(token_buf);
+        let mut sessions = [session];
+        self.forward_lanes_from_token_bufs_deferred(
+            &mut sessions,
+            token_bufs,
+            pos_offset,
+            slot,
+            after_logits,
+        )
+    }
+
+    /// Encode and commit a batched 1-token-per-lane decode step across `sessions`
+    /// (`1..=MAX_BATCHED_STATE_LANES`), reading each lane's input token ID directly
+    /// from `token_bufs[lane]` on GPU at logical position `session.seq_len() + pos_offset`
+    /// using double-buffered `slot & 1` KV page tables.
+    pub fn forward_lanes_from_token_bufs_deferred<F>(
+        &mut self,
+        sessions: &mut [&mut Inkling2GpuSession],
+        token_bufs: &[Buffer],
+        pos_offset: usize,
+        slot: usize,
+        after_logits: F,
+    ) -> Result<Inkling2DeferredForward, ModelError>
+    where
+        F: FnOnce(&Encoder<'_>, &Buffer) -> Result<(), GpuError>,
+    {
+        if sessions.is_empty() || sessions.len() != token_bufs.len() {
+            return Err(ModelError::EmptyInput);
+        }
+        if sessions.len() > MAX_BATCHED_STATE_LANES {
+            return Err(ModelError::InvalidRollback(format!(
+                "forward_lanes_from_token_bufs_deferred supports at most {MAX_BATCHED_STATE_LANES} lanes, got {}",
+                sessions.len()
+            )));
+        }
+        if !self.is_moe_resident() {
+            return Err(ModelError::InvalidRollback(
+                "lookahead token-buffer decode requires resident MoE".into(),
+            ));
+        }
+        let slot = slot & 1;
+        let batch = sessions.len();
+        let total_visits = self.schedule.total_virtual_layers()?;
+        let mut start_positions = Vec::with_capacity(batch);
+        for session in sessions.iter() {
+            if session.visits.len() != total_visits {
+                return Err(ModelError::InvalidRollback(
+                    "session visit count does not match model schedule".into(),
+                ));
+            }
+            if !Arc::ptr_eq(&session.global_kv.pool, &self.global_kv_pool)
+                || !Arc::ptr_eq(&session.local_kv.pool, &self.local_kv_pool)
+            {
+                return Err(ModelError::InvalidRollback(
+                    "session KV page pools belong to a different Inkling2Model instance".into(),
+                ));
+            }
+            let start_pos = session
+                .seq_len
+                .checked_add(pos_offset)
+                .ok_or(SwaError::SizeOverflow)?;
+            start_positions.push(start_pos);
+        }
+
+        self.ensure_workspace_capacity(batch, batch)?;
+        for (session, &start_pos) in sessions.iter_mut().zip(start_positions.iter()) {
+            self.ensure_session_kv_for_write_at_slot(session, start_pos, 1, slot)?;
+        }
+
+        let _guard = self.device.active_work_guard();
+        {
+            let mut specs = Vec::with_capacity(batch);
+            for (row_off, (session, &start_pos)) in
+                sessions.iter().zip(start_positions.iter()).enumerate()
+            {
+                specs.push(LaneExecSpec {
+                    session,
+                    row_offset: row_off,
+                    rows: 1,
+                    start_pos,
+                    page_table_slot: slot,
+                });
+            }
+
+            let mut enc = self.device.encode()?;
+            let encode_res = (|| -> Result<(), ModelError> {
+                self.encode_forward_graph(
+                    &mut enc,
+                    &specs,
+                    InklingTokenInput::GpuBufs(token_bufs),
+                    &[],
+                    batch,
+                    LogitMode::AllRows,
+                    None,
+                    false,
+                )?;
+                let logits = self.logits_buffer_rows(batch)?;
+                after_logits(&enc, &logits)?;
+                Ok(())
+            })();
+            if let Err(err) = encode_res {
+                let _ = enc.finish();
+                return Err(err);
+            }
+            let commit = enc.finish_deferred()?;
+            Ok(Inkling2DeferredForward {
+                commit,
+                lane_rows: vec![1; batch],
+            })
+        }
+    }
+
+    /// Wait for a deferred GPU forward started by
+    /// [`Self::forward_lanes_slot_deferred`],
+    /// [`Self::forward_single_lane_from_token_buf_deferred`], or
+    /// [`Self::forward_lanes_from_token_bufs_deferred`], advance MoE stream
+    /// epochs, and update logical session counters and Local SWA windows for
+    /// `sessions`.
+    ///
+    /// Pass `sessions = &mut []` to wait and settle MoE epochs cleanly while
+    /// discarding session advancement (e.g., if every lane terminated on CPU
+    /// while the forward was in flight).
+    pub fn finish_deferred_lanes(
+        &self,
+        deferred: Inkling2DeferredForward,
+        sessions: &mut [&mut Inkling2GpuSession],
+    ) -> Result<(), ModelError> {
+        let mut selective: Vec<Option<&mut Inkling2GpuSession>> =
+            sessions.iter_mut().map(|s| Some(&mut **s)).collect();
+        self.finish_deferred_lanes_selective(deferred, &mut selective)
+    }
+
+    /// Selective variant of [`Self::finish_deferred_lanes`] for multi-lane lookahead:
+    /// waits for GPU completion once, then advances logical counters and Local SWA
+    /// windows ONLY for `Some(session)` lanes while discarding `None` lanes.
+    pub fn finish_deferred_lanes_selective(
+        &self,
+        deferred: Inkling2DeferredForward,
+        sessions: &mut [Option<&mut Inkling2GpuSession>],
+    ) -> Result<(), ModelError> {
+        if let Err(err) = deferred.commit.wait() {
+            self.poison_moe_stream();
+            return Err(err.into());
+        }
+        self.advance_moe_completed_epochs();
+
+        // Advance logical counters per surviving lane after GPU completion succeeds, and
+        // reclaim expired Local SWA prefix pages outside `(window_size + spec_capacity + holdback)`.
+        for (session_opt, rows) in sessions.iter_mut().zip(deferred.lane_rows.iter().copied()) {
+            let Some(session) = session_opt.as_deref_mut() else {
+                continue;
+            };
+            for visit in &mut session.visits {
+                visit.k_sconv_meta.step_count += rows;
+                visit.v_sconv_meta.step_count += rows;
+                visit.attn_sconv_meta.step_count += rows;
+                visit.mlp_sconv_meta.step_count += rows;
+            }
+            session.seq_len += rows;
+            let retain = session
+                .local_kv
+                .retain_tokens
+                .saturating_add(session.checkpoint_holdback_tokens);
+            let min_live = session.seq_len.saturating_sub(retain);
+            session.local_kv.trim_before_token(min_live);
+        }
+        Ok(())
+    }
+
     /// Like [`Self::forward_lanes_with`], except `lm_head` and softcap run ONLY on the
     /// last token of each lane (`logits` has `[lanes.len(), effective_vocab_size()]` rows).
     pub fn forward_lanes_last_logits_with<F>(
@@ -5925,32 +7063,50 @@ impl Inkling2Model {
         rows: usize,
     ) -> Result<(), ModelError> {
         let start_pos = session.seq_len;
+        self.ensure_session_kv_for_write_at_slot(session, start_pos, rows, 0)
+    }
+
+    fn ensure_session_kv_for_write_at_slot(
+        &self,
+        session: &mut Inkling2GpuSession,
+        start_pos: usize,
+        rows: usize,
+        slot: usize,
+    ) -> Result<(), ModelError> {
+        let slot = slot & 1;
         if self.num_global_visits > 0 {
             session
                 .global_kv
-                .ensure_for_write(&self.device, start_pos, rows)?;
+                .ensure_for_write_slot(&self.device, start_pos, rows, slot)?;
         } else {
-            session.global_kv.sync_page_table(&self.device)?;
+            session.global_kv.sync_page_table_slot(&self.device, slot)?;
         }
         if self.num_local_visits > 0 {
             session
                 .local_kv
-                .ensure_for_write(&self.device, start_pos, rows)?;
+                .ensure_for_write_slot(&self.device, start_pos, rows, slot)?;
         } else {
-            session.local_kv.sync_page_table(&self.device)?;
+            session.local_kv.sync_page_table_slot(&self.device, slot)?;
         }
         Ok(())
     }
 
-    fn ensure_workspace_and_caches_lanes(
+    fn ensure_workspace_and_caches_lanes_slot(
         &mut self,
         lanes: &mut [Inkling2BatchLane<'_>],
         total_rows: usize,
         logit_rows: usize,
+        slot: usize,
     ) -> Result<(), ModelError> {
         self.ensure_workspace_capacity(total_rows, logit_rows)?;
         for lane in lanes {
-            self.ensure_session_kv_for_write(lane.session, lane.tokens.len())?;
+            let start_pos = lane.session.seq_len;
+            self.ensure_session_kv_for_write_at_slot(
+                lane.session,
+                start_pos,
+                lane.tokens.len(),
+                slot,
+            )?;
         }
         Ok(())
     }
@@ -6116,6 +7272,52 @@ impl Inkling2Model {
     where
         F: FnOnce(&Encoder<'_>, &Buffer) -> Result<(), GpuError>,
     {
+        let deferred = self.run_lanes_encode_deferred(
+            lanes,
+            visual_overrides,
+            logit_mode,
+            sconv_stage,
+            after_logits,
+        )?;
+        let mut sessions: Vec<&mut Inkling2GpuSession> =
+            lanes.iter_mut().map(|lane| &mut *lane.session).collect();
+        self.finish_deferred_lanes(deferred, &mut sessions)
+    }
+
+    fn run_lanes_encode_deferred<F>(
+        &mut self,
+        lanes: &mut [Inkling2BatchLane<'_>],
+        visual_overrides: &[Inkling2VisualOverride<'_>],
+        logit_mode: LogitMode,
+        sconv_stage: Option<&IntraChunkSconvStage<'_>>,
+        after_logits: Option<F>,
+    ) -> Result<Inkling2DeferredForward, ModelError>
+    where
+        F: FnOnce(&Encoder<'_>, &Buffer) -> Result<(), GpuError>,
+    {
+        self.run_lanes_encode_deferred_slot(
+            lanes,
+            0,
+            visual_overrides,
+            logit_mode,
+            sconv_stage,
+            after_logits,
+        )
+    }
+
+    fn run_lanes_encode_deferred_slot<F>(
+        &mut self,
+        lanes: &mut [Inkling2BatchLane<'_>],
+        slot: usize,
+        visual_overrides: &[Inkling2VisualOverride<'_>],
+        logit_mode: LogitMode,
+        sconv_stage: Option<&IntraChunkSconvStage<'_>>,
+        after_logits: Option<F>,
+    ) -> Result<Inkling2DeferredForward, ModelError>
+    where
+        F: FnOnce(&Encoder<'_>, &Buffer) -> Result<(), GpuError>,
+    {
+        let slot = slot & 1;
         if lanes.is_empty() {
             return Err(ModelError::EmptyInput);
         }
@@ -6177,16 +7379,20 @@ impl Inkling2Model {
                 lanes.len().checked_mul(k).ok_or(SwaError::SizeOverflow)?
             }
         };
-        self.ensure_workspace_and_caches_lanes(lanes, total_rows, logit_rows)?;
+        self.ensure_workspace_and_caches_lanes_slot(lanes, total_rows, logit_rows, slot)?;
 
         if lanes.len() == 1 {
-            self.workspace.token_ids.write_u32(lanes[0].tokens)?;
+            self.workspace
+                .token_ids_slot_mut(slot)
+                .write_u32(lanes[0].tokens)?;
         } else {
             let mut flat_tokens = Vec::with_capacity(total_rows);
             for lane in lanes.iter() {
                 flat_tokens.extend_from_slice(lane.tokens);
             }
-            self.workspace.token_ids.write_u32(&flat_tokens)?;
+            self.workspace
+                .token_ids_slot_mut(slot)
+                .write_u32(&flat_tokens)?;
         }
 
         let _guard = self.device.active_work_guard();
@@ -6199,6 +7405,8 @@ impl Inkling2Model {
                     session: lane.session,
                     row_offset: row_off,
                     rows,
+                    start_pos: lane.session.seq_len,
+                    page_table_slot: slot,
                 });
                 row_off += rows;
             }
@@ -6212,6 +7420,7 @@ impl Inkling2Model {
                 self.encode_forward_graph(
                     &mut enc,
                     &specs,
+                    InklingTokenInput::WorkspaceSlot(slot),
                     visual_overrides,
                     total_rows,
                     logit_mode,
@@ -6232,33 +7441,16 @@ impl Inkling2Model {
                 }
                 return Err(err);
             }
-            if let Err(err) = enc.finish() {
-                self.poison_moe_stream();
-                return Err(err.into());
-            }
-            self.advance_moe_completed_epochs();
+            let commit = match enc.finish_deferred() {
+                Ok(c) => c,
+                Err(err) => {
+                    self.poison_moe_stream();
+                    return Err(err.into());
+                }
+            };
+            let lane_rows: Vec<usize> = lanes.iter().map(|l| l.tokens.len()).collect();
+            Ok(Inkling2DeferredForward { commit, lane_rows })
         }
-
-        // Advance logical counters per lane after GPU completion succeeds, and automatically
-        // reclaim expired Local SWA prefix pages outside `(window_size + spec_capacity + holdback)`.
-        for lane in lanes.iter_mut() {
-            let rows = lane.tokens.len();
-            for visit in &mut lane.session.visits {
-                visit.k_sconv_meta.step_count += rows;
-                visit.v_sconv_meta.step_count += rows;
-                visit.attn_sconv_meta.step_count += rows;
-                visit.mlp_sconv_meta.step_count += rows;
-            }
-            lane.session.seq_len += rows;
-            let retain = lane
-                .session
-                .local_kv
-                .retain_tokens
-                .saturating_add(lane.session.checkpoint_holdback_tokens);
-            let min_live = lane.session.seq_len.saturating_sub(retain);
-            lane.session.local_kv.trim_before_token(min_live);
-        }
-        Ok(())
     }
 
     fn advance_moe_completed_epochs(&self) {
@@ -6303,6 +7495,7 @@ impl Inkling2Model {
         &'a self,
         enc: &mut Encoder<'a>,
         lanes: &[LaneExecSpec<'_>],
+        token_input: InklingTokenInput<'_>,
         visual_overrides: &[Inkling2VisualOverride<'_>],
         batch: usize,
         logit_mode: LogitMode,
@@ -6317,7 +7510,22 @@ impl Inkling2Model {
 
         // 1. Token embedding gather + embedding RMSNorm -> `ws.cur[batch, d]`.
         let embed_tmp = ws.attn_in_buf.f32_rows(0, batch, d)?;
-        self.embed.encode(enc, batch, &ws.token_ids, &embed_tmp)?;
+        match token_input {
+            InklingTokenInput::WorkspaceSlot(slot) => {
+                self.embed
+                    .encode(enc, batch, ws.token_ids_slot(slot), &embed_tmp)?;
+            }
+            InklingTokenInput::GpuBufs(bufs) => {
+                if bufs.len() == 1 && batch == 1 {
+                    self.embed.encode(enc, 1, &bufs[0], &embed_tmp)?;
+                } else {
+                    for (r, token_buf) in bufs.iter().enumerate() {
+                        let dst_row = ws.attn_in_buf.f32_rows(r, 1, d)?;
+                        self.embed.encode(enc, 1, token_buf, &dst_row)?;
+                    }
+                }
+            }
+        }
         encode_rmsnorm(enc, &embed_tmp, &self.embed_norm, &ws.cur, d, batch, eps)?;
         // 1b. Overwrite visual placeholder positions directly in `ws.cur` (bypassing
         // `embed_norm`, matching `modeling_inkling2.py` / `Inkling2LoopTarget.cpp`).
@@ -6353,7 +7561,7 @@ impl Inkling2Model {
                 is_tree_batch,
             )?;
             visit_idx += 1;
-            if visit_idx == 2 && core_start >= 2 {
+            if (visit_idx == 2 && core_start >= 2) || (batch >= 32 && visit_idx.is_multiple_of(6)) {
                 enc.flush_command_buffer()?;
             }
         }
@@ -6428,6 +7636,9 @@ impl Inkling2Model {
                     is_tree_batch,
                 )?;
                 visit_idx += 1;
+                if batch >= 32 && visit_idx.is_multiple_of(6) {
+                    enc.flush_command_buffer()?;
+                }
             }
         }
 
@@ -6446,6 +7657,9 @@ impl Inkling2Model {
                 is_tree_batch,
             )?;
             visit_idx += 1;
+            if batch >= 32 && visit_idx.is_multiple_of(6) {
+                enc.flush_command_buffer()?;
+            }
         }
         debug_assert_eq!(visit_idx, lanes[0].session.visits.len());
 
@@ -6610,8 +7824,57 @@ impl Inkling2Model {
         cfg: RelPosPagedAttentionLaunch<'_>,
         ws: &ForwardWorkspace,
         d_rel: usize,
+        rel_proj_t: Option<&Buffer>,
     ) -> Result<(), GpuError> {
         let gqa = cfg.num_q_heads.checked_div(cfg.num_kv_heads).unwrap_or(0);
+        let k_end = cfg.start_pos + cfg.num_queries;
+        let max_visible = match cfg.window_size {
+            Some(w) => k_end.min(w),
+            None => k_end,
+        };
+        if cfg.layout.format == KvFormat::Int8
+            && cfg.layout.page_size == 32
+            && cfg.head_dim == 128
+            && (1..=4).contains(&gqa)
+            && d_rel <= MAX_RELPOS_FLASH_DIM
+            && cfg.num_queries >= 2
+            && (max_visible > 256 || cfg.num_queries < 16)
+            && enc.supports_relpos_paged_int8_tensor_gqa_split_hd128()
+        {
+            return encode_relpos_paged_int8_tensor_gqa_split_t16_opt(
+                enc,
+                cfg,
+                RelPosAttnSplitScratch {
+                    partial_v: &ws.attn_split_v,
+                    partial_ml: &ws.attn_split_ml,
+                    max_slots_per_head: ws.attn_split_max_slots,
+                },
+                None,
+                None,
+                rel_proj_t,
+            );
+        }
+        if cfg.layout.format == KvFormat::Bf16
+            && ((cfg.window_size.is_none() && max_visible >= 16_384) || cfg.num_queries < 16)
+            && cfg.layout.page_size == 32
+            && cfg.head_dim == 128
+            && (1..=4).contains(&gqa)
+            && d_rel <= MAX_RELPOS_FLASH_DIM
+            && cfg.num_queries >= 2
+            && enc.supports_relpos_paged_attention_tensor_gqa_split_hd128()
+        {
+            return metal::nn::relpos_prefill::encode_relpos_paged_attention_tensor_gqa_split_t16_opt(
+                enc,
+                cfg,
+                RelPosAttnSplitScratch {
+                    partial_v: &ws.attn_split_v,
+                    partial_ml: &ws.attn_split_ml,
+                    max_slots_per_head: ws.attn_split_max_slots,
+                },
+                None,
+                rel_proj_t,
+            );
+        }
         if cfg.num_queries >= 16 && cfg.head_dim == 128 && d_rel <= MAX_RELPOS_FLASH_DIM {
             let supports_tensor = match cfg.layout.format {
                 KvFormat::Bf16 => enc.supports_relpos_paged_attention_tensor_hd128(),
@@ -6699,16 +7962,12 @@ impl Inkling2Model {
         let (pre_q, pre_k, pre_v): (&Buffer, &Buffer, &Buffer) = if let Some(aq) = &layer.attn_query
         {
             if is_local {
-                let fused_local_gamma = if batch > 16 || *num_blocks < 4 {
-                    match (&layer.norm, has_msgs) {
-                        (GpuLayerNorm::Local(an), false) => {
-                            local_pre_normed = true;
-                            Some(an)
-                        }
-                        _ => None,
+                let fused_local_gamma = match (&layer.norm, has_msgs) {
+                    (GpuLayerNorm::Local(an), false) => {
+                        local_pre_normed = true;
+                        Some(an)
                     }
-                } else {
-                    None
+                    _ => None,
                 };
                 let dst0: &Buffer = if local_pre_normed { &ws.norm_q } else { &in0 };
                 Self::encode_attn_res_mix_auto(
@@ -6759,7 +8018,16 @@ impl Inkling2Model {
             q_dim.is_multiple_of(4) && r_dim.is_multiple_of(4) && kv_dim.is_multiple_of(4);
         let qkv_padded_rows = q4_tensor_padded_rows(batch);
         let qkv_gate_h_bytes = qkv_padded_rows * d * 2;
-        let can_fuse_qkv_f16_norm = batch > 8
+        let qkv_small_m_q6 = batch >= 2
+            && matches!(
+                layer.wq,
+                GpuLinear2d::Affine {
+                    bits: QuantBits::Q6,
+                    out_features,
+                    ..
+                } if out_features >= 64
+            );
+        let can_fuse_qkv_f16_norm = (batch > 8 || qkv_small_m_q6)
             && d.is_multiple_of(4)
             && qkv_gate_h_bytes.is_multiple_of(256)
             && fresh_scratch.allow_f16_prefill
@@ -6768,7 +8036,7 @@ impl Inkling2Model {
                 .uses_w4a8_tensor(dev, batch, fresh_scratch.allow_w4a8)
             && dev.supports_q6_tensor_matmul()
             && dev.supports_bf16_f16a_tensor_matmul();
-        let all_qkv_use_f16 = batch > 8
+        let all_qkv_use_f16 = (batch > 8 || qkv_small_m_q6)
             && can_fuse_qkv_f16_norm
             && split_vec4_ok
             && layer.wqrg_fused.as_ref().is_some_and(|w| {
@@ -7390,44 +8658,32 @@ impl Inkling2Model {
                     row_offset: lane.row_offset,
                     rows: lane.rows,
                     ring_slots: visit_state.k_sconv_meta.ring_slots,
-                    step_offset: lane.session.seq_len,
+                    step_offset: lane.start_pos,
                     ring: &visit_state.k_sconv_ring,
                 });
                 v_slices.push(ShortConvLaneSlice {
                     row_offset: lane.row_offset,
                     rows: lane.rows,
                     ring_slots: visit_state.v_sconv_meta.ring_slots,
-                    step_offset: lane.session.seq_len,
+                    step_offset: lane.start_pos,
                     ring: &visit_state.v_sconv_ring,
                 });
             }
             if is_tree_batch {
-                encode_shortconv_tree_batched(
+                encode_shortconv_kv_pair_tree_batched(
                     enc,
                     batch,
                     kv_dim,
                     k_sc,
                     false,
                     k_raw_buf,
-                    &layer.k_sconv_static,
-                    has_dyn_kv.then_some((&ws.k_dyn, t.num_key_value_heads)),
-                    None,
-                    &ws.k_conv,
-                    &k_slices,
-                    &ws.tree_sconv_slots,
-                    MAX_SHORTCONV_BATCHED_ROWS,
-                )?;
-                encode_shortconv_tree_batched(
-                    enc,
-                    batch,
-                    kv_dim,
-                    k_sc,
-                    false,
                     v_raw_buf,
+                    &layer.k_sconv_static,
                     &layer.v_sconv_static,
-                    has_dyn_kv.then_some((&ws.v_dyn, t.num_key_value_heads)),
-                    None,
+                    has_dyn_kv.then_some((&ws.k_dyn, &ws.v_dyn, t.num_key_value_heads)),
+                    &ws.k_conv,
                     &ws.v_conv,
+                    &k_slices,
                     &v_slices,
                     &ws.tree_sconv_slots,
                     MAX_SHORTCONV_BATCHED_ROWS,
@@ -7453,7 +8709,7 @@ impl Inkling2Model {
         } else {
             for lane in lanes {
                 let visit_state = &lane.session.visits[visit_idx];
-                let start_pos = lane.session.seq_len;
+                let start_pos = lane.start_pos;
                 let k_raw_l = k_raw_buf.f32_rows(lane.row_offset, lane.rows, kv_dim)?;
                 let v_raw_l = v_raw_buf.f32_rows(lane.row_offset, lane.rows, kv_dim)?;
                 let k_conv_l = ws.k_conv.f32_rows(lane.row_offset, lane.rows, kv_dim)?;
@@ -7541,18 +8797,18 @@ impl Inkling2Model {
         for lane in lanes {
             let (pt_buf, max_pages) = match self.visit_tiers[visit_idx] {
                 VisitKvTier::Local(_) => (
-                    &lane.session.local_kv.page_table_buf,
+                    lane.session.local_kv.page_table_slot(lane.page_table_slot),
                     lane.session.local_kv.max_pages(),
                 ),
                 VisitKvTier::Global(_) => (
-                    &lane.session.global_kv.page_table_buf,
+                    lane.session.global_kv.page_table_slot(lane.page_table_slot),
                     lane.session.global_kv.max_pages(),
                 ),
             };
             paged_lanes.push(RelPosPagedLaneSlice {
                 row_offset: lane.row_offset,
                 rows: lane.rows,
-                start_pos: lane.session.seq_len,
+                start_pos: lane.start_pos,
                 window_size: lane_win,
                 page_table: pt_buf,
                 max_pages,
@@ -7580,7 +8836,7 @@ impl Inkling2Model {
         let max_lane_visible: usize = lanes
             .iter()
             .map(|l| {
-                let k_end = l.session.seq_len + l.rows;
+                let k_end = l.start_pos + l.rows;
                 if is_local {
                     k_end.min(t.sliding_window_size)
                 } else {
@@ -7593,7 +8849,41 @@ impl Inkling2Model {
             && lanes.len() <= MAX_BATCHED_STATE_LANES
             && t.head_dim == 128
             && (1..=4).contains(&gqa_ratio);
+        let can_use_int8_tensor_gqa_split = pool_layout.format == KvFormat::Int8
+            && pool_layout.page_size == 32
+            && t.head_dim == 128
+            && (1..=4).contains(&gqa_ratio)
+            && t.d_rel <= MAX_RELPOS_FLASH_DIM
+            && enc.supports_relpos_paged_int8_tensor_gqa_split_hd128();
+        let use_batched_int8_tensor_split = can_use_int8_tensor_gqa_split
+            && (is_tree_batch || max_lane_visible > 256 || lanes.iter().all(|l| l.rows < 16))
+            && lanes.len() <= MAX_BATCHED_STATE_LANES
+            && lanes.iter().any(|l| l.rows >= 2)
+            && lanes
+                .iter()
+                .all(|l| (1..=MAX_SHORTCONV_BATCHED_ROWS).contains(&l.rows))
+            && (is_tree_batch || lanes.len() >= 2);
+        let can_use_bf16_tensor_gqa_split = pool_layout.format == KvFormat::Bf16
+            && pool_layout.page_size == 32
+            && t.head_dim == 128
+            && (1..=4).contains(&gqa_ratio)
+            && t.d_rel <= MAX_RELPOS_FLASH_DIM
+            && dev
+                .max_threads_per_threadgroup(
+                    metal::nn::relpos_prefill::ATTN_RELPOS_PAGED_TENSOR_GQA_SPLIT_HD128_KERNEL,
+                )
+                .is_some();
+        let use_batched_bf16_tensor_split = can_use_bf16_tensor_gqa_split
+            && (is_tree_batch || max_lane_visible > 256 || lanes.iter().all(|l| l.rows < 16))
+            && lanes.len() <= MAX_BATCHED_STATE_LANES
+            && lanes.iter().any(|l| l.rows >= 2)
+            && lanes
+                .iter()
+                .all(|l| (1..=MAX_SHORTCONV_BATCHED_ROWS).contains(&l.rows))
+            && (is_tree_batch || lanes.len() >= 2);
         let use_batched_mma_bq8 = !is_tree_batch
+            && !use_batched_int8_tensor_split
+            && !use_batched_bf16_tensor_split
             && can_batch_attn_base
             && pool_layout.format != KvFormat::Fp32
             && t.d_rel <= MAX_RELPOS_FLASH_DIM
@@ -7601,11 +8891,15 @@ impl Inkling2Model {
             && total_q_blocks8 >= 4
             && max_lane_visible >= 1024;
         let use_batched_split = is_tree_batch
-            || (can_batch_attn_base && !use_batched_mma_bq8 && lanes.iter().all(|l| l.rows < 16));
+            || use_batched_bf16_tensor_split
+            || (can_batch_attn_base
+                && !use_batched_mma_bq8
+                && !use_batched_int8_tensor_split
+                && lanes.iter().all(|l| l.rows < 16));
 
         let mut attn_out_half_ready = false;
         let log_scale = (!is_local).then_some((t.log_scaling_n_floor, t.log_scaling_alpha));
-        if use_batched_mma_bq8 || use_batched_split {
+        if use_batched_int8_tensor_split || use_batched_mma_bq8 || use_batched_split {
             let base_cfg = RelPosPagedAttentionLaunch {
                 num_queries: batch,
                 num_q_heads: t.num_attention_heads,
@@ -7635,10 +8929,46 @@ impl Inkling2Model {
                 log_scale,
                 out: &ws.attn_out,
             };
-            if use_batched_mma_bq8 {
+            if use_batched_int8_tensor_split {
+                let can_batched_split_f16 = layer.wo.uses_f16_tensor(dev, batch, fresh_scratch)
+                    && dev
+                        .max_threads_per_threadgroup(ATTN_RELPOS_INT8_SPLIT_REDUCE_HD128_KERNEL)
+                        .is_some();
+                if can_batched_split_f16 {
+                    let padded_rows = metal::nn::q4_tensor_padded_rows(batch);
+                    encode_relpos_paged_int8_tensor_gqa_split_batched_t16_opt(
+                        enc,
+                        base_cfg,
+                        &paged_lanes,
+                        RelPosAttnSplitScratch {
+                            partial_v: &ws.attn_split_v,
+                            partial_ml: &ws.attn_split_ml,
+                            max_slots_per_head: ws.attn_split_max_slots,
+                        },
+                        is_tree_batch.then_some(&ws.tree_attn_meta),
+                        Some((&ws.x_half, padded_rows)),
+                        layer.rel_logits_proj_t.as_ref(),
+                    )?;
+                    attn_out_half_ready = true;
+                } else {
+                    encode_relpos_paged_int8_tensor_gqa_split_batched_t16_opt(
+                        enc,
+                        base_cfg,
+                        &paged_lanes,
+                        RelPosAttnSplitScratch {
+                            partial_v: &ws.attn_split_v,
+                            partial_ml: &ws.attn_split_ml,
+                            max_slots_per_head: ws.attn_split_max_slots,
+                        },
+                        is_tree_batch.then_some(&ws.tree_attn_meta),
+                        None,
+                        layer.rel_logits_proj_t.as_ref(),
+                    )?;
+                }
+            } else if use_batched_mma_bq8 {
                 encode_relpos_paged_attention_mma_gqa_bq8_batched_fmt(enc, base_cfg, &paged_lanes)?;
             } else {
-                encode_relpos_paged_attention_split_batched_fmt(
+                encode_relpos_paged_attention_split_batched_fmt_t16_opt(
                     enc,
                     base_cfg,
                     &paged_lanes,
@@ -7648,10 +8978,32 @@ impl Inkling2Model {
                         max_slots_per_head: ws.attn_split_max_slots,
                     },
                     is_tree_batch.then_some(&ws.tree_attn_meta),
+                    layer.rel_logits_proj_t.as_ref(),
                 )?;
             }
         } else {
+            let prefer_single_int8_tensor_split = lanes.len() == 1
+                && batch >= 2
+                && (max_lane_visible > 256 || batch < 16)
+                && can_use_int8_tensor_gqa_split;
+            let prefer_single_bf16_tensor_split = lanes.len() == 1
+                && pool_layout.format == KvFormat::Bf16
+                && ((paged_lanes[0].window_size.is_none() && max_lane_visible >= 16_384)
+                    || batch < 16)
+                && batch >= 2
+                && pool_layout.page_size == 32
+                && t.head_dim == 128
+                && (1..=4).contains(&gqa_ratio)
+                && t.d_rel <= MAX_RELPOS_FLASH_DIM
+                && enc.supports_relpos_paged_attention_tensor_gqa_split_hd128();
+            let can_direct_f16_int8_split = prefer_single_int8_tensor_split
+                && layer.wo.uses_f16_tensor(dev, batch, fresh_scratch)
+                && dev
+                    .max_threads_per_threadgroup(ATTN_RELPOS_INT8_SPLIT_REDUCE_HD128_KERNEL)
+                    .is_some();
             let can_direct_f16_attn = lanes.len() == 1
+                && !prefer_single_int8_tensor_split
+                && !prefer_single_bf16_tensor_split
                 && batch >= 16
                 && t.head_dim == 128
                 && t.d_rel <= MAX_RELPOS_FLASH_DIM
@@ -7662,10 +9014,61 @@ impl Inkling2Model {
                     KvFormat::Int8 => enc.supports_relpos_paged_attention_tensor_gqa2_int8_hd128(),
                     KvFormat::Fp32 => false,
                 };
-            if can_direct_f16_attn {
+            if can_direct_f16_int8_split {
                 let pl = paged_lanes[0];
                 let padded_rows = metal::nn::q4_tensor_padded_rows(batch);
-                let use_gqa64 = batch >= 128
+                let launch = RelPosPagedAttentionLaunch {
+                    num_queries: batch,
+                    num_q_heads: t.num_attention_heads,
+                    num_kv_heads: t.num_key_value_heads,
+                    head_dim: t.head_dim,
+                    start_pos: pl.start_pos,
+                    window_size: pl.window_size,
+                    layout: pool_layout,
+                    attn_layer: attn_layer_ord,
+                    pool: pool_buf,
+                    page_table: pl.page_table,
+                    max_pages: pl.max_pages,
+                    q: q_proj_buf,
+                    f32_batch_kv: None,
+                    qk_clip: Some((t.qk_l2_clip_threshold, Some(&layer.q_l2_clip), false)),
+                    value_rms_norm_eps: None,
+                    rel_pos: Some(RelPosBiasLaunch {
+                        r_queries: r_raw_buf,
+                        rel_proj: &layer.rel_logits_proj,
+                        rel_dim: t.d_rel,
+                        rel_extent: t.rel_extent,
+                        clip_threshold: Some(t.rel_l2_clip_threshold),
+                        clip_scale: Some(&layer.rel_l2_clip),
+                    }),
+                    sinks: Some(&ws.sinks),
+                    attn_gate: Some(gate_a_buf),
+                    log_scale,
+                    out: &ws.attn_out,
+                };
+                let split_scratch = RelPosAttnSplitScratch {
+                    partial_v: &ws.attn_split_v,
+                    partial_ml: &ws.attn_split_ml,
+                    max_slots_per_head: ws.attn_split_max_slots,
+                };
+                encode_relpos_paged_int8_tensor_gqa_split_t16_opt(
+                    enc,
+                    launch,
+                    split_scratch,
+                    None,
+                    Some((&ws.x_half, padded_rows)),
+                    layer.rel_logits_proj_t.as_ref(),
+                )?;
+                attn_out_half_ready = true;
+            } else if can_direct_f16_attn {
+                let pl = paged_lanes[0];
+                let padded_rows = metal::nn::q4_tensor_padded_rows(batch);
+                let gqa64_min_batch = if pool_layout.format == KvFormat::Int8 {
+                    32
+                } else {
+                    128
+                };
+                let use_gqa64 = batch >= gqa64_min_batch
                     && metal::nn::moe::relpos_gqa_tensor_scratch_plan(
                         batch,
                         t.num_attention_heads,
@@ -7777,6 +9180,7 @@ impl Inkling2Model {
                         },
                         ws,
                         t.d_rel,
+                        layer.rel_logits_proj_t.as_ref(),
                     )?;
                 }
             }
@@ -7831,7 +9235,7 @@ impl Inkling2Model {
                         row_offset: lane.row_offset,
                         rows: lane.rows,
                         ring_slots: visit_state.attn_sconv_meta.ring_slots,
-                        step_offset: lane.session.seq_len,
+                        step_offset: lane.start_pos,
                         ring: &visit_state.attn_sconv_ring,
                     });
                 }
@@ -7878,7 +9282,7 @@ impl Inkling2Model {
                             channels: d,
                             kernel_size: k_sc,
                             ring_slots: visit_state.attn_sconv_meta.ring_slots,
-                            step_offset: lane.session.seq_len,
+                            step_offset: lane.start_pos,
                             plain_scale: false,
                         },
                         &o_l,
@@ -7899,7 +9303,7 @@ impl Inkling2Model {
                         row_offset: lane.row_offset,
                         rows: lane.rows,
                         ring_slots: visit_state.attn_sconv_meta.ring_slots,
-                        step_offset: lane.session.seq_len,
+                        step_offset: lane.start_pos,
                         ring: &visit_state.attn_sconv_ring,
                     });
                 }
@@ -7947,7 +9351,7 @@ impl Inkling2Model {
                             channels: d,
                             kernel_size: k_sc,
                             ring_slots: visit_state.attn_sconv_meta.ring_slots,
-                            step_offset: lane.session.seq_len,
+                            step_offset: lane.start_pos,
                             plain_scale: false,
                         },
                         &o_l,
@@ -7964,17 +9368,11 @@ impl Inkling2Model {
 
         // 8. MoE Sublayer: `AttnRes` mix + optional MLP Controller + RMSNorm + Grouped MoE + fused ShortConv.
         let (is_affine_moe, both_q4_moe, is_streamed_moe) = match &layer.experts {
-            GpuExpertsBackend::Resident { w13, w2 } => {
-                let v13 = w13.as_view();
-                let v2 = w2.as_view();
-                (
-                    matches!(v13, MoeExpertWeights::Affine { .. })
-                        && matches!(v2, MoeExpertWeights::Affine { .. }),
-                    matches!(v13, MoeExpertWeights::Affine { bits: 4, .. })
-                        && matches!(v2, MoeExpertWeights::Affine { bits: 4, .. }),
-                    false,
-                )
-            }
+            GpuExpertsBackend::Resident { w13, w2 } => (
+                w13.is_affine() && w2.is_affine(),
+                w13.is_q4() && w2.is_q4(),
+                false,
+            ),
             GpuExpertsBackend::Streamed {
                 is_affine, both_q4, ..
             } => (*is_affine, *both_q4, true),
@@ -7983,12 +9381,22 @@ impl Inkling2Model {
             .moe_tensor
             .as_ref()
             .filter(|_| is_affine_moe && self.activation_format.uses_bf16_prefill());
-        let gemv_max_tokens = if moe_tensor_scratch.is_some() {
-            8
+        let default_gemv_max = if moe_tensor_scratch.is_some() {
+            if both_q4_moe
+                && dev
+                    .max_threads_per_threadgroup(MOE_W13_Q4_IDX_TENSOR_SK4_M16_KERNEL)
+                    .is_some()
+            {
+                4
+            } else {
+                8
+            }
         } else {
             MAX_MOE_INDIRECT_GEMV_TOKENS
-        }
-        .min(ws.moe.max_tokens());
+        };
+        #[cfg(test)]
+        let default_gemv_max = self.test_gemv_max_tokens.unwrap_or(default_gemv_max);
+        let gemv_max_tokens = default_gemv_max.min(ws.moe.max_tokens());
         let allow_w4a8 = self.activation_format.uses_w4a8_prefill();
         let min_w4a8_moe_batch = if d >= 512 { 128 } else { 16 };
         let use_w4a8_moe = allow_w4a8
@@ -8011,7 +9419,7 @@ impl Inkling2Model {
             && moe_tensor_scratch.is_some()
             && layer.router_gate.uses_f16_tensor(dev, batch, fresh_scratch);
 
-        let fuse_mlp_rms = !has_msgs && batch > gemv_max_tokens && !can_fuse_mlp_f16_norm;
+        let fuse_mlp_rms = !has_msgs && !can_fuse_mlp_f16_norm;
         let mlp_mix_dst: &Buffer = if fuse_mlp_rms {
             &ws.mlp_normed
         } else {
@@ -8120,7 +9528,12 @@ impl Inkling2Model {
             &ws.router_logits,
             Some(mlp_scratch),
         )?;
-        if is_streamed_moe || batch > gemv_max_tokens {
+        let use_fused_tensor_route_plan = !is_streamed_moe
+            && batch > gemv_max_tokens
+            && moe_tensor_scratch.is_some()
+            && !use_w4a8_moe
+            && batch.saturating_mul(self.router_config.top_k) <= 512;
+        if is_streamed_moe || (batch > gemv_max_tokens && !use_fused_tensor_route_plan) {
             encode_moe_route_topk(
                 enc,
                 &ws.router_logits,
@@ -8154,7 +9567,7 @@ impl Inkling2Model {
                     row_offset: lane.row_offset,
                     rows: lane.rows,
                     ring_slots: visit_state.mlp_sconv_meta.ring_slots,
-                    step_offset: lane.session.seq_len,
+                    step_offset: lane.start_pos,
                     ring: &visit_state.mlp_sconv_ring,
                 });
             }
@@ -8176,10 +9589,10 @@ impl Inkling2Model {
 
         match &layer.experts {
             GpuExpertsBackend::Resident { w13, w2 } => {
-                let w13 = w13.as_view();
+                let w13 = w13.as_w13_view();
                 let w2 = w2.as_view();
                 if batch <= gemv_max_tokens {
-                    metal::nn::moe::encode_moe_route_and_indirect_gemv_with_epilogue(
+                    metal::nn::moe::encode_moe_route_and_indirect_gemv_w13_with_epilogue(
                         enc,
                         &ws.router_logits,
                         layer.router_bias.as_ref(),
@@ -8200,7 +9613,7 @@ impl Inkling2Model {
                     )?;
                 } else if let Some(ts) = moe_tensor_scratch {
                     if use_w4a8_moe {
-                        encode_moe_bucketed_gemm_tensor_w4a8_with_epilogue(
+                        metal::nn::moe::encode_moe_bucketed_gemm_tensor_w4a8_w13_with_epilogue(
                             enc,
                             &ws.mlp_normed,
                             w13,
@@ -8215,8 +9628,30 @@ impl Inkling2Model {
                             self.moe_activation,
                             epilogue,
                         )?;
+                    } else if use_fused_tensor_route_plan {
+                        metal::nn::moe::encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_epilogue(
+                            enc,
+                            &ws.router_logits,
+                            layer.router_bias.as_ref(),
+                            MoeScoringKind::Sigmoid,
+                            self.router_config.route_scale,
+                            self.router_config.norm_topk_prob,
+                            &ws.mlp_normed,
+                            router_populated_x_half.then_some(fresh_scratch.x_half),
+                            w13,
+                            w2,
+                            &ws.moe,
+                            ts,
+                            batch,
+                            self.router_config.num_experts,
+                            self.router_config.top_k,
+                            d,
+                            t.intermediate_size,
+                            self.moe_activation,
+                            epilogue,
+                        )?;
                     } else {
-                        metal::nn::moe::encode_moe_bucketed_gemm_tensor_with_x_half_epilogue(
+                        metal::nn::moe::encode_moe_bucketed_gemm_tensor_w13_with_x_half_epilogue(
                             enc,
                             &ws.mlp_normed,
                             router_populated_x_half.then_some(fresh_scratch.x_half),
@@ -8234,7 +9669,7 @@ impl Inkling2Model {
                         )?;
                     }
                 } else {
-                    encode_moe_bucketed_gemm_with_epilogue(
+                    metal::nn::moe::encode_moe_bucketed_gemm_w13_with_epilogue(
                         enc,
                         &ws.mlp_normed,
                         w13,
@@ -8340,7 +9775,7 @@ impl Inkling2Model {
                         channels: d,
                         kernel_size: k_sc,
                         ring_slots: visit_state.mlp_sconv_meta.ring_slots,
-                        step_offset: lane.session.seq_len,
+                        step_offset: lane.start_pos,
                         plain_scale: false,
                     },
                     &moe_l,
@@ -8410,8 +9845,9 @@ impl Inkling2Model {
                 ref topk_scratch,
                 ..
             } = *st;
-            caches[pool_layer_idx].plan_step_waves_with_scan(
+            caches[pool_layer_idx].plan_step_waves_with_tokens(
                 topk_scratch,
+                batch,
                 start_epoch,
                 is_prefill_scan,
             )?
@@ -9546,6 +10982,179 @@ mod zero_copy_mmap_tests {
         );
         assert_eq!(buf_aligned.read_bytes(), aligned_expected);
         assert_eq!(buf_unaligned.read_bytes(), unaligned_expected);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unaligned_split_moe_uses_zero_copy_and_falls_back_safely() {
+        use super::{interleave_3d_bytes, GpuExperts3d};
+        use crate::weights::{ExpertLinear3d, QuantBits, Quantized3d};
+
+        let dir = std::env::temp_dir().join(format!(
+            "genie-inkling2-zero-copy-split-unaligned-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test dir");
+
+        // 2 experts, 2 intermediate rows, 64 in_features -> Q4G64 packed: [2, 2, 8] U32 (128 B),
+        // scales/biases: [2, 2, 1] BF16 (8 B). Pad JSON header so `data_start % 16 == 9`.
+        let gate_p: Vec<u8> = (0u8..128).collect();
+        let gate_s: Vec<u8> = (10u8..18).collect();
+        let gate_b: Vec<u8> = (20u8..28).collect();
+        let up_p: Vec<u8> = (128u8..=255).collect();
+        let up_s: Vec<u8> = (30u8..38).collect();
+        let up_b: Vec<u8> = (40u8..48).collect();
+        let down_p: Vec<u8> = (50u8..178).collect();
+        let down_s: Vec<u8> = (60u8..68).collect();
+        let down_b: Vec<u8> = (70u8..78).collect();
+
+        let mut payload = Vec::new();
+        let mut entries = Vec::new();
+        for (name, dtype, shape, bytes) in [
+            ("gate.weight", "U32", "[2,2,8]", &gate_p),
+            ("gate.scales", "BF16", "[2,2,1]", &gate_s),
+            ("gate.biases", "BF16", "[2,2,1]", &gate_b),
+            ("up.weight", "U32", "[2,2,8]", &up_p),
+            ("up.scales", "BF16", "[2,2,1]", &up_s),
+            ("up.biases", "BF16", "[2,2,1]", &up_b),
+            ("down.weight", "U32", "[2,2,8]", &down_p),
+            ("down.scales", "BF16", "[2,2,1]", &down_s),
+            ("down.biases", "BF16", "[2,2,1]", &down_b),
+        ] {
+            let start = payload.len();
+            payload.extend_from_slice(bytes);
+            let end = payload.len();
+            entries.push(format!(
+                r#""{name}":{{"dtype":"{dtype}","shape":{shape},"data_offsets":[{start},{end}]}}"#
+            ));
+        }
+        let body = entries.join(",");
+        let mut pad_spaces = 0usize;
+        let header_bytes = loop {
+            let extra = " ".repeat(pad_spaces);
+            let raw = format!("{{{body}}}{extra}");
+            if (8 + raw.len()) % 16 == 9 {
+                break raw.into_bytes();
+            }
+            pad_spaces += 1;
+        };
+        let mut shard = (header_bytes.len() as u64).to_le_bytes().to_vec();
+        shard.extend_from_slice(&header_bytes);
+        shard.extend_from_slice(&payload);
+        std::fs::write(dir.join("model.safetensors"), shard).expect("write shard");
+
+        let weights = Inkling2Weights::open(&dir).expect("open weights");
+        let make_q = |prefix: &str| {
+            ExpertLinear3d::Quantized(Quantized3d {
+                packed: weights.tensor(&format!("{prefix}.weight")).unwrap().clone(),
+                scales: weights.tensor(&format!("{prefix}.scales")).unwrap().clone(),
+                biases: weights.tensor(&format!("{prefix}.biases")).unwrap().clone(),
+                bits: QuantBits::Q4,
+                shape: (2, 2, 64),
+            })
+        };
+        let split_w13 = ExpertLinear3d::SplitInterleaved {
+            gate: Box::new(make_q("gate")),
+            up: Box::new(make_q("up")),
+        };
+        let w2_spec = make_q("down");
+        assert_eq!(weights.tensor("gate.weight").unwrap().file_offset % 16, 9);
+        assert_eq!(weights.tensor("down.weight").unwrap().file_offset % 16, 9);
+
+        // 1. Device with split MoE kernels: zero-copy views at mod16=9 survive shard drop.
+        let split_dev =
+            Device::open(metal::metallib::MOE_SPLIT_GROUPED_KERNELS).expect("open split device");
+        assert!(split_dev.supports_split_moe());
+        let (gpu_w13, gpu_w2) = {
+            let shards = ShardBuffers::from_weights(&split_dev, &weights);
+            let w13 = GpuExperts3d::upload(&split_dev, &shards, &weights, &split_w13, false)
+                .expect("upload split w13");
+            let w2 = GpuExperts3d::upload(&split_dev, &shards, &weights, &w2_spec, true)
+                .expect("upload unaligned w2");
+            (w13, w2)
+        };
+        match gpu_w13 {
+            GpuExperts3d::SplitAffine {
+                bits: 4,
+                gate_packed,
+                gate_scales,
+                gate_biases,
+                up_packed,
+                up_scales,
+                up_biases,
+            } => {
+                assert_eq!(gate_packed.gpu_address() % 16, 9);
+                assert_eq!(gate_packed.read_bytes(), gate_p);
+                assert_eq!(gate_scales.read_bytes(), gate_s);
+                assert_eq!(gate_biases.read_bytes(), gate_b);
+                assert_eq!(up_packed.read_bytes(), up_p);
+                assert_eq!(up_scales.read_bytes(), up_s);
+                assert_eq!(up_biases.read_bytes(), up_b);
+            }
+            _ => panic!("expected zero-copy SplitAffine when split MoE kernels are loaded"),
+        }
+        match gpu_w2 {
+            GpuExperts3d::Affine {
+                bits: 4,
+                packed,
+                scales,
+                biases,
+            } => {
+                assert_eq!(packed.gpu_address() % 16, 9);
+                assert_eq!(packed.read_bytes(), down_p);
+                assert_eq!(scales.read_bytes(), down_s);
+                assert_eq!(biases.read_bytes(), down_b);
+            }
+            _ => panic!("expected unaligned zero-copy Affine for w2"),
+        }
+
+        // 2. Device without split MoE kernels: falls back cleanly to aligned interleaved copy.
+        let basic_dev = Device::open(&[]).expect("open basic device");
+        assert!(!basic_dev.supports_split_moe());
+        let shards = ShardBuffers::from_weights(&basic_dev, &weights);
+        let fb_w13 = GpuExperts3d::upload(&basic_dev, &shards, &weights, &split_w13, false)
+            .expect("fallback split w13");
+        let fb_w2 = GpuExperts3d::upload(&basic_dev, &shards, &weights, &w2_spec, true)
+            .expect("fallback unaligned w2");
+        match fb_w13 {
+            GpuExperts3d::Affine {
+                bits: 4,
+                packed,
+                scales,
+                biases,
+            } => {
+                assert_eq!(packed.gpu_address() % 16, 0);
+                assert_eq!(
+                    packed.read_bytes(),
+                    interleave_3d_bytes(&gate_p, &up_p, 2, 2, 32)
+                );
+                assert_eq!(
+                    scales.read_bytes(),
+                    interleave_3d_bytes(&gate_s, &up_s, 2, 2, 2)
+                );
+                assert_eq!(
+                    biases.read_bytes(),
+                    interleave_3d_bytes(&gate_b, &up_b, 2, 2, 2)
+                );
+            }
+            _ => panic!("expected interleaved Affine fallback without split MoE kernels"),
+        }
+        match fb_w2 {
+            GpuExperts3d::Affine {
+                bits: 4,
+                packed,
+                scales,
+                biases,
+            } => {
+                assert_eq!(packed.gpu_address() % 16, 0);
+                assert_eq!(packed.read_bytes(), down_p);
+                assert_eq!(scales.read_bytes(), down_s);
+                assert_eq!(biases.read_bytes(), down_b);
+            }
+            _ => panic!("expected aligned Affine copy fallback for w2"),
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -10821,5 +12430,1550 @@ mod streamed_moe_tests {
         assert_eq!(total_pinned_slots(&pread_model), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streamed_moe_expert_hotset_prewarm_parity_and_fault_rollback() {
+        if !has_metal_device() {
+            return;
+        }
+
+        for &(is_split, force_pread) in &[(false, false), (true, false), (true, true)] {
+            let tag = format!("hotset-split{is_split}-pread{force_pread}");
+            let dir =
+                write_synthetic_moe_checkpoint(&tag, SyntheticPrecision::Q4G64, is_split, 0x8400);
+            let weights = Inkling2Weights::open(&dir).unwrap();
+            let total_expert_bytes = weights.total_routed_expert_bytes().unwrap();
+            let max_split_bytes = weights.max_split_expert_staging_bytes().unwrap();
+            let staging_bytes = if is_split {
+                MoeSplitStagingBuffer::required_bytes(4, max_split_bytes).unwrap()
+            } else {
+                0
+            };
+            let cap = staging_bytes + total_expert_bytes / 2;
+            let kv_cfg = small_kv_config();
+
+            let (mut full_model, _) = Inkling2Model::open_with_options(
+                &dir,
+                Inkling2OpenOptions::new().with_kv_config(kv_cfg),
+            )
+            .unwrap();
+            assert!(!full_model.is_expert_streamed());
+            assert!(full_model.expert_hotset_geometry().is_none());
+            assert_eq!(full_model.expert_hotset_routed_tokens(), 0);
+            assert!(full_model.export_expert_hotset("digest-1", 1).is_none());
+
+            // 1. Warm a streamed model on a prompt + decode workload and export its hotset profile.
+            let (mut warm_model, _) = Inkling2Model::open_with_options(
+                &dir,
+                Inkling2OpenOptions::new()
+                    .with_kv_config(kv_cfg)
+                    .with_residency_policy(ExpertResidencyPolicy::CappedBytes(cap))
+                    .with_pread_transport(force_pread),
+            )
+            .unwrap();
+            assert!(warm_model.is_expert_streamed());
+            let (num_layers, num_experts) = warm_model
+                .expert_hotset_geometry()
+                .expect("streamed geometry");
+            assert_eq!(num_layers, full_model.config().text.num_hidden_layers);
+            assert_eq!(num_experts, full_model.router_config.num_experts);
+
+            let v_eff = full_model.config().text.effective_vocab_size();
+            let prompt: Vec<u32> = (0..16).map(|i| ((i * 7 + 3) % v_eff) as u32).collect();
+            let mut warm_sess = warm_model.new_session().unwrap();
+            let warm_logits = warm_model.prefill(&mut warm_sess, &prompt).unwrap();
+            let first_tok = argmax(&warm_logits[15 * v_eff..16 * v_eff]);
+            let _ = warm_model.decode_step(&mut warm_sess, first_tok).unwrap();
+            assert_eq!(warm_model.expert_hotset_routed_tokens(), 17);
+            assert!(warm_model.export_expert_hotset("digest-1", 100).is_none());
+
+            let profile = warm_model
+                .export_expert_hotset("digest-1", 16)
+                .expect("hotset profile exported once threshold met");
+            let profile_path = dir.join(super::EXPERT_HOTSET_FILENAME);
+            profile.save_atomic(&profile_path).unwrap();
+            let loaded_profile = super::ExpertHotsetProfile::load_validated(
+                &profile_path,
+                "digest-1",
+                num_layers,
+                num_experts,
+            )
+            .expect("validated hotset roundtrip");
+
+            // 2. Open a fresh streamed model, prewarm from the saved profile, and verify:
+            //    - All prewarmed slots sit in Probation (NOT Protected) with 0 pins.
+            //    - 100.0% bit-exact greedy parity vs FullResident on prefill + multi-step decode!
+            let (mut prewarmed_model, _) = Inkling2Model::open_with_options(
+                &dir,
+                Inkling2OpenOptions::new()
+                    .with_kv_config(kv_cfg)
+                    .with_residency_policy(ExpertResidencyPolicy::CappedBytes(cap))
+                    .with_pread_transport(force_pread),
+            )
+            .unwrap();
+            let prewarmed_count = prewarmed_model.prewarm_expert_hotset(&loaded_profile);
+            assert!(prewarmed_count > 0, "expected prewarmed experts for {tag}");
+            assert_eq!(total_pinned_slots(&prewarmed_model), 0);
+            {
+                let st = prewarmed_model.moe_stream.as_ref().unwrap().borrow();
+                for cache in &st.caches {
+                    for eid in 0..cache.num_experts() as u32 {
+                        assert!(
+                            !cache.is_protected(eid),
+                            "prewarmed expert {eid} must start in Probation, not Protected"
+                        );
+                    }
+                }
+            }
+
+            let mut sess_f = full_model.new_session().unwrap();
+            let mut sess_p = prewarmed_model.new_session().unwrap();
+            let lf = full_model.prefill(&mut sess_f, &prompt).unwrap();
+            let lp = prewarmed_model.prefill(&mut sess_p, &prompt).unwrap();
+            assert_logits_and_greedy_parity(&lp, &lf, v_eff, &format!("{tag} prewarmed_prefill"));
+
+            let mut tok = argmax(&lf[15 * v_eff..16 * v_eff]);
+            for step in 0..4 {
+                let df = full_model.decode_step(&mut sess_f, tok).unwrap();
+                let dp = prewarmed_model.decode_step(&mut sess_p, tok).unwrap();
+                assert_logits_and_greedy_parity(
+                    &dp,
+                    &df,
+                    v_eff,
+                    &format!("{tag} prewarmed_decode_step{step}"),
+                );
+                tok = argmax(&df);
+            }
+            assert_eq!(total_pinned_slots(&prewarmed_model), 0);
+
+            // 3. Inject an I/O fault during prewarm and verify failing layer rolls back cleanly
+            //    with zero dangling uninitialized slots and 100% parity on subsequent forward!
+            if is_split && !force_pread {
+                let (mut fault_model, _) = Inkling2Model::open_with_options(
+                    &dir,
+                    Inkling2OpenOptions::new()
+                        .with_kv_config(kv_cfg)
+                        .with_residency_policy(ExpertResidencyPolicy::CappedBytes(cap)),
+                )
+                .unwrap();
+                fault_model
+                    .moe_stream
+                    .as_ref()
+                    .unwrap()
+                    .borrow_mut()
+                    .fault_countdown = Some(0);
+                let _ = fault_model.prewarm_expert_hotset(&loaded_profile);
+                assert_eq!(
+                    fault_model.moe_stream.as_ref().unwrap().borrow().caches[0].resident_count(),
+                    0,
+                    "failed prewarm layer 0 must roll back to 0 resident slots"
+                );
+                let mut sess_fault = fault_model.new_session().unwrap();
+                let lf2 = fault_model.prefill(&mut sess_fault, &prompt).unwrap();
+                assert_logits_and_greedy_parity(&lf2, &lf, v_eff, "post_prewarm_fault_prefill");
+            }
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn hot_global_pages_scales_with_prefix_budget_and_context() {
+        // Inkling-2-Mini Int8 global page slot = 8 visits x 32 tokens x 2112 B = 540,672 B.
+        let slot_bytes = 540_672usize;
+        let gib = 1024usize * 1024 * 1024;
+
+        // Zero budget or zero global visits -> 0 pages.
+        assert_eq!(super::compute_hot_global_pages(8, 0, slot_bytes, 4096), 0);
+        assert_eq!(
+            super::compute_hot_global_pages(0, 6 * gib, slot_bytes, 4096),
+            0
+        );
+
+        // Long context (131K = 4096 pages) with 6 GiB prefix budget -> scales up to ~5958 pages
+        // (up to `2 * base_ctx_pages = 8192` so two concurrent/branching 100K sessions stay hot).
+        let long_6g = super::compute_hot_global_pages(8, 6 * gib, slot_bytes, 4096);
+        assert!(
+            (5800..=6100).contains(&long_6g),
+            "expected ~5958 pages for 6 GiB budget, got {long_6g}"
+        );
+        let long_10g = super::compute_hot_global_pages(8, 10 * gib, slot_bytes, 4096);
+        assert_eq!(long_10g, 8192);
+
+        // Long context (131K) with 1.5 GiB prefix budget -> ~1489 extra pages (~768 MiB).
+        let long_1_5g = super::compute_hot_global_pages(8, (3 * gib) / 2, slot_bytes, 4096);
+        assert!(
+            (1400..=1600).contains(&long_1_5g),
+            "expected ~1489 pages for 1.5 GiB budget, got {long_1_5g}"
+        );
+
+        // Short context (4K = 128 pages) stays compact (clamped to base_ctx_pages = 128).
+        let short_4k = super::compute_hot_global_pages(8, (3 * gib) / 2, slot_bytes, 128);
+        assert_eq!(short_4k, 128);
+    }
+
+    #[test]
+    fn gpu_forward_tree_batched_from_gpu_tree_with_matches_cpu_tree_and_fused_compaction() {
+        use super::{
+            Inkling2GpuTreeBuffers, Inkling2GpuTreeCompaction, Inkling2GpuTreeLane,
+            Inkling2TreeCompaction,
+        };
+        use metal::kv_pool::KvFormat;
+        use metal::nn::draft_select_tree::DRAFT_SELECT_MAX_WIDTH;
+        use serde_json::json;
+
+        struct MiniWriter {
+            meta: serde_json::Map<String, serde_json::Value>,
+            payload: Vec<u8>,
+        }
+        impl MiniWriter {
+            fn new() -> Self {
+                Self {
+                    meta: serde_json::Map::new(),
+                    payload: Vec::new(),
+                }
+            }
+            fn add_bf16(&mut self, name: &str, shape: &[usize], seed: u64, scale: f32) {
+                let n: usize = shape.iter().product();
+                let start = self.payload.len();
+                let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+                for _ in 0..n {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    let u = ((s >> 40) as f32) * (1.0 / ((1u32 << 24) as f32));
+                    let v = (u * 2.0 - 1.0) * scale;
+                    let bits = ((v.to_bits().wrapping_add(0x7FFF)) >> 16) as u16;
+                    self.payload.extend_from_slice(&bits.to_le_bytes());
+                }
+                let end = self.payload.len();
+                self.meta.insert(
+                    name.to_owned(),
+                    json!({ "dtype": "BF16", "shape": shape, "data_offsets": [start, end] }),
+                );
+            }
+            fn add_f32_const(&mut self, name: &str, shape: &[usize], val: f32) {
+                let n: usize = shape.iter().product();
+                let start = self.payload.len();
+                for _ in 0..n {
+                    self.payload.extend_from_slice(&val.to_le_bytes());
+                }
+                let end = self.payload.len();
+                self.meta.insert(
+                    name.to_owned(),
+                    json!({ "dtype": "F32", "shape": shape, "data_offsets": [start, end] }),
+                );
+            }
+            fn add_norm(&mut self, name: &str, d: usize) {
+                self.add_f32_const(name, &[d], 1.0);
+            }
+            fn save(&self, path: &std::path::Path) {
+                let hdr =
+                    serde_json::to_vec(&serde_json::Value::Object(self.meta.clone())).unwrap();
+                let mut out = (hdr.len() as u64).to_le_bytes().to_vec();
+                out.extend_from_slice(&hdr);
+                out.extend_from_slice(&self.payload);
+                std::fs::write(path, out).unwrap();
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "genie-inkling2-gpu-tree-1sync-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let d = 128usize;
+        let h_q = 2usize;
+        let h_kv = 1usize;
+        let hd = 128usize;
+        let q_dim = h_q * hd;
+        let kv_dim = h_kv * hd;
+        let d_rel = 16usize;
+        let r_dim = h_q * d_rel;
+        let vocab_pad = 64usize;
+        let vocab_eff = 52usize;
+        let num_layers = 4usize;
+
+        let cfg = json!({
+            "architectures": ["Inkling2LoopForConditionalGeneration"],
+            "model_type": "inkling2_loop",
+            "eos_token_id": 51,
+            "text_config": {
+                "model_type": "inkling2_loop_text",
+                "model_max_length": 256,
+                "hidden_size": d,
+                "num_hidden_layers": num_layers,
+                "vocab_size": vocab_pad,
+                "unpadded_vocab_size": vocab_eff,
+                "num_attention_heads": h_q,
+                "num_key_value_heads": h_kv,
+                "head_dim": hd,
+                "d_rel": d_rel,
+                "rel_extent": 16,
+                "log_scaling_n_floor": 2,
+                "log_scaling_alpha": 0.12,
+                "rms_norm_eps": 1e-6,
+                "qk_l2_clip_threshold": 22.627416997969522,
+                "rel_l2_clip_threshold": 8.0,
+                "local_layer_ids": [0, 2],
+                "sconv_kernel_size": 4,
+                "final_logit_softcapping": 30.0,
+                "sliding_window_size": 16,
+                "n_layers_per_attn_res_block": 2,
+                "attn_res_normalize_values": true,
+                "n_routed_experts": 4,
+                "num_experts_per_tok": 2,
+                "intermediate_size": 64,
+                "mlp_gate_softcap": 4.0,
+                "mlp_up_softcap": 25.0,
+                "route_scale": 8.0,
+                "use_gate_bias": true,
+                "loop_config": {
+                    "core_start": 1,
+                    "core_end": 3,
+                    "num_passes": 2,
+                    "gate_rank": 16,
+                    "is_varloop": false
+                }
+            }
+        });
+        std::fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+
+        let mut sw = MiniWriter::new();
+        sw.add_bf16(
+            "model.language_model.embed_tokens.weight",
+            &[vocab_pad, d],
+            10,
+            0.3,
+        );
+        sw.add_norm("model.language_model.embed_norm.weight", d);
+        sw.add_norm("model.language_model.norm.weight", d);
+        sw.add_bf16("lm_head.weight", &[vocab_pad, d], 20, 0.3);
+        sw.add_f32_const("model.language_model.final_input.query", &[d], 0.1);
+        sw.add_f32_const("model.language_model.message_input.query", &[2, 4, d], 0.1);
+        for l in 0..num_layers {
+            let p = format!("model.language_model.layers.{l}");
+            let is_local = l == 0 || l == 2;
+            if is_local {
+                sw.add_norm(&format!("{p}.input_layernorm.weight"), d);
+                if l > 0 {
+                    sw.add_f32_const(&format!("{p}.attention_input.query"), &[d], 0.1);
+                }
+                sw.add_bf16(
+                    &format!("{p}.self_attn.k_sconv.conv1d.weight"),
+                    &[kv_dim, 4, 1],
+                    30 + l as u64,
+                    0.2,
+                );
+                sw.add_bf16(
+                    &format!("{p}.self_attn.v_sconv.conv1d.weight"),
+                    &[kv_dim, 4, 1],
+                    40 + l as u64,
+                    0.2,
+                );
+            } else {
+                sw.add_norm(&format!("{p}.q_input_layernorm.weight"), d);
+                sw.add_norm(&format!("{p}.k_input_layernorm.weight"), d);
+                sw.add_norm(&format!("{p}.v_input_layernorm.weight"), d);
+                sw.add_f32_const(&format!("{p}.attention_input.query"), &[3, d], 0.1);
+                sw.add_bf16(
+                    &format!("{p}.self_attn.k_sconv.static_weight"),
+                    &[4, kv_dim],
+                    50 + l as u64,
+                    0.2,
+                );
+                sw.add_bf16(
+                    &format!("{p}.self_attn.v_sconv.static_weight"),
+                    &[4, kv_dim],
+                    60 + l as u64,
+                    0.2,
+                );
+                sw.add_bf16(
+                    &format!("{p}.self_attn.k_sconv.weight_proj.weight"),
+                    &[4 * h_kv, d],
+                    70 + l as u64,
+                    0.2,
+                );
+                sw.add_bf16(
+                    &format!("{p}.self_attn.v_sconv.weight_proj.weight"),
+                    &[4 * h_kv, d],
+                    80 + l as u64,
+                    0.2,
+                );
+            }
+            sw.add_f32_const(&format!("{p}.mlp_input.query"), &[d], 0.1);
+            sw.add_bf16(
+                &format!("{p}.self_attn.q_proj.weight"),
+                &[q_dim, d],
+                100 + l as u64,
+                0.2,
+            );
+            sw.add_bf16(
+                &format!("{p}.self_attn.k_proj.weight"),
+                &[kv_dim, d],
+                110 + l as u64,
+                0.2,
+            );
+            sw.add_bf16(
+                &format!("{p}.self_attn.v_proj.weight"),
+                &[kv_dim, d],
+                120 + l as u64,
+                0.2,
+            );
+            sw.add_bf16(
+                &format!("{p}.self_attn.r_proj.weight"),
+                &[r_dim, d],
+                130 + l as u64,
+                0.2,
+            );
+            sw.add_bf16(
+                &format!("{p}.self_attn.sink_proj.weight"),
+                &[h_q, d],
+                140 + l as u64,
+                0.2,
+            );
+            sw.add_bf16(
+                &format!("{p}.self_attn.gate_proj.weight"),
+                &[q_dim, d],
+                150 + l as u64,
+                0.2,
+            );
+            sw.add_bf16(
+                &format!("{p}.self_attn.o_proj.weight"),
+                &[d, q_dim],
+                160 + l as u64,
+                0.2,
+            );
+            sw.add_f32_const(&format!("{p}.self_attn.q_l2_clip.scale"), &[q_dim], 1.0);
+            sw.add_f32_const(&format!("{p}.self_attn.rel_l2_clip.scale"), &[r_dim], 1.0);
+            sw.add_bf16(
+                &format!("{p}.self_attn.rel_logits_proj.proj"),
+                &[d_rel, 16],
+                170 + l as u64,
+                0.2,
+            );
+            sw.add_bf16(
+                &format!("{p}.post_attention_convolution.conv1d.weight"),
+                &[d, 4, 1],
+                180 + l as u64,
+                0.2,
+            );
+            sw.add_bf16(
+                &format!("{p}.post_mlp_convolution.conv1d.weight"),
+                &[d, 4, 1],
+                190 + l as u64,
+                0.2,
+            );
+            sw.add_norm(&format!("{p}.post_attention_layernorm.weight"), d);
+            sw.add_bf16(
+                &format!("{p}.mlp.gate.weight"),
+                &[4, d],
+                200 + l as u64,
+                0.2,
+            );
+            sw.add_f32_const(&format!("{p}.mlp.gate.e_score_correction_bias"), &[4], 0.0);
+            sw.add_bf16(
+                &format!("{p}.mlp.experts.gate_up_proj.weight"),
+                &[4, 128, d],
+                210 + l as u64,
+                0.2,
+            );
+            sw.add_bf16(
+                &format!("{p}.mlp.experts.down_proj.weight"),
+                &[4, d, 64],
+                220 + l as u64,
+                0.2,
+            );
+            if (1..3).contains(&l) {
+                for role in [
+                    "q_message_gate",
+                    "k_message_gate",
+                    "v_message_gate",
+                    "mlp_message_gate",
+                ] {
+                    sw.add_bf16(
+                        &format!("{p}.{role}.down_proj.weight"),
+                        &[16, 2 * d],
+                        230 + l as u64,
+                        0.2,
+                    );
+                    sw.add_bf16(
+                        &format!("{p}.{role}.forget_gate_proj.weight"),
+                        &[d, 16],
+                        240 + l as u64,
+                        0.2,
+                    );
+                    sw.add_bf16(
+                        &format!("{p}.{role}.message_gate_proj.weight"),
+                        &[d, 16],
+                        250 + l as u64,
+                        0.2,
+                    );
+                }
+            }
+        }
+        sw.save(&dir.join("model.safetensors"));
+
+        let kv_cfg = Inkling2KvConfig {
+            kv_format: KvFormat::Int8,
+            page_size: 32,
+            context_limit: 128,
+            max_concurrency: 4,
+            global_pages: Some(32),
+            local_pages: Some(32),
+            prefix_hot_bytes: 0,
+        };
+        let Ok((mut model, _)) = Inkling2Model::open_with_options(
+            &dir,
+            Inkling2OpenOptions::new().with_kv_config(kv_cfg),
+        ) else {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        if !model.device().supports_pack_relpos_gpu_tree_inputs() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        model.configure_capture(&[0, 3, 6], 64).unwrap();
+
+        let mut ref_s0 = model.new_session_with_spec_capacity(36).unwrap();
+        let mut ref_s1 = model.new_session_with_spec_capacity(36).unwrap();
+        let mut gpu_s0 = model.new_session_with_spec_capacity(36).unwrap();
+        let mut gpu_s1 = model.new_session_with_spec_capacity(36).unwrap();
+        assert!(gpu_s0.has_sconv_arena() && gpu_s1.has_sconv_arena());
+
+        let p0 = [1u32, 2, 3, 4, 5, 6];
+        let p1 = [10u32, 11, 12, 13, 14, 15, 16, 17];
+        let _ = model.prefill(&mut ref_s0, &p0).unwrap();
+        let _ = model.prefill(&mut ref_s1, &p1).unwrap();
+        let _ = model.prefill(&mut gpu_s0, &p0).unwrap();
+        let _ = model.prefill(&mut gpu_s1, &p1).unwrap();
+
+        // Round 1: identical 2-lane branching verify followed by NON-CONTIGUOUS acceptances
+        // (`[0, 3, 5]` on lane 0, `[0, 2, 4]` on lane 1).
+        let r1_toks0 = [7u32, 8, 9, 10, 11, 12, 13];
+        let r1_par0 = [-1i32, 0, 1, 0, 3, 3, 1];
+        let r1_toks1 = [18u32, 19, 20, 21, 22, 23];
+        let r1_par1 = [-1i32, 0, 0, 1, 2, 2];
+
+        let ref_snap0 = ref_s0.snapshot_for_draft(r1_toks0.len());
+        let ref_snap1 = ref_s1.snapshot_for_draft(r1_toks1.len());
+        model
+            .forward_trees_with(
+                &mut [
+                    Inkling2TreeLane {
+                        session: &mut ref_s0,
+                        tokens: &r1_toks0,
+                        parent: &r1_par0,
+                    },
+                    Inkling2TreeLane {
+                        session: &mut ref_s1,
+                        tokens: &r1_toks1,
+                        parent: &r1_par1,
+                    },
+                ],
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        let gpu_snap0 = gpu_s0.snapshot_for_draft(r1_toks0.len());
+        let gpu_snap1 = gpu_s1.snapshot_for_draft(r1_toks1.len());
+        model
+            .forward_trees_with(
+                &mut [
+                    Inkling2TreeLane {
+                        session: &mut gpu_s0,
+                        tokens: &r1_toks0,
+                        parent: &r1_par0,
+                    },
+                    Inkling2TreeLane {
+                        session: &mut gpu_s1,
+                        tokens: &r1_toks1,
+                        parent: &r1_par1,
+                    },
+                ],
+                |_, _| Ok(()),
+            )
+            .unwrap();
+
+        let acc0 = [0usize, 3, 5];
+        let acc1 = [0usize, 2, 4];
+
+        // Reference path: explicit compact_accepted_trees + forward_trees_with (2 syncs).
+        model
+            .compact_accepted_trees(&mut [
+                Inkling2TreeCompaction {
+                    session: &mut ref_s0,
+                    snapshot: &ref_snap0,
+                    accepted_rows: &acc0,
+                    capture_row_offset: 0,
+                },
+                Inkling2TreeCompaction {
+                    session: &mut ref_s1,
+                    snapshot: &ref_snap1,
+                    accepted_rows: &acc1,
+                    capture_row_offset: r1_toks0.len(),
+                },
+            ])
+            .unwrap();
+
+        let r2_toks0 = [20u32, 21, 22, 23, 24]; // actual_w = 5 (< fixed_w = 16!)
+        let r2_par0 = [-1i32, 0, 1, 0, 3];
+        let r2_toks1 = [30u32, 31, 32, 33, 34, 35, 36]; // actual_w = 7 (< fixed_w = 12!)
+        let r2_par1 = [-1i32, 0, 1, 2, 0, 4, 1];
+        model
+            .forward_trees_with(
+                &mut [
+                    Inkling2TreeLane {
+                        session: &mut ref_s0,
+                        tokens: &r2_toks0,
+                        parent: &r2_par0,
+                    },
+                    Inkling2TreeLane {
+                        session: &mut ref_s1,
+                        tokens: &r2_toks1,
+                        parent: &r2_par1,
+                    },
+                ],
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        let ref_logits = model
+            .logits_buffer_rows(r2_toks0.len() + r2_toks1.len())
+            .unwrap()
+            .read_f32()
+            .unwrap();
+
+        // 1-sync path: fused compaction + before_verify + padded GPU tree (fixed_w = 16, 12) in ONE CB!
+        let mut vt = [0u32; 2 * DRAFT_SELECT_MAX_WIDTH];
+        let mut vp = [-1i32; 2 * DRAFT_SELECT_MAX_WIDTH];
+        let mut vd = [0u32; 2 * DRAFT_SELECT_MAX_WIDTH];
+        let mut vm = [0u32; 2 * DRAFT_SELECT_MAX_WIDTH];
+        let vw = [r2_toks0.len() as u32, r2_toks1.len() as u32];
+        for (li, &(toks, pars)) in [(&r2_toks0[..], &r2_par0[..]), (&r2_toks1[..], &r2_par1[..])]
+            .iter()
+            .enumerate()
+        {
+            let mut dep = vec![0u32; toks.len()];
+            let mut msk = vec![0u32; toks.len()];
+            msk[0] = 1;
+            for r in 1..toks.len() {
+                let p = pars[r] as usize;
+                dep[r] = dep[p] + 1;
+                msk[r] = msk[p] | (1u32 << r);
+            }
+            for r in 0..toks.len() {
+                let idx = li * DRAFT_SELECT_MAX_WIDTH + r;
+                vt[idx] = toks[r];
+                vp[idx] = pars[r];
+                vd[idx] = dep[r];
+                vm[idx] = msk[r];
+            }
+        }
+        let dev = model.device();
+        let mut vt_buf = dev.buffer(vt.len() * 4).unwrap();
+        let mut vp_buf = dev.buffer(vp.len() * 4).unwrap();
+        let mut vd_buf = dev.buffer(vd.len() * 4).unwrap();
+        let mut vm_buf = dev.buffer(vm.len() * 4).unwrap();
+        let mut vw_buf = dev.buffer(vw.len() * 4).unwrap();
+        vt_buf.write_u32(&vt).unwrap();
+        let vp_u32: Vec<u32> = vp.iter().map(|&x| x as u32).collect();
+        vp_buf.write_u32(&vp_u32).unwrap();
+        vd_buf.write_u32(&vd).unwrap();
+        vm_buf.write_u32(&vm).unwrap();
+        vw_buf.write_u32(&vw).unwrap();
+
+        let mut gpu_exact_s0 = model.new_session_with_spec_capacity(36).unwrap();
+        let mut gpu_exact_s1 = model.new_session_with_spec_capacity(36).unwrap();
+        let _ = model.prefill(&mut gpu_exact_s0, &p0).unwrap();
+        let _ = model.prefill(&mut gpu_exact_s1, &p1).unwrap();
+        let gpu_exact_snap0 = gpu_exact_s0.snapshot_for_draft(r1_toks0.len());
+        let gpu_exact_snap1 = gpu_exact_s1.snapshot_for_draft(r1_toks1.len());
+        model
+            .forward_trees_with(
+                &mut [
+                    Inkling2TreeLane {
+                        session: &mut gpu_exact_s0,
+                        tokens: &r1_toks0,
+                        parent: &r1_par0,
+                    },
+                    Inkling2TreeLane {
+                        session: &mut gpu_exact_s1,
+                        tokens: &r1_toks1,
+                        parent: &r1_par1,
+                    },
+                ],
+                |_, _| Ok(()),
+            )
+            .unwrap();
+
+        let exact_snaps = model
+            .forward_tree_batched_from_gpu_tree_with(
+                &mut [
+                    Inkling2GpuTreeLane {
+                        session: &mut gpu_exact_s0,
+                        width: r2_toks0.len(),
+                        pending_compaction: Some(Inkling2GpuTreeCompaction {
+                            snapshot: &gpu_exact_snap0,
+                            accepted_rows: &acc0,
+                            capture_row_offset: 0,
+                        }),
+                    },
+                    Inkling2GpuTreeLane {
+                        session: &mut gpu_exact_s1,
+                        width: r2_toks1.len(),
+                        pending_compaction: Some(Inkling2GpuTreeCompaction {
+                            snapshot: &gpu_exact_snap1,
+                            accepted_rows: &acc1,
+                            capture_row_offset: r1_toks0.len(),
+                        }),
+                    },
+                ],
+                Inkling2GpuTreeBuffers {
+                    verify_tokens: &vt_buf,
+                    verify_parent: &vp_buf,
+                    verify_depths: &vd_buf,
+                    verify_anc_masks: &vm_buf,
+                    verify_width: &vw_buf,
+                },
+                |_enc, _vocab, _cap| Ok(()),
+                |_enc, _logits| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(exact_snaps[0].seq_len(), p0.len() + acc0.len());
+        assert_eq!(exact_snaps[1].seq_len(), p1.len() + acc1.len());
+        let exact_logits = model
+            .logits_buffer_rows(r2_toks0.len() + r2_toks1.len())
+            .unwrap()
+            .read_f32()
+            .unwrap();
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b.iter())
+                .fold(0.0f32, |m, (&x, &y)| m.max((x - y).abs()))
+        };
+        let exact_diff = max_diff(&ref_logits, &exact_logits);
+        assert_eq!(
+            exact_diff, 0.0,
+            "same-width 1-sync fused compaction + GPU tree forward must be bit-identical to 2-sync CPU tree (diff={exact_diff:.6})"
+        );
+
+        let fixed_w0 = 16usize;
+        let fixed_w1 = 12usize;
+        let mut before_called = false;
+        let mut after_called = false;
+        let gpu_snaps = model
+            .forward_tree_batched_from_gpu_tree_with(
+                &mut [
+                    Inkling2GpuTreeLane {
+                        session: &mut gpu_s0,
+                        width: fixed_w0,
+                        pending_compaction: Some(Inkling2GpuTreeCompaction {
+                            snapshot: &gpu_snap0,
+                            accepted_rows: &acc0,
+                            capture_row_offset: 0,
+                        }),
+                    },
+                    Inkling2GpuTreeLane {
+                        session: &mut gpu_s1,
+                        width: fixed_w1,
+                        pending_compaction: Some(Inkling2GpuTreeCompaction {
+                            snapshot: &gpu_snap1,
+                            accepted_rows: &acc1,
+                            capture_row_offset: r1_toks0.len(),
+                        }),
+                    },
+                ],
+                Inkling2GpuTreeBuffers {
+                    verify_tokens: &vt_buf,
+                    verify_parent: &vp_buf,
+                    verify_depths: &vd_buf,
+                    verify_anc_masks: &vm_buf,
+                    verify_width: &vw_buf,
+                },
+                |_enc, _vocab, cap| {
+                    before_called = true;
+                    assert!(cap.is_some());
+                    Ok(())
+                },
+                |_enc, logits| {
+                    after_called = true;
+                    assert!(logits.len() >= (fixed_w0 + fixed_w1) * vocab_eff * 4);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(before_called && after_called);
+        assert_eq!(gpu_snaps[0].seq_len(), p0.len() + acc0.len());
+        assert_eq!(gpu_snaps[1].seq_len(), p1.len() + acc1.len());
+        assert_eq!(gpu_s0.seq_len(), p0.len() + acc0.len() + fixed_w0);
+        assert_eq!(gpu_s1.seq_len(), p1.len() + acc1.len() + fixed_w1);
+
+        let gpu_logits = model
+            .logits_buffer_rows(fixed_w0 + fixed_w1)
+            .unwrap()
+            .read_f32()
+            .unwrap();
+
+        let d0 = max_diff(
+            &ref_logits[..r2_toks0.len() * vocab_eff],
+            &gpu_logits[..r2_toks0.len() * vocab_eff],
+        );
+        let d1 = max_diff(
+            &ref_logits[r2_toks0.len() * vocab_eff..(r2_toks0.len() + r2_toks1.len()) * vocab_eff],
+            &gpu_logits[fixed_w0 * vocab_eff..(fixed_w0 + r2_toks1.len()) * vocab_eff],
+        );
+        // Padded batch (`total_rows = 28`) routes across the `M <= 16` -> `M > 16` BF16 TensorOps
+        // tile boundary relative to `total_rows = 12`; verify tight FP16/BF16 tolerance + exact argmax.
+        assert!(
+            d0 <= 2.5e-2 && d1 <= 2.5e-2,
+            "padded 1-sync GPU tree logits drifted from 2-sync CPU tree (d0={d0:.6}, d1={d1:.6})"
+        );
+        let argmax = |row: &[f32]| -> usize {
+            row.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map_or(0, |(idx, _)| idx)
+        };
+        for r in 0..r2_toks0.len() {
+            assert_eq!(
+                argmax(&ref_logits[r * vocab_eff..(r + 1) * vocab_eff]),
+                argmax(&gpu_logits[r * vocab_eff..(r + 1) * vocab_eff]),
+                "lane 0 padded row {r} argmax mismatch"
+            );
+        }
+        for r in 0..r2_toks1.len() {
+            let ref_off = (r2_toks0.len() + r) * vocab_eff;
+            let gpu_off = (fixed_w0 + r) * vocab_eff;
+            assert_eq!(
+                argmax(&ref_logits[ref_off..ref_off + vocab_eff]),
+                argmax(&gpu_logits[gpu_off..gpu_off + vocab_eff]),
+                "lane 1 padded row {r} argmax mismatch"
+            );
+        }
+
+        // Rewind padded tails back to accepted prefix and verify next-token decode parity!
+        ref_s0
+            .rewind_keep(&ref_s0.snapshot_for_draft(0), 0)
+            .unwrap();
+        gpu_s0.rewind_keep(&gpu_snaps[0], r2_toks0.len()).unwrap();
+        gpu_s1.rewind_keep(&gpu_snaps[1], r2_toks1.len()).unwrap();
+        assert_eq!(gpu_s0.seq_len(), ref_s0.seq_len());
+        assert_eq!(gpu_s1.seq_len(), ref_s1.seq_len());
+        let next_ref = model.decode_step(&mut ref_s0, 42).unwrap();
+        let next_gpu = model.decode_step(&mut gpu_s0, 42).unwrap();
+        let d_next = max_diff(&next_ref, &next_gpu);
+        assert!(
+            d_next <= 2.5e-2,
+            "post-rewind decode drifted after 1-sync fused compaction (d_next={d_next:.6})"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod attribution_bench {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use metal::attribution::{self, ForwardKind, Instrument, Setting, Split};
+    use metal::kv_pool::{KvFormat, KvPoolLayout};
+    use metal::nn::loop_ops::required_loop_ops_kernels;
+    use metal::nn::{ActivationFormat, Buffer, Device, Encoder, GpuError};
+
+    use super::{
+        Inkling2BatchLane, Inkling2GpuSession, Inkling2KvConfig, Inkling2Model,
+        Inkling2OpenOptions, Inkling2TreeLane, InklingTokenInput, LaneExecSpec, LogitMode,
+    };
+
+    fn has_metal_device() -> bool {
+        let req = required_loop_ops_kernels();
+        Device::open(&req).is_ok()
+    }
+
+    fn build_realistic_int8_page(layout: KvPoolLayout, seed: u64) -> Vec<u8> {
+        let mut page = vec![0u8; layout.slot_bytes()];
+        let kv_dim = layout.kv_heads * layout.head_dim;
+        let mut state = seed | 1;
+        let mut next_u32 = || -> u32 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u32
+        };
+        for layer in 0..layout.num_attn_layers {
+            let k_off = layout.k_offset(layer) as usize;
+            let k_sc_off = layout.k_scale_offset(layer) as usize;
+            let v_off = layout.v_offset(layer) as usize;
+            let v_sc_off = layout.v_scale_offset(layer) as usize;
+            for in_pg in 0..layout.page_size {
+                for kvh in 0..layout.kv_heads {
+                    let ks = 0.005f32 + ((next_u32() & 0xFF) as f32) * (0.006f32 / 255.0f32);
+                    let vs = 0.006f32 + ((next_u32() & 0xFF) as f32) * (0.007f32 / 255.0f32);
+                    let sc_idx = (in_pg * layout.kv_heads + kvh) * 4;
+                    page[k_sc_off + sc_idx..k_sc_off + sc_idx + 4]
+                        .copy_from_slice(&ks.to_le_bytes());
+                    page[v_sc_off + sc_idx..v_sc_off + sc_idx + 4]
+                        .copy_from_slice(&vs.to_le_bytes());
+                    let elem_base = in_pg * kv_dim + kvh * layout.head_dim;
+                    for d in 0..layout.head_dim {
+                        let r = next_u32();
+                        let kc = (((r & 0xFF) as i32) - 128).clamp(-120, 120) as i8;
+                        let vc = ((((r >> 8) & 0xFF) as i32) - 128).clamp(-120, 120) as i8;
+                        page[k_off + elem_base + d] = kc as u8;
+                        page[v_off + elem_base + d] = vc as u8;
+                    }
+                }
+            }
+        }
+        page
+    }
+
+    fn seed_session_at_kv_len(
+        model: &Inkling2Model,
+        session: &mut Inkling2GpuSession,
+        target_seq_len: usize,
+        global_page_template: &[u8],
+        local_page_template: &[u8],
+    ) {
+        session.global_kv.truncate_to_position(target_seq_len);
+        if target_seq_len > 0 && model.num_global_visits > 0 {
+            let prev_pages = session.global_kv.pages.len();
+            session
+                .global_kv
+                .ensure_for_write_slot(&model.device, 0, target_seq_len, 0)
+                .unwrap();
+            for p in prev_pages..session.global_kv.pages.len() {
+                session.global_kv.pages[p]
+                    .write_bytes(global_page_template)
+                    .unwrap();
+            }
+            session
+                .global_kv
+                .sync_page_table_slot(&model.device, 1)
+                .unwrap();
+        }
+
+        session.local_kv.reset();
+        if target_seq_len > 0 && model.num_local_visits > 0 {
+            let retain = session.local_kv.retain_tokens;
+            let min_live = target_seq_len.saturating_sub(retain);
+            let base_page = min_live / session.local_kv.pool.layout().page_size;
+            session.local_kv.base_page = base_page;
+            session.local_kv.slot_ids.resize(base_page, 0);
+            session.local_kv.mark_dirty();
+            let live_start = base_page * session.local_kv.pool.layout().page_size;
+            let live_rows = target_seq_len - live_start;
+            session
+                .local_kv
+                .ensure_for_write_slot(&model.device, live_start, live_rows, 0)
+                .unwrap();
+            for p in &session.local_kv.pages {
+                p.write_bytes(local_page_template).unwrap();
+            }
+            session
+                .local_kv
+                .sync_page_table_slot(&model.device, 1)
+                .unwrap();
+        }
+
+        session.seq_len = target_seq_len;
+        for visit in &mut session.visits {
+            visit.k_sconv_meta.step_count = target_seq_len;
+            visit.v_sconv_meta.step_count = target_seq_len;
+            visit.attn_sconv_meta.step_count = target_seq_len;
+            visit.mlp_sconv_meta.step_count = target_seq_len;
+        }
+    }
+
+    fn rewind_seeded_session(
+        model: &Inkling2Model,
+        session: &mut Inkling2GpuSession,
+        target_seq_len: usize,
+    ) {
+        session.global_kv.truncate_to_position(target_seq_len);
+        session
+            .global_kv
+            .sync_page_table_slot(&model.device, 0)
+            .unwrap();
+        session
+            .global_kv
+            .sync_page_table_slot(&model.device, 1)
+            .unwrap();
+        session.local_kv.truncate_to_position(target_seq_len);
+        session
+            .local_kv
+            .sync_page_table_slot(&model.device, 0)
+            .unwrap();
+        session
+            .local_kv
+            .sync_page_table_slot(&model.device, 1)
+            .unwrap();
+        session.seq_len = target_seq_len;
+        for visit in &mut session.visits {
+            visit.k_sconv_meta.step_count = target_seq_len;
+            visit.v_sconv_meta.step_count = target_seq_len;
+            visit.attn_sconv_meta.step_count = target_seq_len;
+            visit.mlp_sconv_meta.step_count = target_seq_len;
+        }
+    }
+
+    #[test]
+    #[ignore = "requires local Inkling-2-Mini checkpoint and Apple10 GPU slot"]
+    fn bench_inkling2_mini_verify_and_delta_prefill_attribution() {
+        let model_dir = std::env::var_os("GENIE_INKLING2_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let home = std::env::var("HOME").unwrap_or_default();
+                PathBuf::from(home)
+                    .join(".cache/genie/models/gpustack/Inkling-2-Mini-MLX-4bit-dynamic")
+            });
+        if !model_dir.exists() || !has_metal_device() {
+            eprintln!("skipping: model_dir or Metal device unavailable");
+            return;
+        }
+
+        let kv_cfg = Inkling2KvConfig {
+            kv_format: KvFormat::Int8,
+            page_size: 32,
+            context_limit: 81_920,
+            max_concurrency: 2,
+            global_pages: Some(5_200),
+            local_pages: Some(256),
+            prefix_hot_bytes: 0,
+        };
+        let t_open = std::time::Instant::now();
+        let (mut model, _) = Inkling2Model::open_with_options(
+            model_dir,
+            Inkling2OpenOptions::new().with_kv_config(kv_cfg),
+        )
+        .expect("open Inkling-2-Mini-MLX-4bit-dynamic");
+        model.set_activation_format(ActivationFormat::Bf16);
+        model
+            .configure_capture(&[5, 23, 41, 48], 2_112)
+            .expect("configure capture");
+        eprintln!(
+            "[OPEN] Inkling-2-Mini opened in {:.2}s (streamed={})",
+            t_open.elapsed().as_secs_f64(),
+            model.is_expert_streamed()
+        );
+
+        let global_tpl = build_realistic_int8_page(model.global_kv_pool.layout(), 0xA11CE);
+        let local_tpl = build_realistic_int8_page(model.local_kv_pool.layout(), 0xB0B55);
+
+        let mut sess0 = model.new_session_with_spec_capacity(16).unwrap();
+        let mut sess1 = model.new_session_with_spec_capacity(16).unwrap();
+
+        let make_branching_parent = |w: usize| -> Vec<i32> {
+            let mut p = Vec::with_capacity(w);
+            p.push(-1);
+            for i in 1..w {
+                let parent = if i <= 3 {
+                    (i - 1) as i32
+                } else {
+                    ((i - 1) / 2) as i32
+                };
+                p.push(parent);
+            }
+            p
+        };
+        let make_tokens = |n: usize, seed: usize| -> Vec<u32> {
+            (0..n)
+                .map(|i| ((i * 131 + seed + 17) % 50_000) as u32)
+                .collect()
+        };
+
+        let print_attribution =
+            |label: &str,
+             prod_walls_ms: &mut [f64],
+             unsplit: &metal::attribution::Attribution,
+             ksplit: &metal::attribution::Attribution| {
+                prod_walls_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let med_wall = prod_walls_ms[prod_walls_ms.len() / 2];
+                let min_wall = prod_walls_ms[0];
+                let total_disps: usize = ksplit.kernel_dispatches.values().sum();
+                eprintln!(
+                "\n=== {label} ===\n  prod_wall min/med: {min_wall:.2} / {med_wall:.2} ms | unsplit_gpu: {:.2} ms (span {:.2} ms, encode {:.2} ms, cbs {}) | split_gpu_sum: {:.2} ms ({total_disps} dispatches)",
+                unsplit.gpu_seconds * 1e3,
+                unsplit.device_span_seconds * 1e3,
+                unsplit.encode_seconds * 1e3,
+                unsplit.command_buffers,
+                ksplit.gpu_seconds * 1e3,
+            );
+                for (fam, secs) in &ksplit.family_gpu_seconds {
+                    let d = ksplit.family_dispatches.get(fam).copied().unwrap_or(0);
+                    eprintln!(
+                        "  [family] {fam:<14}: {:>7.2} ms ({d:>4} disps)",
+                        secs * 1e3
+                    );
+                }
+                let mut klist: Vec<(&String, &f64)> = ksplit.kernel_gpu_seconds.iter().collect();
+                klist.sort_by(|a, b| b.1.partial_cmp(a.1).unwrap());
+                for (kname, &secs) in klist.into_iter().take(18) {
+                    let d = ksplit.kernel_dispatches.get(kname).copied().unwrap_or(0);
+                    let pct = if ksplit.gpu_seconds > 0.0 {
+                        100.0 * secs / ksplit.gpu_seconds
+                    } else {
+                        0.0
+                    };
+                    eprintln!(
+                        "    {kname:<52} {:>7.3} ms ({pct:>5.1}%, {d:>4}x, {:>6.1} us/disp)",
+                        secs * 1e3,
+                        secs * 1e6 / (d.max(1) as f64)
+                    );
+                }
+            };
+
+        let bench_tree = |model: &mut Inkling2Model,
+                          sess0: &mut Inkling2GpuSession,
+                          sess1: &mut Inkling2GpuSession,
+                          label: &str,
+                          kv_len: usize,
+                          widths: &[usize],
+                          warmup: usize,
+                          iters: usize| {
+            seed_session_at_kv_len(model, sess0, kv_len, &global_tpl, &local_tpl);
+            if widths.len() == 2 {
+                seed_session_at_kv_len(model, sess1, kv_len, &global_tpl, &local_tpl);
+            }
+            let toks0 = make_tokens(widths[0], 11);
+            let par0 = make_branching_parent(widths[0]);
+            let toks1 = widths
+                .get(1)
+                .map(|&w| make_tokens(w, 29))
+                .unwrap_or_default();
+            let par1 = widths
+                .get(1)
+                .map(|&w| make_branching_parent(w))
+                .unwrap_or_default();
+            let total_rows: usize = widths.iter().sum();
+
+            let run_once = |model: &mut Inkling2Model,
+                            s0: &mut Inkling2GpuSession,
+                            s1: &mut Inkling2GpuSession| {
+                rewind_seeded_session(model, s0, kv_len);
+                if widths.len() == 2 {
+                    rewind_seeded_session(model, s1, kv_len);
+                    let mut lanes = [
+                        Inkling2TreeLane {
+                            session: s0,
+                            tokens: &toks0,
+                            parent: &par0,
+                        },
+                        Inkling2TreeLane {
+                            session: s1,
+                            tokens: &toks1,
+                            parent: &par1,
+                        },
+                    ];
+                    model.forward_trees_with(&mut lanes, |_, _| Ok(())).unwrap();
+                } else {
+                    let mut lanes = [Inkling2TreeLane {
+                        session: s0,
+                        tokens: &toks0,
+                        parent: &par0,
+                    }];
+                    model.forward_trees_with(&mut lanes, |_, _| Ok(())).unwrap();
+                }
+            };
+
+            for _ in 0..warmup {
+                run_once(model, sess0, sess1);
+            }
+            let mut walls = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                rewind_seeded_session(model, sess0, kv_len);
+                if widths.len() == 2 {
+                    rewind_seeded_session(model, sess1, kv_len);
+                }
+                let t0 = std::time::Instant::now();
+                if widths.len() == 2 {
+                    let mut lanes = [
+                        Inkling2TreeLane {
+                            session: &mut *sess0,
+                            tokens: &toks0,
+                            parent: &par0,
+                        },
+                        Inkling2TreeLane {
+                            session: &mut *sess1,
+                            tokens: &toks1,
+                            parent: &par1,
+                        },
+                    ];
+                    model.forward_trees_with(&mut lanes, |_, _| Ok(())).unwrap();
+                } else {
+                    let mut lanes = [Inkling2TreeLane {
+                        session: &mut *sess0,
+                        tokens: &toks0,
+                        parent: &par0,
+                    }];
+                    model.forward_trees_with(&mut lanes, |_, _| Ok(())).unwrap();
+                }
+                walls.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+
+            let inst_off = Arc::new(Instrument::new());
+            inst_off.label(ForwardKind::DecodeStep, total_rows);
+            attribution::with_setting(
+                Setting {
+                    instrument: inst_off.clone(),
+                    split: Split::Off,
+                    wait_each: false,
+                },
+                || run_once(model, sess0, sess1),
+            );
+            let unsplit = inst_off.take_forwards().pop().expect("unsplit record");
+
+            let inst_k = Arc::new(Instrument::new());
+            inst_k.label(ForwardKind::DecodeStep, total_rows);
+            attribution::with_setting(
+                Setting {
+                    instrument: inst_k.clone(),
+                    split: Split::Kernel,
+                    wait_each: false,
+                },
+                || run_once(model, sess0, sess1),
+            );
+            let ksplit = inst_k.take_forwards().pop().expect("ksplit record");
+            print_attribution(label, &mut walls, &unsplit, &ksplit);
+        };
+
+        let bench_prefill = |model: &mut Inkling2Model,
+                             sess0: &mut Inkling2GpuSession,
+                             label: &str,
+                             kv_len: usize,
+                             num_queries: usize,
+                             logit_mode: LogitMode,
+                             warmup: usize,
+                             iters: usize| {
+            seed_session_at_kv_len(model, sess0, kv_len, &global_tpl, &local_tpl);
+            let toks = make_tokens(num_queries, 73);
+            let logit_rows = match logit_mode {
+                LogitMode::None => 0,
+                LogitMode::AllRows => num_queries,
+                LogitMode::LastRowPerLane => 1,
+                LogitMode::LastKPerLane(k) => k,
+            };
+
+            let run_sync_prefill = |model: &mut Inkling2Model, s0: &mut Inkling2GpuSession| {
+                rewind_seeded_session(model, s0, kv_len);
+                model
+                    .ensure_workspace_capacity(num_queries, logit_rows)
+                    .unwrap();
+                model
+                    .ensure_session_kv_for_write_at_slot(s0, kv_len, num_queries, 0)
+                    .unwrap();
+                model
+                    .workspace
+                    .token_ids_slot_mut(0)
+                    .write_u32(&toks)
+                    .unwrap();
+                let _guard = model.device.active_work_guard();
+                let specs = [LaneExecSpec {
+                    session: s0,
+                    row_offset: 0,
+                    rows: num_queries,
+                    start_pos: kv_len,
+                    page_table_slot: 0,
+                }];
+                let mut enc = model.device.encode().unwrap();
+                model
+                    .encode_forward_graph(
+                        &mut enc,
+                        &specs,
+                        InklingTokenInput::WorkspaceSlot(0),
+                        &[],
+                        num_queries,
+                        logit_mode,
+                        None,
+                        false,
+                    )
+                    .unwrap();
+                enc.finish().unwrap();
+                s0.seq_len += num_queries;
+            };
+
+            for _ in 0..warmup {
+                run_sync_prefill(model, sess0);
+            }
+            let mut walls = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                rewind_seeded_session(model, sess0, kv_len);
+                let t0 = std::time::Instant::now();
+                let mut single = [Inkling2BatchLane {
+                    session: &mut *sess0,
+                    tokens: &toks,
+                }];
+                model
+                    .run_lanes_internal::<fn(&Encoder<'_>, &Buffer) -> Result<(), GpuError>>(
+                        &mut single,
+                        &[],
+                        logit_mode,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                walls.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+
+            let inst_off = Arc::new(Instrument::new());
+            inst_off.label(ForwardKind::PrefillBlock, num_queries);
+            attribution::with_setting(
+                Setting {
+                    instrument: inst_off.clone(),
+                    split: Split::Off,
+                    wait_each: false,
+                },
+                || run_sync_prefill(model, sess0),
+            );
+            let unsplit = inst_off.take_forwards().pop().expect("unsplit prefill");
+
+            let inst_k = Arc::new(Instrument::new());
+            inst_k.label(ForwardKind::PrefillBlock, num_queries);
+            attribution::with_setting(
+                Setting {
+                    instrument: inst_k.clone(),
+                    split: Split::Kernel,
+                    wait_each: false,
+                },
+                || run_sync_prefill(model, sess0),
+            );
+            let ksplit = inst_k.take_forwards().pop().expect("ksplit prefill");
+            print_attribution(label, &mut walls, &unsplit, &ksplit);
+        };
+
+        // 1. Short-KV Verify (`kv_len = 512`):
+        bench_tree(
+            &mut model,
+            &mut sess0,
+            &mut sess1,
+            "VERIFY 1x8 tree @ KV=512",
+            512,
+            &[8],
+            3,
+            5,
+        );
+        bench_tree(
+            &mut model,
+            &mut sess0,
+            &mut sess1,
+            "VERIFY 1x9 tree @ KV=512",
+            512,
+            &[9],
+            2,
+            5,
+        );
+        bench_tree(
+            &mut model,
+            &mut sess0,
+            &mut sess1,
+            "VERIFY 1x16 tree @ KV=512",
+            512,
+            &[16],
+            3,
+            5,
+        );
+        bench_prefill(
+            &mut model,
+            &mut sess0,
+            "VERIFY 1x16 linear @ KV=512",
+            512,
+            16,
+            LogitMode::AllRows,
+            2,
+            5,
+        );
+        bench_tree(
+            &mut model,
+            &mut sess0,
+            &mut sess1,
+            "VERIFY 2x16 tree @ KV=512",
+            512,
+            &[16, 16],
+            3,
+            5,
+        );
+
+        // 2. Long-KV Verify (`kv_len = 75,000`):
+        bench_tree(
+            &mut model,
+            &mut sess0,
+            &mut sess1,
+            "VERIFY 1x8 tree @ KV=75000",
+            75_000,
+            &[8],
+            2,
+            5,
+        );
+        bench_tree(
+            &mut model,
+            &mut sess0,
+            &mut sess1,
+            "VERIFY 1x16 tree @ KV=75000",
+            75_000,
+            &[16],
+            3,
+            5,
+        );
+        bench_tree(
+            &mut model,
+            &mut sess0,
+            &mut sess1,
+            "VERIFY 2x16 tree @ KV=75000",
+            75_000,
+            &[16, 16],
+            2,
+            4,
+        );
+
+        // 3. Target A — Long-KV Delta-Prefill (`LogitMode::LastRowPerLane`, capture disabled):
+        if let Some(cap) = model.capture.as_mut() {
+            cap.enabled = false;
+        }
+        bench_prefill(
+            &mut model,
+            &mut sess0,
+            "DELTA-PREFILL Q=32 @ KV=71000",
+            71_000,
+            32,
+            LogitMode::LastRowPerLane,
+            2,
+            4,
+        );
+        bench_prefill(
+            &mut model,
+            &mut sess0,
+            "DELTA-PREFILL Q=145 @ KV=71000",
+            71_000,
+            145,
+            LogitMode::LastRowPerLane,
+            2,
+            4,
+        );
+        bench_prefill(
+            &mut model,
+            &mut sess0,
+            "DELTA-PREFILL Q=512 @ KV=70000",
+            70_000,
+            512,
+            LogitMode::LastRowPerLane,
+            1,
+            3,
+        );
+        bench_prefill(
+            &mut model,
+            &mut sess0,
+            "DELTA-PREFILL Q=1370 @ KV=68000",
+            68_000,
+            1_370,
+            LogitMode::LastRowPerLane,
+            1,
+            3,
+        );
+
+        // 4. Short-Context Prefill Anchor (`8K` zero-regression check):
+        bench_prefill(
+            &mut model,
+            &mut sess0,
+            "SHORT-PREFILL Q=512 @ KV=4096",
+            4_096,
+            512,
+            LogitMode::LastRowPerLane,
+            2,
+            4,
+        );
+        bench_prefill(
+            &mut model,
+            &mut sess0,
+            "SHORT-PREFILL Q=1370 @ KV=2048",
+            2_048,
+            1_370,
+            LogitMode::LastRowPerLane,
+            1,
+            3,
+        );
+
+        // 5. MoE Cutoff Sweep (`gemv_max_tokens = 1` vs `8` vs `16`) & Correlated Suffix Tree Check:
+        if let Some(cap) = model.capture.as_mut() {
+            cap.enabled = true;
+        }
+        model.test_gemv_max_tokens = Some(1);
+        bench_tree(
+            &mut model,
+            &mut sess0,
+            &mut sess1,
+            "CUTOFF-CHECK gemv_max=1 (sk4_m16) 1x8 tree @ KV=512",
+            512,
+            &[8],
+            2,
+            5,
+        );
+        model.test_gemv_max_tokens = Some(16);
+        bench_tree(
+            &mut model,
+            &mut sess0,
+            &mut sess1,
+            "CUTOFF-CHECK gemv_max=16 (c2_r16+hw2_bf16_r16) 1x16 tree @ KV=512",
+            512,
+            &[16],
+            2,
+            5,
+        );
+        model.test_gemv_max_tokens = None;
+
+        // Correlated English/code suffix tree (`4` distinct syntax tokens across `16` tree nodes):
+        seed_session_at_kv_len(&model, &mut sess0, 512, &global_tpl, &local_tpl);
+        let corr_toks = [
+            12u32, 45, 88, 102, 12, 45, 88, 102, 12, 45, 199, 45, 88, 12, 102, 45,
+        ];
+        let corr_par = make_branching_parent(16);
+        for _ in 0..2 {
+            rewind_seeded_session(&model, &mut sess0, 512);
+            let mut lanes = [Inkling2TreeLane {
+                session: &mut sess0,
+                tokens: &corr_toks,
+                parent: &corr_par,
+            }];
+            model.forward_trees_with(&mut lanes, |_, _| Ok(())).unwrap();
+        }
+        let mut corr_walls = Vec::with_capacity(5);
+        for _ in 0..5 {
+            rewind_seeded_session(&model, &mut sess0, 512);
+            let t0 = std::time::Instant::now();
+            let mut lanes = [Inkling2TreeLane {
+                session: &mut sess0,
+                tokens: &corr_toks,
+                parent: &corr_par,
+            }];
+            model.forward_trees_with(&mut lanes, |_, _| Ok(())).unwrap();
+            corr_walls.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        corr_walls.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!(
+            "\n=== CORRELATED-SUFFIX 1x16 tree @ KV=512 (default gemv_max=8) ===\n  prod_wall min/med: {:.2} / {:.2} ms",
+            corr_walls[0], corr_walls[2]
+        );
+        model.test_gemv_max_tokens = Some(16);
+        let mut corr_walls_16 = Vec::with_capacity(5);
+        for _ in 0..5 {
+            rewind_seeded_session(&model, &mut sess0, 512);
+            let t0 = std::time::Instant::now();
+            let mut lanes = [Inkling2TreeLane {
+                session: &mut sess0,
+                tokens: &corr_toks,
+                parent: &corr_par,
+            }];
+            model.forward_trees_with(&mut lanes, |_, _| Ok(())).unwrap();
+            corr_walls_16.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        corr_walls_16.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!(
+            "=== CORRELATED-SUFFIX 1x16 tree @ KV=512 (gemv_max=16) ===\n  prod_wall min/med: {:.2} / {:.2} ms",
+            corr_walls_16[0], corr_walls_16[2]
+        );
+        model.test_gemv_max_tokens = None;
     }
 }

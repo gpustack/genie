@@ -1646,7 +1646,7 @@ fn zero_copy_paged_kv_sharing_cow_and_swa_window_reclamation_match_cold_prefill(
 }
 
 #[test]
-fn causal_tree_verify_compaction_and_splash_int8_formats_match_sequential_decode() {
+fn causal_tree_verify_compaction_and_int8_formats_match_sequential_decode() {
     use inkling2::{Inkling2KvConfig, Inkling2TreeLane, SCONV_TREE_SPEC_CAPACITY};
     use metal::kv_pool::KvFormat;
     use metal::nn::ActivationFormat;

@@ -343,6 +343,30 @@ impl PrefixCache {
         .map_err(CacheError::Tree)
     }
 
+    /// Collect down to `hot_bytes.saturating_sub(headroom_bytes)`, and past
+    /// the time to live, while preserving every segment along
+    /// `self.tree.matched_path(namespace, tokens)` so extending or checkpointing
+    /// a prefix never evicts its own ancestor chain.
+    pub fn gc_with_headroom_preserving(
+        &mut self,
+        now_ms: u64,
+        headroom_bytes: u64,
+        namespace: &Namespace,
+        tokens: &[u32],
+    ) -> Result<GcReport, CacheError> {
+        self.pins.reclaim();
+        let preserved = self.tree.matched_path(namespace, tokens);
+        let target_budget = self.config.hot_bytes().saturating_sub(headroom_bytes);
+        evict::collect(
+            &mut self.tree,
+            target_budget,
+            self.config.ttl_ms(),
+            now_ms,
+            |id| self.pins.is_pinned(id) || preserved.contains(&id),
+        )
+        .map_err(CacheError::Tree)
+    }
+
     /// Proactively evict `fraction` (`0.0..=1.0`) of evictable (unpinned,
     /// unlocked) hot cache entries in LRU order.
     pub fn evict_fraction(&mut self, fraction: f32) -> Result<GcReport, CacheError> {
@@ -1416,5 +1440,66 @@ mod tests {
         let restore = cache.match_prefix(&ns, &seq_b, 2_000);
         assert_eq!(restore.matched_tokens(), 24);
         assert_eq!(restore.snapshot_depth(), Some(24));
+    }
+
+    #[test]
+    fn gc_with_headroom_preserving_never_self_evicts_ancestor_prefix() {
+        // Budget holds 4 pages (4 * 64 = 256 bytes).
+        let mut cache =
+            PrefixCache::new(crate::CacheConfig::new(PAGE, CHUNK, 256, 60_000).expect("cfg"))
+                .expect("cache");
+        let ns = namespace();
+
+        // Branch A (2 pages = 128 bytes), pinned by an active in-flight lane.
+        let branch_a: Vec<u32> = (100..100 + 2 * PAGE as u32).collect();
+        let pages_a = vec![Page::new(1, vec![0x11; 64]), Page::new(2, vec![0x12; 64])];
+        cache.insert(&ns, &branch_a, &pages_a, None).expect("ins a");
+        let match_a = cache.match_prefix(&ns, &branch_a, 1_000);
+        let fence_a = cache.begin_operation(&match_a);
+
+        // Branch B ancestor (1 page = 64 bytes), unpinned and older than C.
+        let branch_b_anc: Vec<u32> = (200..200 + PAGE as u32).collect();
+        let pages_b_anc = vec![Page::new(3, vec![0x21; 64])];
+        cache
+            .insert(&ns, &branch_b_anc, &pages_b_anc, None)
+            .expect("ins b ancestor");
+        cache.match_prefix(&ns, &branch_b_anc, 2_000);
+
+        // Unrelated Branch C (1 page = 64 bytes), unpinned and more recent than B.
+        let branch_c: Vec<u32> = (300..300 + PAGE as u32).collect();
+        let pages_c = vec![Page::new(4, vec![0x31; 64])];
+        cache.insert(&ns, &branch_c, &pages_c, None).expect("ins c");
+        cache.match_prefix(&ns, &branch_c, 3_000);
+        assert_eq!(cache.stats().live_bytes, 256);
+
+        // Extending Branch B by 1 page (64 bytes) needs 64 bytes of headroom.
+        // Without ancestor preservation, LRU would evict B's own ancestor (t=2000) before C (t=3000);
+        // with preservation, C is evicted while B's ancestor stays resident!
+        let mut branch_b_ext = branch_b_anc.clone();
+        branch_b_ext.extend(250..250 + PAGE as u32);
+        let report = cache
+            .gc_with_headroom_preserving(4_000, 64, &ns, &branch_b_ext)
+            .expect("preserving gc");
+        assert_eq!(report.evicted, 1);
+        assert_eq!(cache.match_depth_hint(&ns, &branch_c), 0);
+        assert_eq!(
+            cache.match_depth_hint(&ns, &branch_b_ext),
+            PAGE,
+            "ancestor prefix must remain resident after headroom GC"
+        );
+
+        // Even when headroom exceeds all evictable unrelated leaves (only pinned A + ancestor B left),
+        // B's ancestor is STILL preserved rather than self-evicted into a full cold miss.
+        let over_report = cache
+            .gc_with_headroom_preserving(5_000, 192, &ns, &branch_b_ext)
+            .expect("over-budget preserving gc");
+        assert_eq!(over_report.evicted, 0);
+        assert_eq!(
+            cache.match_depth_hint(&ns, &branch_b_ext),
+            PAGE,
+            "ancestor prefix must not self-evict when pinned sibling holds remaining budget"
+        );
+
+        fence_a.complete();
     }
 }

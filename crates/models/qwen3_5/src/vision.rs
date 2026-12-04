@@ -1448,8 +1448,7 @@ pub enum VisionDispatchStep {
     /// `vision_axial_rope` over either the Q rows or the K rows.
     ///
     /// The visual tower's axial rope applies to **both** Q and K
-    /// (matches llama.cpp `qwen2vl.cpp:123-128` / `qwen3vl.cpp:104-109`
-    /// and mlx-vlm `qwen3_vl/vision.py:138-139`). Each arm rotes
+    /// (matching the Qwen2-VL / Qwen3-VL vision specification). Each arm rotates
     /// in place against the same `positions` and the same
     /// `VisionRopeShape { rows, heads, head_dim }`; the destination
     /// buffer is the in-place Q or K buffer. Encoding one step per
@@ -1529,8 +1528,7 @@ pub enum RopeTarget {
 /// bias.
 ///
 /// The Q-then-K pair is the visual-tower axial-rope contract; see
-/// [`VisionDispatchStep::AxialRope`] for the matching reference
-/// (llama.cpp / mlx-vlm).
+/// [`VisionDispatchStep::AxialRope`] for the vision specification.
 ///
 /// Every step carries the rows count for shape validation, even when
 /// the device-side shape pulls more dimensions in. The CPU plan is a
@@ -2657,7 +2655,7 @@ pub fn encode_vision_block(
     // Passing `k_buf` twice locks the destination to the K arm; the
     // in-place rotation is structural, not a convention the caller
     // has to honour. The K arm carries the same rotational structure
-    // as Q (the match with llama.cpp / mlx-vlm requires both); without
+    // as Q (the Qwen-VL reference requires both); without
     // this, attention has correct Q geometry but a degenerate K
     // geometry, which the smoke run's four-quadrant prompt surfaces
     // as "TR and BR are confused".

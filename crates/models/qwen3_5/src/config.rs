@@ -1042,7 +1042,7 @@ mod tests {
     }
 
     #[test]
-    fn the_patch_vector_is_three_channels_over_a_two_by_sixteen_patch() {
+    fn patch_vector_is_3ch_2x16_patch() {
         let vision = vision_of(TARGET);
 
         // The declared channel count feeds the vector rather than a constant,

@@ -48,9 +48,10 @@ pub use ihc::{
 };
 
 pub use moe_cache::{
-    plan_moe_residency, visit_weights_from_schedule, ExpertResidencyMode, ExpertResidencyPolicy,
-    LayerExpertSpec, MoeCacheError, MoeLayerCache, StreamedWavePlan, UmaResidencyInputs,
-    UmaResidencyPlan, SLOT_ABSENT,
+    plan_moe_residency, visit_weights_from_schedule, ExpertHotsetProfile, ExpertHotsetTracker,
+    ExpertResidencyMode, ExpertResidencyPolicy, LayerExpertSpec, LayerHotset, MoeCacheError,
+    MoeLayerCache, StreamedWavePlan, UmaResidencyInputs, UmaResidencyPlan, EXPERT_HOTSET_FILENAME,
+    EXPERT_HOTSET_SAVE_INTERVAL, EXPERT_HOTSET_VERSION, MIN_EXPERT_HOTSET_TOKENS, SLOT_ABSENT,
 };
 
 use std::fmt;

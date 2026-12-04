@@ -55,9 +55,10 @@ pub use quant::{decode_e4m3, read_bf16, Fp8Block, QuantError};
 pub use selector::{
     best_first_scored_tree, best_first_scored_tree_with_lookup, best_first_tree,
     best_first_tree_from_positions, combine_selector_scores, combine_selector_scores_with_softcap,
-    fit_acceptance_calibration, log_softmax, lookup_prior_rate, AcceptanceCalibration,
-    CalibrationLabel, CalibrationTracker, ConfidenceGate, DraftTree, LookupAgreement, LookupChain,
-    PositionCandidates, ScoredDraftTree, Selection, SelectorError, SelectorGeometry, Walk,
-    CALIBRATION_POSITIONS, DEFAULT_CALIBRATION_INTERCEPTS, DEFAULT_CALIBRATION_SLOPE,
-    LOOKUP_ACCEPTANCE_PRIOR,
+    fit_acceptance_calibration, log_softmax, lookup_prior_rate, sample_draft_chain_from_scores,
+    AcceptanceCalibration, CalibrationLabel, CalibrationTracker, ConfidenceGate, DraftSampleConfig,
+    DraftTree, LookupAgreement, LookupChain, PositionCandidates, SampledDraftChain,
+    SampledDraftStep, SampledDraftTree, SampledTreeChild, SampledTreeNode, ScoredDraftTree,
+    Selection, SelectorError, SelectorGeometry, Walk, CALIBRATION_POSITIONS,
+    DEFAULT_CALIBRATION_INTERCEPTS, DEFAULT_CALIBRATION_SLOPE, LOOKUP_ACCEPTANCE_PRIOR,
 };

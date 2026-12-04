@@ -95,7 +95,7 @@ fn thirty_two_bits_keeps_the_input_exact() {
 /// The reference is the tower's arithmetic, and the program at thirty-two
 /// bits computes the same function, because the storage is exact.
 #[test]
-fn the_reference_and_the_program_agree_at_thirty_two_bits() {
+fn reference_and_program_agree_at_f32() {
     for stage in STAGES {
         let geometry = TowerGeometry::new(stage, PATCH_ROWS);
         let weights = TowerWeights::synthetic(&geometry, 7);

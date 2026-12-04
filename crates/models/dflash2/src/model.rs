@@ -39,7 +39,37 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-type BatchTreeScores = Vec<(Vec<u32>, Vec<f32>)>;
+pub type BatchTreeScores = Vec<(Vec<u32>, Vec<f32>)>;
+
+/// Pre-validated CPU-side inputs and selector geometries for a composable
+/// batched draft pass (`prepare_batch_tree_scores` -> `encode_batch_tree_scores`
+/// -> `read_batch_tree_scores`), allowing callers to fuse draft+verify into a
+/// single Metal command buffer with zero intermediate host synchronization.
+#[derive(Debug, Clone, Copy)]
+pub struct PreparedBatchTreeScores {
+    num_lanes: usize,
+    active_slots: usize,
+    cand_geom: SelectGeometry,
+    select_geom: SelectGeometry,
+    total_commit_rows: usize,
+}
+
+impl PreparedBatchTreeScores {
+    /// Active lanes encoded in this prepared batch.
+    pub const fn num_lanes(&self) -> usize {
+        self.num_lanes
+    }
+
+    /// Proposal slots (`1..=selector.positions`) scored per lane.
+    pub const fn active_slots(&self) -> usize {
+        self.active_slots
+    }
+
+    /// Total deferred context rows to commit into drafter KV rings.
+    pub const fn total_commit_rows(&self) -> usize {
+        self.total_commit_rows
+    }
+}
 
 use metal::dflash::{
     encode_bf16_matmul_strided, encode_block_rows_gather, encode_capture_gather_at,
@@ -73,7 +103,7 @@ use crate::quant::{
     q4g64_bytes, quantize_bf16_to_q4g64, should_quantize_bf16_tensor, Q4_GROUP_SIZE,
 };
 use crate::selector::{
-    best_first_scored_tree_with_lookup, best_first_tree, combine_selector_scores_with_softcap,
+    best_first_scored_tree_with_lookup, best_first_tree, combine_selector_scores_from_le_bytes,
     AcceptanceCalibration, ConfidenceGate, DraftTree, LookupChain, PositionCandidates,
     ScoredDraftTree, Selection, SelectorError, SelectorGeometry, Walk,
 };
@@ -5053,6 +5083,102 @@ impl Drafter {
         uzu.readback_tree(scratch, anchor, &shape, dflash_depth)
     }
 
+    /// Encode single-lane deferred context commit (when `pending_commit_rows > 0`),
+    /// drafter forward, and `select_tree_scores` directly into a caller-supplied
+    /// Metal `encoder` with zero host synchronization.
+    ///
+    /// Callers must have already populated `scratch.tokens`, `scratch.rope_*`, and
+    /// (when `pending_commit_rows > 0`) `scratch.commit_rope_*` before calling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_commit_and_draft_tree_scores(
+        &self,
+        encoder: &Encoder<'_>,
+        scratch: &mut DrafterScratch,
+        context: &mut DrafterContext,
+        plan: Option<&qwen3_5::CapturePlan>,
+        pending_commit_rows: usize,
+        vocabulary: &TargetVocabulary<'_>,
+        rotary_position: u64,
+        block_rows: usize,
+    ) -> Result<(), DrafterError> {
+        if pending_commit_rows > 0 {
+            let capture_plan = plan.ok_or_else(|| {
+                DrafterError::CaptureShape(
+                    "deferred draft commit requires a target capture plan".to_string(),
+                )
+            })?;
+            let ring_slot_base = context.committed;
+            let commit_shape = DraftAttentionShape::new(
+                pending_commit_rows,
+                self.geometry.attention.query_heads,
+                self.geometry.attention.kv_heads,
+                self.geometry.attention.head_dim,
+                self.geometry.sliding_window,
+                context.context_rows(&self.geometry),
+            )?;
+            self.gather_capture(encoder, scratch, capture_plan, pending_commit_rows)?;
+            self.commit_context_with_rope(
+                encoder,
+                scratch,
+                context,
+                commit_shape,
+                &scratch.commit_rope_cosine,
+                &scratch.commit_rope_sine,
+                ring_slot_base,
+                pending_commit_rows,
+            )?;
+        }
+        self.forward(
+            encoder,
+            scratch,
+            context,
+            vocabulary,
+            rotary_position,
+            block_rows,
+        )?;
+        self.select_tree_scores(encoder, scratch)
+    }
+
+    fn read_single_lane_tree_scores(
+        &self,
+        scratch: &DrafterScratch,
+    ) -> Result<(Vec<u32>, Vec<f32>), DrafterError> {
+        let geometry = self.selector;
+        let slots = geometry.positions;
+        let top_k = geometry.candidates;
+        let ids_elems = slots * top_k;
+        let unary_bytes_needed = slots * top_k * 4;
+        let pairs_bytes_needed = slots * top_k * top_k * 4;
+        let ids_raw = scratch.select_ids.as_bytes();
+        let unary_raw = scratch.select_unary.as_bytes();
+        let pairs_raw = scratch.select_pairs.as_bytes();
+        if ids_raw.len() < ids_elems * 4
+            || unary_raw.len() < unary_bytes_needed
+            || pairs_raw.len() < pairs_bytes_needed
+        {
+            return Err(DrafterError::UnexpectedShape {
+                name: "single-lane selector readback buffers".to_string(),
+                found: vec![ids_raw.len(), unary_raw.len(), pairs_raw.len()],
+                wanted: vec![ids_elems * 4, unary_bytes_needed, pairs_bytes_needed],
+            });
+        }
+        let ids: Vec<u32> = ids_raw[..ids_elems * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let scores = combine_selector_scores_from_le_bytes(
+            &unary_raw[..unary_bytes_needed],
+            &pairs_raw[..pairs_bytes_needed],
+            slots,
+            top_k,
+            self.config.final_logit_softcapping,
+            self.config.selector_softcap_mode,
+        );
+        Ok((ids, scores))
+    }
+
     /// Read back only the compact post-selector candidate and score buffers
     /// (`select_ids`, `select_unary`, `select_pairs`) and build a [`DraftTree`]
     /// on the host via [`best_first_tree`].
@@ -5067,17 +5193,7 @@ impl Drafter {
         let geometry = self.selector;
         let slots = geometry.positions;
         let top_k = geometry.candidates;
-        let ids = scratch.select_ids.read_u32()?;
-        let unary = scratch.select_unary.read_f32()?;
-        let pairs = scratch.select_pairs.read_f32()?;
-        let scores = combine_selector_scores_with_softcap(
-            &unary,
-            &pairs,
-            slots,
-            top_k,
-            self.config.final_logit_softcapping,
-            self.config.selector_softcap_mode,
-        );
+        let (ids, scores) = self.read_single_lane_tree_scores(scratch)?;
         Ok(best_first_tree(
             anchor,
             &ids,
@@ -5102,17 +5218,7 @@ impl Drafter {
         let geometry = self.selector;
         let slots = geometry.positions;
         let top_k = geometry.candidates;
-        let ids = scratch.select_ids.read_u32()?;
-        let unary = scratch.select_unary.read_f32()?;
-        let pairs = scratch.select_pairs.read_f32()?;
-        let scores = combine_selector_scores_with_softcap(
-            &unary,
-            &pairs,
-            slots,
-            top_k,
-            self.config.final_logit_softcapping,
-            self.config.selector_softcap_mode,
-        );
+        let (ids, scores) = self.read_single_lane_tree_scores(scratch)?;
         let cap_limit = (slots * top_k).max(lookup.map_or(0, |l| l.proposals.len()));
         Ok(best_first_scored_tree_with_lookup(
             anchor,
@@ -5123,6 +5229,25 @@ impl Drafter {
             max_nodes.min(cap_limit),
             calibration,
             lookup,
+        ))
+    }
+
+    /// Read back compact post-selector buffers (`select_ids`, `select_unary`,
+    /// `select_pairs`) and sample a stochastic [`SampledDraftChain`] for
+    /// lossless rejection sampling.
+    pub fn read_sampled_draft_chain(
+        &self,
+        scratch: &DrafterScratch,
+        anchor: u32,
+        max_steps: usize,
+        cfg: crate::selector::DraftSampleConfig,
+    ) -> Result<crate::selector::SampledDraftChain, DrafterError> {
+        let geometry = self.selector;
+        let slots = geometry.positions;
+        let top_k = geometry.candidates;
+        let (ids, scores) = self.read_single_lane_tree_scores(scratch)?;
+        Ok(crate::selector::sample_draft_chain_from_scores(
+            anchor, &ids, &scores, slots, top_k, max_steps, cfg,
         ))
     }
 
@@ -5478,17 +5603,18 @@ impl Drafter {
     /// Execute deferred context commits across `extra_commits` and `lanes` plus
     /// batched multi-lane DFlash2 forward and candidate/edge scoring across `lanes`
     /// in **one** Metal command buffer, returning per-lane `(cand_ids, edge_scores)`.
+    /// Prepare CPU-side batch buffers (RoPE tables, token inputs, scratch capacity)
+    /// for a command-buffer-composable batched draft pass without creating or
+    /// synchronizing a Metal command buffer.
     #[allow(clippy::too_many_arguments)]
-    fn encode_and_read_batch_tree_scores(
+    pub fn prepare_batch_tree_scores(
         &self,
         batch: &mut DrafterBatchScratch,
-        plan: Option<&qwen3_5::CapturePlan>,
         extra_commits: &mut [BatchContextCommit<'_>],
         lanes: &mut [BatchDraftLane<'_>],
         vocabulary: &TargetVocabulary<'_>,
         active_slots: usize,
-        caller: &str,
-    ) -> Result<BatchTreeScores, DrafterError> {
+    ) -> Result<PreparedBatchTreeScores, DrafterError> {
         let num_lanes = lanes.len();
         let device = vocabulary.device();
         let block = self.geometry.block_size;
@@ -5521,115 +5647,151 @@ impl Drafter {
             self.selector.rank,
             self.geometry.vocab_size,
         )?;
+        Ok(PreparedBatchTreeScores {
+            num_lanes,
+            active_slots,
+            cand_geom,
+            select_geom,
+            total_commit_rows,
+        })
+    }
+
+    /// Encode deferred context commits, batched drafter forward, and candidate/edge
+    /// scoring directly into a caller-supplied Metal `encoder` with zero host syncs.
+    ///
+    /// Enables collapsing draft + verify (or verify + next-round draft) into a
+    /// single two-part Metal command buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_batch_tree_scores(
+        &self,
+        encoder: &Encoder<'_>,
+        batch: &mut DrafterBatchScratch,
+        prepared: &PreparedBatchTreeScores,
+        plan: Option<&qwen3_5::CapturePlan>,
+        extra_commits: &mut [BatchContextCommit<'_>],
+        lanes: &mut [BatchDraftLane<'_>],
+        vocabulary: &TargetVocabulary<'_>,
+        caller: &str,
+    ) -> Result<(), DrafterError> {
+        let num_lanes = prepared.num_lanes;
+        if lanes.len() != num_lanes {
+            return Err(DrafterError::UnexpectedShape {
+                name: format!("{caller}: lanes vs prepared"),
+                found: vec![lanes.len()],
+                wanted: vec![num_lanes],
+            });
+        }
+        let device = vocabulary.device();
+        let block = self.geometry.block_size;
         let weights = self.weights.as_ref().ok_or(DrafterError::NotUploaded)?;
 
-        let encoder = device.encode()?;
-        let outcome = (|| -> Result<(), DrafterError> {
-            if total_commit_rows > 0 {
-                let capture_plan = plan.ok_or_else(|| {
-                    DrafterError::CaptureShape(format!(
-                        "{caller}: batched deferred draft commit requires a target capture plan"
-                    ))
-                })?;
-                self.encode_commit_batch(&encoder, batch, capture_plan, extra_commits, lanes)?;
-            }
-            let subset =
-                self.encode_forward_batch(&encoder, batch, lanes, vocabulary, active_slots)?;
-            let total_pos = num_lanes * active_slots;
-            if let Some(sub) = subset.filter(|s| s.trailing_cols > 0) {
-                let lead_bytes = total_pos * sub.leading_cols * 4;
-                let trail_bytes = total_pos * sub.trailing_cols * 4;
-                let logits_lead = device.buffer_view(&batch.logits, 0, lead_bytes)?;
-                let logits_tail = device.buffer_view(&batch.logits, lead_bytes, trail_bytes)?;
-                encode_select_candidates_batch(
-                    &encoder,
-                    select_geom,
-                    num_lanes,
-                    Some(sub),
-                    &logits_lead,
-                    &logits_tail,
-                    &batch.select_ids,
-                    batch.ids_stride / 4,
-                    &batch.select_unary,
-                    batch.unary_stride / 4,
-                )?;
-            } else {
-                encode_select_candidates_batch(
-                    &encoder,
-                    cand_geom,
-                    num_lanes,
-                    None,
-                    &batch.logits,
-                    &batch.logits,
-                    &batch.select_ids,
-                    batch.ids_stride / 4,
-                    &batch.select_unary,
-                    batch.unary_stride / 4,
-                )?;
-            }
-            encode_select_edges_batch(
-                &encoder,
-                select_geom,
+        if prepared.total_commit_rows > 0 {
+            let capture_plan = plan.ok_or_else(|| {
+                DrafterError::CaptureShape(format!(
+                    "{caller}: batched deferred draft commit requires a target capture plan"
+                ))
+            })?;
+            self.encode_commit_batch(encoder, batch, capture_plan, extra_commits, lanes)?;
+        }
+        let subset =
+            self.encode_forward_batch(encoder, batch, lanes, vocabulary, prepared.active_slots)?;
+        let total_pos = num_lanes * prepared.active_slots;
+        if let Some(sub) = subset.filter(|s| s.trailing_cols > 0) {
+            let lead_bytes = total_pos * sub.leading_cols * 4;
+            let trail_bytes = total_pos * sub.trailing_cols * 4;
+            let logits_lead = device.buffer_view(&batch.logits, 0, lead_bytes)?;
+            let logits_tail = device.buffer_view(&batch.logits, lead_bytes, trail_bytes)?;
+            encode_select_candidates_batch(
+                encoder,
+                prepared.select_geom,
                 num_lanes,
-                block,
+                Some(sub),
+                &logits_lead,
+                &logits_tail,
                 &batch.select_ids,
                 batch.ids_stride / 4,
-                &batch.tokens,
                 &batch.select_unary,
                 batch.unary_stride / 4,
-                &batch.select_pairs,
-                batch.pairs_stride / 4,
-                &batch.selector_hidden,
-                &weights.predecessor_codebook,
-                &weights.successor_codebook,
             )?;
-            Ok(())
-        })();
-        let closed = encoder.finish();
-        outcome?;
-        closed?;
+        } else {
+            encode_select_candidates_batch(
+                encoder,
+                prepared.cand_geom,
+                num_lanes,
+                None,
+                &batch.logits,
+                &batch.logits,
+                &batch.select_ids,
+                batch.ids_stride / 4,
+                &batch.select_unary,
+                batch.unary_stride / 4,
+            )?;
+        }
+        encode_select_edges_batch(
+            encoder,
+            prepared.select_geom,
+            num_lanes,
+            block,
+            &batch.select_ids,
+            batch.ids_stride / 4,
+            &batch.tokens,
+            &batch.select_unary,
+            batch.unary_stride / 4,
+            &batch.select_pairs,
+            batch.pairs_stride / 4,
+            &batch.selector_hidden,
+            &weights.predecessor_codebook,
+            &weights.successor_codebook,
+        )?;
+        Ok(())
+    }
 
-        let slots = active_slots;
+    /// Decode compact post-selector buffers directly from shared GPU memory
+    /// (`Buffer::as_bytes`) after the caller's command buffer has completed,
+    /// avoiding intermediate host byte/float buffer copies.
+    pub fn read_batch_tree_scores(
+        &self,
+        batch: &DrafterBatchScratch,
+        prepared: &PreparedBatchTreeScores,
+    ) -> Result<BatchTreeScores, DrafterError> {
+        let num_lanes = prepared.num_lanes;
+        let slots = prepared.active_slots;
         let top_k = self.selector.candidates;
-        let ids_bytes = batch
-            .select_ids
-            .read_range(0, num_lanes * batch.ids_stride)?;
-        let unary_bytes = batch
-            .select_unary
-            .read_range(0, num_lanes * batch.unary_stride)?;
-        let pairs_bytes = batch
-            .select_pairs
-            .read_range(0, num_lanes * batch.pairs_stride)?;
+        let ids_bytes_len = num_lanes * batch.ids_stride;
+        let unary_bytes_len = num_lanes * batch.unary_stride;
+        let pairs_bytes_len = num_lanes * batch.pairs_stride;
 
-        let ids_elems = select_geom.ids_bytes() / 4;
-        let unary_elems = select_geom.unary_bytes() / 4;
-        let pairs_elems = select_geom.pairs_bytes() / 4;
+        let ids_bytes = batch.select_ids.as_bytes();
+        let unary_bytes = batch.select_unary.as_bytes();
+        let pairs_bytes = batch.select_pairs.as_bytes();
+        if ids_bytes.len() < ids_bytes_len
+            || unary_bytes.len() < unary_bytes_len
+            || pairs_bytes.len() < pairs_bytes_len
+        {
+            return Err(DrafterError::UnexpectedShape {
+                name: "batch selector readback buffers".to_string(),
+                found: vec![ids_bytes.len(), unary_bytes.len(), pairs_bytes.len()],
+                wanted: vec![ids_bytes_len, unary_bytes_len, pairs_bytes_len],
+            });
+        }
+
+        let ids_lane_bytes = prepared.select_geom.ids_bytes();
+        let unary_lane_bytes = prepared.select_geom.unary_bytes();
+        let pairs_lane_bytes = prepared.select_geom.pairs_bytes();
         let mut per_lane = Vec::with_capacity(num_lanes);
         for l in 0..num_lanes {
-            let ids_slice = &ids_bytes[l * batch.ids_stride..][..ids_elems * 4];
-            let unary_slice = &unary_bytes[l * batch.unary_stride..][..unary_elems * 4];
-            let pairs_slice = &pairs_bytes[l * batch.pairs_stride..][..pairs_elems * 4];
+            let ids_slice = &ids_bytes[l * batch.ids_stride..][..ids_lane_bytes];
+            let unary_slice = &unary_bytes[l * batch.unary_stride..][..unary_lane_bytes];
+            let pairs_slice = &pairs_bytes[l * batch.pairs_stride..][..pairs_lane_bytes];
             let ids: Vec<u32> = ids_slice
                 .as_chunks::<4>()
                 .0
                 .iter()
                 .map(|c| u32::from_le_bytes(*c))
                 .collect();
-            let unary: Vec<f32> = unary_slice
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect();
-            let pairs: Vec<f32> = pairs_slice
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect();
-            let scores = combine_selector_scores_with_softcap(
-                &unary,
-                &pairs,
+            let scores = combine_selector_scores_from_le_bytes(
+                unary_slice,
+                pairs_slice,
                 slots,
                 top_k,
                 self.config.final_logit_softcapping,
@@ -5638,6 +5800,94 @@ impl Drafter {
             per_lane.push((ids, scores));
         }
         Ok(per_lane)
+    }
+
+    /// Build calibrated [`ScoredDraftTree`]s from a completed
+    /// [`Self::encode_batch_tree_scores`] pass, joining optional per-lane suffix
+    /// lookup chains and optional separate stochastic calibration.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_scored_trees_batch_with_lookup(
+        &self,
+        batch: &DrafterBatchScratch,
+        prepared: &PreparedBatchTreeScores,
+        anchors: &[u32],
+        max_nodes_per_lane: &[usize],
+        calibration: AcceptanceCalibration,
+        sampled_calibration: Option<AcceptanceCalibration>,
+        lookup_per_lane: &[Option<LookupChain<'_>>],
+    ) -> Result<Vec<ScoredDraftTree>, DrafterError> {
+        let num_lanes = prepared.num_lanes;
+        if anchors.len() != num_lanes
+            || max_nodes_per_lane.len() != num_lanes
+            || lookup_per_lane.len() != num_lanes
+        {
+            return Err(DrafterError::UnexpectedShape {
+                name: "read_scored_trees_batch_with_lookup lanes".to_string(),
+                found: vec![
+                    anchors.len(),
+                    max_nodes_per_lane.len(),
+                    lookup_per_lane.len(),
+                ],
+                wanted: vec![num_lanes, num_lanes, num_lanes],
+            });
+        }
+        let active_slots = prepared.active_slots;
+        let top_k = self.selector.candidates;
+        let per_lane = self.read_batch_tree_scores(batch, prepared)?;
+        Ok(per_lane
+            .into_iter()
+            .enumerate()
+            .map(|(l, (ids, scores))| {
+                let lookup = lookup_per_lane[l];
+                let cap_limit =
+                    (active_slots * top_k).max(lookup.map_or(0, |lk| lk.proposals.len()));
+                let tree = best_first_scored_tree_with_lookup(
+                    anchors[l],
+                    &ids,
+                    &scores,
+                    active_slots,
+                    top_k,
+                    max_nodes_per_lane[l].min(cap_limit),
+                    calibration,
+                    lookup,
+                );
+                match sampled_calibration {
+                    Some(sampled_cal) => tree.with_sampled_calibration(sampled_cal),
+                    None => tree,
+                }
+            })
+            .collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_and_read_batch_tree_scores(
+        &self,
+        batch: &mut DrafterBatchScratch,
+        plan: Option<&qwen3_5::CapturePlan>,
+        extra_commits: &mut [BatchContextCommit<'_>],
+        lanes: &mut [BatchDraftLane<'_>],
+        vocabulary: &TargetVocabulary<'_>,
+        active_slots: usize,
+        caller: &str,
+    ) -> Result<BatchTreeScores, DrafterError> {
+        let prepared =
+            self.prepare_batch_tree_scores(batch, extra_commits, lanes, vocabulary, active_slots)?;
+        let device = vocabulary.device();
+        let encoder = device.encode()?;
+        let outcome = self.encode_batch_tree_scores(
+            &encoder,
+            batch,
+            &prepared,
+            plan,
+            extra_commits,
+            lanes,
+            vocabulary,
+            caller,
+        );
+        let closed = encoder.finish();
+        outcome?;
+        closed?;
+        self.read_batch_tree_scores(batch, &prepared)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5775,6 +6025,62 @@ impl Drafter {
                     max_nodes_per_lane[l].min(cap_limit),
                     calibration,
                     lookup,
+                )
+            })
+            .collect())
+    }
+
+    /// Execute deferred context commits plus one batched DFlash2 forward and
+    /// selector pass across `lanes`, returning per-lane [`SampledDraftChain`]s
+    /// for lossless Leviathan speculative rejection sampling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_and_draft_sampled_chains_batch(
+        &self,
+        batch: &mut DrafterBatchScratch,
+        plan: Option<&qwen3_5::CapturePlan>,
+        extra_commits: &mut [BatchContextCommit<'_>],
+        lanes: &mut [BatchDraftLane<'_>],
+        vocabulary: &TargetVocabulary<'_>,
+        max_steps_per_lane: &[usize],
+        sample_cfgs: &[crate::selector::DraftSampleConfig],
+    ) -> Result<Vec<crate::selector::SampledDraftChain>, DrafterError> {
+        let num_lanes = lanes.len();
+        if num_lanes == 0 || max_steps_per_lane.len() != num_lanes || sample_cfgs.len() != num_lanes
+        {
+            return Err(DrafterError::UnexpectedShape {
+                name: "commit_and_draft_sampled_chains_batch lanes".to_string(),
+                found: vec![num_lanes, max_steps_per_lane.len(), sample_cfgs.len()],
+                wanted: vec![num_lanes, num_lanes, num_lanes],
+            });
+        }
+        let active_slots = max_steps_per_lane
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(1)
+            .clamp(1, self.selector.positions);
+        let top_k = self.selector.candidates;
+        let per_lane = self.encode_and_read_batch_tree_scores(
+            batch,
+            plan,
+            extra_commits,
+            lanes,
+            vocabulary,
+            active_slots,
+            "commit_and_draft_sampled_chains_batch",
+        )?;
+        Ok(per_lane
+            .into_iter()
+            .enumerate()
+            .map(|(l, (ids, scores))| {
+                crate::selector::sample_draft_chain_from_scores(
+                    lanes[l].tokens[0],
+                    &ids,
+                    &scores,
+                    active_slots,
+                    top_k,
+                    max_steps_per_lane[l],
+                    sample_cfgs[l],
                 )
             })
             .collect())

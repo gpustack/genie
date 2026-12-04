@@ -419,7 +419,7 @@ mod tests {
     }
 
     #[test]
-    fn image_cap_is_sixteen() {
+    fn image_cap_is_16() {
         let items = |n: usize| -> Vec<PlanItem> { (0..n).map(|_| image(1024, 1)).collect() };
         assert!(validate(&items(MAX_IMAGES as usize)).is_ok());
         let refusal = validate(&items(MAX_IMAGES as usize + 1)).expect_err("seventeen");
@@ -427,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn merged_token_cap_is_eight_thousand_one_hundred_ninety_two() {
+    fn merged_token_cap_is_8192() {
         assert!(validate(&[image(1, MAX_MERGED_TOKENS)]).is_ok());
         let refusal = validate(&[image(1, MAX_MERGED_TOKENS + 1)]).expect_err("one unit past");
         assert_eq!(
@@ -437,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn sampled_frame_cap_is_sixty_four() {
+    fn sampled_frame_cap_is_64() {
         assert!(validate(&[sequence(1, 1, MAX_SAMPLED_FRAMES)]).is_ok());
         let refusal = validate(&[sequence(1, 1, MAX_SAMPLED_FRAMES + 1)]).expect_err("one past");
         assert_eq!(refusal, refuse("sampled frames per request", 64, 65));
@@ -624,7 +624,7 @@ mod tests {
     }
 
     #[test]
-    fn sampling_admits_sixty_four_and_refuses_sixty_five_named() {
+    fn sampling_admits_64_and_refuses_65_named() {
         // Sixty-four already-2fps timestamps are exactly the cap. Sixty-five is
         // refused naming 65, not rounded down to 64 and not up to 66.
         let admitted: Vec<f64> = (0..=63).map(|i| i as f64 * 0.5).collect();
@@ -759,7 +759,7 @@ mod tests {
     }
 
     #[test]
-    fn a_request_of_twenty_images_names_twenty() {
+    fn request_of_20_images_names_20() {
         let items: Vec<PlanItem> = (0..20).map(|_| image(1024, 1)).collect();
         assert_eq!(
             validate(&items),
@@ -769,7 +769,7 @@ mod tests {
     }
 
     #[test]
-    fn three_forty_frame_sequences_name_one_hundred_and_twenty() {
+    fn three_40_frame_sequences_name_120() {
         let items = vec![sequence(1, 1, 40), sequence(1, 1, 40), sequence(1, 1, 40)];
         assert_eq!(
             validate(&items),
@@ -799,7 +799,7 @@ mod tests {
 
     // Positive controls: these hold before the corrections and must hold after.
     #[test]
-    fn the_sixty_four_and_sixty_five_boundary_is_unchanged() {
+    fn frame_cap_64_and_65_boundary_is_unchanged() {
         let admitted: Vec<f64> = (0..=63).map(|i| i as f64 * 0.5).collect();
         assert_eq!(
             sample_frames(target(), &admitted, SAMPLE_FPS)

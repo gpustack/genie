@@ -208,7 +208,7 @@ impl Inkling2VisionConfig {
     }
 }
 
-/// Optional DSpark Multi-Token Prediction drafter configuration (`mtp_config`).
+/// Optional Multi-Token Prediction drafter configuration (`mtp_config`).
 #[derive(Debug, Clone, Deserialize)]
 pub struct Inkling2MtpConfig {
     pub hidden_size: usize,
@@ -310,7 +310,7 @@ pub struct Inkling2Config {
     pub text: Inkling2TextConfig,
     /// Optional validated multimodal vision tower configuration.
     pub vision: Option<Inkling2VisionConfig>,
-    /// Optional validated DSpark MTP drafter configuration.
+    /// Optional validated MTP drafter configuration.
     pub mtp: Option<Inkling2MtpConfig>,
     /// Top-level stop token declaration.
     pub eos_token_id: Option<DeclaredStops>,

@@ -9,7 +9,7 @@
 //! Objective-C exception catch, so a framework that moved under a future
 //! macOS refuses the lane instead of taking the serving process down.
 //!
-//! The interface is Splash's, verified against the 1.7.1 sources:
+//! The private Objective-C surface used by the ANE lane:
 //! `_ANEModel modelAtURL:key:` over a directory holding `model.mil` and
 //! `weights.bin`, `_ANEClient sharedConnection` for compile, load, evaluate
 //! and unload, `_ANEIOSurfaceObject objectWithIOSurface:` for every tensor
@@ -65,9 +65,9 @@ struct Signature {
     types: &'static str,
 }
 
-/// The interface, as Splash 1.7.1 uses it. A method whose encoding differs
-/// takes or returns other types than declared, which a message sent as
-/// declared would get wrong.
+/// The verified private Objective-C selectors for the ANE lane. A method whose
+/// encoding differs takes or returns other types than declared, which a message
+/// sent as declared would get wrong.
 const SIGNATURES: &[Signature] = &[
     Signature { owner: "_ANEModel", class_method: true, selector: "modelAtURL:key:", types: "@@:@@" },
     Signature { owner: "_ANEModel", class_method: false, selector: "modelAttributes", types: "@@:" },
@@ -241,7 +241,7 @@ fn class_named(name: &str) -> Result<*mut AnyObject, String> {
     Ok(class)
 }
 
-/// The type encoding of one method, digits stripped, as Splash's check keeps.
+/// The type encoding of one method with frame-offset digits stripped.
 fn encoding_of(owner: *mut AnyObject, signature: &Signature) -> Result<String, String> {
     let selector = selector(signature.selector);
     let method = if signature.class_method {

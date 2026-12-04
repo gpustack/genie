@@ -520,7 +520,7 @@ mod tests {
     }
 
     #[test]
-    fn an_image_count_at_sixteen_is_admitted_and_seventeen_is_refused() {
+    fn image_count_16_admitted_and_17_refused() {
         // A request of small images stays under the token cap so the image
         // count is the only limit under test.
         let small = || -> VisualPlan { VisualPlan::image(target(), 256, 256).expect("planned") };
@@ -669,7 +669,7 @@ mod tests {
     }
 
     #[test]
-    fn exactly_sixty_four_already_two_fps_frames_are_admitted() {
+    fn exactly_64_frames_at_2fps_are_admitted() {
         // The admitted side of the same boundary.
         let plan = VisualPlan::frame_sequence(target(), 64, 64, &frames(64, 0.5)).expect("planned");
         assert_eq!(plan.sampled().len(), 64);
@@ -731,7 +731,7 @@ mod tests {
     // reported demand is pinned here rather than only on the validator.
 
     #[test]
-    fn a_request_of_twenty_images_names_twenty() {
+    fn request_of_20_images_names_20() {
         let plans: Vec<VisualPlan> = (0..20)
             .map(|_| VisualPlan::image(target(), 256, 256).expect("planned"))
             .collect();
@@ -748,7 +748,7 @@ mod tests {
     }
 
     #[test]
-    fn three_forty_frame_sequences_name_one_hundred_and_twenty() {
+    fn three_40_frame_sequences_name_120() {
         let sequence = || -> VisualPlan {
             VisualPlan::frame_sequence(target(), 64, 64, &frames(40, 0.5)).expect("planned")
         };

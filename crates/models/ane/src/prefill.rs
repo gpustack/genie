@@ -1712,7 +1712,7 @@ impl GpuFfnProbeScratch {
                 weights.down.input,
             )
             .map_err(|e| e.to_string())?;
-            if is_full_pure_gpu && self.activation_format == ActivationFormat::Bf16 {
+            if is_full_pure_gpu && self.activation_format.uses_bf16_prefill() {
                 let padded_rows = metal::nn::q4_tensor_padded_rows(rows);
                 metal::nn::encode_f32_to_f16(
                     encoder,

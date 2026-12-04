@@ -841,7 +841,7 @@ mod tests {
     /// The other side of the gate: at thirty-two bits the program's input is
     /// exact, and the only difference left is the arithmetic.
     #[test]
-    fn a_thirty_two_bit_program_keeps_the_input_exact() {
+    fn f32_program_keeps_input_exact() {
         let geometry = TowerGeometry::new(TowerStage::PatchEmbed, 8);
         let weights = TowerWeights::synthetic(&geometry, 7);
         let input = synthetic_input(&geometry, 11);
@@ -852,7 +852,7 @@ mod tests {
     /// The reference agrees with itself, and the program's arithmetic agrees
     /// with the reference at thirty-two bits, because the storage is exact.
     #[test]
-    fn the_reference_and_the_program_agree_at_thirty_two_bits() {
+    fn reference_and_program_agree_at_f32() {
         let geometry = TowerGeometry::new(TowerStage::BlockMlp, 4);
         let weights = TowerWeights::synthetic(&geometry, 3);
         let input = synthetic_input(&geometry, 5);

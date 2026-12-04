@@ -833,7 +833,7 @@ mod tests {
     /// A 27B-shaped split of seven units: the row buckets, the segments and
     /// the channel count the surfaces are sized by.
     #[test]
-    fn a_twenty_seven_b_shape_resolves() {
+    fn shape_27b_resolves() {
         let shape = shape_of(5120, 17408, 7).expect("shape");
         assert_eq!(shape.ane, 7 * 512);
         assert_eq!(shape.input_segments, vec![2560, 2560]);

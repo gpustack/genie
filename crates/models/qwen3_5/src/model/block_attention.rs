@@ -80,6 +80,24 @@ pub(super) fn encode(
     scratch: &Scratch,
 ) -> Result<(), GpuError> {
     if !exact_block
+        && encoder.supports_w4a8_mxu()
+        && nn::quant_tensor::uses_attention_prefill_tensor_paged_split(layout, shape)
+    {
+        return nn::quant_tensor::encode_attention_prefill_tensor_paged_split(
+            encoder,
+            layout,
+            attn_layer,
+            shape,
+            q,
+            pool,
+            page_table,
+            &scratch.multirow_partial,
+            &scratch.multirow_meta,
+            out,
+        );
+    }
+
+    if !exact_block
         && encoder.device().supports_multirow_attn()
         && supports_attention_multirow_paged(shape)
     {
@@ -148,6 +166,25 @@ pub(super) fn encode_tree(
     out: &Buffer,
     scratch: &Scratch,
 ) -> Result<(), GpuError> {
+    if !exact_block
+        && encoder.supports_w4a8_mxu()
+        && nn::quant_tensor::uses_attention_prefill_tensor_paged_split_tree(layout, shape)
+    {
+        return nn::quant_tensor::encode_attention_prefill_tensor_paged_split_tree(
+            encoder,
+            layout,
+            attn_layer,
+            shape,
+            anc_masks,
+            q,
+            pool,
+            page_table,
+            &scratch.multirow_partial,
+            &scratch.multirow_meta,
+            out,
+        );
+    }
+
     if !exact_block
         && encoder.device().supports_multirow_attn()
         && supports_attention_multirow_paged(shape)

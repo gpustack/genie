@@ -204,7 +204,7 @@ pub const Q4_GROUP_SIZE: usize = 64;
 /// Whether a 2-D BF16 drafter projection should be quantized online to affine
 /// 4-bit (`group_size = 64`).
 ///
-/// Mirrors the sensitive-layer protection used by `mlx-dspark` and DFlash2:
+/// Protects quantization-sensitive DFlash2 layers:
 /// dynamic convolution kernel projections (`*_conv`), candidate selector
 /// projections/codebooks (`candidate_selector`), and norms stay in `BF16`,
 /// while backbone `mlp`, `self_attn`, and `fc` linear layers quantize to Q4G64.

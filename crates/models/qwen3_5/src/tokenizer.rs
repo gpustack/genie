@@ -180,8 +180,15 @@ enum Segment<'a> {
 /// that names an id far outside the vocabulary's own range is malformed, and
 /// sizing the index by such an id would ask for gigabytes, so the index
 /// stops at a bound and the decoder walks the vocabulary for an id past it.
-fn pieces_by_id(vocab: &HashMap<String, u32>) -> Vec<Option<Box<str>>> {
-    let bound = vocab.len().saturating_mul(4).saturating_add(1024);
+fn pieces_by_id(
+    vocab: &HashMap<String, u32>,
+    added: &HashMap<String, u32>,
+) -> Vec<Option<Box<str>>> {
+    let bound = vocab
+        .len()
+        .saturating_add(added.len())
+        .saturating_mul(4)
+        .saturating_add(1024);
     let mut pieces: Vec<Option<Box<str>>> = Vec::new();
     for (piece, id) in vocab {
         let slot = *id as usize;
@@ -192,6 +199,21 @@ fn pieces_by_id(vocab: &HashMap<String, u32>) -> Vec<Option<Box<str>>> {
             pieces.resize(slot + 1, None);
         }
         pieces[slot] = Some(piece.as_str().into());
+    }
+    // Index added tokens (`</think>`, `<tool_call>`, etc.) in the same `O(1)` table
+    // without overwriting any vocabulary entry, preserving vocab-first precedence and
+    // avoiding `O(|vocab|)` HashMap walks during streaming decode.
+    for (piece, id) in added {
+        let slot = *id as usize;
+        if slot >= bound {
+            continue;
+        }
+        if slot >= pieces.len() {
+            pieces.resize(slot + 1, None);
+        }
+        if pieces[slot].is_none() {
+            pieces[slot] = Some(piece.as_str().into());
+        }
     }
     pieces
 }
@@ -293,7 +315,7 @@ impl Tokenizer {
         }
 
         Ok(Self {
-            pieces: pieces_by_id(&parsed.model.vocab),
+            pieces: pieces_by_id(&parsed.model.vocab, &added),
             vocab: parsed.model.vocab,
             ranks,
             added,
@@ -601,5 +623,28 @@ mod tests {
         // '©', which this vocabulary stores as two separate tokens.
         let text = tokenizer().decode(&[5, 6]).expect("the indices are known");
         assert_eq!(text, "é");
+    }
+
+    #[test]
+    fn added_tokens_decode_via_indexed_pieces_without_overriding_vocab() {
+        let doc = r#"{
+            "added_tokens": [
+                {"id": 7, "content": "<|im_end|>", "special": true},
+                {"id": 3, "content": "OVERRIDE", "special": false}
+            ],
+            "pre_tokenizer": {"type": "Split", "pattern": {"Regex": "."}},
+            "model": {"type": "BPE", "vocab": {"a": 3, "Ã": 5, "©": 6}, "merges": []}
+        }"#;
+        let tok = Tokenizer::from_json(doc).expect("the document parses");
+        assert_eq!(
+            tok.decode_bytes(&[7]).expect("added token must be indexed"),
+            b"<|im_end|>"
+        );
+        assert_eq!(
+            tok.pieces.get(7).and_then(|p| p.as_deref()),
+            Some("<|im_end|>")
+        );
+        // Existing vocab entry at id 3 must not be overwritten by added_tokens.
+        assert_eq!(tok.decode_bytes(&[3]).expect("vocab entry intact"), b"a");
     }
 }

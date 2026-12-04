@@ -556,7 +556,7 @@ mod tests {
     }
 
     #[test]
-    fn sixty_four_frames_of_512_are_left_alone_under_the_frame_bounds() {
+    fn frames_64_of_512_are_left_alone_under_frame_bounds() {
         // 64*512*512 = 16777216 is below the frame max of 25165824, so the
         // maximal sequence keeps its extent and saturates the token cap alone.
         assert_eq!(
