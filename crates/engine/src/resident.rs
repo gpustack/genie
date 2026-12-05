@@ -770,22 +770,43 @@ fn is_short_tail_protected_lane(
         && short_tail_decode_rounds < SHORT_TAIL_DECODE_MAX_ROUNDS
 }
 
-fn should_hold_prefill_for_short_tail(active: &[RequestRun]) -> bool {
+fn should_hold_prefill_for_short_tail(
+    active: &[RequestRun],
+    prefilling: &VecDeque<PrefillSlot>,
+) -> bool {
+    let allow_extended_window = active.len() == 1
+        && prefilling.len() <= 1
+        && !prefilling.iter().any(|slot| {
+            matches!(
+                slot,
+                PrefillSlot::Preprocessing { .. } | PrefillSlot::PendingVisual { .. }
+            ) || matches!(slot, PrefillSlot::PendingColdAdopt(s) if s.visual.is_some())
+                || matches!(slot, PrefillSlot::Running(p) if p.visual.is_some())
+        });
     active.iter().any(|run| {
-        is_short_tail_protected_lane(
-            run.generated.len(),
-            !run.drain.pending.is_empty(),
-            run.next.is_some(),
-            run.short_tail_decode_rounds,
-        )
+        let generated_tokens = run.generated.len();
+        let has_pending_drain = !run.drain.pending.is_empty();
+        let has_next_token = run.next.is_some();
+        if generated_tokens == 1 && !has_pending_drain && !has_next_token {
+            return true;
+        }
+        allow_extended_window
+            && is_short_tail_protected_lane(
+                generated_tokens,
+                has_pending_drain,
+                has_next_token,
+                run.short_tail_decode_rounds,
+            )
     })
 }
 
 fn should_hold_prefill_for_decode(
     active: &[RequestRun],
+    prefilling: &VecDeque<PrefillSlot>,
     time_debt: &crate::scheduler_policy::TimeDebtController,
 ) -> bool {
-    !active.is_empty() && (should_hold_prefill_for_short_tail(active) || time_debt.owes_decode())
+    !active.is_empty()
+        && (should_hold_prefill_for_short_tail(active, prefilling) || time_debt.owes_decode())
 }
 
 /// Resolve the base candidate tree node budget (excluding root anchor) for
@@ -6846,7 +6867,7 @@ impl QwenResident {
         active: &mut Vec<RequestRun>,
         intake: &mut ContinuousIntake<'_>,
     ) -> Result<bool, GenerationError> {
-        const SHORT_BATCH_PREFILL_MAX_ROWS: usize = 48;
+        const SHORT_BATCH_PREFILL_MAX_ROWS: usize = 128;
         const VISUAL_TAIL_BATCH_PREFILL_MAX_ROWS: usize = 96;
         let max_lanes = crate::speculative::spec_max_lanes().clamp(2, 8);
         let mut sel_q: Vec<usize> = Vec::with_capacity(max_lanes);
@@ -9613,7 +9634,8 @@ impl QwenResident {
             // an empty speculative drain), run one decode step first so second-token
             // latency is never stalled behind a sibling's prefill chunk or cold adopt.
             self.time_debt.drop_if_uncontended(!active.is_empty());
-            let hold_prefill_for_decode = should_hold_prefill_for_decode(&active, &self.time_debt);
+            let hold_prefill_for_decode =
+                should_hold_prefill_for_decode(&active, &prefilling, &self.time_debt);
             if !hold_prefill_for_decode && !prefilling.is_empty() && !active.is_empty() {
                 if let Err(error) = self.flush_active_lane_commits(&mut active) {
                     let message = error.to_string();
@@ -9625,7 +9647,7 @@ impl QwenResident {
                     }
                 }
             }
-            while !should_hold_prefill_for_decode(&active, &self.time_debt)
+            while !should_hold_prefill_for_decode(&active, &prefilling, &self.time_debt)
                 && !prefilling.is_empty()
             {
                 // Poll any newly completed background CPU visual preprocessing tasks.

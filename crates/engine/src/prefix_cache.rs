@@ -1715,21 +1715,32 @@ impl PrefixCache {
         let snap_bytes = self.layout.snapshot_bytes() as u64;
         if shed_bytes < cap_bytes && snap_bytes > 0 {
             self.prune_dead_tracked_entries();
-            let leaves = self.live_leaf_indices();
-            let mut leaf_order = leaves;
+            let mut leaf_order = self.live_leaf_indices();
             leaf_order.sort_by_key(|&i| {
                 let e = &self.tracked_entries[i];
                 (e.last_access_ms, e.recency_seq)
             });
-            for leaf_idx in leaf_order {
+            let leaf_targets: Vec<(Namespace, Vec<u32>)> = leaf_order
+                .into_iter()
+                .map(|i| {
+                    let e = &self.tracked_entries[i];
+                    (e.namespace.clone(), e.tokens.clone())
+                })
+                .collect();
+            for (leaf_ns, leaf_tokens) in leaf_targets {
                 if shed_bytes >= cap_bytes {
                     break;
                 }
+                let Some(leaf_idx) = self
+                    .tracked_entries
+                    .iter()
+                    .position(|e| e.namespace == leaf_ns && e.tokens == leaf_tokens)
+                else {
+                    continue;
+                };
                 if self.is_entry_leased(leaf_idx) {
                     continue;
                 }
-                let leaf_ns = self.tracked_entries[leaf_idx].namespace.clone();
-                let leaf_tokens = self.tracked_entries[leaf_idx].tokens.clone();
                 let leaf_access = self.tracked_entries[leaf_idx].last_access_ms;
                 // Only strip intermediate snapshots above any fork shared with other leaves
                 // and above any ordinary ancestor turn.
@@ -2329,16 +2340,198 @@ impl PrefixCache {
         )
     }
 
+    /// Strip disposable intermediate checkpoints from unleased leaf chains
+    /// oldest-first until `live_bytes + incoming <= hot_bytes`.
+    ///
+    /// Never strips checkpoints from a leaf that extends `preserve_tokens`
+    /// under `preserve_ns` (which may be attaching checkpoints in reverse
+    /// depth order right now). When `include_protected` is `false`, protected
+    /// conversation resume points are skipped so older unprotected leaves are
+    /// stripped or evicted first.
+    fn strip_hot_intermediate_snapshots(
+        &mut self,
+        now_ms: u64,
+        incoming: u64,
+        preserve_ns: &Namespace,
+        preserve_tokens: &[u32],
+        include_protected: bool,
+    ) -> Result<(), PrefixCacheError> {
+        let snap_bytes = self.layout.snapshot_bytes() as u64;
+        if snap_bytes == 0 {
+            return Ok(());
+        }
+        self.prune_dead_tracked_entries();
+        let leaves = self.live_leaf_indices();
+        let protected = if include_protected {
+            Vec::new()
+        } else {
+            self.select_resume_point_indices(&leaves, self.max_protected_branches)
+        };
+        let mut leaf_order: Vec<usize> = leaves
+            .into_iter()
+            .filter(|i| {
+                let e = &self.tracked_entries[*i];
+                (include_protected || !protected.contains(i))
+                    && !(e.namespace == *preserve_ns && e.tokens.starts_with(preserve_tokens))
+            })
+            .collect();
+        leaf_order.sort_by_key(|&i| {
+            let e = &self.tracked_entries[i];
+            (e.last_access_ms, e.recency_seq)
+        });
+        let leaf_targets: Vec<(Namespace, Vec<u32>)> = leaf_order
+            .into_iter()
+            .map(|i| {
+                let e = &self.tracked_entries[i];
+                (e.namespace.clone(), e.tokens.clone())
+            })
+            .collect();
+        for (leaf_ns, leaf_tokens) in leaf_targets {
+            if self.cache.stats().live_bytes.saturating_add(incoming) <= self.hot_bytes {
+                return Ok(());
+            }
+            let Some(leaf_idx) = self
+                .tracked_entries
+                .iter()
+                .position(|e| e.namespace == leaf_ns && e.tokens == leaf_tokens)
+            else {
+                continue;
+            };
+            if self.is_entry_leased(leaf_idx) {
+                continue;
+            }
+            let leaf_access = self.tracked_entries[leaf_idx].last_access_ms;
+            let mut protected_floor = 0usize;
+            for (j, other) in self.tracked_entries.iter().enumerate() {
+                if j == leaf_idx || other.namespace != leaf_ns {
+                    continue;
+                }
+                if leaf_tokens.starts_with(&other.tokens) {
+                    if other.kind == PrefixEntryKind::Ordinary || self.is_entry_leased(j) {
+                        protected_floor = protected_floor.max(other.tokens.len());
+                    }
+                } else {
+                    let common = leaf_tokens
+                        .iter()
+                        .zip(other.tokens.iter())
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    protected_floor = protected_floor.max(common);
+                }
+            }
+            if leaf_ns == *preserve_ns {
+                let common = leaf_tokens
+                    .iter()
+                    .zip(preserve_tokens.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                protected_floor = protected_floor.max(common);
+            }
+            let mut removable_depths: Vec<usize> = self.tracked_entries[leaf_idx]
+                .intermediate_depths
+                .iter()
+                .copied()
+                .filter(|&d| d > protected_floor && d < leaf_tokens.len())
+                .collect();
+            removable_depths.sort_unstable();
+            removable_depths.dedup();
+            if removable_depths.is_empty() {
+                continue;
+            }
+            let deficit = self
+                .cache
+                .stats()
+                .live_bytes
+                .saturating_add(incoming)
+                .saturating_sub(self.hot_bytes);
+            let needed = deficit.div_ceil(snap_bytes) as usize;
+            let drop_count = removable_depths.len().min(needed.max(1));
+            let kept_depths: Vec<usize> = removable_depths[drop_count..].to_vec();
+
+            let full_match = self.cache.match_prefix(&leaf_ns, &leaf_tokens, leaf_access);
+            if full_match.matched_tokens() < leaf_tokens.len() {
+                continue;
+            }
+            let pages = full_match.pages().to_vec();
+            let leaf_snap = full_match
+                .snapshot()
+                .filter(|s| s.depth() == leaf_tokens.len())
+                .cloned();
+            drop(full_match);
+
+            let mut kept_snaps: Vec<(usize, Snapshot)> = Vec::with_capacity(kept_depths.len());
+            for &d in &kept_depths {
+                let sub_match = self
+                    .cache
+                    .match_prefix(&leaf_ns, &leaf_tokens[..d], leaf_access);
+                if let Some(s) = sub_match.snapshot().filter(|s| s.depth() == d).cloned() {
+                    kept_snaps.push((d, s));
+                }
+            }
+
+            let lock_indices: Vec<usize> = (0..self.tracked_entries.len())
+                .filter(|&j| {
+                    j != leaf_idx && {
+                        let other = &self.tracked_entries[j];
+                        !(other.namespace == leaf_ns
+                            && other.kind == PrefixEntryKind::Checkpoint
+                            && other.tokens.len() > protected_floor
+                            && leaf_tokens.starts_with(&other.tokens))
+                    }
+                })
+                .collect();
+            let mut leases = self.lock_entries_temporarily(&lock_indices);
+            let preserve_match = self
+                .cache
+                .match_prefix(preserve_ns, preserve_tokens, now_ms);
+            if preserve_match.matched_tokens() > 0 {
+                leases.push(self.cache.lock(&preserve_match));
+            }
+            drop(preserve_match);
+            let _ = self.cache.evict_fraction(1.0)?;
+            let reinsert = self.cache.insert(&leaf_ns, &leaf_tokens, &pages, leaf_snap);
+            if reinsert.is_ok() {
+                for (_, snap) in kept_snaps {
+                    let _ = self.cache.attach_checkpoint(&leaf_ns, &leaf_tokens, snap);
+                }
+                self.cache.touch(&leaf_ns, &leaf_tokens, leaf_access);
+            }
+            self.release_temporary_leases(leases);
+            drop(pages);
+            let _ = self.cache.evict_fraction(0.0)?;
+
+            let dropped_set: HashSet<usize> =
+                removable_depths[..drop_count].iter().copied().collect();
+            if let Some(entry) = self
+                .tracked_entries
+                .iter_mut()
+                .find(|e| e.namespace == leaf_ns && e.tokens == leaf_tokens)
+            {
+                entry
+                    .intermediate_depths
+                    .retain(|d| !dropped_set.contains(d));
+            }
+            self.tracked_entries.retain(|other| {
+                !(other.namespace == leaf_ns
+                    && other.kind == PrefixEntryKind::Checkpoint
+                    && dropped_set.contains(&other.tokens.len())
+                    && leaf_tokens.starts_with(&other.tokens))
+            });
+        }
+        Ok(())
+    }
+
     /// Staged hot-budget reclamation before storing an incoming prefix or
     /// checkpoint:
     /// 1. Evict standalone disposable `Checkpoint` leaves (excluding protected
     ///    conversation resume points and ancestors of `preserve_tokens`).
-    /// 2. Strip disposable intermediate ancestor snapshots while keeping all
-    ///    conversation resume leaves intact.
+    /// 2. Strip disposable intermediate ancestor snapshots from unprotected
+    ///    leaves while keeping protected leaves intact.
     /// 3. Evict unprotected `Ordinary` leaves oldest-first, spilling unbacked
     ///    distinct conversations to `ColdTier` (`hot_resident = false`) first.
-    /// 4. Last resort: if `live + incoming > hot_bytes` still holds, evict the
-    ///    oldest protected non-ancestor leaf after spilling it to `ColdTier`.
+    /// 4. Last resort: strip intermediate checkpoints on non-preserved
+    ///    protected leaves, then evict the oldest protected non-ancestor leaf
+    ///    after spilling it to `ColdTier`.
     /// 5. Fallback to raw `gc_with_headroom_preserving` for any untracked nodes.
     fn reclaim_hot_headroom(
         &mut self,
@@ -2406,136 +2599,19 @@ impl PrefixCache {
             self.tracked_entries.remove(victim);
         }
 
-        // Stage 2: Strip disposable intermediate ancestor snapshots.
+        // Stage 2: Strip disposable intermediate ancestor snapshots from
+        // unprotected leaves only so active/protected branches (and the leaf
+        // currently attaching checkpoints) keep their multi-turn restore points
+        // while older unprotected leaves are trimmed or evicted in Stage 3 first.
         let snap_bytes = self.layout.snapshot_bytes() as u64;
         if !has_headroom(&self.cache) && snap_bytes > 0 {
-            self.prune_dead_tracked_entries();
-            let mut leaf_order = self.live_leaf_indices();
-            leaf_order.sort_by_key(|&i| {
-                let e = &self.tracked_entries[i];
-                (e.last_access_ms, e.recency_seq)
-            });
-            for leaf_idx in leaf_order {
-                if has_headroom(&self.cache) {
-                    return Ok(());
-                }
-                if leaf_idx >= self.tracked_entries.len() || self.is_entry_leased(leaf_idx) {
-                    continue;
-                }
-                let leaf_ns = self.tracked_entries[leaf_idx].namespace.clone();
-                let leaf_tokens = self.tracked_entries[leaf_idx].tokens.clone();
-                let leaf_access = self.tracked_entries[leaf_idx].last_access_ms;
-                let mut protected_floor = 0usize;
-                for (j, other) in self.tracked_entries.iter().enumerate() {
-                    if j == leaf_idx || other.namespace != leaf_ns {
-                        continue;
-                    }
-                    if leaf_tokens.starts_with(&other.tokens) {
-                        if other.kind == PrefixEntryKind::Ordinary || self.is_entry_leased(j) {
-                            protected_floor = protected_floor.max(other.tokens.len());
-                        }
-                    } else {
-                        let common = leaf_tokens
-                            .iter()
-                            .zip(other.tokens.iter())
-                            .take_while(|(a, b)| a == b)
-                            .count();
-                        protected_floor = protected_floor.max(common);
-                    }
-                }
-                if leaf_ns == *preserve_ns {
-                    let common = leaf_tokens
-                        .iter()
-                        .zip(preserve_tokens.iter())
-                        .take_while(|(a, b)| a == b)
-                        .count();
-                    protected_floor = protected_floor.max(common);
-                }
-                let mut removable_depths: Vec<usize> = self.tracked_entries[leaf_idx]
-                    .intermediate_depths
-                    .iter()
-                    .copied()
-                    .filter(|&d| d > protected_floor && d < leaf_tokens.len())
-                    .collect();
-                removable_depths.sort_unstable();
-                removable_depths.dedup();
-                if removable_depths.is_empty() {
-                    continue;
-                }
-                let deficit = self
-                    .cache
-                    .stats()
-                    .live_bytes
-                    .saturating_add(incoming)
-                    .saturating_sub(self.hot_bytes);
-                let needed = deficit.div_ceil(snap_bytes) as usize;
-                let drop_count = removable_depths.len().min(needed.max(1));
-                let kept_depths: Vec<usize> = removable_depths[drop_count..].to_vec();
-
-                let full_match = self.cache.match_prefix(&leaf_ns, &leaf_tokens, leaf_access);
-                if full_match.matched_tokens() < leaf_tokens.len() {
-                    continue;
-                }
-                let pages = full_match.pages().to_vec();
-                let leaf_snap = full_match
-                    .snapshot()
-                    .filter(|s| s.depth() == leaf_tokens.len())
-                    .cloned();
-                drop(full_match);
-
-                let mut kept_snaps: Vec<(usize, Snapshot)> = Vec::with_capacity(kept_depths.len());
-                for &d in &kept_depths {
-                    let sub_match =
-                        self.cache
-                            .match_prefix(&leaf_ns, &leaf_tokens[..d], leaf_access);
-                    if let Some(s) = sub_match.snapshot().filter(|s| s.depth() == d).cloned() {
-                        kept_snaps.push((d, s));
-                    }
-                }
-
-                let lock_indices: Vec<usize> = (0..self.tracked_entries.len())
-                    .filter(|&j| {
-                        j != leaf_idx && {
-                            let other = &self.tracked_entries[j];
-                            !(other.namespace == leaf_ns
-                                && other.kind == PrefixEntryKind::Checkpoint
-                                && other.tokens.len() > protected_floor
-                                && leaf_tokens.starts_with(&other.tokens))
-                        }
-                    })
-                    .collect();
-                let mut leases = self.lock_entries_temporarily(&lock_indices);
-                let preserve_match = self
-                    .cache
-                    .match_prefix(preserve_ns, preserve_tokens, now_ms);
-                if preserve_match.matched_tokens() > 0 {
-                    leases.push(self.cache.lock(&preserve_match));
-                }
-                drop(preserve_match);
-                let _ = self.cache.evict_fraction(1.0)?;
-                let reinsert = self.cache.insert(&leaf_ns, &leaf_tokens, &pages, leaf_snap);
-                if reinsert.is_ok() {
-                    for (_, snap) in kept_snaps {
-                        let _ = self.cache.attach_checkpoint(&leaf_ns, &leaf_tokens, snap);
-                    }
-                    self.cache.touch(&leaf_ns, &leaf_tokens, leaf_access);
-                }
-                self.release_temporary_leases(leases);
-                drop(pages);
-                let _ = self.cache.evict_fraction(0.0)?;
-
-                let dropped_set: HashSet<usize> =
-                    removable_depths[..drop_count].iter().copied().collect();
-                self.tracked_entries[leaf_idx]
-                    .intermediate_depths
-                    .retain(|d| !dropped_set.contains(d));
-                self.tracked_entries.retain(|other| {
-                    !(other.namespace == leaf_ns
-                        && other.kind == PrefixEntryKind::Checkpoint
-                        && dropped_set.contains(&other.tokens.len())
-                        && leaf_tokens.starts_with(&other.tokens))
-                });
-            }
+            self.strip_hot_intermediate_snapshots(
+                now_ms,
+                incoming,
+                preserve_ns,
+                preserve_tokens,
+                false,
+            )?;
         }
 
         // Stage 3: Evict unprotected `Ordinary` leaves oldest-first, spilling
@@ -2584,6 +2660,20 @@ impl PrefixCache {
                 break;
             }
             self.tracked_entries.remove(victim);
+        }
+
+        // Stage 4a: Before evicting a protected resume point, strip disposable
+        // intermediate checkpoints on other protected leaves (never on a leaf
+        // that extends `preserve_tokens`, which may be attaching checkpoints
+        // in reverse depth order right now).
+        if !has_headroom(&self.cache) && snap_bytes > 0 {
+            self.strip_hot_intermediate_snapshots(
+                now_ms,
+                incoming,
+                preserve_ns,
+                preserve_tokens,
+                true,
+            )?;
         }
 
         // Stage 4: Last resort when the hot budget cannot hold the incoming
@@ -6113,6 +6203,122 @@ mod tests {
             cache.match_depth_hint(&ns, &primer_tokens),
             0,
             "oldest unrelated primer must be evicted first"
+        );
+    }
+
+    #[test]
+    fn attach_checkpoint_reverse_order_under_hot_budget_preserves_deeper_checkpoints() {
+        // Reproduces multi-turn Turn-1 checkpoint attachment in reverse depth order
+        // (`4096` -> `3200` -> `2048` -> `1536` -> `768`) when hot RAM is full of
+        // older conversations: attaching shallower checkpoints must evict older
+        // unprotected leaves rather than stripping deeper checkpoints from the
+        // brand-new Turn-1 leaf.
+        let text = fixture();
+        let page_size = 32usize;
+        let max_tokens = 8_192usize;
+        let layout = StateLayout::new(&text, max_tokens, page_size).expect("legal layout");
+        let page_bytes = layout.page_bytes();
+        let snap_bytes = layout.snapshot_bytes();
+
+        let seq_pages = 128usize; // 4,096 tokens
+        let one_leaf_bytes = (seq_pages * page_bytes + snap_bytes) as u64;
+        // Budget fits 2 leaves + 4 intermediate snapshots (~2.5 leaves), so after
+        // storing 2 stale leaves and 1 fresh leaf, reverse-order attach_checkpoint
+        // triggers `reclaim_hot_headroom` on every intermediate snapshot.
+        let hot_bytes = (one_leaf_bytes * 2 + (snap_bytes as u64) * 5).max(store_bytes(&layout));
+        let cfg = PrefixCacheConfig {
+            page_size,
+            gdn_chunk: 1,
+            hot_bytes,
+            ttl_ms: 60_000,
+            admission_total_bytes: hot_bytes * 4,
+            admission_session_bytes: hot_bytes * 4,
+            salt: "reverse-attach-ckpt".into(),
+            cold_dir: None,
+            cold_disk_quota: None,
+        };
+        let mut cache = PrefixCache::new(&cfg, &facts(), &text, max_tokens).expect("open cache");
+        cache.set_max_protected_branches(1);
+        let ns = cache.derive_namespace("reverse-attach-ckpt");
+
+        let make_pages = |seed: u64, fill: u8| -> Vec<PageRef> {
+            (0..seq_pages)
+                .map(|idx| Page::new(seed + idx as u64, vec![fill; page_bytes]))
+                .collect()
+        };
+        let make_snap = |d: usize, fill: u8| {
+            cache::restore::Snapshot::complete(
+                d,
+                CacheGatedDelta {
+                    convolution: vec![fill; 3 * 1536],
+                    recurrent: vec![fill.wrapping_add(1); 3 * 2048],
+                },
+            )
+        };
+
+        // Fill hot budget with 2 older conversations.
+        let old1: Vec<u32> = (10_000..10_000 + (seq_pages * page_size) as u32).collect();
+        cache
+            .store(
+                &ns,
+                &old1,
+                &make_pages(1_000, 1),
+                Some(make_snap(old1.len(), 1)),
+                100,
+            )
+            .expect("store old1");
+        let old2: Vec<u32> = (20_000..20_000 + (seq_pages * page_size) as u32).collect();
+        cache
+            .store(
+                &ns,
+                &old2,
+                &make_pages(2_000, 2),
+                Some(make_snap(old2.len(), 2)),
+                200,
+            )
+            .expect("store old2");
+
+        // Store fresh Turn-1 leaf at 4096 tokens, then attach intermediate
+        // checkpoints in descending depth order just like resident.rs.
+        let fresh: Vec<u32> = (30_000..30_000 + (seq_pages * page_size) as u32).collect();
+        cache
+            .store(
+                &ns,
+                &fresh,
+                &make_pages(3_000, 3),
+                Some(make_snap(fresh.len(), 3)),
+                300,
+            )
+            .expect("store fresh leaf");
+        for (i, &depth) in [3200usize, 2048, 1536, 768].iter().enumerate() {
+            assert!(
+                cache
+                    .attach_checkpoint(&ns, &fresh[..depth], make_snap(depth, (10 + i) as u8), 300)
+                    .expect("attach intermediate checkpoint"),
+                "checkpoint at depth {depth} must attach cleanly"
+            );
+        }
+
+        // Turn-2 at 80% similarity (diverges after 3296 tokens) MUST restore from 3200,
+        // NOT fall back to 768.
+        let mut turn2_80 = fresh[..3296].to_vec();
+        turn2_80.extend(90_000..90_800);
+        let m80 = cache.match_prefix(&ns, &turn2_80, 400);
+        assert_eq!(m80.matched_tokens(), 3296);
+        assert_eq!(
+            m80.snapshot_depth(),
+            Some(3200),
+            "reverse-order attach_checkpoint must not strip deeper checkpoint 3200"
+        );
+
+        let mut turn2_50 = fresh[..2080].to_vec();
+        turn2_50.extend(95_000..97_000);
+        let m50 = cache.match_prefix(&ns, &turn2_50, 400);
+        assert_eq!(m50.matched_tokens(), 2080);
+        assert_eq!(
+            m50.snapshot_depth(),
+            Some(2048),
+            "reverse-order attach_checkpoint must not strip intermediate checkpoint 2048"
         );
     }
 }
