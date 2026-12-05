@@ -190,7 +190,7 @@ To keep cross-engine comparisons fair, `tools/bench/` shares identical upstream 
 
 | Engine | Version / Commit | Weights (`Qwen3.8-27B` 4-bit) | KV / State Precision | DFlash2 Drafter (`block = 8`) | Unsupported / Skipped Workloads (Exact Reasons) |
 | --- | --- | --- | --- | --- | --- |
-| **`genie`** | `v0.1.2` | MLX `Q4G64` (`15.0 GiB` VLM) | `BF16` KV / `FP32` GDN (`BF16` default; `INT8` KV & W4A8 optional) | Shared `DFlash2-BF16` (plus optional `FP8 e4m3` on `Inkling-2-Mini` and bundled `uzu` Weaver) | Covers all text, prefix-cache, speculative, AgentX, and vision scenarios for `Qwen3.8-27B` and `Inkling-2-Mini` |
+| **`genie`** | `v0.2.1` | MLX `Q4G64` (`15.0 GiB` VLM) | `BF16` KV / `FP32` GDN (`BF16` default; `INT8` KV & W4A8 optional) | Shared `DFlash2-BF16` (plus optional `FP8 e4m3` on `Inkling-2-Mini` and bundled `uzu` Weaver) | Covers all text, prefix-cache, speculative, AgentX, and vision scenarios for `Qwen3.8-27B` and `Inkling-2-Mini` |
 | `omlx` | `46ffb230cb28` (`OMLX_WITH_CUSTOM_KERNEL=1`) | MLX `Q4G64` (`15.0 GiB` VLM) | `BF16` KV / `FP32`/`BF16` GDN (`mlx-lm`) | Shared `DFlash2-BF16` (`block = 8`) on `Qwen3.8-27B` | External DFlash2 unsupported on `inkling2_loop` (requires bundled `mtp.safetensors`) |
 | `llama.cpp` | `94be107ac2f2` | `UD-Q4_K_M` GGUF (`+mmproj-BF16`, `-fa auto`) | `FP16` KV / `FP32` GDN | `Q8_0` GGUF (`--spec-draft-n-max 7`) | No DFlash2 for `inkling2_loop`; cannot rewind GDN state on mid-turn branches |
 | `mlx-lm` | `3c5fda5c25b7` | MLX `Q4G64` (`15.0 GiB` VLM) | `BF16` KV / `BF16` GDN | Unsupported | No DFlash2 (hybrid `ArraysCache` non-trimmable); no `image_url` VLM; no `inkling2_loop` |
@@ -245,9 +245,9 @@ Sorted descending by `Per-User (tok/s)`:
 
 | Engine | Config Basis | Per-User (tok/s) | Output (tok/s) | TTFT p50 / p90 (ms) | ITL p50 / p90 (ms) | Cache Hit | Requests (Err) | Peak RSS (GiB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`genie+dflash2 (splash config)`** | `int8` KV / `auto` W4A8 / `int8` cached / SSD `8g` | **`70.87`** | **`43.33`** | `2,969.9` / `7,438.6` | **`14.12`** / `24.49` | `97.2%` | **`20 (0)`** | `16.23` |
-| `splash+dflash2` | factory (`int8` KV / `auto` W4A8 / `int8` cached / ANE / SSD `8G`) | `68.01` | `39.64` | **`2,752.7`** / **`6,444.3`** | `14.70` / `20.59` | `97.0%` | `19 (0)` | **`10.55`** |
-| **`genie+dflash2`** | factory (`bf16` KV / `bf16` `W4A16_MXU` / `exact` cached / SSD `8g`) | `64.14` | `34.79` | `3,927.2` / `7,592.0` | `15.59` / **`18.92`** | `97.0%` | `15 (0)` | `18.31` |
+| **`genie+dflash2 (splash config)`** | `int8` KV / `auto` W4A8 / `int8` cached / SSD `8g` | **`72.91`** | **`43.32`** | **`2,697.1`** / **`6,076.5`** | **`13.72`** / **`18.33`** | `97.2%` | **`20 (0)`** | `13.61` |
+| `splash+dflash2` | factory (`int8` KV / `auto` W4A8 / `int8` cached / ANE / SSD `8G`) | `68.01` | `39.64` | `2,752.7` / `6,444.3` | `14.70` / `20.59` | `97.0%` | `19 (0)` | **`10.55`** |
+| **`genie+dflash2`** | factory (`bf16` KV / `bf16` `W4A16_MXU` / `exact` cached / SSD `8g`) | `62.33` | `37.65` | `3,949.2` / `14,619.1` | `16.04` / `18.63` | `96.6%` | `16 (0)` | `17.09` |
 | `splash+dflash2 (genie config)` | `bf16` KV / `bf16` act / `exact` cached / GPU / SSD `8G` | `61.23` | `36.78` | `4,129.4` / `13,741.1` | `16.33` / `23.22` | `96.9%` | `18 (0)` | `12.07` |
 | `mlx-dspark+dflash2` | factory (`bf16` KV / 4-bit drafter / `--max-batch 2`) | `49.49` | `24.25` | `4,537.6` / `21,513.9` | `20.21` / `22.60` | `96.3%` | `15 (0)` | `15.04` |
 | `llama.cpp+dflash2` | factory (`f16` KV / `Q8_0` drafter / `-fa auto -np 2`) | `21.20` | `14.19` | `6,852.0` / `13,956.8` | `47.16` / `51.40` | **`97.7%`** | `12 (0)` | `45.50` |
@@ -258,10 +258,10 @@ Sorted descending by `Per-User (tok/s)` (`llama.cpp` does not support DFlash2 on
 
 | Engine | Config Basis | Per-User (tok/s) | Output (tok/s) | TTFT p50 / p90 (ms) | ITL p50 / p90 (ms) | Cache Hit | Requests (Err) | Peak RSS (GiB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `splash+dflash2` | factory (`int8` KV / `bf16` act / SSD `8G`) | **`119.98`** | `77.71` | `1,065.4` / `2,240.8` | **`8.34`** / `10.47` | `95.9%` | **`34 (0)`** | **`10.03`** |
+| **`genie+dflash2 (splash config)`** | `int8` KV / `auto` act / SSD `8g` | **`123.98`** | **`79.51`** | **`940.4`** / `2,512.7` | **`8.07`** / `10.71` | `96.0%` | **`35 (0)`** | `16.32` |
+| `splash+dflash2` | factory (`int8` KV / `bf16` act / SSD `8G`) | `119.98` | `77.71` | `1,065.4` / `2,240.8` | `8.34` / **`10.47`** | `95.9%` | `34 (0)` | **`10.03`** |
 | `splash+dflash2 (genie config)` | `bf16` KV / `bf16` act / `all` rows / SSD `8G` | `116.89` | `73.61` | `1,048.5` / **`2,067.1`** | `8.56` / `10.49` | `95.9%` | `29 (0)` | `13.44` |
-| **`genie+dflash2 (splash config)`** | `int8` KV / `auto` act / SSD `8g` | `113.64` | **`77.75`** | **`888.6`** / `2,551.5` | `8.80` / `10.74` | `95.8%` | `33 (0)` | `14.58` |
-| **`genie+dflash2`** | factory (`bf16` KV / `bf16` act / SSD `8g`) | `112.96` | `75.98` | `1,174.7` / `2,659.0` | `8.86` / **`10.23`** | `95.8%` | `32 (0)` | `17.25` |
+| **`genie+dflash2`** | factory (`bf16` KV / `bf16` act / SSD `8g`) | `108.01` | `78.04` | `959.0` / `2,339.3` | `9.27` / `11.64` | `96.0%` | `34 (0)` | `18.44` |
 | `mlx-dspark+dflash2` | factory (`bf16` KV / 4-bit drafter / `--max-batch 2`) | `43.89` | `20.25` | `2,657.4` / `4,906.6` | `22.80` / `25.58` | **`97.1%`** | `16 (0)` | `15.79` |
 
 Reproduction command (replace `<model>` with `qwen3.8-27b` or `inkling-2-mini`, and `<profile>` with `native`, `genie`, `splash`, or `uzu`; run `--list-profiles` to inspect all alignments):
@@ -284,10 +284,10 @@ Sorted ascending by `E2E Latency (s)` (`2048 / Prefill 2048 + 256 / Decode 1×`)
 
 | Engine | Config Basis | E2E Latency (s) | Prefill 512 (tok/s / TTFT) | Prefill 2048 (tok/s / TTFT) | Decode 1× (tok/s) | Decode 2× / 4× / 8× (tok/s) | Peak RSS (GiB) | Greedy Match |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`genie (splash config)`** | `int8` KV / `int8` W4A8 act | **`9.42`** | **`1,582.6`** / **`589 ms`** | **`1,511.9`** / **`2373 ms`** | `31.73` | `56.25` / `97.15` / **`169.27`** | `16.45` | `100.0%` |
-| `mlx-dspark` | factory (`bf16` KV, `--max-batch 8`) | `10.01` | `827.1` / `1127 ms` | `857.0` / `4187 ms` | **`33.61`** | `52.92` / `90.27` / `152.95` | `14.57` | `100.0%` |
-| **`genie`** | factory (`bf16` KV / `bf16` act) | `10.09` | `922.3` / `1010 ms` | `957.8` / `3746 ms` | `32.19` | **`58.00`** / **`98.11`** / `164.28` | `17.20` | `100.0%` |
-| `omlx` | factory (`bf16` KV, custom Metal kernels) | `10.25` | `935.4` / `996 ms` | `955.2` / `3756 ms` | `31.60` | `49.98` / `87.57` / `134.93` | **`6.23`** | `100.0%` |
+| **`genie`** | factory (`bf16` KV / `bf16` act) | **`9.54`** | `1,046.7` / `890 ms` | `1,011.1` / `3549 ms` | **`34.06`** | **`58.32`** / **`102.01`** / **`172.04`** | **`4.47`** | `100.0%` |
+| **`genie (splash config)`** | `int8` KV / `int8` W4A8 act | `9.89` | **`1,256.0`** / **`742 ms`** | **`1,337.8`** / **`2682 ms`** | `30.61` | `54.51` / `95.37` / `167.97` | `4.48` | `100.0%` |
+| `mlx-dspark` | factory (`bf16` KV, `--max-batch 8`) | `10.01` | `827.1` / `1127 ms` | `857.0` / `4187 ms` | `33.61` | `52.92` / `90.27` / `152.95` | `14.57` | `100.0%` |
+| `omlx` | factory (`bf16` KV, custom Metal kernels) | `10.25` | `935.4` / `996 ms` | `955.2` / `3756 ms` | `31.60` | `49.98` / `87.57` / `134.93` | `6.23` | `100.0%` |
 | `mlx-lm` | factory (`bf16` KV) | `10.25` | `727.9` / `1280 ms` | `792.1` / `4530 ms` | `33.39` | `57.83` / `82.73` / `95.16` | `14.54` | `100.0%` |
 | `llama.cpp` | factory (`f16` KV, `-fa auto`, `-np 8`) | `13.25` | `438.7` / `1678 ms` | `510.2` / `5684 ms` | `27.73` | `35.33` / `65.86` / `110.98` | `24.50` | `100.0%` |
 
@@ -297,12 +297,12 @@ Turn-2 prefill throughput on `~3900`-token branching prompts sharing `0%`–`80%
 
 | Engine | Config Basis | Multi-Turn 0% (1× / 8× tok/s) | Multi-Turn 20% (1× / 8× tok/s) | Multi-Turn 50% (1× / 8× tok/s) | Multi-Turn 80% (1× / 8× tok/s) | 80% 8× Wall | Peak RSS (GiB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`genie+dflash2 (splash config)`** | `int8` KV / `int8` W4A8 act / `int8` cached state | `1,500.6` / `1,333.2` | `1,306.2` / `1,179.4` | `1,171.0` / `1,143.4` | `5,012.1` / **`4,749.1`** | **`7.0 s`** | `13.50` |
-| **`genie (splash config)`** | `int8` KV / `int8` W4A8 act / `int8` cached state | `1,389.3` / `1,264.4` | `1,316.7` / `1,335.9` | `2,009.5` / `2,119.3` | **`5,288.2`** / `4,691.9` | `7.1 s` | `8.71` |
-| **`genie+dflash2 (uzu config)`** | `uzu` checkpoint + DFlash2 (`bf16` KV / GPU) | `1,293.6` / `1,300.0` | **`1,479.2`** / `1,393.5` | **`2,235.5`** / **`2,181.3`** | `4,920.5` / `4,547.6` | `7.2 s` | `10.45` |
-| `splash+dflash2` | factory (`int8` KV / `int8` cached states) | **`1,520.9`** / **`1,471.7`** | `1,351.5` / **`1,429.3`** | `1,269.2` / `2,130.0` | `1,239.6` / `3,825.8` | `8.7 s` | **`3.97`** (mmap) |
-| **`genie+dflash2`** | factory (`bf16` KV / RAM radix) | `937.1` / `852.9` | `970.0` / `925.7` | `1,453.0` / `1,440.0` | `3,146.1` / `3,048.9` | `10.9 s` | `22.93` |
-| **`genie`** | factory (`bf16` KV / RAM radix) | `947.9` / `866.8` | `938.2` / `915.0` | `1,417.2` / `1,406.2` | `3,045.1` / `3,005.4` | `11.0 s` | `22.87` |
+| **`genie+dflash2 (splash config)`** | `int8` KV / `int8` W4A8 act / `int8` cached state | `1,515.5` / `1,345.5` | `1,323.2` / `1,216.1` | `2,241.9` / **`2,249.5`** | **`5,403.0`** / **`4,973.7`** | **`6.7 s`** | `16.44` |
+| **`genie (splash config)`** | `int8` KV / `int8` W4A8 act / `int8` cached state | `1,503.4` / `1,287.5` | `1,441.1` / `1,368.0` | `2,158.2` / `2,176.5` | `4,814.6` / `4,653.6` | `7.1 s` | `16.29` |
+| **`genie+dflash2 (uzu config)`** | `uzu` checkpoint + DFlash2 (`bf16` KV / GPU) | `1,480.7` / `1,423.2` | **`1,703.0`** / **`1,497.9`** | **`2,348.1`** / `2,174.0` | `5,150.4` / `4,595.4` | `7.1 s` | `12.36` |
+| `splash+dflash2` | factory (`int8` KV / `int8` cached states) | **`1,520.9`** / **`1,471.7`** | `1,351.5` / `1,429.3` | `1,269.2` / `2,130.0` | `1,239.6` / `3,825.8` | `8.7 s` | **`3.97`** (mmap) |
+| **`genie+dflash2`** | factory (`bf16` KV / RAM radix) | `997.3` / `909.5` | `1,048.8` / `989.9` | `1,582.4` / `1,553.0` | `3,618.2` / `3,373.8` | `9.8 s` | `13.49` |
+| **`genie`** | factory (`bf16` KV / RAM radix) | `991.0` / `893.1` | `983.2` / `968.3` | `1,529.7` / `1,510.3` | `3,332.0` / `3,281.3` | `10.1 s` | `12.87` |
 | `splash+dflash2 (genie config)` | `bf16` KV / `exact` cached states / GPU | `1,040.2` / `992.4` | `904.4` / `1,010.5` | `847.0` / `1,430.7` | `837.0` / `2,598.0` | `12.8 s` | `11.14` |
 | `omlx+dflash2` | factory (`bf16` KV, hot 8GB + SSD 8GB) | `825.2` / `784.5` | `744.5` / `865.6` | `1,378.5` / `1,394.0` | `1,330.2` / `2,287.6` | `14.5 s` | `18.89` |
 | `omlx` | factory (`bf16` KV, hot 8GB + SSD 8GB) | `830.6` / `806.0` | `745.8` / `746.3` | `1,369.7` / `1,392.6` | `1,326.0` / `1,377.4` | `24.1 s` | `15.98` |
@@ -316,10 +316,10 @@ Sorted ascending by `E2E Latency (s)`:
 
 | Engine | Config Basis | E2E Latency (s) | Prefill 512 (tok/s / TTFT) | Prefill 2048 (tok/s / TTFT) | Decode 1× (tok/s) | Decode 2× / 4× / 8× (tok/s) | Peak RSS (GiB) | Greedy Match |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`genie+dflash2 (splash config)`** | `int8` KV / `int8` W4A8 act | **`3.82`** | **`1,562.6`** / **`596 ms`** | **`1,667.0`** / **`2152 ms`** | **`98.67`** (`3.11×`) | `145.96` / `221.29` / `291.46` | `13.50` | `100.0%` |
-| `splash+dflash2` | factory (`int8` KV / `auto` W4A8 / `auto` rows) | `4.54` | `1,406.0` / `663 ms` | `1,356.3` / `2645 ms` | `84.50` | **`161.17`** / **`238.58`** / **`310.70`** | `4.68` (mmap) | `100.0%` |
+| **`genie+dflash2 (splash config)`** | `int8` KV / `int8` W4A8 act | **`4.16`** | `1,377.5` / `677 ms` | **`1,455.6`** / **`2465 ms`** | **`92.96`** (`3.04×`) | **`165.62`** / **`263.29`** / `293.82` | `6.28` | `100.0%` |
+| `splash+dflash2` | factory (`int8` KV / `auto` W4A8 / `auto` rows) | `4.54` | **`1,406.0`** / **`663 ms`** | `1,356.3` / `2645 ms` | `84.50` | `161.17` / `238.58` / **`310.70`** | `4.68` (mmap) | `100.0%` |
+| **`genie+dflash2`** | factory (`bf16` KV / `bf16` act) | `5.05` | `1,081.6` / `862 ms` | `1,015.4` / `3534 ms` | `84.40` (`2.48×`) | `154.61` / `218.11` / `245.59` | `6.33` | `100.0%` |
 | `splash+dflash2 (genie config)` | `bf16` KV / `bf16` act / `all` rows / GPU | `5.32` | `772.8` / `1206 ms` | `884.4` / `4057 ms` | `85.12` | `134.51` / `197.27` / `197.11` | **`4.46`** (mmap) | `100.0%` |
-| **`genie+dflash2`** | factory (`bf16` KV / `bf16` act) | `5.55` | `940.0` / `991 ms` | `929.6` / `3860 ms` | `76.48` (`2.38×`) | `119.71` / `159.20` / `207.26` | `18.97` | `100.0%` |
 | `omlx+dflash2` | factory (`bf16` KV, custom Metal kernels) | `6.04` | `933.7` / `998 ms` | `977.9` / `3669 ms` | `64.87` (`2.05×`) | `93.07` / `153.83` / `182.25` | `9.79` | `100.0%` |
 | `mlx-dspark+dflash2` | factory (`bf16` KV, 4-bit drafter, `--max-batch 8`) | `7.08` | `1,116.2` / `835 ms` | `695.9` / `5156 ms` | `61.94` (`1.84×`) | `66.96` / `67.41` / `67.58` | `14.94` | `100.0%` |
 | `llama.cpp+dflash2` | factory (`f16` KV, `Q8_0` drafter) | `9.18` | `429.6` / `1713 ms` | `497.3` / `5831 ms` | `50.62` (`1.83×`) | `70.04` / `60.81` / `74.79` | `28.23` | `100.0%` |
@@ -330,10 +330,10 @@ Sorted ascending by `E2E Latency (s)`:
 
 | Engine | Config Basis | E2E Latency (s) | Prefill 512 (tok/s / TTFT) | Prefill 2048 (tok/s / TTFT) | Decode 1× (tok/s) | Decode 2× / 4× / 8× (tok/s) | Peak RSS (GiB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`genie+dflash2 (uzu config)`** | `uzu` checkpoint + DFlash2-BF16 (`bf16`, GPU) | **`3.88`** | `1,682.5` / `528 ms` | `1,646.8` / `2153 ms` | **`97.20`** (`2.88×`) | **`150.29`** / **`241.10`** / **`329.73`** | `4.60` |
-| **`genie+dflash2 (uzu bundled)`** | `uzu` checkpoint + bundled 4-bit Weaver (`bf16`, GPU) | `4.20` | **`1,682.7`** / **`528 ms`** | **`1,689.8`** / **`2098 ms`** | `85.62` (`2.54×`) | `49.42` / `84.71` / `131.89` | `3.03` |
+| **`genie+dflash2 (uzu config)`** | `uzu` checkpoint + DFlash2-BF16 (`bf16`, GPU) | **`3.74`** | **`1,525.5`** / **`583 ms`** | **`1,561.9`** / **`2270 ms`** | **`105.36`** (`3.33×`) | **`174.98`** / **`281.49`** / **`308.48`** | `4.66` |
+| **`genie+dflash2 (uzu bundled)`** | `uzu` checkpoint + bundled 4-bit Weaver (`bf16`, GPU) | `4.78` | `1,215.7` / `731 ms` | `1,309.0` / `2708 ms` | `79.51` (`2.51×`) | `108.50` / `159.63` / `201.47` | `3.05` |
 | `uzu (bundled df2)` | factory (`uzu` checkpoint + bundled `16`-node spec) | `5.17` | `1,359.7` / `685 ms` | `1,189.8` / `3016 ms` | `74.14` |  | `15.45` |
-| `genie (uzu config)` | `uzu` checkpoint baseline (`bf16`, no spec) | `8.82` | `1,593.9` / `558 ms` | `1,667.4` / `2126 ms` | `33.72` | `57.81` / `105.21` / `187.83` | **`2.85`** |
+| `genie (uzu config)` | `uzu` checkpoint baseline (`bf16`, no spec) | `9.46` | `1,401.5` / `634 ms` | `1,497.8` / `2367 ms` | `31.64` | `56.22` / `103.78` / `186.72` | **`2.86`** |
 
 *(Note: `uzu` uses a single `Mutex<ChatSession>` and serializes concurrent requests, so `Decode 2× / 4× / 8×` is omitted.)*
 
@@ -343,13 +343,13 @@ Sorted ascending by `E2E Latency (s)`:
 
 | Engine | Config Basis | Cold 8× (p50 TTFT / agg tok/s / wall) | Reuse 8× (agg tok/s) | Cold 1× TTFT | Cold Decode (tok/s) | Cold 2× (p50 TTFT / agg tok/s / wall) | Cold 4× (p50 TTFT / agg tok/s / wall) | Reuse T2 TTFT | Peak RSS (GiB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`genie+dflash2 (splash config)`** | `int8` KV / `int8` W4A8 act / `int8` cached state | **`5,778 ms`** / **`46.5`** / **`11.0 s`** | **`300.9`** | **`884 ms`** | `74.91` | **`1,402 ms`** / **`45.3`** / **`2.8 s`** | **`2,604 ms`** / **`51.0`** / **`5.0 s`** | **`105 ms`** | `6.86` |
-| `splash+dflash2` | factory (`int8` KV / `auto` W4A8) | `7,214 ms` / `36.1` / `14.2 s` | `281.9` | `1,142 ms` | **`95.96`** | `1,906 ms` / `37.4` / `3.4 s` | `3,589 ms` / `38.5` / `6.7 s` | `113 ms` | `5.27` (mmap) |
-| **`genie+dflash2`** | factory (`bf16` KV / `bf16` act) | `7,508 ms` / `35.0` / `14.6 s` | `210.2` | `1,299 ms` | `80.34` | `2,041 ms` / `34.0` / `3.8 s` | `3,673 ms` / `35.3` / `7.2 s` | `139 ms` | `13.47` |
-| **`genie`** | factory (`bf16` KV / `bf16` act) | `8,051 ms` / `30.6` / `16.7 s` | `134.5` | `1,698 ms` | `31.12` | `2,079 ms` / `26.1` / `4.9 s` | `4,273 ms` / `28.3` / `9.1 s` | `135 ms` | `22.21` |
+| **`genie+dflash2 (splash config)`** | `int8` KV / `int8` W4A8 act / `int8` cached state | **`6,906 ms`** / **`40.7`** / **`12.6 s`** | **`288.9`** | **`1,014 ms`** | **`105.26`** | **`1,451 ms`** / **`46.4`** / **`2.8 s`** | **`3,002 ms`** / **`46.6`** / **`5.5 s`** | **`103 ms`** | `10.03` |
+| `splash+dflash2` | factory (`int8` KV / `auto` W4A8) | `7,214 ms` / `36.1` / `14.2 s` | `281.9` | `1,142 ms` | `95.96` | `1,906 ms` / `37.4` / `3.4 s` | `3,589 ms` / `38.5` / `6.7 s` | `113 ms` | `5.27` (mmap) |
+| **`genie+dflash2`** | factory (`bf16` KV / `bf16` act) | `9,256 ms` / `30.8` / `16.6 s` | `228.0` | `1,496 ms` | `90.83` | `2,256 ms` / `33.2` / `3.9 s` | `4,405 ms` / `32.2` / `8.0 s` | `123 ms` | `12.56` |
 | `omlx+dflash2` | factory (`bf16` KV, hot 8GB + SSD 8GB) | `14,330 ms` / `28.7` / `17.8 s` | `104.8` | `1,712 ms` | `63.01` | `3,840 ms` / `24.1` / `5.3 s` | `6,861 ms` / `28.8` / `8.9 s` | `279 ms` | `17.16` |
 | `splash+dflash2 (genie config)` | `bf16` KV / `bf16` act / GPU | `9,441 ms` / `28.4` / `18.0 s` | `221.8` | `1,568 ms` | `87.46` | `2,610 ms` / `29.6` / `4.3 s` | `4,851 ms` / `29.5` / `8.7 s` | `174 ms` | **`4.57`** (mmap) |
 | `omlx` | factory (`bf16` KV, hot 8GB + SSD 8GB) | `14,304 ms` / `28.2` / `18.2 s` | `84.5` | `1,959 ms` | `31.22` | `3,441 ms` / `21.6` / `5.9 s` | `6,880 ms` / `26.2` / `9.8 s` | `302 ms` | `16.87` |
+| **`genie`** | factory (`bf16` KV / `bf16` act) | `10,158 ms` / `25.1` / `20.4 s` | `145.6` | `1,560 ms` | `32.55` | `2,071 ms` / `26.0` / `4.9 s` | `4,481 ms` / `25.9` / `9.9 s` | `116 ms` | `9.84` |
 | `llama.cpp` | factory (`mmproj-BF16`, `f16` KV) | `18,523 ms` / `22.2` / `23.0 s` | `21.0` | `2,489 ms` | `27.91` | `4,362 ms` / `16.5` / `7.7 s` | `8,916 ms` / `20.0` / `12.8 s` | `482 ms` | `33.11` |
 | `llama.cpp+dflash2` | factory (`mmproj-BF16`, `Q8_0` drafter) | `18,730 ms` / `20.3` / `25.3 s` | `21.1` | `2,805 ms` | `45.85` | `4,778 ms` / `18.4` / `7.0 s` | `9,062 ms` / `18.8` / `13.6 s` | `510 ms` | `37.39` |
 
@@ -432,11 +432,11 @@ Sorted ascending by `E2E Latency (s)`:
 
 | Engine | Config Basis | E2E Latency (s) | Prefill 512 (tok/s / TTFT) | Prefill 2048 (tok/s / TTFT) | Decode 1× (tok/s) | Decode 2× / 4× / 8× (tok/s) | Peak RSS (GiB) | Greedy Match |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `omlx` | factory (`bf16` KV, custom Metal kernels) | **`3.41`** | `3,061.0` / `345 ms` | **`3,499.2`** / **`1198 ms`** | **`90.54`** | `94.24` / `143.40` / `175.95` | `6.81` | `100.0%` |
-| **`genie`** | factory (`bf16` KV / `bf16` act) | `3.60` | `3,326.9` / `317 ms` | `3,233.7` / `1296 ms` | `86.43` | **`122.67`** / **`181.20`** / **`265.45`** | `16.02` | `100.0%` |
-| **`genie (splash config)`** | `int8` KV / `int8` W4A8 act | `4.11` | **`3,637.2`** / **`290 ms`** | `3,337.9` / `1256 ms` | `73.23` | `117.54` / `176.96` / `258.31` | `16.03` | `100.0%` |
+| `omlx` | factory (`bf16` KV, custom Metal kernels) | **`3.41`** | `3,061.0` / `345 ms` | `3,499.2` / `1198 ms` | **`90.54`** | `94.24` / `143.40` / `175.95` | `6.81` | `100.0%` |
+| **`genie`** | factory (`bf16` KV / `bf16` act) | `3.78` | `3,533.1` / `299 ms` | `2,954.1` / `1419 ms` | `82.87` | `111.31` / `177.28` / `311.12` | **`3.18`** | `100.0%` |
+| **`genie (splash config)`** | `int8` KV / `int8` W4A8 act | `3.97` | **`3,711.8`** / **`284 ms`** | **`3,927.0`** / **`1067 ms`** | `74.27` | **`117.54`** / **`187.73`** / **`340.51`** | **`3.18`** | `100.0%` |
 | `mlx-dspark` | factory (`bf16` KV, `--max-batch 8`) | `4.29` | `1,694.9` / `622 ms` | `1,964.3` / `2134 ms` | `78.75` | `103.77` / `149.81` / `192.97` | `15.54` | `100.0%` |
-| `strata` | factory (`.strata` `SQv2-20`, `fp16` KV) | `4.96` | `1,920.2` / `549 ms` | `2,165.5` / `1935 ms` | `63.85` | `90.64` / `130.00` / `199.44` | **`6.80`** (mmap) | `100.0%` |
+| `strata` | factory (`.strata` `SQv2-20`, `fp16` KV) | `4.96` | `1,920.2` / `549 ms` | `2,165.5` / `1935 ms` | `63.85` | `90.64` / `130.00` / `199.44` | `6.80` (mmap) | `100.0%` |
 | `strata (M5 EXACT)` | `.strata` exact preset (`fp16` KV / `bf16` act) | `5.07` | `1,955.4` / `540 ms` | `2,047.8` / `2047 ms` | `62.87` | `80.91` / `113.40` / `143.73` | `24.66` | `100.0%` |
 | `llama.cpp` | factory (`f16` KV, `-fa auto`, `-np 8`) | `11.16` | `527.9` / `1394 ms` | `396.0` / `7324 ms` | `42.73` | `57.81` / `80.44` / `96.02` | `21.94` | `100.0%` |
 
@@ -446,10 +446,10 @@ Sorted descending by `Multi-Turn 80% (8×)`:
 
 | Engine | Config Basis | Multi-Turn 0% (1× / 8× tok/s) | Multi-Turn 20% (1× / 8× tok/s) | Multi-Turn 50% (1× / 8× tok/s) | Multi-Turn 80% (1× / 8× tok/s) | 80% 8× Wall | Peak RSS (GiB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`genie+dflash2 (splash config)`** | `int8` KV / `int8` W4A8 act / `BF16` drafter | `3,033.5` / **`3,303.2`** | `3,850.2` / **`3,888.2`** | **`5,387.6`** / **`5,766.8`** | **`11,986.9`** / **`10,999.9`** | **`3.6 s`** | `18.13` |
-| **`genie (splash config)`** | `int8` KV / `int8` W4A8 act / dual-pool radix | `2,984.9` / `3,123.8` | **`3,982.7`** / `3,850.2` | `5,184.9` / `5,388.0` | `10,674.8` / `10,250.4` | `3.9 s` | `15.81` |
-| **`genie`** | factory (`bf16` KV / dual-pool RAM radix) | **`3,064.0`** / `3,070.8` | `3,659.1` / `3,604.7` | `5,106.8` / `5,302.2` | `11,096.3` / `9,582.0` | `4.2 s` | `15.81` |
-| **`genie+dflash2`** | factory (`bf16` KV / `BF16` drafter) | **`3,260.8`** / `3,153.7` | `3,799.3` / `3,745.1` | `5,316.7` / `4,668.2` | `11,199.4` / `9,700.1` | `4.1 s` | `18.05` |
+| **`genie+dflash2 (splash config)`** | `int8` KV / `int8` W4A8 act / `BF16` drafter | `3,173.9` / `3,336.8` | **`4,073.5`** / **`4,007.6`** | `5,311.7` / **`4,987.7`** | `11,399.1` / **`9,233.6`** | **`4.3 s`** | `7.43` |
+| **`genie (splash config)`** | `int8` KV / `int8` W4A8 act / dual-pool radix | **`3,859.1`** / **`3,520.2`** | `3,999.6` / `3,990.7` | **`5,421.2`** / `4,914.7` | **`11,609.9`** / `9,110.7` | `4.4 s` | `3.02` |
+| **`genie+dflash2`** | factory (`bf16` KV / `BF16` drafter) | `2,905.8` / `3,108.2` | `3,760.8` / `3,648.1` | `4,792.7` / `4,579.0` | `10,424.1` / `8,475.0` | `4.7 s` | `7.43` |
+| **`genie`** | factory (`bf16` KV / dual-pool RAM radix) | `3,618.0` / `3,190.5` | `3,760.7` / `3,582.2` | `4,822.5` / `4,172.8` | `10,394.3` / `8,425.2` | `4.8 s` | `3.02` |
 | `splash+dflash2` | factory (`int8` KV / `auto` W4A8 / `BF16` drafter) | `2,337.4` / `2,538.5` | `2,473.0` / `2,849.7` | `2,477.6` / `4,277.4` | `2,370.3` / `7,915.1` | `5.1 s` | **`2.92`** (mmap) |
 | `splash+dflash2 (genie config)` | `bf16` KV / `bf16` act / GPU / `BF16` drafter | `2,374.6` / `2,448.2` | `2,395.5` / `2,843.0` | `2,433.9` / `4,102.5` | `2,247.4` / `7,268.6` | `5.5 s` | `10.54` |
 | `omlx` | factory (`bf16` KV, hot 8GB + SSD 8GB) | `2,276.7` / `2,261.1` | `2,120.7` / `2,503.4` | `3,180.0` / `3,383.4` | `2,698.3` / `5,513.6` | `7.3 s` | `15.92` |
@@ -465,11 +465,11 @@ Sorted ascending by `E2E Latency (s)`:
 
 | Engine | Config Basis | E2E Latency (s) | Prefill 512 (tok/s / TTFT) | Prefill 2048 (tok/s / TTFT) | Decode 1× (tok/s) | Decode 2× / 4× / 8× (tok/s) | Peak RSS (GiB) | Greedy Match |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`genie+dflash2`** | factory (`bf16` KV / `bf16` act, shared `BF16` drafter) | **`2.28`** | `3,358.0` / `314 ms` | `3,185.4` / `1316 ms` | `156.68` (`1.81×`) | `169.27` / `263.70` / `402.99` | `18.05` | `100.0%` |
+| **`genie+dflash2`** | factory (`bf16` KV / `bf16` act, shared `BF16` drafter) | **`2.15`** | `3,566.2` / `296 ms` | `3,729.8` / `1124 ms` | `160.41` (`1.94×`) | **`222.03`** / **`302.97`** / `365.56` | `3.76` | `100.0%` |
+| **`genie+dflash2 (splash config)`** | `int8` KV / `int8` W4A8 act (shared `BF16` drafter) | `2.31` | **`3,717.5`** / **`284 ms`** | **`3,978.9`** / **`1053 ms`** | `142.31` (`1.92×`) | `220.79` / `300.21` / `372.22` | `3.76` | `100.0%` |
 | `splash+dflash2 (genie config)` | `bf16` KV / `bf16` act / `all` rows / GPU (shared `BF16` drafter) | `2.37` | `3,393.8` / `311 ms` | `2,455.3` / `1707 ms` | **`166.91`** | `179.36` / `263.25` / `375.46` | `3.16` (mmap) | `100.0%` |
-| `splash+dflash2` | factory (`int8` KV / `auto` W4A8, shared `BF16` drafter) | `2.78` | `2,363.4` / `446 ms` | `1,924.7` / `2178 ms` | `149.03` | **`198.35`** / **`271.58`** / `398.87` | **`2.80`** (mmap) | `100.0%` |
-| **`genie+dflash2 (splash config)`** | `int8` KV / `int8` W4A8 act (shared `BF16` drafter) | `2.88` | **`3,655.8`** / **`289 ms`** | **`3,218.7`** / **`1302 ms`** | `113.92` (`1.56×`) | `165.41` / `265.43` / **`419.18`** | `16.49` | `100.0%` |
-| **`genie+dflash2 (FP8 drafter)`** | optional `FP8 e4m3` drafter (`bf16` KV / `bf16` act) | `3.20` | `2,359.3` / `447 ms` | `2,161.1` / `1939 ms` | `113.73` | `159.50` / `227.37` / `347.09` | `16.73` | `100.0%` |
+| **`genie+dflash2 (FP8 drafter)`** | optional `FP8 e4m3` drafter (`bf16` KV / `bf16` act) | `2.57` | `3,458.5` / `305 ms` | `3,368.9` / `1244 ms` | `130.59` | `204.46` / `276.34` / `335.23` | `4.00` | `100.0%` |
+| `splash+dflash2` | factory (`int8` KV / `auto` W4A8, shared `BF16` drafter) | `2.78` | `2,363.4` / `446 ms` | `1,924.7` / `2178 ms` | `149.03` | `198.35` / `271.58` / **`398.87`** | **`2.80`** (mmap) | `100.0%` |
 | `strata+dflash2 (M5 FAST)` | `.strata` `INT8` + `FP8` KV + `Q8/SF4` (lossy) | `4.14` | `2,743.2` / `385 ms` | `2,702.9` / `1551 ms` | `75.63` (`1.18×`) | `88.81` / `122.58` / `189.85` | `24.80` | `15.0%` (lossy) |
 | `mlx-dspark+dflash2` | factory (`bf16` KV, 4-bit drafter, `--max-batch 8`) | `4.79` | `1,655.9` / `637 ms` | `1,396.7` / `3001 ms` | `77.09` (`0.98×`) | `90.50` / `112.29` / `148.34` | `15.75` | `100.0%` |
 
@@ -479,10 +479,10 @@ Sorted descending by `Cold 8×` aggregate `tok/s`:
 
 | Engine | Config Basis | Cold 8× (p50 TTFT / agg tok/s / wall) | Reuse 8× (agg tok/s) | Cold 1× TTFT | Cold Decode (tok/s) | Cold 2× (p50 TTFT / agg tok/s / wall) | Cold 4× (p50 TTFT / agg tok/s / wall) | Reuse T2 TTFT | Peak RSS (GiB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`genie+dflash2`** | factory (`bf16` KV / shared `BF16` drafter) | `2,139 ms` / **`134.4`** / **`3.8 s`** | `494.7` | `304 ms` | `133.91` | `659 ms` / **`99.7`** / **`1.3 s`** | `1,238 ms` / **`122.2`** / **`2.1 s`** | **`94 ms`** | `16.98` |
-| **`genie+dflash2 (splash config)`** | `int8` KV / `int8` W4A8 act (shared `BF16` drafter) | `2,542 ms` / `115.2` / `4.4 s` | `429.9` | `355 ms` | `99.57` | `755 ms` / `84.6` / `1.5 s` | `1,645 ms` / `95.0` / `2.7 s` | `116 ms` | `17.17` |
-| **`genie`** | factory (`bf16` KV / dual-pool radix) | **`2,018 ms`** / `96.8` / `5.3 s` | `239.7` | `369 ms` | `72.02` | **`652 ms`** / `69.0` / `1.9 s` | **`1,193 ms`** / `81.9` / `3.1 s` | `110 ms` | `16.21` |
-| `splash+dflash2` | factory (`int8` KV / `auto` W4A8 / `BF16` drafter) | `2,563 ms` / `95.6` / `5.4 s` | **`503.1`** | **`300 ms`** | **`179.22`** | `715 ms` / `84.4` / `1.5 s` | `1,330 ms` / `89.7` / `2.9 s` | `118 ms` | **`4.02`** (mmap) |
+| **`genie+dflash2`** | factory (`bf16` KV / shared `BF16` drafter) | `2,257 ms` / **`111.2`** / **`4.6 s`** | **`508.3`** | `290 ms` | `148.27` | **`636 ms`** / **`91.4`** / **`1.4 s`** | `1,201 ms` / **`103.6`** / **`2.5 s`** | `88 ms` | `4.99` |
+| **`genie+dflash2 (splash config)`** | `int8` KV / `int8` W4A8 act (shared `BF16` drafter) | `2,254 ms` / `110.3` / **`4.6 s`** | `447.5` | `304 ms` | `138.68` | `679 ms` / `84.3` / `1.5 s` | `1,306 ms` / `96.2` / `2.7 s` | `96 ms` | `5.00` |
+| **`genie`** | factory (`bf16` KV / dual-pool radix) | **`2,164 ms`** / `99.1` / `5.2 s` | `368.2` | **`286 ms`** | `76.87` | `705 ms` / `65.8` / `1.9 s` | **`1,143 ms`** / `88.4` / `2.9 s` | **`85 ms`** | **`3.54`** |
+| `splash+dflash2` | factory (`int8` KV / `auto` W4A8 / `BF16` drafter) | `2,563 ms` / `95.6` / `5.4 s` | `503.1` | `300 ms` | **`179.22`** | `715 ms` / `84.4` / `1.5 s` | `1,330 ms` / `89.7` / `2.9 s` | `118 ms` | `4.02` (mmap) |
 | `splash+dflash2 (genie config)` | `bf16` KV / `bf16` act / GPU / `BF16` drafter | `2,575 ms` / `93.6` / `5.5 s` | `487.5` | `312 ms` | `151.25` | `775 ms` / `78.8` / `1.6 s` | `1,359 ms` / `85.1` / `3.0 s` | `119 ms` | `4.98` (mmap) |
 | `omlx` | factory (`bf16` KV, hot 8GB + SSD 8GB) | `4,543 ms` / `70.0` / `7.3 s` | `99.4` | `386 ms` | `86.02` | `882 ms` / `61.1` / `2.1 s` | `2,337 ms` / `62.8` / `4.1 s` | `296 ms` | `10.45` |
 | `llama.cpp` | factory (`mmproj-BF16`, `f16` KV, `-fa auto`) | `9,590 ms` / `32.4` / `15.3 s` | `30.8` | `1,344 ms` | `40.63` | `2,420 ms` / `27.1` / `4.6 s` | `4,664 ms` / `30.9` / `8.0 s` | `414 ms` | `32.27` |

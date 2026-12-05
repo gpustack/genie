@@ -78,42 +78,42 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <polygon points="54.0,233.2 57.8,237.0 54.0,240.8 50.2,237.0" fill="var(--indigo)"/>
 <text class="sec-lbl" x="66" y="241" style="fill:var(--indigo)">APPLE M5 MAX · 64 GiB · 40 GPU CORES</text>
 <polygon points="54.0,258.2 57.8,262.0 54.0,265.8 50.2,262.0" fill="var(--indigo)"/>
-<text class="row-hi" x="66" y="266.0">genie+df2 (splash config)</text>
+<text class="row-hi" x="66" y="266.0">genie+df2 (uzu config)</text>
 <rect class="track" x="254" y="256.5" width="112" height="10" rx="3"/>
-<rect x="254" y="256.5" width="42" height="10" rx="3" fill="var(--indigo-soft)"/>
-<rect x="254" y="256.5" width="13" height="10" rx="2.5" fill="var(--indigo)"/>
-<text class="val-hi" x="424" y="266.0" text-anchor="end">3.82 s</text>
+<rect x="254" y="256.5" width="41" height="10" rx="3" fill="var(--indigo-soft)"/>
+<rect x="254" y="256.5" width="14" height="10" rx="2.5" fill="var(--indigo)"/>
+<text class="val-hi" x="424" y="266.0" text-anchor="end">3.74 s</text>
 <rect class="track" x="444" y="256.5" width="92" height="10" rx="3"/>
-<rect x="444" y="256.5" width="92" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val-hi" x="594" y="266.0" text-anchor="end">4,749</text>
+<rect x="444" y="256.5" width="85" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="594" y="266.0" text-anchor="end">4,595</text>
 <rect class="track" x="614" y="256.5" width="92" height="10" rx="3"/>
-<rect x="614" y="256.5" width="81" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="764" y="266.0" text-anchor="end">291.5</text>
+<rect x="614" y="256.5" width="91" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="764" y="266.0" text-anchor="end">308.5</text>
 <rect class="track" x="784" y="256.5" width="92" height="10" rx="3"/>
 <rect x="784" y="256.5" width="92" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val-hi" x="934" y="266.0" text-anchor="end">98.7</text>
+<text class="val-hi" x="934" y="266.0" text-anchor="end">105.4</text>
 <rect class="track" x="954" y="256.5" width="110" height="10" rx="3"/>
 <rect x="954" y="256.5" width="110" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val-hi" x="1150" y="266.0" text-anchor="end">1,667</text>
+<text class="val-hi" x="1150" y="266.0" text-anchor="end">1,562</text>
 <rect x="42" y="276" width="1116" height="23" rx="4" fill="var(--row-alt)"/>
 <polygon points="54.0,283.2 57.8,287.0 54.0,290.8 50.2,287.0" fill="var(--indigo)"/>
-<text class="row-hi" x="66" y="291.0">genie+df2 (uzu config)</text>
+<text class="row-hi" x="66" y="291.0">genie+df2 (splash config)</text>
 <rect class="track" x="254" y="281.5" width="112" height="10" rx="3"/>
-<rect x="254" y="281.5" width="42" height="10" rx="3" fill="var(--indigo-soft)"/>
-<rect x="254" y="281.5" width="14" height="10" rx="2.5" fill="var(--indigo)"/>
-<text class="val" x="424" y="291.0" text-anchor="end">3.88 s</text>
+<rect x="254" y="281.5" width="45" height="10" rx="3" fill="var(--indigo-soft)"/>
+<rect x="254" y="281.5" width="15" height="10" rx="2.5" fill="var(--indigo)"/>
+<text class="val" x="424" y="291.0" text-anchor="end">4.16 s</text>
 <rect class="track" x="444" y="281.5" width="92" height="10" rx="3"/>
-<rect x="444" y="281.5" width="88" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="594" y="291.0" text-anchor="end">4,548</text>
+<rect x="444" y="281.5" width="92" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="594" y="291.0" text-anchor="end">4,974</text>
 <rect class="track" x="614" y="281.5" width="92" height="10" rx="3"/>
-<rect x="614" y="281.5" width="92" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val-hi" x="764" y="291.0" text-anchor="end">329.7</text>
+<rect x="614" y="281.5" width="87" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="764" y="291.0" text-anchor="end">293.8</text>
 <rect class="track" x="784" y="281.5" width="92" height="10" rx="3"/>
-<rect x="784" y="281.5" width="91" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="934" y="291.0" text-anchor="end">97.2</text>
+<rect x="784" y="281.5" width="81" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="934" y="291.0" text-anchor="end">93.0</text>
 <rect class="track" x="954" y="281.5" width="110" height="10" rx="3"/>
-<rect x="954" y="281.5" width="109" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="1150" y="291.0" text-anchor="end">1,647</text>
+<rect x="954" y="281.5" width="103" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="1150" y="291.0" text-anchor="end">1,456</text>
 <polygon points="54.0,308.2 57.8,312.0 54.0,315.8 50.2,312.0" fill="var(--indigo)"/>
 <text class="row" x="66" y="316.0">splash+df2</text>
 <rect class="track" x="254" y="306.5" width="112" height="10" rx="3"/>
@@ -121,67 +121,67 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <rect x="254" y="306.5" width="16" height="10" rx="2.5" fill="var(--slate)"/>
 <text class="val" x="424" y="316.0" text-anchor="end">4.54 s</text>
 <rect class="track" x="444" y="306.5" width="92" height="10" rx="3"/>
-<rect x="444" y="306.5" width="74" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="444" y="306.5" width="71" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="594" y="316.0" text-anchor="end">3,826</text>
 <rect class="track" x="614" y="306.5" width="92" height="10" rx="3"/>
-<rect x="614" y="306.5" width="87" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
-<text class="val" x="764" y="316.0" text-anchor="end">310.7</text>
+<rect x="614" y="306.5" width="92" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val-hi" x="764" y="316.0" text-anchor="end">310.7</text>
 <rect class="track" x="784" y="306.5" width="92" height="10" rx="3"/>
-<rect x="784" y="306.5" width="79" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="784" y="306.5" width="74" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="934" y="316.0" text-anchor="end">84.5</text>
 <rect class="track" x="954" y="306.5" width="110" height="10" rx="3"/>
-<rect x="954" y="306.5" width="89" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="954" y="306.5" width="96" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="1150" y="316.0" text-anchor="end">1,356</text>
 <rect x="42" y="326" width="1116" height="23" rx="4" fill="var(--row-alt)"/>
 <polygon points="54.0,333.2 57.8,337.0 54.0,340.8 50.2,337.0" fill="var(--indigo)"/>
-<text class="row" x="66" y="341.0">uzu (bundled df2)</text>
+<text class="row-hi" x="66" y="341.0">genie+df2</text>
 <rect class="track" x="254" y="331.5" width="112" height="10" rx="3"/>
-<rect x="254" y="331.5" width="57" height="10" rx="3" fill="var(--slate-soft)"/>
-<rect x="254" y="331.5" width="19" height="10" rx="2.5" fill="var(--slate)"/>
-<text class="val" x="424" y="341.0" text-anchor="end">5.17 s</text>
+<rect x="254" y="331.5" width="55" height="10" rx="3" fill="var(--indigo-soft)"/>
+<rect x="254" y="331.5" width="22" height="10" rx="2.5" fill="var(--indigo)"/>
+<text class="val" x="424" y="341.0" text-anchor="end">5.05 s</text>
+<rect class="track" x="444" y="331.5" width="92" height="10" rx="3"/>
+<rect x="444" y="331.5" width="62" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="594" y="341.0" text-anchor="end">3,374</text>
+<rect class="track" x="614" y="331.5" width="92" height="10" rx="3"/>
+<rect x="614" y="331.5" width="73" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="764" y="341.0" text-anchor="end">245.6</text>
 <rect class="track" x="784" y="331.5" width="92" height="10" rx="3"/>
-<rect x="784" y="331.5" width="69" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
-<text class="val" x="934" y="341.0" text-anchor="end">74.1</text>
+<rect x="784" y="331.5" width="74" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="934" y="341.0" text-anchor="end">84.4</text>
 <rect class="track" x="954" y="331.5" width="110" height="10" rx="3"/>
-<rect x="954" y="331.5" width="79" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
-<text class="val" x="1150" y="341.0" text-anchor="end">1,190</text>
+<rect x="954" y="331.5" width="72" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="1150" y="341.0" text-anchor="end">1,015</text>
 <polygon points="54.0,358.2 57.8,362.0 54.0,365.8 50.2,362.0" fill="var(--indigo)"/>
-<text class="row" x="66" y="366.0">splash+df2 (genie config)</text>
+<text class="row" x="66" y="366.0">uzu (bundled df2)</text>
 <rect class="track" x="254" y="356.5" width="112" height="10" rx="3"/>
-<rect x="254" y="356.5" width="58" height="10" rx="3" fill="var(--slate-soft)"/>
-<rect x="254" y="356.5" width="25" height="10" rx="2.5" fill="var(--slate)"/>
-<text class="val" x="424" y="366.0" text-anchor="end">5.32 s</text>
-<rect class="track" x="444" y="356.5" width="92" height="10" rx="3"/>
-<rect x="444" y="356.5" width="50" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
-<text class="val" x="594" y="366.0" text-anchor="end">2,598</text>
-<rect class="track" x="614" y="356.5" width="92" height="10" rx="3"/>
-<rect x="614" y="356.5" width="55" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
-<text class="val" x="764" y="366.0" text-anchor="end">197.1</text>
+<rect x="254" y="356.5" width="56" height="10" rx="3" fill="var(--slate-soft)"/>
+<rect x="254" y="356.5" width="19" height="10" rx="2.5" fill="var(--slate)"/>
+<text class="val" x="424" y="366.0" text-anchor="end">5.17 s</text>
 <rect class="track" x="784" y="356.5" width="92" height="10" rx="3"/>
-<rect x="784" y="356.5" width="79" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
-<text class="val" x="934" y="366.0" text-anchor="end">85.1</text>
+<rect x="784" y="356.5" width="65" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="934" y="366.0" text-anchor="end">74.1</text>
 <rect class="track" x="954" y="356.5" width="110" height="10" rx="3"/>
-<rect x="954" y="356.5" width="58" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
-<text class="val" x="1150" y="366.0" text-anchor="end">884</text>
+<rect x="954" y="356.5" width="84" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="1150" y="366.0" text-anchor="end">1,190</text>
 <rect x="42" y="376" width="1116" height="23" rx="4" fill="var(--row-alt)"/>
 <polygon points="54.0,383.2 57.8,387.0 54.0,390.8 50.2,387.0" fill="var(--indigo)"/>
-<text class="row-hi" x="66" y="391.0">genie+df2</text>
+<text class="row" x="66" y="391.0">splash+df2 (genie config)</text>
 <rect class="track" x="254" y="381.5" width="112" height="10" rx="3"/>
-<rect x="254" y="381.5" width="61" height="10" rx="3" fill="var(--indigo-soft)"/>
-<rect x="254" y="381.5" width="24" height="10" rx="2.5" fill="var(--indigo)"/>
-<text class="val" x="424" y="391.0" text-anchor="end">5.55 s</text>
+<rect x="254" y="381.5" width="58" height="10" rx="3" fill="var(--slate-soft)"/>
+<rect x="254" y="381.5" width="25" height="10" rx="2.5" fill="var(--slate)"/>
+<text class="val" x="424" y="391.0" text-anchor="end">5.32 s</text>
 <rect class="track" x="444" y="381.5" width="92" height="10" rx="3"/>
-<rect x="444" y="381.5" width="59" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="594" y="391.0" text-anchor="end">3,049</text>
+<rect x="444" y="381.5" width="48" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="594" y="391.0" text-anchor="end">2,598</text>
 <rect class="track" x="614" y="381.5" width="92" height="10" rx="3"/>
-<rect x="614" y="381.5" width="58" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="764" y="391.0" text-anchor="end">207.3</text>
+<rect x="614" y="381.5" width="58" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="764" y="391.0" text-anchor="end">197.1</text>
 <rect class="track" x="784" y="381.5" width="92" height="10" rx="3"/>
-<rect x="784" y="381.5" width="71" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="934" y="391.0" text-anchor="end">76.5</text>
+<rect x="784" y="381.5" width="74" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="934" y="391.0" text-anchor="end">85.1</text>
 <rect class="track" x="954" y="381.5" width="110" height="10" rx="3"/>
-<rect x="954" y="381.5" width="61" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="1150" y="391.0" text-anchor="end">930</text>
+<rect x="954" y="381.5" width="62" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="1150" y="391.0" text-anchor="end">884</text>
 <polygon points="54.0,408.2 57.8,412.0 54.0,415.8 50.2,412.0" fill="var(--indigo)"/>
 <text class="row" x="66" y="416.0">omlx+df2</text>
 <rect class="track" x="254" y="406.5" width="112" height="10" rx="3"/>
@@ -189,16 +189,16 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <rect x="254" y="406.5" width="23" height="10" rx="2.5" fill="var(--slate)"/>
 <text class="val" x="424" y="416.0" text-anchor="end">6.04 s</text>
 <rect class="track" x="444" y="406.5" width="92" height="10" rx="3"/>
-<rect x="444" y="406.5" width="44" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="444" y="406.5" width="42" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="594" y="416.0" text-anchor="end">2,288</text>
 <rect class="track" x="614" y="406.5" width="92" height="10" rx="3"/>
-<rect x="614" y="406.5" width="51" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="614" y="406.5" width="54" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="764" y="416.0" text-anchor="end">182.2</text>
 <rect class="track" x="784" y="406.5" width="92" height="10" rx="3"/>
-<rect x="784" y="406.5" width="60" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="784" y="406.5" width="57" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="934" y="416.0" text-anchor="end">64.9</text>
 <rect class="track" x="954" y="406.5" width="110" height="10" rx="3"/>
-<rect x="954" y="406.5" width="65" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="954" y="406.5" width="69" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="1150" y="416.0" text-anchor="end">978</text>
 <rect x="42" y="426" width="1116" height="23" rx="4" fill="var(--row-alt)"/>
 <polygon points="54.0,433.2 57.8,437.0 54.0,440.8 50.2,437.0" fill="var(--indigo)"/>
@@ -208,13 +208,13 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <rect x="254" y="431.5" width="32" height="10" rx="2.5" fill="var(--slate)"/>
 <text class="val" x="424" y="441.0" text-anchor="end">7.08 s</text>
 <rect class="track" x="614" y="431.5" width="92" height="10" rx="3"/>
-<rect x="614" y="431.5" width="19" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="614" y="431.5" width="20" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="764" y="441.0" text-anchor="end">67.6</text>
 <rect class="track" x="784" y="431.5" width="92" height="10" rx="3"/>
-<rect x="784" y="431.5" width="58" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="784" y="431.5" width="54" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="934" y="441.0" text-anchor="end">61.9</text>
 <rect class="track" x="954" y="431.5" width="110" height="10" rx="3"/>
-<rect x="954" y="431.5" width="46" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="954" y="431.5" width="49" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="1150" y="441.0" text-anchor="end">696</text>
 <polygon points="54.0,458.2 57.8,462.0 54.0,465.8 50.2,462.0" fill="var(--indigo)"/>
 <text class="row" x="66" y="466.0">llama.cpp+df2</text>
@@ -223,33 +223,33 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <rect x="254" y="456.5" width="45" height="10" rx="2.5" fill="var(--slate)"/>
 <text class="val" x="424" y="466.0" text-anchor="end">9.18 s</text>
 <rect class="track" x="614" y="456.5" width="92" height="10" rx="3"/>
-<rect x="614" y="456.5" width="21" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="614" y="456.5" width="22" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="764" y="466.0" text-anchor="end">74.8</text>
 <rect class="track" x="784" y="456.5" width="92" height="10" rx="3"/>
-<rect x="784" y="456.5" width="47" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="784" y="456.5" width="44" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="934" y="466.0" text-anchor="end">50.6</text>
 <rect class="track" x="954" y="456.5" width="110" height="10" rx="3"/>
-<rect x="954" y="456.5" width="33" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="954" y="456.5" width="35" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="1150" y="466.0" text-anchor="end">497</text>
 <rect x="42" y="476" width="1116" height="23" rx="4" fill="var(--row-alt)"/>
 <polygon points="54.0,483.2 57.8,487.0 54.0,490.8 50.2,487.0" fill="var(--indigo)"/>
 <text class="row-hi" x="66" y="491.0">genie</text>
 <rect class="track" x="254" y="481.5" width="112" height="10" rx="3"/>
-<rect x="254" y="481.5" width="110" height="10" rx="3" fill="var(--indigo-soft)"/>
-<rect x="254" y="481.5" width="23" height="10" rx="2.5" fill="var(--indigo)"/>
-<text class="val" x="424" y="491.0" text-anchor="end">10.09 s</text>
+<rect x="254" y="481.5" width="104" height="10" rx="3" fill="var(--indigo-soft)"/>
+<rect x="254" y="481.5" width="22" height="10" rx="2.5" fill="var(--indigo)"/>
+<text class="val" x="424" y="491.0" text-anchor="end">9.54 s</text>
 <rect class="track" x="444" y="481.5" width="92" height="10" rx="3"/>
-<rect x="444" y="481.5" width="58" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="594" y="491.0" text-anchor="end">3,005</text>
+<rect x="444" y="481.5" width="61" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="594" y="491.0" text-anchor="end">3,281</text>
 <rect class="track" x="614" y="481.5" width="92" height="10" rx="3"/>
-<rect x="614" y="481.5" width="46" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="764" y="491.0" text-anchor="end">164.3</text>
+<rect x="614" y="481.5" width="51" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="764" y="491.0" text-anchor="end">172.0</text>
 <rect class="track" x="784" y="481.5" width="92" height="10" rx="3"/>
 <rect x="784" y="481.5" width="30" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="934" y="491.0" text-anchor="end">32.2</text>
+<text class="val" x="934" y="491.0" text-anchor="end">34.1</text>
 <rect class="track" x="954" y="481.5" width="110" height="10" rx="3"/>
-<rect x="954" y="481.5" width="63" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="1150" y="491.0" text-anchor="end">958</text>
+<rect x="954" y="481.5" width="71" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="1150" y="491.0" text-anchor="end">1,011</text>
 <polygon points="54.0,508.2 57.8,512.0 54.0,515.8 50.2,512.0" fill="var(--indigo)"/>
 <text class="row" x="66" y="516.0">mlx-lm</text>
 <rect class="track" x="254" y="506.5" width="112" height="10" rx="3"/>
@@ -257,16 +257,16 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <rect x="254" y="506.5" width="28" height="10" rx="2.5" fill="var(--slate)"/>
 <text class="val" x="424" y="516.0" text-anchor="end">10.25 s</text>
 <rect class="track" x="444" y="506.5" width="92" height="10" rx="3"/>
-<rect x="444" y="506.5" width="14" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="444" y="506.5" width="13" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="594" y="516.0" text-anchor="end">716</text>
 <rect class="track" x="614" y="506.5" width="92" height="10" rx="3"/>
-<rect x="614" y="506.5" width="27" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="614" y="506.5" width="28" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="764" y="516.0" text-anchor="end">95.2</text>
 <rect class="track" x="784" y="506.5" width="92" height="10" rx="3"/>
-<rect x="784" y="506.5" width="31" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="784" y="506.5" width="29" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="934" y="516.0" text-anchor="end">33.4</text>
 <rect class="track" x="954" y="506.5" width="110" height="10" rx="3"/>
-<rect x="954" y="506.5" width="52" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="954" y="506.5" width="56" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="1150" y="516.0" text-anchor="end">792</text>
 <line x1="46" y1="545" x2="1154" y2="545" class="div-dash"/>
 <circle cx="54.0" cy="568.0" r="3.4" fill="var(--teal)"/>
@@ -407,7 +407,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <rect class="track" x="954" y="762.5" width="110" height="10" rx="3"/>
 <rect x="954" y="762.5" width="75" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="1150" y="772.0" text-anchor="end">225</text>
-<text class="note" x="50" y="805">E2E Latency = 2048 / Prefill 2048 + 256 / Decode 1×. Baseline Multi-Turn 80% (8×): genie (splash config) 4,692 · omlx 1,377 / 407 · mlx-dspark 745 / 290 · llama.cpp 453 / 209 (M5 / M2U).</text>
+<text class="note" x="50" y="805">E2E Latency = 2048 / Prefill 2048 + 256 / Decode 1×. Baseline Multi-Turn 80% (8×): genie (splash config) 4,654 · omlx 1,377 / 407 · mlx-dspark 745 / 290 · llama.cpp 453 / 209 (M5 / M2U).</text>
 <!-- Panel 2: Multimodal Vision -->
 <rect class="box" x="32" y="841" width="1136" height="560" rx="14"/>
 <text class="kicker" x="50" y="862">02 · MULTIMODAL VISION</text>
@@ -430,21 +430,21 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <text class="row-hi" x="66" y="969.0">genie+df2 (splash config)</text>
 <rect class="track" x="258" y="959.5" width="210" height="10" rx="3"/>
 <rect x="258" y="959.5" width="210" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val-hi" x="532" y="969.0" text-anchor="end">46.5</text>
+<text class="val-hi" x="532" y="969.0" text-anchor="end">40.7</text>
 <rect class="track" x="566" y="959.5" width="210" height="10" rx="3"/>
 <rect x="566" y="959.5" width="210" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val-hi" x="840" y="969.0" text-anchor="end">300.9</text>
+<text class="val-hi" x="840" y="969.0" text-anchor="end">288.9</text>
 <rect class="track" x="874" y="959.5" width="210" height="10" rx="3"/>
-<rect x="874" y="959.5" width="66" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val-hi" x="1150" y="969.0" text-anchor="end">0.88 s</text>
+<rect x="874" y="959.5" width="76" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="1150" y="969.0" text-anchor="end">1.01 s</text>
 <rect x="42" y="979" width="1116" height="23" rx="4" fill="var(--row-alt)"/>
 <polygon points="54.0,986.2 57.8,990.0 54.0,993.8 50.2,990.0" fill="var(--indigo)"/>
 <text class="row" x="66" y="994.0">splash+df2</text>
 <rect class="track" x="258" y="984.5" width="210" height="10" rx="3"/>
-<rect x="258" y="984.5" width="163" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="258" y="984.5" width="186" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="532" y="994.0" text-anchor="end">36.1</text>
 <rect class="track" x="566" y="984.5" width="210" height="10" rx="3"/>
-<rect x="566" y="984.5" width="197" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="566" y="984.5" width="205" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="840" y="994.0" text-anchor="end">281.9</text>
 <rect class="track" x="874" y="984.5" width="210" height="10" rx="3"/>
 <rect x="874" y="984.5" width="85" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
@@ -452,53 +452,53 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <polygon points="54.0,1011.2 57.8,1015.0 54.0,1018.8 50.2,1015.0" fill="var(--indigo)"/>
 <text class="row-hi" x="66" y="1019.0">genie+df2</text>
 <rect class="track" x="258" y="1009.5" width="210" height="10" rx="3"/>
-<rect x="258" y="1009.5" width="158" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="532" y="1019.0" text-anchor="end">35.0</text>
+<rect x="258" y="1009.5" width="159" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="532" y="1019.0" text-anchor="end">30.8</text>
 <rect class="track" x="566" y="1009.5" width="210" height="10" rx="3"/>
-<rect x="566" y="1009.5" width="147" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="840" y="1019.0" text-anchor="end">210.2</text>
+<rect x="566" y="1009.5" width="166" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="840" y="1019.0" text-anchor="end">228.0</text>
 <rect class="track" x="874" y="1009.5" width="210" height="10" rx="3"/>
-<rect x="874" y="1009.5" width="97" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="1150" y="1019.0" text-anchor="end">1.30 s</text>
+<rect x="874" y="1009.5" width="112" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="1150" y="1019.0" text-anchor="end">1.50 s</text>
 <rect x="42" y="1029" width="1116" height="23" rx="4" fill="var(--row-alt)"/>
 <polygon points="54.0,1036.2 57.8,1040.0 54.0,1043.8 50.2,1040.0" fill="var(--indigo)"/>
-<text class="row-hi" x="66" y="1044.0">genie</text>
+<text class="row" x="66" y="1044.0">omlx+df2</text>
 <rect class="track" x="258" y="1034.5" width="210" height="10" rx="3"/>
-<rect x="258" y="1034.5" width="138" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="532" y="1044.0" text-anchor="end">30.6</text>
+<rect x="258" y="1034.5" width="148" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="532" y="1044.0" text-anchor="end">28.7</text>
 <rect class="track" x="566" y="1034.5" width="210" height="10" rx="3"/>
-<rect x="566" y="1034.5" width="94" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="840" y="1044.0" text-anchor="end">134.5</text>
+<rect x="566" y="1034.5" width="76" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="840" y="1044.0" text-anchor="end">104.8</text>
 <rect class="track" x="874" y="1034.5" width="210" height="10" rx="3"/>
-<rect x="874" y="1034.5" width="127" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="1150" y="1044.0" text-anchor="end">1.70 s</text>
+<rect x="874" y="1034.5" width="128" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="1150" y="1044.0" text-anchor="end">1.71 s</text>
 <polygon points="54.0,1061.2 57.8,1065.0 54.0,1068.8 50.2,1065.0" fill="var(--indigo)"/>
-<text class="row" x="66" y="1069.0">omlx+df2</text>
+<text class="row" x="66" y="1069.0">splash+df2 (genie config)</text>
 <rect class="track" x="258" y="1059.5" width="210" height="10" rx="3"/>
-<rect x="258" y="1059.5" width="130" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
-<text class="val" x="532" y="1069.0" text-anchor="end">28.7</text>
+<rect x="258" y="1059.5" width="147" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="532" y="1069.0" text-anchor="end">28.4</text>
 <rect class="track" x="566" y="1059.5" width="210" height="10" rx="3"/>
-<rect x="566" y="1059.5" width="73" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
-<text class="val" x="840" y="1069.0" text-anchor="end">104.8</text>
+<rect x="566" y="1059.5" width="161" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="840" y="1069.0" text-anchor="end">221.8</text>
 <rect class="track" x="874" y="1059.5" width="210" height="10" rx="3"/>
-<rect x="874" y="1059.5" width="128" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
-<text class="val" x="1150" y="1069.0" text-anchor="end">1.71 s</text>
+<rect x="874" y="1059.5" width="117" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="1150" y="1069.0" text-anchor="end">1.57 s</text>
 <rect x="42" y="1079" width="1116" height="23" rx="4" fill="var(--row-alt)"/>
 <polygon points="54.0,1086.2 57.8,1090.0 54.0,1093.8 50.2,1090.0" fill="var(--indigo)"/>
-<text class="row" x="66" y="1094.0">splash+df2 (genie config)</text>
+<text class="row-hi" x="66" y="1094.0">genie</text>
 <rect class="track" x="258" y="1084.5" width="210" height="10" rx="3"/>
-<rect x="258" y="1084.5" width="128" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
-<text class="val" x="532" y="1094.0" text-anchor="end">28.4</text>
+<rect x="258" y="1084.5" width="130" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="532" y="1094.0" text-anchor="end">25.1</text>
 <rect class="track" x="566" y="1084.5" width="210" height="10" rx="3"/>
-<rect x="566" y="1084.5" width="155" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
-<text class="val" x="840" y="1094.0" text-anchor="end">221.8</text>
+<rect x="566" y="1084.5" width="106" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="840" y="1094.0" text-anchor="end">145.6</text>
 <rect class="track" x="874" y="1084.5" width="210" height="10" rx="3"/>
-<rect x="874" y="1084.5" width="117" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
-<text class="val" x="1150" y="1094.0" text-anchor="end">1.57 s</text>
+<rect x="874" y="1084.5" width="117" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="1150" y="1094.0" text-anchor="end">1.56 s</text>
 <polygon points="54.0,1111.2 57.8,1115.0 54.0,1118.8 50.2,1115.0" fill="var(--indigo)"/>
 <text class="row" x="66" y="1119.0">llama.cpp</text>
 <rect class="track" x="258" y="1109.5" width="210" height="10" rx="3"/>
-<rect x="258" y="1109.5" width="100" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="258" y="1109.5" width="115" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="532" y="1119.0" text-anchor="end">22.2</text>
 <rect class="track" x="566" y="1109.5" width="210" height="10" rx="3"/>
 <rect x="566" y="1109.5" width="15" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
@@ -510,7 +510,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <polygon points="54.0,1136.2 57.8,1140.0 54.0,1143.8 50.2,1140.0" fill="var(--indigo)"/>
 <text class="row" x="66" y="1144.0">llama.cpp+df2</text>
 <rect class="track" x="258" y="1134.5" width="210" height="10" rx="3"/>
-<rect x="258" y="1134.5" width="92" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="258" y="1134.5" width="105" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="532" y="1144.0" text-anchor="end">20.3</text>
 <rect class="track" x="566" y="1134.5" width="210" height="10" rx="3"/>
 <rect x="566" y="1134.5" width="15" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
