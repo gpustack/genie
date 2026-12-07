@@ -1,6 +1,6 @@
 # Spec: Mid-Graph Metal HostStep, GPU Row-Cache Gather, and 1-Sync Speculative Pipeline
 
-Status: Planned
+Status: Building
 Type: Feature
 
 ## Summary
@@ -230,40 +230,40 @@ pub enum HostStepMode {
 
 ### Implementation Plan
 
-- [ ] **T0 · Uncontended `c = 1` vs `c = 2` Qwen4 GPU attribution spike (GPU-exclusive)**
+- [x] **T0 · Uncontended `c = 1` vs `c = 2` Qwen4 GPU attribution spike (GPU-exclusive)**
       Blocked by: None *(must run solo on M5 Max before starting GPU tests of later tasks)*
       Owns: Read-only profiling run; records measured hotspot breakdown for `T6a` / `T6b`
       Gate: review
       Acceptance: Collect **both** `GENIE_TRACE_ATTRIBUTION=forward` (true unsplit Verify/Draft wall and GPU ms) and `GENIE_TRACE_ATTRIBUTION=kernel` (relative per-kernel GPU breakdown) plus `GENIE_SPEC_STATS=1` on identical `40K` prompts comparing `c = 1` (`8 rows`) vs `c = 2` (`10, 12, 16 rows`) under `--profile genie` and `--profile splash`. Quantify the six code-verified candidates (`DFlash2` `BM = 8` double-read at `rows = 16`, 256-expert MoE DRAM floor / `SK4_M16` `cnt[e] <= 2`, serial per-lane QSA across 10 layers, `total_rows > 16` router/`lm_head` cliff, `DFlash2` multi-lane `encode_commit_batch`, and `gdn_step_deferred_batched8_f32`) accounting for `>= 90%` of the Verify + Draft GPU delta, and lock the `T6a` target list.
       Verify: `GENIE_TRACE_ATTRIBUTION=forward` and `GENIE_TRACE_ATTRIBUTION=kernel` traces against `target/release/genie serve` at `40K` (`c = 1` vs `c = 2`), confirming top-15 kernel deltas sum to the measured Verify + Draft gap.
 
-- [ ] **T1 · Generic `crates/metal` `HostStepRunner`, `Send + Sync` handles, and `Encoder` integration**
+- [x] **T1 · Generic `crates/metal` `HostStepRunner`, `Send + Sync` handles, and `Encoder` integration**
       Blocked by: T0 *(avoids M5 Max GPU contention with T0)*
       Owns: `crates/metal/src/nn/host_step.rs`, `crates/metal/src/nn.rs`, `crates/metal/src/lib.rs`
       Gate: review
       Acceptance: Implement model-agnostic `HostStepRunner`, `HostStepMode::{Beside, Inline}`, `HostStepTicket`, `HostStepError` / `GpuError`, and narrow audited `Send + Sync` handles (`SharedEventHandle`, `HostBufferView`, `HostBufferMutView`) plus `Encoder::host_step_beside` / `Encoder::host_step_inline` over `MTLSharedEvent` (`wait_until_signaled_value_timeout_ms`, `set_signaled_value`, `Encoder::signal_event`, `Encoder::wait_event`). Single persistent worker thread blocks in kernel sleep when idle, joins cleanly on `Drop`, drains unconditionally inside `HostStepTicket::drop` on both `Ok` and early `?` `Err` returns after `signal_event`, wraps host closures in `catch_unwind` + RAII completion-signal guard (recording an error latch and advancing the monotonic event counter on error/panic/timeout), forbids awaiting `HostStepTicket` synchronously before CB1 commits, and spawns zero thread when disabled.
       Verify: `cargo test -p metal --features device-tests --lib host_step` (covering GPU->Host->Beside->GPU numerical parity, early `?` teardown race test, panic/error/timeout latch non-hang test, and clean `Drop`).
 
-- [ ] **T2 · Generic GPU SplitMix64 n-gram hashing, raw `Q4G64` row-cache gather, and naming-guard coverage**
+- [x] **T2 · Generic GPU SplitMix64 n-gram hashing, raw `Q4G64` row-cache gather, and naming-guard coverage**
       Blocked by: T1 *(clean `nn.rs` re-export handoff; zero merge conflict)*
       Owns: `crates/metal/kernels/nn_gated_hc.metal`, `crates/metal/src/nn/gated_hc.rs`, `crates/metal/src/metallib.rs`, `crates/metal/src/attribution.rs`, `crates/metal/tests/test_gated_hc_kernels.rs`, `tools/verify/src/kernels/gated_hc_suites.rs` (plus wiring in `tools/verify/src/kernels.rs`)
       Acceptance: Add mechanism-named `ngram_hash_splitmix64_u32` (linear + parent-indexed tree + per-lane `prior_tokens` + EOS reset) and `row_cache_gather_q4g64_f32` (2-buffer SoA `64B` packed + `8B` interleaved `(scale_u16, bias_u16)` supporting `BF16` and `F16` scales, outputting exact `FP32`, with `slot_id < allocated_slots` / `u32::MAX` sentinel bounds check writing `0.0f` safely). Add `GATED_HC_KERNELS` and `BLOCK_SPARSE_TENSOR_KERNELS` to `shipped_kernel_names_forbid_small_m_row_count_tokens` in `metallib.rs`. Register both kernels in `tools/verify` positive and negative-control suites.
       Verify: `make build metallib && cargo test -p metal --lib shipped_kernel_names_forbid_small_m_row_count_tokens && cargo test -p metal --features device-tests --test test_gated_hc_kernels && make verify && make verify negative-control`.
 
-- [ ] **T3 · GPU-readable 2-buffer SoA raw `Q4G64` `PleRowCache` with `ensure_headroom` and epoch-pinned CLOCK**
+- [x] **T3 · GPU-readable 2-buffer SoA raw `Q4G64` `PleRowCache` with `ensure_headroom` and epoch-pinned CLOCK**
       Blocked by: T2
       Owns: `crates/models/qwen4/src/weights.rs`, `crates/models/qwen4/src/ple.rs`, `crates/models/qwen4/src/lib.rs`
       Acceptance: Add `PleMmapTable::is_uniform_q4g64()` and `read_row_raw_q4g64()` (falling back cleanly to existing `read_row_f32` for float / non-`Q4G64` tables). Re-architect `PleRowCache` to store `2,097,152` raw `Q4G64` rows in 2-buffer SoA `StorageModeShared` Metal buffers (`144.0 MiB` GPU slab ceiling, `<= 198 MiB` slab + slot arrays, `0 B` upfront) grown geometrically via main-thread `ensure_headroom(&mut self, device, max_new_rows)` strictly before CB1 binds buffers. Implement epoch-based active-round slot pinning (pinning all hit + miss slots before CLOCK eviction), deadlock-free handling of `max_rows == 0` and `max_rows < unique_lookups` (via dedicated non-cached GPU overflow region or host-staged fallback), and flat pre-allocated raw-byte staging slices in `PlePreadJob` (removing per-miss `Mutex<Vec<f32>>` allocations). Preserve `#![forbid(unsafe_code)]` in `ple.rs`.
       Verify: `cargo test -p qwen4 --features device-tests --lib ple` (covering `BF16` & `F16` scales, `Float` fallback, `max_rows == 0`, `max_rows = 4` with `16` lookups, pinned-slot eviction pressure, and GPU gather vs CPU `FP32` parity).
 
-- [ ] **T4 · Extend existing `draft_select_tree_gpu` for linear-chain mode & in-kernel lookup corroboration**
+- [x] **T4 · Extend existing `draft_select_tree_gpu` for linear-chain mode & in-kernel lookup corroboration**
       Blocked by: T1 *(parallel with T2/T3; disjoint `Owns:`)*
       Owns: `crates/metal/kernels/nn_draft_select_tree.metal`, `crates/metal/src/nn/draft_select_tree.rs`
       Gate: review
       Acceptance: Reuse existing `Drafter::prepare_batch_tree_scores` / `encode_batch_tree_scores` (`crates/models/dflash2/src/model.rs`) and extend `draft_select_tree_gpu` with an additive `linear_chain` flag bit in `DraftSelectTreeLaneDesc::flags` plus in-kernel step-0 suffix-lookup corroboration (`match_tokens >= 4` filling `1..W_i` with lossless point-mass `q = delta(ltok)` proposals when corroborated, or falling back in-kernel to DFlash2's sampled/greedy chain across the pre-budgeted `W_i` rows when uncorroborated), emitting `verify_tokens_u32` and the exact existing 4608-byte `SpecTreeRejectMeta` ABI consumed by `Sampler::encode_spec_tree_reject_rows_from_gpu_meta`. Zero changes to existing non-causal `qwen3_5` / `inkling2` behavior.
       Verify: `make build metallib && cargo test -p metal --features device-tests --lib draft_select_tree && cargo test -p dflash2 --lib`.
 
-- [ ] **T5 · Qwen4 `1-Sync` speculative pipeline & `--no-async-schedule` plumbing**
+- [x] **T5 · Qwen4 `1-Sync` speculative pipeline & `--no-async-schedule` plumbing**
       Blocked by: T1, T3, T4
       Owns: `crates/models/qwen4/src/model.rs`, `crates/models/qwen4/tests/parity.rs`, `crates/engine/src/qwen4_resident.rs`
       Gate: review

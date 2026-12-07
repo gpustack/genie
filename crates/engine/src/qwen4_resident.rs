@@ -40,8 +40,8 @@ use qwen4::chat::{
 use qwen4::config::{Qwen4Config, Qwen4LayerType, Qwen4VisionConfig, MODEL_TYPE};
 use qwen4::model::{
     compute_chunk_prefix_ids, GdnSnapshotEntry, QsaKvChunk, Qwen4ChunkedSnapshot, Qwen4Model,
-    Qwen4ModelError, Qwen4RuntimeOptions, Qwen4Session, Qwen4SessionSnapshot, Qwen4SpecLaneInput,
-    VisionInjection,
+    Qwen4ModelError, Qwen4RuntimeOptions, Qwen4Session, Qwen4SessionSnapshot, Qwen4Spec1SyncLane,
+    Qwen4SpecLaneInput, VisionInjection,
 };
 use qwen4::vision::VisionGrid;
 use serde_json::{json, Value as JsonValue};
@@ -2641,6 +2641,7 @@ struct Qwen4Speculator {
     scratch: DrafterScratch,
     batch_scratch: Option<DrafterBatchScratch>,
     batch_max_lanes: usize,
+    draft_select_ws: metal::nn::DraftSelectTreeWorkspace,
     qwen_capture: QwenCapturePlan,
     lookup: LookupWindow,
     suffix_lookup_window: usize,
@@ -2706,8 +2707,9 @@ impl Qwen4Speculator {
         let verify_cap = dcfg
             .verify_rows()
             .saturating_mul(max_concurrency.clamp(1, spec::MAX_VERIFY_LANES));
-        let capture_rows =
-            (PREFILL_COLD_CHUNK_ROWS + 2 * crate::engine::GROUP_LIMIT).max(verify_cap);
+        let capture_rows = (PREFILL_COLD_CHUNK_ROWS + 2 * crate::engine::GROUP_LIMIT)
+            .max(verify_cap)
+            .max(128);
         let capture_bytes = (dcfg.target_layer_ids.len() as u64)
             .saturating_mul(capture_rows as u64)
             .saturating_mul(tcfg.hidden_size as u64)
@@ -2854,24 +2856,22 @@ impl Qwen4Speculator {
             regime: regime_wide,
         });
 
-        let (batch_scratch, batch_max_lanes) = if max_lanes_clamped >= 2 {
-            (
-                Some(
-                    drafter
-                        .new_batch_scratch(model.device(), max_lanes_clamped)
-                        .map_err(|e| EngineError::Device(e.to_string()))?,
-                ),
-                max_lanes_clamped,
-            )
-        } else {
-            (None, 0)
-        };
+        let batch_max_lanes = max_lanes_clamped.max(2);
+        let batch_scratch = Some(
+            drafter
+                .new_batch_scratch(model.device(), batch_max_lanes)
+                .map_err(|e| EngineError::Device(e.to_string()))?,
+        );
+        let draft_select_ws =
+            metal::nn::DraftSelectTreeWorkspace::new(model.device(), max_lanes_clamped.max(1))
+                .map_err(|e| EngineError::Device(e.to_string()))?;
 
         Ok(Self {
             drafter,
             scratch,
             batch_scratch,
             batch_max_lanes,
+            draft_select_ws,
             qwen_capture,
             lookup,
             suffix_lookup_window: spec_cfg.suffix_lookup_window(),
@@ -3236,6 +3236,19 @@ impl Qwen4Speculator {
             self.batch_max_lanes = needed;
         }
         Ok(self.batch_scratch.as_mut().expect("allocated above"))
+    }
+
+    fn ensure_draft_select_ws(
+        &mut self,
+        device: &metal::nn::Device,
+        needed_lanes: usize,
+    ) -> Result<&mut metal::nn::DraftSelectTreeWorkspace, GenerationError> {
+        let needed = needed_lanes.max(1);
+        if self.draft_select_ws.max_lanes < needed {
+            self.draft_select_ws = metal::nn::DraftSelectTreeWorkspace::new(device, needed)
+                .map_err(|e| GenerationError::Device(e.to_string()))?;
+        }
+        Ok(&mut self.draft_select_ws)
     }
 
     fn commit_captured_for_lane(
@@ -4132,10 +4145,15 @@ pub(crate) struct Qwen4Resident {
     info: EngineInfo,
     spec_total_cycles: u64,
     spec_total_emitted: u64,
+    disable_async_schedule: bool,
     #[cfg(test)]
     decode_forward_count: usize,
     #[cfg(test)]
     speculative_batch_steps: usize,
+    #[cfg(test)]
+    spec_1sync_steps: usize,
+    #[cfg(test)]
+    spec_2sync_steps: usize,
 }
 
 pub(crate) fn load_qwen4_with_pressure_and_options(
@@ -4194,12 +4212,14 @@ pub(crate) fn load_qwen4_resident(
 
     let runtime_options = Qwen4RuntimeOptions::default()
         .with_kv_format(config.kv_format)
-        .with_activation_format(config.activation_format);
+        .with_activation_format(config.activation_format)
+        .with_disable_async_schedule(options.disable_async_schedule);
     let mut extra_kernels =
-        Vec::with_capacity(STANDALONE_DRAFTER_KERNELS.len() + sampling::KERNELS.len() + 2);
+        Vec::with_capacity(STANDALONE_DRAFTER_KERNELS.len() + sampling::KERNELS.len() + 3);
     extra_kernels.extend_from_slice(STANDALONE_DRAFTER_KERNELS);
     extra_kernels.push(metal::dflash::DRAFT_ATTENTION_BF16_TENSOR_GQA4_SPLIT_HD128_KERNEL);
     extra_kernels.push(metal::dflash::DRAFT_ATTENTION_SPLIT_REDUCE_HD128_KERNEL);
+    extra_kernels.push(metal::nn::DRAFT_SELECT_TREE_KERNEL);
     extra_kernels.extend_from_slice(sampling::KERNELS);
     let mut model = Qwen4Model::open_with_kernels(directory, runtime_options, &extra_kernels)
         .map_err(|err| match err {
@@ -4490,10 +4510,15 @@ pub(crate) fn load_qwen4_resident(
         info,
         spec_total_cycles: 0,
         spec_total_emitted: 0,
+        disable_async_schedule: options.disable_async_schedule,
         #[cfg(test)]
         decode_forward_count: 0,
         #[cfg(test)]
         speculative_batch_steps: 0,
+        #[cfg(test)]
+        spec_1sync_steps: 0,
+        #[cfg(test)]
+        spec_2sync_steps: 0,
     };
     if qwen4_cfg.text.num_hidden_layers >= 16 {
         resident.warmup_speculative_pipelines();
@@ -4545,6 +4570,49 @@ fn active_lanes_custom_positions(
             }
         })
         .collect()
+}
+
+fn resolve_1sync_stochastic_linear_chain(
+    verify_tokens: &[u32],
+    outcomes: &[sampling::SpecTreeNodeOutcome],
+    eos: &BTreeSet<u32>,
+) -> Result<Vec<u32>, GenerationError> {
+    let w = verify_tokens.len();
+    if w == 0 || outcomes.len() < w {
+        return Err(GenerationError::Device(format!(
+            "1-sync stochastic chain received {} outcomes for width {w}",
+            outcomes.len()
+        )));
+    }
+    let mut emitted = Vec::with_capacity(w);
+    let mut cur = 0usize;
+    for _ in 0..w {
+        match outcomes[cur] {
+            sampling::SpecTreeNodeOutcome::NoCandidates => {
+                return Err(GenerationError::NoCandidates);
+            }
+            sampling::SpecTreeNodeOutcome::AcceptedChild(child_row) => {
+                if child_row != cur + 1 || child_row >= w {
+                    return Err(GenerationError::Device(format!(
+                        "1-sync linear chain accepted invalid child row {child_row} under parent {cur} (width {w})"
+                    )));
+                }
+                let tok = verify_tokens[child_row];
+                emitted.push(tok);
+                if eos.contains(&tok) {
+                    return Ok(emitted);
+                }
+                cur = child_row;
+            }
+            sampling::SpecTreeNodeOutcome::RejectedBonus(bonus_tok) => {
+                emitted.push(bonus_tok);
+                return Ok(emitted);
+            }
+        }
+    }
+    Err(GenerationError::Device(
+        "1-sync linear chain walk exceeded width without terminating".to_string(),
+    ))
 }
 
 impl Qwen4Resident {
@@ -6130,6 +6198,658 @@ impl Qwen4Resident {
         }
     }
 
+    fn can_use_1sync_speculative(
+        &self,
+        active_lanes: &[ActiveQwen4Lane],
+        lane_caps: &[usize],
+    ) -> bool {
+        if self.disable_async_schedule
+            || !self.model.can_use_1sync_ple_gpu_gather()
+            || metal::attribution::split_requested()
+            || active_lanes.is_empty()
+        {
+            return false;
+        }
+        let Some(spec) = self.speculator.as_ref() else {
+            return false;
+        };
+        if spec.confidence_threshold.is_some() || spec.drafter.config().block_size <= 1 {
+            return false;
+        }
+        active_lanes.iter().enumerate().all(|(i, lane)| {
+            lane_caps[i] >= 1
+                && lane.gpu_sampler.can_batch_rows()
+                && (lane.sampler.params.is_greedy()
+                    || lane.gpu_sampler.can_use_gpu_meta_tree_reject())
+        })
+    }
+
+    fn try_step_speculative_lanes_1sync(
+        &mut self,
+        active_lanes: &mut Vec<ActiveQwen4Lane>,
+        lane_caps: &[usize],
+        lane_lookup_caps: &[usize],
+        intake: &mut ContinuousIntake<'_>,
+    ) -> Result<bool, GenerationError> {
+        let lane_count = active_lanes.len();
+        let round_start = Instant::now();
+
+        let suffix_matches: Vec<Option<spec::lookup::SuffixMatch>> = active_lanes
+            .iter_mut()
+            .enumerate()
+            .map(|(i, lane)| {
+                let lcap = lane_lookup_caps[i];
+                if lcap == 0 {
+                    return None;
+                }
+                let idx = lane.lookup_index.poll_ready();
+                Qwen4Speculator::query_lookup_index(idx, lane.pending_token, lcap)
+            })
+            .collect();
+
+        let (
+            block_size,
+            sel,
+            mask_id,
+            vocab_size,
+            softcap,
+            softcap_mode,
+            cal,
+            fixed_widths,
+            allow_wide_flags,
+            lookup_offered,
+        ) = {
+            let spec = self.speculator.as_ref().expect("checked above");
+            let block_size = spec.drafter.config().block_size;
+            let sel = spec.drafter.selector_geometry();
+            let mask_id = spec.mask_token_id;
+            let vocab_size = spec.drafter.geometry().vocab_size;
+            let softcap = spec.drafter.config().final_logit_softcapping;
+            let softcap_mode = match spec.drafter.config().selector_softcap_mode {
+                dflash2::SelectorSoftcapMode::BeforeCorrection => {
+                    metal::nn::DraftSelectSoftcapMode::BeforeCorrection
+                }
+                dflash2::SelectorSoftcapMode::AfterCorrection => {
+                    metal::nn::DraftSelectSoftcapMode::AfterCorrection
+                }
+            };
+            let cal = spec.calibration_tracker.calibration();
+
+            let mut fixed_widths = Vec::with_capacity(lane_count);
+            let mut allow_wide_flags = Vec::with_capacity(lane_count);
+            let mut lookup_offered = Vec::with_capacity(lane_count);
+            for (i, lane) in active_lanes.iter().enumerate() {
+                let is_stochastic = !lane.sampler.params.is_greedy();
+                let base_nodes = lane_caps[i]
+                    .min(spec.max_proposals)
+                    .min(block_size.saturating_sub(1))
+                    .min(metal::nn::DRAFT_SELECT_MAX_NODES);
+                let mut allow_wide = false;
+                let mut max_nodes = base_nodes;
+                let mut offer = false;
+                if let Some(m) = suffix_matches[i].as_ref() {
+                    if m.match_tokens >= 4
+                        && !m.proposals.is_empty()
+                        && spec
+                            .lookup_acceptance
+                            .allows_lookup(is_stochastic, m.match_tokens)
+                    {
+                        offer = true;
+                        let can_wide = spec
+                            .lookup_acceptance
+                            .allows_wide_extension(is_stochastic, m.match_tokens)
+                            && lane_lookup_caps[i] > base_nodes
+                            && m.proposals.len() > base_nodes;
+                        if can_wide && (lane_count == 1 || m.match_tokens >= 6) {
+                            allow_wide = true;
+                            max_nodes = lane_lookup_caps[i]
+                                .min(m.proposals.len())
+                                .min(metal::nn::DRAFT_SELECT_MAX_NODES)
+                                .max(base_nodes);
+                        }
+                    }
+                }
+                if max_nodes == 0 {
+                    return Ok(false);
+                }
+                fixed_widths.push(1 + max_nodes);
+                allow_wide_flags.push(allow_wide);
+                lookup_offered.push(offer);
+            }
+            (
+                block_size,
+                sel,
+                mask_id,
+                vocab_size,
+                softcap,
+                softcap_mode,
+                cal,
+                fixed_widths,
+                allow_wide_flags,
+                lookup_offered,
+            )
+        };
+
+        let mut snap_positions = Vec::with_capacity(lane_count);
+        let mut row_offsets = Vec::with_capacity(lane_count);
+        let mut step_bases = Vec::with_capacity(lane_count);
+        let mut lane_is_greedy = Vec::with_capacity(lane_count);
+        let mut total_rows = 0usize;
+        for (lane, &w) in active_lanes.iter().zip(fixed_widths.iter()) {
+            snap_positions.push(lane.session.seq_len());
+            row_offsets.push(total_rows);
+            step_bases.push(lane.sampler.step);
+            lane_is_greedy.push(lane.sampler.params.is_greedy());
+            total_rows += w;
+        }
+        let any_stochastic = lane_is_greedy.iter().any(|&g| !g);
+
+        let single_pending = if lane_count == 1 {
+            active_lanes[0]
+                .spec_lane
+                .as_ref()
+                .and_then(|sl| sl.pending_commit)
+                .filter(|c| c.rows > 0)
+        } else {
+            None
+        };
+        let use_single_scratch = lane_count == 1
+            && single_pending.is_none_or(|c| c.slot_row_offset == 0 && c.rows <= block_size);
+
+        let batch_active_slots = if use_single_scratch {
+            sel.positions
+        } else {
+            fixed_widths
+                .iter()
+                .map(|&w| (w - 1).min(sel.positions))
+                .max()
+                .unwrap_or(1)
+                .clamp(1, sel.positions)
+        };
+
+        let mut descs = Vec::with_capacity(lane_count);
+        let mut draft_blocks: Vec<Vec<u32>> = Vec::with_capacity(lane_count);
+        let mut draft_subsets: Vec<bool> = Vec::with_capacity(lane_count);
+        for (i, lane) in active_lanes.iter().enumerate() {
+            let anchor = lane.pending_token;
+            let mut blk = vec![mask_id; block_size];
+            blk[0] = anchor;
+            draft_blocks.push(blk);
+            draft_subsets.push(qwen_draft_subset_holds_window(
+                anchor,
+                &lane.token_history,
+                &[],
+            ));
+            let max_nodes = fixed_widths[i] - 1;
+            let mut desc = if lane_is_greedy[i] {
+                metal::nn::DraftSelectTreeLaneDesc::greedy(
+                    anchor,
+                    max_nodes,
+                    batch_active_slots,
+                    sel.candidates,
+                    cal.slope,
+                    cal.intercepts,
+                )
+            } else {
+                let p = lane.gpu_sampler.params();
+                metal::nn::DraftSelectTreeLaneDesc::stochastic(
+                    anchor,
+                    max_nodes,
+                    batch_active_slots,
+                    sel.candidates,
+                    p.temperature,
+                    p.top_k,
+                    p.top_p,
+                    p.min_p,
+                    lane.gpu_sampler.seed(),
+                    lane.sampler.step,
+                    cal.slope,
+                    cal.intercepts,
+                )
+            }
+            .with_softcap(softcap, softcap_mode)
+            .with_linear_chain(true, allow_wide_flags[i]);
+            if lookup_offered[i] {
+                if let Some(m) = suffix_matches[i].as_ref() {
+                    desc = desc.with_lookup(m.match_tokens, &m.proposals, [[0.0; 4]; 6]);
+                }
+            }
+            descs.push(desc);
+        }
+
+        let select_shape = metal::nn::DraftSelectTreeShape::new(
+            lane_count,
+            sel.positions,
+            sel.candidates,
+            any_stochastic,
+        )
+        .map_err(|e| GenerationError::Device(e.to_string()))?;
+
+        let (verify_tokens_buf, verify_width_buf, spec_meta_buf, prepared_batch) = {
+            let spec = self.speculator.as_mut().expect("checked above");
+            spec.ensure_capture_rows(&mut self.model, total_rows)?;
+            let ws = spec.ensure_draft_select_ws(self.model.device(), lane_count)?;
+            ws.write_lane_descs(&descs)
+                .map_err(|e| GenerationError::Device(e.to_string()))?;
+            let verify_tokens_buf = ws.verify_tokens.clone();
+            let verify_width_buf = ws.verify_width.clone();
+            let spec_meta_buf = ws.spec_meta.clone();
+
+            let prepared_batch = if use_single_scratch {
+                spec.scratch
+                    .write_validated_tokens(&draft_blocks[0], vocab_size)
+                    .map_err(|e| GenerationError::Device(e.to_string()))?;
+                spec.drafter
+                    .prepare_rope_tables(&mut spec.scratch, snap_positions[0] as u64, block_size)
+                    .map_err(|e| GenerationError::Device(e.to_string()))?;
+                if let Some(c) = single_pending {
+                    spec.drafter
+                        .prepare_commit_rope_tables(&mut spec.scratch, c.rotary_base, c.rows)
+                        .map_err(|e| GenerationError::Device(e.to_string()))?;
+                }
+                None
+            } else {
+                let _ = spec.ensure_batch_scratch(self.model.device(), lane_count)?;
+                let vocab = borrow_qwen4_vocabulary(&self.model);
+                let bs = spec.batch_scratch.as_mut().expect("allocated above");
+                let mut batch_lanes: Vec<BatchDraftLane<'_>> = active_lanes
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(i, lane)| {
+                        let sl = lane.spec_lane.as_mut().expect("synced checked above");
+                        let pending_commit =
+                            sl.pending_commit
+                                .filter(|c| c.rows > 0)
+                                .map(|c| PendingCommitSpec {
+                                    slot_row_offset: c.slot_row_offset,
+                                    rows: c.rows,
+                                    rotary_base: c.rotary_base,
+                                });
+                        BatchDraftLane {
+                            context: &mut sl.context,
+                            pending_commit,
+                            tokens: &draft_blocks[i],
+                            rotary_position: snap_positions[i] as u64,
+                            allow_vocab_subset: draft_subsets[i],
+                        }
+                    })
+                    .collect();
+                let prep = spec
+                    .drafter
+                    .prepare_batch_tree_scores(
+                        bs,
+                        &mut [],
+                        &mut batch_lanes,
+                        &vocab,
+                        batch_active_slots,
+                    )
+                    .map_err(|e| GenerationError::Device(e.to_string()))?;
+                Some(prep)
+            };
+            (
+                verify_tokens_buf,
+                verify_width_buf,
+                spec_meta_buf,
+                prepared_batch,
+            )
+        };
+
+        self.model.set_external_capture_enabled(true);
+        let forward_start = Instant::now();
+        {
+            let spec = self.speculator.as_mut().expect("checked above");
+            let mut sess_refs: Vec<&mut Qwen4Session> = Vec::with_capacity(lane_count);
+            let mut spec_lane_refs: Vec<&mut Qwen4SpecLane> = Vec::with_capacity(lane_count);
+            let mut sampler_refs: Vec<&mut sampling::Sampler> = Vec::with_capacity(lane_count);
+            for lane in active_lanes.iter_mut() {
+                sess_refs.push(&mut lane.session);
+                spec_lane_refs.push(lane.spec_lane.as_mut().expect("synced checked above"));
+                sampler_refs.push(&mut lane.gpu_sampler);
+            }
+            let mut sync_lanes: Vec<Qwen4Spec1SyncLane<'_>> = sess_refs
+                .into_iter()
+                .enumerate()
+                .map(|(i, session)| Qwen4Spec1SyncLane {
+                    session,
+                    token_offset: i * metal::nn::DRAFT_SELECT_MAX_WIDTH,
+                    width: fixed_widths[i],
+                })
+                .collect();
+
+            self.model
+                .forward_speculative_lanes_1sync_with(
+                    &mut sync_lanes,
+                    &verify_tokens_buf,
+                    |model, enc| {
+                        let vocab = borrow_qwen4_vocabulary(model);
+                        if use_single_scratch {
+                            let pending_rows = spec_lane_refs[0]
+                                .pending_commit
+                                .take()
+                                .map_or(0, |c| c.rows);
+                            spec.drafter.set_allow_vocab_subset(draft_subsets[0]);
+                            let res = spec.drafter.encode_commit_and_draft_tree_scores(
+                                enc,
+                                &mut spec.scratch,
+                                &mut spec_lane_refs[0].context,
+                                Some(&spec.qwen_capture),
+                                pending_rows,
+                                &vocab,
+                                snap_positions[0] as u64,
+                                block_size,
+                            );
+                            spec.drafter.set_allow_vocab_subset(false);
+                            res.map_err(|e| metal::nn::GpuError::Encode(e.to_string()))?;
+                            metal::nn::encode_draft_select_tree(
+                                enc,
+                                select_shape,
+                                spec.draft_select_ws.buffers(
+                                    &spec.scratch.select_ids,
+                                    &spec.scratch.select_unary,
+                                    &spec.scratch.select_pairs,
+                                ),
+                            )
+                        } else {
+                            let bs = spec.batch_scratch.as_mut().expect("allocated above");
+                            let prep = prepared_batch.as_ref().expect("prepared batch");
+                            let mut batch_lanes: Vec<BatchDraftLane<'_>> = spec_lane_refs
+                                .iter_mut()
+                                .enumerate()
+                                .map(|(i, sl)| {
+                                    let pending_commit =
+                                        sl.pending_commit.take().filter(|c| c.rows > 0).map(|c| {
+                                            PendingCommitSpec {
+                                                slot_row_offset: c.slot_row_offset,
+                                                rows: c.rows,
+                                                rotary_base: c.rotary_base,
+                                            }
+                                        });
+                                    BatchDraftLane {
+                                        context: &mut sl.context,
+                                        pending_commit,
+                                        tokens: &draft_blocks[i],
+                                        rotary_position: snap_positions[i] as u64,
+                                        allow_vocab_subset: draft_subsets[i],
+                                    }
+                                })
+                                .collect();
+                            spec.drafter
+                                .encode_batch_tree_scores(
+                                    enc,
+                                    bs,
+                                    prep,
+                                    Some(&spec.qwen_capture),
+                                    &mut [],
+                                    &mut batch_lanes,
+                                    &vocab,
+                                    "qwen4_1sync",
+                                )
+                                .map_err(|e| metal::nn::GpuError::Encode(e.to_string()))?;
+                            metal::nn::encode_draft_select_tree(
+                                enc,
+                                select_shape,
+                                spec.draft_select_ws.buffers(
+                                    &bs.select_ids,
+                                    &bs.select_unary,
+                                    &bs.select_pairs,
+                                ),
+                            )
+                        }
+                    },
+                    |enc, logits_buf| {
+                        for i in 0..lane_count {
+                            if lane_is_greedy[i] {
+                                sampler_refs[i].encode_draw_rows(
+                                    enc,
+                                    logits_buf,
+                                    row_offsets[i],
+                                    fixed_widths[i],
+                                    step_bases[i],
+                                )?;
+                            } else {
+                                sampler_refs[i].encode_spec_tree_reject_rows_from_gpu_meta(
+                                    enc,
+                                    logits_buf,
+                                    row_offsets[i],
+                                    &spec_meta_buf,
+                                    metal::nn::SpecTreeRejectMeta::lane_byte_offset(i),
+                                    fixed_widths[i],
+                                    step_bases[i],
+                                )?;
+                            }
+                        }
+                        Ok(())
+                    },
+                )
+                .map_err(map_qwen4_error)?;
+        }
+
+        let max_w = metal::nn::DRAFT_SELECT_MAX_WIDTH;
+        let width_bytes = verify_width_buf
+            .read_range(0, lane_count * 4)
+            .map_err(|e| GenerationError::Device(e.to_string()))?;
+        let tok_bytes = verify_tokens_buf
+            .read_range(0, lane_count * max_w * 4)
+            .map_err(|e| GenerationError::Device(e.to_string()))?;
+        let read_u32 = |bytes: &[u8], idx: usize| -> u32 {
+            let o = idx * 4;
+            u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+        };
+
+        let empty_eos = BTreeSet::new();
+        let mut verify_tokens: Vec<Vec<u32>> = Vec::with_capacity(lane_count);
+        let mut raw_emitted_per_lane: Vec<Vec<u32>> = Vec::with_capacity(lane_count);
+        for (i, lane) in active_lanes.iter().enumerate() {
+            let actual_w = (read_u32(&width_bytes, i) as usize).clamp(1, fixed_widths[i]);
+            let base = i * max_w;
+            let mut toks = Vec::with_capacity(actual_w);
+            for r in 0..actual_w {
+                toks.push(read_u32(&tok_bytes, base + r));
+            }
+            let emitted = if lane_is_greedy[i] {
+                let draws = lane
+                    .gpu_sampler
+                    .read_draw_rows_outcomes(actual_w)
+                    .map_err(map_gpu_sampler_error)?;
+                let mut out = Vec::with_capacity(actual_w);
+                for (r, res) in draws.into_iter().enumerate() {
+                    let drawn = res.map_err(map_gpu_sampler_error)?;
+                    out.push(drawn);
+                    if !lane.ignore_eos && self.eos.contains(&drawn) {
+                        break;
+                    }
+                    if r + 1 < actual_w && drawn != toks[r + 1] {
+                        break;
+                    }
+                }
+                out
+            } else {
+                let outcomes = lane
+                    .gpu_sampler
+                    .read_spec_tree_reject_outcomes_from_gpu_meta(actual_w)
+                    .map_err(map_gpu_sampler_error)?;
+                let eff_eos = if lane.ignore_eos {
+                    &empty_eos
+                } else {
+                    &self.eos
+                };
+                resolve_1sync_stochastic_linear_chain(&toks, &outcomes, eff_eos)?
+            };
+            verify_tokens.push(toks);
+            raw_emitted_per_lane.push(emitted);
+        }
+
+        let forward_us = forward_start.elapsed().as_secs_f64() * 1_000_000.0;
+        let round_elapsed = round_start.elapsed();
+        let round_ms = round_elapsed.as_secs_f64() * 1_000.0;
+        let round_us = round_elapsed.as_secs_f64() * 1_000_000.0;
+        self.time_debt.record_decode_round(round_ms);
+
+        if let Some(spec) = &mut self.speculator {
+            let mut lookup_obs = Vec::new();
+            for i in 0..lane_count {
+                if lookup_offered[i] {
+                    if let Some(m) = suffix_matches[i].as_ref() {
+                        let used_lookup = verify_tokens[i].len() > 1
+                            && verify_tokens[i][1] == m.proposals[0]
+                            && verify_tokens[i]
+                                .iter()
+                                .skip(1)
+                                .zip(m.proposals.iter())
+                                .all(|(a, b)| a == b);
+                        if used_lookup {
+                            let is_stochastic = !lane_is_greedy[i];
+                            let proposals = verify_tokens[i][1..].to_vec();
+                            let agreements = vec![LookupAgreement::Top; proposals.len()];
+                            let fb = Qwen4LookupFeedback {
+                                is_stochastic,
+                                match_tokens: m.match_tokens,
+                                proposals,
+                                agreements,
+                            };
+                            lookup_obs.extend(fb.collect_observations(&raw_emitted_per_lane[i]));
+                        }
+                    }
+                }
+            }
+            if !lookup_obs.is_empty() {
+                spec.lookup_acceptance.observe_batch(&lookup_obs);
+            }
+            spec.lookup_acceptance.tick_cycle();
+            if spec.use_calibrated_budget {
+                if lane_count <= 4 {
+                    spec.verify_budget_pair.observe_step_with_contexts(
+                        &fixed_widths,
+                        &snap_positions,
+                        forward_us,
+                    );
+                } else {
+                    spec.verify_budget_wide.observe_step_with_contexts(
+                        &fixed_widths,
+                        &snap_positions,
+                        forward_us,
+                    );
+                }
+            }
+        }
+
+        #[cfg(test)]
+        {
+            self.decode_forward_count += 1;
+            self.spec_1sync_steps += 1;
+            if lane_count >= 2 {
+                self.speculative_batch_steps += 1;
+            }
+        }
+
+        let lanes = std::mem::take(active_lanes);
+        let mut surviving: Vec<(ActiveQwen4Lane, Option<PendingThinkingClose>)> =
+            Vec::with_capacity(lane_count);
+
+        for (i, mut lane) in lanes.into_iter().enumerate() {
+            let snap_pos = snap_positions[i];
+            let lane_offset = row_offsets[i];
+            let actual_w = verify_tokens[i].len();
+            let raw_emitted = &raw_emitted_per_lane[i];
+
+            let mut keep_inputs = 0usize;
+            let mut lane_alive = true;
+            let mut pending_close: Option<(u32, Vec<u32>)> = None;
+
+            for (step_idx, &tok) in raw_emitted.iter().enumerate() {
+                keep_inputs = step_idx + 1;
+                lane.sampler.step = lane.sampler.step.saturating_add(1);
+                lane.sampler.push_history(tok);
+                lane.gpu_sampler.push_history(tok);
+
+                match self.process_emitted_token(&mut lane, tok, snap_pos + keep_inputs, intake) {
+                    Qwen4EmitOutcome::Continue => {}
+                    Qwen4EmitOutcome::Finished => {
+                        lane_alive = false;
+                        break;
+                    }
+                    Qwen4EmitOutcome::TriggerThinkingClose {
+                        token,
+                        close_tokens,
+                    } => {
+                        pending_close = Some((token, close_tokens));
+                        break;
+                    }
+                }
+            }
+
+            let accepted_verify_tokens = &verify_tokens[i][..keep_inputs.min(actual_w)];
+            if let Err(err) = self
+                .model
+                .finish_speculative_lane_with_tokens(&mut lane.session, accepted_verify_tokens)
+            {
+                let events = Arc::clone(&lane.job.events);
+                lane.job.fail(map_qwen4_error(err));
+                intake.forget_job(&events);
+                self.recycle_lane(lane);
+                continue;
+            }
+
+            if keep_inputs > 0 {
+                self.spec_total_cycles += 1;
+                self.spec_total_emitted += keep_inputs as u64;
+                lane.spec_stats
+                    .record_round(true, true, actual_w, keep_inputs, round_us);
+            }
+
+            if lane_alive {
+                if lane.rope_delta == 0 {
+                    if let Some(sl) = &mut lane.spec_lane {
+                        if sl.synced_len() == snap_pos {
+                            sl.defer_commit(lane_offset, keep_inputs, snap_pos as u64);
+                        }
+                    }
+                }
+                surviving.push((lane, pending_close));
+            } else {
+                lane.spec_stats.emit_summary(
+                    MODEL_TYPE,
+                    lane.session.seq_len(),
+                    lane.generated_tokens,
+                );
+                self.recycle_lane(lane);
+            }
+        }
+
+        let any_close = surviving.iter().any(|(_, pc)| pc.is_some());
+        if any_close {
+            let mut plain_lanes: Vec<ActiveQwen4Lane> = Vec::with_capacity(surviving.len());
+            let mut close_specs: Vec<Option<(u32, Vec<u32>)>> = Vec::with_capacity(surviving.len());
+            for (l, pc) in surviving {
+                plain_lanes.push(l);
+                close_specs.push(pc);
+            }
+            self.flush_active_spec_commits(&mut plain_lanes)?;
+            for (mut lane, pc) in plain_lanes.into_iter().zip(close_specs) {
+                if let Some((tok, close_toks)) = pc {
+                    if self.complete_thinking_close(&mut lane, tok, &close_toks, intake) {
+                        active_lanes.push(lane);
+                    } else {
+                        lane.spec_stats.emit_summary(
+                            MODEL_TYPE,
+                            lane.session.seq_len(),
+                            lane.generated_tokens,
+                        );
+                        self.recycle_lane(lane);
+                    }
+                } else {
+                    active_lanes.push(lane);
+                }
+            }
+        } else {
+            for (lane, _) in surviving {
+                active_lanes.push(lane);
+            }
+        }
+
+        Ok(true)
+    }
+
     fn try_step_speculative_lanes(
         &mut self,
         active_lanes: &mut Vec<ActiveQwen4Lane>,
@@ -6189,6 +6909,15 @@ impl Qwen4Resident {
 
         if lane_caps.iter().all(|&c| c == 0) {
             return Ok(false);
+        }
+
+        if self.can_use_1sync_speculative(active_lanes, &lane_caps) {
+            return self.try_step_speculative_lanes_1sync(
+                active_lanes,
+                &lane_caps,
+                &lane_lookup_caps,
+                intake,
+            );
         }
 
         let round_start = Instant::now();
@@ -6731,6 +7460,7 @@ impl Qwen4Resident {
         #[cfg(test)]
         {
             self.decode_forward_count += 1;
+            self.spec_2sync_steps += 1;
             if lane_count >= 2 {
                 self.speculative_batch_steps += 1;
             }
@@ -7906,6 +8636,60 @@ mod tests {
                 self.entries.push((name.into(), "F32", shape, bytes));
             }
 
+            fn q4g64(&mut self, prefix: &str, rows: usize, cols: usize, vals: &[f32]) {
+                assert_eq!(cols % 64, 0);
+                let groups = cols / 64;
+                let words_per_row = cols / 8;
+                let mut weight_bytes = Vec::with_capacity(rows * words_per_row * 4);
+                let mut scale_bytes = Vec::with_capacity(rows * groups * 2);
+                let mut bias_bytes = Vec::with_capacity(rows * groups * 2);
+                for r in 0..rows {
+                    for g in 0..groups {
+                        let slice = &vals[r * cols + g * 64..r * cols + (g + 1) * 64];
+                        let min_v = slice.iter().copied().fold(f32::INFINITY, f32::min);
+                        let max_v = slice.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let scale = if (max_v - min_v).abs() < 1e-12 {
+                            1.0 / 15.0
+                        } else {
+                            (max_v - min_v) / 15.0
+                        };
+                        let sb = f32_to_bf16_rne(scale);
+                        let bb = f32_to_bf16_rne(min_v);
+                        scale_bytes.extend_from_slice(&sb.to_le_bytes());
+                        bias_bytes.extend_from_slice(&bb.to_le_bytes());
+                        let s_eff = f32::from_bits(u32::from(sb) << 16);
+                        let b_eff = f32::from_bits(u32::from(bb) << 16);
+                        for w in 0..8 {
+                            let mut word = 0u32;
+                            for k in 0..8 {
+                                let v = slice[w * 8 + k];
+                                let q = (((v - b_eff) / s_eff).round()).clamp(0.0, 15.0) as u32;
+                                word |= (q & 0xF) << (k * 4);
+                            }
+                            weight_bytes.extend_from_slice(&word.to_le_bytes());
+                        }
+                    }
+                }
+                self.entries.push((
+                    format!("{prefix}.weight"),
+                    "U32",
+                    vec![rows, words_per_row],
+                    weight_bytes,
+                ));
+                self.entries.push((
+                    format!("{prefix}.scales"),
+                    "BF16",
+                    vec![rows, groups],
+                    scale_bytes,
+                ));
+                self.entries.push((
+                    format!("{prefix}.biases"),
+                    "BF16",
+                    vec![rows, groups],
+                    bias_bytes,
+                ));
+            }
+
             fn write(self, path: &Path) {
                 let mut header = serde_json::Map::new();
                 let mut payload = Vec::new();
@@ -7960,6 +8744,10 @@ mod tests {
         }
 
         fn build_synthetic_qwen4_checkpoint_with_hidden(tag: &str, h: usize) -> PathBuf {
+            build_synthetic_qwen4_checkpoint_ex(tag, h, false)
+        }
+
+        fn build_synthetic_qwen4_checkpoint_ex(tag: &str, h: usize, ple_q4g64: bool) -> PathBuf {
             let dir = temp_dir(tag);
             let hc_count = 4usize;
             let hc_hidden = hc_count * h;
@@ -7968,7 +8756,7 @@ mod tests {
             let num_experts = 4usize;
             let moe_inter = (h / 2).max(32);
             let shared_inter = (h / 2).max(32);
-            let ple_dim = 16usize;
+            let ple_dim = if ple_q4g64 { 128usize } else { 16usize };
             let ple_kernel = 3usize;
             let ple_vocab = 64usize;
             let gdn_kh = 2usize;
@@ -7982,20 +8770,25 @@ mod tests {
             let idx_heads = 2usize;
             let idx_hd = 16usize;
 
+            let num_layers = if ple_q4g64 { 3usize } else { 2usize };
             let mut text_cfg = serde_json::Map::new();
             text_cfg.insert("model_type".into(), json!("qwen4_moe_text"));
             text_cfg.insert("hidden_size".into(), json!(h));
-            text_cfg.insert("num_hidden_layers".into(), json!(2));
+            text_cfg.insert("num_hidden_layers".into(), json!(num_layers));
             text_cfg.insert("num_attention_heads".into(), json!(qsa_qh));
             text_cfg.insert("num_key_value_heads".into(), json!(qsa_kvh));
             text_cfg.insert("head_dim".into(), json!(qsa_hd));
             text_cfg.insert("vocab_size".into(), json!(vocab));
             text_cfg.insert("max_position_embeddings".into(), json!(4096));
             text_cfg.insert("rms_norm_eps".into(), json!(1e-6));
-            text_cfg.insert("full_attention_interval".into(), json!(2));
+            text_cfg.insert("full_attention_interval".into(), json!(num_layers));
             text_cfg.insert(
                 "layer_types".into(),
-                json!(["linear_attention", "full_attention"]),
+                if ple_q4g64 {
+                    json!(["linear_attention", "linear_attention", "full_attention"])
+                } else {
+                    json!(["linear_attention", "full_attention"])
+                },
             );
             text_cfg.insert("linear_num_key_heads".into(), json!(gdn_kh));
             text_cfg.insert("linear_num_value_heads".into(), json!(gdn_vh));
@@ -8017,7 +8810,10 @@ mod tests {
             text_cfg.insert("norm_topk_prob".into(), json!(true));
             text_cfg.insert("hc_count".into(), json!(hc_count));
             text_cfg.insert("hc_lowrank".into(), json!(hc_lowrank));
-            text_cfg.insert("ple_layer_ids".into(), json!([1]));
+            text_cfg.insert(
+                "ple_layer_ids".into(),
+                if ple_q4g64 { json!([2]) } else { json!([1]) },
+            );
             text_cfg.insert("ple_embed_dim".into(), json!(ple_dim));
             text_cfg.insert("ple_conv_kernel_size".into(), json!(ple_kernel));
             text_cfg.insert("ngram_size".into(), json!(2));
@@ -8052,7 +8848,9 @@ mod tests {
             )
             .unwrap();
             let parsed_cfg = Qwen4Config::from_dir(&dir).unwrap();
-            let ple_hash_spec = qwen4::ple::PleHashSpec::from_config(&parsed_cfg.text, 0).unwrap();
+            let ple_layer_idx = if ple_q4g64 { 1 } else { 0 };
+            let ple_hash_spec =
+                qwen4::ple::PleHashSpec::from_config(&parsed_cfg.text, ple_layer_idx).unwrap();
 
             // Complete ASCII BPE tokenizer.json (all printable ASCII 0x20..=0x7E + '\n' + '\t' + specials).
             let mut vocab_map = serde_json::Map::new();
@@ -8123,7 +8921,7 @@ mod tests {
                 &det_vals(hc_hidden * hc_lowrank, 4, 0.04),
             );
 
-            for layer_idx in 0..2usize {
+            for layer_idx in 0..num_layers {
                 let lp = format!("{p}.layers.{layer_idx}");
                 // Attention HC + MLP HC
                 for (slot, salt) in [
@@ -8163,7 +8961,7 @@ mod tests {
                     &vec![0.0f32; h],
                 );
 
-                if layer_idx == 0 {
+                if layer_idx + 1 < num_layers {
                     // GDN linear attention
                     let qkv_dim = gdn_kh * gdn_kd * 2 + gdn_vh * gdn_vd;
                     let val_dim = gdn_vh * gdn_vd;
@@ -8211,46 +9009,6 @@ mod tests {
                         format!("{lp}.linear_attn.out_proj.weight"),
                         vec![h, val_dim],
                         &det_vals(h * val_dim, 105, 0.04),
-                    );
-                    // Layer-0 PLE (`ple_layer_ids = [1]` -> 0-based layer 0)
-                    tb.bf16(
-                        format!("{lp}.ple.ple_embedding.ngram_embedding.weight"),
-                        vec![ple_hash_spec.padded_vocab_size, ple_hash_spec.ple_head_dim],
-                        &det_vals(
-                            ple_hash_spec.padded_vocab_size * ple_hash_spec.ple_head_dim,
-                            210,
-                            0.05,
-                        ),
-                    );
-                    tb.bf16(
-                        format!("{lp}.ple.key_proj.weight"),
-                        vec![hc_hidden, ple_dim],
-                        &det_vals(hc_hidden * ple_dim, 211, 0.04),
-                    );
-                    tb.bf16(
-                        format!("{lp}.ple.value_proj.weight"),
-                        vec![h, ple_dim],
-                        &det_vals(h * ple_dim, 212, 0.04),
-                    );
-                    tb.bf16(
-                        format!("{lp}.ple.norm_key.weight"),
-                        vec![hc_hidden],
-                        &vec![0.0f32; hc_hidden],
-                    );
-                    tb.bf16(
-                        format!("{lp}.ple.norm_query.weight"),
-                        vec![hc_hidden],
-                        &vec![0.0f32; hc_hidden],
-                    );
-                    tb.bf16(
-                        format!("{lp}.ple.norm_conv.weight"),
-                        vec![hc_hidden],
-                        &vec![0.0f32; hc_hidden],
-                    );
-                    tb.bf16(
-                        format!("{lp}.ple.conv1d.weight"),
-                        vec![hc_hidden, 1, ple_kernel],
-                        &det_vals(hc_hidden * ple_kernel, 213, 0.04),
                     );
                 } else {
                     // Layer 1: QSA
@@ -8304,6 +9062,58 @@ mod tests {
                         format!("{lp}.self_attn.indexer.k_layernorm.weight"),
                         vec![parsed_cfg.text.indexer_head_dim],
                         &vec![0.0f32; parsed_cfg.text.indexer_head_dim],
+                    );
+                }
+
+                if layer_idx == ple_layer_idx {
+                    let ple_vals = det_vals(
+                        ple_hash_spec.padded_vocab_size * ple_hash_spec.ple_head_dim,
+                        210,
+                        0.05,
+                    );
+                    if ple_q4g64 {
+                        tb.q4g64(
+                            &format!("{lp}.ple.ple_embedding.ngram_embedding"),
+                            ple_hash_spec.padded_vocab_size,
+                            ple_hash_spec.ple_head_dim,
+                            &ple_vals,
+                        );
+                    } else {
+                        tb.bf16(
+                            format!("{lp}.ple.ple_embedding.ngram_embedding.weight"),
+                            vec![ple_hash_spec.padded_vocab_size, ple_hash_spec.ple_head_dim],
+                            &ple_vals,
+                        );
+                    }
+                    tb.bf16(
+                        format!("{lp}.ple.key_proj.weight"),
+                        vec![hc_hidden, ple_dim],
+                        &det_vals(hc_hidden * ple_dim, 211, 0.04),
+                    );
+                    tb.bf16(
+                        format!("{lp}.ple.value_proj.weight"),
+                        vec![h, ple_dim],
+                        &det_vals(h * ple_dim, 212, 0.04),
+                    );
+                    tb.bf16(
+                        format!("{lp}.ple.norm_key.weight"),
+                        vec![hc_hidden],
+                        &vec![0.0f32; hc_hidden],
+                    );
+                    tb.bf16(
+                        format!("{lp}.ple.norm_query.weight"),
+                        vec![hc_hidden],
+                        &vec![0.0f32; hc_hidden],
+                    );
+                    tb.bf16(
+                        format!("{lp}.ple.norm_conv.weight"),
+                        vec![hc_hidden],
+                        &vec![0.0f32; hc_hidden],
+                    );
+                    tb.bf16(
+                        format!("{lp}.ple.conv1d.weight"),
+                        vec![hc_hidden, 1, ple_kernel],
+                        &det_vals(hc_hidden * ple_kernel, 213, 0.04),
                     );
                 }
 
@@ -9135,6 +9945,271 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&cold_base);
                 let _ = std::fs::remove_dir_all(&cold_spec);
             }
+
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&draft_dir);
+        }
+
+        #[test]
+        fn qwen4_1sync_speculative_parity_gating_fallbacks_and_wide_pending_commit() {
+            let dir = build_synthetic_qwen4_checkpoint_ex("dflash2_1sync_q4ple", 128, true);
+            let draft_dir = temp_dir("dflash2_1sync_q4ple_draft");
+            write_synthetic_qwen4_dflash2_drafter(&draft_dir, 128, 128, &[0, 1], 1900);
+
+            let mut base_cfg = base_engine_config(None);
+            base_cfg.max_concurrency = 4;
+            base_cfg.queue_capacity = 8;
+            let mut spec_cfg = base_cfg.clone();
+            spec_cfg.speculative = Some(SpeculativeConfig::new(&draft_dir));
+
+            // 1. Ground-truth non-speculative greedy baseline.
+            let prompts = [
+                "alpha beta gamma delta epsilon 0123456789 repeat repeat repeat",
+                "qwen4 one sync host step speculative decode parity lane one",
+            ];
+            let mut baseline = Vec::new();
+            {
+                let eng = Engine::open(&dir, base_cfg).unwrap();
+                for p in prompts {
+                    let mut req = GenerationRequest::from_prompt(p);
+                    req.max_tokens = Some(20);
+                    req.ignore_eos = true;
+                    baseline.push(collect_stream(eng.submit(req).unwrap()));
+                }
+                eng.shutdown();
+            }
+
+            // 2. Default (`disable_async_schedule == false`): 1-sync runs (`1sync > 0, 2sync == 0`),
+            //    qwen_capture >= 128 rows, greedy matches baseline 100.0% at c=1 and c=2,
+            //    and stochastic `top_k = 20` runs in 1-sync!
+            let mut res_1sync = load_qwen4_resident(
+                &dir,
+                &spec_cfg,
+                None,
+                Arc::new(crate::memory_guard::MacOsMemoryPressure::default()),
+                EngineOpenOptions::default(),
+            )
+            .expect("open Qwen4Resident with Q4G64 PLE");
+            assert!(res_1sync.model.host_step_enabled());
+            assert!(res_1sync.model.can_use_1sync_ple_gpu_gather());
+            assert!(
+                res_1sync
+                    .speculator
+                    .as_ref()
+                    .expect("speculator")
+                    .qwen_capture
+                    .rows()
+                    >= 128,
+                "qwen_capture must be pre-sized >= 128 rows"
+            );
+
+            // c = 1 greedy
+            {
+                let mut req = GenerationRequest::from_prompt(prompts[0]);
+                req.max_tokens = Some(20);
+                req.ignore_eos = true;
+                let (job, stream) = test_job_pair(req);
+                res_1sync.run(job);
+                let (txt, out) = collect_stream(stream);
+                assert_eq!(out.generated_tokens, baseline[0].1.generated_tokens);
+                assert_eq!(txt, baseline[0].0, "c=1 1-sync greedy parity mismatch");
+            }
+            assert!(res_1sync.spec_1sync_steps > 0);
+            assert_eq!(res_1sync.spec_2sync_steps, 0);
+
+            // c = 2 greedy
+            {
+                let mut jobs = Vec::new();
+                let mut streams = Vec::new();
+                for p in prompts {
+                    let mut req = GenerationRequest::from_prompt(p);
+                    req.max_tokens = Some(20);
+                    req.ignore_eos = true;
+                    let (j, s) = test_job_pair(req);
+                    jobs.push(j);
+                    streams.push(s);
+                }
+                res_1sync.run_group(jobs);
+                for (i, s) in streams.into_iter().enumerate() {
+                    let (txt, out) = collect_stream(s);
+                    assert_eq!(out.generated_tokens, baseline[i].1.generated_tokens);
+                    assert_eq!(txt, baseline[i].0, "c=2 1-sync greedy lane {i} mismatch");
+                }
+            }
+            assert!(res_1sync.speculative_batch_steps > 0);
+            assert_eq!(res_1sync.spec_2sync_steps, 0);
+
+            // c = 2 stochastic (`temperature = 0.6`, `top_k = 20`) stays 1-sync (`2sync == 0`).
+            let before_stoch = res_1sync.spec_1sync_steps;
+            {
+                let mut jobs = Vec::new();
+                let mut streams = Vec::new();
+                for (idx, p) in prompts.iter().enumerate() {
+                    let mut req = GenerationRequest::from_prompt(*p);
+                    req.max_tokens = Some(16);
+                    req.ignore_eos = true;
+                    req.seed = Some(100 + idx as u64);
+                    req.sampling.temperature = Some(0.6);
+                    req.sampling.top_k = Some(20);
+                    req.sampling.top_p = Some(0.95);
+                    let (j, s) = test_job_pair(req);
+                    jobs.push(j);
+                    streams.push(s);
+                }
+                res_1sync.run_group(jobs);
+                for s in streams {
+                    let (_txt, out) = collect_stream(s);
+                    assert_eq!(out.generated_tokens, 16);
+                }
+            }
+            assert!(
+                res_1sync.spec_1sync_steps > before_stoch,
+                "stochastic top_k=20 must run in 1-sync"
+            );
+            assert_eq!(res_1sync.spec_2sync_steps, 0);
+
+            // 3. Automatic 2-sync fallbacks: `top_k == 0`, `top_k == 50` (> 32), and non-default penalties.
+            for (label, temp, top_k, rep_pen) in [
+                ("top_k=0", Some(0.6), Some(0), None),
+                ("top_k=50", Some(0.6), Some(50), None),
+                ("rep_penalty=1.15", Some(0.0), None, Some(1.15)),
+            ] {
+                let s1_before = res_1sync.spec_1sync_steps;
+                let s2_before = res_1sync.spec_2sync_steps;
+                let mut req = GenerationRequest::from_prompt(prompts[0]);
+                req.max_tokens = Some(12);
+                req.ignore_eos = true;
+                req.seed = Some(7);
+                req.sampling.temperature = temp;
+                req.sampling.top_k = top_k;
+                req.sampling.repetition_penalty = rep_pen;
+                let (j, s) = test_job_pair(req);
+                res_1sync.run(j);
+                let (_txt, out) = collect_stream(s);
+                assert_eq!(out.generated_tokens, 12, "fallback {label} token count");
+                assert_eq!(
+                    res_1sync.spec_1sync_steps, s1_before,
+                    "fallback {label} must not run 1-sync"
+                );
+                assert!(
+                    res_1sync.spec_2sync_steps > s2_before,
+                    "fallback {label} must fall back to 2-sync"
+                );
+            }
+
+            // 4. `--no-async-schedule` (`disable_async_schedule: true`): zero HostStep thread,
+            //    `1sync == 0, 2sync > 0`, and 100.0% greedy parity vs 1-sync.
+            {
+                let mut res_2sync = load_qwen4_resident(
+                    &dir,
+                    &spec_cfg,
+                    None,
+                    Arc::new(crate::memory_guard::MacOsMemoryPressure::default()),
+                    EngineOpenOptions {
+                        disable_async_schedule: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert!(!res_2sync.model.host_step_enabled());
+                assert!(!res_2sync.model.can_use_1sync_ple_gpu_gather());
+                let mut req = GenerationRequest::from_prompt(prompts[0]);
+                req.max_tokens = Some(20);
+                req.ignore_eos = true;
+                let (j, s) = test_job_pair(req);
+                res_2sync.run(j);
+                let (txt, out) = collect_stream(s);
+                assert_eq!(out.generated_tokens, baseline[0].1.generated_tokens);
+                assert_eq!(txt, baseline[0].0, "--no-async-schedule greedy mismatch");
+                assert_eq!(res_2sync.spec_1sync_steps, 0);
+                assert!(res_2sync.spec_2sync_steps > 0);
+            }
+
+            // 5. `pending_commit.rows > block_size` (`10 > 8`) in 1-sync routes cleanly through
+            //    `DrafterBatchScratch` without falling back to 2-sync.
+            {
+                let block_size = res_1sync
+                    .speculator
+                    .as_ref()
+                    .unwrap()
+                    .drafter
+                    .config()
+                    .block_size;
+                let wide_rows = block_size + 2;
+                let mut sess = res_1sync.checkout_session().unwrap();
+                let mut sl = res_1sync.checkout_spec_lane().unwrap().unwrap();
+                let mut samp = res_1sync.checkout_gpu_sampler().unwrap();
+                let empty_banned = BTreeSet::new();
+                let greedy_p = to_sampler_params(SamplingParams {
+                    temperature: 0.0,
+                    ..res_1sync.info.sampling
+                });
+                samp.reset(greedy_p, &empty_banned, 0).unwrap();
+
+                let wide_prompt: Vec<u32> = (0..wide_rows).map(|i| (i % 64 + 1) as u32).collect();
+                res_1sync.model.set_external_capture_enabled(true);
+                res_1sync
+                    .model
+                    .forward_prefill_last(&mut sess, &wide_prompt, None, None)
+                    .unwrap();
+                sl.defer_commit(0, wide_rows, 0);
+                assert_eq!(sl.synced_len(), wide_rows);
+
+                let (job, stream) = test_job_pair({
+                    let mut r = GenerationRequest::from_prompt("x");
+                    r.max_tokens = Some(12);
+                    r.ignore_eos = true;
+                    r
+                });
+                let lane = ActiveQwen4Lane {
+                    job,
+                    session: sess,
+                    spec_lane: Some(sl),
+                    gpu_sampler: samp,
+                    sampler: CpuSamplerState::new(
+                        res_1sync.info.vocab_size,
+                        SamplingParams {
+                            temperature: 0.0,
+                            ..res_1sync.info.sampling
+                        },
+                        BTreeSet::new(),
+                        0,
+                    ),
+                    streamer: Qwen4TextStreamer::new(Vec::new()),
+                    lookup_index: AsyncLookupIndex::new(&wide_prompt, Some(12), 64),
+                    token_history: wide_prompt.clone(),
+                    pending_token: *wide_prompt.last().unwrap(),
+                    rope_delta: 0,
+                    prompt_tokens_len: wide_rows,
+                    generated_tokens: 0,
+                    max_tokens: Some(12),
+                    ignore_eos: true,
+                    cached_tokens: 0,
+                    cache_creation_tokens: 0,
+                    thinking_budget: None,
+                    spec_stats: SpecRunStats::default(),
+                };
+                let s1_before = res_1sync.spec_1sync_steps;
+                let s2_before = res_1sync.spec_2sync_steps;
+                let mut lanes = vec![lane];
+                let mut intake = ContinuousIntake::empty();
+                let stepped = res_1sync
+                    .try_step_speculative_lanes(&mut lanes, &mut intake)
+                    .expect("1-sync with pending_commit.rows > block_size");
+                assert!(stepped);
+                assert_eq!(res_1sync.spec_1sync_steps, s1_before + 1);
+                assert_eq!(res_1sync.spec_2sync_steps, s2_before);
+                for l in lanes {
+                    res_1sync.recycle_lane(l);
+                }
+                drop(stream);
+            }
+
+            // 6. Verify `Split::Off` (`GENIE_TRACE_ATTRIBUTION=forward`) does NOT trigger split
+            //    while `Split::Family`/`Split::Kernel` DO.
+            assert!(!metal::attribution::Split::Off.is_split());
+            assert!(metal::attribution::Split::Family.is_split());
+            assert!(metal::attribution::Split::Kernel.is_split());
 
             let _ = std::fs::remove_dir_all(&dir);
             let _ = std::fs::remove_dir_all(&draft_dir);
