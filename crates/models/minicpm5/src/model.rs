@@ -1,0 +1,4530 @@
+#![forbid(unsafe_code)]
+
+//! Metal GPU inference runtime for `minicpm5_moe` (`MiniCPM5MoEForCausalLM`).
+//!
+//! Composes strictly on top of Genie's model-agnostic `crates/metal` primitives
+//! (`linear_dispatch`, `nn_core`, `nn_attn`, `nn_attn_paged`, `nn_moe_grouped`)
+//! and `KvPagePool` / `RadixCache` with zero edits to tuned Metal shaders.
+
+use std::fmt;
+use std::path::Path;
+use std::sync::Arc;
+
+use metal::kv_pool::{
+    encode_attention_paged, encode_attention_paged_batch_decode,
+    encode_attention_split_online_paged, encode_cache_write_v_paged, encode_rope_k_paged,
+    encode_rope_qgate_kv_paged_batch, encode_rope_qkv_paged_batch_tree, KvFormat, KvPagePool,
+    KvPoolLayout, PagedBatchDecodeConfig, PagedBatchLaneDesc, PagedBatchQkvConfig, PhysicalPage,
+    DEFAULT_KV_PAGE_SIZE, MULTIROW_MAX_Q_LEN, PAGED_KV_KERNELS,
+};
+use metal::metallib::MOE_SPLIT_GROUPED_KERNELS;
+use metal::nn::linear_dispatch::{
+    encode_embed_gather, encode_linear, required_embed_kernels, required_linear_kernels,
+    required_moe_kernels, EmbedWeightFormat, HardwareTier, LinearParams, LinearScratch,
+    MoeWeightFormat, WeightFormat,
+};
+use metal::nn::loop_ops::{
+    encode_bf16_matmul_row_f32, encode_moe_route_topk, required_loop_ops_kernels,
+    MoeActivationKind, MoeGroupedWorkspace, MoeScoringKind, MAX_MOE_INDIRECT_GEMV_TOKENS,
+};
+use metal::nn::moe::{
+    can_piggyback_moe_shared_q4_r1, encode_moe_bucketed_gemm_tensor_w4a8_w13_with_epilogue,
+    encode_moe_bucketed_gemm_w13_with_epilogue,
+    encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_epilogue,
+    encode_moe_route_and_indirect_gemv_w13_with_epilogue,
+    encode_moe_route_and_indirect_gemv_w13_with_shared_and_epilogue, MoeCombineEpilogue,
+    MoeSharedQ4Weights,
+};
+use metal::nn::quant_tensor::{
+    encode_attention_decode_tensor_paged_split, encode_attention_prefill_tensor_paged,
+    encode_attention_prefill_tensor_paged_split, encode_f32_to_f16_g64,
+    encode_mul_sigmoid_to_f16_g64, encode_q4_gemv_mxu, encode_q4_matmul_w4a16_mxu,
+    encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16, encode_q4_matmul_w4a8_mxu,
+    encode_rmsnorm_to_f16_g64, encode_rmsnorm_to_i8_g64, encode_split3_bf16_to_f32,
+    encode_swiglu_concat_bf16_to_f16_g64, encode_swiglu_concat_bf16_to_i8_g64,
+    supports_attention_prefill_tensor_paged, tensor_split_attn_plan, tensor_split_decode_attn_plan,
+    uses_attention_decode_tensor_paged_split, uses_attention_prefill_tensor_paged_split,
+    MxuEpilogue, MxuQ4Weight, MxuSchedule, ATTENTION_PREFILL_TENSOR_PAGED_HD128_BF16_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_HD128_INT8_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_HD256_BF16_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_HD256_INT8_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ16_HD128_BF16_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ16_HD128_INT8_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD128_BF16_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD128_INT8_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD256_BF16_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD256_INT8_KERNEL, ATTENTION_TENSOR_SPLIT_COMBINE_KERNEL,
+    QUANT_TENSOR_KERNELS,
+};
+use metal::nn::relpos_prefill::MoeTensorPrefillScratch;
+use metal::nn::{
+    attention_split_count, encode_add, encode_attention_combine,
+    encode_attention_prefill_mma_paged, encode_bf16_matmul_bfloat_mma, encode_f32_to_i8_g64,
+    encode_mul_sigmoid_to_i8_g64, encode_q4_decode_g64_add_f32, encode_q4_decode_g64_fused3_f32,
+    encode_q4_decode_g64_gate_up_swiglu_f32, encode_rmsnorm, q4_tensor_padded_rows,
+    skinny_padded_rows, skinny_row_sums_bytes, supports_attention_prefill_mma_paged,
+    w4a8_codes_bytes, w4a8_scales_bytes, ActivationFormat, AttentionShape, AttentionSplitShape,
+    Buffer, DeferredCommit, Device, Encoder, GpuError, ATTENTION_SPLIT_MAX_SLICES,
+    MUL_SIGMOID_TO_I8_G64_KERNEL, Q4_DECODE_G64_KERNELS,
+};
+
+use crate::config::{MiniCpm5Config, MiniCpm5ConfigError};
+use crate::weights::{
+    GpuLinear2d, MappedDenseMlpWeights, MappedMiniCpm5Weights, MappedMlpWeights, MiniCpm5Weights,
+    MiniCpm5WeightsError,
+};
+
+/// Default maximum batch size allocated in workspace buffers.
+pub const DEFAULT_MINICPM5_MAX_BATCH_TOKENS: usize = 512;
+
+/// Default maximum context length when caller leaves context unspecified.
+pub const DEFAULT_MINICPM5_MAX_CONTEXT_TOKENS: usize = 8192;
+
+/// Default maximum concurrent lanes supported by [`MiniCpm5Model`].
+pub const DEFAULT_MINICPM5_MAX_LANES: usize = 8;
+
+/// Kernel names dispatched directly by [`MiniCpm5Model`].
+const SPLIT_QGATE_KERNEL: &str = "split_qgate";
+const ROPE_Q_KERNEL: &str = "rope_q";
+const MUL_SIGMOID_KERNEL: &str = "mul_sigmoid";
+const SWIGLU_MUL_KERNEL: &str = "swiglu_mul";
+const ADD_KERNEL: &str = "add";
+const ADD_VEC4_KERNEL: &str = "add_vec4";
+const RMSNORM_KERNEL: &str = "rmsnorm";
+const ATTENTION_COMBINE_KERNEL: &str = "attention_combine";
+const ATTENTION_PREFILL_MMA_BF16_KERNEL: &str = "attention_prefill_mma_paged_bf16";
+const ATTENTION_PREFILL_MMA_INT8_KERNEL: &str = "attention_prefill_mma_paged_int8";
+const ATTENTION_PREFILL_MMA_FP32_KERNEL: &str = "attention_prefill_mma_paged_fp32";
+
+/// Errors returned while opening or running [`MiniCpm5Model`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MiniCpm5ModelError {
+    Config(String),
+    Weights(String),
+    Gpu(String),
+    ContextExceeded { requested: usize, limit: usize },
+    InvalidInput(String),
+}
+
+impl fmt::Display for MiniCpm5ModelError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(reason) => write!(formatter, "MiniCPM5 config error: {reason}"),
+            Self::Weights(reason) => write!(formatter, "MiniCPM5 weights error: {reason}"),
+            Self::Gpu(reason) => write!(formatter, "MiniCPM5 GPU error: {reason}"),
+            Self::ContextExceeded { requested, limit } => {
+                write!(
+                    formatter,
+                    "context length {requested} exceeds limit {limit}"
+                )
+            }
+            Self::InvalidInput(reason) => write!(formatter, "invalid MiniCPM5 input: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for MiniCpm5ModelError {}
+
+impl From<MiniCpm5ConfigError> for MiniCpm5ModelError {
+    fn from(error: MiniCpm5ConfigError) -> Self {
+        Self::Config(error.to_string())
+    }
+}
+
+impl From<MiniCpm5WeightsError> for MiniCpm5ModelError {
+    fn from(error: MiniCpm5WeightsError) -> Self {
+        Self::Weights(error.to_string())
+    }
+}
+
+impl From<GpuError> for MiniCpm5ModelError {
+    fn from(error: GpuError) -> Self {
+        Self::Gpu(error.to_string())
+    }
+}
+
+/// KV cache precision and pool sizing options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MiniCpm5KvConfig {
+    pub format: KvFormat,
+    pub page_size: usize,
+    pub capacity_pages: Option<usize>,
+}
+
+impl Default for MiniCpm5KvConfig {
+    fn default() -> Self {
+        Self {
+            format: KvFormat::Bf16,
+            page_size: DEFAULT_KV_PAGE_SIZE,
+            capacity_pages: None,
+        }
+    }
+}
+
+/// Options controlling [`MiniCpm5Model::open`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MiniCpm5OpenOptions {
+    pub max_context_tokens: usize,
+    pub max_batch_tokens: usize,
+    pub max_lanes: usize,
+    pub kv: MiniCpm5KvConfig,
+    /// Intermediate activation precision for prefill and batched projections
+    /// (`Bf16` default; `Auto`/`Int8` unlock Apple10 MXU W4A8 linear + W4A8 MoE).
+    pub activation_format: ActivationFormat,
+}
+
+impl Default for MiniCpm5OpenOptions {
+    fn default() -> Self {
+        Self {
+            max_context_tokens: DEFAULT_MINICPM5_MAX_CONTEXT_TOKENS,
+            max_batch_tokens: DEFAULT_MINICPM5_MAX_BATCH_TOKENS,
+            max_lanes: DEFAULT_MINICPM5_MAX_LANES,
+            kv: MiniCpm5KvConfig::default(),
+            activation_format: ActivationFormat::default(),
+        }
+    }
+}
+
+/// Which rows to project through `lm_head`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MiniCpm5LogitMode {
+    /// Project only the last token row (default for prefill + single-token decode).
+    LastRow,
+    /// Project every input token row (`[tokens, vocab_size]`).
+    AllRows,
+}
+
+/// KV cache bytes per token across all layers of `config` for `format`.
+pub fn minicpm5_kv_bytes_per_token(config: &MiniCpm5Config, format: KvFormat) -> usize {
+    let data = config
+        .num_hidden_layers
+        .saturating_mul(2)
+        .saturating_mul(config.num_key_value_heads)
+        .saturating_mul(config.head_dim)
+        .saturating_mul(format.element_bytes());
+    let scales = match format {
+        KvFormat::Int8 => config
+            .num_hidden_layers
+            .saturating_mul(2)
+            .saturating_mul(config.num_key_value_heads)
+            .saturating_mul(4),
+        KvFormat::Bf16 | KvFormat::Fp32 => 0,
+    };
+    data.saturating_add(scales)
+}
+
+/// Collect every Metal kernel needed by [`MiniCpm5Model`] across all supported
+/// precision formats and hardware tiers.
+pub fn required_minicpm5_kernels() -> Vec<&'static str> {
+    let mut out = required_loop_ops_kernels();
+    let linear_formats = [
+        WeightFormat::Q4G64,
+        WeightFormat::Q5G64,
+        WeightFormat::Q6G64,
+        WeightFormat::Q8G64,
+        WeightFormat::Bf16,
+        WeightFormat::F32,
+    ];
+    for tier in HardwareTier::ALL {
+        out.extend(required_linear_kernels(&linear_formats, tier, true));
+        out.extend(required_moe_kernels(
+            &[
+                MoeWeightFormat::Q4G64,
+                MoeWeightFormat::Q5G64,
+                MoeWeightFormat::Q6G64,
+                MoeWeightFormat::Q8G64,
+                MoeWeightFormat::Bf16,
+                MoeWeightFormat::F32,
+            ],
+            tier,
+        ));
+    }
+    out.extend(required_embed_kernels(&[
+        EmbedWeightFormat::Q4G64,
+        EmbedWeightFormat::Q5G64,
+        EmbedWeightFormat::Q6G64,
+        EmbedWeightFormat::Q8G64,
+        EmbedWeightFormat::Bf16,
+        EmbedWeightFormat::F32,
+    ]));
+    out.extend_from_slice(MOE_SPLIT_GROUPED_KERNELS);
+    out.extend_from_slice(PAGED_KV_KERNELS);
+    out.extend_from_slice(QUANT_TENSOR_KERNELS);
+    out.extend_from_slice(Q4_DECODE_G64_KERNELS);
+    out.extend_from_slice(&[
+        SPLIT_QGATE_KERNEL,
+        ROPE_Q_KERNEL,
+        MUL_SIGMOID_KERNEL,
+        MUL_SIGMOID_TO_I8_G64_KERNEL,
+        SWIGLU_MUL_KERNEL,
+        ADD_KERNEL,
+        ADD_VEC4_KERNEL,
+        RMSNORM_KERNEL,
+        ATTENTION_COMBINE_KERNEL,
+        ATTENTION_PREFILL_MMA_BF16_KERNEL,
+        ATTENTION_PREFILL_MMA_INT8_KERNEL,
+        ATTENTION_PREFILL_MMA_FP32_KERNEL,
+        ATTENTION_PREFILL_TENSOR_PAGED_HD128_BF16_KERNEL,
+        ATTENTION_PREFILL_TENSOR_PAGED_HD128_INT8_KERNEL,
+        ATTENTION_PREFILL_TENSOR_PAGED_HD256_BF16_KERNEL,
+        ATTENTION_PREFILL_TENSOR_PAGED_HD256_INT8_KERNEL,
+        ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ16_HD128_BF16_KERNEL,
+        ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ16_HD128_INT8_KERNEL,
+        ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD128_BF16_KERNEL,
+        ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD128_INT8_KERNEL,
+        ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD256_BF16_KERNEL,
+        ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD256_INT8_KERNEL,
+        ATTENTION_TENSOR_SPLIT_COMBINE_KERNEL,
+    ]);
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Reusable KV page snapshot for prefix-cache sharing across sessions.
+#[derive(Debug, Clone)]
+pub struct MiniCpm5Checkpoint {
+    /// Complete immutable pages (each holds `page_size` tokens).
+    pub pages: Vec<Arc<PhysicalPage>>,
+    /// Number of tokens covered (`pages.len() * page_size`).
+    pub token_count: usize,
+}
+
+/// Per-sequence paged KV state for [`MiniCpm5Model`].
+pub struct MiniCpm5Session {
+    pages: Vec<Arc<PhysicalPage>>,
+    seq_len: usize,
+    page_size: usize,
+    max_context_tokens: usize,
+}
+
+impl MiniCpm5Session {
+    fn new(page_size: usize, max_context_tokens: usize) -> Self {
+        Self {
+            pages: Vec::new(),
+            seq_len: 0,
+            page_size,
+            max_context_tokens,
+        }
+    }
+
+    /// Number of tokens currently stored in this session's KV cache.
+    pub const fn seq_len(&self) -> usize {
+        self.seq_len
+    }
+
+    /// Number of physical pages held by this session.
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// Borrow the physical KV pages currently owned by this session.
+    pub fn pages(&self) -> &[Arc<PhysicalPage>] {
+        &self.pages
+    }
+
+    /// Reset the session, releasing all page references back to the pool.
+    pub fn reset(&mut self) {
+        self.pages.clear();
+        self.seq_len = 0;
+    }
+
+    /// Capture an immutable checkpoint of all full pages currently populated.
+    ///
+    /// Complete pages are shared zero-copy via `Arc<PhysicalPage>`.
+    pub fn capture_full_pages(&self) -> MiniCpm5Checkpoint {
+        let full_pages = self.seq_len / self.page_size;
+        MiniCpm5Checkpoint {
+            pages: self.pages[..full_pages].to_vec(),
+            token_count: full_pages * self.page_size,
+        }
+    }
+
+    /// Restore a session from a shared [`MiniCpm5Checkpoint`] (zero-copy).
+    pub fn restore_from_checkpoint(&mut self, checkpoint: &MiniCpm5Checkpoint) {
+        self.pages = checkpoint.pages.clone();
+        self.seq_len = checkpoint.token_count;
+    }
+
+    /// Restore a session directly from owned `Arc<PhysicalPage>` handles (zero-copy).
+    pub fn restore_from_pages(&mut self, pages: Vec<Arc<PhysicalPage>>, token_count: usize) {
+        self.pages = pages;
+        self.seq_len = token_count;
+    }
+
+    /// Number of new physical KV pages needed from the pool to append `add_tokens`,
+    /// including `+1` when appending into a shared partial tail page requires COW.
+    pub fn additional_pages_needed(&self, add_tokens: usize) -> usize {
+        let end_tokens = self.seq_len.saturating_add(add_tokens);
+        let needed_pages = end_tokens.div_ceil(self.page_size);
+        let growth = needed_pages.saturating_sub(self.pages.len());
+        let cow_extra = if !self.seq_len.is_multiple_of(self.page_size) {
+            let tail_idx = self.seq_len / self.page_size;
+            usize::from(
+                self.pages
+                    .get(tail_idx)
+                    .is_some_and(|tail_arc| Arc::strong_count(tail_arc) > 1),
+            )
+        } else {
+            0
+        };
+        growth + cow_extra
+    }
+
+    /// Ensure pages are allocated for writing `[start_pos .. start_pos + add_tokens)`
+    /// with copy-on-write cloning if a partially filled tail page is shared.
+    fn ensure_writable_pages_at(
+        &mut self,
+        pool: &Arc<KvPagePool>,
+        start_pos: usize,
+        add_tokens: usize,
+    ) -> Result<Vec<u32>, MiniCpm5ModelError> {
+        let end_tokens = start_pos
+            .checked_add(add_tokens)
+            .ok_or_else(|| MiniCpm5ModelError::InvalidInput("sequence length overflow".into()))?;
+        if end_tokens > self.max_context_tokens {
+            return Err(MiniCpm5ModelError::ContextExceeded {
+                requested: end_tokens,
+                limit: self.max_context_tokens,
+            });
+        }
+        let needed_pages = end_tokens.div_ceil(self.page_size);
+
+        // Copy-on-write if we are appending into a shared partial tail page.
+        if !start_pos.is_multiple_of(self.page_size) {
+            let tail_idx = start_pos / self.page_size;
+            if let Some(tail_arc) = self.pages.get_mut(tail_idx) {
+                if Arc::strong_count(tail_arc) > 1 {
+                    let fresh = pool.allocate()?;
+                    fresh.write_bytes(tail_arc.as_bytes())?;
+                    *tail_arc = Arc::new(fresh);
+                }
+            }
+        }
+
+        while self.pages.len() < needed_pages {
+            self.pages.push(Arc::new(pool.allocate()?));
+        }
+
+        Ok(self.pages.iter().map(|p| p.slot_id()).collect())
+    }
+
+    /// Ensure pages are allocated for writing `[seq_len .. seq_len + add_tokens)`
+    /// with copy-on-write cloning if a partially filled tail page is shared.
+    fn ensure_writable_pages(
+        &mut self,
+        pool: &Arc<KvPagePool>,
+        add_tokens: usize,
+    ) -> Result<Vec<u32>, MiniCpm5ModelError> {
+        self.ensure_writable_pages_at(pool, self.seq_len, add_tokens)
+    }
+}
+
+/// Handle to a deferred GPU decode forward committed via [`Encoder::finish_deferred`].
+pub struct MiniCpm5DeferredForward {
+    commit: DeferredCommit,
+    lane_tokens: Vec<usize>,
+}
+
+/// Reusable GPU scratch workspace for [`MiniCpm5Model`].
+struct MiniCpm5Workspace {
+    max_tokens: usize,
+    max_lanes: usize,
+    page_table_stride: usize,
+    token_ids: [Buffer; 2],
+    hidden: Buffer,
+    norm_buf: Buffer,
+    qkv_out: Buffer,
+    q_proj_out: Buffer,
+    q_buf: Buffer,
+    gate_buf: Buffer,
+    k_buf: Buffer,
+    v_buf: Buffer,
+    attn_out: Buffer,
+    o_out: Buffer,
+    mlp_gate_up: Buffer,
+    mlp_gate: Buffer,
+    mlp_up: Buffer,
+    mlp_act: Buffer,
+    mlp_act_half: Buffer,
+    mlp_act_scales: Buffer,
+    mlp_out: Buffer,
+    shared_out: Buffer,
+    router_logits: Buffer,
+    logits_out: Buffer,
+    page_table: [Buffer; 2],
+    batch_lanes: [Buffer; 2],
+    split_partial: Buffer,
+    split_meta: Buffer,
+    linear_act_scratch: Buffer,
+    linear_row_sums: Buffer,
+    linear_w4a8_codes: Buffer,
+    linear_w4a8_scales: Buffer,
+    moe_ws: Option<MoeGroupedWorkspace>,
+    moe_tensor_scratch: Option<MoeTensorPrefillScratch>,
+}
+
+impl MiniCpm5Workspace {
+    fn allocate(
+        device: &Device,
+        config: &MiniCpm5Config,
+        max_tokens: usize,
+        max_lanes: usize,
+        max_context_tokens: usize,
+        page_size: usize,
+    ) -> Result<Self, GpuError> {
+        let h = config.hidden_size;
+        let q_out = config.q_proj_out_features();
+        let attn_dim = config.num_attention_heads * config.head_dim;
+        let kv_dim = config.kv_proj_out_features();
+        let qkv_dim = q_out + 2 * kv_dim;
+        let max_inter = config
+            .intermediate_size
+            .max(config.shared_intermediate_size())
+            .max(1);
+        let max_k = h.max(attn_dim).max(max_inter);
+        let max_lanes = max_lanes.max(1);
+        let page_table_stride = max_context_tokens.div_ceil(page_size).max(1);
+
+        let act_rows = q4_tensor_padded_rows(max_tokens).max(skinny_padded_rows(max_tokens));
+        let linear_act_bytes = act_rows * max_k * 2;
+        let linear_row_sums_bytes = skinny_row_sums_bytes(max_k).max(64);
+        let w4a8_codes_len = w4a8_codes_bytes(max_tokens, max_k).max(64);
+        let w4a8_scales_len = w4a8_scales_bytes(max_tokens, max_k).max(64);
+        let qkv_out_bytes = (max_tokens * qkv_dim * 2).max(qkv_dim * 4);
+        let mlp_gate_up_bytes = (max_tokens * 2 * max_inter * 2).max(2 * max_inter * 4);
+        let mlp_act_scales_len = w4a8_scales_bytes(max_tokens, max_inter).max(64);
+
+        // Initial split-KV buffers sized for single-token decode up to
+        // ATTENTION_SPLIT_MAX_SLICES (64); grown lazily if split tensor prefill
+        // needs a larger workspace.
+        let split_partial_bytes =
+            config.num_attention_heads * ATTENTION_SPLIT_MAX_SLICES * config.head_dim * 4;
+        let split_meta_bytes = config.num_attention_heads * ATTENTION_SPLIT_MAX_SLICES * 2 * 4;
+
+        let (moe_ws, moe_tensor_scratch) = if config.moe_layer_count() > 0 {
+            let ws = MoeGroupedWorkspace::allocate(
+                device,
+                max_tokens,
+                config.n_routed_experts,
+                config.num_experts_per_tok,
+                h,
+                config.moe_intermediate_size,
+            )?;
+            let tensor_scratch = if device.supports_moe_tensor_gemm() {
+                MoeTensorPrefillScratch::allocate_with_inter(
+                    device,
+                    max_tokens,
+                    config.num_experts_per_tok,
+                    h,
+                    config.moe_intermediate_size,
+                )
+                .ok()
+            } else {
+                None
+            };
+            (Some(ws), tensor_scratch)
+        } else {
+            (None, None)
+        };
+
+        Ok(Self {
+            max_tokens,
+            max_lanes,
+            page_table_stride,
+            token_ids: [
+                device.buffer(max_tokens * 4)?,
+                device.buffer(max_tokens * 4)?,
+            ],
+            hidden: device.buffer(max_tokens * h * 4)?,
+            norm_buf: device.buffer(max_tokens * h * 4)?,
+            qkv_out: device.buffer(qkv_out_bytes)?,
+            q_proj_out: device.buffer(max_tokens * q_out * 4)?,
+            q_buf: device.buffer(max_tokens * attn_dim * 4)?,
+            gate_buf: device.buffer(max_tokens * attn_dim * 4)?,
+            k_buf: device.buffer(max_tokens * kv_dim * 4)?,
+            v_buf: device.buffer(max_tokens * kv_dim * 4)?,
+            attn_out: device.buffer(max_tokens * attn_dim * 4)?,
+            o_out: device.buffer(max_tokens * h * 4)?,
+            mlp_gate_up: device.buffer(mlp_gate_up_bytes)?,
+            mlp_gate: device.buffer(max_tokens * max_inter * 4)?,
+            mlp_up: device.buffer(max_tokens * max_inter * 4)?,
+            mlp_act: device.buffer(max_tokens * max_inter * 4)?,
+            mlp_act_half: device.buffer(max_tokens * max_inter * 2)?,
+            mlp_act_scales: device.buffer(mlp_act_scales_len)?,
+            mlp_out: device.buffer(max_tokens * h * 4)?,
+            shared_out: device.buffer(max_tokens * h * 4)?,
+            router_logits: device.buffer(max_tokens * config.n_routed_experts.max(1) * 4)?,
+            logits_out: device.buffer(max_tokens * config.vocab_size * 4)?,
+            page_table: [
+                device.buffer(max_lanes * page_table_stride * 4)?,
+                device.buffer(max_lanes * page_table_stride * 4)?,
+            ],
+            batch_lanes: [
+                device.buffer(max_lanes * PagedBatchLaneDesc::BYTES)?,
+                device.buffer(max_lanes * PagedBatchLaneDesc::BYTES)?,
+            ],
+            split_partial: device.buffer(split_partial_bytes.max(64))?,
+            split_meta: device.buffer(split_meta_bytes.max(64))?,
+            linear_act_scratch: device.buffer(linear_act_bytes.max(64))?,
+            linear_row_sums: device.buffer(linear_row_sums_bytes)?,
+            linear_w4a8_codes: device.buffer(w4a8_codes_len)?,
+            linear_w4a8_scales: device.buffer(w4a8_scales_len)?,
+            moe_ws,
+            moe_tensor_scratch,
+        })
+    }
+
+    fn ensure_split_scratch(
+        &mut self,
+        device: &Device,
+        partial_bytes: usize,
+        meta_bytes: usize,
+    ) -> Result<(), GpuError> {
+        if partial_bytes > self.split_partial.len() {
+            self.split_partial = device.buffer(partial_bytes)?;
+        }
+        if meta_bytes > self.split_meta.len() {
+            self.split_meta = device.buffer(meta_bytes)?;
+        }
+        Ok(())
+    }
+
+    fn linear_scratch(&self, activation_format: ActivationFormat) -> LinearScratch<'_> {
+        match activation_format {
+            ActivationFormat::Fp32 => LinearScratch::default(),
+            ActivationFormat::Bf16 => LinearScratch {
+                activation: Some(&self.linear_act_scratch),
+                activation_ready: false,
+                row_sums: Some(&self.linear_row_sums),
+                w4a8_codes: None,
+                w4a8_scales: None,
+            },
+            ActivationFormat::Auto | ActivationFormat::Int8 => LinearScratch {
+                activation: Some(&self.linear_act_scratch),
+                activation_ready: false,
+                row_sums: Some(&self.linear_row_sums),
+                w4a8_codes: Some(&self.linear_w4a8_codes),
+                w4a8_scales: Some(&self.linear_w4a8_scales),
+            },
+        }
+    }
+}
+
+/// GPU-resident `minicpm5_moe` inference model.
+pub struct MiniCpm5Model {
+    device: Device,
+    config: MiniCpm5Config,
+    weights: MappedMiniCpm5Weights,
+    kv_pool: Arc<KvPagePool>,
+    kv_layout: KvPoolLayout,
+    ws: MiniCpm5Workspace,
+    max_context_tokens: usize,
+    max_lanes: usize,
+    activation_format: ActivationFormat,
+    weight_format_label: String,
+    total_weight_bytes: u64,
+    header_digest: [u8; 32],
+}
+
+fn format_weight_label(config: &MiniCpm5Config) -> String {
+    match &config.quantization {
+        Some(q) => {
+            if q.group_size == 128 {
+                format!("q{}g128->g64", q.bits)
+            } else if q.overrides.values().any(|ov| {
+                matches!(
+                    ov,
+                    crate::config::MiniCpm5ModuleQuantization::Affine { bits, .. }
+                        if *bits != q.bits
+                )
+            }) {
+                format!("q{}g{}-dynamic", q.bits, q.group_size)
+            } else {
+                format!("q{}g{}", q.bits, q.group_size)
+            }
+        }
+        None => "bf16".to_string(),
+    }
+}
+
+impl MiniCpm5Model {
+    /// Open a `minicpm5_moe` checkpoint directory and map weights onto Metal GPU.
+    pub fn open(dir: &Path, options: MiniCpm5OpenOptions) -> Result<Self, MiniCpm5ModelError> {
+        Self::open_with_extra_kernels(dir, options, &[])
+    }
+
+    /// Open a `minicpm5_moe` checkpoint directory onto Metal GPU, also compiling
+    /// `extra_kernels` (e.g. GPU sampling kernels) into the device pipeline table.
+    pub fn open_with_extra_kernels(
+        dir: &Path,
+        options: MiniCpm5OpenOptions,
+        extra_kernels: &[&'static str],
+    ) -> Result<Self, MiniCpm5ModelError> {
+        let config = MiniCpm5Config::load(dir)?;
+        let weights = MiniCpm5Weights::open(dir, config)?;
+        Self::from_weights_with_extra_kernels(&weights, options, extra_kernels)
+    }
+
+    /// Build a GPU model from already-validated [`MiniCpm5Weights`].
+    pub fn from_weights(
+        weights: &MiniCpm5Weights,
+        options: MiniCpm5OpenOptions,
+    ) -> Result<Self, MiniCpm5ModelError> {
+        Self::from_weights_with_extra_kernels(weights, options, &[])
+    }
+
+    /// Build a GPU model from already-validated [`MiniCpm5Weights`], precompiling
+    /// `extra_kernels` onto the Metal device.
+    pub fn from_weights_with_extra_kernels(
+        weights: &MiniCpm5Weights,
+        options: MiniCpm5OpenOptions,
+        extra_kernels: &[&'static str],
+    ) -> Result<Self, MiniCpm5ModelError> {
+        if weights.config.topk_group < weights.config.n_group {
+            return Err(MiniCpm5ModelError::InvalidInput(format!(
+                "GPU MoE router currently supports ungrouped routing (topk_group == n_group); got topk_group={}, n_group={}",
+                weights.config.topk_group, weights.config.n_group
+            )));
+        }
+        let max_context_tokens = options.max_context_tokens.max(1);
+        let max_lanes = options.max_lanes.max(1);
+        let max_batch_tokens = options.max_batch_tokens.max(max_lanes);
+        let mut kernels = required_minicpm5_kernels();
+        if !extra_kernels.is_empty() {
+            kernels.extend_from_slice(extra_kernels);
+            kernels.sort_unstable();
+            kernels.dedup();
+        }
+        let device = Device::open(&kernels)?;
+        let mapped = weights.upload_to_gpu(&device)?;
+
+        let kv_layout = KvPoolLayout::new(
+            options.kv.format,
+            weights.config.num_hidden_layers,
+            options.kv.page_size,
+            weights.config.num_key_value_heads,
+            weights.config.head_dim,
+        )?;
+        let base_pages = max_context_tokens.div_ceil(options.kv.page_size).max(4);
+        let default_pages = base_pages.saturating_mul(max_lanes);
+        let capacity_pages = options
+            .kv
+            .capacity_pages
+            .unwrap_or(default_pages)
+            .max(base_pages);
+        let kv_pool = KvPagePool::new(&device, kv_layout, capacity_pages)?;
+
+        let ws = MiniCpm5Workspace::allocate(
+            &device,
+            &weights.config,
+            max_batch_tokens,
+            max_lanes,
+            max_context_tokens,
+            options.kv.page_size,
+        )?;
+        let weight_format_label = format_weight_label(&weights.config);
+
+        Ok(Self {
+            device,
+            config: weights.config.clone(),
+            weights: mapped,
+            kv_pool,
+            kv_layout,
+            ws,
+            max_context_tokens,
+            max_lanes,
+            activation_format: options.activation_format,
+            weight_format_label,
+            total_weight_bytes: weights.total_weight_bytes(),
+            header_digest: weights.header_digest(),
+        })
+    }
+
+    /// Model configuration.
+    pub const fn config(&self) -> &MiniCpm5Config {
+        &self.config
+    }
+
+    /// Borrow the underlying Metal device.
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+
+    /// Total mapped weight bytes.
+    pub const fn total_weight_bytes(&self) -> u64 {
+        self.total_weight_bytes
+    }
+
+    /// Fast header SHA-256 digest for prefix-cache namespacing.
+    pub const fn header_digest(&self) -> [u8; 32] {
+        self.header_digest
+    }
+
+    /// Shared physical KV page pool.
+    pub fn kv_pool(&self) -> &Arc<KvPagePool> {
+        &self.kv_pool
+    }
+
+    /// KV pool layout.
+    pub const fn kv_layout(&self) -> KvPoolLayout {
+        self.kv_layout
+    }
+
+    /// Configured KV cache precision.
+    pub const fn kv_format(&self) -> KvFormat {
+        self.kv_layout.format
+    }
+
+    /// Configured intermediate activation precision for prefill/batched projections.
+    pub const fn activation_format(&self) -> ActivationFormat {
+        self.activation_format
+    }
+
+    /// Override the intermediate activation precision for subsequent forwards.
+    pub fn set_activation_format(&mut self, format: ActivationFormat) {
+        self.activation_format = format;
+    }
+
+    /// Canonical weight format label for startup logs (`"q4g64"`, `"q4g128->g64"`, etc.).
+    pub fn weight_format_label(&self) -> &str {
+        &self.weight_format_label
+    }
+
+    /// Maximum context tokens configured for this model.
+    pub const fn max_context_tokens(&self) -> usize {
+        self.max_context_tokens
+    }
+
+    /// Maximum concurrent lanes supported by this model's workspace.
+    pub const fn max_lanes(&self) -> usize {
+        self.max_lanes
+    }
+
+    /// Maximum batch chunk size allocated in workspace scratch.
+    pub const fn max_batch_tokens(&self) -> usize {
+        self.ws.max_tokens
+    }
+
+    /// Name of the underlying Metal device.
+    pub fn device_name(&self) -> String {
+        self.device.name().to_string()
+    }
+
+    /// Create a fresh sequence session backed by this model's KV pool.
+    pub fn new_session(&self) -> MiniCpm5Session {
+        MiniCpm5Session::new(self.kv_layout.page_size, self.max_context_tokens)
+    }
+
+    /// Run a single-sequence forward pass over `tokens` (automatically chunking if
+    /// `tokens.len() > max_batch_tokens`), updating `session`'s paged KV cache and
+    /// returning logits in FP32.
+    ///
+    /// - `MiniCpm5LogitMode::LastRow` returns `[vocab_size]`.
+    /// - `MiniCpm5LogitMode::AllRows` returns `[tokens.len() * vocab_size]`.
+    pub fn forward(
+        &mut self,
+        session: &mut MiniCpm5Session,
+        tokens: &[u32],
+        logit_mode: MiniCpm5LogitMode,
+    ) -> Result<Vec<f32>, MiniCpm5ModelError> {
+        if tokens.is_empty() {
+            return Err(MiniCpm5ModelError::InvalidInput(
+                "forward requires at least 1 token".into(),
+            ));
+        }
+        for &tok in tokens {
+            if (tok as usize) >= self.config.vocab_size {
+                return Err(MiniCpm5ModelError::InvalidInput(format!(
+                    "token ID {tok} out of range for vocab_size {}",
+                    self.config.vocab_size
+                )));
+            }
+        }
+
+        let chunk_cap = self.ws.max_tokens;
+        let mut all_logits = if logit_mode == MiniCpm5LogitMode::AllRows {
+            Vec::with_capacity(tokens.len() * self.config.vocab_size)
+        } else {
+            Vec::new()
+        };
+
+        let mut start = 0usize;
+        while start < tokens.len() {
+            let end = (start + chunk_cap).min(tokens.len());
+            let is_last_chunk = end == tokens.len();
+            let chunk = &tokens[start..end];
+            let chunk_mode = match logit_mode {
+                MiniCpm5LogitMode::AllRows => Some(MiniCpm5LogitMode::AllRows),
+                MiniCpm5LogitMode::LastRow if is_last_chunk => Some(MiniCpm5LogitMode::LastRow),
+                MiniCpm5LogitMode::LastRow => None,
+            };
+            let chunk_logits = self.forward_chunk(session, chunk, chunk_mode)?;
+            if logit_mode == MiniCpm5LogitMode::AllRows {
+                all_logits.extend_from_slice(&chunk_logits);
+            } else if is_last_chunk {
+                return Ok(chunk_logits);
+            }
+            start = end;
+        }
+        Ok(all_logits)
+    }
+
+    /// Execute one batched decode step (`1` token per active lane, `1..=self.max_lanes()` lanes),
+    /// sharing all linear projections, Layer 0 dense SwiGLU, Layers 1..27 grouped MoE GEMV,
+    /// shared expert SwiGLU, fused QKV RoPE/KV write, and `lm_head` across concurrent lanes.
+    ///
+    /// Returns flat `[lanes.len() * vocab_size]` FP32 logits in lane order.
+    pub fn forward_decode_batch(
+        &mut self,
+        lanes: &mut [(&mut MiniCpm5Session, u32)],
+    ) -> Result<Vec<f32>, MiniCpm5ModelError> {
+        let num_lanes = lanes.len();
+        if num_lanes == 0 {
+            return Err(MiniCpm5ModelError::InvalidInput(
+                "forward_decode_batch requires at least 1 lane".into(),
+            ));
+        }
+        if num_lanes > self.max_lanes {
+            return Err(MiniCpm5ModelError::InvalidInput(format!(
+                "forward_decode_batch got {num_lanes} lanes, exceeding max_lanes {}",
+                self.max_lanes
+            )));
+        }
+        if num_lanes == 1 {
+            let (ref mut sess, tok) = lanes[0];
+            return self.forward(sess, &[tok], MiniCpm5LogitMode::LastRow);
+        }
+
+        let single_tokens: Vec<[u32; 1]> = lanes.iter().map(|(_, tok)| [*tok]).collect();
+        let mut specs: Vec<(&mut MiniCpm5Session, &[u32], bool)> = lanes
+            .iter_mut()
+            .zip(single_tokens.iter())
+            .map(|((sess, _), tok_arr)| (&mut **sess, tok_arr.as_slice(), true))
+            .collect();
+        let per_lane = self.forward_lanes_inner(&mut specs)?;
+        let mut flat = Vec::with_capacity(num_lanes * self.config.vocab_size);
+        for v in per_lane.into_iter().flatten() {
+            flat.extend_from_slice(&v);
+        }
+        Ok(flat)
+    }
+
+    /// Execute a multi-lane batched prefill / mixed-length forward pass across `1..=self.max_lanes()`
+    /// concurrent sessions whose combined token count is `<= self.max_batch_tokens()`.
+    ///
+    /// Each entry is `(session, tokens, need_last_row_logits)`. Returns one `Option<Vec<f32>>`
+    /// (`[vocab_size]`) per lane in submission order (`None` for state-only lanes).
+    pub fn forward_prefill_batch(
+        &mut self,
+        lanes: &mut [(&mut MiniCpm5Session, &[u32], bool)],
+    ) -> Result<Vec<Option<Vec<f32>>>, MiniCpm5ModelError> {
+        let num_lanes = lanes.len();
+        if num_lanes == 0 {
+            return Err(MiniCpm5ModelError::InvalidInput(
+                "forward_prefill_batch requires at least 1 lane".into(),
+            ));
+        }
+        if num_lanes > self.max_lanes {
+            return Err(MiniCpm5ModelError::InvalidInput(format!(
+                "forward_prefill_batch got {num_lanes} lanes, exceeding max_lanes {}",
+                self.max_lanes
+            )));
+        }
+        if num_lanes == 1 {
+            let (ref mut sess, toks, need_logits) = lanes[0];
+            let mode = if need_logits {
+                Some(MiniCpm5LogitMode::LastRow)
+            } else {
+                None
+            };
+            let logits = self.forward_chunk(sess, toks, mode)?;
+            return Ok(vec![need_logits.then_some(logits)]);
+        }
+        self.forward_lanes_inner(lanes)
+    }
+
+    fn ensure_attention_scratch_for_shapes(
+        &mut self,
+        shapes: &[AttentionShape],
+    ) -> Result<(), MiniCpm5ModelError> {
+        let mut need_partial = 0usize;
+        let mut need_meta = 0usize;
+        for &shape in shapes {
+            let total_kv = shape.offset + shape.tokens;
+            if shape.tokens >= 2
+                && self.activation_format != ActivationFormat::Fp32
+                && self.device.supports_w4a8_mxu()
+                && uses_attention_prefill_tensor_paged_split(self.kv_layout, shape)
+            {
+                let plan = tensor_split_attn_plan(self.kv_layout, shape)?;
+                need_partial = need_partial.max(plan.partial_bytes);
+                need_meta = need_meta.max(plan.meta_bytes);
+            } else if shape.tokens == 1
+                && self.activation_format != ActivationFormat::Fp32
+                && self.device.supports_w4a8_mxu()
+                && uses_attention_decode_tensor_paged_split(self.kv_layout, shape)
+            {
+                let plan = tensor_split_decode_attn_plan(self.kv_layout, shape)?;
+                need_partial = need_partial.max(plan.partial_bytes);
+                need_meta = need_meta.max(plan.meta_bytes);
+            } else if shape.tokens == 1 {
+                let splits = attention_split_count(total_kv);
+                if splits > 1 {
+                    need_partial = need_partial.max(splits * shape.qheads * shape.head_dim * 4);
+                    need_meta = need_meta.max(splits * shape.qheads * 2 * 4);
+                }
+            }
+        }
+        if need_partial > 0 || need_meta > 0 {
+            self.ws
+                .ensure_split_scratch(&self.device, need_partial, need_meta)?;
+        }
+        Ok(())
+    }
+
+    /// Whether 1-step async GPU lookahead decode is supported without host-GPU hazards.
+    pub const fn supports_lookahead_decode(&self) -> bool {
+        true
+    }
+
+    /// Encode and commit a 1-token-per-lane batched decode step (`1..=self.max_lanes()`)
+    /// using double-buffered `slot & 1` host token IDs and KV page tables, invoking
+    /// `after_logits(encoder, logits_buf)` inside the same command buffer (e.g. GPU
+    /// sampling) before committing asynchronously via [`Encoder::finish_deferred`].
+    pub fn forward_lanes_slot_deferred<F>(
+        &mut self,
+        lanes: &mut [(&mut MiniCpm5Session, u32)],
+        slot: usize,
+        after_logits: F,
+    ) -> Result<MiniCpm5DeferredForward, MiniCpm5ModelError>
+    where
+        F: FnOnce(&Encoder<'_>, &Buffer) -> Result<(), GpuError>,
+    {
+        let num_lanes = lanes.len();
+        if num_lanes == 0 || num_lanes > self.max_lanes {
+            return Err(MiniCpm5ModelError::InvalidInput(format!(
+                "forward_lanes_slot_deferred got {num_lanes} lanes (max {})",
+                self.max_lanes
+            )));
+        }
+        let slot = slot & 1;
+        let mut tok_bytes = Vec::with_capacity(num_lanes * 4);
+        for (_, tok) in lanes.iter() {
+            if (*tok as usize) >= self.config.vocab_size {
+                return Err(MiniCpm5ModelError::InvalidInput(format!(
+                    "token ID {tok} out of range for vocab_size {}",
+                    self.config.vocab_size
+                )));
+            }
+            tok_bytes.extend_from_slice(&tok.to_le_bytes());
+        }
+        self.ws.token_ids[slot].write_range(0, &tok_bytes)?;
+
+        let mut sessions: Vec<&mut MiniCpm5Session> =
+            lanes.iter_mut().map(|(s, _)| &mut **s).collect();
+        self.encode_decode_lanes_deferred(&mut sessions, None, 0, slot, after_logits)
+    }
+
+    /// Encode and commit a 1-token-per-lane batched decode step reading each lane's
+    /// input token ID directly from GPU `token_bufs[lane]` (`u32` at byte offset `0`)
+    /// at logical position `session.seq_len() + pos_offset` using double-buffered
+    /// `slot & 1` KV page tables and lane descriptors.
+    pub fn forward_lanes_from_token_bufs_deferred<F>(
+        &mut self,
+        sessions: &mut [&mut MiniCpm5Session],
+        token_bufs: &[Buffer],
+        pos_offset: usize,
+        slot: usize,
+        after_logits: F,
+    ) -> Result<MiniCpm5DeferredForward, MiniCpm5ModelError>
+    where
+        F: FnOnce(&Encoder<'_>, &Buffer) -> Result<(), GpuError>,
+    {
+        let num_lanes = sessions.len();
+        if num_lanes == 0 || num_lanes != token_bufs.len() || num_lanes > self.max_lanes {
+            return Err(MiniCpm5ModelError::InvalidInput(format!(
+                "forward_lanes_from_token_bufs_deferred invalid lane/token_buf count ({num_lanes}/{}, max {})",
+                token_bufs.len(),
+                self.max_lanes
+            )));
+        }
+        self.encode_decode_lanes_deferred(
+            sessions,
+            Some(token_bufs),
+            pos_offset,
+            slot,
+            after_logits,
+        )
+    }
+
+    /// Wait for a deferred decode forward committed by [`Self::forward_lanes_slot_deferred`]
+    /// or [`Self::forward_lanes_from_token_bufs_deferred`], advancing `seq_len` for each
+    /// session passed in `sessions` (pass `&mut []` to discard an aborted lookahead step).
+    pub fn finish_deferred_lanes(
+        &self,
+        deferred: MiniCpm5DeferredForward,
+        sessions: &mut [&mut MiniCpm5Session],
+    ) -> Result<(), MiniCpm5ModelError> {
+        deferred.commit.wait()?;
+        for (sess, &toks) in sessions.iter_mut().zip(deferred.lane_tokens.iter()) {
+            sess.seq_len += toks;
+        }
+        Ok(())
+    }
+
+    fn encode_decode_lanes_deferred<F>(
+        &mut self,
+        sessions: &mut [&mut MiniCpm5Session],
+        gpu_token_bufs: Option<&[Buffer]>,
+        pos_offset: usize,
+        slot: usize,
+        after_logits: F,
+    ) -> Result<MiniCpm5DeferredForward, MiniCpm5ModelError>
+    where
+        F: FnOnce(&Encoder<'_>, &Buffer) -> Result<(), GpuError>,
+    {
+        let slot = slot & 1;
+        let num_lanes = sessions.len();
+        let h = self.config.hidden_size;
+        let num_q = self.config.num_attention_heads;
+        let num_kv = self.config.num_key_value_heads;
+        let hd = self.config.head_dim;
+        let attn_dim = num_q * hd;
+        let pt_stride = self.ws.page_table_stride;
+
+        let mut lane_offsets = Vec::with_capacity(num_lanes);
+        let mut lane_shapes = Vec::with_capacity(num_lanes);
+        for sess in sessions.iter() {
+            let start_pos = sess.seq_len.checked_add(pos_offset).ok_or_else(|| {
+                MiniCpm5ModelError::InvalidInput("sequence length overflow".into())
+            })?;
+            let end_pos = start_pos.checked_add(1).ok_or_else(|| {
+                MiniCpm5ModelError::InvalidInput("sequence length overflow".into())
+            })?;
+            if end_pos > sess.max_context_tokens {
+                return Err(MiniCpm5ModelError::ContextExceeded {
+                    requested: end_pos,
+                    limit: sess.max_context_tokens,
+                });
+            }
+            lane_offsets.push(start_pos);
+            lane_shapes.push(AttentionShape {
+                tokens: 1,
+                qheads: num_q,
+                kv_heads: num_kv,
+                head_dim: hd,
+                offset: start_pos,
+                capacity: self.max_context_tokens,
+                scale: 1.0 / (hd as f32).sqrt(),
+            });
+        }
+        self.ensure_attention_scratch_for_shapes(&lane_shapes)?;
+
+        for (lane_idx, (sess, &start_pos)) in
+            sessions.iter_mut().zip(lane_offsets.iter()).enumerate()
+        {
+            let page_ids = sess.ensure_writable_pages_at(&self.kv_pool, start_pos, 1)?;
+            let mut pt_bytes = Vec::with_capacity(page_ids.len() * 4);
+            for &pid in &page_ids {
+                pt_bytes.extend_from_slice(&pid.to_le_bytes());
+            }
+            self.ws.page_table[slot].write_range(lane_idx * pt_stride * 4, &pt_bytes)?;
+        }
+
+        let mut desc_words = Vec::with_capacity(num_lanes * PagedBatchLaneDesc::WORDS);
+        for (lane_idx, &start_pos) in lane_offsets.iter().enumerate() {
+            let mut depths = [0u32; MULTIROW_MAX_Q_LEN];
+            let mut ancestor_masks = [0u32; MULTIROW_MAX_Q_LEN];
+            depths[0] = 0;
+            ancestor_masks[0] = 1;
+            PagedBatchLaneDesc {
+                row_offset: lane_idx as u32,
+                rows: 1,
+                token_base: start_pos as u32,
+                rotary_angle: start_pos as u32,
+                splits: 1,
+                chunk: 0,
+                partial_offset: 0,
+                meta_offset: 0,
+                depths,
+                ancestor_masks,
+            }
+            .push_words(&mut desc_words);
+        }
+        let mut desc_bytes = Vec::with_capacity(desc_words.len() * 4);
+        for word in desc_words {
+            desc_bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        self.ws.batch_lanes[slot].write_range(0, &desc_bytes)?;
+
+        let encoder = self.device.encode()?;
+        let encode_result: Result<(), MiniCpm5ModelError> = (|| {
+            // 1. Embedding gather -> ws.hidden [num_lanes, h].
+            match gpu_token_bufs {
+                Some(bufs) if num_lanes == 1 => {
+                    encode_embed_gather(
+                        &encoder,
+                        1,
+                        self.config.vocab_size,
+                        h,
+                        self.weights.embed_tokens.as_embed_weight(),
+                        &bufs[0],
+                        &self.ws.hidden,
+                    )?;
+                }
+                Some(bufs) => {
+                    for (lane_idx, tok_buf) in bufs.iter().enumerate() {
+                        let dst_view =
+                            self.device
+                                .buffer_view(&self.ws.hidden, lane_idx * h * 4, h * 4)?;
+                        encode_embed_gather(
+                            &encoder,
+                            1,
+                            self.config.vocab_size,
+                            h,
+                            self.weights.embed_tokens.as_embed_weight(),
+                            tok_buf,
+                            &dst_view,
+                        )?;
+                    }
+                }
+                None => {
+                    encode_embed_gather(
+                        &encoder,
+                        num_lanes,
+                        self.config.vocab_size,
+                        h,
+                        self.weights.embed_tokens.as_embed_weight(),
+                        &self.ws.token_ids[slot],
+                        &self.ws.hidden,
+                    )?;
+                }
+            }
+
+            // 2. Transformer layers.
+            let num_layers = self.weights.layers.len();
+            let mut input_norm_ready = false;
+            for (layer_idx, layer) in self.weights.layers.iter().enumerate() {
+                let fuse_qgate_rope = self.config.use_gated_attention;
+                let (q_for_rope, k_for_rope, v_for_rope) = self.encode_layer_qkv_and_split(
+                    &encoder,
+                    layer,
+                    num_lanes,
+                    fuse_qgate_rope,
+                    input_norm_ready,
+                )?;
+
+                // Fused [Q/gate split +] Q RoPE + paged K RoPE/write + paged V write across all lanes.
+                let q_rotated = if fuse_qgate_rope {
+                    encode_rope_qgate_kv_paged_batch(
+                        &encoder,
+                        self.kv_layout,
+                        layer_idx,
+                        PagedBatchQkvConfig {
+                            page_table_stride: pt_stride,
+                            num_lanes,
+                            max_rows: 1,
+                            num_q_heads: num_q,
+                            rotary_dim: hd,
+                            theta_base: self.config.rope_theta,
+                        },
+                        &q_for_rope,
+                        &self.ws.q_buf,
+                        &self.ws.gate_buf,
+                        &k_for_rope,
+                        &v_for_rope,
+                        self.kv_pool.buffer(),
+                        &self.ws.page_table[slot],
+                        &self.ws.batch_lanes[slot],
+                    )?;
+                    &self.ws.q_buf
+                } else {
+                    encode_rope_qkv_paged_batch_tree(
+                        &encoder,
+                        self.kv_layout,
+                        layer_idx,
+                        PagedBatchQkvConfig {
+                            page_table_stride: pt_stride,
+                            num_lanes,
+                            max_rows: 1,
+                            num_q_heads: num_q,
+                            rotary_dim: hd,
+                            theta_base: self.config.rope_theta,
+                        },
+                        &q_for_rope,
+                        &self.ws.q_proj_out,
+                        &k_for_rope,
+                        &v_for_rope,
+                        self.kv_pool.buffer(),
+                        &self.ws.page_table[slot],
+                        &self.ws.batch_lanes[slot],
+                    )?;
+                    &self.ws.q_proj_out
+                };
+
+                // Causal paged GQA attention into contiguous `ws.attn_out`.
+                let max_visible = lane_offsets.iter().copied().max().unwrap_or(0) + 1;
+                let batch_decode_cap = 512;
+                let gate_already_applied = if max_visible <= batch_decode_cap {
+                    let gate_opt = self.config.use_gated_attention.then_some(&self.ws.gate_buf);
+                    encode_attention_paged_batch_decode(
+                        &encoder,
+                        self.kv_layout,
+                        layer_idx,
+                        PagedBatchDecodeConfig {
+                            page_table_stride: pt_stride,
+                            num_lanes,
+                            qheads: num_q,
+                            scale: 1.0 / (hd as f32).sqrt(),
+                        },
+                        q_rotated,
+                        self.kv_pool.buffer(),
+                        &self.ws.page_table[slot],
+                        &self.ws.attn_out,
+                        &self.ws.batch_lanes[slot],
+                        gate_opt,
+                    )?;
+                    gate_opt.is_some()
+                } else if num_lanes == 1 {
+                    self.encode_paged_attention(
+                        &encoder,
+                        layer_idx,
+                        lane_shapes[0],
+                        q_rotated,
+                        &self.ws.page_table[slot],
+                        &self.ws.attn_out,
+                    )?;
+                    false
+                } else {
+                    for (lane_idx, &shape) in lane_shapes.iter().enumerate() {
+                        let q_byte_off = lane_idx * attn_dim * 4;
+                        let q_byte_len = attn_dim * 4;
+                        let q_view = self.device.buffer_view(q_rotated, q_byte_off, q_byte_len)?;
+                        let out_view =
+                            self.device
+                                .buffer_view(&self.ws.attn_out, q_byte_off, q_byte_len)?;
+                        let pt_view = self.device.buffer_view(
+                            &self.ws.page_table[slot],
+                            lane_idx * pt_stride * 4,
+                            pt_stride * 4,
+                        )?;
+                        self.encode_paged_attention(
+                            &encoder, layer_idx, shape, &q_view, &pt_view, &out_view,
+                        )?;
+                    }
+                    false
+                };
+
+                // Gated output + o_proj + residual add.
+                self.encode_layer_o_proj_add(&encoder, layer, num_lanes, gate_already_applied)?;
+
+                // Post-attention RMSNorm + Dense/MoE MLP + residual add (+ fused next RMSNorm).
+                let next_norm = if num_lanes == 1 {
+                    if layer_idx + 1 < num_layers {
+                        Some(&self.weights.layers[layer_idx + 1].input_layernorm)
+                    } else {
+                        Some(&self.weights.final_norm)
+                    }
+                } else if layer_idx + 1 == num_layers {
+                    Some(&self.weights.final_norm)
+                } else {
+                    None
+                };
+                input_norm_ready = self.encode_layer_mlp(&encoder, layer, num_lanes, next_norm)?;
+            }
+
+            // 3. Final RMSNorm + lm_head -> ws.logits_out [num_lanes, vocab_size].
+            if !input_norm_ready {
+                encode_rmsnorm(
+                    &encoder,
+                    &self.ws.hidden,
+                    &self.weights.final_norm,
+                    &self.ws.norm_buf,
+                    h,
+                    num_lanes,
+                    self.config.rms_norm_eps,
+                )?;
+            }
+            self.encode_linear_proj(
+                &encoder,
+                &self.weights.lm_head,
+                num_lanes,
+                &self.ws.norm_buf,
+                &self.ws.logits_out,
+            )?;
+
+            // 4. Caller tail (e.g. GPU sampling into double-buffered token slot).
+            after_logits(&encoder, &self.ws.logits_out)?;
+            Ok(())
+        })();
+
+        match encode_result {
+            Ok(()) => {
+                let commit = encoder.finish_deferred()?;
+                Ok(MiniCpm5DeferredForward {
+                    commit,
+                    lane_tokens: vec![1; num_lanes],
+                })
+            }
+            Err(err) => {
+                let _ = encoder.finish();
+                Err(err)
+            }
+        }
+    }
+
+    fn forward_chunk(
+        &mut self,
+        session: &mut MiniCpm5Session,
+        tokens: &[u32],
+        logit_mode: Option<MiniCpm5LogitMode>,
+    ) -> Result<Vec<f32>, MiniCpm5ModelError> {
+        if tokens.is_empty() {
+            return Err(MiniCpm5ModelError::InvalidInput(
+                "forward_chunk requires at least 1 token".into(),
+            ));
+        }
+        if tokens.len() > self.ws.max_tokens {
+            return Err(MiniCpm5ModelError::InvalidInput(format!(
+                "chunk length {} exceeds max_batch_tokens {}",
+                tokens.len(),
+                self.ws.max_tokens
+            )));
+        }
+        let t_len = tokens.len();
+        let offset = session.seq_len;
+        let h = self.config.hidden_size;
+        let num_q = self.config.num_attention_heads;
+        let num_kv = self.config.num_key_value_heads;
+        let hd = self.config.head_dim;
+
+        let attn_shape = AttentionShape {
+            tokens: t_len,
+            qheads: num_q,
+            kv_heads: num_kv,
+            head_dim: hd,
+            offset,
+            capacity: self.max_context_tokens,
+            scale: 1.0 / (hd as f32).sqrt(),
+        };
+        self.ensure_attention_scratch_for_shapes(&[attn_shape])?;
+
+        let page_ids = session.ensure_writable_pages(&self.kv_pool, t_len)?;
+
+        // Upload token IDs and page table to shared Metal buffers (slot 0).
+        let mut tok_bytes = Vec::with_capacity(t_len * 4);
+        for &tok in tokens {
+            tok_bytes.extend_from_slice(&tok.to_le_bytes());
+        }
+        self.ws.token_ids[0].write_range(0, &tok_bytes)?;
+
+        let mut pt_bytes = Vec::with_capacity(page_ids.len() * 4);
+        for &pid in &page_ids {
+            pt_bytes.extend_from_slice(&pid.to_le_bytes());
+        }
+        self.ws.page_table[0].write_range(0, &pt_bytes)?;
+
+        let use_fused_qkv_rope = t_len <= MULTIROW_MAX_Q_LEN;
+        if use_fused_qkv_rope {
+            let mut depths = [0u32; MULTIROW_MAX_Q_LEN];
+            let mut ancestor_masks = [0u32; MULTIROW_MAX_Q_LEN];
+            for r in 0..t_len {
+                depths[r] = r as u32;
+                ancestor_masks[r] = ((1u64 << (r + 1)) - 1) as u32;
+            }
+            let mut desc_words = Vec::with_capacity(PagedBatchLaneDesc::WORDS);
+            PagedBatchLaneDesc {
+                row_offset: 0,
+                rows: t_len as u32,
+                token_base: offset as u32,
+                rotary_angle: offset as u32,
+                splits: 1,
+                chunk: 0,
+                partial_offset: 0,
+                meta_offset: 0,
+                depths,
+                ancestor_masks,
+            }
+            .push_words(&mut desc_words);
+            let mut desc_bytes = Vec::with_capacity(desc_words.len() * 4);
+            for word in desc_words {
+                desc_bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            self.ws.batch_lanes[0].write_range(0, &desc_bytes)?;
+        }
+
+        let encoder = self.device.encode()?;
+
+        let encode_result: Result<usize, MiniCpm5ModelError> = (|| {
+            // 1. Embedding gather -> ws.hidden [t_len, h].
+            encode_embed_gather(
+                &encoder,
+                t_len,
+                self.config.vocab_size,
+                h,
+                self.weights.embed_tokens.as_embed_weight(),
+                &self.ws.token_ids[0],
+                &self.ws.hidden,
+            )?;
+
+            // 2. Transformer layers.
+            let num_layers = self.weights.layers.len();
+            let mut input_norm_ready = false;
+            for (layer_idx, layer) in self.weights.layers.iter().enumerate() {
+                let fuse_qgate_rope = use_fused_qkv_rope && self.config.use_gated_attention;
+                let (q_for_rope, k_for_rope, v_for_rope) = self.encode_layer_qkv_and_split(
+                    &encoder,
+                    layer,
+                    t_len,
+                    fuse_qgate_rope,
+                    input_norm_ready,
+                )?;
+
+                // Full-head non-traditional RoPE on Q and K directly into paged KV cache,
+                // plus V write into paged KV cache.
+                let q_rotated = if fuse_qgate_rope {
+                    encode_rope_qgate_kv_paged_batch(
+                        &encoder,
+                        self.kv_layout,
+                        layer_idx,
+                        PagedBatchQkvConfig {
+                            page_table_stride: self.ws.page_table_stride,
+                            num_lanes: 1,
+                            max_rows: t_len,
+                            num_q_heads: num_q,
+                            rotary_dim: hd,
+                            theta_base: self.config.rope_theta,
+                        },
+                        &q_for_rope,
+                        &self.ws.q_buf,
+                        &self.ws.gate_buf,
+                        &k_for_rope,
+                        &v_for_rope,
+                        self.kv_pool.buffer(),
+                        &self.ws.page_table[0],
+                        &self.ws.batch_lanes[0],
+                    )?;
+                    &self.ws.q_buf
+                } else if use_fused_qkv_rope {
+                    encode_rope_qkv_paged_batch_tree(
+                        &encoder,
+                        self.kv_layout,
+                        layer_idx,
+                        PagedBatchQkvConfig {
+                            page_table_stride: self.ws.page_table_stride,
+                            num_lanes: 1,
+                            max_rows: t_len,
+                            num_q_heads: num_q,
+                            rotary_dim: hd,
+                            theta_base: self.config.rope_theta,
+                        },
+                        &q_for_rope,
+                        &self.ws.q_proj_out,
+                        &k_for_rope,
+                        &v_for_rope,
+                        self.kv_pool.buffer(),
+                        &self.ws.page_table[0],
+                        &self.ws.batch_lanes[0],
+                    )?;
+                    &self.ws.q_proj_out
+                } else {
+                    encode_rope_q(
+                        &encoder,
+                        &q_for_rope,
+                        &self.ws.q_proj_out,
+                        num_q,
+                        hd,
+                        t_len,
+                        hd,
+                        offset,
+                        self.config.rope_theta,
+                    )?;
+                    encode_rope_k_paged(
+                        &encoder,
+                        self.kv_layout,
+                        layer_idx,
+                        &k_for_rope,
+                        0,
+                        self.kv_pool.buffer(),
+                        &self.ws.page_table[0],
+                        t_len,
+                        offset,
+                        hd,
+                        offset,
+                        self.config.rope_theta,
+                    )?;
+                    encode_cache_write_v_paged(
+                        &encoder,
+                        self.kv_layout,
+                        layer_idx,
+                        &v_for_rope,
+                        0,
+                        self.kv_pool.buffer(),
+                        &self.ws.page_table[0],
+                        t_len,
+                        offset,
+                    )?;
+                    &self.ws.q_proj_out
+                };
+
+                // Causal paged GQA attention (`q_rotated` holds rotated Q).
+                let gate_already_applied = if t_len == 1 && (offset + 1) <= 512 {
+                    let gate_opt = self.config.use_gated_attention.then_some(&self.ws.gate_buf);
+                    encode_attention_paged_batch_decode(
+                        &encoder,
+                        self.kv_layout,
+                        layer_idx,
+                        PagedBatchDecodeConfig {
+                            page_table_stride: self.ws.page_table_stride,
+                            num_lanes: 1,
+                            qheads: num_q,
+                            scale: attn_shape.scale,
+                        },
+                        q_rotated,
+                        self.kv_pool.buffer(),
+                        &self.ws.page_table[0],
+                        &self.ws.attn_out,
+                        &self.ws.batch_lanes[0],
+                        gate_opt,
+                    )?;
+                    gate_opt.is_some()
+                } else {
+                    self.encode_paged_attention(
+                        &encoder,
+                        layer_idx,
+                        attn_shape,
+                        q_rotated,
+                        &self.ws.page_table[0],
+                        &self.ws.attn_out,
+                    )?;
+                    false
+                };
+
+                // Gated output + o_proj + residual add.
+                self.encode_layer_o_proj_add(&encoder, layer, t_len, gate_already_applied)?;
+
+                // Post-attention RMSNorm + MLP (Dense Layer 0 or Sparse MoE Layers 1..N-1).
+                let next_norm = if t_len == 1 {
+                    if layer_idx + 1 < num_layers {
+                        Some(&self.weights.layers[layer_idx + 1].input_layernorm)
+                    } else if logit_mode.is_some() {
+                        Some(&self.weights.final_norm)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                input_norm_ready = self.encode_layer_mlp(&encoder, layer, t_len, next_norm)?;
+            }
+
+            // 3. Final RMSNorm + lm_head (only for requested rows).
+            let read_rows = match logit_mode {
+                None => 0usize,
+                Some(MiniCpm5LogitMode::LastRow) => {
+                    if !(t_len == 1 && input_norm_ready) {
+                        let last_row_offset = (t_len - 1) * h * 4;
+                        let last_hidden =
+                            self.device
+                                .buffer_view(&self.ws.hidden, last_row_offset, h * 4)?;
+                        encode_rmsnorm(
+                            &encoder,
+                            &last_hidden,
+                            &self.weights.final_norm,
+                            &self.ws.norm_buf,
+                            h,
+                            1,
+                            self.config.rms_norm_eps,
+                        )?;
+                    }
+                    self.encode_linear_proj(
+                        &encoder,
+                        &self.weights.lm_head,
+                        1,
+                        &self.ws.norm_buf,
+                        &self.ws.logits_out,
+                    )?;
+                    1
+                }
+                Some(MiniCpm5LogitMode::AllRows) => {
+                    if !(t_len == 1 && input_norm_ready) {
+                        encode_rmsnorm(
+                            &encoder,
+                            &self.ws.hidden,
+                            &self.weights.final_norm,
+                            &self.ws.norm_buf,
+                            h,
+                            t_len,
+                            self.config.rms_norm_eps,
+                        )?;
+                    }
+                    self.encode_linear_proj(
+                        &encoder,
+                        &self.weights.lm_head,
+                        t_len,
+                        &self.ws.norm_buf,
+                        &self.ws.logits_out,
+                    )?;
+                    t_len
+                }
+            };
+            Ok(read_rows)
+        })();
+
+        let read_rows = match encode_result {
+            Ok(rows) => {
+                encoder.finish()?;
+                rows
+            }
+            Err(err) => {
+                let _ = encoder.finish();
+                return Err(err);
+            }
+        };
+        session.seq_len += t_len;
+
+        if read_rows == 0 {
+            return Ok(Vec::new());
+        }
+        let logit_count = read_rows * self.config.vocab_size;
+        let raw = self.ws.logits_out.read_range(0, logit_count * 4)?;
+        let mut out = Vec::with_capacity(logit_count);
+        for &chunk in raw.as_chunks::<4>().0 {
+            out.push(f32::from_le_bytes(chunk));
+        }
+        Ok(out)
+    }
+
+    fn forward_lanes_inner(
+        &mut self,
+        lanes: &mut [(&mut MiniCpm5Session, &[u32], bool)],
+    ) -> Result<Vec<Option<Vec<f32>>>, MiniCpm5ModelError> {
+        let num_lanes = lanes.len();
+        if num_lanes == 0 || num_lanes > self.ws.max_lanes {
+            return Err(MiniCpm5ModelError::InvalidInput(format!(
+                "invalid lane count {num_lanes} (max {})",
+                self.ws.max_lanes
+            )));
+        }
+
+        let h = self.config.hidden_size;
+        let num_q = self.config.num_attention_heads;
+        let num_kv = self.config.num_key_value_heads;
+        let hd = self.config.head_dim;
+        let attn_dim = num_q * hd;
+        let kv_dim = self.config.kv_proj_out_features();
+        let pt_stride = self.ws.page_table_stride;
+
+        let mut total_rows = 0usize;
+        let mut max_lane_rows = 0usize;
+        let mut row_offsets = Vec::with_capacity(num_lanes);
+        let mut lane_offsets = Vec::with_capacity(num_lanes);
+        let mut lane_shapes = Vec::with_capacity(num_lanes);
+
+        for (sess, toks, _) in lanes.iter() {
+            if toks.is_empty() {
+                return Err(MiniCpm5ModelError::InvalidInput(
+                    "every lane in a batched forward must supply at least 1 token".into(),
+                ));
+            }
+            for &tok in *toks {
+                if (tok as usize) >= self.config.vocab_size {
+                    return Err(MiniCpm5ModelError::InvalidInput(format!(
+                        "token ID {tok} out of range for vocab_size {}",
+                        self.config.vocab_size
+                    )));
+                }
+            }
+            let end_tokens = sess.seq_len.checked_add(toks.len()).ok_or_else(|| {
+                MiniCpm5ModelError::InvalidInput("sequence length overflow".into())
+            })?;
+            if end_tokens > sess.max_context_tokens {
+                return Err(MiniCpm5ModelError::ContextExceeded {
+                    requested: end_tokens,
+                    limit: sess.max_context_tokens,
+                });
+            }
+            row_offsets.push(total_rows);
+            lane_offsets.push(sess.seq_len);
+            lane_shapes.push(AttentionShape {
+                tokens: toks.len(),
+                qheads: num_q,
+                kv_heads: num_kv,
+                head_dim: hd,
+                offset: sess.seq_len,
+                capacity: self.max_context_tokens,
+                scale: 1.0 / (hd as f32).sqrt(),
+            });
+            total_rows += toks.len();
+            max_lane_rows = max_lane_rows.max(toks.len());
+        }
+        if total_rows > self.ws.max_tokens {
+            return Err(MiniCpm5ModelError::InvalidInput(format!(
+                "batched forward total rows {total_rows} exceeds max_batch_tokens {}",
+                self.ws.max_tokens
+            )));
+        }
+
+        self.ensure_attention_scratch_for_shapes(&lane_shapes)?;
+
+        // Allocate writable KV pages for every lane and upload contiguous token IDs
+        // plus strided per-lane page tables (slot 0).
+        let mut tok_bytes = Vec::with_capacity(total_rows * 4);
+        for (lane_idx, (sess, toks, _)) in lanes.iter_mut().enumerate() {
+            for &tok in *toks {
+                tok_bytes.extend_from_slice(&tok.to_le_bytes());
+            }
+            let page_ids = sess.ensure_writable_pages(&self.kv_pool, toks.len())?;
+            let mut pt_bytes = Vec::with_capacity(page_ids.len() * 4);
+            for &pid in &page_ids {
+                pt_bytes.extend_from_slice(&pid.to_le_bytes());
+            }
+            self.ws.page_table[0].write_range(lane_idx * pt_stride * 4, &pt_bytes)?;
+        }
+        self.ws.token_ids[0].write_range(0, &tok_bytes)?;
+
+        let use_fused_batch_qkv = max_lane_rows <= MULTIROW_MAX_Q_LEN;
+        if use_fused_batch_qkv {
+            let mut desc_words = Vec::with_capacity(num_lanes * PagedBatchLaneDesc::WORDS);
+            for lane_idx in 0..num_lanes {
+                let w = lanes[lane_idx].1.len();
+                let mut depths = [0u32; MULTIROW_MAX_Q_LEN];
+                let mut ancestor_masks = [0u32; MULTIROW_MAX_Q_LEN];
+                for r in 0..w {
+                    depths[r] = r as u32;
+                    ancestor_masks[r] = ((1u64 << (r + 1)) - 1) as u32;
+                }
+                PagedBatchLaneDesc {
+                    row_offset: row_offsets[lane_idx] as u32,
+                    rows: w as u32,
+                    token_base: lane_offsets[lane_idx] as u32,
+                    rotary_angle: lane_offsets[lane_idx] as u32,
+                    splits: 1,
+                    chunk: 0,
+                    partial_offset: 0,
+                    meta_offset: 0,
+                    depths,
+                    ancestor_masks,
+                }
+                .push_words(&mut desc_words);
+            }
+            let mut desc_bytes = Vec::with_capacity(desc_words.len() * 4);
+            for word in desc_words {
+                desc_bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            self.ws.batch_lanes[0].write_range(0, &desc_bytes)?;
+        }
+
+        let logit_lane_indices: Vec<usize> = lanes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (_, _, need_logits))| need_logits.then_some(idx))
+            .collect();
+        let all_single_row_logits =
+            max_lane_rows == 1 && logit_lane_indices.len() == num_lanes && total_rows == num_lanes;
+
+        let encoder = self.device.encode()?;
+
+        let encode_result: Result<(), MiniCpm5ModelError> = (|| {
+            // 1. Batched embedding gather -> ws.hidden [total_rows, h].
+            encode_embed_gather(
+                &encoder,
+                total_rows,
+                self.config.vocab_size,
+                h,
+                self.weights.embed_tokens.as_embed_weight(),
+                &self.ws.token_ids[0],
+                &self.ws.hidden,
+            )?;
+
+            // 2. Transformer layers.
+            let num_layers = self.weights.layers.len();
+            let mut input_norm_ready = false;
+            for (layer_idx, layer) in self.weights.layers.iter().enumerate() {
+                let fuse_qgate_rope = use_fused_batch_qkv && self.config.use_gated_attention;
+                let (q_for_rope, k_for_rope, v_for_rope) = self.encode_layer_qkv_and_split(
+                    &encoder,
+                    layer,
+                    total_rows,
+                    fuse_qgate_rope,
+                    input_norm_ready,
+                )?;
+
+                // [Q/gate split +] Q RoPE + paged K RoPE/write + paged V write across all lanes.
+                let q_rotated = if fuse_qgate_rope {
+                    encode_rope_qgate_kv_paged_batch(
+                        &encoder,
+                        self.kv_layout,
+                        layer_idx,
+                        PagedBatchQkvConfig {
+                            page_table_stride: pt_stride,
+                            num_lanes,
+                            max_rows: max_lane_rows,
+                            num_q_heads: num_q,
+                            rotary_dim: hd,
+                            theta_base: self.config.rope_theta,
+                        },
+                        &q_for_rope,
+                        &self.ws.q_buf,
+                        &self.ws.gate_buf,
+                        &k_for_rope,
+                        &v_for_rope,
+                        self.kv_pool.buffer(),
+                        &self.ws.page_table[0],
+                        &self.ws.batch_lanes[0],
+                    )?;
+                    &self.ws.q_buf
+                } else if use_fused_batch_qkv {
+                    encode_rope_qkv_paged_batch_tree(
+                        &encoder,
+                        self.kv_layout,
+                        layer_idx,
+                        PagedBatchQkvConfig {
+                            page_table_stride: pt_stride,
+                            num_lanes,
+                            max_rows: max_lane_rows,
+                            num_q_heads: num_q,
+                            rotary_dim: hd,
+                            theta_base: self.config.rope_theta,
+                        },
+                        &q_for_rope,
+                        &self.ws.q_proj_out,
+                        &k_for_rope,
+                        &v_for_rope,
+                        self.kv_pool.buffer(),
+                        &self.ws.page_table[0],
+                        &self.ws.batch_lanes[0],
+                    )?;
+                    &self.ws.q_proj_out
+                } else {
+                    for lane_idx in 0..num_lanes {
+                        let w = lanes[lane_idx].1.len();
+                        let row_off = row_offsets[lane_idx];
+                        let seq_off = lane_offsets[lane_idx];
+                        let q_byte_off = row_off * attn_dim * 4;
+                        let q_byte_len = w * attn_dim * 4;
+                        let kv_byte_off = row_off * kv_dim * 4;
+                        let q_in_view =
+                            self.device
+                                .buffer_view(&q_for_rope, q_byte_off, q_byte_len)?;
+                        let q_out_view =
+                            self.device
+                                .buffer_view(&self.ws.q_proj_out, q_byte_off, q_byte_len)?;
+                        let pt_view = self.device.buffer_view(
+                            &self.ws.page_table[0],
+                            lane_idx * pt_stride * 4,
+                            pt_stride * 4,
+                        )?;
+                        encode_rope_q(
+                            &encoder,
+                            &q_in_view,
+                            &q_out_view,
+                            num_q,
+                            hd,
+                            w,
+                            hd,
+                            seq_off,
+                            self.config.rope_theta,
+                        )?;
+                        encode_rope_k_paged(
+                            &encoder,
+                            self.kv_layout,
+                            layer_idx,
+                            &k_for_rope,
+                            kv_byte_off,
+                            self.kv_pool.buffer(),
+                            &pt_view,
+                            w,
+                            seq_off,
+                            hd,
+                            seq_off,
+                            self.config.rope_theta,
+                        )?;
+                        encode_cache_write_v_paged(
+                            &encoder,
+                            self.kv_layout,
+                            layer_idx,
+                            &v_for_rope,
+                            kv_byte_off,
+                            self.kv_pool.buffer(),
+                            &pt_view,
+                            w,
+                            seq_off,
+                        )?;
+                    }
+                    &self.ws.q_proj_out
+                };
+
+                // Causal paged GQA attention into contiguous `ws.attn_out`.
+                let max_visible = lane_offsets.iter().copied().max().unwrap_or(0) + 1;
+                let gate_already_applied = if max_lane_rows == 1 && max_visible <= 512 {
+                    let gate_opt = self.config.use_gated_attention.then_some(&self.ws.gate_buf);
+                    encode_attention_paged_batch_decode(
+                        &encoder,
+                        self.kv_layout,
+                        layer_idx,
+                        PagedBatchDecodeConfig {
+                            page_table_stride: pt_stride,
+                            num_lanes,
+                            qheads: num_q,
+                            scale: 1.0 / (hd as f32).sqrt(),
+                        },
+                        q_rotated,
+                        self.kv_pool.buffer(),
+                        &self.ws.page_table[0],
+                        &self.ws.attn_out,
+                        &self.ws.batch_lanes[0],
+                        gate_opt,
+                    )?;
+                    gate_opt.is_some()
+                } else {
+                    for (lane_idx, &shape) in lane_shapes.iter().enumerate() {
+                        let row_off = row_offsets[lane_idx];
+                        let q_byte_off = row_off * attn_dim * 4;
+                        let q_byte_len = shape.tokens * attn_dim * 4;
+                        let q_view = self.device.buffer_view(q_rotated, q_byte_off, q_byte_len)?;
+                        let out_view =
+                            self.device
+                                .buffer_view(&self.ws.attn_out, q_byte_off, q_byte_len)?;
+                        let pt_view = self.device.buffer_view(
+                            &self.ws.page_table[0],
+                            lane_idx * pt_stride * 4,
+                            pt_stride * 4,
+                        )?;
+                        self.encode_paged_attention(
+                            &encoder, layer_idx, shape, &q_view, &pt_view, &out_view,
+                        )?;
+                    }
+                    false
+                };
+
+                // Batched gated attention output + o_proj + residual add.
+                self.encode_layer_o_proj_add(&encoder, layer, total_rows, gate_already_applied)?;
+
+                // Batched Post-attention RMSNorm + Dense/MoE MLP + residual add.
+                let next_norm = if total_rows == 1 {
+                    if layer_idx + 1 < num_layers {
+                        Some(&self.weights.layers[layer_idx + 1].input_layernorm)
+                    } else if all_single_row_logits {
+                        Some(&self.weights.final_norm)
+                    } else {
+                        None
+                    }
+                } else if all_single_row_logits && layer_idx + 1 == num_layers {
+                    Some(&self.weights.final_norm)
+                } else {
+                    None
+                };
+                input_norm_ready = self.encode_layer_mlp(&encoder, layer, total_rows, next_norm)?;
+            }
+
+            // 3. Final RMSNorm + batched lm_head across logit-requesting lanes.
+            if all_single_row_logits {
+                if !input_norm_ready {
+                    encode_rmsnorm(
+                        &encoder,
+                        &self.ws.hidden,
+                        &self.weights.final_norm,
+                        &self.ws.norm_buf,
+                        h,
+                        num_lanes,
+                        self.config.rms_norm_eps,
+                    )?;
+                }
+                self.encode_linear_proj(
+                    &encoder,
+                    &self.weights.lm_head,
+                    num_lanes,
+                    &self.ws.norm_buf,
+                    &self.ws.logits_out,
+                )?;
+            } else if !logit_lane_indices.is_empty() {
+                for (out_row, &lane_idx) in logit_lane_indices.iter().enumerate() {
+                    let last_row = row_offsets[lane_idx] + lanes[lane_idx].1.len() - 1;
+                    let src_view =
+                        self.device
+                            .buffer_view(&self.ws.hidden, last_row * h * 4, h * 4)?;
+                    let dst_view =
+                        self.device
+                            .buffer_view(&self.ws.norm_buf, out_row * h * 4, h * 4)?;
+                    encode_rmsnorm(
+                        &encoder,
+                        &src_view,
+                        &self.weights.final_norm,
+                        &dst_view,
+                        h,
+                        1,
+                        self.config.rms_norm_eps,
+                    )?;
+                }
+                self.encode_linear_proj(
+                    &encoder,
+                    &self.weights.lm_head,
+                    logit_lane_indices.len(),
+                    &self.ws.norm_buf,
+                    &self.ws.logits_out,
+                )?;
+            }
+            Ok(())
+        })();
+
+        match encode_result {
+            Ok(()) => encoder.finish()?,
+            Err(err) => {
+                let _ = encoder.finish();
+                return Err(err);
+            }
+        }
+
+        for (sess, toks, _) in lanes.iter_mut() {
+            sess.seq_len += toks.len();
+        }
+
+        let mut results = vec![None; num_lanes];
+        if !logit_lane_indices.is_empty() {
+            let vocab = self.config.vocab_size;
+            let raw = self
+                .ws
+                .logits_out
+                .read_range(0, logit_lane_indices.len() * vocab * 4)?;
+            let chunks = raw.as_chunks::<4>().0;
+            for (out_row, &lane_idx) in logit_lane_indices.iter().enumerate() {
+                let start = out_row * vocab;
+                let mut row = Vec::with_capacity(vocab);
+                for &c in &chunks[start..start + vocab] {
+                    row.push(f32::from_le_bytes(c));
+                }
+                results[lane_idx] = Some(row);
+            }
+        }
+        Ok(results)
+    }
+
+    /// Encode input RMSNorm + Q/K/V projections + optional Q/gate split.
+    /// When `defer_qgate_split` is true (and `use_gated_attention` is enabled),
+    /// skips `split_qgate` and returns the interleaved `qg` buffer so a fused
+    /// `rope_qgate_kv_paged_batch` kernel can split Q/gate and apply RoPE in one launch.
+    fn encode_layer_qkv_and_split(
+        &self,
+        encoder: &Encoder<'_>,
+        layer: &crate::weights::MappedLayerWeights,
+        rows: usize,
+        defer_qgate_split: bool,
+        input_norm_ready: bool,
+    ) -> Result<(Buffer, Buffer, Buffer), GpuError> {
+        let h = self.config.hidden_size;
+        let num_q = self.config.num_attention_heads;
+        let hd = self.config.head_dim;
+        let q_out = self.config.q_proj_out_features();
+        let kv_dim = self.config.kv_proj_out_features();
+        let q_dst = if self.config.use_gated_attention {
+            &self.ws.q_proj_out
+        } else {
+            &self.ws.q_buf
+        };
+
+        // Prefer Apple10 MXU-repacked fused QKV (`q4_gemv_mxu_g64`) on `rows == 1`
+        // when present (512B contiguous tiles saturate DRAM BW better than row-major).
+        if rows == 1
+            && self.activation_format != ActivationFormat::Fp32
+            && encoder.supports_w4a8_mxu()
+        {
+            if let Some(ref qkv_mxu) = layer.self_attn.qkv_mxu {
+                if !input_norm_ready {
+                    encode_rmsnorm(
+                        encoder,
+                        &self.ws.hidden,
+                        &layer.input_layernorm,
+                        &self.ws.norm_buf,
+                        h,
+                        1,
+                        self.config.rms_norm_eps,
+                    )?;
+                }
+                encode_q4_gemv_mxu(
+                    encoder,
+                    1,
+                    h,
+                    &self.ws.norm_buf,
+                    qkv_mxu,
+                    &self.ws.qkv_out,
+                    0,
+                    None,
+                    MxuEpilogue::F32,
+                )?;
+                let q_view = self.device.buffer_view(&self.ws.qkv_out, 0, q_out * 4)?;
+                let k_view = self
+                    .device
+                    .buffer_view(&self.ws.qkv_out, q_out * 4, kv_dim * 4)?;
+                let v_view =
+                    self.device
+                        .buffer_view(&self.ws.qkv_out, (q_out + kv_dim) * 4, kv_dim * 4)?;
+                if self.config.use_gated_attention && !defer_qgate_split {
+                    encode_split_qgate(
+                        encoder,
+                        &q_view,
+                        &self.ws.q_buf,
+                        &self.ws.gate_buf,
+                        1,
+                        num_q,
+                        hd,
+                    )?;
+                    return Ok((self.ws.q_buf.clone(), k_view, v_view));
+                }
+                return Ok((q_view, k_view, v_view));
+            }
+        }
+
+        // Fast contiguous factored single-token Q4G64 fused QKV decode (~95% DRAM BW).
+        if rows == 1
+            && self.activation_format != ActivationFormat::Fp32
+            && encoder.supports_q4_decode_g64()
+        {
+            if let (
+                Some((qo, qi, qp, qs, qb)),
+                Some((ko, ki, kp, ks, kb)),
+                Some((vo, vi, vp, vs, vb)),
+            ) = (
+                as_aligned_q4g64(&layer.self_attn.q_proj),
+                as_aligned_q4g64(&layer.self_attn.k_proj),
+                as_aligned_q4g64(&layer.self_attn.v_proj),
+            ) {
+                if qi == h && ki == h && vi == h {
+                    if !input_norm_ready {
+                        encode_rmsnorm(
+                            encoder,
+                            &self.ws.hidden,
+                            &layer.input_layernorm,
+                            &self.ws.norm_buf,
+                            h,
+                            1,
+                            self.config.rms_norm_eps,
+                        )?;
+                    }
+                    encode_q4_decode_g64_fused3_f32(
+                        encoder,
+                        qo,
+                        ko,
+                        vo,
+                        h,
+                        &self.ws.norm_buf,
+                        qp,
+                        qs,
+                        qb,
+                        q_dst,
+                        kp,
+                        ks,
+                        kb,
+                        &self.ws.k_buf,
+                        vp,
+                        vs,
+                        vb,
+                        &self.ws.v_buf,
+                    )?;
+                    if self.config.use_gated_attention && !defer_qgate_split {
+                        encode_split_qgate(
+                            encoder,
+                            &self.ws.q_proj_out,
+                            &self.ws.q_buf,
+                            &self.ws.gate_buf,
+                            1,
+                            num_q,
+                            hd,
+                        )?;
+                        return Ok((
+                            self.ws.q_buf.clone(),
+                            self.ws.k_buf.clone(),
+                            self.ws.v_buf.clone(),
+                        ));
+                    }
+                    return Ok((q_dst.clone(), self.ws.k_buf.clone(), self.ws.v_buf.clone()));
+                }
+            }
+        }
+
+        if let Some(ref qkv_mxu) = layer.self_attn.qkv_mxu {
+            if self.activation_format != ActivationFormat::Fp32 && encoder.supports_w4a8_mxu() {
+                if rows == 1 {
+                    if !input_norm_ready {
+                        encode_rmsnorm(
+                            encoder,
+                            &self.ws.hidden,
+                            &layer.input_layernorm,
+                            &self.ws.norm_buf,
+                            h,
+                            1,
+                            self.config.rms_norm_eps,
+                        )?;
+                    }
+                    encode_q4_gemv_mxu(
+                        encoder,
+                        1,
+                        h,
+                        &self.ws.norm_buf,
+                        qkv_mxu,
+                        &self.ws.qkv_out,
+                        0,
+                        None,
+                        MxuEpilogue::F32,
+                    )?;
+                    let q_view = self.device.buffer_view(&self.ws.qkv_out, 0, q_out * 4)?;
+                    let k_view =
+                        self.device
+                            .buffer_view(&self.ws.qkv_out, q_out * 4, kv_dim * 4)?;
+                    let v_view = self.device.buffer_view(
+                        &self.ws.qkv_out,
+                        (q_out + kv_dim) * 4,
+                        kv_dim * 4,
+                    )?;
+                    if self.config.use_gated_attention && !defer_qgate_split {
+                        encode_split_qgate(
+                            encoder,
+                            &q_view,
+                            &self.ws.q_buf,
+                            &self.ws.gate_buf,
+                            1,
+                            num_q,
+                            hd,
+                        )?;
+                        return Ok((self.ws.q_buf.clone(), k_view, v_view));
+                    }
+                    return Ok((q_view, k_view, v_view));
+                }
+
+                if self.activation_format.uses_w4a8_prefill() && rows > 16 {
+                    encode_rmsnorm_to_i8_g64(
+                        encoder,
+                        rows,
+                        h,
+                        self.config.rms_norm_eps,
+                        &self.ws.hidden,
+                        &layer.input_layernorm,
+                        &self.ws.linear_w4a8_codes,
+                        &self.ws.linear_w4a8_scales,
+                        None,
+                    )?;
+                    encode_q4_matmul_w4a8_mxu(
+                        encoder,
+                        rows,
+                        h,
+                        &self.ws.linear_w4a8_codes,
+                        &self.ws.linear_w4a8_scales,
+                        qkv_mxu,
+                        &self.ws.qkv_out,
+                        0,
+                        None,
+                        MxuEpilogue::Bf16,
+                        MxuSchedule::Auto,
+                    )?;
+                } else {
+                    encode_rmsnorm_to_f16_g64(
+                        encoder,
+                        rows,
+                        h,
+                        self.config.rms_norm_eps,
+                        &self.ws.hidden,
+                        &layer.input_layernorm,
+                        &self.ws.linear_act_scratch,
+                        &self.ws.linear_w4a8_scales,
+                        None,
+                    )?;
+                    encode_q4_matmul_w4a16_mxu(
+                        encoder,
+                        rows,
+                        h,
+                        &self.ws.linear_act_scratch,
+                        &self.ws.linear_w4a8_scales,
+                        qkv_mxu,
+                        &self.ws.qkv_out,
+                        0,
+                        None,
+                        MxuEpilogue::Bf16,
+                    )?;
+                }
+                encode_split3_bf16_to_f32(
+                    encoder,
+                    rows,
+                    [q_out, kv_dim, kv_dim],
+                    &self.ws.qkv_out,
+                    [q_dst, &self.ws.k_buf, &self.ws.v_buf],
+                )?;
+                if self.config.use_gated_attention && !defer_qgate_split {
+                    encode_split_qgate(
+                        encoder,
+                        &self.ws.q_proj_out,
+                        &self.ws.q_buf,
+                        &self.ws.gate_buf,
+                        rows,
+                        num_q,
+                        hd,
+                    )?;
+                    return Ok((
+                        self.ws.q_buf.clone(),
+                        self.ws.k_buf.clone(),
+                        self.ws.v_buf.clone(),
+                    ));
+                }
+                return Ok((q_dst.clone(), self.ws.k_buf.clone(), self.ws.v_buf.clone()));
+            }
+        }
+
+        // Standard fallback (non-Q4, non-Apple10, or Fp32 reference mode).
+        if !input_norm_ready {
+            encode_rmsnorm(
+                encoder,
+                &self.ws.hidden,
+                &layer.input_layernorm,
+                &self.ws.norm_buf,
+                h,
+                rows,
+                self.config.rms_norm_eps,
+            )?;
+        }
+        self.encode_linear_proj(
+            encoder,
+            &layer.self_attn.q_proj,
+            rows,
+            &self.ws.norm_buf,
+            q_dst,
+        )?;
+        self.encode_linear_proj(
+            encoder,
+            &layer.self_attn.k_proj,
+            rows,
+            &self.ws.norm_buf,
+            &self.ws.k_buf,
+        )?;
+        self.encode_linear_proj(
+            encoder,
+            &layer.self_attn.v_proj,
+            rows,
+            &self.ws.norm_buf,
+            &self.ws.v_buf,
+        )?;
+        if self.config.use_gated_attention && !defer_qgate_split {
+            encode_split_qgate(
+                encoder,
+                &self.ws.q_proj_out,
+                &self.ws.q_buf,
+                &self.ws.gate_buf,
+                rows,
+                num_q,
+                hd,
+            )?;
+            return Ok((
+                self.ws.q_buf.clone(),
+                self.ws.k_buf.clone(),
+                self.ws.v_buf.clone(),
+            ));
+        }
+        Ok((q_dst.clone(), self.ws.k_buf.clone(), self.ws.v_buf.clone()))
+    }
+
+    /// Encode optional gated attention output (`attn_out * sigmoid(gate)`), `o_proj`,
+    /// and residual add into `ws.hidden`.
+    fn encode_layer_o_proj_add(
+        &self,
+        encoder: &Encoder<'_>,
+        layer: &crate::weights::MappedLayerWeights,
+        rows: usize,
+        gate_already_applied: bool,
+    ) -> Result<(), GpuError> {
+        let h = self.config.hidden_size;
+        let attn_dim = self.config.num_attention_heads * self.config.head_dim;
+        let apply_gate = self.config.use_gated_attention && !gate_already_applied;
+
+        // Prefer Apple10 MXU-repacked `o_proj + residual add` (`q4_gemv_mxu_g64_add`)
+        // on `rows == 1` when present (~10% faster than row-major on narrow `O=2048`).
+        if rows == 1
+            && self.activation_format != ActivationFormat::Fp32
+            && encoder.supports_w4a8_mxu()
+        {
+            if let Some(ref o_mxu) = layer.self_attn.o_proj_mxu {
+                let o_in = if apply_gate {
+                    encode_mul_sigmoid(
+                        encoder,
+                        &self.ws.attn_out,
+                        &self.ws.gate_buf,
+                        &self.ws.q_buf,
+                        attn_dim,
+                    )?;
+                    &self.ws.q_buf
+                } else {
+                    &self.ws.attn_out
+                };
+                return encode_q4_gemv_mxu(
+                    encoder,
+                    1,
+                    attn_dim,
+                    o_in,
+                    o_mxu,
+                    &self.ws.hidden,
+                    0,
+                    None,
+                    MxuEpilogue::AddF32,
+                );
+            }
+        }
+
+        // Fast contiguous factored single-token Q4G64 `o_proj + residual add`.
+        if rows == 1
+            && self.activation_format != ActivationFormat::Fp32
+            && encoder.supports_q4_decode_g64()
+        {
+            if let Some((oo, oi, op, os, ob)) = as_aligned_q4g64(&layer.self_attn.o_proj) {
+                if oo == h && oi == attn_dim {
+                    let o_in = if apply_gate {
+                        encode_mul_sigmoid(
+                            encoder,
+                            &self.ws.attn_out,
+                            &self.ws.gate_buf,
+                            &self.ws.q_buf,
+                            attn_dim,
+                        )?;
+                        &self.ws.q_buf
+                    } else {
+                        &self.ws.attn_out
+                    };
+                    return encode_q4_decode_g64_add_f32(
+                        encoder,
+                        oo,
+                        oi,
+                        o_in,
+                        op,
+                        os,
+                        ob,
+                        &self.ws.hidden,
+                    );
+                }
+            }
+        }
+
+        if let Some(ref o_mxu) = layer.self_attn.o_proj_mxu {
+            if self.activation_format != ActivationFormat::Fp32 && encoder.supports_w4a8_mxu() {
+                if rows == 1 {
+                    let o_in = if apply_gate {
+                        encode_mul_sigmoid(
+                            encoder,
+                            &self.ws.attn_out,
+                            &self.ws.gate_buf,
+                            &self.ws.q_buf,
+                            attn_dim,
+                        )?;
+                        &self.ws.q_buf
+                    } else {
+                        &self.ws.attn_out
+                    };
+                    return encode_q4_gemv_mxu(
+                        encoder,
+                        1,
+                        attn_dim,
+                        o_in,
+                        o_mxu,
+                        &self.ws.hidden,
+                        0,
+                        None,
+                        MxuEpilogue::AddF32,
+                    );
+                }
+
+                if self.activation_format.uses_w4a8_prefill() && rows > 16 {
+                    if apply_gate {
+                        encode_mul_sigmoid_to_i8_g64(
+                            encoder,
+                            rows,
+                            attn_dim,
+                            &self.ws.attn_out,
+                            &self.ws.gate_buf,
+                            &self.ws.linear_w4a8_codes,
+                            &self.ws.linear_w4a8_scales,
+                        )?;
+                    } else {
+                        encode_f32_to_i8_g64(
+                            encoder,
+                            rows,
+                            attn_dim,
+                            &self.ws.attn_out,
+                            &self.ws.linear_w4a8_codes,
+                            &self.ws.linear_w4a8_scales,
+                        )?;
+                    }
+                    return encode_q4_matmul_w4a8_mxu(
+                        encoder,
+                        rows,
+                        attn_dim,
+                        &self.ws.linear_w4a8_codes,
+                        &self.ws.linear_w4a8_scales,
+                        o_mxu,
+                        &self.ws.hidden,
+                        0,
+                        None,
+                        MxuEpilogue::AddF32,
+                        MxuSchedule::Auto,
+                    );
+                }
+
+                if apply_gate {
+                    encode_mul_sigmoid_to_f16_g64(
+                        encoder,
+                        rows,
+                        attn_dim,
+                        &self.ws.attn_out,
+                        &self.ws.gate_buf,
+                        &self.ws.linear_act_scratch,
+                        &self.ws.linear_w4a8_scales,
+                    )?;
+                } else {
+                    encode_f32_to_f16_g64(
+                        encoder,
+                        rows,
+                        attn_dim,
+                        &self.ws.attn_out,
+                        &self.ws.linear_act_scratch,
+                        &self.ws.linear_w4a8_scales,
+                    )?;
+                }
+                return encode_q4_matmul_w4a16_mxu(
+                    encoder,
+                    rows,
+                    attn_dim,
+                    &self.ws.linear_act_scratch,
+                    &self.ws.linear_w4a8_scales,
+                    o_mxu,
+                    &self.ws.hidden,
+                    0,
+                    None,
+                    MxuEpilogue::AddF32,
+                );
+            }
+        }
+
+        let o_in = if apply_gate {
+            encode_mul_sigmoid(
+                encoder,
+                &self.ws.attn_out,
+                &self.ws.gate_buf,
+                &self.ws.q_buf,
+                rows * attn_dim,
+            )?;
+            &self.ws.q_buf
+        } else {
+            &self.ws.attn_out
+        };
+        self.encode_linear_proj(encoder, &layer.self_attn.o_proj, rows, o_in, &self.ws.o_out)?;
+        encode_add(
+            encoder,
+            &self.ws.hidden,
+            &self.ws.o_out,
+            &self.ws.hidden,
+            rows * h,
+        )
+    }
+
+    /// Encode MXU-repacked `gate_up + SwiGLU + down` adding directly into `ws.hidden`.
+    /// Assumes `ws.norm_buf` (for `rows == 1`), `(linear_act_scratch, linear_w4a8_scales)`
+    /// (for W4A16), or `(linear_w4a8_codes, linear_w4a8_scales)` (for W4A8) is already populated.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_mxu_dense_swiglu_add(
+        &self,
+        encoder: &Encoder<'_>,
+        gu_mxu: &MxuQ4Weight,
+        dn_mxu: &MxuQ4Weight,
+        inter: usize,
+        rows: usize,
+        use_w4a8: bool,
+    ) -> Result<(), GpuError> {
+        let h = self.config.hidden_size;
+        if rows == 1 {
+            encode_q4_gemv_mxu(
+                encoder,
+                1,
+                h,
+                &self.ws.norm_buf,
+                gu_mxu,
+                &self.ws.mlp_gate_up,
+                0,
+                None,
+                MxuEpilogue::F32,
+            )?;
+            let gate_view = self
+                .device
+                .buffer_view(&self.ws.mlp_gate_up, 0, inter * 4)?;
+            let up_view = self
+                .device
+                .buffer_view(&self.ws.mlp_gate_up, inter * 4, inter * 4)?;
+            encode_swiglu_mul(encoder, &gate_view, &up_view, &self.ws.mlp_act, inter)?;
+            return encode_q4_gemv_mxu(
+                encoder,
+                1,
+                inter,
+                &self.ws.mlp_act,
+                dn_mxu,
+                &self.ws.hidden,
+                0,
+                None,
+                MxuEpilogue::AddF32,
+            );
+        }
+        if rows <= 16 {
+            // For narrow intermediates (`inter <= 1024`, e.g. shared experts),
+            // `gate_up_swiglu_f16_m16_sk4` launches only `inter/64 <= 16` TGs
+            // (under-filling wide GPUs). Use high-occupancy `q4_gemv_mxu_g64_bf16`
+            // (`(2*inter/32) * rows` TGs, weights resident in L2/SLC) + fused
+            // `swiglu_concat_bf16_to_f16_g64` instead.
+            if rows <= 4 && inter <= 1024 {
+                encode_q4_gemv_mxu(
+                    encoder,
+                    rows,
+                    h,
+                    &self.ws.norm_buf,
+                    gu_mxu,
+                    &self.ws.mlp_gate_up,
+                    0,
+                    None,
+                    MxuEpilogue::Bf16,
+                )?;
+                encode_swiglu_concat_bf16_to_f16_g64(
+                    encoder,
+                    rows,
+                    inter,
+                    &self.ws.mlp_gate_up,
+                    &self.ws.mlp_act_half,
+                    &self.ws.mlp_act_scales,
+                )?;
+            } else {
+                encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16(
+                    encoder,
+                    rows,
+                    inter,
+                    h,
+                    &self.ws.linear_act_scratch,
+                    &self.ws.linear_w4a8_scales,
+                    gu_mxu,
+                    &self.ws.mlp_act_half,
+                    &self.ws.mlp_act_scales,
+                    inter >= 8192,
+                )?;
+            }
+            return encode_q4_matmul_w4a16_mxu(
+                encoder,
+                rows,
+                inter,
+                &self.ws.mlp_act_half,
+                &self.ws.mlp_act_scales,
+                dn_mxu,
+                &self.ws.hidden,
+                0,
+                None,
+                MxuEpilogue::AddF32,
+            );
+        }
+        if use_w4a8 {
+            encode_q4_matmul_w4a8_mxu(
+                encoder,
+                rows,
+                h,
+                &self.ws.linear_w4a8_codes,
+                &self.ws.linear_w4a8_scales,
+                gu_mxu,
+                &self.ws.mlp_gate_up,
+                0,
+                None,
+                MxuEpilogue::Bf16,
+                MxuSchedule::Auto,
+            )?;
+            encode_swiglu_concat_bf16_to_i8_g64(
+                encoder,
+                rows,
+                inter,
+                &self.ws.mlp_gate_up,
+                &self.ws.linear_w4a8_codes,
+                &self.ws.linear_w4a8_scales,
+            )?;
+            return encode_q4_matmul_w4a8_mxu(
+                encoder,
+                rows,
+                inter,
+                &self.ws.linear_w4a8_codes,
+                &self.ws.linear_w4a8_scales,
+                dn_mxu,
+                &self.ws.hidden,
+                0,
+                None,
+                MxuEpilogue::AddF32,
+                MxuSchedule::Auto,
+            );
+        }
+        encode_q4_matmul_w4a16_mxu(
+            encoder,
+            rows,
+            h,
+            &self.ws.linear_act_scratch,
+            &self.ws.linear_w4a8_scales,
+            gu_mxu,
+            &self.ws.mlp_gate_up,
+            0,
+            None,
+            MxuEpilogue::Bf16,
+        )?;
+        encode_swiglu_concat_bf16_to_f16_g64(
+            encoder,
+            rows,
+            inter,
+            &self.ws.mlp_gate_up,
+            &self.ws.mlp_act_half,
+            &self.ws.mlp_act_scales,
+        )?;
+        encode_q4_matmul_w4a16_mxu(
+            encoder,
+            rows,
+            inter,
+            &self.ws.mlp_act_half,
+            &self.ws.mlp_act_scales,
+            dn_mxu,
+            &self.ws.hidden,
+            0,
+            None,
+            MxuEpilogue::AddF32,
+        )
+    }
+
+    fn encode_q4_decode_g64_dense_swiglu_add(
+        &self,
+        encoder: &Encoder<'_>,
+        dense: &MappedDenseMlpWeights,
+    ) -> Result<bool, GpuError> {
+        let h = self.config.hidden_size;
+        if self.activation_format == ActivationFormat::Fp32 || !encoder.supports_q4_decode_g64() {
+            return Ok(false);
+        }
+        if let (
+            Some((go, gi, gp, gs, gb)),
+            Some((uo, ui, up, us, ub)),
+            Some((do_f, di, dp, ds, db)),
+        ) = (
+            as_aligned_q4g64(&dense.gate_proj),
+            as_aligned_q4g64(&dense.up_proj),
+            as_aligned_q4g64(&dense.down_proj),
+        ) {
+            if gi == h && ui == h && go == uo && di == go && do_f == h {
+                encode_q4_decode_g64_gate_up_swiglu_f32(
+                    encoder,
+                    go,
+                    h,
+                    &self.ws.norm_buf,
+                    gp,
+                    gs,
+                    gb,
+                    up,
+                    us,
+                    ub,
+                    &self.ws.mlp_act,
+                )?;
+                if encoder.supports_w4a8_mxu() {
+                    if let Some(ref dn_mxu) = dense.down_mxu {
+                        encode_q4_gemv_mxu(
+                            encoder,
+                            1,
+                            di,
+                            &self.ws.mlp_act,
+                            dn_mxu,
+                            &self.ws.hidden,
+                            0,
+                            None,
+                            MxuEpilogue::AddF32,
+                        )?;
+                        return Ok(true);
+                    }
+                }
+                encode_q4_decode_g64_add_f32(
+                    encoder,
+                    h,
+                    di,
+                    &self.ws.mlp_act,
+                    dp,
+                    ds,
+                    db,
+                    &self.ws.hidden,
+                )?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn encode_layer_mlp(
+        &self,
+        encoder: &Encoder<'_>,
+        layer: &crate::weights::MappedLayerWeights,
+        rows: usize,
+        next_norm_weight: Option<&Buffer>,
+    ) -> Result<bool, MiniCpm5ModelError> {
+        let h = self.config.hidden_size;
+        let can_mxu =
+            self.activation_format != ActivationFormat::Fp32 && encoder.supports_w4a8_mxu();
+
+        // MLP (Dense Layer 0 or Sparse MoE Layers 1..N-1).
+        match &layer.mlp {
+            MappedMlpWeights::Dense(dense) => {
+                let (inter, _) = dense.gate_proj.shape();
+                if rows == 1
+                    && self.activation_format != ActivationFormat::Fp32
+                    && encoder.supports_q4_decode_g64()
+                {
+                    encode_rmsnorm(
+                        encoder,
+                        &self.ws.hidden,
+                        &layer.post_attention_layernorm,
+                        &self.ws.norm_buf,
+                        h,
+                        1,
+                        self.config.rms_norm_eps,
+                    )?;
+                    if self.encode_q4_decode_g64_dense_swiglu_add(encoder, dense)? {
+                        return Ok(false);
+                    }
+                    self.encode_dense_swiglu(
+                        encoder,
+                        dense,
+                        1,
+                        &self.ws.norm_buf,
+                        &self.ws.mlp_out,
+                    )?;
+                    encode_add(
+                        encoder,
+                        &self.ws.hidden,
+                        &self.ws.mlp_out,
+                        &self.ws.hidden,
+                        h,
+                    )?;
+                    return Ok(false);
+                }
+                if can_mxu && inter.is_multiple_of(64) {
+                    if let (Some(ref gu_mxu), Some(ref dn_mxu)) =
+                        (&dense.gate_up_mxu, &dense.down_mxu)
+                    {
+                        let use_w4a8 = self.activation_format.uses_w4a8_prefill() && rows > 16;
+                        if rows == 1 || (rows <= 4 && inter <= 1024) {
+                            encode_rmsnorm(
+                                encoder,
+                                &self.ws.hidden,
+                                &layer.post_attention_layernorm,
+                                &self.ws.norm_buf,
+                                h,
+                                rows,
+                                self.config.rms_norm_eps,
+                            )?;
+                        } else if use_w4a8 {
+                            encode_rmsnorm_to_i8_g64(
+                                encoder,
+                                rows,
+                                h,
+                                self.config.rms_norm_eps,
+                                &self.ws.hidden,
+                                &layer.post_attention_layernorm,
+                                &self.ws.linear_w4a8_codes,
+                                &self.ws.linear_w4a8_scales,
+                                None,
+                            )?;
+                        } else {
+                            encode_rmsnorm_to_f16_g64(
+                                encoder,
+                                rows,
+                                h,
+                                self.config.rms_norm_eps,
+                                &self.ws.hidden,
+                                &layer.post_attention_layernorm,
+                                &self.ws.linear_act_scratch,
+                                &self.ws.linear_w4a8_scales,
+                                None,
+                            )?;
+                        }
+                        self.encode_mxu_dense_swiglu_add(
+                            encoder, gu_mxu, dn_mxu, inter, rows, use_w4a8,
+                        )?;
+                        return Ok(false);
+                    }
+                }
+                encode_rmsnorm(
+                    encoder,
+                    &self.ws.hidden,
+                    &layer.post_attention_layernorm,
+                    &self.ws.norm_buf,
+                    h,
+                    rows,
+                    self.config.rms_norm_eps,
+                )?;
+                self.encode_dense_swiglu(
+                    encoder,
+                    dense,
+                    rows,
+                    &self.ws.norm_buf,
+                    &self.ws.mlp_out,
+                )?;
+                encode_add(
+                    encoder,
+                    &self.ws.hidden,
+                    &self.ws.mlp_out,
+                    &self.ws.hidden,
+                    rows * h,
+                )?;
+                Ok(false)
+            }
+            MappedMlpWeights::Moe(moe) => {
+                let moe_ws = self.ws.moe_ws.as_ref().ok_or_else(|| {
+                    MiniCpm5ModelError::InvalidInput("missing MoE workspace".into())
+                })?;
+                let w13 = moe.split_w13()?;
+                let w2 = moe.down_proj.as_moe_w2();
+
+                // Single-token decode piggyback: when the shared expert is Q4G64
+                // with the same intermediate width as routed experts, fold it as
+                // slice `group.y == top_k` of routed `w13`/`w2`/`combine` directly
+                // (eliminating 2 standalone shared-expert dispatches per MoE layer).
+                let piggyback_shared =
+                    if rows == 1 && self.activation_format != ActivationFormat::Fp32 {
+                        moe.shared_experts
+                            .as_ref()
+                            .and_then(|s| as_shared_q4_p4(s, h, self.config.moe_intermediate_size))
+                            .filter(|&shared_w| {
+                                can_piggyback_moe_shared_q4_r1(
+                                    encoder,
+                                    w13,
+                                    w2,
+                                    shared_w,
+                                    moe_ws,
+                                    self.config.n_routed_experts,
+                                    self.config.num_experts_per_tok,
+                                    h,
+                                    self.config.moe_intermediate_size,
+                                )
+                            })
+                    } else {
+                        None
+                    };
+
+                // Compute post-attention RMSNorm (+ optional F16/I8 prep) and run
+                // standalone shared experts when not piggybacked into routed MoE,
+                // keeping `ws.norm_buf` intact for Router + Routed MoE.
+                let mut shared_done = piggyback_shared.is_some();
+                if piggyback_shared.is_some() {
+                    encode_rmsnorm(
+                        encoder,
+                        &self.ws.hidden,
+                        &layer.post_attention_layernorm,
+                        &self.ws.norm_buf,
+                        h,
+                        1,
+                        self.config.rms_norm_eps,
+                    )?;
+                } else if rows == 1 {
+                    if let Some(ref shared) = moe.shared_experts {
+                        if self.activation_format != ActivationFormat::Fp32
+                            && encoder.supports_q4_decode_g64()
+                        {
+                            encode_rmsnorm(
+                                encoder,
+                                &self.ws.hidden,
+                                &layer.post_attention_layernorm,
+                                &self.ws.norm_buf,
+                                h,
+                                1,
+                                self.config.rms_norm_eps,
+                            )?;
+                            if self.encode_q4_decode_g64_dense_swiglu_add(encoder, shared)? {
+                                shared_done = true;
+                            }
+                        }
+                    }
+                }
+                if !shared_done && can_mxu {
+                    if let Some(ref shared) = moe.shared_experts {
+                        let (si, _) = shared.gate_proj.shape();
+                        if si.is_multiple_of(64) {
+                            if let (Some(ref gu_mxu), Some(ref dn_mxu)) =
+                                (&shared.gate_up_mxu, &shared.down_mxu)
+                            {
+                                let use_w4a8 =
+                                    self.activation_format.uses_w4a8_prefill() && rows > 16;
+                                if rows == 1 || (rows <= 4 && si <= 1024) {
+                                    encode_rmsnorm(
+                                        encoder,
+                                        &self.ws.hidden,
+                                        &layer.post_attention_layernorm,
+                                        &self.ws.norm_buf,
+                                        h,
+                                        rows,
+                                        self.config.rms_norm_eps,
+                                    )?;
+                                } else if use_w4a8 {
+                                    encode_rmsnorm_to_i8_g64(
+                                        encoder,
+                                        rows,
+                                        h,
+                                        self.config.rms_norm_eps,
+                                        &self.ws.hidden,
+                                        &layer.post_attention_layernorm,
+                                        &self.ws.linear_w4a8_codes,
+                                        &self.ws.linear_w4a8_scales,
+                                        Some(&self.ws.norm_buf),
+                                    )?;
+                                } else {
+                                    encode_rmsnorm_to_f16_g64(
+                                        encoder,
+                                        rows,
+                                        h,
+                                        self.config.rms_norm_eps,
+                                        &self.ws.hidden,
+                                        &layer.post_attention_layernorm,
+                                        &self.ws.linear_act_scratch,
+                                        &self.ws.linear_w4a8_scales,
+                                        Some(&self.ws.norm_buf),
+                                    )?;
+                                }
+                                self.encode_mxu_dense_swiglu_add(
+                                    encoder, gu_mxu, dn_mxu, si, rows, use_w4a8,
+                                )?;
+                                shared_done = true;
+                            }
+                        }
+                    }
+                }
+                if !shared_done {
+                    encode_rmsnorm(
+                        encoder,
+                        &self.ws.hidden,
+                        &layer.post_attention_layernorm,
+                        &self.ws.norm_buf,
+                        h,
+                        rows,
+                        self.config.rms_norm_eps,
+                    )?;
+                }
+
+                // Router logits: `[rows, n_routed_experts]`.
+                self.encode_linear_proj(
+                    encoder,
+                    &moe.router_weight,
+                    rows,
+                    &self.ws.norm_buf,
+                    &self.ws.router_logits,
+                )?;
+
+                // Fuse routed MoE top-k combine directly into `ws.hidden`
+                // (`hidden += sum(expert_y)`), and when `next_norm_weight` is provided
+                // (and no trailing fallback shared-expert pass remains) also fuse the
+                // subsequent layer/final RMSNorm into `ws.norm_buf`!
+                let can_fuse_next_norm = shared_done || moe.shared_experts.is_none();
+                let (epilogue, fused_next_norm) =
+                    match next_norm_weight.filter(|_| can_fuse_next_norm) {
+                        Some(w) => (
+                            MoeCombineEpilogue::ResidualAddRmsNorm {
+                                residual: &self.ws.hidden,
+                                weight: w,
+                                norm_out: &self.ws.norm_buf,
+                                eps: self.config.rms_norm_eps,
+                            },
+                            true,
+                        ),
+                        None => (MoeCombineEpilogue::ResidualAdd(&self.ws.hidden), false),
+                    };
+                let both_q4 = matches!(
+                    (&moe.gate_proj, &moe.down_proj),
+                    (
+                        crate::weights::GpuExpertLinear3d::Affine {
+                            bits: crate::weights::QuantBits::Q4,
+                            ..
+                        },
+                        crate::weights::GpuExpertLinear3d::Affine {
+                            bits: crate::weights::QuantBits::Q4,
+                            ..
+                        }
+                    )
+                );
+                let min_w4a8_moe_batch = if h >= 512 { 128 } else { 16 };
+                let can_tensor_shape = both_q4
+                    && encoder.supports_split_moe()
+                    && self.config.moe_intermediate_size.is_multiple_of(64)
+                    && h.is_multiple_of(64);
+                let use_w4a8_moe = self.activation_format.uses_w4a8_prefill()
+                    && rows >= min_w4a8_moe_batch
+                    && can_tensor_shape
+                    && encoder.supports_w4a8_tensor_matmul()
+                    && self.ws.moe_tensor_scratch.is_some();
+                let use_fp16_tensor_moe = self.activation_format != ActivationFormat::Fp32
+                    && can_tensor_shape
+                    && self.ws.moe_tensor_scratch.is_some();
+
+                if let Some(shared_w) = piggyback_shared {
+                    encode_moe_route_and_indirect_gemv_w13_with_shared_and_epilogue(
+                        encoder,
+                        &self.ws.router_logits,
+                        Some(&moe.e_score_correction_bias),
+                        MoeScoringKind::Sigmoid,
+                        self.config.routed_scaling_factor,
+                        self.config.norm_topk_prob,
+                        &self.ws.norm_buf,
+                        w13,
+                        w2,
+                        shared_w,
+                        moe_ws,
+                        self.config.n_routed_experts,
+                        self.config.num_experts_per_tok,
+                        h,
+                        self.config.moe_intermediate_size,
+                        MoeActivationKind::SwiGlu,
+                        epilogue,
+                    )?;
+                } else if rows <= MAX_MOE_INDIRECT_GEMV_TOKENS {
+                    encode_moe_route_and_indirect_gemv_w13_with_epilogue(
+                        encoder,
+                        &self.ws.router_logits,
+                        Some(&moe.e_score_correction_bias),
+                        MoeScoringKind::Sigmoid,
+                        self.config.routed_scaling_factor,
+                        self.config.norm_topk_prob,
+                        &self.ws.norm_buf,
+                        w13,
+                        w2,
+                        moe_ws,
+                        rows,
+                        self.config.n_routed_experts,
+                        self.config.num_experts_per_tok,
+                        h,
+                        self.config.moe_intermediate_size,
+                        MoeActivationKind::SwiGlu,
+                        epilogue,
+                    )?;
+                } else if use_w4a8_moe {
+                    let tensor_scratch = self
+                        .ws
+                        .moe_tensor_scratch
+                        .as_ref()
+                        .expect("checked moe_tensor_scratch");
+                    encode_moe_route_topk(
+                        encoder,
+                        &self.ws.router_logits,
+                        Some(&moe.e_score_correction_bias),
+                        &moe_ws.topk_ids,
+                        &moe_ws.topk_weights,
+                        rows,
+                        self.config.n_routed_experts,
+                        self.config.num_experts_per_tok,
+                        MoeScoringKind::Sigmoid,
+                        self.config.routed_scaling_factor,
+                        self.config.norm_topk_prob,
+                    )?;
+                    encode_moe_bucketed_gemm_tensor_w4a8_w13_with_epilogue(
+                        encoder,
+                        &self.ws.norm_buf,
+                        w13,
+                        w2,
+                        moe_ws,
+                        tensor_scratch,
+                        rows,
+                        self.config.n_routed_experts,
+                        self.config.num_experts_per_tok,
+                        h,
+                        self.config.moe_intermediate_size,
+                        MoeActivationKind::SwiGlu,
+                        epilogue,
+                    )?;
+                } else if use_fp16_tensor_moe {
+                    let tensor_scratch = self
+                        .ws
+                        .moe_tensor_scratch
+                        .as_ref()
+                        .expect("checked moe_tensor_scratch");
+                    encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_epilogue(
+                        encoder,
+                        &self.ws.router_logits,
+                        Some(&moe.e_score_correction_bias),
+                        MoeScoringKind::Sigmoid,
+                        self.config.routed_scaling_factor,
+                        self.config.norm_topk_prob,
+                        &self.ws.norm_buf,
+                        None,
+                        w13,
+                        w2,
+                        moe_ws,
+                        tensor_scratch,
+                        rows,
+                        self.config.n_routed_experts,
+                        self.config.num_experts_per_tok,
+                        h,
+                        self.config.moe_intermediate_size,
+                        MoeActivationKind::SwiGlu,
+                        epilogue,
+                    )?;
+                } else {
+                    encode_moe_route_topk(
+                        encoder,
+                        &self.ws.router_logits,
+                        Some(&moe.e_score_correction_bias),
+                        &moe_ws.topk_ids,
+                        &moe_ws.topk_weights,
+                        rows,
+                        self.config.n_routed_experts,
+                        self.config.num_experts_per_tok,
+                        MoeScoringKind::Sigmoid,
+                        self.config.routed_scaling_factor,
+                        self.config.norm_topk_prob,
+                    )?;
+                    encode_moe_bucketed_gemm_w13_with_epilogue(
+                        encoder,
+                        &self.ws.norm_buf,
+                        w13,
+                        w2,
+                        moe_ws,
+                        rows,
+                        self.config.n_routed_experts,
+                        self.config.num_experts_per_tok,
+                        h,
+                        self.config.moe_intermediate_size,
+                        MoeActivationKind::SwiGlu,
+                        epilogue,
+                    )?;
+                }
+
+                // Fallback shared expert when fast Q4G64/MXU path was ineligible.
+                if !shared_done {
+                    if let Some(ref shared) = moe.shared_experts {
+                        self.encode_dense_swiglu(
+                            encoder,
+                            shared,
+                            rows,
+                            &self.ws.norm_buf,
+                            &self.ws.shared_out,
+                        )?;
+                        encode_add(
+                            encoder,
+                            &self.ws.hidden,
+                            &self.ws.shared_out,
+                            &self.ws.hidden,
+                            rows * h,
+                        )?;
+                    }
+                }
+                Ok(fused_next_norm)
+            }
+        }
+    }
+
+    fn encode_linear_proj(
+        &self,
+        encoder: &Encoder<'_>,
+        linear: &GpuLinear2d,
+        rows: usize,
+        x: &Buffer,
+        out: &Buffer,
+    ) -> Result<(), GpuError> {
+        if let GpuLinear2d::Bf16 {
+            out_features,
+            in_features,
+            weight,
+        } = linear
+        {
+            if self.activation_format != ActivationFormat::Fp32 {
+                if rows == 1 || (rows <= 16 && *out_features < 256 && *in_features >= 256) {
+                    return encode_bf16_matmul_row_f32(
+                        encoder,
+                        rows,
+                        *out_features,
+                        *in_features,
+                        x,
+                        weight,
+                        out,
+                    );
+                }
+                if rows <= 16
+                    && in_features.is_multiple_of(32)
+                    && encoder.device().supports_bf16_bfloat_mma()
+                {
+                    return encode_bf16_matmul_bfloat_mma(
+                        encoder,
+                        rows,
+                        *out_features,
+                        *in_features,
+                        x,
+                        weight,
+                        out,
+                    );
+                }
+                if rows <= 8 {
+                    return encode_bf16_matmul_row_f32(
+                        encoder,
+                        rows,
+                        *out_features,
+                        *in_features,
+                        x,
+                        weight,
+                        out,
+                    );
+                }
+            }
+        }
+        let (out_features, in_features) = linear.shape();
+        let params = LinearParams::with_w4a8(
+            rows,
+            out_features,
+            in_features,
+            self.activation_format.uses_w4a8_prefill(),
+        );
+        encode_linear(
+            encoder,
+            params,
+            x,
+            linear.as_linear_weight(),
+            out,
+            self.ws.linear_scratch(self.activation_format),
+        )?;
+        Ok(())
+    }
+
+    fn encode_dense_swiglu(
+        &self,
+        encoder: &Encoder<'_>,
+        mlp: &MappedDenseMlpWeights,
+        rows: usize,
+        x: &Buffer,
+        out: &Buffer,
+    ) -> Result<(), GpuError> {
+        let (inter, _) = mlp.gate_proj.shape();
+        self.encode_linear_proj(encoder, &mlp.gate_proj, rows, x, &self.ws.mlp_gate)?;
+        self.encode_linear_proj(encoder, &mlp.up_proj, rows, x, &self.ws.mlp_up)?;
+        encode_swiglu_mul(
+            encoder,
+            &self.ws.mlp_gate,
+            &self.ws.mlp_up,
+            &self.ws.mlp_act,
+            rows * inter,
+        )?;
+        self.encode_linear_proj(encoder, &mlp.down_proj, rows, &self.ws.mlp_act, out)
+    }
+
+    fn encode_paged_attention(
+        &self,
+        encoder: &Encoder<'_>,
+        layer_idx: usize,
+        shape: AttentionShape,
+        q: &Buffer,
+        page_table: &Buffer,
+        out: &Buffer,
+    ) -> Result<(), GpuError> {
+        // Apple10 Metal 4 Split-KV TensorOps prefill for long cached prefixes.
+        if shape.tokens >= 2
+            && self.activation_format != ActivationFormat::Fp32
+            && encoder.supports_w4a8_mxu()
+            && uses_attention_prefill_tensor_paged_split(self.kv_layout, shape)
+        {
+            return encode_attention_prefill_tensor_paged_split(
+                encoder,
+                self.kv_layout,
+                layer_idx,
+                shape,
+                q,
+                self.kv_pool.buffer(),
+                page_table,
+                &self.ws.split_partial,
+                &self.ws.split_meta,
+                out,
+            );
+        }
+
+        // Fast Apple10 Metal 4 TensorOps prefill when eligible.
+        if shape.tokens >= 16
+            && self.activation_format != ActivationFormat::Fp32
+            && encoder.supports_w4a8_mxu()
+            && supports_attention_prefill_tensor_paged(self.kv_layout, shape)
+        {
+            return encode_attention_prefill_tensor_paged(
+                encoder,
+                self.kv_layout,
+                layer_idx,
+                shape,
+                q,
+                self.kv_pool.buffer(),
+                page_table,
+                out,
+            );
+        }
+
+        // Universal simdgroup_half8x8 prefill when eligible.
+        if shape.tokens >= 16
+            && self.activation_format != ActivationFormat::Fp32
+            && supports_attention_prefill_mma_paged(shape)
+        {
+            return encode_attention_prefill_mma_paged(
+                encoder,
+                self.kv_layout,
+                layer_idx,
+                shape,
+                q,
+                self.kv_pool.buffer(),
+                page_table,
+                out,
+            );
+        }
+
+        // Apple10+ Metal 4 single-token GQA-shared BQ=16 Split-KV attention for long decode contexts.
+        let total_kv = shape.offset + shape.tokens;
+        if shape.tokens == 1
+            && self.activation_format != ActivationFormat::Fp32
+            && encoder.supports_w4a8_mxu()
+            && uses_attention_decode_tensor_paged_split(self.kv_layout, shape)
+        {
+            return encode_attention_decode_tensor_paged_split(
+                encoder,
+                self.kv_layout,
+                layer_idx,
+                shape,
+                q,
+                self.kv_pool.buffer(),
+                page_table,
+                &self.ws.split_partial,
+                &self.ws.split_meta,
+                out,
+            );
+        }
+
+        // Split-KV online softmax for long decode contexts (non-TensorOps / FP32 fallback).
+        if shape.tokens == 1 {
+            let splits = attention_split_count(total_kv);
+            if splits > 1 {
+                let chunk = total_kv.div_ceil(splits);
+                let split_shape = AttentionSplitShape {
+                    tokens: shape.tokens,
+                    qheads: shape.qheads,
+                    kv_heads: shape.kv_heads,
+                    head_dim: shape.head_dim,
+                    offset: shape.offset,
+                    capacity: shape.capacity,
+                    scale: shape.scale,
+                    splits,
+                    chunk,
+                };
+                encode_attention_split_online_paged(
+                    encoder,
+                    self.kv_layout,
+                    layer_idx,
+                    split_shape,
+                    q,
+                    self.kv_pool.buffer(),
+                    page_table,
+                    &self.ws.split_partial,
+                    &self.ws.split_meta,
+                )?;
+                return encode_attention_combine(
+                    encoder,
+                    split_shape,
+                    &self.ws.split_partial,
+                    &self.ws.split_meta,
+                    out,
+                );
+            }
+        }
+
+        // Default causal paged attention (handles arbitrary head_dim, tokens, GQA ratio).
+        encode_attention_paged(
+            encoder,
+            self.kv_layout,
+            layer_idx,
+            shape,
+            q,
+            self.kv_pool.buffer(),
+            page_table,
+            out,
+        )
+    }
+}
+
+fn as_aligned_q4g64(linear: &GpuLinear2d) -> Option<(usize, usize, &Buffer, &Buffer, &Buffer)> {
+    match linear {
+        GpuLinear2d::Affine {
+            bits: crate::weights::QuantBits::Q4,
+            out_features,
+            in_features,
+            packed,
+            scales,
+            biases,
+        } if in_features.is_multiple_of(64)
+            && *out_features > 0
+            && packed.gpu_address().is_multiple_of(16) =>
+        {
+            Some((*out_features, *in_features, packed, scales, biases))
+        }
+        _ => None,
+    }
+}
+
+fn as_shared_q4_p4(
+    dense: &MappedDenseMlpWeights,
+    hidden_size: usize,
+    intermediate_size: usize,
+) -> Option<MoeSharedQ4Weights<'_>> {
+    match (&dense.gate_proj, &dense.up_proj, &dense.down_proj) {
+        (
+            GpuLinear2d::Affine {
+                bits: crate::weights::QuantBits::Q4,
+                out_features: go,
+                in_features: gi,
+                packed: gate_packed,
+                scales: gate_scales,
+                biases: gate_biases,
+            },
+            GpuLinear2d::Affine {
+                bits: crate::weights::QuantBits::Q4,
+                out_features: uo,
+                in_features: ui,
+                packed: up_packed,
+                scales: up_scales,
+                biases: up_biases,
+            },
+            GpuLinear2d::Affine {
+                bits: crate::weights::QuantBits::Q4,
+                out_features: do_f,
+                in_features: di,
+                packed: down_packed,
+                scales: down_scales,
+                biases: down_biases,
+            },
+        ) if *go == intermediate_size
+            && *gi == hidden_size
+            && *uo == intermediate_size
+            && *ui == hidden_size
+            && *do_f == hidden_size
+            && *di == intermediate_size =>
+        {
+            Some(MoeSharedQ4Weights {
+                gate_packed,
+                gate_scales,
+                gate_biases,
+                up_packed,
+                up_scales,
+                up_biases,
+                down_packed,
+                down_scales,
+                down_biases,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn encode_split_qgate(
+    encoder: &Encoder<'_>,
+    qg: &Buffer,
+    q: &Buffer,
+    gate: &Buffer,
+    tokens: usize,
+    heads: usize,
+    head_dim: usize,
+) -> Result<(), GpuError> {
+    let total = tokens * heads * head_dim;
+    let mut cfg = Vec::with_capacity(12);
+    cfg.extend_from_slice(&(tokens as u32).to_le_bytes());
+    cfg.extend_from_slice(&(heads as u32).to_le_bytes());
+    cfg.extend_from_slice(&(head_dim as u32).to_le_bytes());
+    encoder.bind(0, qg);
+    encoder.bind(1, q);
+    encoder.bind(2, gate);
+    encoder.set_bytes(3, &cfg);
+    encoder.dispatch(SPLIT_QGATE_KERNEL, total, 1, 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_rope_q(
+    encoder: &Encoder<'_>,
+    q_in: &Buffer,
+    q_out: &Buffer,
+    heads: usize,
+    head_dim: usize,
+    tokens: usize,
+    rotary_dim: usize,
+    offset: usize,
+    theta_base: f32,
+) -> Result<(), GpuError> {
+    let total = tokens * heads * head_dim;
+    let mut cfg = Vec::with_capacity(12);
+    cfg.extend_from_slice(&(heads as u32).to_le_bytes());
+    cfg.extend_from_slice(&(head_dim as u32).to_le_bytes());
+    cfg.extend_from_slice(&(tokens as u32).to_le_bytes());
+    let mut cfg2 = Vec::with_capacity(12);
+    cfg2.extend_from_slice(&(rotary_dim as u32).to_le_bytes());
+    cfg2.extend_from_slice(&(offset as u32).to_le_bytes());
+    cfg2.extend_from_slice(&0u32.to_le_bytes());
+    encoder.bind(0, q_in);
+    encoder.bind(1, q_out);
+    encoder.set_bytes(2, &cfg);
+    encoder.set_bytes(3, &cfg2);
+    encoder.set_bytes(4, &theta_base.to_le_bytes());
+    encoder.dispatch(ROPE_Q_KERNEL, total, 1, 1)
+}
+
+fn encode_mul_sigmoid(
+    encoder: &Encoder<'_>,
+    plain: &Buffer,
+    gate: &Buffer,
+    out: &Buffer,
+    count: usize,
+) -> Result<(), GpuError> {
+    encoder.bind(0, plain);
+    encoder.bind(1, gate);
+    encoder.bind(2, out);
+    encoder.set_bytes(3, &(count as u32).to_le_bytes());
+    encoder.dispatch(MUL_SIGMOID_KERNEL, count, 1, 1)
+}
+
+fn encode_swiglu_mul(
+    encoder: &Encoder<'_>,
+    gate: &Buffer,
+    up: &Buffer,
+    out: &Buffer,
+    count: usize,
+) -> Result<(), GpuError> {
+    encoder.bind(0, gate);
+    encoder.bind(1, up);
+    encoder.bind(2, out);
+    encoder.set_bytes(3, &(count as u32).to_le_bytes());
+    encoder.dispatch(SWIGLU_MUL_KERNEL, count, 1, 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reference::MiniCpm5Reference;
+    use crate::weights::{
+        f32_to_bf16, quantize_affine_matrix, quantize_affine_matrix_g128_f32, QuantBits,
+    };
+    use serde_json::{json, Value};
+
+    fn det_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+        let mut x = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            let u = ((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32) / ((1u32 << 24) as f32);
+            out.push((u * 2.0 - 1.0) * scale);
+        }
+        out
+    }
+
+    fn f32s_to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 2);
+        for &v in vals {
+            out.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+        }
+        out
+    }
+
+    fn f32s_to_bytes(vals: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    fn add_linear_tensors(
+        tensors: &mut Vec<(String, String, Vec<usize>, Vec<u8>)>,
+        base: &str,
+        out_f: usize,
+        in_f: usize,
+        seed: u64,
+        quant: Option<QuantBits>,
+        g128_f32: bool,
+    ) {
+        let vals = det_vec(out_f * in_f, seed, 0.25);
+        match quant {
+            Some(bits) if g128_f32 => {
+                let (p, s, b) = quantize_affine_matrix_g128_f32(bits, out_f, in_f, &vals);
+                let g64_groups = in_f / 64;
+                let g128_groups = in_f / 128;
+                tensors.push((
+                    format!("{base}.weight"),
+                    "U32".into(),
+                    vec![out_f, g64_groups * bits.packed_u32_per_group()],
+                    p,
+                ));
+                tensors.push((
+                    format!("{base}.scales"),
+                    "F32".into(),
+                    vec![out_f, g128_groups],
+                    s,
+                ));
+                tensors.push((
+                    format!("{base}.biases"),
+                    "F32".into(),
+                    vec![out_f, g128_groups],
+                    b,
+                ));
+            }
+            Some(bits) => {
+                let (p, s, b) = quantize_affine_matrix(bits, out_f, in_f, &vals);
+                let groups = in_f / 64;
+                tensors.push((
+                    format!("{base}.weight"),
+                    "U32".into(),
+                    vec![out_f, groups * bits.packed_u32_per_group()],
+                    p,
+                ));
+                tensors.push((
+                    format!("{base}.scales"),
+                    "BF16".into(),
+                    vec![out_f, groups],
+                    s,
+                ));
+                tensors.push((
+                    format!("{base}.biases"),
+                    "BF16".into(),
+                    vec![out_f, groups],
+                    b,
+                ));
+            }
+            None => {
+                tensors.push((
+                    format!("{base}.weight"),
+                    "BF16".into(),
+                    vec![out_f, in_f],
+                    f32s_to_bf16_bytes(&vals),
+                ));
+            }
+        }
+    }
+
+    fn build_synthetic_checkpoint(
+        dir: &Path,
+        quant: Option<QuantBits>,
+        unstacked_bf16_experts: bool,
+        g128_f32: bool,
+    ) -> MiniCpm5Config {
+        let hidden = 128usize;
+        let inter = 256usize;
+        let moe_inter = 128usize;
+        let num_layers = 2usize; // Layer 0 dense + Layer 1 MoE
+        let num_q = 16usize; // 16:1 GQA ratio (matches MiniCPM5's 32:2 ratio!)
+        let num_kv = 1usize;
+        let head_dim = 128usize;
+        let vocab = 64usize;
+        let n_experts = 8usize;
+        let top_k = 4usize;
+
+        let mut cfg_doc = json!({
+            "architectures": ["MiniCPM5MoEForCausalLM"],
+            "model_type": "minicpm5_moe",
+            "bos_token_id": 0,
+            "eos_token_id": [1, 63],
+            "pad_token_id": 1,
+            "hidden_act": "silu",
+            "hidden_size": hidden,
+            "intermediate_size": inter,
+            "moe_intermediate_size": moe_inter,
+            "num_hidden_layers": num_layers,
+            "num_attention_heads": num_q,
+            "num_key_value_heads": num_kv,
+            "head_dim": head_dim,
+            "max_position_embeddings": 4096,
+            "vocab_size": vocab,
+            "n_routed_experts": n_experts,
+            "n_shared_experts": 1,
+            "num_experts_per_tok": top_k,
+            "first_k_dense_replace": 1,
+            "routed_scaling_factor": 3.66,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 5000000.0,
+            "use_gated_attention": true,
+            "tie_word_embeddings": false,
+            "norm_topk_prob": true
+        });
+        if let Some(bits) = quant {
+            cfg_doc["quantization"] = json!({
+                "bits": bits.bits(),
+                "group_size": if g128_f32 { 128 } else { 64 },
+                "mode": "affine",
+                "model.embed_tokens": false,
+                "lm_head": false
+            });
+        }
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::to_vec_pretty(&cfg_doc).unwrap(),
+        )
+        .unwrap();
+
+        let mut tensors: Vec<(String, String, Vec<usize>, Vec<u8>)> = Vec::new();
+        let mut seed = 100u64;
+        let mut next_seed = || {
+            seed += 17;
+            seed
+        };
+
+        // Embed & final norm & lm_head (BF16).
+        add_linear_tensors(
+            &mut tensors,
+            "model.embed_tokens",
+            vocab,
+            hidden,
+            next_seed(),
+            None,
+            false,
+        );
+        let norm_ones: Vec<f32> = (0..hidden)
+            .map(|i| 0.9 + 0.2 * ((i as f32) / hidden as f32))
+            .collect();
+        tensors.push((
+            "model.norm.weight".into(),
+            "BF16".into(),
+            vec![hidden],
+            f32s_to_bf16_bytes(&norm_ones),
+        ));
+        add_linear_tensors(
+            &mut tensors,
+            "lm_head",
+            vocab,
+            hidden,
+            next_seed(),
+            None,
+            false,
+        );
+
+        for l in 0..num_layers {
+            let lp = format!("model.layers.{l}");
+            let in_norm: Vec<f32> = (0..hidden)
+                .map(|i| 0.95 + 0.1 * ((i % 7) as f32 / 7.0))
+                .collect();
+            let post_norm: Vec<f32> = (0..hidden)
+                .map(|i| 0.9 + 0.15 * ((i % 5) as f32 / 5.0))
+                .collect();
+            tensors.push((
+                format!("{lp}.input_layernorm.weight"),
+                "BF16".into(),
+                vec![hidden],
+                f32s_to_bf16_bytes(&in_norm),
+            ));
+            tensors.push((
+                format!("{lp}.post_attention_layernorm.weight"),
+                "BF16".into(),
+                vec![hidden],
+                f32s_to_bf16_bytes(&post_norm),
+            ));
+
+            add_linear_tensors(
+                &mut tensors,
+                &format!("{lp}.self_attn.q_proj"),
+                num_q * head_dim * 2,
+                hidden,
+                next_seed(),
+                quant,
+                g128_f32,
+            );
+            add_linear_tensors(
+                &mut tensors,
+                &format!("{lp}.self_attn.k_proj"),
+                num_kv * head_dim,
+                hidden,
+                next_seed(),
+                quant,
+                g128_f32,
+            );
+            add_linear_tensors(
+                &mut tensors,
+                &format!("{lp}.self_attn.v_proj"),
+                num_kv * head_dim,
+                hidden,
+                next_seed(),
+                quant,
+                g128_f32,
+            );
+            add_linear_tensors(
+                &mut tensors,
+                &format!("{lp}.self_attn.o_proj"),
+                hidden,
+                num_q * head_dim,
+                next_seed(),
+                quant,
+                g128_f32,
+            );
+
+            if l == 0 {
+                add_linear_tensors(
+                    &mut tensors,
+                    &format!("{lp}.mlp.gate_proj"),
+                    inter,
+                    hidden,
+                    next_seed(),
+                    quant,
+                    g128_f32,
+                );
+                add_linear_tensors(
+                    &mut tensors,
+                    &format!("{lp}.mlp.up_proj"),
+                    inter,
+                    hidden,
+                    next_seed(),
+                    quant,
+                    g128_f32,
+                );
+                add_linear_tensors(
+                    &mut tensors,
+                    &format!("{lp}.mlp.down_proj"),
+                    hidden,
+                    inter,
+                    next_seed(),
+                    quant,
+                    g128_f32,
+                );
+            } else {
+                add_linear_tensors(
+                    &mut tensors,
+                    &format!("{lp}.mlp.gate"),
+                    n_experts,
+                    hidden,
+                    next_seed(),
+                    None,
+                    false,
+                );
+                let bias: Vec<f32> = (0..n_experts)
+                    .map(|eid| ((eid as f32) - (n_experts as f32) * 0.5) * 0.18)
+                    .collect();
+                tensors.push((
+                    format!("{lp}.mlp.gate.e_score_correction_bias"),
+                    "F32".into(),
+                    vec![n_experts],
+                    f32s_to_bytes(&bias),
+                ));
+
+                // Shared expert.
+                add_linear_tensors(
+                    &mut tensors,
+                    &format!("{lp}.mlp.shared_experts.gate_proj"),
+                    moe_inter,
+                    hidden,
+                    next_seed(),
+                    quant,
+                    g128_f32,
+                );
+                add_linear_tensors(
+                    &mut tensors,
+                    &format!("{lp}.mlp.shared_experts.up_proj"),
+                    moe_inter,
+                    hidden,
+                    next_seed(),
+                    quant,
+                    g128_f32,
+                );
+                add_linear_tensors(
+                    &mut tensors,
+                    &format!("{lp}.mlp.shared_experts.down_proj"),
+                    hidden,
+                    moe_inter,
+                    next_seed(),
+                    quant,
+                    g128_f32,
+                );
+
+                // Routed experts: stacked or unstacked BF16.
+                for (proj, out_f, in_f) in [
+                    ("gate_proj", moe_inter, hidden),
+                    ("up_proj", moe_inter, hidden),
+                    ("down_proj", hidden, moe_inter),
+                ] {
+                    if unstacked_bf16_experts {
+                        for eid in 0..n_experts {
+                            let vals = det_vec(out_f * in_f, next_seed(), 0.2);
+                            tensors.push((
+                                format!("{lp}.mlp.experts.{eid}.{proj}.weight"),
+                                "BF16".into(),
+                                vec![out_f, in_f],
+                                f32s_to_bf16_bytes(&vals),
+                            ));
+                        }
+                    } else {
+                        let vals = det_vec(n_experts * out_f * in_f, next_seed(), 0.2);
+                        let base = format!("{lp}.mlp.switch_mlp.{proj}");
+                        match quant {
+                            Some(bits) if g128_f32 => {
+                                let (p, s, b) = quantize_affine_matrix_g128_f32(
+                                    bits,
+                                    n_experts * out_f,
+                                    in_f,
+                                    &vals,
+                                );
+                                let g64_groups = in_f / 64;
+                                let g128_groups = in_f / 128;
+                                tensors.push((
+                                    format!("{base}.weight"),
+                                    "U32".into(),
+                                    vec![
+                                        n_experts,
+                                        out_f,
+                                        g64_groups * bits.packed_u32_per_group(),
+                                    ],
+                                    p,
+                                ));
+                                tensors.push((
+                                    format!("{base}.scales"),
+                                    "F32".into(),
+                                    vec![n_experts, out_f, g128_groups],
+                                    s,
+                                ));
+                                tensors.push((
+                                    format!("{base}.biases"),
+                                    "F32".into(),
+                                    vec![n_experts, out_f, g128_groups],
+                                    b,
+                                ));
+                            }
+                            Some(bits) => {
+                                let (p, s, b) =
+                                    quantize_affine_matrix(bits, n_experts * out_f, in_f, &vals);
+                                let groups = in_f / 64;
+                                tensors.push((
+                                    format!("{base}.weight"),
+                                    "U32".into(),
+                                    vec![n_experts, out_f, groups * bits.packed_u32_per_group()],
+                                    p,
+                                ));
+                                tensors.push((
+                                    format!("{base}.scales"),
+                                    "BF16".into(),
+                                    vec![n_experts, out_f, groups],
+                                    s,
+                                ));
+                                tensors.push((
+                                    format!("{base}.biases"),
+                                    "BF16".into(),
+                                    vec![n_experts, out_f, groups],
+                                    b,
+                                ));
+                            }
+                            None => {
+                                tensors.push((
+                                    format!("{base}.weight"),
+                                    "BF16".into(),
+                                    vec![n_experts, out_f, in_f],
+                                    f32s_to_bf16_bytes(&vals),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Write single safetensors file with 64-byte alignment.
+        let mut header = serde_json::Map::new();
+        let mut body = Vec::new();
+        for (name, dtype, shape, data) in tensors {
+            let pad = (64 - (body.len() % 64)) % 64;
+            body.resize(body.len() + pad, 0);
+            let start = body.len();
+            body.extend_from_slice(&data);
+            let end = body.len();
+            header.insert(
+                name,
+                json!({"dtype": dtype, "shape": shape, "data_offsets": [start, end]}),
+            );
+        }
+        let mut header_bytes = serde_json::to_vec(&Value::Object(header)).unwrap();
+        while !(8 + header_bytes.len()).is_multiple_of(64) {
+            header_bytes.push(b' ');
+        }
+        let mut file_bytes = Vec::with_capacity(8 + header_bytes.len() + body.len());
+        file_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        file_bytes.extend_from_slice(&header_bytes);
+        file_bytes.extend_from_slice(&body);
+        std::fs::write(dir.join("model.safetensors"), file_bytes).unwrap();
+
+        MiniCpm5Config::from_json(&cfg_doc).unwrap()
+    }
+
+    #[cfg(feature = "device-tests")]
+    fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            dot += f64::from(x) * f64::from(y);
+            na += f64::from(x) * f64::from(x);
+            nb += f64::from(y) * f64::from(y);
+        }
+        dot / (na.sqrt() * nb.sqrt()).max(1e-30)
+    }
+
+    #[cfg(feature = "device-tests")]
+    fn argmax(vals: &[f32]) -> u32 {
+        vals.iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(i, _)| i as u32)
+            .unwrap()
+    }
+
+    #[test]
+    fn cpu_reference_loads_stacked_q4_and_unstacked_bf16_deterministically() {
+        let dir_q4 = tempfile::tempdir().unwrap();
+        let cfg_q4 = build_synthetic_checkpoint(dir_q4.path(), Some(QuantBits::Q4), false, false);
+        let w_q4 = MiniCpm5Weights::open(dir_q4.path(), cfg_q4).unwrap();
+        assert!(w_q4.non_expert_weight_bytes > 0);
+        assert!(w_q4.routed_expert_weight_bytes > 0);
+        let ref_q4 = MiniCpm5Reference::from_weights(&w_q4).unwrap();
+        let mut sess = ref_q4.new_session();
+        let logits_prefill = ref_q4.forward(&mut sess, &[0, 5, 11, 23]);
+        assert_eq!(logits_prefill.len(), 4 * 64);
+        assert!(logits_prefill.iter().all(|v| v.is_finite()));
+
+        // Verify incremental step-by-step decode matches batched prefill on CPU reference.
+        let mut sess_step = ref_q4.new_session();
+        let mut step_last = Vec::new();
+        for &tok in &[0u32, 5, 11, 23] {
+            step_last = ref_q4.forward(&mut sess_step, &[tok]);
+        }
+        let max_diff = logits_prefill[3 * 64..]
+            .iter()
+            .zip(step_last.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff <= 1e-5, "CPU prefill vs step diff {max_diff}");
+
+        // Verify unstacked BF16 experts load cleanly too.
+        let dir_bf = tempfile::tempdir().unwrap();
+        let cfg_bf = build_synthetic_checkpoint(dir_bf.path(), None, true, false);
+        let w_bf = MiniCpm5Weights::open(dir_bf.path(), cfg_bf).unwrap();
+        let ref_bf = MiniCpm5Reference::from_weights(&w_bf).unwrap();
+        let mut sess_bf = ref_bf.new_session();
+        let out_bf = ref_bf.forward(&mut sess_bf, &[0, 3, 7]);
+        assert!(out_bf.iter().all(|v| v.is_finite()));
+
+        // Verify Q4G128 + F32 scales/biases (official MLX checkpoint layout) loads cleanly.
+        let dir_g128 = tempfile::tempdir().unwrap();
+        let cfg_g128 =
+            build_synthetic_checkpoint(dir_g128.path(), Some(QuantBits::Q4), false, true);
+        let w_g128 = MiniCpm5Weights::open(dir_g128.path(), cfg_g128).unwrap();
+        let ref_g128 = MiniCpm5Reference::from_weights(&w_g128).unwrap();
+        let mut sess_g128 = ref_g128.new_session();
+        let out_g128 = ref_g128.forward(&mut sess_g128, &[0, 3, 7]);
+        assert!(out_g128.iter().all(|v| v.is_finite()));
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn gpu_parity_against_cpu_reference_q4_bf16_prefill_decode_and_prefix_cache() {
+        for (label, quant, unstacked, g128_f32) in [
+            ("Q4G64_stacked", Some(QuantBits::Q4), false, false),
+            ("Q8G64_stacked", Some(QuantBits::Q8), false, false),
+            ("BF16_unstacked", None, true, false),
+            ("Q4G128_F32_expanded", Some(QuantBits::Q4), false, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = build_synthetic_checkpoint(dir.path(), quant, unstacked, g128_f32);
+            let weights = MiniCpm5Weights::open(dir.path(), cfg).unwrap();
+            let cpu_ref = MiniCpm5Reference::from_weights(&weights).unwrap();
+
+            let opts_fp32 = MiniCpm5OpenOptions {
+                max_context_tokens: 256,
+                max_batch_tokens: 64,
+                max_lanes: 2,
+                kv: MiniCpm5KvConfig {
+                    format: KvFormat::Fp32,
+                    page_size: 32,
+                    capacity_pages: Some(32),
+                },
+                activation_format: ActivationFormat::Fp32,
+            };
+            let mut gpu_fp32 = MiniCpm5Model::from_weights(&weights, opts_fp32).unwrap();
+            let mut cpu_m1 = cpu_ref.new_session();
+            let mut gpu_m1 = gpu_fp32.new_session();
+            for step_tok in [3u32, 10, 17, 24] {
+                let c = cpu_ref.forward(&mut cpu_m1, &[step_tok]);
+                let g = gpu_fp32
+                    .forward(&mut gpu_m1, &[step_tok], MiniCpm5LogitMode::LastRow)
+                    .unwrap();
+                let m1_cos = cosine_sim(&c, &g);
+                let m1_mag = c.iter().map(|v| v.abs()).fold(1e-6f32, f32::max);
+                let m1_abs = c
+                    .iter()
+                    .zip(g.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                let (cos_floor, rel_ceil) = if g128_f32 {
+                    // Exact native F32 scales/biases vs loader-side F32->BF16 cast (~0.39% BF16 ULP/layer).
+                    (0.9995, 3e-2)
+                } else {
+                    (0.99999, 2e-3)
+                };
+                assert!(
+                    m1_cos >= cos_floor && (m1_abs / m1_mag) <= rel_ceil,
+                    "{label} M=1 FP32-KV exact parity failed on tok {step_tok}: cos={m1_cos:.8}, max_abs={m1_abs:.6}, max_mag={m1_mag:.4}"
+                );
+                assert_eq!(argmax(&c), argmax(&g), "{label} M=1 argmax mismatch");
+            }
+
+            // Verify batched prefill (M=36) on FP32 KV first (proves exact routing/MoE/RoPE/GQA math).
+            let prompt: Vec<u32> = (0..36).map(|i| ((i * 7 + 3) % 60) as u32).collect();
+            let mut cpu_sess = cpu_ref.new_session();
+            let cpu_all = cpu_ref.forward(&mut cpu_sess, &prompt);
+            let cpu_last = &cpu_all[(prompt.len() - 1) * 64..];
+
+            let mut gpu_fp32_prefill_sess = gpu_fp32.new_session();
+            let gpu_fp32_last = gpu_fp32
+                .forward(
+                    &mut gpu_fp32_prefill_sess,
+                    &prompt,
+                    MiniCpm5LogitMode::LastRow,
+                )
+                .unwrap();
+            let fp32_prefill_cos = cosine_sim(cpu_last, &gpu_fp32_last);
+            let fp32_prefill_abs = cpu_last
+                .iter()
+                .zip(gpu_fp32_last.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let prefill_fp32_floor = if g128_f32 { 0.999 } else { 0.9995 };
+            assert!(
+                fp32_prefill_cos >= prefill_fp32_floor,
+                "{label} M=36 FP32-KV prefill mismatch: cos={fp32_prefill_cos:.6}, max_abs={fp32_prefill_abs:.6}"
+            );
+            assert_eq!(
+                argmax(cpu_last),
+                argmax(&gpu_fp32_last),
+                "{label} M=36 FP32-KV prefill greedy argmax mismatch"
+            );
+
+            let opts = MiniCpm5OpenOptions {
+                max_context_tokens: 256,
+                max_batch_tokens: 64,
+                max_lanes: 2,
+                kv: MiniCpm5KvConfig {
+                    format: KvFormat::Bf16,
+                    page_size: 32,
+                    capacity_pages: Some(32),
+                },
+                activation_format: ActivationFormat::Bf16,
+            };
+            let mut gpu_model = MiniCpm5Model::from_weights(&weights, opts).unwrap();
+
+            // 1. Batched prefill (36 tokens > 32 page_size AND > 16 MoE GEMM cutoff!)
+            //    exercises Layer 0 dense, Layer 1 MoE bucketed GEMM/TensorOps, GQA 16:1
+            //    paged prefill attention (INT8 QK^T + BF16 V on Apple10), gated attention, and RoPE.
+            let mut gpu_sess = gpu_model.new_session();
+            let gpu_last = gpu_model
+                .forward(&mut gpu_sess, &prompt, MiniCpm5LogitMode::LastRow)
+                .unwrap();
+
+            let cos = cosine_sim(cpu_last, &gpu_last);
+            let max_mag = cpu_last.iter().map(|v| v.abs()).fold(1e-6f32, f32::max);
+            let max_abs = cpu_last
+                .iter()
+                .zip(gpu_last.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let max_rel = max_abs / max_mag;
+            let bf16_floor = if g128_f32 { 0.998 } else { 0.999 };
+            assert!(
+                cos >= bf16_floor && max_rel <= 0.08,
+                "{label} prefill mismatch vs FP64 CPU reference: cos={cos:.6}, max_abs={max_abs:.6}, max_mag={max_mag:.4}, max_rel={max_rel:.6}"
+            );
+
+            // 2. Multi-step M=1 decode (4 tokens) exercising Indirect MoE GEMV + paged KV decode.
+            let mut next_tok = argmax(&gpu_fp32_last);
+            for step in 0..4 {
+                let cpu_step = cpu_ref.forward(&mut cpu_sess, &[next_tok]);
+                let gpu_step = gpu_model
+                    .forward(&mut gpu_sess, &[next_tok], MiniCpm5LogitMode::LastRow)
+                    .unwrap();
+                let step_cos = cosine_sim(&cpu_step, &gpu_step);
+                let step_mag = cpu_step.iter().map(|v| v.abs()).fold(1e-6f32, f32::max);
+                let step_max = cpu_step
+                    .iter()
+                    .zip(gpu_step.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                let fp32_step = gpu_fp32
+                    .forward(
+                        &mut gpu_fp32_prefill_sess,
+                        &[next_tok],
+                        MiniCpm5LogitMode::LastRow,
+                    )
+                    .unwrap();
+                let fp32_step_cos = cosine_sim(&cpu_step, &fp32_step);
+                let step_fp32_floor = if g128_f32 { 0.999 } else { 0.9999 };
+                assert!(
+                    fp32_step_cos >= step_fp32_floor,
+                    "{label} FP32-KV decode step {step} mismatch: cos={fp32_step_cos:.6}"
+                );
+                assert_eq!(
+                    argmax(&cpu_step),
+                    argmax(&fp32_step),
+                    "{label} FP32-KV decode step {step} greedy argmax mismatch"
+                );
+                assert!(
+                    step_cos >= bf16_floor && (step_max / step_mag) <= 0.08,
+                    "{label} BF16-KV decode step {step} mismatch: cos={step_cos:.6}, max_abs={step_max:.6}, rel={:.6} (fp32_cos={fp32_step_cos:.6})",
+                    step_max / step_mag
+                );
+                next_tok = argmax(&fp32_step);
+            }
+
+            // 3. KV prefix-cache reuse parity: capture the first full 32-token page from
+            //    `gpu_fp32_prefill_sess` (FP32-KV) and `gpu_sess` (BF16-KV), replay the
+            //    remaining 4 prompt tokens in fresh sessions, and verify parity with cold prefill.
+            let ckpt_fp32 = gpu_fp32_prefill_sess.capture_full_pages();
+            assert_eq!(ckpt_fp32.token_count, 32);
+            let mut cached_fp32 = gpu_fp32.new_session();
+            cached_fp32.restore_from_checkpoint(&ckpt_fp32);
+            let cached_fp32_last = gpu_fp32
+                .forward(&mut cached_fp32, &prompt[32..], MiniCpm5LogitMode::LastRow)
+                .unwrap();
+            let fp32_cache_cos = cosine_sim(cpu_last, &cached_fp32_last);
+            let cache_fp32_floor = if g128_f32 { 0.999 } else { 0.9999 };
+            assert!(
+                fp32_cache_cos >= cache_fp32_floor,
+                "{label} FP32-KV prefix-cache replay drifted from CPU reference: cos={fp32_cache_cos:.6}"
+            );
+            assert_eq!(
+                argmax(cpu_last),
+                argmax(&cached_fp32_last),
+                "{label} FP32-KV prefix-cache replay greedy argmax mismatch"
+            );
+
+            let ckpt = gpu_sess.capture_full_pages();
+            assert_eq!(ckpt.token_count, 32);
+            let mut cached_sess = gpu_model.new_session();
+            cached_sess.restore_from_checkpoint(&ckpt);
+            let cached_last = gpu_model
+                .forward(&mut cached_sess, &prompt[32..], MiniCpm5LogitMode::LastRow)
+                .unwrap();
+            let cache_vs_cpu_cos = cosine_sim(cpu_last, &cached_last);
+            let cache_vs_gpu_cos = cosine_sim(&gpu_last, &cached_last);
+            assert!(
+                cache_vs_cpu_cos >= bf16_floor && cache_vs_gpu_cos >= bf16_floor,
+                "{label} BF16-KV prefix-cache replay drifted: cos_vs_cpu={cache_vs_cpu_cos:.6}, cos_vs_cold={cache_vs_gpu_cos:.6}"
+            );
+        }
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn gpu_multilane_batched_decode_prefill_int8_kv_and_w4a8_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = build_synthetic_checkpoint(dir.path(), Some(QuantBits::Q4), false, false);
+        let weights = MiniCpm5Weights::open(dir.path(), cfg).unwrap();
+        let cpu_ref = MiniCpm5Reference::from_weights(&weights).unwrap();
+        let vocab = weights.config.vocab_size;
+
+        // Distinct prompts with different lengths crossing page_size=32 boundaries so
+        // lanes have heterogeneous KV offsets and page counts during batched decode.
+        let all_prompts: [Vec<u32>; 4] = [
+            (0..36).map(|i| ((i * 5 + 1) % 60) as u32).collect(),
+            (0..19).map(|i| ((i * 7 + 3) % 60) as u32).collect(),
+            (0..41).map(|i| ((i * 11 + 2) % 60) as u32).collect(),
+            (0..11).map(|i| ((i * 13 + 4) % 60) as u32).collect(),
+        ];
+
+        for (kv_format, act_format, cos_floor, require_exact_argmax) in [
+            (KvFormat::Fp32, ActivationFormat::Fp32, 0.9999, true),
+            (KvFormat::Bf16, ActivationFormat::Bf16, 0.999, false),
+            (KvFormat::Int8, ActivationFormat::Bf16, 0.995, false),
+            (KvFormat::Bf16, ActivationFormat::Auto, 0.990, false),
+            (KvFormat::Int8, ActivationFormat::Int8, 0.985, false),
+        ] {
+            let opts = MiniCpm5OpenOptions {
+                max_context_tokens: 256,
+                max_batch_tokens: 128,
+                max_lanes: 4,
+                kv: MiniCpm5KvConfig {
+                    format: kv_format,
+                    page_size: 32,
+                    capacity_pages: Some(64),
+                },
+                activation_format: act_format,
+            };
+            let mut gpu = MiniCpm5Model::from_weights(&weights, opts).unwrap();
+            assert_eq!(gpu.kv_format(), kv_format);
+            assert_eq!(gpu.activation_format(), act_format);
+
+            for concurrency in [2usize, 4usize] {
+                let mut cpu_sessions: Vec<_> =
+                    (0..concurrency).map(|_| cpu_ref.new_session()).collect();
+                let mut gpu_sessions: Vec<_> =
+                    (0..concurrency).map(|_| gpu.new_session()).collect();
+
+                // 1. Batched variable-length prefill across `concurrency` lanes
+                //    (total rows = 55 for c=2, 107 for c=4, exercising W4A8 linear + W4A8 MoE
+                //    when act_format is Auto/Int8, and exact BF16/FP32 otherwise).
+                let cpu_prefill_last: Vec<Vec<f32>> = (0..concurrency)
+                    .map(|i| {
+                        let p = &all_prompts[i];
+                        let all = cpu_ref.forward(&mut cpu_sessions[i], p);
+                        all[(p.len() - 1) * vocab..].to_vec()
+                    })
+                    .collect();
+
+                let gpu_prefill_res = {
+                    let mut lane_specs: Vec<(&mut MiniCpm5Session, &[u32], bool)> = gpu_sessions
+                        .iter_mut()
+                        .enumerate()
+                        .map(|(i, s)| (s, all_prompts[i].as_slice(), true))
+                        .collect();
+                    gpu.forward_prefill_batch(&mut lane_specs).unwrap()
+                };
+
+                let mut next_tokens = Vec::with_capacity(concurrency);
+                for i in 0..concurrency {
+                    let g_logits = gpu_prefill_res[i].as_ref().expect("lane logits");
+                    let cos = cosine_sim(&cpu_prefill_last[i], g_logits);
+                    assert!(
+                        cos >= cos_floor,
+                        "c={concurrency} kv={kv_format:?} act={act_format:?} lane {i} prefill cos={cos:.6} < {cos_floor}"
+                    );
+                    if require_exact_argmax {
+                        assert_eq!(
+                            argmax(&cpu_prefill_last[i]),
+                            argmax(g_logits),
+                            "c={concurrency} kv={kv_format:?} act={act_format:?} lane {i} prefill argmax mismatch"
+                        );
+                    }
+                    assert_eq!(gpu_sessions[i].seq_len(), all_prompts[i].len());
+                    next_tokens.push(argmax(&cpu_prefill_last[i]));
+                }
+
+                // 2. 4 rounds of batched decode (`forward_decode_batch`) across all `concurrency`
+                //    lanes simultaneously, verifying each lane matches single-sequence CPU reference.
+                for step in 0..4 {
+                    let cpu_step_logits: Vec<Vec<f32>> = (0..concurrency)
+                        .map(|i| cpu_ref.forward(&mut cpu_sessions[i], &[next_tokens[i]]))
+                        .collect();
+                    let gpu_step_flat = {
+                        let mut lane_inputs: Vec<(&mut MiniCpm5Session, u32)> = gpu_sessions
+                            .iter_mut()
+                            .enumerate()
+                            .map(|(i, s)| (s, next_tokens[i]))
+                            .collect();
+                        gpu.forward_decode_batch(&mut lane_inputs).unwrap()
+                    };
+                    assert_eq!(gpu_step_flat.len(), concurrency * vocab);
+
+                    for i in 0..concurrency {
+                        let g_row = &gpu_step_flat[i * vocab..(i + 1) * vocab];
+                        let cos = cosine_sim(&cpu_step_logits[i], g_row);
+                        assert!(
+                            cos >= cos_floor,
+                            "c={concurrency} kv={kv_format:?} act={act_format:?} step {step} lane {i} decode cos={cos:.6} < {cos_floor}"
+                        );
+                        if require_exact_argmax {
+                            assert_eq!(
+                                argmax(&cpu_step_logits[i]),
+                                argmax(g_row),
+                                "c={concurrency} kv={kv_format:?} act={act_format:?} step {step} lane {i} decode argmax mismatch"
+                            );
+                        }
+                        next_tokens[i] = argmax(&cpu_step_logits[i]);
+                    }
+                }
+            }
+        }
+    }
+}
