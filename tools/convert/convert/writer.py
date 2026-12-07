@@ -1,21 +1,15 @@
-"""One output shard per source shard, written with the CF-6 layout.
+"""One output shard per source shard, written with pure MLX 64B-header-aligned layout.
 
 The writer reads a source shard with the installed standard reader, keeps
 every real tensor's name, dtype, shape and bytes exactly as read, and
-writes one output file holding the layout `layout.py` planned. It does not
-merge source shards, does not re-box a tensor, and does not quantize: the
-quantized form is the work of the spike task, and the manifest only says
-which keys take part.
+writes one output file holding the layout `layout.py` planned.
 
-Every padding run is a header entry. The data region is therefore tiled
-exactly once, and a reader that reports every key reports the padding keys
-alongside the real ones. Consumers filter by the reserved prefix after
-checking that an entry really is padding.
-
-Output order is the ascending key order of the source shard, so the layout
-is a deterministic function of the source key set rather than of any
-ordering choice. Padding sequence numbers are per file and follow that
-order.
+No virtual `__genie_align_*` tensor entries are emitted; instead, the JSON
+header is padded with trailing ASCII spaces so `data_start % 64 == 0`, and
+multi-dimensional aligned weight tensors are ordered ahead of small 1D /
+non-16B-multiple tail tensors so GPU weights stay 16B/64B-aligned while
+remaining 100% strict-load compatible with `genie`, `mlx-lm`, `mlx-vlm`,
+`omlx`, and `splash`.
 
 The output carries no timestamp, host name, user name, absolute source
 path or run identifier. Expected failures are `WriteError` and its

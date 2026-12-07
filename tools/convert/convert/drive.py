@@ -51,6 +51,7 @@ from .index import (
     EmittedTensor,
     ShardRecord,
     build_index,
+    build_safetensors_index,
     output_name,
     precision_suffix,
 )
@@ -58,13 +59,20 @@ from .layout import ShardLayout, TensorSpec, check_layout, plan_layout
 from .manifest import (
     MANIFEST_PATH,
     Manifest,
-    default_manifest_path_for_config,
     load as load_manifest,
     manifest_for_text_only,
     manifest_with_mtp,
     module_base_name,
     resolve_precision_plan,
     validate_against_keys,
+)
+from .models import resolve_model_adapter, text_config_of
+from .models.minicpm5 import StackedExpertSpec
+from .models.qwen3_5 import RUNTIME_FILES
+from .models.qwen4 import (
+    VirtualTensorSpec,
+    fold_one_payload,
+    iter_virtual_row_blocks,
 )
 from .nvfp4 import (
     FP8_SCALE_DTYPES,
@@ -75,13 +83,7 @@ from .nvfp4 import (
     dequantize_nvfp4_to_bf16,
     resolve_nvfp4_companion_keys,
 )
-from .profile import (
-    build_profile,
-    is_inkling2_config,
-    is_text_only_config,
-    load_config,
-    text_config_of,
-)
+from .profile import build_profile, load_config
 from .quantize import (
     BF16_ITEM_BYTES,
     packed_row_bytes,
@@ -115,12 +117,14 @@ from .speculator import (
     validate_speculator_dir,
 )
 from .upload import (
+    UploadError,
     default_commit_message,
     ensure_model_card,
     extract_source_license,
     redact_token,
     resolve_hf_token,
     upload_model_dir,
+    validate_collection_slug,
     validate_repo_id,
 )
 
@@ -130,47 +134,6 @@ INDEX_NAME = "index.json"
 PROFILE_NAME = "profile.json"
 CONVERTER_NAME = "genie-convert"
 CONVERTER_VERSION = "0.2.0"
-
-# The runtime files the engine needs beside VLM weights.
-RUNTIME_FILES = (
-    "config.json",
-    "generation_config.json",
-    "tokenizer.json",
-    "tokenizer_config.json",
-    "chat_template.jinja",
-    "preprocessor_config.json",
-    "video_preprocessor_config.json",
-)
-
-# Core runtime files required for text-only Qwen3_5ForCausalLM checkpoints.
-TEXT_ONLY_REQUIRED_RUNTIME_FILES = (
-    "config.json",
-    "generation_config.json",
-    "tokenizer.json",
-    "tokenizer_config.json",
-)
-TEXT_ONLY_OPTIONAL_RUNTIME_FILES = (
-    "chat_template.jinja",
-    "preprocessor_config.json",
-    "video_preprocessor_config.json",
-)
-
-# Runtime files for `inkling2_loop` checkpoints (config required; tokenizer/vision files optional).
-INKLING2_REQUIRED_RUNTIME_FILES = ("config.json",)
-INKLING2_OPTIONAL_RUNTIME_FILES = (
-    "generation_config.json",
-    "tokenizer.json",
-    "tokenizer_config.json",
-    "chat_template.jinja",
-    "preprocessor_config.json",
-    "processor_config.json",
-    "video_preprocessor_config.json",
-    "special_tokens_map.json",
-    "added_tokens.json",
-    "tokenizer.model",
-    "vocab.json",
-    "merges.txt",
-)
 
 SUPPORTED_METHODS = ("rtn", "awq")
 
@@ -387,6 +350,8 @@ def plan_shard(
     nvfp4_sources: dict[str, Nvfp4SourceSpec] | None = None,
     source_specs: dict[str, SourceTensorSpec] | None = None,
     bf16_promoted_keys: set[str] | frozenset[str] | None = None,
+    stacked_experts: dict[str, StackedExpertSpec] | None = None,
+    virtual_tensors: dict[str, VirtualTensorSpec] | None = None,
 ) -> tuple[tuple[ShardPlanEntry, ...], tuple[EmittedTensor, ...]]:
     """Derive the ordered emit plan and the emitted-tensor records."""
     quantized = set(classification.quantized)
@@ -398,21 +363,38 @@ def plan_shard(
 
     header_keys = {entry.name for entry in header.entries}
     owned = set(shard_keys)
-    missing = sorted(owned - header_keys)
+    stacked_keys = set(stacked_experts) if stacked_experts is not None else set()
+    virtual_keys = set(virtual_tensors) if virtual_tensors is not None else set()
+    missing = sorted(owned - header_keys - stacked_keys - virtual_keys)
     if missing:
         raise DriveError(
             f"key '{missing[0]}' is owned by this shard but absent from its header"
         )
-    extra = sorted(header_keys - owned)
-    if extra:
-        raise DriveError(
-            f"header key '{extra[0]}' is not in the source index weight_map"
-        )
+    if stacked_experts is None and virtual_tensors is None:
+        extra = sorted(header_keys - owned)
+        if extra:
+            raise DriveError(
+                f"header key '{extra[0]}' is not in the source index weight_map"
+            )
 
     plan: list[ShardPlanEntry] = []
     emitted: list[EmittedTensor] = []
     for key in sorted(shard_keys):
-        entry = header.entry(key)
+        if virtual_tensors is not None and key in virtual_tensors:
+            vt = virtual_tensors[key]
+            entry_dtype = vt.dtype
+            entry_shape = vt.shape
+            entry_nbytes = vt.nbytes
+        elif stacked_experts is not None and key in stacked_experts:
+            st = stacked_experts[key]
+            entry_dtype = st.dtype
+            entry_shape = st.shape
+            entry_nbytes = st.nbytes
+        else:
+            entry = header.entry(key)
+            entry_dtype = entry.dtype
+            entry_shape = entry.shape
+            entry_nbytes = entry.nbytes
         if key in excluded:
             continue
         if key in quantized:
@@ -423,13 +405,23 @@ def plan_shard(
             )
             src_spec = source_specs.get(key) if source_specs is not None else None
             src_fmt = src_spec.format if src_spec is not None else None
+            if src_fmt is None and (
+                (stacked_experts is not None and key in stacked_experts)
+                or (virtual_tensors is not None and key in virtual_tensors)
+            ):
+                if entry_dtype == "F32":
+                    src_fmt = "f32"
+                elif entry_dtype == "F16":
+                    src_fmt = "f16"
+                else:
+                    src_fmt = "bf16"
             is_nvfp4 = (
                 nvfp4_sources is not None and key in nvfp4_sources
             ) or src_fmt == "nvfp4"
             specs = quantized_specs(
                 key,
-                entry.dtype,
-                entry.shape,
+                entry_dtype,
+                entry_shape,
                 group_size=resolved_group_size,
                 bits=key_bits,
                 is_nvfp4=is_nvfp4,
@@ -466,13 +458,15 @@ def plan_shard(
             ) or (
                 bf16_promoted_keys is not None
                 and key in bf16_promoted_keys
-                and src_spec is not None
-                and src_spec.format != "bf16"
+                and (
+                    (src_spec is not None and src_spec.format != "bf16")
+                    or (stacked_experts is not None and key in stacked_experts and entry_dtype != "BF16")
+                    or (virtual_tensors is not None and key in virtual_tensors and entry_dtype != "BF16")
+                )
             )
             if needs_promote:
-                assert src_spec is not None
                 out_name = canonical_weight_key(key)
-                out_shape = src_spec.unpacked_shape
+                out_shape = src_spec.unpacked_shape if src_spec is not None else entry_shape
                 total_elems = 1
                 for dim in out_shape:
                     total_elems *= dim
@@ -489,11 +483,11 @@ def plan_shard(
                 )
             else:
                 spec = TensorSpec(
-                    name=key, dtype=entry.dtype, shape=entry.shape, nbytes=entry.nbytes
+                    name=key, dtype=entry_dtype, shape=entry_shape, nbytes=entry_nbytes
                 )
                 plan.append(ShardPlanEntry(spec, key, "verbatim"))
                 emitted.append(
-                    EmittedTensor(name=key, nbytes=entry.nbytes, source_key=key)
+                    EmittedTensor(name=key, nbytes=entry_nbytes, source_key=key)
                 )
         else:
             raise DriveError(f"key '{key}' belongs to no class")
@@ -1085,6 +1079,270 @@ def _write_quantized_module(
     return fed
 
 
+def _write_stacked_quantized_module(
+    stacked: StackedExpertSpec,
+    layout: ShardLayout,
+    packed_entry,
+    scales_entry,
+    biases_entry,
+    out,
+    *,
+    group_size: int,
+    bits: int,
+    quantize_backend: str = "auto",
+) -> int:
+    """Stream-stack unstacked 2D experts one at a time directly into 3D quantized regions."""
+    _, out_features, in_features = stacked.shape
+    p_row_bytes = packed_row_bytes(in_features, bits)
+    aux_row_bytes = (in_features // group_size) * BF16_ITEM_BYTES
+
+    packed_start = layout.absolute_start(packed_entry)
+    scales_start = layout.absolute_start(scales_entry)
+    biases_start = layout.absolute_start(biases_entry)
+
+    fed = 0
+    for eid, (exp_path, exp_header, exp_entry) in enumerate(stacked.sources):
+        global_row = eid * out_features
+        raw = read_payload(exp_path, exp_header, exp_entry)
+        if stacked.dtype == "F32":
+            packed, scales, biases = quantize_block_f32(
+                raw,
+                (out_features, in_features),
+                group_size=group_size,
+                bits=bits,
+                backend=quantize_backend,
+            )
+        else:
+            if quantize_backend == "auto":
+                packed, scales, biases = quantize_block(
+                    raw, (out_features, in_features), group_size=group_size, bits=bits
+                )
+            else:
+                packed, scales, biases = quantize_block(
+                    raw,
+                    (out_features, in_features),
+                    group_size=group_size,
+                    bits=bits,
+                    backend=quantize_backend,
+                )
+        del raw
+        fed += _place(
+            out,
+            packed_start + global_row * p_row_bytes,
+            _region_block(
+                packed, out_features, p_row_bytes, stacked.stacked_key, packed_entry.name
+            ),
+        )
+        fed += _place(
+            out,
+            scales_start + global_row * aux_row_bytes,
+            _region_block(
+                scales, out_features, aux_row_bytes, stacked.stacked_key, scales_entry.name
+            ),
+        )
+        fed += _place(
+            out,
+            biases_start + global_row * aux_row_bytes,
+            _region_block(
+                biases, out_features, aux_row_bytes, stacked.stacked_key, biases_entry.name
+            ),
+        )
+
+    expected = packed_entry.nbytes + scales_entry.nbytes + biases_entry.nbytes
+    if fed != expected:
+        raise DriveError(
+            f"'{stacked.stacked_key}' filled {fed} bytes into three regions "
+            f"holding {expected}"
+        )
+    return fed
+
+
+def _write_stacked_verbatim_module(
+    stacked: StackedExpertSpec,
+    out,
+    offset: int,
+    expected_nbytes: int,
+    *,
+    promote_bf16: bool,
+    quantize_backend: str = "auto",
+) -> int:
+    """Stream-stack unstacked 2D experts one at a time into a 3D dense tensor."""
+    written = 0
+    decode_backend = "stdlib" if quantize_backend == "stdlib" else "auto"
+    for exp_path, exp_header, exp_entry in stacked.sources:
+        raw = read_payload(exp_path, exp_header, exp_entry)
+        if promote_bf16 and stacked.dtype == "F32":
+            raw = decode_f32_to_bf16(raw, backend=decode_backend)
+        written += _place(out, offset + written, raw)
+        del raw
+    if written != expected_nbytes:
+        raise DriveError(
+            f"'{stacked.stacked_key}' wrote {written} bytes against planned size {expected_nbytes}"
+        )
+    return written
+
+
+def _write_virtual_quantized_module(
+    vspec: VirtualTensorSpec,
+    layout: ShardLayout,
+    packed_entry,
+    scales_entry,
+    biases_entry,
+    out,
+    *,
+    group_size: int,
+    bits: int,
+    block_bytes: int,
+    quantize_backend: str = "auto",
+) -> int:
+    """Stream-quantize a virtual multi-segment tensor (PLE head, split MoE, merged HC)."""
+    if len(vspec.shape) not in (2, 3):
+        raise DriveError(
+            f"'{vspec.name}': virtual quantized tensor must be 2D or 3D, "
+            f"got shape {list(vspec.shape)}"
+        )
+    in_features = vspec.shape[-1]
+    p_row_bytes = packed_row_bytes(in_features, bits)
+    aux_row_bytes = (in_features // group_size) * BF16_ITEM_BYTES
+    step = _block_rows(in_features, block_bytes)
+
+    packed_start = layout.absolute_start(packed_entry)
+    scales_start = layout.absolute_start(scales_entry)
+    biases_start = layout.absolute_start(biases_entry)
+
+    fed = 0
+    for global_row, rows, block in iter_virtual_row_blocks(vspec, step_rows=step):
+        if vspec.dtype == "F32":
+            packed, scales, biases = quantize_block_f32(
+                block,
+                (rows, in_features),
+                group_size=group_size,
+                bits=bits,
+                backend=quantize_backend,
+            )
+        elif vspec.dtype == "F16":
+            import struct as _struct
+
+            vals = _struct.unpack(f"<{rows * in_features}e", block)
+            f32_block = _struct.pack(f"<{rows * in_features}f", *vals)
+            packed, scales, biases = quantize_block_f32(
+                f32_block,
+                (rows, in_features),
+                group_size=group_size,
+                bits=bits,
+                backend=quantize_backend,
+            )
+        else:
+            if quantize_backend == "auto":
+                packed, scales, biases = quantize_block(
+                    block, (rows, in_features), group_size=group_size, bits=bits
+                )
+            else:
+                packed, scales, biases = quantize_block(
+                    block,
+                    (rows, in_features),
+                    group_size=group_size,
+                    bits=bits,
+                    backend=quantize_backend,
+                )
+        del block
+        fed += _place(
+            out,
+            packed_start + global_row * p_row_bytes,
+            _region_block(packed, rows, p_row_bytes, vspec.name, packed_entry.name),
+        )
+        fed += _place(
+            out,
+            scales_start + global_row * aux_row_bytes,
+            _region_block(scales, rows, aux_row_bytes, vspec.name, scales_entry.name),
+        )
+        fed += _place(
+            out,
+            biases_start + global_row * aux_row_bytes,
+            _region_block(biases, rows, aux_row_bytes, vspec.name, biases_entry.name),
+        )
+
+    expected = packed_entry.nbytes + scales_entry.nbytes + biases_entry.nbytes
+    if fed != expected:
+        raise DriveError(
+            f"'{vspec.name}' filled {fed} bytes into three regions holding {expected}"
+        )
+    return fed
+
+
+def _write_virtual_verbatim_module(
+    vspec: VirtualTensorSpec,
+    out,
+    offset: int,
+    expected_nbytes: int,
+    *,
+    promote_bf16: bool,
+    block_bytes: int,
+    copy_bytes: int,
+    quantize_backend: str = "auto",
+) -> int:
+    """Stream-write a preserved virtual tensor (with optional +1.0 norm fold or BF16 cast)."""
+    decode_backend = "stdlib" if quantize_backend == "stdlib" else "auto"
+    if vspec.fold_norm_plus_one:
+        raw = bytearray()
+        for seg in vspec.segments:
+            raw.extend(
+                read_payload_range(
+                    seg.shard_path,
+                    seg.header,
+                    seg.entry,
+                    seg.byte_offset,
+                    seg.row_count * seg.row_bytes,
+                )
+            )
+        folded = fold_one_payload(raw, vspec.dtype)
+        if promote_bf16 and vspec.dtype == "F32":
+            folded = decode_f32_to_bf16(folded, backend=decode_backend)
+        written = _place(out, offset, folded)
+        if written != expected_nbytes:
+            raise DriveError(
+                f"'{vspec.name}' wrote {written} folded norm bytes against planned size {expected_nbytes}"
+            )
+        return written
+
+    if (
+        len(vspec.segments) == 1
+        and vspec.segments[0].byte_offset == 0
+        and vspec.nbytes == vspec.segments[0].entry.nbytes
+        and not (promote_bf16 and vspec.dtype != "BF16")
+    ):
+        seg = vspec.segments[0]
+        return _copy_payload(
+            seg.shard_path,
+            seg.header,
+            seg.entry,
+            out,
+            offset,
+            copy_bytes,
+            vspec.name,
+        )
+
+    in_features = vspec.shape[-1] if len(vspec.shape) >= 2 else 1
+    step = _block_rows(max(1, in_features), block_bytes)
+    written = 0
+    for _, _, block in iter_virtual_row_blocks(vspec, step_rows=step):
+        if promote_bf16 and vspec.dtype == "F32":
+            block = decode_f32_to_bf16(block, backend=decode_backend)
+        elif promote_bf16 and vspec.dtype == "F16":
+            import struct as _struct
+
+            vals = _struct.unpack(f"<{len(block) // 2}e", block)
+            f32_raw = _struct.pack(f"<{len(vals)}f", *vals)
+            block = decode_f32_to_bf16(f32_raw, backend=decode_backend)
+        written += _place(out, offset + written, block)
+        del block
+    if written != expected_nbytes:
+        raise DriveError(
+            f"'{vspec.name}' wrote {written} bytes against planned size {expected_nbytes}"
+        )
+    return written
+
+
 def convert_shard(
     source_path: Path,
     header: SourceHeader,
@@ -1101,6 +1359,8 @@ def convert_shard(
     nvfp4_sources: dict[str, Nvfp4SourceSpec] | None = None,
     source_specs: dict[str, SourceTensorSpec] | None = None,
     quantize_backend: str = "auto",
+    stacked_experts: dict[str, StackedExpertSpec] | None = None,
+    virtual_tensors: dict[str, VirtualTensorSpec] | None = None,
 ) -> tuple[int, int, int, tuple[str, ...]]:
     """Write one output shard, streaming one bounded block at a time."""
     layout = plan_layout(tuple(item.spec for item in plan))
@@ -1127,6 +1387,109 @@ def convert_shard(
                 padded += item.nbytes
             else:
                 plan_entry = by_name[item.name]
+                if (
+                    virtual_tensors is not None
+                    and plan_entry.source_key in virtual_tensors
+                ):
+                    vspec = virtual_tensors[plan_entry.source_key]
+                    if plan_entry.role in ("verbatim", "promote_bf16"):
+                        written += _write_virtual_verbatim_module(
+                            vspec,
+                            out,
+                            layout.absolute_start(item),
+                            item.nbytes,
+                            promote_bf16=(plan_entry.role == "promote_bf16"),
+                            block_bytes=block_bytes,
+                            copy_bytes=copy_bytes,
+                            quantize_backend=quantize_backend,
+                        )
+                    elif plan_entry.role == "packed":
+                        trio = by_source[plan_entry.source_key]
+                        scales_plan = trio.get("scales")
+                        biases_plan = trio.get("biases")
+                        if scales_plan is None or biases_plan is None:
+                            raise DriveError(
+                                f"'{plan_entry.source_key}' was planned without "
+                                "its scales and biases"
+                            )
+                        module_bits = (
+                            plan_entry.bits if plan_entry.bits is not None else bits
+                        )
+                        written += _write_virtual_quantized_module(
+                            vspec,
+                            layout,
+                            region[item.name],
+                            region[scales_plan.spec.name],
+                            region[biases_plan.spec.name],
+                            out,
+                            group_size=group_size,
+                            bits=module_bits,
+                            block_bytes=block_bytes,
+                            quantize_backend=quantize_backend,
+                        )
+                        quantized_done.add(plan_entry.source_key)
+                    elif plan_entry.role in ("scales", "biases"):
+                        if plan_entry.source_key not in quantized_done:
+                            raise DriveError(
+                                f"'{item.name}' appears before its packed weight "
+                                f"for '{plan_entry.source_key}'"
+                            )
+                    else:
+                        raise DriveError(f"unknown plan role '{plan_entry.role}'")
+                    if progress is not None:
+                        progress(position + 1, len(layout.entries), written)
+                    continue
+
+                if (
+                    stacked_experts is not None
+                    and plan_entry.source_key in stacked_experts
+                ):
+                    stacked = stacked_experts[plan_entry.source_key]
+                    if plan_entry.role in ("verbatim", "promote_bf16"):
+                        written += _write_stacked_verbatim_module(
+                            stacked,
+                            out,
+                            layout.absolute_start(item),
+                            item.nbytes,
+                            promote_bf16=(plan_entry.role == "promote_bf16"),
+                            quantize_backend=quantize_backend,
+                        )
+                    elif plan_entry.role == "packed":
+                        trio = by_source[plan_entry.source_key]
+                        scales_plan = trio.get("scales")
+                        biases_plan = trio.get("biases")
+                        if scales_plan is None or biases_plan is None:
+                            raise DriveError(
+                                f"'{plan_entry.source_key}' was planned without "
+                                "its scales and biases"
+                            )
+                        module_bits = (
+                            plan_entry.bits if plan_entry.bits is not None else bits
+                        )
+                        written += _write_stacked_quantized_module(
+                            stacked,
+                            layout,
+                            region[item.name],
+                            region[scales_plan.spec.name],
+                            region[biases_plan.spec.name],
+                            out,
+                            group_size=group_size,
+                            bits=module_bits,
+                            quantize_backend=quantize_backend,
+                        )
+                        quantized_done.add(plan_entry.source_key)
+                    elif plan_entry.role in ("scales", "biases"):
+                        if plan_entry.source_key not in quantized_done:
+                            raise DriveError(
+                                f"'{item.name}' appears before its packed weight "
+                                f"for '{plan_entry.source_key}'"
+                            )
+                    else:
+                        raise DriveError(f"unknown plan role '{plan_entry.role}'")
+                    if progress is not None:
+                        progress(position + 1, len(layout.entries), written)
+                    continue
+
                 source_entry = header.entry(plan_entry.source_key)
                 if plan_entry.role == "verbatim":
                     if (
@@ -1279,44 +1642,57 @@ def convert_shard(
     return written, layout.real_bytes, padded, padding_keys
 
 
-def copy_runtime_files(
-    source: Path, out: Path, *, text_only: bool = False, inkling2: bool = False
-) -> tuple[str, ...]:
-    """Copy the runtime files and name what was copied."""
-    copied: list[str] = []
-    if inkling2:
-        for name in INKLING2_REQUIRED_RUNTIME_FILES:
-            src = source / name
-            if not src.is_file():
-                raise DriveError(f"runtime file '{name}' is missing from the source")
-            shutil.copyfile(src, out / name)
-            copied.append(name)
-        for name in INKLING2_OPTIONAL_RUNTIME_FILES:
-            src = source / name
-            if src.is_file():
-                shutil.copyfile(src, out / name)
-                copied.append(name)
-        return tuple(copied)
-    if text_only:
-        for name in TEXT_ONLY_REQUIRED_RUNTIME_FILES:
-            src = source / name
-            if not src.is_file():
-                raise DriveError(f"runtime file '{name}' is missing from the source")
-            shutil.copyfile(src, out / name)
-            copied.append(name)
-        for name in TEXT_ONLY_OPTIONAL_RUNTIME_FILES:
-            src = source / name
-            if src.is_file():
-                shutil.copyfile(src, out / name)
-                copied.append(name)
-        return tuple(copied)
+_TOKENIZER_COMPAT_FILES = frozenset(
+    {
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "chat_template.jinja",
+        "vocab.json",
+        "merges.txt",
+        "vocab.txt",
+        "special_tokens_map.json",
+        "added_tokens.json",
+    }
+)
 
-    for name in RUNTIME_FILES:
-        src = source / name
+
+def _resolve_runtime_source(source: Path, name: str, *, use_tokenizer_compat: bool) -> Path:
+    """Resolve `name` from `tokenizer-compat/` when the checkpoint stages HF tokenizer files there."""
+    if use_tokenizer_compat and name in _TOKENIZER_COMPAT_FILES:
+        compat = source / "tokenizer-compat" / name
+        if compat.is_file():
+            return compat
+    return source / name
+
+
+def copy_runtime_files(
+    source: Path,
+    out: Path,
+    *,
+    required: Sequence[str] = RUNTIME_FILES,
+    optional: Sequence[str] = (),
+) -> tuple[str, ...]:
+    """Copy required and present optional runtime files and name what was copied."""
+    use_tokenizer_compat = (
+        (source / "tokenizer-compat").is_dir()
+        and not (source / "tokenizer.json").is_file()
+    )
+    copied: list[str] = []
+    for name in required:
+        src = _resolve_runtime_source(
+            source, name, use_tokenizer_compat=use_tokenizer_compat
+        )
         if not src.is_file():
             raise DriveError(f"runtime file '{name}' is missing from the source")
         shutil.copyfile(src, out / name)
         copied.append(name)
+    for name in optional:
+        src = _resolve_runtime_source(
+            source, name, use_tokenizer_compat=use_tokenizer_compat
+        )
+        if src.is_file():
+            shutil.copyfile(src, out / name)
+            copied.append(name)
     return tuple(copied)
 
 
@@ -1424,6 +1800,7 @@ def convert_model(
     hf_token: str | None = None,
     upload_private: bool = False,
     upload_commit_message: str | None = None,
+    upload_collection: str | None = None,
     hadamard: bool = False,
     hadamard_block_size: int = HADAMARD_DEFAULT_BLOCK_SIZE,
     awq_plan: AwqPlan | None = None,
@@ -1448,10 +1825,19 @@ def convert_model(
             "calibration collects activation scales in the unrotated basis"
         )
 
-    # Validate `--upload-repo` shape up front so obvious flag mistakes fail
-    # fast before reading/downloading a model or creating `--out`.
+    # Validate `--upload-repo` and `--upload-collection` up front so obvious
+    # flag mistakes fail fast before reading/downloading a model or creating `--out`.
     validated_upload_repo = (
         validate_repo_id(upload_repo) if upload_repo is not None else None
+    )
+    if upload_collection is not None and validated_upload_repo is None:
+        raise UploadError(
+            "--upload-collection requires --upload-repo to be specified"
+        )
+    validated_upload_collection = (
+        validate_collection_slug(upload_collection)
+        if upload_collection is not None
+        else None
     )
 
     out = Path(out_dir)
@@ -1466,25 +1852,22 @@ def convert_model(
         else source.name
     )
     config = load_config(source / "config.json")
-    inkling2 = is_inkling2_config(config)
-    text_only = is_text_only_config(config)
+    adapter = resolve_model_adapter(config)
     text_cfg = text_config_of(config)
     num_hidden_layers = int(text_cfg["num_hidden_layers"])
 
-    if inkling2 and hadamard:
+    if hadamard and not adapter.supports_hadamard:
         raise DriveError(
-            "--hadamard is not supported for inkling2_loop checkpoints"
+            f"--hadamard is not supported for {adapter.model_type} checkpoints"
         )
-    if inkling2 and method == "awq" and awq_plan is None:
+    if method == "awq" and awq_plan is None and not adapter.supports_awq:
         raise DriveError(
-            "--method awq is not yet supported for inkling2_loop checkpoints; "
+            f"--method awq is not yet supported for {adapter.model_type} checkpoints; "
             "use --method rtn"
         )
 
     resolved_manifest_path = (
-        default_manifest_path_for_config(config)
-        if manifest_path is None
-        else manifest_path
+        adapter.manifest_path if manifest_path is None else manifest_path
     )
     manifest = load_manifest(resolved_manifest_path)
 
@@ -1504,12 +1887,33 @@ def convert_model(
         validate_speculator_dir(resolved_drafter[0])
 
     weight_map, headers = _load_source_weight_map(source)
-    keys = tuple(weight_map)
+    discovered = adapter.discover_sources(
+        source, weight_map, headers, config, error_cls=DriveError
+    )
+    stacked_specs = discovered.stacked_experts
+    unstacked_raw_keys = discovered.unstacked_raw_keys
+    virtual_specs = discovered.virtual_tensors
+
+    raw_keys = tuple(weight_map)
+    if virtual_specs:
+        keys = tuple(sorted(virtual_specs))
+    elif stacked_specs:
+        keys = tuple(k for k in raw_keys if k not in unstacked_raw_keys) + tuple(
+            sorted(stacked_specs)
+        )
+    else:
+        keys = raw_keys
 
     effective_manifest = (
-        manifest_for_text_only(manifest) if text_only else manifest
+        manifest_for_text_only(manifest)
+        if adapter.uses_text_only_manifest(config)
+        else manifest
     )
-    companion_keys = discover_companion_keys(weight_map, headers, config)
+    companion_keys = (
+        frozenset()
+        if virtual_specs
+        else discover_companion_keys(weight_map, headers, config)
+    )
     non_companion_keys = tuple(k for k in keys if k not in companion_keys)
     mtp_keys = tuple(k for k in non_companion_keys if k.startswith(EXCLUDED_PREFIX))
     declared_mtp_layers = int(text_cfg.get("mtp_num_hidden_layers") or 0)
@@ -1519,15 +1923,15 @@ def convert_model(
     elif keep_mtp is False:
         effective_keep_mtp = False
         mtp_reason = "disabled (--no-mtp)"
-    elif inkling2:
-        effective_keep_mtp = False
-        mtp_reason = "unsupported architecture (inkling2_loop)"
-    elif hadamard:
-        effective_keep_mtp = False
-        mtp_reason = "dropped (--hadamard rotates residual basis)"
     elif speculator is not None or bundle_drafter is not None:
         effective_keep_mtp = False
         mtp_reason = "dropped (drafter bundled)"
+    elif not adapter.supports_mtp:
+        effective_keep_mtp = False
+        mtp_reason = adapter.mtp_unsupported_reason
+    elif hadamard:
+        effective_keep_mtp = False
+        mtp_reason = "dropped (--hadamard rotates residual basis)"
     elif keep_mtp is True:
         effective_keep_mtp = True
         mtp_reason = "explicit"
@@ -1543,7 +1947,9 @@ def convert_model(
 
     canonical_for_validate = tuple(
         canonical_weight_key(k)
-        if k.endswith((".blocks", "_blocks"))
+        if k not in stacked_specs
+        and k not in virtual_specs
+        and k.endswith((".blocks", "_blocks"))
         and headers[weight_map[k]].entry(k).dtype == "U8"
         else k
         for k in non_companion_keys
@@ -1562,6 +1968,8 @@ def convert_model(
         try:
             bucket = classify_key(key, effective_manifest, keep_mtp=effective_keep_mtp)
         except UnknownKeyError:
+            if key in stacked_specs or key in virtual_specs:
+                raise
             entry = headers[weight_map[key]].entry(key)
             canon = canonical_weight_key(key)
             if canon != key and entry.dtype == "U8":
@@ -1595,17 +2003,53 @@ def convert_model(
     classification = precision_plan.classification
     excluded = set(classification.excluded)
 
-    source_specs = resolve_source_formats(
-        source,
-        weight_map,
-        headers,
-        classification.quantized,
-        classification.preserved,
-        config=config,
+    non_stacked_quant = tuple(
+        k
+        for k in classification.quantized
+        if k not in stacked_specs and k not in virtual_specs
+    )
+    non_stacked_pres = tuple(
+        k
+        for k in classification.preserved
+        if k not in stacked_specs and k not in virtual_specs
+    )
+    source_specs = (
+        {}
+        if virtual_specs
+        else resolve_source_formats(
+            source,
+            weight_map,
+            headers,
+            non_stacked_quant,
+            non_stacked_pres,
+            config=config,
+        )
     )
     bf16_promoted_keys: set[str] = set()
     promoted_preserved: dict[str, tuple[str, int]] = {}
     for key in classification.preserved:
+        if key in virtual_specs:
+            vt = virtual_specs[key]
+            if (
+                precision_plan.overrides.get(module_base_name(key)) is False
+                and vt.dtype != "BF16"
+            ):
+                bf16_promoted_keys.add(key)
+                total_elems = 1
+                for dim in vt.shape:
+                    total_elems *= dim
+                promoted_preserved[key] = (key, total_elems * BF16_ITEM_BYTES)
+            continue
+        if key in stacked_specs:
+            st = stacked_specs[key]
+            if (
+                precision_plan.overrides.get(module_base_name(key)) is False
+                and st.dtype != "BF16"
+            ):
+                bf16_promoted_keys.add(key)
+                total_elems = st.shape[0] * st.shape[1] * st.shape[2]
+                promoted_preserved[key] = (key, total_elems * BF16_ITEM_BYTES)
+            continue
         src_spec = source_specs.get(key)
         if src_spec is None:
             continue
@@ -1625,18 +2069,37 @@ def convert_model(
             )
 
     by_shard: dict[str, list[str]] = {}
-    for key, shard in weight_map.items():
-        by_shard.setdefault(shard, []).append(key)
-
     source_bytes: dict[str, int] = {}
-    for shard_name, header in headers.items():
-        for entry in header.entries:
-            if entry.name not in weight_map:
-                raise DriveError(
-                    f"{shard_name}: header key '{entry.name}' is not in the "
-                    "source index weight_map"
-                )
-            source_bytes[entry.name] = entry.nbytes
+    if virtual_specs:
+        for shard_name, header in headers.items():
+            for entry in header.entries:
+                if entry.name not in weight_map:
+                    raise DriveError(
+                        f"{shard_name}: header key '{entry.name}' is not in the "
+                        "source index weight_map"
+                    )
+        for vkey, vspec in sorted(virtual_specs.items()):
+            by_shard.setdefault(vspec.host_shard, []).append(vkey)
+            source_bytes[vkey] = vspec.nbytes
+    else:
+        for key, shard in weight_map.items():
+            if key in unstacked_raw_keys:
+                continue
+            by_shard.setdefault(shard, []).append(key)
+        for stacked_key, spec in sorted(stacked_specs.items()):
+            by_shard.setdefault(spec.host_shard, []).append(stacked_key)
+
+        for shard_name, header in headers.items():
+            for entry in header.entries:
+                if entry.name not in weight_map:
+                    raise DriveError(
+                        f"{shard_name}: header key '{entry.name}' is not in the "
+                        "source index weight_map"
+                    )
+                if entry.name not in unstacked_raw_keys:
+                    source_bytes[entry.name] = entry.nbytes
+        for stacked_key, spec in stacked_specs.items():
+            source_bytes[stacked_key] = spec.nbytes
     absent = sorted(set(keys) - set(source_bytes))
     if absent:
         raise DriveError(f"key '{absent[0]}' is absent from every shard header")
@@ -1647,7 +2110,7 @@ def convert_model(
     included = [
         name
         for name in sorted(headers)
-        if any(key not in excluded for key in by_shard[name])
+        if any(key not in excluded for key in by_shard.get(name, ()))
     ]
     if not included:
         raise DriveError("every source shard holds only excluded keys")
@@ -1707,6 +2170,8 @@ def convert_model(
             group_size=precision_plan.group_size,
             source_specs=source_specs,
             bf16_promoted_keys=bf16_promoted_keys,
+            stacked_experts=stacked_specs or None,
+            virtual_tensors=virtual_specs or None,
         )
         destination = out / output_name(shard_name, suffix=shard_suffix)
         if progress is not None:
@@ -1729,6 +2194,8 @@ def convert_model(
             hadamard_plan=active_hadamard,
             source_specs=source_specs,
             quantize_backend=quantize_backend,
+            stacked_experts=stacked_specs or None,
+            virtual_tensors=virtual_specs or None,
         )
         results.append(
             ShardResult(
@@ -1797,14 +2264,26 @@ def convert_model(
     (out / INDEX_NAME).write_text(
         json.dumps(index_document, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
+    safetensors_index_document = build_safetensors_index(index_document)
+    (out / SOURCE_INDEX_NAME).write_text(
+        json.dumps(safetensors_index_document, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
 
-    copied = copy_runtime_files(source, out, text_only=text_only, inkling2=inkling2)
+    required_files, optional_files = adapter.runtime_files_for_config(config)
+    copied = copy_runtime_files(
+        source,
+        out,
+        required=required_files,
+        optional=optional_files,
+    )
+    config_overrides = adapter.expand_config_overrides(precision_plan.overrides)
     write_mlx_config_quantization(
         out / "config.json",
         mode=manifest.mode,
         bits=precision_plan.base_bits,
         group_size=precision_plan.group_size,
-        overrides=precision_plan.overrides,
+        overrides=config_overrides,
     )
 
     mtp_meta: dict | None = (
@@ -1833,7 +2312,18 @@ def convert_model(
 
     upload_meta: dict | None = None
     if validated_upload_repo is not None:
-        source_license, source_license_link = extract_source_license(source_dir)
+        source_license, source_license_link = extract_source_license(source)
+        spec_license: str | None = None
+        spec_license_link: str | None = None
+        if resolved_speculator is not None:
+            spec_license, spec_license_link = extract_source_license(
+                resolved_speculator[0]
+            )
+        elif resolved_drafter is not None:
+            spec_license, spec_license_link = extract_source_license(
+                resolved_drafter[0]
+            )
+        is_vlm = isinstance(config.get("vision_config"), dict)
         ensure_model_card(
             out,
             source_label=source_label,
@@ -1844,6 +2334,12 @@ def convert_model(
             repo_id=validated_upload_repo,
             source_license=source_license,
             source_license_link=source_license_link,
+            speculator_license=spec_license,
+            speculator_license_link=spec_license_link,
+            model_type=config.get("model_type"),
+            is_vlm=is_vlm,
+            total_size=account.emitted_total,
+            shard_count=len(results),
         )
         commit_msg = (
             upload_commit_message
@@ -1862,6 +2358,7 @@ def convert_model(
             token=resolved_token,
             private=upload_private,
             commit_message=commit_msg,
+            collection_slug=validated_upload_collection,
         )
 
     summary: dict = {

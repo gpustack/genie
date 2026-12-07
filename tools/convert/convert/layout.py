@@ -1,19 +1,18 @@
-"""CF-6 layout arithmetic for one output shard.
+"""Pure MLX-compatible 64-byte header-aligned layout arithmetic for one output shard.
 
-Every real tensor starts on a 64-byte boundary, and every byte of the
-data region is indexed by a header entry. Both hold at once only because
-the alignment padding is itself an indexed 8-bit entry.
+Every output shard aligns its data region start (`8 + len(header_bytes)`) to
+a 64-byte boundary by padding the safetensors JSON header with trailing ASCII
+spaces (`0x20`), which is valid under the official safetensors specification
+and gives Genie zero-copy `mmap` alignment without inserting any virtual
+`__genie_align_*` tensor entries.
 
-Two coordinates are kept apart on purpose. A header `data_offsets` pair is
-relative to the start of the data region, while the alignment rule is
-about the absolute file offset. `data_start` is a multiple of 64, so the
-two are congruent modulo 64 and the padding arithmetic can run entirely
-in relative coordinates. The absolute end of an entry and the end of the
-data region are different quantities and are never one variable.
-
-Header padding carries spaces only, and only far enough to align the data
-start. It never absorbs a tensor-region alignment, because the padding
-arithmetic never consults the header length.
+Inside the data region, tensors are deterministically ordered so 64B- and
+16B-aligned multi-dimensional weight tensors (quantized `.weight` packs,
+dense BF16/F32 weight matrices, 3D expert banks) come first and any small 1D
+or non-16B-multiple tail tensors come last. Consequently, every GPU weight
+tensor starts on a 16-byte (and typically 64-byte) file offset while keeping
+100% strict-load compatibility with `genie`, `mlx-lm`, `mlx-vlm`, `omlx`,
+and `splash`.
 
 This module does arithmetic and header serialization only. It opens no
 file, reads no tensor payload and names no host path. Expected failures
@@ -23,22 +22,23 @@ are `LayoutError`.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 
-# CF-6. Every real tensor starts on a 64-byte boundary, with no
-# exemption, and the data region starts on the same boundary.
+# Data region start (`8 + header_len`) is padded with trailing ASCII spaces
+# to a 64-byte boundary for zero-copy mmap access.
 ALIGNMENT = 64
 
-# CF-6. The prefix is fixed and reserved. It is written only by the
-# converter, and a source name carrying it is rejected rather than
-# shadowed.
+# Required absolute file-offset alignment for GPU quantized weight tensors and
+# multi-dimensional 16B-multiple weight matrices (`uint4`/`float4` Metal loads).
+WEIGHT_ALIGNMENT = 16
+
+# Legacy virtual padding prefix; reserved and rejected so newly written shards
+# never emit non-standard keys that break strict MLX weight loaders.
 PAD_PREFIX = "__genie_align_"
 
-# The sequence is per file and zero padded, so padding keys sort in
-# layout order and a reader can name the one that failed a check.
+# Legacy constants retained for validation/import compatibility.
 PAD_SEQUENCE_WIDTH = 6
-
-# CF-6. Padding is 8-bit unsigned integer with one dimension.
 PAD_DTYPE = "U8"
 
 # A safetensors file opens with the header length as eight little-endian
@@ -48,6 +48,8 @@ HEADER_LENGTH_BYTES = 8
 # Header padding is spaces only. These bytes are header whitespace, not
 # data-region bytes.
 HEADER_PAD_BYTE = 0x20
+
+_AUX_SUFFIXES = (".scales", ".biases", "_scales", "_biases")
 
 
 class LayoutError(Exception):
@@ -146,26 +148,55 @@ class ShardLayout:
         return f"{PAD_PREFIX}{sequence:0{PAD_SEQUENCE_WIDTH}d}"
 
 
-def plan_layout(tensors: Sequence[TensorSpec]) -> ShardLayout:
-    """Lay out real tensors in order and return the whole shard header.
+def _tensor_order_key(spec: TensorSpec) -> tuple[int, int]:
+    """Return a stable priority key placing aligned multi-D weights first.
 
-    One policy, with no tail exception: a real tensor whose byte count
-    does not reach the next boundary is followed by exactly one indexed
-    padding entry, including when it is the last tensor of the file.
-    Each output file is padded independently, so the saving a tail
-    exception could offer is deliberately not taken.
+    Tiers (preserving caller order within each tier):
+      0: multi-D (`ndim >= 2`), `nbytes % 64 == 0` (64B-aligned matrices/banks)
+      1: multi-D (`ndim >= 2`), `nbytes % 16 == 0` (16B-aligned matrices)
+      2: multi-D (`ndim >= 2`), non-16B-multiple (primary weights before scales/biases)
+      3: 1D/0D (`ndim < 2`), `nbytes % 64 == 0` (64B-aligned vectors/norms)
+      4: 1D/0D (`ndim < 2`), `nbytes % 16 == 0` (16B-aligned vectors)
+      5: 1D/0D (`ndim < 2`), non-16B-multiple tail tensors (always last)
+    """
+    is_multi_d = len(spec.shape) >= 2
+    is_aux = 1 if spec.name.endswith(_AUX_SUFFIXES) else 0
+    if is_multi_d:
+        if spec.nbytes % ALIGNMENT == 0:
+            return (0, 0)
+        if spec.nbytes % WEIGHT_ALIGNMENT == 0:
+            return (1, 0)
+        return (2, is_aux)
+    if spec.nbytes % ALIGNMENT == 0:
+        return (3, 0)
+    if spec.nbytes % WEIGHT_ALIGNMENT == 0:
+        return (4, 0)
+    return (5, 0)
+
+
+def order_tensors(specs: Sequence[TensorSpec]) -> tuple[TensorSpec, ...]:
+    """Deterministically order tensors so GPU weights stay 16B/64B-aligned."""
+    return tuple(sorted(specs, key=_tensor_order_key))
+
+
+def plan_layout(tensors: Sequence[TensorSpec]) -> ShardLayout:
+    """Lay out real tensors with 64B header padding and zero virtual pad entries.
+
+    Tensors are ordered with 64B/16B-aligned multi-dimensional weights first
+    and small 1D / non-16B-multiple tail tensors last, then packed contiguously
+    without inserting any `__genie_align_*` entries.
 
     Every expected failure is a `LayoutError` naming the offending
     tensor. Malformed input raises nothing else.
     """
     checked = tuple(_validate(spec, index) for index, spec in enumerate(tensors))
     _reject_duplicates(checked)
+    ordered = order_tensors(checked)
 
     entries: list[LayoutEntry] = []
     offset = 0
-    padding_sequence = 0
 
-    for spec in checked:
+    for spec in ordered:
         entries.append(
             LayoutEntry(
                 name=spec.name,
@@ -178,24 +209,6 @@ def plan_layout(tensors: Sequence[TensorSpec]) -> ShardLayout:
         )
         offset += spec.nbytes
 
-        # The gap follows the tensor, not the next one. Emitting it here
-        # is what gives the last tensor of a file its padding entry
-        # instead of a truncated tail.
-        gap = _padding_for(offset)
-        if gap:
-            entries.append(
-                LayoutEntry(
-                    name=f"{PAD_PREFIX}{padding_sequence:0{PAD_SEQUENCE_WIDTH}d}",
-                    dtype=PAD_DTYPE,
-                    shape=(gap,),
-                    nbytes=gap,
-                    relative_start=offset,
-                    is_padding=True,
-                )
-            )
-            padding_sequence += 1
-            offset += gap
-
     return ShardLayout(
         header_bytes=serialize_header(entries), entries=tuple(entries)
     )
@@ -205,8 +218,7 @@ def serialize_header(entries: Sequence[LayoutEntry]) -> bytes:
     """Return the header JSON padded with spaces to a 64-aligned data start.
 
     Only spaces are added, and only to the end. The number of spaces
-    depends on the header length alone, so it can never absorb a
-    tensor-region alignment.
+    depends on the header length alone.
     """
     document = {entry.name: entry.header_value() for entry in entries}
     encoded = json.dumps(document, separators=(",", ":")).encode("utf-8")
@@ -217,35 +229,21 @@ def serialize_header(entries: Sequence[LayoutEntry]) -> bytes:
 
 
 def padding_entry_lengths(tensors: Sequence[TensorSpec]) -> tuple[int, ...]:
-    """Return the length of each padding run a tensor set produces.
-
-    This is the same arithmetic `plan_layout` performs, exposed so a
-    caller can check the padding budget without building a header. A
-    tensor that needs no padding contributes no entry.
-    """
+    """Return virtual padding lengths (always empty under pure MLX layout)."""
     checked = tuple(_validate(spec, index) for index, spec in enumerate(tensors))
     _reject_duplicates(checked)
-
-    lengths: list[int] = []
-    offset = 0
-    for spec in checked:
-        offset += spec.nbytes
-        gap = _padding_for(offset)
-        if gap:
-            lengths.append(gap)
-            offset += gap
-    return tuple(lengths)
+    return ()
 
 
 def check_layout(layout: ShardLayout) -> None:
-    """Check a planned layout against the CF-6 rules.
+    """Check a planned layout against the pure MLX 64B-header-padded rules.
 
-    This is the shape of the gate, applied to a layout this module built.
-    The committed fixtures and the full pre-filter suite belong to the
-    layout validator task; this covers the rules the writer relies on:
-    the aligned data start, an aligned real start for every real tensor,
-    contiguity with no overlap, an aligned padding end, and one padding
-    entry per gap with no tail exception.
+    Enforces:
+    - `data_start % 64 == 0`
+    - zero `__genie_align_*` or virtual padding entries
+    - contiguous non-overlapping tiling covering `region_bytes` exactly
+    - every quantized `U32` weight tensor and every 16B-multiple multi-D weight
+      tensor starts on a 16-byte absolute file offset.
 
     A failure raises `LayoutError` naming the entry it concerns.
     """
@@ -256,6 +254,10 @@ def check_layout(layout: ShardLayout) -> None:
 
     expected_start = 0
     for entry in layout.entries:
+        if entry.is_padding or entry.name.startswith(PAD_PREFIX):
+            raise LayoutError(
+                f"virtual padding entry '{entry.name}' is forbidden in pure MLX layout"
+            )
         if entry.relative_start != expected_start:
             raise LayoutError(
                 f"entry '{entry.name}' starts at {entry.relative_start}, "
@@ -263,33 +265,14 @@ def check_layout(layout: ShardLayout) -> None:
             )
         expected_start = entry.relative_end
 
-        if entry.is_padding:
-            if entry.dtype != PAD_DTYPE:
-                raise LayoutError(
-                    f"padding entry '{entry.name}' has dtype '{entry.dtype}', "
-                    f"not '{PAD_DTYPE}'"
-                )
-            if len(entry.shape) != 1:
-                raise LayoutError(
-                    f"padding entry '{entry.name}' has shape "
-                    f"{list(entry.shape)}, which is not one dimension"
-                )
-            if entry.shape[0] != entry.nbytes:
-                raise LayoutError(
-                    f"padding entry '{entry.name}' declares length "
-                    f"{entry.shape[0]} over a span of {entry.nbytes}"
-                )
-            if entry.relative_end % ALIGNMENT != 0:
-                raise LayoutError(
-                    f"padding entry '{entry.name}' ends at absolute offset "
-                    f"{layout.absolute_end(entry)}, which is not a multiple "
-                    f"of {ALIGNMENT}"
-                )
-        elif entry.relative_start % ALIGNMENT != 0:
+        requires_weight_align = len(entry.shape) >= 2 and (
+            entry.dtype == "U32" or entry.nbytes % WEIGHT_ALIGNMENT == 0
+        )
+        if requires_weight_align and layout.absolute_start(entry) % WEIGHT_ALIGNMENT != 0:
             raise LayoutError(
-                f"real tensor '{entry.name}' starts at absolute offset "
+                f"weight tensor '{entry.name}' starts at absolute offset "
                 f"{layout.absolute_start(entry)}, which is not a multiple "
-                f"of {ALIGNMENT}"
+                f"of {WEIGHT_ALIGNMENT}"
             )
 
     if layout.region_bytes != expected_start:

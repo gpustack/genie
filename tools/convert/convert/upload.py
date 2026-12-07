@@ -1,8 +1,9 @@
-"""Hugging Face Hub model card generation and post-validation upload.
+"""Hugging Face Hub model card generation, post-validation upload, and collection registration.
 
 Uploads a converted output directory to Hugging Face Hub via lazy
 `huggingface_hub.HfApi` after verifying `validate_output(out_dir)` returns
-zero findings.
+zero findings, and optionally registers the uploaded model repository into a
+Hugging Face collection (`--upload-collection <owner/slug>`).
 
 Token resolution precedence:
 1. explicit `--hf-token`
@@ -16,14 +17,15 @@ Raw tokens are never printed, logged, or written to any output file.
 from __future__ import annotations
 
 import importlib
-import json
 import os
 from pathlib import Path
 
+from .models import QWEN3_5, resolve_model_adapter_by_type
 from .validate import validate_output
 
 HF_TOKEN_ENV_VARS = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
 MODEL_CARD_NAME = "README.md"
+_GIB = 1024 ** 3
 
 
 class UploadError(Exception):
@@ -63,6 +65,42 @@ def validate_repo_id(repo_id: str) -> str:
     if len(parts) != 2 or not all(_is_valid_segment(part) for part in parts):
         raise UploadError(
             f"invalid Hugging Face repo ID '{repo_id}'; expected 'owner/name'"
+        )
+    return cleaned
+
+
+def validate_collection_slug(collection_slug: str) -> str:
+    """Validate a Hugging Face collection slug (`owner/collection-slug`).
+
+    Fails fast before any conversion or upload begins when malformed.
+    """
+    if not isinstance(collection_slug, str):
+        raise UploadError(
+            f"invalid Hugging Face collection slug {collection_slug!r}; "
+            "expected 'owner/collection-slug'"
+        )
+    cleaned = collection_slug.strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        raise UploadError(
+            f"invalid Hugging Face collection slug '{collection_slug}'; "
+            "expected 'owner/collection-slug'"
+        )
+    path = Path(cleaned)
+    if path.is_absolute() or cleaned.startswith(".") or cleaned.startswith("~"):
+        raise UploadError(
+            f"invalid Hugging Face collection slug '{collection_slug}'; "
+            "expected 'owner/collection-slug'"
+        )
+    if "\\" in cleaned or cleaned.count(os.sep) != 1 or cleaned.endswith(os.sep):
+        raise UploadError(
+            f"invalid Hugging Face collection slug '{collection_slug}'; "
+            "expected 'owner/collection-slug'"
+        )
+    parts = path.parts
+    if len(parts) != 2 or not all(_is_valid_segment(part) for part in parts):
+        raise UploadError(
+            f"invalid Hugging Face collection slug '{collection_slug}'; "
+            "expected 'owner/collection-slug'"
         )
     return cleaned
 
@@ -142,6 +180,53 @@ def extract_source_license(source_dir: Path | str | None) -> tuple[str | None, s
     return (license_id, license_link)
 
 
+def _format_license(license_id: str | None, license_link: str | None) -> str:
+    if license_id and license_link:
+        return f"[{license_id}]({license_link})"
+    if license_id:
+        return f"`{license_id}`"
+    return "See upstream model repository"
+
+
+def _format_weight_size(total_size: int | None) -> str | None:
+    if not isinstance(total_size, int) or total_size <= 0:
+        return None
+    if total_size >= _GIB:
+        return f"~{total_size / _GIB:.2f} GiB weights"
+    mib = total_size / (1024 ** 2)
+    if mib >= 1.0:
+        return f"~{mib:.2f} MiB weights"
+    return f"{total_size} bytes weights"
+
+
+def _summarize_override_modules(module_bases: list[str]) -> str:
+    """Summarize module base names in a precision tier into concise prose."""
+    leaves: list[str] = []
+    seen: set[str] = set()
+    for base in sorted(module_bases):
+        leaf = base.rsplit(".", 1)[-1]
+        if leaf.isdigit():
+            parent = base.rsplit(".", 2)[-2] if base.count(".") >= 2 else base
+            leaf = f"{parent}.*"
+        if leaf not in seen:
+            seen.add(leaf)
+            leaves.append(leaf)
+    if len(leaves) <= 6:
+        return ", ".join(f"`{leaf}`" for leaf in leaves)
+    shown = ", ".join(f"`{leaf}`" for leaf in leaves[:6])
+    return f"{shown}, and {len(leaves) - 6} more module types"
+
+
+def _preserved_description(model_type: str | None, is_vlm: bool) -> str:
+    adapter = resolve_model_adapter_by_type(model_type) or QWEN3_5
+    parts: list[str] = []
+    if is_vlm:
+        parts.append("`vision_tower.*` / vision encoder")
+    parts.append("norms")
+    parts.extend(adapter.card_preserved_items)
+    return ", ".join(parts)
+
+
 def render_model_card(
     *,
     source_label: str,
@@ -152,94 +237,216 @@ def render_model_card(
     repo_id: str | None = None,
     source_license: str | None = None,
     source_license_link: str | None = None,
+    speculator_license: str | None = None,
+    speculator_license_link: str | None = None,
+    model_type: str | None = None,
+    is_vlm: bool = False,
+    total_size: int | None = None,
+    shard_count: int | None = None,
 ) -> str:
-    """Render a portable Hugging Face README.md model card (no host paths/timestamps/tokens)."""
+    """Render an Inkling2-aligned portable HF README.md model card.
+
+    Emits zero host paths, zero timestamps, and zero tokens.
+    """
     mode = quantization.get("mode", "affine")
     bits = quantization.get("bits", 4)
     group_size = quantization.get("group_size", 64)
     overrides = quantization.get("overrides") or {}
+    is_mixed = isinstance(overrides, dict) and bool(overrides)
+    is_dynamic = is_mixed or (isinstance(preset, str) and preset.endswith("-dynamic"))
 
-    frontmatter = ["---", "library_name: mlx"]
+    source_is_repo = _looks_like_repo_label(source_label)
+    spec_source = speculator.get("source") if isinstance(speculator, dict) else None
+    spec_is_repo = isinstance(spec_source, str) and _looks_like_repo_label(spec_source)
+    spec_path = (
+        speculator.get("path", "speculator")
+        if isinstance(speculator, dict)
+        else "speculator"
+    )
+
+    adapter = resolve_model_adapter_by_type(model_type) or QWEN3_5
+    pipeline_tag = "image-text-to-text" if is_vlm else "text-generation"
+    tags: list[str] = ["gpustack", "genie", "mlx"]
+    if adapter.include_mlx_framework_tag:
+        tags.append("mlx-vlm" if is_vlm else "mlx-lm")
+    if model_type:
+        tags.append(model_type)
+    tags.append("quantized")
+    if is_mixed:
+        tags.append("mixed-precision")
+    if is_dynamic:
+        tags.append("dynamic-quantization")
+    tags.append(f"{bits}-bit")
+    if isinstance(speculator, dict):
+        tags.append("dflash2")
+    if is_vlm:
+        tags.append("multimodal")
+
+    frontmatter: list[str] = ["---", "library_name: mlx"]
     if source_license:
         frontmatter.append(f"license: {source_license}")
     if source_license_link:
         frontmatter.append(f"license_link: {source_license_link}")
-    frontmatter.extend(["tags:", "- gpustack", "- mlx", "- quantized"])
-    source_is_repo = _looks_like_repo_label(source_label)
+    frontmatter.append(f"pipeline_tag: {pipeline_tag}")
+
+    base_models: list[str] = []
     if source_is_repo:
-        frontmatter.append(f"base_model: {source_label}")
+        base_models.append(source_label)
+    if spec_is_repo and spec_source not in base_models:
+        base_models.append(spec_source)
+    if base_models:
+        frontmatter.append("base_model:")
+        for bm in base_models:
+            frontmatter.append(f"  - {bm}")
         frontmatter.append("base_model_relation: quantized")
+
+    frontmatter.append("tags:")
+    for tag in tags:
+        frontmatter.append(f"  - {tag}")
     frontmatter.append("---")
 
     source_url = f"https://huggingface.co/{source_label}" if source_is_repo else None
     source_display = f"[{source_label}]({source_url})" if source_url else f"`{source_label}`"
-    if source_license and source_license_link:
-        license_display = f"[{source_license}]({source_license_link})"
-    elif source_license:
-        license_display = f"`{source_license}`"
-    else:
-        license_display = "See upstream model repository"
+    spec_display = (
+        f"[{spec_source}](https://huggingface.co/{spec_source})"
+        if spec_is_repo
+        else (f"`{spec_source}`" if spec_source else "`bundled`")
+    )
+    target_license_display = _format_license(source_license, source_license_link)
+    spec_license_display = _format_license(
+        speculator_license or source_license,
+        speculator_license_link or (source_license_link if not speculator_license else None),
+    )
 
-    title = repo_id or f"{source_label} (MLX Quantized)"
+    quant_label = f"{bits}-bit dynamic" if is_dynamic else f"{bits}-bit"
+    arch_clause = f" (`{model_type}`)" if model_type else ""
+    spec_path_slash = spec_path + chr(47)
+    intro_extras: list[str] = []
+    if is_vlm:
+        intro_extras.append("preserving the full BF16 vision tower")
+    if isinstance(speculator, dict):
+        intro_extras.append(f"bundling {spec_display} under `{spec_path_slash}`")
+    extras_text = f", {' and '.join(intro_extras)}" if intro_extras else ""
+
+    title = repo_id or f"{source_label} (MLX {quant_label})"
     lines: list[str] = [
         "\n".join(frontmatter),
         "",
         f"# {title}",
         "",
-        "Mixed-precision affine (`group_size = 64`) MLX checkpoint for Apple Silicon (`mlx-lm` / `mlx-vlm`).",
+        f"An MLX-native {'mixed-precision ' if is_mixed else ''}{mode} (`group_size = {group_size}`) "
+        f"{quant_label} quantization of {source_display}{arch_clause} for Apple Silicon, "
+        f"recommended for use with [Genie](https://github.com/gpustack/genie){extras_text}.",
         "",
-        "## Original Model & License",
+        "## Original Models & License",
         "",
-        f"- **Original model**: {source_display}",
-        f"- **Original license**: {license_display}",
-        "",
-        "## Conversion Details",
-        "",
-        f"- **Source**: {source_display}",
-        f"- **Method**: `{method}`",
-        f"- **Quantization**: `{mode}`, default `{bits}-bit`, `group_size = {group_size}`",
+        "| Role | Original Model | Original License |",
+        "| --- | --- | --- |",
+        f"| Target Model | {source_display} | {target_license_display} |",
     ]
-    if preset:
-        lines.append(f"- **Preset**: `{preset}`")
-
-    if isinstance(overrides, dict) and overrides:
-        counts: dict[str, int] = {}
-        for spec in overrides.values():
-            if spec is False:
-                label = "BF16"
-            elif isinstance(spec, dict) and "bits" in spec:
-                label = f"Q{spec['bits']}G{spec.get('group_size', group_size)}"
-            else:
-                label = "custom"
-            counts[label] = counts.get(label, 0) + 1
-        breakdown = ", ".join(f"{label}: {count}" for label, count in sorted(counts.items()))
-        lines.append(
-            f"- **Mixed-precision overrides**: {len(overrides)} module(s) ({breakdown})"
-        )
-
     if isinstance(speculator, dict):
-        spec_source = speculator.get("source", "bundled")
-        spec_path = speculator.get("path", "speculator")
-        spec_display = (
-            f"[{spec_source}](https://huggingface.co/{spec_source})"
-            if isinstance(spec_source, str) and _looks_like_repo_label(spec_source)
-            else f"`{spec_source}`"
-        )
         lines.append(
-            f"- **Speculator**: bundled at `{spec_path}` (source: {spec_display})"
+            f"| Speculative Drafter (`{spec_path_slash}`) | {spec_display} | {spec_license_display} |"
         )
 
-    model_ref = repo_id or "<model-dir>"
+    detail_parts: list[str] = [f"`{quant_label}`"]
+    if preset:
+        detail_parts.append(f"preset `{preset}`")
+    size_str = _format_weight_size(total_size)
+    if size_str:
+        detail_parts.append(size_str)
+    if isinstance(shard_count, int) and shard_count > 0:
+        detail_parts.append(f"{shard_count} Shard{'s' if shard_count != 1 else ''}")
+
     lines.extend(
         [
             "",
-            "## Usage with MLX",
+            f"## Quantization Details ({', '.join(detail_parts)})",
+            "",
+            f"All quantized tensors use standard MLX `{mode}` packing (`group_size = {group_size}`, "
+            f"method `{method}`) in 64-byte header-aligned safetensors with zero virtual padding keys"
+            f"{' and per-module precision overrides in `config.json`' if is_mixed else ''}:",
+            "",
+            "| Precision | Modules | Override Count |",
+            "| --- | --- | ---: |",
+        ]
+    )
+
+    if is_mixed:
+        bf16_overrides: list[str] = []
+        by_bits: dict[int, list[str]] = {}
+        for module_base, spec in sorted(overrides.items()):
+            if spec is False:
+                bf16_overrides.append(module_base)
+            elif isinstance(spec, dict) and isinstance(spec.get("bits"), int):
+                by_bits.setdefault(spec["bits"], []).append(module_base)
+        if bf16_overrides:
+            lines.append(
+                f"| **BF16 (unquantized)** | {_summarize_override_modules(bf16_overrides)} | `{len(bf16_overrides)}` |"
+            )
+        for ov_bits in sorted(by_bits, reverse=True):
+            mod_list = by_bits[ov_bits]
+            lines.append(
+                f"| **{ov_bits}-bit (`Q{ov_bits}G{group_size}`)** | "
+                f"{_summarize_override_modules(mod_list)} | `{len(mod_list)}` |"
+            )
+
+    lines.append(
+        f"| **{bits}-bit (`Q{bits}G{group_size}`)** | Remaining quantized projections | base |"
+    )
+    lines.append(
+        f"| **BF16 (preserved)** | {_preserved_description(model_type, is_vlm)} | preserved |"
+    )
+    if isinstance(speculator, dict):
+        lines.append(
+            f"| **Speculator (`{spec_path_slash}`)** | Bundled {spec_display} drafter | — |"
+        )
+
+    model_flag = f"--model-hf {repo_id}" if repo_id else "--model <model-dir>"
+    auto_spec_note = (
+        f" and automatically loads the bundled `{spec_path_slash}` drafter"
+        if isinstance(speculator, dict)
+        else ""
+    )
+    lines.extend(
+        [
+            "",
+            "## Usage (Recommended: Genie)",
+            "",
+            "We recommend running this checkpoint with [Genie](https://github.com/gpustack/genie), "
+            "a single-binary Apple Silicon LLM inference engine with hardware-routed Metal / Metal 4 "
+            f"kernels, automatic UMA context sizing, zero-copy radix prefix caching{auto_spec_note}.",
+            "",
+            "### Install Genie",
+            "",
+            "Requires an Apple Silicon Mac (macOS 14.0+ compatible, macOS 26.0+ recommended) and Node.js 18+:",
             "",
             "```sh",
-            f"python -m mlx_lm generate --model {model_ref} --prompt \"Write a quick bash script.\"",
+            "npm install -g --ignore-scripts @gpustack/genie",
+            "# or: pnpm add -g --ignore-scripts @gpustack/genie",
+            "```",
             "",
-            f"# Multimodal (mlx-vlm)",
-            f"python -m mlx_vlm generate --model {model_ref} --prompt \"Describe this image.\" --image <path>",
+            "### Serve (Foreground)",
+            "",
+            "```sh",
+            f"genie serve {model_flag}",
+            "```",
+            "",
+            "### Start (Background)",
+            "",
+            "```sh",
+            f"genie start {model_flag}",
+            "genie ps       # status, PID, endpoint, and log path",
+            "genie logs -f  # stream logs",
+            "genie stop     # stop the service",
+            "```",
+            "",
+            "### Generate (One-Shot)",
+            "",
+            "```sh",
+            "genie generate \\",
+            f"  {model_flag} \\",
+            '  --prompt "Write a Python Fibonacci function."',
             "```",
             "",
         ]
@@ -258,6 +465,12 @@ def ensure_model_card(
     repo_id: str | None = None,
     source_license: str | None = None,
     source_license_link: str | None = None,
+    speculator_license: str | None = None,
+    speculator_license_link: str | None = None,
+    model_type: str | None = None,
+    is_vlm: bool = False,
+    total_size: int | None = None,
+    shard_count: int | None = None,
 ) -> bool:
     """Write `<out_dir>/README.md` if absent. Returns True if created."""
     readme = Path(out_dir) / MODEL_CARD_NAME
@@ -272,6 +485,12 @@ def ensure_model_card(
         repo_id=repo_id,
         source_license=source_license,
         source_license_link=source_license_link,
+        speculator_license=speculator_license,
+        speculator_license_link=speculator_license_link,
+        model_type=model_type,
+        is_vlm=is_vlm,
+        total_size=total_size,
+        shard_count=shard_count,
     )
     readme.write_text(body, encoding="utf-8")
     return True
@@ -284,13 +503,19 @@ def upload_model_dir(
     token: str | None = None,
     private: bool = False,
     commit_message: str | None = None,
+    collection_slug: str | None = None,
 ) -> dict:
-    """Validate `out_dir` and upload it to Hugging Face Hub via lazy `HfApi`.
+    """Validate `out_dir`, upload it to HF Hub via lazy `HfApi`, and optionally register in a collection.
 
     Refuses to upload if `validate_output(out_dir)` returns any finding.
     Never returns or logs the resolved token.
     """
     validated_repo = validate_repo_id(repo_id)
+    validated_collection = (
+        validate_collection_slug(collection_slug)
+        if collection_slug is not None
+        else None
+    )
     out = Path(out_dir)
     if not out.is_dir():
         raise UploadError(f"output directory does not exist: {out}")
@@ -329,6 +554,13 @@ def upload_model_dir(
             repo_type="model",
             commit_message=msg,
         )
+        if validated_collection is not None:
+            api.add_collection_item(
+                collection_slug=validated_collection,
+                item_id=validated_repo,
+                item_type="model",
+                exists_ok=True,
+            )
     except Exception as exc:  # noqa: BLE001
         detail = redact_token(str(exc), resolved_token)
         raise UploadError(
@@ -340,6 +572,8 @@ def upload_model_dir(
         "private": bool(private),
         "commit_message": msg,
     }
+    if validated_collection is not None:
+        result["collection_slug"] = validated_collection
     commit_url = getattr(upload_resp, "commit_url", None)
     if isinstance(commit_url, str) and commit_url:
         result["commit_url"] = redact_token(commit_url, resolved_token)

@@ -1,4 +1,4 @@
-"""CF-6 layout arithmetic: alignment, indexed padding and rejections.
+"""Pure MLX 64B-header-aligned layout arithmetic, tensor ordering, and rejections.
 
 These tests build layouts from synthetic tensor specs. They read no model
 file, open no model directory and touch no device. The committed fixture
@@ -10,12 +10,14 @@ import unittest
 from convert.convert import layout
 from convert.convert.layout import (
     ALIGNMENT,
+    HEADER_LENGTH_BYTES,
     PAD_DTYPE,
     PAD_PREFIX,
-    HEADER_LENGTH_BYTES,
+    WEIGHT_ALIGNMENT,
     LayoutError,
     TensorSpec,
     check_layout,
+    order_tensors,
     padding_entry_lengths,
     plan_layout,
     serialize_header,
@@ -36,7 +38,7 @@ class DataStartTests(unittest.TestCase):
         # Entry names of growing length push the header length through
         # every residue modulo 64, so the space count has to carry the
         # alignment for all of them.
-        for length in range(1, 40):
+        for length in range(1, 70):
             tensor = spec("t" * length, 8)
             planned = plan_layout((tensor,))
             self.assertEqual(
@@ -48,152 +50,94 @@ class DataStartTests(unittest.TestCase):
     def test_header_padding_is_spaces_only(self):
         planned = plan_layout((spec("t.a", 8),))
         stripped = planned.header_bytes.rstrip(b" ")
-        self.assertTrue(planned.header_bytes.endswith(b" " * 1))
+        self.assertTrue(planned.header_bytes.endswith(b" "))
         self.assertNotIn(b"\x00", planned.header_bytes)
-        # The padding is whitespace, so the JSON still parses once the
-        # trailing spaces are gone.
         self.assertIn(b'"t.a"', stripped)
 
-    def test_header_padding_does_not_absorb_tensor_alignment(self):
-        # Two tensor sets with identical data but different header
-        # lengths get different data starts, and both still pad the
-        # tensor the same way. Header length never enters the padding
-        # arithmetic, or a long name would align a tensor by accident.
+    def test_no_virtual_genie_align_padding_entries_are_emitted(self):
         short_name = "t.a"
         long_name = "t." + "x" * 120 + ".a"
         short = plan_layout((spec(short_name, 96),))
         long = plan_layout((spec(long_name, 96),))
 
         self.assertNotEqual(short.data_start, long.data_start)
-        self.assertEqual(
-            [entry.nbytes for entry in short.padding_entries],
-            [entry.nbytes for entry in long.padding_entries],
-        )
-        self.assertEqual((32,), padding_entry_lengths((spec(short_name, 96),)))
-        self.assertEqual((32,), padding_entry_lengths((spec(long_name, 96),)))
+        self.assertEqual(short.padding_entries, ())
+        self.assertEqual(long.padding_entries, ())
+        self.assertEqual((), padding_entry_lengths((spec(short_name, 96),)))
+        self.assertEqual((), padding_entry_lengths((spec(long_name, 96),)))
+        for entry in short.entries + long.entries:
+            self.assertFalse(entry.name.startswith(PAD_PREFIX))
 
-    def test_file_size_is_data_start_plus_region_bytes(self):
+    def test_file_size_is_data_start_plus_real_bytes(self):
         planned = plan_layout((spec("t.a", 96), spec("t.b", 10)))
+        self.assertEqual(planned.region_bytes, 106)
+        self.assertEqual(planned.real_bytes, 106)
+        self.assertEqual(planned.alignment_bytes, 0)
+        self.assertEqual(planned.file_size, planned.data_start + planned.region_bytes)
+
+
+class AlignmentAndOrderingTests(unittest.TestCase):
+    def test_multi_d_weights_precede_small_1d_tails_and_stay_16b_aligned(self):
+        # Mix small 1D non-16B tail tensors ahead of 2D/3D GPU weight matrices.
+        tensors = (
+            spec("a.tiny_bias", 10, dtype="BF16", shape=(5,)),
+            spec("b.q4_weight", 256, dtype="U32", shape=(8, 8)),
+            spec("c.odd_u8", 3, dtype="U8", shape=(3,)),
+            spec("d.bf16_mat", 96, dtype="BF16", shape=(6, 8)),
+            spec("e.norm_1d", 128, dtype="BF16", shape=(64,)),
+            spec("f.q4_scales", 16, dtype="BF16", shape=(8, 1)),
+            spec("g.q4_biases", 16, dtype="BF16", shape=(8, 1)),
+        )
+        planned = plan_layout(tensors)
+        check_layout(planned)
+
+        self.assertEqual(planned.padding_entries, ())
+        names = [e.name for e in planned.entries]
+        # Tier 0 (multi-D % 64): b.q4_weight (256)
+        # Tier 1 (multi-D % 16): d.bf16_mat (96), f.q4_scales (16), g.q4_biases (16)
+        # Tier 3 (1D % 64): e.norm_1d (128)
+        # Tier 5 (1D non-16B): a.tiny_bias (10), c.odd_u8 (3)
         self.assertEqual(
-            planned.file_size, planned.data_start + planned.region_bytes
+            names,
+            [
+                "b.q4_weight",
+                "d.bf16_mat",
+                "f.q4_scales",
+                "g.q4_biases",
+                "e.norm_1d",
+                "a.tiny_bias",
+                "c.odd_u8",
+            ],
         )
-        self.assertNotEqual(
-            planned.absolute_end(planned.real_entries[-1]),
-            planned.data_start,
-        )
+        by_name = {e.name: e for e in planned.entries}
+        self.assertEqual(planned.absolute_start(by_name["b.q4_weight"]) % ALIGNMENT, 0)
+        for weight_name in ("b.q4_weight", "d.bf16_mat", "f.q4_scales", "g.q4_biases"):
+            self.assertEqual(
+                planned.absolute_start(by_name[weight_name]) % WEIGHT_ALIGNMENT, 0
+            )
+        self.assertEqual(planned.absolute_start(by_name["e.norm_1d"]) % WEIGHT_ALIGNMENT, 0)
 
-
-class AlignmentTests(unittest.TestCase):
-    def test_every_real_tensor_starts_on_a_boundary(self):
-        planned = plan_layout(
-            (spec("t.a", 96), spec("t.b", 10), spec("t.c", 3), spec("t.d", 64))
+    def test_order_tensors_keeps_packed_weight_before_scales_and_biases(self):
+        tensors = (
+            spec("m.weight", 40, dtype="U32", shape=(1, 10)),
+            spec("m.scales", 2, dtype="BF16", shape=(1, 1)),
+            spec("m.biases", 2, dtype="BF16", shape=(1, 1)),
         )
+        ordered = order_tensors(tensors)
+        self.assertEqual([t.name for t in ordered], ["m.weight", "m.scales", "m.biases"])
+        planned = plan_layout(tensors)
         check_layout(planned)
-        for entry in planned.real_entries:
-            self.assertEqual(planned.absolute_start(entry) % ALIGNMENT, 0)
+        self.assertEqual(planned.absolute_start(planned.entries[0]) % WEIGHT_ALIGNMENT, 0)
 
-    def test_boundary_byte_counts_pad_by_exactly_the_gap(self):
-        cases = (
-            (0, ()),
-            (1, (63,)),
-            (63, (1,)),
-            (64, ()),
-            (65, (63,)),
-            (96, (32,)),
-            (128, ()),
-        )
-        for nbytes, expected in cases:
-            with self.subTest(nbytes=nbytes):
-                planned = plan_layout((spec("t.a", nbytes),))
-                self.assertEqual(
-                    [entry.nbytes for entry in planned.padding_entries],
-                    list(expected),
-                )
-
-    def test_a_32_byte_gap_is_the_measured_shape(self):
-        # CF-6 records that every offending size in the measured artifact
-        # leaves exactly 32 bytes short. The fixture keeps that shape.
-        self.assertEqual((32,), padding_entry_lengths((spec("t.a", 96),)))
-
-    def test_padding_start_misalignment_is_accepted(self):
-        planned = plan_layout((spec("t.a", 96), spec("t.b", 10), spec("t.e", 8)))
-        check_layout(planned)
-        starts = {
-            planned.absolute_start(entry) % ALIGNMENT
-            for entry in planned.padding_entries
-        }
-        # A padding entry begins where the previous real tensor ended,
-        # so its start is misaligned by construction. Requiring an
-        # aligned padding start would reject this layout.
-        self.assertIn(32, starts)
-        self.assertIn(10, starts)
-        self.assertIn(8, starts)
-        self.assertTrue(starts - {0, 32})
-
-    def test_padding_ends_on_a_boundary(self):
+    def test_contiguous_relative_offsets_without_gaps(self):
         planned = plan_layout((spec("t.a", 96), spec("t.b", 10)))
-        for entry in planned.padding_entries:
-            self.assertEqual(planned.absolute_end(entry) % ALIGNMENT, 0)
-
-    def test_tail_padding_has_no_exception(self):
-        planned = plan_layout((spec("t.a", 64), spec("t.b", 96)))
-        self.assertEqual(
-            [entry.name for entry in planned.real_entries], ["t.a", "t.b"]
-        )
-        self.assertEqual(len(planned.padding_entries), 1)
-        tail = planned.padding_entries[0]
-        self.assertEqual(tail.name, planned.padding_name(0))
-        self.assertEqual(tail.relative_end, planned.region_bytes)
+        self.assertEqual(planned.entries[0].header_value()["data_offsets"], [0, 96])
+        self.assertEqual(planned.entries[1].header_value()["data_offsets"], [96, 106])
 
     def test_a_fully_aligned_tensor_set_emits_no_padding(self):
         planned = plan_layout((spec("t.a", 64), spec("t.b", 128)))
         self.assertEqual((), planned.padding_entries)
         self.assertEqual(192, planned.region_bytes)
-
-
-class PaddingEntryTests(unittest.TestCase):
-    def test_names_are_the_prefix_and_a_zero_padded_sequence(self):
-        planned = plan_layout(
-            (spec("t.a", 10), spec("t.b", 10), spec("t.c", 10), spec("t.d", 10))
-        )
-        names = [entry.name for entry in planned.padding_entries]
-        self.assertEqual(
-            [
-                f"{PAD_PREFIX}000000",
-                f"{PAD_PREFIX}000001",
-                f"{PAD_PREFIX}000002",
-                f"{PAD_PREFIX}000003",
-            ],
-            names,
-        )
-        for name in names:
-            self.assertEqual(len(name), len(PAD_PREFIX) + layout.PAD_SEQUENCE_WIDTH)
-
-    def test_sequence_is_per_file(self):
-        first = plan_layout((spec("t.a", 10), spec("t.b", 10)))
-        second = plan_layout((spec("t.a", 10), spec("t.b", 10)))
-        self.assertEqual(
-            [entry.name for entry in first.padding_entries],
-            [entry.name for entry in second.padding_entries],
-        )
-
-    def test_entries_are_one_dimensional_8_bit_unsigned(self):
-        # The first tensor starts at the data start, which is already
-        # aligned, so the gap belongs to the second one.
-        planned = plan_layout((spec("t.a", 64), spec("t.b", 10)))
-        entry = planned.padding_entries[0]
-        self.assertEqual(entry.name, planned.padding_name(0))
-        self.assertEqual(entry.dtype, PAD_DTYPE)
-        self.assertEqual(entry.shape, (54,))
-        self.assertEqual(entry.shape[0], entry.nbytes)
-
-    def test_header_value_carries_relative_offsets(self):
-        planned = plan_layout((spec("t.a", 96), spec("t.b", 10)))
-        value = planned.real_entries[1].header_value()
-        self.assertEqual(value["data_offsets"][0] % ALIGNMENT, 0)
-        self.assertEqual(
-            value["data_offsets"][1] - value["data_offsets"][0], 10
-        )
 
 
 class RejectionTests(unittest.TestCase):
@@ -238,8 +182,6 @@ class RejectionTests(unittest.TestCase):
                     plan_layout((tensor,))
 
     def test_duplicate_names_are_rejected(self):
-        # A duplicate would collapse into one header entry while the data
-        # region still held both tensors' bytes, leaving an unindexed span.
         with self.assertRaises(LayoutError) as caught:
             plan_layout((spec("t.a", 8), spec("t.a", 8)))
         self.assertIn("more than once", str(caught.exception))
@@ -254,52 +196,29 @@ class RejectionTests(unittest.TestCase):
     def test_serialize_header_pads_with_spaces_to_the_data_start(self):
         planned = plan_layout((spec("t.a", 8),))
         header = serialize_header(planned.entries)
-        self.assertEqual(
-            (HEADER_LENGTH_BYTES + len(header)) % ALIGNMENT, 0
-        )
+        self.assertEqual((HEADER_LENGTH_BYTES + len(header)) % ALIGNMENT, 0)
 
 
 class CheckLayoutRejectionTests(unittest.TestCase):
-    """The gate must reject an input it is meant to reject."""
+    """The gate must reject any input violating the pure MLX layout rules."""
 
-    def _broken(self, replace):
-        planned = plan_layout((spec("t.a", 96), spec("t.b", 10), spec("t.c", 64)))
-        entries = [
-            replace(entry) if replace is not None else entry
-            for entry in planned.entries
-        ]
-        return layout.ShardLayout(
-            header_bytes=planned.header_bytes, entries=tuple(entries)
+    def test_a_misaligned_weight_start_is_rejected(self):
+        # Put a 10-byte 1D tensor before a 2D U32 weight so the weight starts at +10.
+        entries = (
+            layout.LayoutEntry("t.bias", "BF16", (5,), 10, 0, False),
+            layout.LayoutEntry("t.w", "U32", (4, 8), 128, 10, False),
         )
-
-    def test_a_misaligned_real_start_is_rejected(self):
-        shifted = self._broken(
-            lambda entry: entry
-            if not entry.is_padding and entry.name == "t.b"
-            else entry
-        )
-        # Shift one real entry by a single byte and leave the gap behind.
         broken = layout.ShardLayout(
-            header_bytes=shifted.header_bytes,
-            entries=tuple(
-                layout.LayoutEntry(
-                    name=entry.name,
-                    dtype=entry.dtype,
-                    shape=entry.shape,
-                    nbytes=entry.nbytes,
-                    relative_start=entry.relative_start + (1 if entry.name == "t.b" else 0),
-                    is_padding=entry.is_padding,
-                )
-                for entry in shifted.entries
-            ),
+            header_bytes=serialize_header(entries), entries=entries
         )
         with self.assertRaises(LayoutError) as caught:
             check_layout(broken)
-        self.assertIn("t.b", str(caught.exception))
+        self.assertIn("t.w", str(caught.exception))
 
     def test_a_gap_is_rejected_as_non_contiguous(self):
+        planned = plan_layout((spec("t.a", 64), spec("t.b", 10)))
         broken = layout.ShardLayout(
-            header_bytes=self._broken(None).header_bytes,
+            header_bytes=planned.header_bytes,
             entries=tuple(
                 layout.LayoutEntry(
                     name=entry.name,
@@ -307,66 +226,35 @@ class CheckLayoutRejectionTests(unittest.TestCase):
                     shape=entry.shape,
                     nbytes=entry.nbytes,
                     relative_start=entry.relative_start + 32,
-                    is_padding=entry.is_padding,
+                    is_padding=False,
                 )
-                for entry in self._broken(None).entries
+                for entry in planned.entries
             ),
         )
         with self.assertRaises(LayoutError) as caught:
             check_layout(broken)
         self.assertIn("starts at", str(caught.exception))
 
-    def test_a_padding_entry_that_is_not_8_bit_is_rejected(self):
-        def swap(entry):
-            if not entry.is_padding:
-                return entry
-            return layout.LayoutEntry(
-                name=entry.name,
-                dtype="I32",
-                shape=entry.shape,
-                nbytes=entry.nbytes,
-                relative_start=entry.relative_start,
-                is_padding=True,
-            )
-
+    def test_virtual_padding_entries_are_rejected(self):
+        entries = (
+            layout.LayoutEntry("t.a", "BF16", (8, 8), 128, 0, False),
+            layout.LayoutEntry(f"{PAD_PREFIX}000000", PAD_DTYPE, (64,), 64, 128, True),
+        )
+        broken = layout.ShardLayout(
+            header_bytes=serialize_header(entries), entries=entries
+        )
         with self.assertRaises(LayoutError) as caught:
-            check_layout(self._broken(swap))
-        self.assertIn(PAD_DTYPE, str(caught.exception))
-
-    def test_a_padding_entry_with_two_dimensions_is_rejected(self):
-        def reshape(entry):
-            if not entry.is_padding:
-                return entry
-            return layout.LayoutEntry(
-                name=entry.name,
-                dtype=PAD_DTYPE,
-                shape=(1, entry.nbytes),
-                nbytes=entry.nbytes,
-                relative_start=entry.relative_start,
-                is_padding=True,
-            )
-
-        with self.assertRaises(LayoutError):
-            check_layout(self._broken(reshape))
-
-    def test_a_padding_end_off_the_boundary_is_rejected(self):
-        def shorten(entry):
-            if not entry.is_padding:
-                return entry
-            return layout.LayoutEntry(
-                name=entry.name,
-                dtype=PAD_DTYPE,
-                shape=(entry.nbytes - 1,),
-                nbytes=entry.nbytes - 1,
-                relative_start=entry.relative_start,
-                is_padding=True,
-            )
-
-        with self.assertRaises(LayoutError):
-            check_layout(self._broken(shorten))
+            check_layout(broken)
+        self.assertIn(PAD_PREFIX, str(caught.exception))
 
     def test_the_planned_layout_passes_its_own_gate(self):
-        planned = plan_layout((spec("t.a", 96), spec("t.b", 10), spec("t.c", 64)))
+        planned = plan_layout(
+            (
+                spec("t.bias", 10, dtype="BF16", shape=(5,)),
+                spec("t.w", 256, dtype="U32", shape=(8, 8)),
+                spec("t.norm", 64, dtype="BF16", shape=(32,)),
+            )
+        )
         check_layout(planned)
 
 

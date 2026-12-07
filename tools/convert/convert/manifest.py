@@ -27,24 +27,35 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-# The quantized classes, in manifest order. A pattern belongs to exactly
-# one of them, or to `preserve`.
-QUANTIZED_CLASSES = (
-    "linear_attention_projection",
-    "full_attention_projection",
-    "common_projection",
-    "embedding_and_head",
+from .models import (
+    ConfigError,
+    PrecisionRule,
+    QUANTIZED_CLASSES_BY_MODEL_TYPE,
+    QWEN3_5,
+    resolve_model_adapter,
+    resolve_model_adapter_by_type,
 )
-INKLING2_MODEL_TYPE = "inkling2_loop"
-INKLING2_QUANTIZED_CLASSES = (
-    "moe_expert_projection",
-    "attention_projection",
-    "embedding_and_head",
+from .models.inkling2 import (
+    INKLING2_MANIFEST_PATH,
+    INKLING2_MODEL_TYPE,
+    INKLING2_QUANTIZED_CLASSES,
 )
-QUANTIZED_CLASSES_BY_MODEL_TYPE = {
-    "qwen3_5": QUANTIZED_CLASSES,
-    INKLING2_MODEL_TYPE: INKLING2_QUANTIZED_CLASSES,
-}
+from .models.minicpm5 import (
+    MINICPM5_MANIFEST_PATH,
+    MINICPM5_MODEL_TYPE,
+    MINICPM5_QUANTIZED_CLASSES,
+)
+from .models.qwen3_5 import (
+    MANIFEST_PATH,
+    QUANTIZED_CLASSES,
+)
+from .models.qwen4 import (
+    QWEN4_MANIFEST_PATH,
+    QWEN4_MODEL_TYPE,
+    QWEN4_QUANTIZED_CLASSES,
+    QWEN4_TEXT_MODEL_TYPE,
+)
+
 PRESERVED_CLASS = "preserve"
 EXCLUDED_CLASS = "exclude"
 
@@ -55,9 +66,6 @@ EXCLUDED_CLASS = "exclude"
 VISION_PREFIX = "model.visual."
 VISION_PREFIXES = ("model.visual.", "model.vision.", "vision_tower.")
 PREDICTION_PREFIX = "mtp."
-
-MANIFEST_PATH = Path(__file__).resolve().parent.parent / "manifest.toml"
-INKLING2_MANIFEST_PATH = Path(__file__).resolve().parent.parent / "manifest_inkling2.toml"
 
 SUPPORTED_BITS = (4, 5, 6, 8)
 SUPPORTED_GROUP_SIZE = 64
@@ -83,14 +91,6 @@ class Match:
 
     class_name: str
     pattern: str
-
-
-@dataclass(frozen=True)
-class PrecisionRule:
-    """One per-tensor precision override rule (`bits=None` means BF16)."""
-
-    pattern: str
-    bits: int | None
 
 
 @dataclass(frozen=True)
@@ -152,10 +152,11 @@ class Manifest:
 
 
 def default_manifest_path_for_config(config: dict) -> Path:
-    """Return the committed manifest path matching `config`'s model_type."""
-    if isinstance(config, dict) and config.get("model_type") == INKLING2_MODEL_TYPE:
-        return INKLING2_MANIFEST_PATH
-    return MANIFEST_PATH
+    """Return the committed manifest path matching `config`."""
+    try:
+        return resolve_model_adapter(config).manifest_path
+    except ConfigError:
+        return MANIFEST_PATH
 
 
 def load(path: Path | str = MANIFEST_PATH) -> Manifest:
@@ -293,84 +294,6 @@ def parse_rule(spec: str) -> PrecisionRule:
     )
 
 
-def _boundary_and_gate_rules(bits: int | None) -> list[PrecisionRule]:
-    """Rules for embeddings, output head, and GDN decay/update gates."""
-    return [
-        PrecisionRule("model.language_model.embed_tokens.weight", bits),
-        PrecisionRule("model.embed_tokens.weight", bits),
-        PrecisionRule("lm_head.weight", bits),
-        PrecisionRule(
-            "model.language_model.layers.*.linear_attn.in_proj_a.weight", bits
-        ),
-        PrecisionRule(
-            "model.language_model.layers.*.linear_attn.in_proj_b.weight", bits
-        ),
-        PrecisionRule("model.layers.*.linear_attn.in_proj_a.weight", bits),
-        PrecisionRule("model.layers.*.linear_attn.in_proj_b.weight", bits),
-    ]
-
-
-def _attention_rules(bits: int | None) -> list[PrecisionRule]:
-    """Rules for full self-attention projections (including optional MTP head)."""
-    return [
-        PrecisionRule(
-            "model.language_model.layers.*.self_attn.*_proj.weight", bits
-        ),
-        PrecisionRule("model.layers.*.self_attn.*_proj.weight", bits),
-        PrecisionRule("mtp.layers.*.self_attn.*_proj.weight", bits),
-        PrecisionRule("mtp.fc.weight", bits),
-    ]
-
-
-def _boundary_mlp_and_gdn_out_rules(
-    bits: int | None, *, num_hidden_layers: int | None
-) -> list[PrecisionRule]:
-    """Rules for first/last MLP layers and GDN output projections."""
-    rules: list[PrecisionRule] = [
-        PrecisionRule(
-            "model.language_model.layers.0.mlp.*_proj.weight", bits
-        ),
-        PrecisionRule("model.layers.0.mlp.*_proj.weight", bits),
-        PrecisionRule(
-            "model.language_model.layers.*.linear_attn.out_proj.weight", bits
-        ),
-        PrecisionRule("model.layers.*.linear_attn.out_proj.weight", bits),
-    ]
-    if num_hidden_layers is not None and num_hidden_layers > 0:
-        last = num_hidden_layers - 1
-        rules.append(
-            PrecisionRule(
-                f"model.language_model.layers.{last}.mlp.*_proj.weight", bits
-            )
-        )
-        rules.append(
-            PrecisionRule(f"model.layers.{last}.mlp.*_proj.weight", bits)
-        )
-    return rules
-
-
-def _inkling2_boundary_rules(bits: int | None) -> list[PrecisionRule]:
-    """Rules for Inkling-2-Mini embeddings and output head."""
-    return [
-        PrecisionRule("model.llm.embed.weight", bits),
-        PrecisionRule("model.llm.unembed.weight", bits),
-        PrecisionRule("model.llm.embed_tokens.weight", bits),
-        PrecisionRule("lm_head.weight", bits),
-    ]
-
-
-def _inkling2_attention_rules(bits: int | None) -> list[PrecisionRule]:
-    """Rules for Inkling-2-Mini attention projections."""
-    return [
-        PrecisionRule("model.llm.layers.*.attn.wq_du.weight", bits),
-        PrecisionRule("model.llm.layers.*.attn.wk_dv.weight", bits),
-        PrecisionRule("model.llm.layers.*.attn.wv_dv.weight", bits),
-        PrecisionRule("model.llm.layers.*.attn.wo_ud.weight", bits),
-        PrecisionRule("model.llm.layers.*.attn.wr_du.weight", bits),
-        PrecisionRule("model.llm.layers.*.attn.gate_attn.weight", bits),
-    ]
-
-
 def build_preset_rules(
     preset: str,
     *,
@@ -391,66 +314,8 @@ def build_preset_rules(
     if preset == "q8":
         return 8, ()
 
-    if model_type == INKLING2_MODEL_TYPE:
-        if preset == "q4-dynamic":
-            # MoE experts at Q4G64; attention projections at Q6G64; embed/unembed at Q8G64.
-            rules = [
-                *_inkling2_boundary_rules(8),
-                *_inkling2_attention_rules(6),
-            ]
-            return 4, tuple(rules)
-        if preset == "q5-dynamic":
-            # MoE experts at Q5G64; attention projections & embed/unembed at Q8G64.
-            rules = [
-                *_inkling2_boundary_rules(8),
-                *_inkling2_attention_rules(8),
-            ]
-            return 5, tuple(rules)
-        if preset == "q6-dynamic":
-            # MoE experts at Q6G64; attention projections & embed/unembed at Q8G64.
-            rules = [
-                *_inkling2_boundary_rules(8),
-                *_inkling2_attention_rules(8),
-            ]
-            return 6, tuple(rules)
-        # `q8-dynamic`: MoE experts & attention at Q8G64; embed/unembed in BF16.
-        return 8, tuple(_inkling2_boundary_rules(None))
-
-    if preset == "q4-dynamic":
-        # Unsloth-Dynamic-aligned mixed precision on top of Q4G64.
-        rules = [
-            *_boundary_and_gate_rules(8),
-            *_attention_rules(6),
-            *_boundary_mlp_and_gdn_out_rules(
-                6, num_hidden_layers=num_hidden_layers
-            ),
-        ]
-        return 4, tuple(rules)
-
-    if preset == "q5-dynamic":
-        # Mixed precision on top of Q5G64: 8-bit boundary/gates/attention, 6-bit out_proj & first/last MLP.
-        rules = [
-            *_boundary_and_gate_rules(8),
-            *_attention_rules(8),
-            *_boundary_mlp_and_gdn_out_rules(
-                6, num_hidden_layers=num_hidden_layers
-            ),
-        ]
-        return 5, tuple(rules)
-
-    if preset == "q6-dynamic":
-        # Mixed precision on top of Q6G64: 8-bit boundary/gates/attention/out_proj & first/last MLP.
-        rules = [
-            *_boundary_and_gate_rules(8),
-            *_attention_rules(8),
-            *_boundary_mlp_and_gdn_out_rules(
-                8, num_hidden_layers=num_hidden_layers
-            ),
-        ]
-        return 6, tuple(rules)
-
-    # `q8-dynamic`: near-lossless Q8G64 with unquantized BF16 embeddings, head, and GDN gates.
-    return 8, tuple(_boundary_and_gate_rules(None))
+    adapter = resolve_model_adapter_by_type(model_type) or QWEN3_5
+    return adapter.build_dynamic_preset_rules(preset, num_hidden_layers)
 
 
 def module_base_name(weight_key: str) -> str:
@@ -665,9 +530,9 @@ def _build(document: dict, digest: str, source_name: str) -> Manifest:
     }
     if "model_type" in document:
         known.add("model_type")
-    if model_type != "qwen3_5" or EXCLUDED_CLASS in document:
-        if model_type != "qwen3_5":
-            known.add(EXCLUDED_CLASS)
+    adapter = resolve_model_adapter_by_type(model_type)
+    if adapter is not None and adapter.allows_manifest_exclude:
+        known.add(EXCLUDED_CLASS)
     unknown = sorted(set(document) - known)
     if unknown:
         raise ManifestError(

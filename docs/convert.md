@@ -1,6 +1,6 @@
 # Model Conversion
 
-`tools/convert` converts a BF16 source checkpoint (local directory or Hugging Face repo ID) into a quantized MLX-compatible weight directory for `genie`. It supports affine group-64 quantization at 4-bit (`Q4G64`), 6-bit (`Q6G64`), 8-bit (`Q8G64`), mixed-precision presets (`q4-dynamic`), per-tensor `--rule` overrides, offline AWQ activation-aware calibration (`--method awq`) with local calibration dataset caching, and optional DFlash2 `--speculator` bundling.
+`tools/convert` converts a source checkpoint (local directory or Hugging Face repo ID) into a pure MLX-compatible quantized weight directory loadable by `genie`, `mlx-lm`, `mlx-vlm`, `omlx`, and `splash`. It supports affine group-64 quantization at 4-bit (`Q4G64`), 5-bit (`Q5G64`), 6-bit (`Q6G64`), and 8-bit (`Q8G64`), architecture-aware dynamic mixed-precision presets (`q4-dynamic`, `q5-dynamic`, `q6-dynamic`, `q8-dynamic`), per-tensor `--rule` overrides, offline AWQ activation-aware calibration (`--method awq`) with local calibration dataset caching, optional DFlash2 `--speculator` bundling, and Hugging Face Hub upload with optional collection registration (`--upload-collection`).
 
 The default `--method rtn` local-directory path uses **Python 3.11+ standard library only** (accelerating with `mlx` automatically when installed). Optional dependencies (`mlx`, `mlx-lm`, `huggingface-hub`, `datasets`) are imported lazily only when requested.
 
@@ -22,10 +22,10 @@ Convert a local directory or Hugging Face repo into a quantized output directory
 PYTHONPATH=tools python3 tools/convert/cli.py convert \
   --source <model-dir|org/model> \
   --out <output-dir> \
-  [--preset <q4|q4-dynamic|q6|q8>] \
-  [--bits <4|6|8>] \
+  [--preset <q4|q4-dynamic|q5|q5-dynamic|q6|q6-dynamic|q8|q8-dynamic>] \
+  [--bits <4|5|6|8>] \
   [--group-size 64] \
-  [--rule <pattern>:<4|6|8|bf16>]... \
+  [--rule <pattern>:<4|5|6|8|bf16>]... \
   [--method <rtn|awq>] \
   [--calibration-data <preset|path|hf:org/dataset>] \
   [--calibration-samples <n>] \
@@ -34,6 +34,7 @@ PYTHONPATH=tools python3 tools/convert/cli.py convert \
   [--speculator <dir|org/drafter>] \
   [--no-mtp] \
   [--upload-repo <owner/name>] \
+  [--upload-collection <owner/slug>] \
   [--hf-token <token>] \
   [--upload-private] \
   [--upload-commit-message <msg>] \
@@ -44,11 +45,11 @@ PYTHONPATH=tools python3 tools/convert/cli.py convert \
 | --- | --- | --- |
 | `--source <dir\|hf-repo>` | required | Read-only local checkpoint directory or Hugging Face repo ID (`org/model`, downloaded lazily via `huggingface_hub`) |
 | `--out <dir>` | required | Output directory (must not exist or must be empty) |
-| `--manifest <toml>` | [tools/convert/manifest.toml](../tools/convert/manifest.toml) | Quantization manifest TOML (`mode = "affine"`, `group_size = 64`) |
-| `--preset <name>` | `q4` (or manifest default when `--manifest` is passed) | Precision preset: `q4`, `q4-dynamic`, `q6`, or `q8` |
-| `--bits <4\|6\|8>` | preset/manifest | Override the base bit width (`4`, `6`, or `8`) |
+| `--manifest <toml>` | auto-selected by `model_type` | Quantization manifest TOML (`mode = "affine"`, `group_size = 64`): [manifest.toml](../tools/convert/manifest.toml), [manifest_qwen4.toml](../tools/convert/manifest_qwen4.toml), [manifest_minicpm5.toml](../tools/convert/manifest_minicpm5.toml), or [manifest_inkling2.toml](../tools/convert/manifest_inkling2.toml) |
+| `--preset <name>` | `q4` (or manifest default when `--manifest` is passed) | Precision preset: `q4`, `q4-dynamic`, `q5`, `q5-dynamic`, `q6`, `q6-dynamic`, `q8`, or `q8-dynamic` |
+| `--bits <4\|5\|6\|8>` | preset/manifest | Override the base bit width (`4`, `5`, `6`, or `8`) |
 | `--group-size <64>` | `64` | Quantization group size (must be `64`) |
-| `--rule <glob>:<target>` | none | Repeatable per-tensor override where `<target>` is `4`, `6`, `8`, or `bf16` (later rules override earlier ones) |
+| `--rule <glob>:<target>` | none | Repeatable per-tensor override where `<target>` is `4`, `5`, `6`, `8`, or `bf16` (later rules override earlier ones) |
 | `--method <rtn\|awq>` | `rtn` | Quantization method: `rtn` (round-to-nearest, stdlib-only) or `awq` (offline activation-aware scale folding via MLX) |
 | `--calibration-data <spec>` | `tulu3` | Calibration preset (`tulu3`, `bartowski-v3`, `pile-val`, `neuralmagic`), local `.txt`/`.jsonl` path, or `hf:<org/dataset>` |
 | `--calibration-samples <n>` | `256` | Number of calibration samples to load/cache for AWQ |
@@ -57,31 +58,50 @@ PYTHONPATH=tools python3 tools/convert/cli.py convert \
 | `--speculator <dir\|hf-repo>` | none | Optional DFlash2 drafter directory or HF repo ID bundled into `<out>/speculator/` (automatically drops `mtp.*`) |
 | `--no-mtp` | `false` | Drop native `mtp.*` multi-token prediction weights even when no drafter is bundled |
 | `--upload-repo <owner/name>` | none | Validate `<out>` and upload it to Hugging Face Hub via lazy `huggingface_hub.HfApi` |
+| `--upload-collection <owner/slug>` | none | Optional Hugging Face collection slug (e.g. `gpustack/genie`) to register `--upload-repo` into via `add_collection_item` |
 | `--hf-token <token>` | `$HF_TOKEN` / `$HUGGING_FACE_HUB_TOKEN` / cached login | Optional Hugging Face token for gated `--source`/`--speculator` downloads and `--upload-repo` uploads (never logged or written to output files) |
 | `--upload-private` | `false` | Create or target a private Hugging Face Hub repository when `--upload-repo` is set |
 | `--upload-commit-message <msg>` | auto summary | Optional commit message for Hugging Face Hub `upload_folder` |
 
 #### Precision Presets
 
-- **`q4`**: Uniform 4-bit (`Q4G64`, identical to committed `manifest.toml`). Shards are named `*-q4g64.safetensors`.
-- **`q4-dynamic`**: Unsloth-Dynamic-inspired mixed precision over a 4-bit base (`*-mixed-g64.safetensors`):
-  - **8-bit (`Q8G64`)**: `embed_tokens.weight`, `lm_head.weight`, `layers.*.linear_attn.in_proj_a.weight`, `layers.*.linear_attn.in_proj_b.weight`.
-  - **6-bit (`Q6G64`)**: `layers.*.self_attn.*_proj.weight` (`q/k/v/o_proj`), `layers.0.mlp.*_proj.weight`, last layer `layers.<N-1>.mlp.*_proj.weight`, and `layers.*.linear_attn.out_proj.weight`.
-  - **4-bit (`Q4G64`)**: remaining quantized text projections.
-  - **BF16 (preserved)**: norms, `A_log`, `dt_bias`, `conv1d.weight`, and `model.visual.*`.
-- **`q6`**: Uniform 6-bit (`Q6G64`, shards named `*-q6g64.safetensors`).
-- **`q8`**: Uniform 8-bit (`Q8G64`, shards named `*-q8g64.safetensors`).
+Uniform presets (`q4`, `q5`, `q6`, `q8`) quantize all manifest-selected weights at one bit width (`-q4g64`, `-q5g64`, `-q6g64`, `-q8g64`). Dynamic mixed-precision presets (`q4-dynamic`, `q5-dynamic`, `q6-dynamic`, `q8-dynamic`, emitting `*-mixed-g64.safetensors`) tailor per-module precision to each architecture:
+
+- **`qwen4_moe`** ([manifest_qwen4.toml](../tools/convert/manifest_qwen4.toml)):
+  - **`q4-dynamic`**: `switch_mlp.*` routed experts & PLE `ngram_embedding.*` at `Q4G64`; QSA/GDN/shared-expert/PLE projections at `Q6G64`; `embed_tokens`, `lm_head`, QSA `indexer.index_qk_proj`, GDN `in_proj_{a,b}`, `shared_expert_gate`, and hyper-connections (`*_hyper_connection.*`, `hyper_connection_mixer.*`) at `Q8G64`.
+  - **`q5-dynamic`** / **`q6-dynamic`**: `switch_mlp.*` & PLE `ngram_embedding.*` at `Q5G64` / `Q6G64`; all trunk, hyper-connection, and boundary projections at `Q8G64`.
+  - **`q8-dynamic`**: routed experts, PLE, trunk, and hyper-connections at `Q8G64`; `embed_tokens`, `lm_head`, QSA `indexer.index_qk_proj`, GDN `in_proj_{a,b}`, and `shared_expert_gate` preserved in BF16.
+  - **BF16 (preserved)**: `vision_tower.*`, MoE routers (`mlp.gate`), all norms, `A_log`, `dt_bias`, and `conv1d.weight`.
+- **`minicpm5_moe`** ([manifest_minicpm5.toml](../tools/convert/manifest_minicpm5.toml)):
+  - **`q4-dynamic`**: routed `switch_mlp.*` at `Q4G64`; dense MLP, attention, and `shared_experts.*` at `Q6G64`; `embed_tokens` and `lm_head` preserved in BF16.
+  - **`q5-dynamic`** / **`q6-dynamic`**: routed `switch_mlp.*` at `Q5G64` / `Q6G64`; dense MLP, attention, and `shared_experts.*` at `Q8G64`; `embed_tokens` and `lm_head` preserved in BF16.
+  - **`q8-dynamic`**: routed, dense, shared, and attention projections at `Q8G64`; `embed_tokens` and `lm_head` preserved in BF16.
+  - **BF16 (preserved)**: norms and MoE routers (`mlp.gate.weight`, `mlp.gate.e_score_correction_bias`).
+- **`qwen3_5`** ([manifest.toml](../tools/convert/manifest.toml)):
+  - **`q4-dynamic`**: `embed_tokens`, `lm_head`, and GDN `in_proj_{a,b}` at `Q8G64`; full `self_attn.*_proj`, first/last MLP, and GDN `out_proj` at `Q6G64`; remaining quantized text projections at `Q4G64`; norms, `A_log`, `dt_bias`, `conv1d`, and `model.visual.*` preserved in BF16.
+  - **`q5-dynamic`** / **`q6-dynamic`** / **`q8-dynamic`**: monotonic mixed-precision ladder up to BF16 boundary & GDN gates on `q8-dynamic`.
+- **`inkling2_loop`** ([manifest_inkling2.toml](../tools/convert/manifest_inkling2.toml)):
+  - **`q4-dynamic`** / **`q5-dynamic`** / **`q6-dynamic`** / **`q8-dynamic`**: routed MoE experts at base bits, attention projections promoted (`Q6G64`/`Q8G64`), boundary embed/unembed at `Q8G64` (or BF16 on `q8-dynamic`), vision tower & loop controllers preserved in BF16.
 
 Per-tensor `--rule` flags apply in order on top of the preset, e.g.:
 
 ```sh
 PYTHONPATH=tools python3 tools/convert/cli.py convert \
-  --source nerkyor/Qwen3.8-27B \
-  --out ./qwen3_8-27b-dynamic \
+  --source Qwen/Qwen4-35B-A3B \
+  --out ./qwen4-35b-a3b-4bit-dynamic \
   --preset q4-dynamic \
-  --rule 'lm_head.weight:8' \
-  --rule '*down_proj.weight:6'
+  --speculator RadixArk/Qwen4-35B-A3B-Dflash2
 ```
+
+#### Qwen4 Universal MLX Sanitization
+
+When converting `qwen4_moe` / `qwen4_moe_text` checkpoints from Hugging Face BF16 sources, `tools/convert` exports directly in `mlx_lm.convert` `sanitize()` layout so `genie` (`NormWeightCentering::OneCentered`), `mlx-lm`, `mlx-vlm`, `omlx`, and `splash` all load the same checkpoint cleanly:
+
+- **Prefix normalization**: rewrites `model.language_model.*` to `model.*` and `model.visual.*` to `vision_tower.*` (and drops `mtp.*`).
+- **One-centered norms**: pre-folds `+1.0` in FP32 into the 8 zero-centered norm families (`q_layernorm`, `k_layernorm`, `q_norm`, `k_norm`, `hc_norm`, `norm_key`, `norm_query`, `norm_conv`) when converting a zero-centered source, while never shifting `linear_attn.norm.weight` (and never double-folding an already one-centered source).
+- **Conv1d layout**: transposes `linear_attn.conv1d.weight` and `ple.conv1d.weight` from `[C, 1, K]` to MLX `[C, K, 1]`.
+- **Streaming MoE & PLE conversion**: splits fused `mlp.experts.gate_up_proj` and `down_proj` into `mlp.switch_mlp.{gate_proj,up_proj,down_proj}`, and streams sharded flat PLE `ngram_embedding.shard_{0..N-1}` tables into per-head `ngram_embedding.{0..H-1}` tables with bounded RAM (dropping config-rebuilt hash constants).
+- **Folded hyper-connections with oMLX alias parity**: concatenates `input_mix_weight_down` + `block_inject_weight` along axis 0 and mirrors per-module `config.json` quantization overrides onto `block_inject_weight` so `omlx`'s runtime split constructs matching bit widths.
 
 #### Offline AWQ Calibration & Cache Layout
 
@@ -108,40 +128,44 @@ When a non-empty cached `.jsonl` exists and matches its `.meta.json` SHA-256 dig
 
 #### Speculator Bundling (`--speculator`)
 
-Pass `--speculator <dir|org/drafter>` to validate and bundle a DFlash2 drafter into `<out>/speculator/`. The converter verifies `config.json` and at least one `.safetensors` file before writing shards, copies the speculator into `<out>/speculator/`, and records portable metadata under `profile.json` (`"speculator"`). Once bundled, `genie serve --model <out>` auto-discovers `<out>/speculator/` out of the box.
+Pass `--speculator <dir|org/drafter>` to validate and bundle a DFlash2 drafter (for example `RadixArk/Qwen4-35B-A3B-Dflash2`) into `<out>/speculator/`. The converter verifies `config.json` and at least one `.safetensors` file before writing shards, copies the speculator into `<out>/speculator/`, drops `mtp.*`, and records portable metadata under `profile.json` (`"speculator"`). Once bundled, `genie serve --model <out>` auto-discovers `<out>/speculator/` out of the box.
 
-#### Hugging Face Hub Upload (`--upload-repo`)
+#### Hugging Face Hub Upload (`--upload-repo`, `--upload-collection`)
 
-Pass `--upload-repo <owner/name>` to publish the converted output directory directly to Hugging Face Hub after conversion:
+Pass `--upload-repo <owner/name>` to publish the converted output directory directly to Hugging Face Hub after conversion, and optionally `--upload-collection <owner/slug>` to add the uploaded model to a Hugging Face collection:
 
 ```sh
 HF_TOKEN=hf_... PYTHONPATH=tools python3 tools/convert/cli.py convert \
-  --source nerkyor/Qwen3.8-27B \
-  --out ./qwen3_8-27b-dynamic \
+  --source Qwen/Qwen4-35B-A3B \
+  --out ./qwen4-35b-a3b-4bit-dynamic \
   --preset q4-dynamic \
-  --upload-repo my-org/Qwen3.8-27B-Q4-Dynamic \
-  --upload-private
+  --speculator RadixArk/Qwen4-35B-A3B-Dflash2 \
+  --upload-repo gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic \
+  --upload-collection gpustack/genie
 ```
 
 Safety guarantees:
 
-- **Fail-fast repo check**: `--upload-repo` is validated (`owner/name`) before reading or downloading the source model or creating `--out`.
+- **Fail-fast repo & collection checks**: `--upload-repo` and `--upload-collection` are validated (`owner/name`) before reading or downloading the source model or creating `--out`. Passing `--upload-collection` without `--upload-repo` is refused immediately.
 - **Validate-before-upload gate**: `validate_output(<out>)` runs automatically before uploading; any finding aborts the upload before contacting Hugging Face Hub.
-- **Model card**: if `<out>/README.md` does not already exist, a portable MLX model card (source name, preset/quantization overrides, method, optional speculator, and `mlx_lm` / `mlx_vlm` usage — no host paths, timestamps, or tokens) is written before upload.
+- **Model card**: if `<out>/README.md` does not already exist, a portable MLX model card (YAML frontmatter with `library_name: mlx`, upstream license, `pipeline_tag`, `base_model`, tags; `## Original Models & License` table; `## Quantization Details` table; and `## Usage` for `genie` and `mlx_lm`/`mlx_vlm` — no host paths, timestamps, or tokens) is written before upload.
+- **Collection registration**: when `--upload-collection` is passed, `api.add_collection_item(collection_slug=..., item_id=upload_repo, item_type="model", exists_ok=True)` runs right after `upload_folder` succeeds.
 - **Token resolution & redaction**: `--hf-token` takes precedence over `HF_TOKEN`, then `HUGGING_FACE_HUB_TOKEN`, then local `huggingface_hub` cached login. The resolved token is also passed to `snapshot_download` for gated remote `--source` and `--speculator` repos, and is never printed, logged, or written into any output file.
 
 #### Source Directory Requirements
 
-- Architecture gate: supports both VLM (`architectures: ["Qwen3_5ForConditionalGeneration"]`, `model_type: "qwen3_5"`, `text_config.model_type: "qwen3_5_text"`, `vision_config.model_type` in `["qwen3_5_vision", "qwen3_5"]`) and text-only checkpoints (`architectures: ["Qwen3_5ForCausalLM"]`, `model_type` in `["qwen3_5_text", "qwen3_5"]`). Unrelated architectures are refused before writing output.
+- Supported architectures:
+  - `qwen4_moe` (`Qwen4MoeForConditionalGeneration`) and `qwen4_moe_text` (`Qwen4MoeForCausalLM`)
+  - `minicpm5_moe` (`MiniCPM5MoEForCausalLM`)
+  - `inkling2_loop` (`Inkling2LoopForConditionalGeneration`)
+  - `qwen3_5` VLM (`Qwen3_5ForConditionalGeneration`) and text-only (`Qwen3_5ForCausalLM`)
+  Unrelated architectures are refused before writing output.
 - `model.safetensors.index.json` (plus all referenced shards) or single-file `model.safetensors`.
 - Optional `SHA256SUMS`: if present, all source shards are verified before conversion; mismatches abort without writing shards.
-- Required runtime files copied to `--out`: `config.json`, `generation_config.json`, `tokenizer.json`, `tokenizer_config.json`, plus `chat_template.jinja`, `preprocessor_config.json`, `video_preprocessor_config.json` (all 7 required for VLM; vision preprocessors optional for text-only).
-
-For `qwen3_5` checkpoints declaring `mtp_num_hidden_layers > 0`, native `mtp.*` head weights are retained and quantized automatically when no `--speculator` or `--bundle-drafter` is supplied (so models without a DFlash2 drafter can use built-in MTP self-speculation). Passing `--speculator`, `--bundle-drafter`, `--hadamard`, or `--no-mtp` excludes `mtp.*` before manifest pattern matching. Remaining keys must match exactly one rule in the manifest (`fnmatchcase`); source shards holding only excluded keys produce no output shard.
 
 ### `validate`
 
-Verify the layout, quantization shapes, MLX `config.json` agreement, optional `speculator/` bundle, and index invariants of a converted output directory:
+Verify the pure MLX 64B-header-padded layout (zero `__genie_align_*` keys, `data_base % 64 == 0`, GPU weight `file_offset % 16 == 0`), `model.safetensors.index.json`, quantization shapes, MLX `config.json` agreement (including Qwen4 `block_inject_weight` aliases), optional `speculator/` bundle, and index invariants of a converted output directory:
 
 ```sh
 PYTHONPATH=tools python3 tools/convert/cli.py validate --out <output-dir>
@@ -176,15 +200,16 @@ A completed `convert` run writes:
 
 ```text
 <output-dir>/
-├── model-00001-of-0000N-<suffix>.safetensors  # -q4g64, -q6g64, -q8g64, or -mixed-g64
+├── model-00001-of-0000N-<suffix>.safetensors  # -q4g64, -q5g64, -q6g64, -q8g64, or -mixed-g64
 ├── ...
-├── index.json                                 # metadata (with quantization.overrides when mixed), weight_map, padding_map
-├── profile.json                               # architecture, layer split, load transforms, inventory, optional speculator
-├── config.json                                # includes MLX "quantization" block matching index.json
+├── model.safetensors.index.json               # standard HF/MLX shard index (weight_map + metadata.total_size)
+├── index.json                                 # converter metadata, quantization overrides, source_shards, weight_map
+├── profile.json                               # architecture, layer split, norm centering, inventory, optional speculator
+├── config.json                                # includes MLX "quantization" block matching shards
 ├── generation_config.json
 ├── tokenizer.json
 ├── tokenizer_config.json
-├── chat_template.jinja                        # required for VLM; copied when present for text-only
+├── chat_template.jinja                        # when present in source
 ├── preprocessor_config.json                   # VLM
 ├── video_preprocessor_config.json             # VLM
 └── speculator/                                # optional DFlash2 drafter when --speculator is passed
@@ -192,7 +217,7 @@ A completed `convert` run writes:
     └── model.safetensors
 ```
 
-Quantized modules are emitted as `.weight` (`U32`, packed little-endian 4/6/8-bit), `.scales` (`BF16`), and `.biases` (`BF16`) tensors matching `mlx.core.dequantize`. Preserved tensors (such as `model.visual.*`, norms, `A_log`, `dt_bias`, `conv1d.weight`, and any `:bf16` overrides) are stored verbatim. Every real tensor and shard data region starts on a 64-byte boundary.
+Quantized modules are emitted as `.weight` (`U32`, packed little-endian 4/5/6/8-bit), `.scales` (`BF16`), and `.biases` (`BF16`) tensors matching `mlx.core.dequantize`. Preserved tensors are stored without quantization. Each output shard pads its safetensors JSON header with trailing ASCII spaces (`0x20`) so `data_base = 8 + header_len` is an exact multiple of 64 bytes, orders 64B/16B-aligned multi-dimensional weight tensors before small 1D tail tensors so every GPU weight tensor satisfies `file_offset % 16 == 0`, and emits **zero** `__genie_align_*` virtual padding keys.
 
 ## Verification
 

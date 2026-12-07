@@ -149,6 +149,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="optional commit message for Hugging Face Hub upload",
     )
+    convert.add_argument(
+        "--upload-collection",
+        default=None,
+        metavar="OWNER/SLUG",
+        help="optional Hugging Face collection slug (e.g. gpustack/genie) to register the uploaded repo into",
+    )
 
     validate = subparsers.add_parser("validate", help="validate a converted output")
     validate.add_argument("--out", required=True, help="converted output directory")
@@ -214,6 +220,8 @@ def _convert(args) -> int:
         print("mtp      : disabled (--no-mtp)", flush=True)
     if args.upload_repo is not None:
         print(f"upload   : {args.upload_repo}", flush=True)
+    if args.upload_collection is not None:
+        print(f"collection: {args.upload_collection}", flush=True)
 
     resolved_token = resolve_hf_token(args.hf_token)
     try:
@@ -239,6 +247,7 @@ def _convert(args) -> int:
             hf_token=args.hf_token,
             upload_private=args.upload_private,
             upload_commit_message=args.upload_commit_message,
+            upload_collection=args.upload_collection,
         )
     except Exception as exc:  # noqa: BLE001 - a refusal is the command's product
         detail = redact_token(str(exc), resolved_token)

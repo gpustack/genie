@@ -525,7 +525,7 @@ class RefusalTest(unittest.TestCase):
 
 # Recorded from the writer that quantized each tensor whole, before the
 # writer streamed in row blocks. The streaming writer must reproduce it.
-GOLDEN_SHA256 = "87d81a573315e265ef9545cedc293cb01695d8f813f5bd6787963532fdbf45ec"
+GOLDEN_SHA256 = "70c0c8ba4211d91903701a85b39260502a297c612d4a44accaa3d6df50c17d9c"
 
 
 if __name__ == "__main__":

@@ -207,6 +207,21 @@ def build_index(
     }
 
 
+def build_safetensors_index(index_document: dict) -> dict:
+    """Build standard Hugging Face / MLX `model.safetensors.index.json`.
+
+    Contains only `metadata.total_size` and `weight_map` with zero
+    virtual padding keys, matching `gpustack/Inkling-2-Mini-MLX-4bit-dynamic`
+    and standard MLX/HF conventions.
+    """
+    metadata = index_document.get("metadata", {})
+    weight_map = index_document.get("weight_map", {})
+    return {
+        "metadata": {"total_size": int(metadata["total_size"])},
+        "weight_map": dict(sorted(weight_map.items())),
+    }
+
+
 def _checked_records(
     shards: tuple[ShardRecord, ...], *, classification: Classification
 ) -> tuple[ShardRecord, ...]:

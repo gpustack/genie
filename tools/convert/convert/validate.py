@@ -16,7 +16,9 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from .layout import ALIGNMENT, PAD_DTYPE, PAD_PREFIX
+from .layout import ALIGNMENT, PAD_PREFIX, WEIGHT_ALIGNMENT
+from .models import ConfigError, resolve_model_adapter
+from .models.qwen4 import is_qwen4_compat_override_alias
 from .quantize import PACKED_DTYPE, SCALES_DTYPE, SUPPORTED_BITS, SUPPORTED_GROUP_SIZE
 from .reader import read_header
 from .reconcile import (
@@ -31,6 +33,7 @@ from .speculator import DRAFTER_SUBDIR, SPECULATOR_SUBDIR
 
 ALIGNMENT_ENTRY_NAME = "alignment_pad_bytes"
 INDEX_NAME = "index.json"
+SAFETENSORS_INDEX_NAME = "model.safetensors.index.json"
 CONFIG_NAME = "config.json"
 
 
@@ -110,6 +113,7 @@ def validate_output(out_dir: Path | str) -> tuple[Finding, ...]:
         )
 
     findings.extend(_check_padding_figures(metadata, padding_by_file))
+    findings.extend(_check_safetensors_index(out, weight_map, measured_total))
     findings.extend(_check_quantization(out, metadata, real_by_file))
     findings.extend(_check_speculator(out))
     findings.extend(_check_speculator(out, subdir=DRAFTER_SUBDIR))
@@ -125,7 +129,7 @@ def _validate_shard(
     dict[str, int],
     int,
 ]:
-    """Validate one output shard's own bytes against the layout rules."""
+    """Validate one output shard's own bytes against the pure MLX 64B-header-padded rules."""
     findings: list[Finding] = []
     try:
         header = read_header(path)
@@ -167,19 +171,28 @@ def _validate_shard(
         expected_start = max(expected_start, entry.relative_end)
 
         if entry.name.startswith(PAD_PREFIX):
-            problem = _check_padding_entry(header, entry, file_size, path)
-            if problem:
-                findings.append(Finding(path.name, entry.name, problem))
+            findings.append(
+                Finding(
+                    path.name,
+                    entry.name,
+                    f"forbidden virtual padding key carrying '{PAD_PREFIX}' "
+                    "breaks strict MLX weight loaders",
+                )
+            )
             paddings[entry.name] = entry.nbytes
         else:
             absolute_start = header.data_start + entry.relative_start
-            if absolute_start % ALIGNMENT != 0:
+            is_gpu_weight = len(entry.shape) >= 2 and (
+                entry.dtype == PACKED_DTYPE
+                or entry.nbytes % WEIGHT_ALIGNMENT == 0
+            )
+            if is_gpu_weight and absolute_start % WEIGHT_ALIGNMENT != 0:
                 findings.append(
                     Finding(
                         path.name,
                         entry.name,
-                        f"starts at the absolute offset {absolute_start}, "
-                        f"which is not a multiple of {ALIGNMENT}",
+                        f"weight tensor starts at absolute offset {absolute_start}, "
+                        f"which is not a multiple of {WEIGHT_ALIGNMENT}",
                     )
                 )
             reals[entry.name] = (entry.dtype, entry.nbytes, entry.shape)
@@ -198,30 +211,85 @@ def _validate_shard(
     return findings, reals, paddings, real_bytes
 
 
-def _check_padding_entry(header, entry, file_size: int, path: Path) -> str | None:
-    absolute_end = header.data_start + entry.relative_end
-    if entry.dtype != PAD_DTYPE:
-        return f"has dtype '{entry.dtype}', not '{PAD_DTYPE}'"
-    if len(entry.shape) != 1:
-        return f"has shape {list(entry.shape)}, which is not one dimension"
-    if entry.shape[0] != entry.nbytes:
-        return (
-            f"declares length {entry.shape[0]} over a span of {entry.nbytes}"
-        )
-    if absolute_end % ALIGNMENT != 0:
-        return (
-            f"ends at the absolute offset {absolute_end}, which is not a "
-            f"multiple of {ALIGNMENT}"
-        )
-    if absolute_end > file_size:
-        return f"ends past the end of the {file_size}-byte file"
-    from .reader import read_payload
+def _check_safetensors_index(
+    out: Path, expected_weight_map: dict, measured_total: int
+) -> list[Finding]:
+    """Validate standard HF/MLX `model.safetensors.index.json`."""
+    st_index_path = out / SAFETENSORS_INDEX_NAME
+    if not st_index_path.is_file():
+        return [
+            Finding(
+                SAFETENSORS_INDEX_NAME,
+                "",
+                "output directory is missing standard model.safetensors.index.json",
+            )
+        ]
+    try:
+        doc = json.loads(st_index_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [
+            Finding(
+                SAFETENSORS_INDEX_NAME,
+                "",
+                f"model.safetensors.index.json is unreadable: {exc}",
+            )
+        ]
+    if not isinstance(doc, dict):
+        return [
+            Finding(
+                SAFETENSORS_INDEX_NAME,
+                "",
+                "model.safetensors.index.json is not a JSON object",
+            )
+        ]
 
-    payload = read_payload(path, header, entry)
-    if any(payload):
-        first = next(i for i, byte in enumerate(payload) if byte)
-        return f"holds the nonzero byte 0x{payload[first]:02x} at {first}"
-    return None
+    findings: list[Finding] = []
+    meta = doc.get("metadata")
+    if not isinstance(meta, dict):
+        findings.append(
+            Finding(
+                SAFETENSORS_INDEX_NAME,
+                "metadata",
+                "model.safetensors.index.json has no metadata object",
+            )
+        )
+    elif meta.get("total_size") != measured_total:
+        findings.append(
+            Finding(
+                SAFETENSORS_INDEX_NAME,
+                "metadata.total_size",
+                f"declares {meta.get('total_size')}, but shards hold {measured_total}",
+            )
+        )
+
+    wmap = doc.get("weight_map")
+    if not isinstance(wmap, dict) or not wmap:
+        findings.append(
+            Finding(
+                SAFETENSORS_INDEX_NAME,
+                "weight_map",
+                "model.safetensors.index.json has no non-empty weight_map",
+            )
+        )
+    else:
+        for key in sorted(wmap):
+            if key.startswith(PAD_PREFIX):
+                findings.append(
+                    Finding(
+                        SAFETENSORS_INDEX_NAME,
+                        key,
+                        f"forbidden virtual padding key '{key}' in model.safetensors.index.json",
+                    )
+                )
+        if wmap != expected_weight_map:
+            findings.append(
+                Finding(
+                    SAFETENSORS_INDEX_NAME,
+                    "weight_map",
+                    "model.safetensors.index.json weight_map disagrees with index.json",
+                )
+            )
+    return findings
 
 
 def _check_maps(
@@ -429,6 +497,16 @@ def _check_quantization(
                         shard_name,
                         name,
                         f"raw FP8 dtype '{dtype}' leaked into converted output",
+                    )
+                )
+            if ".mlp.experts." in name and name.endswith(
+                (".gate_proj.weight", ".up_proj.weight", ".down_proj.weight")
+            ):
+                findings.append(
+                    Finding(
+                        shard_name,
+                        name,
+                        "unstacked per-expert weight leaked into converted output; expected 3D switch_mlp tensor",
                     )
                 )
 
@@ -653,14 +731,40 @@ def _check_quantization(
                     for k, v in cfg_quant.items()
                     if k not in ("mode", "bits", "group_size")
                 }
-                if cfg_overrides != overrides:
-                    findings.append(
-                        Finding(
-                            CONFIG_NAME,
-                            "quantization",
-                            "config.json per-module overrides disagree with index.json",
+                adapter = None
+                if isinstance(cfg, dict):
+                    try:
+                        adapter = resolve_model_adapter(cfg)
+                    except ConfigError:
+                        adapter = None
+                if adapter is not None:
+                    expected_cfg_overrides = adapter.expand_config_overrides(overrides)
+                    if cfg_overrides != expected_cfg_overrides:
+                        findings.append(
+                            Finding(
+                                CONFIG_NAME,
+                                "quantization",
+                                adapter.override_mismatch_message,
+                            )
                         )
-                    )
+                    for shard_name, name, detail in adapter.check_emitted_tensors(
+                        all_tensors
+                    ):
+                        findings.append(Finding(shard_name, name, detail))
+                else:
+                    filtered_cfg = {
+                        k: v
+                        for k, v in cfg_overrides.items()
+                        if not is_qwen4_compat_override_alias(k, v, overrides)
+                    }
+                    if filtered_cfg != overrides:
+                        findings.append(
+                            Finding(
+                                CONFIG_NAME,
+                                "quantization",
+                                "config.json per-module overrides disagree with index.json",
+                            )
+                        )
     return findings
 
 

@@ -1,4 +1,4 @@
-"""Hugging Face Hub upload, token resolution, model card, and safety tests.
+"""Hugging Face Hub upload, collection registration, token resolution, Inkling2-aligned model card, and safety tests.
 
 All tests run purely offline with mocked `huggingface_hub.HfApi` and
 `snapshot_download`. No network calls and no native runtimes are loaded.
@@ -18,8 +18,10 @@ from convert.convert.drive import convert_model
 from convert.convert.upload import (
     UploadError,
     ensure_model_card,
+    render_model_card,
     resolve_hf_token,
     upload_model_dir,
+    validate_collection_slug,
     validate_repo_id,
 )
 
@@ -29,7 +31,10 @@ from .test_speculator import _build_speculator_dir
 
 class RepoIdAndTokenResolutionTest(unittest.TestCase):
     def test_validate_repo_id_accepts_owner_slash_name(self):
-        self.assertEqual(validate_repo_id("thxcode/Qwen3.8-27B-Q4-Dynamic"), "thxcode/Qwen3.8-27B-Q4-Dynamic")
+        self.assertEqual(
+            validate_repo_id("thxcode/Qwen3.8-27B-Q4-Dynamic"),
+            "thxcode/Qwen3.8-27B-Q4-Dynamic",
+        )
         self.assertEqual(validate_repo_id("  org_1/model.v2  "), "org_1/model.v2")
 
     def test_validate_repo_id_rejects_malformed_shapes(self):
@@ -52,6 +57,17 @@ class RepoIdAndTokenResolutionTest(unittest.TestCase):
                 with self.assertRaises(UploadError):
                     validate_repo_id(bad)
 
+    def test_validate_collection_slug(self):
+        self.assertEqual(validate_collection_slug("gpustack/genie"), "gpustack/genie")
+        self.assertEqual(
+            validate_collection_slug("  gpustack/genie-67abc123  "),
+            "gpustack/genie-67abc123",
+        )
+        for bad in ("", "just-slug", "/abs/slug", "a/b/c", "gpustack/bad slug", "../x"):
+            with self.subTest(slug=bad):
+                with self.assertRaises(UploadError):
+                    validate_collection_slug(bad)
+
     def test_token_resolution_precedence(self):
         env_both = {
             "HF_TOKEN": "env_hf_token",
@@ -71,6 +87,102 @@ class RepoIdAndTokenResolutionTest(unittest.TestCase):
             self.assertIsNone(resolve_hf_token(None))
 
 
+class ModelCardRenderingTest(unittest.TestCase):
+    def test_inkling2_aligned_vlm_card_with_speculator(self):
+        card = render_model_card(
+            source_label="Qwen/Qwen4-35B-A3B",
+            quantization={
+                "mode": "affine",
+                "bits": 4,
+                "group_size": 64,
+                "overrides": {
+                    "model.embed_tokens": {"bits": 8, "group_size": 64},
+                    "lm_head": {"bits": 8, "group_size": 64},
+                    "model.layers.0.self_attn.q_proj": {"bits": 6, "group_size": 64},
+                },
+            },
+            method="rtn",
+            preset="q4-dynamic",
+            speculator={
+                "path": "speculator",
+                "source": "RadixArk/Qwen4-35B-A3B-Dflash2",
+            },
+            repo_id="gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic",
+            source_license="apache-2.0",
+            source_license_link="https://www.apache.org/licenses/LICENSE-2.0",
+            speculator_license="apache-2.0",
+            speculator_license_link="https://www.apache.org/licenses/LICENSE-2.0",
+            model_type="qwen4_moe",
+            is_vlm=True,
+            total_size=16 * (1024 ** 3),
+            shard_count=7,
+        )
+        # YAML frontmatter checks matching gpustack/Inkling-2-Mini-MLX-4bit-dynamic/README.md.
+        self.assertIn("library_name: mlx", card)
+        self.assertIn("license: apache-2.0", card)
+        self.assertIn("license_link: https://www.apache.org/licenses/LICENSE-2.0", card)
+        self.assertIn("pipeline_tag: image-text-to-text", card)
+        self.assertIn("base_model:\n  - Qwen/Qwen4-35B-A3B\n  - RadixArk/Qwen4-35B-A3B-Dflash2", card)
+        self.assertIn("base_model_relation: quantized", card)
+        for tag in (
+            "  - gpustack",
+            "  - genie",
+            "  - mlx",
+            "  - mlx-vlm",
+            "  - qwen4_moe",
+            "  - quantized",
+            "  - mixed-precision",
+            "  - dynamic-quantization",
+            "  - 4-bit",
+            "  - dflash2",
+            "  - multimodal",
+        ):
+            self.assertIn(tag, card)
+
+        # Tables & Usage sections.
+        self.assertIn("## Original Models & License", card)
+        self.assertIn("| Target Model | [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) |", card)
+        self.assertIn("| Speculative Drafter (`speculator/`) | [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) |", card)
+        self.assertIn("## Quantization Details (`4-bit dynamic`, preset `q4-dynamic`, ~16.00 GiB weights, 7 Shards)", card)
+        self.assertIn("| **8-bit (`Q8G64`)** |", card)
+        self.assertIn("| **6-bit (`Q6G64`)** |", card)
+        self.assertIn("| **4-bit (`Q4G64`)** | Remaining quantized projections | base |", card)
+        self.assertIn("## Usage (Recommended: Genie)", card)
+        self.assertIn("npm install -g --ignore-scripts @gpustack/genie", card)
+        self.assertIn("pnpm add -g --ignore-scripts @gpustack/genie", card)
+        self.assertIn("genie serve --model-hf gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic", card)
+        self.assertIn("genie start --model-hf gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic", card)
+
+    def test_text_only_minicpm5_card_uses_text_generation_pipeline_and_genie(self):
+        card = render_model_card(
+            source_label="openbmb/MiniCPM5-15B-A2.5B",
+            quantization={
+                "mode": "affine",
+                "bits": 8,
+                "group_size": 64,
+                "overrides": {
+                    "model.embed_tokens": False,
+                    "lm_head": False,
+                },
+            },
+            method="rtn",
+            preset="q8-dynamic",
+            repo_id="gpustack/MiniCPM5-15B-A2.5B-MLX-8bit-dynamic",
+            model_type="minicpm5_moe",
+            is_vlm=False,
+            total_size=15 * (1024 ** 3),
+            shard_count=4,
+        )
+        self.assertIn("pipeline_tag: text-generation", card)
+        self.assertIn("  - genie", card)
+        self.assertIn("  - minicpm5_moe", card)
+        self.assertNotIn("  - mlx-lm", card)
+        self.assertNotIn("  - multimodal", card)
+        self.assertIn("| **BF16 (unquantized)** |", card)
+        self.assertIn("npm install -g --ignore-scripts @gpustack/genie", card)
+        self.assertIn("genie serve --model-hf gpustack/MiniCPM5-15B-A2.5B-MLX-8bit-dynamic", card)
+
+
 class UploadFlowAndSafetyTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -78,7 +190,7 @@ class UploadFlowAndSafetyTest(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.source = _build_mini_vlm_checkpoint(self.tmp / "src_vlm")
 
-    def test_bad_upload_repo_fails_fast_before_creating_output(self):
+    def test_bad_upload_repo_and_collection_fail_fast_before_creating_output(self):
         out = self.tmp / "out_fast_fail"
         with self.assertRaises(UploadError):
             convert_model(
@@ -86,6 +198,29 @@ class UploadFlowAndSafetyTest(unittest.TestCase):
                 out,
                 preset="q4",
                 upload_repo="not-a-valid-repo-id",
+                quantize_backend="stdlib",
+            )
+        self.assertFalse(out.exists())
+
+        # --upload-collection without --upload-repo fails fast too.
+        with self.assertRaises(UploadError):
+            convert_model(
+                self.source,
+                out,
+                preset="q4",
+                upload_collection="gpustack/genie",
+                quantize_backend="stdlib",
+            )
+        self.assertFalse(out.exists())
+
+        # Malformed --upload-collection fails fast too.
+        with self.assertRaises(UploadError):
+            convert_model(
+                self.source,
+                out,
+                preset="q4",
+                upload_repo="gpustack/test-model",
+                upload_collection="bad-slug-without-owner",
                 quantize_backend="stdlib",
             )
         self.assertFalse(out.exists())
@@ -112,7 +247,6 @@ class UploadFlowAndSafetyTest(unittest.TestCase):
     def test_validate_before_upload_gate_refuses_corrupt_output(self):
         out = self.tmp / "out_corrupt"
         convert_model(self.source, out, preset="q4", quantize_backend="stdlib")
-        # Corrupt total_size in index.json so validate_output fails.
         index_path = out / "index.json"
         doc = json.loads(index_path.read_text(encoding="utf-8"))
         doc["metadata"]["total_size"] = 1
@@ -137,7 +271,7 @@ class UploadFlowAndSafetyTest(unittest.TestCase):
                 upload_model_dir(out, "org/model-q4")
         self.assertIn("pip install huggingface-hub", str(caught.exception))
 
-    def test_end_to_end_upload_creates_model_card_and_never_leaks_token(self):
+    def test_end_to_end_upload_with_collection_creates_model_card_and_never_leaks_token(self):
         secret = "hf_SUPER_SECRET_TOKEN_987654321"
         spec_dir = _build_speculator_dir(self.tmp / "dflash2_drafter")
         out = self.tmp / "out_upload"
@@ -185,6 +319,8 @@ class UploadFlowAndSafetyTest(unittest.TestCase):
                     str(spec_dir),
                     "--upload-repo",
                     "owner/qwen-dynamic",
+                    "--upload-collection",
+                    "gpustack/genie",
                     "--hf-token",
                     secret,
                     "--upload-private",
@@ -207,20 +343,27 @@ class UploadFlowAndSafetyTest(unittest.TestCase):
             repo_type="model",
             commit_message="Initial dynamic upload",
         )
+        fake_api.add_collection_item.assert_called_once_with(
+            collection_slug="gpustack/genie",
+            item_id="owner/qwen-dynamic",
+            item_type="model",
+            exists_ok=True,
+        )
 
-        # Model card README.md was created with expected portable metadata.
+        # Model card README.md was created with Inkling2-aligned portable metadata.
         readme = out / "README.md"
         self.assertTrue(readme.is_file())
         card_text = readme.read_text(encoding="utf-8")
         self.assertIn("src_vlm", card_text)
-        self.assertIn("- gpustack", card_text)
-        self.assertNotIn("- genie", card_text)
-        self.assertNotIn("genie", card_text.lower())
-        self.assertIn("## Original Model & License", card_text)
-        self.assertIn("## Usage with MLX", card_text)
-        self.assertIn("mlx_lm generate --model owner/qwen-dynamic", card_text)
+        self.assertIn("  - gpustack", card_text)
+        self.assertIn("  - genie", card_text)
+        self.assertIn("pipeline_tag: image-text-to-text", card_text)
+        self.assertIn("## Original Models & License", card_text)
+        self.assertIn("## Quantization Details", card_text)
+        self.assertIn("## Usage (Recommended: Genie)", card_text)
+        self.assertIn("npm install -g --ignore-scripts @gpustack/genie", card_text)
+        self.assertIn("genie serve --model-hf owner/qwen-dynamic", card_text)
         self.assertIn("q4-dynamic", card_text)
-        self.assertIn("Mixed-precision overrides", card_text)
         self.assertIn("Speculator", card_text)
         # No host path and no token in README.md.
         self.assertNotIn(str(self.tmp), card_text)
@@ -289,7 +432,7 @@ class UploadFlowAndSafetyTest(unittest.TestCase):
             repo_id="gated/speculator", token=secret
         )
 
-    def test_cli_parser_accepts_upload_flags(self):
+    def test_cli_parser_accepts_upload_and_collection_flags(self):
         parser = build_parser()
         args = parser.parse_args(
             [
@@ -300,6 +443,8 @@ class UploadFlowAndSafetyTest(unittest.TestCase):
                 "out",
                 "--upload-repo",
                 "me/model-q4",
+                "--upload-collection",
+                "gpustack/genie",
                 "--hf-token",
                 "tok",
                 "--upload-private",
@@ -308,6 +453,7 @@ class UploadFlowAndSafetyTest(unittest.TestCase):
             ]
         )
         self.assertEqual(args.upload_repo, "me/model-q4")
+        self.assertEqual(args.upload_collection, "gpustack/genie")
         self.assertEqual(args.hf_token, "tok")
         self.assertTrue(args.upload_private)
         self.assertEqual(args.upload_commit_message, "msg")
