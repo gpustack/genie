@@ -75,12 +75,13 @@ use metal::dflash::{
     encode_bf16_matmul_strided, encode_block_rows_gather, encode_capture_gather_at,
     encode_conv_residual_stage, encode_conv_residual_stage_batched, encode_conv_stage,
     encode_conv_stage_batched, encode_conv_stage_to_f16_rowsums, encode_draft_attention_bf16,
-    encode_draft_context_kv_ring_bf16, encode_draft_ring_write_bf16, encode_draft_split_qkv_rope,
-    encode_fp8_block_matmul_strided, encode_rmsnorm, encode_rmsnorm_to_f16_rowsums,
-    encode_select_candidates, encode_select_candidates_batch, encode_select_candidates_subset,
-    encode_select_edges, encode_select_edges_batch, encode_select_walk_configured, encode_swiglu,
-    Bf16Shape, ConvBuffers, ConvShape, DflashError, DraftAttentionShape, Fp8Shape, SelectGeometry,
-    SelectVocabSubset, WalkGate,
+    encode_draft_context_kv_ring_bf16, encode_draft_context_kv_ring_bf16_pair,
+    encode_draft_ring_write_bf16, encode_draft_split_qkv_rope, encode_fp8_block_matmul_strided,
+    encode_rmsnorm, encode_rmsnorm_to_f16_rowsums, encode_select_candidates,
+    encode_select_candidates_batch, encode_select_candidates_subset, encode_select_edges,
+    encode_select_edges_batch, encode_select_walk_configured, encode_swiglu, Bf16Shape,
+    ConvBuffers, ConvShape, DflashError, DraftAttentionShape, Fp8Shape, SelectGeometry,
+    SelectVocabSubset, WalkGate, BF16_MMA_M16_KERNEL, CONTEXT_KV_RING_BF16_PAIR_KERNEL,
 };
 use metal::nn::{
     encode_bf16_matmul_tensor_strided, encode_f32_to_bf16, encode_f32_to_f16, encode_f32_to_i8_g64,
@@ -113,6 +114,7 @@ use crate::selector::{
 pub const STANDALONE_DRAFTER_KERNELS: &[&str] = &[
     "f8e4m3_block_matmul",
     "bf16_matmul",
+    BF16_MMA_M16_KERNEL,
     "bf16_matmul_tensor",
     "dflash_conv_stage",
     "dflash_conv_stage_residual",
@@ -122,6 +124,7 @@ pub const STANDALONE_DRAFTER_KERNELS: &[&str] = &[
     "dflash_draft_attention",
     "dflash_draft_ring_write",
     "dflash_draft_context_kv",
+    CONTEXT_KV_RING_BF16_PAIR_KERNEL,
     "dflash_capture_gather",
     "dflash_select_candidates",
     "dflash_select_edges",
@@ -6867,33 +6870,99 @@ impl Drafter {
                 (kv_offset, kv_offset + attention.kv_dim, qkv_stride)
             };
 
-            if entries.len() == 1 {
-                let (ref ctx, spec) = entries[0];
-                let shape = DraftAttentionShape::new(
-                    spec.rows,
-                    attention.query_heads,
-                    attention.kv_heads,
-                    attention.head_dim,
-                    geometry.sliding_window,
-                    ctx.context_rows(geometry),
-                )?;
-                let qkv_all = batch.qkv.f32_rows(0, spec.rows, stride)?;
-                let cos_all = batch.commit_rope_cosine.f32_rows(0, spec.rows, pairs)?;
-                let sin_all = batch.commit_rope_sine.f32_rows(0, spec.rows, pairs)?;
-                encode_draft_context_kv_ring_bf16(
-                    encoder,
-                    shape,
-                    layer.k_norm.norm_buffer()?,
-                    &cos_all,
-                    &sin_all,
-                    &qkv_all,
-                    &ctx.keys[layer_idx],
-                    &ctx.values[layer_idx],
-                    k_off,
-                    v_off,
-                    stride,
-                    ctx.committed,
-                )?;
+            let can_fused_ring = attention.head_dim == 128
+                && pairs == 64
+                && k_off.is_multiple_of(4)
+                && v_off.is_multiple_of(4)
+                && stride.is_multiple_of(4);
+            if can_fused_ring {
+                let use_pair = entries.len() >= 2
+                    && encoder
+                        .device()
+                        .max_threads_per_threadgroup(CONTEXT_KV_RING_BF16_PAIR_KERNEL)
+                        .is_some_and(|m| m >= 32);
+                let mut idx = 0usize;
+                let mut row_off = 0usize;
+                while idx < entries.len() {
+                    if use_pair && idx + 1 < entries.len() {
+                        let (ref ctx0, spec0) = entries[idx];
+                        let (ref ctx1, spec1) = entries[idx + 1];
+                        let pair_rows = spec0.rows + spec1.rows;
+                        let shape0 = DraftAttentionShape::new(
+                            spec0.rows,
+                            attention.query_heads,
+                            attention.kv_heads,
+                            attention.head_dim,
+                            geometry.sliding_window,
+                            ctx0.context_rows(geometry),
+                        )?;
+                        let shape1 = DraftAttentionShape::new(
+                            spec1.rows,
+                            attention.query_heads,
+                            attention.kv_heads,
+                            attention.head_dim,
+                            geometry.sliding_window,
+                            ctx1.context_rows(geometry),
+                        )?;
+                        let qkv_pair = batch.qkv.f32_rows(row_off, pair_rows, stride)?;
+                        let cos_pair = batch
+                            .commit_rope_cosine
+                            .f32_rows(row_off, pair_rows, pairs)?;
+                        let sin_pair =
+                            batch.commit_rope_sine.f32_rows(row_off, pair_rows, pairs)?;
+                        encode_draft_context_kv_ring_bf16_pair(
+                            encoder,
+                            shape0,
+                            shape1,
+                            layer.k_norm.norm_buffer()?,
+                            &cos_pair,
+                            &sin_pair,
+                            &qkv_pair,
+                            &ctx0.keys[layer_idx],
+                            &ctx0.values[layer_idx],
+                            &ctx1.keys[layer_idx],
+                            &ctx1.values[layer_idx],
+                            k_off,
+                            v_off,
+                            stride,
+                            ctx0.committed,
+                            ctx1.committed,
+                        )?;
+                        row_off += pair_rows;
+                        idx += 2;
+                    } else {
+                        let (ref ctx, spec) = entries[idx];
+                        let shape = DraftAttentionShape::new(
+                            spec.rows,
+                            attention.query_heads,
+                            attention.kv_heads,
+                            attention.head_dim,
+                            geometry.sliding_window,
+                            ctx.context_rows(geometry),
+                        )?;
+                        let qkv_v = batch.qkv.f32_rows(row_off, spec.rows, stride)?;
+                        let cos_v = batch
+                            .commit_rope_cosine
+                            .f32_rows(row_off, spec.rows, pairs)?;
+                        let sin_v = batch.commit_rope_sine.f32_rows(row_off, spec.rows, pairs)?;
+                        encode_draft_context_kv_ring_bf16(
+                            encoder,
+                            shape,
+                            layer.k_norm.norm_buffer()?,
+                            &cos_v,
+                            &sin_v,
+                            &qkv_v,
+                            &ctx.keys[layer_idx],
+                            &ctx.values[layer_idx],
+                            k_off,
+                            v_off,
+                            stride,
+                            ctx.committed,
+                        )?;
+                        row_off += spec.rows;
+                        idx += 1;
+                    }
+                }
             } else {
                 let total_commit_shape = DraftAttentionShape::new(
                     total_rows,
@@ -7557,9 +7626,12 @@ impl Drafter {
                 out_features,
                 in_features,
             } => {
-                // At small multi-lane batches (`rows <= 16`, e.g., `c = 2`, `block = 8`),
-                // `bf16_matmul_bfloat_mma` avoids the 64x64 `bf16_matmul_tensor` tile
-                // waste and `f32_to_bf16` staging (~3.4x faster on Apple10).
+                // At small multi-lane batches (`rows <= 16`, e.g., `c = 2`, `block = 8`):
+                // - `rows <= 8` uses `bf16_matmul_bfloat_mma` / `bf16_matmul` (`BM = 8`),
+                // - `rows = 9..=16` routes via `encode_bf16_matmul_strided` to
+                //   `bf16_matmul_mma_m16` (`BM = 16`, `groups_y = 1`) so every BF16
+                //   drafter weight matrix is read strictly ONCE from DRAM while avoiding
+                //   64x64 `bf16_matmul_tensor` tile waste and `f32_to_bf16` staging.
                 if rows <= 16 {
                     return self.encode_projection(encoder, weight, rows, input, out);
                 }
@@ -8646,5 +8718,65 @@ mod tests {
         let mut older = vec![10u32; 70];
         older[70 - 64] = 200_000;
         assert!(qwen_draft_subset_holds_window(5, &older, &[]));
+    }
+
+    #[test]
+    fn standalone_drafter_kernels_register_c2_m16_and_context_kv_pair() {
+        assert!(
+            STANDALONE_DRAFTER_KERNELS.contains(&BF16_MMA_M16_KERNEL),
+            "STANDALONE_DRAFTER_KERNELS must register {BF16_MMA_M16_KERNEL}"
+        );
+        assert!(
+            STANDALONE_DRAFTER_KERNELS.contains(&CONTEXT_KV_RING_BF16_PAIR_KERNEL),
+            "STANDALONE_DRAFTER_KERNELS must register {CONTEXT_KV_RING_BF16_PAIR_KERNEL}"
+        );
+    }
+
+    #[test]
+    fn encode_bf16_c2_m16_matches_cpu_bf16_dot_within_tolerance() {
+        const TOLERANCE_REL: f32 = 1.0e-3;
+        let Ok(device) = Device::open(&[metal::dflash::BF16_KERNEL, BF16_MMA_M16_KERNEL]) else {
+            return;
+        };
+        for &(rows, in_f, out_f) in &[(9usize, 128usize, 64usize), (16, 256, 96)] {
+            let shape = Bf16Shape::new(rows, in_f, out_f).unwrap();
+            let x_host: Vec<f32> = (0..rows * in_f)
+                .map(|i| (((i * 29 + 5) % 97) as f32 - 48.0) * 0.02)
+                .collect();
+            let w_host: Vec<u16> = (0..out_f * in_f)
+                .map(|i| {
+                    let v = (((i * 31 + 13) % 83) as f32 - 41.0) * 0.025;
+                    let bits = v.to_bits();
+                    ((bits.wrapping_add(0x7FFF + ((bits >> 16) & 1))) >> 16) as u16
+                })
+                .collect();
+            let x_bytes: Vec<u8> = x_host.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let w_bytes: Vec<u8> = w_host.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let x_buf = device.buffer_from_bytes(&x_bytes).unwrap();
+            let w_buf = device.buffer_from_bytes(&w_bytes).unwrap();
+            let out_buf = device.buffer(rows * out_f * 4).unwrap();
+            let weight = DrafterWeight::Bf16 {
+                bits: w_buf,
+                out_features: out_f,
+                in_features: in_f,
+            };
+
+            let enc = device.encode().unwrap();
+            encode_bf16(&enc, &weight, rows, &x_buf, &out_buf, 0).unwrap();
+            enc.finish().unwrap();
+
+            let got = out_buf.read_f32().unwrap();
+            for r in 0..rows {
+                for n in 0..out_f {
+                    let want = metal::dflash::bf16_dot(&x_host, &w_host, &shape, r, n);
+                    let actual = got[r * out_f + n];
+                    let tol = TOLERANCE_REL * want.abs().max(1.0);
+                    assert!(
+                        (actual - want).abs() <= tol,
+                        "dflash2 encode_bf16 ({rows}x{in_f}x{out_f}) r={r} n={n}: got {actual}, want {want}"
+                    );
+                }
+            }
+        }
     }
 }

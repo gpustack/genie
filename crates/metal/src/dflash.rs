@@ -45,6 +45,10 @@ pub const FP8_KERNEL: &str = "f8e4m3_block_matmul";
 /// The kernel that reads a bfloat16 weight.
 pub const BF16_KERNEL: &str = "bf16_matmul";
 
+/// `BM = 16` BF16-weight x FP32-activation `simdgroup_matrix` matmul (`rows = 9..=16`
+/// reads every BF16 weight matrix strictly once from DRAM instead of twice).
+pub const BF16_MMA_M16_KERNEL: &str = "bf16_matmul_mma_m16";
+
 /// The kernel for the convolution stage that does not add the residual.
 pub const CONV_STAGE_KERNEL: &str = "dflash_conv_stage";
 
@@ -479,6 +483,12 @@ const DFLASH_MATMUL_ROW_TILE: usize = 8;
 const DFLASH_MMA_MIN_ROWS: usize = 4;
 const DFLASH_MMA_COLS_PER_TG: usize = 32;
 const DFLASH_MMA_LANES: usize = 8 * 32;
+/// `BM = 16` BF16 MMA tile (`16` rows x `16` cols, `SK = 4` = `128` threads/TG, `4 KiB` SRAM).
+const DFLASH_BF16_M16_ROW_TILE: usize = 16;
+const DFLASH_BF16_M16_COLS_PER_TG: usize = 16;
+const DFLASH_BF16_M16_LANES: usize = 4 * 32;
+/// `bf16_matmul_bfloat_mma` uses `SK = 4` (`128` threads/TG).
+const DFLASH_BF16_BFLOAT_MMA_LANES: usize = 4 * 32;
 
 /// Bind and dispatch the FP8 blockwise projection.
 ///
@@ -665,6 +675,49 @@ pub fn encode_bf16_matmul(
     )
 }
 
+/// Bind and dispatch the `BM = 16` BF16 MMA projection (`bf16_matmul_mma_m16`)
+/// with an explicit output row stride (`>= out_offset + out_features`).
+///
+/// Requires `in_features % 32 == 0` and reads every BF16 weight matrix strictly
+/// once for `rows <= 16` (`groups_y = 1`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_bf16_matmul_mma_m16_strided(
+    encoder: &Encoder<'_>,
+    shape: Bf16Shape,
+    x: &Buffer,
+    weight: &Buffer,
+    out: &Buffer,
+    out_offset: usize,
+    out_stride: usize,
+) -> Result<(), DflashError> {
+    require_multiple("bf16 m16 in_features", shape.in_features, 32)?;
+    require_fits("x", shape.input_bytes(), x)?;
+    require_fits("weight", shape.weight_bytes(), weight)?;
+    let stride = out_stride.max(shape.out_features);
+    let out_needed = shape
+        .rows
+        .saturating_sub(1)
+        .checked_mul(stride)
+        .and_then(|v| v.checked_add(out_offset))
+        .and_then(|v| v.checked_add(shape.out_features))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or(DflashError::ShapeOverflow { name: "bf16 out" })?;
+    require_fits("out", out_needed, out)?;
+
+    let config = shape.kernel_config_strided(stride);
+    encoder.bind(0, x);
+    encoder.bind(1, weight);
+    encoder.bind_at(2, out, out_offset * 4);
+    encoder.set_u32x4(3, config);
+    encoder.dispatch_threadgroups(
+        BF16_MMA_M16_KERNEL,
+        ceil_div(shape.out_features, DFLASH_BF16_M16_COLS_PER_TG),
+        ceil_div(shape.rows, DFLASH_BF16_M16_ROW_TILE),
+        DFLASH_BF16_M16_LANES,
+    )?;
+    Ok(())
+}
+
 /// Bind and dispatch the bfloat16 projection with an explicit output row
 /// stride (`>= out_offset + out_features` when writing into a fused row).
 pub fn encode_bf16_matmul_strided(
@@ -689,6 +742,22 @@ pub fn encode_bf16_matmul_strided(
         .ok_or(DflashError::ShapeOverflow { name: "bf16 out" })?;
     require_fits("out", out_needed, out)?;
 
+    // For `rows >= 9` (e.g. `c = 2`, `rows = 9..=16`), route to `bf16_matmul_mma_m16`
+    // (`BM = 16`, `groups_y = 1`) so every BF16 weight matrix is read strictly ONCE
+    // from DRAM instead of twice under `DFLASH_MATMUL_ROW_TILE = 8`.
+    let use_m16 = shape.rows > DFLASH_MATMUL_ROW_TILE
+        && shape.out_features >= DFLASH_BF16_M16_COLS_PER_TG
+        && shape.in_features.is_multiple_of(32)
+        && encoder
+            .device()
+            .max_threads_per_threadgroup(BF16_MMA_M16_KERNEL)
+            .is_some_and(|m| m >= DFLASH_BF16_M16_LANES);
+    if use_m16 {
+        return encode_bf16_matmul_mma_m16_strided(
+            encoder, shape, x, weight, out, out_offset, stride,
+        );
+    }
+
     let config = shape.kernel_config_strided(stride);
     encoder.bind(0, x);
     encoder.bind(1, weight);
@@ -702,7 +771,7 @@ pub fn encode_bf16_matmul_strided(
             crate::nn::BF16_BFLOAT_MMA_KERNEL,
             ceil_div(shape.out_features, 16),
             ceil_div(shape.rows, DFLASH_MATMUL_ROW_TILE),
-            DFLASH_MMA_LANES,
+            DFLASH_BF16_BFLOAT_MMA_LANES,
         )?;
         return Ok(());
     }
@@ -2951,6 +3020,228 @@ mod tests {
         }
 
         #[test]
+        fn bf16_matmul_mma_m16_matches_cpu_reference_across_c2_shapes() {
+            const TOLERANCE_REL: f32 = 1.0e-3;
+            let device = Device::open(&[BF16_KERNEL, BF16_MMA_M16_KERNEL]).expect("Metal device");
+
+            for &(rows, in_f, out_f, out_offset, out_stride) in &[
+                (9usize, 128usize, 64usize, 0usize, 64usize),
+                (10, 256, 48, 0, 48),
+                (12, 512, 37, 0, 37),
+                (15, 256, 80, 16, 128),
+                (16, 1024, 128, 0, 128),
+                (17, 128, 32, 0, 32),
+            ] {
+                let shape = Bf16Shape::new(rows, in_f, out_f).unwrap();
+                let x_host: Vec<f32> = (0..rows * in_f)
+                    .map(|i| (((i * 19 + 7) % 101) as f32 - 50.0) * 0.025)
+                    .collect();
+                let w_host: Vec<u16> = (0..out_f * in_f)
+                    .map(|i| f32_to_bf16_rne_host((((i * 23 + 11) % 89) as f32 - 44.0) * 0.02))
+                    .collect();
+                let x_buf = device.buffer_from_bytes(&f32_bytes(&x_host)).unwrap();
+                let w_buf = device.buffer_from_bytes(&u16_bytes(&w_host)).unwrap();
+                let out_elems = (rows - 1) * out_stride + out_offset + out_f;
+                let out_direct = device.buffer_from_bytes(&vec![0u8; out_elems * 4]).unwrap();
+                let out_routed = device.buffer_from_bytes(&vec![0u8; out_elems * 4]).unwrap();
+
+                let enc = device.encode().unwrap();
+                encode_bf16_matmul_mma_m16_strided(
+                    &enc,
+                    shape,
+                    &x_buf,
+                    &w_buf,
+                    &out_direct,
+                    out_offset,
+                    out_stride,
+                )
+                .unwrap();
+                encode_bf16_matmul_strided(
+                    &enc,
+                    shape,
+                    &x_buf,
+                    &w_buf,
+                    &out_routed,
+                    out_offset,
+                    out_stride,
+                )
+                .unwrap();
+                enc.finish().unwrap();
+
+                let got_direct = out_direct.read_f32().unwrap();
+                let got_routed = out_routed.read_f32().unwrap();
+                assert_eq!(
+                    got_direct, got_routed,
+                    "encode_bf16_matmul_strided must route rows={rows} to bf16_matmul_mma_m16"
+                );
+                for r in 0..rows {
+                    for n in 0..out_f {
+                        let want = bf16_dot(&x_host, &w_host, &shape, r, n);
+                        let actual = got_direct[r * out_stride + out_offset + n];
+                        let tol = TOLERANCE_REL * want.abs().max(1.0);
+                        assert!(
+                            (actual - want).abs() <= tol,
+                            "bf16_matmul_mma_m16 ({rows}x{in_f}x{out_f}) r={r} n={n}: got {actual}, want {want}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn draft_context_kv_ring_bf16_pair_matches_single_lane_ring_writes_bit_exact() {
+            let device = Device::open(&[CONTEXT_KV_KERNEL, CONTEXT_KV_RING_BF16_PAIR_KERNEL])
+                .expect("Metal device");
+            let qheads = 16usize;
+            let kheads = 4usize;
+            let head_dim = 128usize;
+            let q_dim = qheads * head_dim;
+            let kv_dim = kheads * head_dim;
+            let qkv_width = q_dim + 2 * kv_dim;
+            let pairs = head_dim / 2;
+            let rows0 = 5usize;
+            let rows1 = 7usize;
+            let total_rows = rows0 + rows1;
+            let window0 = 16usize;
+            let window1 = 24usize;
+            let ring_pos0 = 13u64;
+            let ring_pos1 = 21u64;
+
+            let qkv_host: Vec<f32> = (0..total_rows * qkv_width)
+                .map(|i| (((i * 17 + 3) % 97) as f32 - 48.0) * 0.03)
+                .collect();
+            let kn_host: Vec<u16> = (0..head_dim)
+                .map(|i| f32_to_bf16_rne_host(0.75 + (i as f32) * 0.005))
+                .collect();
+            let cos_host: Vec<f32> = (0..total_rows * pairs)
+                .map(|i| ((i as f32) * 0.037).cos())
+                .collect();
+            let sin_host: Vec<f32> = (0..total_rows * pairs)
+                .map(|i| ((i as f32) * 0.037).sin())
+                .collect();
+
+            let qkv_buf = device.buffer_from_bytes(&f32_bytes(&qkv_host)).unwrap();
+            let kn_buf = device.buffer_from_bytes(&u16_bytes(&kn_host)).unwrap();
+            let cos_buf = device.buffer_from_bytes(&f32_bytes(&cos_host)).unwrap();
+            let sin_buf = device.buffer_from_bytes(&f32_bytes(&sin_host)).unwrap();
+
+            let shape0 =
+                DraftAttentionShape::new(rows0, qheads, kheads, head_dim, window0, 0).unwrap();
+            let shape1 =
+                DraftAttentionShape::new(rows1, qheads, kheads, head_dim, window1, 0).unwrap();
+
+            let rk0_ref = device
+                .buffer_from_bytes(&vec![0u8; shape0.ring_bf16_bytes()])
+                .unwrap();
+            let rv0_ref = device
+                .buffer_from_bytes(&vec![0u8; shape0.ring_bf16_bytes()])
+                .unwrap();
+            let rk1_ref = device
+                .buffer_from_bytes(&vec![0u8; shape1.ring_bf16_bytes()])
+                .unwrap();
+            let rv1_ref = device
+                .buffer_from_bytes(&vec![0u8; shape1.ring_bf16_bytes()])
+                .unwrap();
+
+            let rk0_pair = device
+                .buffer_from_bytes(&vec![0u8; shape0.ring_bf16_bytes()])
+                .unwrap();
+            let rv0_pair = device
+                .buffer_from_bytes(&vec![0u8; shape0.ring_bf16_bytes()])
+                .unwrap();
+            let rk1_pair = device
+                .buffer_from_bytes(&vec![0u8; shape1.ring_bf16_bytes()])
+                .unwrap();
+            let rv1_pair = device
+                .buffer_from_bytes(&vec![0u8; shape1.ring_bf16_bytes()])
+                .unwrap();
+
+            let qkv0 = device
+                .buffer_view(&qkv_buf, 0, rows0 * qkv_width * 4)
+                .unwrap();
+            let qkv1 = device
+                .buffer_view(&qkv_buf, rows0 * qkv_width * 4, rows1 * qkv_width * 4)
+                .unwrap();
+            let cos0 = device.buffer_view(&cos_buf, 0, rows0 * pairs * 4).unwrap();
+            let cos1 = device
+                .buffer_view(&cos_buf, rows0 * pairs * 4, rows1 * pairs * 4)
+                .unwrap();
+            let sin0 = device.buffer_view(&sin_buf, 0, rows0 * pairs * 4).unwrap();
+            let sin1 = device
+                .buffer_view(&sin_buf, rows0 * pairs * 4, rows1 * pairs * 4)
+                .unwrap();
+
+            let enc = device.encode().unwrap();
+            encode_draft_context_kv_ring_bf16(
+                &enc,
+                shape0,
+                &kn_buf,
+                &cos0,
+                &sin0,
+                &qkv0,
+                &rk0_ref,
+                &rv0_ref,
+                q_dim,
+                q_dim + kv_dim,
+                qkv_width,
+                ring_pos0,
+            )
+            .unwrap();
+            encode_draft_context_kv_ring_bf16(
+                &enc,
+                shape1,
+                &kn_buf,
+                &cos1,
+                &sin1,
+                &qkv1,
+                &rk1_ref,
+                &rv1_ref,
+                q_dim,
+                q_dim + kv_dim,
+                qkv_width,
+                ring_pos1,
+            )
+            .unwrap();
+            encode_draft_context_kv_ring_bf16_pair(
+                &enc,
+                shape0,
+                shape1,
+                &kn_buf,
+                &cos_buf,
+                &sin_buf,
+                &qkv_buf,
+                &rk0_pair,
+                &rv0_pair,
+                &rk1_pair,
+                &rv1_pair,
+                q_dim,
+                q_dim + kv_dim,
+                qkv_width,
+                ring_pos0,
+                ring_pos1,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            assert_eq!(
+                read_u16_vec(&rk0_ref, window0 * kv_dim),
+                read_u16_vec(&rk0_pair, window0 * kv_dim)
+            );
+            assert_eq!(
+                read_u16_vec(&rv0_ref, window0 * kv_dim),
+                read_u16_vec(&rv0_pair, window0 * kv_dim)
+            );
+            assert_eq!(
+                read_u16_vec(&rk1_ref, window1 * kv_dim),
+                read_u16_vec(&rk1_pair, window1 * kv_dim)
+            );
+            assert_eq!(
+                read_u16_vec(&rv1_ref, window1 * kv_dim),
+                read_u16_vec(&rv1_pair, window1 * kv_dim)
+            );
+        }
+
+        #[test]
         fn fused_norm_and_conv_f16_rowsums_match_standalone_skinny_conversion() {
             const TOLERANCE_ABS: f32 = 2.0e-4;
             let device = Device::open(TEST_KERNELS).expect("Metal device");
@@ -3713,6 +4004,10 @@ pub fn encode_select_edges_batch(
 /// The context commit's key and value preparation.
 pub const CONTEXT_KV_KERNEL: &str = "dflash_draft_context_kv";
 
+/// Fused 2-lane context-commit key RMSNorm + `rotate_half` RoPE + value copy +
+/// direct modulo-window bfloat16 ring write (`head_dim == 128`, `pairs == 64`).
+pub const CONTEXT_KV_RING_BF16_PAIR_KERNEL: &str = "dflash_draft_context_kv_ring_bf16_pair";
+
 /// Threads per threadgroup the context commit's key and value kernel uses.
 ///
 /// One thread per component of one head, because the key's norm is over a whole
@@ -3833,6 +4128,131 @@ pub fn encode_draft_context_kv_ring_bf16(
     );
     encoder.set_u32x2(8, [shape.window as u32, ring_position as u32]);
     encoder.dispatch_threadgroups(CONTEXT_KV_KERNEL, shape.rows, shape.kv_heads, 32)?;
+    Ok(())
+}
+
+/// Bind and dispatch fused 2-lane context-commit key RMSNorm + `rotate_half` RoPE +
+/// value copy + direct modulo-window bfloat16 ring write in one zero-barrier
+/// simdgroup launch (`head_dim == 128`, `pairs == 64`).
+///
+/// `qkv`, `rope_cosine`, and `rope_sine` carry `shape0.rows + shape1.rows` contiguous
+/// rows (`0..shape0.rows` written to `(ring_keys0, ring_values0)` at `ring_pos0`, and
+/// `shape0.rows..total_rows` written to `(ring_keys1, ring_values1)` at `ring_pos1`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_draft_context_kv_ring_bf16_pair(
+    encoder: &Encoder<'_>,
+    shape0: DraftAttentionShape,
+    shape1: DraftAttentionShape,
+    key_norm: &Buffer,
+    rope_cosine: &Buffer,
+    rope_sine: &Buffer,
+    qkv: &Buffer,
+    ring_keys0: &Buffer,
+    ring_values0: &Buffer,
+    ring_keys1: &Buffer,
+    ring_values1: &Buffer,
+    key_offset: usize,
+    value_offset: usize,
+    qkv_width: usize,
+    ring_pos0: u64,
+    ring_pos1: u64,
+) -> Result<(), DflashError> {
+    if shape0.head_dim != 128 || shape1.head_dim != 128 {
+        return Err(DflashError::UnsupportedHeads {
+            name: "context pair head_dim",
+            found: shape0.head_dim.max(shape1.head_dim),
+            wanted: 128,
+        });
+    }
+    if shape0.kv_heads != shape1.kv_heads {
+        return Err(DflashError::UnsupportedHeads {
+            name: "context pair kv_heads",
+            found: shape1.kv_heads,
+            wanted: shape0.kv_heads,
+        });
+    }
+    require_multiple("context key_offset", key_offset, 4)?;
+    require_multiple("context value_offset", value_offset, 4)?;
+    require_multiple("context qkv_width", qkv_width, 4)?;
+    let total_rows = shape0
+        .rows
+        .checked_add(shape1.rows)
+        .ok_or(DflashError::ShapeOverflow {
+            name: "context pair total_rows",
+        })?;
+    let total_qkv_bytes = total_rows
+        .checked_mul(qkv_width)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or(DflashError::ShapeOverflow {
+            name: "context pair qkv",
+        })?;
+    let total_rope_bytes = total_rows
+        .checked_mul(shape0.rope_pairs())
+        .and_then(|v| v.checked_mul(4))
+        .ok_or(DflashError::ShapeOverflow {
+            name: "context pair rope",
+        })?;
+    require_fits("context pair qkv", total_qkv_bytes, qkv)?;
+    require_fits(
+        "context pair ring keys 0",
+        shape0.ring_bf16_bytes(),
+        ring_keys0,
+    )?;
+    require_fits(
+        "context pair ring values 0",
+        shape0.ring_bf16_bytes(),
+        ring_values0,
+    )?;
+    require_fits(
+        "context pair ring keys 1",
+        shape1.ring_bf16_bytes(),
+        ring_keys1,
+    )?;
+    require_fits(
+        "context pair ring values 1",
+        shape1.ring_bf16_bytes(),
+        ring_values1,
+    )?;
+    require_fits("context pair key norm", shape0.head_dim * 2, key_norm)?;
+    require_fits("context pair rope cosine", total_rope_bytes, rope_cosine)?;
+    require_fits("context pair rope sine", total_rope_bytes, rope_sine)?;
+
+    encoder.bind(0, qkv);
+    encoder.bind(1, key_norm);
+    encoder.bind(2, rope_cosine);
+    encoder.bind(3, rope_sine);
+    encoder.bind(4, ring_keys0);
+    encoder.bind(5, ring_values0);
+    encoder.bind(6, ring_keys1);
+    encoder.bind(7, ring_values1);
+    encoder.set_u32x4(
+        8,
+        [
+            shape0.rows as u32,
+            shape1.rows as u32,
+            shape0.kv_heads as u32,
+            shape0.head_dim as u32,
+        ],
+    );
+    encoder.set_u32x3(
+        9,
+        [key_offset as u32, value_offset as u32, qkv_width as u32],
+    );
+    encoder.set_u32x4(
+        10,
+        [
+            shape0.window as u32,
+            ring_pos0 as u32,
+            shape1.window as u32,
+            ring_pos1 as u32,
+        ],
+    );
+    encoder.dispatch_threadgroups(
+        CONTEXT_KV_RING_BF16_PAIR_KERNEL,
+        total_rows,
+        shape0.kv_heads,
+        32,
+    )?;
     Ok(())
 }
 

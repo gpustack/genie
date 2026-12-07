@@ -794,6 +794,131 @@ kernel void bf16_matmul(device const float* x [[buffer(0)]],       // [rows, in]
     }
 }
 
+// `BM = 16` BF16-weight x FP32-activation `simdgroup_matrix<float, 8, 8>` matmul
+// (`MR = 2` 8-row halves, `NT = 2` 8-col tiles -> `16 x 16` output tile per TG,
+// `SK = 4` -> `128` threads/TG, `4 KiB` TG SRAM).
+//
+// Designed for `rows = 9..=16` (`groups_y = 1`) so every BF16 weight matrix is
+// read strictly ONCE from DRAM instead of twice under `DFLASH_MATMUL_ROW_TILE = 8`,
+// while preserving exact FP32 activation precision and full Apple7-Apple10+ portability.
+constant uint DFLASH_BF16_M16_ROWS = 16u;
+constant uint DFLASH_BF16_M16_COLS = 16u;
+constant uint DFLASH_BF16_M16_MR = 2u;
+constant uint DFLASH_BF16_M16_NT = 2u;
+constant uint DFLASH_BF16_M16_SK = 4u;
+
+kernel void bf16_matmul_mma_m16(device const float* x [[buffer(0)]],       // [rows, in]
+                                device const ushort* weight [[buffer(1)]], // [out, in] bf16
+                                device float* out [[buffer(2)]],           // [rows, out_stride]
+                                constant uint4& dims [[buffer(3)]],        // (rows, out, in, out_stride)
+                                uint2 group [[threadgroup_position_in_grid]],
+                                uint lane [[thread_index_in_threadgroup]]) {
+    const uint rows = dims.x;
+    const uint out_features = dims.y;
+    const uint in_features = dims.z;
+    const uint out_stride = (dims.w != 0u) ? dims.w : out_features;
+
+    const uint sg = lane >> 5u;
+    const uint l = lane & 31u;
+    const uint n0 = group.x * DFLASH_BF16_M16_COLS;
+    const uint r0 = group.y * DFLASH_BF16_M16_ROWS;
+    if (n0 >= out_features || r0 >= rows || sg >= DFLASH_BF16_M16_SK) {
+        return;
+    }
+
+    const uint fm = ((l >> 4u) << 2u) + ((l >> 1u) & 3u);
+    const uint fn = (((l >> 3u) & 1u) << 2u) + ((l & 1u) << 1u);
+
+    device const ushort* wptr[DFLASH_BF16_M16_NT];
+    #pragma unroll
+    for (uint t = 0u; t < DFLASH_BF16_M16_NT; ++t) {
+        const uint nr = min(n0 + 8u * t + fm, out_features - 1u);
+        wptr[t] = weight + ulong(nr) * ulong(in_features) + ulong(4u * fn);
+    }
+
+    device const float* x0[DFLASH_BF16_M16_MR];
+    device const float* x1[DFLASH_BF16_M16_MR];
+    #pragma unroll
+    for (uint r = 0u; r < DFLASH_BF16_M16_MR; ++r) {
+        const uint rr0 = min(r0 + 8u * r + fn, rows - 1u);
+        const uint rr1 = min(r0 + 8u * r + fn + 1u, rows - 1u);
+        x0[r] = x + ulong(rr0) * ulong(in_features) + ulong(4u * fm);
+        x1[r] = x + ulong(rr1) * ulong(in_features) + ulong(4u * fm);
+    }
+
+    simdgroup_matrix<float, 8, 8> P[DFLASH_BF16_M16_MR][DFLASH_BF16_M16_NT];
+    #pragma unroll
+    for (uint r = 0u; r < DFLASH_BF16_M16_MR; ++r) {
+        #pragma unroll
+        for (uint t = 0u; t < DFLASH_BF16_M16_NT; ++t) {
+            P[r][t] = simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+
+    for (uint k0 = sg * 32u; k0 < in_features; k0 += DFLASH_BF16_M16_SK * 32u) {
+        simdgroup_matrix<float, 8, 8> b0[DFLASH_BF16_M16_MR];
+        simdgroup_matrix<float, 8, 8> b1[DFLASH_BF16_M16_MR];
+        simdgroup_matrix<float, 8, 8> b2[DFLASH_BF16_M16_MR];
+        simdgroup_matrix<float, 8, 8> b3[DFLASH_BF16_M16_MR];
+        #pragma unroll
+        for (uint r = 0u; r < DFLASH_BF16_M16_MR; ++r) {
+            const float4 xa = *reinterpret_cast<const device float4*>(x0[r] + ulong(k0));
+            const float4 xb = *reinterpret_cast<const device float4*>(x1[r] + ulong(k0));
+            reinterpret_cast<thread float2&>(b0[r].thread_elements()) = float2(xa.x, xb.x);
+            reinterpret_cast<thread float2&>(b1[r].thread_elements()) = float2(xa.y, xb.y);
+            reinterpret_cast<thread float2&>(b2[r].thread_elements()) = float2(xa.z, xb.z);
+            reinterpret_cast<thread float2&>(b3[r].thread_elements()) = float2(xa.w, xb.w);
+        }
+        #pragma unroll
+        for (uint t = 0u; t < DFLASH_BF16_M16_NT; ++t) {
+            device const ushort* wp = wptr[t] + ulong(k0);
+            const ushort4 w0 = *reinterpret_cast<const device ushort4*>(wp);
+            const ushort4 w1 = *reinterpret_cast<const device ushort4*>(wp + 4u);
+            simdgroup_matrix<float, 8, 8> a0, a1, a2, a3;
+            reinterpret_cast<thread float2&>(a0.thread_elements()) =
+                float2(dflash_bf16_to_f32(w0.x), dflash_bf16_to_f32(w1.x));
+            reinterpret_cast<thread float2&>(a1.thread_elements()) =
+                float2(dflash_bf16_to_f32(w0.y), dflash_bf16_to_f32(w1.y));
+            reinterpret_cast<thread float2&>(a2.thread_elements()) =
+                float2(dflash_bf16_to_f32(w0.z), dflash_bf16_to_f32(w1.z));
+            reinterpret_cast<thread float2&>(a3.thread_elements()) =
+                float2(dflash_bf16_to_f32(w0.w), dflash_bf16_to_f32(w1.w));
+            #pragma unroll
+            for (uint r = 0u; r < DFLASH_BF16_M16_MR; ++r) {
+                simdgroup_multiply_accumulate(P[r][t], a0, b0[r], P[r][t]);
+                simdgroup_multiply_accumulate(P[r][t], a1, b1[r], P[r][t]);
+                simdgroup_multiply_accumulate(P[r][t], a2, b2[r], P[r][t]);
+                simdgroup_multiply_accumulate(P[r][t], a3, b3[r], P[r][t]);
+            }
+        }
+    }
+
+    constexpr uint TILE_ELEMS = DFLASH_BF16_M16_ROWS * DFLASH_BF16_M16_COLS;
+    threadgroup float shared_part[DFLASH_BF16_M16_SK * TILE_ELEMS];
+    const uint tg_base = sg * TILE_ELEMS;
+    #pragma unroll
+    for (uint r = 0u; r < DFLASH_BF16_M16_MR; ++r) {
+        #pragma unroll
+        for (uint t = 0u; t < DFLASH_BF16_M16_NT; ++t) {
+            const float2 p = reinterpret_cast<thread float2&>(P[r][t].thread_elements());
+            const uint c_local = 8u * t + fm;
+            shared_part[tg_base + (8u * r + fn) * DFLASH_BF16_M16_COLS + c_local] = p.x;
+            shared_part[tg_base + (8u * r + fn + 1u) * DFLASH_BF16_M16_COLS + c_local] = p.y;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = lane; i < TILE_ELEMS; i += DFLASH_BF16_M16_SK * 32u) {
+        const float v = (shared_part[0u * TILE_ELEMS + i] + shared_part[1u * TILE_ELEMS + i])
+            + (shared_part[2u * TILE_ELEMS + i] + shared_part[3u * TILE_ELEMS + i]);
+        const uint row = r0 + (i >> 4u);
+        const uint n = n0 + (i & 15u);
+        if (row < rows && n < out_features) {
+            out[ulong(row) * out_stride + ulong(n)] = v;
+        }
+    }
+}
+
 // One stage of the draft convolution, the stage that adds no residual.
 //
 // The two stages are not chained. Each convolves a different tensor, and only
@@ -2044,6 +2169,79 @@ kernel void dflash_draft_context_kv(device const float* qkv [[buffer(0)]],      
         keys[(ulong(row) * heads + head) * head_dim + i] = rotated;
         values[(ulong(row) * heads + head) * head_dim + i] = value_source[i];
     }
+}
+
+// Fused 2-lane context-commit key RMSNorm + `rotate_half` RoPE + value copy +
+// direct modulo-window bfloat16 ring write in one zero-barrier simdgroup launch
+// (`head_dim == 128`, `pairs == 64`). Eliminates intermediate FP32 `block_keys` /
+// `block_values` round-trips and extra ring-write dispatches on multi-lane commits.
+kernel void dflash_draft_context_kv_ring_bf16_pair(
+    device const float* qkv [[buffer(0)]],         // [rows0 + rows1, qkv_width]
+    device const ushort* key_norm [[buffer(1)]],   // [128]
+    device const float* rope_cosine [[buffer(2)]], // [rows0 + rows1, 64]
+    device const float* rope_sine [[buffer(3)]],   // [rows0 + rows1, 64]
+    device ushort* ring_keys0 [[buffer(4)]],       // [window0, kheads, 128]
+    device ushort* ring_values0 [[buffer(5)]],     // [window0, kheads, 128]
+    device ushort* ring_keys1 [[buffer(6)]],       // [window1, kheads, 128]
+    device ushort* ring_values1 [[buffer(7)]],     // [window1, kheads, 128]
+    constant uint4& dims [[buffer(8)]],            // (rows0, rows1, kheads, head_dim)
+    constant uint3& offsets [[buffer(9)]],         // (key_offset, value_offset, qkv_width)
+    constant uint4& ring_cfg [[buffer(10)]],       // (window0, ring_pos0, window1, ring_pos1)
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]) {
+    const uint rows0 = dims.x;
+    const uint rows1 = dims.y;
+    const uint heads = dims.z;
+    const uint total_rows = rows0 + rows1;
+    const uint row = group.x;
+    const uint head = group.y;
+    if (row >= total_rows || head >= heads || lane >= 32u) {
+        return;
+    }
+
+    const uint key_offset = offsets.x;
+    const uint value_offset = offsets.y;
+    const uint qkv_width = offsets.z;
+    device const float* source =
+        qkv + ulong(row) * qkv_width + key_offset + head * 128u;
+    device const float* value_source =
+        qkv + ulong(row) * qkv_width + value_offset + head * 128u;
+
+    const float4 v = reinterpret_cast<device const float4*>(source)[lane];
+    const float partial = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, v.w * v.w)));
+    const float inv = rsqrt(simd_sum(partial) * (1.0f / 128.0f) + DRAFT_NORM_EPSILON);
+    const ushort4 nw = reinterpret_cast<device const ushort4*>(key_norm)[lane];
+    const float4 w = float4(
+        dflash_bf16_to_f32(nw.x),
+        dflash_bf16_to_f32(nw.y),
+        dflash_bf16_to_f32(nw.z),
+        dflash_bf16_to_f32(nw.w));
+    const float4 normed = (v * inv) * w;
+    const float4 partner = simd_shuffle_xor(normed, 16u);
+    const uint pair_vec = lane & 15u;
+    const float4 c = reinterpret_cast<device const float4*>(rope_cosine + ulong(row) * 64ul)[pair_vec];
+    const float4 s = reinterpret_cast<device const float4*>(rope_sine + ulong(row) * 64ul)[pair_vec];
+    const float4 rotated = (lane < 16u) ? (normed * c - partner * s) : (normed * c + partner * s);
+    const float4 val4 = reinterpret_cast<device const float4*>(value_source)[lane];
+
+    const bool second = (row >= rows0);
+    const uint local_row = second ? (row - rows0) : row;
+    const uint window = second ? ring_cfg.z : ring_cfg.x;
+    const uint ring_pos = second ? ring_cfg.w : ring_cfg.y;
+    const uint slot = (ring_pos + local_row) % window;
+    const ulong dst_off = (ulong(slot) * heads + head) * 128ul + ulong(lane) * 4ul;
+    device ushort* rk = second ? ring_keys1 : ring_keys0;
+    device ushort* rv = second ? ring_values1 : ring_values0;
+    *reinterpret_cast<device ushort4*>(rk + dst_off) = ushort4(
+        dflash_f32_to_bf16_rne(rotated.x),
+        dflash_f32_to_bf16_rne(rotated.y),
+        dflash_f32_to_bf16_rne(rotated.z),
+        dflash_f32_to_bf16_rne(rotated.w));
+    *reinterpret_cast<device ushort4*>(rv + dst_off) = ushort4(
+        dflash_f32_to_bf16_rne(val4.x),
+        dflash_f32_to_bf16_rne(val4.y),
+        dflash_f32_to_bf16_rne(val4.z),
+        dflash_f32_to_bf16_rne(val4.w));
 }
 
 // Split a fused `[q, k, v]` row, normalize Q and K per head, and optionally
