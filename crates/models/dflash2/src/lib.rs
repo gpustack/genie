@@ -46,10 +46,10 @@ pub use ledger::{Consumer, Dtype, Header, HeaderTensor, Ledger, LedgerEntry, Led
 pub use model::{
     is_in_qwen_draft_subset, qwen_draft_subset_holds_window, AttentionShape, AttentionSplit,
     DraftMode, Drafter, DrafterContext, DrafterContextSnapshot, DrafterError, DrafterGeometry,
-    DrafterScratch, DrafterWeight, DrafterWeights, LayerTensors, PlannedTensor, SelectorReadback,
-    TargetVocabulary, UploadPlan, DFLASH_FULL_VOCAB_ENV, QWEN_DRAFT_VOCAB_FULL,
-    QWEN_DRAFT_VOCAB_LEADING, QWEN_DRAFT_VOCAB_TRAILING_START, QWEN_DRAFT_VOCAB_WINDOW,
-    STANDALONE_DRAFTER_KERNELS,
+    DrafterScratch, DrafterWeight, DrafterWeights, LayerTensors, MetalVocabHead,
+    MetalVocabularyRef, PlannedTensor, SelectorReadback, TargetVocabulary, UploadPlan,
+    DFLASH_FULL_VOCAB_ENV, QWEN_DRAFT_VOCAB_FULL, QWEN_DRAFT_VOCAB_LEADING,
+    QWEN_DRAFT_VOCAB_TRAILING_START, QWEN_DRAFT_VOCAB_WINDOW, STANDALONE_DRAFTER_KERNELS,
 };
 pub use quant::{decode_e4m3, read_bf16, Fp8Block, QuantError};
 pub use selector::{

@@ -44,7 +44,8 @@ struct RawConfig {
     hidden_size: usize,
     intermediate_size: usize,
     num_hidden_layers: usize,
-    num_target_layers: usize,
+    #[serde(default)]
+    num_target_layers: Option<usize>,
     vocab_size: usize,
     is_causal: bool,
     #[serde(default)]
@@ -112,6 +113,8 @@ struct RawDflashConfig {
     selector_rank: usize,
     selector_top_k: usize,
     target_layer_ids: Vec<usize>,
+    #[serde(default)]
+    num_target_layers: Option<usize>,
     /// The token a draft proposal is filled with, beside the other block
     /// geometry the drafter's own section carries.
     #[serde(default)]
@@ -430,7 +433,6 @@ impl DflashConfig {
         require_positive("hidden_size", raw.hidden_size)?;
         require_positive("intermediate_size", raw.intermediate_size)?;
         require_positive("num_hidden_layers", raw.num_hidden_layers)?;
-        require_positive("num_target_layers", raw.num_target_layers)?;
         require_positive("vocab_size", raw.vocab_size)?;
         require_positive("sliding_window", raw.sliding_window.unwrap_or(0))?;
         require_positive("num_attention_heads", raw.num_attention_heads.unwrap_or(0))?;
@@ -545,6 +547,19 @@ impl DflashConfig {
                 reason: "empty, so nothing would be captured",
             });
         }
+        let num_target_layers = match raw.num_target_layers.or(dflash.num_target_layers) {
+            Some(explicit) => {
+                require_positive("num_target_layers", explicit)?;
+                explicit
+            }
+            None => dflash
+                .target_layer_ids
+                .iter()
+                .copied()
+                .max()
+                .expect("target_layer_ids was checked to be non-empty")
+                .saturating_add(1),
+        };
 
         if let Some(cap) = dflash.final_logit_softcapping {
             if !cap.is_finite() || cap <= 0.0 {
@@ -570,10 +585,10 @@ impl DflashConfig {
         for id in &dflash.target_layer_ids {
             // `0..num_target_layers` index transformer layer visits; `id == num_target_layers`
             // addresses the target's post-final-norm hidden state when requested (e.g. Inkling2).
-            if *id > raw.num_target_layers {
+            if *id > num_target_layers {
                 return Err(ConfigError::CaptureOutOfRange {
                     id: *id,
-                    num_target_layers: raw.num_target_layers,
+                    num_target_layers,
                 });
             }
             if !seen.insert(*id) {
@@ -591,7 +606,7 @@ impl DflashConfig {
             hidden_size: raw.hidden_size,
             intermediate_size: raw.intermediate_size,
             num_hidden_layers: raw.num_hidden_layers,
-            num_target_layers: raw.num_target_layers,
+            num_target_layers,
             vocab_size: raw.vocab_size,
             is_causal: raw.is_causal,
             rope_theta,

@@ -710,3 +710,28 @@ fn inkling_post_final_norm_capture_and_after_correction_softcap_load_cleanly() {
         "after_correction and before_correction produce distinct scores under large pair terms"
     );
 }
+
+#[test]
+fn null_num_target_layers_derives_from_capture_list_and_preserves_causal_gqa8() {
+    let dir = TempDir::new("config-qwen4-dflash2");
+    let mut value = support::default_config_value();
+    value["hidden_size"] = serde_json::json!(2048);
+    value["intermediate_size"] = serde_json::json!(6144);
+    value["num_attention_heads"] = serde_json::json!(16);
+    value["num_key_value_heads"] = serde_json::json!(2);
+    value["num_target_layers"] = serde_json::Value::Null;
+    value["is_causal"] = serde_json::json!(true);
+    value.as_object_mut().unwrap().remove("quantization_config");
+    value["dflash_config"]["num_target_layers"] = serde_json::Value::Null;
+    value["dflash_config"]["mask_token_id"] = serde_json::json!(248_077_u64);
+    value["dflash_config"]["target_layer_ids"] = serde_json::json!([19, 23, 27, 31, 35]);
+    let path = support::write_config_value(dir.path(), &value);
+
+    let config = read(&path).expect("null num_target_layers and GQA-8 causal config loads");
+    assert_eq!(config.num_target_layers, 36);
+    assert!(config.is_causal);
+    assert_eq!(config.attention_heads.query, 16);
+    assert_eq!(config.attention_heads.kv, 2);
+    assert_eq!(config.target_layer_ids, vec![19, 23, 27, 31, 35]);
+    assert_eq!(config.mask_token_id, 248_077);
+}

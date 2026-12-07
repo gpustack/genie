@@ -153,10 +153,16 @@ pub const STANDALONE_DRAFTER_KERNELS: &[&str] = &[
     "mma_f32_to_f16",
     "q4_matmul",
     "q4_matmul_wide",
+    "q4_matmul_narrow",
+    "q4_matmul_mma",
     "q4_matmul_row",
     "q4_matmul_row_group",
     "q4_matmul_mma_half",
     "q4_matmul_mma_half_wide",
+    "q4_matmul_mma_half_wide_bf16",
+    "q4_dequant_f16_tiled",
+    "f16_matmul_mma_tiled",
+    "f16_matmul_mma_tiled_bf16",
     "q4_matmul_skinny_r1",
     "q4_matmul_skinny_r2",
     "q4_matmul_skinny_r1_n1",
@@ -681,10 +687,31 @@ impl DrafterWeight {
     }
 }
 
+/// Borrowed `lm_head` weight descriptor for [`MetalVocabularyRef`].
+#[derive(Clone, Copy)]
+pub enum MetalVocabHead<'a> {
+    Linear(metal::nn::LinearWeight<'a>),
+    MxuQ4(&'a metal::nn::MxuQ4Weight),
+}
+
+/// Model-agnostic borrowed target vocabulary backed directly by `crates/metal`
+/// embedding and linear weight descriptors.
+#[derive(Clone, Copy)]
+pub struct MetalVocabularyRef<'a> {
+    pub device: &'a Device,
+    pub vocab_size: usize,
+    pub head_vocab_size: usize,
+    pub hidden_size: usize,
+    pub embed: metal::nn::EmbedWeight<'a>,
+    pub head: MetalVocabHead<'a>,
+    pub linear_scratch: metal::nn::LinearScratch<'a>,
+}
+
 #[derive(Clone, Copy)]
 enum TargetVocabInner<'a> {
     Qwen(qwen3_5::VocabularyRef<'a>),
     Inkling(inkling2::Inkling2VocabRef<'a>),
+    Metal(MetalVocabularyRef<'a>),
 }
 
 /// The target's vocabulary, borrowed rather than loaded again.
@@ -725,6 +752,14 @@ impl<'a> TargetVocabulary<'a> {
         }
     }
 
+    /// Borrow a target's vocabulary via model-agnostic `crates/metal` descriptors.
+    pub fn from_metal(inner: MetalVocabularyRef<'a>) -> Self {
+        Self {
+            inner: TargetVocabInner::Metal(inner),
+            allow_direct_q4_slice: false,
+        }
+    }
+
     /// Mark whether the borrowed Q4 `lm_head` carries plain row-major Q4G64
     /// buffers with no online FWHT incoherence rotation, permitting zero-copy
     /// row-range subset slicing.
@@ -733,13 +768,40 @@ impl<'a> TargetVocabulary<'a> {
         self
     }
 
-    fn q4_direct_head(&self) -> Option<qwen3_5::QuantizedWeightRef<'a>> {
+    fn q4_direct_head_buffers(&self) -> Option<(&'a Buffer, &'a Buffer, &'a Buffer, usize)> {
         if !self.allow_direct_q4_slice {
             return None;
         }
         match self.inner {
-            TargetVocabInner::Qwen(q) => Some(q.head()),
+            TargetVocabInner::Qwen(q) => q
+                .head()
+                .q4_buffers()
+                .map(|(p, s, b)| (p, s, b, q.head().in_features())),
             TargetVocabInner::Inkling(_) => None,
+            TargetVocabInner::Metal(m) => match m.head {
+                MetalVocabHead::Linear(metal::nn::LinearWeight::Q4G64 {
+                    packed,
+                    scales,
+                    biases,
+                }) => Some((packed, scales, biases, m.hidden_size)),
+                _ => None,
+            },
+        }
+    }
+
+    fn mxu_q4_head(
+        &self,
+    ) -> Option<(
+        &'a metal::nn::MxuQ4Weight,
+        metal::nn::LinearScratch<'a>,
+        usize,
+    )> {
+        match self.inner {
+            TargetVocabInner::Metal(m) => match m.head {
+                MetalVocabHead::MxuQ4(mxu) => Some((mxu, m.linear_scratch, m.hidden_size)),
+                MetalVocabHead::Linear(_) => None,
+            },
+            _ => None,
         }
     }
 
@@ -748,6 +810,7 @@ impl<'a> TargetVocabulary<'a> {
         match self.inner {
             TargetVocabInner::Qwen(q) => q.device(),
             TargetVocabInner::Inkling(i) => i.device(),
+            TargetVocabInner::Metal(m) => m.device,
         }
     }
 
@@ -756,6 +819,7 @@ impl<'a> TargetVocabulary<'a> {
         match self.inner {
             TargetVocabInner::Qwen(q) => q.vocab_size(),
             TargetVocabInner::Inkling(i) => i.vocab_size(),
+            TargetVocabInner::Metal(m) => m.vocab_size,
         }
     }
 
@@ -764,6 +828,7 @@ impl<'a> TargetVocabulary<'a> {
         match self.inner {
             TargetVocabInner::Qwen(q) => q.head().out_features(),
             TargetVocabInner::Inkling(i) => i.head_vocab_size(),
+            TargetVocabInner::Metal(m) => m.head_vocab_size,
         }
     }
 
@@ -771,6 +836,7 @@ impl<'a> TargetVocabulary<'a> {
         match self.inner {
             TargetVocabInner::Qwen(q) => q.embed().input(),
             TargetVocabInner::Inkling(i) => i.hidden_size(),
+            TargetVocabInner::Metal(m) => m.hidden_size,
         }
     }
 
@@ -778,6 +844,7 @@ impl<'a> TargetVocabulary<'a> {
         match self.inner {
             TargetVocabInner::Qwen(q) => q.head().in_features(),
             TargetVocabInner::Inkling(i) => i.hidden_size(),
+            TargetVocabInner::Metal(m) => m.hidden_size,
         }
     }
 
@@ -791,6 +858,18 @@ impl<'a> TargetVocabulary<'a> {
         match self.inner {
             TargetVocabInner::Qwen(q) => Ok(q.embed().encode_rows(encoder, tokens, out, rows)?),
             TargetVocabInner::Inkling(i) => Ok(i.encode_embed(encoder, rows, tokens, out)?),
+            TargetVocabInner::Metal(m) => {
+                metal::nn::encode_embed_gather(
+                    encoder,
+                    rows,
+                    m.vocab_size,
+                    m.hidden_size,
+                    m.embed,
+                    tokens,
+                    out,
+                )?;
+                Ok(())
+            }
         }
     }
 
@@ -807,13 +886,44 @@ impl<'a> TargetVocabulary<'a> {
                 Ok(q.head().encode_matmul(encoder, rows, input, partial, out)?)
             }
             TargetVocabInner::Inkling(i) => Ok(i.encode_head(encoder, rows, input, out)?),
+            TargetVocabInner::Metal(m) => match m.head {
+                MetalVocabHead::Linear(head) => {
+                    let mut scratch = m.linear_scratch;
+                    if scratch.activation.is_none() {
+                        scratch.activation = Some(partial);
+                    }
+                    metal::nn::encode_linear(
+                        encoder,
+                        metal::nn::LinearParams::f32_out(rows, m.head_vocab_size, m.hidden_size),
+                        input,
+                        head,
+                        out,
+                        scratch,
+                    )?;
+                    Ok(())
+                }
+                MetalVocabHead::MxuQ4(mxu) => {
+                    encode_mxu_q4_head_rows(
+                        encoder,
+                        m.device,
+                        rows,
+                        m.hidden_size,
+                        input,
+                        mxu,
+                        out,
+                        m.linear_scratch,
+                        partial,
+                    )?;
+                    Ok(())
+                }
+            },
         }
     }
 
     pub(crate) fn qwen_vocab(&self) -> Option<qwen3_5::VocabularyRef<'a>> {
         match self.inner {
             TargetVocabInner::Qwen(q) => Some(q),
-            TargetVocabInner::Inkling(_) => None,
+            TargetVocabInner::Inkling(_) | TargetVocabInner::Metal(_) => None,
         }
     }
 
@@ -829,6 +939,18 @@ impl<'a> TargetVocabulary<'a> {
                 Ok(q.embed().encode_rows_device(encoder, tokens, out, rows)?)
             }
             TargetVocabInner::Inkling(i) => Ok(i.encode_embed(encoder, rows, tokens, out)?),
+            TargetVocabInner::Metal(m) => {
+                metal::nn::encode_embed_gather(
+                    encoder,
+                    rows,
+                    m.vocab_size,
+                    m.hidden_size,
+                    m.embed,
+                    tokens,
+                    out,
+                )?;
+                Ok(())
+            }
         }
     }
 
@@ -842,6 +964,191 @@ impl<'a> TargetVocabulary<'a> {
     ) -> Result<(), DrafterError> {
         self.encode_head(encoder, rows, input, partial, out)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_mxu_q4_head_rows(
+    encoder: &Encoder<'_>,
+    device: &Device,
+    rows: usize,
+    hidden_size: usize,
+    input: &Buffer,
+    weight: &metal::nn::MxuQ4Weight,
+    out: &Buffer,
+    scratch: metal::nn::LinearScratch<'_>,
+    workspace: &Buffer,
+) -> Result<(), DrafterError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    if rows == 1 {
+        metal::nn::encode_q4_gemv_mxu(
+            encoder,
+            1,
+            hidden_size,
+            input,
+            weight,
+            out,
+            0,
+            None,
+            metal::nn::MxuEpilogue::F32,
+        )?;
+        return Ok(());
+    }
+    let need_half = rows * hidden_size * 2;
+    let need_scales = metal::nn::w4a8_scales_bytes(rows, hidden_size);
+    if let (Some(x_half), Some(x_scales)) = (scratch.activation, scratch.row_sums) {
+        if x_half.len() >= need_half && x_scales.len() >= need_scales {
+            metal::nn::encode_f32_to_f16_g64(encoder, rows, hidden_size, input, x_half, x_scales)?;
+            metal::nn::encode_q4_matmul_w4a16_mxu(
+                encoder,
+                rows,
+                hidden_size,
+                x_half,
+                x_scales,
+                weight,
+                out,
+                0,
+                None,
+                metal::nn::MxuEpilogue::F32,
+            )?;
+            return Ok(());
+        }
+    }
+    let half_aligned = need_half.next_multiple_of(16);
+    let (x_half, x_scales) = if workspace.len() >= half_aligned + need_scales {
+        (
+            device.buffer_view(workspace, 0, need_half)?,
+            device.buffer_view(workspace, half_aligned, need_scales)?,
+        )
+    } else {
+        (device.buffer(need_half)?, device.buffer(need_scales)?)
+    };
+    metal::nn::encode_f32_to_f16_g64(encoder, rows, hidden_size, input, &x_half, &x_scales)?;
+    metal::nn::encode_q4_matmul_w4a16_mxu(
+        encoder,
+        rows,
+        hidden_size,
+        &x_half,
+        &x_scales,
+        weight,
+        out,
+        0,
+        None,
+        metal::nn::MxuEpilogue::F32,
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_mxu_q4_head_pair(
+    encoder: &Encoder<'_>,
+    device: &Device,
+    rows: usize,
+    hidden_size: usize,
+    input: &Buffer,
+    lead_weight: &metal::nn::MxuQ4Weight,
+    out_lead: &Buffer,
+    trail_weight: &metal::nn::MxuQ4Weight,
+    out_trail: &Buffer,
+    scratch: metal::nn::LinearScratch<'_>,
+    workspace: &Buffer,
+) -> Result<(), DrafterError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    if rows == 1 {
+        metal::nn::encode_q4_gemv_mxu(
+            encoder,
+            1,
+            hidden_size,
+            input,
+            lead_weight,
+            out_lead,
+            0,
+            None,
+            metal::nn::MxuEpilogue::F32,
+        )?;
+        metal::nn::encode_q4_gemv_mxu(
+            encoder,
+            1,
+            hidden_size,
+            input,
+            trail_weight,
+            out_trail,
+            0,
+            None,
+            metal::nn::MxuEpilogue::F32,
+        )?;
+        return Ok(());
+    }
+    let need_half = rows * hidden_size * 2;
+    let need_scales = metal::nn::w4a8_scales_bytes(rows, hidden_size);
+    if let (Some(x_half), Some(x_scales)) = (scratch.activation, scratch.row_sums) {
+        if x_half.len() >= need_half && x_scales.len() >= need_scales {
+            metal::nn::encode_f32_to_f16_g64(encoder, rows, hidden_size, input, x_half, x_scales)?;
+            metal::nn::encode_q4_matmul_w4a16_mxu(
+                encoder,
+                rows,
+                hidden_size,
+                x_half,
+                x_scales,
+                lead_weight,
+                out_lead,
+                0,
+                None,
+                metal::nn::MxuEpilogue::F32,
+            )?;
+            metal::nn::encode_q4_matmul_w4a16_mxu(
+                encoder,
+                rows,
+                hidden_size,
+                x_half,
+                x_scales,
+                trail_weight,
+                out_trail,
+                0,
+                None,
+                metal::nn::MxuEpilogue::F32,
+            )?;
+            return Ok(());
+        }
+    }
+    let half_aligned = need_half.next_multiple_of(16);
+    let (x_half, x_scales) = if workspace.len() >= half_aligned + need_scales {
+        (
+            device.buffer_view(workspace, 0, need_half)?,
+            device.buffer_view(workspace, half_aligned, need_scales)?,
+        )
+    } else {
+        (device.buffer(need_half)?, device.buffer(need_scales)?)
+    };
+    metal::nn::encode_f32_to_f16_g64(encoder, rows, hidden_size, input, &x_half, &x_scales)?;
+    metal::nn::encode_q4_matmul_w4a16_mxu(
+        encoder,
+        rows,
+        hidden_size,
+        &x_half,
+        &x_scales,
+        lead_weight,
+        out_lead,
+        0,
+        None,
+        metal::nn::MxuEpilogue::F32,
+    )?;
+    metal::nn::encode_q4_matmul_w4a16_mxu(
+        encoder,
+        rows,
+        hidden_size,
+        &x_half,
+        &x_scales,
+        trail_weight,
+        out_trail,
+        0,
+        None,
+        metal::nn::MxuEpilogue::F32,
+    )?;
+    Ok(())
 }
 
 /// The drafter's weights, uploaded once and held for the model's life.
@@ -1150,15 +1457,15 @@ impl AttentionSplit {
 
     /// Check the split against the compiled kernels.
     ///
-    /// The kernels are compiled for 32 query heads over 8 key-value heads of 128
-    /// dimensions. A checkpoint whose projections imply any other split is
-    /// refused here, with the widths it states, because a kernel dispatched with
-    /// the wrong numbers produces wrong rows and reports nothing.
+    /// The kernels require `head_dim == 128` and `query_heads` divisible by
+    /// `kv_heads`. A checkpoint whose projections imply an unsupported head
+    /// dimension or non-integer GQA group ratio is refused here before dispatch.
     pub fn check(&self) -> Result<(), DrafterError> {
         let wanted = Self::COMPILED;
-        if self.query_heads != wanted.query_heads
-            || self.kv_heads != wanted.kv_heads
-            || self.head_dim != wanted.head_dim
+        if self.head_dim != wanted.head_dim
+            || self.query_heads == 0
+            || self.kv_heads == 0
+            || !self.query_heads.is_multiple_of(self.kv_heads)
         {
             return Err(DrafterError::UnsupportedHeadSplit {
                 query_dim: self.query_dim,
@@ -1468,6 +1775,8 @@ pub struct DrafterGeometry {
     pub sliding_window: usize,
     /// The token a draft proposal is filled with.
     pub mask_token_id: u32,
+    /// Whether draft block attention is causal (`block_key <= block_query`).
+    pub is_causal: bool,
     /// Whether committed context carries a 1-row target final-layer hidden state for Weaver.
     pub has_weaver_anchor: bool,
 }
@@ -1499,6 +1808,7 @@ impl DrafterGeometry {
             rope_theta: config.rope_theta,
             sliding_window: config.sliding_window,
             mask_token_id: config.mask_token_id,
+            is_causal: config.is_causal,
             has_weaver_anchor: false,
         })
     }
@@ -2204,7 +2514,8 @@ fn attention_shape(
         geometry.attention.head_dim,
         geometry.sliding_window,
         context_rows,
-    )?)
+    )?
+    .with_causal(geometry.is_causal))
 }
 
 impl fmt::Debug for DrafterWeights {
@@ -4636,13 +4947,55 @@ impl Drafter {
         rows: usize,
         want_subset: bool,
     ) -> Result<Option<SelectVocabSubset>, DrafterError> {
-        let Some(head) = vocabulary.q4_direct_head() else {
+        if let Some((mxu, scratch, in_features)) = vocabulary.mxu_q4_head() {
+            if in_features == self.geometry.hidden
+                && in_features.is_multiple_of(metal::nn::Q4_GROUP)
+            {
+                let head_out = vocabulary.head_vocab_size();
+                let can_subset = want_subset
+                    && !dflash_full_vocab_forced()
+                    && self.geometry.vocab_size == QWEN_DRAFT_VOCAB_FULL
+                    && head_out == QWEN_DRAFT_VOCAB_FULL
+                    && self.config.final_logit_softcapping.is_none();
+                if can_subset {
+                    let device = encoder.device();
+                    let lead_rows = QWEN_DRAFT_VOCAB_LEADING;
+                    let trail_start = QWEN_DRAFT_VOCAB_TRAILING_START;
+                    let trail_rows = QWEN_DRAFT_VOCAB_FULL - QWEN_DRAFT_VOCAB_TRAILING_START;
+                    let lead_bytes = rows * lead_rows * 4;
+                    let trail_bytes = rows * trail_rows * 4;
+                    if out.len() >= lead_bytes + trail_bytes {
+                        let out_lead = device.buffer_view(out, 0, lead_bytes)?;
+                        let out_trail = device.buffer_view(out, lead_bytes, trail_bytes)?;
+                        let lead_mxu = mxu.slice_out_rows(device, 0, lead_rows)?;
+                        let trail_mxu = mxu.slice_out_rows(device, trail_start, trail_rows)?;
+                        encode_mxu_q4_head_pair(
+                            encoder,
+                            device,
+                            rows,
+                            in_features,
+                            input,
+                            &lead_mxu,
+                            &out_lead,
+                            &trail_mxu,
+                            &out_trail,
+                            scratch,
+                            workspace,
+                        )?;
+                        return Ok(Some(SelectVocabSubset {
+                            leading_cols: lead_rows,
+                            trailing_start: trail_start,
+                            trailing_cols: trail_rows,
+                        }));
+                    }
+                }
+            }
+        }
+
+        let Some((packed, scales, biases, in_features)) = vocabulary.q4_direct_head_buffers()
+        else {
             return Ok(None);
         };
-        let Some((packed, scales, biases)) = head.q4_buffers() else {
-            return Ok(None);
-        };
-        let in_features = head.in_features();
         if in_features != self.geometry.hidden || !in_features.is_multiple_of(metal::nn::Q4_GROUP) {
             return Ok(None);
         }

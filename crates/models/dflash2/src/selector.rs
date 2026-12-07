@@ -4877,11 +4877,8 @@ mod tests {
             max_depth >= 7,
             "expected lookup chain to extend past 3 DFlash2 slots, got max_depth={max_depth}"
         );
-        for r in 0..tree.width() {
-            let sum_children: f32 = tree.children[r]
-                .iter()
-                .map(|&c| scored.raw_estimates[map[c]])
-                .sum();
+        for (r, children) in tree.children.iter().enumerate().take(tree.width()) {
+            let sum_children: f32 = children.iter().map(|&c| scored.raw_estimates[map[c]]).sum();
             assert!(
                 sum_children <= 1.0 + 1e-5,
                 "children sum {sum_children} exceeded 1.0 at row {r}"

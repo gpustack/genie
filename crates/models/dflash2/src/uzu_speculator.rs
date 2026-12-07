@@ -880,6 +880,7 @@ impl UzuSpeculator {
             rope_theta: draft.rope_config.base,
             sliding_window: first_attn.sliding_window_size,
             mask_token_id: draft.mask_token_id,
+            is_causal: first_attn.is_causal,
             has_weaver_anchor: weaver.is_some(),
         };
         geometry.check()?;
@@ -2100,7 +2101,8 @@ impl UzuSpeculator {
             geometry.attention.head_dim,
             geometry.sliding_window,
             context.context_rows(geometry),
-        )?;
+        )?
+        .with_causal(geometry.is_causal);
         let split = &geometry.attention;
         let key_offset = split.query_dim;
         let value_offset = split.query_dim + split.kv_dim;
