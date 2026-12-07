@@ -337,6 +337,7 @@ impl KernelFamily {
             | "hc_down_inject_q4_mxu_part_g64_r1_f32"
             | "hc_up_gated_mix_q4_mxu_g64_r1_f32"
             | "hc_up_gated_mix_w4a16_mxu_m16"
+            | "hc_up_gated_mix_w4a16_mxu_m16_r8"
             | "q4_matmul_w4a8_mxu_g32_m64"
             | "q4_matmul_w4a8_mxu_g32_m64_bf16"
             | "q4_matmul_w4a8_mxu_g32_m64_add"
@@ -1927,6 +1928,7 @@ mod tests {
             "hc_down_inject_q4_mxu_part_g64_r1_f32",
             "hc_up_gated_mix_q4_mxu_g64_r1_f32",
             "hc_up_gated_mix_w4a16_mxu_m16",
+            "hc_up_gated_mix_w4a16_mxu_m16_r8",
             "q4_gemv_mxu_hw_g64",
             "q4_matmul_w4a16_mxu_m16_sk8_part",
             "moe_gemv_split_gate_up_situ_q4_hw_p4_shared_r1",

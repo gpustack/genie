@@ -6573,7 +6573,7 @@ MOEG_INLINE void moeg_route_topk_plan_4b_small_impl(
             for (uint s = 0u; s < SLOTS_PER_LANE; ++s) {
                 const uint eid = s * 32u + lane;
                 if (eid < num_e) {
-                    const float e = precise::exp(row[eid] - max_z);
+                    const float e = exp(row[eid] - max_z);
                     prob[s] = e;
                     local_sum += e;
                 }
@@ -6699,6 +6699,98 @@ MOEG_INLINE void moeg_route_topk_plan_4b_small_impl(
                 }
             }
         }
+    }
+
+    // Fast path for `only_m16` small batches (`num_tokens <= 16`, `cnt <= 16`):
+    // every active expert emits exactly 1 M=16 tile (`n128 = n64 = n32 = 0`),
+    // eliminating 3 of 5 prefix-sum passes and all tile-sizing integer divisions.
+    if (((p.pad0 & 2u) != 0u) && (p.num_tokens <= 16u)) {
+        const uint n16 = (cnt > 0u) ? 1u : 0u;
+        const uint off_pre = simd_prefix_exclusive_sum(cnt);
+        const uint t16_pre = simd_prefix_exclusive_sum(n16);
+        if (lane == 31u) {
+            sg_off[sg] = off_pre + cnt;
+            sg_t16[sg] = t16_pre + n16;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg == 0u) {
+            const uint v_off = (lane < NUM_SGS) ? sg_off[lane] : 0u;
+            const uint v_16 = (lane < NUM_SGS) ? sg_t16[lane] : 0u;
+            const uint e_off = simd_prefix_exclusive_sum(v_off);
+            const uint e_16 = simd_prefix_exclusive_sum(v_16);
+            if (lane < NUM_SGS) {
+                sg_off[lane] = e_off;
+                sg_t16[lane] = e_16;
+            }
+            if (lane == (NUM_SGS - 1u)) {
+                expert_offsets[num_e] = e_off + v_off;
+                const uint total_16 = e_16 + v_16;
+
+                indirect_args[0] = p.w13_groups_x;
+                indirect_args[1] = 0u;
+                indirect_args[2] = 1u;
+
+                indirect_args[3] = p.w13_groups_x;
+                indirect_args[4] = 0u;
+                indirect_args[5] = 1u;
+
+                indirect_args[6] = moeg_m16_groups_x(p.pad0, p.w13_groups_x, 2u * p.intermediate_size);
+                indirect_args[7] = total_16;
+                indirect_args[8] = 1u;
+
+                indirect_args[9] = p.w2_groups_x;
+                indirect_args[10] = 0u;
+                indirect_args[11] = 1u;
+
+                indirect_args[12] = p.w2_groups_x;
+                indirect_args[13] = 0u;
+                indirect_args[14] = 1u;
+
+                indirect_args[15] = moeg_m16_groups_x(p.pad0, p.w2_groups_x, p.hidden_size);
+                indirect_args[16] = total_16;
+                indirect_args[17] = 1u;
+
+                indirect_args_128[0] = p.w13_m128_groups_x;
+                indirect_args_128[1] = 0u;
+                indirect_args_128[2] = 1u;
+
+                indirect_args_128[3] = p.w2_m128_groups_x;
+                indirect_args_128[4] = 0u;
+                indirect_args_128[5] = 1u;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid < num_e) {
+            const uint base_off = sg_off[sg] + off_pre;
+            expert_offsets[tid] = base_off;
+            if (cnt > 0u) {
+                tiles_16[sg_t16[sg] + t16_pre] = uint4(tid, base_off, cnt, 0u);
+                const bool pow2_k = ((k_sel & (k_sel - 1u)) == 0u);
+                const uint k_shift = ctz(k_sel);
+                uint cursor = base_off;
+                #define MOEG_EMIT_MASK_SMALL(WORD_MASK, BASE_A)                                    \
+                    do {                                                                           \
+                        ulong mk = (WORD_MASK);                                                    \
+                        while (mk != 0ul) {                                                        \
+                            const uint bit = uint(ctz(mk));                                        \
+                            mk &= (mk - 1ul);                                                      \
+                            const uint a = (BASE_A) + bit;                                         \
+                            grouped_tokens[cursor] = pow2_k ? (a >> k_shift) : (a / k_sel);        \
+                            grouped_weights[cursor] = sh_weights[a];                               \
+                            assign_to_grouped[a] = cursor;                                         \
+                            ++cursor;                                                              \
+                        }                                                                          \
+                    } while (false)
+                MOEG_EMIT_MASK_SMALL(hit_m0, 0u);
+                MOEG_EMIT_MASK_SMALL(hit_m1, 64u);
+                MOEG_EMIT_MASK_SMALL(hit_m2, 128u);
+                MOEG_EMIT_MASK_SMALL(hit_m3, 192u);
+                #undef MOEG_EMIT_MASK_SMALL
+            }
+        }
+        return;
     }
 
     uint n128 = 0u;

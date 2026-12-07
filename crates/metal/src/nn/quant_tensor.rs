@@ -199,6 +199,7 @@ pub const Q4_MATMUL_W4A16_MXU_M128_ADD_KERNEL: &str = "q4_matmul_w4a16_mxu_m128_
 pub const Q4_MATMUL_W4A16_MXU_GATE_UP_SWIGLU_F16_M16_SK4_KERNEL: &str =
     "q4_matmul_w4a16_mxu_gate_up_swiglu_f16_m16_sk4";
 pub const HC_UP_GATED_MIX_W4A16_MXU_M16_KERNEL: &str = "hc_up_gated_mix_w4a16_mxu_m16";
+pub const HC_UP_GATED_MIX_W4A16_MXU_M16_R8_KERNEL: &str = "hc_up_gated_mix_w4a16_mxu_m16_r8";
 
 pub const Q4_MATMUL_W4A8_MXU_G32_M64_KERNEL: &str = "q4_matmul_w4a8_mxu_g32_m64";
 pub const Q4_MATMUL_W4A8_MXU_G32_M64_BF16_KERNEL: &str = "q4_matmul_w4a8_mxu_g32_m64_bf16";
@@ -594,6 +595,7 @@ pub const QUANT_TENSOR_KERNELS: &[&str] = &[
     Q4_MATMUL_W4A16_MXU_M128_ADD_KERNEL,
     Q4_MATMUL_W4A16_MXU_GATE_UP_SWIGLU_F16_M16_SK4_KERNEL,
     HC_UP_GATED_MIX_W4A16_MXU_M16_KERNEL,
+    HC_UP_GATED_MIX_W4A16_MXU_M16_R8_KERNEL,
 ];
 
 /// Quantization group size of an MXU-repacked 4-bit weight tensor.
@@ -3845,12 +3847,17 @@ pub fn encode_hc_up_gated_mix_w4a16_mxu_m16(
             inv_num_streams,
         ],
     );
-    encoder.dispatch_threadgroups(
-        HC_UP_GATED_MIX_W4A16_MXU_M16_KERNEL,
-        hidden_size / Q4_GROUP,
-        rows.div_ceil(16),
-        256,
-    )
+    let kernel = if rows <= 8
+        && encoder
+            .device()
+            .max_threads_per_threadgroup(HC_UP_GATED_MIX_W4A16_MXU_M16_R8_KERNEL)
+            .is_some()
+    {
+        HC_UP_GATED_MIX_W4A16_MXU_M16_R8_KERNEL
+    } else {
+        HC_UP_GATED_MIX_W4A16_MXU_M16_KERNEL
+    };
+    encoder.dispatch_threadgroups(kernel, hidden_size / Q4_GROUP, rows.div_ceil(16), 256)
 }
 
 /// Dispatch fused 1-pass `Q4G64` MXU W4A16 `gate + up + SwiGLU -> (out_half, out_scales)` (`rows <= 16`).

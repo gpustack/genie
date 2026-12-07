@@ -2684,23 +2684,53 @@ struct Qwen4Speculator {
     use_calibrated_budget: bool,
 }
 
-/// Warm bimodal per-position survival prior `P(accepted_drafts > pos)` for
-/// `1-sync` neural width planning (`4.0` pseudo-observations).
-const DEFAULT_SPEC_POS_SURVIVAL_PRIOR: [f32; 15] = [
-    0.76, 0.58, 0.46, 0.37, 0.30, 0.25, 0.21, 0.17, 0.14, 0.12, 0.10, 0.08, 0.07, 0.06, 0.05,
+/// Kaplan-Meier conditional survival prior `P(accepted_drafts > pos | accepted_drafts >= pos)`
+/// for `1-sync` neural width planning. Tracking conditional hazard (only updating positions
+/// actually reached, `pos < probed && accepted_drafts >= pos`) eliminates right-censoring
+/// starvation when a lane contracts to a narrow width during a hard stretch and then enters
+/// a high-acceptance stretch.
+const DEFAULT_SPEC_POS_COND_PRIOR: [f32; 15] = [
+    0.76, 0.78, 0.80, 0.81, 0.82, 0.83, 0.84, 0.82, 0.82, 0.82, 0.82, 0.82, 0.82, 0.82, 0.82,
 ];
-const DEFAULT_SPEC_POS_PRIOR_TRIALS: f32 = 4.0;
+const SPEC_POS_PRIOR_WEIGHT: f32 = 2.0;
 
 fn default_spec_pos_accepts() -> [f32; 15] {
-    let mut out = [0.0f32; 15];
-    for (dst, &p) in out.iter_mut().zip(DEFAULT_SPEC_POS_SURVIVAL_PRIOR.iter()) {
-        *dst = p * DEFAULT_SPEC_POS_PRIOR_TRIALS;
-    }
-    out
+    [0.0; 15]
 }
 
 fn default_spec_pos_trials() -> [f32; 15] {
-    [DEFAULT_SPEC_POS_PRIOR_TRIALS; 15]
+    [0.0; 15]
+}
+
+fn kaplan_meier_survival(ema_accepts: &[f32; 15], ema_trials: &[f32; 15]) -> [f32; 15] {
+    let mut surv = [0.0f32; 15];
+    let mut s = 1.0f32;
+    for pos in 0..15 {
+        let h = ((ema_accepts[pos] + SPEC_POS_PRIOR_WEIGHT * DEFAULT_SPEC_POS_COND_PRIOR[pos])
+            / (ema_trials[pos] + SPEC_POS_PRIOR_WEIGHT))
+            .clamp(0.05, 0.96);
+        s *= h;
+        surv[pos] = s;
+    }
+    surv
+}
+
+fn observe_kaplan_meier_round(
+    ema_accepts: &mut [f32; 15],
+    ema_trials: &mut [f32; 15],
+    probed: usize,
+    accepted_drafts: usize,
+) {
+    let probed = probed.min(15);
+    let reached = (accepted_drafts.saturating_add(1)).min(probed);
+    for pos in 0..reached {
+        ema_accepts[pos] = 0.88 * ema_accepts[pos] + if accepted_drafts > pos { 1.0 } else { 0.0 };
+        ema_trials[pos] = 0.88 * ema_trials[pos] + 1.0;
+    }
+    for pos in reached..15 {
+        ema_accepts[pos] *= 0.96;
+        ema_trials[pos] *= 0.96;
+    }
 }
 
 impl Qwen4Speculator {
@@ -2907,8 +2937,8 @@ impl Qwen4Speculator {
             max_lanes: max_lanes_clamped,
             max_lane_proposals: max_proposals.max(metal::nn::DRAFT_SELECT_MAX_NODES),
             max_total_rows: 63,
-            draft_overhead_ratio: 0.15,
-            min_node_probability: 0.08,
+            draft_overhead_ratio: 0.19,
+            min_node_probability: 0.05,
             regime: regime_wide,
         });
 
@@ -3377,7 +3407,7 @@ impl Qwen4Speculator {
                     // Pre-allocate wide `W > 8` verify rows only for strong `>= 6`-token
                     // repeats (or `>= 8` unconditionally) so speculative `4..=5`-token
                     // coincidences merge inside the calibrated `W <= 8` tree without
-                    // paying for ghost unused rows on GPU fallback.
+                    // forcing point-mass `q = 1.0` lookup chains on stochastic lanes.
                     let wide_ok = (m.match_tokens >= 8
                         || (m.match_tokens >= 6
                             && lane_acc.allows_wide_extension(is_stochastic[i], m.match_tokens)))
@@ -3459,22 +3489,7 @@ impl Qwen4Speculator {
         let mut widths = Vec::with_capacity(lane_count);
         let mut allow_wide_flags = Vec::with_capacity(lane_count);
         for i in 0..lane_count {
-            let lane_floor = if lane_count <= 1 {
-                if neural_survivals[i][0] >= 0.40 {
-                    5usize
-                } else {
-                    4usize
-                }
-            } else if lane_count == 2 {
-                if neural_survivals[i][0] >= 0.40 {
-                    4usize
-                } else {
-                    3usize
-                }
-            } else {
-                self.min_proposals
-            };
-            let floor_k = lane_floor.max(self.min_proposals).min(base_caps[i]).max(1);
+            let floor_k = self.min_proposals.min(base_caps[i]).max(1);
             let planned_k = plan
                 .proposals_per_lane
                 .get(i)
@@ -6641,6 +6656,7 @@ impl Qwen4Resident {
             || !self.model.can_use_1sync_ple_gpu_gather()
             || metal::attribution::split_requested()
             || active_lanes.is_empty()
+            || active_lanes.len() > 4
         {
             return false;
         }
@@ -6694,29 +6710,7 @@ impl Qwen4Resident {
 
         let lane_neural_survivals: Vec<[f32; 15]> = active_lanes
             .iter()
-            .map(|l| {
-                let mut surv = [0.0f32; 15];
-                let mut prev = 1.0f32;
-                let mut prev_prev = 1.0f32;
-                for pos in 0..15 {
-                    let est = if l.ema_pos_trials[pos] >= 1.5 {
-                        (l.ema_pos_accepts[pos] / l.ema_pos_trials[pos])
-                            .clamp(0.02, 0.96)
-                            .min(prev)
-                    } else {
-                        let cond = if pos >= 2 && prev_prev > 0.05 {
-                            (prev / prev_prev).clamp(0.72, 0.92)
-                        } else {
-                            0.80
-                        };
-                        (prev * cond).clamp(0.02, prev)
-                    };
-                    surv[pos] = est;
-                    prev_prev = prev;
-                    prev = est;
-                }
-                surv
-            })
+            .map(|l| kaplan_meier_survival(&l.ema_pos_accepts, &l.ema_pos_trials))
             .collect();
         let lane_stoch_vec: Vec<bool> = active_lanes
             .iter()
@@ -7423,7 +7417,7 @@ impl Qwen4Resident {
             }
 
             if spec.use_calibrated_budget {
-                let all_in_m16 = fixed_widths.iter().all(|&w| (3..=8).contains(&w))
+                let all_in_m16 = fixed_widths.iter().all(|&w| (2..=8).contains(&w))
                     && total_rows <= 16
                     && snap_positions.iter().all(|&kv| kv >= 1024);
                 if lane_count <= 4 {
@@ -7519,16 +7513,12 @@ impl Qwen4Resident {
                 let proposed_drafts = actual_w.saturating_sub(1);
                 if proposed_drafts > 0 && !used_lookup_flags[i] {
                     let accepted_drafts = keep_inputs.saturating_sub(1).min(proposed_drafts);
-                    let probed = proposed_drafts.min(15);
-                    for pos in 0..probed {
-                        lane.ema_pos_accepts[pos] = 0.92 * lane.ema_pos_accepts[pos]
-                            + if accepted_drafts > pos { 1.0 } else { 0.0 };
-                        lane.ema_pos_trials[pos] = 0.92 * lane.ema_pos_trials[pos] + 1.0;
-                    }
-                    for pos in probed..15 {
-                        lane.ema_pos_accepts[pos] *= 0.98;
-                        lane.ema_pos_trials[pos] *= 0.98;
-                    }
+                    observe_kaplan_meier_round(
+                        &mut lane.ema_pos_accepts,
+                        &mut lane.ema_pos_trials,
+                        proposed_drafts,
+                        accepted_drafts,
+                    );
                 }
                 self.spec_total_cycles += 1;
                 self.spec_total_emitted += keep_inputs as u64;
@@ -11123,6 +11113,37 @@ mod tests {
                 "c=2 low-confidence 256-expert total_rows ({}) should contract below moderate ({})",
                 plan_low.total_rows,
                 plan_c2.total_rows
+            );
+        }
+
+        #[test]
+        fn kaplan_meier_survival_recovers_after_right_censored_contraction() {
+            let mut accepts = default_spec_pos_accepts();
+            let mut trials = default_spec_pos_trials();
+
+            // 1. Hard stretch: 12 consecutive 0-accept rounds with `probed = 7` contract
+            //    position 0 sharply without poisoning unreached positions `pos >= 1`.
+            for _ in 0..12 {
+                observe_kaplan_meier_round(&mut accepts, &mut trials, 7, 0);
+            }
+            let hard_surv = kaplan_meier_survival(&accepts, &trials);
+            assert!(
+                hard_surv[0] < 0.25 && hard_surv[3] < 0.15,
+                "hard stretch should contract survival cleanly, got {:?}",
+                &hard_surv[..7]
+            );
+
+            // 2. Easy stretch while right-censored at narrow width `probed = 3`:
+            //    6 saturated rounds (`accepted_drafts == 3`) must immediately lift
+            //    unprobed tail `pos = 3..6` above 0.25 so VerifyBudget re-expands.
+            for _ in 0..6 {
+                observe_kaplan_meier_round(&mut accepts, &mut trials, 3, 3);
+            }
+            let recovered_surv = kaplan_meier_survival(&accepts, &trials);
+            assert!(
+                recovered_surv[0] > 0.50 && recovered_surv[3] > 0.30 && recovered_surv[5] > 0.20,
+                "right-censored saturated stretch must recover tail survival without starvation, got {:?}",
+                &recovered_surv[..7]
             );
         }
     }

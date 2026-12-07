@@ -5113,6 +5113,81 @@ kernel void hc_up_gated_mix_w4a16_mxu_m16(device const half* down_half [[buffer(
     }
 }
 
+// Low-SRAM (`8 KiB` vs `16 KiB`) specialization of `hc_up_gated_mix_w4a16_mxu_m16`
+// for `rows <= 8`: halves threadgroup SRAM to double GPU core occupancy on speculative
+// verify steps (`W <= 8`) and eliminates dead `row >= 8` epilogue work.
+kernel void hc_up_gated_mix_w4a16_mxu_m16_r8(device const half* down_half [[buffer(0)]],
+                                             device const float2* down_scales [[buffer(1)]],
+                                             device const uint4* w_packed [[buffer(2)]],
+                                             device const uint4* w_meta [[buffer(3)]],
+                                             device const float4* normed [[buffer(4)]],
+                                             device float4* mixed_out [[buffer(5)]],
+                                             device half* mixed_half [[buffer(6)]],
+                                             device float2* mixed_scales [[buffer(7)]],
+                                             constant uint4& dims [[buffer(8)]],
+                                             constant uint4& opts [[buffer(9)]],
+                                             uint2 tgpig [[threadgroup_position_in_grid]],
+                                             ushort sg [[simdgroup_index_in_threadgroup]],
+                                             ushort lane [[thread_index_in_simdgroup]]) {
+    const uint rows = dims.x;
+    const uint hidden_size = dims.y;
+    const uint lowrank = dims.z;
+    const uint down_storage_rows = dims.w;
+    const uint k_groups_total = opts.x;
+    const uint mixed_storage_rows = opts.y;
+    const uint flags = opts.z;
+    const float inv_num_streams = as_type<float>(opts.w);
+
+    const uint g64 = tgpig.x;
+    const uint hidden_groups64 = hidden_size >> 6u;
+    if (rows == 0u || rows > 8u || g64 >= hidden_groups64) {
+        return;
+    }
+
+    const uint s = uint(sg) >> 1u;
+    const uint sub_b = uint(sg) & 1u;
+    const uint hidden_blocks32 = hidden_size >> 5u;
+    const uint n_block = s * hidden_blocks32 + g64 * 2u + sub_b;
+
+    float cf0[MXU_ELEMS];
+    mxu_q4g64_f16_sg_16x32_splitk<1u>(
+        down_half, down_scales, w_packed, w_meta,
+        rows, lowrank, down_storage_rows, k_groups_total,
+        0u, n_block, 0u, false, lane, cf0);
+
+    threadgroup float4 shared_gated[4][128];
+    const short2 coord = mxu_coord(lane);
+    const uint cx = uint(coord.x >> 2);
+    const uint cy = uint(coord.y);
+    const uint quads = hidden_size >> 2u;
+    const uint q_sub = g64 * 16u + sub_b * 8u;
+    const uint c_swz0 = (sub_b * 8u + cx) ^ cy;
+    const uint c_swz1 = (sub_b * 8u + 4u + cx) ^ cy;
+
+    if (cy < rows) {
+        const ulong n_base0 = (ulong(cy) * 4ul + ulong(s)) * ulong(quads);
+        const float4 up00 = float4(cf0[0], cf0[1], cf0[2], cf0[3]);
+        const float4 up01 = float4(cf0[8], cf0[9], cf0[10], cf0[11]);
+        shared_gated[s][cy * 16u + c_swz0] = (1.0f / (1.0f + exp(-up00))) * normed[n_base0 + ulong(q_sub + cx)];
+        shared_gated[s][cy * 16u + c_swz1] = (1.0f / (1.0f + exp(-up01))) * normed[n_base0 + ulong(q_sub + 4u + cx)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint tid = uint(sg) * 32u + uint(lane);
+    const uint row = tid >> 4u;
+    if (row < rows) {
+        const ushort sub = ushort(tid & 15u);
+        const uint swz = row * 16u + (uint(sub) ^ (row & 7u));
+        const float4 mixed4 = (((shared_gated[0][swz] + shared_gated[1][swz])
+                              + shared_gated[2][swz]) + shared_gated[3][swz]) * inv_num_streams;
+        mixed_out[ulong(row) * ulong(quads) + ulong(g64 * 16u + uint(sub))] = mixed4;
+        if ((flags & 2u) != 0u) {
+            mxu_store_f16_g64_sub16(
+                mixed4, row, hidden_size, mixed_storage_rows, g64, sub, mixed_half, mixed_scales);
+        }
+    }
+}
+
 template <uint EPI>
 kernel void q4_matmul_w4a16_mxu_m32_impl(device const half* x_half [[buffer(0)]],
                                          device const float2* x_scales [[buffer(1)]],

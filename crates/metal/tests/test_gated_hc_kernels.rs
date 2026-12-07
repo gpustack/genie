@@ -3080,6 +3080,75 @@ fn pass3_hc_mxu_r1_and_gdn_decode_prep_bf16_strided_parity_and_negative_controls
         ms19_diff < 1e-3,
         "hc_up_gated_mix_w4a16_mxu_m16 mixed_scales diff {ms19_diff}"
     );
+
+    // 6b. `rows = 5` (exercises `hc_up_gated_mix_w4a16_mxu_m16_r8` low-SRAM fast path).
+    let m5 = 5usize;
+    let dh5 = device.buffer(m5 * lowrank * 2).unwrap();
+    let ds5 = device.buffer(w4a8_scales_bytes(m5, lowrank)).unwrap();
+    let down5_f32 = device
+        .buffer_from_bytes(&f32_bytes(&det_vec(m5 * lowrank, 9950)))
+        .unwrap();
+    let norm5_b = device
+        .buffer_from_bytes(&f32_bytes(&det_vec(m5 * hc_count * hidden, 9951)))
+        .unwrap();
+    let up5_ref = device.buffer(m5 * hc_count * hidden * 4).unwrap();
+    let mix5_ref = device.buffer(m5 * hidden * 4).unwrap();
+    let mh5_ref = device.buffer(m5 * hidden * 2).unwrap();
+    let ms5_ref = device.buffer(w4a8_scales_bytes(m5, hidden)).unwrap();
+    let mix5_got = device.buffer(m5 * hidden * 4).unwrap();
+    let mh5_got = device.buffer(m5 * hidden * 2).unwrap();
+    let ms5_got = device.buffer(w4a8_scales_bytes(m5, hidden)).unwrap();
+
+    let mix5_shape = HcGatedMixShape::new(m5, hc_count, hidden).unwrap();
+    let enc_up5 = device.encode().unwrap();
+    encode_f32_to_f16_g64(&enc_up5, m5, lowrank, &down5_f32, &dh5, &ds5).unwrap();
+    encode_q4_matmul_w4a16_mxu(
+        &enc_up5,
+        m5,
+        lowrank,
+        &dh5,
+        &ds5,
+        &up_mxu,
+        &up5_ref,
+        0,
+        None,
+        MxuEpilogue::F32,
+    )
+    .unwrap();
+    encode_hc_gated_mix_to_f16_g64(
+        &enc_up5, mix5_shape, &norm5_b, &up5_ref, &mix5_ref, &mh5_ref, &ms5_ref,
+    )
+    .unwrap();
+    encode_hc_up_gated_mix_w4a16_mxu_m16(
+        &enc_up5,
+        m5,
+        hidden,
+        lowrank,
+        hc_count,
+        &dh5,
+        &ds5,
+        &up_mxu,
+        &norm5_b,
+        &mix5_got,
+        Some((&mh5_got, &ms5_got)),
+    )
+    .unwrap();
+    enc_up5.finish().unwrap();
+
+    let mix5_diff = max_d(
+        &read_f32(&mix5_ref, m5 * hidden),
+        &read_f32(&mix5_got, m5 * hidden),
+    );
+    assert!(
+        mix5_diff < 5e-5,
+        "hc_up_gated_mix_w4a16_mxu_m16_r8 mixed_out diff {mix5_diff}"
+    );
+    let ms5_len = w4a8_scales_bytes(m5, hidden) / 4;
+    let ms5_diff = max_d(&read_f32(&ms5_ref, ms5_len), &read_f32(&ms5_got, ms5_len));
+    assert!(
+        ms5_diff < 1e-3,
+        "hc_up_gated_mix_w4a16_mxu_m16_r8 mixed_scales diff {ms5_diff}"
+    );
 }
 
 #[test]

@@ -7731,6 +7731,15 @@ impl Qwen4Model {
         }
         let mut qsa_mixed_f16_ready = mixed_f16_ready;
         let mut used_fused_qkv_idx = false;
+        let mut precomputed_sparse_idx_q = false;
+        let any_sparse = lane_specs.iter().any(|sp| {
+            let ab = if sp.tree_anc_masks.is_some() {
+                sp.old_seq_len / compress_ratio
+            } else {
+                (sp.old_seq_len + sp.rows) / compress_ratio
+            };
+            ab > block_topk
+        });
         if row1_views.is_none()
             && total_rows >= 2
             && text.hidden_size.is_multiple_of(64)
@@ -7745,6 +7754,9 @@ impl Qwen4Model {
                     && prefer_w4a8
                     && self.scratch.w4a8_codes.is_some()
                     && self.scratch.w4a8_scales.is_some();
+                let overlap_idx_q = !use_w4a8
+                    && any_sparse
+                    && matches!(qsa.index_q_proj, GpuLinearWeight::MxuQ4(_));
                 if use_w4a8 {
                     let codes = self.scratch.w4a8_codes.as_ref().expect("checked Some");
                     let scales = self.scratch.w4a8_scales.as_ref().expect("checked Some");
@@ -7769,6 +7781,18 @@ impl Qwen4Model {
                         MxuEpilogue::Bf16,
                         MxuSchedule::Auto,
                     )?;
+                    encode_split4_bf16_to_f32(
+                        enc,
+                        total_rows,
+                        [2 * q_dim, kv_dim, kv_dim, idx_hd],
+                        &self.scratch.gdn_qzba_bf16,
+                        [
+                            &self.scratch.qsa_q_and_gate,
+                            &self.scratch.qsa_k_raw,
+                            &self.scratch.qsa_v_raw,
+                            &self.scratch.qsa_idx_k_raw_tmp,
+                        ],
+                    )?;
                 } else {
                     if !qsa_mixed_f16_ready {
                         encode_f32_to_f16_g64(
@@ -7781,31 +7805,93 @@ impl Qwen4Model {
                         )?;
                         qsa_mixed_f16_ready = true;
                     }
-                    encode_q4_matmul_w4a16_mxu(
-                        enc,
-                        total_rows,
-                        text.hidden_size,
-                        &self.scratch.linear_activation,
-                        &self.scratch.linear_row_sums,
-                        qkv_idx,
-                        &self.scratch.gdn_qzba_bf16,
-                        0,
-                        None,
-                        MxuEpilogue::Bf16,
-                    )?;
+                    if overlap_idx_q {
+                        let GpuLinearWeight::MxuQ4(ref idx_q_mxu) = qsa.index_q_proj else {
+                            unreachable!("checked MxuQ4 above");
+                        };
+                        let idx_norm_shape = GroupedRmsNormShape::new(
+                            total_rows,
+                            idx_cfg.num_heads,
+                            idx_cfg.head_dim,
+                            idx_cfg.rms_norm_eps,
+                        )?;
+                        enc.with_concurrent(|| {
+                            // Wave 1: fused QKV+idxK projection || narrow index_q_proj (16 TGs).
+                            encode_q4_matmul_w4a16_mxu(
+                                enc,
+                                total_rows,
+                                text.hidden_size,
+                                &self.scratch.linear_activation,
+                                &self.scratch.linear_row_sums,
+                                qkv_idx,
+                                &self.scratch.gdn_qzba_bf16,
+                                0,
+                                None,
+                                MxuEpilogue::Bf16,
+                            )?;
+                            encode_q4_matmul_w4a16_mxu(
+                                enc,
+                                total_rows,
+                                text.hidden_size,
+                                &self.scratch.linear_activation,
+                                &self.scratch.linear_row_sums,
+                                idx_q_mxu,
+                                &self.scratch.qsa_idx_q_raw,
+                                0,
+                                None,
+                                MxuEpilogue::F32,
+                            )?;
+                            enc.memory_barrier_buffers();
+
+                            // Wave 2: split4 BF16->F32 || index_q grouped RMSNorm.
+                            encode_split4_bf16_to_f32(
+                                enc,
+                                total_rows,
+                                [2 * q_dim, kv_dim, kv_dim, idx_hd],
+                                &self.scratch.gdn_qzba_bf16,
+                                [
+                                    &self.scratch.qsa_q_and_gate,
+                                    &self.scratch.qsa_k_raw,
+                                    &self.scratch.qsa_v_raw,
+                                    &self.scratch.qsa_idx_k_raw_tmp,
+                                ],
+                            )?;
+                            encode_grouped_rmsnorm(
+                                enc,
+                                idx_norm_shape,
+                                &self.scratch.qsa_idx_q_raw,
+                                &qsa.index_q_norm_tiled_one_centered,
+                                &self.scratch.qsa_idx_q_norm,
+                            )
+                        })?;
+                        precomputed_sparse_idx_q = true;
+                    } else {
+                        encode_q4_matmul_w4a16_mxu(
+                            enc,
+                            total_rows,
+                            text.hidden_size,
+                            &self.scratch.linear_activation,
+                            &self.scratch.linear_row_sums,
+                            qkv_idx,
+                            &self.scratch.gdn_qzba_bf16,
+                            0,
+                            None,
+                            MxuEpilogue::Bf16,
+                        )?;
+                        encode_split4_bf16_to_f32(
+                            enc,
+                            total_rows,
+                            [2 * q_dim, kv_dim, kv_dim, idx_hd],
+                            &self.scratch.gdn_qzba_bf16,
+                            [
+                                &self.scratch.qsa_q_and_gate,
+                                &self.scratch.qsa_k_raw,
+                                &self.scratch.qsa_v_raw,
+                                &self.scratch.qsa_idx_k_raw_tmp,
+                            ],
+                        )?;
+                    }
                 }
-                encode_split4_bf16_to_f32(
-                    enc,
-                    total_rows,
-                    [2 * q_dim, kv_dim, kv_dim, idx_hd],
-                    &self.scratch.gdn_qzba_bf16,
-                    [
-                        &self.scratch.qsa_q_and_gate,
-                        &self.scratch.qsa_k_raw,
-                        &self.scratch.qsa_v_raw,
-                        &self.scratch.qsa_idx_k_raw_tmp,
-                    ],
-                )?;
                 used_fused_qkv_idx = true;
             }
         }
@@ -8044,16 +8130,8 @@ impl Qwen4Model {
 
         let single_lane = lane_specs.len() == 1;
         let idx_q_row_bytes = idx_cfg.num_heads * idx_cfg.head_dim * size_of::<f32>();
-        let batched_sparse_idx_q = !single_lane
-            && lane_specs.iter().any(|sp| {
-                let ab = if sp.tree_anc_masks.is_some() {
-                    sp.old_seq_len / compress_ratio
-                } else {
-                    (sp.old_seq_len + sp.rows) / compress_ratio
-                };
-                ab > block_topk
-            });
-        if batched_sparse_idx_q {
+        let batched_sparse_idx_q = precomputed_sparse_idx_q || (!single_lane && any_sparse);
+        if batched_sparse_idx_q && !precomputed_sparse_idx_q {
             let _ = self.encode_model_linear_ext(
                 enc,
                 total_rows,
