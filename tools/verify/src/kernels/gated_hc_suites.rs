@@ -9,17 +9,19 @@ use metal::nn::gated_hc::{
     block_sparse_split_meta_bytes, block_sparse_split_partial_bytes,
     encode_bf16_router_shared_gate_f16x, encode_block_indexer_score, encode_block_indexer_topk,
     encode_block_pool_mean, encode_block_sparse_gqa, encode_block_sparse_gqa_split,
-    encode_block_sparse_gqa_tensor, encode_dilated_conv1d_silu_add, encode_gated_broadcast_mul,
+    encode_block_sparse_gqa_tensor, encode_block_sparse_gqa_tree_buf_direct,
+    encode_dilated_conv1d_silu_add, encode_gated_broadcast_mul,
     encode_gdn_deferred_prep_bf16_batched8, encode_gdn_step_deferred_batched8,
     encode_grouped_rmsnorm, encode_hc_gated_mix, encode_hc_inject_gate, encode_hc_inject_scale_add,
     encode_hc_silu_scale, encode_ngram_hash_splitmix64_u32,
     encode_qsa_multirow_prep_bf16_batched4_f32, encode_row_cache_gather_q4g64_f32,
-    encode_scalar_sigmoid_gate_add, gdn_deferred_slab_bytes, required_gated_hc_kernels,
-    BlockIndexerScoreShape, BlockIndexerTopkShape, BlockPoolMeanShape, BlockSparseGqaDirectShape,
-    BlockSparseGqaShape, DilatedConvShape, GatedBroadcastMulShape, GdnDeferredLaneArg,
-    GroupedRmsNormShape, HcGatedMixShape, NgramHashLaneDesc, NgramHashShape, QsaDecodePrepShape,
-    QsaMultirowLaneArg, RowCacheGatherQ4G64Shape, RowCacheScaleDtype, StridedUnaryScaleShape,
-    NGRAM_HASH_SPLITMIX64_U32_KERNEL, ROW_CACHE_GATHER_Q4G64_F32_KERNEL, ROW_CACHE_SENTINEL_SLOT,
+    encode_scalar_sigmoid_gate_add, encode_tree_verify_prep_gpu, gdn_deferred_slab_bytes,
+    required_gated_hc_kernels, BlockIndexerScoreShape, BlockIndexerTopkShape, BlockPoolMeanShape,
+    BlockSparseGqaDirectShape, BlockSparseGqaShape, DilatedConvShape, GatedBroadcastMulShape,
+    GdnDeferredLaneArg, GroupedRmsNormShape, HcGatedMixShape, NgramHashLaneDesc, NgramHashShape,
+    QsaDecodePrepShape, QsaMultirowLaneArg, RowCacheGatherQ4G64Shape, RowCacheScaleDtype,
+    StridedUnaryScaleShape, TreeVerifyPrepShape, NGRAM_HASH_SPLITMIX64_U32_KERNEL,
+    ROW_CACHE_GATHER_Q4G64_F32_KERNEL, ROW_CACHE_SENTINEL_SLOT,
 };
 use metal::nn::state_codec::{
     encode_state_codec_f32_to_bf16, encode_state_codec_quantize_i8_b32,
@@ -903,7 +905,7 @@ pub(super) fn verify_gated_hc_block_sparse(
             .buffer_from_bytes(&u16_bytes(&w_bf16))
             .map_err(|e| gpu_err("router_w", e))?;
 
-        for &rows in &[5usize, 19] {
+        for &rows in &[1usize, 5, 14, 16, 19] {
             let mut x_in = prng_f32(rows * in_features, 0xA408_0100 ^ rows as u64, 1.4);
             let mut ref_router = vec![0.0f32; rows * num_experts];
             let mut ref_shared = vec![0.0f32; rows];
@@ -1523,6 +1525,453 @@ pub(super) fn verify_gated_hc_block_sparse(
         }
     }
 
+    // 11. GPU tree-verify metadata prep (`tree_verify_prep_gpu`) + validation gate.
+    {
+        let src_offset = 16usize;
+        let tokens = 7usize;
+        let old_seq_len = 25usize;
+        let ple_kernel_size = 4usize;
+        let ple_dilation = 2usize;
+        let ple_state_len = (ple_kernel_size - 1) * ple_dilation;
+        // Branching tree: 0 -> 1 -> 2 -> 3, 0 -> 4 -> 5, 1 -> 6
+        let tree_parents = [-1i32, 0, 1, 2, 0, 4, 1];
+        let tree_depths = [0u32, 1, 2, 3, 1, 2, 2];
+        let mut src_par = vec![-1i32; src_offset + tokens];
+        let mut src_dep = vec![0u32; src_offset + tokens];
+        src_par[src_offset..].copy_from_slice(&tree_parents);
+        src_dep[src_offset..].copy_from_slice(&tree_depths);
+
+        let src_par_buf = device
+            .buffer_from_bytes(&i32_bytes(&src_par))
+            .map_err(|e| gpu_err("tree_prep.src_par", e))?;
+        let src_dep_buf = device
+            .buffer_from_bytes(
+                &src_dep
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .map_err(|e| gpu_err("tree_prep.src_dep", e))?;
+        let dst_par_buf = device
+            .buffer(tokens * 4)
+            .map_err(|e| gpu_err("tree_prep.dst_par", e))?;
+        let dst_pos_buf = device
+            .buffer((old_seq_len + tokens) * 3 * 4)
+            .map_err(|e| gpu_err("tree_prep.dst_pos", e))?;
+        let dst_gdn_buf = device
+            .buffer(tokens * 4 * 4)
+            .map_err(|e| gpu_err("tree_prep.dst_gdn", e))?;
+        let dst_ple_buf = device
+            .buffer(tokens * ple_kernel_size * 4)
+            .map_err(|e| gpu_err("tree_prep.dst_ple", e))?;
+
+        // Negative validation gate: tokens = 0 and tokens = 17 must be rejected.
+        for &bad_tokens in &[0usize, 17usize] {
+            let bad_enc = device.encode().map_err(|e| gpu_err("bad_tree_prep", e))?;
+            if encode_tree_verify_prep_gpu(
+                &bad_enc,
+                TreeVerifyPrepShape {
+                    src_offset,
+                    tokens: bad_tokens,
+                    old_seq_len,
+                    ple_kernel_size,
+                    ple_dilation,
+                    ple_state_len,
+                },
+                &src_par_buf,
+                &src_dep_buf,
+                &dst_par_buf,
+                &dst_pos_buf,
+                &dst_gdn_buf,
+                &dst_ple_buf,
+            )
+            .is_ok()
+            {
+                return Err(format!(
+                    "tree_verify_prep_gpu accepted invalid tokens={bad_tokens}"
+                ));
+            }
+            let _ = bad_enc.finish();
+        }
+
+        let enc = device
+            .encode()
+            .map_err(|e| gpu_err("encode tree_prep", e))?;
+        encode_tree_verify_prep_gpu(
+            &enc,
+            TreeVerifyPrepShape {
+                src_offset,
+                tokens,
+                old_seq_len,
+                ple_kernel_size,
+                ple_dilation,
+                ple_state_len,
+            },
+            &src_par_buf,
+            &src_dep_buf,
+            &dst_par_buf,
+            &dst_pos_buf,
+            &dst_gdn_buf,
+            &dst_ple_buf,
+        )
+        .map_err(|e| gpu_err("tree_verify_prep_gpu", e))?;
+        enc.finish().map_err(|e| gpu_err("finish tree_prep", e))?;
+
+        let read_i32_vec = |buf: &Buffer, count: usize| -> Result<Vec<i32>, String> {
+            let raw = buf
+                .read_range(0, count * 4)
+                .map_err(|e| gpu_err("read_i32_vec", e))?;
+            Ok(raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| i32::from_le_bytes(c))
+                .collect())
+        };
+        let got_par = read_i32_vec(&dst_par_buf, tokens)?;
+        let got_pos = read_i32_vec(&dst_pos_buf, (old_seq_len + tokens) * 3)?;
+        let got_gdn = read_i32_vec(&dst_gdn_buf, tokens * 4)?;
+        let got_ple = read_i32_vec(&dst_ple_buf, tokens * ple_kernel_size)?;
+
+        let mut ref_all = Vec::new();
+        let mut got_all = Vec::new();
+        for t in 0..tokens {
+            ref_all.push(tree_parents[t] as f32);
+            got_all.push(got_par[t] as f32);
+            let exp_pos = (old_seq_len + tree_depths[t] as usize) as i32;
+            for c in 0..3 {
+                ref_all.push(exp_pos as f32);
+                got_all.push(got_pos[(old_seq_len + t) * 3 + c] as f32);
+            }
+            for k in 0..4usize {
+                let dist = 3 - k;
+                let mut cur = t as i32;
+                let mut past = 0i32;
+                for _ in 0..dist {
+                    if cur >= 0 {
+                        cur = tree_parents[cur as usize];
+                        if cur < 0 {
+                            past = 1;
+                        }
+                    } else {
+                        past += 1;
+                    }
+                }
+                let exp_idx = if cur >= 0 { 3 + cur } else { 3 - past };
+                ref_all.push(exp_idx as f32);
+                got_all.push(got_gdn[t * 4 + k] as f32);
+            }
+            for k in 0..ple_kernel_size {
+                let dist = (ple_kernel_size - 1 - k) * ple_dilation;
+                let mut cur = t as i32;
+                let mut past = 0i32;
+                for _ in 0..dist {
+                    if cur >= 0 {
+                        cur = tree_parents[cur as usize];
+                        if cur < 0 {
+                            past = 1;
+                        }
+                    } else {
+                        past += 1;
+                    }
+                }
+                let exp_idx = if cur >= 0 {
+                    ple_state_len as i32 + cur
+                } else {
+                    ple_state_len as i32 - past
+                };
+                ref_all.push(exp_idx as f32);
+                got_all.push(got_ple[t * ple_kernel_size + k] as f32);
+            }
+        }
+        let (ag, rg) = check_parity(
+            "tree_verify_prep_gpu",
+            &ref_all,
+            &mut got_all,
+            0.0,
+            0.0,
+            false,
+        )?;
+        worst_abs = worst_abs.max(ag);
+        worst_rel = worst_rel.max(rg);
+        cases += 1;
+    }
+
+    // 12. GPU-buffer ancestor-mask block-sparse tree GQA (`block_sparse_gqa_tree_buf_*`).
+    {
+        let t_tokens = 6usize;
+        let t_q_heads = 16usize;
+        let t_kv_heads = 2usize;
+        let t_hd = 256usize;
+        let t_blk_sz = 16usize;
+        let t_topk = 2usize;
+        let tree_base = 34usize;
+        let t_cache_len = tree_base + t_tokens;
+        let t_scale = 1.0f32 / (t_hd as f32).sqrt();
+        // Branching tree masks: 0 -> 1 -> 2, 0 -> 3 -> 4, 1 -> 5
+        let anc_masks: [u32; 6] = [
+            0b00_0001, 0b00_0011, 0b00_0111, 0b00_1001, 0b01_1001, 0b10_0011,
+        ];
+        let anc_offset = 16usize;
+        let mut padded_masks = vec![0u32; anc_offset + t_tokens];
+        padded_masks[anc_offset..].copy_from_slice(&anc_masks);
+        let mask_buf = device
+            .buffer_from_bytes(
+                &padded_masks
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .map_err(|e| gpu_err("tree_buf.masks", e))?;
+
+        let t_q = prng_f32(t_tokens * t_q_heads * t_hd, 0xA412_0001, 0.7);
+        let t_k = prng_f32(t_cache_len * t_kv_heads * t_hd, 0xA412_0002, 0.7);
+        let t_v = prng_f32(t_cache_len * t_kv_heads * t_hd, 0xA412_0003, 0.7);
+        let t_blks: Vec<i32> = (0..t_tokens).flat_map(|_| [0i32, 1i32]).collect();
+        let t_qends: Vec<i32> = vec![t_cache_len as i32; t_tokens];
+
+        let t_q_buf = device
+            .buffer_from_bytes(&f32_bytes(&t_q))
+            .map_err(|e| gpu_err("tree_buf.q", e))?;
+        let t_blk_buf = device
+            .buffer_from_bytes(&i32_bytes(&t_blks))
+            .map_err(|e| gpu_err("tree_buf.blks", e))?;
+        let t_qe_buf = device
+            .buffer_from_bytes(&i32_bytes(&t_qends))
+            .map_err(|e| gpu_err("tree_buf.qe", e))?;
+        let t_out_buf = device
+            .buffer(t_q.len() * 4)
+            .map_err(|e| gpu_err("tree_buf.out", e))?;
+        let max_slots = t_tokens * t_q_heads * 4;
+        let t_part_buf = device
+            .buffer(block_sparse_split_partial_bytes(max_slots, t_hd))
+            .map_err(|e| gpu_err("tree_buf.part", e))?;
+        let t_meta_buf = device
+            .buffer(block_sparse_split_meta_bytes(max_slots))
+            .map_err(|e| gpu_err("tree_buf.meta", e))?;
+
+        let t_kv_dim = t_kv_heads * t_hd;
+        let t_k_f32 = device
+            .buffer_from_bytes(&f32_bytes(&t_k))
+            .map_err(|e| gpu_err("tree_buf.k_f32", e))?;
+        let t_v_f32 = device
+            .buffer_from_bytes(&f32_bytes(&t_v))
+            .map_err(|e| gpu_err("tree_buf.v_f32", e))?;
+        let bf16_rb = t_kv_dim * 2;
+        let i8_rb = state_codec_i8_b32_layer_bytes(t_kv_dim);
+        let i8_sc = state_codec_i8_b32_scales_offset(t_kv_dim);
+        let t_k_bf16 = device
+            .buffer(t_cache_len * bf16_rb)
+            .map_err(|e| gpu_err("tree_buf.k_bf16", e))?;
+        let t_v_bf16 = device
+            .buffer(t_cache_len * bf16_rb)
+            .map_err(|e| gpu_err("tree_buf.v_bf16", e))?;
+        let t_k_i8 = device
+            .buffer(t_cache_len * i8_rb)
+            .map_err(|e| gpu_err("tree_buf.k_i8", e))?;
+        let t_v_i8 = device
+            .buffer(t_cache_len * i8_rb)
+            .map_err(|e| gpu_err("tree_buf.v_i8", e))?;
+        {
+            let enc = device
+                .encode()
+                .map_err(|e| gpu_err("encode tree_buf kv_codec", e))?;
+            let bf_sh = StateCodecShape {
+                layers: t_cache_len,
+                elements_per_layer: t_kv_dim,
+                state_layer_bytes: t_kv_dim * 4,
+                encoded_layer_bytes: bf16_rb,
+            };
+            encode_state_codec_f32_to_bf16(&enc, bf_sh, &t_k_f32, 0, &t_k_bf16, 0)
+                .map_err(|e| gpu_err("tree_buf.enc_k_bf16", e))?;
+            encode_state_codec_f32_to_bf16(&enc, bf_sh, &t_v_f32, 0, &t_v_bf16, 0)
+                .map_err(|e| gpu_err("tree_buf.enc_v_bf16", e))?;
+            let i8_sh = StateCodecShape {
+                layers: t_cache_len,
+                elements_per_layer: t_kv_dim,
+                state_layer_bytes: t_kv_dim * 4,
+                encoded_layer_bytes: i8_rb,
+            };
+            encode_state_codec_quantize_i8_b32(&enc, i8_sh, &t_k_f32, 0, &t_k_i8, 0)
+                .map_err(|e| gpu_err("tree_buf.enc_k_i8", e))?;
+            encode_state_codec_quantize_i8_b32(&enc, i8_sh, &t_v_f32, 0, &t_v_i8, 0)
+                .map_err(|e| gpu_err("tree_buf.enc_v_i8", e))?;
+            enc.finish()
+                .map_err(|e| gpu_err("finish tree_buf kv_codec", e))?;
+        }
+
+        // Exact f64 CPU reference with non-linear tree ancestor masking.
+        let mut reference = vec![0.0f32; t_q.len()];
+        let gqa_f = t_q_heads / t_kv_heads;
+        for (t, &anc_mask) in anc_masks.iter().enumerate().take(t_tokens) {
+            let mut active = Vec::new();
+            for pos in 0..tree_base {
+                active.push(pos);
+            }
+            for node in 0..t_tokens {
+                if (anc_mask & (1u32 << node)) != 0 {
+                    active.push(tree_base + node);
+                }
+            }
+            for qh in 0..t_q_heads {
+                let kvh = qh / gqa_f;
+                let q_base = (t * t_q_heads + qh) * t_hd;
+                let mut logits = Vec::with_capacity(active.len());
+                let mut max_l = f64::NEG_INFINITY;
+                for &pos in &active {
+                    let k_base = (pos * t_kv_heads + kvh) * t_hd;
+                    let mut dot = 0.0f64;
+                    for d in 0..t_hd {
+                        dot += f64::from(t_q[q_base + d]) * f64::from(t_k[k_base + d]);
+                    }
+                    let s = dot * f64::from(t_scale);
+                    max_l = max_l.max(s);
+                    logits.push(s);
+                }
+                let exps: Vec<f64> = logits.iter().map(|&s| (s - max_l).exp()).collect();
+                let sum_exp: f64 = exps.iter().sum();
+                for d in 0..t_hd {
+                    let mut acc = 0.0f64;
+                    for (&pos, &w) in active.iter().zip(&exps) {
+                        let v_base = (pos * t_kv_heads + kvh) * t_hd;
+                        acc += (w / sum_exp) * f64::from(t_v[v_base + d]);
+                    }
+                    reference[q_base + d] = acc as f32;
+                }
+            }
+        }
+
+        for &(fmt, kv_row_bytes, kv_scales_offset, k_buf, v_buf, tol) in &[
+            (
+                KvFormat::Fp32,
+                t_kv_dim * 4,
+                0usize,
+                &t_k_f32,
+                &t_v_f32,
+                2.0e-4f32,
+            ),
+            (
+                KvFormat::Bf16,
+                bf16_rb,
+                0usize,
+                &t_k_bf16,
+                &t_v_bf16,
+                3.0e-3f32,
+            ),
+            (KvFormat::Int8, i8_rb, i8_sc, &t_k_i8, &t_v_i8, 6.0e-3f32),
+        ] {
+            let shape = BlockSparseGqaDirectShape::new(
+                t_tokens,
+                t_q_heads,
+                t_kv_heads,
+                t_hd,
+                t_topk,
+                t_blk_sz,
+                t_cache_len,
+                fmt,
+                kv_row_bytes,
+                kv_scales_offset,
+                t_scale,
+            )
+            .map_err(|e| gpu_err("tree_buf.shape", e))?;
+            let enc = device.encode().map_err(|e| gpu_err("encode tree_buf", e))?;
+            encode_block_sparse_gqa_tree_buf_direct(
+                &enc,
+                shape,
+                tree_base,
+                &mask_buf,
+                anc_offset,
+                &t_q_buf,
+                k_buf,
+                v_buf,
+                &t_blk_buf,
+                &t_qe_buf,
+                &t_out_buf,
+                &t_part_buf,
+                &t_meta_buf,
+                max_slots,
+            )
+            .map_err(|e| gpu_err("block_sparse_gqa_tree_buf_direct", e))?;
+            enc.finish().map_err(|e| gpu_err("finish tree_buf", e))?;
+            let mut got = read_f32_vec(&t_out_buf, t_q.len())?;
+            let (ag, rg) = check_parity(
+                &format!("block_sparse_gqa_tree_buf({fmt:?})"),
+                &reference,
+                &mut got,
+                tol,
+                tol,
+                false,
+            )?;
+            worst_abs = worst_abs.max(ag);
+            worst_rel = worst_rel.max(rg);
+            cases += 1;
+        }
+    }
+
+    // 13. Long-context `block_indexer_topk_i32` (`avail = 12_347`, `topk = 1024`,
+    //     unaligned `num_blocks`) + exact tie-breaking against CPU reference,
+    //     verifying `packed_uint4` scan + SIMD-register bitonic sort.
+    {
+        for &(tokens, num_blocks, topk_blocks, all_equal) in &[
+            (4usize, 12_347usize, 1024usize, false),
+            (2usize, 9_001usize, 512usize, true),
+        ] {
+            let scores = if all_equal {
+                vec![1.5f32; tokens * num_blocks]
+            } else {
+                prng_f32(tokens * num_blocks, 0xA413_0001 ^ (num_blocks as u64), 4.0)
+            };
+            let query_offset = num_blocks * 4;
+            let shape =
+                BlockIndexerTopkShape::new(tokens, num_blocks, topk_blocks, 4, query_offset, false)
+                    .map_err(|e| gpu_err("topk_long.shape", e))?;
+            let sc_buf = device
+                .buffer_from_bytes(&f32_bytes(&scores))
+                .map_err(|e| gpu_err("topk_long.scores", e))?;
+            let idx_buf = device
+                .buffer(tokens * topk_blocks * 4)
+                .map_err(|e| gpu_err("topk_long.idx", e))?;
+            let qe_buf = device
+                .buffer(tokens * 4)
+                .map_err(|e| gpu_err("topk_long.qe", e))?;
+
+            let enc = device
+                .encode()
+                .map_err(|e| gpu_err("encode topk_long", e))?;
+            encode_block_indexer_topk(&enc, shape, &sc_buf, &idx_buf, &qe_buf)
+                .map_err(|e| gpu_err("block_indexer_topk", e))?;
+            enc.finish().map_err(|e| gpu_err("finish topk_long", e))?;
+
+            let got_bytes = idx_buf
+                .read_range(0, tokens * topk_blocks * 4)
+                .map_err(|e| gpu_err("read got_idx", e))?;
+            let got_idx: Vec<i32> = got_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| i32::from_le_bytes(c))
+                .collect();
+            for t in 0..tokens {
+                let row = &scores[t * num_blocks..(t + 1) * num_blocks];
+                let mut pairs: Vec<(f32, i32)> = row
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| (v, i as i32))
+                    .collect();
+                pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let mut expected: Vec<i32> = pairs[..topk_blocks].iter().map(|&(_, i)| i).collect();
+                expected.sort_unstable();
+                let got_tok = &got_idx[t * topk_blocks..(t + 1) * topk_blocks];
+                if got_tok != expected.as_slice() {
+                    return Err(format!(
+                        "block_indexer_topk_i32 long-context mismatch (t={t}, num_blocks={num_blocks}, all_equal={all_equal})"
+                    ));
+                }
+            }
+            cases += 1;
+        }
+    }
+
     Ok(SuiteOutcome::Passed {
         cases,
         max_abs: worst_abs,
@@ -1686,8 +2135,8 @@ pub(super) fn verify_ngram_row_cache(inject_perturbation: bool) -> Result<SuiteO
                 }
             }
         }
-        for c in raw.chunks_exact(4) {
-            got_vals.push(u32::from_le_bytes(c.try_into().unwrap()) as f32);
+        for c in raw.as_chunks::<4>().0 {
+            got_vals.push(u32::from_le_bytes(*c) as f32);
         }
         let (ag, rg) = check_parity(
             &format!("ngram_hash_splitmix64_u32(tree={use_tree})"),

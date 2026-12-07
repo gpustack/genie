@@ -2919,6 +2919,8 @@ pub fn encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_epilogue(
         epilogue,
         None,
         false,
+        None,
+        None,
     )
 }
 
@@ -2971,6 +2973,68 @@ pub fn encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_epilogue(
         epilogue,
         None,
         true,
+        None,
+        None,
+    )
+}
+
+/// Closure invoked on the same concurrent compute encoder alongside a MoE stage.
+pub type ConcurrentEncodeHook<'e> = dyn FnMut(&Encoder<'_>) -> Result<(), GpuError> + 'e;
+
+/// Like [`encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_epilogue`],
+/// allowing independent dispatches (`alongside_route_plan`, `alongside_w13`) to
+/// overlap with routed MoE inside [`Encoder::with_concurrent`] separated by
+/// explicit `MTLBarrierScope::Buffers` barriers.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_moe_route_and_only_m16_gemm_tensor_w13_concurrent<'e>(
+    encoder: &Encoder<'_>,
+    logits: &Buffer,
+    bias: Option<&Buffer>,
+    scoring: super::loop_ops::MoeScoringKind,
+    route_scale: f32,
+    norm_topk_prob: bool,
+    x: &Buffer,
+    x_pre_half: Option<&Buffer>,
+    w13: MoeW13Weights<'_>,
+    w2: MoeExpertWeights<'_>,
+    ws: &MoeGroupedWorkspace,
+    scratch: &MoeTensorPrefillScratch,
+    num_tokens: usize,
+    num_experts: usize,
+    top_k: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    activation: MoeActivationKind,
+    epilogue: MoeCombineEpilogue<'_>,
+    alongside_route_plan: Option<&mut ConcurrentEncodeHook<'e>>,
+    alongside_w13: Option<&mut ConcurrentEncodeHook<'e>>,
+) -> Result<(), GpuError> {
+    encode_moe_bucketed_gemm_tensor_inner_with_router(
+        encoder,
+        Some(FusedMoeRouterLaunch {
+            logits,
+            bias,
+            scoring,
+            route_scale,
+            norm_topk_prob,
+        }),
+        x,
+        x_pre_half,
+        w13,
+        w2,
+        ws,
+        scratch,
+        num_tokens,
+        num_experts,
+        top_k,
+        hidden_size,
+        intermediate_size,
+        activation,
+        epilogue,
+        None,
+        true,
+        alongside_route_plan,
+        alongside_w13,
     )
 }
 
@@ -3010,11 +3074,13 @@ fn encode_moe_bucketed_gemm_tensor_inner(
         epilogue,
         m128_cut_override,
         false,
+        None,
+        None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_moe_bucketed_gemm_tensor_inner_with_router(
+fn encode_moe_bucketed_gemm_tensor_inner_with_router<'e>(
     encoder: &Encoder<'_>,
     fused_router: Option<FusedMoeRouterLaunch<'_>>,
     x: &Buffer,
@@ -3032,6 +3098,8 @@ fn encode_moe_bucketed_gemm_tensor_inner_with_router(
     epilogue: MoeCombineEpilogue<'_>,
     m128_cut_override: Option<u32>,
     allow_only_m16_up_to_63: bool,
+    alongside_route_plan: Option<&mut ConcurrentEncodeHook<'e>>,
+    alongside_w13: Option<&mut ConcurrentEncodeHook<'e>>,
 ) -> Result<(), GpuError> {
     if num_tokens == 0 || num_tokens > ws.max_tokens() {
         return Err(GpuError::Encode(format!(
@@ -3302,6 +3370,11 @@ fn encode_moe_bucketed_gemm_tensor_inner_with_router(
             encoder.dispatch_threadgroups(MOE_PLACE_TOKENS_KERNEL, num_experts, 1, 32)?;
         }
     }
+
+    if let Some(hook) = alongside_route_plan {
+        hook(encoder)?;
+    }
+    encoder.memory_barrier_buffers();
 
     // Because each token picks `top_k` distinct experts, `cnt[e] <= num_tokens` is a strict invariant:
     // skip guaranteed-empty bucket dispatches and size zero-padding to the largest active bucket.
@@ -3699,6 +3772,11 @@ fn encode_moe_bucketed_gemm_tensor_inner_with_router(
         | MoeW13Weights::SplitF32 { .. } => unreachable!(),
     }
 
+    if let Some(hook) = alongside_w13 {
+        hook(encoder)?;
+    }
+    encoder.memory_barrier_buffers();
+
     match w2 {
         MoeExpertWeights::Affine {
             bits,
@@ -3846,6 +3924,8 @@ fn encode_moe_bucketed_gemm_tensor_inner_with_router(
         }
         MoeExpertWeights::F32 { .. } => unreachable!(),
     }
+
+    encoder.memory_barrier_buffers();
 
     encode_moe_combine_epilogue(
         encoder,

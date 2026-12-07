@@ -560,6 +560,61 @@ kernel BlockSparseTreeTensorFn block_sparse_gqa_tree_tensor_impl<128u, BS_TENSOR
 template [[host_name("block_sparse_gqa_tree_tensor_hd128_int8")]]
 kernel BlockSparseTreeTensorFn block_sparse_gqa_tree_tensor_impl<128u, BS_TENSOR_FMT_INT8>;
 
+struct BlockSparseGqaTreeBufParams {
+    BlockSparseGqaSplitParams base;
+    uint tree_base;
+    uint anc_mask_offset;
+    uint _pad0;
+    uint _pad1;
+};
+
+template <ushort HD, uint FMT>
+kernel void block_sparse_gqa_tree_buf_tensor_impl(
+    device const float* q [[buffer(0)]],
+    device const uchar* k_cache [[buffer(1)]],
+    device const uchar* v_cache [[buffer(2)]],
+    device const int* block_indices [[buffer(3)]],
+    device const int* query_ends [[buffer(4)]],
+    device float* out_or_partial [[buffer(5)]],
+    device float* meta [[buffer(6)]],
+    constant BlockSparseGqaTreeBufParams& tp [[buffer(7)]],
+    device const uint* anc_masks_buf [[buffer(8)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint splits = max(tp.base.splits, 1u);
+    const uint t = group.y / splits;
+    const uint mask = (t < 16u) ? anc_masks_buf[tp.anc_mask_offset + t] : 0u;
+    threadgroup BlockSparseTensorTgMem<HD> tg_mem;
+    block_sparse_gqa_tensor_core<HD, FMT, true>(
+        q, k_cache, v_cache, block_indices, query_ends, out_or_partial, meta, tp.base,
+        tp.tree_base, mask, tg_mem, group, tid);
+}
+
+using BlockSparseTreeBufTensorFn = void(
+    device const float*,
+    device const uchar*,
+    device const uchar*,
+    device const int*,
+    device const int*,
+    device float*,
+    device float*,
+    constant BlockSparseGqaTreeBufParams&,
+    device const uint*,
+    uint2,
+    uint);
+
+template [[host_name("block_sparse_gqa_tree_buf_tensor_hd256_bf16")]]
+kernel BlockSparseTreeBufTensorFn block_sparse_gqa_tree_buf_tensor_impl<256u, BS_TENSOR_FMT_BF16>;
+
+template [[host_name("block_sparse_gqa_tree_buf_tensor_hd256_int8")]]
+kernel BlockSparseTreeBufTensorFn block_sparse_gqa_tree_buf_tensor_impl<256u, BS_TENSOR_FMT_INT8>;
+
+template [[host_name("block_sparse_gqa_tree_buf_tensor_hd128_bf16")]]
+kernel BlockSparseTreeBufTensorFn block_sparse_gqa_tree_buf_tensor_impl<128u, BS_TENSOR_FMT_BF16>;
+
+template [[host_name("block_sparse_gqa_tree_buf_tensor_hd128_int8")]]
+kernel BlockSparseTreeBufTensorFn block_sparse_gqa_tree_buf_tensor_impl<128u, BS_TENSOR_FMT_INT8>;
+
 // ---------------------------------------------------------------------------
 // Apple10+ Metal 4 `mpp::tensor_ops::matmul2d` ReLU-summed block indexer score
 // (`block_indexer_score_tensor_f32`, `num_heads == 4`, `head_dim == 128`).

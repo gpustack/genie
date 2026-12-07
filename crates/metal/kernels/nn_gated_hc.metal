@@ -560,6 +560,67 @@ inline uint block_topk_bits_to_key(uint b) {
     return b ^ ((b >> 31u) != 0u ? 0xFFFFFFFFu : 0x80000000u);
 }
 
+// In-place ascending bitonic sort of `buf[0..n_pad]` (`n_pad` power of 2 >= 32)
+// across 256 threads (8 simdgroups). Executes all `size <= 32` and `stride <= 16`
+// compare-exchange stages purely in registers via `simd_shuffle_xor`, cutting
+// `n_pad = 1024` threadgroup barriers from 55 to 21 and eliminating TG-SRAM
+// traffic on 40 of 55 stages.
+inline void block_topk_bitonic_sort_u32(
+    threadgroup uint* buf,
+    uint n_pad,
+    uint tid,
+    uint sg,
+    uint lane) {
+    const uint num_blk32 = n_pad >> 5u;
+    for (uint blk32 = sg; blk32 < num_blk32; blk32 += 8u) {
+        const uint idx = blk32 * 32u + lane;
+        uint v = buf[idx];
+        #pragma unroll
+        for (uint size = 2u; size <= 32u; size <<= 1u) {
+            const bool asc = ((idx & size) == 0u);
+            for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
+                const uint o = simd_shuffle_xor(v, ushort(stride));
+                const bool is_lo = ((lane & stride) == 0u);
+                v = (asc == is_lo) ? min(v, o) : max(v, o);
+            }
+        }
+        buf[idx] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint size = 64u; size <= n_pad; size <<= 1u) {
+        for (uint stride = size >> 1u; stride >= 32u; stride >>= 1u) {
+            for (uint pair = tid; pair < (n_pad >> 1u); pair += 256u) {
+                const uint blk = pair / stride;
+                const uint off = pair - blk * stride;
+                const uint i0 = blk * (stride << 1u) + off;
+                const uint i1 = i0 + stride;
+                const bool asc = ((i0 & size) == 0u);
+                const uint a = buf[i0];
+                const uint b = buf[i1];
+                if (asc ? (a > b) : (a < b)) {
+                    buf[i0] = b;
+                    buf[i1] = a;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (uint blk32 = sg; blk32 < num_blk32; blk32 += 8u) {
+            const uint idx = blk32 * 32u + lane;
+            const bool asc = ((idx & size) == 0u);
+            uint v = buf[idx];
+            #pragma unroll
+            for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+                const uint o = simd_shuffle_xor(v, ushort(stride));
+                const bool is_lo = ((lane & stride) == 0u);
+                v = (asc == is_lo) ? min(v, o) : max(v, o);
+            }
+            buf[idx] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 // Zero-sync GPU top-K causal block selector using a 4-pass 8-bit descending
 // radix select over raw IEEE-754 score bits, with lowest-index tie-breaking
 // and strictly ascending emitted block indices.
@@ -606,11 +667,16 @@ kernel void block_indexer_topk_i32(
         return;
     }
 
-    threadgroup atomic_uint hist[256];
+    threadgroup atomic_uint hist11[2048];
+    threadgroup atomic_uint hist11_alt[2048];
+    threadgroup uint surv[2048];
+    threadgroup uint out_buf[1024];
+    threadgroup atomic_uint hist7[128];
+    threadgroup atomic_uint surv_count;
+    threadgroup atomic_uint out_count;
     threadgroup int red_a[8];
     threadgroup int red_b[8];
-    threadgroup uint s_byte;
-    threadgroup int s_above;
+    threadgroup uint s_meta[3]; // [0]=chosen_bucket, [1]=above_count, [2]=bucket_count
 
     device const uint* sc_bits =
         reinterpret_cast<device const uint*>(scores + ulong(t) * ulong(p.num_blocks));
@@ -620,134 +686,110 @@ kernel void block_indexer_topk_i32(
     const uint g1 = min(avail, g0 + per);
     const uint n_local = (g1 > g0) ? (g1 - g0) : 0u;
     const bool cached = (per <= 16u);
-
-    // Cache up to 4096 blocks (128K context at block_size = 32) in contiguous
-    // per-thread registers so `sc_bits` is read from device memory exactly once
-    // across all 4 radix passes and the final two-stage order-preserving scatter.
-    uint k_reg[16];
-    uint alive = 0u;
-    if (cached) {
-        for (uint i = 0u; i < n_local; ++i) {
-            k_reg[i] = block_topk_bits_to_key(sc_bits[g0 + i]);
-        }
-        alive = (n_local == 16u) ? 0xFFFFu : ((1u << n_local) - 1u);
-    }
-
-    uint prefix = 0u;
-    uint rem = p.topk_blocks;
     const uint sg = tid >> 5u;
     const uint lane = tid & 31u;
 
-    for (uint pass = 0u; pass < 4u; ++pass) {
-        const uint shift = (3u - pass) * 8u;
-        const uint mask = (pass == 0u) ? 0u : (~0u << (shift + 8u));
-        atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint thr = 0u;
+    uint n_eq_need = p.topk_blocks;
 
-        if (cached) {
+    if (cached) {
+        // Cache up to 4096 blocks in contiguous per-thread registers so `sc_bits`
+        // is read from device memory exactly once across all 4 radix passes and
+        // the final order-preserving scatter.
+        uint k_reg[16];
+        for (uint i = 0u; i < n_local; ++i) {
+            k_reg[i] = block_topk_bits_to_key(sc_bits[g0 + i]);
+        }
+        uint alive = (n_local == 16u) ? 0xFFFFu : ((1u << n_local) - 1u);
+        uint prefix = 0u;
+        uint rem = p.topk_blocks;
+
+        for (uint pass = 0u; pass < 4u; ++pass) {
+            const uint shift = (3u - pass) * 8u;
+            atomic_store_explicit(&hist11[tid], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
             uint m = alive;
             while (m != 0u) {
                 const uint i = ctz(m);
                 m &= (m - 1u);
                 atomic_fetch_add_explicit(
-                    &hist[(k_reg[i] >> shift) & 255u], 1u, memory_order_relaxed);
+                    &hist11[(k_reg[i] >> shift) & 255u], 1u, memory_order_relaxed);
             }
-        } else {
-            for (uint g = tid; g < avail; g += 256u) {
-                const uint k = block_topk_bits_to_key(sc_bits[g]);
-                if (pass == 0u || (k & mask) == prefix) {
-                    atomic_fetch_add_explicit(
-                        &hist[(k >> shift) & 255u], 1u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint c0 = atomic_load_explicit(&hist11[255u - tid], memory_order_relaxed);
+            const uint sg_inc = simd_prefix_inclusive_sum(c0);
+            if (lane == 31u) {
+                red_a[sg] = int(sg_inc);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            uint base = 0u;
+            for (uint w = 0u; w < sg; ++w) {
+                base += uint(red_a[w]);
+            }
+            const uint cum = base + sg_inc;
+            const uint prev = cum - c0;
+            if (prev < rem && cum >= rem) {
+                s_meta[0] = 255u - tid;
+                s_meta[1] = prev;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint chosen_byte = s_meta[0];
+            prefix |= (chosen_byte << shift);
+            rem -= s_meta[1];
+            if (pass < 3u) {
+                uint next_alive = 0u;
+                uint m2 = alive;
+                while (m2 != 0u) {
+                    const uint i = ctz(m2);
+                    m2 &= (m2 - 1u);
+                    if (((k_reg[i] >> shift) & 255u) == chosen_byte) {
+                        next_alive |= (1u << i);
+                    }
                 }
+                alive = next_alive;
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Prefix sum buckets in descending byte order (`255 - tid`).
-        const uint c0 = atomic_load_explicit(&hist[255u - tid], memory_order_relaxed);
-        const uint sg_inc = simd_prefix_inclusive_sum(c0);
-        if (lane == 31u) {
-            red_a[sg] = int(sg_inc);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        thr = prefix;
+        n_eq_need = rem;
 
-        uint base = 0u;
-        for (uint w = 0u; w < sg; ++w) {
-            base += uint(red_a[w]);
-        }
-        const uint cum = base + sg_inc;
-        const uint prev = cum - c0;
-        if (prev < rem && cum >= rem) {
-            s_byte = 255u - tid;
-            s_above = int(prev);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        const uint chosen_byte = s_byte;
-        prefix |= (chosen_byte << shift);
-        rem -= uint(s_above);
-        if (cached && pass < 3u) {
-            uint next_alive = 0u;
-            uint m = alive;
-            while (m != 0u) {
-                const uint i = ctz(m);
-                m &= (m - 1u);
-                if (((k_reg[i] >> shift) & 255u) == chosen_byte) {
-                    next_alive |= (1u << i);
-                }
-            }
-            alive = next_alive;
-        }
-    }
-
-    const uint thr = prefix;
-    const uint n_eq_need = rem;
-
-    // Two-stage contiguous slice scan preserves ascending block order AND
-    // breaks ties (`k == thr`) strictly in ascending block-index order.
-    uint cnt_eq = 0u;
-    uint cnt_gt = 0u;
-    if (cached) {
+        uint cnt_eq = 0u;
+        uint cnt_gt = 0u;
         for (uint i = 0u; i < n_local; ++i) {
             const uint k = k_reg[i];
             cnt_eq += (k == thr) ? 1u : 0u;
             cnt_gt += (k > thr) ? 1u : 0u;
         }
-    } else {
-        for (uint g = g0; g < g1; ++g) {
-            const uint k = block_topk_bits_to_key(sc_bits[g]);
-            cnt_eq += (k == thr) ? 1u : 0u;
-            cnt_gt += (k > thr) ? 1u : 0u;
+        const uint ex_eq = simd_prefix_exclusive_sum(cnt_eq);
+        if (lane == 31u) {
+            red_a[sg] = int(ex_eq + cnt_eq);
         }
-    }
-    const uint ex_eq = simd_prefix_exclusive_sum(cnt_eq);
-    if (lane == 31u) {
-        red_a[sg] = int(ex_eq + cnt_eq);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint base_eq = 0u;
-    for (uint w = 0u; w < sg; ++w) {
-        base_eq += uint(red_a[w]);
-    }
-    const uint eq_rank_0 = base_eq + ex_eq;
+        uint base_eq = 0u;
+        for (uint w = 0u; w < sg; ++w) {
+            base_eq += uint(red_a[w]);
+        }
+        const uint eq_rank_0 = base_eq + ex_eq;
+        const uint take_eq = (eq_rank_0 < n_eq_need) ? min(cnt_eq, n_eq_need - eq_rank_0) : 0u;
+        const uint cnt_sel = cnt_gt + take_eq;
 
-    const uint take_eq = (eq_rank_0 < n_eq_need) ? min(cnt_eq, n_eq_need - eq_rank_0) : 0u;
-    const uint cnt_sel = cnt_gt + take_eq;
+        const uint ex_sel = simd_prefix_exclusive_sum(cnt_sel);
+        if (lane == 31u) {
+            red_b[sg] = int(ex_sel + cnt_sel);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint ex_sel = simd_prefix_exclusive_sum(cnt_sel);
-    if (lane == 31u) {
-        red_b[sg] = int(ex_sel + cnt_sel);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint base_sel = 0u;
-    for (uint w = 0u; w < sg; ++w) {
-        base_sel += uint(red_b[w]);
-    }
-    uint out_idx = base_sel + ex_sel;
-    uint eq_rank = eq_rank_0;
-    if (cached) {
+        uint base_sel = 0u;
+        for (uint w = 0u; w < sg; ++w) {
+            base_sel += uint(red_b[w]);
+        }
+        uint out_idx = base_sel + ex_sel;
+        uint eq_rank = eq_rank_0;
         for (uint i = 0u; i < n_local; ++i) {
             const uint k = k_reg[i];
             bool take = false;
@@ -763,21 +805,427 @@ kernel void block_indexer_topk_i32(
                 dst[out_idx++] = int(g0 + i);
             }
         }
-    } else {
-        for (uint g = g0; g < g1; ++g) {
-            const uint k = block_topk_bits_to_key(sc_bits[g]);
-            bool take = false;
-            if (k > thr) {
-                take = true;
-            } else if (k == thr) {
-                if (eq_rank < n_eq_need) {
-                    take = true;
+        return;
+    }
+
+    // Large-context path (`avail > 4096`, e.g. 16K..128K at compress_ratio = 4):
+    // Pass 0 uses a 2-way replicated 11-bit top-of-float radix histogram (`2x2048`
+    // buckets in TG SRAM) with coalesced `packed_uint4` loads to halve TG-SRAM
+    // atomic bank contention, Pass 1 collects guaranteed winners + the single
+    // surviving bucket in one coalesced `packed_uint4` scan, and the remaining
+    // 21 bits + ascending output sort resolve purely in TG SRAM + SIMD registers.
+    for (uint i = tid; i < 2048u; i += 256u) {
+        atomic_store_explicit(&hist11[i], 0u, memory_order_relaxed);
+        atomic_store_explicit(&hist11_alt[i], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint vec_end = avail & ~3u;
+    threadgroup atomic_uint* my_hist = ((sg & 1u) == 0u) ? hist11 : hist11_alt;
+    for (uint g = tid * 4u; g < vec_end; g += 1024u) {
+        const uint4 v = *reinterpret_cast<device const packed_uint4*>(sc_bits + g);
+        atomic_fetch_add_explicit(&my_hist[block_topk_bits_to_key(v.x) >> 21u], 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&my_hist[block_topk_bits_to_key(v.y) >> 21u], 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&my_hist[block_topk_bits_to_key(v.z) >> 21u], 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&my_hist[block_topk_bits_to_key(v.w) >> 21u], 1u, memory_order_relaxed);
+    }
+    for (uint g = vec_end + tid; g < avail; g += 256u) {
+        const uint k = block_topk_bits_to_key(sc_bits[g]);
+        atomic_fetch_add_explicit(&my_hist[k >> 21u], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint c_arr[8];
+    uint t_sum = 0u;
+    const uint rev_base = tid * 8u;
+    #pragma unroll
+    for (uint j = 0u; j < 8u; ++j) {
+        const uint idx_b = 2047u - (rev_base + j);
+        const uint c = atomic_load_explicit(&hist11[idx_b], memory_order_relaxed)
+            + atomic_load_explicit(&hist11_alt[idx_b], memory_order_relaxed);
+        c_arr[j] = c;
+        t_sum += c;
+    }
+    const uint sg_ex = simd_prefix_exclusive_sum(t_sum);
+    if (lane == 31u) {
+        red_a[sg] = int(sg_ex + t_sum);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint sg_base = 0u;
+    for (uint w = 0u; w < sg; ++w) {
+        sg_base += uint(red_a[w]);
+    }
+    const uint t_base = sg_base + sg_ex;
+    uint rem = p.topk_blocks;
+    if (t_base < rem && t_base + t_sum >= rem) {
+        uint acc = t_base;
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+            const uint next = acc + c_arr[j];
+            if (acc < rem && next >= rem) {
+                s_meta[0] = 2047u - (rev_base + j);
+                s_meta[1] = acc;
+                s_meta[2] = c_arr[j];
+                break;
+            }
+            acc = next;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint chosen_hi = s_meta[0];
+    const uint hi_cnt = s_meta[2];
+    uint prefix = chosen_hi << 21u;
+    rem -= s_meta[1];
+
+    if (hi_cnt <= 2048u && p.topk_blocks <= 1024u) {
+        // 2-pass zero-per-tile-barrier fast path:
+        // Pass 1 collects guaranteed winners (`hi > chosen_hi`) directly into `out_buf`
+        // and the single surviving bucket (`hi == chosen_hi`) into `(surv, hist11)` in
+        // one coalesced DRAM scan, then resolves the remaining 21 bits and ascending
+        // output order purely in threadgroup SRAM (eliminating the 3rd DRAM scan and
+        // ~200 per-tile barriers at 100K context).
+        if (tid == 0u) {
+            atomic_store_explicit(&surv_count, 0u, memory_order_relaxed);
+            atomic_store_explicit(&out_count, 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint g = tid * 4u; g < vec_end; g += 1024u) {
+            const uint4 v = *reinterpret_cast<device const packed_uint4*>(sc_bits + g);
+            const uint ks[4] = {
+                block_topk_bits_to_key(v.x),
+                block_topk_bits_to_key(v.y),
+                block_topk_bits_to_key(v.z),
+                block_topk_bits_to_key(v.w)
+            };
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint k = ks[j];
+                const uint hi = k >> 21u;
+                if (hi > chosen_hi) {
+                    const uint pos =
+                        atomic_fetch_add_explicit(&out_count, 1u, memory_order_relaxed);
+                    if (pos < 1024u) {
+                        out_buf[pos] = g + j;
+                    }
+                } else if (hi == chosen_hi) {
+                    const uint idx =
+                        atomic_fetch_add_explicit(&surv_count, 1u, memory_order_relaxed);
+                    if (idx < 2048u) {
+                        surv[idx] = k;
+                        atomic_store_explicit(&hist11[idx], g + j, memory_order_relaxed);
+                    }
                 }
-                ++eq_rank;
             }
-            if (take) {
-                dst[out_idx++] = int(g);
+        }
+        for (uint g = vec_end + tid; g < avail; g += 256u) {
+            const uint k = block_topk_bits_to_key(sc_bits[g]);
+            const uint hi = k >> 21u;
+            if (hi > chosen_hi) {
+                const uint pos = atomic_fetch_add_explicit(&out_count, 1u, memory_order_relaxed);
+                if (pos < 1024u) {
+                    out_buf[pos] = g;
+                }
+            } else if (hi == chosen_hi) {
+                const uint idx = atomic_fetch_add_explicit(&surv_count, 1u, memory_order_relaxed);
+                if (idx < 2048u) {
+                    surv[idx] = k;
+                    atomic_store_explicit(&hist11[idx], g, memory_order_relaxed);
+                }
             }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint n_surv = min(atomic_load_explicit(&surv_count, memory_order_relaxed), 2048u);
+        for (uint pass = 0u; pass < 3u; ++pass) {
+            const uint shift = (2u - pass) * 7u;
+            const uint mask = ~0u << (shift + 7u);
+            if (tid < 128u) {
+                atomic_store_explicit(&hist7[tid], 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint i = tid; i < n_surv; i += 256u) {
+                const uint k = surv[i];
+                if ((k & mask) == prefix) {
+                    atomic_fetch_add_explicit(
+                        &hist7[(k >> shift) & 127u], 1u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint c0 =
+                (tid < 128u) ? atomic_load_explicit(&hist7[127u - tid], memory_order_relaxed) : 0u;
+            const uint sg_inc = simd_prefix_inclusive_sum(c0);
+            if (lane == 31u) {
+                red_a[sg] = int(sg_inc);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (tid < 128u) {
+                uint b0 = 0u;
+                for (uint w = 0u; w < sg; ++w) {
+                    b0 += uint(red_a[w]);
+                }
+                const uint cum = b0 + sg_inc;
+                const uint prev = cum - c0;
+                if (prev < rem && cum >= rem) {
+                    s_meta[0] = 127u - tid;
+                    s_meta[1] = prev;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            prefix |= (s_meta[0] << shift);
+            rem -= s_meta[1];
+        }
+
+        thr = prefix;
+        n_eq_need = rem;
+
+        // Append strictly-greater survivors into `out_buf` and count exact ties (`k == thr`).
+        if (tid == 0u) {
+            atomic_store_explicit(&surv_count, 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint i = tid; i < n_surv; i += 256u) {
+            const uint k = surv[i];
+            const uint g = atomic_load_explicit(&hist11[i], memory_order_relaxed);
+            if (k > thr) {
+                const uint pos = atomic_fetch_add_explicit(&out_count, 1u, memory_order_relaxed);
+                if (pos < 1024u) {
+                    out_buf[pos] = g;
+                }
+                surv[i] = 0xFFFFFFFFu;
+            } else if (k == thr) {
+                atomic_fetch_add_explicit(&surv_count, 1u, memory_order_relaxed);
+                surv[i] = g;
+            } else {
+                surv[i] = 0xFFFFFFFFu;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint eq_total = atomic_load_explicit(&surv_count, memory_order_relaxed);
+        if (eq_total <= n_eq_need) {
+            // Fast path (99.9%+ of continuous float scores): all `k == thr` ties fit.
+            for (uint i = tid; i < n_surv; i += 256u) {
+                const uint g = surv[i];
+                if (g != 0xFFFFFFFFu) {
+                    const uint pos =
+                        atomic_fetch_add_explicit(&out_count, 1u, memory_order_relaxed);
+                    if (pos < 1024u) {
+                        out_buf[pos] = g;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else if (n_eq_need > 0u) {
+            // Exact lowest-index tie-breaking: SIMD-register bitonic sort `surv[0..n_surv_pad]`.
+            uint n_surv_pad = 32u;
+            while (n_surv_pad < n_surv) {
+                n_surv_pad <<= 1u;
+            }
+            for (uint i = n_surv + tid; i < n_surv_pad; i += 256u) {
+                surv[i] = 0xFFFFFFFFu;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            block_topk_bitonic_sort_u32(surv, n_surv_pad, tid, sg, lane);
+
+            const uint base_pos = atomic_load_explicit(&out_count, memory_order_relaxed);
+            for (uint i = tid; i < n_eq_need; i += 256u) {
+                const uint pos = base_pos + i;
+                if (pos < p.topk_blocks) {
+                    out_buf[pos] = surv[i];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        // Sort `out_buf[0..p.topk_blocks]` ascending via SIMD-register bitonic sort and write `dst`.
+        uint n_pad = 32u;
+        while (n_pad < p.topk_blocks) {
+            n_pad <<= 1u;
+        }
+        for (uint i = p.topk_blocks + tid; i < n_pad; i += 256u) {
+            out_buf[i] = 0xFFFFFFFFu;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        block_topk_bitonic_sort_u32(out_buf, n_pad, tid, sg, lane);
+
+        for (uint i = tid; i < p.topk_blocks; i += 256u) {
+            dst[i] = int(out_buf[i]);
+        }
+        return;
+    }
+
+    if (hi_cnt <= 2048u) {
+        if (tid == 0u) {
+            atomic_store_explicit(&surv_count, 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint g = tid; g < avail; g += 256u) {
+            const uint k = block_topk_bits_to_key(sc_bits[g]);
+            if ((k >> 21u) == chosen_hi) {
+                const uint idx = atomic_fetch_add_explicit(&surv_count, 1u, memory_order_relaxed);
+                if (idx < 2048u) {
+                    surv[idx] = k;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint n_surv = min(atomic_load_explicit(&surv_count, memory_order_relaxed), 2048u);
+        for (uint pass = 0u; pass < 3u; ++pass) {
+            const uint shift = (2u - pass) * 7u;
+            const uint mask = ~0u << (shift + 7u);
+            if (tid < 128u) {
+                atomic_store_explicit(&hist11[tid], 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint i = tid; i < n_surv; i += 256u) {
+                const uint k = surv[i];
+                if ((k & mask) == prefix) {
+                    atomic_fetch_add_explicit(
+                        &hist11[(k >> shift) & 127u], 1u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint c0 =
+                (tid < 128u) ? atomic_load_explicit(&hist11[127u - tid], memory_order_relaxed) : 0u;
+            const uint sg_inc = simd_prefix_inclusive_sum(c0);
+            if (lane == 31u) {
+                red_a[sg] = int(sg_inc);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (tid < 128u) {
+                uint b0 = 0u;
+                for (uint w = 0u; w < sg; ++w) {
+                    b0 += uint(red_a[w]);
+                }
+                const uint cum = b0 + sg_inc;
+                const uint prev = cum - c0;
+                if (prev < rem && cum >= rem) {
+                    s_meta[0] = 127u - tid;
+                    s_meta[1] = prev;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            prefix |= (s_meta[0] << shift);
+            rem -= s_meta[1];
+        }
+    } else {
+        // Rare degenerate bucket (`> 2048` identical top-11-bit scores): 3x7-bit DRAM fallback.
+        for (uint pass = 0u; pass < 3u; ++pass) {
+            const uint shift = (2u - pass) * 7u;
+            const uint mask = ~0u << (shift + 7u);
+            if (tid < 128u) {
+                atomic_store_explicit(&hist11[tid], 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint g = tid; g < avail; g += 256u) {
+                const uint k = block_topk_bits_to_key(sc_bits[g]);
+                if ((k & mask) == prefix) {
+                    atomic_fetch_add_explicit(
+                        &hist11[(k >> shift) & 127u], 1u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint c0 =
+                (tid < 128u) ? atomic_load_explicit(&hist11[127u - tid], memory_order_relaxed) : 0u;
+            const uint sg_inc = simd_prefix_inclusive_sum(c0);
+            if (lane == 31u) {
+                red_a[sg] = int(sg_inc);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (tid < 128u) {
+                uint b0 = 0u;
+                for (uint w = 0u; w < sg; ++w) {
+                    b0 += uint(red_a[w]);
+                }
+                const uint cum = b0 + sg_inc;
+                const uint prev = cum - c0;
+                if (prev < rem && cum >= rem) {
+                    s_meta[0] = 127u - tid;
+                    s_meta[1] = prev;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            prefix |= (s_meta[0] << shift);
+            rem -= s_meta[1];
+        }
+    }
+
+    thr = prefix;
+    n_eq_need = rem;
+
+    // Single 100%-coalesced streaming scatter in ascending 256-block tiles.
+    uint total_eq_seen = 0u;
+    uint total_out_written = 0u;
+    for (uint base = 0u; base < avail; base += 256u) {
+        const uint g = base + tid;
+        const bool valid = (g < avail);
+        const uint k = valid ? block_topk_bits_to_key(sc_bits[g]) : 0u;
+        const uint is_gt = (valid && k > thr) ? 1u : 0u;
+        const uint is_eq = (valid && k == thr) ? 1u : 0u;
+
+        const uint sg_ex_eq = simd_prefix_exclusive_sum(is_eq);
+        if (lane == 31u) {
+            red_a[sg] = int(sg_ex_eq + is_eq);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint eq_b = 0u;
+        uint tile_eq_total = 0u;
+        #pragma unroll
+        for (uint w = 0u; w < 8u; ++w) {
+            const uint v = uint(red_a[w]);
+            if (w < sg) {
+                eq_b += v;
+            }
+            tile_eq_total += v;
+        }
+        const uint eq_rank = total_eq_seen + eq_b + sg_ex_eq;
+        const uint take = (is_gt != 0u || (is_eq != 0u && eq_rank < n_eq_need)) ? 1u : 0u;
+
+        const uint sg_ex_tk = simd_prefix_exclusive_sum(take);
+        if (lane == 31u) {
+            red_b[sg] = int(sg_ex_tk + take);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint tk_b = 0u;
+        uint tile_tk_total = 0u;
+        #pragma unroll
+        for (uint w = 0u; w < 8u; ++w) {
+            const uint v = uint(red_b[w]);
+            if (w < sg) {
+                tk_b += v;
+            }
+            tile_tk_total += v;
+        }
+        const uint out_pos = total_out_written + tk_b + sg_ex_tk;
+        if (take != 0u && out_pos < p.topk_blocks) {
+            dst[out_pos] = int(g);
+        }
+        total_eq_seen += tile_eq_total;
+        total_out_written += tile_tk_total;
+        if (total_out_written >= p.topk_blocks) {
+            break;
         }
     }
 }
@@ -1400,6 +1848,74 @@ kernel void block_sparse_gqa_tree_split_int8(
     uint simd_lid [[thread_index_in_simdgroup]]) {
     const uint t = tg_pos.y / tp.base.splits;
     const uint mask = (t < 16u) ? tp.anc_masks[t] : 0u;
+    block_sparse_gqa_split_core<BLOCK_KV_FMT_INT8, true>(
+        q, k_cache, v_cache, block_indices, query_ends, out_or_partial, meta, tp.base,
+        tp.tree_base, mask, tg_pos, simd_gid, simd_lid);
+}
+
+struct BlockSparseGqaTreeBufParams {
+    BlockSparseGqaSplitParams base;
+    uint tree_base;
+    uint anc_mask_offset;
+    uint _pad0;
+    uint _pad1;
+};
+
+kernel void block_sparse_gqa_tree_buf_split_fp32(
+    device const float* q [[buffer(0)]],
+    device const uchar* k_cache [[buffer(1)]],
+    device const uchar* v_cache [[buffer(2)]],
+    device const int* block_indices [[buffer(3)]],
+    device const int* query_ends [[buffer(4)]],
+    device float* out_or_partial [[buffer(5)]],
+    device float* meta [[buffer(6)]],
+    constant BlockSparseGqaTreeBufParams& tp [[buffer(7)]],
+    device const uint* anc_masks_buf [[buffer(8)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+    const uint t = tg_pos.y / tp.base.splits;
+    const uint mask = (t < 16u) ? anc_masks_buf[tp.anc_mask_offset + t] : 0u;
+    block_sparse_gqa_split_core<BLOCK_KV_FMT_FP32, true>(
+        q, k_cache, v_cache, block_indices, query_ends, out_or_partial, meta, tp.base,
+        tp.tree_base, mask, tg_pos, simd_gid, simd_lid);
+}
+
+kernel void block_sparse_gqa_tree_buf_split_bf16(
+    device const float* q [[buffer(0)]],
+    device const uchar* k_cache [[buffer(1)]],
+    device const uchar* v_cache [[buffer(2)]],
+    device const int* block_indices [[buffer(3)]],
+    device const int* query_ends [[buffer(4)]],
+    device float* out_or_partial [[buffer(5)]],
+    device float* meta [[buffer(6)]],
+    constant BlockSparseGqaTreeBufParams& tp [[buffer(7)]],
+    device const uint* anc_masks_buf [[buffer(8)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+    const uint t = tg_pos.y / tp.base.splits;
+    const uint mask = (t < 16u) ? anc_masks_buf[tp.anc_mask_offset + t] : 0u;
+    block_sparse_gqa_split_core<BLOCK_KV_FMT_BF16, true>(
+        q, k_cache, v_cache, block_indices, query_ends, out_or_partial, meta, tp.base,
+        tp.tree_base, mask, tg_pos, simd_gid, simd_lid);
+}
+
+kernel void block_sparse_gqa_tree_buf_split_int8(
+    device const float* q [[buffer(0)]],
+    device const uchar* k_cache [[buffer(1)]],
+    device const uchar* v_cache [[buffer(2)]],
+    device const int* block_indices [[buffer(3)]],
+    device const int* query_ends [[buffer(4)]],
+    device float* out_or_partial [[buffer(5)]],
+    device float* meta [[buffer(6)]],
+    constant BlockSparseGqaTreeBufParams& tp [[buffer(7)]],
+    device const uint* anc_masks_buf [[buffer(8)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+    const uint t = tg_pos.y / tp.base.splits;
+    const uint mask = (t < 16u) ? anc_masks_buf[tp.anc_mask_offset + t] : 0u;
     block_sparse_gqa_split_core<BLOCK_KV_FMT_INT8, true>(
         q, k_cache, v_cache, block_indices, query_ends, out_or_partial, meta, tp.base,
         tp.tree_base, mask, tg_pos, simd_gid, simd_lid);
@@ -3710,6 +4226,131 @@ kernel void bf16_router_shared_gate_f16x_f32(
     }
 }
 
+// Zero-TG-SRAM, zero-barrier BF16 router + shared-gate GEMV for `1 <= rows <= 16`
+// (`in_features % 8 == 0`). Processes all `rows <= 16` in ONE weight read (`row_tiles = 1`),
+// `4` output columns per TG (`1` per simdgroup -> `65` TGs at `E = 256`, saturating 40 cores),
+// avoiding both the `2x` weight re-read at `rows = 9..=16` and the `9.2 KiB` TG-SRAM bounce.
+kernel void bf16_router_shared_gate_f16x_r16_f32(
+    device const float* x [[buffer(0)]],
+    device const ushort* w_bf16 [[buffer(1)]],
+    device float* router_out [[buffer(2)]],
+    device float* shared_gate_out [[buffer(3)]],
+    device half* x_half_out [[buffer(4)]],
+    constant uint4& dims [[buffer(5)]],
+    uint group_x [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgi [[simdgroup_index_in_threadgroup]],
+    uint slid [[thread_index_in_simdgroup]]) {
+    const uint rows = dims.x;
+    const uint num_experts = dims.y;
+    const uint in_features = dims.z;
+    const bool write_x_half = (dims.w & 1u) != 0u;
+    const uint total_out = num_experts + 1u;
+    const uint col_tiles = (total_out + 3u) >> 2u;
+
+    if (group_x >= col_tiles) {
+        if (!write_x_half) {
+            return;
+        }
+        const uint xh_tg = group_x - col_tiles;
+        const uint elem_off = (xh_tg * 128u + tid) * 4u;
+        const uint total_elems = rows * in_features;
+        if (elem_off >= total_elems) {
+            return;
+        }
+        const uint r = elem_off / in_features;
+        const uint c = elem_off - r * in_features;
+        const ulong off = ulong(r) * ulong(in_features) + ulong(c);
+        if (c + 3u < in_features) {
+            const float4 v = *reinterpret_cast<device const packed_float4*>(x + off);
+            *reinterpret_cast<device packed_half4*>(x_half_out + off) =
+                half4(clamp(v, float4(-65504.0f), float4(65504.0f)));
+        } else {
+            for (uint i = 0u; i < 4u && (c + i) < in_features; ++i) {
+                x_half_out[off + i] = half(clamp(x[off + i], -65504.0f, 65504.0f));
+            }
+        }
+        return;
+    }
+
+    const uint c = group_x * 4u + sgi;
+    if (c >= total_out) {
+        return;
+    }
+
+    device const ushort* w_ptr = w_bf16 + ulong(c) * ulong(in_features);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    float a8 = 0.0f, a9 = 0.0f, a10 = 0.0f, a11 = 0.0f;
+    float a12 = 0.0f, a13 = 0.0f, a14 = 0.0f, a15 = 0.0f;
+
+    for (uint k = slid * 8u; k < in_features; k += 256u) {
+        const ushort4 ua = *reinterpret_cast<device const packed_ushort4*>(w_ptr + k);
+        const ushort4 ub = *reinterpret_cast<device const packed_ushort4*>(w_ptr + k + 4u);
+        const float4 wa = as_type<float4>(uint4(ua) << 16u);
+        const float4 wb = as_type<float4>(uint4(ub) << 16u);
+
+        #define ACC_R16(R, ACC) \
+            if (rows > (R)) { \
+                device const float* xr = x + ulong(R) * ulong(in_features) + ulong(k); \
+                const float4 xa = *reinterpret_cast<device const packed_float4*>(xr); \
+                const float4 xb = *reinterpret_cast<device const packed_float4*>(xr + 4u); \
+                ACC = fma(wa.x, xa.x, fma(wa.y, xa.y, fma(wa.z, xa.z, fma(wa.w, xa.w, ACC)))); \
+                ACC = fma(wb.x, xb.x, fma(wb.y, xb.y, fma(wb.z, xb.z, fma(wb.w, xb.w, ACC)))); \
+            }
+        ACC_R16(0u, a0)
+        ACC_R16(1u, a1)
+        ACC_R16(2u, a2)
+        ACC_R16(3u, a3)
+        ACC_R16(4u, a4)
+        ACC_R16(5u, a5)
+        ACC_R16(6u, a6)
+        ACC_R16(7u, a7)
+        if (rows > 8u) {
+            ACC_R16(8u, a8)
+            ACC_R16(9u, a9)
+            ACC_R16(10u, a10)
+            ACC_R16(11u, a11)
+            ACC_R16(12u, a12)
+            ACC_R16(13u, a13)
+            ACC_R16(14u, a14)
+            ACC_R16(15u, a15)
+        }
+        #undef ACC_R16
+    }
+
+    #define STORE_R16(R, ACC) \
+        if (rows > (R)) { \
+            const float sv = simd_sum(ACC); \
+            if (slid == 0u) { \
+                if (c < num_experts) { \
+                    router_out[ulong(R) * ulong(num_experts) + ulong(c)] = sv; \
+                } else { \
+                    shared_gate_out[(R)] = sv; \
+                } \
+            } \
+        }
+    STORE_R16(0u, a0)
+    STORE_R16(1u, a1)
+    STORE_R16(2u, a2)
+    STORE_R16(3u, a3)
+    STORE_R16(4u, a4)
+    STORE_R16(5u, a5)
+    STORE_R16(6u, a6)
+    STORE_R16(7u, a7)
+    if (rows > 8u) {
+        STORE_R16(8u, a8)
+        STORE_R16(9u, a9)
+        STORE_R16(10u, a10)
+        STORE_R16(11u, a11)
+        STORE_R16(12u, a12)
+        STORE_R16(13u, a13)
+        STORE_R16(14u, a14)
+        STORE_R16(15u, a15)
+    }
+    #undef STORE_R16
+}
+
 struct QsaMultirowPrepBf16Batched4Params {
     uint num_lanes;
     uint max_lane_rows;
@@ -4950,5 +5591,95 @@ kernel void row_cache_gather_q4g64_f32(
             float((word >> (shift + 8u)) & 0xFu),
             float((word >> (shift + 12u)) & 0xFu));
         dst4[c4] = fma(q, float4(scale), float4(bias));
+    }
+}
+
+struct TreeVerifyPrepParams {
+    uint src_offset;
+    uint tokens;
+    uint old_seq_len;
+    uint ple_kernel_size;
+    uint ple_dilation;
+    uint ple_state_len;
+    uint _pad0;
+    uint _pad1;
+};
+
+// Prepare per-lane GPU tree-verify metadata (`parents_buf`, 3D MRoPE
+// `positions_buf`, 4-tap causal `gdn_conv_idx_buf`, and optional dilated causal
+// `ple_conv_idx_buf`) directly from GPU-resident `verify_parent` and
+// `verify_depths` buffers produced by `draft_select_tree_gpu` (zero CPU sync).
+//
+// Dispatch: `grid = (1, 1, 1)`, `threads = (16, 1, 1)`.
+kernel void tree_verify_prep_gpu(
+    device const int* src_parents [[buffer(0)]],
+    device const uint* src_depths [[buffer(1)]],
+    device int* dst_parents [[buffer(2)]],
+    device int* dst_positions [[buffer(3)]],
+    device int* dst_gdn_conv_idx [[buffer(4)]],
+    device int* dst_ple_conv_idx [[buffer(5)]],
+    constant TreeVerifyPrepParams& p [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup int tg_par[16];
+    const uint tokens = min(p.tokens, 16u);
+    int par = -1;
+    if (tid < tokens) {
+        int raw_par = src_parents[p.src_offset + tid];
+        par = (tid == 0u || raw_par < 0 || raw_par >= int(tid)) ? -1 : raw_par;
+        dst_parents[tid] = par;
+    }
+    if (tid < 16u) {
+        tg_par[tid] = par;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid >= tokens) {
+        return;
+    }
+
+    const int pos = int(p.old_seq_len + src_depths[p.src_offset + tid]);
+    const ulong pos_base = ulong(p.old_seq_len + tid) * 3ul;
+    dst_positions[pos_base] = pos;
+    dst_positions[pos_base + 1ul] = pos;
+    dst_positions[pos_base + 2ul] = pos;
+
+    // 4-tap causal conv indices (`kernel_size = 4, dilation = 1, state_len = 3`).
+    for (uint k = 0u; k < 4u; ++k) {
+        const uint dist = 3u - k;
+        int cur = int(tid);
+        int past = 0;
+        for (uint step = 0u; step < dist; ++step) {
+            if (cur >= 0) {
+                cur = tg_par[cur];
+                if (cur < 0) {
+                    past = 1;
+                }
+            } else {
+                past += 1;
+            }
+        }
+        dst_gdn_conv_idx[tid * 4u + k] = (cur >= 0) ? (3 + cur) : (3 - past);
+    }
+
+    // Optional dilated causal conv indices matching `build_ple_tree_conv_indices`.
+    const uint ple_k = min(p.ple_kernel_size, 8u);
+    if (ple_k > 0u) {
+        const int state_len = int(p.ple_state_len);
+        for (uint k = 0u; k < ple_k; ++k) {
+            const uint dist = (ple_k - 1u - k) * p.ple_dilation;
+            int cur = int(tid);
+            int past = 0;
+            for (uint step = 0u; step < dist; ++step) {
+                if (cur >= 0) {
+                    cur = tg_par[cur];
+                    if (cur < 0) {
+                        past = 1;
+                    }
+                } else {
+                    past += 1;
+                }
+            }
+            dst_ple_conv_idx[tid * ple_k + k] = (cur >= 0) ? (state_len + cur) : (state_len - past);
+        }
     }
 }

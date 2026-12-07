@@ -357,7 +357,7 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
         device ulong* meta_row_steps =
             reinterpret_cast<device ulong*>(meta_base + DST_SPEC_META_ROW_STEPS_OFF);
 
-        bool has_lookup = (desc.lookup_match_tokens >= 4u) && (lookup_len > 0u);
+        bool has_lookup = (desc.lookup_match_tokens >= 3u) && (lookup_len > 0u);
         bool allow_wide = (desc.flags & DST_FLAG_ALLOW_WIDE_LOOKUP) != 0u;
 
         if (!is_stochastic) {
@@ -391,11 +391,12 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
                         }
                         uint ltok0 = desc.lookup_tokens[0];
                         float step0_prob = simd_sum((active && orig_tok == ltok0) ? q : 0.0f);
-                        bool wide_ok = allow_wide
-                            && ((desc.lookup_match_tokens >= 10u && step0_prob >= 0.08f)
-                                || (desc.lookup_match_tokens >= 6u && step0_prob >= 0.18f)
-                                || (step0_prob >= 0.25f));
-                        bool short_ok = !allow_wide && (step0_prob >= 0.25f);
+                        bool match_ok = (desc.lookup_match_tokens >= 10u)
+                            || (desc.lookup_match_tokens >= 6u && step0_prob >= 0.05f)
+                            || (desc.lookup_match_tokens >= 4u && step0_prob >= 0.18f)
+                            || (desc.lookup_match_tokens >= 3u && step0_prob >= 0.25f);
+                        bool wide_ok = allow_wide && (desc.lookup_match_tokens >= 4u) && match_ok;
+                        bool short_ok = !wide_ok && match_ok;
                         if (wide_ok || short_ok) {
                             uint lcap = wide_ok
                                 ? min(max_nodes, lookup_len)
@@ -550,11 +551,12 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
                         uint ltok0 = desc.lookup_tokens[0];
                         uint lm = dst_simd_ballot32(lane < n && tok == ltok0);
                         float step0_prob = (lm != 0u) ? simd_broadcast(pw, ushort(ctz(lm))) : 0.0f;
-                        bool wide_ok = allow_wide
-                            && ((desc.lookup_match_tokens >= 10u && step0_prob >= 0.08f)
-                                || (desc.lookup_match_tokens >= 6u && step0_prob >= 0.18f)
-                                || (step0_prob >= 0.25f));
-                        bool short_ok = !allow_wide && (step0_prob >= 0.25f);
+                        bool match_ok = (desc.lookup_match_tokens >= 10u)
+                            || (desc.lookup_match_tokens >= 6u && step0_prob >= 0.05f)
+                            || (desc.lookup_match_tokens >= 4u && step0_prob >= 0.18f)
+                            || (desc.lookup_match_tokens >= 3u && step0_prob >= 0.25f);
+                        bool wide_ok = allow_wide && (desc.lookup_match_tokens >= 4u) && match_ok;
+                        bool short_ok = !wide_ok && match_ok;
                         if (wide_ok || short_ok) {
                             uint lcap = wide_ok
                                 ? min(max_nodes, lookup_len)
@@ -639,6 +641,111 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
 
     uint max_width = 1u + max_nodes;
     uint w = 1u;
+
+    // Optional wide-lookup fast-path when `DST_FLAG_ALLOW_WIDE_LOOKUP` is set in
+    // tree mode: corroborated `>= 4`-token matches (or unconditional `>= 10`-token
+    // matches) emit a full wide linear chain up to `min(max_nodes, lookup_len)`
+    // (`W <= 16`), while uncorroborated matches fall straight through into the
+    // calibrated branching tree builder instead of degrading to a linear chain.
+    bool allow_wide_tree = (desc.flags & DST_FLAG_ALLOW_WIDE_LOOKUP) != 0u;
+    if (allow_wide_tree && lookup_valid && max_nodes > 0u && desc.lookup_match_tokens >= 4u) {
+        bool take_wide = (desc.lookup_match_tokens >= 10u);
+        if (!take_wide && slots > 0u && top_k > 0u) {
+            bool active = (lane < top_k);
+            uint orig_tok = active ? lane_ids[lane] : 0u;
+            float s = active
+                ? dst_score_edge(
+                    lane_unary[lane],
+                    lane_pairs[lane],
+                    desc.softcap,
+                    desc.softcap_mode)
+                : -INFINITY;
+            float scaled_s = (active && dst_is_finite(s))
+                ? (is_stochastic ? (s * (1.0f / desc.temperature)) : s)
+                : -INFINITY;
+            float max_val = simd_max(scaled_s);
+            float q = 0.0f;
+            if (dst_is_finite(max_val)) {
+                float e = (active && dst_is_finite(scaled_s)) ? exp(scaled_s - max_val) : 0.0f;
+                float sum_e = simd_sum(e);
+                q = (sum_e > 0.0f && dst_is_finite(sum_e)) ? (e / sum_e) : 0.0f;
+            } else if (active) {
+                q = 1.0f / float(top_k);
+            }
+            uint ltok0 = desc.lookup_tokens[0];
+            float step0_prob = simd_sum((active && orig_tok == ltok0) ? q : 0.0f);
+            take_wide = (desc.lookup_match_tokens >= 6u && step0_prob >= 0.05f)
+                || (desc.lookup_match_tokens >= 4u && step0_prob >= 0.14f);
+        }
+        if (take_wide) {
+            uint out_base = tg_id * DST_MAX_WIDTH;
+            uint lcap = min(max_nodes, lookup_len);
+            uint w_wide = 1u + lcap;
+            if (lane < DST_MAX_WIDTH) {
+                if (lane == 0u) {
+                    verify_tokens[out_base] = desc.anchor;
+                    verify_parent[out_base] = -1;
+                    verify_depths[out_base] = 0u;
+                    verify_anc_masks[out_base] = 1u;
+                } else if (lane < w_wide) {
+                    verify_tokens[out_base + lane] = desc.lookup_tokens[lane - 1u];
+                    verify_parent[out_base + lane] = int(lane) - 1;
+                    verify_depths[out_base + lane] = lane;
+                    verify_anc_masks[out_base + lane] = (1u << (lane + 1u)) - 1u;
+                } else {
+                    verify_tokens[out_base + lane] = desc.anchor;
+                    verify_parent[out_base + lane] = -1;
+                    verify_depths[out_base + lane] = 0u;
+                    verify_anc_masks[out_base + lane] = 0u;
+                }
+            }
+            if (emit_spec_meta && lane < DST_MAX_WIDTH) {
+                device uchar* meta_base = spec_meta + ulong(tg_id) * DST_SPEC_META_STRIDE_BYTES;
+                device uint* meta_cand_ids =
+                    reinterpret_cast<device uint*>(meta_base + DST_SPEC_META_CAND_IDS_OFF);
+                device float* meta_cand_probs =
+                    reinterpret_cast<device float*>(meta_base + DST_SPEC_META_CAND_PROBS_OFF);
+                device uint2* meta_edge_meta =
+                    reinterpret_cast<device uint2*>(meta_base + DST_SPEC_META_EDGE_META_OFF);
+                device uint4* meta_row_meta =
+                    reinterpret_cast<device uint4*>(meta_base + DST_SPEC_META_ROW_META_OFF);
+                device ulong* meta_row_steps =
+                    reinterpret_cast<device ulong*>(meta_base + DST_SPEC_META_ROW_STEPS_OFF);
+                if (!is_stochastic) {
+                    if (lane < w_wide) {
+                        meta_row_meta[lane] = uint4(0u, 0u, 0u, lane);
+                        meta_row_steps[lane] = desc.step_base + ulong(lane);
+                    } else {
+                        meta_row_meta[lane] = uint4(0u, 0u, 0u, 0u);
+                        meta_row_steps[lane] = desc.step_base;
+                    }
+                } else {
+                    if (lane < lcap) {
+                        meta_cand_ids[lane * DST_MAX_SPEC_CANDS] = desc.lookup_tokens[lane];
+                        meta_cand_probs[lane * DST_MAX_SPEC_CANDS] = 1.0f;
+                        meta_edge_meta[lane] = uint2(lane + 1u, 0u);
+                        meta_row_meta[lane] = uint4(1u, 1u, lane, lane);
+                        meta_row_steps[lane] = desc.step_base + ulong(lane);
+                    } else if (lane == lcap) {
+                        meta_row_meta[lane] = uint4(0u, 0u, lcap, lcap);
+                        meta_row_steps[lane] = desc.step_base + ulong(lcap);
+                    } else {
+                        meta_row_meta[lane] = uint4(0u, 0u, 0u, 0u);
+                        meta_row_steps[lane] = desc.step_base;
+                    }
+                }
+            }
+            if (lane == 0u) {
+                verify_width[tg_id] = w_wide;
+            }
+            return;
+        }
+        // Uncorroborated wide-lookup fallback: clamp back to the neural draft
+        // horizon (`<= slots`) so the calibrated tree does not bloat into wasted
+        // deep rows when a `4..9`-token suffix match fails step-0 corroboration.
+        max_nodes = min(max_nodes, max(slots, 1u));
+        max_width = 1u + max_nodes;
+    }
 
     // Register-resident raw tree arrays (lane `r` owns row `r` for `r < 16`).
     uint r_token = (lane == 0u) ? desc.anchor : 0u;

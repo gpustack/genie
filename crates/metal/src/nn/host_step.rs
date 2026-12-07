@@ -176,6 +176,11 @@ impl fmt::Debug for HostBufferView {
 impl HostBufferView {
     /// Construct a checked read-only host view covering `offset..offset + len` of `buffer`.
     pub fn from_buffer(buffer: &Buffer, offset: usize, len: usize) -> Result<Self, GpuError> {
+        if buffer.is_private() {
+            return Err(GpuError::Encode(
+                "HostBufferView requires a StorageModeShared buffer".to_string(),
+            ));
+        }
         let _ = Range::check(offset, len, buffer.len())?;
         Ok(Self {
             buffer: buffer.clone(),
@@ -186,6 +191,10 @@ impl HostBufferView {
 
     /// Construct a read-only host view covering the entire `buffer`.
     pub fn whole(buffer: &Buffer) -> Self {
+        assert!(
+            !buffer.is_private(),
+            "HostBufferView::whole requires a StorageModeShared buffer"
+        );
         Self {
             buffer: buffer.clone(),
             offset: 0,
@@ -295,6 +304,11 @@ impl fmt::Debug for HostBufferMutView {
 impl HostBufferMutView {
     /// Construct a checked mutable host view covering `offset..offset + len` of `buffer`.
     pub fn from_buffer(buffer: &Buffer, offset: usize, len: usize) -> Result<Self, GpuError> {
+        if buffer.is_private() {
+            return Err(GpuError::Encode(
+                "HostBufferMutView requires a StorageModeShared buffer".to_string(),
+            ));
+        }
         let _ = Range::check(offset, len, buffer.len())?;
         Ok(Self {
             buffer: buffer.clone(),
@@ -305,6 +319,10 @@ impl HostBufferMutView {
 
     /// Construct a mutable host view covering the entire `buffer`.
     pub fn whole(buffer: &Buffer) -> Self {
+        assert!(
+            !buffer.is_private(),
+            "HostBufferMutView::whole requires a StorageModeShared buffer"
+        );
         Self {
             buffer: buffer.clone(),
             offset: 0,

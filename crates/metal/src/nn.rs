@@ -90,35 +90,42 @@ pub use gated_hc::{
     encode_bf16_router_shared_gate_f16x, encode_block_indexer_score, encode_block_indexer_topk,
     encode_block_pool_mean, encode_block_sparse_gqa, encode_block_sparse_gqa_direct,
     encode_block_sparse_gqa_split, encode_block_sparse_gqa_tensor,
-    encode_block_sparse_gqa_tree_direct, encode_dilated_conv1d_silu_add,
-    encode_dilated_conv1d_silu_add_tree, encode_gated_broadcast_mul,
-    encode_gdn_decode_prep_bf16_batched8_f32, encode_gdn_decode_prep_bf16_strided_f32,
-    encode_gdn_decode_prep_f32, encode_gdn_deferred_prep_bf16_batched8,
-    encode_gdn_deferred_prep_tree_bf16, encode_gdn_norm_sigmoid_f32,
-    encode_gdn_step_batched8_r1_f32, encode_gdn_step_deferred_batched8, encode_grouped_rmsnorm,
-    encode_hc_down_inject_q4_g64_r1, encode_hc_gated_mix, encode_hc_gated_mix_bf16_to_f16_g64,
-    encode_hc_gated_mix_to_f16_g64, encode_hc_inject_gate, encode_hc_inject_scale_add,
-    encode_hc_inject_scale_add_bf16_rows, encode_hc_inject_scale_add_rmsnorm,
-    encode_hc_inject_scale_add_rmsnorm_bf16_rows, encode_hc_inject_scale_add_rmsnorm_f16_g64,
-    encode_hc_mxu_g64_r1, encode_hc_silu_scale, encode_hc_split_silu_inject_gate,
-    encode_hc_split_silu_inject_to_f16_g64, encode_hc_split_silu_inject_to_f16_g64_splitk,
-    encode_hc_up_gated_mix_q4_g64_r1, encode_ngram_hash_splitmix64_u32, encode_qsa_compact_tree_kv,
+    encode_block_sparse_gqa_tree_buf_direct, encode_block_sparse_gqa_tree_direct,
+    encode_dilated_conv1d_silu_add, encode_dilated_conv1d_silu_add_tree,
+    encode_gated_broadcast_mul, encode_gdn_decode_prep_bf16_batched8_f32,
+    encode_gdn_decode_prep_bf16_strided_f32, encode_gdn_decode_prep_f32,
+    encode_gdn_deferred_prep_bf16_batched8, encode_gdn_deferred_prep_tree_bf16,
+    encode_gdn_norm_sigmoid_f32, encode_gdn_step_batched8_r1_f32,
+    encode_gdn_step_deferred_batched8, encode_grouped_rmsnorm, encode_hc_down_inject_q4_g64_r1,
+    encode_hc_gated_mix, encode_hc_gated_mix_bf16_to_f16_g64, encode_hc_gated_mix_to_f16_g64,
+    encode_hc_inject_gate, encode_hc_inject_scale_add, encode_hc_inject_scale_add_bf16_rows,
+    encode_hc_inject_scale_add_rmsnorm, encode_hc_inject_scale_add_rmsnorm_bf16_rows,
+    encode_hc_inject_scale_add_rmsnorm_f16_g64, encode_hc_mxu_g64_r1, encode_hc_silu_scale,
+    encode_hc_split_silu_inject_gate, encode_hc_split_silu_inject_to_f16_g64,
+    encode_hc_split_silu_inject_to_f16_g64_splitk, encode_hc_up_gated_mix_q4_g64_r1,
+    encode_ngram_hash_splitmix64_u32, encode_qsa_compact_tree_kv,
     encode_qsa_decode_prep_bf16_batched4_f32, encode_qsa_multirow_prep_bf16_batched4_f32,
     encode_qsa_multirow_prep_int8_batched4_f32, encode_row_cache_gather_q4g64_f32,
-    encode_scalar_sigmoid_gate_add, gdn_deferred_slab_bytes, hc_mxu_r1_part_bytes,
-    plan_block_sparse_splits, required_gated_hc_kernels, BlockIndexerScoreShape,
-    BlockIndexerTopkShape, BlockPoolMeanShape, BlockSparseGqaDirectShape, BlockSparseGqaShape,
-    DilatedConvShape, GatedBroadcastMulShape, GdnDecodePrepShape, GdnDeferredLaneArg,
-    GroupedRmsNormShape, HcGatedMixShape, HcInjectRmsNormShape, HcSplitSiluInjectShape,
-    HcUpGatedMixQ4Shape, NgramHashLaneDesc, NgramHashShape, QsaDecodePrepShape, QsaMultirowLaneArg,
-    RowCacheGatherQ4G64Shape, RowCacheScaleDtype, StridedUnaryScaleShape,
-    BF16_ROUTER_SHARED_GATE_F16X_KERNEL, BLOCK_INDEXER_SCORE_KERNEL,
+    encode_scalar_sigmoid_gate_add, encode_tree_verify_prep_gpu, gdn_deferred_slab_bytes,
+    hc_mxu_r1_part_bytes, plan_block_sparse_splits, required_gated_hc_kernels,
+    BlockIndexerScoreShape, BlockIndexerTopkShape, BlockPoolMeanShape, BlockSparseGqaDirectShape,
+    BlockSparseGqaShape, DilatedConvShape, GatedBroadcastMulShape, GdnDecodePrepShape,
+    GdnDeferredLaneArg, GroupedRmsNormShape, HcGatedMixShape, HcInjectRmsNormShape,
+    HcSplitSiluInjectShape, HcUpGatedMixQ4Shape, NgramHashLaneDesc, NgramHashShape,
+    QsaDecodePrepShape, QsaMultirowLaneArg, RowCacheGatherQ4G64Shape, RowCacheScaleDtype,
+    StridedUnaryScaleShape, TreeVerifyPrepShape, BF16_ROUTER_SHARED_GATE_F16X_KERNEL,
+    BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL, BLOCK_INDEXER_SCORE_KERNEL,
     BLOCK_INDEXER_SCORE_TENSOR_KERNEL, BLOCK_INDEXER_TOPK_KERNEL, BLOCK_POOL_MEAN_KERNEL,
     BLOCK_SPARSE_GQA_KERNEL, BLOCK_SPARSE_GQA_SPLIT_BF16_KERNEL,
     BLOCK_SPARSE_GQA_SPLIT_COMBINE_KERNEL, BLOCK_SPARSE_GQA_SPLIT_FP32_KERNEL,
     BLOCK_SPARSE_GQA_SPLIT_INT8_KERNEL, BLOCK_SPARSE_GQA_TENSOR_HD128_BF16_KERNEL,
     BLOCK_SPARSE_GQA_TENSOR_HD128_INT8_KERNEL, BLOCK_SPARSE_GQA_TENSOR_HD256_BF16_KERNEL,
-    BLOCK_SPARSE_GQA_TENSOR_HD256_INT8_KERNEL, BLOCK_SPARSE_GQA_TREE_SPLIT_BF16_KERNEL,
+    BLOCK_SPARSE_GQA_TENSOR_HD256_INT8_KERNEL, BLOCK_SPARSE_GQA_TREE_BUF_SPLIT_BF16_KERNEL,
+    BLOCK_SPARSE_GQA_TREE_BUF_SPLIT_FP32_KERNEL, BLOCK_SPARSE_GQA_TREE_BUF_SPLIT_INT8_KERNEL,
+    BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD128_BF16_KERNEL,
+    BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD128_INT8_KERNEL,
+    BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_BF16_KERNEL,
+    BLOCK_SPARSE_GQA_TREE_BUF_TENSOR_HD256_INT8_KERNEL, BLOCK_SPARSE_GQA_TREE_SPLIT_BF16_KERNEL,
     BLOCK_SPARSE_GQA_TREE_SPLIT_FP32_KERNEL, BLOCK_SPARSE_GQA_TREE_SPLIT_INT8_KERNEL,
     BLOCK_SPARSE_GQA_TREE_TENSOR_HD128_BF16_KERNEL, BLOCK_SPARSE_GQA_TREE_TENSOR_HD128_INT8_KERNEL,
     BLOCK_SPARSE_GQA_TREE_TENSOR_HD256_BF16_KERNEL, BLOCK_SPARSE_GQA_TREE_TENSOR_HD256_INT8_KERNEL,
@@ -139,7 +146,7 @@ pub use gated_hc::{
     NGRAM_HASH_SPLITMIX64_U32_KERNEL, QSA_COMPACT_TREE_KV_KERNEL,
     QSA_DECODE_PREP_BF16_BATCHED4_KERNEL, QSA_MULTIROW_PREP_BF16_BATCHED4_KERNEL,
     QSA_MULTIROW_PREP_INT8_BATCHED4_KERNEL, ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
-    ROW_CACHE_SENTINEL_SLOT, SCALAR_SIGMOID_GATE_ADD_KERNEL,
+    ROW_CACHE_SENTINEL_SLOT, SCALAR_SIGMOID_GATE_ADD_KERNEL, TREE_VERIFY_PREP_GPU_KERNEL,
 };
 pub use host_step::{
     HostBufferMutView, HostBufferView, HostStepError, HostStepMode, HostStepRunner, HostStepTicket,
@@ -329,10 +336,11 @@ use std::sync::Arc;
 use mtl::prelude::{ProtocolObject, Retained};
 use mtl::MTLEvent;
 use mtl::{
-    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferExt,
+    MTLBarrierScope, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferExt,
     MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
-    MTLComputePipelineState, MTLDevice, MTLDeviceExt, MTLFunction, MTLFunctionConstantValues,
-    MTLLibrary, MTLLibraryExt, MTLResourceOptions, MTLSharedEvent, MTLSize, MetalError,
+    MTLComputePipelineState, MTLDevice, MTLDeviceExt, MTLDispatchType, MTLFunction,
+    MTLFunctionConstantValues, MTLLibrary, MTLLibraryExt, MTLResource, MTLResourceOptions,
+    MTLSharedEvent, MTLSize, MTLStorageMode, MetalError,
 };
 
 use crate::attribution::{self, KernelFamily, Setting};
@@ -546,6 +554,12 @@ pub struct Buffer {
 }
 
 impl Buffer {
+    /// Whether this buffer uses `MTLResourceStorageModePrivate` (GPU-only,
+    /// not CPU-mapped and excluded from host process RSS).
+    pub fn is_private(&self) -> bool {
+        self.inner.storage_mode() == MTLStorageMode::Private
+    }
+
     /// Share a checked span of complete FP32 rows, relative to this buffer.
     ///
     /// A view aliases its parent. Host reads and writes, copies and bindings
@@ -718,6 +732,11 @@ impl Buffer {
     ///
     /// Returns [`GpuError::WriteTooLarge`] when the bytes do not fit.
     pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), GpuError> {
+        if self.is_private() {
+            return Err(GpuError::Encode(
+                "cannot CPU-write a StorageModePrivate Metal buffer".to_string(),
+            ));
+        }
         if bytes.len() > self.len() {
             return Err(GpuError::WriteTooLarge {
                 wanted: bytes.len(),
@@ -737,6 +756,10 @@ impl Buffer {
     /// The caller must have committed and waited on any GPU work that writes
     /// this buffer before reading the returned slice.
     pub fn as_bytes(&self) -> &[u8] {
+        assert!(
+            !self.is_private(),
+            "cannot CPU-read a StorageModePrivate Metal buffer"
+        );
         // SAFETY: `contents` is the buffer's own storage, which outlives the
         // returned borrow because `&self` is held. Shared storage is
         // host-readable once the GPU command buffer completes.
@@ -770,6 +793,11 @@ impl Buffer {
     /// Returns [`GpuError::RangeOutOfBounds`] when the range overflows its
     /// offset sum or runs past the end of the allocation.
     pub fn read_range(&self, offset: usize, len: usize) -> Result<Vec<u8>, GpuError> {
+        if self.is_private() {
+            return Err(GpuError::Encode(
+                "cannot CPU-read a StorageModePrivate Metal buffer".to_string(),
+            ));
+        }
         let range = Range::check(offset, len, self.len())?;
         if range.is_empty() {
             return Ok(Vec::new());
@@ -797,6 +825,11 @@ impl Buffer {
     /// Returns [`GpuError::RangeOutOfBounds`] when the range overflows its
     /// offset sum or runs past the end of the allocation.
     pub fn write_range(&mut self, offset: usize, bytes: &[u8]) -> Result<(), GpuError> {
+        if self.is_private() {
+            return Err(GpuError::Encode(
+                "cannot CPU-write a StorageModePrivate Metal buffer".to_string(),
+            ));
+        }
         let range = Range::check(offset, bytes.len(), self.len())?;
         if range.is_empty() {
             return Ok(());
@@ -2179,6 +2212,86 @@ impl Device {
         })
     }
 
+    /// Allocate a GPU-only (`StorageModePrivate`) buffer of `bytes` bytes.
+    ///
+    /// Private buffers have no CPU virtual mapping, so GPU-only model weights
+    /// remain wired in device memory without inflating host process RSS.
+    pub fn buffer_private(&self, bytes: usize) -> Result<Buffer, GpuError> {
+        let length = bytes.max(1);
+        let inner = self
+            .metal
+            .new_buffer(length, MTLResourceOptions::STORAGE_MODE_PRIVATE)
+            .ok_or(GpuError::AllocationFailed { bytes: length })?;
+        let _keepalive = self.keepalive.shared().register_buffer(&inner, length);
+        Ok(Buffer {
+            inner,
+            span: Range {
+                start: 0,
+                end: length,
+            },
+            _keepalive,
+        })
+    }
+
+    /// Upload `bytes` into a fresh `StorageModePrivate` GPU buffer using a
+    /// reusable `StorageModeShared` `staging` buffer and Metal blit copies.
+    pub fn upload_private_with_staging(
+        &self,
+        staging: &mut Buffer,
+        bytes: &[u8],
+    ) -> Result<Buffer, GpuError> {
+        if staging.is_private() {
+            return Err(GpuError::Encode(
+                "upload_private_with_staging requires a StorageModeShared staging buffer"
+                    .to_string(),
+            ));
+        }
+        let dst = self.buffer_private(bytes.len())?;
+        if bytes.is_empty() {
+            return Ok(dst);
+        }
+        let chunk_cap = staging.len().max(1);
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            let chunk = (bytes.len() - offset).min(chunk_cap);
+            staging.write_range(0, &bytes[offset..offset + chunk])?;
+            let command = self.queue.command_buffer().ok_or(GpuError::NoDevice)?;
+            command.set_label(Some(COPY_COMMAND_BUFFER_LABEL));
+            let encoder = command.blit_command_encoder().ok_or(GpuError::NoDevice)?;
+            encoder.copy_buffer_to_buffer(
+                &staging.inner,
+                staging.span.start(),
+                &dst.inner,
+                dst.span.start() + offset,
+                chunk,
+            );
+            encoder.end_encoding();
+            self.touch_real_commit();
+            command.commit();
+            command.wait_until_completed();
+            let status = command.status();
+            if status != MTLCommandBufferStatus::Completed {
+                let reason = command
+                    .error()
+                    .map(|error| error.to_string())
+                    .unwrap_or_else(|| "no device error was reported".to_string());
+                return Err(GpuError::Encode(format!(
+                    "private buffer upload blit finished with status {status:?}: {reason}"
+                )));
+            }
+            offset += chunk;
+        }
+        Ok(dst)
+    }
+
+    /// Upload `bytes` into a fresh `StorageModePrivate` GPU buffer using a
+    /// transient untracked staging buffer.
+    pub fn buffer_private_from_bytes(&self, bytes: &[u8]) -> Result<Buffer, GpuError> {
+        let stage_len = bytes.len().clamp(1, 64 * 1024 * 1024);
+        let mut staging = self.buffer_untracked(stage_len)?;
+        self.upload_private_with_staging(&mut staging, bytes)
+    }
+
     /// Allocate a zeroed shared buffer of `bytes` bytes without registering it
     /// in the resident keep-alive tracker.
     ///
@@ -2414,6 +2527,7 @@ impl Device {
                 command,
                 encoder,
                 last_pipeline: Cell::new(0),
+                concurrent: Cell::new(false),
             })),
             closed: RefCell::new(Vec::new()),
             setting,
@@ -2446,6 +2560,7 @@ impl Device {
                 command,
                 encoder,
                 last_pipeline: Cell::new(0),
+                concurrent: Cell::new(false),
             })),
             closed: RefCell::new(Vec::new()),
             setting: None,
@@ -2558,6 +2673,8 @@ struct OpenBuffer {
     /// (`0` when unbound), avoiding redundant Objective-C `setComputePipelineState:`
     /// calls across consecutive dispatches of the same kernel.
     last_pipeline: Cell<usize>,
+    /// True while `encoder` was opened with `MTLDispatchType::Concurrent`.
+    concurrent: Cell<bool>,
 }
 
 impl OpenBuffer {
@@ -2783,6 +2900,7 @@ impl Encoder<'_> {
             command,
             encoder,
             last_pipeline: Cell::new(0),
+            concurrent: Cell::new(false),
         });
         // The new encoder starts with an empty argument buffer, so the
         // arguments the forward has already bound are given to it here.
@@ -2793,6 +2911,71 @@ impl Encoder<'_> {
     /// The device this encoder records work for.
     pub fn device(&self) -> &Device {
         self.device
+    }
+
+    /// Issue a device-buffer memory barrier (`MTLBarrierScope::Buffers`) when
+    /// encoding inside [`Self::with_concurrent`]; no-op in serial mode.
+    #[inline]
+    pub fn memory_barrier_buffers(&self) {
+        let open = self.open.borrow();
+        if let Some(buffer) = open.as_ref() {
+            if buffer.concurrent.get() {
+                buffer
+                    .encoder
+                    .memory_barrier_with_scope(MTLBarrierScope::Buffers);
+            }
+        }
+    }
+
+    /// Execute `f` inside a scoped `MTLDispatchType::Concurrent` compute pass on
+    /// the current command buffer so independent dispatches overlap on idle GPU
+    /// cores, separated only by explicit [`Self::memory_barrier_buffers`] calls.
+    ///
+    /// Under per-family / per-kernel attribution splitting (`setting.is_some()`),
+    /// runs `f` directly in serial mode so split instrumentation stays intact.
+    pub fn with_concurrent<R>(
+        &self,
+        f: impl FnOnce() -> Result<R, GpuError>,
+    ) -> Result<R, GpuError> {
+        if self.setting.is_some() {
+            return f();
+        }
+        let already_concurrent = {
+            let mut open = self.open.borrow_mut();
+            let Some(buffer) = open.as_mut() else {
+                return Err(GpuError::Encode(
+                    "with_concurrent called on closed encoder".into(),
+                ));
+            };
+            if buffer.concurrent.get() {
+                true
+            } else {
+                buffer.encoder.end_encoding();
+                let conc = buffer
+                    .command
+                    .compute_command_encoder_with_dispatch_type(MTLDispatchType::CONCURRENT)
+                    .ok_or(GpuError::NoDevice)?;
+                buffer.encoder = conc;
+                buffer.last_pipeline.set(0);
+                buffer.concurrent.set(true);
+                false
+            }
+        };
+        let res = f();
+        if !already_concurrent {
+            let mut open = self.open.borrow_mut();
+            if let Some(buffer) = open.as_mut() {
+                buffer.encoder.end_encoding();
+                let serial = buffer
+                    .command
+                    .compute_command_encoder()
+                    .ok_or(GpuError::NoDevice)?;
+                buffer.encoder = serial;
+                buffer.last_pipeline.set(0);
+                buffer.concurrent.set(false);
+            }
+        }
+        res
     }
 
     /// Number of closed split command buffers currently recorded on this encoder.
@@ -3567,6 +3750,7 @@ impl Encoder<'_> {
                 command: next_command,
                 encoder: next_encoder,
                 last_pipeline: Cell::new(0),
+                concurrent: Cell::new(false),
             });
             buffer
         };
@@ -3630,6 +3814,7 @@ impl Encoder<'_> {
                 command: next_command,
                 encoder: next_encoder,
                 last_pipeline: Cell::new(0),
+                concurrent: Cell::new(false),
             });
             buffer
         };
@@ -3848,6 +4033,7 @@ impl Encoder<'_> {
                 command: next_command,
                 encoder: next_encoder,
                 last_pipeline: Cell::new(0),
+                concurrent: Cell::new(false),
             });
             buffer
         };

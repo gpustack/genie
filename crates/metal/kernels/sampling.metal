@@ -1568,6 +1568,24 @@ kernel void sample_topk32_partial(device const float* logits   [[buffer(0)]],
             sample_simd_process_candidate(sg_val, sg_idx, sg_excl_max, sg_lane, k, valid, v, i);
         }
     } else {
+        for (; base + 4u * SAMPLE_TOPK32_LANES <= tile_len; base += 4u * SAMPLE_TOPK32_LANES) {
+            uint i0 = begin + base + lane;
+            uint i1 = i0 + SAMPLE_TOPK32_LANES;
+            uint i2 = i0 + 2u * SAMPLE_TOPK32_LANES;
+            uint i3 = i0 + 3u * SAMPLE_TOPK32_LANES;
+            bool ok0 = (((banned[i0 >> 5u] >> (i0 & 31u)) & 1u) == 0u);
+            bool ok1 = (((banned[i1 >> 5u] >> (i1 & 31u)) & 1u) == 0u);
+            bool ok2 = (((banned[i2 >> 5u] >> (i2 & 31u)) & 1u) == 0u);
+            bool ok3 = (((banned[i3 >> 5u] >> (i3 & 31u)) & 1u) == 0u);
+            float v0 = ok0 ? sample_canonicalize_zero(row[i0] / temperature) : -INFINITY;
+            float v1 = ok1 ? sample_canonicalize_zero(row[i1] / temperature) : -INFINITY;
+            float v2 = ok2 ? sample_canonicalize_zero(row[i2] / temperature) : -INFINITY;
+            float v3 = ok3 ? sample_canonicalize_zero(row[i3] / temperature) : -INFINITY;
+            sample_simd_process_candidate(sg_val, sg_idx, sg_excl_max, sg_lane, k, ok0 && sample_is_finite(v0), v0, i0);
+            sample_simd_process_candidate(sg_val, sg_idx, sg_excl_max, sg_lane, k, ok1 && sample_is_finite(v1), v1, i1);
+            sample_simd_process_candidate(sg_val, sg_idx, sg_excl_max, sg_lane, k, ok2 && sample_is_finite(v2), v2, i2);
+            sample_simd_process_candidate(sg_val, sg_idx, sg_excl_max, sg_lane, k, ok3 && sample_is_finite(v3), v3, i3);
+        }
         for (; base < tile_len; base += SAMPLE_TOPK32_LANES) {
             uint i = begin + base + lane;
             bool valid = false;

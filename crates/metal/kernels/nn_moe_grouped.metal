@@ -6549,6 +6549,7 @@ MOEG_INLINE void moeg_route_topk_plan_4b_small_impl(
         }
 
         if (p.scoring == 0u) {
+            #pragma unroll
             for (uint s = 0u; s < SLOTS_PER_LANE; ++s) {
                 const uint eid = s * 32u + lane;
                 if (eid < num_e) {
@@ -6559,6 +6560,7 @@ MOEG_INLINE void moeg_route_topk_plan_4b_small_impl(
             }
         } else {
             float local_max = -INFINITY;
+            #pragma unroll
             for (uint s = 0u; s < SLOTS_PER_LANE; ++s) {
                 const uint eid = s * 32u + lane;
                 if (eid < num_e) {
@@ -6567,6 +6569,7 @@ MOEG_INLINE void moeg_route_topk_plan_4b_small_impl(
             }
             const float max_z = simd_max(local_max);
             float local_sum = 0.0f;
+            #pragma unroll
             for (uint s = 0u; s < SLOTS_PER_LANE; ++s) {
                 const uint eid = s * 32u + lane;
                 if (eid < num_e) {
@@ -6576,6 +6579,7 @@ MOEG_INLINE void moeg_route_topk_plan_4b_small_impl(
                 }
             }
             const float inv_sum = 1.0f / simd_sum(local_sum);
+            #pragma unroll
             for (uint s = 0u; s < SLOTS_PER_LANE; ++s) {
                 const uint eid = s * 32u + lane;
                 if (eid < num_e) {
@@ -6591,6 +6595,7 @@ MOEG_INLINE void moeg_route_topk_plan_4b_small_impl(
 
         for (uint j = 0u; j < k_sel; ++j) {
             float best_val = -INFINITY;
+            float best_prob = 0.0f;
             uint best_eid = 0xFFFFFFFFu;
             #pragma unroll
             for (uint s = 0u; s < SLOTS_PER_LANE; ++s) {
@@ -6599,6 +6604,7 @@ MOEG_INLINE void moeg_route_topk_plan_4b_small_impl(
                     const float v = sel[s];
                     if (v > best_val || (v == best_val && eid < best_eid)) {
                         best_val = v;
+                        best_prob = prob[s];
                         best_eid = eid;
                     }
                 }
@@ -6607,26 +6613,27 @@ MOEG_INLINE void moeg_route_topk_plan_4b_small_impl(
             #pragma unroll
             for (ushort mask = 16; mask >= 1; mask >>= 1) {
                 const float o_val = simd_shuffle_xor(best_val, mask);
+                const float o_prob = simd_shuffle_xor(best_prob, mask);
                 const uint o_eid = simd_shuffle_xor(best_eid, mask);
                 if (o_val > best_val || (o_val == best_val && o_eid < best_eid)) {
                     best_val = o_val;
+                    best_prob = o_prob;
                     best_eid = o_eid;
                 }
             }
 
-            const uint win_lane = best_eid & 31u;
-            const uint win_slot = best_eid >> 5u;
-            const float lane_prob = (lane == win_lane) ? prob[win_slot] : 0.0f;
-            const float win_prob = simd_sum(lane_prob);
-            if (lane == win_lane) {
-                sel[win_slot] = -INFINITY;
+            #pragma unroll
+            for (uint s = 0u; s < SLOTS_PER_LANE; ++s) {
+                if (s * 32u + lane == best_eid) {
+                    sel[s] = -INFINITY;
+                }
             }
             if (lane == 0u) {
                 sh_ids[out_base + j] = best_eid;
-                sh_weights[out_base + j] = win_prob;
+                sh_weights[out_base + j] = best_prob;
                 topk_ids[out_base + j] = best_eid;
             }
-            wsum += win_prob;
+            wsum += best_prob;
         }
 
         const float scale =

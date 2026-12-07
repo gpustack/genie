@@ -3704,6 +3704,7 @@ fn speculative_tree_ple_conv_qsa_attention_and_compaction_match_reference() {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cpu_ngram_hash_lane(
     tokens: &[u32],
     parents: Option<&[i32]>,
@@ -3793,7 +3794,7 @@ fn ngram_hash_splitmix64_u32_linear_tree_eos_multilane_parity() {
     }
 
     // 1. Multi-lane linear mode with EOS reset & strided verify_tokens packing (`stride=16`).
-    let mut lane_tokens = vec![0u32; 32];
+    let mut lane_tokens = [0u32; 32];
     let lane0_toks = [10u32, 20, eos as u32, 42, 99, 123456];
     let lane1_toks = [777u32, 888, 999, eos as u32];
     lane_tokens[..lane0_toks.len()].copy_from_slice(&lane0_toks);
@@ -3844,8 +3845,8 @@ fn ngram_hash_splitmix64_u32_linear_tree_eos_multilane_parity() {
 
     let raw_packed = out_packed.read_bytes();
     let mut got_packed = Vec::with_capacity(total_rows);
-    for c in raw_packed.chunks_exact(4) {
-        got_packed.push(u32::from_le_bytes(c.try_into().unwrap()));
+    for c in raw_packed.as_chunks::<4>().0 {
+        got_packed.push(u32::from_le_bytes(*c));
     }
     let mut expected_packed = lane0_toks.to_vec();
     expected_packed.extend_from_slice(&lane1_toks);
@@ -4076,5 +4077,79 @@ fn row_cache_gather_q4g64_f32_bf16_f16_and_oob_sentinel_parity() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn block_indexer_topk_large_context_11bit_sram_and_tie_fallback_parity() {
+    use metal::nn::{encode_block_indexer_topk, BlockIndexerTopkShape, BLOCK_INDEXER_TOPK_KERNEL};
+
+    let device = Device::open(&[BLOCK_INDEXER_TOPK_KERNEL]).expect("Metal device");
+    let tokens = 4usize;
+    let num_blocks = 12_000usize; // > 4096 -> exercises 11-bit SRAM + coalesced streaming scatter
+    let topk_blocks = 512usize;
+    let block_size = 4usize;
+    let query_offset = num_blocks * block_size;
+
+    let mut scores = vec![0.0f32; tokens * num_blocks];
+    // Row 0: distinct varied scores including negatives and zeros.
+    for (b, slot) in scores.iter_mut().enumerate().take(num_blocks) {
+        let h = ((b as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as f32;
+        *slot = (h / 16_777_216.0) * 100.0 - 15.0;
+    }
+    // Row 1: exact ties around threshold (exercises tie-breaking ascending index order).
+    for b in 0..num_blocks {
+        scores[num_blocks + b] = if b % 37 == 0 {
+            9.5
+        } else if b % 11 == 0 {
+            4.25
+        } else {
+            (b % 13) as f32 * 0.1
+        };
+    }
+    // Row 2: > 2048 identical top-11-bit values (forces DRAM 3x7-bit fallback path!).
+    for b in 0..num_blocks {
+        scores[2 * num_blocks + b] = if b < 5000 {
+            1.0 + (b as f32) * 1e-6
+        } else {
+            0.25
+        };
+    }
+    // Row 3: all zeros (complete tie across all 12,000 blocks -> must return 0..512).
+    // (already zeroed)
+
+    let sc_buf = device.buffer_from_bytes(&f32_bytes(&scores)).unwrap();
+    let idx_buf = device.buffer(tokens * topk_blocks * 4).unwrap();
+    let qe_buf = device.buffer(tokens * 4).unwrap();
+    let shape = BlockIndexerTopkShape::new(
+        tokens,
+        num_blocks,
+        topk_blocks,
+        block_size,
+        query_offset,
+        false,
+    )
+    .unwrap();
+
+    let enc = device.encode().unwrap();
+    encode_block_indexer_topk(&enc, shape, &sc_buf, &idx_buf, &qe_buf).unwrap();
+    enc.finish().unwrap();
+
+    let got_idx = read_i32(&idx_buf, tokens * topk_blocks);
+    for t in 0..tokens {
+        let row = &scores[t * num_blocks..(t + 1) * num_blocks];
+        let mut pairs: Vec<(usize, f32)> = row.iter().copied().enumerate().collect();
+        pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut expected: Vec<i32> = pairs[..topk_blocks]
+            .iter()
+            .map(|&(i, _)| i as i32)
+            .collect();
+        expected.sort_unstable();
+        let got_row = &got_idx[t * topk_blocks..(t + 1) * topk_blocks];
+        assert_eq!(
+            got_row,
+            expected.as_slice(),
+            "large-context block_indexer_topk_i32 mismatch at row {t}"
+        );
     }
 }

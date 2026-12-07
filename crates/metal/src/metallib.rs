@@ -419,7 +419,11 @@ pub const BF16_KERNEL_FUNCTIONS: &[&str] = &[
 ];
 
 /// The linear projection MSL functions committed unconditionally in `dflash.metal`.
-pub const DFLASH_LINEAR_KERNEL_FUNCTIONS: &[&str] = &["f8e4m3_block_matmul", "bf16_matmul"];
+pub const DFLASH_LINEAR_KERNEL_FUNCTIONS: &[&str] =
+    &["f8e4m3_block_matmul", "bf16_matmul", "bf16_matmul_mma_m16"];
+
+/// Additional DFlash2 drafter ring-commit MSL functions committed in `dflash.metal`.
+pub const DFLASH_COMMIT_KERNEL_FUNCTIONS: &[&str] = &["dflash_draft_context_kv_ring_bf16_pair"];
 
 /// The embedding gather MSL function committed in `nn_core.metal`.
 pub const CORE_EMBED_KERNEL_FUNCTIONS: &[&str] = &["embed"];
@@ -1310,6 +1314,10 @@ mod tests {
             (
                 "DFLASH_LINEAR_KERNEL_FUNCTIONS",
                 super::DFLASH_LINEAR_KERNEL_FUNCTIONS,
+            ),
+            (
+                "DFLASH_COMMIT_KERNEL_FUNCTIONS",
+                super::DFLASH_COMMIT_KERNEL_FUNCTIONS,
             ),
             (
                 "CORE_EMBED_KERNEL_FUNCTIONS",

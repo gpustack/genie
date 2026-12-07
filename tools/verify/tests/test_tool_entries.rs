@@ -35,12 +35,12 @@ fn help_prints_usage_and_exits_zero() {
 }
 
 #[test]
-fn the_kernels_list_prints_all_twenty_five_suites() {
+fn the_kernels_list_prints_all_twenty_six_suites() {
     let (status, stdout, stderr) = run(&["kernels", "--list"]);
     assert_eq!(status, Some(0), "kernels --list failed: {stderr}");
     let suites: Value = serde_json::from_str(&stdout).expect("the list is JSON");
     let suites = suites.as_array().expect("the list is an array");
-    assert_eq!(suites.len(), 25);
+    assert_eq!(suites.len(), 26);
     let names: Vec<&str> = suites
         .iter()
         .map(|s| s.as_str().expect("suite name is string"))
@@ -71,6 +71,7 @@ fn the_kernels_list_prints_all_twenty_five_suites() {
         "q6_r8_and_attn_res",
         "relpos_split_t16",
         "draft_select_tree",
+        "ngram_row_cache",
     ] {
         assert!(names.contains(&expected), "missing suite {expected}");
     }
@@ -95,7 +96,7 @@ fn the_kernels_entry_passes_on_real_gpu() {
     let suites_skipped = report["suites_skipped"]
         .as_u64()
         .expect("suites_skipped is u64");
-    assert_eq!(suites_run + suites_skipped, 25);
+    assert_eq!(suites_run + suites_skipped, 26);
 }
 
 #[test]
@@ -115,6 +116,7 @@ fn the_kernels_negative_control_is_rejected() {
         "q6_r8_and_attn_res",
         "relpos_split_t16",
         "draft_select_tree",
+        "ngram_row_cache",
     ] {
         let (status, stdout, stderr) = run(&["kernels", "--kernel", suite, "--negative-control"]);
         assert_eq!(

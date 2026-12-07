@@ -7,7 +7,9 @@
 use std::time::Instant;
 
 use metal::dflash::{
-    self, bf16_dot, encode_bf16_matmul, encode_fp8_block_matmul, fp8_block_dot, Bf16Shape, Fp8Shape,
+    self, bf16_dot, encode_bf16_matmul, encode_bf16_matmul_mma_m16_strided,
+    encode_draft_context_kv_ring_bf16, encode_draft_context_kv_ring_bf16_pair,
+    encode_fp8_block_matmul, fp8_block_dot, Bf16Shape, DraftAttentionShape, Fp8Shape,
 };
 use metal::identity::sha256_hex;
 use metal::kv_pool::{
@@ -1650,7 +1652,13 @@ fn verify_dflash(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
     const TOL_ABS: f32 = 1.0e-4;
     const TOL_REL: f32 = 1.0e-4;
 
-    let device = open_device(&[dflash::FP8_KERNEL, dflash::BF16_KERNEL])?;
+    let device = open_device(&[
+        dflash::FP8_KERNEL,
+        dflash::BF16_KERNEL,
+        dflash::BF16_MMA_M16_KERNEL,
+        dflash::CONTEXT_KV_KERNEL,
+        dflash::CONTEXT_KV_RING_BF16_PAIR_KERNEL,
+    ])?;
 
     // Case 1: f8e4m3_block_matmul
     let rows = 4usize;
@@ -1746,12 +1754,178 @@ fn verify_dflash(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
         false,
     )?;
 
+    // Case 3: bf16_matmul_mma_m16 (`rows = 16`, `BM = 16` c=2 tile)
+    let m16_rows = 16usize;
+    let m16_in = 256usize;
+    let m16_out = 64usize;
+    let m16_shape = Bf16Shape::new(m16_rows, m16_in, m16_out).map_err(|e| gpu_err("Bf16M16", e))?;
+    let x_m16 = prng_f32(m16_rows * m16_in, 1610, 0.5);
+    let w_m16: Vec<u16> = prng_f32(m16_out * m16_in, 1611, 0.5)
+        .into_iter()
+        .map(bf16_bits)
+        .collect();
+    let x_m16_buf = device
+        .buffer_from_bytes(&f32_bytes(&x_m16))
+        .map_err(|e| gpu_err("x_m16", e))?;
+    let w_m16_buf = device
+        .buffer_from_bytes(&u16_bytes(&w_m16))
+        .map_err(|e| gpu_err("w_m16", e))?;
+    let out_m16_buf = device
+        .buffer(m16_shape.output_bytes())
+        .map_err(|e| gpu_err("out_m16", e))?;
+    let enc = device.encode().map_err(|e| gpu_err("encode m16", e))?;
+    encode_bf16_matmul_mma_m16_strided(
+        &enc,
+        m16_shape,
+        &x_m16_buf,
+        &w_m16_buf,
+        &out_m16_buf,
+        0,
+        m16_out,
+    )
+    .map_err(|e| gpu_err("encode_bf16_matmul_mma_m16_strided", e))?;
+    enc.finish().map_err(|e| gpu_err("finish m16", e))?;
+    let mut want_m16 = Vec::with_capacity(m16_rows * m16_out);
+    for r in 0..m16_rows {
+        for c in 0..m16_out {
+            want_m16.push(bf16_dot(&x_m16, &w_m16, &m16_shape, r, c));
+        }
+    }
+    let mut got_m16 = out_m16_buf.read_f32().map_err(|e| gpu_err("read m16", e))?;
+    let (a3, r3) = check_parity(
+        "dflash(bf16_matmul_mma_m16)",
+        &want_m16,
+        &mut got_m16,
+        2.0e-3,
+        2.0e-3,
+        false,
+    )?;
+
+    // Case 4: dflash_draft_context_kv_ring_bf16_pair vs single-lane reference
+    let hd = 128usize;
+    let qh = 8usize;
+    let kvh = 2usize;
+    let kv_dim = kvh * hd;
+    let win = 32usize;
+    let rows0 = 5usize;
+    let rows1 = 7usize;
+    let total_r = rows0 + rows1;
+    let shape0 = DraftAttentionShape::new(rows0, qh, kvh, hd, win, 0)
+        .map_err(|e| gpu_err("pair shape0", e))?;
+    let shape1 = DraftAttentionShape::new(rows1, qh, kvh, hd, win, 0)
+        .map_err(|e| gpu_err("pair shape1", e))?;
+    let qkv_w = 2 * kv_dim;
+    let kn_bf16: Vec<u16> = prng_f32(hd, 1620, 0.5)
+        .into_iter()
+        .map(|v| bf16_bits(1.0 + v))
+        .collect();
+    let cos_v: Vec<f32> = prng_f32(total_r * (hd / 2), 1621, 1.0);
+    let sin_v: Vec<f32> = prng_f32(total_r * (hd / 2), 1622, 1.0);
+    let qkv_v: Vec<f32> = prng_f32(total_r * qkv_w, 1623, 1.0);
+    let kn_buf = device
+        .buffer_from_bytes(&u16_bytes(&kn_bf16))
+        .map_err(|e| gpu_err("pair kn", e))?;
+    let cos_buf = device
+        .buffer_from_bytes(&f32_bytes(&cos_v))
+        .map_err(|e| gpu_err("pair cos", e))?;
+    let sin_buf = device
+        .buffer_from_bytes(&f32_bytes(&sin_v))
+        .map_err(|e| gpu_err("pair sin", e))?;
+    let qkv_buf = device
+        .buffer_from_bytes(&f32_bytes(&qkv_v))
+        .map_err(|e| gpu_err("pair qkv", e))?;
+    let ring_bytes = win * kv_dim * 2;
+    let rk0_p = device
+        .buffer_from_bytes(&vec![0u8; ring_bytes])
+        .map_err(|e| gpu_err("rk0p", e))?;
+    let rv0_p = device
+        .buffer_from_bytes(&vec![0u8; ring_bytes])
+        .map_err(|e| gpu_err("rv0p", e))?;
+    let rk1_p = device
+        .buffer_from_bytes(&vec![0u8; ring_bytes])
+        .map_err(|e| gpu_err("rk1p", e))?;
+    let rv1_p = device
+        .buffer_from_bytes(&vec![0u8; ring_bytes])
+        .map_err(|e| gpu_err("rv1p", e))?;
+    let rk0_r = device
+        .buffer_from_bytes(&vec![0u8; ring_bytes])
+        .map_err(|e| gpu_err("rk0r", e))?;
+    let rv0_r = device
+        .buffer_from_bytes(&vec![0u8; ring_bytes])
+        .map_err(|e| gpu_err("rv0r", e))?;
+    let rk1_r = device
+        .buffer_from_bytes(&vec![0u8; ring_bytes])
+        .map_err(|e| gpu_err("rk1r", e))?;
+    let rv1_r = device
+        .buffer_from_bytes(&vec![0u8; ring_bytes])
+        .map_err(|e| gpu_err("rv1r", e))?;
+
+    let enc = device.encode().map_err(|e| gpu_err("encode pair", e))?;
+    encode_draft_context_kv_ring_bf16_pair(
+        &enc, shape0, shape1, &kn_buf, &cos_buf, &sin_buf, &qkv_buf, &rk0_p, &rv0_p, &rk1_p,
+        &rv1_p, 0, kv_dim, qkv_w, 3, 29,
+    )
+    .map_err(|e| gpu_err("encode_draft_context_kv_ring_bf16_pair", e))?;
+    let qkv0 = device
+        .buffer_view(&qkv_buf, 0, rows0 * qkv_w * 4)
+        .map_err(|e| gpu_err("qkv0", e))?;
+    let qkv1 = device
+        .buffer_view(&qkv_buf, rows0 * qkv_w * 4, rows1 * qkv_w * 4)
+        .map_err(|e| gpu_err("qkv1", e))?;
+    let cos0 = device
+        .buffer_view(&cos_buf, 0, rows0 * (hd / 2) * 4)
+        .map_err(|e| gpu_err("cos0", e))?;
+    let sin0 = device
+        .buffer_view(&sin_buf, 0, rows0 * (hd / 2) * 4)
+        .map_err(|e| gpu_err("sin0", e))?;
+    let cos1 = device
+        .buffer_view(&cos_buf, rows0 * (hd / 2) * 4, rows1 * (hd / 2) * 4)
+        .map_err(|e| gpu_err("cos1", e))?;
+    let sin1 = device
+        .buffer_view(&sin_buf, rows0 * (hd / 2) * 4, rows1 * (hd / 2) * 4)
+        .map_err(|e| gpu_err("sin1", e))?;
+    encode_draft_context_kv_ring_bf16(
+        &enc, shape0, &kn_buf, &cos0, &sin0, &qkv0, &rk0_r, &rv0_r, 0, kv_dim, qkv_w, 3,
+    )
+    .map_err(|e| gpu_err("encode_draft_context_kv_ring_bf16 lane0", e))?;
+    encode_draft_context_kv_ring_bf16(
+        &enc, shape1, &kn_buf, &cos1, &sin1, &qkv1, &rk1_r, &rv1_r, 0, kv_dim, qkv_w, 29,
+    )
+    .map_err(|e| gpu_err("encode_draft_context_kv_ring_bf16 lane1", e))?;
+    enc.finish().map_err(|e| gpu_err("finish pair", e))?;
+
+    let read_bf16_f32 = |b: &metal::nn::Buffer| -> Result<Vec<f32>, String> {
+        let raw = b.read_bytes();
+        Ok(raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16))
+            .collect())
+    };
+    let mut want_pair = read_bf16_f32(&rk0_r)?;
+    want_pair.extend(read_bf16_f32(&rv0_r)?);
+    want_pair.extend(read_bf16_f32(&rk1_r)?);
+    want_pair.extend(read_bf16_f32(&rv1_r)?);
+    let mut got_pair = read_bf16_f32(&rk0_p)?;
+    got_pair.extend(read_bf16_f32(&rv0_p)?);
+    got_pair.extend(read_bf16_f32(&rk1_p)?);
+    got_pair.extend(read_bf16_f32(&rv1_p)?);
+    let (a4, r4) = check_parity(
+        "dflash(context_kv_ring_bf16_pair)",
+        &want_pair,
+        &mut got_pair,
+        0.0,
+        0.0,
+        false,
+    )?;
+
     Ok(SuiteOutcome::Passed {
-        cases: 2,
-        max_abs: a1.max(a2),
-        max_rel: r1.max(r2),
-        tol_abs: TOL_ABS,
-        tol_rel: TOL_REL,
+        cases: 4,
+        max_abs: a1.max(a2).max(a3).max(a4),
+        max_rel: r1.max(r2).max(r3).max(r4),
+        tol_abs: 2.0e-3,
+        tol_rel: 2.0e-3,
     })
 }
 

@@ -1913,12 +1913,14 @@ static inline void moes_gemm_q4_tensor_sk4_m16_impl(
     #pragma unroll
     for (uint r = 0u; r < 2u; ++r) {
         const uint r_local = r * 8u + cy;
-        #pragma unroll
-        for (uint half_n = 0u; half_n < 2u; ++half_n) {
-            const uint c_vec = half_n * 4u + cx;
-            const int e0 = int(half_n * 8u + r * 4u);
-            part4[sg_base + r_local * 8u + c_vec] =
-                float4(acc[e0 + 0], acc[e0 + 1], acc[e0 + 2], acc[e0 + 3]);
+        if (r_local < row_count) {
+            #pragma unroll
+            for (uint half_n = 0u; half_n < 2u; ++half_n) {
+                const uint c_vec = half_n * 4u + cx;
+                const int e0 = int(half_n * 8u + r * 4u);
+                part4[sg_base + r_local * 8u + c_vec] =
+                    float4(acc[e0 + 0], acc[e0 + 1], acc[e0 + 2], acc[e0 + 3]);
+            }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
