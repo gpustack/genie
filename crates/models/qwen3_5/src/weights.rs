@@ -21,6 +21,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+pub use blocks::NormWeightCentering;
 use serde::{Deserialize, Deserializer};
 
 use metal::identity::StreamingDigest;
@@ -368,9 +369,10 @@ pub struct Weights {
     shards: Vec<Shard>,
     /// Canonical Genie tensor key -> actual key stored in `index.weight_map`.
     canonical_map: BTreeMap<String, String>,
-    /// True when the checkpoint already applied `mlx_lm`'s `sanitize()`
-    /// (adding `+1.0` to RMS norms and transposing `conv1d.weight` to `[C, K, 1]`).
-    norms_presanitized: bool,
+    /// Storage convention for RMSNorm weights detected from checkpoint layout
+    /// (`OneCentered` when `mlx_lm`'s `sanitize()` already added `+1.0` and
+    /// transposed `conv1d.weight` to `[C, K, 1]`; `ZeroCentered` otherwise).
+    norm_weight_centering: NormWeightCentering,
 }
 
 /// The tag that opens the weight identity's encoding.
@@ -672,17 +674,23 @@ fn build_canonical_map(weight_map: &BTreeMap<String, String>) -> BTreeMap<String
     aliases
 }
 
-/// Detect whether the checkpoint already ran `mlx_lm`'s `sanitize()` pass.
+/// Detect whether the checkpoint stores raw zero-centered RMSNorm weights (`w`)
+/// or pre-sanitized one-centered weights (`1 + w`) produced by `mlx_lm.convert`.
 ///
 /// Matches `mlx_lm/models/qwen3_5.py`: when `linear_attn.conv1d.weight` has
-/// trailing axis 1 (`[C, K, 1]`), RMSNorm weights already include `+1.0`.
-fn detect_norms_presanitized(index: &Index, shards: &[Shard]) -> Result<bool, WeightsError> {
+/// trailing axis 1 (`[C, K, 1]`), RMSNorm weights already include `+1.0`
+/// ([`NormWeightCentering::OneCentered`]); otherwise they remain zero-centered
+/// ([`NormWeightCentering::ZeroCentered`]).
+fn detect_norm_weight_centering(
+    index: &Index,
+    shards: &[Shard],
+) -> Result<NormWeightCentering, WeightsError> {
     let Some((key, owner)) = index
         .weight_map
         .iter()
         .find(|(key, _)| key.ends_with(".linear_attn.conv1d.weight"))
     else {
-        return Ok(false);
+        return Ok(NormWeightCentering::ZeroCentered);
     };
     let Some(shard) = shards.iter().find(|shard| {
         shard
@@ -691,12 +699,16 @@ fn detect_norms_presanitized(index: &Index, shards: &[Shard]) -> Result<bool, We
             .map(|name| name == owner.as_str())
             .unwrap_or(false)
     }) else {
-        return Ok(false);
+        return Ok(NormWeightCentering::ZeroCentered);
     };
     let Some(tensor) = shard.tensor(key).map_err(WeightsError::Shard)? else {
-        return Ok(false);
+        return Ok(NormWeightCentering::ZeroCentered);
     };
-    Ok(tensor.shape.len() == 3 && tensor.shape[2] == 1)
+    if tensor.shape.len() == 3 && tensor.shape[2] == 1 {
+        Ok(NormWeightCentering::OneCentered)
+    } else {
+        Ok(NormWeightCentering::ZeroCentered)
+    }
 }
 
 /// Decode one IEEE-754 binary16 bit pattern into `f32`.
@@ -810,14 +822,14 @@ impl Weights {
         };
 
         let canonical_map = build_canonical_map(&index.weight_map);
-        let norms_presanitized = detect_norms_presanitized(&index, &shards)?;
+        let norm_weight_centering = detect_norm_weight_centering(&index, &shards)?;
 
         Ok(Self {
             directory: directory.to_path_buf(),
             index,
             shards,
             canonical_map,
-            norms_presanitized,
+            norm_weight_centering,
         })
     }
 
@@ -837,11 +849,47 @@ impl Weights {
         Ok(shards)
     }
 
-    /// Whether RMSNorm weights in this directory already include the `+1.0`
-    /// load-time shift (true for `mlx-community` checkpoints exported by
-    /// `mlx_lm.convert`, false for Genie converted checkpoints).
-    pub fn norms_presanitized(&self) -> bool {
-        self.norms_presanitized
+    /// Storage convention for RMSNorm weights in this directory
+    /// ([`NormWeightCentering::OneCentered`] for `mlx-community` checkpoints
+    /// exported by `mlx_lm.convert`, [`NormWeightCentering::ZeroCentered`] for
+    /// raw Hugging Face and Genie converted checkpoints).
+    pub const fn norm_weight_centering(&self) -> NormWeightCentering {
+        self.norm_weight_centering
+    }
+
+    /// Sample representative RMSNorm tensors across layers and return a
+    /// load-time sanity warning if their aggregate mean contradicts the
+    /// structurally detected [`NormWeightCentering`].
+    pub fn norm_weight_centering_warning(&self, num_layers: usize) -> Option<String> {
+        let mut keys = Vec::new();
+        if num_layers > 0 {
+            let mut layer_indices = vec![0, num_layers / 2, num_layers - 1];
+            layer_indices.sort_unstable();
+            layer_indices.dedup();
+            for layer_idx in layer_indices {
+                keys.push(format!(
+                    "model.language_model.layers.{layer_idx}.input_layernorm.weight"
+                ));
+                keys.push(format!(
+                    "model.language_model.layers.{layer_idx}.post_attention_layernorm.weight"
+                ));
+            }
+        }
+        keys.push("model.language_model.norm.weight".to_string());
+
+        let mut sample_means = Vec::new();
+        for key in &keys {
+            if let Ok(Some(tensor)) = self.tensor(key) {
+                let values = self.read_f32(tensor);
+                if !values.is_empty() {
+                    let mean = (values.iter().map(|&v| f64::from(v)).sum::<f64>()
+                        / (values.len() as f64)) as f32;
+                    sample_means.push(mean);
+                }
+            }
+        }
+
+        blocks::norm_weight_centering_warning("qwen3_5", self.norm_weight_centering, &sample_means)
     }
 
     /// The index this directory was opened with.
@@ -1670,10 +1718,12 @@ mod identity_tests {
         std::fs::write(root.join("config.json"), config.to_string()).unwrap();
 
         let weights = Weights::open(&root).expect("sharded MLX directory opens");
-        assert!(
-            weights.norms_presanitized(),
+        assert_eq!(
+            weights.norm_weight_centering(),
+            super::NormWeightCentering::OneCentered,
             "conv1d [C, 4, 1] indicates pre-sanitized MLX norms"
         );
+        assert_eq!(weights.norm_weight_centering().load_shift(), 0.0);
         let embed = weights
             .quantized("model.language_model.embed_tokens.weight")
             .expect("canonical embed key resolves");
@@ -1718,10 +1768,12 @@ mod identity_tests {
         std::fs::write(root.join("config.json"), config.to_string()).unwrap();
 
         let weights = Weights::open(&root).expect("single-file MLX directory opens");
-        assert!(
-            !weights.norms_presanitized(),
+        assert_eq!(
+            weights.norm_weight_centering(),
+            super::NormWeightCentering::ZeroCentered,
             "conv1d [C, 1, 4] indicates unsanitized HF norms"
         );
+        assert_eq!(weights.norm_weight_centering().load_shift(), 1.0);
         let norm = weights
             .tensor("model.language_model.norm.weight")
             .unwrap()
@@ -1864,7 +1916,10 @@ mod identity_tests {
             .metadata
             .quantization
             .is_unquantized_bf16());
-        assert!(!single_weights.norms_presanitized());
+        assert_eq!(
+            single_weights.norm_weight_centering(),
+            super::NormWeightCentering::ZeroCentered
+        );
 
         for key in [
             "model.language_model.embed_tokens.weight",
@@ -2323,5 +2378,99 @@ mod identity_tests {
         assert!(Weights::has_mtp_weights(&dir));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn norm_weight_centering_warning_detects_contradictory_norms_only() {
+        use serde_json::json;
+
+        let bf16_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter()
+                .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+                .collect()
+        };
+
+        // Helper to write a 3-layer checkpoint with chosen conv1d shape and norm fill value.
+        let build_case = |tag: &str, conv_shape: [usize; 3], norm_val: f32| -> Weights {
+            let root = make_temp_dir(tag);
+            let conv = vec![0u8; 16];
+            let norm = bf16_bytes(&[norm_val; 4]);
+            let mut payload = Vec::new();
+            let mut header = serde_json::Map::new();
+            let mut push_tensor = |name: &str, shape: serde_json::Value, bytes: &[u8]| {
+                let start = payload.len();
+                payload.extend_from_slice(bytes);
+                let end = payload.len();
+                header.insert(
+                    name.to_string(),
+                    json!({"dtype": "BF16", "shape": shape, "data_offsets": [start, end]}),
+                );
+            };
+            push_tensor(
+                "model.layers.0.linear_attn.conv1d.weight",
+                json!(conv_shape),
+                &conv,
+            );
+            for layer_idx in 0..3 {
+                push_tensor(
+                    &format!("model.layers.{layer_idx}.input_layernorm.weight"),
+                    json!([4]),
+                    &norm,
+                );
+                push_tensor(
+                    &format!("model.layers.{layer_idx}.post_attention_layernorm.weight"),
+                    json!([4]),
+                    &norm,
+                );
+            }
+            push_tensor("model.norm.weight", json!([4]), &norm);
+            write_raw_shard(
+                &root.join("model.safetensors"),
+                &serde_json::Value::Object(header),
+                &payload,
+            );
+            std::fs::write(root.join("config.json"), "{}").unwrap();
+            let weights = Weights::open(&root).expect("synthetic checkpoint opens");
+            let _ = std::fs::remove_dir_all(&root);
+            weights
+        };
+
+        // Consistent zero-centered: conv1d [2, 1, 4] + norms around 0.0 -> no warning.
+        let zero_ok = build_case("norm-warn-zero-ok", [2, 1, 4], 0.05);
+        assert_eq!(
+            zero_ok.norm_weight_centering(),
+            super::NormWeightCentering::ZeroCentered
+        );
+        assert_eq!(zero_ok.norm_weight_centering_warning(3), None);
+
+        // Contradictory zero-centered: conv1d [2, 1, 4] + norms already ~1.0 -> warns.
+        let zero_bad = build_case("norm-warn-zero-bad", [2, 1, 4], 1.05);
+        assert_eq!(
+            zero_bad.norm_weight_centering(),
+            super::NormWeightCentering::ZeroCentered
+        );
+        let warn = zero_bad
+            .norm_weight_centering_warning(3)
+            .expect("contradictory pre-shifted weights must warn");
+        assert!(warn.starts_with("genie: warning: qwen3_5:"), "got: {warn}");
+
+        // Consistent one-centered: conv1d [2, 4, 1] + norms around 1.0 -> no warning.
+        let one_ok = build_case("norm-warn-one-ok", [2, 4, 1], 1.05);
+        assert_eq!(
+            one_ok.norm_weight_centering(),
+            super::NormWeightCentering::OneCentered
+        );
+        assert_eq!(one_ok.norm_weight_centering_warning(3), None);
+
+        // Contradictory one-centered: conv1d [2, 4, 1] + norms around 0.0 -> warns.
+        let one_bad = build_case("norm-warn-one-bad", [2, 4, 1], 0.02);
+        assert_eq!(
+            one_bad.norm_weight_centering(),
+            super::NormWeightCentering::OneCentered
+        );
+        let warn = one_bad
+            .norm_weight_centering_warning(3)
+            .expect("contradictory zero-centered weights must warn");
+        assert!(warn.starts_with("genie: warning: qwen3_5:"), "got: {warn}");
     }
 }

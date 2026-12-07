@@ -1,0 +1,4059 @@
+#![forbid(unsafe_code)]
+
+//! Zero-copy safetensors weight loader for `qwen4_moe` / `qwen4_moe_text`.
+//!
+//! Key capabilities:
+//! - Resolves all observed key prefix layouts (`model.*`,
+//!   `model.language_model.*`, `language_model.model.*`).
+//! - Supports `BF16` and affine `Q4`/`Q5`/`Q6`/`Q8` weights with native
+//!   `group_size = 64` as well as loader-side `G128 -> G64` 2x scale/bias
+//!   expansion (zero repacking of `U32` weight words, `F32`/`F16` -> `BF16`
+//!   cast as needed).
+//! - Resolves both folded (`input_mix_weight_down [hc_lowrank + hc_count, hc*H]`)
+//!   and separate (`input_mix_weight_down [hc_lowrank, hc*H]` +
+//!   `block_inject_weight [hc_count, hc*H]`) hyper-connection checkpoints.
+//! - Resolves `switch_mlp.*`, fused `experts.gate_up_proj`/`experts.down_proj`,
+//!   and per-expert `experts.{e}.*` MoE layouts.
+//! - Keeps multi-gigabyte Per-Layer N-gram Embedding (`PLE`) tables lazily
+//!   memory-mapped on disk (`PleMmapTable`) across sharded-flat, per-head, and
+//!   single-flat layouts (`BF16`, `F16`, `F32`, or affine `Q4/Q5/Q6/Q8` with
+//!   `group_size` in `{32, 64, 128}`) and accounts `ple_disk_bytes` separately
+//!   from `gpu_weight_bytes`.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::c_void;
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Component, Path, PathBuf};
+use std::ptr::NonNull;
+use std::sync::{Arc, Mutex};
+
+pub use blocks::NormWeightCentering;
+use metal::nn::{Buffer, Device, GpuError, MxuQ4Weight};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use crate::config::{
+    Qwen4Config, Qwen4ConfigError, Qwen4LayerType, QUANT_GROUP_128, QUANT_GROUP_32, QUANT_GROUP_64,
+};
+use crate::mmap::{open_nocache_readonly, MappedShard};
+
+/// Prefix of alignment-padding entries emitted by `tools/convert`.
+pub const PAD_PREFIX: &str = "__genie_align_";
+
+/// Required byte alignment for zero-copy GPU weight buffers (`uint4`/`float4`/BF16
+/// vectorized loads in Metal linear, embedding, and MoE kernels).
+pub const WEIGHT_BUFFER_ALIGNMENT: usize = 16;
+
+/// Required byte alignment for zero-copy GPU affine `scales`/`biases` buffers
+/// (satisfies 2-byte linear kernels and 4-byte fast MoE alignment checks).
+pub const SCALE_BUFFER_ALIGNMENT: usize = 4;
+
+/// Version tag framing [`Qwen4Weights::weight_identity`].
+const WEIGHT_IDENTITY_VERSION: &str = "genie.qwen4-weight-identity/1";
+
+/// Maximum accepted safetensors JSON header length (`128 MiB`).
+const MAX_HEADER_BYTES: usize = 128 * 1024 * 1024;
+
+/// Supported safetensors element dtypes for Qwen4 checkpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Dtype {
+    /// 32-bit unsigned integer (packed affine quantized words).
+    U32,
+    /// 32-bit signed integer.
+    I32,
+    /// 64-bit signed integer (PLE metadata tensors).
+    I64,
+    /// 32-bit IEEE float.
+    F32,
+    /// 16-bit IEEE float.
+    F16,
+    /// 16-bit Brain Float (`BF16`).
+    Bf16,
+    /// 8-bit unsigned integer (alignment padding).
+    U8,
+}
+
+impl Dtype {
+    /// Element byte width.
+    pub const fn width(self) -> usize {
+        match self {
+            Self::I64 => 8,
+            Self::U32 | Self::I32 | Self::F32 => 4,
+            Self::F16 | Self::Bf16 => 2,
+            Self::U8 => 1,
+        }
+    }
+
+    /// Parse a safetensors header dtype token.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "U32" => Some(Self::U32),
+            "I32" => Some(Self::I32),
+            "I64" => Some(Self::I64),
+            "F32" => Some(Self::F32),
+            "F16" => Some(Self::F16),
+            "BF16" => Some(Self::Bf16),
+            "U8" => Some(Self::U8),
+            _ => None,
+        }
+    }
+
+    /// Whether this dtype is a floating-point scalar type (`BF16`, `F16`, or `F32`).
+    pub const fn is_float(self) -> bool {
+        matches!(self, Self::Bf16 | Self::F16 | Self::F32)
+    }
+
+    /// Checked product of tensor dimensions.
+    pub fn checked_elements(shape: &[usize]) -> Option<usize> {
+        shape.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d))
+    }
+}
+
+/// Supported affine quantization bit widths (`Q4`, `Q5`, `Q6`, `Q8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QuantBits {
+    Q4,
+    Q5,
+    Q6,
+    Q8,
+}
+
+impl QuantBits {
+    /// Convert a numeric bit width (`4`, `5`, `6`, or `8`) into [`QuantBits`].
+    pub const fn from_u32(bits: u32) -> Option<Self> {
+        match bits {
+            4 => Some(Self::Q4),
+            5 => Some(Self::Q5),
+            6 => Some(Self::Q6),
+            8 => Some(Self::Q8),
+            _ => None,
+        }
+    }
+
+    /// Numeric bit width.
+    pub const fn bits(self) -> u32 {
+        match self {
+            Self::Q4 => 4,
+            Self::Q5 => 5,
+            Self::Q6 => 6,
+            Self::Q8 => 8,
+        }
+    }
+
+    /// Packed `u32` words per row for `in_features` (`in_features % 32 == 0`).
+    pub const fn packed_words(self, in_features: usize) -> usize {
+        (in_features * (self.bits() as usize)) / 32
+    }
+}
+
+/// Errors produced while opening, validating, or reading Qwen4 checkpoints.
+#[derive(Debug)]
+pub enum Qwen4WeightError {
+    Config(Qwen4ConfigError),
+    Io {
+        path: String,
+        source: std::io::Error,
+    },
+    Parse {
+        path: String,
+        reason: String,
+    },
+    MissingTensor {
+        name: String,
+    },
+    ShapeMismatch {
+        name: String,
+        expected: String,
+        actual: Vec<usize>,
+    },
+    DtypeMismatch {
+        name: String,
+        expected: String,
+        actual: Dtype,
+    },
+    UnsupportedQuant {
+        name: String,
+        reason: String,
+    },
+    InvalidFile {
+        path: String,
+        reason: String,
+    },
+    Gpu(GpuError),
+}
+
+impl fmt::Display for Qwen4WeightError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(err) => write!(f, "{err}"),
+            Self::Io { path, source } => write!(f, "I/O error on '{path}': {source}"),
+            Self::Parse { path, reason } => write!(f, "parse error in '{path}': {reason}"),
+            Self::MissingTensor { name } => write!(f, "missing required tensor '{name}'"),
+            Self::ShapeMismatch {
+                name,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "tensor '{name}' shape mismatch: expected {expected}, got {actual:?}"
+            ),
+            Self::DtypeMismatch {
+                name,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "tensor '{name}' dtype mismatch: expected {expected}, got {actual:?}"
+            ),
+            Self::UnsupportedQuant { name, reason } => {
+                write!(f, "unsupported quantization for '{name}': {reason}")
+            }
+            Self::InvalidFile { path, reason } => write!(f, "invalid file '{path}': {reason}"),
+            Self::Gpu(err) => write!(f, "Metal GPU error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for Qwen4WeightError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Config(err) => Some(err),
+            Self::Io { source, .. } => Some(source),
+            Self::Gpu(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<Qwen4ConfigError> for Qwen4WeightError {
+    fn from(err: Qwen4ConfigError) -> Self {
+        Self::Config(err)
+    }
+}
+
+impl From<GpuError> for Qwen4WeightError {
+    fn from(err: GpuError) -> Self {
+        Self::Gpu(err)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SafetensorsIndex {
+    weight_map: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawHeaderEntry {
+    dtype: String,
+    shape: Vec<usize>,
+    data_offsets: [u64; 2],
+}
+
+/// Validated metadata and byte span of one tensor inside a safetensors shard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TensorMeta {
+    pub name: String,
+    pub shard_index: usize,
+    pub dtype: Dtype,
+    pub shape: Vec<usize>,
+    pub file_offset: u64,
+    pub byte_len: usize,
+}
+
+impl TensorMeta {
+    /// Total scalar element count in `self.shape`.
+    pub fn elements(&self) -> usize {
+        self.shape.iter().product()
+    }
+}
+
+/// Storage format of a linear projection or embedding weight matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinearFormat {
+    /// Unquantized dense `BF16` (`[out_features, in_features]`).
+    Bf16,
+    /// Affine quantized (`U32` packed words + floating-point `scales` and `biases`).
+    ///
+    /// GPU linear kernels consume `group_size = 64` with `BF16` scales/biases;
+    /// `group_size = 128` tensors expand 2x at load time via
+    /// [`expand_g128_metadata_to_g64_bf16`] without repacking `U32` words.
+    Affine {
+        bits: QuantBits,
+        group_size: usize,
+        scale_dtype: Dtype,
+    },
+}
+
+/// Resolved 2D linear weight specification (`[out_features, in_features]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinearTensorSpec {
+    pub module_key: String,
+    pub out_features: usize,
+    pub in_features: usize,
+    pub format: LinearFormat,
+    pub weight: TensorMeta,
+    pub scales: Option<TensorMeta>,
+    pub biases: Option<TensorMeta>,
+}
+
+/// Resolved 3D stacked linear weight specification (`[num_experts, out_features, in_features]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackedLinearSpec {
+    pub module_key: String,
+    pub num_experts: usize,
+    pub out_features: usize,
+    pub in_features: usize,
+    pub format: LinearFormat,
+    pub weight: TensorMeta,
+    pub scales: Option<TensorMeta>,
+    pub biases: Option<TensorMeta>,
+}
+
+/// Which hyper-connection slot within a decoder layer is being resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HcSlotKind {
+    Attn,
+    Mlp,
+}
+
+impl HcSlotKind {
+    const fn field_name(self) -> &'static str {
+        match self {
+            Self::Attn => "attn_hyper_connection",
+            Self::Mlp => "mlp_hyper_connection",
+        }
+    }
+}
+
+/// Projection layout for a hyper-connection block's down/inject matrices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HcProjectionLayout {
+    /// Separate `input_mix_weight_down [hc_lowrank, hc*H]` and
+    /// `block_inject_weight [hc_count, hc*H]` tensors.
+    Separate {
+        down: Box<LinearTensorSpec>,
+        inject: Box<LinearTensorSpec>,
+    },
+    /// Folded `input_mix_weight_down [hc_lowrank + hc_count, hc*H]`, where rows
+    /// `0..hc_lowrank` are `down` and rows `hc_lowrank..hc_lowrank + hc_count`
+    /// are `inject`.
+    Folded {
+        down_and_inject: Box<LinearTensorSpec>,
+    },
+    /// Final `hyper_connection_mixer` before `lm_head` (no `block_inject_weight`).
+    MixOnly { down: Box<LinearTensorSpec> },
+}
+
+/// Complete resolved weights for one hyper-connection module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HcLayerSpec {
+    pub hc_norm: TensorMeta,
+    pub input_mix_up: LinearTensorSpec,
+    pub down_and_inject: HcProjectionLayout,
+}
+
+/// Resolved routed-expert storage layout for one MoE layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MoeExpertLayout {
+    /// Stacked `mlp.switch_mlp.{gate_proj,up_proj,down_proj}` (`[E, out, in]`).
+    SwitchMlp {
+        gate: Box<StackedLinearSpec>,
+        up: Box<StackedLinearSpec>,
+        down: Box<StackedLinearSpec>,
+    },
+    /// Fused `mlp.experts.gate_up_proj` (`[E, 2*I, H]`) + `mlp.experts.down_proj` (`[E, H, I]`).
+    FusedGateUp {
+        gate_up: Box<StackedLinearSpec>,
+        down: Box<StackedLinearSpec>,
+    },
+    /// Unstacked per-expert `mlp.experts.{0..E-1}.{gate_proj,up_proj,down_proj}`.
+    PerExpert {
+        gate: Vec<LinearTensorSpec>,
+        up: Vec<LinearTensorSpec>,
+        down: Vec<LinearTensorSpec>,
+    },
+}
+
+/// CPU-materialized bytes for a linear weight normalized to Genie's native
+/// `BF16` or `Q{4,5,6,8}G64` (`BF16` scales/biases) layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadedLinearBytes {
+    Bf16 {
+        weight: Vec<u8>,
+    },
+    AffineG64 {
+        bits: QuantBits,
+        weight: Vec<u8>,
+        scales_bf16: Vec<u8>,
+        biases_bf16: Vec<u8>,
+        expanded_from_g128: bool,
+    },
+}
+
+/// Metal GPU buffers for an affine `G64` quantized linear projection.
+pub struct GpuAffineWeight {
+    pub bits: QuantBits,
+    pub group_size: usize,
+    pub out_features: usize,
+    pub in_features: usize,
+    pub weight: Buffer,
+    pub scales: Buffer,
+    pub biases: Buffer,
+    pub expanded_from_g128: bool,
+}
+
+impl fmt::Debug for GpuAffineWeight {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GpuAffineWeight")
+            .field("bits", &self.bits)
+            .field("group_size", &self.group_size)
+            .field("out_features", &self.out_features)
+            .field("in_features", &self.in_features)
+            .field("weight_bytes", &self.weight.len())
+            .field("scales_bytes", &self.scales.len())
+            .field("biases_bytes", &self.biases.len())
+            .field("expanded_from_g128", &self.expanded_from_g128)
+            .finish()
+    }
+}
+
+/// Metal GPU weight handle for a linear projection (`BF16`, `Q{4,5,6,8}G64`, or Apple10 `MxuQ4`).
+pub enum GpuLinearWeight {
+    Bf16 {
+        out_features: usize,
+        in_features: usize,
+        weight: Buffer,
+    },
+    AffineG64(GpuAffineWeight),
+    MxuQ4(MxuQ4Weight),
+}
+
+impl GpuLinearWeight {
+    /// Logical `(out_features, in_features)` dimensions of this projection.
+    pub const fn shape(&self) -> (usize, usize) {
+        match self {
+            Self::Bf16 {
+                out_features,
+                in_features,
+                ..
+            } => (*out_features, *in_features),
+            Self::AffineG64(aff) => (aff.out_features, aff.in_features),
+            Self::MxuQ4(mxu) => (mxu.out_features, mxu.in_features),
+        }
+    }
+}
+
+impl fmt::Debug for GpuLinearWeight {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bf16 {
+                out_features,
+                in_features,
+                weight,
+            } => f
+                .debug_struct("GpuLinearWeight::Bf16")
+                .field("out_features", out_features)
+                .field("in_features", in_features)
+                .field("weight_bytes", &weight.len())
+                .finish(),
+            Self::AffineG64(aff) => f
+                .debug_tuple("GpuLinearWeight::AffineG64")
+                .field(aff)
+                .finish(),
+            Self::MxuQ4(mxu) => f
+                .debug_struct("GpuLinearWeight::MxuQ4")
+                .field("out_features", &mxu.out_features)
+                .field("in_features", &mxu.in_features)
+                .field("packed_bytes", &mxu.packed.len())
+                .field("meta_bytes", &mxu.meta.len())
+                .finish(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scalar conversion & loader-side G128 -> G64 metadata expansion helpers
+// ---------------------------------------------------------------------------
+
+/// Decode an IEEE-754 `BF16` bit pattern to `f32`.
+#[inline]
+pub fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits(u32::from(bits) << 16)
+}
+
+/// Encode `f32` to `BF16` using round-to-nearest-even (RNE).
+#[inline]
+pub fn f32_to_bf16_rne(value: f32) -> u16 {
+    let bits = value.to_bits();
+    if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
+        return ((bits >> 16) | 0x0040) as u16;
+    }
+    let rounding = 0x7FFF + ((bits >> 16) & 1);
+    (bits.wrapping_add(rounding) >> 16) as u16
+}
+
+/// Decode an IEEE-754 binary16 (`F16`) bit pattern to `f32`.
+#[inline]
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let frac = u32::from(bits & 0x03FF);
+    if exp == 0 {
+        if frac == 0 {
+            return f32::from_bits(sign);
+        }
+        // Subnormal binary16: (-1)^s * 2^-14 * (frac / 1024).
+        let mut f = frac;
+        let mut e: i32 = -14;
+        while (f & 0x0400) == 0 {
+            f <<= 1;
+            e -= 1;
+        }
+        f &= 0x03FF;
+        let f32_exp = ((e + 127) as u32) << 23;
+        return f32::from_bits(sign | f32_exp | (f << 13));
+    }
+    if exp == 0x1F {
+        let f32_frac = if frac == 0 {
+            0
+        } else {
+            (frac << 13) | 0x0040_0000
+        };
+        return f32::from_bits(sign | 0x7F80_0000 | f32_frac);
+    }
+    let f32_exp = (exp + 112) << 23;
+    f32::from_bits(sign | f32_exp | (frac << 13))
+}
+
+#[inline]
+fn decode_float_le(bytes: &[u8], dtype: Dtype) -> f32 {
+    match dtype {
+        Dtype::Bf16 => bf16_to_f32(u16::from_le_bytes([bytes[0], bytes[1]])),
+        Dtype::F16 => f16_to_f32(u16::from_le_bytes([bytes[0], bytes[1]])),
+        Dtype::F32 => f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        _ => 0.0,
+    }
+}
+
+#[inline]
+fn decode_bf16_bits_le(bytes: &[u8], dtype: Dtype) -> u16 {
+    match dtype {
+        Dtype::Bf16 => u16::from_le_bytes([bytes[0], bytes[1]]),
+        Dtype::F16 => f32_to_bf16_rne(f16_to_f32(u16::from_le_bytes([bytes[0], bytes[1]]))),
+        Dtype::F32 => f32_to_bf16_rne(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+        _ => 0,
+    }
+}
+
+/// Convert `count` floating-point metadata scalars (`BF16`, `F16`, or `F32`)
+/// into contiguous little-endian `BF16` bytes (`count * 2` bytes).
+pub fn cast_metadata_to_bf16(
+    raw: &[u8],
+    dtype: Dtype,
+    count: usize,
+) -> Result<Vec<u8>, Qwen4WeightError> {
+    if !dtype.is_float() {
+        return Err(Qwen4WeightError::DtypeMismatch {
+            name: "quant_metadata".to_owned(),
+            expected: "BF16, F16, or F32".to_owned(),
+            actual: dtype,
+        });
+    }
+    let width = dtype.width();
+    let expected_bytes =
+        count
+            .checked_mul(width)
+            .ok_or_else(|| Qwen4WeightError::UnsupportedQuant {
+                name: "quant_metadata".to_owned(),
+                reason: "metadata byte size overflow".to_owned(),
+            })?;
+    if raw.len() != expected_bytes {
+        return Err(Qwen4WeightError::ShapeMismatch {
+            name: "quant_metadata".to_owned(),
+            expected: format!("{expected_bytes} bytes"),
+            actual: vec![raw.len()],
+        });
+    }
+    if dtype == Dtype::Bf16 {
+        return Ok(raw.to_vec());
+    }
+    let mut out = Vec::with_capacity(count * 2);
+    for chunk in raw.chunks_exact(width) {
+        out.extend_from_slice(&decode_bf16_bits_le(chunk, dtype).to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// Expand `group_size = 128` scale/bias metadata `[rows, groups_128]` into
+/// `group_size = 64` `BF16` metadata `[rows, groups_128 * 2]` by repeating each
+/// group scalar twice along the K-group axis and casting `F32`/`F16` -> `BF16`.
+///
+/// One group of 128 weights with `(scale, bias)` is mathematically identical to
+/// two consecutive groups of 64 weights sharing `(scale, bias)`. Packed `U32`
+/// weight words require zero repacking.
+pub fn expand_g128_metadata_to_g64_bf16(
+    raw: &[u8],
+    dtype: Dtype,
+    rows: usize,
+    groups_128: usize,
+) -> Result<Vec<u8>, Qwen4WeightError> {
+    if !dtype.is_float() {
+        return Err(Qwen4WeightError::DtypeMismatch {
+            name: "g128_metadata".to_owned(),
+            expected: "BF16, F16, or F32".to_owned(),
+            actual: dtype,
+        });
+    }
+    let width = dtype.width();
+    let total_src =
+        rows.checked_mul(groups_128)
+            .ok_or_else(|| Qwen4WeightError::UnsupportedQuant {
+                name: "g128_metadata".to_owned(),
+                reason: "rows * groups_128 overflow".to_owned(),
+            })?;
+    let expected_bytes =
+        total_src
+            .checked_mul(width)
+            .ok_or_else(|| Qwen4WeightError::UnsupportedQuant {
+                name: "g128_metadata".to_owned(),
+                reason: "source byte length overflow".to_owned(),
+            })?;
+    if raw.len() != expected_bytes {
+        return Err(Qwen4WeightError::ShapeMismatch {
+            name: "g128_metadata".to_owned(),
+            expected: format!("{expected_bytes} bytes ({rows} x {groups_128} x {width})"),
+            actual: vec![raw.len()],
+        });
+    }
+    let out_bytes = total_src
+        .checked_mul(4) // 2x groups * 2 bytes per BF16
+        .ok_or_else(|| Qwen4WeightError::UnsupportedQuant {
+            name: "g128_metadata".to_owned(),
+            reason: "expanded byte length overflow".to_owned(),
+        })?;
+    let mut out = Vec::with_capacity(out_bytes);
+    for chunk in raw.chunks_exact(width) {
+        let bf16 = decode_bf16_bits_le(chunk, dtype).to_le_bytes();
+        out.extend_from_slice(&bf16);
+        out.extend_from_slice(&bf16);
+    }
+    Ok(out)
+}
+
+/// Dequantize a single affine quantized row into `dst` (`dst.len() == width`).
+///
+/// Works for `bits` in `{4, 5, 6, 8}` and any `group_size` dividing `width`
+/// (`32`, `64`, `128`). Supports bit-packed streams crossing `u32` word
+/// boundaries (`Q5`, `Q6`).
+pub fn dequantize_affine_row_f32(
+    packed_bytes: &[u8],
+    scales_bytes: &[u8],
+    biases_bytes: &[u8],
+    bits: QuantBits,
+    group_size: usize,
+    scale_dtype: Dtype,
+    dst: &mut [f32],
+) -> Result<(), Qwen4WeightError> {
+    let width = dst.len();
+    if width == 0 || !width.is_multiple_of(group_size) || !width.is_multiple_of(32) {
+        return Err(Qwen4WeightError::UnsupportedQuant {
+            name: "affine_row".to_owned(),
+            reason: format!("width {width} must be non-zero and divisible by 32 and {group_size}"),
+        });
+    }
+    let b = bits.bits() as usize;
+    let expected_packed_bytes = bits.packed_words(width) * 4;
+    let groups = width / group_size;
+    let meta_width = scale_dtype.width();
+    let expected_meta_bytes = groups * meta_width;
+    if packed_bytes.len() != expected_packed_bytes {
+        return Err(Qwen4WeightError::ShapeMismatch {
+            name: "affine_row.weight".to_owned(),
+            expected: format!("{expected_packed_bytes} bytes"),
+            actual: vec![packed_bytes.len()],
+        });
+    }
+    if scales_bytes.len() != expected_meta_bytes || biases_bytes.len() != expected_meta_bytes {
+        return Err(Qwen4WeightError::ShapeMismatch {
+            name: "affine_row.scales_biases".to_owned(),
+            expected: format!("{expected_meta_bytes} bytes"),
+            actual: vec![scales_bytes.len(), biases_bytes.len()],
+        });
+    }
+
+    let mask: u64 = (1u64 << b) - 1;
+    let words_count = expected_packed_bytes / 4;
+    for (g, out_group) in dst.chunks_exact_mut(group_size).enumerate() {
+        let scale = decode_float_le(
+            &scales_bytes[g * meta_width..(g + 1) * meta_width],
+            scale_dtype,
+        );
+        let bias = decode_float_le(
+            &biases_bytes[g * meta_width..(g + 1) * meta_width],
+            scale_dtype,
+        );
+        let base_col = g * group_size;
+        for (i, slot) in out_group.iter_mut().enumerate() {
+            let col = base_col + i;
+            let bit_pos = col * b;
+            let word_idx = bit_pos >> 5;
+            let bit_off = bit_pos & 31;
+            let w0 = u32::from_le_bytes([
+                packed_bytes[word_idx * 4],
+                packed_bytes[word_idx * 4 + 1],
+                packed_bytes[word_idx * 4 + 2],
+                packed_bytes[word_idx * 4 + 3],
+            ]);
+            let q = if bit_off + b <= 32 {
+                (u64::from(w0) >> bit_off) & mask
+            } else {
+                let w1 = if word_idx + 1 < words_count {
+                    u32::from_le_bytes([
+                        packed_bytes[(word_idx + 1) * 4],
+                        packed_bytes[(word_idx + 1) * 4 + 1],
+                        packed_bytes[(word_idx + 1) * 4 + 2],
+                        packed_bytes[(word_idx + 1) * 4 + 3],
+                    ])
+                } else {
+                    0
+                };
+                let combined = u64::from(w0) | (u64::from(w1) << 32);
+                (combined >> bit_off) & mask
+            };
+            *slot = (q as f32) * scale + bias;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Mmap-backed lazy PLE N-gram table
+// ---------------------------------------------------------------------------
+
+/// Backing format of one PLE n-gram shard or head table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PleRowFormat {
+    Float(Dtype),
+    Affine {
+        bits: QuantBits,
+        group_size: usize,
+        scale_dtype: Dtype,
+    },
+}
+
+/// Physical layout discovered for a layer's PLE `ngram_embedding` tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PleMmapLayout {
+    /// Flat global row space partitioned across `ngram_embedding.shards.{0..N-1}`
+    /// or `ngram_embedding.shard_{0..N-1}`.
+    ShardedFlat { shard_count: usize },
+    /// One dedicated table per n-gram head (`ngram_embedding.{0..H-1}`).
+    PerHead { head_count: usize },
+    /// Single flat table (`ngram_embedding.weight`).
+    SingleFlat,
+}
+
+#[derive(Debug, Clone)]
+struct PleTableSegment {
+    row_start: usize,
+    row_count: usize,
+    row_width: usize,
+    format: PleRowFormat,
+    weight: TensorMeta,
+    scales: Option<TensorMeta>,
+    biases: Option<TensorMeta>,
+}
+
+/// Lazy mmap-backed Per-Layer N-gram Embedding (`PLE`) row reader.
+///
+/// Only the requested rows are faulted from the memory-mapped safetensors
+/// shards; the full multi-gigabyte tables are never copied into RAM or GPU
+/// buffers.
+#[derive(Debug)]
+pub struct PleMmapTable {
+    layer_idx: usize,
+    layout: PleMmapLayout,
+    row_count: usize,
+    row_width: usize,
+    disk_bytes: u64,
+    segments: Vec<PleTableSegment>,
+    /// Uncached (`F_NOCACHE`) shard file handles indexed by `shard_index` so
+    /// random PLE row lookups bypass the OS page cache and allow multi-gigabyte
+    /// PLE safetensors shards to unmap completely after model load.
+    nocache_files: Vec<Option<File>>,
+    /// Fallback retained shard mappings only when `open_nocache_readonly` is unavailable.
+    shards: Vec<Option<Arc<MappedShard>>>,
+    /// Optional checkpoint-stored hash multipliers (`layer_multipliers`).
+    pub layer_multipliers: Option<Vec<i64>>,
+    /// Optional checkpoint-stored per-head offsets (`ngram_heads_offsets`).
+    pub ngram_heads_offsets: Option<Vec<i64>>,
+    /// Optional checkpoint-stored per-head vocab sizes (`ngram_heads_vocab_sizes`).
+    pub ngram_heads_vocab_sizes: Option<Vec<i64>>,
+}
+
+impl PleMmapTable {
+    /// 0-indexed decoder layer owning this PLE table.
+    pub const fn layer_idx(&self) -> usize {
+        self.layer_idx
+    }
+
+    /// Discovered physical layout.
+    pub const fn layout(&self) -> PleMmapLayout {
+        self.layout
+    }
+
+    /// Total rows across all flat shards (or sum of head vocab sizes for `PerHead`).
+    pub const fn row_count(&self) -> usize {
+        self.row_count
+    }
+
+    /// Embedding width per looked-up row (`ple_head_dim`).
+    pub const fn row_width(&self) -> usize {
+        self.row_width
+    }
+
+    /// Total on-disk bytes occupied by this PLE table (weights + optional scales/biases).
+    pub const fn disk_bytes(&self) -> u64 {
+        self.disk_bytes
+    }
+
+    /// Look up one row by global flat `row_idx` (works for `ShardedFlat`,
+    /// `SingleFlat`, and `PerHead` via contiguous head offsets) and decode into
+    /// `dst` (`dst.len() == self.row_width()`).
+    pub fn read_row_f32(&self, row_idx: usize, dst: &mut [f32]) -> Result<(), Qwen4WeightError> {
+        if dst.len() != self.row_width {
+            return Err(Qwen4WeightError::ShapeMismatch {
+                name: format!("ple.layer{}.row", self.layer_idx),
+                expected: format!("[{}]", self.row_width),
+                actual: vec![dst.len()],
+            });
+        }
+        if row_idx >= self.row_count {
+            return Err(Qwen4WeightError::ShapeMismatch {
+                name: format!("ple.layer{}.row_idx", self.layer_idx),
+                expected: format!("< {}", self.row_count),
+                actual: vec![row_idx],
+            });
+        }
+        let seg_idx = match self
+            .segments
+            .binary_search_by_key(&row_idx, |seg| seg.row_start)
+        {
+            Ok(idx) => idx,
+            Err(next) => next.saturating_sub(1),
+        };
+        let seg = &self.segments[seg_idx];
+        let local_row = row_idx
+            .checked_sub(seg.row_start)
+            .filter(|&r| r < seg.row_count)
+            .ok_or_else(|| Qwen4WeightError::ShapeMismatch {
+                name: format!("ple.layer{}.segment", self.layer_idx),
+                expected: format!(
+                    "row_idx in {}..{}",
+                    seg.row_start,
+                    seg.row_start + seg.row_count
+                ),
+                actual: vec![row_idx],
+            })?;
+        self.decode_segment_row(seg, local_row, dst)
+    }
+
+    /// Look up one row directly from per-head table `head_idx` at `local_row`.
+    pub fn read_head_row_f32(
+        &self,
+        head_idx: usize,
+        local_row: usize,
+        dst: &mut [f32],
+    ) -> Result<(), Qwen4WeightError> {
+        if dst.len() != self.row_width {
+            return Err(Qwen4WeightError::ShapeMismatch {
+                name: format!("ple.layer{}.head{head_idx}.row", self.layer_idx),
+                expected: format!("[{}]", self.row_width),
+                actual: vec![dst.len()],
+            });
+        }
+        match self.layout {
+            PleMmapLayout::PerHead { head_count } => {
+                if head_idx >= head_count {
+                    return Err(Qwen4WeightError::ShapeMismatch {
+                        name: format!("ple.layer{}.head_idx", self.layer_idx),
+                        expected: format!("< {head_count}"),
+                        actual: vec![head_idx],
+                    });
+                }
+                let seg = &self.segments[head_idx];
+                if local_row >= seg.row_count {
+                    return Err(Qwen4WeightError::ShapeMismatch {
+                        name: format!("ple.layer{}.head{head_idx}.local_row", self.layer_idx),
+                        expected: format!("< {}", seg.row_count),
+                        actual: vec![local_row],
+                    });
+                }
+                self.decode_segment_row(seg, local_row, dst)
+            }
+            PleMmapLayout::ShardedFlat { .. } | PleMmapLayout::SingleFlat => {
+                let offset = self
+                    .ngram_heads_offsets
+                    .as_ref()
+                    .and_then(|offs| offs.get(head_idx))
+                    .copied()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                        name: format!(
+                            "ple.layer{}.ngram_heads_offsets[{head_idx}] (use read_row_f32 with computed offset)",
+                            self.layer_idx
+                        ),
+                    })?;
+                self.read_row_f32(offset + local_row, dst)
+            }
+        }
+    }
+
+    fn read_ple_span(
+        &self,
+        meta: &TensorMeta,
+        rel_offset: usize,
+        len: usize,
+        dst: &mut [u8],
+    ) -> Result<(), Qwen4WeightError> {
+        let end = rel_offset
+            .checked_add(len)
+            .filter(|&e| e <= meta.byte_len)
+            .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                path: meta.name.clone(),
+                reason: format!(
+                    "PLE row span {rel_offset}..{} exceeds tensor byte_len {}",
+                    rel_offset.saturating_add(len),
+                    meta.byte_len
+                ),
+            })?;
+        #[cfg(unix)]
+        if let Some(Some(file)) = self.nocache_files.get(meta.shard_index) {
+            use std::os::unix::fs::FileExt;
+            let file_off = meta
+                .file_offset
+                .checked_add(rel_offset as u64)
+                .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                    path: meta.name.clone(),
+                    reason: "PLE file_offset overflow".to_owned(),
+                })?;
+            file.read_exact_at(&mut dst[..len], file_off)
+                .map_err(|source| Qwen4WeightError::Io {
+                    path: meta.name.clone(),
+                    source,
+                })?;
+            return Ok(());
+        }
+        let slice = slice_tensor_opt(&self.shards, meta)?;
+        dst[..len].copy_from_slice(&slice[rel_offset..end]);
+        Ok(())
+    }
+
+    fn decode_segment_row(
+        &self,
+        seg: &PleTableSegment,
+        local_row: usize,
+        dst: &mut [f32],
+    ) -> Result<(), Qwen4WeightError> {
+        match seg.format {
+            PleRowFormat::Float(dtype) => {
+                let elem_bytes = dtype.width();
+                let row_bytes = seg.row_width * elem_bytes;
+                let start = local_row * row_bytes;
+                let mut stack_buf = [0u8; 512];
+                let mut heap_buf;
+                let raw: &mut [u8] = if row_bytes <= stack_buf.len() {
+                    &mut stack_buf[..row_bytes]
+                } else {
+                    heap_buf = vec![0u8; row_bytes];
+                    &mut heap_buf
+                };
+                self.read_ple_span(&seg.weight, start, row_bytes, raw)?;
+                for (out, chunk) in dst.iter_mut().zip(raw.chunks_exact(elem_bytes)) {
+                    *out = decode_float_le(chunk, dtype);
+                }
+                Ok(())
+            }
+            PleRowFormat::Affine {
+                bits,
+                group_size,
+                scale_dtype,
+            } => {
+                let s_meta =
+                    seg.scales
+                        .as_ref()
+                        .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                            name: format!("{}.scales", seg.weight.name),
+                        })?;
+                let b_meta =
+                    seg.biases
+                        .as_ref()
+                        .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                            name: format!("{}.biases", seg.weight.name),
+                        })?;
+                let w_row_bytes = bits.packed_words(seg.row_width) * 4;
+                let m_row_bytes = (seg.row_width / group_size) * scale_dtype.width();
+                let mut w_stack = [0u8; 256];
+                let mut s_stack = [0u8; 64];
+                let mut b_stack = [0u8; 64];
+                let (mut w_heap, mut s_heap, mut b_heap);
+                let w_row: &mut [u8] = if w_row_bytes <= w_stack.len() {
+                    &mut w_stack[..w_row_bytes]
+                } else {
+                    w_heap = vec![0u8; w_row_bytes];
+                    &mut w_heap
+                };
+                let s_row: &mut [u8] = if m_row_bytes <= s_stack.len() {
+                    &mut s_stack[..m_row_bytes]
+                } else {
+                    s_heap = vec![0u8; m_row_bytes];
+                    &mut s_heap
+                };
+                let b_row: &mut [u8] = if m_row_bytes <= b_stack.len() {
+                    &mut b_stack[..m_row_bytes]
+                } else {
+                    b_heap = vec![0u8; m_row_bytes];
+                    &mut b_heap
+                };
+                self.read_ple_span(&seg.weight, local_row * w_row_bytes, w_row_bytes, w_row)?;
+                self.read_ple_span(s_meta, local_row * m_row_bytes, m_row_bytes, s_row)?;
+                self.read_ple_span(b_meta, local_row * m_row_bytes, m_row_bytes, b_row)?;
+                dequantize_affine_row_f32(w_row, s_row, b_row, bits, group_size, scale_dtype, dst)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Safetensors index & Qwen4Weights container
+// ---------------------------------------------------------------------------
+
+/// Opened Qwen4 checkpoint with validated config, safetensors metadata,
+/// zero-copy `MappedShard` handles, and exact GPU-vs-PLE byte accounting.
+#[derive(Debug)]
+pub struct Qwen4Weights {
+    dir: PathBuf,
+    config: Qwen4Config,
+    shard_paths: Vec<PathBuf>,
+    shards: Vec<Arc<MappedShard>>,
+    tensors: BTreeMap<String, TensorMeta>,
+    text_prefix: String,
+    vision_prefix: Option<String>,
+    norm_weight_centering: NormWeightCentering,
+    gpu_weight_bytes: u64,
+    ple_disk_bytes: u64,
+    weight_identity: String,
+}
+
+/// Reusable zero-copy Metal buffer upload context derived from [`Qwen4Weights`].
+///
+/// Maps alignment-eligible non-PLE safetensors shards once via
+/// `Device::buffer_zero_copy_readonly` so native `BF16` and `Q{4,5,6,8}G64`
+/// weights incur zero CPU copies, while `G128` linear layers keep aligned
+/// packed `U32` words zero-copy and expand only small `scales`/`biases`
+/// metadata 2x into `G64` `BF16` buffers. Shards whose GPU weights are
+/// unaligned (e.g., safetensors headers with `data_base % 16 == 8`) or
+/// PLE-dominated skip zero-copy `MTLBuffer` wrapping and read via `F_NOCACHE`
+/// `pread` into aligned `MTLBuffer`s so there is no double-residency.
+pub struct Qwen4UploadContext<'a> {
+    device: &'a Device,
+    weights: &'a Qwen4Weights,
+    shard_buffers: Vec<Option<Buffer>>,
+    nocache_files: Vec<Option<File>>,
+}
+
+impl<'a> Qwen4UploadContext<'a> {
+    /// Wrap alignment-eligible non-PLE safetensors shards as read-only
+    /// zero-copy Metal buffers. Shards dominated by PLE n-gram tables or
+    /// unaligned GPU weight offsets skip zero-copy `MTLBuffer` creation so
+    /// multi-gigabyte PLE tables never enter GPU memory and unaligned shards
+    /// never suffer double-residency.
+    pub fn new(device: &'a Device, weights: &'a Qwen4Weights) -> Self {
+        let shard_count = weights.shards.len();
+        let mut ple_bytes = vec![0u64; shard_count];
+        let mut gpu_aligned_bytes = vec![0u64; shard_count];
+        let mut gpu_unaligned_bytes = vec![0u64; shard_count];
+        let vision_prefix = weights.vision_prefix.as_deref();
+
+        for meta in weights.tensors.values() {
+            if is_pad_tensor_name(&meta.name) || meta.name.starts_with("mtp.") {
+                continue;
+            }
+            let Some(shard_idx) = (meta.shard_index < shard_count).then_some(meta.shard_index)
+            else {
+                continue;
+            };
+            let byte_len = meta.byte_len as u64;
+            if is_ple_ngram_tensor_name(&meta.name) {
+                ple_bytes[shard_idx] = ple_bytes[shard_idx].saturating_add(byte_len);
+                continue;
+            }
+            if vision_prefix.is_some_and(|prefix| meta.name.starts_with(prefix)) {
+                // Vision weights are uploaded via `Qwen4VisionTower::from_weights`.
+                continue;
+            }
+            if meta.name.ends_with(".scales") || meta.name.ends_with(".biases") {
+                if meta.dtype == Dtype::Bf16
+                    && meta
+                        .file_offset
+                        .is_multiple_of(SCALE_BUFFER_ALIGNMENT as u64)
+                {
+                    gpu_aligned_bytes[shard_idx] =
+                        gpu_aligned_bytes[shard_idx].saturating_add(byte_len);
+                } else {
+                    gpu_unaligned_bytes[shard_idx] =
+                        gpu_unaligned_bytes[shard_idx].saturating_add(byte_len);
+                }
+            } else if meta.name.ends_with(".weight") && meta.shape.len() >= 2 {
+                if meta
+                    .file_offset
+                    .is_multiple_of(WEIGHT_BUFFER_ALIGNMENT as u64)
+                {
+                    gpu_aligned_bytes[shard_idx] =
+                        gpu_aligned_bytes[shard_idx].saturating_add(byte_len);
+                } else {
+                    gpu_unaligned_bytes[shard_idx] =
+                        gpu_unaligned_bytes[shard_idx].saturating_add(byte_len);
+                }
+            }
+        }
+
+        let mut shard_buffers = Vec::with_capacity(shard_count);
+        let mut nocache_files = Vec::with_capacity(shard_count);
+        for (idx, shard) in weights.shards.iter().enumerate() {
+            // Only wrap a shard in a zero-copy `MTLBuffer` when the aligned
+            // zero-copyable GPU bytes outweigh the unaligned + PLE bytes in
+            // the same shard. Otherwise copying into aligned `MTLBuffer`s
+            // avoids double-residency and keeps PLE tables out of GPU memory.
+            let shard_name = weights
+                .shard_paths
+                .get(idx)
+                .and_then(|path| path.file_name())
+                .and_then(|name| name.to_str())
+                .unwrap_or("<shard>");
+            let gpu_total_bytes = gpu_aligned_bytes[idx].saturating_add(gpu_unaligned_bytes[idx]);
+            let zero_copy_eligible = gpu_aligned_bytes[idx] > 0
+                && gpu_aligned_bytes[idx]
+                    >= gpu_unaligned_bytes[idx].saturating_add(ple_bytes[idx]);
+            let buf = if zero_copy_eligible {
+                let aligned_len = shard.aligned_mapping_len();
+                if aligned_len == 0 {
+                    eprintln!(
+                        "genie: warning: shard {shard_name} has zero aligned mapping length; skipping zero-copy mmap and falling back to aligned F_NOCACHE loading"
+                    );
+                    None
+                } else {
+                    let mapping = shard.mapping_clone();
+                    match NonNull::new(mapping.as_ptr() as *mut c_void) {
+                        Some(ptr) => {
+                            let slot = Mutex::new(Some(mapping));
+                            match device.buffer_zero_copy_readonly(ptr, aligned_len, move |_, _| {
+                                if let Ok(mut guard) = slot.lock() {
+                                    *guard = None;
+                                }
+                            }) {
+                                Ok(buf) => Some(buf),
+                                Err(err) => {
+                                    eprintln!(
+                                        "genie: warning: shard {shard_name} zero-copy mmap failed ({err}); falling back to aligned F_NOCACHE loading"
+                                    );
+                                    None
+                                }
+                            }
+                        }
+                        None => {
+                            eprintln!(
+                                "genie: warning: shard {shard_name} has null mmap pointer; falling back to aligned F_NOCACHE loading"
+                            );
+                            None
+                        }
+                    }
+                }
+            } else {
+                if gpu_total_bytes > 0 && gpu_unaligned_bytes[idx] > 0 {
+                    eprintln!(
+                        "genie: warning: shard {shard_name} has {} unaligned GPU weight bytes (aligned={}, ple={}); skipping zero-copy mmap and falling back to aligned F_NOCACHE loading",
+                        gpu_unaligned_bytes[idx], gpu_aligned_bytes[idx], ple_bytes[idx]
+                    );
+                }
+                None
+            };
+            let nocache = if buf.is_none() {
+                weights
+                    .shard_paths
+                    .get(idx)
+                    .and_then(|path| open_nocache_readonly(path).ok())
+            } else {
+                None
+            };
+            shard_buffers.push(buf);
+            nocache_files.push(nocache);
+        }
+        Self {
+            device,
+            weights,
+            shard_buffers,
+            nocache_files,
+        }
+    }
+
+    /// Whether shard `shard_index` is backed by a zero-copy read-only Metal buffer.
+    pub fn is_shard_zero_copy(&self, shard_index: usize) -> bool {
+        self.shard_buffers
+            .get(shard_index)
+            .is_some_and(Option::is_some)
+    }
+
+    /// Read raw tensor bytes, using the `F_NOCACHE` file handle on non-zero-copy
+    /// shards so copied unaligned shards do not pollute the OS page cache.
+    pub fn read_tensor_bytes<'b>(
+        &'b self,
+        meta: &TensorMeta,
+    ) -> Result<Cow<'b, [u8]>, Qwen4WeightError> {
+        #[cfg(unix)]
+        if let Some(Some(file)) = self.nocache_files.get(meta.shard_index) {
+            use std::os::unix::fs::FileExt;
+            let mut buf = vec![0u8; meta.byte_len];
+            file.read_exact_at(&mut buf, meta.file_offset)
+                .map_err(|source| Qwen4WeightError::Io {
+                    path: self
+                        .weights
+                        .shard_paths
+                        .get(meta.shard_index)
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| meta.name.clone()),
+                    source,
+                })?;
+            return Ok(Cow::Owned(buf));
+        }
+        Ok(Cow::Borrowed(self.weights.read_tensor_bytes(meta)?))
+    }
+
+    /// Return a zero-copy GPU buffer view over `meta` when its shard is
+    /// zero-copy mapped and `meta.file_offset` satisfies `alignment`, or fall
+    /// back to copying its bytes into a fresh aligned Metal buffer.
+    pub fn upload_raw(
+        &self,
+        meta: &TensorMeta,
+        alignment: usize,
+    ) -> Result<Buffer, Qwen4WeightError> {
+        if meta.byte_len > 0 {
+            if let Ok(offset) = usize::try_from(meta.file_offset) {
+                if alignment == 0 || offset.is_multiple_of(alignment) {
+                    if let Some(Some(parent)) = self.shard_buffers.get(meta.shard_index) {
+                        return Ok(self.device.buffer_view(parent, offset, meta.byte_len)?);
+                    }
+                }
+            }
+        }
+        let raw = self.read_tensor_bytes(meta)?;
+        Ok(self.device.buffer_from_bytes(&raw)?)
+    }
+
+    /// Upload a resolved 2D linear weight onto Metal, applying loader-side
+    /// `G128 -> G64` 2x metadata expansion and `F32`/`F16` -> `BF16` casting
+    /// automatically when required.
+    pub fn upload_linear(
+        &self,
+        spec: &LinearTensorSpec,
+    ) -> Result<GpuLinearWeight, Qwen4WeightError> {
+        match spec.format {
+            LinearFormat::Bf16 => {
+                let weight = self.upload_raw(&spec.weight, WEIGHT_BUFFER_ALIGNMENT)?;
+                Ok(GpuLinearWeight::Bf16 {
+                    out_features: spec.out_features,
+                    in_features: spec.in_features,
+                    weight,
+                })
+            }
+            LinearFormat::Affine {
+                bits,
+                group_size,
+                scale_dtype,
+            } => {
+                let s_meta =
+                    spec.scales
+                        .as_ref()
+                        .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                            name: format!("{}.scales", spec.module_key),
+                        })?;
+                let b_meta =
+                    spec.biases
+                        .as_ref()
+                        .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                            name: format!("{}.biases", spec.module_key),
+                        })?;
+                // Packed `U32` words are byte-identical between G64 and G128.
+                let weight = self.upload_raw(&spec.weight, WEIGHT_BUFFER_ALIGNMENT)?;
+                match group_size {
+                    QUANT_GROUP_64 => {
+                        let (scales, biases) = if scale_dtype == Dtype::Bf16 {
+                            (
+                                self.upload_raw(s_meta, SCALE_BUFFER_ALIGNMENT)?,
+                                self.upload_raw(b_meta, SCALE_BUFFER_ALIGNMENT)?,
+                            )
+                        } else {
+                            let s_raw = self.read_tensor_bytes(s_meta)?;
+                            let b_raw = self.read_tensor_bytes(b_meta)?;
+                            let s_bf16 =
+                                cast_metadata_to_bf16(&s_raw, scale_dtype, s_meta.elements())?;
+                            let b_bf16 =
+                                cast_metadata_to_bf16(&b_raw, scale_dtype, b_meta.elements())?;
+                            (
+                                self.device.buffer_from_bytes(&s_bf16)?,
+                                self.device.buffer_from_bytes(&b_bf16)?,
+                            )
+                        };
+                        Ok(GpuLinearWeight::AffineG64(GpuAffineWeight {
+                            bits,
+                            group_size: QUANT_GROUP_64,
+                            out_features: spec.out_features,
+                            in_features: spec.in_features,
+                            weight,
+                            scales,
+                            biases,
+                            expanded_from_g128: false,
+                        }))
+                    }
+                    QUANT_GROUP_128 => {
+                        let groups_128 = spec.in_features / QUANT_GROUP_128;
+                        let s_raw = self.read_tensor_bytes(s_meta)?;
+                        let b_raw = self.read_tensor_bytes(b_meta)?;
+                        let s_exp = expand_g128_metadata_to_g64_bf16(
+                            &s_raw,
+                            scale_dtype,
+                            spec.out_features,
+                            groups_128,
+                        )?;
+                        let b_exp = expand_g128_metadata_to_g64_bf16(
+                            &b_raw,
+                            scale_dtype,
+                            spec.out_features,
+                            groups_128,
+                        )?;
+                        Ok(GpuLinearWeight::AffineG64(GpuAffineWeight {
+                            bits,
+                            group_size: QUANT_GROUP_64,
+                            out_features: spec.out_features,
+                            in_features: spec.in_features,
+                            weight,
+                            scales: self.device.buffer_from_bytes(&s_exp)?,
+                            biases: self.device.buffer_from_bytes(&b_exp)?,
+                            expanded_from_g128: true,
+                        }))
+                    }
+                    other => Err(Qwen4WeightError::UnsupportedQuant {
+                        name: spec.module_key.clone(),
+                        reason: format!(
+                            "GPU linear kernels support group_size 64 or 128 (expanded to 64), got {other}"
+                        ),
+                    }),
+                }
+            }
+        }
+    }
+}
+
+impl Qwen4Weights {
+    /// Open a Qwen4 checkpoint directory, validate `config.json` and all
+    /// safetensors headers, and memory-map shards lazily (`MAP_PRIVATE`).
+    pub fn open(dir: &Path) -> Result<Self, Qwen4WeightError> {
+        let config = Qwen4Config::from_dir(dir)?;
+        let shard_names = discover_shards(dir)?;
+
+        let mut shard_paths = Vec::with_capacity(shard_names.len());
+        let mut shards = Vec::with_capacity(shard_names.len());
+        let mut tensors = BTreeMap::new();
+
+        let mut identity_hasher = Sha256::new();
+        identity_hasher.update(WEIGHT_IDENTITY_VERSION.as_bytes());
+        let cfg_bytes =
+            fs::read(dir.join("config.json")).map_err(|source| Qwen4WeightError::Io {
+                path: dir.join("config.json").display().to_string(),
+                source,
+            })?;
+        identity_hasher.update((cfg_bytes.len() as u64).to_le_bytes());
+        identity_hasher.update(&cfg_bytes);
+
+        for (shard_index, shard_rel) in shard_names.iter().enumerate() {
+            let shard_path = dir.join(shard_rel);
+            let (header_bytes, entries) = parse_safetensors_header(&shard_path, shard_index)?;
+            identity_hasher.update((shard_rel.len() as u64).to_le_bytes());
+            identity_hasher.update(shard_rel.as_bytes());
+            identity_hasher.update((header_bytes.len() as u64).to_le_bytes());
+            identity_hasher.update(&header_bytes);
+
+            let mapped = MappedShard::open(&shard_path).map_err(|source| Qwen4WeightError::Io {
+                path: shard_path.display().to_string(),
+                source,
+            })?;
+            let mapped_len = mapped.len() as u64;
+            for meta in entries {
+                let end = meta
+                    .file_offset
+                    .checked_add(meta.byte_len as u64)
+                    .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                        path: shard_path.display().to_string(),
+                        reason: format!("tensor '{}' offset overflow", meta.name),
+                    })?;
+                if end > mapped_len {
+                    return Err(Qwen4WeightError::InvalidFile {
+                        path: shard_path.display().to_string(),
+                        reason: format!(
+                            "tensor '{}' end offset {end} exceeds shard size {mapped_len}",
+                            meta.name
+                        ),
+                    });
+                }
+                tensors.insert(meta.name.clone(), meta);
+            }
+            shard_paths.push(shard_path);
+            shards.push(Arc::new(mapped));
+        }
+
+        let text_prefix = detect_text_prefix(&tensors);
+        let vision_prefix = detect_vision_prefix(&tensors);
+        let norm_weight_centering = detect_norm_weight_centering(&tensors);
+
+        let mut gpu_weight_bytes = 0u64;
+        let mut ple_disk_bytes = 0u64;
+        for meta in tensors.values() {
+            if is_pad_tensor_name(&meta.name) || meta.name.starts_with("mtp.") {
+                continue;
+            }
+            if is_ple_ngram_tensor_name(&meta.name) {
+                ple_disk_bytes = ple_disk_bytes.saturating_add(meta.byte_len as u64);
+            } else {
+                gpu_weight_bytes = gpu_weight_bytes.saturating_add(meta.byte_len as u64);
+            }
+        }
+
+        let digest = identity_hasher.finalize();
+        let weight_identity = hex_lower(&digest);
+
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            config,
+            shard_paths,
+            shards,
+            tensors,
+            text_prefix,
+            vision_prefix,
+            norm_weight_centering,
+            gpu_weight_bytes,
+            ple_disk_bytes,
+            weight_identity,
+        })
+    }
+
+    /// Checkpoint directory path.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Parsed and validated [`Qwen4Config`].
+    pub fn config(&self) -> &Qwen4Config {
+        &self.config
+    }
+
+    /// Detected text backbone key prefix (e.g. `"model.language_model."`,
+    /// `"language_model.model."`, or `"model."`).
+    pub fn text_prefix(&self) -> &str {
+        &self.text_prefix
+    }
+
+    /// Detected vision tower key prefix (e.g. `"model.visual."`, `"visual."`, or `"vision_tower."`).
+    pub fn vision_prefix(&self) -> Option<&str> {
+        self.vision_prefix.as_deref()
+    }
+
+    /// Storage convention for the 8 Qwen4 RMSNorm families
+    /// (`hc_norm`, `ple.norm_{key,query,conv}`, `self_attn.{q,k}_norm`,
+    /// `self_attn.indexer.{q,k}_layernorm`).
+    ///
+    /// Mirrors upstream `mlx-lm` (`qwen4_exp/checkpoint.py`): only Hugging Face
+    /// (`model.language_model.*`) and `mlx-vlm` flat-layout checkpoints
+    /// (`language_model.*` containing `.ngram_embedding.shards.`) store
+    /// zero-centered weights ([`NormWeightCentering::ZeroCentered`], requiring
+    /// `+1.0` folding); converted MLX checkpoints (`model.*` with per-head
+    /// n-gram tables, or any other layout) already hold `1 + w`
+    /// ([`NormWeightCentering::OneCentered`]).
+    /// GDN `linear_attn.norm.weight` is always one-centered (`w`, not `1 + w`).
+    pub const fn norm_weight_centering(&self) -> NormWeightCentering {
+        self.norm_weight_centering
+    }
+
+    /// Sample representative folded RMSNorm tensors across multiple layers
+    /// (explicitly excluding GDN `linear_attn.norm.weight`, which is always
+    /// one-centered) and return a load-time sanity warning if their aggregate
+    /// mean contradicts [`Self::norm_weight_centering`].
+    pub fn norm_weight_centering_warning(&self) -> Option<String> {
+        let mut suffixes = Vec::new();
+        let num_layers = self.config.text.num_hidden_layers;
+        if num_layers > 0 {
+            let mut layer_indices = vec![
+                0,
+                num_layers / 4,
+                num_layers / 2,
+                (3 * num_layers) / 4,
+                num_layers - 1,
+            ];
+            layer_indices.sort_unstable();
+            layer_indices.dedup();
+            for layer_idx in layer_indices {
+                suffixes.push(format!(
+                    "layers.{layer_idx}.attn_hyper_connection.hc_norm.weight"
+                ));
+                suffixes.push(format!(
+                    "layers.{layer_idx}.mlp_hyper_connection.hc_norm.weight"
+                ));
+                if self.config.text.layer_types.get(layer_idx)
+                    == Some(&Qwen4LayerType::QwenSparseAttention)
+                {
+                    suffixes.push(format!("layers.{layer_idx}.self_attn.q_norm.weight"));
+                    suffixes.push(format!("layers.{layer_idx}.self_attn.k_norm.weight"));
+                }
+            }
+        }
+        suffixes.push("hyper_connection_mixer.hc_norm.weight".to_string());
+
+        let mut sample_means = Vec::new();
+        for suffix in &suffixes {
+            if let Some(meta) = self.resolve_text_tensor(suffix) {
+                if let Ok(values) = self.read_tensor_f32(meta) {
+                    if !values.is_empty() {
+                        let mean = (values.iter().map(|&v| f64::from(v)).sum::<f64>()
+                            / (values.len() as f64)) as f32;
+                        sample_means.push(mean);
+                    }
+                }
+            }
+        }
+
+        blocks::norm_weight_centering_warning("qwen4", self.norm_weight_centering, &sample_means)
+    }
+
+    /// Resident GPU weight byte budget (explicitly excludes mmap-backed PLE
+    /// n-gram tables, padding tensors, and Phase-2 `mtp.*` tensors).
+    pub const fn gpu_weight_bytes(&self) -> u64 {
+        self.gpu_weight_bytes
+    }
+
+    /// Total on-disk bytes of offloaded mmap-backed PLE n-gram tables.
+    pub const fn ple_disk_bytes(&self) -> u64 {
+        self.ple_disk_bytes
+    }
+
+    /// Deterministic SHA-256 identity derived from `config.json` and safetensors headers.
+    pub fn weight_identity(&self) -> &str {
+        &self.weight_identity
+    }
+
+    /// Number of safetensors shards backing this checkpoint.
+    pub fn shard_count(&self) -> usize {
+        self.shard_paths.len()
+    }
+
+    /// Borrow all parsed tensor metadata entries.
+    pub fn tensors(&self) -> &BTreeMap<String, TensorMeta> {
+        &self.tensors
+    }
+
+    /// Create a zero-copy GPU upload context bound to `device`.
+    pub fn upload_context<'a>(&'a self, device: &'a Device) -> Qwen4UploadContext<'a> {
+        Qwen4UploadContext::new(device, self)
+    }
+
+    /// Resolve a text-backbone tensor by relative suffix (e.g.
+    /// `"embed_tokens.weight"` or `"layers.0.linear_attn.conv1d.weight"`).
+    pub fn resolve_text_tensor(&self, suffix: &str) -> Option<&TensorMeta> {
+        let primary = format!("{}{suffix}", self.text_prefix);
+        if let Some(meta) = self.tensors.get(&primary) {
+            return Some(meta);
+        }
+        for prefix in [
+            "model.language_model.",
+            "language_model.model.",
+            "model.",
+            "language_model.",
+            "",
+        ] {
+            let key = format!("{prefix}{suffix}");
+            if let Some(meta) = self.tensors.get(&key) {
+                return Some(meta);
+            }
+        }
+        None
+    }
+
+    /// Resolve `lm_head` across `"lm_head.*"`, `"language_model.lm_head.*"`,
+    /// and `"model.lm_head.*"`.
+    pub fn resolve_lm_head_linear(&self) -> Result<LinearTensorSpec, Qwen4WeightError> {
+        let out = self.config.text.vocab_size;
+        let inp = self.config.text.hidden_size;
+        for base in ["lm_head", "language_model.lm_head", "model.lm_head"] {
+            if self.tensors.contains_key(&format!("{base}.weight")) {
+                return self.resolve_linear_exact(base, out, inp, false);
+            }
+        }
+        if self.config.tie_word_embeddings {
+            return self.resolve_text_linear("embed_tokens", out, inp);
+        }
+        Err(Qwen4WeightError::MissingTensor {
+            name: "lm_head.weight".to_owned(),
+        })
+    }
+
+    /// Resolve a vision tensor by relative suffix (e.g. `"patch_embed.proj.weight"`).
+    pub fn resolve_vision_tensor(&self, suffix: &str) -> Option<&TensorMeta> {
+        if let Some(prefix) = &self.vision_prefix {
+            let primary = format!("{prefix}{suffix}");
+            if let Some(meta) = self.tensors.get(&primary) {
+                return Some(meta);
+            }
+        }
+        for prefix in VISION_TENSOR_PREFIXES {
+            let key = format!("{prefix}{suffix}");
+            if let Some(meta) = self.tensors.get(&key) {
+                return Some(meta);
+            }
+        }
+        None
+    }
+
+    /// Zero-copy read-only byte slice of `meta` directly from its `MappedShard`.
+    pub fn read_tensor_bytes(&self, meta: &TensorMeta) -> Result<&[u8], Qwen4WeightError> {
+        slice_tensor(&self.shards, meta)
+    }
+
+    /// Decode a `BF16`, `F16`, or `F32` tensor into `Vec<f32>`.
+    pub fn read_tensor_f32(&self, meta: &TensorMeta) -> Result<Vec<f32>, Qwen4WeightError> {
+        if !meta.dtype.is_float() {
+            return Err(Qwen4WeightError::DtypeMismatch {
+                name: meta.name.clone(),
+                expected: "BF16, F16, or F32".to_owned(),
+                actual: meta.dtype,
+            });
+        }
+        let raw = self.read_tensor_bytes(meta)?;
+        let width = meta.dtype.width();
+        let mut out = Vec::with_capacity(meta.elements());
+        for chunk in raw.chunks_exact(width) {
+            out.push(decode_float_le(chunk, meta.dtype));
+        }
+        Ok(out)
+    }
+
+    /// Decode an `I64` or `I32` tensor into `Vec<i64>` (used for optional PLE metadata).
+    pub fn read_tensor_i64(&self, meta: &TensorMeta) -> Result<Vec<i64>, Qwen4WeightError> {
+        let raw = self.read_tensor_bytes(meta)?;
+        match meta.dtype {
+            Dtype::I64 => Ok(raw
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&c| i64::from_le_bytes(c))
+                .collect()),
+            Dtype::I32 => Ok(raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| i64::from(i32::from_le_bytes(c)))
+                .collect()),
+            other => Err(Qwen4WeightError::DtypeMismatch {
+                name: meta.name.clone(),
+                expected: "I64 or I32".to_owned(),
+                actual: other,
+            }),
+        }
+    }
+
+    /// Resolve a 2D linear module under the text backbone (e.g.
+    /// `"layers.0.self_attn.q_proj"`).
+    pub fn resolve_text_linear(
+        &self,
+        module_suffix: &str,
+        expected_out: usize,
+        expected_in: usize,
+    ) -> Result<LinearTensorSpec, Qwen4WeightError> {
+        let weight = self
+            .resolve_text_tensor(&format!("{module_suffix}.weight"))
+            .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                name: format!("{}{module_suffix}.weight", self.text_prefix),
+            })?;
+        let base = weight
+            .name
+            .strip_suffix(".weight")
+            .unwrap_or(&weight.name)
+            .to_owned();
+        self.resolve_linear_exact(&base, expected_out, expected_in, false)
+    }
+
+    /// Materialize CPU bytes for a 2D linear weight normalized to `BF16` or
+    /// `Q{4,5,6,8}G64` (`BF16` scales/biases), expanding `G128 -> G64` when needed.
+    pub fn load_linear_g64_bytes(
+        &self,
+        spec: &LinearTensorSpec,
+    ) -> Result<LoadedLinearBytes, Qwen4WeightError> {
+        match spec.format {
+            LinearFormat::Bf16 => Ok(LoadedLinearBytes::Bf16 {
+                weight: self.read_tensor_bytes(&spec.weight)?.to_vec(),
+            }),
+            LinearFormat::Affine {
+                bits,
+                group_size,
+                scale_dtype,
+            } => {
+                let s_meta =
+                    spec.scales
+                        .as_ref()
+                        .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                            name: format!("{}.scales", spec.module_key),
+                        })?;
+                let b_meta =
+                    spec.biases
+                        .as_ref()
+                        .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                            name: format!("{}.biases", spec.module_key),
+                        })?;
+                let weight = self.read_tensor_bytes(&spec.weight)?.to_vec();
+                let s_raw = self.read_tensor_bytes(s_meta)?;
+                let b_raw = self.read_tensor_bytes(b_meta)?;
+                match group_size {
+                    QUANT_GROUP_64 => Ok(LoadedLinearBytes::AffineG64 {
+                        bits,
+                        weight,
+                        scales_bf16: cast_metadata_to_bf16(s_raw, scale_dtype, s_meta.elements())?,
+                        biases_bf16: cast_metadata_to_bf16(b_raw, scale_dtype, b_meta.elements())?,
+                        expanded_from_g128: false,
+                    }),
+                    QUANT_GROUP_128 => {
+                        let groups_128 = spec.in_features / QUANT_GROUP_128;
+                        Ok(LoadedLinearBytes::AffineG64 {
+                            bits,
+                            weight,
+                            scales_bf16: expand_g128_metadata_to_g64_bf16(
+                                s_raw,
+                                scale_dtype,
+                                spec.out_features,
+                                groups_128,
+                            )?,
+                            biases_bf16: expand_g128_metadata_to_g64_bf16(
+                                b_raw,
+                                scale_dtype,
+                                spec.out_features,
+                                groups_128,
+                            )?,
+                            expanded_from_g128: true,
+                        })
+                    }
+                    other => Err(Qwen4WeightError::UnsupportedQuant {
+                        name: spec.module_key.clone(),
+                        reason: format!(
+                            "linear G64 loader supports group_size 64 or 128, got {other}"
+                        ),
+                    }),
+                }
+            }
+        }
+    }
+
+    /// Materialize CPU bytes for a 3D stacked linear weight normalized to
+    /// `BF16` or `Q{4,5,6,8}G64` (`BF16` scales/biases), expanding `G128 -> G64`.
+    pub fn load_stacked_linear_g64_bytes(
+        &self,
+        spec: &StackedLinearSpec,
+    ) -> Result<LoadedLinearBytes, Qwen4WeightError> {
+        match spec.format {
+            LinearFormat::Bf16 => Ok(LoadedLinearBytes::Bf16 {
+                weight: self.read_tensor_bytes(&spec.weight)?.to_vec(),
+            }),
+            LinearFormat::Affine {
+                bits,
+                group_size,
+                scale_dtype,
+            } => {
+                let s_meta =
+                    spec.scales
+                        .as_ref()
+                        .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                            name: format!("{}.scales", spec.module_key),
+                        })?;
+                let b_meta =
+                    spec.biases
+                        .as_ref()
+                        .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                            name: format!("{}.biases", spec.module_key),
+                        })?;
+                let weight = self.read_tensor_bytes(&spec.weight)?.to_vec();
+                let s_raw = self.read_tensor_bytes(s_meta)?;
+                let b_raw = self.read_tensor_bytes(b_meta)?;
+                let total_rows = spec.num_experts * spec.out_features;
+                match group_size {
+                    QUANT_GROUP_64 => Ok(LoadedLinearBytes::AffineG64 {
+                        bits,
+                        weight,
+                        scales_bf16: cast_metadata_to_bf16(s_raw, scale_dtype, s_meta.elements())?,
+                        biases_bf16: cast_metadata_to_bf16(b_raw, scale_dtype, b_meta.elements())?,
+                        expanded_from_g128: false,
+                    }),
+                    QUANT_GROUP_128 => {
+                        let groups_128 = spec.in_features / QUANT_GROUP_128;
+                        Ok(LoadedLinearBytes::AffineG64 {
+                            bits,
+                            weight,
+                            scales_bf16: expand_g128_metadata_to_g64_bf16(
+                                s_raw,
+                                scale_dtype,
+                                total_rows,
+                                groups_128,
+                            )?,
+                            biases_bf16: expand_g128_metadata_to_g64_bf16(
+                                b_raw,
+                                scale_dtype,
+                                total_rows,
+                                groups_128,
+                            )?,
+                            expanded_from_g128: true,
+                        })
+                    }
+                    other => Err(Qwen4WeightError::UnsupportedQuant {
+                        name: spec.module_key.clone(),
+                        reason: format!(
+                            "stacked MoE G64 loader supports group_size 64 or 128, got {other}"
+                        ),
+                    }),
+                }
+            }
+        }
+    }
+
+    /// Split a fused `[E, 2 * I, H]` `experts.gate_up_proj` stacked tensor into
+    /// separate `[E, I, H]` `gate` and `up` `LoadedLinearBytes` (applying
+    /// `G128 -> G64` expansion when needed).
+    pub fn split_fused_gate_up_g64_bytes(
+        &self,
+        spec: &StackedLinearSpec,
+    ) -> Result<(LoadedLinearBytes, LoadedLinearBytes), Qwen4WeightError> {
+        if !spec.out_features.is_multiple_of(2) {
+            return Err(Qwen4WeightError::ShapeMismatch {
+                name: spec.module_key.clone(),
+                expected: "even fused gate_up out_features".to_owned(),
+                actual: vec![spec.num_experts, spec.out_features, spec.in_features],
+            });
+        }
+        let half_out = spec.out_features / 2;
+        let combined = self.load_stacked_linear_g64_bytes(spec)?;
+        match combined {
+            LoadedLinearBytes::Bf16 { weight } => {
+                let row_bytes = spec.in_features * 2;
+                let half_bytes = half_out * row_bytes;
+                let expert_bytes = 2 * half_bytes;
+                let mut gate = Vec::with_capacity(spec.num_experts * half_bytes);
+                let mut up = Vec::with_capacity(spec.num_experts * half_bytes);
+                for e in 0..spec.num_experts {
+                    let base = e * expert_bytes;
+                    gate.extend_from_slice(&weight[base..base + half_bytes]);
+                    up.extend_from_slice(&weight[base + half_bytes..base + expert_bytes]);
+                }
+                Ok((
+                    LoadedLinearBytes::Bf16 { weight: gate },
+                    LoadedLinearBytes::Bf16 { weight: up },
+                ))
+            }
+            LoadedLinearBytes::AffineG64 {
+                bits,
+                weight,
+                scales_bf16,
+                biases_bf16,
+                expanded_from_g128,
+            } => {
+                let w_row_bytes = bits.packed_words(spec.in_features) * 4;
+                let w_half_bytes = half_out * w_row_bytes;
+                let w_expert_bytes = 2 * w_half_bytes;
+                let m_row_bytes = (spec.in_features / QUANT_GROUP_64) * 2;
+                let m_half_bytes = half_out * m_row_bytes;
+                let m_expert_bytes = 2 * m_half_bytes;
+
+                let mut g_w = Vec::with_capacity(spec.num_experts * w_half_bytes);
+                let mut u_w = Vec::with_capacity(spec.num_experts * w_half_bytes);
+                let mut g_s = Vec::with_capacity(spec.num_experts * m_half_bytes);
+                let mut u_s = Vec::with_capacity(spec.num_experts * m_half_bytes);
+                let mut g_b = Vec::with_capacity(spec.num_experts * m_half_bytes);
+                let mut u_b = Vec::with_capacity(spec.num_experts * m_half_bytes);
+
+                for e in 0..spec.num_experts {
+                    let wb = e * w_expert_bytes;
+                    g_w.extend_from_slice(&weight[wb..wb + w_half_bytes]);
+                    u_w.extend_from_slice(&weight[wb + w_half_bytes..wb + w_expert_bytes]);
+
+                    let mb = e * m_expert_bytes;
+                    g_s.extend_from_slice(&scales_bf16[mb..mb + m_half_bytes]);
+                    u_s.extend_from_slice(&scales_bf16[mb + m_half_bytes..mb + m_expert_bytes]);
+                    g_b.extend_from_slice(&biases_bf16[mb..mb + m_half_bytes]);
+                    u_b.extend_from_slice(&biases_bf16[mb + m_half_bytes..mb + m_expert_bytes]);
+                }
+
+                Ok((
+                    LoadedLinearBytes::AffineG64 {
+                        bits,
+                        weight: g_w,
+                        scales_bf16: g_s,
+                        biases_bf16: g_b,
+                        expanded_from_g128,
+                    },
+                    LoadedLinearBytes::AffineG64 {
+                        bits,
+                        weight: u_w,
+                        scales_bf16: u_s,
+                        biases_bf16: u_b,
+                        expanded_from_g128,
+                    },
+                ))
+            }
+        }
+    }
+
+    /// Resolve a decoder layer's `attn_hyper_connection` or `mlp_hyper_connection`
+    /// supporting both folded (`[hc_lowrank + hc_count, hc*H]`) and separate
+    /// (`[hc_lowrank, hc*H]` + `block_inject_weight [hc_count, hc*H]`) layouts.
+    pub fn resolve_hc_layer(
+        &self,
+        layer_idx: usize,
+        kind: HcSlotKind,
+    ) -> Result<HcLayerSpec, Qwen4WeightError> {
+        let base_suffix = format!("layers.{layer_idx}.{}", kind.field_name());
+        let hc_hidden = self.config.text.hc_hidden_size();
+        let hc_lowrank = self.config.text.hc_lowrank;
+        let hc_count = self.config.text.hc_count;
+
+        let hc_norm = self
+            .resolve_text_tensor(&format!("{base_suffix}.hc_norm.weight"))
+            .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                name: format!("{}{base_suffix}.hc_norm.weight", self.text_prefix),
+            })?
+            .clone();
+        if hc_norm.shape != [hc_hidden] {
+            return Err(Qwen4WeightError::ShapeMismatch {
+                name: hc_norm.name,
+                expected: format!("[{hc_hidden}]"),
+                actual: hc_norm.shape,
+            });
+        }
+        let input_mix_up = self.resolve_text_linear(
+            &format!("{base_suffix}.input_mix_weight_up"),
+            hc_hidden,
+            hc_lowrank,
+        )?;
+
+        let down_weight = self
+            .resolve_text_tensor(&format!("{base_suffix}.input_mix_weight_down.weight"))
+            .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                name: format!(
+                    "{}{base_suffix}.input_mix_weight_down.weight",
+                    self.text_prefix
+                ),
+            })?;
+        let down_base = down_weight
+            .name
+            .strip_suffix(".weight")
+            .unwrap_or(&down_weight.name)
+            .to_owned();
+        if down_weight.shape.len() != 2 {
+            return Err(Qwen4WeightError::ShapeMismatch {
+                name: down_weight.name.clone(),
+                expected: format!(
+                    "[{hc_lowrank}, {hc_hidden}] or [{}, {hc_hidden}]",
+                    hc_lowrank + hc_count
+                ),
+                actual: down_weight.shape.clone(),
+            });
+        }
+
+        let down_rows = down_weight.shape[0];
+        let down_and_inject = if down_rows == hc_lowrank + hc_count {
+            let folded =
+                self.resolve_linear_exact(&down_base, hc_lowrank + hc_count, hc_hidden, false)?;
+            HcProjectionLayout::Folded {
+                down_and_inject: Box::new(folded),
+            }
+        } else if down_rows == hc_lowrank {
+            let down = self.resolve_linear_exact(&down_base, hc_lowrank, hc_hidden, false)?;
+            let inject = self.resolve_text_linear(
+                &format!("{base_suffix}.block_inject_weight"),
+                hc_count,
+                hc_hidden,
+            )?;
+            HcProjectionLayout::Separate {
+                down: Box::new(down),
+                inject: Box::new(inject),
+            }
+        } else {
+            return Err(Qwen4WeightError::ShapeMismatch {
+                name: down_weight.name.clone(),
+                expected: format!(
+                    "[{hc_lowrank}, {hc_hidden}] (separate) or [{}, {hc_hidden}] (folded)",
+                    hc_lowrank + hc_count
+                ),
+                actual: down_weight.shape.clone(),
+            });
+        };
+
+        Ok(HcLayerSpec {
+            hc_norm,
+            input_mix_up,
+            down_and_inject,
+        })
+    }
+
+    /// Resolve the final `hyper_connection_mixer` before `lm_head`.
+    pub fn resolve_final_hc(&self) -> Result<HcLayerSpec, Qwen4WeightError> {
+        let base_suffix = "hyper_connection_mixer";
+        let hc_hidden = self.config.text.hc_hidden_size();
+        let hc_lowrank = self.config.text.hc_lowrank;
+        let hc_norm = self
+            .resolve_text_tensor(&format!("{base_suffix}.hc_norm.weight"))
+            .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                name: format!("{}{base_suffix}.hc_norm.weight", self.text_prefix),
+            })?
+            .clone();
+        if hc_norm.shape != [hc_hidden] {
+            return Err(Qwen4WeightError::ShapeMismatch {
+                name: hc_norm.name,
+                expected: format!("[{hc_hidden}]"),
+                actual: hc_norm.shape,
+            });
+        }
+        let input_mix_up = self.resolve_text_linear(
+            &format!("{base_suffix}.input_mix_weight_up"),
+            hc_hidden,
+            hc_lowrank,
+        )?;
+        let down = self.resolve_text_linear(
+            &format!("{base_suffix}.input_mix_weight_down"),
+            hc_lowrank,
+            hc_hidden,
+        )?;
+        Ok(HcLayerSpec {
+            hc_norm,
+            input_mix_up,
+            down_and_inject: HcProjectionLayout::MixOnly {
+                down: Box::new(down),
+            },
+        })
+    }
+
+    /// Resolve routed MoE experts for decoder layer `layer_idx` across
+    /// `switch_mlp`, fused `experts.gate_up_proj`, and per-expert layouts.
+    pub fn resolve_moe_experts(
+        &self,
+        layer_idx: usize,
+    ) -> Result<MoeExpertLayout, Qwen4WeightError> {
+        let e = self.config.text.num_experts;
+        let h = self.config.text.hidden_size;
+        let inter = self.config.text.moe_intermediate_size;
+        let mlp_prefix = format!("layers.{layer_idx}.mlp");
+
+        // 1. Stacked `switch_mlp.{gate_proj,up_proj,down_proj}`
+        if self
+            .resolve_text_tensor(&format!("{mlp_prefix}.switch_mlp.gate_proj.weight"))
+            .is_some()
+        {
+            let gate = self.resolve_stacked_text_linear(
+                &format!("{mlp_prefix}.switch_mlp.gate_proj"),
+                e,
+                inter,
+                h,
+            )?;
+            let up = self.resolve_stacked_text_linear(
+                &format!("{mlp_prefix}.switch_mlp.up_proj"),
+                e,
+                inter,
+                h,
+            )?;
+            let down = self.resolve_stacked_text_linear(
+                &format!("{mlp_prefix}.switch_mlp.down_proj"),
+                e,
+                h,
+                inter,
+            )?;
+            return Ok(MoeExpertLayout::SwitchMlp {
+                gate: Box::new(gate),
+                up: Box::new(up),
+                down: Box::new(down),
+            });
+        }
+
+        // 2. Raw HF fused `experts.gate_up_proj` + `experts.down_proj`
+        if self
+            .resolve_text_tensor(&format!("{mlp_prefix}.experts.gate_up_proj.weight"))
+            .is_some()
+            || self
+                .resolve_text_tensor(&format!("{mlp_prefix}.experts.gate_up_proj"))
+                .is_some()
+        {
+            let gate_up = self.resolve_stacked_fused_expert(
+                &format!("{mlp_prefix}.experts.gate_up_proj"),
+                e,
+                2 * inter,
+                h,
+            )?;
+            let down = self.resolve_stacked_fused_expert(
+                &format!("{mlp_prefix}.experts.down_proj"),
+                e,
+                h,
+                inter,
+            )?;
+            return Ok(MoeExpertLayout::FusedGateUp {
+                gate_up: Box::new(gate_up),
+                down: Box::new(down),
+            });
+        }
+
+        // 3. Per-expert `experts.{0..E-1}.{gate_proj,up_proj,down_proj}`
+        if self
+            .resolve_text_tensor(&format!("{mlp_prefix}.experts.0.gate_proj.weight"))
+            .is_some()
+        {
+            let mut gate = Vec::with_capacity(e);
+            let mut up = Vec::with_capacity(e);
+            let mut down = Vec::with_capacity(e);
+            for expert_idx in 0..e {
+                gate.push(self.resolve_text_linear(
+                    &format!("{mlp_prefix}.experts.{expert_idx}.gate_proj"),
+                    inter,
+                    h,
+                )?);
+                up.push(self.resolve_text_linear(
+                    &format!("{mlp_prefix}.experts.{expert_idx}.up_proj"),
+                    inter,
+                    h,
+                )?);
+                down.push(self.resolve_text_linear(
+                    &format!("{mlp_prefix}.experts.{expert_idx}.down_proj"),
+                    h,
+                    inter,
+                )?);
+            }
+            return Ok(MoeExpertLayout::PerExpert { gate, up, down });
+        }
+
+        Err(Qwen4WeightError::MissingTensor {
+            name: format!(
+                "{}{mlp_prefix}.switch_mlp.gate_proj.weight (or experts.gate_up_proj / experts.0.gate_proj.weight)",
+                self.text_prefix
+            ),
+        })
+    }
+
+    /// Open the lazy mmap-backed PLE n-gram table for 0-indexed `layer_idx`.
+    ///
+    /// Supports:
+    /// - `ngram_embedding.shards.{0..N-1}` or `ngram_embedding.shard_{0..N-1}`
+    /// - `ngram_embedding.{0..H-1}` (per-head)
+    /// - `ngram_embedding.weight` (single flat)
+    ///
+    /// Supported dtypes: `BF16`, `F16`, `F32`, or affine `Q4/Q5/Q6/Q8` with
+    /// `group_size` in `{32, 64, 128}`.
+    pub fn open_ple_table(&self, layer_idx: usize) -> Result<PleMmapTable, Qwen4WeightError> {
+        if !self.config.text.is_ple_layer(layer_idx) {
+            return Err(Qwen4WeightError::InvalidFile {
+                path: self.dir.display().to_string(),
+                reason: format!("layer {layer_idx} is not a PLE layer"),
+            });
+        }
+        let ple_emb_prefix = format!("layers.{layer_idx}.ple.ple_embedding");
+        let row_width = self.config.text.ple_head_dim();
+        let ngram_heads = self.config.text.ngram_heads();
+
+        let layer_multipliers = self
+            .resolve_text_tensor(&format!("{ple_emb_prefix}.layer_multipliers"))
+            .map(|m| self.read_tensor_i64(m))
+            .transpose()?;
+        let ngram_heads_offsets = self
+            .resolve_text_tensor(&format!("{ple_emb_prefix}.ngram_heads_offsets"))
+            .map(|m| self.read_tensor_i64(m))
+            .transpose()?;
+        let ngram_heads_vocab_sizes = self
+            .resolve_text_tensor(&format!("{ple_emb_prefix}.ngram_heads_vocab_sizes"))
+            .map(|m| self.read_tensor_i64(m))
+            .transpose()?;
+
+        // 1. Sharded flat (`shards.{i}` or `shard_{i}`)
+        let mut sharded_segments = Vec::new();
+        for pattern in ["ngram_embedding.shards.", "ngram_embedding.shard_"] {
+            if self
+                .resolve_text_tensor(&format!("{ple_emb_prefix}.{pattern}0.weight"))
+                .is_some()
+            {
+                let mut idx = 0usize;
+                let mut row_start = 0usize;
+                while let Some(weight) =
+                    self.resolve_text_tensor(&format!("{ple_emb_prefix}.{pattern}{idx}.weight"))
+                {
+                    let seg = self.build_ple_segment(weight, row_start, row_width)?;
+                    row_start += seg.row_count;
+                    sharded_segments.push(seg);
+                    idx += 1;
+                }
+                if !sharded_segments.is_empty() {
+                    let disk_bytes = sum_segment_bytes(&sharded_segments);
+                    let (nocache_files, shards) =
+                        open_ple_sources(&self.shard_paths, &self.shards, &sharded_segments);
+                    return Ok(PleMmapTable {
+                        layer_idx,
+                        layout: PleMmapLayout::ShardedFlat {
+                            shard_count: sharded_segments.len(),
+                        },
+                        row_count: row_start,
+                        row_width,
+                        disk_bytes,
+                        segments: sharded_segments,
+                        nocache_files,
+                        shards,
+                        layer_multipliers,
+                        ngram_heads_offsets,
+                        ngram_heads_vocab_sizes,
+                    });
+                }
+            }
+        }
+
+        // 2. Per-head (`ngram_embedding.{0..H-1}.weight`)
+        if self
+            .resolve_text_tensor(&format!("{ple_emb_prefix}.ngram_embedding.0.weight"))
+            .is_some()
+        {
+            let mut head_segments = Vec::with_capacity(ngram_heads);
+            let mut row_start = 0usize;
+            for head_idx in 0..ngram_heads {
+                let weight = self
+                    .resolve_text_tensor(&format!(
+                        "{ple_emb_prefix}.ngram_embedding.{head_idx}.weight"
+                    ))
+                    .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                        name: format!(
+                            "{}{ple_emb_prefix}.ngram_embedding.{head_idx}.weight",
+                            self.text_prefix
+                        ),
+                    })?;
+                let seg = self.build_ple_segment(weight, row_start, row_width)?;
+                row_start += seg.row_count;
+                head_segments.push(seg);
+            }
+            let disk_bytes = sum_segment_bytes(&head_segments);
+            let (nocache_files, shards) =
+                open_ple_sources(&self.shard_paths, &self.shards, &head_segments);
+            return Ok(PleMmapTable {
+                layer_idx,
+                layout: PleMmapLayout::PerHead {
+                    head_count: head_segments.len(),
+                },
+                row_count: row_start,
+                row_width,
+                disk_bytes,
+                segments: head_segments,
+                nocache_files,
+                shards,
+                layer_multipliers,
+                ngram_heads_offsets,
+                ngram_heads_vocab_sizes,
+            });
+        }
+
+        // 3. Single flat (`ngram_embedding.weight`)
+        if let Some(weight) =
+            self.resolve_text_tensor(&format!("{ple_emb_prefix}.ngram_embedding.weight"))
+        {
+            let seg = self.build_ple_segment(weight, 0, row_width)?;
+            let row_count = seg.row_count;
+            let segments = vec![seg];
+            let disk_bytes = sum_segment_bytes(&segments);
+            let (nocache_files, shards) =
+                open_ple_sources(&self.shard_paths, &self.shards, &segments);
+            return Ok(PleMmapTable {
+                layer_idx,
+                layout: PleMmapLayout::SingleFlat,
+                row_count,
+                row_width,
+                disk_bytes,
+                segments,
+                nocache_files,
+                shards,
+                layer_multipliers,
+                ngram_heads_offsets,
+                ngram_heads_vocab_sizes,
+            });
+        }
+
+        Err(Qwen4WeightError::MissingTensor {
+            name: format!(
+                "{}{ple_emb_prefix}.ngram_embedding (shards.0, shard_0, 0, or weight)",
+                self.text_prefix
+            ),
+        })
+    }
+
+    fn build_ple_segment(
+        &self,
+        weight: &TensorMeta,
+        row_start: usize,
+        expected_row_width: usize,
+    ) -> Result<PleTableSegment, Qwen4WeightError> {
+        if weight.shape.len() != 2 {
+            return Err(Qwen4WeightError::ShapeMismatch {
+                name: weight.name.clone(),
+                expected: format!("[rows, {expected_row_width}] (or packed U32)"),
+                actual: weight.shape.clone(),
+            });
+        }
+        let row_count = weight.shape[0];
+        let base = weight.name.strip_suffix(".weight").unwrap_or(&weight.name);
+        let scales = self.tensors.get(&format!("{base}.scales")).cloned();
+        let biases = self.tensors.get(&format!("{base}.biases")).cloned();
+
+        if weight.dtype.is_float() && scales.is_none() && biases.is_none() {
+            if weight.shape[1] != expected_row_width {
+                return Err(Qwen4WeightError::ShapeMismatch {
+                    name: weight.name.clone(),
+                    expected: format!("[{row_count}, {expected_row_width}]"),
+                    actual: weight.shape.clone(),
+                });
+            }
+            return Ok(PleTableSegment {
+                row_start,
+                row_count,
+                row_width: expected_row_width,
+                format: PleRowFormat::Float(weight.dtype),
+                weight: weight.clone(),
+                scales: None,
+                biases: None,
+            });
+        }
+
+        if weight.dtype != Dtype::U32 {
+            return Err(Qwen4WeightError::DtypeMismatch {
+                name: weight.name.clone(),
+                expected: "BF16/F16/F32 or quantized U32".to_owned(),
+                actual: weight.dtype,
+            });
+        }
+        let s_meta = scales.ok_or_else(|| Qwen4WeightError::MissingTensor {
+            name: format!("{base}.scales"),
+        })?;
+        let b_meta = biases.ok_or_else(|| Qwen4WeightError::MissingTensor {
+            name: format!("{base}.biases"),
+        })?;
+        let (bits, group_size, scale_dtype) = infer_and_validate_affine(
+            base,
+            &weight.shape,
+            &s_meta,
+            &b_meta,
+            &[row_count],
+            expected_row_width,
+            true,
+        )?;
+        Ok(PleTableSegment {
+            row_start,
+            row_count,
+            row_width: expected_row_width,
+            format: PleRowFormat::Affine {
+                bits,
+                group_size,
+                scale_dtype,
+            },
+            weight: weight.clone(),
+            scales: Some(s_meta),
+            biases: Some(b_meta),
+        })
+    }
+
+    fn resolve_linear_exact(
+        &self,
+        base: &str,
+        expected_out: usize,
+        expected_in: usize,
+        allow_g32: bool,
+    ) -> Result<LinearTensorSpec, Qwen4WeightError> {
+        let weight = self
+            .tensors
+            .get(&format!("{base}.weight"))
+            .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                name: format!("{base}.weight"),
+            })?
+            .clone();
+        let scales = self.tensors.get(&format!("{base}.scales")).cloned();
+        let biases = self.tensors.get(&format!("{base}.biases")).cloned();
+
+        if scales.is_none() && biases.is_none() {
+            if weight.dtype != Dtype::Bf16 {
+                return Err(Qwen4WeightError::DtypeMismatch {
+                    name: weight.name,
+                    expected: "BF16".to_owned(),
+                    actual: weight.dtype,
+                });
+            }
+            if weight.shape != [expected_out, expected_in] {
+                return Err(Qwen4WeightError::ShapeMismatch {
+                    name: weight.name,
+                    expected: format!("[{expected_out}, {expected_in}]"),
+                    actual: weight.shape,
+                });
+            }
+            return Ok(LinearTensorSpec {
+                module_key: base.to_owned(),
+                out_features: expected_out,
+                in_features: expected_in,
+                format: LinearFormat::Bf16,
+                weight,
+                scales: None,
+                biases: None,
+            });
+        }
+
+        if weight.dtype != Dtype::U32 {
+            return Err(Qwen4WeightError::DtypeMismatch {
+                name: weight.name,
+                expected: "U32 (affine quantized)".to_owned(),
+                actual: weight.dtype,
+            });
+        }
+        let s_meta = scales.ok_or_else(|| Qwen4WeightError::MissingTensor {
+            name: format!("{base}.scales"),
+        })?;
+        let b_meta = biases.ok_or_else(|| Qwen4WeightError::MissingTensor {
+            name: format!("{base}.biases"),
+        })?;
+        let (bits, group_size, scale_dtype) = infer_and_validate_affine(
+            base,
+            &weight.shape,
+            &s_meta,
+            &b_meta,
+            &[expected_out],
+            expected_in,
+            allow_g32,
+        )?;
+        Ok(LinearTensorSpec {
+            module_key: base.to_owned(),
+            out_features: expected_out,
+            in_features: expected_in,
+            format: LinearFormat::Affine {
+                bits,
+                group_size,
+                scale_dtype,
+            },
+            weight,
+            scales: Some(s_meta),
+            biases: Some(b_meta),
+        })
+    }
+
+    fn resolve_stacked_text_linear(
+        &self,
+        module_suffix: &str,
+        num_experts: usize,
+        expected_out: usize,
+        expected_in: usize,
+    ) -> Result<StackedLinearSpec, Qwen4WeightError> {
+        let weight = self
+            .resolve_text_tensor(&format!("{module_suffix}.weight"))
+            .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                name: format!("{}{module_suffix}.weight", self.text_prefix),
+            })?
+            .clone();
+        let base = weight
+            .name
+            .strip_suffix(".weight")
+            .unwrap_or(&weight.name)
+            .to_owned();
+        let scales = self.tensors.get(&format!("{base}.scales")).cloned();
+        let biases = self.tensors.get(&format!("{base}.biases")).cloned();
+        self.build_stacked_spec(
+            base,
+            weight,
+            scales,
+            biases,
+            num_experts,
+            expected_out,
+            expected_in,
+        )
+    }
+
+    fn resolve_stacked_fused_expert(
+        &self,
+        module_suffix: &str,
+        num_experts: usize,
+        expected_out: usize,
+        expected_in: usize,
+    ) -> Result<StackedLinearSpec, Qwen4WeightError> {
+        let (weight, base) =
+            if let Some(w) = self.resolve_text_tensor(&format!("{module_suffix}.weight")) {
+                let b = w.name.strip_suffix(".weight").unwrap_or(&w.name).to_owned();
+                (w.clone(), b)
+            } else if let Some(w) = self.resolve_text_tensor(module_suffix) {
+                (w.clone(), w.name.clone())
+            } else {
+                return Err(Qwen4WeightError::MissingTensor {
+                    name: format!("{}{module_suffix}", self.text_prefix),
+                });
+            };
+        let scales = self
+            .tensors
+            .get(&format!("{base}.scales"))
+            .or_else(|| self.tensors.get(&format!("{base}_scales")))
+            .cloned();
+        let biases = self
+            .tensors
+            .get(&format!("{base}.biases"))
+            .or_else(|| self.tensors.get(&format!("{base}_biases")))
+            .cloned();
+        self.build_stacked_spec(
+            base,
+            weight,
+            scales,
+            biases,
+            num_experts,
+            expected_out,
+            expected_in,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_stacked_spec(
+        &self,
+        base: String,
+        weight: TensorMeta,
+        scales: Option<TensorMeta>,
+        biases: Option<TensorMeta>,
+        num_experts: usize,
+        expected_out: usize,
+        expected_in: usize,
+    ) -> Result<StackedLinearSpec, Qwen4WeightError> {
+        if scales.is_none() && biases.is_none() {
+            if weight.dtype != Dtype::Bf16 {
+                return Err(Qwen4WeightError::DtypeMismatch {
+                    name: weight.name,
+                    expected: "BF16".to_owned(),
+                    actual: weight.dtype,
+                });
+            }
+            if weight.shape != [num_experts, expected_out, expected_in] {
+                return Err(Qwen4WeightError::ShapeMismatch {
+                    name: weight.name,
+                    expected: format!("[{num_experts}, {expected_out}, {expected_in}]"),
+                    actual: weight.shape,
+                });
+            }
+            return Ok(StackedLinearSpec {
+                module_key: base,
+                num_experts,
+                out_features: expected_out,
+                in_features: expected_in,
+                format: LinearFormat::Bf16,
+                weight,
+                scales: None,
+                biases: None,
+            });
+        }
+        if weight.dtype != Dtype::U32 {
+            return Err(Qwen4WeightError::DtypeMismatch {
+                name: weight.name,
+                expected: "U32 (affine quantized)".to_owned(),
+                actual: weight.dtype,
+            });
+        }
+        let s_meta = scales.ok_or_else(|| Qwen4WeightError::MissingTensor {
+            name: format!("{base}.scales"),
+        })?;
+        let b_meta = biases.ok_or_else(|| Qwen4WeightError::MissingTensor {
+            name: format!("{base}.biases"),
+        })?;
+        let (bits, group_size, scale_dtype) = infer_and_validate_affine(
+            &base,
+            &weight.shape,
+            &s_meta,
+            &b_meta,
+            &[num_experts, expected_out],
+            expected_in,
+            false,
+        )?;
+        Ok(StackedLinearSpec {
+            module_key: base,
+            num_experts,
+            out_features: expected_out,
+            in_features: expected_in,
+            format: LinearFormat::Affine {
+                bits,
+                group_size,
+                scale_dtype,
+            },
+            weight,
+            scales: Some(s_meta),
+            biases: Some(b_meta),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+fn infer_and_validate_affine(
+    base: &str,
+    weight_shape: &[usize],
+    scales: &TensorMeta,
+    biases: &TensorMeta,
+    leading_dims: &[usize],
+    expected_in: usize,
+    allow_g32: bool,
+) -> Result<(QuantBits, usize, Dtype), Qwen4WeightError> {
+    let rank = leading_dims.len() + 1;
+    if weight_shape.len() != rank || &weight_shape[..leading_dims.len()] != leading_dims {
+        return Err(Qwen4WeightError::ShapeMismatch {
+            name: format!("{base}.weight"),
+            expected: format!("{leading_dims:?} + [packed_cols]"),
+            actual: weight_shape.to_vec(),
+        });
+    }
+    if scales.shape.len() != rank || &scales.shape[..leading_dims.len()] != leading_dims {
+        return Err(Qwen4WeightError::ShapeMismatch {
+            name: scales.name.clone(),
+            expected: format!("{leading_dims:?} + [groups]"),
+            actual: scales.shape.clone(),
+        });
+    }
+    if biases.shape != scales.shape {
+        return Err(Qwen4WeightError::ShapeMismatch {
+            name: biases.name.clone(),
+            expected: format!("{:?}", scales.shape),
+            actual: biases.shape.clone(),
+        });
+    }
+    if !scales.dtype.is_float() {
+        return Err(Qwen4WeightError::DtypeMismatch {
+            name: scales.name.clone(),
+            expected: "BF16, F16, or F32".to_owned(),
+            actual: scales.dtype,
+        });
+    }
+    if biases.dtype != scales.dtype {
+        return Err(Qwen4WeightError::DtypeMismatch {
+            name: biases.name.clone(),
+            expected: format!("{:?}", scales.dtype),
+            actual: biases.dtype,
+        });
+    }
+    let packed_cols = weight_shape[rank - 1];
+    let groups = scales.shape[rank - 1];
+    if groups == 0 || !expected_in.is_multiple_of(groups) {
+        return Err(Qwen4WeightError::UnsupportedQuant {
+            name: base.to_owned(),
+            reason: format!(
+                "in_features ({expected_in}) is not divisible by scales group count ({groups})"
+            ),
+        });
+    }
+    let group_size = expected_in / groups;
+    let group_ok = match group_size {
+        QUANT_GROUP_64 | QUANT_GROUP_128 => true,
+        QUANT_GROUP_32 => allow_g32,
+        _ => false,
+    };
+    if !group_ok {
+        return Err(Qwen4WeightError::UnsupportedQuant {
+            name: base.to_owned(),
+            reason: format!("unsupported affine group_size {group_size}"),
+        });
+    }
+    if expected_in == 0 || !(packed_cols * 32).is_multiple_of(expected_in) {
+        return Err(Qwen4WeightError::UnsupportedQuant {
+            name: base.to_owned(),
+            reason: format!(
+                "packed_cols ({packed_cols}) does not match an integer bit width for in_features ({expected_in})"
+            ),
+        });
+    }
+    let bits_raw = ((packed_cols * 32) / expected_in) as u32;
+    let bits = QuantBits::from_u32(bits_raw).ok_or_else(|| Qwen4WeightError::UnsupportedQuant {
+        name: base.to_owned(),
+        reason: format!("unsupported affine bit width {bits_raw}"),
+    })?;
+    Ok((bits, group_size, scales.dtype))
+}
+
+fn open_ple_sources(
+    shard_paths: &[PathBuf],
+    all_shards: &[Arc<MappedShard>],
+    segments: &[PleTableSegment],
+) -> (Vec<Option<File>>, Vec<Option<Arc<MappedShard>>>) {
+    let len = all_shards.len();
+    let mut needed = vec![false; len];
+    for seg in segments {
+        for meta in [Some(&seg.weight), seg.scales.as_ref(), seg.biases.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if meta.shard_index < len {
+                needed[meta.shard_index] = true;
+            }
+        }
+    }
+    let mut nocache_files = Vec::with_capacity(len);
+    let mut retained = Vec::with_capacity(len);
+    for (idx, &need) in needed.iter().enumerate().take(len) {
+        if !need {
+            nocache_files.push(None);
+            retained.push(None);
+            continue;
+        }
+        #[cfg(unix)]
+        if let Some(file) = shard_paths
+            .get(idx)
+            .and_then(|p| open_nocache_readonly(p).ok())
+        {
+            nocache_files.push(Some(file));
+            retained.push(None);
+            continue;
+        }
+        nocache_files.push(None);
+        retained.push(all_shards.get(idx).cloned());
+    }
+    (nocache_files, retained)
+}
+
+fn slice_shard_bytes<'a>(
+    shard: &'a MappedShard,
+    meta: &TensorMeta,
+) -> Result<&'a [u8], Qwen4WeightError> {
+    let start = usize::try_from(meta.file_offset).map_err(|_| Qwen4WeightError::InvalidFile {
+        path: meta.name.clone(),
+        reason: "file_offset overflows usize".to_owned(),
+    })?;
+    let end = start
+        .checked_add(meta.byte_len)
+        .ok_or_else(|| Qwen4WeightError::InvalidFile {
+            path: meta.name.clone(),
+            reason: "tensor byte span overflow".to_owned(),
+        })?;
+    let bytes = shard.as_slice();
+    if end > bytes.len() {
+        return Err(Qwen4WeightError::InvalidFile {
+            path: meta.name.clone(),
+            reason: format!(
+                "tensor byte range {start}..{end} exceeds shard len {}",
+                bytes.len()
+            ),
+        });
+    }
+    Ok(&bytes[start..end])
+}
+
+fn slice_tensor<'a>(
+    shards: &'a [Arc<MappedShard>],
+    meta: &TensorMeta,
+) -> Result<&'a [u8], Qwen4WeightError> {
+    let shard = shards
+        .get(meta.shard_index)
+        .ok_or_else(|| Qwen4WeightError::InvalidFile {
+            path: meta.name.clone(),
+            reason: format!("shard_index {} out of bounds", meta.shard_index),
+        })?;
+    slice_shard_bytes(shard, meta)
+}
+
+fn slice_tensor_opt<'a>(
+    shards: &'a [Option<Arc<MappedShard>>],
+    meta: &TensorMeta,
+) -> Result<&'a [u8], Qwen4WeightError> {
+    let shard = shards
+        .get(meta.shard_index)
+        .and_then(|s| s.as_deref())
+        .ok_or_else(|| Qwen4WeightError::InvalidFile {
+            path: meta.name.clone(),
+            reason: format!(
+                "shard_index {} not retained for PLE table",
+                meta.shard_index
+            ),
+        })?;
+    slice_shard_bytes(shard, meta)
+}
+
+fn sum_segment_bytes(segments: &[PleTableSegment]) -> u64 {
+    segments
+        .iter()
+        .map(|seg| {
+            let mut b = seg.weight.byte_len as u64;
+            if let Some(s) = &seg.scales {
+                b = b.saturating_add(s.byte_len as u64);
+            }
+            if let Some(bi) = &seg.biases {
+                b = b.saturating_add(bi.byte_len as u64);
+            }
+            b
+        })
+        .sum()
+}
+
+fn is_pad_tensor_name(name: &str) -> bool {
+    name.starts_with(PAD_PREFIX)
+}
+
+fn is_ple_ngram_tensor_name(name: &str) -> bool {
+    name.contains(".ple.ple_embedding.ngram_embedding.")
+}
+
+fn detect_text_prefix(tensors: &BTreeMap<String, TensorMeta>) -> String {
+    for prefix in [
+        "model.language_model.",
+        "language_model.model.",
+        "model.",
+        "language_model.",
+    ] {
+        let probe_embed = format!("{prefix}embed_tokens.weight");
+        let probe_layer = format!("{prefix}layers.0.");
+        if tensors.contains_key(&probe_embed) || tensors.keys().any(|k| k.starts_with(&probe_layer))
+        {
+            return prefix.to_owned();
+        }
+    }
+    "model.".to_owned()
+}
+
+const VISION_TENSOR_PREFIXES: &[&str] = &[
+    "model.visual.",
+    "visual.",
+    "model.vision_tower.",
+    "vision_tower.",
+];
+
+fn detect_vision_prefix(tensors: &BTreeMap<String, TensorMeta>) -> Option<String> {
+    for prefix in VISION_TENSOR_PREFIXES {
+        if tensors.keys().any(|k| k.starts_with(prefix)) {
+            return Some((*prefix).to_owned());
+        }
+    }
+    None
+}
+
+fn detect_norm_weight_centering(tensors: &BTreeMap<String, TensorMeta>) -> NormWeightCentering {
+    let is_zero_centered = tensors.keys().any(|k| {
+        k.starts_with("model.language_model.")
+            || (k.starts_with("language_model.") && k.contains(".ngram_embedding.shards."))
+    });
+    if is_zero_centered {
+        NormWeightCentering::ZeroCentered
+    } else {
+        NormWeightCentering::OneCentered
+    }
+}
+
+fn discover_shards(dir: &Path) -> Result<Vec<String>, Qwen4WeightError> {
+    let index_path = dir.join("model.safetensors.index.json");
+    if index_path.is_file() {
+        let raw = fs::read_to_string(&index_path).map_err(|source| Qwen4WeightError::Io {
+            path: index_path.display().to_string(),
+            source,
+        })?;
+        let index: SafetensorsIndex =
+            serde_json::from_str(&raw).map_err(|err| Qwen4WeightError::Parse {
+                path: index_path.display().to_string(),
+                reason: err.to_string(),
+            })?;
+        let mut unique = BTreeSet::new();
+        for shard in index.weight_map.values() {
+            validate_relative_shard_name(shard, &index_path)?;
+            unique.insert(shard.clone());
+        }
+        if unique.is_empty() {
+            return Err(Qwen4WeightError::InvalidFile {
+                path: index_path.display().to_string(),
+                reason: "weight_map is empty".to_owned(),
+            });
+        }
+        return Ok(unique.into_iter().collect());
+    }
+    let single = dir.join("model.safetensors");
+    if single.is_file() {
+        return Ok(vec!["model.safetensors".to_owned()]);
+    }
+    Err(Qwen4WeightError::InvalidFile {
+        path: dir.display().to_string(),
+        reason: "expected model.safetensors.index.json or model.safetensors".to_owned(),
+    })
+}
+
+fn validate_relative_shard_name(name: &str, index_path: &Path) -> Result<(), Qwen4WeightError> {
+    let p = Path::new(name);
+    if name.is_empty() || p.is_absolute() {
+        return Err(Qwen4WeightError::InvalidFile {
+            path: index_path.display().to_string(),
+            reason: format!("invalid shard path '{name}'"),
+        });
+    }
+    for comp in p.components() {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return Err(Qwen4WeightError::InvalidFile {
+                path: index_path.display().to_string(),
+                reason: format!("disallowed path component in shard '{name}'"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn parse_safetensors_header(
+    path: &Path,
+    shard_index: usize,
+) -> Result<(Vec<u8>, Vec<TensorMeta>), Qwen4WeightError> {
+    let path_str = path.display().to_string();
+    let mut file = File::open(path).map_err(|source| Qwen4WeightError::Io {
+        path: path_str.clone(),
+        source,
+    })?;
+    let file_len = file
+        .metadata()
+        .map_err(|source| Qwen4WeightError::Io {
+            path: path_str.clone(),
+            source,
+        })?
+        .len();
+    if file_len < 8 {
+        return Err(Qwen4WeightError::InvalidFile {
+            path: path_str,
+            reason: "file shorter than 8-byte safetensors header length".to_owned(),
+        });
+    }
+    let mut len_buf = [0u8; 8];
+    file.read_exact(&mut len_buf)
+        .map_err(|source| Qwen4WeightError::Io {
+            path: path_str.clone(),
+            source,
+        })?;
+    let header_len_u64 = u64::from_le_bytes(len_buf);
+    let header_len =
+        usize::try_from(header_len_u64).map_err(|_| Qwen4WeightError::InvalidFile {
+            path: path_str.clone(),
+            reason: "header length overflows usize".to_owned(),
+        })?;
+    if header_len == 0 || header_len > MAX_HEADER_BYTES || 8u64 + header_len_u64 > file_len {
+        return Err(Qwen4WeightError::InvalidFile {
+            path: path_str,
+            reason: format!(
+                "invalid safetensors header length {header_len_u64} (file_len={file_len})"
+            ),
+        });
+    }
+    let mut header_bytes = vec![0u8; header_len];
+    file.seek(SeekFrom::Start(8))
+        .map_err(|source| Qwen4WeightError::Io {
+            path: path_str.clone(),
+            source,
+        })?;
+    file.read_exact(&mut header_bytes)
+        .map_err(|source| Qwen4WeightError::Io {
+            path: path_str.clone(),
+            source,
+        })?;
+
+    let raw_map: BTreeMap<String, serde_json::Value> = serde_json::from_slice(&header_bytes)
+        .map_err(|err| Qwen4WeightError::Parse {
+            path: path_str.clone(),
+            reason: err.to_string(),
+        })?;
+    let data_base = 8u64 + header_len_u64;
+    let payload_len = file_len - data_base;
+    let mut entries = Vec::with_capacity(raw_map.len());
+    for (name, val) in raw_map {
+        if name == "__metadata__" {
+            continue;
+        }
+        let raw: RawHeaderEntry =
+            serde_json::from_value(val).map_err(|err| Qwen4WeightError::Parse {
+                path: path_str.clone(),
+                reason: format!("tensor '{name}': {err}"),
+            })?;
+        let dtype = Dtype::parse(&raw.dtype).ok_or_else(|| Qwen4WeightError::Parse {
+            path: path_str.clone(),
+            reason: format!("tensor '{name}' has unsupported dtype '{}'", raw.dtype),
+        })?;
+        let [start, end] = raw.data_offsets;
+        if end < start || end > payload_len {
+            return Err(Qwen4WeightError::InvalidFile {
+                path: path_str.clone(),
+                reason: format!(
+                    "tensor '{name}' offsets [{start}, {end}] out of payload range 0..={payload_len}"
+                ),
+            });
+        }
+        let byte_len = usize::try_from(end - start).map_err(|_| Qwen4WeightError::InvalidFile {
+            path: path_str.clone(),
+            reason: format!("tensor '{name}' byte_len overflows usize"),
+        })?;
+        let elements =
+            Dtype::checked_elements(&raw.shape).ok_or_else(|| Qwen4WeightError::InvalidFile {
+                path: path_str.clone(),
+                reason: format!("tensor '{name}' shape {:?} overflows usize", raw.shape),
+            })?;
+        let expected_bytes =
+            elements
+                .checked_mul(dtype.width())
+                .ok_or_else(|| Qwen4WeightError::InvalidFile {
+                    path: path_str.clone(),
+                    reason: format!("tensor '{name}' byte count overflows usize"),
+                })?;
+        if byte_len != expected_bytes {
+            return Err(Qwen4WeightError::InvalidFile {
+                path: path_str.clone(),
+                reason: format!(
+                    "tensor '{name}' byte length {byte_len} disagrees with shape {:?} * {:?} ({expected_bytes})",
+                    raw.shape, dtype
+                ),
+            });
+        }
+        entries.push(TensorMeta {
+            name,
+            shard_index,
+            dtype,
+            shape: raw.shape,
+            file_offset: data_base + start,
+            byte_len,
+        });
+    }
+    Ok((header_bytes, entries))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn fresh_temp_dir(tag: &str) -> PathBuf {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "genie_qwen4_weights_{tag}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    struct RawTensor {
+        name: String,
+        dtype: &'static str,
+        shape: Vec<usize>,
+        bytes: Vec<u8>,
+    }
+
+    fn raw_tensor(
+        name: impl Into<String>,
+        dtype: &'static str,
+        shape: Vec<usize>,
+        bytes: Vec<u8>,
+    ) -> RawTensor {
+        RawTensor {
+            name: name.into(),
+            dtype,
+            shape,
+            bytes,
+        }
+    }
+
+    fn write_safetensors_file(path: &Path, tensors: &[RawTensor]) {
+        let mut header = serde_json::Map::new();
+        let mut payload = Vec::new();
+        for t in tensors {
+            let start = payload.len();
+            payload.extend_from_slice(&t.bytes);
+            let end = payload.len();
+            header.insert(
+                t.name.to_owned(),
+                serde_json::json!({
+                    "dtype": t.dtype,
+                    "shape": t.shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+        }
+        let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+        let mut file_bytes = Vec::with_capacity(8 + header_bytes.len() + payload.len());
+        file_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        file_bytes.extend_from_slice(&header_bytes);
+        file_bytes.extend_from_slice(&payload);
+        fs::write(path, file_bytes).expect("write safetensors");
+    }
+
+    fn pack_affine_rows(quant_vals: &[u32], rows: usize, cols: usize, bits: QuantBits) -> Vec<u8> {
+        let b = bits.bits() as usize;
+        let words_per_row = bits.packed_words(cols);
+        let mut out = Vec::with_capacity(rows * words_per_row * 4);
+        for r in 0..rows {
+            let mut words = vec![0u32; words_per_row];
+            for c in 0..cols {
+                let q = quant_vals[r * cols + c] & ((1u32 << b) - 1);
+                let bit_pos = c * b;
+                let w_idx = bit_pos >> 5;
+                let bit_off = bit_pos & 31;
+                words[w_idx] |= q << bit_off;
+                if bit_off + b > 32 {
+                    words[w_idx + 1] |= q >> (32 - bit_off);
+                }
+            }
+            for w in words {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 2);
+        for &v in vals {
+            out.extend_from_slice(&f32_to_bf16_rne(v).to_le_bytes());
+        }
+        out
+    }
+
+    fn f32_bytes(vals: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    fn mini_config_json() -> &'static str {
+        r#"{
+            "model_type": "qwen4_moe",
+            "eos_token_id": [2],
+            "tie_word_embeddings": false,
+            "text_config": {
+                "model_type": "qwen4_moe_text",
+                "hidden_size": 64,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 64,
+                "vocab_size": 32,
+                "max_position_embeddings": 1024,
+                "rms_norm_eps": 1e-6,
+                "layer_types": ["linear_attention", "linear_attention"],
+                "linear_num_key_heads": 2,
+                "linear_num_value_heads": 4,
+                "linear_key_head_dim": 32,
+                "linear_value_head_dim": 32,
+                "linear_conv_kernel_dim": 4,
+                "indexer_n_heads": 2,
+                "indexer_kv_heads": 1,
+                "indexer_head_dim": 64,
+                "indexer_budget": 16,
+                "indexer_compress_ratio": 4,
+                "num_experts": 2,
+                "num_experts_per_tok": 1,
+                "moe_intermediate_size": 64,
+                "shared_expert_intermediate_size": 64,
+                "hc_count": 4,
+                "hc_lowrank": 64,
+                "ple_layer_ids": [2],
+                "ple_embed_dim": 128,
+                "ple_conv_kernel_size": 4,
+                "ngram_size": 3,
+                "heads_per_ngram": 2,
+                "rope_parameters": {
+                    "type": "default",
+                    "rope_theta": 10000000,
+                    "partial_rotary_factor": 0.5,
+                    "mrope_section": [6, 5, 5]
+                }
+            }
+        }"#
+    }
+
+    #[test]
+    fn g128_to_g64_expansion_matches_direct_g128_dequantization_across_all_bit_widths() {
+        let rows = 3usize;
+        let cols = 256usize;
+        let groups_128 = cols / QUANT_GROUP_128;
+
+        for bits in [QuantBits::Q4, QuantBits::Q5, QuantBits::Q6, QuantBits::Q8] {
+            let max_q = (1u32 << bits.bits()) - 1;
+            let q_vals: Vec<u32> = (0..rows * cols)
+                .map(|i| ((i as u32).wrapping_mul(37).wrapping_add(11)) % (max_q + 1))
+                .collect();
+            let packed = pack_affine_rows(&q_vals, rows, cols, bits);
+            let scales_f32: Vec<f32> = (0..rows * groups_128)
+                .map(|i| 0.025 * ((i % 7) as f32 + 1.0))
+                .collect();
+            let biases_f32: Vec<f32> = (0..rows * groups_128)
+                .map(|i| -0.5 + 0.125 * (i as f32))
+                .collect();
+
+            // 1. BF16 source scales/biases -> bit-identical expansion!
+            let s_bf16 = bf16_bytes(&scales_f32);
+            let b_bf16 = bf16_bytes(&biases_f32);
+            let s_g64 = expand_g128_metadata_to_g64_bf16(&s_bf16, Dtype::Bf16, rows, groups_128)
+                .expect("expand BF16 scales");
+            let b_g64 = expand_g128_metadata_to_g64_bf16(&b_bf16, Dtype::Bf16, rows, groups_128)
+                .expect("expand BF16 biases");
+            assert_eq!(s_g64.len(), rows * (cols / QUANT_GROUP_64) * 2);
+
+            let w_row_bytes = bits.packed_words(cols) * 4;
+            for r in 0..rows {
+                let mut ref_g128 = vec![0.0f32; cols];
+                let mut got_g64 = vec![0.0f32; cols];
+                dequantize_affine_row_f32(
+                    &packed[r * w_row_bytes..(r + 1) * w_row_bytes],
+                    &s_bf16[r * groups_128 * 2..(r + 1) * groups_128 * 2],
+                    &b_bf16[r * groups_128 * 2..(r + 1) * groups_128 * 2],
+                    bits,
+                    QUANT_GROUP_128,
+                    Dtype::Bf16,
+                    &mut ref_g128,
+                )
+                .unwrap();
+                dequantize_affine_row_f32(
+                    &packed[r * w_row_bytes..(r + 1) * w_row_bytes],
+                    &s_g64[r * (groups_128 * 2) * 2..(r + 1) * (groups_128 * 2) * 2],
+                    &b_g64[r * (groups_128 * 2) * 2..(r + 1) * (groups_128 * 2) * 2],
+                    bits,
+                    QUANT_GROUP_64,
+                    Dtype::Bf16,
+                    &mut got_g64,
+                )
+                .unwrap();
+                assert_eq!(
+                    got_g64, ref_g128,
+                    "bit-exact G128->G64 parity failed for {bits:?}"
+                );
+            }
+
+            // 2. F32 source scales/biases -> cast to BF16 + 2x expand matches BF16-rounded G128
+            let s_f32_raw = f32_bytes(&scales_f32);
+            let b_f32_raw = f32_bytes(&biases_f32);
+            let s_g64_from_f32 =
+                expand_g128_metadata_to_g64_bf16(&s_f32_raw, Dtype::F32, rows, groups_128)
+                    .expect("expand F32 scales");
+            let b_g64_from_f32 =
+                expand_g128_metadata_to_g64_bf16(&b_f32_raw, Dtype::F32, rows, groups_128)
+                    .expect("expand F32 biases");
+            assert_eq!(s_g64_from_f32, s_g64);
+            assert_eq!(b_g64_from_f32, b_g64);
+        }
+    }
+
+    #[test]
+    fn loads_hc_folded_and_separate_moe_fused_and_mmap_ple_tables() {
+        let dir = fresh_temp_dir("full");
+        fs::write(dir.join("config.json"), mini_config_json()).unwrap();
+
+        let hc_hidden = 256usize; // 4 * 64
+        let hc_lowrank = 64usize;
+        let hc_count = 4usize;
+
+        // Layer 0 attn_hyper_connection: FOLDED [68, 256] in Q8G128 (F32 scales/biases!)
+        let folded_q: Vec<u32> = (0..(hc_lowrank + hc_count) * hc_hidden)
+            .map(|i| (i % 251) as u32)
+            .collect();
+        let folded_w = pack_affine_rows(&folded_q, hc_lowrank + hc_count, hc_hidden, QuantBits::Q8);
+        let folded_s = f32_bytes(&vec![0.05f32; (hc_lowrank + hc_count) * 2]);
+        let folded_b = f32_bytes(&vec![-0.25f32; (hc_lowrank + hc_count) * 2]);
+
+        // Layer 0 mlp_hyper_connection: SEPARATE [64, 256] + [4, 256] in Q4G64 (BF16)
+        let sep_down_q: Vec<u32> = (0..hc_lowrank * hc_hidden)
+            .map(|i| (i % 16) as u32)
+            .collect();
+        let sep_down_w = pack_affine_rows(&sep_down_q, hc_lowrank, hc_hidden, QuantBits::Q4);
+        let sep_down_s = bf16_bytes(&vec![0.1f32; hc_lowrank * 4]);
+        let sep_down_b = bf16_bytes(&vec![0.0f32; hc_lowrank * 4]);
+        let sep_inj_q: Vec<u32> = (0..hc_count * hc_hidden).map(|i| (i % 16) as u32).collect();
+        let sep_inj_w = pack_affine_rows(&sep_inj_q, hc_count, hc_hidden, QuantBits::Q4);
+        let sep_inj_s = bf16_bytes(&vec![0.1f32; hc_count * 4]);
+        let sep_inj_b = bf16_bytes(&vec![0.0f32; hc_count * 4]);
+
+        // Fused gate_up_proj [2, 128, 64] & down_proj [2, 64, 64] in BF16
+        let gate_up_vals: Vec<f32> = (0..2 * 128 * 64).map(|i| (i % 19) as f32 * 0.25).collect();
+        let down_vals: Vec<f32> = vec![0.5f32; 2 * 64 * 64];
+
+        // Sharded PLE table on layer 1 (2 shards of 5 and 3 rows, row_width=32, Q4G32!)
+        let ple_width = 32usize; // ple_embed_dim(128) / ngram_heads(4)
+        let ple_q0: Vec<u32> = (0..5 * ple_width)
+            .map(|i| ((i * 5 + 3) % 16) as u32)
+            .collect();
+        let ple_w0 = pack_affine_rows(&ple_q0, 5, ple_width, QuantBits::Q4);
+        let ple_s0 = bf16_bytes(&[0.25, 0.5, 0.75, 1.0, 0.125]);
+        let ple_b0 = bf16_bytes(&[-1.0, -0.5, 0.0, 0.5, 1.0]);
+
+        let ple_q1: Vec<u32> = (0..3 * ple_width)
+            .map(|i| ((i * 7 + 1) % 16) as u32)
+            .collect();
+        let ple_w1 = pack_affine_rows(&ple_q1, 3, ple_width, QuantBits::Q4);
+        let ple_s1 = bf16_bytes(&[0.5, 0.25, 1.0]);
+        let ple_b1 = bf16_bytes(&[0.25, -0.25, -0.5]);
+
+        let prefix = "model.language_model.";
+        let tensors = vec![
+            raw_tensor(
+                format!("{prefix}embed_tokens.weight"),
+                "BF16",
+                vec![32, 64],
+                bf16_bytes(&vec![0.1f32; 32 * 64]),
+            ),
+            raw_tensor(
+                format!("{prefix}layers.0.attn_hyper_connection.hc_norm.weight"),
+                "BF16",
+                vec![hc_hidden],
+                bf16_bytes(&vec![0.0f32; hc_hidden]),
+            ),
+            raw_tensor(
+                format!("{prefix}layers.0.attn_hyper_connection.input_mix_weight_up.weight"),
+                "BF16",
+                vec![hc_hidden, hc_lowrank],
+                bf16_bytes(&vec![0.1f32; hc_hidden * hc_lowrank]),
+            ),
+            raw_tensor(
+                format!("{prefix}layers.0.attn_hyper_connection.input_mix_weight_down.weight"),
+                "U32",
+                vec![hc_lowrank + hc_count, hc_hidden / 4],
+                folded_w,
+            ),
+            raw_tensor(
+                format!("{prefix}layers.0.attn_hyper_connection.input_mix_weight_down.scales"),
+                "F32",
+                vec![hc_lowrank + hc_count, 2],
+                folded_s,
+            ),
+            raw_tensor(
+                format!("{prefix}layers.0.attn_hyper_connection.input_mix_weight_down.biases"),
+                "F32",
+                vec![hc_lowrank + hc_count, 2],
+                folded_b,
+            ),
+            raw_tensor(
+                format!("{prefix}layers.0.mlp_hyper_connection.hc_norm.weight"),
+                "BF16",
+                vec![hc_hidden],
+                bf16_bytes(&vec![0.0f32; hc_hidden]),
+            ),
+            raw_tensor(
+                format!("{prefix}layers.0.mlp_hyper_connection.input_mix_weight_up.weight"),
+                "BF16",
+                vec![hc_hidden, hc_lowrank],
+                bf16_bytes(&vec![0.1f32; hc_hidden * hc_lowrank]),
+            ),
+            raw_tensor(
+                format!("{prefix}layers.0.mlp_hyper_connection.input_mix_weight_down.weight"),
+                "U32",
+                vec![hc_lowrank, hc_hidden / 8],
+                sep_down_w,
+            ),
+            raw_tensor(
+                format!("{prefix}layers.0.mlp_hyper_connection.input_mix_weight_down.scales"),
+                "BF16",
+                vec![hc_lowrank, 4],
+                sep_down_s,
+            ),
+            raw_tensor(
+                format!("{prefix}layers.0.mlp_hyper_connection.input_mix_weight_down.biases"),
+                "BF16",
+                vec![hc_lowrank, 4],
+                sep_down_b,
+            ),
+            raw_tensor(
+                format!("{prefix}layers.0.mlp_hyper_connection.block_inject_weight.weight"),
+                "U32",
+                vec![hc_count, hc_hidden / 8],
+                sep_inj_w,
+            ),
+            raw_tensor(
+                format!("{prefix}layers.0.mlp_hyper_connection.block_inject_weight.scales"),
+                "BF16",
+                vec![hc_count, 4],
+                sep_inj_s,
+            ),
+            raw_tensor(
+                format!("{prefix}layers.0.mlp_hyper_connection.block_inject_weight.biases"),
+                "BF16",
+                vec![hc_count, 4],
+                sep_inj_b,
+            ),
+            raw_tensor(
+                format!("{prefix}layers.0.mlp.experts.gate_up_proj"),
+                "BF16",
+                vec![2, 128, 64],
+                bf16_bytes(&gate_up_vals),
+            ),
+            raw_tensor(
+                format!("{prefix}layers.0.mlp.experts.down_proj"),
+                "BF16",
+                vec![2, 64, 64],
+                bf16_bytes(&down_vals),
+            ),
+            raw_tensor(
+                format!("{prefix}layers.1.ple.ple_embedding.ngram_embedding.shards.0.weight"),
+                "U32",
+                vec![5, ple_width / 8],
+                ple_w0.clone(),
+            ),
+            raw_tensor(
+                format!("{prefix}layers.1.ple.ple_embedding.ngram_embedding.shards.0.scales"),
+                "BF16",
+                vec![5, 1],
+                ple_s0.clone(),
+            ),
+            raw_tensor(
+                format!("{prefix}layers.1.ple.ple_embedding.ngram_embedding.shards.0.biases"),
+                "BF16",
+                vec![5, 1],
+                ple_b0.clone(),
+            ),
+            raw_tensor(
+                format!("{prefix}layers.1.ple.ple_embedding.ngram_embedding.shards.1.weight"),
+                "U32",
+                vec![3, ple_width / 8],
+                ple_w1.clone(),
+            ),
+            raw_tensor(
+                format!("{prefix}layers.1.ple.ple_embedding.ngram_embedding.shards.1.scales"),
+                "BF16",
+                vec![3, 1],
+                ple_s1.clone(),
+            ),
+            raw_tensor(
+                format!("{prefix}layers.1.ple.ple_embedding.ngram_embedding.shards.1.biases"),
+                "BF16",
+                vec![3, 1],
+                ple_b1.clone(),
+            ),
+        ];
+        write_safetensors_file(&dir.join("model.safetensors"), &tensors);
+
+        let weights = Qwen4Weights::open(&dir).expect("open synthetic Qwen4 checkpoint");
+        assert_eq!(weights.text_prefix(), "model.language_model.");
+
+        // Verify PLE bytes are separated from GPU weight bytes!
+        let expected_ple_bytes = (ple_w0.len()
+            + ple_s0.len()
+            + ple_b0.len()
+            + ple_w1.len()
+            + ple_s1.len()
+            + ple_b1.len()) as u64;
+        assert_eq!(weights.ple_disk_bytes(), expected_ple_bytes);
+        assert!(weights.gpu_weight_bytes() > 0);
+
+        // Verify folded HC with Q8G128 -> Q8G64 expansion
+        let attn_hc = weights.resolve_hc_layer(0, HcSlotKind::Attn).unwrap();
+        match attn_hc.down_and_inject {
+            HcProjectionLayout::Folded { down_and_inject } => {
+                assert_eq!(
+                    down_and_inject.format,
+                    LinearFormat::Affine {
+                        bits: QuantBits::Q8,
+                        group_size: QUANT_GROUP_128,
+                        scale_dtype: Dtype::F32,
+                    }
+                );
+                let loaded = weights.load_linear_g64_bytes(&down_and_inject).unwrap();
+                match loaded {
+                    LoadedLinearBytes::AffineG64 {
+                        bits,
+                        scales_bf16,
+                        biases_bf16,
+                        expanded_from_g128,
+                        ..
+                    } => {
+                        assert_eq!(bits, QuantBits::Q8);
+                        assert!(expanded_from_g128);
+                        assert_eq!(scales_bf16.len(), (hc_lowrank + hc_count) * 4 * 2);
+                        assert_eq!(biases_bf16.len(), (hc_lowrank + hc_count) * 4 * 2);
+                    }
+                    other => panic!("expected AffineG64, got {other:?}"),
+                }
+            }
+            other => panic!("expected Folded HC, got {other:?}"),
+        }
+
+        // Verify separate HC with Q4G64
+        let mlp_hc = weights.resolve_hc_layer(0, HcSlotKind::Mlp).unwrap();
+        assert!(matches!(
+            mlp_hc.down_and_inject,
+            HcProjectionLayout::Separate { .. }
+        ));
+
+        // Verify fused MoE gate_up split
+        let moe = weights.resolve_moe_experts(0).unwrap();
+        match moe {
+            MoeExpertLayout::FusedGateUp { gate_up, .. } => {
+                let (gate_bytes, up_bytes) =
+                    weights.split_fused_gate_up_g64_bytes(&gate_up).unwrap();
+                match (gate_bytes, up_bytes) {
+                    (
+                        LoadedLinearBytes::Bf16 { weight: g },
+                        LoadedLinearBytes::Bf16 { weight: u },
+                    ) => {
+                        assert_eq!(g.len(), 2 * 64 * 64 * 2);
+                        assert_eq!(u.len(), 2 * 64 * 64 * 2);
+                        // Expert 0 gate starts at row 0, up starts at row 64
+                        assert_eq!(&g[0..64 * 2], &bf16_bytes(&gate_up_vals[0..64])[..]);
+                        assert_eq!(
+                            &u[0..64 * 2],
+                            &bf16_bytes(&gate_up_vals[64 * 64..65 * 64])[..]
+                        );
+                    }
+                    _ => panic!("expected BF16 split"),
+                }
+            }
+            other => panic!("expected FusedGateUp, got {other:?}"),
+        }
+
+        // Verify lazy mmap PLE row lookups across shard boundary (row 2 in shard 0, row 6 in shard 1)
+        let ple = weights.open_ple_table(1).expect("open mmap PLE table");
+        assert_eq!(ple.layout(), PleMmapLayout::ShardedFlat { shard_count: 2 });
+        assert_eq!(ple.row_count(), 8);
+        assert_eq!(ple.row_width(), ple_width);
+        assert_eq!(ple.disk_bytes(), expected_ple_bytes);
+
+        let mut row2 = vec![0.0f32; ple_width];
+        ple.read_row_f32(2, &mut row2).unwrap();
+        for c in 0..ple_width {
+            let expected = (ple_q0[2 * ple_width + c] as f32) * 0.75 + 0.0;
+            assert!((row2[c] - expected).abs() < 1e-6);
+        }
+
+        let mut row6 = vec![0.0f32; ple_width];
+        ple.read_row_f32(6, &mut row6).unwrap(); // shard 1, local row 1: scale=0.25, bias=-0.25
+        for c in 0..ple_width {
+            let expected = (ple_q1[ple_width + c] as f32) * 0.25 - 0.25;
+            assert!((row6[c] - expected).abs() < 1e-6);
+        }
+
+        // Negative controls
+        assert!(ple.read_row_f32(8, &mut row6).is_err());
+        assert!(weights.open_ple_table(0).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn negative_controls_reject_path_traversal_bad_g32_linear_and_wrong_hc_shape() {
+        // 1. Path traversal in model.safetensors.index.json
+        let dir = fresh_temp_dir("traversal");
+        fs::write(dir.join("config.json"), mini_config_json()).unwrap();
+        fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"weight_map": {"model.embed_tokens.weight": "../escape.safetensors"}}"#,
+        )
+        .unwrap();
+        assert!(Qwen4Weights::open(&dir).is_err());
+        let _ = fs::remove_dir_all(&dir);
+
+        // 2. G32 rejected for GPU linear projection (only allowed on PLE tables)
+        let dir2 = fresh_temp_dir("g32_linear");
+        fs::write(dir2.join("config.json"), mini_config_json()).unwrap();
+        let w = pack_affine_rows(&vec![1u32; 64 * 64], 64, 64, QuantBits::Q4);
+        write_safetensors_file(
+            &dir2.join("model.safetensors"),
+            &[
+                raw_tensor(
+                    "language_model.model.layers.0.self_attn.o_proj.weight",
+                    "U32",
+                    vec![64, 8],
+                    w,
+                ),
+                raw_tensor(
+                    "language_model.model.layers.0.self_attn.o_proj.scales",
+                    "BF16",
+                    vec![64, 2], // 64 / 2 = group_size 32!
+                    bf16_bytes(&vec![1.0f32; 64 * 2]),
+                ),
+                raw_tensor(
+                    "language_model.model.layers.0.self_attn.o_proj.biases",
+                    "BF16",
+                    vec![64, 2],
+                    bf16_bytes(&vec![0.0f32; 64 * 2]),
+                ),
+            ],
+        );
+        let loaded = Qwen4Weights::open(&dir2).unwrap();
+        assert_eq!(loaded.text_prefix(), "language_model.model.");
+        assert!(loaded
+            .resolve_text_linear("layers.0.self_attn.o_proj", 64, 64)
+            .is_err());
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn gpu_upload_linear_expands_g128_metadata_while_keeping_u32_zero_copy() {
+        let dir = fresh_temp_dir("gpu_g128");
+        fs::write(dir.join("config.json"), mini_config_json()).unwrap();
+        let rows = 8usize;
+        let cols = 128usize;
+        let q_vals: Vec<u32> = (0..rows * cols).map(|i| (i % 255) as u32).collect();
+        let packed = pack_affine_rows(&q_vals, rows, cols, QuantBits::Q8);
+        let scales = f32_bytes(&vec![0.5f32; rows]);
+        let biases = f32_bytes(&vec![-1.0f32; rows]);
+        write_safetensors_file(
+            &dir.join("model.safetensors"),
+            &[
+                raw_tensor(
+                    "model.layers.0.proj.weight",
+                    "U32",
+                    vec![rows, cols / 4],
+                    packed.clone(),
+                ),
+                raw_tensor("model.layers.0.proj.scales", "F32", vec![rows, 1], scales),
+                raw_tensor("model.layers.0.proj.biases", "F32", vec![rows, 1], biases),
+            ],
+        );
+
+        let weights = Qwen4Weights::open(&dir).unwrap();
+        let spec = weights
+            .resolve_text_linear("layers.0.proj", rows, cols)
+            .unwrap();
+        let device = Device::open(&[]).expect("open Metal device");
+        let upload = weights.upload_context(&device);
+        let gpu_w = upload.upload_linear(&spec).expect("upload G128 linear");
+        match gpu_w {
+            GpuLinearWeight::AffineG64(aff) => {
+                assert_eq!(aff.bits, QuantBits::Q8);
+                assert_eq!(aff.group_size, QUANT_GROUP_64);
+                assert!(aff.expanded_from_g128);
+                assert_eq!(aff.weight.read_range(0, packed.len()).unwrap(), packed);
+                assert_eq!(aff.scales.len(), rows * 2 * 2);
+                assert_eq!(aff.biases.len(), rows * 2 * 2);
+            }
+            other => panic!("expected AffineG64, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_safetensors_file_with_mod16(
+        path: &Path,
+        tensors: &[RawTensor],
+        data_base_mod16: usize,
+        tensor_align: usize,
+    ) {
+        let mut header = serde_json::Map::new();
+        let mut payload = Vec::new();
+        for t in tensors {
+            if tensor_align > 0 {
+                while !payload.len().is_multiple_of(tensor_align) {
+                    payload.push(0);
+                }
+            }
+            let start = payload.len();
+            payload.extend_from_slice(&t.bytes);
+            let end = payload.len();
+            header.insert(
+                t.name.to_owned(),
+                serde_json::json!({
+                    "dtype": t.dtype,
+                    "shape": t.shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+        }
+        let mut header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+        while (8 + header_bytes.len()) % 16 != data_base_mod16 {
+            header_bytes.push(b' ');
+        }
+        let mut out = Vec::with_capacity(8 + header_bytes.len() + payload.len());
+        out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&header_bytes);
+        out.extend_from_slice(&payload);
+        fs::write(path, out).expect("write safetensors");
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn gpu_upload_context_skips_zero_copy_for_unaligned_and_ple_shards() {
+        let dir = fresh_temp_dir("gpu_unaligned_shards");
+        fs::write(dir.join("config.json"), mini_config_json()).unwrap();
+
+        let rows = 8usize;
+        let cols = 64usize;
+        let q_vals: Vec<u32> = (0..rows * cols).map(|i| (i % 255) as u32).collect();
+        let packed = pack_affine_rows(&q_vals, rows, cols, QuantBits::Q8);
+        let scales = bf16_bytes(&vec![0.5f32; rows]);
+        let biases = bf16_bytes(&vec![-0.25f32; rows]);
+
+        // Shard 0: aligned GPU shard (data_base % 16 == 0), plus one individually
+        // unaligned (2 mod 4) scale tensor after a 2-byte dummy tensor.
+        let shard0 = "model-00001-of-00003.safetensors";
+        write_safetensors_file_with_mod16(
+            &dir.join(shard0),
+            &[
+                raw_tensor(
+                    "model.layers.0.aligned_proj.weight",
+                    "U32",
+                    vec![rows, cols / 4],
+                    packed.clone(),
+                ),
+                raw_tensor(
+                    "model.layers.0.dummy_scalar",
+                    "BF16",
+                    vec![1],
+                    bf16_bytes(&[1.0f32]),
+                ),
+                raw_tensor(
+                    "model.layers.0.aligned_proj.scales",
+                    "BF16",
+                    vec![rows, 1],
+                    scales.clone(),
+                ),
+                raw_tensor(
+                    "model.layers.0.aligned_proj.biases",
+                    "BF16",
+                    vec![rows, 1],
+                    biases.clone(),
+                ),
+            ],
+            0,
+            0,
+        );
+
+        // Shard 1: unaligned GPU shard (data_base % 16 == 8), matching real
+        // safetensors headers whose 8-byte alignment lands at 8 mod 16.
+        let shard1 = "model-00002-of-00003.safetensors";
+        write_safetensors_file_with_mod16(
+            &dir.join(shard1),
+            &[
+                raw_tensor(
+                    "model.layers.1.unaligned_proj.weight",
+                    "U32",
+                    vec![rows, cols / 4],
+                    packed.clone(),
+                ),
+                raw_tensor(
+                    "model.layers.1.unaligned_proj.scales",
+                    "BF16",
+                    vec![rows, 1],
+                    scales.clone(),
+                ),
+                raw_tensor(
+                    "model.layers.1.unaligned_proj.biases",
+                    "BF16",
+                    vec![rows, 1],
+                    biases.clone(),
+                ),
+            ],
+            8,
+            16,
+        );
+
+        // Shard 2: PLE-dominated shard (large PLE table + small GPU tensor).
+        let shard2 = "model-00003-of-00003.safetensors";
+        let ple_rows = 16usize;
+        let ple_width = 32usize;
+        let ple_vals: Vec<f32> = (0..ple_rows * ple_width)
+            .map(|i| ((i % 17) as f32) * 0.125)
+            .collect();
+        write_safetensors_file_with_mod16(
+            &dir.join(shard2),
+            &[
+                raw_tensor(
+                    "model.layers.1.ple.ple_embedding.ngram_embedding.weight",
+                    "BF16",
+                    vec![ple_rows, ple_width],
+                    bf16_bytes(&ple_vals),
+                ),
+                raw_tensor(
+                    "model.layers.2.tiny_proj.weight",
+                    "BF16",
+                    vec![4, 16],
+                    bf16_bytes(&vec![0.5f32; 4 * 16]),
+                ),
+            ],
+            0,
+            16,
+        );
+
+        let index = serde_json::json!({
+            "weight_map": {
+                "model.layers.0.aligned_proj.weight": shard0,
+                "model.layers.0.dummy_scalar": shard0,
+                "model.layers.0.aligned_proj.scales": shard0,
+                "model.layers.0.aligned_proj.biases": shard0,
+                "model.layers.1.unaligned_proj.weight": shard1,
+                "model.layers.1.unaligned_proj.scales": shard1,
+                "model.layers.1.unaligned_proj.biases": shard1,
+                "model.layers.1.ple.ple_embedding.ngram_embedding.weight": shard2,
+                "model.layers.2.tiny_proj.weight": shard2,
+            }
+        });
+        fs::write(
+            dir.join("model.safetensors.index.json"),
+            serde_json::to_vec(&index).unwrap(),
+        )
+        .unwrap();
+
+        let weights = Qwen4Weights::open(&dir).unwrap();
+        // Verify the test instrument actually produced the target offsets.
+        let m0_w = weights
+            .resolve_text_tensor("layers.0.aligned_proj.weight")
+            .unwrap();
+        let m0_s = weights
+            .resolve_text_tensor("layers.0.aligned_proj.scales")
+            .unwrap();
+        let m1_w = weights
+            .resolve_text_tensor("layers.1.unaligned_proj.weight")
+            .unwrap();
+        assert_eq!(m0_w.file_offset % 16, 0);
+        assert_eq!(m0_s.file_offset % 4, 2);
+        assert_eq!(m1_w.file_offset % 16, 8);
+
+        let device = Device::open(&[]).expect("open Metal device");
+        let upload = weights.upload_context(&device);
+        assert!(
+            upload.is_shard_zero_copy(0),
+            "aligned GPU shard must use zero-copy"
+        );
+        assert!(
+            !upload.is_shard_zero_copy(1),
+            "unaligned GPU shard (8 mod 16) must skip zero-copy MTLBuffer to avoid double-residency"
+        );
+        assert!(
+            !upload.is_shard_zero_copy(2),
+            "PLE-dominated shard must never enter Metal zero-copy GPU memory"
+        );
+
+        // Aligned shard weight stays aligned; its 2-mod-4 scale falls back to an aligned copy.
+        let s0 = weights
+            .resolve_text_linear("layers.0.aligned_proj", rows, cols)
+            .unwrap();
+        let g0 = upload.upload_linear(&s0).unwrap();
+        match g0 {
+            GpuLinearWeight::AffineG64(aff) => {
+                assert_eq!(aff.weight.gpu_address() % WEIGHT_BUFFER_ALIGNMENT as u64, 0);
+                assert_eq!(aff.scales.gpu_address() % SCALE_BUFFER_ALIGNMENT as u64, 0);
+                assert_eq!(aff.biases.gpu_address() % SCALE_BUFFER_ALIGNMENT as u64, 0);
+                assert_eq!(aff.weight.read_range(0, packed.len()).unwrap(), packed);
+                assert_eq!(aff.scales.read_range(0, scales.len()).unwrap(), scales);
+            }
+            other => panic!("expected AffineG64, got {other:?}"),
+        }
+
+        // Unaligned shard weight is copied via F_NOCACHE into a 16-byte aligned buffer.
+        let s1 = weights
+            .resolve_text_linear("layers.1.unaligned_proj", rows, cols)
+            .unwrap();
+        let g1 = upload.upload_linear(&s1).unwrap();
+        match g1 {
+            GpuLinearWeight::AffineG64(aff) => {
+                assert_eq!(aff.weight.gpu_address() % WEIGHT_BUFFER_ALIGNMENT as u64, 0);
+                assert_eq!(aff.scales.gpu_address() % SCALE_BUFFER_ALIGNMENT as u64, 0);
+                assert_eq!(aff.biases.gpu_address() % SCALE_BUFFER_ALIGNMENT as u64, 0);
+                assert_eq!(aff.weight.read_range(0, packed.len()).unwrap(), packed);
+            }
+            other => panic!("expected AffineG64, got {other:?}"),
+        }
+
+        // PLE table opens only shard 2 via `F_NOCACHE` pread (retaining zero `MappedShard`s)
+        // and remains readable after `Qwen4Weights` drops.
+        let ple = weights.open_ple_table(1).unwrap();
+        assert_eq!(ple.shards.iter().filter(|s| s.is_some()).count(), 0);
+        assert_eq!(ple.nocache_files.iter().filter(|f| f.is_some()).count(), 1);
+        assert!(ple.nocache_files[2].is_some());
+        assert!(ple.nocache_files[0].is_none());
+        assert!(ple.nocache_files[1].is_none());
+        drop(upload);
+        drop(weights);
+        let mut row = vec![0.0f32; ple_width];
+        ple.read_row_f32(3, &mut row).unwrap();
+        for c in 0..ple_width {
+            let want = bf16_to_f32(f32_to_bf16_rne(ple_vals[3 * ple_width + c]));
+            assert!((row[c] - want).abs() < 1e-6);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn norm_weight_centering_matches_upstream_checkpoint_rule() {
+        struct NormRuleCase<'a> {
+            label: &'a str,
+            specs: &'a [(&'a str, &'a [usize])],
+            expected: NormWeightCentering,
+        }
+
+        let zeros = bf16_bytes(&[0.0f32; 16]);
+        let cases = [
+            NormRuleCase {
+                label: "hf_prefix",
+                specs: &[(
+                    "model.language_model.layers.0.attn_hyper_connection.hc_norm.weight",
+                    &[16],
+                )],
+                expected: NormWeightCentering::ZeroCentered,
+            },
+            NormRuleCase {
+                label: "mlx_vlm_flat_shards",
+                specs: &[
+                    (
+                        "language_model.layers.0.attn_hyper_connection.hc_norm.weight",
+                        &[16],
+                    ),
+                    (
+                        "language_model.layers.1.ple.ple_embedding.ngram_embedding.shards.0.weight",
+                        &[2, 8],
+                    ),
+                ],
+                expected: NormWeightCentering::ZeroCentered,
+            },
+            NormRuleCase {
+                label: "mlx_converted_per_head",
+                specs: &[
+                    ("model.layers.0.attn_hyper_connection.hc_norm.weight", &[16]),
+                    (
+                        "model.layers.1.ple.ple_embedding.ngram_embedding.0.weight",
+                        &[2, 8],
+                    ),
+                ],
+                expected: NormWeightCentering::OneCentered,
+            },
+            NormRuleCase {
+                label: "language_model_per_head_already_folded",
+                specs: &[
+                    (
+                        "language_model.model.layers.0.attn_hyper_connection.hc_norm.weight",
+                        &[16],
+                    ),
+                    (
+                        "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.0.weight",
+                        &[2, 8],
+                    ),
+                ],
+                expected: NormWeightCentering::OneCentered,
+            },
+        ];
+
+        for case in &cases {
+            let dir = fresh_temp_dir(&format!("norm_rule_{}", case.label));
+            fs::write(dir.join("config.json"), mini_config_json()).unwrap();
+            let tensors: Vec<RawTensor> = case
+                .specs
+                .iter()
+                .map(|(name, shape)| raw_tensor(*name, "BF16", shape.to_vec(), zeros.clone()))
+                .collect();
+            write_safetensors_file(&dir.join("model.safetensors"), &tensors);
+
+            let loaded = Qwen4Weights::open(&dir).unwrap();
+            assert_eq!(
+                loaded.norm_weight_centering(),
+                case.expected,
+                "case {} failed",
+                case.label
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn norm_weight_centering_warning_handles_mixed_and_contradictory_layers() {
+        let build_qwen4 = |tag: &str, prefix: &str, means: [f32; 5]| -> Qwen4Weights {
+            let dir = fresh_temp_dir(tag);
+            fs::write(dir.join("config.json"), mini_config_json()).unwrap();
+            let names = [
+                format!("{prefix}layers.0.attn_hyper_connection.hc_norm.weight"),
+                format!("{prefix}layers.0.mlp_hyper_connection.hc_norm.weight"),
+                format!("{prefix}layers.1.attn_hyper_connection.hc_norm.weight"),
+                format!("{prefix}layers.1.mlp_hyper_connection.hc_norm.weight"),
+                format!("{prefix}hyper_connection_mixer.hc_norm.weight"),
+            ];
+            let tensors: Vec<RawTensor> = names
+                .iter()
+                .zip(means.iter())
+                .map(|(name, &val)| raw_tensor(name, "BF16", vec![16], bf16_bytes(&[val; 16])))
+                .collect();
+            write_safetensors_file(&dir.join("model.safetensors"), &tensors);
+            let loaded = Qwen4Weights::open(&dir).unwrap();
+            let _ = fs::remove_dir_all(&dir);
+            loaded
+        };
+
+        // Realistic MLX one-centered checkpoint where Layer-0 mlp hc_norm is ~0.28
+        // while other layers sit around 1.0-1.4 -> no false positive warning.
+        let mlx_mixed = build_qwen4("warn_mlx_mixed", "model.", [1.15, 0.28, 1.25, 1.35, 1.10]);
+        assert_eq!(
+            mlx_mixed.norm_weight_centering(),
+            NormWeightCentering::OneCentered
+        );
+        assert_eq!(mlx_mixed.norm_weight_centering_warning(), None);
+
+        // Contradictory MLX one-centered checkpoint with raw zero-centered weights -> warns.
+        let mlx_bad = build_qwen4("warn_mlx_bad", "model.", [0.02, -0.05, 0.08, 0.04, 0.01]);
+        assert_eq!(
+            mlx_bad.norm_weight_centering(),
+            NormWeightCentering::OneCentered
+        );
+        let warn = mlx_bad
+            .norm_weight_centering_warning()
+            .expect("contradictory OneCentered checkpoint must warn");
+        assert!(warn.starts_with("genie: warning: qwen4:"), "got: {warn}");
+
+        // Normal HF zero-centered checkpoint -> no warning.
+        let hf_ok = build_qwen4(
+            "warn_hf_ok",
+            "model.language_model.",
+            [0.05, -0.02, 0.12, 0.08, 0.03],
+        );
+        assert_eq!(
+            hf_ok.norm_weight_centering(),
+            NormWeightCentering::ZeroCentered
+        );
+        assert_eq!(hf_ok.norm_weight_centering_warning(), None);
+
+        // Contradictory HF zero-centered checkpoint with already-shifted weights -> warns.
+        let hf_bad = build_qwen4(
+            "warn_hf_bad",
+            "model.language_model.",
+            [1.10, 0.28, 1.22, 1.18, 1.05],
+        );
+        assert_eq!(
+            hf_bad.norm_weight_centering(),
+            NormWeightCentering::ZeroCentered
+        );
+        let warn = hf_bad
+            .norm_weight_centering_warning()
+            .expect("contradictory ZeroCentered checkpoint must warn");
+        assert!(warn.starts_with("genie: warning: qwen4:"), "got: {warn}");
+    }
+
+    #[test]
+    fn detect_vision_prefix_recognizes_model_vision_tower() {
+        let mut tensors = BTreeMap::new();
+        tensors.insert(
+            "model.vision_tower.patch_embed.proj.weight".to_owned(),
+            TensorMeta {
+                name: "model.vision_tower.patch_embed.proj.weight".to_owned(),
+                dtype: Dtype::Bf16,
+                shape: vec![1152, 1536],
+                shard_index: 0,
+                file_offset: 0,
+                byte_len: 0,
+            },
+        );
+        assert_eq!(
+            detect_vision_prefix(&tensors).as_deref(),
+            Some("model.vision_tower.")
+        );
+    }
+}

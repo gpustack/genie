@@ -1,0 +1,2714 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "device-tests"), allow(dead_code))]
+
+//! End-to-end CPU-vs-Metal GPU parity tests for [`qwen4::Qwen4Model`].
+//!
+//! Each test constructs a deterministic synthetic 4-layer Qwen4 checkpoint
+//! (`3 GDN + 1 QSA`, `ple_layer_ids = [2]` -> layer 1, `hc_count = 4`,
+//! `num_experts = 8`, `top_k = 2`, `shared_expert` + `shared_expert_gate`,
+//! `indexer_compress_ratio = 4`, `indexer_budget = 8`) on disk, builds an exact
+//! matching [`Qwen4CpuModel`] oracle from the stored (dequantized) weights, and
+//! verifies GPU runtime output parity across:
+//! - `BF16` weights (dense + sparse QSA, `KvFormat::{Fp32, Bf16, Int8}`, `forward_prefill_last`)
+//! - `Q4G64` stacked `switch_mlp` weights (`ActivationFormat::{Bf16, Auto}`)
+//! - `Q8G128 -> G64` expanded weights (`FusedGateUp` MoE layout + folded HC)
+//! - Full prefill vs token-by-token decode + `Qwen4SessionSnapshot` `to_bytes`/`from_bytes` restore
+//! - Multi-lane `c = 2` batched decode vs single-lane CPU reference (mixed dense + sparse lanes)
+//! - ViT vision tower encoding + `VisionInjection` with 3D `(t, h, w)` MRoPE
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use qwen4::config::Qwen4Config;
+use qwen4::hc::{HcCpuLayout, HcCpuWeights};
+use qwen4::ple::{InMemoryPleTable, PleCpuWeights, PleHashSpec};
+use qwen4::qsa::{QsaIndexerConfig, QsaIndexerCpuWeights};
+use qwen4::reference::{
+    GdnCpuWeights, LayerAttnCpuWeights, LayerPleCpuBundle, MoeCpuWeights, QsaAttnCpuWeights,
+    Qwen4CpuCache, Qwen4CpuModel, Qwen4LayerCpuWeights, SwigluCpuWeights,
+};
+use qwen4::vision::{Qwen4VisionCpuWeights, VisionBlockCpuWeights};
+use qwen4::weights::{bf16_to_f32, f32_to_bf16_rne, QuantBits};
+use serde_json::{json, Map, Value};
+
+#[cfg(feature = "device-tests")]
+use metal::kv_pool::KvFormat;
+#[cfg(feature = "device-tests")]
+use metal::nn::ActivationFormat;
+#[cfg(feature = "device-tests")]
+use qwen4::model::{Qwen4Model, Qwen4RuntimeOptions, Qwen4SessionSnapshot, VisionInjection};
+#[cfg(feature = "device-tests")]
+use qwen4::reference::compare_logits;
+#[cfg(feature = "device-tests")]
+use qwen4::vision::{vision_forward_cpu, VisionGrid};
+
+static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "genie_qwen4_parity_{}_{}_{}",
+            std::process::id(),
+            tag,
+            id
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp test dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn det_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+    let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+    (0..len)
+        .map(|_| {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let unit = ((s >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+            unit * scale
+        })
+        .collect()
+}
+
+fn round_bf16(vals: &[f32]) -> Vec<f32> {
+    vals.iter()
+        .map(|&v| bf16_to_f32(f32_to_bf16_rne(v)))
+        .collect()
+}
+
+fn f32_to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 2);
+    for &v in vals {
+        out.extend_from_slice(&f32_to_bf16_rne(v).to_le_bytes());
+    }
+    out
+}
+
+fn f32_to_le_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+/// Quantize a row-major `[rows, cols]` float matrix into affine `bits`-bit
+/// packed `U32` words + `BF16` `scales`/`biases` (`group_size`), returning
+/// `(packed_bytes, scales_bf16_bytes, biases_bf16_bytes, exact_dequantized_f32)`.
+fn quantize_affine(
+    vals: &[f32],
+    rows: usize,
+    cols: usize,
+    bits: QuantBits,
+    group_size: usize,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<f32>) {
+    assert_eq!(vals.len(), rows * cols);
+    assert!(cols.is_multiple_of(group_size));
+    let b = bits.bits() as usize;
+    let q_max = ((1u32 << b) - 1) as f32;
+    let words_per_row = bits.packed_words(cols);
+    let groups_per_row = cols / group_size;
+
+    let mut packed_bytes = Vec::with_capacity(rows * words_per_row * 4);
+    let mut scales_bytes = Vec::with_capacity(rows * groups_per_row * 2);
+    let mut biases_bytes = Vec::with_capacity(rows * groups_per_row * 2);
+    let mut dequant = vec![0.0f32; rows * cols];
+
+    for r in 0..rows {
+        let mut row_words = vec![0u32; words_per_row];
+        let row_in = &vals[r * cols..(r + 1) * cols];
+        let row_dq = &mut dequant[r * cols..(r + 1) * cols];
+
+        for g in 0..groups_per_row {
+            let g_in = &row_in[g * group_size..(g + 1) * group_size];
+            let mut min_v = f32::INFINITY;
+            let mut max_v = f32::NEG_INFINITY;
+            for &v in g_in {
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+            }
+            let raw_scale = if (max_v - min_v) > 1e-8 {
+                (max_v - min_v) / q_max
+            } else {
+                1.0 / q_max
+            };
+            let s_bf16 = f32_to_bf16_rne(raw_scale);
+            let b_bf16 = f32_to_bf16_rne(min_v);
+            let s_f = bf16_to_f32(s_bf16).max(1e-7);
+            let b_f = bf16_to_f32(b_bf16);
+            scales_bytes.extend_from_slice(&s_bf16.to_le_bytes());
+            biases_bytes.extend_from_slice(&b_bf16.to_le_bytes());
+
+            for (i, &val) in g_in.iter().enumerate() {
+                let col = g * group_size + i;
+                let q = ((val - b_f) / s_f).round().clamp(0.0, q_max) as u32;
+                row_dq[col] = b_f + s_f * (q as f32);
+
+                let bit_pos = col * b;
+                let word_idx = bit_pos >> 5;
+                let bit_off = bit_pos & 31;
+                row_words[word_idx] |= q << bit_off;
+                if bit_off + b > 32 {
+                    row_words[word_idx + 1] |= q >> (32 - bit_off);
+                }
+            }
+        }
+        for w in row_words {
+            packed_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+
+    (packed_bytes, scales_bytes, biases_bytes, dequant)
+}
+
+struct SafetensorsBuilder {
+    entries: Vec<(String, String, Vec<usize>, Vec<u8>)>,
+}
+
+impl SafetensorsBuilder {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    fn push_bf16(&mut self, name: &str, shape: Vec<usize>, vals: &[f32]) -> Vec<f32> {
+        let bytes = f32_to_bf16_bytes(vals);
+        self.entries
+            .push((name.to_owned(), "BF16".to_owned(), shape, bytes));
+        round_bf16(vals)
+    }
+
+    fn push_f32(&mut self, name: &str, shape: Vec<usize>, vals: &[f32]) -> Vec<f32> {
+        let bytes = f32_to_le_bytes(vals);
+        self.entries
+            .push((name.to_owned(), "F32".to_owned(), shape, bytes));
+        vals.to_vec()
+    }
+
+    fn push_linear(
+        &mut self,
+        base: &str,
+        out_f: usize,
+        in_f: usize,
+        vals: &[f32],
+        mode: LinearWeightMode,
+    ) -> Vec<f32> {
+        match mode {
+            LinearWeightMode::Bf16 => {
+                self.push_bf16(&format!("{base}.weight"), vec![out_f, in_f], vals)
+            }
+            LinearWeightMode::Affine { bits, group_size } => {
+                let (packed, scales, biases, dq) =
+                    quantize_affine(vals, out_f, in_f, bits, group_size);
+                let words = bits.packed_words(in_f);
+                let groups = in_f / group_size;
+                self.entries.push((
+                    format!("{base}.weight"),
+                    "U32".to_owned(),
+                    vec![out_f, words],
+                    packed,
+                ));
+                self.entries.push((
+                    format!("{base}.scales"),
+                    "BF16".to_owned(),
+                    vec![out_f, groups],
+                    scales,
+                ));
+                self.entries.push((
+                    format!("{base}.biases"),
+                    "BF16".to_owned(),
+                    vec![out_f, groups],
+                    biases,
+                ));
+                dq
+            }
+        }
+    }
+
+    fn push_stacked_linear(
+        &mut self,
+        base: &str,
+        num_experts: usize,
+        out_f: usize,
+        in_f: usize,
+        vals: &[f32],
+        mode: LinearWeightMode,
+    ) -> Vec<f32> {
+        match mode {
+            LinearWeightMode::Bf16 => self.push_bf16(
+                &format!("{base}.weight"),
+                vec![num_experts, out_f, in_f],
+                vals,
+            ),
+            LinearWeightMode::Affine { bits, group_size } => {
+                let (packed, scales, biases, dq) =
+                    quantize_affine(vals, num_experts * out_f, in_f, bits, group_size);
+                let words = bits.packed_words(in_f);
+                let groups = in_f / group_size;
+                self.entries.push((
+                    format!("{base}.weight"),
+                    "U32".to_owned(),
+                    vec![num_experts, out_f, words],
+                    packed,
+                ));
+                self.entries.push((
+                    format!("{base}.scales"),
+                    "BF16".to_owned(),
+                    vec![num_experts, out_f, groups],
+                    scales,
+                ));
+                self.entries.push((
+                    format!("{base}.biases"),
+                    "BF16".to_owned(),
+                    vec![num_experts, out_f, groups],
+                    biases,
+                ));
+                dq
+            }
+        }
+    }
+
+    fn write_with_layout(&self, path: &Path, data_base_mod16: usize, tensor_align: usize) {
+        let mut header_map = Map::new();
+        let mut data = Vec::new();
+        for (name, dtype, shape, bytes) in &self.entries {
+            if tensor_align > 0 {
+                while !data.len().is_multiple_of(tensor_align) {
+                    data.push(0);
+                }
+            }
+            let start = data.len();
+            data.extend_from_slice(bytes);
+            let end = data.len();
+            header_map.insert(
+                name.clone(),
+                json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+        }
+        let mut header_bytes = serde_json::to_vec(&Value::Object(header_map)).unwrap();
+        if data_base_mod16 == 0 {
+            // Pad header with trailing spaces so data starts on a 64-byte boundary.
+            while !(8 + header_bytes.len()).is_multiple_of(64) {
+                header_bytes.push(b' ');
+            }
+        } else {
+            // Pad header with trailing spaces so `8 + header_len` lands at
+            // `data_base_mod16` (e.g. `8 mod 16`, matching real 8-byte aligned
+            // safetensors headers).
+            while (8 + header_bytes.len()) % 16 != data_base_mod16 {
+                header_bytes.push(b' ');
+            }
+        }
+        let mut file_bytes = Vec::with_capacity(8 + header_bytes.len() + data.len());
+        file_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        file_bytes.extend_from_slice(&header_bytes);
+        file_bytes.extend_from_slice(&data);
+        fs::write(path, file_bytes).expect("write safetensors");
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LinearWeightMode {
+    Bf16,
+    Affine { bits: QuantBits, group_size: usize },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum MoeStorageKind {
+    SwitchMlp,
+    FusedGateUp,
+}
+
+struct SyntheticFixture {
+    dir: TempDir,
+    cpu_model: Qwen4CpuModel,
+    vision_cfg: Option<qwen4::config::Qwen4VisionConfig>,
+    vision_cpu: Option<Qwen4VisionCpuWeights>,
+}
+
+/// Build a deterministic synthetic 4-layer Qwen4 checkpoint on disk alongside
+/// its exact dequantized [`Qwen4CpuModel`] oracle.
+fn build_synthetic_checkpoint(
+    tag: &str,
+    mode: LinearWeightMode,
+    moe_kind: MoeStorageKind,
+    folded_hc: bool,
+    with_vision: bool,
+) -> SyntheticFixture {
+    build_synthetic_checkpoint_with_layout(tag, mode, moe_kind, folded_hc, with_vision, 0, 16)
+}
+
+fn build_synthetic_checkpoint_with_layout(
+    tag: &str,
+    mode: LinearWeightMode,
+    moe_kind: MoeStorageKind,
+    folded_hc: bool,
+    with_vision: bool,
+    data_base_mod16: usize,
+    tensor_align: usize,
+) -> SyntheticFixture {
+    build_synthetic_checkpoint_with_options(
+        tag,
+        mode,
+        moe_kind,
+        folded_hc,
+        with_vision,
+        data_base_mod16,
+        tensor_align,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_synthetic_checkpoint_with_options(
+    tag: &str,
+    mode: LinearWeightMode,
+    moe_kind: MoeStorageKind,
+    folded_hc: bool,
+    with_vision: bool,
+    data_base_mod16: usize,
+    tensor_align: usize,
+    mlx_one_centered: bool,
+) -> SyntheticFixture {
+    let dir = TempDir::new(tag);
+
+    let quant_json = match mode {
+        LinearWeightMode::Bf16 => Value::Null,
+        LinearWeightMode::Affine { bits, group_size } => json!({
+            "group_size": group_size,
+            "bits": bits.bits(),
+            "mode": "affine"
+        }),
+    };
+
+    let vision_json = if with_vision {
+        json!({
+            "model_type": "qwen4_moe_vision",
+            "depth": 2,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_heads": 4,
+            "in_channels": 3,
+            "patch_size": 2,
+            "spatial_merge_size": 2,
+            "temporal_patch_size": 2,
+            "out_hidden_size": 128,
+            "num_position_embeddings": 16
+        })
+    } else {
+        Value::Null
+    };
+
+    let mut cfg_obj: Value = serde_json::from_str(
+        r#"{
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "model_type": "qwen4_moe",
+        "image_token_id": 120,
+        "video_token_id": 121,
+        "vision_start_token_id": 122,
+        "vision_end_token_id": 123,
+        "text_config": {
+            "model_type": "qwen4_moe_text",
+            "hidden_size": 128,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "vocab_size": 128,
+            "max_position_embeddings": 256,
+            "rms_norm_eps": 1e-6,
+            "full_attention_interval": 4,
+            "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "linear_key_head_dim": 32,
+            "linear_value_head_dim": 32,
+            "linear_conv_kernel_dim": 4,
+            "indexer_n_heads": 2,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 32,
+            "indexer_budget": 8,
+            "indexer_compress_ratio": 4,
+            "num_experts": 8,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 128,
+            "shared_expert_intermediate_size": 128,
+            "norm_topk_prob": true,
+            "hc_count": 4,
+            "hc_lowrank": 128,
+            "ple_layer_ids": [2],
+            "ple_embed_dim": 128,
+            "ple_conv_kernel_size": 4,
+            "ngram_size": 3,
+            "heads_per_ngram": 2,
+            "ngram_vocab_size_base": 11,
+            "make_ngram_vocab_size_divisible_by": 4,
+            "split_ngram_parts": 2,
+            "seed": 42,
+            "output_gate_type": "sigmoid",
+            "eos_token_id": [15],
+            "rope_parameters": {
+                "rope_theta": 10000000.0,
+                "partial_rotary_factor": 0.25,
+                "mrope_section": [3, 3, 2],
+                "mrope_interleaved": true
+            }
+        }
+    }"#,
+    )
+    .unwrap();
+    if !quant_json.is_null() {
+        cfg_obj["quantization"] = quant_json;
+    }
+    if !vision_json.is_null() {
+        cfg_obj["vision_config"] = vision_json;
+    }
+    let cfg_str = serde_json::to_string_pretty(&cfg_obj).unwrap();
+    fs::write(dir.path().join("config.json"), &cfg_str).expect("write config.json");
+
+    let cfg = Qwen4Config::from_json_str(&cfg_str).unwrap();
+    let text = &cfg.text;
+    let h = text.hidden_size;
+    let hc_count = text.hc_count;
+    let hc_hidden = text.hc_hidden_size();
+    let hc_lowrank = text.hc_lowrank;
+    let pfx = if mlx_one_centered {
+        "model."
+    } else {
+        "model.language_model."
+    };
+
+    let mut sb = SafetensorsBuilder::new();
+
+    // Helper: write a norm tensor in BF16 (as `1 + w` for MLX checkpoints or raw
+    // zero-centered `w` for HF checkpoints) and return the exact zero-centered
+    // `w_cpu` for the CPU reference (`1.0 + w_cpu == stored_one_centered`).
+    let push_norm = |sb: &mut SafetensorsBuilder, name: &str, zero_centered: &[f32]| -> Vec<f32> {
+        if mlx_one_centered {
+            let stored: Vec<f32> = zero_centered.iter().map(|&v| 1.0 + v).collect();
+            let dq = sb.push_bf16(name, vec![stored.len()], &stored);
+            dq.into_iter().map(|v| v - 1.0).collect()
+        } else {
+            sb.push_bf16(name, vec![zero_centered.len()], zero_centered)
+        }
+    };
+
+    // 1. Embeddings & LM head.
+    let embed_tokens = sb.push_linear(
+        &format!("{pfx}embed_tokens"),
+        text.vocab_size,
+        h,
+        &det_vec(text.vocab_size * h, 10, 0.25),
+        mode,
+    );
+    let lm_head = sb.push_linear(
+        "lm_head",
+        text.vocab_size,
+        h,
+        &det_vec(text.vocab_size * h, 20, 0.08),
+        mode,
+    );
+
+    // 2. Final MixOnly HC mixer (no standalone final_norm).
+    let final_hc_norm = push_norm(
+        &mut sb,
+        &format!("{pfx}hyper_connection_mixer.hc_norm.weight"),
+        &det_vec(hc_hidden, 30, 0.1),
+    );
+    let final_hc_down = sb.push_linear(
+        &format!("{pfx}hyper_connection_mixer.input_mix_weight_down"),
+        hc_lowrank,
+        hc_hidden,
+        &det_vec(hc_lowrank * hc_hidden, 31, 0.06),
+        mode,
+    );
+    let final_hc_up = sb.push_linear(
+        &format!("{pfx}hyper_connection_mixer.input_mix_weight_up"),
+        hc_hidden,
+        hc_lowrank,
+        &det_vec(hc_hidden * hc_lowrank, 32, 0.06),
+        mode,
+    );
+    let hyper_connection_mixer = HcCpuWeights {
+        hc_count,
+        hidden_size: h,
+        hc_lowrank,
+        rms_norm_eps: text.rms_norm_eps,
+        hc_norm: final_hc_norm,
+        input_mix_up: final_hc_up,
+        layout: HcCpuLayout::MixOnly {
+            down: final_hc_down,
+        },
+    };
+
+    // 3. Hybrid decoder layers.
+    let mut layers = Vec::with_capacity(text.num_hidden_layers);
+    for layer_idx in 0..text.num_hidden_layers {
+        let base = 1000 + (layer_idx as u64) * 100;
+        let lp = format!("{pfx}layers.{layer_idx}");
+
+        // Optional PLE layer.
+        let ple = if text.is_ple_layer(layer_idx) {
+            let hash_spec = PleHashSpec::from_config(text, layer_idx).unwrap();
+            let table_raw = det_vec(
+                hash_spec.padded_vocab_size * hash_spec.ple_head_dim,
+                base + 1,
+                0.2,
+            );
+            let table_dq = if mlx_one_centered {
+                let mut flat_dq =
+                    vec![0.0f32; hash_spec.padded_vocab_size * hash_spec.ple_head_dim];
+                for head_idx in 0..hash_spec.ngram_heads {
+                    let rows = hash_spec.head_vocab_sizes[head_idx] as usize;
+                    let start = hash_spec.head_offsets[head_idx] as usize;
+                    let slice = &table_raw
+                        [start * hash_spec.ple_head_dim..(start + rows) * hash_spec.ple_head_dim];
+                    let dq = sb.push_bf16(
+                        &format!("{lp}.ple.ple_embedding.ngram_embedding.{head_idx}.weight"),
+                        vec![rows, hash_spec.ple_head_dim],
+                        slice,
+                    );
+                    flat_dq
+                        [start * hash_spec.ple_head_dim..(start + rows) * hash_spec.ple_head_dim]
+                        .copy_from_slice(&dq);
+                }
+                flat_dq
+            } else {
+                sb.push_bf16(
+                    &format!("{lp}.ple.ple_embedding.ngram_embedding.weight"),
+                    vec![hash_spec.padded_vocab_size, hash_spec.ple_head_dim],
+                    &table_raw,
+                )
+            };
+            let key_proj = sb.push_linear(
+                &format!("{lp}.ple.key_proj"),
+                hc_hidden,
+                text.ple_embed_dim,
+                &det_vec(hc_hidden * text.ple_embed_dim, base + 2, 0.06),
+                mode,
+            );
+            let value_proj = sb.push_linear(
+                &format!("{lp}.ple.value_proj"),
+                h,
+                text.ple_embed_dim,
+                &det_vec(h * text.ple_embed_dim, base + 3, 0.06),
+                mode,
+            );
+            let norm_key = push_norm(
+                &mut sb,
+                &format!("{lp}.ple.norm_key.weight"),
+                &det_vec(hc_hidden, base + 4, 0.1),
+            );
+            let norm_query = push_norm(
+                &mut sb,
+                &format!("{lp}.ple.norm_query.weight"),
+                &det_vec(hc_hidden, base + 5, 0.1),
+            );
+            let norm_conv = push_norm(
+                &mut sb,
+                &format!("{lp}.ple.norm_conv.weight"),
+                &det_vec(hc_hidden, base + 6, 0.1),
+            );
+            let conv1d_weight = sb.push_bf16(
+                &format!("{lp}.ple.conv1d.weight"),
+                vec![hc_hidden, 1, text.ple_conv_kernel_size],
+                &det_vec(hc_hidden * text.ple_conv_kernel_size, base + 7, 0.12),
+            );
+            Some(LayerPleCpuBundle {
+                hash_spec: hash_spec.clone(),
+                table: InMemoryPleTable::new(
+                    hash_spec.padded_vocab_size,
+                    hash_spec.ple_head_dim,
+                    table_dq,
+                )
+                .unwrap(),
+                weights: PleCpuWeights {
+                    hc_count,
+                    hidden_size: h,
+                    ple_embed_dim: text.ple_embed_dim,
+                    ple_conv_kernel_size: text.ple_conv_kernel_size,
+                    ngram_size: text.ngram_size,
+                    rms_norm_eps: text.rms_norm_eps,
+                    key_proj,
+                    value_proj,
+                    norm_key,
+                    norm_query,
+                    norm_conv,
+                    conv1d_weight,
+                },
+            })
+        } else {
+            None
+        };
+
+        // Attention HC (mix folded/separate across layers or force folded).
+        let use_folded_attn = folded_hc || (layer_idx % 2 == 1);
+        let attn_hc = push_hc(
+            &mut sb,
+            &format!("{lp}.attn_hyper_connection"),
+            hc_count,
+            h,
+            hc_lowrank,
+            text.rms_norm_eps,
+            base + 10,
+            use_folded_attn,
+            mode,
+            mlx_one_centered,
+        );
+
+        // Attention weights (GDN or QSA).
+        let attn = match text.layer_types[layer_idx] {
+            qwen4::config::Qwen4LayerType::LinearAttention => {
+                let ap = format!("{lp}.linear_attn");
+                let conv_dim = text.gdn_conv_dim();
+                let val_dim = text.gdn_value_dim();
+                let hv = text.linear_num_value_heads;
+                let dv = text.linear_value_head_dim;
+
+                let in_proj_qkv = sb.push_linear(
+                    &format!("{ap}.in_proj_qkv"),
+                    conv_dim,
+                    h,
+                    &det_vec(conv_dim * h, base + 20, 0.06),
+                    mode,
+                );
+                let in_proj_z = sb.push_linear(
+                    &format!("{ap}.in_proj_z"),
+                    val_dim,
+                    h,
+                    &det_vec(val_dim * h, base + 21, 0.06),
+                    mode,
+                );
+                // Small 4-row projections (`in_proj_a`, `in_proj_b`) match real Qwen4 BF16/quantized layouts.
+                let in_proj_a = sb.push_linear(
+                    &format!("{ap}.in_proj_a"),
+                    hv,
+                    h,
+                    &det_vec(hv * h, base + 22, 0.06),
+                    mode,
+                );
+                let in_proj_b = sb.push_linear(
+                    &format!("{ap}.in_proj_b"),
+                    hv,
+                    h,
+                    &det_vec(hv * h, base + 23, 0.06),
+                    mode,
+                );
+                let conv1d_weight = sb.push_bf16(
+                    &format!("{ap}.conv1d.weight"),
+                    vec![conv_dim, 1, text.linear_conv_kernel_dim],
+                    &det_vec(conv_dim * text.linear_conv_kernel_dim, base + 24, 0.12),
+                );
+                let a_log = sb.push_f32(
+                    &format!("{ap}.A_log"),
+                    vec![hv],
+                    &det_vec(hv, base + 25, 0.3)
+                        .into_iter()
+                        .map(|v| v - 1.0)
+                        .collect::<Vec<_>>(),
+                );
+                let dt_bias = sb.push_f32(
+                    &format!("{ap}.dt_bias"),
+                    vec![hv],
+                    &det_vec(hv, base + 26, 0.2),
+                );
+                let norm_weight = sb.push_bf16(
+                    &format!("{ap}.norm.weight"),
+                    vec![dv],
+                    &det_vec(dv, base + 27, 0.15)
+                        .into_iter()
+                        .map(|v| 1.0 + v)
+                        .collect::<Vec<_>>(),
+                );
+                let out_proj = sb.push_linear(
+                    &format!("{ap}.out_proj"),
+                    h,
+                    val_dim,
+                    &det_vec(h * val_dim, base + 28, 0.06),
+                    mode,
+                );
+
+                LayerAttnCpuWeights::Gdn(GdnCpuWeights {
+                    in_proj_qkv,
+                    in_proj_z,
+                    in_proj_a,
+                    in_proj_b,
+                    conv1d_weight,
+                    a_log,
+                    dt_bias,
+                    norm_weight,
+                    out_proj,
+                })
+            }
+            qwen4::config::Qwen4LayerType::QwenSparseAttention => {
+                let ap = format!("{lp}.self_attn");
+                let nq = text.num_attention_heads;
+                let nkv = text.num_key_value_heads;
+                let hd = text.head_dim;
+                let idx_cfg = QsaIndexerConfig::from_text_config(text).unwrap();
+                let idx_out = (idx_cfg.num_heads + idx_cfg.kv_heads) * idx_cfg.head_dim;
+
+                let q_proj = sb.push_linear(
+                    &format!("{ap}.q_proj"),
+                    2 * nq * hd,
+                    h,
+                    &det_vec(2 * nq * hd * h, base + 30, 0.06),
+                    mode,
+                );
+                let k_proj = sb.push_linear(
+                    &format!("{ap}.k_proj"),
+                    nkv * hd,
+                    h,
+                    &det_vec(nkv * hd * h, base + 31, 0.06),
+                    mode,
+                );
+                let v_proj = sb.push_linear(
+                    &format!("{ap}.v_proj"),
+                    nkv * hd,
+                    h,
+                    &det_vec(nkv * hd * h, base + 32, 0.06),
+                    mode,
+                );
+                let o_proj = sb.push_linear(
+                    &format!("{ap}.o_proj"),
+                    h,
+                    nq * hd,
+                    &det_vec(h * nq * hd, base + 33, 0.06),
+                    mode,
+                );
+                let q_norm = push_norm(
+                    &mut sb,
+                    &format!("{ap}.q_norm.weight"),
+                    &det_vec(hd, base + 34, 0.1),
+                );
+                let k_norm = push_norm(
+                    &mut sb,
+                    &format!("{ap}.k_norm.weight"),
+                    &det_vec(hd, base + 35, 0.1),
+                );
+                let index_qk_proj = sb.push_linear(
+                    &format!("{ap}.indexer.index_qk_proj"),
+                    idx_out,
+                    h,
+                    &det_vec(idx_out * h, base + 36, 0.08),
+                    mode,
+                );
+                let q_layernorm = push_norm(
+                    &mut sb,
+                    &format!("{ap}.indexer.q_layernorm.weight"),
+                    &det_vec(idx_cfg.head_dim, base + 37, 0.1),
+                );
+                let k_layernorm = push_norm(
+                    &mut sb,
+                    &format!("{ap}.indexer.k_layernorm.weight"),
+                    &det_vec(idx_cfg.head_dim, base + 38, 0.1),
+                );
+
+                LayerAttnCpuWeights::Qsa(QsaAttnCpuWeights {
+                    q_proj,
+                    k_proj,
+                    v_proj,
+                    o_proj,
+                    q_norm,
+                    k_norm,
+                    indexer: QsaIndexerCpuWeights {
+                        config: idx_cfg,
+                        hidden_size: h,
+                        index_qk_proj,
+                        q_layernorm,
+                        k_layernorm,
+                    },
+                })
+            }
+        };
+
+        // MLP HC.
+        let mlp_hc = push_hc(
+            &mut sb,
+            &format!("{lp}.mlp_hyper_connection"),
+            hc_count,
+            h,
+            hc_lowrank,
+            text.rms_norm_eps,
+            base + 40,
+            folded_hc,
+            mode,
+            mlx_one_centered,
+        );
+
+        // MoE + shared expert.
+        let mp = format!("{lp}.mlp");
+        let e = text.num_experts;
+        let inter = text.moe_intermediate_size;
+        let shared_inter = text.shared_expert_intermediate_size;
+
+        // Keep router logits cleanly separated in BF16 so top-k selection cannot flip on tiny FP32 ties.
+        let router_gate = sb.push_bf16(
+            &format!("{mp}.gate.weight"),
+            vec![e, h],
+            &det_vec(e * h, base + 50, 0.25),
+        );
+
+        let gate_raw = det_vec(e * inter * h, base + 51, 0.06);
+        let up_raw = det_vec(e * inter * h, base + 52, 0.06);
+        let down_raw = det_vec(e * h * inter, base + 53, 0.06);
+
+        let (gate_dq, up_dq, down_dq) = match moe_kind {
+            MoeStorageKind::SwitchMlp => {
+                let g = sb.push_stacked_linear(
+                    &format!("{mp}.switch_mlp.gate_proj"),
+                    e,
+                    inter,
+                    h,
+                    &gate_raw,
+                    mode,
+                );
+                let u = sb.push_stacked_linear(
+                    &format!("{mp}.switch_mlp.up_proj"),
+                    e,
+                    inter,
+                    h,
+                    &up_raw,
+                    mode,
+                );
+                let d = sb.push_stacked_linear(
+                    &format!("{mp}.switch_mlp.down_proj"),
+                    e,
+                    h,
+                    inter,
+                    &down_raw,
+                    mode,
+                );
+                (g, u, d)
+            }
+            MoeStorageKind::FusedGateUp => {
+                let mut fused_raw = Vec::with_capacity(e * 2 * inter * h);
+                for exp in 0..e {
+                    fused_raw.extend_from_slice(&gate_raw[exp * inter * h..(exp + 1) * inter * h]);
+                    fused_raw.extend_from_slice(&up_raw[exp * inter * h..(exp + 1) * inter * h]);
+                }
+                let fused_dq = sb.push_stacked_linear(
+                    &format!("{mp}.experts.gate_up_proj"),
+                    e,
+                    2 * inter,
+                    h,
+                    &fused_raw,
+                    mode,
+                );
+                let mut g = Vec::with_capacity(e * inter * h);
+                let mut u = Vec::with_capacity(e * inter * h);
+                for exp in 0..e {
+                    let b_off = exp * 2 * inter * h;
+                    g.extend_from_slice(&fused_dq[b_off..b_off + inter * h]);
+                    u.extend_from_slice(&fused_dq[b_off + inter * h..b_off + 2 * inter * h]);
+                }
+                let d = sb.push_stacked_linear(
+                    &format!("{mp}.experts.down_proj"),
+                    e,
+                    h,
+                    inter,
+                    &down_raw,
+                    mode,
+                );
+                (g, u, d)
+            }
+        };
+
+        let mut experts = Vec::with_capacity(e);
+        for exp in 0..e {
+            experts.push(SwigluCpuWeights {
+                gate_proj: gate_dq[exp * inter * h..(exp + 1) * inter * h].to_vec(),
+                up_proj: up_dq[exp * inter * h..(exp + 1) * inter * h].to_vec(),
+                down_proj: down_dq[exp * h * inter..(exp + 1) * h * inter].to_vec(),
+            });
+        }
+
+        let shared_gate_proj = sb.push_linear(
+            &format!("{mp}.shared_expert.gate_proj"),
+            shared_inter,
+            h,
+            &det_vec(shared_inter * h, base + 54, 0.06),
+            mode,
+        );
+        let shared_up_proj = sb.push_linear(
+            &format!("{mp}.shared_expert.up_proj"),
+            shared_inter,
+            h,
+            &det_vec(shared_inter * h, base + 55, 0.06),
+            mode,
+        );
+        let shared_down_proj = sb.push_linear(
+            &format!("{mp}.shared_expert.down_proj"),
+            h,
+            shared_inter,
+            &det_vec(h * shared_inter, base + 56, 0.06),
+            mode,
+        );
+        let shared_expert_gate = sb.push_bf16(
+            &format!("{mp}.shared_expert_gate.weight"),
+            vec![1, h],
+            &det_vec(h, base + 57, 0.15),
+        );
+
+        layers.push(Qwen4LayerCpuWeights {
+            ple,
+            attn_hc,
+            attn,
+            mlp_hc,
+            mlp: MoeCpuWeights {
+                router_gate,
+                experts,
+                shared_expert: SwigluCpuWeights {
+                    gate_proj: shared_gate_proj,
+                    up_proj: shared_up_proj,
+                    down_proj: shared_down_proj,
+                },
+                shared_expert_gate,
+            },
+        });
+    }
+
+    // 4. Optional synthetic ViT vision tower.
+    let vision_cpu = if let Some(vcfg) = cfg.vision.clone() {
+        let vp = "model.visual.";
+        let vh = vcfg.hidden_size;
+        let vi = vcfg.intermediate_size;
+        let patch_dim = vcfg.patch_dim().unwrap();
+        let merge_area = vcfg.spatial_merge_size * vcfg.spatial_merge_size;
+        let merger_w = merge_area * vh;
+
+        let patch_weight = sb.push_bf16(
+            &format!("{vp}patch_embed.proj.weight"),
+            vec![vh, patch_dim],
+            &det_vec(vh * patch_dim, 9001, 0.08),
+        );
+        let patch_bias = sb.push_bf16(
+            &format!("{vp}patch_embed.proj.bias"),
+            vec![vh],
+            &det_vec(vh, 9002, 0.05),
+        );
+        let pos_embed = sb.push_bf16(
+            &format!("{vp}pos_embed.weight"),
+            vec![vcfg.num_position_embeddings, vh],
+            &det_vec(vcfg.num_position_embeddings * vh, 9003, 0.1),
+        );
+
+        let mut blocks = Vec::with_capacity(vcfg.depth);
+        for b_idx in 0..vcfg.depth {
+            let bp = format!("{vp}blocks.{b_idx}");
+            let seed = 9100 + (b_idx as u64) * 30;
+            let norm1_weight = sb.push_bf16(
+                &format!("{bp}.norm1.weight"),
+                vec![vh],
+                &det_vec(vh, seed + 1, 0.1)
+                    .into_iter()
+                    .map(|v| 1.0 + v)
+                    .collect::<Vec<_>>(),
+            );
+            let norm1_bias = sb.push_bf16(
+                &format!("{bp}.norm1.bias"),
+                vec![vh],
+                &det_vec(vh, seed + 2, 0.05),
+            );
+            let qkv_weight = sb.push_bf16(
+                &format!("{bp}.attn.qkv.weight"),
+                vec![3 * vh, vh],
+                &det_vec(3 * vh * vh, seed + 3, 0.08),
+            );
+            let qkv_bias = sb.push_bf16(
+                &format!("{bp}.attn.qkv.bias"),
+                vec![3 * vh],
+                &det_vec(3 * vh, seed + 4, 0.05),
+            );
+            let proj_weight = sb.push_bf16(
+                &format!("{bp}.attn.proj.weight"),
+                vec![vh, vh],
+                &det_vec(vh * vh, seed + 5, 0.08),
+            );
+            let proj_bias = sb.push_bf16(
+                &format!("{bp}.attn.proj.bias"),
+                vec![vh],
+                &det_vec(vh, seed + 6, 0.05),
+            );
+            let norm2_weight = sb.push_bf16(
+                &format!("{bp}.norm2.weight"),
+                vec![vh],
+                &det_vec(vh, seed + 7, 0.1)
+                    .into_iter()
+                    .map(|v| 1.0 + v)
+                    .collect::<Vec<_>>(),
+            );
+            let norm2_bias = sb.push_bf16(
+                &format!("{bp}.norm2.bias"),
+                vec![vh],
+                &det_vec(vh, seed + 8, 0.05),
+            );
+            let fc1_weight = sb.push_bf16(
+                &format!("{bp}.mlp.linear_fc1.weight"),
+                vec![vi, vh],
+                &det_vec(vi * vh, seed + 9, 0.08),
+            );
+            let fc1_bias = sb.push_bf16(
+                &format!("{bp}.mlp.linear_fc1.bias"),
+                vec![vi],
+                &det_vec(vi, seed + 10, 0.05),
+            );
+            let fc2_weight = sb.push_bf16(
+                &format!("{bp}.mlp.linear_fc2.weight"),
+                vec![vh, vi],
+                &det_vec(vh * vi, seed + 11, 0.08),
+            );
+            let fc2_bias = sb.push_bf16(
+                &format!("{bp}.mlp.linear_fc2.bias"),
+                vec![vh],
+                &det_vec(vh, seed + 12, 0.05),
+            );
+            blocks.push(VisionBlockCpuWeights {
+                norm1_weight,
+                norm1_bias,
+                qkv_weight,
+                qkv_bias,
+                proj_weight,
+                proj_bias,
+                norm2_weight,
+                norm2_bias,
+                fc1_weight,
+                fc1_bias,
+                fc2_weight,
+                fc2_bias,
+            });
+        }
+
+        let merger_norm_weight = sb.push_bf16(
+            &format!("{vp}merger.norm.weight"),
+            vec![vh],
+            &det_vec(vh, 9501, 0.1)
+                .into_iter()
+                .map(|v| 1.0 + v)
+                .collect::<Vec<_>>(),
+        );
+        let merger_norm_bias = sb.push_bf16(
+            &format!("{vp}merger.norm.bias"),
+            vec![vh],
+            &det_vec(vh, 9502, 0.05),
+        );
+        let merger_fc1_weight = sb.push_bf16(
+            &format!("{vp}merger.linear_fc1.weight"),
+            vec![merger_w, merger_w],
+            &det_vec(merger_w * merger_w, 9503, 0.06),
+        );
+        let merger_fc1_bias = sb.push_bf16(
+            &format!("{vp}merger.linear_fc1.bias"),
+            vec![merger_w],
+            &det_vec(merger_w, 9504, 0.05),
+        );
+        let merger_fc2_weight = sb.push_bf16(
+            &format!("{vp}merger.linear_fc2.weight"),
+            vec![vcfg.out_hidden_size, merger_w],
+            &det_vec(vcfg.out_hidden_size * merger_w, 9505, 0.06),
+        );
+        let merger_fc2_bias = sb.push_bf16(
+            &format!("{vp}merger.linear_fc2.bias"),
+            vec![vcfg.out_hidden_size],
+            &det_vec(vcfg.out_hidden_size, 9506, 0.05),
+        );
+
+        Some(Qwen4VisionCpuWeights {
+            patch_weight,
+            patch_bias,
+            pos_embed,
+            blocks,
+            merger_norm_weight,
+            merger_norm_bias,
+            merger_fc1_weight,
+            merger_fc1_bias,
+            merger_fc2_weight,
+            merger_fc2_bias,
+        })
+    } else {
+        None
+    };
+
+    sb.write_with_layout(
+        &dir.path().join("model.safetensors"),
+        data_base_mod16,
+        tensor_align,
+    );
+
+    let cpu_model = Qwen4CpuModel {
+        config: cfg.text,
+        embed_tokens,
+        layers,
+        hyper_connection_mixer,
+        lm_head,
+    };
+
+    SyntheticFixture {
+        dir,
+        cpu_model,
+        vision_cfg: cfg.vision,
+        vision_cpu,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_hc(
+    sb: &mut SafetensorsBuilder,
+    prefix: &str,
+    hc_count: usize,
+    hidden_size: usize,
+    hc_lowrank: usize,
+    rms_norm_eps: f32,
+    seed: u64,
+    folded: bool,
+    mode: LinearWeightMode,
+    mlx_one_centered: bool,
+) -> HcCpuWeights {
+    let hc_hidden = hc_count * hidden_size;
+    let raw_hc_norm = det_vec(hc_hidden, seed + 1, 0.1);
+    let hc_norm = if mlx_one_centered {
+        let stored: Vec<f32> = raw_hc_norm.iter().map(|&v| 1.0 + v).collect();
+        sb.push_bf16(
+            &format!("{prefix}.hc_norm.weight"),
+            vec![hc_hidden],
+            &stored,
+        )
+        .into_iter()
+        .map(|v| v - 1.0)
+        .collect()
+    } else {
+        sb.push_bf16(
+            &format!("{prefix}.hc_norm.weight"),
+            vec![hc_hidden],
+            &raw_hc_norm,
+        )
+    };
+    let input_mix_up = sb.push_linear(
+        &format!("{prefix}.input_mix_weight_up"),
+        hc_hidden,
+        hc_lowrank,
+        &det_vec(hc_hidden * hc_lowrank, seed + 2, 0.06),
+        mode,
+    );
+    let layout = if folded {
+        let down_and_inject = sb.push_linear(
+            &format!("{prefix}.input_mix_weight_down"),
+            hc_lowrank + hc_count,
+            hc_hidden,
+            &det_vec((hc_lowrank + hc_count) * hc_hidden, seed + 3, 0.06),
+            mode,
+        );
+        HcCpuLayout::Folded { down_and_inject }
+    } else {
+        let down = sb.push_linear(
+            &format!("{prefix}.input_mix_weight_down"),
+            hc_lowrank,
+            hc_hidden,
+            &det_vec(hc_lowrank * hc_hidden, seed + 3, 0.06),
+            mode,
+        );
+        let inject = sb.push_linear(
+            &format!("{prefix}.block_inject_weight"),
+            hc_count,
+            hc_hidden,
+            &det_vec(hc_count * hc_hidden, seed + 4, 0.06),
+            mode,
+        );
+        HcCpuLayout::Separate { down, inject }
+    };
+    HcCpuWeights {
+        hc_count,
+        hidden_size,
+        hc_lowrank,
+        rms_norm_eps,
+        hc_norm,
+        input_mix_up,
+        layout,
+    }
+}
+
+#[cfg(feature = "device-tests")]
+fn min_row_cosine(a: &[f32], b: &[f32], vocab_size: usize) -> f64 {
+    assert_eq!(a.len(), b.len());
+    assert!(a.len().is_multiple_of(vocab_size));
+    let mut min_cos = 1.0f64;
+    for (ra, rb) in a.chunks_exact(vocab_size).zip(b.chunks_exact(vocab_size)) {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in ra.iter().zip(rb.iter()) {
+            let xf = f64::from(x);
+            let yf = f64::from(y);
+            dot += xf * yf;
+            na += xf * xf;
+            nb += yf * yf;
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+        min_cos = min_cos.min(cos);
+    }
+    min_cos
+}
+
+// ---------------------------------------------------------------------------
+// Device-free fixture smoke test (runs under `--no-default-features`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn synthetic_checkpoint_builder_round_trips_cpu_oracle() {
+    let fixture = build_synthetic_checkpoint(
+        "cpu_smoke",
+        LinearWeightMode::Bf16,
+        MoeStorageKind::SwitchMlp,
+        false,
+        false,
+    );
+    let weights = qwen4::Qwen4Weights::open(fixture.dir.path()).expect("open synthetic weights");
+    assert_eq!(
+        weights.norm_weight_centering(),
+        qwen4::NormWeightCentering::ZeroCentered
+    );
+    assert!(weights.gpu_weight_bytes() > 0);
+    assert!(weights.ple_disk_bytes() > 0);
+
+    let mut cache = Qwen4CpuCache::new(&fixture.cpu_model.config).unwrap();
+    let logits = fixture
+        .cpu_model
+        .forward(&[3, 15, 7, 22, 9, 41], None, &mut cache)
+        .unwrap();
+    assert_eq!(logits.len(), 6 * fixture.cpu_model.config.vocab_size);
+    assert!(logits.iter().all(|v| v.is_finite()));
+}
+
+// ---------------------------------------------------------------------------
+// Metal GPU vs CPU FP64/FP32 Parity Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn bf16_end_to_end_dense_sparse_and_kv_formats_parity() {
+    let fixture = build_synthetic_checkpoint(
+        "bf16_dense_sparse",
+        LinearWeightMode::Bf16,
+        MoeStorageKind::SwitchMlp,
+        false,
+        false,
+    );
+    let vocab = fixture.cpu_model.config.vocab_size;
+
+    // Dense (`seq_len = 6 <= budget 8`) followed by sparse 18-token prefill
+    // (`seq_len = 24 > budget 8`, 6 complete blocks vs topk 2, AND `rows = 18 > 16`
+    // exercising `conv1d_silu_prefill` + 3-bucket MoE GEMM).
+    let tokens_dense: Vec<u32> = vec![3, 15, 7, 22, 9, 41];
+    let tokens_sparse: Vec<u32> = vec![
+        5, 11, 19, 27, 15, 4, 33, 61, 8, 12, 44, 52, 71, 90, 14, 29, 83, 101,
+    ];
+
+    let mut cpu_cache = Qwen4CpuCache::new(&fixture.cpu_model.config).unwrap();
+    let cpu_dense = fixture
+        .cpu_model
+        .forward(&tokens_dense, None, &mut cpu_cache)
+        .unwrap();
+    let cpu_sparse = fixture
+        .cpu_model
+        .forward(&tokens_sparse, None, &mut cpu_cache)
+        .unwrap();
+
+    for (kv_format, min_cos_req) in [
+        (KvFormat::Fp32, 0.9999f64),
+        (KvFormat::Bf16, 0.9999f64),
+        (KvFormat::Int8, 0.9990f64),
+    ] {
+        let mut model = Qwen4Model::open(
+            fixture.dir.path(),
+            Qwen4RuntimeOptions::default()
+                .with_kv_format(kv_format)
+                .with_load_vision(false),
+        )
+        .expect("open BF16 Qwen4Model");
+
+        let res = model.resident_bytes();
+        assert!(res.gpu_weight_bytes > 0);
+        assert!(res.ple_disk_bytes > 0);
+        assert_eq!(res.gpu_total(), res.gpu_weight_bytes + res.scratch_bytes);
+
+        let mut sess = model.create_session(64).unwrap();
+        let gpu_dense = model
+            .forward_prefill(&mut sess, &tokens_dense, None, None)
+            .unwrap();
+        let cos_dense = min_row_cosine(&cpu_dense, &gpu_dense, vocab);
+        let (diff_dense, argmax_dense) = compare_logits(&cpu_dense, &gpu_dense, vocab);
+        assert!(
+            cos_dense >= min_cos_req,
+            "BF16/{kv_format:?} dense cosine {cos_dense} < {min_cos_req} (max_diff={diff_dense})"
+        );
+        assert!(
+            argmax_dense,
+            "BF16/{kv_format:?} dense argmax mismatch (cos={cos_dense}, max_diff={diff_dense})"
+        );
+
+        let gpu_sparse = model
+            .forward_prefill(&mut sess, &tokens_sparse, None, None)
+            .unwrap();
+        let cos_sparse = min_row_cosine(&cpu_sparse, &gpu_sparse, vocab);
+        let (diff_sparse, argmax_sparse) = compare_logits(&cpu_sparse, &gpu_sparse, vocab);
+        assert!(
+            cos_sparse >= min_cos_req,
+            "BF16/{kv_format:?} sparse cosine {cos_sparse} < {min_cos_req} (max_diff={diff_sparse})"
+        );
+        assert!(
+            argmax_sparse,
+            "BF16/{kv_format:?} sparse argmax mismatch (cos={cos_sparse}, max_diff={diff_sparse})"
+        );
+
+        // Verify `forward_prefill_last` matches the final row of `forward_prefill`.
+        // Note `rows = 1` uses the decode GEMV schedule while `rows > 1` uses
+        // the block/MMA schedule, so BF16/F16 staging rounds at ~1e-3.
+        let mut sess_last = model.create_session(64).unwrap();
+        let last_logits = model
+            .forward_prefill_last(&mut sess_last, &tokens_dense, None, None)
+            .unwrap();
+        let expected_last = &gpu_dense[(tokens_dense.len() - 1) * vocab..];
+        let last_cos = min_row_cosine(expected_last, &last_logits, vocab);
+        let (last_diff, last_argmax) = compare_logits(expected_last, &last_logits, vocab);
+        assert!(
+            last_cos >= 0.9999 && last_diff < 5e-3 && last_argmax,
+            "forward_prefill_last diverged: cos={last_cos}, max_diff={last_diff}, argmax={last_argmax}"
+        );
+    }
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn q4g64_stacked_weights_end_to_end_parity() {
+    let fixture = build_synthetic_checkpoint(
+        "q4g64_stacked",
+        LinearWeightMode::Affine {
+            bits: QuantBits::Q4,
+            group_size: 64,
+        },
+        MoeStorageKind::SwitchMlp,
+        false,
+        false,
+    );
+    let vocab = fixture.cpu_model.config.vocab_size;
+    let prompt: Vec<u32> = vec![1, 9, 15, 24, 37, 48, 59, 63, 72, 85, 91, 102, 11, 29];
+
+    let mut cpu_cache = Qwen4CpuCache::new(&fixture.cpu_model.config).unwrap();
+    let cpu_logits = fixture
+        .cpu_model
+        .forward(&prompt, None, &mut cpu_cache)
+        .unwrap();
+
+    for act_fmt in [ActivationFormat::Bf16, ActivationFormat::Auto] {
+        let mut model = Qwen4Model::open(
+            fixture.dir.path(),
+            Qwen4RuntimeOptions::default()
+                .with_kv_format(KvFormat::Fp32)
+                .with_activation_format(act_fmt)
+                .with_load_vision(false),
+        )
+        .expect("open Q4G64 Qwen4Model");
+        let mut sess = model.create_session(64).unwrap();
+        let gpu_logits = model
+            .forward_prefill(&mut sess, &prompt, None, None)
+            .unwrap();
+
+        let cos = min_row_cosine(&cpu_logits, &gpu_logits, vocab);
+        let (max_diff, argmax_ok) = compare_logits(&cpu_logits, &gpu_logits, vocab);
+        assert!(
+            cos >= 0.9999,
+            "Q4G64/{act_fmt:?} cosine {cos} < 0.9999 (max_diff={max_diff})"
+        );
+        assert!(
+            argmax_ok,
+            "Q4G64/{act_fmt:?} argmax mismatch (cos={cos}, max_diff={max_diff})"
+        );
+        let mut cpu_step = cpu_cache.clone();
+        let cpu_dec1 = fixture
+            .cpu_model
+            .forward(&[44], None, &mut cpu_step)
+            .unwrap();
+        let mut sess_b = model.create_session(64).unwrap();
+        let _ = model
+            .forward_prefill(&mut sess_b, &prompt[..8], None, None)
+            .unwrap();
+        let mut cpu_b = Qwen4CpuCache::new(&fixture.cpu_model.config).unwrap();
+        let _ = fixture
+            .cpu_model
+            .forward(&prompt[..8], None, &mut cpu_b)
+            .unwrap();
+        let cpu_dec_b = fixture.cpu_model.forward(&[77], None, &mut cpu_b).unwrap();
+
+        // Single-lane M=1 decode parity on Q4G64 (covers `hc_mxu_g64_r1`).
+        let mut sess_single = model.create_session(64).unwrap();
+        let _ = model
+            .forward_prefill(&mut sess_single, &prompt, None, None)
+            .unwrap();
+        let gpu_dec1 = model.forward_decode(&mut sess_single, 44, None).unwrap();
+        let cos_d1 = min_row_cosine(&cpu_dec1, &gpu_dec1, vocab);
+        assert!(
+            cos_d1 >= 0.9999,
+            "Q4G64/{act_fmt:?} M=1 decode cos {cos_d1}"
+        );
+
+        // Multi-lane c=2 batched decode parity on Q4G64 (covers `Fast Path A2`).
+        let mut batch_sessions = [&mut sess, &mut sess_b];
+        let gpu_batch = model
+            .forward_decode_batch(&mut batch_sessions, &[44, 77], None)
+            .unwrap();
+        let mut cpu_batch = Vec::with_capacity(2 * vocab);
+        cpu_batch.extend_from_slice(&cpu_dec1);
+        cpu_batch.extend_from_slice(&cpu_dec_b);
+        let cos_b2 = min_row_cosine(&cpu_batch, &gpu_batch, vocab);
+        assert!(
+            cos_b2 >= 0.9999,
+            "Q4G64/{act_fmt:?} c=2 batch decode cos {cos_b2}"
+        );
+
+        // Prefill > 16 rows (`24` tokens) to actually exercise W4A8 MXU / MoE paths when `act_fmt == Auto`.
+        let prompt_24: Vec<u32> = (0..24).map(|i| ((i * 11 + 5) % vocab) as u32).collect();
+        let mut cpu_24 = Qwen4CpuCache::new(&fixture.cpu_model.config).unwrap();
+        let cpu_logits_24 = fixture
+            .cpu_model
+            .forward(&prompt_24, None, &mut cpu_24)
+            .unwrap();
+        let mut sess_24 = model.create_session(64).unwrap();
+        let gpu_logits_24 = model
+            .forward_prefill(&mut sess_24, &prompt_24, None, None)
+            .unwrap();
+        let cos_24 = min_row_cosine(&cpu_logits_24, &gpu_logits_24, vocab);
+        let (max_diff_24, argmax_24) = compare_logits(&cpu_logits_24, &gpu_logits_24, vocab);
+        let min_cos = if act_fmt == ActivationFormat::Auto {
+            0.995
+        } else {
+            0.9999
+        };
+        assert!(
+            cos_24 >= min_cos,
+            "Q4G64/{act_fmt:?} 24-row prefill cosine {cos_24} < {min_cos} (max_diff={max_diff_24}, argmax_ok={argmax_24})"
+        );
+    }
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn q8g128_expanded_to_g64_fused_moe_and_folded_hc_parity() {
+    let fixture = build_synthetic_checkpoint(
+        "q8g128_fused_folded",
+        LinearWeightMode::Affine {
+            bits: QuantBits::Q8,
+            group_size: 128,
+        },
+        MoeStorageKind::FusedGateUp,
+        true,
+        false,
+    );
+    let vocab = fixture.cpu_model.config.vocab_size;
+    let prompt: Vec<u32> = vec![4, 17, 15, 31, 46, 58, 69, 81, 93, 105, 114, 12, 25, 38];
+
+    let mut cpu_cache = Qwen4CpuCache::new(&fixture.cpu_model.config).unwrap();
+    let cpu_logits = fixture
+        .cpu_model
+        .forward(&prompt, None, &mut cpu_cache)
+        .unwrap();
+
+    let mut model = Qwen4Model::open(
+        fixture.dir.path(),
+        Qwen4RuntimeOptions::default()
+            .with_kv_format(KvFormat::Bf16)
+            .with_load_vision(false),
+    )
+    .expect("open Q8G128 Qwen4Model");
+    let mut sess = model.create_session(64).unwrap();
+    let gpu_logits = model
+        .forward_prefill(&mut sess, &prompt, None, None)
+        .unwrap();
+
+    let cos = min_row_cosine(&cpu_logits, &gpu_logits, vocab);
+    let (max_diff, argmax_ok) = compare_logits(&cpu_logits, &gpu_logits, vocab);
+    assert!(
+        cos >= 0.9995,
+        "Q8G128->G64 cosine {cos} < 0.9995 (max_diff={max_diff})"
+    );
+    assert!(
+        argmax_ok,
+        "Q8G128->G64 argmax mismatch (cos={cos}, max_diff={max_diff})"
+    );
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn prefill_vs_step_decode_and_prefix_snapshot_restore_equivalence() {
+    let fixture = build_synthetic_checkpoint(
+        "snapshot_restore",
+        LinearWeightMode::Bf16,
+        MoeStorageKind::SwitchMlp,
+        false,
+        false,
+    );
+    let vocab = fixture.cpu_model.config.vocab_size;
+    // 14 tokens: prefix 9 (crosses 2 complete blocks) + 5 decode tokens (enters sparse regime at tok 12).
+    let full_tokens: Vec<u32> = vec![2, 14, 15, 21, 35, 42, 53, 64, 75, 86, 97, 108, 19, 31];
+    let split = 9;
+
+    let mut cpu_cache = Qwen4CpuCache::new(&fixture.cpu_model.config).unwrap();
+    let cpu_full = fixture
+        .cpu_model
+        .forward(&full_tokens, None, &mut cpu_cache)
+        .unwrap();
+
+    let mut model = Qwen4Model::open(
+        fixture.dir.path(),
+        Qwen4RuntimeOptions::default()
+            .with_kv_format(KvFormat::Bf16)
+            .with_load_vision(false),
+    )
+    .expect("open Qwen4Model");
+
+    // 1. Full prefill in one call.
+    let mut sess_prefill = model.create_session(64).unwrap();
+    let gpu_prefill = model
+        .forward_prefill(&mut sess_prefill, &full_tokens, None, None)
+        .unwrap();
+
+    // 2. Step-by-step decode from scratch.
+    let mut sess_step = model.create_session(64).unwrap();
+    let mut gpu_step = Vec::with_capacity(full_tokens.len() * vocab);
+    for &tok in &full_tokens {
+        let row = model.forward_decode(&mut sess_step, tok, None).unwrap();
+        gpu_step.extend_from_slice(&row);
+    }
+    let cos_pf_step = min_row_cosine(&gpu_prefill, &gpu_step, vocab);
+    let (diff_pf_step, argmax_pf_step) = compare_logits(&gpu_prefill, &gpu_step, vocab);
+    assert!(
+        cos_pf_step >= 0.9999 && argmax_pf_step,
+        "prefill vs step decode diverged: cos={cos_pf_step}, max_diff={diff_pf_step}"
+    );
+
+    // 3. Prefill prefix -> snapshot -> binary codec round-trip -> restore into fresh session -> decode tail.
+    let mut sess_prefix = model.create_session(64).unwrap();
+    let _ = model
+        .forward_prefill(&mut sess_prefix, &full_tokens[..split], None, None)
+        .unwrap();
+    let snap = sess_prefix.snapshot().unwrap();
+    assert_eq!(snap.seq_len, split);
+    let raw_bytes = snap.to_bytes();
+    let decoded_snap = Qwen4SessionSnapshot::from_bytes(&raw_bytes).unwrap();
+    assert_eq!(decoded_snap, snap);
+
+    // Continue original session directly.
+    let mut direct_tail = Vec::new();
+    for &tok in &full_tokens[split..] {
+        direct_tail.extend_from_slice(&model.forward_decode(&mut sess_prefix, tok, None).unwrap());
+    }
+
+    // Restore into a brand-new session and continue.
+    let mut sess_restored = model.create_session(64).unwrap();
+    sess_restored.restore(&decoded_snap).unwrap();
+    assert_eq!(sess_restored.seq_len(), split);
+    let mut restored_tail = Vec::new();
+    for &tok in &full_tokens[split..] {
+        restored_tail
+            .extend_from_slice(&model.forward_decode(&mut sess_restored, tok, None).unwrap());
+    }
+
+    let (restore_diff, restore_argmax) = compare_logits(&direct_tail, &restored_tail, vocab);
+    assert!(
+        restore_diff < 1e-4 && restore_argmax,
+        "snapshot/restore continuation diverged: max_diff={restore_diff}"
+    );
+    let cos_cpu = min_row_cosine(&cpu_full[split * vocab..], &restored_tail, vocab);
+    assert!(
+        cos_cpu >= 0.9999,
+        "restored tail vs CPU oracle cosine {cos_cpu} < 0.9999"
+    );
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn batched_decode_c2_parity_vs_single_lane_cpu() {
+    let fixture = build_synthetic_checkpoint(
+        "batch_c2",
+        LinearWeightMode::Affine {
+            bits: QuantBits::Q4,
+            group_size: 64,
+        },
+        MoeStorageKind::SwitchMlp,
+        false,
+        false,
+    );
+    let vocab = fixture.cpu_model.config.vocab_size;
+
+    // Lane 0 stays in dense QSA regime (len 5..8); Lane 1 runs in sparse QSA regime (len 13..16).
+    let prefix0: Vec<u32> = vec![3, 15, 22, 41, 67];
+    let prefix1: Vec<u32> = vec![9, 18, 27, 36, 45, 54, 15, 72, 81, 90, 99, 108, 117];
+    let steps0: Vec<u32> = vec![12, 34, 56];
+    let steps1: Vec<u32> = vec![78, 91, 23];
+
+    // Independent CPU reference caches.
+    let mut cpu0 = Qwen4CpuCache::new(&fixture.cpu_model.config).unwrap();
+    let mut cpu1 = Qwen4CpuCache::new(&fixture.cpu_model.config).unwrap();
+    let _ = fixture
+        .cpu_model
+        .forward(&prefix0, None, &mut cpu0)
+        .unwrap();
+    let _ = fixture
+        .cpu_model
+        .forward(&prefix1, None, &mut cpu1)
+        .unwrap();
+
+    let mut model = Qwen4Model::open(
+        fixture.dir.path(),
+        Qwen4RuntimeOptions::default()
+            .with_kv_format(KvFormat::Bf16)
+            .with_load_vision(false),
+    )
+    .expect("open Qwen4Model");
+    let mut s0 = model.create_session(64).unwrap();
+    let mut s1 = model.create_session(64).unwrap();
+    let _ = model
+        .forward_prefill(&mut s0, &prefix0, None, None)
+        .unwrap();
+    let _ = model
+        .forward_prefill(&mut s1, &prefix1, None, None)
+        .unwrap();
+
+    for step in 0..steps0.len() {
+        let ref0 = fixture
+            .cpu_model
+            .forward(&[steps0[step]], None, &mut cpu0)
+            .unwrap();
+        let ref1 = fixture
+            .cpu_model
+            .forward(&[steps1[step]], None, &mut cpu1)
+            .unwrap();
+
+        let batch_logits = model
+            .forward_decode_batch(&mut [&mut s0, &mut s1], &[steps0[step], steps1[step]], None)
+            .unwrap();
+        assert_eq!(batch_logits.len(), 2 * vocab);
+
+        let gpu0 = &batch_logits[0..vocab];
+        let gpu1 = &batch_logits[vocab..2 * vocab];
+
+        let cos0 = min_row_cosine(&ref0, gpu0, vocab);
+        let cos1 = min_row_cosine(&ref1, gpu1, vocab);
+        let (diff0, ok0) = compare_logits(&ref0, gpu0, vocab);
+        let (diff1, ok1) = compare_logits(&ref1, gpu1, vocab);
+
+        assert!(
+            cos0 >= 0.9999 && ok0,
+            "step {step} lane 0 parity failed: cos={cos0}, diff={diff0}, argmax={ok0}"
+        );
+        assert!(
+            cos1 >= 0.9999 && ok1,
+            "step {step} lane 1 parity failed: cos={cos1}, diff={diff1}, argmax={ok1}"
+        );
+    }
+    assert_eq!(s0.seq_len(), prefix0.len() + steps0.len());
+    assert_eq!(s1.seq_len(), prefix1.len() + steps1.len());
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn vision_token_injection_forward_smoke_and_parity() {
+    let fixture = build_synthetic_checkpoint(
+        "vision_inject",
+        LinearWeightMode::Bf16,
+        MoeStorageKind::SwitchMlp,
+        false,
+        true,
+    );
+    let vocab = fixture.cpu_model.config.vocab_size;
+    let vision_cpu = fixture.vision_cpu.as_ref().expect("vision CPU weights");
+    let vcfg = fixture.vision_cfg.as_ref().expect("vision config");
+
+    // 1 image grid: t=1, h=4, w=4 -> 16 patch rows -> 4 merged visual tokens (`out_hidden_size = 128`).
+    let grid = VisionGrid::new(1, 4, 4, vcfg.spatial_merge_size).unwrap();
+    let patch_dim = vcfg.patch_dim().unwrap();
+    let patches = det_vec(grid.patch_rows() * patch_dim, 7777, 0.5);
+
+    let cpu_vis_embs = vision_forward_cpu(vcfg, vision_cpu, &patches, &[grid]).unwrap();
+
+    let mut model = Qwen4Model::open(
+        fixture.dir.path(),
+        Qwen4RuntimeOptions::default()
+            .with_kv_format(KvFormat::Fp32)
+            .with_load_vision(true),
+    )
+    .expect("open multimodal Qwen4Model");
+    assert!(model.vision().is_some());
+
+    let gpu_vis_embs = model.encode_vision_patches(&patches, &[grid]).unwrap();
+    let vis_cos = min_row_cosine(&cpu_vis_embs, &gpu_vis_embs, vcfg.out_hidden_size);
+    assert!(vis_cos >= 0.9999, "vision tower cosine {vis_cos} < 0.9999");
+
+    // Prompt: [BOS, <|vision_start|>, <img0>, <img1>, <img2>, <img3>, <|vision_end|>, text0, text1]
+    let img_tok = model.config().image_token_id;
+    let vs_tok = model.config().vision_start_token_id;
+    let ve_tok = model.config().vision_end_token_id;
+    let input_ids = vec![
+        1, vs_tok, img_tok, img_tok, img_tok, img_tok, ve_tok, 17, 42,
+    ];
+    let positions: Vec<[i32; 3]> = vec![
+        [0, 0, 0],
+        [1, 1, 1],
+        [2, 2, 2],
+        [2, 2, 3],
+        [2, 3, 2],
+        [2, 3, 3],
+        [4, 4, 4],
+        [5, 5, 5],
+        [6, 6, 6],
+    ];
+    let vis_indices = [2usize, 3, 4, 5];
+
+    let mut cpu_cache = Qwen4CpuCache::new(&fixture.cpu_model.config).unwrap();
+    let cpu_logits = fixture
+        .cpu_model
+        .forward_with_vision_embeddings(
+            &input_ids,
+            Some(&positions),
+            Some((&vis_indices, &cpu_vis_embs)),
+            &mut cpu_cache,
+        )
+        .unwrap();
+
+    let mut sess_isolated = model.create_session(64).unwrap();
+    let gpu_logits_from_cpu_vis = model
+        .forward_prefill(
+            &mut sess_isolated,
+            &input_ids,
+            Some(&positions),
+            Some(VisionInjection {
+                token_indices: &vis_indices,
+                embeddings: &cpu_vis_embs,
+            }),
+        )
+        .unwrap();
+    let cos_iso = min_row_cosine(&cpu_logits, &gpu_logits_from_cpu_vis, vocab);
+    let (diff_iso, ok_iso) = compare_logits(&cpu_logits, &gpu_logits_from_cpu_vis, vocab);
+    assert!(
+        cos_iso >= 0.9999 && ok_iso,
+        "isolated vision injection + 3D MRoPE parity failed: cos={cos_iso}, max_diff={diff_iso}, argmax={ok_iso}"
+    );
+
+    let mut sess = model.create_session(64).unwrap();
+    let gpu_logits = model
+        .forward_prefill(
+            &mut sess,
+            &input_ids,
+            Some(&positions),
+            Some(VisionInjection {
+                token_indices: &vis_indices,
+                embeddings: &gpu_vis_embs,
+            }),
+        )
+        .unwrap();
+
+    let cos = min_row_cosine(&cpu_logits, &gpu_logits, vocab);
+    let (max_diff, argmax_ok) = compare_logits(&cpu_logits, &gpu_logits, vocab);
+    assert!(
+        cos >= 0.9995 && argmax_ok,
+        "multimodal end-to-end ViT+LM parity failed: cos={cos}, max_diff={max_diff}, argmax={argmax_ok}"
+    );
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn negative_controls_reject_invalid_inputs_and_snapshots() {
+    let fixture = build_synthetic_checkpoint(
+        "neg_controls",
+        LinearWeightMode::Bf16,
+        MoeStorageKind::SwitchMlp,
+        false,
+        false,
+    );
+    let mut model = Qwen4Model::open(
+        fixture.dir.path(),
+        Qwen4RuntimeOptions::default()
+            .with_kv_format(KvFormat::Bf16)
+            .with_load_vision(false),
+    )
+    .expect("open Qwen4Model");
+
+    // 1. Out-of-bounds context size rejected.
+    assert!(model.create_session(0).is_err());
+    assert!(model.create_session(9999).is_err());
+
+    let mut sess = model.create_session(8).unwrap();
+    // 2. Empty input_ids, OOB token ID, context overflow, mismatched positions, OOB vision index.
+    assert!(model.forward_prefill(&mut sess, &[], None, None).is_err());
+    assert!(model
+        .forward_prefill(&mut sess, &[999], None, None)
+        .is_err());
+    assert!(model
+        .forward_prefill(&mut sess, &[1, 2, 3, 4, 5, 6, 7, 8, 9], None, None)
+        .is_err());
+    assert!(model
+        .forward_prefill(&mut sess, &[1, 2], Some(&[[0, 0, 0]]), None)
+        .is_err());
+    assert!(model
+        .forward_prefill(
+            &mut sess,
+            &[1, 2],
+            None,
+            Some(VisionInjection {
+                token_indices: &[5],
+                embeddings: &vec![0.0f32; 128],
+            }),
+        )
+        .is_err());
+    // Session must remain untouched after rejected calls.
+    assert_eq!(sess.seq_len(), 0);
+
+    // 3. Valid prefill -> snapshot -> reject restore into smaller max_context or wrong kv_format.
+    let _ = model
+        .forward_prefill(&mut sess, &[1, 2, 3, 4, 5], None, None)
+        .unwrap();
+    let mut snap = sess.snapshot().unwrap();
+    let mut small_sess = model.create_session(4).unwrap();
+    assert!(small_sess.restore(&snap).is_err());
+
+    snap.kv_format = KvFormat::Fp32;
+    let mut fresh_sess = model.create_session(8).unwrap();
+    assert!(fresh_sess.restore(&snap).is_err());
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn end_to_end_gpu_parity_unaligned_safetensors_mod16_eq_8() {
+    use metal::nn::Device;
+    use qwen4::weights::Qwen4Weights;
+
+    // Exercise both Q8G128 (the exact failure mode from `lm_head.weight` and
+    // layers 16..39 on real Qwen4-35B-A3B shards with `data_base % 16 == 8`)
+    // and Q4G64 (tight tensor packing without 16-byte padding between tensors).
+    for (tag, mode, moe_kind, tensor_align) in [
+        (
+            "unaligned_q8g128",
+            LinearWeightMode::Affine {
+                bits: QuantBits::Q8,
+                group_size: 128,
+            },
+            MoeStorageKind::FusedGateUp,
+            16usize,
+        ),
+        (
+            "unaligned_q4g64_tight",
+            LinearWeightMode::Affine {
+                bits: QuantBits::Q4,
+                group_size: 64,
+            },
+            MoeStorageKind::SwitchMlp,
+            0usize,
+        ),
+    ] {
+        let fixture = build_synthetic_checkpoint_with_layout(
+            tag,
+            mode,
+            moe_kind,
+            false,
+            false,
+            8,
+            tensor_align,
+        );
+
+        // Verify the test instrument genuinely produced `data_base % 16 == 8`
+        // (unaligned weight offsets) and skipped zero-copy MTLBuffer wrapping.
+        let weights = Qwen4Weights::open(fixture.dir.path()).expect("open unaligned weights");
+        let lm_head_meta = weights
+            .resolve_lm_head_linear()
+            .expect("resolve lm_head")
+            .weight;
+        assert_eq!(
+            lm_head_meta.file_offset % 16,
+            8,
+            "{tag}: expected lm_head.weight file_offset % 16 == 8, got {}",
+            lm_head_meta.file_offset
+        );
+        let probe = Device::open(&[]).expect("open Metal probe");
+        let upload_ctx = weights.upload_context(&probe);
+        assert!(
+            !upload_ctx.is_shard_zero_copy(0),
+            "{tag}: unaligned shard must not retain a zero-copy MTLBuffer"
+        );
+        drop(upload_ctx);
+        drop(weights);
+
+        let mut model = Qwen4Model::open(
+            fixture.dir.path(),
+            Qwen4RuntimeOptions::default()
+                .with_kv_format(KvFormat::Fp32)
+                .with_load_vision(false),
+        )
+        .expect("open Qwen4Model on unaligned safetensors");
+
+        let vocab = fixture.cpu_model.config.vocab_size;
+        let prefill_tokens = [3u32, 11, 27, 42, 7, 19, 55, 64, 9, 14];
+        let decode_tokens = [21u32, 8, 37];
+
+        // CPU reference: prefill + 3 decode steps.
+        let mut cpu_cache = Qwen4CpuCache::new(&fixture.cpu_model.config).expect("CPU cache");
+        let cpu_prefill = fixture
+            .cpu_model
+            .forward(&prefill_tokens, None, &mut cpu_cache)
+            .expect("CPU prefill");
+        let mut cpu_decodes = Vec::new();
+        for &tok in &decode_tokens {
+            cpu_decodes.push(
+                fixture
+                    .cpu_model
+                    .forward(&[tok], None, &mut cpu_cache)
+                    .expect("CPU decode"),
+            );
+        }
+
+        // GPU runtime: prefill + 3 decode steps (exercises both multi-token
+        // tensor/MMA/GEMM and single-token row/GEMV kernels on unaligned shards).
+        let mut sess = model.create_session(32).expect("create session");
+        let gpu_prefill = model
+            .forward_prefill(&mut sess, &prefill_tokens, None, None)
+            .expect("GPU prefill on unaligned safetensors");
+        let prefill_cos = min_row_cosine(&cpu_prefill, &gpu_prefill, vocab);
+        let (prefill_diff, prefill_argmax) = compare_logits(&cpu_prefill, &gpu_prefill, vocab);
+        assert!(
+            prefill_cos >= 0.9995 && prefill_argmax,
+            "{tag}: prefill parity failed: cos={prefill_cos}, max_diff={prefill_diff}, argmax={prefill_argmax}"
+        );
+
+        for (step, &tok) in decode_tokens.iter().enumerate() {
+            let gpu_step = model
+                .forward_decode(&mut sess, tok, None)
+                .expect("GPU decode on unaligned safetensors");
+            let step_cos = min_row_cosine(&cpu_decodes[step], &gpu_step, vocab);
+            let (step_diff, step_argmax) = compare_logits(&cpu_decodes[step], &gpu_step, vocab);
+            assert!(
+                step_cos >= 0.9995 && step_argmax,
+                "{tag}: decode step {step} parity failed: cos={step_cos}, max_diff={step_diff}, argmax={step_argmax}"
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "device-tests")]
+fn mlx_one_centered_checkpoint_gpu_matches_cpu_reference() {
+    use qwen4::weights::Qwen4Weights;
+
+    let fixture = build_synthetic_checkpoint_with_options(
+        "mlx_one_centered_per_head",
+        LinearWeightMode::Affine {
+            bits: QuantBits::Q4,
+            group_size: 64,
+        },
+        MoeStorageKind::SwitchMlp,
+        true,
+        false,
+        0,
+        16,
+        true,
+    );
+
+    let weights = Qwen4Weights::open(fixture.dir.path()).expect("open MLX checkpoint");
+    assert_eq!(
+        weights.norm_weight_centering(),
+        qwen4::NormWeightCentering::OneCentered,
+        "MLX checkpoint (`model.*` + per-head `ngram_embedding.{{0..H-1}}.*`) must not fold +1.0 onto norms"
+    );
+    drop(weights);
+
+    let mut model = Qwen4Model::open(
+        fixture.dir.path(),
+        Qwen4RuntimeOptions::default()
+            .with_kv_format(KvFormat::Fp32)
+            .with_load_vision(false),
+    )
+    .expect("open Qwen4Model on MLX one-centered checkpoint");
+
+    let vocab = fixture.cpu_model.config.vocab_size;
+    let prefill_tokens = [1u32, 9, 15, 24, 37, 48, 59, 63, 72, 85, 91, 102, 11, 29];
+    let decode_tokens = [22u32, 9, 38];
+
+    let mut cpu_cache = Qwen4CpuCache::new(&fixture.cpu_model.config).expect("CPU cache");
+    let cpu_prefill = fixture
+        .cpu_model
+        .forward(&prefill_tokens, None, &mut cpu_cache)
+        .expect("CPU prefill");
+    let mut cpu_decodes = Vec::new();
+    for &tok in &decode_tokens {
+        cpu_decodes.push(
+            fixture
+                .cpu_model
+                .forward(&[tok], None, &mut cpu_cache)
+                .expect("CPU decode"),
+        );
+    }
+
+    let mut sess = model.create_session(64).expect("create session");
+    let gpu_prefill = model
+        .forward_prefill(&mut sess, &prefill_tokens, None, None)
+        .expect("GPU prefill on MLX one-centered checkpoint");
+    let prefill_cos = min_row_cosine(&cpu_prefill, &gpu_prefill, vocab);
+    let (prefill_diff, prefill_argmax) = compare_logits(&cpu_prefill, &gpu_prefill, vocab);
+    assert!(
+        prefill_cos >= 0.9999 && prefill_diff < 5e-3 && prefill_argmax,
+        "MLX one-centered prefill parity failed: cos={prefill_cos}, max_diff={prefill_diff}, argmax={prefill_argmax}"
+    );
+
+    for (step, &tok) in decode_tokens.iter().enumerate() {
+        let gpu_step = model
+            .forward_decode(&mut sess, tok, None)
+            .expect("GPU decode on MLX one-centered checkpoint");
+        let step_cos = min_row_cosine(&cpu_decodes[step], &gpu_step, vocab);
+        let (step_diff, step_argmax) = compare_logits(&cpu_decodes[step], &gpu_step, vocab);
+        assert!(
+            step_cos >= 0.9999 && step_diff < 5e-3 && step_argmax,
+            "MLX one-centered decode step {step} parity failed: cos={step_cos}, max_diff={step_diff}, argmax={step_argmax}"
+        );
+    }
+
+    // Negative control: double-folding `+1.0` onto the MLX one-centered norms
+    // (the bug fixed by gating `one_centered_norm_weights`) must diverge sharply.
+    let mut wrong_cpu = fixture.cpu_model.clone();
+    for v in &mut wrong_cpu.hyper_connection_mixer.hc_norm {
+        *v += 1.0;
+    }
+    for layer in &mut wrong_cpu.layers {
+        for v in &mut layer.attn_hc.hc_norm {
+            *v += 1.0;
+        }
+        for v in &mut layer.mlp_hc.hc_norm {
+            *v += 1.0;
+        }
+        if let Some(ple) = &mut layer.ple {
+            for v in &mut ple.weights.norm_key {
+                *v += 1.0;
+            }
+            for v in &mut ple.weights.norm_query {
+                *v += 1.0;
+            }
+            for v in &mut ple.weights.norm_conv {
+                *v += 1.0;
+            }
+        }
+        if let LayerAttnCpuWeights::Qsa(qsa) = &mut layer.attn {
+            for v in &mut qsa.q_norm {
+                *v += 1.0;
+            }
+            for v in &mut qsa.k_norm {
+                *v += 1.0;
+            }
+            for v in &mut qsa.indexer.q_layernorm {
+                *v += 1.0;
+            }
+            for v in &mut qsa.indexer.k_layernorm {
+                *v += 1.0;
+            }
+        }
+    }
+    let mut wrong_cache = Qwen4CpuCache::new(&wrong_cpu.config).expect("wrong CPU cache");
+    let wrong_prefill = wrong_cpu
+        .forward(&prefill_tokens, None, &mut wrong_cache)
+        .expect("wrong CPU prefill");
+    let (wrong_diff, _) = compare_logits(&wrong_prefill, &gpu_prefill, vocab);
+    assert!(
+        wrong_diff > 0.1,
+        "negative control failed: double-folded norms barely changed logits (max_diff={wrong_diff})"
+    );
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn sparse_qsa_direct_kv_snapshot_restore_across_fp32_bf16_int8() {
+    // End-to-end sparse QSA parity + mid-block prefix snapshot/restore with
+    // incremental block-pool means across all three direct-KV formats
+    // (`Fp32`, `Bf16`, `Int8`), exercising both prefill (`rows > 1`) and
+    // single-token decode (`rows == 1`) past the sparse budget boundary.
+    let fixture = build_synthetic_checkpoint(
+        "sparse_qsa_direct_kv_snap",
+        LinearWeightMode::Bf16,
+        MoeStorageKind::SwitchMlp,
+        false,
+        false,
+    );
+    let vocab = fixture.cpu_model.config.vocab_size;
+    // Budget = 8 (2 blocks of 4). Split at 11 (2 complete blocks + 3 partial
+    // tokens in `indexer_raw_keys`), then append a 5-token sparse prefill chunk
+    // (completing blocks 2 & 3 -> 4 complete blocks > topk 2) plus 4 decode steps.
+    let prefix: Vec<u32> = vec![4, 17, 29, 41, 53, 65, 77, 89, 101, 13, 25];
+    let chunk2: Vec<u32> = vec![37, 49, 61, 73, 85];
+    let decodes: Vec<u32> = vec![97, 109, 11, 23];
+
+    let mut full_tokens = Vec::new();
+    full_tokens.extend_from_slice(&prefix);
+    full_tokens.extend_from_slice(&chunk2);
+    full_tokens.extend_from_slice(&decodes);
+
+    let mut cpu_cache = Qwen4CpuCache::new(&fixture.cpu_model.config).unwrap();
+    let cpu_all = fixture
+        .cpu_model
+        .forward(&full_tokens, None, &mut cpu_cache)
+        .unwrap();
+
+    for (kv_format, min_cos_req, max_restore_diff) in [
+        (KvFormat::Fp32, 0.9999f64, 1e-4f32),
+        (KvFormat::Bf16, 0.9999f64, 2e-4f32),
+        (KvFormat::Int8, 0.9990f64, 5e-4f32),
+    ] {
+        let mut model = Qwen4Model::open(
+            fixture.dir.path(),
+            Qwen4RuntimeOptions::default()
+                .with_kv_format(kv_format)
+                .with_load_vision(false),
+        )
+        .expect("open Qwen4Model");
+
+        // 1. Prefill prefix -> snapshot (with partial block + pooled blocks).
+        let mut sess_orig = model.create_session(64).unwrap();
+        let _ = model
+            .forward_prefill(&mut sess_orig, &prefix, None, None)
+            .unwrap();
+        let snap = sess_orig.snapshot().unwrap();
+        assert_eq!(snap.seq_len, prefix.len());
+        let decoded = Qwen4SessionSnapshot::from_bytes(&snap.to_bytes()).unwrap();
+        assert_eq!(decoded, snap);
+
+        // 2. Continue original session through sparse prefill chunk + decode steps.
+        let orig_chunk2 = model
+            .forward_prefill(&mut sess_orig, &chunk2, None, None)
+            .unwrap();
+        let mut orig_decodes = Vec::with_capacity(decodes.len() * vocab);
+        for &tok in &decodes {
+            orig_decodes
+                .extend_from_slice(&model.forward_decode(&mut sess_orig, tok, None).unwrap());
+        }
+
+        // 3. Restore snapshot into fresh session and replay identical sparse tail.
+        let mut sess_restored = model.create_session(64).unwrap();
+        sess_restored.restore(&decoded).unwrap();
+        let rest_chunk2 = model
+            .forward_prefill(&mut sess_restored, &chunk2, None, None)
+            .unwrap();
+        let mut rest_decodes = Vec::with_capacity(decodes.len() * vocab);
+        for &tok in &decodes {
+            rest_decodes
+                .extend_from_slice(&model.forward_decode(&mut sess_restored, tok, None).unwrap());
+        }
+
+        // Restored session must match original session tightly on both prefill & decode.
+        let (c2_diff, c2_argmax) = compare_logits(&orig_chunk2, &rest_chunk2, vocab);
+        assert!(
+            c2_diff < max_restore_diff && c2_argmax,
+            "{kv_format:?} restored sparse chunk2 diverged: max_diff={c2_diff}"
+        );
+        let (dec_diff, dec_argmax) = compare_logits(&orig_decodes, &rest_decodes, vocab);
+        assert!(
+            dec_diff < max_restore_diff && dec_argmax,
+            "{kv_format:?} restored sparse decode diverged: max_diff={dec_diff}"
+        );
+
+        // Both must match the FP32 CPU reference on sparse prefill & sparse decode.
+        let cpu_c2 = &cpu_all[prefix.len() * vocab..(prefix.len() + chunk2.len()) * vocab];
+        let cpu_dec = &cpu_all[(prefix.len() + chunk2.len()) * vocab..];
+        let cos_c2 = min_row_cosine(cpu_c2, &rest_chunk2, vocab);
+        let (_, argmax_c2) = compare_logits(cpu_c2, &rest_chunk2, vocab);
+        assert!(
+            cos_c2 >= min_cos_req && argmax_c2,
+            "{kv_format:?} sparse chunk2 vs CPU failed: cos={cos_c2}, argmax={argmax_c2}"
+        );
+        let cos_dec = min_row_cosine(cpu_dec, &rest_decodes, vocab);
+        let (_, argmax_dec) = compare_logits(cpu_dec, &rest_decodes, vocab);
+        assert!(
+            cos_dec >= min_cos_req && argmax_dec,
+            "{kv_format:?} sparse decode vs CPU failed: cos={cos_dec}, argmax={argmax_dec}"
+        );
+    }
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn q8g64_fused_decode_and_batched_c2_parity_vs_cpu_reference() {
+    // Native Q8G64 (`Separate` HC + `SwitchMlp` MoE + PLE) exercises all five
+    // multi-projection Q8 decode/skinny fusion sites (`HC Separate` pair, `PLE`
+    // pair, `GDN` quad, `QSA` quad, and `MoE` quad) on both `M = 1` decode and
+    // `c = 2` (`M = 2`) skinny batched decode with zero duplicate weight copies.
+    let fixture = build_synthetic_checkpoint(
+        "q8g64_fused_decode_c2",
+        LinearWeightMode::Affine {
+            bits: QuantBits::Q8,
+            group_size: 64,
+        },
+        MoeStorageKind::SwitchMlp,
+        false,
+        false,
+    );
+    let q4_fixture = build_synthetic_checkpoint(
+        "q4g64_size_ref",
+        LinearWeightMode::Affine {
+            bits: QuantBits::Q4,
+            group_size: 64,
+        },
+        MoeStorageKind::SwitchMlp,
+        false,
+        false,
+    );
+
+    let mut model = Qwen4Model::open(
+        fixture.dir.path(),
+        Qwen4RuntimeOptions::default()
+            .with_kv_format(KvFormat::Fp32)
+            .with_load_vision(false),
+    )
+    .expect("open Q8G64 Qwen4Model");
+    let q4_model = Qwen4Model::open(
+        q4_fixture.dir.path(),
+        Qwen4RuntimeOptions::default()
+            .with_kv_format(KvFormat::Fp32)
+            .with_load_vision(false),
+    )
+    .expect("open Q4G64 Qwen4Model");
+
+    // Verify zero multi-projection weight duplication: Q8G64 packed weights are
+    // 2x Q4G64 packed weights with identical BF16 scales/biases/norms, so total
+    // `gpu_weight_bytes` must be strictly < 2.0 * Q4G64 `gpu_weight_bytes`.
+    let q8_weight_bytes = model.resident_bytes().gpu_weight_bytes;
+    let q4_weight_bytes = q4_model.resident_bytes().gpu_weight_bytes;
+    assert!(
+        q8_weight_bytes > q4_weight_bytes && q8_weight_bytes < q4_weight_bytes * 2,
+        "Q8G64 gpu_weight_bytes ({q8_weight_bytes}) indicates unexpected duplication vs Q4G64 ({q4_weight_bytes})"
+    );
+    drop(q4_model);
+
+    let vocab = fixture.cpu_model.config.vocab_size;
+
+    // 1. Single-lane `M = 1` fused decode (`q8_matmul_row_{pair,quad}`) across
+    //    dense (`seq_len <= 8`) and sparse (`seq_len > 8`) QSA regimes.
+    let prefix0: Vec<u32> = vec![4, 13, 27, 38, 52];
+    let decode_steps0: Vec<u32> = vec![9, 21, 33, 45, 57, 69, 81];
+    let mut cpu0 = Qwen4CpuCache::new(&fixture.cpu_model.config).unwrap();
+    let cpu_pre0 = fixture
+        .cpu_model
+        .forward(&prefix0, None, &mut cpu0)
+        .unwrap();
+
+    let mut sess_single = model.create_session(64).unwrap();
+    let gpu_pre0 = model
+        .forward_prefill(&mut sess_single, &prefix0, None, None)
+        .unwrap();
+    let pre_cos = min_row_cosine(&cpu_pre0, &gpu_pre0, vocab);
+    let (pre_diff, pre_argmax) = compare_logits(&cpu_pre0, &gpu_pre0, vocab);
+    assert!(
+        pre_cos >= 0.9999 && pre_argmax,
+        "Q8G64 prefill parity failed: cos={pre_cos}, diff={pre_diff}, argmax={pre_argmax}"
+    );
+
+    for (step, &tok) in decode_steps0.iter().enumerate() {
+        let cpu_step = fixture.cpu_model.forward(&[tok], None, &mut cpu0).unwrap();
+        let gpu_step = model.forward_decode(&mut sess_single, tok, None).unwrap();
+        let cos = min_row_cosine(&cpu_step, &gpu_step, vocab);
+        let (diff, ok) = compare_logits(&cpu_step, &gpu_step, vocab);
+        assert!(
+            cos >= 0.9999 && ok,
+            "Q8G64 M=1 fused decode step {step} failed: cos={cos}, diff={diff}, argmax={ok}"
+        );
+    }
+
+    // 2. Multi-lane `c = 2` batched decode (`q8_matmul_skinny_{pair,quad}`) with
+    //    Lane A in dense QSA regime and Lane B in sparse QSA regime.
+    let prefix_a: Vec<u32> = vec![2, 14, 28, 42, 56];
+    let prefix_b: Vec<u32> = vec![7, 16, 25, 34, 43, 52, 61, 70, 79, 88, 97, 106, 115];
+    let batch_a: Vec<u32> = vec![11, 29, 47];
+    let batch_b: Vec<u32> = vec![65, 83, 101];
+
+    let mut cpu_a = Qwen4CpuCache::new(&fixture.cpu_model.config).unwrap();
+    let mut cpu_b = Qwen4CpuCache::new(&fixture.cpu_model.config).unwrap();
+    let _ = fixture
+        .cpu_model
+        .forward(&prefix_a, None, &mut cpu_a)
+        .unwrap();
+    let _ = fixture
+        .cpu_model
+        .forward(&prefix_b, None, &mut cpu_b)
+        .unwrap();
+
+    let mut sess_a = model.create_session(64).unwrap();
+    let mut sess_b = model.create_session(64).unwrap();
+    let _ = model
+        .forward_prefill(&mut sess_a, &prefix_a, None, None)
+        .unwrap();
+    let _ = model
+        .forward_prefill(&mut sess_b, &prefix_b, None, None)
+        .unwrap();
+
+    for step in 0..batch_a.len() {
+        let ref_a = fixture
+            .cpu_model
+            .forward(&[batch_a[step]], None, &mut cpu_a)
+            .unwrap();
+        let ref_b = fixture
+            .cpu_model
+            .forward(&[batch_b[step]], None, &mut cpu_b)
+            .unwrap();
+
+        let batch_out = model
+            .forward_decode_batch(
+                &mut [&mut sess_a, &mut sess_b],
+                &[batch_a[step], batch_b[step]],
+                None,
+            )
+            .unwrap();
+        let gpu_a = &batch_out[0..vocab];
+        let gpu_b = &batch_out[vocab..2 * vocab];
+
+        let cos_a = min_row_cosine(&ref_a, gpu_a, vocab);
+        let cos_b = min_row_cosine(&ref_b, gpu_b, vocab);
+        let (diff_a, ok_a) = compare_logits(&ref_a, gpu_a, vocab);
+        let (diff_b, ok_b) = compare_logits(&ref_b, gpu_b, vocab);
+        assert!(
+            cos_a >= 0.9999 && ok_a,
+            "Q8G64 c=2 skinny fused step {step} lane A failed: cos={cos_a}, diff={diff_a}"
+        );
+        assert!(
+            cos_b >= 0.9999 && ok_b,
+            "Q8G64 c=2 skinny fused step {step} lane B failed: cos={cos_b}, diff={diff_b}"
+        );
+    }
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn speculative_verify_partial_accept_rollback_and_tap_capture_match_decode_and_cpu() {
+    use qwen4::Qwen4SpecLaneInput;
+
+    let fixture = build_synthetic_checkpoint(
+        "spec_verify_rollback",
+        LinearWeightMode::Bf16,
+        MoeStorageKind::SwitchMlp,
+        false,
+        false,
+    );
+    let mut model = Qwen4Model::open(
+        fixture.dir.path(),
+        Qwen4RuntimeOptions::default()
+            .with_kv_format(KvFormat::Bf16)
+            .with_load_vision(false),
+    )
+    .expect("open BF16 Qwen4Model");
+
+    let text = model.text_config().clone();
+    let vocab = text.vocab_size;
+    let hidden = text.hidden_size;
+    let num_layers = text.num_hidden_layers;
+    let tap_layers = vec![0usize, num_layers / 2, num_layers - 1];
+    let max_tap_rows = 32usize;
+    let mut tap_slots = Vec::new();
+    for _ in &tap_layers {
+        tap_slots.push(model.device().buffer(max_tap_rows * hidden * 4).unwrap());
+    }
+    let mut shared_views = Vec::new();
+    for s in &tap_slots {
+        shared_views.push(model.device().buffer_view(s, 0, s.len()).unwrap());
+    }
+    model
+        .configure_external_capture_slots(&tap_layers, max_tap_rows, shared_views)
+        .unwrap();
+
+    let prefix_a: Vec<u32> = vec![3, 11, 19, 27, 35];
+    let prefix_b: Vec<u32> = vec![5, 13, 21, 29, 37, 45, 53, 61, 69, 77, 85, 93, 101];
+
+    let mut sess_spec_a = model.create_session(64).unwrap();
+    let mut sess_spec_b = model.create_session(64).unwrap();
+    let mut sess_ref_a = model.create_session(64).unwrap();
+    let mut sess_ref_b = model.create_session(64).unwrap();
+
+    let _ = model
+        .forward_prefill_last(&mut sess_spec_a, &prefix_a, None, None)
+        .unwrap();
+    let _ = model
+        .forward_prefill_last(&mut sess_spec_b, &prefix_b, None, None)
+        .unwrap();
+    let _ = model
+        .forward_prefill_last(&mut sess_ref_a, &prefix_a, None, None)
+        .unwrap();
+    let _ = model
+        .forward_prefill_last(&mut sess_ref_b, &prefix_b, None, None)
+        .unwrap();
+
+    let rounds: &[(&[u32], usize, &[u32], usize)] = &[
+        (&[7, 15, 23, 31, 39, 47], 2, &[9, 17, 25, 33, 41], 1),
+        (&[55, 63, 71, 79, 87], 0, &[49, 57, 65, 73], 4),
+        (
+            &[12, 20, 28, 36, 44, 52, 60],
+            5,
+            &[14, 22, 30, 38, 46, 54],
+            3,
+        ),
+    ];
+
+    for (round_idx, &(cand_a, keep_a, cand_b, keep_b)) in rounds.iter().enumerate() {
+        let spec_logits = {
+            let mut inputs = [
+                Qwen4SpecLaneInput {
+                    session: &mut sess_spec_a,
+                    token_ids: cand_a,
+                    positions: None,
+                },
+                Qwen4SpecLaneInput {
+                    session: &mut sess_spec_b,
+                    token_ids: cand_b,
+                    positions: None,
+                },
+            ];
+            model.forward_speculative_lanes(&mut inputs).unwrap()
+        };
+        let taps_spec: Vec<Vec<f32>> = tap_slots.iter().map(|b| b.read_f32().unwrap()).collect();
+
+        model
+            .finish_speculative_lane(&mut sess_spec_a, keep_a)
+            .unwrap();
+        model
+            .finish_speculative_lane(&mut sess_spec_b, keep_b)
+            .unwrap();
+
+        for (r, &tok) in cand_a[..keep_a].iter().enumerate() {
+            let ref_row = model.forward_decode(&mut sess_ref_a, tok, None).unwrap();
+            let spec_row = &spec_logits[r * vocab..(r + 1) * vocab];
+            let cos = min_row_cosine(&ref_row, spec_row, vocab);
+            let (diff, ok) = compare_logits(&ref_row, spec_row, vocab);
+            assert!(
+                cos >= 0.99995 && ok && diff <= 5e-3,
+                "round {round_idx} lane A row {r} mismatch: cos={cos} diff={diff} argmax={ok}"
+            );
+            for (slot_i, slot) in tap_slots.iter().enumerate() {
+                let ref_tap = &slot.read_f32().unwrap()[0..hidden];
+                let spec_tap = &taps_spec[slot_i][r * hidden..(r + 1) * hidden];
+                let tap_cos = min_row_cosine(ref_tap, spec_tap, hidden);
+                assert!(
+                    tap_cos >= 0.99999,
+                    "round {round_idx} lane A row {r} tap {slot_i} cos={tap_cos}"
+                );
+            }
+        }
+
+        let b_off = cand_a.len();
+        for (r, &tok) in cand_b[..keep_b].iter().enumerate() {
+            let ref_row = model.forward_decode(&mut sess_ref_b, tok, None).unwrap();
+            let spec_row = &spec_logits[(b_off + r) * vocab..(b_off + r + 1) * vocab];
+            let cos = min_row_cosine(&ref_row, spec_row, vocab);
+            let (diff, ok) = compare_logits(&ref_row, spec_row, vocab);
+            assert!(
+                cos >= 0.99995 && ok && diff <= 5e-3,
+                "round {round_idx} lane B row {r} mismatch: cos={cos} diff={diff} argmax={ok}"
+            );
+            for (slot_i, slot) in tap_slots.iter().enumerate() {
+                let ref_tap = &slot.read_f32().unwrap()[0..hidden];
+                let spec_tap = &taps_spec[slot_i][(b_off + r) * hidden..(b_off + r + 1) * hidden];
+                let tap_cos = min_row_cosine(ref_tap, spec_tap, hidden);
+                assert!(
+                    tap_cos >= 0.99999,
+                    "round {round_idx} lane B row {r} tap {slot_i} cos={tap_cos}"
+                );
+            }
+        }
+    }
+
+    // Snapshot before flush must be refused; after flush + snapshot + restore, plain decode matches!
+    assert!(sess_spec_a.snapshot().is_err());
+    model.flush_speculative_state(&mut sess_spec_a).unwrap();
+    let snap_a = sess_spec_a.snapshot().unwrap();
+    let mut restored_a = model.create_session(64).unwrap();
+    restored_a.restore(&snap_a).unwrap();
+
+    for &tok in &[68u32, 76, 84] {
+        let ref_a = model.forward_decode(&mut sess_ref_a, tok, None).unwrap();
+        let spec_a = model.forward_decode(&mut restored_a, tok, None).unwrap();
+        let ref_b = model.forward_decode(&mut sess_ref_b, tok, None).unwrap();
+        let spec_b = model.forward_decode(&mut sess_spec_b, tok, None).unwrap();
+
+        let (diff_a, ok_a) = compare_logits(&ref_a, &spec_a, vocab);
+        let (diff_b, ok_b) = compare_logits(&ref_b, &spec_b, vocab);
+        assert!(
+            ok_a && diff_a <= 2e-3,
+            "post-snapshot decode lane A diverged: diff={diff_a}"
+        );
+        assert!(
+            ok_b && diff_b <= 2e-3,
+            "auto-flushed decode lane B diverged: diff={diff_b}"
+        );
+    }
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn q4g64_multi_lane_c4_speculative_verify_rollback_and_tap_parity() {
+    use metal::nn::ActivationFormat;
+    use qwen4::Qwen4SpecLaneInput;
+
+    let fixture = build_synthetic_checkpoint(
+        "q4g64_spec_c4_verify",
+        LinearWeightMode::Affine {
+            bits: QuantBits::Q4,
+            group_size: 64,
+        },
+        MoeStorageKind::SwitchMlp,
+        true,
+        true,
+    );
+    let mut model = Qwen4Model::open(
+        fixture.dir.path(),
+        Qwen4RuntimeOptions::default()
+            .with_kv_format(KvFormat::Bf16)
+            .with_activation_format(ActivationFormat::Bf16)
+            .with_load_vision(false),
+    )
+    .expect("open Q4G64 BF16 Qwen4Model");
+
+    let text = model.text_config().clone();
+    let vocab = text.vocab_size;
+    let hidden = text.hidden_size;
+    let num_layers = text.num_hidden_layers;
+    let tap_layers = vec![0usize, num_layers / 2, num_layers - 1];
+    let max_tap_rows = 32usize;
+    let mut tap_slots = Vec::new();
+    for _ in &tap_layers {
+        tap_slots.push(model.device().buffer(max_tap_rows * hidden * 4).unwrap());
+    }
+    let mut shared_views = Vec::new();
+    for s in &tap_slots {
+        shared_views.push(model.device().buffer_view(s, 0, s.len()).unwrap());
+    }
+    model
+        .configure_external_capture_slots(&tap_layers, max_tap_rows, shared_views)
+        .unwrap();
+
+    let prefixes: [&[u32]; 4] = [
+        &[3, 11, 19, 27, 35],
+        &[5, 13, 21, 29, 37, 45, 53, 61, 69],
+        &[2, 10, 18],
+        &[7, 15, 23, 31, 39, 47, 55, 63, 71, 79, 87],
+    ];
+
+    let mut sess_spec: Vec<_> = (0..4).map(|_| model.create_session(64).unwrap()).collect();
+    let mut sess_ref: Vec<_> = (0..4).map(|_| model.create_session(64).unwrap()).collect();
+    let mut cpu_caches: Vec<_> = (0..4)
+        .map(|_| Qwen4CpuCache::new(&fixture.cpu_model.config).unwrap())
+        .collect();
+
+    for l in 0..4 {
+        let _ = model
+            .forward_prefill_last(&mut sess_spec[l], prefixes[l], None, None)
+            .unwrap();
+        let _ = model
+            .forward_prefill_last(&mut sess_ref[l], prefixes[l], None, None)
+            .unwrap();
+        let _ = fixture
+            .cpu_model
+            .forward(prefixes[l], None, &mut cpu_caches[l])
+            .unwrap();
+    }
+
+    type C4Round<'a> = [(&'a [u32], usize); 4];
+    let rounds: &[C4Round<'_>] = &[
+        // 24 total rows across 4 lanes -> exercises `rows > 8` router + `only_m16` SK4_M16 MoE
+        // + `qsa_multirow_prep_bf16_batched4` + `gdn_{deferred_prep_bf16,step_deferred}_batched8`.
+        [
+            (&[7, 15, 23, 31, 39, 47], 3),
+            (&[9, 17, 25, 33, 41], 1),
+            (&[12, 20, 28, 36, 44, 52, 60], 5),
+            (&[14, 22, 30, 38, 46, 54], 0),
+        ],
+        // 6 total rows across 4 lanes -> exercises `rows <= 8` register-streaming router + partial rollback.
+        [(&[51, 59], 2), (&[49], 1), (&[68, 76], 1), (&[26], 1)],
+    ];
+
+    for (round_idx, round) in rounds.iter().enumerate() {
+        let spec_logits = {
+            let (s01, s23) = sess_spec.split_at_mut(2);
+            let (s0, s1) = s01.split_at_mut(1);
+            let (s2, s3) = s23.split_at_mut(1);
+            let mut inputs = [
+                Qwen4SpecLaneInput {
+                    session: &mut s0[0],
+                    token_ids: round[0].0,
+                    positions: None,
+                },
+                Qwen4SpecLaneInput {
+                    session: &mut s1[0],
+                    token_ids: round[1].0,
+                    positions: None,
+                },
+                Qwen4SpecLaneInput {
+                    session: &mut s2[0],
+                    token_ids: round[2].0,
+                    positions: None,
+                },
+                Qwen4SpecLaneInput {
+                    session: &mut s3[0],
+                    token_ids: round[3].0,
+                    positions: None,
+                },
+            ];
+            model.forward_speculative_lanes(&mut inputs).unwrap()
+        };
+        let taps_spec: Vec<Vec<f32>> = tap_slots.iter().map(|b| b.read_f32().unwrap()).collect();
+
+        for l in 0..4 {
+            model
+                .finish_speculative_lane(&mut sess_spec[l], round[l].1)
+                .unwrap();
+        }
+
+        let mut row_off = 0usize;
+        for (l, &(cands, keep)) in round.iter().enumerate() {
+            for (r, &tok) in cands[..keep].iter().enumerate() {
+                let ref_row = model.forward_decode(&mut sess_ref[l], tok, None).unwrap();
+                let cpu_row = fixture
+                    .cpu_model
+                    .forward(&[tok], None, &mut cpu_caches[l])
+                    .unwrap();
+                let spec_row = &spec_logits[(row_off + r) * vocab..(row_off + r + 1) * vocab];
+
+                let cos_decode = min_row_cosine(&ref_row, spec_row, vocab);
+                let cos_cpu = min_row_cosine(&cpu_row, spec_row, vocab);
+                assert!(
+                    cos_decode >= 0.9995 && cos_cpu >= 0.999,
+                    "c=4 round {round_idx} lane {l} row {r} mismatch: cos_decode={cos_decode}, cos_cpu={cos_cpu}"
+                );
+                for (slot_i, slot) in tap_slots.iter().enumerate() {
+                    let ref_tap = &slot.read_f32().unwrap()[0..hidden];
+                    let spec_tap =
+                        &taps_spec[slot_i][(row_off + r) * hidden..(row_off + r + 1) * hidden];
+                    let tap_cos = min_row_cosine(ref_tap, spec_tap, hidden);
+                    assert!(
+                        tap_cos >= 0.9998,
+                        "c=4 round {round_idx} lane {l} row {r} tap {slot_i} cos={tap_cos}"
+                    );
+                }
+            }
+            row_off += cands.len();
+        }
+    }
+}

@@ -81,7 +81,7 @@ use metal::nn::{
     encode_q8_matmul_skinny_f16_fused2, encode_q8_matmul_skinny_f16_fused3, encode_rmsnorm,
     encode_skinny_f32_to_f16_rowsums, encode_swiglu_f32_to_f16_rowsums, ActivationFormat, Buffer,
     Device, EmbedWeight, Encoder, GpuError, LinearParams, LinearScratch, LinearWeight,
-    CONCAT2_F32_KERNEL, GDN_COPY_F32_KERNEL, Q4_DECODE_M2_KERNELS, Q4_DECODE_PAIR_KERNELS,
+    CONCAT2_F32_KERNEL, GDN_COPY_F32_KERNEL, Q4_DECODE_PAIR_KERNELS, Q4_DECODE_R2_KERNELS,
     Q4_ROW_GROUP_KERNEL, Q4_ROW_KERNEL, Q4_SKINNY_KERNELS, Q8_SKINNY_F16_KERNELS,
     VISION_SCALED_RESIDUAL_ADD_KERNEL,
 };
@@ -398,7 +398,7 @@ pub fn required_hy4_kernels() -> Vec<&'static str> {
     out.extend_from_slice(Q4_DECODE_PAIR_KERNELS);
     out.extend_from_slice(Q4_SKINNY_KERNELS);
     out.extend_from_slice(Q8_SKINNY_F16_KERNELS);
-    out.extend_from_slice(Q4_DECODE_M2_KERNELS);
+    out.extend_from_slice(Q4_DECODE_R2_KERNELS);
     out.push(SWIGLU_MUL_KERNEL);
     out.push("add");
     out.push(CONCAT2_F32_KERNEL);
@@ -4537,8 +4537,8 @@ impl Hy4FlashModel {
         let lm_head = GpuLinear2d::upload(&upload_ctx, &mapped.lm_head)?;
 
         let mut resolved_engram_layers = Vec::new();
-        for l in 0..mapped.layers.len() {
-            if let Some(eng) = &mapped.layers[l].engram {
+        for layer in &mapped.layers {
+            if let Some(eng) = &layer.engram {
                 resolved_engram_layers.push(eng.layer_idx);
             }
         }

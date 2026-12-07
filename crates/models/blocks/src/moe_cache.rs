@@ -1652,8 +1652,8 @@ mod tests {
         })
         .expect("10 GiB saturated-core plan");
         assert_eq!(high.total_pool_bytes, 10 * GIB);
-        for l in 6..18 {
-            assert_eq!(high.layer_slots[l], 128);
+        for &slots in &high.layer_slots[6..18] {
+            assert_eq!(slots, 128);
         }
         for l in (0..6).chain(18..24) {
             assert!(high.layer_slots[l] >= 85 && high.layer_slots[l] <= 86);

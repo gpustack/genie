@@ -56,6 +56,106 @@ pub use moe_cache::{
 
 use std::fmt;
 
+/// Aggregate mean threshold above which sampled weights look pre-shifted (`1 + w`)
+/// despite structural detection reporting [`NormWeightCentering::ZeroCentered`].
+const ZERO_CENTERED_WARN_AVG: f64 = 0.75;
+/// Per-tensor mean threshold paired with [`ZERO_CENTERED_WARN_AVG`] (at least
+/// 2/3 of sampled tensors must exceed this mean to emit a warning).
+const ZERO_CENTERED_WARN_SAMPLE: f32 = 0.65;
+/// Aggregate mean threshold below which sampled weights look zero-centered (`w`)
+/// despite structural detection reporting [`NormWeightCentering::OneCentered`].
+const ONE_CENTERED_WARN_AVG: f64 = 0.25;
+/// Per-tensor mean threshold paired with [`ONE_CENTERED_WARN_AVG`] (at least
+/// 2/3 of sampled tensors must sit below this mean to emit a warning).
+const ONE_CENTERED_WARN_SAMPLE: f32 = 0.25;
+
+/// Storage convention for RMSNorm weights in architectures whose HF reference
+/// computes `(1 + w) * rms_norm(x)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NormWeightCentering {
+    /// Checkpoint stores raw zero-centered `w`; loader must add `+1.0`.
+    ZeroCentered,
+    /// Checkpoint already stores pre-sanitized `1 + w` (e.g. `mlx_lm.convert`);
+    /// loader adds `0.0`.
+    OneCentered,
+}
+
+impl NormWeightCentering {
+    /// Additive load-time shift (`1.0` for zero-centered weights, `0.0` for
+    /// already one-centered weights).
+    pub const fn load_shift(self) -> f32 {
+        match self {
+            Self::ZeroCentered => 1.0,
+            Self::OneCentered => 0.0,
+        }
+    }
+
+    /// Whether loading must add `+1.0` to convert stored weights into the
+    /// one-centered `1 + w` form expected by standard RMSNorm kernels.
+    pub const fn needs_load_shift(self) -> bool {
+        matches!(self, Self::ZeroCentered)
+    }
+}
+
+/// Check sampled representative RMSNorm tensor means against the structurally
+/// detected [`NormWeightCentering`] convention and return a warning string if
+/// the aggregate distribution strongly contradicts it.
+///
+/// Always pass means across multiple layers/tensors rather than a single layer
+/// (for example, Layer-0 `mlp_hyper_connection.hc_norm` can naturally sit near
+/// `0.28` while the multi-layer average is around `1.20`). This check is
+/// strictly diagnostic and never overrides structural detection.
+pub fn norm_weight_centering_warning(
+    model_label: &str,
+    detected: NormWeightCentering,
+    sample_means: &[f32],
+) -> Option<String> {
+    let finite: Vec<f32> = sample_means
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .collect();
+    let total = finite.len();
+    if total == 0 {
+        return None;
+    }
+
+    let avg = finite.iter().map(|&v| f64::from(v)).sum::<f64>() / (total as f64);
+
+    match detected {
+        NormWeightCentering::ZeroCentered => {
+            let high_count = finite
+                .iter()
+                .filter(|&&v| v > ZERO_CENTERED_WARN_SAMPLE)
+                .count();
+            if avg > ZERO_CENTERED_WARN_AVG && high_count * 3 >= total * 2 {
+                Some(format!(
+                    "genie: warning: {model_label}: norm weights detected as ZeroCentered (+1.0 load shift), \
+                     but {high_count}/{total} sampled norm tensors have mean > {ZERO_CENTERED_WARN_SAMPLE:.2} \
+                     (aggregate mean {avg:.3}); checkpoint may already store pre-shifted (1 + w) weights"
+                ))
+            } else {
+                None
+            }
+        }
+        NormWeightCentering::OneCentered => {
+            let low_count = finite
+                .iter()
+                .filter(|&&v| v < ONE_CENTERED_WARN_SAMPLE)
+                .count();
+            if avg < ONE_CENTERED_WARN_AVG && low_count * 3 >= total * 2 {
+                Some(format!(
+                    "genie: warning: {model_label}: norm weights detected as OneCentered (+0.0 load shift), \
+                     but {low_count}/{total} sampled norm tensors have mean < {ONE_CENTERED_WARN_SAMPLE:.2} \
+                     (aggregate mean {avg:.3}); checkpoint may store raw zero-centered (w) weights"
+                ))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// Numerical validation errors shared by normalization helpers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NormError {
@@ -194,4 +294,123 @@ pub fn rms_norm_f64(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{norm_weight_centering_warning, NormWeightCentering};
+
+    #[test]
+    fn norm_weight_centering_shift_and_predicate() {
+        assert_eq!(NormWeightCentering::ZeroCentered.load_shift(), 1.0);
+        assert!(NormWeightCentering::ZeroCentered.needs_load_shift());
+        assert_eq!(NormWeightCentering::OneCentered.load_shift(), 0.0);
+        assert!(!NormWeightCentering::OneCentered.needs_load_shift());
+    }
+
+    #[test]
+    fn norm_weight_centering_warning_ignores_empty_and_non_finite_samples() {
+        assert_eq!(
+            norm_weight_centering_warning("test", NormWeightCentering::ZeroCentered, &[]),
+            None
+        );
+        assert_eq!(
+            norm_weight_centering_warning(
+                "test",
+                NormWeightCentering::OneCentered,
+                &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn norm_weight_centering_warning_allows_normal_and_realistic_mixed_distributions() {
+        // Normal zero-centered weights around 0.0.
+        assert_eq!(
+            norm_weight_centering_warning(
+                "qwen3_5",
+                NormWeightCentering::ZeroCentered,
+                &[-0.08, 0.02, 0.11, 0.28, -0.03],
+            ),
+            None
+        );
+
+        // Normal one-centered weights around 1.0.
+        assert_eq!(
+            norm_weight_centering_warning(
+                "qwen4",
+                NormWeightCentering::OneCentered,
+                &[0.95, 1.08, 1.24, 1.42],
+            ),
+            None
+        );
+
+        // Realistic mixed one-centered distribution where one tensor (e.g. Layer-0
+        // `mlp_hyper_connection.hc_norm`) sits around 0.28 while other layers sit
+        // in [0.9, 1.5].
+        assert_eq!(
+            norm_weight_centering_warning(
+                "qwen4",
+                NormWeightCentering::OneCentered,
+                &[0.28, 0.92, 1.18, 1.35, 1.48],
+            ),
+            None
+        );
+        assert_eq!(
+            norm_weight_centering_warning(
+                "qwen4",
+                NormWeightCentering::OneCentered,
+                &[0.12, 0.94, 1.21, 1.49],
+            ),
+            None
+        );
+
+        // Single extreme outlier must not trigger when fewer than 2/3 of tensors
+        // cross the per-tensor threshold.
+        assert_eq!(
+            norm_weight_centering_warning(
+                "qwen3_5",
+                NormWeightCentering::ZeroCentered,
+                &[4.0, 0.04, -0.02, 0.08],
+            ),
+            None
+        );
+        assert_eq!(
+            norm_weight_centering_warning(
+                "qwen4",
+                NormWeightCentering::OneCentered,
+                &[-3.0, 1.02, 1.08, 1.15],
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn norm_weight_centering_warning_flags_contradictory_distributions() {
+        // Detected ZeroCentered, but sampled tensors look pre-shifted (1 + w)
+        // even with one lower-mean tensor at 0.28 (3/4 > 0.65, avg = 0.865 > 0.75).
+        let warn_zero = norm_weight_centering_warning(
+            "qwen4",
+            NormWeightCentering::ZeroCentered,
+            &[0.28, 0.96, 1.08, 1.14],
+        )
+        .expect("contradictory ZeroCentered weights must warn");
+        assert!(warn_zero.starts_with("genie: warning:"), "got: {warn_zero}");
+        assert!(warn_zero.contains("qwen4"), "got: {warn_zero}");
+        assert!(warn_zero.contains("ZeroCentered"), "got: {warn_zero}");
+        assert!(warn_zero.contains("1 + w"), "got: {warn_zero}");
+
+        // Detected OneCentered, but sampled tensors look raw zero-centered (w).
+        let warn_one = norm_weight_centering_warning(
+            "qwen3_5",
+            NormWeightCentering::OneCentered,
+            &[-0.04, 0.03, 0.08, 0.12],
+        )
+        .expect("contradictory OneCentered weights must warn");
+        assert!(warn_one.starts_with("genie: warning:"), "got: {warn_one}");
+        assert!(warn_one.contains("qwen3_5"), "got: {warn_one}");
+        assert!(warn_one.contains("OneCentered"), "got: {warn_one}");
+        assert!(warn_one.contains("zero-centered"), "got: {warn_one}");
+    }
 }

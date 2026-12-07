@@ -1,0 +1,78 @@
+//! Configuration, zero-copy safetensors weight loading (with loader-side
+//! `G128 -> G64` metadata expansion), mmap-backed Per-Layer N-gram Embedding
+//! (`PLE`), 4-stream gated hyper-connections (`HC`), Qwen Sparse Attention
+//! (`QSA`), 27-layer ViT vision encoder, tokenizer/chat/reasoning/tool parser,
+//! and end-to-end CPU reference for `qwen4_moe` (`Qwen4-35B-A3B`).
+//!
+//! `unsafe` is strictly isolated inside [`mmap`]; every other module enforces
+//! `#![forbid(unsafe_code)]`.
+
+pub mod chat;
+pub mod config;
+pub mod hc;
+pub(crate) mod mmap;
+pub mod model;
+pub mod ple;
+pub mod qsa;
+pub mod reference;
+pub mod vision;
+pub mod weights;
+
+pub use chat::{
+    parse_xml_tool_call, resolve_reasoning_effort, ChatContent, ChatError, ChatMessage, ChatRole,
+    ChatToolCall, ContentPart, ParsedToolCall, Qwen4ChatTemplate, Qwen4StreamParser,
+    Qwen4Tokenizer, ReasoningEffort, RenderOptions, StreamEvent, TokenizerKind,
+    DEFAULT_QWEN4_CHAT_TEMPLATE, DEFAULT_QWEN_SPLIT_PATTERN,
+};
+pub use config::{
+    is_qwen4_directory, OutputGateType, Qwen4Config, Qwen4ConfigError, Qwen4LayerType,
+    Qwen4ModuleQuantization, Qwen4MtpConfig, Qwen4QuantizationConfig, Qwen4RopeConfig,
+    Qwen4TextConfig, Qwen4VisionConfig, ARCHITECTURES, DEFAULT_IMAGE_TOKEN_ID,
+    DEFAULT_VIDEO_TOKEN_ID, DEFAULT_VISION_END_TOKEN_ID, DEFAULT_VISION_START_TOKEN_ID, MODEL_TYPE,
+    QUANT_GROUP_128, QUANT_GROUP_32, QUANT_GROUP_64, QUANT_MODE, TEXT_MODEL_TYPE,
+    VISION_MODEL_TYPE,
+};
+pub use hc::{
+    encode_gpu_linear, encode_hc_inject, encode_hc_mix, expand_streams_cpu, hc_inject_cpu,
+    hc_mix_cpu, one_centered_norm_weights, required_hc_kernels, HcCpuLayout, HcCpuWeights, HcError,
+    HcGpuLayout, HcGpuScratch, HcGpuWeights, HcMixOutput,
+};
+pub use model::{
+    required_qwen4_kernels, GdnSnapshotEntry, PleSnapshotEntry, QsaSnapshotEntry, Qwen4Checkpoint,
+    Qwen4Model, Qwen4ModelError, Qwen4ResidentBytes, Qwen4RuntimeOptions, Qwen4Session,
+    Qwen4SessionSnapshot, Qwen4SpecLaneInput, Qwen4VocabHead, Qwen4VocabularyParts,
+    VisionInjection,
+};
+pub use ple::{
+    build_layer_multipliers, encode_ple_residual_gpu, find_nth_prime_after, is_prime,
+    ple_forward_cpu, ple_residual_forward_cpu, splitmix64, InMemoryPleTable, PleCpuWeights,
+    PleError, PleGpuScratch, PleGpuWeights, PleHashSpec, PleHeadLookup, PleRowCache, PleState,
+    PleStateSnapshot, PleTableSource, DEFAULT_PLE_CACHE_ROWS, LAYER_SEED_PRIME, PLE_GATE_EPS,
+    SPLITMIX_GAMMA, SPLITMIX_M1, SPLITMIX_M2,
+};
+pub use qsa::{
+    apply_interleaved_mrope_cpu, dense_causal_gqa_cpu, encode_qsa_attention_direct_gpu,
+    encode_qsa_attention_gpu, encode_qsa_indexer_score_gpu, encode_qsa_pool_blocks_gpu,
+    encode_qsa_topk_gpu, qsa_block_sparse_gqa_cpu, qsa_indexer_select_cpu, required_qsa_kernels,
+    select_topk_blocks_from_scores, QsaError, QsaIndexerConfig, QsaIndexerCpuWeights,
+    QsaIndexerSnapshot, QsaIndexerState, QsaSelection,
+};
+pub use reference::{
+    compare_logits, GdnCpuWeights, GdnLayerState, LayerAttnCpuWeights, LayerAttnState,
+    LayerPleCpuBundle, MoeCpuWeights, QsaAttnCpuWeights, QsaLayerState, Qwen4CpuCache,
+    Qwen4CpuCacheSnapshot, Qwen4CpuModel, Qwen4LayerCpuWeights, ReferenceError, SwigluCpuWeights,
+};
+pub use vision::{
+    build_2d_axial_positions, build_cu_seqlens, gelu_exact, gelu_tanh,
+    interpolate_position_embedding, normalize_patch_embed_weight, required_vision_kernels,
+    transpose_conv3d_channels_last_bf16, vision_forward_cpu, Qwen4VisionCpuWeights,
+    Qwen4VisionError, Qwen4VisionTower, VisionBlockCpuWeights, VisionGrid, VISION_NORM_EPS,
+};
+pub use weights::{
+    bf16_to_f32, cast_metadata_to_bf16, expand_g128_metadata_to_g64_bf16, f16_to_f32,
+    f32_to_bf16_rne, Dtype, GpuAffineWeight, GpuLinearWeight, HcLayerSpec, HcProjectionLayout,
+    HcSlotKind, LinearFormat, LinearTensorSpec, LoadedLinearBytes, MoeExpertLayout,
+    NormWeightCentering, PleMmapLayout, PleMmapTable, QuantBits, Qwen4UploadContext,
+    Qwen4WeightError, Qwen4Weights, StackedLinearSpec, TensorMeta, PAD_PREFIX,
+    SCALE_BUFFER_ALIGNMENT, WEIGHT_BUFFER_ALIGNMENT,
+};

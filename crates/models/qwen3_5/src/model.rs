@@ -129,16 +129,16 @@ pub const KERNELS: &[&str] = &[
     "q4_decode_pair_6144_add",
     "q4_decode_pair_fused3_5120",
     "q4_decode_pair_gdn4_5120",
-    "q4_decode_m2",
-    "q4_decode_m2_5120",
-    "q4_decode_m2_6144",
-    "q4_decode_m2_17408",
-    "q4_decode_m2_n1",
-    "q4_decode_m3",
-    "q4_decode_m3_5120",
-    "q4_decode_m3_6144",
-    "q4_decode_m3_17408",
-    "q4_decode_m3_n1",
+    "q4_decode_r2",
+    "q4_decode_r2_5120",
+    "q4_decode_r2_6144",
+    "q4_decode_r2_17408",
+    "q4_decode_r2_n1",
+    "q4_decode_r3",
+    "q4_decode_r3_5120",
+    "q4_decode_r3_6144",
+    "q4_decode_r3_17408",
+    "q4_decode_r3_n1",
     "q4_matmul_skinny_r1",
     "q4_matmul_skinny_r2",
     "q4_matmul_skinny_r1_n1",
@@ -283,14 +283,14 @@ fn takes_matrix_kernel(rows: usize) -> bool {
 }
 
 /// Whether `Model::matmul_rows` (`Projection::PerBatch`) routes to Apple8
-/// register-tiled `q4_decode_m2` / `q4_decode_m3` before `skinny_qmm`.
+/// register-tiled `q4_decode_r2` / `q4_decode_r3` before `skinny_qmm`.
 ///
-/// Serves `rows in 2..=3` when the device offers `decode_m2` and `input >= 256`
+/// Serves `rows in 2..=3` when the device offers `decode_r2` and `input >= 256`
 /// (`input % 64 == 0`), avoiding `skinny_qmm`'s 8-row MMA tile padding while
 /// keeping `< 256` narrow fixture widths on the exact FP32 decode projection.
-fn uses_decode_m2_batch(rows: usize, offers_decode_m2: bool, input: usize) -> bool {
-    (metal::nn::Q4_DECODE_M2_MIN_ROWS..=metal::nn::Q4_DECODE_M2_MAX_ROWS).contains(&rows)
-        && offers_decode_m2
+fn uses_decode_r2_batch(rows: usize, offers_decode_r2: bool, input: usize) -> bool {
+    (metal::nn::Q4_DECODE_R2_MIN_ROWS..=metal::nn::Q4_DECODE_R2_MAX_ROWS).contains(&rows)
+        && offers_decode_r2
         && input.is_multiple_of(metal::nn::Q4_GROUP)
         && input >= metal::nn::Q4_ROW_WIDTH
 }
@@ -4039,6 +4039,10 @@ impl Model {
                 )
             } else {
                 let weights = Weights::open(directory)?;
+                if let Some(warn) = weights.norm_weight_centering_warning(config.num_hidden_layers)
+                {
+                    eprintln!("{warn}");
+                }
                 let identity = identify.then(|| weights.weight_identity());
                 let shards = ShardBuffers::from_weights(&device, &weights);
 
@@ -8420,8 +8424,8 @@ impl Model {
             );
         }
         let (_, packed, scales, biases) = weight.require_q4()?;
-        if uses_decode_m2_batch(rows, encoder.device().supports_decode_m2(), weight.input) {
-            return metal::nn::encode_q4_decode_m2(
+        if uses_decode_r2_batch(rows, encoder.device().supports_decode_r2(), weight.input) {
+            return metal::nn::encode_q4_decode_r2(
                 encoder,
                 rows,
                 weight.out,
@@ -9125,7 +9129,7 @@ impl Model {
                     )
             }
             Projection::PerBatch => {
-                !uses_decode_m2_batch(rows, encoder.device().supports_decode_m2(), in_features)
+                !uses_decode_r2_batch(rows, encoder.device().supports_decode_r2(), in_features)
                     && uses_skinny_qmm_batch(rows, offers_skinny, in_features)
             }
             Projection::FusedMlp | Projection::Apple8ExactBlock => false,
@@ -22980,17 +22984,14 @@ fn bf16(
 /// adds `+1.0` to each element before upload. `mlx-community` checkpoints
 /// exported by `mlx_lm.convert` have already applied `sanitize()` (adding
 /// `+1.0` to RMS norms and transposing `conv1d.weight` to `[C, K, 1]`), which
-/// [`Weights::norms_presanitized`] detects so `+1.0` is never applied twice.
+/// [`Weights::norm_weight_centering`] detects as
+/// [`crate::NormWeightCentering::OneCentered`] so `+1.0` is never applied twice.
 /// The gated delta output norm is not shifted and uses [`floats`] instead.
 fn sanitized_norm(device: &Device, weights: &Weights, key: &str) -> Result<Buffer, ModelError> {
     let tensor = weights
         .tensor(key)?
         .ok_or_else(|| ModelError::Missing(key.to_string()))?;
-    let shift = if weights.norms_presanitized() {
-        0.0
-    } else {
-        1.0
-    };
+    let shift = weights.norm_weight_centering().load_shift();
     let values: Vec<f32> = weights
         .read_f32(tensor)
         .into_iter()
@@ -23463,25 +23464,25 @@ mod block_kernel_tests {
     }
 
     #[test]
-    fn decode_m2_routes_m2_and_m3_batches_before_skinny_qmm() {
-        for &kernel in metal::nn::Q4_DECODE_M2_KERNELS {
+    fn decode_r2_routes_r2_and_r3_batches_before_skinny_qmm() {
+        for &kernel in metal::nn::Q4_DECODE_R2_KERNELS {
             assert!(
                 KERNELS.contains(&kernel),
                 "Model::KERNELS must precompile {kernel}"
             );
         }
         for rows in 2..=3 {
-            assert!(uses_decode_m2_batch(rows, true, 256));
-            assert!(uses_decode_m2_batch(rows, true, 5120));
-            assert!(uses_decode_m2_batch(rows, true, 6144));
-            assert!(uses_decode_m2_batch(rows, true, 17408));
-            assert!(!uses_decode_m2_batch(rows, false, 5120));
-            assert!(!uses_decode_m2_batch(rows, true, 128));
-            assert!(!uses_decode_m2_batch(rows, true, 64));
-            assert!(!uses_decode_m2_batch(rows, true, 300));
+            assert!(uses_decode_r2_batch(rows, true, 256));
+            assert!(uses_decode_r2_batch(rows, true, 5120));
+            assert!(uses_decode_r2_batch(rows, true, 6144));
+            assert!(uses_decode_r2_batch(rows, true, 17408));
+            assert!(!uses_decode_r2_batch(rows, false, 5120));
+            assert!(!uses_decode_r2_batch(rows, true, 128));
+            assert!(!uses_decode_r2_batch(rows, true, 64));
+            assert!(!uses_decode_r2_batch(rows, true, 300));
         }
         for rows in [0, 1, 4, 5, 8, 16] {
-            assert!(!uses_decode_m2_batch(rows, true, 5120));
+            assert!(!uses_decode_r2_batch(rows, true, 5120));
         }
     }
 

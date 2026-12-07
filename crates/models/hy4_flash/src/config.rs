@@ -1217,6 +1217,10 @@ pub struct Hy4GenerationConfig {
     pub min_p: Option<f32>,
     #[serde(default)]
     pub repetition_penalty: Option<f32>,
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f32>,
 }
 
 impl Hy4GenerationConfig {
@@ -1283,6 +1287,22 @@ impl Hy4GenerationConfig {
                 return Err(Hy4ConfigError::Invalid {
                     field: "generation_config.repetition_penalty".to_string(),
                     reason: format!("must be finite and > 0, got {rep}"),
+                });
+            }
+        }
+        if let Some(presence) = self.presence_penalty {
+            if !presence.is_finite() {
+                return Err(Hy4ConfigError::Invalid {
+                    field: "generation_config.presence_penalty".to_string(),
+                    reason: format!("must be finite, got {presence}"),
+                });
+            }
+        }
+        if let Some(frequency) = self.frequency_penalty {
+            if !frequency.is_finite() {
+                return Err(Hy4ConfigError::Invalid {
+                    field: "generation_config.frequency_penalty".to_string(),
+                    reason: format!("must be finite, got {frequency}"),
                 });
             }
         }
@@ -2097,12 +2117,15 @@ mod tests {
         assert!(vision.perceive_pre_norm);
 
         let gen = Hy4GenerationConfig::from_json(
-            r#"{"bos_token_id":120000,"do_sample":true,"eos_token_id":120025,"pad_token_id":120002,"temperature":0.9,"top_k":-1,"top_p":1}"#,
+            r#"{"bos_token_id":120000,"do_sample":true,"eos_token_id":120025,"pad_token_id":120002,"temperature":0.9,"top_k":-1,"top_p":1,"repetition_penalty":1.05,"presence_penalty":0.4,"frequency_penalty":-0.2}"#,
         )
         .expect("real generation_config parses");
         assert_eq!(gen.bos_token_id, 120000);
         assert_eq!(gen.eos_token_id, DeclaredStops::One(120025));
         assert_eq!(gen.pad_token_id, 120002);
+        assert_eq!(gen.repetition_penalty, Some(1.05));
+        assert_eq!(gen.presence_penalty, Some(0.4));
+        assert_eq!(gen.frequency_penalty, Some(-0.2));
 
         let dfly = Dfly2Config::from_json(&real_dfly_config_json()).expect("real dfly parses");
         assert_eq!(dfly.block_size, 6);

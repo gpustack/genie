@@ -42,6 +42,6 @@ pub use safetensors::{Dtype, Shard, ShardError, Tensor, ALIGNMENT, PAD_PREFIX};
 pub use state_codec::CachedStateFormat;
 pub use tokenizer::{Tokenizer, TokenizerError};
 pub use weights::{
-    Index, LinearLocation, LinearWeight, ModuleQuantization, QuantBits, Quantization, Quantized,
-    Weights, WeightsError,
+    Index, LinearLocation, LinearWeight, ModuleQuantization, NormWeightCentering, QuantBits,
+    Quantization, Quantized, Weights, WeightsError,
 };

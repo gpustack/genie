@@ -2981,8 +2981,7 @@ pub fn encode_vision_tower(
         partial,
     )?;
     // 27 blocks
-    for index in 0..VISION_BLOCK_COUNT {
-        let block = &weights.blocks[index];
+    for (index, block) in weights.blocks.iter().enumerate().take(VISION_BLOCK_COUNT) {
         encode_vision_block(
             encoder,
             plan,

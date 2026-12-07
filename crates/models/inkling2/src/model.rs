@@ -6477,13 +6477,13 @@ impl Inkling2Model {
             let kv_sec_bytes = 2 * total_visits * kv_ring_bytes;
             let d_sec_bytes = 2 * total_visits * d_ring_bytes;
             let arena = self.device.buffer(kv_sec_bytes + d_sec_bytes)?;
-            for v in 0..total_visits {
+            for (v, &tier) in self.visit_tiers.iter().enumerate().take(total_visits) {
                 let k_meta = ShortConvRingTracker::new(kv_dim, k_sc, spec_capacity)?;
                 let v_meta = ShortConvRingTracker::new(kv_dim, k_sc, spec_capacity)?;
                 let a_meta = ShortConvRingTracker::new(d, k_sc, spec_capacity)?;
                 let m_meta = ShortConvRingTracker::new(d, k_sc, spec_capacity)?;
                 visits.push(VisitGpuState {
-                    tier: self.visit_tiers[v],
+                    tier,
                     k_sconv_ring: arena.byte_slice((2 * v) * kv_ring_bytes, kv_ring_bytes)?,
                     k_sconv_meta: k_meta,
                     v_sconv_ring: arena.byte_slice((2 * v + 1) * kv_ring_bytes, kv_ring_bytes)?,
@@ -13680,10 +13680,8 @@ mod attribution_bench {
                 .global_kv
                 .ensure_for_write_slot(&model.device, 0, target_seq_len, 0)
                 .unwrap();
-            for p in prev_pages..session.global_kv.pages.len() {
-                session.global_kv.pages[p]
-                    .write_bytes(global_page_template)
-                    .unwrap();
+            for page in &session.global_kv.pages[prev_pages..] {
+                page.write_bytes(global_page_template).unwrap();
             }
             session
                 .global_kv

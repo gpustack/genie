@@ -37,6 +37,7 @@ model-dir-tests = []
 default = ["device-tests", "model-dir-tests"]
 
 [dependencies]
+blocks = { path = "../blocks" }
 # The text stack drives the device directly: every kernel it needs is
 # a `metal::nn` dispatch, so it depends on the device layer rather than
 # reaching around it.
