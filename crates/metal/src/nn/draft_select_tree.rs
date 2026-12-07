@@ -46,6 +46,14 @@ pub const DRAFT_SELECT_LOOKUP_AGREEMENTS: usize = 4;
 /// Maximum sparse candidates per tree row in `SpecTreeRejectMeta`.
 pub const DRAFT_SELECT_MAX_SPEC_CANDS: usize = 32;
 
+/// Flag bit 0 (`1`): deterministic pre-sampling estimates (no Gumbel/random draw).
+pub const DRAFT_SELECT_FLAG_DETERMINISTIC_ESTIMATES: u32 = 1;
+/// Flag bit 1 (`2`): linear-chain selection mode with step-0 suffix-lookup corroboration.
+pub const DRAFT_SELECT_FLAG_LINEAR_CHAIN: u32 = 2;
+/// Flag bit 2 (`4`): allow wide (`> slots`, up to `max_nodes`) suffix-lookup extension
+/// in linear-chain mode when step 0 is corroborated by the drafter.
+pub const DRAFT_SELECT_FLAG_ALLOW_WIDE_LOOKUP: u32 = 4;
+
 /// Serialized byte size of one [`DraftSelectTreeLaneDesc`] entry (exact 264 bytes).
 pub const DRAFT_SELECT_LANE_DESC_BYTES: usize = 264;
 
@@ -249,9 +257,26 @@ impl DraftSelectTreeLaneDesc {
     /// Toggle deterministic pre-sampling estimates (`flags` bit 0).
     pub fn with_deterministic_estimates(mut self, deterministic: bool) -> Self {
         if deterministic {
-            self.flags |= 1;
+            self.flags |= DRAFT_SELECT_FLAG_DETERMINISTIC_ESTIMATES;
         } else {
-            self.flags &= !1;
+            self.flags &= !DRAFT_SELECT_FLAG_DETERMINISTIC_ESTIMATES;
+        }
+        self
+    }
+
+    /// Enable linear-chain selection mode (`flags` bit 1) with optional wide
+    /// suffix-lookup corroboration (`flags` bit 2), emitting `verify_tokens` and
+    /// the exact 4608-byte `SpecTreeRejectMeta` ABI without altering tree mode.
+    pub fn with_linear_chain(mut self, linear_chain: bool, allow_wide_lookup: bool) -> Self {
+        if linear_chain {
+            self.flags |= DRAFT_SELECT_FLAG_LINEAR_CHAIN;
+        } else {
+            self.flags &= !DRAFT_SELECT_FLAG_LINEAR_CHAIN;
+        }
+        if allow_wide_lookup {
+            self.flags |= DRAFT_SELECT_FLAG_ALLOW_WIDE_LOOKUP;
+        } else {
+            self.flags &= !DRAFT_SELECT_FLAG_ALLOW_WIDE_LOOKUP;
         }
         self
     }
@@ -2433,6 +2458,217 @@ mod tests {
                 "mode={is_stochastic} must strictly prune trailing low-gain nodes on positive floor"
             );
         }
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn gpu_linear_chain_greedy_stochastic_and_lookup_corroboration_parity() {
+        let device = Device::open(DRAFT_SELECT_TREE_KERNELS).expect("open Metal device");
+        let lanes = 4usize;
+        let slots = 7usize;
+        let top_k = 16usize;
+
+        let mut ids = vec![0u32; lanes * slots * top_k];
+        let mut unary = vec![0.0f32; lanes * slots * top_k];
+        let mut pairs = vec![0.0f32; lanes * slots * top_k * top_k];
+        for l in 0..lanes {
+            for s in 0..slots {
+                for k in 0..top_k {
+                    let base = (l * slots + s) * top_k + k;
+                    ids[base] = (1000 + l * 100 + s * 20 + k) as u32;
+                    // Make candidate 0 strongly dominant at step 0 for lanes 1 & 3 (corroborated lookup),
+                    // and candidate 0 dominant over an absent lookup token for lane 2 (uncorroborated).
+                    unary[base] = if k == 0 {
+                        3.5 - 0.1 * (s as f32)
+                    } else {
+                        1.0 - 0.15 * (k as f32) + 0.05 * ((l + s) as f32)
+                    };
+                    for p in 0..top_k {
+                        let poff = ((l * slots + s) * top_k + p) * top_k + k;
+                        pairs[poff] = 0.02 * (((p + k + s) % 5) as f32);
+                    }
+                }
+            }
+        }
+
+        let lookup_corrob_toks: Vec<u32> = (0..12)
+            .map(|i| {
+                if i == 0 {
+                    ids[slots * top_k]
+                } else {
+                    5000 + i as u32
+                }
+            })
+            .collect();
+        let lookup_corrob_stoch: Vec<u32> = (0..12)
+            .map(|i| {
+                if i == 0 {
+                    ids[3 * slots * top_k]
+                } else {
+                    6000 + i as u32
+                }
+            })
+            .collect();
+        let lookup_uncorrob: Vec<u32> = (0..10).map(|i| 9900 + i as u32).collect();
+        let zero_rates =
+            [[0.0f32; DRAFT_SELECT_LOOKUP_AGREEMENTS]; DRAFT_SELECT_LOOKUP_DEPTH_BUCKETS];
+
+        // Lane 0: greedy linear chain without lookup (`max_nodes = 5`, `w = 6`)
+        // Lane 1: greedy linear chain WITH corroborated wide lookup (`max_nodes = 12`, `w = 13`)
+        // Lane 2: stochastic linear chain WITH uncorroborated lookup (`max_nodes = 10`, falls back to `w = 1 + slots = 8`)
+        // Lane 3: stochastic linear chain WITH corroborated wide lookup (`max_nodes = 12`, `w = 13`, point-mass q=1.0)
+        let descs = vec![
+            DraftSelectTreeLaneDesc::greedy(42, 5, slots, top_k, 1.0, [0.0; 7])
+                .with_linear_chain(true, false),
+            DraftSelectTreeLaneDesc::greedy(43, 12, slots, top_k, 1.0, [0.0; 7])
+                .with_lookup(8, &lookup_corrob_toks, zero_rates)
+                .with_linear_chain(true, true),
+            DraftSelectTreeLaneDesc::stochastic(
+                44, 10, slots, top_k, 0.6, 20, 0.95, 0.0, 1234, 10, 1.0, [0.0; 7],
+            )
+            .with_lookup(8, &lookup_uncorrob, zero_rates)
+            .with_linear_chain(true, true),
+            DraftSelectTreeLaneDesc::stochastic(
+                45, 12, slots, top_k, 0.6, 20, 0.95, 0.0, 5678, 20, 1.0, [0.0; 7],
+            )
+            .with_lookup(8, &lookup_corrob_stoch, zero_rates)
+            .with_linear_chain(true, true),
+        ];
+
+        let ids_buf = device
+            .buffer_from_bytes(&ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+            .unwrap();
+        let unary_buf = device
+            .buffer_from_bytes(
+                &unary
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let pairs_buf = device
+            .buffer_from_bytes(
+                &pairs
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+
+        let mut ws = DraftSelectTreeWorkspace::new(&device, lanes).unwrap();
+        ws.write_lane_descs(&descs).unwrap();
+
+        let shape = DraftSelectTreeShape::new(lanes, slots, top_k, true).unwrap();
+        let enc = device.encode().unwrap();
+        encode_draft_select_tree(&enc, shape, ws.buffers(&ids_buf, &unary_buf, &pairs_buf))
+            .unwrap();
+        enc.finish().unwrap();
+
+        let widths: Vec<u32> = ws
+            .verify_width
+            .read_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let tokens: Vec<u32> = ws
+            .verify_tokens
+            .read_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let parents: Vec<i32> = ws
+            .verify_parent
+            .read_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c))
+            .collect();
+        let depths: Vec<u32> = ws
+            .verify_depths
+            .read_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let masks: Vec<u32> = ws
+            .verify_anc_masks
+            .read_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let meta_bytes = ws.spec_meta.read_bytes();
+
+        // Lane 0: greedy linear chain, width 6
+        assert_eq!(widths[0], 6);
+        assert_eq!(tokens[0], 42);
+        for r in 0..6 {
+            assert_eq!(parents[r], r as i32 - 1);
+            assert_eq!(depths[r], r as u32);
+            assert_eq!(masks[r], (1u32 << (r + 1)) - 1);
+            if r > 0 {
+                assert_eq!(tokens[r], ids[(r - 1) * top_k]);
+            }
+        }
+
+        // Lane 1: greedy corroborated wide lookup, width 13
+        assert_eq!(widths[1], 13);
+        assert_eq!(tokens[16], 43);
+        assert_eq!(&tokens[17..29], &lookup_corrob_toks[..12]);
+
+        // Lane 2: stochastic uncorroborated lookup -> falls back to DFlash2 chain width 1 + slots = 8
+        assert_eq!(widths[2], 8);
+        assert_eq!(tokens[32], 44);
+        let meta2 = SpecTreeRejectMeta::from_bytes(
+            &meta_bytes[SpecTreeRejectMeta::lane_byte_offset(2)
+                ..SpecTreeRejectMeta::lane_byte_offset(2) + SPEC_TREE_REJECT_META_BYTES],
+        )
+        .unwrap();
+        for r in 0..7 {
+            let n_cands = meta2.row_meta[r][0] as usize;
+            assert!(n_cands >= 1 && n_cands <= top_k);
+            assert_eq!(meta2.row_meta[r][1], 1);
+            assert_eq!(meta2.row_meta[r][2] as usize, r);
+            assert_eq!(meta2.row_meta[r][3] as usize, r);
+            assert_eq!(meta2.row_steps[r], 10 + r as u64);
+            let child_row = meta2.edge_meta[r][0] as usize;
+            let cand_slot = meta2.edge_meta[r][1] as usize;
+            assert_eq!(child_row, r + 1);
+            assert_eq!(meta2.cand_ids[r][cand_slot], tokens[32 + r + 1]);
+            let p_sum: f32 = meta2.cand_probs[r][..n_cands].iter().sum();
+            assert!(
+                (p_sum - 1.0).abs() <= 1e-5,
+                "lane 2 row {r} prob sum = {p_sum}"
+            );
+        }
+        assert_eq!(meta2.row_meta[7][1], 0, "leaf row must have 0 children");
+        assert_eq!(meta2.row_steps[7], 17);
+
+        // Lane 3: stochastic corroborated wide lookup -> width 13, lossless point-mass q = 1.0
+        assert_eq!(widths[3], 13);
+        assert_eq!(tokens[48], 45);
+        assert_eq!(&tokens[49..61], &lookup_corrob_stoch[..12]);
+        let meta3 = SpecTreeRejectMeta::from_bytes(
+            &meta_bytes[SpecTreeRejectMeta::lane_byte_offset(3)
+                ..SpecTreeRejectMeta::lane_byte_offset(3) + SPEC_TREE_REJECT_META_BYTES],
+        )
+        .unwrap();
+        for r in 0..12 {
+            assert_eq!(meta3.row_meta[r], [1, 1, r as u32, r as u32]);
+            assert_eq!(meta3.row_steps[r], 20 + r as u64);
+            assert_eq!(meta3.edge_meta[r], [(r + 1) as u32, 0]);
+            assert_eq!(meta3.cand_ids[r][0], lookup_corrob_stoch[r]);
+            assert_eq!(meta3.cand_probs[r][0], 1.0);
+        }
+        assert_eq!(meta3.row_meta[12][1], 0);
+        assert_eq!(meta3.row_steps[12], 32);
     }
 
     #[test]

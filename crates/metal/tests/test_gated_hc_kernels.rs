@@ -22,11 +22,14 @@ use metal::nn::gated_hc::{
     encode_hc_inject_scale_add_rmsnorm_f16_g64, encode_hc_mxu_g64_r1, encode_hc_silu_scale,
     encode_hc_split_silu_inject_gate, encode_hc_split_silu_inject_to_f16_g64,
     encode_hc_split_silu_inject_to_f16_g64_splitk, encode_hc_up_gated_mix_q4_g64_r1,
-    encode_qsa_decode_prep_bf16_batched4_f32, encode_scalar_sigmoid_gate_add, hc_mxu_r1_part_bytes,
+    encode_ngram_hash_splitmix64_u32, encode_qsa_decode_prep_bf16_batched4_f32,
+    encode_row_cache_gather_q4g64_f32, encode_scalar_sigmoid_gate_add, hc_mxu_r1_part_bytes,
     required_gated_hc_kernels, BlockIndexerScoreShape, BlockIndexerTopkShape, BlockPoolMeanShape,
     BlockSparseGqaDirectShape, BlockSparseGqaShape, DilatedConvShape, GatedBroadcastMulShape,
     GdnDecodePrepShape, GroupedRmsNormShape, HcGatedMixShape, HcInjectRmsNormShape,
-    HcSplitSiluInjectShape, HcUpGatedMixQ4Shape, QsaDecodePrepShape, StridedUnaryScaleShape,
+    HcSplitSiluInjectShape, HcUpGatedMixQ4Shape, NgramHashLaneDesc, NgramHashShape,
+    QsaDecodePrepShape, RowCacheGatherQ4G64Shape, RowCacheScaleDtype, StridedUnaryScaleShape,
+    NGRAM_HASH_SPLITMIX64_U32_KERNEL, ROW_CACHE_GATHER_Q4G64_F32_KERNEL, ROW_CACHE_SENTINEL_SLOT,
 };
 use metal::nn::{
     build_interleaved_mrope_selector, encode_f32_to_f16_g64, encode_gdn_step,
@@ -3698,5 +3701,380 @@ fn speculative_tree_ple_conv_qsa_attention_and_compaction_match_reference() {
         let idst = (tree_base + i) * 128;
         let isrc = (tree_base + node) * 128;
         assert_eq!(&idx_after[idst..idst + 128], &idx_raw[isrc..isrc + 128]);
+    }
+}
+
+fn cpu_ngram_hash_lane(
+    tokens: &[u32],
+    parents: Option<&[i32]>,
+    prior: &[i64],
+    ngram_size: usize,
+    heads_per_ngram: usize,
+    eos: i64,
+    mults: &[i64],
+    sizes: &[i64],
+    offsets: &[i64],
+) -> Vec<(u32, u32)> {
+    let context_len = ngram_size - 1;
+    let ngram_heads = (ngram_size - 1) * heads_per_ngram;
+    let mut out = Vec::with_capacity(tokens.len() * ngram_heads);
+    let mut window = vec![eos; ngram_size];
+    for (tok_idx, &tok) in tokens.iter().enumerate() {
+        window.fill(eos);
+        window[0] = i64::from(tok);
+        let mut cur = match parents {
+            Some(p) => p[tok_idx],
+            None => tok_idx as i32 - 1,
+        };
+        let mut past_steps = 0usize;
+        for slot in window.iter_mut().take(ngram_size).skip(1) {
+            let t = if cur >= 0 {
+                let u = cur as usize;
+                let v = i64::from(tokens[u]);
+                cur = match parents {
+                    Some(p) => p[u],
+                    None => cur - 1,
+                };
+                v
+            } else {
+                past_steps += 1;
+                if past_steps <= context_len {
+                    prior[context_len - past_steps]
+                } else {
+                    eos
+                }
+            };
+            if t == eos {
+                break;
+            }
+            *slot = t;
+        }
+        for ngram in 2..=ngram_size {
+            let mut mixed = window[0].wrapping_mul(mults[0]);
+            for s in 1..ngram {
+                mixed ^= window[s].wrapping_mul(mults[s]);
+            }
+            let head_base = (ngram - 2) * heads_per_ngram;
+            for g in 0..heads_per_ngram {
+                let head_idx = head_base + g;
+                let local = mixed.rem_euclid(sizes[head_idx]) as u32;
+                let global = (i64::from(local) + offsets[head_idx]) as u32;
+                out.push((local, global));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn ngram_hash_splitmix64_u32_linear_tree_eos_multilane_parity() {
+    let device = Device::open(&[NGRAM_HASH_SPLITMIX64_U32_KERNEL]).expect("open Metal device");
+    let eos = 151_645i64;
+    let mults = vec![
+        1_234_567_890_123_457i64,
+        -9_876_543_210_987_655i64,
+        4_294_967_291i64,
+    ];
+    let sizes = vec![
+        1_000_003i64,
+        1_000_033,
+        1_000_037,
+        1_000_039,
+        1_000_081,
+        1_000_099,
+        1_000_117,
+        1_000_121,
+    ];
+    let mut offsets = Vec::with_capacity(sizes.len());
+    let mut acc = 0i64;
+    for &s in &sizes {
+        offsets.push(acc);
+        acc += s;
+    }
+
+    // 1. Multi-lane linear mode with EOS reset & strided verify_tokens packing (`stride=16`).
+    let mut lane_tokens = vec![0u32; 32];
+    let lane0_toks = [10u32, 20, eos as u32, 42, 99, 123456];
+    let lane1_toks = [777u32, 888, 999, eos as u32];
+    lane_tokens[..lane0_toks.len()].copy_from_slice(&lane0_toks);
+    lane_tokens[16..16 + lane1_toks.len()].copy_from_slice(&lane1_toks);
+    let prior0 = [500i64, 600];
+    let prior1 = [eos, 300];
+
+    let total_rows = lane0_toks.len() + lane1_toks.len();
+    let ngram_heads = 8usize;
+    let tok_buf = device
+        .buffer_from_bytes(
+            &lane_tokens
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+    let out_rows = device.buffer(total_rows * ngram_heads * 8).unwrap();
+    let out_packed = device.buffer(total_rows * 4).unwrap();
+
+    let shape = NgramHashShape {
+        ngram_size: 3,
+        heads_per_ngram: 4,
+        ngram_heads,
+        eos_token_id: eos,
+        layer_multipliers: mults.clone(),
+        head_vocab_sizes: sizes.clone(),
+        head_offsets: offsets.clone(),
+        use_tree_parents: false,
+        pack_tokens: true,
+    };
+    let descs = vec![
+        NgramHashLaneDesc::new(0, 0, lane0_toks.len(), &prior0).unwrap(),
+        NgramHashLaneDesc::new(16, lane0_toks.len(), lane1_toks.len(), &prior1).unwrap(),
+    ];
+    let enc = device.encode().unwrap();
+    encode_ngram_hash_splitmix64_u32(
+        &enc,
+        &shape,
+        &descs,
+        &tok_buf,
+        None,
+        &out_rows,
+        Some(&out_packed),
+    )
+    .unwrap();
+    enc.finish().unwrap();
+
+    let raw_packed = out_packed.read_bytes();
+    let mut got_packed = Vec::with_capacity(total_rows);
+    for c in raw_packed.chunks_exact(4) {
+        got_packed.push(u32::from_le_bytes(c.try_into().unwrap()));
+    }
+    let mut expected_packed = lane0_toks.to_vec();
+    expected_packed.extend_from_slice(&lane1_toks);
+    assert_eq!(got_packed, expected_packed);
+
+    let raw_rows = out_rows.read_bytes();
+    let mut expected = cpu_ngram_hash_lane(
+        &lane0_toks,
+        None,
+        &prior0,
+        3,
+        4,
+        eos,
+        &mults,
+        &sizes,
+        &offsets,
+    );
+    expected.extend(cpu_ngram_hash_lane(
+        &lane1_toks,
+        None,
+        &prior1,
+        3,
+        4,
+        eos,
+        &mults,
+        &sizes,
+        &offsets,
+    ));
+    for (i, &(exp_l, exp_g)) in expected.iter().enumerate() {
+        let got_l = u32::from_le_bytes(raw_rows[i * 8..i * 8 + 4].try_into().unwrap());
+        let got_g = u32::from_le_bytes(raw_rows[i * 8 + 4..i * 8 + 8].try_into().unwrap());
+        assert_eq!((got_l, got_g), (exp_l, exp_g), "linear mismatch at {i}");
+    }
+
+    // 2. Tree mode with branching parents and EOS on one branch.
+    let tree_toks = [11u32, 22, eos as u32, 44, 55, 66];
+    let tree_parents = [-1i32, 0, 0, 1, 2, 3];
+    let tree_prior = [901i64, 902];
+    let t_tok_buf = device
+        .buffer_from_bytes(
+            &tree_toks
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+    let t_par_buf = device.buffer_from_bytes(&i32_bytes(&tree_parents)).unwrap();
+    let t_out_rows = device.buffer(tree_toks.len() * ngram_heads * 8).unwrap();
+    let mut tree_shape = shape;
+    tree_shape.use_tree_parents = true;
+    tree_shape.pack_tokens = false;
+    let t_descs = vec![NgramHashLaneDesc::new(0, 0, tree_toks.len(), &tree_prior).unwrap()];
+    let enc2 = device.encode().unwrap();
+    encode_ngram_hash_splitmix64_u32(
+        &enc2,
+        &tree_shape,
+        &t_descs,
+        &t_tok_buf,
+        Some(&t_par_buf),
+        &t_out_rows,
+        None,
+    )
+    .unwrap();
+    enc2.finish().unwrap();
+
+    let raw_tree = t_out_rows.read_bytes();
+    let exp_tree = cpu_ngram_hash_lane(
+        &tree_toks,
+        Some(&tree_parents),
+        &tree_prior,
+        3,
+        4,
+        eos,
+        &mults,
+        &sizes,
+        &offsets,
+    );
+    for (i, &(exp_l, exp_g)) in exp_tree.iter().enumerate() {
+        let got_l = u32::from_le_bytes(raw_tree[i * 8..i * 8 + 4].try_into().unwrap());
+        let got_g = u32::from_le_bytes(raw_tree[i * 8 + 4..i * 8 + 8].try_into().unwrap());
+        assert_eq!((got_l, got_g), (exp_l, exp_g), "tree mismatch at {i}");
+    }
+}
+
+fn f32_to_bf16_u16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let round = ((bits >> 16) & 1).wrapping_add(0x7FFF);
+    (bits.wrapping_add(round) >> 16) as u16
+}
+
+fn bf16_u16_to_f32(b: u16) -> f32 {
+    f32::from_bits((b as u32) << 16)
+}
+
+fn f32_to_f16_u16(v: f32) -> u16 {
+    // Simple deterministic finite FP16 encoder for test scales/biases.
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+    let mant = (bits >> 13) & 0x03FF;
+    if exp <= 0 {
+        sign
+    } else if exp >= 31 {
+        sign | 0x7C00
+    } else {
+        sign | ((exp as u16) << 10) | (mant as u16)
+    }
+}
+
+fn f16_u16_to_f32(h: u16) -> f32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = ((h >> 10) & 0x1F) as i32;
+    let mant = (h & 0x03FF) as u32;
+    if exp == 0 {
+        f32::from_bits(sign)
+    } else {
+        let f_exp = ((exp - 15 + 127) as u32) << 23;
+        f32::from_bits(sign | f_exp | (mant << 13))
+    }
+}
+
+#[test]
+fn row_cache_gather_q4g64_f32_bf16_f16_and_oob_sentinel_parity() {
+    let device = Device::open(&[ROW_CACHE_GATHER_Q4G64_F32_KERNEL]).expect("open Metal device");
+    let row_width = 128usize;
+    let allocated_slots = 6usize;
+    let words_per_row = row_width / 8;
+    let groups_per_row = row_width / 64;
+
+    let mut packed_u32 = vec![0u32; allocated_slots * words_per_row];
+    for (i, w) in packed_u32.iter_mut().enumerate() {
+        *w = (i as u32)
+            .wrapping_mul(0x1357_9BDF)
+            .wrapping_add(0x0246_8ACE);
+    }
+
+    for &scale_dtype in &[RowCacheScaleDtype::Bf16, RowCacheScaleDtype::F16] {
+        let mut meta_u16 = vec![0u16; allocated_slots * groups_per_row * 2];
+        for s in 0..allocated_slots {
+            for g in 0..groups_per_row {
+                let sc = 0.03125f32 * ((s * groups_per_row + g + 1) as f32);
+                let bi = -0.25f32 + 0.0625f32 * ((s + g) as f32);
+                let (sb, bb) = match scale_dtype {
+                    RowCacheScaleDtype::Bf16 => (f32_to_bf16_u16(sc), f32_to_bf16_u16(bi)),
+                    RowCacheScaleDtype::F16 => (f32_to_f16_u16(sc), f32_to_f16_u16(bi)),
+                };
+                let idx = (s * groups_per_row + g) * 2;
+                meta_u16[idx] = sb;
+                meta_u16[idx + 1] = bb;
+            }
+        }
+
+        // Include hits, repeats, sentinel `u32::MAX`, and out-of-bounds `allocated_slots + 99`.
+        let slot_ids = [
+            0u32,
+            5,
+            ROW_CACHE_SENTINEL_SLOT,
+            2,
+            allocated_slots as u32,
+            allocated_slots as u32 + 99,
+            5,
+            3,
+        ];
+        let slot_buf = device
+            .buffer_from_bytes(
+                &slot_ids
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let packed_buf = device
+            .buffer_from_bytes(
+                &packed_u32
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let meta_buf = device
+            .buffer_from_bytes(
+                &meta_u16
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let out_buf = device.buffer(slot_ids.len() * row_width * 4).unwrap();
+
+        let shape =
+            RowCacheGatherQ4G64Shape::new(slot_ids.len(), row_width, allocated_slots, scale_dtype)
+                .unwrap();
+        let enc = device.encode().unwrap();
+        encode_row_cache_gather_q4g64_f32(&enc, shape, &slot_buf, &packed_buf, &meta_buf, &out_buf)
+            .unwrap();
+        enc.finish().unwrap();
+
+        let got = read_f32(&out_buf, slot_ids.len() * row_width);
+        for (row, &slot) in slot_ids.iter().enumerate() {
+            for col in 0..row_width {
+                let expected =
+                    if slot == ROW_CACHE_SENTINEL_SLOT || (slot as usize) >= allocated_slots {
+                        0.0f32
+                    } else {
+                        let s = slot as usize;
+                        let g = col / 64;
+                        let word = packed_u32[s * words_per_row + col / 8];
+                        let q = ((word >> ((col & 7) * 4)) & 0xF) as f32;
+                        let m_idx = (s * groups_per_row + g) * 2;
+                        let (scale, bias) = match scale_dtype {
+                            RowCacheScaleDtype::Bf16 => (
+                                bf16_u16_to_f32(meta_u16[m_idx]),
+                                bf16_u16_to_f32(meta_u16[m_idx + 1]),
+                            ),
+                            RowCacheScaleDtype::F16 => (
+                                f16_u16_to_f32(meta_u16[m_idx]),
+                                f16_u16_to_f32(meta_u16[m_idx + 1]),
+                            ),
+                        };
+                        q.mul_add(scale, bias)
+                    };
+                let diff = (got[row * row_width + col] - expected).abs();
+                assert!(
+                    diff <= 1e-6,
+                    "dtype={scale_dtype:?} row={row} slot={slot} col={col}: got={} exp={} diff={diff}",
+                    got[row * row_width + col],
+                    expected
+                );
+            }
+        }
     }
 }

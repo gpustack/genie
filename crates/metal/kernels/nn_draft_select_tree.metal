@@ -275,6 +275,15 @@ inline float dst_lookup_chain_rate_simd(device const DraftSelectTreeLaneDesc& de
     return clamp(desc.lookup_rates[dst_lookup_depth_bucket(slot) * 4u + agr], 0.0f, 0.99f);
 }
 
+constant uint DST_FLAG_DETERMINISTIC_ESTIMATES = 1u;
+constant uint DST_FLAG_LINEAR_CHAIN = 2u;
+constant uint DST_FLAG_ALLOW_WIDE_LOOKUP = 4u;
+
+inline float dst_linear_splitmix_unit(ulong seed, ulong step) {
+    ulong z = dst_tree_hash(seed ^ (step * 0x9E3779B97F4A7C15ul) ^ 0xD1A5F1A5D1A5F1A5ul);
+    return (float(z >> 41u) + 0.5f) * 0x1.0p-23f;
+}
+
 // Single-threadgroup-per-lane speculative draft tree builder.
 //
 // Dispatch: `(lanes, 1, 1)` threadgroups of `32` threads (1 simdgroup).
@@ -317,13 +326,316 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
     uint lookup_len = min(desc.lookup_len, DST_MAX_NODES);
     bool lookup_valid = (desc.lookup_match_tokens >= 3u) && (lookup_len > 0u);
     bool is_stochastic = (desc.temperature > 0.0f) && dst_is_finite(desc.temperature);
-    bool sample_random = (desc.flags & 1u) == 0u;
+    bool sample_random = (desc.flags & DST_FLAG_DETERMINISTIC_ESTIMATES) == 0u;
+    bool linear_chain = (desc.flags & DST_FLAG_LINEAR_CHAIN) != 0u;
 
     ulong lane_id_off = ulong(tg_id) * ulong(pos_stride) * ulong(top_k_stride);
     ulong lane_pair_off = lane_id_off * ulong(top_k_stride);
     device const uint* lane_ids = top_k_ids + lane_id_off;
     device const float* lane_unary = unary + lane_id_off;
     device const float* lane_pairs = pairs + lane_pair_off;
+
+    if (linear_chain) {
+        // Self-contained linear-chain selection mode (reuses `encode_batch_tree_scores`
+        // inputs and emits the exact 4608-byte `SpecTreeRejectMeta` ABI without altering
+        // non-causal tree behavior).
+        uint out_base = tg_id * DST_MAX_WIDTH;
+        uint w_lin = 1u;
+        if (lane == 0u) {
+            tg_raw_tokens[0] = desc.anchor;
+        }
+
+        device uchar* meta_base = spec_meta + ulong(tg_id) * DST_SPEC_META_STRIDE_BYTES;
+        device uint* meta_cand_ids =
+            reinterpret_cast<device uint*>(meta_base + DST_SPEC_META_CAND_IDS_OFF);
+        device float* meta_cand_probs =
+            reinterpret_cast<device float*>(meta_base + DST_SPEC_META_CAND_PROBS_OFF);
+        device uint2* meta_edge_meta =
+            reinterpret_cast<device uint2*>(meta_base + DST_SPEC_META_EDGE_META_OFF);
+        device uint4* meta_row_meta =
+            reinterpret_cast<device uint4*>(meta_base + DST_SPEC_META_ROW_META_OFF);
+        device ulong* meta_row_steps =
+            reinterpret_cast<device ulong*>(meta_base + DST_SPEC_META_ROW_STEPS_OFF);
+
+        bool has_lookup = (desc.lookup_match_tokens >= 4u) && (lookup_len > 0u);
+        bool allow_wide = (desc.flags & DST_FLAG_ALLOW_WIDE_LOOKUP) != 0u;
+
+        if (!is_stochastic) {
+            uint prev_cand = 0u;
+            uint max_draft_steps = min(max_nodes, slots);
+            bool used_lookup = false;
+            if (max_nodes > 0u && slots > 0u && top_k > 0u) {
+                for (uint slot = 0u; slot < max_draft_steps; ++slot) {
+                    uint u_base = slot * top_k_stride;
+                    uint p_base = (slot * top_k_stride + prev_cand) * top_k_stride;
+                    bool active = (lane < top_k);
+                    uint orig_tok = active ? lane_ids[u_base + lane] : 0u;
+                    float s = active
+                        ? dst_score_edge(
+                            lane_unary[u_base + lane],
+                            lane_pairs[p_base + lane],
+                            desc.softcap,
+                            desc.softcap_mode)
+                        : -INFINITY;
+                    float fin_s = (active && dst_is_finite(s)) ? s : -INFINITY;
+
+                    if (slot == 0u && has_lookup) {
+                        float max_val = simd_max(fin_s);
+                        float q = 0.0f;
+                        if (dst_is_finite(max_val)) {
+                            float e = (active && dst_is_finite(s)) ? exp(s - max_val) : 0.0f;
+                            float sum_e = simd_sum(e);
+                            q = (sum_e > 0.0f && dst_is_finite(sum_e)) ? (e / sum_e) : 0.0f;
+                        } else if (active) {
+                            q = 1.0f / float(top_k);
+                        }
+                        uint ltok0 = desc.lookup_tokens[0];
+                        float step0_prob = simd_sum((active && orig_tok == ltok0) ? q : 0.0f);
+                        bool wide_ok = allow_wide
+                            && ((desc.lookup_match_tokens >= 10u && step0_prob >= 0.08f)
+                                || (desc.lookup_match_tokens >= 6u && step0_prob >= 0.18f)
+                                || (step0_prob >= 0.25f));
+                        bool short_ok = !allow_wide && (step0_prob >= 0.25f);
+                        if (wide_ok || short_ok) {
+                            uint lcap = wide_ok
+                                ? min(max_nodes, lookup_len)
+                                : min(max_nodes, min(slots, lookup_len));
+                            if (lane < lcap) {
+                                tg_raw_tokens[1u + lane] = desc.lookup_tokens[lane];
+                            }
+                            w_lin = 1u + lcap;
+                            used_lookup = true;
+                            break;
+                        }
+                    }
+
+                    uint skey = (active && dst_is_finite(s)) ? dst_float_total_key(s) : 0u;
+                    uint valid_mask = dst_simd_ballot32(active && dst_is_finite(s));
+                    if (valid_mask == 0u) {
+                        break;
+                    }
+                    uint best_k = simd_max((active && dst_is_finite(s)) ? skey : 0u);
+                    uint win = ctz(dst_simd_ballot32(active && dst_is_finite(s) && skey == best_k));
+                    uint chosen_tok = simd_broadcast(orig_tok, ushort(win));
+                    if (lane == 0u) {
+                        tg_raw_tokens[w_lin] = chosen_tok;
+                    }
+                    w_lin += 1u;
+                    prev_cand = win;
+                }
+            }
+            (void)used_lookup;
+            if (emit_spec_meta && lane < DST_MAX_WIDTH) {
+                if (lane < w_lin) {
+                    meta_row_meta[lane] = uint4(0u, 0u, 0u, lane);
+                    meta_row_steps[lane] = desc.step_base + ulong(lane);
+                } else {
+                    meta_row_meta[lane] = uint4(0u, 0u, 0u, 0u);
+                    meta_row_steps[lane] = desc.step_base;
+                }
+            }
+        } else {
+            // Stochastic linear-chain mode (`temperature > 0`) with exact top_k / top_p / min_p
+            // filtering, step-0 pre-draw lookup corroboration, and exact `SpecTreeRejectMeta`.
+            threadgroup DstStochState& stoch = work.stoch;
+            uint prev_cand = 0u;
+            uint max_draft_steps = min(max_nodes, slots);
+            uint emitted_edges = 0u;
+
+            if (max_nodes > 0u && slots > 0u && top_k > 0u) {
+                for (uint slot = 0u; slot < max_draft_steps; ++slot) {
+                    bool in_slice = (lane < top_k);
+                    uint u_base = slot * top_k_stride;
+                    uint p_base = (slot * top_k_stride + prev_cand) * top_k_stride;
+                    uint orig_tok = in_slice ? lane_ids[u_base + lane] : 0u;
+                    uint skey = 0u;
+                    uint smeta = DST_NO_CAND;
+                    uint tok = 0u;
+                    if (in_slice) {
+                        float s = dst_score_edge(
+                            lane_unary[u_base + lane],
+                            lane_pairs[p_base + lane],
+                            desc.softcap,
+                            desc.softcap_mode);
+                        if (dst_is_finite(s)) {
+                            float sc = s * (1.0f / desc.temperature);
+                            skey = dst_float_total_key(sc);
+                            smeta = (1u << 8u) | lane;
+                            tok = orig_tok;
+                        }
+                    }
+
+                    dst_bitonic_sort16_slim(lane, skey, smeta, tok);
+                    uint valid = (lane < 16u) ? (smeta >> 8u) : 0u;
+                    uint cidx = (lane < 16u) ? (smeta & 0xFFu) : DST_NO_CAND;
+                    float scaled = (valid != 0u) ? dst_total_key_to_float(skey) : -INFINITY;
+
+                    uint alive_count = popcount(dst_simd_ballot32(valid != 0u));
+                    bool is_dup = false;
+                    for (uint j = 0u; j < alive_count; ++j) {
+                        uint jt = simd_broadcast(tok, ushort(j));
+                        if (j < lane && valid != 0u && jt == tok) {
+                            is_dup = true;
+                        }
+                    }
+                    uint n = alive_count;
+                    if (dst_simd_ballot32(is_dup) != 0u) {
+                        bool keep = (valid != 0u) && !is_dup;
+                        uint keep_mask = dst_simd_ballot32(keep);
+                        uint dst_pos = popcount(keep_mask & ((1u << lane) - 1u));
+                        if (keep) {
+                            stoch.compact_tok[dst_pos] = tok;
+                            stoch.compact_idx[dst_pos] = uchar(cidx);
+                            stoch.compact_scaled[dst_pos] = scaled;
+                        }
+                        n = popcount(keep_mask);
+                        if (lane < n) {
+                            valid = 1u;
+                            tok = stoch.compact_tok[lane];
+                            cidx = uint(stoch.compact_idx[lane]);
+                            scaled = stoch.compact_scaled[lane];
+                        } else {
+                            valid = 0u;
+                            cidx = DST_NO_CAND;
+                            scaled = -INFINITY;
+                        }
+                    }
+                    if (n == 0u) {
+                        break;
+                    }
+
+                    // Apply `sample_top_k` cutoff (ties survive).
+                    if (desc.sample_top_k > 0 && uint(desc.sample_top_k) < n) {
+                        float cutoff = simd_broadcast(scaled, ushort(uint(desc.sample_top_k) - 1u));
+                        uint keep_mask = dst_simd_ballot32(lane < n && scaled >= cutoff);
+                        n = popcount(keep_mask);
+                    }
+                    // Apply `top_p` nucleus cutoff (ties survive).
+                    float max_s = simd_broadcast(scaled, 0u);
+                    if (desc.top_p < 1.0f && dst_is_finite(desc.top_p) && n > 1u) {
+                        float raw_w = (lane < n) ? exp(scaled - max_s) : 0.0f;
+                        float total_w = simd_sum(raw_w);
+                        if (total_w > 0.0f && dst_is_finite(total_w)) {
+                            float want = desc.top_p * total_w;
+                            float pref = simd_prefix_inclusive_sum(raw_w);
+                            uint hit_mask = dst_simd_ballot32(lane < n && pref >= want);
+                            uint cut_idx = (hit_mask != 0u) ? ctz(hit_mask) : (n - 1u);
+                            float cutoff = simd_broadcast(scaled, ushort(cut_idx));
+                            uint keep_mask = dst_simd_ballot32(lane < n && scaled >= cutoff);
+                            n = popcount(keep_mask);
+                        }
+                    }
+                    // Apply `min_p` cutoff in logit space.
+                    if (desc.min_p > 0.0f && dst_is_finite(desc.min_p) && n > 0u) {
+                        float floor_s = max_s + log(desc.min_p);
+                        uint keep_mask = dst_simd_ballot32(lane < n && scaled >= floor_s);
+                        n = popcount(keep_mask);
+                    }
+                    if (n == 0u) {
+                        break;
+                    }
+
+                    float final_max = simd_broadcast(scaled, 0u);
+                    float pw = (lane < n) ? exp(scaled - final_max) : 0.0f;
+                    pw = (lane < n && dst_is_finite(pw) && pw > 0.0f) ? pw : 0.0f;
+                    float sum_p = simd_sum(pw);
+                    if (sum_p <= 0.0f || !dst_is_finite(sum_p)) {
+                        break;
+                    }
+                    pw = (lane < n) ? (pw / sum_p) : 0.0f;
+
+                    // Pre-draw step-0 suffix-lookup corroboration (depends strictly on `pw`,
+                    // never on the realized draw, preserving exact lossless rejection).
+                    if (slot == 0u && has_lookup) {
+                        uint ltok0 = desc.lookup_tokens[0];
+                        uint lm = dst_simd_ballot32(lane < n && tok == ltok0);
+                        float step0_prob = (lm != 0u) ? simd_broadcast(pw, ushort(ctz(lm))) : 0.0f;
+                        bool wide_ok = allow_wide
+                            && ((desc.lookup_match_tokens >= 10u && step0_prob >= 0.08f)
+                                || (desc.lookup_match_tokens >= 6u && step0_prob >= 0.18f)
+                                || (step0_prob >= 0.25f));
+                        bool short_ok = !allow_wide && (step0_prob >= 0.25f);
+                        if (wide_ok || short_ok) {
+                            uint lcap = wide_ok
+                                ? min(max_nodes, lookup_len)
+                                : min(max_nodes, min(slots, lookup_len));
+                            if (lane < lcap) {
+                                uint ltok = desc.lookup_tokens[lane];
+                                tg_raw_tokens[1u + lane] = ltok;
+                                if (emit_spec_meta) {
+                                    meta_cand_ids[lane * DST_MAX_SPEC_CANDS] = ltok;
+                                    meta_cand_probs[lane * DST_MAX_SPEC_CANDS] = 1.0f;
+                                    meta_edge_meta[lane] = uint2(lane + 1u, 0u);
+                                    meta_row_meta[lane] = uint4(1u, 1u, lane, lane);
+                                    meta_row_steps[lane] = desc.step_base + ulong(lane);
+                                }
+                            }
+                            w_lin = 1u + lcap;
+                            emitted_edges = lcap;
+                            break;
+                        }
+                    }
+
+                    // Sample token from filtered `pw[0..n]` using exact `draft_splitmix_unit`.
+                    uint pick = 0u;
+                    if (sample_random) {
+                        float u = dst_linear_splitmix_unit(desc.seed, desc.step_base + ulong(slot));
+                        float cdf = simd_prefix_inclusive_sum(pw);
+                        uint hit_mask = dst_simd_ballot32(lane < n && u <= cdf);
+                        pick = (hit_mask != 0u) ? ctz(hit_mask) : (n - 1u);
+                    }
+                    uint chosen_tok = simd_broadcast(tok, ushort(pick));
+                    uint chosen_cidx = simd_broadcast(cidx, ushort(pick));
+
+                    if (lane == 0u) {
+                        tg_raw_tokens[w_lin] = chosen_tok;
+                    }
+                    if (emit_spec_meta) {
+                        if (lane < n) {
+                            meta_cand_ids[slot * DST_MAX_SPEC_CANDS + lane] = tok;
+                            meta_cand_probs[slot * DST_MAX_SPEC_CANDS + lane] = pw;
+                        }
+                        if (lane == 0u) {
+                            meta_edge_meta[slot] = uint2(slot + 1u, pick);
+                            meta_row_meta[slot] = uint4(n, 1u, slot, slot);
+                            meta_row_steps[slot] = desc.step_base + ulong(slot);
+                        }
+                    }
+                    w_lin += 1u;
+                    emitted_edges = slot + 1u;
+                    prev_cand = chosen_cidx;
+                }
+            }
+
+            if (emit_spec_meta && lane < DST_MAX_WIDTH) {
+                if (lane == emitted_edges) {
+                    meta_row_meta[lane] = uint4(0u, 0u, emitted_edges, emitted_edges);
+                    meta_row_steps[lane] = desc.step_base + ulong(emitted_edges);
+                } else if (lane > emitted_edges) {
+                    meta_row_meta[lane] = uint4(0u, 0u, 0u, 0u);
+                    meta_row_steps[lane] = desc.step_base;
+                }
+            }
+        }
+
+        if (lane < DST_MAX_WIDTH) {
+            if (lane < w_lin) {
+                verify_tokens[out_base + lane] = tg_raw_tokens[lane];
+                verify_parent[out_base + lane] = int(lane) - 1;
+                verify_depths[out_base + lane] = lane;
+                verify_anc_masks[out_base + lane] = (1u << (lane + 1u)) - 1u;
+            } else {
+                verify_tokens[out_base + lane] = desc.anchor;
+                verify_parent[out_base + lane] = -1;
+                verify_depths[out_base + lane] = 0u;
+                verify_anc_masks[out_base + lane] = 0u;
+            }
+        }
+        if (lane == 0u) {
+            verify_width[tg_id] = w_lin;
+        }
+        return;
+    }
 
     uint max_width = 1u + max_nodes;
     uint w = 1u;

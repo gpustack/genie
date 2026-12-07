@@ -68,6 +68,7 @@ pub const KERNEL_SUITES: &[&str] = &[
     "dsa_indexer",
     "ihc_engram",
     "gated_hc_block_sparse",
+    "ngram_row_cache",
     "moe_e512_clamped",
     "mxu_w4a8_w4a16",
     "int8_split_tree_attn_gdn",
@@ -194,6 +195,7 @@ fn run_one_suite(name: &str, inject_perturbation: bool) -> SuiteResult {
         "gated_hc_block_sparse" => {
             gated_hc_suites::verify_gated_hc_block_sparse(inject_perturbation)
         }
+        "ngram_row_cache" => gated_hc_suites::verify_ngram_row_cache(inject_perturbation),
         "moe_e512_clamped" => mla_moe_suites::verify_moe_e512_clamped(inject_perturbation),
         "mxu_w4a8_w4a16" => metal4_tree_suites::verify_mxu_w4a8_w4a16(inject_perturbation),
         "int8_split_tree_attn_gdn" => {
@@ -3964,6 +3966,18 @@ mod w4a8_verify_tests {
         assert!(
             gated_hc_suites::verify_gated_hc_block_sparse(true).is_err(),
             "negative control perturbation on gated_hc_block_sparse suite must be rejected"
+        );
+    }
+
+    #[test]
+    fn ngram_row_cache_gate_passes_clean_and_rejects_perturbed_output() {
+        assert!(
+            gated_hc_suites::verify_ngram_row_cache(false).is_ok(),
+            "clean ngram_row_cache suite must pass parity checks"
+        );
+        assert!(
+            gated_hc_suites::verify_ngram_row_cache(true).is_err(),
+            "negative control perturbation on ngram_row_cache suite must be rejected"
         );
     }
 

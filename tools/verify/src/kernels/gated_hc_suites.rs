@@ -12,12 +12,14 @@ use metal::nn::gated_hc::{
     encode_block_sparse_gqa_tensor, encode_dilated_conv1d_silu_add, encode_gated_broadcast_mul,
     encode_gdn_deferred_prep_bf16_batched8, encode_gdn_step_deferred_batched8,
     encode_grouped_rmsnorm, encode_hc_gated_mix, encode_hc_inject_gate, encode_hc_inject_scale_add,
-    encode_hc_silu_scale, encode_qsa_multirow_prep_bf16_batched4_f32,
+    encode_hc_silu_scale, encode_ngram_hash_splitmix64_u32,
+    encode_qsa_multirow_prep_bf16_batched4_f32, encode_row_cache_gather_q4g64_f32,
     encode_scalar_sigmoid_gate_add, gdn_deferred_slab_bytes, required_gated_hc_kernels,
     BlockIndexerScoreShape, BlockIndexerTopkShape, BlockPoolMeanShape, BlockSparseGqaDirectShape,
     BlockSparseGqaShape, DilatedConvShape, GatedBroadcastMulShape, GdnDeferredLaneArg,
-    GroupedRmsNormShape, HcGatedMixShape, QsaDecodePrepShape, QsaMultirowLaneArg,
-    StridedUnaryScaleShape,
+    GroupedRmsNormShape, HcGatedMixShape, NgramHashLaneDesc, NgramHashShape, QsaDecodePrepShape,
+    QsaMultirowLaneArg, RowCacheGatherQ4G64Shape, RowCacheScaleDtype, StridedUnaryScaleShape,
+    NGRAM_HASH_SPLITMIX64_U32_KERNEL, ROW_CACHE_GATHER_Q4G64_F32_KERNEL, ROW_CACHE_SENTINEL_SLOT,
 };
 use metal::nn::state_codec::{
     encode_state_codec_f32_to_bf16, encode_state_codec_quantize_i8_b32,
@@ -1519,6 +1521,292 @@ pub(super) fn verify_gated_hc_block_sparse(
             worst_rel = worst_rel.max(rg);
             cases += 1;
         }
+    }
+
+    Ok(SuiteOutcome::Passed {
+        cases,
+        max_abs: worst_abs,
+        max_rel: worst_rel,
+        tol_abs: TOL_ABS,
+        tol_rel: TOL_REL,
+    })
+}
+
+/// Dedicated verification and negative-control suite for GPU SplitMix64 n-gram
+/// hashing (`ngram_hash_splitmix64_u32`) and 2-buffer SoA raw Q4G64 row-cache
+/// gather (`row_cache_gather_q4g64_f32`, BF16/F16 scales + OOB sentinel guard).
+pub(super) fn verify_ngram_row_cache(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
+    const TOL_ABS: f32 = 1.0e-5;
+    const TOL_REL: f32 = 1.0e-5;
+
+    fn f32_to_f16_bits(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+        let mant = (bits >> 13) & 0x03FF;
+        if exp <= 0 {
+            sign
+        } else if exp >= 31 {
+            sign | 0x7C00
+        } else {
+            sign | ((exp as u16) << 10) | (mant as u16)
+        }
+    }
+    fn f16_bits_to_f32(h: u16) -> f32 {
+        let sign = ((h & 0x8000) as u32) << 16;
+        let exp = ((h >> 10) & 0x1F) as i32;
+        let mant = (h & 0x03FF) as u32;
+        if exp == 0 {
+            f32::from_bits(sign)
+        } else {
+            f32::from_bits(sign | (((exp - 15 + 127) as u32) << 23) | (mant << 13))
+        }
+    }
+
+    let device = open_device(&[
+        NGRAM_HASH_SPLITMIX64_U32_KERNEL,
+        ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
+    ])?;
+
+    let mut cases = 0usize;
+    let mut worst_abs = 0.0f32;
+    let mut worst_rel = 0.0f32;
+
+    // 1. ngram_hash_splitmix64_u32 (linear + tree + EOS reset + packing)
+    let eos = 151_645i64;
+    let mults = vec![
+        1_234_567_890_123_457i64,
+        -9_876_543_210_987_655i64,
+        4_294_967_291i64,
+    ];
+    let sizes = vec![
+        1_000_003i64,
+        1_000_033,
+        1_000_037,
+        1_000_039,
+        1_000_081,
+        1_000_099,
+        1_000_117,
+        1_000_121,
+    ];
+    let mut offsets = Vec::with_capacity(sizes.len());
+    let mut acc = 0i64;
+    for &s in &sizes {
+        offsets.push(acc);
+        acc += s;
+    }
+
+    let tokens = [11u32, 22, eos as u32, 44, 55, 66];
+    let parents = [-1i32, 0, 0, 1, 2, 3];
+    let prior = [901i64, 902];
+    let ngram_heads = 8usize;
+    let tok_bytes: Vec<u8> = tokens.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let tok_buf = device
+        .buffer_from_bytes(&tok_bytes)
+        .map_err(|e| gpu_err("ngram_row_cache.tok", e))?;
+    let par_buf = device
+        .buffer_from_bytes(&i32_bytes(&parents))
+        .map_err(|e| gpu_err("ngram_row_cache.par", e))?;
+    let out_rows = device
+        .buffer(tokens.len() * ngram_heads * 8)
+        .map_err(|e| gpu_err("ngram_row_cache.out_rows", e))?;
+    let out_packed = device
+        .buffer(tokens.len() * 4)
+        .map_err(|e| gpu_err("ngram_row_cache.out_packed", e))?;
+
+    for &use_tree in &[false, true] {
+        let shape = NgramHashShape {
+            ngram_size: 3,
+            heads_per_ngram: 4,
+            ngram_heads,
+            eos_token_id: eos,
+            layer_multipliers: mults.clone(),
+            head_vocab_sizes: sizes.clone(),
+            head_offsets: offsets.clone(),
+            use_tree_parents: use_tree,
+            pack_tokens: true,
+        };
+        let descs = vec![NgramHashLaneDesc::new(0, 0, tokens.len(), &prior)
+            .map_err(|e| gpu_err("ngram_row_cache.desc", e))?];
+        let enc = device
+            .encode()
+            .map_err(|e| gpu_err("ngram_row_cache.enc", e))?;
+        encode_ngram_hash_splitmix64_u32(
+            &enc,
+            &shape,
+            &descs,
+            &tok_buf,
+            use_tree.then_some(&par_buf),
+            &out_rows,
+            Some(&out_packed),
+        )
+        .map_err(|e| gpu_err("ngram_hash_splitmix64_u32", e))?;
+        enc.finish()
+            .map_err(|e| gpu_err("ngram_row_cache.finish", e))?;
+
+        let raw = out_rows.read_bytes();
+        let mut ref_vals = Vec::with_capacity(tokens.len() * ngram_heads * 2);
+        let mut got_vals = Vec::with_capacity(tokens.len() * ngram_heads * 2);
+        for (ti, &tok) in tokens.iter().enumerate() {
+            let mut window = [eos; 3];
+            window[0] = i64::from(tok);
+            let mut cur = if use_tree { parents[ti] } else { ti as i32 - 1 };
+            let mut past = 0usize;
+            for slot in &mut window[1..] {
+                let t = if cur >= 0 {
+                    let u = cur as usize;
+                    let v = i64::from(tokens[u]);
+                    cur = if use_tree { parents[u] } else { cur - 1 };
+                    v
+                } else {
+                    past += 1;
+                    if past <= 2 {
+                        prior[2 - past]
+                    } else {
+                        eos
+                    }
+                };
+                if t == eos {
+                    break;
+                }
+                *slot = t;
+            }
+            for ngram in 2..=3 {
+                let mut mixed = window[0].wrapping_mul(mults[0]);
+                for s in 1..ngram {
+                    mixed ^= window[s].wrapping_mul(mults[s]);
+                }
+                let hb = (ngram - 2) * 4;
+                for g in 0..4 {
+                    let h = hb + g;
+                    let l = mixed.rem_euclid(sizes[h]) as u32;
+                    let gl = (i64::from(l) + offsets[h]) as u32;
+                    ref_vals.push(l as f32);
+                    ref_vals.push(gl as f32);
+                }
+            }
+        }
+        for c in raw.chunks_exact(4) {
+            got_vals.push(u32::from_le_bytes(c.try_into().unwrap()) as f32);
+        }
+        let (ag, rg) = check_parity(
+            &format!("ngram_hash_splitmix64_u32(tree={use_tree})"),
+            &ref_vals,
+            &mut got_vals,
+            0.0,
+            0.0,
+            false,
+        )?;
+        worst_abs = worst_abs.max(ag);
+        worst_rel = worst_rel.max(rg);
+        cases += 1;
+    }
+
+    // 2. row_cache_gather_q4g64_f32 (BF16 & F16 scales + OOB/sentinel safety + negative control)
+    let row_width = 128usize;
+    let allocated_slots = 4usize;
+    let words_per_row = row_width / 8;
+    let groups_per_row = row_width / 64;
+    let packed_u32: Vec<u32> = (0..allocated_slots * words_per_row)
+        .map(|i| {
+            (i as u32)
+                .wrapping_mul(0x2468_ACE1)
+                .wrapping_add(0x1357_9BDF)
+        })
+        .collect();
+    let slot_ids = [
+        0u32,
+        3,
+        ROW_CACHE_SENTINEL_SLOT,
+        1,
+        allocated_slots as u32 + 7,
+        2,
+    ];
+    let slot_buf = device
+        .buffer_from_bytes(
+            &slot_ids
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|e| gpu_err("row_cache.slots", e))?;
+    let packed_buf = device
+        .buffer_from_bytes(
+            &packed_u32
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|e| gpu_err("row_cache.packed", e))?;
+    let out_f32 = device
+        .buffer(slot_ids.len() * row_width * 4)
+        .map_err(|e| gpu_err("row_cache.out", e))?;
+
+    let mut inject = inject_perturbation;
+    for &scale_dtype in &[RowCacheScaleDtype::Bf16, RowCacheScaleDtype::F16] {
+        let mut meta_u16 = vec![0u16; allocated_slots * groups_per_row * 2];
+        for s in 0..allocated_slots {
+            for g in 0..groups_per_row {
+                let sc = 0.0625f32 * ((s * groups_per_row + g + 1) as f32);
+                let bi = -0.125f32 * ((s + g + 1) as f32);
+                let (sb, bb) = match scale_dtype {
+                    RowCacheScaleDtype::Bf16 => (bf16_bits(sc), bf16_bits(bi)),
+                    RowCacheScaleDtype::F16 => (f32_to_f16_bits(sc), f32_to_f16_bits(bi)),
+                };
+                let idx = (s * groups_per_row + g) * 2;
+                meta_u16[idx] = sb;
+                meta_u16[idx + 1] = bb;
+            }
+        }
+        let meta_buf = device
+            .buffer_from_bytes(&u16_bytes(&meta_u16))
+            .map_err(|e| gpu_err("row_cache.meta", e))?;
+        let shape =
+            RowCacheGatherQ4G64Shape::new(slot_ids.len(), row_width, allocated_slots, scale_dtype)
+                .map_err(|e| gpu_err("row_cache.shape", e))?;
+        let enc = device.encode().map_err(|e| gpu_err("row_cache.enc", e))?;
+        encode_row_cache_gather_q4g64_f32(&enc, shape, &slot_buf, &packed_buf, &meta_buf, &out_f32)
+            .map_err(|e| gpu_err("row_cache_gather_q4g64_f32", e))?;
+        enc.finish().map_err(|e| gpu_err("row_cache.finish", e))?;
+
+        let mut got = read_f32_vec(&out_f32, slot_ids.len() * row_width)?;
+        let mut reference = vec![0.0f32; slot_ids.len() * row_width];
+        for (r, &slot) in slot_ids.iter().enumerate() {
+            if slot == ROW_CACHE_SENTINEL_SLOT || (slot as usize) >= allocated_slots {
+                continue;
+            }
+            let s = slot as usize;
+            for col in 0..row_width {
+                let g = col / 64;
+                let word = packed_u32[s * words_per_row + col / 8];
+                let q = ((word >> ((col & 7) * 4)) & 0xF) as f32;
+                let m = (s * groups_per_row + g) * 2;
+                let (sc, bi) = match scale_dtype {
+                    RowCacheScaleDtype::Bf16 => (
+                        f32::from_bits((meta_u16[m] as u32) << 16),
+                        f32::from_bits((meta_u16[m + 1] as u32) << 16),
+                    ),
+                    RowCacheScaleDtype::F16 => (
+                        f16_bits_to_f32(meta_u16[m]),
+                        f16_bits_to_f32(meta_u16[m + 1]),
+                    ),
+                };
+                reference[r * row_width + col] = q.mul_add(sc, bi);
+            }
+        }
+        let do_inject = inject;
+        inject = false;
+        let (ag, rg) = check_parity(
+            &format!("row_cache_gather_q4g64_f32(dtype={scale_dtype:?})"),
+            &reference,
+            &mut got,
+            TOL_ABS,
+            TOL_REL,
+            do_inject,
+        )?;
+        worst_abs = worst_abs.max(ag);
+        worst_rel = worst_rel.max(rg);
+        cases += 1;
     }
 
     Ok(SuiteOutcome::Passed {

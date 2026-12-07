@@ -1348,6 +1348,11 @@ mod tests {
                 "RELPOS_ATTENTION_SPLIT_TREE_PACK_FUNCTIONS",
                 super::RELPOS_ATTENTION_SPLIT_TREE_PACK_FUNCTIONS,
             ),
+            ("GATED_HC_KERNELS", crate::nn::gated_hc::GATED_HC_KERNELS),
+            (
+                "BLOCK_SPARSE_TENSOR_KERNELS",
+                crate::nn::gated_hc::BLOCK_SPARSE_TENSOR_KERNELS,
+            ),
         ];
 
         for &(table_name, kernels) in tables {

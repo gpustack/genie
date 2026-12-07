@@ -4762,3 +4762,193 @@ kernel void gdn_step_deferred_batched8_f32(
         }
     }
 }
+
+// =============================================================================
+// Model-agnostic GPU SplitMix64 N-gram hashing & raw Q4G64 row-cache gather
+// =============================================================================
+
+constant uint NGRAM_HASH_MAX_SIZE = 8u;
+constant uint NGRAM_HASH_MAX_HEADS = 32u;
+constant uint NGRAM_HASH_FLAG_TREE_PARENTS = 1u;
+constant uint NGRAM_HASH_FLAG_PACK_TOKENS = 2u;
+constant uint ROW_CACHE_SENTINEL_SLOT = 0xFFFFFFFFu;
+constant uint ROW_CACHE_FLAG_BF16_SCALE = 1u;
+
+struct NgramHashLaneDesc {
+    uint token_offset;
+    uint out_row_offset;
+    uint token_count;
+    uint pad0;
+    long prior_tokens[NGRAM_HASH_MAX_SIZE];
+};
+
+static_assert(sizeof(NgramHashLaneDesc) == 80,
+              "NgramHashLaneDesc must be 80 bytes");
+
+struct NgramHashParams {
+    uint lane_count;
+    uint ngram_size;
+    uint heads_per_ngram;
+    uint ngram_heads;
+    uint flags;
+    uint pad0;
+    long eos_token_id;
+    long layer_multipliers[NGRAM_HASH_MAX_SIZE];
+    long head_vocab_sizes[NGRAM_HASH_MAX_HEADS];
+    long head_offsets[NGRAM_HASH_MAX_HEADS];
+};
+
+static_assert(sizeof(NgramHashParams) == 608,
+              "NgramHashParams must be 608 bytes");
+
+// Compute per-head `(local_row, global_row)` n-gram table indices directly from
+// GPU token buffers (`linear` chains or parent-indexed `tree` layouts) with
+// per-lane rolling prior context and EOS context reset. Optionally compacts
+// per-lane verify tokens into contiguous `[total_rows]` when `FLAG_PACK_TOKENS`
+// is set.
+//
+// Dispatch: `grid = (ceil_div(max_lane_tokens, 32), lane_count, 1)`, `threads = (32, 1, 1)`.
+kernel void ngram_hash_splitmix64_u32(
+    device const uint* tokens_u32 [[buffer(0)]],
+    device const int* parents_i32 [[buffer(1)]],
+    constant NgramHashLaneDesc* lane_descs [[buffer(2)]],
+    device uint2* out_rows [[buffer(3)]],
+    device uint* out_packed_tokens [[buffer(4)]],
+    constant NgramHashParams& params [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]) {
+    uint tok_idx = gid.x;
+    uint lane_idx = gid.y;
+    if (lane_idx >= params.lane_count) {
+        return;
+    }
+    constant NgramHashLaneDesc& desc = lane_descs[lane_idx];
+    if (tok_idx >= desc.token_count) {
+        return;
+    }
+
+    uint self_tok = tokens_u32[desc.token_offset + tok_idx];
+    if ((params.flags & NGRAM_HASH_FLAG_PACK_TOKENS) != 0u) {
+        out_packed_tokens[desc.out_row_offset + tok_idx] = self_tok;
+    }
+
+    bool use_tree = (params.flags & NGRAM_HASH_FLAG_TREE_PARENTS) != 0u;
+    uint ngram_size = min(params.ngram_size, NGRAM_HASH_MAX_SIZE);
+    uint context_len = (ngram_size > 0u) ? (ngram_size - 1u) : 0u;
+
+    long window[NGRAM_HASH_MAX_SIZE];
+    for (uint s = 0u; s < ngram_size; ++s) {
+        window[s] = params.eos_token_id;
+    }
+    window[0] = long(self_tok);
+
+    int cur = use_tree ? parents_i32[desc.token_offset + tok_idx] : (int(tok_idx) - 1);
+    uint past_steps = 0u;
+    for (uint s = 1u; s < ngram_size; ++s) {
+        long tok;
+        if (cur >= 0) {
+            uint u = uint(cur);
+            tok = long(tokens_u32[desc.token_offset + u]);
+            cur = use_tree ? parents_i32[desc.token_offset + u] : (cur - 1);
+        } else {
+            past_steps += 1u;
+            if (past_steps <= context_len) {
+                tok = desc.prior_tokens[context_len - past_steps];
+            } else {
+                tok = params.eos_token_id;
+            }
+        }
+        if (tok == params.eos_token_id) {
+            break;
+        }
+        window[s] = tok;
+    }
+
+    uint out_token_row = desc.out_row_offset + tok_idx;
+    for (uint ngram = 2u; ngram <= ngram_size; ++ngram) {
+        ulong mixed_u = ulong(window[0]) * ulong(params.layer_multipliers[0]);
+        for (uint s = 1u; s < ngram; ++s) {
+            mixed_u ^= ulong(window[s]) * ulong(params.layer_multipliers[s]);
+        }
+        long mixed = long(mixed_u);
+        uint head_base = (ngram - 2u) * params.heads_per_ngram;
+        for (uint g = 0u; g < params.heads_per_ngram; ++g) {
+            uint head_idx = head_base + g;
+            if (head_idx >= params.ngram_heads) {
+                continue;
+            }
+            long vocab_size = params.head_vocab_sizes[head_idx];
+            long rem = mixed % vocab_size;
+            if (rem < 0l) {
+                rem += vocab_size;
+            }
+            uint local_row = uint(rem);
+            uint global_row = uint(rem + params.head_offsets[head_idx]);
+            out_rows[out_token_row * params.ngram_heads + head_idx] =
+                uint2(local_row, global_row);
+        }
+    }
+}
+
+// Gather-dequantize raw Q4G64 rows from a 2-buffer SoA StorageModeShared slab
+// (`slab_packed`: 64B/128-dim row, `slab_meta`: 8B interleaved `(scale_u16, bias_u16)`
+// per 128-dim row, supporting both BF16 and F16 scales/biases) into exact FP32.
+//
+// Strict bounds check: `slot_id == 0xFFFFFFFFu || slot_id >= allocated_slots`
+// writes `0.0f` safely and returns without touching the slab (zero MMU fault on
+// sentinel/OOB or aborted HostStep).
+//
+// Dispatch: `grid = (num_lookups, 1, 1)`, `threads = (32, 1, 1)`.
+// `params = uint4(num_lookups, row_width, allocated_slots, flags)`.
+kernel void row_cache_gather_q4g64_f32(
+    device const uint* slot_ids [[buffer(0)]],
+    device const uint* slab_packed [[buffer(1)]],
+    device const ushort2* slab_meta [[buffer(2)]],
+    device float* out_f32 [[buffer(3)]],
+    constant uint4& params [[buffer(4)]],
+    uint row_idx [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    uint num_lookups = params.x;
+    uint row_width = params.y;
+    uint allocated_slots = params.z;
+    uint flags = params.w;
+    if (row_idx >= num_lookups) {
+        return;
+    }
+
+    uint vec4_per_row = row_width >> 2u;
+    device float4* dst4 =
+        reinterpret_cast<device float4*>(out_f32) + ulong(row_idx) * ulong(vec4_per_row);
+    uint slot_id = slot_ids[row_idx];
+    if (slot_id == ROW_CACHE_SENTINEL_SLOT || slot_id >= allocated_slots) {
+        for (uint c4 = tid; c4 < vec4_per_row; c4 += 32u) {
+            dst4[c4] = float4(0.0f);
+        }
+        return;
+    }
+
+    uint words_per_row = row_width >> 3u;
+    uint groups_per_row = row_width >> 6u;
+    device const uint* row_packed = slab_packed + ulong(slot_id) * ulong(words_per_row);
+    device const ushort2* row_meta = slab_meta + ulong(slot_id) * ulong(groups_per_row);
+    bool is_bf16 = (flags & ROW_CACHE_FLAG_BF16_SCALE) != 0u;
+
+    for (uint c4 = tid; c4 < vec4_per_row; c4 += 32u) {
+        uint group = c4 >> 4u;
+        ushort2 sb = row_meta[group];
+        float scale = is_bf16
+            ? as_type<float>(uint(sb.x) << 16u)
+            : float(as_type<half>(sb.x));
+        float bias = is_bf16
+            ? as_type<float>(uint(sb.y) << 16u)
+            : float(as_type<half>(sb.y));
+
+        uint word = row_packed[c4 >> 1u];
+        uint shift = (c4 & 1u) << 4u;
+        float4 q = float4(
+            float((word >> shift) & 0xFu),
+            float((word >> (shift + 4u)) & 0xFu),
+            float((word >> (shift + 8u)) & 0xFu),
+            float((word >> (shift + 12u)) & 0xFu));
+        dst4[c4] = fma(q, float4(scale), float4(bias));
+    }
+}

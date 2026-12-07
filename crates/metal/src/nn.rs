@@ -31,6 +31,7 @@ pub mod dsa;
 mod fused_mlp;
 mod fwht32;
 pub mod gated_hc;
+pub mod host_step;
 pub mod ihc_engram;
 mod keepalive;
 pub mod linear_dispatch;
@@ -47,7 +48,8 @@ pub use draft_select_tree::{
     encode_draft_select_tree, encode_lane_descs, required_draft_select_tree_kernels,
     DraftSelectSoftcapMode, DraftSelectTreeBuffers, DraftSelectTreeLaneDesc, DraftSelectTreeShape,
     DraftSelectTreeWorkspace, SpecTreeRejectMeta, DRAFT_SELECT_CALIBRATION_POSITIONS,
-    DRAFT_SELECT_LANE_DESC_BYTES, DRAFT_SELECT_LOOKUP_AGREEMENTS,
+    DRAFT_SELECT_FLAG_ALLOW_WIDE_LOOKUP, DRAFT_SELECT_FLAG_DETERMINISTIC_ESTIMATES,
+    DRAFT_SELECT_FLAG_LINEAR_CHAIN, DRAFT_SELECT_LANE_DESC_BYTES, DRAFT_SELECT_LOOKUP_AGREEMENTS,
     DRAFT_SELECT_LOOKUP_DEPTH_BUCKETS, DRAFT_SELECT_MAX_CHILDREN, DRAFT_SELECT_MAX_NODES,
     DRAFT_SELECT_MAX_POSITIONS, DRAFT_SELECT_MAX_SPEC_CANDS, DRAFT_SELECT_MAX_TOP_K,
     DRAFT_SELECT_MAX_WIDTH, DRAFT_SELECT_TREE_KERNEL, DRAFT_SELECT_TREE_KERNELS,
@@ -100,17 +102,19 @@ pub use gated_hc::{
     encode_hc_inject_scale_add_rmsnorm_bf16_rows, encode_hc_inject_scale_add_rmsnorm_f16_g64,
     encode_hc_mxu_g64_r1, encode_hc_silu_scale, encode_hc_split_silu_inject_gate,
     encode_hc_split_silu_inject_to_f16_g64, encode_hc_split_silu_inject_to_f16_g64_splitk,
-    encode_hc_up_gated_mix_q4_g64_r1, encode_qsa_compact_tree_kv,
+    encode_hc_up_gated_mix_q4_g64_r1, encode_ngram_hash_splitmix64_u32, encode_qsa_compact_tree_kv,
     encode_qsa_decode_prep_bf16_batched4_f32, encode_qsa_multirow_prep_bf16_batched4_f32,
-    encode_qsa_multirow_prep_int8_batched4_f32, encode_scalar_sigmoid_gate_add,
-    gdn_deferred_slab_bytes, hc_mxu_r1_part_bytes, plan_block_sparse_splits,
-    required_gated_hc_kernels, BlockIndexerScoreShape, BlockIndexerTopkShape, BlockPoolMeanShape,
-    BlockSparseGqaDirectShape, BlockSparseGqaShape, DilatedConvShape, GatedBroadcastMulShape,
-    GdnDecodePrepShape, GdnDeferredLaneArg, GroupedRmsNormShape, HcGatedMixShape,
-    HcInjectRmsNormShape, HcSplitSiluInjectShape, HcUpGatedMixQ4Shape, QsaDecodePrepShape,
-    QsaMultirowLaneArg, StridedUnaryScaleShape, BF16_ROUTER_SHARED_GATE_F16X_KERNEL,
-    BLOCK_INDEXER_SCORE_KERNEL, BLOCK_INDEXER_SCORE_TENSOR_KERNEL, BLOCK_INDEXER_TOPK_KERNEL,
-    BLOCK_POOL_MEAN_KERNEL, BLOCK_SPARSE_GQA_KERNEL, BLOCK_SPARSE_GQA_SPLIT_BF16_KERNEL,
+    encode_qsa_multirow_prep_int8_batched4_f32, encode_row_cache_gather_q4g64_f32,
+    encode_scalar_sigmoid_gate_add, gdn_deferred_slab_bytes, hc_mxu_r1_part_bytes,
+    plan_block_sparse_splits, required_gated_hc_kernels, BlockIndexerScoreShape,
+    BlockIndexerTopkShape, BlockPoolMeanShape, BlockSparseGqaDirectShape, BlockSparseGqaShape,
+    DilatedConvShape, GatedBroadcastMulShape, GdnDecodePrepShape, GdnDeferredLaneArg,
+    GroupedRmsNormShape, HcGatedMixShape, HcInjectRmsNormShape, HcSplitSiluInjectShape,
+    HcUpGatedMixQ4Shape, NgramHashLaneDesc, NgramHashShape, QsaDecodePrepShape, QsaMultirowLaneArg,
+    RowCacheGatherQ4G64Shape, RowCacheScaleDtype, StridedUnaryScaleShape,
+    BF16_ROUTER_SHARED_GATE_F16X_KERNEL, BLOCK_INDEXER_SCORE_KERNEL,
+    BLOCK_INDEXER_SCORE_TENSOR_KERNEL, BLOCK_INDEXER_TOPK_KERNEL, BLOCK_POOL_MEAN_KERNEL,
+    BLOCK_SPARSE_GQA_KERNEL, BLOCK_SPARSE_GQA_SPLIT_BF16_KERNEL,
     BLOCK_SPARSE_GQA_SPLIT_COMBINE_KERNEL, BLOCK_SPARSE_GQA_SPLIT_FP32_KERNEL,
     BLOCK_SPARSE_GQA_SPLIT_INT8_KERNEL, BLOCK_SPARSE_GQA_TENSOR_HD128_BF16_KERNEL,
     BLOCK_SPARSE_GQA_TENSOR_HD128_INT8_KERNEL, BLOCK_SPARSE_GQA_TENSOR_HD256_BF16_KERNEL,
@@ -131,9 +135,15 @@ pub use gated_hc::{
     HC_SILU_SCALE_KERNEL, HC_SPLIT_SILU_INJECT_GATE_KERNEL, HC_SPLIT_SILU_INJECT_TO_F16_G64_KERNEL,
     HC_UP_GATED_MIX_Q4_G64_R1_KERNEL, HC_UP_GATED_MIX_Q4_MXU_G64_R1_KERNEL,
     MAX_BLOCK_SPARSE_HEAD_DIM, MAX_DILATED_CONV_STATE_LEN, MAX_GDN_BATCHED_DECODE_LANES,
-    MAX_QSA_BATCHED_DECODE_LANES, QSA_COMPACT_TREE_KV_KERNEL, QSA_DECODE_PREP_BF16_BATCHED4_KERNEL,
-    QSA_MULTIROW_PREP_BF16_BATCHED4_KERNEL, QSA_MULTIROW_PREP_INT8_BATCHED4_KERNEL,
-    SCALAR_SIGMOID_GATE_ADD_KERNEL,
+    MAX_QSA_BATCHED_DECODE_LANES, NGRAM_HASH_MAX_HEADS, NGRAM_HASH_MAX_SIZE,
+    NGRAM_HASH_SPLITMIX64_U32_KERNEL, QSA_COMPACT_TREE_KV_KERNEL,
+    QSA_DECODE_PREP_BF16_BATCHED4_KERNEL, QSA_MULTIROW_PREP_BF16_BATCHED4_KERNEL,
+    QSA_MULTIROW_PREP_INT8_BATCHED4_KERNEL, ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
+    ROW_CACHE_SENTINEL_SLOT, SCALAR_SIGMOID_GATE_ADD_KERNEL,
+};
+pub use host_step::{
+    HostBufferMutView, HostBufferView, HostStepError, HostStepMode, HostStepRunner, HostStepTicket,
+    SharedEventHandle, DEFAULT_HOST_STEP_TIMEOUT_MS,
 };
 pub use ihc_engram::{
     encode_ihc_expand_4stream, encode_ihc_head_reduce, encode_ihc_post_scatter,
@@ -2410,6 +2420,7 @@ impl Device {
             arguments: RefCell::new(BTreeMap::new()),
             commit_call_seconds: Cell::new(0.0),
             wait_seconds: Cell::new(0.0),
+            host_step_committed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -2441,6 +2452,7 @@ impl Device {
             arguments: RefCell::new(BTreeMap::new()),
             commit_call_seconds: Cell::new(0.0),
             wait_seconds: Cell::new(0.0),
+            host_step_committed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 }
@@ -2611,6 +2623,9 @@ pub struct Encoder<'a> {
     /// The wait is the device's time, not the host's, and the table's host
     /// row leaves it out: the device's work is already in the families' rows.
     wait_seconds: Cell<f64>,
+    /// Shared flag flipped to `true` as soon as the final CB1 is committed so
+    /// [`HostStepTicket::finish`] refuses synchronous awaits before commit.
+    pub(crate) host_step_committed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Encoder<'_> {
@@ -3378,6 +3393,30 @@ impl Encoder<'_> {
             .set_bytes(NonNull::from(&mut slot).cast(), bytes.len(), index);
     }
 
+    /// Copy an inline constant buffer up to Metal's 4 KiB `setBytes` limit.
+    pub(crate) fn set_inline_bytes(&self, index: usize, bytes: &[u8]) {
+        const INLINE_LIMIT: usize = 4096;
+        assert!(
+            bytes.len() <= INLINE_LIMIT,
+            "an inline argument slot holds at most {INLINE_LIMIT} bytes, got {}",
+            bytes.len()
+        );
+        #[repr(align(16))]
+        struct InlineSlot([u8; INLINE_LIMIT]);
+        let mut slot = InlineSlot([0u8; INLINE_LIMIT]);
+        slot.0[..bytes.len()].copy_from_slice(bytes);
+        if self
+            .setting
+            .as_ref()
+            .is_some_and(|setting| setting.split.is_split())
+        {
+            self.record_argument(index, Argument::Bytes(bytes.to_vec()));
+        }
+        self.open()
+            .encoder
+            .set_bytes(NonNull::from(&mut slot).cast(), bytes.len(), index);
+    }
+
     /// Keep what was bound at an index, so a new encoder can be given it.
     ///
     /// The table is kept only when the instrument asked for the split. An
@@ -3622,6 +3661,8 @@ impl Encoder<'_> {
         let started = std::time::Instant::now();
         self.device.touch_real_commit();
         last.command.commit();
+        self.host_step_committed
+            .store(true, std::sync::atomic::Ordering::Release);
         self.commit_call_seconds
             .set(self.commit_call_seconds.get() + started.elapsed().as_secs_f64());
         if let Some(setting) = &self.setting {
@@ -3663,7 +3704,12 @@ impl Encoder<'_> {
         // families' rows.
         if let Some(last) = buffers.last() {
             self.commit(&last.command);
+            self.host_step_committed
+                .store(true, std::sync::atomic::Ordering::Release);
             self.wait(&last.command);
+        } else {
+            self.host_step_committed
+                .store(true, std::sync::atomic::Ordering::Release);
         }
         let host_seconds = self.commit_call_seconds.get() + self.wait_seconds.get();
         if let Some(setting) = &self.setting {

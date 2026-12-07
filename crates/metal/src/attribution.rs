@@ -853,6 +853,8 @@ impl KernelFamily {
             | "gdn_deferred_prep_tree_bf16_f32"
             | "gdn_step_deferred_batched8_f32"
             | "gdn_norm_sigmoid_f32"
+            | "ngram_hash_splitmix64_u32"
+            | "row_cache_gather_q4g64_f32"
             | "conv1d_state_update"
             | "conv1d_silu_deferred"
             | "conv1d_silu_tree_deferred"

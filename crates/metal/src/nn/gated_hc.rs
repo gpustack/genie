@@ -79,6 +79,15 @@ pub const QSA_COMPACT_TREE_KV_KERNEL: &str = "qsa_compact_tree_kv";
 pub const GDN_DEFERRED_PREP_BF16_BATCHED8_KERNEL: &str = "gdn_deferred_prep_bf16_batched8_f32";
 pub const GDN_DEFERRED_PREP_TREE_BF16_KERNEL: &str = "gdn_deferred_prep_tree_bf16_f32";
 pub const GDN_STEP_DEFERRED_BATCHED8_KERNEL: &str = "gdn_step_deferred_batched8_f32";
+pub const NGRAM_HASH_SPLITMIX64_U32_KERNEL: &str = "ngram_hash_splitmix64_u32";
+pub const ROW_CACHE_GATHER_Q4G64_F32_KERNEL: &str = "row_cache_gather_q4g64_f32";
+
+/// Maximum n-gram window size supported by [`NGRAM_HASH_SPLITMIX64_U32_KERNEL`].
+pub const NGRAM_HASH_MAX_SIZE: usize = 8;
+/// Maximum n-gram heads supported by [`NGRAM_HASH_SPLITMIX64_U32_KERNEL`].
+pub const NGRAM_HASH_MAX_HEADS: usize = 32;
+/// Sentinel slot index that [`ROW_CACHE_GATHER_Q4G64_F32_KERNEL`] zero-fills safely.
+pub const ROW_CACHE_SENTINEL_SLOT: u32 = u32::MAX;
 
 pub const BLOCK_INDEXER_SCORE_TENSOR_KERNEL: &str = "block_indexer_score_tensor_f32";
 pub const BLOCK_SPARSE_GQA_TENSOR_HD256_BF16_KERNEL: &str = "block_sparse_gqa_tensor_hd256_bf16";
@@ -139,6 +148,8 @@ pub const GATED_HC_KERNELS: &[&str] = &[
     GDN_DEFERRED_PREP_BF16_BATCHED8_KERNEL,
     GDN_DEFERRED_PREP_TREE_BF16_KERNEL,
     GDN_STEP_DEFERRED_BATCHED8_KERNEL,
+    NGRAM_HASH_SPLITMIX64_U32_KERNEL,
+    ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
 ];
 
 /// Every Apple10+ Metal 4 entry point compiled from `nn_block_sparse_tensor.metal`.
@@ -4218,5 +4229,344 @@ pub fn encode_hc_gated_mix_bf16_to_f16_g64(
         (shape.hidden_size / 64).div_ceil(8),
         shape.tokens.div_ceil(4),
         128,
+    )
+}
+
+/// Per-lane token slice and rolling prior context for [`encode_ngram_hash_splitmix64_u32`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NgramHashLaneDesc {
+    /// Start element index inside `tokens_u32` (and `parents_i32` when tree mode is set).
+    pub token_offset: u32,
+    /// Start output token row inside `out_rows` (and `out_packed_tokens` when packing is set).
+    pub out_row_offset: u32,
+    /// Number of tokens in this lane (`W_i`).
+    pub token_count: u32,
+    /// Rolling prior context (`ngram_size - 1` entries, oldest first; unused entries ignored).
+    pub prior_tokens: [i64; NGRAM_HASH_MAX_SIZE],
+}
+
+impl NgramHashLaneDesc {
+    /// Serialized byte size matching `NgramHashLaneDesc` in `nn_gated_hc.metal`.
+    pub const BYTES: usize = 80;
+
+    /// Construct a lane descriptor from a rolling prior-context slice.
+    pub fn new(
+        token_offset: usize,
+        out_row_offset: usize,
+        token_count: usize,
+        prior_context: &[i64],
+    ) -> Result<Self, GpuError> {
+        if prior_context.len() > NGRAM_HASH_MAX_SIZE {
+            return Err(GpuError::Encode(format!(
+                "NgramHashLaneDesc prior_context len {} exceeds max {NGRAM_HASH_MAX_SIZE}",
+                prior_context.len()
+            )));
+        }
+        let mut prior_tokens = [0i64; NGRAM_HASH_MAX_SIZE];
+        prior_tokens[..prior_context.len()].copy_from_slice(prior_context);
+        Ok(Self {
+            token_offset: u32::try_from(token_offset)
+                .map_err(|_| GpuError::Encode("NgramHashLaneDesc token_offset overflow".into()))?,
+            out_row_offset: u32::try_from(out_row_offset).map_err(|_| {
+                GpuError::Encode("NgramHashLaneDesc out_row_offset overflow".into())
+            })?,
+            token_count: u32::try_from(token_count)
+                .map_err(|_| GpuError::Encode("NgramHashLaneDesc token_count overflow".into()))?,
+            prior_tokens,
+        })
+    }
+
+    fn write_bytes(&self, dst: &mut Vec<u8>) {
+        dst.extend_from_slice(&self.token_offset.to_le_bytes());
+        dst.extend_from_slice(&self.out_row_offset.to_le_bytes());
+        dst.extend_from_slice(&self.token_count.to_le_bytes());
+        dst.extend_from_slice(&0u32.to_le_bytes());
+        for &tok in &self.prior_tokens {
+            dst.extend_from_slice(&tok.to_le_bytes());
+        }
+    }
+}
+
+/// Shape and hash specification for [`encode_ngram_hash_splitmix64_u32`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NgramHashShape {
+    pub ngram_size: usize,
+    pub heads_per_ngram: usize,
+    pub ngram_heads: usize,
+    pub eos_token_id: i64,
+    pub layer_multipliers: Vec<i64>,
+    pub head_vocab_sizes: Vec<i64>,
+    pub head_offsets: Vec<i64>,
+    pub use_tree_parents: bool,
+    pub pack_tokens: bool,
+}
+
+impl NgramHashShape {
+    /// Serialized byte size matching `NgramHashParams` in `nn_gated_hc.metal`.
+    pub const PARAMS_BYTES: usize = 608;
+
+    fn validate_and_serialize(
+        &self,
+        lane_count: usize,
+    ) -> Result<[u8; Self::PARAMS_BYTES], GpuError> {
+        if lane_count == 0
+            || self.ngram_size < 2
+            || self.ngram_size > NGRAM_HASH_MAX_SIZE
+            || self.heads_per_ngram == 0
+            || self.ngram_heads == 0
+            || self.ngram_heads > NGRAM_HASH_MAX_HEADS
+            || self.ngram_heads != (self.ngram_size - 1) * self.heads_per_ngram
+            || self.layer_multipliers.len() != self.ngram_size
+            || self.head_vocab_sizes.len() != self.ngram_heads
+            || self.head_offsets.len() != self.ngram_heads
+            || self.head_vocab_sizes.iter().any(|&v| v <= 0)
+            || self.head_offsets.iter().any(|&o| o < 0)
+        {
+            return Err(GpuError::Encode(
+                "invalid NgramHashShape parameters".to_owned(),
+            ));
+        }
+        let flags = u32::from(self.use_tree_parents) | (u32::from(self.pack_tokens) << 1);
+        let mut out = [0u8; Self::PARAMS_BYTES];
+        let mut off = 0usize;
+        let mut push = |bytes: &[u8]| {
+            out[off..off + bytes.len()].copy_from_slice(bytes);
+            off += bytes.len();
+        };
+        push(&(lane_count as u32).to_le_bytes());
+        push(&(self.ngram_size as u32).to_le_bytes());
+        push(&(self.heads_per_ngram as u32).to_le_bytes());
+        push(&(self.ngram_heads as u32).to_le_bytes());
+        push(&flags.to_le_bytes());
+        push(&0u32.to_le_bytes());
+        push(&self.eos_token_id.to_le_bytes());
+        for i in 0..NGRAM_HASH_MAX_SIZE {
+            push(
+                &self
+                    .layer_multipliers
+                    .get(i)
+                    .copied()
+                    .unwrap_or(0)
+                    .to_le_bytes(),
+            );
+        }
+        for i in 0..NGRAM_HASH_MAX_HEADS {
+            push(
+                &self
+                    .head_vocab_sizes
+                    .get(i)
+                    .copied()
+                    .unwrap_or(1)
+                    .to_le_bytes(),
+            );
+        }
+        for i in 0..NGRAM_HASH_MAX_HEADS {
+            push(&self.head_offsets.get(i).copied().unwrap_or(0).to_le_bytes());
+        }
+        debug_assert_eq!(off, Self::PARAMS_BYTES);
+        Ok(out)
+    }
+}
+
+/// Dispatch [`NGRAM_HASH_SPLITMIX64_U32_KERNEL`] to hash per-lane GPU token buffers
+/// (linear chains or parent-indexed trees) into `[total_rows * ngram_heads]` `(local_row, global_row)`
+/// `u32` pairs (`8 bytes` per lookup), optionally packing per-lane tokens into `out_packed_tokens`.
+pub fn encode_ngram_hash_splitmix64_u32(
+    encoder: &Encoder<'_>,
+    shape: &NgramHashShape,
+    lanes: &[NgramHashLaneDesc],
+    tokens_u32: &Buffer,
+    parents_i32: Option<&Buffer>,
+    out_rows: &Buffer,
+    out_packed_tokens: Option<&Buffer>,
+) -> Result<(), GpuError> {
+    if lanes.is_empty() || lanes.len() > 48 {
+        return Err(GpuError::Encode(format!(
+            "ngram_hash_splitmix64_u32 requires 1..=48 lanes, got {}",
+            lanes.len()
+        )));
+    }
+    let params = shape.validate_and_serialize(lanes.len())?;
+    let mut max_tok_end = 0usize;
+    let mut max_out_end = 0usize;
+    let mut max_lane_tokens = 0usize;
+    let mut lane_bytes = Vec::with_capacity(lanes.len() * NgramHashLaneDesc::BYTES);
+    for lane in lanes {
+        let tok_end = (lane.token_offset as usize)
+            .checked_add(lane.token_count as usize)
+            .ok_or_else(|| GpuError::Encode("ngram_hash token_offset overflow".into()))?;
+        let out_end = (lane.out_row_offset as usize)
+            .checked_add(lane.token_count as usize)
+            .ok_or_else(|| GpuError::Encode("ngram_hash out_row_offset overflow".into()))?;
+        max_tok_end = max_tok_end.max(tok_end);
+        max_out_end = max_out_end.max(out_end);
+        max_lane_tokens = max_lane_tokens.max(lane.token_count as usize);
+        lane.write_bytes(&mut lane_bytes);
+    }
+    if max_lane_tokens == 0 {
+        return Ok(());
+    }
+    check_min_bytes(
+        tokens_u32,
+        max_tok_end * size_of::<u32>(),
+        "ngram_hash.tokens_u32",
+    )?;
+    let parents_buf = if shape.use_tree_parents {
+        let p = parents_i32.ok_or_else(|| {
+            GpuError::Encode("ngram_hash tree mode requires parents_i32 buffer".into())
+        })?;
+        check_min_bytes(p, max_tok_end * size_of::<i32>(), "ngram_hash.parents_i32")?;
+        p
+    } else {
+        tokens_u32
+    };
+    let out_rows_bytes = max_out_end
+        .checked_mul(shape.ngram_heads)
+        .and_then(|v| v.checked_mul(2 * size_of::<u32>()))
+        .ok_or_else(|| GpuError::Encode("ngram_hash out_rows size overflow".into()))?;
+    check_min_bytes(out_rows, out_rows_bytes, "ngram_hash.out_rows")?;
+    let packed_buf = if shape.pack_tokens {
+        let pb = out_packed_tokens.ok_or_else(|| {
+            GpuError::Encode("ngram_hash pack_tokens mode requires out_packed_tokens buffer".into())
+        })?;
+        check_min_bytes(
+            pb,
+            max_out_end * size_of::<u32>(),
+            "ngram_hash.out_packed_tokens",
+        )?;
+        pb
+    } else {
+        out_rows
+    };
+
+    encoder.bind(0, tokens_u32);
+    encoder.bind(1, parents_buf);
+    encoder.set_inline_bytes(2, &lane_bytes);
+    encoder.bind(3, out_rows);
+    encoder.bind(4, packed_buf);
+    encoder.set_inline_bytes(5, &params);
+    encoder.dispatch_threadgroups(
+        NGRAM_HASH_SPLITMIX64_U32_KERNEL,
+        max_lane_tokens.div_ceil(SIMDGROUP_WIDTH),
+        lanes.len(),
+        SIMDGROUP_WIDTH,
+    )
+}
+
+/// Scale/bias element dtype for 2-buffer SoA raw `Q4G64` row-cache slabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowCacheScaleDtype {
+    Bf16,
+    F16,
+}
+
+/// Shape descriptor for [`encode_row_cache_gather_q4g64_f32`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowCacheGatherQ4G64Shape {
+    pub num_lookups: usize,
+    pub row_width: usize,
+    pub allocated_slots: usize,
+    pub scale_dtype: RowCacheScaleDtype,
+}
+
+impl RowCacheGatherQ4G64Shape {
+    /// Validate dimensions (`row_width` must be non-zero and divisible by `64`).
+    pub fn new(
+        num_lookups: usize,
+        row_width: usize,
+        allocated_slots: usize,
+        scale_dtype: RowCacheScaleDtype,
+    ) -> Result<Self, GpuError> {
+        if row_width == 0 || !row_width.is_multiple_of(64) {
+            return Err(GpuError::Encode(format!(
+                "RowCacheGatherQ4G64Shape requires non-zero row_width divisible by 64, got {row_width}"
+            )));
+        }
+        Ok(Self {
+            num_lookups,
+            row_width,
+            allocated_slots,
+            scale_dtype,
+        })
+    }
+
+    /// Packed nibble bytes per row (`row_width / 2`; `64 B` for `row_width = 128`).
+    pub const fn packed_bytes_per_row(row_width: usize) -> usize {
+        row_width / 2
+    }
+
+    /// Interleaved `(scale_u16, bias_u16)` metadata bytes per row (`(row_width / 64) * 4`; `8 B` for `row_width = 128`).
+    pub const fn meta_bytes_per_row(row_width: usize) -> usize {
+        (row_width / 64) * 4
+    }
+}
+
+/// Dispatch [`ROW_CACHE_GATHER_Q4G64_F32_KERNEL`] to gather-dequantize `num_lookups`
+/// rows from a 2-buffer SoA raw `Q4G64` `StorageModeShared` slab into exact `FP32`.
+///
+/// Any slot index equal to [`ROW_CACHE_SENTINEL_SLOT`] or `>= allocated_slots` is
+/// safely zero-filled in the kernel without touching the slab buffers.
+pub fn encode_row_cache_gather_q4g64_f32(
+    encoder: &Encoder<'_>,
+    shape: RowCacheGatherQ4G64Shape,
+    slot_ids: &Buffer,
+    slab_packed: &Buffer,
+    slab_meta: &Buffer,
+    out_f32: &Buffer,
+) -> Result<(), GpuError> {
+    if shape.num_lookups == 0 {
+        return Ok(());
+    }
+    if !out_f32.span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "row_cache_gather_q4g64_f32 requires 16-byte aligned out_f32".to_owned(),
+        ));
+    }
+    check_min_bytes(
+        slot_ids,
+        shape.num_lookups * size_of::<u32>(),
+        "row_cache_gather.slot_ids",
+    )?;
+    let need_packed = shape
+        .allocated_slots
+        .checked_mul(RowCacheGatherQ4G64Shape::packed_bytes_per_row(
+            shape.row_width,
+        ))
+        .ok_or_else(|| GpuError::Encode("row_cache_gather slab_packed size overflow".into()))?;
+    let need_meta = shape
+        .allocated_slots
+        .checked_mul(RowCacheGatherQ4G64Shape::meta_bytes_per_row(
+            shape.row_width,
+        ))
+        .ok_or_else(|| GpuError::Encode("row_cache_gather slab_meta size overflow".into()))?;
+    let need_out = shape
+        .num_lookups
+        .checked_mul(shape.row_width)
+        .and_then(|v| v.checked_mul(size_of::<f32>()))
+        .ok_or_else(|| GpuError::Encode("row_cache_gather out_f32 size overflow".into()))?;
+    check_min_bytes(slab_packed, need_packed, "row_cache_gather.slab_packed")?;
+    check_min_bytes(slab_meta, need_meta, "row_cache_gather.slab_meta")?;
+    check_min_bytes(out_f32, need_out, "row_cache_gather.out_f32")?;
+
+    let flags = match shape.scale_dtype {
+        RowCacheScaleDtype::Bf16 => 1u32,
+        RowCacheScaleDtype::F16 => 0u32,
+    };
+    let mut params = [0u8; 16];
+    params[0..4].copy_from_slice(&(shape.num_lookups as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(shape.row_width as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(shape.allocated_slots as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&flags.to_le_bytes());
+
+    encoder.bind(0, slot_ids);
+    encoder.bind(1, slab_packed);
+    encoder.bind(2, slab_meta);
+    encoder.bind(3, out_f32);
+    encoder.set_bytes(4, &params);
+    encoder.dispatch_threadgroups(
+        ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
+        shape.num_lookups,
+        1,
+        SIMDGROUP_WIDTH,
     )
 }
