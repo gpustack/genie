@@ -46,3 +46,8 @@ if (lane == 0u) {
 ## Verification & Provenance
 - `genie-verify kernels` (`q4_decode_pair`, `nn_mlp_fused` — `13/13 PASS` on both M5 Max & M2 Ultra) + negative control.
 - `64L H=5120 I=17408 Q4G64` `M = 1` decode: M5 Max `32.06 tok/s`, M2 Ultra `34.07 tok/s`, `100.0%` greedy parity.
+
+## Shape-Generic Factored `q4_decode_g64_*` (`in_features % 64 == 0`)
+- **Kernels**: `q4_decode_g64_f32`, `q4_decode_g64_add_f32`, `q4_decode_g64_fused3_f32`, and `q4_decode_g64_gate_up_swiglu_f32` (`crates/metal/kernels/nn_linear_row.metal`, `encode_q4_decode_g64_*` in `crates/metal/src/nn.rs`).
+- **Mechanism**: Removes hardcoded `K = 5120 / 6144` assumptions by stepping `1024 -> 512 -> 64`-element `uint4`/`uint2`/`uint` coalesced loops per simdgroup, factoring `s * dot(x, q) + b * sum(x)` across 4 rows per simdgroup (`2` rows for `gate_up_swiglu` so 1 simdgroup evaluates `gate0/up0/gate1/up1` while reading `x` once).
+- **Measured on Apple M5 Max (`28L D=2048 I_dense=8192`, `M = 1` decode)**: Layer-0 dense `gate+up+SwiGLU` `[8192, 2048]` completes in **`0.040 ms`** (`1` dispatch vs `3` unfused dispatches), and `cargo test -p metal --lib q4_decode_g64_kernels_match_cpu_reference_and_reject_invalid_dims` passes across `K ∈ {64, 576, 1088, 2048}` and non-4-multiple `out_features` plus invalid-dim rejection. `[MEASURED]`

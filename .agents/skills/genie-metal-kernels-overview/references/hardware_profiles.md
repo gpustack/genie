@@ -42,7 +42,7 @@ $$\text{Arithmetic Intensity}(M) \approx \frac{2 M N K}{N K \cdot W_{\text{bytes
 
 | Host | Precision `(W, A)` | `Peak / BW` | `W_bytes` | `M_ridge` `[INFERRED]` | Practical Kernel Transition |
 | --- | --- | ---: | ---: | ---: | --- |
-| M2 Ultra (`apple8`) | `W4A16` | `38` | `0.50` | `~10` | `M=1` row/pair → `M=2..3` decode_m2 → `M=4..8` skinny_ks4 → `M≥16` half-MMA |
+| M2 Ultra (`apple8`) | `W4A16` | `38` | `0.50` | `~10` | `M=1` row/pair → `M=2..3` decode_r2 → `M=4..8` skinny_ks4 → `M≥16` half-MMA |
 | M5 Max (`apple10`) | `W4A16` | `116` | `0.50` | `~29` | `M=1` pair/fused → `M=2..8` skinny `S=8` → `9..32` `m32` → `33..64` `m64` → `>64` `128×64` |
 | M5 Max (`apple10`) | `W4A8` | `232` | `0.50` | `~58` | Stay FP16/skinny for `M < 32`; engage W4A8 at `M ≥ 32` (`m32`/`m64`/`128×32`) |
 | M5 Max (`apple10`) | `W8A16` | `116` | `1.00` | `~58` | Wider `M` needed to amortize 2× weight reads |

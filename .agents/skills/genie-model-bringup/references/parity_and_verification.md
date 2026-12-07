@@ -15,6 +15,8 @@ Never jump straight to fused prefill or speculative decoding. Pass each rung in 
      - Layer 0 post-attention, post-MLP/MoE, and residual stream (`cos_sim >= 0.9999`).
      - Final logits top-1 token and top-5 ordering.
    - Common silent divergence sources to check immediately:
+     - **Pre-sanitized vs zero-centered norm weights (`w` vs `1 + w`)**: `config.json` does not encode whether `mlx_lm.convert`'s `sanitize()` already pre-folded `+1.0` into zero-centered RMSNorm weights (observed across publishers on Qwen3.5/3.8 and Qwen4, whereas raw HF and `mlx-vlm` flat exports keep `w`). Sample `*norm*.weight` means in Phase 0 (`inspect_hf_model.py`), gate `+1.0` on structural layout markers, warn on load-time mean mismatch, and verify both layouts in `tests/parity.rs` plus an early 32-token live checkpoint smoke test.
+     - **Unaligned safetensors offsets (`data_base % 16 != 0`)**: real checkpoints routinely have `data_base % 16 ∈ {2, 4, 7, 8, 9}`. Every model's `tests/parity.rs` must include an unaligned `mod 16 == 8` fixture verifying aligned memory-load fallback (with warning log and zero double-residency) matches the CPU reference.
      - Residual stream or RMSNorm accidentally truncated to FP16/BF16 (must stay FP32!).
      - Router gate or low-rank loop/HC projections truncated to FP16 (check discrete top-k expert IDs match 100%).
      - Interleaved vs half-split RoPE / MRoPE (`mrope_interleaved: true` vs `false`), attention scale (`1/sqrt(d)` vs custom), `qk_norm`, `learnable_sink`, or `swiglu_limit` / softcap order (`ClampedSwiGlu` NaN-preserving ternary bounds).
@@ -32,8 +34,11 @@ Never jump straight to fused prefill or speculative decoding. Pass each rung in 
 
 ## 2. Profiling & Optimization Discipline (Only After Rung 3 Passes)
 
-1. Capture real GPU phase attribution first (`GENIE_TRACE_ATTRIBUTION=split:<path>` or `kernel:<path>`).
-2. Classify each hotspot by Roofline `M_ridge(W, A)` (`genie-metal-kernels-overview/references/common/bitwidth_aware_tiling.md`):
+1. Capture real GPU phase attribution first (`GENIE_TRACE_ATTRIBUTION=split:<path>` and `kernel:<path>` on both short `~512` and long `~16K` prompts) after confirming every dispatched kernel is registered under its true `KernelFamily` in `crates/metal/src/attribution.rs` (watch for matmul/attention kernels leaking into `Other` or shared codecs inflating `GatedDelta`).
+2. Eliminate structural dispatch & bandwidth anti-patterns before micro-tuning:
+   - Never split a single forward across `N` `Encoder::finish()` boundaries via per-layer GPU→CPU readbacks (move top-k / block-selection onto GPU).
+   - Never run `O(KV)` full-sequence KV dequantization to FP32 scratch per step when KV is stored in `Bf16`/`Int8` (read compressed KV directly in attention or gather only selected blocks).
+3. Classify each hotspot by Roofline `M_ridge(W, A)` (`genie-metal-kernels-overview/references/common/bitwidth_aware_tiling.md`):
    - `M = 1` decode → DRAM bandwidth bound (`90–98%` of chip peak BW; minimize barriers and TG SRAM).
    - `M = 2..16` verify → transition regime (watch wave quantization and SLC residency; avoid unnecessary TG staging when working set fits SLC).
    - `M >= 64` prefill → compute/TensorOps bound (maximize `BM × BN` tile reuse, fuse epilogues, reuse converted activations across sibling projections).

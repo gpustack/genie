@@ -4,7 +4,7 @@
 > Status: `✅ Verified`
 
 ## Purpose
-Eliminate register/SRAM occupancy bloat on `M = 1` decode and `8×` weight re-read / `50%`-idle HMMA column waste on `M = 2..=8` skinny batches across `Q5G64`, `Q6G64`, and `Q8G64` by decoupling lean scalar-SIMT `q{5,6,8}_matmul_row` from scoreboard-pipelined `4 KiB`-SRAM `simdgroup_half8x8` `q{5,6,8}_matmul_skinny`.
+Eliminate register/SRAM occupancy bloat on `M = 1` decode, `8×` weight re-read / `50%`-idle HMMA column waste on `M = 2..=8` skinny batches across `Q5G64`, `Q6G64`, and `Q8G64`, and `200–250+` redundant inter-dispatch barriers + `N <= 512` split-K barrier storms across sibling `Q8G64` projections sharing a common input `x` via zero-duplication multi-pointer `q8_matmul_row_{pair,triple,quad}` and `q8_matmul_skinny_{pair,triple,quad}`.
 
 ## Hardware Fact & Roofline
 - **Bit-width Roofline (`M_ridge` on Apple M5 Max `40c`, `538 GB/s` RO, `~15.5 TFLOPS` `simdgroup_half8x8`)**:
@@ -38,6 +38,9 @@ Eliminate register/SRAM occupancy bloat on `M = 1` decode and `8×` weight re-re
   - **`Q8G64` medium shapes (`M = 1` / `M = 8`)**:
     - `2048 × 2304`: `M = 1` **`0.0110 ms` (`453.92 GB/s`)**, `M = 8` **`0.0129 ms` (`388.26 GB/s`)** vs legacy `0.0189 ms` (`265.54 GB/s`, **`1.47×` faster**) `[MEASURED]`.
     - `2304 × 2048`: `M = 1` **`0.0108 ms` (`464.54 GB/s`)**, `M = 8` **`0.0124 ms` (`405.60 GB/s`)** vs legacy `0.0192 ms` (`261.06 GB/s`, **`1.55×` faster**) `[MEASURED]`.
+  - **Multi-projection `Q8G64` sibling fusion (`q8_matmul_row_{pair,triple,quad}` & `q8_matmul_skinny_{pair,triple,quad}`, `bench_q8_multi_proj_decode_and_skinny` across `30 × [8192, 4096, 32, 32] + 10 × [8192, 512, 512, 128] + 40 × [128, 512, 512, 1]` at `K = 2048`, `1.11 GB` total weights, `320 -> 80` dispatches)**:
+    - `M = 1` (`q8_matmul_row_quad`): **`2.333 ms` (`475.8 GB/s`)** vs `320` separate `q8_matmul_row` dispatches `2.875 ms` (`386.1 GB/s`) = **`1.232×` faster (`-0.542 ms` per `1.11 GB`)** by eliminating `240` inter-dispatch barriers and promoting `N <= 512` sibling legs (`512`, `128`, `32`) out of `1`-row/TG barrier-synchronized split-K into zero-barrier `8`-row/TG (`2`-row/SG) tiles whenever `sum(N_i) > 512` `[MEASURED]`.
+    - `M = 4` (`q8_matmul_skinny_quad`): **`2.646 ms`** vs `320` separate `q8_matmul_skinny` dispatches `3.444 ms` = **`1.302×` faster (`-0.798 ms` per `1.11 GB`)** `[MEASURED]`.
 
 ## When Needed (Trigger)
 - Route `(Q5G64 | Q6G64 | Q8G64, RowRegime::Decode, *)` (`M = 1`) to `q{5,6,8}_matmul_row` (`Q5Row`, `Q6Row`, `Q8Row`):
@@ -48,6 +51,9 @@ Eliminate register/SRAM occupancy bloat on `M = 1` decode and `8×` weight re-re
 - Route `(Q5G64 | Q6G64 | Q8G64, RowRegime::Skinny, *)` (`M = 2..=8`, `N >= 64`) across all hardware tiers (`BaselineMma`, `HalfMma`, `TensorOps`) to `q{5,6,8}_matmul_skinny` (`Q5Skinny`, `Q6Skinny`, `Q8Skinny`, `ActivationFormat::F32` — zero external scratch required):
   - `N < 1024`: `NT = 1, S = 16` (`8` cols/TG, `512` threads/TG = `1,024` warps at `N = 512`, `4 KiB` `part[1024]`).
   - `N >= 1024`: `NT = 2, S = 8` (`16` cols/TG, `256` threads/TG, `4 KiB` `part[1024]`).
+- **Multi-projection sibling `Q8G64` fusion (`2..=4` projections sharing `x` at `M = 1..=8`)**:
+  - Route `M = 1` to `q8_matmul_row_{pair,triple,quad}` and `M = 2..=8` to `q8_matmul_skinny_{pair,triple,quad}` (`encode_q8_matmul_{pair,triple,quad}` with borrowed `Q8Projection` descriptors — `0 B` weight duplication).
+  - Gate split-K vs `8`-row/TG (`2`-row/SG) in `q8_matmul_row_{pair,triple,quad}` on **aggregate** `total_out = sum(N_i) <= 512` (with `N_i == 1` kept on `4`-warp split-K so single-row scalar gates do not idle `3` of `4` warps), and gate `NT = 1, S = 16` vs `NT = 2, S = 8` in `q8_matmul_skinny_{pair,triple,quad}` on `total_out < 1024`.
 - **When NOT to use `q{5,6,8}_matmul_skinny`**:
   - `M == 1` (use `q{5,6,8}_matmul_row`).
   - `N < 64` exact-FP32 small projections (use `q{5,6,8}_matmul_row` split-K).
@@ -90,9 +96,11 @@ simdgroup_multiply_accumulate(P[t], a, b, P[t]);
 - **Legacy `4`-column HMMA trap (`fm < 4`)**: Launching `groups_x = ceil(N / 4)` with `active_col = (fm < 4)` wastes `50%` of every `8×8` HMMA and quadruples `FP32` activation traffic (`3.69 GB` on `N = 200058`), capping `8 × 200058 × 2304` `Q8` at `1.390 ms` (`352 GB/s`) vs **`0.921 ms` (`538.6 GB/s` r+w)** with `NT = 2, S = 8` (`16` active cols/TG). `[MEASURED]`
 - **Refutation (`S = 4`, `128` threads on `q{5,6,8}_matmul_skinny` for `K = 2304`, `G = 36`)**:
   - Halving warps/TG from `S = 8` (`256` threads) to `S = 4` (`128` threads) to make `36 / 4 = 9` divide evenly (eliminating the `36 / 8 = 4.5` remainder step) halved concurrent in-flight DRAM weight fetches per threadgroup and **regressed** `q6_matmul_skinny` across `48` visits on `40c` `apple10` from **`3.169 → 3.279 ms` (`+0.110 ms`)**. Keep `NT = 2, S = 8` (`256` threads, `4 KiB` SRAM). *Re-evaluation trigger*: GPUs with `<= 16` cores where `S = 8` oversubscribes TG SRAM or causes register spills. `[MEASURED]`
+- **Refutation (`4` rows/SG `16`-row/TG `uint4×4` register tiling in `q8_matmul_row_quad` when `total_out >= 2048`)**:
+  - Doubling per-simdgroup output rows from `2` (`8` rows/TG) to `4` (`16` rows/TG) to overlap four `uint4` row fetches and halve L1 `x` reads pushed VGPR usage past the `48`-register occupancy boundary and regressed the `80`-dispatch `1.11 GB` `Q8G64` `M = 1` schedule on `40c` Apple M5 Max from **`2.333 ms` (`475.8 GB/s`)** to **`2.396 ms` (`+0.063 ms`)**. Keep warp-uniform pointer selection delegating directly to the single-body `2`-row/SG `q68_matmul_row_impl<true>`. *Re-evaluation trigger*: future GPUs with wider per-SIMD register files where `4 × uint4` + `4 × float4` stays at maximum threadgroup occupancy, or `K >= 8192` projections bound by L1 activation port pressure. `[MEASURED]`
 - **DVFS warmup after host buffer setup**: Allocating `> 256 MB` benchmark rings on CPU idles the GPU for `~200+ ms`, dropping macOS GPU P-states so `4` short (`~0.6 ms`) warmup CBs yield bimodal `0.009–0.014 ms` medians; always run `>= 15 ms` of continuous GPU warmup (`>= 16` CBs) before timing. `[MEASURED]`
 
 ## Verification & Provenance
 - `make lint metallib` (`0` warnings).
-- `genie-verify kernels` (`linear_matrix` `54` cases covering `M = 1`, `M = 4`, `M = 8` across all `WeightFormat`s, `q5_affine` `8` cases, `q6_q8_affine` `197` cases — `PASS`) + `--kernel linear_matrix --negative-control` (`FAIL` as required).
-- `cargo test --release -p metal --lib bench_q568_decode_and_skinny -- --ignored --nocapture` on Apple M5 Max (`40c`, `apple10`/`metal4`, macOS 26).
+- `genie-verify kernels` (`linear_matrix` `54` cases covering `M = 1`, `M = 4`, `M = 8` across all `WeightFormat`s, `q5_affine` `8` cases, `q6_q8_affine` covering standalone + `q8_matmul_{row,skinny}_{pair,triple,quad}` heterogeneous shapes — `PASS`) + `--kernel linear_matrix --negative-control` (`FAIL` as required).
+- `cargo test --release -p metal --features device-tests --lib bench_q8_multi_proj_decode_and_skinny -- --ignored --nocapture` and `bench_q568_decode_and_skinny -- --ignored --nocapture` on Apple M5 Max (`40c`, `apple10`/`metal4`, macOS 26).

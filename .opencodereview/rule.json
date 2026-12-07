@@ -19,7 +19,7 @@
     {
       "path": "crates/metal/kernels/**/*.metal",
       "merge_system_rule": true,
-      "rule": "Enforce two-tier blast-radius isolation (never regress tuned FullResident or canonical GEMV/GEMM inner loops for one model shape without gating), kernel naming grammar, threadgroup SRAM occupancy cliffs, and explicit buffer barriers before indirect dispatches."
+      "rule": "Enforce two-tier blast-radius isolation (never regress tuned FullResident or canonical GEMV/GEMM inner loops for one model shape without gating), kernel naming grammar (forbid _m1.._m15 for row/token counts; require _r<rows> and reserve _m<tile> for matrix tiles >= 16), threadgroup SRAM occupancy cliffs, and explicit buffer barriers before indirect dispatches."
     },
     {
       "path": "crates/models/blocks/**/*.rs",

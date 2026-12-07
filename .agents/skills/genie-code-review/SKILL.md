@@ -46,7 +46,7 @@ Evaluate every changed file against these five Genie-specific axes:
 
 1. **Crate Boundaries & Two-Tier Metal Blast-Radius Isolation**:
    - Keep scheduling in `crates/engine`, device access and generic shape-parameterized primitives in `crates/metal`, and model-specific adapters/kernels in `crates/models/<model>/`.
-   - Flag any model-brand naming (`inkling2*`, `qwen*`, etc.) or chip-brand hardcoding inside `crates/metal` (express hardware eligibility in `.family` sidecars and `machines.table`).
+   - Flag any model-brand naming (`inkling2*`, `qwen*`, etc.) or chip-brand hardcoding inside `crates/metal` (express hardware eligibility in `.family` sidecars and `machines.table`), and flag any `_m1`–`_m15` suffix used for row/token counts (must use `_r<rows>` such as `_r1`/`_r2`/`_r8`; reserve `_m<tile>` strictly for matrix tiles `>= 16`).
    - Flag any in-place mutation of a tuned `FullResident` or canonical GEMV/GEMM inner loop or dispatch cutoff for one model's unusual shape without shape-/tier-gating and regression evidence.
    - Verify `#![forbid(unsafe_code)]` holds across non-FFI crates and that any `unsafe` block in `crates/metal` or `crates/models/ane` documents explicit safety invariants.
 2. **Metal / UMA Memory, Synchronization & I/O Safety**:

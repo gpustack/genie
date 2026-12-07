@@ -27,8 +27,10 @@ Eliminate long-context single-simdgroup serial stalls in small-Q decode and bloc
   - Batched multi-lane speculative attention (`rope_qkv_paged_batch_tree_*` + `attention_multirow_paged_batch_tree_ds{1,2}_*` + `attention_multirow_combine_batch_paged`) stages per-lane `PagedBatchLaneDesc` (`160 B/lane`) + page tables once per step, collapsing `5 × num_lanes` dispatches/layer (`40` at `8` lanes) into `2–3` dispatches across mixed tree/chain/uneven-width lanes.
 
 ## When Needed (Trigger)
-- Attention with small `Q_len` (`1..16`) and `K_len >= 128`, especially GQA (`repeat = q_heads / kv_heads`, e.g. `repeat = 4`) where multiple Q heads share the same K/V load.
-- Multi-layer draft attention (`dflash_draft_attention`), where 5 drafter layers execute on every draft round (`~1.5–3 ms` budget).
+- Attention with small `Q_len` (`1..16`) and `K_len >= 128`, especially GQA (`repeat = q_heads / kv_heads`, e.g. `repeat = 4` or `repeat = 8`) where multiple Q heads share the same K/V load.
+- Multi-layer draft attention (`dflash_draft_attention`), where 5 drafter layers execute on every draft round (`~1.5–3 ms` budget) under either bidirectional (`ENCODER_ONLY`, `is_causal = false`) or intra-block causal (`DECODER`, `is_causal = true`) block masking:
+  - Generalizing the 2-row 4-Q-head BF16 ring fast path (`ring_mode = 1`, grid `(ceil_div(rows, 2), query_heads / 4, 256)`) from `repeat == 4` to any `repeat % 4 == 0` (`kv_head = (gqa_sub4 * 4) / repeat`, covering `Q = 16, KV = 2, D = 128` `repeat = 8`) preserves shared-KV 8-SG parallelism with a `ring_mode = 2` per-head BF16 fallback for non-multiple-of-4 GQA ratios.
+  - Intra-block causal draft checkpoints (`flags & 4u`) restrict block query `r` to `0 .. context + r + 1` (all committed ring keys plus block keys `0..=r`) and bypass the non-causal `dflash_draft_attention_bf16_tensor_gqa4_split_hd128` path.
 
 ## Data Orchestration & Minimal MSL Pattern
 ```metal

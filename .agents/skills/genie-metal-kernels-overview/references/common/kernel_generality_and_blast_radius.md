@@ -45,6 +45,14 @@ Any PR or commit modifying a file under `crates/metal/kernels/` or `crates/metal
    - Attention & vision (`head_dim ∈ {64, 72, 128, 256}`).
 4. **Living KB back-propagation**: update the matching card under `.agents/skills/genie-metal-kernels-overview/references/` with `[MEASURED]` before/after numbers, shape cutoffs, and any refuted variants in the same commit.
 
+## Universal Metal Runtime & Attribution Contracts
+
+Every kernel and host wrapper in `crates/metal` MUST uphold three runtime invariants across all chip families:
+
+1. **16-byte buffer-offset alignment checks in `uint4` / TensorOps host wrappers**: Any host wrapper dispatching a shader that casts device pointers to `uint4*` / `float4*` or constructs Metal 4 `tensor` views MUST validate `offset.is_multiple_of(16)` (returning `GpuError::Encode` on misalignment) before encoding so unaligned safetensors shards or sub-buffer views never trigger misaligned GPU loads or silent corruption.
+2. **`Encoder` RAII `Drop` `end_encoding` invariant**: `Encoder` owns an active `MTLComputeCommandEncoder` and MUST unconditionally end encoding in `Drop` whenever `finish()` was not reached (for example, on early `?` error returns during multi-dispatch encoding), preventing Metal command-buffer deallocation assertions.
+3. **Mandatory `KernelFamily` registration in `crates/metal/src/attribution.rs`**: Every new shipped Metal kernel MUST be classified explicitly under its owning `KernelFamily` in `crates/metal/src/attribution.rs` AND covered by a unit test in `attribution::tests`, so `GENIE_TRACE_ATTRIBUTION` never misclassifies new kernels as `KernelFamily::Other`.
+
 ## Gotchas & Refutations
 
 - **In-place threshold drift**: Lowering or raising a global `M` crossover (such as `skinny` vs `mma`, or MoE `GEMV` vs `TensorOps`) based on a single model's `D/I` dimensions can silently push another model across a DRAM-BW or SRAM-occupancy cliff. Always gate crossovers by explicit hardware tier and tensor geometry (or Roofline micro-probe) and record the verified boundary in `references/common/bitwidth_aware_tiling.md` or `references/common/moe_grouped_gemm_and_tiering.md`.

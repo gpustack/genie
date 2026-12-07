@@ -115,7 +115,9 @@ def _summarize_config(cfg: dict[str, Any], prefix: str = "") -> None:
             print(f"  {prefix}quantization_overrides: {dict(overrides)}")
 
 
-def _read_safetensors_header_bytes(reader, total_limit: int = 2 * 1024 * 1024) -> dict[str, Any]:
+def _read_safetensors_header_bytes(
+    reader, total_limit: int = 2 * 1024 * 1024
+) -> tuple[dict[str, Any], int]:
     head = reader(0, 65536)
     if len(head) < 8:
         raise RuntimeError(f"short read: got {len(head)} bytes, need at least 8")
@@ -127,12 +129,82 @@ def _read_safetensors_header_bytes(reader, total_limit: int = 2 * 1024 * 1024) -
         head = reader(0, needed)
     if len(head) < needed:
         raise RuntimeError(f"short read: got {len(head)} bytes, needed {needed}")
-    return json.loads(head[8:needed].decode("utf-8"))
+    return json.loads(head[8:needed].decode("utf-8")), needed
 
 
-def _print_header_sample(label: str, hdr: dict[str, Any], limit: int = 45) -> None:
+def _decode_float_sample(dtype: str, raw: bytes) -> list[float]:
+    if dtype == "BF16":
+        n = len(raw) // 2
+        vals = struct.unpack(f"<{n}H", raw[: n * 2])
+        return [struct.unpack("<f", struct.pack("<I", v << 16))[0] for v in vals]
+    if dtype == "F16":
+        n = len(raw) // 2
+        return list(struct.unpack(f"<{n}e", raw[: n * 2]))
+    if dtype == "F32":
+        n = len(raw) // 4
+        return list(struct.unpack(f"<{n}f", raw[: n * 4]))
+    return []
+
+
+def _norm_family_pattern(key: str) -> str:
+    return ".".join("<L>" if p.isdigit() else p for p in key.split("."))
+
+
+def _sample_norm_stats(
+    hdr: dict[str, Any],
+    data_base: int,
+    reader,
+    seen_patterns: dict[str, tuple[str, int, float, float, float]],
+    max_patterns: int = 12,
+    max_sample_bytes: int = 8192,
+) -> None:
+    for k in sorted(hdr.keys()):
+        if len(seen_patterns) >= max_patterns:
+            break
+        if k == "__metadata__" or "norm" not in k.lower() or not k.endswith(".weight"):
+            continue
+        pat = _norm_family_pattern(k)
+        if pat in seen_patterns:
+            continue
+        meta = hdr[k]
+        dtype = meta.get("dtype", "")
+        if dtype not in ("BF16", "F16", "F32"):
+            continue
+        offsets = meta.get("data_offsets")
+        if not isinstance(offsets, list) or len(offsets) != 2:
+            continue
+        start, end = int(offsets[0]), int(offsets[1])
+        nbytes = min(max(0, end - start), max_sample_bytes)
+        if nbytes < 2:
+            continue
+        try:
+            raw = reader(data_base + start, nbytes)
+            vals = _decode_float_sample(dtype, raw)
+        except Exception:
+            continue
+        if vals:
+            mean = sum(vals) / len(vals)
+            seen_patterns[pat] = (dtype, len(vals), mean, min(vals), max(vals))
+
+
+def _print_norm_summary(norm_stats: dict[str, tuple[str, int, float, float, float]]) -> None:
+    if not norm_stats:
+        return
+    print("\n=== Norm Weight Distribution Sample (zero-centered ~0.0 vs one-centered ~1.0) ===")
+    for pat, (dt, n, mean, mn, mx) in sorted(norm_stats.items()):
+        hint = "zero-centered?" if abs(mean) < 0.35 and mn < -0.05 else "one-centered?"
+        print(
+            f"  {pat:60s} [{dt:4s} n={n:4d}] mean={mean:+.4f} min={mn:+.3f} max={mx:+.3f} ({hint})"
+        )
+
+
+def _print_header_sample(
+    label: str, hdr: dict[str, Any], data_base: int, limit: int = 45
+) -> None:
     keys = [k for k in sorted(hdr.keys()) if k != "__metadata__"]
-    print(f"\n=== {label} ({len(keys)} tensors) ===")
+    mod16 = data_base % 16
+    align_note = "16B-aligned" if mod16 == 0 else f"UNALIGNED data_base%16={mod16} (needs aligned mem-load fallback)"
+    print(f"\n=== {label} ({len(keys)} tensors, data_base={data_base}, {align_note}) ===")
     shown = 0
     for k in keys:
         if ".layers." in k and not any(t in k for t in (".layers.0.", ".layers.1.", ".layers.2.")):
@@ -167,16 +239,30 @@ def inspect_local(root: pathlib.Path) -> int:
             except OSError as exc:
                 print(f"  [warn] failed to read {sub}: {exc}")
     st_files = [p for p in files if p.suffix == ".safetensors" and "engrams" not in p.parts]
-    for st in st_files[:2]:
+    unaligned_shards: list[tuple[str, int]] = []
+    norm_stats: dict[str, tuple[str, int, float, float, float]] = {}
+    for idx, st in enumerate(st_files):
         def _read(off: int, ln: int, path: pathlib.Path = st) -> bytes:
             with path.open("rb") as f:
                 f.seek(off)
                 return f.read(ln)
 
         try:
-            _print_header_sample(str(st.relative_to(root)), _read_safetensors_header_bytes(_read))
+            hdr, data_base = _read_safetensors_header_bytes(_read)
+            if data_base % 16 != 0:
+                unaligned_shards.append((str(st.relative_to(root)), data_base % 16))
+            _sample_norm_stats(hdr, data_base, _read, norm_stats)
+            if idx < 2:
+                _print_header_sample(str(st.relative_to(root)), hdr, data_base)
         except Exception as exc:
             print(f"  [warn] skipped {st.relative_to(root)}: {exc}")
+    if st_files:
+        print(
+            f"\n=== Safetensors Shard Alignment Summary ({len(unaligned_shards)}/{len(st_files)} unaligned) ==="
+        )
+        for name, rem in unaligned_shards:
+            print(f"  [warn] {name}: data_base % 16 == {rem}")
+    _print_norm_summary(norm_stats)
     return 0
 
 
@@ -228,6 +314,7 @@ def inspect_hf(repo: str) -> int:
     for fn in sample_shards:
         if not fn.startswith(("dfly/", "speculator/")) and len(picked) < 3:
             picked.append(fn)
+    norm_stats: dict[str, tuple[str, int, float, float, float]] = {}
     for fn in picked:
         def _read(off: int, ln: int, name: str = fn) -> bytes:
             end = off + ln - 1
@@ -239,9 +326,12 @@ def inspect_hf(repo: str) -> int:
             )
 
         try:
-            _print_header_sample(fn, _read_safetensors_header_bytes(_read))
+            hdr, data_base = _read_safetensors_header_bytes(_read)
+            _sample_norm_stats(hdr, data_base, _read, norm_stats)
+            _print_header_sample(fn, hdr, data_base)
         except Exception as exc:
             print(f"  [warn] skipped {fn}: {exc}")
+    _print_norm_summary(norm_stats)
     return 0
 
 
