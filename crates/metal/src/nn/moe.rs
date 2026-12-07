@@ -180,6 +180,9 @@ pub const Q8_MATMUL_SG_TENSOR_SK4_M16_KERNEL: &str = "q8_matmul_sg_tensor_sk4_m1
 /// Fused single-threadgroup (`256` threads) top-k router + zero-atomic indirect GEMV planner (`num_tokens <= 16`).
 pub const MOE_ROUTE_TOPK_PLAN_INDIRECT_GEMV_F32_KERNEL: &str =
     "moe_route_topk_plan_indirect_gemv_f32";
+/// Single-token single-simdgroup (`32` threads) zero-barrier fused top-k router + indirect GEMV planner (`E <= 256`).
+pub const MOE_ROUTE_TOPK_PLAN_INDIRECT_GEMV_R1_F32_KERNEL: &str =
+    "moe_route_topk_plan_indirect_gemv_r1_f32";
 /// Fused single-threadgroup (`256` threads) top-k router + 4-bucket TensorOps planner (`num_tokens * top_k <= 512`, `E <= 256`).
 pub const MOE_ROUTE_TOPK_PLAN_TENSOR_4B_SMALL_F32_KERNEL: &str =
     "moe_route_topk_plan_tensor_4b_small_f32";
@@ -291,9 +294,32 @@ const MOE_W2_U8_Q4_W4A8_KERNELS: [&str; 4] = [
     "moe_gemm_w2_u8_q4_w4a8_tensor_m16",
 ];
 const MOE_GEMV_SPLIT_Q4_C2_R16_KERNEL: &str = "moe_gemv_split_gate_up_situ_q4_c2_r16";
+const MOE_GEMV_SPLIT_Q4_P4_R1_KERNEL: &str = "moe_gemv_split_gate_up_situ_q4_p4_r1";
+const MOE_GEMV_SPLIT_Q4_P4_R8_KERNEL: &str = "moe_gemv_split_gate_up_situ_q4_p4_r8";
+const MOE_GEMV_SPLIT_Q4_P4_SHARED_R1_KERNEL: &str = "moe_gemv_split_gate_up_situ_q4_p4_shared_r1";
+const MOE_GEMV_SPLIT_Q4_HW_P4_SHARED_R1_KERNEL: &str =
+    "moe_gemv_split_gate_up_situ_q4_hw_p4_shared_r1";
 const MOE_GEMV_W2_U8_Q4_HW2_BF16_R1_KERNEL: &str = "moe_gemv_w2_u8_q4_hw2_bf16_r1";
 const MOE_GEMV_W2_U8_Q4_HW2_BF16_R8_KERNEL: &str = "moe_gemv_w2_u8_q4_hw2_bf16_r8";
 const MOE_GEMV_W2_U8_Q4_HW2_BF16_R16_KERNEL: &str = "moe_gemv_w2_u8_q4_hw2_bf16_r16";
+const MOE_GEMV_W2_Q4_QW_P4_BF16_R1_KERNEL: &str = "moe_gemv_w2_q4_qw_p4_bf16_r1";
+const MOE_GEMV_W2_Q4_QW_P4_BF16_R8_KERNEL: &str = "moe_gemv_w2_q4_qw_p4_bf16_r8";
+const MOE_GEMV_W2_Q4_QW_P4_SHARED_BF16_R1_KERNEL: &str = "moe_gemv_w2_q4_qw_p4_shared_bf16_r1";
+
+/// Same-shape Q4G64 shared expert weights (`gate: [I, H]`, `up: [I, H]`, `down: [H, I]`)
+/// piggybacked as an extra `group.y == top_k` slice onto single-token split-MoE GEMV.
+#[derive(Clone, Copy)]
+pub struct MoeSharedQ4Weights<'a> {
+    pub gate_packed: &'a Buffer,
+    pub gate_scales: &'a Buffer,
+    pub gate_biases: &'a Buffer,
+    pub up_packed: &'a Buffer,
+    pub up_scales: &'a Buffer,
+    pub up_biases: &'a Buffer,
+    pub down_packed: &'a Buffer,
+    pub down_scales: &'a Buffer,
+    pub down_biases: &'a Buffer,
+}
 
 /// Expert gate+up (`w13`) weight binding: either row-interleaved (`[E, 2*I, H]`)
 /// or zero-copy split (`gate: [E, I, H]`, `up: [E, I, H]`) read via byte-addressed
@@ -360,6 +386,94 @@ fn w2_is_aligned(w2: MoeExpertWeights<'_>) -> bool {
             weight.gpu_address().is_multiple_of(16)
         }
     }
+}
+
+fn w2_p4_is_aligned(w2: MoeExpertWeights<'_>) -> bool {
+    matches!(
+        w2,
+        MoeExpertWeights::Affine {
+            bits: 4,
+            packed,
+            scales,
+            biases,
+        } if packed.gpu_address().is_multiple_of(4)
+            && scales.gpu_address().is_multiple_of(2)
+            && biases.gpu_address().is_multiple_of(2)
+    )
+}
+
+fn w13_split_q4_p4_is_aligned(w13: MoeW13Weights<'_>) -> bool {
+    matches!(
+        w13,
+        MoeW13Weights::SplitAffine {
+            bits: 4,
+            gate_packed,
+            gate_scales,
+            gate_biases,
+            up_packed,
+            up_scales,
+            up_biases,
+        } if gate_packed.gpu_address().is_multiple_of(4)
+            && gate_scales.gpu_address().is_multiple_of(2)
+            && gate_biases.gpu_address().is_multiple_of(2)
+            && up_packed.gpu_address().is_multiple_of(4)
+            && up_scales.gpu_address().is_multiple_of(2)
+            && up_biases.gpu_address().is_multiple_of(2)
+    )
+}
+
+fn shared_q4_p4_is_aligned(shared: MoeSharedQ4Weights<'_>) -> bool {
+    shared.gate_packed.gpu_address().is_multiple_of(4)
+        && shared.gate_scales.gpu_address().is_multiple_of(2)
+        && shared.gate_biases.gpu_address().is_multiple_of(2)
+        && shared.up_packed.gpu_address().is_multiple_of(4)
+        && shared.up_scales.gpu_address().is_multiple_of(2)
+        && shared.up_biases.gpu_address().is_multiple_of(2)
+        && shared.down_packed.gpu_address().is_multiple_of(4)
+        && shared.down_scales.gpu_address().is_multiple_of(2)
+        && shared.down_biases.gpu_address().is_multiple_of(2)
+}
+
+/// Whether single-token (`num_tokens == 1`) split-Q4G64 MoE can piggyback a
+/// same-shape Q4G64 shared expert (`[I, H]` gate/up, `[H, I]` down) onto the
+/// routed `w13`/`w2`/`combine` dispatches directly.
+#[allow(clippy::too_many_arguments)]
+pub fn can_piggyback_moe_shared_q4_r1(
+    encoder: &Encoder<'_>,
+    w13: MoeW13Weights<'_>,
+    w2: MoeExpertWeights<'_>,
+    shared: MoeSharedQ4Weights<'_>,
+    ws: &MoeGroupedWorkspace,
+    num_experts: usize,
+    top_k: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+) -> bool {
+    let slots = top_k + 1;
+    let inter_bytes = slots.saturating_mul(intermediate_size).saturating_mul(4);
+    let ey_bytes = slots.saturating_mul(hidden_size).saturating_mul(2);
+    let assign_bytes = slots.saturating_mul(4);
+    num_experts <= MAX_MOE_EXPERTS_BASE
+        && hidden_size.is_multiple_of(64)
+        && intermediate_size.is_multiple_of(64)
+        && w13_split_q4_p4_is_aligned(w13)
+        && w2_p4_is_aligned(w2)
+        && shared_q4_p4_is_aligned(shared)
+        && ws.assign_to_grouped.len() >= assign_bytes
+        && ws.inter_buf.len() >= inter_bytes
+        && ws.expert_y.len() >= ey_bytes
+        && encoder
+            .device
+            .pipelines
+            .contains_key(MOE_ROUTE_TOPK_PLAN_INDIRECT_GEMV_R1_F32_KERNEL)
+        && encoder
+            .device
+            .pipelines
+            .contains_key(MOE_GEMV_SPLIT_Q4_P4_SHARED_R1_KERNEL)
+        && encoder
+            .device
+            .pipelines
+            .contains_key(MOE_GEMV_W2_Q4_QW_P4_SHARED_BF16_R1_KERNEL)
 }
 
 fn push_u32(dst: &mut Vec<u8>, v: u32) {
@@ -456,11 +570,30 @@ impl Encoder<'_> {
 // 1. Fused Sparse-MoE Combine + Causal ShortConv Epilogue
 // ---------------------------------------------------------------------------
 
+/// Top-K MoE combine with in-place FP32 residual accumulation (`residual += sum`).
+pub const MOE_COMBINE_TOPK_F32_ADD_KERNEL: &str = "moe_combine_topk_f32_add";
+pub const MOE_COMBINE_TOPK_BF16_ADD_KERNEL: &str = "moe_combine_topk_bf16_add";
+/// Top-K MoE combine with in-place FP32 residual accumulation + fused next-layer RMSNorm.
+pub const MOE_COMBINE_TOPK_F32_ADD_RMSNORM_KERNEL: &str = "moe_combine_topk_f32_add_rmsnorm";
+pub const MOE_COMBINE_TOPK_BF16_ADD_RMSNORM_KERNEL: &str = "moe_combine_topk_bf16_add_rmsnorm";
+
 /// Epilogue mode for grouped Sparse-MoE execution (`w13 -> SITU/SwiGLU -> w2 -> epilogue`).
 #[derive(Clone, Copy)]
 pub enum MoeCombineEpilogue<'a> {
     /// Standard top-k sum into `out[num_tokens, hidden_size]`.
     PlainOut(&'a Buffer),
+    /// Fused top-k sum accumulated in-place onto `residual[num_tokens, hidden_size]`
+    /// (`residual += sum`), eliminating a separate residual `add` dispatch.
+    ResidualAdd(&'a Buffer),
+    /// Fused top-k sum accumulated in-place onto `residual[num_tokens, hidden_size]`
+    /// followed by RMSNorm into `norm_out[num_tokens, hidden_size]`, eliminating both
+    /// the residual `add` and the subsequent layer/final `rmsnorm` dispatches.
+    ResidualAddRmsNorm {
+        residual: &'a Buffer,
+        weight: &'a Buffer,
+        norm_out: &'a Buffer,
+        eps: f32,
+    },
     /// Fused top-k sum + static causal `ShortConv` + ring update + optional `residual` add
     /// (`lanes.len() <= 8`, `lane.rows <= 16`, eliminating the intermediate `moe_out` buffer write).
     FusedShortConv {
@@ -479,7 +612,10 @@ pub enum MoeCombineEpilogue<'a> {
 impl<'a> MoeCombineEpilogue<'a> {
     fn out_buffer(self) -> &'a Buffer {
         match self {
-            Self::PlainOut(out) | Self::FusedShortConv { out, .. } => out,
+            Self::PlainOut(out)
+            | Self::ResidualAdd(out)
+            | Self::ResidualAddRmsNorm { residual: out, .. }
+            | Self::FusedShortConv { out, .. } => out,
         }
     }
 }
@@ -491,6 +627,25 @@ fn validate_moe_epilogue(
 ) -> Result<(), GpuError> {
     let out_bytes = checked_f32_bytes(num_tokens, hidden_size, "MoE epilogue out")?;
     check_buf_bytes(epilogue.out_buffer(), out_bytes, "MoE epilogue out")?;
+    if let MoeCombineEpilogue::ResidualAddRmsNorm {
+        weight,
+        norm_out,
+        eps,
+        ..
+    } = epilogue
+    {
+        if !eps.is_finite() || eps < 0.0 {
+            return Err(GpuError::Encode(
+                "invalid MoeCombineEpilogue::ResidualAddRmsNorm eps".into(),
+            ));
+        }
+        check_buf_bytes(
+            weight,
+            checked_f32_bytes(1, hidden_size, "MoE epilogue rmsnorm weight")?,
+            "MoE epilogue rmsnorm weight",
+        )?;
+        check_buf_bytes(norm_out, out_bytes, "MoE epilogue rmsnorm out")?;
+    }
     if let MoeCombineEpilogue::FusedShortConv {
         static_weights,
         kernel_size,
@@ -605,7 +760,33 @@ fn encode_moe_combine_epilogue_buffers(
     epilogue: MoeCombineEpilogue<'_>,
 ) -> Result<(), GpuError> {
     match epilogue {
-        MoeCombineEpilogue::PlainOut(out) => {
+        MoeCombineEpilogue::ResidualAddRmsNorm {
+            residual,
+            weight,
+            norm_out,
+            eps,
+        } => {
+            let mut comb_params = Vec::with_capacity(16);
+            push_u32(&mut comb_params, num_tokens as u32);
+            push_u32(&mut comb_params, hidden_size as u32);
+            push_u32(&mut comb_params, top_k as u32);
+            push_f32(&mut comb_params, eps);
+
+            encoder.bind(0, expert_y_buf);
+            encoder.bind(1, assign_to_grouped_buf);
+            encoder.bind(2, residual);
+            encoder.bind(3, weight);
+            encoder.bind(4, norm_out);
+            encoder.set_bytes(5, &comb_params);
+            let kernel = if expert_y_bf16 {
+                MOE_COMBINE_TOPK_BF16_ADD_RMSNORM_KERNEL
+            } else {
+                MOE_COMBINE_TOPK_F32_ADD_RMSNORM_KERNEL
+            };
+            encoder.dispatch_threadgroups(kernel, num_tokens, 1, 256)
+        }
+        MoeCombineEpilogue::PlainOut(out) | MoeCombineEpilogue::ResidualAdd(out) => {
+            let add_residual = matches!(epilogue, MoeCombineEpilogue::ResidualAdd(_));
             let use_vec4 = hidden_size.is_multiple_of(4);
             let mut comb_params = Vec::with_capacity(16);
             push_u32(&mut comb_params, num_tokens as u32);
@@ -617,10 +798,11 @@ fn encode_moe_combine_epilogue_buffers(
             encoder.bind(1, assign_to_grouped_buf);
             encoder.bind(2, out);
             encoder.set_bytes(3, &comb_params);
-            let kernel = if expert_y_bf16 {
-                MOE_COMBINE_TOPK_BF16_KERNEL
-            } else {
-                MOE_COMBINE_TOPK_F32_KERNEL
+            let kernel = match (expert_y_bf16, add_residual) {
+                (true, true) => MOE_COMBINE_TOPK_BF16_ADD_KERNEL,
+                (false, true) => MOE_COMBINE_TOPK_F32_ADD_KERNEL,
+                (true, false) => MOE_COMBINE_TOPK_BF16_KERNEL,
+                (false, false) => MOE_COMBINE_TOPK_F32_KERNEL,
             };
             encoder.dispatch(
                 kernel,
@@ -1057,6 +1239,10 @@ pub fn encode_moe_route_and_indirect_gemv_with_epilogue(
     )
 }
 
+/// Maximum token count supported by [`encode_moe_route_and_tiled_r8_indirect_gemv_w13_with_epilogue`]
+/// for ultra-sparse (`E >= 128`) multi-lane speculative verify (`M <= 64`, 8-token per-expert tiling).
+pub const MAX_MOE_TILED_R8_INDIRECT_TOKENS: usize = 64;
+
 /// Like [`encode_moe_route_and_indirect_gemv_with_epilogue`], accepting either interleaved
 /// or zero-copy split gate/up `w13` weights and arbitrary-alignment `w2` weights.
 #[allow(clippy::too_many_arguments)]
@@ -1088,6 +1274,7 @@ pub fn encode_moe_route_and_indirect_gemv_w13_with_epilogue(
             route_scale,
             norm_topk_prob,
         }),
+        None,
         x,
         w13,
         w2,
@@ -1098,7 +1285,259 @@ pub fn encode_moe_route_and_indirect_gemv_w13_with_epilogue(
         hidden_size,
         intermediate_size,
         activation,
-        epilogue,
+        Some(epilogue),
+        MAX_MOE_INDIRECT_GEMV_TOKENS,
+        false,
+    )
+}
+
+/// Additive 8-row-tiled (`_r8`) indirect grouped MoE GEMV for ultra-sparse
+/// (`num_experts >= 128`) multi-lane speculative verify (`1..=64` tokens).
+///
+/// Avoids padding sparse experts (`M * top_k / E <= 2`) to `BM = 16` TensorOps
+/// GEMM tiles while keeping `MAX_MOE_INDIRECT_GEMV_TOKENS` untouched for all
+/// other callers.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_moe_route_and_tiled_r8_indirect_gemv_w13_with_epilogue(
+    encoder: &Encoder<'_>,
+    logits: &Buffer,
+    bias: Option<&Buffer>,
+    scoring: super::loop_ops::MoeScoringKind,
+    route_scale: f32,
+    norm_topk_prob: bool,
+    x: &Buffer,
+    w13: MoeW13Weights<'_>,
+    w2: MoeExpertWeights<'_>,
+    ws: &MoeGroupedWorkspace,
+    num_tokens: usize,
+    num_experts: usize,
+    top_k: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    activation: MoeActivationKind,
+    epilogue: MoeCombineEpilogue<'_>,
+) -> Result<(), GpuError> {
+    encode_moe_indirect_gemv_impl(
+        encoder,
+        Some(FusedMoeRouterLaunch {
+            logits,
+            bias,
+            scoring,
+            route_scale,
+            norm_topk_prob,
+        }),
+        None,
+        x,
+        w13,
+        w2,
+        ws,
+        num_tokens,
+        num_experts,
+        top_k,
+        hidden_size,
+        intermediate_size,
+        activation,
+        Some(epilogue),
+        MAX_MOE_TILED_R8_INDIRECT_TOKENS,
+        true,
+    )
+}
+
+/// Like [`encode_moe_route_and_indirect_gemv_w13_with_epilogue`], piggybacking
+/// a same-shape Q4G64 shared expert onto the single-token (`num_tokens == 1`)
+/// `w13`, `w2`, and combine dispatches when [`can_piggyback_moe_shared_q4_r1`] holds.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_moe_route_and_indirect_gemv_w13_with_shared_and_epilogue(
+    encoder: &Encoder<'_>,
+    logits: &Buffer,
+    bias: Option<&Buffer>,
+    scoring: super::loop_ops::MoeScoringKind,
+    route_scale: f32,
+    norm_topk_prob: bool,
+    x: &Buffer,
+    w13: MoeW13Weights<'_>,
+    w2: MoeExpertWeights<'_>,
+    shared: MoeSharedQ4Weights<'_>,
+    ws: &MoeGroupedWorkspace,
+    num_experts: usize,
+    top_k: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    activation: MoeActivationKind,
+    epilogue: MoeCombineEpilogue<'_>,
+) -> Result<(), GpuError> {
+    if !can_piggyback_moe_shared_q4_r1(
+        encoder,
+        w13,
+        w2,
+        shared,
+        ws,
+        num_experts,
+        top_k,
+        hidden_size,
+        intermediate_size,
+    ) {
+        return Err(GpuError::Encode(
+            "encode_moe_route_and_indirect_gemv_w13_with_shared_and_epilogue preconditions not met"
+                .into(),
+        ));
+    }
+    encode_moe_indirect_gemv_impl(
+        encoder,
+        Some(FusedMoeRouterLaunch {
+            logits,
+            bias,
+            scoring,
+            route_scale,
+            norm_topk_prob,
+        }),
+        Some((shared, false)),
+        x,
+        w13,
+        w2,
+        ws,
+        1,
+        num_experts,
+        top_k,
+        hidden_size,
+        intermediate_size,
+        activation,
+        Some(epilogue),
+        MAX_MOE_INDIRECT_GEMV_TOKENS,
+        false,
+    )
+}
+
+/// Like [`encode_moe_route_and_indirect_gemv_w13_with_shared_and_epilogue`],
+/// weighting the piggybacked shared expert by `sigmoid(logits[num_experts])`
+/// when `logits` holds `[1, num_experts + 1]` fused router + shared-gate logits.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_moe_route_and_indirect_gemv_w13_with_sigmoid_gated_shared_and_epilogue(
+    encoder: &Encoder<'_>,
+    logits: &Buffer,
+    bias: Option<&Buffer>,
+    scoring: super::loop_ops::MoeScoringKind,
+    route_scale: f32,
+    norm_topk_prob: bool,
+    x: &Buffer,
+    w13: MoeW13Weights<'_>,
+    w2: MoeExpertWeights<'_>,
+    shared: MoeSharedQ4Weights<'_>,
+    ws: &MoeGroupedWorkspace,
+    num_experts: usize,
+    top_k: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    activation: MoeActivationKind,
+    epilogue: MoeCombineEpilogue<'_>,
+) -> Result<(), GpuError> {
+    if !can_piggyback_moe_shared_q4_r1(
+        encoder,
+        w13,
+        w2,
+        shared,
+        ws,
+        num_experts,
+        top_k,
+        hidden_size,
+        intermediate_size,
+    ) || ws.grouped_weights.len() < (top_k + 1) * 4
+        || logits.len() < (num_experts + 1) * 4
+    {
+        return Err(GpuError::Encode(
+            "encode_moe_route_and_indirect_gemv_w13_with_sigmoid_gated_shared_and_epilogue preconditions not met"
+                .into(),
+        ));
+    }
+    encode_moe_indirect_gemv_impl(
+        encoder,
+        Some(FusedMoeRouterLaunch {
+            logits,
+            bias,
+            scoring,
+            route_scale,
+            norm_topk_prob,
+        }),
+        Some((shared, true)),
+        x,
+        w13,
+        w2,
+        ws,
+        1,
+        num_experts,
+        top_k,
+        hidden_size,
+        intermediate_size,
+        activation,
+        Some(epilogue),
+        MAX_MOE_INDIRECT_GEMV_TOKENS,
+        false,
+    )
+}
+
+/// Like [`encode_moe_route_and_indirect_gemv_w13_with_sigmoid_gated_shared_and_epilogue`],
+/// omitting `moe_combine_topk_bf16` so a downstream fused consumer can reduce the
+/// `top_k + 1` pre-weighted BF16 rows in `ws.expert_y` directly in registers.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_moe_route_and_indirect_gemv_w13_with_sigmoid_gated_shared_deferred_combine(
+    encoder: &Encoder<'_>,
+    logits: &Buffer,
+    bias: Option<&Buffer>,
+    scoring: super::loop_ops::MoeScoringKind,
+    route_scale: f32,
+    norm_topk_prob: bool,
+    x: &Buffer,
+    w13: MoeW13Weights<'_>,
+    w2: MoeExpertWeights<'_>,
+    shared: MoeSharedQ4Weights<'_>,
+    ws: &MoeGroupedWorkspace,
+    num_experts: usize,
+    top_k: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    activation: MoeActivationKind,
+) -> Result<(), GpuError> {
+    if !can_piggyback_moe_shared_q4_r1(
+        encoder,
+        w13,
+        w2,
+        shared,
+        ws,
+        num_experts,
+        top_k,
+        hidden_size,
+        intermediate_size,
+    ) || ws.grouped_weights.len() < (top_k + 1) * 4
+        || logits.len() < (num_experts + 1) * 4
+    {
+        return Err(GpuError::Encode(
+            "encode_moe_route_and_indirect_gemv_w13_with_sigmoid_gated_shared_deferred_combine preconditions not met"
+                .into(),
+        ));
+    }
+    encode_moe_indirect_gemv_impl(
+        encoder,
+        Some(FusedMoeRouterLaunch {
+            logits,
+            bias,
+            scoring,
+            route_scale,
+            norm_topk_prob,
+        }),
+        Some((shared, true)),
+        x,
+        w13,
+        w2,
+        ws,
+        1,
+        num_experts,
+        top_k,
+        hidden_size,
+        intermediate_size,
+        activation,
+        None,
+        MAX_MOE_INDIRECT_GEMV_TOKENS,
+        false,
     )
 }
 
@@ -1154,6 +1593,7 @@ pub fn encode_moe_indirect_gemv_w13_with_epilogue(
     encode_moe_indirect_gemv_impl(
         encoder,
         None,
+        None,
         x,
         w13,
         w2,
@@ -1164,7 +1604,9 @@ pub fn encode_moe_indirect_gemv_w13_with_epilogue(
         hidden_size,
         intermediate_size,
         activation,
-        epilogue,
+        Some(epilogue),
+        MAX_MOE_INDIRECT_GEMV_TOKENS,
+        false,
     )
 }
 
@@ -1182,6 +1624,7 @@ fn should_use_q4_w2_qw_r8(encoder: &Encoder<'_>, both_q4_fast: bool, num_tokens:
 fn encode_moe_indirect_gemv_impl(
     encoder: &Encoder<'_>,
     fused_router: Option<FusedMoeRouterLaunch<'_>>,
+    shared_q4_opt: Option<(MoeSharedQ4Weights<'_>, bool)>,
     x: &Buffer,
     w13: MoeW13Weights<'_>,
     w2: MoeExpertWeights<'_>,
@@ -1192,21 +1635,33 @@ fn encode_moe_indirect_gemv_impl(
     hidden_size: usize,
     intermediate_size: usize,
     activation: MoeActivationKind,
-    epilogue: MoeCombineEpilogue<'_>,
+    epilogue: Option<MoeCombineEpilogue<'_>>,
+    max_tokens_limit: usize,
+    force_tile_r8: bool,
 ) -> Result<(), GpuError> {
-    if num_tokens == 0 || num_tokens > MAX_MOE_INDIRECT_GEMV_TOKENS || num_tokens > ws.max_tokens()
-    {
+    if num_tokens == 0 || num_tokens > max_tokens_limit || num_tokens > ws.max_tokens() {
         return Err(GpuError::Encode(format!(
-            "encode_moe_indirect_gemv_with_epilogue requires 1..={MAX_MOE_INDIRECT_GEMV_TOKENS} tokens, got {num_tokens}"
+            "encode_moe_indirect_gemv_with_epilogue requires 1..={max_tokens_limit} tokens, got {num_tokens}"
         )));
     }
     validate_moe_expert_count(num_experts, "encode_moe_indirect_gemv_with_epilogue")?;
+    if force_tile_r8 && num_tokens > 8 {
+        let max_tiles = num_experts + (num_tokens * top_k).div_ceil(8) + 1;
+        check_buf_bytes(&ws.active_experts, max_tiles * 4, "MoE active_experts")?;
+        check_buf_bytes(
+            &ws.expert_offsets,
+            (max_tiles + 1) * 4,
+            "MoE expert_offsets",
+        )?;
+    }
     check_buf_bytes(
         x,
         checked_f32_bytes(num_tokens, hidden_size, "MoE GEMV x")?,
         "MoE GEMV x",
     )?;
-    validate_moe_epilogue(epilogue, num_tokens, hidden_size)?;
+    if let Some(ep) = epilogue {
+        validate_moe_epilogue(ep, num_tokens, hidden_size)?;
+    }
     validate_moe_w13_weights(
         w13,
         num_experts,
@@ -1225,31 +1680,85 @@ fn encode_moe_indirect_gemv_impl(
     )?;
 
     let (act_kind, gate_sc, up_sc) = activation_raw(activation)?;
-    let both_q4_fast = num_tokens <= MAX_MOE_INDIRECT_GEMV_TOKENS
+    let both_q4_fast = num_tokens <= max_tokens_limit
         && w13.is_q4()
         && matches!(w2, MoeExpertWeights::Affine { bits: 4, .. })
         && hidden_size.is_multiple_of(64)
         && intermediate_size.is_multiple_of(64);
-    let chunk_m8 = num_tokens > 8
-        && !encoder.device.supports_moe_tensor_gemm()
-        && num_tokens.saturating_mul(top_k) <= num_experts
+    let chunk_r8 = num_tokens > 8
+        && (force_tile_r8
+            || (!encoder.device.supports_moe_tensor_gemm()
+                && num_tokens.saturating_mul(top_k) <= num_experts))
         && w13.is_affine()
         && matches!(w2, MoeExpertWeights::Affine { .. });
-    let max_tile_tokens: u32 = if chunk_m8 { 8 } else { 0 };
-    let w13_use_m1 = num_tokens == 1 && w13.is_affine();
-    let w13_use_c2_r16 = both_q4_fast && num_tokens > 8 && !chunk_m8;
+    let max_tile_tokens: u32 = if chunk_r8 { 8 } else { 0 };
+    let w13_use_r1 = num_tokens == 1 && w13.is_affine();
+    let w13_use_c2_r16 = both_q4_fast && num_tokens > 8 && !chunk_r8;
+    let w13_split_p4_aligned = hidden_size.is_multiple_of(64) && w13_split_q4_p4_is_aligned(w13);
+    let w13_use_split_q4_p4_r1 = num_tokens == 1
+        && w13_split_p4_aligned
+        && encoder
+            .device
+            .pipelines
+            .contains_key(MOE_GEMV_SPLIT_Q4_P4_R1_KERNEL);
+    let w13_use_split_q4_p4_r8 = (num_tokens > 1 && (num_tokens <= 8 || chunk_r8))
+        && w13_split_p4_aligned
+        && encoder
+            .device
+            .pipelines
+            .contains_key(MOE_GEMV_SPLIT_Q4_P4_R8_KERNEL);
     let w2_aligned = w2_is_aligned(w2);
+    let w2_p4_aligned = w2_p4_is_aligned(w2);
     let use_q4_w2_qw_r8 = w2_aligned && should_use_q4_w2_qw_r8(encoder, both_q4_fast, num_tokens);
-    let w2_use_m1 =
+    let use_q4_w2_qw_p4_r1 = both_q4_fast
+        && num_tokens == 1
+        && w2_p4_aligned
+        && (!w2_aligned || (intermediate_size <= 512 && encoder.device.supports_moe_tensor_gemm()))
+        && encoder
+            .device
+            .pipelines
+            .contains_key(MOE_GEMV_W2_Q4_QW_P4_BF16_R1_KERNEL);
+    let use_q4_w2_qw_p4_r8 = both_q4_fast
+        && num_tokens > 1
+        && (num_tokens <= 8 || chunk_r8)
+        && w2_p4_aligned
+        && (!w2_aligned || (intermediate_size <= 512 && encoder.device.supports_moe_tensor_gemm()))
+        && encoder
+            .device
+            .pipelines
+            .contains_key(MOE_GEMV_W2_Q4_QW_P4_BF16_R8_KERNEL);
+    let w2_use_r1 =
         !both_q4_fast && num_tokens == 1 && matches!(w2, MoeExpertWeights::Affine { .. });
-    let w13_gx = if w13_use_c2_r16 || w13_use_m1 {
+    let w13_gx = if w13_use_split_q4_p4_r8 {
+        intermediate_size.div_ceil(16)
+    } else if w13_use_c2_r16 || w13_use_r1 {
         intermediate_size.div_ceil(8)
     } else {
         intermediate_size.div_ceil(4)
     };
-    let w2_gx = if both_q4_fast {
+    let shared_q4 = shared_q4_opt.map(|(s, _)| s);
+    let shared_sigmoid_gated = shared_q4_opt.is_some_and(|(_, g)| g);
+    let piggyback_shared = shared_q4.is_some();
+    if let Some(shared) = shared_q4 {
+        let w13_packed = intermediate_size * (hidden_size / 8) * 4;
+        let w13_meta = intermediate_size * (hidden_size / 64) * 2;
+        let w2_packed = hidden_size * (intermediate_size / 8) * 4;
+        let w2_meta = hidden_size * (intermediate_size / 64) * 2;
+        check_buf_bytes(shared.gate_packed, w13_packed, "shared gate_packed")?;
+        check_buf_bytes(shared.gate_scales, w13_meta, "shared gate_scales")?;
+        check_buf_bytes(shared.gate_biases, w13_meta, "shared gate_biases")?;
+        check_buf_bytes(shared.up_packed, w13_packed, "shared up_packed")?;
+        check_buf_bytes(shared.up_scales, w13_meta, "shared up_scales")?;
+        check_buf_bytes(shared.up_biases, w13_meta, "shared up_biases")?;
+        check_buf_bytes(shared.down_packed, w2_packed, "shared down_packed")?;
+        check_buf_bytes(shared.down_scales, w2_meta, "shared down_scales")?;
+        check_buf_bytes(shared.down_biases, w2_meta, "shared down_biases")?;
+    }
+    let w2_gx = if piggyback_shared || use_q4_w2_qw_p4_r1 {
+        hidden_size.div_ceil(32)
+    } else if both_q4_fast {
         hidden_size.div_ceil(16)
-    } else if w2_use_m1 {
+    } else if w2_use_r1 {
         hidden_size.div_ceil(8)
     } else {
         hidden_size.div_ceil(4)
@@ -1287,8 +1796,21 @@ fn encode_moe_indirect_gemv_impl(
             }
             None => (router.logits, 0u32),
         };
-        let (fused_kernel, fused_threads) = moe_route_plan_indirect_gemv_kernel(num_experts);
-        if encoder.device.pipelines.contains_key(fused_kernel) {
+        let (fused_kernel, fused_threads) = if num_tokens == 1
+            && num_experts <= MAX_MOE_EXPERTS_BASE
+            && max_tile_tokens == 0
+            && encoder
+                .device
+                .pipelines
+                .contains_key(MOE_ROUTE_TOPK_PLAN_INDIRECT_GEMV_R1_F32_KERNEL)
+        {
+            (MOE_ROUTE_TOPK_PLAN_INDIRECT_GEMV_R1_F32_KERNEL, 32)
+        } else {
+            moe_route_plan_indirect_gemv_kernel(num_experts)
+        };
+        if num_tokens <= MAX_MOE_INDIRECT_GEMV_TOKENS
+            && encoder.device.pipelines.contains_key(fused_kernel)
+        {
             let mut rp = Vec::with_capacity(48);
             push_u32(&mut rp, num_tokens as u32);
             push_u32(&mut rp, num_experts as u32);
@@ -1306,7 +1828,12 @@ fn encode_moe_indirect_gemv_impl(
             push_u32(&mut rp, w13_gx as u32);
             push_u32(&mut rp, w2_gx as u32);
             push_u32(&mut rp, max_tile_tokens);
-            push_u32(&mut rp, 0);
+            let shared_mode = if shared_sigmoid_gated {
+                2u32
+            } else {
+                u32::from(piggyback_shared)
+            };
+            push_u32(&mut rp, shared_mode);
             push_u32(&mut rp, 0);
 
             encoder.bind(0, router.logits);
@@ -1380,6 +1907,30 @@ fn encode_moe_indirect_gemv_impl(
         encoder.dispatch_threadgroups(plan_kernel, 1, 1, plan_threads)?;
     }
 
+    let w13_align16 = hidden_size.is_multiple_of(32)
+        && matches!(
+            w13,
+            MoeW13Weights::SplitAffine {
+                gate_packed,
+                up_packed,
+                ..
+            } if gate_packed.gpu_address().is_multiple_of(16)
+                && up_packed.gpu_address().is_multiple_of(16)
+        )
+        && shared_q4.is_none_or(|s| {
+            s.gate_packed.gpu_address().is_multiple_of(16)
+                && s.up_packed.gpu_address().is_multiple_of(16)
+        });
+    let w2_align16 = intermediate_size.is_multiple_of(64)
+        && matches!(
+            w2,
+            MoeExpertWeights::Affine { packed, .. } if packed.gpu_address().is_multiple_of(16)
+        )
+        && shared_q4.is_none_or(|s| s.down_packed.gpu_address().is_multiple_of(16));
+    let pad1_flags = u32::from(shared_sigmoid_gated)
+        | (u32::from(w13_align16) << 1)
+        | (u32::from(w2_align16) << 2);
+
     let mut exec_params = Vec::with_capacity(32);
     push_u32(&mut exec_params, num_tokens as u32);
     push_u32(&mut exec_params, hidden_size as u32);
@@ -1387,8 +1938,11 @@ fn encode_moe_indirect_gemv_impl(
     push_u32(&mut exec_params, act_kind);
     push_f32(&mut exec_params, gate_sc);
     push_f32(&mut exec_params, up_sc);
-    push_u32(&mut exec_params, 0);
-    push_u32(&mut exec_params, 0);
+    push_u32(
+        &mut exec_params,
+        if piggyback_shared { top_k as u32 } else { 0 },
+    );
+    push_u32(&mut exec_params, pad1_flags);
 
     match w13 {
         MoeW13Weights::Interleaved(MoeExpertWeights::Affine {
@@ -1399,18 +1953,18 @@ fn encode_moe_indirect_gemv_impl(
         }) => {
             let kname = if num_tokens == 1 {
                 match bits {
-                    4 => "moe_gemv_w13_situ_q4_m1",
-                    5 => "moe_gemv_w13_situ_q5_m1",
-                    6 => "moe_gemv_w13_situ_q6_m1",
-                    8 => "moe_gemv_w13_situ_q8_m1",
+                    4 => "moe_gemv_w13_situ_q4_r1",
+                    5 => "moe_gemv_w13_situ_q5_r1",
+                    6 => "moe_gemv_w13_situ_q6_r1",
+                    8 => "moe_gemv_w13_situ_q8_r1",
                     _ => return Err(GpuError::Encode("invalid w13 bits".into())),
                 }
-            } else if num_tokens <= 8 || chunk_m8 {
+            } else if num_tokens <= 8 || chunk_r8 {
                 match bits {
-                    4 => "moe_gemv_w13_situ_q4_m8",
-                    5 => "moe_gemv_w13_situ_q5_m8",
-                    6 => "moe_gemv_w13_situ_q6_m8",
-                    8 => "moe_gemv_w13_situ_q8_m8",
+                    4 => "moe_gemv_w13_situ_q4_r8",
+                    5 => "moe_gemv_w13_situ_q5_r8",
+                    6 => "moe_gemv_w13_situ_q6_r8",
+                    8 => "moe_gemv_w13_situ_q8_r8",
                     _ => return Err(GpuError::Encode("invalid w13 bits".into())),
                 }
             } else {
@@ -1475,18 +2029,20 @@ fn encode_moe_indirect_gemv_impl(
         } => {
             let kname = if num_tokens == 1 {
                 match bits {
-                    4 => "moe_gemv_split_gate_up_situ_q4_m1",
-                    5 => "moe_gemv_split_gate_up_situ_q5_m1",
-                    6 => "moe_gemv_split_gate_up_situ_q6_m1",
-                    8 => "moe_gemv_split_gate_up_situ_q8_m1",
+                    4 if w13_use_split_q4_p4_r1 => MOE_GEMV_SPLIT_Q4_P4_R1_KERNEL,
+                    4 => "moe_gemv_split_gate_up_situ_q4_r1",
+                    5 => "moe_gemv_split_gate_up_situ_q5_r1",
+                    6 => "moe_gemv_split_gate_up_situ_q6_r1",
+                    8 => "moe_gemv_split_gate_up_situ_q8_r1",
                     _ => return Err(GpuError::Encode("invalid w13 bits".into())),
                 }
-            } else if num_tokens <= 8 || chunk_m8 {
+            } else if num_tokens <= 8 || chunk_r8 {
                 match bits {
-                    4 => "moe_gemv_split_gate_up_situ_q4_m8",
-                    5 => "moe_gemv_split_gate_up_situ_q5_m8",
-                    6 => "moe_gemv_split_gate_up_situ_q6_m8",
-                    8 => "moe_gemv_split_gate_up_situ_q8_m8",
+                    4 if w13_use_split_q4_p4_r8 => MOE_GEMV_SPLIT_Q4_P4_R8_KERNEL,
+                    4 => "moe_gemv_split_gate_up_situ_q4_r8",
+                    5 => "moe_gemv_split_gate_up_situ_q5_r8",
+                    6 => "moe_gemv_split_gate_up_situ_q6_r8",
+                    8 => "moe_gemv_split_gate_up_situ_q8_r8",
                     _ => return Err(GpuError::Encode("invalid w13 bits".into())),
                 }
             } else {
@@ -1511,7 +2067,28 @@ fn encode_moe_indirect_gemv_impl(
             encoder.bind(9, &ws.grouped_tokens);
             encoder.bind(10, &ws.inter_buf);
             encoder.set_bytes(11, &exec_params);
-            encoder.dispatch_threadgroups_indirect(kname, &ws.indirect_args, 0, 128)?;
+            if let Some(shared) = shared_q4 {
+                encoder.bind(12, shared.gate_packed);
+                encoder.bind(13, shared.gate_scales);
+                encoder.bind(14, shared.gate_biases);
+                encoder.bind(15, shared.up_packed);
+                encoder.bind(16, shared.up_scales);
+                encoder.bind(17, shared.up_biases);
+                let hw_gx = intermediate_size.div_ceil(16);
+                let (shared_kname, shared_gx) = if hw_gx * (top_k + 1) >= 128
+                    && encoder
+                        .device
+                        .pipelines
+                        .contains_key(MOE_GEMV_SPLIT_Q4_HW_P4_SHARED_R1_KERNEL)
+                {
+                    (MOE_GEMV_SPLIT_Q4_HW_P4_SHARED_R1_KERNEL, hw_gx)
+                } else {
+                    (MOE_GEMV_SPLIT_Q4_P4_SHARED_R1_KERNEL, w13_gx)
+                };
+                encoder.dispatch_threadgroups(shared_kname, shared_gx, top_k + 1, 128)?;
+            } else {
+                encoder.dispatch_threadgroups_indirect(kname, &ws.indirect_args, 0, 128)?;
+            }
         }
         MoeW13Weights::SplitBf16 { gate, up } => {
             encoder.bind(0, x);
@@ -1554,24 +2131,28 @@ fn encode_moe_indirect_gemv_impl(
             scales,
             biases,
         } => {
-            let kname = if w2_aligned {
+            let kname = if use_q4_w2_qw_p4_r1 {
+                MOE_GEMV_W2_Q4_QW_P4_BF16_R1_KERNEL
+            } else if use_q4_w2_qw_p4_r8 {
+                MOE_GEMV_W2_Q4_QW_P4_BF16_R8_KERNEL
+            } else if w2_aligned {
                 if num_tokens == 1 {
                     match bits {
                         4 if both_q4_fast => MOE_GEMV_W2_Q4_HW2_BF16_R1_KERNEL,
-                        4 => "moe_gemv_w2_q4_m1",
-                        5 => "moe_gemv_w2_q5_m1",
-                        6 => "moe_gemv_w2_q6_m1",
-                        8 => "moe_gemv_w2_q8_m1",
+                        4 => "moe_gemv_w2_q4_r1",
+                        5 => "moe_gemv_w2_q5_r1",
+                        6 => "moe_gemv_w2_q6_r1",
+                        8 => "moe_gemv_w2_q8_r1",
                         _ => return Err(GpuError::Encode("invalid w2 bits".into())),
                     }
-                } else if num_tokens <= 8 || chunk_m8 {
+                } else if num_tokens <= 8 || chunk_r8 {
                     match bits {
                         4 if use_q4_w2_qw_r8 => MOE_GEMV_W2_Q4_QW_BF16_R8_KERNEL,
                         4 if both_q4_fast => MOE_GEMV_W2_Q4_HW2_BF16_R8_KERNEL,
-                        4 => "moe_gemv_w2_q4_m8",
-                        5 => "moe_gemv_w2_q5_m8",
-                        6 => "moe_gemv_w2_q6_m8",
-                        8 => "moe_gemv_w2_q8_m8",
+                        4 => "moe_gemv_w2_q4_r8",
+                        5 => "moe_gemv_w2_q5_r8",
+                        6 => "moe_gemv_w2_q6_r8",
+                        8 => "moe_gemv_w2_q8_r8",
                         _ => return Err(GpuError::Encode("invalid w2 bits".into())),
                     }
                 } else {
@@ -1587,19 +2168,19 @@ fn encode_moe_indirect_gemv_impl(
             } else if num_tokens == 1 {
                 match bits {
                     4 if both_q4_fast => MOE_GEMV_W2_U8_Q4_HW2_BF16_R1_KERNEL,
-                    4 => "moe_gemv_w2_u8_q4_m1",
-                    5 => "moe_gemv_w2_u8_q5_m1",
-                    6 => "moe_gemv_w2_u8_q6_m1",
-                    8 => "moe_gemv_w2_u8_q8_m1",
+                    4 => "moe_gemv_w2_u8_q4_r1",
+                    5 => "moe_gemv_w2_u8_q5_r1",
+                    6 => "moe_gemv_w2_u8_q6_r1",
+                    8 => "moe_gemv_w2_u8_q8_r1",
                     _ => return Err(GpuError::Encode("invalid w2 bits".into())),
                 }
-            } else if num_tokens <= 8 || chunk_m8 {
+            } else if num_tokens <= 8 || chunk_r8 {
                 match bits {
                     4 if both_q4_fast => MOE_GEMV_W2_U8_Q4_HW2_BF16_R8_KERNEL,
-                    4 => "moe_gemv_w2_u8_q4_m8",
-                    5 => "moe_gemv_w2_u8_q5_m8",
-                    6 => "moe_gemv_w2_u8_q6_m8",
-                    8 => "moe_gemv_w2_u8_q8_m8",
+                    4 => "moe_gemv_w2_u8_q4_r8",
+                    5 => "moe_gemv_w2_u8_q5_r8",
+                    6 => "moe_gemv_w2_u8_q6_r8",
+                    8 => "moe_gemv_w2_u8_q8_r8",
                     _ => return Err(GpuError::Encode("invalid w2 bits".into())),
                 }
             } else {
@@ -1621,7 +2202,19 @@ fn encode_moe_indirect_gemv_impl(
             encoder.bind(6, &ws.grouped_weights);
             encoder.bind(7, &ws.expert_y);
             encoder.set_bytes(8, &exec_params);
-            encoder.dispatch_threadgroups_indirect(kname, &ws.indirect_args, 12, 128)?;
+            if let Some(shared) = shared_q4 {
+                encoder.bind(9, shared.down_packed);
+                encoder.bind(10, shared.down_scales);
+                encoder.bind(11, shared.down_biases);
+                encoder.dispatch_threadgroups(
+                    MOE_GEMV_W2_Q4_QW_P4_SHARED_BF16_R1_KERNEL,
+                    w2_gx,
+                    top_k + 1,
+                    128,
+                )?;
+            } else {
+                encoder.dispatch_threadgroups_indirect(kname, &ws.indirect_args, 12, 128)?;
+            }
         }
         MoeExpertWeights::Bf16 { weight } => {
             let kname = if w2_aligned {
@@ -1655,15 +2248,19 @@ fn encode_moe_indirect_gemv_impl(
         }
     }
 
-    encode_moe_combine_epilogue(
-        encoder,
-        ws,
-        num_tokens,
-        hidden_size,
-        top_k,
-        both_q4_fast,
-        epilogue,
-    )
+    if let Some(ep) = epilogue {
+        encode_moe_combine_epilogue(
+            encoder,
+            ws,
+            num_tokens,
+            hidden_size,
+            if piggyback_shared { top_k + 1 } else { top_k },
+            both_q4_fast,
+            ep,
+        )
+    } else {
+        Ok(())
+    }
 }
 
 /// Encode universal 3-Bucket (`{64, 32, 16}`) `simdgroup_half8x8` Grouped MoE GEMM with `epilogue`.
@@ -2321,6 +2918,59 @@ pub fn encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_epilogue(
         activation,
         epilogue,
         None,
+        false,
+    )
+}
+
+/// Additive `only_m16` (`SK4_M16` + indexed `x_pre_half`, zero gather) TensorOps
+/// grouped MoE GEMM for ultra-sparse (`num_experts >= 128`) multi-lane verify
+/// up to `num_tokens <= 63` (`cnt[e] < 64` strict invariant).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_epilogue(
+    encoder: &Encoder<'_>,
+    logits: &Buffer,
+    bias: Option<&Buffer>,
+    scoring: super::loop_ops::MoeScoringKind,
+    route_scale: f32,
+    norm_topk_prob: bool,
+    x: &Buffer,
+    x_pre_half: Option<&Buffer>,
+    w13: MoeW13Weights<'_>,
+    w2: MoeExpertWeights<'_>,
+    ws: &MoeGroupedWorkspace,
+    scratch: &MoeTensorPrefillScratch,
+    num_tokens: usize,
+    num_experts: usize,
+    top_k: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    activation: MoeActivationKind,
+    epilogue: MoeCombineEpilogue<'_>,
+) -> Result<(), GpuError> {
+    encode_moe_bucketed_gemm_tensor_inner_with_router(
+        encoder,
+        Some(FusedMoeRouterLaunch {
+            logits,
+            bias,
+            scoring,
+            route_scale,
+            norm_topk_prob,
+        }),
+        x,
+        x_pre_half,
+        w13,
+        w2,
+        ws,
+        scratch,
+        num_tokens,
+        num_experts,
+        top_k,
+        hidden_size,
+        intermediate_size,
+        activation,
+        epilogue,
+        None,
+        true,
     )
 }
 
@@ -2359,6 +3009,7 @@ fn encode_moe_bucketed_gemm_tensor_inner(
         activation,
         epilogue,
         m128_cut_override,
+        false,
     )
 }
 
@@ -2380,6 +3031,7 @@ fn encode_moe_bucketed_gemm_tensor_inner_with_router(
     activation: MoeActivationKind,
     epilogue: MoeCombineEpilogue<'_>,
     m128_cut_override: Option<u32>,
+    allow_only_m16_up_to_63: bool,
 ) -> Result<(), GpuError> {
     if num_tokens == 0 || num_tokens > ws.max_tokens() {
         return Err(GpuError::Encode(format!(
@@ -2425,7 +3077,15 @@ fn encode_moe_bucketed_gemm_tensor_inner_with_router(
     let (act_kind, gate_sc, up_sc) = activation_raw(activation)?;
     let both_q4 = w13.is_q4() && matches!(w2, MoeExpertWeights::Affine { bits: 4, .. });
     let w2_aligned = w2_is_aligned(w2);
-    let default_m128_cut = if num_tokens >= 700 {
+    let w13_gx = (2 * intermediate_size).div_ceil(64);
+    let w2_gx = hidden_size.div_ceil(64);
+    // When `w13_gx <= 16` (`intermediate_size <= 512`, so 1 expert launches `<= 16` TGs `< 40` GPU cores)
+    // and average tokens/expert `< 24`, only 1..3 router-sink experts exceed 64 rows, starving the GPU
+    // in a 16..48-TG `BM = 128` runt wave; splitting those sink experts into `BM = 64` tiles doubles M-tile
+    // parallelism and merges them into the saturated `m64` dispatch.
+    let default_m128_cut = if w13_gx <= 16 && total_assign < num_experts.saturating_mul(24) {
+        u32::MAX
+    } else if num_tokens >= 700 {
         88
     } else {
         MOE_Q4_FP16_M128_CUTOFF
@@ -2435,11 +3095,17 @@ fn encode_moe_bucketed_gemm_tensor_inner_with_router(
     } else {
         u32::MAX
     };
-    let m64_cut = MOE_TENSOR_M64_CUTOFF;
+    let max_only_m16_tokens = if allow_only_m16_up_to_63 { 63 } else { 32 };
+    let max_m16_tiles_needed = num_experts + total_assign.div_ceil(16) + 1;
     let only_m16 = both_q4
-        && num_tokens <= 32
+        && num_tokens <= max_only_m16_tokens
         && num_experts <= MAX_MOE_EXPERTS
-        && ws.tiles_16.len() >= (2 * num_experts + 1) * 16;
+        && ws.tiles_16.len() >= max_m16_tiles_needed * 16;
+    let m64_cut = if only_m16 && num_tokens > 32 {
+        64u32
+    } else {
+        MOE_TENSOR_M64_CUTOFF
+    };
     let use_sk4_m16 =
         both_q4
             && match w13 {
@@ -2481,8 +3147,6 @@ fn encode_moe_bucketed_gemm_tensor_inner_with_router(
             };
     let pad0_flags =
         u32::from(both_q4) | (u32::from(only_m16) << 1) | (u32::from(use_sk4_m16) << 2);
-    let w13_gx = (2 * intermediate_size).div_ceil(64);
-    let w2_gx = hidden_size.div_ceil(64);
 
     let mut plan_params = Vec::with_capacity(48);
     push_u32(&mut plan_params, num_tokens as u32);
@@ -2532,7 +3196,8 @@ fn encode_moe_bucketed_gemm_tensor_inner_with_router(
             None => (router.logits, 0u32),
         };
         let (fused_k, fused_threads) = moe_route_plan_4b_small_kernel(num_experts);
-        if total_assign <= 512 && encoder.device.pipelines.contains_key(fused_k) {
+        if num_tokens <= 16 && total_assign <= 512 && encoder.device.pipelines.contains_key(fused_k)
+        {
             let mut rp = Vec::with_capacity(64);
             push_u32(&mut rp, num_tokens as u32);
             push_u32(&mut rp, num_experts as u32);
@@ -2680,19 +3345,38 @@ fn encode_moe_bucketed_gemm_tensor_inner_with_router(
             MOE_W13_Q4_IDX_TENSOR_M16_KERNEL,
         ),
     };
+    let mut effective_x_pre_half = x_pre_half;
+    if allow_only_m16_up_to_63
+        && effective_x_pre_half.is_none()
+        && both_q4
+        && !can_have_m64
+        && encoder.device.pipelines.contains_key("moe_f32_to_f16_sat")
+        && encoder.device.pipelines.contains_key(idx_m32_kernel)
+        && encoder.device.pipelines.contains_key(idx_m16_kernel)
+    {
+        let need_xh = checked_f16_bytes(num_tokens, hidden_size, "MoE ws.x_half")?;
+        if ws.x_half.len() >= need_xh {
+            let x_elems = num_tokens * hidden_size;
+            encoder.bind(0, x);
+            encoder.bind(1, &ws.x_half);
+            encoder.set_u32(2, x_elems as u32);
+            encoder.dispatch_1d("moe_f32_to_f16_sat", x_elems.div_ceil(4))?;
+            effective_x_pre_half = Some(&ws.x_half);
+        }
+    }
     let use_indexed_w13_q4 = both_q4
         && !can_have_m64
-        && x_pre_half.is_some()
+        && effective_x_pre_half.is_some()
         && encoder.device.pipelines.contains_key(idx_m32_kernel)
         && encoder.device.pipelines.contains_key(idx_m16_kernel);
     if use_indexed_w13_q4 {
-        let xh = x_pre_half.expect("checked Some above");
+        let xh = effective_x_pre_half.expect("checked Some above");
         check_buf_bytes(
             xh,
             checked_f16_bytes(num_tokens, hidden_size, "MoE tensor GEMM x_pre_half")?,
             "MoE tensor GEMM x_pre_half",
         )?;
-    } else if let Some(xh) = x_pre_half.filter(|_| {
+    } else if let Some(xh) = effective_x_pre_half.filter(|_| {
         encoder
             .device
             .pipelines
@@ -2755,7 +3439,7 @@ fn encode_moe_bucketed_gemm_tensor_inner_with_router(
             biases,
         }) => {
             if use_indexed_w13_q4 {
-                let xh = x_pre_half.expect("checked Some above");
+                let xh = effective_x_pre_half.expect("checked Some above");
                 let idx_m16 = if use_sk4_m16 {
                     super::relpos_attention_split::MOE_W13_Q4_IDX_TENSOR_SK4_M16_KERNEL
                 } else {
@@ -2883,7 +3567,7 @@ fn encode_moe_bucketed_gemm_tensor_inner_with_router(
             up_biases,
         } => {
             if use_indexed_w13_q4 {
-                let xh = x_pre_half.expect("checked Some above");
+                let xh = effective_x_pre_half.expect("checked Some above");
                 let idx_m16 = if use_sk4_m16 {
                     MOE_SPLIT_Q4_IDX_TENSOR_SK4_M16_KERNEL
                 } else {
@@ -3672,25 +4356,25 @@ pub fn encode_moe_indirect_gemv_wave(
 
     let active_cap =
         (ws.active_experts.len() / 4).min((ws.expert_offsets.len() / 4).saturating_sub(1));
-    let chunk_m8 = num_tokens > 8
+    let chunk_r8 = num_tokens > 8
         && !encoder.device.supports_moe_tensor_gemm()
         && num_tokens.saturating_mul(top_k) <= active_cap
         && matches!(w13, MoeExpertWeights::Affine { .. })
         && matches!(w2, MoeExpertWeights::Affine { .. });
-    let max_tile_tokens: u32 = if chunk_m8 { 8 } else { 0 };
-    let w13_use_m1 = num_tokens == 1 && matches!(w13, MoeExpertWeights::Affine { .. });
-    let w13_use_c2_r16 = both_q4_fast && num_tokens > 8 && !chunk_m8;
+    let max_tile_tokens: u32 = if chunk_r8 { 8 } else { 0 };
+    let w13_use_r1 = num_tokens == 1 && matches!(w13, MoeExpertWeights::Affine { .. });
+    let w13_use_c2_r16 = both_q4_fast && num_tokens > 8 && !chunk_r8;
     let use_q4_w2_qw_r8 = should_use_q4_w2_qw_r8(encoder, both_q4_fast, num_tokens);
-    let w2_use_m1 =
+    let w2_use_r1 =
         !both_q4_fast && num_tokens == 1 && matches!(w2, MoeExpertWeights::Affine { .. });
-    let w13_gx = if w13_use_c2_r16 || w13_use_m1 {
+    let w13_gx = if w13_use_c2_r16 || w13_use_r1 {
         intermediate_size.div_ceil(8)
     } else {
         intermediate_size.div_ceil(4)
     };
     let w2_gx = if both_q4_fast {
         hidden_size.div_ceil(16)
-    } else if w2_use_m1 {
+    } else if w2_use_r1 {
         hidden_size.div_ceil(8)
     } else {
         hidden_size.div_ceil(4)
@@ -3737,18 +4421,18 @@ pub fn encode_moe_indirect_gemv_wave(
         } => {
             let kname = if num_tokens == 1 {
                 match bits {
-                    4 => "moe_gemv_w13_situ_q4_m1",
-                    5 => "moe_gemv_w13_situ_q5_m1",
-                    6 => "moe_gemv_w13_situ_q6_m1",
-                    8 => "moe_gemv_w13_situ_q8_m1",
+                    4 => "moe_gemv_w13_situ_q4_r1",
+                    5 => "moe_gemv_w13_situ_q5_r1",
+                    6 => "moe_gemv_w13_situ_q6_r1",
+                    8 => "moe_gemv_w13_situ_q8_r1",
                     _ => return Err(GpuError::Encode("invalid w13 bits".into())),
                 }
-            } else if num_tokens <= 8 || chunk_m8 {
+            } else if num_tokens <= 8 || chunk_r8 {
                 match bits {
-                    4 => "moe_gemv_w13_situ_q4_m8",
-                    5 => "moe_gemv_w13_situ_q5_m8",
-                    6 => "moe_gemv_w13_situ_q6_m8",
-                    8 => "moe_gemv_w13_situ_q8_m8",
+                    4 => "moe_gemv_w13_situ_q4_r8",
+                    5 => "moe_gemv_w13_situ_q5_r8",
+                    6 => "moe_gemv_w13_situ_q6_r8",
+                    8 => "moe_gemv_w13_situ_q8_r8",
                     _ => return Err(GpuError::Encode("invalid w13 bits".into())),
                 }
             } else {
@@ -3814,20 +4498,20 @@ pub fn encode_moe_indirect_gemv_wave(
             let kname = if num_tokens == 1 {
                 match bits {
                     4 if both_q4_fast => MOE_GEMV_W2_Q4_HW2_BF16_R1_KERNEL,
-                    4 => "moe_gemv_w2_q4_m1",
-                    5 => "moe_gemv_w2_q5_m1",
-                    6 => "moe_gemv_w2_q6_m1",
-                    8 => "moe_gemv_w2_q8_m1",
+                    4 => "moe_gemv_w2_q4_r1",
+                    5 => "moe_gemv_w2_q5_r1",
+                    6 => "moe_gemv_w2_q6_r1",
+                    8 => "moe_gemv_w2_q8_r1",
                     _ => return Err(GpuError::Encode("invalid w2 bits".into())),
                 }
-            } else if num_tokens <= 8 || chunk_m8 {
+            } else if num_tokens <= 8 || chunk_r8 {
                 match bits {
                     4 if use_q4_w2_qw_r8 => MOE_GEMV_W2_Q4_QW_BF16_R8_KERNEL,
                     4 if both_q4_fast => MOE_GEMV_W2_Q4_HW2_BF16_R8_KERNEL,
-                    4 => "moe_gemv_w2_q4_m8",
-                    5 => "moe_gemv_w2_q5_m8",
-                    6 => "moe_gemv_w2_q6_m8",
-                    8 => "moe_gemv_w2_q8_m8",
+                    4 => "moe_gemv_w2_q4_r8",
+                    5 => "moe_gemv_w2_q5_r8",
+                    6 => "moe_gemv_w2_q6_r8",
+                    8 => "moe_gemv_w2_q8_r8",
                     _ => return Err(GpuError::Encode("invalid w2 bits".into())),
                 }
             } else {
@@ -6637,6 +7321,16 @@ pub fn encode_q8_matmul_tensor_f16_fast(
             .pipelines
             .contains_key(Q8_MATMUL_SG_TENSOR_SK4_M16_KERNEL)
     {
+        super::check_q8_tensor_buffers(
+            "q8_matmul_sg_tensor_sk4_m16",
+            shape,
+            16,
+            x_half,
+            packed,
+            scales,
+            biases,
+            out,
+        )?;
         encoder.bind(0, x_half);
         encoder.bind(1, packed);
         encoder.bind(2, scales);
@@ -6656,6 +7350,16 @@ pub fn encode_q8_matmul_tensor_f16_fast(
             .pipelines
             .contains_key(Q8_MATMUL_SG_TENSOR_M32_KERNEL)
     {
+        super::check_q8_tensor_buffers(
+            "q8_matmul_sg_tensor_m32",
+            shape,
+            32,
+            x_half,
+            packed,
+            scales,
+            biases,
+            out,
+        )?;
         let threads = if shape.rows <= 16 { 64 } else { 128 };
         encoder.bind(0, x_half);
         encoder.bind(1, packed);
@@ -10407,13 +11111,22 @@ mod tests {
                 let ref_v = out_ref.read_f32().unwrap();
                 let d_al = max_abs_diff(&out_al.read_f32().unwrap(), &ref_v);
                 let d_un = max_abs_diff(&out_un.read_f32().unwrap(), &ref_v);
+                // `Q4G64` (`both_q4_fast`) stages per-expert `w2` outputs in BF16 and
+                // unpacks `w13_split_al` via `half2` (`moeg_q4_dot8_h2`), so a 1-ULP
+                // FP32 tie crossing shifts one BF16 mantissa bit (`2^-10 = 9.765625e-4`);
+                // all other formats accumulate and combine in FP32 (`<= 1e-4`).
+                let gemv_tol = if matches!(kind, CaseKind::Affine(4)) {
+                    1.5e-3
+                } else {
+                    TOLERANCE_ABS
+                };
                 assert!(
-                    d_al <= TOLERANCE_ABS,
-                    "{label} GEMV M={tokens} split-aligned diff={d_al} > {TOLERANCE_ABS}"
+                    d_al <= gemv_tol,
+                    "{label} GEMV M={tokens} split-aligned diff={d_al} > {gemv_tol}"
                 );
                 assert!(
-                    d_un <= TOLERANCE_ABS,
-                    "{label} GEMV M={tokens} split-unaligned diff={d_un} > {TOLERANCE_ABS}"
+                    d_un <= gemv_tol,
+                    "{label} GEMV M={tokens} split-unaligned diff={d_un} > {gemv_tol}"
                 );
             }
 
@@ -11351,6 +12064,331 @@ mod tests {
                     .is_err());
                     let _ = enc_bad.finish();
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn moe_p4_split_shared_piggyback_and_combine_add_rmsnorm_match_cpu_reference() {
+        let mut kernels: Vec<&'static str> = required_loop_ops_kernels();
+        kernels.extend_from_slice(crate::metallib::MOE_SPLIT_GROUPED_KERNELS);
+        kernels.sort_unstable();
+        kernels.dedup();
+        let Ok(device) = Device::open(&kernels) else {
+            return;
+        };
+
+        fn bf16_to_f32(u: u16) -> f32 {
+            f32::from_bits((u as u32) << 16)
+        }
+        fn make_q4_bufs_with_pad4(
+            device: &Device,
+            rows: usize,
+            in_f: usize,
+            seed: usize,
+        ) -> (Buffer, Buffer, Buffer, Buffer, Buffer, Buffer, Vec<f32>) {
+            let groups = in_f / 64;
+            let words_per_row = in_f / 8;
+            let mut packed = vec![0u32; 1]; // 4-byte prefix forces GPU address % 16 == 4
+            packed.reserve(rows * words_per_row);
+            let mut scales = vec![0u16; 1]; // 2-byte prefix forces GPU address % 16 == 2
+            scales.reserve(rows * groups);
+            let mut biases = vec![0u16; 1];
+            biases.reserve(rows * groups);
+            let mut dequant = vec![0.0f32; rows * in_f];
+            for r in 0..rows {
+                for g in 0..groups {
+                    let sb =
+                        f32_to_bf16_bits(0.04 + (((r * 13 + g * 7 + seed) % 17) as f32) * 0.004);
+                    let bb =
+                        f32_to_bf16_bits(-0.32 + (((r * 11 + g * 5 + seed) % 15) as f32) * 0.035);
+                    scales.push(sb);
+                    biases.push(bb);
+                    let s = bf16_to_f32(sb);
+                    let b = bf16_to_f32(bb);
+                    for w in 0..8 {
+                        let mut word = 0u32;
+                        for n in 0..8 {
+                            let col = g * 64 + w * 8 + n;
+                            let q = ((r * 29 + col * 19 + seed * 7) % 16) as u32;
+                            word |= q << (n * 4);
+                            dequant[r * in_f + col] = (q as f32) * s + b;
+                        }
+                        packed.push(word);
+                    }
+                }
+            }
+            let p_own = buf_u32(device, &packed);
+            let s_own = buf_u16(device, &scales);
+            let b_own = buf_u16(device, &biases);
+            let p_view = device
+                .buffer_view(&p_own, 4, rows * words_per_row * 4)
+                .unwrap();
+            let s_view = device.buffer_view(&s_own, 2, rows * groups * 2).unwrap();
+            let b_view = device.buffer_view(&b_own, 2, rows * groups * 2).unwrap();
+            (p_own, s_own, b_own, p_view, s_view, b_view, dequant)
+        }
+        fn dot_f64(a: &[f32], b: &[f32]) -> f32 {
+            a.iter()
+                .zip(b)
+                .map(|(&x, &y)| (x as f64) * (y as f64))
+                .sum::<f64>() as f32
+        }
+
+        let num_experts = 16usize;
+        let top_k = 8usize;
+        let hidden_size = 576usize; // exercises 512 + 64 tail in p4 kernels
+        let inter_size = 128usize;
+        let route_scale = 2.5f32;
+        let eps = 1.0e-5f32;
+
+        let (_gp_o, _gs_o, _gb_o, gp, gs, gb, g_dq) =
+            make_q4_bufs_with_pad4(&device, num_experts * inter_size, hidden_size, 1);
+        let (_up_o, _us_o, _ub_o, up, us, ub, u_dq) =
+            make_q4_bufs_with_pad4(&device, num_experts * inter_size, hidden_size, 2);
+        let (_dp_o, _ds_o, _db_o, dp, ds, db, d_dq) =
+            make_q4_bufs_with_pad4(&device, num_experts * hidden_size, inter_size, 3);
+        let (_sgp_o, _sgs_o, _sgb_o, sgp, sgs, sgb, sg_dq) =
+            make_q4_bufs_with_pad4(&device, inter_size, hidden_size, 4);
+        let (_sup_o, _sus_o, _sub_o, sup, sus, sub, su_dq) =
+            make_q4_bufs_with_pad4(&device, inter_size, hidden_size, 5);
+        let (_sdp_o, _sds_o, _sdb_o, sdp, sds, sdb, sd_dq) =
+            make_q4_bufs_with_pad4(&device, hidden_size, inter_size, 6);
+
+        let w13 = MoeW13Weights::SplitAffine {
+            bits: 4,
+            gate_packed: &gp,
+            gate_scales: &gs,
+            gate_biases: &gb,
+            up_packed: &up,
+            up_scales: &us,
+            up_biases: &ub,
+        };
+        let w2 = MoeExpertWeights::Affine {
+            bits: 4,
+            packed: &dp,
+            scales: &ds,
+            biases: &db,
+        };
+        let shared = MoeSharedQ4Weights {
+            gate_packed: &sgp,
+            gate_scales: &sgs,
+            gate_biases: &sgb,
+            up_packed: &sup,
+            up_scales: &sus,
+            up_biases: &sub,
+            down_packed: &sdp,
+            down_scales: &sds,
+            down_biases: &sdb,
+        };
+        let ws =
+            MoeGroupedWorkspace::allocate(&device, 8, num_experts, top_k, hidden_size, inter_size)
+                .unwrap();
+        let bias_host: Vec<f32> = (0..num_experts).map(|e| (e as f32) * 0.02 - 0.15).collect();
+        let bias_buf = buf_f32(&device, &bias_host);
+        let norm_w_host: Vec<f32> = (0..hidden_size)
+            .map(|i| 0.8 + ((i * 7) % 19) as f32 * 0.02)
+            .collect();
+        let norm_w_buf = buf_f32(&device, &norm_w_host);
+
+        for &num_tokens in &[1usize, 4usize] {
+            let x_host: Vec<f32> = (0..num_tokens * hidden_size)
+                .map(|i| (((i * 23 + 3) % 79) as f32) * 0.02 - 0.78)
+                .collect();
+            let logits_host: Vec<f32> = (0..num_tokens * num_experts)
+                .map(|i| (((i * 37 + 11) % 67) as f32) * 0.05 - 1.6)
+                .collect();
+            let res_init: Vec<f32> = (0..num_tokens * hidden_size)
+                .map(|i| (((i * 17 + 5) % 53) as f32) * 0.03 - 0.75)
+                .collect();
+
+            let x_buf = buf_f32(&device, &x_host);
+            let logits_buf = buf_f32(&device, &logits_host);
+            let res_add_buf = buf_f32(&device, &res_init);
+            let res_norm_buf = buf_f32(&device, &res_init);
+            let norm_out_buf = device.buffer(num_tokens * hidden_size * 4).unwrap();
+
+            // CPU reference for routed experts + optional shared expert.
+            let mut ref_routed = res_init.clone();
+            let mut ref_with_shared = res_init.clone();
+            for t in 0..num_tokens {
+                let x_row = &x_host[t * hidden_size..(t + 1) * hidden_size];
+                let mut scores: Vec<(usize, f32, f32)> = (0..num_experts)
+                    .map(|e| {
+                        let z = logits_host[t * num_experts + e];
+                        let p = 1.0f32 / (1.0f32 + (-z).exp());
+                        (e, p + bias_host[e], p)
+                    })
+                    .collect();
+                scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let chosen = &scores[..top_k];
+                let wsum: f32 = chosen.iter().map(|c| c.2).sum();
+                let mut tok_sum = vec![0.0f32; hidden_size];
+                for &(eid, _, prob) in chosen {
+                    let wt = prob * route_scale / wsum.max(1.0e-20);
+                    let mut inter = vec![0.0f32; inter_size];
+                    for i in 0..inter_size {
+                        let g_row = &g_dq[(eid * inter_size + i) * hidden_size..][..hidden_size];
+                        let u_row = &u_dq[(eid * inter_size + i) * hidden_size..][..hidden_size];
+                        let g = dot_f64(x_row, g_row);
+                        let u = dot_f64(x_row, u_row);
+                        inter[i] = (g / (1.0 + (-g).exp())) * u;
+                    }
+                    for h in 0..hidden_size {
+                        let d_row = &d_dq[(eid * hidden_size + h) * inter_size..][..inter_size];
+                        tok_sum[h] += dot_f64(&inter, d_row) * wt;
+                    }
+                }
+                for h in 0..hidden_size {
+                    ref_routed[t * hidden_size + h] += tok_sum[h];
+                    ref_with_shared[t * hidden_size + h] += tok_sum[h];
+                }
+                if num_tokens == 1 {
+                    let mut s_inter = vec![0.0f32; inter_size];
+                    for i in 0..inter_size {
+                        let g = dot_f64(x_row, &sg_dq[i * hidden_size..][..hidden_size]);
+                        let u = dot_f64(x_row, &su_dq[i * hidden_size..][..hidden_size]);
+                        s_inter[i] = (g / (1.0 + (-g).exp())) * u;
+                    }
+                    for h in 0..hidden_size {
+                        ref_with_shared[h] +=
+                            dot_f64(&s_inter, &sd_dq[h * inter_size..][..inter_size]);
+                    }
+                }
+            }
+
+            // 1. Routed MoE (`p4_r1` for M=1, `p4_r8` for M=4) + ResidualAdd.
+            let enc = device.encode().unwrap();
+            encode_moe_route_and_indirect_gemv_w13_with_epilogue(
+                &enc,
+                &logits_buf,
+                Some(&bias_buf),
+                MoeScoringKind::Sigmoid,
+                route_scale,
+                true,
+                &x_buf,
+                w13,
+                w2,
+                &ws,
+                num_tokens,
+                num_experts,
+                top_k,
+                hidden_size,
+                inter_size,
+                MoeActivationKind::SwiGlu,
+                MoeCombineEpilogue::ResidualAdd(&res_add_buf),
+            )
+            .unwrap();
+            enc.finish().unwrap();
+            let got_add = res_add_buf.read_f32().unwrap();
+            let max_add_err = got_add
+                .iter()
+                .zip(&ref_routed)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_add_err < 0.08,
+                "moe p4 ResidualAdd mismatch (M={num_tokens}): max_err={max_add_err}"
+            );
+
+            // 2. For M=1, also verify piggybacked shared expert + ResidualAddRmsNorm.
+            if num_tokens == 1 {
+                let enc2 = device.encode().unwrap();
+                assert!(can_piggyback_moe_shared_q4_r1(
+                    &enc2,
+                    w13,
+                    w2,
+                    shared,
+                    &ws,
+                    num_experts,
+                    top_k,
+                    hidden_size,
+                    inter_size,
+                ));
+                encode_moe_route_and_indirect_gemv_w13_with_shared_and_epilogue(
+                    &enc2,
+                    &logits_buf,
+                    Some(&bias_buf),
+                    MoeScoringKind::Sigmoid,
+                    route_scale,
+                    true,
+                    &x_buf,
+                    w13,
+                    w2,
+                    shared,
+                    &ws,
+                    num_experts,
+                    top_k,
+                    hidden_size,
+                    inter_size,
+                    MoeActivationKind::SwiGlu,
+                    MoeCombineEpilogue::ResidualAddRmsNorm {
+                        residual: &res_norm_buf,
+                        weight: &norm_w_buf,
+                        norm_out: &norm_out_buf,
+                        eps,
+                    },
+                )
+                .unwrap();
+                enc2.finish().unwrap();
+
+                let got_res = res_norm_buf.read_f32().unwrap();
+                let got_norm = norm_out_buf.read_f32().unwrap();
+                let mean_sq: f64 = ref_with_shared
+                    .iter()
+                    .map(|&v| (v as f64) * (v as f64))
+                    .sum::<f64>()
+                    / (hidden_size as f64);
+                let inv_rms = 1.0f32 / ((mean_sq as f32) + eps).sqrt();
+                let max_res_err = got_res
+                    .iter()
+                    .zip(&ref_with_shared)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                let max_norm_err = got_norm
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &g)| (g - ref_with_shared[i] * inv_rms * norm_w_host[i]).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_res_err < 0.09,
+                    "moe p4 shared piggyback residual mismatch: max_err={max_res_err}"
+                );
+                assert!(
+                    max_norm_err < 0.03,
+                    "moe p4 shared piggyback rmsnorm mismatch: max_err={max_norm_err}"
+                );
+
+                // Negative control: invalid eps in ResidualAddRmsNorm must be rejected.
+                let enc_bad = device.encode().unwrap();
+                assert!(
+                    encode_moe_route_and_indirect_gemv_w13_with_shared_and_epilogue(
+                        &enc_bad,
+                        &logits_buf,
+                        Some(&bias_buf),
+                        MoeScoringKind::Sigmoid,
+                        route_scale,
+                        true,
+                        &x_buf,
+                        w13,
+                        w2,
+                        shared,
+                        &ws,
+                        num_experts,
+                        top_k,
+                        hidden_size,
+                        inter_size,
+                        MoeActivationKind::SwiGlu,
+                        MoeCombineEpilogue::ResidualAddRmsNorm {
+                            residual: &res_norm_buf,
+                            weight: &norm_w_buf,
+                            norm_out: &norm_out_buf,
+                            eps: -1.0,
+                        },
+                    )
+                    .is_err()
+                );
+                let _ = enc_bad.finish();
             }
         }
     }

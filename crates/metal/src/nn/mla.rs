@@ -282,9 +282,9 @@ impl MlaTreeSpec {
         let mut out = [0u8; 96];
         out[0..4].copy_from_slice(&(self.num_nodes as u32).to_le_bytes());
         out[16..24].copy_from_slice(&self.depth);
-        for t in 0..MAX_MLA_TREE_NODES {
+        for (t, ancestors) in self.ancestors.iter().enumerate() {
             let start = 24 + t * MAX_MLA_TREE_NODES;
-            out[start..start + MAX_MLA_TREE_NODES].copy_from_slice(&self.ancestors[t]);
+            out[start..start + MAX_MLA_TREE_NODES].copy_from_slice(ancestors);
         }
         out
     }

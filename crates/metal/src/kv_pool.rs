@@ -73,6 +73,12 @@ pub const PAGED_KV_KERNELS: &[&str] = &[
     "attention_multirow_paged_batch_tree_ds2_bf16",
     "attention_multirow_paged_batch_tree_ds2_int8",
     PAGED_MULTIROW_COMBINE_BATCH_KERNEL,
+    "attention_paged_batch_decode_fp32",
+    "attention_paged_batch_decode_bf16",
+    "attention_paged_batch_decode_int8",
+    "rope_qgate_kv_paged_batch_fp32",
+    "rope_qgate_kv_paged_batch_bf16",
+    "rope_qgate_kv_paged_batch_int8",
 ];
 
 /// Storage precision of the full-attention KV cache.
@@ -185,6 +191,24 @@ impl KvFormat {
             (Self::Fp32, _) => "attention_multirow_paged_batch_tree_ds2_fp32",
             (Self::Bf16, _) => "attention_multirow_paged_batch_tree_ds2_bf16",
             (Self::Int8, _) => "attention_multirow_paged_batch_tree_ds2_int8",
+        }
+    }
+
+    /// Kernel name for [`encode_attention_paged_batch_decode`].
+    pub const fn attention_batch_decode_kernel(self) -> &'static str {
+        match self {
+            Self::Fp32 => "attention_paged_batch_decode_fp32",
+            Self::Bf16 => "attention_paged_batch_decode_bf16",
+            Self::Int8 => "attention_paged_batch_decode_int8",
+        }
+    }
+
+    /// Kernel name for [`encode_rope_qgate_kv_paged_batch`].
+    pub const fn rope_qgate_kv_batch_kernel(self) -> &'static str {
+        match self {
+            Self::Fp32 => "rope_qgate_kv_paged_batch_fp32",
+            Self::Bf16 => "rope_qgate_kv_paged_batch_bf16",
+            Self::Int8 => "rope_qgate_kv_paged_batch_int8",
         }
     }
 }
@@ -1462,6 +1486,124 @@ pub fn encode_attention_multirow_paged_batch_tree(
     Ok(())
 }
 
+/// Launch parameters for [`encode_attention_paged_batch_decode`].
+#[derive(Debug, Clone, Copy)]
+pub struct PagedBatchDecodeConfig {
+    pub page_table_stride: usize,
+    pub num_lanes: usize,
+    pub qheads: usize,
+    pub scale: f32,
+}
+
+/// Encode fused Q/gate split + Q RoPE + paged K RoPE/write + paged V write
+/// across all `num_lanes` in one launch.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_rope_qgate_kv_paged_batch(
+    encoder: &Encoder<'_>,
+    layout: KvPoolLayout,
+    attn_layer: usize,
+    cfg: PagedBatchQkvConfig,
+    qg_in: &Buffer,
+    q_out: &Buffer,
+    gate_out: &Buffer,
+    k_in: &Buffer,
+    v_in: &Buffer,
+    pool: &Buffer,
+    page_tables: &Buffer,
+    lanes_buf: &Buffer,
+) -> Result<(), GpuError> {
+    if cfg.num_lanes == 0 || cfg.max_rows == 0 {
+        return Ok(());
+    }
+    let mut bytes = [0u8; 64];
+    bytes[0..8].copy_from_slice(&(layout.slot_bytes as u64).to_le_bytes());
+    bytes[8..12].copy_from_slice(&layout.k_offset(attn_layer).to_le_bytes());
+    bytes[12..16].copy_from_slice(&layout.k_scale_offset(attn_layer).to_le_bytes());
+    bytes[16..20].copy_from_slice(&layout.v_offset(attn_layer).to_le_bytes());
+    bytes[20..24].copy_from_slice(&layout.v_scale_offset(attn_layer).to_le_bytes());
+    bytes[24..28].copy_from_slice(&(layout.page_size as u32).to_le_bytes());
+    bytes[28..32].copy_from_slice(&(cfg.page_table_stride as u32).to_le_bytes());
+    bytes[32..36].copy_from_slice(&(cfg.num_lanes as u32).to_le_bytes());
+    bytes[36..40].copy_from_slice(&(cfg.max_rows as u32).to_le_bytes());
+    bytes[40..44].copy_from_slice(&(cfg.num_q_heads as u32).to_le_bytes());
+    bytes[44..48].copy_from_slice(&(layout.kv_heads as u32).to_le_bytes());
+    bytes[48..52].copy_from_slice(&(layout.head_dim as u32).to_le_bytes());
+    bytes[52..56].copy_from_slice(&(cfg.rotary_dim as u32).to_le_bytes());
+    bytes[56..60].copy_from_slice(&cfg.theta_base.to_le_bytes());
+    bytes[60..64].copy_from_slice(&0u32.to_le_bytes());
+
+    encoder.bind(0, qg_in);
+    encoder.bind(1, q_out);
+    encoder.bind(2, gate_out);
+    encoder.bind(3, k_in);
+    encoder.bind(4, v_in);
+    encoder.bind(5, pool);
+    encoder.bind(6, page_tables);
+    encoder.bind(7, lanes_buf);
+    encoder.set_bytes(8, &bytes);
+    encoder.dispatch_threadgroups2d(
+        layout.format.rope_qgate_kv_batch_kernel(),
+        cfg.num_lanes * cfg.max_rows,
+        cfg.num_q_heads + 2 * layout.kv_heads,
+        SIMDGROUP_WIDTH,
+        1,
+    )
+}
+
+/// Encode batched multi-lane single-token causal paged decode attention across
+/// all `num_lanes` in one launch, reusing the [`PagedBatchLaneDesc`] buffer
+/// populated for [`encode_rope_qkv_paged_batch_tree`] or [`encode_rope_qgate_kv_paged_batch`].
+/// When `gate` is `Some`, fuses `out *= sigmoid(gate)` before storing.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attention_paged_batch_decode(
+    encoder: &Encoder<'_>,
+    layout: KvPoolLayout,
+    attn_layer: usize,
+    cfg: PagedBatchDecodeConfig,
+    q: &Buffer,
+    pool: &Buffer,
+    page_tables: &Buffer,
+    out: &Buffer,
+    lanes_buf: &Buffer,
+    gate: Option<&Buffer>,
+) -> Result<(), GpuError> {
+    if cfg.num_lanes == 0 || cfg.qheads == 0 {
+        return Ok(());
+    }
+    let has_gate = u32::from(gate.is_some());
+    let gate_buf = gate.unwrap_or(q);
+    let mut bytes = [0u8; 64];
+    bytes[0..8].copy_from_slice(&(layout.slot_bytes as u64).to_le_bytes());
+    bytes[8..12].copy_from_slice(&layout.k_offset(attn_layer).to_le_bytes());
+    bytes[12..16].copy_from_slice(&layout.k_scale_offset(attn_layer).to_le_bytes());
+    bytes[16..20].copy_from_slice(&layout.v_offset(attn_layer).to_le_bytes());
+    bytes[20..24].copy_from_slice(&layout.v_scale_offset(attn_layer).to_le_bytes());
+    bytes[24..28].copy_from_slice(&(layout.page_size as u32).to_le_bytes());
+    bytes[28..32].copy_from_slice(&(cfg.page_table_stride as u32).to_le_bytes());
+    bytes[32..36].copy_from_slice(&(cfg.num_lanes as u32).to_le_bytes());
+    bytes[36..40].copy_from_slice(&(cfg.qheads as u32).to_le_bytes());
+    bytes[40..44].copy_from_slice(&(layout.kv_heads as u32).to_le_bytes());
+    bytes[44..48].copy_from_slice(&(layout.head_dim as u32).to_le_bytes());
+    bytes[48..52].copy_from_slice(&cfg.scale.to_le_bytes());
+    bytes[52..56].copy_from_slice(&has_gate.to_le_bytes());
+    bytes[56..60].copy_from_slice(&0u32.to_le_bytes());
+    bytes[60..64].copy_from_slice(&0u32.to_le_bytes());
+
+    encoder.bind(0, q);
+    encoder.bind(1, pool);
+    encoder.bind(2, page_tables);
+    encoder.bind(3, out);
+    encoder.bind(4, lanes_buf);
+    encoder.set_bytes(5, &bytes);
+    encoder.bind(6, gate_buf);
+    encoder.dispatch_threadgroups(
+        layout.format.attention_batch_decode_kernel(),
+        cfg.qheads,
+        cfg.num_lanes,
+        SIMDGROUP_WIDTH,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1549,5 +1691,300 @@ mod tests {
         drop(p1);
         assert_eq!(p0.as_bytes(), d0.as_slice());
         assert_eq!(p2.as_bytes(), d2.as_slice());
+    }
+
+    #[test]
+    fn rope_qgate_kv_and_attention_paged_batch_decode_match_cpu_reference() {
+        let Ok(device) = crate::nn::Device::open(PAGED_KV_KERNELS) else {
+            return;
+        };
+
+        fn apply_rope(v: &[f32], pos: usize, rotary_dim: usize, theta_base: f32) -> Vec<f32> {
+            let mut out = v.to_vec();
+            let half = rotary_dim / 2;
+            for i in 0..half {
+                let freq = (pos as f32) * theta_base.powf(-2.0 * (i as f32) / (rotary_dim as f32));
+                let (s, c) = freq.sin_cos();
+                let a = v[i];
+                let b = v[i + half];
+                out[i] = a * c - b * s;
+                out[i + half] = a * s + b * c;
+            }
+            out
+        }
+
+        let page_size = 4usize;
+        let qheads = 4usize;
+        let kv_heads = 2usize;
+        let theta_base = 10_000.0f32;
+
+        for &head_dim in &[64usize, 128usize, 256usize] {
+            for &format in &[KvFormat::Fp32, KvFormat::Bf16, KvFormat::Int8] {
+                let layout = KvPoolLayout::new(format, 1, page_size, kv_heads, head_dim).unwrap();
+                let pool = KvPagePool::new(&device, layout, 16).unwrap();
+
+                // Two lanes with heterogeneous lengths crossing page boundaries:
+                // lane 0 fills positions 0..7 (2 pages), lane 1 fills positions 0..5 (2 pages).
+                let lane_lens = [7usize, 5usize];
+                let num_lanes = lane_lens.len();
+                let pt_stride = 4usize;
+                let mut lane_pages: Vec<Vec<PhysicalPage>> = Vec::new();
+                let mut pt_host = vec![0u32; num_lanes * pt_stride];
+                for (l, &len) in lane_lens.iter().enumerate() {
+                    let npages = len.div_ceil(page_size);
+                    let mut pages = Vec::with_capacity(npages);
+                    for p in 0..npages {
+                        let pg = pool.allocate().unwrap();
+                        pt_host[l * pt_stride + p] = pg.slot_id();
+                        pages.push(pg);
+                    }
+                    lane_pages.push(pages);
+                }
+                let pt_bytes: Vec<u8> = pt_host.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let pt_buf = device.buffer_from_bytes(&pt_bytes).unwrap();
+
+                let mut k_hist: Vec<Vec<Vec<Vec<f32>>>> = vec![Vec::new(); num_lanes];
+                let mut v_hist: Vec<Vec<Vec<Vec<f32>>>> = vec![Vec::new(); num_lanes];
+                let mut last_q_ref = vec![0.0f32; num_lanes * qheads * head_dim];
+                let mut last_g_ref = vec![0.0f32; num_lanes * qheads * head_dim];
+
+                let mut qg_buf = device
+                    .buffer(num_lanes * qheads * head_dim * 2 * 4)
+                    .unwrap();
+                let mut q_buf = device.buffer(num_lanes * qheads * head_dim * 4).unwrap();
+                let mut g_buf = device.buffer(num_lanes * qheads * head_dim * 4).unwrap();
+                let mut k_buf = device.buffer(num_lanes * kv_heads * head_dim * 4).unwrap();
+                let mut v_buf = device.buffer(num_lanes * kv_heads * head_dim * 4).unwrap();
+                let out_gated = device.buffer(num_lanes * qheads * head_dim * 4).unwrap();
+                let out_plain = device.buffer(num_lanes * qheads * head_dim * 4).unwrap();
+                let mut lanes_buf = device
+                    .buffer(num_lanes * PagedBatchLaneDesc::BYTES)
+                    .unwrap();
+
+                let max_steps = *lane_lens.iter().max().unwrap();
+                for step in 0..max_steps {
+                    let mut qg_host = vec![0.0f32; num_lanes * qheads * head_dim * 2];
+                    let mut k_host = vec![0.0f32; num_lanes * kv_heads * head_dim];
+                    let mut v_host = vec![0.0f32; num_lanes * kv_heads * head_dim];
+                    let mut desc_words = Vec::with_capacity(num_lanes * PagedBatchLaneDesc::WORDS);
+
+                    for (l, &len) in lane_lens.iter().enumerate() {
+                        let active = step < len;
+                        PagedBatchLaneDesc {
+                            row_offset: l as u32,
+                            rows: u32::from(active),
+                            token_base: step as u32,
+                            rotary_angle: step as u32,
+                            splits: 1,
+                            chunk: 0,
+                            partial_offset: 0,
+                            meta_offset: 0,
+                            depths: [0u32; MULTIROW_MAX_Q_LEN],
+                            ancestor_masks: [0u32; MULTIROW_MAX_Q_LEN],
+                        }
+                        .push_words(&mut desc_words);
+                        if !active {
+                            continue;
+                        }
+                        for h in 0..qheads {
+                            let base = (l * qheads + h) * head_dim;
+                            let mut q_raw = vec![0.0f32; head_dim];
+                            for d in 0..head_dim {
+                                let qv = (((l * 53 + step * 19 + h * 11 + d * 7) % 61) as f32)
+                                    * 0.03
+                                    - 0.9;
+                                let gv = (((l * 41 + step * 13 + h * 17 + d * 5) % 47) as f32)
+                                    * 0.04
+                                    - 0.9;
+                                q_raw[d] = qv;
+                                qg_host[base * 2 + d] = qv;
+                                qg_host[base * 2 + head_dim + d] = gv;
+                                if step + 1 == len {
+                                    last_g_ref[base + d] = gv;
+                                }
+                            }
+                            if step + 1 == len {
+                                let qr = apply_rope(&q_raw, step, head_dim, theta_base);
+                                last_q_ref[base..base + head_dim].copy_from_slice(&qr);
+                            }
+                        }
+                        let mut k_step_heads = Vec::with_capacity(kv_heads);
+                        let mut v_step_heads = Vec::with_capacity(kv_heads);
+                        for h in 0..kv_heads {
+                            let base = (l * kv_heads + h) * head_dim;
+                            let mut k_raw = vec![0.0f32; head_dim];
+                            let mut v_raw = vec![0.0f32; head_dim];
+                            for d in 0..head_dim {
+                                let kv = (((l * 37 + step * 23 + h * 13 + d * 3) % 59) as f32)
+                                    * 0.03
+                                    - 0.85;
+                                let vv = (((l * 29 + step * 17 + h * 7 + d * 11) % 53) as f32)
+                                    * 0.03
+                                    - 0.75;
+                                k_raw[d] = kv;
+                                v_raw[d] = vv;
+                                k_host[base + d] = kv;
+                                v_host[base + d] = vv;
+                            }
+                            k_step_heads.push(apply_rope(&k_raw, step, head_dim, theta_base));
+                            v_step_heads.push(v_raw);
+                        }
+                        k_hist[l].push(k_step_heads);
+                        v_hist[l].push(v_step_heads);
+                    }
+
+                    let qg_bytes: Vec<u8> = qg_host.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    let k_bytes: Vec<u8> = k_host.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    let v_bytes: Vec<u8> = v_host.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    let desc_bytes: Vec<u8> =
+                        desc_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    qg_buf.write_range(0, &qg_bytes).unwrap();
+                    k_buf.write_range(0, &k_bytes).unwrap();
+                    v_buf.write_range(0, &v_bytes).unwrap();
+                    lanes_buf.write_range(0, &desc_bytes).unwrap();
+
+                    let enc = device.encode().unwrap();
+                    encode_rope_qgate_kv_paged_batch(
+                        &enc,
+                        layout,
+                        0,
+                        PagedBatchQkvConfig {
+                            page_table_stride: pt_stride,
+                            num_lanes,
+                            max_rows: 1,
+                            num_q_heads: qheads,
+                            rotary_dim: head_dim,
+                            theta_base,
+                        },
+                        &qg_buf,
+                        &q_buf,
+                        &g_buf,
+                        &k_buf,
+                        &v_buf,
+                        pool.buffer(),
+                        &pt_buf,
+                        &lanes_buf,
+                    )
+                    .unwrap();
+                    enc.finish().unwrap();
+                }
+
+                // Write final Q & gate for all lanes and launch batched decode attention
+                // (both plain and gated) in one command buffer.
+                let q_bytes: Vec<u8> = last_q_ref.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let g_bytes: Vec<u8> = last_g_ref.iter().flat_map(|v| v.to_le_bytes()).collect();
+                q_buf.write_range(0, &q_bytes).unwrap();
+                g_buf.write_range(0, &g_bytes).unwrap();
+                let mut final_desc_words =
+                    Vec::with_capacity(num_lanes * PagedBatchLaneDesc::WORDS);
+                for (l, &len) in lane_lens.iter().enumerate() {
+                    PagedBatchLaneDesc {
+                        row_offset: l as u32,
+                        rows: 1,
+                        token_base: (len - 1) as u32,
+                        rotary_angle: (len - 1) as u32,
+                        splits: 1,
+                        chunk: 0,
+                        partial_offset: 0,
+                        meta_offset: 0,
+                        depths: [0u32; MULTIROW_MAX_Q_LEN],
+                        ancestor_masks: [0u32; MULTIROW_MAX_Q_LEN],
+                    }
+                    .push_words(&mut final_desc_words);
+                }
+                let final_desc_bytes: Vec<u8> = final_desc_words
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect();
+                lanes_buf.write_range(0, &final_desc_bytes).unwrap();
+
+                let scale = 1.0f32 / (head_dim as f32).sqrt();
+                let cfg = PagedBatchDecodeConfig {
+                    page_table_stride: pt_stride,
+                    num_lanes,
+                    qheads,
+                    scale,
+                };
+                let enc = device.encode().unwrap();
+                encode_attention_paged_batch_decode(
+                    &enc,
+                    layout,
+                    0,
+                    cfg,
+                    &q_buf,
+                    pool.buffer(),
+                    &pt_buf,
+                    &out_plain,
+                    &lanes_buf,
+                    None,
+                )
+                .unwrap();
+                encode_attention_paged_batch_decode(
+                    &enc,
+                    layout,
+                    0,
+                    cfg,
+                    &q_buf,
+                    pool.buffer(),
+                    &pt_buf,
+                    &out_gated,
+                    &lanes_buf,
+                    Some(&g_buf),
+                )
+                .unwrap();
+                enc.finish().unwrap();
+
+                let got_plain = out_plain.read_f32().unwrap();
+                let got_gated = out_gated.read_f32().unwrap();
+                let tol = match format {
+                    KvFormat::Fp32 => 2.0e-4f32,
+                    KvFormat::Bf16 => 6.0e-3f32,
+                    KvFormat::Int8 => 2.0e-2f32,
+                };
+                let repeat = qheads / kv_heads;
+                for (l, &len) in lane_lens.iter().enumerate() {
+                    for h in 0..qheads {
+                        let kvh = h / repeat;
+                        let q_base = (l * qheads + h) * head_dim;
+                        let qv = &last_q_ref[q_base..q_base + head_dim];
+                        let gv = &last_g_ref[q_base..q_base + head_dim];
+                        let mut scores = Vec::with_capacity(len);
+                        let mut max_s = f32::NEG_INFINITY;
+                        for k_step in k_hist[l].iter().take(len) {
+                            let dot: f64 = qv
+                                .iter()
+                                .zip(&k_step[kvh])
+                                .map(|(&a, &b)| (a as f64) * (b as f64))
+                                .sum();
+                            let s = (dot as f32) * scale;
+                            max_s = max_s.max(s);
+                            scores.push(s);
+                        }
+                        let exps: Vec<f32> = scores.iter().map(|&s| (s - max_s).exp()).collect();
+                        let sum_e: f32 = exps.iter().sum();
+                        for d in 0..head_dim {
+                            let mut acc = 0.0f64;
+                            for (pos, &e) in exps.iter().enumerate() {
+                                acc += ((e / sum_e) as f64) * (v_hist[l][pos][kvh][d] as f64);
+                            }
+                            let exp_plain = acc as f32;
+                            let sig = 1.0f32 / (1.0f32 + (-gv[d]).exp());
+                            let exp_gated = exp_plain * sig;
+                            assert!(
+                                (got_plain[q_base + d] - exp_plain).abs() < tol,
+                                "attention_paged_batch_decode plain mismatch (hd={head_dim}, fmt={format:?}, lane={l}, h={h}, d={d}): got={} ref={exp_plain}",
+                                got_plain[q_base + d]
+                            );
+                            assert!(
+                                (got_gated[q_base + d] - exp_gated).abs() < tol,
+                                "attention_paged_batch_decode gated mismatch (hd={head_dim}, fmt={format:?}, lane={l}, h={h}, d={d}): got={} ref={exp_gated}",
+                                got_gated[q_base + d]
+                            );
+                        }
+                    }
+                }
+                drop(lane_pages);
+            }
+        }
     }
 }

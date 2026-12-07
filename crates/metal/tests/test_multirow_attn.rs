@@ -1,7 +1,9 @@
 //! On-device numerical parity and performance tests for paged `multirow_attn` (`q_len = 2..=16`).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+static GPU_TIMING_LOCK: Mutex<()> = Mutex::new(());
 
 use metal::attribution::{self, ForwardKind, Instrument, Setting, Split};
 use metal::kv_pool::{
@@ -280,6 +282,7 @@ fn paged_multirow_attention_respects_disable_override() {
 
 #[test]
 fn paged_multirow_attention_synthetic_benchmark_16k_and_32k() {
+    let _timing_guard = GPU_TIMING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let device = open_multirow_device();
     let q_len = 8usize;
     let qheads = 24usize;
@@ -349,8 +352,9 @@ fn paged_multirow_attention_synthetic_benchmark_16k_and_32k() {
             let out_multi = device.buffer(q_len * qheads * head_dim * 4).unwrap();
             let out_per_row = device.buffer(q_len * qheads * head_dim * 4).unwrap();
 
-            // Warmup multirow
-            for _ in 0..2 {
+            // Warmup multirow enough (`16` CBs) to ramp GPU DVFS out of idle P-state
+            // after host `pseudo_random` / `f32_bytes` allocation.
+            for _ in 0..16 {
                 let enc = device.encode().unwrap();
                 encode_attention_multirow_paged(
                     &enc,
@@ -612,6 +616,7 @@ fn short_kv_paged_attention_and_multirow_parity_and_latency() {
         samples[samples.len() / 2]
     };
 
+    let _timing_guard = GPU_TIMING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let multi16_ms = measure_gpu_ms(&|enc| {
         for layer in 0..16 {
             encode_attention_multirow_paged(

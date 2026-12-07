@@ -1,0 +1,3634 @@
+//! Model-agnostic host dispatch wrappers for grouped RMSNorm, gated
+//! multi-stream hyper-connections, signed-sqrt broadcast gating, dilated
+//! causal depthwise Conv1d + SiLU, scalar-gated residual add, and compressed
+//! block-sparse GQA attention (`nn_gated_hc.metal`).
+
+#![forbid(unsafe_code)]
+
+use std::mem::size_of;
+
+use crate::kv_pool::KvFormat;
+
+use super::quant_tensor::{mxu_q4_bytes, MxuGroupSize, MxuQ4Weight};
+use super::{Buffer, Encoder, GpuError, SIMDGROUP_WIDTH};
+
+/// Library stem for gated hyper-connection and block-sparse GQA kernels (`genie.metallib`).
+pub const GATED_HC_KERNEL_STEM: &str = "nn_gated_hc";
+
+/// Library stem for Apple10+ Metal 4 TensorOps block-sparse GQA kernels
+/// (`genie-tensor.metallib`).
+pub const BLOCK_SPARSE_TENSOR_KERNEL_STEM: &str = "nn_block_sparse_tensor";
+
+/// Maximum rolling history length `(kernel_size - 1) * dilation` supported by
+/// [`DILATED_CONV1D_SILU_ADD_KERNEL`].
+pub const MAX_DILATED_CONV_STATE_LEN: usize = 32;
+
+/// Maximum attention head dimension supported by [`BLOCK_SPARSE_GQA_KERNEL`].
+pub const MAX_BLOCK_SPARSE_HEAD_DIM: usize = 256;
+
+/// Maximum Split-KV split count supported by [`BLOCK_SPARSE_GQA_SPLIT_COMBINE_KERNEL`].
+pub const BLOCK_SPARSE_MAX_SPLITS: usize = 128;
+
+/// Threadgroup width (`8` simdgroups) used by [`BLOCK_SPARSE_GQA_KERNEL`] and
+/// [`BLOCK_INDEXER_TOPK_KERNEL`].
+const BLOCK_SPARSE_TG_THREADS: usize = 256;
+
+/// Flag for [`BlockIndexerTopkShape`] skipping score reads in the dense regime.
+const BLOCK_TOPK_FLAG_DENSE_ONLY: u32 = 1;
+
+pub const GROUPED_RMSNORM_KERNEL: &str = "grouped_rmsnorm_f32";
+pub const HC_SILU_SCALE_KERNEL: &str = "hc_silu_scale_f32";
+pub const HC_INJECT_GATE_KERNEL: &str = "hc_inject_gate_f32";
+pub const HC_GATED_MIX_KERNEL: &str = "hc_gated_mix_f32";
+pub const HC_INJECT_SCALE_ADD_KERNEL: &str = "hc_inject_scale_add_f32";
+pub const GATED_BROADCAST_MUL_KERNEL: &str = "gated_broadcast_mul_f32";
+pub const DILATED_CONV1D_SILU_ADD_KERNEL: &str = "dilated_conv1d_silu_add_f32";
+pub const SCALAR_SIGMOID_GATE_ADD_KERNEL: &str = "scalar_sigmoid_gate_add_f32";
+pub const BLOCK_POOL_MEAN_KERNEL: &str = "block_pool_mean_f32";
+pub const BLOCK_INDEXER_SCORE_KERNEL: &str = "block_indexer_score_f32";
+pub const BLOCK_INDEXER_TOPK_KERNEL: &str = "block_indexer_topk_i32";
+pub const BLOCK_SPARSE_GQA_KERNEL: &str = "block_sparse_gqa_f32";
+pub const BLOCK_SPARSE_GQA_SPLIT_FP32_KERNEL: &str = "block_sparse_gqa_split_fp32";
+pub const BLOCK_SPARSE_GQA_SPLIT_BF16_KERNEL: &str = "block_sparse_gqa_split_bf16";
+pub const BLOCK_SPARSE_GQA_SPLIT_INT8_KERNEL: &str = "block_sparse_gqa_split_int8";
+pub const BLOCK_SPARSE_GQA_SPLIT_COMBINE_KERNEL: &str = "block_sparse_gqa_split_combine";
+pub const HC_SPLIT_SILU_INJECT_GATE_KERNEL: &str = "hc_split_silu_inject_gate_f32";
+pub const HC_GATED_MIX_VEC4_KERNEL: &str = "hc_gated_mix_vec4_f32";
+pub const HC_INJECT_SCALE_ADD_RMSNORM_KERNEL: &str = "hc_inject_scale_add_rmsnorm_f32";
+pub const HC_UP_GATED_MIX_Q4_G64_R1_KERNEL: &str = "hc_up_gated_mix_q4_g64_r1_f32";
+pub const HC_DOWN_INJECT_Q4_G64_R1_KERNEL: &str = "hc_down_inject_q4_g64_r1_f32";
+pub const HC_DOWN_INJECT_Q4_MXU_PART_G64_R1_KERNEL: &str = "hc_down_inject_q4_mxu_part_g64_r1_f32";
+pub const HC_UP_GATED_MIX_Q4_MXU_G64_R1_KERNEL: &str = "hc_up_gated_mix_q4_mxu_g64_r1_f32";
+pub const HC_INJECT_SCALE_ADD_RMSNORM_F16_G64_KERNEL: &str = "hc_inject_scale_add_rmsnorm_f16_g64";
+pub const HC_SPLIT_SILU_INJECT_TO_F16_G64_KERNEL: &str = "hc_split_silu_inject_to_f16_g64";
+pub const HC_GATED_MIX_TO_F16_G64_KERNEL: &str = "hc_gated_mix_to_f16_g64";
+pub const GDN_DECODE_PREP_KERNEL: &str = "gdn_decode_prep_f32";
+pub const GDN_DECODE_PREP_BF16_STRIDED_KERNEL: &str = "gdn_decode_prep_bf16_strided_f32";
+pub const GDN_DECODE_PREP_BF16_BATCHED8_KERNEL: &str = "gdn_decode_prep_bf16_batched8_f32";
+pub const GDN_STEP_BATCHED8_R1_KERNEL: &str = "gdn_step_batched8_r1_f32";
+pub const QSA_DECODE_PREP_BF16_BATCHED4_KERNEL: &str = "qsa_decode_prep_bf16_batched4_f32";
+pub const GDN_NORM_SIGMOID_KERNEL: &str = "gdn_norm_sigmoid_f32";
+pub const BF16_ROUTER_SHARED_GATE_F16X_KERNEL: &str = "bf16_router_shared_gate_f16x_f32";
+pub const QSA_MULTIROW_PREP_BF16_BATCHED4_KERNEL: &str = "qsa_multirow_prep_bf16_batched4_f32";
+pub const GDN_DEFERRED_PREP_BF16_BATCHED8_KERNEL: &str = "gdn_deferred_prep_bf16_batched8_f32";
+pub const GDN_STEP_DEFERRED_BATCHED8_KERNEL: &str = "gdn_step_deferred_batched8_f32";
+
+pub const BLOCK_SPARSE_GQA_TENSOR_HD256_BF16_KERNEL: &str = "block_sparse_gqa_tensor_hd256_bf16";
+pub const BLOCK_SPARSE_GQA_TENSOR_HD256_INT8_KERNEL: &str = "block_sparse_gqa_tensor_hd256_int8";
+pub const BLOCK_SPARSE_GQA_TENSOR_HD128_BF16_KERNEL: &str = "block_sparse_gqa_tensor_hd128_bf16";
+pub const BLOCK_SPARSE_GQA_TENSOR_HD128_INT8_KERNEL: &str = "block_sparse_gqa_tensor_hd128_int8";
+
+/// Every MSL entry point compiled from `nn_gated_hc.metal`.
+pub const GATED_HC_KERNELS: &[&str] = &[
+    GROUPED_RMSNORM_KERNEL,
+    HC_SILU_SCALE_KERNEL,
+    HC_INJECT_GATE_KERNEL,
+    HC_GATED_MIX_KERNEL,
+    HC_INJECT_SCALE_ADD_KERNEL,
+    GATED_BROADCAST_MUL_KERNEL,
+    DILATED_CONV1D_SILU_ADD_KERNEL,
+    SCALAR_SIGMOID_GATE_ADD_KERNEL,
+    BLOCK_POOL_MEAN_KERNEL,
+    BLOCK_INDEXER_SCORE_KERNEL,
+    BLOCK_INDEXER_TOPK_KERNEL,
+    BLOCK_SPARSE_GQA_KERNEL,
+    BLOCK_SPARSE_GQA_SPLIT_FP32_KERNEL,
+    BLOCK_SPARSE_GQA_SPLIT_BF16_KERNEL,
+    BLOCK_SPARSE_GQA_SPLIT_INT8_KERNEL,
+    BLOCK_SPARSE_GQA_SPLIT_COMBINE_KERNEL,
+    HC_SPLIT_SILU_INJECT_GATE_KERNEL,
+    HC_GATED_MIX_VEC4_KERNEL,
+    HC_INJECT_SCALE_ADD_RMSNORM_KERNEL,
+    HC_UP_GATED_MIX_Q4_G64_R1_KERNEL,
+    HC_DOWN_INJECT_Q4_G64_R1_KERNEL,
+    HC_DOWN_INJECT_Q4_MXU_PART_G64_R1_KERNEL,
+    HC_UP_GATED_MIX_Q4_MXU_G64_R1_KERNEL,
+    HC_INJECT_SCALE_ADD_RMSNORM_F16_G64_KERNEL,
+    HC_SPLIT_SILU_INJECT_TO_F16_G64_KERNEL,
+    HC_GATED_MIX_TO_F16_G64_KERNEL,
+    GDN_DECODE_PREP_KERNEL,
+    GDN_DECODE_PREP_BF16_STRIDED_KERNEL,
+    GDN_DECODE_PREP_BF16_BATCHED8_KERNEL,
+    GDN_STEP_BATCHED8_R1_KERNEL,
+    QSA_DECODE_PREP_BF16_BATCHED4_KERNEL,
+    GDN_NORM_SIGMOID_KERNEL,
+    BF16_ROUTER_SHARED_GATE_F16X_KERNEL,
+    QSA_MULTIROW_PREP_BF16_BATCHED4_KERNEL,
+    GDN_DEFERRED_PREP_BF16_BATCHED8_KERNEL,
+    GDN_STEP_DEFERRED_BATCHED8_KERNEL,
+];
+
+/// Every Apple10+ Metal 4 entry point compiled from `nn_block_sparse_tensor.metal`.
+pub const BLOCK_SPARSE_TENSOR_KERNELS: &[&str] = &[
+    BLOCK_SPARSE_GQA_TENSOR_HD256_BF16_KERNEL,
+    BLOCK_SPARSE_GQA_TENSOR_HD256_INT8_KERNEL,
+    BLOCK_SPARSE_GQA_TENSOR_HD128_BF16_KERNEL,
+    BLOCK_SPARSE_GQA_TENSOR_HD128_INT8_KERNEL,
+];
+
+/// Collect all gated hyper-connection, dilated Conv1d, and block-sparse GQA
+/// kernels (including Apple10+ Metal 4 TensorOps variants, which [`super::Device::open`]
+/// omits automatically on non-TensorOps families).
+pub fn required_gated_hc_kernels() -> Vec<&'static str> {
+    let mut out = Vec::with_capacity(GATED_HC_KERNELS.len() + BLOCK_SPARSE_TENSOR_KERNELS.len());
+    out.extend_from_slice(GATED_HC_KERNELS);
+    out.extend_from_slice(BLOCK_SPARSE_TENSOR_KERNELS);
+    out
+}
+
+fn check_min_bytes(buf: &Buffer, min_bytes: usize, label: &str) -> Result<(), GpuError> {
+    if buf.len() < min_bytes {
+        return Err(GpuError::Encode(format!(
+            "{label} buffer holds {} bytes, need at least {min_bytes}",
+            buf.len()
+        )));
+    }
+    Ok(())
+}
+
+fn reduction_threads(width: usize) -> usize {
+    let simdgroups = width.div_ceil(SIMDGROUP_WIDTH * 4).clamp(1, 8);
+    simdgroups * SIMDGROUP_WIDTH
+}
+
+/// Shape descriptor for [`encode_grouped_rmsnorm`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GroupedRmsNormShape {
+    pub tokens: usize,
+    pub num_groups: usize,
+    pub group_dim: usize,
+    pub eps: f32,
+}
+
+impl GroupedRmsNormShape {
+    pub fn new(
+        tokens: usize,
+        num_groups: usize,
+        group_dim: usize,
+        eps: f32,
+    ) -> Result<Self, GpuError> {
+        if tokens == 0 || num_groups == 0 || group_dim == 0 || !eps.is_finite() || eps <= 0.0 {
+            return Err(GpuError::Encode(
+                "GroupedRmsNormShape requires non-zero dims and positive finite eps".to_owned(),
+            ));
+        }
+        Ok(Self {
+            tokens,
+            num_groups,
+            group_dim,
+            eps,
+        })
+    }
+
+    fn to_bytes(self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
+        out[4..8].copy_from_slice(&(self.num_groups as u32).to_le_bytes());
+        out[8..12].copy_from_slice(&(self.group_dim as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&self.eps.to_le_bytes());
+        out
+    }
+}
+
+/// Shape descriptor for [`encode_hc_silu_scale`] and [`encode_hc_inject_gate`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StridedUnaryScaleShape {
+    pub tokens: usize,
+    pub width: usize,
+    pub src_stride: usize,
+    pub col_offset: usize,
+    pub inv_scale: f32,
+}
+
+impl StridedUnaryScaleShape {
+    pub fn new(
+        tokens: usize,
+        width: usize,
+        src_stride: usize,
+        col_offset: usize,
+        inv_scale: f32,
+    ) -> Result<Self, GpuError> {
+        if tokens == 0
+            || width == 0
+            || col_offset.saturating_add(width) > src_stride
+            || !inv_scale.is_finite()
+        {
+            return Err(GpuError::Encode(
+                "StridedUnaryScaleShape has invalid dimensions or non-finite inv_scale".to_owned(),
+            ));
+        }
+        Ok(Self {
+            tokens,
+            width,
+            src_stride,
+            col_offset,
+            inv_scale,
+        })
+    }
+
+    fn to_bytes(self) -> [u8; 20] {
+        let mut out = [0u8; 20];
+        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
+        out[4..8].copy_from_slice(&(self.width as u32).to_le_bytes());
+        out[8..12].copy_from_slice(&(self.src_stride as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&(self.col_offset as u32).to_le_bytes());
+        out[16..20].copy_from_slice(&self.inv_scale.to_le_bytes());
+        out
+    }
+}
+
+/// Shape descriptor for [`encode_hc_gated_mix`] and [`encode_hc_inject_scale_add`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HcGatedMixShape {
+    pub tokens: usize,
+    pub num_streams: usize,
+    pub hidden_size: usize,
+}
+
+impl HcGatedMixShape {
+    pub fn new(tokens: usize, num_streams: usize, hidden_size: usize) -> Result<Self, GpuError> {
+        if tokens == 0 || num_streams == 0 || hidden_size == 0 {
+            return Err(GpuError::Encode(
+                "HcGatedMixShape requires non-zero tokens, num_streams, and hidden_size".to_owned(),
+            ));
+        }
+        Ok(Self {
+            tokens,
+            num_streams,
+            hidden_size,
+        })
+    }
+
+    fn to_bytes(self) -> [u8; 20] {
+        self.to_bytes_with_bf16_rows(0)
+    }
+
+    fn to_bytes_with_bf16_rows(self, branch_bf16_rows: usize) -> [u8; 20] {
+        let mut out = [0u8; 20];
+        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
+        out[4..8].copy_from_slice(&(self.num_streams as u32).to_le_bytes());
+        out[8..12].copy_from_slice(&(self.hidden_size as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&(1.0f32 / self.num_streams as f32).to_le_bytes());
+        out[16..20].copy_from_slice(&(branch_bf16_rows as u32).to_le_bytes());
+        out
+    }
+}
+
+/// Shape descriptor for [`encode_gated_broadcast_mul`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GatedBroadcastMulShape {
+    pub tokens: usize,
+    pub num_streams: usize,
+    pub hidden_size: usize,
+    pub gate_eps: f32,
+}
+
+impl GatedBroadcastMulShape {
+    pub fn new(
+        tokens: usize,
+        num_streams: usize,
+        hidden_size: usize,
+        gate_eps: f32,
+    ) -> Result<Self, GpuError> {
+        if tokens == 0
+            || num_streams == 0
+            || hidden_size == 0
+            || !gate_eps.is_finite()
+            || gate_eps <= 0.0
+        {
+            return Err(GpuError::Encode(
+                "GatedBroadcastMulShape requires non-zero dims and positive finite gate_eps"
+                    .to_owned(),
+            ));
+        }
+        Ok(Self {
+            tokens,
+            num_streams,
+            hidden_size,
+            gate_eps,
+        })
+    }
+
+    fn to_bytes(self) -> [u8; 20] {
+        let mut out = [0u8; 20];
+        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
+        out[4..8].copy_from_slice(&(self.num_streams as u32).to_le_bytes());
+        out[8..12].copy_from_slice(&(self.hidden_size as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&(1.0f32 / (self.hidden_size as f32).sqrt()).to_le_bytes());
+        out[16..20].copy_from_slice(&self.gate_eps.to_le_bytes());
+        out
+    }
+}
+
+/// Shape descriptor for [`encode_dilated_conv1d_silu_add`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DilatedConvShape {
+    pub tokens: usize,
+    pub channels: usize,
+    pub kernel_size: usize,
+    pub dilation: usize,
+}
+
+impl DilatedConvShape {
+    pub fn new(
+        tokens: usize,
+        channels: usize,
+        kernel_size: usize,
+        dilation: usize,
+    ) -> Result<Self, GpuError> {
+        if tokens == 0 || channels == 0 || kernel_size == 0 || dilation == 0 {
+            return Err(GpuError::Encode(
+                "DilatedConvShape requires non-zero tokens, channels, kernel_size, and dilation"
+                    .to_owned(),
+            ));
+        }
+        let state_len = (kernel_size - 1).saturating_mul(dilation);
+        if state_len > MAX_DILATED_CONV_STATE_LEN {
+            return Err(GpuError::Encode(format!(
+                "DilatedConvShape state_len {state_len} exceeds MAX_DILATED_CONV_STATE_LEN ({MAX_DILATED_CONV_STATE_LEN})"
+            )));
+        }
+        Ok(Self {
+            tokens,
+            channels,
+            kernel_size,
+            dilation,
+        })
+    }
+
+    /// Number of rolling history rows required in the `state` buffer.
+    pub const fn state_len(self) -> usize {
+        (self.kernel_size - 1) * self.dilation
+    }
+
+    fn to_bytes(self) -> [u8; 20] {
+        let mut out = [0u8; 20];
+        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
+        out[4..8].copy_from_slice(&(self.channels as u32).to_le_bytes());
+        out[8..12].copy_from_slice(&(self.kernel_size as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&(self.dilation as u32).to_le_bytes());
+        out[16..20].copy_from_slice(&(self.state_len() as u32).to_le_bytes());
+        out
+    }
+}
+
+/// Shape descriptor for [`encode_block_pool_mean`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockPoolMeanShape {
+    pub num_blocks: usize,
+    pub block_size: usize,
+    pub dim: usize,
+    pub raw_start_token: usize,
+    pub dst_start_block: usize,
+}
+
+impl BlockPoolMeanShape {
+    pub fn new(
+        num_blocks: usize,
+        block_size: usize,
+        dim: usize,
+        raw_start_token: usize,
+        dst_start_block: usize,
+    ) -> Result<Self, GpuError> {
+        if num_blocks == 0 || block_size == 0 || dim == 0 {
+            return Err(GpuError::Encode(
+                "BlockPoolMeanShape requires non-zero num_blocks, block_size, and dim".to_owned(),
+            ));
+        }
+        Ok(Self {
+            num_blocks,
+            block_size,
+            dim,
+            raw_start_token,
+            dst_start_block,
+        })
+    }
+
+    fn to_bytes(self) -> [u8; 20] {
+        let mut out = [0u8; 20];
+        out[0..4].copy_from_slice(&(self.num_blocks as u32).to_le_bytes());
+        out[4..8].copy_from_slice(&(self.block_size as u32).to_le_bytes());
+        out[8..12].copy_from_slice(&(self.dim as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&(self.raw_start_token as u32).to_le_bytes());
+        out[16..20].copy_from_slice(&(self.dst_start_block as u32).to_le_bytes());
+        out
+    }
+}
+
+/// Shape descriptor for [`encode_block_indexer_score`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlockIndexerScoreShape {
+    pub tokens: usize,
+    pub num_heads: usize,
+    pub head_dim: usize,
+    pub num_blocks: usize,
+    pub block_size: usize,
+    pub query_offset: usize,
+}
+
+impl BlockIndexerScoreShape {
+    pub fn new(
+        tokens: usize,
+        num_heads: usize,
+        head_dim: usize,
+        num_blocks: usize,
+        block_size: usize,
+        query_offset: usize,
+    ) -> Result<Self, GpuError> {
+        if tokens == 0 || num_heads == 0 || head_dim == 0 || num_blocks == 0 || block_size == 0 {
+            return Err(GpuError::Encode(
+                "BlockIndexerScoreShape requires non-zero dimensions".to_owned(),
+            ));
+        }
+        Ok(Self {
+            tokens,
+            num_heads,
+            head_dim,
+            num_blocks,
+            block_size,
+            query_offset,
+        })
+    }
+
+    fn to_bytes(self) -> [u8; 28] {
+        let mut out = [0u8; 28];
+        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
+        out[4..8].copy_from_slice(&(self.num_heads as u32).to_le_bytes());
+        out[8..12].copy_from_slice(&(self.head_dim as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&(self.num_blocks as u32).to_le_bytes());
+        out[16..20].copy_from_slice(&(self.block_size as u32).to_le_bytes());
+        out[20..24].copy_from_slice(&(self.query_offset as u32).to_le_bytes());
+        out[24..28].copy_from_slice(&(1.0f32 / (self.head_dim as f32).sqrt()).to_le_bytes());
+        out
+    }
+}
+
+/// Shape descriptor for [`encode_block_indexer_topk`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockIndexerTopkShape {
+    pub tokens: usize,
+    pub num_blocks: usize,
+    pub topk_blocks: usize,
+    pub block_size: usize,
+    pub query_offset: usize,
+    pub dense_only: bool,
+}
+
+impl BlockIndexerTopkShape {
+    pub fn new(
+        tokens: usize,
+        num_blocks: usize,
+        topk_blocks: usize,
+        block_size: usize,
+        query_offset: usize,
+        dense_only: bool,
+    ) -> Result<Self, GpuError> {
+        if tokens == 0 || topk_blocks == 0 || block_size == 0 {
+            return Err(GpuError::Encode(
+                "BlockIndexerTopkShape requires non-zero tokens, topk_blocks, and block_size"
+                    .to_owned(),
+            ));
+        }
+        if !dense_only && num_blocks == 0 {
+            return Err(GpuError::Encode(
+                "BlockIndexerTopkShape requires non-zero num_blocks when dense_only is false"
+                    .to_owned(),
+            ));
+        }
+        Ok(Self {
+            tokens,
+            num_blocks,
+            topk_blocks,
+            block_size,
+            query_offset,
+            dense_only,
+        })
+    }
+
+    fn to_bytes(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
+        out[4..8].copy_from_slice(&(self.num_blocks as u32).to_le_bytes());
+        out[8..12].copy_from_slice(&(self.topk_blocks as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&(self.block_size as u32).to_le_bytes());
+        out[16..20].copy_from_slice(&(self.query_offset as u32).to_le_bytes());
+        let flags = if self.dense_only {
+            BLOCK_TOPK_FLAG_DENSE_ONLY
+        } else {
+            0
+        };
+        out[20..24].copy_from_slice(&flags.to_le_bytes());
+        out
+    }
+}
+
+/// Shape descriptor for direct-KV (`Fp32` / `Bf16` / `Int8`) Split-KV and
+/// Metal 4 TensorOps block-sparse causal GQA attention.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlockSparseGqaDirectShape {
+    pub tokens: usize,
+    pub num_q_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub topk_blocks: usize,
+    pub block_size: usize,
+    pub cache_len: usize,
+    pub kv_format: KvFormat,
+    pub kv_row_bytes: usize,
+    pub kv_scales_offset: usize,
+    pub scale: f32,
+}
+
+impl BlockSparseGqaDirectShape {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        tokens: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        topk_blocks: usize,
+        block_size: usize,
+        cache_len: usize,
+        kv_format: KvFormat,
+        kv_row_bytes: usize,
+        kv_scales_offset: usize,
+        scale: f32,
+    ) -> Result<Self, GpuError> {
+        if tokens == 0
+            || num_q_heads == 0
+            || num_kv_heads == 0
+            || !num_q_heads.is_multiple_of(num_kv_heads)
+            || head_dim == 0
+            || !head_dim.is_multiple_of(SIMDGROUP_WIDTH)
+            || head_dim > MAX_BLOCK_SPARSE_HEAD_DIM
+            || block_size == 0
+            || cache_len == 0
+            || kv_row_bytes == 0
+            || !scale.is_finite()
+        {
+            return Err(GpuError::Encode(
+                "BlockSparseGqaDirectShape has invalid dimensions, stride, or scale".to_owned(),
+            ));
+        }
+        let kv_dim = num_kv_heads * head_dim;
+        let min_row_bytes = match kv_format {
+            KvFormat::Fp32 => kv_dim * size_of::<f32>(),
+            KvFormat::Bf16 => kv_dim * size_of::<u16>(),
+            KvFormat::Int8 => {
+                if !kv_dim.is_multiple_of(32) || kv_scales_offset < kv_dim {
+                    return Err(GpuError::Encode(
+                        "BlockSparseGqaDirectShape Int8 requires kv_dim % 32 == 0 and valid scales_offset".to_owned(),
+                    ));
+                }
+                kv_scales_offset + (kv_dim / 32) * size_of::<u16>()
+            }
+        };
+        if kv_row_bytes < min_row_bytes {
+            return Err(GpuError::Encode(format!(
+                "BlockSparseGqaDirectShape kv_row_bytes ({kv_row_bytes}) < required ({min_row_bytes})"
+            )));
+        }
+        Ok(Self {
+            tokens,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            topk_blocks,
+            block_size,
+            cache_len,
+            kv_format,
+            kv_row_bytes,
+            kv_scales_offset,
+            scale,
+        })
+    }
+
+    fn to_bytes(self, splits: usize, blocks_per_split: usize) -> [u8; 48] {
+        let mut out = [0u8; 48];
+        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
+        out[4..8].copy_from_slice(&(self.num_q_heads as u32).to_le_bytes());
+        out[8..12].copy_from_slice(&(self.num_kv_heads as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&(self.head_dim as u32).to_le_bytes());
+        out[16..20].copy_from_slice(&(self.topk_blocks as u32).to_le_bytes());
+        out[20..24].copy_from_slice(&(self.block_size as u32).to_le_bytes());
+        out[24..28].copy_from_slice(&(self.cache_len as u32).to_le_bytes());
+        out[28..32].copy_from_slice(&(self.kv_row_bytes as u32).to_le_bytes());
+        out[32..36].copy_from_slice(&(self.kv_scales_offset as u32).to_le_bytes());
+        out[36..40].copy_from_slice(&(splits as u32).to_le_bytes());
+        out[40..44].copy_from_slice(&(blocks_per_split as u32).to_le_bytes());
+        out[44..48].copy_from_slice(&self.scale.to_le_bytes());
+        out
+    }
+}
+
+/// Plan Split-KV split count and blocks-per-split for direct block-sparse GQA.
+///
+/// Targets `~128` threadgroups to saturate 40-core Apple Silicon during decode
+/// and small-batch steps (`tokens * num_kv_heads < 64`), while keeping
+/// `splits == 1` (zero combine overhead) for prefill batches.
+pub fn plan_block_sparse_splits(
+    shape: BlockSparseGqaDirectShape,
+    q_group_width: usize,
+    max_splits: usize,
+) -> (usize, usize) {
+    let gqa = shape.num_q_heads / shape.num_kv_heads;
+    let q_groups = gqa.div_ceil(q_group_width.max(1));
+    let base_tgs = shape.tokens * shape.num_kv_heads * q_groups;
+    let split_cap = max_splits.clamp(1, BLOCK_SPARSE_MAX_SPLITS);
+    let cache_blocks = shape.cache_len.div_ceil(shape.block_size.max(1)).max(1);
+    let active_blocks = shape.topk_blocks.min(cache_blocks);
+    if base_tgs >= 64 || active_blocks <= 8 || split_cap == 1 {
+        return (1, shape.topk_blocks.max(1));
+    }
+    let target_tgs = 128usize;
+    let desired = target_tgs.div_ceil(base_tgs);
+    let max_by_blocks = active_blocks.div_ceil(8).max(1);
+    let splits = desired.min(max_by_blocks).min(split_cap).max(1);
+    let blocks_per_split = shape.topk_blocks.div_ceil(splits).max(1);
+    (splits, blocks_per_split)
+}
+
+/// Minimum partial-output buffer size in bytes for Split-KV block-sparse GQA.
+pub const fn block_sparse_split_partial_bytes(max_split_slots: usize, head_dim: usize) -> usize {
+    max_split_slots * head_dim * size_of::<f32>()
+}
+
+/// Minimum metadata buffer size in bytes (`float2(max, sum)`) for Split-KV
+/// block-sparse GQA.
+pub const fn block_sparse_split_meta_bytes(max_split_slots: usize) -> usize {
+    max_split_slots * 2 * size_of::<f32>()
+}
+
+/// Shape descriptor for [`encode_block_sparse_gqa`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlockSparseGqaShape {
+    pub tokens: usize,
+    pub num_q_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub topk_blocks: usize,
+    pub block_size: usize,
+    pub cache_len: usize,
+    pub scale: f32,
+}
+
+impl BlockSparseGqaShape {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        tokens: usize,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        topk_blocks: usize,
+        block_size: usize,
+        cache_len: usize,
+        scale: f32,
+    ) -> Result<Self, GpuError> {
+        if tokens == 0
+            || num_q_heads == 0
+            || num_kv_heads == 0
+            || !num_q_heads.is_multiple_of(num_kv_heads)
+            || head_dim == 0
+            || !head_dim.is_multiple_of(SIMDGROUP_WIDTH)
+            || head_dim > MAX_BLOCK_SPARSE_HEAD_DIM
+            || block_size == 0
+            || cache_len == 0
+            || !scale.is_finite()
+        {
+            return Err(GpuError::Encode(
+                "BlockSparseGqaShape has invalid dimensions or scale".to_owned(),
+            ));
+        }
+        Ok(Self {
+            tokens,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            topk_blocks,
+            block_size,
+            cache_len,
+            scale,
+        })
+    }
+
+    fn to_bytes(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
+        out[4..8].copy_from_slice(&(self.num_q_heads as u32).to_le_bytes());
+        out[8..12].copy_from_slice(&(self.num_kv_heads as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&(self.head_dim as u32).to_le_bytes());
+        out[16..20].copy_from_slice(&(self.topk_blocks as u32).to_le_bytes());
+        out[20..24].copy_from_slice(&(self.block_size as u32).to_le_bytes());
+        out[24..28].copy_from_slice(&(self.cache_len as u32).to_le_bytes());
+        out[28..32].copy_from_slice(&self.scale.to_le_bytes());
+        out
+    }
+}
+
+/// Encode per-group RMSNorm over `[tokens, num_groups, group_dim]` with
+/// per-group weights `[num_groups, group_dim]`.
+pub fn encode_grouped_rmsnorm(
+    encoder: &Encoder<'_>,
+    shape: GroupedRmsNormShape,
+    x: &Buffer,
+    weight: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    let io_bytes = shape.tokens * shape.num_groups * shape.group_dim * size_of::<f32>();
+    let w_bytes = shape.num_groups * shape.group_dim * size_of::<f32>();
+    check_min_bytes(x, io_bytes, "grouped_rmsnorm.x")?;
+    check_min_bytes(weight, w_bytes, "grouped_rmsnorm.weight")?;
+    check_min_bytes(out, io_bytes, "grouped_rmsnorm.out")?;
+
+    let params = shape.to_bytes();
+    let threads = reduction_threads(shape.group_dim);
+    encoder.bind(0, x);
+    encoder.bind(1, weight);
+    encoder.bind(2, out);
+    encoder.set_bytes(3, &params);
+    encoder.dispatch_threadgroups(
+        GROUPED_RMSNORM_KERNEL,
+        shape.tokens * shape.num_groups,
+        1,
+        threads,
+    )
+}
+
+/// Encode `out[t, c] = silu(src[t, col_offset + c] * inv_scale)`.
+pub fn encode_hc_silu_scale(
+    encoder: &Encoder<'_>,
+    shape: StridedUnaryScaleShape,
+    src: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    check_min_bytes(
+        src,
+        shape.tokens * shape.src_stride * size_of::<f32>(),
+        "hc_silu_scale.src",
+    )?;
+    check_min_bytes(
+        out,
+        shape.tokens * shape.width * size_of::<f32>(),
+        "hc_silu_scale.out",
+    )?;
+    let params = shape.to_bytes();
+    encoder.bind(0, src);
+    encoder.bind(1, out);
+    encoder.set_bytes(2, &params);
+    encoder.dispatch_1d(HC_SILU_SCALE_KERNEL, shape.tokens * shape.width)
+}
+
+/// Encode `out[t, c] = 2 * sigmoid(src[t, col_offset + c] * inv_scale)`.
+pub fn encode_hc_inject_gate(
+    encoder: &Encoder<'_>,
+    shape: StridedUnaryScaleShape,
+    src: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    check_min_bytes(
+        src,
+        shape.tokens * shape.src_stride * size_of::<f32>(),
+        "hc_inject_gate.src",
+    )?;
+    check_min_bytes(
+        out,
+        shape.tokens * shape.width * size_of::<f32>(),
+        "hc_inject_gate.out",
+    )?;
+    let params = shape.to_bytes();
+    encoder.bind(0, src);
+    encoder.bind(1, out);
+    encoder.set_bytes(2, &params);
+    encoder.dispatch_1d(HC_INJECT_GATE_KERNEL, shape.tokens * shape.width)
+}
+
+/// Encode `out[t, d] = (1 / num_streams) * sum_s(sigmoid(up_gate[t, s, d]) * normed[t, s, d])`.
+pub fn encode_hc_gated_mix(
+    encoder: &Encoder<'_>,
+    shape: HcGatedMixShape,
+    normed: &Buffer,
+    up_gate: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    let stream_bytes = shape.tokens * shape.num_streams * shape.hidden_size * size_of::<f32>();
+    let out_bytes = shape.tokens * shape.hidden_size * size_of::<f32>();
+    check_min_bytes(normed, stream_bytes, "hc_gated_mix.normed")?;
+    check_min_bytes(up_gate, stream_bytes, "hc_gated_mix.up_gate")?;
+    check_min_bytes(out, out_bytes, "hc_gated_mix.out")?;
+    let params = shape.to_bytes();
+    encoder.bind(0, normed);
+    encoder.bind(1, up_gate);
+    encoder.bind(2, out);
+    encoder.set_bytes(3, &params);
+    if shape.hidden_size.is_multiple_of(4)
+        && normed.span.start().is_multiple_of(16)
+        && up_gate.span.start().is_multiple_of(16)
+        && out.span.start().is_multiple_of(16)
+        && encoder
+            .device
+            .pipelines
+            .contains_key(HC_GATED_MIX_VEC4_KERNEL)
+    {
+        encoder.dispatch_1d(
+            HC_GATED_MIX_VEC4_KERNEL,
+            shape.tokens * (shape.hidden_size / 4),
+        )
+    } else {
+        encoder.dispatch_1d(HC_GATED_MIX_KERNEL, shape.tokens * shape.hidden_size)
+    }
+}
+
+/// Encode `out[t, s, d] = hyper[t, s, d] + branch[t, d] * inject_w[t, s]`.
+/// `out` may alias `hyper`.
+pub fn encode_hc_inject_scale_add(
+    encoder: &Encoder<'_>,
+    shape: HcGatedMixShape,
+    hyper: &Buffer,
+    branch: &Buffer,
+    inject_w: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    encode_hc_inject_scale_add_bf16_rows(encoder, shape, 0, hyper, branch, inject_w, out)
+}
+
+/// Like [`encode_hc_inject_scale_add`], optionally reducing `branch_bf16_rows`
+/// (`> 0`, `shape.tokens == 1`) pre-weighted BF16 rows from `branch` directly in registers.
+pub fn encode_hc_inject_scale_add_bf16_rows(
+    encoder: &Encoder<'_>,
+    shape: HcGatedMixShape,
+    branch_bf16_rows: usize,
+    hyper: &Buffer,
+    branch: &Buffer,
+    inject_w: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    if branch_bf16_rows > 0 && shape.tokens != 1 {
+        return Err(GpuError::Encode(
+            "hc_inject_scale_add branch_bf16_rows > 0 requires tokens == 1".to_owned(),
+        ));
+    }
+    let stream_bytes = shape.tokens * shape.num_streams * shape.hidden_size * size_of::<f32>();
+    let branch_bytes = if branch_bf16_rows > 0 {
+        branch_bf16_rows * shape.hidden_size * size_of::<u16>()
+    } else {
+        shape.tokens * shape.hidden_size * size_of::<f32>()
+    };
+    let w_bytes = shape.tokens * shape.num_streams * size_of::<f32>();
+    check_min_bytes(hyper, stream_bytes, "hc_inject_scale_add.hyper")?;
+    check_min_bytes(branch, branch_bytes, "hc_inject_scale_add.branch")?;
+    check_min_bytes(inject_w, w_bytes, "hc_inject_scale_add.inject_w")?;
+    check_min_bytes(out, stream_bytes, "hc_inject_scale_add.out")?;
+    let params = shape.to_bytes_with_bf16_rows(branch_bf16_rows);
+    encoder.bind(0, hyper);
+    encoder.bind(1, branch);
+    encoder.bind(2, inject_w);
+    encoder.bind(3, out);
+    encoder.set_bytes(4, &params);
+    encoder.dispatch_1d(
+        HC_INJECT_SCALE_ADD_KERNEL,
+        shape.tokens * shape.num_streams * shape.hidden_size,
+    )
+}
+
+/// Encode signed-sqrt per-stream dot gate multiplied with broadcast value.
+pub fn encode_gated_broadcast_mul(
+    encoder: &Encoder<'_>,
+    shape: GatedBroadcastMulShape,
+    keys: &Buffer,
+    queries: &Buffer,
+    values: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    let stream_bytes = shape.tokens * shape.num_streams * shape.hidden_size * size_of::<f32>();
+    let value_bytes = shape.tokens * shape.hidden_size * size_of::<f32>();
+    check_min_bytes(keys, stream_bytes, "gated_broadcast_mul.keys")?;
+    check_min_bytes(queries, stream_bytes, "gated_broadcast_mul.queries")?;
+    check_min_bytes(values, value_bytes, "gated_broadcast_mul.values")?;
+    check_min_bytes(out, stream_bytes, "gated_broadcast_mul.out")?;
+
+    let params = shape.to_bytes();
+    let threads = reduction_threads(shape.hidden_size);
+    encoder.bind(0, keys);
+    encoder.bind(1, queries);
+    encoder.bind(2, values);
+    encoder.bind(3, out);
+    encoder.set_bytes(4, &params);
+    encoder.dispatch_threadgroups(
+        GATED_BROADCAST_MUL_KERNEL,
+        shape.tokens * shape.num_streams,
+        1,
+        threads,
+    )
+}
+
+/// Encode depthwise causal dilated Conv1d + SiLU + residual add with in-place
+/// rolling `state` update.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_dilated_conv1d_silu_add(
+    encoder: &Encoder<'_>,
+    shape: DilatedConvShape,
+    x: &Buffer,
+    weight: &Buffer,
+    state: &Buffer,
+    residual_a: &Buffer,
+    residual_b: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    let io_bytes = shape.tokens * shape.channels * size_of::<f32>();
+    let w_bytes = shape.channels * shape.kernel_size * size_of::<f32>();
+    let state_bytes = shape.state_len() * shape.channels * size_of::<f32>();
+    check_min_bytes(x, io_bytes, "dilated_conv1d.x")?;
+    check_min_bytes(weight, w_bytes, "dilated_conv1d.weight")?;
+    if state_bytes > 0 {
+        check_min_bytes(state, state_bytes, "dilated_conv1d.state")?;
+    }
+    check_min_bytes(residual_a, io_bytes, "dilated_conv1d.residual_a")?;
+    check_min_bytes(residual_b, io_bytes, "dilated_conv1d.residual_b")?;
+    check_min_bytes(out, io_bytes, "dilated_conv1d.out")?;
+
+    let params = shape.to_bytes();
+    encoder.bind(0, x);
+    encoder.bind(1, weight);
+    encoder.bind(2, state);
+    encoder.bind(3, residual_a);
+    encoder.bind(4, residual_b);
+    encoder.bind(5, out);
+    encoder.set_bytes(6, &params);
+    encoder.dispatch_1d(DILATED_CONV1D_SILU_ADD_KERNEL, shape.channels)
+}
+
+/// Encode `dst[t, d] += src[t, d] * sigmoid(gate[t])`.
+pub fn encode_scalar_sigmoid_gate_add(
+    encoder: &Encoder<'_>,
+    tokens: usize,
+    width: usize,
+    dst: &Buffer,
+    src: &Buffer,
+    gate: &Buffer,
+) -> Result<(), GpuError> {
+    if tokens == 0 || width == 0 {
+        return Err(GpuError::Encode(
+            "encode_scalar_sigmoid_gate_add requires non-zero tokens and width".to_owned(),
+        ));
+    }
+    let io_bytes = tokens * width * size_of::<f32>();
+    check_min_bytes(dst, io_bytes, "scalar_sigmoid_gate_add.dst")?;
+    check_min_bytes(src, io_bytes, "scalar_sigmoid_gate_add.src")?;
+    check_min_bytes(
+        gate,
+        tokens * size_of::<f32>(),
+        "scalar_sigmoid_gate_add.gate",
+    )?;
+    let mut params = [0u8; 8];
+    params[0..4].copy_from_slice(&(tokens as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(width as u32).to_le_bytes());
+    encoder.bind(0, dst);
+    encoder.bind(1, src);
+    encoder.bind(2, gate);
+    encoder.set_bytes(3, &params);
+    encoder.dispatch_1d(SCALAR_SIGMOID_GATE_ADD_KERNEL, tokens * width)
+}
+
+/// Encode block mean pooling of raw indexer keys.
+pub fn encode_block_pool_mean(
+    encoder: &Encoder<'_>,
+    shape: BlockPoolMeanShape,
+    raw_keys: &Buffer,
+    pooled_keys: &Buffer,
+) -> Result<(), GpuError> {
+    let raw_end_tok = shape.raw_start_token + shape.num_blocks * shape.block_size;
+    let dst_end_blk = shape.dst_start_block + shape.num_blocks;
+    check_min_bytes(
+        raw_keys,
+        raw_end_tok * shape.dim * size_of::<f32>(),
+        "block_pool_mean.raw_keys",
+    )?;
+    check_min_bytes(
+        pooled_keys,
+        dst_end_blk * shape.dim * size_of::<f32>(),
+        "block_pool_mean.pooled_keys",
+    )?;
+    let params = shape.to_bytes();
+    encoder.bind(0, raw_keys);
+    encoder.bind(1, pooled_keys);
+    encoder.set_bytes(2, &params);
+    encoder.dispatch_1d(BLOCK_POOL_MEAN_KERNEL, shape.num_blocks * shape.dim)
+}
+
+/// Encode ReLU-summed FP32 block indexer scoring.
+pub fn encode_block_indexer_score(
+    encoder: &Encoder<'_>,
+    shape: BlockIndexerScoreShape,
+    q: &Buffer,
+    pooled_k: &Buffer,
+    scores: &Buffer,
+) -> Result<(), GpuError> {
+    check_min_bytes(
+        q,
+        shape.tokens * shape.num_heads * shape.head_dim * size_of::<f32>(),
+        "block_indexer_score.q",
+    )?;
+    check_min_bytes(
+        pooled_k,
+        shape.num_blocks * shape.head_dim * size_of::<f32>(),
+        "block_indexer_score.pooled_k",
+    )?;
+    check_min_bytes(
+        scores,
+        shape.tokens * shape.num_blocks * size_of::<f32>(),
+        "block_indexer_score.scores",
+    )?;
+    let params = shape.to_bytes();
+    encoder.bind(0, q);
+    encoder.bind(1, pooled_k);
+    encoder.bind(2, scores);
+    encoder.set_bytes(3, &params);
+    encoder.dispatch_threadgroups(
+        BLOCK_INDEXER_SCORE_KERNEL,
+        shape.num_blocks.div_ceil(4),
+        shape.tokens,
+        SIMDGROUP_WIDTH,
+    )
+}
+
+/// Encode zero-sync GPU top-K causal block selection (`block_indexer_topk_i32`).
+///
+/// Writes strictly ascending selected block indices into `block_indices`
+/// (`[tokens, topk_blocks]`, `-1` padding) and exclusive causal upper bounds
+/// `query_offset + t + 1` into `query_ends` (`[tokens]`). When `shape.dense_only`
+/// is `true`, `scores` is not read (any valid buffer suffices).
+pub fn encode_block_indexer_topk(
+    encoder: &Encoder<'_>,
+    shape: BlockIndexerTopkShape,
+    scores: &Buffer,
+    block_indices: &Buffer,
+    query_ends: &Buffer,
+) -> Result<(), GpuError> {
+    if !shape.dense_only {
+        check_min_bytes(
+            scores,
+            shape.tokens * shape.num_blocks * size_of::<f32>(),
+            "block_indexer_topk.scores",
+        )?;
+    }
+    check_min_bytes(
+        block_indices,
+        shape.tokens * shape.topk_blocks * size_of::<i32>(),
+        "block_indexer_topk.block_indices",
+    )?;
+    check_min_bytes(
+        query_ends,
+        shape.tokens * size_of::<i32>(),
+        "block_indexer_topk.query_ends",
+    )?;
+    let params = shape.to_bytes();
+    encoder.bind(0, scores);
+    encoder.bind(1, block_indices);
+    encoder.bind(2, query_ends);
+    encoder.set_bytes(3, &params);
+    encoder.dispatch_threadgroups(
+        BLOCK_INDEXER_TOPK_KERNEL,
+        shape.tokens,
+        1,
+        BLOCK_SPARSE_TG_THREADS,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_block_sparse_gqa_combine(
+    encoder: &Encoder<'_>,
+    tokens: usize,
+    num_q_heads: usize,
+    head_dim: usize,
+    splits: usize,
+    partial: &Buffer,
+    meta: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    let mut params = [0u8; 16];
+    params[0..4].copy_from_slice(&(tokens as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(num_q_heads as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(head_dim as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&(splits as u32).to_le_bytes());
+    encoder.bind(0, partial);
+    encoder.bind(1, meta);
+    encoder.bind(2, out);
+    encoder.set_bytes(3, &params);
+    encoder.dispatch_threadgroups(
+        BLOCK_SPARSE_GQA_SPLIT_COMBINE_KERNEL,
+        num_q_heads,
+        tokens,
+        SIMDGROUP_WIDTH,
+    )
+}
+
+/// Encode direct-KV (`Fp32` / `Bf16` / `Int8`) GQA-shared Split-KV SIMD
+/// block-sparse causal attention (`block_sparse_gqa_split_{fp32,bf16,int8}` +
+/// optional `block_sparse_gqa_split_combine`).
+///
+/// When `splits == 1`, `partial` and `meta` are not written (any valid buffers
+/// suffice, e.g. `out`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_block_sparse_gqa_split(
+    encoder: &Encoder<'_>,
+    shape: BlockSparseGqaDirectShape,
+    q: &Buffer,
+    k_cache: &Buffer,
+    v_cache: &Buffer,
+    block_indices: &Buffer,
+    query_ends: &Buffer,
+    out: &Buffer,
+    partial: &Buffer,
+    meta: &Buffer,
+    splits: usize,
+    blocks_per_split: usize,
+) -> Result<(), GpuError> {
+    if splits == 0 || splits > BLOCK_SPARSE_MAX_SPLITS {
+        return Err(GpuError::Encode(format!(
+            "block_sparse_gqa_split requires splits in 1..={BLOCK_SPARSE_MAX_SPLITS}, got {splits}"
+        )));
+    }
+    let q_bytes = shape.tokens * shape.num_q_heads * shape.head_dim * size_of::<f32>();
+    let kv_bytes = shape.cache_len * shape.kv_row_bytes;
+    let blk_bytes = shape.tokens * shape.topk_blocks * size_of::<i32>();
+    let qe_bytes = shape.tokens * size_of::<i32>();
+    check_min_bytes(q, q_bytes, "block_sparse_gqa_split.q")?;
+    check_min_bytes(k_cache, kv_bytes, "block_sparse_gqa_split.k_cache")?;
+    check_min_bytes(v_cache, kv_bytes, "block_sparse_gqa_split.v_cache")?;
+    if blk_bytes > 0 {
+        check_min_bytes(
+            block_indices,
+            blk_bytes,
+            "block_sparse_gqa_split.block_indices",
+        )?;
+    }
+    check_min_bytes(query_ends, qe_bytes, "block_sparse_gqa_split.query_ends")?;
+    check_min_bytes(out, q_bytes, "block_sparse_gqa_split.out")?;
+    if splits > 1 {
+        let split_slots = splits * shape.tokens * shape.num_q_heads;
+        check_min_bytes(
+            partial,
+            block_sparse_split_partial_bytes(split_slots, shape.head_dim),
+            "block_sparse_gqa_split.partial",
+        )?;
+        check_min_bytes(
+            meta,
+            block_sparse_split_meta_bytes(split_slots),
+            "block_sparse_gqa_split.meta",
+        )?;
+    }
+
+    let kernel = match shape.kv_format {
+        KvFormat::Fp32 => BLOCK_SPARSE_GQA_SPLIT_FP32_KERNEL,
+        KvFormat::Bf16 => BLOCK_SPARSE_GQA_SPLIT_BF16_KERNEL,
+        KvFormat::Int8 => BLOCK_SPARSE_GQA_SPLIT_INT8_KERNEL,
+    };
+    let gqa = shape.num_q_heads / shape.num_kv_heads;
+    let q_groups = gqa.div_ceil(8);
+    let tg_threads = gqa.min(8) * SIMDGROUP_WIDTH;
+    let params = shape.to_bytes(splits, blocks_per_split);
+
+    encoder.bind(0, q);
+    encoder.bind(1, k_cache);
+    encoder.bind(2, v_cache);
+    encoder.bind(3, block_indices);
+    encoder.bind(4, query_ends);
+    encoder.bind(5, if splits == 1 { out } else { partial });
+    encoder.bind(6, meta);
+    encoder.set_bytes(7, &params);
+    encoder.dispatch_threadgroups(
+        kernel,
+        shape.num_kv_heads * q_groups,
+        shape.tokens * splits,
+        tg_threads,
+    )?;
+
+    if splits > 1 {
+        encode_block_sparse_gqa_combine(
+            encoder,
+            shape.tokens,
+            shape.num_q_heads,
+            shape.head_dim,
+            splits,
+            partial,
+            meta,
+            out,
+        )?;
+    }
+    Ok(())
+}
+
+/// Encode Apple10+ Metal 4 `mpp::tensor_ops::matmul2d` block-sparse causal GQA
+/// (`block_sparse_gqa_tensor_hd{128,256}_{bf16,int8}`) with optional Split-KV
+/// combine.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_block_sparse_gqa_tensor(
+    encoder: &Encoder<'_>,
+    shape: BlockSparseGqaDirectShape,
+    q: &Buffer,
+    k_cache: &Buffer,
+    v_cache: &Buffer,
+    block_indices: &Buffer,
+    query_ends: &Buffer,
+    out: &Buffer,
+    partial: &Buffer,
+    meta: &Buffer,
+    splits: usize,
+    blocks_per_split: usize,
+) -> Result<(), GpuError> {
+    if splits == 0 || splits > BLOCK_SPARSE_MAX_SPLITS {
+        return Err(GpuError::Encode(format!(
+            "block_sparse_gqa_tensor requires splits in 1..={BLOCK_SPARSE_MAX_SPLITS}, got {splits}"
+        )));
+    }
+    let (kernel, tg_threads) = match (shape.head_dim, shape.kv_format) {
+        (256, KvFormat::Bf16) => (BLOCK_SPARSE_GQA_TENSOR_HD256_BF16_KERNEL, 128usize),
+        (256, KvFormat::Int8) => (BLOCK_SPARSE_GQA_TENSOR_HD256_INT8_KERNEL, 128usize),
+        (128, KvFormat::Bf16) => (BLOCK_SPARSE_GQA_TENSOR_HD128_BF16_KERNEL, 64usize),
+        (128, KvFormat::Int8) => (BLOCK_SPARSE_GQA_TENSOR_HD128_INT8_KERNEL, 64usize),
+        _ => {
+            return Err(GpuError::Encode(format!(
+                "block_sparse_gqa_tensor does not support head_dim={}, kv_format={:?}",
+                shape.head_dim, shape.kv_format
+            )));
+        }
+    };
+    let q_bytes = shape.tokens * shape.num_q_heads * shape.head_dim * size_of::<f32>();
+    let kv_bytes = shape.cache_len * shape.kv_row_bytes;
+    let blk_bytes = shape.tokens * shape.topk_blocks * size_of::<i32>();
+    let qe_bytes = shape.tokens * size_of::<i32>();
+    check_min_bytes(q, q_bytes, "block_sparse_gqa_tensor.q")?;
+    check_min_bytes(k_cache, kv_bytes, "block_sparse_gqa_tensor.k_cache")?;
+    check_min_bytes(v_cache, kv_bytes, "block_sparse_gqa_tensor.v_cache")?;
+    if blk_bytes > 0 {
+        check_min_bytes(
+            block_indices,
+            blk_bytes,
+            "block_sparse_gqa_tensor.block_indices",
+        )?;
+    }
+    check_min_bytes(query_ends, qe_bytes, "block_sparse_gqa_tensor.query_ends")?;
+    check_min_bytes(out, q_bytes, "block_sparse_gqa_tensor.out")?;
+    if splits > 1 {
+        let split_slots = splits * shape.tokens * shape.num_q_heads;
+        check_min_bytes(
+            partial,
+            block_sparse_split_partial_bytes(split_slots, shape.head_dim),
+            "block_sparse_gqa_tensor.partial",
+        )?;
+        check_min_bytes(
+            meta,
+            block_sparse_split_meta_bytes(split_slots),
+            "block_sparse_gqa_tensor.meta",
+        )?;
+    }
+
+    let gqa = shape.num_q_heads / shape.num_kv_heads;
+    let q_groups = gqa.div_ceil(16);
+    let params = shape.to_bytes(splits, blocks_per_split);
+
+    encoder.bind(0, q);
+    encoder.bind(1, k_cache);
+    encoder.bind(2, v_cache);
+    encoder.bind(3, block_indices);
+    encoder.bind(4, query_ends);
+    encoder.bind(5, if splits == 1 { out } else { partial });
+    encoder.bind(6, meta);
+    encoder.set_bytes(7, &params);
+    encoder.dispatch_threadgroups(
+        kernel,
+        shape.num_kv_heads * q_groups,
+        shape.tokens * splits,
+        tg_threads,
+    )?;
+
+    if splits > 1 {
+        encode_block_sparse_gqa_combine(
+            encoder,
+            shape.tokens,
+            shape.num_q_heads,
+            shape.head_dim,
+            splits,
+            partial,
+            meta,
+            out,
+        )?;
+    }
+    Ok(())
+}
+
+/// Dispatch direct-KV (`Fp32` / `Bf16` / `Int8`) block-sparse causal GQA using
+/// Apple10 Metal 4 TensorOps (`BF16`/`Int8`, `HD ∈ {128, 256}`, `gqa >= 4`)
+/// across both decode (Split-KV) and prefill when available, and zero-barrier
+/// GQA-shared Split-KV SIMD for `Fp32`, narrow GQA, other head dimensions, and
+/// non-TensorOps families.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_block_sparse_gqa_direct(
+    encoder: &Encoder<'_>,
+    shape: BlockSparseGqaDirectShape,
+    q: &Buffer,
+    k_cache: &Buffer,
+    v_cache: &Buffer,
+    block_indices: &Buffer,
+    query_ends: &Buffer,
+    out: &Buffer,
+    partial: &Buffer,
+    meta: &Buffer,
+    max_split_slots: usize,
+) -> Result<(), GpuError> {
+    let gqa = shape.num_q_heads / shape.num_kv_heads;
+    let tensor_supported = matches!(
+        (shape.head_dim, shape.kv_format),
+        (256 | 128, KvFormat::Bf16 | KvFormat::Int8)
+    );
+    // On Apple10, zero-barrier GQA-shared SIMD Split-KV beats TensorOps for tiny-batch
+    // BF16 decode (`tokens <= 4`, `gqa <= 8`: 0.51 vs 0.58 ms on 16K 10L) while TensorOps
+    // wins for all Int8 workloads (dequantized once per 16-key tile instead of per Q-head)
+    // and for BF16 `tokens > 4 || gqa > 8` (`1.8x` faster at `tokens = 512`).
+    let prefer_simd_bf16_decode =
+        shape.kv_format == KvFormat::Bf16 && shape.tokens <= 4 && gqa <= 8;
+    let use_tensor = gqa >= 4
+        && tensor_supported
+        && !prefer_simd_bf16_decode
+        && encoder.supports_block_sparse_tensor();
+
+    let qh_slots = shape.tokens * shape.num_q_heads;
+    let max_splits = max_split_slots.checked_div(qh_slots).unwrap_or(1).max(1);
+
+    if use_tensor {
+        let (splits, blocks_per_split) = plan_block_sparse_splits(shape, 16, max_splits);
+        encode_block_sparse_gqa_tensor(
+            encoder,
+            shape,
+            q,
+            k_cache,
+            v_cache,
+            block_indices,
+            query_ends,
+            out,
+            partial,
+            meta,
+            splits,
+            blocks_per_split,
+        )
+    } else {
+        let (splits, blocks_per_split) = plan_block_sparse_splits(shape, 8, max_splits);
+        encode_block_sparse_gqa_split(
+            encoder,
+            shape,
+            q,
+            k_cache,
+            v_cache,
+            block_indices,
+            query_ends,
+            out,
+            partial,
+            meta,
+            splits,
+            blocks_per_split,
+        )
+    }
+}
+
+/// Encode block-sparse causal GQA attention over selected block indices plus
+/// the incomplete trailing block.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_block_sparse_gqa(
+    encoder: &Encoder<'_>,
+    shape: BlockSparseGqaShape,
+    q: &Buffer,
+    k_cache: &Buffer,
+    v_cache: &Buffer,
+    block_indices: &Buffer,
+    query_ends: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    let q_bytes = shape.tokens * shape.num_q_heads * shape.head_dim * size_of::<f32>();
+    let kv_bytes = shape.cache_len * shape.num_kv_heads * shape.head_dim * size_of::<f32>();
+    let blk_bytes = shape.tokens * shape.topk_blocks * size_of::<i32>();
+    let qe_bytes = shape.tokens * size_of::<i32>();
+    check_min_bytes(q, q_bytes, "block_sparse_gqa.q")?;
+    check_min_bytes(k_cache, kv_bytes, "block_sparse_gqa.k_cache")?;
+    check_min_bytes(v_cache, kv_bytes, "block_sparse_gqa.v_cache")?;
+    if blk_bytes > 0 {
+        check_min_bytes(block_indices, blk_bytes, "block_sparse_gqa.block_indices")?;
+    }
+    check_min_bytes(query_ends, qe_bytes, "block_sparse_gqa.query_ends")?;
+    check_min_bytes(out, q_bytes, "block_sparse_gqa.out")?;
+
+    let params = shape.to_bytes();
+    encoder.bind(0, q);
+    encoder.bind(1, k_cache);
+    encoder.bind(2, v_cache);
+    encoder.bind(3, block_indices);
+    encoder.bind(4, query_ends);
+    encoder.bind(5, out);
+    encoder.set_bytes(6, &params);
+    encoder.dispatch_threadgroups(
+        BLOCK_SPARSE_GQA_KERNEL,
+        shape.num_q_heads,
+        shape.tokens,
+        BLOCK_SPARSE_TG_THREADS,
+    )
+}
+
+/// Shape descriptor for [`encode_hc_split_silu_inject_gate`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HcSplitSiluInjectShape {
+    pub tokens: usize,
+    pub lowrank: usize,
+    pub num_streams: usize,
+    pub src_stride: usize,
+    pub inv_scale: f32,
+}
+
+impl HcSplitSiluInjectShape {
+    pub fn new(
+        tokens: usize,
+        lowrank: usize,
+        num_streams: usize,
+        src_stride: usize,
+        inv_scale: f32,
+    ) -> Result<Self, GpuError> {
+        if tokens == 0
+            || lowrank == 0
+            || num_streams == 0
+            || src_stride < lowrank.saturating_add(num_streams)
+            || !inv_scale.is_finite()
+        {
+            return Err(GpuError::Encode(
+                "HcSplitSiluInjectShape has invalid dimensions or non-finite inv_scale".to_owned(),
+            ));
+        }
+        Ok(Self {
+            tokens,
+            lowrank,
+            num_streams,
+            src_stride,
+            inv_scale,
+        })
+    }
+
+    fn to_bytes(self) -> [u8; 20] {
+        let mut out = [0u8; 20];
+        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
+        out[4..8].copy_from_slice(&(self.lowrank as u32).to_le_bytes());
+        out[8..12].copy_from_slice(&(self.num_streams as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&(self.src_stride as u32).to_le_bytes());
+        out[16..20].copy_from_slice(&self.inv_scale.to_le_bytes());
+        out
+    }
+}
+
+/// Encode fused folded `[tokens, lowrank + num_streams]` SiLU down-scale + `2 * sigmoid`
+/// injection gates in a single pass.
+pub fn encode_hc_split_silu_inject_gate(
+    encoder: &Encoder<'_>,
+    shape: HcSplitSiluInjectShape,
+    src: &Buffer,
+    down_out: &Buffer,
+    inject_out: &Buffer,
+) -> Result<(), GpuError> {
+    let row_out = shape.lowrank + shape.num_streams;
+    let src_bytes = ((shape.tokens - 1) * shape.src_stride + row_out) * size_of::<f32>();
+    let down_bytes = shape.tokens * shape.lowrank * size_of::<f32>();
+    let inject_bytes = shape.tokens * shape.num_streams * size_of::<f32>();
+    check_min_bytes(src, src_bytes, "hc_split_silu_inject_gate.src")?;
+    check_min_bytes(down_out, down_bytes, "hc_split_silu_inject_gate.down_out")?;
+    check_min_bytes(
+        inject_out,
+        inject_bytes,
+        "hc_split_silu_inject_gate.inject_out",
+    )?;
+    let params = shape.to_bytes();
+    encoder.bind(0, src);
+    encoder.bind(1, down_out);
+    encoder.bind(2, inject_out);
+    encoder.set_bytes(3, &params);
+    encoder.dispatch_1d(HC_SPLIT_SILU_INJECT_GATE_KERNEL, shape.tokens * row_out)
+}
+
+/// Shape descriptor for [`encode_hc_inject_scale_add_rmsnorm`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HcInjectRmsNormShape {
+    pub tokens: usize,
+    pub num_streams: usize,
+    pub hidden_size: usize,
+    pub eps: f32,
+}
+
+impl HcInjectRmsNormShape {
+    pub fn new(
+        tokens: usize,
+        num_streams: usize,
+        hidden_size: usize,
+        eps: f32,
+    ) -> Result<Self, GpuError> {
+        if tokens == 0 || num_streams == 0 || hidden_size == 0 || !eps.is_finite() || eps <= 0.0 {
+            return Err(GpuError::Encode(
+                "HcInjectRmsNormShape requires non-zero dims and positive finite eps".to_owned(),
+            ));
+        }
+        Ok(Self {
+            tokens,
+            num_streams,
+            hidden_size,
+            eps,
+        })
+    }
+
+    fn to_bytes_with_bf16_rows(self, branch_bf16_rows: usize) -> [u8; 20] {
+        let mut out = [0u8; 20];
+        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
+        out[4..8].copy_from_slice(&(self.num_streams as u32).to_le_bytes());
+        out[8..12].copy_from_slice(&(self.hidden_size as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&self.eps.to_le_bytes());
+        out[16..20].copy_from_slice(&(branch_bf16_rows as u32).to_le_bytes());
+        out
+    }
+}
+
+/// Encode fused `hc_inject_scale_add` + next sublayer `grouped_rmsnorm` in one pass.
+/// `hyper_out` may alias `hyper_in`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_inject_scale_add_rmsnorm(
+    encoder: &Encoder<'_>,
+    shape: HcInjectRmsNormShape,
+    hyper_in: &Buffer,
+    branch: &Buffer,
+    inject_w: &Buffer,
+    norm_weight: &Buffer,
+    hyper_out: &Buffer,
+    norm_out: &Buffer,
+) -> Result<(), GpuError> {
+    encode_hc_inject_scale_add_rmsnorm_bf16_rows(
+        encoder,
+        shape,
+        0,
+        hyper_in,
+        branch,
+        inject_w,
+        norm_weight,
+        hyper_out,
+        norm_out,
+    )
+}
+
+/// Like [`encode_hc_inject_scale_add_rmsnorm`], optionally reducing `branch_bf16_rows`
+/// (`> 0`, `shape.tokens == 1`) pre-weighted BF16 rows from `branch` directly in registers.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_inject_scale_add_rmsnorm_bf16_rows(
+    encoder: &Encoder<'_>,
+    shape: HcInjectRmsNormShape,
+    branch_bf16_rows: usize,
+    hyper_in: &Buffer,
+    branch: &Buffer,
+    inject_w: &Buffer,
+    norm_weight: &Buffer,
+    hyper_out: &Buffer,
+    norm_out: &Buffer,
+) -> Result<(), GpuError> {
+    if branch_bf16_rows > 0 && shape.tokens != 1 {
+        return Err(GpuError::Encode(
+            "hc_inject_rmsnorm branch_bf16_rows > 0 requires tokens == 1".to_owned(),
+        ));
+    }
+    let stream_bytes = shape.tokens * shape.num_streams * shape.hidden_size * size_of::<f32>();
+    let branch_bytes = if branch_bf16_rows > 0 {
+        branch_bf16_rows * shape.hidden_size * size_of::<u16>()
+    } else {
+        shape.tokens * shape.hidden_size * size_of::<f32>()
+    };
+    let w_bytes = shape.tokens * shape.num_streams * size_of::<f32>();
+    let nw_bytes = shape.num_streams * shape.hidden_size * size_of::<f32>();
+    check_min_bytes(hyper_in, stream_bytes, "hc_inject_rmsnorm.hyper_in")?;
+    check_min_bytes(branch, branch_bytes, "hc_inject_rmsnorm.branch")?;
+    check_min_bytes(inject_w, w_bytes, "hc_inject_rmsnorm.inject_w")?;
+    check_min_bytes(norm_weight, nw_bytes, "hc_inject_rmsnorm.norm_weight")?;
+    check_min_bytes(hyper_out, stream_bytes, "hc_inject_rmsnorm.hyper_out")?;
+    check_min_bytes(norm_out, stream_bytes, "hc_inject_rmsnorm.norm_out")?;
+
+    let branch_aligned = if branch_bf16_rows > 0 {
+        branch.span.start().is_multiple_of(8)
+    } else {
+        branch.span.start().is_multiple_of(16)
+    };
+    let vec4_ok = shape.hidden_size.is_multiple_of(4)
+        && shape.hidden_size <= 2048
+        && hyper_in.span.start().is_multiple_of(16)
+        && branch_aligned
+        && norm_weight.span.start().is_multiple_of(16)
+        && hyper_out.span.start().is_multiple_of(16)
+        && norm_out.span.start().is_multiple_of(16);
+    let threads = if vec4_ok {
+        256
+    } else {
+        reduction_threads(shape.hidden_size).min(128)
+    };
+    let params = shape.to_bytes_with_bf16_rows(branch_bf16_rows);
+    encoder.bind(0, hyper_in);
+    encoder.bind(1, branch);
+    encoder.bind(2, inject_w);
+    encoder.bind(3, norm_weight);
+    encoder.bind(4, hyper_out);
+    encoder.bind(5, norm_out);
+    encoder.set_bytes(6, &params);
+    encoder.dispatch_threadgroups(
+        HC_INJECT_SCALE_ADD_RMSNORM_KERNEL,
+        shape.tokens * shape.num_streams,
+        1,
+        threads,
+    )
+}
+
+/// Shape descriptor for [`encode_hc_up_gated_mix_q4_g64_r1`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HcUpGatedMixQ4Shape {
+    pub num_streams: usize,
+    pub hidden_size: usize,
+    pub lowrank: usize,
+}
+
+impl HcUpGatedMixQ4Shape {
+    pub fn new(num_streams: usize, hidden_size: usize, lowrank: usize) -> Result<Self, GpuError> {
+        if num_streams == 0
+            || num_streams > 8
+            || hidden_size == 0
+            || lowrank == 0
+            || !lowrank.is_multiple_of(64)
+        {
+            return Err(GpuError::Encode(
+                "HcUpGatedMixQ4Shape requires num_streams in 1..=8, hidden_size > 0, and 64-aligned lowrank".to_owned(),
+            ));
+        }
+        Ok(Self {
+            num_streams,
+            hidden_size,
+            lowrank,
+        })
+    }
+
+    fn to_bytes(self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&(self.num_streams as u32).to_le_bytes());
+        out[4..8].copy_from_slice(&(self.hidden_size as u32).to_le_bytes());
+        out[8..12].copy_from_slice(&(self.lowrank as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&(1.0f32 / self.num_streams as f32).to_le_bytes());
+        out
+    }
+}
+
+/// Encode single-token (`M = 1`) fused Q4G64 `input_mix_up` + `hc_gated_mix`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_up_gated_mix_q4_g64_r1(
+    encoder: &Encoder<'_>,
+    shape: HcUpGatedMixQ4Shape,
+    down_act: &Buffer,
+    normed: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    if !down_act.span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "hc_up_gated_mix_q4_g64_r1 requires 16-byte aligned down_act".to_owned(),
+        ));
+    }
+    let out_rows = shape.num_streams * shape.hidden_size;
+    check_min_bytes(
+        down_act,
+        shape.lowrank * size_of::<f32>(),
+        "hc_up_gated_mix.down_act",
+    )?;
+    check_min_bytes(
+        normed,
+        out_rows * size_of::<f32>(),
+        "hc_up_gated_mix.normed",
+    )?;
+    check_min_bytes(
+        packed,
+        out_rows * (shape.lowrank / 8) * size_of::<u32>(),
+        "hc_up_gated_mix.packed",
+    )?;
+    check_min_bytes(
+        scales,
+        out_rows * (shape.lowrank / 64) * size_of::<u16>(),
+        "hc_up_gated_mix.scales",
+    )?;
+    check_min_bytes(
+        biases,
+        out_rows * (shape.lowrank / 64) * size_of::<u16>(),
+        "hc_up_gated_mix.biases",
+    )?;
+    check_min_bytes(
+        out,
+        shape.hidden_size * size_of::<f32>(),
+        "hc_up_gated_mix.out",
+    )?;
+
+    let params = shape.to_bytes();
+    encoder.bind(0, down_act);
+    encoder.bind(1, normed);
+    encoder.bind(2, packed);
+    encoder.bind(3, scales);
+    encoder.bind(4, biases);
+    encoder.bind(5, out);
+    encoder.set_bytes(6, &params);
+    encoder.dispatch_threadgroups(
+        HC_UP_GATED_MIX_Q4_G64_R1_KERNEL,
+        shape.hidden_size.div_ceil(4),
+        1,
+        128,
+    )
+}
+
+/// Shape descriptor for [`encode_gdn_decode_prep_f32`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GdnDecodePrepShape {
+    pub conv_dim: usize,
+    pub num_v_heads: usize,
+    pub num_k_heads: usize,
+    pub k_head_dim: usize,
+    pub eps: f32,
+}
+
+impl GdnDecodePrepShape {
+    pub fn new(
+        conv_dim: usize,
+        num_v_heads: usize,
+        num_k_heads: usize,
+        k_head_dim: usize,
+        eps: f32,
+    ) -> Result<Self, GpuError> {
+        if conv_dim == 0
+            || !conv_dim.is_multiple_of(4)
+            || num_v_heads == 0
+            || num_k_heads == 0
+            || k_head_dim != 128
+            || 2 * num_k_heads * k_head_dim > conv_dim
+            || !eps.is_finite()
+            || eps <= 0.0
+        {
+            return Err(GpuError::Encode(
+                "GdnDecodePrepShape requires 4-aligned conv_dim, k_head_dim=128, and valid head counts".to_owned(),
+            ));
+        }
+        Ok(Self {
+            conv_dim,
+            num_v_heads,
+            num_k_heads,
+            k_head_dim,
+            eps,
+        })
+    }
+
+    fn to_bytes(self) -> [u8; 24] {
+        let mut out = [0u8; 24];
+        let inv_scale = 1.0f32 / (self.k_head_dim as f32).sqrt();
+        out[0..4].copy_from_slice(&(self.conv_dim as u32).to_le_bytes());
+        out[4..8].copy_from_slice(&(self.num_v_heads as u32).to_le_bytes());
+        out[8..12].copy_from_slice(&(self.num_k_heads as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&(self.k_head_dim as u32).to_le_bytes());
+        out[16..20].copy_from_slice(&inv_scale.to_le_bytes());
+        out[20..24].copy_from_slice(&self.eps.to_le_bytes());
+        out
+    }
+}
+
+/// Encode single-token (`M = 1`) exact FP32 GDN prep (`conv1d_silu + normalize_qk + gdn_gates`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gdn_decode_prep_f32(
+    encoder: &Encoder<'_>,
+    shape: GdnDecodePrepShape,
+    qkv: &Buffer,
+    a: &Buffer,
+    b: &Buffer,
+    conv_weight: &Buffer,
+    a_log: &Buffer,
+    dt_bias: &Buffer,
+    conv_out: &Buffer,
+    conv_state: &Buffer,
+    g_out: &Buffer,
+    beta_out: &Buffer,
+) -> Result<(), GpuError> {
+    if !qkv.span.start().is_multiple_of(16)
+        || !conv_out.span.start().is_multiple_of(16)
+        || !conv_state.span.start().is_multiple_of(16)
+    {
+        return Err(GpuError::Encode(
+            "gdn_decode_prep_f32 requires 16-byte aligned qkv, conv_out, and conv_state".to_owned(),
+        ));
+    }
+    check_min_bytes(
+        qkv,
+        shape.conv_dim * size_of::<f32>(),
+        "gdn_decode_prep.qkv",
+    )?;
+    check_min_bytes(a, shape.num_v_heads * size_of::<f32>(), "gdn_decode_prep.a")?;
+    check_min_bytes(b, shape.num_v_heads * size_of::<f32>(), "gdn_decode_prep.b")?;
+    check_min_bytes(
+        conv_weight,
+        shape.conv_dim * 4 * size_of::<u16>(),
+        "gdn_decode_prep.conv_weight",
+    )?;
+    check_min_bytes(
+        a_log,
+        shape.num_v_heads * size_of::<f32>(),
+        "gdn_decode_prep.a_log",
+    )?;
+    check_min_bytes(
+        dt_bias,
+        shape.num_v_heads * size_of::<f32>(),
+        "gdn_decode_prep.dt_bias",
+    )?;
+    check_min_bytes(
+        conv_out,
+        shape.conv_dim * size_of::<f32>(),
+        "gdn_decode_prep.conv_out",
+    )?;
+    check_min_bytes(
+        conv_state,
+        3 * shape.conv_dim * size_of::<f32>(),
+        "gdn_decode_prep.conv_state",
+    )?;
+    check_min_bytes(
+        g_out,
+        shape.num_v_heads * size_of::<f32>(),
+        "gdn_decode_prep.g_out",
+    )?;
+    check_min_bytes(
+        beta_out,
+        shape.num_v_heads * size_of::<f32>(),
+        "gdn_decode_prep.beta_out",
+    )?;
+
+    let params = shape.to_bytes();
+    let conv_groups = (shape.conv_dim / 4).div_ceil(128);
+    let gate_groups = shape.num_v_heads.div_ceil(128);
+    encoder.bind(0, qkv);
+    encoder.bind(1, a);
+    encoder.bind(2, b);
+    encoder.bind(3, conv_weight);
+    encoder.bind(4, a_log);
+    encoder.bind(5, dt_bias);
+    encoder.bind(6, conv_out);
+    encoder.bind(7, conv_state);
+    encoder.bind(8, g_out);
+    encoder.bind(9, beta_out);
+    encoder.set_bytes(10, &params);
+    encoder.dispatch_threadgroups(GDN_DECODE_PREP_KERNEL, conv_groups + gate_groups, 1, 128)
+}
+
+/// Encode fused per-head `RMSNorm(delta_out, norm_weight, eps) * sigmoid(z)` -> FP32 `out`
+/// (`head_dim == 128`). Supports dense FP32 `z` (`z_bf16_cfg = None`) or strided BF16 `z`
+/// (`z_bf16_cfg = Some((z_col_offset, z_row_stride))`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gdn_norm_sigmoid_f32(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    heads: usize,
+    head_dim: usize,
+    eps: f32,
+    delta_out: &Buffer,
+    z: &Buffer,
+    z_bf16_cfg: Option<(usize, usize)>,
+    norm_weight: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    if rows == 0 || heads == 0 || head_dim != 128 || !eps.is_finite() || eps <= 0.0 {
+        return Err(GpuError::Encode(
+            "gdn_norm_sigmoid_f32 requires rows>0, heads>0, head_dim=128, and positive eps"
+                .to_owned(),
+        ));
+    }
+    if !delta_out.span.start().is_multiple_of(16)
+        || !norm_weight.span.start().is_multiple_of(16)
+        || !out.span.start().is_multiple_of(16)
+    {
+        return Err(GpuError::Encode(
+            "gdn_norm_sigmoid_f32 requires 16-byte aligned delta_out, norm_weight, and out"
+                .to_owned(),
+        ));
+    }
+    let cols = heads * head_dim;
+    let (z_col_off, z_stride, z_bytes) = match z_bf16_cfg {
+        Some((col_off, stride)) => {
+            if !col_off.is_multiple_of(4) || !stride.is_multiple_of(4) || col_off + cols > stride {
+                return Err(GpuError::Encode(
+                    "gdn_norm_sigmoid_f32 invalid strided BF16 z bounds".to_owned(),
+                ));
+            }
+            (
+                col_off as u32,
+                stride as u32,
+                rows * stride * size_of::<u16>(),
+            )
+        }
+        None => {
+            if !z.span.start().is_multiple_of(16) {
+                return Err(GpuError::Encode(
+                    "gdn_norm_sigmoid_f32 requires 16-byte aligned dense FP32 z".to_owned(),
+                ));
+            }
+            (0u32, 0u32, rows * cols * size_of::<f32>())
+        }
+    };
+    check_min_bytes(
+        delta_out,
+        rows * cols * size_of::<f32>(),
+        "gdn_norm_sigmoid.delta_out",
+    )?;
+    check_min_bytes(z, z_bytes, "gdn_norm_sigmoid.z")?;
+    check_min_bytes(
+        norm_weight,
+        head_dim * size_of::<f32>(),
+        "gdn_norm_sigmoid.norm_weight",
+    )?;
+    check_min_bytes(out, rows * cols * size_of::<f32>(), "gdn_norm_sigmoid.out")?;
+
+    let mut params = [0u8; 24];
+    params[0..4].copy_from_slice(&(rows as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(heads as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(head_dim as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&eps.to_le_bytes());
+    params[16..20].copy_from_slice(&z_col_off.to_le_bytes());
+    params[20..24].copy_from_slice(&z_stride.to_le_bytes());
+    encoder.bind(0, delta_out);
+    encoder.bind(1, z);
+    encoder.bind(2, norm_weight);
+    encoder.bind(3, out);
+    encoder.set_bytes(4, &params);
+    encoder.dispatch_threadgroups(GDN_NORM_SIGMOID_KERNEL, heads.div_ceil(4), rows, 128)
+}
+
+/// Encode single-token (`M = 1`) 4-row register-shared x `SK = 4` Q4G64 `down_and_inject`
+/// (or `MixOnly` `down` when `inject_out.is_none()`) GEMV + SiLU + `2 * sigmoid` gates.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_down_inject_q4_g64_r1(
+    encoder: &Encoder<'_>,
+    lowrank: usize,
+    inject_rows: usize,
+    in_features: usize,
+    inv_scale: f32,
+    normed: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    down_out: &Buffer,
+    inject_out: Option<&Buffer>,
+) -> Result<(), GpuError> {
+    if lowrank == 0 || in_features == 0 || !in_features.is_multiple_of(64) || !inv_scale.is_finite()
+    {
+        return Err(GpuError::Encode(
+            "hc_down_inject_q4_g64_r1 requires lowrank > 0, 64-aligned in_features, and finite inv_scale"
+                .to_owned(),
+        ));
+    }
+    if !normed.span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "hc_down_inject_q4_g64_r1 requires 16-byte aligned normed buffer".to_owned(),
+        ));
+    }
+    if inject_rows > 0 && inject_out.is_none() {
+        return Err(GpuError::Encode(
+            "hc_down_inject_q4_g64_r1 requires inject_out when inject_rows > 0".to_owned(),
+        ));
+    }
+    let total_out = lowrank + inject_rows;
+    let groups = in_features / 64;
+    check_min_bytes(
+        normed,
+        in_features * size_of::<f32>(),
+        "hc_down_inject_q4.normed",
+    )?;
+    check_min_bytes(
+        packed,
+        total_out * (in_features / 8) * size_of::<u32>(),
+        "hc_down_inject_q4.packed",
+    )?;
+    check_min_bytes(
+        scales,
+        total_out * groups * size_of::<u16>(),
+        "hc_down_inject_q4.scales",
+    )?;
+    check_min_bytes(
+        biases,
+        total_out * groups * size_of::<u16>(),
+        "hc_down_inject_q4.biases",
+    )?;
+    check_min_bytes(
+        down_out,
+        lowrank * size_of::<f32>(),
+        "hc_down_inject_q4.down_out",
+    )?;
+    if let Some(inj) = inject_out {
+        check_min_bytes(
+            inj,
+            inject_rows * size_of::<f32>(),
+            "hc_down_inject_q4.inject_out",
+        )?;
+    }
+
+    let mut params = [0u8; 16];
+    params[0..4].copy_from_slice(&(lowrank as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(inject_rows as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(in_features as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&inv_scale.to_le_bytes());
+    encoder.bind(0, normed);
+    encoder.bind(1, packed);
+    encoder.bind(2, scales);
+    encoder.bind(3, biases);
+    encoder.bind(4, down_out);
+    encoder.bind(5, inject_out.unwrap_or(down_out));
+    encoder.set_bytes(6, &params);
+    encoder.dispatch_threadgroups(
+        HC_DOWN_INJECT_Q4_G64_R1_KERNEL,
+        total_out.div_ceil(4),
+        1,
+        128,
+    )
+}
+
+/// Minimum scratch byte capacity required for `part_buf` in [`encode_hc_mxu_g64_r1`].
+pub const fn hc_mxu_r1_part_bytes(lowrank: usize, inject_rows: usize) -> usize {
+    let part_stride = (lowrank + inject_rows).next_multiple_of(32);
+    8 * part_stride * size_of::<f32>()
+}
+
+/// Encode single-token (`M = 1`) 2-launch MXU-repacked `down_and_inject` (`2D` Split-K
+/// `uint4` coalesced partial GEMV) + fused Split-K reduction + SiLU/inject-gate +
+/// MXU-repacked `input_mix_up` + `hc_gated_mix`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_mxu_g64_r1(
+    encoder: &Encoder<'_>,
+    num_streams: usize,
+    hidden_size: usize,
+    lowrank: usize,
+    inject_rows: usize,
+    inv_down_scale: f32,
+    normed: &Buffer,
+    down_mxu: &MxuQ4Weight,
+    up_mxu: &MxuQ4Weight,
+    part_buf: &Buffer,
+    mixed_out: &Buffer,
+    inject_out: Option<&Buffer>,
+) -> Result<(), GpuError> {
+    let total_down_out = lowrank + inject_rows;
+    let hc_hidden = num_streams * hidden_size;
+    if num_streams == 0
+        || num_streams > 4
+        || hidden_size == 0
+        || !hidden_size.is_multiple_of(32)
+        || lowrank == 0
+        || !lowrank.is_multiple_of(64)
+        || lowrank > 512
+        || !hc_hidden.is_multiple_of(64)
+        || !inv_down_scale.is_finite()
+    {
+        return Err(GpuError::Encode(
+            "hc_mxu_g64_r1 requires num_streams in 1..=4, 32-aligned hidden_size, and 64-aligned lowrank <= 512".to_owned(),
+        ));
+    }
+    if down_mxu.group_size != MxuGroupSize::G64
+        || up_mxu.group_size != MxuGroupSize::G64
+        || down_mxu.out_features != total_down_out
+        || down_mxu.in_features < hc_hidden
+        || up_mxu.out_features != hc_hidden
+        || up_mxu.in_features < lowrank
+    {
+        return Err(GpuError::Encode(
+            "hc_mxu_g64_r1 MxuQ4Weight geometry mismatch".to_owned(),
+        ));
+    }
+    if !normed.span.start().is_multiple_of(16)
+        || !down_mxu.packed.span.start().is_multiple_of(16)
+        || !up_mxu.packed.span.start().is_multiple_of(16)
+    {
+        return Err(GpuError::Encode(
+            "hc_mxu_g64_r1 requires 16-byte aligned normed and MXU weight buffers".to_owned(),
+        ));
+    }
+    if inject_rows > 0 && inject_out.is_none() {
+        return Err(GpuError::Encode(
+            "hc_mxu_g64_r1 requires inject_out when inject_rows > 0".to_owned(),
+        ));
+    }
+    let (down_pk_b, down_mt_b) = mxu_q4_bytes(
+        down_mxu.out_features,
+        down_mxu.in_features,
+        MxuGroupSize::G64,
+    )?;
+    let (up_pk_b, up_mt_b) =
+        mxu_q4_bytes(up_mxu.out_features, up_mxu.in_features, MxuGroupSize::G64)?;
+    check_min_bytes(&down_mxu.packed, down_pk_b, "hc_mxu_r1.down_packed")?;
+    check_min_bytes(&down_mxu.meta, down_mt_b, "hc_mxu_r1.down_meta")?;
+    check_min_bytes(&up_mxu.packed, up_pk_b, "hc_mxu_r1.up_packed")?;
+    check_min_bytes(&up_mxu.meta, up_mt_b, "hc_mxu_r1.up_meta")?;
+    check_min_bytes(normed, hc_hidden * size_of::<f32>(), "hc_mxu_r1.normed")?;
+    check_min_bytes(
+        mixed_out,
+        hidden_size * size_of::<f32>(),
+        "hc_mxu_r1.mixed_out",
+    )?;
+    if let Some(inj) = inject_out {
+        check_min_bytes(inj, inject_rows * size_of::<f32>(), "hc_mxu_r1.inject_out")?;
+    }
+
+    let down_k_groups = hc_hidden / 64;
+    let k_splits = down_k_groups.div_ceil(16).clamp(1, 8);
+    let part_stride = total_down_out.next_multiple_of(32);
+    check_min_bytes(
+        part_buf,
+        k_splits * part_stride * size_of::<f32>(),
+        "hc_mxu_r1.part_buf",
+    )?;
+
+    let down_k_total = down_mxu.in_features / 64;
+    let down_flags = if down_mxu.zero_point { 2u32 } else { 0u32 };
+    let mut p_down = [0u8; 20];
+    p_down[0..4].copy_from_slice(&(total_down_out as u32).to_le_bytes());
+    p_down[4..8].copy_from_slice(&(hc_hidden as u32).to_le_bytes());
+    p_down[8..12].copy_from_slice(&(down_k_total as u32).to_le_bytes());
+    p_down[12..16].copy_from_slice(&(k_splits as u32).to_le_bytes());
+    p_down[16..20].copy_from_slice(&down_flags.to_le_bytes());
+    encoder.bind(0, normed);
+    encoder.bind(1, &down_mxu.packed);
+    encoder.bind(2, &down_mxu.meta);
+    encoder.bind(3, part_buf);
+    encoder.set_bytes(4, &p_down);
+    let down_half_blocks =
+        2 * total_down_out.div_ceil(32) - usize::from((1..=4).contains(&(total_down_out % 32)));
+    encoder.dispatch_threadgroups(
+        HC_DOWN_INJECT_Q4_MXU_PART_G64_R1_KERNEL,
+        down_half_blocks,
+        k_splits,
+        256,
+    )?;
+
+    let up_k_total = up_mxu.in_features / 64;
+    let up_flags = if up_mxu.zero_point { 2u32 } else { 0u32 };
+    let inv_streams = 1.0f32 / (num_streams as f32);
+    let mut p_up = [0u8; 36];
+    p_up[0..4].copy_from_slice(&(num_streams as u32).to_le_bytes());
+    p_up[4..8].copy_from_slice(&(hidden_size as u32).to_le_bytes());
+    p_up[8..12].copy_from_slice(&(lowrank as u32).to_le_bytes());
+    p_up[12..16].copy_from_slice(&(inject_rows as u32).to_le_bytes());
+    p_up[16..20].copy_from_slice(&(k_splits as u32).to_le_bytes());
+    p_up[20..24].copy_from_slice(&(up_k_total as u32).to_le_bytes());
+    p_up[24..28].copy_from_slice(&up_flags.to_le_bytes());
+    p_up[28..32].copy_from_slice(&inv_down_scale.to_le_bytes());
+    p_up[32..36].copy_from_slice(&inv_streams.to_le_bytes());
+    encoder.bind(0, part_buf);
+    encoder.bind(1, normed);
+    encoder.bind(2, &up_mxu.packed);
+    encoder.bind(3, &up_mxu.meta);
+    encoder.bind(4, mixed_out);
+    encoder.bind(5, inject_out.unwrap_or(mixed_out));
+    encoder.set_bytes(6, &p_up);
+    encoder.dispatch_threadgroups(
+        HC_UP_GATED_MIX_Q4_MXU_G64_R1_KERNEL,
+        hidden_size / 16,
+        1,
+        256,
+    )
+}
+
+/// Encode per-lane single-token GDN decode prep reading directly from row `row_idx`
+/// of a strided BF16 `qzba` buffer (`[qkv, z, b, a]`, `row_stride = conv_dim + z_cols + 2 * num_v_heads`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gdn_decode_prep_bf16_strided_f32(
+    encoder: &Encoder<'_>,
+    shape: GdnDecodePrepShape,
+    row_idx: usize,
+    total_rows: usize,
+    z_cols: usize,
+    qzba_bf16: &Buffer,
+    conv_weight: &Buffer,
+    a_log: &Buffer,
+    dt_bias: &Buffer,
+    conv_out: &Buffer,
+    conv_state: &Buffer,
+    g_out: &Buffer,
+    beta_out: &Buffer,
+) -> Result<(), GpuError> {
+    let row_stride = shape.conv_dim + z_cols + 2 * shape.num_v_heads;
+    if total_rows == 0
+        || row_idx >= total_rows
+        || !z_cols.is_multiple_of(4)
+        || !row_stride.is_multiple_of(4)
+    {
+        return Err(GpuError::Encode(
+            "gdn_decode_prep_bf16_strided_f32 invalid row bounds or stride".to_owned(),
+        ));
+    }
+    if !qzba_bf16.span.start().is_multiple_of(8)
+        || !conv_out.span.start().is_multiple_of(16)
+        || !conv_state.span.start().is_multiple_of(16)
+    {
+        return Err(GpuError::Encode(
+            "gdn_decode_prep_bf16_strided_f32 requires aligned qzba_bf16, conv_out, and conv_state"
+                .to_owned(),
+        ));
+    }
+    check_min_bytes(
+        qzba_bf16,
+        total_rows * row_stride * size_of::<u16>(),
+        "gdn_decode_prep_bf16.qzba_bf16",
+    )?;
+    check_min_bytes(
+        conv_weight,
+        shape.conv_dim * 4 * size_of::<u16>(),
+        "gdn_decode_prep_bf16.conv_weight",
+    )?;
+    check_min_bytes(
+        a_log,
+        shape.num_v_heads * size_of::<f32>(),
+        "gdn_decode_prep_bf16.a_log",
+    )?;
+    check_min_bytes(
+        dt_bias,
+        shape.num_v_heads * size_of::<f32>(),
+        "gdn_decode_prep_bf16.dt_bias",
+    )?;
+    check_min_bytes(
+        conv_out,
+        total_rows * shape.conv_dim * size_of::<f32>(),
+        "gdn_decode_prep_bf16.conv_out",
+    )?;
+    check_min_bytes(
+        conv_state,
+        3 * shape.conv_dim * size_of::<f32>(),
+        "gdn_decode_prep_bf16.conv_state",
+    )?;
+    check_min_bytes(
+        g_out,
+        total_rows * shape.num_v_heads * size_of::<f32>(),
+        "gdn_decode_prep_bf16.g_out",
+    )?;
+    check_min_bytes(
+        beta_out,
+        total_rows * shape.num_v_heads * size_of::<f32>(),
+        "gdn_decode_prep_bf16.beta_out",
+    )?;
+
+    let inv_scale = 1.0f32 / (shape.k_head_dim as f32).sqrt();
+    let mut params = [0u8; 36];
+    params[0..4].copy_from_slice(&(row_idx as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(shape.conv_dim as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(z_cols as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&(row_stride as u32).to_le_bytes());
+    params[16..20].copy_from_slice(&(shape.num_v_heads as u32).to_le_bytes());
+    params[20..24].copy_from_slice(&(shape.num_k_heads as u32).to_le_bytes());
+    params[24..28].copy_from_slice(&(shape.k_head_dim as u32).to_le_bytes());
+    params[28..32].copy_from_slice(&inv_scale.to_le_bytes());
+    params[32..36].copy_from_slice(&shape.eps.to_le_bytes());
+
+    let conv_groups = (shape.conv_dim / 4).div_ceil(128);
+    let gate_groups = shape.num_v_heads.div_ceil(128);
+    encoder.bind(0, qzba_bf16);
+    encoder.bind(1, conv_weight);
+    encoder.bind(2, a_log);
+    encoder.bind(3, dt_bias);
+    encoder.bind(4, conv_out);
+    encoder.bind(5, conv_state);
+    encoder.bind(6, g_out);
+    encoder.bind(7, beta_out);
+    encoder.set_bytes(8, &params);
+    encoder.dispatch_threadgroups(
+        GDN_DECODE_PREP_BF16_STRIDED_KERNEL,
+        conv_groups + gate_groups,
+        1,
+        128,
+    )
+}
+
+/// Maximum concurrent decode lanes batched by [`encode_gdn_decode_prep_bf16_batched8_f32`]
+/// and [`encode_gdn_step_batched8_r1_f32`].
+pub const MAX_GDN_BATCHED_DECODE_LANES: usize = 8;
+
+/// Encode up to 8 concurrent single-token GDN decode prep lanes reading from strided BF16
+/// `qzba` rows (`row_indices[lane]`) and updating independent per-lane `conv_states[lane]`
+/// buffers in one 2D dispatch.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gdn_decode_prep_bf16_batched8_f32(
+    encoder: &Encoder<'_>,
+    shape: GdnDecodePrepShape,
+    row_indices: &[usize],
+    total_rows: usize,
+    z_cols: usize,
+    qzba_bf16: &Buffer,
+    conv_weight: &Buffer,
+    a_log: &Buffer,
+    dt_bias: &Buffer,
+    conv_states: &[&Buffer],
+    conv_out: &Buffer,
+    g_out: &Buffer,
+    beta_out: &Buffer,
+) -> Result<(), GpuError> {
+    let num_lanes = row_indices.len();
+    let row_stride = shape.conv_dim + z_cols + 2 * shape.num_v_heads;
+    if num_lanes == 0
+        || num_lanes > MAX_GDN_BATCHED_DECODE_LANES
+        || conv_states.len() != num_lanes
+        || total_rows == 0
+        || !z_cols.is_multiple_of(4)
+        || !row_stride.is_multiple_of(4)
+    {
+        return Err(GpuError::Encode(
+            "gdn_decode_prep_bf16_batched8_f32 invalid lane count or stride".to_owned(),
+        ));
+    }
+    for (i, &r) in row_indices.iter().enumerate() {
+        if r >= total_rows || row_indices[..i].contains(&r) {
+            return Err(GpuError::Encode(
+                "gdn_decode_prep_bf16_batched8_f32 requires distinct in-range row_indices"
+                    .to_owned(),
+            ));
+        }
+    }
+    if !qzba_bf16.span.start().is_multiple_of(8) || !conv_out.span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "gdn_decode_prep_bf16_batched8_f32 requires aligned qzba_bf16 and conv_out".to_owned(),
+        ));
+    }
+    check_min_bytes(
+        qzba_bf16,
+        total_rows * row_stride * size_of::<u16>(),
+        "gdn_decode_prep_bf16_batched8.qzba_bf16",
+    )?;
+    check_min_bytes(
+        conv_weight,
+        shape.conv_dim * 4 * size_of::<u16>(),
+        "gdn_decode_prep_bf16_batched8.conv_weight",
+    )?;
+    check_min_bytes(
+        a_log,
+        shape.num_v_heads * size_of::<f32>(),
+        "gdn_decode_prep_bf16_batched8.a_log",
+    )?;
+    check_min_bytes(
+        dt_bias,
+        shape.num_v_heads * size_of::<f32>(),
+        "gdn_decode_prep_bf16_batched8.dt_bias",
+    )?;
+    check_min_bytes(
+        conv_out,
+        total_rows * shape.conv_dim * size_of::<f32>(),
+        "gdn_decode_prep_bf16_batched8.conv_out",
+    )?;
+    check_min_bytes(
+        g_out,
+        total_rows * shape.num_v_heads * size_of::<f32>(),
+        "gdn_decode_prep_bf16_batched8.g_out",
+    )?;
+    check_min_bytes(
+        beta_out,
+        total_rows * shape.num_v_heads * size_of::<f32>(),
+        "gdn_decode_prep_bf16_batched8.beta_out",
+    )?;
+    let min_state_bytes = 3 * shape.conv_dim * size_of::<f32>();
+    for st in conv_states {
+        if !st.span.start().is_multiple_of(16) {
+            return Err(GpuError::Encode(
+                "gdn_decode_prep_bf16_batched8_f32 requires 16-byte aligned conv_state".to_owned(),
+            ));
+        }
+        check_min_bytes(
+            st,
+            min_state_bytes,
+            "gdn_decode_prep_bf16_batched8.conv_state",
+        )?;
+    }
+
+    let inv_scale = 1.0f32 / (shape.k_head_dim as f32).sqrt();
+    let mut params = [0u8; 68];
+    params[0..4].copy_from_slice(&(num_lanes as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(shape.conv_dim as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(z_cols as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&(row_stride as u32).to_le_bytes());
+    params[16..20].copy_from_slice(&(shape.num_v_heads as u32).to_le_bytes());
+    params[20..24].copy_from_slice(&(shape.num_k_heads as u32).to_le_bytes());
+    params[24..28].copy_from_slice(&(shape.k_head_dim as u32).to_le_bytes());
+    params[28..32].copy_from_slice(&inv_scale.to_le_bytes());
+    params[32..36].copy_from_slice(&shape.eps.to_le_bytes());
+    for slot in 0..MAX_GDN_BATCHED_DECODE_LANES {
+        let r = row_indices.get(slot).copied().unwrap_or(row_indices[0]) as u32;
+        let off = 36 + slot * 4;
+        params[off..off + 4].copy_from_slice(&r.to_le_bytes());
+    }
+
+    let conv_groups = (shape.conv_dim / 4).div_ceil(128);
+    let gate_groups = shape.num_v_heads.div_ceil(128);
+    encoder.bind(0, qzba_bf16);
+    encoder.bind(1, conv_weight);
+    encoder.bind(2, a_log);
+    encoder.bind(3, dt_bias);
+    for slot in 0..MAX_GDN_BATCHED_DECODE_LANES {
+        encoder.bind(
+            4 + slot,
+            conv_states.get(slot).copied().unwrap_or(conv_states[0]),
+        );
+    }
+    encoder.bind(12, conv_out);
+    encoder.bind(13, g_out);
+    encoder.bind(14, beta_out);
+    encoder.set_bytes(15, &params);
+    encoder.dispatch_threadgroups(
+        GDN_DECODE_PREP_BF16_BATCHED8_KERNEL,
+        conv_groups + gate_groups,
+        num_lanes,
+        128,
+    )
+}
+
+/// Encode up to 8 concurrent single-token (`shape.tokens == 1`) gated delta recurrence lanes
+/// in one 3D dispatch (`gdn_step_batched8_r1_f32`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gdn_step_batched8_r1_f32(
+    encoder: &Encoder<'_>,
+    shape: super::GdnStepShape,
+    row_indices: &[usize],
+    total_rows: usize,
+    conv: &Buffer,
+    g: &Buffer,
+    beta: &Buffer,
+    states: &[&Buffer],
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    let num_lanes = row_indices.len();
+    if shape.tokens != 1
+        || num_lanes == 0
+        || num_lanes > MAX_GDN_BATCHED_DECODE_LANES
+        || states.len() != num_lanes
+        || total_rows == 0
+    {
+        return Err(GpuError::Encode(
+            "gdn_step_batched8_r1_f32 requires tokens == 1 and 1..=8 lanes".to_owned(),
+        ));
+    }
+    for (i, &r) in row_indices.iter().enumerate() {
+        if r >= total_rows || row_indices[..i].contains(&r) {
+            return Err(GpuError::Encode(
+                "gdn_step_batched8_r1_f32 requires distinct in-range row_indices".to_owned(),
+            ));
+        }
+    }
+
+    let value_total = shape.rows();
+    let conv_stride = 2 * shape.key_total + value_total;
+    check_min_bytes(
+        conv,
+        total_rows * conv_stride * size_of::<f32>(),
+        "gdn_step_batched8.conv",
+    )?;
+    check_min_bytes(
+        g,
+        total_rows * shape.value_heads * size_of::<f32>(),
+        "gdn_step_batched8.g",
+    )?;
+    check_min_bytes(
+        beta,
+        total_rows * shape.value_heads * size_of::<f32>(),
+        "gdn_step_batched8.beta",
+    )?;
+    check_min_bytes(
+        out,
+        total_rows * value_total * size_of::<f32>(),
+        "gdn_step_batched8.out",
+    )?;
+    let use_multirow = shape.state_width == 128 && shape.value_dim.is_multiple_of(16);
+    if use_multirow
+        && (!conv.span.start().is_multiple_of(16)
+            || !out.span.start().is_multiple_of(16)
+            || !conv_stride.is_multiple_of(4))
+    {
+        return Err(GpuError::Encode(
+            "gdn_step_batched8_r1_f32 multirow path requires 16-byte aligned conv and out"
+                .to_owned(),
+        ));
+    }
+    let min_state_bytes = shape.state_elements() * size_of::<f32>();
+    for st in states {
+        check_min_bytes(st, min_state_bytes, "gdn_step_batched8.state")?;
+    }
+
+    let mut params = [0u8; 56];
+    params[0..4].copy_from_slice(&(num_lanes as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(shape.value_heads as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(shape.value_dim as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&(shape.state_width as u32).to_le_bytes());
+    params[16..20].copy_from_slice(&(shape.key_heads as u32).to_le_bytes());
+    params[20..24].copy_from_slice(&(shape.key_total as u32).to_le_bytes());
+    for slot in 0..MAX_GDN_BATCHED_DECODE_LANES {
+        let r = row_indices.get(slot).copied().unwrap_or(row_indices[0]) as u32;
+        let off = 24 + slot * 4;
+        params[off..off + 4].copy_from_slice(&r.to_le_bytes());
+    }
+
+    encoder.bind(0, conv);
+    encoder.bind(1, g);
+    encoder.bind(2, beta);
+    encoder.bind(3, out);
+    for slot in 0..MAX_GDN_BATCHED_DECODE_LANES {
+        encoder.bind(4 + slot, states.get(slot).copied().unwrap_or(states[0]));
+    }
+    encoder.set_bytes(12, &params);
+    if use_multirow {
+        encoder.dispatch_threadgroups_3d(
+            GDN_STEP_BATCHED8_R1_KERNEL,
+            shape.value_heads,
+            shape.value_dim / 16,
+            num_lanes,
+            128,
+        )
+    } else {
+        encoder.dispatch_threadgroups_3d(
+            GDN_STEP_BATCHED8_R1_KERNEL,
+            value_total,
+            1,
+            num_lanes,
+            SIMDGROUP_WIDTH,
+        )
+    }
+}
+
+/// Maximum concurrent decode lanes batched by [`encode_qsa_decode_prep_bf16_batched4_f32`]
+/// (`108`-byte inline constant payload within Metal's 128-byte wide-slot cap).
+pub const MAX_QSA_BATCHED_DECODE_LANES: usize = 4;
+
+/// Geometry descriptor for [`encode_qsa_decode_prep_bf16_batched4_f32`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QsaDecodePrepShape {
+    pub num_q_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub rotary_dim: usize,
+    pub idx_head_dim: usize,
+    pub theta_base: f32,
+}
+
+impl QsaDecodePrepShape {
+    pub fn new(
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        idx_head_dim: usize,
+        theta_base: f32,
+    ) -> Result<Self, GpuError> {
+        if num_q_heads == 0
+            || num_kv_heads == 0
+            || head_dim == 0
+            || rotary_dim == 0
+            || !rotary_dim.is_multiple_of(2)
+            || rotary_dim > head_dim
+            || !(num_kv_heads * head_dim).is_multiple_of(4)
+            || !idx_head_dim.is_multiple_of(4)
+            || !theta_base.is_finite()
+            || theta_base <= 0.0
+        {
+            return Err(GpuError::Encode(
+                "QsaDecodePrepShape has invalid head, rotary, or indexer dimensions".to_owned(),
+            ));
+        }
+        Ok(Self {
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            rotary_dim,
+            idx_head_dim,
+            theta_base,
+        })
+    }
+}
+
+/// Encode up to 4 concurrent single-token (`rows == 1`) `KvFormat::Bf16` QSA decode prep lanes
+/// (`mrope_q` + `mrope_k -> bf16` + `v -> bf16` + `idx_k` copy) in one 2D dispatch.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_qsa_decode_prep_bf16_batched4_f32(
+    encoder: &Encoder<'_>,
+    shape: QsaDecodePrepShape,
+    row_indices: &[usize],
+    old_lens: &[usize],
+    positions_xyz: &[[i32; 3]],
+    total_rows: usize,
+    q_normed: &Buffer,
+    k_normed: &Buffer,
+    v_raw: &Buffer,
+    idx_k_raw: &Buffer,
+    selector: &Buffer,
+    q_rot: &Buffer,
+    k_caches: &[&Buffer],
+    v_caches: &[&Buffer],
+    idx_raw_caches: &[&Buffer],
+) -> Result<(), GpuError> {
+    let num_lanes = row_indices.len();
+    if num_lanes == 0
+        || num_lanes > MAX_QSA_BATCHED_DECODE_LANES
+        || old_lens.len() != num_lanes
+        || positions_xyz.len() != num_lanes
+        || k_caches.len() != num_lanes
+        || v_caches.len() != num_lanes
+        || idx_raw_caches.len() != num_lanes
+        || total_rows == 0
+    {
+        return Err(GpuError::Encode(
+            "qsa_decode_prep_bf16_batched4_f32 requires 1..=4 matching lane slices".to_owned(),
+        ));
+    }
+    for (i, &r) in row_indices.iter().enumerate() {
+        if r >= total_rows || row_indices[..i].contains(&r) {
+            return Err(GpuError::Encode(
+                "qsa_decode_prep_bf16_batched4_f32 requires distinct in-range row_indices"
+                    .to_owned(),
+            ));
+        }
+    }
+    if !v_raw.span.start().is_multiple_of(16) || !idx_k_raw.span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "qsa_decode_prep_bf16_batched4_f32 requires 16-byte aligned v_raw and idx_k_raw"
+                .to_owned(),
+        ));
+    }
+
+    let q_dim = shape.num_q_heads * shape.head_dim;
+    let kv_dim = shape.num_kv_heads * shape.head_dim;
+    check_min_bytes(
+        q_normed,
+        total_rows * q_dim * size_of::<f32>(),
+        "qsa_decode_prep.q_normed",
+    )?;
+    check_min_bytes(
+        q_rot,
+        total_rows * q_dim * size_of::<f32>(),
+        "qsa_decode_prep.q_rot",
+    )?;
+    check_min_bytes(
+        k_normed,
+        total_rows * kv_dim * size_of::<f32>(),
+        "qsa_decode_prep.k_normed",
+    )?;
+    check_min_bytes(
+        v_raw,
+        total_rows * kv_dim * size_of::<f32>(),
+        "qsa_decode_prep.v_raw",
+    )?;
+    check_min_bytes(
+        idx_k_raw,
+        total_rows * shape.idx_head_dim * size_of::<f32>(),
+        "qsa_decode_prep.idx_k_raw",
+    )?;
+    check_min_bytes(selector, shape.rotary_dim / 2, "qsa_decode_prep.selector")?;
+
+    for lane in 0..num_lanes {
+        let min_rows = old_lens[lane] + 1;
+        let kv_bytes = min_rows * kv_dim * size_of::<u16>();
+        let idx_bytes = min_rows * shape.idx_head_dim * size_of::<f32>();
+        if !v_caches[lane].span.start().is_multiple_of(8)
+            || !idx_raw_caches[lane].span.start().is_multiple_of(16)
+        {
+            return Err(GpuError::Encode(
+                "qsa_decode_prep_bf16_batched4_f32 requires aligned v_cache and idx_raw_cache"
+                    .to_owned(),
+            ));
+        }
+        check_min_bytes(k_caches[lane], kv_bytes, "qsa_decode_prep.k_cache")?;
+        check_min_bytes(v_caches[lane], kv_bytes, "qsa_decode_prep.v_cache")?;
+        check_min_bytes(
+            idx_raw_caches[lane],
+            idx_bytes,
+            "qsa_decode_prep.idx_raw_cache",
+        )?;
+    }
+
+    let mut params = [0u8; 108];
+    params[0..4].copy_from_slice(&(num_lanes as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(shape.num_q_heads as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(shape.num_kv_heads as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&(shape.head_dim as u32).to_le_bytes());
+    params[16..20].copy_from_slice(&(shape.rotary_dim as u32).to_le_bytes());
+    params[20..24].copy_from_slice(&(shape.idx_head_dim as u32).to_le_bytes());
+    params[24..28].copy_from_slice(&shape.theta_base.to_le_bytes());
+    for slot in 0..MAX_QSA_BATCHED_DECODE_LANES {
+        let r = row_indices.get(slot).copied().unwrap_or(row_indices[0]) as u32;
+        let ol = old_lens.get(slot).copied().unwrap_or(old_lens[0]) as u32;
+        let pos = positions_xyz.get(slot).copied().unwrap_or(positions_xyz[0]);
+        let r_off = 28 + slot * 4;
+        let ol_off = 44 + slot * 4;
+        let p_off = 60 + slot * 12;
+        params[r_off..r_off + 4].copy_from_slice(&r.to_le_bytes());
+        params[ol_off..ol_off + 4].copy_from_slice(&ol.to_le_bytes());
+        params[p_off..p_off + 4].copy_from_slice(&pos[0].to_le_bytes());
+        params[p_off + 4..p_off + 8].copy_from_slice(&pos[1].to_le_bytes());
+        params[p_off + 8..p_off + 12].copy_from_slice(&pos[2].to_le_bytes());
+    }
+
+    encoder.bind(0, q_normed);
+    encoder.bind(1, k_normed);
+    encoder.bind(2, v_raw);
+    encoder.bind(3, idx_k_raw);
+    encoder.bind(4, selector);
+    encoder.bind(5, q_rot);
+    for slot in 0..MAX_QSA_BATCHED_DECODE_LANES {
+        encoder.bind(6 + slot, k_caches.get(slot).copied().unwrap_or(k_caches[0]));
+        encoder.bind(
+            10 + slot,
+            v_caches.get(slot).copied().unwrap_or(v_caches[0]),
+        );
+        encoder.bind(
+            14 + slot,
+            idx_raw_caches
+                .get(slot)
+                .copied()
+                .unwrap_or(idx_raw_caches[0]),
+        );
+    }
+    encoder.set_bytes(18, &params);
+
+    let per_head = (shape.rotary_dim / 2) + (shape.head_dim - shape.rotary_dim);
+    let total_work = shape.num_q_heads * per_head
+        + shape.num_kv_heads * per_head
+        + (kv_dim / 4)
+        + (shape.idx_head_dim / 4);
+    encoder.dispatch_threadgroups(
+        QSA_DECODE_PREP_BF16_BATCHED4_KERNEL,
+        total_work.div_ceil(128),
+        num_lanes,
+        128,
+    )
+}
+
+/// Encode fused `hc_inject_scale_add` + `grouped_rmsnorm` + MXU `(norm_half, norm_scales)`
+/// quantizer (`hidden_size <= 2048`, `hidden_size % 64 == 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_inject_scale_add_rmsnorm_f16_g64(
+    encoder: &Encoder<'_>,
+    shape: HcInjectRmsNormShape,
+    hyper_in: &Buffer,
+    branch: &Buffer,
+    inject_w: &Buffer,
+    norm_weight: &Buffer,
+    hyper_out: &Buffer,
+    norm_out: &Buffer,
+    norm_half: &Buffer,
+    norm_scales: &Buffer,
+) -> Result<(), GpuError> {
+    if !shape.hidden_size.is_multiple_of(64) || shape.hidden_size > 2048 {
+        return Err(GpuError::Encode(
+            "hc_inject_scale_add_rmsnorm_f16_g64 requires 64-aligned hidden_size <= 2048"
+                .to_owned(),
+        ));
+    }
+    for (label, b) in [
+        ("hyper_in", hyper_in),
+        ("branch", branch),
+        ("norm_weight", norm_weight),
+        ("hyper_out", hyper_out),
+        ("norm_out", norm_out),
+        ("norm_half", norm_half),
+        ("norm_scales", norm_scales),
+    ] {
+        if !b.span.start().is_multiple_of(16) {
+            return Err(GpuError::Encode(format!(
+                "hc_inject_scale_add_rmsnorm_f16_g64 requires 16-byte aligned {label}"
+            )));
+        }
+    }
+    let total_cols = shape.num_streams * shape.hidden_size;
+    let storage_rows = super::w4a8_storage_rows(shape.tokens);
+    let stream_bytes = shape.tokens * total_cols * size_of::<f32>();
+    check_min_bytes(hyper_in, stream_bytes, "hc_inject_rmsnorm_f16.hyper_in")?;
+    check_min_bytes(
+        branch,
+        shape.tokens * shape.hidden_size * size_of::<f32>(),
+        "hc_inject_rmsnorm_f16.branch",
+    )?;
+    check_min_bytes(
+        inject_w,
+        shape.tokens * shape.num_streams * size_of::<f32>(),
+        "hc_inject_rmsnorm_f16.inject_w",
+    )?;
+    check_min_bytes(
+        norm_weight,
+        total_cols * size_of::<f32>(),
+        "hc_inject_rmsnorm_f16.norm_weight",
+    )?;
+    check_min_bytes(hyper_out, stream_bytes, "hc_inject_rmsnorm_f16.hyper_out")?;
+    check_min_bytes(norm_out, stream_bytes, "hc_inject_rmsnorm_f16.norm_out")?;
+    check_min_bytes(
+        norm_half,
+        shape.tokens * total_cols * size_of::<u16>(),
+        "hc_inject_rmsnorm_f16.norm_half",
+    )?;
+    check_min_bytes(
+        norm_scales,
+        super::w4a8_scales_bytes(shape.tokens, total_cols),
+        "hc_inject_rmsnorm_f16.norm_scales",
+    )?;
+
+    let mut params = [0u8; 20];
+    params[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(shape.num_streams as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(shape.hidden_size as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&(storage_rows as u32).to_le_bytes());
+    params[16..20].copy_from_slice(&shape.eps.to_le_bytes());
+    encoder.bind(0, hyper_in);
+    encoder.bind(1, branch);
+    encoder.bind(2, inject_w);
+    encoder.bind(3, norm_weight);
+    encoder.bind(4, hyper_out);
+    encoder.bind(5, norm_out);
+    encoder.bind(6, norm_half);
+    encoder.bind(7, norm_scales);
+    encoder.set_bytes(8, &params);
+    encoder.dispatch_threadgroups(
+        HC_INJECT_SCALE_ADD_RMSNORM_F16_G64_KERNEL,
+        shape.tokens * shape.num_streams,
+        1,
+        256,
+    )
+}
+
+/// Encode fused folded HC `[tokens, lowrank + num_streams]` SiLU down-scale ->
+/// MXU `(down_half, down_scales)` + optional `2 * sigmoid` `inject_out` (`num_streams == 0` skips inject).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_split_silu_inject_to_f16_g64(
+    encoder: &Encoder<'_>,
+    tokens: usize,
+    lowrank: usize,
+    num_streams: usize,
+    src_stride: usize,
+    inv_scale: f32,
+    src: &Buffer,
+    down_half: &Buffer,
+    down_scales: &Buffer,
+    inject_out: Option<&Buffer>,
+) -> Result<(), GpuError> {
+    encode_hc_split_silu_inject_to_f16_g64_splitk(
+        encoder,
+        tokens,
+        lowrank,
+        num_streams,
+        src_stride,
+        1,
+        inv_scale,
+        src,
+        down_half,
+        down_scales,
+        inject_out,
+    )
+}
+
+/// Like [`encode_hc_split_silu_inject_to_f16_g64`], reducing `k_splits` (`1..=8`)
+/// cross-threadgroup Split-K partial slabs `[k_splits, tokens, src_stride]` in registers.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_split_silu_inject_to_f16_g64_splitk(
+    encoder: &Encoder<'_>,
+    tokens: usize,
+    lowrank: usize,
+    num_streams: usize,
+    src_stride: usize,
+    k_splits: usize,
+    inv_scale: f32,
+    src: &Buffer,
+    down_half: &Buffer,
+    down_scales: &Buffer,
+    inject_out: Option<&Buffer>,
+) -> Result<(), GpuError> {
+    if tokens == 0
+        || lowrank == 0
+        || !lowrank.is_multiple_of(64)
+        || num_streams > 16
+        || src_stride < lowrank + num_streams
+        || k_splits == 0
+        || k_splits > 8
+        || !inv_scale.is_finite()
+    {
+        return Err(GpuError::Encode(
+            "hc_split_silu_inject_to_f16_g64 invalid shape".to_owned(),
+        ));
+    }
+    if !down_half.span.start().is_multiple_of(16) || !down_scales.span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "hc_split_silu_inject_to_f16_g64 requires 16-byte aligned output buffers".to_owned(),
+        ));
+    }
+    if num_streams > 0 && inject_out.is_none() {
+        return Err(GpuError::Encode(
+            "hc_split_silu_inject_to_f16_g64 requires inject_out when num_streams > 0".to_owned(),
+        ));
+    }
+    let storage_rows = super::w4a8_storage_rows(tokens);
+    let src_elems = if k_splits == 1 {
+        (tokens - 1) * src_stride + lowrank + num_streams
+    } else {
+        (k_splits - 1) * tokens * src_stride + (tokens - 1) * src_stride + lowrank + num_streams
+    };
+    check_min_bytes(src, src_elems * size_of::<f32>(), "hc_split_silu_f16.src")?;
+    check_min_bytes(
+        down_half,
+        tokens * lowrank * size_of::<u16>(),
+        "hc_split_silu_f16.down_half",
+    )?;
+    check_min_bytes(
+        down_scales,
+        super::w4a8_scales_bytes(tokens, lowrank),
+        "hc_split_silu_f16.down_scales",
+    )?;
+    if let Some(inj) = inject_out {
+        check_min_bytes(
+            inj,
+            tokens * num_streams * size_of::<f32>(),
+            "hc_split_silu_f16.inject_out",
+        )?;
+    }
+
+    let mut params = [0u8; 28];
+    params[0..4].copy_from_slice(&(tokens as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(lowrank as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(num_streams as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&(src_stride as u32).to_le_bytes());
+    params[16..20].copy_from_slice(&(storage_rows as u32).to_le_bytes());
+    params[20..24].copy_from_slice(&inv_scale.to_le_bytes());
+    params[24..28].copy_from_slice(&(k_splits as u32).to_le_bytes());
+    encoder.bind(0, src);
+    encoder.bind(1, down_half);
+    encoder.bind(2, down_scales);
+    encoder.bind(3, inject_out.unwrap_or(src));
+    encoder.set_bytes(4, &params);
+    encoder.dispatch_threadgroups(
+        HC_SPLIT_SILU_INJECT_TO_F16_G64_KERNEL,
+        lowrank / 64,
+        tokens,
+        32,
+    )
+}
+
+/// Encode fused `hc_gated_mix` -> FP32 `mixed_out` + MXU `(mixed_half, mixed_scales)`
+/// (`hidden_size % 64 == 0`).
+pub fn encode_hc_gated_mix_to_f16_g64(
+    encoder: &Encoder<'_>,
+    shape: HcGatedMixShape,
+    normed: &Buffer,
+    up_gate: &Buffer,
+    mixed_out: &Buffer,
+    mixed_half: &Buffer,
+    mixed_scales: &Buffer,
+) -> Result<(), GpuError> {
+    if !shape.hidden_size.is_multiple_of(64) {
+        return Err(GpuError::Encode(
+            "hc_gated_mix_to_f16_g64 requires 64-aligned hidden_size".to_owned(),
+        ));
+    }
+    for (label, b) in [
+        ("normed", normed),
+        ("up_gate", up_gate),
+        ("mixed_out", mixed_out),
+        ("mixed_half", mixed_half),
+        ("mixed_scales", mixed_scales),
+    ] {
+        if !b.span.start().is_multiple_of(16) {
+            return Err(GpuError::Encode(format!(
+                "hc_gated_mix_to_f16_g64 requires 16-byte aligned {label}"
+            )));
+        }
+    }
+    let storage_rows = super::w4a8_storage_rows(shape.tokens);
+    let in_bytes = shape.tokens * shape.num_streams * shape.hidden_size * size_of::<f32>();
+    check_min_bytes(normed, in_bytes, "hc_gated_mix_f16.normed")?;
+    check_min_bytes(up_gate, in_bytes, "hc_gated_mix_f16.up_gate")?;
+    check_min_bytes(
+        mixed_out,
+        shape.tokens * shape.hidden_size * size_of::<f32>(),
+        "hc_gated_mix_f16.mixed_out",
+    )?;
+    check_min_bytes(
+        mixed_half,
+        shape.tokens * shape.hidden_size * size_of::<u16>(),
+        "hc_gated_mix_f16.mixed_half",
+    )?;
+    check_min_bytes(
+        mixed_scales,
+        super::w4a8_scales_bytes(shape.tokens, shape.hidden_size),
+        "hc_gated_mix_f16.mixed_scales",
+    )?;
+
+    let inv_streams = 1.0f32 / (shape.num_streams as f32);
+    let mut params = [0u8; 24];
+    params[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(shape.num_streams as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(shape.hidden_size as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&(storage_rows as u32).to_le_bytes());
+    params[16..20].copy_from_slice(&inv_streams.to_le_bytes());
+    params[20..24].copy_from_slice(&0u32.to_le_bytes());
+    encoder.bind(0, normed);
+    encoder.bind(1, up_gate);
+    encoder.bind(2, mixed_out);
+    encoder.bind(3, mixed_half);
+    encoder.bind(4, mixed_scales);
+    encoder.set_bytes(5, &params);
+    encoder.dispatch_threadgroups(
+        HC_GATED_MIX_TO_F16_G64_KERNEL,
+        (shape.hidden_size / 64).div_ceil(8),
+        shape.tokens.div_ceil(4),
+        128,
+    )
+}
+
+/// Encode fused exact-FP32-input `[num_experts + 1, in_features]` BF16 router + shared-expert
+/// scalar gate projection (`simdgroup_matrix<float, 8, 8>` with 4-way intra-TG Split-K) plus
+/// optional saturated row-major `FP32 -> FP16` (`[-65504, 65504]`) `x_half_out` conversion.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_bf16_router_shared_gate_f16x(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    num_experts: usize,
+    in_features: usize,
+    x: &Buffer,
+    router_and_shared_w_bf16: &Buffer,
+    router_out: &Buffer,
+    shared_gate_out: &Buffer,
+    x_half_out: Option<&Buffer>,
+) -> Result<(), GpuError> {
+    if rows == 0 || num_experts == 0 || in_features == 0 || !in_features.is_multiple_of(4) {
+        return Err(GpuError::Encode(
+            "bf16_router_shared_gate_f16x_f32 requires non-zero rows/num_experts and 4-aligned in_features"
+                .to_owned(),
+        ));
+    }
+    let total_out = num_experts + 1;
+    check_min_bytes(
+        x,
+        rows * in_features * size_of::<f32>(),
+        "bf16_router_shared_gate.x",
+    )?;
+    check_min_bytes(
+        router_and_shared_w_bf16,
+        total_out * in_features * size_of::<u16>(),
+        "bf16_router_shared_gate.w_bf16",
+    )?;
+    check_min_bytes(
+        router_out,
+        rows * num_experts * size_of::<f32>(),
+        "bf16_router_shared_gate.router_out",
+    )?;
+    check_min_bytes(
+        shared_gate_out,
+        rows * size_of::<f32>(),
+        "bf16_router_shared_gate.shared_gate_out",
+    )?;
+    let (flags, xh_buf, xh_tiles) = if let Some(xh) = x_half_out {
+        check_min_bytes(
+            xh,
+            rows * in_features * size_of::<u16>(),
+            "bf16_router_shared_gate.x_half_out",
+        )?;
+        let tiles_per_row8 = (8 * in_features / 4).div_ceil(128);
+        (1u32, xh, tiles_per_row8)
+    } else {
+        (0u32, router_out, 0usize)
+    };
+    let col_tiles = total_out.div_ceil(8);
+    let row_tiles = rows.div_ceil(8);
+    encoder.bind(0, x);
+    encoder.bind(1, router_and_shared_w_bf16);
+    encoder.bind(2, router_out);
+    encoder.bind(3, shared_gate_out);
+    encoder.bind(4, xh_buf);
+    encoder.set_u32x4(
+        5,
+        [rows as u32, num_experts as u32, in_features as u32, flags],
+    );
+    encoder.dispatch_threadgroups(
+        BF16_ROUTER_SHARED_GATE_F16X_KERNEL,
+        col_tiles + xh_tiles,
+        row_tiles,
+        128,
+    )
+}
+
+/// Per-lane slice metadata for [`encode_qsa_multirow_prep_bf16_batched4_f32`].
+#[derive(Clone, Copy)]
+pub struct QsaMultirowLaneArg<'a> {
+    pub row_offset: usize,
+    pub rows: usize,
+    pub old_len: usize,
+    pub positions_buf: &'a Buffer,
+    pub k_cache: &'a Buffer,
+    pub v_cache: &'a Buffer,
+    pub idx_raw_cache: &'a Buffer,
+}
+
+/// Encode up to 4 concurrent multi-row (`rows >= 1`) `KvFormat::Bf16` QSA prep lanes
+/// (`mrope_q` + `mrope_k -> bf16` + `v -> bf16` + `idx_k` copy) in one 2D dispatch.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_qsa_multirow_prep_bf16_batched4_f32(
+    encoder: &Encoder<'_>,
+    shape: QsaDecodePrepShape,
+    lanes: &[QsaMultirowLaneArg<'_>],
+    total_rows: usize,
+    q_normed: &Buffer,
+    k_normed: &Buffer,
+    v_raw: &Buffer,
+    idx_k_raw: &Buffer,
+    selector: &Buffer,
+    q_rot: &Buffer,
+) -> Result<(), GpuError> {
+    let num_lanes = lanes.len();
+    if num_lanes == 0 || num_lanes > MAX_QSA_BATCHED_DECODE_LANES || total_rows == 0 {
+        return Err(GpuError::Encode(
+            "qsa_multirow_prep_bf16_batched4_f32 requires 1..=4 lanes and non-zero total_rows"
+                .to_owned(),
+        ));
+    }
+    if !v_raw.span.start().is_multiple_of(16) || !idx_k_raw.span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "qsa_multirow_prep_bf16_batched4_f32 requires 16-byte aligned v_raw and idx_k_raw"
+                .to_owned(),
+        ));
+    }
+
+    let q_dim = shape.num_q_heads * shape.head_dim;
+    let kv_dim = shape.num_kv_heads * shape.head_dim;
+    check_min_bytes(
+        q_normed,
+        total_rows * q_dim * size_of::<f32>(),
+        "qsa_multirow_prep.q_normed",
+    )?;
+    check_min_bytes(
+        q_rot,
+        total_rows * q_dim * size_of::<f32>(),
+        "qsa_multirow_prep.q_rot",
+    )?;
+    check_min_bytes(
+        k_normed,
+        total_rows * kv_dim * size_of::<f32>(),
+        "qsa_multirow_prep.k_normed",
+    )?;
+    check_min_bytes(
+        v_raw,
+        total_rows * kv_dim * size_of::<f32>(),
+        "qsa_multirow_prep.v_raw",
+    )?;
+    check_min_bytes(
+        idx_k_raw,
+        total_rows * shape.idx_head_dim * size_of::<f32>(),
+        "qsa_multirow_prep.idx_k_raw",
+    )?;
+    check_min_bytes(selector, shape.rotary_dim / 2, "qsa_multirow_prep.selector")?;
+
+    let mut max_lane_rows = 0usize;
+    for (i, lane) in lanes.iter().enumerate() {
+        if lane.rows == 0 || lane.row_offset.saturating_add(lane.rows) > total_rows {
+            return Err(GpuError::Encode(
+                "qsa_multirow_prep_bf16_batched4_f32 lane rows out of range".to_owned(),
+            ));
+        }
+        for prev in &lanes[..i] {
+            let a0 = prev.row_offset;
+            let a1 = prev.row_offset + prev.rows;
+            let b0 = lane.row_offset;
+            let b1 = lane.row_offset + lane.rows;
+            if a0 < b1 && b0 < a1 {
+                return Err(GpuError::Encode(
+                    "qsa_multirow_prep_bf16_batched4_f32 requires non-overlapping lane row slices"
+                        .to_owned(),
+                ));
+            }
+        }
+        if !lane.v_cache.span.start().is_multiple_of(8)
+            || !lane.idx_raw_cache.span.start().is_multiple_of(16)
+        {
+            return Err(GpuError::Encode(
+                "qsa_multirow_prep_bf16_batched4_f32 requires aligned v_cache and idx_raw_cache"
+                    .to_owned(),
+            ));
+        }
+        let end_pos = lane.old_len.saturating_add(lane.rows);
+        check_min_bytes(
+            lane.positions_buf,
+            end_pos * 3 * size_of::<i32>(),
+            "qsa_multirow_prep.positions_buf",
+        )?;
+        let kv_bytes = end_pos * kv_dim * size_of::<u16>();
+        check_min_bytes(lane.k_cache, kv_bytes, "qsa_multirow_prep.k_cache")?;
+        check_min_bytes(lane.v_cache, kv_bytes, "qsa_multirow_prep.v_cache")?;
+        check_min_bytes(
+            lane.idx_raw_cache,
+            end_pos * shape.idx_head_dim * size_of::<f32>(),
+            "qsa_multirow_prep.idx_raw_cache",
+        )?;
+        max_lane_rows = max_lane_rows.max(lane.rows);
+    }
+
+    let mut params = [0u8; 80];
+    params[0..4].copy_from_slice(&(num_lanes as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(max_lane_rows as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(shape.num_q_heads as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&(shape.num_kv_heads as u32).to_le_bytes());
+    params[16..20].copy_from_slice(&(shape.head_dim as u32).to_le_bytes());
+    params[20..24].copy_from_slice(&(shape.rotary_dim as u32).to_le_bytes());
+    params[24..28].copy_from_slice(&(shape.idx_head_dim as u32).to_le_bytes());
+    params[28..32].copy_from_slice(&shape.theta_base.to_le_bytes());
+    for slot in 0..MAX_QSA_BATCHED_DECODE_LANES {
+        let l = lanes.get(slot).copied().unwrap_or(lanes[0]);
+        let ro_off = 32 + slot * 4;
+        let rw_off = 48 + slot * 4;
+        let ol_off = 64 + slot * 4;
+        params[ro_off..ro_off + 4].copy_from_slice(&(l.row_offset as u32).to_le_bytes());
+        params[rw_off..rw_off + 4].copy_from_slice(&(l.rows as u32).to_le_bytes());
+        params[ol_off..ol_off + 4].copy_from_slice(&(l.old_len as u32).to_le_bytes());
+    }
+
+    encoder.bind(0, q_normed);
+    encoder.bind(1, k_normed);
+    encoder.bind(2, v_raw);
+    encoder.bind(3, idx_k_raw);
+    encoder.bind(4, selector);
+    encoder.bind(5, q_rot);
+    for slot in 0..MAX_QSA_BATCHED_DECODE_LANES {
+        let l = lanes.get(slot).copied().unwrap_or(lanes[0]);
+        encoder.bind(6 + slot, l.positions_buf);
+        encoder.bind(10 + slot, l.k_cache);
+        encoder.bind(14 + slot, l.v_cache);
+        encoder.bind(18 + slot, l.idx_raw_cache);
+    }
+    encoder.set_bytes(22, &params);
+
+    let per_head = (shape.rotary_dim / 2) + (shape.head_dim - shape.rotary_dim);
+    let total_work = shape.num_q_heads * per_head
+        + shape.num_kv_heads * per_head
+        + (kv_dim / 4)
+        + (shape.idx_head_dim / 4);
+    encoder.dispatch_threadgroups(
+        QSA_MULTIROW_PREP_BF16_BATCHED4_KERNEL,
+        total_work.div_ceil(128),
+        num_lanes * max_lane_rows,
+        128,
+    )
+}
+
+/// Per-lane slice metadata for [`encode_gdn_deferred_prep_bf16_batched8`] and
+/// [`encode_gdn_step_deferred_batched8`].
+#[derive(Clone, Copy)]
+pub struct GdnDeferredLaneArg<'a> {
+    pub row_offset: usize,
+    pub tokens: usize,
+    pub pending_tokens: usize,
+    pub cap_rows: usize,
+    pub cur_slot: usize,
+    pub conv_state: &'a Buffer,
+    pub recurrent_state: &'a Buffer,
+    pub pending_slab: &'a Buffer,
+}
+
+/// Byte size of one contiguous ping-pong `pending_slab` buffer (`2` slots of `[qkv, conv, g, beta]`)
+/// consumed by [`encode_gdn_deferred_prep_bf16_batched8`] and [`encode_gdn_step_deferred_batched8`].
+pub const fn gdn_deferred_slab_bytes(cap_rows: usize, conv_dim: usize, v_heads: usize) -> usize {
+    2 * cap_rows * (2 * conv_dim + 2 * v_heads) * size_of::<f32>()
+}
+
+/// Encode up to 8 concurrent speculative-verify GDN deferred prep lanes (`tokens <= 16`)
+/// over per-lane contiguous ping-pong slabs in one 2D dispatch.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gdn_deferred_prep_bf16_batched8(
+    encoder: &Encoder<'_>,
+    lanes: &[GdnDeferredLaneArg<'_>],
+    total_rows: usize,
+    conv_dim: usize,
+    z_cols: usize,
+    v_heads: usize,
+    k_heads: usize,
+    k_head_dim: usize,
+    qzba_bf16: &Buffer,
+    conv_weight_bf16: &Buffer,
+    a_log: &Buffer,
+    dt_bias: &Buffer,
+) -> Result<(), GpuError> {
+    let num_lanes = lanes.len();
+    if num_lanes == 0
+        || num_lanes > MAX_GDN_BATCHED_DECODE_LANES
+        || conv_dim == 0
+        || !conv_dim.is_multiple_of(4)
+        || v_heads == 0
+        || (k_heads > 0 && (k_head_dim != 128 || 2 * k_heads * k_head_dim > conv_dim))
+    {
+        return Err(GpuError::Encode(
+            "gdn_deferred_prep_bf16_batched8_f32 invalid shape or lane count".to_owned(),
+        ));
+    }
+    let row_stride = conv_dim + z_cols + 2 * v_heads;
+    if total_rows > 0 {
+        check_min_bytes(
+            qzba_bf16,
+            total_rows * row_stride * size_of::<u16>(),
+            "gdn_deferred_prep_b8.qzba_bf16",
+        )?;
+    }
+    check_min_bytes(
+        conv_weight_bf16,
+        conv_dim * 4 * size_of::<u16>(),
+        "gdn_deferred_prep_b8.conv_weight",
+    )?;
+    check_min_bytes(
+        a_log,
+        v_heads * size_of::<f32>(),
+        "gdn_deferred_prep_b8.a_log",
+    )?;
+    check_min_bytes(
+        dt_bias,
+        v_heads * size_of::<f32>(),
+        "gdn_deferred_prep_b8.dt_bias",
+    )?;
+
+    let mut cur_slot_mask = 0u32;
+    let mut params = [0u8; 88];
+    params[0..4].copy_from_slice(&(num_lanes as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(conv_dim as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(z_cols as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&(v_heads as u32).to_le_bytes());
+    params[16..20].copy_from_slice(&(k_heads as u32).to_le_bytes());
+
+    for (i, l) in lanes.iter().enumerate() {
+        if l.tokens > 16
+            || l.row_offset > 0xFFFF
+            || l.pending_tokens > 0xFF
+            || l.cur_slot > 1
+            || l.cap_rows < l.tokens.max(l.pending_tokens).max(1)
+            || !l.cap_rows.is_multiple_of(4)
+            || l.row_offset.saturating_add(l.tokens) > total_rows
+        {
+            return Err(GpuError::Encode(
+                "gdn_deferred_prep_bf16_batched8_f32 invalid lane slice parameters".to_owned(),
+            ));
+        }
+        if !l.conv_state.span.start().is_multiple_of(16)
+            || !l.pending_slab.span.start().is_multiple_of(16)
+        {
+            return Err(GpuError::Encode(
+                "gdn_deferred_prep_bf16_batched8_f32 requires 16-byte aligned conv_state and pending_slab"
+                    .to_owned(),
+            ));
+        }
+        check_min_bytes(
+            l.conv_state,
+            3 * conv_dim * size_of::<f32>(),
+            "gdn_deferred_prep_b8.conv_state",
+        )?;
+        check_min_bytes(
+            l.pending_slab,
+            gdn_deferred_slab_bytes(l.cap_rows, conv_dim, v_heads),
+            "gdn_deferred_prep_b8.pending_slab",
+        )?;
+        if l.cur_slot == 1 {
+            cur_slot_mask |= 1u32 << i;
+        }
+    }
+    params[20..24].copy_from_slice(&cur_slot_mask.to_le_bytes());
+    for slot in 0..MAX_GDN_BATCHED_DECODE_LANES {
+        let l = lanes.get(slot).copied().unwrap_or(lanes[0]);
+        let pack =
+            (l.row_offset as u32) | ((l.tokens as u32) << 16) | ((l.pending_tokens as u32) << 24);
+        let p_off = 24 + slot * 4;
+        let c_off = 56 + slot * 4;
+        params[p_off..p_off + 4].copy_from_slice(&pack.to_le_bytes());
+        params[c_off..c_off + 4].copy_from_slice(&(l.cap_rows as u32).to_le_bytes());
+    }
+
+    encoder.bind(0, qzba_bf16);
+    encoder.bind(1, conv_weight_bf16);
+    encoder.bind(2, a_log);
+    encoder.bind(3, dt_bias);
+    for slot in 0..MAX_GDN_BATCHED_DECODE_LANES {
+        let l = lanes.get(slot).copied().unwrap_or(lanes[0]);
+        encoder.bind(4 + slot, l.conv_state);
+        encoder.bind(12 + slot, l.pending_slab);
+    }
+    encoder.set_bytes(20, &params);
+
+    let conv_groups = (conv_dim / 4).div_ceil(128);
+    let gate_groups = v_heads.div_ceil(128);
+    encoder.dispatch_threadgroups(
+        GDN_DEFERRED_PREP_BF16_BATCHED8_KERNEL,
+        conv_groups + gate_groups,
+        num_lanes,
+        128,
+    )
+}
+
+/// Encode up to 8 concurrent speculative-verify GDN deferred step lanes over per-lane
+/// contiguous ping-pong slabs in one 3D dispatch.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gdn_step_deferred_batched8(
+    encoder: &Encoder<'_>,
+    lanes: &[GdnDeferredLaneArg<'_>],
+    total_rows: usize,
+    value_heads: usize,
+    value_dim: usize,
+    key_dim: usize,
+    key_heads: usize,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    let num_lanes = lanes.len();
+    if num_lanes == 0
+        || num_lanes > MAX_GDN_BATCHED_DECODE_LANES
+        || value_heads == 0
+        || value_dim == 0
+        || key_dim == 0
+        || key_dim > 256
+        || key_heads == 0
+        || !value_heads.is_multiple_of(key_heads)
+    {
+        return Err(GpuError::Encode(
+            "gdn_step_deferred_batched8_f32 invalid head/dim geometry or lane count".to_owned(),
+        ));
+    }
+    let key_total = key_heads * key_dim;
+    let value_total = value_heads * value_dim;
+    let conv_dim = 2 * key_total + value_total;
+    if total_rows > 0 {
+        check_min_bytes(
+            out,
+            total_rows * value_total * size_of::<f32>(),
+            "gdn_step_deferred_b8.out",
+        )?;
+    }
+    let use_multirow = key_dim == 128 && value_dim.is_multiple_of(16);
+    if use_multirow && !out.span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "gdn_step_deferred_batched8_f32 multirow path requires 16-byte aligned out".to_owned(),
+        ));
+    }
+
+    let min_state_bytes = value_heads * value_dim * key_dim * size_of::<f32>();
+    let mut cur_slot_mask = 0u32;
+    for (i, l) in lanes.iter().enumerate() {
+        if l.tokens > 16
+            || l.row_offset > 0xFFFF
+            || l.pending_tokens > 0xFF
+            || l.cur_slot > 1
+            || l.cap_rows < l.tokens.max(l.pending_tokens).max(1)
+            || !l.cap_rows.is_multiple_of(4)
+            || l.row_offset.saturating_add(l.tokens) > total_rows
+        {
+            return Err(GpuError::Encode(
+                "gdn_step_deferred_batched8_f32 invalid lane slice parameters".to_owned(),
+            ));
+        }
+        for prev in &lanes[..i] {
+            let a0 = prev.row_offset;
+            let a1 = prev.row_offset + prev.tokens;
+            let b0 = l.row_offset;
+            let b1 = l.row_offset + l.tokens;
+            if l.tokens > 0 && prev.tokens > 0 && a0 < b1 && b0 < a1 {
+                return Err(GpuError::Encode(
+                    "gdn_step_deferred_batched8_f32 requires non-overlapping lane row slices"
+                        .to_owned(),
+                ));
+            }
+        }
+        if use_multirow && !l.pending_slab.span.start().is_multiple_of(16) {
+            return Err(GpuError::Encode(
+                "gdn_step_deferred_batched8_f32 requires 16-byte aligned pending_slab".to_owned(),
+            ));
+        }
+        check_min_bytes(
+            l.recurrent_state,
+            min_state_bytes,
+            "gdn_step_deferred_b8.state",
+        )?;
+        check_min_bytes(
+            l.pending_slab,
+            gdn_deferred_slab_bytes(l.cap_rows, conv_dim, value_heads),
+            "gdn_step_deferred_b8.pending_slab",
+        )?;
+        if l.cur_slot == 1 {
+            cur_slot_mask |= 1u32 << i;
+        }
+    }
+
+    let mut params = [0u8; 96];
+    params[0..4].copy_from_slice(&(num_lanes as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(value_heads as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(value_dim as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&(key_dim as u32).to_le_bytes());
+    params[16..20].copy_from_slice(&(key_heads as u32).to_le_bytes());
+    params[20..24].copy_from_slice(&(key_total as u32).to_le_bytes());
+    params[24..28].copy_from_slice(&cur_slot_mask.to_le_bytes());
+    params[28..32].copy_from_slice(&0u32.to_le_bytes());
+    for slot in 0..MAX_GDN_BATCHED_DECODE_LANES {
+        let l = lanes.get(slot).copied().unwrap_or(lanes[0]);
+        let pack =
+            (l.row_offset as u32) | ((l.tokens as u32) << 16) | ((l.pending_tokens as u32) << 24);
+        let p_off = 32 + slot * 4;
+        let c_off = 64 + slot * 4;
+        params[p_off..p_off + 4].copy_from_slice(&pack.to_le_bytes());
+        params[c_off..c_off + 4].copy_from_slice(&(l.cap_rows as u32).to_le_bytes());
+    }
+
+    encoder.bind(0, out);
+    for slot in 0..MAX_GDN_BATCHED_DECODE_LANES {
+        let l = lanes.get(slot).copied().unwrap_or(lanes[0]);
+        encoder.bind(1 + slot, l.recurrent_state);
+        encoder.bind(9 + slot, l.pending_slab);
+    }
+    encoder.set_bytes(17, &params);
+    if use_multirow {
+        encoder.dispatch_threadgroups_3d(
+            GDN_STEP_DEFERRED_BATCHED8_KERNEL,
+            value_heads,
+            value_dim / 16,
+            num_lanes,
+            128,
+        )
+    } else {
+        encoder.dispatch_threadgroups_3d(
+            GDN_STEP_DEFERRED_BATCHED8_KERNEL,
+            value_total,
+            1,
+            num_lanes,
+            SIMDGROUP_WIDTH,
+        )
+    }
+}
+
+/// Like [`encode_hc_gated_mix_to_f16_g64`], reading `up_gate_bf16` from packed
+/// `BF16` (`u16`) to halve `up` projection write + read DRAM traffic on prefill.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_gated_mix_bf16_to_f16_g64(
+    encoder: &Encoder<'_>,
+    shape: HcGatedMixShape,
+    normed: &Buffer,
+    up_gate_bf16: &Buffer,
+    mixed_out: &Buffer,
+    mixed_half: &Buffer,
+    mixed_scales: &Buffer,
+) -> Result<(), GpuError> {
+    if !shape.hidden_size.is_multiple_of(64) {
+        return Err(GpuError::Encode(
+            "hc_gated_mix_bf16_to_f16_g64 requires 64-aligned hidden_size".to_owned(),
+        ));
+    }
+    for (label, b) in [
+        ("normed", normed),
+        ("up_gate_bf16", up_gate_bf16),
+        ("mixed_out", mixed_out),
+        ("mixed_half", mixed_half),
+        ("mixed_scales", mixed_scales),
+    ] {
+        if !b.span.start().is_multiple_of(16) {
+            return Err(GpuError::Encode(format!(
+                "hc_gated_mix_bf16_to_f16_g64 requires 16-byte aligned {label}"
+            )));
+        }
+    }
+    let storage_rows = super::w4a8_storage_rows(shape.tokens);
+    let stream_elems = shape.tokens * shape.num_streams * shape.hidden_size;
+    check_min_bytes(
+        normed,
+        stream_elems * size_of::<f32>(),
+        "hc_gated_mix_bf16_f16.normed",
+    )?;
+    check_min_bytes(
+        up_gate_bf16,
+        stream_elems * size_of::<u16>(),
+        "hc_gated_mix_bf16_f16.up_gate_bf16",
+    )?;
+    check_min_bytes(
+        mixed_out,
+        shape.tokens * shape.hidden_size * size_of::<f32>(),
+        "hc_gated_mix_bf16_f16.mixed_out",
+    )?;
+    check_min_bytes(
+        mixed_half,
+        shape.tokens * shape.hidden_size * size_of::<u16>(),
+        "hc_gated_mix_bf16_f16.mixed_half",
+    )?;
+    check_min_bytes(
+        mixed_scales,
+        super::w4a8_scales_bytes(shape.tokens, shape.hidden_size),
+        "hc_gated_mix_bf16_f16.mixed_scales",
+    )?;
+
+    let inv_streams = 1.0f32 / (shape.num_streams as f32);
+    let mut params = [0u8; 24];
+    params[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(shape.num_streams as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(shape.hidden_size as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&(storage_rows as u32).to_le_bytes());
+    params[16..20].copy_from_slice(&inv_streams.to_le_bytes());
+    params[20..24].copy_from_slice(&1u32.to_le_bytes());
+    encoder.bind(0, normed);
+    encoder.bind(1, up_gate_bf16);
+    encoder.bind(2, mixed_out);
+    encoder.bind(3, mixed_half);
+    encoder.bind(4, mixed_scales);
+    encoder.set_bytes(5, &params);
+    encoder.dispatch_threadgroups(
+        HC_GATED_MIX_TO_F16_G64_KERNEL,
+        (shape.hidden_size / 64).div_ceil(8),
+        shape.tokens.div_ceil(4),
+        128,
+    )
+}

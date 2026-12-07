@@ -3598,6 +3598,7 @@ impl MoeGroupedWorkspace {
         let max_assign = max_tokens
             .checked_mul(top_k)
             .ok_or_else(|| GpuError::Encode("max_assign overflow".into()))?;
+        let max_tiles_8 = num_experts + (max_assign / 8) + 2;
         let max_tiles_64 = (max_assign / 64) + num_experts + 1;
 
         Ok(Self {
@@ -3608,9 +3609,9 @@ impl MoeGroupedWorkspace {
             intermediate_size,
             topk_ids: device.buffer(max_assign * 4)?,
             topk_weights: device.buffer(max_assign * 4)?,
-            active_experts: device.buffer(num_experts * 4)?,
+            active_experts: device.buffer(max_tiles_8 * 4)?,
             expert_counts: device.buffer(num_experts * 4)?,
-            expert_offsets: device.buffer((num_experts + 1) * 4)?,
+            expert_offsets: device.buffer((max_tiles_8 + 1) * 4)?,
             grouped_tokens: device.buffer(max_assign * 4)?,
             grouped_weights: device.buffer(max_assign * 4)?,
             assign_to_grouped: device.buffer(max_assign * 4)?,
@@ -3796,18 +3797,18 @@ pub fn encode_moe_indirect_gemv(
         } => {
             let kname = if num_tokens == 1 {
                 match bits {
-                    4 => "moe_gemv_w13_situ_q4_m1",
-                    5 => "moe_gemv_w13_situ_q5_m1",
-                    6 => "moe_gemv_w13_situ_q6_m1",
-                    8 => "moe_gemv_w13_situ_q8_m1",
+                    4 => "moe_gemv_w13_situ_q4_r1",
+                    5 => "moe_gemv_w13_situ_q5_r1",
+                    6 => "moe_gemv_w13_situ_q6_r1",
+                    8 => "moe_gemv_w13_situ_q8_r1",
                     _ => return Err(GpuError::Encode("invalid w13 bits".into())),
                 }
             } else if num_tokens <= 8 {
                 match bits {
-                    4 => "moe_gemv_w13_situ_q4_m8",
-                    5 => "moe_gemv_w13_situ_q5_m8",
-                    6 => "moe_gemv_w13_situ_q6_m8",
-                    8 => "moe_gemv_w13_situ_q8_m8",
+                    4 => "moe_gemv_w13_situ_q4_r8",
+                    5 => "moe_gemv_w13_situ_q5_r8",
+                    6 => "moe_gemv_w13_situ_q6_r8",
+                    8 => "moe_gemv_w13_situ_q8_r8",
                     _ => return Err(GpuError::Encode("invalid w13 bits".into())),
                 }
             } else {
@@ -3872,18 +3873,18 @@ pub fn encode_moe_indirect_gemv(
         } => {
             let kname = if num_tokens == 1 {
                 match bits {
-                    4 => "moe_gemv_w2_q4_m1",
-                    5 => "moe_gemv_w2_q5_m1",
-                    6 => "moe_gemv_w2_q6_m1",
-                    8 => "moe_gemv_w2_q8_m1",
+                    4 => "moe_gemv_w2_q4_r1",
+                    5 => "moe_gemv_w2_q5_r1",
+                    6 => "moe_gemv_w2_q6_r1",
+                    8 => "moe_gemv_w2_q8_r1",
                     _ => return Err(GpuError::Encode("invalid w2 bits".into())),
                 }
             } else if num_tokens <= 8 {
                 match bits {
-                    4 => "moe_gemv_w2_q4_m8",
-                    5 => "moe_gemv_w2_q5_m8",
-                    6 => "moe_gemv_w2_q6_m8",
-                    8 => "moe_gemv_w2_q8_m8",
+                    4 => "moe_gemv_w2_q4_r8",
+                    5 => "moe_gemv_w2_q5_r8",
+                    6 => "moe_gemv_w2_q6_r8",
+                    8 => "moe_gemv_w2_q8_r8",
                     _ => return Err(GpuError::Encode("invalid w2 bits".into())),
                 }
             } else {

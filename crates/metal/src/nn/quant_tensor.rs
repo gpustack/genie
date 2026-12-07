@@ -170,11 +170,15 @@ pub const Q4_GEMV_MXU_G64_ADD_KERNEL: &str = "q4_gemv_mxu_g64_add";
 pub const Q4_GEMV_MXU_G64_FWHT32_KERNEL: &str = "q4_gemv_mxu_g64_fwht32";
 pub const Q4_GEMV_MXU_G64_FWHT32_BF16_KERNEL: &str = "q4_gemv_mxu_g64_fwht32_bf16";
 pub const Q4_GEMV_MXU_G64_FWHT32_ADD_KERNEL: &str = "q4_gemv_mxu_g64_fwht32_add";
+pub const Q4_GEMV_MXU_HW_G64_KERNEL: &str = "q4_gemv_mxu_hw_g64";
+pub const Q4_GEMV_MXU_HW_G64_BF16_KERNEL: &str = "q4_gemv_mxu_hw_g64_bf16";
+pub const Q4_GEMV_MXU_HW_G64_ADD_KERNEL: &str = "q4_gemv_mxu_hw_g64_add";
 
 pub const F32_TO_F16_G64_KERNEL: &str = "f32_to_f16_g64";
 pub const RMSNORM_TO_F16_G64_KERNEL: &str = "rmsnorm_to_f16_g64";
 pub const BF16_ADD_RMSNORM_TO_F16_G64_KERNEL: &str = "bf16_add_rmsnorm_to_f16_g64";
 pub const SWIGLU_CONCAT_BF16_TO_F16_G64_KERNEL: &str = "swiglu_concat_bf16_to_f16_g64";
+pub const SWIGLU_CONCAT_BF16_GATED_TO_F16_G64_KERNEL: &str = "swiglu_concat_bf16_gated_to_f16_g64";
 pub const SWIGLU_BF16_TO_F16_G64_KERNEL: &str = "swiglu_bf16_to_f16_g64";
 pub const GDN_NORM_GATE_TO_F16_G64_KERNEL: &str = "gdn_norm_gate_to_f16_g64";
 pub const MUL_SIGMOID_TO_F16_G64_KERNEL: &str = "mul_sigmoid_to_f16_g64";
@@ -185,6 +189,7 @@ pub const Q4_MATMUL_W4A16_MXU_M16_ADD_KERNEL: &str = "q4_matmul_w4a16_mxu_m16_ad
 pub const Q4_MATMUL_W4A16_MXU_M16_SK8_KERNEL: &str = "q4_matmul_w4a16_mxu_m16_sk8";
 pub const Q4_MATMUL_W4A16_MXU_M16_SK8_BF16_KERNEL: &str = "q4_matmul_w4a16_mxu_m16_sk8_bf16";
 pub const Q4_MATMUL_W4A16_MXU_M16_SK8_ADD_KERNEL: &str = "q4_matmul_w4a16_mxu_m16_sk8_add";
+pub const Q4_MATMUL_W4A16_MXU_M16_SK8_PART_KERNEL: &str = "q4_matmul_w4a16_mxu_m16_sk8_part";
 pub const Q4_MATMUL_W4A16_MXU_M32_KERNEL: &str = "q4_matmul_w4a16_mxu_m32";
 pub const Q4_MATMUL_W4A16_MXU_M32_BF16_KERNEL: &str = "q4_matmul_w4a16_mxu_m32_bf16";
 pub const Q4_MATMUL_W4A16_MXU_M32_ADD_KERNEL: &str = "q4_matmul_w4a16_mxu_m32_add";
@@ -193,6 +198,7 @@ pub const Q4_MATMUL_W4A16_MXU_M128_BF16_KERNEL: &str = "q4_matmul_w4a16_mxu_m128
 pub const Q4_MATMUL_W4A16_MXU_M128_ADD_KERNEL: &str = "q4_matmul_w4a16_mxu_m128_add";
 pub const Q4_MATMUL_W4A16_MXU_GATE_UP_SWIGLU_F16_M16_SK4_KERNEL: &str =
     "q4_matmul_w4a16_mxu_gate_up_swiglu_f16_m16_sk4";
+pub const HC_UP_GATED_MIX_W4A16_MXU_M16_KERNEL: &str = "hc_up_gated_mix_w4a16_mxu_m16";
 
 pub const Q4_MATMUL_W4A8_MXU_G32_M64_KERNEL: &str = "q4_matmul_w4a8_mxu_g32_m64";
 pub const Q4_MATMUL_W4A8_MXU_G32_M64_BF16_KERNEL: &str = "q4_matmul_w4a8_mxu_g32_m64_bf16";
@@ -307,6 +313,8 @@ pub const ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_PREQUANT_HD256_BF16_KERNEL: &str 
     "attention_prefill_tensor_paged_split_prequant_hd256_bf16";
 pub const ATTENTION_PREFILL_TENSOR_PAGED_HD256_INT8_KERNEL: &str =
     "attention_prefill_tensor_paged_hd256_int8";
+pub const ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ16_HD128_INT8_KERNEL: &str =
+    "attention_prefill_tensor_paged_split_bq16_hd128_int8";
 pub const ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD128_INT8_KERNEL: &str =
     "attention_prefill_tensor_paged_split_hd128_int8";
 pub const ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD256_INT8_KERNEL: &str =
@@ -323,6 +331,8 @@ pub const ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_BQ32_HD256_INT8_KERNEL: &str
     "attention_prefill_tensor_paged_split_tree_bq32_hd256_int8";
 pub const ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_BQ48_HD256_INT8_KERNEL: &str =
     "attention_prefill_tensor_paged_split_tree_bq48_hd256_int8";
+pub const ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ16_HD128_BF16_KERNEL: &str =
+    "attention_prefill_tensor_paged_split_bq16_hd128_bf16";
 pub const ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD128_BF16_KERNEL: &str =
     "attention_prefill_tensor_paged_split_hd128_bf16";
 pub const ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD256_BF16_KERNEL: &str =
@@ -466,6 +476,9 @@ pub const QUANT_TENSOR_KERNELS: &[&str] = &[
     Q4_GEMV_MXU_G64_FWHT32_KERNEL,
     Q4_GEMV_MXU_G64_FWHT32_BF16_KERNEL,
     Q4_GEMV_MXU_G64_FWHT32_ADD_KERNEL,
+    Q4_GEMV_MXU_HW_G64_KERNEL,
+    Q4_GEMV_MXU_HW_G64_BF16_KERNEL,
+    Q4_GEMV_MXU_HW_G64_ADD_KERNEL,
     Q4_MATMUL_W4A8_MXU_G32_M64_KERNEL,
     Q4_MATMUL_W4A8_MXU_G32_M64_BF16_KERNEL,
     Q4_MATMUL_W4A8_MXU_G32_M64_ADD_KERNEL,
@@ -527,6 +540,7 @@ pub const QUANT_TENSOR_KERNELS: &[&str] = &[
     ATTENTION_PREFILL_TENSOR_PAGED_PREQUANT_HD256_BF16_KERNEL,
     ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_PREQUANT_HD256_BF16_KERNEL,
     ATTENTION_PREFILL_TENSOR_PAGED_HD256_INT8_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ16_HD128_INT8_KERNEL,
     ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD128_INT8_KERNEL,
     ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD256_INT8_KERNEL,
     ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ32_HD256_INT8_KERNEL,
@@ -535,6 +549,7 @@ pub const QUANT_TENSOR_KERNELS: &[&str] = &[
     ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_HD256_INT8_KERNEL,
     ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_BQ32_HD256_INT8_KERNEL,
     ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_TREE_BQ48_HD256_INT8_KERNEL,
+    ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ16_HD128_BF16_KERNEL,
     ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD128_BF16_KERNEL,
     ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD256_BF16_KERNEL,
     ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ32_HD256_BF16_KERNEL,
@@ -560,6 +575,7 @@ pub const QUANT_TENSOR_KERNELS: &[&str] = &[
     RMSNORM_TO_F16_G64_KERNEL,
     BF16_ADD_RMSNORM_TO_F16_G64_KERNEL,
     SWIGLU_CONCAT_BF16_TO_F16_G64_KERNEL,
+    SWIGLU_CONCAT_BF16_GATED_TO_F16_G64_KERNEL,
     SWIGLU_BF16_TO_F16_G64_KERNEL,
     GDN_NORM_GATE_TO_F16_G64_KERNEL,
     MUL_SIGMOID_TO_F16_G64_KERNEL,
@@ -569,6 +585,7 @@ pub const QUANT_TENSOR_KERNELS: &[&str] = &[
     Q4_MATMUL_W4A16_MXU_M16_SK8_KERNEL,
     Q4_MATMUL_W4A16_MXU_M16_SK8_BF16_KERNEL,
     Q4_MATMUL_W4A16_MXU_M16_SK8_ADD_KERNEL,
+    Q4_MATMUL_W4A16_MXU_M16_SK8_PART_KERNEL,
     Q4_MATMUL_W4A16_MXU_M32_KERNEL,
     Q4_MATMUL_W4A16_MXU_M32_BF16_KERNEL,
     Q4_MATMUL_W4A16_MXU_M32_ADD_KERNEL,
@@ -576,6 +593,7 @@ pub const QUANT_TENSOR_KERNELS: &[&str] = &[
     Q4_MATMUL_W4A16_MXU_M128_BF16_KERNEL,
     Q4_MATMUL_W4A16_MXU_M128_ADD_KERNEL,
     Q4_MATMUL_W4A16_MXU_GATE_UP_SWIGLU_F16_M16_SK4_KERNEL,
+    HC_UP_GATED_MIX_W4A16_MXU_M16_KERNEL,
 ];
 
 /// Quantization group size of an MXU-repacked 4-bit weight tensor.
@@ -1596,6 +1614,77 @@ pub fn encode_gdn_norm_gate_to_i8_g64_zstrided(
     )
 }
 
+/// Like [`encode_gdn_norm_gate_to_i8_g64_zstrided`], applying `sigmoid(z)` output gating
+/// (`1 / (1 + exp(-z))`) instead of `SiLU(z)`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gdn_norm_sigmoid_to_i8_g64_zstrided(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    num_heads: usize,
+    head_dim: usize,
+    eps: f32,
+    delta_out: &Buffer,
+    delta_bf16: bool,
+    qzba_bf16: &Buffer,
+    z_col_offset: usize,
+    z_row_stride: usize,
+    norm_weight: &Buffer,
+    codes: &Buffer,
+    scales: &Buffer,
+) -> Result<(), GpuError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    if head_dim != 128
+        || num_heads == 0
+        || z_row_stride == 0
+        || z_col_offset >= 0x4000_0000
+        || !z_col_offset.is_multiple_of(4)
+        || !z_row_stride.is_multiple_of(4)
+    {
+        return Err(GpuError::Encode(format!(
+            "gdn_norm_sigmoid_to_i8_g64_zstrided invalid geometry (heads={num_heads}, head_dim={head_dim}, z_off={z_col_offset}, z_stride={z_row_stride})"
+        )));
+    }
+    let cols = num_heads * head_dim;
+    let storage_rows = w4a8_storage_rows(rows);
+    let delta_elem_bytes = if delta_bf16 { 2 } else { 4 };
+    if z_col_offset + cols > z_row_stride
+        || delta_out.len() < rows * cols * delta_elem_bytes
+        || qzba_bf16.len() < rows * z_row_stride * 2
+        || norm_weight.len() < head_dim * 4
+        || codes.len() < rows * cols
+        || scales.len() < (cols / Q4_GROUP) * storage_rows * 8
+    {
+        return Err(GpuError::Encode(
+            "gdn_norm_sigmoid_to_i8_g64_zstrided buffer too small".into(),
+        ));
+    }
+    let z_off_flag = (z_col_offset as u32) | 0x4000_0000 | if delta_bf16 { 0x8000_0000 } else { 0 };
+    encoder.bind(0, delta_out);
+    encoder.bind(1, qzba_bf16);
+    encoder.bind(2, norm_weight);
+    encoder.bind(3, codes);
+    encoder.bind(4, scales);
+    encoder.set_u32x4(
+        5,
+        [
+            rows as u32,
+            num_heads as u32,
+            head_dim as u32,
+            storage_rows as u32,
+        ],
+    );
+    encoder.set_f32(6, eps);
+    encoder.set_u32x2(7, [z_off_flag, z_row_stride as u32]);
+    encoder.dispatch_threadgroups(
+        GDN_NORM_GATE_TO_I8_G64_KERNEL,
+        num_heads.div_ceil(4),
+        rows,
+        128,
+    )
+}
+
 /// Encode fused GDN per-head gated RMSNorm + `fwht32_in` -> per-64-group INT8 `(codes, scales)`
 /// (`head_dim == 128`, `4` heads/TG, `0 B` SRAM).
 #[allow(clippy::too_many_arguments)]
@@ -2291,6 +2380,12 @@ const MXU_GEMV_G64_TABLE: [&str; 6] = [
     Q4_GEMV_MXU_G64_FWHT32_KERNEL,
     Q4_GEMV_MXU_G64_FWHT32_BF16_KERNEL,
     Q4_GEMV_MXU_G64_FWHT32_ADD_KERNEL,
+];
+
+const MXU_GEMV_HW_G64_TABLE: [&str; 3] = [
+    Q4_GEMV_MXU_HW_G64_KERNEL,
+    Q4_GEMV_MXU_HW_G64_BF16_KERNEL,
+    Q4_GEMV_MXU_HW_G64_ADD_KERNEL,
 ];
 
 const MXU_G32_M64_TABLE: [&str; 6] = [
@@ -3152,6 +3247,48 @@ pub fn encode_swiglu_concat_bf16_to_f16_g64(
     )
 }
 
+/// Encode fused concatenated BF16 `[gate | up]` SwiGLU * per-row `sigmoid(row_gate_logits[row])`
+/// -> `(x_half, scales)`.
+pub fn encode_swiglu_concat_bf16_gated_to_f16_g64(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    cols: usize,
+    gate_up_bf16: &Buffer,
+    row_gate_logits: &Buffer,
+    x_half: &Buffer,
+    scales: &Buffer,
+) -> Result<(), GpuError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    if cols == 0 || !cols.is_multiple_of(Q4_GROUP) {
+        return Err(GpuError::Encode(format!(
+            "swiglu_concat_bf16_gated_to_f16_g64 cols ({cols}) must be a non-zero multiple of {Q4_GROUP}"
+        )));
+    }
+    let storage_rows = w4a8_storage_rows(rows);
+    if gate_up_bf16.len() < rows * cols * 4
+        || row_gate_logits.len() < rows * 4
+        || x_half.len() < rows * cols * 2
+        || scales.len() < (cols / Q4_GROUP) * storage_rows * 8
+    {
+        return Err(GpuError::Encode(
+            "swiglu_concat_bf16_gated_to_f16_g64 buffer too small".into(),
+        ));
+    }
+    encoder.bind(0, gate_up_bf16);
+    encoder.bind(1, x_half);
+    encoder.bind(2, scales);
+    encoder.bind(3, row_gate_logits);
+    encoder.set_u32x3(4, [rows as u32, cols as u32, storage_rows as u32]);
+    encoder.dispatch_threadgroups(
+        SWIGLU_CONCAT_BF16_GATED_TO_F16_G64_KERNEL,
+        (cols / Q4_GROUP).div_ceil(8),
+        rows.div_ceil(4),
+        128,
+    )
+}
+
 /// Encode fused separate BF16 `gate` + `up` SwiGLU -> `(x_half, scales)`.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_swiglu_bf16_to_f16_g64(
@@ -3252,6 +3389,88 @@ pub fn encode_gdn_norm_gate_to_f16_g64_zstrided(
     {
         return Err(GpuError::Encode(
             "gdn_norm_gate_to_f16_g64 buffer too small".into(),
+        ));
+    }
+    encoder.bind(0, delta_out);
+    encoder.bind(1, z);
+    encoder.bind(2, norm_weight);
+    encoder.bind(3, x_half);
+    encoder.bind(4, scales);
+    encoder.set_u32x4(
+        5,
+        [
+            rows as u32,
+            heads as u32,
+            head_dim as u32,
+            storage_rows as u32,
+        ],
+    );
+    encoder.set_f32(6, eps);
+    encoder.set_u32x2(7, [z_word0, z_word1]);
+    encoder.dispatch_threadgroups(
+        GDN_NORM_GATE_TO_F16_G64_KERNEL,
+        heads.div_ceil(4),
+        rows,
+        128,
+    )
+}
+
+/// Like [`encode_gdn_norm_gate_to_f16_g64_zstrided`], applying `sigmoid(z)` output gating
+/// (`1 / (1 + exp(-z))`) instead of `SiLU(z)`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gdn_norm_sigmoid_to_f16_g64_zstrided(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    heads: usize,
+    head_dim: usize,
+    eps: f32,
+    delta_out: &Buffer,
+    delta_is_bf16: bool,
+    z: &Buffer,
+    z_bf16_cfg: Option<(usize, usize)>,
+    norm_weight: &Buffer,
+    x_half: &Buffer,
+    scales: &Buffer,
+) -> Result<(), GpuError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    if heads == 0 || head_dim != 128 {
+        return Err(GpuError::Encode(format!(
+            "gdn_norm_sigmoid_to_f16_g64 requires head_dim=128 and heads>0 (got heads={heads}, head_dim={head_dim})"
+        )));
+    }
+    let cols = heads * head_dim;
+    let storage_rows = w4a8_storage_rows(rows);
+    let delta_bytes = if delta_is_bf16 {
+        rows * cols * 2
+    } else {
+        rows * cols * 4
+    };
+    let base_flags = 0x4000_0000u32 | if delta_is_bf16 { 0x8000_0000 } else { 0 };
+    let (z_word0, z_word1, need_z_bytes) = match z_bf16_cfg {
+        Some((col_off, row_stride)) => {
+            if col_off >= 0x4000_0000 || row_stride < col_off + cols {
+                return Err(GpuError::Encode(
+                    "gdn_norm_sigmoid_to_f16_g64 invalid z strided bounds".into(),
+                ));
+            }
+            (
+                (col_off as u32) | base_flags,
+                row_stride as u32,
+                rows * row_stride * 2,
+            )
+        }
+        None => (base_flags, 0u32, rows * cols * 4),
+    };
+    if delta_out.len() < delta_bytes
+        || z.len() < need_z_bytes
+        || norm_weight.len() < head_dim * 4
+        || x_half.len() < rows * cols * 2
+        || scales.len() < (cols / Q4_GROUP) * storage_rows * 8
+    {
+        return Err(GpuError::Encode(
+            "gdn_norm_sigmoid_to_f16_g64 buffer too small".into(),
         ));
     }
     encoder.bind(0, delta_out);
@@ -3393,25 +3612,26 @@ pub fn encode_q4_matmul_w4a16_mxu(
     } else {
         out
     };
-    let use_m16 = rows <= 16;
+    let use_m16 = rows <= 16 || (rows <= 32 && out_features.div_ceil(32) <= 64);
     let use_sk8 = use_m16
         && (in_features >= 8192
             || out_features.saturating_mul(in_features) >= 5120usize * 12288usize);
-    let (kernel, gx, gy, threads) = if rows > 32 {
+    let col_tiles = out_features.div_ceil(32);
+    let row_tiles_m128 = rows.div_ceil(128);
+    let use_m128 = rows > 64 && col_tiles * row_tiles_m128 >= 64;
+    let (kernel, gx, gy, threads) = if use_m128 {
         let k = match epilogue {
             MxuEpilogue::F32 => Q4_MATMUL_W4A16_MXU_M128_KERNEL,
             MxuEpilogue::Bf16 => Q4_MATMUL_W4A16_MXU_M128_BF16_KERNEL,
             MxuEpilogue::AddF32 => Q4_MATMUL_W4A16_MXU_M128_ADD_KERNEL,
             _ => unreachable!("checked above"),
         };
-        let col_tiles = out_features.div_ceil(32);
-        let row_tiles = rows.div_ceil(128);
-        let total_tiles = col_tiles * row_tiles;
+        let total_tiles = col_tiles * row_tiles_m128;
         if total_tiles >= 16 {
             flags |= 16u32 << 8;
             (k, 16, total_tiles.div_ceil(16), 128)
         } else {
-            (k, col_tiles, row_tiles, 128)
+            (k, col_tiles, row_tiles_m128, 128)
         }
     } else if use_sk8 {
         let k = match epilogue {
@@ -3457,6 +3677,180 @@ pub fn encode_q4_matmul_w4a16_mxu(
     );
     encoder.set_u32x4(8, [out_stride as u32, k_groups_total as u32, flags, 0]);
     encoder.dispatch_threadgroups(kernel, gx, gy, threads)
+}
+
+/// Dispatch cross-threadgroup 8-way Split-K (`grid = (ceil_div(out_features, 32), 8, 1)`, `TG = 128`)
+/// exact-FP16 (`W4A16`) `Q4G64` partial matmul (`rows in 1..=16`) writing `[8, rows, out_stride]`
+/// FP32 partials into `part_out` for narrow multi-row projections (`out_features.div_ceil(32) <= 16`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q4_matmul_w4a16_mxu_m16_sk8_part(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    in_features: usize,
+    x_half: &Buffer,
+    x_scales: &Buffer,
+    weight: &MxuQ4Weight,
+    part_out: &Buffer,
+    out_stride: usize,
+) -> Result<(), GpuError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    if rows > 16 || weight.group_size != MxuGroupSize::G64 || weight.zero_point {
+        return Err(GpuError::Encode(
+            "encode_q4_matmul_w4a16_mxu_m16_sk8_part requires rows <= 16 and Q4G64 scale-bias MXU weights"
+                .into(),
+        ));
+    }
+    let out_features = weight.out_features;
+    let out_stride = if out_stride == 0 {
+        out_features
+    } else {
+        out_stride
+    };
+    if in_features == 0
+        || in_features > weight.in_features
+        || !in_features.is_multiple_of(Q4_GROUP)
+        || out_stride < out_features
+    {
+        return Err(GpuError::Encode(format!(
+            "encode_q4_matmul_w4a16_mxu_m16_sk8_part invalid dims: rows={rows}, out={out_features}, out_stride={out_stride}, in={in_features}, weight_in={}",
+            weight.in_features
+        )));
+    }
+    let storage_rows = w4a8_storage_rows(rows);
+    let need_half = rows * in_features * 2;
+    let need_scales = (in_features / Q4_GROUP) * storage_rows * 8;
+    let need_part =
+        (7 * rows * out_stride + (rows - 1) * out_stride + out_features) * size_of::<f32>();
+    if x_half.len() < need_half || x_scales.len() < need_scales || part_out.len() < need_part {
+        return Err(GpuError::Encode(format!(
+            "encode_q4_matmul_w4a16_mxu_m16_sk8_part buffer too small (half {}/{need_half}, scales {}/{need_scales}, part {}/{need_part})",
+            x_half.len(),
+            x_scales.len(),
+            part_out.len()
+        )));
+    }
+    let k_groups_total = weight.in_features / Q4_GROUP;
+    encoder.bind(0, x_half);
+    encoder.bind(1, x_scales);
+    encoder.bind(2, &weight.packed);
+    encoder.bind(3, &weight.meta);
+    encoder.bind(4, part_out);
+    encoder.set_u32x4(
+        5,
+        [
+            rows as u32,
+            out_features as u32,
+            in_features as u32,
+            storage_rows as u32,
+        ],
+    );
+    encoder.set_u32x4(6, [out_stride as u32, k_groups_total as u32, 0, 0]);
+    encoder.dispatch_threadgroups(
+        Q4_MATMUL_W4A16_MXU_M16_SK8_PART_KERNEL,
+        out_features.div_ceil(32),
+        8,
+        128,
+    )
+}
+
+/// Dispatch fused multi-row (`BM = 16`, `num_streams == 4`, `hidden_size % 64 == 0`)
+/// exact-FP16 (`W4A16`) `Q4G64` `hc_up` projection + 4-stream sigmoid-gated mix
+/// (`mixed_out` FP32 + optional `(mixed_half, mixed_scales)` FP16+sum64).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_up_gated_mix_w4a16_mxu_m16(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    hidden_size: usize,
+    lowrank: usize,
+    num_streams: usize,
+    down_half: &Buffer,
+    down_scales: &Buffer,
+    up_weight: &MxuQ4Weight,
+    normed: &Buffer,
+    mixed_out: &Buffer,
+    mixed_f16_out: Option<(&Buffer, &Buffer)>,
+) -> Result<(), GpuError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    if num_streams != 4
+        || hidden_size == 0
+        || !hidden_size.is_multiple_of(Q4_GROUP)
+        || lowrank == 0
+        || !lowrank.is_multiple_of(Q4_GROUP)
+        || lowrank > up_weight.in_features
+        || up_weight.out_features != num_streams * hidden_size
+        || up_weight.group_size != MxuGroupSize::G64
+        || up_weight.zero_point
+    {
+        return Err(GpuError::Encode(format!(
+            "encode_hc_up_gated_mix_w4a16_mxu_m16 invalid dims: rows={rows}, hidden={hidden_size}, lowrank={lowrank}, streams={num_streams}, weight=({}, {})",
+            up_weight.out_features, up_weight.in_features
+        )));
+    }
+    let down_storage_rows = w4a8_storage_rows(rows);
+    let need_down_half = rows * lowrank * 2;
+    let need_down_scales = (lowrank / Q4_GROUP) * down_storage_rows * 8;
+    let need_normed = rows * num_streams * hidden_size * size_of::<f32>();
+    let need_mixed = rows * hidden_size * size_of::<f32>();
+    if down_half.len() < need_down_half
+        || down_scales.len() < need_down_scales
+        || normed.len() < need_normed
+        || mixed_out.len() < need_mixed
+    {
+        return Err(GpuError::Encode(
+            "encode_hc_up_gated_mix_w4a16_mxu_m16 buffer too small".into(),
+        ));
+    }
+    let (mh_buf, ms_buf, mixed_storage_rows, flags) = if let Some((mh, ms)) = mixed_f16_out {
+        let m_sr = w4a8_storage_rows(rows);
+        let need_mh = rows * hidden_size * 2;
+        let need_ms = (hidden_size / Q4_GROUP) * m_sr * 8;
+        if mh.len() < need_mh || ms.len() < need_ms {
+            return Err(GpuError::Encode(
+                "encode_hc_up_gated_mix_w4a16_mxu_m16 mixed_f16_out buffer too small".into(),
+            ));
+        }
+        (mh, ms, m_sr, 2u32)
+    } else {
+        (down_half, down_scales, 0usize, 0u32)
+    };
+    let k_groups_total = up_weight.in_features / Q4_GROUP;
+    let inv_num_streams = (1.0f32 / (num_streams as f32)).to_bits();
+    encoder.bind(0, down_half);
+    encoder.bind(1, down_scales);
+    encoder.bind(2, &up_weight.packed);
+    encoder.bind(3, &up_weight.meta);
+    encoder.bind(4, normed);
+    encoder.bind(5, mixed_out);
+    encoder.bind(6, mh_buf);
+    encoder.bind(7, ms_buf);
+    encoder.set_u32x4(
+        8,
+        [
+            rows as u32,
+            hidden_size as u32,
+            lowrank as u32,
+            down_storage_rows as u32,
+        ],
+    );
+    encoder.set_u32x4(
+        9,
+        [
+            k_groups_total as u32,
+            mixed_storage_rows as u32,
+            flags,
+            inv_num_streams,
+        ],
+    );
+    encoder.dispatch_threadgroups(
+        HC_UP_GATED_MIX_W4A16_MXU_M16_KERNEL,
+        hidden_size / Q4_GROUP,
+        rows.div_ceil(16),
+        256,
+    )
 }
 
 /// Dispatch fused 1-pass `Q4G64` MXU W4A16 `gate + up + SwiGLU -> (out_half, out_scales)` (`rows <= 16`).
@@ -3647,6 +4041,11 @@ pub fn encode_q4_gemv_mxu_ext(
     if tile_r4 {
         flags |= 16u32;
     }
+    let half_warp_g64 = weight.group_size == MxuGroupSize::G64
+        && epilogue.out_signs().is_none()
+        && rows == 1
+        && (in_features / Q4_GROUP) >= 16
+        && out_features.div_ceil(32) <= 400;
     let signs_buf = epilogue.out_signs().unwrap_or(&weight.meta);
     let k_groups_total = weight.in_features / gs;
     let epi_idx = epilogue.index();
@@ -3670,11 +4069,17 @@ pub fn encode_q4_gemv_mxu_ext(
     encoder.bind(8, in_signs_buf);
 
     let kernel = match weight.group_size {
+        MxuGroupSize::G64 if half_warp_g64 => MXU_GEMV_HW_G64_TABLE[epi_idx],
         MxuGroupSize::G64 => MXU_GEMV_G64_TABLE[epi_idx],
         MxuGroupSize::G32 => MXU_GEMV_G32_TABLE[epi_idx],
     };
+    let groups_x = if half_warp_g64 {
+        2 * out_features.div_ceil(32) - usize::from((1..=4).contains(&(out_features % 32)))
+    } else {
+        out_features.div_ceil(32)
+    };
     let groups_y = if tile_r4 { rows.div_ceil(4) } else { rows };
-    encoder.dispatch_threadgroups(kernel, out_features.div_ceil(32), groups_y, 256)
+    encoder.dispatch_threadgroups(kernel, groups_x, groups_y, 256)
 }
 
 /// Query block size (`BQ`) per threadgroup for `attention_prefill_tensor_paged_*`.
@@ -4835,6 +5240,262 @@ pub fn encode_attention_prefill_tensor_paged_split_at(
     )
 }
 
+/// Whether `layout` and `shape` satisfy the structural bounds for Apple10+
+/// Metal 4 single-token (`tokens == 1`) GQA-shared Split-KV paged causal tensor
+/// attention (`BQ = 16`, `HD = 128`, `Int8` or `Bf16` KV).
+///
+/// Shares each KV page load across up to `16` query heads per threadgroup
+/// (`1` simdgroup / `32` threads, `<= 4.7 KiB` TG SRAM), avoiding the `GQA×`
+/// DRAM bandwidth amplification of 1-Q-head-per-TG scalar split attention on
+/// high-GQA (`>= 4:1`) long-context decode.
+pub const fn supports_attention_decode_tensor_paged_split(
+    layout: crate::kv_pool::KvPoolLayout,
+    shape: super::AttentionShape,
+) -> bool {
+    matches!(
+        layout.format,
+        crate::kv_pool::KvFormat::Int8 | crate::kv_pool::KvFormat::Bf16
+    ) && layout.page_size >= PREFILL_ATTN_TENSOR_BK
+        && layout.page_size.is_multiple_of(PREFILL_ATTN_TENSOR_BK)
+        && shape.tokens == 1
+        && shape.head_dim == 128
+        && shape.qheads > 0
+        && shape.kv_heads > 0
+        && shape.qheads.is_multiple_of(shape.kv_heads)
+        && (shape.qheads / shape.kv_heads) >= 4
+}
+
+/// Minimum total KV tokens at which Apple10+ `BQ = 16` GQA-shared Split-KV
+/// decode attention (`attention_prefill_tensor_paged_split_bq16_hd128_*`)
+/// outperforms 1-Q-head-per-TG scalar Split-KV (`attention_split_online_paged`)
+/// on 28-layer cold-DRAM 16:1 GQA (`8K`: parity `2.35 vs 2.23 ms`; `16K`: `1.44×`;
+/// `64K`: `2.83×`; `96K`: `3.21×`).
+pub const DECODE_TENSOR_PAGED_SPLIT_MIN_KV: usize = 8_192;
+
+/// Whether `shape` should route single-token (`tokens == 1`) decode attention
+/// to `BQ = 16` GQA-shared Split-KV paged tensor attention instead of scalar
+/// 1-Q-head-per-TG Split-KV.
+pub const fn uses_attention_decode_tensor_paged_split(
+    layout: crate::kv_pool::KvPoolLayout,
+    shape: super::AttentionShape,
+) -> bool {
+    supports_attention_decode_tensor_paged_split(layout, shape)
+        && (shape.offset + shape.tokens) >= DECODE_TENSOR_PAGED_SPLIT_MIN_KV
+}
+
+/// Compute wave-aligned Split-KV launch geometry for single-token (`tokens == 1`)
+/// `BQ = 16` GQA-shared paged tensor attention (`HD = 128`, `Bf16` or `Int8` KV).
+pub fn tensor_split_decode_attn_plan(
+    layout: crate::kv_pool::KvPoolLayout,
+    shape: super::AttentionShape,
+) -> Result<TensorSplitAttnPlan, GpuError> {
+    if !supports_attention_decode_tensor_paged_split(layout, shape) {
+        return Err(GpuError::Encode(format!(
+            "unsupported decode split tensor paged attention shape: tokens={} qheads={} kv_heads={} head_dim={} page_size={} format={:?}",
+            shape.tokens,
+            shape.qheads,
+            shape.kv_heads,
+            shape.head_dim,
+            layout.page_size,
+            layout.format
+        )));
+    }
+    const BQ_DECODE: usize = 16;
+    const DECODE_MIN_CHUNK: usize = 128;
+    const DECODE_TARGET_TGS: usize = 240;
+
+    let gqa = shape.qheads / shape.kv_heads;
+    let q_blocks = gqa.div_ceil(BQ_DECODE);
+    let base_tgs = (shape.kv_heads * q_blocks).max(1);
+    let total_kv = (shape.offset + shape.tokens).max(1);
+    let max_by_kv = (total_kv / DECODE_MIN_CHUNK).max(1);
+    let target_splits = DECODE_TARGET_TGS.div_ceil(base_tgs).max(1);
+    let desired_splits = target_splits
+        .min(max_by_kv)
+        .min(MAX_TENSOR_INT8_ATTENTION_SPLITS);
+    let chunk = total_kv
+        .div_ceil(desired_splits)
+        .div_ceil(PREFILL_ATTN_TENSOR_BK)
+        * PREFILL_ATTN_TENSOR_BK;
+    let splits = total_kv.div_ceil(chunk).max(1);
+    let total_qh = shape.tokens * shape.qheads;
+    let partial_bytes =
+        align_split_scratch_bytes(splits * total_qh * shape.head_dim * size_of::<f32>());
+    let meta_bytes = align_split_scratch_bytes(splits * total_qh * 2 * size_of::<f32>());
+    Ok(TensorSplitAttnPlan {
+        splits,
+        chunk,
+        q_blocks,
+        partial_bytes,
+        meta_bytes,
+    })
+}
+
+/// Encode ONLY the Split-KV partial scan stage of Apple10+ Metal 4 single-token
+/// (`tokens == 1`) `BQ = 16` GQA-shared paged causal tensor attention into
+/// `(partial + partial_byte_offset, meta + meta_byte_offset)`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attention_decode_tensor_paged_split_stage_at(
+    encoder: &Encoder<'_>,
+    layout: crate::kv_pool::KvPoolLayout,
+    attn_layer: usize,
+    shape: super::AttentionShape,
+    q: &Buffer,
+    q_byte_offset: usize,
+    pool: &Buffer,
+    page_table: &Buffer,
+    page_table_byte_offset: usize,
+    partial: &Buffer,
+    partial_byte_offset: usize,
+    meta: &Buffer,
+    meta_byte_offset: usize,
+) -> Result<TensorSplitAttnPlan, GpuError> {
+    if !encoder.supports_w4a8_mxu() {
+        return Err(GpuError::Encode(
+            "decode split tensor paged attention requires Apple10+ Metal 4 MXU".to_string(),
+        ));
+    }
+    let plan = tensor_split_decode_attn_plan(layout, shape)?;
+    let kernel = match layout.format {
+        crate::kv_pool::KvFormat::Bf16 => {
+            ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ16_HD128_BF16_KERNEL
+        }
+        crate::kv_pool::KvFormat::Int8 => {
+            ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ16_HD128_INT8_KERNEL
+        }
+        other => {
+            return Err(GpuError::Encode(format!(
+                "unsupported decode split tensor paged attention format={other:?}"
+            )));
+        }
+    };
+    let need_q = shape.tokens * shape.qheads * shape.head_dim * size_of::<f32>();
+    let total_kv = shape.offset + shape.tokens;
+    let need_pages = total_kv.div_ceil(layout.page_size) * size_of::<u32>();
+    if !partial_byte_offset.is_multiple_of(16)
+        || !meta_byte_offset.is_multiple_of(16)
+        || q_byte_offset + need_q > q.len()
+        || page_table_byte_offset + need_pages > page_table.len()
+        || partial_byte_offset + plan.partial_bytes > partial.len()
+        || meta_byte_offset + plan.meta_bytes > meta.len()
+    {
+        return Err(GpuError::Encode(format!(
+            "decode split tensor paged attention buffer too small (q {}+{need_q}/{}, pt {}+{need_pages}/{}, partial {}+{}/{}, meta {}+{}/{})",
+            q_byte_offset,
+            q.len(),
+            page_table_byte_offset,
+            page_table.len(),
+            partial_byte_offset,
+            plan.partial_bytes,
+            partial.len(),
+            meta_byte_offset,
+            plan.meta_bytes,
+            meta.len(),
+        )));
+    }
+    let params = TensorPrefillPagedAttnParams {
+        slot_bytes: layout.slot_bytes() as u64,
+        k_offset: layout.k_offset(attn_layer),
+        k_scale_offset: layout.k_scale_offset(attn_layer),
+        v_offset: layout.v_offset(attn_layer),
+        v_scale_offset: layout.v_scale_offset(attn_layer),
+        page_size: layout.page_size as u32,
+        tokens: shape.tokens as u32,
+        qheads: shape.qheads as u32,
+        kheads: shape.kv_heads as u32,
+        head_dim: shape.head_dim as u32,
+        offset: shape.offset as u32,
+        splits: plan.splits as u32,
+        chunk: plan.chunk as u32,
+        scale: shape.scale,
+        _pad: 0,
+    };
+    encoder.bind_at(0, q, q_byte_offset);
+    encoder.bind(1, pool);
+    encoder.bind_at(2, page_table, page_table_byte_offset);
+    encoder.bind_at(3, partial, partial_byte_offset);
+    encoder.bind_at(4, meta, meta_byte_offset);
+    encoder.set_bytes(5, params.as_raw_bytes());
+    encoder.dispatch_threadgroups(kernel, shape.kv_heads, plan.q_blocks * plan.splits, 32)?;
+    Ok(plan)
+}
+
+/// Encode Apple10+ Metal 4 single-token (`tokens == 1`) `BQ = 16` GQA-shared
+/// Split-KV paged causal tensor attention plus online base-2 softmax combine into `out`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attention_decode_tensor_paged_split(
+    encoder: &Encoder<'_>,
+    layout: crate::kv_pool::KvPoolLayout,
+    attn_layer: usize,
+    shape: super::AttentionShape,
+    q: &Buffer,
+    pool: &Buffer,
+    page_table: &Buffer,
+    partial: &Buffer,
+    meta: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    encode_attention_decode_tensor_paged_split_at(
+        encoder, layout, attn_layer, shape, q, 0, pool, page_table, 0, partial, meta, out, 0,
+    )
+}
+
+/// Byte-offset variant of [`encode_attention_decode_tensor_paged_split`] for
+/// multi-lane batched decode without extra buffer views.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_attention_decode_tensor_paged_split_at(
+    encoder: &Encoder<'_>,
+    layout: crate::kv_pool::KvPoolLayout,
+    attn_layer: usize,
+    shape: super::AttentionShape,
+    q: &Buffer,
+    q_byte_offset: usize,
+    pool: &Buffer,
+    page_table: &Buffer,
+    page_table_byte_offset: usize,
+    partial: &Buffer,
+    meta: &Buffer,
+    out: &Buffer,
+    out_byte_offset: usize,
+) -> Result<(), GpuError> {
+    let need_out = shape.tokens * shape.qheads * shape.head_dim * size_of::<f32>();
+    if out_byte_offset + need_out > out.len() {
+        return Err(GpuError::Encode(format!(
+            "decode split tensor paged attention out buffer too small ({}+{need_out}/{})",
+            out_byte_offset,
+            out.len()
+        )));
+    }
+    let plan = encode_attention_decode_tensor_paged_split_stage_at(
+        encoder,
+        layout,
+        attn_layer,
+        shape,
+        q,
+        q_byte_offset,
+        pool,
+        page_table,
+        page_table_byte_offset,
+        partial,
+        0,
+        meta,
+        0,
+    )?;
+    encode_attention_tensor_split_combine_at(
+        encoder,
+        layout,
+        attn_layer,
+        shape,
+        plan,
+        partial,
+        0,
+        meta,
+        0,
+        out,
+        out_byte_offset,
+    )
+}
+
 /// Encode Apple10+ Metal 4 Split-KV `INT8` paged causal tensor FlashAttention
 /// plus online base-2 softmax combine into `out`.
 #[allow(clippy::too_many_arguments)]
@@ -5731,6 +6392,60 @@ pub fn encode_normalize_qk_warp(
     Ok(true)
 }
 
+/// Like [`encode_normalize_qk_warp`], also serving single-row (`tokens >= 1`) dispatches.
+pub fn encode_normalize_qk_warp_any_rows(
+    encoder: &Encoder<'_>,
+    conv_out: &Buffer,
+    tokens: usize,
+    key_heads: usize,
+    key_dim: usize,
+    row_stride: usize,
+    k_elem_offset: usize,
+) -> Result<bool, GpuError> {
+    if tokens == 0
+        || key_heads == 0
+        || key_dim != 128
+        || !row_stride.is_multiple_of(4)
+        || !k_elem_offset.is_multiple_of(4)
+        || !conv_out.span.start().is_multiple_of(16)
+        || !encoder.supports_w4a8_mxu()
+        || encoder
+            .device()
+            .max_threads_per_threadgroup(NORMALIZE_QK_WARP_KERNEL)
+            .is_none()
+    {
+        return Ok(false);
+    }
+    let need_bytes = tokens
+        .checked_mul(row_stride)
+        .and_then(|n| n.checked_mul(size_of::<f32>()))
+        .ok_or_else(|| GpuError::Encode("normalize_qk_warp byte overflow".into()))?;
+    if conv_out.len() < need_bytes || k_elem_offset + key_heads * key_dim > row_stride {
+        return Err(GpuError::Encode(
+            "normalize_qk_warp buffer or stride out of bounds".into(),
+        ));
+    }
+    encoder.bind(0, conv_out);
+    encoder.bind_at(1, conv_out, k_elem_offset * size_of::<f32>());
+    encoder.set_u32x4(
+        2,
+        [
+            tokens as u32,
+            key_heads as u32,
+            key_dim as u32,
+            row_stride as u32,
+        ],
+    );
+    encoder.set_f32x2(3, [(key_dim as f32).powf(-0.5), 1e-6]);
+    encoder.dispatch_threadgroups(
+        NORMALIZE_QK_WARP_KERNEL,
+        (2 * key_heads).div_ceil(4),
+        tokens,
+        128,
+    )?;
+    Ok(true)
+}
+
 /// Fused concatenated BF16 `[qg | k | v]` unpack + `split_qgate` + `q_norm` + `k_norm` -> FP32.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_qkv_split_qgate_qknorm_bf16(
@@ -5955,6 +6670,82 @@ pub fn encode_qgate_split_qknorm_rope_f32(
     encoder.set_f32(7, eps);
     encoder.set_u32x2(8, [rot_dim, rope_offset]);
     encoder.set_f32(9, theta_base);
+    encoder.dispatch_threadgroups(
+        QGATE_SPLIT_QKNORM_F32_KERNEL,
+        (num_q_heads + num_kv_heads).div_ceil(4),
+        rows,
+        128,
+    )?;
+    Ok(true)
+}
+
+/// Like [`encode_qgate_split_qknorm_f32`], also serving single-row (`rows >= 1`) decode.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_qgate_split_qknorm_any_rows_f32(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    eps: f32,
+    qg_in: &Buffer,
+    k_inout: &Buffer,
+    q_norm: &Buffer,
+    k_norm: &Buffer,
+    q_out: &Buffer,
+    gate_out: &Buffer,
+) -> Result<bool, GpuError> {
+    if rows == 0 {
+        return Ok(true);
+    }
+    if num_q_heads == 0
+        || num_kv_heads == 0
+        || !matches!(head_dim, 128 | 256)
+        || !qg_in.span.start().is_multiple_of(16)
+        || !k_inout.span.start().is_multiple_of(16)
+        || !q_norm.span.start().is_multiple_of(16)
+        || !k_norm.span.start().is_multiple_of(16)
+        || !q_out.span.start().is_multiple_of(16)
+        || !gate_out.span.start().is_multiple_of(16)
+        || !encoder.supports_w4a8_mxu()
+        || encoder
+            .device()
+            .max_threads_per_threadgroup(QGATE_SPLIT_QKNORM_F32_KERNEL)
+            .is_none()
+    {
+        return Ok(false);
+    }
+    let q_cols = num_q_heads * head_dim;
+    let kv_cols = num_kv_heads * head_dim;
+    if qg_in.len() < rows * 2 * q_cols * 4
+        || k_inout.len() < rows * kv_cols * 4
+        || q_norm.len() < head_dim * 4
+        || k_norm.len() < head_dim * 4
+        || q_out.len() < rows * q_cols * 4
+        || gate_out.len() < rows * q_cols * 4
+    {
+        return Err(GpuError::Encode(
+            "qgate_split_qknorm_any_rows_f32 buffer too small".into(),
+        ));
+    }
+    encoder.bind(0, qg_in);
+    encoder.bind(1, k_inout);
+    encoder.bind(2, q_norm);
+    encoder.bind(3, k_norm);
+    encoder.bind(4, q_out);
+    encoder.bind(5, gate_out);
+    encoder.set_u32x4(
+        6,
+        [
+            rows as u32,
+            num_q_heads as u32,
+            num_kv_heads as u32,
+            head_dim as u32,
+        ],
+    );
+    encoder.set_f32(7, eps);
+    encoder.set_u32x2(8, [0u32, 0u32]);
+    encoder.set_f32(9, 1.0f32);
     encoder.dispatch_threadgroups(
         QGATE_SPLIT_QKNORM_F32_KERNEL,
         (num_q_heads + num_kv_heads).div_ceil(4),
@@ -8348,8 +9139,10 @@ mod tests {
             for kname in [
                 ATTENTION_PREFILL_TENSOR_PAGED_HD128_INT8_KERNEL,
                 ATTENTION_PREFILL_TENSOR_PAGED_HD256_INT8_KERNEL,
+                ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ16_HD128_INT8_KERNEL,
                 ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD128_INT8_KERNEL,
                 ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD256_INT8_KERNEL,
+                ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_BQ16_HD128_BF16_KERNEL,
                 ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD128_BF16_KERNEL,
                 ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD256_BF16_KERNEL,
             ] {
@@ -13623,6 +14416,210 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn attention_decode_tensor_paged_split_bq16_hd128_parity_and_negative_control() {
+        use crate::kv_pool::{
+            encode_attention_split_online_paged, encode_cache_write_v_paged, encode_rope_k_paged,
+            KvFormat, KvPoolLayout, PAGED_KV_KERNELS,
+        };
+        use crate::nn::{
+            attention_split_count, encode_attention_combine, AttentionShape, AttentionSplitShape,
+        };
+
+        let mut kernels = QUANT_TENSOR_KERNELS.to_vec();
+        kernels.extend_from_slice(PAGED_KV_KERNELS);
+        kernels.extend_from_slice(&[
+            crate::nn::ATTENTION_COMBINE_KERNEL,
+            crate::nn::Q4_TENSOR_W4A8_KERNEL,
+            crate::nn::Q4_TENSOR_W4A8_M64_KERNEL,
+            crate::nn::Q4_TENSOR_W4A8_M32_KERNEL,
+            crate::nn::F32_TO_I8_G64_KERNEL,
+        ]);
+        let device =
+            Device::open(&kernels).expect("Device::open failed for Bq16 decode split test");
+        if !device.supports_w4a8_mxu() {
+            return;
+        }
+        let f32_buf = |vals: &[f32]| -> Buffer {
+            let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            device.buffer_from_bytes(&bytes).unwrap()
+        };
+        let u32_buf = |vals: &[u32]| -> Buffer {
+            let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            device.buffer_from_bytes(&bytes).unwrap()
+        };
+
+        let head_dim = 128usize;
+        let page_size = 32usize;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        // Test GQA = 4, 8, 16, 20 (multi-block) across aligned & unaligned KV lengths,
+        // both Bf16 and Int8 paged KV formats, against scalar `encode_attention_split_online_paged`.
+        let cases = [
+            (KvFormat::Bf16, 32usize, 2usize, 513usize),
+            (KvFormat::Bf16, 32usize, 2usize, 4096usize),
+            (KvFormat::Bf16, 32usize, 2usize, 8219usize),
+            (KvFormat::Bf16, 16usize, 4usize, 2051usize),
+            (KvFormat::Bf16, 20usize, 1usize, 1037usize),
+            (KvFormat::Int8, 32usize, 2usize, 513usize),
+            (KvFormat::Int8, 32usize, 2usize, 4097usize),
+            (KvFormat::Int8, 20usize, 1usize, 1037usize),
+        ];
+
+        for (fmt, qheads, kv_heads, total_kv) in cases {
+            let offset = total_kv - 1;
+            let layout = KvPoolLayout::new(fmt, 1, page_size, kv_heads, head_dim).unwrap();
+            let num_pages = total_kv.div_ceil(page_size);
+            let shape = AttentionShape {
+                tokens: 1,
+                qheads,
+                kv_heads,
+                head_dim,
+                offset,
+                capacity: num_pages * page_size,
+                scale,
+            };
+            assert!(supports_attention_decode_tensor_paged_split(layout, shape));
+
+            let mut seed = 0x51a7_c0de_u64
+                ^ ((total_kv as u64) << 16)
+                ^ ((qheads as u64) << 8)
+                ^ (kv_heads as u64);
+            let mut next_f32 = || {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let v = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+                (v - 0.5) * 1.4
+            };
+
+            let q_host: Vec<f32> = (0..qheads * head_dim).map(|_| next_f32()).collect();
+            let k_host: Vec<f32> = (0..total_kv * kv_heads * head_dim)
+                .map(|_| next_f32())
+                .collect();
+            let v_host: Vec<f32> = (0..total_kv * kv_heads * head_dim)
+                .map(|_| next_f32())
+                .collect();
+            let pt_host: Vec<u32> = (0..num_pages as u32).rev().collect();
+
+            let b_q = f32_buf(&q_host);
+            let b_k = f32_buf(&k_host);
+            let b_v = f32_buf(&v_host);
+            let b_pool = device.buffer(num_pages * layout.slot_bytes()).unwrap();
+            let b_pt = u32_buf(&pt_host);
+            let b_out_tensor = device.buffer(qheads * head_dim * 4).unwrap();
+            let b_out_ref = device.buffer(qheads * head_dim * 4).unwrap();
+
+            // Write K (rotary_dim = 0 => verbatim quant/BF16 store) and V into paged pool.
+            let enc_w = device.encode().unwrap();
+            encode_rope_k_paged(
+                &enc_w, layout, 0, &b_k, 0, &b_pool, &b_pt, total_kv, 0, 0, 0, 10000.0,
+            )
+            .unwrap();
+            encode_cache_write_v_paged(&enc_w, layout, 0, &b_v, 0, &b_pool, &b_pt, total_kv, 0)
+                .unwrap();
+            enc_w.finish().unwrap();
+
+            let plan = tensor_split_decode_attn_plan(layout, shape).unwrap();
+            let b_partial = device.buffer(plan.partial_bytes).unwrap();
+            let b_meta = device.buffer(plan.meta_bytes).unwrap();
+
+            let enc_t = device.encode().unwrap();
+            encode_attention_decode_tensor_paged_split(
+                &enc_t,
+                layout,
+                0,
+                shape,
+                &b_q,
+                &b_pool,
+                &b_pt,
+                &b_partial,
+                &b_meta,
+                &b_out_tensor,
+            )
+            .unwrap();
+            enc_t.finish().unwrap();
+
+            let ref_splits = attention_split_count(total_kv).max(2);
+            let ref_chunk = total_kv.div_ceil(ref_splits);
+            let split_shape = AttentionSplitShape {
+                tokens: 1,
+                qheads,
+                kv_heads,
+                head_dim,
+                offset,
+                capacity: shape.capacity,
+                scale,
+                splits: ref_splits,
+                chunk: ref_chunk,
+            };
+            let b_ref_partial = device.buffer(ref_splits * qheads * head_dim * 4).unwrap();
+            let b_ref_meta = device.buffer(ref_splits * qheads * 2 * 4).unwrap();
+            let enc_r = device.encode().unwrap();
+            encode_attention_split_online_paged(
+                &enc_r,
+                layout,
+                0,
+                split_shape,
+                &b_q,
+                &b_pool,
+                &b_pt,
+                &b_ref_partial,
+                &b_ref_meta,
+            )
+            .unwrap();
+            encode_attention_combine(&enc_r, split_shape, &b_ref_partial, &b_ref_meta, &b_out_ref)
+                .unwrap();
+            enc_r.finish().unwrap();
+
+            let got = b_out_tensor.read_f32().unwrap();
+            let expected = b_out_ref.read_f32().unwrap();
+            let max_diff = got
+                .iter()
+                .zip(expected.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let tol = match fmt {
+                KvFormat::Bf16 => 6e-3,
+                KvFormat::Int8 => 2e-2,
+                KvFormat::Fp32 => unreachable!(),
+            };
+            assert!(
+                max_diff < tol,
+                "Bq16 decode split mismatch ({fmt:?}, q={qheads}, kv={kv_heads}, len={total_kv}): max_diff={max_diff} >= {tol}"
+            );
+
+            // Negative control on first case: flipping Q sign must move output well past tolerance.
+            if fmt == KvFormat::Bf16 && total_kv == 513 {
+                let q_neg: Vec<f32> = q_host.iter().map(|v| -v).collect();
+                let b_q_neg = f32_buf(&q_neg);
+                let b_out_neg = device.buffer(qheads * head_dim * 4).unwrap();
+                let enc_n = device.encode().unwrap();
+                encode_attention_decode_tensor_paged_split(
+                    &enc_n, layout, 0, shape, &b_q_neg, &b_pool, &b_pt, &b_partial, &b_meta,
+                    &b_out_neg,
+                )
+                .unwrap();
+                enc_n.finish().unwrap();
+                let neg_got = b_out_neg.read_f32().unwrap();
+                let neg_delta = got
+                    .iter()
+                    .zip(neg_got.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    neg_delta > tol,
+                    "negative control failed: negated Q produced delta={neg_delta} <= {tol}"
+                );
+            }
+            // Verify `uses_attention_decode_tensor_paged_split` threshold gating.
+            assert_eq!(
+                uses_attention_decode_tensor_paged_split(layout, shape),
+                total_kv >= DECODE_TENSOR_PAGED_SPLIT_MIN_KV
+            );
         }
     }
 }

@@ -561,7 +561,7 @@ mod gpu_tests {
     }
 
     #[test]
-    fn q4_quarter_warp_moe_gemv_matches_fp64_and_m8_across_all_tok_counts() {
+    fn q4_quarter_warp_moe_gemv_matches_fp64_and_r8_across_all_tok_counts() {
         let device = open_test_device();
 
         // Exercise EVERY `tok_cnt` in `1..=8` (`1, 2, 3, 4, 5, 6, 7, 8`) across active experts!
@@ -623,7 +623,7 @@ mod gpu_tests {
             enc.bind(7, &inter_ref);
             enc.set_bytes(8, &exec_params);
             enc.dispatch_threadgroups(
-                "moe_gemv_w13_situ_q4_m8",
+                "moe_gemv_w13_situ_q4_r8",
                 inter.div_ceil(4),
                 active.len(),
                 128,

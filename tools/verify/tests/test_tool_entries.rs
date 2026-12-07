@@ -35,12 +35,12 @@ fn help_prints_usage_and_exits_zero() {
 }
 
 #[test]
-fn the_kernels_list_prints_all_twenty_four_suites() {
+fn the_kernels_list_prints_all_twenty_five_suites() {
     let (status, stdout, stderr) = run(&["kernels", "--list"]);
     assert_eq!(status, Some(0), "kernels --list failed: {stderr}");
     let suites: Value = serde_json::from_str(&stdout).expect("the list is JSON");
     let suites = suites.as_array().expect("the list is an array");
-    assert_eq!(suites.len(), 24);
+    assert_eq!(suites.len(), 25);
     let names: Vec<&str> = suites
         .iter()
         .map(|s| s.as_str().expect("suite name is string"))
@@ -48,7 +48,7 @@ fn the_kernels_list_prints_all_twenty_four_suites() {
     for expected in [
         "q4_decode_pair",
         "apple8_mlp",
-        "q4_decode_m2_m3",
+        "q4_decode_r2_r3",
         "q4_matmul_skinny",
         "q4_matmul_mma_half",
         "bf16_activations",
@@ -64,6 +64,7 @@ fn the_kernels_list_prints_all_twenty_four_suites() {
         "mla_absorbed",
         "dsa_indexer",
         "ihc_engram",
+        "gated_hc_block_sparse",
         "moe_e512_clamped",
         "mxu_w4a8_w4a16",
         "int8_split_tree_attn_gdn",
@@ -94,7 +95,7 @@ fn the_kernels_entry_passes_on_real_gpu() {
     let suites_skipped = report["suites_skipped"]
         .as_u64()
         .expect("suites_skipped is u64");
-    assert_eq!(suites_run + suites_skipped, 24);
+    assert_eq!(suites_run + suites_skipped, 25);
 }
 
 #[test]
@@ -107,6 +108,7 @@ fn the_kernels_negative_control_is_rejected() {
         "mla_absorbed",
         "dsa_indexer",
         "ihc_engram",
+        "gated_hc_block_sparse",
         "moe_e512_clamped",
         "mxu_w4a8_w4a16",
         "int8_split_tree_attn_gdn",

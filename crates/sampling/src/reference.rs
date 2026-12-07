@@ -90,12 +90,13 @@ pub fn sample_tree_reject_node(
         return sample(input).map(TreeNodeOutcome::RejectedBonus);
     }
 
-    let mut scores = penalize(input);
     if input.params.is_greedy() {
-        return argmax(&scores)
+        return greedy_argmax(input)
             .map(TreeNodeOutcome::RejectedBonus)
             .ok_or(ReferenceError::NoCandidates);
     }
+
+    let mut scores = penalize(input);
 
     for score in scores.iter_mut() {
         *score /= input.params.temperature;
@@ -186,11 +187,11 @@ pub fn sample_tree_reject_node(
 /// [`ReferenceError::NoCandidates`] when nothing survives, which is the same
 /// condition the device reports and which neither path may paper over.
 pub fn sample(input: &Input<'_>) -> Result<u32, ReferenceError> {
-    let mut scores = penalize(input);
-
     if input.params.is_greedy() {
-        return argmax(&scores).ok_or(ReferenceError::NoCandidates);
+        return greedy_argmax(input).ok_or(ReferenceError::NoCandidates);
     }
+
+    let mut scores = penalize(input);
 
     for score in scores.iter_mut() {
         *score /= input.params.temperature;
@@ -214,45 +215,75 @@ pub fn sample(input: &Input<'_>) -> Result<u32, ReferenceError> {
     argmax(&perturbed).ok_or(ReferenceError::NoCandidates)
 }
 
+/// Exact greedy argmax with optional penalties and banned-token masking,
+/// avoiding intermediate `Vec<f32>` allocation and `O(V)` `BTreeSet` probes.
+fn greedy_argmax(input: &Input<'_>) -> Option<u32> {
+    let params = &input.params;
+    if !params.has_penalty() && input.banned.is_empty() {
+        return argmax(input.logits);
+    }
+    let active = params.has_penalty();
+    let has_bans = !input.banned.is_empty();
+    let mut best = f32::NEG_INFINITY;
+    let mut best_idx = None;
+    for (index, &value) in input.logits.iter().enumerate() {
+        let mut score = value;
+        if active {
+            let seen = input.counts.get(index).copied().unwrap_or(0);
+            if seen > 0 {
+                score = if score < 0.0 {
+                    score * params.repetition_penalty
+                } else {
+                    score / params.repetition_penalty
+                };
+                score -= params.presence_penalty;
+                score -= params.frequency_penalty * seen as f32;
+            }
+        }
+        if score.is_finite() && score > best {
+            if has_bans && input.banned.contains(&(index as u32)) {
+                continue;
+            }
+            best = score;
+            best_idx = Some(index as u32);
+        }
+    }
+    best_idx
+}
+
 /// The three penalties, then the banned mask.
 fn penalize(input: &Input<'_>) -> Vec<f32> {
     let params = &input.params;
-    let active = params.has_penalty();
-    input
-        .logits
-        .iter()
-        .enumerate()
-        .map(|(index, value)| {
-            let mut score = *value;
-            if active {
-                let seen = input.counts.get(index).copied().unwrap_or(0);
-                if seen > 0 {
-                    score = if score < 0.0 {
-                        score * params.repetition_penalty
-                    } else {
-                        score / params.repetition_penalty
-                    };
-                    score -= params.presence_penalty;
-                    score -= params.frequency_penalty * seen as f32;
-                }
+    let mut out = input.logits.to_vec();
+    if params.has_penalty() {
+        for (index, score) in out.iter_mut().enumerate() {
+            let seen = input.counts.get(index).copied().unwrap_or(0);
+            if seen > 0 {
+                *score = if *score < 0.0 {
+                    *score * params.repetition_penalty
+                } else {
+                    *score / params.repetition_penalty
+                };
+                *score -= params.presence_penalty;
+                *score -= params.frequency_penalty * seen as f32;
             }
-            if input.banned.contains(&(index as u32)) {
-                f32::NEG_INFINITY
-            } else {
-                score
-            }
-        })
-        .collect()
+        }
+    }
+    for &banned_id in input.banned {
+        if let Some(slot) = out.get_mut(banned_id as usize) {
+            *slot = f32::NEG_INFINITY;
+        }
+    }
+    out
 }
 
 /// The top-k cutoff: the score at rank `k - 1`, and every score tied with it.
 fn apply_top_k(scores: &mut [f32], k: usize) {
-    let mut order: Vec<usize> = (0..scores.len()).collect();
-    order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
-    let Some(&last) = order.get(k.saturating_sub(1)) else {
+    if k == 0 || k > scores.len() {
         return;
-    };
-    let cutoff = scores[last];
+    }
+    let mut scratch = scores.to_vec();
+    let (_, &mut cutoff, _) = scratch.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a));
     for score in scores.iter_mut() {
         if *score < cutoff {
             *score = f32::NEG_INFINITY;

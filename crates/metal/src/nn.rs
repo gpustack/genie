@@ -30,6 +30,7 @@ pub mod draft_select_tree;
 pub mod dsa;
 mod fused_mlp;
 mod fwht32;
+pub mod gated_hc;
 pub mod ihc_engram;
 mod keepalive;
 pub mod linear_dispatch;
@@ -81,6 +82,50 @@ pub use fwht32::{
     FWHT32_OUT_SPLIT_BA_F32_KERNEL, FWHT32_SWIGLU_FWHT32_F32_KERNEL,
     FWHT32_SWIGLU_FWHT32_TO_F16_KERNEL, FWHT32_SWIGLU_FWHT32_TO_F16_ROWSUMS_KERNEL,
     MUL_SIGMOID_FWHT32_IN_TO_F16_ROWSUMS_KERNEL, MUL_SIGMOID_FWHT32_IN_TO_I8_G64_KERNEL,
+};
+pub use gated_hc::{
+    block_sparse_split_meta_bytes, block_sparse_split_partial_bytes,
+    encode_bf16_router_shared_gate_f16x, encode_block_indexer_score, encode_block_indexer_topk,
+    encode_block_pool_mean, encode_block_sparse_gqa, encode_block_sparse_gqa_direct,
+    encode_block_sparse_gqa_split, encode_block_sparse_gqa_tensor, encode_dilated_conv1d_silu_add,
+    encode_gated_broadcast_mul, encode_gdn_decode_prep_bf16_batched8_f32,
+    encode_gdn_decode_prep_bf16_strided_f32, encode_gdn_decode_prep_f32,
+    encode_gdn_deferred_prep_bf16_batched8, encode_gdn_norm_sigmoid_f32,
+    encode_gdn_step_batched8_r1_f32, encode_gdn_step_deferred_batched8, encode_grouped_rmsnorm,
+    encode_hc_down_inject_q4_g64_r1, encode_hc_gated_mix, encode_hc_gated_mix_bf16_to_f16_g64,
+    encode_hc_gated_mix_to_f16_g64, encode_hc_inject_gate, encode_hc_inject_scale_add,
+    encode_hc_inject_scale_add_bf16_rows, encode_hc_inject_scale_add_rmsnorm,
+    encode_hc_inject_scale_add_rmsnorm_bf16_rows, encode_hc_inject_scale_add_rmsnorm_f16_g64,
+    encode_hc_mxu_g64_r1, encode_hc_silu_scale, encode_hc_split_silu_inject_gate,
+    encode_hc_split_silu_inject_to_f16_g64, encode_hc_split_silu_inject_to_f16_g64_splitk,
+    encode_hc_up_gated_mix_q4_g64_r1, encode_qsa_decode_prep_bf16_batched4_f32,
+    encode_qsa_multirow_prep_bf16_batched4_f32, encode_scalar_sigmoid_gate_add,
+    gdn_deferred_slab_bytes, hc_mxu_r1_part_bytes, plan_block_sparse_splits,
+    required_gated_hc_kernels, BlockIndexerScoreShape, BlockIndexerTopkShape, BlockPoolMeanShape,
+    BlockSparseGqaDirectShape, BlockSparseGqaShape, DilatedConvShape, GatedBroadcastMulShape,
+    GdnDecodePrepShape, GdnDeferredLaneArg, GroupedRmsNormShape, HcGatedMixShape,
+    HcInjectRmsNormShape, HcSplitSiluInjectShape, HcUpGatedMixQ4Shape, QsaDecodePrepShape,
+    QsaMultirowLaneArg, StridedUnaryScaleShape, BF16_ROUTER_SHARED_GATE_F16X_KERNEL,
+    BLOCK_INDEXER_SCORE_KERNEL, BLOCK_INDEXER_TOPK_KERNEL, BLOCK_POOL_MEAN_KERNEL,
+    BLOCK_SPARSE_GQA_KERNEL, BLOCK_SPARSE_GQA_SPLIT_BF16_KERNEL,
+    BLOCK_SPARSE_GQA_SPLIT_COMBINE_KERNEL, BLOCK_SPARSE_GQA_SPLIT_FP32_KERNEL,
+    BLOCK_SPARSE_GQA_SPLIT_INT8_KERNEL, BLOCK_SPARSE_GQA_TENSOR_HD128_BF16_KERNEL,
+    BLOCK_SPARSE_GQA_TENSOR_HD128_INT8_KERNEL, BLOCK_SPARSE_GQA_TENSOR_HD256_BF16_KERNEL,
+    BLOCK_SPARSE_GQA_TENSOR_HD256_INT8_KERNEL, BLOCK_SPARSE_MAX_SPLITS,
+    BLOCK_SPARSE_TENSOR_KERNELS, BLOCK_SPARSE_TENSOR_KERNEL_STEM, DILATED_CONV1D_SILU_ADD_KERNEL,
+    GATED_BROADCAST_MUL_KERNEL, GATED_HC_KERNELS, GATED_HC_KERNEL_STEM,
+    GDN_DECODE_PREP_BF16_BATCHED8_KERNEL, GDN_DECODE_PREP_BF16_STRIDED_KERNEL,
+    GDN_DECODE_PREP_KERNEL, GDN_DEFERRED_PREP_BF16_BATCHED8_KERNEL, GDN_NORM_SIGMOID_KERNEL,
+    GDN_STEP_BATCHED8_R1_KERNEL, GDN_STEP_DEFERRED_BATCHED8_KERNEL, GROUPED_RMSNORM_KERNEL,
+    HC_DOWN_INJECT_Q4_G64_R1_KERNEL, HC_DOWN_INJECT_Q4_MXU_PART_G64_R1_KERNEL, HC_GATED_MIX_KERNEL,
+    HC_GATED_MIX_TO_F16_G64_KERNEL, HC_GATED_MIX_VEC4_KERNEL, HC_INJECT_GATE_KERNEL,
+    HC_INJECT_SCALE_ADD_KERNEL, HC_INJECT_SCALE_ADD_RMSNORM_F16_G64_KERNEL,
+    HC_INJECT_SCALE_ADD_RMSNORM_KERNEL, HC_SILU_SCALE_KERNEL, HC_SPLIT_SILU_INJECT_GATE_KERNEL,
+    HC_SPLIT_SILU_INJECT_TO_F16_G64_KERNEL, HC_UP_GATED_MIX_Q4_G64_R1_KERNEL,
+    HC_UP_GATED_MIX_Q4_MXU_G64_R1_KERNEL, MAX_BLOCK_SPARSE_HEAD_DIM, MAX_DILATED_CONV_STATE_LEN,
+    MAX_GDN_BATCHED_DECODE_LANES, MAX_QSA_BATCHED_DECODE_LANES,
+    QSA_DECODE_PREP_BF16_BATCHED4_KERNEL, QSA_MULTIROW_PREP_BF16_BATCHED4_KERNEL,
+    SCALAR_SIGMOID_GATE_ADD_KERNEL,
 };
 pub use ihc_engram::{
     encode_ihc_expand_4stream, encode_ihc_head_reduce, encode_ihc_post_scatter,
@@ -134,32 +179,38 @@ pub use quant_tensor::{
     encode_bf16_add_rmsnorm_to_f16_g64, encode_bf16_add_rmsnorm_to_i8_g64, encode_f32_to_f16_g64,
     encode_f32_to_i8_g32, encode_fwht32_in_to_i8_g32, encode_fwht32_out_split4_f32,
     encode_gdn_bf16_deferred_prep, encode_gdn_bf16_deferred_prep_zskip,
-    encode_gdn_bf16_strided_prep, encode_gdn_bf16_strided_prep_norm,
-    encode_gdn_bf16_strided_prep_norm_zskip, encode_gdn_norm_gate_fwht32_in_to_i8_g64_vec4,
+    encode_gdn_bf16_deferred_prep_zskip_at, encode_gdn_bf16_strided_prep,
+    encode_gdn_bf16_strided_prep_norm, encode_gdn_bf16_strided_prep_norm_zskip,
+    encode_gdn_norm_gate_fwht32_in_to_i8_g64_vec4,
     encode_gdn_norm_gate_fwht32_in_to_i8_g64_vec4_zstrided,
     encode_gdn_norm_gate_to_f16_g64_zstrided, encode_gdn_norm_gate_to_i8_g64,
-    encode_gdn_norm_gate_to_i8_g64_zstrided, encode_gdn_wy_tensor_prefill,
-    encode_gdn_wy_tensor_prefill_ext, encode_mul_sigmoid_fwht32_in_to_i8_g64_vec4,
-    encode_mul_sigmoid_to_f16_g64, encode_normalize_qk_warp, encode_q4_gemv_mxu,
+    encode_gdn_norm_gate_to_i8_g64_zstrided, encode_gdn_norm_sigmoid_to_f16_g64_zstrided,
+    encode_gdn_norm_sigmoid_to_i8_g64_zstrided, encode_gdn_wy_tensor_prefill,
+    encode_gdn_wy_tensor_prefill_ext, encode_hc_up_gated_mix_w4a16_mxu_m16,
+    encode_mul_sigmoid_fwht32_in_to_i8_g64_vec4, encode_mul_sigmoid_to_f16_g64,
+    encode_normalize_qk_warp, encode_normalize_qk_warp_any_rows, encode_q4_gemv_mxu,
     encode_q4_gemv_mxu_ext, encode_q4_matmul_w4a16_mxu,
-    encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16, encode_q4_matmul_w4a8_mxu,
-    encode_q4_repack_w4a8_mxu_g32, encode_q4_repack_w4a8_mxu_g64, encode_q4_repack_w4a8_mxu_zp_g32,
-    encode_q4_repack_w4a8_mxu_zp_g64, encode_qgate_split_qknorm_f32,
+    encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16, encode_q4_matmul_w4a16_mxu_m16_sk8_part,
+    encode_q4_matmul_w4a8_mxu, encode_q4_repack_w4a8_mxu_g32, encode_q4_repack_w4a8_mxu_g64,
+    encode_q4_repack_w4a8_mxu_zp_g32, encode_q4_repack_w4a8_mxu_zp_g64,
+    encode_qgate_split_qknorm_any_rows_f32, encode_qgate_split_qknorm_f32,
     encode_qgate_split_qknorm_rope_f32, encode_qkv_split_qgate_qknorm_bf16,
     encode_qkv_split_qgate_qknorm_rope_bf16, encode_rmsnorm_affine_to_i8_g32,
     encode_rmsnorm_fwht32_in_to_i8_g64_reg, encode_rmsnorm_to_f16_g64, encode_rmsnorm_to_i8_g64,
     encode_split3_bf16_to_f32, encode_split4_bf16_to_f32, encode_swiglu_bf16_to_f16_g64,
     encode_swiglu_concat_bf16_fwht32_in_to_i8_g32, encode_swiglu_concat_bf16_fwht32_in_to_i8_g64,
-    encode_swiglu_concat_bf16_to_f16_g64, encode_swiglu_concat_bf16_to_i8_g64, mxu_q4_bytes,
-    repack_q4_slices_to_mxu, repack_q4_zp_slices_to_mxu, supports_gdn_wy_tensor_prefill,
-    w4a8_g32_scales_bytes, MxuEpilogue, MxuGroupSize, MxuNormShortcut, MxuQ4Weight, MxuSchedule,
-    CONV1D_SILU_BF16_STRIDED_KERNEL, CONV1D_SILU_PREFILL_VEC4_KERNEL,
-    GDN_BF16_DEFERRED_PREP_KERNEL, GDN_NORM_GATE_FWHT32_IN_TO_I8_G64_VEC4_KERNEL,
-    GDN_STEP_TREE_WY_DEFERRED_W16_KERNEL, GDN_WY_PREP_TENSOR_C64_KERNEL,
-    GDN_WY_SCAN_TENSOR_C64_KERNEL, MUL_SIGMOID_FWHT32_IN_TO_I8_G64_VEC4_KERNEL, MXU_OUT_BLOCK,
-    NORMALIZE_QK_WARP_KERNEL, Q4_GROUP32, QGATE_SPLIT_QKNORM_F32_KERNEL,
-    QKV_SPLIT_QGATE_QKNORM_BF16_KERNEL, QUANT_TENSOR_KERNELS, QUANT_TENSOR_KERNEL_STEM,
-    SPLIT3_BF16_TO_F32_KERNEL, SPLIT4_BF16_TO_F32_KERNEL, SPLIT_Z_GDN_GATES_BF16_KERNEL,
+    encode_swiglu_concat_bf16_gated_to_f16_g64, encode_swiglu_concat_bf16_to_f16_g64,
+    encode_swiglu_concat_bf16_to_i8_g64, mxu_q4_bytes, repack_q4_slices_to_mxu,
+    repack_q4_zp_slices_to_mxu, supports_gdn_wy_tensor_prefill, w4a8_g32_scales_bytes, MxuEpilogue,
+    MxuGroupSize, MxuNormShortcut, MxuQ4Weight, MxuSchedule, CONV1D_SILU_BF16_STRIDED_KERNEL,
+    CONV1D_SILU_PREFILL_VEC4_KERNEL, GDN_BF16_DEFERRED_PREP_KERNEL,
+    GDN_NORM_GATE_FWHT32_IN_TO_I8_G64_VEC4_KERNEL, GDN_STEP_TREE_WY_DEFERRED_W16_KERNEL,
+    GDN_WY_PREP_TENSOR_C64_KERNEL, GDN_WY_SCAN_TENSOR_C64_KERNEL,
+    HC_UP_GATED_MIX_W4A16_MXU_M16_KERNEL, MUL_SIGMOID_FWHT32_IN_TO_I8_G64_VEC4_KERNEL,
+    MXU_OUT_BLOCK, NORMALIZE_QK_WARP_KERNEL, Q4_GROUP32, Q4_MATMUL_W4A16_MXU_M16_SK8_PART_KERNEL,
+    QGATE_SPLIT_QKNORM_F32_KERNEL, QKV_SPLIT_QGATE_QKNORM_BF16_KERNEL, QUANT_TENSOR_KERNELS,
+    QUANT_TENSOR_KERNEL_STEM, SPLIT3_BF16_TO_F32_KERNEL, SPLIT4_BF16_TO_F32_KERNEL,
+    SPLIT_Z_GDN_GATES_BF16_KERNEL, SWIGLU_CONCAT_BF16_GATED_TO_F16_G64_KERNEL,
 };
 pub use roofline::{derive_spec_max_lanes, RooflineProfile};
 
@@ -772,6 +823,48 @@ impl Buffer {
             .collect())
     }
 
+    /// Read `count` `f32` elements starting at `offset_bytes` in a single copy
+    /// without allocating an intermediate `Vec<u8>`.
+    pub fn read_range_f32(&self, offset_bytes: usize, count: usize) -> Result<Vec<f32>, GpuError> {
+        let byte_len = count
+            .checked_mul(size_of::<f32>())
+            .ok_or(GpuError::RangeOutOfBounds {
+                offset: offset_bytes,
+                len: usize::MAX,
+                available: self.len(),
+            })?;
+        let range = Range::check(offset_bytes, byte_len, self.len())?;
+        if range.is_empty() {
+            return Ok(Vec::new());
+        }
+        let src = self.contents();
+        #[cfg(target_endian = "little")]
+        {
+            let mut out: Vec<f32> = Vec::with_capacity(count);
+            // SAFETY: `range` was checked against `self.len()`, `out` has capacity for
+            // `count` `f32` elements (`byte_len` bytes), and `src` does not alias `out`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.add(range.start()),
+                    out.as_mut_ptr().cast::<u8>(),
+                    byte_len,
+                );
+                out.set_len(count);
+            }
+            Ok(out)
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut out = vec![0.0f32; count];
+            // SAFETY: `range` was checked against `self.len()`.
+            let bytes = unsafe { std::slice::from_raw_parts(src.add(range.start()), byte_len) };
+            for (dst, &chunk) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *dst = f32::from_le_bytes(chunk);
+            }
+            Ok(out)
+        }
+    }
+
     /// Read the whole buffer back as `u32` values.
     ///
     /// # Errors
@@ -945,7 +1038,7 @@ impl Device {
             for &name in [Q4_ROW_KERNEL, Q4_ROW_GROUP_KERNEL]
                 .iter()
                 .chain(Q4_SKINNY_KERNELS.iter())
-                .chain(Q4_DECODE_M2_KERNELS.iter())
+                .chain(Q4_DECODE_R2_KERNELS.iter())
             {
                 if !kernels.contains(&name) && !wrapper_fallbacks.contains(&name) {
                     wrapper_fallbacks.push(name);
@@ -1123,6 +1216,13 @@ impl Device {
                 wrapper_fallbacks.push(skinny_k);
             }
         }
+        if kernels.contains(&Q8_ROW_KERNEL) {
+            for &name in Q8_MULTI_PROJ_KERNELS {
+                if !kernels.contains(&name) && !wrapper_fallbacks.contains(&name) {
+                    wrapper_fallbacks.push(name);
+                }
+            }
+        }
         if kernels.contains(&GDN_STEP_KERNEL) {
             for &name in GDN_WY_KERNELS.iter().chain(&[
                 GDN_NORM_GATE_TO_F16_KERNEL,
@@ -1173,6 +1273,15 @@ impl Device {
         if kernels.contains(&MLA_ATTEND_FLASH_BM16_KERNEL) || kernels.contains(&MLA_WRITE_KV_KERNEL)
         {
             for &name in MLA_KERNELS.iter().chain(MLA_TENSOR_KERNELS.iter()) {
+                if !kernels.contains(&name) && !wrapper_fallbacks.contains(&name) {
+                    wrapper_fallbacks.push(name);
+                }
+            }
+        }
+        if kernels.contains(&BLOCK_SPARSE_GQA_SPLIT_BF16_KERNEL)
+            || kernels.contains(&BLOCK_SPARSE_GQA_SPLIT_INT8_KERNEL)
+        {
+            for &name in BLOCK_SPARSE_TENSOR_KERNELS {
                 if !kernels.contains(&name) && !wrapper_fallbacks.contains(&name) {
                     wrapper_fallbacks.push(name);
                 }
@@ -1388,6 +1497,34 @@ impl Device {
         })
     }
 
+    /// Whether this device compiled the multi-projection `q8_matmul_row_{pair,triple,quad}` pipelines.
+    pub fn supports_q8_multi_proj(&self) -> bool {
+        [Q8_ROW_PAIR_KERNEL, Q8_ROW_TRIPLE_KERNEL, Q8_ROW_QUAD_KERNEL]
+            .into_iter()
+            .all(|kernel| {
+                self.pipelines.get(kernel).is_some_and(|pso| {
+                    pso.thread_execution_width() == SIMDGROUP_WIDTH
+                        && pso.max_total_threads_per_threadgroup() >= Q68_ROW_SPLIT_THREADS
+                })
+            })
+    }
+
+    /// Whether this device compiled the multi-projection `q8_matmul_skinny_{pair,triple,quad}` pipelines.
+    pub fn supports_q8_skinny_multi_proj(&self) -> bool {
+        [
+            Q8_SKINNY_PAIR_KERNEL,
+            Q8_SKINNY_TRIPLE_KERNEL,
+            Q8_SKINNY_QUAD_KERNEL,
+        ]
+        .into_iter()
+        .all(|kernel| {
+            self.pipelines.get(kernel).is_some_and(|pso| {
+                pso.thread_execution_width() == SIMDGROUP_WIDTH
+                    && pso.max_total_threads_per_threadgroup() >= Q68_SKINNY_DENSE_THREADS
+            })
+        })
+    }
+
     /// Whether this device compiled the Apple10 Metal 4 Grouped MoE GEMM pipelines.
     pub fn supports_moe_tensor_gemm(&self) -> bool {
         self.routing.runs(TENSOR_KERNEL_STEM)
@@ -1415,6 +1552,14 @@ impl Device {
     pub fn supports_mla_tensor(&self) -> bool {
         self.routing.runs(TENSOR_KERNEL_STEM)
             && MLA_TENSOR_KERNELS
+                .iter()
+                .all(|kernel| self.pipelines.contains_key(kernel))
+    }
+
+    /// Whether this device compiled the Apple10+ Metal 4 `nn_block_sparse_tensor` pipelines.
+    pub fn supports_block_sparse_tensor(&self) -> bool {
+        self.routing.runs(TENSOR_KERNEL_STEM)
+            && BLOCK_SPARSE_TENSOR_KERNELS
                 .iter()
                 .all(|kernel| self.pipelines.contains_key(kernel))
     }
@@ -1631,6 +1776,15 @@ impl Device {
         self.pipelines.contains_key(Q4_ROW_KERNEL) && self.routing.runs(ROW_KERNEL_STEM)
     }
 
+    /// Whether this device compiled the shape-generic contiguous factored
+    /// single-token Q4G64 decode kernels (`q4_decode_g64_*`).
+    pub fn supports_q4_decode_g64(&self) -> bool {
+        self.routing.runs(ROW_KERNEL_STEM)
+            && Q4_DECODE_G64_KERNELS
+                .iter()
+                .all(|k| self.pipelines.contains_key(*k))
+    }
+
     /// Startup-frozen prefill acceleration plan for this device.
     pub fn prefill_acceleration(&self, disable_ane_accelerate: bool) -> PrefillAccelerationPlan {
         self.routing.prefill_acceleration(disable_ane_accelerate)
@@ -1656,15 +1810,15 @@ impl Device {
     }
 
     /// Whether this device supports the small-M (`M = 2..=3`)
-    /// register-tiled affine 4-bit decode matmul (`q4_decode_m2` / `m3`).
+    /// register-tiled affine 4-bit decode matmul (`q4_decode_r2` / `r3`).
     ///
     /// Enabled on Apple8 and Apple10 row-routed machines. Toggleable via
-    /// `GENIE_KERNEL_DISABLE=decode_m2`.
-    pub fn supports_decode_m2(&self) -> bool {
-        decode_m2_eligible(
+    /// `GENIE_KERNEL_DISABLE=decode_r2`.
+    pub fn supports_decode_r2(&self) -> bool {
+        decode_r2_eligible(
             self.supports_row_matmul(),
-            self.overrides.disable_decode_m2,
-            self.routing.supports_decode_m2(),
+            self.overrides.disable_decode_r2,
+            self.routing.supports_decode_r2(),
             |name, threads| {
                 self.pipelines.get(name).is_some_and(|pso| {
                     pso.thread_execution_width() == SIMDGROUP_WIDTH
@@ -2303,6 +2457,7 @@ pub fn is_tensor_kernel_name(name: &str) -> bool {
         || VISION_TENSOR_KERNELS.contains(&name)
         || QUANT_TENSOR_KERNELS.contains(&name)
         || MLA_TENSOR_KERNELS.contains(&name)
+        || BLOCK_SPARSE_TENSOR_KERNELS.contains(&name)
         || RELPOS_ATTENTION_SPLIT_TENSOR_KERNELS.contains(&name)
 }
 
@@ -2664,6 +2819,11 @@ impl Encoder<'_> {
         self.device.supports_mla_tensor()
     }
 
+    /// Whether this device runs the Apple10+ Metal 4 `nn_block_sparse_tensor` pipelines.
+    pub fn supports_block_sparse_tensor(&self) -> bool {
+        self.device.supports_block_sparse_tensor()
+    }
+
     /// Whether this device runs the Apple10 Metal 4 `attn_relpos_paged_tensor_hd128` pipeline.
     pub fn supports_relpos_paged_attention_tensor_hd128(&self) -> bool {
         self.device.supports_relpos_paged_attention_tensor_hd128()
@@ -2745,6 +2905,16 @@ impl Encoder<'_> {
         self.device.supports_q8_skinny()
     }
 
+    /// Whether this device compiled the multi-projection `q8_matmul_row_{pair,triple,quad}` pipelines.
+    pub fn supports_q8_multi_proj(&self) -> bool {
+        self.device.supports_q8_multi_proj()
+    }
+
+    /// Whether this device compiled the multi-projection `q8_matmul_skinny_{pair,triple,quad}` pipelines.
+    pub fn supports_q8_skinny_multi_proj(&self) -> bool {
+        self.device.supports_q8_skinny_multi_proj()
+    }
+
     /// Whether single-token Gated DeltaNet decode optimizations are enabled.
     pub fn supports_gdn_decode_opt(&self) -> bool {
         self.device.supports_gdn_decode_opt()
@@ -2761,8 +2931,8 @@ impl Encoder<'_> {
     }
 
     /// Whether this device supports the small-M (`M = 2..=3`) register-tiled Q4 decode matmul.
-    pub fn supports_decode_m2(&self) -> bool {
-        self.device.supports_decode_m2()
+    pub fn supports_decode_r2(&self) -> bool {
+        self.device.supports_decode_r2()
     }
 
     /// Whether this device supports paged multi-row (`q_len = 2..=16`) MMA attention.
@@ -2856,6 +3026,12 @@ impl Encoder<'_> {
     /// selection (`draft_select_tree_gpu`).
     pub fn supports_draft_select_tree(&self) -> bool {
         self.device.supports_draft_select_tree()
+    }
+
+    /// Whether this encoder's device supports the shape-generic contiguous
+    /// factored single-token Q4G64 decode kernels (`q4_decode_g64_*`).
+    pub fn supports_q4_decode_g64(&self) -> bool {
+        self.device.supports_q4_decode_g64()
     }
 
     /// Bind a kernel and dispatch it over a one-dimensional grid.
@@ -3651,18 +3827,37 @@ impl Encoder<'_> {
     ) -> Result<(), GpuError> {
         {
             let mut open = self.open.borrow_mut();
-            let open = open.as_mut().expect("the encoder is open");
-            open.encoder.end_encoding();
+            let Some(mut buffer) = open.take() else {
+                return Err(GpuError::Encode(
+                    "cannot wait on a closed encoder".to_string(),
+                ));
+            };
+            buffer.encoder.end_encoding();
             let as_event: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(event);
-            open.command.encode_wait_for_event_value(as_event, value);
-            open.encoder = open
+            buffer.command.encode_wait_for_event_value(as_event, value);
+            buffer.encoder = buffer
                 .command
                 .compute_command_encoder()
                 .ok_or(GpuError::NoDevice)?;
-            open.last_pipeline.set(0);
+            buffer.last_pipeline.set(0);
+            *open = Some(buffer);
         }
         self.replay_arguments();
         Ok(())
+    }
+}
+
+impl Drop for Encoder<'_> {
+    fn drop(&mut self) {
+        // Every finalizing method (`close_buffers`, `rotate`, `flush_*`,
+        // `signal_event`, `wait_event`) removes the `OpenBuffer` from
+        // `self.open` before calling `end_encoding`. If an open encoder is
+        // still present on drop (for example, an early `?` error return),
+        // end it here so Metal does not abort with
+        // `Command encoder released without endEncoding` (`SIGTRAP`).
+        if let Some(open) = self.open.get_mut().take() {
+            open.encoder.end_encoding();
+        }
     }
 }
 
@@ -4284,6 +4479,20 @@ pub const Q4_DECODE_PAIR_KERNELS: &[&str] = &[
     Q4_DECODE_ROW_PAIR_17408_KERNEL,
 ];
 
+/// Shape-generic contiguous factored single-token Q4G64 decode kernels (`in_features % 64 == 0`).
+pub const Q4_DECODE_G64_F32_KERNEL: &str = "q4_decode_g64_f32";
+pub const Q4_DECODE_G64_ADD_F32_KERNEL: &str = "q4_decode_g64_add_f32";
+pub const Q4_DECODE_G64_FUSED3_F32_KERNEL: &str = "q4_decode_g64_fused3_f32";
+pub const Q4_DECODE_G64_GATE_UP_SWIGLU_F32_KERNEL: &str = "q4_decode_g64_gate_up_swiglu_f32";
+
+/// Complete list of shape-generic contiguous factored Q4G64 decode kernels.
+pub const Q4_DECODE_G64_KERNELS: &[&str] = &[
+    Q4_DECODE_G64_F32_KERNEL,
+    Q4_DECODE_G64_ADD_F32_KERNEL,
+    Q4_DECODE_G64_FUSED3_F32_KERNEL,
+    Q4_DECODE_G64_GATE_UP_SWIGLU_F32_KERNEL,
+];
+
 /// Threads per threadgroup for the paired single-token Q4 decode kernels (two simdgroups).
 pub const Q4_DECODE_PAIR_LANES: usize = 2 * SIMDGROUP_WIDTH;
 
@@ -4405,66 +4614,66 @@ pub const Q4_SKINNY_LANES: usize = Q4_SKINNY_SPLIT_K * SIMDGROUP_WIDTH;
 pub const Q4_SKINNY_NARROW_MAX_OUTPUT: usize = 1024;
 
 /// Apple8 `M = 2` register-tiled Q4 decode kernel for general `K % 64 == 0` (4 rows/TG).
-pub const Q4_DECODE_M2_KERNEL: &str = "q4_decode_m2";
+pub const Q4_DECODE_R2_KERNEL: &str = "q4_decode_r2";
 
 /// Apple8 `M = 2` register-tiled Q4 decode kernel specialized for `K = 5120` (4 rows/TG).
-pub const Q4_DECODE_M2_5120_KERNEL: &str = "q4_decode_m2_5120";
+pub const Q4_DECODE_R2_5120_KERNEL: &str = "q4_decode_r2_5120";
 
 /// Apple8 `M = 2` register-tiled Q4 decode kernel specialized for `K = 6144` (4 rows/TG).
-pub const Q4_DECODE_M2_6144_KERNEL: &str = "q4_decode_m2_6144";
+pub const Q4_DECODE_R2_6144_KERNEL: &str = "q4_decode_r2_6144";
 
 /// Apple8 `M = 2` register-tiled Q4 decode kernel specialized for `K = 17408` (4 rows/TG).
-pub const Q4_DECODE_M2_17408_KERNEL: &str = "q4_decode_m2_17408";
+pub const Q4_DECODE_R2_17408_KERNEL: &str = "q4_decode_r2_17408";
 
 /// Apple8 `M = 2` narrow-output register-tiled Q4 decode kernel (`O <= 256`, 2 rows/TG).
-pub const Q4_DECODE_M2_N1_KERNEL: &str = "q4_decode_m2_n1";
+pub const Q4_DECODE_R2_N1_KERNEL: &str = "q4_decode_r2_n1";
 
 /// Apple8 `M = 3` register-tiled Q4 decode kernel for general `K % 64 == 0` (4 rows/TG).
-pub const Q4_DECODE_M3_KERNEL: &str = "q4_decode_m3";
+pub const Q4_DECODE_R3_KERNEL: &str = "q4_decode_r3";
 
 /// Apple8 `M = 3` register-tiled Q4 decode kernel specialized for `K = 5120` (4 rows/TG).
-pub const Q4_DECODE_M3_5120_KERNEL: &str = "q4_decode_m3_5120";
+pub const Q4_DECODE_R3_5120_KERNEL: &str = "q4_decode_r3_5120";
 
 /// Apple8 `M = 3` register-tiled Q4 decode kernel specialized for `K = 6144` (4 rows/TG).
-pub const Q4_DECODE_M3_6144_KERNEL: &str = "q4_decode_m3_6144";
+pub const Q4_DECODE_R3_6144_KERNEL: &str = "q4_decode_r3_6144";
 
 /// Apple8 `M = 3` register-tiled Q4 decode kernel specialized for `K = 17408` (4 rows/TG).
-pub const Q4_DECODE_M3_17408_KERNEL: &str = "q4_decode_m3_17408";
+pub const Q4_DECODE_R3_17408_KERNEL: &str = "q4_decode_r3_17408";
 
 /// Apple8 `M = 3` narrow-output register-tiled Q4 decode kernel (`O <= 256`, 2 rows/TG).
-pub const Q4_DECODE_M3_N1_KERNEL: &str = "q4_decode_m3_n1";
+pub const Q4_DECODE_R3_N1_KERNEL: &str = "q4_decode_r3_n1";
 
 /// Every `M = 2..=3` register-tiled Q4 decode kernel in `nn_linear_row.metal`.
-pub const Q4_DECODE_M2_KERNELS: &[&str] = &[
-    Q4_DECODE_M2_KERNEL,
-    Q4_DECODE_M2_5120_KERNEL,
-    Q4_DECODE_M2_6144_KERNEL,
-    Q4_DECODE_M2_17408_KERNEL,
-    Q4_DECODE_M2_N1_KERNEL,
-    Q4_DECODE_M3_KERNEL,
-    Q4_DECODE_M3_5120_KERNEL,
-    Q4_DECODE_M3_6144_KERNEL,
-    Q4_DECODE_M3_17408_KERNEL,
-    Q4_DECODE_M3_N1_KERNEL,
+pub const Q4_DECODE_R2_KERNELS: &[&str] = &[
+    Q4_DECODE_R2_KERNEL,
+    Q4_DECODE_R2_5120_KERNEL,
+    Q4_DECODE_R2_6144_KERNEL,
+    Q4_DECODE_R2_17408_KERNEL,
+    Q4_DECODE_R2_N1_KERNEL,
+    Q4_DECODE_R3_KERNEL,
+    Q4_DECODE_R3_5120_KERNEL,
+    Q4_DECODE_R3_6144_KERNEL,
+    Q4_DECODE_R3_17408_KERNEL,
+    Q4_DECODE_R3_N1_KERNEL,
 ];
 
-/// Minimum activation rows served by `q4_decode_m2` / `q4_decode_m3`.
-pub const Q4_DECODE_M2_MIN_ROWS: usize = 2;
+/// Minimum activation rows served by `q4_decode_r2` / `q4_decode_r3`.
+pub const Q4_DECODE_R2_MIN_ROWS: usize = 2;
 
-/// Maximum activation rows served by `q4_decode_m2` / `q4_decode_m3`.
-pub const Q4_DECODE_M2_MAX_ROWS: usize = 3;
+/// Maximum activation rows served by `q4_decode_r2` / `q4_decode_r3`.
+pub const Q4_DECODE_R2_MAX_ROWS: usize = 3;
 
-/// Threads per threadgroup for `q4_decode_m2` / `q4_decode_m3` (two simdgroups).
-pub const Q4_DECODE_M2_LANES: usize = 2 * SIMDGROUP_WIDTH;
+/// Threads per threadgroup for `q4_decode_r2` / `q4_decode_r3` (two simdgroups).
+pub const Q4_DECODE_R2_LANES: usize = 2 * SIMDGROUP_WIDTH;
 
-/// Output rows folded by one wide `q4_decode_m2` / `m3` threadgroup (four rows per simdgroup).
-pub const Q4_DECODE_M2_ROWS_PER_GROUP: usize = 8;
+/// Output rows folded by one wide `q4_decode_r2` / `r3` threadgroup (four rows per simdgroup).
+pub const Q4_DECODE_R2_ROWS_PER_GROUP: usize = 8;
 
-/// Output rows folded by one narrow `q4_decode_m2_n1` / `m3_n1` threadgroup (one row per simdgroup).
-pub const Q4_DECODE_M2_N1_ROWS_PER_GROUP: usize = 2;
+/// Output rows folded by one narrow `q4_decode_r2_n1` / `r3_n1` threadgroup (one row per simdgroup).
+pub const Q4_DECODE_R2_N1_ROWS_PER_GROUP: usize = 2;
 
-/// Output-feature ceiling for selecting `q4_decode_m{2,3}_n1` (2 rows/TG) over wide 4 rows/TG.
-pub const Q4_DECODE_M2_NARROW_MAX_OUTPUT: usize = 256;
+/// Output-feature ceiling for selecting `q4_decode_r{2,3}_n1` (2 rows/TG) over wide 4 rows/TG.
+pub const Q4_DECODE_R2_NARROW_MAX_OUTPUT: usize = 256;
 
 /// The output rows one threadgroup of the grouped kernel folds.
 ///
@@ -4981,8 +5190,36 @@ pub const Q8_SCALAR_KERNEL: &str = "q8_matmul";
 /// Simdgroup-reduced decode affine 8-bit matmul kernel.
 pub const Q8_ROW_KERNEL: &str = "q8_matmul_row";
 
+/// Fused 2-projection decode affine 8-bit matmul kernel sharing input `x`.
+pub const Q8_ROW_PAIR_KERNEL: &str = "q8_matmul_row_pair";
+
+/// Fused 3-projection decode affine 8-bit matmul kernel sharing input `x`.
+pub const Q8_ROW_TRIPLE_KERNEL: &str = "q8_matmul_row_triple";
+
+/// Fused 4-projection decode affine 8-bit matmul kernel sharing input `x`.
+pub const Q8_ROW_QUAD_KERNEL: &str = "q8_matmul_row_quad";
+
 /// Weight-reusing `simdgroup_half8x8` skinny (`M = 2..=8`) affine 8-bit matmul kernel.
 pub const Q8_SKINNY_KERNEL: &str = "q8_matmul_skinny";
+
+/// Fused 2-projection `simdgroup_half8x8` skinny (`M = 2..=8`) affine 8-bit matmul kernel.
+pub const Q8_SKINNY_PAIR_KERNEL: &str = "q8_matmul_skinny_pair";
+
+/// Fused 3-projection `simdgroup_half8x8` skinny (`M = 2..=8`) affine 8-bit matmul kernel.
+pub const Q8_SKINNY_TRIPLE_KERNEL: &str = "q8_matmul_skinny_triple";
+
+/// Fused 4-projection `simdgroup_half8x8` skinny (`M = 2..=8`) affine 8-bit matmul kernel.
+pub const Q8_SKINNY_QUAD_KERNEL: &str = "q8_matmul_skinny_quad";
+
+/// All multi-projection `Q8G64` decode and skinny kernel names.
+pub const Q8_MULTI_PROJ_KERNELS: &[&str] = &[
+    Q8_ROW_PAIR_KERNEL,
+    Q8_ROW_TRIPLE_KERNEL,
+    Q8_ROW_QUAD_KERNEL,
+    Q8_SKINNY_PAIR_KERNEL,
+    Q8_SKINNY_TRIPLE_KERNEL,
+    Q8_SKINNY_QUAD_KERNEL,
+];
 
 /// Tiled FP32 `simdgroup_matrix` multi-row affine 8-bit matmul kernel.
 pub const Q8_MMA_KERNEL: &str = "q8_matmul_mma";
@@ -5482,6 +5719,440 @@ pub fn encode_q8_matmul(
         }
     } else {
         encode_q8_matmul_mma(encoder, rows, output, input, buffers)
+    }
+}
+
+/// Borrowed buffers and output width for one leg of a multi-projection
+/// `Q8G64` matmul sharing a common input activation tensor.
+#[derive(Clone, Copy)]
+pub struct Q8Projection<'a> {
+    pub out_features: usize,
+    pub packed: &'a Buffer,
+    pub scales: &'a Buffer,
+    pub biases: &'a Buffer,
+    pub out: &'a Buffer,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Q8MultiProj2Params {
+    rows: u32,
+    in_features: u32,
+    out0: u32,
+    out1: u32,
+    g0: u32,
+    g1: u32,
+    pad0: u32,
+    pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Q8MultiProj3Params {
+    rows: u32,
+    in_features: u32,
+    out0: u32,
+    out1: u32,
+    out2: u32,
+    g0: u32,
+    g1: u32,
+    g2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Q8MultiProj4Params {
+    rows: u32,
+    in_features: u32,
+    out0: u32,
+    out1: u32,
+    out2: u32,
+    out3: u32,
+    g0: u32,
+    g1: u32,
+    g2: u32,
+    g3: u32,
+    pad0: u32,
+    pad1: u32,
+}
+
+fn q8_multi_row_groups<const N: usize>(
+    rows: usize,
+    in_features: usize,
+    x: &Buffer,
+    projs: &[Q8Projection<'_>; N],
+) -> Result<([u32; N], usize), GpuError> {
+    let mut total_out = 0usize;
+    for proj in projs {
+        check_q8_buffers(
+            rows,
+            proj.out_features,
+            in_features,
+            [x, proj.packed, proj.scales, proj.biases, proj.out],
+        )?;
+        total_out = total_out.checked_add(proj.out_features).ok_or_else(|| {
+            GpuError::Encode("affine 8-bit multi-projection output overflow".into())
+        })?;
+    }
+    let mut groups = [0u32; N];
+    let mut total_groups = 0usize;
+    for (idx, proj) in projs.iter().enumerate() {
+        let gx = if in_features >= 256
+            && (total_out <= Q68_ROW_SPLIT_MAX_OUT || proj.out_features == 1)
+        {
+            proj.out_features
+        } else {
+            proj.out_features.div_ceil(Q68_ROW_SIMDGROUPS * 2)
+        };
+        let gx_u32 = u32::try_from(gx).map_err(|_| {
+            GpuError::Encode("affine 8-bit multi-projection group count exceeds uint".into())
+        })?;
+        groups[idx] = gx_u32;
+        total_groups = total_groups.checked_add(gx).ok_or_else(|| {
+            GpuError::Encode("affine 8-bit multi-projection grid overflow".into())
+        })?;
+    }
+    if u32::try_from(total_groups).is_err() {
+        return Err(GpuError::Encode(
+            "affine 8-bit multi-projection total groups exceed uint".into(),
+        ));
+    }
+    Ok((groups, total_groups))
+}
+
+fn q8_multi_skinny_groups<const N: usize>(
+    rows: usize,
+    in_features: usize,
+    x: &Buffer,
+    projs: &[Q8Projection<'_>; N],
+) -> Result<([u32; N], usize, usize, usize), GpuError> {
+    let mut total_out = 0usize;
+    for proj in projs {
+        check_q8_buffers(
+            rows,
+            proj.out_features,
+            in_features,
+            [x, proj.packed, proj.scales, proj.biases, proj.out],
+        )?;
+        total_out = total_out.checked_add(proj.out_features).ok_or_else(|| {
+            GpuError::Encode("affine 8-bit multi-projection output overflow".into())
+        })?;
+    }
+    let (cols_per_tg, threads) = if total_out < Q68_SKINNY_MED_MIN_OUT {
+        (8usize, Q68_SKINNY_DENSE_THREADS)
+    } else {
+        (16usize, Q68_SKINNY_WIDE_THREADS)
+    };
+    let mut groups = [0u32; N];
+    let mut total_groups = 0usize;
+    for (idx, proj) in projs.iter().enumerate() {
+        let gx = proj.out_features.div_ceil(cols_per_tg);
+        let gx_u32 = u32::try_from(gx).map_err(|_| {
+            GpuError::Encode("affine 8-bit skinny multi-projection group count exceeds uint".into())
+        })?;
+        groups[idx] = gx_u32;
+        total_groups = total_groups.checked_add(gx).ok_or_else(|| {
+            GpuError::Encode("affine 8-bit skinny multi-projection grid overflow".into())
+        })?;
+    }
+    if u32::try_from(total_groups).is_err() {
+        return Err(GpuError::Encode(
+            "affine 8-bit skinny multi-projection total groups exceed uint".into(),
+        ));
+    }
+    let groups_y = rows.div_ceil(Q68_ROW_TILE_ROWS);
+    Ok((groups, total_groups, groups_y, threads))
+}
+
+fn bind_q8_multi_projs<const N: usize>(
+    encoder: &Encoder<'_>,
+    x: &Buffer,
+    projs: &[Q8Projection<'_>; N],
+) {
+    encoder.bind(0, x);
+    for (idx, proj) in projs.iter().enumerate() {
+        let base = 1 + idx * 4;
+        encoder.bind(base, proj.packed);
+        encoder.bind(base + 1, proj.scales);
+        encoder.bind(base + 2, proj.biases);
+        encoder.bind(base + 3, proj.out);
+    }
+}
+
+fn encode_u32x8_le(words: [u32; 8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (idx, w) in words.into_iter().enumerate() {
+        out[idx * 4..(idx + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+fn encode_u32x12_le(words: [u32; 12]) -> [u8; 48] {
+    let mut out = [0u8; 48];
+    for (idx, w) in words.into_iter().enumerate() {
+        out[idx * 4..(idx + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+/// Bind and dispatch the fused 2-output `q8_matmul_row_pair` kernel sharing `x`.
+pub fn encode_q8_matmul_row_pair(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    in_features: usize,
+    x: &Buffer,
+    projs: [Q8Projection<'_>; 2],
+) -> Result<(), GpuError> {
+    let (groups, total_groups) = q8_multi_row_groups(rows, in_features, x, &projs)?;
+    bind_q8_multi_projs(encoder, x, &projs);
+    let params = Q8MultiProj2Params {
+        rows: rows as u32,
+        in_features: in_features as u32,
+        out0: projs[0].out_features as u32,
+        out1: projs[1].out_features as u32,
+        g0: groups[0],
+        g1: groups[1],
+        pad0: 0,
+        pad1: 0,
+    };
+    let bytes = encode_u32x8_le([
+        params.rows,
+        params.in_features,
+        params.out0,
+        params.out1,
+        params.g0,
+        params.g1,
+        params.pad0,
+        params.pad1,
+    ]);
+    encoder.set_bytes(9, &bytes);
+    encoder.dispatch_threadgroups(
+        Q8_ROW_PAIR_KERNEL,
+        total_groups,
+        rows,
+        Q68_ROW_SPLIT_THREADS,
+    )
+}
+
+/// Bind and dispatch the fused 3-output `q8_matmul_row_triple` kernel sharing `x`.
+pub fn encode_q8_matmul_row_triple(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    in_features: usize,
+    x: &Buffer,
+    projs: [Q8Projection<'_>; 3],
+) -> Result<(), GpuError> {
+    let (groups, total_groups) = q8_multi_row_groups(rows, in_features, x, &projs)?;
+    bind_q8_multi_projs(encoder, x, &projs);
+    let params = Q8MultiProj3Params {
+        rows: rows as u32,
+        in_features: in_features as u32,
+        out0: projs[0].out_features as u32,
+        out1: projs[1].out_features as u32,
+        out2: projs[2].out_features as u32,
+        g0: groups[0],
+        g1: groups[1],
+        g2: groups[2],
+    };
+    let bytes = encode_u32x8_le([
+        params.rows,
+        params.in_features,
+        params.out0,
+        params.out1,
+        params.out2,
+        params.g0,
+        params.g1,
+        params.g2,
+    ]);
+    encoder.set_bytes(13, &bytes);
+    encoder.dispatch_threadgroups(
+        Q8_ROW_TRIPLE_KERNEL,
+        total_groups,
+        rows,
+        Q68_ROW_SPLIT_THREADS,
+    )
+}
+
+/// Bind and dispatch the fused 4-output `q8_matmul_row_quad` kernel sharing `x`.
+pub fn encode_q8_matmul_row_quad(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    in_features: usize,
+    x: &Buffer,
+    projs: [Q8Projection<'_>; 4],
+) -> Result<(), GpuError> {
+    let (groups, total_groups) = q8_multi_row_groups(rows, in_features, x, &projs)?;
+    bind_q8_multi_projs(encoder, x, &projs);
+    let params = Q8MultiProj4Params {
+        rows: rows as u32,
+        in_features: in_features as u32,
+        out0: projs[0].out_features as u32,
+        out1: projs[1].out_features as u32,
+        out2: projs[2].out_features as u32,
+        out3: projs[3].out_features as u32,
+        g0: groups[0],
+        g1: groups[1],
+        g2: groups[2],
+        g3: groups[3],
+        pad0: 0,
+        pad1: 0,
+    };
+    let bytes = encode_u32x12_le([
+        params.rows,
+        params.in_features,
+        params.out0,
+        params.out1,
+        params.out2,
+        params.out3,
+        params.g0,
+        params.g1,
+        params.g2,
+        params.g3,
+        params.pad0,
+        params.pad1,
+    ]);
+    encoder.set_bytes(17, &bytes);
+    encoder.dispatch_threadgroups(
+        Q8_ROW_QUAD_KERNEL,
+        total_groups,
+        rows,
+        Q68_ROW_SPLIT_THREADS,
+    )
+}
+
+/// Bind and dispatch the fused 2-output `q8_matmul_skinny_pair` (`M = 2..=8`) HMMA kernel.
+pub fn encode_q8_matmul_skinny_pair(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    in_features: usize,
+    x: &Buffer,
+    projs: [Q8Projection<'_>; 2],
+) -> Result<(), GpuError> {
+    let (groups, total_groups, groups_y, threads) =
+        q8_multi_skinny_groups(rows, in_features, x, &projs)?;
+    bind_q8_multi_projs(encoder, x, &projs);
+    let bytes = encode_u32x8_le([
+        rows as u32,
+        in_features as u32,
+        projs[0].out_features as u32,
+        projs[1].out_features as u32,
+        groups[0],
+        groups[1],
+        0,
+        0,
+    ]);
+    encoder.set_bytes(9, &bytes);
+    encoder.dispatch_threadgroups(Q8_SKINNY_PAIR_KERNEL, total_groups, groups_y, threads)
+}
+
+/// Bind and dispatch the fused 3-output `q8_matmul_skinny_triple` (`M = 2..=8`) HMMA kernel.
+pub fn encode_q8_matmul_skinny_triple(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    in_features: usize,
+    x: &Buffer,
+    projs: [Q8Projection<'_>; 3],
+) -> Result<(), GpuError> {
+    let (groups, total_groups, groups_y, threads) =
+        q8_multi_skinny_groups(rows, in_features, x, &projs)?;
+    bind_q8_multi_projs(encoder, x, &projs);
+    let bytes = encode_u32x8_le([
+        rows as u32,
+        in_features as u32,
+        projs[0].out_features as u32,
+        projs[1].out_features as u32,
+        projs[2].out_features as u32,
+        groups[0],
+        groups[1],
+        groups[2],
+    ]);
+    encoder.set_bytes(13, &bytes);
+    encoder.dispatch_threadgroups(Q8_SKINNY_TRIPLE_KERNEL, total_groups, groups_y, threads)
+}
+
+/// Bind and dispatch the fused 4-output `q8_matmul_skinny_quad` (`M = 2..=8`) HMMA kernel.
+pub fn encode_q8_matmul_skinny_quad(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    in_features: usize,
+    x: &Buffer,
+    projs: [Q8Projection<'_>; 4],
+) -> Result<(), GpuError> {
+    let (groups, total_groups, groups_y, threads) =
+        q8_multi_skinny_groups(rows, in_features, x, &projs)?;
+    bind_q8_multi_projs(encoder, x, &projs);
+    let bytes = encode_u32x12_le([
+        rows as u32,
+        in_features as u32,
+        projs[0].out_features as u32,
+        projs[1].out_features as u32,
+        projs[2].out_features as u32,
+        projs[3].out_features as u32,
+        groups[0],
+        groups[1],
+        groups[2],
+        groups[3],
+        0,
+        0,
+    ]);
+    encoder.set_bytes(17, &bytes);
+    encoder.dispatch_threadgroups(Q8_SKINNY_QUAD_KERNEL, total_groups, groups_y, threads)
+}
+
+/// Dispatch the optimal 2-projection fused `Q8G64` decode/skinny kernel for `rows <= 8`.
+pub fn encode_q8_matmul_pair(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    in_features: usize,
+    x: &Buffer,
+    projs: [Q8Projection<'_>; 2],
+) -> Result<(), GpuError> {
+    if rows <= 1 || !encoder.supports_q8_skinny_multi_proj() {
+        encode_q8_matmul_row_pair(encoder, rows, in_features, x, projs)
+    } else if rows <= Q68_ROW_TILE_ROWS {
+        encode_q8_matmul_skinny_pair(encoder, rows, in_features, x, projs)
+    } else {
+        Err(GpuError::Encode(format!(
+            "encode_q8_matmul_pair expects rows <= {Q68_ROW_TILE_ROWS}, got {rows}"
+        )))
+    }
+}
+
+/// Dispatch the optimal 3-projection fused `Q8G64` decode/skinny kernel for `rows <= 8`.
+pub fn encode_q8_matmul_triple(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    in_features: usize,
+    x: &Buffer,
+    projs: [Q8Projection<'_>; 3],
+) -> Result<(), GpuError> {
+    if rows <= 1 || !encoder.supports_q8_skinny_multi_proj() {
+        encode_q8_matmul_row_triple(encoder, rows, in_features, x, projs)
+    } else if rows <= Q68_ROW_TILE_ROWS {
+        encode_q8_matmul_skinny_triple(encoder, rows, in_features, x, projs)
+    } else {
+        Err(GpuError::Encode(format!(
+            "encode_q8_matmul_triple expects rows <= {Q68_ROW_TILE_ROWS}, got {rows}"
+        )))
+    }
+}
+
+/// Dispatch the optimal 4-projection fused `Q8G64` decode/skinny kernel for `rows <= 8`.
+pub fn encode_q8_matmul_quad(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    in_features: usize,
+    x: &Buffer,
+    projs: [Q8Projection<'_>; 4],
+) -> Result<(), GpuError> {
+    if rows <= 1 || !encoder.supports_q8_skinny_multi_proj() {
+        encode_q8_matmul_row_quad(encoder, rows, in_features, x, projs)
+    } else if rows <= Q68_ROW_TILE_ROWS {
+        encode_q8_matmul_skinny_quad(encoder, rows, in_features, x, projs)
+    } else {
+        Err(GpuError::Encode(format!(
+            "encode_q8_matmul_quad expects rows <= {Q68_ROW_TILE_ROWS}, got {rows}"
+        )))
     }
 }
 
@@ -6111,6 +6782,188 @@ pub fn encode_q4_decode_pair_fused3_5120(
         groups,
         1,
         Q4_DECODE_PAIR_LANES,
+    )
+}
+
+fn check_q4_decode_g64_dims(out_features: usize, in_features: usize) -> Result<(), GpuError> {
+    if out_features == 0 || in_features == 0 || !in_features.is_multiple_of(Q4_GROUP) {
+        return Err(GpuError::Encode(format!(
+            "q4_decode_g64 requires non-zero out_features and 64-aligned in_features; got out={out_features}, in={in_features}"
+        )));
+    }
+    Ok(())
+}
+
+/// Shape-generic single-token contiguous factored Q4G64 projection (`out = x @ W^T`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q4_decode_g64_f32(
+    encoder: &Encoder<'_>,
+    out_features: usize,
+    in_features: usize,
+    x: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    check_q4_decode_g64_dims(out_features, in_features)?;
+    check_q4_buffers(
+        1,
+        out_features,
+        in_features,
+        [x, packed, scales, biases, out],
+    )?;
+    encoder.bind(0, x);
+    encoder.bind(1, packed);
+    encoder.bind(2, scales);
+    encoder.bind(3, biases);
+    encoder.bind(4, out);
+    encoder.set_u32x3(5, [1u32, out_features as u32, in_features as u32]);
+    let groups = out_features.div_ceil(Q4_DECODE_PAIR_ROWS_PER_GROUP);
+    encoder.dispatch_threadgroups(Q4_DECODE_G64_F32_KERNEL, groups, 1, Q4_DECODE_PAIR_LANES)
+}
+
+/// Shape-generic single-token contiguous factored Q4G64 projection with in-place
+/// FP32 residual accumulation (`residual += x @ W^T`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q4_decode_g64_add_f32(
+    encoder: &Encoder<'_>,
+    out_features: usize,
+    in_features: usize,
+    x: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    residual: &Buffer,
+) -> Result<(), GpuError> {
+    check_q4_decode_g64_dims(out_features, in_features)?;
+    check_q4_buffers(
+        1,
+        out_features,
+        in_features,
+        [x, packed, scales, biases, residual],
+    )?;
+    encoder.bind(0, x);
+    encoder.bind(1, packed);
+    encoder.bind(2, scales);
+    encoder.bind(3, biases);
+    encoder.bind(4, residual);
+    encoder.set_u32x3(5, [1u32, out_features as u32, in_features as u32]);
+    let groups = out_features.div_ceil(Q4_DECODE_PAIR_ROWS_PER_GROUP);
+    encoder.dispatch_threadgroups(
+        Q4_DECODE_G64_ADD_F32_KERNEL,
+        groups,
+        1,
+        Q4_DECODE_PAIR_LANES,
+    )
+}
+
+/// Shape-generic fused single-token 3-output Q4G64 decode (`o0, o1, o2 = x @ W_{0,1,2}^T`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q4_decode_g64_fused3_f32(
+    encoder: &Encoder<'_>,
+    out0_features: usize,
+    out1_features: usize,
+    out2_features: usize,
+    in_features: usize,
+    x: &Buffer,
+    p0: &Buffer,
+    s0: &Buffer,
+    b0: &Buffer,
+    o0: &Buffer,
+    p1: &Buffer,
+    s1: &Buffer,
+    b1: &Buffer,
+    o1: &Buffer,
+    p2: &Buffer,
+    s2: &Buffer,
+    b2: &Buffer,
+    o2: &Buffer,
+) -> Result<(), GpuError> {
+    check_q4_decode_g64_dims(out0_features, in_features)?;
+    check_q4_decode_g64_dims(out1_features, in_features)?;
+    check_q4_decode_g64_dims(out2_features, in_features)?;
+    check_q4_buffers(1, out0_features, in_features, [x, p0, s0, b0, o0])?;
+    check_q4_buffers(1, out1_features, in_features, [x, p1, s1, b1, o1])?;
+    check_q4_buffers(1, out2_features, in_features, [x, p2, s2, b2, o2])?;
+    let g0 = out0_features.div_ceil(Q4_DECODE_PAIR_ROWS_PER_GROUP);
+    let g1 = out1_features.div_ceil(Q4_DECODE_PAIR_ROWS_PER_GROUP);
+    let g2 = out2_features.div_ceil(Q4_DECODE_PAIR_ROWS_PER_GROUP);
+    let total_groups = g0 + g1 + g2;
+    encoder.bind(0, x);
+    encoder.bind(1, p0);
+    encoder.bind(2, s0);
+    encoder.bind(3, b0);
+    encoder.bind(4, o0);
+    encoder.bind(5, p1);
+    encoder.bind(6, s1);
+    encoder.bind(7, b1);
+    encoder.bind(8, o1);
+    encoder.bind(9, p2);
+    encoder.bind(10, s2);
+    encoder.bind(11, b2);
+    encoder.bind(12, o2);
+    encoder.set_u32x4(
+        13,
+        [
+            out0_features as u32,
+            out1_features as u32,
+            out2_features as u32,
+            in_features as u32,
+        ],
+    );
+    encoder.set_u32x2(14, [g0 as u32, (g0 + g1) as u32]);
+    encoder.dispatch_threadgroups(
+        Q4_DECODE_G64_FUSED3_F32_KERNEL,
+        total_groups,
+        1,
+        Q4_DECODE_PAIR_LANES,
+    )
+}
+
+/// Shape-generic fused single-token Q4G64 `SiLU(x @ W_gate^T) * (x @ W_up^T)`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q4_decode_g64_gate_up_swiglu_f32(
+    encoder: &Encoder<'_>,
+    intermediate: usize,
+    in_features: usize,
+    x: &Buffer,
+    gate_packed: &Buffer,
+    gate_scales: &Buffer,
+    gate_biases: &Buffer,
+    up_packed: &Buffer,
+    up_scales: &Buffer,
+    up_biases: &Buffer,
+    act_out: &Buffer,
+) -> Result<(), GpuError> {
+    check_q4_decode_g64_dims(intermediate, in_features)?;
+    check_q4_buffers(
+        1,
+        intermediate,
+        in_features,
+        [x, gate_packed, gate_scales, gate_biases, act_out],
+    )?;
+    check_q4_buffers(
+        1,
+        intermediate,
+        in_features,
+        [x, up_packed, up_scales, up_biases, act_out],
+    )?;
+    encoder.bind(0, x);
+    encoder.bind(1, gate_packed);
+    encoder.bind(2, gate_scales);
+    encoder.bind(3, gate_biases);
+    encoder.bind(4, up_packed);
+    encoder.bind(5, up_scales);
+    encoder.bind(6, up_biases);
+    encoder.bind(7, act_out);
+    encoder.set_u32x3(8, [1u32, intermediate as u32, in_features as u32]);
+    let groups = intermediate.div_ceil(2);
+    encoder.dispatch_threadgroups(
+        Q4_DECODE_G64_GATE_UP_SWIGLU_F32_KERNEL,
+        groups,
+        1,
+        SIMDGROUP_WIDTH,
     )
 }
 
@@ -7331,7 +8184,9 @@ pub const Q8_SKINNY_F16_KERNELS: &[&str] = &[
     Q8_SKINNY_F16_FUSED3_R1_N1_S4_KERNEL,
 ];
 
-fn check_q8_weight_and_out_buffers(
+#[allow(clippy::too_many_arguments)]
+fn check_q8_weight_and_out_buffers_labeled(
+    op: &str,
     rows: usize,
     out_features: usize,
     in_features: usize,
@@ -7356,11 +8211,64 @@ fn check_q8_weight_and_out_buffers(
     ]) {
         if !buf.span.start().is_multiple_of(alignment) {
             return Err(GpuError::Encode(format!(
-                "q8_matmul_skinny_f16 {label} needs a {alignment}-byte aligned offset"
+                "{op} {label} needs a {alignment}-byte aligned offset"
             )));
         }
         Range::check(0, req, buf.span.len())?;
     }
+    Ok(())
+}
+
+fn check_q8_weight_and_out_buffers(
+    rows: usize,
+    out_features: usize,
+    in_features: usize,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    check_q8_weight_and_out_buffers_labeled(
+        "q8_matmul_skinny_f16",
+        rows,
+        out_features,
+        in_features,
+        packed,
+        scales,
+        biases,
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_q8_tensor_buffers(
+    op: &str,
+    shape: TensorMatmulShape,
+    min_x_half_rows: usize,
+    x_half: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out: &Buffer,
+) -> Result<(), GpuError> {
+    check_q8_weight_and_out_buffers_labeled(
+        op,
+        shape.rows,
+        shape.out_features,
+        shape.in_features,
+        packed,
+        scales,
+        biases,
+        out,
+    )?;
+    if !x_half.span.start().is_multiple_of(size_of::<u16>()) {
+        return Err(GpuError::Encode(format!(
+            "{op} x_half needs a 2-byte aligned offset"
+        )));
+    }
+    let min_x_half_bytes =
+        q68_plane_bytes(min_x_half_rows, shape.in_features, size_of::<u16>(), op)?;
+    Range::check(0, min_x_half_bytes, x_half.span.len())?;
     Ok(())
 }
 
@@ -7726,23 +8634,23 @@ pub fn encode_q8_matmul_skinny_f16_fused3(
     )
 }
 
-fn decode_m2_eligible(
+fn decode_r2_eligible(
     supports_row_matmul: bool,
-    disable_decode_m2: bool,
-    route_offers_decode_m2: bool,
+    disable_decode_r2: bool,
+    route_offers_decode_r2: bool,
     fits: impl Fn(&'static str, usize) -> bool,
 ) -> bool {
     supports_row_matmul
-        && !disable_decode_m2
-        && route_offers_decode_m2
-        && Q4_DECODE_M2_KERNELS
+        && !disable_decode_r2
+        && route_offers_decode_r2
+        && Q4_DECODE_R2_KERNELS
             .iter()
-            .all(|&name| fits(name, Q4_DECODE_M2_LANES))
+            .all(|&name| fits(name, Q4_DECODE_R2_LANES))
 }
 
-/// Selected kernel and launch geometry for one `q4_decode_m2` / `q4_decode_m3` dispatch.
+/// Selected kernel and launch geometry for one `q4_decode_r2` / `q4_decode_r3` dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DecodeM2Plan {
+pub struct DecodeR2Plan {
     /// Entry-point name in `nn_linear_row.metal`.
     pub kernel: &'static str,
     /// Output rows computed per threadgroup (`2` for narrow `O <= 256`, `4` for wide).
@@ -7753,21 +8661,21 @@ pub struct DecodeM2Plan {
     pub threads: usize,
 }
 
-/// Resolve the `q4_decode_m2` / `q4_decode_m3` kernel and launch geometry for
+/// Resolve the `q4_decode_r2` / `q4_decode_r3` kernel and launch geometry for
 /// `(rows, out_features, in_features)`.
-pub fn q4_decode_m2_plan(
+pub fn q4_decode_r2_plan(
     rows: usize,
     out_features: usize,
     in_features: usize,
-) -> Result<DecodeM2Plan, GpuError> {
-    if !(Q4_DECODE_M2_MIN_ROWS..=Q4_DECODE_M2_MAX_ROWS).contains(&rows) {
+) -> Result<DecodeR2Plan, GpuError> {
+    if !(Q4_DECODE_R2_MIN_ROWS..=Q4_DECODE_R2_MAX_ROWS).contains(&rows) {
         return Err(GpuError::Encode(format!(
-            "q4_decode_m2 requires rows in {Q4_DECODE_M2_MIN_ROWS}..={Q4_DECODE_M2_MAX_ROWS}, got {rows}"
+            "q4_decode_r2 requires rows in {Q4_DECODE_R2_MIN_ROWS}..={Q4_DECODE_R2_MAX_ROWS}, got {rows}"
         )));
     }
     if out_features == 0 || u32::try_from(out_features).is_err() {
         return Err(GpuError::Encode(format!(
-            "q4_decode_m2 requires 1..=u32::MAX out_features, got {out_features}"
+            "q4_decode_r2 requires 1..=u32::MAX out_features, got {out_features}"
         )));
     }
     if in_features == 0
@@ -7775,32 +8683,32 @@ pub fn q4_decode_m2_plan(
         || u32::try_from(in_features).is_err()
     {
         return Err(GpuError::Encode(format!(
-            "q4_decode_m2 requires non-zero in_features divisible by {Q4_GROUP}, got {in_features}"
+            "q4_decode_r2 requires non-zero in_features divisible by {Q4_GROUP}, got {in_features}"
         )));
     }
-    let narrow = out_features <= Q4_DECODE_M2_NARROW_MAX_OUTPUT;
+    let narrow = out_features <= Q4_DECODE_R2_NARROW_MAX_OUTPUT;
     let (kernel, rows_per_group) = match (rows, narrow, in_features) {
-        (2, true, _) => (Q4_DECODE_M2_N1_KERNEL, Q4_DECODE_M2_N1_ROWS_PER_GROUP),
-        (2, false, 5120) => (Q4_DECODE_M2_5120_KERNEL, Q4_DECODE_M2_ROWS_PER_GROUP),
-        (2, false, 6144) => (Q4_DECODE_M2_6144_KERNEL, Q4_DECODE_M2_ROWS_PER_GROUP),
-        (2, false, 17408) => (Q4_DECODE_M2_17408_KERNEL, Q4_DECODE_M2_ROWS_PER_GROUP),
-        (2, false, _) => (Q4_DECODE_M2_KERNEL, Q4_DECODE_M2_ROWS_PER_GROUP),
-        (3, true, _) => (Q4_DECODE_M3_N1_KERNEL, Q4_DECODE_M2_N1_ROWS_PER_GROUP),
-        (3, false, 5120) => (Q4_DECODE_M3_5120_KERNEL, Q4_DECODE_M2_ROWS_PER_GROUP),
-        (3, false, 6144) => (Q4_DECODE_M3_6144_KERNEL, Q4_DECODE_M2_ROWS_PER_GROUP),
-        (3, false, 17408) => (Q4_DECODE_M3_17408_KERNEL, Q4_DECODE_M2_ROWS_PER_GROUP),
-        (3, false, _) => (Q4_DECODE_M3_KERNEL, Q4_DECODE_M2_ROWS_PER_GROUP),
+        (2, true, _) => (Q4_DECODE_R2_N1_KERNEL, Q4_DECODE_R2_N1_ROWS_PER_GROUP),
+        (2, false, 5120) => (Q4_DECODE_R2_5120_KERNEL, Q4_DECODE_R2_ROWS_PER_GROUP),
+        (2, false, 6144) => (Q4_DECODE_R2_6144_KERNEL, Q4_DECODE_R2_ROWS_PER_GROUP),
+        (2, false, 17408) => (Q4_DECODE_R2_17408_KERNEL, Q4_DECODE_R2_ROWS_PER_GROUP),
+        (2, false, _) => (Q4_DECODE_R2_KERNEL, Q4_DECODE_R2_ROWS_PER_GROUP),
+        (3, true, _) => (Q4_DECODE_R3_N1_KERNEL, Q4_DECODE_R2_N1_ROWS_PER_GROUP),
+        (3, false, 5120) => (Q4_DECODE_R3_5120_KERNEL, Q4_DECODE_R2_ROWS_PER_GROUP),
+        (3, false, 6144) => (Q4_DECODE_R3_6144_KERNEL, Q4_DECODE_R2_ROWS_PER_GROUP),
+        (3, false, 17408) => (Q4_DECODE_R3_17408_KERNEL, Q4_DECODE_R2_ROWS_PER_GROUP),
+        (3, false, _) => (Q4_DECODE_R3_KERNEL, Q4_DECODE_R2_ROWS_PER_GROUP),
         _ => unreachable!("rows validated in 2..=3"),
     };
-    Ok(DecodeM2Plan {
+    Ok(DecodeR2Plan {
         kernel,
         rows_per_group,
         groups_x: out_features.div_ceil(rows_per_group),
-        threads: Q4_DECODE_M2_LANES,
+        threads: Q4_DECODE_R2_LANES,
     })
 }
 
-fn check_q4_decode_m2_buffers(
+fn check_q4_decode_r2_buffers(
     rows: usize,
     output: usize,
     input: usize,
@@ -7810,7 +8718,7 @@ fn check_q4_decode_m2_buffers(
         outer
             .checked_mul(inner)
             .and_then(|count| count.checked_mul(elem))
-            .ok_or_else(|| GpuError::Encode("q4_decode_m2 byte span overflow".into()))
+            .ok_or_else(|| GpuError::Encode("q4_decode_r2 byte span overflow".into()))
     };
     let params = bytes(output, input / Q4_GROUP, size_of::<u16>())?;
     let required = [
@@ -7826,7 +8734,7 @@ fn check_q4_decode_m2_buffers(
         let span = buffers[slot].span;
         if !span.start().is_multiple_of(alignment) {
             return Err(GpuError::Encode(format!(
-                "q4_decode_m2 binding {slot} needs a {alignment}-byte aligned offset"
+                "q4_decode_r2 binding {slot} needs a {alignment}-byte aligned offset"
             )));
         }
         Range::check(0, required[slot], span.len())?;
@@ -7835,15 +8743,15 @@ fn check_q4_decode_m2_buffers(
 }
 
 /// Bind and dispatch the register-tiled `M = 2..=3` affine 4-bit decode matmul
-/// (`q4_decode_m2` / `q4_decode_m3`).
+/// (`q4_decode_r2` / `q4_decode_r3`).
 ///
 /// # Errors
 ///
 /// Returns an error if `rows`, `out_features`, `in_features`, or buffer spans
-/// fail validation, if the compiled pipeline cannot fit [`Q4_DECODE_M2_LANES`],
+/// fail validation, if the compiled pipeline cannot fit [`Q4_DECODE_R2_LANES`],
 /// or if dispatch fails.
 #[allow(clippy::too_many_arguments)]
-pub fn encode_q4_decode_m2(
+pub fn encode_q4_decode_r2(
     encoder: &Encoder<'_>,
     rows: usize,
     out_features: usize,
@@ -7854,8 +8762,8 @@ pub fn encode_q4_decode_m2(
     biases: &Buffer,
     out: &Buffer,
 ) -> Result<(), GpuError> {
-    let plan = q4_decode_m2_plan(rows, out_features, in_features)?;
-    check_q4_decode_m2_buffers(
+    let plan = q4_decode_r2_plan(rows, out_features, in_features)?;
+    check_q4_decode_r2_buffers(
         rows,
         out_features,
         in_features,
@@ -8779,7 +9687,7 @@ mod skinny_qmm_unit_tests {
     }
 
     #[test]
-    fn supports_decode_m2_is_true_on_apple8_and_apple10_row_routed() {
+    fn supports_decode_r2_is_true_on_apple8_and_apple10_row_routed() {
         let all_fit = |_, _| true;
         for arch in [
             None,
@@ -8797,20 +9705,20 @@ mod skinny_qmm_unit_tests {
                 let supports_row = plan.runs(ROW_KERNEL_STEM);
                 let expected = matches!(arch, Some(Apple8 | Apple10)) && supports_row;
                 assert_eq!(
-                    decode_m2_eligible(supports_row, false, plan.supports_decode_m2(), all_fit),
+                    decode_r2_eligible(supports_row, false, plan.supports_decode_r2(), all_fit),
                     expected,
                     "arch={arch:?}, metal={metal:?}"
                 );
-                assert!(!decode_m2_eligible(
+                assert!(!decode_r2_eligible(
                     supports_row,
                     true,
-                    plan.supports_decode_m2(),
+                    plan.supports_decode_r2(),
                     all_fit,
                 ));
             }
         }
-        for &missing in Q4_DECODE_M2_KERNELS {
-            assert!(!decode_m2_eligible(true, false, true, |name, _| {
+        for &missing in Q4_DECODE_R2_KERNELS {
+            assert!(!decode_r2_eligible(true, false, true, |name, _| {
                 name != missing
             }));
         }
@@ -8823,9 +9731,9 @@ mod skinny_qmm_unit_tests {
                 && device.supports_row_matmul()
             {
                 device.set_overrides_for_test(KernelOverrides::default());
-                assert!(device.supports_decode_m2());
-                device.set_overrides_for_test(KernelOverrides::parse("decode_m2"));
-                assert!(!device.supports_decode_m2());
+                assert!(device.supports_decode_r2());
+                device.set_overrides_for_test(KernelOverrides::parse("decode_r2"));
+                assert!(!device.supports_decode_r2());
             }
         }
     }
@@ -11550,23 +12458,43 @@ pub fn encode_q8_matmul_tensor_f16(
     biases: &Buffer,
     out: &Buffer,
 ) -> Result<(), GpuError> {
+    let (columns, default_rows) = shape.dispatch_groups();
+    let (kernel, rows, min_x_half_rows) = if shape.rows <= Q4_TENSOR_M32_ROWS_PER_GROUP {
+        let groups = shape.rows.div_ceil(Q4_TENSOR_M32_ROWS_PER_GROUP);
+        (
+            Q8_TENSOR_M32_KERNEL,
+            groups,
+            groups * Q4_TENSOR_M32_ROWS_PER_GROUP,
+        )
+    } else if shape.rows <= Q4_TENSOR_M64_ROWS_PER_GROUP {
+        (
+            Q8_TENSOR_M64_KERNEL,
+            default_rows,
+            Q4_TENSOR_M64_ROWS_PER_GROUP,
+        )
+    } else {
+        (
+            Q8_TENSOR_KERNEL,
+            default_rows,
+            default_rows * Q4_TENSOR_ROWS_PER_GROUP,
+        )
+    };
+    check_q8_tensor_buffers(
+        "q8_matmul_tensor",
+        shape,
+        min_x_half_rows,
+        x_half,
+        packed,
+        scales,
+        biases,
+        out,
+    )?;
     encoder.bind(0, x_half);
     encoder.bind(1, packed);
     encoder.bind(2, scales);
     encoder.bind(3, biases);
     encoder.bind(4, out);
     encoder.set_u32x4(5, shape.config());
-    let (columns, default_rows) = shape.dispatch_groups();
-    let (kernel, rows) = if shape.rows <= Q4_TENSOR_M32_ROWS_PER_GROUP {
-        (
-            Q8_TENSOR_M32_KERNEL,
-            shape.rows.div_ceil(Q4_TENSOR_M32_ROWS_PER_GROUP),
-        )
-    } else if shape.rows <= Q4_TENSOR_M64_ROWS_PER_GROUP {
-        (Q8_TENSOR_M64_KERNEL, default_rows)
-    } else {
-        (Q8_TENSOR_KERNEL, default_rows)
-    };
     encoder.dispatch_threadgroups(kernel, columns, rows, Q4_TENSOR_LANES)?;
     Ok(())
 }
@@ -18546,6 +19474,699 @@ mod affine_q6_q8_binding_tests {
             assert!(
                 is_tensor_kernel_name(tensor),
                 "Metal 4 tensor kernel '{tensor}' must be skipped when TENSOR_METALLIB is absent"
+            );
+        }
+    }
+
+    #[test]
+    fn q4_decode_g64_kernels_match_cpu_reference_and_reject_invalid_dims() {
+        let Ok(device) = Device::open(Q4_DECODE_G64_KERNELS) else {
+            return;
+        };
+        if !device.supports_q4_decode_g64() {
+            return;
+        }
+
+        fn bf16_bits(v: f32) -> u16 {
+            let b = v.to_bits();
+            let lsb = (b >> 16) & 1;
+            ((b.wrapping_add(0x7FFF + lsb)) >> 16) as u16
+        }
+        fn bf16_to_f32(u: u16) -> f32 {
+            f32::from_bits((u as u32) << 16)
+        }
+        fn make_q4_matrix(
+            device: &Device,
+            out_f: usize,
+            in_f: usize,
+            seed: usize,
+        ) -> (Buffer, Buffer, Buffer, Vec<f32>) {
+            let groups = in_f / Q4_GROUP;
+            let words_per_row = in_f / 8;
+            let mut packed = Vec::with_capacity(out_f * words_per_row);
+            let mut scales = Vec::with_capacity(out_f * groups);
+            let mut biases = Vec::with_capacity(out_f * groups);
+            let mut dequant = vec![0.0f32; out_f * in_f];
+            for r in 0..out_f {
+                for g in 0..groups {
+                    let s_bits = bf16_bits(0.05 + (((r * 13 + g * 7 + seed) % 19) as f32) * 0.005);
+                    let b_bits = bf16_bits(-0.4 + (((r * 11 + g * 5 + seed) % 17) as f32) * 0.04);
+                    scales.push(s_bits);
+                    biases.push(b_bits);
+                    let s = bf16_to_f32(s_bits);
+                    let b = bf16_to_f32(b_bits);
+                    for w in 0..8 {
+                        let mut word = 0u32;
+                        for n in 0..8 {
+                            let col = g * Q4_GROUP + w * 8 + n;
+                            let q = ((r * 31 + col * 17 + seed * 13) % 16) as u32;
+                            word |= q << (n * 4);
+                            dequant[r * in_f + col] = (q as f32) * s + b;
+                        }
+                        packed.push(word);
+                    }
+                }
+            }
+            let p_bytes: Vec<u8> = packed.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let s_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let b_bytes: Vec<u8> = biases.iter().flat_map(|v| v.to_le_bytes()).collect();
+            (
+                device.buffer_from_bytes(&p_bytes).unwrap(),
+                device.buffer_from_bytes(&s_bytes).unwrap(),
+                device.buffer_from_bytes(&b_bytes).unwrap(),
+                dequant,
+            )
+        }
+        fn matvec_f64(x: &[f32], w: &[f32], out_f: usize, in_f: usize) -> Vec<f32> {
+            (0..out_f)
+                .map(|r| {
+                    let row = &w[r * in_f..(r + 1) * in_f];
+                    row.iter()
+                        .zip(x)
+                        .map(|(&wv, &xv)| (wv as f64) * (xv as f64))
+                        .sum::<f64>() as f32
+                })
+                .collect()
+        }
+
+        // Cover tail-only (K=64), 512+tail (K=576), 1024+tail (K=1088), and
+        // canonical 2048 paths, with both non-multiple-of-4 and aligned out_features.
+        for &(out_f, in_f) in &[(17usize, 64usize), (65, 576), (33, 1088), (128, 2048)] {
+            let x_host: Vec<f32> = (0..in_f)
+                .map(|i| (((i * 23 + 5) % 83) as f32) * 0.02 - 0.8)
+                .collect();
+            let x_bytes: Vec<u8> = x_host.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let x_buf = device.buffer_from_bytes(&x_bytes).unwrap();
+
+            let (p0, s0, b0, w0) = make_q4_matrix(&device, out_f, in_f, 1);
+            let (p1, s1, b1, w1) = make_q4_matrix(&device, out_f, in_f, 2);
+            let (p2, s2, b2, w2) = make_q4_matrix(&device, 19, in_f, 3);
+
+            let ref0 = matvec_f64(&x_host, &w0, out_f, in_f);
+            let ref1 = matvec_f64(&x_host, &w1, out_f, in_f);
+            let ref2 = matvec_f64(&x_host, &w2, 19, in_f);
+
+            let out0 = device.buffer(out_f * 4).unwrap();
+            let init_res: Vec<f32> = (0..out_f).map(|i| (i as f32) * 0.125 - 1.0).collect();
+            let res_bytes: Vec<u8> = init_res.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let res_buf = device.buffer_from_bytes(&res_bytes).unwrap();
+            let f0 = device.buffer(out_f * 4).unwrap();
+            let f1 = device.buffer(out_f * 4).unwrap();
+            let f2 = device.buffer(19 * 4).unwrap();
+            let swiglu_buf = device.buffer(out_f * 4).unwrap();
+
+            let enc = device.encode().unwrap();
+            encode_q4_decode_g64_f32(&enc, out_f, in_f, &x_buf, &p0, &s0, &b0, &out0).unwrap();
+            encode_q4_decode_g64_add_f32(&enc, out_f, in_f, &x_buf, &p0, &s0, &b0, &res_buf)
+                .unwrap();
+            encode_q4_decode_g64_fused3_f32(
+                &enc, out_f, out_f, 19, in_f, &x_buf, &p0, &s0, &b0, &f0, &p1, &s1, &b1, &f1, &p2,
+                &s2, &b2, &f2,
+            )
+            .unwrap();
+            encode_q4_decode_g64_gate_up_swiglu_f32(
+                &enc,
+                out_f,
+                in_f,
+                &x_buf,
+                &p0,
+                &s0,
+                &b0,
+                &p1,
+                &s1,
+                &b1,
+                &swiglu_buf,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            let tol = 2.0e-3f32;
+            let got0 = out0.read_f32().unwrap();
+            let got_res = res_buf.read_f32().unwrap();
+            let got_f0 = f0.read_f32().unwrap();
+            let got_f1 = f1.read_f32().unwrap();
+            let got_f2 = f2.read_f32().unwrap();
+            let got_sw = swiglu_buf.read_f32().unwrap();
+
+            for i in 0..out_f {
+                assert!(
+                    (got0[i] - ref0[i]).abs() < tol,
+                    "q4_decode_g64_f32 mismatch ({out_f}x{in_f})[{i}]: got={} ref={}",
+                    got0[i],
+                    ref0[i]
+                );
+                let exp_res = init_res[i] + ref0[i];
+                assert!(
+                    (got_res[i] - exp_res).abs() < tol,
+                    "q4_decode_g64_add_f32 mismatch ({out_f}x{in_f})[{i}]: got={} ref={exp_res}",
+                    got_res[i]
+                );
+                assert!((got_f0[i] - ref0[i]).abs() < tol);
+                assert!((got_f1[i] - ref1[i]).abs() < tol);
+                let g = ref0[i];
+                let silu = g / (1.0 + (-g).exp());
+                let exp_sw = silu * ref1[i];
+                assert!(
+                    (got_sw[i] - exp_sw).abs() < tol * (1.0 + exp_sw.abs()),
+                    "q4_decode_g64_gate_up_swiglu_f32 mismatch ({out_f}x{in_f})[{i}]: got={} ref={exp_sw}",
+                    got_sw[i]
+                );
+            }
+            for i in 0..19 {
+                assert!((got_f2[i] - ref2[i]).abs() < tol);
+            }
+        }
+
+        // Negative control: reject non-64-aligned in_features and zero out_features.
+        let dummy = device.buffer(256).unwrap();
+        let enc_bad = device.encode().unwrap();
+        assert!(
+            encode_q4_decode_g64_f32(&enc_bad, 16, 96, &dummy, &dummy, &dummy, &dummy, &dummy)
+                .is_err()
+        );
+        assert!(encode_q4_decode_g64_add_f32(
+            &enc_bad, 0, 64, &dummy, &dummy, &dummy, &dummy, &dummy
+        )
+        .is_err());
+        let _ = enc_bad.finish();
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn encoder_drop_on_encode_error_ends_encoding_without_aborting() {
+        let device = Device::open(&[Q8_ROW_KERNEL]).expect("open Metal device");
+        let rows = 1usize;
+        let out_features = 4usize;
+        let in_features = 64usize;
+        let x = device
+            .buffer(rows * in_features * size_of::<f32>())
+            .unwrap();
+        // Allocate an extra 16 bytes so an 8-byte view violates 16-byte alignment.
+        let packed_parent = device
+            .buffer(out_features * (in_features / 4) * size_of::<u32>() + 16)
+            .unwrap();
+        let packed_unaligned = device
+            .buffer_view(
+                &packed_parent,
+                8,
+                out_features * (in_features / 4) * size_of::<u32>(),
+            )
+            .unwrap();
+        let scales = device
+            .buffer(out_features * (in_features / Q8_GROUP) * size_of::<u16>())
+            .unwrap();
+        let biases = device
+            .buffer(out_features * (in_features / Q8_GROUP) * size_of::<u16>())
+            .unwrap();
+        let out = device
+            .buffer(rows * out_features * size_of::<f32>())
+            .unwrap();
+
+        let err = (|| -> Result<(), GpuError> {
+            let encoder = device.encode()?;
+            encode_q8_matmul_row(
+                &encoder,
+                rows,
+                out_features,
+                in_features,
+                [&x, &packed_unaligned, &scales, &biases, &out],
+            )?;
+            encoder.finish()
+        })()
+        .expect_err("unaligned Q8 packed buffer must return Err");
+        assert!(
+            matches!(err, GpuError::Encode(ref msg) if msg.contains("16-byte aligned")),
+            "expected alignment error, got {err:?}"
+        );
+
+        // A subsequent valid encode + finish on the same device must still succeed.
+        let packed_aligned = device
+            .buffer_view(
+                &packed_parent,
+                0,
+                out_features * (in_features / 4) * size_of::<u32>(),
+            )
+            .unwrap();
+        let encoder = device.encode().unwrap();
+        encode_q8_matmul_row(
+            &encoder,
+            rows,
+            out_features,
+            in_features,
+            [&x, &packed_aligned, &scales, &biases, &out],
+        )
+        .unwrap();
+        encoder.finish().unwrap();
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn encode_q8_matmul_tensor_f16_rejects_unaligned_packed_buffer() {
+        let device = Device::open(&[]).expect("open Metal device");
+        let shape = TensorMatmulShape::new(8, 64, 64).unwrap();
+        let x_half = device
+            .buffer(q4_tensor_padded_rows(shape.rows) * shape.in_features * size_of::<u16>())
+            .unwrap();
+        let packed_bytes = shape.out_features * (shape.in_features / 4) * size_of::<u32>();
+        let packed_parent = device.buffer(packed_bytes + 16).unwrap();
+        let packed_unaligned = device.buffer_view(&packed_parent, 8, packed_bytes).unwrap();
+        let scales = device
+            .buffer(shape.out_features * (shape.in_features / Q8_GROUP) * size_of::<u16>())
+            .unwrap();
+        let biases = device
+            .buffer(shape.out_features * (shape.in_features / Q8_GROUP) * size_of::<u16>())
+            .unwrap();
+        let out = device
+            .buffer(shape.rows * shape.out_features * size_of::<f32>())
+            .unwrap();
+
+        let err = (|| -> Result<(), GpuError> {
+            let encoder = device.encode()?;
+            encode_q8_matmul_tensor_f16(
+                &encoder,
+                shape,
+                &x_half,
+                &packed_unaligned,
+                &scales,
+                &biases,
+                &out,
+            )?;
+            encoder.finish()
+        })()
+        .expect_err("unaligned Q8 tensor packed buffer must return Err");
+        assert!(
+            matches!(err, GpuError::Encode(ref msg) if msg.contains("16-byte aligned")),
+            "expected alignment error, got {err:?}"
+        );
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn q8_multi_proj_kernels_match_fp64_reference_and_reject_invalid_bindings() {
+        let device = Device::open(&[Q8_ROW_KERNEL]).expect("open Metal device");
+        assert!(device.supports_q8_multi_proj());
+        assert!(device.supports_q8_skinny_multi_proj());
+
+        fn f32_to_bf16_bits(v: f32) -> u16 {
+            let bits = v.to_bits();
+            let lsb = (bits >> 16) & 1;
+            bits.wrapping_add(0x7FFF + lsb).checked_shr(16).unwrap_or(0) as u16
+        }
+        fn bf16_to_f64(bits: u16) -> f64 {
+            f64::from(f32::from_bits(u32::from(bits) << 16))
+        }
+
+        struct TestQ8Proj {
+            out_features: usize,
+            in_features: usize,
+            quants: Vec<u8>,
+            scales: Vec<u16>,
+            biases: Vec<u16>,
+            packed_buf: Buffer,
+            scales_buf: Buffer,
+            biases_buf: Buffer,
+        }
+
+        impl TestQ8Proj {
+            fn build(device: &Device, out_features: usize, in_features: usize, seed: u64) -> Self {
+                let groups = in_features / Q8_GROUP;
+                let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
+                let mut next_u32 = || -> u32 {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (state >> 32) as u32
+                };
+                let quants: Vec<u8> = (0..out_features * in_features)
+                    .map(|_| (next_u32() & 0xFF) as u8)
+                    .collect();
+                let scales: Vec<u16> = (0..out_features * groups)
+                    .map(|_| {
+                        let unit = (next_u32() as f32) / (u32::MAX as f32);
+                        f32_to_bf16_bits(0.001 + unit * 0.004)
+                    })
+                    .collect();
+                let biases: Vec<u16> = scales
+                    .iter()
+                    .map(|&s_bits| {
+                        let s = bf16_to_f64(s_bits) as f32;
+                        let jitter = ((next_u32() as f32) / (u32::MAX as f32) - 0.5) * 0.02;
+                        f32_to_bf16_bits(-127.5 * s + jitter)
+                    })
+                    .collect();
+                let mut scale_bytes = Vec::with_capacity(scales.len() * 2);
+                for &s in &scales {
+                    scale_bytes.extend_from_slice(&s.to_le_bytes());
+                }
+                let mut bias_bytes = Vec::with_capacity(biases.len() * 2);
+                for &b in &biases {
+                    bias_bytes.extend_from_slice(&b.to_le_bytes());
+                }
+                Self {
+                    out_features,
+                    in_features,
+                    packed_buf: device.buffer_from_bytes(&quants).unwrap(),
+                    scales_buf: device.buffer_from_bytes(&scale_bytes).unwrap(),
+                    biases_buf: device.buffer_from_bytes(&bias_bytes).unwrap(),
+                    quants,
+                    scales,
+                    biases,
+                }
+            }
+
+            fn ref_f64(&self, x: &[f32], rows: usize) -> Vec<f32> {
+                let groups = self.in_features / Q8_GROUP;
+                let mut out = vec![0.0f32; rows * self.out_features];
+                for r in 0..rows {
+                    let xr = &x[r * self.in_features..(r + 1) * self.in_features];
+                    for n in 0..self.out_features {
+                        let mut acc = 0.0f64;
+                        for g in 0..groups {
+                            let s = bf16_to_f64(self.scales[n * groups + g]);
+                            let b = bf16_to_f64(self.biases[n * groups + g]);
+                            let qbase = n * self.in_features + g * Q8_GROUP;
+                            let xbase = g * Q8_GROUP;
+                            for i in 0..Q8_GROUP {
+                                let w = f64::from(self.quants[qbase + i]) * s + b;
+                                acc += f64::from(xr[xbase + i]) * w;
+                            }
+                        }
+                        out[r * self.out_features + n] = acc as f32;
+                    }
+                }
+                out
+            }
+
+            fn leg<'a>(&'a self, out: &'a Buffer) -> Q8Projection<'a> {
+                Q8Projection {
+                    out_features: self.out_features,
+                    packed: &self.packed_buf,
+                    scales: &self.scales_buf,
+                    biases: &self.biases_buf,
+                    out,
+                }
+            }
+        }
+
+        // Cover:
+        // 1. Narrow split-K regime (`total_out <= 512 && K >= 256`: e.g. HC Separate `[64, 4] x 2048`)
+        // 2. Wide heterogeneous regime (`total_out > 512`: e.g. GDN-like `[640, 320, 32, 1] x 2048`)
+        // 3. Single-group edge (`K = 64`, unaligned `out` `[19, 37, 7, 1]`)
+        for &(in_f, outs) in &[
+            (64usize, [19usize, 37, 7, 1]),
+            (2048usize, [64usize, 4, 33, 1]),
+            (2048usize, [640usize, 320, 32, 1]),
+        ] {
+            let projs: Vec<TestQ8Proj> = outs
+                .iter()
+                .enumerate()
+                .map(|(i, &o)| {
+                    TestQ8Proj::build(&device, o, in_f, 900 + (in_f as u64) * 7 + i as u64)
+                })
+                .collect();
+
+            for &rows in &[1usize, 4, 8] {
+                let x_vals: Vec<f32> = (0..rows * in_f)
+                    .map(|i| (((i * 37 + 13) % 101) as f32 - 50.0) * 0.03)
+                    .collect();
+                let mut x_bytes = Vec::with_capacity(x_vals.len() * 4);
+                for &v in &x_vals {
+                    x_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                let x_buf = device.buffer_from_bytes(&x_bytes).unwrap();
+                let refs: Vec<Vec<f32>> = projs.iter().map(|p| p.ref_f64(&x_vals, rows)).collect();
+
+                let out_p: Vec<Buffer> = outs[..2]
+                    .iter()
+                    .map(|&o| device.buffer(rows * o * 4).unwrap())
+                    .collect();
+                let out_t: Vec<Buffer> = outs[..3]
+                    .iter()
+                    .map(|&o| device.buffer(rows * o * 4).unwrap())
+                    .collect();
+                let out_q: Vec<Buffer> = outs[..4]
+                    .iter()
+                    .map(|&o| device.buffer(rows * o * 4).unwrap())
+                    .collect();
+
+                let enc = device.encode().unwrap();
+                encode_q8_matmul_pair(
+                    &enc,
+                    rows,
+                    in_f,
+                    &x_buf,
+                    [projs[0].leg(&out_p[0]), projs[1].leg(&out_p[1])],
+                )
+                .unwrap();
+                encode_q8_matmul_triple(
+                    &enc,
+                    rows,
+                    in_f,
+                    &x_buf,
+                    [
+                        projs[0].leg(&out_t[0]),
+                        projs[1].leg(&out_t[1]),
+                        projs[2].leg(&out_t[2]),
+                    ],
+                )
+                .unwrap();
+                encode_q8_matmul_quad(
+                    &enc,
+                    rows,
+                    in_f,
+                    &x_buf,
+                    [
+                        projs[0].leg(&out_q[0]),
+                        projs[1].leg(&out_q[1]),
+                        projs[2].leg(&out_q[2]),
+                        projs[3].leg(&out_q[3]),
+                    ],
+                )
+                .unwrap();
+                enc.finish().unwrap();
+
+                let tol_abs: f32 = if rows == 1 { 1.0e-4 } else { 2.0e-2 };
+                let tol_rel: f32 = if rows == 1 { 1.0e-4 } else { 5.0e-3 };
+                for (tag, set) in [("pair", &out_p), ("triple", &out_t), ("quad", &out_q)] {
+                    for (leg_idx, buf) in set.iter().enumerate() {
+                        let got = buf.read_f32().unwrap();
+                        assert_eq!(got.len(), refs[leg_idx].len());
+                        for (elem_idx, (&g, &r)) in got.iter().zip(&refs[leg_idx]).enumerate() {
+                            let diff = (g - r).abs();
+                            assert!(
+                                diff <= tol_abs.max(tol_rel * r.abs()),
+                                "{tag} leg {leg_idx} (r={rows}, in={in_f}, out={})[{elem_idx}]: got={g} ref={r} diff={diff}",
+                                outs[leg_idx]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Negative controls:
+        // 1. Misaligned packed buffer (8-byte offset violates 16-byte `uint4` requirement) on leg 1.
+        let p0 = TestQ8Proj::build(&device, 16, 64, 1);
+        let p1 = TestQ8Proj::build(&device, 16, 64, 2);
+        let x_ok = device.buffer(64 * 4).unwrap();
+        let o0 = device.buffer(16 * 4).unwrap();
+        let o1 = device.buffer(16 * 4).unwrap();
+        let unaligned_parent = device.buffer(16 * 64 + 16).unwrap();
+        let unaligned_packed = device.buffer_view(&unaligned_parent, 8, 16 * 64).unwrap();
+        let bad_leg = Q8Projection {
+            out_features: 16,
+            packed: &unaligned_packed,
+            scales: &p1.scales_buf,
+            biases: &p1.biases_buf,
+            out: &o1,
+        };
+        let enc_bad = device.encode().unwrap();
+        let err_align = encode_q8_matmul_row_pair(&enc_bad, 1, 64, &x_ok, [p0.leg(&o0), bad_leg])
+            .expect_err("misaligned packed buffer on leg 1 must fail");
+        assert!(matches!(err_align, GpuError::Encode(ref msg) if msg.contains("16-byte aligned")));
+
+        // 2. Misaligned input `x` buffer (8-byte offset violates 16-byte `float4` requirement).
+        let x_parent = device.buffer(64 * 4 + 16).unwrap();
+        let x_unaligned = device.buffer_view(&x_parent, 8, 64 * 4).unwrap();
+        let err_x =
+            encode_q8_matmul_row_pair(&enc_bad, 1, 64, &x_unaligned, [p0.leg(&o0), p1.leg(&o1)])
+                .expect_err("misaligned x buffer must fail");
+        assert!(matches!(err_x, GpuError::Encode(ref msg) if msg.contains("16-byte aligned")));
+
+        // 3. Undersized output span on leg 1.
+        let short_o1 = device.buffer(15 * 4).unwrap();
+        assert!(encode_q8_matmul_row_pair(
+            &enc_bad,
+            1,
+            64,
+            &x_ok,
+            [p0.leg(&o0), p1.leg(&short_o1)],
+        )
+        .is_err());
+
+        // 4. Non-64-aligned `in_features` (96) and `rows > 8` on `encode_q8_matmul_pair`.
+        assert!(
+            encode_q8_matmul_row_pair(&enc_bad, 1, 96, &x_ok, [p0.leg(&o0), p1.leg(&o1)]).is_err()
+        );
+        assert!(encode_q8_matmul_pair(&enc_bad, 9, 64, &x_ok, [p0.leg(&o0), p1.leg(&o1)]).is_err());
+        let _ = enc_bad.finish();
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    #[ignore = "hardware timing microbenchmark; run with --ignored --nocapture"]
+    fn bench_q8_multi_proj_decode_and_skinny() {
+        let device = Device::open(&[Q8_ROW_KERNEL]).expect("open Metal device");
+        assert!(device.supports_q8_multi_proj());
+        assert!(device.supports_q8_skinny_multi_proj());
+
+        let in_f = 2048usize;
+        let groups = in_f / Q8_GROUP;
+
+        let alloc_weight = |out_f: usize, seed: u8| -> (Buffer, Buffer, Buffer) {
+            let packed = vec![seed.wrapping_mul(17).wrapping_add(3); out_f * in_f];
+            let scales = vec![0x3Cu8; out_f * groups * 2];
+            let biases = vec![0u8; out_f * groups * 2];
+            (
+                device.buffer_from_bytes(&packed).unwrap(),
+                device.buffer_from_bytes(&scales).unwrap(),
+                device.buffer_from_bytes(&biases).unwrap(),
+            )
+        };
+
+        // Allocate cold-DRAM distinct weight sets (> 380 MB total across 30 GDN + 10 QSA + 40 MoE
+        // sibling projection groups, matching canonical 40-layer hybrid MoE geometry).
+        let gdn_outs = [8192usize, 4096, 32, 32];
+        let qsa_outs = [8192usize, 512, 512, 128];
+        let moe_outs = [128usize, 512, 512, 1];
+
+        let gdn_layers: Vec<[(Buffer, Buffer, Buffer); 4]> = (0..12usize)
+            .map(|l| std::array::from_fn(|i| alloc_weight(gdn_outs[i], (l * 4 + i) as u8)))
+            .collect();
+        let qsa_layers: Vec<[(Buffer, Buffer, Buffer); 4]> = (0..4usize)
+            .map(|l| std::array::from_fn(|i| alloc_weight(qsa_outs[i], (60 + l * 4 + i) as u8)))
+            .collect();
+        let moe_layers: Vec<[(Buffer, Buffer, Buffer); 4]> = (0..16usize)
+            .map(|l| std::array::from_fn(|i| alloc_weight(moe_outs[i], (90 + l * 4 + i) as u8)))
+            .collect();
+
+        for &rows in &[1usize, 4usize] {
+            let x = device.buffer(rows * in_f * 4).unwrap();
+            let gdn_o: [Buffer; 4] =
+                std::array::from_fn(|i| device.buffer(rows * gdn_outs[i] * 4).unwrap());
+            let qsa_o: [Buffer; 4] =
+                std::array::from_fn(|i| device.buffer(rows * qsa_outs[i] * 4).unwrap());
+            let moe_o: [Buffer; 4] =
+                std::array::from_fn(|i| device.buffer(rows * moe_outs[i] * 4).unwrap());
+
+            let run_step = |fused: bool| {
+                let enc = device.encode().unwrap();
+                // Scale 12 GDN + 4 QSA + 16 MoE ring entries across 30 GDN + 10 QSA + 40 MoE visits
+                // (= 320 separate dispatches vs 80 fused dispatches, ~680 MB weight streaming/step).
+                for visit in 0..30usize {
+                    let w = &gdn_layers[visit % gdn_layers.len()];
+                    if fused {
+                        let projs = std::array::from_fn(|i| Q8Projection {
+                            out_features: gdn_outs[i],
+                            packed: &w[i].0,
+                            scales: &w[i].1,
+                            biases: &w[i].2,
+                            out: &gdn_o[i],
+                        });
+                        encode_q8_matmul_quad(&enc, rows, in_f, &x, projs).unwrap();
+                    } else {
+                        for i in 0..4 {
+                            encode_q8_matmul(
+                                &enc,
+                                rows,
+                                gdn_outs[i],
+                                in_f,
+                                [&x, &w[i].0, &w[i].1, &w[i].2, &gdn_o[i]],
+                            )
+                            .unwrap();
+                        }
+                    }
+                }
+                for visit in 0..10usize {
+                    let w = &qsa_layers[visit % qsa_layers.len()];
+                    if fused {
+                        let projs = std::array::from_fn(|i| Q8Projection {
+                            out_features: qsa_outs[i],
+                            packed: &w[i].0,
+                            scales: &w[i].1,
+                            biases: &w[i].2,
+                            out: &qsa_o[i],
+                        });
+                        encode_q8_matmul_quad(&enc, rows, in_f, &x, projs).unwrap();
+                    } else {
+                        for i in 0..4 {
+                            encode_q8_matmul(
+                                &enc,
+                                rows,
+                                qsa_outs[i],
+                                in_f,
+                                [&x, &w[i].0, &w[i].1, &w[i].2, &qsa_o[i]],
+                            )
+                            .unwrap();
+                        }
+                    }
+                }
+                for visit in 0..40usize {
+                    let w = &moe_layers[visit % moe_layers.len()];
+                    if fused {
+                        let projs = std::array::from_fn(|i| Q8Projection {
+                            out_features: moe_outs[i],
+                            packed: &w[i].0,
+                            scales: &w[i].1,
+                            biases: &w[i].2,
+                            out: &moe_o[i],
+                        });
+                        encode_q8_matmul_quad(&enc, rows, in_f, &x, projs).unwrap();
+                    } else {
+                        for i in 0..4 {
+                            encode_q8_matmul(
+                                &enc,
+                                rows,
+                                moe_outs[i],
+                                in_f,
+                                [&x, &w[i].0, &w[i].1, &w[i].2, &moe_o[i]],
+                            )
+                            .unwrap();
+                        }
+                    }
+                }
+                enc.finish().unwrap();
+            };
+
+            // Continuous DVFS warmup (>= 24 command buffers).
+            for i in 0..24 {
+                run_step(i % 2 == 0);
+            }
+
+            let iters = 25usize;
+            let mut sep_ms = Vec::with_capacity(iters);
+            let mut fus_ms = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = std::time::Instant::now();
+                run_step(false);
+                sep_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+                let t1 = std::time::Instant::now();
+                run_step(true);
+                fus_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+            }
+            sep_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            fus_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let med_sep = sep_ms[iters / 2];
+            let med_fus = fus_ms[iters / 2];
+            let saved_ms = med_sep - med_fus;
+            let speedup = med_sep / med_fus;
+            println!(
+                "[bench_q8_multi_proj rows={rows}] separate(320 dispatches)={med_sep:.3} ms vs fused(80 dispatches)={med_fus:.3} ms | saved={saved_ms:.3} ms ({speedup:.3}x)"
+            );
+            assert!(
+                med_fus < med_sep,
+                "expected fused Q8 multi-projection to beat separate dispatches at rows={rows}: sep={med_sep:.3} ms vs fus={med_fus:.3} ms"
             );
         }
     }

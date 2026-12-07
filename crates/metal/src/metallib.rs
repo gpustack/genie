@@ -444,6 +444,10 @@ pub const ROW_KERNEL_FUNCTIONS: &[&str] = &[
     "q4_decode_pair_6144_add",
     "q4_decode_pair_fused3_5120",
     "q4_decode_pair_gdn4_5120",
+    "q4_decode_g64_f32",
+    "q4_decode_g64_add_f32",
+    "q4_decode_g64_fused3_f32",
+    "q4_decode_g64_gate_up_swiglu_f32",
     "q4_matmul_skinny_r1",
     "q4_matmul_skinny_r2",
     "q4_matmul_skinny_r1_n1",
@@ -468,16 +472,16 @@ pub const ROW_KERNEL_FUNCTIONS: &[&str] = &[
     "q4_matmul_skinny_f16_ab_splitk_r1",
     "q4_matmul_skinny_f16_ab_splitk_r2",
     "q4_matmul_skinny_ab_reduce",
-    "q4_decode_m2",
-    "q4_decode_m2_5120",
-    "q4_decode_m2_6144",
-    "q4_decode_m2_17408",
-    "q4_decode_m2_n1",
-    "q4_decode_m3",
-    "q4_decode_m3_5120",
-    "q4_decode_m3_6144",
-    "q4_decode_m3_17408",
-    "q4_decode_m3_n1",
+    "q4_decode_r2",
+    "q4_decode_r2_5120",
+    "q4_decode_r2_6144",
+    "q4_decode_r2_17408",
+    "q4_decode_r2_n1",
+    "q4_decode_r3",
+    "q4_decode_r3_5120",
+    "q4_decode_r3_6144",
+    "q4_decode_r3_17408",
+    "q4_decode_r3_n1",
 ];
 
 /// The file stem whose sidecar declares the half-operand matmul's family set.
@@ -523,7 +527,13 @@ pub const Q6_Q8_KERNEL_FUNCTIONS: &[&str] = &[
     "q6_matmul_mma",
     "q8_matmul",
     "q8_matmul_row",
+    "q8_matmul_row_pair",
+    "q8_matmul_row_triple",
+    "q8_matmul_row_quad",
     "q8_matmul_skinny",
+    "q8_matmul_skinny_pair",
+    "q8_matmul_skinny_triple",
+    "q8_matmul_skinny_quad",
     "q8_matmul_mma",
     "q8_matmul_skinny_f16_r1_n1_s4",
     "q8_matmul_skinny_f16_r1_n2_s4",
@@ -623,6 +633,7 @@ pub const MOE_GROUPED_KERNEL_FUNCTIONS: &[&str] = &[
     "moe_route_topk_f32",
     "moe_plan_indirect_gemv",
     "moe_route_topk_plan_indirect_gemv_f32",
+    "moe_route_topk_plan_indirect_gemv_r1_f32",
     "moe_hist_experts",
     "moe_scan_and_emit_buckets",
     "moe_scan_and_emit_buckets_4b",
@@ -630,6 +641,10 @@ pub const MOE_GROUPED_KERNEL_FUNCTIONS: &[&str] = &[
     "moe_f32_to_f16_sat",
     "moe_combine_topk_f32",
     "moe_combine_topk_bf16",
+    "moe_combine_topk_f32_add",
+    "moe_combine_topk_bf16_add",
+    "moe_combine_topk_f32_add_rmsnorm",
+    "moe_combine_topk_bf16_add_rmsnorm",
     "moe_combine_shortconv_batched_f32",
     "moe_combine_shortconv_batched_bf16",
     "moe_combine_shortconv_prefill_f32",
@@ -644,22 +659,22 @@ pub const MOE_GROUPED_KERNEL_FUNCTIONS: &[&str] = &[
     "moe_gemv_w2_q6",
     "moe_gemv_w13_situ_q8",
     "moe_gemv_w2_q8",
-    "moe_gemv_w13_situ_q4_m1",
-    "moe_gemv_w2_q4_m1",
-    "moe_gemv_w13_situ_q5_m1",
-    "moe_gemv_w2_q5_m1",
-    "moe_gemv_w13_situ_q6_m1",
-    "moe_gemv_w2_q6_m1",
-    "moe_gemv_w13_situ_q8_m1",
-    "moe_gemv_w2_q8_m1",
-    "moe_gemv_w13_situ_q4_m8",
-    "moe_gemv_w2_q4_m8",
-    "moe_gemv_w13_situ_q5_m8",
-    "moe_gemv_w2_q5_m8",
-    "moe_gemv_w13_situ_q6_m8",
-    "moe_gemv_w2_q6_m8",
-    "moe_gemv_w13_situ_q8_m8",
-    "moe_gemv_w2_q8_m8",
+    "moe_gemv_w13_situ_q4_r1",
+    "moe_gemv_w2_q4_r1",
+    "moe_gemv_w13_situ_q5_r1",
+    "moe_gemv_w2_q5_r1",
+    "moe_gemv_w13_situ_q6_r1",
+    "moe_gemv_w2_q6_r1",
+    "moe_gemv_w13_situ_q8_r1",
+    "moe_gemv_w2_q8_r1",
+    "moe_gemv_w13_situ_q4_r8",
+    "moe_gemv_w2_q4_r8",
+    "moe_gemv_w13_situ_q5_r8",
+    "moe_gemv_w2_q5_r8",
+    "moe_gemv_w13_situ_q6_r8",
+    "moe_gemv_w2_q6_r8",
+    "moe_gemv_w13_situ_q8_r8",
+    "moe_gemv_w2_q8_r8",
     "moe_gemv_w13_situ_bf16",
     "moe_gemv_w2_bf16",
     "moe_gemv_w13_situ_f32",
@@ -713,34 +728,41 @@ pub const MOE_GROUPED_KERNEL_FUNCTIONS: &[&str] = &[
 /// Zero-copy split gate/up and byte-addressed (`u8`) MoE kernels in `nn_moe_grouped.metal`.
 pub const MOE_SPLIT_GROUPED_KERNELS: &[&str] = &[
     "moe_gemv_split_gate_up_situ_q4",
-    "moe_gemv_split_gate_up_situ_q4_m1",
-    "moe_gemv_split_gate_up_situ_q4_m8",
+    "moe_gemv_split_gate_up_situ_q4_r1",
+    "moe_gemv_split_gate_up_situ_q4_r8",
     "moe_gemv_w2_u8_q4",
-    "moe_gemv_w2_u8_q4_m1",
-    "moe_gemv_w2_u8_q4_m8",
+    "moe_gemv_w2_u8_q4_r1",
+    "moe_gemv_w2_u8_q4_r8",
     "moe_gemv_split_gate_up_situ_q5",
-    "moe_gemv_split_gate_up_situ_q5_m1",
-    "moe_gemv_split_gate_up_situ_q5_m8",
+    "moe_gemv_split_gate_up_situ_q5_r1",
+    "moe_gemv_split_gate_up_situ_q5_r8",
     "moe_gemv_w2_u8_q5",
-    "moe_gemv_w2_u8_q5_m1",
-    "moe_gemv_w2_u8_q5_m8",
+    "moe_gemv_w2_u8_q5_r1",
+    "moe_gemv_w2_u8_q5_r8",
     "moe_gemv_split_gate_up_situ_q6",
-    "moe_gemv_split_gate_up_situ_q6_m1",
-    "moe_gemv_split_gate_up_situ_q6_m8",
+    "moe_gemv_split_gate_up_situ_q6_r1",
+    "moe_gemv_split_gate_up_situ_q6_r8",
     "moe_gemv_w2_u8_q6",
-    "moe_gemv_w2_u8_q6_m1",
-    "moe_gemv_w2_u8_q6_m8",
+    "moe_gemv_w2_u8_q6_r1",
+    "moe_gemv_w2_u8_q6_r8",
     "moe_gemv_split_gate_up_situ_q8",
-    "moe_gemv_split_gate_up_situ_q8_m1",
-    "moe_gemv_split_gate_up_situ_q8_m8",
+    "moe_gemv_split_gate_up_situ_q8_r1",
+    "moe_gemv_split_gate_up_situ_q8_r8",
     "moe_gemv_w2_u8_q8",
-    "moe_gemv_w2_u8_q8_m1",
-    "moe_gemv_w2_u8_q8_m8",
+    "moe_gemv_w2_u8_q8_r1",
+    "moe_gemv_w2_u8_q8_r8",
     "moe_gemv_split_gate_up_situ_q4_c2_r8",
     "moe_gemv_split_gate_up_situ_q4_c2_r16",
+    "moe_gemv_split_gate_up_situ_q4_p4_r1",
+    "moe_gemv_split_gate_up_situ_q4_p4_r8",
+    "moe_gemv_split_gate_up_situ_q4_p4_shared_r1",
+    "moe_gemv_split_gate_up_situ_q4_hw_p4_shared_r1",
     "moe_gemv_w2_u8_q4_hw2_bf16_r1",
     "moe_gemv_w2_u8_q4_hw2_bf16_r8",
     "moe_gemv_w2_u8_q4_hw2_bf16_r16",
+    "moe_gemv_w2_q4_qw_p4_bf16_r1",
+    "moe_gemv_w2_q4_qw_p4_bf16_r8",
+    "moe_gemv_w2_q4_qw_p4_shared_bf16_r1",
     "moe_gemv_split_gate_up_situ_bf16",
     "moe_gemv_split_gate_up_situ_f32",
     "moe_gemv_w2_u8_bf16",
@@ -846,6 +868,14 @@ pub const DSA_INDEXER_KERNEL_STEM: &str = "nn_dsa_indexer";
 
 /// The file stem whose sidecar declares the 4-stream iHC and Engram kernels.
 pub const IHC_ENGRAM_KERNEL_STEM: &str = "nn_ihc_engram";
+
+/// The file stem whose sidecar declares the grouped RMSNorm, gated
+/// hyper-connection, dilated Conv1d, and block-sparse GQA kernels.
+pub const GATED_HC_KERNEL_STEM: &str = "nn_gated_hc";
+
+/// The file stem whose sidecar declares the Apple10+ Metal 4 `matmul2d`
+/// block-sparse causal GQA kernels (`nn_block_sparse_tensor.metal`).
+pub const BLOCK_SPARSE_TENSOR_KERNEL_STEM: &str = "nn_block_sparse_tensor";
 
 /// The file stem whose sidecar declares the portable single-threadgroup GPU
 /// speculative draft tree selector (`nn_draft_select_tree.metal`).
@@ -1155,6 +1185,7 @@ mod tests {
             super::MLA_KERNEL_STEM,
             super::DSA_INDEXER_KERNEL_STEM,
             super::IHC_ENGRAM_KERNEL_STEM,
+            super::GATED_HC_KERNEL_STEM,
             super::DRAFT_SELECT_TREE_KERNEL_STEM,
         ] {
             for family in ["apple7", "apple8", "apple9", "apple10", "apple11", "mac2"] {
@@ -1223,5 +1254,109 @@ mod tests {
         assert!(super::parse_metallib_header(&[]).is_none());
         assert!(super::parse_metallib_header(b"MTLBshort").is_none());
         assert!(super::parse_metallib_header(b"NOPE0123456789ab").is_none());
+    }
+
+    /// Returns `true` when `name` contains a forbidden `_m1`..=`_m15` token
+    /// (`_m` followed by digits `1..=15` and then `_` or end-of-string).
+    ///
+    /// Row/token counts must use `_r<rows>` so they cannot be confused with
+    /// Apple Silicon chip generations (`M1`..`M5`); `_m<tile>` is reserved
+    /// strictly for matrix tile dimensions `>= 16`.
+    fn has_forbidden_small_m_token(name: &str) -> bool {
+        name.split('_').skip(1).any(|seg| {
+            seg.strip_prefix('m').is_some_and(|digits| {
+                !digits.is_empty()
+                    && digits.bytes().all(|b| b.is_ascii_digit())
+                    && digits.parse::<u32>().is_ok_and(|n| (1..=15).contains(&n))
+            })
+        })
+    }
+
+    #[test]
+    fn shipped_kernel_names_forbid_small_m_row_count_tokens() {
+        // Negative controls: the checker itself must reject `_m1..=_m15`.
+        for bad in ["foo_m1_f32", "q4_decode_m2", "moe_gemv_m8", "bar_m15"] {
+            assert!(
+                has_forbidden_small_m_token(bad),
+                "guardrail failed to reject forbidden small-m token in {bad:?}"
+            );
+        }
+        // Positive controls: `_r<rows>` and matrix tiles `_m<tile>=16..` are valid.
+        for good in [
+            "foo_r1_f32",
+            "q4_decode_r2",
+            "foo_m16",
+            "foo_m32",
+            "foo_m64",
+            "foo_m128",
+        ] {
+            assert!(
+                !has_forbidden_small_m_token(good),
+                "guardrail falsely rejected valid kernel name {good:?}"
+            );
+        }
+
+        let tables: &[(&str, &[&str])] = &[
+            ("TENSOR_KERNEL_FUNCTIONS", super::TENSOR_KERNEL_FUNCTIONS),
+            (
+                "SHIPPED_LINEAR_KERNEL_FUNCTIONS",
+                super::SHIPPED_LINEAR_KERNEL_FUNCTIONS,
+            ),
+            (
+                "HALF_MMA_KERNEL_FUNCTIONS",
+                super::HALF_MMA_KERNEL_FUNCTIONS,
+            ),
+            ("BF16_KERNEL_FUNCTIONS", super::BF16_KERNEL_FUNCTIONS),
+            (
+                "DFLASH_LINEAR_KERNEL_FUNCTIONS",
+                super::DFLASH_LINEAR_KERNEL_FUNCTIONS,
+            ),
+            (
+                "CORE_EMBED_KERNEL_FUNCTIONS",
+                super::CORE_EMBED_KERNEL_FUNCTIONS,
+            ),
+            ("ROW_KERNEL_FUNCTIONS", super::ROW_KERNEL_FUNCTIONS),
+            ("Q5_KERNEL_FUNCTIONS", super::Q5_KERNEL_FUNCTIONS),
+            ("Q6_Q8_KERNEL_FUNCTIONS", super::Q6_Q8_KERNEL_FUNCTIONS),
+            ("LOOP_OPS_KERNELS", super::LOOP_OPS_KERNELS),
+            (
+                "ATTN_RELPOS_PREFILL_KERNELS",
+                super::ATTN_RELPOS_PREFILL_KERNELS,
+            ),
+            (
+                "MOE_GROUPED_KERNEL_FUNCTIONS",
+                super::MOE_GROUPED_KERNEL_FUNCTIONS,
+            ),
+            (
+                "MOE_SPLIT_GROUPED_KERNELS",
+                super::MOE_SPLIT_GROUPED_KERNELS,
+            ),
+            ("FWHT32_KERNEL_FUNCTIONS", super::FWHT32_KERNEL_FUNCTIONS),
+            (
+                "GDN_TREE_KERNEL_FUNCTIONS",
+                super::GDN_TREE_KERNEL_FUNCTIONS,
+            ),
+            (
+                "TREE_ATTN_KERNEL_FUNCTIONS",
+                super::TREE_ATTN_KERNEL_FUNCTIONS,
+            ),
+            (
+                "DRAFT_SELECT_TREE_KERNEL_FUNCTIONS",
+                super::DRAFT_SELECT_TREE_KERNEL_FUNCTIONS,
+            ),
+            (
+                "RELPOS_ATTENTION_SPLIT_TREE_PACK_FUNCTIONS",
+                super::RELPOS_ATTENTION_SPLIT_TREE_PACK_FUNCTIONS,
+            ),
+        ];
+
+        for &(table_name, kernels) in tables {
+            for &kernel in kernels {
+                assert!(
+                    !has_forbidden_small_m_token(kernel),
+                    "shipped kernel {kernel:?} in {table_name} uses forbidden _m1.._m15 token; rename to _r<rows>"
+                );
+            }
+        }
     }
 }

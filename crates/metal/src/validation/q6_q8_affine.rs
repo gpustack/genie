@@ -11,7 +11,11 @@ use crate::metallib::Q6_Q8_KERNEL_FUNCTIONS;
 use crate::nn::{
     encode_embed_gather_bf16, encode_embed_gather_q6, encode_embed_gather_q8, encode_q6_matmul,
     encode_q6_matmul_mma, encode_q6_matmul_row, encode_q6_matmul_scalar, encode_q8_matmul,
-    encode_q8_matmul_mma, encode_q8_matmul_row, encode_q8_matmul_scalar, Buffer, Device, GpuError,
+    encode_q8_matmul_mma, encode_q8_matmul_pair, encode_q8_matmul_quad, encode_q8_matmul_row,
+    encode_q8_matmul_row_pair, encode_q8_matmul_row_quad, encode_q8_matmul_row_triple,
+    encode_q8_matmul_scalar, encode_q8_matmul_skinny_pair, encode_q8_matmul_skinny_quad,
+    encode_q8_matmul_skinny_triple, encode_q8_matmul_triple, Buffer, Device, GpuError,
+    Q8Projection,
 };
 
 /// Measured outcome of running the `q6_q8_affine` verification suite.
@@ -563,6 +567,239 @@ pub fn verify_q6_q8_affine(inject_perturbation: bool) -> Result<Q6Q8Verification
                 worst_abs = worst_abs.max(a);
                 worst_rel = worst_rel.max(r);
                 cases += 1;
+            }
+        }
+    }
+
+    // Multi-projection Q8 decode (`q8_matmul_row_{pair,triple,quad}`) and skinny
+    // (`q8_matmul_skinny_{pair,triple,quad}`) verification across narrow, wide,
+    // unaligned, and single-row (`out = 1`) heterogeneous leg shapes.
+    for &(in_features, outs) in &[
+        (64usize, [37usize, 1usize, 19usize, 8usize]),
+        (2048usize, [531usize, 259usize, 32usize, 1usize]),
+    ] {
+        let weights: Vec<CpuAffineWeight> = outs
+            .iter()
+            .enumerate()
+            .map(|(leg, &out_f)| {
+                CpuAffineWeight::generate(
+                    8,
+                    out_f,
+                    in_features,
+                    8100 + (in_features as u64) * 17 + leg as u64,
+                )
+            })
+            .collect();
+        let mut uploaded = Vec::with_capacity(4);
+        for w in &weights {
+            uploaded.push(
+                w.upload(&device)
+                    .map_err(|e| gpu_err("upload q8 multi-proj", e))?,
+            );
+        }
+
+        for &rows in &[1usize, 2, 4, 8] {
+            let x_vals = prng_f32(
+                rows * in_features,
+                8500 + (in_features as u64) * 31 + rows as u64,
+                1.0,
+            );
+            let x_buf = device
+                .buffer_from_bytes(&f32_bytes(&x_vals))
+                .map_err(|e| gpu_err("x_buf multi-proj", e))?;
+            let wants: Vec<Vec<f32>> = weights
+                .iter()
+                .map(|w| w.cpu_matmul_f64(&x_vals, rows))
+                .collect();
+
+            let alloc_outs = |count: usize| -> Result<Vec<Buffer>, String> {
+                let mut bufs = Vec::with_capacity(count);
+                for &out_f in &outs[..count] {
+                    bufs.push(
+                        device
+                            .buffer(rows * out_f * 4)
+                            .map_err(|e| gpu_err("out multi-proj", e))?,
+                    );
+                }
+                Ok(bufs)
+            };
+
+            let row2 = alloc_outs(2)?;
+            let row3 = alloc_outs(3)?;
+            let row4 = alloc_outs(4)?;
+            let disp2 = alloc_outs(2)?;
+            let disp3 = alloc_outs(3)?;
+            let disp4 = alloc_outs(4)?;
+            let skinny_sets = if rows >= 2 && device.supports_q8_skinny_multi_proj() {
+                Some((alloc_outs(2)?, alloc_outs(3)?, alloc_outs(4)?))
+            } else {
+                None
+            };
+
+            fn make_leg<'a>(
+                outs: &[usize; 4],
+                uploaded: &'a [(Buffer, Buffer, Buffer)],
+                leg: usize,
+                out: &'a Buffer,
+            ) -> Q8Projection<'a> {
+                Q8Projection {
+                    out_features: outs[leg],
+                    packed: &uploaded[leg].0,
+                    scales: &uploaded[leg].1,
+                    biases: &uploaded[leg].2,
+                    out,
+                }
+            }
+
+            let enc = device
+                .encode()
+                .map_err(|e| gpu_err("encode multi-proj", e))?;
+            encode_q8_matmul_row_pair(
+                &enc,
+                rows,
+                in_features,
+                &x_buf,
+                [
+                    make_leg(&outs, &uploaded, 0, &row2[0]),
+                    make_leg(&outs, &uploaded, 1, &row2[1]),
+                ],
+            )
+            .map_err(|e| gpu_err("encode_q8_matmul_row_pair", e))?;
+            encode_q8_matmul_row_triple(
+                &enc,
+                rows,
+                in_features,
+                &x_buf,
+                [
+                    make_leg(&outs, &uploaded, 0, &row3[0]),
+                    make_leg(&outs, &uploaded, 1, &row3[1]),
+                    make_leg(&outs, &uploaded, 2, &row3[2]),
+                ],
+            )
+            .map_err(|e| gpu_err("encode_q8_matmul_row_triple", e))?;
+            encode_q8_matmul_row_quad(
+                &enc,
+                rows,
+                in_features,
+                &x_buf,
+                [
+                    make_leg(&outs, &uploaded, 0, &row4[0]),
+                    make_leg(&outs, &uploaded, 1, &row4[1]),
+                    make_leg(&outs, &uploaded, 2, &row4[2]),
+                    make_leg(&outs, &uploaded, 3, &row4[3]),
+                ],
+            )
+            .map_err(|e| gpu_err("encode_q8_matmul_row_quad", e))?;
+
+            encode_q8_matmul_pair(
+                &enc,
+                rows,
+                in_features,
+                &x_buf,
+                [
+                    make_leg(&outs, &uploaded, 0, &disp2[0]),
+                    make_leg(&outs, &uploaded, 1, &disp2[1]),
+                ],
+            )
+            .map_err(|e| gpu_err("encode_q8_matmul_pair", e))?;
+            encode_q8_matmul_triple(
+                &enc,
+                rows,
+                in_features,
+                &x_buf,
+                [
+                    make_leg(&outs, &uploaded, 0, &disp3[0]),
+                    make_leg(&outs, &uploaded, 1, &disp3[1]),
+                    make_leg(&outs, &uploaded, 2, &disp3[2]),
+                ],
+            )
+            .map_err(|e| gpu_err("encode_q8_matmul_triple", e))?;
+            encode_q8_matmul_quad(
+                &enc,
+                rows,
+                in_features,
+                &x_buf,
+                [
+                    make_leg(&outs, &uploaded, 0, &disp4[0]),
+                    make_leg(&outs, &uploaded, 1, &disp4[1]),
+                    make_leg(&outs, &uploaded, 2, &disp4[2]),
+                    make_leg(&outs, &uploaded, 3, &disp4[3]),
+                ],
+            )
+            .map_err(|e| gpu_err("encode_q8_matmul_quad", e))?;
+
+            if let Some((ref sk2, ref sk3, ref sk4)) = skinny_sets {
+                encode_q8_matmul_skinny_pair(
+                    &enc,
+                    rows,
+                    in_features,
+                    &x_buf,
+                    [
+                        make_leg(&outs, &uploaded, 0, &sk2[0]),
+                        make_leg(&outs, &uploaded, 1, &sk2[1]),
+                    ],
+                )
+                .map_err(|e| gpu_err("encode_q8_matmul_skinny_pair", e))?;
+                encode_q8_matmul_skinny_triple(
+                    &enc,
+                    rows,
+                    in_features,
+                    &x_buf,
+                    [
+                        make_leg(&outs, &uploaded, 0, &sk3[0]),
+                        make_leg(&outs, &uploaded, 1, &sk3[1]),
+                        make_leg(&outs, &uploaded, 2, &sk3[2]),
+                    ],
+                )
+                .map_err(|e| gpu_err("encode_q8_matmul_skinny_triple", e))?;
+                encode_q8_matmul_skinny_quad(
+                    &enc,
+                    rows,
+                    in_features,
+                    &x_buf,
+                    [
+                        make_leg(&outs, &uploaded, 0, &sk4[0]),
+                        make_leg(&outs, &uploaded, 1, &sk4[1]),
+                        make_leg(&outs, &uploaded, 2, &sk4[2]),
+                        make_leg(&outs, &uploaded, 3, &sk4[3]),
+                    ],
+                )
+                .map_err(|e| gpu_err("encode_q8_matmul_skinny_quad", e))?;
+            }
+            enc.finish()
+                .map_err(|e| gpu_err("finish q8 multi-proj", e))?;
+
+            let mut groups_to_check: Vec<(&str, Vec<Buffer>, f32, f32)> = vec![
+                ("q8_matmul_row_pair", row2, 1.0e-4, 1.0e-4),
+                ("q8_matmul_row_triple", row3, 1.0e-4, 1.0e-4),
+                ("q8_matmul_row_quad", row4, 1.0e-4, 1.0e-4),
+                ("q8_matmul_pair", disp2, TOLERANCE_ABS, TOLERANCE_REL),
+                ("q8_matmul_triple", disp3, TOLERANCE_ABS, TOLERANCE_REL),
+                ("q8_matmul_quad", disp4, TOLERANCE_ABS, TOLERANCE_REL),
+            ];
+            if let Some((sk2, sk3, sk4)) = skinny_sets {
+                groups_to_check.push(("q8_matmul_skinny_pair", sk2, TOLERANCE_ABS, TOLERANCE_REL));
+                groups_to_check.push((
+                    "q8_matmul_skinny_triple",
+                    sk3,
+                    TOLERANCE_ABS,
+                    TOLERANCE_REL,
+                ));
+                groups_to_check.push(("q8_matmul_skinny_quad", sk4, TOLERANCE_ABS, TOLERANCE_REL));
+            }
+
+            for (prefix, bufs, tol_a, tol_r) in groups_to_check {
+                for (leg, buf) in bufs.into_iter().enumerate() {
+                    let label = format!(
+                        "{prefix}[leg={leg}](r={rows},o={},i={in_features})",
+                        outs[leg]
+                    );
+                    let mut got = buf.read_f32().map_err(|e| gpu_err(&label, e))?;
+                    let (a, r) = check_parity(&label, &wants[leg], &mut got, tol_a, tol_r, false)?;
+                    worst_abs = worst_abs.max(a);
+                    worst_rel = worst_rel.max(r);
+                    cases += 1;
+                }
             }
         }
     }

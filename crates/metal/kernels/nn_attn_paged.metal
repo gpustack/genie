@@ -4428,3 +4428,497 @@ template [[host_name("attention_multirow_paged_batch_tree_ds1_int8")]] kernel At
 template [[host_name("attention_multirow_paged_batch_tree_ds2_fp32")]] kernel AttnMultirowPagedBatchTreeFn attention_multirow_paged_batch_tree<KV_FMT_FP32, 2u>;
 template [[host_name("attention_multirow_paged_batch_tree_ds2_bf16")]] kernel AttnMultirowPagedBatchTreeFn attention_multirow_paged_batch_tree<KV_FMT_BF16, 2u>;
 template [[host_name("attention_multirow_paged_batch_tree_ds2_int8")]] kernel AttnMultirowPagedBatchTreeFn attention_multirow_paged_batch_tree<KV_FMT_INT8, 2u>;
+
+// ---------------------------------------------------------------------------
+// Batched multi-lane single-token paged causal decode attention.
+//
+// Dispatched as `(qheads, num_lanes, 32)` so all active decode lanes share one
+// launch per layer and reuse the `PagedBatchLaneDesc` buffer already populated
+// for `rope_qkv_paged_batch_tree`. Uses 4-token per-page unrolled vectorized
+// online softmax for `head_dim == 128` and `head_dim == 256`.
+// ---------------------------------------------------------------------------
+struct PagedBatchDecodeAttnParams {
+    ulong slot_bytes;
+    uint k_offset;
+    uint k_scale_offset;
+    uint v_offset;
+    uint v_scale_offset;
+    uint page_size;
+    uint page_table_stride;
+    uint num_lanes;
+    uint qheads;
+    uint kheads;
+    uint head_dim;
+    float scale;
+    uint has_gate;
+    uint _pad1;
+    uint _pad2;
+};
+
+// Fused Q/gate split + Q RoPE + paged K RoPE/write + paged V write across
+// `num_lanes` in one launch (computing `cos/sin` once per rotary pair).
+template <uint FMT>
+kernel void rope_qgate_kv_paged_batch(device const float* qg_in [[buffer(0)]],
+                                      device float* q_out [[buffer(1)]],
+                                      device float* gate_out [[buffer(2)]],
+                                      device const float* k_in [[buffer(3)]],
+                                      device const float* v_in [[buffer(4)]],
+                                      device uchar* pool [[buffer(5)]],
+                                      device const uint* page_tables [[buffer(6)]],
+                                      device const PagedBatchLaneDesc* lanes [[buffer(7)]],
+                                      constant PagedBatchQkvWriteParams& p [[buffer(8)]],
+                                      uint2 group [[threadgroup_position_in_grid]],
+                                      uint lane [[thread_index_in_simdgroup]]) {
+    const uint lane_idx = group.x / p.max_rows;
+    const uint t = group.x % p.max_rows;
+    const uint y = group.y;
+    if (lane_idx >= p.num_lanes) {
+        return;
+    }
+    const PagedBatchLaneDesc desc = lanes[lane_idx];
+    if (t >= desc.rows) {
+        return;
+    }
+    const uint global_row = desc.row_offset + t;
+    const uint rot_half = p.rotary_dim / 2u;
+
+    if (y < p.qheads) {
+        const ulong base_out = (ulong(global_row) * ulong(p.qheads) + ulong(y)) * ulong(p.head_dim);
+        device const float* src_q = qg_in + base_out * 2ul;
+        device const float* src_g = src_q + ulong(p.head_dim);
+        device float* dst_q = q_out + base_out;
+        device float* dst_g = gate_out + base_out;
+        const float pos = float(desc.rotary_angle + desc.depths[t]);
+
+        if (p.head_dim == 128u) {
+            reinterpret_cast<device float4*>(dst_g)[lane] =
+                reinterpret_cast<device const float4*>(src_g)[lane];
+        } else {
+            for (uint col = lane; col < p.head_dim; col += PAGED_LANES) {
+                dst_g[col] = src_g[col];
+            }
+        }
+
+        for (uint i = lane; i < rot_half; i += PAGED_LANES) {
+            const float freq = pos * pow(p.theta_base, -2.0f * float(i) / float(p.rotary_dim));
+            const float c = cos(freq);
+            const float s = sin(freq);
+            const float q0 = src_q[i];
+            const float q1 = src_q[i + rot_half];
+            dst_q[i] = fma(q0, c, -q1 * s);
+            dst_q[i + rot_half] = fma(q0, s, q1 * c);
+        }
+        for (uint col = p.rotary_dim + lane; col < p.head_dim; col += PAGED_LANES) {
+            dst_q[col] = src_q[col];
+        }
+        return;
+    }
+
+    device const uint* page_table = page_tables + ulong(lane_idx) * ulong(p.page_table_stride);
+    const uint abs_pos = desc.token_base + t;
+    const uint phys = page_table[abs_pos / p.page_size];
+    const uint in_page = abs_pos % p.page_size;
+
+    if (y < p.qheads + p.kheads) {
+        const uint h = y - p.qheads;
+        device const float* src = k_in + (ulong(global_row) * ulong(p.kheads) + ulong(h)) * ulong(p.head_dim);
+        const float pos = float(desc.rotary_angle + desc.depths[t]);
+        float vals[PAGED_MAX_PER_LANE];
+        float local_amax = 0.0f;
+        if (p.head_dim == 128u && p.rotary_dim == 128u) {
+            const float f0 = pos * pow(p.theta_base, -2.0f * float(lane) / 128.0f);
+            const float c0 = cos(f0);
+            const float s0 = sin(f0);
+            const float a0 = src[lane];
+            const float b0 = src[lane + 64u];
+            vals[0] = fma(a0, c0, -b0 * s0);
+            vals[2] = fma(a0, s0, b0 * c0);
+
+            const float f1 = pos * pow(p.theta_base, -2.0f * float(lane + 32u) / 128.0f);
+            const float c1 = cos(f1);
+            const float s1 = sin(f1);
+            const float a1 = src[lane + 32u];
+            const float b1 = src[lane + 96u];
+            vals[1] = fma(a1, c1, -b1 * s1);
+            vals[3] = fma(a1, s1, b1 * c1);
+            local_amax = max(max(fabs(vals[0]), fabs(vals[1])), max(fabs(vals[2]), fabs(vals[3])));
+        } else {
+            for (uint idx = 0u; idx < PAGED_MAX_PER_LANE; ++idx) {
+                const uint col = lane + idx * PAGED_LANES;
+                float out_val = 0.0f;
+                if (col < p.head_dim) {
+                    if (col < rot_half) {
+                        const float freq = pos * pow(p.theta_base, -2.0f * float(col) / float(p.rotary_dim));
+                        out_val = src[col] * cos(freq) - src[col + rot_half] * sin(freq);
+                    } else if (col < p.rotary_dim) {
+                        const uint pair = col - rot_half;
+                        const float freq = pos * pow(p.theta_base, -2.0f * float(pair) / float(p.rotary_dim));
+                        out_val = src[pair] * sin(freq) + src[col] * cos(freq);
+                    } else {
+                        out_val = src[col];
+                    }
+                    local_amax = max(local_amax, fabs(out_val));
+                }
+                vals[idx] = out_val;
+            }
+        }
+        kv_store_row<FMT>(
+            pool, p.slot_bytes, phys, p.k_offset, p.k_scale_offset,
+            in_page, p.kheads, p.head_dim, h, lane, vals, local_amax);
+        return;
+    }
+
+    const uint h = y - p.qheads - p.kheads;
+    if (h >= p.kheads) {
+        return;
+    }
+    device const float* src = v_in + (ulong(global_row) * ulong(p.kheads) + ulong(h)) * ulong(p.head_dim);
+    float vals[PAGED_MAX_PER_LANE];
+    float local_amax = 0.0f;
+    for (uint idx = 0u; idx < PAGED_MAX_PER_LANE; ++idx) {
+        const uint col = lane + idx * PAGED_LANES;
+        float out_val = 0.0f;
+        if (col < p.head_dim) {
+            out_val = src[col];
+            local_amax = max(local_amax, fabs(out_val));
+        }
+        vals[idx] = out_val;
+    }
+    kv_store_row<FMT>(
+        pool, p.slot_bytes, phys, p.v_offset, p.v_scale_offset,
+        in_page, p.kheads, p.head_dim, h, lane, vals, local_amax);
+}
+
+template <uint FMT>
+kernel void attention_paged_batch_decode(device const float* q [[buffer(0)]],
+                                         device const uchar* pool [[buffer(1)]],
+                                         device const uint* page_tables [[buffer(2)]],
+                                         device float* out [[buffer(3)]],
+                                         device const PagedBatchLaneDesc* lanes [[buffer(4)]],
+                                         constant PagedBatchDecodeAttnParams& p [[buffer(5)]],
+                                         device const float* gate [[buffer(6)]],
+                                         uint2 group [[threadgroup_position_in_grid]],
+                                         uint lane [[thread_index_in_simdgroup]]) {
+    const uint h = group.x;
+    const uint lane_idx = group.y;
+    if (h >= p.qheads || lane_idx >= p.num_lanes) {
+        return;
+    }
+    const PagedBatchLaneDesc desc = lanes[lane_idx];
+    if (desc.rows != 1u) {
+        return;
+    }
+    const uint repeat = p.qheads / p.kheads;
+    const uint kvh = h / repeat;
+    const uint visible = desc.token_base + 1u;
+    const ulong hbytes = kv_head_bytes<FMT>(p.head_dim);
+
+    const ulong q_off = (ulong(desc.row_offset) * ulong(p.qheads) + ulong(h)) * ulong(p.head_dim);
+    device const float* qrow = q + q_off;
+    device float* orow = out + q_off;
+    device const uint* page_table = page_tables + ulong(lane_idx) * ulong(p.page_table_stride);
+
+    const bool aligned_io =
+        ((reinterpret_cast<ulong>(qrow) | reinterpret_cast<ulong>(orow)) & 15ul) == 0ul;
+
+    if (aligned_io && p.head_dim == 128u && visible > 0u) {
+        const float4 q0 = reinterpret_cast<device const float4*>(qrow)[lane];
+        float4 acc0 = float4(0.0f);
+        float running = -INFINITY;
+        float denominator = 0.0f;
+
+        const ulong stride = ulong(p.kheads) * hbytes;
+        const ulong head_byte_off = ulong(kvh) * hbytes;
+        const uint total_pages = (visible + p.page_size - 1u) / p.page_size;
+
+        for (uint page_idx = 0u; page_idx < total_pages; ++page_idx) {
+            const uint page_base = page_idx * p.page_size;
+            const uint page_end = min(p.page_size, visible - page_base);
+            const ulong slot_base = ulong(page_table[page_idx]) * p.slot_bytes;
+            ulong kb0 = slot_base + ulong(p.k_offset) + head_byte_off;
+            ulong vb0 = slot_base + ulong(p.v_offset) + head_byte_off;
+            uint in_page = 0u;
+
+            for (; in_page + 4u <= page_end; in_page += 4u) {
+                const float ks0 = kv_load_scale_slot<FMT>(pool, slot_base, p.k_scale_offset, in_page + 0u, p.kheads, kvh);
+                const float ks1 = kv_load_scale_slot<FMT>(pool, slot_base, p.k_scale_offset, in_page + 1u, p.kheads, kvh);
+                const float ks2 = kv_load_scale_slot<FMT>(pool, slot_base, p.k_scale_offset, in_page + 2u, p.kheads, kvh);
+                const float ks3 = kv_load_scale_slot<FMT>(pool, slot_base, p.k_scale_offset, in_page + 3u, p.kheads, kvh);
+
+                const float4 k0 = kv_load_float4<FMT>(pool, kb0,                ks0, lane);
+                const float4 k1 = kv_load_float4<FMT>(pool, kb0 + stride,       ks1, lane);
+                const float4 k2 = kv_load_float4<FMT>(pool, kb0 + 2ul * stride, ks2, lane);
+                const float4 k3 = kv_load_float4<FMT>(pool, kb0 + 3ul * stride, ks3, lane);
+
+                const float4 p0 = q0 * k0;
+                const float4 p1 = q0 * k1;
+                const float4 p2 = q0 * k2;
+                const float4 p3 = q0 * k3;
+
+                float4 dots = float4(
+                    (p0.x + p0.y) + (p0.z + p0.w),
+                    (p1.x + p1.y) + (p1.z + p1.w),
+                    (p2.x + p2.y) + (p2.z + p2.w),
+                    (p3.x + p3.y) + (p3.z + p3.w));
+                dots += simd_shuffle_xor(dots, ushort(1));
+                dots += simd_shuffle_xor(dots, ushort(2));
+                dots += simd_shuffle_xor(dots, ushort(4));
+                dots += simd_shuffle_xor(dots, ushort(8));
+                dots += simd_shuffle_xor(dots, ushort(16));
+                dots *= p.scale;
+
+                const float vs0 = kv_load_scale_slot<FMT>(pool, slot_base, p.v_scale_offset, in_page + 0u, p.kheads, kvh);
+                const float vs1 = kv_load_scale_slot<FMT>(pool, slot_base, p.v_scale_offset, in_page + 1u, p.kheads, kvh);
+                const float vs2 = kv_load_scale_slot<FMT>(pool, slot_base, p.v_scale_offset, in_page + 2u, p.kheads, kvh);
+                const float vs3 = kv_load_scale_slot<FMT>(pool, slot_base, p.v_scale_offset, in_page + 3u, p.kheads, kvh);
+
+                const float4 v0 = kv_load_float4<FMT>(pool, vb0,                vs0, lane);
+                const float4 v1 = kv_load_float4<FMT>(pool, vb0 + stride,       vs1, lane);
+                const float4 v2 = kv_load_float4<FMT>(pool, vb0 + 2ul * stride, vs2, lane);
+                const float4 v3 = kv_load_float4<FMT>(pool, vb0 + 3ul * stride, vs3, lane);
+
+                const float block_max = max(max(dots.x, dots.y), max(dots.z, dots.w));
+                const float new_max = max(running, block_max);
+                const float rescale = (running > -INFINITY) ? exp(running - new_max) : 0.0f;
+                const float4 w = exp(dots - float4(new_max));
+                denominator = fma(denominator, rescale, (w.x + w.y) + (w.z + w.w));
+                const float4 vsum = fma(
+                    float4(w.x), v0,
+                    fma(float4(w.y), v1, fma(float4(w.z), v2, float4(w.w) * v3))
+                );
+                acc0 = fma(acc0, float4(rescale), vsum);
+                running = new_max;
+
+                kb0 += 4ul * stride;
+                vb0 += 4ul * stride;
+            }
+
+            for (; in_page < page_end; ++in_page) {
+                const float ks = kv_load_scale_slot<FMT>(pool, slot_base, p.k_scale_offset, in_page, p.kheads, kvh);
+                const float vs = kv_load_scale_slot<FMT>(pool, slot_base, p.v_scale_offset, in_page, p.kheads, kvh);
+                const float4 k0 = kv_load_float4<FMT>(pool, kb0, ks, lane);
+                const float4 v0 = kv_load_float4<FMT>(pool, vb0, vs, lane);
+                const float4 prod = q0 * k0;
+                const float score = simd_sum((prod.x + prod.y) + (prod.z + prod.w)) * p.scale;
+                float weight;
+                if (score > running) {
+                    const float factor = (running > -INFINITY) ? exp(running - score) : 0.0f;
+                    running = score;
+                    denominator = fma(denominator, factor, 1.0f);
+                    acc0 *= factor;
+                    weight = 1.0f;
+                } else {
+                    weight = exp(score - running);
+                    denominator += weight;
+                }
+                acc0 = fma(float4(weight), v0, acc0);
+                kb0 += stride;
+                vb0 += stride;
+            }
+        }
+
+        const float inverse = denominator > 0.0f ? 1.0f / denominator : 0.0f;
+        float4 res = acc0 * inverse;
+        if (p.has_gate != 0u) {
+            const float4 g0 = reinterpret_cast<device const float4*>(gate + q_off)[lane];
+            res *= float4(1.0f) / (float4(1.0f) + exp(-g0));
+        }
+        reinterpret_cast<device float4*>(orow)[lane] = res;
+        return;
+    }
+
+    if (aligned_io && p.head_dim == 256u && visible > 0u) {
+        const device float4* qvec = reinterpret_cast<const device float4*>(qrow);
+        const float4 q0 = qvec[lane * 2u + 0u];
+        const float4 q1 = qvec[lane * 2u + 1u];
+        float4 acc0 = float4(0.0f);
+        float4 acc1 = float4(0.0f);
+        float running = -INFINITY;
+        float denominator = 0.0f;
+
+        const ulong stride = ulong(p.kheads) * hbytes;
+        const ulong head_byte_off = ulong(kvh) * hbytes;
+        const uint total_pages = (visible + p.page_size - 1u) / p.page_size;
+
+        for (uint page_idx = 0u; page_idx < total_pages; ++page_idx) {
+            const uint page_base = page_idx * p.page_size;
+            const uint page_end = min(p.page_size, visible - page_base);
+            const ulong slot_base = ulong(page_table[page_idx]) * p.slot_bytes;
+            ulong kb0 = slot_base + ulong(p.k_offset) + head_byte_off;
+            ulong vb0 = slot_base + ulong(p.v_offset) + head_byte_off;
+            uint in_page = 0u;
+
+            for (; in_page + 4u <= page_end; in_page += 4u) {
+                const float ks0 = kv_load_scale_slot<FMT>(pool, slot_base, p.k_scale_offset, in_page + 0u, p.kheads, kvh);
+                const float ks1 = kv_load_scale_slot<FMT>(pool, slot_base, p.k_scale_offset, in_page + 1u, p.kheads, kvh);
+                const float ks2 = kv_load_scale_slot<FMT>(pool, slot_base, p.k_scale_offset, in_page + 2u, p.kheads, kvh);
+                const float ks3 = kv_load_scale_slot<FMT>(pool, slot_base, p.k_scale_offset, in_page + 3u, p.kheads, kvh);
+
+                float4 k0_0, k0_1, k1_0, k1_1, k2_0, k2_1, k3_0, k3_1;
+                kv_load_float8<FMT>(pool, kb0,                ks0, lane, k0_0, k0_1);
+                kv_load_float8<FMT>(pool, kb0 + stride,       ks1, lane, k1_0, k1_1);
+                kv_load_float8<FMT>(pool, kb0 + 2ul * stride, ks2, lane, k2_0, k2_1);
+                kv_load_float8<FMT>(pool, kb0 + 3ul * stride, ks3, lane, k3_0, k3_1);
+
+                const float4 p0 = fma(q0, k0_0, q1 * k0_1);
+                const float4 p1 = fma(q0, k1_0, q1 * k1_1);
+                const float4 p2 = fma(q0, k2_0, q1 * k2_1);
+                const float4 p3 = fma(q0, k3_0, q1 * k3_1);
+
+                float4 dots = float4(
+                    (p0.x + p0.y) + (p0.z + p0.w),
+                    (p1.x + p1.y) + (p1.z + p1.w),
+                    (p2.x + p2.y) + (p2.z + p2.w),
+                    (p3.x + p3.y) + (p3.z + p3.w));
+                dots += simd_shuffle_xor(dots, ushort(1));
+                dots += simd_shuffle_xor(dots, ushort(2));
+                dots += simd_shuffle_xor(dots, ushort(4));
+                dots += simd_shuffle_xor(dots, ushort(8));
+                dots += simd_shuffle_xor(dots, ushort(16));
+                dots *= p.scale;
+
+                const float vs0 = kv_load_scale_slot<FMT>(pool, slot_base, p.v_scale_offset, in_page + 0u, p.kheads, kvh);
+                const float vs1 = kv_load_scale_slot<FMT>(pool, slot_base, p.v_scale_offset, in_page + 1u, p.kheads, kvh);
+                const float vs2 = kv_load_scale_slot<FMT>(pool, slot_base, p.v_scale_offset, in_page + 2u, p.kheads, kvh);
+                const float vs3 = kv_load_scale_slot<FMT>(pool, slot_base, p.v_scale_offset, in_page + 3u, p.kheads, kvh);
+
+                float4 v0_0, v0_1, v1_0, v1_1, v2_0, v2_1, v3_0, v3_1;
+                kv_load_float8<FMT>(pool, vb0,                vs0, lane, v0_0, v0_1);
+                kv_load_float8<FMT>(pool, vb0 + stride,       vs1, lane, v1_0, v1_1);
+                kv_load_float8<FMT>(pool, vb0 + 2ul * stride, vs2, lane, v2_0, v2_1);
+                kv_load_float8<FMT>(pool, vb0 + 3ul * stride, vs3, lane, v3_0, v3_1);
+
+                const float block_max = max(max(dots.x, dots.y), max(dots.z, dots.w));
+                const float new_max = max(running, block_max);
+                const float rescale = (running > -INFINITY) ? exp(running - new_max) : 0.0f;
+                const float4 w = exp(dots - float4(new_max));
+                denominator = fma(denominator, rescale, (w.x + w.y) + (w.z + w.w));
+                acc0 = fma(acc0, float4(rescale),
+                    fma(float4(w.x), v0_0, fma(float4(w.y), v1_0, fma(float4(w.z), v2_0, float4(w.w) * v3_0))));
+                acc1 = fma(acc1, float4(rescale),
+                    fma(float4(w.x), v0_1, fma(float4(w.y), v1_1, fma(float4(w.z), v2_1, float4(w.w) * v3_1))));
+                running = new_max;
+
+                kb0 += 4ul * stride;
+                vb0 += 4ul * stride;
+            }
+
+            for (; in_page < page_end; ++in_page) {
+                const float ks = kv_load_scale_slot<FMT>(pool, slot_base, p.k_scale_offset, in_page, p.kheads, kvh);
+                const float vs = kv_load_scale_slot<FMT>(pool, slot_base, p.v_scale_offset, in_page, p.kheads, kvh);
+                float4 k0, k1, v0, v1;
+                kv_load_float8<FMT>(pool, kb0, ks, lane, k0, k1);
+                kv_load_float8<FMT>(pool, vb0, vs, lane, v0, v1);
+                const float4 prod = fma(q0, k0, q1 * k1);
+                const float score = simd_sum((prod.x + prod.y) + (prod.z + prod.w)) * p.scale;
+                float weight;
+                if (score > running) {
+                    const float factor = (running > -INFINITY) ? exp(running - score) : 0.0f;
+                    running = score;
+                    denominator = fma(denominator, factor, 1.0f);
+                    acc0 *= factor;
+                    acc1 *= factor;
+                    weight = 1.0f;
+                } else {
+                    weight = exp(score - running);
+                    denominator += weight;
+                }
+                acc0 = fma(float4(weight), v0, acc0);
+                acc1 = fma(float4(weight), v1, acc1);
+                kb0 += stride;
+                vb0 += stride;
+            }
+        }
+
+        const float inverse = denominator > 0.0f ? 1.0f / denominator : 0.0f;
+        float4 r0 = acc0 * inverse;
+        float4 r1 = acc1 * inverse;
+        if (p.has_gate != 0u) {
+            const device float4* gvec = reinterpret_cast<device const float4*>(gate + q_off);
+            const float4 g0 = gvec[lane * 2u + 0u];
+            const float4 g1 = gvec[lane * 2u + 1u];
+            r0 *= float4(1.0f) / (float4(1.0f) + exp(-g0));
+            r1 *= float4(1.0f) / (float4(1.0f) + exp(-g1));
+        }
+        device float4* ovec = reinterpret_cast<device float4*>(orow);
+        ovec[lane * 2u + 0u] = r0;
+        ovec[lane * 2u + 1u] = r1;
+        return;
+    }
+
+    // Generic fallback for any other `head_dim`.
+    float qv[PAGED_MAX_PER_LANE];
+    float acc[PAGED_MAX_PER_LANE];
+    for (uint idx = 0u; idx < PAGED_MAX_PER_LANE; ++idx) {
+        const uint col = lane + idx * PAGED_LANES;
+        qv[idx] = (col < p.head_dim) ? qrow[col] : 0.0f;
+        acc[idx] = 0.0f;
+    }
+    float running = -INFINITY;
+    float denominator = 0.0f;
+    for (uint j = 0u; j < visible; ++j) {
+        const uint phys = page_table[j / p.page_size];
+        const uint in_page = j % p.page_size;
+        const ulong row_elem = ulong(in_page * p.kheads + kvh) * hbytes;
+        const ulong kbyte = ulong(phys) * p.slot_bytes + ulong(p.k_offset) + row_elem;
+        const ulong vbyte = ulong(phys) * p.slot_bytes + ulong(p.v_offset) + row_elem;
+        const float kscale = kv_load_scale<FMT>(pool, p.slot_bytes, phys, p.k_scale_offset, in_page, p.kheads, kvh);
+        const float vscale = kv_load_scale<FMT>(pool, p.slot_bytes, phys, p.v_scale_offset, in_page, p.kheads, kvh);
+        float partial = 0.0f;
+        for (uint idx = 0u; idx < PAGED_MAX_PER_LANE; ++idx) {
+            const uint col = lane + idx * PAGED_LANES;
+            if (col < p.head_dim) {
+                partial = fma(qv[idx], kv_load_elem<FMT>(pool, kbyte, kscale, col), partial);
+            }
+        }
+        const float score = simd_sum(partial) * p.scale;
+        float weight;
+        if (score > running) {
+            const float factor = (running > -INFINITY) ? exp(running - score) : 0.0f;
+            running = score;
+            denominator = fma(denominator, factor, 1.0f);
+            for (uint idx = 0u; idx < PAGED_MAX_PER_LANE; ++idx) {
+                acc[idx] *= factor;
+            }
+            weight = 1.0f;
+        } else {
+            weight = exp(score - running);
+            denominator += weight;
+        }
+        for (uint idx = 0u; idx < PAGED_MAX_PER_LANE; ++idx) {
+            const uint col = lane + idx * PAGED_LANES;
+            if (col < p.head_dim) {
+                acc[idx] = fma(weight, kv_load_elem<FMT>(pool, vbyte, vscale, col), acc[idx]);
+            }
+        }
+    }
+    const float inverse = denominator > 0.0f ? 1.0f / denominator : 0.0f;
+    for (uint idx = 0u; idx < PAGED_MAX_PER_LANE; ++idx) {
+        const uint col = lane + idx * PAGED_LANES;
+        if (col < p.head_dim) {
+            float v = acc[idx] * inverse;
+            if (p.has_gate != 0u) {
+                v *= 1.0f / (1.0f + exp(-gate[q_off + ulong(col)]));
+            }
+            orow[col] = v;
+        }
+    }
+}
+
+using RopeQgateKvPagedBatchFn = void(device const float*, device float*, device float*,
+                                     device const float*, device const float*,
+                                     device uchar*, device const uint*,
+                                     device const PagedBatchLaneDesc*,
+                                     constant PagedBatchQkvWriteParams&, uint2, uint);
+using AttnPagedBatchDecodeFn = void(device const float*, device const uchar*, device const uint*,
+                                    device float*, device const PagedBatchLaneDesc*,
+                                    constant PagedBatchDecodeAttnParams&, device const float*,
+                                    uint2, uint);
+
+template [[host_name("rope_qgate_kv_paged_batch_fp32")]] kernel RopeQgateKvPagedBatchFn rope_qgate_kv_paged_batch<KV_FMT_FP32>;
+template [[host_name("rope_qgate_kv_paged_batch_bf16")]] kernel RopeQgateKvPagedBatchFn rope_qgate_kv_paged_batch<KV_FMT_BF16>;
+template [[host_name("rope_qgate_kv_paged_batch_int8")]] kernel RopeQgateKvPagedBatchFn rope_qgate_kv_paged_batch<KV_FMT_INT8>;
+
+template [[host_name("attention_paged_batch_decode_fp32")]] kernel AttnPagedBatchDecodeFn attention_paged_batch_decode<KV_FMT_FP32>;
+template [[host_name("attention_paged_batch_decode_bf16")]] kernel AttnPagedBatchDecodeFn attention_paged_batch_decode<KV_FMT_BF16>;
+template [[host_name("attention_paged_batch_decode_int8")]] kernel AttnPagedBatchDecodeFn attention_paged_batch_decode<KV_FMT_INT8>;

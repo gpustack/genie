@@ -1867,7 +1867,7 @@ kernel void q4_decode_pair_gdn4_5120(
 // Apple8 (matching `q4_decode_pair` + `4*(M-1)` accumulator floats).
 
 template <uint M, uint R_SG, uint K_CONST>
-inline void q4_decode_m_impl(device const float* x,
+inline void q4_decode_r_impl(device const float* x,
                              device const uint* packed,
                              device const ushort* scales,
                              device const ushort* biases,
@@ -1876,10 +1876,10 @@ inline void q4_decode_m_impl(device const float* x,
                              uint group,
                              uint simd,
                              uint lane) {
-    static_assert(M == 2u || M == 3u, "q4_decode_m supports M = 2 or M = 3");
-    static_assert(R_SG == 1u || R_SG == 4u, "q4_decode_m supports 1 or 4 rows per simdgroup");
+    static_assert(M == 2u || M == 3u, "q4_decode_r supports M = 2 or M = 3");
+    static_assert(R_SG == 1u || R_SG == 4u, "q4_decode_r supports 1 or 4 rows per simdgroup");
     static_assert(K_CONST == 0u || (K_CONST % 1024u) == 0u,
-                  "specialized q4_decode_m requires K multiple of 1024");
+                  "specialized q4_decode_r requires K multiple of 1024");
 
     const uint rows = dims.x;
     const uint out_features = dims.y;
@@ -2029,7 +2029,7 @@ inline void q4_decode_m_impl(device const float* x,
     }
 }
 
-#define Q4_DECODE_M_ENTRY(NAME, M, R_SG, K_CONST) \
+#define Q4_DECODE_R_ENTRY(NAME, M, R_SG, K_CONST) \
 kernel void NAME( \
     device const float* x [[buffer(0)]], \
     device const uint* packed [[buffer(1)]], \
@@ -2040,20 +2040,20 @@ kernel void NAME( \
     uint group [[threadgroup_position_in_grid]], \
     uint simd [[simdgroup_index_in_threadgroup]], \
     uint lane [[thread_index_in_simdgroup]]) { \
-    q4_decode_m_impl<M, R_SG, K_CONST>(x, packed, scales, biases, out, dims, group, simd, lane); \
+    q4_decode_r_impl<M, R_SG, K_CONST>(x, packed, scales, biases, out, dims, group, simd, lane); \
 }
 
-Q4_DECODE_M_ENTRY(q4_decode_m2, 2u, 4u, 0u)
-Q4_DECODE_M_ENTRY(q4_decode_m2_5120, 2u, 4u, 5120u)
-Q4_DECODE_M_ENTRY(q4_decode_m2_6144, 2u, 4u, 6144u)
-Q4_DECODE_M_ENTRY(q4_decode_m2_17408, 2u, 4u, 17408u)
-Q4_DECODE_M_ENTRY(q4_decode_m2_n1, 2u, 1u, 0u)
+Q4_DECODE_R_ENTRY(q4_decode_r2, 2u, 4u, 0u)
+Q4_DECODE_R_ENTRY(q4_decode_r2_5120, 2u, 4u, 5120u)
+Q4_DECODE_R_ENTRY(q4_decode_r2_6144, 2u, 4u, 6144u)
+Q4_DECODE_R_ENTRY(q4_decode_r2_17408, 2u, 4u, 17408u)
+Q4_DECODE_R_ENTRY(q4_decode_r2_n1, 2u, 1u, 0u)
 
-Q4_DECODE_M_ENTRY(q4_decode_m3, 3u, 4u, 0u)
-Q4_DECODE_M_ENTRY(q4_decode_m3_5120, 3u, 4u, 5120u)
-Q4_DECODE_M_ENTRY(q4_decode_m3_6144, 3u, 4u, 6144u)
-Q4_DECODE_M_ENTRY(q4_decode_m3_17408, 3u, 4u, 17408u)
-Q4_DECODE_M_ENTRY(q4_decode_m3_n1, 3u, 1u, 0u)
+Q4_DECODE_R_ENTRY(q4_decode_r3, 3u, 4u, 0u)
+Q4_DECODE_R_ENTRY(q4_decode_r3_5120, 3u, 4u, 5120u)
+Q4_DECODE_R_ENTRY(q4_decode_r3_6144, 3u, 4u, 6144u)
+Q4_DECODE_R_ENTRY(q4_decode_r3_17408, 3u, 4u, 17408u)
+Q4_DECODE_R_ENTRY(q4_decode_r3_n1, 3u, 1u, 0u)
 
 // ---------------------------------------------------------------------------
 // Apple8 small-M half-operand simdgroup-matrix Q4 projections (`M = 2..=16`)
@@ -3091,5 +3091,415 @@ kernel void q4_matmul_skinny_ab_reduce(device const float* partials [[buffer(0)]
         out0[ulong(row) * ulong(N0) + ulong(c)] = acc;
     } else {
         out1[ulong(row) * ulong(N1) + ulong(c - N0)] = acc;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shape-generic contiguous factored single-token Q4G64 decode (`in_features % 64 == 0`).
+//
+// Each simdgroup evaluates 4 contiguous output rows, sharing `x` loads and
+// `sum_x` across all 4 rows with zero threadgroup barriers in the K loop:
+// - 1024-column steps use 16B coalesced `uint4` weight loads (32 weights/lane)
+// - 512-column remainder uses 8B coalesced `uint2` weight loads (16 weights/lane)
+// - 64-column tail uses 4B coalesced `uint` weight loads (8 weights/lane)
+// ---------------------------------------------------------------------------
+inline float4 q4_decode_g64_4row_sum(device const float* x,
+                                     device const uint* packed,
+                                     device const ushort* scales,
+                                     device const ushort* biases,
+                                     uint first_row,
+                                     uint out_features,
+                                     uint in_features,
+                                     uint lane) {
+    const ulong packed_stride = ulong(in_features >> 3u);
+    const ulong group_stride = ulong(in_features >> 6u);
+    const uint steps1024 = in_features >> 10u;
+    const bool full_quad = (first_row + 4u) <= out_features;
+
+    float4 total = float4(0.0f);
+
+    if (full_quad) {
+        device const uint* p0 = packed + ulong(first_row) * packed_stride;
+        device const ushort* s0 = scales + ulong(first_row) * group_stride;
+        device const ushort* b0 = biases + ulong(first_row) * group_stride;
+
+        for (uint step = 0u; step < steps1024; ++step) {
+            const ulong w_off = ulong(step) * 128ul + ulong(4u * lane);
+            const ulong g_off = ulong(step) * 16ul + ulong(lane >> 1u);
+            const uint4 w0 = *reinterpret_cast<device const uint4*>(p0 + 0ul * packed_stride + w_off);
+            const uint4 w1 = *reinterpret_cast<device const uint4*>(p0 + 1ul * packed_stride + w_off);
+            const uint4 w2 = *reinterpret_cast<device const uint4*>(p0 + 2ul * packed_stride + w_off);
+            const uint4 w3 = *reinterpret_cast<device const uint4*>(p0 + 3ul * packed_stride + w_off);
+            const float sc0 = q4_row_bf16_to_f32(s0[0ul * group_stride + g_off]);
+            const float sc1 = q4_row_bf16_to_f32(s0[1ul * group_stride + g_off]);
+            const float sc2 = q4_row_bf16_to_f32(s0[2ul * group_stride + g_off]);
+            const float sc3 = q4_row_bf16_to_f32(s0[3ul * group_stride + g_off]);
+            const float bi0 = q4_row_bf16_to_f32(b0[0ul * group_stride + g_off]);
+            const float bi1 = q4_row_bf16_to_f32(b0[1ul * group_stride + g_off]);
+            const float bi2 = q4_row_bf16_to_f32(b0[2ul * group_stride + g_off]);
+            const float bi3 = q4_row_bf16_to_f32(b0[3ul * group_stride + g_off]);
+
+            device const float* x_ptr = x + ulong(step) * 1024ul + ulong(32u * lane);
+            float4 dot = float4(0.0f);
+            float4 sum_x4 = float4(0.0f);
+            #pragma unroll
+            for (uint w = 0u; w < 4u; ++w) {
+                const float4 a0 = *reinterpret_cast<device const float4*>(x_ptr + 8u * w);
+                const float4 a1 = *reinterpret_cast<device const float4*>(x_ptr + 8u * w + 4u);
+                sum_x4 += a0 + a1;
+                dot.x = q4_decode_pair_dot8(w0[w], a0, a1, dot.x);
+                dot.y = q4_decode_pair_dot8(w1[w], a0, a1, dot.y);
+                dot.z = q4_decode_pair_dot8(w2[w], a0, a1, dot.z);
+                dot.w = q4_decode_pair_dot8(w3[w], a0, a1, dot.w);
+            }
+            const float sum_x = (sum_x4.x + sum_x4.y) + (sum_x4.z + sum_x4.w);
+            total.x = fma(dot.x, sc0, fma(sum_x, bi0, total.x));
+            total.y = fma(dot.y, sc1, fma(sum_x, bi1, total.y));
+            total.z = fma(dot.z, sc2, fma(sum_x, bi2, total.z));
+            total.w = fma(dot.w, sc3, fma(sum_x, bi3, total.w));
+        }
+
+        uint k_off = steps1024 * 1024u;
+        uint rem_k = in_features - k_off;
+        if (rem_k >= 512u) {
+            const ulong w_off = ulong(k_off >> 3u) + ulong(2u * lane);
+            const ulong g_off = ulong(k_off >> 6u) + ulong(lane >> 2u);
+            const uint2 w0 = *reinterpret_cast<device const uint2*>(p0 + 0ul * packed_stride + w_off);
+            const uint2 w1 = *reinterpret_cast<device const uint2*>(p0 + 1ul * packed_stride + w_off);
+            const uint2 w2 = *reinterpret_cast<device const uint2*>(p0 + 2ul * packed_stride + w_off);
+            const uint2 w3 = *reinterpret_cast<device const uint2*>(p0 + 3ul * packed_stride + w_off);
+            const float sc0 = q4_row_bf16_to_f32(s0[0ul * group_stride + g_off]);
+            const float sc1 = q4_row_bf16_to_f32(s0[1ul * group_stride + g_off]);
+            const float sc2 = q4_row_bf16_to_f32(s0[2ul * group_stride + g_off]);
+            const float sc3 = q4_row_bf16_to_f32(s0[3ul * group_stride + g_off]);
+            const float bi0 = q4_row_bf16_to_f32(b0[0ul * group_stride + g_off]);
+            const float bi1 = q4_row_bf16_to_f32(b0[1ul * group_stride + g_off]);
+            const float bi2 = q4_row_bf16_to_f32(b0[2ul * group_stride + g_off]);
+            const float bi3 = q4_row_bf16_to_f32(b0[3ul * group_stride + g_off]);
+
+            device const float* x_ptr = x + ulong(k_off) + ulong(16u * lane);
+            float4 dot = float4(0.0f);
+            float4 sum_x4 = float4(0.0f);
+            #pragma unroll
+            for (uint w = 0u; w < 2u; ++w) {
+                const float4 a0 = *reinterpret_cast<device const float4*>(x_ptr + 8u * w);
+                const float4 a1 = *reinterpret_cast<device const float4*>(x_ptr + 8u * w + 4u);
+                sum_x4 += a0 + a1;
+                dot.x = q4_decode_pair_dot8(w0[w], a0, a1, dot.x);
+                dot.y = q4_decode_pair_dot8(w1[w], a0, a1, dot.y);
+                dot.z = q4_decode_pair_dot8(w2[w], a0, a1, dot.z);
+                dot.w = q4_decode_pair_dot8(w3[w], a0, a1, dot.w);
+            }
+            const float sum_x = (sum_x4.x + sum_x4.y) + (sum_x4.z + sum_x4.w);
+            total.x = fma(dot.x, sc0, fma(sum_x, bi0, total.x));
+            total.y = fma(dot.y, sc1, fma(sum_x, bi1, total.y));
+            total.z = fma(dot.z, sc2, fma(sum_x, bi2, total.z));
+            total.w = fma(dot.w, sc3, fma(sum_x, bi3, total.w));
+            k_off += 512u;
+            rem_k -= 512u;
+        }
+
+        if (rem_k > 0u) {
+            const uint chunks8 = rem_k >> 3u;
+            for (uint c8 = lane; c8 < chunks8; c8 += 32u) {
+                const ulong w_off = ulong(k_off >> 3u) + ulong(c8);
+                const ulong g_off = ulong(k_off >> 6u) + ulong(c8 >> 3u);
+                device const float* x_ptr = x + ulong(k_off) + ulong(c8 * 8u);
+                const float4 a0 = *reinterpret_cast<device const float4*>(x_ptr);
+                const float4 a1 = *reinterpret_cast<device const float4*>(x_ptr + 4u);
+                const float4 sx4 = a0 + a1;
+                const float sum_x = (sx4.x + sx4.y) + (sx4.z + sx4.w);
+                total.x = fma(
+                    q4_decode_pair_dot8(p0[0ul * packed_stride + w_off], a0, a1, 0.0f),
+                    q4_row_bf16_to_f32(s0[0ul * group_stride + g_off]),
+                    fma(sum_x, q4_row_bf16_to_f32(b0[0ul * group_stride + g_off]), total.x)
+                );
+                total.y = fma(
+                    q4_decode_pair_dot8(p0[1ul * packed_stride + w_off], a0, a1, 0.0f),
+                    q4_row_bf16_to_f32(s0[1ul * group_stride + g_off]),
+                    fma(sum_x, q4_row_bf16_to_f32(b0[1ul * group_stride + g_off]), total.y)
+                );
+                total.z = fma(
+                    q4_decode_pair_dot8(p0[2ul * packed_stride + w_off], a0, a1, 0.0f),
+                    q4_row_bf16_to_f32(s0[2ul * group_stride + g_off]),
+                    fma(sum_x, q4_row_bf16_to_f32(b0[2ul * group_stride + g_off]), total.z)
+                );
+                total.w = fma(
+                    q4_decode_pair_dot8(p0[3ul * packed_stride + w_off], a0, a1, 0.0f),
+                    q4_row_bf16_to_f32(s0[3ul * group_stride + g_off]),
+                    fma(sum_x, q4_row_bf16_to_f32(b0[3ul * group_stride + g_off]), total.w)
+                );
+            }
+        }
+        return simd_sum(total);
+    }
+
+    // Tail rows (< 4 remaining rows).
+    const uint chunks8 = in_features >> 3u;
+    for (uint c8 = lane; c8 < chunks8; c8 += 32u) {
+        const ulong w_off = ulong(c8);
+        const ulong g_off = ulong(c8 >> 3u);
+        device const float* x_ptr = x + ulong(c8 * 8u);
+        const float4 a0 = *reinterpret_cast<device const float4*>(x_ptr);
+        const float4 a1 = *reinterpret_cast<device const float4*>(x_ptr + 4u);
+        const float4 sx4 = a0 + a1;
+        const float sum_x = (sx4.x + sx4.y) + (sx4.z + sx4.w);
+        #pragma unroll
+        for (uint r = 0u; r < 4u; ++r) {
+            const uint n = first_row + r;
+            if (n < out_features) {
+                const uint word = packed[ulong(n) * packed_stride + w_off];
+                const float sc = q4_row_bf16_to_f32(scales[ulong(n) * group_stride + g_off]);
+                const float bi = q4_row_bf16_to_f32(biases[ulong(n) * group_stride + g_off]);
+                total[r] = fma(q4_decode_pair_dot8(word, a0, a1, 0.0f), sc, fma(sum_x, bi, total[r]));
+            }
+        }
+    }
+    return simd_sum(total);
+}
+
+template <bool ADD_RESIDUAL>
+inline void q4_decode_g64_store(device const float* x,
+                                device const uint* packed,
+                                device const ushort* scales,
+                                device const ushort* biases,
+                                device float* out,
+                                uint out_features,
+                                uint in_features,
+                                uint first_row,
+                                uint lane) {
+    if (first_row >= out_features) {
+        return;
+    }
+    const float4 sums = q4_decode_g64_4row_sum(
+        x, packed, scales, biases, first_row, out_features, in_features, lane
+    );
+    if (lane < 4u && (first_row + lane) < out_features) {
+        if constexpr (ADD_RESIDUAL) {
+            out[first_row + lane] = out[first_row + lane] + sums[lane];
+        } else {
+            out[first_row + lane] = sums[lane];
+        }
+    }
+}
+
+kernel void q4_decode_g64_f32(device const float* x [[buffer(0)]],
+                              device const uint* packed [[buffer(1)]],
+                              device const ushort* scales [[buffer(2)]],
+                              device const ushort* biases [[buffer(3)]],
+                              device float* out [[buffer(4)]],
+                              constant uint3& dims [[buffer(5)]],
+                              uint group [[threadgroup_position_in_grid]],
+                              uint simd [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    if (dims.x != 1u || dims.z == 0u || (dims.z & 63u) != 0u) {
+        return;
+    }
+    const uint first_row = group * 8u + simd * 4u;
+    q4_decode_g64_store<false>(x, packed, scales, biases, out, dims.y, dims.z, first_row, lane);
+}
+
+kernel void q4_decode_g64_add_f32(device const float* x [[buffer(0)]],
+                                  device const uint* packed [[buffer(1)]],
+                                  device const ushort* scales [[buffer(2)]],
+                                  device const ushort* biases [[buffer(3)]],
+                                  device float* residual [[buffer(4)]],
+                                  constant uint3& dims [[buffer(5)]],
+                                  uint group [[threadgroup_position_in_grid]],
+                                  uint simd [[simdgroup_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    if (dims.x != 1u || dims.z == 0u || (dims.z & 63u) != 0u) {
+        return;
+    }
+    const uint first_row = group * 8u + simd * 4u;
+    q4_decode_g64_store<true>(x, packed, scales, biases, residual, dims.y, dims.z, first_row, lane);
+}
+
+kernel void q4_decode_g64_fused3_f32(device const float* x [[buffer(0)]],
+                                     device const uint* p0 [[buffer(1)]],
+                                     device const ushort* s0 [[buffer(2)]],
+                                     device const ushort* b0 [[buffer(3)]],
+                                     device float* o0 [[buffer(4)]],
+                                     device const uint* p1 [[buffer(5)]],
+                                     device const ushort* s1 [[buffer(6)]],
+                                     device const ushort* b1 [[buffer(7)]],
+                                     device float* o1 [[buffer(8)]],
+                                     device const uint* p2 [[buffer(9)]],
+                                     device const ushort* s2 [[buffer(10)]],
+                                     device const ushort* b2 [[buffer(11)]],
+                                     device float* o2 [[buffer(12)]],
+                                     constant uint4& dims [[buffer(13)]], // (out0, out1, out2, in_features)
+                                     constant uint2& groups [[buffer(14)]], // (g0, g0 + g1)
+                                     uint group [[threadgroup_position_in_grid]],
+                                     uint simd [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+    if (dims.w == 0u || (dims.w & 63u) != 0u) {
+        return;
+    }
+    device const uint* packed;
+    device const ushort* scales;
+    device const ushort* biases;
+    device float* out;
+    uint out_features;
+    uint local_group;
+    if (group < groups.x) {
+        packed = p0; scales = s0; biases = b0; out = o0;
+        out_features = dims.x; local_group = group;
+    } else if (group < groups.y) {
+        packed = p1; scales = s1; biases = b1; out = o1;
+        out_features = dims.y; local_group = group - groups.x;
+    } else {
+        packed = p2; scales = s2; biases = b2; out = o2;
+        out_features = dims.z; local_group = group - groups.y;
+    }
+    const uint first_row = local_group * 8u + simd * 4u;
+    q4_decode_g64_store<false>(x, packed, scales, biases, out, out_features, dims.w, first_row, lane);
+}
+
+kernel void q4_decode_g64_gate_up_swiglu_f32(device const float* x [[buffer(0)]],
+                                             device const uint* gp [[buffer(1)]],
+                                             device const ushort* gs [[buffer(2)]],
+                                             device const ushort* gb [[buffer(3)]],
+                                             device const uint* up [[buffer(4)]],
+                                             device const ushort* us [[buffer(5)]],
+                                             device const ushort* ub [[buffer(6)]],
+                                             device float* act [[buffer(7)]],
+                                             constant uint3& dims [[buffer(8)]], // (1, intermediate, in_features)
+                                             uint group [[threadgroup_position_in_grid]],
+                                             uint lane [[thread_index_in_simdgroup]]) {
+    // 1 simdgroup (32 threads) evaluates 2 output rows of both `gate` and `up`
+    // (4 rows total), sharing `x` loads and `sum_x` with zero threadgroup SRAM
+    // and zero barriers while doubling TG occupancy on narrow intermediates.
+    const uint row0 = group * 2u;
+    const uint intermediate = dims.y;
+    const uint in_features = dims.z;
+    if (dims.x != 1u || in_features == 0u || (in_features & 63u) != 0u || row0 >= intermediate) {
+        return;
+    }
+    const bool has_row1 = (row0 + 1u) < intermediate;
+    const uint row1 = has_row1 ? (row0 + 1u) : row0;
+    const ulong packed_stride = ulong(in_features >> 3u);
+    const ulong group_stride = ulong(in_features >> 6u);
+
+    device const uint* gp0 = gp + ulong(row0) * packed_stride;
+    device const ushort* gs0 = gs + ulong(row0) * group_stride;
+    device const ushort* gb0 = gb + ulong(row0) * group_stride;
+    device const uint* up0 = up + ulong(row0) * packed_stride;
+    device const ushort* us0 = us + ulong(row0) * group_stride;
+    device const ushort* ub0 = ub + ulong(row0) * group_stride;
+
+    device const uint* gp1 = gp + ulong(row1) * packed_stride;
+    device const ushort* gs1 = gs + ulong(row1) * group_stride;
+    device const ushort* gb1 = gb + ulong(row1) * group_stride;
+    device const uint* up1 = up + ulong(row1) * packed_stride;
+    device const ushort* us1 = us + ulong(row1) * group_stride;
+    device const ushort* ub1 = ub + ulong(row1) * group_stride;
+
+    const uint steps1024 = in_features >> 10u;
+    float4 total = float4(0.0f);
+
+    for (uint step = 0u; step < steps1024; ++step) {
+        const ulong w_off = ulong(step) * 128ul + ulong(4u * lane);
+        const ulong g_off = ulong(step) * 16ul + ulong(lane >> 1u);
+        const uint4 gw0 = *reinterpret_cast<device const uint4*>(gp0 + w_off);
+        const uint4 uw0 = *reinterpret_cast<device const uint4*>(up0 + w_off);
+        const uint4 gw1 = *reinterpret_cast<device const uint4*>(gp1 + w_off);
+        const uint4 uw1 = *reinterpret_cast<device const uint4*>(up1 + w_off);
+        const float sc_g0 = q4_row_bf16_to_f32(gs0[g_off]);
+        const float bi_g0 = q4_row_bf16_to_f32(gb0[g_off]);
+        const float sc_u0 = q4_row_bf16_to_f32(us0[g_off]);
+        const float bi_u0 = q4_row_bf16_to_f32(ub0[g_off]);
+        const float sc_g1 = q4_row_bf16_to_f32(gs1[g_off]);
+        const float bi_g1 = q4_row_bf16_to_f32(gb1[g_off]);
+        const float sc_u1 = q4_row_bf16_to_f32(us1[g_off]);
+        const float bi_u1 = q4_row_bf16_to_f32(ub1[g_off]);
+
+        device const float* x_ptr = x + ulong(step) * 1024ul + ulong(32u * lane);
+        float4 dot = float4(0.0f);
+        float4 sum_x4 = float4(0.0f);
+        #pragma unroll
+        for (uint w = 0u; w < 4u; ++w) {
+            const float4 a0 = *reinterpret_cast<device const float4*>(x_ptr + 8u * w);
+            const float4 a1 = *reinterpret_cast<device const float4*>(x_ptr + 8u * w + 4u);
+            sum_x4 += a0 + a1;
+            dot.x = q4_decode_pair_dot8(gw0[w], a0, a1, dot.x);
+            dot.y = q4_decode_pair_dot8(uw0[w], a0, a1, dot.y);
+            dot.z = q4_decode_pair_dot8(gw1[w], a0, a1, dot.z);
+            dot.w = q4_decode_pair_dot8(uw1[w], a0, a1, dot.w);
+        }
+        const float sum_x = (sum_x4.x + sum_x4.y) + (sum_x4.z + sum_x4.w);
+        total.x = fma(dot.x, sc_g0, fma(sum_x, bi_g0, total.x));
+        total.y = fma(dot.y, sc_u0, fma(sum_x, bi_u0, total.y));
+        total.z = fma(dot.z, sc_g1, fma(sum_x, bi_g1, total.z));
+        total.w = fma(dot.w, sc_u1, fma(sum_x, bi_u1, total.w));
+    }
+
+    uint k_off = steps1024 * 1024u;
+    uint rem_k = in_features - k_off;
+    if (rem_k >= 512u) {
+        const ulong w_off = ulong(k_off >> 3u) + ulong(2u * lane);
+        const ulong g_off = ulong(k_off >> 6u) + ulong(lane >> 2u);
+        const uint2 gw0 = *reinterpret_cast<device const uint2*>(gp0 + w_off);
+        const uint2 uw0 = *reinterpret_cast<device const uint2*>(up0 + w_off);
+        const uint2 gw1 = *reinterpret_cast<device const uint2*>(gp1 + w_off);
+        const uint2 uw1 = *reinterpret_cast<device const uint2*>(up1 + w_off);
+        const float sc_g0 = q4_row_bf16_to_f32(gs0[g_off]);
+        const float bi_g0 = q4_row_bf16_to_f32(gb0[g_off]);
+        const float sc_u0 = q4_row_bf16_to_f32(us0[g_off]);
+        const float bi_u0 = q4_row_bf16_to_f32(ub0[g_off]);
+        const float sc_g1 = q4_row_bf16_to_f32(gs1[g_off]);
+        const float bi_g1 = q4_row_bf16_to_f32(gb1[g_off]);
+        const float sc_u1 = q4_row_bf16_to_f32(us1[g_off]);
+        const float bi_u1 = q4_row_bf16_to_f32(ub1[g_off]);
+
+        device const float* x_ptr = x + ulong(k_off) + ulong(16u * lane);
+        float4 dot = float4(0.0f);
+        float4 sum_x4 = float4(0.0f);
+        #pragma unroll
+        for (uint w = 0u; w < 2u; ++w) {
+            const float4 a0 = *reinterpret_cast<device const float4*>(x_ptr + 8u * w);
+            const float4 a1 = *reinterpret_cast<device const float4*>(x_ptr + 8u * w + 4u);
+            sum_x4 += a0 + a1;
+            dot.x = q4_decode_pair_dot8(gw0[w], a0, a1, dot.x);
+            dot.y = q4_decode_pair_dot8(uw0[w], a0, a1, dot.y);
+            dot.z = q4_decode_pair_dot8(gw1[w], a0, a1, dot.z);
+            dot.w = q4_decode_pair_dot8(uw1[w], a0, a1, dot.w);
+        }
+        const float sum_x = (sum_x4.x + sum_x4.y) + (sum_x4.z + sum_x4.w);
+        total.x = fma(dot.x, sc_g0, fma(sum_x, bi_g0, total.x));
+        total.y = fma(dot.y, sc_u0, fma(sum_x, bi_u0, total.y));
+        total.z = fma(dot.z, sc_g1, fma(sum_x, bi_g1, total.z));
+        total.w = fma(dot.w, sc_u1, fma(sum_x, bi_u1, total.w));
+        k_off += 512u;
+        rem_k -= 512u;
+    }
+
+    if (rem_k > 0u) {
+        const uint chunks8 = rem_k >> 3u;
+        for (uint c8 = lane; c8 < chunks8; c8 += 32u) {
+            const ulong w_off = ulong(k_off >> 3u) + ulong(c8);
+            const ulong g_off = ulong(k_off >> 6u) + ulong(c8 >> 3u);
+            device const float* x_ptr = x + ulong(k_off) + ulong(c8 * 8u);
+            const float4 a0 = *reinterpret_cast<device const float4*>(x_ptr);
+            const float4 a1 = *reinterpret_cast<device const float4*>(x_ptr + 4u);
+            const float4 sx4 = a0 + a1;
+            const float sum_x = (sx4.x + sx4.y) + (sx4.z + sx4.w);
+            total.x = fma(q4_decode_pair_dot8(gp0[w_off], a0, a1, 0.0f), q4_row_bf16_to_f32(gs0[g_off]),
+                          fma(sum_x, q4_row_bf16_to_f32(gb0[g_off]), total.x));
+            total.y = fma(q4_decode_pair_dot8(up0[w_off], a0, a1, 0.0f), q4_row_bf16_to_f32(us0[g_off]),
+                          fma(sum_x, q4_row_bf16_to_f32(ub0[g_off]), total.y));
+            total.z = fma(q4_decode_pair_dot8(gp1[w_off], a0, a1, 0.0f), q4_row_bf16_to_f32(gs1[g_off]),
+                          fma(sum_x, q4_row_bf16_to_f32(gb1[g_off]), total.z));
+            total.w = fma(q4_decode_pair_dot8(up1[w_off], a0, a1, 0.0f), q4_row_bf16_to_f32(us1[g_off]),
+                          fma(sum_x, q4_row_bf16_to_f32(ub1[g_off]), total.w));
+        }
+    }
+
+    const float4 sums = simd_sum(total);
+    if (lane == 0u) {
+        act[row0] = (sums.x / (1.0f + exp(-sums.x))) * sums.y;
+        if (has_row1) {
+            act[row1] = (sums.z / (1.0f + exp(-sums.z))) * sums.w;
+        }
     }
 }

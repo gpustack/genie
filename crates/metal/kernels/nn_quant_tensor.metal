@@ -2286,7 +2286,8 @@ kernel void gdn_norm_gate_to_i8_g64(device const float* delta_out [[buffer(0)]],
     const ulong base = ulong(row) * ulong(cols) + ulong(head * 128u);
     const uint off = uint(lane) * 4u;
     const bool delta_bf16 = (z_bf16_cfg.x & 0x80000000u) != 0u;
-    const uint z_col_off = z_bf16_cfg.x & 0x7fffffffu;
+    const bool sigmoid_gate = (z_bf16_cfg.x & 0x40000000u) != 0u;
+    const uint z_col_off = z_bf16_cfg.x & 0x3fffffffu;
     const float4 d4 = delta_bf16
         ? as_type<float4>(uint4(*reinterpret_cast<device const ushort4*>(
               reinterpret_cast<device const ushort*>(delta_out) + base + off)) << 16u)
@@ -2303,8 +2304,10 @@ kernel void gdn_norm_gate_to_i8_g64(device const float* delta_out [[buffer(0)]],
     const float4 w4 = *reinterpret_cast<device const float4*>(norm_weight + off);
     const float sq = fma(d4.x, d4.x, fma(d4.y, d4.y, fma(d4.z, d4.z, d4.w * d4.w)));
     const float inv_rms = rsqrt(simd_sum(sq) * (1.0f / 128.0f) + eps);
-    const float4 silu_z = z4 / (1.0f + fast::exp(-z4));
-    const float4 out4 = (d4 * inv_rms) * w4 * silu_z;
+    const float4 gate_z = sigmoid_gate
+        ? (1.0f / (1.0f + fast::exp(-z4)))
+        : (z4 / (1.0f + fast::exp(-z4)));
+    const float4 out4 = (d4 * inv_rms) * w4 * gate_z;
     const uint g = head * 2u + uint(lane >> 4u);
     mxu_quantize_g64_sub16(out4, row, cols, storage_rows, g, lane & 15u, codes, scales);
 }
@@ -3465,6 +3468,139 @@ kernel void q4_matmul_w4a8_mxu_gate_up_swiglu_i8_m16_sk4(
 /// Supports both `ScaleBias` (`(flags & 2u) == 0u`) and `ZeroPoint` (`(flags & 2u) != 0u`).
 /// Dispatched as `(ceil_div(out_features, 32), rows, 256)`.
 template <uint EPI>
+kernel void q4_gemv_mxu_hw_g64_impl(device const float* x [[buffer(0)]],
+                                    device const uint4* w_packed [[buffer(1)]],
+                                    device const uint* w_meta [[buffer(2)]],
+                                    device void* out_raw [[buffer(3)]],
+                                    device const uint* out_signs [[buffer(4)]],
+                                    device const ushort* out_bias [[buffer(5)]],
+                                    constant uint4& dims [[buffer(6)]], // (rows, out_features, in_features, out_stride)
+                                    constant uint4& opts [[buffer(7)]], // (k_groups_total, flags, col_blk_off, 0)
+                                    device const uint* in_signs [[buffer(8)]],
+                                    uint2 tgpig [[threadgroup_position_in_grid]],
+                                    ushort sg [[simdgroup_index_in_threadgroup]],
+                                    ushort lane [[thread_index_in_simdgroup]]) {
+    (void)out_signs;
+    (void)in_signs;
+    const uint rows = dims.x;
+    const uint out_features = dims.y;
+    const uint in_features = dims.z;
+    const uint out_stride = (dims.w != 0u) ? dims.w : out_features;
+    const uint k_groups = in_features >> 6u;
+    const uint k_groups_total = (opts.x != 0u) ? opts.x : k_groups;
+    const uint flags = opts.y;
+    const bool zero_point = (flags & 2u) != 0u;
+
+    const uint n_block = opts.z + (tgpig.x >> 1u);
+    const uint sub_half = tgpig.x & 1u;
+    const uint row = tgpig.y;
+    const uint min_col = n_block * 32u + sub_half * 4u;
+    if (row >= rows || min_col >= out_features) {
+        return;
+    }
+    const uint half_id = uint(lane >> 4u);
+    const ushort w_lane = ushort(sub_half * 16u + uint(lane & 15u));
+    const short2 coord = mxu_coord(w_lane);
+    const uint cx = uint(coord.x >> 2);
+    const uint cy = uint(coord.y);
+    const uint cy_local = cy & 3u;
+    const bool is_odd = (cx & 1u) != 0u;
+
+    device const float* x_row = x + ulong(row) * ulong(in_features);
+    device const uint4* w_blk = w_packed + ulong(n_block) * ulong(k_groups_total) * 64ul + ulong(w_lane);
+    device const uint* m_blk = w_meta + ulong(n_block) * ulong(k_groups_total) * 32ul;
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (uint g = uint(sg) * 2u + half_id; g < k_groups; g += 16u) {
+        const uint4 w_lo = w_blk[ulong(g) * 64ul];
+        const uint4 w_hi = w_blk[ulong(g) * 64ul + 32ul];
+        device const float* xp = x_row + ulong(g * 64u + (cx >> 1u) * 8u);
+        const float4 v00 = *reinterpret_cast<device const float4*>(xp + 0u);
+        const float4 v01 = *reinterpret_cast<device const float4*>(xp + 4u);
+        const float4 v10 = *reinterpret_cast<device const float4*>(xp + 16u);
+        const float4 v11 = *reinterpret_cast<device const float4*>(xp + 20u);
+        const float4 v20 = *reinterpret_cast<device const float4*>(xp + 32u);
+        const float4 v21 = *reinterpret_cast<device const float4*>(xp + 36u);
+        const float4 v30 = *reinterpret_cast<device const float4*>(xp + 48u);
+        const float4 v31 = *reinterpret_cast<device const float4*>(xp + 52u);
+        const float4 xe0 = is_odd ? float4(v00.y, v00.w, v01.y, v01.w) : float4(v00.x, v00.z, v01.x, v01.z);
+        const float4 xo0 = is_odd ? float4(v10.y, v10.w, v11.y, v11.w) : float4(v10.x, v10.z, v11.x, v11.z);
+        const float4 xe1 = is_odd ? float4(v20.y, v20.w, v21.y, v21.w) : float4(v20.x, v20.z, v21.x, v21.z);
+        const float4 xo1 = is_odd ? float4(v30.y, v30.w, v31.y, v31.w) : float4(v30.x, v30.z, v31.x, v31.z);
+        const float4 sx4 = (xe0 + xo0) + (xe1 + xo1);
+        const float x_sum = (sx4.x + sx4.y) + (sx4.z + sx4.w);
+
+        device const uint* m_g = m_blk + ulong(g) * 32ul;
+        const float d0 = dot(float4(as_type<uchar4>(w_lo.x & 0x0f0f0f0fu)), xe0)
+                       + dot(float4(as_type<uchar4>((w_lo.x >> 4u) & 0x0f0f0f0fu)), xo0)
+                       + dot(float4(as_type<uchar4>(w_hi.x & 0x0f0f0f0fu)), xe1)
+                       + dot(float4(as_type<uchar4>((w_hi.x >> 4u) & 0x0f0f0f0fu)), xo1);
+        const float d1 = dot(float4(as_type<uchar4>(w_lo.y & 0x0f0f0f0fu)), xe0)
+                       + dot(float4(as_type<uchar4>((w_lo.y >> 4u) & 0x0f0f0f0fu)), xo0)
+                       + dot(float4(as_type<uchar4>(w_hi.y & 0x0f0f0f0fu)), xe1)
+                       + dot(float4(as_type<uchar4>((w_hi.y >> 4u) & 0x0f0f0f0fu)), xo1);
+        const float d2 = dot(float4(as_type<uchar4>(w_lo.z & 0x0f0f0f0fu)), xe0)
+                       + dot(float4(as_type<uchar4>((w_lo.z >> 4u) & 0x0f0f0f0fu)), xo0)
+                       + dot(float4(as_type<uchar4>(w_hi.z & 0x0f0f0f0fu)), xe1)
+                       + dot(float4(as_type<uchar4>((w_hi.z >> 4u) & 0x0f0f0f0fu)), xo1);
+        const float d3 = dot(float4(as_type<uchar4>(w_lo.w & 0x0f0f0f0fu)), xe0)
+                       + dot(float4(as_type<uchar4>((w_lo.w >> 4u) & 0x0f0f0f0fu)), xo0)
+                       + dot(float4(as_type<uchar4>(w_hi.w & 0x0f0f0f0fu)), xe1)
+                       + dot(float4(as_type<uchar4>((w_hi.w >> 4u) & 0x0f0f0f0fu)), xo1);
+        if (zero_point) {
+            const uint sc_lo = m_g[cy];
+            const uint sc_hi = m_g[cy + 8u];
+            const uchar4 zp4 = as_type<uchar4>(m_g[16u + cy]);
+            acc0 = fma(as_type<float>(sc_lo << 16u), d0 - float(128u - uint(zp4.x)) * x_sum, acc0);
+            acc1 = fma(as_type<float>(sc_hi << 16u), d1 - float(128u - uint(zp4.y)) * x_sum, acc1);
+            acc2 = fma(as_type<float>(sc_lo & 0xffff0000u), d2 - float(128u - uint(zp4.z)) * x_sum, acc2);
+            acc3 = fma(as_type<float>(sc_hi & 0xffff0000u), d3 - float(128u - uint(zp4.w)) * x_sum, acc3);
+        } else {
+            const uint sb0 = m_g[cy], sb1 = m_g[cy + 8u], sb2 = m_g[cy + 16u], sb3 = m_g[cy + 24u];
+            acc0 = fma(as_type<float>(sb0 << 16u), d0, fma(as_type<float>(sb0 & 0xffff0000u), x_sum, acc0));
+            acc1 = fma(as_type<float>(sb1 << 16u), d1, fma(as_type<float>(sb1 & 0xffff0000u), x_sum, acc1));
+            acc2 = fma(as_type<float>(sb2 << 16u), d2, fma(as_type<float>(sb2 & 0xffff0000u), x_sum, acc2));
+            acc3 = fma(as_type<float>(sb3 << 16u), d3, fma(as_type<float>(sb3 & 0xffff0000u), x_sum, acc3));
+        }
+    }
+
+    threadgroup float shared_sum[8 * 16];
+    acc0 += simd_shuffle_xor(acc0, ushort(1)); acc0 += simd_shuffle_xor(acc0, ushort(8)); acc0 += simd_shuffle_xor(acc0, ushort(16));
+    acc1 += simd_shuffle_xor(acc1, ushort(1)); acc1 += simd_shuffle_xor(acc1, ushort(8)); acc1 += simd_shuffle_xor(acc1, ushort(16));
+    acc2 += simd_shuffle_xor(acc2, ushort(1)); acc2 += simd_shuffle_xor(acc2, ushort(8)); acc2 += simd_shuffle_xor(acc2, ushort(16));
+    acc3 += simd_shuffle_xor(acc3, ushort(1)); acc3 += simd_shuffle_xor(acc3, ushort(8)); acc3 += simd_shuffle_xor(acc3, ushort(16));
+    if ((lane & 25u) == 0u) {
+        const uint b = uint(sg) * 16u + cy_local;
+        shared_sum[b]       = acc0;
+        shared_sum[b + 4u]  = acc1;
+        shared_sum[b + 8u]  = acc2;
+        shared_sum[b + 12u] = acc3;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u && lane < 16u) {
+        const uint col = n_block * 32u + (uint(lane) >> 2u) * 8u + sub_half * 4u + (uint(lane) & 3u);
+        if (col < out_features) {
+            float val = ((shared_sum[0u * 16u + lane] + shared_sum[1u * 16u + lane])
+                       + (shared_sum[2u * 16u + lane] + shared_sum[3u * 16u + lane]))
+                      + ((shared_sum[4u * 16u + lane] + shared_sum[5u * 16u + lane])
+                       + (shared_sum[6u * 16u + lane] + shared_sum[7u * 16u + lane]));
+            if ((flags & 1u) != 0u) {
+                val += mxu_bf16_to_f32(out_bias[col]);
+            }
+            const ulong dst_idx = ulong(row) * ulong(out_stride) + ulong(col);
+            if constexpr (EPI == EPI_BF16) {
+                static_cast<device bfloat*>(out_raw)[dst_idx] = bfloat(val);
+            } else if constexpr (EPI == EPI_ADD_F32) {
+                static_cast<device float*>(out_raw)[dst_idx] += val;
+            } else {
+                static_cast<device float*>(out_raw)[dst_idx] = val;
+            }
+        }
+    }
+}
+
+template <uint EPI>
 kernel void q4_gemv_mxu_g64_impl(device const float* x [[buffer(0)]],
                                  device const uint4* w_packed [[buffer(1)]],
                                  device const uint* w_meta [[buffer(2)]],
@@ -3486,6 +3622,9 @@ kernel void q4_gemv_mxu_g64_impl(device const float* x [[buffer(0)]],
     const uint k_groups_total = (opts.x != 0u) ? opts.x : k_groups;
     const uint flags = opts.y;
     const bool zero_point = (flags & 2u) != 0u;
+    constexpr bool DO_FWHT = (EPI == EPI_FWHT32_F32 || EPI == EPI_FWHT32_BF16 || EPI == EPI_FWHT32_ADD_F32);
+    threadgroup float shared_sum[8 * 32];
+
     const uint n_block = opts.z + tgpig.x;
     const uint row = tgpig.y;
     const uint col_base = n_block * 32u;
@@ -3567,7 +3706,6 @@ kernel void q4_gemv_mxu_g64_impl(device const float* x [[buffer(0)]],
         }
     }
 
-    threadgroup float shared_sum[8 * 32];
     #pragma unroll
     for (uint q = 0u; q < 4u; ++q) {
         acc[q] += simd_shuffle_xor(acc[q], ushort(1));
@@ -3583,7 +3721,6 @@ kernel void q4_gemv_mxu_g64_impl(device const float* x [[buffer(0)]],
                   + (shared_sum[2u * 32u + lane] + shared_sum[3u * 32u + lane])
                   + (shared_sum[4u * 32u + lane] + shared_sum[5u * 32u + lane])
                   + (shared_sum[6u * 32u + lane] + shared_sum[7u * 32u + lane]);
-        constexpr bool DO_FWHT = (EPI == EPI_FWHT32_F32 || EPI == EPI_FWHT32_BF16 || EPI == EPI_FWHT32_ADD_F32);
         if constexpr (DO_FWHT) {
             val = mxu_fwht32_lane(val, lane);
             const uint sw = out_signs[col_base >> 5u];
@@ -4155,6 +4292,9 @@ INST_MXU_MATMUL_ZP(q4_matmul_w4a8_mxu_m16_impl,     true,  "q4_matmul_w4a8_mxu_z
 INST_MXU_MATMUL_ZP(q4_matmul_w4a8_mxu_m16_sk8_impl, true,  "q4_matmul_w4a8_mxu_zp_m16_sk8")
 
 INST_MXU_GEMV(q4_gemv_mxu_g64_impl, "q4_gemv_mxu_g64")
+template [[host_name("q4_gemv_mxu_hw_g64")]]      kernel void q4_gemv_mxu_hw_g64_impl<0u>(device const float*, device const uint4*, device const uint*, device void*, device const uint*, device const ushort*, constant uint4&, constant uint4&, device const uint*, uint2, ushort, ushort);
+template [[host_name("q4_gemv_mxu_hw_g64_bf16")]] kernel void q4_gemv_mxu_hw_g64_impl<1u>(device const float*, device const uint4*, device const uint*, device void*, device const uint*, device const ushort*, constant uint4&, constant uint4&, device const uint*, uint2, ushort, ushort);
+template [[host_name("q4_gemv_mxu_hw_g64_add")]]  kernel void q4_gemv_mxu_hw_g64_impl<2u>(device const float*, device const uint4*, device const uint*, device void*, device const uint*, device const ushort*, constant uint4&, constant uint4&, device const uint*, uint2, ushort, ushort);
 
 INST_MXU_MATMUL_ZP(q4_matmul_w4a8_mxu_g32_m64_impl,     false, "q4_matmul_w4a8_mxu_g32_m64")
 INST_MXU_MATMUL_ZP(q4_matmul_w4a8_mxu_g32_m32_impl,     false, "q4_matmul_w4a8_mxu_g32_m32")
@@ -4488,6 +4628,44 @@ kernel void swiglu_concat_bf16_to_f16_g64(device const ushort* gate_up [[buffer(
     }
 }
 
+/// Fused concatenated BF16 `[gate | up]` SwiGLU * per-row `sigmoid(row_gate_logits[row])`
+/// -> FP16 + per-64-group exact FP32 sum.
+/// Dispatched as `(ceil_div(cols / 64, 8), ceil_div(rows, 4), 128)`.
+kernel void swiglu_concat_bf16_gated_to_f16_g64(device const ushort* gate_up [[buffer(0)]],
+                                                device half* x_half [[buffer(1)]],
+                                                device float2* scales [[buffer(2)]],
+                                                device const float* row_gate_logits [[buffer(3)]],
+                                                constant uint3& dims [[buffer(4)]], // (rows, cols, storage_rows)
+                                                uint2 tgpig [[threadgroup_position_in_grid]],
+                                                uint lane [[thread_index_in_threadgroup]]) {
+    const uint rows = dims.x;
+    const uint cols = dims.y;
+    const uint storage_rows = dims.z;
+    const uint g = tgpig.x * 8u + (lane >> 4u);
+    const ushort sub = ushort(lane & 15u);
+    if (g >= (cols >> 6u)) {
+        return;
+    }
+    const uint r0 = tgpig.y * 4u;
+    const ulong col_off = ulong(g * 64u + uint(sub) * 4u);
+    const ulong stride2 = ulong(cols) * 2ul;
+    #pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+        const uint row = r0 + r;
+        if (row >= rows) {
+            break;
+        }
+        const float row_scale = 1.0f / (1.0f + exp(-row_gate_logits[row]));
+        const ulong row_base = ulong(row) * stride2;
+        const ushort4 gb = *reinterpret_cast<device const ushort4*>(gate_up + row_base + col_off);
+        const ushort4 ub = *reinterpret_cast<device const ushort4*>(gate_up + row_base + ulong(cols) + col_off);
+        const float4 gv = as_type<float4>(uint4(gb) << 16u);
+        const float4 uv = as_type<float4>(uint4(ub) << 16u);
+        const float4 xv = ((gv / (1.0f + fast::exp(-gv))) * uv) * row_scale;
+        mxu_store_f16_g64_sub16(xv, row, cols, storage_rows, g, sub, x_half, scales);
+    }
+}
+
 /// Fused separate BF16 `gate` + `up` SwiGLU -> FP16 + per-64-group exact FP32 sum.
 /// Dispatched as `(ceil_div(cols / 64, 8), ceil_div(rows, 4), 128)`.
 kernel void swiglu_bf16_to_f16_g64(device const ushort* gate [[buffer(0)]],
@@ -4550,7 +4728,8 @@ kernel void gdn_norm_gate_to_f16_g64(device const float* delta_out [[buffer(0)]]
     const ulong base = ulong(row) * ulong(cols) + ulong(head * 128u);
     const uint off = uint(lane) * 4u;
     const bool delta_bf16 = (z_bf16_cfg.x & 0x80000000u) != 0u;
-    const uint z_col_off = z_bf16_cfg.x & 0x7fffffffu;
+    const bool sigmoid_gate = (z_bf16_cfg.x & 0x40000000u) != 0u;
+    const uint z_col_off = z_bf16_cfg.x & 0x3fffffffu;
     const float4 d4 = delta_bf16
         ? as_type<float4>(uint4(*reinterpret_cast<device const ushort4*>(
               reinterpret_cast<device const ushort*>(delta_out) + base + off)) << 16u)
@@ -4567,8 +4746,10 @@ kernel void gdn_norm_gate_to_f16_g64(device const float* delta_out [[buffer(0)]]
     const float4 w4 = *reinterpret_cast<device const float4*>(norm_weight + off);
     const float sq = fma(d4.x, d4.x, fma(d4.y, d4.y, fma(d4.z, d4.z, d4.w * d4.w)));
     const float inv_rms = rsqrt(simd_sum(sq) * (1.0f / 128.0f) + eps);
-    const float4 silu_z = z4 / (1.0f + fast::exp(-z4));
-    const float4 out4 = (d4 * inv_rms) * w4 * silu_z;
+    const float4 gate_z = sigmoid_gate
+        ? (1.0f / (1.0f + fast::exp(-z4)))
+        : (z4 / (1.0f + fast::exp(-z4)));
+    const float4 out4 = (d4 * inv_rms) * w4 * gate_z;
     const uint g = head * 2u + uint(lane >> 4u);
     mxu_store_f16_g64_sub16(out4, row, cols, storage_rows, g, lane & 15u, x_half, scales);
 }
@@ -4801,6 +4982,135 @@ kernel void q4_matmul_w4a16_mxu_m16_sk8_impl(device const half* x_half [[buffer(
     mxu_reduce_write_m16_sk8<EPI>(
         cf0, shared_half, row_base, col_base, rows, out_features, out_stride, flags,
         sg, lane, out_signs, out_bias, out_raw);
+}
+
+// Cross-threadgroup 8-way Split-K (`grid = (ceil_div(out_features, 32), 8, 1)`, `TG = 128`)
+// exact-FP16 (`W4A16`) `BM = 16, BN = 32` partial matmul (`rows <= 16`) for narrow projections
+// (`ceil_div(out_features, 32) <= 16`) that would starve a 40-core GPU under single-Y-tile
+// in-TG Split-K. Each of the 8 Y-slabs uses 4 simdgroups (`32` total K-slices) and writes
+// `[8, rows, out_stride]` FP32 partials into `part_out`.
+kernel void q4_matmul_w4a16_mxu_m16_sk8_part(device const half* x_half [[buffer(0)]],
+                                             device const float2* x_scales [[buffer(1)]],
+                                             device const uint4* w_packed [[buffer(2)]],
+                                             device const uint4* w_meta [[buffer(3)]],
+                                             device float* part_out [[buffer(4)]],
+                                             constant uint4& dims [[buffer(5)]],
+                                             constant uint4& opts [[buffer(6)]],
+                                             uint2 tgpig [[threadgroup_position_in_grid]],
+                                             ushort sg [[simdgroup_index_in_threadgroup]],
+                                             ushort lane [[thread_index_in_simdgroup]]) {
+    const uint rows = dims.x;
+    const uint out_features = dims.y;
+    const uint in_features = dims.z;
+    const uint storage_rows = dims.w;
+    const uint out_stride = opts.x;
+    const uint k_groups_total = opts.y;
+    const uint n_block = opts.w + tgpig.x;
+    const uint ks = tgpig.y;
+    const uint col_base = n_block * 32u;
+    if (rows == 0u || rows > 16u || ks >= 8u || col_base >= out_features) {
+        return;
+    }
+
+    threadgroup float4 shared_tile[4][128];
+    float cf0[MXU_ELEMS];
+    mxu_q4g64_f16_sg_16x32_splitk<32u>(
+        x_half, x_scales, w_packed, w_meta,
+        rows, in_features, storage_rows, k_groups_total,
+        0u, n_block, ks * 4u + uint(sg), false, lane, cf0);
+
+    device void* slab_out = part_out + ulong(ks) * ulong(rows) * ulong(out_stride);
+    mxu_reduce_write_m16_sk4<0u>(
+        cf0, shared_tile, 0u, col_base, rows, out_features, out_stride, 0u,
+        sg, lane, nullptr, nullptr, slab_out);
+}
+
+// Fused multi-row (`BM = 16`, `num_streams == 4`, `hidden_size % 64 == 0`) exact-FP16 (`W4A16`)
+// `Q4G64` `hc_up` projection + 4-stream sigmoid-gated mix (`mixed_out` FP32 + optional
+// `(mixed_half, mixed_scales)` FP16+sum64 for the downstream sublayer's W4A16 projection).
+// Grid: `(hidden_size / 64, ceil_div(rows, 16), 1)`, Threadgroup: `(256, 1, 1)` (`8` simdgroups:
+// `sg = stream * 2 + sub_block`, 1 single barrier, zero intermediate `up_raw` DRAM round-trip).
+kernel void hc_up_gated_mix_w4a16_mxu_m16(device const half* down_half [[buffer(0)]],
+                                          device const float2* down_scales [[buffer(1)]],
+                                          device const uint4* w_packed [[buffer(2)]],
+                                          device const uint4* w_meta [[buffer(3)]],
+                                          device const float4* normed [[buffer(4)]],
+                                          device float4* mixed_out [[buffer(5)]],
+                                          device half* mixed_half [[buffer(6)]],
+                                          device float2* mixed_scales [[buffer(7)]],
+                                          constant uint4& dims [[buffer(8)]], // (rows, hidden_size, lowrank, down_storage_rows)
+                                          constant uint4& opts [[buffer(9)]], // (k_groups_total, mixed_storage_rows, flags, inv_num_streams_bits)
+                                          uint2 tgpig [[threadgroup_position_in_grid]],
+                                          ushort sg [[simdgroup_index_in_threadgroup]],
+                                          ushort lane [[thread_index_in_simdgroup]]) {
+    const uint rows = dims.x;
+    const uint hidden_size = dims.y;
+    const uint lowrank = dims.z;
+    const uint down_storage_rows = dims.w;
+    const uint k_groups_total = opts.x;
+    const uint mixed_storage_rows = opts.y;
+    const uint flags = opts.z;
+    const float inv_num_streams = as_type<float>(opts.w);
+
+    const uint g64 = tgpig.x;
+    const uint row_base = tgpig.y * 16u;
+    const uint hidden_groups64 = hidden_size >> 6u;
+    if (row_base >= rows || g64 >= hidden_groups64) {
+        return;
+    }
+
+    const uint s = uint(sg) >> 1u;
+    const uint sub_b = uint(sg) & 1u;
+    const uint hidden_blocks32 = hidden_size >> 5u;
+    const uint n_block = s * hidden_blocks32 + g64 * 2u + sub_b;
+
+    float cf0[MXU_ELEMS];
+    mxu_q4g64_f16_sg_16x32_splitk<1u>(
+        down_half, down_scales, w_packed, w_meta,
+        rows, lowrank, down_storage_rows, k_groups_total,
+        row_base, n_block, 0u, false, lane, cf0);
+
+    threadgroup float4 shared_gated[4][256];
+    const short2 coord = mxu_coord(lane);
+    const uint cx = uint(coord.x >> 2);
+    const uint cy = uint(coord.y);
+    const uint quads = hidden_size >> 2u;
+    const uint q_sub = g64 * 16u + sub_b * 8u;
+    const uint c_swz0 = (sub_b * 8u + cx) ^ cy;
+    const uint c_swz1 = (sub_b * 8u + 4u + cx) ^ cy;
+
+    const uint r0 = row_base + cy;
+    if (r0 < rows) {
+        const ulong n_base0 = (ulong(r0) * 4ul + ulong(s)) * ulong(quads);
+        const float4 up00 = float4(cf0[0], cf0[1], cf0[2], cf0[3]);
+        const float4 up01 = float4(cf0[8], cf0[9], cf0[10], cf0[11]);
+        shared_gated[s][cy * 16u + c_swz0] = (1.0f / (1.0f + exp(-up00))) * normed[n_base0 + ulong(q_sub + cx)];
+        shared_gated[s][cy * 16u + c_swz1] = (1.0f / (1.0f + exp(-up01))) * normed[n_base0 + ulong(q_sub + 4u + cx)];
+    }
+    const uint r1 = row_base + 8u + cy;
+    if (r1 < rows) {
+        const ulong n_base1 = (ulong(r1) * 4ul + ulong(s)) * ulong(quads);
+        const float4 up10 = float4(cf0[4], cf0[5], cf0[6], cf0[7]);
+        const float4 up11 = float4(cf0[12], cf0[13], cf0[14], cf0[15]);
+        shared_gated[s][(8u + cy) * 16u + c_swz0] = (1.0f / (1.0f + exp(-up10))) * normed[n_base1 + ulong(q_sub + cx)];
+        shared_gated[s][(8u + cy) * 16u + c_swz1] = (1.0f / (1.0f + exp(-up11))) * normed[n_base1 + ulong(q_sub + 4u + cx)];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint tid = uint(sg) * 32u + uint(lane);
+    const uint r_local = tid >> 4u;
+    const ushort sub = ushort(tid & 15u);
+    const uint row = row_base + r_local;
+    if (row < rows) {
+        const uint swz = r_local * 16u + (uint(sub) ^ (r_local & 7u));
+        const float4 mixed4 = (((shared_gated[0][swz] + shared_gated[1][swz])
+                              + shared_gated[2][swz]) + shared_gated[3][swz]) * inv_num_streams;
+        mixed_out[ulong(row) * ulong(quads) + ulong(g64 * 16u + uint(sub))] = mixed4;
+        if ((flags & 2u) != 0u) {
+            mxu_store_f16_g64_sub16(
+                mixed4, row, hidden_size, mixed_storage_rows, g64, sub, mixed_half, mixed_scales);
+        }
+    }
 }
 
 template <uint EPI>
@@ -6270,17 +6580,30 @@ static inline __attribute__((always_inline)) void attention_prefill_tensor_paged
 
         // Safe before syncing the prior tile's `pv32`: all warps finished reading
         // `kv_scales_sh` before the prior tile's `smem_p` publish barrier.
-        if (tid < uint(BK)) {
-            kv_scales_sh[tid] = (tid < tile_len)
-                ? *reinterpret_cast<device const float*>(
-                      pool + page_slot + ulong(p.k_scale_offset) + ulong((in_page0 + tid) * p.kheads + kvh) * 4ul)
-                : 0.0f;
-        } else if (tid < 2u * uint(BK)) {
-            const uint st = tid - uint(BK);
-            kv_scales_sh[tid] = (st < tile_len)
-                ? *reinterpret_cast<device const float*>(
-                      pool + page_slot + ulong(p.v_scale_offset) + ulong((in_page0 + st) * p.kheads + kvh) * 4ul)
-                : 0.0f;
+        if constexpr (Threads < 2u * uint(BK)) {
+            if (tid < uint(BK)) {
+                kv_scales_sh[tid] = (tid < tile_len)
+                    ? *reinterpret_cast<device const float*>(
+                          pool + page_slot + ulong(p.k_scale_offset) + ulong((in_page0 + tid) * p.kheads + kvh) * 4ul)
+                    : 0.0f;
+                kv_scales_sh[uint(BK) + tid] = (tid < tile_len)
+                    ? *reinterpret_cast<device const float*>(
+                          pool + page_slot + ulong(p.v_scale_offset) + ulong((in_page0 + tid) * p.kheads + kvh) * 4ul)
+                    : 0.0f;
+            }
+        } else {
+            if (tid < uint(BK)) {
+                kv_scales_sh[tid] = (tid < tile_len)
+                    ? *reinterpret_cast<device const float*>(
+                          pool + page_slot + ulong(p.k_scale_offset) + ulong((in_page0 + tid) * p.kheads + kvh) * 4ul)
+                    : 0.0f;
+            } else if (tid < 2u * uint(BK)) {
+                const uint st = tid - uint(BK);
+                kv_scales_sh[tid] = (st < tile_len)
+                    ? *reinterpret_cast<device const float*>(
+                          pool + page_slot + ulong(p.v_scale_offset) + ulong((in_page0 + st) * p.kheads + kvh) * 4ul)
+                    : 0.0f;
+            }
         }
 
         auto scores_i32 = qk_i8.template get_destination_cooperative_tensor<q_ct_i8_t, decltype(dev_kv_type), int32_t>();
@@ -6868,6 +7191,7 @@ using AttnPrefillTensorPagedSplitFn = void(device const float*, device const uch
                                            device float*, device float*,
                                            constant TensorPrefillPagedAttnParams&, uint2, uint);
 
+template [[host_name("attention_prefill_tensor_paged_split_bq16_hd128_int8")]] kernel AttnPrefillTensorPagedSplitFn attention_prefill_tensor_paged_split_int8_impl<128u, 1u>;
 template [[host_name("attention_prefill_tensor_paged_split_hd128_int8")]] kernel AttnPrefillTensorPagedSplitFn attention_prefill_tensor_paged_split_int8_impl<128u, 4u>;
 template [[host_name("attention_prefill_tensor_paged_split_hd256_int8")]] kernel AttnPrefillTensorPagedSplitFn attention_prefill_tensor_paged_split_int8_impl<256u, 4u>;
 template [[host_name("attention_prefill_tensor_paged_split_bq48_hd256_int8")]] kernel AttnPrefillTensorPagedSplitFn attention_prefill_tensor_paged_split_int8_impl<256u, 3u>;
@@ -7510,6 +7834,7 @@ kernel void attention_prefill_tensor_paged_split_tree_bf16_impl(device const flo
         q, pool, page_table, partial, meta, p, anc_masks, tg_mem, group, tid);
 }
 
+template [[host_name("attention_prefill_tensor_paged_split_bq16_hd128_bf16")]] kernel AttnPrefillTensorPagedSplitFn attention_prefill_tensor_paged_split_bf16_impl<128u, 1u>;
 template [[host_name("attention_prefill_tensor_paged_split_hd128_bf16")]] kernel AttnPrefillTensorPagedSplitFn attention_prefill_tensor_paged_split_bf16_impl<128u, 4u>;
 template [[host_name("attention_prefill_tensor_paged_split_hd256_bf16")]] kernel AttnPrefillTensorPagedSplitFn attention_prefill_tensor_paged_split_bf16_impl<256u, 4u>;
 template [[host_name("attention_prefill_tensor_paged_split_bq48_hd256_bf16")]] kernel AttnPrefillTensorPagedSplitFn attention_prefill_tensor_paged_split_bf16_impl<256u, 3u>;

@@ -4837,6 +4837,142 @@ INK2_INLINE void ink2_dense_matmul_row_impl(device const float* x,
         return;
     }
 
+    if constexpr (INK2_ROW_TILE == 8u) {
+        const ulong stride = ulong(in_features);
+        device const float* x0 = x + ulong(r0 + min(0u, tile_rows - 1u)) * stride;
+        device const float* x1 = x + ulong(r0 + min(1u, tile_rows - 1u)) * stride;
+        device const float* x2 = x + ulong(r0 + min(2u, tile_rows - 1u)) * stride;
+        device const float* x3 = x + ulong(r0 + min(3u, tile_rows - 1u)) * stride;
+        device const float* x4 = x + ulong(r0 + min(4u, tile_rows - 1u)) * stride;
+        device const float* x5 = x + ulong(r0 + min(5u, tile_rows - 1u)) * stride;
+        device const float* x6 = x + ulong(r0 + min(6u, tile_rows - 1u)) * stride;
+        device const float* x7 = x + ulong(r0 + min(7u, tile_rows - 1u)) * stride;
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+        uint k = lane * 4u;
+        for (; k + 128u < vec_end; k += 256u) {
+            float4 wv0, wv1;
+            if constexpr (W_BF16) {
+                ushort4 wb0 = *reinterpret_cast<device const packed_ushort4*>(wrow + k);
+                ushort4 wb1 = *reinterpret_cast<device const packed_ushort4*>(wrow + k + 128u);
+                wv0 = as_type<float4>(uint4(wb0) << 16u);
+                wv1 = as_type<float4>(uint4(wb1) << 16u);
+            } else {
+                wv0 = *reinterpret_cast<device const packed_float4*>(wrow + k);
+                wv1 = *reinterpret_cast<device const packed_float4*>(wrow + k + 128u);
+            }
+            {
+                float4 p0 = (*reinterpret_cast<device const packed_float4*>(x0 + k)) * wv0;
+                float4 p1 = (*reinterpret_cast<device const packed_float4*>(x0 + k + 128u)) * wv1;
+                acc0 += ((p0.x + p0.y) + (p0.z + p0.w)) + ((p1.x + p1.y) + (p1.z + p1.w));
+            }
+            if (1u < tile_rows) {
+                float4 p0 = (*reinterpret_cast<device const packed_float4*>(x1 + k)) * wv0;
+                float4 p1 = (*reinterpret_cast<device const packed_float4*>(x1 + k + 128u)) * wv1;
+                acc1 += ((p0.x + p0.y) + (p0.z + p0.w)) + ((p1.x + p1.y) + (p1.z + p1.w));
+            }
+            if (2u < tile_rows) {
+                float4 p0 = (*reinterpret_cast<device const packed_float4*>(x2 + k)) * wv0;
+                float4 p1 = (*reinterpret_cast<device const packed_float4*>(x2 + k + 128u)) * wv1;
+                acc2 += ((p0.x + p0.y) + (p0.z + p0.w)) + ((p1.x + p1.y) + (p1.z + p1.w));
+            }
+            if (3u < tile_rows) {
+                float4 p0 = (*reinterpret_cast<device const packed_float4*>(x3 + k)) * wv0;
+                float4 p1 = (*reinterpret_cast<device const packed_float4*>(x3 + k + 128u)) * wv1;
+                acc3 += ((p0.x + p0.y) + (p0.z + p0.w)) + ((p1.x + p1.y) + (p1.z + p1.w));
+            }
+            if (4u < tile_rows) {
+                float4 p0 = (*reinterpret_cast<device const packed_float4*>(x4 + k)) * wv0;
+                float4 p1 = (*reinterpret_cast<device const packed_float4*>(x4 + k + 128u)) * wv1;
+                acc4 += ((p0.x + p0.y) + (p0.z + p0.w)) + ((p1.x + p1.y) + (p1.z + p1.w));
+            }
+            if (5u < tile_rows) {
+                float4 p0 = (*reinterpret_cast<device const packed_float4*>(x5 + k)) * wv0;
+                float4 p1 = (*reinterpret_cast<device const packed_float4*>(x5 + k + 128u)) * wv1;
+                acc5 += ((p0.x + p0.y) + (p0.z + p0.w)) + ((p1.x + p1.y) + (p1.z + p1.w));
+            }
+            if (6u < tile_rows) {
+                float4 p0 = (*reinterpret_cast<device const packed_float4*>(x6 + k)) * wv0;
+                float4 p1 = (*reinterpret_cast<device const packed_float4*>(x6 + k + 128u)) * wv1;
+                acc6 += ((p0.x + p0.y) + (p0.z + p0.w)) + ((p1.x + p1.y) + (p1.z + p1.w));
+            }
+            if (7u < tile_rows) {
+                float4 p0 = (*reinterpret_cast<device const packed_float4*>(x7 + k)) * wv0;
+                float4 p1 = (*reinterpret_cast<device const packed_float4*>(x7 + k + 128u)) * wv1;
+                acc7 += ((p0.x + p0.y) + (p0.z + p0.w)) + ((p1.x + p1.y) + (p1.z + p1.w));
+            }
+        }
+        for (; k < vec_end; k += 128u) {
+            float4 wv;
+            if constexpr (W_BF16) {
+                ushort4 wb = *reinterpret_cast<device const packed_ushort4*>(wrow + k);
+                wv = as_type<float4>(uint4(wb) << 16u);
+            } else {
+                wv = *reinterpret_cast<device const packed_float4*>(wrow + k);
+            }
+            {
+                float4 prod = (*reinterpret_cast<device const packed_float4*>(x0 + k)) * wv;
+                acc0 += (prod.x + prod.y) + (prod.z + prod.w);
+            }
+            if (1u < tile_rows) {
+                float4 prod = (*reinterpret_cast<device const packed_float4*>(x1 + k)) * wv;
+                acc1 += (prod.x + prod.y) + (prod.z + prod.w);
+            }
+            if (2u < tile_rows) {
+                float4 prod = (*reinterpret_cast<device const packed_float4*>(x2 + k)) * wv;
+                acc2 += (prod.x + prod.y) + (prod.z + prod.w);
+            }
+            if (3u < tile_rows) {
+                float4 prod = (*reinterpret_cast<device const packed_float4*>(x3 + k)) * wv;
+                acc3 += (prod.x + prod.y) + (prod.z + prod.w);
+            }
+            if (4u < tile_rows) {
+                float4 prod = (*reinterpret_cast<device const packed_float4*>(x4 + k)) * wv;
+                acc4 += (prod.x + prod.y) + (prod.z + prod.w);
+            }
+            if (5u < tile_rows) {
+                float4 prod = (*reinterpret_cast<device const packed_float4*>(x5 + k)) * wv;
+                acc5 += (prod.x + prod.y) + (prod.z + prod.w);
+            }
+            if (6u < tile_rows) {
+                float4 prod = (*reinterpret_cast<device const packed_float4*>(x6 + k)) * wv;
+                acc6 += (prod.x + prod.y) + (prod.z + prod.w);
+            }
+            if (7u < tile_rows) {
+                float4 prod = (*reinterpret_cast<device const packed_float4*>(x7 + k)) * wv;
+                acc7 += (prod.x + prod.y) + (prod.z + prod.w);
+            }
+        }
+        for (uint kt = vec_end + lane; kt < in_features; kt += 32u) {
+            float wv;
+            if constexpr (W_BF16) {
+                wv = ink2_bf16_to_f32(wrow[kt]);
+            } else {
+                wv = wrow[kt];
+            }
+            acc0 = fma(x0[kt], wv, acc0);
+            if (1u < tile_rows) acc1 = fma(x1[kt], wv, acc1);
+            if (2u < tile_rows) acc2 = fma(x2[kt], wv, acc2);
+            if (3u < tile_rows) acc3 = fma(x3[kt], wv, acc3);
+            if (4u < tile_rows) acc4 = fma(x4[kt], wv, acc4);
+            if (5u < tile_rows) acc5 = fma(x5[kt], wv, acc5);
+            if (6u < tile_rows) acc6 = fma(x6[kt], wv, acc6);
+            if (7u < tile_rows) acc7 = fma(x7[kt], wv, acc7);
+        }
+        {
+            float s0 = simd_sum(acc0);
+            if (lane == 0u) out[ulong(r0 + 0u) * ulong(out_features) + ulong(n)] = s0;
+        }
+        if (1u < tile_rows) { float s1 = simd_sum(acc1); if (lane == 0u) out[ulong(r0 + 1u) * ulong(out_features) + ulong(n)] = s1; }
+        if (2u < tile_rows) { float s2 = simd_sum(acc2); if (lane == 0u) out[ulong(r0 + 2u) * ulong(out_features) + ulong(n)] = s2; }
+        if (3u < tile_rows) { float s3 = simd_sum(acc3); if (lane == 0u) out[ulong(r0 + 3u) * ulong(out_features) + ulong(n)] = s3; }
+        if (4u < tile_rows) { float s4 = simd_sum(acc4); if (lane == 0u) out[ulong(r0 + 4u) * ulong(out_features) + ulong(n)] = s4; }
+        if (5u < tile_rows) { float s5 = simd_sum(acc5); if (lane == 0u) out[ulong(r0 + 5u) * ulong(out_features) + ulong(n)] = s5; }
+        if (6u < tile_rows) { float s6 = simd_sum(acc6); if (lane == 0u) out[ulong(r0 + 6u) * ulong(out_features) + ulong(n)] = s6; }
+        if (7u < tile_rows) { float s7 = simd_sum(acc7); if (lane == 0u) out[ulong(r0 + 7u) * ulong(out_features) + ulong(n)] = s7; }
+        return;
+    }
+
     device const float* x_rows[INK2_ROW_TILE];
     #pragma unroll
     for (uint tr = 0u; tr < INK2_ROW_TILE; ++tr) {

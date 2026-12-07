@@ -1,0 +1,12 @@
+# Supported GPU families for kernel nn_gated_hc.
+#
+# Model-agnostic grouped RMSNorm, gated multi-stream hyper-connection mix and
+# residual injection, signed-sqrt broadcast gating, dilated causal depthwise
+# Conv1d + SiLU, scalar-gated residual add, and block-sparse GQA attention +
+# compressed block indexer kernels.
+apple7
+apple8
+apple9
+apple10
+apple11
+mac2

@@ -19,7 +19,7 @@ use metal::nn::{
     encode_attention_prefill_mma_paged, encode_bf16_to_i8_g64, encode_conv1d_silu_deferred,
     encode_embed_gather_q5, encode_f32_to_f16, encode_gdn_copy_f32, encode_gdn_step_deferred,
     encode_gdn_wy_prefill_chunk, encode_mma_f32_to_f16, encode_mul_sigmoid_to_i8_g64,
-    encode_q4_decode_m2, encode_q4_decode_pair, encode_q4_matmul_mma_half,
+    encode_q4_decode_pair, encode_q4_decode_r2, encode_q4_matmul_mma_half,
     encode_q4_matmul_mma_half_wide, encode_q4_matmul_mma_half_wide_f16_bf16_out,
     encode_q4_matmul_skinny, encode_q4_matmul_tensor_f16, encode_q4_matmul_tensor_f16_bf16_out,
     encode_q4_matmul_tensor_w4a8, encode_q4_matmul_tensor_w4a8_i8,
@@ -43,6 +43,7 @@ use metal::nn::{
 };
 use serde::{Deserialize, Serialize};
 
+mod gated_hc_suites;
 mod metal4_tree_suites;
 mod mla_moe_suites;
 
@@ -50,7 +51,7 @@ mod mla_moe_suites;
 pub const KERNEL_SUITES: &[&str] = &[
     "q4_decode_pair",
     "apple8_mlp",
-    "q4_decode_m2_m3",
+    "q4_decode_r2_r3",
     "q4_matmul_skinny",
     "q4_matmul_mma_half",
     "bf16_activations",
@@ -66,6 +67,7 @@ pub const KERNEL_SUITES: &[&str] = &[
     "mla_absorbed",
     "dsa_indexer",
     "ihc_engram",
+    "gated_hc_block_sparse",
     "moe_e512_clamped",
     "mxu_w4a8_w4a16",
     "int8_split_tree_attn_gdn",
@@ -173,7 +175,7 @@ fn run_one_suite(name: &str, inject_perturbation: bool) -> SuiteResult {
     let outcome = match name {
         "q4_decode_pair" => verify_q4_decode_pair(inject_perturbation),
         "apple8_mlp" => verify_apple8_mlp(inject_perturbation),
-        "q4_decode_m2_m3" => verify_q4_decode_m2_m3(inject_perturbation),
+        "q4_decode_r2_r3" => verify_q4_decode_r2_r3(inject_perturbation),
         "q4_matmul_skinny" => verify_q4_matmul_skinny(inject_perturbation),
         "q4_matmul_mma_half" => verify_q4_matmul_mma_half(inject_perturbation),
         "bf16_activations" => verify_bf16_activations(inject_perturbation),
@@ -189,6 +191,9 @@ fn run_one_suite(name: &str, inject_perturbation: bool) -> SuiteResult {
         "mla_absorbed" => mla_moe_suites::verify_mla_absorbed(inject_perturbation),
         "dsa_indexer" => mla_moe_suites::verify_dsa_indexer(inject_perturbation),
         "ihc_engram" => mla_moe_suites::verify_ihc_engram(inject_perturbation),
+        "gated_hc_block_sparse" => {
+            gated_hc_suites::verify_gated_hc_block_sparse(inject_perturbation)
+        }
         "moe_e512_clamped" => mla_moe_suites::verify_moe_e512_clamped(inject_perturbation),
         "mxu_w4a8_w4a16" => metal4_tree_suites::verify_mxu_w4a8_w4a16(inject_perturbation),
         "int8_split_tree_attn_gdn" => {
@@ -649,10 +654,10 @@ fn verify_apple8_mlp(inject_perturbation: bool) -> Result<SuiteOutcome, String> 
 }
 
 // ---------------------------------------------------------------------------
-// 3. q4_decode_m2_m3
+// 3. q4_decode_r2_r3
 // ---------------------------------------------------------------------------
 
-fn verify_q4_decode_m2_m3(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
+fn verify_q4_decode_r2_r3(inject_perturbation: bool) -> Result<SuiteOutcome, String> {
     const TOL_ABS: f32 = 1.0e-3;
     const TOL_REL: f32 = 1.0e-3;
 
@@ -681,7 +686,7 @@ fn verify_q4_decode_m2_m3(inject_perturbation: bool) -> Result<SuiteOutcome, Str
             .map_err(|e| gpu_err("alloc out", e))?;
 
         let enc = device.encode().map_err(|e| gpu_err("encode", e))?;
-        encode_q4_decode_m2(
+        encode_q4_decode_r2(
             &enc,
             rows,
             out_features,
@@ -692,7 +697,7 @@ fn verify_q4_decode_m2_m3(inject_perturbation: bool) -> Result<SuiteOutcome, Str
             &biases,
             &out_buf,
         )
-        .map_err(|e| gpu_err("encode_q4_decode_m2", e))?;
+        .map_err(|e| gpu_err("encode_q4_decode_r2", e))?;
         enc.finish().map_err(|e| gpu_err("finish", e))?;
 
         let mut got = out_buf.read_f32().map_err(|e| gpu_err("read out", e))?;
@@ -702,7 +707,7 @@ fn verify_q4_decode_m2_m3(inject_perturbation: bool) -> Result<SuiteOutcome, Str
             .map(|v| v as f32)
             .collect();
         let (a, r) = check_parity(
-            &format!("q4_decode_m{rows}(O={out_features},K={in_features})"),
+            &format!("q4_decode_r{rows}(O={out_features},K={in_features})"),
             &want,
             &mut got,
             TOL_ABS,
@@ -3947,6 +3952,18 @@ mod w4a8_verify_tests {
         assert!(
             mla_moe_suites::verify_ihc_engram(true).is_err(),
             "negative control perturbation on ihc_engram suite must be rejected"
+        );
+    }
+
+    #[test]
+    fn gated_hc_block_sparse_gate_passes_clean_and_rejects_perturbed_output() {
+        assert!(
+            gated_hc_suites::verify_gated_hc_block_sparse(false).is_ok(),
+            "clean gated_hc_block_sparse suite must pass parity checks"
+        );
+        assert!(
+            gated_hc_suites::verify_gated_hc_block_sparse(true).is_err(),
+            "negative control perturbation on gated_hc_block_sparse suite must be rejected"
         );
     }
 

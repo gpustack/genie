@@ -1,0 +1,7 @@
+# Supported GPU families for kernel nn_block_sparse_tensor.
+#
+# Apple10+ Metal 4 `mpp::tensor_ops::matmul2d` block-sparse causal GQA kernels
+# (`block_sparse_gqa_tensor_hd{128,256}_{bf16,int8}`).
+apple10
+apple11
+metal4

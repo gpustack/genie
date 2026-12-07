@@ -400,7 +400,7 @@ impl VerifyCostRegime {
                         return 1.0;
                     }
                     if r <= 8 {
-                        // Hybrid Apple10 `1..=8`: `moe_gemv_w13_situ_q4_m8` + `moe_gemv_w2_q4_hw2_bf16_r8`
+                        // Hybrid Apple10 `1..=8`: `moe_gemv_w13_situ_q4_r8` + `moe_gemv_w2_q4_hw2_bf16_r8`
                         // (`13.0 ms` at `r=1`, `21.0 ms` at `r=8` single-lane, `~23.5 ms` across `2..8` lanes).
                         let expert_term = 0.060 * ((active_experts / k) - 1.0).max(0.0);
                         return (1.14 + expert_term + 0.024 * ((r - 2) as f32)).max(1.0);

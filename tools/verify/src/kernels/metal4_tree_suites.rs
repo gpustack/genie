@@ -28,10 +28,11 @@ use metal::nn::quant_tensor::{
     encode_attention_prefill_tensor_paged_split, encode_attention_prefill_tensor_paged_split_tree,
     encode_attention_prefill_tensor_paged_split_tree_int8,
     encode_attention_prefill_tensor_paged_with_scratch, encode_f32_to_f16_g64,
-    encode_q4_matmul_w4a16_mxu, encode_q4_matmul_w4a8_mxu, repack_q4_slices_to_mxu,
-    tensor_split_attn_plan, uses_attention_prefill_tensor_paged_split,
-    uses_attention_prefill_tensor_paged_split_prequant, MxuEpilogue, MxuGroupSize, MxuSchedule,
-    GDN_STEP_TREE_WY_DEFERRED_W16_KERNEL, QUANT_TENSOR_KERNELS,
+    encode_q4_matmul_w4a16_mxu, encode_q4_matmul_w4a8_mxu,
+    encode_swiglu_concat_bf16_gated_to_f16_g64, repack_q4_slices_to_mxu, tensor_split_attn_plan,
+    uses_attention_prefill_tensor_paged_split, uses_attention_prefill_tensor_paged_split_prequant,
+    MxuEpilogue, MxuGroupSize, MxuSchedule, GDN_STEP_TREE_WY_DEFERRED_W16_KERNEL,
+    QUANT_TENSOR_KERNELS,
 };
 use metal::nn::relpos_attention_split::{
     encode_relpos_paged_int8_tensor_gqa_split_batched_t16_opt,
@@ -251,6 +252,104 @@ pub(super) fn verify_mxu_w4a8_w4a16(inject_perturbation: bool) -> Result<SuiteOu
                 &mut got_a8,
                 TOL_ABS_W4A8,
                 TOL_REL_W4A8,
+                false,
+            )?;
+            worst_abs = worst_abs.max(a);
+            worst_rel = worst_rel.max(r);
+            cases += 1;
+        }
+    }
+
+    // Verify `swiglu_concat_bf16_gated_to_f16_g64` + `MxuEpilogue::AddF32` (including invalid-cols rejection).
+    {
+        let cols = 256usize;
+        let out_features = 128usize;
+        let down_w = CpuQ4Weight::generate(out_features, cols, 0xA109);
+        let (b_p, b_s, b_b) = down_w.upload(&device).map_err(gpu_err)?;
+        let mxu_down = repack_q4_slices_to_mxu(
+            &device,
+            cols,
+            MxuGroupSize::G64,
+            &[(out_features, &b_p, &b_s, &b_b)],
+        )
+        .map_err(gpu_err)?;
+
+        let dummy = device.buffer(4096).map_err(gpu_err)?;
+        let bad_enc = device.encode().map_err(gpu_err)?;
+        if encode_swiglu_concat_bf16_gated_to_f16_g64(
+            &bad_enc, 4, 96, &dummy, &dummy, &dummy, &dummy,
+        )
+        .is_ok()
+        {
+            return Err("swiglu_concat_bf16_gated_to_f16_g64 accepted non-64-aligned cols".into());
+        }
+        let _ = bad_enc.finish();
+
+        for &rows in &[5usize, 19] {
+            let gate_up_f32 = prng_f32(rows * 2 * cols, 0xA110 ^ rows as u64, 1.1);
+            let gate_up_bf16: Vec<u16> = gate_up_f32.iter().map(|&v| bf16_bits(v)).collect();
+            let row_logits = prng_f32(rows, 0xA120 ^ rows as u64, 1.8);
+            let residual = prng_f32(rows * out_features, 0xA130 ^ rows as u64, 0.6);
+
+            let mut act_f32 = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                let row_scale = 1.0f64 / (1.0f64 + (-f64::from(row_logits[r])).exp());
+                let base = r * 2 * cols;
+                for c in 0..cols {
+                    let g = f64::from(bf16_to_f32(gate_up_bf16[base + c]));
+                    let u = f64::from(bf16_to_f32(gate_up_bf16[base + cols + c]));
+                    let silu_g = g / (1.0 + (-g).exp());
+                    act_f32[r * cols + c] = (silu_g * u * row_scale) as f32;
+                }
+            }
+            let proj_f64 = down_w.cpu_matmul_f64(&act_f32, rows);
+            let ref_out: Vec<f32> = proj_f64
+                .into_iter()
+                .zip(residual.iter())
+                .map(|(p, &res)| (p + f64::from(res)) as f32)
+                .collect();
+
+            let b_gu = device
+                .buffer_from_bytes(&u16_bytes(&gate_up_bf16))
+                .map_err(gpu_err)?;
+            let b_rl = device
+                .buffer_from_bytes(&f32_bytes(&row_logits))
+                .map_err(gpu_err)?;
+            let b_xh = device.buffer(rows * cols * 2).map_err(gpu_err)?;
+            let b_xs = device
+                .buffer(w4a8_scales_bytes(rows, cols))
+                .map_err(gpu_err)?;
+            let b_out = device
+                .buffer_from_bytes(&f32_bytes(&residual))
+                .map_err(gpu_err)?;
+
+            let enc = device.encode().map_err(gpu_err)?;
+            encode_swiglu_concat_bf16_gated_to_f16_g64(
+                &enc, rows, cols, &b_gu, &b_rl, &b_xh, &b_xs,
+            )
+            .map_err(gpu_err)?;
+            encode_q4_matmul_w4a16_mxu(
+                &enc,
+                rows,
+                cols,
+                &b_xh,
+                &b_xs,
+                &mxu_down,
+                &b_out,
+                0,
+                None,
+                MxuEpilogue::AddF32,
+            )
+            .map_err(gpu_err)?;
+            enc.finish().map_err(gpu_err)?;
+
+            let mut got = b_out.read_f32().map_err(gpu_err)?;
+            let (a, r) = check_parity(
+                &format!("swiglu_concat_bf16_gated_to_f16_g64(rows={rows})"),
+                &ref_out,
+                &mut got,
+                TOL_ABS_W4A16,
+                TOL_REL_W4A16,
                 false,
             )?;
             worst_abs = worst_abs.max(a);

@@ -542,6 +542,250 @@ kernel void q8_matmul_row(device const float* x [[buffer(0)]],         // [rows,
     );
 }
 
+struct Q8MultiProj2Params {
+    uint rows;
+    uint in_features;
+    uint out0;
+    uint out1;
+    uint g0;
+    uint g1;
+    uint pad0;
+    uint pad1;
+};
+
+struct Q8MultiProj3Params {
+    uint rows;
+    uint in_features;
+    uint out0;
+    uint out1;
+    uint out2;
+    uint g0;
+    uint g1;
+    uint g2;
+};
+
+struct Q8MultiProj4Params {
+    uint rows;
+    uint in_features;
+    uint out0;
+    uint out1;
+    uint out2;
+    uint out3;
+    uint g0;
+    uint g1;
+    uint g2;
+    uint g3;
+    uint pad0;
+    uint pad1;
+};
+
+kernel void q8_matmul_row_pair(device const float* x [[buffer(0)]],
+                               device const uint* p0 [[buffer(1)]],
+                               device const ushort* s0 [[buffer(2)]],
+                               device const ushort* b0 [[buffer(3)]],
+                               device float* o0 [[buffer(4)]],
+                               device const uint* p1 [[buffer(5)]],
+                               device const ushort* s1 [[buffer(6)]],
+                               device const ushort* b1 [[buffer(7)]],
+                               device float* o1 [[buffer(8)]],
+                               constant Q8MultiProj2Params& params [[buffer(9)]],
+                               uint2 group [[threadgroup_position_in_grid]],
+                               uint2 grid_groups [[threadgroups_per_grid]],
+                               uint2 tg_threads [[threads_per_threadgroup]],
+                               uint lane [[thread_index_in_threadgroup]]) {
+    uint local_gx = group.x;
+    uint local_groups_x;
+    uint out_features;
+    device const uint* packed;
+    device const ushort* scales;
+    device const ushort* biases;
+    device float* out;
+    if (local_gx < params.g0) {
+        packed = p0;
+        scales = s0;
+        biases = b0;
+        out = o0;
+        out_features = params.out0;
+        local_groups_x = params.g0;
+    } else {
+        local_gx -= params.g0;
+        if (local_gx >= params.g1) {
+            return;
+        }
+        packed = p1;
+        scales = s1;
+        biases = b1;
+        out = o1;
+        out_features = params.out1;
+        local_groups_x = params.g1;
+    }
+    threadgroup float shared_part[Q68_ROW_SIMDGROUPS];
+    q68_matmul_row_impl<true>(
+        x,
+        packed,
+        scales,
+        biases,
+        out,
+        uint3(params.rows, out_features, params.in_features),
+        uint2(local_gx, group.y),
+        uint2(local_groups_x, grid_groups.y),
+        tg_threads,
+        lane,
+        shared_part
+    );
+}
+
+kernel void q8_matmul_row_triple(device const float* x [[buffer(0)]],
+                                 device const uint* p0 [[buffer(1)]],
+                                 device const ushort* s0 [[buffer(2)]],
+                                 device const ushort* b0 [[buffer(3)]],
+                                 device float* o0 [[buffer(4)]],
+                                 device const uint* p1 [[buffer(5)]],
+                                 device const ushort* s1 [[buffer(6)]],
+                                 device const ushort* b1 [[buffer(7)]],
+                                 device float* o1 [[buffer(8)]],
+                                 device const uint* p2 [[buffer(9)]],
+                                 device const ushort* s2 [[buffer(10)]],
+                                 device const ushort* b2 [[buffer(11)]],
+                                 device float* o2 [[buffer(12)]],
+                                 constant Q8MultiProj3Params& params [[buffer(13)]],
+                                 uint2 group [[threadgroup_position_in_grid]],
+                                 uint2 grid_groups [[threadgroups_per_grid]],
+                                 uint2 tg_threads [[threads_per_threadgroup]],
+                                 uint lane [[thread_index_in_threadgroup]]) {
+    uint local_gx = group.x;
+    uint local_groups_x;
+    uint out_features;
+    device const uint* packed;
+    device const ushort* scales;
+    device const ushort* biases;
+    device float* out;
+    const uint g01 = params.g0 + params.g1;
+    if (local_gx < params.g0) {
+        packed = p0;
+        scales = s0;
+        biases = b0;
+        out = o0;
+        out_features = params.out0;
+        local_groups_x = params.g0;
+    } else if (local_gx < g01) {
+        local_gx -= params.g0;
+        packed = p1;
+        scales = s1;
+        biases = b1;
+        out = o1;
+        out_features = params.out1;
+        local_groups_x = params.g1;
+    } else {
+        local_gx -= g01;
+        if (local_gx >= params.g2) {
+            return;
+        }
+        packed = p2;
+        scales = s2;
+        biases = b2;
+        out = o2;
+        out_features = params.out2;
+        local_groups_x = params.g2;
+    }
+    threadgroup float shared_part[Q68_ROW_SIMDGROUPS];
+    q68_matmul_row_impl<true>(
+        x,
+        packed,
+        scales,
+        biases,
+        out,
+        uint3(params.rows, out_features, params.in_features),
+        uint2(local_gx, group.y),
+        uint2(local_groups_x, grid_groups.y),
+        tg_threads,
+        lane,
+        shared_part
+    );
+}
+
+kernel void q8_matmul_row_quad(device const float* x [[buffer(0)]],
+                               device const uint* p0 [[buffer(1)]],
+                               device const ushort* s0 [[buffer(2)]],
+                               device const ushort* b0 [[buffer(3)]],
+                               device float* o0 [[buffer(4)]],
+                               device const uint* p1 [[buffer(5)]],
+                               device const ushort* s1 [[buffer(6)]],
+                               device const ushort* b1 [[buffer(7)]],
+                               device float* o1 [[buffer(8)]],
+                               device const uint* p2 [[buffer(9)]],
+                               device const ushort* s2 [[buffer(10)]],
+                               device const ushort* b2 [[buffer(11)]],
+                               device float* o2 [[buffer(12)]],
+                               device const uint* p3 [[buffer(13)]],
+                               device const ushort* s3 [[buffer(14)]],
+                               device const ushort* b3 [[buffer(15)]],
+                               device float* o3 [[buffer(16)]],
+                               constant Q8MultiProj4Params& params [[buffer(17)]],
+                               uint2 group [[threadgroup_position_in_grid]],
+                               uint2 grid_groups [[threadgroups_per_grid]],
+                               uint2 tg_threads [[threads_per_threadgroup]],
+                               uint lane [[thread_index_in_threadgroup]]) {
+    uint local_gx = group.x;
+    uint local_groups_x;
+    uint out_features;
+    device const uint* packed;
+    device const ushort* scales;
+    device const ushort* biases;
+    device float* out;
+    const uint g01 = params.g0 + params.g1;
+    const uint g012 = g01 + params.g2;
+    if (local_gx < params.g0) {
+        packed = p0;
+        scales = s0;
+        biases = b0;
+        out = o0;
+        out_features = params.out0;
+        local_groups_x = params.g0;
+    } else if (local_gx < g01) {
+        local_gx -= params.g0;
+        packed = p1;
+        scales = s1;
+        biases = b1;
+        out = o1;
+        out_features = params.out1;
+        local_groups_x = params.g1;
+    } else if (local_gx < g012) {
+        local_gx -= g01;
+        packed = p2;
+        scales = s2;
+        biases = b2;
+        out = o2;
+        out_features = params.out2;
+        local_groups_x = params.g2;
+    } else {
+        local_gx -= g012;
+        if (local_gx >= params.g3) {
+            return;
+        }
+        packed = p3;
+        scales = s3;
+        biases = b3;
+        out = o3;
+        out_features = params.out3;
+        local_groups_x = params.g3;
+    }
+    threadgroup float shared_part[Q68_ROW_SIMDGROUPS];
+    q68_matmul_row_impl<true>(
+        x,
+        packed,
+        scales,
+        biases,
+        out,
+        uint3(params.rows, out_features, params.in_features),
+        uint2(local_gx, group.y),
+        uint2(local_groups_x, grid_groups.y),
+        tg_threads,
+        lane,
+        shared_part
+    );
+}
+
 // Weight-reusing skinny (`M = 2..=8`) HMMA kernels:
 // - `N < 1024`: 256-thread (`NT = 1, S = 8`) `simdgroup_half8x8` HMMA (`512` warps on `N = 512`).
 // - `1024 <= N <= 4096`: 128-thread (`NT = 2, S = 4`) `simdgroup_half8x8` HMMA (`36 % 4 == 0`, 1-wave).
@@ -759,6 +1003,195 @@ kernel void q8_matmul_skinny(device const float* x [[buffer(0)]],        // [row
     } else {
         q68_matmul_skinny_tile<true, 2u, 8u>(
             x, packed, scales, biases, out, dims, group, sgi, lane, part
+        );
+    }
+}
+
+kernel void q8_matmul_skinny_pair(device const float* x [[buffer(0)]],
+                                  device const uint* p0 [[buffer(1)]],
+                                  device const ushort* s0 [[buffer(2)]],
+                                  device const ushort* b0 [[buffer(3)]],
+                                  device float* o0 [[buffer(4)]],
+                                  device const uint* p1 [[buffer(5)]],
+                                  device const ushort* s1 [[buffer(6)]],
+                                  device const ushort* b1 [[buffer(7)]],
+                                  device float* o1 [[buffer(8)]],
+                                  constant Q8MultiProj2Params& params [[buffer(9)]],
+                                  uint2 group [[threadgroup_position_in_grid]],
+                                  uint2 tg_threads [[threads_per_threadgroup]],
+                                  uint sgi [[simdgroup_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    uint local_gx = group.x;
+    uint out_features;
+    device const uint* packed;
+    device const ushort* scales;
+    device const ushort* biases;
+    device float* out;
+    if (local_gx < params.g0) {
+        packed = p0;
+        scales = s0;
+        biases = b0;
+        out = o0;
+        out_features = params.out0;
+    } else {
+        local_gx -= params.g0;
+        if (local_gx >= params.g1) {
+            return;
+        }
+        packed = p1;
+        scales = s1;
+        biases = b1;
+        out = o1;
+        out_features = params.out1;
+    }
+    threadgroup float part[8u * 2u * 64u];
+    const uint3 dims = uint3(params.rows, out_features, params.in_features);
+    const uint2 local_group = uint2(local_gx, group.y);
+    if (tg_threads.x >= 512u) {
+        q68_matmul_skinny_tile<true, 1u, 16u>(
+            x, packed, scales, biases, out, dims, local_group, sgi, lane, part
+        );
+    } else {
+        q68_matmul_skinny_tile<true, 2u, 8u>(
+            x, packed, scales, biases, out, dims, local_group, sgi, lane, part
+        );
+    }
+}
+
+kernel void q8_matmul_skinny_triple(device const float* x [[buffer(0)]],
+                                    device const uint* p0 [[buffer(1)]],
+                                    device const ushort* s0 [[buffer(2)]],
+                                    device const ushort* b0 [[buffer(3)]],
+                                    device float* o0 [[buffer(4)]],
+                                    device const uint* p1 [[buffer(5)]],
+                                    device const ushort* s1 [[buffer(6)]],
+                                    device const ushort* b1 [[buffer(7)]],
+                                    device float* o1 [[buffer(8)]],
+                                    device const uint* p2 [[buffer(9)]],
+                                    device const ushort* s2 [[buffer(10)]],
+                                    device const ushort* b2 [[buffer(11)]],
+                                    device float* o2 [[buffer(12)]],
+                                    constant Q8MultiProj3Params& params [[buffer(13)]],
+                                    uint2 group [[threadgroup_position_in_grid]],
+                                    uint2 tg_threads [[threads_per_threadgroup]],
+                                    uint sgi [[simdgroup_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+    uint local_gx = group.x;
+    uint out_features;
+    device const uint* packed;
+    device const ushort* scales;
+    device const ushort* biases;
+    device float* out;
+    const uint g01 = params.g0 + params.g1;
+    if (local_gx < params.g0) {
+        packed = p0;
+        scales = s0;
+        biases = b0;
+        out = o0;
+        out_features = params.out0;
+    } else if (local_gx < g01) {
+        local_gx -= params.g0;
+        packed = p1;
+        scales = s1;
+        biases = b1;
+        out = o1;
+        out_features = params.out1;
+    } else {
+        local_gx -= g01;
+        if (local_gx >= params.g2) {
+            return;
+        }
+        packed = p2;
+        scales = s2;
+        biases = b2;
+        out = o2;
+        out_features = params.out2;
+    }
+    threadgroup float part[8u * 2u * 64u];
+    const uint3 dims = uint3(params.rows, out_features, params.in_features);
+    const uint2 local_group = uint2(local_gx, group.y);
+    if (tg_threads.x >= 512u) {
+        q68_matmul_skinny_tile<true, 1u, 16u>(
+            x, packed, scales, biases, out, dims, local_group, sgi, lane, part
+        );
+    } else {
+        q68_matmul_skinny_tile<true, 2u, 8u>(
+            x, packed, scales, biases, out, dims, local_group, sgi, lane, part
+        );
+    }
+}
+
+kernel void q8_matmul_skinny_quad(device const float* x [[buffer(0)]],
+                                  device const uint* p0 [[buffer(1)]],
+                                  device const ushort* s0 [[buffer(2)]],
+                                  device const ushort* b0 [[buffer(3)]],
+                                  device float* o0 [[buffer(4)]],
+                                  device const uint* p1 [[buffer(5)]],
+                                  device const ushort* s1 [[buffer(6)]],
+                                  device const ushort* b1 [[buffer(7)]],
+                                  device float* o1 [[buffer(8)]],
+                                  device const uint* p2 [[buffer(9)]],
+                                  device const ushort* s2 [[buffer(10)]],
+                                  device const ushort* b2 [[buffer(11)]],
+                                  device float* o2 [[buffer(12)]],
+                                  device const uint* p3 [[buffer(13)]],
+                                  device const ushort* s3 [[buffer(14)]],
+                                  device const ushort* b3 [[buffer(15)]],
+                                  device float* o3 [[buffer(16)]],
+                                  constant Q8MultiProj4Params& params [[buffer(17)]],
+                                  uint2 group [[threadgroup_position_in_grid]],
+                                  uint2 tg_threads [[threads_per_threadgroup]],
+                                  uint sgi [[simdgroup_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    uint local_gx = group.x;
+    uint out_features;
+    device const uint* packed;
+    device const ushort* scales;
+    device const ushort* biases;
+    device float* out;
+    const uint g01 = params.g0 + params.g1;
+    const uint g012 = g01 + params.g2;
+    if (local_gx < params.g0) {
+        packed = p0;
+        scales = s0;
+        biases = b0;
+        out = o0;
+        out_features = params.out0;
+    } else if (local_gx < g01) {
+        local_gx -= params.g0;
+        packed = p1;
+        scales = s1;
+        biases = b1;
+        out = o1;
+        out_features = params.out1;
+    } else if (local_gx < g012) {
+        local_gx -= g01;
+        packed = p2;
+        scales = s2;
+        biases = b2;
+        out = o2;
+        out_features = params.out2;
+    } else {
+        local_gx -= g012;
+        if (local_gx >= params.g3) {
+            return;
+        }
+        packed = p3;
+        scales = s3;
+        biases = b3;
+        out = o3;
+        out_features = params.out3;
+    }
+    threadgroup float part[8u * 2u * 64u];
+    const uint3 dims = uint3(params.rows, out_features, params.in_features);
+    const uint2 local_group = uint2(local_gx, group.y);
+    if (tg_threads.x >= 512u) {
+        q68_matmul_skinny_tile<true, 1u, 16u>(
+            x, packed, scales, biases, out, dims, local_group, sgi, lane, part
+        );
+    } else {
+        q68_matmul_skinny_tile<true, 2u, 8u>(
+            x, packed, scales, biases, out, dims, local_group, sgi, lane, part
         );
     }
 }

@@ -1795,8 +1795,13 @@ mod tests {
             );
             assert!(pruned.tokens.len() >= 3 && pruned.tokens.len() <= prev_w);
             assert_eq!(pruned.parent[0], -1);
-            for r in 1..pruned.tokens.len() {
-                let p = pruned.parent[r];
+            for (r, &p) in pruned
+                .parent
+                .iter()
+                .enumerate()
+                .take(pruned.tokens.len())
+                .skip(1)
+            {
                 assert!(
                     p >= 0 && (p as usize) < r,
                     "invalid parent[{r}] = {p} at floor={floor}"

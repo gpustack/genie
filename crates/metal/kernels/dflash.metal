@@ -1110,7 +1110,7 @@ kernel void dflash_draft_attention(device const float* q [[buffer(0)]],         
                                    constant uint4& dims [[buffer(6)]],             // (rows, qheads, head_dim, window)
                                    constant uint2& shape [[buffer(7)]],            // (kheads, context_rows)
                                    constant float& scale [[buffer(8)]],
-                                   constant uint& flags [[buffer(9)]],             // 0=fp32 ring 1-row/tg, 1=bf16 ring 2-row/tg
+                                   constant uint& flags [[buffer(9)]],             // bits[0..1]: 0=fp32 ring, 1=bf16 2-row/tg, 2=bf16 1-row/head; bit[2]: causal block
                                    uint2 group [[threadgroup_position_in_grid]],
                                    uint lane [[thread_index_in_threadgroup]]) {
     uint rows = dims.x;
@@ -1122,27 +1122,33 @@ kernel void dflash_draft_attention(device const float* q [[buffer(0)]],         
         return;
     }
 
+    uint ring_mode = flags & 3u;
+    bool is_causal = (flags & 4u) != 0u;
     uint repeat = qheads / kheads;
     uint visible = context + rows;
 
-    // Shared-KV 2-row-per-threadgroup + BF16 ring fast path (`flags == 1u`):
-    // Dispatched as `(ceil_div(rows, 2), kheads, 256)`. Each threadgroup streams
-    // the compact BF16 ring (`ushort4`) once across 2 query rows x 4 GQA heads =
-    // 8 query vectors, cutting ring memory footprint by 2x and ring bandwidth by 4x
-    // while keeping 32 active threadgroups across Apple8 / Apple10 GPUs.
-    if (flags == 1u && head_dim == 128u && repeat == 4u && qheads == kheads * 4u) {
+    // Shared-KV 2-row-per-threadgroup + BF16 ring fast path (`ring_mode == 1u`):
+    // Dispatched as `(ceil_div(rows, 2), qheads / 4, 256)` for any GQA ratio that is
+    // a multiple of 4 (`repeat = 4, 8, 16, ...`). Each threadgroup streams the compact
+    // BF16 ring (`ushort4`) once across 2 query rows x 4 query heads = 8 query vectors.
+    if (ring_mode == 1u && head_dim == 128u && repeat >= 4u && (repeat & 3u) == 0u && qheads == kheads * repeat) {
         constexpr uint GQA4_SG = 8u;
+        uint head_groups = qheads >> 2u;
         uint t0 = group.x * 2u;
         uint t1 = t0 + 1u;
         bool has_t1 = t1 < rows;
-        uint kvh = group.y;
+        uint hg = group.y;
         uint sg = lane >> 5u;
         uint sl = lane & 31u;
-        if (t0 >= rows || kvh >= kheads || sg >= GQA4_SG) {
+        if (t0 >= rows || hg >= head_groups || sg >= GQA4_SG) {
             return;
         }
-        uint h0 = kvh * 4u;
-        if (visible == 0u) {
+        uint h0 = hg * 4u;
+        uint kvh = h0 / repeat;
+        uint vis0 = is_causal ? (context + t0 + 1u) : visible;
+        uint vis1 = is_causal ? (context + t1 + 1u) : visible;
+        uint vis_max = has_t1 ? vis1 : vis0;
+        if (vis_max == 0u) {
             if (sg == 0u) {
                 #pragma unroll
                 for (uint qi = 0u; qi < 4u; ++qi) {
@@ -1189,7 +1195,7 @@ kernel void dflash_draft_attention(device const float* q [[buffer(0)]],         
             denom1[qi] = 0.0f;
         }
 
-        for (uint j = sg; j < visible; j += GQA4_SG) {
+        for (uint j = sg; j < vis_max; j += GQA4_SG) {
             float4 kv;
             float4 vv;
             if (j < context) {
@@ -1214,22 +1220,24 @@ kernel void dflash_draft_attention(device const float* q [[buffer(0)]],         
 
             // `score` is uniform across all 32 lanes of the simdgroup, so lazy-max
             // rescaling is warp-uniform and avoids ~98% of rescale exp2 + vector muls.
-            #pragma unroll
-            for (uint qi = 0u; qi < 4u; ++qi) {
-                float partial = fma(qv0[qi].x, kv.x, fma(qv0[qi].y, kv.y, fma(qv0[qi].z, kv.z, qv0[qi].w * kv.w)));
-                float score = simd_sum(partial);
-                if (score > rmax0[qi]) {
-                    float rescale = (denom0[qi] > 0.0f) ? fast::exp2(rmax0[qi] - score) : 0.0f;
-                    denom0[qi] = fma(denom0[qi], rescale, 1.0f);
-                    acc0[qi] = fma(acc0[qi], float4(rescale), vv);
-                    rmax0[qi] = score;
-                } else {
-                    float weight = fast::exp2(score - rmax0[qi]);
-                    denom0[qi] += weight;
-                    acc0[qi] = fma(float4(weight), vv, acc0[qi]);
+            if (j < vis0) {
+                #pragma unroll
+                for (uint qi = 0u; qi < 4u; ++qi) {
+                    float partial = fma(qv0[qi].x, kv.x, fma(qv0[qi].y, kv.y, fma(qv0[qi].z, kv.z, qv0[qi].w * kv.w)));
+                    float score = simd_sum(partial);
+                    if (score > rmax0[qi]) {
+                        float rescale = (denom0[qi] > 0.0f) ? fast::exp2(rmax0[qi] - score) : 0.0f;
+                        denom0[qi] = fma(denom0[qi], rescale, 1.0f);
+                        acc0[qi] = fma(acc0[qi], float4(rescale), vv);
+                        rmax0[qi] = score;
+                    } else {
+                        float weight = fast::exp2(score - rmax0[qi]);
+                        denom0[qi] += weight;
+                        acc0[qi] = fma(float4(weight), vv, acc0[qi]);
+                    }
                 }
             }
-            if (has_t1) {
+            if (has_t1 && j < vis1) {
                 #pragma unroll
                 for (uint qi = 0u; qi < 4u; ++qi) {
                     float partial = fma(qv1[qi].x, kv.x, fma(qv1[qi].y, kv.y, fma(qv1[qi].z, kv.z, qv1[qi].w * kv.w)));
@@ -1300,19 +1308,21 @@ kernel void dflash_draft_attention(device const float* q [[buffer(0)]],         
     }
 
     // Fast path: 8-simdgroup split-K 1-pass online softmax + 4-way GQA sharing
-    // in registers for `head_dim == 128, repeat == 4` (dispatched as
-    // `(rows, kheads, 256)`). Reads each K/V row once across all 4 query heads
-    // and splits the context length 8-way across simdgroups inside each TG.
-    if (head_dim == 128u && repeat == 4u && qheads == kheads * 4u) {
+    // in registers for `head_dim == 128, repeat % 4 == 0` with FP32 rings
+    // (dispatched as `(rows, qheads / 4, 256)`).
+    if (ring_mode == 0u && head_dim == 128u && repeat >= 4u && (repeat & 3u) == 0u && qheads == kheads * repeat) {
         constexpr uint GQA4_SG = 8u;
-        uint kvh = group.y;
+        uint head_groups = qheads >> 2u;
+        uint hg = group.y;
         uint sg = lane >> 5u;
         uint sl = lane & 31u;
-        if (t >= rows || kvh >= kheads || sg >= GQA4_SG) {
+        if (t >= rows || hg >= head_groups || sg >= GQA4_SG) {
             return;
         }
-        uint h0 = kvh * 4u;
-        if (visible == 0u) {
+        uint h0 = hg * 4u;
+        uint kvh = h0 / repeat;
+        uint row_vis = is_causal ? (context + t + 1u) : visible;
+        if (row_vis == 0u) {
             if (sg == 0u) {
                 #pragma unroll
                 for (uint qi = 0u; qi < 4u; ++qi) {
@@ -1335,7 +1345,7 @@ kernel void dflash_draft_attention(device const float* q [[buffer(0)]],         
             rmax[qi] = -INFINITY;
             denom[qi] = 0.0f;
         }
-        for (uint j = sg; j < visible; j += GQA4_SG) {
+        for (uint j = sg; j < row_vis; j += GQA4_SG) {
             device const float* krow = (j < context)
                 ? keys + (ulong(j) * kheads + kvh) * 128u
                 : block_keys + (ulong(j - context) * kheads + kvh) * 128u;
@@ -1403,8 +1413,9 @@ kernel void dflash_draft_attention(device const float* q [[buffer(0)]],         
     }
 
     uint kvh = h / repeat;
+    uint row_vis = is_causal ? (context + t + 1u) : visible;
     device float* orow = out + (ulong(t) * qheads + h) * head_dim;
-    if (visible == 0u) {
+    if (row_vis == 0u) {
         for (uint d = lane; d < head_dim; d += DRAFT_ATTENTION_LANES) {
             orow[d] = 0.0f;
         }
@@ -1412,14 +1423,27 @@ kernel void dflash_draft_attention(device const float* q [[buffer(0)]],         
     }
 
     device const float* qrow = q + (ulong(t) * qheads + h) * head_dim;
+    device const ushort* ring_k_bf16 = reinterpret_cast<device const ushort*>(keys);
+    device const ushort* ring_v_bf16 = reinterpret_cast<device const ushort*>(values);
     if (head_dim == 128u) {
         float4 qv = reinterpret_cast<device const float4*>(qrow)[lane];
         float running_max = -INFINITY;
-        for (uint j = 0; j < visible; ++j) {
-            device const float* krow = (j < context)
-                ? keys + (ulong(j) * kheads + kvh) * 128u
-                : block_keys + (ulong(j - context) * kheads + kvh) * 128u;
-            float4 kv = reinterpret_cast<device const float4*>(krow)[lane];
+        for (uint j = 0; j < row_vis; ++j) {
+            float4 kv;
+            if (j < context && ring_mode == 2u) {
+                ulong off = (ulong(j) * kheads + kvh) * 128ul;
+                ushort4 kb = reinterpret_cast<device const ushort4*>(ring_k_bf16 + off)[lane];
+                kv = float4(
+                    dflash_bf16_to_f32(kb.x),
+                    dflash_bf16_to_f32(kb.y),
+                    dflash_bf16_to_f32(kb.z),
+                    dflash_bf16_to_f32(kb.w));
+            } else {
+                device const float* krow = (j < context)
+                    ? keys + (ulong(j) * kheads + kvh) * 128u
+                    : block_keys + (ulong(j - context) * kheads + kvh) * 128u;
+                kv = reinterpret_cast<device const float4*>(krow)[lane];
+            }
             float partial = fma(qv.x, kv.x, fma(qv.y, kv.y, fma(qv.z, kv.z, qv.w * kv.w)));
             float dot = simd_sum(partial);
             running_max = max(running_max, dot * scale);
@@ -1427,19 +1451,37 @@ kernel void dflash_draft_attention(device const float* q [[buffer(0)]],         
 
         float4 acc = float4(0.0f);
         float denominator = 0.0f;
-        for (uint j = 0; j < visible; ++j) {
-            device const float* krow = (j < context)
-                ? keys + (ulong(j) * kheads + kvh) * 128u
-                : block_keys + (ulong(j - context) * kheads + kvh) * 128u;
-            float4 kv = reinterpret_cast<device const float4*>(krow)[lane];
+        for (uint j = 0; j < row_vis; ++j) {
+            float4 kv;
+            float4 vv;
+            if (j < context && ring_mode == 2u) {
+                ulong off = (ulong(j) * kheads + kvh) * 128ul;
+                ushort4 kb = reinterpret_cast<device const ushort4*>(ring_k_bf16 + off)[lane];
+                ushort4 vb = reinterpret_cast<device const ushort4*>(ring_v_bf16 + off)[lane];
+                kv = float4(
+                    dflash_bf16_to_f32(kb.x),
+                    dflash_bf16_to_f32(kb.y),
+                    dflash_bf16_to_f32(kb.z),
+                    dflash_bf16_to_f32(kb.w));
+                vv = float4(
+                    dflash_bf16_to_f32(vb.x),
+                    dflash_bf16_to_f32(vb.y),
+                    dflash_bf16_to_f32(vb.z),
+                    dflash_bf16_to_f32(vb.w));
+            } else {
+                device const float* krow = (j < context)
+                    ? keys + (ulong(j) * kheads + kvh) * 128u
+                    : block_keys + (ulong(j - context) * kheads + kvh) * 128u;
+                device const float* vrow = (j < context)
+                    ? values + (ulong(j) * kheads + kvh) * 128u
+                    : block_values + (ulong(j - context) * kheads + kvh) * 128u;
+                kv = reinterpret_cast<device const float4*>(krow)[lane];
+                vv = reinterpret_cast<device const float4*>(vrow)[lane];
+            }
             float partial = fma(qv.x, kv.x, fma(qv.y, kv.y, fma(qv.z, kv.z, qv.w * kv.w)));
             float dot = simd_sum(partial);
             float weight = exp(dot * scale - running_max);
             denominator += weight;
-            device const float* vrow = (j < context)
-                ? values + (ulong(j) * kheads + kvh) * 128u
-                : block_values + (ulong(j - context) * kheads + kvh) * 128u;
-            float4 vv = reinterpret_cast<device const float4*>(vrow)[lane];
             acc = fma(float4(weight), vv, acc);
         }
 
@@ -1449,13 +1491,20 @@ kernel void dflash_draft_attention(device const float* q [[buffer(0)]],         
     }
 
     float running_max = -INFINITY;
-    for (uint j = 0; j < visible; ++j) {
-        device const float* krow = (j < context)
-            ? keys + (ulong(j) * kheads + kvh) * head_dim
-            : block_keys + (ulong(j - context) * kheads + kvh) * head_dim;
+    for (uint j = 0; j < row_vis; ++j) {
         float partial = 0.0f;
-        for (uint d = lane; d < head_dim; d += DRAFT_ATTENTION_LANES) {
-            partial = fma(qrow[d], krow[d], partial);
+        if (j < context && ring_mode == 2u) {
+            ulong off = (ulong(j) * kheads + kvh) * head_dim;
+            for (uint d = lane; d < head_dim; d += DRAFT_ATTENTION_LANES) {
+                partial = fma(qrow[d], dflash_bf16_to_f32(ring_k_bf16[off + d]), partial);
+            }
+        } else {
+            device const float* krow = (j < context)
+                ? keys + (ulong(j) * kheads + kvh) * head_dim
+                : block_keys + (ulong(j - context) * kheads + kvh) * head_dim;
+            for (uint d = lane; d < head_dim; d += DRAFT_ATTENTION_LANES) {
+                partial = fma(qrow[d], krow[d], partial);
+            }
         }
         running_max = max(running_max, simd_sum(partial) * scale);
     }
@@ -1465,21 +1514,33 @@ kernel void dflash_draft_attention(device const float* q [[buffer(0)]],         
     }
 
     float denominator = 0.0f;
-    for (uint j = 0; j < visible; ++j) {
-        device const float* krow = (j < context)
-            ? keys + (ulong(j) * kheads + kvh) * head_dim
-            : block_keys + (ulong(j - context) * kheads + kvh) * head_dim;
+    for (uint j = 0; j < row_vis; ++j) {
         float partial = 0.0f;
-        for (uint d = lane; d < head_dim; d += DRAFT_ATTENTION_LANES) {
-            partial = fma(qrow[d], krow[d], partial);
-        }
-        float weight = exp(simd_sum(partial) * scale - running_max);
-        denominator += weight;
-        device const float* vrow = (j < context)
-            ? values + (ulong(j) * kheads + kvh) * head_dim
-            : block_values + (ulong(j - context) * kheads + kvh) * head_dim;
-        for (uint d = lane; d < head_dim; d += DRAFT_ATTENTION_LANES) {
-            orow[d] = fma(weight, vrow[d], orow[d]);
+        if (j < context && ring_mode == 2u) {
+            ulong off = (ulong(j) * kheads + kvh) * head_dim;
+            for (uint d = lane; d < head_dim; d += DRAFT_ATTENTION_LANES) {
+                partial = fma(qrow[d], dflash_bf16_to_f32(ring_k_bf16[off + d]), partial);
+            }
+            float weight = exp(simd_sum(partial) * scale - running_max);
+            denominator += weight;
+            for (uint d = lane; d < head_dim; d += DRAFT_ATTENTION_LANES) {
+                orow[d] = fma(weight, dflash_bf16_to_f32(ring_v_bf16[off + d]), orow[d]);
+            }
+        } else {
+            device const float* krow = (j < context)
+                ? keys + (ulong(j) * kheads + kvh) * head_dim
+                : block_keys + (ulong(j - context) * kheads + kvh) * head_dim;
+            for (uint d = lane; d < head_dim; d += DRAFT_ATTENTION_LANES) {
+                partial = fma(qrow[d], krow[d], partial);
+            }
+            float weight = exp(simd_sum(partial) * scale - running_max);
+            denominator += weight;
+            device const float* vrow = (j < context)
+                ? values + (ulong(j) * kheads + kvh) * head_dim
+                : block_values + (ulong(j - context) * kheads + kvh) * head_dim;
+            for (uint d = lane; d < head_dim; d += DRAFT_ATTENTION_LANES) {
+                orow[d] = fma(weight, vrow[d], orow[d]);
+            }
         }
     }
 

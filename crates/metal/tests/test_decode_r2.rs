@@ -1,19 +1,19 @@
 //! Numerical parity, routing/override gates, validation rejection, and GPU
 //! microbenchmark comparison for Apple8 `M = 2..=3` register-tiled Q4 decode
-//! (`q4_decode_m2` / `q4_decode_m3`).
+//! (`q4_decode_r2` / `q4_decode_r3`).
 
 use std::time::Instant;
 
 use metal::attribution::KernelFamily;
 use metal::identity::GpuFamily::{Apple10, Apple7, Apple8, Apple9, Metal3, Metal4};
 use metal::nn::{
-    encode_q4_decode_m2, encode_q4_matmul_row_group, encode_q4_matmul_scalar,
-    encode_q4_matmul_skinny, q4_decode_m2_plan, Buffer, Device, GpuError,
-    Q4_DECODE_M2_17408_KERNEL, Q4_DECODE_M2_5120_KERNEL, Q4_DECODE_M2_6144_KERNEL,
-    Q4_DECODE_M2_KERNEL, Q4_DECODE_M2_KERNELS, Q4_DECODE_M2_LANES, Q4_DECODE_M2_N1_KERNEL,
-    Q4_DECODE_M2_N1_ROWS_PER_GROUP, Q4_DECODE_M2_ROWS_PER_GROUP, Q4_DECODE_M3_17408_KERNEL,
-    Q4_DECODE_M3_5120_KERNEL, Q4_DECODE_M3_6144_KERNEL, Q4_DECODE_M3_KERNEL,
-    Q4_DECODE_M3_N1_KERNEL, Q4_ROW_GROUP_KERNEL, Q4_ROW_KERNEL, Q4_TENSOR_KERNEL,
+    encode_q4_decode_r2, encode_q4_matmul_row_group, encode_q4_matmul_scalar,
+    encode_q4_matmul_skinny, q4_decode_r2_plan, Buffer, Device, GpuError,
+    Q4_DECODE_R2_17408_KERNEL, Q4_DECODE_R2_5120_KERNEL, Q4_DECODE_R2_6144_KERNEL,
+    Q4_DECODE_R2_KERNEL, Q4_DECODE_R2_KERNELS, Q4_DECODE_R2_LANES, Q4_DECODE_R2_N1_KERNEL,
+    Q4_DECODE_R2_N1_ROWS_PER_GROUP, Q4_DECODE_R2_ROWS_PER_GROUP, Q4_DECODE_R3_17408_KERNEL,
+    Q4_DECODE_R3_5120_KERNEL, Q4_DECODE_R3_6144_KERNEL, Q4_DECODE_R3_KERNEL,
+    Q4_DECODE_R3_N1_KERNEL, Q4_ROW_GROUP_KERNEL, Q4_ROW_KERNEL, Q4_TENSOR_KERNEL,
 };
 use metal::routing::{DeviceFacts, KernelOverrides, RoutingPlan};
 
@@ -195,8 +195,8 @@ fn parity_gate_rejects_excess_error_non_finite_and_guard_clobber() {
 }
 
 #[test]
-fn routing_attribution_and_plan_gate_decode_m2_strictly_to_apple8() -> Result<(), GpuError> {
-    for &kernel in Q4_DECODE_M2_KERNELS {
+fn routing_attribution_and_plan_gate_decode_r2_strictly_to_apple8() -> Result<(), GpuError> {
+    for &kernel in Q4_DECODE_R2_KERNELS {
         assert_eq!(
             KernelFamily::classify(kernel),
             KernelFamily::Matmul,
@@ -204,9 +204,10 @@ fn routing_attribution_and_plan_gate_decode_m2_strictly_to_apple8() -> Result<()
         );
     }
 
-    assert!(KernelOverrides::parse("decode_m2").disable_decode_m2);
-    assert!(KernelOverrides::parse("  DECODE_M2 ").disable_decode_m2);
-    assert!(!KernelOverrides::default().disable_decode_m2);
+    assert!(KernelOverrides::parse("decode_r2").disable_decode_r2);
+    assert!(KernelOverrides::parse("  DECODE_R2 ").disable_decode_r2);
+    assert!(KernelOverrides::parse("decode_m2").disable_decode_r2);
+    assert!(!KernelOverrides::default().disable_decode_r2);
 
     for arch in [
         None,
@@ -224,7 +225,7 @@ fn routing_attribution_and_plan_gate_decode_m2_strictly_to_apple8() -> Result<()
             let expected =
                 matches!(arch, Some(Apple8 | Apple10)) && matches!(metal, Some(Metal3 | Metal4));
             assert_eq!(
-                plan.supports_decode_m2(),
+                plan.supports_decode_r2(),
                 expected,
                 "arch={arch:?}, metal={metal:?}"
             );
@@ -232,51 +233,51 @@ fn routing_attribution_and_plan_gate_decode_m2_strictly_to_apple8() -> Result<()
     }
 
     // Plan selection: narrow outputs (O <= 256), specialized K, and general K % 64 == 0.
-    let p_m2_n1 = q4_decode_m2_plan(2, 48, 5120)?;
-    assert_eq!(p_m2_n1.kernel, Q4_DECODE_M2_N1_KERNEL);
+    let p_r2_n1 = q4_decode_r2_plan(2, 48, 5120)?;
+    assert_eq!(p_r2_n1.kernel, Q4_DECODE_R2_N1_KERNEL);
     assert_eq!(
-        (p_m2_n1.rows_per_group, p_m2_n1.groups_x, p_m2_n1.threads),
-        (Q4_DECODE_M2_N1_ROWS_PER_GROUP, 24, 64)
+        (p_r2_n1.rows_per_group, p_r2_n1.groups_x, p_r2_n1.threads),
+        (Q4_DECODE_R2_N1_ROWS_PER_GROUP, 24, 64)
     );
 
-    let p_m3_n1 = q4_decode_m2_plan(3, 256, 6144)?;
-    assert_eq!(p_m3_n1.kernel, Q4_DECODE_M3_N1_KERNEL);
+    let p_r3_n1 = q4_decode_r2_plan(3, 256, 6144)?;
+    assert_eq!(p_r3_n1.kernel, Q4_DECODE_R3_N1_KERNEL);
     assert_eq!(
-        (p_m3_n1.rows_per_group, p_m3_n1.groups_x, p_m3_n1.threads),
-        (Q4_DECODE_M2_N1_ROWS_PER_GROUP, 128, 64)
+        (p_r3_n1.rows_per_group, p_r3_n1.groups_x, p_r3_n1.threads),
+        (Q4_DECODE_R2_N1_ROWS_PER_GROUP, 128, 64)
     );
 
     for (rows, k, expected_kernel) in [
-        (2usize, 5120usize, Q4_DECODE_M2_5120_KERNEL),
-        (2, 6144, Q4_DECODE_M2_6144_KERNEL),
-        (2, 17408, Q4_DECODE_M2_17408_KERNEL),
-        (2, 768, Q4_DECODE_M2_KERNEL),
-        (3, 5120, Q4_DECODE_M3_5120_KERNEL),
-        (3, 6144, Q4_DECODE_M3_6144_KERNEL),
-        (3, 17408, Q4_DECODE_M3_17408_KERNEL),
-        (3, 320, Q4_DECODE_M3_KERNEL),
+        (2usize, 5120usize, Q4_DECODE_R2_5120_KERNEL),
+        (2, 6144, Q4_DECODE_R2_6144_KERNEL),
+        (2, 17408, Q4_DECODE_R2_17408_KERNEL),
+        (2, 768, Q4_DECODE_R2_KERNEL),
+        (3, 5120, Q4_DECODE_R3_5120_KERNEL),
+        (3, 6144, Q4_DECODE_R3_6144_KERNEL),
+        (3, 17408, Q4_DECODE_R3_17408_KERNEL),
+        (3, 320, Q4_DECODE_R3_KERNEL),
     ] {
-        let p = q4_decode_m2_plan(rows, 5120, k)?;
+        let p = q4_decode_r2_plan(rows, 5120, k)?;
         assert_eq!(p.kernel, expected_kernel);
         assert_eq!(
             (p.rows_per_group, p.groups_x, p.threads),
-            (Q4_DECODE_M2_ROWS_PER_GROUP, 640, Q4_DECODE_M2_LANES)
+            (Q4_DECODE_R2_ROWS_PER_GROUP, 640, Q4_DECODE_R2_LANES)
         );
     }
 
-    // Real host device check: Apple8/Apple10 row-routed devices offer decode_m2.
+    // Real host device check: Apple8/Apple10 row-routed devices offer decode_r2.
     let device = Device::open(&[Q4_ROW_KERNEL, Q4_TENSOR_KERNEL])?;
     if matches!(device.architecture(), Some(Apple8 | Apple10)) && device.supports_row_matmul() {
         assert!(
-            device.supports_decode_m2(),
-            "supports_decode_m2() should be true on Apple8/Apple10 row-routed devices"
+            device.supports_decode_r2(),
+            "supports_decode_r2() should be true on Apple8/Apple10 row-routed devices"
         );
     }
     Ok(())
 }
 
 #[test]
-fn encode_q4_decode_m2_rejects_invalid_shapes_and_bindings() -> Result<(), GpuError> {
+fn encode_q4_decode_r2_rejects_invalid_shapes_and_bindings() -> Result<(), GpuError> {
     let device = Device::open(&[Q4_ROW_KERNEL])?;
     let weight = Weight::build(&device, 64, 256)?;
     let x = device.buffer_from_bytes(&bytes_of_f32(&values(4 * 256, 19)))?;
@@ -284,7 +285,7 @@ fn encode_q4_decode_m2_rejects_invalid_shapes_and_bindings() -> Result<(), GpuEr
 
     for bad_rows in [0usize, 1, 4, 8, 16] {
         let enc = device.encode()?;
-        let res = encode_q4_decode_m2(
+        let res = encode_q4_decode_r2(
             &enc,
             bad_rows,
             64,
@@ -301,7 +302,7 @@ fn encode_q4_decode_m2_rejects_invalid_shapes_and_bindings() -> Result<(), GpuEr
 
     for (bad_out, bad_in) in [(0usize, 256usize), (64, 0), (64, 63), (64, 96)] {
         let enc = device.encode()?;
-        let res = encode_q4_decode_m2(
+        let res = encode_q4_decode_r2(
             &enc,
             2,
             bad_out,
@@ -319,7 +320,7 @@ fn encode_q4_decode_m2_rejects_invalid_shapes_and_bindings() -> Result<(), GpuEr
     // Misaligned activation view (4B offset instead of 16B) must be rejected.
     let unaligned_x = device.buffer_view(&x, 4, 2 * 256 * 4)?;
     let enc = device.encode()?;
-    assert!(encode_q4_decode_m2(
+    assert!(encode_q4_decode_r2(
         &enc,
         2,
         64,
@@ -337,7 +338,7 @@ fn encode_q4_decode_m2_rejects_invalid_shapes_and_bindings() -> Result<(), GpuEr
     let big_packed = device.buffer(64 * 32 * 4 + 16)?;
     let unaligned_packed = device.buffer_view(&big_packed, 4, 64 * 32 * 4)?;
     let enc = device.encode()?;
-    assert!(encode_q4_decode_m2(
+    assert!(encode_q4_decode_r2(
         &enc,
         2,
         64,
@@ -354,7 +355,7 @@ fn encode_q4_decode_m2_rejects_invalid_shapes_and_bindings() -> Result<(), GpuEr
     // Short output buffer must be rejected.
     let short_out = device.buffer(2 * 64 * 4 - 4)?;
     let enc = device.encode()?;
-    assert!(encode_q4_decode_m2(
+    assert!(encode_q4_decode_r2(
         &enc,
         2,
         64,
@@ -372,7 +373,7 @@ fn encode_q4_decode_m2_rejects_invalid_shapes_and_bindings() -> Result<(), GpuEr
 }
 
 #[test]
-fn decode_m2_and_m3_match_fp32_reference_and_row_group_across_shapes() -> Result<(), GpuError> {
+fn decode_r2_and_r3_match_fp32_reference_and_row_group_across_shapes() -> Result<(), GpuError> {
     let device = Device::open(&[Q4_ROW_KERNEL, Q4_ROW_GROUP_KERNEL, "q4_matmul"])?;
     let guard_pad = 32usize;
 
@@ -434,7 +435,7 @@ fn decode_m2_and_m3_match_fp32_reference_and_row_group_across_shapes() -> Result
                     &ref_buf,
                 ],
             )?;
-            encode_q4_decode_m2(
+            encode_q4_decode_r2(
                 &enc,
                 rows,
                 out_features,
@@ -453,7 +454,7 @@ fn decode_m2_and_m3_match_fp32_reference_and_row_group_across_shapes() -> Result
                 verify_against_fp32_reference(&reference, &guarded, guard_pad, MAX_ABS_TOLERANCE)
                     .unwrap_or_else(|err| {
                         panic!(
-                            "q4_decode_m{rows} failed FP32 parity at O={out_features}, K={in_features}: {err}"
+                            "q4_decode_r{rows} failed FP32 parity at O={out_features}, K={in_features}: {err}"
                         )
                     });
             global_worst_abs = global_worst_abs.max(worst_abs);
@@ -480,7 +481,7 @@ fn decode_m2_and_m3_match_fp32_reference_and_row_group_across_shapes() -> Result
                     assert_eq!(
                         exp.to_bits(),
                         got.to_bits(),
-                        "q4_decode_m{rows} bit mismatch vs row_group at O={out_features}, K={in_features}, idx={idx}: \
+                        "q4_decode_r{rows} bit mismatch vs row_group at O={out_features}, K={in_features}, idx={idx}: \
                          exp={exp} ({:#010x}) vs got={got} ({:#010x})",
                         exp.to_bits(),
                         got.to_bits()
@@ -490,14 +491,14 @@ fn decode_m2_and_m3_match_fp32_reference_and_row_group_across_shapes() -> Result
         }
     }
     println!(
-        "decode_m2/m3 parity OK across {} shapes: global_worst_abs={global_worst_abs:.3e}",
+        "decode_r2/r3 parity OK across {} shapes: global_worst_abs={global_worst_abs:.3e}",
         shapes.len()
     );
     Ok(())
 }
 
 #[test]
-fn decode_m2_local_gpu_timing_comparison_vs_skinny_and_row_group() -> Result<(), GpuError> {
+fn decode_r2_local_gpu_timing_comparison_vs_skinny_and_row_group() -> Result<(), GpuError> {
     let device = Device::open(&[Q4_ROW_KERNEL, Q4_ROW_GROUP_KERNEL])?;
     let shapes: &[(usize, usize)] = &[
         (17408, 5120),
@@ -526,7 +527,7 @@ fn decode_m2_local_gpu_timing_comparison_vs_skinny_and_row_group() -> Result<(),
         let x2 = x3.f32_rows(0, 2, in_features)?;
         let enc = device.encode()?;
         for _ in 0..80 {
-            encode_q4_decode_m2(
+            encode_q4_decode_r2(
                 &enc,
                 2,
                 out_features,
@@ -559,7 +560,7 @@ fn decode_m2_local_gpu_timing_comparison_vs_skinny_and_row_group() -> Result<(),
                     let enc = device.encode()?;
                     for _ in 0..n {
                         match kind {
-                            "decode_m" => encode_q4_decode_m2(
+                            "decode_r" => encode_q4_decode_r2(
                                 &enc,
                                 rows,
                                 out_features,
@@ -609,17 +610,17 @@ fn decode_m2_local_gpu_timing_comparison_vs_skinny_and_row_group() -> Result<(),
                 Ok(samples[trials / 2])
             };
 
-            let us_m = bench("decode_m")?;
+            let us_r = bench("decode_r")?;
             let us_skinny = bench("skinny")?;
             let us_rg = bench("row_group")?;
-            let gbps_m = (weight_bytes / 1e9) / (us_m * 1e-6);
+            let gbps_r = (weight_bytes / 1e9) / (us_r * 1e-6);
             println!(
-                "  M={rows} ({in_features:5}->{out_features:5}): decode_m={us_m:7.1}us ({gbps_m:5.1} GB/s) | \
+                "  M={rows} ({in_features:5}->{out_features:5}): decode_r={us_r:7.1}us ({gbps_r:5.1} GB/s) | \
                  skinny={us_skinny:7.1}us ({:.2}x) | row_group={us_rg:7.1}us ({:.2}x)",
-                us_skinny / us_m,
-                us_rg / us_m
+                us_skinny / us_r,
+                us_rg / us_r
             );
-            assert!(us_m.is_finite() && us_m > 0.0);
+            assert!(us_r.is_finite() && us_r > 0.0);
             assert!(us_skinny.is_finite() && us_skinny > 0.0);
             assert!(us_rg.is_finite() && us_rg > 0.0);
         }

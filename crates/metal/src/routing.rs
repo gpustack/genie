@@ -320,10 +320,10 @@ impl RoutingPlan {
     }
 
     /// Whether this machine's routing selects the small-M (`M = 2..=3`)
-    /// register-tiled affine 4-bit decode projections (`decode_m2`).
+    /// register-tiled affine 4-bit decode projections (`decode_r2`).
     ///
     /// Enabled on Apple8 and Apple10 row-routed machines.
-    pub fn supports_decode_m2(&self) -> bool {
+    pub fn supports_decode_r2(&self) -> bool {
         matches!(
             self.architecture,
             Some(GpuFamily::Apple8 | GpuFamily::Apple10)
@@ -616,7 +616,7 @@ pub(crate) fn parse_ane_force_env(raw: Option<&str>) -> bool {
 /// Environment variable that disables optional kernel or execution paths.
 ///
 /// Value is a comma-separated list of tokens: `fused_mlp`, `q4_decode_pair`,
-/// `gdn_decode_opt`, `skinny_qmm`, `decode_m2`, `multirow_attn`,
+/// `gdn_decode_opt`, `skinny_qmm`, `decode_r2`, `multirow_attn`,
 /// `prefill_attn_mma`, `decode_batch`, `wide_gemm`.
 pub const KERNEL_DISABLE_ENV: &str = "GENIE_KERNEL_DISABLE";
 
@@ -636,7 +636,7 @@ pub struct KernelOverrides {
     /// Disable Apple8 small-M (`M = 2..=16`) `simdgroup_matrix` Q4 projections.
     pub disable_skinny_qmm: bool,
     /// Disable Apple8 small-M (`M = 2..=3`) register-tiled Q4 decode projections.
-    pub disable_decode_m2: bool,
+    pub disable_decode_r2: bool,
     /// Disable paged multi-row (`q_len = 2..=16`) MMA decode attention.
     pub disable_multirow_attn: bool,
     /// Disable paged tiled MMA causal prefill attention (`q_len >= 16`).
@@ -651,8 +651,8 @@ impl KernelOverrides {
     /// Parse comma-separated capability tokens (case-insensitive, trimmed).
     ///
     /// Recognized tokens: `fused_mlp`, `q4_decode_pair`, `gdn_decode_opt`,
-    /// `skinny_qmm`, `decode_m2`, `multirow_attn`, `prefill_attn_mma`,
-    /// `decode_batch`, `wide_gemm`.
+    /// `skinny_qmm`, `decode_r2` (legacy alias `decode_m2`), `multirow_attn`,
+    /// `prefill_attn_mma`, `decode_batch`, `wide_gemm`.
     /// Empty and unknown tokens are ignored.
     pub fn parse(raw: &str) -> Self {
         let mut overrides = Self::default();
@@ -662,7 +662,7 @@ impl KernelOverrides {
                 "q4_decode_pair" => overrides.disable_q4_decode_pair = true,
                 "gdn_decode_opt" => overrides.disable_gdn_decode_opt = true,
                 "skinny_qmm" => overrides.disable_skinny_qmm = true,
-                "decode_m2" => overrides.disable_decode_m2 = true,
+                "decode_r2" | "decode_m2" => overrides.disable_decode_r2 = true,
                 "multirow_attn" => overrides.disable_multirow_attn = true,
                 "prefill_attn_mma" => overrides.disable_prefill_attn_mma = true,
                 "decode_batch" => overrides.disable_decode_batch = true,
@@ -713,9 +713,17 @@ mod tests {
         );
 
         assert_eq!(
+            KernelOverrides::parse("  Decode_R2 "),
+            KernelOverrides {
+                disable_decode_r2: true,
+                ..KernelOverrides::default()
+            }
+        );
+        // Legacy alias preserved for backward compatibility.
+        assert_eq!(
             KernelOverrides::parse("  Decode_M2 "),
             KernelOverrides {
-                disable_decode_m2: true,
+                disable_decode_r2: true,
                 ..KernelOverrides::default()
             }
         );
@@ -754,14 +762,14 @@ mod tests {
 
         assert_eq!(
             KernelOverrides::parse(
-                "  FUSED_MLP , q4_decode_pair, unknown , Gdn_Decode_Opt , SKINNY_QMM , decode_m2 , multirow_attn , PREFILL_ATTN_MMA , DECODE_BATCH , Wide_Gemm "
+                "  FUSED_MLP , q4_decode_pair, unknown , Gdn_Decode_Opt , SKINNY_QMM , decode_r2 , multirow_attn , PREFILL_ATTN_MMA , DECODE_BATCH , Wide_Gemm "
             ),
             KernelOverrides {
                 disable_fused_mlp: true,
                 disable_q4_decode_pair: true,
                 disable_gdn_decode_opt: true,
                 disable_skinny_qmm: true,
-                disable_decode_m2: true,
+                disable_decode_r2: true,
                 disable_multirow_attn: true,
                 disable_prefill_attn_mma: true,
                 disable_decode_batch: true,
@@ -818,9 +826,9 @@ mod tests {
                     "arch={arch:?}, metal={metal:?}"
                 );
                 assert_eq!(
-                    plan.supports_decode_m2(),
+                    plan.supports_decode_r2(),
                     expected,
-                    "decode_m2 arch={arch:?}, metal={metal:?}"
+                    "decode_r2 arch={arch:?}, metal={metal:?}"
                 );
             }
         }
@@ -950,7 +958,7 @@ mod tests {
             assert!(!plan.supports_wide_gemm());
             let expected_skinny = matches!(arch, Apple8 | Apple10);
             assert_eq!(plan.supports_skinny_qmm(), expected_skinny);
-            assert_eq!(plan.supports_decode_m2(), expected_skinny);
+            assert_eq!(plan.supports_decode_r2(), expected_skinny);
         }
     }
 }

@@ -46,11 +46,12 @@ verification failure, and `2` on CLI usage error.
 ## Registered Kernel Suites
 
 - **Quantized Linear & Matmul**: `q4_decode_pair`, `apple8_mlp`,
-  `q4_decode_m2_m3`, `q4_matmul_skinny`, `q4_matmul_mma_half`, `q5_affine`,
+  `q4_decode_r2_r3`, `q4_matmul_skinny`, `q4_matmul_mma_half`, `q5_affine`,
   `q6_q8_affine`, `linear_matrix`, `mxu_w4a8_w4a16`, `q6_r8_and_attn_res`
 - **Activations, Norms & Drafter Primitives**: `bf16_activations`, `rmsnorm`,
   `dflash`, `draft_select_tree`
 - **Attention & Recurrence**: `attention_prefill_mma_paged`, `gdn_deferred`,
   `gdn_wy_chunk`, `int8_split_tree_attn_gdn`, `relpos_split_t16`,
   `mla_absorbed`, `dsa_indexer`
-- **MoE & Hyper-Connections**: `moe_matrix`, `ihc_engram`, `moe_e512_clamped`
+- **MoE & Hyper-Connections**: `moe_matrix`, `ihc_engram`,
+  `gated_hc_block_sparse`, `moe_e512_clamped`
