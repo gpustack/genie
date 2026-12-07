@@ -175,7 +175,7 @@ fn pages_hold_the_same_bytes(restored: &[PageRef], expected: &[PageRef]) -> bool
 #[cfg(test)]
 mod tests {
     use super::{prepare, replay};
-    use crate::test_support::{cache_with_cold, facts, layout, Root};
+    use crate::qwen3_5_test_support::{cache_with_cold, facts, layout, Root};
     use cache::page::{Page, PageRef};
     use cache::restore::{GatedDelta, Snapshot};
 

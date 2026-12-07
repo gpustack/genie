@@ -3608,7 +3608,7 @@ mod tests {
         store_bytes, CodecError, GdnCodec, NamespaceFacts, PrefixCache, PrefixCacheConfig,
         PrefixCacheError,
     };
-    use crate::test_support::{
+    use crate::qwen3_5_test_support::{
         cache_under_test, cache_with_cold, facts, fixture, layout, leave_a_prefix_on_disk, Root,
     };
     use cache::namespace::Namespace;
@@ -5280,7 +5280,7 @@ mod tests {
 
     #[test]
     fn evict_warn_bytes_sheds_disposable_checkpoints_before_ordinary_and_keeps_resume_point() {
-        use crate::test_support;
+        use crate::qwen3_5_test_support as test_support;
 
         let layout = test_support::layout(32);
         let page_bytes = layout.page_bytes();

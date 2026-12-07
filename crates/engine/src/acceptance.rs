@@ -1386,7 +1386,7 @@ pub fn forced_mismatch() -> Option<usize> {
 /// outside the proposal returns `None` just the same. No real vocabulary has
 /// that shape, and the walk is bounded so the case is decided rather than hung
 /// on. In that shape the honest outcome is that the position was not exercised,
-/// and [`crate::resident`] turns it into a natural result rather than a forged
+/// and [`crate::qwen3_5_resident`] turns it into a natural result rather than a forged
 /// one.
 ///
 /// Deterministic throughout. A random draw would make the injected row disagree

@@ -51,6 +51,10 @@ impl ResidentEngine {
     ) -> Result<Self, String> {
         let output_format = if engine::is_hy4_flash_directory(directory) {
             server::parsers::OutputFormat::Hy4Opensource
+        } else if engine::is_minicpm5_directory(directory) {
+            server::parsers::OutputFormat::MiniCpm5Xml
+        } else if engine::is_qwen4_directory(directory) {
+            server::parsers::OutputFormat::Qwen4
         } else {
             server::parsers::OutputFormat::QwenXml
         };

@@ -79,9 +79,11 @@ mod hy4_flash_resident;
 mod info;
 mod inkling_resident;
 mod memory_guard;
+mod minicpm5_resident;
 mod prefix_cache;
+mod qwen3_5_resident;
+mod qwen4_resident;
 mod request;
-mod resident;
 mod sampling;
 mod scheduler_policy;
 mod speculative;
@@ -109,9 +111,11 @@ pub use memory_guard::{
 pub use metal::kv_pool::KvFormat;
 /// Intermediate prefill activation precision (`fp32`, `bf16`).
 pub use metal::nn::ActivationFormat;
+pub use minicpm5_resident::is_minicpm5_directory;
 pub use prefix_cache::{
     GdnCodec, NamespaceFacts, PrefixCache, PrefixCacheConfig, PrefixCacheError, ReuseTelemetry,
 };
+pub use qwen4_resident::is_qwen4_directory;
 pub use request::{
     prepare_visuals, Content, ContentPart, GenerationRequest, Message, PlannedAsset,
     PreparedVisuals, RawFrame, Role, TextPart, Tool, ToolCall, ToolChoice, VisualKind, VisualPart,
@@ -128,10 +132,10 @@ pub use stream::{Cancel, FinishReason, Outcome, Stream, StreamEvent};
 mod engine_tests;
 
 #[cfg(test)]
-mod group_tests;
+mod qwen3_5_group_tests;
 
 #[cfg(test)]
-mod test_support;
+mod qwen3_5_test_support;
 
 /// Acceptance-only observation and injection.
 ///

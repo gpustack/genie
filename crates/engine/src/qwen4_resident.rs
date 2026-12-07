@@ -1,0 +1,7953 @@
+//! Resident execution thread implementation for `Qwen4-35B-A3B` (`qwen4_moe`).
+//!
+//! Owns the uploaded [`Qwen4Model`], pooled [`Qwen4Session`] instances, bounded
+//! LRU [`Qwen4SessionSnapshot`] prefix cache with optional SSD [`ColdTier`]
+//! backing, [`Qwen4Tokenizer`], [`Qwen4ChatTemplate`], and macOS VM
+//! memory-pressure guard on the engine's dedicated execution thread.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use cache::cold::{
+    ColdConfig, ColdError, ColdEvent, ColdRestore, ColdTier, EvictionPolicy, NamespaceDigest,
+    RestorePoint, DEFAULT_QUEUE_BYTES,
+};
+use cache::page::{Page, PageRef};
+use cache::Namespace;
+use dflash2::model::{BatchContextCommit, BatchDraftLane, DrafterBatchScratch, PendingCommitSpec};
+use dflash2::{
+    qwen_draft_subset_holds_window, CalibrationLabel, CalibrationTracker, Drafter, DrafterContext,
+    DrafterContextSnapshot, DrafterScratch, MetalVocabHead, MetalVocabularyRef, TargetVocabulary,
+    STANDALONE_DRAFTER_KERNELS,
+};
+use metal::dflash::WalkGate;
+use qwen3_5::state_codec::{dequantize_i8_b32_layer, quantize_i8_b32_layer, CachedStateFormat};
+use qwen3_5::{CaptureGeometry as QwenCaptureGeometry, CapturePlan as QwenCapturePlan};
+use qwen4::chat::{
+    resolve_reasoning_effort, ChatContent, ChatMessage, ChatRole, ChatToolCall,
+    ContentPart as Qwen4ContentPart, Qwen4ChatTemplate, Qwen4Tokenizer, ReasoningEffort,
+    RenderOptions,
+};
+use qwen4::config::{Qwen4Config, Qwen4LayerType, Qwen4VisionConfig, MODEL_TYPE};
+use qwen4::model::{
+    GdnSnapshotEntry, Qwen4Model, Qwen4ModelError, Qwen4RuntimeOptions, Qwen4Session,
+    Qwen4SessionSnapshot, Qwen4SpecLaneInput, VisionInjection,
+};
+use qwen4::vision::VisionGrid;
+use serde_json::{json, Value as JsonValue};
+use spec::gate::{DeviceReport, GateBytes, MemoryGate};
+use spec::lookup::{degrade, Degraded, LookupWindow};
+use spec::{LaneVerifyInput, VerifyBudget, VerifyBudgetConfig, VerifyCostRegime};
+use vision::decode::decode_to_rgb;
+use vision::geometry::PatchGeometry;
+use vision::positions::{
+    build_position_table, PlaceholderKind, RowToken, VisionGrid as PositionVisionGrid, VisionSpan,
+};
+use vision::resample::{PROCESSOR_MEAN, PROCESSOR_STD};
+use vision::{plan_request, VisualPlan};
+
+use crate::config::{EngineConfig, EngineOpenOptions, SpeculativeConfig};
+use crate::engine::{ContinuousIntake, Job, PrefixAffinity, Resident};
+use crate::error::{invalid, EngineError, GenerationError};
+use crate::info::EngineInfo;
+use crate::memory_guard::{MemoryGuard, MemoryPressureSource};
+use crate::prefix_cache::{
+    cold_record_namespace, cold_refusal_is_ordinary, cold_unix_ms, ColdCacheConfig,
+    ColdCheckpointFingerprint, PrefixCacheConfig,
+};
+use crate::request::{
+    ContentPart, GenerationRequest, Message, Role, VisualKind, VisualSource, REASONING_EFFORTS,
+};
+use crate::sampling::{
+    SamplingOverrides, SamplingParams, SamplingResolution, SUFFIX_REPETITION_ALL,
+};
+use crate::scheduler_policy::{
+    plan_contended_prefill_chunk_rows, select_next_prefill_slot, PrefillCandidate,
+    PrefillLatencyTracker, SpecRunStats, TimeDebtController, DEFAULT_DECODE_GAP_TARGET_MS,
+    DEFAULT_DECODE_SHARE, MIN_CONTENDED_CHUNK_ROWS,
+};
+use crate::speculative::{
+    resolve_spec_reject_chain, spec_max_lanes_with_default, to_spec_draft_steps,
+    DEFAULT_SPEC_MAX_LANES,
+};
+use crate::stream::{FinishReason, Outcome};
+use crate::thinking::{ThinkingBoundary, ThinkingBudgetState, ThinkingStepOutcome};
+
+const GENERATION_CONFIG_FILE: &str = "generation_config.json";
+const TOK_IM_END: &str = "<|im_end|>";
+const TOK_ENDOFTEXT: &str = "<|endoftext|>";
+const TOK_THINK_OPEN: &str = "<think>";
+const TOK_THINK_CLOSE: &str = "</think>";
+
+/// Cold (uncontended) prefill chunk size.
+const PREFILL_COLD_CHUNK_ROWS: usize = 2048;
+
+/// Maximum number of intermediate (turn-boundary + periodic stride) prefix
+/// checkpoints planned during a single Qwen4 prefill so host-RAM snapshot
+/// overhead remains strictly bounded on long prompts.
+const MAX_QWEN4_INTERMEDIATE_CHECKPOINTS: usize = 6;
+
+/// Minimum prefix depth (in multiples of `page_size`) before planning or
+/// capturing a Qwen4 prefix checkpoint (`4 * 32 = 128` tokens by default).
+///
+/// Every `Qwen4SessionSnapshot` copies ~64 MiB of FP32 GDN recurrent/conv
+/// state across 30 layers, so splitting short prompts (`<= 128` tokens) costs
+/// multiple full-model weight passes plus synchronous GPU->CPU state readbacks
+/// that exceed full uncached prefill latency.
+const MIN_QWEN4_CHECKPOINT_PAGES: usize = 4;
+
+/// Fraction (`1 / 16`) of post-weight UMA working-set headroom allowed for
+/// deep host-RAM [`Qwen4SessionSnapshot`] caching, clamped to
+/// `[MAX_QWEN4_PREFIX_CACHE_BYTES, MAX_CONFIGURED_QWEN4_PREFIX_CACHE_BYTES]`.
+const QWEN4_UMA_HOT_CACHE_DIVISOR: usize = 16;
+
+/// Minimum contended prefill chunk rows for 128-expert sparse MoE so fixed
+/// expert-routing overhead does not trigger small-chunk slowdown spirals.
+const QWEN4_MIN_CONTENDED_CHUNK_ROWS: usize = 128;
+
+/// Fallback host-RAM prefix checkpoint budget retained by [`Qwen4PrefixCache`]
+/// when no explicit budget is configured.
+const MAX_QWEN4_PREFIX_CACHE_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+/// Upper safety cap (`16 GiB`) for an explicitly configured host-RAM budget.
+const MAX_CONFIGURED_QWEN4_PREFIX_CACHE_BYTES: usize = 16 * 1024 * 1024 * 1024;
+
+/// Polling cadence while awaiting a cold-tier SSD adopt completion.
+const COLD_ADOPT_POLL_INTERVAL: Duration = Duration::from_millis(2);
+
+/// Maximum wait while flushing pending cold-tier SSD writes on shutdown.
+const COLD_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum number of times shorter prefills may overtake a waiting longer
+/// prefill before the head prefill runs unconditionally (bounded-overtake SRPT).
+const MAX_SRPT_OVERTAKES: usize = 4;
+
+/// Aging window after which a waiting prefill overrides SRPT.
+const PREFILL_AGING_WINDOW: Duration = Duration::from_millis(750);
+
+/// Active decode lanes with at most this many remaining generated tokens are
+/// protected from contending prefill chunks for a bounded number of rounds.
+const SHORT_TAIL_DECODE_TOKENS: usize = 16;
+
+/// Upper bound on consecutive decode rounds held for short-tail protection.
+const SHORT_TAIL_DECODE_HOLD_MAX_ROUNDS: usize = 4;
+
+/// Native Qwen4 + OpenAI-compatible wire `reasoning_effort` tokens admitted
+/// alongside [`REASONING_EFFORTS`].
+const QWEN4_EXTRA_EFFORTS: &[&str] = &["off", "none", "no_think", "minimal", "high", "max"];
+
+/// Detect whether `directory/config.json` declares a `qwen4_moe` or
+/// `qwen4_moe_text` checkpoint.
+pub fn is_qwen4_directory(directory: &Path) -> bool {
+    qwen4::config::is_qwen4_directory(directory)
+}
+
+fn map_qwen4_error(err: Qwen4ModelError) -> GenerationError {
+    match err {
+        Qwen4ModelError::Gpu(g) => GenerationError::Device(g.to_string()),
+        Qwen4ModelError::InvalidShape { detail, .. } | Qwen4ModelError::InvalidSession(detail) => {
+            GenerationError::InvalidRequest(detail)
+        }
+        other => GenerationError::Device(other.to_string()),
+    }
+}
+
+fn to_sampler_params(p: SamplingParams) -> sampling::Params {
+    sampling::Params {
+        temperature: p.temperature,
+        top_k: p.top_k,
+        top_p: p.top_p,
+        min_p: p.min_p,
+        repetition_penalty: p.repetition_penalty,
+        presence_penalty: p.presence_penalty,
+        frequency_penalty: p.frequency_penalty,
+        suffix_repetition_length: if p.suffix_repetition_length == SUFFIX_REPETITION_ALL {
+            sampling::WHOLE_REQUEST
+        } else {
+            p.suffix_repetition_length
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-lane CPU sampler state (uses `sampling::reference::sample`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct CpuSamplerState {
+    vocab_size: usize,
+    params: sampling::Params,
+    banned: BTreeSet<u32>,
+    seed: u64,
+    step: u64,
+    counts: Vec<u32>,
+    window: VecDeque<u32>,
+}
+
+impl CpuSamplerState {
+    fn new(vocab_size: usize, params: SamplingParams, banned: BTreeSet<u32>, seed: u64) -> Self {
+        Self {
+            vocab_size,
+            params: to_sampler_params(params),
+            banned,
+            seed,
+            step: 0,
+            counts: vec![0u32; vocab_size],
+            window: VecDeque::new(),
+        }
+    }
+
+    fn push_history(&mut self, token: u32) {
+        let limit = self.params.suffix_repetition_length;
+        if limit == 0 || token as usize >= self.vocab_size {
+            return;
+        }
+        self.counts[token as usize] = self.counts[token as usize].saturating_add(1);
+        self.window.push_back(token);
+        if limit != sampling::WHOLE_REQUEST {
+            while self.window.len() > limit {
+                if let Some(evicted) = self.window.pop_front() {
+                    let slot = &mut self.counts[evicted as usize];
+                    *slot = slot.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    fn sample(&mut self, logits: &[f32]) -> Result<u32, GenerationError> {
+        let step = self.step;
+        self.step = self.step.saturating_add(1);
+        let input = sampling::reference::Input {
+            logits,
+            counts: &self.counts,
+            banned: &self.banned,
+            params: self.params,
+            seed: self.seed,
+            step,
+        };
+        let token = sampling::reference::sample(&input).map_err(|_| {
+            GenerationError::InvalidRequest(
+                "sampling failed: every candidate token was masked or non-finite".to_string(),
+            )
+        })?;
+        self.push_history(token);
+        Ok(token)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generation config defaults loader
+// ---------------------------------------------------------------------------
+
+fn read_generation_sampling_overrides(directory: &Path) -> SamplingOverrides {
+    let path = directory.join(GENERATION_CONFIG_FILE);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return SamplingOverrides::default();
+    };
+    let Ok(val) = serde_json::from_str::<JsonValue>(&raw) else {
+        return SamplingOverrides::default();
+    };
+    let f32_field = |key: &str| val.get(key).and_then(JsonValue::as_f64).map(|v| v as f32);
+    let i32_field = |key: &str| {
+        val.get(key)
+            .and_then(JsonValue::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+    };
+    let bool_field = |key: &str| val.get(key).and_then(JsonValue::as_bool);
+
+    SamplingOverrides {
+        temperature: f32_field("temperature"),
+        top_k: i32_field("top_k"),
+        top_p: f32_field("top_p"),
+        min_p: f32_field("min_p"),
+        repetition_penalty: f32_field("repetition_penalty"),
+        presence_penalty: f32_field("presence_penalty"),
+        frequency_penalty: f32_field("frequency_penalty"),
+        banned_tokens: None,
+        suffix_repetition_length: None,
+        do_sample: bool_field("do_sample"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Prefix cache + SSD ColdTier (`Qwen4SessionSnapshot`)
+// ---------------------------------------------------------------------------
+
+fn stable_hash64(salt: &str, model_key: &str, weights_key: &str, layout_key: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    salt.hash(&mut hasher);
+    model_key.hash(&mut hasher);
+    weights_key.hash(&mut hasher);
+    layout_key.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn hash_token_page(namespace_hash: u64, tokens: &[u32]) -> u64 {
+    let mut h = namespace_hash ^ 0x9e37_79b9_7f4a_7c15;
+    for &t in tokens {
+        h ^= u64::from(t).wrapping_mul(0x517c_c1b7_2722_0a95);
+        h = h.rotate_left(27).wrapping_mul(0x2545_f491_4f6c_dd1d);
+    }
+    h
+}
+
+fn qwen4_layout_tag(
+    cfg: &Qwen4Config,
+    kv_format: metal::kv_pool::KvFormat,
+    cached_state_format: CachedStateFormat,
+    drafter_tag: &str,
+    page_size: usize,
+) -> String {
+    format!(
+        "kv={}/state={}/draft={}/ckpt=q4pc1/layers={}/hidden={}/qsa_kvh={}/hd={}/comp={}/page={}",
+        kv_format,
+        cached_state_format.layout_token(),
+        drafter_tag,
+        cfg.text.num_hidden_layers,
+        cfg.text.hidden_size,
+        cfg.text.num_key_value_heads,
+        cfg.text.head_dim,
+        cfg.text.indexer_compress_ratio,
+        page_size
+    )
+}
+
+const QWEN4_PC_MAGIC: [u8; 4] = *b"Q4PC";
+const QWEN4_PC_VERSION: u32 = 1;
+
+#[derive(Debug, Clone)]
+enum StoredGdnRecurrent {
+    Fp32(Vec<f32>),
+    Int8B32 { elems: usize, encoded: Vec<u8> },
+}
+
+#[derive(Debug, Clone)]
+struct StoredGdnEntry {
+    layer_idx: usize,
+    conv_state: Vec<f32>,
+    recurrent: StoredGdnRecurrent,
+}
+
+#[derive(Debug, Clone)]
+struct Qwen4CachedCheckpoint {
+    base: Qwen4SessionSnapshot,
+    int8_gdn: Option<Vec<StoredGdnEntry>>,
+    drafter: Option<DrafterContextSnapshot>,
+}
+
+impl Qwen4CachedCheckpoint {
+    fn from_parts(
+        mut snap: Qwen4SessionSnapshot,
+        format: CachedStateFormat,
+        drafter: Option<DrafterContextSnapshot>,
+    ) -> Self {
+        let int8_gdn = if format == CachedStateFormat::Int8 {
+            let mut entries = Vec::with_capacity(snap.gdn_layers.len());
+            for g in std::mem::take(&mut snap.gdn_layers) {
+                let recurrent = match quantize_i8_b32_layer(&g.recurrent_state) {
+                    Ok(encoded) => StoredGdnRecurrent::Int8B32 {
+                        elems: g.recurrent_state.len(),
+                        encoded,
+                    },
+                    Err(_) => StoredGdnRecurrent::Fp32(g.recurrent_state),
+                };
+                entries.push(StoredGdnEntry {
+                    layer_idx: g.layer_idx,
+                    conv_state: g.conv_state,
+                    recurrent,
+                });
+            }
+            Some(entries)
+        } else {
+            None
+        };
+        Self {
+            base: snap,
+            int8_gdn,
+            drafter,
+        }
+    }
+
+    fn restore_parts(
+        &self,
+    ) -> Result<(Qwen4SessionSnapshot, Option<DrafterContextSnapshot>), String> {
+        let mut snap = self.base.clone();
+        if let Some(entries) = &self.int8_gdn {
+            let mut gdn_layers = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let recurrent_state = match &entry.recurrent {
+                    StoredGdnRecurrent::Fp32(v) => v.clone(),
+                    StoredGdnRecurrent::Int8B32 { elems, encoded } => {
+                        dequantize_i8_b32_layer(encoded, *elems).map_err(|e| e.to_string())?
+                    }
+                };
+                gdn_layers.push(GdnSnapshotEntry {
+                    layer_idx: entry.layer_idx,
+                    conv_state: entry.conv_state.clone(),
+                    recurrent_state,
+                });
+            }
+            snap.gdn_layers = gdn_layers;
+        }
+        Ok((snap, self.drafter.clone()))
+    }
+}
+
+fn encode_drafter_snapshot_opt(snap: &Option<DrafterContextSnapshot>, out: &mut Vec<u8>) {
+    match snap {
+        None => out.push(0),
+        Some(d) => {
+            out.push(1);
+            out.extend_from_slice(&d.committed.to_le_bytes());
+            out.extend_from_slice(&(d.active_rows as u64).to_le_bytes());
+            out.extend_from_slice(&(d.keys.len() as u32).to_le_bytes());
+            for (k, v) in d.keys.iter().zip(d.values.iter()) {
+                out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                out.extend_from_slice(k);
+                out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                out.extend_from_slice(v);
+            }
+        }
+    }
+}
+
+fn decode_drafter_snapshot_opt(bytes: &[u8]) -> Result<Option<DrafterContextSnapshot>, String> {
+    let Some(&tag) = bytes.first() else {
+        return Err("truncated drafter snapshot tag".to_string());
+    };
+    if tag == 0 {
+        return if bytes.len() == 1 {
+            Ok(None)
+        } else {
+            Err("unexpected trailing bytes after absent drafter snapshot".to_string())
+        };
+    }
+    if tag != 1 || bytes.len() < 21 {
+        return Err("invalid drafter snapshot header".to_string());
+    }
+    let committed = u64::from_le_bytes(bytes[1..9].try_into().unwrap());
+    let active_rows = usize::try_from(u64::from_le_bytes(bytes[9..17].try_into().unwrap()))
+        .map_err(|_| "drafter active_rows overflow".to_string())?;
+    let layers = u32::from_le_bytes(bytes[17..21].try_into().unwrap()) as usize;
+    let mut cursor = 21usize;
+    let mut keys = Vec::with_capacity(layers.min(64));
+    let mut values = Vec::with_capacity(layers.min(64));
+    for _ in 0..layers {
+        let mut take = |buf: &[u8]| -> Result<Vec<u8>, String> {
+            if cursor.saturating_add(4) > buf.len() {
+                return Err("truncated drafter ring length".to_string());
+            }
+            let len = u32::from_le_bytes(buf[cursor..cursor + 4].try_into().unwrap()) as usize;
+            cursor += 4;
+            if cursor.saturating_add(len) > buf.len() {
+                return Err("truncated drafter ring payload".to_string());
+            }
+            let v = buf[cursor..cursor + len].to_vec();
+            cursor += len;
+            Ok(v)
+        };
+        keys.push(take(bytes)?);
+        values.push(take(bytes)?);
+    }
+    if cursor != bytes.len() {
+        return Err("trailing bytes in drafter snapshot".to_string());
+    }
+    Ok(Some(DrafterContextSnapshot {
+        committed,
+        active_rows,
+        keys,
+        values,
+    }))
+}
+
+trait Qwen4CheckpointCodec: Sized {
+    fn byte_len(&self) -> usize;
+    fn seq_len(&self) -> usize;
+    fn to_cold_bytes(&self) -> Vec<u8>;
+    fn from_cold_bytes(bytes: &[u8]) -> Result<Self, String>;
+}
+
+impl Qwen4CheckpointCodec for Qwen4SessionSnapshot {
+    fn byte_len(&self) -> usize {
+        self.byte_size()
+    }
+
+    fn seq_len(&self) -> usize {
+        self.seq_len
+    }
+
+    fn to_cold_bytes(&self) -> Vec<u8> {
+        self.to_bytes()
+    }
+
+    fn from_cold_bytes(bytes: &[u8]) -> Result<Self, String> {
+        Self::from_bytes(bytes).map_err(|err| err.to_string())
+    }
+}
+
+impl Qwen4CheckpointCodec for Qwen4CachedCheckpoint {
+    fn byte_len(&self) -> usize {
+        let mut total = self.base.byte_size();
+        if let Some(entries) = &self.int8_gdn {
+            for e in entries {
+                total += e.conv_state.len() * 4;
+                total += match &e.recurrent {
+                    StoredGdnRecurrent::Fp32(v) => v.len() * 4,
+                    StoredGdnRecurrent::Int8B32 { encoded, .. } => encoded.len(),
+                };
+            }
+        }
+        if let Some(d) = &self.drafter {
+            for (k, v) in d.keys.iter().zip(d.values.iter()) {
+                total += k.len() + v.len();
+            }
+        }
+        total
+    }
+
+    fn seq_len(&self) -> usize {
+        self.base.seq_len
+    }
+
+    fn to_cold_bytes(&self) -> Vec<u8> {
+        let base_bytes = self.base.to_bytes();
+        let mut gdn_buf = Vec::new();
+        if let Some(entries) = &self.int8_gdn {
+            gdn_buf.push(1u8);
+            gdn_buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            for e in entries {
+                gdn_buf.extend_from_slice(&(e.layer_idx as u32).to_le_bytes());
+                gdn_buf.extend_from_slice(&(e.conv_state.len() as u32).to_le_bytes());
+                for &v in &e.conv_state {
+                    gdn_buf.extend_from_slice(&v.to_le_bytes());
+                }
+                match &e.recurrent {
+                    StoredGdnRecurrent::Fp32(vals) => {
+                        gdn_buf.push(0u8);
+                        gdn_buf.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+                        for &v in vals {
+                            gdn_buf.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    StoredGdnRecurrent::Int8B32 { elems, encoded } => {
+                        gdn_buf.push(1u8);
+                        gdn_buf.extend_from_slice(&(*elems as u32).to_le_bytes());
+                        gdn_buf.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+                        gdn_buf.extend_from_slice(encoded);
+                    }
+                }
+            }
+        } else {
+            gdn_buf.push(0u8);
+        }
+
+        let mut draft_buf = Vec::new();
+        encode_drafter_snapshot_opt(&self.drafter, &mut draft_buf);
+
+        let mut out = Vec::with_capacity(28 + base_bytes.len() + gdn_buf.len() + draft_buf.len());
+        out.extend_from_slice(&QWEN4_PC_MAGIC);
+        out.extend_from_slice(&QWEN4_PC_VERSION.to_le_bytes());
+        out.extend_from_slice(&(base_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(gdn_buf.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(draft_buf.len() as u64).to_le_bytes());
+        out.extend_from_slice(&base_bytes);
+        out.extend_from_slice(&gdn_buf);
+        out.extend_from_slice(&draft_buf);
+        out
+    }
+
+    fn from_cold_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 32 {
+            return Err("truncated Qwen4CachedCheckpoint header".to_string());
+        }
+        if bytes[0..4] != QWEN4_PC_MAGIC {
+            return Err("invalid Qwen4CachedCheckpoint magic".to_string());
+        }
+        let ver = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        if ver != QWEN4_PC_VERSION {
+            return Err(format!("unsupported Qwen4CachedCheckpoint version {ver}"));
+        }
+        let base_len = usize::try_from(u64::from_le_bytes(bytes[8..16].try_into().unwrap()))
+            .map_err(|_| "base_len overflow".to_string())?;
+        let gdn_len = usize::try_from(u64::from_le_bytes(bytes[16..24].try_into().unwrap()))
+            .map_err(|_| "gdn_len overflow".to_string())?;
+        let draft_len = usize::try_from(u64::from_le_bytes(bytes[24..32].try_into().unwrap()))
+            .map_err(|_| "draft_len overflow".to_string())?;
+        let end_base = 32usize
+            .checked_add(base_len)
+            .ok_or_else(|| "base range overflow".to_string())?;
+        let end_gdn = end_base
+            .checked_add(gdn_len)
+            .ok_or_else(|| "gdn range overflow".to_string())?;
+        let end_draft = end_gdn
+            .checked_add(draft_len)
+            .ok_or_else(|| "draft range overflow".to_string())?;
+        if end_draft != bytes.len() {
+            return Err("Qwen4CachedCheckpoint payload length mismatch".to_string());
+        }
+        let base =
+            Qwen4SessionSnapshot::from_bytes(&bytes[32..end_base]).map_err(|e| e.to_string())?;
+        let gdn_slice = &bytes[end_base..end_gdn];
+        let Some(&gtag) = gdn_slice.first() else {
+            return Err("missing GDN section tag".to_string());
+        };
+        let int8_gdn = match gtag {
+            0 => {
+                if gdn_slice.len() != 1 {
+                    return Err("unexpected bytes in empty GDN section".to_string());
+                }
+                None
+            }
+            1 => {
+                if gdn_slice.len() < 5 {
+                    return Err("truncated GDN section count".to_string());
+                }
+                let count = u32::from_le_bytes(gdn_slice[1..5].try_into().unwrap()) as usize;
+                let mut cur = 5usize;
+                let mut entries = Vec::with_capacity(count.min(256));
+                let read_u32 = |buf: &[u8], c: &mut usize| -> Result<u32, String> {
+                    if c.saturating_add(4) > buf.len() {
+                        return Err("truncated GDN u32".to_string());
+                    }
+                    let v = u32::from_le_bytes(buf[*c..*c + 4].try_into().unwrap());
+                    *c += 4;
+                    Ok(v)
+                };
+                for _ in 0..count {
+                    let layer_idx = read_u32(gdn_slice, &mut cur)? as usize;
+                    let conv_len = read_u32(gdn_slice, &mut cur)? as usize;
+                    let conv_bytes = conv_len
+                        .checked_mul(4)
+                        .ok_or_else(|| "conv_state overflow".to_string())?;
+                    if cur.saturating_add(conv_bytes) > gdn_slice.len() {
+                        return Err("truncated conv_state".to_string());
+                    }
+                    let mut conv_state = Vec::with_capacity(conv_len);
+                    for chunk in gdn_slice[cur..cur + conv_bytes].as_chunks::<4>().0 {
+                        conv_state.push(f32::from_le_bytes(*chunk));
+                    }
+                    cur += conv_bytes;
+                    if cur >= gdn_slice.len() {
+                        return Err("truncated recurrent mode tag".to_string());
+                    }
+                    let rmode = gdn_slice[cur];
+                    cur += 1;
+                    let recurrent = match rmode {
+                        0 => {
+                            let rlen = read_u32(gdn_slice, &mut cur)? as usize;
+                            let rbytes = rlen
+                                .checked_mul(4)
+                                .ok_or_else(|| "recurrent_state overflow".to_string())?;
+                            if cur.saturating_add(rbytes) > gdn_slice.len() {
+                                return Err("truncated f32 recurrent_state".to_string());
+                            }
+                            let mut vals = Vec::with_capacity(rlen);
+                            for chunk in gdn_slice[cur..cur + rbytes].as_chunks::<4>().0 {
+                                vals.push(f32::from_le_bytes(*chunk));
+                            }
+                            cur += rbytes;
+                            StoredGdnRecurrent::Fp32(vals)
+                        }
+                        1 => {
+                            let elems = read_u32(gdn_slice, &mut cur)? as usize;
+                            let enc_len = read_u32(gdn_slice, &mut cur)? as usize;
+                            if cur.saturating_add(enc_len) > gdn_slice.len() {
+                                return Err("truncated int8 recurrent_state".to_string());
+                            }
+                            let encoded = gdn_slice[cur..cur + enc_len].to_vec();
+                            cur += enc_len;
+                            StoredGdnRecurrent::Int8B32 { elems, encoded }
+                        }
+                        other => return Err(format!("unknown recurrent mode {other}")),
+                    };
+                    entries.push(StoredGdnEntry {
+                        layer_idx,
+                        conv_state,
+                        recurrent,
+                    });
+                }
+                if cur != gdn_slice.len() {
+                    return Err("trailing bytes in GDN section".to_string());
+                }
+                Some(entries)
+            }
+            other => return Err(format!("unknown GDN section tag {other}")),
+        };
+        let drafter = decode_drafter_snapshot_opt(&bytes[end_gdn..end_draft])?;
+        Ok(Self {
+            base,
+            int8_gdn,
+            drafter,
+        })
+    }
+}
+
+fn resolve_qwen4_prefix_budget_bytes(
+    cfg: &PrefixCacheConfig,
+    uma_safe_cap_bytes: Option<usize>,
+) -> usize {
+    let configured = usize::try_from(cfg.hot_bytes).unwrap_or(MAX_QWEN4_PREFIX_CACHE_BYTES);
+    let upper = uma_safe_cap_bytes
+        .unwrap_or(MAX_CONFIGURED_QWEN4_PREFIX_CACHE_BYTES)
+        .min(MAX_CONFIGURED_QWEN4_PREFIX_CACHE_BYTES);
+    if configured == 0 {
+        MAX_QWEN4_PREFIX_CACHE_BYTES.min(upper).max(1)
+    } else {
+        configured.min(upper.max(1))
+    }
+}
+
+#[derive(Debug)]
+enum Qwen4PrefixOpenError {
+    InvalidConfig(String),
+    Cold(ColdError),
+}
+
+impl fmt::Display for Qwen4PrefixOpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidConfig(msg) => f.write_str(msg),
+            Self::Cold(err) => write!(f, "cold tier error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for Qwen4PrefixOpenError {}
+
+struct OutstandingColdAdopt {
+    request_id: u64,
+    tokens: Vec<u32>,
+}
+
+struct Qwen4ColdState {
+    tier: ColdTier,
+    outstanding_adopt: Option<OutstandingColdAdopt>,
+    ready_restore: Option<ColdRestore>,
+    in_flight_writes: HashMap<u64, ColdCheckpointFingerprint>,
+    persisted: HashSet<ColdCheckpointFingerprint>,
+}
+
+fn chunk_checkpoint_into_pages(bytes: Vec<u8>, page_count: usize) -> Vec<PageRef> {
+    let count = page_count.max(1);
+    if count == 1 {
+        return vec![Page::new(0, bytes)];
+    }
+    let base = bytes.len() / count;
+    let rem = bytes.len() % count;
+    let mut offset = 0usize;
+    let mut pages = Vec::with_capacity(count);
+    for idx in 0..count {
+        let len = base + usize::from(idx < rem);
+        pages.push(Page::new(idx as u64, bytes[offset..offset + len].to_vec()));
+        offset += len;
+    }
+    pages
+}
+
+struct CachedQwen4PrefixEntry<C = Qwen4SessionSnapshot> {
+    namespace_hash: u64,
+    tokens: Vec<u32>,
+    checkpoint: Arc<C>,
+    last_used_at: Instant,
+}
+
+/// Bounded LRU host-RAM [`Qwen4SessionSnapshot`] prefix cache with TTL expiry,
+/// reverse-attached checkpoint preservation, non-destructive oversized-entry
+/// hot-budget guard, macOS VM memory-pressure shedding, and optional SSD
+/// [`ColdTier`] backing.
+struct Qwen4PrefixCache<C = Qwen4SessionSnapshot> {
+    page_size: usize,
+    hot_budget_bytes: usize,
+    session_admission_bytes: usize,
+    ttl: Duration,
+    namespace: Namespace,
+    namespace_hash: u64,
+    live_bytes: usize,
+    entries: VecDeque<CachedQwen4PrefixEntry<C>>,
+    cold: Option<Qwen4ColdState>,
+}
+
+impl<C> Qwen4PrefixCache<C> {
+    fn cold_root(&self) -> Option<&Path> {
+        self.cold.as_ref().and_then(|state| state.tier.root())
+    }
+
+    fn poll_cold(&mut self, now_ms: u64) {
+        let Some(state) = self.cold.as_mut() else {
+            return;
+        };
+        for event in state.tier.tick(now_ms) {
+            match event {
+                ColdEvent::Persisted { request, .. } => {
+                    if let Some(fp) = state.in_flight_writes.remove(&request) {
+                        state.persisted.retain(|existing| {
+                            !(existing.digest == fp.digest && existing.depth == fp.depth)
+                        });
+                        state.persisted.insert(fp);
+                    }
+                }
+                ColdEvent::WriteFailed { request, .. } => {
+                    state.in_flight_writes.remove(&request);
+                }
+                ColdEvent::Adopted {
+                    request, restore, ..
+                } => {
+                    if restore.invalidated() > 0 {
+                        let digest = NamespaceDigest::of(restore.namespace());
+                        state.persisted.retain(|fp| fp.digest != digest);
+                    }
+                    if state
+                        .outstanding_adopt
+                        .as_ref()
+                        .is_some_and(|pending| pending.request_id == request)
+                    {
+                        state.outstanding_adopt = None;
+                        state.ready_restore = Some(*restore);
+                    }
+                }
+                ColdEvent::Collected { .. } => {
+                    state.persisted.clear();
+                }
+                ColdEvent::CollectFailed { .. } | ColdEvent::WriteRatePaused { .. } => {}
+            }
+        }
+    }
+
+    fn shutdown_cold(&mut self) {
+        let Some(mut state) = self.cold.take() else {
+            return;
+        };
+        let flush_ms = cold_unix_ms()
+            .saturating_add(state.tier.config().write_delay_ms())
+            .saturating_add(1);
+        let deadline = Instant::now() + COLD_SHUTDOWN_TIMEOUT;
+        while state.tier.pending_entries() > 0 && Instant::now() < deadline {
+            let _ = state.tier.tick(flush_ms);
+            if state.tier.pending_entries() == 0 {
+                break;
+            }
+            std::thread::sleep(COLD_ADOPT_POLL_INTERVAL);
+        }
+        let _ = state.tier.tick(flush_ms);
+        state.tier.shutdown();
+    }
+}
+
+impl<C> Drop for Qwen4PrefixCache<C> {
+    fn drop(&mut self) {
+        self.shutdown_cold();
+    }
+}
+
+impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
+    fn open(
+        cfg: &PrefixCacheConfig,
+        model_key: &str,
+        weights_key: &str,
+        layout_key: &str,
+        uma_safe_cap_bytes: Option<usize>,
+    ) -> Result<Self, Qwen4PrefixOpenError> {
+        if cfg.salt.is_empty() {
+            return Err(Qwen4PrefixOpenError::InvalidConfig(
+                "the namespace salt must not be empty".to_string(),
+            ));
+        }
+        if let Some(dir) = &cfg.cold_dir {
+            if dir.as_os_str().is_empty() {
+                return Err(Qwen4PrefixOpenError::InvalidConfig(
+                    "the cold tier directory must not be empty".to_string(),
+                ));
+            }
+        }
+        if cfg.cold_disk_quota == Some(0) {
+            return Err(Qwen4PrefixOpenError::InvalidConfig(
+                "the cold tier disk quota must be at least 1 byte".to_string(),
+            ));
+        }
+        if cfg.cold_dir.is_none() && cfg.cold_disk_quota.is_some() {
+            return Err(Qwen4PrefixOpenError::InvalidConfig(
+                "cold_disk_quota requires cold_dir to be set".to_string(),
+            ));
+        }
+
+        let page_size = cfg.page_size.max(1);
+        let hot_budget_bytes = resolve_qwen4_prefix_budget_bytes(cfg, uma_safe_cap_bytes);
+        let session_admission_bytes =
+            usize::try_from(cfg.admission_session_bytes).unwrap_or(usize::MAX);
+        let namespace = Namespace::new(model_key, weights_key, layout_key).with_salt(&cfg.salt);
+        let namespace_hash = stable_hash64(&cfg.salt, model_key, weights_key, layout_key);
+
+        let cold = match &cfg.cold_dir {
+            None => None,
+            Some(base_root) => {
+                let scoped_root = base_root.join(NamespaceDigest::of(&namespace).as_hex());
+                let disk_quota = cfg
+                    .cold_disk_quota
+                    .unwrap_or(PrefixCacheConfig::DEFAULT_COLD_DISK_QUOTA);
+                let cold_cfg = ColdConfig::builder()
+                    .persistent_restore()
+                    .root(scoped_root)
+                    .disk_quota(disk_quota)
+                    .queue_bytes(disk_quota.max(DEFAULT_QUEUE_BYTES))
+                    .page_size(page_size)
+                    .grid(page_size)
+                    .write_delay_ms(0)
+                    .file_prepare(metal::io::configure_cold_file_nocache)
+                    .build()
+                    .map_err(|err| Qwen4PrefixOpenError::InvalidConfig(err.to_string()))?;
+                let tier = ColdTier::open(cold_cfg).map_err(Qwen4PrefixOpenError::Cold)?;
+                Some(Qwen4ColdState {
+                    tier,
+                    outstanding_adopt: None,
+                    ready_restore: None,
+                    in_flight_writes: HashMap::new(),
+                    persisted: HashSet::new(),
+                })
+            }
+        };
+
+        Ok(Self {
+            page_size,
+            hot_budget_bytes,
+            session_admission_bytes,
+            ttl: Duration::from_millis(cfg.ttl_ms.max(1)),
+            namespace,
+            namespace_hash,
+            live_bytes: 0,
+            entries: VecDeque::new(),
+            cold,
+        })
+    }
+
+    fn purge_expired(&mut self, now: Instant) {
+        let ttl = self.ttl;
+        let mut live_bytes = 0usize;
+        self.entries.retain(|entry| {
+            let keep = now.saturating_duration_since(entry.last_used_at) <= ttl;
+            if keep {
+                live_bytes = live_bytes.saturating_add(entry.checkpoint.byte_len());
+            }
+            keep
+        });
+        self.live_bytes = live_bytes;
+    }
+
+    fn decode_and_promote_cold(
+        &mut self,
+        ready: ColdRestore,
+        expected_record_ns: &Namespace,
+        query_tokens: &[u32],
+        min_useful_depth: usize,
+        now: Instant,
+    ) -> Option<(usize, Arc<C>)> {
+        if !ready.is_hit() || !ready.is_verified() {
+            return None;
+        }
+        let matched_depth = ready.depth();
+        if matched_depth <= min_useful_depth
+            || ready.namespace() != expected_record_ns
+            || !query_tokens.starts_with(ready.tokens())
+        {
+            return None;
+        }
+        let total_bytes: usize = ready.pages().iter().map(|p| p.bytes()).sum();
+        let mut raw = Vec::with_capacity(total_bytes);
+        for page in ready.pages() {
+            raw.extend_from_slice(page.as_bytes());
+        }
+        let decoded = match C::from_cold_bytes(&raw) {
+            Ok(ckpt) => ckpt,
+            Err(err) => {
+                eprintln!(
+                    "genie: warning: ignoring corrupt cold Qwen4 checkpoint at depth {matched_depth}: {err}"
+                );
+                return None;
+            }
+        };
+        if decoded.seq_len() != matched_depth {
+            eprintln!(
+                "genie: warning: ignoring cold Qwen4 checkpoint whose seq_len ({}) disagrees with matched depth ({matched_depth})",
+                decoded.seq_len()
+            );
+            return None;
+        }
+        let ckpt_arc = Arc::new(decoded);
+        let _ = self.insert_hot_only(ready.tokens().to_vec(), Arc::clone(&ckpt_arc), now);
+        Some((matched_depth, ckpt_arc))
+    }
+
+    fn adopt_from_cold(
+        &mut self,
+        query_tokens: &[u32],
+        min_useful_depth: usize,
+        now: Instant,
+    ) -> Option<(usize, Arc<C>)> {
+        let cold_ns = cold_record_namespace(
+            &self.namespace,
+            query_tokens,
+            cache::cold::MIN_RESTORE_TOKENS,
+        );
+        let query_len = (query_tokens.len() / self.page_size) * self.page_size;
+        let (suggested, has_ready, has_outstanding) = self.cold.as_ref().map(|state| {
+            (
+                state
+                    .tier
+                    .suggested_adopt_timeout_deeper(&cold_ns, min_useful_depth, query_len),
+                state.ready_restore.is_some(),
+                state.outstanding_adopt.is_some(),
+            )
+        })?;
+        if suggested.is_none() && !has_ready && !has_outstanding {
+            return None;
+        }
+
+        if let Some(ready) = self
+            .cold
+            .as_mut()
+            .and_then(|state| state.ready_restore.take())
+        {
+            if let Some(hit) =
+                self.decode_and_promote_cold(ready, &cold_ns, query_tokens, min_useful_depth, now)
+            {
+                return Some(hit);
+            }
+        }
+
+        if suggested.is_none()
+            && self
+                .cold
+                .as_ref()
+                .is_none_or(|state| state.outstanding_adopt.is_none())
+        {
+            return None;
+        }
+
+        let timeout = suggested.unwrap_or(cache::cold::MIN_ADOPT_TIMEOUT);
+        let deadline = Instant::now() + timeout;
+
+        let mut issued_for_current = self
+            .cold
+            .as_ref()
+            .and_then(|s| s.outstanding_adopt.as_ref())
+            .is_some_and(|pending| pending.tokens == query_tokens);
+
+        let enqueue_for_query = |this: &mut Self| -> bool {
+            let now_ms = cold_unix_ms();
+            let Some(state) = this.cold.as_mut() else {
+                return false;
+            };
+            if state.outstanding_adopt.is_some() {
+                return true;
+            }
+            match state.tier.adopt(&cold_ns, query_tokens, now_ms) {
+                Ok(request_id) => {
+                    state.outstanding_adopt = Some(OutstandingColdAdopt {
+                        request_id,
+                        tokens: query_tokens.to_vec(),
+                    });
+                    true
+                }
+                Err(err) => {
+                    if !cold_refusal_is_ordinary(&err) {
+                        eprintln!("genie: the cold tier refused this Qwen4 adoption: {err}");
+                    }
+                    false
+                }
+            }
+        };
+
+        if self
+            .cold
+            .as_ref()
+            .is_some_and(|s| s.outstanding_adopt.is_none())
+        {
+            if suggested.is_none() || !enqueue_for_query(self) {
+                return None;
+            }
+            issued_for_current = true;
+        }
+
+        loop {
+            self.poll_cold(cold_unix_ms());
+            if let Some(ready) = self
+                .cold
+                .as_mut()
+                .and_then(|state| state.ready_restore.take())
+            {
+                if let Some(hit) = self.decode_and_promote_cold(
+                    ready,
+                    &cold_ns,
+                    query_tokens,
+                    min_useful_depth,
+                    now,
+                ) {
+                    return Some(hit);
+                }
+                if issued_for_current || suggested.is_none() {
+                    return None;
+                }
+                if Instant::now() >= deadline || !enqueue_for_query(self) {
+                    return None;
+                }
+                issued_for_current = true;
+            }
+
+            let still_waiting = self
+                .cold
+                .as_ref()
+                .is_some_and(|state| state.outstanding_adopt.is_some());
+            if !still_waiting {
+                return None;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            std::thread::sleep(COLD_ADOPT_POLL_INTERVAL.min(remaining));
+        }
+    }
+
+    /// Match the longest valid cached prefix strictly shorter than `prompt_tokens.len()`.
+    fn match_longest(&mut self, prompt_tokens: &[u32]) -> Option<(usize, Arc<C>)> {
+        self.poll_cold(cold_unix_ms());
+        if prompt_tokens.len() < 2 {
+            return None;
+        }
+        let now = Instant::now();
+        self.purge_expired(now);
+        let max_reusable = prompt_tokens.len() - 1;
+        let ns = self.namespace_hash;
+
+        let mut best_idx: Option<usize> = None;
+        let mut best_len = 0usize;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let depth = entry.tokens.len();
+            if entry.namespace_hash == ns
+                && depth > best_len
+                && depth <= max_reusable
+                && prompt_tokens[..depth] == entry.tokens[..]
+            {
+                best_len = depth;
+                best_idx = Some(idx);
+            }
+        }
+
+        if let Some(min_cold_tokens) = self
+            .cold
+            .as_ref()
+            .map(|state| state.tier.config().min_tokens())
+        {
+            let max_cold_depth = (max_reusable / self.page_size) * self.page_size;
+            if max_cold_depth >= min_cold_tokens && best_len < max_cold_depth {
+                if let Some(cold_hit) =
+                    self.adopt_from_cold(&prompt_tokens[..max_reusable], best_len, now)
+                {
+                    return Some(cold_hit);
+                }
+            }
+        }
+
+        let idx = best_idx?;
+        let mut hit = self.entries.remove(idx)?;
+        hit.last_used_at = now;
+        let ckpt = Arc::clone(&hit.checkpoint);
+        self.entries.push_back(hit);
+        Some((best_len, ckpt))
+    }
+
+    /// Read-only longest-prefix probe for LPM burst grouping.
+    fn probe_affinity(&self, prompt_tokens: &[u32]) -> PrefixAffinity {
+        if prompt_tokens.len() < 2 {
+            return PrefixAffinity::default();
+        }
+        let now = Instant::now();
+        let max_reusable = prompt_tokens.len() - 1;
+        let ns = self.namespace_hash;
+        let mut matched_tokens = 0usize;
+        for entry in &self.entries {
+            if now.saturating_duration_since(entry.last_used_at) > self.ttl {
+                continue;
+            }
+            let depth = entry.tokens.len();
+            if entry.namespace_hash == ns
+                && depth > matched_tokens
+                && depth <= max_reusable
+                && prompt_tokens[..depth] == entry.tokens[..]
+            {
+                matched_tokens = depth;
+            }
+        }
+        let hash_span = prompt_tokens.len().min(self.page_size);
+        let prefix_hash = if hash_span >= self.page_size {
+            hash_token_page(ns, &prompt_tokens[..hash_span])
+        } else {
+            0
+        };
+        PrefixAffinity {
+            matched_tokens,
+            prefix_hash,
+        }
+    }
+
+    /// Insert into hot RAM with:
+    /// 1. Non-destructive oversized-entry hot-budget guard (an entry larger
+    ///    than `hot_budget_bytes` or `session_admission_bytes` is rejected
+    ///    before touching any existing cached entry).
+    /// 2. Safe reverse-attached checkpoint preservation (a shallower checkpoint
+    ///    attached after a deeper continuation along the same token chain never
+    ///    evicts or strips the deeper checkpoint).
+    fn insert_hot_only(
+        &mut self,
+        prefix_tokens: Vec<u32>,
+        checkpoint: Arc<C>,
+        now: Instant,
+    ) -> bool {
+        let bytes = checkpoint.byte_len();
+        if prefix_tokens.is_empty()
+            || bytes == 0
+            || bytes > self.hot_budget_bytes
+            || bytes > self.session_admission_bytes
+        {
+            return false;
+        }
+        self.purge_expired(now);
+        let ns = self.namespace_hash;
+
+        // Replace exact duplicate entries in the same namespace while retaining
+        // shallower checkpoints along the same prefix chain (so periodic stride
+        // and stable-tail checkpoints remain live for tail-appended prompts;
+        // LRU eviction below reclaims oldest entries if hot RAM fills up).
+        let mut live_bytes = 0usize;
+        self.entries.retain(|entry| {
+            let duplicate = entry.namespace_hash == ns && entry.tokens == prefix_tokens;
+            if !duplicate {
+                live_bytes = live_bytes.saturating_add(entry.checkpoint.byte_len());
+            }
+            !duplicate
+        });
+        self.live_bytes = live_bytes;
+
+        // Reclaim LRU headroom from unrelated entries only; protect any entry
+        // that strictly extends `prefix_tokens` (reverse-attached continuation).
+        let mut cursor = 0usize;
+        while self.live_bytes.saturating_add(bytes) > self.hot_budget_bytes
+            && cursor < self.entries.len()
+        {
+            let protects_deeper = {
+                let entry = &self.entries[cursor];
+                entry.namespace_hash == ns
+                    && entry.tokens.len() > prefix_tokens.len()
+                    && entry.tokens.starts_with(&prefix_tokens)
+            };
+            if protects_deeper {
+                cursor += 1;
+                continue;
+            }
+            if let Some(evicted) = self.entries.remove(cursor) {
+                self.live_bytes = self
+                    .live_bytes
+                    .saturating_sub(evicted.checkpoint.byte_len());
+            }
+        }
+
+        // If protected deeper continuations alone occupy the hot budget so this
+        // shallower checkpoint cannot fit alongside them, decline non-destructively.
+        if self.live_bytes.saturating_add(bytes) > self.hot_budget_bytes {
+            return false;
+        }
+
+        self.live_bytes = self.live_bytes.saturating_add(bytes);
+        self.entries.push_back(CachedQwen4PrefixEntry {
+            namespace_hash: ns,
+            tokens: prefix_tokens,
+            checkpoint,
+            last_used_at: now,
+        });
+        true
+    }
+
+    fn persist_to_cold_async(&mut self, prefix_tokens: &[u32], checkpoint: &C) {
+        if self.cold.is_none() {
+            return;
+        }
+        let now_ms = cold_unix_ms();
+        self.poll_cold(now_ms);
+        let min_tokens = match self.cold.as_ref() {
+            Some(state) => state.tier.config().min_tokens(),
+            None => return,
+        };
+        if prefix_tokens.len() < min_tokens || !prefix_tokens.len().is_multiple_of(self.page_size) {
+            return;
+        }
+        let record_ns = cold_record_namespace(
+            &self.namespace,
+            prefix_tokens,
+            cache::cold::MIN_RESTORE_TOKENS,
+        );
+        let fingerprint = ColdCheckpointFingerprint::of(&record_ns, prefix_tokens);
+        if let Some(state) = self.cold.as_mut() {
+            if state
+                .in_flight_writes
+                .values()
+                .any(|in_flight| *in_flight == fingerprint)
+            {
+                return;
+            }
+            if state.persisted.contains(&fingerprint) {
+                if state.tier.contains_record(&record_ns, prefix_tokens.len()) {
+                    return;
+                }
+                state.persisted.remove(&fingerprint);
+            }
+            if prefix_tokens
+                .len()
+                .checked_add(1)
+                .is_some_and(|min_depth| state.tier.has_record_at_or_deeper(&record_ns, min_depth))
+            {
+                return;
+            }
+        }
+        let encoded = checkpoint.to_cold_bytes();
+        let page_count = prefix_tokens.len() / self.page_size;
+        let pages = chunk_checkpoint_into_pages(encoded, page_count);
+        let demand = RestorePoint::disk_demand_of(&record_ns, prefix_tokens.len(), &pages, None);
+
+        let mut hot_depths: HashMap<NamespaceDigest, usize> = HashMap::new();
+        for entry in &self.entries {
+            if entry.tokens.len() < min_tokens {
+                continue;
+            }
+            let entry_ns = cold_record_namespace(
+                &self.namespace,
+                &entry.tokens,
+                cache::cold::MIN_RESTORE_TOKENS,
+            );
+            let digest = NamespaceDigest::of(&entry_ns);
+            hot_depths
+                .entry(digest)
+                .and_modify(|max_depth| *max_depth = (*max_depth).max(entry.tokens.len()))
+                .or_insert(entry.tokens.len());
+        }
+
+        let submit_res = (|| -> Result<(), ColdError> {
+            let state = self.cold.as_mut().ok_or(ColdError::Disabled)?;
+            let reservation = state.tier.reserve_evicting_with_policy(
+                demand,
+                EvictionPolicy {
+                    prefer_namespace: Some(&record_ns),
+                    hot_depths: Some(&hot_depths),
+                    allow_cold_only_eviction: false,
+                },
+            )?;
+            let point = RestorePoint::new(
+                &record_ns,
+                prefix_tokens,
+                &pages,
+                None,
+                self.page_size,
+                self.page_size,
+            )?;
+            let request = state.tier.submit(point, reservation, now_ms)?;
+            state.in_flight_writes.insert(request, fingerprint);
+            Ok(())
+        })();
+
+        if let Err(err) = submit_res {
+            if !cold_refusal_is_ordinary(&err) {
+                eprintln!("genie: the cold tier declined this Qwen4 prefix: {err}");
+            }
+            return;
+        }
+        self.poll_cold(now_ms);
+    }
+
+    fn insert(&mut self, prefix_tokens: Vec<u32>, checkpoint: Arc<C>) -> bool {
+        let now = Instant::now();
+        let inserted = self.insert_hot_only(prefix_tokens.clone(), Arc::clone(&checkpoint), now);
+        // Even if hot RAM declined due to a deeper continuation or tight RAM cap,
+        // still allow eligible page-aligned checkpoints to persist to cold SSD.
+        self.persist_to_cold_async(&prefix_tokens, &checkpoint);
+        inserted
+    }
+
+    fn evict_fraction(&mut self, fraction: f64) {
+        if self.entries.is_empty() || fraction <= 0.0 {
+            return;
+        }
+        if fraction >= 1.0 {
+            self.entries.clear();
+            self.live_bytes = 0;
+            return;
+        }
+        let remove = ((self.entries.len() as f64) * fraction).ceil() as usize;
+        for _ in 0..remove.min(self.entries.len()) {
+            if let Some(evicted) = self.entries.pop_front() {
+                self.live_bytes = self
+                    .live_bytes
+                    .saturating_sub(evicted.checkpoint.byte_len());
+            }
+        }
+    }
+}
+
+fn plan_qwen4_checkpoint_depths(
+    prompt_tokens: &[u32],
+    turn_end_tokens: &[u32],
+    cached_tokens: usize,
+    page_size: usize,
+) -> Vec<usize> {
+    let prompt_len = prompt_tokens.len();
+    if prompt_len < 2 {
+        return Vec::new();
+    }
+    let max_depth = prompt_len - 1;
+    if max_depth <= cached_tokens {
+        return Vec::new();
+    }
+    let step = page_size.max(1);
+    let min_checkpoint_depth = step.saturating_mul(MIN_QWEN4_CHECKPOINT_PAGES);
+    if max_depth < min_checkpoint_depth {
+        return Vec::new();
+    }
+    let aligned = (max_depth / step) * step;
+
+    // Locate a trailing chat turn-end delimiter (`<|im_end|>`) closing the user
+    // message before the assistant generation header. Taking the page-aligned
+    // depth strictly before `end_idx` (with >= 1 token BPE-merge margin) ensures
+    // single-turn tail-appended prompts reuse the cached prefix instead of
+    // missing against the assistant header suffix.
+    let tail_window_start = max_depth.saturating_sub(step.saturating_mul(2));
+    let stable_tail = if !turn_end_tokens.is_empty() && tail_window_start < max_depth {
+        prompt_tokens[tail_window_start..max_depth]
+            .iter()
+            .rposition(|tok| turn_end_tokens.contains(tok))
+            .map(|rel| tail_window_start + rel)
+            .map(|end_idx| (end_idx.saturating_sub(1) / step) * step)
+            .filter(|&d| d >= min_checkpoint_depth && d > cached_tokens && d < aligned)
+    } else {
+        None
+    };
+
+    let tail_floor = stable_tail.unwrap_or(aligned);
+    let base_stride = (PREFILL_COLD_CHUNK_ROWS / step).max(1).saturating_mul(step);
+    let min_turn_gap = (PREFILL_COLD_CHUNK_ROWS / 2).max(step);
+    let min_tail_gap = step.saturating_mul(4).min(base_stride / 2).max(step);
+
+    // Collect earlier turn boundaries and periodic stride checkpoints strictly
+    // inside `(cached_tokens, tail_floor)`. Skip synthetic stride checkpoints on
+    // short resumed continuations (`<= base_stride`) so multi-turn / AgentX
+    // suffixes stay single-pass without extra snapshots.
+    let mut intermediates = Vec::new();
+    if !turn_end_tokens.is_empty() && tail_floor > cached_tokens {
+        let scan_end = tail_floor.min(prompt_len);
+        for (idx, tok) in prompt_tokens[..scan_end]
+            .iter()
+            .enumerate()
+            .skip(cached_tokens)
+        {
+            if turn_end_tokens.contains(tok) {
+                let depth = ((idx + 1) / step) * step;
+                let prev = intermediates.last().copied().unwrap_or(cached_tokens);
+                if depth >= min_checkpoint_depth
+                    && depth > cached_tokens
+                    && depth < tail_floor
+                    && depth.saturating_sub(prev) >= min_turn_gap
+                    && tail_floor.saturating_sub(depth) >= min_tail_gap
+                {
+                    intermediates.push(depth);
+                }
+            }
+        }
+    }
+
+    if tail_floor.saturating_sub(cached_tokens) > base_stride {
+        let last_boundary = intermediates.last().copied().unwrap_or(cached_tokens);
+        let remaining_span = tail_floor.saturating_sub(last_boundary);
+        if remaining_span > base_stride {
+            let slots_left = MAX_QWEN4_INTERMEDIATE_CHECKPOINTS
+                .saturating_sub(intermediates.len())
+                .max(1);
+            let stride_mult = remaining_span
+                .div_ceil(base_stride.saturating_mul(slots_left + 1))
+                .max(1);
+            let stride = base_stride.saturating_mul(stride_mult);
+            let mut depth = ((last_boundary / stride) + 1).saturating_mul(stride);
+            while depth < tail_floor && tail_floor.saturating_sub(depth) >= min_tail_gap {
+                if depth >= min_checkpoint_depth
+                    && depth > last_boundary
+                    && intermediates.last() != Some(&depth)
+                {
+                    intermediates.push(depth);
+                }
+                match depth.checked_add(stride) {
+                    Some(next) => depth = next,
+                    None => break,
+                }
+            }
+        }
+    }
+
+    let mut depths = if intermediates.len() <= MAX_QWEN4_INTERMEDIATE_CHECKPOINTS {
+        intermediates
+    } else {
+        let mut capped = Vec::with_capacity(MAX_QWEN4_INTERMEDIATE_CHECKPOINTS);
+        capped.push(intermediates[0]);
+        if MAX_QWEN4_INTERMEDIATE_CHECKPOINTS > 1 {
+            let tail_start = intermediates.len() - (MAX_QWEN4_INTERMEDIATE_CHECKPOINTS - 1);
+            capped.extend_from_slice(&intermediates[tail_start..]);
+        }
+        capped
+    };
+
+    if let Some(stable) = stable_tail {
+        // `stable` is already page-aligned (for SSD cold-tier persistence and
+        // single-turn tail-append hits), while `max_depth` covers multi-turn
+        // continuations; skip `aligned` inside the trailing assistant header to
+        // avoid an extra full-model prefill split and duplicate snapshot.
+        depths.push(stable);
+    } else if aligned > cached_tokens && aligned >= min_checkpoint_depth {
+        depths.push(aligned);
+    }
+    if max_depth > cached_tokens {
+        depths.push(max_depth);
+    }
+    depths.sort_unstable();
+    depths.dedup();
+    depths
+}
+
+// ---------------------------------------------------------------------------
+// Incremental UTF-8 text streamer & stop-string matcher
+// ---------------------------------------------------------------------------
+
+fn utf8_valid_prefix_len(bytes: &[u8]) -> usize {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes.len(),
+        Err(err) => {
+            if err.error_len().is_none() {
+                err.valid_up_to()
+            } else {
+                bytes.len()
+            }
+        }
+    }
+}
+
+fn longest_stop_prefix_hold(text: &str, stops: &[String]) -> usize {
+    let mut best = 0usize;
+    for stop in stops {
+        if stop.is_empty() {
+            continue;
+        }
+        let max_len = (stop.len() - 1).min(text.len());
+        for len in (1..=max_len).rev() {
+            if len <= best {
+                break;
+            }
+            if text.is_char_boundary(text.len() - len)
+                && stop.is_char_boundary(len)
+                && text.ends_with(&stop[..len])
+            {
+                best = len;
+                break;
+            }
+        }
+    }
+    best
+}
+
+fn find_earliest_stop(text: &str, stops: &[String]) -> Option<(usize, String)> {
+    let mut earliest: Option<(usize, String)> = None;
+    for stop in stops {
+        if stop.is_empty() {
+            continue;
+        }
+        if let Some(pos) = text.find(stop.as_str()) {
+            let replace = match &earliest {
+                None => true,
+                Some((best_pos, _)) => pos < *best_pos,
+            };
+            if replace {
+                earliest = Some((pos, stop.clone()));
+            }
+        }
+    }
+    earliest
+}
+
+enum StreamPushOutcome {
+    Continue(Option<String>),
+    Stopped {
+        emit: Option<String>,
+        matched: String,
+    },
+}
+
+struct Qwen4TextStreamer {
+    pending_bytes: Vec<u8>,
+    pending_text: String,
+    stops: Vec<String>,
+}
+
+impl Qwen4TextStreamer {
+    fn new(stops: Vec<String>) -> Self {
+        Self {
+            pending_bytes: Vec::new(),
+            pending_text: String::new(),
+            stops,
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) -> StreamPushOutcome {
+        if !bytes.is_empty() {
+            self.pending_bytes.extend_from_slice(bytes);
+            let valid = utf8_valid_prefix_len(&self.pending_bytes);
+            if valid > 0 {
+                let piece = String::from_utf8_lossy(&self.pending_bytes[..valid]).into_owned();
+                self.pending_bytes.drain(..valid);
+                self.pending_text.push_str(&piece);
+            }
+        }
+        if let Some((pos, matched)) = find_earliest_stop(&self.pending_text, &self.stops) {
+            let emit = if pos > 0 {
+                Some(self.pending_text[..pos].to_string())
+            } else {
+                None
+            };
+            self.pending_text.clear();
+            self.pending_bytes.clear();
+            return StreamPushOutcome::Stopped { emit, matched };
+        }
+        let hold = longest_stop_prefix_hold(&self.pending_text, &self.stops);
+        let emit_len = self.pending_text.len().saturating_sub(hold);
+        if emit_len > 0 {
+            let emit = self.pending_text[..emit_len].to_string();
+            self.pending_text.drain(..emit_len);
+            StreamPushOutcome::Continue(Some(emit))
+        } else {
+            StreamPushOutcome::Continue(None)
+        }
+    }
+
+    fn finish(mut self) -> Option<String> {
+        if !self.pending_bytes.is_empty() {
+            let tail = String::from_utf8_lossy(&self.pending_bytes).into_owned();
+            self.pending_text.push_str(&tail);
+        }
+        if self.pending_text.is_empty() {
+            None
+        } else {
+            Some(self.pending_text)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request validation, reasoning_effort resolution, prompt & visual rendering
+// ---------------------------------------------------------------------------
+
+fn validate_qwen4_request(request: &GenerationRequest) -> Result<(), GenerationError> {
+    if let Some(effort) = &request.reasoning_effort {
+        let lower = effort.trim().to_ascii_lowercase();
+        if QWEN4_EXTRA_EFFORTS.contains(&lower.as_str())
+            && !REASONING_EFFORTS.contains(&effort.as_str())
+        {
+            let mut copy = request.clone();
+            copy.reasoning_effort = None;
+            copy.validate()?;
+            // Validate thinking/effort conflicts immediately.
+            let _ = resolve_qwen4_reasoning_effort(request)?;
+            return Ok(());
+        }
+    }
+    request.validate()?;
+    let _ = resolve_qwen4_reasoning_effort(request)?;
+    Ok(())
+}
+
+fn parse_wire_qwen4_effort(raw: &str) -> Result<ReasoningEffort, GenerationError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" | "no_think" => Ok(ReasoningEffort::Off),
+        "minimal" | "low" => Ok(ReasoningEffort::Low),
+        "medium" | "high" => Ok(ReasoningEffort::High),
+        "xhigh" | "max" => Ok(ReasoningEffort::Xhigh),
+        other => Err(invalid(format!(
+            "unsupported Qwen4 reasoning_effort '{other}' (expected off, low, high, or xhigh)"
+        ))),
+    }
+}
+
+fn resolve_qwen4_reasoning_effort(
+    request: &GenerationRequest,
+) -> Result<ReasoningEffort, GenerationError> {
+    let parsed_effort = match request.reasoning_effort.as_deref() {
+        Some(raw) => Some(parse_wire_qwen4_effort(raw)?),
+        None => None,
+    };
+    resolve_reasoning_effort(request.enable_thinking, parsed_effort)
+        .map_err(|err| invalid(err.to_string()))
+}
+
+fn request_has_visuals(request: &GenerationRequest) -> bool {
+    request
+        .messages
+        .iter()
+        .any(|m| m.content.visuals().next().is_some())
+}
+
+struct PreparedQwen4Visual {
+    kind: PlaceholderKind,
+    plan: VisualPlan,
+    patches: Vec<f32>,
+    grid: VisionGrid,
+    merged_tokens: usize,
+}
+
+struct RenderedQwen4Multimodal {
+    /// Prompt token indices where visual embeddings replace gathered text embeddings.
+    token_indices: Vec<usize>,
+    /// Flattened `[token_indices.len() * hidden_size]` FP32 visual embeddings.
+    embeddings: Vec<f32>,
+    /// 3D `(t, h, w)` MRoPE coordinates for every prompt token.
+    positions: Vec<[i32; 3]>,
+    /// Scalar delta (`next_decode_pos = seq_len + rope_delta`) from `PositionTable::offset()`.
+    rope_delta: i32,
+}
+
+struct RenderedQwen4Prompt {
+    tokens: Vec<u32>,
+    is_chat: bool,
+    effort: ReasoningEffort,
+    multimodal: Option<RenderedQwen4Multimodal>,
+}
+
+fn patch_geometry_for_qwen4(vc: &Qwen4VisionConfig) -> Result<PatchGeometry, GenerationError> {
+    let to_u32 = |name: &str, value: usize| -> Result<u32, GenerationError> {
+        u32::try_from(value).map_err(|_| invalid(format!("vision {name} ({value}) overflows u32")))
+    };
+    PatchGeometry::new(
+        to_u32("patch_size", vc.patch_size)?,
+        to_u32("temporal_patch_size", vc.temporal_patch_size)?,
+        to_u32("spatial_merge_size", vc.spatial_merge_size)?,
+    )
+    .map_err(|err| invalid(format!("invalid Qwen4 patch geometry: {err}")))
+}
+
+fn prepare_visual_part(
+    vc: &Qwen4VisionConfig,
+    geometry: PatchGeometry,
+    visual: &crate::request::VisualPart,
+) -> Result<PreparedQwen4Visual, GenerationError> {
+    if visual.frames.is_empty() {
+        return Err(invalid("visual part must contain at least one frame"));
+    }
+    let mut decoded_frames: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(visual.frames.len());
+    for frame in &visual.frames {
+        let bytes = match &frame.source {
+            VisualSource::Inline(bytes) => bytes.as_slice(),
+            VisualSource::Reference(name) => {
+                return Err(GenerationError::Unsupported(format!(
+                    "unresolved external visual reference '{name}' cannot be fetched by the engine"
+                )));
+            }
+        };
+        let decoded =
+            decode_to_rgb(bytes).map_err(|err| invalid(format!("cannot decode visual: {err}")))?;
+        decoded_frames.push(decoded);
+    }
+
+    let (width, height) = (decoded_frames[0].0, decoded_frames[0].1);
+    for (idx, (fw, fh, _)) in decoded_frames.iter().enumerate().skip(1) {
+        if *fw != width || *fh != height {
+            return Err(invalid(format!(
+                "frame {idx} dimensions ({fw}x{fh}) disagree with frame 0 ({width}x{height})"
+            )));
+        }
+    }
+
+    let (kind, plan, packed_rgb) = match visual.kind {
+        VisualKind::Image => {
+            if decoded_frames.len() != 1 {
+                return Err(invalid(format!(
+                    "image visual part must contain exactly 1 frame, got {}",
+                    decoded_frames.len()
+                )));
+            }
+            let plan = VisualPlan::image(geometry, width, height)
+                .map_err(|err| invalid(format!("image rejected by vision limits: {err}")))?;
+            (PlaceholderKind::Image, plan, decoded_frames.remove(0).2)
+        }
+        VisualKind::FrameSequence => {
+            let timestamps: Vec<f64> = visual.frames.iter().map(|f| f.seconds).collect();
+            let plan = VisualPlan::frame_sequence(geometry, width, height, &timestamps)
+                .map_err(|err| invalid(format!("video rejected by vision limits: {err}")))?;
+            let sampled = plan.sampled();
+            let frame_bytes = decoded_frames[0].2.len();
+            let mut packed = Vec::with_capacity(frame_bytes.saturating_mul(sampled.len().max(1)));
+            for &idx in sampled {
+                let frame_idx = (idx as usize).min(decoded_frames.len() - 1);
+                packed.extend_from_slice(&decoded_frames[frame_idx].2);
+            }
+            (PlaceholderKind::Video, plan, packed)
+        }
+    };
+
+    let patch_tensor = vision::compose(
+        &packed_rgb,
+        width,
+        height,
+        vc.in_channels,
+        &plan,
+        &PROCESSOR_MEAN,
+        &PROCESSOR_STD,
+    )
+    .map_err(|err| invalid(format!("cannot compose visual patches: {err}")))?;
+
+    let grid = VisionGrid::new(
+        patch_tensor.grid_t as usize,
+        patch_tensor.grid_h as usize,
+        patch_tensor.grid_w as usize,
+        vc.spatial_merge_size,
+    )
+    .map_err(|err| invalid(format!("invalid Qwen4 vision grid: {err}")))?;
+    let merged_tokens = grid.merged_rows(vc.spatial_merge_size);
+
+    Ok(PreparedQwen4Visual {
+        kind,
+        plan,
+        patches: patch_tensor.data,
+        grid,
+        merged_tokens,
+    })
+}
+
+fn lower_qwen4_message(
+    message: &Message,
+    vision_config: Option<&Qwen4VisionConfig>,
+    geometry: Option<PatchGeometry>,
+    prepared_visuals: &mut Vec<PreparedQwen4Visual>,
+) -> Result<ChatMessage, GenerationError> {
+    let role = match message.role {
+        Role::System => ChatRole::System,
+        Role::User => ChatRole::User,
+        Role::Assistant => ChatRole::Assistant,
+        Role::Tool => ChatRole::Tool,
+    };
+
+    let has_visuals = message.content.visuals().next().is_some();
+    let content = if !has_visuals {
+        let mut text = String::new();
+        for part in message.content.parts() {
+            if let ContentPart::Text(t) = part {
+                text.push_str(t.as_str());
+            }
+        }
+        ChatContent::Text(text)
+    } else {
+        let vc = vision_config.ok_or_else(|| {
+            GenerationError::Unsupported(
+                "Qwen4 checkpoint does not include a vision tower".to_string(),
+            )
+        })?;
+        let geom = geometry.ok_or_else(|| {
+            GenerationError::Unsupported(
+                "Qwen4 checkpoint does not include a vision patch geometry".to_string(),
+            )
+        })?;
+        let mut parts = Vec::with_capacity(message.content.parts().len());
+        for part in message.content.parts() {
+            match part {
+                ContentPart::Text(t) => {
+                    if !t.as_str().is_empty() {
+                        parts.push(Qwen4ContentPart::Text {
+                            text: t.as_str().to_string(),
+                        });
+                    }
+                }
+                ContentPart::Visual(visual) => {
+                    let prepared = prepare_visual_part(vc, geom, visual)?;
+                    let placeholder = match prepared.kind {
+                        PlaceholderKind::Image => Qwen4ContentPart::Image,
+                        PlaceholderKind::Video => Qwen4ContentPart::Video,
+                    };
+                    prepared_visuals.push(prepared);
+                    parts.push(placeholder);
+                }
+            }
+        }
+        ChatContent::Parts(parts)
+    };
+
+    let tool_calls: Vec<ChatToolCall> = message
+        .tool_calls
+        .iter()
+        .map(|call| ChatToolCall {
+            id: Some(call.id.clone()),
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
+        })
+        .collect();
+
+    Ok(ChatMessage {
+        role,
+        content,
+        reasoning_content: message.reasoning_content.clone(),
+        tool_calls,
+        tool_call_id: message.tool_call_id.clone(),
+    })
+}
+
+struct ExpandedVisualPrompt {
+    tokens: Vec<u32>,
+    token_indices: Vec<usize>,
+    row_tokens: Vec<RowToken>,
+}
+
+fn expand_visual_placeholders(
+    tokens: &[u32],
+    image_token_id: u32,
+    video_token_id: u32,
+    prepared: &[PreparedQwen4Visual],
+) -> Result<ExpandedVisualPrompt, GenerationError> {
+    let mut expanded =
+        Vec::with_capacity(tokens.len() + prepared.iter().map(|v| v.merged_tokens).sum::<usize>());
+    let mut indices = Vec::new();
+    let mut row_tokens = Vec::with_capacity(expanded.capacity());
+    let mut visual_cursor = 0usize;
+
+    for &tok in tokens {
+        if tok == image_token_id || tok == video_token_id {
+            let expected_kind = if tok == image_token_id {
+                PlaceholderKind::Image
+            } else {
+                PlaceholderKind::Video
+            };
+            let item = prepared.get(visual_cursor).ok_or_else(|| {
+                invalid("rendered prompt has more visual placeholders than attached visuals")
+            })?;
+            if item.kind != expected_kind {
+                return Err(invalid(format!(
+                    "visual placeholder {visual_cursor} kind mismatch: prompt had {:?}, request had {:?}",
+                    expected_kind, item.kind
+                )));
+            }
+            for _ in 0..item.merged_tokens {
+                indices.push(expanded.len());
+                expanded.push(tok);
+                row_tokens.push(RowToken::Placeholder(expected_kind));
+            }
+            visual_cursor += 1;
+        } else {
+            expanded.push(tok);
+            row_tokens.push(RowToken::Text);
+        }
+    }
+
+    if visual_cursor != prepared.len() {
+        return Err(invalid(format!(
+            "rendered prompt consumed only {visual_cursor} of {} attached visuals",
+            prepared.len()
+        )));
+    }
+
+    Ok(ExpandedVisualPrompt {
+        tokens: expanded,
+        token_indices: indices,
+        row_tokens,
+    })
+}
+
+fn render_qwen4_prompt(
+    tokenizer: &Qwen4Tokenizer,
+    template: &Qwen4ChatTemplate,
+    model: Option<&Qwen4Model>,
+    config: &Qwen4Config,
+    request: &GenerationRequest,
+) -> Result<RenderedQwen4Prompt, GenerationError> {
+    let effort = resolve_qwen4_reasoning_effort(request)?;
+
+    if let Some(raw_prompt) = &request.prompt {
+        let tokens = tokenizer
+            .encode(raw_prompt)
+            .map_err(|err| invalid(format!("cannot tokenize prompt: {err}")))?;
+        return Ok(RenderedQwen4Prompt {
+            tokens,
+            is_chat: false,
+            effort,
+            multimodal: None,
+        });
+    }
+
+    let vision_cfg = config.vision.as_ref();
+    let geometry = match vision_cfg {
+        Some(vc) if request_has_visuals(request) => Some(patch_geometry_for_qwen4(vc)?),
+        _ => None,
+    };
+    let mut prepared_visuals = Vec::new();
+    let mut lowered = Vec::with_capacity(request.messages.len());
+    for message in &request.messages {
+        lowered.push(lower_qwen4_message(
+            message,
+            vision_cfg,
+            geometry,
+            &mut prepared_visuals,
+        )?);
+    }
+
+    let tools_json: Vec<JsonValue> = request
+        .tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description.clone().unwrap_or_default(),
+                    "parameters": tool.parameters.clone().unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                }
+            })
+        })
+        .collect();
+
+    let render_opts = RenderOptions {
+        add_generation_prompt: true,
+        enable_thinking: request.enable_thinking,
+        reasoning_effort: Some(effort),
+        preserve_thinking: false,
+        tools: tools_json,
+    };
+
+    let rendered_text = template
+        .render(&lowered, &render_opts)
+        .map_err(|err| invalid(format!("cannot render Qwen4 chat template: {err}")))?;
+    let base_tokens = tokenizer
+        .encode(&rendered_text)
+        .map_err(|err| invalid(format!("cannot tokenize rendered prompt: {err}")))?;
+
+    if prepared_visuals.is_empty() {
+        return Ok(RenderedQwen4Prompt {
+            tokens: base_tokens,
+            is_chat: true,
+            effort,
+            multimodal: None,
+        });
+    }
+
+    // Enforce request-wide visual limits before invoking the ViT tower.
+    let plans: Vec<VisualPlan> = prepared_visuals.iter().map(|v| v.plan.clone()).collect();
+    plan_request(&plans).map_err(|err| invalid(format!("request visuals refused: {err}")))?;
+
+    let ExpandedVisualPrompt {
+        tokens,
+        token_indices,
+        row_tokens,
+    } = expand_visual_placeholders(
+        &base_tokens,
+        config.image_token_id,
+        config.video_token_id,
+        &prepared_visuals,
+    )?;
+
+    let vc = vision_cfg.ok_or_else(|| {
+        GenerationError::Unsupported("Qwen4 checkpoint has no vision_config".to_string())
+    })?;
+    let spans: Vec<VisionSpan> = prepared_visuals
+        .iter()
+        .map(|v| VisionSpan {
+            kind: v.kind,
+            grid: PositionVisionGrid {
+                t: v.grid.t as u32,
+                h: v.grid.h as u32,
+                w: v.grid.w as u32,
+            },
+        })
+        .collect();
+    let pos_table = build_position_table(&row_tokens, &spans, vc.spatial_merge_size as u32)
+        .map_err(|err| invalid(format!("cannot build 3D MRoPE position table: {err}")))?;
+    let positions: Vec<[i32; 3]> = pos_table
+        .positions()
+        .iter()
+        .map(|&[t, h, w]| [t as i32, h as i32, w as i32])
+        .collect();
+    let rope_delta = i32::try_from(pos_table.offset())
+        .map_err(|_| invalid("MRoPE position offset overflows i32"))?;
+
+    let embeddings = if let Some(m) = model {
+        let mut all_patches = Vec::new();
+        let mut grids = Vec::with_capacity(prepared_visuals.len());
+        for v in &prepared_visuals {
+            all_patches.extend_from_slice(&v.patches);
+            grids.push(v.grid);
+        }
+        m.encode_vision_patches(&all_patches, &grids)
+            .map_err(map_qwen4_error)?
+    } else {
+        Vec::new()
+    };
+
+    Ok(RenderedQwen4Prompt {
+        tokens,
+        is_chat: true,
+        effort,
+        multimodal: Some(RenderedQwen4Multimodal {
+            token_indices,
+            embeddings,
+            positions,
+            rope_delta,
+        }),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Qwen4 DFlash2 Speculator
+// ---------------------------------------------------------------------------
+
+fn borrow_qwen4_vocabulary(model: &Qwen4Model) -> TargetVocabulary<'_> {
+    let parts = model.vocabulary_parts();
+    let head = match parts.head {
+        qwen4::Qwen4VocabHead::Linear(w) => MetalVocabHead::Linear(w),
+        qwen4::Qwen4VocabHead::MxuQ4(m) => MetalVocabHead::MxuQ4(m),
+    };
+    TargetVocabulary::from_metal(MetalVocabularyRef {
+        device: parts.device,
+        vocab_size: parts.vocab_size,
+        head_vocab_size: parts.head_vocab_size,
+        hidden_size: parts.hidden_size,
+        embed: parts.embed,
+        head,
+        linear_scratch: parts.linear_scratch,
+    })
+    .with_direct_q4_slice(parts.is_direct_q4_head)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingQwen4Commit {
+    slot_row_offset: usize,
+    rows: usize,
+    rotary_base: u64,
+}
+
+struct Qwen4SpecLane {
+    context: DrafterContext,
+    pending_commit: Option<PendingQwen4Commit>,
+}
+
+impl Qwen4SpecLane {
+    fn synced_len(&self) -> usize {
+        (self.context.committed as usize)
+            .saturating_add(self.pending_commit.as_ref().map_or(0, |c| c.rows))
+    }
+
+    fn reset(&mut self) {
+        self.context.committed = 0;
+        self.context.has_target_anchor = false;
+        self.context.clear_staged();
+        self.pending_commit = None;
+    }
+
+    fn defer_commit(&mut self, slot_row_offset: usize, rows: usize, rotary_base: u64) {
+        if rows == 0 {
+            return;
+        }
+        debug_assert!(
+            self.pending_commit.is_none(),
+            "Qwen4SpecLane pending_commit must be flushed before deferring another"
+        );
+        self.pending_commit = Some(PendingQwen4Commit {
+            slot_row_offset,
+            rows,
+            rotary_base,
+        });
+    }
+}
+
+struct Qwen4Speculator {
+    drafter: Drafter,
+    scratch: DrafterScratch,
+    batch_scratch: Option<DrafterBatchScratch>,
+    batch_max_lanes: usize,
+    qwen_capture: QwenCapturePlan,
+    lookup: LookupWindow,
+    min_proposals: usize,
+    max_proposals: usize,
+    explicit_max_proposals: Option<usize>,
+    confidence_threshold: Option<f32>,
+    mask_token_id: u32,
+    drafter_label: String,
+    drafter_tag: String,
+    spec_max_lanes: usize,
+    calibration_tracker: CalibrationTracker,
+    verify_budget_pair: VerifyBudget,
+    verify_budget_wide: VerifyBudget,
+    use_calibrated_budget: bool,
+}
+
+impl Qwen4Speculator {
+    fn open(
+        model: &mut Qwen4Model,
+        qwen4_cfg: &Qwen4Config,
+        spec_cfg: &SpeculativeConfig,
+        context_limit: usize,
+        max_concurrency: usize,
+    ) -> Result<Self, EngineError> {
+        let mut drafter =
+            Drafter::open(&spec_cfg.drafter).map_err(|e| EngineError::Model(e.to_string()))?;
+        let dcfg = drafter.config().clone();
+        let tcfg = &qwen4_cfg.text;
+        if dcfg.hidden_size != tcfg.hidden_size {
+            return Err(EngineError::Model(format!(
+                "DFlash2 hidden_size {} != Qwen4 hidden_size {}",
+                dcfg.hidden_size, tcfg.hidden_size
+            )));
+        }
+        if dcfg.vocab_size != tcfg.vocab_size {
+            return Err(EngineError::Model(format!(
+                "DFlash2 vocab_size {} != Qwen4 vocab_size {}",
+                dcfg.vocab_size, tcfg.vocab_size
+            )));
+        }
+        for &id in &dcfg.target_layer_ids {
+            if id >= tcfg.num_hidden_layers {
+                return Err(EngineError::Model(format!(
+                    "DFlash2 target_layer_id {id} >= Qwen4 num_hidden_layers {}",
+                    tcfg.num_hidden_layers
+                )));
+            }
+        }
+
+        let planned_drafter = drafter
+            .planned_resident_bytes()
+            .map_err(|e| EngineError::Model(e.to_string()))?;
+        if let Some(budget) = spec_cfg.memory_budget_bytes {
+            if planned_drafter > budget {
+                return Err(EngineError::Model(format!(
+                    "drafter needs {planned_drafter} resident bytes, exceeding configured memory_budget_bytes {budget}"
+                )));
+            }
+        }
+
+        let verify_cap = dcfg
+            .verify_rows()
+            .saturating_mul(max_concurrency.clamp(1, spec::MAX_VERIFY_LANES));
+        let capture_rows =
+            (PREFILL_COLD_CHUNK_ROWS + 2 * crate::engine::GROUP_LIMIT).max(verify_cap);
+        let capture_bytes = (dcfg.target_layer_ids.len() as u64)
+            .saturating_mul(capture_rows as u64)
+            .saturating_mul(tcfg.hidden_size as u64)
+            .saturating_mul(4);
+
+        let qsa_layers = tcfg
+            .layer_types
+            .iter()
+            .filter(|t| matches!(t, Qwen4LayerType::QwenSparseAttention))
+            .count() as u64;
+        let gdn_layers = tcfg
+            .layer_types
+            .iter()
+            .filter(|t| matches!(t, Qwen4LayerType::LinearAttention))
+            .count() as u64;
+        let kv_dim = (tcfg.num_key_value_heads * tcfg.head_dim) as u64;
+        let kv_elem_bytes = model.kv_format().element_bytes() as u64;
+        let kv_scale_per_tok = if model.kv_format() == metal::kv_pool::KvFormat::Int8 {
+            (kv_dim / 32) * 2
+        } else {
+            0
+        };
+        let qsa_kv_bytes = qsa_layers
+            .saturating_mul(context_limit as u64)
+            .saturating_mul(kv_dim * 2 * kv_elem_bytes + 2 * kv_scale_per_tok);
+        let rec_elems = (tcfg.linear_num_value_heads
+            * tcfg.linear_key_head_dim
+            * tcfg.linear_value_head_dim) as u64;
+        let conv_elems =
+            (tcfg.gdn_conv_dim() * tcfg.linear_conv_kernel_dim.saturating_sub(1)) as u64;
+        let gdn_state_bytes = gdn_layers.saturating_mul((rec_elems + conv_elems) * 4);
+        let gate_bytes = GateBytes {
+            drafter: (planned_drafter as u64).saturating_add(capture_bytes),
+            // Strictly exclude offloaded mmap PLE tables (`ple_disk_bytes`) from GPU gate!
+            target: model.resident_bytes().gpu_weight_bytes,
+            kv_cache: qsa_kv_bytes.saturating_add(gdn_state_bytes),
+        };
+        let dev_report = DeviceReport {
+            max_working_set_bytes: model.device().recommended_max_working_set_bytes(),
+        };
+        let forced = spec::gate::forced_by_environment();
+        let decision = MemoryGate::new().evaluate(&gate_bytes, &dev_report, forced);
+        if !decision.admitted {
+            return Err(EngineError::Device(format!(
+                "speculative drafter needs {} bytes (including {} bytes headroom) vs {} bytes recommended working set",
+                decision.required, decision.headroom_bytes, decision.available
+            )));
+        }
+
+        let qwen_geom = QwenCaptureGeometry::checked(
+            &dcfg.target_layer_ids,
+            capture_rows,
+            tcfg.hidden_size,
+            tcfg.num_hidden_layers,
+        )
+        .map_err(|e| EngineError::Model(e.to_string()))?;
+        let qwen_capture = QwenCapturePlan::allocate(model.device(), qwen_geom)
+            .map_err(|e| EngineError::Device(e.to_string()))?;
+        let mut shared_slots = Vec::with_capacity(qwen_capture.slots().len());
+        for slot in qwen_capture.slots() {
+            shared_slots.push(
+                model
+                    .device()
+                    .buffer_view(slot, 0, slot.len())
+                    .map_err(|e| EngineError::Device(e.to_string()))?,
+            );
+        }
+        model
+            .configure_external_capture_slots(&dcfg.target_layer_ids, capture_rows, shared_slots)
+            .map_err(|e| EngineError::Device(e.to_string()))?;
+
+        drafter
+            .upload(model.device())
+            .map_err(|e| EngineError::Device(e.to_string()))?;
+        let scratch = drafter
+            .new_scratch(model.device())
+            .map_err(|e| EngineError::Device(e.to_string()))?;
+
+        let max_prop_cap = dcfg.max_proposals().max(1);
+        let max_proposals = spec_cfg
+            .max_proposals
+            .map_or(max_prop_cap, |m| m.min(max_prop_cap));
+        let min_proposals = if max_proposals == 0 {
+            1
+        } else {
+            spec_cfg.min_proposals.clamp(1, max_proposals)
+        };
+        let lookup = LookupWindow::new(spec_cfg.lookup.window, max_proposals.max(1));
+        let drafter_label = if dcfg.quant.is_unquantized() {
+            "dflash2-bf16".to_string()
+        } else {
+            "dflash2-fp8".to_string()
+        };
+        let ids_str = dcfg
+            .target_layer_ids
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let drafter_tag = format!(
+            "{drafter_label}:L{}:B{}:W{}:C{}:T[{ids_str}]",
+            dcfg.num_hidden_layers,
+            dcfg.block_size,
+            dcfg.sliding_window,
+            u8::from(dcfg.is_causal),
+        );
+        let spec_max_lanes = spec_max_lanes_with_default(DEFAULT_SPEC_MAX_LANES);
+        let use_calibrated_budget = tcfg.num_experts >= 128
+            && spec_cfg.max_proposals.is_none()
+            && spec_cfg.confidence_threshold.is_none();
+        let w4a8_prefill = model.activation_format().uses_w4a8_prefill();
+        let regime_pair = if tcfg.num_experts >= 128 {
+            VerifyCostRegime::looped_moe_128_top8_tensor(w4a8_prefill)
+        } else {
+            VerifyCostRegime::default()
+        };
+        let regime_wide = if tcfg.num_experts >= 128 {
+            VerifyCostRegime::SparseMoe {
+                num_experts: tcfg.num_experts,
+                top_k: tcfg.num_experts_per_tok,
+                moe_weight_share: 0.36,
+                register_gemv_cap: 1,
+                indirect_gemv_cap: 1,
+                w4a8_cutoff: if w4a8_prefill { Some(128) } else { None },
+            }
+        } else {
+            VerifyCostRegime::default()
+        };
+        let max_lanes_clamped = max_concurrency.clamp(1, spec::MAX_VERIFY_LANES);
+        let verify_budget_pair = VerifyBudget::new(VerifyBudgetConfig {
+            max_lanes: max_lanes_clamped,
+            max_lane_proposals: max_proposals.max(1),
+            max_total_rows: 63,
+            draft_overhead_ratio: 0.16,
+            min_node_probability: 0.05,
+            regime: regime_pair,
+        });
+        let verify_budget_wide = VerifyBudget::new(VerifyBudgetConfig {
+            max_lanes: max_lanes_clamped,
+            max_lane_proposals: max_proposals.max(1),
+            max_total_rows: 63,
+            draft_overhead_ratio: 0.19,
+            min_node_probability: 0.05,
+            regime: regime_wide,
+        });
+
+        let (batch_scratch, batch_max_lanes) = if max_lanes_clamped >= 2 {
+            (
+                Some(
+                    drafter
+                        .new_batch_scratch(model.device(), max_lanes_clamped)
+                        .map_err(|e| EngineError::Device(e.to_string()))?,
+                ),
+                max_lanes_clamped,
+            )
+        } else {
+            (None, 0)
+        };
+
+        Ok(Self {
+            drafter,
+            scratch,
+            batch_scratch,
+            batch_max_lanes,
+            qwen_capture,
+            lookup,
+            min_proposals,
+            max_proposals,
+            explicit_max_proposals: spec_cfg.max_proposals,
+            confidence_threshold: spec_cfg.confidence_threshold,
+            mask_token_id: dcfg.mask_token_id,
+            drafter_label,
+            drafter_tag,
+            spec_max_lanes,
+            calibration_tracker: CalibrationTracker::new(),
+            verify_budget_pair,
+            verify_budget_wide,
+            use_calibrated_budget,
+        })
+    }
+
+    /// Per-lane proposal cap calibrated for sparse 256-expert MoE verify fan-out:
+    /// bounds `active_lanes * (1 + cap) <= 63` so `c = 1..=8` multi-lane verify
+    /// stays on `only_m16` (`SK4_M16` + indexed `x_pre_half`, zero gather) TensorOps
+    /// GEMM (`c = 1..=7` -> `7`, `c = 8` -> `6`).
+    fn lane_proposal_cap(&self, active_lanes: usize, num_experts: usize) -> usize {
+        if self.explicit_max_proposals.is_some() || num_experts < 128 || active_lanes <= 1 {
+            self.max_proposals
+        } else if active_lanes <= 8 {
+            let max_rows_per_lane = (63 / active_lanes).max(2);
+            self.max_proposals.min(max_rows_per_lane - 1)
+        } else {
+            0
+        }
+    }
+
+    fn ensure_capture_rows(
+        &mut self,
+        model: &mut Qwen4Model,
+        min_rows: usize,
+    ) -> Result<(), GenerationError> {
+        let cur_rows = self.qwen_capture.rows();
+        if min_rows <= cur_rows {
+            return Ok(());
+        }
+        let next_rows = min_rows.max(cur_rows + 1).div_ceil(128) * 128;
+        let geom = QwenCaptureGeometry::checked(
+            self.qwen_capture.layers(),
+            next_rows,
+            self.qwen_capture.width(),
+            model.text_config().num_hidden_layers,
+        )
+        .map_err(|e| GenerationError::Device(e.to_string()))?;
+        let new_plan = QwenCapturePlan::allocate(model.device(), geom)
+            .map_err(|e| GenerationError::Device(e.to_string()))?;
+        let mut shared_slots = Vec::with_capacity(new_plan.slots().len());
+        for slot in new_plan.slots() {
+            shared_slots.push(
+                model
+                    .device()
+                    .buffer_view(slot, 0, slot.len())
+                    .map_err(|e| GenerationError::Device(e.to_string()))?,
+            );
+        }
+        model
+            .configure_external_capture_slots(new_plan.layers(), next_rows, shared_slots)
+            .map_err(map_qwen4_error)?;
+        self.qwen_capture = new_plan;
+        Ok(())
+    }
+
+    fn new_lane(&self, device: &metal::nn::Device) -> Result<Qwen4SpecLane, GenerationError> {
+        let context = self
+            .drafter
+            .new_context(device)
+            .map_err(|e| GenerationError::Device(e.to_string()))?;
+        Ok(Qwen4SpecLane {
+            context,
+            pending_commit: None,
+        })
+    }
+
+    fn ensure_batch_scratch(
+        &mut self,
+        device: &metal::nn::Device,
+        needed_lanes: usize,
+    ) -> Result<&mut DrafterBatchScratch, GenerationError> {
+        let needed = needed_lanes.max(2);
+        if let Some(bs) = &mut self.batch_scratch {
+            bs.ensure_lanes(
+                device,
+                &self.drafter.geometry(),
+                self.drafter.selector_geometry(),
+                needed,
+            )
+            .map_err(|e| GenerationError::Device(e.to_string()))?;
+            self.batch_max_lanes = self.batch_max_lanes.max(needed);
+        } else {
+            let bs = self
+                .drafter
+                .new_batch_scratch(device, needed)
+                .map_err(|e| GenerationError::Device(e.to_string()))?;
+            self.batch_scratch = Some(bs);
+            self.batch_max_lanes = needed;
+        }
+        Ok(self.batch_scratch.as_mut().expect("allocated above"))
+    }
+
+    fn commit_captured_for_lane(
+        &self,
+        model: &Qwen4Model,
+        lane: &mut Qwen4SpecLane,
+        slot_row_offset: usize,
+        rows: usize,
+        rotary_base: u64,
+    ) -> Result<(), GenerationError> {
+        if rows == 0 {
+            return Ok(());
+        }
+        self.drafter
+            .commit_captured_slots_batched(
+                model.device(),
+                &mut lane.context,
+                self.qwen_capture.layers(),
+                self.qwen_capture.width(),
+                self.qwen_capture.rows(),
+                self.qwen_capture.slots(),
+                slot_row_offset,
+                rows,
+                rotary_base,
+            )
+            .map_err(|e| GenerationError::Device(e.to_string()))
+    }
+
+    fn flush_pending_lanes(
+        &mut self,
+        model: &Qwen4Model,
+        lanes: &mut [&mut Qwen4SpecLane],
+    ) -> Result<(), GenerationError> {
+        let block_size = self.drafter.config().block_size.max(1);
+        let mut pending: Vec<(usize, PendingQwen4Commit)> = Vec::new();
+        for (idx, lane) in lanes.iter_mut().enumerate() {
+            if let Some(c) = lane.pending_commit.take() {
+                if c.rows > 0 {
+                    pending.push((idx, c));
+                }
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        if pending.len() == 1 {
+            let (idx, c) = pending[0];
+            if c.rows > block_size {
+                return self.commit_captured_for_lane(
+                    model,
+                    lanes[idx],
+                    c.slot_row_offset,
+                    c.rows,
+                    c.rotary_base,
+                );
+            }
+            let enc = model
+                .device()
+                .encode()
+                .map_err(|e| GenerationError::Device(e.to_string()))?;
+            let res = self.drafter.encode_commit_captured_slots_small(
+                &enc,
+                &mut self.scratch,
+                &mut lanes[idx].context,
+                self.qwen_capture.layers(),
+                self.qwen_capture.width(),
+                self.qwen_capture.rows(),
+                self.qwen_capture.slots(),
+                c.slot_row_offset,
+                c.rows,
+                c.rotary_base,
+            );
+            let fin = enc.finish();
+            res.map_err(|e| GenerationError::Device(e.to_string()))?;
+            fin.map_err(|e| GenerationError::Device(e.to_string()))?;
+            return Ok(());
+        }
+
+        // Multi-lane flush: pack pending rows across lanes into `<= bs_max_rows` (`64`-row)
+        // waves so `2..=8` concurrent short prefills share unified TensorOps commits
+        // without reallocating `DrafterBatchScratch` or issuing N serial per-lane syncs.
+        let needed_lanes = pending.len().clamp(2, 8);
+        let _ = self.ensure_batch_scratch(model.device(), needed_lanes)?;
+        let bs_max_rows = self.batch_max_lanes.max(needed_lanes) * block_size;
+        let mut rem: Vec<Option<PendingQwen4Commit>> = vec![None; lanes.len()];
+        for (idx, c) in pending {
+            rem[idx] = Some(c);
+        }
+        loop {
+            let mut wave_rows = 0usize;
+            let mut wave_specs: Vec<Option<PendingCommitSpec>> = vec![None; lanes.len()];
+            for (idx, r_opt) in rem.iter_mut().enumerate() {
+                if wave_rows >= bs_max_rows {
+                    break;
+                }
+                if let Some(c) = r_opt.as_mut() {
+                    let take = c.rows.min(bs_max_rows - wave_rows);
+                    if take > 0 {
+                        wave_specs[idx] = Some(PendingCommitSpec {
+                            slot_row_offset: c.slot_row_offset,
+                            rows: take,
+                            rotary_base: c.rotary_base,
+                        });
+                        c.slot_row_offset += take;
+                        c.rows -= take;
+                        c.rotary_base += take as u64;
+                        wave_rows += take;
+                        if c.rows == 0 {
+                            *r_opt = None;
+                        }
+                    }
+                }
+            }
+            if wave_rows == 0 {
+                break;
+            }
+            let bs = self.batch_scratch.as_mut().expect("allocated above");
+            let mut batch_commits = Vec::new();
+            for (lane, spec_opt) in lanes.iter_mut().zip(wave_specs) {
+                if let Some(commit) = spec_opt {
+                    batch_commits.push(BatchContextCommit {
+                        context: &mut lane.context,
+                        commit,
+                    });
+                }
+            }
+            self.drafter
+                .flush_commits_batch(model.device(), bs, &self.qwen_capture, &mut batch_commits)
+                .map_err(|e| GenerationError::Device(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn fallback_or_truncate(
+        &self,
+        mut proposals: Vec<u32>,
+        history: &[u32],
+        cap: usize,
+    ) -> Vec<u32> {
+        if cap == 0 {
+            return Vec::new();
+        }
+        if proposals.len() > cap {
+            proposals.truncate(cap);
+        }
+        if proposals.len() >= self.min_proposals {
+            return proposals;
+        }
+        match degrade(&self.lookup, history, history.len(), false) {
+            Degraded::Verify(mut lookup) => {
+                if lookup.tokens.len() > cap {
+                    lookup.tokens.truncate(cap);
+                }
+                lookup.tokens
+            }
+            Degraded::SingleRow => Vec::new(),
+        }
+    }
+
+    fn build_calibrated_candidates(
+        &self,
+        mut tokens: Vec<u32>,
+        confs: &[f32],
+        cap: usize,
+    ) -> (Vec<u32>, Vec<f32>, Vec<Option<f32>>) {
+        if cap == 0 {
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
+        if tokens.len() > cap {
+            tokens.truncate(cap);
+        }
+        let mut cal = self.calibration_tracker.calibration();
+        let prior = dflash2::AcceptanceCalibration::default();
+        cal.slope = cal.slope.clamp(prior.slope, prior.slope + 0.15);
+        for (c, &p) in cal.intercepts.iter_mut().zip(prior.intercepts.iter()) {
+            *c = c.clamp(p, p + 0.20);
+        }
+        let n_conf = tokens.len().min(confs.len());
+        let mut cum = 1.0f32;
+        let mut estimates = Vec::with_capacity(tokens.len());
+        let mut step_logits = Vec::with_capacity(tokens.len());
+        for (pos, &q) in confs[..n_conf].iter().enumerate() {
+            let qc = if q.is_finite() {
+                q.clamp(1.0e-6, 1.0 - 1.0e-6)
+            } else {
+                1.0e-6
+            };
+            let lq = (qc / (1.0 - qc)).ln();
+            let p_step = cal.estimate(qc, pos).clamp(0.0, 1.0);
+            cum *= p_step;
+            estimates.push(cum);
+            step_logits.push(Some(lq));
+        }
+        while estimates.len() < tokens.len() {
+            cum *= 0.5;
+            estimates.push(cum);
+            step_logits.push(None);
+        }
+        (tokens, estimates, step_logits)
+    }
+
+    fn collect_calibration_labels(
+        step_logits: &[Option<f32>],
+        proposed_len: usize,
+        accepted: usize,
+        out: &mut Vec<CalibrationLabel>,
+    ) {
+        if proposed_len == 0 || step_logits.is_empty() {
+            return;
+        }
+        let end = accepted
+            .saturating_add(1)
+            .min(proposed_len)
+            .min(step_logits.len())
+            .min(dflash2::selector::CALIBRATION_POSITIONS);
+        for (pos, lq_opt) in step_logits.iter().enumerate().take(end) {
+            if let Some(logit_q) = *lq_opt {
+                out.push(CalibrationLabel {
+                    position: pos,
+                    logit_q,
+                    accepted: pos < accepted,
+                    cap: 1.0,
+                });
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draft_single_greedy(
+        &mut self,
+        model: &Qwen4Model,
+        lane: &mut Qwen4SpecLane,
+        anchor: u32,
+        rotary_pos: u64,
+        history: &[u32],
+        max_allowed: usize,
+        remaining_tokens: Option<usize>,
+    ) -> Result<(Vec<u32>, Vec<Option<f32>>), GenerationError> {
+        let cap = self.max_proposals.min(max_allowed);
+        let block_size = self.drafter.config().block_size;
+        if cap == 0 || block_size <= 1 {
+            let mut slice = [lane];
+            self.flush_pending_lanes(model, &mut slice)?;
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let vocab_size = self.drafter.geometry().vocab_size;
+        let mut block_tokens = vec![self.mask_token_id; block_size];
+        block_tokens[0] = anchor;
+        self.scratch
+            .write_validated_tokens(&block_tokens, vocab_size)
+            .map_err(|e| GenerationError::Device(e.to_string()))?;
+
+        let pending = lane.pending_commit.take();
+        if let Some(c) = pending {
+            if c.rows > block_size {
+                self.commit_captured_for_lane(
+                    model,
+                    lane,
+                    c.slot_row_offset,
+                    c.rows,
+                    c.rotary_base,
+                )?;
+            }
+        }
+
+        self.drafter
+            .set_allow_vocab_subset(qwen_draft_subset_holds_window(anchor, history, &[]));
+        let vocab = borrow_qwen4_vocabulary(model);
+        let gate = match self.confidence_threshold {
+            Some(t) => WalkGate::stopping_at(t),
+            None => WalkGate::OFF,
+        };
+        let enc = model
+            .device()
+            .encode()
+            .map_err(|e| GenerationError::Device(e.to_string()))?;
+        let commit_res = if let Some(c) = pending.filter(|c| c.rows <= block_size) {
+            self.drafter.encode_commit_captured_slots_small(
+                &enc,
+                &mut self.scratch,
+                &mut lane.context,
+                self.qwen_capture.layers(),
+                self.qwen_capture.width(),
+                self.qwen_capture.rows(),
+                self.qwen_capture.slots(),
+                c.slot_row_offset,
+                c.rows,
+                c.rotary_base,
+            )
+        } else {
+            Ok(())
+        };
+        let fwd = commit_res
+            .and_then(|()| {
+                self.drafter.forward(
+                    &enc,
+                    &mut self.scratch,
+                    &lane.context,
+                    &vocab,
+                    rotary_pos,
+                    block_size,
+                )
+            })
+            .and_then(|()| {
+                self.drafter
+                    .select_with_gate(&enc, &self.scratch, gate, false)
+            });
+        let fin = enc.finish();
+        fwd.map_err(|e| GenerationError::Device(e.to_string()))?;
+        fin.map_err(|e| GenerationError::Device(e.to_string()))?;
+
+        let tokens = self
+            .drafter
+            .read_selected_tokens(&self.scratch)
+            .map_err(|e| GenerationError::Device(e.to_string()))?;
+        if !self.use_calibrated_budget {
+            return Ok((self.fallback_or_truncate(tokens, history, cap), Vec::new()));
+        }
+        let conf_bytes = if tokens.is_empty() {
+            Vec::new()
+        } else {
+            self.scratch
+                .select_confidence
+                .read_range(0, tokens.len() * 4)
+                .map_err(|e| GenerationError::Device(e.to_string()))?
+        };
+        let confs: Vec<f32> = conf_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        let (mut toks, ests, mut step_logits) =
+            self.build_calibrated_candidates(tokens, &confs, cap);
+        if toks.is_empty() {
+            return Ok((self.fallback_or_truncate(toks, history, cap), Vec::new()));
+        }
+        let max_k = remaining_tokens
+            .map_or(cap, |rem| rem.max(1).min(cap))
+            .min(toks.len());
+        // For a single active lane on 256-expert top-8 MoE (`moe_inter = 512`), `w <= 6` (`k <= 5`)
+        // executes inside one `m16` dense tile and one 40-core wave of `SK4_M16` MoE (`~38` active
+        // experts), whereas `k = 6..=7` spills into a partial second MoE wave and extra GDN steps.
+        // Because block-diffusion (`DFlash2`) predicts all mask positions in parallel over a 262k
+        // vocabulary, raw softmax `q` at positions 3..=4 understates greedy argmax agreement; keep
+        // the full single-wave prefix `k <= 5` and extend to `k = 6..=7` only on high confidence.
+        let single_wave_k = 5usize.min(max_k).max(self.min_proposals.min(max_k));
+        let mut keep = single_wave_k;
+        for (idx, &p) in ests.iter().enumerate().take(max_k).skip(single_wave_k) {
+            if p < 0.35 {
+                break;
+            }
+            keep = idx + 1;
+        }
+        toks.truncate(keep);
+        step_logits.truncate(keep);
+        Ok((toks, step_logits))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draft_single_sampled(
+        &mut self,
+        model: &Qwen4Model,
+        lane: &mut Qwen4SpecLane,
+        anchor: u32,
+        rotary_pos: u64,
+        history: &[u32],
+        max_allowed: usize,
+        cfg: dflash2::DraftSampleConfig,
+    ) -> Result<Option<dflash2::SampledDraftChain>, GenerationError> {
+        let block_size = self.drafter.config().block_size;
+        let cap = self
+            .max_proposals
+            .min(max_allowed)
+            .min(block_size.saturating_sub(1));
+        if cap == 0 || block_size <= 1 {
+            let mut slice = [lane];
+            self.flush_pending_lanes(model, &mut slice)?;
+            return Ok(None);
+        }
+        let vocab_size = self.drafter.geometry().vocab_size;
+        let mut block_tokens = vec![self.mask_token_id; block_size];
+        block_tokens[0] = anchor;
+        self.scratch
+            .write_validated_tokens(&block_tokens, vocab_size)
+            .map_err(|e| GenerationError::Device(e.to_string()))?;
+
+        let pending = lane.pending_commit.take();
+        if let Some(c) = pending {
+            if c.rows > block_size {
+                self.commit_captured_for_lane(
+                    model,
+                    lane,
+                    c.slot_row_offset,
+                    c.rows,
+                    c.rotary_base,
+                )?;
+            }
+        }
+
+        self.drafter
+            .set_allow_vocab_subset(qwen_draft_subset_holds_window(anchor, history, &[]));
+        let vocab = borrow_qwen4_vocabulary(model);
+        let enc = model
+            .device()
+            .encode()
+            .map_err(|e| GenerationError::Device(e.to_string()))?;
+        let commit_res = if let Some(c) = pending.filter(|c| c.rows <= block_size) {
+            self.drafter.encode_commit_captured_slots_small(
+                &enc,
+                &mut self.scratch,
+                &mut lane.context,
+                self.qwen_capture.layers(),
+                self.qwen_capture.width(),
+                self.qwen_capture.rows(),
+                self.qwen_capture.slots(),
+                c.slot_row_offset,
+                c.rows,
+                c.rotary_base,
+            )
+        } else {
+            Ok(())
+        };
+        let fwd = commit_res
+            .and_then(|()| {
+                self.drafter.forward(
+                    &enc,
+                    &mut self.scratch,
+                    &lane.context,
+                    &vocab,
+                    rotary_pos,
+                    block_size,
+                )
+            })
+            .and_then(|()| self.drafter.select_tree_scores(&enc, &self.scratch));
+        let fin = enc.finish();
+        fwd.map_err(|e| GenerationError::Device(e.to_string()))?;
+        fin.map_err(|e| GenerationError::Device(e.to_string()))?;
+
+        let chain = self
+            .drafter
+            .read_sampled_draft_chain(&self.scratch, anchor, cap, cfg)
+            .map_err(|e| GenerationError::Device(e.to_string()))?;
+        if chain.drafted() == 0 {
+            return Ok(None);
+        }
+        Ok(Some(chain))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn draft_batch_greedy(
+        &mut self,
+        model: &Qwen4Model,
+        total_active_lanes: usize,
+        extra_commits: &mut [BatchContextCommit<'_>],
+        requests: &mut [(
+            usize,
+            &mut Qwen4SpecLane,
+            u32,
+            u64,
+            &[u32],
+            usize,
+            Option<usize>,
+        )],
+        all_remaining: &[Option<usize>],
+    ) -> Result<Vec<(Vec<u32>, Vec<Option<f32>>)>, GenerationError> {
+        let block_size = self.drafter.config().block_size;
+        if requests.is_empty() || block_size <= 1 {
+            return Ok(vec![(Vec::new(), Vec::new()); requests.len()]);
+        }
+        let _ = self.ensure_batch_scratch(model.device(), requests.len())?;
+        let mask_id = self.mask_token_id;
+        let lane_tokens: Vec<Vec<u32>> = requests
+            .iter()
+            .map(|&(_, _, anchor, _, _, _, _)| {
+                let mut v = vec![mask_id; block_size];
+                v[0] = anchor;
+                v
+            })
+            .collect();
+        let gate = match self.confidence_threshold {
+            Some(t) => WalkGate::stopping_at(t),
+            None => WalkGate::OFF,
+        };
+        let vocab = borrow_qwen4_vocabulary(model);
+        let positions = self.drafter.selector_geometry().positions;
+        let conf_stride = (positions * 4).div_ceil(16) * 16;
+        let (raw_chains, conf_bytes) = {
+            let bs = self.batch_scratch.as_mut().expect("allocated above");
+            let mut batch_lanes: Vec<BatchDraftLane<'_>> = requests
+                .iter_mut()
+                .zip(lane_tokens.iter())
+                .map(|((_, lane, anchor, rpos, history, _, _), toks)| {
+                    let pending_commit = lane.pending_commit.take().map(|c| PendingCommitSpec {
+                        slot_row_offset: c.slot_row_offset,
+                        rows: c.rows,
+                        rotary_base: c.rotary_base,
+                    });
+                    BatchDraftLane {
+                        context: &mut lane.context,
+                        pending_commit,
+                        tokens: toks,
+                        rotary_position: *rpos,
+                        allow_vocab_subset: qwen_draft_subset_holds_window(*anchor, history, &[]),
+                    }
+                })
+                .collect();
+            let chains = self
+                .drafter
+                .commit_and_draft_chains_batch_configured(
+                    bs,
+                    Some(&self.qwen_capture),
+                    extra_commits,
+                    &mut batch_lanes,
+                    &vocab,
+                    gate,
+                    false,
+                )
+                .map_err(|e| GenerationError::Device(e.to_string()))?;
+            let cb = if self.use_calibrated_budget {
+                bs.select_confidence
+                    .read_range(0, requests.len() * conf_stride)
+                    .map_err(|e| GenerationError::Device(e.to_string()))?
+            } else {
+                Vec::new()
+            };
+            (chains, cb)
+        };
+        if !self.use_calibrated_budget {
+            let mut out = Vec::with_capacity(requests.len());
+            for (raw, &(_, _, _, _, history, max_allowed, _)) in
+                raw_chains.into_iter().zip(requests.iter())
+            {
+                let cap = self.max_proposals.min(max_allowed);
+                out.push((self.fallback_or_truncate(raw, history, cap), Vec::new()));
+            }
+            return Ok(out);
+        }
+
+        let mut cands_by_active: Vec<Option<(Vec<u32>, Vec<f32>, Vec<Option<f32>>, usize)>> =
+            vec![None; total_active_lanes];
+        let mut req_active_indices = Vec::with_capacity(requests.len());
+        for (req_idx, (raw, &(act_idx, _, _, _, history, max_allowed, _))) in
+            raw_chains.into_iter().zip(requests.iter()).enumerate()
+        {
+            req_active_indices.push((act_idx, history, max_allowed));
+            let cap = self.max_proposals.min(max_allowed);
+            let n_conf = raw.len().min(positions);
+            let c_slice = &conf_bytes[req_idx * conf_stride..][..n_conf * 4];
+            let confs: Vec<f32> = c_slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect();
+            let (toks, ests, logits) = self.build_calibrated_candidates(raw, &confs, cap);
+            cands_by_active[act_idx] = Some((toks, ests, logits, cap));
+        }
+
+        let budget_inputs: Vec<LaneVerifyInput<'_>> = (0..total_active_lanes)
+            .map(|i| match &cands_by_active[i] {
+                Some((_, ests, _, cap)) => LaneVerifyInput {
+                    estimates: ests,
+                    max_proposals: *cap,
+                    remaining_tokens: all_remaining[i],
+                },
+                None => LaneVerifyInput {
+                    estimates: &[],
+                    max_proposals: 0,
+                    remaining_tokens: all_remaining[i],
+                },
+            })
+            .collect();
+        let plan = if total_active_lanes <= 4 {
+            self.verify_budget_pair.allocate(&budget_inputs)
+        } else {
+            self.verify_budget_wide.allocate(&budget_inputs)
+        };
+
+        let mut out = Vec::with_capacity(requests.len());
+        for (act_idx, history, max_allowed) in req_active_indices {
+            let cap = self.max_proposals.min(max_allowed);
+            let keep = plan.proposals_per_lane.get(act_idx).copied().unwrap_or(0);
+            match cands_by_active[act_idx].take() {
+                Some((mut toks, _, mut logits, _)) if !toks.is_empty() => {
+                    let k = keep.max(self.min_proposals).min(toks.len());
+                    toks.truncate(k);
+                    logits.truncate(k);
+                    out.push((toks, logits));
+                }
+                _ => out.push((
+                    self.fallback_or_truncate(Vec::new(), history, cap),
+                    Vec::new(),
+                )),
+            }
+        }
+        Ok(out)
+    }
+
+    fn draft_batch_sampled(
+        &mut self,
+        model: &Qwen4Model,
+        total_active_lanes: usize,
+        extra_commits: &mut [BatchContextCommit<'_>],
+        requests: &mut [Qwen4SampledDraftReq<'_>],
+    ) -> Result<Vec<Option<dflash2::SampledDraftChain>>, GenerationError> {
+        let block_size = self.drafter.config().block_size;
+        let mut out = vec![None; total_active_lanes];
+        if requests.is_empty() || block_size <= 1 {
+            return Ok(out);
+        }
+        let _ = self.ensure_batch_scratch(model.device(), requests.len())?;
+        let mask_id = self.mask_token_id;
+        let lane_tokens: Vec<Vec<u32>> = requests
+            .iter()
+            .map(|req| {
+                let mut v = vec![mask_id; block_size];
+                v[0] = req.anchor;
+                v
+            })
+            .collect();
+        let max_steps: Vec<usize> = requests
+            .iter()
+            .map(|req| {
+                self.max_proposals
+                    .min(req.max_allowed)
+                    .min(block_size.saturating_sub(1))
+            })
+            .collect();
+        let cfgs: Vec<dflash2::DraftSampleConfig> = requests.iter().map(|req| req.cfg).collect();
+        let vocab = borrow_qwen4_vocabulary(model);
+        let chains = {
+            let bs = self.batch_scratch.as_mut().expect("allocated above");
+            let mut batch_lanes: Vec<BatchDraftLane<'_>> = requests
+                .iter_mut()
+                .zip(lane_tokens.iter())
+                .map(|(req, toks)| {
+                    let pending_commit =
+                        req.lane.pending_commit.take().map(|c| PendingCommitSpec {
+                            slot_row_offset: c.slot_row_offset,
+                            rows: c.rows,
+                            rotary_base: c.rotary_base,
+                        });
+                    BatchDraftLane {
+                        context: &mut req.lane.context,
+                        pending_commit,
+                        tokens: toks,
+                        rotary_position: req.rotary_pos,
+                        allow_vocab_subset: qwen_draft_subset_holds_window(
+                            req.anchor,
+                            req.history,
+                            &[],
+                        ),
+                    }
+                })
+                .collect();
+            self.drafter
+                .commit_and_draft_sampled_chains_batch(
+                    bs,
+                    Some(&self.qwen_capture),
+                    extra_commits,
+                    &mut batch_lanes,
+                    &vocab,
+                    &max_steps,
+                    &cfgs,
+                )
+                .map_err(|e| GenerationError::Device(e.to_string()))?
+        };
+        for (req, chain) in requests.iter().zip(chains) {
+            if chain.drafted() > 0 {
+                out[req.active_idx] = Some(chain);
+            }
+        }
+        Ok(out)
+    }
+}
+
+struct Qwen4SampledDraftReq<'a> {
+    active_idx: usize,
+    lane: &'a mut Qwen4SpecLane,
+    anchor: u32,
+    rotary_pos: u64,
+    history: &'a [u32],
+    max_allowed: usize,
+    cfg: dflash2::DraftSampleConfig,
+}
+
+type PendingThinkingClose = (u32, Vec<u32>);
+
+// ---------------------------------------------------------------------------
+// Active / prefilling lane state
+// ---------------------------------------------------------------------------
+
+struct PrefillingQwen4Job {
+    job: Job,
+    session: Qwen4Session,
+    sampler: CpuSamplerState,
+    gpu_sampler: sampling::Sampler,
+    spec_lane: Option<Qwen4SpecLane>,
+    streamer: Qwen4TextStreamer,
+    prompt_tokens: Vec<u32>,
+    cursor: usize,
+    cached_tokens: usize,
+    cache_creation_tokens: usize,
+    checkpoint_depths: Vec<usize>,
+    checkpoint_idx: usize,
+    max_tokens: Option<usize>,
+    ignore_eos: bool,
+    thinking_budget: Option<ThinkingBudgetState>,
+    multimodal: Option<RenderedQwen4Multimodal>,
+    enqueued_at: Instant,
+    overtaken_count: usize,
+}
+
+struct ActiveQwen4Lane {
+    job: Job,
+    session: Qwen4Session,
+    sampler: CpuSamplerState,
+    gpu_sampler: sampling::Sampler,
+    spec_lane: Option<Qwen4SpecLane>,
+    spec_stats: SpecRunStats,
+    token_history: Vec<u32>,
+    streamer: Qwen4TextStreamer,
+    prompt_tokens_len: usize,
+    cached_tokens: usize,
+    cache_creation_tokens: usize,
+    pending_token: u32,
+    generated_tokens: usize,
+    max_tokens: Option<usize>,
+    ignore_eos: bool,
+    thinking_budget: Option<ThinkingBudgetState>,
+    rope_delta: i32,
+}
+
+impl ActiveQwen4Lane {
+    fn next_position(&self) -> [i32; 3] {
+        let p = (self.session.seq_len() as i32).saturating_add(self.rope_delta);
+        [p, p, p]
+    }
+
+    fn remaining_budget_tokens(&self) -> Option<usize> {
+        self.max_tokens
+            .map(|limit| limit.saturating_sub(self.generated_tokens))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Qwen4Resident
+// ---------------------------------------------------------------------------
+
+pub(crate) struct Qwen4Resident {
+    tokenizer: Qwen4Tokenizer,
+    template: Qwen4ChatTemplate,
+    model: Qwen4Model,
+    free_sessions: Vec<Qwen4Session>,
+    free_spec_lanes: Vec<Qwen4SpecLane>,
+    free_gpu_samplers: Vec<sampling::Sampler>,
+    speculator: Option<Qwen4Speculator>,
+    cached_state_format: CachedStateFormat,
+    prefix_cache: Option<Mutex<Qwen4PrefixCache<Qwen4CachedCheckpoint>>>,
+    memory_guard: MemoryGuard,
+    eos: BTreeSet<u32>,
+    thinking_boundary: Option<ThinkingBoundary>,
+    startup_overrides: SamplingOverrides,
+    model_sampling: SamplingOverrides,
+    prefill_tracker: PrefillLatencyTracker,
+    time_debt: TimeDebtController,
+    info: EngineInfo,
+    spec_total_cycles: u64,
+    spec_total_emitted: u64,
+    #[cfg(test)]
+    decode_forward_count: usize,
+    #[cfg(test)]
+    speculative_batch_steps: usize,
+}
+
+pub(crate) fn load_qwen4_with_pressure_and_options(
+    directory: &Path,
+    config: &EngineConfig,
+    cold: Option<ColdCacheConfig>,
+    pressure: Arc<dyn MemoryPressureSource>,
+    options: EngineOpenOptions,
+) -> Result<Box<dyn Resident>, EngineError> {
+    let resident = load_qwen4_resident(directory, config, cold, pressure, options)?;
+    Ok(Box::new(resident))
+}
+
+pub(crate) fn load_qwen4_resident(
+    directory: &Path,
+    config: &EngineConfig,
+    cold: Option<ColdCacheConfig>,
+    pressure: Arc<dyn MemoryPressureSource>,
+    options: EngineOpenOptions,
+) -> Result<Qwen4Resident, EngineError> {
+    let qwen4_cfg = Qwen4Config::from_dir(directory)
+        .map_err(|err| EngineError::Model(format!("qwen4 config: {err}")))?;
+    let vocab_size = qwen4_cfg.text.vocab_size;
+
+    config
+        .overrides
+        .validate_banned("EngineConfig.overrides", vocab_size)
+        .map_err(|err| EngineError::InvalidConfig(err.to_string()))?;
+
+    let tokenizer = Qwen4Tokenizer::open_dir(directory)
+        .map_err(|err| EngineError::Model(format!("qwen4 tokenizer: {err}")))?;
+    let template = Qwen4ChatTemplate::open_dir(directory)
+        .unwrap_or_else(|_| Qwen4ChatTemplate::default_template());
+
+    let mut eos: BTreeSet<u32> = qwen4_cfg.eos_token_ids.iter().copied().collect();
+    eos.extend(qwen4_cfg.text.eos_token_ids.iter().copied());
+    if let Some(id) = tokenizer.id_of(TOK_IM_END) {
+        eos.insert(id);
+    }
+    if let Some(id) = tokenizer.id_of(TOK_ENDOFTEXT) {
+        eos.insert(id);
+    }
+
+    let model_sampling = if config.ignore_model_generation_config {
+        SamplingOverrides::default()
+    } else {
+        read_generation_sampling_overrides(directory)
+    };
+
+    let open_id = tokenizer.id_of(TOK_THINK_OPEN);
+    let close_id = tokenizer.id_of(TOK_THINK_CLOSE);
+    let close_inject = tokenizer
+        .encode(&format!("\n{TOK_THINK_CLOSE}\n\n"))
+        .unwrap_or_default();
+    let thinking_boundary = ThinkingBoundary::from_qwen4(open_id, close_id, close_inject);
+
+    let runtime_options = Qwen4RuntimeOptions::default()
+        .with_kv_format(config.kv_format)
+        .with_activation_format(config.activation_format);
+    let mut extra_kernels =
+        Vec::with_capacity(STANDALONE_DRAFTER_KERNELS.len() + sampling::KERNELS.len());
+    extra_kernels.extend_from_slice(STANDALONE_DRAFTER_KERNELS);
+    extra_kernels.extend_from_slice(sampling::KERNELS);
+    let mut model = Qwen4Model::open_with_kernels(directory, runtime_options, &extra_kernels)
+        .map_err(|err| match err {
+            Qwen4ModelError::Gpu(g) => EngineError::Device(g.to_string()),
+            other => EngineError::Model(other.to_string()),
+        })?;
+
+    let initial_session = model
+        .create_session(config.context)
+        .map_err(|err| EngineError::Device(err.to_string()))?;
+    let initial_gpu_sampler = sampling::Sampler::new(model.device(), vocab_size)
+        .map_err(|err| EngineError::Device(err.to_string()))?;
+
+    let mut drafter_skipped = false;
+    let speculator = if options.disable_speculative {
+        None
+    } else if let Some(spec_cfg) = &config.speculative {
+        match Qwen4Speculator::open(
+            &mut model,
+            &qwen4_cfg,
+            spec_cfg,
+            config.context,
+            config.max_concurrency,
+        ) {
+            Ok(spec) => {
+                eprintln!(
+                    "genie: speculative drafter loaded (drafter={}, block_size={}, capture={:?}, causal={})",
+                    spec.drafter_label,
+                    spec.drafter.config().block_size,
+                    spec.drafter.config().target_layer_ids,
+                    spec.drafter.config().is_causal,
+                );
+                Some(spec)
+            }
+            Err(err) if spec_cfg.fail_open => {
+                eprintln!("genie: speculative drafter skipped: {err}");
+                model.set_external_capture_enabled(false);
+                drafter_skipped = true;
+                None
+            }
+            Err(err) => return Err(err),
+        }
+    } else {
+        None
+    };
+    let initial_spec_lanes = match &speculator {
+        Some(spec) => vec![spec
+            .new_lane(model.device())
+            .map_err(|e| EngineError::Device(e.to_string()))?],
+        None => Vec::new(),
+    };
+
+    let effective_prefix_cfg: Option<PrefixCacheConfig> = match (&config.prefix_cache, cold) {
+        (Some(pcfg), Some(cold_cfg)) => {
+            let mut merged = pcfg.clone();
+            if merged.cold_dir.is_none() {
+                merged.cold_dir = Some(cold_cfg.root);
+                merged.cold_disk_quota = Some(cold_cfg.disk_quota);
+            }
+            Some(merged)
+        }
+        (Some(pcfg), None) => Some(pcfg.clone()),
+        (None, Some(cold_cfg)) => Some(PrefixCacheConfig {
+            page_size: 32,
+            gdn_chunk: 1,
+            hot_bytes: MAX_QWEN4_PREFIX_CACHE_BYTES as u64,
+            ttl_ms: 300_000,
+            admission_total_bytes: (MAX_QWEN4_PREFIX_CACHE_BYTES as u64) * 2,
+            admission_session_bytes: MAX_QWEN4_PREFIX_CACHE_BYTES as u64,
+            salt: "qwen4".to_string(),
+            cold_dir: Some(cold_cfg.root),
+            cold_disk_quota: Some(cold_cfg.disk_quota),
+        }),
+        (None, None) => None,
+    };
+
+    let resident_stats = model.resident_bytes();
+    let working_set =
+        usize::try_from(model.device().recommended_max_working_set_bytes()).unwrap_or(usize::MAX);
+    // Explicitly exclude `ple_disk_bytes` from GPU UMA prefix-cache budgeting!
+    let gpu_resident = usize::try_from(resident_stats.gpu_total()).unwrap_or(usize::MAX);
+    let uma_remaining = working_set.saturating_sub(gpu_resident);
+    // Qwen4 prefix checkpoints are deep host-RAM snapshots (`~64 MiB` GDN base +
+    // QSA KV copies) allocated on top of resident weights and pre-allocated
+    // session GPU KV buffers; cap default UMA-derived hot-tier growth conservatively.
+    let uma_safe_cap = (uma_remaining / QWEN4_UMA_HOT_CACHE_DIVISOR).clamp(
+        MAX_QWEN4_PREFIX_CACHE_BYTES,
+        MAX_CONFIGURED_QWEN4_PREFIX_CACHE_BYTES,
+    );
+
+    let model_key = format!("{MODEL_TYPE}/{}", qwen4_cfg.text.num_hidden_layers);
+    let weights_key = model.weight_identity().to_string();
+    let drafter_tag = speculator
+        .as_ref()
+        .map_or("none", |s| s.drafter_tag.as_str());
+
+    let prefix_cache = match &effective_prefix_cfg {
+        Some(pcfg) => {
+            let layout_tag = qwen4_layout_tag(
+                &qwen4_cfg,
+                config.kv_format,
+                options.cached_state_format,
+                drafter_tag,
+                pcfg.page_size,
+            );
+            let cache = match Qwen4PrefixCache::<Qwen4CachedCheckpoint>::open(
+                pcfg,
+                &model_key,
+                &weights_key,
+                &layout_tag,
+                Some(uma_safe_cap),
+            ) {
+                Ok(cache) => cache,
+                Err(Qwen4PrefixOpenError::Cold(cold_err))
+                    if options.cold_dir_optional && pcfg.cold_dir.is_some() =>
+                {
+                    if let Some(dir) = &pcfg.cold_dir {
+                        eprintln!(
+                            "genie: warning: default cold prefix cache '{}' unavailable ({cold_err}); continuing with hot tier only",
+                            dir.display()
+                        );
+                    }
+                    let mut fallback = pcfg.clone();
+                    fallback.cold_dir = None;
+                    fallback.cold_disk_quota = None;
+                    Qwen4PrefixCache::<Qwen4CachedCheckpoint>::open(
+                        &fallback,
+                        &model_key,
+                        &weights_key,
+                        &layout_tag,
+                        Some(uma_safe_cap),
+                    )
+                    .map_err(|err| EngineError::InvalidConfig(err.to_string()))?
+                }
+                Err(Qwen4PrefixOpenError::Cold(cold_err)) => {
+                    return Err(EngineError::Model(format!(
+                        "the cold tier refused an operation: {cold_err}"
+                    )));
+                }
+                Err(Qwen4PrefixOpenError::InvalidConfig(msg)) => {
+                    return Err(EngineError::InvalidConfig(msg));
+                }
+            };
+            Some(Mutex::new(cache))
+        }
+        None => None,
+    };
+
+    let full_attention_layers = qwen4_cfg
+        .text
+        .layer_types
+        .iter()
+        .filter(|t| matches!(t, Qwen4LayerType::QwenSparseAttention))
+        .count();
+
+    let info = EngineInfo {
+        hidden_size: qwen4_cfg.text.hidden_size,
+        num_hidden_layers: qwen4_cfg.text.num_hidden_layers,
+        full_attention_layers,
+        vocab_size,
+        context: config.context,
+        max_context: qwen4_cfg.text.max_position_embeddings,
+        queue_capacity: config.queue_capacity,
+        max_concurrency: config.max_concurrency,
+        sampling: SamplingResolution::resolve(
+            &SamplingOverrides::default(),
+            &config.overrides,
+            &model_sampling,
+        )
+        .params,
+        eos_token_ids: eos.iter().copied().collect(),
+        device_name: model.device().name(),
+    };
+
+    let cold_tier_summary = prefix_cache.as_ref().and_then(|mtx| {
+        mtx.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cold_root()
+            .map(|p| p.display().to_string())
+    });
+    let prefix_cache_summary = match &effective_prefix_cfg {
+        Some(pcfg) => crate::startup_log::PrefixCacheSummary::On {
+            page_size: pcfg.page_size,
+            hot_budget_bytes: resolve_qwen4_prefix_budget_bytes(pcfg, Some(uma_safe_cap)) as u64,
+            cold_tier: cold_tier_summary,
+        },
+        None => crate::startup_log::PrefixCacheSummary::Off,
+    };
+
+    let ple_summary = if resident_stats.ple_disk_bytes > 0 {
+        let mib = resident_stats.ple_disk_bytes as f64 / (1024.0 * 1024.0);
+        if mib >= 1024.0 {
+            format!("mmap ({:.1} GiB on disk)", mib / 1024.0)
+        } else {
+            format!("mmap ({mib:.1} MiB on disk)")
+        }
+    } else {
+        "mmap".to_string()
+    };
+
+    let speculative_summary = match &speculator {
+        Some(spec) => crate::startup_log::SpeculativeSummary::Dflash2 {
+            drafter: spec.drafter_label.clone(),
+            spec_max_lanes: spec.spec_max_lanes,
+        },
+        None => crate::startup_log::SpeculativeSummary::Off {
+            reason: if options.disable_speculative {
+                "disabled (--no-speculative)".to_string()
+            } else if drafter_skipped {
+                "drafter skipped".to_string()
+            } else {
+                "no drafter".to_string()
+            },
+        },
+    };
+
+    crate::startup_log::StartupEntryLog {
+        device: crate::startup_log::DeviceSummary::from_device(model.device()),
+        model: crate::startup_log::ModelSummary {
+            model_type: MODEL_TYPE.to_string(),
+            topology: crate::startup_log::ModelTopology::SparseMoe,
+            context: config.context,
+            concurrency: config.max_concurrency,
+        },
+        precision: crate::startup_log::PrecisionSummary {
+            weight_format: crate::startup_log::detect_weight_format(directory),
+            kv_format: config.kv_format.to_string(),
+            activation_format: config.activation_format.to_string(),
+        },
+        prefill_acceleration: crate::startup_log::PrefillAccelerationSummary::gpu_non_dense(),
+        experts: Some(crate::startup_log::ExpertResidencySummary::Resident),
+        ple: Some(ple_summary),
+        speculative: speculative_summary,
+        prefix_cache: prefix_cache_summary,
+    }
+    .emit();
+
+    let mut free_sessions = vec![initial_session];
+    let mut free_spec_lanes = initial_spec_lanes;
+    let mut free_gpu_samplers = vec![initial_gpu_sampler];
+    if config.max_concurrency >= 2 && uma_remaining >= 4 * 1024 * 1024 * 1024 {
+        if let Ok(extra_sess) = model.create_session(config.context) {
+            if let Ok(extra_sampler) = sampling::Sampler::new(model.device(), vocab_size) {
+                let extra_spec_ok = match &speculator {
+                    Some(spec) => match spec.new_lane(model.device()) {
+                        Ok(sl) => {
+                            free_spec_lanes.push(sl);
+                            true
+                        }
+                        Err(_) => false,
+                    },
+                    None => true,
+                };
+                if extra_spec_ok {
+                    free_sessions.push(extra_sess);
+                    free_gpu_samplers.push(extra_sampler);
+                }
+            }
+        }
+    }
+
+    if config.gpu_keepalive {
+        model
+            .device()
+            .start_gpu_keepalive()
+            .map_err(|err| EngineError::Device(err.to_string()))?;
+    }
+
+    let mut resident = Qwen4Resident {
+        tokenizer,
+        template,
+        model,
+        free_sessions,
+        free_spec_lanes,
+        free_gpu_samplers,
+        speculator,
+        cached_state_format: options.cached_state_format,
+        prefix_cache,
+        memory_guard: MemoryGuard::new(pressure),
+        eos,
+        thinking_boundary,
+        startup_overrides: config.overrides.clone(),
+        model_sampling,
+        prefill_tracker: PrefillLatencyTracker::new(DEFAULT_DECODE_GAP_TARGET_MS)
+            .with_min_contended_rows(QWEN4_MIN_CONTENDED_CHUNK_ROWS.max(MIN_CONTENDED_CHUNK_ROWS)),
+        time_debt: TimeDebtController::new(DEFAULT_DECODE_SHARE),
+        info,
+        spec_total_cycles: 0,
+        spec_total_emitted: 0,
+        #[cfg(test)]
+        decode_forward_count: 0,
+        #[cfg(test)]
+        speculative_batch_steps: 0,
+    };
+    if qwen4_cfg.text.num_hidden_layers >= 16 {
+        resident.warmup_speculative_pipelines();
+    }
+    Ok(resident)
+}
+
+fn map_gpu_sampler_error(err: metal::nn::GpuError) -> GenerationError {
+    match err {
+        metal::nn::GpuError::NoCandidates => GenerationError::NoCandidates,
+        other => GenerationError::Device(other.to_string()),
+    }
+}
+
+enum Qwen4LaneDraftPlan {
+    SingleRow,
+    Greedy(Vec<u32>),
+    Sampled(dflash2::SampledDraftChain),
+}
+
+enum Qwen4EmitOutcome {
+    Continue,
+    Finished,
+    TriggerThinkingClose { token: u32, close_tokens: Vec<u32> },
+}
+
+fn active_lanes_custom_positions(
+    snap_positions: &[usize],
+    verify_tokens: &[Vec<u32>],
+    rope_deltas: &[i32],
+) -> Vec<Option<Vec<[i32; 3]>>> {
+    snap_positions
+        .iter()
+        .zip(verify_tokens.iter())
+        .zip(rope_deltas.iter())
+        .map(|((&snap_pos, toks), &delta)| {
+            if delta == 0 {
+                None
+            } else {
+                let w = toks.len();
+                Some(
+                    (0..w)
+                        .map(|t| {
+                            let p = ((snap_pos + t) as i32).saturating_add(delta);
+                            [p, p, p]
+                        })
+                        .collect(),
+                )
+            }
+        })
+        .collect()
+}
+
+impl Qwen4Resident {
+    /// Pre-warm single-lane and multi-lane speculative Metal compute PSOs once at
+    /// engine open using pooled sessions, then reset all state cleanly before serving.
+    fn warmup_speculative_pipelines(&mut self) {
+        if self.speculator.is_none() || self.info.context < 32 || self.info.vocab_size < 4 {
+            return;
+        }
+        let Ok(mut sess0) = self.checkout_session() else {
+            return;
+        };
+        let Ok(Some(mut sl0)) = self.checkout_spec_lane() else {
+            self.recycle_session(sess0);
+            return;
+        };
+        let Ok(mut samp0) = self.checkout_gpu_sampler() else {
+            self.recycle_spec_lane(Some(sl0));
+            self.recycle_session(sess0);
+            return;
+        };
+        let empty_banned = BTreeSet::new();
+        let greedy_params = to_sampler_params(SamplingParams {
+            temperature: 0.0,
+            ..self.info.sampling
+        });
+        let _ = samp0.reset(greedy_params, &empty_banned, 0);
+
+        let dummy8 = [1u32; 8];
+        let dummy6 = [1u32; 6];
+        if let Some(spec) = &mut self.speculator {
+            let _ = spec.ensure_capture_rows(&mut self.model, 16);
+        }
+        self.model.set_external_capture_enabled(true);
+        if self
+            .model
+            .forward_prefill_last(&mut sess0, &dummy8, None, None)
+            .is_ok()
+        {
+            sl0.defer_commit(0, 8, 0);
+            if let Some(spec) = &mut self.speculator {
+                let _ = spec.draft_single_greedy(&self.model, &mut sl0, 1, 8, &dummy8, 5, Some(16));
+            }
+            let mut in1 = [Qwen4SpecLaneInput {
+                session: &mut sess0,
+                token_ids: &dummy6,
+                positions: None,
+            }];
+            let _ = self
+                .model
+                .forward_speculative_lanes_with(&mut in1, |enc, logits_buf| {
+                    samp0.encode_draw_rows(enc, logits_buf, 0, dummy6.len(), 0)
+                });
+        }
+        sess0.reset();
+        sl0.reset();
+
+        if !self.free_sessions.is_empty()
+            && !self.free_spec_lanes.is_empty()
+            && !self.free_gpu_samplers.is_empty()
+        {
+            if let (Ok(mut sess1), Ok(Some(mut sl1)), Ok(mut samp1)) = (
+                self.checkout_session(),
+                self.checkout_spec_lane(),
+                self.checkout_gpu_sampler(),
+            ) {
+                let _ = samp1.reset(greedy_params, &empty_banned, 0);
+                {
+                    let mut in2_pf = [
+                        Qwen4SpecLaneInput {
+                            session: &mut sess0,
+                            token_ids: &dummy8,
+                            positions: None,
+                        },
+                        Qwen4SpecLaneInput {
+                            session: &mut sess1,
+                            token_ids: &dummy8,
+                            positions: None,
+                        },
+                    ];
+                    let _ = self.model.forward_prefill_lanes_last(&mut in2_pf);
+                }
+                sl0.defer_commit(0, 8, 0);
+                sl1.defer_commit(8, 8, 0);
+                if let Some(spec) = &mut self.speculator {
+                    let mut refs = [&mut sl0, &mut sl1];
+                    let _ = spec.flush_pending_lanes(&self.model, &mut refs);
+                    sl0.defer_commit(0, 4, 8);
+                    sl1.defer_commit(4, 4, 8);
+                    let mut extra = Vec::new();
+                    let rem = [Some(16usize), Some(16usize)];
+                    let mut reqs = [
+                        (
+                            0usize,
+                            &mut sl0,
+                            1u32,
+                            12u64,
+                            dummy8.as_slice(),
+                            6usize,
+                            Some(16usize),
+                        ),
+                        (
+                            1usize,
+                            &mut sl1,
+                            1u32,
+                            12u64,
+                            dummy8.as_slice(),
+                            6usize,
+                            Some(16usize),
+                        ),
+                    ];
+                    let _ = spec.draft_batch_greedy(&self.model, 2, &mut extra, &mut reqs, &rem);
+                }
+                {
+                    let mut in2_vf = [
+                        Qwen4SpecLaneInput {
+                            session: &mut sess0,
+                            token_ids: &dummy6,
+                            positions: None,
+                        },
+                        Qwen4SpecLaneInput {
+                            session: &mut sess1,
+                            token_ids: &dummy6,
+                            positions: None,
+                        },
+                    ];
+                    let _ = self.model.forward_speculative_lanes_with(
+                        &mut in2_vf,
+                        |enc, logits_buf| {
+                            samp0.encode_draw_rows(enc, logits_buf, 0, dummy6.len(), 0)?;
+                            samp1.encode_draw_rows(enc, logits_buf, dummy6.len(), dummy6.len(), 0)
+                        },
+                    );
+                }
+                self.recycle_gpu_sampler(samp1);
+                self.recycle_spec_lane(Some(sl1));
+                self.recycle_session(sess1);
+            }
+        }
+
+        self.model.set_external_capture_enabled(false);
+        if let Some(spec) = &mut self.speculator {
+            spec.calibration_tracker = CalibrationTracker::new();
+        }
+        self.recycle_gpu_sampler(samp0);
+        self.recycle_spec_lane(Some(sl0));
+        self.recycle_session(sess0);
+    }
+
+    fn checkout_session(&mut self) -> Result<Qwen4Session, GenerationError> {
+        if let Some(mut session) = self.free_sessions.pop() {
+            session.reset();
+            return Ok(session);
+        }
+        self.model
+            .create_session(self.info.context)
+            .map_err(map_qwen4_error)
+    }
+
+    fn recycle_session(&mut self, mut session: Qwen4Session) {
+        session.reset();
+        if self.free_sessions.len() < self.info.max_concurrency.max(1) {
+            self.free_sessions.push(session);
+        }
+    }
+
+    fn checkout_gpu_sampler(&mut self) -> Result<sampling::Sampler, GenerationError> {
+        if let Some(sampler) = self.free_gpu_samplers.pop() {
+            return Ok(sampler);
+        }
+        sampling::Sampler::new(self.model.device(), self.info.vocab_size)
+            .map_err(map_gpu_sampler_error)
+    }
+
+    fn recycle_gpu_sampler(&mut self, sampler: sampling::Sampler) {
+        if self.free_gpu_samplers.len() < self.info.max_concurrency.max(1) {
+            self.free_gpu_samplers.push(sampler);
+        }
+    }
+
+    fn checkout_spec_lane(&mut self) -> Result<Option<Qwen4SpecLane>, GenerationError> {
+        let Some(spec) = &self.speculator else {
+            return Ok(None);
+        };
+        if let Some(mut lane) = self.free_spec_lanes.pop() {
+            lane.reset();
+            return Ok(Some(lane));
+        }
+        spec.new_lane(self.model.device()).map(Some)
+    }
+
+    fn recycle_spec_lane(&mut self, spec_lane: Option<Qwen4SpecLane>) {
+        if let Some(mut sl) = spec_lane {
+            sl.reset();
+            if self.speculator.is_some()
+                && self.free_spec_lanes.len() < self.info.max_concurrency.max(1)
+            {
+                self.free_spec_lanes.push(sl);
+            }
+        }
+    }
+
+    fn recycle_prefill(&mut self, pre: PrefillingQwen4Job) {
+        self.recycle_session(pre.session);
+        self.recycle_gpu_sampler(pre.gpu_sampler);
+        self.recycle_spec_lane(pre.spec_lane);
+    }
+
+    fn recycle_lane(&mut self, lane: ActiveQwen4Lane) {
+        self.recycle_session(lane.session);
+        self.recycle_gpu_sampler(lane.gpu_sampler);
+        self.recycle_spec_lane(lane.spec_lane);
+    }
+
+    fn flush_active_spec_commits(
+        &mut self,
+        active_lanes: &mut [ActiveQwen4Lane],
+    ) -> Result<(), GenerationError> {
+        let Some(spec) = &mut self.speculator else {
+            return Ok(());
+        };
+        let has_any = active_lanes.iter().any(|l| {
+            l.spec_lane
+                .as_ref()
+                .is_some_and(|sl| sl.pending_commit.is_some())
+        });
+        if !has_any {
+            return Ok(());
+        }
+        let mut refs: Vec<&mut Qwen4SpecLane> = active_lanes
+            .iter_mut()
+            .filter_map(|l| l.spec_lane.as_mut())
+            .filter(|sl| sl.pending_commit.is_some())
+            .collect();
+        spec.flush_pending_lanes(&self.model, &mut refs)
+    }
+
+    fn admit_job(&mut self, job: Job) -> Option<PrefillingQwen4Job> {
+        job.mark_started();
+        if let Err(err) = validate_qwen4_request(&job.request) {
+            job.fail(err);
+            return None;
+        }
+        if job.is_cancelled() {
+            job.finish(Outcome::new(FinishReason::Cancelled, 0, 0, None));
+            return None;
+        }
+
+        let vocab_size = self.info.vocab_size;
+        if let Err(err) = job
+            .request
+            .sampling
+            .validate_banned("GenerationRequest.sampling", vocab_size)
+        {
+            job.fail(err);
+            return None;
+        }
+
+        let rendered = match render_qwen4_prompt(
+            &self.tokenizer,
+            &self.template,
+            Some(&self.model),
+            self.model.config(),
+            &job.request,
+        ) {
+            Ok(rendered) => rendered,
+            Err(err) => {
+                job.fail(err);
+                return None;
+            }
+        };
+
+        let prompt_len = rendered.tokens.len();
+        if prompt_len == 0 {
+            job.fail(invalid("rendered prompt produced zero tokens"));
+            return None;
+        }
+        if prompt_len > self.info.context {
+            job.fail(GenerationError::PromptTooLong {
+                prompt_tokens: prompt_len,
+                context: self.info.context,
+            });
+            return None;
+        }
+
+        let max_tokens = job.request.max_tokens.map(|v| v as usize);
+        if max_tokens == Some(0) {
+            job.finish(Outcome::new(FinishReason::MaxTokens, prompt_len, 0, None));
+            return None;
+        }
+
+        let mut session = match self.checkout_session() {
+            Ok(s) => s,
+            Err(err) => {
+                job.fail(err);
+                return None;
+            }
+        };
+        let mut gpu_sampler = match self.checkout_gpu_sampler() {
+            Ok(s) => s,
+            Err(err) => {
+                self.recycle_session(session);
+                job.fail(err);
+                return None;
+            }
+        };
+        let is_multimodal = rendered.multimodal.is_some();
+        let mut spec_lane = if is_multimodal || max_tokens == Some(1) {
+            None
+        } else {
+            match self.checkout_spec_lane() {
+                Ok(sl) => sl,
+                Err(err) => {
+                    self.recycle_session(session);
+                    self.recycle_gpu_sampler(gpu_sampler);
+                    job.fail(err);
+                    return None;
+                }
+            }
+        };
+
+        let mut cached_tokens = 0usize;
+        let page_size = self.prefix_cache.as_ref().map_or(0, |mtx| {
+            mtx.lock().unwrap_or_else(|p| p.into_inner()).page_size
+        });
+
+        // Prefix-cache lookup (text-only prompts; multimodal prompts carry
+        // unique ViT embeddings & 3D MRoPE positions).
+        if !is_multimodal {
+            if let Some(cache_mtx) = &self.prefix_cache {
+                let maybe_hit = {
+                    let mut cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
+                    cache.match_longest(&rendered.tokens)
+                };
+                if let Some((depth, ckpt)) = maybe_hit {
+                    if let Ok((snap, drafter_snap)) = ckpt.restore_parts() {
+                        if session.restore(&snap).is_ok() {
+                            let drafter_ok = match (&self.speculator, &mut spec_lane, drafter_snap)
+                            {
+                                (Some(spec), Some(sl), Some(dsnap)) => {
+                                    sl.pending_commit = None;
+                                    sl.context.restore(&dsnap, &spec.drafter.geometry()).is_ok()
+                                        && sl.synced_len() == depth
+                                }
+                                (Some(_), Some(_), None) => {
+                                    // Prefix checkpoint was captured by a single-token (`max_tokens == 1`)
+                                    // prefill without drafter state; keep the target KV/GDN cache hit.
+                                    self.recycle_spec_lane(spec_lane.take());
+                                    true
+                                }
+                                (_, None, _) => true,
+                                _ => false,
+                            };
+                            if drafter_ok {
+                                cached_tokens = depth;
+                            } else {
+                                session.reset();
+                                if let Some(sl) = &mut spec_lane {
+                                    sl.reset();
+                                }
+                            }
+                        } else {
+                            session.reset();
+                        }
+                    }
+                }
+            }
+        }
+
+        let resolved = SamplingResolution::resolve(
+            &job.request.sampling,
+            &self.startup_overrides,
+            &self.model_sampling,
+        );
+        let seed = job.request.seed.unwrap_or(0);
+        let banned: BTreeSet<u32> = resolved.banned_tokens.into_iter().collect();
+        if let Err(err) = gpu_sampler.reset(to_sampler_params(resolved.params), &banned, seed) {
+            self.recycle_session(session);
+            self.recycle_gpu_sampler(gpu_sampler);
+            self.recycle_spec_lane(spec_lane);
+            job.fail(map_gpu_sampler_error(err));
+            return None;
+        }
+        let mut sampler = CpuSamplerState::new(vocab_size, resolved.params, banned, seed);
+        for &tok in &rendered.tokens {
+            sampler.push_history(tok);
+            gpu_sampler.push_history(tok);
+        }
+
+        let thinking_budget = match (job.request.thinking_budget, &self.thinking_boundary) {
+            (Some(budget), Some(boundary)) => {
+                let starts_thinking = rendered.effort.opens_thinking()
+                    && boundary.starts_in_thinking_for_prompt(
+                        rendered.is_chat,
+                        job.request.enable_thinking,
+                        &rendered.tokens,
+                    );
+                Some(ThinkingBudgetState::new(
+                    boundary.clone(),
+                    budget,
+                    starts_thinking,
+                ))
+            }
+            _ => None,
+        };
+
+        let checkpoint_depths = if !is_multimodal && page_size > 0 {
+            plan_qwen4_checkpoint_depths(
+                &rendered.tokens,
+                &self.info.eos_token_ids,
+                cached_tokens,
+                page_size,
+            )
+        } else {
+            Vec::new()
+        };
+
+        let streamer = Qwen4TextStreamer::new(job.request.stop.clone().unwrap_or_default());
+        let ignore_eos = job.request.ignore_eos;
+
+        Some(PrefillingQwen4Job {
+            job,
+            session,
+            sampler,
+            gpu_sampler,
+            spec_lane,
+            streamer,
+            prompt_tokens: rendered.tokens,
+            cursor: cached_tokens,
+            cached_tokens,
+            cache_creation_tokens: 0,
+            checkpoint_depths,
+            checkpoint_idx: 0,
+            max_tokens,
+            ignore_eos,
+            thinking_budget,
+            multimodal: rendered.multimodal,
+            enqueued_at: Instant::now(),
+            overtaken_count: 0,
+        })
+    }
+
+    fn record_reached_checkpoints(&self, pre: &mut PrefillingQwen4Job) {
+        if pre.multimodal.is_some() {
+            return;
+        }
+        let Some(cache_mtx) = &self.prefix_cache else {
+            return;
+        };
+        while let Some(&depth) = pre.checkpoint_depths.get(pre.checkpoint_idx) {
+            if depth > pre.session.seq_len() {
+                break;
+            }
+            pre.checkpoint_idx += 1;
+            if depth == pre.session.seq_len() {
+                let drafter_snap = match (&self.speculator, &pre.spec_lane) {
+                    (Some(spec), Some(sl))
+                        if sl.synced_len() == depth && sl.pending_commit.is_none() =>
+                    {
+                        sl.context.snapshot(&spec.drafter.geometry()).ok()
+                    }
+                    _ => None,
+                };
+                if pre.spec_lane.is_some() && drafter_snap.is_none() {
+                    continue;
+                }
+                if let Ok(snap) = pre.session.snapshot() {
+                    let ckpt = Qwen4CachedCheckpoint::from_parts(
+                        snap,
+                        self.cached_state_format,
+                        drafter_snap,
+                    );
+                    let mut cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
+                    if cache.insert(pre.prompt_tokens[..depth].to_vec(), Arc::new(ckpt)) {
+                        pre.cache_creation_tokens = depth.saturating_sub(pre.cached_tokens);
+                    }
+                }
+            }
+        }
+    }
+
+    fn step_prefill_slot(
+        &mut self,
+        mut pre: PrefillingQwen4Job,
+        has_active_decode: bool,
+        intake: &mut ContinuousIntake<'_>,
+    ) -> Option<Result<ActiveQwen4Lane, PrefillingQwen4Job>> {
+        if pre.job.is_cancelled() {
+            let events = Arc::clone(&pre.job.events);
+            pre.job.finish(
+                Outcome::new(FinishReason::Cancelled, pre.prompt_tokens.len(), 0, None)
+                    .with_cache_usage(pre.cached_tokens, pre.cache_creation_tokens),
+            );
+            intake.forget_job(&events);
+            self.recycle_prefill(pre);
+            return None;
+        }
+
+        let prompt_len = pre.prompt_tokens.len();
+        let remaining = prompt_len.saturating_sub(pre.cursor);
+        if remaining == 0 {
+            let events = Arc::clone(&pre.job.events);
+            pre.job.fail(invalid("empty prefill tail"));
+            intake.forget_job(&events);
+            self.recycle_prefill(pre);
+            return None;
+        }
+
+        let max_chunk = plan_contended_prefill_chunk_rows(
+            &self.prefill_tracker,
+            pre.cursor,
+            prompt_len,
+            None,
+            None,
+            QWEN4_MIN_CONTENDED_CHUNK_ROWS,
+            PREFILL_COLD_CHUNK_ROWS,
+            has_active_decode,
+        )
+        .max(1);
+
+        // Snap chunk end to the next planned checkpoint depth if it falls inside
+        // this chunk so we capture exact page-aligned prefix snapshots cleanly.
+        let mut target_end = prompt_len.min(pre.cursor + max_chunk);
+        if let Some(&next_depth) = pre.checkpoint_depths.get(pre.checkpoint_idx) {
+            if next_depth > pre.cursor && next_depth < target_end {
+                target_end = next_depth;
+            }
+        }
+
+        let is_final_chunk = target_end == prompt_len;
+        let slice = &pre.prompt_tokens[pre.cursor..target_end];
+        let chunk_rows = slice.len();
+        let kv_before = pre.session.seq_len();
+        let need_spec_capture = self.speculator.is_some()
+            && pre.spec_lane.is_some()
+            && (!pre.checkpoint_depths.is_empty() || pre.max_tokens != Some(1));
+        if need_spec_capture {
+            if let Some(spec) = &mut self.speculator {
+                if let Err(err) = spec.ensure_capture_rows(&mut self.model, chunk_rows) {
+                    let events = Arc::clone(&pre.job.events);
+                    pre.job.fail(err);
+                    intake.forget_job(&events);
+                    self.recycle_prefill(pre);
+                    return None;
+                }
+            }
+            self.model.set_external_capture_enabled(true);
+        } else {
+            self.model.set_external_capture_enabled(false);
+        }
+
+        let chunk_start = Instant::now();
+
+        let (chunk_positions, chunk_vision_indices, chunk_vision_embeds) = if let Some(mm) =
+            &pre.multimodal
+        {
+            let pos_slice = &mm.positions[pre.cursor..target_end];
+            let h = self.info.hidden_size;
+            let mut local_idx = Vec::new();
+            let mut local_emb = Vec::new();
+            for (vis_slot, &global_tok_idx) in mm.token_indices.iter().enumerate() {
+                if global_tok_idx >= pre.cursor && global_tok_idx < target_end {
+                    local_idx.push(global_tok_idx - pre.cursor);
+                    local_emb.extend_from_slice(&mm.embeddings[vis_slot * h..(vis_slot + 1) * h]);
+                }
+            }
+            (Some(pos_slice), local_idx, local_emb)
+        } else {
+            (None, Vec::new(), Vec::new())
+        };
+
+        let vision_inj = if chunk_vision_indices.is_empty() {
+            None
+        } else {
+            Some(VisionInjection {
+                token_indices: &chunk_vision_indices,
+                embeddings: &chunk_vision_embeds,
+            })
+        };
+
+        let logits = match self.model.forward_prefill_last(
+            &mut pre.session,
+            slice,
+            chunk_positions,
+            vision_inj,
+        ) {
+            Ok(logits) => logits,
+            Err(err) => {
+                let events = Arc::clone(&pre.job.events);
+                pre.job.fail(map_qwen4_error(err));
+                intake.forget_job(&events);
+                self.recycle_prefill(pre);
+                return None;
+            }
+        };
+
+        if need_spec_capture {
+            if let (Some(spec), Some(sl)) = (&self.speculator, &mut pre.spec_lane) {
+                if let Err(err) =
+                    spec.commit_captured_for_lane(&self.model, sl, 0, chunk_rows, kv_before as u64)
+                {
+                    let events = Arc::clone(&pre.job.events);
+                    pre.job.fail(err);
+                    intake.forget_job(&events);
+                    self.recycle_prefill(pre);
+                    return None;
+                }
+            }
+        }
+
+        let elapsed_ms = chunk_start.elapsed().as_secs_f64() * 1_000.0;
+        self.prefill_tracker
+            .observe_at_kv(chunk_rows, kv_before, elapsed_ms);
+        if has_active_decode {
+            self.time_debt.record_contended_prefill(elapsed_ms);
+        }
+
+        pre.cursor = target_end;
+        self.record_reached_checkpoints(&mut pre);
+
+        if !is_final_chunk {
+            return Some(Err(pre));
+        }
+
+        // Final chunk reached: handle immediate thinking_budget == 0 closure if active.
+        let immediate_inject = pre
+            .thinking_budget
+            .as_mut()
+            .filter(|b| b.has_pending_close())
+            .map(ThinkingBudgetState::take_pending_close)
+            .unwrap_or_default();
+
+        let rope_delta = pre.multimodal.as_ref().map_or(0, |mm| mm.rope_delta);
+        let final_logits = if !immediate_inject.is_empty() {
+            let inject_before = pre.session.seq_len();
+            if inject_before + immediate_inject.len() > self.info.context {
+                let events = Arc::clone(&pre.job.events);
+                pre.job.finish(
+                    Outcome::new(FinishReason::ContextFull, prompt_len, 0, None)
+                        .with_cache_usage(pre.cached_tokens, pre.cache_creation_tokens),
+                );
+                intake.forget_job(&events);
+                self.recycle_prefill(pre);
+                return None;
+            }
+            for &tok in &immediate_inject {
+                pre.sampler.push_history(tok);
+                pre.gpu_sampler.push_history(tok);
+            }
+            if need_spec_capture {
+                if let Some(spec) = &mut self.speculator {
+                    if let Err(err) =
+                        spec.ensure_capture_rows(&mut self.model, immediate_inject.len())
+                    {
+                        let events = Arc::clone(&pre.job.events);
+                        pre.job.fail(err);
+                        intake.forget_job(&events);
+                        self.recycle_prefill(pre);
+                        return None;
+                    }
+                }
+                self.model.set_external_capture_enabled(true);
+            }
+            let base_pos = inject_before as i32 + rope_delta;
+            let inject_pos: Vec<[i32; 3]> = (0..immediate_inject.len())
+                .map(|i| {
+                    let p = base_pos + i as i32;
+                    [p, p, p]
+                })
+                .collect();
+            let pos_opt = if rope_delta != 0 {
+                Some(inject_pos.as_slice())
+            } else {
+                None
+            };
+            let inj_logits = match self.model.forward_prefill_last(
+                &mut pre.session,
+                &immediate_inject,
+                pos_opt,
+                None,
+            ) {
+                Ok(l) => l,
+                Err(err) => {
+                    let events = Arc::clone(&pre.job.events);
+                    pre.job.fail(map_qwen4_error(err));
+                    intake.forget_job(&events);
+                    self.recycle_prefill(pre);
+                    return None;
+                }
+            };
+            if need_spec_capture {
+                if let (Some(spec), Some(sl)) = (&self.speculator, &mut pre.spec_lane) {
+                    if let Err(err) = spec.commit_captured_for_lane(
+                        &self.model,
+                        sl,
+                        0,
+                        immediate_inject.len(),
+                        inject_before as u64,
+                    ) {
+                        let events = Arc::clone(&pre.job.events);
+                        pre.job.fail(err);
+                        intake.forget_job(&events);
+                        self.recycle_prefill(pre);
+                        return None;
+                    }
+                }
+            }
+            inj_logits
+        } else {
+            logits
+        };
+
+        // Emit any forced thinking closure text before sampling token 0.
+        if !immediate_inject.is_empty() {
+            if let Ok(bytes) = self.tokenizer.decode_bytes(&immediate_inject) {
+                match pre.streamer.push_bytes(&bytes) {
+                    StreamPushOutcome::Continue(Some(text)) => {
+                        if !pre.job.send_chunk(text) {
+                            let events = Arc::clone(&pre.job.events);
+                            pre.job.finish(
+                                Outcome::new(FinishReason::Cancelled, prompt_len, 0, None)
+                                    .with_cache_usage(pre.cached_tokens, pre.cache_creation_tokens),
+                            );
+                            intake.forget_job(&events);
+                            self.recycle_prefill(pre);
+                            return None;
+                        }
+                    }
+                    StreamPushOutcome::Stopped { emit, matched } => {
+                        if let Some(text) = emit {
+                            let _ = pre.job.send_chunk(text);
+                        }
+                        let events = Arc::clone(&pre.job.events);
+                        pre.job.finish(
+                            Outcome::new(FinishReason::StopString, prompt_len, 0, Some(matched))
+                                .with_cache_usage(pre.cached_tokens, pre.cache_creation_tokens),
+                        );
+                        intake.forget_job(&events);
+                        self.recycle_prefill(pre);
+                        return None;
+                    }
+                    StreamPushOutcome::Continue(None) => {}
+                }
+            }
+        }
+
+        let first_token = match pre.sampler.sample(&final_logits) {
+            Ok(tok) => tok,
+            Err(err) => {
+                let events = Arc::clone(&pre.job.events);
+                pre.job.fail(err);
+                intake.forget_job(&events);
+                self.recycle_prefill(pre);
+                return None;
+            }
+        };
+        pre.gpu_sampler.push_history(first_token);
+
+        let mut token_history = pre.prompt_tokens;
+        if !immediate_inject.is_empty() {
+            token_history.extend_from_slice(&immediate_inject);
+        }
+
+        let mut lane = ActiveQwen4Lane {
+            job: pre.job,
+            session: pre.session,
+            sampler: pre.sampler,
+            gpu_sampler: pre.gpu_sampler,
+            spec_lane: pre.spec_lane,
+            spec_stats: SpecRunStats::default(),
+            token_history,
+            streamer: pre.streamer,
+            prompt_tokens_len: prompt_len,
+            cached_tokens: pre.cached_tokens,
+            cache_creation_tokens: pre.cache_creation_tokens,
+            pending_token: first_token,
+            generated_tokens: 0,
+            max_tokens: pre.max_tokens,
+            ignore_eos: pre.ignore_eos,
+            thinking_budget: pre.thinking_budget,
+            rope_delta,
+        };
+
+        // Emit the first sampled token and check EOS / stop / max_tokens / context.
+        let cur_seq = lane.session.seq_len();
+        let keep_alive = match self.process_emitted_token(&mut lane, first_token, cur_seq, intake) {
+            Qwen4EmitOutcome::Continue => true,
+            Qwen4EmitOutcome::Finished => false,
+            Qwen4EmitOutcome::TriggerThinkingClose {
+                token,
+                close_tokens,
+            } => self.complete_thinking_close(&mut lane, token, &close_tokens, intake),
+        };
+        if keep_alive {
+            Some(Ok(lane))
+        } else {
+            lane.spec_stats
+                .emit_summary(MODEL_TYPE, lane.session.seq_len(), lane.generated_tokens);
+            self.recycle_lane(lane);
+            None
+        }
+    }
+
+    /// Batch-prefill 2..=8 short, text-only prompts (`remaining <= 256`, no mid-prompt
+    /// prefix checkpoints or immediate thinking closure) in a single `forward_prefill_lanes_last`
+    /// submission so simultaneous `2x / 4x / 8x` bursts share one GPU prefill pass.
+    fn step_short_prefill_batch(
+        &mut self,
+        mut batch: Vec<PrefillingQwen4Job>,
+        has_active_decode: bool,
+        intake: &mut ContinuousIntake<'_>,
+    ) -> Vec<ActiveQwen4Lane> {
+        batch.retain_mut(|pre| {
+            if pre.job.is_cancelled() {
+                let events = Arc::clone(&pre.job.events);
+                pre.job.finish(
+                    Outcome::new(FinishReason::Cancelled, pre.prompt_tokens.len(), 0, None)
+                        .with_cache_usage(pre.cached_tokens, pre.cache_creation_tokens),
+                );
+                intake.forget_job(&events);
+                return false;
+            }
+            true
+        });
+        if batch.is_empty() {
+            return Vec::new();
+        }
+        if batch.len() == 1 {
+            let only = batch.pop().unwrap();
+            return match self.step_prefill_slot(only, has_active_decode, intake) {
+                Some(Ok(lane)) => vec![lane],
+                _ => Vec::new(),
+            };
+        }
+
+        let total_rows: usize = batch
+            .iter()
+            .map(|p| p.prompt_tokens.len().saturating_sub(p.cursor))
+            .sum();
+        let need_spec_capture = self.speculator.is_some()
+            && batch
+                .iter()
+                .any(|p| p.spec_lane.is_some() && p.max_tokens != Some(1));
+        if need_spec_capture {
+            if let Some(spec) = &mut self.speculator {
+                if let Err(err) = spec.ensure_capture_rows(&mut self.model, total_rows) {
+                    for pre in batch {
+                        let events = Arc::clone(&pre.job.events);
+                        pre.job.fail(GenerationError::Device(err.to_string()));
+                        intake.forget_job(&events);
+                        self.recycle_prefill(pre);
+                    }
+                    return Vec::new();
+                }
+            }
+            self.model.set_external_capture_enabled(true);
+        } else {
+            self.model.set_external_capture_enabled(false);
+        }
+
+        let kv_befores: Vec<usize> = batch.iter().map(|p| p.session.seq_len()).collect();
+        let chunk_lens: Vec<usize> = batch
+            .iter()
+            .map(|p| p.prompt_tokens.len().saturating_sub(p.cursor))
+            .collect();
+        let batch_start = Instant::now();
+        let logits_res = {
+            let mut inputs: Vec<Qwen4SpecLaneInput<'_>> = batch
+                .iter_mut()
+                .map(|pre| Qwen4SpecLaneInput {
+                    session: &mut pre.session,
+                    token_ids: &pre.prompt_tokens[pre.cursor..],
+                    positions: None,
+                })
+                .collect();
+            self.model.forward_prefill_lanes_last(&mut inputs)
+        };
+        let all_logits = match logits_res {
+            Ok(l) => l,
+            Err(err) => {
+                let err_str = err.to_string();
+                for pre in batch {
+                    let events = Arc::clone(&pre.job.events);
+                    pre.job.fail(GenerationError::Device(err_str.clone()));
+                    intake.forget_job(&events);
+                    self.recycle_prefill(pre);
+                }
+                return Vec::new();
+            }
+        };
+
+        let elapsed_ms = batch_start.elapsed().as_secs_f64() * 1_000.0;
+        self.prefill_tracker
+            .observe_at_kv(total_rows, kv_befores[0], elapsed_ms);
+        if has_active_decode {
+            self.time_debt.record_contended_prefill(elapsed_ms);
+        }
+
+        let any_boundary_checkpoint = batch
+            .iter()
+            .any(|p| p.checkpoint_depths.get(p.checkpoint_idx).is_some());
+        if need_spec_capture {
+            let mut row_off = 0usize;
+            for (idx, pre) in batch.iter_mut().enumerate() {
+                let rows = chunk_lens[idx];
+                if let Some(sl) = &mut pre.spec_lane {
+                    sl.defer_commit(row_off, rows, kv_befores[idx] as u64);
+                }
+                row_off += rows;
+            }
+            if any_boundary_checkpoint {
+                if let Some(spec) = &mut self.speculator {
+                    let mut refs: Vec<&mut Qwen4SpecLane> = batch
+                        .iter_mut()
+                        .filter_map(|p| p.spec_lane.as_mut())
+                        .filter(|sl| sl.pending_commit.is_some())
+                        .collect();
+                    if !refs.is_empty() {
+                        if let Err(err) = spec.flush_pending_lanes(&self.model, &mut refs) {
+                            let err_str = err.to_string();
+                            for pre in batch {
+                                let events = Arc::clone(&pre.job.events);
+                                pre.job.fail(GenerationError::Device(err_str.clone()));
+                                intake.forget_job(&events);
+                                self.recycle_prefill(pre);
+                            }
+                            return Vec::new();
+                        }
+                    }
+                }
+            }
+        }
+
+        let vocab_size = self.info.vocab_size;
+        let mut out_lanes = Vec::with_capacity(batch.len());
+        for (idx, mut pre) in batch.into_iter().enumerate() {
+            let prompt_len = pre.prompt_tokens.len();
+            pre.cursor = prompt_len;
+            self.record_reached_checkpoints(&mut pre);
+            let row_logits = &all_logits[idx * vocab_size..(idx + 1) * vocab_size];
+            let first_token = match pre.sampler.sample(row_logits) {
+                Ok(tok) => tok,
+                Err(err) => {
+                    let events = Arc::clone(&pre.job.events);
+                    pre.job.fail(err);
+                    intake.forget_job(&events);
+                    self.recycle_prefill(pre);
+                    continue;
+                }
+            };
+            pre.gpu_sampler.push_history(first_token);
+            let mut lane = ActiveQwen4Lane {
+                job: pre.job,
+                session: pre.session,
+                sampler: pre.sampler,
+                gpu_sampler: pre.gpu_sampler,
+                spec_lane: pre.spec_lane,
+                spec_stats: SpecRunStats::default(),
+                token_history: pre.prompt_tokens,
+                streamer: pre.streamer,
+                prompt_tokens_len: prompt_len,
+                cached_tokens: pre.cached_tokens,
+                cache_creation_tokens: pre.cache_creation_tokens,
+                pending_token: first_token,
+                generated_tokens: 0,
+                max_tokens: pre.max_tokens,
+                ignore_eos: pre.ignore_eos,
+                thinking_budget: pre.thinking_budget,
+                rope_delta: 0,
+            };
+            let cur_seq = lane.session.seq_len();
+            let keep_alive =
+                match self.process_emitted_token(&mut lane, first_token, cur_seq, intake) {
+                    Qwen4EmitOutcome::Continue => true,
+                    Qwen4EmitOutcome::Finished => false,
+                    Qwen4EmitOutcome::TriggerThinkingClose {
+                        token,
+                        close_tokens,
+                    } => self.complete_thinking_close(&mut lane, token, &close_tokens, intake),
+                };
+            if keep_alive {
+                out_lanes.push(lane);
+            } else {
+                lane.spec_stats.emit_summary(
+                    MODEL_TYPE,
+                    lane.session.seq_len(),
+                    lane.generated_tokens,
+                );
+                self.recycle_lane(lane);
+            }
+        }
+
+        // Flush surviving short-prompt capture rows after emitting TTFT chunks,
+        // leaving up to `block_size` trailing rows per lane to fuse with round-1 draft!
+        if need_spec_capture && !any_boundary_checkpoint && !out_lanes.is_empty() {
+            if let Some(spec) = &mut self.speculator {
+                let block_size = spec.drafter.config().block_size.max(1);
+                let mut refs: Vec<&mut Qwen4SpecLane> = out_lanes
+                    .iter_mut()
+                    .filter_map(|l| l.spec_lane.as_mut())
+                    .filter(|sl| sl.pending_commit.is_some())
+                    .collect();
+                if !refs.is_empty() {
+                    let mut saved_tails: Vec<Option<PendingQwen4Commit>> = vec![None; refs.len()];
+                    if refs.len() >= 2 {
+                        for (i, sl) in refs.iter_mut().enumerate() {
+                            if let Some(c) = sl.pending_commit.as_mut() {
+                                if c.rows > block_size {
+                                    let head = c.rows - block_size;
+                                    saved_tails[i] = Some(PendingQwen4Commit {
+                                        slot_row_offset: c.slot_row_offset + head,
+                                        rows: block_size,
+                                        rotary_base: c.rotary_base + head as u64,
+                                    });
+                                    c.rows = head;
+                                } else {
+                                    saved_tails[i] = sl.pending_commit.take();
+                                }
+                            }
+                        }
+                    }
+                    if let Err(err) = spec.flush_pending_lanes(&self.model, &mut refs) {
+                        let err_str = err.to_string();
+                        for lane in out_lanes.drain(..) {
+                            let events = Arc::clone(&lane.job.events);
+                            lane.job.fail(GenerationError::Device(err_str.clone()));
+                            intake.forget_job(&events);
+                            self.recycle_lane(lane);
+                        }
+                        return Vec::new();
+                    }
+                    for (sl, tail) in refs.into_iter().zip(saved_tails) {
+                        if let Some(t) = tail {
+                            sl.pending_commit = Some(t);
+                        }
+                    }
+                }
+            }
+        }
+        out_lanes
+    }
+
+    /// Evaluate a single newly drawn `token` against cancellation, EOS, UTF-8
+    /// streaming, stop strings, thinking-budget transition, `max_tokens`, and
+    /// `expected_seq_len >= context`.
+    ///
+    /// Callers must have already advanced `lane.sampler` and `lane.gpu_sampler`
+    /// for `token` before invoking this method.
+    fn process_emitted_token(
+        &self,
+        lane: &mut ActiveQwen4Lane,
+        token: u32,
+        expected_seq_len: usize,
+        intake: &mut ContinuousIntake<'_>,
+    ) -> Qwen4EmitOutcome {
+        if lane.job.is_cancelled() {
+            let events = Arc::clone(&lane.job.events);
+            lane.job.finish(
+                Outcome::new(
+                    FinishReason::Cancelled,
+                    lane.prompt_tokens_len,
+                    lane.generated_tokens,
+                    None,
+                )
+                .with_cache_usage(lane.cached_tokens, lane.cache_creation_tokens),
+            );
+            intake.forget_job(&events);
+            return Qwen4EmitOutcome::Finished;
+        }
+
+        if !lane.ignore_eos && self.eos.contains(&token) {
+            let tail =
+                std::mem::replace(&mut lane.streamer, Qwen4TextStreamer::new(Vec::new())).finish();
+            if let Some(text) = tail {
+                let _ = lane.job.send_chunk(text);
+            }
+            let events = Arc::clone(&lane.job.events);
+            lane.job.finish(
+                Outcome::new(
+                    FinishReason::Eos,
+                    lane.prompt_tokens_len,
+                    lane.generated_tokens,
+                    None,
+                )
+                .with_cache_usage(lane.cached_tokens, lane.cache_creation_tokens),
+            );
+            intake.forget_job(&events);
+            return Qwen4EmitOutcome::Finished;
+        }
+
+        lane.generated_tokens += 1;
+        lane.token_history.push(token);
+
+        let bytes = self.tokenizer.decode_bytes(&[token]).unwrap_or_default();
+        match lane.streamer.push_bytes(&bytes) {
+            StreamPushOutcome::Continue(Some(text)) => {
+                if !lane.job.send_chunk(text) {
+                    let events = Arc::clone(&lane.job.events);
+                    lane.job.finish(
+                        Outcome::new(
+                            FinishReason::Cancelled,
+                            lane.prompt_tokens_len,
+                            lane.generated_tokens,
+                            None,
+                        )
+                        .with_cache_usage(lane.cached_tokens, lane.cache_creation_tokens),
+                    );
+                    intake.forget_job(&events);
+                    return Qwen4EmitOutcome::Finished;
+                }
+            }
+            StreamPushOutcome::Stopped { emit, matched } => {
+                if let Some(text) = emit {
+                    let _ = lane.job.send_chunk(text);
+                }
+                let events = Arc::clone(&lane.job.events);
+                lane.job.finish(
+                    Outcome::new(
+                        FinishReason::StopString,
+                        lane.prompt_tokens_len,
+                        lane.generated_tokens,
+                        Some(matched),
+                    )
+                    .with_cache_usage(lane.cached_tokens, lane.cache_creation_tokens),
+                );
+                intake.forget_job(&events);
+                return Qwen4EmitOutcome::Finished;
+            }
+            StreamPushOutcome::Continue(None) => {}
+        }
+
+        if let Some(budget) = lane.thinking_budget.as_mut() {
+            if matches!(
+                budget.observe_token(token),
+                ThinkingStepOutcome::TriggerClose
+            ) {
+                let close_tokens = budget.take_pending_close();
+                if !close_tokens.is_empty() {
+                    return Qwen4EmitOutcome::TriggerThinkingClose {
+                        token,
+                        close_tokens,
+                    };
+                }
+            }
+        }
+
+        if let Some(limit) = lane.max_tokens {
+            if lane.generated_tokens >= limit {
+                let tail =
+                    std::mem::replace(&mut lane.streamer, Qwen4TextStreamer::new(Vec::new()))
+                        .finish();
+                if let Some(text) = tail {
+                    let _ = lane.job.send_chunk(text);
+                }
+                let events = Arc::clone(&lane.job.events);
+                lane.job.finish(
+                    Outcome::new(
+                        FinishReason::MaxTokens,
+                        lane.prompt_tokens_len,
+                        lane.generated_tokens,
+                        None,
+                    )
+                    .with_cache_usage(lane.cached_tokens, lane.cache_creation_tokens),
+                );
+                intake.forget_job(&events);
+                return Qwen4EmitOutcome::Finished;
+            }
+        }
+
+        if expected_seq_len >= self.info.context {
+            let tail =
+                std::mem::replace(&mut lane.streamer, Qwen4TextStreamer::new(Vec::new())).finish();
+            if let Some(text) = tail {
+                let _ = lane.job.send_chunk(text);
+            }
+            let events = Arc::clone(&lane.job.events);
+            lane.job.finish(
+                Outcome::new(
+                    FinishReason::ContextFull,
+                    lane.prompt_tokens_len,
+                    lane.generated_tokens,
+                    None,
+                )
+                .with_cache_usage(lane.cached_tokens, lane.cache_creation_tokens),
+            );
+            intake.forget_job(&events);
+            return Qwen4EmitOutcome::Finished;
+        }
+
+        lane.pending_token = token;
+        Qwen4EmitOutcome::Continue
+    }
+
+    /// Execute forced thinking-budget closure (`[token, close_tokens...]`) on an
+    /// already-finalized `lane.session` whose pending speculative capture commits
+    /// across all active lanes have been flushed.
+    fn complete_thinking_close(
+        &mut self,
+        lane: &mut ActiveQwen4Lane,
+        token: u32,
+        close_tokens: &[u32],
+        intake: &mut ContinuousIntake<'_>,
+    ) -> bool {
+        let mut feed = Vec::with_capacity(1 + close_tokens.len());
+        feed.push(token);
+        feed.extend_from_slice(close_tokens);
+        let kv_before = lane.session.seq_len();
+        if kv_before + feed.len() > self.info.context {
+            let tail =
+                std::mem::replace(&mut lane.streamer, Qwen4TextStreamer::new(Vec::new())).finish();
+            if let Some(text) = tail {
+                let _ = lane.job.send_chunk(text);
+            }
+            let events = Arc::clone(&lane.job.events);
+            lane.job.finish(
+                Outcome::new(
+                    FinishReason::ContextFull,
+                    lane.prompt_tokens_len,
+                    lane.generated_tokens,
+                    None,
+                )
+                .with_cache_usage(lane.cached_tokens, lane.cache_creation_tokens),
+            );
+            intake.forget_job(&events);
+            return false;
+        }
+
+        // Flush `lane.spec_lane`'s own pending commit if any before touching capture slots.
+        if let (Some(spec), Some(sl)) = (&mut self.speculator, &mut lane.spec_lane) {
+            let mut single = [sl];
+            if let Err(err) = spec.flush_pending_lanes(&self.model, &mut single) {
+                let events = Arc::clone(&lane.job.events);
+                lane.job.fail(err);
+                intake.forget_job(&events);
+                return false;
+            }
+        }
+
+        for &tok in close_tokens {
+            lane.sampler.push_history(tok);
+            lane.gpu_sampler.push_history(tok);
+            lane.token_history.push(tok);
+        }
+
+        let need_capture = lane.rope_delta == 0
+            && self.speculator.is_some()
+            && lane
+                .spec_lane
+                .as_ref()
+                .is_some_and(|sl| sl.synced_len() == kv_before);
+        if need_capture {
+            if let Some(spec) = &mut self.speculator {
+                if let Err(err) = spec.ensure_capture_rows(&mut self.model, feed.len()) {
+                    let events = Arc::clone(&lane.job.events);
+                    lane.job.fail(err);
+                    intake.forget_job(&events);
+                    return false;
+                }
+            }
+            self.model.set_external_capture_enabled(true);
+        } else {
+            self.model.set_external_capture_enabled(false);
+        }
+
+        let base = lane.next_position()[0];
+        let pos: Vec<[i32; 3]> = (0..feed.len())
+            .map(|i| {
+                let p = base + i as i32;
+                [p, p, p]
+            })
+            .collect();
+        let pos_opt = if lane.rope_delta != 0 {
+            Some(pos.as_slice())
+        } else {
+            None
+        };
+        let logits = match self
+            .model
+            .forward_prefill_last(&mut lane.session, &feed, pos_opt, None)
+        {
+            Ok(l) => l,
+            Err(err) => {
+                let events = Arc::clone(&lane.job.events);
+                lane.job.fail(map_qwen4_error(err));
+                intake.forget_job(&events);
+                return false;
+            }
+        };
+
+        if need_capture {
+            if let (Some(spec), Some(sl)) = (&self.speculator, &mut lane.spec_lane) {
+                if let Err(err) =
+                    spec.commit_captured_for_lane(&self.model, sl, 0, feed.len(), kv_before as u64)
+                {
+                    let events = Arc::clone(&lane.job.events);
+                    lane.job.fail(err);
+                    intake.forget_job(&events);
+                    return false;
+                }
+            }
+        }
+
+        if let Ok(close_bytes) = self.tokenizer.decode_bytes(close_tokens) {
+            match lane.streamer.push_bytes(&close_bytes) {
+                StreamPushOutcome::Continue(Some(text)) => {
+                    if !lane.job.send_chunk(text) {
+                        let events = Arc::clone(&lane.job.events);
+                        lane.job.finish(
+                            Outcome::new(
+                                FinishReason::Cancelled,
+                                lane.prompt_tokens_len,
+                                lane.generated_tokens,
+                                None,
+                            )
+                            .with_cache_usage(lane.cached_tokens, lane.cache_creation_tokens),
+                        );
+                        intake.forget_job(&events);
+                        return false;
+                    }
+                }
+                StreamPushOutcome::Stopped { emit, matched } => {
+                    if let Some(text) = emit {
+                        let _ = lane.job.send_chunk(text);
+                    }
+                    let events = Arc::clone(&lane.job.events);
+                    lane.job.finish(
+                        Outcome::new(
+                            FinishReason::StopString,
+                            lane.prompt_tokens_len,
+                            lane.generated_tokens,
+                            Some(matched),
+                        )
+                        .with_cache_usage(lane.cached_tokens, lane.cache_creation_tokens),
+                    );
+                    intake.forget_job(&events);
+                    return false;
+                }
+                StreamPushOutcome::Continue(None) => {}
+            }
+        }
+
+        // Also check max_tokens on the pre-close token before sampling after close!
+        if let Some(limit) = lane.max_tokens {
+            if lane.generated_tokens >= limit {
+                let tail =
+                    std::mem::replace(&mut lane.streamer, Qwen4TextStreamer::new(Vec::new()))
+                        .finish();
+                if let Some(text) = tail {
+                    let _ = lane.job.send_chunk(text);
+                }
+                let events = Arc::clone(&lane.job.events);
+                lane.job.finish(
+                    Outcome::new(
+                        FinishReason::MaxTokens,
+                        lane.prompt_tokens_len,
+                        lane.generated_tokens,
+                        None,
+                    )
+                    .with_cache_usage(lane.cached_tokens, lane.cache_creation_tokens),
+                );
+                intake.forget_job(&events);
+                return false;
+            }
+        }
+
+        match lane.sampler.sample(&logits) {
+            Ok(next_tok) => {
+                lane.gpu_sampler.push_history(next_tok);
+                lane.pending_token = next_tok;
+                let cur_seq = lane.session.seq_len();
+                match self.process_emitted_token(lane, next_tok, cur_seq, intake) {
+                    Qwen4EmitOutcome::Continue => true,
+                    Qwen4EmitOutcome::Finished => false,
+                    Qwen4EmitOutcome::TriggerThinkingClose {
+                        token: inner_tok,
+                        close_tokens: inner_close,
+                    } => self.complete_thinking_close(lane, inner_tok, &inner_close, intake),
+                }
+            }
+            Err(err) => {
+                let events = Arc::clone(&lane.job.events);
+                lane.job.fail(err);
+                intake.forget_job(&events);
+                false
+            }
+        }
+    }
+
+    fn try_step_speculative_lanes(
+        &mut self,
+        active_lanes: &mut Vec<ActiveQwen4Lane>,
+        intake: &mut ContinuousIntake<'_>,
+    ) -> Result<bool, GenerationError> {
+        let lane_count = active_lanes.len();
+        if lane_count == 0 {
+            return Ok(false);
+        }
+        let num_experts = self.model.text_config().num_experts;
+        let lane_caps: Vec<usize> = {
+            let Some(spec) = &self.speculator else {
+                return Ok(false);
+            };
+            if spec.spec_max_lanes == 0 || lane_count > spec.spec_max_lanes {
+                return Ok(false);
+            }
+            let concurrency_cap = spec.lane_proposal_cap(lane_count, num_experts);
+            active_lanes
+                .iter()
+                .map(|lane| {
+                    if lane.rope_delta != 0 {
+                        return 0;
+                    }
+                    let synced = lane
+                        .spec_lane
+                        .as_ref()
+                        .is_some_and(|sl| sl.synced_len() == lane.session.seq_len());
+                    if !synced {
+                        return 0;
+                    }
+                    if !lane.sampler.params.is_greedy() && !lane.gpu_sampler.can_batch_rows() {
+                        return 0;
+                    }
+                    let ctx_room = self
+                        .info
+                        .context
+                        .saturating_sub(lane.session.seq_len().saturating_add(1));
+                    let bud_room = lane
+                        .remaining_budget_tokens()
+                        .map_or(usize::MAX, |rem| rem.saturating_sub(1));
+                    concurrency_cap.min(ctx_room).min(bud_room)
+                })
+                .collect()
+        };
+
+        if lane_caps.iter().all(|&c| c == 0) {
+            return Ok(false);
+        }
+
+        let round_start = Instant::now();
+        let ple_warmup_tickets = {
+            let warmup_items: Vec<(&Qwen4Session, u32)> = active_lanes
+                .iter()
+                .map(|l| (&l.session, l.pending_token))
+                .collect();
+            self.model
+                .start_ple_anchor_warmup(&warmup_items)
+                .map_err(map_qwen4_error)?
+        };
+        let mut draft_plans: Vec<Qwen4LaneDraftPlan> = (0..lane_count)
+            .map(|_| Qwen4LaneDraftPlan::SingleRow)
+            .collect();
+        let mut step_logits_per_lane: Vec<Vec<Option<f32>>> = vec![Vec::new(); lane_count];
+        let all_remaining: Vec<Option<usize>> = active_lanes
+            .iter()
+            .map(ActiveQwen4Lane::remaining_budget_tokens)
+            .collect();
+        let mut any_drafted = true;
+
+        {
+            let spec = self.speculator.as_mut().expect("checked above");
+            if lane_count == 1 {
+                let lane = &mut active_lanes[0];
+                let snap_pos = lane.session.seq_len() as u64;
+                let anchor = lane.pending_token;
+                let rem = all_remaining[0];
+                let sl = lane.spec_lane.as_mut().expect("synced checked above");
+                if lane.sampler.params.is_greedy() {
+                    let (props, logits) = spec.draft_single_greedy(
+                        &self.model,
+                        sl,
+                        anchor,
+                        snap_pos,
+                        &lane.token_history,
+                        lane_caps[0],
+                        rem,
+                    )?;
+                    if props.is_empty() {
+                        any_drafted = false;
+                    } else {
+                        draft_plans[0] = Qwen4LaneDraftPlan::Greedy(props);
+                        step_logits_per_lane[0] = logits;
+                    }
+                } else {
+                    let p = lane.gpu_sampler.params();
+                    let cfg = dflash2::DraftSampleConfig {
+                        temperature: p.temperature,
+                        top_k: p.top_k,
+                        top_p: p.top_p,
+                        min_p: p.min_p,
+                        seed: lane.gpu_sampler.seed(),
+                        step_base: lane.sampler.step,
+                    };
+                    if let Some(chain) = spec.draft_single_sampled(
+                        &self.model,
+                        sl,
+                        anchor,
+                        snap_pos,
+                        &lane.token_history,
+                        lane_caps[0],
+                        cfg,
+                    )? {
+                        draft_plans[0] = Qwen4LaneDraftPlan::Sampled(chain);
+                    } else {
+                        any_drafted = false;
+                    }
+                }
+            } else {
+                let block_size = spec.drafter.config().block_size;
+                for lane in active_lanes.iter_mut() {
+                    if let Some(sl) = lane.spec_lane.as_mut() {
+                        if let Some(c) = sl.pending_commit.filter(|c| c.rows > block_size) {
+                            sl.pending_commit = None;
+                            spec.commit_captured_for_lane(
+                                &self.model,
+                                sl,
+                                c.slot_row_offset,
+                                c.rows,
+                                c.rotary_base,
+                            )?;
+                        }
+                    }
+                }
+
+                let has_greedy = (0..lane_count)
+                    .any(|i| lane_caps[i] >= 1 && active_lanes[i].sampler.params.is_greedy());
+                let has_sampled = (0..lane_count)
+                    .any(|i| lane_caps[i] >= 1 && !active_lanes[i].sampler.params.is_greedy());
+
+                if has_greedy {
+                    let mut greedy_indices = Vec::new();
+                    let mut extra_commits = Vec::new();
+                    let mut greedy_reqs = Vec::new();
+                    for (idx, lane) in active_lanes.iter_mut().enumerate() {
+                        let anchor = lane.pending_token;
+                        let rpos = lane.session.seq_len() as u64;
+                        let history = lane.token_history.as_slice();
+                        let cap = lane_caps[idx];
+                        let is_greedy = lane.sampler.params.is_greedy();
+                        if cap >= 1 && is_greedy {
+                            let sl = lane.spec_lane.as_mut().expect("synced checked above");
+                            greedy_indices.push(idx);
+                            greedy_reqs.push((
+                                idx,
+                                sl,
+                                anchor,
+                                rpos,
+                                history,
+                                cap,
+                                all_remaining[idx],
+                            ));
+                        } else if cap == 0 {
+                            if let Some(sl) = lane.spec_lane.as_mut() {
+                                if let Some(c) = sl.pending_commit.take() {
+                                    extra_commits.push(BatchContextCommit {
+                                        context: &mut sl.context,
+                                        commit: PendingCommitSpec {
+                                            slot_row_offset: c.slot_row_offset,
+                                            rows: c.rows,
+                                            rotary_base: c.rotary_base,
+                                        },
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    let chains = if greedy_reqs.len() == 1 && extra_commits.is_empty() {
+                        let (_, sl, anchor, rpos, history, cap, rem) = &mut greedy_reqs[0];
+                        vec![spec.draft_single_greedy(
+                            &self.model,
+                            sl,
+                            *anchor,
+                            *rpos,
+                            history,
+                            *cap,
+                            *rem,
+                        )?]
+                    } else {
+                        spec.draft_batch_greedy(
+                            &self.model,
+                            lane_count,
+                            &mut extra_commits,
+                            &mut greedy_reqs,
+                            &all_remaining,
+                        )?
+                    };
+                    for (orig_idx, (props, logits)) in greedy_indices.into_iter().zip(chains) {
+                        if !props.is_empty() {
+                            draft_plans[orig_idx] = Qwen4LaneDraftPlan::Greedy(props);
+                            step_logits_per_lane[orig_idx] = logits;
+                        }
+                    }
+                }
+
+                if has_sampled {
+                    let mut extra_commits = Vec::new();
+                    let mut sampled_reqs = Vec::new();
+                    for (idx, lane) in active_lanes.iter_mut().enumerate() {
+                        let anchor = lane.pending_token;
+                        let rpos = lane.session.seq_len() as u64;
+                        let history = lane.token_history.as_slice();
+                        let cap = lane_caps[idx];
+                        let is_greedy = lane.sampler.params.is_greedy();
+                        if cap >= 1 && !is_greedy {
+                            let p = lane.gpu_sampler.params();
+                            let cfg = dflash2::DraftSampleConfig {
+                                temperature: p.temperature,
+                                top_k: p.top_k,
+                                top_p: p.top_p,
+                                min_p: p.min_p,
+                                seed: lane.gpu_sampler.seed(),
+                                step_base: lane.sampler.step,
+                            };
+                            let sl = lane.spec_lane.as_mut().expect("synced checked above");
+                            sampled_reqs.push(Qwen4SampledDraftReq {
+                                active_idx: idx,
+                                lane: sl,
+                                anchor,
+                                rotary_pos: rpos,
+                                history,
+                                max_allowed: cap,
+                                cfg,
+                            });
+                        } else if cap == 0 {
+                            if let Some(sl) = lane.spec_lane.as_mut() {
+                                if let Some(c) = sl.pending_commit.take() {
+                                    extra_commits.push(BatchContextCommit {
+                                        context: &mut sl.context,
+                                        commit: PendingCommitSpec {
+                                            slot_row_offset: c.slot_row_offset,
+                                            rows: c.rows,
+                                            rotary_base: c.rotary_base,
+                                        },
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    let chains = if sampled_reqs.len() == 1 && extra_commits.is_empty() {
+                        let mut out = vec![None; lane_count];
+                        let req = &mut sampled_reqs[0];
+                        out[req.active_idx] = spec.draft_single_sampled(
+                            &self.model,
+                            req.lane,
+                            req.anchor,
+                            req.rotary_pos,
+                            req.history,
+                            req.max_allowed,
+                            req.cfg,
+                        )?;
+                        out
+                    } else {
+                        spec.draft_batch_sampled(
+                            &self.model,
+                            lane_count,
+                            &mut extra_commits,
+                            &mut sampled_reqs,
+                        )?
+                    };
+                    for (idx, maybe_chain) in chains.into_iter().enumerate() {
+                        if let Some(chain) = maybe_chain {
+                            draft_plans[idx] = Qwen4LaneDraftPlan::Sampled(chain);
+                        }
+                    }
+                }
+
+                if draft_plans
+                    .iter()
+                    .all(|p| matches!(p, Qwen4LaneDraftPlan::SingleRow))
+                {
+                    any_drafted = false;
+                }
+            }
+        }
+
+        self.model
+            .finish_ple_anchor_warmup(ple_warmup_tickets)
+            .map_err(map_qwen4_error)?;
+        if !any_drafted {
+            return Ok(false);
+        }
+
+        // Build per-lane verify tokens and capture offsets.
+        let mut verify_tokens: Vec<Vec<u32>> = Vec::with_capacity(lane_count);
+        let mut snap_positions: Vec<usize> = Vec::with_capacity(lane_count);
+        let mut row_offsets: Vec<usize> = Vec::with_capacity(lane_count);
+        let mut step_bases: Vec<u64> = Vec::with_capacity(lane_count);
+        let mut total_rows = 0usize;
+        for (lane, plan) in active_lanes.iter().zip(draft_plans.iter()) {
+            snap_positions.push(lane.session.seq_len());
+            row_offsets.push(total_rows);
+            step_bases.push(lane.sampler.step);
+            let toks = match plan {
+                Qwen4LaneDraftPlan::SingleRow => vec![lane.pending_token],
+                Qwen4LaneDraftPlan::Greedy(props) => {
+                    let mut v = Vec::with_capacity(1 + props.len());
+                    v.push(lane.pending_token);
+                    v.extend_from_slice(props);
+                    v
+                }
+                Qwen4LaneDraftPlan::Sampled(chain) => chain.tokens(),
+            };
+            total_rows += toks.len();
+            verify_tokens.push(toks);
+        }
+
+        if let Some(spec) = &mut self.speculator {
+            spec.ensure_capture_rows(&mut self.model, total_rows)?;
+        }
+        self.model.set_external_capture_enabled(true);
+
+        let rope_deltas: Vec<i32> = active_lanes.iter().map(|l| l.rope_delta).collect();
+        let custom_pos =
+            active_lanes_custom_positions(&snap_positions, &verify_tokens, &rope_deltas);
+        let all_gpu_verify = active_lanes.iter().all(|l| l.gpu_sampler.can_batch_rows());
+        let empty_eos = BTreeSet::new();
+        let mut raw_emitted_per_lane: Vec<Vec<u32>> = Vec::with_capacity(lane_count);
+        let verify_start = Instant::now();
+
+        if all_gpu_verify {
+            let spec_steps_per_lane: Vec<Option<Vec<sampling::SpecDraftStep>>> = draft_plans
+                .iter()
+                .map(|p| match p {
+                    Qwen4LaneDraftPlan::Sampled(chain) => Some(to_spec_draft_steps(chain)),
+                    _ => None,
+                })
+                .collect();
+
+            {
+                let (mut sess_refs, mut sampler_refs): (
+                    Vec<&mut Qwen4Session>,
+                    Vec<&mut sampling::Sampler>,
+                ) = active_lanes
+                    .iter_mut()
+                    .map(|l| (&mut l.session, &mut l.gpu_sampler))
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .unzip();
+                let mut inputs: Vec<Qwen4SpecLaneInput<'_>> = sess_refs
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(i, s)| Qwen4SpecLaneInput {
+                        session: s,
+                        token_ids: &verify_tokens[i],
+                        positions: custom_pos[i].as_deref(),
+                    })
+                    .collect();
+
+                self.model
+                    .forward_speculative_lanes_with(&mut inputs, |enc, logits_buf| {
+                        for i in 0..lane_count {
+                            let offset = row_offsets[i];
+                            let w = verify_tokens[i].len();
+                            if let Some(steps) = &spec_steps_per_lane[i] {
+                                sampler_refs[i].encode_spec_reject_rows(
+                                    enc,
+                                    logits_buf,
+                                    offset,
+                                    steps,
+                                    step_bases[i],
+                                )?;
+                            } else {
+                                sampler_refs[i].encode_draw_rows(
+                                    enc,
+                                    logits_buf,
+                                    offset,
+                                    w,
+                                    step_bases[i],
+                                )?;
+                            }
+                        }
+                        Ok(())
+                    })
+                    .map_err(map_qwen4_error)?;
+            }
+
+            for i in 0..lane_count {
+                let lane = &active_lanes[i];
+                let w = verify_tokens[i].len();
+                match (&draft_plans[i], &spec_steps_per_lane[i]) {
+                    (Qwen4LaneDraftPlan::Sampled(_), Some(steps)) => {
+                        let (outcomes, bonus) = lane
+                            .gpu_sampler
+                            .read_spec_reject_outcomes(steps)
+                            .map_err(map_gpu_sampler_error)?;
+                        let eff_eos = if lane.ignore_eos {
+                            &empty_eos
+                        } else {
+                            &self.eos
+                        };
+                        let (emitted, _surviving) =
+                            resolve_spec_reject_chain(&outcomes, bonus, eff_eos)?;
+                        raw_emitted_per_lane.push(emitted);
+                    }
+                    (Qwen4LaneDraftPlan::Greedy(props), _) => {
+                        let draws = lane
+                            .gpu_sampler
+                            .read_draw_rows_outcomes(w)
+                            .map_err(map_gpu_sampler_error)?;
+                        let mut emitted = Vec::with_capacity(w);
+                        for (r, res) in draws.into_iter().enumerate() {
+                            let drawn = res.map_err(map_gpu_sampler_error)?;
+                            emitted.push(drawn);
+                            if !lane.ignore_eos && self.eos.contains(&drawn) {
+                                break;
+                            }
+                            if r < props.len() && drawn != props[r] {
+                                break;
+                            }
+                        }
+                        raw_emitted_per_lane.push(emitted);
+                    }
+                    (Qwen4LaneDraftPlan::SingleRow, _) => {
+                        let draws = lane
+                            .gpu_sampler
+                            .read_draw_rows_outcomes(1)
+                            .map_err(map_gpu_sampler_error)?;
+                        let drawn = draws
+                            .into_iter()
+                            .next()
+                            .expect("1 row")
+                            .map_err(map_gpu_sampler_error)?;
+                        raw_emitted_per_lane.push(vec![drawn]);
+                    }
+                    (Qwen4LaneDraftPlan::Sampled(_), None) => {
+                        unreachable!("sampled draft plan always populates spec_steps_per_lane")
+                    }
+                }
+            }
+        } else {
+            // Sequential CPU verification fallback when dynamic repetition/presence/frequency
+            // penalties are active on greedy lanes.
+            let all_logits = {
+                let mut sess_refs: Vec<&mut Qwen4Session> =
+                    active_lanes.iter_mut().map(|l| &mut l.session).collect();
+                let mut inputs: Vec<Qwen4SpecLaneInput<'_>> = sess_refs
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(i, s)| Qwen4SpecLaneInput {
+                        session: s,
+                        token_ids: &verify_tokens[i],
+                        positions: custom_pos[i].as_deref(),
+                    })
+                    .collect();
+                self.model
+                    .forward_speculative_lanes(&mut inputs)
+                    .map_err(map_qwen4_error)?
+            };
+
+            let vocab_size = self.info.vocab_size;
+            for i in 0..lane_count {
+                let lane = &active_lanes[i];
+                let offset = row_offsets[i];
+                let w = verify_tokens[i].len();
+                let mut trial = lane.sampler.clone();
+                let mut emitted = Vec::with_capacity(w);
+                let props_slice: &[u32] = match &draft_plans[i] {
+                    Qwen4LaneDraftPlan::Greedy(props) => props.as_slice(),
+                    _ => &[],
+                };
+                for r in 0..w {
+                    let row = &all_logits[(offset + r) * vocab_size..(offset + r + 1) * vocab_size];
+                    let drawn = trial.sample(row)?;
+                    emitted.push(drawn);
+                    if !lane.ignore_eos && self.eos.contains(&drawn) {
+                        break;
+                    }
+                    if r < props_slice.len() && drawn != props_slice[r] {
+                        break;
+                    }
+                }
+                raw_emitted_per_lane.push(emitted);
+            }
+        }
+
+        let verify_us = verify_start.elapsed().as_secs_f64() * 1_000_000.0;
+        let round_elapsed = round_start.elapsed();
+        let round_ms = round_elapsed.as_secs_f64() * 1_000.0;
+        let round_us = round_elapsed.as_secs_f64() * 1_000_000.0;
+        self.time_debt.record_decode_round(round_ms);
+        if let Some(spec) = &mut self.speculator {
+            if spec.use_calibrated_budget {
+                let mut cycle_labels = Vec::new();
+                for i in 0..lane_count {
+                    if let Qwen4LaneDraftPlan::Greedy(props) = &draft_plans[i] {
+                        let accepted = raw_emitted_per_lane[i].len().saturating_sub(1);
+                        Qwen4Speculator::collect_calibration_labels(
+                            &step_logits_per_lane[i],
+                            props.len(),
+                            accepted,
+                            &mut cycle_labels,
+                        );
+                    }
+                }
+                if !cycle_labels.is_empty() {
+                    spec.calibration_tracker.observe_cycle(&cycle_labels);
+                }
+                let lane_rows: Vec<usize> = verify_tokens.iter().map(Vec::len).collect();
+                if lane_count <= 4 {
+                    spec.verify_budget_pair.observe_step_with_contexts(
+                        &lane_rows,
+                        &snap_positions,
+                        verify_us,
+                    );
+                } else {
+                    spec.verify_budget_wide.observe_step_with_contexts(
+                        &lane_rows,
+                        &snap_positions,
+                        verify_us,
+                    );
+                }
+            }
+        }
+
+        #[cfg(test)]
+        {
+            self.decode_forward_count += 1;
+            if lane_count >= 2 {
+                self.speculative_batch_steps += 1;
+            }
+        }
+
+        let lanes = std::mem::take(active_lanes);
+        let mut surviving: Vec<(ActiveQwen4Lane, Option<PendingThinkingClose>)> =
+            Vec::with_capacity(lane_count);
+
+        for (i, mut lane) in lanes.into_iter().enumerate() {
+            let snap_pos = snap_positions[i];
+            let lane_offset = row_offsets[i];
+            let w = verify_tokens[i].len();
+            let raw_emitted = &raw_emitted_per_lane[i];
+            let is_spec_plan = matches!(
+                draft_plans[i],
+                Qwen4LaneDraftPlan::Greedy(_) | Qwen4LaneDraftPlan::Sampled(_)
+            );
+
+            let mut keep_inputs = 0usize;
+            let mut lane_alive = true;
+            let mut pending_close: Option<(u32, Vec<u32>)> = None;
+
+            for (step_idx, &tok) in raw_emitted.iter().enumerate() {
+                keep_inputs = step_idx + 1;
+                lane.sampler.step = lane.sampler.step.saturating_add(1);
+                lane.sampler.push_history(tok);
+                lane.gpu_sampler.push_history(tok);
+
+                match self.process_emitted_token(&mut lane, tok, snap_pos + keep_inputs, intake) {
+                    Qwen4EmitOutcome::Continue => {}
+                    Qwen4EmitOutcome::Finished => {
+                        lane_alive = false;
+                        break;
+                    }
+                    Qwen4EmitOutcome::TriggerThinkingClose {
+                        token,
+                        close_tokens,
+                    } => {
+                        pending_close = Some((token, close_tokens));
+                        break;
+                    }
+                }
+            }
+
+            if let Err(err) = self
+                .model
+                .finish_speculative_lane(&mut lane.session, keep_inputs)
+            {
+                let events = Arc::clone(&lane.job.events);
+                lane.job.fail(map_qwen4_error(err));
+                intake.forget_job(&events);
+                self.recycle_lane(lane);
+                continue;
+            }
+
+            if is_spec_plan && keep_inputs > 0 {
+                self.spec_total_cycles += 1;
+                self.spec_total_emitted += keep_inputs as u64;
+                lane.spec_stats
+                    .record_round(false, true, w, keep_inputs, round_us);
+            } else if keep_inputs > 0 {
+                lane.spec_stats
+                    .record_round(false, false, w, keep_inputs, round_us);
+            }
+
+            if lane_alive {
+                if lane.rope_delta == 0 {
+                    if let Some(sl) = &mut lane.spec_lane {
+                        if sl.synced_len() == snap_pos {
+                            sl.defer_commit(lane_offset, keep_inputs, snap_pos as u64);
+                        }
+                    }
+                }
+                surviving.push((lane, pending_close));
+            } else {
+                lane.spec_stats.emit_summary(
+                    MODEL_TYPE,
+                    lane.session.seq_len(),
+                    lane.generated_tokens,
+                );
+                self.recycle_lane(lane);
+            }
+        }
+
+        let any_close = surviving.iter().any(|(_, pc)| pc.is_some());
+        if any_close {
+            let mut plain_lanes: Vec<ActiveQwen4Lane> = Vec::with_capacity(surviving.len());
+            let mut close_specs: Vec<Option<(u32, Vec<u32>)>> = Vec::with_capacity(surviving.len());
+            for (l, pc) in surviving {
+                plain_lanes.push(l);
+                close_specs.push(pc);
+            }
+            self.flush_active_spec_commits(&mut plain_lanes)?;
+            for (mut lane, pc) in plain_lanes.into_iter().zip(close_specs) {
+                if let Some((tok, close_toks)) = pc {
+                    if self.complete_thinking_close(&mut lane, tok, &close_toks, intake) {
+                        active_lanes.push(lane);
+                    } else {
+                        lane.spec_stats.emit_summary(
+                            MODEL_TYPE,
+                            lane.session.seq_len(),
+                            lane.generated_tokens,
+                        );
+                        self.recycle_lane(lane);
+                    }
+                } else {
+                    active_lanes.push(lane);
+                }
+            }
+        } else {
+            for (lane, _) in surviving {
+                active_lanes.push(lane);
+            }
+        }
+
+        Ok(true)
+    }
+
+    fn step_decode_lanes(
+        &mut self,
+        active_lanes: &mut Vec<ActiveQwen4Lane>,
+        intake: &mut ContinuousIntake<'_>,
+    ) {
+        if active_lanes.is_empty() {
+            return;
+        }
+
+        if self
+            .speculator
+            .as_ref()
+            .is_some_and(|s| s.spec_max_lanes > 0 && active_lanes.len() <= s.spec_max_lanes)
+        {
+            match self.try_step_speculative_lanes(active_lanes, intake) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(err) => {
+                    let err_text = err.to_string();
+                    for lane in active_lanes.drain(..) {
+                        let events = Arc::clone(&lane.job.events);
+                        lane.job.fail(GenerationError::Device(err_text.clone()));
+                        intake.forget_job(&events);
+                        self.recycle_lane(lane);
+                    }
+                    return;
+                }
+            }
+        }
+
+        let need_capture = self.speculator.is_some()
+            && active_lanes
+                .iter()
+                .any(|l| l.rope_delta == 0 && l.spec_lane.is_some());
+        if need_capture {
+            if let Err(err) = self.flush_active_spec_commits(active_lanes) {
+                let err_text = err.to_string();
+                for lane in active_lanes.drain(..) {
+                    let events = Arc::clone(&lane.job.events);
+                    lane.job.fail(GenerationError::Device(err_text.clone()));
+                    intake.forget_job(&events);
+                    self.recycle_lane(lane);
+                }
+                return;
+            }
+            if let Some(spec) = &mut self.speculator {
+                if let Err(err) = spec.ensure_capture_rows(&mut self.model, active_lanes.len()) {
+                    let err_text = err.to_string();
+                    for lane in active_lanes.drain(..) {
+                        let events = Arc::clone(&lane.job.events);
+                        lane.job.fail(GenerationError::Device(err_text.clone()));
+                        intake.forget_job(&events);
+                        self.recycle_lane(lane);
+                    }
+                    return;
+                }
+            }
+            self.model.set_external_capture_enabled(true);
+        } else {
+            self.model.set_external_capture_enabled(false);
+        }
+
+        let snap_positions: Vec<usize> = active_lanes.iter().map(|l| l.session.seq_len()).collect();
+        let decode_start = Instant::now();
+        let vocab_size = self.info.vocab_size;
+        let logits_result: Result<Vec<f32>, Qwen4ModelError> = if active_lanes.len() == 1 {
+            let lane = &mut active_lanes[0];
+            let pos = if lane.rope_delta != 0 {
+                Some(lane.next_position())
+            } else {
+                None
+            };
+            self.model
+                .forward_decode(&mut lane.session, lane.pending_token, pos)
+        } else {
+            let token_ids: Vec<u32> = active_lanes.iter().map(|l| l.pending_token).collect();
+            let positions: Vec<[i32; 3]> = active_lanes.iter().map(|l| l.next_position()).collect();
+            let any_custom_pos = active_lanes.iter().any(|l| l.rope_delta != 0);
+            let mut sessions: Vec<&mut Qwen4Session> =
+                active_lanes.iter_mut().map(|l| &mut l.session).collect();
+            self.model.forward_decode_batch(
+                &mut sessions,
+                &token_ids,
+                if any_custom_pos {
+                    Some(positions.as_slice())
+                } else {
+                    None
+                },
+            )
+        };
+
+        #[cfg(test)]
+        {
+            self.decode_forward_count += 1;
+        }
+
+        let round_elapsed = decode_start.elapsed();
+        let decode_ms = round_elapsed.as_secs_f64() * 1_000.0;
+        let decode_us = round_elapsed.as_secs_f64() * 1_000_000.0;
+        self.time_debt.record_decode_round(decode_ms);
+
+        let all_logits = match logits_result {
+            Ok(l) => l,
+            Err(err) => {
+                let err_text = err.to_string();
+                for lane in active_lanes.drain(..) {
+                    let events = Arc::clone(&lane.job.events);
+                    lane.job.fail(GenerationError::Device(err_text.clone()));
+                    intake.forget_job(&events);
+                    self.recycle_lane(lane);
+                }
+                return;
+            }
+        };
+
+        let lanes = std::mem::take(active_lanes);
+        let mut surviving: Vec<(ActiveQwen4Lane, Option<PendingThinkingClose>)> =
+            Vec::with_capacity(lanes.len());
+
+        for (lane_idx, mut lane) in lanes.into_iter().enumerate() {
+            let snap_pos = snap_positions[lane_idx];
+            let row = &all_logits[lane_idx * vocab_size..(lane_idx + 1) * vocab_size];
+            match lane.sampler.sample(row) {
+                Ok(tok) => {
+                    lane.gpu_sampler.push_history(tok);
+                    lane.spec_stats.record_round(false, false, 1, 1, decode_us);
+                    let cur_seq = lane.session.seq_len();
+                    match self.process_emitted_token(&mut lane, tok, cur_seq, intake) {
+                        Qwen4EmitOutcome::Continue => {
+                            if need_capture && lane.rope_delta == 0 {
+                                if let Some(sl) = &mut lane.spec_lane {
+                                    if sl.synced_len() == snap_pos {
+                                        sl.defer_commit(lane_idx, 1, snap_pos as u64);
+                                    }
+                                }
+                            }
+                            surviving.push((lane, None));
+                        }
+                        Qwen4EmitOutcome::Finished => {
+                            lane.spec_stats.emit_summary(
+                                MODEL_TYPE,
+                                lane.session.seq_len(),
+                                lane.generated_tokens,
+                            );
+                            self.recycle_lane(lane);
+                        }
+                        Qwen4EmitOutcome::TriggerThinkingClose {
+                            token,
+                            close_tokens,
+                        } => {
+                            if need_capture && lane.rope_delta == 0 {
+                                if let Some(sl) = &mut lane.spec_lane {
+                                    if sl.synced_len() == snap_pos {
+                                        sl.defer_commit(lane_idx, 1, snap_pos as u64);
+                                    }
+                                }
+                            }
+                            surviving.push((lane, Some((token, close_tokens))));
+                        }
+                    }
+                }
+                Err(err) => {
+                    let events = Arc::clone(&lane.job.events);
+                    lane.job.fail(err);
+                    intake.forget_job(&events);
+                    self.recycle_lane(lane);
+                }
+            }
+        }
+
+        let any_close = surviving.iter().any(|(_, pc)| pc.is_some());
+        if any_close {
+            let mut plain_lanes: Vec<ActiveQwen4Lane> = Vec::with_capacity(surviving.len());
+            let mut close_specs: Vec<Option<(u32, Vec<u32>)>> = Vec::with_capacity(surviving.len());
+            for (l, pc) in surviving {
+                plain_lanes.push(l);
+                close_specs.push(pc);
+            }
+            if let Err(err) = self.flush_active_spec_commits(&mut plain_lanes) {
+                let err_text = err.to_string();
+                for lane in plain_lanes {
+                    let events = Arc::clone(&lane.job.events);
+                    lane.job.fail(GenerationError::Device(err_text.clone()));
+                    intake.forget_job(&events);
+                    self.recycle_lane(lane);
+                }
+                return;
+            }
+            for (mut lane, pc) in plain_lanes.into_iter().zip(close_specs) {
+                if let Some((tok, close_toks)) = pc {
+                    if self.complete_thinking_close(&mut lane, tok, &close_toks, intake) {
+                        active_lanes.push(lane);
+                    } else {
+                        lane.spec_stats.emit_summary(
+                            MODEL_TYPE,
+                            lane.session.seq_len(),
+                            lane.generated_tokens,
+                        );
+                        self.recycle_lane(lane);
+                    }
+                } else {
+                    active_lanes.push(lane);
+                }
+            }
+        } else {
+            for (lane, _) in surviving {
+                active_lanes.push(lane);
+            }
+        }
+    }
+
+    fn pick_next_prefill_index(queue: &mut [PrefillingQwen4Job]) -> Option<usize> {
+        if queue.is_empty() {
+            return None;
+        }
+        // Bounded-overtake anti-starvation: if the oldest head slot has been
+        // overtaken MAX_SRPT_OVERTAKES times, run it unconditionally.
+        if queue[0].overtaken_count >= MAX_SRPT_OVERTAKES {
+            queue[0].overtaken_count = 0;
+            return Some(0);
+        }
+        let now = Instant::now();
+        let candidates: Vec<PrefillCandidate> = queue
+            .iter()
+            .enumerate()
+            .map(|(slot_index, job)| PrefillCandidate {
+                slot_index,
+                remaining_rows: job.prompt_tokens.len().saturating_sub(job.cursor),
+                enqueued_at: job.enqueued_at,
+                is_visual_leader: false,
+            })
+            .collect();
+        let chosen = select_next_prefill_slot(&candidates, now, PREFILL_AGING_WINDOW)?;
+        if chosen > 0 {
+            queue[0].overtaken_count = queue[0].overtaken_count.saturating_add(1);
+        } else {
+            queue[0].overtaken_count = 0;
+        }
+        Some(chosen)
+    }
+}
+
+impl Resident for Qwen4Resident {
+    fn info(&self) -> EngineInfo {
+        self.info.clone()
+    }
+
+    fn is_lpm_enabled(&self) -> bool {
+        self.prefix_cache.is_some()
+    }
+
+    fn prefix_affinity(&self, request: &GenerationRequest) -> PrefixAffinity {
+        let Some(cache_mtx) = &self.prefix_cache else {
+            return PrefixAffinity::default();
+        };
+        if request_has_visuals(request) {
+            return PrefixAffinity::default();
+        }
+        let Ok(rendered) = render_qwen4_prompt(
+            &self.tokenizer,
+            &self.template,
+            None,
+            self.model.config(),
+            request,
+        ) else {
+            return PrefixAffinity::default();
+        };
+        let cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
+        cache.probe_affinity(&rendered.tokens)
+    }
+
+    fn on_memory_pressure(&mut self) {
+        if let Some(cache_mtx) = &self.prefix_cache {
+            let mut cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
+            cache.poll_cold(cold_unix_ms());
+        }
+        let Some(action) = self.memory_guard.enforce(None) else {
+            return;
+        };
+        let (fraction, is_critical) = match action {
+            crate::memory_guard::ShedAction::TrimWarn(_) => (0.5, false),
+            crate::memory_guard::ShedAction::ClearCritical(_) => (1.0, true),
+        };
+        if let Some(cache_mtx) = &self.prefix_cache {
+            let mut cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
+            cache.evict_fraction(fraction);
+        }
+        if is_critical {
+            self.free_sessions.truncate(1);
+            self.free_spec_lanes.truncate(1);
+            self.free_gpu_samplers.truncate(1);
+        }
+    }
+
+    fn run(&mut self, job: Job) {
+        let mut intake = ContinuousIntake::empty();
+        self.run_continuous(vec![job], &mut intake);
+    }
+
+    fn run_group(&mut self, jobs: Vec<Job>) {
+        let mut intake = ContinuousIntake::empty();
+        self.run_continuous(jobs, &mut intake);
+    }
+
+    fn run_continuous(&mut self, first_batch: Vec<Job>, intake: &mut ContinuousIntake<'_>) {
+        let max_concurrency = self.info.max_concurrency.max(1);
+        let mut prefill_queue: Vec<PrefillingQwen4Job> = Vec::new();
+        let mut active_lanes: Vec<ActiveQwen4Lane> = Vec::with_capacity(max_concurrency);
+        let mut short_tail_holds = 0usize;
+
+        for job in first_batch {
+            let events = Arc::clone(&job.events);
+            match self.admit_job(job) {
+                Some(pre) => prefill_queue.push(pre),
+                None => intake.forget_job(&events),
+            }
+        }
+
+        while !prefill_queue.is_empty() || !active_lanes.is_empty() {
+            self.on_memory_pressure();
+
+            let mut prefills_in_turn = 0usize;
+            loop {
+                let occupied = prefill_queue.len() + active_lanes.len();
+                if occupied < max_concurrency {
+                    let mut newly_admitted = intake.try_admit(self, max_concurrency - occupied);
+                    for job in newly_admitted.drain(..) {
+                        let events = Arc::clone(&job.events);
+                        match self.admit_job(job) {
+                            Some(pre) => prefill_queue.push(pre),
+                            None => intake.forget_job(&events),
+                        }
+                    }
+                    // Coalesce concurrent short-prompt HTTP bursts (`2x / 4x / 8x`) arriving
+                    // within ~1.2 ms when idle so all lanes batch into one prefill submission.
+                    if active_lanes.is_empty()
+                        && !prefill_queue.is_empty()
+                        && prefill_queue.len() < max_concurrency
+                        && prefill_queue.iter().all(|p| {
+                            p.multimodal.is_none()
+                                && p.prompt_tokens.len().saturating_sub(p.cursor) <= 256
+                        })
+                    {
+                        for step in 0..4 {
+                            std::thread::sleep(Duration::from_micros(250));
+                            let occ = prefill_queue.len() + active_lanes.len();
+                            if occ >= max_concurrency {
+                                break;
+                            }
+                            let more = intake.try_admit(self, max_concurrency - occ);
+                            if more.is_empty() && (prefill_queue.len() > 1 || step >= 1) {
+                                break;
+                            }
+                            for job in more {
+                                let events = Arc::clone(&job.events);
+                                match self.admit_job(job) {
+                                    Some(pre) => prefill_queue.push(pre),
+                                    None => intake.forget_job(&events),
+                                }
+                            }
+                        }
+                    }
+                }
+                if prefill_queue.is_empty() {
+                    break;
+                }
+
+                let has_active_decode = !active_lanes.is_empty();
+                self.time_debt.drop_if_uncontended(has_active_decode);
+
+                // Short-tail decode protection: when an active decode lane is
+                // within SHORT_TAIL_DECODE_TOKENS of completion and only one
+                // contending prefill waits, hold prefill briefly so short tails
+                // drain cleanly without an extra prefill pause.
+                let short_tail_hold = has_active_decode
+                    && prefill_queue.len() == 1
+                    && short_tail_holds < SHORT_TAIL_DECODE_HOLD_MAX_ROUNDS
+                    && active_lanes.iter().any(|lane| {
+                        lane.remaining_budget_tokens()
+                            .is_some_and(|rem| rem > 0 && rem <= SHORT_TAIL_DECODE_TOKENS)
+                    });
+
+                // Synchronize concurrent short-prompt bursts (`<= 256` remaining tokens)
+                // before the first multi-lane decode round (`generated_tokens <= 1`) so
+                // simultaneous `2x / 4x / 8x` requests enter decode together without
+                // `c - 1` staggered single/partial-lane ramp-up rounds.
+                let sync_short_burst = has_active_decode
+                    && prefills_in_turn < max_concurrency
+                    && active_lanes.iter().all(|l| l.generated_tokens <= 1)
+                    && prefill_queue
+                        .iter()
+                        .all(|p| p.prompt_tokens.len().saturating_sub(p.cursor) <= 256);
+
+                let defer_prefill_for_decode = has_active_decode
+                    && !sync_short_burst
+                    && (self.time_debt.owes_decode() || short_tail_hold);
+
+                if defer_prefill_for_decode {
+                    if short_tail_hold {
+                        short_tail_holds += 1;
+                    }
+                    break;
+                }
+
+                short_tail_holds = 0;
+                let Some(slot_idx) = Self::pick_next_prefill_index(&mut prefill_queue) else {
+                    break;
+                };
+                if has_active_decode {
+                    if let Err(err) = self.flush_active_spec_commits(&mut active_lanes) {
+                        let err_text = err.to_string();
+                        for lane in active_lanes.drain(..) {
+                            let events = Arc::clone(&lane.job.events);
+                            lane.job.fail(GenerationError::Device(err_text.clone()));
+                            intake.forget_job(&events);
+                            self.recycle_lane(lane);
+                        }
+                    }
+                }
+                let can_batch_short = prefill_queue.len() >= 2
+                    && prefill_queue.iter().all(|p| {
+                        let rem = p.prompt_tokens.len().saturating_sub(p.cursor);
+                        p.multimodal.is_none()
+                            && rem > 0
+                            && rem <= 256
+                            && p.thinking_budget
+                                .as_ref()
+                                .is_none_or(|b| !b.has_pending_close())
+                            && p.checkpoint_depths
+                                .get(p.checkpoint_idx)
+                                .is_none_or(|&d| d == p.prompt_tokens.len())
+                    });
+                if can_batch_short {
+                    let take_n = prefill_queue
+                        .len()
+                        .min(max_concurrency - active_lanes.len());
+                    if take_n >= 2 {
+                        let batch: Vec<PrefillingQwen4Job> =
+                            prefill_queue.drain(..take_n).collect();
+                        prefills_in_turn += take_n;
+                        let new_lanes =
+                            self.step_short_prefill_batch(batch, !active_lanes.is_empty(), intake);
+                        active_lanes.extend(new_lanes);
+                        if prefills_in_turn >= max_concurrency || prefill_queue.is_empty() {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                let pre = prefill_queue.remove(slot_idx);
+                prefills_in_turn += 1;
+                match self.step_prefill_slot(pre, !active_lanes.is_empty(), intake) {
+                    Some(Ok(lane)) => active_lanes.push(lane),
+                    Some(Err(still_prefilling)) => {
+                        prefill_queue.insert(slot_idx.min(prefill_queue.len()), still_prefilling);
+                    }
+                    None => {}
+                }
+                if prefills_in_turn >= max_concurrency {
+                    break;
+                }
+            }
+
+            if !active_lanes.is_empty() {
+                self.step_decode_lanes(&mut active_lanes, intake);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn decode_forwards(&self) -> usize {
+        self.decode_forward_count
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "genie_qwen4_resident_{tag}_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct FakeSnapshot {
+        seq_len: usize,
+        payload_len: usize,
+        tag: u8,
+    }
+
+    impl Qwen4CheckpointCodec for FakeSnapshot {
+        fn byte_len(&self) -> usize {
+            self.payload_len
+        }
+
+        fn seq_len(&self) -> usize {
+            self.seq_len
+        }
+
+        fn to_cold_bytes(&self) -> Vec<u8> {
+            let mut out = Vec::with_capacity(self.payload_len.max(12));
+            out.extend_from_slice(b"FQ4S");
+            out.extend_from_slice(&(self.seq_len as u32).to_le_bytes());
+            out.push(self.tag);
+            out.resize(self.payload_len.max(12), self.tag);
+            out
+        }
+
+        fn from_cold_bytes(bytes: &[u8]) -> Result<Self, String> {
+            if bytes.len() < 12 || &bytes[0..4] != b"FQ4S" {
+                return Err("bad fake snapshot header".to_string());
+            }
+            let seq_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+            let tag = bytes[8];
+            Ok(Self {
+                seq_len,
+                payload_len: bytes.len(),
+                tag,
+            })
+        }
+    }
+
+    #[test]
+    fn detects_qwen4_directories_and_rejects_other_models() {
+        let dir = temp_dir("detect");
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"qwen4_moe","architectures":["Qwen4MoeForConditionalGeneration"]}"#,
+        )
+        .unwrap();
+        assert!(is_qwen4_directory(&dir));
+
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"qwen3_5","architectures":["Qwen3_5ForCausalLM"]}"#,
+        )
+        .unwrap();
+        assert!(!is_qwen4_directory(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_qwen4_reasoning_effort_and_rejects_conflicts() {
+        let mut req = GenerationRequest::from_user("hi");
+        assert_eq!(
+            resolve_qwen4_reasoning_effort(&req).unwrap(),
+            ReasoningEffort::High
+        );
+
+        req.reasoning_effort = Some("off".to_string());
+        assert!(validate_qwen4_request(&req).is_ok());
+        assert_eq!(
+            resolve_qwen4_reasoning_effort(&req).unwrap(),
+            ReasoningEffort::Off
+        );
+
+        req.reasoning_effort = Some("xhigh".to_string());
+        assert_eq!(
+            resolve_qwen4_reasoning_effort(&req).unwrap(),
+            ReasoningEffort::Xhigh
+        );
+
+        req.reasoning_effort = Some("low".to_string());
+        assert_eq!(
+            resolve_qwen4_reasoning_effort(&req).unwrap(),
+            ReasoningEffort::Low
+        );
+
+        // Conflict: enable_thinking=false + high must fail validation.
+        req.enable_thinking = Some(false);
+        req.reasoning_effort = Some("high".to_string());
+        assert!(validate_qwen4_request(&req).is_err());
+
+        // Conflict: enable_thinking=true + off must fail validation.
+        req.enable_thinking = Some(true);
+        req.reasoning_effort = Some("off".to_string());
+        assert!(validate_qwen4_request(&req).is_err());
+
+        // Invalid effort string must fail validation.
+        req.enable_thinking = None;
+        req.reasoning_effort = Some("ultra".to_string());
+        assert!(validate_qwen4_request(&req).is_err());
+    }
+
+    #[test]
+    fn prefix_cache_preserves_reverse_attached_checkpoints_and_guards_oversized_entries() {
+        let cfg = PrefixCacheConfig {
+            page_size: 4,
+            gdn_chunk: 1,
+            hot_bytes: 200,
+            admission_session_bytes: 200,
+            admission_total_bytes: 400,
+            ttl_ms: 60_000,
+            salt: "qwen4-test".to_string(),
+            cold_dir: None,
+            cold_disk_quota: None,
+        };
+        let mut cache = Qwen4PrefixCache::<FakeSnapshot>::open(
+            &cfg,
+            "qwen4_moe/2",
+            "weights-test",
+            "layout-test",
+            None,
+        )
+        .unwrap();
+
+        // Insert deeper continuation (8 tokens, 120 bytes).
+        let deep_tokens: Vec<u32> = (1..=8).collect();
+        assert!(cache.insert(
+            deep_tokens.clone(),
+            Arc::new(FakeSnapshot {
+                seq_len: 8,
+                payload_len: 120,
+                tag: 0x22,
+            })
+        ));
+
+        // Non-destructive oversized-entry guard: 250 bytes > 200 byte hot budget
+        // must fail WITHOUT evicting `deep_tokens`!
+        let oversized_tokens: Vec<u32> = (100..108).collect();
+        assert!(!cache.insert(
+            oversized_tokens,
+            Arc::new(FakeSnapshot {
+                seq_len: 8,
+                payload_len: 250,
+                tag: 0xFF,
+            })
+        ));
+        let (matched_len, hit) = cache
+            .match_longest(&[1, 2, 3, 4, 5, 6, 7, 8, 9])
+            .expect("oversized insert must not evict existing entries");
+        assert_eq!(matched_len, 8);
+        assert_eq!(hit.tag, 0x22);
+
+        // Reverse-attached shallower prefix (4 tokens, 120 bytes): cannot fit
+        // alongside the 120-byte deeper continuation under 200-byte budget, so
+        // it must NOT evict the deeper continuation!
+        let shallow_tokens: Vec<u32> = (1..=4).collect();
+        assert!(!cache.insert(
+            shallow_tokens,
+            Arc::new(FakeSnapshot {
+                seq_len: 4,
+                payload_len: 120,
+                tag: 0x11,
+            })
+        ));
+        let (matched_len2, hit2) = cache
+            .match_longest(&[1, 2, 3, 4, 5, 6, 7, 8, 9])
+            .expect("reverse-attached shallow prefix must preserve deeper checkpoint");
+        assert_eq!(matched_len2, 8);
+        assert_eq!(hit2.tag, 0x22);
+    }
+
+    #[test]
+    fn plan_qwen4_checkpoint_depths_emits_periodic_and_stable_tail_checkpoints() {
+        let im_end = 248_046u32;
+
+        // Single-turn prompt where `<|im_end|>` sits before the final aligned depth:
+        // must emit a stable-tail depth strictly before `<|im_end|>`, while omitting
+        // the redundant `aligned` split in the assistant header.
+        let mut prompt = vec![42u32; 2056];
+        prompt[2047] = im_end; // 9 chat-template closing tokens after user content
+        let depths = plan_qwen4_checkpoint_depths(&prompt, &[im_end], 0, 32);
+        assert_eq!(depths, vec![2016, 2055]);
+
+        // When `<|im_end|>` sits after `aligned` (e.g. idx = 2051 > 2048), `aligned`
+        // itself is already strictly before `<|im_end|>` so no extra tail split is added.
+        let mut prompt2 = vec![42u32; 2060];
+        prompt2[2051] = im_end;
+        let depths2 = plan_qwen4_checkpoint_depths(&prompt2, &[im_end], 0, 32);
+        assert_eq!(depths2, vec![2048, 2059]);
+
+        // Multi-chunk prompt (> 2048 tokens) emits periodic 2048-stride checkpoints
+        // plus a stable-tail checkpoint strictly before `<|im_end|>`.
+        let mut prompt3 = vec![42u32; 6184];
+        prompt3[6175] = im_end;
+        let depths3 = plan_qwen4_checkpoint_depths(&prompt3, &[im_end], 0, 32);
+        assert_eq!(depths3, vec![2048, 4096, 6144, 6183]);
+
+        // Short resumed multi-turn continuation (<= 2048 new tokens) skips synthetic stride.
+        let resumed = plan_qwen4_checkpoint_depths(&prompt3, &[im_end], 4500, 32);
+        assert_eq!(resumed, vec![6144, 6183]);
+
+        // Very long prompt widens periodic stride evenly and caps intermediate checkpoints
+        // so snapshot memory stays bounded without clustering at the tail.
+        let mut long_prompt = vec![7u32; 65_600];
+        long_prompt[65_590] = im_end;
+        let long_depths = plan_qwen4_checkpoint_depths(&long_prompt, &[im_end], 0, 32);
+        assert_eq!(
+            long_depths,
+            vec![10_240, 20_480, 30_720, 40_960, 51_200, 61_440, 65_568, 65_599]
+        );
+    }
+
+    #[test]
+    fn plan_qwen4_checkpoint_depths_skips_short_prompts_while_preserving_cached_suite_hits() {
+        let im_end = 248_046u32;
+        let page_size = 32usize;
+
+        // 1. Short prompts (`<= 4 * page_size = 128` tokens, including 35-token c=2/c=4
+        //    concurrent prompts) emit ZERO checkpoints so prefill runs in a single pass
+        //    without synchronous ~64 MiB GPU->CPU snapshot stalls or hot-cache churn.
+        for short_len in [1usize, 2, 32, 35, 64, 96, 128] {
+            let mut short_prompt = vec![19u32; short_len];
+            if short_len > 9 {
+                short_prompt[short_len - 9] = im_end;
+            }
+            let depths = plan_qwen4_checkpoint_depths(&short_prompt, &[im_end], 0, page_size);
+            assert!(
+                depths.is_empty(),
+                "short prompt len={short_len} must emit zero checkpoints, got {depths:?}"
+            );
+        }
+
+        // 2. Just above the 4-page threshold (`129` tokens -> `max_depth = 128 >= 128`),
+        //    checkpoint planning activates cleanly.
+        let threshold_prompt = vec![19u32; 129];
+        assert_eq!(
+            plan_qwen4_checkpoint_depths(&threshold_prompt, &[im_end], 0, page_size),
+            vec![128]
+        );
+
+        // 3. Single-turn `~3,311`-token cached-suite prompt (`tools/bench/run.py --suites cached`)
+        //    where `<|im_end|>` sits 9 tokens from the end (`idx = 3302`) hits the page-aligned
+        //    prefix checkpoint cleanly when a follow-up suffix is appended before `<|im_end|>`.
+        let cfg = PrefixCacheConfig {
+            page_size,
+            gdn_chunk: 1,
+            hot_bytes: 16 * 1024,
+            admission_session_bytes: 4 * 1024,
+            admission_total_bytes: 16 * 1024,
+            ttl_ms: 60_000,
+            salt: "qwen4-3311-cached".to_string(),
+            cold_dir: None,
+            cold_disk_quota: None,
+        };
+        let mut cache = Qwen4PrefixCache::<FakeSnapshot>::open(
+            &cfg,
+            "qwen4_moe/40",
+            "weights-3311",
+            "layout-3311",
+            None,
+        )
+        .unwrap();
+
+        let mut prime_3311: Vec<u32> = (1..=3302).collect();
+        prime_3311.push(im_end);
+        prime_3311.extend_from_slice(&[9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008]);
+        assert_eq!(prime_3311.len(), 3311);
+
+        let depths_3311 = plan_qwen4_checkpoint_depths(&prime_3311, &[im_end], 0, page_size);
+        for (idx, &d) in depths_3311.iter().enumerate() {
+            assert!(cache.insert(
+                prime_3311[..d].to_vec(),
+                Arc::new(FakeSnapshot {
+                    seq_len: d,
+                    payload_len: 512,
+                    tag: idx as u8,
+                })
+            ));
+        }
+
+        let mut followup_3311: Vec<u32> = (1..=3302).collect();
+        followup_3311.extend_from_slice(&[7101, 7102, 7103, 7104, 7105, 7106, 7107, 7108]);
+        followup_3311.push(im_end);
+        followup_3311.extend_from_slice(&[9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008]);
+
+        let (matched_3311, _) = cache
+            .match_longest(&followup_3311)
+            .expect("3311-token tail-appended prompt must hit page-aligned checkpoint");
+        assert_eq!(matched_3311, 3296);
+    }
+
+    #[test]
+    fn prefix_cache_tail_appended_single_turn_prompt_hits_prior_checkpoint() {
+        let im_end = 248_046u32;
+        let page_size = 32usize;
+        let cfg = PrefixCacheConfig {
+            page_size,
+            gdn_chunk: 1,
+            hot_bytes: 16 * 1024,
+            admission_session_bytes: 4 * 1024,
+            admission_total_bytes: 16 * 1024,
+            ttl_ms: 60_000,
+            salt: "qwen4-tail-append".to_string(),
+            cold_dir: None,
+            cold_disk_quota: None,
+        };
+        let mut cache = Qwen4PrefixCache::<FakeSnapshot>::open(
+            &cfg,
+            "qwen4_moe/2",
+            "weights-tail",
+            "layout-tail",
+            None,
+        )
+        .unwrap();
+
+        // Prime a single-turn chat prompt whose `<|im_end|>` precedes `aligned` (2048):
+        // user text is `0..2047`, closing chat template suffix is `2047..2056`.
+        let mut prime: Vec<u32> = (1..=2047).collect();
+        prime.push(im_end);
+        prime.extend_from_slice(&[9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008]);
+        assert_eq!(prime.len(), 2056);
+
+        let depths = plan_qwen4_checkpoint_depths(&prime, &[im_end], 0, page_size);
+        for (idx, &d) in depths.iter().enumerate() {
+            assert!(cache.insert(
+                prime[..d].to_vec(),
+                Arc::new(FakeSnapshot {
+                    seq_len: d,
+                    payload_len: 512,
+                    tag: idx as u8,
+                })
+            ));
+        }
+
+        // Follow-up appends 10 tokens inside the user message right before `<|im_end|>`
+        // (matching `tools/bench/run.py --suites cached`).
+        let mut followup: Vec<u32> = (1..=2047).collect();
+        followup.extend_from_slice(&[7001, 7002, 7003, 7004, 7005, 7006, 7007, 7008, 7009, 7010]);
+        followup.push(im_end);
+        followup.extend_from_slice(&[9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008]);
+
+        let (matched_len, _) = cache
+            .match_longest(&followup)
+            .expect("tail-appended single-turn prompt must hit stable-tail checkpoint");
+        assert_eq!(matched_len, 2016);
+
+        // Multi-turn continuation extending the full prime prompt still hits `max_depth` (2055).
+        let mut multiturn = prime.clone();
+        multiturn.extend_from_slice(&[8001, 8002, 8003, 8004]);
+        let (mt_matched, _) = cache
+            .match_longest(&multiturn)
+            .expect("multi-turn continuation must still hit max_depth checkpoint");
+        assert_eq!(mt_matched, 2055);
+    }
+
+    #[test]
+    fn prefix_cache_cold_tier_roundtrips_and_fails_open_on_corrupt_payload() {
+        let cold_dir = temp_dir("cold_unit");
+        let page_size = 16usize;
+        let min_tokens = cache::cold::MIN_RESTORE_TOKENS.max(page_size);
+        let depth = min_tokens.div_ceil(page_size) * page_size;
+        let prefix: Vec<u32> = (10..(10 + depth as u32)).collect();
+        let mut query = prefix.clone();
+        query.push(999);
+
+        let cfg = PrefixCacheConfig {
+            page_size,
+            gdn_chunk: 1,
+            hot_bytes: 1024 * 1024,
+            ttl_ms: 60_000,
+            admission_session_bytes: 1024 * 1024,
+            admission_total_bytes: 2 * 1024 * 1024,
+            salt: "qwen4-cold-unit".to_string(),
+            cold_dir: Some(cold_dir.clone()),
+            cold_disk_quota: Some(16 * 1024 * 1024),
+        };
+
+        {
+            let mut writer = Qwen4PrefixCache::<FakeSnapshot>::open(
+                &cfg,
+                "qwen4_moe/2",
+                "weights-cold",
+                "layout-cold",
+                None,
+            )
+            .unwrap();
+            assert!(writer.insert(
+                prefix.clone(),
+                Arc::new(FakeSnapshot {
+                    seq_len: depth,
+                    payload_len: 256,
+                    tag: 0x7A,
+                })
+            ));
+            // Drop flushes pending cold writes to SSD.
+        }
+
+        // Reopen fresh instance (empty hot RAM) and restore from SSD cold tier.
+        let mut reader = Qwen4PrefixCache::<FakeSnapshot>::open(
+            &cfg,
+            "qwen4_moe/2",
+            "weights-cold",
+            "layout-cold",
+            None,
+        )
+        .unwrap();
+        let (matched, snap) = reader
+            .match_longest(&query)
+            .expect("must adopt persisted Qwen4 snapshot from SSD cold tier");
+        assert_eq!(matched, depth);
+        assert_eq!(snap.tag, 0x7A);
+        drop(reader);
+
+        // Negative control: corrupt every file in cold_dir and verify fail-open (None, no panic).
+        fn corrupt_files(dir: &Path) {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        corrupt_files(&path);
+                    } else if let Ok(mut data) = std::fs::read(&path) {
+                        for b in &mut data {
+                            *b ^= 0xFF;
+                        }
+                        let _ = std::fs::write(&path, data);
+                    }
+                }
+            }
+        }
+        corrupt_files(&cold_dir);
+        let mut reader_corrupt = Qwen4PrefixCache::<FakeSnapshot>::open(
+            &cfg,
+            "qwen4_moe/2",
+            "weights-cold",
+            "layout-cold",
+            None,
+        )
+        .unwrap();
+        assert!(reader_corrupt.match_longest(&query).is_none());
+
+        let _ = std::fs::remove_dir_all(&cold_dir);
+    }
+
+    #[test]
+    fn text_streamer_handles_stop_strings_and_multibyte_utf8() {
+        let mut streamer = Qwen4TextStreamer::new(vec!["STOP!".to_string()]);
+        // Split a 3-byte UTF-8 char '中' (E4 B8 AD) + partial stop string across pushes.
+        match streamer.push_bytes(&[0xE4, 0xB8]) {
+            StreamPushOutcome::Continue(None) => {}
+            _ => panic!("incomplete UTF-8 must be buffered"),
+        }
+        match streamer.push_bytes(&[0xAD, b' ', b'S', b'T']) {
+            StreamPushOutcome::Continue(Some(s)) => assert_eq!(s, "中 "),
+            _ => panic!("expected UTF-8 prefix while holding stop prefix"),
+        }
+        match streamer.push_bytes(b"OP! trailing") {
+            StreamPushOutcome::Stopped { emit, matched } => {
+                assert_eq!(emit, None);
+                assert_eq!(matched, "STOP!");
+            }
+            _ => panic!("expected stop match"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // End-to-end Metal GPU integration tests (synthetic 2-layer Qwen4 model)
+    // -----------------------------------------------------------------------
+    #[cfg(feature = "device-tests")]
+    mod gpu_integration {
+        use super::*;
+        use crate::{Engine, EngineConfig, StreamEvent};
+        use metal::kv_pool::KvFormat;
+        use metal::nn::ActivationFormat;
+        use qwen4::weights::f32_to_bf16_rne;
+
+        struct TensorBuilder {
+            entries: Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
+        }
+
+        impl TensorBuilder {
+            fn new() -> Self {
+                Self {
+                    entries: Vec::new(),
+                }
+            }
+
+            fn bf16(&mut self, name: impl Into<String>, shape: Vec<usize>, vals: &[f32]) {
+                let mut bytes = Vec::with_capacity(vals.len() * 2);
+                for &v in vals {
+                    bytes.extend_from_slice(&f32_to_bf16_rne(v).to_le_bytes());
+                }
+                self.entries.push((name.into(), "BF16", shape, bytes));
+            }
+
+            fn f32(&mut self, name: impl Into<String>, shape: Vec<usize>, vals: &[f32]) {
+                let mut bytes = Vec::with_capacity(vals.len() * 4);
+                for &v in vals {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                self.entries.push((name.into(), "F32", shape, bytes));
+            }
+
+            fn write(self, path: &Path) {
+                let mut header = serde_json::Map::new();
+                let mut payload = Vec::new();
+                for (name, dtype, shape, bytes) in self.entries {
+                    while !payload.len().is_multiple_of(16) {
+                        payload.push(0);
+                    }
+                    let start = payload.len();
+                    payload.extend_from_slice(&bytes);
+                    let end = payload.len();
+                    header.insert(
+                        name,
+                        json!({
+                            "dtype": dtype,
+                            "shape": shape,
+                            "data_offsets": [start, end],
+                        }),
+                    );
+                }
+                let mut header_bytes = serde_json::to_vec(&JsonValue::Object(header)).unwrap();
+                while !(8 + header_bytes.len()).is_multiple_of(64) {
+                    header_bytes.push(b' ');
+                }
+                let mut file_bytes = Vec::with_capacity(8 + header_bytes.len() + payload.len());
+                file_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+                file_bytes.extend_from_slice(&header_bytes);
+                file_bytes.extend_from_slice(&payload);
+                std::fs::write(path, file_bytes).unwrap();
+            }
+        }
+
+        fn det_vals(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+            let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
+            (0..len)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let bits = ((state >> 33) as u32) as f32 / (u32::MAX as f32 / 2.0) - 1.0;
+                    bits * scale
+                })
+                .collect()
+        }
+
+        /// Build a tiny valid 2-layer synthetic `qwen4_moe` checkpoint
+        /// (`1 GDN + 1 QSA`, Layer 1 PLE, `hidden_size = 64`, `vocab_size = 64`,
+        /// `hc_count = 4`, `num_experts = 4`, `top_k = 2`) with a byte-level
+        /// `tokenizer.json` carrying `<|im_start|>`, `<|im_end|>`, `<think>`,
+        /// `</think>`, and `<|endoftext|>`.
+        fn build_synthetic_qwen4_checkpoint(tag: &str) -> PathBuf {
+            build_synthetic_qwen4_checkpoint_with_hidden(tag, 64)
+        }
+
+        fn build_synthetic_qwen4_checkpoint_with_hidden(tag: &str, h: usize) -> PathBuf {
+            let dir = temp_dir(tag);
+            let hc_count = 4usize;
+            let hc_hidden = hc_count * h;
+            let hc_lowrank = 16usize;
+            let vocab = 128usize;
+            let num_experts = 4usize;
+            let moe_inter = (h / 2).max(32);
+            let shared_inter = (h / 2).max(32);
+            let ple_dim = 16usize;
+            let ple_kernel = 3usize;
+            let ple_vocab = 64usize;
+            let gdn_kh = 2usize;
+            let gdn_vh = 2usize;
+            let gdn_kd = 32usize;
+            let gdn_vd = 32usize;
+            let gdn_conv_k = 4usize;
+            let qsa_hd = 32usize;
+            let qsa_qh = (h / qsa_hd).max(2);
+            let qsa_kvh = 1usize;
+            let idx_heads = 2usize;
+            let idx_hd = 16usize;
+
+            let mut text_cfg = serde_json::Map::new();
+            text_cfg.insert("model_type".into(), json!("qwen4_moe_text"));
+            text_cfg.insert("hidden_size".into(), json!(h));
+            text_cfg.insert("num_hidden_layers".into(), json!(2));
+            text_cfg.insert("num_attention_heads".into(), json!(qsa_qh));
+            text_cfg.insert("num_key_value_heads".into(), json!(qsa_kvh));
+            text_cfg.insert("head_dim".into(), json!(qsa_hd));
+            text_cfg.insert("vocab_size".into(), json!(vocab));
+            text_cfg.insert("max_position_embeddings".into(), json!(4096));
+            text_cfg.insert("rms_norm_eps".into(), json!(1e-6));
+            text_cfg.insert("full_attention_interval".into(), json!(2));
+            text_cfg.insert(
+                "layer_types".into(),
+                json!(["linear_attention", "full_attention"]),
+            );
+            text_cfg.insert("linear_num_key_heads".into(), json!(gdn_kh));
+            text_cfg.insert("linear_num_value_heads".into(), json!(gdn_vh));
+            text_cfg.insert("linear_key_head_dim".into(), json!(gdn_kd));
+            text_cfg.insert("linear_value_head_dim".into(), json!(gdn_vd));
+            text_cfg.insert("linear_conv_kernel_dim".into(), json!(gdn_conv_k));
+            text_cfg.insert("indexer_num_heads".into(), json!(idx_heads));
+            text_cfg.insert("indexer_kv_heads".into(), json!(1));
+            text_cfg.insert("indexer_head_dim".into(), json!(idx_hd));
+            text_cfg.insert("indexer_budget".into(), json!(16));
+            text_cfg.insert("indexer_compress_ratio".into(), json!(4));
+            text_cfg.insert("num_experts".into(), json!(num_experts));
+            text_cfg.insert("num_experts_per_tok".into(), json!(2));
+            text_cfg.insert("moe_intermediate_size".into(), json!(moe_inter));
+            text_cfg.insert(
+                "shared_expert_intermediate_size".into(),
+                json!(shared_inter),
+            );
+            text_cfg.insert("norm_topk_prob".into(), json!(true));
+            text_cfg.insert("hc_count".into(), json!(hc_count));
+            text_cfg.insert("hc_lowrank".into(), json!(hc_lowrank));
+            text_cfg.insert("ple_layer_ids".into(), json!([1]));
+            text_cfg.insert("ple_embed_dim".into(), json!(ple_dim));
+            text_cfg.insert("ple_conv_kernel_size".into(), json!(ple_kernel));
+            text_cfg.insert("ngram_size".into(), json!(2));
+            text_cfg.insert("heads_per_ngram".into(), json!(1));
+            text_cfg.insert("ngram_vocab_size_base".into(), json!(ple_vocab));
+            text_cfg.insert("make_ngram_vocab_size_divisible_by".into(), json!(16));
+            text_cfg.insert("split_ngram_parts".into(), json!(1));
+            text_cfg.insert("seed".into(), json!(42));
+            text_cfg.insert("output_gate_type".into(), json!("sigmoid"));
+            text_cfg.insert("hidden_act".into(), json!("silu"));
+            text_cfg.insert("tie_word_embeddings".into(), json!(false));
+            text_cfg.insert("attention_bias".into(), json!(false));
+            text_cfg.insert("eos_token_id".into(), json!([120, 121]));
+            text_cfg.insert(
+                "rope_parameters".into(),
+                json!({
+                    "rope_theta": 10000.0,
+                    "partial_rotary_factor": 0.5,
+                    "mrope_section": [4, 2, 2],
+                    "mrope_interleaved": true
+                }),
+            );
+            let config = json!({
+                "model_type": "qwen4_moe",
+                "architectures": ["Qwen4MoeForConditionalGeneration"],
+                "eos_token_id": [120, 121],
+                "text_config": JsonValue::Object(text_cfg),
+            });
+            std::fs::write(
+                dir.join("config.json"),
+                serde_json::to_string_pretty(&config).unwrap(),
+            )
+            .unwrap();
+            let parsed_cfg = Qwen4Config::from_dir(&dir).unwrap();
+            let ple_hash_spec = qwen4::ple::PleHashSpec::from_config(&parsed_cfg.text, 0).unwrap();
+
+            // Complete ASCII BPE tokenizer.json (all printable ASCII 0x20..=0x7E + '\n' + '\t' + specials).
+            let mut vocab_map = serde_json::Map::new();
+            for b in 0x20u8..=0x7Eu8 {
+                let id = (b - 0x20) as usize; // 0..95
+                let tok = if b == b' ' {
+                    "\u{0120}".to_string()
+                } else {
+                    (b as char).to_string()
+                };
+                vocab_map.insert(tok, json!(id));
+            }
+            vocab_map.insert("\u{010A}".to_string(), json!(95)); // '\n'
+            vocab_map.insert("\u{0109}".to_string(), json!(96)); // '\t'
+            vocab_map.insert("<|endoftext|>".to_string(), json!(120));
+            vocab_map.insert("<|im_end|>".to_string(), json!(121));
+            vocab_map.insert("<|im_start|>".to_string(), json!(122));
+            vocab_map.insert("<think>".to_string(), json!(123));
+            vocab_map.insert("</think>".to_string(), json!(124));
+
+            let tokenizer_json = json!({
+                "version": "1.0",
+                "added_tokens": [
+                    {"id": 120, "content": "<|endoftext|>", "special": true},
+                    {"id": 121, "content": "<|im_end|>", "special": true},
+                    {"id": 122, "content": "<|im_start|>", "special": true},
+                    {"id": 123, "content": "<think>", "special": true},
+                    {"id": 124, "content": "</think>", "special": true},
+                ],
+                "model": {
+                    "type": "BPE",
+                    "vocab": vocab_map,
+                    "merges": []
+                }
+            });
+            std::fs::write(
+                dir.join("tokenizer.json"),
+                serde_json::to_string(&tokenizer_json).unwrap(),
+            )
+            .unwrap();
+
+            let mut tb = TensorBuilder::new();
+            let p = "model.language_model";
+            tb.bf16(
+                format!("{p}.embed_tokens.weight"),
+                vec![vocab, h],
+                &det_vals(vocab * h, 1, 0.05),
+            );
+            tb.bf16(
+                "lm_head.weight",
+                vec![vocab, h],
+                &det_vals(vocab * h, 2, 0.05),
+            );
+            // Final HC mixer (MixOnly)
+            tb.bf16(
+                format!("{p}.hyper_connection_mixer.hc_norm.weight"),
+                vec![hc_hidden],
+                &vec![0.0f32; hc_hidden],
+            );
+            tb.bf16(
+                format!("{p}.hyper_connection_mixer.input_mix_weight_down.weight"),
+                vec![hc_lowrank, hc_hidden],
+                &det_vals(hc_lowrank * hc_hidden, 3, 0.04),
+            );
+            tb.bf16(
+                format!("{p}.hyper_connection_mixer.input_mix_weight_up.weight"),
+                vec![hc_hidden, hc_lowrank],
+                &det_vals(hc_hidden * hc_lowrank, 4, 0.04),
+            );
+
+            for layer_idx in 0..2usize {
+                let lp = format!("{p}.layers.{layer_idx}");
+                // Attention HC + MLP HC
+                for (slot, salt) in [
+                    ("attn_hyper_connection", 10u64 + layer_idx as u64 * 100),
+                    ("mlp_hyper_connection", 20u64 + layer_idx as u64 * 100),
+                ] {
+                    tb.bf16(
+                        format!("{lp}.{slot}.hc_norm.weight"),
+                        vec![hc_hidden],
+                        &vec![0.0f32; hc_hidden],
+                    );
+                    tb.bf16(
+                        format!("{lp}.{slot}.input_mix_weight_down.weight"),
+                        vec![hc_lowrank, hc_hidden],
+                        &det_vals(hc_lowrank * hc_hidden, salt + 1, 0.04),
+                    );
+                    tb.bf16(
+                        format!("{lp}.{slot}.input_mix_weight_up.weight"),
+                        vec![hc_hidden, hc_lowrank],
+                        &det_vals(hc_hidden * hc_lowrank, salt + 2, 0.04),
+                    );
+                    tb.bf16(
+                        format!("{lp}.{slot}.block_inject_weight.weight"),
+                        vec![hc_count, hc_hidden],
+                        &det_vals(hc_count * hc_hidden, salt + 3, 0.04),
+                    );
+                }
+
+                tb.bf16(
+                    format!("{lp}.input_layernorm.weight"),
+                    vec![h],
+                    &vec![0.0f32; h],
+                );
+                tb.bf16(
+                    format!("{lp}.post_attention_layernorm.weight"),
+                    vec![h],
+                    &vec![0.0f32; h],
+                );
+
+                if layer_idx == 0 {
+                    // GDN linear attention
+                    let qkv_dim = gdn_kh * gdn_kd * 2 + gdn_vh * gdn_vd;
+                    let val_dim = gdn_vh * gdn_vd;
+                    tb.bf16(
+                        format!("{lp}.linear_attn.in_proj_qkv.weight"),
+                        vec![qkv_dim, h],
+                        &det_vals(qkv_dim * h, 100, 0.04),
+                    );
+                    tb.bf16(
+                        format!("{lp}.linear_attn.in_proj_z.weight"),
+                        vec![val_dim, h],
+                        &det_vals(val_dim * h, 101, 0.04),
+                    );
+                    tb.bf16(
+                        format!("{lp}.linear_attn.in_proj_b.weight"),
+                        vec![gdn_vh, h],
+                        &det_vals(gdn_vh * h, 102, 0.04),
+                    );
+                    tb.bf16(
+                        format!("{lp}.linear_attn.in_proj_a.weight"),
+                        vec![gdn_vh, h],
+                        &det_vals(gdn_vh * h, 103, 0.04),
+                    );
+                    tb.bf16(
+                        format!("{lp}.linear_attn.conv1d.weight"),
+                        vec![qkv_dim, 1, gdn_conv_k],
+                        &det_vals(qkv_dim * gdn_conv_k, 104, 0.04),
+                    );
+                    tb.f32(
+                        format!("{lp}.linear_attn.A_log"),
+                        vec![gdn_vh],
+                        &vec![-1.0f32; gdn_vh],
+                    );
+                    tb.f32(
+                        format!("{lp}.linear_attn.dt_bias"),
+                        vec![gdn_vh],
+                        &vec![0.1f32; gdn_vh],
+                    );
+                    tb.f32(
+                        format!("{lp}.linear_attn.norm.weight"),
+                        vec![gdn_vd],
+                        &vec![1.0f32; gdn_vd],
+                    );
+                    tb.bf16(
+                        format!("{lp}.linear_attn.out_proj.weight"),
+                        vec![h, val_dim],
+                        &det_vals(h * val_dim, 105, 0.04),
+                    );
+                    // Layer-0 PLE (`ple_layer_ids = [1]` -> 0-based layer 0)
+                    tb.bf16(
+                        format!("{lp}.ple.ple_embedding.ngram_embedding.weight"),
+                        vec![ple_hash_spec.padded_vocab_size, ple_hash_spec.ple_head_dim],
+                        &det_vals(
+                            ple_hash_spec.padded_vocab_size * ple_hash_spec.ple_head_dim,
+                            210,
+                            0.05,
+                        ),
+                    );
+                    tb.bf16(
+                        format!("{lp}.ple.key_proj.weight"),
+                        vec![hc_hidden, ple_dim],
+                        &det_vals(hc_hidden * ple_dim, 211, 0.04),
+                    );
+                    tb.bf16(
+                        format!("{lp}.ple.value_proj.weight"),
+                        vec![h, ple_dim],
+                        &det_vals(h * ple_dim, 212, 0.04),
+                    );
+                    tb.bf16(
+                        format!("{lp}.ple.norm_key.weight"),
+                        vec![hc_hidden],
+                        &vec![0.0f32; hc_hidden],
+                    );
+                    tb.bf16(
+                        format!("{lp}.ple.norm_query.weight"),
+                        vec![hc_hidden],
+                        &vec![0.0f32; hc_hidden],
+                    );
+                    tb.bf16(
+                        format!("{lp}.ple.norm_conv.weight"),
+                        vec![hc_hidden],
+                        &vec![0.0f32; hc_hidden],
+                    );
+                    tb.bf16(
+                        format!("{lp}.ple.conv1d.weight"),
+                        vec![hc_hidden, 1, ple_kernel],
+                        &det_vals(hc_hidden * ple_kernel, 213, 0.04),
+                    );
+                } else {
+                    // Layer 1: QSA
+                    let q_dim = qsa_qh * qsa_hd;
+                    let kv_dim = qsa_kvh * qsa_hd;
+                    tb.bf16(
+                        format!("{lp}.self_attn.q_proj.weight"),
+                        vec![q_dim * 2, h],
+                        &det_vals(q_dim * 2 * h, 200, 0.04),
+                    );
+                    tb.bf16(
+                        format!("{lp}.self_attn.k_proj.weight"),
+                        vec![kv_dim, h],
+                        &det_vals(kv_dim * h, 201, 0.04),
+                    );
+                    tb.bf16(
+                        format!("{lp}.self_attn.v_proj.weight"),
+                        vec![kv_dim, h],
+                        &det_vals(kv_dim * h, 202, 0.04),
+                    );
+                    tb.bf16(
+                        format!("{lp}.self_attn.o_proj.weight"),
+                        vec![h, q_dim],
+                        &det_vals(h * q_dim, 203, 0.04),
+                    );
+                    tb.bf16(
+                        format!("{lp}.self_attn.q_norm.weight"),
+                        vec![qsa_hd],
+                        &vec![0.0f32; qsa_hd],
+                    );
+                    tb.bf16(
+                        format!("{lp}.self_attn.k_norm.weight"),
+                        vec![qsa_hd],
+                        &vec![0.0f32; qsa_hd],
+                    );
+                    // QSA Indexer
+                    let idx_out = (parsed_cfg.text.indexer_num_heads
+                        + parsed_cfg.text.indexer_kv_heads)
+                        * parsed_cfg.text.indexer_head_dim;
+                    tb.bf16(
+                        format!("{lp}.self_attn.indexer.index_qk_proj.weight"),
+                        vec![idx_out, h],
+                        &det_vals(idx_out * h, 204, 0.04),
+                    );
+                    tb.bf16(
+                        format!("{lp}.self_attn.indexer.q_layernorm.weight"),
+                        vec![parsed_cfg.text.indexer_head_dim],
+                        &vec![0.0f32; parsed_cfg.text.indexer_head_dim],
+                    );
+                    tb.bf16(
+                        format!("{lp}.self_attn.indexer.k_layernorm.weight"),
+                        vec![parsed_cfg.text.indexer_head_dim],
+                        &vec![0.0f32; parsed_cfg.text.indexer_head_dim],
+                    );
+                }
+
+                // MoE (SwitchMlp + shared expert + shared expert gate)
+                let ms = 300u64 + layer_idx as u64 * 50;
+                tb.bf16(
+                    format!("{lp}.mlp.gate.weight"),
+                    vec![num_experts, h],
+                    &det_vals(num_experts * h, ms + 1, 0.05),
+                );
+                tb.bf16(
+                    format!("{lp}.mlp.switch_mlp.gate_proj.weight"),
+                    vec![num_experts, moe_inter, h],
+                    &det_vals(num_experts * moe_inter * h, ms + 2, 0.04),
+                );
+                tb.bf16(
+                    format!("{lp}.mlp.switch_mlp.up_proj.weight"),
+                    vec![num_experts, moe_inter, h],
+                    &det_vals(num_experts * moe_inter * h, ms + 3, 0.04),
+                );
+                tb.bf16(
+                    format!("{lp}.mlp.switch_mlp.down_proj.weight"),
+                    vec![num_experts, h, moe_inter],
+                    &det_vals(num_experts * h * moe_inter, ms + 4, 0.04),
+                );
+                tb.bf16(
+                    format!("{lp}.mlp.shared_expert.gate_proj.weight"),
+                    vec![shared_inter, h],
+                    &det_vals(shared_inter * h, ms + 5, 0.04),
+                );
+                tb.bf16(
+                    format!("{lp}.mlp.shared_expert.up_proj.weight"),
+                    vec![shared_inter, h],
+                    &det_vals(shared_inter * h, ms + 6, 0.04),
+                );
+                tb.bf16(
+                    format!("{lp}.mlp.shared_expert.down_proj.weight"),
+                    vec![h, shared_inter],
+                    &det_vals(h * shared_inter, ms + 7, 0.04),
+                );
+                tb.bf16(
+                    format!("{lp}.mlp.shared_expert_gate.weight"),
+                    vec![1, h],
+                    &det_vals(h, ms + 8, 0.04),
+                );
+            }
+
+            tb.write(&dir.join("model.safetensors"));
+            dir
+        }
+
+        fn collect_stream(stream: crate::Stream) -> (String, Outcome) {
+            let mut text = String::new();
+            while let Some(ev) = stream.next_event() {
+                match ev {
+                    StreamEvent::Chunk { text: t } => text.push_str(&t),
+                    StreamEvent::Done(outcome) => return (text, outcome),
+                    StreamEvent::Failed(err) => panic!("stream failed unexpectedly: {err}"),
+                }
+            }
+            panic!("stream ended without Done");
+        }
+
+        fn base_engine_config(prefix_cache: Option<PrefixCacheConfig>) -> EngineConfig {
+            EngineConfig {
+                context: 256,
+                queue_capacity: 8,
+                max_concurrency: 4,
+                ignore_model_generation_config: true,
+                overrides: SamplingOverrides {
+                    temperature: Some(0.0),
+                    ..Default::default()
+                },
+                prefix_cache,
+                speculative: None,
+                disable_ane_accelerate: true,
+                kv_format: KvFormat::Bf16,
+                kv_pool_bytes: None,
+                activation_format: ActivationFormat::Bf16,
+                gpu_keepalive: false,
+            }
+        }
+
+        #[test]
+        fn qwen4_resident_concurrent_c2_batched_decode_and_prefix_cache_reuse() {
+            let dir = build_synthetic_qwen4_checkpoint("c2_batch");
+            let pcfg = PrefixCacheConfig {
+                page_size: 8,
+                gdn_chunk: 1,
+                hot_bytes: 32 * 1024 * 1024,
+                ttl_ms: 60_000,
+                admission_session_bytes: 32 * 1024 * 1024,
+                admission_total_bytes: 64 * 1024 * 1024,
+                salt: "qwen4-c2".to_string(),
+                cold_dir: None,
+                cold_disk_quota: None,
+            };
+            let engine = Engine::open(&dir, base_engine_config(Some(pcfg)))
+                .expect("Engine opens Qwen4 synthetic checkpoint");
+            assert_eq!(engine.info().num_hidden_layers, 2);
+            assert_eq!(engine.info().full_attention_layers, 1);
+
+            let shared_prefix = "abcdefghijklmnopqrstuvwxyz0123456789 ";
+            let mut req_a = GenerationRequest::from_prompt(format!("{shared_prefix}alpha"));
+            req_a.max_tokens = Some(6);
+            req_a.ignore_eos = true;
+            let mut req_b = GenerationRequest::from_prompt(format!("{shared_prefix}bravo"));
+            req_b.max_tokens = Some(6);
+            req_b.ignore_eos = true;
+
+            // Submit both concurrently to exercise c=2 batched decode.
+            let s_a = engine.submit(req_a.clone()).unwrap();
+            let s_b = engine.submit(req_b.clone()).unwrap();
+            let (out_a1, res_a1) = collect_stream(s_a);
+            let (out_b1, res_b1) = collect_stream(s_b);
+            assert_eq!(res_a1.generated_tokens, 6);
+            assert_eq!(res_b1.generated_tokens, 6);
+
+            // Second run with the same prompt must hit the hot prefix cache and
+            // match greedy output bit-for-bit.
+            let s_a2 = engine.submit(req_a).unwrap();
+            let (out_a2, res_a2) = collect_stream(s_a2);
+            assert!(
+                res_a2.cached_tokens > 0,
+                "expected prefix cache reuse on repeat prompt, got cached_tokens=0"
+            );
+            assert_eq!(out_a2, out_a1);
+            assert!(!out_b1.is_empty());
+
+            // Short prompt (`<= 4 * page_size = 32` tokens) skips checkpoint capture completely.
+            let mut req_short = GenerationRequest::from_prompt("short c2 probe");
+            req_short.max_tokens = Some(4);
+            req_short.ignore_eos = true;
+            let (_out_short, res_short) = collect_stream(engine.submit(req_short).unwrap());
+            assert_eq!(res_short.cache_creation_tokens, 0);
+
+            engine.shutdown();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn qwen4_resident_cold_tier_roundtrip_across_restart() {
+            let dir = build_synthetic_qwen4_checkpoint("cold_e2e");
+            let cold_dir = temp_dir("cold_e2e_store");
+
+            let page_size = 16usize;
+            let min_tokens = cache::cold::MIN_RESTORE_TOKENS.max(page_size);
+            let prompt_body: String = (0..(min_tokens + 20))
+                .map(|i| (b'a' + (i % 26) as u8) as char)
+                .collect();
+
+            let pcfg = PrefixCacheConfig {
+                page_size,
+                gdn_chunk: 1,
+                hot_bytes: 32 * 1024 * 1024,
+                ttl_ms: 60_000,
+                admission_session_bytes: 32 * 1024 * 1024,
+                admission_total_bytes: 64 * 1024 * 1024,
+                salt: "qwen4-cold-e2e".to_string(),
+                cold_dir: None,
+                cold_disk_quota: None,
+            };
+            let cold_cfg = ColdCacheConfig {
+                root: cold_dir.clone(),
+                disk_quota: 64 * 1024 * 1024,
+            };
+
+            let mut req = GenerationRequest::from_prompt(prompt_body);
+            req.max_tokens = Some(4);
+            req.ignore_eos = true;
+
+            let mut cfg_1 = base_engine_config(Some(pcfg.clone()));
+            cfg_1.context = 2560;
+            // Instance #1 populates SSD cold tier and flushes on shutdown.
+            let out_1 = {
+                let eng1 = Engine::open_with_cold(&dir, cfg_1.clone(), Some(cold_cfg.clone()))
+                    .expect("open Qwen4 engine #1 with cold tier");
+                let stream = eng1.submit(req.clone()).unwrap();
+                let (text, outcome) = collect_stream(stream);
+                assert_eq!(outcome.cached_tokens, 0);
+                assert_eq!(outcome.generated_tokens, 4);
+                eng1.shutdown();
+                text
+            };
+
+            // Instance #2 starts with empty hot RAM and restores from SSD cold tier.
+            let eng2 = Engine::open_with_cold(&dir, cfg_1, Some(cold_cfg))
+                .expect("open Qwen4 engine #2 with cold tier");
+            let stream2 = eng2.submit(req).unwrap();
+            let (out_2, outcome2) = collect_stream(stream2);
+            assert!(
+                outcome2.cached_tokens >= min_tokens,
+                "expected SSD cold-tier restore >= {min_tokens} tokens, got {}",
+                outcome2.cached_tokens
+            );
+            assert_eq!(out_2, out_1);
+            eng2.shutdown();
+
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&cold_dir);
+        }
+
+        #[test]
+        fn qwen4_resident_reasoning_effort_and_stop_tokens() {
+            let dir = build_synthetic_qwen4_checkpoint("effort_stop");
+            let engine = Engine::open(&dir, base_engine_config(None))
+                .expect("open Qwen4 engine for reasoning_effort test");
+
+            // reasoning_effort = "off" renders prompt with closed thinking block.
+            let mut req_off = GenerationRequest::from_user("hello");
+            req_off.reasoning_effort = Some("off".to_string());
+            req_off.max_tokens = Some(4);
+            req_off.ignore_eos = true;
+            let (out_off, outcome_off) = collect_stream(engine.submit(req_off).unwrap());
+            assert_eq!(outcome_off.generated_tokens, 4);
+
+            // reasoning_effort = "high" renders prompt opening thinking block.
+            let mut req_high = GenerationRequest::from_user("hello");
+            req_high.reasoning_effort = Some("high".to_string());
+            req_high.max_tokens = Some(4);
+            req_high.ignore_eos = true;
+            let (out_high, outcome_high) = collect_stream(engine.submit(req_high).unwrap());
+            assert_eq!(outcome_high.generated_tokens, 4);
+
+            // reasoning_effort = "xhigh" adds one extra character in the system directive
+            // compared to "high", verifying effort flows through to the rendered template.
+            let mut req_xhigh = GenerationRequest::from_user("hello");
+            req_xhigh.reasoning_effort = Some("xhigh".to_string());
+            req_xhigh.max_tokens = Some(4);
+            req_xhigh.ignore_eos = true;
+            let (_out_xhigh, outcome_xhigh) = collect_stream(engine.submit(req_xhigh).unwrap());
+            assert_eq!(outcome_xhigh.generated_tokens, 4);
+            assert_eq!(
+                outcome_xhigh.prompt_tokens,
+                outcome_high.prompt_tokens + 1,
+                "xhigh vs high reasoning_effort must change rendered Qwen4 prompt"
+            );
+
+            // Verify exact rendered token endings for off (<think></think>) vs high (<think>).
+            let tok = Qwen4Tokenizer::open_dir(&dir).unwrap();
+            let tpl = Qwen4ChatTemplate::default_template();
+            let cfg = Qwen4Config::from_dir(&dir).unwrap();
+            let mut probe_off = GenerationRequest::from_user("hello");
+            probe_off.reasoning_effort = Some("off".to_string());
+            let mut probe_high = GenerationRequest::from_user("hello");
+            probe_high.reasoning_effort = Some("high".to_string());
+            let rendered_off = render_qwen4_prompt(&tok, &tpl, None, &cfg, &probe_off).unwrap();
+            let rendered_high = render_qwen4_prompt(&tok, &tpl, None, &cfg, &probe_high).unwrap();
+            let think_open_id = tok.id_of(TOK_THINK_OPEN).unwrap();
+            let think_close_id = tok.id_of(TOK_THINK_CLOSE).unwrap();
+            assert_eq!(
+                &rendered_off.tokens[rendered_off.tokens.len() - 2..],
+                &[think_open_id, think_close_id]
+            );
+            assert_eq!(rendered_high.tokens.last().copied(), Some(think_open_id));
+            assert_ne!(rendered_off.tokens, rendered_high.tokens);
+            let _ = out_high;
+
+            // Custom stop string truncates output cleanly on match.
+            if let Some(first_char) = out_off.chars().next() {
+                let mut req_stop = GenerationRequest::from_user("hello");
+                req_stop.reasoning_effort = Some("off".to_string());
+                req_stop.max_tokens = Some(4);
+                req_stop.ignore_eos = true;
+                req_stop.stop = Some(vec![first_char.to_string()]);
+                let (stopped_text, stopped_outcome) =
+                    collect_stream(engine.submit(req_stop).unwrap());
+                assert_eq!(stopped_outcome.finish_reason, FinishReason::StopString);
+                assert_eq!(
+                    stopped_outcome.stop_string.as_deref(),
+                    Some(first_char.to_string().as_str())
+                );
+                assert!(stopped_text.is_empty());
+            }
+
+            // Conflicting enable_thinking=false + reasoning_effort=high fails cleanly.
+            let mut req_bad = GenerationRequest::from_user("hello");
+            req_bad.enable_thinking = Some(false);
+            req_bad.reasoning_effort = Some("high".to_string());
+            let stream_bad = engine.submit(req_bad).unwrap();
+            let ev = stream_bad.next_event().unwrap();
+            assert!(matches!(ev, StreamEvent::Failed(_)));
+
+            engine.shutdown();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Write a synthetic BF16 `DFlash2DraftModel` checkpoint matching the
+        /// `RadixArk/Qwen4-35B-A3B-Dflash2` schema (`is_causal: true`,
+        /// `num_target_layers: null`, `8:1` GQA with `head_dim = 128`,
+        /// `block_size = 8`, `conv_kernel_size = 2`, `conv_group_size = 16`).
+        fn write_synthetic_qwen4_dflash2_drafter(
+            dir: &Path,
+            h: usize,
+            vocab: usize,
+            target_layer_ids: &[usize],
+            seed_bias: u64,
+        ) {
+            std::fs::create_dir_all(dir).unwrap();
+            let num_layers = 2usize;
+            let inter = 256usize;
+            let q_heads = 8usize;
+            let kv_heads = 1usize;
+            let head_dim = 128usize;
+            let q_dim = q_heads * head_dim;
+            let kv_dim = kv_heads * head_dim;
+            let conv_kernel_size = 2usize;
+            let conv_group_size = 16usize;
+            let conv_proj_out = 2 * conv_kernel_size * (h / conv_group_size);
+            let selector_rank = 64usize;
+            let selector_top_k = 8usize;
+            let fc_in = target_layer_ids.len() * h;
+
+            let cfg = json!({
+                "architectures": ["DFlash2DraftModel"],
+                "model_type": "qwen3",
+                "torch_dtype": "bfloat16",
+                "dtype": "bfloat16",
+                "hidden_size": h,
+                "intermediate_size": inter,
+                "num_hidden_layers": num_layers,
+                "num_target_layers": null,
+                "vocab_size": vocab,
+                "draft_vocab_size": vocab,
+                "num_attention_heads": q_heads,
+                "num_key_value_heads": kv_heads,
+                "head_dim": head_dim,
+                "sliding_window": 256,
+                "is_causal": true,
+                "has_embed_tokens": false,
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 10000000.0,
+                "rope_parameters": {
+                    "rope_theta": 10000000.0,
+                    "rope_type": "default"
+                },
+                "dflash_config": {
+                    "block_size": 8,
+                    "target_layer_ids": target_layer_ids,
+                    "num_target_layers": null,
+                    "mask_token_id": 125,
+                    "mask_token": "<|MASK|>",
+                    "attention_mode": "gqa",
+                    "conv_kernel_size": conv_kernel_size,
+                    "conv_group_size": conv_group_size,
+                    "selector_rank": selector_rank,
+                    "selector_top_k": selector_top_k,
+                    "output_multiplier": 1.0,
+                    "attention_sink_bias": false
+                }
+            });
+            std::fs::write(
+                dir.join("config.json"),
+                serde_json::to_string_pretty(&cfg).unwrap(),
+            )
+            .unwrap();
+
+            let mut tb = TensorBuilder::new();
+            tb.bf16(
+                "fc.weight",
+                vec![h, fc_in],
+                &det_vals(h * fc_in, seed_bias + 1, 0.05),
+            );
+            tb.bf16("hidden_norm.weight", vec![h], &vec![1.0f32; h]);
+            tb.bf16("norm.weight", vec![h], &vec![1.0f32; h]);
+            tb.bf16(
+                "candidate_selector.hidden_projection.weight",
+                vec![selector_rank, h],
+                &det_vals(selector_rank * h, seed_bias + 2, 0.05),
+            );
+            tb.bf16(
+                "candidate_selector.predecessor_codebook",
+                vec![vocab, selector_rank],
+                &det_vals(vocab * selector_rank, seed_bias + 3, 0.05),
+            );
+            tb.bf16(
+                "candidate_selector.successor_codebook",
+                vec![vocab, selector_rank],
+                &det_vals(vocab * selector_rank, seed_bias + 4, 0.05),
+            );
+
+            for l in 0..num_layers {
+                let lp = format!("layers.{l}");
+                let ls = seed_bias + 50 + l as u64 * 30;
+                tb.bf16(
+                    format!("{lp}.input_layernorm.weight"),
+                    vec![h],
+                    &vec![1.0f32; h],
+                );
+                tb.bf16(
+                    format!("{lp}.post_attention_layernorm.weight"),
+                    vec![h],
+                    &vec![1.0f32; h],
+                );
+                for (conv_name, cs) in [("attention_conv", ls + 1), ("mlp_conv", ls + 5)] {
+                    tb.bf16(
+                        format!("{lp}.{conv_name}.base_kernel"),
+                        vec![2, conv_kernel_size, h],
+                        &det_vals(2 * conv_kernel_size * h, cs, 0.03),
+                    );
+                    tb.bf16(
+                        format!("{lp}.{conv_name}.kernel_projection.weight"),
+                        vec![conv_proj_out, h],
+                        &det_vals(conv_proj_out * h, cs + 1, 0.03),
+                    );
+                }
+                tb.bf16(
+                    format!("{lp}.self_attn.q_proj.weight"),
+                    vec![q_dim, h],
+                    &det_vals(q_dim * h, ls + 10, 0.04),
+                );
+                tb.bf16(
+                    format!("{lp}.self_attn.k_proj.weight"),
+                    vec![kv_dim, h],
+                    &det_vals(kv_dim * h, ls + 11, 0.04),
+                );
+                tb.bf16(
+                    format!("{lp}.self_attn.v_proj.weight"),
+                    vec![kv_dim, h],
+                    &det_vals(kv_dim * h, ls + 12, 0.04),
+                );
+                tb.bf16(
+                    format!("{lp}.self_attn.o_proj.weight"),
+                    vec![h, q_dim],
+                    &det_vals(h * q_dim, ls + 13, 0.04),
+                );
+                tb.bf16(
+                    format!("{lp}.self_attn.q_norm.weight"),
+                    vec![head_dim],
+                    &vec![1.0f32; head_dim],
+                );
+                tb.bf16(
+                    format!("{lp}.self_attn.k_norm.weight"),
+                    vec![head_dim],
+                    &vec![1.0f32; head_dim],
+                );
+                tb.bf16(
+                    format!("{lp}.mlp.gate_proj.weight"),
+                    vec![inter, h],
+                    &det_vals(inter * h, ls + 14, 0.04),
+                );
+                tb.bf16(
+                    format!("{lp}.mlp.up_proj.weight"),
+                    vec![inter, h],
+                    &det_vals(inter * h, ls + 15, 0.04),
+                );
+                tb.bf16(
+                    format!("{lp}.mlp.down_proj.weight"),
+                    vec![h, inter],
+                    &det_vals(h * inter, ls + 16, 0.04),
+                );
+            }
+
+            tb.write(&dir.join("model.safetensors"));
+        }
+
+        fn test_job_pair(request: GenerationRequest) -> (Job, crate::Stream) {
+            let cancel = crate::stream::Cancel::new();
+            let events = Arc::new(crate::stream::EventQueue::new(64, cancel.clone()));
+            let job = Job {
+                request,
+                events: Arc::clone(&events),
+                cancel: cancel.clone(),
+            };
+            (job, crate::Stream::new(events, cancel))
+        }
+
+        #[test]
+        fn qwen4_dflash2_single_lane_lossless_parity_rejection_rollback_and_bundled_discovery() {
+            let dir = build_synthetic_qwen4_checkpoint_with_hidden("dflash2_1x", 128);
+            let draft_dir = temp_dir("dflash2_1x_draft");
+            write_synthetic_qwen4_dflash2_drafter(&draft_dir, 128, 128, &[0, 1], 900);
+
+            let base_cfg = base_engine_config(None);
+            let mut spec_cfg = base_cfg.clone();
+            spec_cfg.speculative = Some(SpeculativeConfig::new(&draft_dir));
+
+            let prompts = [
+                "alpha beta gamma delta epsilon 0123456789",
+                "qwen4 hybrid gdn qsa ple speculative rollback check",
+                "repeat pattern token stream abcdefghijklmnop abcdefghijklmnop",
+            ];
+
+            let mut baseline_outputs = Vec::new();
+            {
+                let base_engine = Engine::open(&dir, base_cfg.clone()).unwrap();
+                for p in prompts {
+                    let mut req = GenerationRequest::from_prompt(p);
+                    req.max_tokens = Some(18);
+                    req.ignore_eos = true;
+                    baseline_outputs.push(collect_stream(base_engine.submit(req).unwrap()));
+                }
+                base_engine.shutdown();
+            }
+
+            // Direct resident check: verify speculative cycles execute (exercising
+            // rejection + GDN/QSA/PLE rollback) AND match baseline bit-for-bit.
+            {
+                let pressure = Arc::new(crate::memory_guard::MacOsMemoryPressure::default());
+                let mut res = load_qwen4_resident(
+                    &dir,
+                    &spec_cfg,
+                    None,
+                    pressure,
+                    EngineOpenOptions::default(),
+                )
+                .expect("open Qwen4Resident with explicit DFlash2 drafter");
+                assert!(res.speculator.is_some());
+
+                for (p, (want_text, want_out)) in prompts.iter().zip(baseline_outputs.iter()) {
+                    let mut req = GenerationRequest::from_prompt(*p);
+                    req.max_tokens = Some(18);
+                    req.ignore_eos = true;
+                    let (job, stream) = test_job_pair(req);
+                    res.run(job);
+                    let (got_text, got_out) = collect_stream(stream);
+                    assert_eq!(got_out.generated_tokens, want_out.generated_tokens);
+                    assert_eq!(
+                        got_text, *want_text,
+                        "1x DFlash2 greedy output mismatch on {p:?}"
+                    );
+                }
+                assert!(
+                    res.spec_total_cycles > 0,
+                    "expected DFlash2 speculative verify cycles to execute, got 0"
+                );
+            }
+
+            // Bundled `<model>/speculator/` auto-discovery + `--no-speculative` override.
+            let bundled_dir = dir.join("speculator");
+            write_synthetic_qwen4_dflash2_drafter(&bundled_dir, 128, 128, &[0, 1], 900);
+            let mut bundled_cfg = base_cfg;
+            let mut bundled_sc = SpeculativeConfig::new(&bundled_dir);
+            bundled_sc.fail_open = true;
+            bundled_cfg.speculative = Some(bundled_sc);
+            {
+                let res_on = load_qwen4_resident(
+                    &dir,
+                    &bundled_cfg,
+                    None,
+                    Arc::new(crate::memory_guard::MacOsMemoryPressure::default()),
+                    EngineOpenOptions::default(),
+                )
+                .unwrap();
+                assert!(res_on.speculator.is_some(), "bundled speculator/ must load");
+
+                let res_off = load_qwen4_resident(
+                    &dir,
+                    &bundled_cfg,
+                    None,
+                    Arc::new(crate::memory_guard::MacOsMemoryPressure::default()),
+                    EngineOpenOptions {
+                        disable_speculative: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert!(
+                    res_off.speculator.is_none(),
+                    "disable_speculative (--no-speculative) must skip drafter"
+                );
+            }
+
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&draft_dir);
+        }
+
+        #[test]
+        fn qwen4_dflash2_multilane_c2_c4_c8_mixed_budgets_and_prefix_cache_parity() {
+            let dir = build_synthetic_qwen4_checkpoint_with_hidden("dflash2_c8", 128);
+            let draft_dir = temp_dir("dflash2_c8_draft");
+            write_synthetic_qwen4_dflash2_drafter(&draft_dir, 128, 128, &[0, 1], 1200);
+
+            let shared_prefix =
+                "shared_qwen4_dflash2_prefix_0123456789_abcdefghijklmnopqrstuvwxyz_";
+            let cases: [(&str, u32); 8] = [
+                ("lane0_alpha", 22),
+                ("lane1_bravo", 26),
+                ("lane2_charlie", 20),
+                ("lane3_delta", 28),
+                ("lane4_echo", 24),
+                ("lane5_foxtrot", 19),
+                ("lane6_golf", 25),
+                ("lane7_hotel", 21),
+            ];
+            let requests: Vec<GenerationRequest> = cases
+                .iter()
+                .map(|(suffix, budget)| {
+                    let mut req =
+                        GenerationRequest::from_prompt(format!("{shared_prefix}{suffix}"));
+                    req.max_tokens = Some(*budget);
+                    req.ignore_eos = true;
+                    req
+                })
+                .collect();
+
+            // Ground-truth 1x non-speculative baseline.
+            let mut baseline: Vec<(String, usize)> = Vec::with_capacity(requests.len());
+            {
+                let mut cfg_1x = base_engine_config(None);
+                cfg_1x.max_concurrency = 1;
+                let eng = Engine::open(&dir, cfg_1x).unwrap();
+                for req in &requests {
+                    let (txt, out) = collect_stream(eng.submit(req.clone()).unwrap());
+                    baseline.push((txt, out.generated_tokens));
+                }
+                eng.shutdown();
+            }
+
+            // Test c=2, c=4, c=8 with prefix_cache OFF and ON, verifying both
+            // `speculative_batch_steps > 0` and 100% bit-for-bit token parity!
+            for cache_on in [false, true] {
+                for concurrency in [2usize, 4, 8] {
+                    let pcfg = cache_on.then(|| PrefixCacheConfig {
+                        page_size: 8,
+                        gdn_chunk: 1,
+                        hot_bytes: 64 * 1024 * 1024,
+                        ttl_ms: 60_000,
+                        admission_session_bytes: 64 * 1024 * 1024,
+                        admission_total_bytes: 128 * 1024 * 1024,
+                        salt: format!("qwen4-dflash2-c{concurrency}"),
+                        cold_dir: None,
+                        cold_disk_quota: None,
+                    });
+                    let mut cfg = base_engine_config(pcfg);
+                    cfg.max_concurrency = concurrency;
+                    cfg.queue_capacity = 16;
+                    cfg.speculative = Some(SpeculativeConfig::new(&draft_dir));
+
+                    let mut res = load_qwen4_resident(
+                        &dir,
+                        &cfg,
+                        None,
+                        Arc::new(crate::memory_guard::MacOsMemoryPressure::default()),
+                        EngineOpenOptions::default(),
+                    )
+                    .unwrap();
+
+                    // Prime `shared_prefix` when `cache_on` so every concurrent lane `0..concurrency`
+                    // restores both the cached Qwen4 session prefix and `DrafterContextSnapshot`!
+                    if cache_on {
+                        let mut prime_req = GenerationRequest::from_prompt(shared_prefix);
+                        prime_req.max_tokens = Some(2);
+                        prime_req.ignore_eos = true;
+                        let (prime_job, prime_stream) = test_job_pair(prime_req);
+                        res.run(prime_job);
+                        let _ = collect_stream(prime_stream);
+                    }
+
+                    let mut jobs = Vec::with_capacity(concurrency);
+                    let mut streams = Vec::with_capacity(concurrency);
+                    for req in requests.iter().take(concurrency) {
+                        let (j, s) = test_job_pair(req.clone());
+                        jobs.push(j);
+                        streams.push(s);
+                    }
+                    res.run_group(jobs);
+                    for (idx, stream) in streams.into_iter().enumerate() {
+                        let (got_txt, got_out) = collect_stream(stream);
+                        assert_eq!(got_out.generated_tokens, baseline[idx].1);
+                        assert_eq!(
+                            got_txt, baseline[idx].0,
+                            "multi-lane DFlash2 mismatch at c={concurrency}, cache_on={cache_on}, lane={idx}"
+                        );
+                        if cache_on {
+                            assert!(
+                                got_out.cached_tokens > 0,
+                                "expected prefix cache hit at c={concurrency}, lane={idx}"
+                            );
+                        }
+                    }
+                    assert!(
+                        res.speculative_batch_steps > 0,
+                        "expected multi-lane DFlash2 batch steps > 0 at c={concurrency} (cache_on={cache_on})"
+                    );
+                }
+            }
+
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&draft_dir);
+        }
+
+        #[test]
+        fn qwen4_dflash2_multiturn_prefix_cache_and_int8_formats_parity() {
+            let dir = build_synthetic_qwen4_checkpoint_with_hidden("dflash2_mt_i8", 128);
+            let draft_dir = temp_dir("dflash2_mt_i8_draft");
+            write_synthetic_qwen4_dflash2_drafter(&draft_dir, 128, 128, &[0, 1], 1500);
+
+            let page_size = 16usize;
+            let min_tokens = cache::cold::MIN_RESTORE_TOKENS.max(page_size);
+            let turn1_prompt: String = (0..(min_tokens + 24))
+                .map(|i| (b'a' + (i % 26) as u8) as char)
+                .collect();
+            let turn2_prompt = format!("{turn1_prompt} follow_up_turn_two_query");
+
+            let modes = [
+                (
+                    "bf16",
+                    KvFormat::Bf16,
+                    ActivationFormat::Bf16,
+                    CachedStateFormat::Exact,
+                ),
+                (
+                    "int8_auto",
+                    KvFormat::Int8,
+                    ActivationFormat::Auto,
+                    CachedStateFormat::Int8,
+                ),
+            ];
+
+            for (label, kv_fmt, act_fmt, state_fmt) in modes {
+                let cold_base = temp_dir(&format!("cold_base_{label}"));
+                let cold_spec = temp_dir(&format!("cold_spec_{label}"));
+
+                let make_cfg = |spec: Option<SpeculativeConfig>, salt: &str, cold_root: &Path| {
+                    let pcfg = PrefixCacheConfig {
+                        page_size,
+                        gdn_chunk: 1,
+                        hot_bytes: 64 * 1024 * 1024,
+                        ttl_ms: 60_000,
+                        admission_session_bytes: 64 * 1024 * 1024,
+                        admission_total_bytes: 128 * 1024 * 1024,
+                        salt: salt.to_string(),
+                        cold_dir: Some(cold_root.to_path_buf()),
+                        cold_disk_quota: Some(64 * 1024 * 1024),
+                    };
+                    let mut cfg = base_engine_config(Some(pcfg));
+                    cfg.context = 2560;
+                    cfg.kv_format = kv_fmt;
+                    cfg.activation_format = act_fmt;
+                    cfg.speculative = spec;
+                    cfg
+                };
+
+                let open_opts = EngineOpenOptions {
+                    cached_state_format: state_fmt,
+                    ..Default::default()
+                };
+
+                let mut req1 = GenerationRequest::from_prompt(turn1_prompt.clone());
+                req1.max_tokens = Some(14);
+                req1.ignore_eos = true;
+                let mut req2 = GenerationRequest::from_prompt(turn2_prompt.clone());
+                req2.max_tokens = Some(14);
+                req2.ignore_eos = true;
+
+                // Non-speculative reference under identical precision + cached_state_format.
+                let (want_t1, want_t2, want_cold) = {
+                    let cfg = make_cfg(None, &format!("base-{label}"), &cold_base);
+                    let (t1, t2) = {
+                        let eng = Engine::open_with_options(
+                            &dir,
+                            cfg.clone(),
+                            crate::DecodeMlp::default(),
+                            open_opts,
+                        )
+                        .unwrap();
+                        let (o1, r1) = collect_stream(eng.submit(req1.clone()).unwrap());
+                        assert_eq!(r1.cached_tokens, 0);
+                        let (o2, r2) = collect_stream(eng.submit(req2.clone()).unwrap());
+                        assert!(r2.cached_tokens >= min_tokens);
+                        eng.shutdown();
+                        (o1, o2)
+                    };
+                    let eng_reopen = Engine::open_with_options(
+                        &dir,
+                        cfg,
+                        crate::DecodeMlp::default(),
+                        open_opts,
+                    )
+                    .unwrap();
+                    let (oc, rc) = collect_stream(eng_reopen.submit(req2.clone()).unwrap());
+                    assert!(rc.cached_tokens >= min_tokens);
+                    eng_reopen.shutdown();
+                    (t1, t2, oc)
+                };
+
+                // Speculative DFlash2 under the exact same precision + hot/cold prefix cache.
+                {
+                    let cfg = make_cfg(
+                        Some(SpeculativeConfig::new(&draft_dir)),
+                        &format!("spec-{label}"),
+                        &cold_spec,
+                    );
+                    {
+                        let eng = Engine::open_with_options(
+                            &dir,
+                            cfg.clone(),
+                            crate::DecodeMlp::default(),
+                            open_opts,
+                        )
+                        .unwrap();
+                        let (got_t1, r1) = collect_stream(eng.submit(req1.clone()).unwrap());
+                        assert_eq!(r1.cached_tokens, 0);
+                        assert_eq!(got_t1, want_t1, "Turn 1 DFlash2 parity failed ({label})");
+
+                        let (got_t2, r2) = collect_stream(eng.submit(req2.clone()).unwrap());
+                        assert!(
+                            r2.cached_tokens >= min_tokens,
+                            "Turn 2 must hit hot prefix cache with DrafterContextSnapshot ({label})"
+                        );
+                        assert_eq!(
+                            got_t2, want_t2,
+                            "Turn 2 cached DFlash2 parity failed ({label})"
+                        );
+                        eng.shutdown();
+                    }
+
+                    // Fresh reopen from SSD ColdTier restoring both Qwen4 state and DrafterContextSnapshot!
+                    let eng_reopen = Engine::open_with_options(
+                        &dir,
+                        cfg,
+                        crate::DecodeMlp::default(),
+                        open_opts,
+                    )
+                    .unwrap();
+                    let (got_cold, rc) = collect_stream(eng_reopen.submit(req2).unwrap());
+                    assert!(
+                        rc.cached_tokens >= min_tokens,
+                        "ColdTier restart must restore Qwen4CachedCheckpoint + drafter ({label})"
+                    );
+                    assert_eq!(
+                        got_cold, want_cold,
+                        "ColdTier DFlash2 parity failed ({label})"
+                    );
+                    eng_reopen.shutdown();
+                }
+
+                let _ = std::fs::remove_dir_all(&cold_base);
+                let _ = std::fs::remove_dir_all(&cold_spec);
+            }
+
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&draft_dir);
+        }
+    }
+}

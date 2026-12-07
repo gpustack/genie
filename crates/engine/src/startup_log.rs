@@ -272,6 +272,9 @@ pub struct StartupEntryLog {
     pub prefill_acceleration: PrefillAccelerationSummary,
     /// Routed MoE expert residency status, or `None` for dense models.
     pub experts: Option<ExpertResidencySummary>,
+    /// Per-layer n-gram embedding residency status (e.g. `"mmap"`), or `None`
+    /// for architectures without offloaded PLE tables.
+    pub ple: Option<String>,
     /// Speculative decoding status.
     pub speculative: SpeculativeSummary,
     /// Prefix cache status.
@@ -320,6 +323,11 @@ impl StartupEntryLog {
             }
         };
 
+        let ple_line = match &self.ple {
+            None => String::new(),
+            Some(ple) => format!("\n  ple:          {ple}"),
+        };
+
         let speculative_line = match &self.speculative {
             SpeculativeSummary::Dflash2 {
                 drafter,
@@ -356,7 +364,7 @@ impl StartupEntryLog {
              device:       {} ({}, {}, tier={})\n  \
              model:        {} ({}, context={}, concurrency={})\n  \
              precision:    weights={}, kv={}, activation={}\n  \
-             prefill:      {prefill_line}{experts_line}\n  \
+             prefill:      {prefill_line}{experts_line}{ple_line}\n  \
              speculative:  {speculative_line}\n  \
              prefix_cache: {prefix_cache_line}",
             self.device.chip_name,
@@ -507,6 +515,7 @@ mod tests {
                 },
             ),
             experts: None,
+            ple: None,
             speculative: SpeculativeSummary::Dflash2 {
                 drafter: "dflash2-bf16".to_string(),
                 spec_max_lanes: 8,
@@ -613,6 +622,7 @@ mod tests {
                 },
                 prefill_acceleration,
                 experts: None,
+                ple: None,
                 speculative: SpeculativeSummary::Off {
                     reason: "no drafter".to_string(),
                 },
@@ -648,6 +658,7 @@ mod tests {
             },
             prefill_acceleration: PrefillAccelerationSummary::gpu_disabled_flag(),
             experts: None,
+            ple: None,
             speculative: SpeculativeSummary::Mtp { draft_tokens: 3 },
             prefix_cache: PrefixCacheSummary::Off,
         };
@@ -675,6 +686,7 @@ mod tests {
             },
             prefill_acceleration: PrefillAccelerationSummary::gpu_non_dense(),
             experts,
+            ple: None,
             speculative: SpeculativeSummary::Off {
                 reason: "no drafter".to_string(),
             },
@@ -765,5 +777,41 @@ mod tests {
         assert_eq!(format_bytes(4 * KIB), "4.0 KiB");
         assert_eq!(format_bytes(256 * MIB), "256.0 MiB");
         assert_eq!(format_bytes(2 * GIB), "2.0 GiB");
+    }
+
+    #[test]
+    fn formats_qwen4_ple_mmap_startup_banner() {
+        let log = StartupEntryLog {
+            device: sample_device(),
+            model: ModelSummary {
+                model_type: "qwen4_moe".to_string(),
+                topology: ModelTopology::SparseMoe,
+                context: 32768,
+                concurrency: 4,
+            },
+            precision: PrecisionSummary {
+                weight_format: "q4g64-dynamic".to_string(),
+                kv_format: "bf16".to_string(),
+                activation_format: "bf16".to_string(),
+            },
+            prefill_acceleration: PrefillAccelerationSummary::gpu_non_dense(),
+            experts: Some(ExpertResidencySummary::Resident),
+            ple: Some("mmap".to_string()),
+            speculative: SpeculativeSummary::Dflash2 {
+                drafter: "dflash2-bf16".to_string(),
+                spec_max_lanes: 8,
+            },
+            prefix_cache: PrefixCacheSummary::Off,
+        };
+        let rendered = log.format();
+        assert!(
+            rendered.contains("model:        qwen4_moe (sparse-moe, context=32768, concurrency=4)"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("\n  ple:          mmap\n"), "{rendered}");
+        assert!(
+            rendered.contains("speculative:  dflash2 (drafter=dflash2-bf16, spec_max_lanes=8)"),
+            "{rendered}"
+        );
     }
 }

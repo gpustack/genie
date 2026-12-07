@@ -11,8 +11,10 @@ engine = { path = "../engine", default-features = false }
 # carries, and the crate that embeds those bytes owns the one digest rule.
 metal = { path = "../metal", default-features = false }
 qwen3_5 = { path = "../models/qwen3_5", default-features = false }
+qwen4 = { path = "../models/qwen4", default-features = false }
 inkling2 = { path = "../models/inkling2", default-features = false }
 hy4_flash = { path = "../models/hy4_flash", default-features = false }
+minicpm5 = { path = "../models/minicpm5", default-features = false }
 dflash2 = { path = "../models/dflash2" }
 sampling = { path = "../sampling" }
 spec = { path = "../spec" }

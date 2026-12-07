@@ -70,10 +70,10 @@ use crate::error::{invalid, EngineError, GenerationError};
 use crate::info::EngineInfo;
 use crate::memory_guard::{MemoryGuard, MemoryPressureLevel, MemoryPressureSource};
 use crate::prefix_cache::{cold_refusal_is_ordinary, PrefixCacheConfig};
+use crate::qwen3_5_resident::{thinking_budget_might_trigger, AsyncDecodeMode};
 use crate::request::{
     ContentPart, GenerationRequest, Message, Role, ToolChoice, VisualKind, VisualSource,
 };
-use crate::resident::{thinking_budget_might_trigger, AsyncDecodeMode};
 use crate::sampling::{
     SamplingOverrides, SamplingParams, SamplingResolution, SUFFIX_REPETITION_ALL,
 };
@@ -8089,7 +8089,7 @@ mod inkling_prefix_cache_cold_wave1_tests {
     }
 }
 
-/// UTF-8 and stop-string holdback filter matching [`crate::resident`]'s streaming contract.
+/// UTF-8 and stop-string holdback filter matching [`crate::qwen3_5_resident`]'s streaming contract.
 struct StreamTextFilter {
     pending: Vec<u8>,
     stop_strings: Vec<String>,
@@ -8987,6 +8987,7 @@ pub(crate) fn load_inkling_resident_with_options(
         experts: Some(
             crate::startup_log::ExpertResidencySummary::from_residency_plan(model.residency_plan()),
         ),
+        ple: None,
         speculative: speculative_summary,
         prefix_cache: prefix_cache_summary,
     }
@@ -17796,7 +17797,7 @@ mod tests {
 
         use crate::engine::{Job, Resident};
         use crate::memory_guard::MacOsMemoryPressure;
-        use crate::resident::AsyncDecodeMode;
+        use crate::qwen3_5_resident::AsyncDecodeMode;
         use crate::stream::{Cancel, EventQueue, Outcome, Stream};
 
         let _gpu_guard = INKLING_GPU_TEST_LOCK

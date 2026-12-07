@@ -77,7 +77,7 @@ pub enum VisualEngineError {
         /// The gate's own refusal (need / limit / committed).
         error: AdmissionError,
         /// The four vision-demand components.
-        breakdown: crate::resident::VisionPeakBreakdown,
+        breakdown: crate::qwen3_5_resident::VisionPeakBreakdown,
     },
 }
 
@@ -97,7 +97,10 @@ impl VisualEngineError {
     /// Attach a vision-demand breakdown to an admission refusal. The
     /// returned error renders as `visual admission refused: <error>
     /// (visual=<feature>+<staging>+<activation>+<scratch>; total=<T>)`.
-    pub(crate) fn with_breakdown(self, breakdown: crate::resident::VisionPeakBreakdown) -> Self {
+    pub(crate) fn with_breakdown(
+        self,
+        breakdown: crate::qwen3_5_resident::VisionPeakBreakdown,
+    ) -> Self {
         match self {
             Self::Admission(error) => Self::AdmissionWithBreakdown { error, breakdown },
             other => other,
@@ -476,7 +479,7 @@ impl VisualEngineCache {
     pub(crate) fn peak_reservation(
         &mut self,
         peak: PeakRequest,
-        breakdown: &crate::resident::VisionPeakBreakdown,
+        breakdown: &crate::qwen3_5_resident::VisionPeakBreakdown,
     ) -> Result<Reservation, VisualEngineError> {
         self.admission
             .reserve(self.session, peak)

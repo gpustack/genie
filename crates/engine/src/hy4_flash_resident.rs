@@ -1887,8 +1887,8 @@ pub(crate) fn load_hy4_flash_resident(
             top_p: Some(g.top_p),
             min_p: g.min_p,
             repetition_penalty: g.repetition_penalty,
-            presence_penalty: None,
-            frequency_penalty: None,
+            presence_penalty: g.presence_penalty,
+            frequency_penalty: g.frequency_penalty,
             banned_tokens: None,
             suffix_repetition_length: None,
             do_sample: Some(g.do_sample),
@@ -2097,6 +2097,7 @@ pub(crate) fn load_hy4_flash_resident(
         experts: Some(
             crate::startup_log::ExpertResidencySummary::from_residency_plan(model.residency_plan()),
         ),
+        ple: None,
         speculative: speculative_summary,
         prefix_cache: prefix_cache_summary,
     }

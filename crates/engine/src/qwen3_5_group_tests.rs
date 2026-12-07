@@ -29,7 +29,7 @@ use crate::request::GenerationRequest;
 use crate::sampling::SamplingOverrides;
 use crate::stream::{Cancel, EventQueue, FinishReason, Outcome, Stream};
 
-use super::resident::{load, load_with_full_options};
+use super::qwen3_5_resident::{load, load_with_full_options};
 
 /// The committed fixture directory.
 fn fixture() -> PathBuf {
@@ -222,7 +222,7 @@ fn a_request_s_answer_does_not_depend_on_the_rest_of_its_group() {
 #[test]
 fn a_group_is_served_in_one_forward_per_round() {
     const CHILD: &str = "GENIE_GROUP_FORWARD_TEST_CHILD";
-    const TEST: &str = "group_tests::a_group_is_served_in_one_forward_per_round";
+    const TEST: &str = "qwen3_5_group_tests::a_group_is_served_in_one_forward_per_round";
 
     // The resident consults `GENIE_KERNEL_DISABLE`. Exercise default-on,
     // unrelated kernel disables, and explicit `decode_batch` disable without

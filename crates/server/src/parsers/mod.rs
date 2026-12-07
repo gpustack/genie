@@ -26,6 +26,7 @@ use crate::engine::{FinishReason, ToolSpec};
 use crate::protocol::{tool_call_json, CompletionStop, ResolvedToolChoice};
 
 pub mod hy4_opensource;
+pub mod minicpm5_xml;
 pub mod qwen_xml;
 
 /// Native assistant output format emitted by the served model's chat template.
@@ -34,16 +35,27 @@ pub enum OutputFormat {
     /// Qwen `<think>...</think>` reasoning and `<tool_call><function=...>...</tool_call>` XML.
     #[default]
     QwenXml,
+    /// Qwen4 `<think>...</think>` reasoning and `<tool_call><function=...>...</tool_call>` XML
+    /// with native `off` / `low` / `high` / `xhigh` reasoning effort levels.
+    Qwen4,
     /// Hy4 `<think:opensource>...</think:opensource>` reasoning and
     /// `<tool_calls:opensource><tool_call:opensource>...` tool calls.
     Hy4Opensource,
+    /// MiniCPM5 `<think>...</think>` reasoning and
+    /// `<function name="..."><param name="...">...</param></function>` XML tool calls.
+    MiniCpm5Xml,
 }
 
 impl OutputFormat {
     /// Accepted `reasoning_effort` strings for `/v1/chat/completions` on this format.
     pub fn reasoning_efforts(self) -> &'static [&'static str] {
         match self {
-            Self::QwenXml => &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+            Self::QwenXml | Self::MiniCpm5Xml => {
+                &["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+            }
+            Self::Qwen4 => &[
+                "off", "none", "no_think", "minimal", "low", "medium", "high", "xhigh", "max",
+            ],
             Self::Hy4Opensource => &[
                 "no_think", "none", "minimal", "low", "medium", "high", "xhigh", "max",
             ],
@@ -59,11 +71,18 @@ impl OutputFormat {
         raw: &str,
     ) -> Option<(Option<bool>, Option<&'static str>)> {
         match self {
-            Self::QwenXml => match raw {
+            Self::QwenXml | Self::MiniCpm5Xml => match raw {
                 "none" | "no_think" => Some((Some(false), None)),
                 "minimal" | "low" => Some((None, Some("low"))),
                 "medium" => Some((None, Some("medium"))),
                 "high" | "xhigh" | "max" => Some((None, Some("xhigh"))),
+                _ => None,
+            },
+            Self::Qwen4 => match raw {
+                "off" | "none" | "no_think" => Some((Some(false), Some("off"))),
+                "minimal" | "low" => Some((None, Some("low"))),
+                "medium" | "high" => Some((None, Some("high"))),
+                "xhigh" | "max" => Some((None, Some("xhigh"))),
                 _ => None,
             },
             Self::Hy4Opensource => match raw {
@@ -149,10 +168,15 @@ pub fn parser_for_format(
     starts_in_thinking: bool,
 ) -> Box<dyn NativeToolParser> {
     match format {
-        OutputFormat::QwenXml => Box::new(qwen_xml::QwenXmlToolParser::new(starts_in_thinking)),
+        OutputFormat::QwenXml | OutputFormat::Qwen4 => {
+            Box::new(qwen_xml::QwenXmlToolParser::new(starts_in_thinking))
+        }
         OutputFormat::Hy4Opensource => Box::new(hy4_opensource::Hy4OpensourceToolParser::new(
             starts_in_thinking,
         )),
+        OutputFormat::MiniCpm5Xml => {
+            Box::new(minicpm5_xml::MiniCpm5XmlToolParser::new(starts_in_thinking))
+        }
     }
 }
 
@@ -414,5 +438,136 @@ mod tests {
             typed_value("x", "plain text".to_string(), None),
             Value::String("plain text".into())
         );
+    }
+
+    #[test]
+    fn qwen4_reasoning_effort_normalization_covers_native_and_wire_aliases() {
+        let format = OutputFormat::Qwen4;
+        for effort in format.reasoning_efforts() {
+            assert!(
+                format.normalize_reasoning_effort(effort).is_some(),
+                "allow-listed effort '{effort}' must normalize"
+            );
+        }
+        assert_eq!(
+            format.normalize_reasoning_effort("off"),
+            Some((Some(false), Some("off")))
+        );
+        assert_eq!(
+            format.normalize_reasoning_effort("none"),
+            Some((Some(false), Some("off")))
+        );
+        assert_eq!(
+            format.normalize_reasoning_effort("low"),
+            Some((None, Some("low")))
+        );
+        assert_eq!(
+            format.normalize_reasoning_effort("high"),
+            Some((None, Some("high")))
+        );
+        assert_eq!(
+            format.normalize_reasoning_effort("xhigh"),
+            Some((None, Some("xhigh")))
+        );
+        assert_eq!(
+            format.normalize_reasoning_effort("max"),
+            Some((None, Some("xhigh")))
+        );
+        assert_eq!(format.normalize_reasoning_effort("bogus"), None);
+    }
+
+    #[test]
+    fn qwen4_streaming_parser_handles_char_boundaries_reasoning_and_tool_calls() {
+        let offered = vec![ToolSpec {
+            name: "get_weather".to_string(),
+            description: None,
+            parameters: Some(json!({
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string"},
+                    "days": {"type": "integer"},
+                },
+            })),
+        }];
+
+        // reasoning_effort = low/high/xhigh -> starts_in_thinking = true
+        let mut thinking_assembler = Assembler::new(
+            offered.clone(),
+            ResolvedToolChoice::Auto,
+            parser_for_format(OutputFormat::Qwen4, true),
+        );
+        let stream_text = format!(
+            "plan step 1\nstep 2</think>\nChecking weather.\n{}",
+            block("get_weather", &[("city", "Tokyo"), ("days", "5")])
+        );
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut tool_calls = Vec::new();
+        // Feed 1 UTF-8 char at a time to stress tag boundary holdbacks.
+        for ch in stream_text.chars() {
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            for event in thinking_assembler.on_text(s).unwrap() {
+                match event {
+                    OutEvent::Reasoning(r) => reasoning.push_str(&r),
+                    OutEvent::Content(c) => content.push_str(&c),
+                    OutEvent::ToolCall(tc) => tool_calls.push(tc),
+                }
+            }
+        }
+        let (tail, stop) = thinking_assembler.finish(FinishReason::Stop).unwrap();
+        for event in tail {
+            match event {
+                OutEvent::Reasoning(r) => reasoning.push_str(&r),
+                OutEvent::Content(c) => content.push_str(&c),
+                OutEvent::ToolCall(tc) => tool_calls.push(tc),
+            }
+        }
+        assert_eq!(reasoning, "plan step 1\nstep 2");
+        assert_eq!(content, "Checking weather.\n");
+        assert_eq!(stop, CompletionStop::ToolCalls);
+        assert_eq!(tool_calls.len(), 1);
+        assert_eq!(tool_calls[0]["function"]["name"], "get_weather");
+        let args: Value =
+            serde_json::from_str(tool_calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["city"], "Tokyo");
+        assert_eq!(args["days"], 5);
+
+        // reasoning_effort = off -> starts_in_thinking = false
+        let mut off_assembler = Assembler::new(
+            offered,
+            ResolvedToolChoice::Auto,
+            parser_for_format(OutputFormat::Qwen4, false),
+        );
+        let off_text = format!(
+            "Direct answer.\n{}",
+            block("get_weather", &[("city", "Paris"), ("days", "2")])
+        );
+        let mut off_reasoning = String::new();
+        let mut off_content = String::new();
+        let mut off_calls = Vec::new();
+        for chunk in off_text.as_bytes().chunks(3) {
+            let s = std::str::from_utf8(chunk).unwrap();
+            for event in off_assembler.on_text(s).unwrap() {
+                match event {
+                    OutEvent::Reasoning(r) => off_reasoning.push_str(&r),
+                    OutEvent::Content(c) => off_content.push_str(&c),
+                    OutEvent::ToolCall(tc) => off_calls.push(tc),
+                }
+            }
+        }
+        let (off_tail, off_stop) = off_assembler.finish(FinishReason::Stop).unwrap();
+        for event in off_tail {
+            match event {
+                OutEvent::Reasoning(r) => off_reasoning.push_str(&r),
+                OutEvent::Content(c) => off_content.push_str(&c),
+                OutEvent::ToolCall(tc) => off_calls.push(tc),
+            }
+        }
+        assert!(off_reasoning.is_empty());
+        assert_eq!(off_content, "Direct answer.\n");
+        assert_eq!(off_stop, CompletionStop::ToolCalls);
+        assert_eq!(off_calls.len(), 1);
+        assert_eq!(off_calls[0]["function"]["name"], "get_weather");
     }
 }

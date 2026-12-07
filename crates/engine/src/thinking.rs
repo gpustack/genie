@@ -118,6 +118,50 @@ impl ThinkingBoundary {
         })
     }
 
+    /// Resolve a `ThinkingBoundary` for `MiniCPM5` (`<think>` / `</think>`).
+    ///
+    /// Returns `None` when `close_id` (`</think>`) is absent from the tokenizer.
+    pub fn from_minicpm5(
+        open_id: Option<u32>,
+        close_id: Option<u32>,
+        close_inject_tokens: Vec<u32>,
+    ) -> Option<Self> {
+        let close = close_id?;
+        let inject = if close_inject_tokens.is_empty() {
+            vec![close]
+        } else {
+            close_inject_tokens
+        };
+        Some(Self {
+            open_tokens: open_id.into_iter().collect(),
+            close_tokens: vec![close],
+            close_inject_tokens: inject,
+            starts_in_thinking_by_default: true,
+        })
+    }
+
+    /// Resolve a `ThinkingBoundary` for `Qwen4` (`<think>` / `</think>`).
+    ///
+    /// Returns `None` when `close_id` (`</think>`) is absent from the tokenizer.
+    pub fn from_qwen4(
+        open_id: Option<u32>,
+        close_id: Option<u32>,
+        close_inject_tokens: Vec<u32>,
+    ) -> Option<Self> {
+        let close = close_id?;
+        let inject = if close_inject_tokens.is_empty() {
+            vec![close]
+        } else {
+            close_inject_tokens
+        };
+        Some(Self {
+            open_tokens: open_id.into_iter().collect(),
+            close_tokens: vec![close],
+            close_inject_tokens: inject,
+            starts_in_thinking_by_default: true,
+        })
+    }
+
     /// Determine whether generation starts inside thinking for `prompt_tokens`.
     ///
     /// Handles:

@@ -436,7 +436,25 @@ impl Engine {
                     crate::EngineOpenOptions::default(),
                 );
             }
-            crate::resident::load(directory, config)
+            if crate::minicpm5_resident::is_minicpm5_directory(directory) {
+                return crate::minicpm5_resident::load_minicpm5_with_pressure_and_options(
+                    directory,
+                    config,
+                    None,
+                    Arc::new(MacOsMemoryPressure::default()),
+                    crate::EngineOpenOptions::default(),
+                );
+            }
+            if crate::qwen4_resident::is_qwen4_directory(directory) {
+                return crate::qwen4_resident::load_qwen4_with_pressure_and_options(
+                    directory,
+                    config,
+                    None,
+                    Arc::new(MacOsMemoryPressure::default()),
+                    crate::EngineOpenOptions::default(),
+                );
+            }
+            crate::qwen3_5_resident::load(directory, config)
         })
     }
 
@@ -466,7 +484,25 @@ impl Engine {
                     options,
                 );
             }
-            crate::resident::load_with_full_options(directory, config, None, mlp, options)
+            if crate::minicpm5_resident::is_minicpm5_directory(directory) {
+                return crate::minicpm5_resident::load_minicpm5_with_pressure_and_options(
+                    directory,
+                    config,
+                    None,
+                    Arc::new(MacOsMemoryPressure::default()),
+                    options,
+                );
+            }
+            if crate::qwen4_resident::is_qwen4_directory(directory) {
+                return crate::qwen4_resident::load_qwen4_with_pressure_and_options(
+                    directory,
+                    config,
+                    None,
+                    Arc::new(MacOsMemoryPressure::default()),
+                    options,
+                );
+            }
+            crate::qwen3_5_resident::load_with_full_options(directory, config, None, mlp, options)
         })
     }
 
@@ -489,7 +525,30 @@ impl Engine {
                     crate::EngineOpenOptions::default(),
                 );
             }
-            crate::resident::load_with_options(directory, config, cold, crate::DecodeMlp::default())
+            if crate::minicpm5_resident::is_minicpm5_directory(directory) {
+                return crate::minicpm5_resident::load_minicpm5_with_pressure_and_options(
+                    directory,
+                    config,
+                    cold,
+                    Arc::new(MacOsMemoryPressure::default()),
+                    crate::EngineOpenOptions::default(),
+                );
+            }
+            if crate::qwen4_resident::is_qwen4_directory(directory) {
+                return crate::qwen4_resident::load_qwen4_with_pressure_and_options(
+                    directory,
+                    config,
+                    cold,
+                    Arc::new(MacOsMemoryPressure::default()),
+                    crate::EngineOpenOptions::default(),
+                );
+            }
+            crate::qwen3_5_resident::load_with_options(
+                directory,
+                config,
+                cold,
+                crate::DecodeMlp::default(),
+            )
         })
     }
 
@@ -514,7 +573,25 @@ impl Engine {
                         crate::EngineOpenOptions::default(),
                     );
                 }
-                crate::resident::load_with_pressure(
+                if crate::minicpm5_resident::is_minicpm5_directory(directory) {
+                    return crate::minicpm5_resident::load_minicpm5_with_pressure_and_options(
+                        directory,
+                        config,
+                        None,
+                        pressure_for_resident,
+                        crate::EngineOpenOptions::default(),
+                    );
+                }
+                if crate::qwen4_resident::is_qwen4_directory(directory) {
+                    return crate::qwen4_resident::load_qwen4_with_pressure_and_options(
+                        directory,
+                        config,
+                        None,
+                        pressure_for_resident,
+                        crate::EngineOpenOptions::default(),
+                    );
+                }
+                crate::qwen3_5_resident::load_with_pressure(
                     directory,
                     config,
                     None,

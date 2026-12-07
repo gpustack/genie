@@ -3429,8 +3429,8 @@ impl Speculator {
         };
 
         let mut out = Vec::with_capacity(num_lanes);
-        for l in 0..num_lanes {
-            let fixed_w = prepared.fixed_widths[l].min(max_w);
+        for (l, &raw_fixed_w) in prepared.fixed_widths.iter().enumerate().take(num_lanes) {
+            let fixed_w = raw_fixed_w.min(max_w);
             let actual_w = (read_u32(&width_bytes, l) as usize).clamp(1, fixed_w);
             let base = l * max_w;
             let mut tokens = Vec::with_capacity(actual_w);

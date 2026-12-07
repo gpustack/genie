@@ -585,7 +585,7 @@ mod tests {
     /// snapshot. Read from the fixture layout so the tests size their budgets
     /// from the real numbers rather than a guess.
     fn unit_bytes() -> u64 {
-        let layout = crate::test_support::layout(32);
+        let layout = crate::qwen3_5_test_support::layout(32);
         layout.page_bytes() as u64
             + layout.convolution_bytes() as u64
             + layout.recurrent_bytes() as u64
@@ -617,7 +617,7 @@ mod tests {
 
     #[test]
     fn sustained_warn_trims_quarter_until_the_live_byte_floor() {
-        use crate::test_support;
+        use crate::qwen3_5_test_support as test_support;
 
         let unit = unit_bytes();
         let layout = test_support::layout(32);
@@ -677,7 +677,7 @@ mod tests {
 
     #[test]
     fn sustained_warn_uses_the_warn_interval_not_the_critical_one() {
-        use crate::test_support;
+        use crate::qwen3_5_test_support as test_support;
 
         let unit = unit_bytes();
         let mut cache = test_support::cache_under_test(11 * unit);
@@ -708,7 +708,7 @@ mod tests {
 
     #[test]
     fn critical_clears_immediately_and_bypasses_the_warn_floor() {
-        use crate::test_support;
+        use crate::qwen3_5_test_support as test_support;
 
         // Two prefixes (2 * unit) already sit under the 2.5-unit floor of the
         // ten-unit budget, where a sustained `Warn` would stop shedding.
@@ -755,7 +755,7 @@ mod tests {
 
     #[test]
     fn warn_preserves_externally_retained_prefixes_and_only_trims_freeable_bytes() {
-        use crate::test_support;
+        use crate::qwen3_5_test_support as test_support;
 
         let unit = unit_bytes();
         let mut cache = test_support::cache_under_test(11 * unit);
@@ -833,7 +833,7 @@ mod tests {
 
     #[test]
     fn warn_sheds_at_most_one_gib_per_tick_and_protects_resume_point() {
-        use crate::test_support;
+        use crate::qwen3_5_test_support as test_support;
 
         let mib = 1024 * 1024usize;
         let entry_page_bytes = 600 * mib;
@@ -961,7 +961,7 @@ mod tests {
     #[test]
     fn warn_skips_eviction_when_within_hot_budget_and_uma_headroom_is_ample_while_critical_stays_unconditional(
     ) {
-        use crate::test_support;
+        use crate::qwen3_5_test_support as test_support;
 
         let gib = 1024 * 1024 * 1024u64;
         let unit = unit_bytes();
@@ -1011,7 +1011,7 @@ mod tests {
 
     #[test]
     fn rising_warn_respects_warn_live_floor_fraction_when_within_hot_budget() {
-        use crate::test_support;
+        use crate::qwen3_5_test_support as test_support;
 
         let unit = unit_bytes();
         let mut cache = test_support::cache_under_test(11 * unit);

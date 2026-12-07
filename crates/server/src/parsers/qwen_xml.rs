@@ -72,6 +72,9 @@ pub struct QwenXmlToolParser {
     /// Whether the last thing the parser produced was a call block, so the
     /// newline that closes the block is not read as prose.
     after_call: bool,
+    /// Whether `</think>` was just consumed and leading separator newlines
+    /// after it have not yet ended.
+    after_think: bool,
 }
 
 impl QwenXmlToolParser {
@@ -82,6 +85,7 @@ impl QwenXmlToolParser {
             raw: String::new(),
             thinking: starts_in_thinking,
             after_call: false,
+            after_think: false,
         }
     }
 
@@ -93,6 +97,13 @@ impl QwenXmlToolParser {
     /// newline *before* the marker is the model's: it separates the answer
     /// from the marker, so it stays in the content.
     fn prose(&mut self, text: &str) -> Option<String> {
+        let mut text = text;
+        if self.after_think {
+            text = text.trim_start_matches('\n');
+            if !text.is_empty() {
+                self.after_think = false;
+            }
+        }
         let text = if self.after_call {
             self.after_call = false;
             text.strip_prefix('\n').unwrap_or(text)
@@ -115,9 +126,8 @@ impl QwenXmlToolParser {
                             out.push(Outcome::Reasoning(self.raw[..position].to_string()));
                         }
                         self.raw.drain(..position + THINK_CLOSE.len());
-                        let leading = self.raw.len() - self.raw.trim_start_matches('\n').len();
-                        self.raw.drain(..leading);
                         self.thinking = false;
+                        self.after_think = true;
                         continue;
                     }
                     None => {
@@ -129,6 +139,13 @@ impl QwenXmlToolParser {
                         }
                         break;
                     }
+                }
+            }
+            if self.after_think {
+                let leading = self.raw.len() - self.raw.trim_start_matches('\n').len();
+                self.raw.drain(..leading);
+                if !self.raw.is_empty() {
+                    self.after_think = false;
                 }
             }
             let next = match (self.raw.find(THINK_OPEN), self.raw.find(CALL_OPEN)) {

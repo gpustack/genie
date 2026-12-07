@@ -3365,6 +3365,7 @@ fn load_qwen_resident_with_options(
         },
         prefill_acceleration: prefill_summary,
         experts: None,
+        ple: None,
         speculative: speculative_summary,
         prefix_cache: prefix_cache_summary,
     }

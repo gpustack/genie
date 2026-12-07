@@ -17,7 +17,6 @@
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::OnceLock;
-#[cfg(test)]
 use std::time::{Duration, Instant};
 
 use spec::LookupIndex;
@@ -776,7 +775,6 @@ impl SpecRunStats {
 }
 
 /// Runnable prefill slot descriptor used by [`select_next_prefill_slot`].
-#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefillCandidate {
     /// Position of this slot in the resident's `prefilling` queue.
@@ -796,7 +794,6 @@ pub struct PrefillCandidate {
 /// 2. Aging anti-starvation override (`waited >= aging_window`, oldest first),
 /// 3. Shortest Remaining Prefill First (smallest `remaining_rows`, breaking
 ///    ties by oldest `enqueued_at`, then `slot_index`).
-#[cfg(test)]
 pub fn select_next_prefill_slot(
     candidates: &[PrefillCandidate],
     now: Instant,

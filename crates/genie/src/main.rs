@@ -153,7 +153,8 @@ genie serve (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
   bytes available. GENIE_SPEC_FORCE=1 forces that gate open for a
   measurement leg; it overrides the gate and nothing else.
 
-  --speculative <dir>         explicit drafter directory (overrides auto-discovery)
+  --speculative <dir>         explicit drafter directory (overrides auto-discovery;
+                              alias: --draft-model <dir>)
   --speculative-hf <repo>     Hugging Face Hub drafter (<owner/repo[/subdir][@rev]>)
                               downloaded into the standard HF Hub cache (env:
                               GENIE_SPECULATIVE_HF; mutually exclusive with
@@ -653,6 +654,16 @@ fn is_hy4_flash_model(directory: &Path) -> bool {
     engine::is_hy4_flash_directory(directory)
 }
 
+/// Detect whether `directory/config.json` declares a `minicpm5_moe` checkpoint.
+fn is_minicpm5_model(directory: &Path) -> bool {
+    engine::is_minicpm5_directory(directory)
+}
+
+/// Detect whether `directory/config.json` declares a `Qwen4` (`qwen4_moe` / `qwen4_moe_text`) checkpoint.
+fn is_qwen4_model(directory: &Path) -> bool {
+    engine::is_qwen4_directory(directory)
+}
+
 /// Detect whether `directory/config.json` declares an `Inkling2Loop` checkpoint.
 fn is_inkling2_model(directory: &Path) -> bool {
     let Ok(doc) = std::fs::read_to_string(directory.join("config.json")) else {
@@ -698,6 +709,63 @@ fn probe_auto_context_input(
         .ok()
         .map(|device| device.recommended_max_working_set_bytes())
         .unwrap_or_else(|| ((u128::from(total_uma_bytes) * 3) / 4) as u64);
+
+    if is_qwen4_model(model_dir) {
+        let cfg = qwen4::Qwen4Config::from_dir(model_dir)
+            .map_err(|error| format!("cannot use the model's config: {error}"))?;
+        // Strictly exclude offloaded mmap PLE tables (`ple_disk_bytes`) from
+        // GPU UMA auto-context budgeting; only GPU-resident weights count.
+        let model_weight_bytes = match qwen4::Qwen4Weights::open(model_dir) {
+            Ok(weights) => weights.gpu_weight_bytes(),
+            Err(err) => {
+                eprintln!(
+                    "genie: warning: could not inspect Qwen4 safetensors for auto-context ({err}); budgeting directory bytes"
+                );
+                directory_weight_bytes(model_dir)
+            }
+        };
+        let qsa_layers = cfg
+            .text
+            .layer_types
+            .iter()
+            .filter(|t| matches!(t, qwen4::Qwen4LayerType::QwenSparseAttention))
+            .count();
+        let gdn_layers = cfg
+            .text
+            .layer_types
+            .iter()
+            .filter(|t| matches!(t, qwen4::Qwen4LayerType::LinearAttention))
+            .count();
+        let conv_dim = cfg.text.gdn_conv_dim();
+        let conv_state_elems =
+            conv_dim.saturating_mul(cfg.text.linear_conv_kernel_dim.saturating_sub(1));
+        let rec_state_elems = cfg
+            .text
+            .linear_num_value_heads
+            .saturating_mul(cfg.text.linear_key_head_dim)
+            .saturating_mul(cfg.text.linear_value_head_dim);
+        let gdn_state_bytes_per_layer =
+            (conv_state_elems.saturating_add(rec_state_elems) as u64).saturating_mul(4);
+        let drafter_weight_bytes = drafter_dir.map_or(0, directory_weight_bytes);
+        return Ok(AutoContextInput {
+            total_uma_bytes,
+            working_set_bytes,
+            model_weight_bytes,
+            drafter_weight_bytes,
+            max_position_embeddings: cfg.text.max_position_embeddings,
+            full_attention_layers: qsa_layers,
+            kv_heads: cfg.text.num_key_value_heads,
+            head_dim: cfg.text.head_dim,
+            kv_format,
+            gdn_layers,
+            gdn_state_bytes_per_layer,
+            concurrency,
+            prefix_cache_enabled,
+            mode,
+            expert_streaming_expected: false,
+            lookup_window_tokens,
+        });
+    }
 
     if is_hy4_flash_model(model_dir) {
         let cfg = hy4_flash::Hy4Config::from_json(&document)
@@ -775,6 +843,34 @@ fn probe_auto_context_input(
             prefix_cache_enabled,
             mode,
             expert_streaming_expected,
+            lookup_window_tokens,
+        });
+    }
+
+    if is_minicpm5_model(model_dir) {
+        let cfg = minicpm5::MiniCpm5Config::load(model_dir)
+            .map_err(|error| format!("cannot use the model's config: {error}"))?;
+        let model_weight_bytes = match minicpm5::MiniCpm5Weights::open(model_dir, cfg.clone()) {
+            Ok(weights) => weights.total_weight_bytes(),
+            Err(_) => directory_weight_bytes(model_dir),
+        };
+        let drafter_weight_bytes = drafter_dir.map_or(0, directory_weight_bytes);
+        return Ok(AutoContextInput {
+            total_uma_bytes,
+            working_set_bytes,
+            model_weight_bytes,
+            drafter_weight_bytes,
+            max_position_embeddings: cfg.max_position_embeddings,
+            full_attention_layers: cfg.num_hidden_layers,
+            kv_heads: cfg.num_key_value_heads,
+            head_dim: cfg.head_dim,
+            kv_format,
+            gdn_layers: 0,
+            gdn_state_bytes_per_layer: 0,
+            concurrency,
+            prefix_cache_enabled,
+            mode,
+            expert_streaming_expected: false,
             lookup_window_tokens,
         });
     }
@@ -1224,13 +1320,14 @@ fn run(arguments: &[String]) -> Result<(), String> {
         for line in plan_visuals(&options.visuals, patch_geometry(&model_dir)?)? {
             eprintln!("genie: {line}");
         }
-        if !is_hy4_flash_model(&model_dir) {
+        if !is_hy4_flash_model(&model_dir) && !is_qwen4_model(&model_dir) {
             return Err(refuse_visual_inference());
         }
-        if options
-            .visuals
-            .iter()
-            .any(|v| v.kind != VisualInputKind::Image)
+        if is_hy4_flash_model(&model_dir)
+            && options
+                .visuals
+                .iter()
+                .any(|v| v.kind != VisualInputKind::Image)
         {
             return Err(
                 "Hy4-flash currently supports --image inputs only (--frames is not supported yet)"
@@ -1239,7 +1336,15 @@ fn run(arguments: &[String]) -> Result<(), String> {
         }
     }
 
-    if is_hy4_flash_model(&model_dir) {
+    if is_qwen4_model(&model_dir) {
+        let spec_config = options
+            .speculative
+            .clone()
+            .into_config_for_model(&model_dir)?;
+        return generate_via_engine(&model_dir, &options, spec_config, expert_residency);
+    }
+
+    if is_hy4_flash_model(&model_dir) || is_minicpm5_model(&model_dir) {
         let spec_config = options
             .speculative
             .clone()
@@ -1374,6 +1479,7 @@ fn run(arguments: &[String]) -> Result<(), String> {
         },
         prefill_acceleration: prefill_summary,
         experts: None,
+        ple: None,
         speculative: engine::startup_log::SpeculativeSummary::Off {
             reason: if options.speculative.disabled {
                 "disabled (--no-speculative)".to_string()
@@ -1612,6 +1718,21 @@ fn stop_tokens(directory: &std::path::Path) -> std::collections::BTreeSet<u32> {
                     ids.extend(eos.to_set());
                 }
             }
+        } else if is_minicpm5_model(directory) {
+            if let Ok(config) = minicpm5::MiniCpm5Config::load(directory) {
+                ids.extend(config.stops.eos_token_ids);
+            }
+            if let Ok(Some(gen_cfg)) = minicpm5::MiniCpm5GenerationConfig::load_optional(directory)
+            {
+                if let Ok(gen_eos) = gen_cfg.eos_token_ids() {
+                    ids.extend(gen_eos);
+                }
+            }
+        } else if is_qwen4_model(directory) {
+            if let Ok(config) = qwen4::Qwen4Config::from_dir(directory) {
+                ids.extend(config.eos_token_ids);
+                ids.extend(config.text.eos_token_ids);
+            }
         } else if is_inkling2_model(directory) {
             if let Ok(config) = inkling2::Inkling2Config::from_json(&document) {
                 ids.extend(config.stop_ids());
@@ -1681,23 +1802,47 @@ fn generate_via_engine(
     } else {
         let mut parts = Vec::with_capacity(options.visuals.len() + 1);
         for visual in &options.visuals {
-            if visual.kind != VisualInputKind::Image {
-                eng.shutdown();
-                return Err(
-                    "only --image inputs are supported for multimodal generation".to_string(),
-                );
+            match visual.kind {
+                VisualInputKind::Image => {
+                    let bytes = std::fs::read(&visual.source).map_err(|error| {
+                        eng.shutdown();
+                        format!("cannot read image '{}': {error}", visual.source.display())
+                    })?;
+                    parts.push(engine::ContentPart::Visual(engine::VisualPart {
+                        kind: engine::VisualKind::Image,
+                        frames: vec![engine::RawFrame {
+                            seconds: 0.0,
+                            source: engine::VisualSource::Inline(bytes),
+                        }],
+                    }));
+                }
+                VisualInputKind::Frames => {
+                    if !is_qwen4_model(model_dir) {
+                        eng.shutdown();
+                        return Err(
+                            "only --image inputs are supported for multimodal generation on this model"
+                                .to_string(),
+                        );
+                    }
+                    let files = read_frame_directory(visual).inspect_err(|_| eng.shutdown())?;
+                    let timestamps = frame_timestamps(files.len());
+                    let mut raw_frames = Vec::with_capacity(files.len());
+                    for (file, seconds) in files.iter().zip(timestamps) {
+                        let bytes = std::fs::read(file).map_err(|error| {
+                            eng.shutdown();
+                            format!("cannot read frame '{}': {error}", file.display())
+                        })?;
+                        raw_frames.push(engine::RawFrame {
+                            seconds,
+                            source: engine::VisualSource::Inline(bytes),
+                        });
+                    }
+                    parts.push(engine::ContentPart::Visual(engine::VisualPart {
+                        kind: engine::VisualKind::FrameSequence,
+                        frames: raw_frames,
+                    }));
+                }
             }
-            let bytes = std::fs::read(&visual.source).map_err(|error| {
-                eng.shutdown();
-                format!("cannot read image '{}': {error}", visual.source.display())
-            })?;
-            parts.push(engine::ContentPart::Visual(engine::VisualPart {
-                kind: engine::VisualKind::Image,
-                frames: vec![engine::RawFrame {
-                    seconds: 0.0,
-                    source: engine::VisualSource::Inline(bytes),
-                }],
-            }));
         }
         if !options.prompt.is_empty() {
             parts.push(engine::ContentPart::Text(engine::TextPart::from(
@@ -1958,6 +2103,7 @@ fn generate_inkling2(
                 model.residency_plan(),
             ),
         ),
+        ple: None,
         speculative: match &drafter_state {
             Some((_, _, _, scfg)) => engine::startup_log::SpeculativeSummary::Dflash2 {
                 drafter: engine::startup_log::drafter_label(&scfg.drafter),
@@ -2620,8 +2766,8 @@ impl SpeculativeFlags {
                 self.disable_lookup = true;
                 Ok(true)
             }
-            "--speculative" => {
-                let path = value.ok_or("--speculative needs a drafter directory")?;
+            "--speculative" | "--draft-model" => {
+                let path = value.ok_or_else(|| format!("{flag} needs a drafter directory"))?;
                 self.drafter = Some(PathBuf::from(path));
                 Ok(true)
             }
@@ -2661,7 +2807,9 @@ impl SpeculativeFlags {
         flag != "--speculative-auto"
             && flag != "--no-speculative"
             && flag != "--no-speculative-lookup"
-            && (flag.starts_with("--speculative-") || flag == "--speculative")
+            && (flag.starts_with("--speculative-")
+                || flag == "--speculative"
+                || flag == "--draft-model")
     }
 
     /// Validate flag conflicts and numeric bounds before performing any network download.
@@ -3279,11 +3427,11 @@ fn parse_with_env(
                 index += 2;
                 continue;
             }
-            "--speculative" => {
+            "--speculative" | "--draft-model" => {
                 let path = arguments
                     .get(index + 1)
                     .cloned()
-                    .ok_or_else(|| "--speculative needs a drafter directory".to_string())?;
+                    .ok_or_else(|| format!("{flag} needs a drafter directory"))?;
                 speculative_sources.set_local(PathBuf::from(path), is_cli);
                 index += 2;
                 continue;
@@ -3465,6 +3613,24 @@ struct ProbedSource {
 fn patch_geometry(model: &Path) -> Result<PatchGeometry, String> {
     let document = std::fs::read_to_string(model.join("config.json"))
         .map_err(|error| format!("cannot read the model's config: {error}"))?;
+    if is_qwen4_model(model) {
+        let cfg = qwen4::Qwen4Config::from_dir(model)
+            .map_err(|error| format!("cannot use the model's config: {error}"))?;
+        let declared = cfg.vision.ok_or_else(|| {
+            "the model's visual surface refuses: language-model-only checkpoint has no vision_config"
+                .to_string()
+        })?;
+        let edge = |name: &str, value: usize| {
+            u32::try_from(value)
+                .map_err(|_| format!("the surface's {name} {value} does not fit u32"))
+        };
+        return PatchGeometry::new(
+            edge("patch_size", declared.patch_size)?,
+            edge("temporal_patch_size", declared.temporal_patch_size)?,
+            edge("spatial_merge_size", declared.spatial_merge_size)?,
+        )
+        .map_err(|error| format!("the model's patch geometry refuses: {error}"));
+    }
     if is_hy4_flash_model(model) {
         let cfg = hy4_flash::Hy4Config::from_json(&document)
             .map_err(|error| format!("cannot use the model's config: {error}"))?;
@@ -3482,6 +3648,12 @@ fn patch_geometry(model: &Path) -> Result<PatchGeometry, String> {
             edge("spatial_merge_size", declared.spatial_merge_size)?,
         )
         .map_err(|error| format!("the model's patch geometry refuses: {error}"));
+    }
+    if is_minicpm5_model(model) {
+        return Err(
+            "the model's visual surface refuses: minicpm5_moe is a text-only checkpoint without vision_config"
+                .to_string(),
+        );
     }
     if is_inkling2_model(model) {
         let cfg = inkling2::Inkling2Config::from_json(&document)
@@ -4144,11 +4316,11 @@ fn parse_serve_with_env(
                 index += 2;
                 continue;
             }
-            "--speculative" => {
+            "--speculative" | "--draft-model" => {
                 let path = arguments
                     .get(index + 1)
                     .cloned()
-                    .ok_or_else(|| "--speculative needs a drafter directory".to_string())?;
+                    .ok_or_else(|| format!("{flag} needs a drafter directory"))?;
                 speculative_sources.set_local(PathBuf::from(path), is_cli);
                 index += 2;
                 continue;
@@ -7153,6 +7325,199 @@ mod tests {
     }
 
     #[test]
+    fn minicpm5_auto_context_stop_tokens_and_vision_refusal() {
+        let model_dir = TempDir::new("minicpm5-auto-ctx");
+        let cfg = r#"{
+            "architectures": ["MiniCPM5MoEForCausalLM"],
+            "model_type": "minicpm5_moe",
+            "bos_token_id": 0,
+            "eos_token_id": [1, 130073],
+            "pad_token_id": 1,
+            "hidden_act": "silu",
+            "hidden_size": 2048,
+            "intermediate_size": 8192,
+            "moe_intermediate_size": 512,
+            "num_hidden_layers": 28,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "max_position_embeddings": 524288,
+            "vocab_size": 130560,
+            "n_routed_experts": 160,
+            "n_shared_experts": 1,
+            "num_experts_per_tok": 16,
+            "first_k_dense_replace": 1,
+            "routed_scaling_factor": 3.66,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 5000000,
+            "use_gated_attention": true,
+            "tie_word_embeddings": false
+        }"#;
+        model_dir.write("config.json", cfg.as_bytes());
+        assert!(is_minicpm5_model(model_dir.path()));
+
+        let stops = stop_tokens(model_dir.path());
+        assert!(stops.contains(&1));
+        assert!(stops.contains(&130_073));
+
+        let err = patch_geometry(model_dir.path()).unwrap_err();
+        assert!(err.contains("text-only"));
+
+        let parsed_cfg = minicpm5::MiniCpm5Config::load(model_dir.path()).unwrap();
+        let input = probe_auto_context_input(
+            model_dir.path(),
+            None,
+            KvFormat::Bf16,
+            1,
+            true,
+            AutoContextMode::Serve,
+            inkling2::ExpertResidencyPolicy::ForceResident,
+            0,
+        )
+        .expect("probes MiniCPM5 auto-context");
+        assert_eq!(input.full_attention_layers, 28);
+        assert_eq!(input.kv_heads, 2);
+        assert_eq!(input.head_dim, 128);
+        assert_eq!(input.gdn_layers, 0);
+        let decision = resolve_auto_context(input);
+        assert_eq!(
+            decision.kv_bytes_per_token,
+            minicpm5::minicpm5_kv_bytes_per_token(&parsed_cfg, KvFormat::Bf16) as u64
+        );
+    }
+
+    #[test]
+    fn qwen4_model_detection_auto_context_excludes_ple_disk_bytes_and_parses_vision_geometry() {
+        let model_dir = TempDir::new("qwen4_auto_ctx");
+        let cfg = r#"{
+            "model_type": "qwen4_moe",
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "eos_token_id": [248044, 248046],
+            "text_config": {
+                "model_type": "qwen4_moe_text",
+                "hidden_size": 2048,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "vocab_size": 248320,
+                "max_position_embeddings": 262144,
+                "rms_norm_eps": 1e-6,
+                "full_attention_interval": 4,
+                "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 32,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4,
+                "indexer_num_heads": 4,
+                "indexer_kv_heads": 1,
+                "indexer_head_dim": 64,
+                "indexer_budget": 1024,
+                "indexer_compress_ratio": 4,
+                "num_experts": 128,
+                "num_experts_per_tok": 8,
+                "moe_intermediate_size": 512,
+                "shared_expert_intermediate_size": 512,
+                "norm_topk_prob": true,
+                "hc_count": 4,
+                "hc_lowrank": 512,
+                "ple_layer_ids": [2],
+                "ple_embed_dim": 1024,
+                "ple_conv_kernel_size": 4,
+                "ngram_size": 3,
+                "heads_per_ngram": 4,
+                "ngram_vocab_size_base": 128,
+                "make_ngram_vocab_size_divisible_by": 16,
+                "split_ngram_parts": 1,
+                "seed": 42,
+                "output_gate_type": "sigmoid",
+                "eos_token_id": [248044, 248046],
+                "rope_parameters": {
+                    "rope_theta": 10000000.0,
+                    "partial_rotary_factor": 0.25,
+                    "mrope_section": [11, 11, 10],
+                    "mrope_interleaved": true
+                }
+            },
+            "vision_config": {
+                "model_type": "qwen4_moe_vision",
+                "depth": 27,
+                "hidden_size": 1152,
+                "num_heads": 16,
+                "intermediate_size": 4304,
+                "out_hidden_size": 2048,
+                "patch_size": 16,
+                "temporal_patch_size": 2,
+                "spatial_merge_size": 2,
+                "in_channels": 3,
+                "num_position_embeddings": 2304
+            }
+        }"#;
+        model_dir.write("config.json", cfg.as_bytes());
+
+        // Write a safetensors shard containing 16 KiB of GPU weight + 2 MiB of offloaded PLE table.
+        let mut header_map = serde_json::Map::new();
+        let gpu_bytes = 16 * 1024usize;
+        let ple_bytes = 2 * 1024 * 1024usize;
+        header_map.insert(
+            "model.language_model.embed_tokens.weight".to_string(),
+            serde_json::json!({
+                "dtype": "BF16",
+                "shape": [16, 512],
+                "data_offsets": [0, gpu_bytes],
+            }),
+        );
+        header_map.insert(
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight".to_string(),
+            serde_json::json!({
+                "dtype": "BF16",
+                "shape": [1024, 1024],
+                "data_offsets": [gpu_bytes, gpu_bytes + ple_bytes],
+            }),
+        );
+        let header_bytes = serde_json::Value::Object(header_map)
+            .to_string()
+            .into_bytes();
+        let mut st_bytes = Vec::with_capacity(8 + header_bytes.len() + gpu_bytes + ple_bytes);
+        st_bytes.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        st_bytes.extend_from_slice(&header_bytes);
+        st_bytes.resize(8 + header_bytes.len() + gpu_bytes + ple_bytes, 0u8);
+        model_dir.write("model.safetensors", &st_bytes);
+
+        assert!(is_qwen4_model(model_dir.path()));
+
+        let stops = stop_tokens(model_dir.path());
+        assert!(stops.contains(&248044));
+        assert!(stops.contains(&248046));
+
+        let geom = patch_geometry(model_dir.path()).expect("Qwen4 patch geometry");
+        assert_eq!(geom.patch_size(), 16);
+        assert_eq!(geom.temporal_patch_size(), 2);
+        assert_eq!(geom.spatial_merge_size(), 2);
+
+        let input = probe_auto_context_input(
+            model_dir.path(),
+            None,
+            KvFormat::Bf16,
+            2,
+            true,
+            AutoContextMode::Serve,
+            inkling2::ExpertResidencyPolicy::ForceResident,
+            0,
+        )
+        .expect("probes Qwen4 auto-context");
+        assert_eq!(
+            input.model_weight_bytes, gpu_bytes as u64,
+            "Qwen4 UMA auto-context must exclude offloaded mmap ple_disk_bytes ({ple_bytes} B)"
+        );
+        assert_eq!(input.full_attention_layers, 1);
+        assert_eq!(input.gdn_layers, 3);
+        assert_eq!(input.kv_heads, 2);
+        assert_eq!(input.head_dim, 256);
+    }
+
+    #[test]
     fn hf_flags_parse_validate_mutual_exclusion_and_honor_env_precedence() {
         // Basic serve & generate parsing with --model-hf and --speculative-hf.
         let serve_hf = parse_serve(&arguments(&[
@@ -7814,6 +8179,106 @@ mod tests {
             ..Default::default()
         };
         assert!(flags_off.into_config_for_model(&dir).unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn draft_model_flag_alias_and_qwen4_bundled_speculator_discovery() {
+        assert!(USAGE.contains("--draft-model"));
+
+        let serve_opts = parse_serve(&arguments(&[
+            "--model",
+            "/tmp/qwen4",
+            "--draft-model",
+            "/tmp/qwen4-dflash2",
+        ]))
+        .expect("serve --draft-model parses");
+        assert_eq!(
+            serve_opts.speculative.drafter.as_deref(),
+            Some(std::path::Path::new("/tmp/qwen4-dflash2"))
+        );
+
+        let gen_opts = parse(&arguments(&[
+            "--model",
+            "/tmp/qwen4",
+            "--draft-model",
+            "/tmp/qwen4-dflash2",
+            "--prompt",
+            "hi",
+        ]))
+        .expect("generate --draft-model parses");
+        assert_eq!(
+            gen_opts.speculative.drafter.as_deref(),
+            Some(std::path::Path::new("/tmp/qwen4-dflash2"))
+        );
+
+        // Combining --draft-model + --no-speculative is rejected at config resolution,
+        // and combining --draft-model + --speculative-hf is rejected at parse time.
+        let conflicting_serve = parse_serve(&arguments(&[
+            "--model",
+            "/tmp/qwen4",
+            "--draft-model",
+            "/tmp/qwen4-dflash2",
+            "--no-speculative",
+        ]))
+        .expect(
+            "serve defers local --draft-model + --no-speculative check to into_config_for_model",
+        );
+        assert!(conflicting_serve
+            .speculative
+            .into_config_for_model(std::path::Path::new("/tmp/qwen4"))
+            .is_err());
+        assert!(parse_serve(&arguments(&[
+            "--model",
+            "/tmp/qwen4",
+            "--draft-model",
+            "/tmp/qwen4-dflash2",
+            "--speculative-hf",
+            "RadixArk/Qwen4-35B-A3B-Dflash2",
+        ]))
+        .is_err());
+
+        // Bundled `<qwen4_dir>/speculator/` auto-discovers with fail_open=true and respects --no-speculative.
+        let dir = std::env::temp_dir().join(format!("genie-qwen4-spec-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("speculator")).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type": "qwen4_moe", "architectures": ["Qwen4MoeForConditionalGeneration"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("speculator/config.json"),
+            r#"{"architectures": ["DFlash2DraftModel"], "model_type": "qwen3"}"#,
+        )
+        .unwrap();
+
+        let auto_cfg = SpeculativeFlags::default()
+            .into_config_for_model(&dir)
+            .unwrap()
+            .expect("auto-discover qwen4 speculator/");
+        assert_eq!(auto_cfg.drafter, dir.join("speculator"));
+        assert!(auto_cfg.fail_open);
+
+        let explicit_cfg = serve_opts
+            .speculative
+            .into_config_for_model(&dir)
+            .unwrap()
+            .expect("explicit --draft-model overrides bundled speculator/");
+        assert_eq!(
+            explicit_cfg.drafter,
+            std::path::PathBuf::from("/tmp/qwen4-dflash2")
+        );
+        assert!(!explicit_cfg.fail_open);
+
+        let off_cfg = SpeculativeFlags {
+            disabled: true,
+            ..Default::default()
+        }
+        .into_config_for_model(&dir)
+        .unwrap();
+        assert!(off_cfg.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

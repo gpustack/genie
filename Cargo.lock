@@ -676,7 +676,9 @@ dependencies = [
  "hy4_flash",
  "inkling2",
  "metal",
+ "minicpm5",
  "qwen3_5",
+ "qwen4",
  "sampling",
  "serde",
  "serde_json",
@@ -885,7 +887,9 @@ dependencies = [
  "hy4_flash",
  "inkling2",
  "metal",
+ "minicpm5",
  "qwen3_5",
+ "qwen4",
  "sampling",
  "serde_json",
  "server",
@@ -1608,6 +1612,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "minicpm5"
+version = "0.0.0"
+dependencies = [
+ "blocks",
+ "cache",
+ "fancy-regex",
+ "memmap2",
+ "metal",
+ "minijinja",
+ "minijinja-contrib",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "minijinja"
 version = "2.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2040,6 +2062,7 @@ dependencies = [
 name = "qwen3_5"
 version = "0.0.0"
 dependencies = [
+ "blocks",
  "fancy-regex",
  "memmap2",
  "metal",
@@ -2047,6 +2070,22 @@ dependencies = [
  "minijinja-contrib",
  "serde",
  "serde_json",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "qwen4"
+version = "0.0.0"
+dependencies = [
+ "blocks",
+ "fancy-regex",
+ "memmap2",
+ "metal",
+ "minijinja",
+ "minijinja-contrib",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "unicode-normalization",
 ]
 

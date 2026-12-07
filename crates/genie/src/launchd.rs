@@ -35,7 +35,12 @@ const START_PROBE_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Path-valued CLI flags accepted by `genie serve` that must be absolutized
 /// before writing into a LaunchAgent plist (since `launchd` runs in `$HOME`).
-const PATH_CLI_FLAGS: &[&str] = &["--model", "--speculative", "--prefix-cache-cold-dir"];
+const PATH_CLI_FLAGS: &[&str] = &[
+    "--model",
+    "--speculative",
+    "--draft-model",
+    "--prefix-cache-cold-dir",
+];
 
 /// Path-valued `GENIE_*` environment variables that must be absolutized before
 /// capturing into a LaunchAgent plist.
