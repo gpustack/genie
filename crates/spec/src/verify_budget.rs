@@ -341,6 +341,36 @@ impl VerifyCostRegime {
         }
     }
 
+    /// Universal / Apple8 regime preset for `256`-expert `top-8` Sparse-MoE
+    /// targets (`indirect_gemv_cap = 16`, `_r8` register GEMV cap `8`), modeling
+    /// the steeper unique-active-expert DRAM curve `E_active(N) = 256 * (1 - (1 - 8/256)^N)`.
+    pub const fn moe_256_top8(use_w4a8: bool) -> Self {
+        Self::SparseMoe {
+            num_experts: 256,
+            top_k: 8,
+            moe_weight_share: 0.42,
+            register_gemv_cap: 8,
+            indirect_gemv_cap: 16,
+            w4a8_cutoff: if use_w4a8 { Some(16) } else { None },
+        }
+    }
+
+    /// Apple10+ TensorOps regime preset for `256`-expert `top-8` Sparse-MoE
+    /// targets reflecting steeper unique-active-expert DRAM scaling
+    /// (`E_active(N) = 256 * (1 - (1 - 8/256)^N)` -> `~57` experts at `N = 8`,
+    /// `~102` at `N = 16`, `~137` at `N = 24`), `m16` tile cliff past `16` rows,
+    /// and W4A8 grouped GEMM amortization past `32` rows.
+    pub const fn moe_256_top8_tensor(use_w4a8: bool) -> Self {
+        Self::SparseMoe {
+            num_experts: 256,
+            top_k: 8,
+            moe_weight_share: 0.42,
+            register_gemv_cap: 1,
+            indirect_gemv_cap: 1,
+            w4a8_cutoff: if use_w4a8 { Some(32) } else { None },
+        }
+    }
+
     /// Universal / Apple8 regime preset for `512`-expert `top-16` Sparse-MoE
     /// targets (`indirect_gemv_cap = 16`, `_m8` register GEMV cap `8`, e.g.
     /// `Hy4-flash` + `DFly2` Tree-8 verify on M2 Ultra).
@@ -398,6 +428,45 @@ impl VerifyCostRegime {
                 if indirect_gemv_cap <= register_gemv_cap {
                     if r == 1 {
                         return 1.0;
+                    }
+                    if num_experts == 256 && top_k == 8 {
+                        // Dedicated 256-expert top-8 Apple10 TensorOps DRAM scaling:
+                        // `E_active(N) = 256 * (1 - (1 - 8/256)^N)` grows steeper than
+                        // 128-expert MoE (`~57` at `N=8`, `~102` at `N=16`, `~137` at `N=24`),
+                        // with a sharp `> 16` `m16`/router/`lm_head` cliff and smooth
+                        // incremental W4A8 amortization above `r = 32` (strictly monotonic).
+                        let active_ratio = ((active_experts / k) - 1.0).max(0.0);
+                        if r <= 8 {
+                            return (1.12 + 0.088 * active_ratio + 0.020 * ((r - 2) as f32))
+                                .max(1.0);
+                        }
+                        let expert_term = if w4a8_active && r > 32 {
+                            let active_32 = e * (1.0 - inactive_one.powi(32));
+                            let ratio_32 = ((active_32 / k) - 1.0).max(0.0);
+                            0.095 * ratio_32 + 0.055 * (active_ratio - ratio_32).max(0.0)
+                        } else {
+                            0.095 * active_ratio
+                        };
+                        let in_tile_rows = r.min(16).saturating_sub(9) as f32;
+                        let mid_rows = r.min(32).saturating_sub(16) as f32;
+                        let tail_rows = r.saturating_sub(32) as f32;
+                        let tail_slope = if w4a8_active { 0.020 } else { 0.040 };
+                        let mut t_cost = 1.30
+                            + expert_term
+                            + 0.020 * in_tile_rows
+                            + 0.024 * mid_rows
+                            + tail_slope * tail_rows;
+                        if r > 16 {
+                            t_cost += 0.16;
+                        }
+                        if r > 32 {
+                            t_cost += if w4a8_active { 0.020 } else { 0.050 };
+                        }
+                        if r > 48 {
+                            t_cost += (if w4a8_active { 0.025 } else { 0.035 })
+                                + (if w4a8_active { 0.008 } else { 0.012 }) * ((r - 48) as f32);
+                        }
+                        return t_cost.max(1.0);
                     }
                     if r <= 8 {
                         // Hybrid Apple10 `1..=8`: `moe_gemv_w13_situ_q4_r8` + `moe_gemv_w2_q4_hw2_bf16_r8`
@@ -500,6 +569,21 @@ impl VerifyCostRegime {
                         let wide_rows = r.min(16).saturating_sub(8) as f32;
                         let extra_rows = r.saturating_sub(16) as f32;
                         let b8_slope = if num_experts >= 256 { 0.115 } else { 0.072 };
+                        if num_experts == 256 && top_k == 8 {
+                            let tail_rows = r.saturating_sub(32) as f32;
+                            let mid_extra = r.min(32).saturating_sub(16) as f32;
+                            let mut c = entry + b8_slope * b8_rows + 0.045 * wide_rows;
+                            if r > 8 {
+                                c += 0.095;
+                            }
+                            if r > 16 {
+                                c += 0.24 + 0.085 * mid_extra;
+                            }
+                            if r > 32 {
+                                c += (if w4a8_active { 0.052 } else { 0.085 }) * tail_rows;
+                            }
+                            return c.max(base);
+                        }
                         let wide_slope = if w4a8_active { 0.038 } else { 0.045 };
                         let mut c = entry + b8_slope * b8_rows + wide_slope * wide_rows;
                         if r > 8 {
@@ -512,7 +596,15 @@ impl VerifyCostRegime {
                         return c.max(base);
                     }
                     let full = self.relative_verify_cost(r);
-                    let sharing_discount = if r <= 16 {
+                    let sharing_discount = if num_experts == 256 && top_k == 8 {
+                        if r <= 16 {
+                            0.55
+                        } else if lanes <= 4 {
+                            0.62
+                        } else {
+                            0.66
+                        }
+                    } else if r <= 16 {
                         0.45
                     } else if lanes <= 4 && r <= 24 {
                         0.48
@@ -1878,6 +1970,182 @@ mod tests {
             (tracker.per_pass_ms_per_1k_kv() - warm_slope).abs() < 0.015,
             "per_pass_ms_per_1k_kv must remain accurate under thermal DVFS (~{warm_slope}), got {}",
             tracker.per_pass_ms_per_1k_kv()
+        );
+    }
+
+    #[test]
+    fn moe_256_top8_tensor_cost_is_monotonic_and_steeper_than_128_expert() {
+        let e256_bf16 = VerifyCostRegime::moe_256_top8_tensor(false);
+        let e256_w4a8 = VerifyCostRegime::moe_256_top8_tensor(true);
+        let e128_bf16 = VerifyCostRegime::looped_moe_128_top8_tensor(false);
+
+        // Sanity-check coupon-collector unique active experts:
+        // E_active(N) = 256 * (1 - (1 - 8/256)^N) -> ~57.4 at N=8, ~102.0 at N=16, ~136.5 at N=24.
+        let active = |n: i32| 256.0f64 * (1.0 - (1.0 - 8.0 / 256.0f64).powi(n));
+        assert!((active(8) - 57.43).abs() < 0.1);
+        assert!((active(16) - 101.97).abs() < 0.1);
+        assert!((active(24) - 136.53).abs() < 0.1);
+
+        for regime in [e256_bf16, e256_w4a8] {
+            assert!((regime.relative_verify_cost(1) - 1.0).abs() < 1e-5);
+            let mut prev = regime.relative_verify_cost(1);
+            for r in 2..=64 {
+                let c = regime.relative_verify_cost(r);
+                assert!(
+                    c.is_finite() && c >= prev,
+                    "moe_256_top8_tensor relative_verify_cost must be monotonic: r={r} ({c}) < prev ({prev})"
+                );
+                prev = c;
+            }
+            for lanes in [1usize, 2, 4, 8] {
+                let mut prev_l = regime.relative_verify_cost_for_lanes(lanes, lanes);
+                for r in (lanes + 1)..=(lanes * 8).max(36) {
+                    let c = regime.relative_verify_cost_for_lanes(lanes, r);
+                    assert!(
+                        c.is_finite() && c >= prev_l,
+                        "moe_256_top8_tensor relative_verify_cost_for_lanes(lanes={lanes}, r={r})={c} < prev={prev_l}"
+                    );
+                    prev_l = c;
+                }
+            }
+        }
+
+        // Steeper DRAM scaling than 128-expert MoE for multi-row verify batches.
+        for r in [8usize, 12, 16, 24, 32] {
+            assert!(
+                e256_bf16.relative_verify_cost(r) > e128_bf16.relative_verify_cost(r),
+                "256-expert cost at r={r} ({}) must exceed 128-expert ({})",
+                e256_bf16.relative_verify_cost(r),
+                e128_bf16.relative_verify_cost(r)
+            );
+        }
+        // W4A8 amortizes large-batch verify (`r > 32`) cleanly without non-monotonic dips.
+        for r in [33usize, 48, 64] {
+            assert!(
+                e256_w4a8.relative_verify_cost(r) < e256_bf16.relative_verify_cost(r),
+                "W4A8 cost at r={r} ({}) must be below BF16 ({})",
+                e256_w4a8.relative_verify_cost(r),
+                e256_bf16.relative_verify_cost(r)
+            );
+        }
+    }
+
+    #[test]
+    fn moe_256_top8_tensor_allocates_sensible_widths_at_c1_c2_c4_c8() {
+        let mut bf16_budget = VerifyBudget::new(VerifyBudgetConfig {
+            max_lanes: 8,
+            max_lane_proposals: 15,
+            max_total_rows: 128,
+            draft_overhead_ratio: 0.15,
+            min_node_probability: 0.09,
+            regime: VerifyCostRegime::moe_256_top8_tensor(false),
+        });
+        let mut w4a8_budget = VerifyBudget::new(VerifyBudgetConfig {
+            max_lanes: 8,
+            max_lane_proposals: 15,
+            max_total_rows: 128,
+            draft_overhead_ratio: 0.15,
+            min_node_probability: 0.09,
+            regime: VerifyCostRegime::moe_256_top8_tensor(true),
+        });
+
+        let mod_probs = [
+            0.90f32, 0.74, 0.58, 0.44, 0.33, 0.25, 0.19, 0.14, 0.11, 0.09, 0.07, 0.05,
+        ];
+        let low_probs = [0.65f32, 0.38, 0.20, 0.11, 0.06, 0.04, 0.02];
+        let high_lookup = [
+            0.97f32, 0.93, 0.88, 0.82, 0.75, 0.68, 0.61, 0.54, 0.46, 0.38, 0.30, 0.22,
+        ];
+
+        // c = 1: moderate stays in single b8 block (5..=8), high lookup expands past 8 (9..=15).
+        let p1_mod = bf16_budget.allocate(&[LaneVerifyInput {
+            estimates: &mod_probs,
+            max_proposals: 12,
+            remaining_tokens: Some(128),
+        }]);
+        assert!(
+            (5..=8).contains(&p1_mod.total_rows),
+            "c=1 moderate 256-expert should verify 5..=8 rows, got {}",
+            p1_mod.total_rows
+        );
+        let p1_high = bf16_budget.allocate(&[LaneVerifyInput {
+            estimates: &high_lookup,
+            max_proposals: 12,
+            remaining_tokens: Some(128),
+        }]);
+        assert!(
+            (9..=13).contains(&p1_high.total_rows),
+            "c=1 high-confidence lookup should expand to 9..=13 rows, got {}",
+            p1_high.total_rows
+        );
+
+        // c = 2: moderate stays inside m16 tile (`8..=16` total rows, `W = 4..=8` per lane);
+        // low-confidence contracts toward `W = 3..=5` (`6..=10` total rows).
+        let p2_mod = bf16_budget.allocate(
+            &[LaneVerifyInput {
+                estimates: &mod_probs,
+                max_proposals: 10,
+                remaining_tokens: Some(128),
+            }; 2],
+        );
+        assert!(
+            (8..=16).contains(&p2_mod.total_rows),
+            "c=2 moderate 256-expert must stay within m16 tile (8..=16 rows), got {}",
+            p2_mod.total_rows
+        );
+        let p2_low = bf16_budget.allocate(
+            &[LaneVerifyInput {
+                estimates: &low_probs,
+                max_proposals: 7,
+                remaining_tokens: Some(128),
+            }; 2],
+        );
+        assert!(
+            p2_low.total_rows < p2_mod.total_rows && (4..=10).contains(&p2_low.total_rows),
+            "c=2 low-confidence ({}) must contract below moderate ({})",
+            p2_low.total_rows,
+            p2_mod.total_rows
+        );
+
+        // c = 4: smooth allocation inside `16..=32` rows.
+        let p4 = bf16_budget.allocate(
+            &[LaneVerifyInput {
+                estimates: &mod_probs,
+                max_proposals: 7,
+                remaining_tokens: Some(128),
+            }; 4],
+        );
+        assert!(
+            (16..=32).contains(&p4.total_rows),
+            "c=4 256-expert should verify 16..=32 rows, got {}",
+            p4.total_rows
+        );
+
+        // c = 8: sensible scaling (`24..=56` rows) with W4A8 >= BF16.
+        let p8_bf16 = bf16_budget.allocate(
+            &[LaneVerifyInput {
+                estimates: &mod_probs,
+                max_proposals: 7,
+                remaining_tokens: Some(128),
+            }; 8],
+        );
+        let p8_w4a8 = w4a8_budget.allocate(
+            &[LaneVerifyInput {
+                estimates: &mod_probs,
+                max_proposals: 7,
+                remaining_tokens: Some(128),
+            }; 8],
+        );
+        assert!(
+            (24..=56).contains(&p8_bf16.total_rows),
+            "c=8 256-expert BF16 should verify 24..=56 rows, got {}",
+            p8_bf16.total_rows
+        );
+        assert!(
+            p8_w4a8.total_rows >= p8_bf16.total_rows,
+            "c=8 W4A8 ({}) must allocate at least as many rows as BF16 ({})",
+            p8_w4a8.total_rows,
+            p8_bf16.total_rows
         );
     }
 }
