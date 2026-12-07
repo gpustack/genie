@@ -1301,6 +1301,126 @@ kernel void dflash_draft_attention(device const float* q [[buffer(0)]],         
         return;
     }
 
+    // High-occupancy 1-row-per-threadgroup + BF16 ring fast path (`ring_mode == 3u`):
+    // Dispatched as `(rows, qheads / 4, 256)` for long rings (`context >= 512`) so
+    // `rows = 8, qheads = 16` launches `32` TGs instead of `16` (filling wide 40c GPUs)
+    // at half the VGPR and SRAM footprint (`4 KiB` vs `8 KiB`).
+    if (ring_mode == 3u && head_dim == 128u && repeat >= 4u && (repeat & 3u) == 0u && qheads == kheads * repeat) {
+        constexpr uint GQA4_SG = 8u;
+        uint head_groups = qheads >> 2u;
+        uint t = group.x;
+        uint hg = group.y;
+        uint sg = lane >> 5u;
+        uint sl = lane & 31u;
+        if (t >= rows || hg >= head_groups || sg >= GQA4_SG) {
+            return;
+        }
+        uint h0 = hg * 4u;
+        uint kvh = h0 / repeat;
+        uint row_vis = is_causal ? (context + t + 1u) : visible;
+        if (row_vis == 0u) {
+            if (sg == 0u) {
+                #pragma unroll
+                for (uint qi = 0u; qi < 4u; ++qi) {
+                    device float* orow = out + (ulong(t) * qheads + (h0 + qi)) * 128ul;
+                    reinterpret_cast<device float4*>(orow)[sl] = float4(0.0f);
+                }
+            }
+            return;
+        }
+        device const ushort* ring_k_bf16 = reinterpret_cast<device const ushort*>(keys);
+        device const ushort* ring_v_bf16 = reinterpret_cast<device const ushort*>(values);
+        const float scale_log2e = scale * 1.4426950408889634f;
+        float4 qv[4];
+        float4 acc[4];
+        float rmax[4];
+        float denom[4];
+        #pragma unroll
+        for (uint qi = 0u; qi < 4u; ++qi) {
+            device const float* qrow = q + (ulong(t) * qheads + (h0 + qi)) * 128ul;
+            qv[qi] = reinterpret_cast<device const float4*>(qrow)[sl] * scale_log2e;
+            acc[qi] = float4(0.0f);
+            rmax[qi] = -INFINITY;
+            denom[qi] = 0.0f;
+        }
+        for (uint j = sg; j < row_vis; j += GQA4_SG) {
+            float4 kv;
+            float4 vv;
+            if (j < context) {
+                ulong off = (ulong(j) * kheads + kvh) * 128ul;
+                ushort4 kb = reinterpret_cast<device const ushort4*>(ring_k_bf16 + off)[sl];
+                ushort4 vb = reinterpret_cast<device const ushort4*>(ring_v_bf16 + off)[sl];
+                kv = float4(
+                    dflash_bf16_to_f32(kb.x),
+                    dflash_bf16_to_f32(kb.y),
+                    dflash_bf16_to_f32(kb.z),
+                    dflash_bf16_to_f32(kb.w));
+                vv = float4(
+                    dflash_bf16_to_f32(vb.x),
+                    dflash_bf16_to_f32(vb.y),
+                    dflash_bf16_to_f32(vb.z),
+                    dflash_bf16_to_f32(vb.w));
+            } else {
+                ulong boff = (ulong(j - context) * kheads + kvh) * 128ul;
+                kv = reinterpret_cast<device const float4*>(block_keys + boff)[sl];
+                vv = reinterpret_cast<device const float4*>(block_values + boff)[sl];
+            }
+            #pragma unroll
+            for (uint qi = 0u; qi < 4u; ++qi) {
+                float partial = fma(qv[qi].x, kv.x, fma(qv[qi].y, kv.y, fma(qv[qi].z, kv.z, qv[qi].w * kv.w)));
+                float score = simd_sum(partial);
+                if (score > rmax[qi]) {
+                    float rescale = (denom[qi] > 0.0f) ? fast::exp2(rmax[qi] - score) : 0.0f;
+                    denom[qi] = fma(denom[qi], rescale, 1.0f);
+                    acc[qi] = fma(acc[qi], float4(rescale), vv);
+                    rmax[qi] = score;
+                } else {
+                    float weight = fast::exp2(score - rmax[qi]);
+                    denom[qi] += weight;
+                    acc[qi] = fma(float4(weight), vv, acc[qi]);
+                }
+            }
+        }
+        threadgroup float4 sm_acc[GQA4_SG][32];
+        threadgroup float sm_max[GQA4_SG];
+        threadgroup float sm_den[GQA4_SG];
+        #pragma unroll
+        for (uint qi = 0u; qi < 4u; ++qi) {
+            sm_acc[sg][sl] = acc[qi];
+            if (sl == 0u) {
+                sm_max[sg] = rmax[qi];
+                sm_den[sg] = denom[qi];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0u) {
+                float gmax = -INFINITY;
+                #pragma unroll
+                for (uint s = 0u; s < GQA4_SG; ++s) {
+                    if (sm_den[s] > 0.0f) {
+                        gmax = max(gmax, sm_max[s]);
+                    }
+                }
+                float gden = 0.0f;
+                float4 gacc = float4(0.0f);
+                #pragma unroll
+                for (uint s = 0u; s < GQA4_SG; ++s) {
+                    if (sm_den[s] > 0.0f) {
+                        float w = fast::exp2(sm_max[s] - gmax);
+                        gden = fma(sm_den[s], w, gden);
+                        gacc = fma(sm_acc[s][sl], float4(w), gacc);
+                    }
+                }
+                float inv = gden > 0.0f ? 1.0f / gden : 0.0f;
+                device float* orow = out + (ulong(t) * qheads + (h0 + qi)) * 128ul;
+                reinterpret_cast<device float4*>(orow)[sl] = gacc * inv;
+            }
+            if (qi < 3u) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        return;
+    }
+
     uint t = group.x;
     uint h = group.y;
     if (t >= rows) {
@@ -1948,6 +2068,7 @@ kernel void dflash_draft_split_qkv(device const float* qkv [[buffer(0)]],       
     uint qheads = dims.y;
     uint kheads = dims.z;
     uint head_dim = dims.w;
+
     uint t = group.x;
     uint head_idx = group.y;
     if (t >= rows || head_idx >= (qheads + kheads) || head_dim == 0u || lane >= DRAFT_SPLIT_QKV_LANES) {

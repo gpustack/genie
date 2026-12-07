@@ -29,14 +29,15 @@ use metal::kv_pool::KvFormat;
 use metal::nn::{
     build_interleaved_mrope_selector, encode_block_indexer_score, encode_block_indexer_topk,
     encode_block_pool_mean, encode_block_sparse_gqa, encode_block_sparse_gqa_direct,
-    encode_grouped_rmsnorm, encode_mrope_k, encode_mrope_q, BlockIndexerScoreShape,
-    BlockIndexerTopkShape, BlockPoolMeanShape, BlockSparseGqaDirectShape, BlockSparseGqaShape,
-    Buffer, Encoder, GpuError, GroupedRmsNormShape, MropeError, MropeShape,
+    encode_block_sparse_gqa_tree_direct, encode_grouped_rmsnorm, encode_mrope_k, encode_mrope_q,
+    BlockIndexerScoreShape, BlockIndexerTopkShape, BlockPoolMeanShape, BlockSparseGqaDirectShape,
+    BlockSparseGqaShape, Buffer, Encoder, GpuError, GroupedRmsNormShape, MropeError, MropeShape,
     BLOCK_INDEXER_SCORE_KERNEL, BLOCK_INDEXER_TOPK_KERNEL, BLOCK_POOL_MEAN_KERNEL,
     BLOCK_SPARSE_GQA_KERNEL, BLOCK_SPARSE_GQA_SPLIT_BF16_KERNEL,
     BLOCK_SPARSE_GQA_SPLIT_COMBINE_KERNEL, BLOCK_SPARSE_GQA_SPLIT_FP32_KERNEL,
-    BLOCK_SPARSE_GQA_SPLIT_INT8_KERNEL, BLOCK_SPARSE_TENSOR_KERNELS, GROUPED_RMSNORM_KERNEL,
-    MROPE_K_KERNEL, MROPE_Q_KERNEL,
+    BLOCK_SPARSE_GQA_SPLIT_INT8_KERNEL, BLOCK_SPARSE_GQA_TREE_SPLIT_BF16_KERNEL,
+    BLOCK_SPARSE_GQA_TREE_SPLIT_FP32_KERNEL, BLOCK_SPARSE_GQA_TREE_SPLIT_INT8_KERNEL,
+    BLOCK_SPARSE_TENSOR_KERNELS, GROUPED_RMSNORM_KERNEL, MROPE_K_KERNEL, MROPE_Q_KERNEL,
 };
 
 use crate::config::Qwen4TextConfig;
@@ -957,6 +958,9 @@ pub fn required_qsa_kernels() -> Vec<&'static str> {
         BLOCK_SPARSE_GQA_SPLIT_FP32_KERNEL,
         BLOCK_SPARSE_GQA_SPLIT_BF16_KERNEL,
         BLOCK_SPARSE_GQA_SPLIT_INT8_KERNEL,
+        BLOCK_SPARSE_GQA_TREE_SPLIT_FP32_KERNEL,
+        BLOCK_SPARSE_GQA_TREE_SPLIT_BF16_KERNEL,
+        BLOCK_SPARSE_GQA_TREE_SPLIT_INT8_KERNEL,
         BLOCK_SPARSE_GQA_SPLIT_COMBINE_KERNEL,
         MROPE_Q_KERNEL,
         MROPE_K_KERNEL,
@@ -1055,6 +1059,39 @@ pub fn encode_qsa_indexer_score_gpu(
         q_norm_scratch,
     )?;
 
+    encode_qsa_indexer_score_prenormed_gpu(
+        encoder,
+        cfg,
+        tokens,
+        num_blocks,
+        query_offset,
+        positions_rows,
+        q_norm_scratch,
+        positions,
+        mrope_selector,
+        q_rot_scratch,
+        pooled_k_cache,
+        scores_out,
+    )
+}
+
+/// GPU indexer query MRoPE + scoring for queries that have already been normalized
+/// across a multi-lane batch (`[tokens, num_heads * head_dim]` FP32).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_qsa_indexer_score_prenormed_gpu(
+    encoder: &Encoder<'_>,
+    cfg: &QsaIndexerConfig,
+    tokens: usize,
+    num_blocks: usize,
+    query_offset: usize,
+    positions_rows: usize,
+    q_norm: &Buffer,
+    positions: &Buffer,
+    mrope_selector: &Buffer,
+    q_rot_scratch: &Buffer,
+    pooled_k_cache: &Buffer,
+    scores_out: &Buffer,
+) -> Result<(), QsaError> {
     let mrope_shape = MropeShape::new(
         tokens,
         cfg.num_heads,
@@ -1068,7 +1105,7 @@ pub fn encode_qsa_indexer_score_gpu(
     encode_mrope_q(
         encoder,
         mrope_shape,
-        q_norm_scratch,
+        q_norm,
         positions,
         mrope_selector,
         q_rot_scratch,
@@ -1192,6 +1229,65 @@ pub fn encode_qsa_attention_direct_gpu(
     encode_block_sparse_gqa_direct(
         encoder,
         shape,
+        q,
+        k_cache,
+        v_cache,
+        block_indices,
+        query_ends,
+        out,
+        split_partial,
+        split_meta,
+        max_split_slots,
+    )?;
+    Ok(())
+}
+
+/// Encode tree-masked direct-KV (`Fp32` / `Bf16` / `Int8`) block-sparse GQA on
+/// Metal GPU for speculative tree verification (`tokens <= 16`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_qsa_attention_tree_direct_gpu(
+    encoder: &Encoder<'_>,
+    tokens: usize,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    block_topk: usize,
+    compress_ratio: usize,
+    cache_len: usize,
+    tree_base: usize,
+    anc_masks: &[u32],
+    kv_format: KvFormat,
+    kv_row_bytes: usize,
+    kv_scales_offset: usize,
+    scale: f32,
+    q: &Buffer,
+    k_cache: &Buffer,
+    v_cache: &Buffer,
+    block_indices: &Buffer,
+    query_ends: &Buffer,
+    out: &Buffer,
+    split_partial: &Buffer,
+    split_meta: &Buffer,
+    max_split_slots: usize,
+) -> Result<(), QsaError> {
+    let shape = BlockSparseGqaDirectShape::new(
+        tokens,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        block_topk,
+        compress_ratio,
+        cache_len,
+        kv_format,
+        kv_row_bytes,
+        kv_scales_offset,
+        scale,
+    )?;
+    encode_block_sparse_gqa_tree_direct(
+        encoder,
+        shape,
+        tree_base,
+        anc_masks,
         q,
         k_cache,
         v_cache,

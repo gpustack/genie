@@ -2475,11 +2475,13 @@ fn speculative_verify_partial_accept_rollback_and_tap_capture_match_decode_and_c
                     session: &mut sess_spec_a,
                     token_ids: cand_a,
                     positions: None,
+                    tree: None,
                 },
                 Qwen4SpecLaneInput {
                     session: &mut sess_spec_b,
                     token_ids: cand_b,
                     positions: None,
+                    tree: None,
                 },
             ];
             model.forward_speculative_lanes(&mut inputs).unwrap()
@@ -2654,21 +2656,25 @@ fn q4g64_multi_lane_c4_speculative_verify_rollback_and_tap_parity() {
                     session: &mut s0[0],
                     token_ids: round[0].0,
                     positions: None,
+                    tree: None,
                 },
                 Qwen4SpecLaneInput {
                     session: &mut s1[0],
                     token_ids: round[1].0,
                     positions: None,
+                    tree: None,
                 },
                 Qwen4SpecLaneInput {
                     session: &mut s2[0],
                     token_ids: round[2].0,
                     positions: None,
+                    tree: None,
                 },
                 Qwen4SpecLaneInput {
                     session: &mut s3[0],
                     token_ids: round[3].0,
                     positions: None,
+                    tree: None,
                 },
             ];
             model.forward_speculative_lanes(&mut inputs).unwrap()
@@ -2710,5 +2716,174 @@ fn q4g64_multi_lane_c4_speculative_verify_rollback_and_tap_parity() {
             }
             row_off += cands.len();
         }
+    }
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn speculative_tree_verify_matches_sequential_decode_across_all_branches_and_kv_formats() {
+    use qwen4::{Qwen4SpecLaneInput, Qwen4SpecTreeSpec};
+
+    let fixture = build_synthetic_checkpoint(
+        "spec_tree_verify",
+        LinearWeightMode::Bf16,
+        MoeStorageKind::SwitchMlp,
+        false,
+        false,
+    );
+
+    // 8-node branching tree:
+    //   0 (root) -> 1 -> 3 -> 6
+    //            -> 2 -> 4
+    //                 -> 5 -> 7
+    let parents: [i32; 8] = [-1, 0, 0, 1, 2, 2, 3, 5];
+    let depths: [usize; 8] = [0, 1, 1, 2, 2, 2, 3, 3];
+    let anc_masks: [u32; 8] = [
+        0b0000_0001, // 0
+        0b0000_0011, // 1: {0,1}
+        0b0000_0101, // 2: {0,2}
+        0b0000_1011, // 3: {0,1,3}
+        0b0001_0101, // 4: {0,2,4}
+        0b0010_0101, // 5: {0,2,5}
+        0b0100_1011, // 6: {0,1,3,6}
+        0b1010_0101, // 7: {0,2,5,7}
+    ];
+    let build_gdn_conv_idx = |pars: &[i32]| -> Vec<i32> {
+        let mut out = Vec::with_capacity(pars.len() * 4);
+        for t in 0..pars.len() {
+            let mut taps = [0i32; 4];
+            let mut cur = t as i32;
+            let mut past = 0i32;
+            for back in 0..4 {
+                taps[3 - back] = if cur >= 0 { 3 + cur } else { 3 - past };
+                if cur >= 0 {
+                    cur = pars[cur as usize];
+                    if cur < 0 {
+                        past = 1;
+                    }
+                } else {
+                    past += 1;
+                }
+            }
+            out.extend_from_slice(&taps);
+        }
+        out
+    };
+    let conv_indices = build_gdn_conv_idx(&parents);
+
+    for kv_fmt in [KvFormat::Fp32, KvFormat::Bf16, KvFormat::Int8] {
+        let mut model = Qwen4Model::open(
+            fixture.dir.path(),
+            Qwen4RuntimeOptions::default()
+                .with_kv_format(kv_fmt)
+                .with_load_vision(false),
+        )
+        .expect("open Qwen4Model");
+        let vocab = model.text_config().vocab_size;
+        // 4 tokens -> Round 1 accepts 4 (seq=8, both dense <= block_topk=2),
+        // Round 2 accepts 3 (seq=11, both dense <= block_topk=2), follow-up decodes token 12 (sparse)!
+        let prompt = [3u32, 7, 11, 15];
+
+        let mut sess_tree = model.create_session(64).unwrap();
+        let mut sess_ref = model.create_session(64).unwrap();
+        model
+            .forward_prefill(&mut sess_tree, &prompt, None, None)
+            .unwrap();
+        model
+            .forward_prefill(&mut sess_ref, &prompt, None, None)
+            .unwrap();
+
+        // Round 1: verify 8-node tree, accept non-contiguous branch `[0, 2, 5, 7]`.
+        let tree_tokens1 = [31u32, 35, 39, 43, 47, 51, 55, 59];
+        let old_len1 = sess_tree.seq_len();
+        let pos1: Vec<[i32; 3]> = depths
+            .iter()
+            .map(|&d| {
+                let p = (old_len1 + d) as i32;
+                [p, p, p]
+            })
+            .collect();
+        let logits1 = {
+            let mut inputs = [Qwen4SpecLaneInput {
+                session: &mut sess_tree,
+                token_ids: &tree_tokens1,
+                positions: Some(&pos1),
+                tree: Some(Qwen4SpecTreeSpec {
+                    parents: &parents,
+                    ancestor_masks: &anc_masks,
+                    conv_indices: &conv_indices,
+                }),
+            }];
+            model.forward_speculative_lanes(&mut inputs).unwrap()
+        };
+        let accept_nodes1 = [0usize, 2, 5, 7];
+        let accept_toks1: Vec<u32> = accept_nodes1.iter().map(|&n| tree_tokens1[n]).collect();
+        model
+            .finish_speculative_tree_lane(&mut sess_tree, &accept_nodes1, &accept_toks1)
+            .unwrap();
+
+        for (&node, &tok) in accept_nodes1.iter().zip(&accept_toks1) {
+            let ref_row = model.forward_decode(&mut sess_ref, tok, None).unwrap();
+            let got_row = &logits1[node * vocab..(node + 1) * vocab];
+            let cos = min_row_cosine(&ref_row, got_row, vocab);
+            assert!(
+                cos >= 0.999,
+                "tree round 1 ({kv_fmt:?}) node {node} cos={cos}"
+            );
+        }
+
+        // Round 2: verify a SECOND tree right after deferred compaction of Round 1
+        // (without explicit flush!), accepting a DIFFERENT branch `[0, 1, 3]`!
+        let tree_tokens2 = [4u32, 8, 12, 16, 20, 24, 28, 32];
+        let old_len2 = sess_tree.seq_len();
+        let pos2: Vec<[i32; 3]> = depths
+            .iter()
+            .map(|&d| {
+                let p = (old_len2 + d) as i32;
+                [p, p, p]
+            })
+            .collect();
+        let logits2 = {
+            let mut inputs = [Qwen4SpecLaneInput {
+                session: &mut sess_tree,
+                token_ids: &tree_tokens2,
+                positions: Some(&pos2),
+                tree: Some(Qwen4SpecTreeSpec {
+                    parents: &parents,
+                    ancestor_masks: &anc_masks,
+                    conv_indices: &conv_indices,
+                }),
+            }];
+            model.forward_speculative_lanes(&mut inputs).unwrap()
+        };
+        let accept_nodes2 = [0usize, 1, 3];
+        let accept_toks2: Vec<u32> = accept_nodes2.iter().map(|&n| tree_tokens2[n]).collect();
+        model
+            .finish_speculative_tree_lane(&mut sess_tree, &accept_nodes2, &accept_toks2)
+            .unwrap();
+
+        for (&node, &tok) in accept_nodes2.iter().zip(&accept_toks2) {
+            let ref_row = model.forward_decode(&mut sess_ref, tok, None).unwrap();
+            let got_row = &logits2[node * vocab..(node + 1) * vocab];
+            let cos = min_row_cosine(&ref_row, got_row, vocab);
+            assert!(
+                cos >= 0.999,
+                "tree round 2 ({kv_fmt:?}) node {node} cos={cos}"
+            );
+        }
+
+        // Follow-up plain decode after flushing deferred tree compaction (crosses into sparse!)
+        let follow_tok = 41u32;
+        let got_follow = model
+            .forward_decode(&mut sess_tree, follow_tok, None)
+            .unwrap();
+        let ref_follow = model
+            .forward_decode(&mut sess_ref, follow_tok, None)
+            .unwrap();
+        let cos_follow = min_row_cosine(&ref_follow, &got_follow, vocab);
+        assert!(
+            cos_follow >= 0.999,
+            "post-tree follow-up decode ({kv_fmt:?}) cos={cos_follow}"
+        );
     }
 }

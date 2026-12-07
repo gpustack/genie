@@ -702,15 +702,14 @@ fn block_indexer_topk_matches_cpu_exact_across_ties_signed_zero_dense_and_large_
         assert_eq!(got_blk, ref_blk, "block_indices mismatch on mixed/tie case");
     }
 
-    // Case 2: Large 16K-KV sparse selection (`num_blocks = 4096 > 2048` uncached radix path,
-    // `topk_blocks = 512`, heavy quantized ties).
-    {
+    // Case 2: Large 128K-KV boundary (`num_blocks = 4096`, cached 16-key register path,
+    // `topk_blocks = 512`, heavy quantized ties) plus `num_blocks = 4608 > 4096` uncached fallback.
+    for num_blocks in [4096usize, 4608usize] {
         let tokens = 6usize;
         let block_size = 4usize;
         let topk_blocks = 512usize;
-        let query_offset = 16_384 - tokens;
-        let num_blocks = 4096usize;
-        let mut scores: Vec<f32> = det_vec(tokens * num_blocks, 4242)
+        let query_offset = num_blocks * block_size - tokens;
+        let mut scores: Vec<f32> = det_vec(tokens * num_blocks, 4242 + num_blocks as u64)
             .into_iter()
             .map(|v| v * 4.0)
             .collect();
@@ -752,7 +751,10 @@ fn block_indexer_topk_matches_cpu_exact_across_ties_signed_zero_dense_and_large_
             false,
         );
         assert_eq!(got_qe, ref_qe);
-        assert_eq!(got_blk, ref_blk, "16K sparse topk=512 mismatch");
+        assert_eq!(
+            got_blk, ref_blk,
+            "sparse topk=512 mismatch for num_blocks={num_blocks}"
+        );
     }
 
     // Case 3: `dense_only = true` fast path (does not read scores).
@@ -3075,4 +3077,626 @@ fn pass3_hc_mxu_r1_and_gdn_decode_prep_bf16_strided_parity_and_negative_controls
         ms19_diff < 1e-3,
         "hc_up_gated_mix_w4a16_mxu_m16 mixed_scales diff {ms19_diff}"
     );
+}
+
+#[test]
+fn block_indexer_score_tensor_and_qsa_multirow_int8_match_reference() {
+    use metal::nn::gated_hc::{encode_qsa_multirow_prep_int8_batched4_f32, QsaMultirowLaneArg};
+    use metal::nn::loop_ops::{encode_copy_f32, COPY_F32_KERNEL, COPY_VEC4_F32_KERNEL};
+    use metal::nn::{MROPE_K_KERNEL, MROPE_Q_KERNEL};
+
+    let mut kernels = required_gated_hc_kernels();
+    kernels.extend_from_slice(&[
+        COPY_F32_KERNEL,
+        COPY_VEC4_F32_KERNEL,
+        MROPE_Q_KERNEL,
+        MROPE_K_KERNEL,
+    ]);
+    kernels.extend_from_slice(STATE_CODEC_KERNELS);
+    let device = Device::open(&kernels).expect("open Metal device");
+
+    // 1. `block_indexer_score_tensor_f32` (num_blocks = 131 >= 64, tokens = 25, non-multiple tiles).
+    let tokens = 25usize;
+    let num_heads = 4usize;
+    let head_dim = 128usize;
+    let num_blocks = 131usize;
+    let block_size = 4usize;
+    let query_offset = 460usize; // complete blocks range from 115..=121 (tests partial + causal skip)
+    let q_idx = det_vec(tokens * num_heads * head_dim, 1201);
+    let pooled_k = det_vec(num_blocks * head_dim, 1202);
+    let q_buf = device.buffer_from_bytes(&f32_bytes(&q_idx)).unwrap();
+    let k_buf = device.buffer_from_bytes(&f32_bytes(&pooled_k)).unwrap();
+    let scores_buf = device.buffer(tokens * num_blocks * 4).unwrap();
+    let enc = device.encode().unwrap();
+    encode_block_indexer_score(
+        &enc,
+        BlockIndexerScoreShape::new(
+            tokens,
+            num_heads,
+            head_dim,
+            num_blocks,
+            block_size,
+            query_offset,
+        )
+        .unwrap(),
+        &q_buf,
+        &k_buf,
+        &scores_buf,
+    )
+    .unwrap();
+    enc.finish().unwrap();
+    let got_scores = read_f32(&scores_buf, tokens * num_blocks);
+
+    let f32_to_bf16_f64 = |v: f32| -> f64 {
+        let bits = v.to_bits();
+        let lsb = (bits >> 16) & 1;
+        let rounded = bits.wrapping_add(0x7FFF + lsb) & 0xFFFF_0000;
+        f64::from(f32::from_bits(rounded))
+    };
+    let mut max_err_fp64 = 0.0f32;
+    let mut max_err_bf16_ref = 0.0f32;
+    for t in 0..tokens {
+        let complete = (query_offset + t + 1) / block_size;
+        for b in 0..num_blocks {
+            let got = got_scores[t * num_blocks + b];
+            if b >= complete {
+                assert!(
+                    got == f32::NEG_INFINITY,
+                    "expected -inf at t={t}, b={b}, got {got}"
+                );
+            } else {
+                let mut total_fp64 = 0.0f64;
+                let mut total_bf16 = 0.0f64;
+                for h in 0..num_heads {
+                    let mut dot_fp64 = 0.0f64;
+                    let mut dot_bf16 = 0.0f64;
+                    for d in 0..head_dim {
+                        let qv = q_idx[(t * num_heads + h) * head_dim + d];
+                        let kv = pooled_k[b * head_dim + d];
+                        dot_fp64 += f64::from(qv) * f64::from(kv);
+                        dot_bf16 += f32_to_bf16_f64(qv) * f32_to_bf16_f64(kv);
+                    }
+                    if dot_fp64 > 0.0 {
+                        total_fp64 += dot_fp64;
+                    }
+                    if dot_bf16 > 0.0 {
+                        total_bf16 += dot_bf16;
+                    }
+                }
+                let ref_fp64 = (total_fp64 / (head_dim as f64).sqrt()) as f32;
+                let ref_bf16 = (total_bf16 / (head_dim as f64).sqrt()) as f32;
+                max_err_fp64 = max_err_fp64.max((got - ref_fp64).abs());
+                max_err_bf16_ref = max_err_bf16_ref.max((got - ref_bf16).abs());
+            }
+        }
+    }
+    assert!(
+        max_err_bf16_ref < 5e-3,
+        "block_indexer_score_tensor_f32 vs bf16-rounded ref diff {max_err_bf16_ref} (fp64 diff {max_err_fp64})"
+    );
+    assert!(
+        max_err_fp64 < 5e-2,
+        "block_indexer_score_tensor_f32 vs fp64 ref diff {max_err_fp64}"
+    );
+
+    // 2. `qsa_multirow_prep_int8_batched4_f32` vs unfused mrope + state_codec_quantize_i8_b32 + copy.
+    let nq = 16usize;
+    let nkv = 2usize;
+    let hd = 256usize;
+    let rotary_dim = 64usize;
+    let idx_hd = 128usize;
+    let q_dim = nq * hd;
+    let kv_dim = nkv * hd;
+    let kv_scales_offset = state_codec_i8_b32_scales_offset(kv_dim);
+    let kv_row_bytes = state_codec_i8_b32_layer_bytes(kv_dim).next_multiple_of(4);
+    let theta_base = 10_000_000.0f32;
+    let selector = build_interleaved_mrope_selector([11, 11, 10], rotary_dim).unwrap();
+    let selector_buf = device.buffer_from_bytes(&selector).unwrap();
+
+    // 2 lanes: lane 0 has 1 row at old_len=3, lane 1 has 7 rows at old_len=5 (total_rows=8).
+    let lane_cfg = [(0usize, 1usize, 3usize), (1usize, 7usize, 5usize)];
+    let total_rows = 8usize;
+    let cap = 16usize;
+    let q_norm = det_vec(total_rows * q_dim, 1301);
+    let k_norm = det_vec(total_rows * kv_dim, 1302);
+    let v_raw = det_vec(total_rows * kv_dim, 1303);
+    let idx_raw = det_vec(total_rows * idx_hd, 1304);
+    let q_norm_buf = device.buffer_from_bytes(&f32_bytes(&q_norm)).unwrap();
+    let k_norm_buf = device.buffer_from_bytes(&f32_bytes(&k_norm)).unwrap();
+    let v_raw_buf = device.buffer_from_bytes(&f32_bytes(&v_raw)).unwrap();
+    let idx_raw_buf = device.buffer_from_bytes(&f32_bytes(&idx_raw)).unwrap();
+
+    let mut pos_bufs = Vec::new();
+    let mut k_ref_bufs = Vec::new();
+    let mut v_ref_bufs = Vec::new();
+    let mut idx_ref_bufs = Vec::new();
+    let mut k_got_bufs = Vec::new();
+    let mut v_got_bufs = Vec::new();
+    let mut idx_got_bufs = Vec::new();
+    for (li, &(_ro, _rows, _old)) in lane_cfg.iter().enumerate() {
+        let mut pos_bytes = Vec::with_capacity(cap * 12);
+        for p in 0..cap {
+            let base = (p as i32) + (li as i32) * 17;
+            pos_bytes.extend_from_slice(&base.to_le_bytes());
+            pos_bytes.extend_from_slice(&(base + 1).to_le_bytes());
+            pos_bytes.extend_from_slice(&(base + 2).to_le_bytes());
+        }
+        pos_bufs.push(device.buffer_from_bytes(&pos_bytes).unwrap());
+        let zeros_kv = vec![0u8; cap * kv_row_bytes];
+        let zeros_idx = vec![0u8; cap * idx_hd * 4];
+        k_ref_bufs.push(device.buffer_from_bytes(&zeros_kv).unwrap());
+        v_ref_bufs.push(device.buffer_from_bytes(&zeros_kv).unwrap());
+        idx_ref_bufs.push(device.buffer_from_bytes(&zeros_idx).unwrap());
+        k_got_bufs.push(device.buffer_from_bytes(&zeros_kv).unwrap());
+        v_got_bufs.push(device.buffer_from_bytes(&zeros_kv).unwrap());
+        idx_got_bufs.push(device.buffer_from_bytes(&zeros_idx).unwrap());
+    }
+    let q_rot_ref = device.buffer(total_rows * q_dim * 4).unwrap();
+    let q_rot_got = device.buffer(total_rows * q_dim * 4).unwrap();
+    let k_rot_tmp = device.buffer(total_rows * kv_dim * 4).unwrap();
+
+    // Unfused reference path.
+    let enc_ref = device.encode().unwrap();
+    for (li, &(ro, rows, old_len)) in lane_cfg.iter().enumerate() {
+        let q_nv = device
+            .buffer_view(&q_norm_buf, ro * q_dim * 4, rows * q_dim * 4)
+            .unwrap();
+        let q_rv = device
+            .buffer_view(&q_rot_ref, ro * q_dim * 4, rows * q_dim * 4)
+            .unwrap();
+        let k_nv = device
+            .buffer_view(&k_norm_buf, ro * kv_dim * 4, rows * kv_dim * 4)
+            .unwrap();
+        let v_rv = device
+            .buffer_view(&v_raw_buf, ro * kv_dim * 4, rows * kv_dim * 4)
+            .unwrap();
+        let idx_sv = device
+            .buffer_view(&idx_raw_buf, ro * idx_hd * 4, rows * idx_hd * 4)
+            .unwrap();
+        let idx_dv = device
+            .buffer_view(&idx_ref_bufs[li], old_len * idx_hd * 4, rows * idx_hd * 4)
+            .unwrap();
+        encode_copy_f32(&enc_ref, &idx_sv, &idx_dv, rows * idx_hd).unwrap();
+        let q_mrope =
+            MropeShape::new(rows, nq, nkv, hd, rotary_dim, old_len, old_len + rows, cap).unwrap();
+        encode_mrope_q(
+            &enc_ref,
+            q_mrope,
+            &q_nv,
+            &pos_bufs[li],
+            &selector_buf,
+            &q_rv,
+        )
+        .unwrap();
+        let pos_step = device
+            .buffer_view(&pos_bufs[li], old_len * 12, rows * 12)
+            .unwrap();
+        let k_mrope = MropeShape::new(rows, nq, nkv, hd, rotary_dim, 0, rows, rows).unwrap();
+        encode_mrope_k(
+            &enc_ref,
+            k_mrope,
+            &k_nv,
+            &pos_step,
+            &selector_buf,
+            &k_rot_tmp,
+        )
+        .unwrap();
+        let sc_shape = StateCodecShape {
+            layers: rows,
+            elements_per_layer: kv_dim,
+            state_layer_bytes: kv_dim * 4,
+            encoded_layer_bytes: kv_row_bytes,
+        };
+        encode_state_codec_quantize_i8_b32(
+            &enc_ref,
+            sc_shape,
+            &k_rot_tmp,
+            0,
+            &k_ref_bufs[li],
+            old_len * kv_row_bytes,
+        )
+        .unwrap();
+        encode_state_codec_quantize_i8_b32(
+            &enc_ref,
+            sc_shape,
+            &v_rv,
+            0,
+            &v_ref_bufs[li],
+            old_len * kv_row_bytes,
+        )
+        .unwrap();
+    }
+    enc_ref.finish().unwrap();
+
+    // Fused Int8 batched path.
+    let prep_shape = QsaDecodePrepShape::new(nq, nkv, hd, rotary_dim, idx_hd, theta_base).unwrap();
+    let lanes: Vec<QsaMultirowLaneArg<'_>> = lane_cfg
+        .iter()
+        .enumerate()
+        .map(|(li, &(ro, rows, old_len))| QsaMultirowLaneArg {
+            row_offset: ro,
+            rows,
+            old_len,
+            positions_buf: &pos_bufs[li],
+            k_cache: &k_got_bufs[li],
+            v_cache: &v_got_bufs[li],
+            idx_raw_cache: &idx_got_bufs[li],
+        })
+        .collect();
+    let enc_got = device.encode().unwrap();
+    encode_qsa_multirow_prep_int8_batched4_f32(
+        &enc_got,
+        prep_shape,
+        kv_row_bytes,
+        kv_scales_offset,
+        &lanes,
+        total_rows,
+        &q_norm_buf,
+        &k_norm_buf,
+        &v_raw_buf,
+        &idx_raw_buf,
+        &selector_buf,
+        &q_rot_got,
+    )
+    .unwrap();
+    enc_got.finish().unwrap();
+
+    let q_diff = max_abs_diff(
+        &read_f32(&q_rot_ref, total_rows * q_dim),
+        &read_f32(&q_rot_got, total_rows * q_dim),
+    );
+    assert!(q_diff < 1e-6, "qsa_multirow_prep_int8 q_rot diff {q_diff}");
+
+    for li in 0..lane_cfg.len() {
+        let kr = k_ref_bufs[li].read_range(0, cap * kv_row_bytes).unwrap();
+        let kg = k_got_bufs[li].read_range(0, cap * kv_row_bytes).unwrap();
+        assert_eq!(
+            kr, kg,
+            "lane {li} Int8 k_cache must match unfused bit-for-bit"
+        );
+
+        let vr = v_ref_bufs[li].read_range(0, cap * kv_row_bytes).unwrap();
+        let vg = v_got_bufs[li].read_range(0, cap * kv_row_bytes).unwrap();
+        assert_eq!(
+            vr, vg,
+            "lane {li} Int8 v_cache must match unfused bit-for-bit"
+        );
+
+        assert_eq!(
+            read_f32(&idx_ref_bufs[li], cap * idx_hd),
+            read_f32(&idx_got_bufs[li], cap * idx_hd),
+            "lane {li} idx_raw_cache must match bit-for-bit"
+        );
+    }
+}
+
+#[test]
+fn speculative_tree_ple_conv_qsa_attention_and_compaction_match_reference() {
+    use metal::nn::gated_hc::{
+        encode_block_sparse_gqa_tree_direct, encode_dilated_conv1d_silu_add_tree,
+        encode_qsa_compact_tree_kv,
+    };
+
+    let mut kernels = required_gated_hc_kernels();
+    kernels.extend_from_slice(STATE_CODEC_KERNELS);
+    let device = Device::open(&kernels).expect("open Metal device");
+
+    // 1. `dilated_conv1d_silu_add_tree_f32` on a branching 6-node tree (kernel=4, dilation=3, state_len=9).
+    // Tree parents: [-1, 0, 0, 1, 2, 3] -> path [0, 1, 3, 5] and path [0, 2, 4].
+    let parents: [i32; 6] = [-1, 0, 0, 1, 2, 3];
+    let tokens = parents.len();
+    let channels = 64usize;
+    let kernel_size = 4usize;
+    let dilation = 3usize;
+    let state_len = (kernel_size - 1) * dilation;
+    let x = det_vec(tokens * channels, 1401);
+    let w = det_vec(channels * kernel_size, 1402);
+    let state = det_vec(state_len * channels, 1403);
+    let res_a = det_vec(tokens * channels, 1404);
+    let res_b = det_vec(tokens * channels, 1405);
+
+    let mut conv_idx = vec![-1i32; tokens * kernel_size];
+    for t in 0..tokens {
+        for k in 0..kernel_size {
+            let dist = (kernel_size - 1 - k) * dilation;
+            let mut cur = t as i32;
+            let mut past = 0usize;
+            for _ in 0..dist {
+                if cur >= 0 {
+                    cur = parents[cur as usize];
+                    if cur < 0 {
+                        past = 1;
+                    }
+                } else {
+                    past += 1;
+                }
+            }
+            conv_idx[t * kernel_size + k] = if cur >= 0 {
+                (state_len as i32) + cur
+            } else {
+                (state_len as i32) - (past as i32)
+            };
+        }
+    }
+
+    let x_buf = device.buffer_from_bytes(&f32_bytes(&x)).unwrap();
+    let w_buf = device.buffer_from_bytes(&f32_bytes(&w)).unwrap();
+    let st_buf = device.buffer_from_bytes(&f32_bytes(&state)).unwrap();
+    let ra_buf = device.buffer_from_bytes(&f32_bytes(&res_a)).unwrap();
+    let rb_buf = device.buffer_from_bytes(&f32_bytes(&res_b)).unwrap();
+    let idx_buf = device.buffer_from_bytes(&i32_bytes(&conv_idx)).unwrap();
+    let out_buf = device.buffer(tokens * channels * 4).unwrap();
+    let enc = device.encode().unwrap();
+    encode_dilated_conv1d_silu_add_tree(
+        &enc,
+        DilatedConvShape::new(tokens, channels, kernel_size, dilation).unwrap(),
+        &x_buf,
+        &w_buf,
+        &st_buf,
+        &ra_buf,
+        &rb_buf,
+        &idx_buf,
+        &out_buf,
+    )
+    .unwrap();
+    enc.finish().unwrap();
+    let got_conv = read_f32(&out_buf, tokens * channels);
+    // Verify state was not mutated and outputs match FP64 along each branch.
+    assert_eq!(read_f32(&st_buf, state_len * channels), state);
+    for t in 0..tokens {
+        for c in 0..channels {
+            let mut acc = 0.0f64;
+            for k in 0..kernel_size {
+                let s = conv_idx[t * kernel_size + k];
+                let xv = if s < 0 {
+                    0.0
+                } else if (s as usize) < state_len {
+                    f64::from(state[(s as usize) * channels + c])
+                } else {
+                    f64::from(x[((s as usize) - state_len) * channels + c])
+                };
+                acc += f64::from(w[c * kernel_size + k]) * xv;
+            }
+            let silu = acc / (1.0 + (-acc).exp());
+            let expected = (f64::from(res_a[t * channels + c])
+                + f64::from(res_b[t * channels + c])
+                + silu) as f32;
+            let got = got_conv[t * channels + c];
+            assert!(
+                (got - expected).abs() < 1e-5,
+                "dilated_conv1d_tree mismatch at t={t}, c={c}: got={got}, expected={expected}"
+            );
+        }
+    }
+
+    // 2. `block_sparse_gqa_tree_direct` across FP32, BF16, and Int8 (`hd = 256`, `gqa = 8`).
+    // Prefix length `tree_base = 22` -> 5 complete blocks (0..20) + 2 prefix tail tokens (20, 21)
+    // + 6 tree tokens (22..28) with branching ancestor masks!
+    let tree_base = 22usize;
+    let cache_len = tree_base + tokens;
+    let block_size = 4usize;
+    let topk_blocks = 3usize;
+    let nq = 16usize;
+    let nkv = 2usize;
+    let hd = 256usize;
+    let kv_dim = nkv * hd;
+    let scale = 1.0f32 / (hd as f32).sqrt();
+    let anc_masks: [u32; 6] = [
+        0b000001, // 0
+        0b000011, // 1 -> {0,1}
+        0b000101, // 2 -> {0,2}
+        0b001011, // 3 -> {0,1,3}
+        0b010101, // 4 -> {0,2,4}
+        0b101011, // 5 -> {0,1,3,5}
+    ];
+    let q = det_vec(tokens * nq * hd, 1410);
+    let k_f32 = det_vec(cache_len * kv_dim, 1411);
+    let v_f32 = det_vec(cache_len * kv_dim, 1412);
+    let mut blk_indices = Vec::with_capacity(tokens * topk_blocks);
+    for t in 0..tokens {
+        blk_indices.extend_from_slice(&[0i32, 2, if t % 2 == 0 { 4 } else { -1 }]);
+    }
+    let query_ends = vec![cache_len as i32; tokens];
+
+    let q_buf = device.buffer_from_bytes(&f32_bytes(&q)).unwrap();
+    let k_f32_buf = device.buffer_from_bytes(&f32_bytes(&k_f32)).unwrap();
+    let v_f32_buf = device.buffer_from_bytes(&f32_bytes(&v_f32)).unwrap();
+    let bi_buf = device.buffer_from_bytes(&i32_bytes(&blk_indices)).unwrap();
+    let qe_buf = device.buffer_from_bytes(&i32_bytes(&query_ends)).unwrap();
+    let max_split_slots = 128 * nq;
+    let partial_buf = device
+        .buffer(block_sparse_split_partial_bytes(max_split_slots, hd))
+        .unwrap();
+    let meta_buf = device
+        .buffer(block_sparse_split_meta_bytes(max_split_slots))
+        .unwrap();
+
+    // Prepare BF16 and Int8 KV buffers from the exact same FP32 K/V.
+    let bf16_row_bytes = kv_dim * 2;
+    let k_bf16_buf = device.buffer(cache_len * bf16_row_bytes).unwrap();
+    let v_bf16_buf = device.buffer(cache_len * bf16_row_bytes).unwrap();
+    let i8_scales_off = state_codec_i8_b32_scales_offset(kv_dim);
+    let i8_row_bytes = state_codec_i8_b32_layer_bytes(kv_dim).next_multiple_of(4);
+    let k_i8_buf = device.buffer(cache_len * i8_row_bytes).unwrap();
+    let v_i8_buf = device.buffer(cache_len * i8_row_bytes).unwrap();
+    let bf16_shape = StateCodecShape {
+        layers: cache_len,
+        elements_per_layer: kv_dim,
+        state_layer_bytes: kv_dim * 4,
+        encoded_layer_bytes: bf16_row_bytes,
+    };
+    let enc_kv = device.encode().unwrap();
+    encode_state_codec_f32_to_bf16(&enc_kv, bf16_shape, &k_f32_buf, 0, &k_bf16_buf, 0).unwrap();
+    encode_state_codec_f32_to_bf16(&enc_kv, bf16_shape, &v_f32_buf, 0, &v_bf16_buf, 0).unwrap();
+    let sc_shape = StateCodecShape {
+        layers: cache_len,
+        elements_per_layer: kv_dim,
+        state_layer_bytes: kv_dim * 4,
+        encoded_layer_bytes: i8_row_bytes,
+    };
+    encode_state_codec_quantize_i8_b32(&enc_kv, sc_shape, &k_f32_buf, 0, &k_i8_buf, 0).unwrap();
+    encode_state_codec_quantize_i8_b32(&enc_kv, sc_shape, &v_f32_buf, 0, &v_i8_buf, 0).unwrap();
+    enc_kv.finish().unwrap();
+
+    // FP64 reference over selected blocks + prefix tail [20, 21] + masked tree nodes [22..28).
+    let mut ref_out = vec![0.0f32; tokens * nq * hd];
+    let gqa = nq / nkv;
+    for t in 0..tokens {
+        let mut vis = Vec::new();
+        for slot in 0..topk_blocks {
+            let b = blk_indices[t * topk_blocks + slot];
+            if b >= 0 {
+                for off in 0..block_size {
+                    vis.push((b as usize) * block_size + off);
+                }
+            }
+        }
+        let tail_start = (tree_base / block_size) * block_size;
+        for kp in tail_start..cache_len {
+            if kp < tree_base || ((anc_masks[t] >> (kp - tree_base)) & 1) != 0 {
+                vis.push(kp);
+            }
+        }
+        for qh in 0..nq {
+            let kvh = qh / gqa;
+            let mut max_s = f64::NEG_INFINITY;
+            let mut scores = Vec::with_capacity(vis.len());
+            for &kp in &vis {
+                let mut dot = 0.0f64;
+                for d in 0..hd {
+                    dot += f64::from(q[(t * nq + qh) * hd + d])
+                        * f64::from(k_f32[(kp * nkv + kvh) * hd + d]);
+                }
+                let s = dot * f64::from(scale);
+                max_s = max_s.max(s);
+                scores.push(s);
+            }
+            let mut sum_w = 0.0f64;
+            let mut acc = vec![0.0f64; hd];
+            for (&kp, &s) in vis.iter().zip(&scores) {
+                let w = (s - max_s).exp();
+                sum_w += w;
+                for d in 0..hd {
+                    acc[d] += w * f64::from(v_f32[(kp * nkv + kvh) * hd + d]);
+                }
+            }
+            for d in 0..hd {
+                ref_out[(t * nq + qh) * hd + d] = (acc[d] / sum_w) as f32;
+            }
+        }
+    }
+
+    for (fmt, row_b, sc_off, kb, vb, tol) in [
+        (
+            KvFormat::Fp32,
+            kv_dim * 4,
+            0,
+            &k_f32_buf,
+            &v_f32_buf,
+            1e-4f32,
+        ),
+        (
+            KvFormat::Bf16,
+            bf16_row_bytes,
+            0,
+            &k_bf16_buf,
+            &v_bf16_buf,
+            8e-3f32,
+        ),
+        (
+            KvFormat::Int8,
+            i8_row_bytes,
+            i8_scales_off,
+            &k_i8_buf,
+            &v_i8_buf,
+            2e-2f32,
+        ),
+    ] {
+        let out_buf = device.buffer(tokens * nq * hd * 4).unwrap();
+        let shape = BlockSparseGqaDirectShape::new(
+            tokens,
+            nq,
+            nkv,
+            hd,
+            topk_blocks,
+            block_size,
+            cache_len,
+            fmt,
+            row_b,
+            sc_off,
+            scale,
+        )
+        .unwrap();
+        let enc_t = device.encode().unwrap();
+        encode_block_sparse_gqa_tree_direct(
+            &enc_t,
+            shape,
+            tree_base,
+            &anc_masks,
+            &q_buf,
+            kb,
+            vb,
+            &bi_buf,
+            &qe_buf,
+            &out_buf,
+            &partial_buf,
+            &meta_buf,
+            max_split_slots,
+        )
+        .unwrap();
+        enc_t.finish().unwrap();
+        let got = read_f32(&out_buf, tokens * nq * hd);
+        let diff = max_abs_diff(&got, &ref_out);
+        assert!(
+            diff < tol,
+            "block_sparse_gqa_tree_direct ({fmt:?}) diff {diff} >= tol {tol}"
+        );
+    }
+
+    // 3. `qsa_compact_tree_kv` in-place compaction on path [0, 2, 4].
+    let path = [0usize, 2, 4];
+    let idx_row_bytes = 128 * 4;
+    let idx_raw = det_vec(cache_len * 128, 1420);
+    let idx_buf = device.buffer_from_bytes(&f32_bytes(&idx_raw)).unwrap();
+    let k_before = k_bf16_buf
+        .read_range(0, cache_len * bf16_row_bytes)
+        .unwrap();
+    let v_before = v_bf16_buf
+        .read_range(0, cache_len * bf16_row_bytes)
+        .unwrap();
+    let enc_c = device.encode().unwrap();
+    encode_qsa_compact_tree_kv(
+        &enc_c,
+        tree_base,
+        &path,
+        bf16_row_bytes,
+        idx_row_bytes,
+        &k_bf16_buf,
+        &v_bf16_buf,
+        &idx_buf,
+    )
+    .unwrap();
+    enc_c.finish().unwrap();
+    let k_after = k_bf16_buf
+        .read_range(0, cache_len * bf16_row_bytes)
+        .unwrap();
+    let v_after = v_bf16_buf
+        .read_range(0, cache_len * bf16_row_bytes)
+        .unwrap();
+    let idx_after = read_f32(&idx_buf, cache_len * 128);
+    for (i, &node) in path.iter().enumerate() {
+        let dst = (tree_base + i) * bf16_row_bytes;
+        let src = (tree_base + node) * bf16_row_bytes;
+        assert_eq!(
+            &k_after[dst..dst + bf16_row_bytes],
+            &k_before[src..src + bf16_row_bytes]
+        );
+        assert_eq!(
+            &v_after[dst..dst + bf16_row_bytes],
+            &v_before[src..src + bf16_row_bytes]
+        );
+        let idst = (tree_base + i) * 128;
+        let isrc = (tree_base + node) * 128;
+        assert_eq!(&idx_after[idst..idst + 128], &idx_raw[isrc..isrc + 128]);
+    }
 }

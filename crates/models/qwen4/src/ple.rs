@@ -20,9 +20,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use metal::nn::{
-    encode_dilated_conv1d_silu_add, encode_gated_broadcast_mul, encode_grouped_rmsnorm,
-    w4a8_scales_bytes, Buffer, Device, DilatedConvShape, Encoder, GatedBroadcastMulShape, GpuError,
-    GroupedRmsNormShape,
+    encode_dilated_conv1d_silu_add, encode_dilated_conv1d_silu_add_tree,
+    encode_gated_broadcast_mul, encode_grouped_rmsnorm, w4a8_scales_bytes, Buffer, Device,
+    DilatedConvShape, Encoder, GatedBroadcastMulShape, GpuError, GroupedRmsNormShape,
 };
 
 use crate::config::Qwen4TextConfig;
@@ -40,11 +40,14 @@ pub const SPLITMIX_M1: u64 = 0xBF58_476D_1CE4_E5B9;
 pub const SPLITMIX_M2: u64 = 0x94D0_49BB_1331_11EB;
 /// Prime multiplier separating PLE layers in the hash seed.
 pub const LAYER_SEED_PRIME: u64 = 10_007;
-/// Default bounded host row capacity for PLE n-gram table lookups (`131_072`
-/// rows = `64 MiB` max lazy slab for `ple_head_dim = 128`, `0 B` upfront).
-pub const DEFAULT_PLE_CACHE_ROWS: usize = 131_072;
+/// Default bounded host row capacity for PLE n-gram table lookups (`2_097_152`
+/// rows = `512 MiB` max lazy BF16 slab for `ple_head_dim = 128`, `0 B` upfront;
+/// holds all unique n-gram rows of concurrent 128K prompts hot in RAM).
+pub const DEFAULT_PLE_CACHE_ROWS: usize = 2_097_152;
 /// Persistent NVMe `pread` worker threads used for parallel PLE miss batching.
-const DEFAULT_PLE_PREAD_THREADS: usize = 32;
+/// 12 workers saturate Apple Silicon NVMe random `F_NOCACHE` IOPS without
+/// oversubscribing CPU cores during speculative decode.
+const DEFAULT_PLE_PREAD_THREADS: usize = 12;
 /// Epsilon inside `sqrt(max(|raw_gate|, eps))` for signed-sqrt gating.
 pub const PLE_GATE_EPS: f32 = 1e-6;
 
@@ -411,6 +414,97 @@ impl PleHashSpec {
                     .skip(1)
                 {
                     mixed ^= shifted(pos, shift).wrapping_mul(multiplier);
+                }
+                let head_base = (ngram - 2) * self.heads_per_ngram;
+                for g in 0..self.heads_per_ngram {
+                    let head_idx = head_base + g;
+                    let vocab_size = self.head_vocab_sizes[head_idx];
+                    let local_row = mixed.rem_euclid(vocab_size) as usize;
+                    let global_row = (local_row as i64 + self.head_offsets[head_idx]) as usize;
+                    out.push(PleHeadLookup {
+                        head_idx,
+                        local_row,
+                        global_row,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Non-mutating tree n-gram hashing for speculative tree verification (`parents[t] < t`,
+    /// root `parents[0] == -1`). Produces exact EOS-aware ancestor n-grams along each node's
+    /// root-to-node path matching sequential `hash_tokens` bit-for-bit.
+    pub fn hash_tokens_tree(
+        &self,
+        input_ids: &[u32],
+        parents: &[i32],
+        token_context: &[i64],
+    ) -> Result<Vec<PleHeadLookup>, PleError> {
+        let context_len = self.context_len();
+        if token_context.len() != context_len {
+            return Err(PleError::InvalidShape {
+                context: "PleHashSpec::hash_tokens_tree",
+                detail: format!(
+                    "expected token_context length {context_len}, got {}",
+                    token_context.len()
+                ),
+            });
+        }
+        if input_ids.len() != parents.len() {
+            return Err(PleError::InvalidShape {
+                context: "PleHashSpec::hash_tokens_tree",
+                detail: format!(
+                    "input_ids len {} != parents len {}",
+                    input_ids.len(),
+                    parents.len()
+                ),
+            });
+        }
+        if input_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut out = Vec::with_capacity(input_ids.len() * self.ngram_heads);
+        let mut window = vec![self.eos_token_id; self.ngram_size];
+        for tok_idx in 0..input_ids.len() {
+            // Collect up to `ngram_size` causal tokens ending at `tok_idx` (`window[0] = self`,
+            // `window[1] = parent`, ...) stopping after the first strictly preceding EOS.
+            window.fill(self.eos_token_id);
+            window[0] = i64::from(input_ids[tok_idx]);
+            let mut cur = parents[tok_idx];
+            let mut past_steps = 0usize;
+            for slot in window.iter_mut().take(self.ngram_size).skip(1) {
+                let tok = if cur >= 0 {
+                    let u = cur as usize;
+                    let t = i64::from(input_ids[u]);
+                    cur = parents[u];
+                    t
+                } else {
+                    past_steps += 1;
+                    if past_steps <= context_len {
+                        token_context[context_len - past_steps]
+                    } else {
+                        self.eos_token_id
+                    }
+                };
+                if tok == self.eos_token_id {
+                    // Strictly preceding EOS masks itself and all earlier tokens in this n-gram.
+                    break;
+                }
+                *slot = tok;
+            }
+
+            for ngram in 2..=self.ngram_size {
+                let mut mixed = window[0].wrapping_mul(self.layer_multipliers[0]);
+                for (shift, &multiplier) in self
+                    .layer_multipliers
+                    .iter()
+                    .enumerate()
+                    .take(ngram)
+                    .skip(1)
+                {
+                    mixed ^= window[shift].wrapping_mul(multiplier);
                 }
                 let head_base = (ngram - 2) * self.heads_per_ngram;
                 for g in 0..self.heads_per_ngram {
@@ -898,10 +992,15 @@ impl PlePreadPool {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.jobs.push_back(Arc::clone(&job));
         }
-        if count == 1 {
-            self.shared.work_cv.notify_one();
-        } else {
+        // Wake only as many workers as there are distinct misses so small decode
+        // miss batches (2..8 rows at 50-60 Hz) never trigger an all-core thundering herd.
+        let wake = count.min(active_workers);
+        if wake >= active_workers {
             self.shared.work_cv.notify_all();
+        } else {
+            for _ in 0..wake {
+                self.shared.work_cv.notify_one();
+            }
         }
         job
     }
@@ -931,9 +1030,26 @@ impl Drop for PlePreadPool {
     }
 }
 
+#[inline]
+fn pack_ple_key(head_idx: usize, local_row: usize) -> u64 {
+    ((head_idx as u64) << 48) | ((local_row as u64) & 0x0000_FFFF_FFFF_FFFF)
+}
+
+#[inline]
+fn f32_to_bf16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let round = ((bits >> 16) & 1).wrapping_add(0x7FFF);
+    (bits.wrapping_add(round) >> 16) as u16
+}
+
+#[inline]
+fn bf16_bits_to_f32(b: u16) -> f32 {
+    f32::from_bits((b as u32) << 16)
+}
+
 #[derive(Debug, Clone, Copy)]
 enum PleTicketSlot {
-    Hit((usize, usize)),
+    Hit(u64),
     Miss(usize),
 }
 
@@ -941,7 +1057,7 @@ enum PleTicketSlot {
 pub struct PlePrefetchTicket {
     width: usize,
     slots: Vec<PleTicketSlot>,
-    miss_keys: Vec<(usize, usize)>,
+    miss_keys: Vec<u64>,
     job: Option<Arc<PlePreadJob>>,
 }
 
@@ -962,16 +1078,78 @@ impl fmt::Debug for PlePrefetchTicket {
     }
 }
 
+#[derive(Debug)]
+enum PleRowSlab {
+    Fp32(Vec<f32>),
+    Bf16(Vec<u16>),
+}
+
+impl PleRowSlab {
+    fn push_row(&mut self, row: &[f32]) {
+        match self {
+            Self::Fp32(buf) => buf.extend_from_slice(row),
+            Self::Bf16(buf) => {
+                buf.reserve(row.len());
+                for &v in row {
+                    buf.push(f32_to_bf16_bits(v));
+                }
+            }
+        }
+    }
+
+    fn overwrite_row(&mut self, slot: usize, row_width: usize, row: &[f32]) {
+        let start = slot * row_width;
+        match self {
+            Self::Fp32(buf) => buf[start..start + row_width].copy_from_slice(row),
+            Self::Bf16(buf) => {
+                for (dst, &v) in buf[start..start + row_width].iter_mut().zip(row.iter()) {
+                    *dst = f32_to_bf16_bits(v);
+                }
+            }
+        }
+    }
+
+    fn copy_row_to_f32(&self, slot: usize, row_width: usize, dst: &mut [f32]) {
+        let start = slot * row_width;
+        match self {
+            Self::Fp32(buf) => dst.copy_from_slice(&buf[start..start + row_width]),
+            Self::Bf16(buf) => {
+                for (out, &b) in dst.iter_mut().zip(buf[start..start + row_width].iter()) {
+                    *out = bf16_bits_to_f32(b);
+                }
+            }
+        }
+    }
+
+    fn write_row_to_le_bytes(&self, slot: usize, row_width: usize, out_slice: &mut [u8]) {
+        let start = slot * row_width;
+        match self {
+            Self::Fp32(buf) => {
+                for (c, &val) in buf[start..start + row_width].iter().enumerate() {
+                    out_slice[c * 4..(c + 1) * 4].copy_from_slice(&val.to_le_bytes());
+                }
+            }
+            Self::Bf16(buf) => {
+                for (c, &b) in buf[start..start + row_width].iter().enumerate() {
+                    let bits = (b as u32) << 16;
+                    out_slice[c * 4..(c + 1) * 4].copy_from_slice(&bits.to_le_bytes());
+                }
+            }
+        }
+    }
+}
+
 /// Bounded host row cache over any [`PleTableSource`], backed by a lazy flat
-/// `Vec<f32>` slab with zero-allocation ring replacement once full.
+/// FP32 or BF16 slab with 1-bit CLOCK (second-chance) replacement once full.
 #[derive(Debug)]
 pub struct PleRowCache<S: PleTableSource> {
     source: Arc<S>,
     max_rows: usize,
     row_width: usize,
-    entries: HashMap<(usize, usize), usize>,
-    slot_keys: Vec<(usize, usize)>,
-    slab: Vec<f32>,
+    entries: HashMap<u64, u32>,
+    slot_keys: Vec<u64>,
+    referenced: Vec<u8>,
+    slab: PleRowSlab,
     evict_cursor: usize,
     hits: u64,
     misses: u64,
@@ -979,8 +1157,18 @@ pub struct PleRowCache<S: PleTableSource> {
 }
 
 impl<S: PleTableSource> PleRowCache<S> {
-    /// Wrap `source` with a bounded cache of `max_rows` rows (`0` disables caching).
+    /// Wrap `source` with a bounded FP32 cache of `max_rows` rows (`0` disables caching).
     pub fn new(source: S, max_rows: usize) -> Self {
+        Self::with_slab(source, max_rows, PleRowSlab::Fp32(Vec::new()))
+    }
+
+    /// Wrap `source` with a bounded compact BF16 cache of `max_rows` rows
+    /// (`0` disables caching; half the RAM of FP32 and exact for BF16/Q4 tables).
+    pub fn new_bf16(source: S, max_rows: usize) -> Self {
+        Self::with_slab(source, max_rows, PleRowSlab::Bf16(Vec::new()))
+    }
+
+    fn with_slab(source: S, max_rows: usize, slab: PleRowSlab) -> Self {
         let row_width = source.row_width();
         Self {
             source: Arc::new(source),
@@ -988,7 +1176,8 @@ impl<S: PleTableSource> PleRowCache<S> {
             row_width,
             entries: HashMap::new(),
             slot_keys: Vec::new(),
-            slab: Vec::new(),
+            referenced: Vec::new(),
+            slab,
             evict_cursor: 0,
             hits: 0,
             misses: 0,
@@ -1021,23 +1210,35 @@ impl<S: PleTableSource> PleRowCache<S> {
         self.entries.is_empty()
     }
 
-    #[inline]
-    fn cached_slice(&self, slot: usize) -> &[f32] {
-        let start = slot * self.row_width;
-        &self.slab[start..start + self.row_width]
-    }
-
-    fn insert_cached_row(&mut self, key: (usize, usize), row: &[f32]) {
-        if self.max_rows == 0 || row.len() != self.row_width || self.entries.contains_key(&key) {
+    fn insert_cached_row(&mut self, key: u64, row: &[f32]) {
+        if self.max_rows == 0 || row.len() != self.row_width {
+            return;
+        }
+        if let Some(&slot) = self.entries.get(&key) {
+            self.referenced[slot as usize] = 1;
             return;
         }
         if self.slot_keys.len() < self.max_rows {
             let slot = self.slot_keys.len();
             self.slot_keys.push(key);
-            self.slab.extend_from_slice(row);
-            self.entries.insert(key, slot);
+            self.referenced.push(1);
+            self.slab.push_row(row);
+            self.entries.insert(key, slot as u32);
         } else {
-            let slot = self.evict_cursor;
+            // 1-bit CLOCK (second-chance) eviction keeps hot English/code/JSON
+            // bigrams and trigrams pinned in RAM across 128K multi-turn prompts.
+            let mut slot = self.evict_cursor;
+            loop {
+                if self.referenced[slot] == 0 {
+                    break;
+                }
+                self.referenced[slot] = 0;
+                slot = if slot + 1 >= self.max_rows {
+                    0
+                } else {
+                    slot + 1
+                };
+            }
             self.evict_cursor = if slot + 1 >= self.max_rows {
                 0
             } else {
@@ -1046,9 +1247,9 @@ impl<S: PleTableSource> PleRowCache<S> {
             let old_key = self.slot_keys[slot];
             self.entries.remove(&old_key);
             self.slot_keys[slot] = key;
-            let start = slot * self.row_width;
-            self.slab[start..start + self.row_width].copy_from_slice(row);
-            self.entries.insert(key, slot);
+            self.referenced[slot] = 1;
+            self.slab.overwrite_row(slot, self.row_width, row);
+            self.entries.insert(key, slot as u32);
         }
     }
 
@@ -1074,10 +1275,12 @@ impl<S: PleTableSource> PleRowCache<S> {
         let mut out = vec![0.0f32; lookups.len() * width];
         for (idx, &lookup) in lookups.iter().enumerate() {
             let dst = &mut out[idx * width..(idx + 1) * width];
-            let key = (lookup.head_idx, lookup.local_row);
+            let key = pack_ple_key(lookup.head_idx, lookup.local_row);
             if self.max_rows > 0 {
                 if let Some(&slot) = self.entries.get(&key) {
-                    dst.copy_from_slice(self.cached_slice(slot));
+                    let s = slot as usize;
+                    self.referenced[s] = 1;
+                    self.slab.copy_row_to_f32(s, width, dst);
                     self.hits += 1;
                     continue;
                 }
@@ -1094,7 +1297,7 @@ impl<S: PleTableSource> PleRowCache<S> {
 
 impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
     /// Dispatch all unique cache misses in `lookups` asynchronously onto the
-    /// persistent 16-thread `pread` pool so NVMe reads overlap with early GPU
+    /// persistent 32-thread `pread` pool so NVMe reads overlap with early GPU
     /// layer encoding and execution.
     pub fn prefetch_embeddings(
         &mut self,
@@ -1114,16 +1317,19 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
         }
         let width = self.source.row_width();
         let mut slots = Vec::with_capacity(lookups.len());
-        let mut miss_index_by_key: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut miss_index_by_key: HashMap<u64, usize> = HashMap::new();
         let mut unique_misses: Vec<PleHeadLookup> = Vec::new();
-        let mut miss_keys: Vec<(usize, usize)> = Vec::new();
+        let mut miss_keys: Vec<u64> = Vec::new();
 
         for &lookup in lookups {
-            let key = (lookup.head_idx, lookup.local_row);
-            if self.max_rows > 0 && self.entries.contains_key(&key) {
-                self.hits += 1;
-                slots.push(PleTicketSlot::Hit(key));
-                continue;
+            let key = pack_ple_key(lookup.head_idx, lookup.local_row);
+            if self.max_rows > 0 {
+                if let Some(&slot) = self.entries.get(&key) {
+                    self.referenced[slot as usize] = 1;
+                    self.hits += 1;
+                    slots.push(PleTicketSlot::Hit(key));
+                    continue;
+                }
             }
             self.misses += 1;
             let miss_idx = if let Some(&existing) = miss_index_by_key.get(&key) {
@@ -1155,7 +1361,7 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
     }
 
     /// Wait for `ticket` to finish, scatter little-endian FP32 bytes directly into
-    /// `dst_bytes` (`tokens * ngram_heads * width * 4` bytes), and populate the LRU.
+    /// `dst_bytes` (`tokens * ngram_heads * width * 4` bytes), and populate the cache.
     pub fn finish_prefetch_into_le_bytes(
         &mut self,
         ticket: PlePrefetchTicket,
@@ -1192,20 +1398,23 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
 
         let row_bytes = ticket.width * size_of::<f32>();
         for (slot_idx, slot) in ticket.slots.iter().copied().enumerate() {
-            let src_f32: &[f32] = match slot {
+            let out_slice = &mut dst_bytes[slot_idx * row_bytes..(slot_idx + 1) * row_bytes];
+            match slot {
                 PleTicketSlot::Hit(key) => {
                     let &cache_slot = self.entries.get(&key).ok_or_else(|| {
                         PleError::InvalidState(
                             "cached PLE row disappeared before scatter".to_owned(),
                         )
                     })?;
-                    self.cached_slice(cache_slot)
+                    self.slab
+                        .write_row_to_le_bytes(cache_slot as usize, ticket.width, out_slice);
                 }
-                PleTicketSlot::Miss(miss_idx) => &fetched_rows[miss_idx],
-            };
-            let out_slice = &mut dst_bytes[slot_idx * row_bytes..(slot_idx + 1) * row_bytes];
-            for (c, &val) in src_f32.iter().enumerate() {
-                out_slice[c * 4..(c + 1) * 4].copy_from_slice(&val.to_le_bytes());
+                PleTicketSlot::Miss(miss_idx) => {
+                    let src_f32 = &fetched_rows[miss_idx];
+                    for (c, &val) in src_f32.iter().enumerate() {
+                        out_slice[c * 4..(c + 1) * 4].copy_from_slice(&val.to_le_bytes());
+                    }
+                }
             }
         }
 
@@ -1683,6 +1892,96 @@ pub fn encode_ple_residual_gpu(
         conv_state,
         hyper_in,
         &scratch.gated,
+        hyper_out,
+    )?;
+    Ok(())
+}
+
+/// Non-mutating tree variant of [`encode_ple_residual_gpu`] for speculative tree
+/// verification. Uses precomputed `[tokens, kernel_size]` gather indices `conv_idx`
+/// and leaves `conv_state` untouched (accepted path compaction updates `conv_state`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_ple_residual_tree_gpu(
+    encoder: &Encoder<'_>,
+    weights: &PleGpuWeights,
+    tokens: usize,
+    hyper_in: &Buffer,
+    ple_embeddings: &Buffer,
+    conv_state: &Buffer,
+    conv_idx: &Buffer,
+    hyper_out: &Buffer,
+    scratch: &PleGpuScratch,
+) -> Result<(), PleError> {
+    let act_scratch = Some(&scratch.linear_activation);
+    let rs_scratch = Some(&scratch.linear_row_sums);
+
+    encode_gpu_linear_pair(
+        encoder,
+        tokens,
+        ple_embeddings,
+        &weights.key_proj,
+        &scratch.keys_raw,
+        &weights.value_proj,
+        &scratch.values,
+        act_scratch,
+        rs_scratch,
+    )?;
+
+    let norm_shape = GroupedRmsNormShape::new(
+        tokens,
+        weights.hc_count,
+        weights.hidden_size,
+        weights.rms_norm_eps,
+    )?;
+    encode_grouped_rmsnorm(
+        encoder,
+        norm_shape,
+        &scratch.keys_raw,
+        &weights.norm_key_one_centered,
+        &scratch.keys_normed,
+    )?;
+    encode_grouped_rmsnorm(
+        encoder,
+        norm_shape,
+        hyper_in,
+        &weights.norm_query_one_centered,
+        &scratch.queries_normed,
+    )?;
+
+    let gate_shape =
+        GatedBroadcastMulShape::new(tokens, weights.hc_count, weights.hidden_size, PLE_GATE_EPS)?;
+    encode_gated_broadcast_mul(
+        encoder,
+        gate_shape,
+        &scratch.keys_normed,
+        &scratch.queries_normed,
+        &scratch.values,
+        &scratch.gated,
+    )?;
+
+    encode_grouped_rmsnorm(
+        encoder,
+        norm_shape,
+        &scratch.gated,
+        &weights.norm_conv_one_centered,
+        &scratch.normed_conv,
+    )?;
+
+    let conv_shape = DilatedConvShape::new(
+        tokens,
+        weights.hc_count * weights.hidden_size,
+        weights.ple_conv_kernel_size,
+        weights.ngram_size,
+    )?;
+    encode_dilated_conv1d_silu_add_tree(
+        encoder,
+        conv_shape,
+        &scratch.normed_conv,
+        &weights.conv1d_weight,
+        conv_state,
+        hyper_in,
+        &scratch.gated,
+        conv_idx,
         hyper_out,
     )?;
     Ok(())

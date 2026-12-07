@@ -7557,6 +7557,12 @@ impl Drafter {
                 out_features,
                 in_features,
             } => {
+                // At small multi-lane batches (`rows <= 16`, e.g., `c = 2`, `block = 8`),
+                // `bf16_matmul_bfloat_mma` avoids the 64x64 `bf16_matmul_tensor` tile
+                // waste and `f32_to_bf16` staging (~3.4x faster on Apple10).
+                if rows <= 16 {
+                    return self.encode_projection(encoder, weight, rows, input, out);
+                }
                 metal::nn::encode_linear(
                     encoder,
                     metal::nn::LinearParams::f32_out(rows, *out_features, *in_features),

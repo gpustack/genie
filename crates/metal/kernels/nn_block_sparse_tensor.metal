@@ -47,6 +47,12 @@ struct BlockSparseGqaSplitParams {
     float scale;
 };
 
+struct BlockSparseGqaTreeParams {
+    BlockSparseGqaSplitParams base;
+    uint tree_base;
+    uint anc_masks[16];
+};
+
 #define NN_BS_CT32(OP) \
     OP(0)  OP(1)  OP(2)  OP(3)  OP(4)  OP(5)  OP(6)  OP(7)  \
     OP(8)  OP(9)  OP(10) OP(11) OP(12) OP(13) OP(14) OP(15) \
@@ -142,7 +148,7 @@ static inline void bs_stage_kv_chunk32(
     }
 }
 
-template <ushort HD, uint FMT>
+template <ushort HD, uint FMT, bool IS_TREE = false>
 static inline void block_sparse_gqa_tensor_core(
     device const float* q,
     device const uchar* k_cache,
@@ -152,6 +158,8 @@ static inline void block_sparse_gqa_tensor_core(
     device float* out_or_partial,
     device float* meta,
     constant BlockSparseGqaSplitParams& p,
+    uint tree_base,
+    uint anc_mask,
     threadgroup BlockSparseTensorTgMem<HD>& tg_mem,
     uint2 group,
     uint tid) {
@@ -190,7 +198,7 @@ static inline void block_sparse_gqa_tensor_core(
     const uint blk_end = min(p.topk_blocks, blk_start + p.blocks_per_split);
     const uint sel_keys = (blk_end > blk_start) ? ((blk_end - blk_start) * p.block_size) : 0u;
     const int bs_i = int(p.block_size);
-    const int tail_start = (query_end / bs_i) * bs_i;
+    const int tail_start = IS_TREE ? ((int(tree_base) / bs_i) * bs_i) : ((query_end / bs_i) * bs_i);
     const uint tail_len = (split + 1u == splits)
         ? uint(max(0, valid_end - tail_start))
         : 0u;
@@ -335,7 +343,13 @@ static inline void block_sparse_gqa_tensor_core(
             tail_start,
             valid_end,
             tok_blocks);
-        const bool k_valid = (kp_sm >= 0);
+        bool k_valid = (kp_sm >= 0);
+        if constexpr (IS_TREE) {
+            if (k_valid && kp_sm >= int(tree_base)) {
+                const uint rel = uint(kp_sm) - tree_base;
+                k_valid = (rel < 16u) && (((anc_mask >> rel) & 1u) != 0u);
+            }
+        }
 
         #pragma unroll
         for (uint pass = 0u; pass < SoftmaxPasses; ++pass) {
@@ -472,9 +486,9 @@ kernel void block_sparse_gqa_tensor_impl(
     uint2 group [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
     threadgroup BlockSparseTensorTgMem<HD> tg_mem;
-    block_sparse_gqa_tensor_core<HD, FMT>(
+    block_sparse_gqa_tensor_core<HD, FMT, false>(
         q, k_cache, v_cache, block_indices, query_ends, out_or_partial, meta, p,
-        tg_mem, group, tid);
+        0u, 0u, tg_mem, group, tid);
 }
 
 using BlockSparseTensorFn = void(
@@ -500,3 +514,226 @@ kernel BlockSparseTensorFn block_sparse_gqa_tensor_impl<128u, BS_TENSOR_FMT_BF16
 
 template [[host_name("block_sparse_gqa_tensor_hd128_int8")]]
 kernel BlockSparseTensorFn block_sparse_gqa_tensor_impl<128u, BS_TENSOR_FMT_INT8>;
+
+template <ushort HD, uint FMT>
+kernel void block_sparse_gqa_tree_tensor_impl(
+    device const float* q [[buffer(0)]],
+    device const uchar* k_cache [[buffer(1)]],
+    device const uchar* v_cache [[buffer(2)]],
+    device const int* block_indices [[buffer(3)]],
+    device const int* query_ends [[buffer(4)]],
+    device float* out_or_partial [[buffer(5)]],
+    device float* meta [[buffer(6)]],
+    constant BlockSparseGqaTreeParams& tp [[buffer(7)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint splits = max(tp.base.splits, 1u);
+    const uint t = group.y / splits;
+    const uint mask = (t < 16u) ? tp.anc_masks[t] : 0u;
+    threadgroup BlockSparseTensorTgMem<HD> tg_mem;
+    block_sparse_gqa_tensor_core<HD, FMT, true>(
+        q, k_cache, v_cache, block_indices, query_ends, out_or_partial, meta, tp.base,
+        tp.tree_base, mask, tg_mem, group, tid);
+}
+
+using BlockSparseTreeTensorFn = void(
+    device const float*,
+    device const uchar*,
+    device const uchar*,
+    device const int*,
+    device const int*,
+    device float*,
+    device float*,
+    constant BlockSparseGqaTreeParams&,
+    uint2,
+    uint);
+
+template [[host_name("block_sparse_gqa_tree_tensor_hd256_bf16")]]
+kernel BlockSparseTreeTensorFn block_sparse_gqa_tree_tensor_impl<256u, BS_TENSOR_FMT_BF16>;
+
+template [[host_name("block_sparse_gqa_tree_tensor_hd256_int8")]]
+kernel BlockSparseTreeTensorFn block_sparse_gqa_tree_tensor_impl<256u, BS_TENSOR_FMT_INT8>;
+
+template [[host_name("block_sparse_gqa_tree_tensor_hd128_bf16")]]
+kernel BlockSparseTreeTensorFn block_sparse_gqa_tree_tensor_impl<128u, BS_TENSOR_FMT_BF16>;
+
+template [[host_name("block_sparse_gqa_tree_tensor_hd128_int8")]]
+kernel BlockSparseTreeTensorFn block_sparse_gqa_tree_tensor_impl<128u, BS_TENSOR_FMT_INT8>;
+
+// ---------------------------------------------------------------------------
+// Apple10+ Metal 4 `mpp::tensor_ops::matmul2d` ReLU-summed block indexer score
+// (`block_indexer_score_tensor_f32`, `num_heads == 4`, `head_dim == 128`).
+//
+// Replaces O(tokens) DRAM re-reads of `pooled_k` in scalar `block_indexer_score_f32`
+// with `BT = 16` tokens (`BM = 64` query rows) x `BN = 64` blocks tiled on
+// `32x32x32` BF16->FP32 TensorOps (`4` warps = `128` threads, `8.0 KiB` TG SRAM).
+// ---------------------------------------------------------------------------
+struct BlockIndexerScoreTensorParams {
+    uint tokens;
+    uint num_heads;
+    uint head_dim;
+    uint num_blocks;
+    uint block_size;
+    uint query_offset;
+    float inv_sqrt_dim;
+};
+
+struct BlockIndexerTensorTgMem {
+    union {
+        struct {
+            bfloat q_tile[64u * 32u];
+            bfloat k_tile[64u * 32u];
+        } ab;
+        float c_tile[2u * 32u * 32u];
+    } u;
+};
+
+kernel void block_indexer_score_tensor_f32(
+    device const float* q [[buffer(0)]],
+    device const float* pooled_k [[buffer(1)]],
+    device float* scores [[buffer(2)]],
+    constant BlockIndexerScoreTensorParams& p [[buffer(3)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint b_base = group.x * 64u;
+    const uint t_base = group.y * 16u;
+    if (b_base >= p.num_blocks || t_base >= p.tokens) {
+        return;
+    }
+
+    const uint t_end = min(t_base + 16u, p.tokens);
+    const uint b_end = min(b_base + 64u, p.num_blocks);
+    const uint t_valid = t_end - t_base;
+    const uint b_valid = b_end - b_base;
+    const uint max_complete_blocks = (p.query_offset + t_end) / p.block_size;
+
+    // Causal upper-triangle fast skip: every `(t, b)` in this tile is masked.
+    if (b_base >= max_complete_blocks) {
+        const uint total_out = t_valid * b_valid;
+        for (uint idx = tid; idx < total_out; idx += 128u) {
+            const uint lt = idx / b_valid;
+            const uint lb = idx % b_valid;
+            scores[ulong(t_base + lt) * ulong(p.num_blocks) + ulong(b_base + lb)] = -INFINITY;
+        }
+        return;
+    }
+
+    threadgroup BlockIndexerTensorTgMem tg_mem;
+    const uint sg = tid >> 5u;
+    const uint sg_m = sg >> 1u; // 0..1 (32 rows = 8 tokens each)
+    const uint sg_n = sg & 1u;  // 0..1 (32 blocks each)
+
+    constexpr auto desc_set = matmul2d_descriptor(
+        32, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply);
+    constexpr auto desc_acc = matmul2d_descriptor(
+        32, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_set, execution_simdgroup> op_set;
+    matmul2d<desc_acc, execution_simdgroup> op_acc;
+
+    auto q_t = tensor(
+        &tg_mem.u.ab.q_tile[sg_m * 32u * 32u],
+        extents<int, 32, 32>{},
+        array<int, 2>{1, 32});
+    auto k_t = tensor(
+        &tg_mem.u.ab.k_tile[sg_n * 32u * 32u],
+        extents<int, 32, 32>{},
+        array<int, 2>{1, 32});
+    auto acc = op_set.template get_destination_cooperative_tensor<decltype(q_t), decltype(k_t), float>();
+
+    const uint m_valid = t_valid * 4u;
+    const uint load_row_base = tid >> 3u;     // 0..15 (16 rows per iteration, 4 iterations = 64 rows)
+    const uint load_col = (tid & 7u) * 4u;    // 0, 4, 8, ..., 28 (float4 per thread)
+
+    for (uint k0 = 0u; k0 < 128u; k0 += 32u) {
+        #pragma unroll
+        for (uint step = 0u; step < 4u; ++step) {
+            const uint r = step * 16u + load_row_base;
+            threadgroup bfloat* q_dst = tg_mem.u.ab.q_tile + r * 32u + load_col;
+            if (r < m_valid) {
+                const ulong q_off = (ulong(t_base) * 4ul + ulong(r)) * 128ul + ulong(k0 + load_col);
+                const float4 qv = *reinterpret_cast<device const float4*>(q + q_off);
+                q_dst[0] = bfloat(qv.x);
+                q_dst[1] = bfloat(qv.y);
+                q_dst[2] = bfloat(qv.z);
+                q_dst[3] = bfloat(qv.w);
+            } else {
+                q_dst[0] = bfloat(0.0f);
+                q_dst[1] = bfloat(0.0f);
+                q_dst[2] = bfloat(0.0f);
+                q_dst[3] = bfloat(0.0f);
+            }
+
+            threadgroup bfloat* k_dst = tg_mem.u.ab.k_tile + r * 32u + load_col;
+            if (r < b_valid) {
+                const ulong k_off = ulong(b_base + r) * 128ul + ulong(k0 + load_col);
+                const float4 kv = *reinterpret_cast<device const float4*>(pooled_k + k_off);
+                k_dst[0] = bfloat(kv.x);
+                k_dst[1] = bfloat(kv.y);
+                k_dst[2] = bfloat(kv.z);
+                k_dst[3] = bfloat(kv.w);
+            } else {
+                k_dst[0] = bfloat(0.0f);
+                k_dst[1] = bfloat(0.0f);
+                k_dst[2] = bfloat(0.0f);
+                k_dst[3] = bfloat(0.0f);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (k0 == 0u) {
+            op_set.run(q_t, k_t, acc);
+        } else {
+            op_acc.run(q_t, k_t, acc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    auto c_slice = tensor(
+        &tg_mem.u.c_tile[sg_m * 32u * 32u],
+        extents<int, 32, 32>{},
+        array<int, 2>{1, 32});
+
+    // Two-phase epilogue aliases `c_tile[2][32][32]` over `q_tile + k_tile` (`8 KiB` total).
+    #pragma unroll
+    for (uint phase = 0u; phase < 2u; ++phase) {
+        if (sg_n == phase) {
+            acc.store(c_slice);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint b_sub_base = b_base + phase * 32u;
+        const uint b_sub_valid = (b_sub_base < p.num_blocks)
+            ? min(32u, p.num_blocks - b_sub_base)
+            : 0u;
+        // 16 tokens x 32 blocks = 512 outputs -> 4 contiguous blocks/token across 128 threads.
+        for (uint idx = tid; idx < 512u; idx += 128u) {
+            const uint lt = idx >> 5u;      // 0..15
+            const uint lb = idx & 31u;      // 0..31
+            if (lt < t_valid && lb < b_sub_valid) {
+                const uint t = t_base + lt;
+                const uint b = b_sub_base + lb;
+                const uint complete = (p.query_offset + t + 1u) / p.block_size;
+                float out_val;
+                if (b >= complete) {
+                    out_val = -INFINITY;
+                } else {
+                    const uint m0 = lt * 4u;
+                    const float d0 = tg_mem.u.c_tile[(m0 + 0u) * 32u + lb];
+                    const float d1 = tg_mem.u.c_tile[(m0 + 1u) * 32u + lb];
+                    const float d2 = tg_mem.u.c_tile[(m0 + 2u) * 32u + lb];
+                    const float d3 = tg_mem.u.c_tile[(m0 + 3u) * 32u + lb];
+                    float total = 0.0f;
+                    if (d0 > 0.0f) total += d0;
+                    if (d1 > 0.0f) total += d1;
+                    if (d2 > 0.0f) total += d2;
+                    if (d3 > 0.0f) total += d3;
+                    out_val = total * p.inv_sqrt_dim;
+                }
+                scores[ulong(t) * ulong(p.num_blocks) + ulong(b)] = out_val;
+            }
+        }
+        if (phase == 0u) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}

@@ -702,16 +702,24 @@ impl KernelFamily {
             | "qgate_split_qknorm_f32"
             | "block_pool_mean_f32"
             | "block_indexer_score_f32"
+            | "block_indexer_score_tensor_f32"
             | "block_indexer_topk_i32"
             | "block_sparse_gqa_f32"
             | "block_sparse_gqa_split_fp32"
             | "block_sparse_gqa_split_bf16"
             | "block_sparse_gqa_split_int8"
+            | "block_sparse_gqa_tree_split_fp32"
+            | "block_sparse_gqa_tree_split_bf16"
+            | "block_sparse_gqa_tree_split_int8"
             | "block_sparse_gqa_split_combine"
             | "block_sparse_gqa_tensor_hd256_bf16"
             | "block_sparse_gqa_tensor_hd256_int8"
             | "block_sparse_gqa_tensor_hd128_bf16"
             | "block_sparse_gqa_tensor_hd128_int8"
+            | "block_sparse_gqa_tree_tensor_hd256_bf16"
+            | "block_sparse_gqa_tree_tensor_hd256_int8"
+            | "block_sparse_gqa_tree_tensor_hd128_bf16"
+            | "block_sparse_gqa_tree_tensor_hd128_int8"
             | "vision_seg_attention"
             | "vision_seg_attention_mma_d64"
             | "vision_seg_attention_mma_d72"
@@ -806,6 +814,8 @@ impl KernelFamily {
             | "relpos_prep_q_gqa_f16"
             | "qsa_decode_prep_bf16_batched4_f32"
             | "qsa_multirow_prep_bf16_batched4_f32"
+            | "qsa_multirow_prep_int8_batched4_f32"
+            | "qsa_compact_tree_kv"
             | "attn_relpos_paged_tensor_gqa_hd128"
             | "attn_relpos_paged_tensor_gqa_int8_hd128" => Self::Attention,
             "gdn_step"
@@ -840,6 +850,7 @@ impl KernelFamily {
             | "gdn_decode_prep_bf16_batched8_f32"
             | "gdn_step_batched8_r1_f32"
             | "gdn_deferred_prep_bf16_batched8_f32"
+            | "gdn_deferred_prep_tree_bf16_f32"
             | "gdn_step_deferred_batched8_f32"
             | "gdn_norm_sigmoid_f32"
             | "conv1d_state_update"
@@ -1861,6 +1872,8 @@ mod tests {
             "block_sparse_gqa_tensor_hd128_int8",
             "block_pool_mean_f32",
             "block_indexer_score_f32",
+            "block_indexer_score_tensor_f32",
+            "qsa_multirow_prep_int8_batched4_f32",
             "block_indexer_topk_i32",
             "mrope_q",
             "mrope_k",

@@ -38,10 +38,11 @@ pub use hc::{
     HcGpuLayout, HcGpuScratch, HcGpuWeights, HcMixOutput,
 };
 pub use model::{
-    required_qwen4_kernels, GdnSnapshotEntry, PleSnapshotEntry, QsaSnapshotEntry, Qwen4Checkpoint,
-    Qwen4Model, Qwen4ModelError, Qwen4ResidentBytes, Qwen4RuntimeOptions, Qwen4Session,
-    Qwen4SessionSnapshot, Qwen4SpecLaneInput, Qwen4VocabHead, Qwen4VocabularyParts,
-    VisionInjection,
+    compute_chunk_prefix_ids, required_qwen4_kernels, GdnSnapshotEntry, PleSnapshotEntry,
+    QsaKvChunk, QsaSnapshotEntry, Qwen4Checkpoint, Qwen4ChunkedSnapshot, Qwen4Model,
+    Qwen4ModelError, Qwen4ResidentBytes, Qwen4RuntimeOptions, Qwen4Session, Qwen4SessionSnapshot,
+    Qwen4SpecLaneInput, Qwen4SpecTreeSpec, Qwen4VocabHead, Qwen4VocabularyParts, VisionInjection,
+    QWEN4_KV_CHUNK_TOKENS,
 };
 pub use ple::{
     build_layer_multipliers, encode_ple_residual_gpu, find_nth_prime_after, is_prime,

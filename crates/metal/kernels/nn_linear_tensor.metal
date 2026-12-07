@@ -14067,9 +14067,11 @@ struct DflashDraftAttnSplitShared {
 };
 
 // Metal 4 TensorOps Split-KV non-causal block attention over BF16 context rings (`rows <= 8`,
-// `repeat == 4`, `head_dim == 128`). One `BQ = 32` (`2` simdgroups x `16`) tile covers all
-// `rows * 4 <= 32` query vectors per KV head so each ring token is read once instead of `ceil(rows/2)`
-// times, and `S` splits saturate all GPU cores without any barrier inside the full-ring main loop.
+// Metal 4 TensorOps Split-KV BF16 ring attention for DFlash2 (`rows <= 8`,
+// `repeat % 4 == 0`, `head_dim == 128`, non-causal or causal via `shape.w`).
+// One `BQ = 32` (`2` simdgroups x `16`) tile covers `rows * 4 <= 32` query vectors
+// per 4-head group so each ring token is read once per head group, and `S` splits
+// saturate all GPU cores without any barrier inside the full-ring main loop.
 kernel void dflash_draft_attention_bf16_tensor_gqa4_split_hd128(
     device const float* q [[buffer(0)]],
     device const bfloat* ring_k [[buffer(1)]],
@@ -14079,7 +14081,7 @@ kernel void dflash_draft_attention_bf16_tensor_gqa4_split_hd128(
     device float* partial_v [[buffer(5)]],
     device float* partial_ml [[buffer(6)]],
     constant uint4& dims [[buffer(7)]],   // (rows, qheads, head_dim, window)
-    constant uint4& shape [[buffer(8)]],  // (kheads, context, splits, 0)
+    constant uint4& shape [[buffer(8)]],  // (kheads, context, splits, causal)
     constant float& scale [[buffer(9)]],
     uint2 group [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
@@ -14096,12 +14098,18 @@ kernel void dflash_draft_attention_bf16_tensor_gqa4_split_hd128(
     const uint kheads = shape.x;
     const uint context = shape.y;
     const uint splits = max(shape.z, 1u);
+    const bool causal = (shape.w != 0u);
     const uint split_id = group.x;
-    const uint kvh = group.y;
-    if (rows == 0u || rows > 8u || kheads == 0u || head_dim != uint(D) || qheads != kheads * 4u
-        || split_id >= splits || kvh >= kheads) {
+    const uint head_group = group.y;
+    const uint head_groups = qheads >> 2u;
+    if (rows == 0u || rows > 8u || kheads == 0u || head_dim != uint(D)
+        || (qheads & 3u) != 0u || (qheads % (kheads * 4u)) != 0u
+        || split_id >= splits || head_group >= head_groups) {
         return;
     }
+    const uint repeat = qheads / kheads;
+    const uint q_head_base = head_group * 4u;
+    const uint kvh = q_head_base / repeat;
 
     const uint total_q_rows = rows * 4u;
     const uint visible = context + rows;
@@ -14113,7 +14121,7 @@ kernel void dflash_draft_attention_bf16_tensor_gqa4_split_hd128(
     if (tile_lo >= tile_hi || visible == 0u) {
         if (tid < total_q_rows) {
             const uint qi = tid >> 2u;
-            const uint h = kvh * 4u + (tid & 3u);
+            const uint h = q_head_base + (tid & 3u);
             const ulong slot = (ulong(qi) * ulong(qheads) + ulong(h)) * ulong(splits) + ulong(split_id);
             partial_ml[slot * 2ul + 0ul] = -INFINITY;
             partial_ml[slot * 2ul + 1ul] = 0.0f;
@@ -14165,7 +14173,7 @@ kernel void dflash_draft_attention_bf16_tensor_gqa4_split_hd128(
                     const uint qf = row_base + uint(idx[1]); \
                     if (qf < total_q_rows) { \
                         const uint qi_c = qf >> 2u; \
-                        const uint h_c = kvh * 4u + (qf & 3u); \
+                        const uint h_c = q_head_base + (qf & 3u); \
                         const uint d_c = uint(idx[0]); \
                         q_ct[ushort(I)] = bfloat(q[ulong(qi_c) * q_dim + ulong(h_c) * ulong(D) + ulong(d_c)] * scale_log2e); \
                     } else { \
@@ -14300,16 +14308,17 @@ kernel void dflash_draft_attention_bf16_tensor_gqa4_split_hd128(
                 bool any_rsc = false;
                 #define DFLASH_ATTN_SOFTMAX_TAIL_ROW(QR, Q_VAL, S_LO0, S_HI0, RUN_MAX, RUN_SUM) \
                     do { \
+                        const uint row_limit = causal ? (context + ((QR) >> 2u) + 1u) : visible; \
                         float4 lv_lo = float4( \
-                            (j_base + c_lo + 0u < visible) ? scores[S_LO0 + 0] : -INFINITY, \
-                            (j_base + c_lo + 1u < visible) ? scores[S_LO0 + 1] : -INFINITY, \
-                            (j_base + c_lo + 2u < visible) ? scores[S_LO0 + 2] : -INFINITY, \
-                            (j_base + c_lo + 3u < visible) ? scores[S_LO0 + 3] : -INFINITY); \
+                            (j_base + c_lo + 0u < row_limit) ? scores[S_LO0 + 0] : -INFINITY, \
+                            (j_base + c_lo + 1u < row_limit) ? scores[S_LO0 + 1] : -INFINITY, \
+                            (j_base + c_lo + 2u < row_limit) ? scores[S_LO0 + 2] : -INFINITY, \
+                            (j_base + c_lo + 3u < row_limit) ? scores[S_LO0 + 3] : -INFINITY); \
                         float4 lv_hi = float4( \
-                            (j_base + c_hi + 0u < visible) ? scores[S_HI0 + 0] : -INFINITY, \
-                            (j_base + c_hi + 1u < visible) ? scores[S_HI0 + 1] : -INFINITY, \
-                            (j_base + c_hi + 2u < visible) ? scores[S_HI0 + 2] : -INFINITY, \
-                            (j_base + c_hi + 3u < visible) ? scores[S_HI0 + 3] : -INFINITY); \
+                            (j_base + c_hi + 0u < row_limit) ? scores[S_HI0 + 0] : -INFINITY, \
+                            (j_base + c_hi + 1u < row_limit) ? scores[S_HI0 + 1] : -INFINITY, \
+                            (j_base + c_hi + 2u < row_limit) ? scores[S_HI0 + 2] : -INFINITY, \
+                            (j_base + c_hi + 3u < row_limit) ? scores[S_HI0 + 3] : -INFINITY); \
                         float tmax = max(max(max(lv_lo.x, lv_lo.y), max(lv_lo.z, lv_lo.w)), max(max(lv_hi.x, lv_hi.y), max(lv_hi.z, lv_hi.w))); \
                         tmax = max(tmax, simd_shuffle_xor(tmax, 1u)); \
                         tmax = max(tmax, simd_shuffle_xor(tmax, 8u)); \
@@ -14327,15 +14336,15 @@ kernel void dflash_draft_attention_bf16_tensor_gqa4_split_hd128(
                         } \
                         const bool valid_m = (Q_VAL) && isfinite(next_max); \
                         const float4 ex_lo = valid_m ? float4( \
-                            (j_base + c_lo + 0u < visible) ? exp2(lv_lo.x - next_max) : 0.0f, \
-                            (j_base + c_lo + 1u < visible) ? exp2(lv_lo.y - next_max) : 0.0f, \
-                            (j_base + c_lo + 2u < visible) ? exp2(lv_lo.z - next_max) : 0.0f, \
-                            (j_base + c_lo + 3u < visible) ? exp2(lv_lo.w - next_max) : 0.0f) : float4(0.0f); \
+                            (j_base + c_lo + 0u < row_limit) ? exp2(lv_lo.x - next_max) : 0.0f, \
+                            (j_base + c_lo + 1u < row_limit) ? exp2(lv_lo.y - next_max) : 0.0f, \
+                            (j_base + c_lo + 2u < row_limit) ? exp2(lv_lo.z - next_max) : 0.0f, \
+                            (j_base + c_lo + 3u < row_limit) ? exp2(lv_lo.w - next_max) : 0.0f) : float4(0.0f); \
                         const float4 ex_hi = valid_m ? float4( \
-                            (j_base + c_hi + 0u < visible) ? exp2(lv_hi.x - next_max) : 0.0f, \
-                            (j_base + c_hi + 1u < visible) ? exp2(lv_hi.y - next_max) : 0.0f, \
-                            (j_base + c_hi + 2u < visible) ? exp2(lv_hi.z - next_max) : 0.0f, \
-                            (j_base + c_hi + 3u < visible) ? exp2(lv_hi.w - next_max) : 0.0f) : float4(0.0f); \
+                            (j_base + c_hi + 0u < row_limit) ? exp2(lv_hi.x - next_max) : 0.0f, \
+                            (j_base + c_hi + 1u < row_limit) ? exp2(lv_hi.y - next_max) : 0.0f, \
+                            (j_base + c_hi + 2u < row_limit) ? exp2(lv_hi.z - next_max) : 0.0f, \
+                            (j_base + c_hi + 3u < row_limit) ? exp2(lv_hi.w - next_max) : 0.0f) : float4(0.0f); \
                         float tsum = (ex_lo.x + ex_hi.x) + (ex_lo.y + ex_hi.y) + (ex_lo.z + ex_hi.z) + (ex_lo.w + ex_hi.w); \
                         tsum += simd_shuffle_xor(tsum, 1u); \
                         tsum += simd_shuffle_xor(tsum, 8u); \
@@ -14399,7 +14408,7 @@ kernel void dflash_draft_attention_bf16_tensor_gqa4_split_hd128(
             const uint qf = row_base + uint(idx[1]); \
             if (qf < total_q_rows) { \
                 const uint qi_i = qf >> 2u; \
-                const uint h_i = kvh * 4u + (qf & 3u); \
+                const uint h_i = q_head_base + (qf & 3u); \
                 const uint d_i = uint(idx[0]); \
                 const ulong slot = (ulong(qi_i) * ulong(qheads) + ulong(h_i)) * ulong(splits) + ulong(split_id); \
                 partial_v[slot * ulong(D) + ulong(d_i)] = out_acc[ushort(I)]; \
@@ -14412,14 +14421,14 @@ kernel void dflash_draft_attention_bf16_tensor_gqa4_split_hd128(
     if ((lane & 9u) == 0u) {
         if (q_val0) {
             const uint qi0 = qr0 >> 2u;
-            const uint h0 = kvh * 4u + (qr0 & 3u);
+            const uint h0 = q_head_base + (qr0 & 3u);
             const ulong slot0 = (ulong(qi0) * ulong(qheads) + ulong(h0)) * ulong(splits) + ulong(split_id);
             partial_ml[slot0 * 2ul + 0ul] = running_max0;
             partial_ml[slot0 * 2ul + 1ul] = running_sum0;
         }
         if (q_val1) {
             const uint qi1 = qr1 >> 2u;
-            const uint h1 = kvh * 4u + (qr1 & 3u);
+            const uint h1 = q_head_base + (qr1 & 3u);
             const ulong slot1 = (ulong(qi1) * ulong(qheads) + ulong(h1)) * ulong(splits) + ulong(split_id);
             partial_ml[slot1 * 2ul + 0ul] = running_max1;
             partial_ml[slot1 * 2ul + 1ul] = running_sum1;

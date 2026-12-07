@@ -1566,11 +1566,11 @@ pub fn encode_draft_attention_bf16(
         out,
     )?;
 
-    let use_tensor_split = !shape.causal
-        && shape.rows <= 8
+    let use_tensor_split = shape.rows <= 8
         && shape.head_dim == 128
-        && shape.query_heads == shape.kv_heads * 4
-        && shape.kv_heads <= 16
+        && shape.kv_heads > 0
+        && shape.query_heads <= 64
+        && shape.query_heads.is_multiple_of(shape.kv_heads * 4)
         && shape.context_rows >= 256
         && encoder
             .device()
@@ -1581,9 +1581,10 @@ pub fn encode_draft_attention_bf16(
             .max_threads_per_threadgroup(DRAFT_ATTENTION_SPLIT_REDUCE_HD128_KERNEL)
             .is_some_and(|m| m >= 128);
     if use_tensor_split {
+        let head_groups = shape.query_heads / 4;
         let visible = shape.context_rows.saturating_add(shape.rows);
         let tiles_total = ceil_div(visible, 32).max(1);
-        let splits = ceil_div(128, shape.kv_heads.max(1))
+        let splits = ceil_div(128, head_groups.max(1))
             .clamp(1, 16)
             .min(tiles_total);
         let (partial_v, partial_ml) = encoder.device().draft_attn_split_scratch()?;
@@ -1609,14 +1610,14 @@ pub fn encode_draft_attention_bf16(
                 shape.kv_heads as u32,
                 shape.context_rows as u32,
                 splits as u32,
-                0,
+                u32::from(shape.causal),
             ],
         );
         encoder.set_f32(9, shape.scale());
         encoder.dispatch_threadgroups(
             DRAFT_ATTENTION_BF16_TENSOR_GQA4_SPLIT_HD128_KERNEL,
             splits,
-            shape.kv_heads,
+            head_groups,
             64,
         )?;
         encoder.bind(0, partial_v);
@@ -1660,13 +1661,23 @@ pub fn encode_draft_attention_bf16(
     encoder.set_u32x2(7, [shape.kv_heads as u32, shape.context_rows as u32]);
     encoder.set_f32(8, shape.scale());
     if shape.head_dim == 128 && repeat >= 4 && repeat.is_multiple_of(4) {
-        encoder.set_u32(9, 1u32 | causal_flag);
-        encoder.dispatch_threadgroups(
-            DRAFT_ATTENTION_KERNEL,
-            ceil_div(shape.rows, 2),
-            shape.query_heads / 4,
-            256,
-        )?;
+        if shape.context_rows >= 512 && shape.rows >= 4 && (shape.causal || repeat >= 8) {
+            encoder.set_u32(9, 3u32 | causal_flag);
+            encoder.dispatch_threadgroups(
+                DRAFT_ATTENTION_KERNEL,
+                shape.rows,
+                shape.query_heads / 4,
+                256,
+            )?;
+        } else {
+            encoder.set_u32(9, 1u32 | causal_flag);
+            encoder.dispatch_threadgroups(
+                DRAFT_ATTENTION_KERNEL,
+                ceil_div(shape.rows, 2),
+                shape.query_heads / 4,
+                256,
+            )?;
+        }
     } else {
         encoder.set_u32(9, 2u32 | causal_flag);
         encoder.dispatch_threadgroups(DRAFT_ATTENTION_KERNEL, shape.rows, shape.query_heads, 32)?;
@@ -2799,6 +2810,140 @@ mod tests {
                         assert!(
                             diff <= TOLERANCE_ABS,
                             "GQA ({qheads},{kheads}) rows={rows} ctx={context_rows} causal={causal} diff={diff}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn gqa8_causal_bf16_tensor_split_draft_attention_matches_fp64_reference() {
+            // BF16 Q/K/V MMA tolerance vs FP64 CPU reference for Apple10 Metal 4 TensorOps
+            // Split-KV draft attention (`gqa = 8` and `gqa = 4`, `causal = true/false`,
+            // aligned and unaligned `context_rows >= 256`).
+            const TOLERANCE_ABS: f32 = 8.0e-3;
+            let device = Device::open(&[
+                DRAFT_ATTENTION_KERNEL,
+                DRAFT_ATTENTION_BF16_TENSOR_GQA4_SPLIT_HD128_KERNEL,
+                DRAFT_ATTENTION_SPLIT_REDUCE_HD128_KERNEL,
+            ])
+            .expect("Metal device");
+            let head_dim = 128usize;
+            let window = 544usize;
+            let scale = (head_dim as f64).sqrt().recip();
+
+            for &(qheads, kheads) in &[(16usize, 2usize), (8, 2)] {
+                let repeat = qheads / kheads;
+                let kv_dim = kheads * head_dim;
+                let q_dim = qheads * head_dim;
+                let rk_bf16_host: Vec<u16> = (0..window * kv_dim)
+                    .map(|i| f32_to_bf16_rne_host((((i * 13 + 7) % 89) as f32 - 44.0) * 0.025))
+                    .collect();
+                let rv_bf16_host: Vec<u16> = (0..window * kv_dim)
+                    .map(|i| f32_to_bf16_rne_host((((i * 29 + 5) % 83) as f32 - 41.0) * 0.025))
+                    .collect();
+                let rk_f32_host: Vec<f32> = rk_bf16_host.iter().copied().map(bf16_value).collect();
+                let rv_f32_host: Vec<f32> = rv_bf16_host.iter().copied().map(bf16_value).collect();
+                let rk_bf16_buf = device.buffer_from_bytes(&u16_bytes(&rk_bf16_host)).unwrap();
+                let rv_bf16_buf = device.buffer_from_bytes(&u16_bytes(&rv_bf16_host)).unwrap();
+
+                for &(rows, context_rows) in &[(8usize, 512usize), (8, 517), (5, 511)] {
+                    let q_host: Vec<f32> = (0..rows * q_dim)
+                        .map(|i| (((i * 17 + 3) % 97) as f32 - 48.0) * 0.03)
+                        .collect();
+                    let bk_host: Vec<f32> = (0..rows * kv_dim)
+                        .map(|i| (((i * 23 + 11) % 79) as f32 - 39.0) * 0.03)
+                        .collect();
+                    let bv_host: Vec<f32> = (0..rows * kv_dim)
+                        .map(|i| (((i * 31 + 19) % 73) as f32 - 36.0) * 0.03)
+                        .collect();
+                    let q_buf = device.buffer_from_bytes(&f32_bytes(&q_host)).unwrap();
+                    let bk_buf = device.buffer_from_bytes(&f32_bytes(&bk_host)).unwrap();
+                    let bv_buf = device.buffer_from_bytes(&f32_bytes(&bv_host)).unwrap();
+
+                    for causal in [false, true] {
+                        let shape = DraftAttentionShape::new(
+                            rows,
+                            qheads,
+                            kheads,
+                            head_dim,
+                            window,
+                            context_rows,
+                        )
+                        .unwrap()
+                        .with_causal(causal);
+                        let out_buf = device.buffer(shape.activation_bytes(qheads)).unwrap();
+                        let enc = device.encode().unwrap();
+                        encode_draft_attention_bf16(
+                            &enc,
+                            shape,
+                            &q_buf,
+                            &rk_bf16_buf,
+                            &rv_bf16_buf,
+                            &bk_buf,
+                            &bv_buf,
+                            &out_buf,
+                        )
+                        .unwrap();
+                        enc.finish().unwrap();
+                        let gpu = out_buf.read_f32().unwrap();
+
+                        let mut cpu = vec![0.0f32; rows * q_dim];
+                        for r in 0..rows {
+                            let vis = if causal {
+                                context_rows + r + 1
+                            } else {
+                                context_rows + rows
+                            };
+                            for h in 0..qheads {
+                                let kvh = h / repeat;
+                                let q_slice = &q_host[(r * qheads + h) * head_dim..][..head_dim];
+                                let mut scores = Vec::with_capacity(vis);
+                                let mut max_s = f64::NEG_INFINITY;
+                                for j in 0..vis {
+                                    let k_slice = if j < context_rows {
+                                        &rk_f32_host[(j * kheads + kvh) * head_dim..][..head_dim]
+                                    } else {
+                                        &bk_host[((j - context_rows) * kheads + kvh) * head_dim..]
+                                            [..head_dim]
+                                    };
+                                    let dot: f64 = q_slice
+                                        .iter()
+                                        .zip(k_slice.iter())
+                                        .map(|(&a, &b)| (a as f64) * (b as f64))
+                                        .sum();
+                                    let s = dot * scale;
+                                    if s > max_s {
+                                        max_s = s;
+                                    }
+                                    scores.push(s);
+                                }
+                                let mut acc = vec![0.0f64; head_dim];
+                                let mut den = 0.0f64;
+                                for (j, &s) in scores.iter().enumerate() {
+                                    let w = (s - max_s).exp();
+                                    den += w;
+                                    let v_slice = if j < context_rows {
+                                        &rv_f32_host[(j * kheads + kvh) * head_dim..][..head_dim]
+                                    } else {
+                                        &bv_host[((j - context_rows) * kheads + kvh) * head_dim..]
+                                            [..head_dim]
+                                    };
+                                    for d in 0..head_dim {
+                                        acc[d] += w * (v_slice[d] as f64);
+                                    }
+                                }
+                                let out_slice = &mut cpu[(r * qheads + h) * head_dim..][..head_dim];
+                                for d in 0..head_dim {
+                                    out_slice[d] = (acc[d] / den) as f32;
+                                }
+                            }
+                        }
+
+                        let diff = max_abs_diff(&cpu, &gpu);
+                        assert!(
+                            diff <= TOLERANCE_ABS,
+                            "tensor split GQA ({qheads},{kheads}) rows={rows} ctx={context_rows} causal={causal} diff={diff}"
                         );
                     }
                 }
