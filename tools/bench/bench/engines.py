@@ -358,10 +358,45 @@ def build_omlx(config: BenchConfig) -> BuiltEngine:
     )
 
 
+def build_mlxvlm(config: BenchConfig) -> BuiltEngine:
+    dest = config.paths.engine_dir("mlx-vlm")
+    if "mlx-vlm" in config.engine_bins:
+        exe = config.engine_bins["mlx-vlm"].expanduser().resolve()
+        py = exe.parent / "python"
+        ver = (
+            _probe_version([str(py), "-c", "import importlib.metadata as m; print(m.version('mlx-vlm'))"], config.dry_run)
+            if py.is_file()
+            else _probe_version([str(exe), "--help"], config.dry_run)
+        )
+        return BuiltEngine("mlx-vlm", exe, dest, _git_head(dest), ver)
+
+    _sync_git_repo("mlx-vlm", ENGINE_REPOS["mlx-vlm"].repo_url, dest, config.update_engines, config.engine_pins.get("mlx-vlm"), config.dry_run)
+    venv = dest / ".venv"
+    exe = venv / "bin" / "mlx_vlm.server"
+    py = venv / "bin" / "python"
+    if not config.skip_build or not exe.is_file():
+        if shutil.which("uv"):
+            if not venv.exists():
+                _run(["uv", "venv", str(venv), "--python", "3.12"], dry_run=config.dry_run)
+            _run(["uv", "pip", "install", "--python", str(py), "-e", str(dest)], dry_run=config.dry_run)
+        else:
+            if not venv.exists():
+                _run(["python3", "-m", "venv", str(venv)], dry_run=config.dry_run)
+            _run([str(py), "-m", "pip", "install", "--upgrade", "-e", str(dest)], dry_run=config.dry_run)
+    return BuiltEngine(
+        name="mlx-vlm",
+        executable=exe,
+        source_dir=dest,
+        git_sha=_git_head(dest),
+        version_text=_probe_version([str(py), "-c", "import importlib.metadata as m; print(m.version('mlx-vlm'))"], config.dry_run),
+    )
+
+
 BUILDERS = {
     "genie": build_genie,
     "llama.cpp": build_llamacpp,
     "mlx-lm": build_mlxlm,
+    "mlx-vlm": build_mlxvlm,
     "mlx-dspark": build_mlxdspark,
     "uzu": build_uzu,
     "splash": build_splash,

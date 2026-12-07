@@ -601,6 +601,24 @@ def server_command(
             cmd.extend(["--prompt-cache-size", "0"])
         return cmd, str(model_path), {}
 
+    if name == "mlx-vlm":
+        cmd = [
+            exe,
+            "--model",
+            str(model_path),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+        ]
+        if config.align_concurrency:
+            max_conc = _effective_max_concurrency(config)
+            cmd.extend(["--max-num-seqs", str(max_conc)])
+        env_overrides: dict[str, str] = {}
+        if not prefix_cache:
+            env_overrides["APC_ENABLED"] = "0"
+        return cmd, str(model_path), env_overrides
+
     if name == "mlx-dspark":
         cmd = [
             exe,
@@ -955,7 +973,7 @@ def describe_arm_alignment(
     repo = ENGINE_REPOS.get(engine_name)
     kv_default = repo.kv_cache_default if repo else "unknown"
     conc_default = repo.default_concurrency if repo else "unknown"
-    conc = str(max_conc) if (config.align_concurrency and engine_name in ("llama.cpp", "mlx-lm", "mlx-dspark")) else conc_default
+    conc = str(max_conc) if (config.align_concurrency and engine_name in ("llama.cpp", "mlx-lm", "mlx-vlm", "mlx-dspark")) else conc_default
     return {
         "config_basis": f"factory ({kv_default})",
         "kv_format": kv_default,
@@ -983,14 +1001,34 @@ def wait_server_ready(port: int, proc: subprocess.Popen, timeout_s: float) -> st
             body = resp.read()
             conn.close()
             if resp.status == 200:
+                advertised: str | None = None
                 try:
                     data = json.loads(body.decode("utf-8"))
                     items = data.get("data") or []
                     if items and isinstance(items[0], dict) and "id" in items[0]:
-                        return str(items[0]["id"])
+                        advertised = str(items[0]["id"])
                 except (ValueError, KeyError, TypeError):
                     pass
-                return None
+                # Servers with async background startup preload (e.g. mlx-vlm)
+                # expose /health with preload_in_progress / model_ready before
+                # /v1/chat/completions stops returning 503.
+                try:
+                    hconn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+                    hconn.request("GET", "/health")
+                    hresp = hconn.getresponse()
+                    hbody = hresp.read()
+                    hconn.close()
+                    if hresp.status == 200:
+                        hdata = json.loads(hbody.decode("utf-8"))
+                        if isinstance(hdata, dict) and (
+                            hdata.get("preload_in_progress") is True
+                            or hdata.get("model_ready") is False
+                        ):
+                            time.sleep(0.25)
+                            continue
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
+                return advertised
         except OSError:
             pass
         time.sleep(0.25)
@@ -1406,7 +1444,7 @@ def benchmark_engine(
             advertised = wait_server_ready(port, proc, config.ready_timeout_s)
             model_id = advertised or default_model_id
 
-            include_usage = engine.name in ("mlx-lm", "mlx-dspark", "splash", "omlx")
+            include_usage = engine.name in ("mlx-lm", "mlx-vlm", "mlx-dspark", "splash", "omlx")
             use_cache_salt = (engine.name == "splash") and (not need_prefix_cache)
 
             def _next_salt() -> str | None:

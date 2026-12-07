@@ -35,27 +35,21 @@ Genie runs natively on Apple Silicon (`arm64`) as a single binary targeting **ma
 
 | Model | Upstream Weights | Architecture | 4-bit Size (+Drafter) | Min / Recommended UMA | Min Free Disk | Modalities | Speculative |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| **Qwen4-35B-A3B** | [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) | Hybrid GDN + Block-Sparse QSA + mHC + PLE MoE (`qwen4_moe`) | ~30 GiB (+10.7 GiB PLE on SSD, +0.75 GiB DFlash2) | 32 GiB / 48–64 GiB+ | ~45 GiB | Text + Vision | DFlash2 |
+| **MiniCPM5-15B-A2.5B** | [`openbmb/MiniCPM5-15B-A2.5B`](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B) | Sparse MoE (`minicpm5_moe`) | ~8.6 GiB | 16 GiB / 24–32 GiB+ | ~15 GiB | Text | — |
 | **Inkling-2-Mini** | [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | Looped Sparse MoE (`inkling2_loop`) | ~15.7 GiB | 16 GiB (NVMe streamed) / 24–32 GiB+ | ~25 GiB | Text + Vision | DFlash2 |
 | **Qwen3.8-27B** | [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) | Dense Hybrid GDN + Full Attn (`qwen3_5`) | ~19.2 GiB | 32 GiB / 48–64 GiB+ | ~30 GiB | Text + Vision | DFlash2 |
 | **Hy4-Flash** | [`tencent/Hy4-flash`](https://huggingface.co/tencent/Hy4-flash) | Sparse LatentMoE + MLA/DSA + Engram (`hy_v4_flash`) | ~86 GiB (+118 GiB Engram on SSD) | 64 GiB (NVMe streamed) / 128–192 GiB | ~220 GiB | Text + Vision | DFly2 |
 
 > Ready-to-run dynamic mixed-precision checkpoints (converted with [`tools/convert/`](./tools/convert/) and bundled with `speculator/` weights) are hosted in the [`gpustack/genie` Hugging Face collection](https://huggingface.co/collections/gpustack/genie). Standard MLX affine group-64 checkpoints (`Q4G64`–`Q8G64`, `BF16`) also work out of the box; see [Checkpoint Selection](./docs/bench.md#checkpoint-selection) for benchmark weight choices and uniform `Q4G64` vs. dynamic precision trade-offs.
 
-## Benchmarks
+## [Don't Lie with tok/s](https://x.com/theahmadosman/status/2127291450861683018)
 
-### Don't Lie with tok/s — Real-World AgentX Coding Replay
+Real-World AgentX Coding Replay (`semianalysis_cc_traces_weka_062126`, `128K` context, `c = 2`, `T = 0.6`).
 
 [![Don't Lie with tok/s — AgentX Long-Horizon Coding Replay](./docs/assets/diagrams/bench-agentx.svg)](./docs/bench.md#dont-lie-with-toks--agentx-long-horizon-coding-replay)
 
-### Inkling-2-Mini (4-bit Looped MoE)
-
-[![Inkling-2-Mini (4-bit Looped MoE) Benchmark](./docs/assets/diagrams/bench-inkling2-mini.svg)](./docs/bench.md#inkling-2-mini-4-bit-looped-moe-inkling2_loop--apple-m5-max)
-
-### Qwen3.8-27B (4-bit)
-
-[![Qwen3.8-27B (4-bit) Benchmark](./docs/assets/diagrams/bench-qwen3.8-27b.svg)](./docs/bench.md#apple-m5-max-64-gib-unified-memory-40-gpu-cores)
-
-See [docs/bench.md](./docs/bench.md#benchmark-results) for full tables, fairness methodology, and reproduction scripts.
+See [docs/bench.md](./docs/bench.md#benchmark-results) for per-model text, multi-turn prefix-cache, speculative, and vision benchmarks (`Qwen4-35B-A3B`, `MiniCPM5-15B-A2.5B`, `Inkling-2-Mini`, `Qwen3.8-27B`), fairness methodology, and reproduction scripts.
 
 ## Quick Start
 

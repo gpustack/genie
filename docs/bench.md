@@ -178,8 +178,10 @@ To keep cross-engine comparisons fair, `tools/bench/` shares identical upstream 
 
 | Model | Shared MLX 4-bit (`genie`, `splash`, `omlx`, `mlx-lm`, `mlx-dspark`) | Shared DFlash2 Drafter | Native Alternative Formats |
 | --- | --- | --- | --- |
-| **Qwen3.8-27B** | [`mlx-community/Qwen3.8-27B-4bit`](https://huggingface.co/mlx-community/Qwen3.8-27B-4bit) | [`incoai/Qwen3.8-27B-DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2) (`BF16`) | `llama.cpp`: [`unsloth/Qwen3.8-27B-GGUF`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) (`UD-Q4_K_M` + `mmproj-BF16.gguf`) + [`z-lab/Qwen3.8-27B-DFlash2-GGUF`](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2-GGUF) (`Q8_0`)<br>`uzu` (and `genie (uzu config)`): [`trymirai/Qwen3.8-27B-M`](https://huggingface.co/trymirai/Qwen3.8-27B-M) |
+| **Qwen4-35B-A3B** | [`mlx-community/Qwen4-35B-A3B-4bit`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit) (`Q4G64`, and dynamic [`gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic`](https://huggingface.co/gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic) with bundled `speculator/`) | [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (`BF16`) | `llama.cpp`: [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (`UD-Q4_K_M`, 2-shard, `32.8 GiB`) |
+| **MiniCPM5-15B-A2.5B** | [`openbmb/MiniCPM5-15B-A2.5B-MLX`](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-MLX) (`Q4G128`, expanded losslessly to `G64` at load) | — | `llama.cpp`: `MiniCPM5-15B-A2.5B-Q4_K_M.gguf` (`8.5 GiB`) |
 | **Inkling-2-Mini** | [`mlx-community/Inkling-2-Mini-4bit`](https://huggingface.co/mlx-community/Inkling-2-Mini-4bit) (and dynamic [`gpustack/Inkling-2-Mini-MLX-4bit-dynamic`](https://huggingface.co/gpustack/Inkling-2-Mini-MLX-4bit-dynamic) with bundled `FP8` drafter) | [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) (`BF16`) | `llama.cpp`: [`unsloth/Inkling-2-Mini-GGUF`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (`UD-Q4_K_M` + `mmproj-BF16.gguf`)<br>`strata`: [`strata-engine/Inkling-2-Mini-Strata`](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) (`Inkling-2-Mini-SQ-20.strata` + `Inkling-2-Mini-Vision.strata`) |
+| **Qwen3.8-27B** | [`mlx-community/Qwen3.8-27B-4bit`](https://huggingface.co/mlx-community/Qwen3.8-27B-4bit) | [`incoai/Qwen3.8-27B-DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2) (`BF16`) | `llama.cpp`: [`unsloth/Qwen3.8-27B-GGUF`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) (`UD-Q4_K_M` + `mmproj-BF16.gguf`) + [`z-lab/Qwen3.8-27B-DFlash2-GGUF`](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2-GGUF) (`Q8_0`)<br>`uzu` (and `genie (uzu config)`): [`trymirai/Qwen3.8-27B-M`](https://huggingface.co/trymirai/Qwen3.8-27B-M) |
 
 **Choosing between uniform `Q4G64` and dynamic mixed-precision checkpoints**:
 
@@ -191,12 +193,12 @@ To keep cross-engine comparisons fair, `tools/bench/` shares identical upstream 
 | Engine | Version / Commit | Weights (`Qwen3.8-27B` 4-bit) | KV / State Precision | DFlash2 Drafter (`block = 8`) | Unsupported / Skipped Workloads (Exact Reasons) |
 | --- | --- | --- | --- | --- | --- |
 | **`genie`** | `v0.2.1` | MLX `Q4G64` (`15.0 GiB` VLM) | `BF16` KV / `FP32` GDN (`BF16` default; `INT8` KV & W4A8 optional) | Shared `DFlash2-BF16` (plus optional `FP8 e4m3` on `Inkling-2-Mini` and bundled `uzu` Weaver) | Covers all text, prefix-cache, speculative, AgentX, and vision scenarios for `Qwen3.8-27B` and `Inkling-2-Mini` |
-| `omlx` | `46ffb230cb28` (`OMLX_WITH_CUSTOM_KERNEL=1`) | MLX `Q4G64` (`15.0 GiB` VLM) | `BF16` KV / `FP32`/`BF16` GDN (`mlx-lm`) | Shared `DFlash2-BF16` (`block = 8`) on `Qwen3.8-27B` | External DFlash2 unsupported on `inkling2_loop` (requires bundled `mtp.safetensors`) |
-| `llama.cpp` | `94be107ac2f2` | `UD-Q4_K_M` GGUF (`+mmproj-BF16`, `-fa auto`) | `FP16` KV / `FP32` GDN | `Q8_0` GGUF (`--spec-draft-n-max 7`) | No DFlash2 for `inkling2_loop`; cannot rewind GDN state on mid-turn branches |
+| `omlx` | `46ffb230cb28` (`0.8.5` @ `8b153658` for `Qwen4-35B-A3B`; `OMLX_WITH_CUSTOM_KERNEL=1`) | MLX `Q4G64` (`15.0 GiB` VLM) | `BF16` KV / `FP32`/`BF16` GDN (`mlx-lm`) | Shared `DFlash2-BF16` (`block = 8`) on `Qwen3.8-27B` | External DFlash2 unsupported on `inkling2_loop` (requires bundled `mtp.safetensors`); baseline (`dflash_enabled: false`) on `Qwen4-35B-A3B` |
+| `llama.cpp` | `94be107ac2f2` (`230c2d5d6` for `Qwen4-35B-A3B`) | `UD-Q4_K_M` GGUF (`+mmproj-BF16`, `-fa auto`) | `FP16` KV / `FP32` GDN | `Q8_0` GGUF (`--spec-draft-n-max 7`) | No DFlash2 for `inkling2_loop` or `Qwen4-35B-A3B`; cannot rewind GDN state on mid-turn branches |
 | `mlx-lm` | `3c5fda5c25b7` | MLX `Q4G64` (`15.0 GiB` VLM) | `BF16` KV / `BF16` GDN | Unsupported | No DFlash2 (hybrid `ArraysCache` non-trimmable); no `image_url` VLM; no `inkling2_loop` |
-| `mlx-dspark` | `70dd0763b7e6` | MLX `Q4G64` (`15.0 GiB` VLM) | `BF16` KV / `BF16` GDN | Shared `DFlash2-BF16` (4-bit quantized by default, `--max-draft 7`) | No `image_url` VLM; `--mode dflash` serializes `Qwen3.8-27B` decode even with `--max-batch 8` |
+| `mlx-dspark` | `70dd0763b7e6` | MLX `Q4G64` (`15.0 GiB` VLM) | `BF16` KV / `BF16` GDN | Shared `DFlash2-BF16` (4-bit quantized by default, `--max-draft 7`) | No `image_url` VLM; `--mode dflash` serializes `Qwen3.8-27B` decode even with `--max-batch 8`; no `Qwen4-35B-A3B` |
 | `uzu` | `eaf044ebd8bb` | Mirai 4-bit `fwht32` (`13.5 GiB`, text-only) | `BF16` KV / `FP32` GDN | Bundled 4-bit Hadamard + Weaver (`16`-node M5 / `8`-node M2U) | Omitted from `conc = 8` (single `Mutex<ChatSession>` serializes HTTP); no `image_url` VLM; no `inkling2_loop` |
-| `splash` | `63603d4664ba` | MLX `Q4G64` (shared with `genie` on both `Qwen3.8-27B` and `Inkling-2-Mini`) | Default `INT8` KV / `auto` W4A8 (`BF16` KV / `BF16` act under `splash+dflash2 (genie config)`) | Shared `DFlash2-BF16` (always-on, `--verify-rows auto`) | Always-on DFlash2 (no baseline arm); benchmarked on Apple M5 Max (`apple10` / Metal 4) |
+| `splash` | `63603d4664ba` (`v1.7.6` @ `847c53d8` for `Qwen4-35B-A3B`) | MLX `Q4G64` (shared with `genie` on `Qwen4-35B-A3B`, `Qwen3.8-27B`, and `Inkling-2-Mini`) | Default `INT8` KV / `INT8` cached (`BF16` KV / `exact` cached / `BF16` act under `splash+dflash2 (genie config)`) | Shared `DFlash2-BF16` (always-on, `--verify-rows auto`) | Always-on DFlash2 (no baseline arm); benchmarked on Apple M5 Max (`apple10` / Metal 4) |
 | `strata` | `8db8753d5585` | Proprietary `.strt` (`Inkling-2-Mini` only: `SQv2-20` / `M5 EXACT` / `M5 FAST`) | `FP16` KV default (`FP8` KV under `M5 FAST`) | Bundled DFlash2 under `M5 FAST` (`INT8 + FP8 KV + Q8/SF4`, lossy `15.0%` greedy match) | `Inkling-2-Mini` only (proprietary `.strt` format); no `Qwen3.8-27B`; no cross-request radix prefix cache |
 
 #### Reproduce All Suites (Prepare Models, Build Engines & Run)
@@ -237,7 +239,41 @@ python3 tools/bench/run.py --model inkling-2-mini --engines genie \
 
 ![Don't Lie with tok/s — AgentX Long-Horizon Coding Replay](./assets/diagrams/bench-agentx.svg)
 
-Raw single-request decode `tok/s` can look impressive while hiding concurrency serialization, prefix-cache evictions, or minute-long TTFT stalls. Measured on Apple M5 Max (`64 GiB` UMA) with `agentx-harness` replaying `semianalysis_cc_traces_weka_062126` (`--agentx-duration 300 --agentx-concurrency 2 --context 131072`, `--align-concurrency --concurrency 2`, `--prefix-cache on`, `--cooldown-s 30`, stochastic coding sampling `temperature = 0.6`, `top_p = 0.95`, `top_k = 20`, `seed = 42`), with speculative decoding enabled across 4 concurrent engines (`genie`, `splash`, `mlx-dspark`, `llama.cpp`). These runs are `300s` probes (`--unsafe-override`, below the `900s` full steady-state AgentX submission floor).
+Raw single-request decode `tok/s` can look impressive while hiding concurrency serialization, prefix-cache evictions, or minute-long TTFT stalls. Measured on Apple M5 Max (`64 GiB` UMA) with `agentx-harness` replaying `semianalysis_cc_traces_weka_062126` (`--agentx-concurrency 2 --context 131072`, `--align-concurrency --concurrency 2`, `--prefix-cache on`, stochastic coding sampling `temperature = 0.6`, `top_p = 0.95`, `top_k = 20`, `seed = 42`), ordered newest model first. `Qwen4-35B-A3B` and `MiniCPM5-15B-A2.5B` run the full `900s` steady-state submission floor; `Inkling-2-Mini` and `Qwen3.8-27B` are `300s` speculative probes (`--unsafe-override`).
+
+#### Qwen4-35B-A3B (4-bit Hybrid MoE) — Full AgentX (`900s / c = 2 / 128K / T = 0.6`)
+
+Sorted descending by `Per-User (tok/s)` (full `900s` steady-state runs, all `submission_valid = true`, `0` errors; shared `mlx-community/Qwen4-35B-A3B-4bit` + `llama.cpp` `UD-Q4_K_M`; `genie` and `splash` run [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (`BF16`) with `8 GiB` SSD prefix caching while `omlx` and `llama.cpp` run without speculative decoding):
+
+| Engine | Config Basis | Per-User (tok/s) | Output (tok/s) | TTFT p50 / p90 (ms) | ITL p50 / p90 (ms) | Cache Hit | Requests (Err) | Peak RSS (GiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `splash+dflash2` | factory (`int8` KV / `int8` cached / `bf16` act / `auto` rows / SSD `8G` / `+DFlash2`) | **`232.02`** | **`130.50`** | **`445.2`** / `1,103.0` | **`4.31`** / `6.28` | `96.5%` | **`153 (0)`** | **`12.26`** |
+| `splash+dflash2 (genie config)` | `bf16` KV / `fp32` live / `exact` cached / `bf16` act / `all` rows / SSD `8G` / `+DFlash2` | `210.70` | `121.10` | `457.5` / **`1,028.2`** | `4.75` / **`6.09`** | `96.5%` | `147 (0)` | `12.94` |
+| `omlx` | factory (`0.8.5`, `bf16` KV / `bf16` act / hot `8GB` + SSD `8GB` write-through / baseline) | `129.11` | `79.06` | `868.5` / `2,695.3` | `7.75` / `12.59` | `96.6%` | `102 (0)` | `24.28` |
+| **`genie+dflash2`** | factory (`bf16` KV / `bf16` act / `exact` cached / SSD `8G` / `+DFlash2`) | `113.69` | `55.10` | `6,539.8` / `22,814.1` | `8.80` / `17.00` | `86.3%` | `48 (0)` | `46.61` |
+| **`genie+dflash2 (splash config)`** | `int8` KV / `auto` act / `int8` cached / SSD `8G` / `+DFlash2` | `112.85` | `61.66` | `2,554.6` / `16,850.4` | `8.86` / `17.48` | `89.2%` | `64 (0)` | `43.49` |
+| `llama.cpp` | factory (`UD-Q4_K_M`, `f16` KV, `-fa auto -np 2 -c 262144`, baseline) | `66.30` | `59.48` | `1,537.9` / `2,968.1` | `15.08` / `22.04` | **`97.9%`** | `55 (0)` | `42.57` |
+
+#### MiniCPM5-15B-A2.5B (4-bit Sparse MoE) — Full AgentX (`900s / c = 2 / 128K / T = 0.6`)
+
+Sorted descending by `Per-User (tok/s)` (full `900s` steady-state run, no speculative drafter):
+
+| Engine | Config Basis | Per-User (tok/s) | Output (tok/s) | TTFT p50 / p90 (ms) | ITL p50 / p90 (ms) | Cache Hit | Requests (Err) | Peak RSS (GiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`genie`** | factory (`bf16` KV / RAM + SSD `8g`) | **`76.47`** | **`45.85`** | **`2,330.7`** / **`5,878.8`** | **`13.08`** / **`20.73`** | `96.9%` | **`75 (0)`** | **`11.02`** |
+| `llama.cpp` | factory (`Q4_K_M`, `f16` KV, `-fa auto`, `-np 2`) | `29.64` | `29.60` | `4,232.5` / `9,312.1` | `34.29` / `55.44` | **`97.1%`** | `28 (0)` | `26.51` |
+
+#### Inkling-2-Mini (4-bit Looped MoE) — Speculative AgentX (`300s / c = 2 / 128K / T = 0.6`)
+
+Sorted descending by `Per-User (tok/s)` (`llama.cpp` does not support DFlash2 on `inkling2_loop`):
+
+| Engine | Config Basis | Per-User (tok/s) | Output (tok/s) | TTFT p50 / p90 (ms) | ITL p50 / p90 (ms) | Cache Hit | Requests (Err) | Peak RSS (GiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`genie+dflash2 (splash config)`** | `int8` KV / `auto` act / SSD `8g` | **`123.98`** | **`79.51`** | **`940.4`** / `2,512.7` | **`8.07`** / `10.71` | `96.0%` | **`35 (0)`** | `16.32` |
+| `splash+dflash2` | factory (`int8` KV / `bf16` act / SSD `8G`) | `119.98` | `77.71` | `1,065.4` / `2,240.8` | `8.34` / **`10.47`** | `95.9%` | `34 (0)` | **`10.03`** |
+| `splash+dflash2 (genie config)` | `bf16` KV / `bf16` act / `all` rows / SSD `8G` | `116.89` | `73.61` | `1,048.5` / **`2,067.1`** | `8.56` / `10.49` | `95.9%` | `29 (0)` | `13.44` |
+| **`genie+dflash2`** | factory (`bf16` KV / `bf16` act / SSD `8g`) | `108.01` | `78.04` | `959.0` / `2,339.3` | `9.27` / `11.64` | `96.0%` | `34 (0)` | `18.44` |
+| `mlx-dspark+dflash2` | factory (`bf16` KV / 4-bit drafter / `--max-batch 2`) | `43.89` | `20.25` | `2,657.4` / `4,906.6` | `22.80` / `25.58` | **`97.1%`** | `16 (0)` | `15.79` |
 
 #### Qwen3.8-27B (4-bit) — Speculative AgentX (`300s / c = 2 / 128K / T = 0.6`)
 
@@ -252,171 +288,91 @@ Sorted descending by `Per-User (tok/s)`:
 | `mlx-dspark+dflash2` | factory (`bf16` KV / 4-bit drafter / `--max-batch 2`) | `49.49` | `24.25` | `4,537.6` / `21,513.9` | `20.21` / `22.60` | `96.3%` | `15 (0)` | `15.04` |
 | `llama.cpp+dflash2` | factory (`f16` KV / `Q8_0` drafter / `-fa auto -np 2`) | `21.20` | `14.19` | `6,852.0` / `13,956.8` | `47.16` / `51.40` | **`97.7%`** | `12 (0)` | `45.50` |
 
-#### Inkling-2-Mini (4-bit Looped MoE) — Speculative AgentX (`300s / c = 2 / 128K / T = 0.6`)
-
-Sorted descending by `Per-User (tok/s)` (`llama.cpp` does not support DFlash2 on `inkling2_loop`):
-
-| Engine | Config Basis | Per-User (tok/s) | Output (tok/s) | TTFT p50 / p90 (ms) | ITL p50 / p90 (ms) | Cache Hit | Requests (Err) | Peak RSS (GiB) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`genie+dflash2 (splash config)`** | `int8` KV / `auto` act / SSD `8g` | **`123.98`** | **`79.51`** | **`940.4`** / `2,512.7` | **`8.07`** / `10.71` | `96.0%` | **`35 (0)`** | `16.32` |
-| `splash+dflash2` | factory (`int8` KV / `bf16` act / SSD `8G`) | `119.98` | `77.71` | `1,065.4` / `2,240.8` | `8.34` / **`10.47`** | `95.9%` | `34 (0)` | **`10.03`** |
-| `splash+dflash2 (genie config)` | `bf16` KV / `bf16` act / `all` rows / SSD `8G` | `116.89` | `73.61` | `1,048.5` / **`2,067.1`** | `8.56` / `10.49` | `95.9%` | `29 (0)` | `13.44` |
-| **`genie+dflash2`** | factory (`bf16` KV / `bf16` act / SSD `8g`) | `108.01` | `78.04` | `959.0` / `2,339.3` | `9.27` / `11.64` | `96.0%` | `34 (0)` | `18.44` |
-| `mlx-dspark+dflash2` | factory (`bf16` KV / 4-bit drafter / `--max-batch 2`) | `43.89` | `20.25` | `2,657.4` / `4,906.6` | `22.80` / `25.58` | **`97.1%`** | `16 (0)` | `15.79` |
-
-Reproduction command (replace `<model>` with `qwen3.8-27b` or `inkling-2-mini`, and `<profile>` with `native`, `genie`, `splash`, or `uzu`; run `--list-profiles` to inspect all alignments):
+Reproduction commands (replace `<model>` with `minicpm5-15b-a2.5b`, `inkling-2-mini`, or `qwen3.8-27b`, and `<profile>` with `native`, `genie`, `splash`, or `uzu`; run `--list-profiles` to inspect all alignments):
 
 ```sh
-python3 tools/bench/run.py --model <model> --engines genie \
-  --speculative-mode on --agentx --agentx-duration 300 --agentx-concurrency 2 \
-  --profile <profile> --concurrency 2 --cooldown-s 30 --skip-build --no-update
+# Full 900s AgentX steady-state run (MiniCPM5-15B-A2.5B, no speculative drafter)
+python3 tools/bench/run.py --model minicpm5-15b-a2.5b --engines genie,llama.cpp   --suites agentx --agentx-duration 900 --agentx-concurrency 2 --context 131072   --profile genie --speculative-mode off --align-concurrency --cooldown-s 30 --skip-build --no-update
+
+# 300s Speculative AgentX probe (Inkling-2-Mini / Qwen3.8-27B)
+python3 tools/bench/run.py --model <model> --engines genie   --speculative-mode on --agentx --agentx-duration 300 --agentx-concurrency 2   --profile <profile> --concurrency 2 --cooldown-s 30 --skip-build --no-update
 ```
 
 ---
 
-### Apple M5 Max (64 GiB Unified Memory, 40 GPU Cores)
+### Qwen4-35B-A3B (4-bit Hybrid MoE, `qwen4_moe`) — Apple M5 Max
 
-![Qwen3.8-27B (4-bit) Benchmark](./assets/diagrams/bench-qwen3.8-27b.svg)
+![Qwen4-35B-A3B (4-bit Hybrid MoE) Benchmark — Apple M5 Max](./assets/diagrams/bench-qwen4-35b-a3b.svg)
 
-#### 1. Qwen3.8-27B (4-bit) — Baseline, Prefix Cache OFF, `conc = 8`
+`Qwen4-35B-A3B` (`30` GDN + `10` block-sparse QSA layers, `256` routed experts top-`8` + `1` shared expert + Per-Layer Embeddings) is evaluated on Apple M5 Max (`64 GiB` UMA, `40` GPU cores, Metal 4) on the shared [`mlx-community/Qwen4-35B-A3B-4bit`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit) (`Q4G64`) checkpoint (`llama.cpp` runs [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) `UD-Q4_K_M`, 2-shard). Both `genie+dflash2` and `splash v1.7.6` pair with [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (`BF16`) under both `--profile genie` (`bf16` KV / `exact` cached states / `bf16` act, pure GPU) and `--profile splash` (`int8` KV / `int8` cached states). `genie` baseline, `omlx 0.8.5` (`dflash_enabled: false`), and `llama.cpp` (`230c2d5d6`) run without speculative decoding.
+
+#### 1. Qwen4-35B-A3B (4-bit) — Standard Text (`context = 16384`, `c = 1, 2, 4, 8`, `T = 0`)
 
 Sorted ascending by `E2E Latency (s)` (`2048 / Prefill 2048 + 256 / Decode 1×`):
 
-| Engine | Config Basis | E2E Latency (s) | Prefill 512 (tok/s / TTFT) | Prefill 2048 (tok/s / TTFT) | Decode 1× (tok/s) | Decode 2× / 4× / 8× (tok/s) | Peak RSS (GiB) | Greedy Match |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`genie`** | factory (`bf16` KV / `bf16` act) | **`9.54`** | `1,046.7` / `890 ms` | `1,011.1` / `3549 ms` | **`34.06`** | **`58.32`** / **`102.01`** / **`172.04`** | **`4.47`** | `100.0%` |
-| **`genie (splash config)`** | `int8` KV / `int8` W4A8 act | `9.89` | **`1,256.0`** / **`742 ms`** | **`1,337.8`** / **`2682 ms`** | `30.61` | `54.51` / `95.37` / `167.97` | `4.48` | `100.0%` |
-| `mlx-dspark` | factory (`bf16` KV, `--max-batch 8`) | `10.01` | `827.1` / `1127 ms` | `857.0` / `4187 ms` | `33.61` | `52.92` / `90.27` / `152.95` | `14.57` | `100.0%` |
-| `omlx` | factory (`bf16` KV, custom Metal kernels) | `10.25` | `935.4` / `996 ms` | `955.2` / `3756 ms` | `31.60` | `49.98` / `87.57` / `134.93` | `6.23` | `100.0%` |
-| `mlx-lm` | factory (`bf16` KV) | `10.25` | `727.9` / `1280 ms` | `792.1` / `4530 ms` | `33.39` | `57.83` / `82.73` / `95.16` | `14.54` | `100.0%` |
-| `llama.cpp` | factory (`f16` KV, `-fa auto`, `-np 8`) | `13.25` | `438.7` / `1678 ms` | `510.2` / `5684 ms` | `27.73` | `35.33` / `65.86` / `110.98` | `24.50` | `100.0%` |
-
-#### 2. Qwen3.8-27B (4-bit) — Multi-Turn Prefix Similarity, Prefix Cache ON, `conc = 8`
-
-Turn-2 prefill throughput on `~3900`-token branching prompts sharing `0%`–`80%` prefix (`1×` / `8×` total `tok/s`), sorted descending by `Multi-Turn 80% (8×)`:
-
-| Engine | Config Basis | Multi-Turn 0% (1× / 8× tok/s) | Multi-Turn 20% (1× / 8× tok/s) | Multi-Turn 50% (1× / 8× tok/s) | Multi-Turn 80% (1× / 8× tok/s) | 80% 8× Wall | Peak RSS (GiB) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`genie+dflash2 (splash config)`** | `int8` KV / `int8` W4A8 act / `int8` cached state | `1,515.5` / `1,345.5` | `1,323.2` / `1,216.1` | `2,241.9` / **`2,249.5`** | **`5,403.0`** / **`4,973.7`** | **`6.7 s`** | `16.44` |
-| **`genie (splash config)`** | `int8` KV / `int8` W4A8 act / `int8` cached state | `1,503.4` / `1,287.5` | `1,441.1` / `1,368.0` | `2,158.2` / `2,176.5` | `4,814.6` / `4,653.6` | `7.1 s` | `16.29` |
-| **`genie+dflash2 (uzu config)`** | `uzu` checkpoint + DFlash2 (`bf16` KV / GPU) | `1,480.7` / `1,423.2` | **`1,703.0`** / **`1,497.9`** | **`2,348.1`** / `2,174.0` | `5,150.4` / `4,595.4` | `7.1 s` | `12.36` |
-| `splash+dflash2` | factory (`int8` KV / `int8` cached states) | **`1,520.9`** / **`1,471.7`** | `1,351.5` / `1,429.3` | `1,269.2` / `2,130.0` | `1,239.6` / `3,825.8` | `8.7 s` | **`3.97`** (mmap) |
-| **`genie+dflash2`** | factory (`bf16` KV / RAM radix) | `997.3` / `909.5` | `1,048.8` / `989.9` | `1,582.4` / `1,553.0` | `3,618.2` / `3,373.8` | `9.8 s` | `13.49` |
-| **`genie`** | factory (`bf16` KV / RAM radix) | `991.0` / `893.1` | `983.2` / `968.3` | `1,529.7` / `1,510.3` | `3,332.0` / `3,281.3` | `10.1 s` | `12.87` |
-| `splash+dflash2 (genie config)` | `bf16` KV / `exact` cached states / GPU | `1,040.2` / `992.4` | `904.4` / `1,010.5` | `847.0` / `1,430.7` | `837.0` / `2,598.0` | `12.8 s` | `11.14` |
-| `omlx+dflash2` | factory (`bf16` KV, hot 8GB + SSD 8GB) | `825.2` / `784.5` | `744.5` / `865.6` | `1,378.5` / `1,394.0` | `1,330.2` / `2,287.6` | `14.5 s` | `18.89` |
-| `omlx` | factory (`bf16` KV, hot 8GB + SSD 8GB) | `830.6` / `806.0` | `745.8` / `746.3` | `1,369.7` / `1,392.6` | `1,326.0` / `1,377.4` | `24.1 s` | `15.98` |
-| `mlx-dspark` | factory (`bf16` KV, 8192 rungs) | `868.4` / `739.8` | `709.7` / `738.1` | `743.6` / `747.4` | `752.7` / `745.1` | `44.5 s` | `14.59` |
-| `mlx-lm` | factory (`bf16` KV, 10 LRU slots) | `748.0` / `705.2` | `699.8` / `704.8` | `677.3` / `710.8` | `701.9` / `716.3` | `46.3 s` | `14.54` |
-| `llama.cpp` | factory (`f16` KV, `-cram 8192`) | `554.1` / `463.5` | `467.6` / `443.7` | `466.2` / `443.5` | `455.0` / `453.0` | `58.6 s` | `33.78` |
-
-#### 3. Qwen3.8-27B (4-bit) — Speculative Decoding (`+dflash2`), Prefix Cache OFF, `conc = 8`
-
-Sorted ascending by `E2E Latency (s)`:
-
-| Engine | Config Basis | E2E Latency (s) | Prefill 512 (tok/s / TTFT) | Prefill 2048 (tok/s / TTFT) | Decode 1× (tok/s) | Decode 2× / 4× / 8× (tok/s) | Peak RSS (GiB) | Greedy Match |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`genie+dflash2 (splash config)`** | `int8` KV / `int8` W4A8 act | **`4.16`** | `1,377.5` / `677 ms` | **`1,455.6`** / **`2465 ms`** | **`92.96`** (`3.04×`) | **`165.62`** / **`263.29`** / `293.82` | `6.28` | `100.0%` |
-| `splash+dflash2` | factory (`int8` KV / `auto` W4A8 / `auto` rows) | `4.54` | **`1,406.0`** / **`663 ms`** | `1,356.3` / `2645 ms` | `84.50` | `161.17` / `238.58` / **`310.70`** | `4.68` (mmap) | `100.0%` |
-| **`genie+dflash2`** | factory (`bf16` KV / `bf16` act) | `5.05` | `1,081.6` / `862 ms` | `1,015.4` / `3534 ms` | `84.40` (`2.48×`) | `154.61` / `218.11` / `245.59` | `6.33` | `100.0%` |
-| `splash+dflash2 (genie config)` | `bf16` KV / `bf16` act / `all` rows / GPU | `5.32` | `772.8` / `1206 ms` | `884.4` / `4057 ms` | `85.12` | `134.51` / `197.27` / `197.11` | **`4.46`** (mmap) | `100.0%` |
-| `omlx+dflash2` | factory (`bf16` KV, custom Metal kernels) | `6.04` | `933.7` / `998 ms` | `977.9` / `3669 ms` | `64.87` (`2.05×`) | `93.07` / `153.83` / `182.25` | `9.79` | `100.0%` |
-| `mlx-dspark+dflash2` | factory (`bf16` KV, 4-bit drafter, `--max-batch 8`) | `7.08` | `1,116.2` / `835 ms` | `695.9` / `5156 ms` | `61.94` (`1.84×`) | `66.96` / `67.41` / `67.58` | `14.94` | `100.0%` |
-| `llama.cpp+dflash2` | factory (`f16` KV, `Q8_0` drafter) | `9.18` | `429.6` / `1713 ms` | `497.3` / `5831 ms` | `50.62` (`1.83×`) | `70.04` / `60.81` / `74.79` | `28.23` | `100.0%` |
-
-#### 4. Qwen3.8-27B — Same-Model PK on `uzu` Checkpoint (`trymirai/Qwen3.8-27B-M`), Prefix Cache OFF, `conc = 1`
-
-`genie` natively supports `uzu` Block-32 Hadamard weights, so both engines load the exact same `trymirai/Qwen3.8-27B-M` checkpoint directory (`bf16` KV / `bf16` act / `fp32` GDN / pure GPU); `genie+dflash2 (uzu config)` pairs the shared `dflash2-bf16` drafter and `genie+dflash2 (uzu bundled)` loads the checkpoint's bundled 4-bit Weaver speculator directly:
-
-| Engine | Config Basis | E2E Latency (s) | Prefill 512 (tok/s / TTFT) | Prefill 2048 (tok/s / TTFT) | Decode 1× (tok/s) | Decode 2× / 4× / 8× (tok/s) | Peak RSS (GiB) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`genie+dflash2 (uzu config)`** | `uzu` checkpoint + DFlash2-BF16 (`bf16`, GPU) | **`3.74`** | **`1,525.5`** / **`583 ms`** | **`1,561.9`** / **`2270 ms`** | **`105.36`** (`3.33×`) | **`174.98`** / **`281.49`** / **`308.48`** | `4.66` |
-| **`genie+dflash2 (uzu bundled)`** | `uzu` checkpoint + bundled 4-bit Weaver (`bf16`, GPU) | `4.78` | `1,215.7` / `731 ms` | `1,309.0` / `2708 ms` | `79.51` (`2.51×`) | `108.50` / `159.63` / `201.47` | `3.05` |
-| `uzu (bundled df2)` | factory (`uzu` checkpoint + bundled `16`-node spec) | `5.17` | `1,359.7` / `685 ms` | `1,189.8` / `3016 ms` | `74.14` |  | `15.45` |
-| `genie (uzu config)` | `uzu` checkpoint baseline (`bf16`, no spec) | `9.46` | `1,401.5` / `634 ms` | `1,497.8` / `2367 ms` | `31.64` | `56.22` / `103.78` / `186.72` | **`2.86`** |
-
-*(Note: `uzu` uses a single `Mutex<ChatSession>` and serializes concurrent requests, so `Decode 2× / 4× / 8×` is omitted.)*
-
-#### 5. Qwen3.8-27B (4-bit) — Multimodal Vision (`1024×1024`, Cold Different Images & Multi-Turn Reuse)
-
-`max_tokens = 64`, `temperature = 0`, `ctx = 8192`, sorted descending by `Cold 8×` aggregate `tok/s` (`genie`, `splash`, and `omlx` share the exact same MLX 4-bit VLM directory; `llama.cpp` uses `UD-Q4_K_M.gguf` + `mmproj-BF16.gguf`; `mlx-lm`, `mlx-dspark`, and `uzu` lack `image_url` support):
-
-| Engine | Config Basis | Cold 8× (p50 TTFT / agg tok/s / wall) | Reuse 8× (agg tok/s) | Cold 1× TTFT | Cold Decode (tok/s) | Cold 2× (p50 TTFT / agg tok/s / wall) | Cold 4× (p50 TTFT / agg tok/s / wall) | Reuse T2 TTFT | Peak RSS (GiB) |
+| Engine | Config Basis | E2E Latency (s) | Prefill 512 (tok/s / TTFT) | Prefill 2048 (tok/s / TTFT) | Decode 1× (tok/s) | Cached 2K TTFT | Decode 2× / 4× / 8× (tok/s) | Peak RSS (GiB) | Greedy Match |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`genie+dflash2 (splash config)`** | `int8` KV / `int8` W4A8 act / `int8` cached state | **`6,906 ms`** / **`40.7`** / **`12.6 s`** | **`288.9`** | **`1,014 ms`** | **`105.26`** | **`1,451 ms`** / **`46.4`** / **`2.8 s`** | **`3,002 ms`** / **`46.6`** / **`5.5 s`** | **`103 ms`** | `10.03` |
-| `splash+dflash2` | factory (`int8` KV / `auto` W4A8) | `7,214 ms` / `36.1` / `14.2 s` | `281.9` | `1,142 ms` | `95.96` | `1,906 ms` / `37.4` / `3.4 s` | `3,589 ms` / `38.5` / `6.7 s` | `113 ms` | `5.27` (mmap) |
-| **`genie+dflash2`** | factory (`bf16` KV / `bf16` act) | `9,256 ms` / `30.8` / `16.6 s` | `228.0` | `1,496 ms` | `90.83` | `2,256 ms` / `33.2` / `3.9 s` | `4,405 ms` / `32.2` / `8.0 s` | `123 ms` | `12.56` |
-| `omlx+dflash2` | factory (`bf16` KV, hot 8GB + SSD 8GB) | `14,330 ms` / `28.7` / `17.8 s` | `104.8` | `1,712 ms` | `63.01` | `3,840 ms` / `24.1` / `5.3 s` | `6,861 ms` / `28.8` / `8.9 s` | `279 ms` | `17.16` |
-| `splash+dflash2 (genie config)` | `bf16` KV / `bf16` act / GPU | `9,441 ms` / `28.4` / `18.0 s` | `221.8` | `1,568 ms` | `87.46` | `2,610 ms` / `29.6` / `4.3 s` | `4,851 ms` / `29.5` / `8.7 s` | `174 ms` | **`4.57`** (mmap) |
-| `omlx` | factory (`bf16` KV, hot 8GB + SSD 8GB) | `14,304 ms` / `28.2` / `18.2 s` | `84.5` | `1,959 ms` | `31.22` | `3,441 ms` / `21.6` / `5.9 s` | `6,880 ms` / `26.2` / `9.8 s` | `302 ms` | `16.87` |
-| **`genie`** | factory (`bf16` KV / `bf16` act) | `10,158 ms` / `25.1` / `20.4 s` | `145.6` | `1,560 ms` | `32.55` | `2,071 ms` / `26.0` / `4.9 s` | `4,481 ms` / `25.9` / `9.9 s` | `116 ms` | `9.84` |
-| `llama.cpp` | factory (`mmproj-BF16`, `f16` KV) | `18,523 ms` / `22.2` / `23.0 s` | `21.0` | `2,489 ms` | `27.91` | `4,362 ms` / `16.5` / `7.7 s` | `8,916 ms` / `20.0` / `12.8 s` | `482 ms` | `33.11` |
-| `llama.cpp+dflash2` | factory (`mmproj-BF16`, `Q8_0` drafter) | `18,730 ms` / `20.3` / `25.3 s` | `21.1` | `2,805 ms` | `45.85` | `4,778 ms` / `18.4` / `7.0 s` | `9,062 ms` / `18.8` / `13.6 s` | `510 ms` | `37.39` |
+| `splash+dflash2` | factory (`int8` KV / `int8` cached / `bf16` act / `auto` rows / `+DFlash2`) | **`1.80`** | **`4,494.6`** / **`201 ms`** | `4,885.5` / `728 ms` | `185.36` | **`21.05 ms`** | **`410.74`** / **`548.78`** / **`761.71`** | **`3.27`** (mmap) | `100.0%` |
+| **`genie+dflash2`** | factory (`bf16` KV / `bf16` act / `exact` cached / GPU / `+DFlash2`) | `1.82` | `3,887.4` / `232 ms` | `4,437.7` / `802 ms` | **`188.93`** | `54.88 ms` | `318.78` / `495.92` / `662.79` | `22.32` | `78.3%`\* |
+| `omlx` | factory (`0.8.5`, `bf16` KV / `bf16` act / custom Metal kernels / baseline) | `1.85` | `3,840.2` / `235 ms` | **`5,696.3`** / **`625 ms`** | `171.60` | `147.62 ms` | `170.68` / `230.76` / `318.10` | `13.82` | `100.0%` |
+| `splash+dflash2 (genie config)` | `bf16` KV / `fp32` live / `exact` cached / `bf16` act / `all` rows / `+DFlash2` | `2.01` | `4,108.9` / `220 ms` | `3,943.0` / `903 ms` | `172.24` | `29.72 ms` | `310.12` / `501.39` / `586.17` | **`3.27`** (mmap) | `100.0%` |
+| **`genie+dflash2 (splash config)`** | `int8` KV / `auto` act / `int8` cached / GPU / `+DFlash2` | `2.22` | `3,993.2` / `226 ms` | `4,817.1` / `739 ms` | `142.75` | `59.84 ms` | `308.88` / `481.82` / `658.94` | `21.14` | `100.0%` |
+| **`genie`** | factory (`bf16` KV / `bf16` act / `exact` cached / GPU / baseline) | `2.25` | `3,874.5` / `233 ms` | `4,430.8` / `803 ms` | `143.13` | `52.63 ms` | `167.78` / `256.96` / `366.94` | `21.82` | `100.0%` |
+| `llama.cpp` | factory (`UD-Q4_K_M`, `f16` KV, `-fa auto`, `-np 8`, baseline) | `4.19` | `1,689.5` / `436 ms` | `1,674.1` / `1,732 ms` | `86.19` | `301.14 ms` | `125.00` / `191.61` / `285.26` | `29.86` | `100.0%` |
+
+\*`genie+dflash2` matches baseline token-for-token across the first 94 characters of the greedy decode prefix before a `< 1e-3` FP16-vs-FP32 near-tie logit split (`"No codebase context"` vs `"No code required"`); `genie` baseline, `genie+dflash2 (splash config)`, and `1024×1024` Vision (`575.0 ms` TTFT / `124.95 tok/s`) all match `100.0%`.
 
 ---
 
-### Apple M2 Ultra (192 GiB Unified Memory, 76 GPU Cores)
+### MiniCPM5-15B-A2.5B (4-bit Sparse MoE, `minicpm5_moe`) — Apple M5 Max
 
-#### 1. Qwen3.8-27B (4-bit) — Baseline, Prefix Cache OFF, `conc = 8`
+![MiniCPM5-15B-A2.5B (4-bit Sparse MoE) Dual-Chip Benchmark — Apple M5 Max & M2 Ultra](./assets/diagrams/bench-minicpm5-15b-a2.5b.svg)
 
-Sorted ascending by `E2E Latency (s)`:
+`MiniCPM5-15B-A2.5B` (`openbmb/MiniCPM5-15B-A2.5B-MLX`, `8.6 GiB`, `Q4G128` + `F32` scales/biases; `32 Q / 2 KV` `16:1` GQA, `head_dim = 128`, 28 layers, `128` experts top-`8` + `1` shared expert) is evaluated on Apple M5 Max (`64 GiB` UMA, `40` GPU cores) with `--profile genie` (`bf16` / `f16` KV, no speculative drafter, `--cooldown-s 30`). `genie` loads `openbmb/MiniCPM5-15B-A2.5B-MLX` directly (expanding `G128 -> G64` losslessly at load time); `llama.cpp` runs `MiniCPM5-15B-A2.5B-Q4_K_M.gguf` (`8.5 GiB`, `-fa auto`).
 
-| Engine | Config Basis | E2E Latency (s) | Prefill 512 (tok/s / TTFT) | Prefill 2048 (tok/s / TTFT) | Decode 1× (tok/s) | Decode 2× / 4× / 8× (tok/s) | Peak RSS (GiB) | Greedy Match |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`genie`** | factory (`bf16` KV / `bf16` act) | **`13.62`** | **`329.4`** / **`2829 ms`** | **`327.3`** / **`10964 ms`** | `34.79` | `38.17` / **`67.15`** / **`103.60`** | `17.16` | `100.0%` |
-| `mlx-dspark` | factory (`bf16` KV, `--max-batch 8`) | `14.51` | `259.5` / `3592 ms` | `284.2` / `12624 ms` | `35.07` | `39.17` / `55.56` / `87.17` | `14.61` | `100.0%` |
-| `mlx-lm` | factory (`bf16` KV) | `16.49` | `216.3` / `4309 ms` | `225.0` / `15944 ms` | `34.65` | **`43.03`** / `48.69` / `52.13` | **`14.52`** | `100.0%` |
-| `omlx` | factory (`bf16` KV, custom Metal kernels) | `16.80` | `217.3` / `4288 ms` | `212.7` / `16866 ms` | **`35.68`** | `38.16` / `57.04` / `78.09` | `15.79` | `100.0%`\* |
-| `llama.cpp` | factory (`f16` KV, `-fa auto`, `-np 8`) | `19.56` | `191.3` / `3848 ms` | `208.3` / `13923 ms` | `26.31` | `29.14` / `53.67` / `90.33` | `24.49` | `100.0%` |
+#### 1. MiniCPM5-15B-A2.5B (4-bit) — Standard Text (`context = 16384`, `conc = 8`, `T = 0`)
 
-*\*Note: on M2 Ultra, `omlx`'s `<think>` parser retained a single leading newline (`\n`) before an otherwise token-for-token identical greedy output.*
+Sorted ascending by `E2E Latency (s)` (`2048 / Prefill 2048 + 256 / Decode 1×`):
 
-#### 2. Qwen3.8-27B (4-bit) — Multi-Turn Prefix Similarity, Prefix Cache ON, `conc = 8`
+| Engine | Config Basis | E2E Latency (s) | Prefill 512 (tok/s / TTFT) | Prefill 2048 (tok/s / TTFT) | Decode 1× (tok/s) | Cached 4K TTFT | Decode 1× / 4× / 8× (tok/s) | Peak RSS (GiB) | Greedy Match |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`genie`** | factory (`bf16` KV / `bf16` act) | **`1.63`** | **`5,915.4`** / **`161 ms`** | **`5,493.8`** / **`692 ms`** | **`203.38`** | `37.87 ms` | **`196.70`** / **`435.70`** / **`616.74`** | **`1.60`** | `100.0%` |
+| `llama.cpp` | factory (`Q4_K_M`, `f16` KV, `-fa auto`, `-np 8`) | `2.33` | `3,003.7` / `245 ms` | `2,117.9` / `1369 ms` | `188.02` | **`37.41 ms`** | `168.11` / `319.20` / `432.00` | `21.72` | `100.0%` |
 
-Sorted descending by `Multi-Turn 80% (8×)`:
+#### 2. MiniCPM5-15B-A2.5B (4-bit) — Multi-Turn Prefix Similarity, Prefix Cache ON, `conc = 8`
+
+Turn-2 prefill throughput on branching prompts sharing `0%`–`80%` prefix (`1×` / `8×` total `tok/s`), sorted descending by `Multi-Turn 80% (8×)`:
 
 | Engine | Config Basis | Multi-Turn 0% (1× / 8× tok/s) | Multi-Turn 20% (1× / 8× tok/s) | Multi-Turn 50% (1× / 8× tok/s) | Multi-Turn 80% (1× / 8× tok/s) | 80% 8× Wall | Peak RSS (GiB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`genie`** | factory (`bf16` KV / RAM radix) | **`334.3`** / **`334.4`** | **`392.1`** / **`392.0`** | **`609.6`** / **`602.2`** | **`1,352.6`** / **`1,357.0`** | **`24.4 s`** | `27.63` |
-| **`genie+dflash2`** | factory (`bf16` KV / RAM radix) | `330.2` / `330.2` | `383.2` / `386.5` | `597.0` / `589.6` | `1,324.4` / `1,325.7` | `25.0 s` | `29.40` |
-| **`genie+dflash2 (uzu config)`** | `uzu` checkpoint + DFlash2 (`bf16` KV / RAM radix) | `310.4` / `309.7` | `370.4` / `367.2` | `596.8` / `568.7` | `1,310.5` / `1,263.8` | `25.9 s` | `28.50` |
-| `omlx+dflash2` | factory (`bf16` KV, hot 8GB + SSD 8GB) | `211.2` / `204.4` | `207.7` / `244.1` | `385.3` / `391.2` | `401.7` / `694.9` | `47.7 s` | `26.28` |
-| `omlx` | factory (`bf16` KV, hot 8GB + SSD 8GB) | `211.9` / `203.8` | `208.1` / `215.3` | `390.3` / `389.7` | `407.1` / `406.7` | `81.5 s` | `25.03` |
-| `mlx-dspark` | factory (`bf16` KV, 8192 rungs) | `297.2` / `292.4` | `285.4` / `290.1` | `302.4` / `288.7` | `285.3` / `290.1` | `114.2 s` | `14.54` |
-| `mlx-lm` | factory (`bf16` KV, 10 LRU slots) | `225.9` / `228.0` | `225.7` / `228.3` | `225.7` / `228.5` | `225.8` / `228.7` | `144.9 s` | **`14.52`** |
-| `llama.cpp` | factory (`f16` KV, `-cram 8192`) | `213.9` / `206.4` | `212.0` / `205.0` | `212.1` / `206.4` | `211.8` / `208.6` | `127.4 s` | `33.03` |
+| **`genie`** | factory (`bf16` KV / RAM radix) | **`5,400.1`** / **`4,923.1`** | **`5,924.9`** / **`5,703.6`** | **`8,807.4`** / **`8,608.3`** | **`19,591.2`** / **`20,026.3`** | **`1.8 s`** | **`1.60`** |
+| `llama.cpp` | factory (`Q4_K_M`, `f16` KV, `-fa auto`) | `2,073.9` / `2,112.5` | `2,699.6` / `2,091.8` | `3,732.2` / `2,119.9` | `8,475.2` / `2,187.2` | `12.2 s` | `21.72` |
 
-#### 3. Qwen3.8-27B (4-bit) — Speculative Decoding (`+dflash2`), Prefix Cache OFF, `conc = 8`
+Reproduction command:
 
-Sorted ascending by `E2E Latency (s)`:
+```sh
+python3 tools/bench/run.py --model minicpm5-15b-a2.5b --engines genie,llama.cpp   --suites prefill,decode,cached,concurrent,multiturn --context 16384 --concurrency 8   --conc-levels 1,4,8 --profile genie --speculative-mode off --cooldown-s 30 --skip-build --no-update
+```
 
-| Engine | Config Basis | E2E Latency (s) | Prefill 512 (tok/s / TTFT) | Prefill 2048 (tok/s / TTFT) | Decode 1× (tok/s) | Decode 2× / 4× / 8× (tok/s) | Peak RSS (GiB) | Greedy Match |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`genie+dflash2`** | factory (`bf16` KV / `bf16` act) | **`10.37`** | **`333.6`** / **`2794 ms`** | **`328.0`** / **`10940 ms`** | **`62.00`** (`1.78×`) | **`72.27`** / **`59.32`** / **`86.72`** | `18.93` | `100.0%` |
-| `mlx-dspark+dflash2` | factory (`bf16` KV, 4-bit drafter, `--max-batch 8`) | `12.38` | `268.6` / `3470 ms` | `280.3` / `12802 ms` | `50.42` (`1.44×`) | `52.64` / `51.57` / `50.07` | **`16.62`** | `100.0%` |
-| `llama.cpp+dflash2` | factory (`f16` KV, `Q8_0` drafter) | `16.28` | `188.5` / `3905 ms` | `204.0` / `14214 ms` | `41.04` (`1.56×`) | `52.96` / `53.14` / `54.98` | `28.23` | `100.0%` |
-| `omlx+dflash2` | factory (`bf16` KV, custom Metal kernels) | `16.45` | `214.7` / `4340 ms` | `211.7` / `16945 ms` | `37.77` (`1.06×`) | `39.66` / `48.18` / `55.83` | `17.33` | `100.0%`\* |
+### MiniCPM5-15B-A2.5B (4-bit Sparse MoE, `minicpm5_moe`) — Apple M2 Ultra (192 GiB Unified Memory, 60 GPU Cores)
 
-#### 4. Qwen3.8-27B — Same-Model PK on `uzu` Checkpoint (`trymirai/Qwen3.8-27B-M`), Prefix Cache OFF, `conc = 1`
+#### 1. MiniCPM5-15B-A2.5B (4-bit) — Standard Text (`context = 16384`, `conc = 8`, `T = 0`)
 
-| Engine | Config Basis | E2E Latency (s) | Prefill 512 (tok/s / TTFT) | Prefill 2048 (tok/s / TTFT) | Decode 1× (tok/s) | Decode 2× / 4× / 8× (tok/s) | Peak RSS (GiB) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`genie+dflash2 (uzu config)`** | `uzu` checkpoint + DFlash2 (`bf16`, GPU) | **`10.06`** | **`315.4`** / **`2819 ms`** | **`310.0`** / **`11437 ms`** | **`74.14`** (`2.31×`) | **`73.13`** / `67.89` / `113.09` | `17.35` |
-| `uzu (bundled df2)` | factory (`uzu` checkpoint + bundled `8`-node spec) | `11.38` | `292.9` / `3182 ms` | `293.5` / `12225 ms` | `58.20` |  | **`14.93`** |
-| `genie (uzu config)` | `uzu` checkpoint baseline (`bf16`, no spec) | `14.61` | `311.6` / `2853 ms` | `308.2` / `11503 ms` | `32.16` | `38.83` / **`73.74`** / **`126.81`** | `15.59` |
+Sorted ascending by `E2E Latency (s)` (`2048 / Prefill 2048 + 256 / Decode 1×`):
 
-#### 5. Qwen3.8-27B (4-bit) — Multimodal Vision (`1024×1024`, Cold Different Images & Multi-Turn Reuse)
-
-Sorted descending by `Cold 8×` aggregate `tok/s`:
-
-| Engine | Config Basis | Cold 8× (p50 TTFT / agg tok/s / wall) | Reuse 8× (agg tok/s) | Cold 1× TTFT | Cold Decode (tok/s) | Cold 2× (p50 TTFT / agg tok/s / wall) | Cold 4× (p50 TTFT / agg tok/s / wall) | Reuse T2 TTFT | Peak RSS (GiB) |
+| Engine | Config Basis | E2E Latency (s) | Prefill 512 (tok/s / TTFT) | Prefill 2048 (tok/s / TTFT) | Decode 1× (tok/s) | Cached 4K TTFT | Decode 1× / 2× / 4× / 8× (tok/s) | Peak RSS (GiB) | Greedy Match |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`genie`** | factory (`bf16` KV / `bf16` act) | **`18,381 ms`** / **`15.3`** / **`33.6 s`** | `100.5` | **`3,834 ms`** | `33.47` | **`5,811 ms`** / `12.1` / `10.6 s` | **`9,783 ms`** / **`14.0`** / **`18.3 s`** | `567 ms` | **`22.94`** |
-| **`genie+dflash2`** | factory (`bf16` KV / `bf16` act) | `18,611 ms` / `14.9` / `34.3 s` | **`102.9`** | `3,846 ms` | **`51.84`** | `5,886 ms` / **`13.1`** / **`9.8 s`** | `9,785 ms` / `13.7` / `18.6 s` | `563 ms` | `24.61` |
-| `llama.cpp` | factory (`mmproj-BF16`, `f16` KV) | `38,593 ms` / `11.7` / `43.6 s` | `11.9` | `5,170 ms` | `26.20` | `9,986 ms` / `9.0` / `14.2 s` | `19,525 ms` / `10.7` / `24.0 s` | **`534 ms`** | `32.70` |
-| `llama.cpp+dflash2` | factory (`mmproj-BF16`, `Q8_0` drafter) | `39,304 ms` / `10.7` / `47.7 s` | `11.5` | `5,261 ms` | `37.82` | `10,082 ms` / `10.0` / `12.8 s` | `19,863 ms` / `10.4` / `24.7 s` | `539 ms` | `36.11` |
-| `omlx` | factory (`bf16` KV, hot 8GB + SSD 8GB) | `46,422 ms` / `9.9` / `51.4 s` | `53.2` | `5,620 ms` | `34.89` | `11,454 ms` / `9.0` / `14.2 s` | `23,046 ms` / `9.5` / `27.0 s` | `630 ms` | `26.52` |
-| `omlx+dflash2` | factory (`bf16` KV, hot 8GB + SSD 8GB) | `46,424 ms` / `9.1` / `56.0 s` | `44.0` | `5,586 ms` | `40.62` | `11,436 ms` / `8.8` / `14.5 s` | `23,115 ms` / `9.1` / `28.3 s` | `611 ms` | `28.38` |
+| **`genie`** | factory (`bf16` KV / `bf16` act) | **`3.18`** | **`1,845.8`** / `517 ms` | `1,403.6` / `2,709 ms` | `148.34` | `163.99 ms` | `136.64` / `162.51` / `232.27` / `308.19` | **`2.39`** | `100.0%` |
+| `llama.cpp` | factory (`Q4_K_M`, `f16` KV, `-fa auto`, `-np 8`) | **`3.18`** | `1,625.7` / **`453 ms`** | **`1,404.2`** / **`2,065 ms`** | **`148.49`** | **`47.88 ms`** | **`137.81`** / **`172.55`** / **`243.10`** / **`326.15`** | `12.69` | `100.0%` |
+
+#### 2. MiniCPM5-15B-A2.5B (4-bit) — Multi-Turn Prefix Similarity, Prefix Cache ON, `conc = 8`
+
+Turn-2 prefill throughput on branching prompts sharing `0%`–`80%` prefix (`1×` / `8×` total `tok/s`), sorted descending by `Multi-Turn 80% (8×)`:
+
+| Engine | Config Basis | Multi-Turn 0% (1× / 8× tok/s) | Multi-Turn 20% (1× / 8× tok/s) | Multi-Turn 50% (1× / 8× tok/s) | Multi-Turn 80% (1× / 8× tok/s) | 80% 8× Wall | Peak RSS (GiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`genie`** | factory (`bf16` KV / RAM radix) | **`1,336.7`** / **`1,330.2`** | `1,561.8` / **`1,503.7`** | `2,176.0` / **`2,181.4`** | `4,878.7` / **`4,874.4`** | **`7.4 s`** | **`2.39`** |
+| `llama.cpp` | factory (`Q4_K_M`, `f16` KV, `-fa auto`, `-np 8`) | `1,325.4` / `1,269.9` | **`1,607.7`** / `1,313.7` | **`2,380.8`** / `1,368.7` | **`5,605.4`** / `1,441.0` | `18.4 s` | `21.43` |
 
 ---
 
@@ -538,6 +494,152 @@ Sorted descending by `Cold 8×` aggregate `tok/s`:
 | **`genie+dflash2`** | factory (`bf16` KV / dual-pool radix) | `7,999 ms` / `47.2` / `10.8 s` | **`148.7`** | `981 ms` | **`76.07`** | `2,050 ms` / **`39.6`** / **`3.2 s`** | `4,023 ms` / `42.1` / `6.1 s` | `235 ms` | `17.00` |
 | `omlx` | factory (`bf16` KV, hot 8GB + SSD 8GB) | `10,728 ms` / `35.7` / `14.3 s` | `75.8` | `1,180 ms` | `61.24` | `2,470 ms` / `31.2` / `4.1 s` | `5,081 ms` / `34.8` / `7.4 s` | `352 ms` | **`10.43`** |
 | `llama.cpp` | factory (`mmproj-BF16`, `f16` KV, `-fa auto`) | `14,087 ms` / `22.1` / `22.4 s` | `21.8` | `2,071 ms` | `26.81` | `3,854 ms` / `17.3` / `7.2 s` | `7,291 ms` / `19.9` / `12.5 s` | `607 ms` | `32.80` |
+
+---
+
+### Qwen3.8-27B (4-bit) — Apple M5 Max (64 GiB Unified Memory, 40 GPU Cores)
+
+![Qwen3.8-27B (4-bit) Benchmark](./assets/diagrams/bench-qwen3.8-27b.svg)
+
+#### 1. Qwen3.8-27B (4-bit) — Baseline, Prefix Cache OFF, `conc = 8`
+
+Sorted ascending by `E2E Latency (s)` (`2048 / Prefill 2048 + 256 / Decode 1×`):
+
+| Engine | Config Basis | E2E Latency (s) | Prefill 512 (tok/s / TTFT) | Prefill 2048 (tok/s / TTFT) | Decode 1× (tok/s) | Decode 2× / 4× / 8× (tok/s) | Peak RSS (GiB) | Greedy Match |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`genie`** | factory (`bf16` KV / `bf16` act) | **`9.54`** | `1,046.7` / `890 ms` | `1,011.1` / `3549 ms` | **`34.06`** | **`58.32`** / **`102.01`** / **`172.04`** | **`4.47`** | `100.0%` |
+| **`genie (splash config)`** | `int8` KV / `int8` W4A8 act | `9.89` | **`1,256.0`** / **`742 ms`** | **`1,337.8`** / **`2682 ms`** | `30.61` | `54.51` / `95.37` / `167.97` | `4.48` | `100.0%` |
+| `mlx-dspark` | factory (`bf16` KV, `--max-batch 8`) | `10.01` | `827.1` / `1127 ms` | `857.0` / `4187 ms` | `33.61` | `52.92` / `90.27` / `152.95` | `14.57` | `100.0%` |
+| `omlx` | factory (`bf16` KV, custom Metal kernels) | `10.25` | `935.4` / `996 ms` | `955.2` / `3756 ms` | `31.60` | `49.98` / `87.57` / `134.93` | `6.23` | `100.0%` |
+| `mlx-lm` | factory (`bf16` KV) | `10.25` | `727.9` / `1280 ms` | `792.1` / `4530 ms` | `33.39` | `57.83` / `82.73` / `95.16` | `14.54` | `100.0%` |
+| `llama.cpp` | factory (`f16` KV, `-fa auto`, `-np 8`) | `13.25` | `438.7` / `1678 ms` | `510.2` / `5684 ms` | `27.73` | `35.33` / `65.86` / `110.98` | `24.50` | `100.0%` |
+
+#### 2. Qwen3.8-27B (4-bit) — Multi-Turn Prefix Similarity, Prefix Cache ON, `conc = 8`
+
+Turn-2 prefill throughput on `~3900`-token branching prompts sharing `0%`–`80%` prefix (`1×` / `8×` total `tok/s`), sorted descending by `Multi-Turn 80% (8×)`:
+
+| Engine | Config Basis | Multi-Turn 0% (1× / 8× tok/s) | Multi-Turn 20% (1× / 8× tok/s) | Multi-Turn 50% (1× / 8× tok/s) | Multi-Turn 80% (1× / 8× tok/s) | 80% 8× Wall | Peak RSS (GiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`genie+dflash2 (splash config)`** | `int8` KV / `int8` W4A8 act / `int8` cached state | `1,515.5` / `1,345.5` | `1,323.2` / `1,216.1` | `2,241.9` / **`2,249.5`** | **`5,403.0`** / **`4,973.7`** | **`6.7 s`** | `16.44` |
+| **`genie (splash config)`** | `int8` KV / `int8` W4A8 act / `int8` cached state | `1,503.4` / `1,287.5` | `1,441.1` / `1,368.0` | `2,158.2` / `2,176.5` | `4,814.6` / `4,653.6` | `7.1 s` | `16.29` |
+| **`genie+dflash2 (uzu config)`** | `uzu` checkpoint + DFlash2 (`bf16` KV / GPU) | `1,480.7` / `1,423.2` | **`1,703.0`** / **`1,497.9`** | **`2,348.1`** / `2,174.0` | `5,150.4` / `4,595.4` | `7.1 s` | `12.36` |
+| `splash+dflash2` | factory (`int8` KV / `int8` cached states) | **`1,520.9`** / **`1,471.7`** | `1,351.5` / `1,429.3` | `1,269.2` / `2,130.0` | `1,239.6` / `3,825.8` | `8.7 s` | **`3.97`** (mmap) |
+| **`genie+dflash2`** | factory (`bf16` KV / RAM radix) | `997.3` / `909.5` | `1,048.8` / `989.9` | `1,582.4` / `1,553.0` | `3,618.2` / `3,373.8` | `9.8 s` | `13.49` |
+| **`genie`** | factory (`bf16` KV / RAM radix) | `991.0` / `893.1` | `983.2` / `968.3` | `1,529.7` / `1,510.3` | `3,332.0` / `3,281.3` | `10.1 s` | `12.87` |
+| `splash+dflash2 (genie config)` | `bf16` KV / `exact` cached states / GPU | `1,040.2` / `992.4` | `904.4` / `1,010.5` | `847.0` / `1,430.7` | `837.0` / `2,598.0` | `12.8 s` | `11.14` |
+| `omlx+dflash2` | factory (`bf16` KV, hot 8GB + SSD 8GB) | `825.2` / `784.5` | `744.5` / `865.6` | `1,378.5` / `1,394.0` | `1,330.2` / `2,287.6` | `14.5 s` | `18.89` |
+| `omlx` | factory (`bf16` KV, hot 8GB + SSD 8GB) | `830.6` / `806.0` | `745.8` / `746.3` | `1,369.7` / `1,392.6` | `1,326.0` / `1,377.4` | `24.1 s` | `15.98` |
+| `mlx-dspark` | factory (`bf16` KV, 8192 rungs) | `868.4` / `739.8` | `709.7` / `738.1` | `743.6` / `747.4` | `752.7` / `745.1` | `44.5 s` | `14.59` |
+| `mlx-lm` | factory (`bf16` KV, 10 LRU slots) | `748.0` / `705.2` | `699.8` / `704.8` | `677.3` / `710.8` | `701.9` / `716.3` | `46.3 s` | `14.54` |
+| `llama.cpp` | factory (`f16` KV, `-cram 8192`) | `554.1` / `463.5` | `467.6` / `443.7` | `466.2` / `443.5` | `455.0` / `453.0` | `58.6 s` | `33.78` |
+
+#### 3. Qwen3.8-27B (4-bit) — Speculative Decoding (`+dflash2`), Prefix Cache OFF, `conc = 8`
+
+Sorted ascending by `E2E Latency (s)`:
+
+| Engine | Config Basis | E2E Latency (s) | Prefill 512 (tok/s / TTFT) | Prefill 2048 (tok/s / TTFT) | Decode 1× (tok/s) | Decode 2× / 4× / 8× (tok/s) | Peak RSS (GiB) | Greedy Match |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`genie+dflash2 (splash config)`** | `int8` KV / `int8` W4A8 act | **`4.16`** | `1,377.5` / `677 ms` | **`1,455.6`** / **`2465 ms`** | **`92.96`** (`3.04×`) | **`165.62`** / **`263.29`** / `293.82` | `6.28` | `100.0%` |
+| `splash+dflash2` | factory (`int8` KV / `auto` W4A8 / `auto` rows) | `4.54` | **`1,406.0`** / **`663 ms`** | `1,356.3` / `2645 ms` | `84.50` | `161.17` / `238.58` / **`310.70`** | `4.68` (mmap) | `100.0%` |
+| **`genie+dflash2`** | factory (`bf16` KV / `bf16` act) | `5.05` | `1,081.6` / `862 ms` | `1,015.4` / `3534 ms` | `84.40` (`2.48×`) | `154.61` / `218.11` / `245.59` | `6.33` | `100.0%` |
+| `splash+dflash2 (genie config)` | `bf16` KV / `bf16` act / `all` rows / GPU | `5.32` | `772.8` / `1206 ms` | `884.4` / `4057 ms` | `85.12` | `134.51` / `197.27` / `197.11` | **`4.46`** (mmap) | `100.0%` |
+| `omlx+dflash2` | factory (`bf16` KV, custom Metal kernels) | `6.04` | `933.7` / `998 ms` | `977.9` / `3669 ms` | `64.87` (`2.05×`) | `93.07` / `153.83` / `182.25` | `9.79` | `100.0%` |
+| `mlx-dspark+dflash2` | factory (`bf16` KV, 4-bit drafter, `--max-batch 8`) | `7.08` | `1,116.2` / `835 ms` | `695.9` / `5156 ms` | `61.94` (`1.84×`) | `66.96` / `67.41` / `67.58` | `14.94` | `100.0%` |
+| `llama.cpp+dflash2` | factory (`f16` KV, `Q8_0` drafter) | `9.18` | `429.6` / `1713 ms` | `497.3` / `5831 ms` | `50.62` (`1.83×`) | `70.04` / `60.81` / `74.79` | `28.23` | `100.0%` |
+
+#### 4. Qwen3.8-27B — Same-Model PK on `uzu` Checkpoint (`trymirai/Qwen3.8-27B-M`), Prefix Cache OFF, `conc = 1`
+
+`genie` natively supports `uzu` Block-32 Hadamard weights, so both engines load the exact same `trymirai/Qwen3.8-27B-M` checkpoint directory (`bf16` KV / `bf16` act / `fp32` GDN / pure GPU); `genie+dflash2 (uzu config)` pairs the shared `dflash2-bf16` drafter and `genie+dflash2 (uzu bundled)` loads the checkpoint's bundled 4-bit Weaver speculator directly:
+
+| Engine | Config Basis | E2E Latency (s) | Prefill 512 (tok/s / TTFT) | Prefill 2048 (tok/s / TTFT) | Decode 1× (tok/s) | Decode 2× / 4× / 8× (tok/s) | Peak RSS (GiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`genie+dflash2 (uzu config)`** | `uzu` checkpoint + DFlash2-BF16 (`bf16`, GPU) | **`3.74`** | **`1,525.5`** / **`583 ms`** | **`1,561.9`** / **`2270 ms`** | **`105.36`** (`3.33×`) | **`174.98`** / **`281.49`** / **`308.48`** | `4.66` |
+| **`genie+dflash2 (uzu bundled)`** | `uzu` checkpoint + bundled 4-bit Weaver (`bf16`, GPU) | `4.78` | `1,215.7` / `731 ms` | `1,309.0` / `2708 ms` | `79.51` (`2.51×`) | `108.50` / `159.63` / `201.47` | `3.05` |
+| `uzu (bundled df2)` | factory (`uzu` checkpoint + bundled `16`-node spec) | `5.17` | `1,359.7` / `685 ms` | `1,189.8` / `3016 ms` | `74.14` |  | `15.45` |
+| `genie (uzu config)` | `uzu` checkpoint baseline (`bf16`, no spec) | `9.46` | `1,401.5` / `634 ms` | `1,497.8` / `2367 ms` | `31.64` | `56.22` / `103.78` / `186.72` | **`2.86`** |
+
+*(Note: `uzu` uses a single `Mutex<ChatSession>` and serializes concurrent requests, so `Decode 2× / 4× / 8×` is omitted.)*
+
+#### 5. Qwen3.8-27B (4-bit) — Multimodal Vision (`1024×1024`, Cold Different Images & Multi-Turn Reuse)
+
+`max_tokens = 64`, `temperature = 0`, `ctx = 8192`, sorted descending by `Cold 8×` aggregate `tok/s` (`genie`, `splash`, and `omlx` share the exact same MLX 4-bit VLM directory; `llama.cpp` uses `UD-Q4_K_M.gguf` + `mmproj-BF16.gguf`; `mlx-lm`, `mlx-dspark`, and `uzu` lack `image_url` support):
+
+| Engine | Config Basis | Cold 8× (p50 TTFT / agg tok/s / wall) | Reuse 8× (agg tok/s) | Cold 1× TTFT | Cold Decode (tok/s) | Cold 2× (p50 TTFT / agg tok/s / wall) | Cold 4× (p50 TTFT / agg tok/s / wall) | Reuse T2 TTFT | Peak RSS (GiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`genie+dflash2 (splash config)`** | `int8` KV / `int8` W4A8 act / `int8` cached state | **`6,906 ms`** / **`40.7`** / **`12.6 s`** | **`288.9`** | **`1,014 ms`** | **`105.26`** | **`1,451 ms`** / **`46.4`** / **`2.8 s`** | **`3,002 ms`** / **`46.6`** / **`5.5 s`** | **`103 ms`** | `10.03` |
+| `splash+dflash2` | factory (`int8` KV / `auto` W4A8) | `7,214 ms` / `36.1` / `14.2 s` | `281.9` | `1,142 ms` | `95.96` | `1,906 ms` / `37.4` / `3.4 s` | `3,589 ms` / `38.5` / `6.7 s` | `113 ms` | `5.27` (mmap) |
+| **`genie+dflash2`** | factory (`bf16` KV / `bf16` act) | `9,256 ms` / `30.8` / `16.6 s` | `228.0` | `1,496 ms` | `90.83` | `2,256 ms` / `33.2` / `3.9 s` | `4,405 ms` / `32.2` / `8.0 s` | `123 ms` | `12.56` |
+| `omlx+dflash2` | factory (`bf16` KV, hot 8GB + SSD 8GB) | `14,330 ms` / `28.7` / `17.8 s` | `104.8` | `1,712 ms` | `63.01` | `3,840 ms` / `24.1` / `5.3 s` | `6,861 ms` / `28.8` / `8.9 s` | `279 ms` | `17.16` |
+| `splash+dflash2 (genie config)` | `bf16` KV / `bf16` act / GPU | `9,441 ms` / `28.4` / `18.0 s` | `221.8` | `1,568 ms` | `87.46` | `2,610 ms` / `29.6` / `4.3 s` | `4,851 ms` / `29.5` / `8.7 s` | `174 ms` | **`4.57`** (mmap) |
+| `omlx` | factory (`bf16` KV, hot 8GB + SSD 8GB) | `14,304 ms` / `28.2` / `18.2 s` | `84.5` | `1,959 ms` | `31.22` | `3,441 ms` / `21.6` / `5.9 s` | `6,880 ms` / `26.2` / `9.8 s` | `302 ms` | `16.87` |
+| **`genie`** | factory (`bf16` KV / `bf16` act) | `10,158 ms` / `25.1` / `20.4 s` | `145.6` | `1,560 ms` | `32.55` | `2,071 ms` / `26.0` / `4.9 s` | `4,481 ms` / `25.9` / `9.9 s` | `116 ms` | `9.84` |
+| `llama.cpp` | factory (`mmproj-BF16`, `f16` KV) | `18,523 ms` / `22.2` / `23.0 s` | `21.0` | `2,489 ms` | `27.91` | `4,362 ms` / `16.5` / `7.7 s` | `8,916 ms` / `20.0` / `12.8 s` | `482 ms` | `33.11` |
+| `llama.cpp+dflash2` | factory (`mmproj-BF16`, `Q8_0` drafter) | `18,730 ms` / `20.3` / `25.3 s` | `21.1` | `2,805 ms` | `45.85` | `4,778 ms` / `18.4` / `7.0 s` | `9,062 ms` / `18.8` / `13.6 s` | `510 ms` | `37.39` |
+
+---
+
+### Qwen3.8-27B (4-bit) — Apple M2 Ultra (192 GiB Unified Memory, 76 GPU Cores)
+
+#### 1. Qwen3.8-27B (4-bit) — Baseline, Prefix Cache OFF, `conc = 8`
+
+Sorted ascending by `E2E Latency (s)`:
+
+| Engine | Config Basis | E2E Latency (s) | Prefill 512 (tok/s / TTFT) | Prefill 2048 (tok/s / TTFT) | Decode 1× (tok/s) | Decode 2× / 4× / 8× (tok/s) | Peak RSS (GiB) | Greedy Match |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`genie`** | factory (`bf16` KV / `bf16` act) | **`13.62`** | **`329.4`** / **`2829 ms`** | **`327.3`** / **`10964 ms`** | `34.79` | `38.17` / **`67.15`** / **`103.60`** | `17.16` | `100.0%` |
+| `mlx-dspark` | factory (`bf16` KV, `--max-batch 8`) | `14.51` | `259.5` / `3592 ms` | `284.2` / `12624 ms` | `35.07` | `39.17` / `55.56` / `87.17` | `14.61` | `100.0%` |
+| `mlx-lm` | factory (`bf16` KV) | `16.49` | `216.3` / `4309 ms` | `225.0` / `15944 ms` | `34.65` | **`43.03`** / `48.69` / `52.13` | **`14.52`** | `100.0%` |
+| `omlx` | factory (`bf16` KV, custom Metal kernels) | `16.80` | `217.3` / `4288 ms` | `212.7` / `16866 ms` | **`35.68`** | `38.16` / `57.04` / `78.09` | `15.79` | `100.0%`\* |
+| `llama.cpp` | factory (`f16` KV, `-fa auto`, `-np 8`) | `19.56` | `191.3` / `3848 ms` | `208.3` / `13923 ms` | `26.31` | `29.14` / `53.67` / `90.33` | `24.49` | `100.0%` |
+
+*\*Note: on M2 Ultra, `omlx`'s `<think>` parser retained a single leading newline (`\n`) before an otherwise token-for-token identical greedy output.*
+
+#### 2. Qwen3.8-27B (4-bit) — Multi-Turn Prefix Similarity, Prefix Cache ON, `conc = 8`
+
+Sorted descending by `Multi-Turn 80% (8×)`:
+
+| Engine | Config Basis | Multi-Turn 0% (1× / 8× tok/s) | Multi-Turn 20% (1× / 8× tok/s) | Multi-Turn 50% (1× / 8× tok/s) | Multi-Turn 80% (1× / 8× tok/s) | 80% 8× Wall | Peak RSS (GiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`genie`** | factory (`bf16` KV / RAM radix) | **`334.3`** / **`334.4`** | **`392.1`** / **`392.0`** | **`609.6`** / **`602.2`** | **`1,352.6`** / **`1,357.0`** | **`24.4 s`** | `27.63` |
+| **`genie+dflash2`** | factory (`bf16` KV / RAM radix) | `330.2` / `330.2` | `383.2` / `386.5` | `597.0` / `589.6` | `1,324.4` / `1,325.7` | `25.0 s` | `29.40` |
+| **`genie+dflash2 (uzu config)`** | `uzu` checkpoint + DFlash2 (`bf16` KV / RAM radix) | `310.4` / `309.7` | `370.4` / `367.2` | `596.8` / `568.7` | `1,310.5` / `1,263.8` | `25.9 s` | `28.50` |
+| `omlx+dflash2` | factory (`bf16` KV, hot 8GB + SSD 8GB) | `211.2` / `204.4` | `207.7` / `244.1` | `385.3` / `391.2` | `401.7` / `694.9` | `47.7 s` | `26.28` |
+| `omlx` | factory (`bf16` KV, hot 8GB + SSD 8GB) | `211.9` / `203.8` | `208.1` / `215.3` | `390.3` / `389.7` | `407.1` / `406.7` | `81.5 s` | `25.03` |
+| `mlx-dspark` | factory (`bf16` KV, 8192 rungs) | `297.2` / `292.4` | `285.4` / `290.1` | `302.4` / `288.7` | `285.3` / `290.1` | `114.2 s` | `14.54` |
+| `mlx-lm` | factory (`bf16` KV, 10 LRU slots) | `225.9` / `228.0` | `225.7` / `228.3` | `225.7` / `228.5` | `225.8` / `228.7` | `144.9 s` | **`14.52`** |
+| `llama.cpp` | factory (`f16` KV, `-cram 8192`) | `213.9` / `206.4` | `212.0` / `205.0` | `212.1` / `206.4` | `211.8` / `208.6` | `127.4 s` | `33.03` |
+
+#### 3. Qwen3.8-27B (4-bit) — Speculative Decoding (`+dflash2`), Prefix Cache OFF, `conc = 8`
+
+Sorted ascending by `E2E Latency (s)`:
+
+| Engine | Config Basis | E2E Latency (s) | Prefill 512 (tok/s / TTFT) | Prefill 2048 (tok/s / TTFT) | Decode 1× (tok/s) | Decode 2× / 4× / 8× (tok/s) | Peak RSS (GiB) | Greedy Match |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`genie+dflash2`** | factory (`bf16` KV / `bf16` act) | **`10.37`** | **`333.6`** / **`2794 ms`** | **`328.0`** / **`10940 ms`** | **`62.00`** (`1.78×`) | **`72.27`** / **`59.32`** / **`86.72`** | `18.93` | `100.0%` |
+| `mlx-dspark+dflash2` | factory (`bf16` KV, 4-bit drafter, `--max-batch 8`) | `12.38` | `268.6` / `3470 ms` | `280.3` / `12802 ms` | `50.42` (`1.44×`) | `52.64` / `51.57` / `50.07` | **`16.62`** | `100.0%` |
+| `llama.cpp+dflash2` | factory (`f16` KV, `Q8_0` drafter) | `16.28` | `188.5` / `3905 ms` | `204.0` / `14214 ms` | `41.04` (`1.56×`) | `52.96` / `53.14` / `54.98` | `28.23` | `100.0%` |
+| `omlx+dflash2` | factory (`bf16` KV, custom Metal kernels) | `16.45` | `214.7` / `4340 ms` | `211.7` / `16945 ms` | `37.77` (`1.06×`) | `39.66` / `48.18` / `55.83` | `17.33` | `100.0%`\* |
+
+#### 4. Qwen3.8-27B — Same-Model PK on `uzu` Checkpoint (`trymirai/Qwen3.8-27B-M`), Prefix Cache OFF, `conc = 1`
+
+| Engine | Config Basis | E2E Latency (s) | Prefill 512 (tok/s / TTFT) | Prefill 2048 (tok/s / TTFT) | Decode 1× (tok/s) | Decode 2× / 4× / 8× (tok/s) | Peak RSS (GiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`genie+dflash2 (uzu config)`** | `uzu` checkpoint + DFlash2 (`bf16`, GPU) | **`10.06`** | **`315.4`** / **`2819 ms`** | **`310.0`** / **`11437 ms`** | **`74.14`** (`2.31×`) | **`73.13`** / `67.89` / `113.09` | `17.35` |
+| `uzu (bundled df2)` | factory (`uzu` checkpoint + bundled `8`-node spec) | `11.38` | `292.9` / `3182 ms` | `293.5` / `12225 ms` | `58.20` |  | **`14.93`** |
+| `genie (uzu config)` | `uzu` checkpoint baseline (`bf16`, no spec) | `14.61` | `311.6` / `2853 ms` | `308.2` / `11503 ms` | `32.16` | `38.83` / **`73.74`** / **`126.81`** | `15.59` |
+
+#### 5. Qwen3.8-27B (4-bit) — Multimodal Vision (`1024×1024`, Cold Different Images & Multi-Turn Reuse)
+
+Sorted descending by `Cold 8×` aggregate `tok/s`:
+
+| Engine | Config Basis | Cold 8× (p50 TTFT / agg tok/s / wall) | Reuse 8× (agg tok/s) | Cold 1× TTFT | Cold Decode (tok/s) | Cold 2× (p50 TTFT / agg tok/s / wall) | Cold 4× (p50 TTFT / agg tok/s / wall) | Reuse T2 TTFT | Peak RSS (GiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`genie`** | factory (`bf16` KV / `bf16` act) | **`18,381 ms`** / **`15.3`** / **`33.6 s`** | `100.5` | **`3,834 ms`** | `33.47` | **`5,811 ms`** / `12.1` / `10.6 s` | **`9,783 ms`** / **`14.0`** / **`18.3 s`** | `567 ms` | **`22.94`** |
+| **`genie+dflash2`** | factory (`bf16` KV / `bf16` act) | `18,611 ms` / `14.9` / `34.3 s` | **`102.9`** | `3,846 ms` | **`51.84`** | `5,886 ms` / **`13.1`** / **`9.8 s`** | `9,785 ms` / `13.7` / `18.6 s` | `563 ms` | `24.61` |
+| `llama.cpp` | factory (`mmproj-BF16`, `f16` KV) | `38,593 ms` / `11.7` / `43.6 s` | `11.9` | `5,170 ms` | `26.20` | `9,986 ms` / `9.0` / `14.2 s` | `19,525 ms` / `10.7` / `24.0 s` | **`534 ms`** | `32.70` |
+| `llama.cpp+dflash2` | factory (`mmproj-BF16`, `Q8_0` drafter) | `39,304 ms` / `10.7` / `47.7 s` | `11.5` | `5,261 ms` | `37.82` | `10,082 ms` / `10.0` / `12.8 s` | `19,863 ms` / `10.4` / `24.7 s` | `539 ms` | `36.11` |
+| `omlx` | factory (`bf16` KV, hot 8GB + SSD 8GB) | `46,422 ms` / `9.9` / `51.4 s` | `53.2` | `5,620 ms` | `34.89` | `11,454 ms` / `9.0` / `14.2 s` | `23,046 ms` / `9.5` / `27.0 s` | `630 ms` | `26.52` |
+| `omlx+dflash2` | factory (`bf16` KV, hot 8GB + SSD 8GB) | `46,424 ms` / `9.1` / `56.0 s` | `44.0` | `5,586 ms` | `40.62` | `11,436 ms` / `8.8` / `14.5 s` | `23,115 ms` / `9.1` / `28.3 s` | `611 ms` | `28.38` |
 
 ## Harness Unit Tests
 

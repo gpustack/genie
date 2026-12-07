@@ -353,6 +353,7 @@ class BenchSuiteTests(unittest.TestCase):
                 "genie": root / "mlx",
                 "llama.cpp": root / "model.gguf",
                 "mlx-lm": root / "mlx",
+                "mlx-vlm": root / "mlx",
                 "mlx-dspark": root / "mlx",
                 "uzu": uzu_plain,
                 "splash": root / "model.gguf",
@@ -362,6 +363,7 @@ class BenchSuiteTests(unittest.TestCase):
                 "genie": root / "draft-fp8",
                 "llama.cpp": root / "draft.gguf",
                 "mlx-lm": None,
+                "mlx-vlm": None,
                 "mlx-dspark": root / "draft-bf16",
                 "uzu": None,
                 "splash": root / "draft-bf16",
@@ -377,6 +379,7 @@ class BenchSuiteTests(unittest.TestCase):
                     ("genie", "baseline", False, None),
                     ("llama.cpp", "baseline", False, None),
                     ("mlx-lm", "baseline", False, None),
+                    ("mlx-vlm", "baseline", False, None),
                     ("mlx-dspark", "baseline", False, None),
                     ("uzu", "baseline", False, None),
                     ("splash+dflash2", "dflash2 (always-on)", True, None),
@@ -400,6 +403,7 @@ class BenchSuiteTests(unittest.TestCase):
                     ("genie+dflash2", "dflash2", True, False),
                     ("llama.cpp+dflash2", "dflash2", True, False),
                     ("mlx-lm", "dflash2", False, True),
+                    ("mlx-vlm", "dflash2", False, True),
                     ("mlx-dspark+dflash2", "dflash2", True, False),
                     ("uzu (bundled df2)", "bundled-speculator", False, False),
                     ("splash+dflash2", "dflash2 (always-on)", True, False),
@@ -421,6 +425,7 @@ class BenchSuiteTests(unittest.TestCase):
                     "llama.cpp",
                     "llama.cpp+dflash2",
                     "mlx-lm",
+                    "mlx-vlm",
                     "mlx-dspark",
                     "mlx-dspark+dflash2",
                     "uzu (bundled df2)",
@@ -1704,6 +1709,7 @@ class BenchSuiteTests(unittest.TestCase):
                     "llama.cpp",
                     "llama.cpp+dflash2",
                     "mlx-lm",
+                    "mlx-vlm",
                     "mlx-dspark",
                     "mlx-dspark+dflash2",
                     "uzu",
@@ -2470,6 +2476,13 @@ class BenchSuiteTests(unittest.TestCase):
             self.assertEqual(cfg_ink_splash.agentx_top_p, 0.95)
             self.assertEqual(cfg_ink_splash.agentx_top_k, 20)
             self.assertEqual(cfg_ink_splash.agentx_seed, 42)
+
+            # 3b. splash profile on qwen4-35b-a3b (hybrid 30 GDN + 10 QSA) forwards int8 cached state.
+            cfg_qwen4_splash = parse_config(
+                ["--home", str(home), "--model", "qwen4-35b-a3b", "--engines", "genie,splash", "--agentx", "--profile", "splash"]
+            )
+            self.assertEqual(cfg_qwen4_splash.genie_cached_state_format, "int8")
+            self.assertTrue(cfg_qwen4_splash.genie_prefix_cache_cold)
 
             # 4. uzu profile: auto-binds genie to uzu checkpoint + pure GPU (ANE off).
             cfg_qwen_uzu = parse_config(

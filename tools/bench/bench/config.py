@@ -10,7 +10,7 @@ import subprocess
 
 
 DEFAULT_BENCH_HOME = Path.home() / ".cache" / "genie-bench"
-ALL_ENGINES = ("genie", "llama.cpp", "mlx-lm", "mlx-dspark", "uzu", "splash", "strata", "omlx")
+ALL_ENGINES = ("genie", "llama.cpp", "mlx-lm", "mlx-vlm", "mlx-dspark", "uzu", "splash", "strata", "omlx")
 STRATA_PRESETS = ("default", "m5-exact", "m5-fast")
 OMLX_KV_FORMATS = ("bf16", "affine8", "affine4", "turboquant")
 OMLX_SPEC_METHODS = ("dflash2", "mtp")
@@ -119,7 +119,7 @@ def format_bench_profiles_table() -> str:
 
 def model_has_gdn_cached_state(model_key: str) -> bool:
     """Return True for hybrid GDN/recurrent architectures supporting --cached-state-format."""
-    return model_key.startswith("qwen3.")
+    return model_key.startswith(("qwen3.", "qwen4"))
 
 
 def resolve_bench_profile(
@@ -354,6 +354,46 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
                 "omlx",
                 "oMLX model discovery does not recognize Hy4-flash-MLX-Q4s engrams/ shard layout without a top-level safetensors index",
             ),
+            (
+                "mlx-vlm",
+                "mlx-vlm does not support hy_v4_flash architecture (Engram + DFly2)",
+            ),
+        ),
+    ),
+    "minicpm5-15b-a2.5b": ModelSpec(
+        key="minicpm5-15b-a2.5b",
+        display_name="MiniCPM5-15B-A2.5B (4-bit)",
+        gguf_repo="openbmb/MiniCPM5-15B-A2.5B-GGUF",
+        gguf_file="MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+        mmproj_file="",
+        mlx_repo="openbmb/MiniCPM5-15B-A2.5B-MLX",
+        base_repo="openbmb/MiniCPM5-15B-A2.5B",
+        uzu_model_id="",
+        splash_model="",
+        unsupported_engines=(
+            ("mlx-lm", "mlx-lm does not support minicpm5_moe architecture"),
+            ("mlx-dspark", "mlx-dspark does not support minicpm5_moe architecture"),
+            ("uzu", "uzu does not support minicpm5_moe architecture"),
+            ("splash", "splash does not support minicpm5_moe architecture"),
+            ("strata", "strata does not support minicpm5_moe architecture"),
+            ("omlx", "omlx relies on mlx-lm which does not support minicpm5_moe"),
+        ),
+    ),
+    "qwen4-35b-a3b": ModelSpec(
+        key="qwen4-35b-a3b",
+        display_name="Qwen4-35B-A3B (4-bit)",
+        gguf_repo="unsloth/Qwen4-35B-A3B-GGUF",
+        gguf_file="UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+        mmproj_file="",
+        mlx_repo="mlx-community/Qwen4-35B-A3B-4bit",
+        base_repo="Qwen/Qwen4-35B-A3B",
+        uzu_model_id="",
+        splash_model="unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M",
+        dflash2_bf16_repo="RadixArk/Qwen4-35B-A3B-Dflash2",
+        unsupported_engines=(
+            ("uzu", "uzu does not support qwen4_moe architecture"),
+            ("mlx-dspark", "mlx-dspark does not support qwen4_moe architecture"),
+            ("strata", "strata-inkling only supports Inkling-2-Mini (.strata)"),
         ),
     ),
 }
@@ -403,6 +443,16 @@ ENGINE_REPOS: dict[str, EngineRepo] = {
         kv_cache_default="bf16/bf16",
         default_concurrency="32 decode / 8 prompt",
         vision_support="unsupported",
+    ),
+    "mlx-vlm": EngineRepo(
+        name="mlx-vlm",
+        repo_url="https://github.com/Blaizzy/mlx-vlm.git",
+        model_format="mlx",
+        dflash2_mode="unsupported",
+        draft_format="",
+        kv_cache_default="bf16/bf16",
+        default_concurrency="4 (--max-num-seqs)",
+        vision_support="native",
     ),
     "mlx-dspark": EngineRepo(
         name="mlx-dspark",
