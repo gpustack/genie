@@ -392,6 +392,35 @@ fn build_synthetic_checkpoint_with_options(
     tensor_align: usize,
     mlx_one_centered: bool,
 ) -> SyntheticFixture {
+    build_synthetic_checkpoint_full(
+        tag,
+        mode,
+        moe_kind,
+        folded_hc,
+        with_vision,
+        data_base_mod16,
+        tensor_align,
+        mlx_one_centered,
+        &[2],
+        128,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_synthetic_checkpoint_full(
+    tag: &str,
+    mode: LinearWeightMode,
+    moe_kind: MoeStorageKind,
+    folded_hc: bool,
+    with_vision: bool,
+    data_base_mod16: usize,
+    tensor_align: usize,
+    mlx_one_centered: bool,
+    ple_layer_ids: &[usize],
+    ple_embed_dim: usize,
+    ple_quantized_q4g64: bool,
+) -> SyntheticFixture {
     let dir = TempDir::new(tag);
 
     let quant_json = match mode {
@@ -482,6 +511,8 @@ fn build_synthetic_checkpoint_with_options(
     if !quant_json.is_null() {
         cfg_obj["quantization"] = quant_json;
     }
+    cfg_obj["text_config"]["ple_layer_ids"] = json!(ple_layer_ids);
+    cfg_obj["text_config"]["ple_embed_dim"] = json!(ple_embed_dim);
     if !vision_json.is_null() {
         cfg_obj["vision_config"] = vision_json;
     }
@@ -577,7 +608,41 @@ fn build_synthetic_checkpoint_with_options(
                 base + 1,
                 0.2,
             );
-            let table_dq = if mlx_one_centered {
+            let table_dq = if ple_quantized_q4g64 {
+                let q4_mode = LinearWeightMode::Affine {
+                    bits: QuantBits::Q4,
+                    group_size: 64,
+                };
+                if mlx_one_centered {
+                    let mut flat_dq =
+                        vec![0.0f32; hash_spec.padded_vocab_size * hash_spec.ple_head_dim];
+                    for head_idx in 0..hash_spec.ngram_heads {
+                        let rows = hash_spec.head_vocab_sizes[head_idx] as usize;
+                        let start = hash_spec.head_offsets[head_idx] as usize;
+                        let slice = &table_raw[start * hash_spec.ple_head_dim
+                            ..(start + rows) * hash_spec.ple_head_dim];
+                        let dq = sb.push_linear(
+                            &format!("{lp}.ple.ple_embedding.ngram_embedding.{head_idx}"),
+                            rows,
+                            hash_spec.ple_head_dim,
+                            slice,
+                            q4_mode,
+                        );
+                        flat_dq[start * hash_spec.ple_head_dim
+                            ..(start + rows) * hash_spec.ple_head_dim]
+                            .copy_from_slice(&dq);
+                    }
+                    flat_dq
+                } else {
+                    sb.push_linear(
+                        &format!("{lp}.ple.ple_embedding.ngram_embedding"),
+                        hash_spec.padded_vocab_size,
+                        hash_spec.ple_head_dim,
+                        &table_raw,
+                        q4_mode,
+                    )
+                }
+            } else if mlx_one_centered {
                 let mut flat_dq =
                     vec![0.0f32; hash_spec.padded_vocab_size * hash_spec.ple_head_dim];
                 for head_idx in 0..hash_spec.ngram_heads {
@@ -2885,5 +2950,302 @@ fn speculative_tree_verify_matches_sequential_decode_across_all_branches_and_kv_
             cos_follow >= 0.999,
             "post-tree follow-up decode ({kv_fmt:?}) cos={cos_follow}"
         );
+    }
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn speculative_1sync_q4g64_matches_2sync_and_cpu_across_c1_c2_c4_full_and_partial_acceptance() {
+    use metal::nn::encode_gdn_copy_f32;
+    use qwen4::model::{Qwen4Spec1SyncLane, Qwen4SpecLaneInput};
+
+    let fixture = build_synthetic_checkpoint_full(
+        "spec_1sync_q4g64",
+        LinearWeightMode::Affine {
+            bits: QuantBits::Q4,
+            group_size: 64,
+        },
+        MoeStorageKind::SwitchMlp,
+        false,
+        false,
+        0,
+        64,
+        true,
+        &[2],
+        512,
+        true,
+    );
+
+    let mut model = Qwen4Model::open_with_kernels(
+        fixture.dir.path(),
+        Qwen4RuntimeOptions::default().with_load_vision(false),
+        &["gdn_copy_f32"],
+    )
+    .expect("open Qwen4Model with Q4G64 PLE");
+    assert!(model.host_step_enabled());
+    assert!(
+        model.can_use_1sync_ple_gpu_gather(),
+        "uniform Q4G64 PLE fixture must enable 1-sync GPU gather"
+    );
+
+    let vocab = model.text_config().vocab_size;
+    let stride = 16usize;
+
+    for lane_count in [1usize, 2, 4] {
+        let mut sess_1sync: Vec<_> = (0..lane_count)
+            .map(|_| model.create_session(64).unwrap())
+            .collect();
+        let mut sess_2sync: Vec<_> = (0..lane_count)
+            .map(|_| model.create_session(64).unwrap())
+            .collect();
+        let mut sess_ref: Vec<_> = (0..lane_count)
+            .map(|_| model.create_session(64).unwrap())
+            .collect();
+
+        for l in 0..lane_count {
+            let prompt = [
+                (3 + l * 7) as u32,
+                (11 + l * 5) as u32,
+                (19 + l * 3) as u32,
+                (27 + l * 2) as u32,
+                (35 + l) as u32,
+            ];
+            model
+                .forward_prefill(&mut sess_1sync[l], &prompt, None, None)
+                .unwrap();
+            model
+                .forward_prefill(&mut sess_2sync[l], &prompt, None, None)
+                .unwrap();
+            model
+                .forward_prefill(&mut sess_ref[l], &prompt, None, None)
+                .unwrap();
+        }
+
+        // 4 consecutive rounds mixing full acceptance (`keep == width`), partial rejection,
+        // repeated tokens (PLE cache hits), cold tokens, and EOS token `15` context reset.
+        let rounds: [Vec<(&[u32], usize)>; 4] = [
+            vec![
+                (&[5, 9, 13, 17][..], 4),  // FULL acceptance (`accepted == inflight`)
+                (&[6, 15, 22, 29][..], 2), // partial + EOS reset
+                (&[8, 12, 16, 20][..], 3), // partial
+                (&[7, 14, 21, 28][..], 1), // reject at step 0
+            ],
+            vec![
+                (&[17, 5, 9, 13][..], 2),   // PLE hits after FULL acceptance
+                (&[15, 31, 33, 35][..], 4), // FULL acceptance across EOS reset
+                (&[16, 24, 32, 40][..], 4), // FULL acceptance
+                (&[7, 44, 48, 52][..], 3),  // partial
+            ],
+            vec![
+                (&[9, 55, 60, 65][..], 4),
+                (&[35, 70, 75, 80][..], 1),
+                (&[40, 85, 90, 95][..], 2),
+                (&[48, 100, 105, 110][..], 4),
+            ],
+            vec![
+                (&[65, 5, 9, 13][..], 3),
+                (&[70, 71, 72, 73][..], 3),
+                (&[85, 86, 87, 88][..], 4),
+                (&[110, 111, 112, 113][..], 2),
+            ],
+        ];
+
+        let mut gpu_tokens = model.device().buffer(lane_count * stride * 4).unwrap();
+        let captured_logits = model.device().buffer(lane_count * 4 * vocab * 4).unwrap();
+
+        for (round_idx, round_all) in rounds.iter().enumerate() {
+            let round = &round_all[..lane_count];
+            let total_rows: usize = round.iter().map(|(toks, _)| toks.len()).sum();
+
+            // Write strided verify tokens (matching `DraftSelectTreeWorkspace::verify_tokens`).
+            let mut strided = vec![0u32; lane_count * stride];
+            for (l, &(toks, _)) in round.iter().enumerate() {
+                strided[l * stride..l * stride + toks.len()].copy_from_slice(toks);
+            }
+            let strided_bytes: Vec<u8> = strided.iter().flat_map(|t| t.to_le_bytes()).collect();
+            gpu_tokens.write_range(0, &strided_bytes).unwrap();
+
+            // Run 1-sync path.
+            {
+                let mut sync_lanes: Vec<Qwen4Spec1SyncLane<'_>> = sess_1sync
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(l, session)| Qwen4Spec1SyncLane {
+                        session,
+                        token_offset: l * stride,
+                        width: round[l].0.len(),
+                    })
+                    .collect();
+                model
+                    .forward_speculative_lanes_1sync_with(
+                        &mut sync_lanes,
+                        &gpu_tokens,
+                        |_model, _enc| Ok(()),
+                        |enc, logits_buf| {
+                            encode_gdn_copy_f32(
+                                enc,
+                                logits_buf,
+                                &captured_logits,
+                                total_rows * vocab,
+                            )
+                        },
+                    )
+                    .expect("1-sync speculative forward");
+            }
+            let logits_1sync = captured_logits.read_f32().unwrap();
+
+            // Run 2-sync path on identical sessions.
+            let logits_2sync = {
+                let mut inputs: Vec<Qwen4SpecLaneInput<'_>> = sess_2sync
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(l, session)| Qwen4SpecLaneInput {
+                        session,
+                        token_ids: round[l].0,
+                        positions: None,
+                        tree: None,
+                    })
+                    .collect();
+                model.forward_speculative_lanes(&mut inputs).unwrap()
+            };
+
+            // Finalize both paths (1-sync via `finish_speculative_lane_with_tokens`).
+            for (l, &(toks, keep)) in round.iter().enumerate() {
+                model
+                    .finish_speculative_lane_with_tokens(&mut sess_1sync[l], &toks[..keep])
+                    .unwrap();
+                model
+                    .finish_speculative_lane(&mut sess_2sync[l], keep)
+                    .unwrap();
+            }
+
+            // Verify 1-sync matches 2-sync AND sequential decode on every accepted row.
+            let mut row_off = 0usize;
+            for (l, &(toks, keep)) in round.iter().enumerate() {
+                for (r, &tok) in toks[..keep].iter().enumerate() {
+                    let ref_row = model.forward_decode(&mut sess_ref[l], tok, None).unwrap();
+                    let row_1 = &logits_1sync[(row_off + r) * vocab..(row_off + r + 1) * vocab];
+                    let row_2 = &logits_2sync[(row_off + r) * vocab..(row_off + r + 1) * vocab];
+                    let max_diff_12 = row_1
+                        .iter()
+                        .zip(row_2.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    let cos_ref = min_row_cosine(&ref_row, row_1, vocab);
+                    assert!(
+                        max_diff_12 <= 1e-4,
+                        "c={lane_count} round {round_idx} lane {l} row {r}: 1-sync vs 2-sync max_diff={max_diff_12}"
+                    );
+                    assert!(
+                        cos_ref >= 0.9995,
+                        "c={lane_count} round {round_idx} lane {l} row {r}: 1-sync vs decode cos={cos_ref}"
+                    );
+                }
+                row_off += toks.len();
+            }
+        }
+    }
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn speculative_1sync_layer0_inline_and_multi_ple_layers_parity() {
+    use metal::nn::encode_gdn_copy_f32;
+    use qwen4::model::{Qwen4Spec1SyncLane, Qwen4SpecLaneInput};
+
+    // `[1]` = Layer 0 PLE (HostStepMode::Inline); `[1, 3]` = multi-PLE (Layers 0 and 2).
+    for (tag, ple_ids) in [
+        ("spec_1sync_layer0_inline", &[1usize][..]),
+        ("spec_1sync_multi_ple", &[1usize, 3][..]),
+    ] {
+        let fixture = build_synthetic_checkpoint_full(
+            tag,
+            LinearWeightMode::Affine {
+                bits: QuantBits::Q4,
+                group_size: 64,
+            },
+            MoeStorageKind::SwitchMlp,
+            false,
+            false,
+            0,
+            64,
+            true,
+            ple_ids,
+            512,
+            true,
+        );
+        let mut model = Qwen4Model::open_with_kernels(
+            fixture.dir.path(),
+            Qwen4RuntimeOptions::default().with_load_vision(false),
+            &["gdn_copy_f32"],
+        )
+        .expect("open Qwen4Model");
+        assert!(model.can_use_1sync_ple_gpu_gather());
+
+        let vocab = model.text_config().vocab_size;
+        let mut s1 = model.create_session(64).unwrap();
+        let mut s2 = model.create_session(64).unwrap();
+        let prompt = [4u32, 9, 14, 21];
+        model.forward_prefill(&mut s1, &prompt, None, None).unwrap();
+        model.forward_prefill(&mut s2, &prompt, None, None).unwrap();
+
+        let mut gpu_tokens = model.device().buffer(16 * 4).unwrap();
+        let captured = model.device().buffer(4 * vocab * 4).unwrap();
+        for (round_idx, &(toks, keep)) in [
+            (&[7u32, 11, 15, 19][..], 4usize),
+            (&[19u32, 23, 27, 31][..], 2usize),
+            (&[23u32, 7, 11, 35][..], 3usize),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let bytes: Vec<u8> = toks.iter().flat_map(|t| t.to_le_bytes()).collect();
+            gpu_tokens.write_range(0, &bytes).unwrap();
+            {
+                let mut lanes = [Qwen4Spec1SyncLane {
+                    session: &mut s1,
+                    token_offset: 0,
+                    width: toks.len(),
+                }];
+                model
+                    .forward_speculative_lanes_1sync_with(
+                        &mut lanes,
+                        &gpu_tokens,
+                        |_model, _enc| Ok(()),
+                        |enc, logits_buf| {
+                            encode_gdn_copy_f32(enc, logits_buf, &captured, toks.len() * vocab)
+                        },
+                    )
+                    .unwrap();
+            }
+            let l1 = captured.read_f32().unwrap();
+            let l2 = {
+                let mut inp = [Qwen4SpecLaneInput {
+                    session: &mut s2,
+                    token_ids: toks,
+                    positions: None,
+                    tree: None,
+                }];
+                model.forward_speculative_lanes(&mut inp).unwrap()
+            };
+            model
+                .finish_speculative_lane_with_tokens(&mut s1, &toks[..keep])
+                .unwrap();
+            model.finish_speculative_lane(&mut s2, keep).unwrap();
+
+            for r in 0..keep {
+                let a = &l1[r * vocab..(r + 1) * vocab];
+                let b = &l2[r * vocab..(r + 1) * vocab];
+                let max_diff = a
+                    .iter()
+                    .zip(b.iter())
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff <= 1e-4,
+                    "{tag} round {round_idx} row {r}: max_diff={max_diff}"
+                );
+            }
+        }
     }
 }

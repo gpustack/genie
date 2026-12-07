@@ -23,6 +23,7 @@ use metal::nn::{
     encode_dilated_conv1d_silu_add, encode_dilated_conv1d_silu_add_tree,
     encode_gated_broadcast_mul, encode_grouped_rmsnorm, w4a8_scales_bytes, Buffer, Device,
     DilatedConvShape, Encoder, GatedBroadcastMulShape, GpuError, GroupedRmsNormShape,
+    HostBufferMutView, HostBufferView, RowCacheGatherQ4G64Shape, RowCacheScaleDtype,
 };
 
 use crate::config::Qwen4TextConfig;
@@ -693,6 +694,26 @@ impl PleState {
 pub trait PleTableSource {
     fn row_width(&self) -> usize;
     fn read_lookup_f32(&self, lookup: PleHeadLookup, dst: &mut [f32]) -> Result<(), PleError>;
+
+    /// Return `Some(scale_dtype)` when this source serves uniform `Q4G64` rows
+    /// (`BF16` or `F16` scales/biases) suitable for GPU raw row-cache gather.
+    fn uniform_q4g64_scale_dtype(&self) -> Option<RowCacheScaleDtype> {
+        None
+    }
+
+    /// Read raw `Q4G64` packed nibbles (`row_width / 2` bytes) and interleaved
+    /// `(scale_u16, bias_u16)` metadata (`(row_width / 64) * 4` bytes) without
+    /// CPU dequantization.
+    fn read_lookup_raw_q4g64(
+        &self,
+        _lookup: PleHeadLookup,
+        _dst_packed: &mut [u8],
+        _dst_meta: &mut [u8],
+    ) -> Result<(), PleError> {
+        Err(PleError::InvalidState(
+            "PLE source does not support raw Q4G64 reads".to_owned(),
+        ))
+    }
 }
 
 impl PleTableSource for PleMmapTable {
@@ -707,6 +728,32 @@ impl PleTableSource for PleMmapTable {
             }
             PleMmapLayout::ShardedFlat { .. } | PleMmapLayout::SingleFlat => {
                 self.read_row_f32(lookup.global_row, dst)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn uniform_q4g64_scale_dtype(&self) -> Option<RowCacheScaleDtype> {
+        PleMmapTable::uniform_q4g64_scale_dtype(self)
+    }
+
+    fn read_lookup_raw_q4g64(
+        &self,
+        lookup: PleHeadLookup,
+        dst_packed: &mut [u8],
+        dst_meta: &mut [u8],
+    ) -> Result<(), PleError> {
+        match self.layout() {
+            PleMmapLayout::PerHead { .. } => {
+                self.read_head_row_raw_q4g64(
+                    lookup.head_idx,
+                    lookup.local_row,
+                    dst_packed,
+                    dst_meta,
+                )?;
+            }
+            PleMmapLayout::ShardedFlat { .. } | PleMmapLayout::SingleFlat => {
+                self.read_row_raw_q4g64(lookup.global_row, dst_packed, dst_meta)?;
             }
         }
         Ok(())
@@ -770,20 +817,50 @@ impl PleTableSource for InMemoryPleTable {
 }
 
 trait ErasedPleSource: Send + Sync {
-    fn read_erased(&self, lookup: PleHeadLookup, dst: &mut [f32]) -> Result<(), PleError>;
+    fn read_erased_f32(&self, lookup: PleHeadLookup, dst: &mut [f32]) -> Result<(), PleError>;
+    fn read_erased_raw_q4g64(
+        &self,
+        lookup: PleHeadLookup,
+        dst_packed: &mut [u8],
+        dst_meta: &mut [u8],
+    ) -> Result<(), PleError>;
 }
 
 impl<S: PleTableSource + Send + Sync> ErasedPleSource for S {
-    fn read_erased(&self, lookup: PleHeadLookup, dst: &mut [f32]) -> Result<(), PleError> {
+    fn read_erased_f32(&self, lookup: PleHeadLookup, dst: &mut [f32]) -> Result<(), PleError> {
         self.read_lookup_f32(lookup, dst)
     }
+
+    fn read_erased_raw_q4g64(
+        &self,
+        lookup: PleHeadLookup,
+        dst_packed: &mut [u8],
+        dst_meta: &mut [u8],
+    ) -> Result<(), PleError> {
+        self.read_lookup_raw_q4g64(lookup, dst_packed, dst_meta)
+    }
+}
+
+enum PlePreadStaging {
+    F32 {
+        width: usize,
+        buf: Vec<f32>,
+    },
+    RawQ4G64 {
+        packed_row_bytes: usize,
+        meta_row_bytes: usize,
+        packed: Vec<u8>,
+        meta: Vec<u8>,
+    },
 }
 
 struct PlePreadJob {
     source: Arc<dyn ErasedPleSource>,
     width: usize,
+    raw_q4g64: bool,
     misses: Vec<PleHeadLookup>,
-    rows: Vec<Mutex<Vec<f32>>>,
+    /// Flat pre-allocated staging storage (zero per-miss `Mutex<Vec<...>>` allocations).
+    staging: Mutex<PlePreadStaging>,
     first_err: Mutex<Option<PleError>>,
     next_idx: AtomicUsize,
     remaining: AtomicUsize,
@@ -792,18 +869,48 @@ struct PlePreadJob {
 }
 
 impl PlePreadJob {
-    fn new(
+    fn new_f32(
         source: Arc<dyn ErasedPleSource>,
         width: usize,
         misses: Vec<PleHeadLookup>,
     ) -> Arc<Self> {
         let count = misses.len();
-        let rows = (0..count).map(|_| Mutex::new(Vec::new())).collect();
         Arc::new(Self {
             source,
             width,
+            raw_q4g64: false,
             misses,
-            rows,
+            staging: Mutex::new(PlePreadStaging::F32 {
+                width,
+                buf: vec![0.0f32; count * width],
+            }),
+            first_err: Mutex::new(None),
+            next_idx: AtomicUsize::new(0),
+            remaining: AtomicUsize::new(count),
+            done_lock: Mutex::new(()),
+            done_cv: Condvar::new(),
+        })
+    }
+
+    fn new_raw_q4g64(
+        source: Arc<dyn ErasedPleSource>,
+        width: usize,
+        misses: Vec<PleHeadLookup>,
+    ) -> Arc<Self> {
+        let count = misses.len();
+        let packed_row_bytes = RowCacheGatherQ4G64Shape::packed_bytes_per_row(width);
+        let meta_row_bytes = RowCacheGatherQ4G64Shape::meta_bytes_per_row(width);
+        Arc::new(Self {
+            source,
+            width,
+            raw_q4g64: true,
+            misses,
+            staging: Mutex::new(PlePreadStaging::RawQ4G64 {
+                packed_row_bytes,
+                meta_row_bytes,
+                packed: vec![0u8; count * packed_row_bytes],
+                meta: vec![0u8; count * meta_row_bytes],
+            }),
             first_err: Mutex::new(None),
             next_idx: AtomicUsize::new(0),
             remaining: AtomicUsize::new(count),
@@ -813,22 +920,73 @@ impl PlePreadJob {
     }
 
     fn execute_index(&self, idx: usize) {
-        let mut row = vec![0.0f32; self.width];
-        match self.source.read_erased(self.misses[idx], &mut row) {
-            Ok(()) => {
-                let mut slot = self.rows[idx]
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                *slot = row;
-            }
-            Err(err) => {
-                let mut err_guard = self
-                    .first_err
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if err_guard.is_none() {
-                    *err_guard = Some(err);
-                }
+        let res = if self.raw_q4g64 {
+            let packed_len = RowCacheGatherQ4G64Shape::packed_bytes_per_row(self.width);
+            let meta_len = RowCacheGatherQ4G64Shape::meta_bytes_per_row(self.width);
+            let mut p_stack = [0u8; 256];
+            let mut m_stack = [0u8; 64];
+            let (mut p_heap, mut m_heap);
+            let p_dst: &mut [u8] = if packed_len <= p_stack.len() {
+                &mut p_stack[..packed_len]
+            } else {
+                p_heap = vec![0u8; packed_len];
+                &mut p_heap
+            };
+            let m_dst: &mut [u8] = if meta_len <= m_stack.len() {
+                &mut m_stack[..meta_len]
+            } else {
+                m_heap = vec![0u8; meta_len];
+                &mut m_heap
+            };
+            self.source
+                .read_erased_raw_q4g64(self.misses[idx], p_dst, m_dst)
+                .map(|()| {
+                    let mut st = self
+                        .staging
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let PlePreadStaging::RawQ4G64 {
+                        packed_row_bytes,
+                        meta_row_bytes,
+                        packed,
+                        meta,
+                    } = &mut *st
+                    {
+                        packed[idx * *packed_row_bytes..(idx + 1) * *packed_row_bytes]
+                            .copy_from_slice(p_dst);
+                        meta[idx * *meta_row_bytes..(idx + 1) * *meta_row_bytes]
+                            .copy_from_slice(m_dst);
+                    }
+                })
+        } else {
+            let mut f_stack = [0.0f32; 256];
+            let mut f_heap;
+            let dst: &mut [f32] = if self.width <= f_stack.len() {
+                &mut f_stack[..self.width]
+            } else {
+                f_heap = vec![0.0f32; self.width];
+                &mut f_heap
+            };
+            self.source
+                .read_erased_f32(self.misses[idx], dst)
+                .map(|()| {
+                    let mut st = self
+                        .staging
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let PlePreadStaging::F32 { width, buf } = &mut *st {
+                        buf[idx * *width..(idx + 1) * *width].copy_from_slice(dst);
+                    }
+                })
+        };
+
+        if let Err(err) = res {
+            let mut err_guard = self
+                .first_err
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if err_guard.is_none() {
+                *err_guard = Some(err);
             }
         }
         if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -966,14 +1124,8 @@ impl PlePreadPool {
         }
     }
 
-    fn submit(
-        &self,
-        source: Arc<dyn ErasedPleSource>,
-        width: usize,
-        misses: Vec<PleHeadLookup>,
-    ) -> Arc<PlePreadJob> {
-        let count = misses.len();
-        let job = PlePreadJob::new(source, width, misses);
+    fn submit_job(&self, job: Arc<PlePreadJob>) -> Arc<PlePreadJob> {
+        let count = job.misses.len();
         if count == 0 {
             return job;
         }
@@ -1003,6 +1155,24 @@ impl PlePreadPool {
             }
         }
         job
+    }
+
+    fn submit_f32(
+        &self,
+        source: Arc<dyn ErasedPleSource>,
+        width: usize,
+        misses: Vec<PleHeadLookup>,
+    ) -> Arc<PlePreadJob> {
+        self.submit_job(PlePreadJob::new_f32(source, width, misses))
+    }
+
+    fn submit_raw_q4g64(
+        &self,
+        source: Arc<dyn ErasedPleSource>,
+        width: usize,
+        misses: Vec<PleHeadLookup>,
+    ) -> Arc<PlePreadJob> {
+        self.submit_job(PlePreadJob::new_raw_q4g64(source, width, misses))
     }
 }
 
@@ -1078,14 +1248,186 @@ impl fmt::Debug for PlePrefetchTicket {
     }
 }
 
+#[inline]
+fn f16_bits_to_f32(h: u16) -> f32 {
+    crate::weights::f16_to_f32(h)
+}
+
+#[inline]
+fn dequant_raw_q4g64_to_f32(
+    packed: &[u8],
+    meta: &[u8],
+    scale_dtype: RowCacheScaleDtype,
+    dst: &mut [f32],
+) {
+    let groups = dst.len() / 64;
+    for g in 0..groups {
+        let s_bits = u16::from_le_bytes([meta[g * 4], meta[g * 4 + 1]]);
+        let b_bits = u16::from_le_bytes([meta[g * 4 + 2], meta[g * 4 + 3]]);
+        let (scale, bias) = match scale_dtype {
+            RowCacheScaleDtype::Bf16 => (bf16_bits_to_f32(s_bits), bf16_bits_to_f32(b_bits)),
+            RowCacheScaleDtype::F16 => (f16_bits_to_f32(s_bits), f16_bits_to_f32(b_bits)),
+        };
+        let base_col = g * 64;
+        for w in 0..8 {
+            let word_off = (g * 8 + w) * 4;
+            let word = u32::from_le_bytes([
+                packed[word_off],
+                packed[word_off + 1],
+                packed[word_off + 2],
+                packed[word_off + 3],
+            ]);
+            let col0 = base_col + w * 8;
+            for n in 0..8 {
+                let q = ((word >> (n * 4)) & 0xF) as f32;
+                dst[col0 + n] = q.mul_add(scale, bias);
+            }
+        }
+    }
+}
+
+#[inline]
+fn dequant_raw_q4g64_to_le_bytes(
+    packed: &[u8],
+    meta: &[u8],
+    scale_dtype: RowCacheScaleDtype,
+    row_width: usize,
+    out_slice: &mut [u8],
+) {
+    let groups = row_width / 64;
+    for g in 0..groups {
+        let s_bits = u16::from_le_bytes([meta[g * 4], meta[g * 4 + 1]]);
+        let b_bits = u16::from_le_bytes([meta[g * 4 + 2], meta[g * 4 + 3]]);
+        let (scale, bias) = match scale_dtype {
+            RowCacheScaleDtype::Bf16 => (bf16_bits_to_f32(s_bits), bf16_bits_to_f32(b_bits)),
+            RowCacheScaleDtype::F16 => (f16_bits_to_f32(s_bits), f16_bits_to_f32(b_bits)),
+        };
+        let base_col = g * 64;
+        for w in 0..8 {
+            let word_off = (g * 8 + w) * 4;
+            let word = u32::from_le_bytes([
+                packed[word_off],
+                packed[word_off + 1],
+                packed[word_off + 2],
+                packed[word_off + 3],
+            ]);
+            let col0 = base_col + w * 8;
+            for n in 0..8 {
+                let q = ((word >> (n * 4)) & 0xF) as f32;
+                let v = q.mul_add(scale, bias);
+                let byte_off = (col0 + n) * 4;
+                out_slice[byte_off..byte_off + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+}
+
+/// Main-thread holder for the 2-buffer SoA `StorageModeShared` raw `Q4G64` Metal
+/// slab backing a [`PleRowCache`].
+///
+/// Always grown strictly on the main thread via [`PleRowCache::ensure_headroom`]
+/// before CB1 binds the buffers; starts with `0 B` upfront.
+pub struct PleGpuSlab {
+    row_width: usize,
+    scale_dtype: RowCacheScaleDtype,
+    allocated_slots: usize,
+    packed: Option<Buffer>,
+    meta: Option<Buffer>,
+}
+
+impl fmt::Debug for PleGpuSlab {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PleGpuSlab")
+            .field("row_width", &self.row_width)
+            .field("scale_dtype", &self.scale_dtype)
+            .field("allocated_slots", &self.allocated_slots)
+            .field("total_bytes", &self.total_bytes())
+            .finish()
+    }
+}
+
+impl PleGpuSlab {
+    /// Create an empty (`0 B` upfront) 2-buffer SoA GPU slab descriptor.
+    pub const fn new(row_width: usize, scale_dtype: RowCacheScaleDtype) -> Self {
+        Self {
+            row_width,
+            scale_dtype,
+            allocated_slots: 0,
+            packed: None,
+            meta: None,
+        }
+    }
+
+    /// Number of allocated row slots (`0` until first `ensure_headroom`).
+    pub const fn allocated_slots(&self) -> usize {
+        self.allocated_slots
+    }
+
+    /// Scale/bias dtype (`BF16` or `F16`) stored in `meta`.
+    pub const fn scale_dtype(&self) -> RowCacheScaleDtype {
+        self.scale_dtype
+    }
+
+    /// Packed nibble buffer (`allocated_slots * (row_width / 2)` bytes).
+    pub fn packed(&self) -> Option<&Buffer> {
+        self.packed.as_ref()
+    }
+
+    /// Interleaved `(scale_u16, bias_u16)` metadata buffer (`allocated_slots * (row_width / 64) * 4` bytes).
+    pub fn meta(&self) -> Option<&Buffer> {
+        self.meta.as_ref()
+    }
+
+    /// Total currently allocated GPU slab bytes (`0` before first growth; `144.0 MiB`
+    /// ceiling at `2,097,152` rows x `128` dim).
+    pub const fn total_bytes(&self) -> usize {
+        self.allocated_slots
+            * (RowCacheGatherQ4G64Shape::packed_bytes_per_row(self.row_width)
+                + RowCacheGatherQ4G64Shape::meta_bytes_per_row(self.row_width))
+    }
+}
+
+fn next_geometric_slab_capacity(current: usize, needed: usize, max_cap: usize) -> usize {
+    if needed <= current {
+        return current;
+    }
+    let ceiling = max_cap.max(needed).max(1);
+    let mut cap = if current == 0 {
+        65_536usize.min(ceiling)
+    } else {
+        current.saturating_mul(4).min(ceiling)
+    };
+    while cap < needed {
+        let grown = cap.saturating_mul(4);
+        if grown <= cap || grown >= ceiling {
+            cap = ceiling;
+            break;
+        }
+        cap = grown;
+    }
+    cap.max(needed).min(ceiling)
+}
+
 #[derive(Debug)]
 enum PleRowSlab {
     Fp32(Vec<f32>),
     Bf16(Vec<u16>),
+    GpuQ4G64 {
+        scale_dtype: RowCacheScaleDtype,
+        packed_row_bytes: usize,
+        meta_row_bytes: usize,
+        allocated_slots: usize,
+        packed: Option<HostBufferMutView>,
+        meta: Option<HostBufferMutView>,
+    },
 }
 
 impl PleRowSlab {
-    fn push_row(&mut self, row: &[f32]) {
+    fn is_gpu_q4g64(&self) -> bool {
+        matches!(self, Self::GpuQ4G64 { .. })
+    }
+
+    fn push_row_f32(&mut self, row: &[f32]) {
         match self {
             Self::Fp32(buf) => buf.extend_from_slice(row),
             Self::Bf16(buf) => {
@@ -1094,10 +1436,11 @@ impl PleRowSlab {
                     buf.push(f32_to_bf16_bits(v));
                 }
             }
+            Self::GpuQ4G64 { .. } => {}
         }
     }
 
-    fn overwrite_row(&mut self, slot: usize, row_width: usize, row: &[f32]) {
+    fn overwrite_row_f32(&mut self, slot: usize, row_width: usize, row: &[f32]) {
         let start = slot * row_width;
         match self {
             Self::Fp32(buf) => buf[start..start + row_width].copy_from_slice(row),
@@ -1106,41 +1449,123 @@ impl PleRowSlab {
                     *dst = f32_to_bf16_bits(v);
                 }
             }
+            Self::GpuQ4G64 { .. } => {}
         }
     }
 
+    fn write_raw_q4g64_slot(
+        &mut self,
+        slot: usize,
+        packed_row: &[u8],
+        meta_row: &[u8],
+    ) -> Result<(), PleError> {
+        let Self::GpuQ4G64 {
+            packed_row_bytes,
+            meta_row_bytes,
+            allocated_slots,
+            packed,
+            meta,
+            ..
+        } = self
+        else {
+            return Err(PleError::InvalidState(
+                "write_raw_q4g64_slot called on non-Q4G64 slab".to_owned(),
+            ));
+        };
+        if slot >= *allocated_slots {
+            return Err(PleError::InvalidState(format!(
+                "PLE Q4G64 slot {slot} exceeds allocated_slots {}",
+                *allocated_slots
+            )));
+        }
+        let p_view = packed.as_mut().ok_or_else(|| {
+            PleError::InvalidState("PLE Q4G64 slab packed view not allocated".to_owned())
+        })?;
+        let m_view = meta.as_mut().ok_or_else(|| {
+            PleError::InvalidState("PLE Q4G64 slab meta view not allocated".to_owned())
+        })?;
+        p_view.write_bytes_at(slot * *packed_row_bytes, packed_row)?;
+        m_view.write_bytes_at(slot * *meta_row_bytes, meta_row)?;
+        Ok(())
+    }
+
     fn copy_row_to_f32(&self, slot: usize, row_width: usize, dst: &mut [f32]) {
-        let start = slot * row_width;
         match self {
-            Self::Fp32(buf) => dst.copy_from_slice(&buf[start..start + row_width]),
+            Self::Fp32(buf) => {
+                let start = slot * row_width;
+                dst.copy_from_slice(&buf[start..start + row_width]);
+            }
             Self::Bf16(buf) => {
+                let start = slot * row_width;
                 for (out, &b) in dst.iter_mut().zip(buf[start..start + row_width].iter()) {
                     *out = bf16_bits_to_f32(b);
+                }
+            }
+            Self::GpuQ4G64 {
+                scale_dtype,
+                packed_row_bytes,
+                meta_row_bytes,
+                packed,
+                meta,
+                ..
+            } => {
+                if let (Some(p_view), Some(m_view)) = (packed.as_ref(), meta.as_ref()) {
+                    let p_off = slot * *packed_row_bytes;
+                    let m_off = slot * *meta_row_bytes;
+                    dequant_raw_q4g64_to_f32(
+                        &p_view.as_slice()[p_off..p_off + *packed_row_bytes],
+                        &m_view.as_slice()[m_off..m_off + *meta_row_bytes],
+                        *scale_dtype,
+                        dst,
+                    );
                 }
             }
         }
     }
 
     fn write_row_to_le_bytes(&self, slot: usize, row_width: usize, out_slice: &mut [u8]) {
-        let start = slot * row_width;
         match self {
             Self::Fp32(buf) => {
+                let start = slot * row_width;
                 for (c, &val) in buf[start..start + row_width].iter().enumerate() {
                     out_slice[c * 4..(c + 1) * 4].copy_from_slice(&val.to_le_bytes());
                 }
             }
             Self::Bf16(buf) => {
+                let start = slot * row_width;
                 for (c, &b) in buf[start..start + row_width].iter().enumerate() {
                     let bits = (b as u32) << 16;
                     out_slice[c * 4..(c + 1) * 4].copy_from_slice(&bits.to_le_bytes());
+                }
+            }
+            Self::GpuQ4G64 {
+                scale_dtype,
+                packed_row_bytes,
+                meta_row_bytes,
+                packed,
+                meta,
+                ..
+            } => {
+                if let (Some(p_view), Some(m_view)) = (packed.as_ref(), meta.as_ref()) {
+                    let p_off = slot * *packed_row_bytes;
+                    let m_off = slot * *meta_row_bytes;
+                    dequant_raw_q4g64_to_le_bytes(
+                        &p_view.as_slice()[p_off..p_off + *packed_row_bytes],
+                        &m_view.as_slice()[m_off..m_off + *meta_row_bytes],
+                        *scale_dtype,
+                        row_width,
+                        out_slice,
+                    );
                 }
             }
         }
     }
 }
 
-/// Bounded host row cache over any [`PleTableSource`], backed by a lazy flat
-/// FP32 or BF16 slab with 1-bit CLOCK (second-chance) replacement once full.
+/// Bounded row cache over any [`PleTableSource`], backed either by a 2-buffer SoA
+/// `StorageModeShared` raw `Q4G64` GPU slab (`144.0 MiB` ceiling at `2,097,152`
+/// rows x `128` dim, `0 B` upfront) or a lazy flat `FP32`/`BF16` host slab with
+/// epoch-pinned 1-bit CLOCK replacement.
 #[derive(Debug)]
 pub struct PleRowCache<S: PleTableSource> {
     source: Arc<S>,
@@ -1149,6 +1574,8 @@ pub struct PleRowCache<S: PleTableSource> {
     entries: HashMap<u64, u32>,
     slot_keys: Vec<u64>,
     referenced: Vec<u8>,
+    slot_pin_epoch: Vec<u32>,
+    round_epoch: u32,
     slab: PleRowSlab,
     evict_cursor: usize,
     hits: u64,
@@ -1163,9 +1590,28 @@ impl<S: PleTableSource> PleRowCache<S> {
     }
 
     /// Wrap `source` with a bounded compact BF16 cache of `max_rows` rows
-    /// (`0` disables caching; half the RAM of FP32 and exact for BF16/Q4 tables).
+    /// (`0` disables caching; half the RAM of FP32).
     pub fn new_bf16(source: S, max_rows: usize) -> Self {
         Self::with_slab(source, max_rows, PleRowSlab::Bf16(Vec::new()))
+    }
+
+    /// Wrap `source` with a 2-buffer SoA raw `Q4G64` GPU-readable cache when
+    /// `source.uniform_q4g64_scale_dtype()` is `Some(_)`, falling back cleanly
+    /// to compact `BF16` host caching for float / non-`Q4G64` tables.
+    pub fn new_raw_q4g64_or_bf16(source: S, max_rows: usize) -> Self {
+        let row_width = source.row_width();
+        let slab = match source.uniform_q4g64_scale_dtype() {
+            Some(scale_dtype) => PleRowSlab::GpuQ4G64 {
+                scale_dtype,
+                packed_row_bytes: RowCacheGatherQ4G64Shape::packed_bytes_per_row(row_width),
+                meta_row_bytes: RowCacheGatherQ4G64Shape::meta_bytes_per_row(row_width),
+                allocated_slots: 0,
+                packed: None,
+                meta: None,
+            },
+            None => PleRowSlab::Bf16(Vec::new()),
+        };
+        Self::with_slab(source, max_rows, slab)
     }
 
     fn with_slab(source: S, max_rows: usize, slab: PleRowSlab) -> Self {
@@ -1177,11 +1623,28 @@ impl<S: PleTableSource> PleRowCache<S> {
             entries: HashMap::new(),
             slot_keys: Vec::new(),
             referenced: Vec::new(),
+            slot_pin_epoch: Vec::new(),
+            round_epoch: 0,
             slab,
             evict_cursor: 0,
             hits: 0,
             misses: 0,
             pread_pool: PlePreadPool::new(DEFAULT_PLE_PREAD_THREADS),
+        }
+    }
+
+    /// Whether this cache is backed by the 2-buffer SoA raw `Q4G64` GPU slab.
+    pub fn is_gpu_q4g64(&self) -> bool {
+        self.slab.is_gpu_q4g64()
+    }
+
+    /// Number of currently allocated GPU slab slots (`0` for non-GPU slabs or before first growth).
+    pub fn allocated_gpu_slots(&self) -> usize {
+        match &self.slab {
+            PleRowSlab::GpuQ4G64 {
+                allocated_slots, ..
+            } => *allocated_slots,
+            _ => 0,
         }
     }
 
@@ -1210,47 +1673,202 @@ impl<S: PleTableSource> PleRowCache<S> {
         self.entries.is_empty()
     }
 
-    fn insert_cached_row(&mut self, key: u64, row: &[f32]) {
-        if self.max_rows == 0 || row.len() != self.row_width {
-            return;
+    fn bump_round_epoch(&mut self) -> u32 {
+        self.round_epoch = self.round_epoch.wrapping_add(1);
+        if self.round_epoch == 0 {
+            self.slot_pin_epoch.fill(0);
+            self.round_epoch = 1;
+        }
+        self.round_epoch
+    }
+
+    /// Geometrically grow the 2-buffer SoA `StorageModeShared` raw `Q4G64` GPU slab
+    /// strictly on the main thread **before** CB1 binds the buffers.
+    ///
+    /// Guarantees room for up to `max_new_rows` new cached insertions plus, whenever
+    /// `max_rows < max_new_rows` (including `max_rows == 0`), a dedicated non-cached
+    /// overflow region `[max_rows .. max_rows + max_new_rows)` so active-round
+    /// epoch-pinned CLOCK eviction can never deadlock.
+    pub fn ensure_headroom(
+        &mut self,
+        device: &Device,
+        gpu_slab: &mut PleGpuSlab,
+        max_new_rows: usize,
+    ) -> Result<(), PleError> {
+        let PleRowSlab::GpuQ4G64 {
+            scale_dtype,
+            packed_row_bytes,
+            meta_row_bytes,
+            allocated_slots,
+            packed,
+            meta,
+        } = &mut self.slab
+        else {
+            return Ok(());
+        };
+        if max_new_rows == 0 && *allocated_slots > 0 {
+            return Ok(());
+        }
+        let overflow_needed = if self.max_rows < max_new_rows {
+            max_new_rows
+        } else {
+            0
+        };
+        let cache_need = self
+            .slot_keys
+            .len()
+            .saturating_add(max_new_rows)
+            .min(self.max_rows);
+        let max_cap = self.max_rows.saturating_add(overflow_needed).max(1);
+        let needed_slots = if overflow_needed > 0 {
+            self.max_rows.saturating_add(overflow_needed)
+        } else {
+            cache_need.max(1)
+        };
+        if needed_slots <= *allocated_slots && gpu_slab.packed.is_some() && gpu_slab.meta.is_some()
+        {
+            return Ok(());
+        }
+
+        let new_slots = next_geometric_slab_capacity(*allocated_slots, needed_slots, max_cap);
+        let new_packed_bytes =
+            new_slots
+                .checked_mul(*packed_row_bytes)
+                .ok_or_else(|| PleError::InvalidShape {
+                    context: "PleRowCache::ensure_headroom",
+                    detail: "packed GPU slab byte size overflow".to_owned(),
+                })?;
+        let new_meta_bytes =
+            new_slots
+                .checked_mul(*meta_row_bytes)
+                .ok_or_else(|| PleError::InvalidShape {
+                    context: "PleRowCache::ensure_headroom",
+                    detail: "meta GPU slab byte size overflow".to_owned(),
+                })?;
+        let new_packed = device.buffer(new_packed_bytes)?;
+        let new_meta = device.buffer(new_meta_bytes)?;
+        let mut new_packed_view = HostBufferMutView::whole(&new_packed);
+        let mut new_meta_view = HostBufferMutView::whole(&new_meta);
+
+        let used_rows = self.slot_keys.len();
+        if used_rows > 0 {
+            if let (Some(old_p), Some(old_m)) = (packed.as_ref(), meta.as_ref()) {
+                let copy_p = used_rows * *packed_row_bytes;
+                let copy_m = used_rows * *meta_row_bytes;
+                new_packed_view.write_bytes_at(0, &old_p.as_slice()[..copy_p])?;
+                new_meta_view.write_bytes_at(0, &old_m.as_slice()[..copy_m])?;
+            }
+        }
+
+        gpu_slab.row_width = self.row_width;
+        gpu_slab.scale_dtype = *scale_dtype;
+        gpu_slab.allocated_slots = new_slots;
+        gpu_slab.packed = Some(new_packed);
+        gpu_slab.meta = Some(new_meta);
+
+        *allocated_slots = new_slots;
+        *packed = Some(new_packed_view);
+        *meta = Some(new_meta_view);
+        Ok(())
+    }
+
+    /// Allocate or evict a slot for `key` under epoch-pinned CLOCK.
+    ///
+    /// Returns `Some(slot)` if a cached slot in `0..max_rows` was assigned, or
+    /// `None` if all `max_rows` slots are pinned in `epoch` (or `max_rows == 0`),
+    /// signaling the caller to use a transient overflow slot.
+    fn alloc_clock_slot(&mut self, key: u64, epoch: u32) -> Option<usize> {
+        if self.max_rows == 0 {
+            return None;
         }
         if let Some(&slot) = self.entries.get(&key) {
-            self.referenced[slot as usize] = 1;
-            return;
+            let s = slot as usize;
+            self.referenced[s] = 1;
+            self.slot_pin_epoch[s] = epoch;
+            return Some(s);
         }
         if self.slot_keys.len() < self.max_rows {
             let slot = self.slot_keys.len();
             self.slot_keys.push(key);
             self.referenced.push(1);
-            self.slab.push_row(row);
+            self.slot_pin_epoch.push(epoch);
             self.entries.insert(key, slot as u32);
-        } else {
-            // 1-bit CLOCK (second-chance) eviction keeps hot English/code/JSON
-            // bigrams and trigrams pinned in RAM across 128K multi-turn prompts.
-            let mut slot = self.evict_cursor;
-            loop {
+            return Some(slot);
+        }
+        // 1-bit CLOCK (second-chance) skipping every slot pinned by the active round.
+        let mut slot = self.evict_cursor;
+        let max_scan = self.max_rows.saturating_mul(2);
+        for _ in 0..max_scan {
+            if self.slot_pin_epoch[slot] != epoch {
                 if self.referenced[slot] == 0 {
-                    break;
+                    self.evict_cursor = if slot + 1 >= self.max_rows {
+                        0
+                    } else {
+                        slot + 1
+                    };
+                    let old_key = self.slot_keys[slot];
+                    self.entries.remove(&old_key);
+                    self.slot_keys[slot] = key;
+                    self.referenced[slot] = 1;
+                    self.slot_pin_epoch[slot] = epoch;
+                    self.entries.insert(key, slot as u32);
+                    return Some(slot);
                 }
                 self.referenced[slot] = 0;
-                slot = if slot + 1 >= self.max_rows {
-                    0
-                } else {
-                    slot + 1
-                };
             }
-            self.evict_cursor = if slot + 1 >= self.max_rows {
+            slot = if slot + 1 >= self.max_rows {
                 0
             } else {
                 slot + 1
             };
-            let old_key = self.slot_keys[slot];
-            self.entries.remove(&old_key);
-            self.slot_keys[slot] = key;
-            self.referenced[slot] = 1;
-            self.slab.overwrite_row(slot, self.row_width, row);
-            self.entries.insert(key, slot as u32);
         }
+        None
+    }
+
+    fn insert_cached_row_f32(&mut self, key: u64, row: &[f32]) {
+        if self.max_rows == 0 || row.len() != self.row_width || self.slab.is_gpu_q4g64() {
+            return;
+        }
+        let existed = self.entries.contains_key(&key);
+        let prev_len = self.slot_keys.len();
+        let Some(slot) = self.alloc_clock_slot(key, 0) else {
+            return;
+        };
+        if existed {
+            return;
+        }
+        if slot == prev_len {
+            self.slab.push_row_f32(row);
+        } else {
+            self.slab.overwrite_row_f32(slot, self.row_width, row);
+        }
+    }
+
+    fn insert_cached_row_raw_q4g64(
+        &mut self,
+        key: u64,
+        packed_row: &[u8],
+        meta_row: &[u8],
+        epoch: u32,
+        overflow_cursor: &mut usize,
+    ) -> Result<usize, PleError> {
+        let allocated_slots = self.allocated_gpu_slots();
+        if allocated_slots == 0 {
+            return Err(PleError::InvalidState(
+                "PleRowCache::ensure_headroom must be called before staging raw Q4G64 rows"
+                    .to_owned(),
+            ));
+        }
+        let slot = match self.alloc_clock_slot(key, epoch) {
+            Some(s) if s < allocated_slots => s,
+            _ => {
+                let s = self.max_rows + *overflow_cursor;
+                *overflow_cursor += 1;
+                s
+            }
+        };
+        self.slab.write_raw_q4g64_slot(slot, packed_row, meta_row)?;
+        Ok(slot)
     }
 
     /// Gather concatenated per-head embeddings `[tokens, ngram_heads * ple_head_dim]`
@@ -1273,6 +1891,9 @@ impl<S: PleTableSource> PleRowCache<S> {
         }
         let width = self.row_width;
         let mut out = vec![0.0f32; lookups.len() * width];
+        let is_q4_ready = self.slab.is_gpu_q4g64() && self.allocated_gpu_slots() > 0;
+        let epoch = self.bump_round_epoch();
+        let mut overflow_cursor = 0usize;
         for (idx, &lookup) in lookups.iter().enumerate() {
             let dst = &mut out[idx * width..(idx + 1) * width];
             let key = pack_ple_key(lookup.head_idx, lookup.local_row);
@@ -1280,15 +1901,38 @@ impl<S: PleTableSource> PleRowCache<S> {
                 if let Some(&slot) = self.entries.get(&key) {
                     let s = slot as usize;
                     self.referenced[s] = 1;
+                    self.slot_pin_epoch[s] = epoch;
                     self.slab.copy_row_to_f32(s, width, dst);
                     self.hits += 1;
                     continue;
                 }
             }
-            self.source.read_lookup_f32(lookup, dst)?;
-            self.misses += 1;
-            if self.max_rows > 0 {
-                self.insert_cached_row(key, dst);
+            if is_q4_ready {
+                let p_len = RowCacheGatherQ4G64Shape::packed_bytes_per_row(width);
+                let m_len = RowCacheGatherQ4G64Shape::meta_bytes_per_row(width);
+                let mut p_row = vec![0u8; p_len];
+                let mut m_row = vec![0u8; m_len];
+                self.source
+                    .read_lookup_raw_q4g64(lookup, &mut p_row, &mut m_row)?;
+                self.misses += 1;
+                if let PleRowSlab::GpuQ4G64 { scale_dtype, .. } = self.slab {
+                    dequant_raw_q4g64_to_f32(&p_row, &m_row, scale_dtype, dst);
+                }
+                if self.max_rows > 0 && self.slot_keys.len() < self.allocated_gpu_slots() {
+                    let _ = self.insert_cached_row_raw_q4g64(
+                        key,
+                        &p_row,
+                        &m_row,
+                        epoch,
+                        &mut overflow_cursor,
+                    );
+                }
+            } else {
+                self.source.read_lookup_f32(lookup, dst)?;
+                self.misses += 1;
+                if self.max_rows > 0 {
+                    self.insert_cached_row_f32(key, dst);
+                }
             }
         }
         Ok(out)
@@ -1296,9 +1940,180 @@ impl<S: PleTableSource> PleRowCache<S> {
 }
 
 impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
+    /// Resolve GPU-hashed `(local_row, global_row)` pairs read from `hashed_rows`
+    /// (`num_lookups * 8` bytes, ordered `[tok0_head0, ..., tok0_head{H-1}, ...]`)
+    /// into GPU slab `slot_ids_out` (`num_lookups * 4` bytes), fetching cold misses
+    /// in parallel via the flat-staged `pread` pool and writing raw `Q4G64` bytes
+    /// into the pre-allocated 2-buffer SoA GPU slab.
+    ///
+    /// Safe to invoke inside a [`metal::nn::HostStepRunner`] closure (`#![forbid(unsafe_code)]`).
+    pub fn stage_hashed_rows_into_gpu_slots(
+        &mut self,
+        hashed_rows: &HostBufferView,
+        num_lookups: usize,
+        ngram_heads: usize,
+        slot_ids_out: &mut HostBufferMutView,
+    ) -> Result<(), PleError> {
+        if ngram_heads == 0 {
+            return Err(PleError::InvalidShape {
+                context: "PleRowCache::stage_hashed_rows_into_gpu_slots",
+                detail: "ngram_heads must be non-zero".to_owned(),
+            });
+        }
+        let need_bytes = num_lookups
+            .checked_mul(8)
+            .ok_or_else(|| PleError::InvalidShape {
+                context: "PleRowCache::stage_hashed_rows_into_gpu_slots",
+                detail: "hashed_rows byte length overflow".to_owned(),
+            })?;
+        if hashed_rows.len() < need_bytes {
+            return Err(PleError::InvalidShape {
+                context: "PleRowCache::stage_hashed_rows_into_gpu_slots",
+                detail: format!(
+                    "hashed_rows view holds {} bytes, need {need_bytes}",
+                    hashed_rows.len()
+                ),
+            });
+        }
+        let raw = hashed_rows.as_slice();
+        let mut lookups = Vec::with_capacity(num_lookups);
+        for i in 0..num_lookups {
+            let off = i * 8;
+            let local_row =
+                u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]) as usize;
+            let global_row =
+                u32::from_le_bytes([raw[off + 4], raw[off + 5], raw[off + 6], raw[off + 7]])
+                    as usize;
+            lookups.push(PleHeadLookup {
+                head_idx: i % ngram_heads,
+                local_row,
+                global_row,
+            });
+        }
+        self.stage_lookups_into_gpu_slots(&lookups, slot_ids_out)
+    }
+
+    /// Resolve `lookups` into GPU slab `slot_ids_out` (`lookups.len() * 4` bytes)
+    /// using epoch-pinned CLOCK + deadlock-free overflow slots on raw `Q4G64` slabs.
+    pub fn stage_lookups_into_gpu_slots(
+        &mut self,
+        lookups: &[PleHeadLookup],
+        slot_ids_out: &mut HostBufferMutView,
+    ) -> Result<(), PleError> {
+        if !self.slab.is_gpu_q4g64() {
+            return Err(PleError::InvalidState(
+                "stage_lookups_into_gpu_slots requires a raw Q4G64 PleRowCache".to_owned(),
+            ));
+        }
+        let need_slot_bytes = lookups.len() * size_of::<u32>();
+        if slot_ids_out.len() < need_slot_bytes {
+            return Err(PleError::InvalidShape {
+                context: "PleRowCache::stage_lookups_into_gpu_slots",
+                detail: format!(
+                    "slot_ids_out holds {} bytes, need {need_slot_bytes}",
+                    slot_ids_out.len()
+                ),
+            });
+        }
+        if lookups.is_empty() {
+            return Ok(());
+        }
+
+        let epoch = self.bump_round_epoch();
+        // Pass 1: pin all active-round cache hits BEFORE any eviction can run.
+        let mut lookup_plan: Vec<Result<u32, usize>> = Vec::with_capacity(lookups.len());
+        let mut miss_index_by_key: HashMap<u64, usize> = HashMap::new();
+        let mut unique_misses: Vec<PleHeadLookup> = Vec::new();
+        let mut miss_keys: Vec<u64> = Vec::new();
+
+        for &lookup in lookups {
+            let key = pack_ple_key(lookup.head_idx, lookup.local_row);
+            if self.max_rows > 0 {
+                if let Some(&slot) = self.entries.get(&key) {
+                    let s = slot as usize;
+                    self.referenced[s] = 1;
+                    self.slot_pin_epoch[s] = epoch;
+                    self.hits += 1;
+                    lookup_plan.push(Ok(slot));
+                    continue;
+                }
+            }
+            self.misses += 1;
+            let miss_idx = if let Some(&existing) = miss_index_by_key.get(&key) {
+                existing
+            } else {
+                let idx = unique_misses.len();
+                miss_index_by_key.insert(key, idx);
+                unique_misses.push(lookup);
+                miss_keys.push(key);
+                idx
+            };
+            lookup_plan.push(Err(miss_idx));
+        }
+
+        // Pass 2: fetch unique misses in parallel into flat pre-allocated raw Q4G64 staging.
+        let mut miss_slots: Vec<u32> = Vec::with_capacity(unique_misses.len());
+        if !unique_misses.is_empty() {
+            let erased: Arc<dyn ErasedPleSource> =
+                Arc::clone(&self.source) as Arc<dyn ErasedPleSource>;
+            let job = self
+                .pread_pool
+                .submit_raw_q4g64(erased, self.row_width, unique_misses);
+            job.wait_completed();
+            if let Some(err) = job
+                .first_err
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+            {
+                return Err(err);
+            }
+
+            let staging = job
+                .staging
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let PlePreadStaging::RawQ4G64 {
+                packed_row_bytes,
+                meta_row_bytes,
+                packed,
+                meta,
+            } = &*staging
+            else {
+                return Err(PleError::InvalidState(
+                    "unexpected non-Q4G64 pread staging".to_owned(),
+                ));
+            };
+
+            let mut overflow_cursor = 0usize;
+            for (m_idx, &key) in miss_keys.iter().enumerate() {
+                let p_slice = &packed[m_idx * *packed_row_bytes..(m_idx + 1) * *packed_row_bytes];
+                let m_slice = &meta[m_idx * *meta_row_bytes..(m_idx + 1) * *meta_row_bytes];
+                let slot = self.insert_cached_row_raw_q4g64(
+                    key,
+                    p_slice,
+                    m_slice,
+                    epoch,
+                    &mut overflow_cursor,
+                )?;
+                miss_slots.push(slot as u32);
+            }
+        }
+
+        // Pass 3: write resolved GPU slab slot IDs into `slot_ids_out`.
+        for (i, plan) in lookup_plan.iter().enumerate() {
+            let slot_id = match *plan {
+                Ok(s) => s,
+                Err(m_idx) => miss_slots[m_idx],
+            };
+            slot_ids_out.write_u32_at(i, slot_id)?;
+        }
+        Ok(())
+    }
+
     /// Dispatch all unique cache misses in `lookups` asynchronously onto the
-    /// persistent 32-thread `pread` pool so NVMe reads overlap with early GPU
-    /// layer encoding and execution.
+    /// persistent `pread` pool so NVMe reads overlap with early GPU layer encoding
+    /// and execution.
     pub fn prefetch_embeddings(
         &mut self,
         tokens: usize,
@@ -1349,7 +2164,14 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
         } else {
             let erased: Arc<dyn ErasedPleSource> =
                 Arc::clone(&self.source) as Arc<dyn ErasedPleSource>;
-            Some(self.pread_pool.submit(erased, width, unique_misses))
+            if self.slab.is_gpu_q4g64() {
+                Some(
+                    self.pread_pool
+                        .submit_raw_q4g64(erased, width, unique_misses),
+                )
+            } else {
+                Some(self.pread_pool.submit_f32(erased, width, unique_misses))
+            }
         };
 
         Ok(PlePrefetchTicket {
@@ -1378,8 +2200,8 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
             });
         }
 
-        let mut fetched_rows: Vec<Vec<f32>> = Vec::new();
-        if let Some(job) = ticket.job {
+        let job_opt = ticket.job;
+        if let Some(job) = &job_opt {
             job.wait_completed();
             if let Some(err) = job
                 .first_err
@@ -1389,18 +2211,126 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
             {
                 return Err(err);
             }
-            fetched_rows.reserve(job.rows.len());
-            for m in &job.rows {
-                let mut g = m.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                fetched_rows.push(std::mem::take(&mut *g));
-            }
         }
 
         let row_bytes = ticket.width * size_of::<f32>();
-        for (slot_idx, slot) in ticket.slots.iter().copied().enumerate() {
-            let out_slice = &mut dst_bytes[slot_idx * row_bytes..(slot_idx + 1) * row_bytes];
-            match slot {
-                PleTicketSlot::Hit(key) => {
+        if let Some(job) = job_opt {
+            let staging = job
+                .staging
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &*staging {
+                PlePreadStaging::F32 { width, buf } => {
+                    for (slot_idx, slot) in ticket.slots.iter().copied().enumerate() {
+                        let out_slice =
+                            &mut dst_bytes[slot_idx * row_bytes..(slot_idx + 1) * row_bytes];
+                        match slot {
+                            PleTicketSlot::Hit(key) => {
+                                let &cache_slot = self.entries.get(&key).ok_or_else(|| {
+                                    PleError::InvalidState(
+                                        "cached PLE row disappeared before scatter".to_owned(),
+                                    )
+                                })?;
+                                self.slab.write_row_to_le_bytes(
+                                    cache_slot as usize,
+                                    ticket.width,
+                                    out_slice,
+                                );
+                            }
+                            PleTicketSlot::Miss(miss_idx) => {
+                                let src = &buf[miss_idx * *width..(miss_idx + 1) * *width];
+                                for (c, &val) in src.iter().enumerate() {
+                                    out_slice[c * 4..(c + 1) * 4]
+                                        .copy_from_slice(&val.to_le_bytes());
+                                }
+                            }
+                        }
+                    }
+                    if self.max_rows > 0 && !ticket.miss_keys.is_empty() {
+                        let total = ticket.miss_keys.len();
+                        let keep = total.min(self.max_rows);
+                        let skip = total - keep;
+                        for (m_idx, key) in ticket.miss_keys.into_iter().enumerate().skip(skip) {
+                            let src = &buf[m_idx * *width..(m_idx + 1) * *width];
+                            self.insert_cached_row_f32(key, src);
+                        }
+                    }
+                }
+                PlePreadStaging::RawQ4G64 {
+                    packed_row_bytes,
+                    meta_row_bytes,
+                    packed,
+                    meta,
+                } => {
+                    let scale_dtype = match self.slab {
+                        PleRowSlab::GpuQ4G64 { scale_dtype, .. } => scale_dtype,
+                        _ => RowCacheScaleDtype::Bf16,
+                    };
+                    for (slot_idx, slot) in ticket.slots.iter().copied().enumerate() {
+                        let out_slice =
+                            &mut dst_bytes[slot_idx * row_bytes..(slot_idx + 1) * row_bytes];
+                        match slot {
+                            PleTicketSlot::Hit(key) => {
+                                let &cache_slot = self.entries.get(&key).ok_or_else(|| {
+                                    PleError::InvalidState(
+                                        "cached PLE row disappeared before scatter".to_owned(),
+                                    )
+                                })?;
+                                self.slab.write_row_to_le_bytes(
+                                    cache_slot as usize,
+                                    ticket.width,
+                                    out_slice,
+                                );
+                            }
+                            PleTicketSlot::Miss(miss_idx) => {
+                                let p_slice = &packed[miss_idx * *packed_row_bytes
+                                    ..(miss_idx + 1) * *packed_row_bytes];
+                                let m_slice = &meta
+                                    [miss_idx * *meta_row_bytes..(miss_idx + 1) * *meta_row_bytes];
+                                dequant_raw_q4g64_to_le_bytes(
+                                    p_slice,
+                                    m_slice,
+                                    scale_dtype,
+                                    ticket.width,
+                                    out_slice,
+                                );
+                            }
+                        }
+                    }
+                    if self.max_rows > 0
+                        && self.allocated_gpu_slots() > 0
+                        && !ticket.miss_keys.is_empty()
+                    {
+                        let epoch = self.bump_round_epoch();
+                        let total = ticket.miss_keys.len();
+                        let keep = total.min(self.max_rows).min(self.allocated_gpu_slots());
+                        let skip = total - keep;
+                        let mut overflow_cursor = 0usize;
+                        for (m_idx, key) in ticket.miss_keys.into_iter().enumerate().skip(skip) {
+                            if self.slot_keys.len() >= self.allocated_gpu_slots()
+                                && self.slot_keys.len() < self.max_rows
+                            {
+                                break;
+                            }
+                            let p_slice =
+                                &packed[m_idx * *packed_row_bytes..(m_idx + 1) * *packed_row_bytes];
+                            let m_slice =
+                                &meta[m_idx * *meta_row_bytes..(m_idx + 1) * *meta_row_bytes];
+                            let _ = self.insert_cached_row_raw_q4g64(
+                                key,
+                                p_slice,
+                                m_slice,
+                                epoch,
+                                &mut overflow_cursor,
+                            );
+                        }
+                    }
+                }
+            }
+        } else {
+            for (slot_idx, slot) in ticket.slots.iter().copied().enumerate() {
+                let out_slice = &mut dst_bytes[slot_idx * row_bytes..(slot_idx + 1) * row_bytes];
+                if let PleTicketSlot::Hit(key) = slot {
                     let &cache_slot = self.entries.get(&key).ok_or_else(|| {
                         PleError::InvalidState(
                             "cached PLE row disappeared before scatter".to_owned(),
@@ -1409,20 +2339,6 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
                     self.slab
                         .write_row_to_le_bytes(cache_slot as usize, ticket.width, out_slice);
                 }
-                PleTicketSlot::Miss(miss_idx) => {
-                    let src_f32 = &fetched_rows[miss_idx];
-                    for (c, &val) in src_f32.iter().enumerate() {
-                        out_slice[c * 4..(c + 1) * 4].copy_from_slice(&val.to_le_bytes());
-                    }
-                }
-            }
-        }
-
-        if self.max_rows > 0 && !fetched_rows.is_empty() {
-            let keep = fetched_rows.len().min(self.max_rows);
-            let skip = fetched_rows.len() - keep;
-            for (key, row) in ticket.miss_keys.into_iter().zip(fetched_rows).skip(skip) {
-                self.insert_cached_row(key, &row);
             }
         }
         Ok(())
@@ -1444,13 +2360,54 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
         {
             return Err(err);
         }
-        if self.max_rows > 0 && !job.rows.is_empty() {
-            let total = job.rows.len();
-            let keep = total.min(self.max_rows);
-            let skip = total - keep;
-            for (key, m) in ticket.miss_keys.into_iter().zip(&job.rows).skip(skip) {
-                let g = m.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                self.insert_cached_row(key, &g);
+        if self.max_rows == 0 || ticket.miss_keys.is_empty() {
+            return Ok(());
+        }
+        let staging = job
+            .staging
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match &*staging {
+            PlePreadStaging::F32 { width, buf } => {
+                let total = ticket.miss_keys.len();
+                let keep = total.min(self.max_rows);
+                let skip = total - keep;
+                for (m_idx, key) in ticket.miss_keys.into_iter().enumerate().skip(skip) {
+                    let src = &buf[m_idx * *width..(m_idx + 1) * *width];
+                    self.insert_cached_row_f32(key, src);
+                }
+            }
+            PlePreadStaging::RawQ4G64 {
+                packed_row_bytes,
+                meta_row_bytes,
+                packed,
+                meta,
+            } => {
+                if self.allocated_gpu_slots() == 0 {
+                    return Ok(());
+                }
+                let epoch = self.bump_round_epoch();
+                let total = ticket.miss_keys.len();
+                let keep = total.min(self.max_rows).min(self.allocated_gpu_slots());
+                let skip = total - keep;
+                let mut overflow_cursor = 0usize;
+                for (m_idx, key) in ticket.miss_keys.into_iter().enumerate().skip(skip) {
+                    if self.slot_keys.len() >= self.allocated_gpu_slots()
+                        && self.slot_keys.len() < self.max_rows
+                    {
+                        break;
+                    }
+                    let p_slice =
+                        &packed[m_idx * *packed_row_bytes..(m_idx + 1) * *packed_row_bytes];
+                    let m_slice = &meta[m_idx * *meta_row_bytes..(m_idx + 1) * *meta_row_bytes];
+                    let _ = self.insert_cached_row_raw_q4g64(
+                        key,
+                        p_slice,
+                        m_slice,
+                        epoch,
+                        &mut overflow_cursor,
+                    );
+                }
             }
         }
         Ok(())
@@ -2605,5 +3562,278 @@ mod tests {
             .unwrap();
         assert_eq!(async_cache.source().reads.load(Ordering::Acquire), 2);
         assert_eq!(async_cache.hits(), 4);
+    }
+
+    #[derive(Debug, Clone)]
+    struct SyntheticQ4G64PleTable {
+        row_count: usize,
+        row_width: usize,
+        scale_dtype: RowCacheScaleDtype,
+        packed: Vec<u8>,
+        meta: Vec<u8>,
+    }
+
+    impl SyntheticQ4G64PleTable {
+        fn new(row_count: usize, row_width: usize, scale_dtype: RowCacheScaleDtype) -> Self {
+            assert!(row_width.is_multiple_of(64));
+            let p_row = RowCacheGatherQ4G64Shape::packed_bytes_per_row(row_width);
+            let m_row = RowCacheGatherQ4G64Shape::meta_bytes_per_row(row_width);
+            let groups = row_width / 64;
+            let mut packed = vec![0u8; row_count * p_row];
+            let mut meta = vec![0u8; row_count * m_row];
+            for r in 0..row_count {
+                for w in 0..(p_row / 4) {
+                    let word = ((r as u32).wrapping_mul(0x9E37_79B1))
+                        .wrapping_add((w as u32).wrapping_mul(0x1357_9BDF))
+                        ^ 0x5A5A_3C3C;
+                    let off = r * p_row + w * 4;
+                    packed[off..off + 4].copy_from_slice(&word.to_le_bytes());
+                }
+                for g in 0..groups {
+                    let sc = 0.03125f32 * (((r * groups + g) % 13 + 1) as f32);
+                    let bi = -0.25f32 + 0.0625f32 * (((r + g) % 9) as f32);
+                    let (sb, bb) = match scale_dtype {
+                        RowCacheScaleDtype::Bf16 => (f32_to_bf16_bits(sc), f32_to_bf16_bits(bi)),
+                        RowCacheScaleDtype::F16 => {
+                            (f32_to_f16_bits_test(sc), f32_to_f16_bits_test(bi))
+                        }
+                    };
+                    let m_off = r * m_row + g * 4;
+                    meta[m_off..m_off + 2].copy_from_slice(&sb.to_le_bytes());
+                    meta[m_off + 2..m_off + 4].copy_from_slice(&bb.to_le_bytes());
+                }
+            }
+            Self {
+                row_count,
+                row_width,
+                scale_dtype,
+                packed,
+                meta,
+            }
+        }
+    }
+
+    fn f32_to_f16_bits_test(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+        let mant = (bits >> 13) & 0x03FF;
+        if exp <= 0 {
+            sign
+        } else if exp >= 31 {
+            sign | 0x7C00
+        } else {
+            sign | ((exp as u16) << 10) | (mant as u16)
+        }
+    }
+
+    impl PleTableSource for SyntheticQ4G64PleTable {
+        fn row_width(&self) -> usize {
+            self.row_width
+        }
+
+        fn read_lookup_f32(&self, lookup: PleHeadLookup, dst: &mut [f32]) -> Result<(), PleError> {
+            let p_row = RowCacheGatherQ4G64Shape::packed_bytes_per_row(self.row_width);
+            let m_row = RowCacheGatherQ4G64Shape::meta_bytes_per_row(self.row_width);
+            let r = lookup.global_row % self.row_count;
+            dequant_raw_q4g64_to_f32(
+                &self.packed[r * p_row..(r + 1) * p_row],
+                &self.meta[r * m_row..(r + 1) * m_row],
+                self.scale_dtype,
+                dst,
+            );
+            Ok(())
+        }
+
+        fn uniform_q4g64_scale_dtype(&self) -> Option<RowCacheScaleDtype> {
+            Some(self.scale_dtype)
+        }
+
+        fn read_lookup_raw_q4g64(
+            &self,
+            lookup: PleHeadLookup,
+            dst_packed: &mut [u8],
+            dst_meta: &mut [u8],
+        ) -> Result<(), PleError> {
+            let p_row = RowCacheGatherQ4G64Shape::packed_bytes_per_row(self.row_width);
+            let m_row = RowCacheGatherQ4G64Shape::meta_bytes_per_row(self.row_width);
+            let r = lookup.global_row % self.row_count;
+            dst_packed.copy_from_slice(&self.packed[r * p_row..(r + 1) * p_row]);
+            dst_meta.copy_from_slice(&self.meta[r * m_row..(r + 1) * m_row]);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn ple_row_cache_float_fallback_and_zero_upfront_q4g64() {
+        let float_table = InMemoryPleTable::new(8, 128, vec![0.5f32; 8 * 128]).unwrap();
+        let float_cache = PleRowCache::new_raw_q4g64_or_bf16(float_table, 64);
+        assert!(
+            !float_cache.is_gpu_q4g64(),
+            "Float table must cleanly fall back to host BF16 slab"
+        );
+
+        let q4_table = SyntheticQ4G64PleTable::new(32, 128, RowCacheScaleDtype::Bf16);
+        let q4_cache = PleRowCache::new_raw_q4g64_or_bf16(q4_table, DEFAULT_PLE_CACHE_ROWS);
+        assert!(q4_cache.is_gpu_q4g64());
+        assert_eq!(
+            q4_cache.allocated_gpu_slots(),
+            0,
+            "0 B upfront before ensure_headroom"
+        );
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn ple_row_cache_gpu_q4g64_bf16_f16_overflow_and_epoch_pinning_parity() {
+        use metal::nn::{
+            encode_row_cache_gather_q4g64_f32, RowCacheGatherQ4G64Shape,
+            ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
+        };
+
+        let device = Device::open(&[ROW_CACHE_GATHER_Q4G64_F32_KERNEL]).expect("open Metal device");
+        let row_width = 128usize;
+
+        for &scale_dtype in &[RowCacheScaleDtype::Bf16, RowCacheScaleDtype::F16] {
+            for &max_rows in &[0usize, 4usize, 64usize] {
+                let table = SyntheticQ4G64PleTable::new(48, row_width, scale_dtype);
+                let mut cache = PleRowCache::new_raw_q4g64_or_bf16(table.clone(), max_rows);
+                let mut gpu_slab = PleGpuSlab::new(row_width, scale_dtype);
+                assert_eq!(gpu_slab.total_bytes(), 0);
+
+                // Round 1: 16 unique lookups (> max_rows for 0 and 4!).
+                let lookups: Vec<PleHeadLookup> = (0..16)
+                    .map(|i| PleHeadLookup {
+                        head_idx: i % 8,
+                        local_row: i + 10,
+                        global_row: i + 10,
+                    })
+                    .collect();
+                cache
+                    .ensure_headroom(&device, &mut gpu_slab, lookups.len())
+                    .unwrap();
+                assert!(gpu_slab.allocated_slots() >= lookups.len());
+
+                let slot_buf = device.buffer(lookups.len() * 4).unwrap();
+                let mut slot_view = HostBufferMutView::whole(&slot_buf);
+                cache
+                    .stage_lookups_into_gpu_slots(&lookups, &mut slot_view)
+                    .unwrap();
+
+                let out_buf = device.buffer(lookups.len() * row_width * 4).unwrap();
+                let shape = RowCacheGatherQ4G64Shape::new(
+                    lookups.len(),
+                    row_width,
+                    gpu_slab.allocated_slots(),
+                    scale_dtype,
+                )
+                .unwrap();
+                let enc = device.encode().unwrap();
+                encode_row_cache_gather_q4g64_f32(
+                    &enc,
+                    shape,
+                    &slot_buf,
+                    gpu_slab.packed().unwrap(),
+                    gpu_slab.meta().unwrap(),
+                    &out_buf,
+                )
+                .unwrap();
+                enc.finish().unwrap();
+
+                let got = out_buf.read_f32().unwrap();
+                for (idx, &lk) in lookups.iter().enumerate() {
+                    let mut expected = vec![0.0f32; row_width];
+                    table.read_lookup_f32(lk, &mut expected).unwrap();
+                    for c in 0..row_width {
+                        let diff = (got[idx * row_width + c] - expected[c]).abs();
+                        assert!(
+                            diff <= 1e-6,
+                            "dtype={scale_dtype:?} max_rows={max_rows} idx={idx} col={c}: got={} exp={}",
+                            got[idx * row_width + c],
+                            expected[c]
+                        );
+                    }
+                }
+
+                // Round 2: mix 2 hits from Round 1 with 6 brand-new misses under eviction pressure
+                // (proving active-round pinned hits are never overwritten before GPU gather!).
+                let round2 = vec![
+                    lookups[0],
+                    lookups[1],
+                    PleHeadLookup {
+                        head_idx: 0,
+                        local_row: 30,
+                        global_row: 30,
+                    },
+                    PleHeadLookup {
+                        head_idx: 1,
+                        local_row: 31,
+                        global_row: 31,
+                    },
+                    PleHeadLookup {
+                        head_idx: 2,
+                        local_row: 32,
+                        global_row: 32,
+                    },
+                    PleHeadLookup {
+                        head_idx: 3,
+                        local_row: 33,
+                        global_row: 33,
+                    },
+                    PleHeadLookup {
+                        head_idx: 4,
+                        local_row: 34,
+                        global_row: 34,
+                    },
+                    PleHeadLookup {
+                        head_idx: 5,
+                        local_row: 35,
+                        global_row: 35,
+                    },
+                ];
+                cache
+                    .ensure_headroom(&device, &mut gpu_slab, round2.len())
+                    .unwrap();
+                let slot_buf2 = device.buffer(round2.len() * 4).unwrap();
+                let mut slot_view2 = HostBufferMutView::whole(&slot_buf2);
+                cache
+                    .stage_lookups_into_gpu_slots(&round2, &mut slot_view2)
+                    .unwrap();
+                let out_buf2 = device.buffer(round2.len() * row_width * 4).unwrap();
+                let shape2 = RowCacheGatherQ4G64Shape::new(
+                    round2.len(),
+                    row_width,
+                    gpu_slab.allocated_slots(),
+                    scale_dtype,
+                )
+                .unwrap();
+                let enc2 = device.encode().unwrap();
+                encode_row_cache_gather_q4g64_f32(
+                    &enc2,
+                    shape2,
+                    &slot_buf2,
+                    gpu_slab.packed().unwrap(),
+                    gpu_slab.meta().unwrap(),
+                    &out_buf2,
+                )
+                .unwrap();
+                enc2.finish().unwrap();
+
+                let got2 = out_buf2.read_f32().unwrap();
+                for (idx, &lk) in round2.iter().enumerate() {
+                    let mut expected = vec![0.0f32; row_width];
+                    table.read_lookup_f32(lk, &mut expected).unwrap();
+                    for c in 0..row_width {
+                        let diff = (got2[idx * row_width + c] - expected[c]).abs();
+                        assert!(
+                            diff <= 1e-6,
+                            "round2 dtype={scale_dtype:?} max_rows={max_rows} idx={idx} col={c}: got={} exp={}",
+                            got2[idx * row_width + c],
+                            expected[c]
+                        );
+                    }
+                }
+            }
+        }
     }
 }

@@ -41,15 +41,15 @@ pub use model::{
     compute_chunk_prefix_ids, required_qwen4_kernels, GdnSnapshotEntry, PleSnapshotEntry,
     QsaKvChunk, QsaSnapshotEntry, Qwen4Checkpoint, Qwen4ChunkedSnapshot, Qwen4Model,
     Qwen4ModelError, Qwen4ResidentBytes, Qwen4RuntimeOptions, Qwen4Session, Qwen4SessionSnapshot,
-    Qwen4SpecLaneInput, Qwen4SpecTreeSpec, Qwen4VocabHead, Qwen4VocabularyParts, VisionInjection,
-    QWEN4_KV_CHUNK_TOKENS,
+    Qwen4Spec1SyncLane, Qwen4SpecLaneInput, Qwen4SpecTreeSpec, Qwen4VocabHead,
+    Qwen4VocabularyParts, VisionInjection, QWEN4_KV_CHUNK_TOKENS,
 };
 pub use ple::{
     build_layer_multipliers, encode_ple_residual_gpu, find_nth_prime_after, is_prime,
     ple_forward_cpu, ple_residual_forward_cpu, splitmix64, InMemoryPleTable, PleCpuWeights,
-    PleError, PleGpuScratch, PleGpuWeights, PleHashSpec, PleHeadLookup, PleRowCache, PleState,
-    PleStateSnapshot, PleTableSource, DEFAULT_PLE_CACHE_ROWS, LAYER_SEED_PRIME, PLE_GATE_EPS,
-    SPLITMIX_GAMMA, SPLITMIX_M1, SPLITMIX_M2,
+    PleError, PleGpuScratch, PleGpuSlab, PleGpuWeights, PleHashSpec, PleHeadLookup, PleRowCache,
+    PleState, PleStateSnapshot, PleTableSource, DEFAULT_PLE_CACHE_ROWS, LAYER_SEED_PRIME,
+    PLE_GATE_EPS, SPLITMIX_GAMMA, SPLITMIX_M1, SPLITMIX_M2,
 };
 pub use qsa::{
     apply_interleaved_mrope_cpu, dense_causal_gqa_cpu, encode_qsa_attention_direct_gpu,

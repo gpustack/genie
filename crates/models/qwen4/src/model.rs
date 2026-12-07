@@ -12,7 +12,7 @@
 use std::fmt;
 use std::mem::size_of;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use metal::kv_pool::KvFormat;
 use metal::metallib::{MOE_GROUPED_KERNEL_FUNCTIONS, MOE_SPLIT_GROUPED_KERNELS};
@@ -22,14 +22,17 @@ use metal::nn::gated_hc::{
     encode_gdn_decode_prep_f32, encode_gdn_deferred_prep_bf16_batched8,
     encode_gdn_deferred_prep_tree_bf16, encode_gdn_norm_sigmoid_f32,
     encode_gdn_step_batched8_r1_f32, encode_gdn_step_deferred_batched8, encode_grouped_rmsnorm,
-    encode_hc_inject_scale_add, encode_qsa_compact_tree_kv,
+    encode_hc_inject_scale_add, encode_ngram_hash_splitmix64_u32, encode_qsa_compact_tree_kv,
     encode_qsa_decode_prep_bf16_batched4_f32, encode_qsa_multirow_prep_bf16_batched4_f32,
-    encode_qsa_multirow_prep_int8_batched4_f32, encode_scalar_sigmoid_gate_add,
-    gdn_deferred_slab_bytes, GdnDecodePrepShape, GdnDeferredLaneArg, GroupedRmsNormShape,
-    HcGatedMixShape, QsaDecodePrepShape, QsaMultirowLaneArg, BF16_ROUTER_SHARED_GATE_F16X_KERNEL,
-    GDN_DEFERRED_PREP_BF16_BATCHED8_KERNEL, GDN_DEFERRED_PREP_TREE_BF16_KERNEL,
-    GDN_STEP_DEFERRED_BATCHED8_KERNEL, MAX_GDN_BATCHED_DECODE_LANES, MAX_QSA_BATCHED_DECODE_LANES,
+    encode_qsa_multirow_prep_int8_batched4_f32, encode_row_cache_gather_q4g64_f32,
+    encode_scalar_sigmoid_gate_add, gdn_deferred_slab_bytes, GdnDecodePrepShape,
+    GdnDeferredLaneArg, GroupedRmsNormShape, HcGatedMixShape, NgramHashLaneDesc, NgramHashShape,
+    QsaDecodePrepShape, QsaMultirowLaneArg, RowCacheGatherQ4G64Shape,
+    BF16_ROUTER_SHARED_GATE_F16X_KERNEL, GDN_DEFERRED_PREP_BF16_BATCHED8_KERNEL,
+    GDN_DEFERRED_PREP_TREE_BF16_KERNEL, GDN_STEP_DEFERRED_BATCHED8_KERNEL,
+    MAX_GDN_BATCHED_DECODE_LANES, MAX_QSA_BATCHED_DECODE_LANES, NGRAM_HASH_SPLITMIX64_U32_KERNEL,
     QSA_MULTIROW_PREP_BF16_BATCHED4_KERNEL, QSA_MULTIROW_PREP_INT8_BATCHED4_KERNEL,
+    ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
 };
 use metal::nn::linear_dispatch::{required_moe_kernels, MoeWeightFormat};
 use metal::nn::loop_ops::{
@@ -71,13 +74,14 @@ use metal::nn::{
     encode_swiglu_concat_bf16_to_i8_g64, gdn_wy_workspace_bytes, required_embed_kernels,
     required_linear_kernels, supports_gdn_wy_tensor_prefill, w4a8_codes_bytes, w4a8_scales_bytes,
     ActivationFormat, Buffer, Device, EmbedWeight, EmbedWeightFormat, Encoder, GdnDeferredShape,
-    GdnStepShape, GdnTreeDeferredShape, GpuError, HardwareTier, LinearParams, LinearScratch,
-    LinearWeight, MropeError, MropeShape, MxuEpilogue, MxuQ4Weight, MxuSchedule, WeightFormat,
-    CONV1D_SILU_DEFERRED_KERNEL, CONV1D_SILU_TREE_DEFERRED_KERNEL, GDN_COMPACT_TREE_PENDING_KERNEL,
-    GDN_GATHER_ROWS_F32_KERNEL, GDN_STEP_DEFERRED_KERNEL, GDN_STEP_TREE_DEFERRED_KERNEL,
-    GDN_STEP_TREE_DEFERRED_W16_KERNEL, GDN_STEP_TREE_WY_DEFERRED_W16_KERNEL, GDN_WY_KERNELS,
-    MROPE_THETA, MUL_SIGMOID_TO_I8_G64_KERNEL, MXU_OUT_BLOCK, Q4_DECODE_G64_KERNELS,
-    Q8_MULTI_PROJ_KERNELS, QUANT_TENSOR_KERNELS,
+    GdnStepShape, GdnTreeDeferredShape, GpuError, HardwareTier, HostBufferMutView, HostBufferView,
+    HostStepError, HostStepRunner, LinearParams, LinearScratch, LinearWeight, MropeError,
+    MropeShape, MxuEpilogue, MxuQ4Weight, MxuSchedule, WeightFormat, CONV1D_SILU_DEFERRED_KERNEL,
+    CONV1D_SILU_TREE_DEFERRED_KERNEL, GDN_COMPACT_TREE_PENDING_KERNEL, GDN_GATHER_ROWS_F32_KERNEL,
+    GDN_STEP_DEFERRED_KERNEL, GDN_STEP_TREE_DEFERRED_KERNEL, GDN_STEP_TREE_DEFERRED_W16_KERNEL,
+    GDN_STEP_TREE_WY_DEFERRED_W16_KERNEL, GDN_WY_KERNELS, MROPE_THETA,
+    MUL_SIGMOID_TO_I8_G64_KERNEL, MXU_OUT_BLOCK, Q4_DECODE_G64_KERNELS, Q8_MULTI_PROJ_KERNELS,
+    QUANT_TENSOR_KERNELS,
 };
 
 use crate::config::{
@@ -90,8 +94,9 @@ use crate::hc::{
     repack_linear_to_mxu_in_place, required_hc_kernels, HcError, HcGpuScratch, HcGpuWeights,
 };
 use crate::ple::{
-    encode_ple_residual_gpu, encode_ple_residual_tree_gpu, PleError, PleGpuScratch, PleGpuWeights,
-    PleHashSpec, PleHeadLookup, PlePrefetchTicket, PleRowCache, PleState, DEFAULT_PLE_CACHE_ROWS,
+    encode_ple_residual_gpu, encode_ple_residual_tree_gpu, PleError, PleGpuScratch, PleGpuSlab,
+    PleGpuWeights, PleHashSpec, PleHeadLookup, PlePrefetchTicket, PleRowCache, PleState,
+    DEFAULT_PLE_CACHE_ROWS,
 };
 use crate::qsa::{
     encode_qsa_attention_direct_gpu, encode_qsa_attention_tree_direct_gpu,
@@ -226,6 +231,12 @@ impl From<GpuError> for Qwen4ModelError {
     }
 }
 
+impl From<HostStepError> for Qwen4ModelError {
+    fn from(err: HostStepError) -> Self {
+        Self::Gpu(GpuError::from(err))
+    }
+}
+
 impl From<MropeError> for Qwen4ModelError {
     fn from(err: MropeError) -> Self {
         Self::Mrope(err)
@@ -240,6 +251,7 @@ pub struct Qwen4RuntimeOptions {
     pub activation_format: ActivationFormat,
     pub ple_cache_rows: usize,
     pub load_vision: bool,
+    pub disable_async_schedule: bool,
     pub extra_kernels: &'static [&'static str],
 }
 
@@ -250,6 +262,7 @@ impl Default for Qwen4RuntimeOptions {
             activation_format: ActivationFormat::Bf16,
             ple_cache_rows: DEFAULT_PLE_CACHE_ROWS,
             load_vision: true,
+            disable_async_schedule: false,
             extra_kernels: &[],
         }
     }
@@ -273,6 +286,11 @@ impl Qwen4RuntimeOptions {
 
     pub const fn with_load_vision(mut self, load_vision: bool) -> Self {
         self.load_vision = load_vision;
+        self
+    }
+
+    pub const fn with_disable_async_schedule(mut self, disable_async_schedule: bool) -> Self {
+        self.disable_async_schedule = disable_async_schedule;
         self
     }
 
@@ -318,6 +336,17 @@ pub struct Qwen4SpecLaneInput<'a> {
     pub token_ids: &'a [u32],
     pub positions: Option<&'a [[i32; 3]]>,
     pub tree: Option<Qwen4SpecTreeSpec<'a>>,
+}
+
+/// Per-lane input for [`Qwen4Model::forward_speculative_lanes_1sync_with`] where
+/// verify token IDs are produced directly on GPU (e.g. by `draft_select_tree_gpu`)
+/// and read without a host readback before target verification.
+pub struct Qwen4Spec1SyncLane<'a> {
+    pub session: &'a mut Qwen4Session,
+    /// Pre-budgeted verification width `W_i` (`1..=16`) for this lane.
+    pub width: usize,
+    /// Element offset of this lane's tokens inside `gpu_tokens_u32` (e.g. `lane_idx * 16`).
+    pub token_offset: usize,
 }
 
 /// Resident memory breakdown for [`Qwen4Model`].
@@ -421,6 +450,8 @@ pub fn required_qwen4_kernels(
         GDN_STEP_TREE_WY_DEFERRED_W16_KERNEL,
         GDN_COMPACT_TREE_PENDING_KERNEL,
         GDN_GATHER_ROWS_F32_KERNEL,
+        NGRAM_HASH_SPLITMIX64_U32_KERNEL,
+        ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
     ] {
         push_unique(k);
     }
@@ -462,7 +493,8 @@ pub fn required_qwen4_kernels(
 struct LayerPleGpu {
     hash_spec: PleHashSpec,
     weights: PleGpuWeights,
-    row_cache: PleRowCache<PleMmapTable>,
+    row_cache: Arc<Mutex<PleRowCache<PleMmapTable>>>,
+    gpu_slab: Option<PleGpuSlab>,
 }
 
 struct GdnGpuWeights {
@@ -634,6 +666,8 @@ struct Qwen4GpuScratch {
     hc_scratch: HcGpuScratch,
     ple_scratch: Option<PleGpuScratch>,
     ple_emb_slots: Vec<Option<Buffer>>,
+    ple_hashed_rows_buf: Vec<Option<Buffer>>,
+    ple_slot_ids_buf: Vec<Option<Buffer>>,
     ple_host_bytes: Vec<u8>,
 
     // Shared linear staging
@@ -762,12 +796,21 @@ impl Qwen4GpuScratch {
             )?)
         };
         let ple_slot_bytes = (max_tokens * cfg.ple_embed_dim * size_of::<f32>()).max(64);
+        let ple_ngram_heads = cfg.ngram_heads().max(1);
+        let ple_hash_bytes = (max_tokens * ple_ngram_heads * 2 * size_of::<u32>()).max(64);
+        let ple_ids_bytes = (max_tokens * ple_ngram_heads * size_of::<u32>()).max(64);
         let mut ple_emb_slots = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut ple_hashed_rows_buf = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut ple_slot_ids_buf = Vec::with_capacity(cfg.num_hidden_layers);
         for layer_idx in 0..cfg.num_hidden_layers {
             if cfg.is_ple_layer(layer_idx) {
                 ple_emb_slots.push(Some(device.buffer(ple_slot_bytes)?));
+                ple_hashed_rows_buf.push(Some(device.buffer(ple_hash_bytes)?));
+                ple_slot_ids_buf.push(Some(device.buffer(ple_ids_bytes)?));
             } else {
                 ple_emb_slots.push(None);
+                ple_hashed_rows_buf.push(None);
+                ple_slot_ids_buf.push(None);
             }
         }
         let ple_host_bytes = if cfg.ple_layer_ids.is_empty() {
@@ -846,6 +889,8 @@ impl Qwen4GpuScratch {
             hc_scratch: HcGpuScratch::new(device, max_tokens, hc_count, h, cfg.hc_lowrank)?,
             ple_scratch,
             ple_emb_slots,
+            ple_hashed_rows_buf,
+            ple_slot_ids_buf,
             ple_host_bytes,
             linear_activation: device.buffer(padded_rows * padded_k * size_of::<u16>())?,
             linear_row_sums: device.buffer(row_sums_bytes)?,
@@ -996,6 +1041,12 @@ impl Qwen4GpuScratch {
             }
         }
         for slot in self.ple_emb_slots.iter().flatten() {
+            total = total.saturating_add(slot.len() as u64);
+        }
+        for slot in self.ple_hashed_rows_buf.iter().flatten() {
+            total = total.saturating_add(slot.len() as u64);
+        }
+        for slot in self.ple_slot_ids_buf.iter().flatten() {
             total = total.saturating_add(slot.len() as u64);
         }
         if let Some(b) = &self.w4a8_codes {
@@ -2759,6 +2810,7 @@ pub struct Qwen4Model {
     vision: Option<Qwen4VisionTower>,
     scratch: Qwen4GpuScratch,
     external_capture: Option<Qwen4ExternalCapture>,
+    host_step_runner: HostStepRunner,
 }
 
 impl fmt::Debug for Qwen4Model {
@@ -2986,6 +3038,9 @@ impl Qwen4Model {
             enable_w4a8,
         )?;
 
+        let host_step_runner =
+            HostStepRunner::new_with_enabled(&device, !options.disable_async_schedule)?;
+
         Ok(Self {
             device,
             config,
@@ -3001,6 +3056,7 @@ impl Qwen4Model {
             vision,
             scratch,
             external_capture: None,
+            host_step_runner,
         })
     }
 
@@ -3034,6 +3090,39 @@ impl Qwen4Model {
 
     pub fn vision(&self) -> Option<&Qwen4VisionTower> {
         self.vision.as_ref()
+    }
+
+    /// Whether the persistent mid-graph [`HostStepRunner`] worker thread is active.
+    pub const fn host_step_enabled(&self) -> bool {
+        self.host_step_runner.is_enabled()
+    }
+
+    /// Whether this model can run the `1-sync` speculative pipeline with GPU raw
+    /// `Q4G64` PLE row-cache gather (or has no PLE layers).
+    pub fn can_use_1sync_ple_gpu_gather(&self) -> bool {
+        if !self.host_step_runner.is_enabled() {
+            return false;
+        }
+        self.layers
+            .iter()
+            .filter_map(|l| l.ple.as_ref())
+            .all(|p| p.gpu_slab.is_some())
+    }
+
+    fn ensure_ple_headroom(&mut self, max_tokens: usize) -> Result<(), Qwen4ModelError> {
+        for layer in &mut self.layers {
+            if let Some(ple_gpu) = layer.ple.as_mut() {
+                if let Some(gpu_slab) = ple_gpu.gpu_slab.as_mut() {
+                    let max_new = max_tokens * ple_gpu.hash_spec.ngram_heads;
+                    let mut cache = ple_gpu
+                        .row_cache
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    cache.ensure_headroom(&self.device, gpu_slab, max_new)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Borrow target embedding + `lm_head` GPU descriptors for speculative drafters.
@@ -3477,10 +3566,18 @@ impl Qwen4Model {
                         .hash_tokens(lane.token_ids, &mut ple_state.token_context)?;
                     all_lookups.extend_from_slice(&lane_lookups);
                 }
-                let ticket =
-                    ple_gpu
+                if let Some(gpu_slab) = ple_gpu.gpu_slab.as_mut() {
+                    let mut cache = ple_gpu
                         .row_cache
-                        .prefetch_embeddings(total_rows, ngram_heads, &all_lookups)?;
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    cache.ensure_headroom(&self.device, gpu_slab, total_rows * ngram_heads)?;
+                }
+                let ticket = ple_gpu
+                    .row_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .prefetch_embeddings(total_rows, ngram_heads, &all_lookups)?;
                 ple_tickets.push(Some(ticket));
             } else {
                 ple_tickets.push(None);
@@ -3997,6 +4094,619 @@ impl Qwen4Model {
         for (spec, sess) in lane_specs.iter().zip(sess_refs) {
             sess.spec_inflight_rows = spec.rows;
         }
+        Ok(())
+    }
+
+    /// Execute a fused `1-sync` speculative round across `lanes`:
+    ///
+    /// 1. `pre_verify_encode` encodes drafting + GPU token selection into `gpu_tokens_u32`,
+    /// 2. `ngram_hash_splitmix64_u32` hashes all PLE layers on GPU and compacts per-lane
+    ///    tokens into contiguous `tokens_u32`,
+    /// 3. `HostStepRunner` stages PLE cache slot indices (and raw `Q4G64` misses) via
+    ///    `HostStepMode::Beside` overlapped with `embed_q4` + Layer 0 (or `HostStepMode::Inline`
+    ///    if Layer 0 is itself a PLE layer),
+    /// 4. `row_cache_gather_q4g64_f32` dequantizes exact `FP32` PLE rows on GPU,
+    /// 5. Remaining decoder layers, `lm_head`, and `tail` execute inside the same submission,
+    ///    ending in a single host `waitUntilCompleted` sync and `HostStepTicket::finish` check.
+    ///
+    /// Callers MUST finalize each lane with [`Self::finish_speculative_lane_with_tokens`]
+    /// so `ple_state.token_context` advances unconditionally on both partial and full
+    /// acceptance.
+    pub fn forward_speculative_lanes_1sync_with<P, T>(
+        &mut self,
+        lanes: &mut [Qwen4Spec1SyncLane<'_>],
+        gpu_tokens_u32: &Buffer,
+        pre_verify_encode: P,
+        tail: T,
+    ) -> Result<(), Qwen4ModelError>
+    where
+        P: FnOnce(&Self, &Encoder<'_>) -> Result<(), GpuError>,
+        T: FnOnce(&Encoder<'_>, &Buffer) -> Result<(), GpuError>,
+    {
+        if lanes.is_empty() {
+            return Err(Qwen4ModelError::InvalidShape {
+                context: "Qwen4Model::forward_speculative_lanes_1sync_with",
+                detail: "lanes must be non-empty".to_owned(),
+            });
+        }
+        if !self.can_use_1sync_ple_gpu_gather() {
+            return Err(Qwen4ModelError::InvalidSession(
+                "1-sync speculative forward requires enabled HostStepRunner and uniform Q4G64 PLE tables"
+                    .to_owned(),
+            ));
+        }
+
+        let mut total_rows = 0usize;
+        let mut max_new_len = 1usize;
+        for (l_idx, lane) in lanes.iter().enumerate() {
+            let w = lane.width;
+            if w == 0 {
+                return Err(Qwen4ModelError::InvalidShape {
+                    context: "Qwen4Model::forward_speculative_lanes_1sync_with",
+                    detail: format!("lane {l_idx} width must be non-zero"),
+                });
+            }
+            if lane.session.spec_inflight_rows > 0 {
+                return Err(Qwen4ModelError::InvalidSession(format!(
+                    "lane {l_idx} already has {} unfinalized speculative rows",
+                    lane.session.spec_inflight_rows
+                )));
+            }
+            if lane.session.seq_len + w > lane.session.max_context {
+                return Err(Qwen4ModelError::InvalidSession(format!(
+                    "lane {l_idx} seq_len {} + {w} exceeds max_context {}",
+                    lane.session.seq_len, lane.session.max_context
+                )));
+            }
+            if lane.session.kv_format != self.options.kv_format {
+                return Err(Qwen4ModelError::InvalidSession(format!(
+                    "lane {l_idx} kv_format {} != model kv_format {}",
+                    lane.session.kv_format.as_str(),
+                    self.options.kv_format.as_str()
+                )));
+            }
+            let tok_end_bytes = (lane.token_offset + w) * size_of::<u32>();
+            if gpu_tokens_u32.len() < tok_end_bytes {
+                return Err(Qwen4ModelError::InvalidShape {
+                    context: "Qwen4Model::forward_speculative_lanes_1sync_with",
+                    detail: format!(
+                        "gpu_tokens_u32 holds {} bytes, need {tok_end_bytes}",
+                        gpu_tokens_u32.len()
+                    ),
+                });
+            }
+            total_rows += w;
+            max_new_len = max_new_len.max(lane.session.seq_len + w);
+        }
+
+        // Main-thread pre-growth strictly before CB0/CB1 binds ANY GPU buffers.
+        self.ensure_scratch(total_rows, max_new_len, total_rows)?;
+        self.ensure_ple_headroom(total_rows)?;
+        for lane in lanes.iter_mut() {
+            lane.session
+                .ensure_capacity(lane.session.seq_len + lane.width)?;
+            self.ensure_session_spec_buffers(lane.session, lane.width)?;
+        }
+
+        let mut lane_specs = Vec::with_capacity(lanes.len());
+        let mut lane_token_offsets = Vec::with_capacity(lanes.len());
+        let mut row_offset = 0usize;
+        for (l_idx, lane) in lanes.iter_mut().enumerate() {
+            let w = lane.width;
+            let old_len = lane.session.seq_len;
+            lane.session.invalidate_resident_chunks_from(old_len);
+            let new_len = old_len + w;
+            let step_positions: Vec<[i32; 3]> = (0..w)
+                .map(|t| {
+                    let p = (old_len + t) as i32;
+                    [p, p, p]
+                })
+                .collect();
+            lane.session
+                .positions_buf
+                .write_range(old_len * 12, &positions_to_le_bytes(&step_positions))?;
+            let old_blocks = old_len / lane.session.compress_ratio;
+            let new_blocks = new_len / lane.session.compress_ratio;
+            if new_blocks > old_blocks {
+                let mut blk_pos = Vec::with_capacity(new_blocks - old_blocks);
+                for b in old_blocks..new_blocks {
+                    let start_tok = b * lane.session.compress_ratio;
+                    let p = if start_tok < old_len {
+                        lane.session.positions[start_tok]
+                    } else {
+                        step_positions[start_tok - old_len]
+                    };
+                    blk_pos.push(p);
+                }
+                lane.session
+                    .block_positions_buf
+                    .write_range(old_blocks * 12, &positions_to_le_bytes(&blk_pos))?;
+            }
+            let step_pos = if w == 1 {
+                Some(step_positions[0])
+            } else {
+                None
+            };
+            lane.session.spec_step_positions = step_positions;
+            lane_token_offsets.push(lane.token_offset);
+            lane_specs.push(LaneRunSpec {
+                lane_idx: l_idx,
+                row_offset,
+                rows: w,
+                old_seq_len: old_len,
+                step_pos,
+                tree_anc_masks: None,
+            });
+            row_offset += w;
+        }
+
+        // Snapshot each PLE layer's `saved_token_context` and assemble GPU hash descriptors.
+        let mut ple_layer_indices: Vec<usize> = Vec::new();
+        let mut ple_hash_shapes: Vec<(usize, NgramHashShape, Vec<NgramHashLaneDesc>)> = Vec::new();
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            let Some(ple_gpu) = layer.ple.as_ref() else {
+                continue;
+            };
+            let pack_tokens = ple_layer_indices.is_empty();
+            ple_layer_indices.push(layer_idx);
+            let mut descs = Vec::with_capacity(lanes.len());
+            for (l_idx, lane) in lanes.iter_mut().enumerate() {
+                let ple_state = lane.session.ple_states[layer_idx].as_mut().ok_or_else(|| {
+                    Qwen4ModelError::InvalidSession(format!(
+                        "missing PLE state at layer {layer_idx}"
+                    ))
+                })?;
+                let backup = ple_state.spec_backup.as_mut().ok_or_else(|| {
+                    Qwen4ModelError::InvalidSession(format!(
+                        "missing PLE speculative backup at layer {layer_idx}"
+                    ))
+                })?;
+                backup
+                    .saved_token_context
+                    .copy_from_slice(&ple_state.token_context);
+                backup.step_tokens.clear();
+                descs.push(NgramHashLaneDesc::new(
+                    lane_token_offsets[l_idx],
+                    lane_specs[l_idx].row_offset,
+                    lane_specs[l_idx].rows,
+                    &ple_state.token_context,
+                )?);
+            }
+            let shape = NgramHashShape {
+                ngram_size: ple_gpu.hash_spec.ngram_size,
+                heads_per_ngram: ple_gpu.hash_spec.heads_per_ngram,
+                ngram_heads: ple_gpu.hash_spec.ngram_heads,
+                eos_token_id: ple_gpu.hash_spec.eos_token_id,
+                layer_multipliers: ple_gpu.hash_spec.layer_multipliers.clone(),
+                head_vocab_sizes: ple_gpu.hash_spec.head_vocab_sizes.clone(),
+                head_offsets: ple_gpu.hash_spec.head_offsets.clone(),
+                use_tree_parents: false,
+                pack_tokens,
+            };
+            ple_hash_shapes.push((layer_idx, shape, descs));
+        }
+
+        let mut sess_refs: Vec<&mut Qwen4Session> =
+            lanes.iter_mut().map(|l| &mut *l.session).collect();
+
+        let device = Arc::clone(&self.device);
+        let h = self.config.text.hidden_size;
+        let hc_count = self.config.text.hc_count;
+        let vocab_size = self.config.text.vocab_size;
+        let rms_norm_eps = self.config.text.rms_norm_eps;
+        let num_layers = self.layers.len();
+        let prefer_w4a8 = self.options.activation_format.uses_w4a8_prefill();
+        let use_hc_f16 = total_rows > 1;
+
+        let encoder = device.encode()?;
+        // Phase 0 (CB0): Draft + GPU select/sample + pending compactions/rewinds + GPU n-gram hash.
+        pre_verify_encode(self, &encoder)?;
+        self.encode_pending_tree_compactions(&encoder, &mut sess_refs)?;
+        self.encode_pending_ple_rewinds(&encoder, &mut sess_refs)?;
+
+        if ple_hash_shapes.is_empty() {
+            for (l_idx, spec) in lane_specs.iter().enumerate() {
+                let src_v = device.buffer_view(
+                    gpu_tokens_u32,
+                    lane_token_offsets[l_idx] * size_of::<u32>(),
+                    spec.rows * size_of::<u32>(),
+                )?;
+                let dst_v = device.buffer_view(
+                    &self.scratch.tokens_u32,
+                    spec.row_offset * size_of::<u32>(),
+                    spec.rows * size_of::<u32>(),
+                )?;
+                encode_copy_f32(&encoder, &src_v, &dst_v, spec.rows)?;
+            }
+        } else {
+            for (layer_idx, shape, descs) in &ple_hash_shapes {
+                let out_rows_buf = self.scratch.ple_hashed_rows_buf[*layer_idx]
+                    .as_ref()
+                    .ok_or_else(|| {
+                        Qwen4ModelError::InvalidSession(format!(
+                            "missing ple_hashed_rows_buf at layer {layer_idx}"
+                        ))
+                    })?;
+                encode_ngram_hash_splitmix64_u32(
+                    &encoder,
+                    shape,
+                    descs,
+                    gpu_tokens_u32,
+                    None,
+                    out_rows_buf,
+                    shape.pack_tokens.then_some(&self.scratch.tokens_u32),
+                )?;
+            }
+        }
+
+        let mut hyper_in_b = false;
+        let mut normed_ready = false;
+        let mut norm_f16_ready = false;
+        let mut dense_qsa_topk_ready = false;
+        let mut host_step_ticket = None;
+        let mut start_layer = 0usize;
+
+        let encode_embed_and_expand = |enc: &Encoder<'_>,
+                                       normed: &mut bool,
+                                       norm_f16: &mut bool|
+         -> Result<(), Qwen4ModelError> {
+            encode_embed_gather(
+                enc,
+                total_rows,
+                vocab_size,
+                h,
+                gpu_linear_as_embed(&self.embed_tokens),
+                &self.scratch.tokens_u32,
+                &self.scratch.embed_out,
+            )?;
+            if !self.layers.is_empty() && self.layers[0].ple.is_none() {
+                let hc_norm_f16_dst = if use_hc_f16 {
+                    Some((
+                        &self.scratch.hc_scratch.linear_activation,
+                        &self.scratch.hc_scratch.linear_row_sums,
+                    ))
+                } else {
+                    None
+                };
+                *norm_f16 = encode_hc_inject_and_rmsnorm(
+                    enc,
+                    total_rows,
+                    hc_count,
+                    h,
+                    rms_norm_eps,
+                    &self.scratch.hc_zeros,
+                    &self.scratch.embed_out,
+                    &self.scratch.hc_ones,
+                    &self.layers[0].attn_hc.hc_norm_one_centered,
+                    &self.scratch.hyper_a,
+                    &self.scratch.hc_scratch.normed,
+                    hc_norm_f16_dst,
+                )?;
+                *normed = true;
+            } else {
+                let expand_shape = HcGatedMixShape::new(total_rows, hc_count, h)?;
+                encode_hc_inject_scale_add(
+                    enc,
+                    expand_shape,
+                    &self.scratch.hc_zeros,
+                    &self.scratch.embed_out,
+                    &self.scratch.hc_ones,
+                    &self.scratch.hyper_a,
+                )?;
+                *normed = false;
+                *norm_f16 = false;
+            }
+            Ok(())
+        };
+
+        if !ple_layer_indices.is_empty() {
+            // Prepare Send+Sync HostStep staging tasks covering ALL PLE layers in one round.
+            let mut stage_tasks = Vec::with_capacity(ple_layer_indices.len());
+            for &layer_idx in &ple_layer_indices {
+                let ple_gpu = self.layers[layer_idx]
+                    .ple
+                    .as_ref()
+                    .expect("checked PLE layer");
+                let ngram_heads = ple_gpu.hash_spec.ngram_heads;
+                let num_lookups = total_rows * ngram_heads;
+                let hashed_buf = self.scratch.ple_hashed_rows_buf[layer_idx]
+                    .as_ref()
+                    .expect("checked ple_hashed_rows_buf");
+                let slots_buf = self.scratch.ple_slot_ids_buf[layer_idx]
+                    .as_ref()
+                    .ok_or_else(|| {
+                        Qwen4ModelError::InvalidSession(format!(
+                            "missing ple_slot_ids_buf at layer {layer_idx}"
+                        ))
+                    })?;
+                let hashed_view = HostBufferView::from_buffer(hashed_buf, 0, num_lookups * 8)?;
+                let slots_view = HostBufferMutView::from_buffer(slots_buf, 0, num_lookups * 4)?;
+                stage_tasks.push((
+                    Arc::clone(&ple_gpu.row_cache),
+                    hashed_view,
+                    num_lookups,
+                    ngram_heads,
+                    slots_view,
+                ));
+            }
+
+            let host_fn = move || -> Result<(), String> {
+                for (cache_arc, hashed_view, num_lookups, ngram_heads, mut slots_view) in
+                    stage_tasks
+                {
+                    let mut cache = cache_arc
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    cache
+                        .stage_hashed_rows_into_gpu_slots(
+                            &hashed_view,
+                            num_lookups,
+                            ngram_heads,
+                            &mut slots_view,
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            };
+
+            let layer0_has_ple = !self.layers.is_empty() && self.layers[0].ple.is_some();
+            if layer0_has_ple || num_layers == 0 {
+                // Layer 0 itself needs PLE embeddings -> HostStepMode::Inline before Layer 0.
+                let ticket = encoder.host_step_inline(&self.host_step_runner, host_fn)?;
+                host_step_ticket = Some(ticket);
+                encode_embed_and_expand(&encoder, &mut normed_ready, &mut norm_f16_ready)?;
+            } else {
+                // Standard Qwen4 layout (`ple_layer_ids = [1]`): HostStepMode::Beside
+                // overlaps PLE slot staging + cold NVMe pread with `embed_q4` + Layer 0!
+                let ((), ticket) = encoder.host_step_beside(
+                    &self.host_step_runner,
+                    host_fn,
+                    |enc| -> Result<(), Qwen4ModelError> {
+                        encode_embed_and_expand(enc, &mut normed_ready, &mut norm_f16_ready)?;
+                        self.encode_decoder_layer_body(
+                            enc,
+                            0,
+                            &sess_refs,
+                            &lane_specs,
+                            total_rows,
+                            prefer_w4a8,
+                            use_hc_f16,
+                            false,
+                            true,
+                            &mut hyper_in_b,
+                            &mut normed_ready,
+                            &mut norm_f16_ready,
+                            &mut dense_qsa_topk_ready,
+                        )?;
+                        Ok(())
+                    },
+                )?;
+                host_step_ticket = Some(ticket);
+                start_layer = 1;
+            }
+        } else {
+            encode_embed_and_expand(&encoder, &mut normed_ready, &mut norm_f16_ready)?;
+        }
+
+        // Remaining decoder layers (with GPU raw Q4G64 gather at every PLE layer).
+        for layer_idx in start_layer..num_layers {
+            if let Some(ple_gpu) = self.layers[layer_idx].ple.as_ref() {
+                let gpu_slab = ple_gpu.gpu_slab.as_ref().ok_or_else(|| {
+                    Qwen4ModelError::InvalidSession(format!(
+                        "missing PleGpuSlab at layer {layer_idx}"
+                    ))
+                })?;
+                let slot_ids_buf = self.scratch.ple_slot_ids_buf[layer_idx]
+                    .as_ref()
+                    .ok_or_else(|| {
+                        Qwen4ModelError::InvalidSession(format!(
+                            "missing ple_slot_ids_buf at layer {layer_idx}"
+                        ))
+                    })?;
+                let ple_emb_buf =
+                    self.scratch.ple_emb_slots[layer_idx]
+                        .as_ref()
+                        .ok_or_else(|| {
+                            Qwen4ModelError::InvalidSession(format!(
+                                "missing ple_emb_slots at layer {layer_idx}"
+                            ))
+                        })?;
+                let gather_shape = RowCacheGatherQ4G64Shape::new(
+                    total_rows * ple_gpu.hash_spec.ngram_heads,
+                    ple_gpu.hash_spec.ple_head_dim,
+                    gpu_slab.allocated_slots(),
+                    gpu_slab.scale_dtype(),
+                )?;
+                encode_row_cache_gather_q4g64_f32(
+                    &encoder,
+                    gather_shape,
+                    slot_ids_buf,
+                    gpu_slab.packed().ok_or_else(|| {
+                        Qwen4ModelError::InvalidSession("unallocated PleGpuSlab packed".to_owned())
+                    })?,
+                    gpu_slab.meta().ok_or_else(|| {
+                        Qwen4ModelError::InvalidSession("unallocated PleGpuSlab meta".to_owned())
+                    })?,
+                    ple_emb_buf,
+                )?;
+                self.encode_ple_residual_for_lanes(
+                    &encoder,
+                    layer_idx,
+                    ple_gpu,
+                    &sess_refs,
+                    &lane_specs,
+                    true,
+                    &mut hyper_in_b,
+                    &mut normed_ready,
+                    &mut norm_f16_ready,
+                )?;
+            }
+
+            self.encode_decoder_layer_body(
+                &encoder,
+                layer_idx,
+                &sess_refs,
+                &lane_specs,
+                total_rows,
+                prefer_w4a8,
+                use_hc_f16,
+                false,
+                true,
+                &mut hyper_in_b,
+                &mut normed_ready,
+                &mut norm_f16_ready,
+                &mut dense_qsa_topk_ready,
+            )?;
+
+            if (total_rows < 32 && (layer_idx == 3 || layer_idx == 18))
+                || (total_rows >= 32
+                    && (layer_idx + 1).is_multiple_of(10)
+                    && layer_idx + 1 < num_layers)
+            {
+                encoder.flush_command_buffer()?;
+            }
+        }
+
+        // Final MixOnly HC mixer -> lm_head -> caller rejection/sampling tail.
+        {
+            let h_cur = if hyper_in_b {
+                &self.scratch.hyper_b
+            } else {
+                &self.scratch.hyper_a
+            };
+            let mixed_f16_dst = if use_hc_f16 {
+                Some((
+                    &self.scratch.linear_activation,
+                    &self.scratch.linear_row_sums,
+                ))
+            } else {
+                None
+            };
+            let final_mixed_f16_ready = encode_hc_mix_with_options(
+                &encoder,
+                &self.hyper_connection_mixer,
+                total_rows,
+                h_cur,
+                &self.scratch.mixed,
+                None,
+                &self.scratch.hc_scratch,
+                normed_ready,
+                norm_f16_ready,
+                None,
+                mixed_f16_dst,
+            )?;
+            if let Some(cap) = self
+                .external_capture
+                .as_ref()
+                .filter(|c| c.enabled && total_rows <= c.max_rows)
+            {
+                let bytes = total_rows * h * size_of::<f32>();
+                for (slot_idx, &cap_layer) in cap.layer_ids.iter().enumerate() {
+                    if cap_layer + 1 == num_layers {
+                        let src_view = device.buffer_view(&self.scratch.mixed, 0, bytes)?;
+                        let dst_view = device.buffer_view(&cap.slots[slot_idx], 0, bytes)?;
+                        encode_copy_f32(&encoder, &src_view, &dst_view, total_rows * h)?;
+                    }
+                }
+            }
+            let _ = self.encode_model_linear_ext(
+                &encoder,
+                total_rows,
+                &self.lm_head,
+                &self.scratch.mixed,
+                &self.scratch.logits_out,
+                prefer_w4a8,
+                final_mixed_f16_ready,
+            )?;
+            tail(&encoder, &self.scratch.logits_out)?;
+        }
+
+        // Single host sync for the entire Draft + PLE + Verify + Rejection round.
+        encoder.finish()?;
+        if let Some(ticket) = host_step_ticket {
+            ticket.finish()?;
+        }
+
+        for (spec, sess) in lane_specs.iter().zip(sess_refs) {
+            sess.spec_inflight_rows = spec.rows;
+        }
+        Ok(())
+    }
+
+    /// Commit `accepted_tokens` (`len <= inflight_rows`) of a `1-sync` (or `2-sync`)
+    /// speculative verification pass on `session`, advancing `ple_state.token_context`
+    /// unconditionally from `saved_token_context` on both partial and full acceptance
+    /// (`accepted_rows == inflight`) while preserving `conv1d` rollback on partial
+    /// acceptance.
+    pub fn finish_speculative_lane_with_tokens(
+        &self,
+        session: &mut Qwen4Session,
+        accepted_tokens: &[u32],
+    ) -> Result<(), Qwen4ModelError> {
+        let inflight = session.spec_inflight_rows;
+        if inflight == 0 {
+            return Err(Qwen4ModelError::InvalidSession(
+                "finish_speculative_lane_with_tokens called with no inflight speculative forward"
+                    .to_owned(),
+            ));
+        }
+        let accepted_rows = accepted_tokens.len();
+        if accepted_rows > inflight {
+            return Err(Qwen4ModelError::InvalidShape {
+                context: "Qwen4Model::finish_speculative_lane_with_tokens",
+                detail: format!("accepted_rows ({accepted_rows}) > inflight ({inflight})"),
+            });
+        }
+
+        let old_len = session.seq_len;
+        session.invalidate_resident_chunks_from(old_len);
+        session
+            .positions
+            .extend_from_slice(&session.spec_step_positions[..accepted_rows]);
+        session.seq_len += accepted_rows;
+        let accepted_blocks = session.seq_len / session.compress_ratio;
+        for layer in &mut session.layers {
+            if let LayerSessionState::Qsa(qsa) = layer {
+                qsa.indexer_complete_blocks = accepted_blocks;
+            }
+        }
+
+        if accepted_rows > 0 {
+            session.spec_gdn_active ^= 1;
+            session.spec_gdn_pending_rows = accepted_rows;
+        } else {
+            session.spec_gdn_pending_rows = 0;
+        }
+
+        // Unconditionally advance `ple_state.token_context` from `saved_token_context`
+        // across BOTH partial and full acceptance (`accepted_rows == inflight`).
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            let Some(ple_gpu) = layer.ple.as_ref() else {
+                continue;
+            };
+            let Some(ple_state) = session.ple_states[layer_idx].as_mut() else {
+                continue;
+            };
+            let backup = ple_state.spec_backup.as_mut().ok_or_else(|| {
+                Qwen4ModelError::InvalidSession(format!(
+                    "missing PLE speculative backup at layer {layer_idx}"
+                ))
+            })?;
+            ple_state
+                .token_context
+                .copy_from_slice(&backup.saved_token_context);
+            if accepted_rows > 0 {
+                let _ = ple_gpu
+                    .hash_spec
+                    .hash_tokens(accepted_tokens, &mut ple_state.token_context)?;
+            }
+            if accepted_rows < inflight && ple_state.conv_state_len > 0 {
+                backup.pending_rewind_keep = Some(accepted_rows);
+            }
+        }
+
+        session.spec_inflight_rows = 0;
+        session.spec_step_positions.clear();
         Ok(())
     }
 
@@ -4747,11 +5457,26 @@ impl Qwen4Model {
                 let lookups = ple_gpu
                     .hash_spec
                     .hash_tokens(input_ids, &mut ple_state.token_context)?;
-                let ticket = ple_gpu.row_cache.prefetch_embeddings(
-                    input_ids.len(),
-                    ple_gpu.hash_spec.ngram_heads,
-                    &lookups,
-                )?;
+                if let Some(gpu_slab) = ple_gpu.gpu_slab.as_mut() {
+                    let mut cache = ple_gpu
+                        .row_cache
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    cache.ensure_headroom(
+                        &self.device,
+                        gpu_slab,
+                        input_ids.len() * ple_gpu.hash_spec.ngram_heads,
+                    )?;
+                }
+                let ticket = ple_gpu
+                    .row_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .prefetch_embeddings(
+                        input_ids.len(),
+                        ple_gpu.hash_spec.ngram_heads,
+                        &lookups,
+                    )?;
                 out.push(Some(ticket));
             } else {
                 out.push(None);
@@ -4782,10 +5507,18 @@ impl Qwen4Model {
                         .hash_tokens(&[token_ids[lane]], &mut ple_state.token_context)?;
                     all_lookups.extend_from_slice(&lane_lookups);
                 }
-                let ticket =
-                    ple_gpu
+                if let Some(gpu_slab) = ple_gpu.gpu_slab.as_mut() {
+                    let mut cache = ple_gpu
                         .row_cache
-                        .prefetch_embeddings(lanes, ngram_heads, &all_lookups)?;
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    cache.ensure_headroom(&self.device, gpu_slab, lanes * ngram_heads)?;
+                }
+                let ticket = ple_gpu
+                    .row_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .prefetch_embeddings(lanes, ngram_heads, &all_lookups)?;
                 out.push(Some(ticket));
             } else {
                 out.push(None);
@@ -4819,11 +5552,18 @@ impl Qwen4Model {
                     let lane_lookups = ple_gpu.hash_spec.hash_tokens(&[anchor], &mut tmp_ctx)?;
                     all_lookups.extend_from_slice(&lane_lookups);
                 }
-                let ticket = ple_gpu.row_cache.prefetch_embeddings(
-                    items.len(),
-                    ngram_heads,
-                    &all_lookups,
-                )?;
+                if let Some(gpu_slab) = ple_gpu.gpu_slab.as_mut() {
+                    let mut cache = ple_gpu
+                        .row_cache
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    cache.ensure_headroom(&self.device, gpu_slab, items.len() * ngram_heads)?;
+                }
+                let ticket = ple_gpu
+                    .row_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .prefetch_embeddings(items.len(), ngram_heads, &all_lookups)?;
                 out.push(Some(ticket));
             } else {
                 out.push(None);
@@ -4841,7 +5581,11 @@ impl Qwen4Model {
         for (layer_idx, maybe_ticket) in tickets.into_iter().enumerate() {
             if let Some(ticket) = maybe_ticket {
                 if let Some(ple_gpu) = self.layers.get_mut(layer_idx).and_then(|l| l.ple.as_mut()) {
-                    ple_gpu.row_cache.finish_prefetch_warmup(ticket)?;
+                    ple_gpu
+                        .row_cache
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .finish_prefetch_warmup(ticket)?;
                 }
             }
         }
@@ -4889,10 +5633,18 @@ impl Qwen4Model {
                     };
                     all_lookups.extend_from_slice(&lane_lookups);
                 }
-                let ticket =
-                    ple_gpu
+                if let Some(gpu_slab) = ple_gpu.gpu_slab.as_mut() {
+                    let mut cache = ple_gpu
                         .row_cache
-                        .prefetch_embeddings(total_rows, ngram_heads, &all_lookups)?;
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    cache.ensure_headroom(&self.device, gpu_slab, total_rows * ngram_heads)?;
+                }
+                let ticket = ple_gpu
+                    .row_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .prefetch_embeddings(total_rows, ngram_heads, &all_lookups)?;
                 out.push(Some(ticket));
             } else {
                 out.push(None);
@@ -5048,10 +5800,14 @@ impl Qwen4Model {
                         ))
                     })?;
                     let scratch = &mut self.scratch;
-                    ple_gpu.row_cache.finish_prefetch_into_le_bytes(
-                        ticket,
-                        &mut scratch.ple_host_bytes[..need_bytes],
-                    )?;
+                    ple_gpu
+                        .row_cache
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .finish_prefetch_into_le_bytes(
+                            ticket,
+                            &mut scratch.ple_host_bytes[..need_bytes],
+                        )?;
                     let dst_buf = scratch.ple_emb_slots[layer_idx].as_mut().ok_or_else(|| {
                         Qwen4ModelError::InvalidSession(format!(
                             "missing PLE embedding buffer at layer {layer_idx}"
@@ -5064,309 +5820,34 @@ impl Qwen4Model {
                     .ple
                     .as_ref()
                     .expect("checked Some above");
-                let ple_emb_buf = self.scratch.ple_emb_slots[layer_idx]
-                    .as_ref()
-                    .expect("checked Some above");
-                let ple_scratch = self.scratch.ple_scratch.as_ref().ok_or_else(|| {
-                    Qwen4ModelError::InvalidSession("PLE scratch not allocated".to_owned())
-                })?;
-                let (h_in, h_out) = if hyper_in_b {
-                    (&self.scratch.hyper_b, &self.scratch.hyper_a)
-                } else {
-                    (&self.scratch.hyper_a, &self.scratch.hyper_b)
-                };
-                let enc = &encoder;
-                let hc_row_bytes = hc_hidden * size_of::<f32>();
-                let ple_row_bytes = ple_embed_dim * size_of::<f32>();
-                for spec in lane_specs {
-                    let ple_state = sessions[spec.lane_idx].ple_states[layer_idx]
-                        .as_ref()
-                        .ok_or_else(|| {
-                            Qwen4ModelError::InvalidSession(format!(
-                                "missing PLE state at layer {layer_idx}"
-                            ))
-                        })?;
-                    let in_view = device.buffer_view(
-                        h_in,
-                        spec.row_offset * hc_row_bytes,
-                        spec.rows * hc_row_bytes,
-                    )?;
-                    let out_view = device.buffer_view(
-                        h_out,
-                        spec.row_offset * hc_row_bytes,
-                        spec.rows * hc_row_bytes,
-                    )?;
-                    let emb_view = device.buffer_view(
-                        ple_emb_buf,
-                        spec.row_offset * ple_row_bytes,
-                        spec.rows * ple_row_bytes,
-                    )?;
-                    if speculative_deferred && ple_state.conv_state_len > 0 {
-                        let backup = ple_state.spec_backup.as_ref().ok_or_else(|| {
-                            Qwen4ModelError::InvalidSession(format!(
-                                "missing PLE speculative backup at layer {layer_idx}"
-                            ))
-                        })?;
-                        encode_copy_f32(
-                            enc,
-                            &ple_state.conv_state,
-                            &backup.saved_conv_state,
-                            ple_state.conv_state_len * ple_state.channels,
-                        )?;
-                    }
-                    if spec.tree_anc_masks.is_some() {
-                        let tree_meta =
-                            sessions[spec.lane_idx].tree_meta.as_ref().ok_or_else(|| {
-                                Qwen4ModelError::InvalidSession(format!(
-                                    "missing tree metadata buffers at PLE layer {layer_idx}"
-                                ))
-                            })?;
-                        encode_ple_residual_tree_gpu(
-                            enc,
-                            &ple_gpu.weights,
-                            spec.rows,
-                            &in_view,
-                            &emb_view,
-                            &ple_state.conv_state,
-                            &tree_meta.ple_conv_idx_buf,
-                            &out_view,
-                            ple_scratch,
-                        )?;
-                    } else {
-                        encode_ple_residual_gpu(
-                            enc,
-                            &ple_gpu.weights,
-                            spec.rows,
-                            &in_view,
-                            &emb_view,
-                            &ple_state.conv_state,
-                            &out_view,
-                            ple_scratch,
-                        )?;
-                    }
-                    if speculative_deferred && ple_state.conv_state_len > 0 {
-                        let backup = ple_state.spec_backup.as_ref().ok_or_else(|| {
-                            Qwen4ModelError::InvalidSession(format!(
-                                "missing PLE speculative backup at layer {layer_idx}"
-                            ))
-                        })?;
-                        let src_nc = self.device.buffer_view(
-                            &ple_scratch.normed_conv,
-                            0,
-                            spec.rows * hc_row_bytes,
-                        )?;
-                        let dst_nc = self.device.buffer_view(
-                            &backup.staged_normed_conv,
-                            0,
-                            spec.rows * hc_row_bytes,
-                        )?;
-                        encode_copy_f32(enc, &src_nc, &dst_nc, spec.rows * hc_hidden)?;
-                    }
-                }
-                hyper_in_b = !hyper_in_b;
-                normed_ready = false;
-                norm_f16_ready = false;
-            }
-
-            let hc_norm_f16_dst = if use_hc_f16 {
-                Some((
-                    &self.scratch.hc_scratch.linear_activation,
-                    &self.scratch.hc_scratch.linear_row_sums,
-                ))
-            } else {
-                None
-            };
-            let mixed_f16_dst = if use_hc_f16 {
-                Some((
-                    &self.scratch.linear_activation,
-                    &self.scratch.linear_row_sums,
-                ))
-            } else {
-                None
-            };
-            let layer = &self.layers[layer_idx];
-
-            // 2b. Attention HC mix (always W4A16 to protect 4-stream residual mixing).
-            let attn_mixed_f16_ready = {
-                let h_cur = if hyper_in_b {
-                    &self.scratch.hyper_b
-                } else {
-                    &self.scratch.hyper_a
-                };
-                encode_hc_mix_with_options(
+                self.encode_ple_residual_for_lanes(
                     &encoder,
-                    &layer.attn_hc,
-                    total_rows,
-                    h_cur,
-                    &self.scratch.mixed,
-                    Some(&self.scratch.inject_w),
-                    &self.scratch.hc_scratch,
-                    normed_ready,
-                    norm_f16_ready,
-                    None,
-                    mixed_f16_dst,
-                )?
-            };
-            if let Some(cap) = self
-                .external_capture
-                .as_ref()
-                .filter(|c| c.enabled && total_rows <= c.max_rows)
-            {
-                let bytes = total_rows * h * size_of::<f32>();
-                for (slot_idx, &cap_layer) in cap.layer_ids.iter().enumerate() {
-                    if cap_layer + 1 == layer_idx {
-                        let src_view = device.buffer_view(&self.scratch.mixed, 0, bytes)?;
-                        let dst_view = device.buffer_view(&cap.slots[slot_idx], 0, bytes)?;
-                        encode_copy_f32(&encoder, &src_view, &dst_view, total_rows * h)?;
-                    }
-                }
-            }
-
-            // 2c. Attention branch (GDN or QSA) — zero GPU->CPU syncs across all layers.
-            match &layer.attn {
-                LayerAttnGpuWeights::Gdn(gdn) => {
-                    self.encode_gdn_layer(
-                        &encoder,
-                        gdn,
-                        sessions,
-                        layer_idx,
-                        lane_specs,
-                        total_rows,
-                        prefer_w4a8,
-                        speculative_deferred,
-                        attn_mixed_f16_ready,
-                    )?;
-                }
-                LayerAttnGpuWeights::Qsa(qsa) => {
-                    self.encode_qsa_layer(
-                        &encoder,
-                        qsa,
-                        sessions,
-                        layer_idx,
-                        lane_specs,
-                        total_rows,
-                        prefer_w4a8,
-                        speculative_deferred,
-                        attn_mixed_f16_ready,
-                        &mut dense_qsa_topk_ready,
-                    )?;
-                }
-            }
-
-            // 2d. Attention HC inject fused with MLP HC grouped_rmsnorm.
-            {
-                let (h_in, h_out) = if hyper_in_b {
-                    (&self.scratch.hyper_b, &self.scratch.hyper_a)
-                } else {
-                    (&self.scratch.hyper_a, &self.scratch.hyper_b)
-                };
-                norm_f16_ready = encode_hc_inject_and_rmsnorm(
-                    &encoder,
-                    total_rows,
-                    hc_count,
-                    h,
-                    rms_norm_eps,
-                    h_in,
-                    &self.scratch.attn_branch,
-                    &self.scratch.inject_w,
-                    &layer.mlp_hc.hc_norm_one_centered,
-                    h_out,
-                    &self.scratch.hc_scratch.normed,
-                    hc_norm_f16_dst,
+                    layer_idx,
+                    ple_gpu,
+                    sessions,
+                    lane_specs,
+                    speculative_deferred,
+                    &mut hyper_in_b,
+                    &mut normed_ready,
+                    &mut norm_f16_ready,
                 )?;
-                hyper_in_b = !hyper_in_b;
-                normed_ready = true;
             }
 
-            // 2e. MLP HC mix.
-            let mlp_mixed_f16_ready = {
-                let h_cur = if hyper_in_b {
-                    &self.scratch.hyper_b
-                } else {
-                    &self.scratch.hyper_a
-                };
-                encode_hc_mix_with_options(
-                    &encoder,
-                    &layer.mlp_hc,
-                    total_rows,
-                    h_cur,
-                    &self.scratch.mixed,
-                    Some(&self.scratch.inject_w),
-                    &self.scratch.hc_scratch,
-                    normed_ready,
-                    norm_f16_ready,
-                    None,
-                    mixed_f16_dst,
-                )?
-            };
-
-            // 2f. MoE + sigmoid-gated shared expert.
-            let mlp_bf16_rows = self.encode_moe_layer(
+            self.encode_decoder_layer_body(
                 &encoder,
-                &layer.mlp,
+                layer_idx,
+                sessions,
+                lane_specs,
                 total_rows,
                 prefer_w4a8,
+                use_hc_f16,
+                last_only,
                 speculative_deferred,
-                mlp_mixed_f16_ready,
+                &mut hyper_in_b,
+                &mut normed_ready,
+                &mut norm_f16_ready,
+                &mut dense_qsa_topk_ready,
             )?;
-
-            // 2g. MLP HC inject fused with next layer's attn_hc (or final mixer) norm when no PLE intervenes.
-            {
-                let (h_in, h_out) = if hyper_in_b {
-                    (&self.scratch.hyper_b, &self.scratch.hyper_a)
-                } else {
-                    (&self.scratch.hyper_a, &self.scratch.hyper_b)
-                };
-                let mlp_src = if mlp_bf16_rows > 0 {
-                    &self.scratch.moe_ws.expert_y
-                } else {
-                    &self.scratch.mlp_branch
-                };
-                let next_norm = if layer_idx + 1 < self.layers.len() {
-                    if self.layers[layer_idx + 1].ple.is_some() {
-                        None
-                    } else {
-                        Some(&self.layers[layer_idx + 1].attn_hc.hc_norm_one_centered)
-                    }
-                } else if last_only && total_rows > 1 {
-                    None
-                } else {
-                    Some(&self.hyper_connection_mixer.hc_norm_one_centered)
-                };
-                if let Some(nw) = next_norm {
-                    norm_f16_ready = encode_hc_inject_and_rmsnorm_bf16_rows(
-                        &encoder,
-                        total_rows,
-                        hc_count,
-                        h,
-                        rms_norm_eps,
-                        mlp_bf16_rows,
-                        h_in,
-                        mlp_src,
-                        &self.scratch.inject_w,
-                        nw,
-                        h_out,
-                        &self.scratch.hc_scratch.normed,
-                        hc_norm_f16_dst,
-                    )?;
-                    normed_ready = true;
-                } else {
-                    encode_hc_inject_bf16_rows(
-                        &encoder,
-                        total_rows,
-                        hc_count,
-                        h,
-                        mlp_bf16_rows,
-                        h_in,
-                        mlp_src,
-                        &self.scratch.inject_w,
-                        h_out,
-                    )?;
-                    normed_ready = false;
-                    norm_f16_ready = false;
-                }
-                hyper_in_b = !hyper_in_b;
-            }
 
             // Overlap host command encoding + firmware compilation with GPU execution:
             // flush early at layer 3 so the GPU starts within ~60 us of host encoding, then
@@ -5539,6 +6020,350 @@ impl Qwen4Model {
 
         encoder.finish()?;
         drop(keepalive);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_ple_residual_for_lanes(
+        &self,
+        enc: &Encoder<'_>,
+        layer_idx: usize,
+        ple_gpu: &LayerPleGpu,
+        sessions: &[&mut Qwen4Session],
+        lane_specs: &[LaneRunSpec],
+        speculative_deferred: bool,
+        hyper_in_b: &mut bool,
+        normed_ready: &mut bool,
+        norm_f16_ready: &mut bool,
+    ) -> Result<(), Qwen4ModelError> {
+        let hc_hidden = self.config.text.hc_hidden_size();
+        let ple_embed_dim = self.config.text.ple_embed_dim;
+        let ple_emb_buf = self.scratch.ple_emb_slots[layer_idx]
+            .as_ref()
+            .ok_or_else(|| {
+                Qwen4ModelError::InvalidSession(format!(
+                    "missing PLE embedding buffer at layer {layer_idx}"
+                ))
+            })?;
+        let ple_scratch = self.scratch.ple_scratch.as_ref().ok_or_else(|| {
+            Qwen4ModelError::InvalidSession("PLE scratch not allocated".to_owned())
+        })?;
+        let (h_in, h_out) = if *hyper_in_b {
+            (&self.scratch.hyper_b, &self.scratch.hyper_a)
+        } else {
+            (&self.scratch.hyper_a, &self.scratch.hyper_b)
+        };
+        let hc_row_bytes = hc_hidden * size_of::<f32>();
+        let ple_row_bytes = ple_embed_dim * size_of::<f32>();
+        for spec in lane_specs {
+            let ple_state = sessions[spec.lane_idx].ple_states[layer_idx]
+                .as_ref()
+                .ok_or_else(|| {
+                    Qwen4ModelError::InvalidSession(format!(
+                        "missing PLE state at layer {layer_idx}"
+                    ))
+                })?;
+            let in_view = self.device.buffer_view(
+                h_in,
+                spec.row_offset * hc_row_bytes,
+                spec.rows * hc_row_bytes,
+            )?;
+            let out_view = self.device.buffer_view(
+                h_out,
+                spec.row_offset * hc_row_bytes,
+                spec.rows * hc_row_bytes,
+            )?;
+            let emb_view = self.device.buffer_view(
+                ple_emb_buf,
+                spec.row_offset * ple_row_bytes,
+                spec.rows * ple_row_bytes,
+            )?;
+            if speculative_deferred && ple_state.conv_state_len > 0 {
+                let backup = ple_state.spec_backup.as_ref().ok_or_else(|| {
+                    Qwen4ModelError::InvalidSession(format!(
+                        "missing PLE speculative backup at layer {layer_idx}"
+                    ))
+                })?;
+                encode_copy_f32(
+                    enc,
+                    &ple_state.conv_state,
+                    &backup.saved_conv_state,
+                    ple_state.conv_state_len * ple_state.channels,
+                )?;
+            }
+            if spec.tree_anc_masks.is_some() {
+                let tree_meta = sessions[spec.lane_idx].tree_meta.as_ref().ok_or_else(|| {
+                    Qwen4ModelError::InvalidSession(format!(
+                        "missing tree metadata buffers at PLE layer {layer_idx}"
+                    ))
+                })?;
+                encode_ple_residual_tree_gpu(
+                    enc,
+                    &ple_gpu.weights,
+                    spec.rows,
+                    &in_view,
+                    &emb_view,
+                    &ple_state.conv_state,
+                    &tree_meta.ple_conv_idx_buf,
+                    &out_view,
+                    ple_scratch,
+                )?;
+            } else {
+                encode_ple_residual_gpu(
+                    enc,
+                    &ple_gpu.weights,
+                    spec.rows,
+                    &in_view,
+                    &emb_view,
+                    &ple_state.conv_state,
+                    &out_view,
+                    ple_scratch,
+                )?;
+            }
+            if speculative_deferred && ple_state.conv_state_len > 0 {
+                let backup = ple_state.spec_backup.as_ref().ok_or_else(|| {
+                    Qwen4ModelError::InvalidSession(format!(
+                        "missing PLE speculative backup at layer {layer_idx}"
+                    ))
+                })?;
+                let src_nc = self.device.buffer_view(
+                    &ple_scratch.normed_conv,
+                    0,
+                    spec.rows * hc_row_bytes,
+                )?;
+                let dst_nc = self.device.buffer_view(
+                    &backup.staged_normed_conv,
+                    0,
+                    spec.rows * hc_row_bytes,
+                )?;
+                encode_copy_f32(enc, &src_nc, &dst_nc, spec.rows * hc_hidden)?;
+            }
+        }
+        *hyper_in_b = !*hyper_in_b;
+        *normed_ready = false;
+        *norm_f16_ready = false;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_decoder_layer_body(
+        &self,
+        enc: &Encoder<'_>,
+        layer_idx: usize,
+        sessions: &[&mut Qwen4Session],
+        lane_specs: &[LaneRunSpec],
+        total_rows: usize,
+        prefer_w4a8: bool,
+        use_hc_f16: bool,
+        last_only: bool,
+        speculative_deferred: bool,
+        hyper_in_b: &mut bool,
+        normed_ready: &mut bool,
+        norm_f16_ready: &mut bool,
+        dense_qsa_topk_ready: &mut bool,
+    ) -> Result<(), Qwen4ModelError> {
+        let h = self.config.text.hidden_size;
+        let hc_count = self.config.text.hc_count;
+        let rms_norm_eps = self.config.text.rms_norm_eps;
+        let hc_norm_f16_dst = if use_hc_f16 {
+            Some((
+                &self.scratch.hc_scratch.linear_activation,
+                &self.scratch.hc_scratch.linear_row_sums,
+            ))
+        } else {
+            None
+        };
+        let mixed_f16_dst = if use_hc_f16 {
+            Some((
+                &self.scratch.linear_activation,
+                &self.scratch.linear_row_sums,
+            ))
+        } else {
+            None
+        };
+        let layer = &self.layers[layer_idx];
+
+        // Attention HC mix (always W4A16 to protect 4-stream residual mixing).
+        let attn_mixed_f16_ready = {
+            let h_cur = if *hyper_in_b {
+                &self.scratch.hyper_b
+            } else {
+                &self.scratch.hyper_a
+            };
+            encode_hc_mix_with_options(
+                enc,
+                &layer.attn_hc,
+                total_rows,
+                h_cur,
+                &self.scratch.mixed,
+                Some(&self.scratch.inject_w),
+                &self.scratch.hc_scratch,
+                *normed_ready,
+                *norm_f16_ready,
+                None,
+                mixed_f16_dst,
+            )?
+        };
+        if let Some(cap) = self
+            .external_capture
+            .as_ref()
+            .filter(|c| c.enabled && total_rows <= c.max_rows)
+        {
+            let bytes = total_rows * h * size_of::<f32>();
+            for (slot_idx, &cap_layer) in cap.layer_ids.iter().enumerate() {
+                if cap_layer + 1 == layer_idx {
+                    let src_view = self.device.buffer_view(&self.scratch.mixed, 0, bytes)?;
+                    let dst_view = self.device.buffer_view(&cap.slots[slot_idx], 0, bytes)?;
+                    encode_copy_f32(enc, &src_view, &dst_view, total_rows * h)?;
+                }
+            }
+        }
+
+        // Attention branch (GDN or QSA) — zero GPU->CPU syncs across all layers.
+        match &layer.attn {
+            LayerAttnGpuWeights::Gdn(gdn) => {
+                self.encode_gdn_layer(
+                    enc,
+                    gdn,
+                    sessions,
+                    layer_idx,
+                    lane_specs,
+                    total_rows,
+                    prefer_w4a8,
+                    speculative_deferred,
+                    attn_mixed_f16_ready,
+                )?;
+            }
+            LayerAttnGpuWeights::Qsa(qsa) => {
+                self.encode_qsa_layer(
+                    enc,
+                    qsa,
+                    sessions,
+                    layer_idx,
+                    lane_specs,
+                    total_rows,
+                    prefer_w4a8,
+                    speculative_deferred,
+                    attn_mixed_f16_ready,
+                    dense_qsa_topk_ready,
+                )?;
+            }
+        }
+
+        // Attention HC inject fused with MLP HC grouped_rmsnorm.
+        {
+            let (h_in, h_out) = if *hyper_in_b {
+                (&self.scratch.hyper_b, &self.scratch.hyper_a)
+            } else {
+                (&self.scratch.hyper_a, &self.scratch.hyper_b)
+            };
+            *norm_f16_ready = encode_hc_inject_and_rmsnorm(
+                enc,
+                total_rows,
+                hc_count,
+                h,
+                rms_norm_eps,
+                h_in,
+                &self.scratch.attn_branch,
+                &self.scratch.inject_w,
+                &layer.mlp_hc.hc_norm_one_centered,
+                h_out,
+                &self.scratch.hc_scratch.normed,
+                hc_norm_f16_dst,
+            )?;
+            *hyper_in_b = !*hyper_in_b;
+            *normed_ready = true;
+        }
+
+        // MLP HC mix.
+        let mlp_mixed_f16_ready = {
+            let h_cur = if *hyper_in_b {
+                &self.scratch.hyper_b
+            } else {
+                &self.scratch.hyper_a
+            };
+            encode_hc_mix_with_options(
+                enc,
+                &layer.mlp_hc,
+                total_rows,
+                h_cur,
+                &self.scratch.mixed,
+                Some(&self.scratch.inject_w),
+                &self.scratch.hc_scratch,
+                *normed_ready,
+                *norm_f16_ready,
+                None,
+                mixed_f16_dst,
+            )?
+        };
+
+        // MoE + sigmoid-gated shared expert.
+        let mlp_bf16_rows = self.encode_moe_layer(
+            enc,
+            &layer.mlp,
+            total_rows,
+            prefer_w4a8,
+            speculative_deferred,
+            mlp_mixed_f16_ready,
+        )?;
+
+        // MLP HC inject fused with next layer's attn_hc (or final mixer) norm when no PLE intervenes.
+        {
+            let (h_in, h_out) = if *hyper_in_b {
+                (&self.scratch.hyper_b, &self.scratch.hyper_a)
+            } else {
+                (&self.scratch.hyper_a, &self.scratch.hyper_b)
+            };
+            let mlp_src = if mlp_bf16_rows > 0 {
+                &self.scratch.moe_ws.expert_y
+            } else {
+                &self.scratch.mlp_branch
+            };
+            let next_norm = if layer_idx + 1 < self.layers.len() {
+                if self.layers[layer_idx + 1].ple.is_some() {
+                    None
+                } else {
+                    Some(&self.layers[layer_idx + 1].attn_hc.hc_norm_one_centered)
+                }
+            } else if last_only && total_rows > 1 {
+                None
+            } else {
+                Some(&self.hyper_connection_mixer.hc_norm_one_centered)
+            };
+            if let Some(nw) = next_norm {
+                *norm_f16_ready = encode_hc_inject_and_rmsnorm_bf16_rows(
+                    enc,
+                    total_rows,
+                    hc_count,
+                    h,
+                    rms_norm_eps,
+                    mlp_bf16_rows,
+                    h_in,
+                    mlp_src,
+                    &self.scratch.inject_w,
+                    nw,
+                    h_out,
+                    &self.scratch.hc_scratch.normed,
+                    hc_norm_f16_dst,
+                )?;
+                *normed_ready = true;
+            } else {
+                encode_hc_inject_bf16_rows(
+                    enc,
+                    total_rows,
+                    hc_count,
+                    h,
+                    mlp_bf16_rows,
+                    h_in,
+                    mlp_src,
+                    &self.scratch.inject_w,
+                    h_out,
+                )?;
+                *normed_ready = false;
+                *norm_f16_ready = false;
+            }
+            *hyper_in_b = !*hyper_in_b;
+        }
         Ok(())
     }
 
@@ -9051,10 +9876,16 @@ fn load_ple_layer(
         conv1d_weight: buffer_from_f32(device, &conv1d)?,
     };
 
+    let scale_dtype = table.uniform_q4g64_scale_dtype();
+    let row_width = table.row_width();
+    let row_cache = PleRowCache::new_raw_q4g64_or_bf16(table, ple_cache_rows);
+    let gpu_slab = scale_dtype.map(|dt| PleGpuSlab::new(row_width, dt));
+
     Ok(LayerPleGpu {
         hash_spec,
         weights: ple_weights,
-        row_cache: PleRowCache::new_bf16(table, ple_cache_rows),
+        row_cache: Arc::new(Mutex::new(row_cache)),
+        gpu_slab,
     })
 }
 
