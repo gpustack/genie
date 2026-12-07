@@ -14,7 +14,7 @@ use std::any::Any;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cache::cold::{
@@ -30,8 +30,9 @@ use minicpm5::{
     MiniCpm5Config, MiniCpm5GenerationConfig, MiniCpm5KvConfig, MiniCpm5LogitMode, MiniCpm5Model,
     MiniCpm5OpenOptions, MiniCpm5Session, MiniCpm5Tokenizer, TOK_THINK_END, TOK_THINK_START,
 };
-use sampling::Sampler;
+use sampling::{Sampler, SpecDraftStep, SpecRowOutcome};
 use serde_json::{json, Value as JsonValue};
+use spec::LookupIndex;
 
 use crate::config::{EngineConfig, EngineOpenOptions};
 use crate::engine::{ContinuousIntake, Job, PrefixAffinity, Resident};
@@ -50,7 +51,7 @@ use crate::sampling::{
     SamplingOverrides, SamplingParams, SamplingResolution, SUFFIX_REPETITION_ALL,
 };
 use crate::scheduler_policy::{
-    plan_contended_prefill_chunk_rows, PrefillLatencyTracker, TimeDebtController,
+    plan_contended_prefill_chunk_rows, AsyncLookupIndex, PrefillLatencyTracker, TimeDebtController,
 };
 use crate::startup_log::{
     DeviceSummary, ExpertResidencySummary, ModelSummary, ModelTopology, PrecisionSummary,
@@ -93,6 +94,15 @@ const COLD_SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Minimum contended prefill chunk rows for MiniCPM5 sparse MoE (`160` experts,
 /// `top_k = 16`) so fixed expert-loading overhead stays well-amortized.
 const MINICPM5_MIN_CONTENDED_CHUNK_ROWS: usize = 128;
+
+/// Minimum suffix match length (in tokens) required before standalone suffix-lookup
+/// speculation proposes continuation tokens.
+const LOOKUP_MIN_MATCH_TOKENS: usize = 4;
+
+/// Maximum continuation tokens proposed per lookup hit (`1..=3` proposals ->
+/// `W = 2..=4` total verify rows including the anchor token; at 16:1 GQA,
+/// `W = 4` fills one exact `BQ = 64` tile with 0% extra KV bandwidth).
+const LOOKUP_MAX_PROPOSALS: usize = 3;
 
 /// Detect whether `directory/config.json` declares a `minicpm5_moe` checkpoint.
 pub fn is_minicpm5_directory(directory: &Path) -> bool {
@@ -186,6 +196,10 @@ struct MiniCpm5ColdState {
     in_flight_writes: HashMap<u64, ColdCheckpointFingerprint>,
     persisted: HashSet<ColdCheckpointFingerprint>,
     deferred_persists: VecDeque<Vec<u32>>,
+    /// Whether the scoped cold directory already held persisted records when
+    /// opened (so restart recovery still probes `ColdTier` before this process
+    /// populates `persisted`).
+    had_preexisting_records: bool,
 }
 
 /// Result of a non-blocking `ColdTier` adoption poll.
@@ -323,6 +337,9 @@ impl MiniCpm5PrefixCache {
         let instance_ns = self.namespace();
         let scoped_root = base_root.join(NamespaceDigest::of(&instance_ns).as_hex());
         let queue_bytes = disk_quota.max(DEFAULT_QUEUE_BYTES);
+        let had_preexisting_records = std::fs::read_dir(&scoped_root)
+            .ok()
+            .is_some_and(|mut it| it.next().is_some());
         let cold_cfg = ColdConfig::builder()
             .persistent_restore()
             .root(scoped_root)
@@ -346,6 +363,7 @@ impl MiniCpm5PrefixCache {
                     in_flight_writes: HashMap::new(),
                     persisted: HashSet::new(),
                     deferred_persists: VecDeque::new(),
+                    had_preexisting_records,
                 });
                 Ok(())
             }
@@ -1409,19 +1427,6 @@ impl MiniCpm5PrefixCache {
         if query_len < state.tier.config().min_tokens() {
             return None;
         }
-        let has_in_flight = state
-            .in_flight_writes
-            .values()
-            .any(|fp| fp.digest == cold_digest && fp.depth > ram_depth && fp.depth <= query_len);
-        if let Some(timeout) = state
-            .tier
-            .suggested_adopt_timeout_deeper(&cold_ns, ram_depth, query_len)
-        {
-            return Some(timeout);
-        }
-        if has_in_flight {
-            return Some(cache::cold::MIN_ADOPT_TIMEOUT);
-        }
         if state.ready.as_ref().is_some_and(|r| {
             r.namespace() == &cold_ns
                 && r.depth() > ram_depth
@@ -1430,7 +1435,61 @@ impl MiniCpm5PrefixCache {
         }) {
             return Some(cache::cold::MIN_ADOPT_TIMEOUT);
         }
-        None
+
+        // Verify actual token-prefix agreement against tracked in-flight and
+        // persisted writes for this cold bucket so a diverging turn that
+        // already hit hot RAM at `ram_depth` never stalls waiting on a sibling
+        // turn's 2.5+ GB SSD write only to discard it on prefix mismatch.
+        let mut has_matching_in_flight = false;
+        let mut has_diverging_in_flight = false;
+        for fp in state.in_flight_writes.values() {
+            if fp.digest == cold_digest && fp.depth > ram_depth && fp.depth <= query_len {
+                if ColdCheckpointFingerprint::of(&cold_ns, &query_tokens[..fp.depth]) == *fp {
+                    has_matching_in_flight = true;
+                } else {
+                    has_diverging_in_flight = true;
+                }
+            }
+        }
+        if has_matching_in_flight {
+            return Some(
+                state
+                    .tier
+                    .suggested_adopt_timeout_deeper(&cold_ns, ram_depth, query_len)
+                    .unwrap_or(cache::cold::MIN_ADOPT_TIMEOUT),
+            );
+        }
+
+        let mut has_matching_persisted = false;
+        let mut has_diverging_persisted = false;
+        for fp in &state.persisted {
+            if fp.digest == cold_digest && fp.depth > ram_depth && fp.depth <= query_len {
+                if ColdCheckpointFingerprint::of(&cold_ns, &query_tokens[..fp.depth]) == *fp {
+                    has_matching_persisted = true;
+                } else {
+                    has_diverging_persisted = true;
+                }
+            }
+        }
+        if has_matching_persisted {
+            return state
+                .tier
+                .suggested_adopt_timeout_deeper(&cold_ns, ram_depth, query_len);
+        }
+
+        // Skip blocking cold wait when the only deeper bucket entries we know
+        // about diverge from `query_tokens` (either hot RAM already matched
+        // this conversation up to `ram_depth`, or no pre-existing restart
+        // records existed on disk when this cache opened).
+        if (has_diverging_in_flight || has_diverging_persisted)
+            && (ram_depth > 0 || !state.had_preexisting_records)
+        {
+            return None;
+        }
+
+        state
+            .tier
+            .suggested_adopt_timeout_deeper(&cold_ns, ram_depth, query_len)
     }
 
     /// Poll or advance a non-blocking `ColdTier` adoption for `query_tokens`.
@@ -1483,11 +1542,14 @@ impl MiniCpm5PrefixCache {
             return AsyncColdAdoptPoll::Fallback;
         };
 
-        // Wait for any in-flight write for this conversation to finish before adopting.
-        let has_in_flight = state
-            .in_flight_writes
-            .values()
-            .any(|fp| fp.digest == cold_digest && fp.depth > ram_depth && fp.depth <= query_len);
+        // Wait only for an in-flight write whose actual prefix matches
+        // `query_tokens[..fp.depth]`; never stall on a diverging sibling turn.
+        let has_in_flight = state.in_flight_writes.values().any(|fp| {
+            fp.digest == cold_digest
+                && fp.depth > ram_depth
+                && fp.depth <= query_len
+                && ColdCheckpointFingerprint::of(&cold_ns, &query_tokens[..fp.depth]) == *fp
+        });
         if has_in_flight {
             return AsyncColdAdoptPoll::Pending;
         }
@@ -1842,6 +1904,7 @@ struct ActiveMiniCpm5Lane {
     thinking_state: Option<ThinkingBudgetState>,
     streamer: MiniCpm5TextStreamer,
     short_tail_decode_rounds: usize,
+    lookup_index: AsyncLookupIndex,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1932,6 +1995,105 @@ fn should_hold_prefill_for_decode(
 // Resident State & Loader
 // ---------------------------------------------------------------------------
 
+/// Maximum number of pre-tokenized prompts retained between `prefix_affinity()`
+/// probing and `admit_job()` admission so 120K-token prompts are never Jinja-rendered
+/// and BPE-encoded twice.
+const PROMPT_TOKEN_CACHE_CAPACITY: usize = 16;
+
+/// 128-bit + structural fingerprint of every [`GenerationRequest`] field read by
+/// [`MiniCpm5Resident::render_request`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RequestPromptFingerprint {
+    sip_hash: u64,
+    fnv_hash: u64,
+    total_bytes: usize,
+    messages_len: usize,
+    tools_len: usize,
+}
+
+fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h
+}
+
+fn fingerprint_request_prompt(request: &GenerationRequest) -> RequestPromptFingerprint {
+    let mut sip = std::collections::hash_map::DefaultHasher::new();
+    let mut fnv: u64 = 0xCBF2_9CE4_8422_2325;
+    let mut total_bytes = 0usize;
+
+    let mut feed_bytes = |tag: u8, bytes: &[u8]| {
+        tag.hash(&mut sip);
+        bytes.len().hash(&mut sip);
+        bytes.hash(&mut sip);
+        fnv = fnv1a_update(fnv, &[tag]);
+        fnv = fnv1a_update(fnv, &(bytes.len() as u64).to_le_bytes());
+        fnv = fnv1a_update(fnv, bytes);
+        total_bytes = total_bytes.saturating_add(bytes.len());
+    };
+
+    if let Some(ref prompt) = request.prompt {
+        feed_bytes(1, prompt.as_bytes());
+    } else {
+        feed_bytes(0, &[]);
+        for msg in &request.messages {
+            let role_tag: u8 = match msg.role {
+                Role::System => 1,
+                Role::User => 2,
+                Role::Assistant => 3,
+                Role::Tool => 4,
+            };
+            feed_bytes(10 + role_tag, &[]);
+            for part in msg.content.parts() {
+                match part {
+                    ContentPart::Text(t) => feed_bytes(20, t.as_str().as_bytes()),
+                    ContentPart::Visual(_) => feed_bytes(21, b"visual"),
+                }
+            }
+            if let Some(ref rc) = msg.reasoning_content {
+                feed_bytes(22, rc.as_bytes());
+            }
+            for tc in &msg.tool_calls {
+                feed_bytes(23, tc.id.as_bytes());
+                feed_bytes(24, tc.name.as_bytes());
+                let args = tc.arguments.to_string();
+                feed_bytes(25, args.as_bytes());
+            }
+        }
+        let tool_choice_none = matches!(request.tool_choice, Some(ToolChoice::None));
+        feed_bytes(30, &[u8::from(tool_choice_none)]);
+        if !tool_choice_none {
+            for t in &request.tools {
+                feed_bytes(31, t.name.as_bytes());
+                if let Some(ref desc) = t.description {
+                    feed_bytes(32, desc.as_bytes());
+                }
+                if let Some(ref params) = t.parameters {
+                    let s = params.to_string();
+                    feed_bytes(33, s.as_bytes());
+                }
+            }
+        }
+        let think_flag: u8 = match request.enable_thinking {
+            Some(true) => 1,
+            Some(false) => 2,
+            None => 0,
+        };
+        feed_bytes(40, &[think_flag]);
+    }
+
+    RequestPromptFingerprint {
+        sip_hash: sip.finish(),
+        fnv_hash: fnv,
+        total_bytes,
+        messages_len: request.messages.len(),
+        tools_len: request.tools.len(),
+    }
+}
+
 /// Resident execution state for a loaded `minicpm5_moe` model.
 struct MiniCpm5Resident {
     model: MiniCpm5Model,
@@ -1943,9 +2105,11 @@ struct MiniCpm5Resident {
     eos_set: BTreeSet<u32>,
     thinking_boundary: Option<ThinkingBoundary>,
     prefix_cache: MiniCpm5PrefixCache,
+    prompt_token_cache: Mutex<VecDeque<(RequestPromptFingerprint, Vec<u32>)>>,
     memory_guard: MemoryGuard,
     prefill_latency: PrefillLatencyTracker,
     async_decode: AsyncDecodeMode,
+    lookup_speculative_enabled: bool,
     free_samplers: Vec<Sampler>,
     next_run_id: u64,
     #[cfg(test)]
@@ -2023,7 +2187,7 @@ pub(crate) fn load_minicpm5_with_pressure_and_options(
 
     let open_opts = MiniCpm5OpenOptions {
         max_context_tokens: context,
-        max_batch_tokens: 512.min(context.max(max_lanes)),
+        max_batch_tokens: 2048.min(context.max(max_lanes)),
         max_lanes,
         kv: MiniCpm5KvConfig {
             format: config.kv_format,
@@ -2041,6 +2205,12 @@ pub(crate) fn load_minicpm5_with_pressure_and_options(
     extra_kernels.dedup();
     let model = MiniCpm5Model::open_with_extra_kernels(directory, open_opts, &extra_kernels)
         .map_err(|error| EngineError::Device(error.to_string()))?;
+    if config.gpu_keepalive {
+        model
+            .device()
+            .start_gpu_keepalive()
+            .map_err(|error| EngineError::Device(error.to_string()))?;
+    }
 
     let mut eos_set = BTreeSet::new();
     for &id in &model_cfg.stops.eos_token_ids {
@@ -2132,6 +2302,17 @@ pub(crate) fn load_minicpm5_with_pressure_and_options(
         PrefixCacheSummary::Off
     };
 
+    let lookup_speculative_enabled = !options.disable_speculative;
+    let speculative_summary = if lookup_speculative_enabled {
+        SpeculativeSummary::Off {
+            reason: "standalone suffix lookup (W=2..4)".to_string(),
+        }
+    } else {
+        SpeculativeSummary::Off {
+            reason: "disabled (--no-speculative)".to_string(),
+        }
+    };
+
     StartupEntryLog {
         device: DeviceSummary::from_device(model.device()),
         model: ModelSummary {
@@ -2150,9 +2331,7 @@ pub(crate) fn load_minicpm5_with_pressure_and_options(
         } else {
             PrefillAccelerationSummary::gpu_non_dense()
         },
-        speculative: SpeculativeSummary::Off {
-            reason: "none configured".to_string(),
-        },
+        speculative: speculative_summary,
         prefix_cache: prefix_summary,
         experts: Some(ExpertResidencySummary::Resident),
         ple: None,
@@ -2169,10 +2348,12 @@ pub(crate) fn load_minicpm5_with_pressure_and_options(
         eos_set,
         thinking_boundary,
         prefix_cache,
+        prompt_token_cache: Mutex::new(VecDeque::with_capacity(PROMPT_TOKEN_CACHE_CAPACITY)),
         memory_guard: MemoryGuard::new(pressure),
         prefill_latency: PrefillLatencyTracker::default()
             .with_min_contended_rows(MINICPM5_MIN_CONTENDED_CHUNK_ROWS),
         async_decode: AsyncDecodeMode::from_disable_flag(options.disable_async_schedule),
+        lookup_speculative_enabled,
         free_samplers: Vec::with_capacity(max_lanes),
         next_run_id: 0,
         #[cfg(test)]
@@ -2271,18 +2452,34 @@ impl MiniCpm5Resident {
             return None;
         }
 
-        let rendered = match self.render_request(&job.request) {
-            Ok(s) => s,
-            Err(err) => {
-                job.fail(err);
-                return None;
-            }
+        let prompt_fp = fingerprint_request_prompt(&job.request);
+        let cached_prompt_tokens = {
+            let mut guard = self
+                .prompt_token_cache
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            guard
+                .iter()
+                .position(|(fp, _)| *fp == prompt_fp)
+                .and_then(|idx| guard.remove(idx).map(|(_, toks)| toks))
         };
-        let prompt_tokens = match self.tokenizer.encode(&rendered) {
-            Ok(ids) => ids,
-            Err(err) => {
-                job.fail(GenerationError::Tokenizer(err.to_string()));
-                return None;
+        let prompt_tokens = match cached_prompt_tokens {
+            Some(ids) => ids,
+            None => {
+                let rendered = match self.render_request(&job.request) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        job.fail(err);
+                        return None;
+                    }
+                };
+                match self.tokenizer.encode(&rendered) {
+                    Ok(ids) => ids,
+                    Err(err) => {
+                        job.fail(GenerationError::Tokenizer(err.to_string()));
+                        return None;
+                    }
+                }
             }
         };
         if prompt_tokens.is_empty() {
@@ -2648,6 +2845,17 @@ impl MiniCpm5Resident {
             }
         }
 
+        let lookup_window = if self.lookup_speculative_enabled {
+            spec::DEFAULT_LOOKUP_WINDOW_TOKENS
+        } else {
+            0
+        };
+        let mut lookup_index =
+            AsyncLookupIndex::new(&pre.prompt_tokens, Some(pre.max_new_tokens), lookup_window);
+        for &tok in &generated_ids {
+            lookup_index.push_token(tok);
+        }
+
         active.push(ActiveMiniCpm5Lane {
             job: pre.job,
             session: pre.session,
@@ -2666,6 +2874,7 @@ impl MiniCpm5Resident {
             thinking_state: pre.thinking_state,
             streamer: pre.streamer,
             short_tail_decode_rounds: 0,
+            lookup_index,
         });
     }
 
@@ -2911,6 +3120,7 @@ impl MiniCpm5Resident {
     ) -> bool {
         if active.is_empty()
             || !prefilling.is_empty()
+            || self.lookup_speculative_enabled
             || !self.async_decode.is_full()
             || attribution_active()
             || !self.model.supports_lookahead_decode()
@@ -2960,6 +3170,7 @@ impl MiniCpm5Resident {
             lane.generated_ids.push(tok);
             lane.history.push(tok);
             lane.sampler.push_history(tok);
+            lane.lookup_index.push_token(tok);
             if step_idx == 0 {
                 lane.next_input_token = tok;
             } else {
@@ -3246,6 +3457,239 @@ impl MiniCpm5Resident {
         }
     }
 
+    /// Attempt one batched standalone suffix-lookup speculative verification
+    /// step (`W = 2..=4`) across all active lanes, supporting mixed `W = 1`
+    /// (miss) and `W = 2..=4` (hit) lanes in one GPU forward.
+    ///
+    /// Returns `true` if a speculative verify step was executed, or `false` if
+    /// no lane had a suffix match (so the caller runs normal `W = 1` decode
+    /// with zero overhead).
+    fn try_step_lookup_verify_lanes(
+        &mut self,
+        active: &mut Vec<ActiveMiniCpm5Lane>,
+        time_debt: &mut TimeDebtController,
+        intake: &mut ContinuousIntake<'_>,
+    ) -> bool {
+        if !self.lookup_speculative_enabled || attribution_active() || active.is_empty() {
+            return false;
+        }
+        if !active.iter().all(|l| {
+            l.pending_feed_tokens.is_empty() && l.sampler.can_batch_rows() && !l.job.is_cancelled()
+        }) {
+            return false;
+        }
+
+        let context_limit = self.info.context;
+        let max_batch_tokens = self.model.max_batch_tokens();
+        let mut lane_proposals: Vec<Vec<u32>> = Vec::with_capacity(active.len());
+        let mut lane_tokens: Vec<Vec<u32>> = Vec::with_capacity(active.len());
+        let mut any_hit = false;
+        let mut total_rows = 0usize;
+
+        for lane in active.iter_mut() {
+            let rem_gen = lane.max_new_tokens.saturating_sub(lane.generated_ids.len());
+            let rem_ctx = context_limit.saturating_sub(lane.session.seq_len());
+            let max_w = rem_gen.min(rem_ctx).min(LOOKUP_MAX_PROPOSALS + 1);
+            let thinking_blocked = lane
+                .thinking_state
+                .as_ref()
+                .is_some_and(|tb| tb.has_pending_close());
+            let max_prop = if thinking_blocked {
+                0
+            } else {
+                max_w.saturating_sub(1)
+            };
+            let proposals = propose_lookup_tokens(
+                lane.lookup_index.poll_ready(),
+                lane.next_input_token,
+                max_prop,
+                true,
+            );
+            if !proposals.is_empty() {
+                any_hit = true;
+            }
+            let mut toks = Vec::with_capacity(1 + proposals.len());
+            toks.push(lane.next_input_token);
+            toks.extend_from_slice(&proposals);
+            total_rows += toks.len();
+            lane_proposals.push(proposals);
+            lane_tokens.push(toks);
+        }
+
+        if !any_hit || total_rows > max_batch_tokens {
+            return false;
+        }
+
+        // Proactively reclaim KV pool headroom for every verify row across all lanes.
+        let needed_pages: usize = active
+            .iter()
+            .zip(lane_tokens.iter())
+            .map(|(l, toks)| l.session.additional_pages_needed(toks.len()))
+            .sum();
+        if needed_pages > 0 {
+            let pool = Arc::clone(self.model.kv_pool());
+            self.prefix_cache
+                .reclaim_for_pool_headroom(&pool, needed_pages, &[]);
+        }
+
+        let old_seq_lens: Vec<usize> = active.iter().map(|l| l.session.seq_len()).collect();
+        let steps: Vec<u64> = active
+            .iter()
+            .map(|l| l.generated_ids.len() as u64)
+            .collect();
+        let lane_spec_steps: Vec<Vec<SpecDraftStep>> = active
+            .iter()
+            .zip(lane_proposals.iter())
+            .map(|(l, props)| {
+                if !l.sampler.params().is_greedy() && !props.is_empty() {
+                    lookup_spec_draft_steps(props)
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+
+        let t0 = Instant::now();
+        let forward_res = {
+            let mut inputs: Vec<(&mut MiniCpm5Session, &[u32])> = Vec::with_capacity(active.len());
+            let mut samplers: Vec<&mut Sampler> = Vec::with_capacity(active.len());
+            for (lane, toks) in active.iter_mut().zip(lane_tokens.iter()) {
+                inputs.push((&mut lane.session, toks.as_slice()));
+                samplers.push(&mut lane.sampler);
+            }
+            self.model
+                .forward_verify_lanes_with(&mut inputs, |enc, logits, row_offsets| {
+                    for (idx, sampler) in samplers.iter_mut().enumerate() {
+                        let w = lane_tokens[idx].len();
+                        if sampler.params().is_greedy() || w == 1 {
+                            sampler.encode_draw_rows(
+                                enc,
+                                logits,
+                                row_offsets[idx],
+                                w,
+                                steps[idx],
+                            )?;
+                        } else {
+                            sampler.encode_spec_reject_rows(
+                                enc,
+                                logits,
+                                row_offsets[idx],
+                                &lane_spec_steps[idx],
+                                steps[idx],
+                            )?;
+                        }
+                    }
+                    Ok(())
+                })
+        };
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        time_debt.record_decode_round(elapsed_ms);
+        #[cfg(test)]
+        {
+            self.decode_forward_count += 1;
+        }
+
+        if let Err(err) = forward_res {
+            let msg = err.to_string();
+            for lane in active.drain(..) {
+                let events = Arc::clone(&lane.job.events);
+                self.recycle_sampler(lane.sampler);
+                lane.job.fail(GenerationError::Device(msg.clone()));
+                intake.forget_job(&events);
+            }
+            return true;
+        }
+
+        let close_inject_tokens = self
+            .thinking_boundary
+            .as_ref()
+            .map(|b| b.close_inject_tokens.clone())
+            .unwrap_or_default();
+
+        let mut survivors = Vec::with_capacity(active.len());
+        for (idx, mut lane) in active.drain(..).enumerate() {
+            lane.short_tail_decode_rounds = lane.short_tail_decode_rounds.saturating_add(1);
+            let w = lane_tokens[idx].len();
+            let old_len = old_seq_lens[idx];
+            let resolved: Result<(Vec<u32>, usize), GenerationError> =
+                if lane.sampler.params().is_greedy() || w == 1 {
+                    match lane.sampler.read_draw_rows_outcomes(w) {
+                        Err(err) => Err(map_minicpm5_gpu_error(err)),
+                        Ok(outcomes) => {
+                            let mut drawn = Vec::with_capacity(w);
+                            let mut err_opt = None;
+                            for res in outcomes {
+                                match res {
+                                    Ok(tok) => drawn.push(tok),
+                                    Err(err) => {
+                                        err_opt = Some(map_minicpm5_gpu_error(err));
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(err) = err_opt {
+                                Err(err)
+                            } else if w == 1 {
+                                Ok((drawn, 1))
+                            } else {
+                                Ok(resolve_greedy_verify(&lane_proposals[idx], &drawn))
+                            }
+                        }
+                    }
+                } else {
+                    match lane
+                        .sampler
+                        .read_spec_reject_outcomes(&lane_spec_steps[idx])
+                    {
+                        Err(err) => Err(map_minicpm5_gpu_error(err)),
+                        Ok((outcomes, bonus)) => resolve_stochastic_verify(&outcomes, bonus),
+                    }
+                };
+
+            let (emitted, surviving_rows) = match resolved {
+                Ok(pair) => pair,
+                Err(err) => {
+                    lane.session.truncate(old_len);
+                    let events = Arc::clone(&lane.job.events);
+                    self.recycle_sampler(lane.sampler);
+                    lane.job.fail(err);
+                    intake.forget_job(&events);
+                    continue;
+                }
+            };
+
+            let mut finished: Option<(FinishReason, Option<String>)> = None;
+            let mut keep_rows = surviving_rows;
+            for (emit_idx, &tok) in emitted.iter().enumerate() {
+                if let Some((reason, matched_stop)) =
+                    self.apply_sampled_token(&mut lane, tok, &close_inject_tokens)
+                {
+                    keep_rows = (emit_idx + 1).min(surviving_rows);
+                    finished = Some((reason, matched_stop));
+                    break;
+                }
+                if !lane.pending_feed_tokens.is_empty() {
+                    // Thinking-budget closure queued injected tokens; roll back
+                    // any speculative rows after this trigger token.
+                    keep_rows = (emit_idx + 1).min(surviving_rows);
+                    break;
+                }
+            }
+
+            lane.session.truncate(old_len + keep_rows);
+
+            if let Some((reason, matched_stop)) = finished {
+                self.finish_active_lane(lane, reason, matched_stop, intake);
+            } else if lane.session.seq_len() >= context_limit {
+                self.finish_active_lane(lane, FinishReason::ContextFull, None, intake);
+            } else {
+                survivors.push(lane);
+            }
+        }
+        *active = survivors;
+        true
+    }
+
     /// Advance all active decoding lanes in ONE batched GPU forward
     /// (`forward_decode_batch` or GPU-sampled single step), sharing all weights
     /// across concurrent lanes.
@@ -3527,25 +3971,49 @@ impl Resident for MiniCpm5Resident {
         if !self.prefix_cache.enabled {
             return PrefixAffinity::default();
         }
+        let fp = fingerprint_request_prompt(request);
+        let compute_affinity = |tokens: &[u32]| -> PrefixAffinity {
+            let matched = self.prefix_cache.probe_match_len(tokens);
+            let page_size = self.model.kv_layout().page_size;
+            let prefix_hash = if tokens.len() >= page_size {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                tokens[..page_size].hash(&mut hasher);
+                hasher.finish()
+            } else {
+                0
+            };
+            PrefixAffinity {
+                matched_tokens: matched,
+                prefix_hash,
+            }
+        };
+        {
+            let guard = self
+                .prompt_token_cache
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some((_, cached)) = guard.iter().find(|(k, _)| *k == fp) {
+                return compute_affinity(cached);
+            }
+        }
         let Ok(rendered) = self.render_request(request) else {
             return PrefixAffinity::default();
         };
         let Ok(tokens) = self.tokenizer.encode(&rendered) else {
             return PrefixAffinity::default();
         };
-        let matched = self.prefix_cache.probe_match_len(&tokens);
-        let page_size = self.model.kv_layout().page_size;
-        let prefix_hash = if tokens.len() >= page_size {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            tokens[..page_size].hash(&mut hasher);
-            hasher.finish()
-        } else {
-            0
-        };
-        PrefixAffinity {
-            matched_tokens: matched,
-            prefix_hash,
+        let affinity = compute_affinity(&tokens);
+        let mut guard = self
+            .prompt_token_cache
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if !guard.iter().any(|(k, _)| *k == fp) {
+            if guard.len() >= PROMPT_TOKEN_CACHE_CAPACITY {
+                guard.pop_front();
+            }
+            guard.push_back((fp, tokens));
         }
+        affinity
     }
 
     fn on_memory_pressure(&mut self) {
@@ -3627,7 +4095,9 @@ impl Resident for MiniCpm5Resident {
             }
 
             if !active.is_empty() {
-                if self.can_run_lookahead_decode(&active, &prefilling) {
+                if self.try_step_lookup_verify_lanes(&mut active, &mut time_debt, intake) {
+                    // Verified W=2..4 suffix-lookup proposals in one batched GPU forward.
+                } else if self.can_run_lookahead_decode(&active, &prefilling) {
                     self.run_lookahead_decode_lanes(
                         &mut active,
                         &mut prefilling,
@@ -3657,6 +4127,83 @@ impl Resident for MiniCpm5Resident {
     fn kv_used_pages(&self) -> usize {
         self.model.kv_pool().used_pages()
     }
+}
+
+/// Query `index` for `1..=max_proposals` suffix-matched continuation tokens
+/// gated on `match_tokens >= LOOKUP_MIN_MATCH_TOKENS` (`4`).
+fn propose_lookup_tokens(
+    index: &LookupIndex,
+    anchor: u32,
+    max_proposals: usize,
+    enabled: bool,
+) -> Vec<u32> {
+    if !enabled || max_proposals == 0 || index.len() < LOOKUP_MIN_MATCH_TOKENS {
+        return Vec::new();
+    }
+    let matched = if index.tokens().last() == Some(&anchor) {
+        index.longest_suffix_match(max_proposals)
+    } else {
+        index.longest_suffix_match_with_anchor(anchor, max_proposals)
+    };
+    match matched {
+        Some(m) if m.match_tokens >= LOOKUP_MIN_MATCH_TOKENS => m.proposals,
+        _ => Vec::new(),
+    }
+}
+
+/// Convert deterministic lookup proposals into point-mass [`SpecDraftStep`]s
+/// (`q(x_i) = 1` at `draft_token`, `0` elsewhere) for 100% lossless Leviathan
+/// GPU rejection sampling (`u < p(x_i)` accept, residual `p(x)/(1 - p(x_i))`
+/// for `x != x_i` on reject).
+fn lookup_spec_draft_steps(proposals: &[u32]) -> Vec<SpecDraftStep> {
+    proposals
+        .iter()
+        .map(|&tok| SpecDraftStep {
+            draft_token: tok,
+            draft_prob: 1.0,
+            cand_ids: vec![tok],
+            cand_probs: vec![1.0],
+        })
+        .collect()
+}
+
+/// Resolve greedy verification over `proposals` (len `k`) and target argmax
+/// draws `drawn` (len `k + 1`), returning `(emitted_tokens, surviving_kv_rows)`.
+fn resolve_greedy_verify(proposals: &[u32], drawn: &[u32]) -> (Vec<u32>, usize) {
+    debug_assert_eq!(drawn.len(), proposals.len() + 1);
+    let mut emitted = Vec::with_capacity(drawn.len());
+    for (idx, &prop) in proposals.iter().enumerate() {
+        let target_tok = drawn[idx];
+        emitted.push(target_tok);
+        if target_tok != prop {
+            return (emitted, idx + 1);
+        }
+    }
+    emitted.push(drawn[proposals.len()]);
+    (emitted, proposals.len() + 1)
+}
+
+/// Resolve lossless stochastic verification outcomes from
+/// [`Sampler::read_spec_reject_outcomes`], returning
+/// `(emitted_tokens, surviving_kv_rows)`.
+fn resolve_stochastic_verify(
+    outcomes: &[SpecRowOutcome],
+    bonus: Result<u32, GpuError>,
+) -> Result<(Vec<u32>, usize), GenerationError> {
+    let mut emitted = Vec::with_capacity(outcomes.len() + 1);
+    for (idx, &outcome) in outcomes.iter().enumerate() {
+        match outcome {
+            SpecRowOutcome::Accepted(tok) => emitted.push(tok),
+            SpecRowOutcome::Rejected(res_tok) => {
+                emitted.push(res_tok);
+                return Ok((emitted, idx + 1));
+            }
+            SpecRowOutcome::NoCandidates => return Err(GenerationError::NoCandidates),
+        }
+    }
+    let bonus_tok = bonus.map_err(map_minicpm5_gpu_error)?;
+    emitted.push(bonus_tok);
+    Ok((emitted, outcomes.len() + 1))
 }
 
 fn valid_utf8_prefix_len(bytes: &[u8]) -> usize {
@@ -4169,6 +4716,221 @@ mod tests {
             s1_grow.len(),
             "grown Session 1 must stay hot"
         );
+    }
+
+    #[test]
+    fn diverging_turn_skips_cold_self_stall_while_extending_turn_adopts() {
+        let cold_dir = std::env::temp_dir().join(format!(
+            "genie-minicpm5-cold-self-stall-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cold_dir);
+        let page_bytes = 64usize;
+        let cfg = test_prefix_cfg(1024 * 1024, Some(cold_dir.clone()));
+        let mut cache = MiniCpm5PrefixCache::new(
+            &cfg,
+            KvFormat::Bf16,
+            "minicpm5_moe/2L".into(),
+            "weights-self-stall".into(),
+            2,
+        )
+        .unwrap();
+        cache.open_cold(&cfg, None, false).unwrap();
+
+        // Turn N: 4096 tokens (128 pages of 32 tokens) persisted to ColdTier.
+        let shared_len = 2560usize;
+        let turn_n_len = 4096usize;
+        let mut turn_n: Vec<u32> = (0..shared_len as u32).map(|i| 10_000 + i).collect();
+        turn_n.extend((0..(turn_n_len - shared_len) as u32).map(|i| 20_000 + i));
+        let pages_n = vec![vec![7u8; page_bytes]; turn_n_len / 32];
+        cache.store_synthetic_pages(
+            &turn_n,
+            &pages_n,
+            MiniCpm5PrefixEntryKind::Ordinary,
+            ColdPersistMode::Immediate,
+        );
+
+        // Diverging Turn N+1 shares the first 2560 tokens (same cold bucket as
+        // Turn N since bucket_tokens = 2048), diverges at token 2560, and has
+        // total prompt length 4608 (> turn_n_len).
+        let mut diverging = turn_n[..shared_len].to_vec();
+        diverging.extend((0..2048u32).map(|i| 90_000 + i));
+        assert!(
+            cache.cold_deeper_timeout(&diverging, shared_len).is_none(),
+            "diverging turn must never stall waiting on a sibling turn's cold write"
+        );
+
+        // Extending Turn N+1 matches all 4096 tokens of Turn N; with a shallower
+        // hot hit (e.g. 2560), it must still see the deeper cold candidate.
+        let mut extending = turn_n.clone();
+        extending.extend((0..512u32).map(|i| 50_000 + i));
+        assert!(
+            cache.cold_deeper_timeout(&extending, shared_len).is_some(),
+            "genuinely extending turn must still adopt deeper cold checkpoint"
+        );
+
+        // Wait for the async cold write to finish persisting and re-verify both!
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            cache.poll_cold(cold_unix_ms());
+            if cache
+                .cold
+                .as_ref()
+                .is_some_and(|c| c.in_flight_writes.is_empty() && !c.persisted.is_empty())
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            cache.cold_deeper_timeout(&diverging, shared_len).is_none(),
+            "diverging turn must also skip persisted sibling record in ColdTier"
+        );
+        assert!(
+            cache.cold_deeper_timeout(&extending, shared_len).is_some(),
+            "extending turn must still adopt persisted deeper cold checkpoint"
+        );
+
+        cache.shutdown_cold();
+        let _ = std::fs::remove_dir_all(&cold_dir);
+    }
+
+    #[test]
+    fn lookup_speculation_gating_respects_min_match_len_and_disable_flag() {
+        // 3-token match (< LOOKUP_MIN_MATCH_TOKENS = 4) must NOT trigger.
+        let short_idx = LookupIndex::from_tokens(&[10, 20, 30, 99, 100, 101, 10, 20, 30]);
+        assert!(
+            propose_lookup_tokens(&short_idx, 30, LOOKUP_MAX_PROPOSALS, true).is_empty(),
+            "3-token suffix match must not trigger speculation"
+        );
+
+        // 4-token match (>= 4) proposes up to 3 continuation tokens (W = 4).
+        let hit_idx =
+            LookupIndex::from_tokens(&[10, 20, 30, 40, 100, 101, 102, 103, 10, 20, 30, 40]);
+        let props = propose_lookup_tokens(&hit_idx, 40, LOOKUP_MAX_PROPOSALS, true);
+        assert_eq!(props, vec![100, 101, 102]);
+
+        // `--no-speculative` (`enabled = false`) disables proposals cleanly.
+        assert!(
+            propose_lookup_tokens(&hit_idx, 40, LOOKUP_MAX_PROPOSALS, false).is_empty(),
+            "disabled lookup speculation must emit zero proposals"
+        );
+
+        // External anchor (anchor not yet pushed into index) also works cleanly.
+        let ext_idx = LookupIndex::from_tokens(&[10, 20, 30, 40, 200, 201, 10, 20, 30]);
+        assert_eq!(
+            propose_lookup_tokens(&ext_idx, 40, LOOKUP_MAX_PROPOSALS, true),
+            vec![200, 201, 10]
+        );
+    }
+
+    #[test]
+    fn lookup_greedy_verify_accept_partial_reject_and_page_rollback_math() {
+        let proposals = [100u32, 101, 102];
+        let page_size = 32usize;
+        let old_len = 31usize; // 1 page; adding 4 rows allocates a 2nd page (35 tokens).
+
+        // 1. Accept all 3 proposals + bonus token 103 -> 4 emitted, 4 surviving rows (2 pages).
+        let (emitted, surviving) = resolve_greedy_verify(&proposals, &[100, 101, 102, 103]);
+        assert_eq!(emitted, vec![100, 101, 102, 103]);
+        assert_eq!(surviving, 4);
+        assert_eq!((old_len + surviving).div_ceil(page_size), 2);
+
+        // 2. Partial accept (proposal 0 matches, proposal 1 mismatches -> 555) -> 2 emitted, 2 surviving rows.
+        let (emitted, surviving) = resolve_greedy_verify(&proposals, &[100, 555, 102, 103]);
+        assert_eq!(emitted, vec![100, 555]);
+        assert_eq!(surviving, 2);
+        assert_eq!((old_len + surviving).div_ceil(page_size), 2);
+
+        // 3. Reject first proposal (0 mismatches -> 777) -> 1 emitted, 1 surviving row ->
+        //    truncating back to old_len + 1 = 32 releases the extra trailing page!
+        let (emitted, surviving) = resolve_greedy_verify(&proposals, &[777, 101, 102, 103]);
+        assert_eq!(emitted, vec![777]);
+        assert_eq!(surviving, 1);
+        assert_eq!((old_len + surviving).div_ceil(page_size), 1);
+    }
+
+    #[test]
+    fn lookup_stochastic_verify_outcomes_and_exact_target_distribution_preservation() {
+        // 1. Verify point-mass SpecDraftStep construction and resolve_stochastic_verify cases.
+        let steps = lookup_spec_draft_steps(&[42, 43, 44]);
+        assert_eq!(steps.len(), 3);
+        for (step, &tok) in steps.iter().zip(&[42u32, 43, 44]) {
+            assert_eq!(step.draft_token, tok);
+            assert_eq!(step.draft_prob, 1.0);
+            assert_eq!(step.cand_ids, vec![tok]);
+            assert_eq!(step.cand_probs, vec![1.0]);
+        }
+
+        // Accept all + bonus
+        let (emitted, surviving) = resolve_stochastic_verify(
+            &[
+                SpecRowOutcome::Accepted(42),
+                SpecRowOutcome::Accepted(43),
+                SpecRowOutcome::Accepted(44),
+            ],
+            Ok(45),
+        )
+        .unwrap();
+        assert_eq!(emitted, vec![42, 43, 44, 45]);
+        assert_eq!(surviving, 4);
+
+        // Partial accept then reject
+        let (emitted, surviving) = resolve_stochastic_verify(
+            &[
+                SpecRowOutcome::Accepted(42),
+                SpecRowOutcome::Rejected(99),
+                SpecRowOutcome::Accepted(44),
+            ],
+            Ok(45),
+        )
+        .unwrap();
+        assert_eq!(emitted, vec![42, 99]);
+        assert_eq!(surviving, 2);
+
+        // Reject first
+        let (emitted, surviving) = resolve_stochastic_verify(
+            &[SpecRowOutcome::Rejected(77), SpecRowOutcome::Accepted(43)],
+            Ok(45),
+        )
+        .unwrap();
+        assert_eq!(emitted, vec![77]);
+        assert_eq!(surviving, 1);
+
+        // 2. Exact mathematical losslessness proof for point-mass lookup proposal q(x) = 1_{x == d}:
+        //    Accept if u < p(d); on reject sample from residual norm(max(0, p - q)), which is
+        //    p(x) / (1 - p(d)) for x != d and 0 for x == d.
+        //    Verify across every possible draft token d in a non-uniform distribution that the
+        //    analytical marginal output distribution equals target p identically (<= 1e-6).
+        let target_p = [0.05f64, 0.12, 0.38, 0.25, 0.20];
+        for draft_d in 0..target_p.len() {
+            let p_d = target_p[draft_d];
+            let reject_prob = 1.0 - p_d;
+            let mut marginal = [0.0f64; 5];
+            // Accept branch contributes p_d to draft_d.
+            marginal[draft_d] += p_d;
+            // Residual branch normalizes max(0, p(x) - 1_{x == d}).
+            let mut residual_sum = 0.0f64;
+            let mut residual = [0.0f64; 5];
+            for x in 0..target_p.len() {
+                let q_x = if x == draft_d { 1.0 } else { 0.0 };
+                residual[x] = (target_p[x] - q_x).max(0.0);
+                residual_sum += residual[x];
+            }
+            for x in 0..target_p.len() {
+                if residual_sum > 0.0 {
+                    marginal[x] += reject_prob * (residual[x] / residual_sum);
+                }
+            }
+            for x in 0..target_p.len() {
+                assert!(
+                    (marginal[x] - target_p[x]).abs() < 1e-12,
+                    "point-mass rejection marginal mismatch for draft={draft_d}, x={x}: got {}, want {}",
+                    marginal[x],
+                    target_p[x]
+                );
+            }
+        }
     }
 
     #[cfg(feature = "device-tests")]

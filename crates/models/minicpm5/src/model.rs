@@ -56,6 +56,9 @@ use metal::nn::quant_tensor::{
     ATTENTION_PREFILL_TENSOR_PAGED_SPLIT_HD256_INT8_KERNEL, ATTENTION_TENSOR_SPLIT_COMBINE_KERNEL,
     QUANT_TENSOR_KERNELS,
 };
+use metal::nn::quant_tensor::{
+    encode_attention_decode_tensor_paged_split_stage_at, encode_attention_tensor_split_combine_at,
+};
 use metal::nn::relpos_prefill::MoeTensorPrefillScratch;
 use metal::nn::{
     attention_split_count, encode_add, encode_attention_combine,
@@ -327,6 +330,21 @@ impl MiniCpm5Session {
     pub fn reset(&mut self) {
         self.pages.clear();
         self.seq_len = 0;
+    }
+
+    /// Truncate the session's KV cache back to `new_seq_len` (no-op if
+    /// `new_seq_len >= self.seq_len`), releasing any trailing physical pages
+    /// beyond `new_seq_len.div_ceil(page_size)` back to the pool.
+    ///
+    /// Safe for speculative rejection rollback because MiniCPM5 is pure paged
+    /// attention with no recurrent state outside the KV pages.
+    pub fn truncate(&mut self, new_seq_len: usize) {
+        if new_seq_len >= self.seq_len {
+            return;
+        }
+        self.seq_len = new_seq_len;
+        let needed_pages = new_seq_len.div_ceil(self.page_size);
+        self.pages.truncate(needed_pages);
     }
 
     /// Capture an immutable checkpoint of all full pages currently populated.
@@ -950,29 +968,47 @@ impl MiniCpm5Model {
     ) -> Result<(), MiniCpm5ModelError> {
         let mut need_partial = 0usize;
         let mut need_meta = 0usize;
-        for &shape in shapes {
-            let total_kv = shape.offset + shape.tokens;
-            if shape.tokens >= 2
-                && self.activation_format != ActivationFormat::Fp32
-                && self.device.supports_w4a8_mxu()
-                && uses_attention_prefill_tensor_paged_split(self.kv_layout, shape)
-            {
-                let plan = tensor_split_attn_plan(self.kv_layout, shape)?;
-                need_partial = need_partial.max(plan.partial_bytes);
-                need_meta = need_meta.max(plan.meta_bytes);
-            } else if shape.tokens == 1
-                && self.activation_format != ActivationFormat::Fp32
-                && self.device.supports_w4a8_mxu()
-                && uses_attention_decode_tensor_paged_split(self.kv_layout, shape)
-            {
+        let can_batch_decode_split = shapes.len() >= 2
+            && self.activation_format != ActivationFormat::Fp32
+            && self.device.supports_w4a8_mxu()
+            && shapes.iter().all(|&s| {
+                s.tokens == 1 && uses_attention_decode_tensor_paged_split(self.kv_layout, s)
+            });
+        if can_batch_decode_split {
+            let mut sum_partial = 0usize;
+            let mut sum_meta = 0usize;
+            for &shape in shapes {
                 let plan = tensor_split_decode_attn_plan(self.kv_layout, shape)?;
-                need_partial = need_partial.max(plan.partial_bytes);
-                need_meta = need_meta.max(plan.meta_bytes);
-            } else if shape.tokens == 1 {
-                let splits = attention_split_count(total_kv);
-                if splits > 1 {
-                    need_partial = need_partial.max(splits * shape.qheads * shape.head_dim * 4);
-                    need_meta = need_meta.max(splits * shape.qheads * 2 * 4);
+                sum_partial += (plan.partial_bytes + 15) & !15;
+                sum_meta += (plan.meta_bytes + 15) & !15;
+            }
+            need_partial = need_partial.max(sum_partial);
+            need_meta = need_meta.max(sum_meta);
+        } else {
+            for &shape in shapes {
+                let total_kv = shape.offset + shape.tokens;
+                if shape.tokens >= 2
+                    && self.activation_format != ActivationFormat::Fp32
+                    && self.device.supports_w4a8_mxu()
+                    && uses_attention_prefill_tensor_paged_split(self.kv_layout, shape)
+                {
+                    let plan = tensor_split_attn_plan(self.kv_layout, shape)?;
+                    need_partial = need_partial.max(plan.partial_bytes);
+                    need_meta = need_meta.max(plan.meta_bytes);
+                } else if shape.tokens == 1
+                    && self.activation_format != ActivationFormat::Fp32
+                    && self.device.supports_w4a8_mxu()
+                    && uses_attention_decode_tensor_paged_split(self.kv_layout, shape)
+                {
+                    let plan = tensor_split_decode_attn_plan(self.kv_layout, shape)?;
+                    need_partial = need_partial.max(plan.partial_bytes);
+                    need_meta = need_meta.max(plan.meta_bytes);
+                } else if shape.tokens == 1 {
+                    let splits = attention_split_count(total_kv);
+                    if splits > 1 {
+                        need_partial = need_partial.max(splits * shape.qheads * shape.head_dim * 4);
+                        need_meta = need_meta.max(splits * shape.qheads * 2 * 4);
+                    }
                 }
             }
         }
@@ -1294,6 +1330,21 @@ impl MiniCpm5Model {
                         q_rotated,
                         &self.ws.page_table[slot],
                         &self.ws.attn_out,
+                    )?;
+                    false
+                } else if self.activation_format != ActivationFormat::Fp32
+                    && encoder.supports_w4a8_mxu()
+                    && lane_shapes.iter().all(|&s| {
+                        s.tokens == 1 && uses_attention_decode_tensor_paged_split(self.kv_layout, s)
+                    })
+                {
+                    self.encode_batched_decode_tensor_paged_split(
+                        &encoder,
+                        layer_idx,
+                        &lane_shapes,
+                        q_rotated,
+                        &self.ws.page_table[slot],
+                        pt_stride,
                     )?;
                     false
                 } else {
@@ -1978,6 +2029,23 @@ impl MiniCpm5Model {
                         gate_opt,
                     )?;
                     gate_opt.is_some()
+                } else if max_lane_rows == 1
+                    && num_lanes >= 2
+                    && self.activation_format != ActivationFormat::Fp32
+                    && encoder.supports_w4a8_mxu()
+                    && lane_shapes.iter().all(|&s| {
+                        s.tokens == 1 && uses_attention_decode_tensor_paged_split(self.kv_layout, s)
+                    })
+                {
+                    self.encode_batched_decode_tensor_paged_split(
+                        &encoder,
+                        layer_idx,
+                        &lane_shapes,
+                        q_rotated,
+                        &self.ws.page_table[0],
+                        pt_stride,
+                    )?;
+                    false
                 } else {
                     for (lane_idx, &shape) in lane_shapes.iter().enumerate() {
                         let row_off = row_offsets[lane_idx];
@@ -2099,6 +2167,338 @@ impl MiniCpm5Model {
             }
         }
         Ok(results)
+    }
+
+    /// Execute a multi-lane speculative verification forward where each lane `i`
+    /// feeds `tokens_i.len() >= 1` tokens (supporting mixed `W = 1` and
+    /// `W = 2..=4` lanes in the same continuous-batching step), project ALL
+    /// `total_rows` through `lm_head` into `ws.logits_out`, and invoke
+    /// `after_logits(encoder, logits_buf, row_offsets)` inside the same command
+    /// buffer before finishing.
+    ///
+    /// Advances each session's `seq_len` by `tokens_i.len()`; callers roll back
+    /// rejected trailing tokens via [`MiniCpm5Session::truncate`].
+    pub fn forward_verify_lanes_with<F>(
+        &mut self,
+        lanes: &mut [(&mut MiniCpm5Session, &[u32])],
+        after_logits: F,
+    ) -> Result<(), MiniCpm5ModelError>
+    where
+        F: FnOnce(&Encoder<'_>, &Buffer, &[usize]) -> Result<(), GpuError>,
+    {
+        let num_lanes = lanes.len();
+        if num_lanes == 0 || num_lanes > self.ws.max_lanes {
+            return Err(MiniCpm5ModelError::InvalidInput(format!(
+                "invalid verify lane count {num_lanes} (max {})",
+                self.ws.max_lanes
+            )));
+        }
+
+        let h = self.config.hidden_size;
+        let num_q = self.config.num_attention_heads;
+        let num_kv = self.config.num_key_value_heads;
+        let hd = self.config.head_dim;
+        let attn_dim = num_q * hd;
+        let kv_dim = self.config.kv_proj_out_features();
+        let pt_stride = self.ws.page_table_stride;
+
+        let mut total_rows = 0usize;
+        let mut max_lane_rows = 0usize;
+        let mut row_offsets = Vec::with_capacity(num_lanes);
+        let mut lane_offsets = Vec::with_capacity(num_lanes);
+        let mut lane_shapes = Vec::with_capacity(num_lanes);
+
+        for (sess, toks) in lanes.iter() {
+            if toks.is_empty() {
+                return Err(MiniCpm5ModelError::InvalidInput(
+                    "every lane in forward_verify_lanes_with must supply at least 1 token".into(),
+                ));
+            }
+            for &tok in *toks {
+                if (tok as usize) >= self.config.vocab_size {
+                    return Err(MiniCpm5ModelError::InvalidInput(format!(
+                        "token ID {tok} out of range for vocab_size {}",
+                        self.config.vocab_size
+                    )));
+                }
+            }
+            let end_tokens = sess.seq_len.checked_add(toks.len()).ok_or_else(|| {
+                MiniCpm5ModelError::InvalidInput("sequence length overflow".into())
+            })?;
+            if end_tokens > sess.max_context_tokens {
+                return Err(MiniCpm5ModelError::ContextExceeded {
+                    requested: end_tokens,
+                    limit: sess.max_context_tokens,
+                });
+            }
+            row_offsets.push(total_rows);
+            lane_offsets.push(sess.seq_len);
+            lane_shapes.push(AttentionShape {
+                tokens: toks.len(),
+                qheads: num_q,
+                kv_heads: num_kv,
+                head_dim: hd,
+                offset: sess.seq_len,
+                capacity: self.max_context_tokens,
+                scale: 1.0 / (hd as f32).sqrt(),
+            });
+            total_rows += toks.len();
+            max_lane_rows = max_lane_rows.max(toks.len());
+        }
+        if total_rows > self.ws.max_tokens {
+            return Err(MiniCpm5ModelError::InvalidInput(format!(
+                "verify forward total rows {total_rows} exceeds max_batch_tokens {}",
+                self.ws.max_tokens
+            )));
+        }
+
+        self.ensure_attention_scratch_for_shapes(&lane_shapes)?;
+
+        let mut tok_bytes = Vec::with_capacity(total_rows * 4);
+        for (lane_idx, (sess, toks)) in lanes.iter_mut().enumerate() {
+            for &tok in *toks {
+                tok_bytes.extend_from_slice(&tok.to_le_bytes());
+            }
+            let page_ids = sess.ensure_writable_pages(&self.kv_pool, toks.len())?;
+            let mut pt_bytes = Vec::with_capacity(page_ids.len() * 4);
+            for &pid in &page_ids {
+                pt_bytes.extend_from_slice(&pid.to_le_bytes());
+            }
+            self.ws.page_table[0].write_range(lane_idx * pt_stride * 4, &pt_bytes)?;
+        }
+        self.ws.token_ids[0].write_range(0, &tok_bytes)?;
+
+        let use_fused_batch_qkv = max_lane_rows <= MULTIROW_MAX_Q_LEN;
+        if use_fused_batch_qkv {
+            let mut desc_words = Vec::with_capacity(num_lanes * PagedBatchLaneDesc::WORDS);
+            for lane_idx in 0..num_lanes {
+                let w = lanes[lane_idx].1.len();
+                let mut depths = [0u32; MULTIROW_MAX_Q_LEN];
+                let mut ancestor_masks = [0u32; MULTIROW_MAX_Q_LEN];
+                for r in 0..w {
+                    depths[r] = r as u32;
+                    ancestor_masks[r] = ((1u64 << (r + 1)) - 1) as u32;
+                }
+                PagedBatchLaneDesc {
+                    row_offset: row_offsets[lane_idx] as u32,
+                    rows: w as u32,
+                    token_base: lane_offsets[lane_idx] as u32,
+                    rotary_angle: lane_offsets[lane_idx] as u32,
+                    splits: 1,
+                    chunk: 0,
+                    partial_offset: 0,
+                    meta_offset: 0,
+                    depths,
+                    ancestor_masks,
+                }
+                .push_words(&mut desc_words);
+            }
+            let mut desc_bytes = Vec::with_capacity(desc_words.len() * 4);
+            for word in desc_words {
+                desc_bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            self.ws.batch_lanes[0].write_range(0, &desc_bytes)?;
+        }
+
+        let encoder = self.device.encode()?;
+
+        let encode_result: Result<(), MiniCpm5ModelError> = (|| {
+            // 1. Batched embedding gather -> ws.hidden [total_rows, h].
+            encode_embed_gather(
+                &encoder,
+                total_rows,
+                self.config.vocab_size,
+                h,
+                self.weights.embed_tokens.as_embed_weight(),
+                &self.ws.token_ids[0],
+                &self.ws.hidden,
+            )?;
+
+            // 2. Transformer layers.
+            let num_layers = self.weights.layers.len();
+            let mut input_norm_ready = false;
+            for (layer_idx, layer) in self.weights.layers.iter().enumerate() {
+                let fuse_qgate_rope = use_fused_batch_qkv && self.config.use_gated_attention;
+                let (q_for_rope, k_for_rope, v_for_rope) = self.encode_layer_qkv_and_split(
+                    &encoder,
+                    layer,
+                    total_rows,
+                    fuse_qgate_rope,
+                    input_norm_ready,
+                )?;
+
+                let q_rotated = if fuse_qgate_rope {
+                    encode_rope_qgate_kv_paged_batch(
+                        &encoder,
+                        self.kv_layout,
+                        layer_idx,
+                        PagedBatchQkvConfig {
+                            page_table_stride: pt_stride,
+                            num_lanes,
+                            max_rows: max_lane_rows,
+                            num_q_heads: num_q,
+                            rotary_dim: hd,
+                            theta_base: self.config.rope_theta,
+                        },
+                        &q_for_rope,
+                        &self.ws.q_buf,
+                        &self.ws.gate_buf,
+                        &k_for_rope,
+                        &v_for_rope,
+                        self.kv_pool.buffer(),
+                        &self.ws.page_table[0],
+                        &self.ws.batch_lanes[0],
+                    )?;
+                    &self.ws.q_buf
+                } else if use_fused_batch_qkv {
+                    encode_rope_qkv_paged_batch_tree(
+                        &encoder,
+                        self.kv_layout,
+                        layer_idx,
+                        PagedBatchQkvConfig {
+                            page_table_stride: pt_stride,
+                            num_lanes,
+                            max_rows: max_lane_rows,
+                            num_q_heads: num_q,
+                            rotary_dim: hd,
+                            theta_base: self.config.rope_theta,
+                        },
+                        &q_for_rope,
+                        &self.ws.q_proj_out,
+                        &k_for_rope,
+                        &v_for_rope,
+                        self.kv_pool.buffer(),
+                        &self.ws.page_table[0],
+                        &self.ws.batch_lanes[0],
+                    )?;
+                    &self.ws.q_proj_out
+                } else {
+                    for lane_idx in 0..num_lanes {
+                        let w = lanes[lane_idx].1.len();
+                        let row_off = row_offsets[lane_idx];
+                        let seq_off = lane_offsets[lane_idx];
+                        let q_byte_off = row_off * attn_dim * 4;
+                        let q_byte_len = w * attn_dim * 4;
+                        let kv_byte_off = row_off * kv_dim * 4;
+                        let q_in_view =
+                            self.device
+                                .buffer_view(&q_for_rope, q_byte_off, q_byte_len)?;
+                        let q_out_view =
+                            self.device
+                                .buffer_view(&self.ws.q_proj_out, q_byte_off, q_byte_len)?;
+                        let pt_view = self.device.buffer_view(
+                            &self.ws.page_table[0],
+                            lane_idx * pt_stride * 4,
+                            pt_stride * 4,
+                        )?;
+                        encode_rope_q(
+                            &encoder,
+                            &q_in_view,
+                            &q_out_view,
+                            num_q,
+                            hd,
+                            w,
+                            hd,
+                            seq_off,
+                            self.config.rope_theta,
+                        )?;
+                        encode_rope_k_paged(
+                            &encoder,
+                            self.kv_layout,
+                            layer_idx,
+                            &k_for_rope,
+                            kv_byte_off,
+                            self.kv_pool.buffer(),
+                            &pt_view,
+                            w,
+                            seq_off,
+                            hd,
+                            seq_off,
+                            self.config.rope_theta,
+                        )?;
+                        encode_cache_write_v_paged(
+                            &encoder,
+                            self.kv_layout,
+                            layer_idx,
+                            &v_for_rope,
+                            kv_byte_off,
+                            self.kv_pool.buffer(),
+                            &pt_view,
+                            w,
+                            seq_off,
+                        )?;
+                    }
+                    &self.ws.q_proj_out
+                };
+
+                // Causal paged GQA attention into contiguous `ws.attn_out`.
+                for (lane_idx, &shape) in lane_shapes.iter().enumerate() {
+                    let row_off = row_offsets[lane_idx];
+                    let q_byte_off = row_off * attn_dim * 4;
+                    let q_byte_len = shape.tokens * attn_dim * 4;
+                    let q_view = self.device.buffer_view(q_rotated, q_byte_off, q_byte_len)?;
+                    let out_view =
+                        self.device
+                            .buffer_view(&self.ws.attn_out, q_byte_off, q_byte_len)?;
+                    let pt_view = self.device.buffer_view(
+                        &self.ws.page_table[0],
+                        lane_idx * pt_stride * 4,
+                        pt_stride * 4,
+                    )?;
+                    self.encode_paged_attention(
+                        &encoder, layer_idx, shape, &q_view, &pt_view, &out_view,
+                    )?;
+                }
+
+                // Batched gated attention output + o_proj + residual add.
+                self.encode_layer_o_proj_add(&encoder, layer, total_rows, false)?;
+
+                // Batched Post-attention RMSNorm + Dense/MoE MLP + residual add.
+                let next_norm = if layer_idx + 1 == num_layers {
+                    Some(&self.weights.final_norm)
+                } else {
+                    None
+                };
+                input_norm_ready = self.encode_layer_mlp(&encoder, layer, total_rows, next_norm)?;
+            }
+
+            // 3. Final RMSNorm + batched lm_head across ALL verify rows.
+            if !input_norm_ready {
+                encode_rmsnorm(
+                    &encoder,
+                    &self.ws.hidden,
+                    &self.weights.final_norm,
+                    &self.ws.norm_buf,
+                    h,
+                    total_rows,
+                    self.config.rms_norm_eps,
+                )?;
+            }
+            self.encode_linear_proj(
+                &encoder,
+                &self.weights.lm_head,
+                total_rows,
+                &self.ws.norm_buf,
+                &self.ws.logits_out,
+            )?;
+
+            // 4. Caller tail (fused GPU greedy argmax or lossless Leviathan rejection sampling).
+            after_logits(&encoder, &self.ws.logits_out, &row_offsets)?;
+            Ok(())
+        })();
+
+        match encode_result {
+            Ok(()) => encoder.finish()?,
+            Err(err) => {
+                let _ = encoder.finish();
+                return Err(err);
+            }
+        }
+
+        for (sess, toks) in lanes.iter_mut() {
+            sess.seq_len += toks.len();
+        }
+        Ok(())
     }
 
     /// Encode input RMSNorm + Q/K/V projections + optional Q/gate split.
@@ -2317,6 +2717,29 @@ impl MiniCpm5Model {
                         MxuEpilogue::Bf16,
                         MxuSchedule::Auto,
                     )?;
+                } else if rows <= 4 {
+                    if !input_norm_ready {
+                        encode_rmsnorm(
+                            encoder,
+                            &self.ws.hidden,
+                            &layer.input_layernorm,
+                            &self.ws.norm_buf,
+                            h,
+                            rows,
+                            self.config.rms_norm_eps,
+                        )?;
+                    }
+                    encode_q4_gemv_mxu(
+                        encoder,
+                        rows,
+                        h,
+                        &self.ws.norm_buf,
+                        qkv_mxu,
+                        &self.ws.qkv_out,
+                        0,
+                        None,
+                        MxuEpilogue::Bf16,
+                    )?;
                 } else {
                     encode_rmsnorm_to_f16_g64(
                         encoder,
@@ -2502,14 +2925,14 @@ impl MiniCpm5Model {
 
         if let Some(ref o_mxu) = layer.self_attn.o_proj_mxu {
             if self.activation_format != ActivationFormat::Fp32 && encoder.supports_w4a8_mxu() {
-                if rows == 1 {
+                if rows <= 4 {
                     let o_in = if apply_gate {
                         encode_mul_sigmoid(
                             encoder,
                             &self.ws.attn_out,
                             &self.ws.gate_buf,
                             &self.ws.q_buf,
-                            attn_dim,
+                            rows * attn_dim,
                         )?;
                         &self.ws.q_buf
                     } else {
@@ -2517,7 +2940,7 @@ impl MiniCpm5Model {
                     };
                     return encode_q4_gemv_mxu(
                         encoder,
-                        1,
+                        rows,
                         attn_dim,
                         o_in,
                         o_mxu,
@@ -3156,6 +3579,15 @@ impl MiniCpm5Model {
                     && can_tensor_shape
                     && self.ws.moe_tensor_scratch.is_some();
 
+                // For Apple10+ Q4 TensorOps MoE (`use_fp16_tensor_moe`), route
+                // `rows = 9..=32` directly to `only_m16` (`SK4_M16` with
+                // Sigmoid + `e_score_correction_bias`) instead of falling back
+                // to slower `C2_R16`/`HW2_R16` indirect GEMV above `rows = 8`.
+                let max_indirect_gemv_rows = if use_fp16_tensor_moe {
+                    8
+                } else {
+                    MAX_MOE_INDIRECT_GEMV_TOKENS
+                };
                 if let Some(shared_w) = piggyback_shared {
                     encode_moe_route_and_indirect_gemv_w13_with_shared_and_epilogue(
                         encoder,
@@ -3176,7 +3608,7 @@ impl MiniCpm5Model {
                         MoeActivationKind::SwiGlu,
                         epilogue,
                     )?;
-                } else if rows <= MAX_MOE_INDIRECT_GEMV_TOKENS {
+                } else if rows <= max_indirect_gemv_rows {
                     encode_moe_route_and_indirect_gemv_w13_with_epilogue(
                         encoder,
                         &self.ws.router_logits,
@@ -3401,6 +3833,60 @@ impl MiniCpm5Model {
             rows * inter,
         )?;
         self.encode_linear_proj(encoder, &mlp.down_proj, rows, &self.ws.mlp_act, out)
+    }
+
+    /// Batch all `c >= 2` single-token decode lanes' Split-KV stages into
+    /// disjoint 16-byte-aligned offsets of `ws.split_partial` / `ws.split_meta`
+    /// before launching combines, eliminating per-lane serial attention barriers.
+    fn encode_batched_decode_tensor_paged_split(
+        &self,
+        encoder: &Encoder<'_>,
+        layer_idx: usize,
+        lane_shapes: &[AttentionShape],
+        q_rotated: &Buffer,
+        page_table: &Buffer,
+        pt_stride: usize,
+    ) -> Result<(), GpuError> {
+        let attn_dim = self.config.num_attention_heads * self.config.head_dim;
+        let mut plans = Vec::with_capacity(lane_shapes.len());
+        let mut partial_off = 0usize;
+        let mut meta_off = 0usize;
+        for (lane_idx, &shape) in lane_shapes.iter().enumerate() {
+            let plan = encode_attention_decode_tensor_paged_split_stage_at(
+                encoder,
+                self.kv_layout,
+                layer_idx,
+                shape,
+                q_rotated,
+                lane_idx * attn_dim * 4,
+                self.kv_pool.buffer(),
+                page_table,
+                lane_idx * pt_stride * 4,
+                &self.ws.split_partial,
+                partial_off,
+                &self.ws.split_meta,
+                meta_off,
+            )?;
+            plans.push((lane_idx, shape, plan, partial_off, meta_off));
+            partial_off += (plan.partial_bytes + 15) & !15;
+            meta_off += (plan.meta_bytes + 15) & !15;
+        }
+        for (lane_idx, shape, plan, p_off, m_off) in plans {
+            encode_attention_tensor_split_combine_at(
+                encoder,
+                self.kv_layout,
+                layer_idx,
+                shape,
+                plan,
+                &self.ws.split_partial,
+                p_off,
+                &self.ws.split_meta,
+                m_off,
+                &self.ws.attn_out,
+                lane_idx * attn_dim * 4,
+            )?;
+        }
+        Ok(())
     }
 
     fn encode_paged_attention(

@@ -3,9 +3,11 @@
 //! Byte-level BPE tokenizer (`tokenizer.json`) and `minijinja` chat template
 //! renderer (`chat_template.jinja`) for `minicpm5_moe`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
+use std::sync::{Arc, RwLock};
 
 use fancy_regex::Regex;
 use minijinja::value::{Kwargs, Value};
@@ -264,6 +266,10 @@ struct AddedToken {
     rstrip: bool,
 }
 
+/// Maximum number of BPE piece-to-token-ID entries retained in the persistent
+/// cross-turn piece cache on [`MiniCpm5Tokenizer`].
+const MAX_PIECE_CACHE_ENTRIES: usize = 65_536;
+
 /// Byte-level BPE tokenizer loaded from `tokenizer.json`.
 pub struct MiniCpm5Tokenizer {
     vocab: HashMap<String, u32>,
@@ -276,8 +282,14 @@ pub struct MiniCpm5Tokenizer {
     special_by_id: HashMap<u32, String>,
     normalizer: NormalizerKind,
     pre_steps: Vec<PreTokenizerStep>,
+    /// True when every step before an optional final `ByteLevel` step is a
+    /// zero-copy split (`SplitRegex` or `SplitLiteral`), enabling `&str` slice
+    /// splitting without intermediate heap `String` allocations.
+    can_slice_pre_steps: bool,
     byte_to_char: [char; 256],
     char_to_byte: HashMap<char, u8>,
+    /// Bounded, thread-safe persistent BPE piece cache shared across turns.
+    piece_cache: RwLock<HashMap<Box<str>, Arc<[u32]>>>,
 }
 
 impl MiniCpm5Tokenizer {
@@ -384,6 +396,10 @@ impl MiniCpm5Tokenizer {
             }
         }
 
+        let can_slice_pre_steps = pre_steps.iter().enumerate().all(|(idx, step)| match step {
+            PreTokenizerStep::SplitRegex { .. } | PreTokenizerStep::SplitLiteral(_) => true,
+            PreTokenizerStep::ByteLevel { .. } => idx + 1 == pre_steps.len(),
+        });
         let (byte_to_char, char_to_byte) = gpt2_byte_tables();
         Ok(Self {
             vocab,
@@ -396,8 +412,10 @@ impl MiniCpm5Tokenizer {
             special_by_id,
             normalizer,
             pre_steps,
+            can_slice_pre_steps,
             byte_to_char,
             char_to_byte,
+            piece_cache: RwLock::new(HashMap::new()),
         })
     }
 
@@ -409,41 +427,143 @@ impl MiniCpm5Tokenizer {
     /// Encode text into token IDs (recognizing added/special tokens verbatim).
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, MiniCpm5ChatError> {
         let mut ids = Vec::with_capacity(text.len() / 3);
-        let mut piece_cache: HashMap<String, Vec<u32>> = HashMap::new();
         let mut scratch_ids: Vec<u32> = Vec::with_capacity(32);
-        for segment in self.split_added_tokens(text) {
-            match segment {
-                Segment::TokenId(id) => ids.push(id),
-                Segment::Plain(raw) => {
-                    let normalized = match self.normalizer {
-                        NormalizerKind::None => raw.to_string(),
-                        NormalizerKind::Nfc => raw.nfc().collect::<String>(),
-                    };
-                    let mut pieces = vec![normalized];
-                    for step in &self.pre_steps {
-                        pieces = apply_pre_step(step, pieces, &self.byte_to_char);
-                    }
-                    for piece in pieces {
-                        if piece.is_empty() {
-                            continue;
+        let mut sym_scratch: Vec<u32> = Vec::with_capacity(64);
+        let mut local_new: HashMap<Box<str>, Arc<[u32]>> = HashMap::new();
+
+        {
+            let shared_cache = self
+                .piece_cache
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let mut cur_spans: Vec<(usize, usize)> = Vec::new();
+            let mut next_spans: Vec<(usize, usize)> = Vec::new();
+            let mut byte_scratch = String::with_capacity(128);
+
+            for segment in self.split_added_tokens(text) {
+                match segment {
+                    Segment::TokenId(id) => ids.push(id),
+                    Segment::Plain(raw) => {
+                        let normalized: Cow<'_, str> = match self.normalizer {
+                            NormalizerKind::None => Cow::Borrowed(raw),
+                            NormalizerKind::Nfc if raw.is_ascii() => Cow::Borrowed(raw),
+                            NormalizerKind::Nfc => Cow::Owned(raw.nfc().collect::<String>()),
+                        };
+                        if self.can_slice_pre_steps {
+                            let (split_steps, final_byte_level) = match self.pre_steps.last() {
+                                Some(PreTokenizerStep::ByteLevel { add_prefix_space }) => (
+                                    &self.pre_steps[..self.pre_steps.len() - 1],
+                                    Some(*add_prefix_space),
+                                ),
+                                _ => (self.pre_steps.as_slice(), None),
+                            };
+                            let text_ref = normalized.as_ref();
+                            cur_spans.clear();
+                            if !text_ref.is_empty() {
+                                cur_spans.push((0, text_ref.len()));
+                            }
+                            for step in split_steps {
+                                next_spans.clear();
+                                apply_split_step_spans(step, text_ref, &cur_spans, &mut next_spans);
+                                std::mem::swap(&mut cur_spans, &mut next_spans);
+                            }
+                            for &(start, end) in &cur_spans {
+                                let slice = &text_ref[start..end];
+                                if slice.is_empty() {
+                                    continue;
+                                }
+                                let piece_str: &str =
+                                    if let Some(add_prefix_space) = final_byte_level {
+                                        byte_scratch.clear();
+                                        if add_prefix_space && !slice.starts_with(' ') {
+                                            byte_scratch.push(self.byte_to_char[b' ' as usize]);
+                                        }
+                                        for &b in slice.as_bytes() {
+                                            byte_scratch.push(self.byte_to_char[b as usize]);
+                                        }
+                                        byte_scratch.as_str()
+                                    } else {
+                                        slice
+                                    };
+                                self.encode_pre_piece(
+                                    piece_str,
+                                    &shared_cache,
+                                    &mut local_new,
+                                    &mut scratch_ids,
+                                    &mut sym_scratch,
+                                    &mut ids,
+                                )?;
+                            }
+                        } else {
+                            let mut pieces = vec![normalized.into_owned()];
+                            for step in &self.pre_steps {
+                                pieces = apply_pre_step(step, pieces, &self.byte_to_char);
+                            }
+                            for piece in pieces {
+                                if piece.is_empty() {
+                                    continue;
+                                }
+                                self.encode_pre_piece(
+                                    &piece,
+                                    &shared_cache,
+                                    &mut local_new,
+                                    &mut scratch_ids,
+                                    &mut sym_scratch,
+                                    &mut ids,
+                                )?;
+                            }
                         }
-                        if let Some(&id) = self.vocab.get(&piece) {
-                            ids.push(id);
-                            continue;
-                        }
-                        if let Some(cached) = piece_cache.get(&piece) {
-                            ids.extend_from_slice(cached);
-                            continue;
-                        }
-                        scratch_ids.clear();
-                        self.bpe_encode_piece(&piece, &mut scratch_ids)?;
-                        ids.extend_from_slice(&scratch_ids);
-                        piece_cache.insert(piece, scratch_ids.clone());
                     }
                 }
             }
         }
+
+        if !local_new.is_empty() {
+            let mut shared_cache = self
+                .piece_cache
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if shared_cache.len().saturating_add(local_new.len()) > MAX_PIECE_CACHE_ENTRIES {
+                shared_cache.clear();
+            }
+            for (k, v) in local_new {
+                if shared_cache.len() >= MAX_PIECE_CACHE_ENTRIES {
+                    break;
+                }
+                shared_cache.insert(k, v);
+            }
+        }
         Ok(ids)
+    }
+
+    fn encode_pre_piece(
+        &self,
+        piece: &str,
+        shared_cache: &HashMap<Box<str>, Arc<[u32]>>,
+        local_new: &mut HashMap<Box<str>, Arc<[u32]>>,
+        scratch_ids: &mut Vec<u32>,
+        sym_scratch: &mut Vec<u32>,
+        ids: &mut Vec<u32>,
+    ) -> Result<(), MiniCpm5ChatError> {
+        if let Some(&id) = self.vocab.get(piece) {
+            ids.push(id);
+            return Ok(());
+        }
+        if let Some(cached) = shared_cache.get(piece) {
+            ids.extend_from_slice(cached);
+            return Ok(());
+        }
+        if let Some(cached) = local_new.get(piece) {
+            ids.extend_from_slice(cached);
+            return Ok(());
+        }
+        scratch_ids.clear();
+        self.bpe_encode_piece(piece, sym_scratch, scratch_ids)?;
+        ids.extend_from_slice(scratch_ids);
+        if local_new.len() < MAX_PIECE_CACHE_ENTRIES {
+            local_new.insert(Box::from(piece), Arc::from(scratch_ids.as_slice()));
+        }
+        Ok(())
     }
 
     /// Decode token IDs back to UTF-8 text.
@@ -584,14 +704,19 @@ impl MiniCpm5Tokenizer {
         out
     }
 
-    fn bpe_encode_piece(&self, piece: &str, out: &mut Vec<u32>) -> Result<(), MiniCpm5ChatError> {
+    fn bpe_encode_piece(
+        &self,
+        piece: &str,
+        sym_ids: &mut Vec<u32>,
+        out: &mut Vec<u32>,
+    ) -> Result<(), MiniCpm5ChatError> {
         if let Some(&id) = self.vocab.get(piece) {
             out.push(id);
             return Ok(());
         }
         // Fast allocation-free integer-ID BPE merge path when every single character
         // exists in `char_to_id` (true for all byte-level BPE pieces).
-        let mut sym_ids: Vec<u32> = Vec::with_capacity(piece.len());
+        sym_ids.clear();
         let mut all_mapped = true;
         for ch in piece.chars() {
             if let Some(&id) = self.char_to_id.get(&ch) {
@@ -623,7 +748,7 @@ impl MiniCpm5Tokenizer {
                 sym_ids[idx] = best_merged;
                 sym_ids.remove(idx + 1);
             }
-            out.extend_from_slice(&sym_ids);
+            out.extend_from_slice(sym_ids);
             return Ok(());
         }
         let mut symbols: Vec<String> = piece.chars().map(|c| c.to_string()).collect();
@@ -746,6 +871,56 @@ fn flatten_pre_tokenizer(
         other => Err(MiniCpm5ChatError::UnsupportedPreTokenizer(
             other.to_string(),
         )),
+    }
+}
+
+fn apply_split_step_spans(
+    step: &PreTokenizerStep,
+    text: &str,
+    inputs: &[(usize, usize)],
+    next: &mut Vec<(usize, usize)>,
+) {
+    next.reserve(inputs.len());
+    for &(base, end) in inputs {
+        if base >= end {
+            continue;
+        }
+        let piece = &text[base..end];
+        match step {
+            PreTokenizerStep::SplitRegex { regex, invert } => {
+                let mut cursor = 0usize;
+                for m in regex.find_iter(piece).flatten() {
+                    if !invert && m.start() > cursor {
+                        next.push((base + cursor, base + m.start()));
+                    }
+                    next.push((base + m.start(), base + m.end()));
+                    cursor = m.end();
+                }
+                if cursor < piece.len() {
+                    next.push((base + cursor, end));
+                }
+            }
+            PreTokenizerStep::SplitLiteral(lit) => {
+                if lit.is_empty() {
+                    next.push((base, end));
+                    continue;
+                }
+                let mut cursor = 0usize;
+                while let Some(rel) = piece[cursor..].find(lit.as_str()) {
+                    if rel > 0 {
+                        next.push((base + cursor, base + cursor + rel));
+                    }
+                    next.push((base + cursor + rel, base + cursor + rel + lit.len()));
+                    cursor += rel + lit.len();
+                }
+                if cursor < piece.len() {
+                    next.push((base + cursor, end));
+                }
+            }
+            PreTokenizerStep::ByteLevel { .. } => {
+                unreachable!("ByteLevel is handled after borrowed split steps");
+            }
+        }
     }
 }
 
@@ -1124,5 +1299,153 @@ mod tests {
             elapsed_ms < 500.0,
             "encoding 517-added-token 400-turn prompt took {elapsed_ms:.1} ms (expected < 500 ms)"
         );
+    }
+
+    /// Reference implementation mirroring the original heap-allocating encoder
+    /// to verify 100% bit-for-bit token ID equivalence of the zero-copy fast path.
+    fn encode_reference(tok: &MiniCpm5Tokenizer, text: &str) -> Vec<u32> {
+        let mut ids = Vec::new();
+        let mut sym_scratch = Vec::new();
+        let mut out_scratch = Vec::new();
+        for segment in tok.split_added_tokens(text) {
+            match segment {
+                Segment::TokenId(id) => ids.push(id),
+                Segment::Plain(raw) => {
+                    let normalized = match tok.normalizer {
+                        NormalizerKind::None => raw.to_string(),
+                        NormalizerKind::Nfc => raw.nfc().collect::<String>(),
+                    };
+                    let mut pieces = vec![normalized];
+                    for step in &tok.pre_steps {
+                        pieces = apply_pre_step(step, pieces, &tok.byte_to_char);
+                    }
+                    for piece in pieces {
+                        if piece.is_empty() {
+                            continue;
+                        }
+                        if let Some(&id) = tok.vocab.get(&piece) {
+                            ids.push(id);
+                            continue;
+                        }
+                        out_scratch.clear();
+                        tok.bpe_encode_piece(&piece, &mut sym_scratch, &mut out_scratch)
+                            .unwrap();
+                        ids.extend_from_slice(&out_scratch);
+                    }
+                }
+            }
+        }
+        ids
+    }
+
+    #[test]
+    fn fast_zero_copy_encode_matches_reference_bit_for_bit_across_unicode_numbers_and_50k_code() {
+        let (byte_to_char, _) = gpt2_byte_tables();
+        let mut vocab = serde_json::Map::new();
+        for (byte, &ch) in byte_to_char.iter().enumerate() {
+            vocab.insert(ch.to_string(), json!(byte as u64));
+        }
+        let mut next_id = 256u64;
+        let mut merges: Vec<[String; 2]> = Vec::new();
+        let mut add_merge = |a: &str, b: &str| {
+            let merged = format!("{a}{b}");
+            vocab.insert(merged, json!(next_id));
+            next_id += 1;
+            merges.push([a.to_string(), b.to_string()]);
+        };
+        add_merge("f", "n");
+        add_merge("l", "e");
+        add_merge("le", "t");
+        add_merge("r", "e");
+        add_merge("re", "t");
+        add_merge("Ġ", "fn");
+        add_merge("Ġ", "let");
+        add_merge("1", "2");
+        add_merge("12", "3");
+        add_merge("Ġ", "Ġ");
+
+        let bos_id = next_id;
+        vocab.insert("<s>".into(), json!(bos_id));
+        next_id += 1;
+        let im_start_id = next_id;
+        vocab.insert("<|im_start|>".into(), json!(im_start_id));
+        next_id += 1;
+        let im_end_id = next_id;
+        vocab.insert("<|im_end|>".into(), json!(im_end_id));
+
+        // 3-stage Sequence matching MiniCPM5's tokenizer.json:
+        // Split("\p{N}{1,3}") -> Split(fancy_regex with negative lookahead) -> ByteLevel.
+        let tok_json = json!({
+            "version": "1.0",
+            "added_tokens": [
+                {"id": bos_id, "content": "<s>", "special": true, "normalized": false},
+                {"id": im_start_id, "content": "<|im_start|>", "special": true, "normalized": false},
+                {"id": im_end_id, "content": "<|im_end|>", "special": true, "normalized": false}
+            ],
+            "normalizer": {"type": "NFC"},
+            "pre_tokenizer": {
+                "type": "Sequence",
+                "pretokenizers": [
+                    {
+                        "type": "Split",
+                        "pattern": {"Regex": "\\p{N}{1,3}"},
+                        "behavior": "Isolated",
+                        "invert": false
+                    },
+                    {
+                        "type": "Split",
+                        "pattern": {"Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},
+                        "behavior": "Isolated",
+                        "invert": false
+                    },
+                    {
+                        "type": "ByteLevel",
+                        "add_prefix_space": false,
+                        "use_regex": false
+                    }
+                ]
+            },
+            "model": {
+                "type": "BPE",
+                "vocab": vocab,
+                "merges": merges
+            }
+        });
+        let tok = MiniCpm5Tokenizer::from_json_str(&tok_json.to_string(), "inline").unwrap();
+        assert!(tok.can_slice_pre_steps);
+
+        // 1. Edge cases: ASCII, multi-byte UTF-8 / CJK, decomposed NFC (e + combining acute),
+        //    1-6 digit numbers, whitespace/newline clusters with negative lookahead `(?!\S)`,
+        //    and interleaved special tokens.
+        let cases = [
+            "<s><|im_start|>user\nHello, world! 1 12 123 1234 12345 123456<|im_end|>",
+            "   \n\n   \t  fn let ret   \r\n   foo   bar   ",
+            "中文测试：你好世界！Café vs Cafe\u{0301} — 🚀 987654321",
+            "{\"key\": \"value\", \"nums\": [0, 42, 123456], \"nested\": {\"a\": true}}\n\n   ",
+        ];
+        for case in cases {
+            let expected = encode_reference(&tok, case);
+            let got_cold = tok.encode(case).unwrap();
+            let got_warm = tok.encode(case).unwrap();
+            assert_eq!(got_cold, expected, "cold fast encode mismatch for {case:?}");
+            assert_eq!(
+                got_warm, expected,
+                "warm cached encode mismatch for {case:?}"
+            );
+        }
+
+        // 2. Synthetic ~50K-token code prompt: verify bit-for-bit parity and cache reuse.
+        let snippet = "fn step_123456(x: usize) -> usize { let ret = x + 42;   \n    ret }\n";
+        let code_prompt = format!("<s><|im_start|>user\n{}<|im_end|>", snippet.repeat(1200));
+        let expected_50k = encode_reference(&tok, &code_prompt);
+        assert!(
+            expected_50k.len() >= 50_000,
+            "expected >= 50K tokens, got {}",
+            expected_50k.len()
+        );
+        let got_50k_1 = tok.encode(&code_prompt).unwrap();
+        let got_50k_2 = tok.encode(&code_prompt).unwrap();
+        assert_eq!(got_50k_1, expected_50k);
+        assert_eq!(got_50k_2, expected_50k);
     }
 }
