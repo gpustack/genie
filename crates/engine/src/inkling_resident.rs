@@ -7082,6 +7082,9 @@ impl InklingPrefixCache {
             }
             state.persisted.remove(&fingerprint);
         }
+        if state.tier.has_record_at_or_deeper(cold_ns, depth) {
+            return;
+        }
 
         // Coalesce minor turn-by-turn cold refreshes when the prefix is already
         // live in `hot_bytes` and this conversation bucket already has an
@@ -7137,16 +7140,16 @@ impl InklingPrefixCache {
         let reservation = match state.tier.reserve(demand) {
             Ok(res) => res,
             Err(cache::cold::ColdError::QuotaExceeded { .. })
-                if state
-                    .tier
-                    .adopt_candidate_bytes_deeper(cold_ns, refresh_floor, usize::MAX)
-                    .is_some()
-                    || (hot_resident
-                        && depth >= 2 * COLD_INCREMENTAL_REFRESH_STRIDE_TOKENS
-                        && state
-                            .tier
-                            .adopt_candidate_bytes_deeper(cold_ns, depth / 2, usize::MAX)
-                            .is_some()) =>
+                if hot_resident
+                    && (state
+                        .tier
+                        .adopt_candidate_bytes_deeper(cold_ns, refresh_floor, usize::MAX)
+                        .is_some()
+                        || (depth >= 2 * COLD_INCREMENTAL_REFRESH_STRIDE_TOKENS
+                            && state
+                                .tier
+                                .adopt_candidate_bytes_deeper(cold_ns, depth / 2, usize::MAX)
+                                .is_some())) =>
             {
                 return;
             }
@@ -7197,9 +7200,33 @@ impl InklingPrefixCache {
         }
     }
 
+    fn spill_hot_leaves_to_cold_for_shutdown(&mut self) {
+        let Some(state) = self.cold.as_mut() else {
+            return;
+        };
+        state.deferred_persists.clear();
+        self.prune_dead_tracked_entries();
+        let mut leaves = self.live_leaf_indices();
+        leaves.sort_by(|&a, &b| {
+            let ea = &self.tracked_entries[a];
+            let eb = &self.tracked_entries[b];
+            (eb.last_access_ms, eb.recency_seq).cmp(&(ea.last_access_ms, ea.recency_seq))
+        });
+        for idx in leaves {
+            if self.tracked_entries[idx].kind == InklingPrefixEntryKind::Ordinary
+                && !self.is_superseded_sibling_leaf(idx)
+            {
+                self.persist_tracked_entry_to_cold(idx);
+            }
+        }
+    }
+
     fn shutdown_cold(&mut self) {
         if self.cold.is_some() {
-            self.drain_deferred_cold_persists();
+            // RAM hot cache is about to be destroyed (e.g. model unload/swap);
+            // spill distinct live leaves with `hot_resident = false` so turns
+            // within the incremental refresh stride are preserved on SSD.
+            self.spill_hot_leaves_to_cold_for_shutdown();
         }
         let Some(mut state) = self.cold.take() else {
             return;
@@ -8085,6 +8112,144 @@ mod inkling_prefix_cache_cold_wave1_tests {
         );
 
         cache.shutdown_cold();
+        let _ = std::fs::remove_dir_all(&cold_dir);
+    }
+
+    #[test]
+    fn shutdown_cold_spills_incremental_hot_leaf_within_refresh_stride() {
+        let Ok(device) = metal::nn::Device::open(&[]) else {
+            return;
+        };
+        let cold_dir = std::env::temp_dir().join(format!(
+            "inkling-cold-shutdown-spill-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cold_dir);
+        std::fs::create_dir_all(&cold_dir).expect("cold dir");
+
+        let pool_layout =
+            metal::kv_pool::KvPoolLayout::new(metal::kv_pool::KvFormat::Int8, 2, 32, 2, 64)
+                .expect("pool layout");
+        let global_pool =
+            Arc::new(metal::kv_pool::KvPagePool::new(&device, pool_layout, 512).expect("g pool"));
+        let local_pool =
+            Arc::new(metal::kv_pool::KvPagePool::new(&device, pool_layout, 512).expect("l pool"));
+
+        let base_depth = cache::cold::MIN_RESTORE_TOKENS; // 2048 tokens = 64 pages
+        let turn2_depth = base_depth + 256; // +256 < COLD_INCREMENTAL_REFRESH_STRIDE_TOKENS (16384)
+        let make_tree_pages = |seed: u64, count: usize| -> Vec<PageRef> {
+            (0..count)
+                .map(|idx| {
+                    let gp = Arc::new(global_pool.allocate().expect("alloc gp"));
+                    let lp = Arc::new(local_pool.allocate().expect("alloc lp"));
+                    Page::from_backing(
+                        seed + idx as u64,
+                        Arc::new(InklingPageBacking::new(Some(gp), Some(lp))),
+                    )
+                })
+                .collect()
+        };
+        let make_snap = |depth: usize| {
+            CacheSnapshot::complete(
+                depth,
+                CacheGatedDelta::new(vec![1u8; 64], vec![2u8; 64]).expect("valid snapshot blobs"),
+            )
+        };
+
+        let cfg = PrefixCacheConfig {
+            page_size: 32,
+            gdn_chunk: 1,
+            hot_bytes: 256 * 1024 * 1024,
+            ttl_ms: 60_000,
+            admission_total_bytes: 512 * 1024 * 1024,
+            admission_session_bytes: 512 * 1024 * 1024,
+            salt: "shutdown-spill".to_string(),
+            cold_dir: Some(cold_dir.clone()),
+            cold_disk_quota: Some(64 * 1024 * 1024),
+        };
+
+        let conv_t1: Vec<u32> = (10_000..10_000 + base_depth as u32).collect();
+        let mut conv_t2 = conv_t1.clone();
+        conv_t2.extend(80_000..80_256);
+
+        // Session 1: persist turn 1 (2048), then insert turn 2 (2304) in hot RAM
+        // (within the 16K refresh stride so hot persist coalesces/skips it).
+        // Calling `shutdown_cold()` (model unload/swap) MUST spill turn 2 to SSD!
+        {
+            let mut cache = InklingPrefixCache::new(&cfg).with_model_facts(
+                1024,
+                metal::kv_pool::KvFormat::Int8,
+                "inkling2/4/2".to_string(),
+                "w1".to_string(),
+            );
+            cache.open_cold(&cfg, false).expect("open cold tier");
+            let hot_ns = cache.namespace(false);
+            let pages_t1 = make_tree_pages(1_000, base_depth / 32);
+            let snap_t1 = make_snap(base_depth);
+            cache
+                .inner
+                .insert(&hot_ns, &conv_t1, &pages_t1, Some(snap_t1.clone()))
+                .expect("insert turn 1");
+            cache.record_tracked_entry(false, &conv_t1, 100, InklingPrefixEntryKind::Ordinary);
+            let cold_ns = cache.cold_namespace(false, &conv_t1);
+            cache.persist_checkpoint_to_cold(&cold_ns, &conv_t1, &pages_t1, &snap_t1, true, 100);
+            for _ in 0..400 {
+                cache.poll_cold(100);
+                if cache
+                    .cold
+                    .as_ref()
+                    .is_some_and(|s| s.tier.counters().persisted >= 1)
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(cache.cold.as_ref().unwrap().tier.counters().persisted, 1);
+
+            let pages_t2 = make_tree_pages(2_000, turn2_depth / 32);
+            let snap_t2 = make_snap(turn2_depth);
+            cache
+                .inner
+                .insert(&hot_ns, &conv_t2, &pages_t2, Some(snap_t2.clone()))
+                .expect("insert turn 2");
+            cache.record_tracked_entry(false, &conv_t2, 200, InklingPrefixEntryKind::Ordinary);
+            // Hot-resident write is coalesced because +256 < 16384 stride.
+            cache.persist_checkpoint_to_cold(&cold_ns, &conv_t2, &pages_t2, &snap_t2, true, 200);
+            assert!(
+                !cache
+                    .cold
+                    .as_ref()
+                    .unwrap()
+                    .tier
+                    .contains_record(&cold_ns, turn2_depth),
+                "turn 2 is initially hot-only before model unload"
+            );
+
+            // Unload model -> shutdown_cold MUST spill turn 2 to SSD!
+            cache.shutdown_cold();
+        }
+
+        // Session 2 (fresh wake with empty hot RAM): turn 2 MUST be on SSD!
+        {
+            let mut reopened = InklingPrefixCache::new(&cfg).with_model_facts(
+                1024,
+                metal::kv_pool::KvFormat::Int8,
+                "inkling2/4/2".to_string(),
+                "w1".to_string(),
+            );
+            reopened.open_cold(&cfg, false).expect("reopen cold tier");
+            let cold_ns = reopened.cold_namespace(false, &conv_t2);
+            assert!(
+                reopened
+                    .cold
+                    .as_ref()
+                    .unwrap()
+                    .tier
+                    .contains_record(&cold_ns, turn2_depth),
+                "shutdown_cold must spill incremental hot leaf ({turn2_depth} tokens) to SSD so model wake avoids re-prefill"
+            );
+            reopened.shutdown_cold();
+        }
         let _ = std::fs::remove_dir_all(&cold_dir);
     }
 }

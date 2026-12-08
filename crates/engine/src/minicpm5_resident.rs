@@ -1107,6 +1107,9 @@ impl MiniCpm5PrefixCache {
             }
             state.persisted.remove(&fingerprint);
         }
+        if state.tier.has_record_at_or_deeper(cold_ns, depth) {
+            return;
+        }
 
         let refresh_floor = depth.saturating_sub(COLD_INCREMENTAL_REFRESH_STRIDE_TOKENS);
         if hot_resident
@@ -1145,16 +1148,16 @@ impl MiniCpm5PrefixCache {
         let reservation = match state.tier.reserve(demand) {
             Ok(res) => res,
             Err(cache::cold::ColdError::QuotaExceeded { .. })
-                if state
-                    .tier
-                    .adopt_candidate_bytes_deeper(cold_ns, refresh_floor, usize::MAX)
-                    .is_some()
-                    || (hot_resident
-                        && depth >= 2 * COLD_INCREMENTAL_REFRESH_STRIDE_TOKENS
-                        && state
-                            .tier
-                            .adopt_candidate_bytes_deeper(cold_ns, depth / 2, usize::MAX)
-                            .is_some()) =>
+                if hot_resident
+                    && (state
+                        .tier
+                        .adopt_candidate_bytes_deeper(cold_ns, refresh_floor, usize::MAX)
+                        .is_some()
+                        || (depth >= 2 * COLD_INCREMENTAL_REFRESH_STRIDE_TOKENS
+                            && state
+                                .tier
+                                .adopt_candidate_bytes_deeper(cold_ns, depth / 2, usize::MAX)
+                                .is_some())) =>
             {
                 return;
             }
@@ -1206,9 +1209,33 @@ impl MiniCpm5PrefixCache {
         }
     }
 
+    fn spill_hot_leaves_to_cold_for_shutdown(&mut self) {
+        let Some(state) = self.cold.as_mut() else {
+            return;
+        };
+        state.deferred_persists.clear();
+        self.prune_dead_tracked_entries();
+        let mut leaves = self.live_leaf_indices();
+        leaves.sort_by(|&a, &b| {
+            let ea = &self.tracked_entries[a];
+            let eb = &self.tracked_entries[b];
+            (eb.last_access_ms, eb.recency_seq).cmp(&(ea.last_access_ms, ea.recency_seq))
+        });
+        for idx in leaves {
+            if self.tracked_entries[idx].kind == MiniCpm5PrefixEntryKind::Ordinary
+                && !self.is_superseded_sibling_leaf(idx)
+            {
+                self.persist_tracked_entry_to_cold(idx, false);
+            }
+        }
+    }
+
     fn shutdown_cold(&mut self) {
         if self.cold.is_some() {
-            self.drain_deferred_cold_persists();
+            // RAM hot cache is about to be destroyed (e.g. model unload/swap);
+            // spill distinct live leaves with `hot_resident = false` so turns
+            // within the incremental refresh stride are preserved on SSD.
+            self.spill_hot_leaves_to_cold_for_shutdown();
         }
         let Some(mut state) = self.cold.take() else {
             return;

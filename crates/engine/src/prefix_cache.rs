@@ -225,7 +225,7 @@ pub struct PrefixCacheConfig {
     /// [`Self::DEFAULT_COLD_DISK_QUOTA`]).
     pub cold_dir: Option<PathBuf>,
     /// Optional Cold Tier disk quota in bytes. Defaults to
-    /// [`Self::DEFAULT_COLD_DISK_QUOTA`] (`4 GiB`) when [`Self::cold_dir`] is
+    /// [`Self::DEFAULT_COLD_DISK_QUOTA`] (`8 GiB`) when [`Self::cold_dir`] is
     /// set.
     pub cold_disk_quota: Option<u64>,
 }
@@ -248,9 +248,9 @@ pub struct ColdCacheConfig {
 }
 
 impl PrefixCacheConfig {
-    /// Default Cold Tier SSD disk quota (`4 GiB`) when `cold_dir` is set
+    /// Default Cold Tier SSD disk quota (`8 GiB`) when `cold_dir` is set
     /// without an explicit `cold_disk_quota`.
-    pub const DEFAULT_COLD_DISK_QUOTA: u64 = 4 * 1024 * 1024 * 1024;
+    pub const DEFAULT_COLD_DISK_QUOTA: u64 = 8 * 1024 * 1024 * 1024;
 
     /// A configuration, or the reason it cannot work.
     ///
@@ -3425,9 +3425,22 @@ impl PrefixCache {
             .map_or_default(|state| state.tier.counters())
     }
 
-    /// Flush pending Cold Tier work (up to 5 seconds) and clear `v1/TRIAL` so
-    /// the next process start preserves persisted checkpoints.
+    /// Spill live hot-RAM leaves to SSD, flush pending Cold Tier work (up to 5
+    /// seconds), and clear `v1/TRIAL` so the next model wake or process start
+    /// preserves the latest persisted checkpoints.
     pub fn shutdown_cold(&mut self) {
+        if self.cold.is_some() {
+            let spill_clock = self.cold.as_ref().map_or(0, |s| s.last_clock_ms);
+            let mut leaves = self.live_leaf_indices();
+            leaves.sort_by(|&a, &b| {
+                let ea = &self.tracked_entries[a];
+                let eb = &self.tracked_entries[b];
+                (eb.last_access_ms, eb.recency_seq).cmp(&(ea.last_access_ms, ea.recency_seq))
+            });
+            for idx in leaves {
+                self.spill_victim_to_cold_before_evict(idx, spill_clock);
+            }
+        }
         let Some(mut state) = self.cold.take() else {
             return;
         };
@@ -6320,5 +6333,101 @@ mod tests {
             Some(2048),
             "reverse-order attach_checkpoint must not strip intermediate checkpoint 2048"
         );
+    }
+
+    #[test]
+    fn shutdown_cold_spills_unpersisted_hot_leaf_to_ssd() {
+        let cold_dir = std::env::temp_dir().join(format!(
+            "engine-cold-shutdown-spill-leaf-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cold_dir);
+        std::fs::create_dir_all(&cold_dir).expect("cold dir");
+
+        let text = fixture();
+        let layout = StateLayout::new(&text, 4_096, 32).expect("legal layout");
+        let page_bytes = layout.page_bytes();
+        let make_pages = |seed: u64, count: usize| -> Vec<PageRef> {
+            (0..count)
+                .map(|idx| Page::new(seed + idx as u64, vec![(idx & 0xff) as u8; page_bytes]))
+                .collect()
+        };
+        let make_snap = |d: usize| {
+            cache::restore::Snapshot::complete(
+                d,
+                CacheGatedDelta {
+                    convolution: vec![1u8; 3 * 1536],
+                    recurrent: vec![2u8; 3 * 2048],
+                },
+            )
+        };
+
+        let base_depth = cache::cold::MIN_RESTORE_TOKENS; // 2048 tokens
+        let turn2_depth = base_depth + 256;
+        let conv_t1: Vec<u32> = (10_000..10_000 + base_depth as u32).collect();
+        let mut conv_t2 = conv_t1.clone();
+        conv_t2.extend(80_000..80_256);
+
+        let config = PrefixCacheConfig {
+            page_size: 32,
+            gdn_chunk: 1,
+            hot_bytes: 32 << 20,
+            ttl_ms: 60_000,
+            admission_total_bytes: 64 << 20,
+            admission_session_bytes: 64 << 20,
+            salt: "genie".to_string(),
+            cold_dir: None,
+            cold_disk_quota: None,
+        };
+        let cold = super::ColdCacheConfig {
+            root: cold_dir.clone(),
+            disk_quota: 64 << 20,
+        };
+
+        {
+            let mut cache =
+                PrefixCache::new_with_cold(&config, &facts(), &text, 4_096, Some(&cold))
+                    .expect("open cache 1");
+            let ns = cache.derive_namespace("genie");
+            cache
+                .store(
+                    &ns,
+                    &conv_t1,
+                    &make_pages(1_000, base_depth / 32),
+                    Some(make_snap(base_depth)),
+                    100,
+                )
+                .expect("store turn 1");
+            cache
+                .persist_to_cold(&ns, &conv_t1, 100)
+                .expect("persist turn 1");
+            // Store turn 2 in hot RAM ONLY (do not call persist_to_cold).
+            cache
+                .store(
+                    &ns,
+                    &conv_t2,
+                    &make_pages(2_000, turn2_depth / 32),
+                    Some(make_snap(turn2_depth)),
+                    200,
+                )
+                .expect("store turn 2");
+            cache.shutdown_cold();
+        }
+
+        // Reopen with empty hot RAM -> turn 2 must be restored from SSD cold tier!
+        {
+            let mut reopened =
+                PrefixCache::new_with_cold(&config, &facts(), &text, 4_096, Some(&cold))
+                    .expect("open cache 2");
+            let ns = reopened.derive_namespace("genie");
+            let restored = reopened.match_with_cold(&ns, &conv_t2, 300);
+            assert_eq!(
+                restored.matched_tokens(),
+                turn2_depth,
+                "shutdown_cold must spill unpersisted hot leaf to SSD"
+            );
+            reopened.shutdown_cold();
+        }
+        let _ = std::fs::remove_dir_all(&cold_dir);
     }
 }

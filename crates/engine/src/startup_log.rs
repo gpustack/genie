@@ -282,7 +282,7 @@ pub struct StartupEntryLog {
 }
 
 impl StartupEntryLog {
-    /// Render the aligned multi-line startup entry block.
+    /// Render the single-line startup entry summary.
     pub fn format(&self) -> String {
         let prefill_line = match &self.prefill_acceleration {
             PrefillAccelerationSummary::Ane {
@@ -305,9 +305,9 @@ impl StartupEntryLog {
             PrefillAccelerationSummary::Gpu { reason } => format!("gpu (reason={reason})"),
         };
 
-        let experts_line = match &self.experts {
+        let experts_part = match &self.experts {
             None => String::new(),
-            Some(ExpertResidencySummary::Resident) => "\n  experts:      resident".to_string(),
+            Some(ExpertResidencySummary::Resident) => " | experts=resident".to_string(),
             Some(ExpertResidencySummary::Streamed {
                 resident_bytes,
                 total_expert_bytes,
@@ -317,15 +317,13 @@ impl StartupEntryLog {
                 let res_gib = *resident_bytes as f64 / GIB as f64;
                 let tot_gib = *total_expert_bytes as f64 / GIB as f64;
                 let pct = 100.0 * (*resident_slots as f64) / (*total_experts).max(1) as f64;
-                format!(
-                    "\n  experts:      streamed ({res_gib:.1}/{tot_gib:.1} GiB, {pct:.0}% slots)"
-                )
+                format!(" | experts=streamed ({res_gib:.1}/{tot_gib:.1} GiB, {pct:.0}% slots)")
             }
         };
 
-        let ple_line = match &self.ple {
+        let ple_part = match &self.ple {
             None => String::new(),
-            Some(ple) => format!("\n  ple:          {ple}"),
+            Some(ple) => format!(" | ple={ple}"),
         };
 
         let speculative_line = match &self.speculative {
@@ -360,13 +358,13 @@ impl StartupEntryLog {
         };
 
         format!(
-            "genie: startup\n  \
-             device:       {} ({}, {}, tier={})\n  \
-             model:        {} ({}, context={}, concurrency={})\n  \
-             precision:    weights={}, kv={}, activation={}\n  \
-             prefill:      {prefill_line}{experts_line}{ple_line}\n  \
-             speculative:  {speculative_line}\n  \
-             prefix_cache: {prefix_cache_line}",
+            "genie: startup | \
+             device={} ({}, {}, tier={}) | \
+             model={} ({}, context={}, concurrency={}) | \
+             precision=weights={}, kv={}, activation={} | \
+             prefill={prefill_line}{experts_part}{ple_part} | \
+             speculative={speculative_line} | \
+             prefix_cache={prefix_cache_line}",
             self.device.chip_name,
             self.device.gpu_family,
             self.device.metal_version,
@@ -527,36 +525,38 @@ mod tests {
             },
         };
         let rendered = log.format();
-        assert!(rendered.starts_with("genie: startup\n"), "{rendered}");
+        assert!(rendered.starts_with("genie: startup | "), "{rendered}");
         assert!(
-            rendered.contains("device:       Apple M5 Max (apple10, metal4, tier=tensor_ops)"),
+            !rendered.contains('\n'),
+            "startup log must be single-line: {rendered}"
+        );
+        assert!(
+            rendered.contains("device=Apple M5 Max (apple10, metal4, tier=tensor_ops)"),
             "{rendered}"
         );
         assert!(
-            rendered.contains("model:        qwen3_5 (dense, context=16384, concurrency=8)"),
+            rendered.contains("model=qwen3_5 (dense, context=16384, concurrency=8)"),
             "{rendered}"
         );
         assert!(
-            rendered.contains("precision:    weights=q4g64, kv=bf16, activation=bf16"),
+            rendered.contains("precision=weights=q4g64, kv=bf16, activation=bf16"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("prefill=ane (share=7/34 (21%), min_rows=512, gain=+14.2%, cached)"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("experts="),
+            "dense model must omit experts field:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("speculative=dflash2 (drafter=dflash2-bf16, spec_max_lanes=8)"),
             "{rendered}"
         );
         assert!(
             rendered.contains(
-                "prefill:      ane (share=7/34 (21%), min_rows=512, gain=+14.2%, cached)"
-            ),
-            "{rendered}"
-        );
-        assert!(
-            !rendered.contains("experts:"),
-            "dense model must omit experts line:\n{rendered}"
-        );
-        assert!(
-            rendered.contains("speculative:  dflash2 (drafter=dflash2-bf16, spec_max_lanes=8)"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains(
-                "prefix_cache: on (page_size=32, hot_budget=10.5 GiB, cold_tier=on (/tmp/cold))"
+                "prefix_cache=on (page_size=32, hot_budget=10.5 GiB, cold_tier=on (/tmp/cold))"
             ),
             "{rendered}"
         );
@@ -573,7 +573,7 @@ mod tests {
                     concurrency: 1,
                 },
                 PrefillAccelerationSummary::gpu_disabled_flag(),
-                "prefill:      gpu (reason=disabled (--no-ane-accelerate))",
+                "prefill=gpu (reason=disabled (--no-ane-accelerate))",
             ),
             (
                 ModelSummary {
@@ -583,7 +583,7 @@ mod tests {
                     concurrency: 8,
                 },
                 PrefillAccelerationSummary::gpu_non_dense(),
-                "prefill:      gpu (reason=non-dense FFN)",
+                "prefill=gpu (reason=non-dense FFN)",
             ),
             (
                 ModelSummary {
@@ -597,7 +597,7 @@ mod tests {
                     from_cache: false,
                     calibration_ms: 850.0,
                 }),
-                "prefill:      gpu (reason=net gain +1.8% < 5.0% threshold)",
+                "prefill=gpu (reason=net gain +1.8% < 5.0% threshold)",
             ),
             (
                 ModelSummary {
@@ -607,7 +607,7 @@ mod tests {
                     concurrency: 4,
                 },
                 PrefillAccelerationSummary::gpu_unsupported_family(Some(GpuFamily::Apple8)),
-                "prefill:      gpu (reason=unsupported family (apple8))",
+                "prefill=gpu (reason=unsupported family (apple8))",
             ),
         ];
 
@@ -629,15 +629,16 @@ mod tests {
                 prefix_cache: PrefixCacheSummary::Off,
             };
             let rendered = log.format();
+            assert!(!rendered.contains('\n'), "{rendered}");
             assert!(
                 rendered.contains(expected_line),
                 "missing {expected_line:?} in:\n{rendered}"
             );
             assert!(
-                rendered.contains("speculative:  off (reason=no drafter)"),
+                rendered.contains("speculative=off (reason=no drafter)"),
                 "{rendered}"
             );
-            assert!(rendered.contains("prefix_cache: off"), "{rendered}");
+            assert!(rendered.contains("prefix_cache=off"), "{rendered}");
         }
     }
 
@@ -663,8 +664,9 @@ mod tests {
             prefix_cache: PrefixCacheSummary::Off,
         };
         let rendered = log.format();
+        assert!(!rendered.contains('\n'), "{rendered}");
         assert!(
-            rendered.contains("speculative:  mtp (embedded, draft_tokens=3)"),
+            rendered.contains("speculative=mtp (embedded, draft_tokens=3)"),
             "{rendered}"
         );
     }
@@ -695,14 +697,14 @@ mod tests {
 
         let dense_rendered = make_log(None).format();
         assert!(
-            !dense_rendered.contains("experts:"),
-            "None must omit experts line:\n{dense_rendered}"
+            !dense_rendered.contains("experts="),
+            "None must omit experts field:\n{dense_rendered}"
         );
 
         let resident_rendered = make_log(Some(ExpertResidencySummary::Resident)).format();
         assert!(
-            resident_rendered.contains("\n  experts:      resident\n"),
-            "missing aligned resident experts line:\n{resident_rendered}"
+            resident_rendered.contains(" | experts=resident | "),
+            "missing resident experts field:\n{resident_rendered}"
         );
 
         let resident_bytes = (3.2 * GIB as f64).round() as u64;
@@ -715,8 +717,8 @@ mod tests {
         }))
         .format();
         assert!(
-            streamed_rendered.contains("\n  experts:      streamed (3.2/12.8 GiB, 25% slots)\n"),
-            "missing aligned streamed experts line:\n{streamed_rendered}"
+            streamed_rendered.contains(" | experts=streamed (3.2/12.8 GiB, 25% slots) | "),
+            "missing streamed experts field:\n{streamed_rendered}"
         );
 
         // Zero total_experts must not divide by zero or panic.
@@ -728,7 +730,7 @@ mod tests {
         }))
         .format();
         assert!(
-            zero_rendered.contains("\n  experts:      streamed (0.0/0.0 GiB, 0% slots)\n"),
+            zero_rendered.contains(" | experts=streamed (0.0/0.0 GiB, 0% slots) | "),
             "zero total_experts formatting failed:\n{zero_rendered}"
         );
 
@@ -804,13 +806,14 @@ mod tests {
             prefix_cache: PrefixCacheSummary::Off,
         };
         let rendered = log.format();
+        assert!(!rendered.contains('\n'), "{rendered}");
         assert!(
-            rendered.contains("model:        qwen4_moe (sparse-moe, context=32768, concurrency=4)"),
+            rendered.contains("model=qwen4_moe (sparse-moe, context=32768, concurrency=4)"),
             "{rendered}"
         );
-        assert!(rendered.contains("\n  ple:          mmap\n"), "{rendered}");
+        assert!(rendered.contains(" | ple=mmap | "), "{rendered}");
         assert!(
-            rendered.contains("speculative:  dflash2 (drafter=dflash2-bf16, spec_max_lanes=8)"),
+            rendered.contains("speculative=dflash2 (drafter=dflash2-bf16, spec_max_lanes=8)"),
             "{rendered}"
         );
     }
