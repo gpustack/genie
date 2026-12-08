@@ -2698,11 +2698,11 @@ mod tests {
                 ..SpecTreeRejectMeta::lane_byte_offset(3) + SPEC_TREE_REJECT_META_BYTES],
         )
         .unwrap();
-        for r in 0..12 {
+        for (r, &expected_tok) in lookup_corrob_stoch.iter().enumerate().take(12) {
             assert_eq!(meta3.row_meta[r], [1, 1, r as u32, r as u32]);
             assert_eq!(meta3.row_steps[r], 20 + r as u64);
             assert_eq!(meta3.edge_meta[r], [(r + 1) as u32, 0]);
-            assert_eq!(meta3.cand_ids[r][0], lookup_corrob_stoch[r]);
+            assert_eq!(meta3.cand_ids[r][0], expected_tok);
             assert_eq!(meta3.cand_probs[r][0], 1.0);
         }
         assert_eq!(meta3.row_meta[12][1], 0);

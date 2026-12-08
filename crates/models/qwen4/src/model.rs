@@ -6102,11 +6102,11 @@ impl Qwen4Model {
         let mut hyper_in_b = false;
 
         // 2. Hybrid decoder layers.
-        for layer_idx in 0..num_layers {
+        for (layer_idx, ple_ticket_slot) in ple_tickets.iter_mut().enumerate().take(num_layers) {
             // 2a. Optional PLE residual block: flush early layers non-blockingly so GPU
             // execution overlaps with finishing background NVMe `pread`s, then stage into
             // the pre-allocated `ple_emb_slots[layer_idx]` buffer.
-            if let Some(ticket) = ple_tickets[layer_idx].take() {
+            if let Some(ticket) = ple_ticket_slot.take() {
                 if layer_idx > 0 && ticket.has_pending_io() {
                     encoder.flush_nonblocking()?;
                 }
