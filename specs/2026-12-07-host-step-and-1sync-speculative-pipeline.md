@@ -1,6 +1,6 @@
 # Spec: Mid-Graph Metal HostStep, GPU Row-Cache Gather, and 1-Sync Speculative Pipeline
 
-Status: Built
+Status: Shipped
 Type: Feature
 
 ## Summary

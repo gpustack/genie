@@ -1,6 +1,6 @@
 # Spec: Qwen4-35B-A3B (`qwen4_moe`) Bring-Up
 
-Status: Built
+Status: Shipped
 Type: Feature
 Date: 2026-12-05
 
