@@ -65,7 +65,7 @@ As a developer monitoring GPU memory, I want `genie ps` to display every attache
 4. **Persistent sleeping registry**
    - Attached model specifications persist atomically (temp file plus rename) to `~/.cache/genie/attached-models.json` (override via `--registry` or `GENIE_REGISTRY`).
    - On daemon restart, persisted models load into the registry in `sleeping` state with zero GPU memory allocated.
-   - `genie purge --models` deletes the registry file alongside cached weights; `genie purge` removes any stale control socket after stopping services.
+   - `genie model rm (<name>... | --all)` manages local model weight cleanup, while `genie cache ls` and `genie cache rm (<id|model>... | --all)` inspect and remove SSD cold-tier prefix caches without silently killing running services.
 
 5. **On-demand wake, serialized Metal transitions, two-level token-aware scheduling, and keep-one-alive**
    - Concurrent requests for the same sleeping model coalesce onto one prepare/load cycle and cohort-admit up to `max_concurrency` waiting requests together so Genie's L2 continuous-batching engine fills GPU lanes immediately on wake.
@@ -153,7 +153,7 @@ crates/server/tests/
   http_api.rs        # Empty-boot and multi-model OpenAI + Anthropic routing integration test
 crates/genie/src/
   registry.rs        # ModelManager, ModelLoader, atomic JSON persistence, reuse queue, UMA LRU, reaper
-  main.rs            # Empty-boot serve/start, RealModelLoader, attach/detach/purge CLI, help text
+  main.rs            # Empty-boot serve/start, RealModelLoader, attach/detach/model/cache CLI, help text
   launchd.rs         # Path normalization for --control-socket and --registry
   status.rs          # UDS status probe and adaptive ATTACHED MODEL table in `genie ps`
 docs/
@@ -204,7 +204,7 @@ pub trait ModelRouter: Send + Sync {
 - [x] **T4 · Empty-boot CLI (`serve`, `start`), `attach`/`detach` commands, and `launchd` normalization**
       Blocked by: T3
       Owns: `crates/genie/src/main.rs`, `crates/genie/src/launchd.rs`
-      Acceptance: `genie serve` and `genie start` accept zero model flags while keeping `--model` and `--model-hf` preloading intact; `genie attach` validates and absolutizes local paths before calling UDS; `genie detach` accepts `--served-model-name` or positional `<name>`; `genie purge --models` clears the registry and stale control socket; `genie --help` and scoped subcommand help cover `attach` and `detach`.
+      Acceptance: `genie serve` and `genie start` accept zero model flags while keeping `--model` and `--model-hf` preloading intact; `genie attach` validates and absolutizes local paths before calling UDS; `genie detach` accepts `--served-model-name` or positional `<name>`; `genie cache ls` and `genie cache rm (<id|model>... | --all)` list and remove SSD prefix caches; `genie --help` and scoped subcommand help cover `attach`, `detach`, `model`, and `cache`.
       Verify: `PATH="$HOME/.rustup/toolchains/1.99.0-aarch64-apple-darwin/bin:$PATH" cargo test -p genie -- start_stop_ps_usage hf_flags_parse`
 
 - [x] **T5 · `genie ps` UDS attached-model dashboard**

@@ -114,6 +114,7 @@ pub use metal::nn::ActivationFormat;
 pub use minicpm5_resident::is_minicpm5_directory;
 pub use prefix_cache::{
     GdnCodec, NamespaceFacts, PrefixCache, PrefixCacheConfig, PrefixCacheError, ReuseTelemetry,
+    COLD_SCOPE_METADATA_FILENAME,
 };
 pub use qwen4_resident::is_qwen4_directory;
 pub use request::{

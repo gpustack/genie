@@ -32,7 +32,7 @@ genie <subcommand> --help
 
 `--version` (`-V`) prints the binary version, git short SHA, and SHA-256 digests of every embedded Metal kernel library without opening a GPU device. `genie --help` (`-h`) lists available subcommands, and `genie <subcommand> --help` prints detailed flags for that subcommand.
 
-## Local Models, Live Status & Cleanup (`genie model` / `ps` / `purge`)
+## Local Models, Prefix Caches & Live Status (`genie model` / `cache` / `ps`)
 
 ```sh
 # List locally cached models across HF Hub cache and ~/.cache/genie/models:
@@ -42,20 +42,25 @@ genie model ls
 genie model rm gpustack/Inkling-2-Mini-MLX-4bit-dynamic
 genie model rm --all
 
+# List SSD cold-tier prefix caches (short ID, model label, entries, chunks, size; add -w to watch live):
+genie cache ls
+genie cache ls --watch --interval 500ms
+
+# Remove one prefix cache by ID/prefix/model label, or remove all (prompts unless -y):
+genie cache rm 55f5d8360430
+genie cache rm --all
+
 # Show htop-style live service, RSS / CPU / Apple Silicon GPU, and cold-tier prefix cache status:
 genie ps
 genie ps --watch
 genie ps --watch --interval 500ms
-
-# Stop Genie and clear the cold-tier prefix cache (add --models to also remove cached model weights):
-genie purge
-genie purge --models
 ```
 
 - `genie model ls` (`list`) inspects `$HF_HUB_CACHE` / `$HF_HOME/hub` / `~/.cache/huggingface/hub` and `~/.cache/genie/models`, reporting disk usage, model name, architecture, quantization, bundled speculator status, readiness, size, and cache source.
 - `genie model rm (<name>... | --all) [-y|--yes] [--control-socket <path>]` deletes selected (or all) cached models and prunes unreferenced shared HF blobs while strictly preserving `datasets--*` and other cached models. It refuses to delete models or drafters referenced by a running Genie service or `attached-models.json` and prompts for confirmation unless `-y` / `--yes` is passed.
+- `genie cache ls [-w|--watch] [--interval <duration>] [--prefix-cache-cold-dir <path>]` (`list`) inspects `~/.cache/genie/prefix-cache` (or the active LaunchAgent / `--prefix-cache-cold-dir` directory), showing each scoped prefix cache's short ID, model label, entry count, chunk count, disk usage, and last update time (with optional live refresh until Ctrl-C).
+- `genie cache rm (<id|model>... | --all) [-y|--yes] [--prefix-cache-cold-dir <path>] [--control-socket <path>]` removes selected (or all) SSD cold-tier prefix caches. It accepts a full cache ID, unique ID prefix, or unique model label, refuses removal while a loaded model actively holds the cache directory, and prompts for confirmation unless `-y` / `--yes` is passed.
 - `genie ps [-w|--watch] [--interval <duration>] [--control-socket <path>]` shows an `htop`-style dashboard with live CPU/GPU/UMA/SSD meters, active LaunchAgent / foreground `genie serve` processes, and every attached model with its wake state (`loaded` / `loading` / `sleeping`).
-- `genie purge [--models] [--prefix-cache-cold-dir <path>]` stops any running Genie service (`launchd` or foreground `genie serve`) and removes the cold-tier prefix cache. With `--models`, it also removes cached model directories, unreferenced shared HF blobs (preserving `datasets--*`), and the attached-model registry.
 
 ## On-Demand Model Wake (`genie attach` / `genie detach`)
 

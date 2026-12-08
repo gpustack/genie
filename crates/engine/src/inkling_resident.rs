@@ -5697,6 +5697,10 @@ impl InklingPrefixCache {
 
         match ColdTier::open(cold_cfg) {
             Ok(tier) => {
+                crate::prefix_cache::write_cold_scope_metadata(
+                    tier.config().root(),
+                    &self.model_key,
+                );
                 self.cold = Some(InklingColdState {
                     tier,
                     outstanding: None,

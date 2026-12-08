@@ -50,7 +50,7 @@ Commands:
   ps         Show live Genie services, attached models, and hardware meters
   logs       Show or stream service logs (`genie start` and `genie serve`)
   model      Manage locally cached models (`genie model ls`, `genie model rm`)
-  purge      Stop Genie and clear prefix cache (and optionally cached models)
+  cache      Manage SSD prefix caches (`genie cache ls`, `genie cache rm`)
 
 Options:
   -V, --version   the version and git short SHA of this binary and the SHA-256
@@ -406,19 +406,49 @@ genie model rm (<name> [<name>...] | --all) [-y|--yes] [--control-socket <path>]
                             (env: GENIE_CONTROL_SOCKET)
 ";
 
-const PURGE_USAGE: &str = "\
-genie purge [--models] [--prefix-cache-cold-dir <path>]
+const CACHE_USAGE: &str = "\
+genie cache <subcommand> [options]
 
-  Intercept and stop any running Genie service (`genie start` LaunchAgent or
-  foreground `genie serve`), remove the cold-tier SSD prefix cache, and leave
-  Genie stopped (never restarted automatically).
+Commands:
+  ls       List SSD cold-tier prefix caches and their disk usage
+  rm       Remove one, several, or all SSD prefix caches (asks for confirmation)
 
-  --models                         also remove downloaded model caches in
-                                   Hugging Face Hub cache (`models--*` and
-                                   unreferenced shared blobs, preserving
-                                   `datasets--*`) and `~/.cache/genie/models`
-  --prefix-cache-cold-dir <path>   additional or custom prefix cache directory
-                                   to remove
+Run 'genie cache <subcommand> --help' for detailed options.
+";
+
+const CACHE_LS_USAGE: &str = "\
+genie cache ls [-w|--watch] [--interval <duration>] [--prefix-cache-cold-dir <path>]
+  (alias: genie cache list)
+
+  List SSD cold-tier prefix cache scopes under `~/.cache/genie/prefix-cache`
+  (or the active LaunchAgent / `--prefix-cache-cold-dir` directory), showing
+  short cache ID, model label, entry count, chunk count, disk size, and last
+  update time.
+
+  -w, --watch                      continuously refresh until Ctrl-C
+  -n, --interval <duration>        refresh interval for --watch (default: 1s,
+                                   min: 200ms; e.g. 500ms, 1s, 2s)
+  --prefix-cache-cold-dir <path>   inspect a custom prefix cache directory
+                                   (env: GENIE_PREFIX_CACHE_COLD_DIR)
+";
+
+const CACHE_RM_USAGE: &str = "\
+genie cache rm (<id|model>... | --all) [-y|--yes]
+               [--prefix-cache-cold-dir <path>] [--control-socket <path>]
+  (alias: genie cache remove)
+
+  Remove one, several, or all SSD cold-tier prefix caches (as shown by
+  `genie cache ls`). Accepts a full cache ID, a unique ID prefix, or a unique
+  model label. Prompts for confirmation before deleting unless `-y`/`--yes`
+  is passed.
+
+  --all                            remove every prefix cache under the root
+  -y, --yes                        skip interactive confirmation prompt
+  --prefix-cache-cold-dir <path>   target a custom prefix cache directory
+                                   (env: GENIE_PREFIX_CACHE_COLD_DIR)
+  --control-socket <path>          override control UDS path used to verify no
+                                   loaded model is actively using the cache
+                                   (env: GENIE_CONTROL_SOCKET)
 ";
 
 fn subcommand_usage(name: &str) -> Option<&'static str> {
@@ -432,7 +462,7 @@ fn subcommand_usage(name: &str) -> Option<&'static str> {
         "ps" => Some(PS_USAGE),
         "logs" => Some(LOGS_USAGE),
         "model" => Some(MODEL_USAGE),
-        "purge" => Some(PURGE_USAGE),
+        "cache" => Some(CACHE_USAGE),
         _ => None,
     }
 }
@@ -1557,8 +1587,8 @@ fn run(arguments: &[String]) -> Result<(), String> {
     if first == "model" {
         return model_command(&arguments[1..]);
     }
-    if first == "purge" {
-        return purge_command(&arguments[1..]);
+    if first == "cache" {
+        return cache_command(&arguments[1..]);
     }
     if first != "generate" {
         return Err(format!("unknown subcommand '{first}'\n\n{TOP_LEVEL_USAGE}"));
@@ -5092,19 +5122,77 @@ fn model_command(arguments: &[String]) -> Result<(), String> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-struct PurgeOptions {
-    models: bool,
-    extra_cold_dir: Option<PathBuf>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CacheLsCli {
+    watch: bool,
+    interval: Duration,
+    cold_dir: Option<PathBuf>,
 }
 
-fn parse_purge_args(arguments: &[String]) -> Result<PurgeOptions, String> {
-    let mut options = PurgeOptions::default();
+impl Default for CacheLsCli {
+    fn default() -> Self {
+        Self {
+            watch: false,
+            interval: status::DEFAULT_WATCH_INTERVAL,
+            cold_dir: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct CacheRmCli {
+    targets: Vec<String>,
+    all: bool,
+    yes: bool,
+    cold_dir: Option<PathBuf>,
+    explicit_control_socket: Option<PathBuf>,
+}
+
+fn parse_cache_ls_cli(arguments: &[String]) -> Result<CacheLsCli, String> {
+    let mut parsed = CacheLsCli::default();
     let mut i = 0usize;
     while i < arguments.len() {
         match arguments[i].as_str() {
-            "--models" => {
-                options.models = true;
+            "--watch" | "-w" => {
+                parsed.watch = true;
+                i += 1;
+            }
+            "--interval" | "-n" => {
+                let raw = arguments.get(i + 1).ok_or_else(|| {
+                    format!("{} requires a duration (e.g. 500ms, 1s, 2s)", arguments[i])
+                })?;
+                parsed.interval = status::parse_watch_interval(raw)?;
+                i += 2;
+            }
+            "--prefix-cache-cold-dir" => {
+                let raw = arguments
+                    .get(i + 1)
+                    .ok_or_else(|| "--prefix-cache-cold-dir requires a path".to_string())?;
+                if raw.trim().is_empty() {
+                    return Err("--prefix-cache-cold-dir must not be empty".to_string());
+                }
+                parsed.cold_dir = Some(PathBuf::from(raw.trim()));
+                i += 2;
+            }
+            other => {
+                return Err(format!("unknown option '{other}'"));
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+fn parse_cache_rm_cli(arguments: &[String]) -> Result<CacheRmCli, String> {
+    let mut parsed = CacheRmCli::default();
+    let mut i = 0usize;
+    while i < arguments.len() {
+        match arguments[i].as_str() {
+            "--all" => {
+                parsed.all = true;
+                i += 1;
+            }
+            "-y" | "--yes" => {
+                parsed.yes = true;
                 i += 1;
             }
             "--prefix-cache-cold-dir" => {
@@ -5114,161 +5202,201 @@ fn parse_purge_args(arguments: &[String]) -> Result<PurgeOptions, String> {
                 if raw.trim().is_empty() {
                     return Err("--prefix-cache-cold-dir must not be empty".to_string());
                 }
-                options.extra_cold_dir = Some(PathBuf::from(raw));
+                parsed.cold_dir = Some(PathBuf::from(raw.trim()));
                 i += 2;
             }
-            other => {
+            "--control-socket" => {
+                let raw = arguments
+                    .get(i + 1)
+                    .ok_or_else(|| "--control-socket requires a path".to_string())?;
+                if raw.trim().is_empty() {
+                    return Err("--control-socket must not be empty".to_string());
+                }
+                parsed.explicit_control_socket = Some(PathBuf::from(raw.trim()));
+                i += 2;
+            }
+            other if other.starts_with('-') => {
                 return Err(format!("unknown option '{other}'"));
             }
+            target => {
+                if target.trim().is_empty() {
+                    return Err("cache selector must not be empty".to_string());
+                }
+                parsed.targets.push(target.trim().to_string());
+                i += 1;
+            }
         }
     }
-    Ok(options)
+    if parsed.all && !parsed.targets.is_empty() {
+        return Err("`--all` cannot be combined with explicit cache IDs".to_string());
+    }
+    if !parsed.all && parsed.targets.is_empty() {
+        return Err("specify at least one cache ID (or pass `--all`)".to_string());
+    }
+    Ok(parsed)
 }
 
-fn purge_command(arguments: &[String]) -> Result<(), String> {
-    if arguments.iter().any(|a| a == "--help" || a == "-h") {
-        print!("{PURGE_USAGE}");
+/// Resolve the cold prefix-cache directory for `genie cache ls/rm`:
+/// explicit `--prefix-cache-cold-dir` > `GENIE_PREFIX_CACHE_COLD_DIR` >
+/// active LaunchAgent plist `--prefix-cache-cold-dir` > default `~/.cache/genie/prefix-cache`.
+fn resolve_cache_cold_dir(explicit: Option<&Path>) -> (PathBuf, PathBuf) {
+    let plist_cold_dir = launchd::LaunchdPaths::current_user(launchd::DEFAULT_LAUNCHD_LABEL)
+        .ok()
+        .filter(|paths| paths.plist_path.is_file())
+        .and_then(|paths| std::fs::read_to_string(&paths.plist_path).ok())
+        .map(|xml| launchd::parse_plist_summary(&xml))
+        .and_then(|summary| status::extract_cold_cache_settings(&summary).0);
+    let default_cold = status::default_cold_cache_dir();
+    let active_service_cold = plist_cold_dir
+        .clone()
+        .unwrap_or_else(|| default_cold.clone());
+
+    let selected = explicit
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            env_lookup("GENIE_PREFIX_CACHE_COLD_DIR")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .or(plist_cold_dir)
+        .unwrap_or(default_cold);
+    (selected, active_service_cold)
+}
+
+fn cache_command(arguments: &[String]) -> Result<(), String> {
+    let Some(sub) = arguments.first() else {
+        print!("{CACHE_USAGE}");
+        return Ok(());
+    };
+    if sub == "--help" || sub == "-h" {
+        print!("{CACHE_USAGE}");
         return Ok(());
     }
-    let options = parse_purge_args(arguments).map_err(|err| format!("{err}\n\n{PURGE_USAGE}"))?;
-
-    // Capture any custom cold-tier directory, control socket, and registry from
-    // the LaunchAgent plist before stopping and removing the plist.
-    let paths = launchd::LaunchdPaths::current_user(launchd::DEFAULT_LAUNCHD_LABEL)?;
-    let plist_summary = paths
-        .plist_path
-        .is_file()
-        .then(|| std::fs::read_to_string(&paths.plist_path).ok())
-        .flatten()
-        .map(|xml| launchd::parse_plist_summary(&xml));
-    let plist_cold_dir = plist_summary
-        .as_ref()
-        .and_then(|summary| status::extract_cold_cache_settings(summary).0);
-    let plist_control_socket = plist_summary.as_ref().and_then(|summary| {
-        status::extract_plist_flag_value(summary, "--control-socket", registry::CONTROL_SOCKET_ENV)
-            .map(PathBuf::from)
-    });
-    let plist_registry_path = plist_summary.as_ref().and_then(|summary| {
-        status::extract_plist_flag_value(summary, "--registry", registry::MODEL_REGISTRY_ENV)
-            .map(PathBuf::from)
-    });
-
-    let stop_outcome = launchd::stop_service(
-        &launchd::SystemLaunchctl,
-        &paths,
-        launchd::DEFAULT_LAUNCHD_LABEL,
-    )?;
-    let stopped_launchd = stop_outcome.was_active || stop_outcome.removed_plist;
-    if stopped_launchd {
-        println!("genie: stopped launchd service {}", stop_outcome.label);
-    }
-    let standalone_stopped = status::stop_standalone_serve_processes()?;
-    if standalone_stopped > 0 {
-        println!(
-            "genie: stopped {standalone_stopped} standalone `genie serve` process{}",
-            if standalone_stopped == 1 { "" } else { "es" }
-        );
-    }
-    let stopped_any = stopped_launchd || standalone_stopped > 0;
-
-    let mut cold_dirs = Vec::new();
-    let default_cold = status::default_cold_cache_dir();
-    cold_dirs.push(default_cold);
-    if let Some(dir) = plist_cold_dir {
-        if !cold_dirs.contains(&dir) {
-            cold_dirs.push(dir);
-        }
-    }
-    if let Some(dir) = options.extra_cold_dir {
-        if !cold_dirs.contains(&dir) {
-            cold_dirs.push(dir);
-        }
-    }
-
-    let mut prefix_reclaimed = 0u64;
-    let mut cleared_dirs = 0usize;
-    for dir in &cold_dirs {
-        if dir.is_dir() {
-            let bytes = models::dir_real_size_bytes(dir, false);
-            std::fs::remove_dir_all(dir).map_err(|err| {
-                format!(
-                    "failed to remove prefix cache directory '{}': {err}",
-                    dir.display()
-                )
-            })?;
-            prefix_reclaimed = prefix_reclaimed.saturating_add(bytes);
-            cleared_dirs += 1;
-            println!(
-                "genie: purged prefix cache {} ({})",
-                dir.display(),
-                hub::format_bytes(bytes)
-            );
-        }
-    }
-    if cleared_dirs == 0 {
-        println!("genie: prefix cache is already empty");
-    }
-
-    let mut control_socks = vec![registry::default_control_socket_path()];
-    if let Some(sock) = plist_control_socket {
-        if !control_socks.contains(&sock) {
-            control_socks.push(sock);
-        }
-    }
-    for control_sock in &control_socks {
-        if control_sock.exists() {
-            let _ = std::fs::remove_file(control_sock);
-        }
-    }
-
-    if options.models {
-        let mut reg_paths = vec![registry::default_registry_path()];
-        if let Some(reg) = plist_registry_path {
-            if !reg_paths.contains(&reg) {
-                reg_paths.push(reg);
+    let rest = &arguments[1..];
+    match sub.as_str() {
+        "ls" | "list" => {
+            if rest.iter().any(|a| a == "--help" || a == "-h") {
+                print!("{CACHE_LS_USAGE}");
+                return Ok(());
             }
+            let parsed =
+                parse_cache_ls_cli(rest).map_err(|err| format!("{err}\n\n{CACHE_LS_USAGE}"))?;
+            let (cold_root, _) = resolve_cache_cold_dir(parsed.cold_dir.as_deref());
+            models::run_cache_list(&cold_root, parsed.watch, parsed.interval)
         }
-        for reg_path in &reg_paths {
-            if reg_path.is_file() {
-                let _ = std::fs::remove_file(reg_path);
+        "rm" | "remove" => {
+            if rest.iter().any(|a| a == "--help" || a == "-h") {
+                print!("{CACHE_RM_USAGE}");
+                return Ok(());
             }
-        }
-        let model_report = models::purge_cached_models()?;
-        if model_report.removed_models > 0 || model_report.removed_orphan_blobs > 0 {
-            println!(
-                "genie: purged {} cached model{} and {} orphan blob{} ({})",
-                model_report.removed_models,
-                if model_report.removed_models == 1 {
-                    ""
-                } else {
-                    "s"
-                },
-                model_report.removed_orphan_blobs,
-                if model_report.removed_orphan_blobs == 1 {
-                    ""
-                } else {
-                    "s"
-                },
-                hub::format_bytes(model_report.reclaimed_bytes),
-            );
-        } else {
-            println!("genie: no cached models to purge");
-        }
-        println!(
-            "genie: purge complete (total reclaimed: {})",
-            hub::format_bytes(prefix_reclaimed.saturating_add(model_report.reclaimed_bytes))
-        );
-    } else if cleared_dirs > 0 {
-        println!(
-            "genie: purge complete (reclaimed: {})",
-            hub::format_bytes(prefix_reclaimed)
-        );
-    }
-    if stopped_any {
-        println!("genie: service stopped and left off (not restarted)");
-    }
+            let parsed =
+                parse_cache_rm_cli(rest).map_err(|err| format!("{err}\n\n{CACHE_RM_USAGE}"))?;
+            let (cold_root, active_service_cold) =
+                resolve_cache_cold_dir(parsed.cold_dir.as_deref());
+            let discovered = models::list_prefix_caches_in(&cold_root);
 
-    Ok(())
+            let targets: Vec<&models::LocalCacheEntry> = if parsed.all {
+                if discovered.is_empty() {
+                    println!(
+                        "genie: no prefix caches to remove in {}",
+                        status::display_path_tilde(&cold_root)
+                    );
+                    return Ok(());
+                }
+                discovered.iter().collect()
+            } else {
+                models::resolve_cache_targets(&discovered, &parsed.targets)?
+            };
+
+            // Refuse removing caches under the live service's cold root while any
+            // model is actively loaded/loading/unloading so open ColdTier handles
+            // are never unlinked underneath a running engine.
+            let touches_service_cold = cold_root == active_service_cold
+                || std::fs::canonicalize(&cold_root)
+                    .ok()
+                    .zip(std::fs::canonicalize(&active_service_cold).ok())
+                    .is_some_and(|(a, b)| a == b);
+            if touches_service_cold || parsed.explicit_control_socket.is_some() {
+                let (discovered_sock, has_live_service, _) = status::discover_active_control_socket(
+                    parsed.explicit_control_socket.as_deref(),
+                );
+                let must_probe = parsed.explicit_control_socket.is_some()
+                    || has_live_service
+                    || discovered_sock.exists();
+                if must_probe {
+                    match server::control::ControlClient::new(discovered_sock.clone())
+                        .with_timeout(Some(Duration::from_secs(3)))
+                        .status()
+                    {
+                        Ok(ctrl) => {
+                            let active_models: Vec<String> = ctrl
+                                .models
+                                .iter()
+                                .filter(|m| {
+                                    matches!(m.state.as_str(), "loaded" | "loading" | "unloading")
+                                })
+                                .map(|m| format!("{} ({})", m.served_model_name, m.state))
+                                .collect();
+                            if !active_models.is_empty() {
+                                return Err(format!(
+                                    "refusing to remove prefix cache while model(s) {} are active; run `genie stop` or `genie detach` first",
+                                    active_models.join(", ")
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            if parsed.explicit_control_socket.is_some() || has_live_service {
+                                return Err(format!(
+                                    "refusing to remove prefix cache because Genie control socket '{}' could not be probed ({err}); stop the running service first",
+                                    discovered_sock.display()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !parsed.yes {
+                use std::io::IsTerminal;
+                if !std::io::stdin().is_terminal() {
+                    return Err(
+                        "refusing to delete prefix cache without confirmation on a non-interactive terminal (pass `-y`/`--yes` to confirm)"
+                            .to_string(),
+                    );
+                }
+                let stdin = std::io::stdin();
+                let mut reader = stdin.lock();
+                let stdout = std::io::stdout();
+                let mut writer = stdout.lock();
+                if !models::confirm_cache_removal(&targets, &mut reader, &mut writer)? {
+                    println!("genie: canceled");
+                    return Ok(());
+                }
+            }
+
+            let report = models::remove_prefix_caches_in(&cold_root, &targets, parsed.all)?;
+            for target in &targets {
+                println!(
+                    "genie: removed prefix cache {} (model={}, reclaimed {})",
+                    target.short_id,
+                    target.model,
+                    hub::format_bytes(target.size_bytes)
+                );
+            }
+            if targets.len() > 1 {
+                println!(
+                    "genie: removed {} prefix caches (total reclaimed: {})",
+                    report.removed_caches,
+                    hub::format_bytes(report.reclaimed_bytes)
+                );
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown `genie cache` subcommand '{other}'\n\n{CACHE_USAGE}"
+        )),
+    }
 }
 
 fn detect_model_output_format(directory: &Path) -> server::parsers::OutputFormat {
@@ -9846,9 +9974,11 @@ mod tests {
             MODEL_USAGE,
             MODEL_LS_USAGE,
             MODEL_RM_USAGE,
+            CACHE_USAGE,
+            CACHE_LS_USAGE,
+            CACHE_RM_USAGE,
             ATTACH_USAGE,
             DETACH_USAGE,
-            PURGE_USAGE,
         ]
         .join("\n")
     }
@@ -9857,7 +9987,7 @@ mod tests {
     fn top_level_help_lists_only_subcommands_and_subcommand_help_is_scoped() {
         for sub in [
             "generate", "serve", "start", "attach", "detach", "stop", "ps", "logs", "model",
-            "purge",
+            "cache",
         ] {
             assert!(
                 TOP_LEVEL_USAGE.contains(sub),
@@ -9871,6 +10001,7 @@ mod tests {
         assert_eq!(subcommand_usage("status"), None);
         assert_eq!(subcommand_usage("list"), None);
         assert_eq!(subcommand_usage("ls"), None);
+        assert_eq!(subcommand_usage("purge"), None);
         assert!(
             !TOP_LEVEL_USAGE.contains("--prefix-cache-hot-bytes"),
             "TOP_LEVEL_USAGE must stay compact and omit subcommand flags"
@@ -9880,10 +10011,12 @@ mod tests {
             "TOP_LEVEL_USAGE must omit generate-only flags"
         );
         assert!(PS_USAGE.contains("--watch"));
-        assert!(PURGE_USAGE.contains("--models"));
         assert!(MODEL_USAGE.contains("genie model"));
         assert!(MODEL_LS_USAGE.contains("genie model ls"));
         assert!(MODEL_RM_USAGE.contains("genie model rm"));
+        assert!(CACHE_USAGE.contains("genie cache"));
+        assert!(CACHE_LS_USAGE.contains("genie cache ls"));
+        assert!(CACHE_RM_USAGE.contains("genie cache rm"));
 
         // `genie model rm` argument validation.
         let rm_ok = parse_model_rm_cli(&arguments(&["owner/model-a", "-y"])).unwrap();
@@ -9903,32 +10036,58 @@ mod tests {
         assert!(run(&["model".to_string(), "--help".to_string()]).is_ok());
         assert!(run(&["model".to_string(), "ls".to_string(), "--help".to_string()]).is_ok());
         assert!(run(&["model".to_string(), "rm".to_string(), "--help".to_string()]).is_ok());
+        assert!(run(&["cache".to_string(), "--help".to_string()]).is_ok());
+        assert!(run(&["cache".to_string(), "ls".to_string(), "--help".to_string()]).is_ok());
+        assert!(run(&["cache".to_string(), "rm".to_string(), "--help".to_string()]).is_ok());
     }
 
     #[test]
-    fn parse_purge_args_handles_models_cold_dir_and_rejects_unknown() {
-        assert_eq!(parse_purge_args(&[]).unwrap(), PurgeOptions::default());
+    fn parse_cache_cli_handles_ls_rm_all_yes_and_rejects_invalid() {
+        assert_eq!(parse_cache_ls_cli(&[]).unwrap(), CacheLsCli::default());
         assert_eq!(
-            parse_purge_args(&arguments(&["--models"])).unwrap(),
-            PurgeOptions {
-                models: true,
-                extra_cold_dir: None,
-            }
-        );
-        assert_eq!(
-            parse_purge_args(&arguments(&[
-                "--models",
+            parse_cache_ls_cli(&arguments(&[
+                "-w",
+                "--interval",
+                "500ms",
                 "--prefix-cache-cold-dir",
                 "/tmp/custom-cold",
             ]))
             .unwrap(),
-            PurgeOptions {
-                models: true,
-                extra_cold_dir: Some(PathBuf::from("/tmp/custom-cold")),
+            CacheLsCli {
+                watch: true,
+                interval: Duration::from_millis(500),
+                cold_dir: Some(PathBuf::from("/tmp/custom-cold")),
             }
         );
-        assert!(parse_purge_args(&arguments(&["--unknown"])).is_err());
-        assert!(parse_purge_args(&arguments(&["--prefix-cache-cold-dir"])).is_err());
+        assert!(parse_cache_ls_cli(&arguments(&["--interval", "50ms"])).is_err());
+        assert!(parse_cache_ls_cli(&arguments(&["--interval"])).is_err());
+        assert!(parse_cache_ls_cli(&arguments(&["--unknown"])).is_err());
+        assert!(parse_cache_ls_cli(&arguments(&["--prefix-cache-cold-dir"])).is_err());
+
+        let rm_one = parse_cache_rm_cli(&arguments(&["55f5d8360430", "-y"])).unwrap();
+        assert_eq!(rm_one.targets, vec!["55f5d8360430"]);
+        assert!(!rm_one.all);
+        assert!(rm_one.yes);
+
+        let rm_all = parse_cache_rm_cli(&arguments(&[
+            "--all",
+            "--yes",
+            "--prefix-cache-cold-dir",
+            "/tmp/custom-cold",
+        ]))
+        .unwrap();
+        assert!(rm_all.all);
+        assert!(rm_all.yes);
+        assert!(rm_all.targets.is_empty());
+        assert_eq!(rm_all.cold_dir, Some(PathBuf::from("/tmp/custom-cold")));
+
+        assert!(parse_cache_rm_cli(&[]).is_err());
+        assert!(parse_cache_rm_cli(&arguments(&["--all", "55f5d8360430"])).is_err());
+        assert!(parse_cache_rm_cli(&arguments(&["--unknown"])).is_err());
+        assert!(
+            parse_cache_rm_cli(&arguments(&["--prefix-cache-cold-dir", "  ", "--all"])).is_err()
+        );
+        assert!(parse_cache_rm_cli(&arguments(&["--control-socket", "", "--all"])).is_err());
     }
 
     #[test]

@@ -579,6 +579,7 @@ impl<C: PrefixCheckpointBytes> Hy4PrefixCache<C> {
                     .build()
                     .map_err(|err| Hy4PrefixOpenError::InvalidConfig(err.to_string()))?;
                 let tier = ColdTier::open(cold_cfg).map_err(Hy4PrefixOpenError::Cold)?;
+                crate::prefix_cache::write_cold_scope_metadata(tier.config().root(), model_key);
                 Some(Hy4ColdState {
                     tier,
                     outstanding_adopt: None,

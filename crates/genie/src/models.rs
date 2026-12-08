@@ -1,4 +1,4 @@
-//! Local model management (`genie model ls`, `genie model rm`) and cache cleanup (`genie purge --models`).
+//! Local model (`genie model ls/rm`) and prefix cache (`genie cache ls/rm`) management.
 //!
 //! Scans both the standard Hugging Face Hub cache (`$HF_HUB_CACHE`, `$HF_HOME/hub`,
 //! or `~/.cache/huggingface/hub`) and Genie's local model cache (`~/.cache/genie/models`),
@@ -11,13 +11,15 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
 use crate::hub::{self, format_bytes};
 use crate::status::{
     adaptive_meter_width, current_hms_local, display_path_tilde, format_bytes_compact, htop_meter,
-    should_use_color, styled_label, terminal_width_opt, truncate_ellipsis, DEFAULT_TERMINAL_COLS,
+    run_watch_loop, should_use_color, styled_label, terminal_width_opt, truncate_ellipsis,
+    DEFAULT_TERMINAL_COLS,
 };
 
 /// Cache root override shared across Genie CLI subcommands.
@@ -52,11 +54,39 @@ pub struct LocalModelEntry {
     pub path: PathBuf,
 }
 
-/// Outcome returned by [`purge_cached_models`].
+/// Outcome returned by [`remove_local_models_in`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ModelPurgeReport {
+pub struct ModelRemoveReport {
     pub removed_models: usize,
     pub removed_orphan_blobs: usize,
+    pub reclaimed_bytes: u64,
+}
+
+/// Summary metadata for one scoped SSD cold-tier prefix cache directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalCacheEntry {
+    /// Directory name under the cold prefix-cache root (typically a 32-hex digest).
+    pub id: String,
+    /// Short display identifier (first 12 characters of `id`).
+    pub short_id: String,
+    /// Model identifier read from `scope.json`, or `"-"` for legacy directories.
+    pub model: String,
+    /// Count of `.rec` manifest files under `v1/`.
+    pub entries: usize,
+    /// Count of chunk files under `chunks/`.
+    pub chunks: usize,
+    /// Real on-disk bytes under `path`.
+    pub size_bytes: u64,
+    /// Most recent modification timestamp observed inside `path`.
+    pub modified_at: Option<SystemTime>,
+    /// Full path to this scoped cache directory.
+    pub path: PathBuf,
+}
+
+/// Outcome returned by [`remove_prefix_caches_in`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CacheRemoveReport {
+    pub removed_caches: usize,
     pub reclaimed_bytes: u64,
 }
 
@@ -1046,7 +1076,7 @@ pub fn remove_local_model_in(
     hf_hub_cache: Option<&Path>,
     genie_models_dir: Option<&Path>,
     entry: &LocalModelEntry,
-) -> Result<ModelPurgeReport, String> {
+) -> Result<ModelRemoveReport, String> {
     remove_local_models_in(hf_hub_cache, genie_models_dir, &[entry])
 }
 
@@ -1056,8 +1086,8 @@ pub fn remove_local_models_in(
     hf_hub_cache: Option<&Path>,
     genie_models_dir: Option<&Path>,
     entries: &[&LocalModelEntry],
-) -> Result<ModelPurgeReport, String> {
-    let mut report = ModelPurgeReport::default();
+) -> Result<ModelRemoveReport, String> {
+    let mut report = ModelRemoveReport::default();
     let mut removed_any_hf = false;
     for entry in entries {
         let (bytes, is_hf) = remove_one_model_without_prune(hf_hub_cache, genie_models_dir, entry)?;
@@ -1128,87 +1158,234 @@ pub fn confirm_model_removal<R: BufRead, W: Write>(
     Ok(matches!(answer.as_str(), "y" | "yes"))
 }
 
-/// Remove cached models from `hf_hub_cache` (`models--*` + unreferenced shared
-/// blobs while strictly preserving `datasets--*`) and from `genie_models_dir`.
-pub fn purge_cached_models_in(
-    hf_hub_cache: Option<&Path>,
-    genie_models_dir: Option<&Path>,
-) -> Result<ModelPurgeReport, String> {
-    let mut report = ModelPurgeReport::default();
+fn read_cache_scope_model(dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(dir.join(engine::COLD_SCOPE_METADATA_FILENAME)).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    val.get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
 
-    if let Some(hub_dir) = hf_hub_cache.filter(|p| p.is_dir()) {
-        if let Ok(entries) = fs::read_dir(hub_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if !name.starts_with("models--") || !path.is_dir() {
-                    continue;
+fn inspect_scoped_cache_dir(id: String, path: PathBuf) -> LocalCacheEntry {
+    let short_id = if id.len() > 12 {
+        id[..12].to_string()
+    } else {
+        id.clone()
+    };
+    let model = read_cache_scope_model(&path).unwrap_or_else(|| "-".to_string());
+    let mut entries = 0usize;
+    let mut chunks = 0usize;
+    let mut modified_at = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+    let mut stack = vec![path.clone()];
+    let mut visited_dirs = HashSet::new();
+    if let Ok(meta) = fs::metadata(&path) {
+        visited_dirs.insert((meta.dev(), meta.ino()));
+    }
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for item in rd.flatten() {
+            let p = item.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if let Ok(mtime) = meta.modified() {
+                modified_at = Some(match modified_at {
+                    Some(prev) => prev.max(mtime),
+                    None => mtime,
+                });
+            }
+            if meta.is_dir() {
+                if visited_dirs.insert((meta.dev(), meta.ino())) {
+                    stack.push(p);
                 }
-                let bytes = dir_real_size_bytes(&path, false);
-                fs::remove_dir_all(&path).map_err(|err| {
-                    format!(
-                        "failed to remove HF model cache '{}': {err}",
-                        path.display()
-                    )
-                })?;
-                report.removed_models += 1;
-                report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
+            } else if meta.is_file() {
+                let in_chunks = p
+                    .parent()
+                    .and_then(|parent| parent.file_name())
+                    .and_then(|n| n.to_str())
+                    == Some("chunks");
+                if in_chunks {
+                    chunks += 1;
+                } else if p.extension().and_then(|e| e.to_str()) == Some("rec") {
+                    entries += 1;
+                }
             }
         }
+    }
+    let size_bytes = dir_real_size_bytes(&path, false);
+    LocalCacheEntry {
+        id,
+        short_id,
+        model,
+        entries,
+        chunks,
+        size_bytes,
+        modified_at,
+        path,
+    }
+}
 
-        let locks_dir = hub_dir.join(".locks");
-        if locks_dir.is_dir() {
-            if let Ok(entries) = fs::read_dir(&locks_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with("models--"))
-                    {
-                        let _ = fs::remove_dir_all(&path);
-                    }
+/// Discover scoped prefix cache directories under `cold_root`, sorted by size descending.
+pub fn list_prefix_caches_in(cold_root: &Path) -> Vec<LocalCacheEntry> {
+    if !cold_root.is_dir() {
+        return Vec::new();
+    }
+    let mut entries = Vec::new();
+    let Ok(rd) = fs::read_dir(cold_root) else {
+        return entries;
+    };
+    let mut has_direct_layout = false;
+    for item in rd.flatten() {
+        let path = item.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if !path.is_dir() {
+            continue;
+        }
+        if matches!(name, "v1" | "chunks") {
+            has_direct_layout = true;
+            continue;
+        }
+        entries.push(inspect_scoped_cache_dir(name.to_string(), path));
+    }
+    if entries.is_empty() && has_direct_layout {
+        entries.push(inspect_scoped_cache_dir(
+            "default".to_string(),
+            cold_root.to_path_buf(),
+        ));
+    }
+    entries.sort_by(|a, b| {
+        b.size_bytes
+            .cmp(&a.size_bytes)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    entries
+}
+
+/// Resolve one or more user queries (`<id>`, unique `<id>` prefix, or unique `<model>` label)
+/// against discovered prefix caches.
+pub fn resolve_cache_targets<'a>(
+    entries: &'a [LocalCacheEntry],
+    queries: &[String],
+) -> Result<Vec<&'a LocalCacheEntry>, String> {
+    let mut selected: Vec<&'a LocalCacheEntry> = Vec::with_capacity(queries.len());
+    let mut seen_ids: HashSet<&str> = HashSet::new();
+
+    for raw in queries {
+        let q = raw.trim();
+        let q_lower = q.to_ascii_lowercase();
+        let exact: Vec<&LocalCacheEntry> = entries
+            .iter()
+            .filter(|e| e.id.eq_ignore_ascii_case(q) || e.short_id.eq_ignore_ascii_case(q))
+            .collect();
+        let matched = if exact.len() == 1 {
+            exact[0]
+        } else {
+            let prefix_matches: Vec<&LocalCacheEntry> = entries
+                .iter()
+                .filter(|e| e.id.to_ascii_lowercase().starts_with(&q_lower))
+                .collect();
+            if prefix_matches.len() == 1 {
+                prefix_matches[0]
+            } else if prefix_matches.len() > 1 {
+                let ids = prefix_matches
+                    .iter()
+                    .map(|e| e.short_id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "prefix cache selector '{q}' is ambiguous (matches: {ids}); specify a longer ID prefix"
+                ));
+            } else {
+                let model_matches: Vec<&LocalCacheEntry> = entries
+                    .iter()
+                    .filter(|e| e.model != "-" && e.model.eq_ignore_ascii_case(q))
+                    .collect();
+                if model_matches.len() == 1 {
+                    model_matches[0]
+                } else if model_matches.len() > 1 {
+                    let ids = model_matches
+                        .iter()
+                        .map(|e| e.short_id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(format!(
+                        "model '{q}' has multiple prefix caches ({ids}); specify an ID from `genie cache ls`"
+                    ));
+                } else {
+                    return Err(format!(
+                        "prefix cache '{q}' not found (run `genie cache ls` to view caches)"
+                    ));
+                }
+            }
+        };
+        if seen_ids.insert(matched.id.as_str()) {
+            selected.push(matched);
+        }
+    }
+    Ok(selected)
+}
+
+/// Remove selected prefix cache directories (or all caches under `cold_root`).
+pub fn remove_prefix_caches_in(
+    cold_root: &Path,
+    targets: &[&LocalCacheEntry],
+    remove_all: bool,
+) -> Result<CacheRemoveReport, String> {
+    let mut report = CacheRemoveReport::default();
+    let canonical_root = fs::canonicalize(cold_root).ok();
+
+    for entry in targets {
+        if !entry.path.exists() {
+            continue;
+        }
+        let is_root = entry.path == cold_root
+            || canonical_root
+                .as_ref()
+                .zip(fs::canonicalize(&entry.path).ok())
+                .is_some_and(|(r, p)| r == &p);
+        if !is_root {
+            if let (Some(ref r), Ok(p)) = (&canonical_root, fs::canonicalize(&entry.path)) {
+                if !p.starts_with(r) {
+                    return Err(format!(
+                        "refusing to remove cache '{}' outside root '{}'",
+                        entry.path.display(),
+                        cold_root.display()
+                    ));
                 }
             }
         }
-
-        // Remove unreferenced shared blobs under `hub/blobs` while keeping every
-        // blob referenced by `datasets--*` (or any remaining repo directory).
-        let (orphans, orphan_bytes) = prune_unreferenced_shared_blobs(hub_dir)?;
-        report.removed_orphan_blobs += orphans;
-        report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(orphan_bytes);
+        let bytes = dir_real_size_bytes(&entry.path, false);
+        fs::remove_dir_all(&entry.path).map_err(|err| {
+            format!(
+                "failed to remove prefix cache '{}' ({}): {err}",
+                entry.short_id,
+                entry.path.display()
+            )
+        })?;
+        report.removed_caches += 1;
+        report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
     }
 
-    if let Some(models_dir) = genie_models_dir.filter(|p| p.is_dir()) {
-        if let Ok(entries) = fs::read_dir(models_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with('.'))
-                {
-                    continue;
-                }
-                let bytes = if path.is_dir() {
-                    dir_real_size_bytes(&path, false)
-                } else {
-                    fs::symlink_metadata(&path).map(|m| m.len()).unwrap_or(0)
-                };
-                let res = if path.is_dir() {
-                    fs::remove_dir_all(&path)
-                } else {
-                    fs::remove_file(&path)
-                };
-                res.map_err(|err| {
+    if remove_all && cold_root.is_dir() {
+        for stray in ["v1", "chunks"] {
+            let p = cold_root.join(stray);
+            if p.is_dir() {
+                let bytes = dir_real_size_bytes(&p, false);
+                fs::remove_dir_all(&p).map_err(|err| {
                     format!(
-                        "failed to remove Genie model cache '{}': {err}",
-                        path.display()
+                        "failed to remove prefix cache directory '{}': {err}",
+                        p.display()
                     )
                 })?;
-                report.removed_models += 1;
                 report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
             }
         }
@@ -1217,11 +1394,256 @@ pub fn purge_cached_models_in(
     Ok(report)
 }
 
-/// Remove cached models using process environment cache directories.
-pub fn purge_cached_models() -> Result<ModelPurgeReport, String> {
-    let hf_hub = hub::resolve_hf_hub_cache_dir();
-    let genie_models = resolve_genie_cache_root().map(|root| root.join("models"));
-    purge_cached_models_in(hf_hub.as_deref(), genie_models.as_deref())
+fn format_relative_age(modified_at: Option<SystemTime>, now: SystemTime) -> String {
+    let Some(ts) = modified_at else {
+        return "-".to_string();
+    };
+    let secs = now.duration_since(ts).map(|d| d.as_secs()).unwrap_or(0);
+    if secs < 60 {
+        format!("{secs}s ago")
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86_400)
+    }
+}
+
+/// Format the terminal-width-adaptive `genie cache ls` inventory report.
+pub fn format_caches_report(
+    entries: &[LocalCacheEntry],
+    cold_root: &Path,
+    disk_space: Option<(u64, u64, u64)>,
+    cols: usize,
+    use_color: bool,
+    watch_footer: Option<&str>,
+) -> String {
+    let cols = cols.max(48);
+    let meter_w = adaptive_meter_width(cols);
+    let detail_max = cols.saturating_sub(meter_w + 12);
+    let total_bytes: u64 = entries.iter().map(|e| e.size_bytes).sum();
+    let count_label = format!(
+        "{} cache{}, {}",
+        entries.len(),
+        if entries.len() == 1 { "" } else { "s" },
+        format_bytes(total_bytes),
+    );
+    let clock = current_hms_local();
+    let banner = truncate_ellipsis(
+        &format!("Genie Prefix Cache  •  {count_label}  [{clock}]"),
+        cols,
+    );
+
+    let mut lines = Vec::new();
+    if use_color {
+        lines.push(format!("\x1b[1m{banner}\x1b[0m"));
+    } else {
+        lines.push(banner);
+    }
+
+    let rule = "─".repeat(cols);
+    if use_color {
+        lines.push(format!("\x1b[2m{rule}\x1b[0m"));
+    } else {
+        lines.push(rule.clone());
+    }
+
+    if let Some((_disk_used, avail, total)) = disk_space.filter(|(_, _, t)| *t > 0) {
+        let pct = total_bytes as f64 / total as f64 * 100.0;
+        let pct_label = format!("{pct:5.1}%");
+        let detail = format!(
+            "{} cached  •  {} free / {}",
+            format_bytes_compact(total_bytes),
+            format_bytes_compact(avail),
+            format_bytes_compact(total),
+        );
+        lines.push(format!(
+            "  {}  {}  {}",
+            styled_label("DISK", use_color),
+            htop_meter(pct, meter_w, &pct_label, use_color),
+            truncate_ellipsis(&detail, detail_max),
+        ));
+    } else {
+        lines.push(format!(
+            "  {}  {}  {}",
+            styled_label("DISK", use_color),
+            htop_meter(0.0, meter_w, "  n/a", use_color),
+            truncate_ellipsis(
+                &format!("{} cached", format_bytes_compact(total_bytes)),
+                detail_max
+            ),
+        ));
+    }
+
+    lines.push(String::new());
+
+    let id_w = entries
+        .iter()
+        .map(|e| e.short_id.len())
+        .max()
+        .unwrap_or(12)
+        .max(12);
+    let show_updated = cols >= 72;
+    let show_chunks = cols >= 60;
+    let fixed = 2
+        + id_w
+        + 2
+        + 2
+        + 7
+        + 2
+        + 7
+        + if show_chunks { 2 + 6 } else { 0 }
+        + if show_updated { 2 + 8 } else { 0 };
+    let model_w = cols.saturating_sub(fixed).max(8);
+
+    let mut header = format!("  {:<id_w$}  {:<model_w$}  {:>7}", "ID", "MODEL", "ENTRIES");
+    if show_chunks {
+        header.push_str(&format!("  {:>6}", "CHUNKS"));
+    }
+    header.push_str(&format!("  {:>7}", "SIZE"));
+    if show_updated {
+        header.push_str(&format!("  {:>8}", "UPDATED"));
+    }
+    let header = truncate_ellipsis(&header, cols);
+    if use_color {
+        lines.push(format!("\x1b[7;1m{header:<cols$}\x1b[0m"));
+    } else {
+        lines.push(header);
+    }
+
+    let now = SystemTime::now();
+    if entries.is_empty() {
+        let empty = truncate_ellipsis(
+            "  (no prefix caches found — created automatically when `genie serve` runs)",
+            cols,
+        );
+        if use_color {
+            lines.push(format!("\x1b[2m{empty}\x1b[0m"));
+        } else {
+            lines.push(empty);
+        }
+    } else {
+        for entry in entries {
+            let model_cell = truncate_ellipsis(&entry.model, model_w);
+            let mut row = format!(
+                "  {:<id_w$}  {:<model_w$}  {:>7}",
+                entry.short_id, model_cell, entry.entries
+            );
+            if show_chunks {
+                row.push_str(&format!("  {:>6}", entry.chunks));
+            }
+            row.push_str(&format!("  {:>7}", format_bytes_compact(entry.size_bytes)));
+            if show_updated {
+                row.push_str(&format!(
+                    "  {:>8}",
+                    format_relative_age(entry.modified_at, now)
+                ));
+            }
+            lines.push(truncate_ellipsis(&row, cols));
+        }
+    }
+
+    lines.push(String::new());
+    let footer_hint = watch_footer.unwrap_or("Tip: `genie cache ls -w` for live refresh");
+    let footer = truncate_ellipsis(
+        &format!(
+            "  Root: {}  •  {footer_hint}",
+            display_path_tilde(cold_root)
+        ),
+        cols,
+    );
+    if use_color {
+        lines.push(format!("\x1b[2m{rule}\x1b[0m"));
+        lines.push(format!("\x1b[2m{footer}\x1b[0m"));
+    } else {
+        lines.push(rule);
+        lines.push(footer);
+    }
+
+    lines.join("\n")
+}
+
+/// Run `genie cache ls` once or continuously when `watch` is set.
+pub fn run_cache_list(cold_root: &Path, watch: bool, interval: Duration) -> Result<(), String> {
+    if !watch {
+        let entries = list_prefix_caches_in(cold_root);
+        let disk_space = query_disk_space(cold_root);
+        let cols = terminal_width_opt().unwrap_or(DEFAULT_TERMINAL_COLS);
+        let use_color = should_use_color(std::io::stdout().is_terminal());
+        println!(
+            "{}",
+            format_caches_report(&entries, cold_root, disk_space, cols, use_color, None)
+        );
+        return Ok(());
+    }
+
+    run_watch_loop(interval, |use_color, footer| {
+        let entries = list_prefix_caches_in(cold_root);
+        let disk_space = query_disk_space(cold_root);
+        let cols = terminal_width_opt().unwrap_or(DEFAULT_TERMINAL_COLS);
+        Ok(format_caches_report(
+            &entries,
+            cold_root,
+            disk_space,
+            cols,
+            use_color,
+            Some(footer),
+        ))
+    })
+}
+
+/// Interactive confirmation prompt for `genie cache rm`.
+///
+/// Defaults to **No** unless the user explicitly types `y` or `yes`.
+pub fn confirm_cache_removal<R: BufRead, W: Write>(
+    entries: &[&LocalCacheEntry],
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<bool, String> {
+    let total_bytes: u64 = entries.iter().map(|e| e.size_bytes).sum();
+    if entries.len() == 1 {
+        let e = entries[0];
+        writeln!(
+            writer,
+            "Remove prefix cache '{}' (model={}, {})?",
+            e.short_id,
+            e.model,
+            format_bytes(e.size_bytes)
+        )
+        .map_err(|err| format!("failed to write confirmation prompt: {err}"))?;
+    } else {
+        writeln!(
+            writer,
+            "Remove {} prefix caches (total {}):",
+            entries.len(),
+            format_bytes(total_bytes)
+        )
+        .map_err(|err| format!("failed to write confirmation prompt: {err}"))?;
+        for e in entries {
+            writeln!(
+                writer,
+                "  - {} (model={}, {})",
+                e.short_id,
+                e.model,
+                format_bytes(e.size_bytes)
+            )
+            .map_err(|err| format!("failed to write confirmation prompt: {err}"))?;
+        }
+    }
+    write!(writer, "Confirm removal? [y/N] ")
+        .and_then(|_| writer.flush())
+        .map_err(|err| format!("failed to flush confirmation prompt: {err}"))?;
+
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .map_err(|err| format!("failed to read confirmation response: {err}"))?;
+    if n == 0 {
+        return Ok(false);
+    }
+    let answer = line.trim().to_ascii_lowercase();
+    Ok(matches!(answer.as_str(), "y" | "yes"))
 }
 
 #[cfg(test)]
@@ -1343,44 +1765,97 @@ mod tests {
     }
 
     #[test]
-    fn purge_cached_models_removes_models_and_orphan_blobs_but_preserves_datasets() {
-        let root = temp_dir("purge");
-        let hf_hub = root.join("hf-hub");
-        let genie_models = root.join("genie-models");
+    fn list_resolve_and_remove_prefix_caches_handles_single_and_all() {
+        let root = temp_dir("prefix-cache-mgr");
+        let dir_a = root.join("55f5d8360430d7f39d0a9f34d5245553");
+        let dir_b = root.join("d9ffe00649f10d90716eb6d44d96c5e5");
+        fs::create_dir_all(dir_a.join("v1").join("bucket1")).unwrap();
+        fs::create_dir_all(dir_b.join("v1").join("bucket1")).unwrap();
+        fs::create_dir_all(dir_b.join("chunks")).unwrap();
+        fs::write(
+            dir_a.join(engine::COLD_SCOPE_METADATA_FILENAME),
+            r#"{"model":"inkling2_loop"}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir_b.join(engine::COLD_SCOPE_METADATA_FILENAME),
+            r#"{"model":"qwen4_moe"}"#,
+        )
+        .unwrap();
+        fs::write(dir_a.join("v1/bucket1/2048.rec"), vec![1u8; 256]).unwrap();
+        fs::write(dir_a.join("v1/bucket1/2048.pay"), vec![2u8; 4096]).unwrap();
+        fs::write(dir_b.join("v1/bucket1/4096.rec"), vec![3u8; 256]).unwrap();
+        fs::write(dir_b.join("chunks/chunk0"), vec![4u8; 8192]).unwrap();
 
-        // Shared blobs: one referenced by dataset, one orphan.
-        let shared_blobs = hf_hub.join("blobs").join("aa");
-        fs::create_dir_all(&shared_blobs).unwrap();
-        let ds_blob = shared_blobs.join("dataset_blob");
-        let orphan_blob = shared_blobs.join("orphan_blob");
-        fs::write(&ds_blob, vec![1u8; 4096]).unwrap();
-        fs::write(&orphan_blob, vec![2u8; 8192]).unwrap();
+        let caches = list_prefix_caches_in(&root);
+        assert_eq!(caches.len(), 2);
+        // Sorted largest first -> dir_b (8192+256) then dir_a (4096+256).
+        assert_eq!(caches[0].short_id, "d9ffe00649f1");
+        assert_eq!(caches[0].model, "qwen4_moe");
+        assert_eq!(caches[0].entries, 1);
+        assert_eq!(caches[0].chunks, 1);
+        assert_eq!(caches[1].short_id, "55f5d8360430");
+        assert_eq!(caches[1].model, "inkling2_loop");
+        assert_eq!(caches[1].entries, 1);
+        assert_eq!(caches[1].chunks, 0);
 
-        let ds_snap = hf_hub
-            .join("datasets--semianalysisai--cc-traces-weka-062126")
-            .join("snapshots")
-            .join("rev1");
-        fs::create_dir_all(&ds_snap).unwrap();
-        symlink(&ds_blob, ds_snap.join("traces.jsonl")).unwrap();
+        let rendered =
+            format_caches_report(&caches, &root, Some((100, 900, 1000)), 100, false, None);
+        assert!(rendered.contains("d9ffe00649f1"));
+        assert!(rendered.contains("qwen4_moe"));
+        assert!(rendered.contains("55f5d8360430"));
+        assert!(rendered.contains("inkling2_loop"));
+        let watched = format_caches_report(
+            &caches,
+            Path::new("/tmp/prefix-cache"),
+            Some((100, 900, 1000)),
+            100,
+            false,
+            Some("Refreshing every 1s (Ctrl-C to quit)"),
+        );
+        assert!(watched.contains("Refreshing every 1s (Ctrl-C to quit)"));
 
-        let model_dir = hf_hub.join("models--owner--demo");
-        fs::create_dir_all(&model_dir).unwrap();
-        fs::write(model_dir.join("weights.bin"), vec![3u8; 2048]).unwrap();
+        // Resolve by unique short ID prefix and remove only dir_a.
+        let targets = resolve_cache_targets(&caches, &["55f5".to_string()]).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].id, "55f5d8360430d7f39d0a9f34d5245553");
+        let rm_one = remove_prefix_caches_in(&root, &targets, false).unwrap();
+        assert_eq!(rm_one.removed_caches, 1);
+        assert!(!dir_a.exists());
+        assert!(dir_b.exists());
 
-        let genie_model = genie_models.join("owner").join("demo2");
-        fs::create_dir_all(&genie_model).unwrap();
-        fs::write(genie_model.join("weights.bin"), vec![4u8; 1024]).unwrap();
-
-        let report = purge_cached_models_in(Some(&hf_hub), Some(&genie_models)).unwrap();
-        assert_eq!(report.removed_models, 2);
-        assert_eq!(report.removed_orphan_blobs, 1);
-        assert_eq!(report.reclaimed_bytes, 8192 + 2048 + 1024);
-        assert!(!model_dir.exists());
-        assert!(!orphan_blob.exists());
-        assert!(ds_blob.exists(), "dataset blob must be preserved");
-        assert!(ds_snap.join("traces.jsonl").exists());
+        // Resolve by model name and remove remaining cache via --all path.
+        let remaining = list_prefix_caches_in(&root);
+        assert_eq!(remaining.len(), 1);
+        let by_model = resolve_cache_targets(&remaining, &["qwen4_moe".to_string()]).unwrap();
+        assert_eq!(by_model[0].short_id, "d9ffe00649f1");
+        let rm_all = remove_prefix_caches_in(&root, &by_model, true).unwrap();
+        assert_eq!(rm_all.removed_caches, 1);
+        assert!(!dir_b.exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn confirm_cache_removal_requires_explicit_yes() {
+        let entry = LocalCacheEntry {
+            id: "55f5d8360430d7f39d0a9f34d5245553".to_string(),
+            short_id: "55f5d8360430".to_string(),
+            model: "inkling2_loop".to_string(),
+            entries: 2,
+            chunks: 0,
+            size_bytes: 2 * 1024 * 1024,
+            modified_at: None,
+            path: PathBuf::from("/tmp/55f5d8360430d7f39d0a9f34d5245553"),
+        };
+        let mut out = Vec::new();
+        assert!(
+            !confirm_cache_removal(&[&entry], &mut std::io::Cursor::new(b"\n"), &mut out).unwrap()
+        );
+        assert!(
+            confirm_cache_removal(&[&entry], &mut std::io::Cursor::new(b"yes\n"), &mut out)
+                .unwrap()
+        );
     }
 
     #[test]

@@ -235,14 +235,7 @@ pub fn parse_status_args(arguments: &[String]) -> Result<StatusOptions, String> 
                 let raw = arguments.get(i + 1).ok_or_else(|| {
                     format!("{} requires a duration (e.g. 500ms, 1s, 2s)", arguments[i])
                 })?;
-                let dur = parse_watch_duration(raw)?;
-                if dur < MIN_WATCH_INTERVAL {
-                    return Err(format!(
-                        "--interval must be at least {}ms (got '{raw}')",
-                        MIN_WATCH_INTERVAL.as_millis()
-                    ));
-                }
-                options.interval = dur;
+                options.interval = parse_watch_interval(raw)?;
                 i += 2;
             }
             "--control-socket" => {
@@ -261,6 +254,17 @@ pub fn parse_status_args(arguments: &[String]) -> Result<StatusOptions, String> 
         }
     }
     Ok(options)
+}
+
+pub(crate) fn parse_watch_interval(raw: &str) -> Result<Duration, String> {
+    let dur = parse_watch_duration(raw)?;
+    if dur < MIN_WATCH_INTERVAL {
+        return Err(format!(
+            "--interval must be at least {}ms (got '{raw}')",
+            MIN_WATCH_INTERVAL.as_millis()
+        ));
+    }
+    Ok(dur)
 }
 
 fn parse_watch_duration(raw: &str) -> Result<Duration, String> {
@@ -1762,26 +1766,19 @@ pub(crate) fn should_use_color(is_tty: bool) -> bool {
     is_tty && std::env::var_os("NO_COLOR").is_none()
 }
 
-/// Run `genie ps` once or continuously when `--watch` is set.
-pub fn run_status(options: &StatusOptions) -> Result<(), String> {
+/// Run a periodic live-refresh dashboard until Ctrl-C, sharing terminal cursor
+/// hiding, screen clearing, non-TTY frame separators, and interval footer
+/// formatting across `genie ps --watch` and `genie cache ls --watch`.
+pub(crate) fn run_watch_loop<F>(interval: Duration, mut render: F) -> Result<(), String>
+where
+    F: FnMut(bool, &str) -> Result<String, String>,
+{
     let is_tty = std::io::stdout().is_terminal();
     let use_color = should_use_color(is_tty);
-
-    if !options.watch {
-        let snap = collect_status_with(options.control_socket.as_deref())?;
-        let cols = terminal_width_opt().unwrap_or_else(|| {
-            natural_status_table_width(&snap.rows)
-                .max(natural_attached_table_width(&snap.attached_models))
-                .max(DEFAULT_TERMINAL_COLS)
-        });
-        println!("{}", format_status_report(&snap, cols, use_color, None));
-        return Ok(());
-    }
-
-    let interval_label = if options.interval.subsec_millis() == 0 {
-        format!("{}s", options.interval.as_secs())
+    let interval_label = if interval.subsec_millis() == 0 {
+        format!("{}s", interval.as_secs())
     } else {
-        format!("{}ms", options.interval.as_millis())
+        format!("{}ms", interval.as_millis())
     };
     let footer = format!("Refreshing every {interval_label} (Ctrl-C to quit)");
 
@@ -1800,13 +1797,7 @@ pub fn run_status(options: &StatusOptions) -> Result<(), String> {
     rt.block_on(async move {
         let mut first = true;
         loop {
-            let snap = collect_status_with(options.control_socket.as_deref())?;
-            let cols = terminal_width_opt().unwrap_or_else(|| {
-                natural_status_table_width(&snap.rows)
-                    .max(natural_attached_table_width(&snap.attached_models))
-                    .max(DEFAULT_TERMINAL_COLS)
-            });
-            let body = format_status_report(&snap, cols, use_color, Some(&footer));
+            let body = render(use_color, &footer)?;
             {
                 let mut out = std::io::stdout().lock();
                 if is_tty {
@@ -1825,10 +1816,36 @@ pub fn run_status(options: &StatusOptions) -> Result<(), String> {
                 _ = tokio::signal::ctrl_c() => {
                     break;
                 }
-                _ = tokio::time::sleep(options.interval) => {}
+                _ = tokio::time::sleep(interval) => {}
             }
         }
         Ok::<(), String>(())
+    })
+}
+
+/// Run `genie ps` once or continuously when `--watch` is set.
+pub fn run_status(options: &StatusOptions) -> Result<(), String> {
+    if !options.watch {
+        let is_tty = std::io::stdout().is_terminal();
+        let use_color = should_use_color(is_tty);
+        let snap = collect_status_with(options.control_socket.as_deref())?;
+        let cols = terminal_width_opt().unwrap_or_else(|| {
+            natural_status_table_width(&snap.rows)
+                .max(natural_attached_table_width(&snap.attached_models))
+                .max(DEFAULT_TERMINAL_COLS)
+        });
+        println!("{}", format_status_report(&snap, cols, use_color, None));
+        return Ok(());
+    }
+
+    run_watch_loop(options.interval, |use_color, footer| {
+        let snap = collect_status_with(options.control_socket.as_deref())?;
+        let cols = terminal_width_opt().unwrap_or_else(|| {
+            natural_status_table_width(&snap.rows)
+                .max(natural_attached_table_width(&snap.attached_models))
+                .max(DEFAULT_TERMINAL_COLS)
+        });
+        Ok(format_status_report(&snap, cols, use_color, Some(footer)))
     })
 }
 

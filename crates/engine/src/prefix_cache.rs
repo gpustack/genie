@@ -239,6 +239,32 @@ pub struct PrefixCacheConfig {
 /// cold tier is a different thing from the hot cache: it is not a tree in
 /// memory, it is a set of files with their own quota, and turning it on should
 /// not change what the hot cache's own numbers mean.
+/// Best-effort sidecar file written inside each scoped cold-tier root so
+/// `genie cache ls` and `genie cache rm` can display human-readable model labels.
+pub const COLD_SCOPE_METADATA_FILENAME: &str = "scope.json";
+
+/// Best-effort atomic write of `scope.json` inside a scoped cold-tier root.
+///
+/// Failures are ignored so read-only or ephemeral directories never affect
+/// cold-tier startup.
+pub(crate) fn write_cold_scope_metadata(scoped_root: Option<&std::path::Path>, model: &str) {
+    let Some(scoped_root) = scoped_root else {
+        return;
+    };
+    let payload = serde_json::json!({ "model": model });
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return;
+    };
+    let path = scoped_root.join(COLD_SCOPE_METADATA_FILENAME);
+    let tmp = scoped_root.join(format!(
+        ".{COLD_SCOPE_METADATA_FILENAME}.tmp.{}",
+        std::process::id()
+    ));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColdCacheConfig {
     /// The directory the tier owns. The tier creates it if it is not there.
@@ -1093,14 +1119,18 @@ impl PrefixCache {
         };
         let cold = match derived_cold.as_ref() {
             None => None,
-            Some(settings) => Some(ColdState {
-                tier: ColdTier::open(cold_config(settings, &cache_config)?)?,
-                outstanding: None,
-                ready: None,
-                in_flight_writes: HashMap::new(),
-                persisted: HashSet::new(),
-                last_clock_ms: 0,
-            }),
+            Some(settings) => {
+                let tier = ColdTier::open(cold_config(settings, &cache_config)?)?;
+                write_cold_scope_metadata(tier.config().root(), &facts.model);
+                Some(ColdState {
+                    tier,
+                    outstanding: None,
+                    ready: None,
+                    in_flight_writes: HashMap::new(),
+                    persisted: HashSet::new(),
+                    last_clock_ms: 0,
+                })
+            }
         };
 
         Ok(Self {

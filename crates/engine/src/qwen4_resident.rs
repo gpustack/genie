@@ -1700,6 +1700,7 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
                     .build()
                     .map_err(|err| Qwen4PrefixOpenError::InvalidConfig(err.to_string()))?;
                 let tier = ColdTier::open(cold_cfg).map_err(Qwen4PrefixOpenError::Cold)?;
+                crate::prefix_cache::write_cold_scope_metadata(tier.config().root(), model_key);
                 let (encode_tx, encode_rx) =
                     mpsc::sync_channel::<ColdEncodeJob<C>>(COLD_ENCODE_CHANNEL_CAP);
                 let (encoded_tx, encoded_rx) = mpsc::channel::<ColdEncodedPayload>();
