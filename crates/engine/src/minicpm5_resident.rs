@@ -2103,6 +2103,7 @@ struct MiniCpm5Resident {
     startup_overrides: SamplingOverrides,
     model_defaults: SamplingOverrides,
     eos_set: BTreeSet<u32>,
+    mask_eos_on_ignore_eos: bool,
     thinking_boundary: Option<ThinkingBoundary>,
     prefix_cache: MiniCpm5PrefixCache,
     prompt_token_cache: Mutex<VecDeque<(RequestPromptFingerprint, Vec<u32>)>>,
@@ -2346,6 +2347,7 @@ pub(crate) fn load_minicpm5_with_pressure_and_options(
         startup_overrides: config.overrides.clone(),
         model_defaults,
         eos_set,
+        mask_eos_on_ignore_eos: options.mask_eos_on_ignore_eos,
         thinking_boundary,
         prefix_cache,
         prompt_token_cache: Mutex::new(VecDeque::with_capacity(PROMPT_TOKEN_CACHE_CAPACITY)),
@@ -2494,11 +2496,18 @@ impl MiniCpm5Resident {
             return None;
         }
 
-        let resolution = SamplingResolution::resolve(
+        let mut resolution = SamplingResolution::resolve(
             &job.request.sampling,
             &self.startup_overrides,
             &self.model_defaults,
         );
+        if self.mask_eos_on_ignore_eos && job.request.ignore_eos {
+            for &eos_id in &self.eos_set {
+                if !resolution.banned_tokens.contains(&eos_id) {
+                    resolution.banned_tokens.push(eos_id);
+                }
+            }
+        }
         let remaining_ctx = self.info.context - prompt_tokens.len();
         let requested_max = job.request.max_tokens.map(|m| m as usize);
         let max_new_tokens = requested_max.unwrap_or(remaining_ctx).min(remaining_ctx);
@@ -2749,7 +2758,7 @@ impl MiniCpm5Resident {
             }
         };
 
-        if self.eos_set.contains(&first_tok) {
+        if !pre.job.request.ignore_eos && self.eos_set.contains(&first_tok) {
             let outcome = Outcome::new(FinishReason::Eos, pre.prompt_tokens.len(), 0, None)
                 .with_cache_usage(pre.cached_tokens, cache_creation_tokens);
             #[cfg(feature = "acceptance")]
@@ -3149,7 +3158,7 @@ impl MiniCpm5Resident {
         next_tok: u32,
         close_inject_tokens: &[u32],
     ) -> Option<(FinishReason, Option<String>)> {
-        if self.eos_set.contains(&next_tok) {
+        if !lane.job.request.ignore_eos && self.eos_set.contains(&next_tok) {
             return Some((FinishReason::Eos, None));
         }
 
@@ -3499,12 +3508,20 @@ impl MiniCpm5Resident {
             } else {
                 max_w.saturating_sub(1)
             };
-            let proposals = propose_lookup_tokens(
+            let mut proposals = propose_lookup_tokens(
                 lane.lookup_index.poll_ready(),
                 lane.next_input_token,
                 max_prop,
                 true,
             );
+            if self.mask_eos_on_ignore_eos
+                && lane.job.request.ignore_eos
+                && !self.eos_set.is_empty()
+            {
+                if let Some(pos) = proposals.iter().position(|tok| self.eos_set.contains(tok)) {
+                    proposals.truncate(pos);
+                }
+            }
             if !proposals.is_empty() {
                 any_hit = true;
             }

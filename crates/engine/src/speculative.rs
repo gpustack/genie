@@ -3152,6 +3152,9 @@ impl Speculator {
                 let rates = lookup_rate_table(lookup, is_stochastic);
                 desc = desc.with_lookup(lookup.match_tokens, lookup.proposals, rates);
             }
+            if !inp.eos_mask.is_empty() {
+                desc = desc.with_eos_mask(inp.eos_mask);
+            }
             descs.push(desc);
         }
 
@@ -3610,6 +3613,7 @@ pub struct GpuTreeDraftLane<'a> {
     pub allow_vocab_subset: bool,
     pub sample_cfg: Option<dflash2::DraftSampleConfig>,
     pub lookup: Option<dflash2::LookupChain<'a>>,
+    pub eos_mask: &'a [u32],
     pub marginal_cost_floor: f32,
     pub min_nodes: usize,
 }

@@ -4472,7 +4472,7 @@ pub(crate) struct Qwen4Resident {
     spec_total_cycles: u64,
     spec_total_emitted: u64,
     disable_async_schedule: bool,
-    ignore_eos: bool,
+    mask_eos_on_ignore_eos: bool,
     #[cfg(test)]
     decode_forward_count: usize,
     #[cfg(test)]
@@ -4854,7 +4854,7 @@ pub(crate) fn load_qwen4_resident(
         spec_total_cycles: 0,
         spec_total_emitted: 0,
         disable_async_schedule: options.disable_async_schedule,
-        ignore_eos: options.ignore_eos,
+        mask_eos_on_ignore_eos: options.mask_eos_on_ignore_eos,
         #[cfg(test)]
         decode_forward_count: 0,
         #[cfg(test)]
@@ -5405,8 +5405,10 @@ impl Qwen4Resident {
             &self.model_sampling,
         );
         let seed = job.request.seed.unwrap_or(0);
+        let ignore_eos = job.request.ignore_eos;
+        let mask_eos = self.mask_eos_on_ignore_eos && ignore_eos;
         let mut banned: BTreeSet<u32> = resolved.banned_tokens.into_iter().collect();
-        if self.ignore_eos {
+        if mask_eos {
             banned.extend(self.eos.iter().copied());
         }
         if let Err(err) = gpu_sampler.reset(to_sampler_params(resolved.params), &banned, seed) {
@@ -5456,7 +5458,6 @@ impl Qwen4Resident {
         };
 
         let streamer = Qwen4TextStreamer::new(job.request.stop.clone().unwrap_or_default());
-        let ignore_eos = self.ignore_eos || job.request.ignore_eos;
         let lookup_window = self
             .speculator
             .as_ref()
@@ -6667,6 +6668,8 @@ impl Qwen4Resident {
         let lane_count = active_lanes.len();
         let round_start = Instant::now();
 
+        let mask_eos_enabled = self.mask_eos_on_ignore_eos;
+        let eos_set = &self.eos;
         let suffix_matches: Vec<Option<spec::lookup::SuffixMatch>> = active_lanes
             .iter_mut()
             .enumerate()
@@ -6676,7 +6679,16 @@ impl Qwen4Resident {
                     return None;
                 }
                 let idx = lane.lookup_index.poll_ready();
-                Qwen4Speculator::query_lookup_index(idx, lane.pending_token, lcap)
+                let mut m = Qwen4Speculator::query_lookup_index(idx, lane.pending_token, lcap)?;
+                if mask_eos_enabled && lane.ignore_eos && !eos_set.is_empty() {
+                    if let Some(pos) = m.proposals.iter().position(|tok| eos_set.contains(tok)) {
+                        if pos == 0 {
+                            return None;
+                        }
+                        m.proposals.truncate(pos);
+                    }
+                }
+                Some(m)
             })
             .collect();
 
@@ -6837,6 +6849,11 @@ impl Qwen4Resident {
                 }
             })
             .collect();
+        let eos_mask_vec: Vec<u32> = if self.mask_eos_on_ignore_eos {
+            self.eos.iter().copied().collect()
+        } else {
+            Vec::new()
+        };
         let mut all_wide_linear = lane_count > 0;
         for (i, lane) in active_lanes.iter().enumerate() {
             let anchor = lane.pending_token;
@@ -6884,6 +6901,9 @@ impl Qwen4Resident {
             }
             .with_softcap(softcap, softcap_mode)
             .with_linear_chain(!use_tree || guaranteed_wide_linear, allow_wide_flags[i]);
+            if self.mask_eos_on_ignore_eos && lane.ignore_eos && !eos_mask_vec.is_empty() {
+                desc = desc.with_eos_mask(&eos_mask_vec);
+            }
             if lookup_offered[i] {
                 if let Some(m) = suffix_matches[i].as_ref() {
                     let rates = lookup_rate_tables[i].unwrap_or([[0.0; 4]; 6]);
@@ -7649,6 +7669,8 @@ impl Qwen4Resident {
                 .start_ple_anchor_warmup(&warmup_items)
                 .map_err(map_qwen4_error)?
         };
+        let mask_eos_enabled = self.mask_eos_on_ignore_eos;
+        let eos_set = &self.eos;
         let suffix_matches: Vec<Option<spec::lookup::SuffixMatch>> = active_lanes
             .iter_mut()
             .enumerate()
@@ -7658,7 +7680,16 @@ impl Qwen4Resident {
                     return None;
                 }
                 let idx = lane.lookup_index.poll_ready();
-                Qwen4Speculator::query_lookup_index(idx, lane.pending_token, lcap)
+                let mut m = Qwen4Speculator::query_lookup_index(idx, lane.pending_token, lcap)?;
+                if mask_eos_enabled && lane.ignore_eos && !eos_set.is_empty() {
+                    if let Some(pos) = m.proposals.iter().position(|tok| eos_set.contains(tok)) {
+                        if pos == 0 {
+                            return None;
+                        }
+                        m.proposals.truncate(pos);
+                    }
+                }
+                Some(m)
             })
             .collect();
         let mut draft_plans: Vec<Qwen4LaneDraftPlan> = (0..lane_count)
@@ -10873,19 +10904,22 @@ mod tests {
                 assert!(res_2sync.spec_2sync_steps > 0);
             }
 
-            // 4b. `--ignore-eos` (`EngineOpenOptions::with_ignore_eos(true)`) masks model EOS
-            //     tokens to `-inf` on both greedy and stochastic 1-sync paths and keeps 1-sync active.
+            // 4b. `--mask-eos-on-ignore-eos` (`EngineOpenOptions::with_mask_eos_on_ignore_eos(true)`)
+            //     masks model EOS tokens coherently across target, DFlash2 GPU selector, and
+            //     suffix lookup when `req.ignore_eos == true`, keeping `1-sync` active while
+            //     leaving `req.ignore_eos == false` requests unaffected.
             {
                 let mut res_ie = load_qwen4_resident(
                     &dir,
                     &spec_cfg,
                     None,
                     Arc::new(crate::memory_guard::MacOsMemoryPressure::default()),
-                    EngineOpenOptions::default().with_ignore_eos(true),
+                    EngineOpenOptions::default().with_mask_eos_on_ignore_eos(true),
                 )
                 .unwrap();
                 let mut req = GenerationRequest::from_prompt(prompts[0]);
                 req.max_tokens = Some(16);
+                req.ignore_eos = true;
                 req.sampling.temperature = Some(0.6);
                 req.sampling.top_k = Some(20);
                 req.sampling.top_p = Some(0.95);

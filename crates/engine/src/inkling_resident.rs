@@ -8582,6 +8582,7 @@ pub(crate) struct InklingResident {
     visual_feature_cache: InklingVisualFeatureCache,
     memory_guard: MemoryGuard,
     eos: BTreeSet<u32>,
+    mask_eos_on_ignore_eos: bool,
     thinking_boundary: Option<ThinkingBoundary>,
     startup_overrides: SamplingOverrides,
     model_sampling: SamplingOverrides,
@@ -9010,6 +9011,7 @@ pub(crate) fn load_inkling_resident_with_options(
         visual_feature_cache: InklingVisualFeatureCache::new(VISUAL_FEATURE_CACHE_BUDGET_BYTES),
         memory_guard: MemoryGuard::new(pressure),
         eos,
+        mask_eos_on_ignore_eos: options.mask_eos_on_ignore_eos,
         thinking_boundary,
         startup_overrides: config.overrides.clone(),
         model_sampling,
@@ -9770,7 +9772,10 @@ impl InklingResident {
             &self.startup_overrides,
             &self.model_sampling,
         );
-        let banned_set: BTreeSet<u32> = resolved.banned_tokens.into_iter().collect();
+        let mut banned_set: BTreeSet<u32> = resolved.banned_tokens.into_iter().collect();
+        if self.mask_eos_on_ignore_eos && job.request.ignore_eos {
+            banned_set.extend(self.eos.iter().copied());
+        }
         let seed = job.request.seed.unwrap_or(0);
         if let Err(err) = sampler.reset(to_sampler_params(resolved.params), &banned_set, seed) {
             self.recycle_session(session);
@@ -11529,6 +11534,14 @@ impl InklingResident {
         }
         if let Some(m) = suffix_match.as_mut() {
             m.proposals.truncate(max_tree_cap);
+            if self.mask_eos_on_ignore_eos && run.ignore_eos {
+                if let Some(cut) = m.proposals.iter().position(|t| self.eos.contains(t)) {
+                    m.proposals.truncate(cut);
+                }
+                if m.proposals.is_empty() {
+                    suffix_match = None;
+                }
+            }
         }
         let lookup_hint = suffix_match.as_ref().map(|m| LookupChainHint {
             match_tokens: m.match_tokens,
@@ -11611,7 +11624,7 @@ impl InklingResident {
         });
         // Target verify executes the fixed `fixed_w = 1 + max_nodes` grid already
         // priced by `plan_1sync_single_lane`, so keep all paid candidates (`floor = 0.0`).
-        let lane_desc = spec.build_gpu_tree_lane_desc(
+        let mut lane_desc = spec.build_gpu_tree_lane_desc(
             1,
             run.anchor,
             max_nodes,
@@ -11621,6 +11634,10 @@ impl InklingResident {
             0.0,
             1,
         );
+        if self.mask_eos_on_ignore_eos && run.ignore_eos && !self.eos.is_empty() {
+            let eos_mask: Vec<u32> = self.eos.iter().copied().collect();
+            lane_desc = lane_desc.with_eos_mask(&eos_mask);
+        }
         spec.gpu_tree_ws
             .as_mut()
             .expect("checked in can_use_1sync_tree_gpu")
@@ -11956,6 +11973,14 @@ impl InklingResident {
             }
             if let Some(m) = sm.as_mut() {
                 m.proposals.truncate(lookup_lim);
+                if self.mask_eos_on_ignore_eos && run.ignore_eos {
+                    if let Some(cut) = m.proposals.iter().position(|t| self.eos.contains(t)) {
+                        m.proposals.truncate(cut);
+                    }
+                    if m.proposals.is_empty() {
+                        sm = None;
+                    }
+                }
             }
             let hint = sm.as_ref().map(|m| LookupChainHint {
                 match_tokens: m.match_tokens,
@@ -12000,7 +12025,7 @@ impl InklingResident {
             let mut toks = vec![mask_id; block_size];
             toks[0] = run.anchor;
             lane_tokens.push(toks);
-            lane_descs.push(spec.build_gpu_tree_lane_desc(
+            let mut desc = spec.build_gpu_tree_lane_desc(
                 num_lanes,
                 run.anchor,
                 max_nodes_per_lane[i],
@@ -12009,7 +12034,12 @@ impl InklingResident {
                 suffix_matches[i].as_ref(),
                 0.0,
                 1,
-            ));
+            );
+            if self.mask_eos_on_ignore_eos && run.ignore_eos && !self.eos.is_empty() {
+                let eos_mask: Vec<u32> = self.eos.iter().copied().collect();
+                desc = desc.with_eos_mask(&eos_mask);
+            }
+            lane_descs.push(desc);
         }
         spec.gpu_tree_ws
             .as_mut()

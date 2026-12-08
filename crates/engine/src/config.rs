@@ -34,9 +34,13 @@ pub struct EngineOpenOptions {
     /// step-by-step execution (disabling 1-step GPU lookahead and background
     /// checkpoint overlap).
     pub disable_async_schedule: bool,
-    /// Ignore EOS stop tokens and mask model EOS token logits to `-inf` across
-    /// target sampling (`--ignore-eos` / `--ignore_eos` / `GENIE_IGNORE_EOS=1`).
-    pub ignore_eos: bool,
+    /// When `true`, requests that explicitly set `ignore_eos = true` mask model
+    /// EOS token logits to `-inf` coherently across target sampling, speculative
+    /// draft selection, and suffix lookup (`--mask-eos-on-ignore-eos` /
+    /// `GENIE_MASK_EOS_ON_IGNORE_EOS=1`), matching Splash
+    /// `SamplingPolicy::excludesStopTokens`. Requests with `ignore_eos = false`
+    /// are unaffected.
+    pub mask_eos_on_ignore_eos: bool,
 }
 
 impl EngineOpenOptions {
@@ -70,9 +74,9 @@ impl EngineOpenOptions {
         self
     }
 
-    /// Return a copy configured with `ignore_eos` (`eos -> -inf` masking).
-    pub fn with_ignore_eos(mut self, ignore: bool) -> Self {
-        self.ignore_eos = ignore;
+    /// Return a copy configured with `mask_eos_on_ignore_eos`.
+    pub fn with_mask_eos_on_ignore_eos(mut self, mask: bool) -> Self {
+        self.mask_eos_on_ignore_eos = mask;
         self
     }
 }

@@ -1813,6 +1813,7 @@ pub(crate) struct Hy4FlashResident {
     expert_hotset: Option<ExpertHotsetTracker>,
     memory_guard: MemoryGuard,
     eos: BTreeSet<u32>,
+    mask_eos_on_ignore_eos: bool,
     turn_end_id: Option<u32>,
     thinking_boundary: Option<ThinkingBoundary>,
     startup_overrides: SamplingOverrides,
@@ -2119,6 +2120,7 @@ pub(crate) fn load_hy4_flash_resident(
         expert_hotset,
         memory_guard: MemoryGuard::new(pressure),
         eos,
+        mask_eos_on_ignore_eos: options.mask_eos_on_ignore_eos,
         turn_end_id,
         thinking_boundary,
         startup_overrides: config.overrides.clone(),
@@ -2420,7 +2422,10 @@ impl Hy4FlashResident {
                 return None;
             }
         };
-        let banned_set: BTreeSet<u32> = resolved.banned_tokens.into_iter().collect();
+        let mut banned_set: BTreeSet<u32> = resolved.banned_tokens.into_iter().collect();
+        if self.mask_eos_on_ignore_eos && job.request.ignore_eos {
+            banned_set.extend(self.eos.iter().copied());
+        }
         if let Err(err) = sampler.reset(sampler_params, &banned_set, seed) {
             self.recycle(session, sampler);
             job.fail(map_gpu_error(err));
@@ -2932,11 +2937,21 @@ impl Hy4FlashResident {
         }
 
         let anchor = lane.next_token.expect("checked Some above");
+        let mut eos_mask_ids = [0u32; 8];
+        let mut eos_mask_len = 0usize;
+        if self.mask_eos_on_ignore_eos && lane.ignore_eos {
+            for &id in self.eos.iter().take(eos_mask_ids.len()) {
+                eos_mask_ids[eos_mask_len] = id;
+                eos_mask_len += 1;
+            }
+        }
         let opts = Dfly2DraftOptions {
             max_verify_nodes: (max_prop + 1).clamp(2, MAX_MLA_TREE_NODES),
             enable_tree: spec_rt.enable_tree,
             shortlist_size: spec_rt.shortlist_size,
             early_cut: spec_rt.early_cut,
+            eos_mask_ids,
+            eos_mask_len,
         };
         let mut tree = match spec_rt
             .drafter
@@ -3115,11 +3130,21 @@ impl Hy4FlashResident {
             let anchor = lane.next_token.expect("checked Some above");
             let cap = lane_caps[li];
             if cap > 0 && spec_rt.drafter.can_draft(&lane.session, cap + 1) {
+                let mut eos_mask_ids = [0u32; 8];
+                let mut eos_mask_len = 0usize;
+                if self.mask_eos_on_ignore_eos && lane.ignore_eos {
+                    for &id in self.eos.iter().take(eos_mask_ids.len()) {
+                        eos_mask_ids[eos_mask_len] = id;
+                        eos_mask_len += 1;
+                    }
+                }
                 let opts = Dfly2DraftOptions {
                     max_verify_nodes: (cap + 1).clamp(2, MAX_MLA_TREE_NODES),
                     enable_tree: spec_rt.enable_tree,
                     shortlist_size: spec_rt.shortlist_size,
                     early_cut: spec_rt.early_cut,
+                    eos_mask_ids,
+                    eos_mask_len,
                 };
                 match spec_rt
                     .drafter

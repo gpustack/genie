@@ -11256,6 +11256,7 @@ mod tests {
                             enable_tree,
                             shortlist_size: 32,
                             early_cut: 0.0,
+                            ..Dfly2DraftOptions::default()
                         },
                     )
                     .unwrap();

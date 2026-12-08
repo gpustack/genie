@@ -2124,6 +2124,7 @@ pub(crate) struct QwenResident {
     /// so there is one answer to "does this token stop the block" in the decode
     /// path and in the verification path. Two containers would be two answers.
     eos: BTreeSet<u32>,
+    mask_eos_on_ignore_eos: bool,
     /// Turn/role delimiter token IDs (e.g. `<|im_end|>`) derived at load time
     /// from the tokenizer (or EOS fallback) for automatic GDN boundary
     /// checkpointing.
@@ -3093,6 +3094,7 @@ fn load_qwen_resident_with_options(
         model_sampling,
         startup: config.overrides.clone(),
         eos,
+        mask_eos_on_ignore_eos: options.mask_eos_on_ignore_eos,
         turn_end_tokens,
         thinking_boundary,
         vocab,
@@ -4729,7 +4731,10 @@ impl QwenResident {
 
         let resolved =
             SamplingResolution::resolve(&request.sampling, &self.startup, &self.model_sampling);
-        let banned: BTreeSet<u32> = resolved.banned_tokens.iter().copied().collect();
+        let mut banned: BTreeSet<u32> = resolved.banned_tokens.iter().copied().collect();
+        if self.mask_eos_on_ignore_eos && request.ignore_eos {
+            banned.extend(self.eos.iter().copied());
+        }
         let params = sampler_params(&resolved.params);
         request
             .sampling
@@ -5119,7 +5124,10 @@ impl QwenResident {
         let request = &job.request;
         let resolved =
             SamplingResolution::resolve(&request.sampling, &self.startup, &self.model_sampling);
-        let banned: BTreeSet<u32> = resolved.banned_tokens.iter().copied().collect();
+        let mut banned: BTreeSet<u32> = resolved.banned_tokens.iter().copied().collect();
+        if self.mask_eos_on_ignore_eos && request.ignore_eos {
+            banned.extend(self.eos.iter().copied());
+        }
         let params = sampler_params(&resolved.params);
         request
             .sampling
@@ -7277,7 +7285,7 @@ impl QwenResident {
             let run = &active[idx];
             let lookup_cap = sel_tree_rooms[k].min(wide_cap);
             let is_stochastic = !run.sampler.is_greedy();
-            let (suffix, _) = Self::select_lookup_match_for_tree(
+            let (mut suffix, _) = Self::select_lookup_match_for_tree(
                 run.lookup_index.as_ready_or_empty(),
                 run.feed,
                 lookup_cap,
@@ -7285,6 +7293,16 @@ impl QwenResident {
                 is_stochastic,
                 &self.lookup_acceptance,
             );
+            if self.mask_eos_on_ignore_eos && run.job.request.ignore_eos {
+                if let Some(m) = suffix.as_mut() {
+                    if let Some(cut) = m.proposals.iter().position(|t| self.eos.contains(t)) {
+                        m.proposals.truncate(cut);
+                    }
+                    if m.proposals.is_empty() {
+                        suffix = None;
+                    }
+                }
+            }
             let prior_ema = self
                 .speculator
                 .as_ref()
@@ -7397,6 +7415,11 @@ impl QwenResident {
             .map(|&idx| active[idx].state.take().expect("checked state"))
             .collect();
 
+        let eos_mask_vec: Vec<u32> = self.eos.iter().copied().collect();
+        let lane_mask_eos: Vec<bool> = selected
+            .iter()
+            .map(|&idx| self.mask_eos_on_ignore_eos && active[idx].job.request.ignore_eos)
+            .collect();
         let prepared_res = {
             let speculator = self.speculator.as_mut().expect("checked speculator");
             let mut extra_refs: Vec<&mut crate::speculative::SpeculatorLane> =
@@ -7412,6 +7435,7 @@ impl QwenResident {
                             &self.lookup_acceptance,
                         )
                     });
+                    let eos_mask: &[u32] = if lane_mask_eos[k] { &eos_mask_vec } else { &[] };
                     crate::speculative::GpuTreeDraftLane {
                         tokens: draft_input_blocks[k].as_slice(),
                         rotary: draft_rotaries[k],
@@ -7419,6 +7443,7 @@ impl QwenResident {
                         allow_vocab_subset: draft_subsets[k],
                         sample_cfg: sample_cfgs[k],
                         lookup,
+                        eos_mask,
                         // Dense target verification executes the fixed `fixed_widths[k]`
                         // grid already priced by `plan_gpu_tree_widths`, so pruning paid
                         // slots saves zero compute while discarding accepted tokens.
@@ -8376,7 +8401,7 @@ impl QwenResident {
                     0
                 };
                 let is_stochastic = !run.sampler.is_greedy();
-                let (suffix, tree_cap) = if lookup_cap > 0 {
+                let (mut suffix, tree_cap) = if lookup_cap > 0 {
                     Self::select_lookup_match_for_tree(
                         run.lookup_index.as_ready_or_empty(),
                         run.feed,
@@ -8388,6 +8413,16 @@ impl QwenResident {
                 } else {
                     (None, 0)
                 };
+                if self.mask_eos_on_ignore_eos && run.job.request.ignore_eos {
+                    if let Some(m) = suffix.as_mut() {
+                        if let Some(cut) = m.proposals.iter().position(|t| self.eos.contains(t)) {
+                            m.proposals.truncate(cut);
+                        }
+                        if m.proposals.is_empty() {
+                            suffix = None;
+                        }
+                    }
+                }
                 sel_lane_tree_max.push(tree_cap);
                 draft_sel_positions.push(k);
                 draft_input_blocks.push(toks);
@@ -12313,7 +12348,10 @@ impl QwenResident {
         // banned.
         let resolved =
             SamplingResolution::resolve(&request.sampling, &self.startup, &self.model_sampling);
-        let banned: BTreeSet<u32> = resolved.banned_tokens.iter().copied().collect();
+        let mut banned: BTreeSet<u32> = resolved.banned_tokens.iter().copied().collect();
+        if self.mask_eos_on_ignore_eos && request.ignore_eos {
+            banned.extend(self.eos.iter().copied());
+        }
         let params = sampler_params(&resolved.params);
         // Checked against the resident's real vocabulary before any device
         // work starts. The device mask would silently drop an out-of-range

@@ -54,8 +54,11 @@ pub const DRAFT_SELECT_FLAG_LINEAR_CHAIN: u32 = 2;
 /// in linear-chain mode when step 0 is corroborated by the drafter.
 pub const DRAFT_SELECT_FLAG_ALLOW_WIDE_LOOKUP: u32 = 4;
 
-/// Serialized byte size of one [`DraftSelectTreeLaneDesc`] entry (exact 264 bytes).
-pub const DRAFT_SELECT_LANE_DESC_BYTES: usize = 264;
+/// Maximum EOS token IDs that can be masked per lane in `draft_select_tree_gpu`.
+pub const DRAFT_SELECT_MAX_EOS_MASK: usize = 8;
+
+/// Serialized byte size of one [`DraftSelectTreeLaneDesc`] entry (exact 304 bytes).
+pub const DRAFT_SELECT_LANE_DESC_BYTES: usize = 304;
 
 /// Byte offset of `cand_ids: [u32; 16 * 32]` inside one lane's [`SpecTreeRejectMeta`].
 pub const SPEC_TREE_REJECT_META_CAND_IDS_OFFSET: usize = 0;
@@ -119,6 +122,11 @@ pub struct DraftSelectTreeLaneDesc {
     /// Minimum non-root drafted nodes retained when `marginal_cost_floor > 0.0`
     /// (`min_width = 1 + min(min_nodes, max_nodes)`).
     pub min_nodes: u32,
+    /// Number of valid entries in `eos_mask_tokens` (`0..=DRAFT_SELECT_MAX_EOS_MASK`).
+    pub eos_mask_count: u32,
+    /// Optional EOS token IDs excluded from draft candidate selection and
+    /// rejection-sampling probabilities when `--mask-eos-on-ignore-eos` is active.
+    pub eos_mask_tokens: [u32; DRAFT_SELECT_MAX_EOS_MASK],
 }
 
 /// Derive the analytical marginal-acceptance pruning floor from measured verify step
@@ -185,6 +193,8 @@ impl DraftSelectTreeLaneDesc {
             flags: 0,
             marginal_cost_floor: 0.0,
             min_nodes: 0,
+            eos_mask_count: 0,
+            eos_mask_tokens: [0; DRAFT_SELECT_MAX_EOS_MASK],
         }
     }
 
@@ -227,6 +237,8 @@ impl DraftSelectTreeLaneDesc {
             flags: 0,
             marginal_cost_floor: 0.0,
             min_nodes: 0,
+            eos_mask_count: 0,
+            eos_mask_tokens: [0; DRAFT_SELECT_MAX_EOS_MASK],
         }
     }
 
@@ -298,7 +310,18 @@ impl DraftSelectTreeLaneDesc {
         self
     }
 
-    /// Serialize this lane descriptor into the exact 264-byte MSL layout.
+    /// Mask up to `DRAFT_SELECT_MAX_EOS_MASK` EOS token IDs out of draft candidate
+    /// selection so `SpecTreeRejectMeta` probabilities match an EOS-masked target
+    /// sampler losslessly.
+    pub fn with_eos_mask(mut self, eos_tokens: &[u32]) -> Self {
+        let count = eos_tokens.len().min(DRAFT_SELECT_MAX_EOS_MASK);
+        self.eos_mask_count = count as u32;
+        self.eos_mask_tokens = [0; DRAFT_SELECT_MAX_EOS_MASK];
+        self.eos_mask_tokens[..count].copy_from_slice(&eos_tokens[..count]);
+        self
+    }
+
+    /// Serialize this lane descriptor into the exact 304-byte MSL layout.
     pub fn to_bytes(&self) -> [u8; DRAFT_SELECT_LANE_DESC_BYTES] {
         let mut out = [0u8; DRAFT_SELECT_LANE_DESC_BYTES];
         let mut off = 0usize;
@@ -337,6 +360,11 @@ impl DraftSelectTreeLaneDesc {
         push(&self.flags.to_le_bytes());
         push(&self.marginal_cost_floor.to_le_bytes());
         push(&self.min_nodes.to_le_bytes());
+        push(&self.eos_mask_count.to_le_bytes());
+        for tok in self.eos_mask_tokens {
+            push(&tok.to_le_bytes());
+        }
+        push(&0u32.to_le_bytes());
         debug_assert_eq!(off, DRAFT_SELECT_LANE_DESC_BYTES);
         out
     }
@@ -1742,7 +1770,7 @@ mod tests {
     }
 
     #[test]
-    fn lane_desc_serialization_is_exact_264_bytes() {
+    fn lane_desc_serialization_is_exact_304_bytes() {
         let desc = DraftSelectTreeLaneDesc::stochastic(
             42,
             15,
@@ -1757,7 +1785,8 @@ mod tests {
             DEFAULT_SAMPLED_SLOPE,
             DEFAULT_SAMPLED_INTERCEPTS,
         )
-        .with_marginal_cost_pruning(0.125, 2);
+        .with_marginal_cost_pruning(0.125, 2)
+        .with_eos_mask(&[248_044, 248_046]);
         let bytes = desc.to_bytes();
         assert_eq!(bytes.len(), DRAFT_SELECT_LANE_DESC_BYTES);
         assert_eq!(
@@ -1772,6 +1801,15 @@ mod tests {
             0.125
         );
         assert_eq!(u32::from_le_bytes(bytes[260..264].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(bytes[264..268].try_into().unwrap()), 2);
+        assert_eq!(
+            u32::from_le_bytes(bytes[268..272].try_into().unwrap()),
+            248_044
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[272..276].try_into().unwrap()),
+            248_046
+        );
     }
 
     #[test]
@@ -2669,6 +2707,171 @@ mod tests {
         }
         assert_eq!(meta3.row_meta[12][1], 0);
         assert_eq!(meta3.row_steps[12], 32);
+    }
+
+    #[test]
+    fn gpu_draft_select_tree_eos_mask_excludes_eos_in_greedy_and_stochastic_modes() {
+        let Some(device) = Device::open(&[DRAFT_SELECT_TREE_KERNEL]).ok().filter(|d| {
+            d.max_threads_per_threadgroup(DRAFT_SELECT_TREE_KERNEL)
+                .is_some()
+        }) else {
+            return;
+        };
+        let slots = 7usize;
+        let top_k = 16usize;
+        let eos0 = 248_044u32;
+        let eos1 = 248_046u32;
+        let mut ids = vec![0u32; 4 * slots * top_k];
+        let mut unary = vec![0.0f32; 4 * slots * top_k];
+        let pairs = vec![0.0f32; 4 * slots * top_k * top_k];
+        for lane in 0..4 {
+            for s in 0..slots {
+                let base = (lane * slots + s) * top_k;
+                // Place both EOS tokens at the highest unary scores (slots 0 and 1).
+                ids[base] = eos0;
+                unary[base] = 10.0;
+                ids[base + 1] = eos1;
+                unary[base + 1] = 9.0;
+                for c in 2..top_k {
+                    ids[base + c] = 500 + (s as u32) * 32 + c as u32;
+                    unary[base + c] = 4.0 - (c as f32) * 0.25;
+                }
+            }
+        }
+        let descs = vec![
+            // Lane 0: linear greedy with EOS mask
+            DraftSelectTreeLaneDesc::greedy(
+                10,
+                5,
+                slots,
+                top_k,
+                DEFAULT_GREEDY_SLOPE,
+                DEFAULT_GREEDY_INTERCEPTS,
+            )
+            .with_linear_chain(true, false)
+            .with_eos_mask(&[eos0, eos1]),
+            // Lane 1: linear stochastic with EOS mask
+            DraftSelectTreeLaneDesc::stochastic(
+                11,
+                5,
+                slots,
+                top_k,
+                0.6,
+                20,
+                0.95,
+                0.0,
+                77,
+                0,
+                DEFAULT_SAMPLED_SLOPE,
+                DEFAULT_SAMPLED_INTERCEPTS,
+            )
+            .with_linear_chain(true, false)
+            .with_eos_mask(&[eos0, eos1]),
+            // Lane 2: tree greedy with EOS mask
+            DraftSelectTreeLaneDesc::greedy(
+                12,
+                5,
+                slots,
+                top_k,
+                DEFAULT_GREEDY_SLOPE,
+                DEFAULT_GREEDY_INTERCEPTS,
+            )
+            .with_eos_mask(&[eos0, eos1]),
+            // Lane 3: tree stochastic with EOS mask
+            DraftSelectTreeLaneDesc::stochastic(
+                13,
+                5,
+                slots,
+                top_k,
+                0.6,
+                20,
+                0.95,
+                0.0,
+                88,
+                0,
+                DEFAULT_SAMPLED_SLOPE,
+                DEFAULT_SAMPLED_INTERCEPTS,
+            )
+            .with_eos_mask(&[eos0, eos1]),
+        ];
+        let mut ws = DraftSelectTreeWorkspace::new(&device, 4).unwrap();
+        ws.write_lane_descs(&descs).unwrap();
+        let ids_buf = device
+            .buffer_from_bytes(&ids.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+            .unwrap();
+        let unary_buf = device
+            .buffer_from_bytes(
+                &unary
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let pairs_buf = device
+            .buffer_from_bytes(
+                &pairs
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let shape = DraftSelectTreeShape::new(4, slots, top_k, true).unwrap();
+        let enc = device.encode().unwrap();
+        encode_draft_select_tree(&enc, shape, ws.buffers(&ids_buf, &unary_buf, &pairs_buf))
+            .unwrap();
+        enc.finish().unwrap();
+
+        let widths: Vec<u32> = ws
+            .verify_width
+            .read_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let tokens: Vec<u32> = ws
+            .verify_tokens
+            .read_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let meta_bytes = ws.spec_meta.read_bytes();
+
+        for lane in 0..4 {
+            let w = widths[lane] as usize;
+            assert_eq!(w, 6, "lane {lane} width");
+            let slice = &tokens[lane * DRAFT_SELECT_MAX_WIDTH..lane * DRAFT_SELECT_MAX_WIDTH + w];
+            for &tok in &slice[1..] {
+                assert_ne!(tok, eos0, "lane {lane} emitted masked eos0");
+                assert_ne!(tok, eos1, "lane {lane} emitted masked eos1");
+            }
+        }
+        // Stochastic lanes (1 and 3) must renormalize SpecTreeRejectMeta over non-EOS candidates.
+        for lane in [1usize, 3usize] {
+            let meta = SpecTreeRejectMeta::from_bytes(
+                &meta_bytes[SpecTreeRejectMeta::lane_byte_offset(lane)
+                    ..SpecTreeRejectMeta::lane_byte_offset(lane) + SPEC_TREE_REJECT_META_BYTES],
+            )
+            .unwrap();
+            for r in 0..6 {
+                let n_cands = meta.row_meta[r][0] as usize;
+                let n_children = meta.row_meta[r][1] as usize;
+                if n_children > 0 {
+                    assert!(n_cands > 0);
+                    for &cand_id in &meta.cand_ids[r][..n_cands] {
+                        assert_ne!(cand_id, eos0);
+                        assert_ne!(cand_id, eos1);
+                    }
+                    let sum: f32 = meta.cand_probs[r][..n_cands].iter().sum();
+                    assert!(
+                        (sum - 1.0).abs() <= 1e-4,
+                        "lane {lane} row {r} prob sum = {sum}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

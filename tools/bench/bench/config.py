@@ -47,7 +47,7 @@ class ProfileSpec:
     genie_activation_format: str
     genie_cached_state_gdn: str | None
     genie_no_ane_accelerate: bool = False
-    genie_ignore_eos: bool = False
+    genie_mask_eos_on_ignore_eos: bool = False
     genie_use_uzu_checkpoint: bool = False
     splash_aligned: bool = False
     splash_disable_ane_on_gdn: bool = False
@@ -86,7 +86,7 @@ PROFILE_SPECS: dict[str, ProfileSpec] = {
         genie_kv_format="int8",
         genie_activation_format="auto",
         genie_cached_state_gdn="int8",
-        genie_ignore_eos=True,
+        genie_mask_eos_on_ignore_eos=True,
         splash_aligned=False,
         splash_disable_ane_on_gdn=False,
         omlx_kv_format="affine8",
@@ -144,7 +144,7 @@ def resolve_bench_profile(
         "genie_activation_format": spec.genie_activation_format,
         "genie_cached_state_format": spec.genie_cached_state_gdn if has_gdn else None,
         "genie_no_ane_accelerate": spec.genie_no_ane_accelerate,
-        "genie_ignore_eos": spec.genie_ignore_eos and is_agentx,
+        "genie_mask_eos_on_ignore_eos": spec.genie_mask_eos_on_ignore_eos and is_agentx,
         "genie_use_uzu_checkpoint": spec.genie_use_uzu_checkpoint,
         "splash_aligned": spec.splash_aligned,
         "splash_disable_ane": spec.splash_disable_ane_on_gdn and has_gdn,
@@ -585,7 +585,7 @@ class BenchConfig:
     genie_kv_format: str | None = None
     genie_cached_state_format: str | None = None
     genie_no_ane_accelerate: bool = False
-    genie_ignore_eos: bool = False
+    genie_mask_eos_on_ignore_eos: bool = False
     genie_prefix_cache_cold: bool = False
     genie_prefix_cache_disk_quota: str = "8g"
     agentx_dataset: str = DEFAULT_AGENTX_DATASET
@@ -643,7 +643,7 @@ class BenchConfig:
         genie_kv_format: str | None = None,
         genie_cached_state_format: str | None = None,
         genie_no_ane_accelerate: bool = False,
-        genie_ignore_eos: bool = False,
+        genie_mask_eos_on_ignore_eos: bool = False,
         genie_prefix_cache_cold: bool = False,
         genie_prefix_cache_disk_quota: str = "8g",
         agentx_dataset: str = DEFAULT_AGENTX_DATASET,
@@ -776,7 +776,7 @@ class BenchConfig:
         self.genie_kv_format = genie_kv_format
         self.genie_cached_state_format = genie_cached_state_format
         self.genie_no_ane_accelerate = genie_no_ane_accelerate
-        self.genie_ignore_eos = genie_ignore_eos
+        self.genie_mask_eos_on_ignore_eos = genie_mask_eos_on_ignore_eos
         self.genie_prefix_cache_cold = bool(genie_prefix_cache_cold)
         self.genie_prefix_cache_disk_quota = str(genie_prefix_cache_disk_quota)
         self.agentx_dataset = agentx_dataset

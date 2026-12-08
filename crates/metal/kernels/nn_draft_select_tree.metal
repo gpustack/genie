@@ -47,7 +47,9 @@ constant ulong DST_SPEC_META_ROW_META_OFF = 4224ul;
 constant ulong DST_SPEC_META_ROW_STEPS_OFF = 4480ul;
 constant ulong DST_SPEC_META_STRIDE_BYTES = 4608ul;
 
-// Host-staged per-lane descriptor (exact 264 bytes, matching Rust `DraftSelectTreeLaneDesc`).
+constant uint DST_MAX_EOS_MASK = 8u;
+
+// Host-staged per-lane descriptor (exact 304 bytes, matching Rust `DraftSelectTreeLaneDesc`).
 struct DraftSelectTreeLaneDesc {
     ulong seed;
     ulong step_base;
@@ -70,10 +72,23 @@ struct DraftSelectTreeLaneDesc {
     uint flags;             // bit 0: 1 = deterministic pre-sampling estimates (no Gumbel)
     float marginal_cost_floor;
     uint min_nodes;
+    uint eos_mask_count;
+    uint eos_mask_tokens[8];
+    uint _eos_pad;
 };
 
-static_assert(sizeof(DraftSelectTreeLaneDesc) == 264,
-              "DraftSelectTreeLaneDesc must be 264 bytes");
+static_assert(sizeof(DraftSelectTreeLaneDesc) == 304,
+              "DraftSelectTreeLaneDesc must be 304 bytes");
+
+inline bool dst_is_masked_eos(device const DraftSelectTreeLaneDesc& desc, uint tok) {
+    uint count = min(desc.eos_mask_count, DST_MAX_EOS_MASK);
+    for (uint e = 0u; e < count; ++e) {
+        if (desc.eos_mask_tokens[e] == tok) {
+            return true;
+        }
+    }
+    return false;
+}
 
 inline bool dst_is_finite(float f) {
     return (as_type<uint>(f) & 0x7F800000u) != 0x7F800000u;
@@ -368,8 +383,9 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
                 for (uint slot = 0u; slot < max_draft_steps; ++slot) {
                     uint u_base = slot * top_k_stride;
                     uint p_base = (slot * top_k_stride + prev_cand) * top_k_stride;
-                    bool active = (lane < top_k);
-                    uint orig_tok = active ? lane_ids[u_base + lane] : 0u;
+                    bool raw_active = (lane < top_k);
+                    uint orig_tok = raw_active ? lane_ids[u_base + lane] : 0u;
+                    bool active = raw_active && !dst_is_masked_eos(desc, orig_tok);
                     float s = active
                         ? dst_score_edge(
                             lane_unary[u_base + lane],
@@ -445,10 +461,11 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
 
             if (max_nodes > 0u && slots > 0u && top_k > 0u) {
                 for (uint slot = 0u; slot < max_draft_steps; ++slot) {
-                    bool in_slice = (lane < top_k);
+                    bool raw_in_slice = (lane < top_k);
                     uint u_base = slot * top_k_stride;
                     uint p_base = (slot * top_k_stride + prev_cand) * top_k_stride;
-                    uint orig_tok = in_slice ? lane_ids[u_base + lane] : 0u;
+                    uint orig_tok = raw_in_slice ? lane_ids[u_base + lane] : 0u;
+                    bool in_slice = raw_in_slice && !dst_is_masked_eos(desc, orig_tok);
                     uint skey = 0u;
                     uint smeta = DST_NO_CAND;
                     uint tok = 0u;
@@ -651,8 +668,9 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
     if (allow_wide_tree && lookup_valid && max_nodes > 0u && desc.lookup_match_tokens >= 4u) {
         bool take_wide = (desc.lookup_match_tokens >= 10u);
         if (!take_wide && slots > 0u && top_k > 0u) {
-            bool active = (lane < top_k);
-            uint orig_tok = active ? lane_ids[lane] : 0u;
+            bool raw_active = (lane < top_k);
+            uint orig_tok = raw_active ? lane_ids[lane] : 0u;
+            bool active = raw_active && !dst_is_masked_eos(desc, orig_tok);
             float s = active
                 ? dst_score_edge(
                     lane_unary[lane],
@@ -787,8 +805,9 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
                     if (has_draft) {
                         uint u_base = exp_slot * top_k_stride;
                         uint p_base = (exp_slot * top_k_stride + uint(exp_cand)) * top_k_stride;
-                        bool active = (lane < top_k);
-                        uint orig_tok = active ? lane_ids[u_base + lane] : 0u;
+                        bool raw_active = (lane < top_k);
+                        uint orig_tok = raw_active ? lane_ids[u_base + lane] : 0u;
+                        bool active = raw_active && !dst_is_masked_eos(desc, orig_tok);
                         float s = active
                             ? dst_score_edge(
                                 lane_unary[u_base + lane],
@@ -1181,8 +1200,9 @@ kernel void draft_select_tree_gpu(device const uint* top_k_ids                [[
                         uint cidx = DST_NO_CAND;
                         float pw = 0.0f;
 
-                        bool in_slice = (lane < top_k);
-                        uint orig_tok = in_slice ? lane_ids[b_slot * top_k_stride + lane] : 0u;
+                        bool raw_in_slice = (lane < top_k);
+                        uint orig_tok = raw_in_slice ? lane_ids[b_slot * top_k_stride + lane] : 0u;
+                        bool in_slice = raw_in_slice && !dst_is_masked_eos(desc, orig_tok);
                         uint u_base = b_slot * top_k_stride;
                         uint p_base = (b_slot * top_k_stride + uint(b_cand)) * top_k_stride;
                         uint skey = 0u;

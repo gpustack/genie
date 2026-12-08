@@ -58,6 +58,10 @@ pub struct Dfly2DraftOptions {
     pub shortlist_size: usize,
     /// Optional reachability threshold below which frontier expansion stops early (`0.0` = off).
     pub early_cut: f32,
+    /// Optional EOS token IDs masked to `-inf` during candidate selection (`eos_mask_ids[..eos_mask_len]`).
+    pub eos_mask_ids: [u32; 8],
+    /// Number of active entries in `eos_mask_ids` (`0..=8`).
+    pub eos_mask_len: usize,
 }
 
 impl Default for Dfly2DraftOptions {
@@ -67,6 +71,8 @@ impl Default for Dfly2DraftOptions {
             enable_tree: true,
             shortlist_size: DEFAULT_DFLY2_SHORTLIST_SIZE,
             early_cut: DEFAULT_DFLY2_EARLY_CUT,
+            eos_mask_ids: [0; 8],
+            eos_mask_len: 0,
         }
     }
 }
@@ -832,11 +838,12 @@ impl Dfly2Drafter {
             }
             let slot = d_next - 1;
             let cids = &cand_ids_host[slot * pool_size..(slot + 1) * pool_size];
+            let eos_mask = &options.eos_mask_ids[..options.eos_mask_len.min(8)];
             let (id1, id2, s1, s2, conf) = if this.hidden_correction.is_some() {
-                this.eval_hidden_correction_slot(target, d_next, tokens[u], cids)?
+                this.eval_hidden_correction_slot(target, d_next, tokens[u], cids, eos_mask)?
             } else {
                 let cscores = &cand_scores_host[slot * pool_size..(slot + 1) * pool_size];
-                score_top2_and_softmax_p1(cids, cscores)
+                score_top2_and_softmax_p1(cids, cscores, eos_mask)
             };
 
             let p_acc = if this.confidence_head.is_some() {
@@ -1355,6 +1362,7 @@ impl Dfly2Drafter {
         slot_index_1based: usize,
         prev_token: u32,
         candidate_ids: &[u32],
+        eos_mask: &[u32],
     ) -> Result<(u32, Option<u32>, f32, f32, f32), Hy4ModelError> {
         let hc = self
             .hidden_correction
@@ -1450,7 +1458,7 @@ impl Dfly2Drafter {
         )?;
 
         let (id1, id2, s1, s2, softmax_p1) =
-            score_top2_and_softmax_p1(candidate_ids, &self.ws.host_cand_scores[..nc]);
+            score_top2_and_softmax_p1(candidate_ids, &self.ws.host_cand_scores[..nc], eos_mask);
 
         let conf = if self.confidence_head.is_some() {
             let b = &self.ws.conf_out.as_bytes()[..4];
@@ -1477,13 +1485,22 @@ fn choose_shortlist_size(requested: usize, vocab_size: usize, max_shortlist: usi
     }
 }
 
-fn score_top2_and_softmax_p1(ids: &[u32], scores: &[f32]) -> (u32, Option<u32>, f32, f32, f32) {
+fn score_top2_and_softmax_p1(
+    ids: &[u32],
+    scores: &[f32],
+    eos_mask: &[u32],
+) -> (u32, Option<u32>, f32, f32, f32) {
     let mut id1 = ids[0];
     let mut id2: Option<u32> = None;
     let mut s1 = f32::NEG_INFINITY;
     let mut s2 = f32::NEG_INFINITY;
 
-    for (&id, &sc) in ids.iter().zip(scores.iter()) {
+    for (&id, &raw_sc) in ids.iter().zip(scores.iter()) {
+        let sc = if !eos_mask.is_empty() && eos_mask.contains(&id) {
+            f32::NEG_INFINITY
+        } else {
+            raw_sc
+        };
         if sc > s1 || (sc == s1 && id < id1) {
             if s1 > f32::NEG_INFINITY && id1 != id {
                 s2 = s1;
@@ -1498,8 +1515,11 @@ fn score_top2_and_softmax_p1(ids: &[u32], scores: &[f32]) -> (u32, Option<u32>, 
     }
 
     let mut denom = 0.0f64;
-    for &sc in scores {
-        denom += f64::from(sc - s1).exp();
+    for (&id, &raw_sc) in ids.iter().zip(scores.iter()) {
+        if !eos_mask.is_empty() && eos_mask.contains(&id) {
+            continue;
+        }
+        denom += f64::from(raw_sc - s1).exp();
     }
     let p1 = if denom > 0.0 {
         (1.0 / denom) as f32
@@ -1868,5 +1888,21 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn score_top2_and_softmax_p1_masks_eos_ids_and_renormalizes() {
+        let ids = [2u32, 10, 20, 30];
+        let scores = [10.0f32, 4.0, 2.0, 0.0];
+        let (raw_id1, _, _, _, _) = score_top2_and_softmax_p1(&ids, &scores, &[]);
+        assert_eq!(raw_id1, 2);
+
+        let (id1, id2, s1, s2, p1) = score_top2_and_softmax_p1(&ids, &scores, &[2]);
+        assert_eq!(id1, 10);
+        assert_eq!(id2, Some(20));
+        assert!((s1 - 4.0).abs() < 1e-6);
+        assert!((s2 - 2.0).abs() < 1e-6);
+        let expected_p1 = 1.0 / (1.0 + (-2.0f64).exp() + (-4.0f64).exp());
+        assert!((f64::from(p1) - expected_p1).abs() < 1e-5);
     }
 }
