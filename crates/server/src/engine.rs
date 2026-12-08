@@ -408,6 +408,158 @@ pub trait Engine: Send + Sync {
     }
 }
 
+/// Metadata for one registered model exposed by `/v1/models` and `/v1/models/{model_id}`.
+#[derive(Debug, Clone)]
+pub struct ModelEntry {
+    pub id: String,
+    pub created: u64,
+    pub limits: crate::Limits,
+    pub output_format: crate::parsers::OutputFormat,
+}
+
+/// One resolved, awake model plus an RAII lease held for the duration of a request.
+///
+/// Dropping `lease` informs the underlying model manager that one active request
+/// has ended and refreshes the model's `last_active_at` timestamp.
+pub struct ResolvedModel {
+    pub id: String,
+    pub created: u64,
+    pub engine: Arc<dyn Engine>,
+    pub limits: crate::Limits,
+    pub output_format: crate::parsers::OutputFormat,
+    pub lease: Option<Box<dyn Send + Sync>>,
+}
+
+/// Lightweight pre-parse request size hints for multi-model queue scheduling.
+///
+/// Estimated from raw HTTP payload bytes and optional `max_tokens` fields
+/// without allocating a JSON DOM or loading a sleeping model's tokenizer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequestTokenEstimate {
+    /// Estimated prompt (prefill) tokens.
+    pub prefill_tokens: usize,
+    /// Estimated output (decode) tokens.
+    pub decode_tokens: usize,
+}
+
+/// Failure returned by [`ModelRouter::acquire_model`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolveModelError {
+    /// Requested model name is not currently attached.
+    NotFound(String),
+    /// Requested model could not be woken right now (e.g. UMA headroom busy).
+    Overloaded(String),
+    /// Server shutdown has started.
+    ShuttingDown,
+    /// Loading or waking the model failed with an internal error.
+    Internal(String),
+}
+
+/// Dynamic model catalog and on-demand wake router behind the HTTP layer.
+///
+/// Implementations may hold zero, one, or many registered models and wake
+/// sleeping models lazily on [`ModelRouter::acquire_model`].
+pub trait ModelRouter: Send + Sync {
+    /// List every currently attached model (may be empty on empty-boot).
+    fn list_models(&self) -> Vec<ModelEntry>;
+
+    /// Look up metadata for one attached model without waking it.
+    fn lookup_model(&self, model_id: &str) -> Option<ModelEntry>;
+
+    /// Fast non-blocking path for already-loaded, uncontended models (avoids
+    /// `spawn_blocking` overhead on the hot single-model and warm-model path).
+    ///
+    /// Returns `Some(Ok(resolved))` when the model is immediately resident and
+    /// ready, `Some(Err(err))` on immediate failure, or `None` when the caller
+    /// must take the blocking [`ModelRouter::acquire_model`] wake/queue path.
+    fn try_acquire_loaded(
+        &self,
+        _model_id: &str,
+    ) -> Option<Result<ResolvedModel, ResolveModelError>> {
+        None
+    }
+
+    /// Resolve and (if sleeping) wake `model_id`, returning an active lease.
+    ///
+    /// Called on a blocking thread by the HTTP handlers so weight download,
+    /// wake queueing, or Metal engine load never stalls the async runtime.
+    /// `estimate` provides lightweight prefill/decode token hints for per-model
+    /// queue scheduling and Smart Drain piggybacking.
+    /// `cancel` is set if the waiting HTTP client disconnects or shutdown begins.
+    fn acquire_model(
+        &self,
+        model_id: &str,
+        estimate: RequestTokenEstimate,
+        cancel: CancelToken,
+    ) -> Result<ResolvedModel, ResolveModelError>;
+}
+
+/// Static single-model [`ModelRouter`] preserving existing single-engine server construction.
+pub struct SingleModelRouter {
+    entry: ModelEntry,
+    engine: Arc<dyn Engine>,
+}
+
+impl SingleModelRouter {
+    pub fn new(
+        engine: Arc<dyn Engine>,
+        model_id: String,
+        created: u64,
+        limits: crate::Limits,
+        output_format: crate::parsers::OutputFormat,
+    ) -> Self {
+        Self {
+            entry: ModelEntry {
+                id: model_id,
+                created,
+                limits,
+                output_format,
+            },
+            engine,
+        }
+    }
+}
+
+impl ModelRouter for SingleModelRouter {
+    fn list_models(&self) -> Vec<ModelEntry> {
+        vec![self.entry.clone()]
+    }
+
+    fn lookup_model(&self, model_id: &str) -> Option<ModelEntry> {
+        (model_id == self.entry.id).then(|| self.entry.clone())
+    }
+
+    fn try_acquire_loaded(
+        &self,
+        model_id: &str,
+    ) -> Option<Result<ResolvedModel, ResolveModelError>> {
+        Some(self.acquire_model(
+            model_id,
+            RequestTokenEstimate::default(),
+            Arc::new(AtomicBool::new(false)),
+        ))
+    }
+
+    fn acquire_model(
+        &self,
+        model_id: &str,
+        _estimate: RequestTokenEstimate,
+        _cancel: CancelToken,
+    ) -> Result<ResolvedModel, ResolveModelError> {
+        if model_id != self.entry.id {
+            return Err(ResolveModelError::NotFound(model_id.to_string()));
+        }
+        Ok(ResolvedModel {
+            id: self.entry.id.clone(),
+            created: self.entry.created,
+            engine: Arc::clone(&self.engine),
+            limits: self.entry.limits,
+            output_format: self.entry.output_format,
+            lease: None,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -13,7 +13,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::api::{self, Shared};
-use crate::engine::Engine;
+use crate::engine::{Engine, ModelRouter};
 use crate::Limits;
 
 /// How long shutdown waits for in-flight requests before abandoning them.
@@ -41,10 +41,14 @@ pub struct Bound {
 /// Bind the listener. Returns an error when the address is unusable.
 pub async fn bind(engine: Arc<dyn Engine>, config: &ServeConfig) -> Result<Bound, String> {
     let shared = Arc::new(Shared::new(engine, config.model_id.clone(), config.limits));
+    bind_shared(shared, &config.host, config.port).await
+}
+
+async fn bind_shared(shared: Arc<Shared>, host: &str, port: u16) -> Result<Bound, String> {
     let app = api::router(shared.clone());
-    let listener = TcpListener::bind((config.host.as_str(), config.port))
+    let listener = TcpListener::bind((host, port))
         .await
-        .map_err(|error| format!("cannot listen on {}:{}: {error}", config.host, config.port))?;
+        .map_err(|error| format!("cannot listen on {host}:{port}: {error}"))?;
     let addr = listener
         .local_addr()
         .map_err(|error| format!("cannot read the bound address: {error}"))?;
@@ -93,6 +97,33 @@ pub async fn run(bound: Bound, shutdown: CancellationToken) {
             );
         }
     }
+}
+
+/// Startup configuration for dynamic multi-model routing (including empty boot).
+pub struct RouterServeConfig {
+    pub host: String,
+    pub port: u16,
+    pub max_body_bytes: usize,
+}
+
+/// Bind a listener backed by a dynamic [`ModelRouter`].
+pub async fn bind_router(
+    router: Arc<dyn ModelRouter>,
+    config: &RouterServeConfig,
+) -> Result<Bound, String> {
+    let shared = Arc::new(Shared::with_router(router, config.max_body_bytes));
+    bind_shared(shared, &config.host, config.port).await
+}
+
+/// Bind, serve, and tear down with a dynamic [`ModelRouter`].
+pub async fn serve_router(
+    router: Arc<dyn ModelRouter>,
+    config: &RouterServeConfig,
+    shutdown: CancellationToken,
+) -> Result<(), String> {
+    let bound = bind_router(router, config).await?;
+    run(bound, shutdown).await;
+    Ok(())
 }
 
 /// Bind, serve, and tear down; the shape the `genie serve` command calls.

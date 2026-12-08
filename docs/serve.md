@@ -32,11 +32,15 @@ genie <subcommand> --help
 
 `--version` (`-V`) prints the binary version, git short SHA, and SHA-256 digests of every embedded Metal kernel library without opening a GPU device. `genie --help` (`-h`) lists available subcommands, and `genie <subcommand> --help` prints detailed flags for that subcommand.
 
-## Local Models, Live Status & Cleanup (`genie list` / `ps` / `purge`)
+## Local Models, Live Status & Cleanup (`genie model` / `ps` / `purge`)
 
 ```sh
-# List locally cached models across HF Hub cache and ~/.cache/genie/models (alias: `genie ls`):
-genie list
+# List locally cached models across HF Hub cache and ~/.cache/genie/models:
+genie model ls
+
+# Remove one or more locally cached models (or --all; prompts for confirmation; add -y to skip):
+genie model rm gpustack/Inkling-2-Mini-MLX-4bit-dynamic
+genie model rm --all
 
 # Show htop-style live service, RSS / CPU / Apple Silicon GPU, and cold-tier prefix cache status:
 genie ps
@@ -48,9 +52,37 @@ genie purge
 genie purge --models
 ```
 
-- `genie list` (`ls`) inspects `$HF_HUB_CACHE` / `$HF_HOME/hub` / `~/.cache/huggingface/hub` and `~/.cache/genie/models`, reporting disk usage, model name, architecture, quantization, bundled speculator status, readiness, size, and cache source.
-- `genie ps [-w|--watch] [--interval <duration>]` shows an `htop`-style dashboard with live CPU/GPU/UMA/SSD meters and every active LaunchAgent or foreground `genie serve` process.
-- `genie purge [--models] [--prefix-cache-cold-dir <path>]` stops any running Genie service (`launchd` or foreground `genie serve`) and removes the cold-tier prefix cache. With `--models`, it also removes cached model directories and unreferenced shared HF blobs while preserving `datasets--*`.
+- `genie model ls` (`list`) inspects `$HF_HUB_CACHE` / `$HF_HOME/hub` / `~/.cache/huggingface/hub` and `~/.cache/genie/models`, reporting disk usage, model name, architecture, quantization, bundled speculator status, readiness, size, and cache source.
+- `genie model rm (<name>... | --all) [-y|--yes] [--control-socket <path>]` deletes selected (or all) cached models and prunes unreferenced shared HF blobs while strictly preserving `datasets--*` and other cached models. It refuses to delete models or drafters referenced by a running Genie service or `attached-models.json` and prompts for confirmation unless `-y` / `--yes` is passed.
+- `genie ps [-w|--watch] [--interval <duration>] [--control-socket <path>]` shows an `htop`-style dashboard with live CPU/GPU/UMA/SSD meters, active LaunchAgent / foreground `genie serve` processes, and every attached model with its wake state (`loaded` / `loading` / `sleeping`).
+- `genie purge [--models] [--prefix-cache-cold-dir <path>]` stops any running Genie service (`launchd` or foreground `genie serve`) and removes the cold-tier prefix cache. With `--models`, it also removes cached model directories, unreferenced shared HF blobs (preserving `datasets--*`), and the attached-model registry.
+
+## On-Demand Model Wake (`genie attach` / `genie detach`)
+
+Genie can boot empty (`genie serve` or `genie start` with no `--model` / `--model-hf`) and dynamically manage multiple attached models over an owner-only (`0600`) local Unix Domain Socket (`~/.cache/genie/control.sock`):
+
+```sh
+# Boot empty (0 GPU memory used; restores any persisted models in `sleeping` state):
+genie start --port 8000
+
+# Register models for on-demand wake (wakes automatically on first matching API request):
+genie attach --served-model-name qwen4 --model-hf gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic
+genie attach --served-model-name inkling --model-hf gpustack/Inkling-2-Mini-MLX-4bit-dynamic --preload
+
+# Replace an existing attached model name:
+genie attach --served-model-name qwen4 --model /path/to/checkpoint --replace
+
+# Inspect attached models and live wake states:
+genie ps
+
+# Detach and unload one or all models from Metal memory:
+genie detach --served-model-name inkling
+genie detach --all
+```
+
+- **Local-only UDS control plane**: All management calls (`status`, `attach`, `detach`) use `--control-socket` (default `~/.cache/genie/control.sock`, env `GENIE_CONTROL_SOCKET`). External inference ports (`0.0.0.0:8000`) never expose admin endpoints.
+- **Persistent sleeping registry**: Attached specifications are saved atomically to `--registry` (default `~/.cache/genie/attached-models.json`, env `GENIE_REGISTRY`) and restored in `sleeping` state on restart.
+- **Two-level token-aware scheduling, serialized transitions & UMA budgeting**: OpenAI (`/v1/models`, `/v1/chat/completions`, `/v1/responses`) and Anthropic (`/v1/messages`, `/v1/messages/count_tokens`) requests route dynamically by `model`. Single-model and uncontended warm traffic takes an inline O(1) fast path with zero queueing or `spawn_blocking` overhead. Metal load/unload transitions are globally serialized so an evicted model finishes shutting down (spilling live hot prefix leaves to SSD cold tier) before the next model opens. `--max-loaded-models` defaults to `1` (pass `2` or `auto` on large-UMA Macs for co-residency). Un-drained resident models keep a `5s` post-active idle grace window to bridge multi-turn agent tool-execution gaps, while already-idle (`>= 5s`) or drained models switch immediately (`0 ms`). Under concurrent multi-model traffic, requests queue per model, resident models amortize the round-trip switch cost (`max(2 × T_resident, T_resident + T_waiting)`, capped at `60s`) before entering anchor-based Smart Drain (admitting only short piggybacks that fit inside remaining in-flight time), cold queues are elected by starvation guard + prefill/decode amortization + batch fill + aging score, and up to `max_concurrency` waiting requests cohort-admit together into L2 continuous batching. Secondary idle models sleep after `--idle-timeout` (default `10m`, or `off`), while the most-recently-active model is always kept alive until explicitly detached or displaced.
 
 ## Background Service (`genie start` / `ps` / `logs` / `stop`)
 
@@ -74,16 +106,17 @@ genie logs --level error -f
 genie stop
 ```
 
-- `genie start` validates all `genie serve` flags up front, resolves relative local paths (`--model`, `--speculative`, `--prefix-cache-cold-dir`) to absolute paths, captures active `GENIE_*` / `HF_*` / proxy environment variables into the plist, sets `RunAtLoad = true` (auto-start on login), `ProcessType = Interactive`, and `GENIE_LOG_SINK=oslog` so the background service downloads any uncached Hugging Face model in the background and forwards output (including download progress) into Apple Unified Logging (`subsystem == "ai.gpustack.genie"`, `category == "serve"`) filtered by `--log-level` / `GENIE_LOG_LEVEL` (default: `info`). Foreground `genie serve` mirrors its terminal output into the same Unified Logging stream unless `GENIE_LOG_SINK=stderr` is set. Error lines and pre-startup crashes are also mirrored to `~/Library/Logs/genie/genie.err.log` (which stays 0 bytes during healthy operation).
+- `genie start` validates all `genie serve` flags up front, resolves relative local paths (`--model`, `--speculative`, `--draft-model`, `--prefix-cache-cold-dir`, `--control-socket`, `--registry`) to absolute paths, captures active `GENIE_*` / `HF_*` / proxy environment variables into the plist, sets `RunAtLoad = true` (auto-start on login), `ProcessType = Interactive`, and `GENIE_LOG_SINK=oslog` so the background service downloads any uncached Hugging Face model in the background and forwards output (including download progress) into Apple Unified Logging (`subsystem == "ai.gpustack.genie"`, `category == "serve"`) filtered by `--log-level` / `GENIE_LOG_LEVEL` (default: `info`). Foreground `genie serve` mirrors its terminal output into the same Unified Logging stream unless `GENIE_LOG_SINK=stderr` is set. Error lines and pre-startup crashes are also mirrored to `~/Library/Logs/genie/genie.err.log` (which stays 0 bytes during healthy operation).
 - `genie logs [-f|--follow] [--last <duration>] [--level <error|warn|info|debug>]` queries or streams macOS Apple Unified Logging via `/usr/bin/log --style ndjson` for `subsystem == "ai.gpustack.genie"`, covering both background `genie start` services and foreground `genie serve` sessions (set `GENIE_LOG_SINK=stderr` to opt out of Unified Logging for foreground `genie serve`). It strips system banner headers and process prefixes, filters by `--level` (default: `info`; `default` is accepted as an alias), and prints clean lines formatted as `YYYY-MM-DD HH:MM:SS.mmm [LEVEL] <message>` (logs are also visible in Console.app).
 - `genie stop` gracefully terminates and unloads `ai.gpustack.genie` via `launchctl bootout`, removes the plist so it does not restart on login, and stops any standalone foreground `genie serve` processes. When no service is running, it exits with status `0`.
 - `genie ps [-w|--watch]` shows the live `htop`-style status dashboard covering both `launchd` LaunchAgents and foreground `genie serve` processes alongside CPU/GPU/UMA and cold-tier cache metrics.
 
 ## `genie serve`
 
-Start the OpenAI-compatible HTTP server with a resident quantized model directory or a Hugging Face Hub repository:
+Start the OpenAI- and Anthropic-compatible HTTP server empty (for dynamic `genie attach`) or with a preloaded quantized model directory or Hugging Face Hub repository:
 
 ```sh
+genie serve [options]
 genie serve --model <directory> [options]
 genie serve --model-hf <owner/repo[/subdir][@rev]> [options]
 ```
@@ -103,11 +136,15 @@ All byte-size flags (`--kv-pool-bytes`, `--prefix-cache-hot-bytes`, `--prefix-ca
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--model <directory>` | required (or `--model-hf`) | Local quantized model directory loaded once and kept resident (mutually exclusive with `--model-hf`) |
-| `--model-hf <owner/repo[/subdir][@rev]>` | required (or `--model`) | Download/reuse a model (or single subdirectory) from Hugging Face Hub in the standard HF cache (env: `GENIE_MODEL_HF`; mutually exclusive with `--model`) |
+| `--model <directory>` | optional (empty boot when omitted) | Local quantized model directory preloaded at startup (mutually exclusive with `--model-hf`) |
+| `--model-hf <owner/repo[/subdir][@rev]>` | optional (empty boot when omitted) | Download/reuse a model (or single subdirectory) from Hugging Face Hub in the standard HF cache (env: `GENIE_MODEL_HF`; mutually exclusive with `--model`) |
 | `--served-model-name <name>` | `genie` | Model identifier advertised by `/v1/models` and matched on OpenAI and Anthropic requests (env: `GENIE_SERVED_MODEL_NAME`) |
 | `--host <addr>` | `0.0.0.0` | Bind address |
 | `--port <n>` | `8000` | Bind port |
+| `--control-socket <path>` | `~/.cache/genie/control.sock` | Owner-only (`0600`) Unix Domain Socket path for `genie attach`, `genie detach`, and `genie ps` (env: `GENIE_CONTROL_SOCKET`) |
+| `--registry <path>` | `~/.cache/genie/attached-models.json` | Persistent JSON registry storing attached model specs restored in `sleeping` state across restarts (env: `GENIE_REGISTRY`) |
+| `--idle-timeout <dur\|off>` | `10m` | Sleep secondary idle models after this duration (`10m`, `300s`, `off`; env: `GENIE_IDLE_TIMEOUT`). The single most-recently-active model always stays alive |
+| `--max-loaded-models <n\|auto>` | `1` | Maximum models resident in Metal memory simultaneously (`1` by default, or `2`/`auto` for UMA-budgeted co-residency; env: `GENIE_MAX_LOADED_MODELS`) |
 | `--context <n\|auto>` | `auto` (UMA-aware, 1024-aligned) | Token cache capacity (`>= 1`, supports `k`/`m` suffix like `128k`, `256k`) or `auto` to size automatically from unified memory headroom and model weights (clamped to `[1024, min(max_position_embeddings, 131072)]`) |
 | `--kv-format <fmt>` | `bf16` | Full-attention KV cache precision: `bf16` (default), `int8` (halves KV memory and long-prompt read bandwidth), or `fp32` (reference). Live Gated DeltaNet states always stay `fp32` |
 | `--cached-state-format <fmt>` | follows `--kv-format` (`int8` when `--kv-format int8`, `exact` otherwise) | Prefix-cache Gated DeltaNet recurrent snapshot format: `exact` (`bf16`) or `int8` (block-32 `int8` + `bf16` scale). Explicitly passing this flag always overrides the derived default |
@@ -126,7 +163,7 @@ Most local users only need a few coupled knobs; everything else is auto-sized at
 
 - **`--kv-format` ↔ `--cached-state-format` ↔ `--context`**: Setting `--kv-format int8` halves full-attention KV memory (`64 KiB` → `32 KiB/tok` on `Qwen3.8-27B`) and automatically selects `--cached-state-format int8` to halve Gated DeltaNet prefix snapshots (`~81 MiB` → `~40 MiB` per checkpoint). At `128k` context (`131072`), one `Qwen3.8-27B` session takes `4.0 GiB` of `int8` KV (`8.0 GiB` at `256k`).
 - **`--concurrency` ↔ GDN state memory**: Each concurrent slot reserves live `fp32` recurrent state on hybrid GDN models. For single-user coding agents, `--concurrency 2` frees unused slot reservations for desktop apps and prefix cache.
-- **`--prefix-cache-cold-dir` ↔ `--prefix-cache-disk-quota`**: In `genie serve` and `genie start`, the SSD Cold Tier is **on by default across all supported architectures (`qwen3_5`, `inkling2_loop`, `hy_v4_flash`)** at `~/.cache/genie/prefix-cache` with a `4g` per-model quota (pass `--prefix-cache-disk-quota 8g` for multiple long sessions, or `--no-prefix-cache-cold` to keep prefix caching in memory only). Each `(model, weights, layout, salt)` identity is automatically stored under its own digest subdirectory inside `--prefix-cache-cold-dir`, so disk accounting, eviction, and restart recovery only affect that model configuration's cache. If you intentionally run two instances of the **exact same** model/layout/salt concurrently, give each a distinct `--prefix-cache-salt` or `--prefix-cache-cold-dir` (or pass `--no-prefix-cache-cold`).
+- **`--prefix-cache-cold-dir` ↔ `--prefix-cache-disk-quota`**: In `genie serve` and `genie start`, the SSD Cold Tier is **on by default across all supported architectures (`qwen3_5`, `inkling2_loop`, `hy_v4_flash`, `qwen4_moe`, `minicpm5_moe`)** at `~/.cache/genie/prefix-cache` with an `8g` per-model quota (override per model via `--prefix-cache-disk-quota`, or pass `--no-prefix-cache-cold` to keep prefix caching in memory only). Each `(model, weights, layout, salt)` identity is automatically stored under its own digest subdirectory inside `--prefix-cache-cold-dir`, so disk accounting, eviction, and restart recovery only affect that model configuration's cache. If you intentionally run two instances of the **exact same** model/layout/salt concurrently, give each a distinct `--prefix-cache-salt` or `--prefix-cache-cold-dir` (or pass `--no-prefix-cache-cold`).
 - **`--concurrency` ↔ Long-Context Memory Headroom**: `genie serve` defaults to `--concurrency 8`. Idle slots add negligible GPU compute overhead, but startup reserves per-slot GDN/SWA/lookup/capture buffers and memory-gate headroom proportional to `--concurrency`. On long-context (`96k`–`128k`) or tight-UMA Macs (16–64 GiB) running only 1–2 simultaneous agents, lower `--concurrency` (e.g. `--concurrency 1` or `2`) to expand `--context auto` and the adaptive hot prefix cache budget while reducing macOS memory pressure.
 - **`--temperature` ↔ Speculative Decoding**: Checkpoints that ship `temperature: 1.0` reduce DFlash2 acceptance rate and force full sampling; `--temperature 0.6 --top-p 0.95 --top-k 20` stabilizes code output and improves decode speed.
 - **Local macOS desktop rule of thumb** (minimum recommended: **16 GiB UMA**; coding agents benefit from `96k`–`128k` context to avoid frequent compaction):
@@ -174,7 +211,7 @@ When `<model>/speculator/config.json` (DFlash2) or `<model>/dfly/config.json` (`
 
 The hot prefix cache and SSD cold tier are **ON by default** in `genie serve` and `genie start` (disable both with `--no-prefix-cache`, or disable only the SSD cold tier with `--no-prefix-cache-cold`). Full-attention KV pages live in a unified Metal `MTLStorageModeShared` physical page pool (`KvPagePool`), so radix prefix hits attach existing GPU page handles directly into the request's page table with zero KV byte copies, and waiting bursts use Longest Prefix Match (LPM) scheduling with a bounded starvation guard.
 
-By default `genie serve` uses adaptive agent-coding defaults (`page_size=32`, `hot_bytes` and `peak_headroom` sized to 25% of remaining UMA headroom clamped to `[1 GiB, 16 GiB]`, `ttl=30m`, `session_cap=hot_bytes+peak_headroom`, `salt="genie"`, `cold_dir=~/.cache/genie/prefix-cache/<id>`, `disk_quota=4g` per `(model, weights, layout, salt)` identity). Every value flag remains individually overridable (combining `--no-prefix-cache` with any `--prefix-cache-*` flag is rejected; if running two concurrent instances of the exact same model/layout/salt, pass a distinct `--prefix-cache-salt` or `--prefix-cache-cold-dir`, or `--no-prefix-cache-cold`):
+By default `genie serve` uses adaptive agent-coding defaults (`page_size=32`, `hot_bytes` and `peak_headroom` sized to 25% of remaining UMA headroom clamped to `[1 GiB, 16 GiB]`, `ttl=30m`, `session_cap=hot_bytes+peak_headroom`, `salt="genie"`, `cold_dir=~/.cache/genie/prefix-cache/<id>`, `disk_quota=8g` per `(model, weights, layout, salt)` identity). Every value flag remains individually overridable (combining `--no-prefix-cache` with any `--prefix-cache-*` flag is rejected; if running two concurrent instances of the exact same model/layout/salt, pass a distinct `--prefix-cache-salt` or `--prefix-cache-cold-dir`, or `--no-prefix-cache-cold`):
 
 | Flag | Default | Description |
 | --- | --- | --- |
@@ -187,7 +224,7 @@ By default `genie serve` uses adaptive agent-coding defaults (`page_size=32`, `h
 | `--prefix-cache-session-cap <size>` | `hot-bytes + peak-headroom` | Per-session admission ceiling (raw bytes or `k`/`m`/`g`/`t` suffix) |
 | `--prefix-cache-salt <text>` | `"genie"` | Non-empty namespace salt |
 | `--prefix-cache-cold-dir <path>` | `~/.cache/genie/prefix-cache` (`serve`/`start`) | Cold Tier SSD directory for persisting evicted prefixes across restarts (automatically falls back to hot-only if the default path is unavailable) |
-| `--prefix-cache-disk-quota <size>` | `4 GiB` (`4g`) | Disk ceiling for the Cold Tier SSD store (`>= 1`; raw bytes or `k`/`m`/`g`/`t` suffix) |
+| `--prefix-cache-disk-quota <size>` | `8 GiB` (`8g`) | Disk ceiling per model for the Cold Tier SSD store (`>= 1`; raw bytes or `k`/`m`/`g`/`t` suffix) |
 
 ### Environment Variables
 
@@ -237,8 +274,8 @@ Non-CLI runtime environment variables are grouped by domain:
 
 Aligned with both the OpenAI Models API and Anthropic Models API:
 
-- `GET /v1/models` returns `{"object": "list", "data": [<model>], "first_id": "<id>", "last_id": "<id>", "has_more": false}`.
-- `GET /v1/models/{model_id}` returns `<model>` when `{model_id}` matches the served model, or `404` (`model_not_found`, wrapped in Anthropic's `not_found_error` envelope when the `anthropic-version` header is present).
+- `GET /v1/models` returns `{"object": "list", "data": [<model>...], "first_id": "<first>"|null, "last_id": "<last>"|null, "has_more": false}` covering zero, one, or many attached models (returning `"data": []` on an empty boot before `genie attach`).
+- `GET /v1/models/{model_id}` returns `<model>` when `{model_id}` matches any attached model, or `404` (`model_not_found`, wrapped in Anthropic's `not_found_error` envelope when the `anthropic-version` header is present).
 - Each model object reports `id`, `object` (`"model"`), `type` (`"model"`), `created` (Unix seconds), `created_at` (RFC-3339 UTC), `owned_by` (`"genie"`), `display_name`, and the resolved startup `--context` via `context_length`, `max_model_len`, `max_input_tokens`, and `max_tokens`.
 
 ### `POST /v1/chat/completions`
@@ -412,19 +449,13 @@ Passing `--image` on `hy_v4_flash` models runs native multimodal inference throu
 
 ## Startup Entry Log
 
-Both `genie serve` and `genie generate` emit one structured `genie: startup` block to stderr once the model and runtime policy are resolved:
+Both `genie serve` and `genie generate` emit one structured single-line `genie: startup` entry to stderr once the model and runtime policy are resolved:
 
 ```text
-genie: startup
-  device:       Apple M5 Max (apple10, metal4, tier=tensor_ops)
-  model:        qwen3_5 (dense, context=16384, concurrency=8)
-  precision:    weights=q4g64, kv=bf16, activation=bf16
-  prefill:      ane (share=7/34 (21%), min_rows=512, gain=+14.2%, cached)
-  speculative:  dflash2 (drafter=dflash2-bf16, spec_max_lanes=8)
-  prefix_cache: on (page_size=32, hot_budget=10.5 GiB, cold_tier=off)
+genie: startup | device=Apple M5 Max (apple10, metal4, tier=tensor_ops) | model=qwen3_5 (dense, context=16384, concurrency=8) | precision=weights=q4g64, kv=bf16, activation=bf16 | prefill=ane (share=7/34 (21%), min_rows=512, gain=+14.2%, cached) | speculative=dflash2 (drafter=dflash2-bf16, spec_max_lanes=8) | prefix_cache=on (page_size=32, hot_budget=10.5 GiB, cold_tier=off)
 ```
 
-Every runtime alignment decision is printed explicitly — never silently skipped. When prefill stays on pure GPU, the `prefill:` line reports the exact reason (`disabled (--no-ane-accelerate)`, `non-dense FFN`, `unsupported family (...)`, `net gain ... < 5.0% threshold`, `tight UMA headroom (...)`, or compile/verify failure). Sparse-MoE models also emit an `experts:` line reporting either `resident` or `streamed (<resident>/<total> GiB, <pct>% slots)`.
+Every runtime alignment decision is printed explicitly — never silently skipped. When prefill stays on pure GPU, `prefill=` reports the exact reason (`disabled (--no-ane-accelerate)`, `non-dense FFN`, `unsupported family (...)`, `net gain ... < 5.0% threshold`, `tight UMA headroom (...)`, or compile/verify failure). Sparse-MoE models also include `experts=resident` or `experts=streamed (<resident>/<total> GiB, <pct>% slots)`.
 
 ## Neural Engine Prefill
 

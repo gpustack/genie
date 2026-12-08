@@ -181,13 +181,23 @@ pub fn parse_count_tokens_request(
     served_model: &str,
     limits: &Limits,
 ) -> Result<AnthropicRequest, AnthropicError> {
-    parse_request_inner(
+    parse_count_tokens_request_for_format(
         body,
         served_model,
         limits,
-        false,
         crate::parsers::OutputFormat::QwenXml,
     )
+}
+
+/// Parse and validate an Anthropic `POST /v1/messages/count_tokens` request
+/// using the target model's native [`crate::parsers::OutputFormat`].
+pub fn parse_count_tokens_request_for_format(
+    body: &[u8],
+    served_model: &str,
+    limits: &Limits,
+    output_format: crate::parsers::OutputFormat,
+) -> Result<AnthropicRequest, AnthropicError> {
+    parse_request_inner(body, served_model, limits, false, output_format)
 }
 
 fn parse_request_inner(

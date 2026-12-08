@@ -197,6 +197,10 @@ impl ApiError {
         )
     }
 
+    pub fn overloaded_with_detail(detail: String) -> Self {
+        Self::new(503, "server_error", "overloaded", detail)
+    }
+
     pub fn shutting_down() -> Self {
         Self::new(
             503,

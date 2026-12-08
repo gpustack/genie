@@ -40,6 +40,8 @@ const PATH_CLI_FLAGS: &[&str] = &[
     "--speculative",
     "--draft-model",
     "--prefix-cache-cold-dir",
+    "--control-socket",
+    "--registry",
 ];
 
 /// Path-valued `GENIE_*` environment variables that must be absolutized before
@@ -49,6 +51,8 @@ const PATH_ENV_VARS: &[&str] = &[
     "GENIE_SPECULATIVE",
     "GENIE_PREFIX_CACHE_COLD_DIR",
     "GENIE_CACHE_DIR",
+    "GENIE_CONTROL_SOCKET",
+    "GENIE_REGISTRY",
 ];
 
 /// Exact non-prefix environment variables forwarded from the caller into the
@@ -250,7 +254,8 @@ pub fn absolutize_path(raw: &str, cwd: &Path) -> String {
 }
 
 /// Normalize `genie serve` CLI arguments for a LaunchAgent by absolutizing
-/// path-valued flags (`--model`, `--speculative`, `--prefix-cache-cold-dir`).
+/// path-valued flags (`--model`, `--speculative`, `--draft-model`,
+/// `--prefix-cache-cold-dir`, `--control-socket`, `--registry`).
 pub fn normalize_serve_args(args: &[String], cwd: &Path) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
     let mut i = 0usize;
@@ -282,7 +287,7 @@ where
             || FORWARDED_ENV_PREFIXES
                 .iter()
                 .any(|prefix| key.starts_with(prefix));
-        if !keep || value.is_empty() {
+        if !keep || value.trim().is_empty() {
             continue;
         }
         let normalized = if PATH_ENV_VARS.contains(&key.as_str()) {

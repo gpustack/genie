@@ -15,8 +15,8 @@
 use serde_json::{json, Map, Value};
 
 use crate::engine::{
-    Content, ContentPart, GenerateParams, Message, RawFrame, Role, SamplingOverrides, ToolCall,
-    ToolChoiceDirective, ToolSpec, Usage, VisualKind, VisualPart, VisualSource,
+    Content, ContentPart, GenerateParams, Message, ModelEntry, RawFrame, Role, SamplingOverrides,
+    ToolCall, ToolChoiceDirective, ToolSpec, Usage, VisualKind, VisualPart, VisualSource,
 };
 use crate::error::ApiError;
 use crate::thinking::{
@@ -1547,17 +1547,42 @@ pub fn model_json(model_id: &str, created: u64, limits: &Limits) -> String {
     value_string(&model_object(model_id, created, limits))
 }
 
-/// The `GET /v1/models` list body aligned with OpenAI (`object`, `data`)
-/// and Anthropic (`data`, `first_id`, `last_id`, `has_more`) Models APIs.
-pub fn models_json(model_id: &str, created: u64, limits: &Limits) -> String {
+/// The `GET /v1/models` list body for 0, 1, or many attached models, aligned
+/// with OpenAI (`object`, `data`) and Anthropic (`data`, `first_id`, `last_id`,
+/// `has_more`) Models APIs.
+pub fn models_list_json(entries: &[ModelEntry]) -> String {
+    let data: Vec<Value> = entries
+        .iter()
+        .map(|entry| model_object(&entry.id, entry.created, &entry.limits))
+        .collect();
+    let first_id = entries
+        .first()
+        .map(|entry| Value::String(entry.id.clone()))
+        .unwrap_or(Value::Null);
+    let last_id = entries
+        .last()
+        .map(|entry| Value::String(entry.id.clone()))
+        .unwrap_or(Value::Null);
     let body = json!({
         "object": "list",
-        "data": [model_object(model_id, created, limits)],
-        "first_id": model_id,
-        "last_id": model_id,
+        "data": data,
+        "first_id": first_id,
+        "last_id": last_id,
         "has_more": false,
     });
     value_string(&body)
+}
+
+/// The `GET /v1/models` list body aligned with OpenAI (`object`, `data`)
+/// and Anthropic (`data`, `first_id`, `last_id`, `has_more`) Models APIs.
+pub fn models_json(model_id: &str, created: u64, limits: &Limits) -> String {
+    let entry = ModelEntry {
+        id: model_id.to_string(),
+        created,
+        limits: *limits,
+        output_format: crate::parsers::OutputFormat::QwenXml,
+    };
+    models_list_json(&[entry])
 }
 
 /// The non-streaming completion body.

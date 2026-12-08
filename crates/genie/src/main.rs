@@ -18,12 +18,14 @@ mod hub;
 mod launchd;
 mod models;
 mod oslog;
+mod registry;
 mod status;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use metal::attribution::{instrument, ForwardKind};
 use metal::kv_pool::{KvFormat, DEFAULT_KV_PAGE_SIZE};
@@ -40,12 +42,14 @@ Usage: genie <command> [options]
 
 Commands:
   generate   Run a single text or multimodal completion
-  serve      Serve OpenAI and Anthropic HTTP APIs in the foreground
+  serve      Serve OpenAI and Anthropic HTTP APIs (supports empty boot)
   start      Install and start Genie as a background macOS LaunchAgent
+  attach     Attach a model to a running Genie service for on-demand wake
+  detach     Detach and unload a model from a running Genie service
   stop       Stop and unload the background Genie LaunchAgent
-  ps         Show live Genie services, RSS/CPU/GPU, and cold-tier cache status
+  ps         Show live Genie services, attached models, and hardware meters
   logs       Show or stream service logs (`genie start` and `genie serve`)
-  list       List locally downloaded models and metadata
+  model      Manage locally cached models (`genie model ls`, `genie model rm`)
   purge      Stop Genie and clear prefix cache (and optionally cached models)
 
 Options:
@@ -122,11 +126,17 @@ Environment variables:
 ";
 
 const SERVE_USAGE: &str = "\
-genie serve (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
+genie serve [--model <directory> | --model-hf <owner/repo[/subdir][@rev]>]
                [--served-model-name <name>] [--host <addr>] [--port <n>]
+               [--control-socket <path>] [--registry <path>]
+               [--idle-timeout <dur|off>] [--max-loaded-models <n|auto>]
                [--context <n|auto>] [--concurrency <n>]
 
-  --model            the same directory, loaded once and kept resident
+  When started without `--model` or `--model-hf`, Genie boots empty (restoring
+  any persisted attached models in `sleeping` state) and wakes models on demand
+  when requests arrive or via `genie attach`.
+
+  --model            a local model directory, preloaded at startup
   --model-hf         Hugging Face Hub repo (and optional /subdir and @revision)
                      downloaded into the standard HF Hub cache via hf-hub/Xet;
                      mutually exclusive with --model (env: GENIE_MODEL_HF)
@@ -135,6 +145,19 @@ genie serve (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
                      OpenAI / Anthropic requests; defaults to \"genie\"
   --host             the address to bind; defaults to 0.0.0.0
   --port             the port to bind; defaults to 8000
+  --control-socket   owner-only Unix Domain Socket path for `genie attach`,
+                     `genie detach`, and `genie ps` (default:
+                     ~/.cache/genie/control.sock; env: GENIE_CONTROL_SOCKET)
+  --registry         persistent JSON file storing attached model specs
+                     (default: ~/.cache/genie/attached-models.json; env:
+                     GENIE_REGISTRY)
+  --idle-timeout     sleep secondary idle models after this duration (e.g. 10m,
+                     300s, off; default: 10m; env: GENIE_IDLE_TIMEOUT). The
+                     single most-recently-active model is always kept alive.
+  --max-loaded-models
+                     maximum models resident in Metal memory at once (`1` by
+                     default, or `auto` for UMA-budgeted co-residency; env:
+                     GENIE_MAX_LOADED_MODELS)
   --context          how many tokens the caches hold, or \"auto\" (default: auto,
                      UMA-aware and 1024-aligned)
   --kv-format        full-attention KV cache precision: bf16 (default), int8,
@@ -238,7 +261,7 @@ Hot prefix cache (genie serve only; ON by default, disable with --no-prefix-cach
   --prefix-cache-salt <text>         namespace salt (default: \"genie\")
   --prefix-cache-cold-dir <path>     cold tier SSD directory (default in serve/start:
                                      ~/.cache/genie/prefix-cache)
-  --prefix-cache-disk-quota <size>   cold tier SSD quota (bytes or K/M/G/T; default: 4 GiB)
+  --prefix-cache-disk-quota <size>   cold tier SSD quota (bytes or K/M/G/T; default: 8 GiB)
 
   Prefix caching runs automatically with adaptive defaults; every value flag can
   be overridden individually unless --no-prefix-cache is set. The gated-delta
@@ -266,18 +289,52 @@ Environment variables:
 ";
 
 const START_USAGE: &str = "\
-genie start (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
+genie start [--model <directory> | --model-hf <owner/repo[/subdir][@rev]>]
                [same options as `genie serve`]
 
   Install and start Genie as a macOS LaunchAgent (`ai.gpustack.genie`) with
-  auto-start on login (`RunAtLoad = true`). When `--model-hf` or
-  `--speculative-hf` is not yet cached, the background LaunchAgent downloads it
-  automatically while streaming progress to Apple Unified Logging (follow with
-  `genie logs -f` or inspect with `genie list`). Accepts the exact same options
-  and `GENIE_*` environment variables as `genie serve` (run `genie serve --help`
-  for the full list). Logs are routed to Apple Unified Logging
-  (`subsystem == \"ai.gpustack.genie\"`, query via `genie logs`) and mirrored
-  to `~/Library/Logs/genie/genie.{out,err}.log`.
+  auto-start on login (`RunAtLoad = true`). Can be started empty (no `--model`
+  or `--model-hf`) and populated dynamically with `genie attach`. When
+  `--model-hf` or `--speculative-hf` is not yet cached, the background
+  LaunchAgent downloads it automatically while streaming progress to Apple
+  Unified Logging (follow with `genie logs -f` or inspect with `genie model ls`).
+  Accepts the exact same options and `GENIE_*` environment variables as
+  `genie serve` (run `genie serve --help` for the full list). Logs are routed
+  to Apple Unified Logging (`subsystem == \"ai.gpustack.genie\"`, query via
+  `genie logs`) and mirrored to `~/Library/Logs/genie/genie.{out,err}.log`.
+";
+
+const ATTACH_USAGE: &str = "\
+genie attach --served-model-name <name>
+             (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
+             [--preload] [--replace] [--idle-timeout <dur|off>]
+             [--control-socket <path>] [per-model `genie serve` options...]
+
+  Register a model with a running Genie service over its local Unix Domain
+  Socket control plane. By default the model is registered in `sleeping` state
+  (0 GPU memory) and wakes automatically on the first matching OpenAI or
+  Anthropic API request.
+
+  --served-model-name <name>  required model name exposed by `/v1/models` and
+                              matched by API requests
+  --model <dir>               local model directory (absolutized before sending)
+  --model-hf <repo>           Hugging Face repo spec (`owner/repo[/subdir][@rev]`)
+  --preload                   download (if needed) and load into Metal memory
+                              immediately instead of waiting for the first request
+  --replace                   overwrite an existing model with the same name
+  --idle-timeout <dur|off>    override secondary-model idle sleep timeout
+  --control-socket <path>     override control UDS path (env: GENIE_CONTROL_SOCKET)
+";
+
+const DETACH_USAGE: &str = "\
+genie detach (--served-model-name <name> | <name> | --all) [--control-socket <path>]
+
+  Remove one or all attached models from a running Genie service over its local
+  Unix Domain Socket control plane, unloading them from Metal memory if resident.
+
+  --served-model-name <name>  attached model name to remove
+  --all                       detach and unload every attached model
+  --control-socket <path>     override control UDS path (env: GENIE_CONTROL_SOCKET)
 ";
 
 const LOGS_USAGE: &str = "\
@@ -293,16 +350,17 @@ genie logs [-f|--follow] [--last <duration>] [--level <error|warn|info|debug>]
 ";
 
 const PS_USAGE: &str = "\
-genie ps [-w|--watch] [--interval <duration>]
+genie ps [-w|--watch] [--interval <duration>] [--control-socket <path>]
 
   Show an htop-style live status dashboard for running Genie services
   (macOS `launchd` LaunchAgent or foreground `genie serve`), including
   CPU/GPU utilization, UMA/RSS memory, cold-tier SSD prefix cache occupancy,
-  and active process table.
+  active process table, and attached models (`loaded` / `loading` / `sleeping`).
 
-  -w, --watch             continuously refresh status until Ctrl-C
-  -n, --interval <dur>    refresh interval for --watch (e.g. 500ms, 1s, 2s;
-                          default: 1s, minimum: 200ms)
+  -w, --watch               continuously refresh status until Ctrl-C
+  -n, --interval <dur>      refresh interval for --watch (e.g. 500ms, 1s, 2s;
+                            default: 1s, minimum: 200ms)
+  --control-socket <path>   override control UDS path (env: GENIE_CONTROL_SOCKET)
 ";
 
 const STOP_USAGE: &str = "\
@@ -313,14 +371,39 @@ genie stop
   Genie service is running.
 ";
 
-const LIST_USAGE: &str = "\
-genie list
-  (alias: genie ls)
+const MODEL_USAGE: &str = "\
+genie model <subcommand> [options]
+
+Commands:
+  ls       List locally downloaded models across HF Hub and Genie caches
+  rm       Remove one or more locally cached models (asks for confirmation)
+
+Run 'genie model <subcommand> --help' for detailed options.
+";
+
+const MODEL_LS_USAGE: &str = "\
+genie model ls
+  (alias: genie model list)
 
   List locally downloaded models across the standard Hugging Face Hub cache
   (`$HF_HUB_CACHE`, `$HF_HOME/hub`, or `~/.cache/huggingface/hub`) and
   `~/.cache/genie/models`, showing disk occupancy, architecture, quantization,
   bundled speculator status, readiness, size, and cache source.
+";
+
+const MODEL_RM_USAGE: &str = "\
+genie model rm (<name> [<name>...] | --all) [-y|--yes] [--control-socket <path>]
+
+  Remove one, several, or all locally cached models (as shown by `genie model ls`)
+  and prune any unreferenced shared HF blobs while strictly preserving
+  `datasets--*` and other cached models. Prompts for confirmation before
+  deleting unless `-y`/`--yes` is passed.
+
+  --all                     remove every locally cached model
+  -y, --yes                 skip interactive confirmation prompt
+  --control-socket <path>   override control UDS path used to check if a model
+                            is currently attached to a running Genie service
+                            (env: GENIE_CONTROL_SOCKET)
 ";
 
 const PURGE_USAGE: &str = "\
@@ -343,10 +426,12 @@ fn subcommand_usage(name: &str) -> Option<&'static str> {
         "generate" => Some(GENERATE_USAGE),
         "serve" => Some(SERVE_USAGE),
         "start" => Some(START_USAGE),
+        "attach" => Some(ATTACH_USAGE),
+        "detach" => Some(DETACH_USAGE),
         "stop" => Some(STOP_USAGE),
         "ps" => Some(PS_USAGE),
         "logs" => Some(LOGS_USAGE),
-        "list" | "ls" => Some(LIST_USAGE),
+        "model" => Some(MODEL_USAGE),
         "purge" => Some(PURGE_USAGE),
         _ => None,
     }
@@ -1175,7 +1260,7 @@ fn format_uma_weight_warning(
 /// budget) while emitting the startup UMA headroom warning whenever weights
 /// exceed host UMA or Metal's recommended GPU working set.
 #[allow(clippy::too_many_arguments)]
-fn resolve_context_and_warn(
+fn resolve_context_and_uma(
     explicit_context: Option<usize>,
     model_dir: &Path,
     drafter_dir: Option<&Path>,
@@ -1185,10 +1270,30 @@ fn resolve_context_and_warn(
     mode: AutoContextMode,
     expert_residency: inkling2::ExpertResidencyPolicy,
     lookup_window_tokens: usize,
-) -> Result<(usize, Option<u64>), String> {
+) -> Result<(usize, Option<u64>, u64), String> {
+    let estimate_uma = |input: &AutoContextInput,
+                        decision: &AutoContextDecision,
+                        context: usize,
+                        prefix_budget: Option<u64>| {
+        let kv_bytes = decision
+            .kv_bytes_per_token
+            .saturating_mul(context as u64)
+            .saturating_mul(concurrency as u64);
+        let prefix_bytes = if prefix_cache_enabled {
+            prefix_budget.unwrap_or(decision.prefix_cache_budget_bytes)
+        } else {
+            0
+        };
+        input
+            .model_weight_bytes
+            .saturating_add(input.drafter_weight_bytes)
+            .saturating_add(kv_bytes)
+            .saturating_add(prefix_bytes)
+            .saturating_add(512 * MIB)
+    };
     match explicit_context {
         Some(explicit) => {
-            let budget = probe_auto_context_input(
+            let probed = probe_auto_context_input(
                 model_dir,
                 drafter_dir,
                 kv_format,
@@ -1198,15 +1303,24 @@ fn resolve_context_and_warn(
                 expert_residency,
                 lookup_window_tokens,
             )
-            .ok()
-            .map(|input| {
-                let decision = resolve_auto_context(input);
-                if let Some(warning) = format_uma_weight_warning(&input, &decision) {
-                    eprintln!("{warning}");
+            .ok();
+            let (budget, uma) = match probed {
+                Some(input) => {
+                    let decision = resolve_auto_context(input);
+                    if let Some(warning) = format_uma_weight_warning(&input, &decision) {
+                        eprintln!("{warning}");
+                    }
+                    let b = ensure_min_one_prefix_budget(
+                        &input,
+                        explicit,
+                        decision.prefix_cache_budget_bytes,
+                    );
+                    let u = estimate_uma(&input, &decision, explicit, Some(b));
+                    (Some(b), u)
                 }
-                ensure_min_one_prefix_budget(&input, explicit, decision.prefix_cache_budget_bytes)
-            });
-            Ok((explicit, budget))
+                None => (None, directory_weight_bytes(model_dir)),
+            };
+            Ok((explicit, budget, uma))
         }
         None => {
             let input = probe_auto_context_input(
@@ -1224,9 +1338,37 @@ fn resolve_context_and_warn(
             if let Some(warning) = format_uma_weight_warning(&input, &decision) {
                 eprintln!("{warning}");
             }
-            Ok((decision.context, Some(decision.prefix_cache_budget_bytes)))
+            let budget = Some(decision.prefix_cache_budget_bytes);
+            let uma = estimate_uma(&input, &decision, decision.context, budget);
+            Ok((decision.context, budget, uma))
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_context_and_warn(
+    explicit_context: Option<usize>,
+    model_dir: &Path,
+    drafter_dir: Option<&Path>,
+    kv_format: KvFormat,
+    concurrency: usize,
+    prefix_cache_enabled: bool,
+    mode: AutoContextMode,
+    expert_residency: inkling2::ExpertResidencyPolicy,
+    lookup_window_tokens: usize,
+) -> Result<(usize, Option<u64>), String> {
+    let (ctx, budget, _) = resolve_context_and_uma(
+        explicit_context,
+        model_dir,
+        drafter_dir,
+        kv_format,
+        concurrency,
+        prefix_cache_enabled,
+        mode,
+        expert_residency,
+        lookup_window_tokens,
+    )?;
+    Ok((ctx, budget))
 }
 
 /// Waiting intake queue capacity derived from `--concurrency` so short agent
@@ -1397,6 +1539,12 @@ fn run(arguments: &[String]) -> Result<(), String> {
     if first == "start" {
         return start_command(&arguments[1..]);
     }
+    if first == "attach" {
+        return attach_command(&arguments[1..]);
+    }
+    if first == "detach" {
+        return detach_command(&arguments[1..]);
+    }
     if first == "stop" {
         return stop_command(&arguments[1..]);
     }
@@ -1406,8 +1554,8 @@ fn run(arguments: &[String]) -> Result<(), String> {
     if first == "logs" {
         return logs_command(&arguments[1..]);
     }
-    if first == "list" || first == "ls" {
-        return list_command(&arguments[1..]);
+    if first == "model" {
+        return model_command(&arguments[1..]);
     }
     if first == "purge" {
         return purge_command(&arguments[1..]);
@@ -3280,6 +3428,26 @@ const SERVE_ENV_FLAGS: &[EnvFlagSpec] = &[
         is_bool: false,
     },
     EnvFlagSpec {
+        flag: "--control-socket",
+        env_var: registry::CONTROL_SOCKET_ENV,
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--registry",
+        env_var: registry::MODEL_REGISTRY_ENV,
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--idle-timeout",
+        env_var: registry::IDLE_TIMEOUT_ENV,
+        is_bool: false,
+    },
+    EnvFlagSpec {
+        flag: "--max-loaded-models",
+        env_var: registry::MAX_LOADED_MODELS_ENV,
+        is_bool: false,
+    },
+    EnvFlagSpec {
         flag: "--context",
         env_var: "GENIE_CONTEXT",
         is_bool: false,
@@ -4077,10 +4245,15 @@ const DEFAULT_SERVED_MODEL_NAME: &str = "genie";
 
 #[derive(Debug)]
 struct ServeOptions {
-    model: ModelSource,
+    model: Option<ModelSource>,
     served_model_name: String,
     host: String,
     port: u16,
+    control_socket: PathBuf,
+    registry_path: PathBuf,
+    idle_timeout: Option<Duration>,
+    idle_timeout_override: Option<Option<Duration>>,
+    max_loaded_models: registry::MaxLoadedModels,
     context: Option<usize>,
     kv_format: KvFormat,
     activation_format: engine::ActivationFormat,
@@ -4111,6 +4284,51 @@ struct ServeOptions {
     gpu_keepalive: bool,
 }
 
+/// Environment lookup scoped strictly to cache-directory keys for self-contained
+/// attached model specs (`attached-models.json`), preventing daemon-level
+/// `GENIE_*` flags (such as `GENIE_NO_PREFIX_CACHE` or `GENIE_CONCURRENCY`) from
+/// leaking into independently attached models.
+fn isolated_model_env_lookup(key: &str) -> Option<String> {
+    match key {
+        "HOME" | "XDG_CACHE_HOME" | "GENIE_CACHE_DIR" | "GENIE_PREFIX_CACHE_COLD_DIR" => {
+            env_lookup(key)
+        }
+        _ => None,
+    }
+}
+
+/// Resolve the control socket path from an explicit CLI flag, an injected `env`
+/// closure (for test isolation), or the user's Genie cache root.
+fn resolve_control_socket_with(
+    explicit: Option<PathBuf>,
+    env: &impl Fn(&str) -> Option<String>,
+) -> PathBuf {
+    if let Some(sock) = explicit {
+        return sock;
+    }
+    if let Some(raw) = env(registry::CONTROL_SOCKET_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    models::resolve_genie_cache_root_with(env)
+        .unwrap_or_else(|| PathBuf::from(".cache/genie"))
+        .join("control.sock")
+}
+
+/// Read an explicit `--control-socket` flag value and reject empty/whitespace paths.
+fn parse_control_socket_arg(arguments: &[String], index: usize) -> Result<PathBuf, String> {
+    let raw = arguments
+        .get(index + 1)
+        .ok_or_else(|| "--control-socket needs a value".to_string())?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--control-socket must not be empty".to_string());
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
 fn serve_command(arguments: &[String]) -> Result<(), String> {
     if arguments.iter().any(|a| a == "--help" || a == "-h") {
         print!("{SERVE_USAGE}");
@@ -4122,27 +4340,65 @@ fn serve_command(arguments: &[String]) -> Result<(), String> {
         return oslog::run_oslog_supervised_serve(arguments, log_level, supervision);
     }
     let options = parse_serve_with_env(arguments, env_lookup)?;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let startup_model_args = materialize_per_model_arguments(arguments, &cwd, env_lookup)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|error| format!("cannot start the async runtime: {error}"))?;
-    runtime.block_on(serve_async(options))
+    runtime.block_on(serve_async(options, startup_model_args))
 }
 
-fn validate_start_arguments(
+fn is_server_only_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--host"
+            | "--port"
+            | "--control-socket"
+            | "--registry"
+            | "--log-level"
+            | "--served-model-name"
+            | "--max-loaded-models"
+    )
+}
+
+/// Materialize effective per-model `GENIE_*` environment flags alongside explicit
+/// CLI arguments, strip server-level transport/control flags, and absolutize local
+/// path flags so attached specs in `attached-models.json` are self-contained.
+fn materialize_per_model_arguments(
     arguments: &[String],
+    cwd: &Path,
     env: impl Fn(&str) -> Option<String>,
-) -> Result<ServeOptions, String> {
-    let options = parse_serve_with_env(arguments, &env)?;
-    let _ = resolve_expert_residency_policy(
-        options.disable_expert_streaming,
-        env(EXPERT_CACHE_BYTES_ENV).as_deref(),
-    )?;
-    let _ = options
-        .prefix_cache
-        .clone()
-        .into_config(options.context.unwrap_or(1024), None)?;
-    if let ModelSource::LocalDir(ref dir) = options.model {
+) -> Result<Vec<String>, String> {
+    let (with_env, _) = prepend_env_args(SERVE_ENV_FLAGS, &env, arguments)?;
+    let normalized = launchd::normalize_serve_args(&with_env, cwd);
+    let mut out = Vec::with_capacity(normalized.len());
+    let mut i = 0usize;
+    while i < normalized.len() {
+        let arg = normalized[i].as_str();
+        if is_server_only_flag(arg) {
+            i += 2;
+        } else if matches!(arg, "--preload" | "--replace") {
+            i += 1;
+        } else {
+            out.push(normalized[i].clone());
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// Shared pre-download validation for `genie start`, `genie attach`, and
+/// `RealModelLoader::validate`.
+fn validate_model_serve_options(
+    options: &ServeOptions,
+    env: &impl Fn(&str) -> Option<String>,
+    require_model: bool,
+) -> Result<(), String> {
+    if require_model && options.model.is_none() {
+        return Err("either --model or --model-hf is required".to_string());
+    }
+    if let Some(ModelSource::LocalDir(ref dir)) = options.model {
         if !dir.is_dir() {
             return Err(format!(
                 "model directory '{}' does not exist",
@@ -4150,6 +4406,7 @@ fn validate_start_arguments(
             ));
         }
     }
+    options.speculative.validate_before_download(false)?;
     if let Some(ref drafter) = options.speculative.drafter {
         if !drafter.is_dir() {
             return Err(format!(
@@ -4158,6 +4415,23 @@ fn validate_start_arguments(
             ));
         }
     }
+    let _ = resolve_expert_residency_policy(
+        options.disable_expert_streaming,
+        env(EXPERT_CACHE_BYTES_ENV).as_deref(),
+    )?;
+    let _ = options
+        .prefix_cache
+        .clone()
+        .into_config(options.context.unwrap_or(1024), None)?;
+    Ok(())
+}
+
+fn validate_start_arguments(
+    arguments: &[String],
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<ServeOptions, String> {
+    let options = parse_serve_with_env(arguments, &env)?;
+    validate_model_serve_options(&options, &env, false)?;
     Ok(options)
 }
 
@@ -4167,8 +4441,8 @@ fn start_command(arguments: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let options = validate_start_arguments(arguments, env_lookup)?;
-    let has_hf_source =
-        matches!(options.model, ModelSource::HfRepo(_)) || options.speculative.drafter_hf.is_some();
+    let has_hf_source = matches!(options.model, Some(ModelSource::HfRepo(_)))
+        || options.speculative.drafter_hf.is_some();
     let cwd = std::env::current_dir()
         .map_err(|err| format!("failed to resolve current directory: {err}"))?;
     let exe = std::env::current_exe()
@@ -4190,14 +4464,21 @@ fn start_command(arguments: &[String]) -> Result<(), String> {
         .pid
         .map(|p| format!(", pid={p}"))
         .unwrap_or_default();
+    let model_text = if outcome.model == "-" {
+        "(empty — attach via `genie attach`)".to_string()
+    } else {
+        outcome.model.clone()
+    };
+    let control_display = launchd::absolutize_path(&options.control_socket.to_string_lossy(), &cwd);
     println!(
         "genie: started launchd service {} (state={}{pid_text})",
         outcome.label, outcome.state
     );
     println!(
         "genie: endpoint: {} (model: {})",
-        outcome.endpoint, outcome.model
+        outcome.endpoint, model_text
     );
+    println!("genie: control: {control_display}");
     println!(
         "genie: plist: {} (autostart: enabled)",
         outcome.plist_path.display()
@@ -4212,6 +4493,259 @@ fn start_command(arguments: &[String]) -> Result<(), String> {
             "genie: uncached Hugging Face weights download in the background; follow with `genie logs -f`"
         );
     }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedAttachCli {
+    served_model_name: String,
+    model_arguments: Vec<String>,
+    preload: bool,
+    replace: bool,
+    control_socket: PathBuf,
+}
+
+fn parse_attach_cli(
+    arguments: &[String],
+    cwd: &Path,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<ParsedAttachCli, String> {
+    let mut served_model_name: Option<String> = None;
+    let mut preload = false;
+    let mut replace = false;
+    let mut control_socket: Option<PathBuf> = None;
+    let mut forwarded = Vec::with_capacity(arguments.len());
+
+    let mut i = 0usize;
+    while i < arguments.len() {
+        match arguments[i].as_str() {
+            "--served-model-name" => {
+                let raw = arguments
+                    .get(i + 1)
+                    .ok_or_else(|| "--served-model-name needs a value".to_string())?;
+                served_model_name = Some(raw.clone());
+                i += 2;
+            }
+            "--preload" => {
+                preload = true;
+                i += 1;
+            }
+            "--replace" => {
+                replace = true;
+                i += 1;
+            }
+            "--control-socket" => {
+                control_socket = Some(parse_control_socket_arg(arguments, i)?);
+                i += 2;
+            }
+            "--host" | "--port" | "--registry" | "--log-level" | "--max-loaded-models" => {
+                return Err(format!(
+                    "{} is a server startup flag, not valid for `genie attach`",
+                    arguments[i]
+                ));
+            }
+            other => {
+                forwarded.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    let name = served_model_name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "--served-model-name is required".to_string())?;
+
+    let model_arguments = materialize_per_model_arguments(&forwarded, cwd, &env)?;
+    let validated = parse_serve_with_env(&model_arguments, |k| {
+        matches!(
+            k,
+            "HOME" | "XDG_CACHE_HOME" | "GENIE_CACHE_DIR" | "GENIE_PREFIX_CACHE_COLD_DIR"
+        )
+        .then(|| env(k))
+        .flatten()
+    })?;
+    validate_model_serve_options(&validated, &env, true)?;
+
+    let socket = resolve_control_socket_with(control_socket, &env);
+
+    Ok(ParsedAttachCli {
+        served_model_name: name,
+        model_arguments,
+        preload,
+        replace,
+        control_socket: socket,
+    })
+}
+
+fn attach_command(arguments: &[String]) -> Result<(), String> {
+    if arguments.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{ATTACH_USAGE}");
+        return Ok(());
+    }
+    let cwd = std::env::current_dir()
+        .map_err(|err| format!("failed to resolve current directory: {err}"))?;
+    let parsed = parse_attach_cli(arguments, &cwd, env_lookup)
+        .map_err(|err| format!("{err}\n\n{ATTACH_USAGE}"))?;
+
+    // Preloading downloads/loads weights and `--replace` may drain active leases,
+    // so neither should abort after the short 30s metadata timeout.
+    let timeout = if parsed.preload || parsed.replace {
+        None
+    } else {
+        Some(server::control::DEFAULT_CONTROL_TIMEOUT)
+    };
+    let client = server::control::ControlClient::new(parsed.control_socket).with_timeout(timeout);
+    let resp = client.attach(&server::control::AttachRequest {
+        served_model_name: parsed.served_model_name,
+        arguments: parsed.model_arguments,
+        preload: parsed.preload,
+        replace: parsed.replace,
+    })?;
+
+    let verb = if resp.replaced {
+        "replaced"
+    } else {
+        "attached"
+    };
+    let ctx_suffix = resp
+        .model
+        .context
+        .map(|c| format!(", context={c}"))
+        .unwrap_or_default();
+    println!(
+        "genie: {verb} model '{}' (state={}{ctx_suffix}, source={})",
+        resp.model.served_model_name, resp.model.state, resp.model.source
+    );
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedDetachCli {
+    served_model_name: Option<String>,
+    all: bool,
+    control_socket: PathBuf,
+}
+
+fn parse_detach_cli(
+    arguments: &[String],
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<ParsedDetachCli, String> {
+    let mut name: Option<String> = None;
+    let mut all = false;
+    let mut control_socket: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < arguments.len() {
+        match arguments[i].as_str() {
+            "--all" => {
+                all = true;
+                i += 1;
+            }
+            "--served-model-name" => {
+                let raw = arguments
+                    .get(i + 1)
+                    .ok_or_else(|| "--served-model-name needs a value".to_string())?;
+                name = Some(raw.clone());
+                i += 2;
+            }
+            "--control-socket" => {
+                control_socket = Some(parse_control_socket_arg(arguments, i)?);
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option '{other}'"));
+            }
+            positional => {
+                if name.is_some() {
+                    return Err(format!("unexpected extra argument '{positional}'"));
+                }
+                name = Some(positional.to_string());
+                i += 1;
+            }
+        }
+    }
+    let served_model_name = name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if all && served_model_name.is_some() {
+        return Err("--all cannot be combined with a specific model name".to_string());
+    }
+    if !all && served_model_name.is_none() {
+        return Err("either --served-model-name <name> or --all is required".to_string());
+    }
+    let socket = resolve_control_socket_with(control_socket, &env);
+    Ok(ParsedDetachCli {
+        served_model_name,
+        all,
+        control_socket: socket,
+    })
+}
+
+fn print_detach_response(resp: &server::control::DetachResponse) {
+    let detail = if resp.was_loaded {
+        "unloaded from Metal memory"
+    } else {
+        "was sleeping"
+    };
+    println!(
+        "genie: detached model '{}' ({detail})",
+        resp.served_model_name
+    );
+}
+
+fn detach_command(arguments: &[String]) -> Result<(), String> {
+    if arguments.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{DETACH_USAGE}");
+        return Ok(());
+    }
+    let parsed = parse_detach_cli(arguments, env_lookup)
+        .map_err(|err| format!("{err}\n\n{DETACH_USAGE}"))?;
+    // Detach may wait for an in-flight download/load or active generation to drain.
+    let client = server::control::ControlClient::new(parsed.control_socket).with_timeout(None);
+    if parsed.all {
+        let status = client.status()?;
+        if status.models.is_empty() {
+            println!("genie: no models attached");
+            return Ok(());
+        }
+        let mut detached_count = 0usize;
+        let mut unloaded_count = 0usize;
+        let mut errors = Vec::new();
+        for model in status.models {
+            match client.detach(&server::control::DetachRequest {
+                served_model_name: model.served_model_name.clone(),
+            }) {
+                Ok(resp) => {
+                    detached_count += 1;
+                    if resp.was_loaded {
+                        unloaded_count += 1;
+                    }
+                    print_detach_response(&resp);
+                }
+                Err(err) if err.contains("is not attached") => {
+                    // Already detached concurrently; continue detaching the rest.
+                }
+                Err(err) => {
+                    errors.push(format!("{}: {err}", model.served_model_name));
+                }
+            }
+        }
+        println!(
+            "genie: detached {detached_count} model{} ({unloaded_count} unloaded from Metal memory)",
+            if detached_count == 1 { "" } else { "s" }
+        );
+        if !errors.is_empty() {
+            return Err(format!(
+                "failed to detach some models: {}",
+                errors.join("; ")
+            ));
+        }
+        return Ok(());
+    }
+    let resp = client.detach(&server::control::DetachRequest {
+        served_model_name: parsed
+            .served_model_name
+            .expect("single detach requires model name"),
+    })?;
+    print_detach_response(&resp);
     Ok(())
 }
 
@@ -4264,16 +4798,298 @@ fn ps_command(arguments: &[String]) -> Result<(), String> {
     status::run_status(&options)
 }
 
-fn list_command(arguments: &[String]) -> Result<(), String> {
-    if arguments.iter().any(|a| a == "--help" || a == "-h") {
-        print!("{LIST_USAGE}");
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedModelRmCli {
+    names: Vec<String>,
+    all: bool,
+    yes: bool,
+    explicit_control_socket: Option<PathBuf>,
+}
+
+fn parse_model_rm_cli(arguments: &[String]) -> Result<ParsedModelRmCli, String> {
+    let mut names = Vec::new();
+    let mut all = false;
+    let mut yes = false;
+    let mut explicit_control_socket: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < arguments.len() {
+        match arguments[i].as_str() {
+            "--all" => {
+                all = true;
+                i += 1;
+            }
+            "-y" | "--yes" => {
+                yes = true;
+                i += 1;
+            }
+            "--control-socket" => {
+                explicit_control_socket = Some(parse_control_socket_arg(arguments, i)?);
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option '{other}'"));
+            }
+            positional => {
+                let trimmed = positional.trim();
+                if trimmed.is_empty() {
+                    return Err("model name must not be empty".to_string());
+                }
+                if !names.iter().any(|n| n == trimmed) {
+                    names.push(trimmed.to_string());
+                }
+                i += 1;
+            }
+        }
+    }
+    if all && !names.is_empty() {
+        return Err("--all cannot be combined with specific model names".to_string());
+    }
+    if !all && names.is_empty() {
+        return Err("either at least one model name or --all is required".to_string());
+    }
+    Ok(ParsedModelRmCli {
+        names,
+        all,
+        yes,
+        explicit_control_socket,
+    })
+}
+
+fn source_matches_local_target(
+    source: &str,
+    target: &models::LocalModelEntry,
+    hf_hub: Option<&Path>,
+) -> bool {
+    let hf_prefix = format!("hf:{}", target.name);
+    if source == hf_prefix
+        || source.starts_with(&format!("{hf_prefix}/"))
+        || source.starts_with(&format!("{hf_prefix}@"))
+    {
+        return true;
+    }
+    if source.starts_with("hf:") {
+        return false;
+    }
+    let delete_root = match target.source {
+        models::ModelCacheSource::HfCache => hf_hub
+            .map(|hub| hub.join(format!("models--{}", target.name.replace('/', "--"))))
+            .unwrap_or_else(|| target.path.clone()),
+        models::ModelCacheSource::GenieCache => target.path.clone(),
+    };
+    let canon_root = std::fs::canonicalize(&delete_root).unwrap_or(delete_root);
+    let source_path = Path::new(source);
+    let canon_source =
+        std::fs::canonicalize(source_path).unwrap_or_else(|_| source_path.to_path_buf());
+    canon_source == canon_root || canon_source.starts_with(&canon_root)
+}
+
+fn persisted_spec_references_target(
+    spec: &registry::PersistedModelSpec,
+    target: &models::LocalModelEntry,
+    hf_hub: Option<&Path>,
+) -> bool {
+    let mut i = 0usize;
+    while i < spec.arguments.len() {
+        match spec.arguments[i].as_str() {
+            "--model-hf" | "--speculative-hf" => {
+                if let Some(val) = spec.arguments.get(i + 1) {
+                    if source_matches_local_target(&format!("hf:{val}"), target, hf_hub) {
+                        return true;
+                    }
+                }
+                i += 2;
+            }
+            "--model" | "--speculative" | "--draft-model" => {
+                if let Some(val) = spec.arguments.get(i + 1) {
+                    if source_matches_local_target(val, target, hf_hub) {
+                        return true;
+                    }
+                }
+                i += 2;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
+fn model_command(arguments: &[String]) -> Result<(), String> {
+    let Some(sub) = arguments.first() else {
+        print!("{MODEL_USAGE}");
+        return Ok(());
+    };
+    if sub == "--help" || sub == "-h" {
+        print!("{MODEL_USAGE}");
         return Ok(());
     }
-    if let Some(extra) = arguments.first() {
-        return Err(format!("unknown option '{extra}'\n\n{LIST_USAGE}"));
+    let rest = &arguments[1..];
+    match sub.as_str() {
+        "ls" | "list" => {
+            if rest.iter().any(|a| a == "--help" || a == "-h") {
+                print!("{MODEL_LS_USAGE}");
+                return Ok(());
+            }
+            if let Some(extra) = rest.first() {
+                return Err(format!("unknown option '{extra}'\n\n{MODEL_LS_USAGE}"));
+            }
+            println!("{}", models::run_list());
+            Ok(())
+        }
+        "rm" | "remove" => {
+            if rest.iter().any(|a| a == "--help" || a == "-h") {
+                print!("{MODEL_RM_USAGE}");
+                return Ok(());
+            }
+            let parsed =
+                parse_model_rm_cli(rest).map_err(|err| format!("{err}\n\n{MODEL_RM_USAGE}"))?;
+
+            let hf_hub = hub::resolve_hf_hub_cache_dir();
+            let genie_models = models::resolve_genie_cache_root().map(|root| root.join("models"));
+            let discovered =
+                models::list_local_models_in(hf_hub.as_deref(), genie_models.as_deref());
+
+            // Resolve every requested model up front before modifying disk.
+            // Collect all matching entries if a name exists in both HF and Genie caches.
+            let targets: Vec<&models::LocalModelEntry> = if parsed.all {
+                if discovered.is_empty() {
+                    println!("genie: no local models to remove");
+                    return Ok(());
+                }
+                discovered.iter().collect()
+            } else {
+                let mut selected = Vec::with_capacity(parsed.names.len());
+                for name in &parsed.names {
+                    let matches: Vec<&models::LocalModelEntry> =
+                        discovered.iter().filter(|e| e.name == *name).collect();
+                    if matches.is_empty() {
+                        return Err(format!(
+                            "local model '{name}' not found (run `genie model ls` to view cached models)"
+                        ));
+                    }
+                    selected.extend(matches);
+                }
+                selected
+            };
+
+            // Fail-closed guard against removing any model or drafter currently
+            // attached to a live Genie service or persisted in attached-models.json.
+            let (discovered_sock, has_live_service, plist_registry) =
+                status::discover_active_control_socket(parsed.explicit_control_socket.as_deref());
+            let must_probe = parsed.explicit_control_socket.is_some()
+                || has_live_service
+                || discovered_sock.exists();
+            if must_probe {
+                match server::control::ControlClient::new(discovered_sock.clone())
+                    .with_timeout(Some(Duration::from_secs(3)))
+                    .status()
+                {
+                    Ok(ctrl) => {
+                        for target in &targets {
+                            if let Some(attached) = ctrl.models.iter().find(|m| {
+                                source_matches_local_target(&m.source, target, hf_hub.as_deref())
+                            }) {
+                                return Err(format!(
+                                    "model '{}' is currently attached as '{}' (state={}); run `genie detach --served-model-name {}` first",
+                                    target.name,
+                                    attached.served_model_name,
+                                    attached.state,
+                                    attached.served_model_name,
+                                ));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if parsed.explicit_control_socket.is_some() || has_live_service {
+                            return Err(format!(
+                                "refusing to remove models because Genie control socket '{}' could not be probed ({err}); verify the running service or detach attached models first",
+                                discovered_sock.display()
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let mut registry_paths = vec![registry::default_registry_path()];
+            if let Some(plist_reg) = plist_registry {
+                if !registry_paths.contains(&plist_reg) {
+                    registry_paths.push(plist_reg);
+                }
+            }
+            for reg_path in &registry_paths {
+                if reg_path.is_file() {
+                    let specs = registry::load_persisted_registry(reg_path)?;
+                    for target in &targets {
+                        if let Some(spec) = specs.iter().find(|s| {
+                            persisted_spec_references_target(s, target, hf_hub.as_deref())
+                        }) {
+                            return Err(format!(
+                                "model '{}' is referenced by attached spec '{}' in '{}'; run `genie detach --served-model-name {}` first",
+                                target.name,
+                                spec.served_model_name,
+                                reg_path.display(),
+                                spec.served_model_name,
+                            ));
+                        }
+                    }
+                }
+            }
+
+            if !parsed.yes {
+                use std::io::IsTerminal;
+                if !std::io::stdin().is_terminal() {
+                    return Err(
+                        "refusing to remove models without interactive confirmation (pass -y/--yes in non-interactive mode)"
+                            .to_string(),
+                    );
+                }
+                let stdin = std::io::stdin();
+                let mut reader = stdin.lock();
+                let mut stderr = std::io::stderr().lock();
+                let confirmed = models::confirm_model_removal(&targets, &mut reader, &mut stderr)?;
+                if !confirmed {
+                    println!("genie: canceled");
+                    return Ok(());
+                }
+            }
+
+            let report = models::remove_local_models_in(
+                hf_hub.as_deref(),
+                genie_models.as_deref(),
+                &targets,
+            )?;
+            for target in &targets {
+                println!(
+                    "genie: removed model '{}' ({})",
+                    target.name,
+                    hub::format_bytes(target.size_bytes)
+                );
+            }
+            if report.removed_orphan_blobs > 0 {
+                println!(
+                    "genie: pruned {} unreferenced shared blob{} (total reclaimed: {})",
+                    report.removed_orphan_blobs,
+                    if report.removed_orphan_blobs == 1 {
+                        ""
+                    } else {
+                        "s"
+                    },
+                    hub::format_bytes(report.reclaimed_bytes)
+                );
+            } else if targets.len() > 1 {
+                println!(
+                    "genie: removed {} models (total reclaimed: {})",
+                    report.removed_models,
+                    hub::format_bytes(report.reclaimed_bytes)
+                );
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown `genie model` subcommand '{other}'\n\n{MODEL_USAGE}"
+        )),
     }
-    println!("{}", models::run_list());
-    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -4316,15 +5132,26 @@ fn purge_command(arguments: &[String]) -> Result<(), String> {
     }
     let options = parse_purge_args(arguments).map_err(|err| format!("{err}\n\n{PURGE_USAGE}"))?;
 
-    // Capture any custom cold-tier directory from the LaunchAgent plist before stopping it.
+    // Capture any custom cold-tier directory, control socket, and registry from
+    // the LaunchAgent plist before stopping and removing the plist.
     let paths = launchd::LaunchdPaths::current_user(launchd::DEFAULT_LAUNCHD_LABEL)?;
-    let plist_cold_dir = paths
+    let plist_summary = paths
         .plist_path
         .is_file()
         .then(|| std::fs::read_to_string(&paths.plist_path).ok())
         .flatten()
-        .map(|xml| launchd::parse_plist_summary(&xml))
-        .and_then(|summary| status::extract_cold_cache_settings(&summary).0);
+        .map(|xml| launchd::parse_plist_summary(&xml));
+    let plist_cold_dir = plist_summary
+        .as_ref()
+        .and_then(|summary| status::extract_cold_cache_settings(summary).0);
+    let plist_control_socket = plist_summary.as_ref().and_then(|summary| {
+        status::extract_plist_flag_value(summary, "--control-socket", registry::CONTROL_SOCKET_ENV)
+            .map(PathBuf::from)
+    });
+    let plist_registry_path = plist_summary.as_ref().and_then(|summary| {
+        status::extract_plist_flag_value(summary, "--registry", registry::MODEL_REGISTRY_ENV)
+            .map(PathBuf::from)
+    });
 
     let stop_outcome = launchd::stop_service(
         &launchd::SystemLaunchctl,
@@ -4382,7 +5209,30 @@ fn purge_command(arguments: &[String]) -> Result<(), String> {
         println!("genie: prefix cache is already empty");
     }
 
+    let mut control_socks = vec![registry::default_control_socket_path()];
+    if let Some(sock) = plist_control_socket {
+        if !control_socks.contains(&sock) {
+            control_socks.push(sock);
+        }
+    }
+    for control_sock in &control_socks {
+        if control_sock.exists() {
+            let _ = std::fs::remove_file(control_sock);
+        }
+    }
+
     if options.models {
+        let mut reg_paths = vec![registry::default_registry_path()];
+        if let Some(reg) = plist_registry_path {
+            if !reg_paths.contains(&reg) {
+                reg_paths.push(reg);
+            }
+        }
+        for reg_path in &reg_paths {
+            if reg_path.is_file() {
+                let _ = std::fs::remove_file(reg_path);
+            }
+        }
         let model_report = models::purge_cached_models()?;
         if model_report.removed_models > 0 || model_report.removed_orphan_blobs > 0 {
             println!(
@@ -4421,86 +5271,334 @@ fn purge_command(arguments: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-async fn serve_async(mut options: ServeOptions) -> Result<(), String> {
-    // Reject speculative and residency flag conflicts before downloading weights.
-    options.speculative.validate_before_download(false)?;
-    let expert_residency = resolve_expert_residency_policy(
-        options.disable_expert_streaming,
-        env_lookup(EXPERT_CACHE_BYTES_ENV).as_deref(),
-    )?;
+fn detect_model_output_format(directory: &Path) -> server::parsers::OutputFormat {
+    if engine::is_hy4_flash_directory(directory) {
+        server::parsers::OutputFormat::Hy4Opensource
+    } else if engine::is_minicpm5_directory(directory) {
+        server::parsers::OutputFormat::MiniCpm5Xml
+    } else if engine::is_qwen4_directory(directory) {
+        server::parsers::OutputFormat::Qwen4
+    } else {
+        server::parsers::OutputFormat::QwenXml
+    }
+}
 
-    let (downloaded_model, downloaded_drafter) = hub::download_hf_specs_async(
-        options.model.hf_spec(),
-        options.speculative.drafter_hf.as_ref(),
-    )
-    .await
-    .map_err(|err| err.to_string())?;
-    let model_dir = match (&options.model, downloaded_model) {
-        (ModelSource::LocalDir(path), _) => path.clone(),
-        (ModelSource::HfRepo(_), Some(path)) => path,
-        (ModelSource::HfRepo(_), None) => unreachable!("HF model spec must resolve to a path"),
-    };
-    let model_id = options.served_model_name.clone();
-    if let Some(drafter_path) = downloaded_drafter {
-        options.speculative.drafter = Some(drafter_path);
-        options.speculative.drafter_hf = None;
+fn format_model_source_label(source: &ModelSource) -> String {
+    match source {
+        ModelSource::LocalDir(path) => path.display().to_string(),
+        ModelSource::HfRepo(spec) => format!("hf:{spec}"),
+    }
+}
+
+fn read_local_config_context_hint(directory: &Path) -> Option<usize> {
+    let raw = std::fs::read_to_string(directory.join("config.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let max_pos = value
+        .get("max_position_embeddings")
+        .and_then(serde_json::Value::as_u64)
+        .or_else(|| {
+            value
+                .get("text_config")
+                .and_then(|tc| {
+                    tc.get("max_position_embeddings")
+                        .or_else(|| tc.get("model_max_length"))
+                })
+                .and_then(serde_json::Value::as_u64)
+        })
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|&v| v > 0)?;
+    Some(max_pos.clamp(AUTO_CONTEXT_ALIGN, AUTO_CONTEXT_CAP))
+}
+
+type HfSnapshotCacheKey = (String, Option<String>, Option<String>);
+
+/// Production [`registry::ModelLoader`] backed by Hugging Face downloads and
+/// Metal [`adapter::ResidentEngine`].
+#[derive(Default)]
+struct RealModelLoader {
+    /// Cached resolved local HF snapshot directories keyed by
+    /// `(repo_id, subdir, revision)`. Verified as a non-empty directory on
+    /// disk before reuse so repeated wakes skip redundant `hf-hub` checks
+    /// while deleted caches automatically re-resolve.
+    resolved_hf_snapshots: std::sync::Mutex<std::collections::HashMap<HfSnapshotCacheKey, PathBuf>>,
+}
+
+impl RealModelLoader {
+    fn hf_cache_key(spec: &hub::HfRepoSpec) -> HfSnapshotCacheKey {
+        (
+            spec.repo_id().to_string(),
+            spec.subdir().map(str::to_string),
+            spec.revision().map(str::to_string),
+        )
     }
 
-    let resolved_drafter = options.speculative.resolve_drafter(&model_dir);
-    let drafter_dir = resolved_drafter.as_ref().map(|(path, _)| path.as_path());
-    let lookup_window_tokens = options
-        .speculative
-        .effective_lookup_window(drafter_dir.is_some());
-    let prefix_cache_enabled = !options.prefix_cache.disabled;
-    let (context, recommended_prefix_budget) = resolve_context_and_warn(
-        options.context,
-        &model_dir,
-        drafter_dir,
-        options.kv_format,
-        options.concurrency,
-        prefix_cache_enabled,
-        AutoContextMode::Serve,
-        expert_residency,
-        lookup_window_tokens,
-    )?;
-    let disable_speculative = options.speculative.disabled;
-    let cold_dir_optional = options.prefix_cache.uses_default_cold_dir();
-    let engine = adapter::ResidentEngine::open_with_options(
-        &model_dir,
-        engine::EngineConfig {
+    fn lookup_cached_snapshot(&self, spec: &hub::HfRepoSpec) -> Option<PathBuf> {
+        let key = Self::hf_cache_key(spec);
+        let mut cache = self
+            .resolved_hf_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cached = cache.get(&key)?.clone();
+        let still_valid = cached.is_dir()
+            && std::fs::read_dir(&cached)
+                .ok()
+                .and_then(|mut entries| entries.next())
+                .is_some();
+        if still_valid {
+            Some(cached)
+        } else {
+            cache.remove(&key);
+            None
+        }
+    }
+
+    fn remember_snapshot(&self, spec: &hub::HfRepoSpec, dir: &Path) {
+        let key = Self::hf_cache_key(spec);
+        let mut cache = self
+            .resolved_hf_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.insert(key, dir.to_path_buf());
+    }
+}
+
+impl registry::ModelLoader for RealModelLoader {
+    fn validate(
+        &self,
+        _served_model_name: &str,
+        arguments: &[String],
+    ) -> Result<registry::ValidatedModelSpec, String> {
+        let options = parse_serve_with_env(arguments, isolated_model_env_lookup)?;
+        validate_model_serve_options(&options, &env_lookup, true)?;
+        let model = options.model.as_ref().expect("validated model exists");
+
+        let (output_format, default_context) = match model {
+            ModelSource::LocalDir(dir) => (
+                detect_model_output_format(dir),
+                options
+                    .context
+                    .or_else(|| read_local_config_context_hint(dir))
+                    .or(Some(AUTO_CONTEXT_CAP)),
+            ),
+            ModelSource::HfRepo(_) => (
+                server::parsers::OutputFormat::QwenXml,
+                options.context.or(Some(AUTO_CONTEXT_CAP)),
+            ),
+        };
+        Ok(registry::ValidatedModelSpec {
+            source_label: format_model_source_label(model),
+            default_context,
+            max_concurrency: options.concurrency,
+            output_format,
+            idle_timeout_override: options.idle_timeout_override,
+        })
+    }
+
+    fn prepare(
+        &self,
+        _served_model_name: &str,
+        arguments: &[String],
+    ) -> Result<registry::PreparedModel, String> {
+        let mut options = parse_serve_with_env(arguments, isolated_model_env_lookup)?;
+        let Some(model_source) = options.model.clone() else {
+            return Err("either --model or --model-hf is required".to_string());
+        };
+        options.speculative.validate_before_download(false)?;
+        let expert_residency = resolve_expert_residency_policy(
+            options.disable_expert_streaming,
+            env_lookup(EXPERT_CACHE_BYTES_ENV).as_deref(),
+        )?;
+
+        let cached_model_dir = model_source
+            .hf_spec()
+            .and_then(|spec| self.lookup_cached_snapshot(spec));
+        let cached_drafter_dir = options
+            .speculative
+            .drafter_hf
+            .as_ref()
+            .and_then(|spec| self.lookup_cached_snapshot(spec));
+
+        let model_to_fetch = if cached_model_dir.is_some() {
+            None
+        } else {
+            model_source.hf_spec()
+        };
+        let drafter_to_fetch = if cached_drafter_dir.is_some() {
+            None
+        } else {
+            options.speculative.drafter_hf.as_ref()
+        };
+
+        let (downloaded_model, downloaded_drafter) =
+            if model_to_fetch.is_some() || drafter_to_fetch.is_some() {
+                tokio::runtime::Handle::current()
+                    .block_on(hub::download_hf_specs_async(
+                        model_to_fetch,
+                        drafter_to_fetch,
+                    ))
+                    .map_err(|err| err.to_string())?
+            } else {
+                (None, None)
+            };
+        if let (Some(spec), Some(ref path)) = (model_to_fetch, &downloaded_model) {
+            self.remember_snapshot(spec, path);
+        }
+        if let (Some(spec), Some(ref path)) = (drafter_to_fetch, &downloaded_drafter) {
+            self.remember_snapshot(spec, path);
+        }
+
+        let resolved_hf_model = cached_model_dir.or(downloaded_model);
+        let resolved_hf_drafter = cached_drafter_dir.or(downloaded_drafter);
+
+        let model_dir = match (&model_source, resolved_hf_model) {
+            (ModelSource::LocalDir(path), _) => path.clone(),
+            (ModelSource::HfRepo(_), Some(path)) => path,
+            (ModelSource::HfRepo(_), None) => unreachable!("HF model spec must resolve to a path"),
+        };
+        if let Some(drafter_path) = resolved_hf_drafter {
+            options.speculative.drafter = Some(drafter_path);
+            options.speculative.drafter_hf = None;
+        }
+
+        let resolved_drafter = options.speculative.resolve_drafter(&model_dir);
+        let drafter_dir = resolved_drafter.as_ref().map(|(path, _)| path.as_path());
+        let lookup_window_tokens = options
+            .speculative
+            .effective_lookup_window(drafter_dir.is_some());
+        let prefix_cache_enabled = !options.prefix_cache.disabled;
+        let (context, recommended_prefix_budget, estimated_uma_bytes) = resolve_context_and_uma(
+            options.context,
+            &model_dir,
+            drafter_dir,
+            options.kv_format,
+            options.concurrency,
+            prefix_cache_enabled,
+            AutoContextMode::Serve,
+            expert_residency,
+            lookup_window_tokens,
+        )?;
+        let output_format = detect_model_output_format(&model_dir);
+        let max_concurrency = options.concurrency;
+
+        let disable_speculative = options.speculative.disabled;
+        let cold_dir_optional = options.prefix_cache.uses_default_cold_dir();
+        let prefix_cache_config = options.prefix_cache.into_config_for_concurrency(
+            context,
+            recommended_prefix_budget,
+            options.concurrency,
+        )?;
+        let speculative_config = options.speculative.into_config_for_model(&model_dir)?;
+        let engine_config = engine::EngineConfig {
             context,
             queue_capacity: serve_queue_capacity(options.concurrency),
             max_concurrency: options.concurrency,
             ignore_model_generation_config: options.ignore_model_generation_config,
             overrides: options.overrides,
-            prefix_cache: options.prefix_cache.into_config_for_concurrency(
-                context,
-                recommended_prefix_budget,
-                options.concurrency,
-            )?,
-            speculative: options.speculative.into_config_for_model(&model_dir)?,
+            prefix_cache: prefix_cache_config,
+            speculative: speculative_config,
             disable_ane_accelerate: options.disable_ane_accelerate,
             kv_format: options.kv_format,
             activation_format: options.activation_format,
             kv_pool_bytes: options.kv_pool_bytes,
             gpu_keepalive: options.gpu_keepalive,
-        },
-        engine::DecodeMlp::default(),
-        engine::EngineOpenOptions::default()
+        };
+        let open_options = engine::EngineOpenOptions::default()
             .with_cached_state_format(options.cached_state_format)
             .with_disable_speculative(disable_speculative)
             .with_expert_residency(expert_residency)
             .with_cold_dir_optional(cold_dir_optional)
             .with_disable_async_schedule(options.disable_async_schedule)
-            .with_mask_eos_on_ignore_eos(options.mask_eos_on_ignore_eos),
-    )?;
-    let limits = server::Limits {
-        context,
-        // Report the configured active concurrency bound so `/v1/models`
-        // reflects `--concurrency`.
-        max_concurrency: options.concurrency,
-        ..server::Limits::default()
+            .with_mask_eos_on_ignore_eos(options.mask_eos_on_ignore_eos);
+
+        Ok(registry::PreparedModel {
+            estimated_uma_bytes,
+            context,
+            max_concurrency,
+            output_format,
+            opener: Box::new(move || {
+                let resident = adapter::ResidentEngine::open_with_options(
+                    &model_dir,
+                    engine_config,
+                    engine::DecodeMlp::default(),
+                    open_options,
+                )?;
+                let resident = Arc::new(resident);
+                let shutdown_handle = Arc::clone(&resident);
+                Ok(registry::LoadedModelHandle {
+                    engine: resident,
+                    shutdown: Box::new(move || shutdown_handle.shutdown()),
+                    context,
+                    max_concurrency,
+                    output_format,
+                    estimated_uma_bytes,
+                })
+            }),
+        })
+    }
+}
+
+fn host_uma_budget_bytes() -> (Option<u64>, Option<u64>) {
+    let total = metal::os::total_memory_bytes().filter(|&b| b > 0);
+    let working_set = metal::nn::Device::open(&[])
+        .ok()
+        .map(|device| device.recommended_max_working_set_bytes())
+        .filter(|&b| b > 0);
+    let budget = match (total, working_set) {
+        (Some(t), Some(w)) => Some(w.min(((u128::from(t) * 3) / 4) as u64)),
+        (Some(t), None) => Some(((u128::from(t) * 3) / 4) as u64),
+        (None, Some(w)) => Some(w),
+        (None, None) => None,
     };
+    (total, budget)
+}
+
+async fn serve_async(options: ServeOptions, startup_model_args: Vec<String>) -> Result<(), String> {
+    let (uma_total_bytes, uma_budget_bytes) = host_uma_budget_bytes();
+    let endpoint = format!("http://{}:{}", options.host, options.port);
+    let manager = registry::ModelManager::new(
+        Arc::new(RealModelLoader::default()),
+        registry::ModelManagerConfig {
+            endpoint: endpoint.clone(),
+            registry_path: Some(options.registry_path.clone()),
+            uma_total_bytes,
+            uma_budget_bytes,
+            max_loaded_models: options.max_loaded_models,
+            default_idle_timeout: options.idle_timeout,
+            max_epoch_duration: registry::DEFAULT_MAX_EPOCH_WINDOW,
+            idle_switch_grace: registry::DEFAULT_IDLE_SWITCH_GRACE,
+        },
+    )?;
+    let shared_manager = Arc::new(registry::SharedModelManager(Arc::clone(&manager)));
+
+    // Bind the local UDS control socket up front so another running Genie instance
+    // fails fast before any heavy weight download or Metal load runs.
+    let bound_control = server::control::bind_control_socket(
+        &options.control_socket,
+        Arc::clone(&shared_manager) as Arc<dyn server::control::ControlHandler>,
+    )?;
+
+    // Backward-compatible single-model boot: if `--model` or `--model-hf` was
+    // supplied on the CLI/env, attach (replacing any prior entry of the same name)
+    // and preload it immediately so startup behavior is unchanged.
+    if options.model.is_some() {
+        let model_id = options.served_model_name.clone();
+        let mgr_preload = Arc::clone(&manager);
+        let attach_result = tokio::task::spawn_blocking(move || {
+            mgr_preload.attach_model(server::control::AttachRequest {
+                served_model_name: model_id,
+                arguments: startup_model_args,
+                preload: true,
+                replace: true,
+            })
+        })
+        .await
+        .map_err(|err| format!("startup model preload task failed: {err}"))?;
+        if let Err(err) = attach_result {
+            let _ = std::fs::remove_file(bound_control.path());
+            return Err(err.message);
+        }
+    }
+
     let token = CancellationToken::new();
     let shutdown_token = token.clone();
     tokio::spawn(async move {
@@ -4519,30 +5617,64 @@ async fn serve_async(mut options: ServeOptions) -> Result<(), String> {
         }
         shutdown_token.cancel();
     });
+
+    let control_token = token.clone();
+    let control_task = tokio::spawn(async move {
+        server::control::serve_control_socket(bound_control, control_token).await;
+    });
+
+    let reaper_manager = Arc::clone(&manager);
+    let reaper_token = token.clone();
+    let reaper_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = reaper_token.cancelled() => break,
+                _ = interval.tick() => {
+                    let mgr = Arc::clone(&reaper_manager);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        mgr.reap_idle_secondary_models(std::time::Instant::now());
+                    })
+                    .await;
+                }
+            }
+        }
+    });
+
     if options.log_level.allows(oslog::LogLevel::Info) {
+        let status = server::control::ControlHandler::status(shared_manager.as_ref());
+        let loaded_count = status.models.iter().filter(|m| m.state == "loaded").count();
         eprintln!(
-            "genie: serving model '{model_id}' on {}:{} (log_level={})",
+            "genie: serving on {}:{} ({} attached, {} loaded, control={}, log_level={})",
             options.host,
             options.port,
+            status.models.len(),
+            loaded_count,
+            options.control_socket.display(),
             options.log_level.as_str()
         );
     }
-    let engine = Arc::new(engine);
-    let engine_handle = Arc::clone(&engine);
-    finish_serve_and_shutdown(
-        server::serve::serve(
-            engine,
-            &server::serve::ServeConfig {
+
+    let shutdown_manager = Arc::clone(&manager);
+    let serve_result = finish_serve_and_shutdown(
+        server::serve::serve_router(
+            shared_manager as Arc<dyn server::engine::ModelRouter>,
+            &server::serve::RouterServeConfig {
                 host: options.host,
                 port: options.port,
-                model_id,
-                limits,
+                max_body_bytes: server::Limits::default().max_body_bytes,
             },
-            token,
+            token.clone(),
         ),
-        move || engine_handle.shutdown(),
+        move || shutdown_manager.shutdown_all(),
     )
-    .await
+    .await;
+
+    token.cancel();
+    let _ = control_task.await;
+    let _ = reaper_task.await;
+    serve_result
 }
 
 /// Await the HTTP server future and always run `shutdown_fn` on a blocking
@@ -4574,6 +5706,10 @@ fn parse_serve_with_env(
     let mut served_model_name = DEFAULT_SERVED_MODEL_NAME.to_string();
     let mut host = "0.0.0.0".to_string();
     let mut port = 8000u16;
+    let mut control_socket: Option<PathBuf> = None;
+    let mut registry_path: Option<PathBuf> = None;
+    let mut idle_timeout_override: Option<Option<Duration>> = None;
+    let mut max_loaded_models = registry::MaxLoadedModels::default();
     let mut context: Option<usize> = None;
     let mut kv_format = KvFormat::Bf16;
     let mut activation_format = engine::ActivationFormat::default();
@@ -4701,6 +5837,32 @@ fn parse_serve_with_env(
                     .map_err(|_| "--port needs a number".to_string())?;
                 index += 2;
             }
+            "--control-socket" => {
+                let raw = value()?;
+                if raw.trim().is_empty() {
+                    return Err("--control-socket must not be empty".to_string());
+                }
+                control_socket = Some(PathBuf::from(raw));
+                index += 2;
+            }
+            "--registry" => {
+                let raw = value()?;
+                if raw.trim().is_empty() {
+                    return Err("--registry must not be empty".to_string());
+                }
+                registry_path = Some(PathBuf::from(raw));
+                index += 2;
+            }
+            "--idle-timeout" => {
+                let raw = value()?;
+                idle_timeout_override = Some(registry::parse_idle_timeout(&raw)?);
+                index += 2;
+            }
+            "--max-loaded-models" => {
+                let raw = value()?;
+                max_loaded_models = registry::parse_max_loaded_models(&raw)?;
+                index += 2;
+            }
             "--log-level" => {
                 log_level = oslog::LogLevel::parse(&value()?)?;
                 index += 2;
@@ -4800,9 +5962,13 @@ fn parse_serve_with_env(
         }
     }
 
-    let model = model_sources
-        .resolve("--model", "--model-hf", "GENIE_MODEL", "GENIE_MODEL_HF")?
-        .ok_or_else(|| format!("either --model or --model-hf is required\n\n{SERVE_USAGE}"))?;
+    let model = model_sources.resolve("--model", "--model-hf", "GENIE_MODEL", "GENIE_MODEL_HF")?;
+    let cache_root = models::resolve_genie_cache_root_with(&env)
+        .unwrap_or_else(|| PathBuf::from(".cache/genie"));
+    let control_socket = control_socket.unwrap_or_else(|| cache_root.join("control.sock"));
+    let registry_path = registry_path.unwrap_or_else(|| cache_root.join("attached-models.json"));
+    let idle_timeout =
+        idle_timeout_override.unwrap_or(Some(registry::DEFAULT_SECONDARY_IDLE_TIMEOUT));
     match speculative_sources.resolve(
         "--speculative",
         "--speculative-hf",
@@ -4842,6 +6008,11 @@ fn parse_serve_with_env(
         served_model_name,
         host,
         port,
+        control_socket,
+        registry_path,
+        idle_timeout,
+        idle_timeout_override,
+        max_loaded_models,
         context,
         kv_format,
         activation_format,
@@ -6155,7 +7326,7 @@ mod tests {
                 .is_err()
         );
 
-        // Cold tier defaults to 4 GiB quota when cold-dir is set without explicit quota.
+        // Cold tier defaults to 8 GiB quota when cold-dir is set without explicit quota.
         let cold_default = parse_serve(&arguments(&[
             "--model",
             "m",
@@ -6171,9 +7342,9 @@ mod tests {
             cold_default.cold_dir,
             Some(PathBuf::from("/tmp/genie-cold"))
         );
-        assert_eq!(cold_default.cold_disk_quota, Some(4 * 1024 * 1024 * 1024));
+        assert_eq!(cold_default.cold_disk_quota, Some(8 * 1024 * 1024 * 1024));
 
-        // Explicit disk quota overrides the 4 GiB default.
+        // Explicit disk quota overrides the 8 GiB default.
         let cold_custom = parse_serve(&arguments(&[
             "--model",
             "m",
@@ -6278,7 +7449,7 @@ mod tests {
         );
         assert_eq!(
             serve_default_cfg.cold_disk_quota,
-            Some(4 * 1024 * 1024 * 1024)
+            Some(8 * 1024 * 1024 * 1024)
         );
 
         let serve_quota_only = parse_serve_with_env(
@@ -6588,7 +7759,7 @@ mod tests {
         let from_env = parse_serve_with_env(&[], lookup).expect("serve from env parses");
         assert_eq!(
             from_env.model,
-            ModelSource::LocalDir(PathBuf::from("/env/model"))
+            Some(ModelSource::LocalDir(PathBuf::from("/env/model")))
         );
         assert_eq!(from_env.host, "0.0.0.0");
         assert_eq!(from_env.port, 9090);
@@ -7872,9 +9043,9 @@ mod tests {
         .expect("serve --model-hf and --speculative-hf parse");
         assert_eq!(
             serve_hf.model,
-            ModelSource::HfRepo(
+            Some(ModelSource::HfRepo(
                 hub::parse_hf_repo_spec("gpustack/Qwen3.8-27B-Genie/q5-dynamic@main").unwrap()
-            )
+            ))
         );
         assert_eq!(
             serve_hf.speculative.drafter_hf,
@@ -7910,13 +9081,10 @@ mod tests {
             "got {legacy_err:?}"
         );
 
-        // Missing both --model and --model-hf names both options.
-        let missing_serve =
-            parse_serve(&arguments(&[])).expect_err("missing model in serve must fail");
-        assert!(
-            missing_serve.contains("--model") && missing_serve.contains("--model-hf"),
-            "missing serve error must name both flags: {missing_serve}"
-        );
+        // Empty-boot `serve` succeeds with `model == None`; `generate` still requires one.
+        let empty_serve =
+            parse_serve(&arguments(&[])).expect("empty-boot serve without model must succeed");
+        assert!(empty_serve.model.is_none());
         let missing_gen = parse(&arguments(&["--prompt", "hi"]))
             .expect_err("missing model in generate must fail");
         assert!(
@@ -8021,7 +9189,9 @@ mod tests {
             parse_serve_with_env(&[], hf_env).expect("serve reads GENIE_MODEL_HF + SPECULATIVE_HF");
         assert_eq!(
             serve_from_env.model,
-            ModelSource::HfRepo(hub::parse_hf_repo_spec("owner/model/q5-dynamic").unwrap())
+            Some(ModelSource::HfRepo(
+                hub::parse_hf_repo_spec("owner/model/q5-dynamic").unwrap()
+            ))
         );
         assert_eq!(
             serve_from_env.speculative.drafter_hf,
@@ -8046,7 +9216,7 @@ mod tests {
         .expect("CLI local flags override HF env vars");
         assert_eq!(
             cli_local_overrides.model,
-            ModelSource::LocalDir(PathBuf::from("/cli/local"))
+            Some(ModelSource::LocalDir(PathBuf::from("/cli/local")))
         );
         assert_eq!(
             cli_local_overrides.speculative.drafter,
@@ -8673,7 +9843,11 @@ mod tests {
             STOP_USAGE,
             PS_USAGE,
             LOGS_USAGE,
-            LIST_USAGE,
+            MODEL_USAGE,
+            MODEL_LS_USAGE,
+            MODEL_RM_USAGE,
+            ATTACH_USAGE,
+            DETACH_USAGE,
             PURGE_USAGE,
         ]
         .join("\n")
@@ -8682,7 +9856,8 @@ mod tests {
     #[test]
     fn top_level_help_lists_only_subcommands_and_subcommand_help_is_scoped() {
         for sub in [
-            "generate", "serve", "start", "stop", "ps", "logs", "list", "purge",
+            "generate", "serve", "start", "attach", "detach", "stop", "ps", "logs", "model",
+            "purge",
         ] {
             assert!(
                 TOP_LEVEL_USAGE.contains(sub),
@@ -8694,7 +9869,8 @@ mod tests {
             );
         }
         assert_eq!(subcommand_usage("status"), None);
-        assert_eq!(subcommand_usage("ls"), Some(LIST_USAGE));
+        assert_eq!(subcommand_usage("list"), None);
+        assert_eq!(subcommand_usage("ls"), None);
         assert!(
             !TOP_LEVEL_USAGE.contains("--prefix-cache-hot-bytes"),
             "TOP_LEVEL_USAGE must stay compact and omit subcommand flags"
@@ -8705,7 +9881,28 @@ mod tests {
         );
         assert!(PS_USAGE.contains("--watch"));
         assert!(PURGE_USAGE.contains("--models"));
-        assert!(LIST_USAGE.contains("genie list"));
+        assert!(MODEL_USAGE.contains("genie model"));
+        assert!(MODEL_LS_USAGE.contains("genie model ls"));
+        assert!(MODEL_RM_USAGE.contains("genie model rm"));
+
+        // `genie model rm` argument validation.
+        let rm_ok = parse_model_rm_cli(&arguments(&["owner/model-a", "-y"])).unwrap();
+        assert_eq!(rm_ok.names, vec!["owner/model-a"]);
+        assert!(!rm_ok.all);
+        assert!(rm_ok.yes);
+        let rm_all = parse_model_rm_cli(&arguments(&["--all"])).unwrap();
+        assert!(rm_all.all);
+        assert!(rm_all.names.is_empty());
+        assert!(!rm_all.yes);
+        assert!(parse_model_rm_cli(&arguments(&["--all", "owner/model-a"])).is_err());
+        assert!(parse_model_rm_cli(&arguments(&["--all", ""])).is_err());
+        assert!(parse_model_rm_cli(&arguments(&["--control-socket", "  ", "--all"])).is_err());
+        assert!(parse_model_rm_cli(&[]).is_err());
+        assert!(parse_model_rm_cli(&arguments(&["--bogus"])).is_err());
+        assert!(parse_model_rm_cli(&arguments(&["--force", "owner/model-a"])).is_err());
+        assert!(run(&["model".to_string(), "--help".to_string()]).is_ok());
+        assert!(run(&["model".to_string(), "ls".to_string(), "--help".to_string()]).is_ok());
+        assert!(run(&["model".to_string(), "rm".to_string(), "--help".to_string()]).is_ok());
     }
 
     #[test]
@@ -8790,7 +9987,9 @@ mod tests {
         assert_eq!(ok.port, 9000);
         assert_eq!(ok.concurrency, 4);
 
-        assert!(validate_start_arguments(&[], |_| None).is_err());
+        // Empty boot (`genie start` / `genie serve` with no `--model`/`--model-hf`) succeeds.
+        let empty = validate_start_arguments(&[], |_| None).expect("empty start succeeds");
+        assert!(empty.model.is_none());
         assert!(validate_start_arguments(&["--bogus-flag".to_string()], |_| None).is_err());
         assert!(validate_start_arguments(
             &[
@@ -8801,10 +10000,101 @@ mod tests {
         )
         .is_err());
 
-        // `stop` and `ps` reject unknown options and accept `--help`.
+        // `attach` and `detach` CLI parsing and validation.
+        let cwd = PathBuf::from("/tmp");
+        let attached = parse_attach_cli(
+            &arguments(&[
+                "--served-model-name",
+                "qwen4",
+                "--model-hf",
+                "gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic",
+                "--preload",
+                "--replace",
+                "--idle-timeout",
+                "5m",
+            ]),
+            &cwd,
+            |_| None,
+        )
+        .expect("valid attach args parse");
+        assert_eq!(attached.served_model_name, "qwen4");
+        assert!(attached.preload);
+        assert!(attached.replace);
+        assert!(attached.model_arguments.contains(&"--model-hf".to_string()));
+        assert!(parse_attach_cli(
+            &arguments(&["--model-hf", "gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic"]),
+            &cwd,
+            |_| None,
+        )
+        .is_err());
+        assert!(
+            parse_attach_cli(&arguments(&["--served-model-name", "qwen4"]), &cwd, |_| {
+                None
+            })
+            .is_err()
+        );
+        // Server-only flags like `--log-level` and empty `--control-socket` are rejected on attach.
+        assert!(parse_attach_cli(
+            &arguments(&[
+                "--served-model-name",
+                "qwen4",
+                "--model-hf",
+                "gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic",
+                "--log-level",
+                "debug",
+            ]),
+            &cwd,
+            |_| None,
+        )
+        .is_err());
+        assert!(parse_attach_cli(
+            &arguments(&[
+                "--served-model-name",
+                "qwen4",
+                "--model-hf",
+                "gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic",
+                "--control-socket",
+                "   ",
+            ]),
+            &cwd,
+            |_| None,
+        )
+        .is_err());
+        // Client-side per-model `GENIE_*` env flags materialize into self-contained `model_arguments`.
+        let from_env =
+            parse_attach_cli(
+                &arguments(&["--served-model-name", "qwen4"]),
+                &cwd,
+                |k| match k {
+                    "GENIE_MODEL_HF" => Some("gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic".to_string()),
+                    "GENIE_KV_FORMAT" => Some("int8".to_string()),
+                    _ => None,
+                },
+            )
+            .expect("env-backed attach materializes per-model args");
+        assert!(from_env.model_arguments.contains(&"--model-hf".to_string()));
+        assert!(from_env
+            .model_arguments
+            .contains(&"--kv-format".to_string()));
+
+        let detached_flag =
+            parse_detach_cli(&arguments(&["--served-model-name", "qwen4"]), |_| None).unwrap();
+        assert_eq!(detached_flag.served_model_name.as_deref(), Some("qwen4"));
+        assert!(!detached_flag.all);
+        let detached_pos = parse_detach_cli(&arguments(&["qwen4"]), |_| None).unwrap();
+        assert_eq!(detached_pos.served_model_name.as_deref(), Some("qwen4"));
+        let detached_all = parse_detach_cli(&arguments(&["--all"]), |_| None).unwrap();
+        assert!(detached_all.all);
+        assert!(detached_all.served_model_name.is_none());
+        assert!(parse_detach_cli(&arguments(&["--all", "qwen4"]), |_| None).is_err());
+        assert!(parse_detach_cli(&[], |_| None).is_err());
+
+        // `stop`, `ps`, `attach`, and `detach` accept `--help`.
         assert!(run(&["stop".to_string(), "--help".to_string()]).is_ok());
         assert!(run(&["ps".to_string(), "--help".to_string()]).is_ok());
         assert!(run(&["start".to_string(), "--help".to_string()]).is_ok());
+        assert!(run(&["attach".to_string(), "--help".to_string()]).is_ok());
+        assert!(run(&["detach".to_string(), "--help".to_string()]).is_ok());
         assert!(run(&["stop".to_string(), "--unknown".to_string()]).is_err());
         assert!(run(&["ps".to_string(), "--unknown".to_string()]).is_err());
     }

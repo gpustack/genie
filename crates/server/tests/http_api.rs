@@ -2184,3 +2184,244 @@ async fn chat_max_completion_tokens_and_ignore_eos_wire_end_to_end() {
     token.cancel();
     handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn empty_boot_and_multi_model_router_dispatches_openai_and_anthropic() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::AtomicUsize;
+
+    use server::engine::{ModelEntry, ModelRouter, ResolveModelError, ResolvedModel};
+
+    struct LeaseCounter(Arc<AtomicUsize>);
+    impl Drop for LeaseCounter {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    struct DynamicRouter {
+        models: Mutex<BTreeMap<String, (Arc<FakeEngine>, AtomicUsize)>>,
+        active_leases: Arc<AtomicUsize>,
+    }
+
+    impl DynamicRouter {
+        fn new() -> Self {
+            Self {
+                models: Mutex::new(BTreeMap::new()),
+                active_leases: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+
+        fn attach(&self, id: &str, engine: Arc<FakeEngine>) {
+            self.models
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), (engine, AtomicUsize::new(0)));
+        }
+
+        fn detach(&self, id: &str) {
+            self.models.lock().unwrap().remove(id);
+        }
+
+        fn wake_count(&self, id: &str) -> usize {
+            self.models
+                .lock()
+                .unwrap()
+                .get(id)
+                .map(|(_, c)| c.load(Ordering::SeqCst))
+                .unwrap_or(0)
+        }
+    }
+
+    impl ModelRouter for DynamicRouter {
+        fn list_models(&self) -> Vec<ModelEntry> {
+            self.models
+                .lock()
+                .unwrap()
+                .keys()
+                .map(|id| ModelEntry {
+                    id: id.clone(),
+                    created: 1_700_000_000,
+                    limits: Limits::default(),
+                    output_format: server::parsers::OutputFormat::QwenXml,
+                })
+                .collect()
+        }
+
+        fn lookup_model(&self, model_id: &str) -> Option<ModelEntry> {
+            self.models
+                .lock()
+                .unwrap()
+                .contains_key(model_id)
+                .then(|| ModelEntry {
+                    id: model_id.to_string(),
+                    created: 1_700_000_000,
+                    limits: Limits::default(),
+                    output_format: server::parsers::OutputFormat::QwenXml,
+                })
+        }
+
+        fn acquire_model(
+            &self,
+            model_id: &str,
+            _estimate: server::engine::RequestTokenEstimate,
+            _cancel: CancelToken,
+        ) -> Result<ResolvedModel, ResolveModelError> {
+            let guard = self.models.lock().unwrap();
+            let Some((engine, wakes)) = guard.get(model_id) else {
+                return Err(ResolveModelError::NotFound(model_id.to_string()));
+            };
+            wakes.fetch_add(1, Ordering::SeqCst);
+            self.active_leases.fetch_add(1, Ordering::SeqCst);
+            Ok(ResolvedModel {
+                id: model_id.to_string(),
+                created: 1_700_000_000,
+                engine: Arc::clone(engine) as Arc<dyn Engine>,
+                limits: Limits::default(),
+                output_format: server::parsers::OutputFormat::QwenXml,
+                lease: Some(Box::new(LeaseCounter(Arc::clone(&self.active_leases)))),
+            })
+        }
+    }
+
+    let router = Arc::new(DynamicRouter::new());
+    let bound = server::serve::bind_router(
+        Arc::clone(&router) as Arc<dyn ModelRouter>,
+        &server::serve::RouterServeConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            max_body_bytes: Limits::default().max_body_bytes,
+        },
+    )
+    .await
+    .expect("bind empty router");
+    let addr = bound.addr;
+    let token = CancellationToken::new();
+    let handle = tokio::spawn(server::serve::run(bound, token.clone()));
+
+    async fn send_http(addr: std::net::SocketAddr, raw_req: &str) -> (u16, Value) {
+        let mut stream = connect(addr).await;
+        stream.write_all(raw_req.as_bytes()).await.unwrap();
+        let (status, length) = read_head(&mut stream).await;
+        let mut body = vec![0u8; length];
+        stream.read_exact(&mut body).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    // 1. Empty boot: `/v1/models` returns empty list, chat/messages return 404.
+    let (status, models_val) = send_http(
+        addr,
+        "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(models_val["data"], json!([]));
+    assert!(models_val["first_id"].is_null());
+
+    let (status, err_body) = post_json(
+        addr,
+        &json!({"model": "alpha", "messages": [{"role": "user", "content": "hi"}]}).to_string(),
+    )
+    .await;
+    assert_eq!(status, 404);
+    assert_eq!(err_body["error"]["code"], "model_not_found");
+
+    // 2. Attach two models and route by `model` across OpenAI and Anthropic APIs.
+    let eng_a = FakeEngine::new();
+    let eng_b = FakeEngine::new();
+    eng_a.push_fixed(vec![
+        StreamEvent::Delta("from-alpha".to_string()),
+        StreamEvent::Finished {
+            reason: FinishReason::Stop,
+            usage: Usage::new(4, 2),
+        },
+    ]);
+    eng_b.push_fixed(vec![
+        StreamEvent::Delta("from-beta".to_string()),
+        StreamEvent::Finished {
+            reason: FinishReason::Stop,
+            usage: Usage::new(4, 2),
+        },
+    ]);
+    router.attach("alpha", eng_a.clone());
+    router.attach("beta", eng_b.clone());
+
+    let (status, models_val) = send_http(
+        addr,
+        "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(models_val["data"].as_array().unwrap().len(), 2);
+
+    // OpenAI Chat -> alpha
+    let (status, chat_val) = post_json(
+        addr,
+        &json!({
+            "model": "alpha",
+            "enable_thinking": false,
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, 200, "body={chat_val}");
+    assert_eq!(chat_val["model"], "alpha");
+    assert_eq!(chat_val["choices"][0]["message"]["content"], "from-alpha");
+    assert_eq!(router.wake_count("alpha"), 1);
+    assert_eq!(router.wake_count("beta"), 0);
+
+    // Anthropic Messages -> beta
+    let req_b = json!({
+        "model": "beta",
+        "max_tokens": 32,
+        "thinking": {"type": "disabled"},
+        "messages": [{"role": "user", "content": "hi"}]
+    })
+    .to_string();
+    let (status, msg_val) = send_http(
+        addr,
+        &format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req_b}",
+            req_b.len()
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "body={msg_val}");
+    assert_eq!(msg_val["model"], "beta");
+    assert_eq!(msg_val["content"][0]["text"], "from-beta");
+    assert_eq!(router.wake_count("beta"), 1);
+
+    // Empty model string and duplicate model keys must return clean 404/400, never panic.
+    let (status, _) = post_json(
+        addr,
+        &json!({"model": "", "messages": [{"role": "user", "content": "hi"}]}).to_string(),
+    )
+    .await;
+    assert_eq!(status, 404);
+    let (status, _) = post_json(
+        addr,
+        r#"{"model": 123, "model": "", "messages": [{"role": "user", "content": "hi"}]}"#,
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    // Detach alpha -> subsequent request returns 404.
+    router.detach("alpha");
+    let (status, _) = post_json(
+        addr,
+        &json!({"model": "alpha", "messages": [{"role": "user", "content": "hi"}]}).to_string(),
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    // All active leases released after requests finished (wait briefly for producer thread drop).
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    while router.active_leases.load(Ordering::SeqCst) != 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(router.active_leases.load(Ordering::SeqCst), 0);
+
+    token.cancel();
+    handle.await.unwrap();
+}

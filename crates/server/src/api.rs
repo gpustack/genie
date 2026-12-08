@@ -36,7 +36,8 @@ use tokio_stream::Stream;
 
 use crate::anthropic::{self, AnthropicError, AnthropicSseState};
 use crate::engine::{
-    CancelToken, Engine, EngineError, EngineErrorKind, GenerateParams, Job, Overloaded, Usage,
+    CancelToken, Engine, EngineError, EngineErrorKind, GenerateParams, Job, ModelRouter,
+    Overloaded, RequestTokenEstimate, ResolveModelError, ResolvedModel, SingleModelRouter, Usage,
 };
 use crate::error::ApiError;
 use crate::parsers::{self, Assembler, OutEvent, ToolError};
@@ -56,15 +57,12 @@ const STREAM_BUFFER_EVENTS: usize = 16;
 
 /// The server state shared by every connection.
 pub struct Shared {
-    /// The model identifier reported by `/v1/models` and matched against
-    /// requests; it comes from the startup configuration.
-    pub model_id: String,
-    /// Unix seconds when the server started, reported as `created`.
-    pub created: u64,
-    pub engine: Arc<dyn Engine>,
-    pub limits: Limits,
-    /// Native output format emitted by the served model's chat template.
-    pub output_format: parsers::OutputFormat,
+    /// Dynamic or static model catalog and wake router.
+    pub router: Arc<dyn ModelRouter>,
+    /// Maximum accepted HTTP request body size in bytes.
+    pub max_body_bytes: usize,
+    /// Optional parser output-format override (used by single-model tests).
+    output_format_override: Option<parsers::OutputFormat>,
     /// Set once shutdown starts; handlers stop admitting work and the
     /// producer stops pulling.
     pub shutdown: AtomicBool,
@@ -82,12 +80,22 @@ impl Shared {
             .map(|duration| duration.as_secs())
             .unwrap_or(0);
         let output_format = engine.output_format();
-        Self {
+        let router: Arc<dyn ModelRouter> = Arc::new(SingleModelRouter::new(
+            engine,
             model_id,
             created,
-            engine,
             limits,
             output_format,
+        ));
+        Self::with_router(router, limits.max_body_bytes)
+    }
+
+    /// Construct shared HTTP state backed by a dynamic multi-model [`ModelRouter`].
+    pub fn with_router(router: Arc<dyn ModelRouter>, max_body_bytes: usize) -> Self {
+        Self {
+            router,
+            max_body_bytes,
+            output_format_override: None,
             shutdown: AtomicBool::new(false),
             active: Mutex::new(Vec::new()),
             keep_alive_us: AtomicU64::new(DEFAULT_KEEP_ALIVE_INTERVAL.as_micros() as u64),
@@ -96,7 +104,7 @@ impl Shared {
 
     /// Override the native output parser format (for tests or custom adapters).
     pub fn with_output_format(mut self, output_format: parsers::OutputFormat) -> Self {
-        self.output_format = output_format;
+        self.output_format_override = Some(output_format);
         self
     }
 
@@ -118,11 +126,18 @@ impl Shared {
     pub fn keep_alive_interval(&self) -> Duration {
         Duration::from_micros(self.keep_alive_us.load(Ordering::Relaxed))
     }
+
+    fn effective_output_format(
+        &self,
+        model_format: parsers::OutputFormat,
+    ) -> parsers::OutputFormat {
+        self.output_format_override.unwrap_or(model_format)
+    }
 }
 
 /// The router for the text API.
 pub fn router(shared: Arc<Shared>) -> Router {
-    let max_body_bytes = shared.limits.max_body_bytes;
+    let max_body_bytes = shared.max_body_bytes;
     Router::new()
         .route(
             "/v1/models",
@@ -169,8 +184,330 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .with_state(shared)
 }
 
+/// Default expected output tokens when the request omits `max_tokens`.
+const DEFAULT_ESTIMATED_DECODE_TOKENS: usize = 256;
+/// Upper clip on estimated expected decode tokens (mirrors SGLang's decode
+/// budget clipping so a huge ceiling like `max_tokens: 32768` does not distort
+/// multi-model queue scoring).
+const MAX_ESTIMATED_DECODE_TOKENS: usize = 1024;
+/// Approximate fixed JSON envelope bytes subtracted before estimating prompt tokens.
+const JSON_ENVELOPE_FLOOR_BYTES: usize = 48;
+/// Sentinel model name passed only to fallback protocol parsers when `"model"`
+/// is missing or non-string so malformed bodies produce exact 400 validation errors
+/// without ever matching a real or empty model string.
+const UNMATCHED_MODEL_SENTINEL: &str = "\0__genie_unmatched_model__";
+
+enum PeekModelValue {
+    Str(String),
+    NonString,
+}
+
+impl<'de> serde::Deserialize<'de> for PeekModelValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = PeekModelValue;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(PeekModelValue::Str(v.to_string()))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(PeekModelValue::Str(v))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(PeekModelValue::NonString)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(PeekModelValue::NonString)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(PeekModelValue::NonString)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(PeekModelValue::NonString)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(PeekModelValue::NonString)
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(PeekModelValue::NonString)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(PeekModelValue::NonString)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(PeekModelValue::NonString)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct PeekOptUsize(Option<usize>);
+
+impl<'de> serde::Deserialize<'de> for PeekOptUsize {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = PeekOptUsize;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(PeekOptUsize(usize::try_from(v).ok()))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(PeekOptUsize(usize::try_from(v).ok()))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(PeekOptUsize(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(PeekOptUsize(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(PeekOptUsize(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(PeekOptUsize(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(PeekOptUsize(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(PeekOptUsize(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(PeekOptUsize(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct RequestPeek {
+    model: Option<PeekModelValue>,
+    max_tokens: Option<usize>,
+    max_completion_tokens: Option<usize>,
+    max_output_tokens: Option<usize>,
+}
+
+impl<'de> serde::Deserialize<'de> for RequestPeek {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = RequestPeek;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = RequestPeek {
+                    model: None,
+                    max_tokens: None,
+                    max_completion_tokens: None,
+                    max_output_tokens: None,
+                };
+                // Last-key-wins semantics match `serde_json::Value` on duplicate JSON keys.
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "model" => {
+                            out.model = Some(map.next_value::<PeekModelValue>()?);
+                        }
+                        "max_tokens" => {
+                            out.max_tokens = map.next_value::<PeekOptUsize>()?.0;
+                        }
+                        "max_completion_tokens" => {
+                            out.max_completion_tokens = map.next_value::<PeekOptUsize>()?.0;
+                        }
+                        "max_output_tokens" => {
+                            out.max_output_tokens = map.next_value::<PeekOptUsize>()?.0;
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+struct PeekedRequest {
+    model: String,
+    explicit_decode_tokens: Option<usize>,
+}
+
+/// Peek the top-level `"model"` string and optional decode budget in a single
+/// streaming zero-DOM pass (never allocates a full `Value` tree for 128K-token
+/// prompts, honors last-key-wins on duplicate keys, and preserves exact 400/404
+/// protocol errors on malformed or missing-model bodies).
+fn peek_requested_model(body: &[u8]) -> Option<PeekedRequest> {
+    let peek: RequestPeek = serde_json::from_slice(body).ok()?;
+    let PeekModelValue::Str(model) = peek.model? else {
+        return None;
+    };
+    let explicit_decode_tokens = peek
+        .max_completion_tokens
+        .or(peek.max_output_tokens)
+        .or(peek.max_tokens);
+    Some(PeekedRequest {
+        model,
+        explicit_decode_tokens,
+    })
+}
+
+/// Estimate prefill and decode token counts directly from raw UTF-8 request bytes
+/// without loading a sleeping model's tokenizer or re-parsing JSON.
+///
+/// Only called when `try_acquire_loaded` returns `None` (cold wake or contended
+/// multi-model scheduling), adding zero work to the hot single-model fast path.
+fn estimate_request_tokens(
+    body: &[u8],
+    explicit_decode_tokens: Option<usize>,
+) -> RequestTokenEstimate {
+    let payload_bytes = body.len().saturating_sub(JSON_ENVELOPE_FLOOR_BYTES);
+    // Sample up to 64 KiB for ASCII vs non-ASCII byte ratio so even 1 MiB bodies
+    // finish in single-digit microseconds.
+    let sample = if body.len() > 65_536 {
+        &body[..65_536]
+    } else {
+        body
+    };
+    let sample_non_ascii = sample.iter().filter(|&&b| b >= 0x80).count();
+    let non_ascii_bytes = if sample.is_empty() {
+        0
+    } else {
+        (payload_bytes as u128 * sample_non_ascii as u128 / sample.len() as u128) as usize
+    };
+    let ascii_bytes = payload_bytes.saturating_sub(non_ascii_bytes);
+    // ASCII prose + JSON structure averages ~4 bytes/token; CJK UTF-8 averages
+    // ~2 bytes/token (3-byte codepoints at ~1.5 tokens/char).
+    let prefill_tokens = (ascii_bytes / 4).saturating_add(non_ascii_bytes / 2).max(1);
+
+    let decode_tokens = explicit_decode_tokens
+        .map(|n| n.clamp(1, MAX_ESTIMATED_DECODE_TOKENS))
+        .unwrap_or(DEFAULT_ESTIMATED_DECODE_TOKENS);
+
+    RequestTokenEstimate {
+        prefill_tokens,
+        decode_tokens,
+    }
+}
+
+/// Drop guard that registers a wake/queue cancel token in `shared.active` so
+/// both HTTP client disconnect and server `SIGTERM` shutdown cancel blocked
+/// wakes immediately instead of stalling teardown or loading new models.
+struct WakeCancelGuard {
+    shared: Arc<Shared>,
+    cancel: CancelToken,
+    armed: bool,
+}
+
+impl WakeCancelGuard {
+    fn register(shared: Arc<Shared>, cancel: CancelToken) -> Result<Self, ApiError> {
+        if let Ok(mut active) = shared.active.lock() {
+            active.push(Arc::clone(&cancel));
+        }
+        let guard = Self {
+            shared,
+            cancel,
+            armed: true,
+        };
+        if guard.shared.shutdown.load(Ordering::SeqCst) {
+            return Err(ApiError::shutting_down());
+        }
+        Ok(guard)
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for WakeCancelGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancel.store(true, Ordering::SeqCst);
+        }
+        if let Ok(mut active) = self.shared.active.lock() {
+            active.retain(|token| !Arc::ptr_eq(token, &self.cancel));
+        }
+    }
+}
+
+fn map_resolve_error(shared: &Shared, err: ResolveModelError) -> ApiError {
+    match err {
+        ResolveModelError::NotFound(name) => ApiError::model_not_found(&name),
+        ResolveModelError::Overloaded(detail) => {
+            if shared.shutdown.load(Ordering::SeqCst) {
+                ApiError::shutting_down()
+            } else {
+                ApiError::overloaded_with_detail(detail)
+            }
+        }
+        ResolveModelError::ShuttingDown => ApiError::shutting_down(),
+        ResolveModelError::Internal(detail) => ApiError::internal(detail),
+    }
+}
+
+async fn acquire_model_async(
+    shared: &Arc<Shared>,
+    peeked: PeekedRequest,
+    body: &[u8],
+) -> Result<ResolvedModel, ApiError> {
+    // Zero-hop fast path when the requested model is already loaded and uncontended.
+    if let Some(fast) = shared.router.try_acquire_loaded(&peeked.model) {
+        return fast.map_err(|err| map_resolve_error(shared, err));
+    }
+    if shared.router.lookup_model(&peeked.model).is_none() {
+        return Err(ApiError::model_not_found(&peeked.model));
+    }
+    let estimate = estimate_request_tokens(body, peeked.explicit_decode_tokens);
+    let cancel: CancelToken = Arc::new(AtomicBool::new(false));
+    let mut wake_guard = WakeCancelGuard::register(Arc::clone(shared), Arc::clone(&cancel))?;
+    let router = Arc::clone(&shared.router);
+    let requested_model = peeked.model;
+    let acquired = tokio::task::spawn_blocking(move || {
+        router.acquire_model(&requested_model, estimate, cancel)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("model wake task failed: {err}")))?;
+    wake_guard.disarm();
+    acquired.map_err(|err| map_resolve_error(shared, err))
+}
+
 async fn models(State(shared): State<Arc<Shared>>) -> Response {
-    let body = protocol::models_json(&shared.model_id, shared.created, &shared.limits);
+    let entries = shared.router.list_models();
+    let body = protocol::models_list_json(&entries);
     json_response(StatusCode::OK, body)
 }
 
@@ -179,15 +516,15 @@ async fn model_by_id(
     Path(model_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if model_id != shared.model_id {
+    let Some(entry) = shared.router.lookup_model(&model_id) else {
         let err = ApiError::model_not_found(&model_id);
         return if headers.contains_key("anthropic-version") {
             AnthropicError::from_api_error(&err).into_response()
         } else {
             error_response(&err)
         };
-    }
-    let body = protocol::model_json(&shared.model_id, shared.created, &shared.limits);
+    };
+    let body = protocol::model_json(&entry.id, entry.created, &entry.limits);
     json_response(StatusCode::OK, body)
 }
 
@@ -203,11 +540,28 @@ async fn chat(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
     if shared.shutdown.load(Ordering::SeqCst) {
         return error_response(&ApiError::shutting_down());
     }
+    let Some(peeked) = peek_requested_model(&body) else {
+        let err = match protocol::parse_chat_request_for_format(
+            &body,
+            UNMATCHED_MODEL_SENTINEL,
+            &Limits::default(),
+            parsers::OutputFormat::QwenXml,
+        ) {
+            Err(err) => err,
+            Ok(_) => ApiError::model_not_found(""),
+        };
+        return error_response(&err);
+    };
+    let resolved = match acquire_model_async(&shared, peeked, &body).await {
+        Ok(resolved) => resolved,
+        Err(error) => return error_response(&error),
+    };
+    let output_format = shared.effective_output_format(resolved.output_format);
     let request = match protocol::parse_chat_request_for_format(
         &body,
-        &shared.model_id,
-        &shared.limits,
-        shared.output_format,
+        &resolved.id,
+        &resolved.limits,
+        output_format,
     ) {
         Ok(request) => request,
         Err(error) => return error_response(&error),
@@ -225,9 +579,14 @@ async fn chat(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
     // output starts in reasoning when neither `enable_thinking` nor
     // `reasoning_effort` explicitly disables thinking.
     let starts_in_thinking = request_starts_in_thinking(&params);
+    let model_id = resolved.id;
+    let created = resolved.created;
 
     let (receiver, cancel) = match start_generation(
         &shared,
+        resolved.engine,
+        output_format,
+        resolved.lease,
         params,
         filtered_tools,
         choice,
@@ -242,8 +601,8 @@ async fn chat(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
 
     let render = Render {
         id: completion_id(),
-        created: shared.created,
-        model: shared.model_id.clone(),
+        created,
+        model: model_id,
     };
     let keep_alive = shared.keep_alive_interval();
 
@@ -258,11 +617,28 @@ async fn messages(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
     if shared.shutdown.load(Ordering::SeqCst) {
         return AnthropicError::from_api_error(&ApiError::shutting_down()).into_response();
     }
+    let Some(peeked) = peek_requested_model(&body) else {
+        let err = match anthropic::parse_messages_request_for_format(
+            &body,
+            UNMATCHED_MODEL_SENTINEL,
+            &Limits::default(),
+            parsers::OutputFormat::QwenXml,
+        ) {
+            Err(err) => err,
+            Ok(_) => AnthropicError::from_api_error(&ApiError::model_not_found("")),
+        };
+        return err.into_response();
+    };
+    let resolved = match acquire_model_async(&shared, peeked, &body).await {
+        Ok(resolved) => resolved,
+        Err(error) => return AnthropicError::from_api_error(&error).into_response(),
+    };
+    let output_format = shared.effective_output_format(resolved.output_format);
     let request = match anthropic::parse_messages_request_for_format(
         &body,
-        &shared.model_id,
-        &shared.limits,
-        shared.output_format,
+        &resolved.id,
+        &resolved.limits,
+        output_format,
     ) {
         Ok(request) => request,
         Err(error) => return error.into_response(),
@@ -273,9 +649,13 @@ async fn messages(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
     let choice = request.tool_choice.clone();
     let params = request.into_generate();
     let starts_in_thinking = request_starts_in_thinking(&params);
+    let model = resolved.id;
 
     let (receiver, cancel) = match start_generation(
         &shared,
+        resolved.engine,
+        output_format,
+        resolved.lease,
         params,
         filtered_tools,
         choice,
@@ -289,7 +669,6 @@ async fn messages(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
     };
 
     let id = anthropic::message_id();
-    let model = shared.model_id.clone();
     let keep_alive = shared.keep_alive_interval();
 
     if wants_stream {
@@ -321,11 +700,31 @@ async fn count_tokens(State(shared): State<Arc<Shared>>, body: Bytes) -> Respons
     if shared.shutdown.load(Ordering::SeqCst) {
         return AnthropicError::from_api_error(&ApiError::shutting_down()).into_response();
     }
-    let request =
-        match anthropic::parse_count_tokens_request(&body, &shared.model_id, &shared.limits) {
-            Ok(request) => request,
-            Err(error) => return error.into_response(),
+    let Some(peeked) = peek_requested_model(&body) else {
+        let err = match anthropic::parse_count_tokens_request(
+            &body,
+            UNMATCHED_MODEL_SENTINEL,
+            &Limits::default(),
+        ) {
+            Err(err) => err,
+            Ok(_) => AnthropicError::from_api_error(&ApiError::model_not_found("")),
         };
+        return err.into_response();
+    };
+    let Some(entry) = shared.router.lookup_model(&peeked.model) else {
+        let err = ApiError::model_not_found(&peeked.model);
+        return AnthropicError::from_api_error(&err).into_response();
+    };
+    let output_format = shared.effective_output_format(entry.output_format);
+    let request = match anthropic::parse_count_tokens_request_for_format(
+        &body,
+        &entry.id,
+        &entry.limits,
+        output_format,
+    ) {
+        Ok(request) => request,
+        Err(error) => return error.into_response(),
+    };
     json_response(
         StatusCode::OK,
         serde_json::json!({ "input_tokens": request.estimated_input_tokens }).to_string(),
@@ -336,11 +735,28 @@ async fn responses_handler(State(shared): State<Arc<Shared>>, body: Bytes) -> Re
     if shared.shutdown.load(Ordering::SeqCst) {
         return error_response(&ApiError::shutting_down());
     }
+    let Some(peeked) = peek_requested_model(&body) else {
+        let err = match responses::parse_responses_request_for_format(
+            &body,
+            UNMATCHED_MODEL_SENTINEL,
+            &Limits::default(),
+            parsers::OutputFormat::QwenXml,
+        ) {
+            Err(err) => err,
+            Ok(_) => ApiError::model_not_found(""),
+        };
+        return error_response(&err);
+    };
+    let resolved = match acquire_model_async(&shared, peeked, &body).await {
+        Ok(resolved) => resolved,
+        Err(error) => return error_response(&error),
+    };
+    let output_format = shared.effective_output_format(resolved.output_format);
     let request = match responses::parse_responses_request_for_format(
         &body,
-        &shared.model_id,
-        &shared.limits,
-        shared.output_format,
+        &resolved.id,
+        &resolved.limits,
+        output_format,
     ) {
         Ok(request) => request,
         Err(error) => return error_response(&error),
@@ -351,9 +767,14 @@ async fn responses_handler(State(shared): State<Arc<Shared>>, body: Bytes) -> Re
     let choice = request.tool_choice.clone();
     let params = request.into_generate();
     let starts_in_thinking = request_starts_in_thinking(&params);
+    let created_at = resolved.created;
+    let model = resolved.id;
 
     let (receiver, cancel) = match start_generation(
         &shared,
+        resolved.engine,
+        output_format,
+        resolved.lease,
         params,
         filtered_tools,
         choice,
@@ -367,8 +788,6 @@ async fn responses_handler(State(shared): State<Arc<Shared>>, body: Bytes) -> Re
     };
 
     let id = responses::response_id();
-    let created_at = shared.created;
-    let model = shared.model_id.clone();
     let keep_alive = shared.keep_alive_interval();
 
     if wants_stream {
@@ -549,8 +968,12 @@ async fn resolve_visual_references(
 
 /// Shared submission, visual preflight, and blocking producer spawn for every
 /// generation endpoint.
+#[allow(clippy::too_many_arguments)]
 async fn start_generation(
     shared: &Arc<Shared>,
+    engine: Arc<dyn Engine>,
+    output_format: parsers::OutputFormat,
+    lease: Option<Box<dyn Send + Sync>>,
     mut params: GenerateParams,
     filtered_tools: Vec<crate::engine::ToolSpec>,
     choice: ResolvedToolChoice,
@@ -581,7 +1004,6 @@ async fn start_generation(
     let ignore_eos = params.ignore_eos;
     let cancel: CancelToken = Arc::new(AtomicBool::new(false));
     let submitted = {
-        let engine = shared.engine.clone();
         let cancel = cancel.clone();
         tokio::task::spawn_blocking(move || engine.submit(params, cancel)).await
     };
@@ -605,7 +1027,7 @@ async fn start_generation(
         }
     }
 
-    let guard = ActiveGuard::register(shared.clone(), cancel.clone());
+    let guard = ActiveGuard::register(shared.clone(), cancel.clone(), lease);
     let (sender, receiver) = tokio::sync::mpsc::channel::<StreamItem>(STREAM_BUFFER_EVENTS);
 
     if wants_stream && sender.send(StreamItem::Role).await.is_err() {
@@ -617,7 +1039,7 @@ async fn start_generation(
     let assembler = Assembler::new(
         filtered_tools,
         choice,
-        parsers::parser_for_format(shared.output_format, starts_in_thinking),
+        parsers::parser_for_format(output_format, starts_in_thinking),
     );
     let producer_cancel = cancel.clone();
     let producer_timer = timer.clone();
@@ -1295,18 +1717,28 @@ pub fn completion_id() -> String {
     format!("chatcmpl-{nanos:016x}{serial:06x}")
 }
 
-/// Removes the cancel token from the active list when the generation ends.
+/// Removes the cancel token from the active list and releases any active model
+/// wake lease when the generation ends.
 struct ActiveGuard {
     shared: Arc<Shared>,
     cancel: CancelToken,
+    _lease: Option<Box<dyn Send + Sync>>,
 }
 
 impl ActiveGuard {
-    fn register(shared: Arc<Shared>, cancel: CancelToken) -> Self {
+    fn register(
+        shared: Arc<Shared>,
+        cancel: CancelToken,
+        lease: Option<Box<dyn Send + Sync>>,
+    ) -> Self {
         if let Ok(mut active) = shared.active.lock() {
             active.push(cancel.clone());
         }
-        Self { shared, cancel }
+        Self {
+            shared,
+            cancel,
+            _lease: lease,
+        }
     }
 }
 
@@ -1315,5 +1747,58 @@ impl Drop for ActiveGuard {
         if let Ok(mut active) = self.shared.active.lock() {
             active.retain(|token| !Arc::ptr_eq(token, &self.cancel));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn estimate_request_tokens_handles_ascii_cjk_and_budget_fields() {
+        let short =
+            br#"{"model":"qwen4","max_tokens":32,"messages":[{"role":"user","content":"hi"}]}"#;
+        let peek_short = peek_requested_model(short).expect("valid peek");
+        assert_eq!(peek_short.model, "qwen4");
+        let est_short = estimate_request_tokens(short, peek_short.explicit_decode_tokens);
+        assert_eq!(est_short.decode_tokens, 32);
+        assert!(est_short.prefill_tokens >= 1 && est_short.prefill_tokens < 32);
+
+        let huge_budget = br#"{"model":"qwen4","max_completion_tokens":32768,"messages":[{"role":"user","content":"hello world"}]}"#;
+        let peek_huge = peek_requested_model(huge_budget).expect("valid peek");
+        let est_huge = estimate_request_tokens(huge_budget, peek_huge.explicit_decode_tokens);
+        assert_eq!(est_huge.decode_tokens, MAX_ESTIMATED_DECODE_TOKENS);
+
+        let omitted = br#"{"model":"qwen4","messages":[{"role":"user","content":"hello"}]}"#;
+        let peek_omitted = peek_requested_model(omitted).expect("valid peek");
+        let est_omitted = estimate_request_tokens(omitted, peek_omitted.explicit_decode_tokens);
+        assert_eq!(est_omitted.decode_tokens, DEFAULT_ESTIMATED_DECODE_TOKENS);
+
+        // Empty model string and duplicate model keys must never panic.
+        let empty_model = br#"{"model":"","messages":[{"role":"user","content":"hi"}]}"#;
+        assert_eq!(peek_requested_model(empty_model).unwrap().model, "");
+        let dup_model =
+            br#"{"model":123,"model":"qwen4","messages":[{"role":"user","content":"hi"}]}"#;
+        assert_eq!(peek_requested_model(dup_model).unwrap().model, "qwen4");
+        let dup_non_string = br#"{"model":"qwen4","model":123}"#;
+        assert!(peek_requested_model(dup_non_string).is_none());
+
+        let ascii_long = format!(
+            r#"{{"model":"qwen4","max_output_tokens":128,"input":"{}"}}"#,
+            "a".repeat(1200)
+        );
+        let cjk_long = format!(
+            r#"{{"model":"qwen4","max_output_tokens":128,"input":"{}"}}"#,
+            "中".repeat(400)
+        );
+        let peek_ascii = peek_requested_model(ascii_long.as_bytes()).unwrap();
+        let peek_cjk = peek_requested_model(cjk_long.as_bytes()).unwrap();
+        let est_ascii =
+            estimate_request_tokens(ascii_long.as_bytes(), peek_ascii.explicit_decode_tokens);
+        let est_cjk = estimate_request_tokens(cjk_long.as_bytes(), peek_cjk.explicit_decode_tokens);
+        assert_eq!(est_ascii.decode_tokens, 128);
+        assert_eq!(est_cjk.decode_tokens, 128);
+        // Same ~1200 payload bytes: CJK carries higher token density (~2 B/tok) than ASCII (~4 B/tok).
+        assert!(est_cjk.prefill_tokens > est_ascii.prefill_tokens);
     }
 }

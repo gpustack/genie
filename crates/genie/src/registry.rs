@@ -1,0 +1,3369 @@
+//! Dynamic multi-model registry, two-level token-aware scheduler, and UMA-aware lifecycle manager.
+//!
+//! Backs both [`server::engine::ModelRouter`] (OpenAI / Anthropic inference routing)
+//! and [`server::control::ControlHandler`] (local Unix Domain Socket management).
+//!
+//! Core invariants:
+//! - **Empty-boot ready**: Genie can start with zero models attached or with
+//!   persisted specs in `sleeping` state (0 GPU memory until requested).
+//! - **Zero-overhead single-model fast path**: When the requested model is
+//!   already `Loaded`, not draining, and no cold model queue is waiting,
+//!   [`ModelManager::try_acquire_loaded`] completes inline in O(1) without
+//!   `spawn_blocking` or queueing overhead.
+//! - **Serialized Metal transitions**: At most one model executes Metal
+//!   `Unloading` or `Loading` at any instant (`transition_in_flight`), and
+//!   residency limits count `Loaded | Loading | Unloading` atomically so two
+//!   heavy models can never race into UMA concurrently.
+//! - **Post-active idle grace & amortized epochs**: When a resident model's
+//!   active requests drop to zero before its epoch is amortized, a short
+//!   post-active idle grace window (`DEFAULT_IDLE_SWITCH_GRACE = 5s`) keeps the
+//!   model warm across multi-turn agent tool-execution gaps instead of thrashing
+//!   SSD weights. Once idle past the grace window — or immediately (`0 ms`)
+//!   after Smart Drain completes an amortized/fairness-bounded epoch — waiting
+//!   cold models switch in without extra delay.
+//! - **Round-trip amortization, Smart Drain & token-aware batch scheduling**: Under
+//!   concurrent multi-model traffic, requests queue per model. Resident models
+//!   amortize their measured unload+load switch cost (`T_switch`, including
+//!   round-trip switch cost against waiting cold models) before entering
+//!   Smart Drain (SGLang `LoRADrainer`-style anchor check admitting only short
+//!   piggybacks that fit inside remaining in-flight time). At each switch point,
+//!   the next cold model is chosen by starvation guard + dimensionless
+//!   prefill/decode amortization + batch-fill + aging score, and up to
+//!   `max_concurrency` queued requests are cohort-admitted together into Genie's
+//!   L2 continuous-batching engine.
+//! - **Keep-one-alive**: Idle-timeout reaping only sleeps secondary loaded models
+//!   when more than one model is resident; the single most-recently-active model
+//!   stays warm unless explicitly detached or displaced by another waking model.
+
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+use server::control::{
+    AttachRequest, AttachResponse, ControlError, ControlHandler, ControlStatusResponse,
+    DetachRequest, DetachResponse, ManagedModelInfo,
+};
+use server::engine::{
+    CancelToken, Engine, ModelEntry, ModelRouter, RequestTokenEstimate, ResolveModelError,
+    ResolvedModel,
+};
+use server::parsers::OutputFormat;
+use server::Limits;
+
+use crate::models::resolve_genie_cache_root;
+
+/// Environment variable overriding the local UDS control socket path.
+pub const CONTROL_SOCKET_ENV: &str = "GENIE_CONTROL_SOCKET";
+
+/// Environment variable overriding the persistent attached-model registry JSON path.
+pub const MODEL_REGISTRY_ENV: &str = "GENIE_REGISTRY";
+
+/// Environment variable setting the default secondary-model idle timeout (e.g. `10m`, `off`).
+pub const IDLE_TIMEOUT_ENV: &str = "GENIE_IDLE_TIMEOUT";
+
+/// Environment variable limiting how many models may reside in Metal memory simultaneously
+/// (`1` by default, or `auto` for UMA-budgeted co-residency).
+pub const MAX_LOADED_MODELS_ENV: &str = "GENIE_MAX_LOADED_MODELS";
+
+/// Default idle timeout for secondary loaded models when more than one model is resident.
+pub const DEFAULT_SECONDARY_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Hard fairness ceiling on a single busy resident epoch before draining for waiting cold queues.
+pub const DEFAULT_MAX_EPOCH_WINDOW: Duration = Duration::from_secs(60);
+
+/// Post-active idle grace window before an un-drained resident model yields to a
+/// waiting cold model, bridging multi-turn agent tool-execution gaps without
+/// delaying switches for models that are already idle or have finished draining.
+pub const DEFAULT_IDLE_SWITCH_GRACE: Duration = Duration::from_secs(5);
+
+/// Target productive-to-switch amortization ratio while a resident model has continuous work
+/// (`epoch_quantum = 2 * T_switch` yields >= 67% GPU duty cycle under heavy mixed contention).
+const AMORTIZE_SWITCH_MULTIPLIER: f64 = 2.0;
+
+/// Starvation-guard ceiling: if a waiting cold model is skipped this many switches in a row,
+/// it enters the strict FIFO starvation-guard tier.
+const MAX_SKIPPED_EPOCHS: usize = 3;
+
+/// Initial switch-cost prior (ms) used only before the first real load measurement.
+const INITIAL_SWITCH_MS_PRIOR: f64 = 2_000.0;
+
+/// Numerical floor (ms) for switch-cost normalization so zero-delay mocks never divide by zero.
+const MIN_MEASURED_SWITCH_MS: f64 = 1.0;
+
+/// Compute-bound prefill cost weight (ms/token) for dimensionless work-vs-switch scoring.
+const PREFILL_MS_PER_TOKEN: f64 = 0.5;
+
+/// UMA memory-bandwidth-bound decode cost weight (ms/token) amortized across concurrent lanes.
+const DECODE_MS_PER_TOKEN: f64 = 12.0;
+
+/// Default single-request duration prior (ms) before the first request completes.
+const INITIAL_REQUEST_MS_PRIOR: f64 = 100.0;
+
+/// Poll interval while waiting in per-model queues so client disconnects and
+/// amortization/fairness deadlines are observed promptly.
+const WAKE_QUEUE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Maximum number of models allowed to reside in Metal memory at the same time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaxLoadedModels {
+    /// Strict cap on simultaneously resident models (default: `1`).
+    Fixed(usize),
+    /// Allow co-residency whenever combined physical UMA footprints fit in budget.
+    Auto,
+}
+
+impl Default for MaxLoadedModels {
+    fn default() -> Self {
+        Self::Fixed(1)
+    }
+}
+
+/// Parse `--max-loaded-models` / `GENIE_MAX_LOADED_MODELS` (`auto` or positive integer).
+pub fn parse_max_loaded_models(raw: &str) -> Result<MaxLoadedModels, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Err("--max-loaded-models must not be empty".to_string());
+    }
+    if trimmed == "auto" {
+        return Ok(MaxLoadedModels::Auto);
+    }
+    let count: usize = trimmed.parse().map_err(|_| {
+        format!("invalid --max-loaded-models '{raw}'; expected a positive integer (e.g. 1, 2) or 'auto'")
+    })?;
+    if count == 0 {
+        return Err("--max-loaded-models must be at least 1 (or 'auto')".to_string());
+    }
+    Ok(MaxLoadedModels::Fixed(count))
+}
+
+/// Resolve the default control socket path (`$GENIE_CONTROL_SOCKET` or `~/.cache/genie/control.sock`).
+pub fn default_control_socket_path() -> PathBuf {
+    if let Ok(explicit) = std::env::var(CONTROL_SOCKET_ENV) {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    resolve_genie_cache_root()
+        .unwrap_or_else(|| PathBuf::from(".cache/genie"))
+        .join("control.sock")
+}
+
+/// Resolve the default persistent attached-model registry path
+/// (`$GENIE_REGISTRY` or `~/.cache/genie/attached-models.json`).
+pub fn default_registry_path() -> PathBuf {
+    if let Ok(explicit) = std::env::var(MODEL_REGISTRY_ENV) {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    resolve_genie_cache_root()
+        .unwrap_or_else(|| PathBuf::from(".cache/genie"))
+        .join("attached-models.json")
+}
+
+/// Parse an idle timeout string (`10m`, `300s`, `1h`, `off`, `none`, `0`).
+///
+/// Returns `Ok(None)` when idle eviction is explicitly disabled (`off`/`none`/`0`).
+pub fn parse_idle_timeout(raw: &str) -> Result<Option<Duration>, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Err("idle timeout must not be empty".to_string());
+    }
+    if matches!(trimmed.as_str(), "off" | "none" | "never" | "0" | "0s") {
+        return Ok(None);
+    }
+    if let Some(hours) = trimmed.strip_suffix('h') {
+        let value: u64 = hours
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid idle timeout '{raw}'"))?;
+        return Ok((value > 0).then(|| Duration::from_secs(value.saturating_mul(3600))));
+    }
+    if let Some(mins) = trimmed.strip_suffix('m') {
+        let value: u64 = mins
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid idle timeout '{raw}'"))?;
+        return Ok((value > 0).then(|| Duration::from_secs(value.saturating_mul(60))));
+    }
+    if let Some(secs) = trimmed.strip_suffix('s') {
+        let value: u64 = secs
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid idle timeout '{raw}'"))?;
+        return Ok((value > 0).then(|| Duration::from_secs(value)));
+    }
+    let value: u64 = trimmed
+        .parse()
+        .map_err(|_| format!("invalid idle timeout '{raw}'; expected e.g. 10m, 300s, or off"))?;
+    Ok((value > 0).then(|| Duration::from_secs(value)))
+}
+
+/// Persisted specification for one attached model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedModelSpec {
+    pub served_model_name: String,
+    pub arguments: Vec<String>,
+    pub created: u64,
+}
+
+/// Metadata extracted cheaply during validation (without opening a Metal engine).
+#[derive(Debug, Clone)]
+pub struct ValidatedModelSpec {
+    pub source_label: String,
+    pub default_context: Option<usize>,
+    pub max_concurrency: usize,
+    pub output_format: OutputFormat,
+    /// `Some(Some(d))` = explicit per-model idle timeout; `Some(None)` = explicitly disabled;
+    /// `None` = inherit server default.
+    pub idle_timeout_override: Option<Option<Duration>>,
+}
+
+/// Prepared on-disk model ready to open on Metal after UMA headroom check.
+pub struct PreparedModel {
+    pub estimated_uma_bytes: u64,
+    pub context: usize,
+    pub max_concurrency: usize,
+    pub output_format: OutputFormat,
+    pub opener: Box<dyn FnOnce() -> Result<LoadedModelHandle, String> + Send>,
+}
+
+/// Live loaded engine handle plus teardown hook.
+pub struct LoadedModelHandle {
+    pub engine: Arc<dyn Engine>,
+    pub shutdown: Box<dyn FnOnce() + Send>,
+    pub context: usize,
+    pub max_concurrency: usize,
+    pub output_format: OutputFormat,
+    pub estimated_uma_bytes: u64,
+}
+
+/// Model validation, preparation/download, and Metal loading seam.
+///
+/// Production code implements this using `hub::download_hf_specs_async` and
+/// `adapter::ResidentEngine::open_with_options`; unit tests plug in a fast
+/// deterministic mock loader.
+pub trait ModelLoader: Send + Sync {
+    /// Validate per-model arguments without downloading weights or opening GPU.
+    fn validate(
+        &self,
+        served_model_name: &str,
+        arguments: &[String],
+    ) -> Result<ValidatedModelSpec, String>;
+
+    /// Ensure model weights are locally available (downloading HF repos if needed)
+    /// and compute its physical UMA residency estimate prior to opening Metal.
+    fn prepare(
+        &self,
+        served_model_name: &str,
+        arguments: &[String],
+    ) -> Result<PreparedModel, String>;
+}
+
+/// Load persisted attached-model specs from `path` (missing file returns empty vec).
+pub fn load_persisted_registry(path: &Path) -> Result<Vec<PersistedModelSpec>, String> {
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|err| format!("failed to read model registry '{}': {err}", path.display()))?;
+    let value: Value = serde_json::from_str(&raw)
+        .map_err(|err| format!("invalid JSON in model registry '{}': {err}", path.display()))?;
+    let Some(models) = value.get("models").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(models.len());
+    for item in models {
+        let Some(name) = item.get("served_model_name").and_then(Value::as_str) else {
+            continue;
+        };
+        let args: Vec<String> = item
+            .get("arguments")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let created = item
+            .get("created")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(unix_now_secs);
+        out.push(PersistedModelSpec {
+            served_model_name: name.to_string(),
+            arguments: args,
+            created,
+        });
+    }
+    Ok(out)
+}
+
+/// Atomically write persisted attached-model specs to `path`.
+pub fn save_persisted_registry(path: &Path, specs: &[PersistedModelSpec]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|err| {
+                format!(
+                    "failed to create registry directory '{}': {err}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    let items: Vec<Value> = specs
+        .iter()
+        .map(|spec| {
+            json!({
+                "served_model_name": spec.served_model_name,
+                "arguments": spec.arguments,
+                "created": spec.created,
+            })
+        })
+        .collect();
+    let payload = serde_json::to_string_pretty(&json!({
+        "version": 1,
+        "models": items,
+    }))
+    .map_err(|err| format!("failed to serialize model registry: {err}"))?;
+
+    let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    fs::write(&tmp_path, payload).map_err(|err| {
+        format!(
+            "failed to write temporary model registry '{}': {err}",
+            tmp_path.display()
+        )
+    })?;
+    fs::rename(&tmp_path, path).map_err(|err| {
+        let _ = fs::remove_file(&tmp_path);
+        format!(
+            "failed to persist model registry '{}': {err}",
+            path.display()
+        )
+    })
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResidencyPhase {
+    Sleeping,
+    Preparing,
+    Loading,
+    Loaded,
+    Unloading,
+}
+
+impl ResidencyPhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Sleeping => "sleeping",
+            Self::Preparing => "downloading",
+            Self::Loading => "loading",
+            Self::Loaded => "loaded",
+            Self::Unloading => "unloading",
+        }
+    }
+}
+
+struct QueuedRequestEntry {
+    ticket_id: u64,
+    estimate: RequestTokenEstimate,
+    enqueued_at: Instant,
+    /// Marked `true` when the scheduler explicitly admits this ticket in a batch
+    /// cohort so its waiting thread can claim a lease immediately on wakeup.
+    admitted: bool,
+}
+
+struct ActiveLeaseMeta {
+    lease_id: u64,
+    started_at: Instant,
+    est_duration_ms: f64,
+}
+
+struct ManagedModelSlot {
+    spec: PersistedModelSpec,
+    source_label: String,
+    phase: ResidencyPhase,
+    generation: u64,
+    /// Set while `detach_model` or `attach_model(--replace)` is draining active
+    /// leases prior to unloading so no new leases or wakes enter this slot.
+    pending_removal: bool,
+    active_leases: Vec<ActiveLeaseMeta>,
+    waiting: VecDeque<QueuedRequestEntry>,
+    engine: Option<Arc<dyn Engine>>,
+    shutdown: Option<Box<dyn FnOnce() + Send>>,
+    context: Option<usize>,
+    max_concurrency: usize,
+    output_format: OutputFormat,
+    /// Current resident UMA footprint (`0` when sleeping so `genie ps` shows `-`).
+    estimated_uma_bytes: u64,
+    /// Last measured UMA footprint remembered across sleep/wake cycles for scheduling.
+    last_known_uma_bytes: u64,
+    idle_timeout: Option<Duration>,
+    last_active_at: Option<Instant>,
+    epoch_started_at: Option<Instant>,
+    ewma_switch_ms: f64,
+    has_measured_switch: bool,
+    ewma_request_ms: f64,
+    has_measured_request: bool,
+    skipped_epochs: usize,
+    last_error: Option<String>,
+}
+
+impl ManagedModelSlot {
+    fn new_sleeping(
+        spec: PersistedModelSpec,
+        valid: ValidatedModelSpec,
+        generation: u64,
+        idle_timeout: Option<Duration>,
+    ) -> Self {
+        let max_concurrency = valid.max_concurrency.max(1);
+        Self {
+            spec,
+            source_label: valid.source_label,
+            phase: ResidencyPhase::Sleeping,
+            generation,
+            pending_removal: false,
+            active_leases: Vec::with_capacity(max_concurrency),
+            waiting: VecDeque::new(),
+            engine: None,
+            shutdown: None,
+            context: valid.default_context,
+            max_concurrency,
+            output_format: valid.output_format,
+            estimated_uma_bytes: 0,
+            last_known_uma_bytes: 0,
+            idle_timeout,
+            last_active_at: None,
+            epoch_started_at: None,
+            ewma_switch_ms: INITIAL_SWITCH_MS_PRIOR,
+            has_measured_switch: false,
+            ewma_request_ms: INITIAL_REQUEST_MS_PRIOR,
+            has_measured_request: false,
+            skipped_epochs: 0,
+            last_error: None,
+        }
+    }
+
+    fn active_requests(&self) -> usize {
+        self.active_leases.len()
+    }
+
+    fn clear_admitted_flags(&mut self) {
+        for entry in &mut self.waiting {
+            entry.admitted = false;
+        }
+    }
+
+    fn effective_switch_ms(&self) -> f64 {
+        self.ewma_switch_ms.max(MIN_MEASURED_SWITCH_MS)
+    }
+
+    fn record_switch_ms(&mut self, measured_ms: f64) {
+        let clamped = measured_ms.max(MIN_MEASURED_SWITCH_MS);
+        if self.has_measured_switch {
+            self.ewma_switch_ms = 0.7 * self.ewma_switch_ms + 0.3 * clamped;
+        } else {
+            self.ewma_switch_ms = clamped;
+            self.has_measured_switch = true;
+        }
+    }
+
+    fn record_request_ms(&mut self, actual_ms: f64) {
+        let clamped = actual_ms.max(0.1);
+        if self.has_measured_request {
+            self.ewma_request_ms = 0.7 * self.ewma_request_ms + 0.3 * clamped;
+        } else {
+            self.ewma_request_ms = clamped;
+            self.has_measured_request = true;
+        }
+    }
+
+    fn estimate_request_ms(&self, est: RequestTokenEstimate) -> f64 {
+        if est.prefill_tokens == 0 && est.decode_tokens == 0 {
+            return if self.has_measured_request {
+                self.ewma_request_ms
+            } else {
+                INITIAL_REQUEST_MS_PRIOR
+            };
+        }
+        (est.prefill_tokens as f64) * PREFILL_MS_PER_TOKEN
+            + (est.decode_tokens as f64) * DECODE_MS_PER_TOKEN
+    }
+
+    fn anchor_remaining_ms(&self, now: Instant) -> f64 {
+        self.active_leases
+            .iter()
+            .map(|lease| {
+                let elapsed = now
+                    .saturating_duration_since(lease.started_at)
+                    .as_secs_f64()
+                    * 1000.0;
+                (lease.est_duration_ms - elapsed).max(0.0)
+            })
+            .fold(0.0_f64, f64::max)
+    }
+
+    fn queued_batch_work_ms(&self) -> f64 {
+        let mut count = 0usize;
+        let mut total_prefill = 0usize;
+        let mut total_decode = 0usize;
+        for entry in &self.waiting {
+            if !entry.admitted {
+                count += 1;
+                total_prefill = total_prefill.saturating_add(entry.estimate.prefill_tokens);
+                total_decode = total_decode.saturating_add(entry.estimate.decode_tokens);
+            }
+        }
+        if count == 0 {
+            return 0.0;
+        }
+        let eff_lanes = count.min(self.max_concurrency.max(1)) as f64;
+        let prefill_ms = (total_prefill as f64) * PREFILL_MS_PER_TOKEN;
+        let decode_ms = ((total_decode as f64) / eff_lanes) * DECODE_MS_PER_TOKEN;
+        prefill_ms + decode_ms
+    }
+
+    fn amortize_quantum(&self, max_waiting_switch_ms: f64, max_epoch: Duration) -> Duration {
+        let self_ms = self.effective_switch_ms();
+        let round_trip_ms = self_ms + max_waiting_switch_ms;
+        let quantum_ms = (AMORTIZE_SWITCH_MULTIPLIER * self_ms).max(round_trip_ms);
+        Duration::from_secs_f64((quantum_ms / 1000.0).min(max_epoch.as_secs_f64()).max(0.0))
+    }
+
+    fn is_idle_and_empty(&self) -> bool {
+        self.active_requests() == 0 && self.waiting.is_empty()
+    }
+
+    fn to_model_entry(&self) -> ModelEntry {
+        ModelEntry {
+            id: self.spec.served_model_name.clone(),
+            created: self.spec.created,
+            limits: Limits {
+                context: self.context.unwrap_or(Limits::default().context),
+                max_concurrency: self.max_concurrency.max(1),
+                ..Limits::default()
+            },
+            output_format: self.output_format,
+        }
+    }
+
+    fn to_info(&self, now: Instant) -> ManagedModelInfo {
+        ManagedModelInfo {
+            served_model_name: self.spec.served_model_name.clone(),
+            source: self.source_label.clone(),
+            state: self.phase.as_str().to_string(),
+            active_requests: self.active_requests(),
+            estimated_uma_bytes: self.estimated_uma_bytes,
+            context: self.context,
+            max_concurrency: self.max_concurrency,
+            idle_timeout_secs: self.idle_timeout.map(|d| d.as_secs()),
+            last_active_secs_ago: self
+                .last_active_at
+                .map(|ts| now.saturating_duration_since(ts).as_secs()),
+            last_error: self.last_error.clone(),
+        }
+    }
+}
+
+struct ManagerState {
+    slots: BTreeMap<String, ManagedModelSlot>,
+    /// Global serialized Metal transition gate: at most one model may load or
+    /// unload Metal GPU memory at any instant so two heavy models can never race
+    /// into UMA concurrently and stall macOS.
+    transition_in_flight: Option<String>,
+    /// Cold model currently elected to prepare and wake next. Deferred until a
+    /// residency slot is free or a resident victim is evictable so the scorer
+    /// sees complete token and batch counts across all waiting queues.
+    scheduled_wake: Option<String>,
+    /// Loaded models currently in Smart Drain to yield residency to waiting cold queues.
+    draining_models: HashSet<String>,
+    /// Cached sum of waiting requests across models that do NOT yet own a
+    /// residency slot (`Sleeping | Preparing | Unloading`) so the single-model
+    /// hot path (`try_acquire_loaded`) checks unmet cold demand in O(1).
+    cold_waiting_requests: usize,
+    next_generation: u64,
+    next_ticket_id: u64,
+    next_lease_id: u64,
+    shutting_down: bool,
+}
+
+impl ManagerState {
+    fn recompute_cold_waiting(&mut self) {
+        self.cold_waiting_requests = self
+            .slots
+            .values()
+            .filter(|s| {
+                !s.pending_removal
+                    && matches!(
+                        s.phase,
+                        ResidencyPhase::Sleeping
+                            | ResidencyPhase::Preparing
+                            | ResidencyPhase::Unloading
+                    )
+            })
+            .map(|s| s.waiting.len())
+            .sum();
+    }
+
+    fn mark_draining(&mut self, model_id: &str) {
+        self.draining_models.insert(model_id.to_string());
+        if let Some(slot) = self.slots.get_mut(model_id) {
+            slot.clear_admitted_flags();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WakeEligibility {
+    None,
+    /// Only sleeping models that fit inside free capacity (without evicting
+    /// any resident model) may be elected.
+    FreeCapacityOnly,
+    /// Either a slot is completely empty or an idle/drained resident victim is
+    /// immediately evictable, so any waiting sleeping model may be elected.
+    Any,
+}
+
+/// Configuration for [`ModelManager`].
+pub struct ModelManagerConfig {
+    pub endpoint: String,
+    pub registry_path: Option<PathBuf>,
+    pub uma_total_bytes: Option<u64>,
+    pub uma_budget_bytes: Option<u64>,
+    pub max_loaded_models: MaxLoadedModels,
+    pub default_idle_timeout: Option<Duration>,
+    /// Hard fairness ceiling on a single busy resident epoch before draining
+    /// to serve waiting cold queues.
+    pub max_epoch_duration: Duration,
+    /// Post-active idle grace window before an un-drained resident model yields
+    /// to a waiting cold model. Bypassed (0 ms) when already idle past the grace
+    /// window or after Smart Drain finishes an amortized epoch.
+    pub idle_switch_grace: Duration,
+}
+
+/// Multi-model lifecycle manager backing inference routing and the UDS control plane.
+pub struct ModelManager {
+    loader: Arc<dyn ModelLoader>,
+    config: ModelManagerConfig,
+    started_at: Instant,
+    state: Mutex<ManagerState>,
+    /// Serializes disk writes to `attached-models.json` outside `self.state`
+    /// so filesystem I/O never stalls the O(1) `try_acquire_loaded` fast path.
+    persist_lock: Mutex<()>,
+    cv: Condvar,
+}
+
+struct TransitionGuard {
+    manager: Arc<ModelManager>,
+    owner: String,
+    armed: bool,
+}
+
+impl TransitionGuard {
+    fn new(manager: Arc<ModelManager>, owner: String) -> Self {
+        Self {
+            manager,
+            owner,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TransitionGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut guard = self.manager.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.transition_in_flight.as_deref() == Some(self.owner.as_str()) {
+            guard.transition_in_flight = None;
+        }
+        self.manager.cv.notify_all();
+    }
+}
+
+/// Panic-safe RAII guard that resets a slot stuck in `Preparing | Loading | Unloading`
+/// back to `Sleeping` if `prepare()`, `opener()`, or `shutdown()` unwinds unexpectedly.
+struct PhaseResetGuard {
+    manager: Arc<ModelManager>,
+    model_id: String,
+    generation: u64,
+    armed: bool,
+}
+
+impl PhaseResetGuard {
+    fn new(manager: Arc<ModelManager>, model_id: String, generation: u64) -> Self {
+        Self {
+            manager,
+            model_id,
+            generation,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PhaseResetGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut guard = self.manager.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = guard.slots.get_mut(&self.model_id) {
+            if slot.generation == self.generation
+                && matches!(
+                    slot.phase,
+                    ResidencyPhase::Preparing | ResidencyPhase::Loading | ResidencyPhase::Unloading
+                )
+            {
+                slot.phase = ResidencyPhase::Sleeping;
+                slot.estimated_uma_bytes = 0;
+                slot.epoch_started_at = None;
+                slot.clear_admitted_flags();
+            }
+        }
+        guard.draining_models.remove(&self.model_id);
+        guard.recompute_cold_waiting();
+        self.manager.cv.notify_all();
+    }
+}
+
+struct ScheduledWakeGuard {
+    manager: Arc<ModelManager>,
+    model_id: String,
+    armed: bool,
+}
+
+impl ScheduledWakeGuard {
+    fn new(manager: Arc<ModelManager>, model_id: String) -> Self {
+        Self {
+            manager,
+            model_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ScheduledWakeGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut guard = self.manager.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.scheduled_wake.as_deref() == Some(self.model_id.as_str()) {
+            guard.scheduled_wake = None;
+        }
+        self.manager.cv.notify_all();
+    }
+}
+
+struct QueueTicketGuard {
+    manager: Arc<ModelManager>,
+    model_id: String,
+    generation: u64,
+    ticket_id: u64,
+    armed: bool,
+}
+
+impl QueueTicketGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for QueueTicketGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut guard = self.manager.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let mut emptied_sleeping_scheduled = false;
+        let mut should_admit_next = false;
+        if let Some(slot) = guard.slots.get_mut(&self.model_id) {
+            if slot.generation == self.generation {
+                slot.waiting.retain(|w| w.ticket_id != self.ticket_id);
+                if slot.phase == ResidencyPhase::Sleeping && slot.waiting.is_empty() {
+                    emptied_sleeping_scheduled = true;
+                }
+                if slot.phase == ResidencyPhase::Loaded && !slot.waiting.is_empty() {
+                    should_admit_next = true;
+                }
+            }
+        }
+        if emptied_sleeping_scheduled
+            && guard.scheduled_wake.as_deref() == Some(self.model_id.as_str())
+        {
+            guard.scheduled_wake = None;
+        }
+        guard.recompute_cold_waiting();
+        self.manager.evaluate_drain_locked(&mut guard, now);
+        if should_admit_next && !guard.draining_models.contains(&self.model_id) {
+            if let Some(slot) = guard.slots.get_mut(&self.model_id) {
+                Self::admit_cohort_on_slot(slot);
+            }
+        }
+        self.manager.cv.notify_all();
+    }
+}
+
+impl QueueTicketGuard {
+    fn admit_cohort_on_slot(slot: &mut ManagedModelSlot) {
+        if slot.pending_removal {
+            return;
+        }
+        let admitted_pending = slot.waiting.iter().filter(|w| w.admitted).count();
+        let available = slot
+            .max_concurrency
+            .saturating_sub(slot.active_requests().saturating_add(admitted_pending));
+        if available == 0 {
+            return;
+        }
+        let mut granted = 0usize;
+        for entry in &mut slot.waiting {
+            if !entry.admitted {
+                entry.admitted = true;
+                granted += 1;
+                if granted >= available {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+struct ActiveLease {
+    manager: Arc<ModelManager>,
+    model_id: String,
+    generation: u64,
+    lease_id: u64,
+    record_timing: bool,
+}
+
+impl Drop for ActiveLease {
+    fn drop(&mut self) {
+        let mut guard = self.manager.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let mut can_admit_waiting = false;
+        if let Some(slot) = guard.slots.get_mut(&self.model_id) {
+            if slot.generation == self.generation {
+                if let Some(pos) = slot
+                    .active_leases
+                    .iter()
+                    .position(|l| l.lease_id == self.lease_id)
+                {
+                    let meta = slot.active_leases.swap_remove(pos);
+                    if self.record_timing {
+                        let actual_ms =
+                            now.saturating_duration_since(meta.started_at).as_secs_f64() * 1000.0;
+                        slot.record_request_ms(actual_ms);
+                    }
+                }
+                slot.last_active_at = Some(now);
+                can_admit_waiting = slot.phase == ResidencyPhase::Loaded
+                    && !slot.pending_removal
+                    && !slot.waiting.is_empty();
+            }
+        }
+        self.manager.evaluate_drain_locked(&mut guard, now);
+        if can_admit_waiting && !guard.draining_models.contains(&self.model_id) {
+            if let Some(slot) = guard.slots.get_mut(&self.model_id) {
+                QueueTicketGuard::admit_cohort_on_slot(slot);
+            }
+        }
+        self.manager.cv.notify_all();
+    }
+}
+
+impl ModelManager {
+    /// Construct a new [`ModelManager`], loading any persisted sleeping models
+    /// from `config.registry_path` when present.
+    pub fn new(
+        loader: Arc<dyn ModelLoader>,
+        config: ModelManagerConfig,
+    ) -> Result<Arc<Self>, String> {
+        let mut slots = BTreeMap::new();
+        let mut next_generation = 1u64;
+
+        if let Some(ref reg_path) = config.registry_path {
+            for spec in load_persisted_registry(reg_path)? {
+                match loader.validate(&spec.served_model_name, &spec.arguments) {
+                    Ok(valid) => {
+                        let idle_timeout = valid
+                            .idle_timeout_override
+                            .unwrap_or(config.default_idle_timeout);
+                        let gen_id = next_generation;
+                        next_generation += 1;
+                        let name = spec.served_model_name.clone();
+                        slots.insert(
+                            name,
+                            ManagedModelSlot::new_sleeping(spec, valid, gen_id, idle_timeout),
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "genie: skipping invalid persisted model '{}': {err}",
+                            spec.served_model_name
+                        );
+                    }
+                }
+            }
+        }
+
+        Ok(Arc::new(Self {
+            loader,
+            config,
+            started_at: Instant::now(),
+            state: Mutex::new(ManagerState {
+                slots,
+                transition_in_flight: None,
+                scheduled_wake: None,
+                draining_models: HashSet::new(),
+                cold_waiting_requests: 0,
+                next_generation,
+                next_ticket_id: 1,
+                next_lease_id: 1,
+                shutting_down: false,
+            }),
+            persist_lock: Mutex::new(()),
+            cv: Condvar::new(),
+        }))
+    }
+
+    fn persist_specs(&self, specs: &[PersistedModelSpec]) -> Result<(), String> {
+        let Some(ref path) = self.config.registry_path else {
+            return Ok(());
+        };
+        let _io_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        save_persisted_registry(path, specs)
+    }
+
+    /// Wait for any in-flight transitions and active leases on `name` to drain,
+    /// then serialize-unload its Metal engine under `transition_in_flight`
+    /// outside `self.state` so `detach` and `attach --replace` never tear down
+    /// an active engine or overlap Metal teardown with another model's load.
+    fn drain_and_unload_for_removal(
+        self: &Arc<Self>,
+        name: &str,
+        allow_missing: bool,
+    ) -> Result<bool, ControlError> {
+        let unload_job = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if guard.shutting_down {
+                    return Err(ControlError::overloaded("server is shutting down"));
+                }
+                let Some(slot) = guard.slots.get_mut(name) else {
+                    if allow_missing {
+                        return Ok(false);
+                    }
+                    return Err(ControlError::not_found(format!(
+                        "model '{name}' is not attached"
+                    )));
+                };
+                if !slot.pending_removal {
+                    slot.pending_removal = true;
+                    slot.clear_admitted_flags();
+                    guard.recompute_cold_waiting();
+                    self.cv.notify_all();
+                }
+                let slot = guard.slots.get(name).expect("slot exists");
+                let busy_phase = matches!(
+                    slot.phase,
+                    ResidencyPhase::Preparing | ResidencyPhase::Loading | ResidencyPhase::Unloading
+                );
+                let busy_leases = slot.active_requests() > 0;
+                let busy_gate =
+                    slot.phase == ResidencyPhase::Loaded && guard.transition_in_flight.is_some();
+                if busy_phase || busy_leases || busy_gate {
+                    guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                if slot.phase != ResidencyPhase::Loaded {
+                    return Ok(false);
+                }
+                guard.transition_in_flight = Some(name.to_string());
+                guard.draining_models.remove(name);
+                let slot = guard.slots.get_mut(name).expect("slot exists");
+                slot.phase = ResidencyPhase::Unloading;
+                let gen_id = slot.generation;
+                let engine = slot.engine.take();
+                let shutdown = slot.shutdown.take();
+                self.cv.notify_all();
+                break (gen_id, engine, shutdown);
+            }
+        };
+
+        let (gen_id, engine, shutdown) = unload_job;
+        let mut transition_guard = TransitionGuard::new(Arc::clone(self), name.to_string());
+        let mut phase_guard = PhaseResetGuard::new(Arc::clone(self), name.to_string(), gen_id);
+        drop(engine);
+        if let Some(f) = shutdown {
+            f();
+        }
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slot) = guard.slots.get_mut(name) {
+                if slot.generation == gen_id {
+                    slot.phase = ResidencyPhase::Sleeping;
+                    slot.estimated_uma_bytes = 0;
+                    slot.epoch_started_at = None;
+                }
+            }
+            if guard.transition_in_flight.as_deref() == Some(name) {
+                guard.transition_in_flight = None;
+            }
+            guard.recompute_cold_waiting();
+            self.cv.notify_all();
+        }
+        phase_guard.disarm();
+        transition_guard.disarm();
+        Ok(true)
+    }
+
+    /// Attach or replace a model spec and optionally preload it into Metal memory.
+    pub fn attach_model(
+        self: &Arc<Self>,
+        request: AttachRequest,
+    ) -> Result<AttachResponse, ControlError> {
+        let name = request.served_model_name.trim().to_string();
+        if name.is_empty() {
+            return Err(ControlError::bad_request(
+                "--served-model-name must not be empty",
+            ));
+        }
+
+        let valid = self
+            .loader
+            .validate(&name, &request.arguments)
+            .map_err(ControlError::bad_request)?;
+        let idle_timeout = valid
+            .idle_timeout_override
+            .unwrap_or(self.config.default_idle_timeout);
+
+        // Fast conflict check before draining if `--replace` was not requested.
+        {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutting_down {
+                return Err(ControlError::overloaded("server is shutting down"));
+            }
+            if guard.slots.contains_key(&name) && !request.replace {
+                return Err(ControlError::conflict(format!(
+                    "model '{name}' is already attached (pass --replace to overwrite)"
+                )));
+            }
+        }
+
+        if request.replace {
+            let _ = self.drain_and_unload_for_removal(&name, true)?;
+        }
+
+        let (replaced, specs_snapshot) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutting_down {
+                return Err(ControlError::overloaded("server is shutting down"));
+            }
+            if guard.slots.contains_key(&name) && !request.replace {
+                return Err(ControlError::conflict(format!(
+                    "model '{name}' is already attached (pass --replace to overwrite)"
+                )));
+            }
+            let prev = guard.slots.remove(&name);
+            let replaced = prev.is_some();
+            if guard.scheduled_wake.as_deref() == Some(name.as_str()) {
+                guard.scheduled_wake = None;
+            }
+            guard.draining_models.remove(&name);
+
+            let gen_id = guard.next_generation;
+            guard.next_generation += 1;
+            let spec = PersistedModelSpec {
+                served_model_name: name.clone(),
+                arguments: request.arguments,
+                created: unix_now_secs(),
+            };
+            guard.slots.insert(
+                name.clone(),
+                ManagedModelSlot::new_sleeping(spec, valid, gen_id, idle_timeout),
+            );
+            guard.recompute_cold_waiting();
+            let specs_snapshot: Vec<PersistedModelSpec> =
+                guard.slots.values().map(|s| s.spec.clone()).collect();
+            self.cv.notify_all();
+            (replaced, specs_snapshot)
+        };
+
+        if let Err(err) = self.persist_specs(&specs_snapshot) {
+            return Err(ControlError::internal(err));
+        }
+
+        if request.preload {
+            // Wake immediately and drop the temporary lease without poisoning
+            // `ewma_request_ms` so the model stays resident and warm.
+            let cancel = Arc::new(AtomicBool::new(false));
+            match self.acquire_model_internal(&name, RequestTokenEstimate::default(), cancel, false)
+            {
+                Ok(_resolved) => {}
+                Err(ResolveModelError::Overloaded(msg)) => {
+                    return Err(ControlError::overloaded(msg));
+                }
+                Err(ResolveModelError::ShuttingDown) => {
+                    return Err(ControlError::overloaded("server is shutting down"));
+                }
+                Err(ResolveModelError::NotFound(m)) => {
+                    return Err(ControlError::not_found(format!(
+                        "model '{m}' was detached while loading"
+                    )));
+                }
+                Err(ResolveModelError::Internal(msg)) => {
+                    return Err(ControlError::internal(msg));
+                }
+            }
+        }
+
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let info = guard
+            .slots
+            .get(&name)
+            .map(|slot| slot.to_info(now))
+            .ok_or_else(|| ControlError::not_found(format!("model '{name}' was detached")))?;
+        Ok(AttachResponse {
+            model: info,
+            replaced,
+        })
+    }
+
+    /// Detach a model by name, draining active requests and serializing Metal
+    /// teardown before removing it from the registry.
+    pub fn detach_model(self: &Arc<Self>, name: &str) -> Result<DetachResponse, ControlError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(ControlError::bad_request(
+                "--served-model-name must not be empty",
+            ));
+        }
+
+        let was_loaded = self.drain_and_unload_for_removal(name, false)?;
+
+        let specs_snapshot = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutting_down {
+                return Err(ControlError::overloaded("server is shutting down"));
+            }
+            let _removed = guard.slots.remove(name).ok_or_else(|| {
+                ControlError::not_found(format!("model '{name}' is not attached"))
+            })?;
+            if guard.scheduled_wake.as_deref() == Some(name) {
+                guard.scheduled_wake = None;
+            }
+            guard.draining_models.remove(name);
+            guard.recompute_cold_waiting();
+            let specs: Vec<PersistedModelSpec> =
+                guard.slots.values().map(|s| s.spec.clone()).collect();
+            self.cv.notify_all();
+            specs
+        };
+
+        if let Err(err) = self.persist_specs(&specs_snapshot) {
+            return Err(ControlError::internal(err));
+        }
+
+        eprintln!("genie: detached model '{name}' (was_loaded={was_loaded})");
+        Ok(DetachResponse {
+            served_model_name: name.to_string(),
+            was_loaded,
+        })
+    }
+
+    /// Evict secondary idle loaded models whose `idle_timeout` has elapsed.
+    ///
+    /// Enforces the **keep-one-alive** invariant: when at most one model is loaded,
+    /// it is never evicted by idle timeout. When multiple models are loaded, an
+    /// actively running model or the single most-recently-active loaded model is
+    /// always protected.
+    pub fn reap_idle_secondary_models(self: &Arc<Self>, now: Instant) -> usize {
+        let mut evicted_count = 0usize;
+        loop {
+            let victim = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.shutting_down || guard.transition_in_flight.is_some() {
+                    break;
+                }
+                let loaded_names: Vec<(String, bool, Option<Instant>)> = guard
+                    .slots
+                    .iter()
+                    .filter(|(_, s)| s.phase == ResidencyPhase::Loaded)
+                    .map(|(k, s)| (k.clone(), s.active_requests() > 0, s.last_active_at))
+                    .collect();
+                // Keep-one-alive: never idle-evict when <= 1 model is loaded.
+                if loaded_names.len() <= 1 {
+                    break;
+                }
+                // Protect actively running models first, then the most-recently-active loaded model.
+                let protected_name = loaded_names
+                    .iter()
+                    .max_by_key(|(_, is_active, ts)| (*is_active, *ts))
+                    .map(|(name, _, _)| name.clone());
+
+                let candidate_name = guard
+                    .slots
+                    .iter()
+                    .filter(|(name, s)| {
+                        s.phase == ResidencyPhase::Loaded
+                            && !s.pending_removal
+                            && s.is_idle_and_empty()
+                            && Some((*name).clone()) != protected_name
+                            && s.idle_timeout.is_some_and(|timeout| {
+                                s.last_active_at
+                                    .is_some_and(|ts| now.saturating_duration_since(ts) >= timeout)
+                            })
+                    })
+                    .min_by_key(|(_, s)| s.last_active_at)
+                    .map(|(name, _)| name.clone());
+
+                let Some(vname) = candidate_name else {
+                    break;
+                };
+                guard.transition_in_flight = Some(vname.clone());
+                guard.draining_models.remove(&vname);
+                let slot = guard.slots.get_mut(&vname).expect("victim exists");
+                slot.phase = ResidencyPhase::Unloading;
+                slot.clear_admitted_flags();
+                let engine = slot.engine.take();
+                let shutdown = slot.shutdown.take();
+                let gen_id = slot.generation;
+                (vname, gen_id, engine, shutdown)
+            };
+
+            let (vname, gen_id, engine, shutdown) = victim;
+            let mut transition_guard = TransitionGuard::new(Arc::clone(self), vname.clone());
+            let mut phase_guard = PhaseResetGuard::new(Arc::clone(self), vname.clone(), gen_id);
+            drop(engine);
+            if let Some(f) = shutdown {
+                f();
+            }
+            {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.transition_in_flight.as_deref() == Some(vname.as_str()) {
+                    guard.transition_in_flight = None;
+                }
+                if let Some(slot) = guard.slots.get_mut(&vname) {
+                    if slot.generation == gen_id {
+                        slot.phase = ResidencyPhase::Sleeping;
+                        slot.estimated_uma_bytes = 0;
+                        slot.epoch_started_at = None;
+                    }
+                }
+                guard.recompute_cold_waiting();
+                self.cv.notify_all();
+            }
+            phase_guard.disarm();
+            transition_guard.disarm();
+            eprintln!("genie: put idle secondary model '{vname}' to sleep");
+            evicted_count += 1;
+        }
+        evicted_count
+    }
+
+    fn mint_lease_locked(
+        self: &Arc<Self>,
+        guard: &mut ManagerState,
+        model_id: &str,
+        estimate: RequestTokenEstimate,
+        now: Instant,
+        record_timing: bool,
+    ) -> ResolvedModel {
+        let lease_id = guard.next_lease_id;
+        guard.next_lease_id += 1;
+        let slot = guard
+            .slots
+            .get_mut(model_id)
+            .expect("mint_lease_locked requires existing loaded slot");
+        let engine = slot
+            .engine
+            .as_ref()
+            .expect("loaded slot must carry engine")
+            .clone();
+        let est_duration_ms = slot.estimate_request_ms(estimate);
+        slot.active_leases.push(ActiveLeaseMeta {
+            lease_id,
+            started_at: now,
+            est_duration_ms,
+        });
+        slot.last_active_at = Some(now);
+        let gen_id = slot.generation;
+        let entry = slot.to_model_entry();
+        let lease: Box<dyn Send + Sync> = Box::new(ActiveLease {
+            manager: Arc::clone(self),
+            model_id: model_id.to_string(),
+            generation: gen_id,
+            lease_id,
+            record_timing,
+        });
+        ResolvedModel {
+            id: entry.id,
+            created: entry.created,
+            engine,
+            limits: entry.limits,
+            output_format: entry.output_format,
+            lease: Some(lease),
+        }
+    }
+
+    /// Fast non-blocking path for already-loaded, uncontended models.
+    ///
+    /// When `cold_waiting_requests == 0`, the requested model is `Loaded`, not
+    /// draining or pending removal, and has no pending queue, this runs inline
+    /// in O(1) without `tokio::task::spawn_blocking` so single-model throughput
+    /// and TTFT have zero measurable overhead.
+    pub fn try_acquire_loaded(
+        self: &Arc<Self>,
+        model_id: &str,
+    ) -> Option<Result<ResolvedModel, ResolveModelError>> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.shutting_down {
+            return Some(Err(ResolveModelError::ShuttingDown));
+        }
+        if guard.cold_waiting_requests > 0 || guard.draining_models.contains(model_id) {
+            return None;
+        }
+        let Some(slot) = guard.slots.get(model_id) else {
+            return Some(Err(ResolveModelError::NotFound(model_id.to_string())));
+        };
+        if slot.phase != ResidencyPhase::Loaded || slot.pending_removal || !slot.waiting.is_empty()
+        {
+            return None;
+        }
+        let now = Instant::now();
+        Some(Ok(self.mint_lease_locked(
+            &mut guard,
+            model_id,
+            RequestTokenEstimate::default(),
+            now,
+            true,
+        )))
+    }
+
+    fn occupied_residency_locked(guard: &ManagerState, exclude: Option<&str>) -> (usize, u64) {
+        let mut occupied_count = 0usize;
+        let mut occupied_bytes = 0u64;
+        for (name, slot) in &guard.slots {
+            if exclude.is_some_and(|ex| ex == name.as_str()) {
+                continue;
+            }
+            if matches!(
+                slot.phase,
+                ResidencyPhase::Loaded | ResidencyPhase::Loading | ResidencyPhase::Unloading
+            ) {
+                occupied_count += 1;
+                occupied_bytes = occupied_bytes.saturating_add(slot.estimated_uma_bytes);
+            }
+        }
+        (occupied_count, occupied_bytes)
+    }
+
+    fn exceeds_capacity(&self, occupied_count: usize, occupied_bytes: u64, needed: u64) -> bool {
+        let exceeds_count = match self.config.max_loaded_models {
+            MaxLoadedModels::Fixed(limit) => occupied_count >= limit.max(1),
+            MaxLoadedModels::Auto => false,
+        };
+        let exceeds_uma = self
+            .config
+            .uma_budget_bytes
+            .filter(|&b| b > 0)
+            .is_some_and(|budget| {
+                occupied_bytes > 0 && needed > 0 && occupied_bytes.saturating_add(needed) > budget
+            });
+        exceeds_count || exceeds_uma
+    }
+
+    /// Returns `true` when `slot` may be evicted right now to make room for a
+    /// waiting cold model:
+    /// - Already in `draining_models` with `active_requests == 0` -> `0 ms` yield.
+    /// - Otherwise, queue is empty AND `now - last_active_at >= idle_switch_grace`
+    ///   so short multi-turn agent tool-execution gaps stay warm while genuinely
+    ///   idle models switch without extra delay.
+    fn is_evictable_for_switch(
+        &self,
+        name: &str,
+        slot: &ManagedModelSlot,
+        guard: &ManagerState,
+        now: Instant,
+    ) -> bool {
+        if slot.phase != ResidencyPhase::Loaded
+            || slot.pending_removal
+            || slot.active_requests() != 0
+        {
+            return false;
+        }
+        if guard.draining_models.contains(name) {
+            return true;
+        }
+        if !slot.waiting.is_empty() {
+            return false;
+        }
+        match slot.last_active_at {
+            Some(last) => now.saturating_duration_since(last) >= self.config.idle_switch_grace,
+            None => true,
+        }
+    }
+
+    /// Evaluate whether any resident `Loaded` model must enter Smart Drain to
+    /// yield residency to waiting cold model queues.
+    fn evaluate_drain_locked(&self, guard: &mut ManagerState, now: Instant) {
+        if guard.cold_waiting_requests == 0 {
+            guard.draining_models.clear();
+            return;
+        }
+
+        let (occupied_count, occupied_bytes) = Self::occupied_residency_locked(guard, None);
+
+        // If `scheduled_wake` is already actively preparing a model whose UMA
+        // footprint exceeds free capacity, we MUST drain a resident victim rather
+        // than short-circuiting on another smaller cold model.
+        let scheduled_needs_eviction = guard
+            .scheduled_wake
+            .as_deref()
+            .and_then(|name| guard.slots.get(name))
+            .is_some_and(|slot| {
+                slot.phase == ResidencyPhase::Preparing
+                    && self.exceeds_capacity(
+                        occupied_count,
+                        occupied_bytes,
+                        slot.last_known_uma_bytes,
+                    )
+            });
+
+        // If no scheduled model needs eviction and at least one sleeping cold
+        // model fits right now without evicting any resident model, keep resident
+        // models running undisturbed.
+        if !scheduled_needs_eviction {
+            let any_cold_fits_free = guard.slots.values().any(|slot| {
+                slot.phase == ResidencyPhase::Sleeping
+                    && !slot.pending_removal
+                    && !slot.waiting.is_empty()
+                    && !self.exceeds_capacity(
+                        occupied_count,
+                        occupied_bytes,
+                        slot.last_known_uma_bytes,
+                    )
+            });
+            if any_cold_fits_free {
+                return;
+            }
+        }
+
+        // If a resident model is already idle past the grace window (or drained)
+        // and immediately evictable, no need to drain another resident model.
+        let has_immediately_evictable = guard
+            .slots
+            .iter()
+            .any(|(name, slot)| self.is_evictable_for_switch(name, slot, guard, now));
+        if has_immediately_evictable {
+            return;
+        }
+
+        // If a model is already draining, let it finish before marking another.
+        if !guard.draining_models.is_empty() {
+            return;
+        }
+
+        let mut oldest_cold_enqueued: Option<Instant> = None;
+        let mut max_waiting_switch_ms = 0.0_f64;
+        for s in guard.slots.values() {
+            if s.pending_removal
+                || !matches!(
+                    s.phase,
+                    ResidencyPhase::Sleeping
+                        | ResidencyPhase::Preparing
+                        | ResidencyPhase::Unloading
+                )
+            {
+                continue;
+            }
+            if let Some(first) = s.waiting.front() {
+                oldest_cold_enqueued = Some(match oldest_cold_enqueued {
+                    Some(prev) => prev.min(first.enqueued_at),
+                    None => first.enqueued_at,
+                });
+                if s.has_measured_switch {
+                    max_waiting_switch_ms = max_waiting_switch_ms.max(s.effective_switch_ms());
+                }
+            }
+        }
+        let oldest_cold_wait = oldest_cold_enqueued
+            .map(|ts| now.saturating_duration_since(ts))
+            .unwrap_or(Duration::ZERO);
+
+        // Pick the LRU resident model whose round-trip epoch amortization quantum
+        // (`max(2 * T_resident, T_resident + max_waiting_T_switch)`, capped by
+        // `max_epoch_duration`) or fairness ceiling has elapsed.
+        let drain_candidate = guard
+            .slots
+            .iter()
+            .filter(|(_, s)| s.phase == ResidencyPhase::Loaded && !s.pending_removal)
+            .filter(|(_, s)| {
+                let epoch_elapsed = s
+                    .epoch_started_at
+                    .map(|ts| now.saturating_duration_since(ts))
+                    .unwrap_or(Duration::MAX);
+                let quantum =
+                    s.amortize_quantum(max_waiting_switch_ms, self.config.max_epoch_duration);
+                epoch_elapsed >= quantum || oldest_cold_wait >= self.config.max_epoch_duration
+            })
+            .min_by_key(|(_, s)| s.last_active_at)
+            .map(|(name, _)| name.clone());
+
+        if let Some(victim) = drain_candidate {
+            guard.mark_draining(&victim);
+        }
+    }
+
+    /// Determine whether the scheduler may elect and wake a sleeping model now:
+    /// - `Any` when an idle/drained resident victim is immediately evictable (or zero loaded).
+    /// - `FreeCapacityOnly` when no victim is evictable yet, so only sleeping models
+    ///   fitting inside free capacity may be elected (preventing a large model from
+    ///   starving a small co-resident model).
+    fn wake_eligibility_locked(&self, guard: &ManagerState, now: Instant) -> WakeEligibility {
+        if guard.transition_in_flight.is_some() || guard.scheduled_wake.is_some() {
+            return WakeEligibility::None;
+        }
+        let (occupied_count, occupied_bytes) = Self::occupied_residency_locked(guard, None);
+        if occupied_count == 0 {
+            return WakeEligibility::Any;
+        }
+        let has_evictable = guard
+            .slots
+            .iter()
+            .any(|(name, s)| self.is_evictable_for_switch(name, s, guard, now));
+        if has_evictable {
+            return WakeEligibility::Any;
+        }
+        let any_fits_free = guard.slots.values().any(|s| {
+            s.phase == ResidencyPhase::Sleeping
+                && !s.pending_removal
+                && !s.waiting.is_empty()
+                && !self.exceeds_capacity(occupied_count, occupied_bytes, s.last_known_uma_bytes)
+        });
+        if any_fits_free {
+            WakeEligibility::FreeCapacityOnly
+        } else {
+            WakeEligibility::None
+        }
+    }
+
+    /// Elect the highest-priority sleeping model queue at the exact switch point
+    /// using:
+    /// 1. Hard starvation guard (`skipped_epochs >= MAX_SKIPPED_EPOCHS` or wait >= `max_epoch_duration` -> FIFO).
+    /// 2. Dimensionless token-aware amortization + continuous-batching fill + HRRN aging score:
+    ///    `score(q) = wait_ms / T_switch + work_ms / (work_ms + T_switch) + 0.5 * batch_fill`.
+    fn elect_next_cold_model_locked(
+        &self,
+        guard: &mut ManagerState,
+        now: Instant,
+        only_fitting_free: bool,
+    ) -> Option<String> {
+        let (occupied_count, occupied_bytes) = Self::occupied_residency_locked(guard, None);
+        let mut candidates: Vec<(String, Instant, usize, f64)> = Vec::new();
+        for (name, slot) in &guard.slots {
+            if slot.phase != ResidencyPhase::Sleeping || slot.pending_removal {
+                continue;
+            }
+            if only_fitting_free
+                && self.exceeds_capacity(occupied_count, occupied_bytes, slot.last_known_uma_bytes)
+            {
+                continue;
+            }
+            let Some(oldest) = slot.waiting.front().map(|w| w.enqueued_at) else {
+                continue;
+            };
+            let switch_ms = slot.effective_switch_ms();
+            let work_ms = slot.queued_batch_work_ms();
+            let wait_ms = now.saturating_duration_since(oldest).as_secs_f64() * 1000.0;
+            let batch_fill = (slot.waiting.len().min(slot.max_concurrency.max(1)) as f64)
+                / (slot.max_concurrency.max(1) as f64);
+            let amortization = work_ms / (work_ms + switch_ms);
+            let aging = wait_ms / switch_ms;
+            let score = aging + amortization + 0.5 * batch_fill;
+            candidates.push((name.clone(), oldest, slot.skipped_epochs, score));
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+
+        // Tier 1: Starvation guard (FIFO among starved queues).
+        let starved_winner = candidates
+            .iter()
+            .filter(|(_, oldest, skips, _)| {
+                *skips >= MAX_SKIPPED_EPOCHS
+                    || now.saturating_duration_since(*oldest) >= self.config.max_epoch_duration
+            })
+            .min_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+            .map(|(name, _, _, _)| name.clone());
+
+        // Tier 2: Maximize dimensionless score (tie-break by earliest arrival, then name).
+        let winner = starved_winner.unwrap_or_else(|| {
+            candidates
+                .iter()
+                .max_by(|a, b| {
+                    a.3.total_cmp(&b.3)
+                        .then_with(|| b.1.cmp(&a.1))
+                        .then_with(|| b.0.cmp(&a.0))
+                })
+                .map(|(name, _, _, _)| name.clone())
+                .expect("candidates is non-empty")
+        });
+
+        for (name, _, _, _) in &candidates {
+            if let Some(slot) = guard.slots.get_mut(name) {
+                if name == &winner {
+                    slot.skipped_epochs = 0;
+                } else {
+                    slot.skipped_epochs = slot.skipped_epochs.saturating_add(1);
+                }
+            }
+        }
+        guard.scheduled_wake = Some(winner.clone());
+        Some(winner)
+    }
+
+    /// Atomically acquire the global Metal transition gate, evict any LRU idle
+    /// or drained resident models required by `--max-loaded-models` or the
+    /// physical UMA budget (waiting cleanly for `shutdown()` to finish before
+    /// any new `open()` begins), and reserve `waking_model` in `Loading` inside
+    /// one mutex critical section.
+    ///
+    /// Returns `(TransitionGuard, unload_elapsed_ms)` so the caller can feed the
+    /// complete `unload_ms + load_ms` measurement into `ewma_switch_ms`.
+    fn reserve_loading_slot(
+        self: &Arc<Self>,
+        waking_model: &str,
+        gen_id: u64,
+        prepared: &PreparedModel,
+        cancel: &CancelToken,
+    ) -> Result<(TransitionGuard, f64), ResolveModelError> {
+        let needed_bytes = prepared.estimated_uma_bytes;
+        let mut total_unload_ms = 0.0_f64;
+
+        loop {
+            let victim = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.shutting_down {
+                    return Err(ResolveModelError::ShuttingDown);
+                }
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(ResolveModelError::Overloaded(format!(
+                        "wake request for '{waking_model}' was cancelled while waiting for UMA headroom"
+                    )));
+                }
+                let Some(slot) = guard.slots.get_mut(waking_model) else {
+                    return Err(ResolveModelError::NotFound(waking_model.to_string()));
+                };
+                if slot.generation != gen_id || slot.pending_removal {
+                    return Err(ResolveModelError::NotFound(waking_model.to_string()));
+                }
+                slot.last_known_uma_bytes = needed_bytes;
+
+                // Wait if another model is currently loading or unloading Metal memory.
+                if guard
+                    .transition_in_flight
+                    .as_deref()
+                    .is_some_and(|active| active != waking_model)
+                {
+                    let (_guard, _) = self
+                        .cv
+                        .wait_timeout(guard, WAKE_QUEUE_POLL_INTERVAL)
+                        .unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+
+                let (occupied_count, occupied_bytes) =
+                    Self::occupied_residency_locked(&guard, Some(waking_model));
+
+                if !self.exceeds_capacity(occupied_count, occupied_bytes, needed_bytes) {
+                    // Atomically hold the transition gate and mark Loading in ONE lock scope.
+                    guard.transition_in_flight = Some(waking_model.to_string());
+                    let slot = guard
+                        .slots
+                        .get_mut(waking_model)
+                        .expect("validated waking slot exists");
+                    slot.phase = ResidencyPhase::Loading;
+                    slot.estimated_uma_bytes = prepared.estimated_uma_bytes;
+                    slot.last_known_uma_bytes = prepared.estimated_uma_bytes;
+                    slot.context = Some(prepared.context);
+                    slot.max_concurrency = prepared.max_concurrency.max(1);
+                    slot.output_format = prepared.output_format;
+                    guard.recompute_cold_waiting();
+                    self.cv.notify_all();
+                    return Ok((
+                        TransitionGuard::new(Arc::clone(self), waking_model.to_string()),
+                        total_unload_ms,
+                    ));
+                }
+
+                let now = Instant::now();
+                self.evaluate_drain_locked(&mut guard, now);
+
+                // Pick an evictable LRU victim: either drained (`0 ms`) or idle
+                // past `idle_switch_grace`.
+                let idle_candidate = guard
+                    .slots
+                    .iter()
+                    .filter(|(name, s)| {
+                        name.as_str() != waking_model
+                            && self.is_evictable_for_switch(name, s, &guard, now)
+                    })
+                    .min_by_key(|(_, s)| s.last_active_at)
+                    .map(|(name, _)| name.clone());
+
+                let Some(vname) = idle_candidate else {
+                    let (_guard, _) = self
+                        .cv
+                        .wait_timeout(guard, WAKE_QUEUE_POLL_INTERVAL)
+                        .unwrap_or_else(|e| e.into_inner());
+                    continue;
+                };
+
+                // Claim transition gate while shutting down victim so no other model
+                // can begin loading until victim's Metal buffers are fully freed.
+                guard.transition_in_flight = Some(waking_model.to_string());
+                let slot = guard.slots.get_mut(&vname).expect("victim exists");
+                slot.phase = ResidencyPhase::Unloading;
+                slot.clear_admitted_flags();
+                let engine = slot.engine.take();
+                let shutdown = slot.shutdown.take();
+                let victim_gen = slot.generation;
+                guard.draining_models.remove(&vname);
+                (vname, victim_gen, engine, shutdown)
+            };
+
+            let (vname, victim_gen, engine, shutdown) = victim;
+            let mut unload_guard = TransitionGuard::new(Arc::clone(self), waking_model.to_string());
+            let mut victim_phase_guard =
+                PhaseResetGuard::new(Arc::clone(self), vname.clone(), victim_gen);
+            eprintln!(
+                "genie: unloading LRU idle model '{vname}' to free residency for '{waking_model}'"
+            );
+            let unload_start = Instant::now();
+            drop(engine);
+            if let Some(f) = shutdown {
+                f();
+            }
+            total_unload_ms += unload_start.elapsed().as_secs_f64() * 1000.0;
+            {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.transition_in_flight.as_deref() == Some(waking_model) {
+                    guard.transition_in_flight = None;
+                }
+                if let Some(slot) = guard.slots.get_mut(&vname) {
+                    if slot.generation == victim_gen {
+                        slot.phase = ResidencyPhase::Sleeping;
+                        slot.estimated_uma_bytes = 0;
+                        slot.epoch_started_at = None;
+                    }
+                }
+                guard.recompute_cold_waiting();
+                self.cv.notify_all();
+            }
+            victim_phase_guard.disarm();
+            unload_guard.disarm();
+        }
+    }
+
+    /// Shut down every loaded engine cleanly on daemon termination and wait for
+    /// any in-flight Metal transition to finish flushing cold caches before returning.
+    pub fn shutdown_all(&self) {
+        struct PendingShutdown {
+            name: String,
+            engine: Option<Arc<dyn Engine>>,
+            shutdown: Box<dyn FnOnce() + Send>,
+        }
+        let shutdowns: Vec<PendingShutdown> = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.shutting_down = true;
+            guard.scheduled_wake = None;
+            guard.draining_models.clear();
+            let mut out = Vec::new();
+            for (name, slot) in &mut guard.slots {
+                slot.clear_admitted_flags();
+                let engine = slot.engine.take();
+                if let Some(f) = slot.shutdown.take() {
+                    out.push(PendingShutdown {
+                        name: name.clone(),
+                        engine,
+                        shutdown: f,
+                    });
+                }
+                slot.phase = ResidencyPhase::Sleeping;
+                slot.estimated_uma_bytes = 0;
+                slot.epoch_started_at = None;
+            }
+            guard.recompute_cold_waiting();
+            self.cv.notify_all();
+            out
+        };
+
+        for item in shutdowns {
+            eprintln!("genie: shutting down resident model '{}'", item.name);
+            drop(item.engine);
+            (item.shutdown)();
+        }
+
+        // Wait (bounded) for any concurrent unload/opener transition to finish
+        // flushing prefix caches or releasing Metal resources before process exit.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.transition_in_flight.is_some() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next_guard, _) = self
+                .cv
+                .wait_timeout(guard, remaining.min(WAKE_QUEUE_POLL_INTERVAL))
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+        }
+    }
+
+    /// Two-level scheduled acquisition: per-model queueing, Smart Drain piggybacking,
+    /// token-aware queue election, serialized Metal switching, and cohort batch admission.
+    pub fn acquire_model(
+        self: &Arc<Self>,
+        model_id: &str,
+        estimate: RequestTokenEstimate,
+        cancel: CancelToken,
+    ) -> Result<ResolvedModel, ResolveModelError> {
+        self.acquire_model_internal(model_id, estimate, cancel, true)
+    }
+
+    fn acquire_model_internal(
+        self: &Arc<Self>,
+        model_id: &str,
+        estimate: RequestTokenEstimate,
+        cancel: CancelToken,
+        record_timing: bool,
+    ) -> Result<ResolvedModel, ResolveModelError> {
+        // Step 1: Fast admission check or enqueue a per-model queue ticket.
+        let (my_gen, ticket_id) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutting_down {
+                return Err(ResolveModelError::ShuttingDown);
+            }
+            if cancel.load(Ordering::SeqCst) {
+                return Err(ResolveModelError::Overloaded(format!(
+                    "request for '{model_id}' was cancelled before model acquisition"
+                )));
+            }
+            let now = Instant::now();
+            self.evaluate_drain_locked(&mut guard, now);
+
+            let is_draining = guard.draining_models.contains(model_id);
+            let has_cold_contention = guard.cold_waiting_requests > 0;
+            let Some(slot) = guard.slots.get(model_id) else {
+                return Err(ResolveModelError::NotFound(model_id.to_string()));
+            };
+            if slot.pending_removal {
+                return Err(ResolveModelError::NotFound(model_id.to_string()));
+            }
+
+            if slot.phase == ResidencyPhase::Loaded && slot.waiting.is_empty() {
+                if !is_draining {
+                    // Under single-model (zero cold contention), never gate concurrency
+                    // here so L2 engine LPM queueing stays untouched. Under multi-model
+                    // contention, keep at most `max_concurrency` in-flight inside L2 so
+                    // Smart Drain completes in one batch cycle.
+                    if !has_cold_contention || slot.active_requests() < slot.max_concurrency {
+                        return Ok(self.mint_lease_locked(
+                            &mut guard,
+                            model_id,
+                            estimate,
+                            now,
+                            record_timing,
+                        ));
+                    }
+                } else if slot.active_requests() > 0
+                    && slot.active_requests() < slot.max_concurrency
+                {
+                    // SGLang LoRADrainer-style Smart Drain piggyback: admit short
+                    // requests that finish within the longest remaining in-flight
+                    // anchor request without extending victim drain time.
+                    let req_ms = slot.estimate_request_ms(estimate);
+                    let anchor_rem = slot.anchor_remaining_ms(now);
+                    if req_ms > 0.0 && req_ms <= anchor_rem {
+                        return Ok(self.mint_lease_locked(
+                            &mut guard,
+                            model_id,
+                            estimate,
+                            now,
+                            record_timing,
+                        ));
+                    }
+                }
+            }
+
+            let ticket_id = guard.next_ticket_id;
+            guard.next_ticket_id += 1;
+            let slot = guard
+                .slots
+                .get_mut(model_id)
+                .expect("validated slot exists");
+            let my_gen = slot.generation;
+            slot.waiting.push_back(QueuedRequestEntry {
+                ticket_id,
+                estimate,
+                enqueued_at: now,
+                admitted: false,
+            });
+            guard.recompute_cold_waiting();
+            self.evaluate_drain_locked(&mut guard, now);
+            self.cv.notify_all();
+            (my_gen, ticket_id)
+        };
+
+        let mut ticket_guard = QueueTicketGuard {
+            manager: Arc::clone(self),
+            model_id: model_id.to_string(),
+            generation: my_gen,
+            ticket_id,
+            armed: true,
+        };
+
+        // Step 2: Wait in our model's queue until either cohort-admitted or elected as
+        // the wake leader for this sleeping model.
+        loop {
+            let wake_job = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.shutting_down {
+                    return Err(ResolveModelError::ShuttingDown);
+                }
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(ResolveModelError::Overloaded(format!(
+                        "request for '{model_id}' was cancelled while queued"
+                    )));
+                }
+                let now = Instant::now();
+                self.evaluate_drain_locked(&mut guard, now);
+
+                let Some(slot) = guard.slots.get(model_id) else {
+                    return Err(ResolveModelError::NotFound(model_id.to_string()));
+                };
+                if slot.generation != my_gen || slot.pending_removal {
+                    return Err(ResolveModelError::NotFound(model_id.to_string()));
+                }
+
+                let my_pos = slot.waiting.iter().position(|w| w.ticket_id == ticket_id);
+                let is_admitted = my_pos.is_some_and(|p| slot.waiting[p].admitted);
+                let is_front = my_pos == Some(0);
+                let is_draining = guard.draining_models.contains(model_id);
+                let phase = slot.phase;
+                let active_requests = slot.active_requests();
+                let max_concurrency = slot.max_concurrency;
+
+                // Path A: Explicitly cohort-admitted (while not draining) OR front of a
+                // loaded non-draining queue with an available concurrency lane.
+                if phase == ResidencyPhase::Loaded
+                    && !is_draining
+                    && (is_admitted
+                        || (is_front
+                            && (guard.cold_waiting_requests == 0
+                                || active_requests < max_concurrency)))
+                {
+                    let slot = guard
+                        .slots
+                        .get_mut(model_id)
+                        .expect("validated slot exists");
+                    if let Some(pos) = slot.waiting.iter().position(|w| w.ticket_id == ticket_id) {
+                        slot.waiting.remove(pos);
+                    }
+                    ticket_guard.disarm();
+                    let resolved =
+                        self.mint_lease_locked(&mut guard, model_id, estimate, now, record_timing);
+                    if let Some(slot) = guard.slots.get_mut(model_id) {
+                        QueueTicketGuard::admit_cohort_on_slot(slot);
+                    }
+                    guard.recompute_cold_waiting();
+                    self.cv.notify_all();
+                    return Ok(resolved);
+                }
+
+                // Path B: Sleeping model election (deferred until capacity is free or a
+                // resident model is immediately evictable).
+                if phase == ResidencyPhase::Sleeping && guard.scheduled_wake.is_none() {
+                    let eligibility = self.wake_eligibility_locked(&guard, now);
+                    if eligibility != WakeEligibility::None {
+                        let only_free = eligibility == WakeEligibility::FreeCapacityOnly;
+                        if let Some(winner) =
+                            self.elect_next_cold_model_locked(&mut guard, now, only_free)
+                        {
+                            self.cv.notify_all();
+                            if winner != model_id {
+                                let (_guard, _) = self
+                                    .cv
+                                    .wait_timeout(guard, WAKE_QUEUE_POLL_INTERVAL)
+                                    .unwrap_or_else(|e| e.into_inner());
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                // Path C: Our model is the elected `scheduled_wake` and we are its front
+                // waiter -> become wake leader and prepare/load the model.
+                if phase == ResidencyPhase::Sleeping
+                    && is_front
+                    && guard.scheduled_wake.as_deref() == Some(model_id)
+                {
+                    let slot = guard
+                        .slots
+                        .get_mut(model_id)
+                        .expect("validated slot exists");
+                    slot.phase = ResidencyPhase::Preparing;
+                    slot.last_error = None;
+                    let args = slot.spec.arguments.clone();
+                    guard.recompute_cold_waiting();
+                    self.cv.notify_all();
+                    args
+                } else {
+                    let (_guard, _) = self
+                        .cv
+                        .wait_timeout(guard, WAKE_QUEUE_POLL_INTERVAL)
+                        .unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+            };
+
+            // Panic-safe RAII guards ensure `scheduled_wake` and `phase` can never
+            // wedge even if `prepare()` or `opener()` unwinds unexpectedly.
+            let mut scheduled_guard =
+                ScheduledWakeGuard::new(Arc::clone(self), model_id.to_string());
+            let mut phase_guard =
+                PhaseResetGuard::new(Arc::clone(self), model_id.to_string(), my_gen);
+            eprintln!("genie: waking model '{model_id}' on demand");
+
+            // Step 3: Prepare / download weights and estimate physical UMA footprint.
+            let prepared = match self.loader.prepare(model_id, &wake_job) {
+                Ok(p) => p,
+                Err(err) => {
+                    self.mark_wake_failed(model_id, my_gen, &err);
+                    phase_guard.disarm();
+                    return Err(ResolveModelError::Internal(err));
+                }
+            };
+
+            // Step 4: Atomically acquire the global Metal transition gate, evict any
+            // LRU idle/drained victim (waiting for shutdown to finish), and mark Loading.
+            let (mut transition_guard, unload_ms) = match self
+                .reserve_loading_slot(model_id, my_gen, &prepared, &cancel)
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let msg = match &err {
+                        ResolveModelError::Overloaded(m) | ResolveModelError::Internal(m) => {
+                            m.clone()
+                        }
+                        ResolveModelError::ShuttingDown => "server is shutting down".to_string(),
+                        ResolveModelError::NotFound(m) => format!("model '{m}' not found"),
+                    };
+                    self.mark_wake_failed(model_id, my_gen, &msg);
+                    phase_guard.disarm();
+                    return Err(err);
+                }
+            };
+
+            // Step 5: Open Metal engine outside the state mutex while holding `transition_guard`.
+            let load_start = Instant::now();
+            let loaded = match (prepared.opener)() {
+                Ok(handle) => handle,
+                Err(err) => {
+                    self.mark_wake_failed(model_id, my_gen, &err);
+                    phase_guard.disarm();
+                    return Err(ResolveModelError::Internal(err));
+                }
+            };
+            let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
+            let total_switch_ms = unload_ms + load_ms;
+
+            // Step 6: Install loaded engine, record measured T_switch, grant our lease,
+            // and cohort-admit up to `max_concurrency - 1` waiting siblings together!
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let still_valid = !guard.shutting_down
+                && guard
+                    .slots
+                    .get(model_id)
+                    .is_some_and(|s| s.generation == my_gen && !s.pending_removal);
+            if !still_valid {
+                let shutting_down = guard.shutting_down;
+                drop(guard);
+                drop(loaded.engine);
+                (loaded.shutdown)();
+                return if shutting_down {
+                    Err(ResolveModelError::ShuttingDown)
+                } else {
+                    Err(ResolveModelError::NotFound(model_id.to_string()))
+                };
+            }
+
+            let now = Instant::now();
+            guard.draining_models.remove(model_id);
+            let slot = guard.slots.get_mut(model_id).expect("slot exists");
+            slot.phase = ResidencyPhase::Loaded;
+            slot.engine = Some(Arc::clone(&loaded.engine));
+            slot.shutdown = Some(loaded.shutdown);
+            slot.context = Some(loaded.context);
+            slot.max_concurrency = loaded.max_concurrency.max(1);
+            slot.output_format = loaded.output_format;
+            slot.estimated_uma_bytes = loaded.estimated_uma_bytes;
+            slot.last_known_uma_bytes = loaded.estimated_uma_bytes;
+            slot.epoch_started_at = Some(now);
+            slot.skipped_epochs = 0;
+            slot.record_switch_ms(total_switch_ms);
+            slot.last_error = None;
+            if let Some(pos) = slot.waiting.iter().position(|w| w.ticket_id == ticket_id) {
+                slot.waiting.remove(pos);
+            }
+            ticket_guard.disarm();
+
+            let resolved =
+                self.mint_lease_locked(&mut guard, model_id, estimate, now, record_timing);
+
+            // Cohort batch admission: wake up to `max_concurrency - 1` queued siblings
+            // simultaneously so Genie's L2 engine receives a full continuous-batching
+            // cohort from step 1!
+            if let Some(slot) = guard.slots.get_mut(model_id) {
+                QueueTicketGuard::admit_cohort_on_slot(slot);
+            }
+
+            if guard.transition_in_flight.as_deref() == Some(model_id) {
+                guard.transition_in_flight = None;
+            }
+            if guard.scheduled_wake.as_deref() == Some(model_id) {
+                guard.scheduled_wake = None;
+            }
+            transition_guard.disarm();
+            phase_guard.disarm();
+            scheduled_guard.disarm();
+            guard.recompute_cold_waiting();
+            self.cv.notify_all();
+            drop(guard);
+
+            eprintln!(
+                "genie: model '{model_id}' is now awake (context={}, switch={:.0}ms)",
+                loaded.context, total_switch_ms
+            );
+            return Ok(resolved);
+        }
+    }
+
+    fn mark_wake_failed(&self, model_id: &str, gen_id: u64, err: &str) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = guard.slots.get_mut(model_id) {
+            if slot.generation == gen_id {
+                slot.phase = ResidencyPhase::Sleeping;
+                slot.estimated_uma_bytes = 0;
+                slot.epoch_started_at = None;
+                slot.clear_admitted_flags();
+                slot.last_error = Some(err.to_string());
+            }
+        }
+        guard.draining_models.remove(model_id);
+        if guard.scheduled_wake.as_deref() == Some(model_id) {
+            guard.scheduled_wake = None;
+        }
+        guard.recompute_cold_waiting();
+        self.cv.notify_all();
+    }
+}
+
+/// Wrapper implementing [`ModelRouter`] + [`ControlHandler`] around `Arc<ModelManager>`.
+#[derive(Clone)]
+pub struct SharedModelManager(pub Arc<ModelManager>);
+
+impl ModelRouter for SharedModelManager {
+    fn list_models(&self) -> Vec<ModelEntry> {
+        let guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .slots
+            .values()
+            .map(ManagedModelSlot::to_model_entry)
+            .collect()
+    }
+
+    fn lookup_model(&self, model_id: &str) -> Option<ModelEntry> {
+        let guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .slots
+            .get(model_id)
+            .map(ManagedModelSlot::to_model_entry)
+    }
+
+    fn try_acquire_loaded(
+        &self,
+        model_id: &str,
+    ) -> Option<Result<ResolvedModel, ResolveModelError>> {
+        self.0.try_acquire_loaded(model_id)
+    }
+
+    fn acquire_model(
+        &self,
+        model_id: &str,
+        estimate: RequestTokenEstimate,
+        cancel: CancelToken,
+    ) -> Result<ResolvedModel, ResolveModelError> {
+        self.0.acquire_model(model_id, estimate, cancel)
+    }
+}
+
+impl ControlHandler for SharedModelManager {
+    fn status(&self) -> ControlStatusResponse {
+        let guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let models = guard.slots.values().map(|s| s.to_info(now)).collect();
+        ControlStatusResponse {
+            pid: std::process::id(),
+            endpoint: self.0.config.endpoint.clone(),
+            uptime_secs: now.saturating_duration_since(self.0.started_at).as_secs(),
+            uma_total_bytes: self.0.config.uma_total_bytes,
+            uma_budget_bytes: self.0.config.uma_budget_bytes,
+            models,
+        }
+    }
+
+    fn attach(&self, request: AttachRequest) -> Result<AttachResponse, ControlError> {
+        self.0.attach_model(request)
+    }
+
+    fn detach(&self, request: DetachRequest) -> Result<DetachResponse, ControlError> {
+        self.0.detach_model(&request.served_model_name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use server::engine::{CancelToken, GenerateParams, Job, Overloaded, SamplingDefaults};
+
+    struct DummyEngine;
+    impl Engine for DummyEngine {
+        fn submit(
+            &self,
+            _params: GenerateParams,
+            _cancel: CancelToken,
+        ) -> Result<Box<dyn Job + Send>, Overloaded> {
+            Err(Overloaded)
+        }
+        fn sampling_defaults(&self) -> SamplingDefaults {
+            SamplingDefaults {
+                temperature: 0.7,
+                top_k: 20,
+                top_p: 0.8,
+                min_p: 0.0,
+                repetition_penalty: 1.0,
+                presence_penalty: 0.0,
+                frequency_penalty: 0.0,
+                suffix_repetition_length: 0,
+            }
+        }
+        fn context_size(&self) -> usize {
+            4096
+        }
+    }
+
+    struct MockLoader {
+        uma_by_name: Mutex<BTreeMap<String, u64>>,
+        load_delay: Duration,
+        shutdown_delay: Duration,
+        max_concurrency: usize,
+        loads: Arc<AtomicUsize>,
+        shutdowns: Arc<AtomicUsize>,
+        live_engines: Arc<AtomicUsize>,
+        peak_live_engines: Arc<AtomicUsize>,
+        load_order: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl MockLoader {
+        fn new(load_delay: Duration) -> Self {
+            Self {
+                uma_by_name: Mutex::new(BTreeMap::new()),
+                load_delay,
+                shutdown_delay: Duration::ZERO,
+                max_concurrency: 4,
+                loads: Arc::new(AtomicUsize::new(0)),
+                shutdowns: Arc::new(AtomicUsize::new(0)),
+                live_engines: Arc::new(AtomicUsize::new(0)),
+                peak_live_engines: Arc::new(AtomicUsize::new(0)),
+                load_order: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn with_shutdown_delay(mut self, shutdown_delay: Duration) -> Self {
+            self.shutdown_delay = shutdown_delay;
+            self
+        }
+
+        fn with_max_concurrency(mut self, max_concurrency: usize) -> Self {
+            self.max_concurrency = max_concurrency.max(1);
+            self
+        }
+
+        fn set_uma(&self, name: &str, bytes: u64) {
+            self.uma_by_name
+                .lock()
+                .unwrap()
+                .insert(name.to_string(), bytes);
+        }
+    }
+
+    impl ModelLoader for MockLoader {
+        fn validate(
+            &self,
+            _served_model_name: &str,
+            arguments: &[String],
+        ) -> Result<ValidatedModelSpec, String> {
+            if arguments.is_empty() {
+                return Err("missing model arguments".to_string());
+            }
+            Ok(ValidatedModelSpec {
+                source_label: arguments.join(" "),
+                default_context: Some(4096),
+                max_concurrency: self.max_concurrency,
+                output_format: OutputFormat::QwenXml,
+                idle_timeout_override: None,
+            })
+        }
+
+        fn prepare(
+            &self,
+            served_model_name: &str,
+            _arguments: &[String],
+        ) -> Result<PreparedModel, String> {
+            let bytes = self
+                .uma_by_name
+                .lock()
+                .unwrap()
+                .get(served_model_name)
+                .copied()
+                .unwrap_or(10 * 1024 * 1024 * 1024);
+            let delay = self.load_delay;
+            let shutdown_delay = self.shutdown_delay;
+            let max_concurrency = self.max_concurrency;
+            let loads = Arc::clone(&self.loads);
+            let shutdowns = Arc::clone(&self.shutdowns);
+            let live = Arc::clone(&self.live_engines);
+            let peak = Arc::clone(&self.peak_live_engines);
+            let load_order = Arc::clone(&self.load_order);
+            let model_name = served_model_name.to_string();
+            Ok(PreparedModel {
+                estimated_uma_bytes: bytes,
+                context: 4096,
+                max_concurrency,
+                output_format: OutputFormat::QwenXml,
+                opener: Box::new(move || {
+                    let current = live.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(current, Ordering::SeqCst);
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                    }
+                    loads.fetch_add(1, Ordering::SeqCst);
+                    load_order.lock().unwrap().push(model_name);
+                    let shutdowns_inner = Arc::clone(&shutdowns);
+                    let live_inner = Arc::clone(&live);
+                    Ok(LoadedModelHandle {
+                        engine: Arc::new(DummyEngine),
+                        shutdown: Box::new(move || {
+                            if !shutdown_delay.is_zero() {
+                                std::thread::sleep(shutdown_delay);
+                            }
+                            live_inner.fetch_sub(1, Ordering::SeqCst);
+                            shutdowns_inner.fetch_add(1, Ordering::SeqCst);
+                        }),
+                        context: 4096,
+                        max_concurrency,
+                        output_format: OutputFormat::QwenXml,
+                        estimated_uma_bytes: bytes,
+                    })
+                }),
+            })
+        }
+    }
+
+    fn temp_registry_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "genie-registry-test-{tag}-{}-{}.json",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn no_cancel() -> CancelToken {
+        Arc::new(AtomicBool::new(false))
+    }
+
+    fn est(prefill_tokens: usize, decode_tokens: usize) -> RequestTokenEstimate {
+        RequestTokenEstimate {
+            prefill_tokens,
+            decode_tokens,
+        }
+    }
+
+    #[test]
+    fn lazy_wake_coalesces_concurrent_requests_and_persists_across_restarts() {
+        let reg_path = temp_registry_path("coalesce");
+        let loader = Arc::new(MockLoader::new(Duration::from_millis(60)));
+        loader.set_uma("alpha", 10);
+        let mgr = ModelManager::new(
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+            ModelManagerConfig {
+                endpoint: "http://127.0.0.1:8000".to_string(),
+                registry_path: Some(reg_path.clone()),
+                uma_total_bytes: Some(64),
+                uma_budget_bytes: Some(48),
+                max_loaded_models: MaxLoadedModels::Fixed(1),
+                default_idle_timeout: Some(Duration::from_secs(60)),
+                max_epoch_duration: DEFAULT_MAX_EPOCH_WINDOW,
+                idle_switch_grace: Duration::ZERO,
+            },
+        )
+        .unwrap();
+
+        let attach_resp = mgr
+            .attach_model(AttachRequest {
+                served_model_name: "alpha".to_string(),
+                arguments: vec!["--model".to_string(), "/tmp/a".to_string()],
+                preload: false,
+                replace: false,
+            })
+            .unwrap();
+        assert_eq!(attach_resp.model.state, "sleeping");
+        assert_eq!(loader.loads.load(Ordering::SeqCst), 0);
+
+        // 4 concurrent requests wake "alpha" exactly ONCE.
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let m = Arc::clone(&mgr);
+            threads.push(std::thread::spawn(move || {
+                let resolved = m
+                    .acquire_model("alpha", est(256, 64), no_cancel())
+                    .expect("wake succeeds");
+                assert_eq!(resolved.id, "alpha");
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(loader.loads.load(Ordering::SeqCst), 1);
+
+        // Fast non-blocking path hits immediately once loaded with zero cold queues.
+        let fast = mgr
+            .try_acquire_loaded("alpha")
+            .expect("fast path hits")
+            .expect("loaded ok");
+        assert_eq!(fast.id, "alpha");
+        drop(fast);
+
+        // Restarting a fresh ModelManager reloads "alpha" in sleeping state.
+        let mgr2 = ModelManager::new(
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+            ModelManagerConfig {
+                endpoint: "http://127.0.0.1:8000".to_string(),
+                registry_path: Some(reg_path.clone()),
+                uma_total_bytes: Some(64),
+                uma_budget_bytes: Some(48),
+                max_loaded_models: MaxLoadedModels::Fixed(1),
+                default_idle_timeout: Some(Duration::from_secs(60)),
+                max_epoch_duration: DEFAULT_MAX_EPOCH_WINDOW,
+                idle_switch_grace: Duration::ZERO,
+            },
+        )
+        .unwrap();
+        let status = SharedModelManager(mgr2).status();
+        assert_eq!(status.models.len(), 1);
+        assert_eq!(status.models[0].served_model_name, "alpha");
+        assert_eq!(status.models[0].state, "sleeping");
+
+        mgr.shutdown_all();
+        assert_eq!(loader.shutdowns.load(Ordering::SeqCst), 1);
+        let _ = fs::remove_file(&reg_path);
+    }
+
+    #[test]
+    fn serialized_transition_prevents_concurrent_double_load() {
+        // Two heavy models waking at the exact same millisecond under slow load
+        // and slow shutdown MUST strictly serialize: peak live Metal engines == 1!
+        let loader = Arc::new(
+            MockLoader::new(Duration::from_millis(80))
+                .with_shutdown_delay(Duration::from_millis(60)),
+        );
+        loader.set_uma("qwen4", 35);
+        loader.set_uma("inkling2", 35);
+        let mgr = ModelManager::new(
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+            ModelManagerConfig {
+                endpoint: "http://127.0.0.1:8000".to_string(),
+                registry_path: None,
+                uma_total_bytes: Some(64),
+                uma_budget_bytes: Some(48),
+                max_loaded_models: MaxLoadedModels::Auto,
+                default_idle_timeout: Some(Duration::from_secs(60)),
+                max_epoch_duration: Duration::from_secs(30),
+                idle_switch_grace: Duration::ZERO,
+            },
+        )
+        .unwrap();
+
+        for name in ["qwen4", "inkling2"] {
+            mgr.attach_model(AttachRequest {
+                served_model_name: name.to_string(),
+                arguments: vec!["--model".to_string(), format!("/tmp/{name}")],
+                preload: false,
+                replace: false,
+            })
+            .unwrap();
+        }
+
+        let m1 = Arc::clone(&mgr);
+        let m2 = Arc::clone(&mgr);
+        let t1 = std::thread::spawn(move || {
+            let lease = m1
+                .acquire_model("qwen4", est(512, 128), no_cancel())
+                .expect("wake qwen4");
+            std::thread::sleep(Duration::from_millis(30));
+            drop(lease);
+        });
+        let t2 = std::thread::spawn(move || {
+            let lease = m2
+                .acquire_model("inkling2", est(512, 128), no_cancel())
+                .expect("wake inkling2");
+            std::thread::sleep(Duration::from_millis(30));
+            drop(lease);
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        assert_eq!(
+            loader.peak_live_engines.load(Ordering::SeqCst),
+            1,
+            "two oversized models must NEVER reside in Metal memory concurrently"
+        );
+        assert_eq!(loader.loads.load(Ordering::SeqCst), 2);
+        assert_eq!(loader.shutdowns.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn work_conserving_idle_switch_has_zero_artificial_delay() {
+        // When the resident model is completely idle (active == 0, queue empty),
+        // switching to another model happens immediately with zero cooldown wait.
+        let loader = Arc::new(MockLoader::new(Duration::from_millis(10)));
+        loader.set_uma("m1", 30);
+        loader.set_uma("m2", 30);
+        let mgr = ModelManager::new(
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+            ModelManagerConfig {
+                endpoint: "http://127.0.0.1:8000".to_string(),
+                registry_path: None,
+                uma_total_bytes: Some(64),
+                uma_budget_bytes: Some(48),
+                max_loaded_models: MaxLoadedModels::Fixed(1),
+                default_idle_timeout: Some(Duration::from_secs(60)),
+                max_epoch_duration: DEFAULT_MAX_EPOCH_WINDOW,
+                idle_switch_grace: Duration::ZERO,
+            },
+        )
+        .unwrap();
+
+        for name in ["m1", "m2"] {
+            mgr.attach_model(AttachRequest {
+                served_model_name: name.to_string(),
+                arguments: vec!["--model".to_string(), format!("/tmp/{name}")],
+                preload: false,
+                replace: false,
+            })
+            .unwrap();
+        }
+
+        // Load m1 and finish immediately so m1 is idle with empty queue.
+        drop(
+            mgr.acquire_model("m1", est(128, 32), no_cancel())
+                .expect("wake m1"),
+        );
+
+        let t0 = Instant::now();
+        let lease_m2 = mgr
+            .acquire_model("m2", est(128, 32), no_cancel())
+            .expect("immediate idle switch to m2");
+        let elapsed = t0.elapsed();
+        drop(lease_m2);
+
+        assert!(
+            elapsed < Duration::from_millis(120),
+            "work-conserving idle switch stalled unexpectedly: {elapsed:?}"
+        );
+        assert_eq!(loader.shutdowns.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn smart_drain_piggybacks_short_request_and_holds_long_request() {
+        // SGLang LoRADrainer-style Smart Drain:
+        // While m1 is draining with an in-flight anchor (~2400ms estimated remaining),
+        // a tiny m1 request (~128ms) piggybacks immediately without extending drain,
+        // whereas a huge m1 request (~6000ms) queues for m1's next epoch so m2 wakes
+        // as soon as the anchor completes.
+        let loader = Arc::new(MockLoader::new(Duration::from_millis(5)).with_max_concurrency(4));
+        loader.set_uma("m1", 30);
+        loader.set_uma("m2", 30);
+        let mgr = ModelManager::new(
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+            ModelManagerConfig {
+                endpoint: "http://127.0.0.1:8000".to_string(),
+                registry_path: None,
+                uma_total_bytes: Some(64),
+                uma_budget_bytes: Some(48),
+                max_loaded_models: MaxLoadedModels::Fixed(1),
+                default_idle_timeout: Some(Duration::from_secs(60)),
+                max_epoch_duration: Duration::from_secs(30),
+                idle_switch_grace: Duration::ZERO,
+            },
+        )
+        .unwrap();
+
+        for name in ["m1", "m2"] {
+            mgr.attach_model(AttachRequest {
+                served_model_name: name.to_string(),
+                arguments: vec!["--model".to_string(), format!("/tmp/{name}")],
+                preload: false,
+                replace: false,
+            })
+            .unwrap();
+        }
+
+        // Start a long anchor request on m1 (200 decode tokens ~= 2400ms estimate).
+        let anchor_lease = mgr
+            .acquire_model("m1", est(64, 200), no_cancel())
+            .expect("wake m1 anchor");
+
+        // Wait past m1's short amortize quantum (2 * ~5ms = ~10ms), then enqueue m2
+        // so m1 enters Smart Drain.
+        std::thread::sleep(Duration::from_millis(30));
+        let mgr_m2 = Arc::clone(&mgr);
+        let m2_thread =
+            std::thread::spawn(move || mgr_m2.acquire_model("m2", est(256, 64), no_cancel()));
+        std::thread::sleep(Duration::from_millis(30));
+
+        {
+            let guard = mgr.state.lock().unwrap();
+            assert!(
+                guard.draining_models.contains("m1"),
+                "m1 must enter Smart Drain once amortize quantum elapses with m2 waiting"
+            );
+        }
+
+        // Short piggyback request (16 prefill + 10 decode ~= 128ms << 2400ms anchor)
+        // MUST be admitted immediately without blocking!
+        let t_short = Instant::now();
+        let short_lease = mgr
+            .acquire_model("m1", est(16, 10), no_cancel())
+            .expect("short piggyback admitted immediately");
+        assert!(
+            t_short.elapsed() < Duration::from_millis(40),
+            "short piggyback should not block during Smart Drain"
+        );
+        drop(short_lease);
+
+        // Long request (500 decode ~= 6000ms >> anchor) MUST NOT piggyback; it must
+        // queue behind m2's switch so m2 runs as soon as anchor_lease drops!
+        let mgr_long = Arc::clone(&mgr);
+        let long_done = Arc::new(AtomicBool::new(false));
+        let long_done_flag = Arc::clone(&long_done);
+        let long_thread = std::thread::spawn(move || {
+            let lease = mgr_long
+                .acquire_model("m1", est(128, 500), no_cancel())
+                .expect("long m1 runs after m2");
+            long_done_flag.store(true, Ordering::SeqCst);
+            drop(lease);
+        });
+        std::thread::sleep(Duration::from_millis(35));
+        assert!(
+            !long_done.load(Ordering::SeqCst),
+            "long m1 request must be held in m1.waiting instead of extending Smart Drain"
+        );
+
+        // Drop anchor_lease: m2 wakes FIRST, then after m2 drops, m1 wakes for the held long request.
+        drop(anchor_lease);
+        let m2_lease = m2_thread.join().unwrap().expect("m2 wakes cleanly");
+        assert!(
+            !long_done.load(Ordering::SeqCst),
+            "m2 must execute before m1's next epoch serves the held long request"
+        );
+        drop(m2_lease);
+        long_thread.join().unwrap();
+        assert!(long_done.load(Ordering::SeqCst));
+
+        let order = loader.load_order.lock().unwrap().clone();
+        assert_eq!(order, vec!["m1", "m2", "m1"]);
+    }
+
+    #[test]
+    fn token_aware_queue_election_prefers_higher_batch_work_and_enforces_starvation_guard() {
+        let loader = Arc::new(MockLoader::new(Duration::ZERO).with_max_concurrency(4));
+        loader.set_uma("small", 30);
+        loader.set_uma("batch", 30);
+        let mgr = ModelManager::new(
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+            ModelManagerConfig {
+                endpoint: "http://127.0.0.1:8000".to_string(),
+                registry_path: None,
+                uma_total_bytes: Some(64),
+                uma_budget_bytes: Some(48),
+                max_loaded_models: MaxLoadedModels::Fixed(1),
+                default_idle_timeout: Some(Duration::from_secs(60)),
+                max_epoch_duration: Duration::from_secs(60),
+                idle_switch_grace: Duration::ZERO,
+            },
+        )
+        .unwrap();
+
+        for name in ["small", "batch"] {
+            mgr.attach_model(AttachRequest {
+                served_model_name: name.to_string(),
+                arguments: vec!["--model".to_string(), format!("/tmp/{name}")],
+                preload: false,
+                replace: false,
+            })
+            .unwrap();
+        }
+
+        // Populate both sleeping queues at the same timestamp:
+        // - "small": 1 tiny request (16 prefill, 8 decode)
+        // - "batch": 4 large requests filling max_concurrency=4 (2048 prefill, 256 decode each)
+        let now = Instant::now();
+        {
+            let mut guard = mgr.state.lock().unwrap();
+            guard
+                .slots
+                .get_mut("small")
+                .unwrap()
+                .waiting
+                .push_back(QueuedRequestEntry {
+                    ticket_id: 1,
+                    estimate: est(16, 8),
+                    enqueued_at: now,
+                    admitted: false,
+                });
+            for i in 0..4 {
+                guard
+                    .slots
+                    .get_mut("batch")
+                    .unwrap()
+                    .waiting
+                    .push_back(QueuedRequestEntry {
+                        ticket_id: 10 + i,
+                        estimate: est(2048, 256),
+                        enqueued_at: now,
+                        admitted: false,
+                    });
+            }
+
+            // Round 1..MAX_SKIPPED_EPOCHS: "batch" wins on higher token work + batch fill,
+            // incrementing "small".skipped_epochs each time.
+            for expected_skips in 1..=MAX_SKIPPED_EPOCHS {
+                guard.scheduled_wake = None;
+                let winner = mgr
+                    .elect_next_cold_model_locked(&mut guard, now, false)
+                    .expect("winner selected");
+                assert_eq!(winner, "batch");
+                assert_eq!(guard.slots["small"].skipped_epochs, expected_skips);
+            }
+
+            // Next election: "small" hits MAX_SKIPPED_EPOCHS starvation guard -> MUST win!
+            guard.scheduled_wake = None;
+            let forced_winner = mgr
+                .elect_next_cold_model_locked(&mut guard, now, false)
+                .expect("starved queue wins");
+            assert_eq!(
+                forced_winner, "small",
+                "starvation guard must promote skipped small queue after MAX_SKIPPED_EPOCHS"
+            );
+            assert_eq!(guard.slots["small"].skipped_epochs, 0);
+        }
+    }
+
+    #[test]
+    fn cohort_batch_admission_wakes_max_concurrency_siblings_together() {
+        // 6 requests queue for sleeping m2 (max_concurrency = 4) while m1 is busy.
+        // Once m1 drops and m2 wakes, 4 requests are admitted simultaneously into L2
+        // continuous batching while 2 remain queued in m2.waiting until slots free up.
+        let loader = Arc::new(MockLoader::new(Duration::from_millis(20)).with_max_concurrency(4));
+        loader.set_uma("m1", 30);
+        loader.set_uma("m2", 30);
+        let mgr = ModelManager::new(
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+            ModelManagerConfig {
+                endpoint: "http://127.0.0.1:8000".to_string(),
+                registry_path: None,
+                uma_total_bytes: Some(64),
+                uma_budget_bytes: Some(48),
+                max_loaded_models: MaxLoadedModels::Fixed(1),
+                default_idle_timeout: Some(Duration::from_secs(60)),
+                max_epoch_duration: Duration::from_secs(30),
+                idle_switch_grace: Duration::ZERO,
+            },
+        )
+        .unwrap();
+
+        for name in ["m1", "m2"] {
+            mgr.attach_model(AttachRequest {
+                served_model_name: name.to_string(),
+                arguments: vec!["--model".to_string(), format!("/tmp/{name}")],
+                preload: false,
+                replace: false,
+            })
+            .unwrap();
+        }
+
+        // Hold m1 so all 6 m2 requests accumulate in m2.waiting before m2 wakes.
+        let m1_lease = mgr
+            .acquire_model("m1", est(128, 32), no_cancel())
+            .expect("wake m1");
+
+        let active_m2 = Arc::new(AtomicUsize::new(0));
+        let peak_m2 = Arc::new(AtomicUsize::new(0));
+        let mut threads = Vec::new();
+        for _ in 0..6 {
+            let m = Arc::clone(&mgr);
+            let active = Arc::clone(&active_m2);
+            let peak = Arc::clone(&peak_m2);
+            threads.push(std::thread::spawn(move || {
+                let lease = m
+                    .acquire_model("m2", est(256, 64), no_cancel())
+                    .expect("m2 request admitted");
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(cur, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(60));
+                active.fetch_sub(1, Ordering::SeqCst);
+                drop(lease);
+            }));
+        }
+
+        std::thread::sleep(Duration::from_millis(35));
+        drop(m1_lease);
+        for t in threads {
+            t.join().unwrap();
+        }
+
+        assert_eq!(loader.loads.load(Ordering::SeqCst), 2);
+        assert!(
+            peak_m2.load(Ordering::SeqCst) >= 4,
+            "cohort batch admission should run up to max_concurrency=4 siblings concurrently (got peak={})",
+            peak_m2.load(Ordering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn hot_model_reuse_queues_cold_wake_until_idle_and_honors_cancel() {
+        let loader = Arc::new(MockLoader::new(Duration::from_millis(40)).with_max_concurrency(4));
+        loader.set_uma("m1", 30);
+        loader.set_uma("m2", 30);
+        let mgr = ModelManager::new(
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+            ModelManagerConfig {
+                endpoint: "http://127.0.0.1:8000".to_string(),
+                registry_path: None,
+                uma_total_bytes: Some(64),
+                uma_budget_bytes: Some(48),
+                max_loaded_models: MaxLoadedModels::Fixed(1),
+                default_idle_timeout: Some(Duration::from_secs(60)),
+                max_epoch_duration: Duration::from_secs(30),
+                idle_switch_grace: Duration::ZERO,
+            },
+        )
+        .unwrap();
+
+        for name in ["m1", "m2"] {
+            mgr.attach_model(AttachRequest {
+                served_model_name: name.to_string(),
+                arguments: vec!["--model".to_string(), format!("/tmp/{name}")],
+                preload: false,
+                replace: false,
+            })
+            .unwrap();
+        }
+
+        // 1. Hold active lease on m1: a cancelled wake for m2 drops out cleanly
+        //    without evicting m1.
+        let lease_m1 = mgr
+            .acquire_model("m1", est(128, 64), no_cancel())
+            .expect("wake m1");
+        let cancel_m2 = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel_m2);
+        let mgr_c = Arc::clone(&mgr);
+        let cancelled_waiter =
+            std::thread::spawn(move || mgr_c.acquire_model("m2", est(128, 64), cancel_m2));
+        std::thread::sleep(Duration::from_millis(20));
+        // While m2 is waiting and m1 is inside its amortize quantum (~80ms),
+        // another request for online m1 reuses m1 immediately!
+        let reuse_m1 = mgr
+            .acquire_model("m1", est(64, 32), no_cancel())
+            .expect("online m1 reused immediately");
+        drop(reuse_m1);
+        cancel_trigger.store(true, Ordering::SeqCst);
+        let err = cancelled_waiter
+            .join()
+            .unwrap()
+            .err()
+            .expect("cancelled waiter returns error");
+        assert!(matches!(err, ResolveModelError::Overloaded(_)));
+        assert_eq!(loader.shutdowns.load(Ordering::SeqCst), 0);
+
+        // 2. Now enqueue a real wake for m2 while m1 is busy, then drop m1's lease:
+        //    m2 waits cleanly and switches in once m1 finishes (no spurious 503!).
+        let mgr_w = Arc::clone(&mgr);
+        let waiter =
+            std::thread::spawn(move || mgr_w.acquire_model("m2", est(128, 64), no_cancel()));
+        std::thread::sleep(Duration::from_millis(30));
+        drop(lease_m1);
+        let lease_m2 = waiter.join().unwrap().expect("m2 wakes once m1 is idle");
+        drop(lease_m2);
+
+        let status = SharedModelManager(Arc::clone(&mgr)).status();
+        let m1 = status
+            .models
+            .iter()
+            .find(|m| m.served_model_name == "m1")
+            .unwrap();
+        let m2 = status
+            .models
+            .iter()
+            .find(|m| m.served_model_name == "m2")
+            .unwrap();
+        assert_eq!(m1.state, "sleeping");
+        assert_eq!(m2.state, "loaded");
+        assert_eq!(loader.shutdowns.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn keep_one_alive_sleeps_only_secondary_idle_models() {
+        let loader = Arc::new(MockLoader::new(Duration::ZERO));
+        loader.set_uma("m1", 10);
+        loader.set_uma("m2", 10);
+        let mgr = ModelManager::new(
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+            ModelManagerConfig {
+                endpoint: "http://127.0.0.1:8000".to_string(),
+                registry_path: None,
+                uma_total_bytes: Some(64),
+                uma_budget_bytes: Some(48),
+                max_loaded_models: MaxLoadedModels::Auto,
+                default_idle_timeout: Some(Duration::from_secs(5)),
+                max_epoch_duration: DEFAULT_MAX_EPOCH_WINDOW,
+                idle_switch_grace: Duration::ZERO,
+            },
+        )
+        .unwrap();
+
+        for name in ["m1", "m2"] {
+            mgr.attach_model(AttachRequest {
+                served_model_name: name.to_string(),
+                arguments: vec!["--model".to_string(), format!("/tmp/{name}")],
+                preload: false,
+                replace: false,
+            })
+            .unwrap();
+        }
+
+        // Wake m1 first, then m2 (both fit in UMA simultaneously: 10 + 10 <= 48).
+        drop(mgr.acquire_model("m1", est(64, 32), no_cancel()).unwrap());
+        std::thread::sleep(Duration::from_millis(5));
+        drop(mgr.acquire_model("m2", est(64, 32), no_cancel()).unwrap());
+
+        // Advance past idle_timeout: m1 sleeps, while most-recent m2 stays alive!
+        let evicted = mgr.reap_idle_secondary_models(Instant::now() + Duration::from_secs(60));
+        assert_eq!(evicted, 1);
+        let status = SharedModelManager(Arc::clone(&mgr)).status();
+        assert_eq!(
+            status
+                .models
+                .iter()
+                .find(|m| m.served_model_name == "m1")
+                .unwrap()
+                .state,
+            "sleeping"
+        );
+        assert_eq!(
+            status
+                .models
+                .iter()
+                .find(|m| m.served_model_name == "m2")
+                .unwrap()
+                .state,
+            "loaded"
+        );
+
+        // Even far into the future, the sole active model m2 stays alive.
+        let evicted_again =
+            mgr.reap_idle_secondary_models(Instant::now() + Duration::from_secs(3600));
+        assert_eq!(evicted_again, 0);
+    }
+
+    #[test]
+    fn parse_idle_timeout_and_residency_knobs() {
+        assert_eq!(
+            parse_idle_timeout("10m").unwrap(),
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(
+            parse_idle_timeout("30s").unwrap(),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            parse_idle_timeout("2h").unwrap(),
+            Some(Duration::from_secs(7200))
+        );
+        assert_eq!(parse_idle_timeout("off").unwrap(), None);
+        assert_eq!(parse_idle_timeout("none").unwrap(), None);
+        assert_eq!(parse_idle_timeout("0").unwrap(), None);
+        assert!(parse_idle_timeout("bogus").is_err());
+
+        assert_eq!(
+            parse_max_loaded_models("1").unwrap(),
+            MaxLoadedModels::Fixed(1)
+        );
+        assert_eq!(
+            parse_max_loaded_models("2").unwrap(),
+            MaxLoadedModels::Fixed(2)
+        );
+        assert_eq!(
+            parse_max_loaded_models("auto").unwrap(),
+            MaxLoadedModels::Auto
+        );
+        assert!(parse_max_loaded_models("0").is_err());
+        assert!(parse_max_loaded_models("bogus").is_err());
+    }
+
+    #[test]
+    fn detach_waits_for_active_leases_and_serializes_metal_teardown() {
+        let loader = Arc::new(
+            MockLoader::new(Duration::from_millis(30))
+                .with_shutdown_delay(Duration::from_millis(60)),
+        );
+        loader.set_uma("m1", 35);
+        loader.set_uma("m2", 35);
+        let mgr = ModelManager::new(
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+            ModelManagerConfig {
+                endpoint: "http://127.0.0.1:8000".to_string(),
+                registry_path: None,
+                uma_total_bytes: Some(64),
+                uma_budget_bytes: Some(48),
+                max_loaded_models: MaxLoadedModels::Fixed(1),
+                default_idle_timeout: Some(Duration::from_secs(60)),
+                max_epoch_duration: DEFAULT_MAX_EPOCH_WINDOW,
+                idle_switch_grace: Duration::ZERO,
+            },
+        )
+        .unwrap();
+
+        for name in ["m1", "m2"] {
+            mgr.attach_model(AttachRequest {
+                served_model_name: name.to_string(),
+                arguments: vec!["--model".to_string(), format!("/tmp/{name}")],
+                preload: false,
+                replace: false,
+            })
+            .unwrap();
+        }
+
+        let lease_m1 = mgr
+            .acquire_model("m1", est(128, 64), no_cancel())
+            .expect("wake m1");
+
+        // Start detaching m1 while lease_m1 is active: detach must wait for lease_m1!
+        let mgr_d = Arc::clone(&mgr);
+        let detach_thread = std::thread::spawn(move || mgr_d.detach_model("m1"));
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            loader.shutdowns.load(Ordering::SeqCst),
+            0,
+            "detach must not shut down a model while active leases are held"
+        );
+
+        // Concurrently wake m2 while m1 is detaching: m2 must serialize behind m1's shutdown!
+        let mgr_m2 = Arc::clone(&mgr);
+        let m2_thread =
+            std::thread::spawn(move || mgr_m2.acquire_model("m2", est(128, 64), no_cancel()));
+
+        drop(lease_m1);
+        let detach_resp = detach_thread.join().unwrap().expect("detach succeeds");
+        assert!(detach_resp.was_loaded);
+        let lease_m2 = m2_thread.join().unwrap().expect("m2 wakes after detach");
+        drop(lease_m2);
+
+        assert_eq!(
+            loader.peak_live_engines.load(Ordering::SeqCst),
+            1,
+            "detach teardown and next wake must strictly serialize on Metal"
+        );
+    }
+
+    #[test]
+    fn free_capacity_election_does_not_deadlock_with_oversized_cold_model() {
+        // Under Auto (48G budget): m_busy (30G) is loaded and active;
+        // m_small (10G) fits free alongside m_busy, while m_big (35G) needs eviction.
+        // Free-capacity election MUST elect m_small instead of letting m_big wedge.
+        let loader = Arc::new(MockLoader::new(Duration::from_millis(10)));
+        loader.set_uma("m_busy", 30);
+        loader.set_uma("m_small", 10);
+        loader.set_uma("m_big", 35);
+        let mgr = ModelManager::new(
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+            ModelManagerConfig {
+                endpoint: "http://127.0.0.1:8000".to_string(),
+                registry_path: None,
+                uma_total_bytes: Some(64),
+                uma_budget_bytes: Some(48),
+                max_loaded_models: MaxLoadedModels::Auto,
+                default_idle_timeout: Some(Duration::from_secs(60)),
+                max_epoch_duration: Duration::from_secs(30),
+                idle_switch_grace: Duration::ZERO,
+            },
+        )
+        .unwrap();
+
+        for name in ["m_busy", "m_small", "m_big"] {
+            mgr.attach_model(AttachRequest {
+                served_model_name: name.to_string(),
+                arguments: vec!["--model".to_string(), format!("/tmp/{name}")],
+                preload: false,
+                replace: false,
+            })
+            .unwrap();
+        }
+        // Seed last_known_uma_bytes so scheduler knows m_small=10 and m_big=35.
+        {
+            let mut guard = mgr.state.lock().unwrap();
+            guard.slots.get_mut("m_small").unwrap().last_known_uma_bytes = 10;
+            guard.slots.get_mut("m_big").unwrap().last_known_uma_bytes = 35;
+        }
+
+        let busy_lease = mgr
+            .acquire_model("m_busy", est(512, 256), no_cancel())
+            .expect("wake m_busy");
+
+        // Enqueue a huge batch on m_big AND 1 small request on m_small while m_busy is held.
+        let mgr_big = Arc::clone(&mgr);
+        let big_thread =
+            std::thread::spawn(move || mgr_big.acquire_model("m_big", est(4096, 512), no_cancel()));
+        std::thread::sleep(Duration::from_millis(20));
+
+        // m_small fits free (30 + 10 <= 48) -> MUST wake immediately while m_busy is still held!
+        let small_lease = mgr
+            .acquire_model("m_small", est(32, 16), no_cancel())
+            .expect("m_small wakes alongside m_busy");
+        assert_eq!(loader.live_engines.load(Ordering::SeqCst), 2);
+        drop(small_lease);
+        drop(busy_lease);
+
+        let big_lease = big_thread
+            .join()
+            .unwrap()
+            .expect("m_big wakes once m_busy and m_small finish");
+        drop(big_lease);
+    }
+
+    #[test]
+    fn idle_switch_grace_bridges_multi_turn_gap_and_yields_immediately_after_drain() {
+        let loader = Arc::new(MockLoader::new(Duration::from_millis(5)));
+        loader.set_uma("alpha", 10);
+        loader.set_uma("beta", 10);
+        let grace = Duration::from_millis(200);
+        let mgr = ModelManager::new(
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+            ModelManagerConfig {
+                endpoint: "http://127.0.0.1:8000".to_string(),
+                registry_path: None,
+                uma_total_bytes: Some(64),
+                uma_budget_bytes: Some(48),
+                max_loaded_models: MaxLoadedModels::Fixed(1),
+                default_idle_timeout: Some(Duration::from_secs(60)),
+                max_epoch_duration: Duration::from_secs(60),
+                idle_switch_grace: grace,
+            },
+        )
+        .unwrap();
+
+        for name in ["alpha", "beta"] {
+            mgr.attach_model(AttachRequest {
+                served_model_name: name.to_string(),
+                arguments: vec!["--model".to_string(), format!("/tmp/{name}")],
+                preload: false,
+                replace: false,
+            })
+            .unwrap();
+        }
+
+        // Seed long switch costs so busy amortization does not expire during the test.
+        let lease_a1 = mgr
+            .acquire_model("alpha", est(64, 32), no_cancel())
+            .expect("wake alpha");
+        {
+            let mut guard = mgr.state.lock().unwrap();
+            let a = guard.slots.get_mut("alpha").unwrap();
+            a.ewma_switch_ms = 10_000.0;
+            a.has_measured_switch = true;
+            let b = guard.slots.get_mut("beta").unwrap();
+            b.ewma_switch_ms = 10_000.0;
+            b.has_measured_switch = true;
+        }
+        // Turn 1 on alpha finishes -> enters post-active idle grace window.
+        drop(lease_a1);
+
+        // Beta arrives immediately during alpha's tool-execution gap.
+        let beta_started = Instant::now();
+        let mgr_b = Arc::clone(&mgr);
+        let beta_thread =
+            std::thread::spawn(move || mgr_b.acquire_model("beta", est(64, 32), no_cancel()));
+
+        // 50ms later (< 200ms grace), alpha's Turn 2 arrives -> MUST stay hot on alpha without unloading!
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            loader.shutdowns.load(Ordering::SeqCst),
+            0,
+            "alpha must stay warm inside idle_switch_grace"
+        );
+        let lease_a2 = mgr
+            .acquire_model("alpha", est(64, 32), no_cancel())
+            .expect("alpha turn 2 stays warm");
+        assert_eq!(loader.loads.load(Ordering::SeqCst), 1);
+        drop(lease_a2);
+
+        // Now alpha truly goes idle -> after `grace`, beta wakes cleanly.
+        let lease_b = beta_thread.join().unwrap().expect("beta wakes after grace");
+        assert!(
+            beta_started.elapsed() >= grace,
+            "beta must wait until alpha's post-active idle grace elapses"
+        );
+        assert_eq!(loader.shutdowns.load(Ordering::SeqCst), 1);
+
+        // Once beta has been idle past `grace`, switching back to alpha is immediate (0 ms grace wait).
+        drop(lease_b);
+        {
+            let mut guard = mgr.state.lock().unwrap();
+            guard.slots.get_mut("beta").unwrap().last_active_at =
+                Some(Instant::now() - grace - Duration::from_millis(50));
+        }
+        let back_started = Instant::now();
+        let lease_a3 = mgr
+            .acquire_model("alpha", est(64, 32), no_cancel())
+            .expect("immediate switch once idle past grace");
+        assert!(
+            back_started.elapsed() < Duration::from_millis(120),
+            "already-idle model must yield immediately without waiting an extra grace window"
+        );
+        drop(lease_a3);
+    }
+
+    #[test]
+    fn round_trip_amortization_protects_fast_resident_against_heavy_cold_model() {
+        let loader = Arc::new(MockLoader::new(Duration::from_millis(5)));
+        loader.set_uma("fast", 10);
+        loader.set_uma("heavy", 10);
+        let mgr = ModelManager::new(
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+            ModelManagerConfig {
+                endpoint: "http://127.0.0.1:8000".to_string(),
+                registry_path: None,
+                uma_total_bytes: Some(64),
+                uma_budget_bytes: Some(48),
+                max_loaded_models: MaxLoadedModels::Fixed(1),
+                default_idle_timeout: Some(Duration::from_secs(60)),
+                max_epoch_duration: Duration::from_secs(60),
+                idle_switch_grace: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+
+        for name in ["fast", "heavy"] {
+            mgr.attach_model(AttachRequest {
+                served_model_name: name.to_string(),
+                arguments: vec!["--model".to_string(), format!("/tmp/{name}")],
+                preload: false,
+                replace: false,
+            })
+            .unwrap();
+        }
+
+        let lease_fast = mgr
+            .acquire_model("fast", est(64, 32), no_cancel())
+            .expect("wake fast");
+
+        // Simulate qwen4 (5s load) resident for 15s while inkling2 (31s load) is waiting.
+        // Old 2 * T_resident = 10s would prematurely drain `fast`, whereas round-trip
+        // T_resident + T_waiting = 36s protects `fast` until 36s elapse.
+        let now = Instant::now();
+        {
+            let mut guard = mgr.state.lock().unwrap();
+            let fast = guard.slots.get_mut("fast").unwrap();
+            fast.ewma_switch_ms = 5_000.0;
+            fast.has_measured_switch = true;
+            fast.epoch_started_at = Some(now - Duration::from_secs(15));
+
+            let heavy = guard.slots.get_mut("heavy").unwrap();
+            heavy.ewma_switch_ms = 31_000.0;
+            heavy.has_measured_switch = true;
+            heavy.waiting.push_back(QueuedRequestEntry {
+                ticket_id: 999,
+                estimate: est(128, 64),
+                enqueued_at: now - Duration::from_secs(1),
+                admitted: false,
+            });
+            guard.recompute_cold_waiting();
+            mgr.evaluate_drain_locked(&mut guard, now);
+            assert!(
+                !guard.draining_models.contains("fast"),
+                "fast resident (15s elapsed) must not drain early for heavy 31s cold model (round-trip 36s)"
+            );
+
+            // Once 37s have elapsed (>= 5s + 31s), Smart Drain engages cleanly.
+            guard.slots.get_mut("fast").unwrap().epoch_started_at =
+                Some(now - Duration::from_secs(37));
+            mgr.evaluate_drain_locked(&mut guard, now);
+            assert!(
+                guard.draining_models.contains("fast"),
+                "fast resident must enter Smart Drain once round-trip quantum (36s) elapses"
+            );
+            guard.slots.get_mut("heavy").unwrap().waiting.clear();
+            guard.recompute_cold_waiting();
+        }
+        drop(lease_fast);
+    }
+}

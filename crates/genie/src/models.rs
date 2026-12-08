@@ -1,4 +1,4 @@
-//! Local model discovery (`genie list`) and model cache cleanup (`genie purge --models`).
+//! Local model management (`genie model ls`, `genie model rm`) and cache cleanup (`genie purge --models`).
 //!
 //! Scans both the standard Hugging Face Hub cache (`$HF_HUB_CACHE`, `$HF_HOME/hub`,
 //! or `~/.cache/huggingface/hub`) and Genie's local model cache (`~/.cache/genie/models`),
@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::IsTerminal;
+use std::io::{BufRead, IsTerminal, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,8 +16,8 @@ use serde_json::Value;
 
 use crate::hub::{self, format_bytes};
 use crate::status::{
-    adaptive_meter_width, current_hms_local, format_bytes_compact, htop_meter, should_use_color,
-    styled_label, terminal_width_opt, truncate_ellipsis, DEFAULT_TERMINAL_COLS,
+    adaptive_meter_width, current_hms_local, display_path_tilde, format_bytes_compact, htop_meter,
+    should_use_color, styled_label, terminal_width_opt, truncate_ellipsis, DEFAULT_TERMINAL_COLS,
 };
 
 /// Cache root override shared across Genie CLI subcommands.
@@ -78,9 +78,14 @@ pub fn resolve_genie_cache_root() -> Option<PathBuf> {
     resolve_genie_cache_root_with(&|key| std::env::var(key).ok())
 }
 
-/// Compute real disk bytes under `root`, deduplicating hardlinks/symlinks by `(dev, ino)`.
+/// Compute real disk bytes under `root`, deduplicating hardlinks/symlinks by `(dev, ino)`
+/// and tracking visited directory inodes so symlink cycles never loop infinitely.
 pub(crate) fn dir_real_size_bytes(root: &Path, follow_symlinks: bool) -> u64 {
-    let mut seen = HashSet::new();
+    let mut seen_files = HashSet::new();
+    let mut visited_dirs = HashSet::new();
+    if let Ok(meta) = fs::metadata(root) {
+        visited_dirs.insert((meta.dev(), meta.ino()));
+    }
     let mut total = 0u64;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -97,15 +102,17 @@ pub(crate) fn dir_real_size_bytes(root: &Path, follow_symlinks: bool) -> u64 {
                     continue;
                 }
                 if let Ok(meta) = fs::metadata(&path) {
-                    if meta.is_file() && seen.insert((meta.dev(), meta.ino())) {
+                    if meta.is_file() && seen_files.insert((meta.dev(), meta.ino())) {
                         total = total.saturating_add(meta.len());
-                    } else if meta.is_dir() {
+                    } else if meta.is_dir() && visited_dirs.insert((meta.dev(), meta.ino())) {
                         stack.push(path);
                     }
                 }
             } else if lmeta.is_dir() {
-                stack.push(path);
-            } else if lmeta.is_file() && seen.insert((lmeta.dev(), lmeta.ino())) {
+                if visited_dirs.insert((lmeta.dev(), lmeta.ino())) {
+                    stack.push(path);
+                }
+            } else if lmeta.is_file() && seen_files.insert((lmeta.dev(), lmeta.ino())) {
                 total = total.saturating_add(lmeta.len());
             }
         }
@@ -421,14 +428,16 @@ pub fn list_local_models_in(
 }
 
 /// Disk capacity summary `(used_bytes, avail_bytes, total_bytes)` for a path.
-fn query_disk_space(path: &Path) -> Option<(u64, u64, u64)> {
-    let target = if path.exists() {
-        path
-    } else {
-        path.parent()
-            .filter(|p| p.exists())
-            .unwrap_or(Path::new("/"))
-    };
+pub(crate) fn query_disk_space(path: &Path) -> Option<(u64, u64, u64)> {
+    let mut cur = Some(path);
+    let mut target = Path::new("/");
+    while let Some(candidate) = cur {
+        if candidate.exists() {
+            target = candidate;
+            break;
+        }
+        cur = candidate.parent();
+    }
     let output = Command::new("/bin/df")
         .args(["-k"])
         .arg(target)
@@ -522,7 +531,7 @@ fn natural_models_table_width(entries: &[LocalModelEntry]) -> usize {
     2 + model_w + 2 + arch_w + 2 + quant_w + 2 + spec_w + 2 + state_w + 2 + size_w + 2 + source_w
 }
 
-/// Plan `genie list` columns for `cols`, strictly prioritizing full untruncated `MODEL`
+/// Plan `genie model ls` columns for `cols`, strictly prioritizing full untruncated `MODEL`
 /// names first and compressing/omitting lower-priority columns (`SOURCE`, `SPEC`, `ARCH`,
 /// `QUANT`) only when the terminal window is narrow.
 fn plan_models_table_layout(entries: &[LocalModelEntry], cols: usize) -> ModelsTableLayout {
@@ -773,14 +782,14 @@ pub fn format_models_report(
     lines.push(String::new());
     let mut cache_labels = Vec::new();
     if let Some(hf) = hf_hub_cache {
-        cache_labels.push(hf.display().to_string());
+        cache_labels.push(display_path_tilde(hf));
     }
     if let Some(gm) = genie_models_dir {
-        cache_labels.push(gm.display().to_string());
+        cache_labels.push(display_path_tilde(gm));
     }
     let footer = truncate_ellipsis(
         &format!(
-            "  Caches: {}  •  Tip: `genie purge --models` to clear",
+            "  Caches: {}  •  Tip: `genie model rm <name>` to remove",
             if cache_labels.is_empty() {
                 "-".to_string()
             } else {
@@ -800,7 +809,7 @@ pub fn format_models_report(
     lines.join("\n")
 }
 
-/// Run `genie list`, printing the unified terminal-width-adaptive `htop`-style inventory.
+/// Run `genie model ls`, printing the unified terminal-width-adaptive `htop`-style inventory.
 pub fn run_list() -> String {
     let hf_hub = hub::resolve_hf_hub_cache_dir();
     let genie_models = resolve_genie_cache_root().map(|root| root.join("models"));
@@ -822,23 +831,301 @@ pub fn run_list() -> String {
     )
 }
 
-fn collect_referenced_inodes(root: &Path, out: &mut HashSet<(u64, u64)>) {
+fn collect_referenced_inodes(
+    root: &Path,
+    out: &mut HashSet<(u64, u64)>,
+    visited_dirs: &mut HashSet<(u64, u64)>,
+) -> Result<(), String> {
+    if let Ok(meta) = fs::metadata(root) {
+        if !visited_dirs.insert((meta.dev(), meta.ino())) {
+            return Ok(());
+        }
+    }
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
+        let entries = fs::read_dir(&dir).map_err(|err| {
+            format!(
+                "failed to scan '{}' while checking referenced HF blobs: {err}",
+                dir.display()
+            )
+        })?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|err| {
+                format!(
+                    "failed to read entry under '{}' while checking referenced HF blobs: {err}",
+                    dir.display()
+                )
+            })?;
             let path = entry.path();
             if let Ok(meta) = fs::metadata(&path) {
                 if meta.is_file() {
                     out.insert((meta.dev(), meta.ino()));
-                } else if meta.is_dir() {
+                } else if meta.is_dir() && visited_dirs.insert((meta.dev(), meta.ino())) {
                     stack.push(path);
                 }
             }
         }
     }
+    Ok(())
+}
+
+fn prune_unreferenced_shared_blobs(hub_dir: &Path) -> Result<(usize, u64), String> {
+    let shared_blobs = hub_dir.join("blobs");
+    if !shared_blobs.is_dir() {
+        return Ok((0, 0));
+    }
+    let mut keep_inodes = HashSet::new();
+    let mut visited_dirs = HashSet::new();
+    // Fail closed if scanning the hub directory or any sibling repo/dataset fails,
+    // so shared blobs belonging to an unreadable repo are never deleted.
+    let hub_entries = fs::read_dir(hub_dir).map_err(|err| {
+        format!(
+            "failed to scan Hugging Face cache '{}' before pruning blobs: {err}",
+            hub_dir.display()
+        )
+    })?;
+    for entry_res in hub_entries {
+        let entry = entry_res.map_err(|err| {
+            format!(
+                "failed to read entry in '{}' before pruning blobs: {err}",
+                hub_dir.display()
+            )
+        })?;
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name == "blobs" || name == ".locks" || !path.is_dir() {
+            continue;
+        }
+        collect_referenced_inodes(&path, &mut keep_inodes, &mut visited_dirs)?;
+    }
+
+    let mut removed_blobs = 0usize;
+    let mut reclaimed = 0u64;
+    let mut dirs_to_visit = vec![shared_blobs];
+    let mut subdirs_postorder = Vec::new();
+    while let Some(dir) = dirs_to_visit.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(lmeta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if lmeta.is_dir() {
+                dirs_to_visit.push(path.clone());
+                subdirs_postorder.push(path);
+            } else if lmeta.is_file() {
+                let is_protected_temp =
+                    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        n.starts_with('.') || n.ends_with(".incomplete") || n.ends_with(".lock")
+                    });
+                if is_protected_temp || keep_inodes.contains(&(lmeta.dev(), lmeta.ino())) {
+                    continue;
+                }
+                let sz = lmeta.len();
+                fs::remove_file(&path).map_err(|err| {
+                    format!("failed to remove orphan blob '{}': {err}", path.display())
+                })?;
+                removed_blobs += 1;
+                reclaimed = reclaimed.saturating_add(sz);
+            }
+        }
+    }
+    for dir in subdirs_postorder.into_iter().rev() {
+        let _ = fs::remove_dir(dir);
+    }
+    Ok((removed_blobs, reclaimed))
+}
+
+fn remove_one_model_without_prune(
+    hf_hub_cache: Option<&Path>,
+    genie_models_dir: Option<&Path>,
+    entry: &LocalModelEntry,
+) -> Result<(u64, bool), String> {
+    match entry.source {
+        ModelCacheSource::HfCache => {
+            let hub_dir = hf_hub_cache
+                .ok_or_else(|| "cannot resolve Hugging Face Hub cache directory".to_string())?;
+            let dir_name = format!("models--{}", entry.name.replace('/', "--"));
+            let repo_dir = hub_dir.join(&dir_name);
+            let lmeta = fs::symlink_metadata(&repo_dir).map_err(|_| {
+                format!(
+                    "HF model cache directory '{}' does not exist",
+                    repo_dir.display()
+                )
+            })?;
+            let bytes = if lmeta.file_type().is_symlink() {
+                fs::remove_file(&repo_dir).map_err(|err| {
+                    format!(
+                        "failed to remove HF model cache symlink '{}': {err}",
+                        repo_dir.display()
+                    )
+                })?;
+                lmeta.len()
+            } else if lmeta.is_dir() {
+                let sz = dir_real_size_bytes(&repo_dir, false);
+                fs::remove_dir_all(&repo_dir).map_err(|err| {
+                    format!(
+                        "failed to remove HF model cache '{}': {err}",
+                        repo_dir.display()
+                    )
+                })?;
+                sz
+            } else {
+                return Err(format!(
+                    "HF model cache path '{}' is not a directory",
+                    repo_dir.display()
+                ));
+            };
+            let lock_dir = hub_dir.join(".locks").join(&dir_name);
+            if lock_dir.is_dir() {
+                let _ = fs::remove_dir_all(&lock_dir);
+            }
+            Ok((bytes, true))
+        }
+        ModelCacheSource::GenieCache => {
+            let models_root = genie_models_dir
+                .ok_or_else(|| "cannot resolve Genie model cache directory".to_string())?;
+            if entry.path == models_root || !entry.path.starts_with(models_root) {
+                return Err(format!(
+                    "refusing to remove path '{}' outside Genie model cache '{}'",
+                    entry.path.display(),
+                    models_root.display()
+                ));
+            }
+            let lmeta = fs::symlink_metadata(&entry.path).map_err(|_| {
+                format!(
+                    "Genie model cache path '{}' does not exist",
+                    entry.path.display()
+                )
+            })?;
+            let bytes = if lmeta.file_type().is_symlink() {
+                fs::remove_file(&entry.path).map_err(|err| {
+                    format!(
+                        "failed to remove Genie model cache symlink '{}': {err}",
+                        entry.path.display()
+                    )
+                })?;
+                lmeta.len()
+            } else if lmeta.is_dir() {
+                let sz = dir_real_size_bytes(&entry.path, false);
+                fs::remove_dir_all(&entry.path).map_err(|err| {
+                    format!(
+                        "failed to remove Genie model cache '{}': {err}",
+                        entry.path.display()
+                    )
+                })?;
+                sz
+            } else {
+                fs::remove_file(&entry.path).map_err(|err| {
+                    format!(
+                        "failed to remove Genie model cache '{}': {err}",
+                        entry.path.display()
+                    )
+                })?;
+                lmeta.len()
+            };
+            // Clean empty parent owner dir under `~/.cache/genie/models` if now empty.
+            if let Some(parent) = entry.path.parent() {
+                if parent != models_root && parent.starts_with(models_root) {
+                    let _ = fs::remove_dir(parent);
+                }
+            }
+            Ok((bytes, false))
+        }
+    }
+}
+
+/// Remove one locally cached model matching `entry` from `hf_hub_cache` or `genie_models_dir`,
+/// cleaning up any now-unreferenced shared HF blobs while preserving other models and `datasets--*`.
+#[cfg(test)]
+pub fn remove_local_model_in(
+    hf_hub_cache: Option<&Path>,
+    genie_models_dir: Option<&Path>,
+    entry: &LocalModelEntry,
+) -> Result<ModelPurgeReport, String> {
+    remove_local_models_in(hf_hub_cache, genie_models_dir, &[entry])
+}
+
+/// Remove one or more locally cached models in a batch, pruning unreferenced shared
+/// HF blobs once after all selected directories are removed.
+pub fn remove_local_models_in(
+    hf_hub_cache: Option<&Path>,
+    genie_models_dir: Option<&Path>,
+    entries: &[&LocalModelEntry],
+) -> Result<ModelPurgeReport, String> {
+    let mut report = ModelPurgeReport::default();
+    let mut removed_any_hf = false;
+    for entry in entries {
+        let (bytes, is_hf) = remove_one_model_without_prune(hf_hub_cache, genie_models_dir, entry)?;
+        report.removed_models += 1;
+        report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
+        removed_any_hf |= is_hf;
+    }
+    if removed_any_hf {
+        if let Some(hub_dir) = hf_hub_cache {
+            let (orphans, orphan_bytes) = prune_unreferenced_shared_blobs(hub_dir)?;
+            report.removed_orphan_blobs = orphans;
+            report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(orphan_bytes);
+        }
+    }
+    Ok(report)
+}
+
+/// Interactive confirmation prompt for `genie model rm`.
+///
+/// Defaults to **No** unless the user explicitly types `y` or `yes`.
+pub fn confirm_model_removal<R: BufRead, W: Write>(
+    entries: &[&LocalModelEntry],
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<bool, String> {
+    let total_bytes: u64 = entries.iter().map(|e| e.size_bytes).sum();
+    if entries.len() == 1 {
+        let e = entries[0];
+        writeln!(
+            writer,
+            "Remove model '{}' ({}, {})?",
+            e.name,
+            format_bytes(e.size_bytes),
+            e.source.as_str()
+        )
+        .map_err(|err| format!("failed to write confirmation prompt: {err}"))?;
+    } else {
+        writeln!(
+            writer,
+            "Remove {} models (total {}):",
+            entries.len(),
+            format_bytes(total_bytes)
+        )
+        .map_err(|err| format!("failed to write confirmation prompt: {err}"))?;
+        for e in entries {
+            writeln!(
+                writer,
+                "  - {} ({}, {})",
+                e.name,
+                format_bytes(e.size_bytes),
+                e.source.as_str()
+            )
+            .map_err(|err| format!("failed to write confirmation prompt: {err}"))?;
+        }
+    }
+    write!(writer, "Confirm removal? [y/N] ")
+        .and_then(|_| writer.flush())
+        .map_err(|err| format!("failed to flush confirmation prompt: {err}"))?;
+
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .map_err(|err| format!("failed to read confirmation response: {err}"))?;
+    if n == 0 {
+        return Ok(false);
+    }
+    let answer = line.trim().to_ascii_lowercase();
+    Ok(matches!(answer.as_str(), "y" | "yes"))
 }
 
 /// Remove cached models from `hf_hub_cache` (`models--*` + unreferenced shared
@@ -889,57 +1176,9 @@ pub fn purge_cached_models_in(
 
         // Remove unreferenced shared blobs under `hub/blobs` while keeping every
         // blob referenced by `datasets--*` (or any remaining repo directory).
-        let shared_blobs = hub_dir.join("blobs");
-        if shared_blobs.is_dir() {
-            let mut keep_inodes = HashSet::new();
-            if let Ok(entries) = fs::read_dir(hub_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                        continue;
-                    };
-                    if name == "blobs" || name == ".locks" || !path.is_dir() {
-                        continue;
-                    }
-                    collect_referenced_inodes(&path, &mut keep_inodes);
-                }
-            }
-
-            let mut dirs_to_visit = vec![shared_blobs.clone()];
-            let mut subdirs_postorder = Vec::new();
-            while let Some(dir) = dirs_to_visit.pop() {
-                let Ok(entries) = fs::read_dir(&dir) else {
-                    continue;
-                };
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    let Ok(lmeta) = fs::symlink_metadata(&path) else {
-                        continue;
-                    };
-                    if lmeta.is_dir() {
-                        dirs_to_visit.push(path.clone());
-                        subdirs_postorder.push(path);
-                    } else if lmeta.is_file() {
-                        let is_dot = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.starts_with('.'));
-                        if is_dot || keep_inodes.contains(&(lmeta.dev(), lmeta.ino())) {
-                            continue;
-                        }
-                        let sz = lmeta.len();
-                        fs::remove_file(&path).map_err(|err| {
-                            format!("failed to remove orphan blob '{}': {err}", path.display())
-                        })?;
-                        report.removed_orphan_blobs += 1;
-                        report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(sz);
-                    }
-                }
-            }
-            for dir in subdirs_postorder.into_iter().rev() {
-                let _ = fs::remove_dir(dir);
-            }
-        }
+        let (orphans, orphan_bytes) = prune_unreferenced_shared_blobs(hub_dir)?;
+        report.removed_orphan_blobs += orphans;
+        report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(orphan_bytes);
     }
 
     if let Some(models_dir) = genie_models_dir.filter(|p| p.is_dir()) {
@@ -1142,5 +1381,86 @@ mod tests {
         assert!(ds_snap.join("traces.jsonl").exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remove_local_model_deletes_only_target_and_prunes_unreferenced_blobs() {
+        let root = temp_dir("rm-one");
+        let hf_hub = root.join("hf-hub");
+        let genie_models = root.join("genie-models");
+
+        let shared_blobs = hf_hub.join("blobs").join("bb");
+        fs::create_dir_all(&shared_blobs).unwrap();
+        let blob_a = shared_blobs.join("blob_a");
+        let blob_b = shared_blobs.join("blob_b");
+        let blob_ds = shared_blobs.join("blob_ds");
+        fs::write(&blob_a, vec![1u8; 4096]).unwrap();
+        fs::write(&blob_b, vec![2u8; 4096]).unwrap();
+        fs::write(&blob_ds, vec![3u8; 4096]).unwrap();
+
+        let snap_a = hf_hub
+            .join("models--owner--model-a")
+            .join("snapshots")
+            .join("r1");
+        let snap_b = hf_hub
+            .join("models--owner--model-b")
+            .join("snapshots")
+            .join("r1");
+        let snap_ds = hf_hub
+            .join("datasets--owner--ds")
+            .join("snapshots")
+            .join("r1");
+        fs::create_dir_all(&snap_a).unwrap();
+        fs::create_dir_all(&snap_b).unwrap();
+        fs::create_dir_all(&snap_ds).unwrap();
+        symlink(&blob_a, snap_a.join("model.safetensors")).unwrap();
+        symlink(&blob_b, snap_b.join("model.safetensors")).unwrap();
+        symlink(&blob_ds, snap_ds.join("traces.jsonl")).unwrap();
+
+        let entries = list_local_models_in(Some(&hf_hub), Some(&genie_models));
+        let target = entries
+            .iter()
+            .find(|e| e.name == "owner/model-a")
+            .expect("model-a discovered");
+
+        let report = remove_local_model_in(Some(&hf_hub), Some(&genie_models), target).unwrap();
+        assert_eq!(report.removed_models, 1);
+        assert_eq!(report.removed_orphan_blobs, 1);
+        assert!(!hf_hub.join("models--owner--model-a").exists());
+        assert!(!blob_a.exists());
+        assert!(hf_hub.join("models--owner--model-b").exists());
+        assert!(blob_b.exists());
+        assert!(blob_ds.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn confirm_model_removal_requires_explicit_yes() {
+        let entry = LocalModelEntry {
+            name: "owner/demo".to_string(),
+            architecture: "qwen4_moe".to_string(),
+            quantization: "Q4G64".to_string(),
+            speculator: "-".to_string(),
+            size_bytes: 1024 * 1024,
+            complete: true,
+            source: ModelCacheSource::HfCache,
+            path: PathBuf::from("/tmp/demo"),
+        };
+        let mut out = Vec::new();
+        assert!(
+            !confirm_model_removal(&[&entry], &mut std::io::Cursor::new(b"\n"), &mut out).unwrap()
+        );
+        assert!(
+            !confirm_model_removal(&[&entry], &mut std::io::Cursor::new(b"no\n"), &mut out)
+                .unwrap()
+        );
+        assert!(
+            confirm_model_removal(&[&entry], &mut std::io::Cursor::new(b"y\n"), &mut out).unwrap()
+        );
+        assert!(
+            confirm_model_removal(&[&entry], &mut std::io::Cursor::new(b"YES\n"), &mut out)
+                .unwrap()
+        );
     }
 }

@@ -14,6 +14,7 @@
 
 pub mod anthropic;
 pub mod api;
+pub mod control;
 pub mod engine;
 pub mod error;
 pub mod parsers;
