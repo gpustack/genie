@@ -23,7 +23,7 @@ use cache::cold::{
 use cache::page::{Page, PageRef};
 use cache::Namespace;
 use dflash2::model::{BatchContextCommit, BatchDraftLane, DrafterBatchScratch, PendingCommitSpec};
-use dflash2::selector::{LookupAcceptance, LookupAgreement, LookupObservation};
+use dflash2::selector::{DraftTree, LookupAcceptance, LookupAgreement, LookupObservation};
 use dflash2::{
     qwen_draft_subset_holds_window, CalibrationLabel, CalibrationTracker, Drafter, DrafterContext,
     DrafterContextSnapshot, DrafterScratch, MetalVocabHead, MetalVocabularyRef, TargetVocabulary,
@@ -39,11 +39,12 @@ use qwen4::chat::{
 };
 use qwen4::config::{Qwen4Config, Qwen4LayerType, Qwen4VisionConfig, MODEL_TYPE};
 use qwen4::model::{
-    compute_chunk_prefix_ids, GdnSnapshotEntry, QsaKvChunk, Qwen4ChunkedSnapshot, Qwen4Model,
-    Qwen4ModelError, Qwen4RuntimeOptions, Qwen4Session, Qwen4SessionSnapshot, Qwen4Spec1SyncLane,
-    Qwen4SpecLaneInput, VisionInjection,
+    compute_chunk_prefix_ids, GdnSnapshotEntry, QsaKvChunk, Qwen4ChunkedSnapshot,
+    Qwen4GpuTreeBuffers, Qwen4Model, Qwen4ModelError, Qwen4RuntimeOptions, Qwen4Session,
+    Qwen4SessionSnapshot, Qwen4Spec1SyncLane, Qwen4SpecLaneInput, VisionInjection,
 };
 use qwen4::vision::VisionGrid;
+use sampling::verify_match::StopIds;
 use serde_json::{json, Value as JsonValue};
 use spec::gate::{DeviceReport, GateBytes, MemoryGate};
 use spec::lookup::{degrade, Degraded, LookupIndex, LookupWindow};
@@ -76,7 +77,9 @@ use crate::scheduler_policy::{
     PrefillCandidate, PrefillLatencyTracker, SpecRunStats, TimeDebtController,
     DEFAULT_DECODE_GAP_TARGET_MS, DEFAULT_DECODE_SHARE, MIN_CONTENDED_CHUNK_ROWS,
 };
-use crate::speculative::{spec_max_lanes_with_default, DEFAULT_SPEC_MAX_LANES};
+use crate::speculative::{
+    resolve_spec_tree_walk, spec_max_lanes_with_default, DEFAULT_SPEC_MAX_LANES,
+};
 use crate::stream::{FinishReason, Outcome};
 use crate::thinking::{ThinkingBoundary, ThinkingBudgetState, ThinkingStepOutcome};
 
@@ -103,12 +106,13 @@ const MAX_QWEN4_INTERMEDIATE_CHECKPOINTS: usize = 6;
 /// that exceed full uncached prefill latency.
 const MIN_QWEN4_CHECKPOINT_PAGES: usize = 4;
 
-/// Fraction (`1 / 8` = 12.5%) of post-weight UMA working-set headroom allowed for
+/// Fraction of post-weight UMA headroom (`1/4` = 25%) dedicated to
 /// chunk-shared host-RAM [`Qwen4ChunkedSnapshot`] caching, clamped to
 /// `[MIN_QWEN4_PREFIX_CACHE_BYTES, MAX_CONFIGURED_QWEN4_PREFIX_CACHE_BYTES]`.
 /// Holds concurrent 128K conversations hot via shared immutable QSA chunks while
-/// keeping Peak RSS below 30 GiB on 64 GiB Apple Silicon.
-const QWEN4_UMA_HOT_CACHE_DIVISOR: usize = 8;
+/// keeping Peak RSS well below 28–30 GiB on 64 GiB Apple Silicon (with GPU
+/// weights resident in `StorageModePrivate`).
+const QWEN4_UMA_HOT_CACHE_DIVISOR: usize = 4;
 
 /// Cold-tier page-aligned checkpoint cadence (`16,384` tokens) on resumed
 /// multi-turn continuations so normal turns run as a single prefill forward
@@ -121,20 +125,40 @@ const QWEN4_COLD_CONTINUATION_STRIDE: usize = 16 * 1024;
 const QWEN4_MIN_CONTENDED_CHUNK_ROWS: usize = 256;
 
 /// Fallback host-RAM prefix checkpoint budget retained by [`Qwen4PrefixCache`]
-/// when no explicit budget is configured (`6 GiB` holds both 128K conversations'
-/// unique shared chunks hot in RAM simultaneously on 64–128 GiB Apple Silicon).
-const MAX_QWEN4_PREFIX_CACHE_BYTES: usize = 6 * 1024 * 1024 * 1024;
+/// when no explicit budget is configured (`7 GiB` holds both 128K `Bf16`
+/// conversations' unique shared chunks hot in RAM simultaneously on 64–128 GiB
+/// Apple Silicon).
+const MAX_QWEN4_PREFIX_CACHE_BYTES: usize = 7 * 1024 * 1024 * 1024;
 
-/// Lower floor for UMA-derived hot budget (`2 GiB`).
+/// Lower floor for UMA-derived hot budget (`2 GiB`) when SSD cold tier is off.
 const MIN_QWEN4_PREFIX_CACHE_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+/// Default host-RAM hot cache ceiling (`4 GiB`) when SSD cold tier is active
+/// with `Int8` KV pages: holds two concurrent 128K `Int8` conversations
+/// (`2 * ~1.4 GiB`) plus `~1.2 GiB` working headroom for in-flight deltas hot
+/// in RAM without eviction cliffs while GPU weights reside in
+/// `StorageModePrivate`.
+const QWEN4_COLD_TIER_INT8_HOT_CAP_BYTES: usize = 4 * 1024 * 1024 * 1024;
+
+/// Default host-RAM hot cache ceiling (`7 GiB`) when SSD cold tier is active
+/// with `Bf16`/`Fp32` KV pages: holds two concurrent 128K `Bf16` conversations
+/// (`2 * ~2.9 GiB`) plus `~1.2 GiB` working headroom for in-flight deltas hot
+/// in RAM without eviction cliffs while GPU weights reside in
+/// `StorageModePrivate`.
+const QWEN4_COLD_TIER_BF16_HOT_CAP_BYTES: usize = 7 * 1024 * 1024 * 1024;
 
 /// Upper safety cap (`16 GiB`) for an explicitly configured host-RAM budget.
 const MAX_CONFIGURED_QWEN4_PREFIX_CACHE_BYTES: usize = 16 * 1024 * 1024 * 1024;
 
-/// Upper bound (`1.5 GiB`) on in-flight serialized cold-tier SSD write queue bytes
-/// so background disk persistence fits a single 100K checkpoint without inflating
-/// host RSS by the full disk quota.
-const MAX_QWEN4_COLD_QUEUE_BYTES: u64 = 1536 * 1024 * 1024;
+/// Upper bound (`3 GiB`) on in-flight serialized cold-tier SSD write queue bytes
+/// matching the exact byte size of one full 128K `Bf16` + exact-state Qwen4
+/// checkpoint (`~2.9 GiB`) so deep `Bf16` checkpoints are never dropped.
+const MAX_QWEN4_COLD_QUEUE_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+
+/// Maximum prompt-only [`LookupIndex`] snapshots retained across turns so
+/// multi-turn continuations incrementally extend only the new delta tokens in
+/// `< 1 ms` instead of rebuilding a 100K suffix automaton from scratch.
+const MAX_CACHED_PROMPT_LOOKUP_INDICES: usize = 4;
 
 /// Bounded background cold-encoder channel depth (`1` pending checkpoint).
 const COLD_ENCODE_CHANNEL_CAP: usize = 1;
@@ -2660,6 +2684,25 @@ struct Qwen4Speculator {
     use_calibrated_budget: bool,
 }
 
+/// Warm bimodal per-position survival prior `P(accepted_drafts > pos)` for
+/// `1-sync` neural width planning (`4.0` pseudo-observations).
+const DEFAULT_SPEC_POS_SURVIVAL_PRIOR: [f32; 15] = [
+    0.76, 0.58, 0.46, 0.37, 0.30, 0.25, 0.21, 0.17, 0.14, 0.12, 0.10, 0.08, 0.07, 0.06, 0.05,
+];
+const DEFAULT_SPEC_POS_PRIOR_TRIALS: f32 = 4.0;
+
+fn default_spec_pos_accepts() -> [f32; 15] {
+    let mut out = [0.0f32; 15];
+    for (dst, &p) in out.iter_mut().zip(DEFAULT_SPEC_POS_SURVIVAL_PRIOR.iter()) {
+        *dst = p * DEFAULT_SPEC_POS_PRIOR_TRIALS;
+    }
+    out
+}
+
+fn default_spec_pos_trials() -> [f32; 15] {
+    [DEFAULT_SPEC_POS_PRIOR_TRIALS; 15]
+}
+
 impl Qwen4Speculator {
     fn open(
         model: &mut Qwen4Model,
@@ -2821,12 +2864,25 @@ impl Qwen4Speculator {
             && spec_cfg.max_proposals.is_none()
             && spec_cfg.confidence_threshold.is_none();
         let w4a8_prefill = model.activation_format().uses_w4a8_prefill();
-        let regime_pair = if tcfg.num_experts >= 128 {
+        let has_tensor = model.device().supports_tensor_matmul();
+        let regime_pair = if tcfg.num_experts >= 256 {
+            if has_tensor {
+                VerifyCostRegime::moe_256_top8_tensor(w4a8_prefill)
+            } else {
+                VerifyCostRegime::moe_256_top8(w4a8_prefill)
+            }
+        } else if tcfg.num_experts >= 128 {
             VerifyCostRegime::looped_moe_128_top8_tensor(w4a8_prefill)
         } else {
             VerifyCostRegime::default()
         };
-        let regime_wide = if tcfg.num_experts >= 128 {
+        let regime_wide = if tcfg.num_experts >= 256 {
+            if has_tensor {
+                VerifyCostRegime::moe_256_top8_tensor(w4a8_prefill)
+            } else {
+                VerifyCostRegime::moe_256_top8(w4a8_prefill)
+            }
+        } else if tcfg.num_experts >= 128 {
             VerifyCostRegime::SparseMoe {
                 num_experts: tcfg.num_experts,
                 top_k: tcfg.num_experts_per_tok,
@@ -2841,18 +2897,18 @@ impl Qwen4Speculator {
         let max_lanes_clamped = max_concurrency.clamp(1, spec::MAX_VERIFY_LANES);
         let verify_budget_pair = VerifyBudget::new(VerifyBudgetConfig {
             max_lanes: max_lanes_clamped,
-            max_lane_proposals: max_proposals.max(1),
+            max_lane_proposals: max_proposals.max(metal::nn::DRAFT_SELECT_MAX_NODES),
             max_total_rows: 63,
-            draft_overhead_ratio: 0.16,
-            min_node_probability: 0.05,
+            draft_overhead_ratio: 0.12,
+            min_node_probability: 0.03,
             regime: regime_pair,
         });
         let verify_budget_wide = VerifyBudget::new(VerifyBudgetConfig {
             max_lanes: max_lanes_clamped,
-            max_lane_proposals: max_proposals.max(1),
+            max_lane_proposals: max_proposals.max(metal::nn::DRAFT_SELECT_MAX_NODES),
             max_total_rows: 63,
-            draft_overhead_ratio: 0.19,
-            min_node_probability: 0.05,
+            draft_overhead_ratio: 0.15,
+            min_node_probability: 0.08,
             regime: regime_wide,
         });
 
@@ -2912,11 +2968,32 @@ impl Qwen4Speculator {
         if cap == 0 || lookup_index.len() < spec::MIN_SUFFIX_MATCH_TOKENS {
             return None;
         }
-        if lookup_index.tokens().last() == Some(&anchor) {
-            lookup_index.longest_suffix_match(cap)
+        let anchor_is_last = lookup_index.tokens().last() == Some(&anchor);
+        let mut m = if anchor_is_last {
+            lookup_index.longest_suffix_match(cap)?
         } else {
-            lookup_index.longest_suffix_match_with_anchor(anchor, cap)
+            lookup_index.longest_suffix_match_with_anchor(anchor, cap)?
+        };
+        // Periodic continuation: when the match is self-overlapping (`from + period == total`)
+        // and at least 3 full periods have been observed (`match_tokens >= 2 * period`, or
+        // `match_tokens >= 4` for `period <= 2`), extend the proven periodic cycle up to `cap`
+        // so short-period loops unlock `W <= 16` without misfiring on 2-repeat tables/lists.
+        let total = if anchor_is_last {
+            lookup_index.len()
+        } else {
+            lookup_index.len().saturating_add(1)
+        };
+        let period = total.saturating_sub(m.source_end.saturating_add(1));
+        let proven_periodic =
+            m.match_tokens >= period.saturating_mul(2) || (period <= 2 && m.match_tokens >= 4);
+        if period > 0 && period == m.proposals.len() && m.proposals.len() < cap && proven_periodic {
+            let mut ext = Vec::with_capacity(cap);
+            for k in 0..cap {
+                ext.push(m.proposals[k % period]);
+            }
+            m.proposals = ext;
         }
+        Some(m)
     }
 
     /// Refine a greedy draft proposal chain with a verified suffix-lookup match,
@@ -3249,6 +3326,248 @@ impl Qwen4Speculator {
                 .map_err(|e| GenerationError::Device(e.to_string()))?;
         }
         Ok(&mut self.draft_select_ws)
+    }
+
+    /// Plan fixed pre-draft verification widths (`W_i = 1 + k_i`, `2..=16`) for a
+    /// `1-sync` round using `VerifyBudget` (`VerifyCostRegime::moe_256_top8_tensor`)
+    /// across both greedy and stochastic lanes.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_1sync_widths(
+        &mut self,
+        lane_caps: &[usize],
+        lane_lookup_caps: &[usize],
+        neural_survivals: &[[f32; 15]],
+        is_stochastic: &[bool],
+        remaining_tokens: &[Option<usize>],
+        suffix_matches: &[Option<spec::lookup::SuffixMatch>],
+        lane_lookup_acceptances: &[&LookupAcceptance],
+    ) -> Option<(Vec<usize>, Vec<bool>, Vec<bool>)> {
+        let lane_count = lane_caps.len();
+        let block_size = self.drafter.config().block_size;
+        let max_draft_k = block_size
+            .saturating_sub(1)
+            .min(metal::nn::DRAFT_SELECT_MAX_NODES);
+        if lane_count == 0 || max_draft_k == 0 {
+            return None;
+        }
+
+        let mut base_caps = Vec::with_capacity(lane_count);
+        let mut max_ks = Vec::with_capacity(lane_count);
+        let mut can_wides = Vec::with_capacity(lane_count);
+        let mut offers = Vec::with_capacity(lane_count);
+        let mut match_lens = Vec::with_capacity(lane_count);
+        let mut ests_per_lane: Vec<Vec<f32>> = Vec::with_capacity(lane_count);
+
+        for i in 0..lane_count {
+            let base_k = lane_caps[i].min(self.max_proposals).min(max_draft_k);
+            let mut can_wide = false;
+            let mut max_k = base_k;
+            let mut offer = false;
+            let mut lookup_len = 0usize;
+            let mut lookup_match_tokens = 0usize;
+            let lane_acc = lane_lookup_acceptances[i];
+            if let Some(m) = suffix_matches[i].as_ref() {
+                if m.match_tokens >= spec::MIN_SUFFIX_MATCH_TOKENS
+                    && !m.proposals.is_empty()
+                    && lane_acc.allows_lookup(is_stochastic[i], m.match_tokens)
+                {
+                    offer = true;
+                    lookup_len = m.proposals.len();
+                    lookup_match_tokens = m.match_tokens;
+                    // Pre-allocate wide `W > 8` verify rows only for strong `>= 6`-token
+                    // repeats (or `>= 8` unconditionally) so speculative `4..=5`-token
+                    // coincidences merge inside the calibrated `W <= 8` tree without
+                    // paying for ghost unused rows on GPU fallback.
+                    let wide_ok = (m.match_tokens >= 8
+                        || (m.match_tokens >= 6
+                            && lane_acc.allows_wide_extension(is_stochastic[i], m.match_tokens)))
+                        && lane_lookup_caps[i] > base_k
+                        && lookup_len > base_k;
+                    if wide_ok {
+                        can_wide = true;
+                        max_k = lane_lookup_caps[i]
+                            .min(lookup_len)
+                            .min(metal::nn::DRAFT_SELECT_MAX_NODES)
+                            .max(base_k);
+                    }
+                }
+            }
+            if max_k == 0 {
+                return None;
+            }
+            base_caps.push(base_k);
+            max_ks.push(max_k);
+            can_wides.push(can_wide);
+            offers.push(offer);
+            match_lens.push(lookup_match_tokens);
+
+            // Exact empirical per-position neural survival (`P(accepted_drafts > step)`)
+            // avoids Jensen's inequality under-estimation on bimodal code/prose stretches,
+            // blended with suffix-lookup survival when a corroborated repeat match exists.
+            let r_lookup = if lookup_match_tokens >= 10 {
+                0.96f32
+            } else if lookup_match_tokens >= 6 {
+                0.92f32
+            } else {
+                0.85f32
+            };
+            let lookup_prior_weight = if lookup_match_tokens >= 10 {
+                0.94f32
+            } else if lookup_match_tokens >= 6 {
+                0.85f32
+            } else {
+                0.72f32
+            };
+            let mut ests = Vec::with_capacity(max_k);
+            let mut p_lookup = lookup_prior_weight;
+            for step in 0..max_k {
+                let neural_est = if step < base_k {
+                    neural_survivals[i].get(step).copied().unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                let lookup_est = if offer && step < lookup_len {
+                    p_lookup *= r_lookup;
+                    p_lookup
+                } else {
+                    0.0
+                };
+                ests.push(neural_est.max(lookup_est));
+            }
+            ests_per_lane.push(ests);
+        }
+
+        if !self.use_calibrated_budget {
+            let widths = max_ks.iter().map(|&k| 1 + k).collect();
+            return Some((widths, can_wides, offers));
+        }
+
+        let inputs: Vec<LaneVerifyInput<'_>> = (0..lane_count)
+            .map(|i| LaneVerifyInput {
+                estimates: &ests_per_lane[i],
+                max_proposals: max_ks[i],
+                remaining_tokens: remaining_tokens[i],
+            })
+            .collect();
+        let plan = if lane_count <= 4 {
+            self.verify_budget_pair.allocate(&inputs)
+        } else {
+            self.verify_budget_wide.allocate(&inputs)
+        };
+
+        let wide_lane_count = can_wides.iter().filter(|&&w| w).count();
+        let mut widths = Vec::with_capacity(lane_count);
+        let mut allow_wide_flags = Vec::with_capacity(lane_count);
+        for i in 0..lane_count {
+            let lane_floor = if lane_count <= 1 {
+                if neural_survivals[i][0] >= 0.40 {
+                    5usize
+                } else {
+                    4usize
+                }
+            } else if lane_count == 2 {
+                if neural_survivals[i][0] >= 0.40 {
+                    4usize
+                } else {
+                    3usize
+                }
+            } else {
+                self.min_proposals
+            };
+            let floor_k = lane_floor.max(self.min_proposals).min(base_caps[i]).max(1);
+            let planned_k = plan
+                .proposals_per_lane
+                .get(i)
+                .copied()
+                .unwrap_or(floor_k)
+                .clamp(floor_k, max_ks[i]);
+            let final_k = if can_wides[i] {
+                let wide_cap = if match_lens[i] >= 6 {
+                    max_ks[i]
+                } else {
+                    max_ks[i].min(11)
+                };
+                if lane_count == 1 {
+                    wide_cap
+                } else if lane_count == 2 {
+                    if wide_lane_count == 1 || match_lens[i] >= 8 {
+                        wide_cap
+                    } else {
+                        wide_cap.min(11)
+                    }
+                } else {
+                    planned_k
+                }
+            } else if lane_count == 2 && wide_lane_count > 0 {
+                // Keep non-wide sibling lane compact (`W <= 6`) so a concurrent
+                // wide lookup lane stays within `total_rows <= 22`.
+                planned_k.min(base_caps[i]).min(5).max(floor_k)
+            } else {
+                planned_k.min(base_caps[i]).max(1)
+            };
+            widths.push(1 + final_k);
+            allow_wide_flags.push(can_wides[i] && final_k > base_caps[i]);
+        }
+        Some((widths, allow_wide_flags, offers))
+    }
+
+    /// Extract online stochastic [`CalibrationLabel`]s directly from UMA-resident
+    /// `SpecTreeRejectMeta` (`cand_probs` + `edge_meta`) with zero extra GPU syncs.
+    #[allow(dead_code)]
+    fn collect_1sync_stochastic_calibration_labels(
+        spec_meta_bytes: &[u8],
+        lane_idx: usize,
+        actual_drafted: usize,
+        accepted_drafted: usize,
+        used_lookup: bool,
+        out: &mut Vec<CalibrationLabel>,
+    ) {
+        if used_lookup || actual_drafted == 0 {
+            return;
+        }
+        let lane_off = metal::nn::SpecTreeRejectMeta::lane_byte_offset(lane_idx);
+        let lane_end = lane_off + metal::nn::SPEC_TREE_REJECT_META_BYTES;
+        if spec_meta_bytes.len() < lane_end {
+            return;
+        }
+        let lane_slice = &spec_meta_bytes[lane_off..lane_end];
+        let probs_base = metal::nn::SPEC_TREE_REJECT_META_CAND_PROBS_OFFSET;
+        let edge_base = metal::nn::SPEC_TREE_REJECT_META_EDGE_META_OFFSET;
+        let max_cands = metal::nn::DRAFT_SELECT_MAX_SPEC_CANDS;
+
+        // Every accepted draft step `0..accepted_drafted` yields a positive label,
+        // and the first rejected draft step `accepted_drafted` (when `< actual_drafted`)
+        // yields one negative label (prefix-causal truncation).
+        let observe_steps = (accepted_drafted + 1).min(actual_drafted);
+        for step in 0..observe_steps {
+            let e_off = edge_base + step * 8;
+            let cand_slot = u32::from_le_bytes([
+                lane_slice[e_off + 4],
+                lane_slice[e_off + 5],
+                lane_slice[e_off + 6],
+                lane_slice[e_off + 7],
+            ]) as usize;
+            if cand_slot >= max_cands {
+                continue;
+            }
+            let p_off = probs_base + (step * max_cands + cand_slot) * 4;
+            let prob = f32::from_le_bytes([
+                lane_slice[p_off],
+                lane_slice[p_off + 1],
+                lane_slice[p_off + 2],
+                lane_slice[p_off + 3],
+            ]);
+            if prob.is_finite() && prob > 0.0 && prob < 1.0 {
+                let clamped = prob.clamp(1e-4, 1.0 - 1e-4);
+                let logit_q = (clamped / (1.0 - clamped)).ln();
+                out.push(CalibrationLabel {
+                    position: step,
+                    logit_q,
+                    accepted: step < accepted_drafted,
+                    cap: 1.0,
+                });
+            }
+        }
     }
 
     fn commit_captured_for_lane(
@@ -4092,6 +4411,9 @@ struct ActiveQwen4Lane {
     gpu_sampler: sampling::Sampler,
     spec_lane: Option<Qwen4SpecLane>,
     lookup_index: AsyncLookupIndex,
+    lookup_acceptance: LookupAcceptance,
+    ema_pos_accepts: [f32; 15],
+    ema_pos_trials: [f32; 15],
     spec_stats: SpecRunStats,
     token_history: Vec<u32>,
     streamer: Qwen4TextStreamer,
@@ -4135,6 +4457,10 @@ pub(crate) struct Qwen4Resident {
     /// Small handoff cache (`<= 4` text-only prompts) between `prefix_affinity`
     /// and `admit_job` so 100K prompts are BPE-tokenized once instead of twice.
     rendered_prompt_cache: Mutex<VecDeque<([u64; 3], RenderedQwen4Prompt)>>,
+    /// Bounded LRU of prompt-only [`LookupIndex`] snapshots (`<= 4`) so multi-turn
+    /// continuations incrementally extend only the newly appended delta tokens in
+    /// `< 1 ms` and have suffix lookup ready from Round 0.
+    prompt_lookup_cache: VecDeque<LookupIndex>,
     memory_guard: MemoryGuard,
     eos: BTreeSet<u32>,
     thinking_boundary: Option<ThinkingBoundary>,
@@ -4146,6 +4472,7 @@ pub(crate) struct Qwen4Resident {
     spec_total_cycles: u64,
     spec_total_emitted: u64,
     disable_async_schedule: bool,
+    ignore_eos: bool,
     #[cfg(test)]
     decode_forward_count: usize,
     #[cfg(test)]
@@ -4305,10 +4632,25 @@ pub(crate) fn load_qwen4_resident(
     // Chunk-shared Qwen4 prefix checkpoints deduplicate immutable QSA KV chunks
     // across turns, so 25% of post-weight UMA headroom safely holds concurrent
     // long-context conversations hot in RAM without SSD thrashing.
-    let uma_safe_cap = (uma_remaining / QWEN4_UMA_HOT_CACHE_DIVISOR).clamp(
-        MIN_QWEN4_PREFIX_CACHE_BYTES,
-        MAX_CONFIGURED_QWEN4_PREFIX_CACHE_BYTES,
-    );
+    let cold_tier_active = effective_prefix_cfg
+        .as_ref()
+        .is_some_and(|pcfg| pcfg.cold_dir.is_some());
+    let uma_safe_cap = if cold_tier_active {
+        let cold_cap = match config.kv_format {
+            metal::kv_pool::KvFormat::Int8 => QWEN4_COLD_TIER_INT8_HOT_CAP_BYTES,
+            metal::kv_pool::KvFormat::Bf16 | metal::kv_pool::KvFormat::Fp32 => {
+                QWEN4_COLD_TIER_BF16_HOT_CAP_BYTES
+            }
+        };
+        (uma_remaining / QWEN4_UMA_HOT_CACHE_DIVISOR)
+            .min(cold_cap)
+            .max(512 * 1024 * 1024)
+    } else {
+        (uma_remaining / QWEN4_UMA_HOT_CACHE_DIVISOR).clamp(
+            MIN_QWEN4_PREFIX_CACHE_BYTES,
+            MAX_CONFIGURED_QWEN4_PREFIX_CACHE_BYTES,
+        )
+    };
 
     let model_key = format!("{MODEL_TYPE}/{}", qwen4_cfg.text.num_hidden_layers);
     let weights_key = model.weight_identity().to_string();
@@ -4499,6 +4841,7 @@ pub(crate) fn load_qwen4_resident(
         cached_state_format: options.cached_state_format,
         prefix_cache,
         rendered_prompt_cache: Mutex::new(VecDeque::with_capacity(4)),
+        prompt_lookup_cache: VecDeque::with_capacity(MAX_CACHED_PROMPT_LOOKUP_INDICES),
         memory_guard: MemoryGuard::new(pressure),
         eos,
         thinking_boundary,
@@ -4511,6 +4854,7 @@ pub(crate) fn load_qwen4_resident(
         spec_total_cycles: 0,
         spec_total_emitted: 0,
         disable_async_schedule: options.disable_async_schedule,
+        ignore_eos: options.ignore_eos,
         #[cfg(test)]
         decode_forward_count: 0,
         #[cfg(test)]
@@ -4572,6 +4916,7 @@ fn active_lanes_custom_positions(
         .collect()
 }
 
+#[allow(dead_code)]
 fn resolve_1sync_stochastic_linear_chain(
     verify_tokens: &[u32],
     outcomes: &[sampling::SpecTreeNodeOutcome],
@@ -4880,6 +5225,15 @@ impl Qwen4Resident {
         if !has_any {
             return Ok(());
         }
+        // Flush any queued tree compaction (including `external_capture` slots)
+        // before drafter commits read captured target hidden states.
+        for lane in active_lanes.iter_mut() {
+            if lane.session.has_pending_speculative_state() {
+                self.model
+                    .flush_speculative_state(&mut lane.session)
+                    .map_err(map_qwen4_error)?;
+            }
+        }
         let mut refs: Vec<&mut Qwen4SpecLane> = active_lanes
             .iter_mut()
             .filter_map(|l| l.spec_lane.as_mut())
@@ -5051,7 +5405,10 @@ impl Qwen4Resident {
             &self.model_sampling,
         );
         let seed = job.request.seed.unwrap_or(0);
-        let banned: BTreeSet<u32> = resolved.banned_tokens.into_iter().collect();
+        let mut banned: BTreeSet<u32> = resolved.banned_tokens.into_iter().collect();
+        if self.ignore_eos {
+            banned.extend(self.eos.iter().copied());
+        }
         if let Err(err) = gpu_sampler.reset(to_sampler_params(resolved.params), &banned, seed) {
             self.recycle_session(session);
             self.recycle_gpu_sampler(gpu_sampler);
@@ -5099,13 +5456,14 @@ impl Qwen4Resident {
         };
 
         let streamer = Qwen4TextStreamer::new(job.request.stop.clone().unwrap_or_default());
-        let ignore_eos = job.request.ignore_eos;
+        let ignore_eos = self.ignore_eos || job.request.ignore_eos;
         let lookup_window = self
             .speculator
             .as_ref()
             .filter(|_| !is_multimodal && spec_lane.is_some())
             .map_or(0, |spec| spec.suffix_lookup_window);
-        let lookup_index = AsyncLookupIndex::new(&rendered.tokens, max_tokens, lookup_window);
+        let lookup_index =
+            self.take_or_build_lookup_index(&rendered.tokens, max_tokens, lookup_window);
 
         Some(PrefillingQwen4Job {
             job,
@@ -5129,6 +5487,73 @@ impl Qwen4Resident {
             enqueued_at: Instant::now(),
             overtaken_count: 0,
         })
+    }
+
+    /// Reuse a cached prompt-only [`LookupIndex`] when `tokens` extends a recent
+    /// conversation prefix (`>= 4096` tokens), extending only the new delta
+    /// synchronously so suffix lookup is ready from decode Round 0.
+    fn take_or_build_lookup_index(
+        &mut self,
+        tokens: &[u32],
+        max_tokens: Option<usize>,
+        lookup_window: usize,
+    ) -> AsyncLookupIndex {
+        if lookup_window == 0 || max_tokens.is_some_and(|m| m <= 1) {
+            return AsyncLookupIndex::from_ready(LookupIndex::with_window(0));
+        }
+        let tail = if tokens.len() > lookup_window {
+            &tokens[tokens.len() - lookup_window..]
+        } else {
+            tokens
+        };
+        if tail.len() >= 4_096 {
+            let best_idx = self
+                .prompt_lookup_cache
+                .iter()
+                .enumerate()
+                .filter(|(_, idx)| {
+                    let cached = idx.tokens();
+                    cached.len() >= 4_096
+                        && cached.len() <= tail.len()
+                        && tail[..cached.len()] == *cached
+                })
+                .max_by_key(|(_, idx)| idx.len())
+                .map(|(pos, _)| pos);
+            if let Some(pos) = best_idx {
+                if let Some(mut reused) = self.prompt_lookup_cache.remove(pos) {
+                    let delta_start = reused.len();
+                    if delta_start < tail.len() {
+                        reused.extend(&tail[delta_start..]);
+                    }
+                    self.store_prompt_lookup_index(reused.clone());
+                    return AsyncLookupIndex::from_ready(reused);
+                }
+            }
+        }
+        AsyncLookupIndex::new(tokens, max_tokens, lookup_window)
+    }
+
+    fn store_prompt_lookup_index(&mut self, index: LookupIndex) {
+        if index.len() < 4_096 {
+            return;
+        }
+        if let Some(pos) = self
+            .prompt_lookup_cache
+            .iter()
+            .position(|existing| existing.tokens() == index.tokens())
+        {
+            self.prompt_lookup_cache.remove(pos);
+        }
+        self.prompt_lookup_cache.push_front(index);
+        while self.prompt_lookup_cache.len() > MAX_CACHED_PROMPT_LOOKUP_INDICES {
+            self.prompt_lookup_cache.pop_back();
+        }
+    }
+
+    fn cache_prompt_lookup_index(&mut self, lookup: &mut AsyncLookupIndex) {
+        if let Some(ready) = lookup.try_clone_ready() {
+            self.store_prompt_lookup_index(ready);
+        }
     }
 
     fn record_reached_checkpoints(&self, pre: &mut PrefillingQwen4Job) {
@@ -5482,6 +5907,7 @@ impl Qwen4Resident {
             None
         };
 
+        self.cache_prompt_lookup_index(&mut pre.lookup_index);
         let mut lane = ActiveQwen4Lane {
             job: pre.job,
             session: pre.session,
@@ -5489,6 +5915,9 @@ impl Qwen4Resident {
             gpu_sampler: pre.gpu_sampler,
             spec_lane: pre.spec_lane,
             lookup_index: pre.lookup_index,
+            lookup_acceptance: LookupAcceptance::new(),
+            ema_pos_accepts: default_spec_pos_accepts(),
+            ema_pos_trials: default_spec_pos_trials(),
             spec_stats: SpecRunStats::default(),
             token_history,
             streamer: pre.streamer,
@@ -5759,6 +6188,7 @@ impl Qwen4Resident {
                 }
             };
             pre.gpu_sampler.push_history(first_token);
+            self.cache_prompt_lookup_index(&mut pre.lookup_index);
             let mut lane = ActiveQwen4Lane {
                 job: pre.job,
                 session: pre.session,
@@ -5766,6 +6196,9 @@ impl Qwen4Resident {
                 gpu_sampler: pre.gpu_sampler,
                 spec_lane: pre.spec_lane,
                 lookup_index: pre.lookup_index,
+                lookup_acceptance: LookupAcceptance::new(),
+                ema_pos_accepts: default_spec_pos_accepts(),
+                ema_pos_trials: default_spec_pos_trials(),
                 spec_stats: SpecRunStats::default(),
                 token_history: pre.prompt_tokens,
                 streamer: pre.streamer,
@@ -6247,6 +6680,41 @@ impl Qwen4Resident {
             })
             .collect();
 
+        let lane_neural_survivals: Vec<[f32; 15]> = active_lanes
+            .iter()
+            .map(|l| {
+                let mut surv = [0.0f32; 15];
+                let mut prev = 1.0f32;
+                let mut prev_prev = 1.0f32;
+                for pos in 0..15 {
+                    let est = if l.ema_pos_trials[pos] >= 1.5 {
+                        (l.ema_pos_accepts[pos] / l.ema_pos_trials[pos])
+                            .clamp(0.02, 0.96)
+                            .min(prev)
+                    } else {
+                        let cond = if pos >= 2 && prev_prev > 0.05 {
+                            (prev / prev_prev).clamp(0.72, 0.92)
+                        } else {
+                            0.80
+                        };
+                        (prev * cond).clamp(0.02, prev)
+                    };
+                    surv[pos] = est;
+                    prev_prev = prev;
+                    prev = est;
+                }
+                surv
+            })
+            .collect();
+        let lane_stoch_vec: Vec<bool> = active_lanes
+            .iter()
+            .map(|l| !l.sampler.params.is_greedy())
+            .collect();
+        let lane_rem_vec: Vec<Option<usize>> = active_lanes
+            .iter()
+            .map(ActiveQwen4Lane::remaining_budget_tokens)
+            .collect();
+
         let (
             block_size,
             sel,
@@ -6254,12 +6722,13 @@ impl Qwen4Resident {
             vocab_size,
             softcap,
             softcap_mode,
-            cal,
+            cal_greedy,
+            cal_sampled,
             fixed_widths,
             allow_wide_flags,
             lookup_offered,
         ) = {
-            let spec = self.speculator.as_ref().expect("checked above");
+            let spec = self.speculator.as_mut().expect("checked above");
             let block_size = spec.drafter.config().block_size;
             let sel = spec.drafter.selector_geometry();
             let mask_id = spec.mask_token_id;
@@ -6273,49 +6742,24 @@ impl Qwen4Resident {
                     metal::nn::DraftSelectSoftcapMode::AfterCorrection
                 }
             };
-            let cal = spec.calibration_tracker.calibration();
+            let cal_greedy = spec.calibration_tracker.calibration_for(false);
+            let cal_sampled = spec.calibration_tracker.calibration_for(true);
 
-            let mut fixed_widths = Vec::with_capacity(lane_count);
-            let mut allow_wide_flags = Vec::with_capacity(lane_count);
-            let mut lookup_offered = Vec::with_capacity(lane_count);
-            for (i, lane) in active_lanes.iter().enumerate() {
-                let is_stochastic = !lane.sampler.params.is_greedy();
-                let base_nodes = lane_caps[i]
-                    .min(spec.max_proposals)
-                    .min(block_size.saturating_sub(1))
-                    .min(metal::nn::DRAFT_SELECT_MAX_NODES);
-                let mut allow_wide = false;
-                let mut max_nodes = base_nodes;
-                let mut offer = false;
-                if let Some(m) = suffix_matches[i].as_ref() {
-                    if m.match_tokens >= 4
-                        && !m.proposals.is_empty()
-                        && spec
-                            .lookup_acceptance
-                            .allows_lookup(is_stochastic, m.match_tokens)
-                    {
-                        offer = true;
-                        let can_wide = spec
-                            .lookup_acceptance
-                            .allows_wide_extension(is_stochastic, m.match_tokens)
-                            && lane_lookup_caps[i] > base_nodes
-                            && m.proposals.len() > base_nodes;
-                        if can_wide && (lane_count == 1 || m.match_tokens >= 6) {
-                            allow_wide = true;
-                            max_nodes = lane_lookup_caps[i]
-                                .min(m.proposals.len())
-                                .min(metal::nn::DRAFT_SELECT_MAX_NODES)
-                                .max(base_nodes);
-                        }
-                    }
-                }
-                if max_nodes == 0 {
-                    return Ok(false);
-                }
-                fixed_widths.push(1 + max_nodes);
-                allow_wide_flags.push(allow_wide);
-                lookup_offered.push(offer);
-            }
+            let lane_lookup_acceptances: Vec<&LookupAcceptance> = active_lanes
+                .iter()
+                .map(|lane| &lane.lookup_acceptance)
+                .collect();
+            let Some((fixed_widths, allow_wide_flags, lookup_offered)) = spec.plan_1sync_widths(
+                lane_caps,
+                lane_lookup_caps,
+                &lane_neural_survivals,
+                &lane_stoch_vec,
+                &lane_rem_vec,
+                &suffix_matches,
+                &lane_lookup_acceptances,
+            ) else {
+                return Ok(false);
+            };
             (
                 block_size,
                 sel,
@@ -6323,7 +6767,8 @@ impl Qwen4Resident {
                 vocab_size,
                 softcap,
                 softcap_mode,
-                cal,
+                cal_greedy,
+                cal_sampled,
                 fixed_widths,
                 allow_wide_flags,
                 lookup_offered,
@@ -6356,20 +6801,43 @@ impl Qwen4Resident {
         let use_single_scratch = lane_count == 1
             && single_pending.is_none_or(|c| c.slot_row_offset == 0 && c.rows <= block_size);
 
-        let batch_active_slots = if use_single_scratch {
-            sel.positions
-        } else {
-            fixed_widths
-                .iter()
-                .map(|&w| (w - 1).min(sel.positions))
-                .max()
-                .unwrap_or(1)
-                .clamp(1, sel.positions)
-        };
+        // Multi-child tree verification uses per-lane GDN tree kernels and
+        // post-round KV compaction (`O(L)` serial dispatches per layer), which
+        // pays off at `c <= 2` where cores have headroom, whereas at `c >= 3`
+        // (`c = 4, 8`) linear-chain batched8 GDN (`gdn_step_deferred_batched8`)
+        // saturates all GPU cores in one dispatch/layer with zero compaction.
+        let use_tree = lane_count <= 2
+            && crate::speculative::spec_tree_enabled()
+            && self
+                .model
+                .device()
+                .max_threads_per_threadgroup(metal::nn::TREE_VERIFY_PREP_GPU_KERNEL)
+                .is_some();
+
+        let batch_active_slots = sel.positions;
 
         let mut descs = Vec::with_capacity(lane_count);
         let mut draft_blocks: Vec<Vec<u32>> = Vec::with_capacity(lane_count);
         let mut draft_subsets: Vec<bool> = Vec::with_capacity(lane_count);
+        let lookup_rate_tables: Vec<
+            Option<
+                [[f32; metal::nn::DRAFT_SELECT_LOOKUP_AGREEMENTS];
+                    metal::nn::DRAFT_SELECT_LOOKUP_DEPTH_BUCKETS],
+            >,
+        > = (0..lane_count)
+            .map(|i| {
+                if lookup_offered[i] {
+                    suffix_matches[i].as_ref().map(|m| {
+                        active_lanes[i]
+                            .lookup_acceptance
+                            .rate_table(!lane_is_greedy[i], m.match_tokens)
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut all_wide_linear = lane_count > 0;
         for (i, lane) in active_lanes.iter().enumerate() {
             let anchor = lane.pending_token;
             let mut blk = vec![mask_id; block_size];
@@ -6381,14 +6849,21 @@ impl Qwen4Resident {
                 &[],
             ));
             let max_nodes = fixed_widths[i] - 1;
+            let guaranteed_wide_linear = allow_wide_flags[i]
+                && suffix_matches[i]
+                    .as_ref()
+                    .is_some_and(|m| m.match_tokens >= 10);
+            if !guaranteed_wide_linear {
+                all_wide_linear = false;
+            }
             let mut desc = if lane_is_greedy[i] {
                 metal::nn::DraftSelectTreeLaneDesc::greedy(
                     anchor,
                     max_nodes,
                     batch_active_slots,
                     sel.candidates,
-                    cal.slope,
-                    cal.intercepts,
+                    cal_greedy.slope,
+                    cal_greedy.intercepts,
                 )
             } else {
                 let p = lane.gpu_sampler.params();
@@ -6403,19 +6878,21 @@ impl Qwen4Resident {
                     p.min_p,
                     lane.gpu_sampler.seed(),
                     lane.sampler.step,
-                    cal.slope,
-                    cal.intercepts,
+                    cal_sampled.slope,
+                    cal_sampled.intercepts,
                 )
             }
             .with_softcap(softcap, softcap_mode)
-            .with_linear_chain(true, allow_wide_flags[i]);
+            .with_linear_chain(!use_tree || guaranteed_wide_linear, allow_wide_flags[i]);
             if lookup_offered[i] {
                 if let Some(m) = suffix_matches[i].as_ref() {
-                    desc = desc.with_lookup(m.match_tokens, &m.proposals, [[0.0; 4]; 6]);
+                    let rates = lookup_rate_tables[i].unwrap_or([[0.0; 4]; 6]);
+                    desc = desc.with_lookup(m.match_tokens, &m.proposals, rates);
                 }
             }
             descs.push(desc);
         }
+        let round_uses_tree = use_tree && !all_wide_linear;
 
         let select_shape = metal::nn::DraftSelectTreeShape::new(
             lane_count,
@@ -6425,13 +6902,24 @@ impl Qwen4Resident {
         )
         .map_err(|e| GenerationError::Device(e.to_string()))?;
 
-        let (verify_tokens_buf, verify_width_buf, spec_meta_buf, prepared_batch) = {
+        let (
+            verify_tokens_buf,
+            verify_parent_buf,
+            verify_depths_buf,
+            verify_anc_masks_buf,
+            verify_width_buf,
+            spec_meta_buf,
+            prepared_batch,
+        ) = {
             let spec = self.speculator.as_mut().expect("checked above");
             spec.ensure_capture_rows(&mut self.model, total_rows)?;
             let ws = spec.ensure_draft_select_ws(self.model.device(), lane_count)?;
             ws.write_lane_descs(&descs)
                 .map_err(|e| GenerationError::Device(e.to_string()))?;
             let verify_tokens_buf = ws.verify_tokens.clone();
+            let verify_parent_buf = ws.verify_parent.clone();
+            let verify_depths_buf = ws.verify_depths.clone();
+            let verify_anc_masks_buf = ws.verify_anc_masks.clone();
             let verify_width_buf = ws.verify_width.clone();
             let spec_meta_buf = ws.spec_meta.clone();
 
@@ -6488,6 +6976,9 @@ impl Qwen4Resident {
             };
             (
                 verify_tokens_buf,
+                verify_parent_buf,
+                verify_depths_buf,
+                verify_anc_masks_buf,
                 verify_width_buf,
                 spec_meta_buf,
                 prepared_batch,
@@ -6516,10 +7007,16 @@ impl Qwen4Resident {
                 })
                 .collect();
 
+            let gpu_tree_bufs = round_uses_tree.then_some(Qwen4GpuTreeBuffers {
+                parents_i32: &verify_parent_buf,
+                depths_u32: &verify_depths_buf,
+                anc_masks_u32: &verify_anc_masks_buf,
+            });
             self.model
-                .forward_speculative_lanes_1sync_with(
+                .forward_speculative_lanes_1sync_tree_with(
                     &mut sync_lanes,
                     &verify_tokens_buf,
+                    gpu_tree_bufs,
                     |model, enc| {
                         let vocab = borrow_qwen4_vocabulary(model);
                         if use_single_scratch {
@@ -6631,51 +7128,102 @@ impl Qwen4Resident {
         let tok_bytes = verify_tokens_buf
             .read_range(0, lane_count * max_w * 4)
             .map_err(|e| GenerationError::Device(e.to_string()))?;
+        let par_bytes = if round_uses_tree {
+            Some(
+                verify_parent_buf
+                    .read_range(0, lane_count * max_w * 4)
+                    .map_err(|e| GenerationError::Device(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let dep_bytes = if round_uses_tree {
+            Some(
+                verify_depths_buf
+                    .read_range(0, lane_count * max_w * 4)
+                    .map_err(|e| GenerationError::Device(e.to_string()))?,
+            )
+        } else {
+            None
+        };
         let read_u32 = |bytes: &[u8], idx: usize| -> u32 {
             let o = idx * 4;
             u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
         };
+        let read_i32 = |bytes: &[u8], idx: usize| -> i32 {
+            let o = idx * 4;
+            i32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+        };
 
         let empty_eos = BTreeSet::new();
-        let mut verify_tokens: Vec<Vec<u32>> = Vec::with_capacity(lane_count);
+        let mut trees: Vec<DraftTree> = Vec::with_capacity(lane_count);
+        let mut accepted_rows_per_lane: Vec<Vec<usize>> = Vec::with_capacity(lane_count);
         let mut raw_emitted_per_lane: Vec<Vec<u32>> = Vec::with_capacity(lane_count);
         for (i, lane) in active_lanes.iter().enumerate() {
             let actual_w = (read_u32(&width_bytes, i) as usize).clamp(1, fixed_widths[i]);
             let base = i * max_w;
             let mut toks = Vec::with_capacity(actual_w);
+            let mut parent = Vec::with_capacity(actual_w);
+            let mut depths = Vec::with_capacity(actual_w);
+            let mut children = vec![Vec::new(); actual_w];
             for r in 0..actual_w {
                 toks.push(read_u32(&tok_bytes, base + r));
+                let p = if r == 0 {
+                    -1
+                } else if let Some(ref pb) = par_bytes {
+                    read_i32(pb, base + r)
+                } else {
+                    (r - 1) as i32
+                };
+                let d = if r == 0 {
+                    0
+                } else if let Some(ref db) = dep_bytes {
+                    read_u32(db, base + r)
+                } else {
+                    r as u32
+                };
+                parent.push(p);
+                depths.push(d);
+                if r > 0 && p >= 0 && (p as usize) < r {
+                    children[p as usize].push(r);
+                }
             }
-            let emitted = if lane_is_greedy[i] {
+            let tree = DraftTree {
+                tokens: toks,
+                parent,
+                depths,
+                children,
+            };
+            let eff_eos = if lane.ignore_eos {
+                &empty_eos
+            } else {
+                &self.eos
+            };
+            let (accepted_rows, emitted) = if lane_is_greedy[i] {
                 let draws = lane
                     .gpu_sampler
                     .read_draw_rows_outcomes(actual_w)
                     .map_err(map_gpu_sampler_error)?;
-                let mut out = Vec::with_capacity(actual_w);
-                for (r, res) in draws.into_iter().enumerate() {
-                    let drawn = res.map_err(map_gpu_sampler_error)?;
-                    out.push(drawn);
-                    if !lane.ignore_eos && self.eos.contains(&drawn) {
-                        break;
-                    }
-                    if r + 1 < actual_w && drawn != toks[r + 1] {
-                        break;
-                    }
+                let mut target_next = Vec::with_capacity(actual_w);
+                for res in draws {
+                    target_next.push(res.map_err(map_gpu_sampler_error)?);
                 }
-                out
+                let out = spec::tree::verify_tree_greedy_with_stops(
+                    &tree,
+                    &target_next,
+                    StopIds::new(eff_eos),
+                );
+                (out.accepted_rows, out.emitted_tokens)
             } else {
                 let outcomes = lane
                     .gpu_sampler
                     .read_spec_tree_reject_outcomes_from_gpu_meta(actual_w)
                     .map_err(map_gpu_sampler_error)?;
-                let eff_eos = if lane.ignore_eos {
-                    &empty_eos
-                } else {
-                    &self.eos
-                };
-                resolve_1sync_stochastic_linear_chain(&toks, &outcomes, eff_eos)?
+                let walk = resolve_spec_tree_walk(&tree, &outcomes, eff_eos)?;
+                (walk.accepted_rows, walk.emitted)
             };
-            verify_tokens.push(toks);
+            trees.push(tree);
+            accepted_rows_per_lane.push(accepted_rows);
             raw_emitted_per_lane.push(emitted);
         }
 
@@ -6685,44 +7233,187 @@ impl Qwen4Resident {
         let round_us = round_elapsed.as_secs_f64() * 1_000_000.0;
         self.time_debt.record_decode_round(round_ms);
 
+        let mut used_lookup_flags = vec![false; lane_count];
         if let Some(spec) = &mut self.speculator {
-            let mut lookup_obs = Vec::new();
+            let ids_buf = if use_single_scratch {
+                &spec.scratch.select_ids
+            } else {
+                &spec
+                    .batch_scratch
+                    .as_ref()
+                    .expect("batch_scratch prepared")
+                    .select_ids
+            };
+            let ids_raw = ids_buf.as_bytes();
             for i in 0..lane_count {
+                let mut lane_lookup_obs = Vec::new();
                 if lookup_offered[i] {
                     if let Some(m) = suffix_matches[i].as_ref() {
-                        let used_lookup = verify_tokens[i].len() > 1
-                            && verify_tokens[i][1] == m.proposals[0]
-                            && verify_tokens[i]
-                                .iter()
-                                .skip(1)
-                                .zip(m.proposals.iter())
-                                .all(|(a, b)| a == b);
-                        if used_lookup {
-                            let is_stochastic = !lane_is_greedy[i];
-                            let proposals = verify_tokens[i][1..].to_vec();
-                            let agreements = vec![LookupAgreement::Top; proposals.len()];
-                            let fb = Qwen4LookupFeedback {
+                        let is_stochastic = !lane_is_greedy[i];
+                        let emitted = &raw_emitted_per_lane[i];
+                        let lane_elem_base = i * sel.positions * sel.candidates;
+                        let dflash_top0 = if sel.positions > 0
+                            && sel.candidates > 0
+                            && (lane_elem_base + 1) * 4 <= ids_raw.len()
+                        {
+                            let o = lane_elem_base * 4;
+                            Some(u32::from_le_bytes([
+                                ids_raw[o],
+                                ids_raw[o + 1],
+                                ids_raw[o + 2],
+                                ids_raw[o + 3],
+                            ]))
+                        } else {
+                            None
+                        };
+                        // Exclude a round from neural EMA only when GPU actually chose a
+                        // lookup-driven chain (wide `> slots + 1` or non-top1 lookup override),
+                        // never when DFlash2's own top-1 coincided with the suffix token.
+                        if trees[i].width() > sel.positions + 1
+                            || (trees[i].width() > 1
+                                && trees[i].tokens[1] == m.proposals[0]
+                                && dflash_top0 != Some(m.proposals[0]))
+                        {
+                            used_lookup_flags[i] = true;
+                        }
+                        for (depth, &prop_tok) in m.proposals.iter().enumerate() {
+                            if depth >= emitted.len() {
+                                break;
+                            }
+                            let agreement = if depth < sel.positions && sel.candidates > 0 {
+                                let row_elem_base = lane_elem_base + depth * sel.candidates;
+                                let byte_end = (row_elem_base + sel.candidates) * 4;
+                                if byte_end <= ids_raw.len() {
+                                    let read_id = |k: usize| -> u32 {
+                                        let o = (row_elem_base + k) * 4;
+                                        u32::from_le_bytes([
+                                            ids_raw[o],
+                                            ids_raw[o + 1],
+                                            ids_raw[o + 2],
+                                            ids_raw[o + 3],
+                                        ])
+                                    };
+                                    if read_id(0) == prop_tok {
+                                        LookupAgreement::Top
+                                    } else if (1..sel.candidates).any(|k| read_id(k) == prop_tok) {
+                                        LookupAgreement::Candidate
+                                    } else {
+                                        LookupAgreement::Absent
+                                    }
+                                } else {
+                                    LookupAgreement::Unknown
+                                }
+                            } else {
+                                LookupAgreement::Unknown
+                            };
+                            let accepted = emitted[depth] == prop_tok;
+                            lane_lookup_obs.push(LookupObservation {
                                 is_stochastic,
                                 match_tokens: m.match_tokens,
-                                proposals,
-                                agreements,
-                            };
-                            lookup_obs.extend(fb.collect_observations(&raw_emitted_per_lane[i]));
+                                depth,
+                                agreement,
+                                accepted,
+                            });
+                            if !accepted {
+                                break;
+                            }
                         }
                     }
                 }
+                if !lane_lookup_obs.is_empty() {
+                    active_lanes[i]
+                        .lookup_acceptance
+                        .observe_batch(&lane_lookup_obs);
+                }
+                active_lanes[i].lookup_acceptance.tick_cycle();
             }
-            if !lookup_obs.is_empty() {
-                spec.lookup_acceptance.observe_batch(&lookup_obs);
+
+            if any_stochastic {
+                let meta_raw = spec_meta_buf.as_bytes();
+                let mut sampled_labels = Vec::new();
+                for i in 0..lane_count {
+                    if !lane_is_greedy[i] {
+                        let meta_off = metal::nn::SpecTreeRejectMeta::lane_byte_offset(i);
+                        if meta_off + metal::nn::SPEC_TREE_REJECT_META_BYTES <= meta_raw.len() {
+                            if let Ok(meta) = metal::nn::SpecTreeRejectMeta::from_bytes(
+                                &meta_raw
+                                    [meta_off..meta_off + metal::nn::SPEC_TREE_REJECT_META_BYTES],
+                            ) {
+                                let w = trees[i].width();
+                                for (&parent_row, &selected) in accepted_rows_per_lane[i]
+                                    .iter()
+                                    .zip(raw_emitted_per_lane[i].iter())
+                                {
+                                    if parent_row >= w
+                                        || parent_row >= metal::nn::DRAFT_SELECT_MAX_WIDTH
+                                    {
+                                        continue;
+                                    }
+                                    let [num_cands, num_children, edge_offset, _depth] =
+                                        meta.row_meta[parent_row];
+                                    if num_children == 0 || num_cands <= 1 {
+                                        continue;
+                                    }
+                                    let e0 = edge_offset as usize;
+                                    if e0 >= metal::nn::DRAFT_SELECT_MAX_WIDTH {
+                                        continue;
+                                    }
+                                    let base_probs = &meta.cand_probs[e0];
+                                    let mut rem_cap = 1.0f32;
+                                    for j in 0..(num_children as usize) {
+                                        let e = e0 + j;
+                                        if e >= metal::nn::DRAFT_SELECT_MAX_WIDTH {
+                                            break;
+                                        }
+                                        let child_row = meta.edge_meta[e][0] as usize;
+                                        let cand_slot = meta.edge_meta[e][1] as usize;
+                                        if child_row >= w
+                                            || cand_slot >= metal::nn::DRAFT_SELECT_MAX_SPEC_CANDS
+                                        {
+                                            continue;
+                                        }
+                                        let pos =
+                                            (trees[i].depths[child_row] as usize).saturating_sub(1);
+                                        if pos >= dflash2::CALIBRATION_POSITIONS {
+                                            continue;
+                                        }
+                                        let q = base_probs[cand_slot];
+                                        if q > 0.0 && q <= 1.0 && rem_cap > 0.0 {
+                                            let qc = q.clamp(1.0e-6, 1.0 - 1.0e-6);
+                                            let logit_q = (qc / (1.0 - qc)).ln();
+                                            let accepted = trees[i].tokens[child_row] == selected;
+                                            sampled_labels.push(CalibrationLabel {
+                                                position: pos,
+                                                logit_q,
+                                                accepted,
+                                                cap: rem_cap.clamp(0.0, 1.0),
+                                            });
+                                            rem_cap = (rem_cap - q).max(0.0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !sampled_labels.is_empty() {
+                    spec.calibration_tracker
+                        .observe_cycle_for(true, &sampled_labels);
+                }
             }
-            spec.lookup_acceptance.tick_cycle();
+
             if spec.use_calibrated_budget {
+                let all_in_m16 = fixed_widths.iter().all(|&w| (3..=8).contains(&w))
+                    && total_rows <= 16
+                    && snap_positions.iter().all(|&kv| kv >= 1024);
                 if lane_count <= 4 {
-                    spec.verify_budget_pair.observe_step_with_contexts(
-                        &fixed_widths,
-                        &snap_positions,
-                        forward_us,
-                    );
+                    if all_in_m16 {
+                        spec.verify_budget_pair.observe_step_with_contexts(
+                            &fixed_widths,
+                            &snap_positions,
+                            forward_us,
+                        );
+                    }
                 } else {
                     spec.verify_budget_wide.observe_step_with_contexts(
                         &fixed_widths,
@@ -6749,7 +7440,7 @@ impl Qwen4Resident {
         for (i, mut lane) in lanes.into_iter().enumerate() {
             let snap_pos = snap_positions[i];
             let lane_offset = row_offsets[i];
-            let actual_w = verify_tokens[i].len();
+            let actual_w = trees[i].width();
             let raw_emitted = &raw_emitted_per_lane[i];
 
             let mut keep_inputs = 0usize;
@@ -6778,11 +7469,25 @@ impl Qwen4Resident {
                 }
             }
 
-            let accepted_verify_tokens = &verify_tokens[i][..keep_inputs.min(actual_w)];
-            if let Err(err) = self
-                .model
-                .finish_speculative_lane_with_tokens(&mut lane.session, accepted_verify_tokens)
-            {
+            let keep_len = keep_inputs.min(accepted_rows_per_lane[i].len());
+            let accepted_nodes = &accepted_rows_per_lane[i][..keep_len];
+            let accepted_verify_tokens: Vec<u32> =
+                accepted_nodes.iter().map(|&n| trees[i].tokens[n]).collect();
+            let finish_res = if round_uses_tree {
+                let accepted_depths: Vec<u32> =
+                    accepted_nodes.iter().map(|&n| trees[i].depths[n]).collect();
+                self.model.finish_speculative_tree_lane_with_depths(
+                    &mut lane.session,
+                    accepted_nodes,
+                    Some(&accepted_depths),
+                    &accepted_verify_tokens,
+                    Some(lane_offset),
+                )
+            } else {
+                self.model
+                    .finish_speculative_lane_with_tokens(&mut lane.session, &accepted_verify_tokens)
+            };
+            if let Err(err) = finish_res {
                 let events = Arc::clone(&lane.job.events);
                 lane.job.fail(map_qwen4_error(err));
                 intake.forget_job(&events);
@@ -6791,6 +7496,20 @@ impl Qwen4Resident {
             }
 
             if keep_inputs > 0 {
+                let proposed_drafts = actual_w.saturating_sub(1);
+                if proposed_drafts > 0 && !used_lookup_flags[i] {
+                    let accepted_drafts = keep_inputs.saturating_sub(1).min(proposed_drafts);
+                    let probed = proposed_drafts.min(15);
+                    for pos in 0..probed {
+                        lane.ema_pos_accepts[pos] = 0.92 * lane.ema_pos_accepts[pos]
+                            + if accepted_drafts > pos { 1.0 } else { 0.0 };
+                        lane.ema_pos_trials[pos] = 0.92 * lane.ema_pos_trials[pos] + 1.0;
+                    }
+                    for pos in probed..15 {
+                        lane.ema_pos_accepts[pos] *= 0.98;
+                        lane.ema_pos_trials[pos] *= 0.98;
+                    }
+                }
                 self.spec_total_cycles += 1;
                 self.spec_total_emitted += keep_inputs as u64;
                 lane.spec_stats
@@ -8578,6 +9297,35 @@ mod tests {
     }
 
     #[test]
+    fn query_lookup_index_extends_periodic_repetitions_without_altering_non_periodic() {
+        // Period-1 constant run (`7, 7, 7, ...`) extends to full cap = 15.
+        let p1 = vec![7u32; 12];
+        let idx1 = LookupIndex::from_tokens(&p1);
+        let m1 = Qwen4Speculator::query_lookup_index(&idx1, 7, 15).expect("period-1 match");
+        assert_eq!(m1.proposals, vec![7u32; 15]);
+
+        // Period-2 alternating run (`.3.3.3...`) extends to full cap = 15, both when
+        // anchor is already the tail and via `with_anchor`.
+        let p2: Vec<u32> = (0..14).map(|i| if i % 2 == 0 { 11 } else { 22 }).collect();
+        let idx2 = LookupIndex::from_tokens(&p2);
+        let m2 = Qwen4Speculator::query_lookup_index(&idx2, 22, 15).expect("period-2 match");
+        let exp2: Vec<u32> = (0..15).map(|i| if i % 2 == 0 { 11 } else { 22 }).collect();
+        assert_eq!(m2.proposals, exp2);
+
+        let idx2_anchor = LookupIndex::from_tokens(&p2[..p2.len() - 1]);
+        let m2a = Qwen4Speculator::query_lookup_index(&idx2_anchor, 22, 15)
+            .expect("period-2 anchor match");
+        assert_eq!(m2a.proposals, exp2);
+
+        // Non-periodic recent repeat (`match_tokens = 4 < period = 6`) must NOT wrap.
+        let non_per = vec![10, 20, 30, 40, 99, 98, 10, 20, 30, 40];
+        let idx_np = LookupIndex::from_tokens(&non_per);
+        let m_np = Qwen4Speculator::query_lookup_index(&idx_np, 40, 15).expect("non-periodic");
+        assert_eq!(m_np.match_tokens, 4);
+        assert_eq!(m_np.proposals, vec![99, 98, 10, 20, 30, 40]);
+    }
+
+    #[test]
     fn text_streamer_handles_stop_strings_and_multibyte_utf8() {
         let mut streamer = Qwen4TextStreamer::new(vec!["STOP!".to_string()]);
         // Split a 3-byte UTF-8 char '中' (E4 B8 AD) + partial stop string across pushes.
@@ -10125,6 +10873,31 @@ mod tests {
                 assert!(res_2sync.spec_2sync_steps > 0);
             }
 
+            // 4b. `--ignore-eos` (`EngineOpenOptions::with_ignore_eos(true)`) masks model EOS
+            //     tokens to `-inf` on both greedy and stochastic 1-sync paths and keeps 1-sync active.
+            {
+                let mut res_ie = load_qwen4_resident(
+                    &dir,
+                    &spec_cfg,
+                    None,
+                    Arc::new(crate::memory_guard::MacOsMemoryPressure::default()),
+                    EngineOpenOptions::default().with_ignore_eos(true),
+                )
+                .unwrap();
+                let mut req = GenerationRequest::from_prompt(prompts[0]);
+                req.max_tokens = Some(16);
+                req.sampling.temperature = Some(0.6);
+                req.sampling.top_k = Some(20);
+                req.sampling.top_p = Some(0.95);
+                req.seed = Some(42);
+                let (j, s) = test_job_pair(req);
+                res_ie.run(j);
+                let (_txt, out) = collect_stream(s);
+                assert_eq!(out.generated_tokens, 16);
+                assert!(res_ie.spec_1sync_steps > 0);
+                assert_eq!(res_ie.spec_2sync_steps, 0);
+            }
+
             // 5. `pending_commit.rows > block_size` (`10 > 8`) in 1-sync routes cleanly through
             //    `DrafterBatchScratch` without falling back to 2-sync.
             {
@@ -10177,6 +10950,7 @@ mod tests {
                     ),
                     streamer: Qwen4TextStreamer::new(Vec::new()),
                     lookup_index: AsyncLookupIndex::new(&wide_prompt, Some(12), 64),
+                    lookup_acceptance: LookupAcceptance::new(),
                     token_history: wide_prompt.clone(),
                     pending_token: *wide_prompt.last().unwrap(),
                     rope_delta: 0,
@@ -10187,6 +10961,8 @@ mod tests {
                     cached_tokens: 0,
                     cache_creation_tokens: 0,
                     thinking_budget: None,
+                    ema_pos_accepts: default_spec_pos_accepts(),
+                    ema_pos_trials: default_spec_pos_trials(),
                     spec_stats: SpecRunStats::default(),
                 };
                 let s1_before = res_1sync.spec_1sync_steps;
@@ -10213,6 +10989,107 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&dir);
             let _ = std::fs::remove_dir_all(&draft_dir);
+        }
+
+        #[test]
+        fn qwen4_t6b_stochastic_calibration_and_256_expert_width_planner() {
+            // 1. Verify UMA `SpecTreeRejectMeta` stochastic label extraction + calibration update.
+            let mut meta = vec![0u8; metal::nn::SPEC_TREE_REJECT_META_BYTES * 2];
+            let lane_off = metal::nn::SpecTreeRejectMeta::lane_byte_offset(1);
+            let probs_base = lane_off + metal::nn::SPEC_TREE_REJECT_META_CAND_PROBS_OFFSET;
+            let edge_base = lane_off + metal::nn::SPEC_TREE_REJECT_META_EDGE_META_OFFSET;
+            let max_cands = metal::nn::DRAFT_SELECT_MAX_SPEC_CANDS;
+            for (step, &(slot, prob)) in [(0usize, 0.80f32), (2, 0.60), (1, 0.35), (0, 0.25)]
+                .iter()
+                .enumerate()
+            {
+                let e_off = edge_base + step * 8;
+                meta[e_off..e_off + 4].copy_from_slice(&((step + 1) as u32).to_le_bytes());
+                meta[e_off + 4..e_off + 8].copy_from_slice(&(slot as u32).to_le_bytes());
+                let p_off = probs_base + (step * max_cands + slot) * 4;
+                meta[p_off..p_off + 4].copy_from_slice(&prob.to_le_bytes());
+            }
+            let mut labels = Vec::new();
+            Qwen4Speculator::collect_1sync_stochastic_calibration_labels(
+                &meta,
+                1,
+                4,
+                2, // accepted steps 0, 1; rejected step 2; step 3 truncated
+                false,
+                &mut labels,
+            );
+            assert_eq!(labels.len(), 3);
+            assert!(labels[0].accepted && labels[1].accepted && !labels[2].accepted);
+
+            // Lookup-sourced chains must be excluded from neural calibration labels.
+            let mut lookup_labels = Vec::new();
+            Qwen4Speculator::collect_1sync_stochastic_calibration_labels(
+                &meta,
+                1,
+                4,
+                4,
+                true,
+                &mut lookup_labels,
+            );
+            assert!(lookup_labels.is_empty());
+
+            // Verify `CalibrationTracker` observes stochastic labels independently of greedy.
+            let mut tracker = CalibrationTracker::new();
+            let before_greedy = tracker.calibration_for(false);
+            for _ in 0..8 {
+                tracker.observe_cycle_for(true, &labels);
+            }
+            assert_eq!(tracker.calibration_for(false), before_greedy);
+
+            // 2. Verify 256-expert `VerifyCostRegime::moe_256_top8_tensor` shrinks `c = 2`
+            //    uncertain rounds well below 16 total rows while keeping `c = 1` productive.
+            let mut budget = VerifyBudget::new(VerifyBudgetConfig {
+                max_lanes: 8,
+                max_lane_proposals: 15,
+                max_total_rows: 63,
+                draft_overhead_ratio: 0.12,
+                min_node_probability: 0.08,
+                regime: VerifyCostRegime::moe_256_top8_tensor(false),
+            });
+            // Moderate T=0.6 acceptance (`ema = 3.0` -> r = 0.75).
+            let r = 0.75f32;
+            let ests: Vec<f32> = (1..=7).map(|k| r.powi(k)).collect();
+            let plan_c2 = budget.allocate(&[
+                LaneVerifyInput {
+                    estimates: &ests,
+                    max_proposals: 7,
+                    remaining_tokens: Some(128),
+                },
+                LaneVerifyInput {
+                    estimates: &ests,
+                    max_proposals: 7,
+                    remaining_tokens: Some(128),
+                },
+            ]);
+            assert!(
+                plan_c2.total_rows <= 16 && plan_c2.total_rows >= 8,
+                "c=2 moderate 256-expert total_rows should stay inside SK4_M16 (8..=16), got {}",
+                plan_c2.total_rows
+            );
+            let low_ests: Vec<f32> = (1..=7).map(|k| 0.50f32.powi(k)).collect();
+            let plan_low = budget.allocate(&[
+                LaneVerifyInput {
+                    estimates: &low_ests,
+                    max_proposals: 7,
+                    remaining_tokens: Some(128),
+                },
+                LaneVerifyInput {
+                    estimates: &low_ests,
+                    max_proposals: 7,
+                    remaining_tokens: Some(128),
+                },
+            ]);
+            assert!(
+                plan_low.total_rows < plan_c2.total_rows && plan_low.total_rows >= 6,
+                "c=2 low-confidence 256-expert total_rows ({}) should contract below moderate ({})",
+                plan_low.total_rows,
+                plan_c2.total_rows
+            );
         }
     }
 }

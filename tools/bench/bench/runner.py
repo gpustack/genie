@@ -513,6 +513,8 @@ def server_command(
             cmd.extend(["--cached-state-format", config.genie_cached_state_format])
         if config.genie_no_ane_accelerate:
             cmd.append("--no-ane-accelerate")
+        if config.genie_ignore_eos:
+            cmd.append("--ignore-eos")
         if prefix_cache:
             if config.genie_prefix_cache_cold:
                 cold_dir = prefix_cache_cold_dir or (

@@ -75,6 +75,8 @@ genie generate (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
                 preprocessing/ViT prefetch, Hy4-flash Engram prefetcher, and
                 mid-forward non-blocking splits) and run strictly synchronous
                 step-by-step execution (env: GENIE_NO_ASYNC_SCHEDULE=1)
+  --ignore-eos  ignore EOS stop tokens and mask EOS logits to -inf across target
+                sampling (alias: --ignore_eos; env: GENIE_IGNORE_EOS=1)
   --image       a PNG, JPEG or WebP file planned as one image. Give it more
                 than once for several images; the request admits at most 16
   --frames      a directory of image files, read in byte order of file name
@@ -134,6 +136,9 @@ genie serve (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
                      prefetcher, and mid-forward non-blocking splits) and run
                      strictly synchronous step-by-step execution (env:
                      GENIE_NO_ASYNC_SCHEDULE=1)
+  --ignore-eos       ignore EOS stop tokens and mask EOS logits to -inf across
+                     target sampling (alias: --ignore_eos; env:
+                     GENIE_IGNORE_EOS=1)
   --concurrency      maximum concurrent active/prefilling requests (>= 1;
                      defaults to 8)
   --log-level <lvl>  server log verbosity: error, warn, info (default), debug
@@ -1248,6 +1253,9 @@ struct Options {
     /// Disable asynchronous CPU/GPU/ANE pipeline scheduling
     /// (`--no-async-schedule` / `GENIE_NO_ASYNC_SCHEDULE=1`).
     disable_async_schedule: bool,
+    /// Ignore EOS stop tokens and mask EOS logits to `-inf`
+    /// (`--ignore-eos` / `--ignore_eos` / `GENIE_IGNORE_EOS=1`).
+    ignore_eos: bool,
     /// Optional speculative decoding flags for `genie generate`.
     speculative: SpeculativeFlags,
     /// The visual inputs, in the order the command line gave them. Empty is a
@@ -1794,7 +1802,8 @@ fn generate_via_engine(
             .with_cached_state_format(options.cached_state_format)
             .with_disable_speculative(options.speculative.disabled)
             .with_expert_residency(expert_residency)
-            .with_disable_async_schedule(options.disable_async_schedule),
+            .with_disable_async_schedule(options.disable_async_schedule)
+            .with_ignore_eos(options.ignore_eos),
     )
     .map_err(|error| format!("cannot open the model: {error}"))?;
     let mut req = if options.visuals.is_empty() {
@@ -3063,6 +3072,11 @@ const GENERATE_ENV_FLAGS: &[EnvFlagSpec] = &[
         is_bool: true,
     },
     EnvFlagSpec {
+        flag: "--ignore-eos",
+        env_var: "GENIE_IGNORE_EOS",
+        is_bool: true,
+    },
+    EnvFlagSpec {
         flag: "--speculative",
         env_var: "GENIE_SPECULATIVE",
         is_bool: false,
@@ -3178,6 +3192,11 @@ const SERVE_ENV_FLAGS: &[EnvFlagSpec] = &[
     EnvFlagSpec {
         flag: "--no-async-schedule",
         env_var: "GENIE_NO_ASYNC_SCHEDULE",
+        is_bool: true,
+    },
+    EnvFlagSpec {
+        flag: "--ignore-eos",
+        env_var: "GENIE_IGNORE_EOS",
         is_bool: true,
     },
     EnvFlagSpec {
@@ -3402,6 +3421,7 @@ fn parse_with_env(
     let mut disable_ane_accelerate = false;
     let mut disable_expert_streaming = false;
     let mut disable_async_schedule = false;
+    let mut ignore_eos = false;
     let mut speculative = SpeculativeFlags::default();
     let mut visuals: Vec<VisualInput> = Vec::new();
 
@@ -3470,6 +3490,10 @@ fn parse_with_env(
             }
             "--no-async-schedule" => {
                 disable_async_schedule = true;
+                index += 1;
+            }
+            "--ignore-eos" | "--ignore_eos" => {
+                ignore_eos = true;
                 index += 1;
             }
             "--max-tokens" => {
@@ -3568,6 +3592,7 @@ fn parse_with_env(
         disable_ane_accelerate,
         disable_expert_streaming,
         disable_async_schedule,
+        ignore_eos,
         speculative,
         visuals,
     })
@@ -3953,6 +3978,9 @@ struct ServeOptions {
     /// Disable asynchronous CPU/GPU/ANE pipeline scheduling
     /// (`--no-async-schedule` / `GENIE_NO_ASYNC_SCHEDULE=1`).
     disable_async_schedule: bool,
+    /// Ignore EOS stop tokens and mask EOS logits to `-inf`
+    /// (`--ignore-eos` / `--ignore_eos` / `GENIE_IGNORE_EOS=1`).
+    ignore_eos: bool,
     /// Keep resident GPU allocations wired across idle gaps (`true` by default;
     /// disabled with `--no-gpu-keepalive` or `GENIE_NO_GPU_KEEPALIVE=1`).
     gpu_keepalive: bool,
@@ -4184,7 +4212,8 @@ async fn serve_async(mut options: ServeOptions) -> Result<(), String> {
             .with_disable_speculative(disable_speculative)
             .with_expert_residency(expert_residency)
             .with_cold_dir_optional(cold_dir_optional)
-            .with_disable_async_schedule(options.disable_async_schedule),
+            .with_disable_async_schedule(options.disable_async_schedule)
+            .with_ignore_eos(options.ignore_eos),
     )?;
     let limits = server::Limits {
         context,
@@ -4282,6 +4311,7 @@ fn parse_serve_with_env(
     let mut disable_ane_accelerate = false;
     let mut disable_expert_streaming = false;
     let mut disable_async_schedule = false;
+    let mut ignore_eos = false;
     let mut gpu_keepalive = true;
     let mut overrides = engine::SamplingOverrides::default();
 
@@ -4368,6 +4398,10 @@ fn parse_serve_with_env(
             }
             "--no-async-schedule" => {
                 disable_async_schedule = true;
+                index += 1;
+            }
+            "--ignore-eos" | "--ignore_eos" => {
+                ignore_eos = true;
                 index += 1;
             }
             "--no-gpu-keepalive" => {
@@ -4523,6 +4557,7 @@ fn parse_serve_with_env(
         disable_ane_accelerate,
         disable_expert_streaming,
         disable_async_schedule,
+        ignore_eos,
         gpu_keepalive,
         model,
         served_model_name,
@@ -7791,6 +7826,56 @@ mod tests {
         })
         .expect("serve GENIE_NO_ASYNC_SCHEDULE=true");
         assert!(serve_env.disable_async_schedule);
+
+        // `--ignore-eos` / `--ignore_eos` / `GENIE_IGNORE_EOS` in generate and serve.
+        assert!(!gen_default.ignore_eos);
+        assert!(!serve_default.ignore_eos);
+        assert!(
+            parse(&arguments(&[
+                "--model",
+                "m",
+                "--prompt",
+                "hi",
+                "--ignore-eos"
+            ]))
+            .expect("generate --ignore-eos")
+            .ignore_eos
+        );
+        assert!(
+            parse(&arguments(&[
+                "--model",
+                "m",
+                "--prompt",
+                "hi",
+                "--ignore_eos"
+            ]))
+            .expect("generate --ignore_eos")
+            .ignore_eos
+        );
+        assert!(
+            parse_with_env(&arguments(&["--model", "m", "--prompt", "hi"]), |k| {
+                (k == "GENIE_IGNORE_EOS").then(|| "1".to_string())
+            })
+            .expect("generate GENIE_IGNORE_EOS=1")
+            .ignore_eos
+        );
+        assert!(
+            parse_serve(&arguments(&["--model", "m", "--ignore-eos"]))
+                .expect("serve --ignore-eos")
+                .ignore_eos
+        );
+        assert!(
+            parse_serve(&arguments(&["--model", "m", "--ignore_eos"]))
+                .expect("serve --ignore_eos")
+                .ignore_eos
+        );
+        assert!(
+            parse_serve_with_env(&arguments(&["--model", "m"]), |k| {
+                (k == "GENIE_IGNORE_EOS").then(|| "true".to_string())
+            })
+            .expect("serve GENIE_IGNORE_EOS=true")
+            .ignore_eos
+        );
 
         for gated in [
             "background checkpoint assembly",

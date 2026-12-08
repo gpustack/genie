@@ -568,19 +568,19 @@ impl VerifyCostRegime {
                         let b8_rows = r.min(8).saturating_sub(2) as f32;
                         let wide_rows = r.min(16).saturating_sub(8) as f32;
                         let extra_rows = r.saturating_sub(16) as f32;
-                        let b8_slope = if num_experts >= 256 { 0.115 } else { 0.072 };
+                        let b8_slope = if num_experts >= 256 { 0.022 } else { 0.072 };
                         if num_experts == 256 && top_k == 8 {
                             let tail_rows = r.saturating_sub(32) as f32;
                             let mid_extra = r.min(32).saturating_sub(16) as f32;
-                            let mut c = entry + b8_slope * b8_rows + 0.045 * wide_rows;
+                            let mut c = entry + b8_slope * b8_rows + 0.028 * wide_rows;
                             if r > 8 {
-                                c += 0.095;
+                                c += 0.055;
                             }
                             if r > 16 {
-                                c += 0.24 + 0.085 * mid_extra;
+                                c += 0.16 + 0.055 * mid_extra;
                             }
                             if r > 32 {
-                                c += (if w4a8_active { 0.052 } else { 0.085 }) * tail_rows;
+                                c += (if w4a8_active { 0.042 } else { 0.068 }) * tail_rows;
                             }
                             return c.max(base);
                         }
@@ -598,11 +598,13 @@ impl VerifyCostRegime {
                     let full = self.relative_verify_cost(r);
                     let sharing_discount = if num_experts == 256 && top_k == 8 {
                         if r <= 16 {
-                            0.55
+                            0.22
+                        } else if lanes <= 4 && r <= 24 {
+                            0.38
                         } else if lanes <= 4 {
-                            0.62
+                            0.48
                         } else {
-                            0.66
+                            0.58
                         }
                     } else if r <= 16 {
                         0.45

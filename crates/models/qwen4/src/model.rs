@@ -25,14 +25,14 @@ use metal::nn::gated_hc::{
     encode_hc_inject_scale_add, encode_ngram_hash_splitmix64_u32, encode_qsa_compact_tree_kv,
     encode_qsa_decode_prep_bf16_batched4_f32, encode_qsa_multirow_prep_bf16_batched4_f32,
     encode_qsa_multirow_prep_int8_batched4_f32, encode_row_cache_gather_q4g64_f32,
-    encode_scalar_sigmoid_gate_add, gdn_deferred_slab_bytes, GdnDecodePrepShape,
-    GdnDeferredLaneArg, GroupedRmsNormShape, HcGatedMixShape, NgramHashLaneDesc, NgramHashShape,
-    QsaDecodePrepShape, QsaMultirowLaneArg, RowCacheGatherQ4G64Shape,
-    BF16_ROUTER_SHARED_GATE_F16X_KERNEL, GDN_DEFERRED_PREP_BF16_BATCHED8_KERNEL,
-    GDN_DEFERRED_PREP_TREE_BF16_KERNEL, GDN_STEP_DEFERRED_BATCHED8_KERNEL,
-    MAX_GDN_BATCHED_DECODE_LANES, MAX_QSA_BATCHED_DECODE_LANES, NGRAM_HASH_SPLITMIX64_U32_KERNEL,
-    QSA_MULTIROW_PREP_BF16_BATCHED4_KERNEL, QSA_MULTIROW_PREP_INT8_BATCHED4_KERNEL,
-    ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
+    encode_scalar_sigmoid_gate_add, encode_tree_verify_prep_gpu, gdn_deferred_slab_bytes,
+    GdnDecodePrepShape, GdnDeferredLaneArg, GroupedRmsNormShape, HcGatedMixShape,
+    NgramHashLaneDesc, NgramHashShape, QsaDecodePrepShape, QsaMultirowLaneArg,
+    RowCacheGatherQ4G64Shape, TreeVerifyPrepShape, BF16_ROUTER_SHARED_GATE_F16X_KERNEL,
+    GDN_DEFERRED_PREP_BF16_BATCHED8_KERNEL, GDN_DEFERRED_PREP_TREE_BF16_KERNEL,
+    GDN_STEP_DEFERRED_BATCHED8_KERNEL, MAX_GDN_BATCHED_DECODE_LANES, MAX_QSA_BATCHED_DECODE_LANES,
+    NGRAM_HASH_SPLITMIX64_U32_KERNEL, QSA_MULTIROW_PREP_BF16_BATCHED4_KERNEL,
+    QSA_MULTIROW_PREP_INT8_BATCHED4_KERNEL, ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
 };
 use metal::nn::linear_dispatch::{required_moe_kernels, MoeWeightFormat};
 use metal::nn::loop_ops::{
@@ -47,6 +47,7 @@ use metal::nn::moe::{
     encode_moe_route_and_bucketed_gemm_tensor_w13_with_x_half_epilogue,
     encode_moe_route_and_indirect_gemv_w13_with_epilogue,
     encode_moe_route_and_indirect_gemv_w13_with_sigmoid_gated_shared_deferred_combine,
+    encode_moe_route_and_only_m16_gemm_tensor_w13_concurrent,
     encode_moe_route_and_only_m16_gemm_tensor_w13_with_x_half_epilogue,
     encode_moe_route_and_tiled_r8_indirect_gemv_w13_with_epilogue, MoeCombineEpilogue,
     MoeSharedQ4Weights, MoeW13Weights, EXTRA_SMALL_M_KERNELS, MAX_MOE_TILED_R8_INDIRECT_TOKENS,
@@ -61,11 +62,11 @@ use metal::nn::{
     build_interleaved_mrope_selector, encode_conv1d_silu, encode_conv1d_silu_deferred,
     encode_conv1d_silu_tree_deferred, encode_embed_gather, encode_f32_to_f16_g64,
     encode_f32_to_i8_g64, encode_gdn_bf16_strided_prep_norm_zskip, encode_gdn_compact_tree_pending,
-    encode_gdn_norm_sigmoid_to_f16_g64_zstrided, encode_gdn_norm_sigmoid_to_i8_g64_zstrided,
-    encode_gdn_step, encode_gdn_step_deferred, encode_gdn_step_tree_deferred,
-    encode_gdn_wy_prefill, encode_gdn_wy_tensor_prefill_ext, encode_linear, encode_mrope_k,
-    encode_mrope_q, encode_mul_sigmoid_to_f16_g64, encode_mul_sigmoid_to_i8_g64,
-    encode_normalize_qk_warp_any_rows, encode_q4_decode_g64_f32,
+    encode_gdn_gather_rows_f32, encode_gdn_norm_sigmoid_to_f16_g64_zstrided,
+    encode_gdn_norm_sigmoid_to_i8_g64_zstrided, encode_gdn_step, encode_gdn_step_deferred,
+    encode_gdn_step_tree_deferred, encode_gdn_wy_prefill, encode_gdn_wy_tensor_prefill_ext,
+    encode_linear, encode_mrope_k, encode_mrope_q, encode_mul_sigmoid_to_f16_g64,
+    encode_mul_sigmoid_to_i8_g64, encode_normalize_qk_warp_any_rows, encode_q4_decode_g64_f32,
     encode_q4_decode_g64_gate_up_swiglu_f32, encode_q4_gemv_mxu, encode_q4_matmul_w4a16_mxu,
     encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16, encode_q4_matmul_w4a8_mxu,
     encode_q8_matmul_pair, encode_q8_matmul_quad, encode_q8_matmul_triple,
@@ -99,10 +100,11 @@ use crate::ple::{
     DEFAULT_PLE_CACHE_ROWS,
 };
 use crate::qsa::{
-    encode_qsa_attention_direct_gpu, encode_qsa_attention_tree_direct_gpu,
-    encode_qsa_indexer_score_gpu, encode_qsa_indexer_score_prenormed_gpu,
-    encode_qsa_pool_blocks_gpu, encode_qsa_topk_gpu_with_limit, required_qsa_kernels, QsaError,
-    QsaIndexerConfig, QsaIndexerState,
+    encode_qsa_attention_direct_gpu, encode_qsa_attention_tree_buf_direct_gpu,
+    encode_qsa_attention_tree_direct_gpu, encode_qsa_indexer_score_gpu,
+    encode_qsa_indexer_score_prenormed_gpu, encode_qsa_pool_blocks_gpu,
+    encode_qsa_topk_gpu_with_limit, required_qsa_kernels, QsaError, QsaIndexerConfig,
+    QsaIndexerState,
 };
 use crate::vision::{required_vision_kernels, Qwen4VisionError, Qwen4VisionTower, VisionGrid};
 use crate::weights::{
@@ -347,6 +349,15 @@ pub struct Qwen4Spec1SyncLane<'a> {
     pub width: usize,
     /// Element offset of this lane's tokens inside `gpu_tokens_u32` (e.g. `lane_idx * 16`).
     pub token_offset: usize,
+}
+
+/// GPU-resident speculative tree buffers produced by `draft_select_tree_gpu`
+/// for `1-sync` tree verification inside [`Qwen4Model::forward_speculative_lanes_1sync_tree_with`].
+#[derive(Clone, Copy)]
+pub struct Qwen4GpuTreeBuffers<'a> {
+    pub parents_i32: &'a Buffer,
+    pub depths_u32: &'a Buffer,
+    pub anc_masks_u32: &'a Buffer,
 }
 
 /// Resident memory breakdown for [`Qwen4Model`].
@@ -1169,6 +1180,7 @@ struct PendingTreeCompaction {
     old_len: usize,
     new_len: usize,
     path: Vec<usize>,
+    capture_row_offset: Option<usize>,
 }
 
 impl fmt::Debug for Qwen4Session {
@@ -2877,7 +2889,9 @@ impl Qwen4Model {
             }
         }
         let device = Arc::new(Device::open(&kernels)?);
-        let ctx = weights.upload_context(&device);
+        let ctx = weights
+            .upload_context(&device)
+            .with_private_weights(2 * 1024 * 1024);
 
         // 1. Embeddings & LM head.
         let embed_spec =
@@ -4034,7 +4048,7 @@ impl Qwen4Model {
                 }
                 let mut masks = [0u32; 16];
                 masks[..w].copy_from_slice(tree.ancestor_masks);
-                Some(masks)
+                Some(LaneTreeMasks::Inline(masks))
             } else {
                 let old_blocks = old_len / lane.session.compress_ratio;
                 let new_blocks = new_len / lane.session.compress_ratio;
@@ -4123,6 +4137,29 @@ impl Qwen4Model {
         P: FnOnce(&Self, &Encoder<'_>) -> Result<(), GpuError>,
         T: FnOnce(&Encoder<'_>, &Buffer) -> Result<(), GpuError>,
     {
+        self.forward_speculative_lanes_1sync_tree_with(
+            lanes,
+            gpu_tokens_u32,
+            None,
+            pre_verify_encode,
+            tail,
+        )
+    }
+
+    /// Execute a fused `1-sync` speculative round (linear chain when `gpu_tree` is
+    /// `None`, or GPU-resident speculative tree when `gpu_tree` is `Some`).
+    pub fn forward_speculative_lanes_1sync_tree_with<P, T>(
+        &mut self,
+        lanes: &mut [Qwen4Spec1SyncLane<'_>],
+        gpu_tokens_u32: &Buffer,
+        gpu_tree: Option<Qwen4GpuTreeBuffers<'_>>,
+        pre_verify_encode: P,
+        tail: T,
+    ) -> Result<(), Qwen4ModelError>
+    where
+        P: FnOnce(&Self, &Encoder<'_>) -> Result<(), GpuError>,
+        T: FnOnce(&Encoder<'_>, &Buffer) -> Result<(), GpuError>,
+    {
         if lanes.is_empty() {
             return Err(Qwen4ModelError::InvalidShape {
                 context: "Qwen4Model::forward_speculative_lanes_1sync_with",
@@ -4196,38 +4233,50 @@ impl Qwen4Model {
             let old_len = lane.session.seq_len;
             lane.session.invalidate_resident_chunks_from(old_len);
             let new_len = old_len + w;
-            let step_positions: Vec<[i32; 3]> = (0..w)
-                .map(|t| {
-                    let p = (old_len + t) as i32;
-                    [p, p, p]
-                })
-                .collect();
-            lane.session
-                .positions_buf
-                .write_range(old_len * 12, &positions_to_le_bytes(&step_positions))?;
-            let old_blocks = old_len / lane.session.compress_ratio;
-            let new_blocks = new_len / lane.session.compress_ratio;
-            if new_blocks > old_blocks {
-                let mut blk_pos = Vec::with_capacity(new_blocks - old_blocks);
-                for b in old_blocks..new_blocks {
-                    let start_tok = b * lane.session.compress_ratio;
-                    let p = if start_tok < old_len {
-                        lane.session.positions[start_tok]
-                    } else {
-                        step_positions[start_tok - old_len]
-                    };
-                    blk_pos.push(p);
-                }
-                lane.session
-                    .block_positions_buf
-                    .write_range(old_blocks * 12, &positions_to_le_bytes(&blk_pos))?;
-            }
-            let step_pos = if w == 1 {
-                Some(step_positions[0])
+            let (step_pos, tree_anc_masks) = if let Some(tree) = gpu_tree {
+                lane.session.spec_step_positions.clear();
+                (
+                    None,
+                    Some(LaneTreeMasks::GpuBuf {
+                        buf: tree.anc_masks_u32.clone(),
+                        offset: lane.token_offset,
+                    }),
+                )
             } else {
-                None
+                let step_positions: Vec<[i32; 3]> = (0..w)
+                    .map(|t| {
+                        let p = (old_len + t) as i32;
+                        [p, p, p]
+                    })
+                    .collect();
+                lane.session
+                    .positions_buf
+                    .write_range(old_len * 12, &positions_to_le_bytes(&step_positions))?;
+                let old_blocks = old_len / lane.session.compress_ratio;
+                let new_blocks = new_len / lane.session.compress_ratio;
+                if new_blocks > old_blocks {
+                    let mut blk_pos = Vec::with_capacity(new_blocks - old_blocks);
+                    for b in old_blocks..new_blocks {
+                        let start_tok = b * lane.session.compress_ratio;
+                        let p = if start_tok < old_len {
+                            lane.session.positions[start_tok]
+                        } else {
+                            step_positions[start_tok - old_len]
+                        };
+                        blk_pos.push(p);
+                    }
+                    lane.session
+                        .block_positions_buf
+                        .write_range(old_blocks * 12, &positions_to_le_bytes(&blk_pos))?;
+                }
+                let step_pos = if w == 1 {
+                    Some(step_positions[0])
+                } else {
+                    None
+                };
+                lane.session.spec_step_positions = step_positions;
+                (step_pos, None)
             };
-            lane.session.spec_step_positions = step_positions;
             lane_token_offsets.push(lane.token_offset);
             lane_specs.push(LaneRunSpec {
                 lane_idx: l_idx,
@@ -4235,7 +4284,7 @@ impl Qwen4Model {
                 rows: w,
                 old_seq_len: old_len,
                 step_pos,
-                tree_anc_masks: None,
+                tree_anc_masks,
             });
             row_offset += w;
         }
@@ -4280,7 +4329,7 @@ impl Qwen4Model {
                 layer_multipliers: ple_gpu.hash_spec.layer_multipliers.clone(),
                 head_vocab_sizes: ple_gpu.hash_spec.head_vocab_sizes.clone(),
                 head_offsets: ple_gpu.hash_spec.head_offsets.clone(),
-                use_tree_parents: false,
+                use_tree_parents: gpu_tree.is_some(),
                 pack_tokens,
             };
             ple_hash_shapes.push((layer_idx, shape, descs));
@@ -4299,10 +4348,43 @@ impl Qwen4Model {
         let use_hc_f16 = total_rows > 1;
 
         let encoder = device.encode()?;
-        // Phase 0 (CB0): Draft + GPU select/sample + pending compactions/rewinds + GPU n-gram hash.
-        pre_verify_encode(self, &encoder)?;
+        // Phase 0 (CB0): Compact previous-round non-contiguous tree state (including
+        // external capture slots BEFORE drafter commit reads them), then draft + GPU
+        // select/sample, then prepare GPU tree metadata & n-gram hashes.
         self.encode_pending_tree_compactions(&encoder, &mut sess_refs)?;
         self.encode_pending_ple_rewinds(&encoder, &mut sess_refs)?;
+        pre_verify_encode(self, &encoder)?;
+
+        if let Some(tree) = gpu_tree {
+            let ple_k = self.config.text.ple_conv_kernel_size;
+            let ple_dil = self.config.text.ngram_size;
+            let ple_state_len = ple_k.saturating_sub(1) * ple_dil;
+            for (l_idx, spec) in lane_specs.iter().enumerate() {
+                let sess = &sess_refs[spec.lane_idx];
+                let meta = sess.tree_meta.as_ref().ok_or_else(|| {
+                    Qwen4ModelError::InvalidSession(format!(
+                        "missing tree_meta on lane {l_idx} for 1-sync tree verify"
+                    ))
+                })?;
+                encode_tree_verify_prep_gpu(
+                    &encoder,
+                    TreeVerifyPrepShape {
+                        src_offset: lane_token_offsets[l_idx],
+                        tokens: spec.rows,
+                        old_seq_len: spec.old_seq_len,
+                        ple_kernel_size: ple_k,
+                        ple_dilation: ple_dil,
+                        ple_state_len,
+                    },
+                    tree.parents_i32,
+                    tree.depths_u32,
+                    &meta.parents_buf,
+                    &sess.positions_buf,
+                    &meta.gdn_conv_idx_buf,
+                    &meta.ple_conv_idx_buf,
+                )?;
+            }
+        }
 
         if ple_hash_shapes.is_empty() {
             for (l_idx, spec) in lane_specs.iter().enumerate() {
@@ -4332,7 +4414,7 @@ impl Qwen4Model {
                     shape,
                     descs,
                     gpu_tokens_u32,
-                    None,
+                    gpu_tree.map(|t| t.parents_i32),
                     out_rows_buf,
                     shape.pack_tokens.then_some(&self.scratch.tokens_u32),
                 )?;
@@ -4797,6 +4879,27 @@ impl Qwen4Model {
         accepted_nodes: &[usize],
         accepted_tokens: &[u32],
     ) -> Result<(), Qwen4ModelError> {
+        self.finish_speculative_tree_lane_with_depths(
+            session,
+            accepted_nodes,
+            None,
+            accepted_tokens,
+            None,
+        )
+    }
+
+    /// Finalize a speculative tree verification lane with explicit per-node depths
+    /// (for `1-sync` GPU tree rounds where `spec_step_positions` was generated on GPU)
+    /// and an optional `capture_row_offset` so non-contiguous accepted paths compact
+    /// `external_capture` slots cleanly before the next round's drafter commit.
+    pub fn finish_speculative_tree_lane_with_depths(
+        &self,
+        session: &mut Qwen4Session,
+        accepted_nodes: &[usize],
+        accepted_depths: Option<&[u32]>,
+        accepted_tokens: &[u32],
+        capture_row_offset: Option<usize>,
+    ) -> Result<(), Qwen4ModelError> {
         let inflight = session.spec_inflight_rows;
         if inflight == 0 {
             return Err(Qwen4ModelError::InvalidSession(
@@ -4832,10 +4935,26 @@ impl Qwen4Model {
         let new_len = old_len + k;
         session.invalidate_resident_chunks_from(old_len);
 
-        let compacted_pos: Vec<[i32; 3]> = accepted_nodes
-            .iter()
-            .map(|&n| session.spec_step_positions[n])
-            .collect();
+        let compacted_pos: Vec<[i32; 3]> = if let Some(depths) = accepted_depths {
+            if depths.len() != k {
+                return Err(Qwen4ModelError::InvalidShape {
+                    context: "Qwen4Model::finish_speculative_tree_lane_with_depths",
+                    detail: format!("accepted_depths ({}) != accepted_nodes ({k})", depths.len()),
+                });
+            }
+            depths
+                .iter()
+                .map(|&d| {
+                    let p = (old_len + d as usize) as i32;
+                    [p, p, p]
+                })
+                .collect()
+        } else {
+            accepted_nodes
+                .iter()
+                .map(|&n| session.spec_step_positions[n])
+                .collect()
+        };
         if k > 0 {
             session
                 .positions_buf
@@ -4902,6 +5021,7 @@ impl Qwen4Model {
             old_len,
             new_len,
             path: accepted_nodes.to_vec(),
+            capture_row_offset,
         });
 
         session.spec_inflight_rows = 0;
@@ -5035,6 +5155,34 @@ impl Qwen4Model {
                         )
                     })?
                     .compact_path_buf;
+                if let (Some(cap_off), Some(cap)) =
+                    (comp.capture_row_offset, self.external_capture.as_ref())
+                {
+                    let h = text.hidden_size;
+                    let row_bytes = h * size_of::<f32>();
+                    let max_node = comp.path.iter().copied().max().unwrap_or(0);
+                    if cap_off + max_node < cap.max_rows
+                        && self.scratch.embed_out.len() >= k * row_bytes
+                    {
+                        let src_rows = max_node + 1;
+                        let dst_bytes = k * row_bytes;
+                        let tmp_view =
+                            self.device
+                                .buffer_view(&self.scratch.embed_out, 0, dst_bytes)?;
+                        for slot in &cap.slots {
+                            let src_view = self.device.buffer_view(
+                                slot,
+                                cap_off * row_bytes,
+                                src_rows * row_bytes,
+                            )?;
+                            let dst_view =
+                                self.device
+                                    .buffer_view(slot, cap_off * row_bytes, dst_bytes)?;
+                            encode_gdn_gather_rows_f32(enc, &src_view, &tmp_view, path_buf, k, h)?;
+                            encode_copy_f32(enc, &tmp_view, &dst_view, k * h)?;
+                        }
+                    }
+                }
                 let cur_slot = sess.spec_gdn_active;
                 for (layer_idx, layer) in self.layers.iter().enumerate() {
                     if let LayerAttnGpuWeights::Gdn(_) = &layer.attn {
@@ -8243,37 +8391,69 @@ impl Qwen4Model {
                 KvFormat::Int8 => state_codec_i8_b32_scales_offset(kv_dim),
                 KvFormat::Fp32 | KvFormat::Bf16 => 0,
             };
-            if let Some(anc_masks) = spec.tree_anc_masks {
+            if let Some(ref tree_masks) = spec.tree_anc_masks {
                 let tree_blocks_buf = if active_blocks == 0 {
                     &self.scratch.qsa_tree_empty_blocks
                 } else {
                     &self.scratch.qsa_block_indices
                 };
-                encode_qsa_attention_tree_direct_gpu(
-                    enc,
-                    spec.rows,
-                    nq,
-                    nkv,
-                    hd,
-                    effective_topk,
-                    compress_ratio,
-                    new_len,
-                    old_len,
-                    &anc_masks[..spec.rows],
-                    sess.kv_format,
-                    qsa_state.kv_row_bytes,
-                    kv_scales_offset,
-                    attn_scale,
-                    &q_rot_view,
-                    &qsa_state.k_cache,
-                    &qsa_state.v_cache,
-                    tree_blocks_buf,
-                    &self.scratch.qsa_query_ends,
-                    &attn_out_view,
-                    &self.scratch.qsa_split_partial,
-                    &self.scratch.qsa_split_meta,
-                    self.scratch.qsa_max_split_slots,
-                )?;
+                match tree_masks {
+                    LaneTreeMasks::Inline(anc_masks) => {
+                        encode_qsa_attention_tree_direct_gpu(
+                            enc,
+                            spec.rows,
+                            nq,
+                            nkv,
+                            hd,
+                            effective_topk,
+                            compress_ratio,
+                            new_len,
+                            old_len,
+                            &anc_masks[..spec.rows],
+                            sess.kv_format,
+                            qsa_state.kv_row_bytes,
+                            kv_scales_offset,
+                            attn_scale,
+                            &q_rot_view,
+                            &qsa_state.k_cache,
+                            &qsa_state.v_cache,
+                            tree_blocks_buf,
+                            &self.scratch.qsa_query_ends,
+                            &attn_out_view,
+                            &self.scratch.qsa_split_partial,
+                            &self.scratch.qsa_split_meta,
+                            self.scratch.qsa_max_split_slots,
+                        )?;
+                    }
+                    LaneTreeMasks::GpuBuf { buf, offset } => {
+                        encode_qsa_attention_tree_buf_direct_gpu(
+                            enc,
+                            spec.rows,
+                            nq,
+                            nkv,
+                            hd,
+                            effective_topk,
+                            compress_ratio,
+                            new_len,
+                            old_len,
+                            buf,
+                            *offset,
+                            sess.kv_format,
+                            qsa_state.kv_row_bytes,
+                            kv_scales_offset,
+                            attn_scale,
+                            &q_rot_view,
+                            &qsa_state.k_cache,
+                            &qsa_state.v_cache,
+                            tree_blocks_buf,
+                            &self.scratch.qsa_query_ends,
+                            &attn_out_view,
+                            &self.scratch.qsa_split_partial,
+                            &self.scratch.qsa_split_meta,
+                            self.scratch.qsa_max_split_slots,
+                        )?;
+                    }
+                }
             } else {
                 encode_qsa_attention_direct_gpu(
                     enc,
@@ -8567,6 +8747,122 @@ impl Qwen4Model {
                             && matches!(w13, MoeW13Weights::SplitAffine { bits: 4, .. })
                             && matches!(w2, MoeExpertWeights::Affine { bits: 4, .. }))))
                     && self.scratch.moe_ws.x_half.len() >= total_rows * h * size_of::<u16>();
+                if use_only_m16
+                    && total_rows <= 16
+                    && want_x_half
+                    && (shared_inter / 64) * total_rows.div_ceil(16) < 32
+                    && enc
+                        .device()
+                        .max_threads_per_threadgroup(
+                            metal::nn::SWIGLU_CONCAT_BF16_GATED_TO_F16_G64_KERNEL,
+                        )
+                        .is_some()
+                {
+                    if let Some(rg_shared_bf16) =
+                        moe.router_and_shared_gate_bf16.as_ref().filter(|_| {
+                            h.is_multiple_of(4)
+                                && enc
+                                    .device()
+                                    .max_threads_per_threadgroup(
+                                        BF16_ROUTER_SHARED_GATE_F16X_KERNEL,
+                                    )
+                                    .is_some()
+                        })
+                    {
+                        if !f16_ready {
+                            encode_f32_to_f16_g64(
+                                enc,
+                                total_rows,
+                                h,
+                                &self.scratch.mixed,
+                                &self.scratch.linear_activation,
+                                &self.scratch.linear_row_sums,
+                            )?;
+                        }
+                        let tensor_scratch = self.scratch.moe_tensor_scratch.as_ref().unwrap();
+                        enc.with_concurrent(|| {
+                            // Wave 1: BF16 router + shared-gate + x_half || shared_expert gate_up.
+                            encode_bf16_router_shared_gate_f16x(
+                                enc,
+                                total_rows,
+                                num_experts,
+                                h,
+                                &self.scratch.mixed,
+                                rg_shared_bf16,
+                                &self.scratch.router_logits,
+                                &self.scratch.shared_scalar_gate,
+                                Some(&self.scratch.moe_ws.x_half),
+                            )?;
+                            encode_q4_matmul_w4a16_mxu(
+                                enc,
+                                total_rows,
+                                h,
+                                &self.scratch.linear_activation,
+                                &self.scratch.linear_row_sums,
+                                gate_up_mxu,
+                                &self.scratch.shared_gate,
+                                0,
+                                None,
+                                MxuEpilogue::Bf16,
+                            )?;
+                            enc.memory_barrier_buffers();
+
+                            // Wave 2: route_plan (1 TG) || shared_expert SwiGLU (4 TGs).
+                            let mut swiglu_hook = |e: &Encoder<'_>| {
+                                encode_swiglu_concat_bf16_gated_to_f16_g64(
+                                    e,
+                                    total_rows,
+                                    shared_inter,
+                                    &self.scratch.shared_gate,
+                                    &self.scratch.shared_scalar_gate,
+                                    &self.scratch.shared_act,
+                                    &self.scratch.shared_act_scales,
+                                )
+                            };
+                            // Wave 3: MoE w13 || shared_expert down -> mlp_branch, then
+                            // Wave 4 (MoE w2) -> Wave 5 (combine += mlp_branch).
+                            let mut shared_down_hook = |e: &Encoder<'_>| {
+                                encode_q4_matmul_w4a16_mxu(
+                                    e,
+                                    total_rows,
+                                    shared_inter,
+                                    &self.scratch.shared_act,
+                                    &self.scratch.shared_act_scales,
+                                    down_mxu,
+                                    &self.scratch.mlp_branch,
+                                    0,
+                                    None,
+                                    MxuEpilogue::F32,
+                                )
+                            };
+                            encode_moe_route_and_only_m16_gemm_tensor_w13_concurrent(
+                                enc,
+                                &self.scratch.router_logits,
+                                None,
+                                MoeScoringKind::Softmax,
+                                1.0,
+                                text.norm_topk_prob,
+                                &self.scratch.mixed,
+                                Some(&self.scratch.moe_ws.x_half),
+                                w13,
+                                w2,
+                                &self.scratch.moe_ws,
+                                tensor_scratch,
+                                total_rows,
+                                num_experts,
+                                top_k,
+                                h,
+                                moe_inter,
+                                MoeActivationKind::SwiGlu,
+                                MoeCombineEpilogue::ResidualAdd(&self.scratch.mlp_branch),
+                                Some(&mut swiglu_hook),
+                                Some(&mut shared_down_hook),
+                            )
+                        })?;
+                        return Ok(0);
+                    }
+                }
+
                 let mut x_half_ready = false;
                 if let Some(rg_shared_bf16) =
                     moe.router_and_shared_gate_bf16.as_ref().filter(|_| {
@@ -9516,14 +9812,20 @@ impl Qwen4Model {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone)]
+enum LaneTreeMasks {
+    Inline([u32; 16]),
+    GpuBuf { buf: Buffer, offset: usize },
+}
+
+#[derive(Clone)]
 struct LaneRunSpec {
     lane_idx: usize,
     row_offset: usize,
     rows: usize,
     old_seq_len: usize,
     step_pos: Option<[i32; 3]>,
-    tree_anc_masks: Option<[u32; 16]>,
+    tree_anc_masks: Option<LaneTreeMasks>,
 }
 
 fn build_ple_tree_conv_indices(

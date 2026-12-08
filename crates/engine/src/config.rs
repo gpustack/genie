@@ -34,6 +34,9 @@ pub struct EngineOpenOptions {
     /// step-by-step execution (disabling 1-step GPU lookahead and background
     /// checkpoint overlap).
     pub disable_async_schedule: bool,
+    /// Ignore EOS stop tokens and mask model EOS token logits to `-inf` across
+    /// target sampling (`--ignore-eos` / `--ignore_eos` / `GENIE_IGNORE_EOS=1`).
+    pub ignore_eos: bool,
 }
 
 impl EngineOpenOptions {
@@ -64,6 +67,12 @@ impl EngineOpenOptions {
     /// Return a copy configured with `disable_async_schedule`.
     pub fn with_disable_async_schedule(mut self, disable: bool) -> Self {
         self.disable_async_schedule = disable;
+        self
+    }
+
+    /// Return a copy configured with `ignore_eos` (`eos -> -inf` masking).
+    pub fn with_ignore_eos(mut self, ignore: bool) -> Self {
+        self.ignore_eos = ignore;
         self
     }
 }

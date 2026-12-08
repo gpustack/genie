@@ -84,17 +84,19 @@ use metal::dflash::{
     SelectVocabSubset, WalkGate, BF16_MMA_M16_KERNEL, CONTEXT_KV_RING_BF16_PAIR_KERNEL,
 };
 use metal::nn::{
-    encode_bf16_matmul_tensor_strided, encode_f32_to_bf16, encode_f32_to_f16, encode_f32_to_i8_g64,
-    encode_mma_f32_to_f16, encode_q4_matmul_mma_half, encode_q4_matmul_mma_half_wide,
-    encode_q4_matmul_mma_half_wide_f16, encode_q4_matmul_row, encode_q4_matmul_rows,
-    encode_q4_matmul_scalar, encode_q4_matmul_skinny, encode_q4_matmul_skinny_f16,
-    encode_q4_matmul_skinny_f16_fused2, encode_q4_matmul_tensor, encode_q4_matmul_tensor_f16,
-    encode_q4_matmul_tensor_w4a8, encode_q4_matmul_tensor_w4a8_i8,
-    encode_q4_matmul_tensor_w4a8_i8_bf16_out, encode_q4_matmul_wide,
+    encode_bf16_matmul_tensor_strided, encode_f32_to_bf16, encode_f32_to_f16,
+    encode_f32_to_f16_g64, encode_f32_to_i8_g64, encode_mma_f32_to_f16, encode_q4_matmul_mma_half,
+    encode_q4_matmul_mma_half_wide, encode_q4_matmul_mma_half_wide_f16, encode_q4_matmul_row,
+    encode_q4_matmul_rows, encode_q4_matmul_scalar, encode_q4_matmul_skinny,
+    encode_q4_matmul_skinny_f16, encode_q4_matmul_skinny_f16_fused2, encode_q4_matmul_tensor,
+    encode_q4_matmul_tensor_f16, encode_q4_matmul_tensor_w4a8, encode_q4_matmul_tensor_w4a8_i8,
+    encode_q4_matmul_tensor_w4a8_i8_bf16_out, encode_q4_matmul_w4a16_mxu,
+    encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16, encode_q4_matmul_wide,
     encode_skinny_f32_to_f16_rowsums, encode_swiglu_bf16_to_i8_g64, encode_swiglu_f32_to_f16,
     encode_swiglu_f32_to_f16_rowsums, q4_row_consolidated, q4_row_serves, q4_tensor_padded_rows,
-    q4_wide_serves, skinny_padded_rows, skinny_row_sums_bytes, w4a8_codes_bytes, w4a8_scales_bytes,
-    Buffer, Device, Encoder, GpuError, HalfMmaMatmulShape, TensorMatmulShape,
+    q4_wide_serves, repack_q4_slices_to_mxu, skinny_padded_rows, skinny_row_sums_bytes,
+    w4a8_codes_bytes, w4a8_scales_bytes, w4a8_storage_rows, Buffer, Device, Encoder, GpuError,
+    HalfMmaMatmulShape, MxuEpilogue, MxuGroupSize, MxuQ4Weight, TensorMatmulShape,
     W4A8_MAX_EXACT_OUT_FEATURES, W4A8_MIN_IN_FEATURES,
 };
 
@@ -540,6 +542,9 @@ pub enum DrafterWeight {
         packed: Buffer,
         scales: Buffer,
         biases: Buffer,
+        /// Optional Apple10+ MXU-repacked weight for `BM = 16` W4A16 TensorOps
+        /// (`rows = 9..=32`), eliminating `q4_matmul_tensor_m32` padding at `c = 2`.
+        mxu: Option<MxuQ4Weight>,
         out_features: usize,
         in_features: usize,
     },
@@ -1203,6 +1208,9 @@ pub struct DrafterLayer {
     pub mlp_conv_projection: DrafterWeight,
     pub gate_proj: DrafterWeight,
     pub up_proj: DrafterWeight,
+    /// Optional fused `[gate; up]` Apple10+ MXU Q4G64 weight for 1-pass
+    /// `q4_matmul_w4a16_mxu_gate_up_swiglu_f16_m16_sk4` at `rows = 9..=16`.
+    pub gate_up_mxu: Option<MxuQ4Weight>,
     pub down_proj: DrafterWeight,
 }
 
@@ -2820,7 +2828,7 @@ impl Drafter {
                 None,
             )
         };
-        Ok(DrafterLayer {
+        let mut layer = DrafterLayer {
             input_norm: self.upload_norm(device, checkpoint, &names.input_norm())?,
             q_proj,
             k_proj,
@@ -2861,10 +2869,27 @@ impl Drafter {
                 &names.mlp_conv_projection(),
                 block,
             )?,
-            gate_proj: self.upload_named(device, checkpoint, &names.gate_proj(), block)?,
-            up_proj: self.upload_named(device, checkpoint, &names.up_proj(), block)?,
+            gate_proj: {
+                // Uploaded below so `gate_up_mxu` can repack both once on Apple10.
+                DrafterWeight::Projection {
+                    out_features: 0,
+                    in_features: 0,
+                }
+            },
+            up_proj: DrafterWeight::Projection {
+                out_features: 0,
+                in_features: 0,
+            },
+            gate_up_mxu: None,
             down_proj: self.upload_named(device, checkpoint, &names.down_proj(), block)?,
-        })
+        };
+        let gate_proj = self.upload_named(device, checkpoint, &names.gate_proj(), block)?;
+        let up_proj = self.upload_named(device, checkpoint, &names.up_proj(), block)?;
+        let gate_up_mxu = maybe_repack_q4_pair_to_mxu(device, &gate_proj, &up_proj);
+        layer.gate_proj = gate_proj;
+        layer.up_proj = up_proj;
+        layer.gate_up_mxu = gate_up_mxu;
+        Ok(layer)
     }
 
     /// Quantize `q_proj`, `k_proj`, and `v_proj` from an unquantized BF16
@@ -3005,12 +3030,24 @@ impl Drafter {
         let packed_buf = device.buffer_from_bytes(&packed_all)?;
         let scales_buf = device.buffer_from_bytes(&scales_all)?;
         let biases_buf = device.buffer_from_bytes(&biases_all)?;
+        let qkv_mxu = maybe_repack_q4_to_mxu(
+            device,
+            total_out,
+            in_features,
+            &packed_buf,
+            &scales_buf,
+            &biases_buf,
+        );
 
         let slice_weight = |first_row: usize, rows: usize| -> Result<DrafterWeight, DrafterError> {
+            let mxu = qkv_mxu
+                .as_ref()
+                .and_then(|m| m.slice_out_rows(device, first_row, rows).ok());
             Ok(DrafterWeight::Q4Affine {
                 packed: packed_buf.byte_slice(first_row * packed_row, rows * packed_row)?,
                 scales: scales_buf.byte_slice(first_row * aux_row, rows * aux_row)?,
                 biases: biases_buf.byte_slice(first_row * aux_row, rows * aux_row)?,
+                mxu,
                 out_features: rows,
                 in_features,
             })
@@ -3024,6 +3061,7 @@ impl Drafter {
             packed: packed_buf,
             scales: scales_buf,
             biases: biases_buf,
+            mxu: qkv_mxu,
             out_features: total_out,
             in_features,
         };
@@ -3059,10 +3097,22 @@ impl Drafter {
                     found: entry.shape.clone(),
                     wanted: entry.shape.clone(),
                 })?;
+            let packed_buf = device.buffer_from_bytes(&packed)?;
+            let scales_buf = device.buffer_from_bytes(&scales)?;
+            let biases_buf = device.buffer_from_bytes(&biases)?;
+            let mxu = maybe_repack_q4_to_mxu(
+                device,
+                out_features,
+                in_features,
+                &packed_buf,
+                &scales_buf,
+                &biases_buf,
+            );
             return Ok(DrafterWeight::Q4Affine {
-                packed: device.buffer_from_bytes(&packed)?,
-                scales: device.buffer_from_bytes(&scales)?,
-                biases: device.buffer_from_bytes(&biases)?,
+                packed: packed_buf,
+                scales: scales_buf,
+                biases: biases_buf,
+                mxu,
                 out_features,
                 in_features,
             });
@@ -3329,6 +3379,7 @@ impl Drafter {
                 biases,
                 out_features,
                 in_features,
+                ..
             }) = layer.qkv_fused.as_ref()
             {
                 if can_fuse_conv_f16 && *in_features == geometry.hidden {
@@ -3477,6 +3528,7 @@ impl Drafter {
                     biases: gb,
                     out_features: gout,
                     in_features: gin,
+                    ..
                 },
                 DrafterWeight::Q4Affine {
                     packed: up,
@@ -3484,6 +3536,7 @@ impl Drafter {
                     biases: ub,
                     out_features: uout,
                     in_features: uin,
+                    ..
                 },
                 DrafterWeight::Q4Affine {
                     packed: dp,
@@ -3491,6 +3544,7 @@ impl Drafter {
                     biases: db,
                     out_features: dout,
                     in_features: din,
+                    ..
                 },
             ) = (&layer.gate_proj, &layer.up_proj, &layer.down_proj)
             {
@@ -4035,6 +4089,7 @@ impl Drafter {
                     biases,
                     out_features,
                     in_features,
+                    ..
                 }),
             ) = (&shared_skinny, layer.kv_fused.as_ref())
             {
@@ -4306,6 +4361,7 @@ impl Drafter {
                         biases,
                         out_features,
                         in_features,
+                        ..
                     } if chunk > 16 && in_features.is_multiple_of(metal::nn::Q4_GROUP) => {
                         if supports_tensor {
                             let mshape =
@@ -4408,6 +4464,7 @@ impl Drafter {
                             biases,
                             out_features,
                             in_features,
+                            ..
                         }) = layer.kv_fused.as_ref()
                         else {
                             unreachable!("checked all_kv_q4");
@@ -4424,6 +4481,7 @@ impl Drafter {
                             biases,
                             out_features,
                             in_features,
+                            ..
                         }) = layer.kv_fused.as_ref()
                         else {
                             unreachable!("checked all_kv_q4");
@@ -4718,6 +4776,7 @@ impl Drafter {
             biases,
             out_features,
             in_features,
+            ..
         } = weight
         {
             if (metal::nn::Q4_SKINNY_MIN_ROWS..=metal::nn::Q4_SKINNY_MAX_ROWS).contains(&rows)
@@ -4792,6 +4851,7 @@ impl Drafter {
                 biases,
                 out_features,
                 in_features,
+                ..
             } => {
                 if out_offset != 0 || out_stride != *out_features {
                     return Err(DrafterError::UnexpectedShape {
@@ -7357,6 +7417,7 @@ impl Drafter {
                 biases: gb,
                 out_features: gout,
                 in_features: gin,
+                ..
             },
             DrafterWeight::Q4Affine {
                 packed: up,
@@ -7364,11 +7425,13 @@ impl Drafter {
                 biases: ub,
                 out_features: uout,
                 in_features: uin,
+                ..
             },
             DrafterWeight::Q4Affine {
                 packed: dp,
                 scales: ds,
                 biases: db,
+                mxu: down_mxu,
                 out_features: dout,
                 in_features: din,
             },
@@ -7388,6 +7451,49 @@ impl Drafter {
         } else {
             metal::nn::Q4_SKINNY_MAX_ROWS
         };
+        if rows > max_skinny_rows && rows <= 16 && encoder.device().supports_w4a8_mxu() {
+            if let (Some(gu_mxu), Some(down_mxu)) = (layer.gate_up_mxu.as_ref(), down_mxu.as_ref())
+            {
+                if let (Some((x_half, x_scales)), Some((mid_half, mid_scales))) = (
+                    f16_g64_scratch_views(encoder.device(), &batch.workspace, rows, *gin),
+                    f16_g64_scratch_views(encoder.device(), &batch.intermediate, rows, *din),
+                ) {
+                    encode_f32_to_f16_g64(
+                        encoder,
+                        rows,
+                        *gin,
+                        &batch.convolved,
+                        &x_half,
+                        &x_scales,
+                    )?;
+                    encode_q4_matmul_w4a16_mxu_gate_up_swiglu_f16(
+                        encoder,
+                        rows,
+                        self.geometry.intermediate,
+                        *gin,
+                        &x_half,
+                        &x_scales,
+                        gu_mxu,
+                        &mid_half,
+                        &mid_scales,
+                        false,
+                    )?;
+                    encode_q4_matmul_w4a16_mxu(
+                        encoder,
+                        rows,
+                        *din,
+                        &mid_half,
+                        &mid_scales,
+                        down_mxu,
+                        &batch.projected,
+                        0,
+                        None,
+                        MxuEpilogue::F32,
+                    )?;
+                    return Ok(true);
+                }
+            }
+        }
         if (metal::nn::Q4_SKINNY_MIN_ROWS..=max_skinny_rows).contains(&rows)
             && encoder.device().supports_skinny_qmm()
             && *gin >= metal::nn::Q4_ROW_WIDTH
@@ -7589,9 +7695,39 @@ impl Drafter {
                 packed,
                 scales,
                 biases,
+                mxu,
                 out_features,
                 in_features,
             } if in_features.is_multiple_of(metal::nn::Q4_GROUP) => {
+                if rows <= 32 && encoder.device().supports_w4a8_mxu() {
+                    if let Some(mxu_w) = mxu.as_ref() {
+                        if let Some((x_half, x_scales)) =
+                            f16_g64_scratch_views(encoder.device(), workspace, rows, *in_features)
+                        {
+                            encode_f32_to_f16_g64(
+                                encoder,
+                                rows,
+                                *in_features,
+                                input,
+                                &x_half,
+                                &x_scales,
+                            )?;
+                            encode_q4_matmul_w4a16_mxu(
+                                encoder,
+                                rows,
+                                *in_features,
+                                &x_half,
+                                &x_scales,
+                                mxu_w,
+                                out,
+                                0,
+                                None,
+                                MxuEpilogue::F32,
+                            )?;
+                            return Ok(());
+                        }
+                    }
+                }
                 if rows >= DRAFTER_W4A8_MIN_ROWS
                     && encoder.supports_w4a8_tensor_matmul()
                     && *out_features > W4A8_MAX_EXACT_OUT_FEATURES
@@ -7756,6 +7892,101 @@ fn skinny_f16_scratch_views(
         .buffer_view(workspace, row_sums_off, row_sums_bytes)
         .ok()?;
     Some((x_half, row_sums))
+}
+
+fn f16_g64_scratch_views(
+    device: &Device,
+    workspace: &Buffer,
+    rows: usize,
+    in_features: usize,
+) -> Option<(Buffer, Buffer)> {
+    if rows == 0 || !in_features.is_multiple_of(metal::nn::Q4_GROUP) {
+        return None;
+    }
+    let x_half_bytes = rows.checked_mul(in_features)?.checked_mul(2)?;
+    let scales_off = x_half_bytes.div_ceil(16).checked_mul(16)?;
+    let storage_rows = w4a8_storage_rows(rows);
+    let scales_bytes = (in_features / metal::nn::Q4_GROUP)
+        .checked_mul(storage_rows)?
+        .checked_mul(8)?;
+    if workspace.len() < scales_off.checked_add(scales_bytes)? {
+        return None;
+    }
+    let x_half = device.buffer_view(workspace, 0, x_half_bytes).ok()?;
+    let x_scales = device
+        .buffer_view(workspace, scales_off, scales_bytes)
+        .ok()?;
+    Some((x_half, x_scales))
+}
+
+fn maybe_repack_q4_to_mxu(
+    device: &Device,
+    out_features: usize,
+    in_features: usize,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+) -> Option<MxuQ4Weight> {
+    if !device.supports_w4a8_mxu()
+        || out_features == 0
+        || in_features == 0
+        || !in_features.is_multiple_of(metal::nn::Q4_GROUP)
+    {
+        return None;
+    }
+    repack_q4_slices_to_mxu(
+        device,
+        in_features,
+        MxuGroupSize::G64,
+        &[(out_features, packed, scales, biases)],
+    )
+    .ok()
+}
+
+fn maybe_repack_q4_pair_to_mxu(
+    device: &Device,
+    gate: &DrafterWeight,
+    up: &DrafterWeight,
+) -> Option<MxuQ4Weight> {
+    if !device.supports_w4a8_mxu() {
+        return None;
+    }
+    let (
+        DrafterWeight::Q4Affine {
+            packed: gp,
+            scales: gs,
+            biases: gb,
+            out_features: gout,
+            in_features: gin,
+            ..
+        },
+        DrafterWeight::Q4Affine {
+            packed: up_p,
+            scales: up_s,
+            biases: up_b,
+            out_features: uout,
+            in_features: uin,
+            ..
+        },
+    ) = (gate, up)
+    else {
+        return None;
+    };
+    if *gout == 0
+        || *gout != *uout
+        || *gin != *uin
+        || !gout.is_multiple_of(metal::nn::Q4_GROUP)
+        || !gin.is_multiple_of(metal::nn::Q4_GROUP)
+    {
+        return None;
+    }
+    repack_q4_slices_to_mxu(
+        device,
+        *gin,
+        MxuGroupSize::G64,
+        &[(*gout, gp, gs, gb), (*uout, up_p, up_s, up_b)],
+    )
+    .ok()
 }
 
 fn w4a8_scratch_views(

@@ -745,8 +745,8 @@ pub(crate) fn encode_repack_q4_slices_to_mxu(
         total_out += out_f;
     }
     let (packed_bytes, meta_bytes) = mxu_q4_bytes(total_out, in_features, MxuGroupSize::G64)?;
-    let dst_packed = device.buffer(packed_bytes)?;
-    let dst_meta = device.buffer(meta_bytes)?;
+    let dst_packed = device.buffer_private(packed_bytes)?;
+    let dst_meta = device.buffer_private(meta_bytes)?;
     let mut blk_off = 0usize;
     for &(out_f, sp, ss, sb) in slices {
         encode_q4_repack_w4a8_mxu_g64(

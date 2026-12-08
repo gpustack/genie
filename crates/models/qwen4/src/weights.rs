@@ -961,6 +961,166 @@ impl PleMmapTable {
         }
     }
 
+    /// Read a single raw `Q4G64` component (`part`: `0` = packed nibbles, `1` = scales,
+    /// `2` = biases) for global flat `row_idx` in one `pread` syscall.
+    pub fn read_row_raw_q4g64_part(
+        &self,
+        row_idx: usize,
+        part: u8,
+        dst: &mut [u8],
+    ) -> Result<(), Qwen4WeightError> {
+        if row_idx >= self.row_count {
+            return Err(Qwen4WeightError::ShapeMismatch {
+                name: format!("ple.layer{}.row_idx", self.layer_idx),
+                expected: format!("< {}", self.row_count),
+                actual: vec![row_idx],
+            });
+        }
+        let seg_idx = match self
+            .segments
+            .binary_search_by_key(&row_idx, |seg| seg.row_start)
+        {
+            Ok(idx) => idx,
+            Err(next) => next.saturating_sub(1),
+        };
+        let seg = &self.segments[seg_idx];
+        let local_row = row_idx
+            .checked_sub(seg.row_start)
+            .filter(|&r| r < seg.row_count)
+            .ok_or_else(|| Qwen4WeightError::ShapeMismatch {
+                name: format!("ple.layer{}.segment", self.layer_idx),
+                expected: format!(
+                    "row_idx in {}..{}",
+                    seg.row_start,
+                    seg.row_start + seg.row_count
+                ),
+                actual: vec![row_idx],
+            })?;
+        self.read_segment_row_raw_q4g64_part(seg, local_row, part, dst)
+    }
+
+    /// Read a single raw `Q4G64` component (`part`: `0` = packed nibbles, `1` = scales,
+    /// `2` = biases) for `(head_idx, local_row)` in one `pread` syscall.
+    pub fn read_head_row_raw_q4g64_part(
+        &self,
+        head_idx: usize,
+        local_row: usize,
+        part: u8,
+        dst: &mut [u8],
+    ) -> Result<(), Qwen4WeightError> {
+        match self.layout {
+            PleMmapLayout::PerHead { head_count } => {
+                if head_idx >= head_count {
+                    return Err(Qwen4WeightError::ShapeMismatch {
+                        name: format!("ple.layer{}.head_idx", self.layer_idx),
+                        expected: format!("< {head_count}"),
+                        actual: vec![head_idx],
+                    });
+                }
+                let seg = &self.segments[head_idx];
+                if local_row >= seg.row_count {
+                    return Err(Qwen4WeightError::ShapeMismatch {
+                        name: format!("ple.layer{}.head{head_idx}.local_row", self.layer_idx),
+                        expected: format!("< {}", seg.row_count),
+                        actual: vec![local_row],
+                    });
+                }
+                self.read_segment_row_raw_q4g64_part(seg, local_row, part, dst)
+            }
+            PleMmapLayout::ShardedFlat { .. } | PleMmapLayout::SingleFlat => {
+                let offset = self
+                    .ngram_heads_offsets
+                    .as_ref()
+                    .and_then(|offs| offs.get(head_idx))
+                    .copied()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                        name: format!(
+                            "ple.layer{}.ngram_heads_offsets[{head_idx}]",
+                            self.layer_idx
+                        ),
+                    })?;
+                self.read_row_raw_q4g64_part(offset + local_row, part, dst)
+            }
+        }
+    }
+
+    fn read_segment_row_raw_q4g64_part(
+        &self,
+        seg: &PleTableSegment,
+        local_row: usize,
+        part: u8,
+        dst: &mut [u8],
+    ) -> Result<(), Qwen4WeightError> {
+        let scale_dtype = match seg.format {
+            PleRowFormat::Affine {
+                bits: QuantBits::Q4,
+                group_size: 64,
+                scale_dtype: d @ (Dtype::Bf16 | Dtype::F16),
+            } => d,
+            other => {
+                return Err(Qwen4WeightError::UnsupportedQuant {
+                    name: seg.weight.name.clone(),
+                    reason: format!(
+                        "read_row_raw_q4g64_part requires Q4G64 BF16/F16, got {other:?}"
+                    ),
+                });
+            }
+        };
+        let groups = seg.row_width / 64;
+        let sb_row_bytes = groups * scale_dtype.width();
+        match part {
+            0 => {
+                let w_row_bytes = seg.row_width / 2;
+                if dst.len() != w_row_bytes {
+                    return Err(Qwen4WeightError::ShapeMismatch {
+                        name: format!("ple.layer{}.raw_q4g64.packed", self.layer_idx),
+                        expected: format!("{w_row_bytes}B"),
+                        actual: vec![dst.len()],
+                    });
+                }
+                self.read_ple_span(&seg.weight, local_row * w_row_bytes, w_row_bytes, dst)
+            }
+            1 => {
+                let s_meta =
+                    seg.scales
+                        .as_ref()
+                        .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                            name: format!("{}.scales", seg.weight.name),
+                        })?;
+                if dst.len() != sb_row_bytes {
+                    return Err(Qwen4WeightError::ShapeMismatch {
+                        name: format!("ple.layer{}.raw_q4g64.scales", self.layer_idx),
+                        expected: format!("{sb_row_bytes}B"),
+                        actual: vec![dst.len()],
+                    });
+                }
+                self.read_ple_span(s_meta, local_row * sb_row_bytes, sb_row_bytes, dst)
+            }
+            2 => {
+                let b_meta =
+                    seg.biases
+                        .as_ref()
+                        .ok_or_else(|| Qwen4WeightError::MissingTensor {
+                            name: format!("{}.biases", seg.weight.name),
+                        })?;
+                if dst.len() != sb_row_bytes {
+                    return Err(Qwen4WeightError::ShapeMismatch {
+                        name: format!("ple.layer{}.raw_q4g64.biases", self.layer_idx),
+                        expected: format!("{sb_row_bytes}B"),
+                        actual: vec![dst.len()],
+                    });
+                }
+                self.read_ple_span(b_meta, local_row * sb_row_bytes, sb_row_bytes, dst)
+            }
+            other => Err(Qwen4WeightError::ShapeMismatch {
+                name: format!("ple.layer{}.raw_q4g64.part", self.layer_idx),
+                expected: "0..=2".to_owned(),
+                actual: vec![other as usize],
+            }),
+        }
+    }
+
     fn read_segment_row_raw_q4g64(
         &self,
         seg: &PleTableSegment,
@@ -1269,6 +1429,8 @@ pub struct Qwen4UploadContext<'a> {
     weights: &'a Qwen4Weights,
     shard_buffers: Vec<Option<Buffer>>,
     nocache_files: Vec<Option<File>>,
+    private_min_bytes: Option<usize>,
+    private_staging: Mutex<Option<Buffer>>,
 }
 
 impl<'a> Qwen4UploadContext<'a> {
@@ -1403,7 +1565,40 @@ impl<'a> Qwen4UploadContext<'a> {
             weights,
             shard_buffers,
             nocache_files,
+            private_min_bytes: None,
+            private_staging: Mutex::new(None),
         }
+    }
+
+    /// Route copied GPU-only weight tensors of at least `min_bytes` bytes
+    /// through a reusable untracked staging buffer into `StorageModePrivate`
+    /// allocations so GPU weights stay wired in device memory without
+    /// inflating host process RSS.
+    pub fn with_private_weights(mut self, min_bytes: usize) -> Self {
+        self.private_min_bytes = Some(min_bytes);
+        self
+    }
+
+    fn upload_bytes(&self, bytes: &[u8]) -> Result<Buffer, Qwen4WeightError> {
+        const PRIVATE_STAGING_BYTES: usize = 64 * 1024 * 1024;
+        if self
+            .private_min_bytes
+            .is_some_and(|min_b| bytes.len() >= min_b)
+        {
+            let mut guard = self
+                .private_staging
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let staging = match guard.as_mut() {
+                Some(buf) => buf,
+                None => {
+                    let buf = self.device.buffer_untracked(PRIVATE_STAGING_BYTES)?;
+                    guard.insert(buf)
+                }
+            };
+            return Ok(self.device.upload_private_with_staging(staging, bytes)?);
+        }
+        Ok(self.device.buffer_from_bytes(bytes)?)
     }
 
     /// Whether shard `shard_index` is backed by a zero-copy read-only Metal buffer.
@@ -1456,7 +1651,7 @@ impl<'a> Qwen4UploadContext<'a> {
             }
         }
         let raw = self.read_tensor_bytes(meta)?;
-        Ok(self.device.buffer_from_bytes(&raw)?)
+        self.upload_bytes(&raw)
     }
 
     /// Upload a resolved 2D linear weight onto Metal, applying loader-side
@@ -1508,10 +1703,7 @@ impl<'a> Qwen4UploadContext<'a> {
                                 cast_metadata_to_bf16(&s_raw, scale_dtype, s_meta.elements())?;
                             let b_bf16 =
                                 cast_metadata_to_bf16(&b_raw, scale_dtype, b_meta.elements())?;
-                            (
-                                self.device.buffer_from_bytes(&s_bf16)?,
-                                self.device.buffer_from_bytes(&b_bf16)?,
-                            )
+                            (self.upload_bytes(&s_bf16)?, self.upload_bytes(&b_bf16)?)
                         };
                         Ok(GpuLinearWeight::AffineG64(GpuAffineWeight {
                             bits,
@@ -1546,8 +1738,8 @@ impl<'a> Qwen4UploadContext<'a> {
                             out_features: spec.out_features,
                             in_features: spec.in_features,
                             weight,
-                            scales: self.device.buffer_from_bytes(&s_exp)?,
-                            biases: self.device.buffer_from_bytes(&b_exp)?,
+                            scales: self.upload_bytes(&s_exp)?,
+                            biases: self.upload_bytes(&b_exp)?,
                             expanded_from_g128: true,
                         }))
                     }

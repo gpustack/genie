@@ -328,6 +328,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Forward --no-ane-accelerate to genie serve for explicit pure-GPU comparisons.",
     )
     parser.add_argument(
+        "--genie-ignore-eos",
+        "--genie-ignore_eos",
+        action="store_true",
+        help="Forward --ignore-eos to genie serve (masks EOS logits to -inf, matching Splash ignore_eos).",
+    )
+    parser.add_argument(
         "--genie-prefix-cache-cold",
         action="store_true",
         help="Enable Genie's scoped SSD cold prefix-cache tier inside a fresh per-run directory under logs/.",
@@ -440,6 +446,7 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
     genie_activation_format = args.genie_activation_format
     genie_cached_state_format = args.genie_cached_state_format
     genie_no_ane_accelerate = args.genie_no_ane_accelerate
+    genie_ignore_eos = args.genie_ignore_eos
     splash_aligned = args.splash_aligned
     splash_disable_ane = args.splash_disable_ane
     splash_ssd_cache_quota = args.splash_ssd_cache_quota
@@ -501,6 +508,7 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
         genie_activation_format = prof["genie_activation_format"]  # type: ignore[assignment]
         genie_cached_state_format = prof["genie_cached_state_format"]  # type: ignore[assignment]
         genie_no_ane_accelerate = genie_no_ane_accelerate or bool(prof["genie_no_ane_accelerate"])
+        genie_ignore_eos = genie_ignore_eos or bool(prof["genie_ignore_eos"])
         splash_aligned = bool(prof["splash_aligned"])
         splash_disable_ane = bool(prof["splash_disable_ane"])
         if prof["omlx_kv_format"] is not None:
@@ -564,6 +572,7 @@ def parse_config(argv: list[str] | None = None) -> BenchConfig:
         genie_kv_format=genie_kv_format,
         genie_cached_state_format=genie_cached_state_format,
         genie_no_ane_accelerate=genie_no_ane_accelerate,
+        genie_ignore_eos=genie_ignore_eos,
         genie_prefix_cache_cold=genie_prefix_cache_cold,
         genie_prefix_cache_disk_quota=genie_prefix_cache_disk_quota,
         agentx_dataset=args.agentx_dataset,

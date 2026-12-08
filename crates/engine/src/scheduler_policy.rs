@@ -519,6 +519,11 @@ impl AsyncLookupIndex {
         }
     }
 
+    /// Wrap an already-constructed [`LookupIndex`] as immediately ready.
+    pub fn from_ready(index: LookupIndex) -> Self {
+        Self::Ready(index)
+    }
+
     /// Build a deterministic `Building` state from an explicit receiver for unit tests.
     #[cfg(test)]
     pub fn from_receiver_for_test(rx: Receiver<LookupIndex>) -> Self {
@@ -526,6 +531,15 @@ impl AsyncLookupIndex {
             rx,
             interim_tokens: Vec::new(),
             empty_fallback: LookupIndex::with_window(0),
+        }
+    }
+
+    /// Clone the underlying [`LookupIndex`] if it is already ready and non-empty.
+    pub fn try_clone_ready(&mut self) -> Option<LookupIndex> {
+        let _ = self.poll_ready();
+        match self {
+            Self::Ready(index) if !index.is_empty() => Some(index.clone()),
+            _ => None,
         }
     }
 
