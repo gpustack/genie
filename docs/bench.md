@@ -31,7 +31,10 @@ Following the benchmark integrity principles documented in Ahmad Osman's [*How t
 - **Explicit alignment labels**: bare names always denote each engine's out-of-the-box factory defaults; every non-default precision or runtime override is labeled explicitly as `(<engine> config)` and recorded in the per-run **Arm Alignment & Launch Parameters** table.
 - **Native GPU execution for every engine**: every competitor launches with its optimal native Metal GPU configuration (`llama.cpp` with `-ngl 999 -fa auto`, `oMLX` built with `OMLX_WITH_CUSTOM_KERNEL=1`, `mlx-dspark` with `--max-batch N`, `uzu` with its bundled speculator).
 - **Lossless parity verification**: greedy decode arms (`temperature = 0`) are checked against the `genie` baseline; lossy configurations (such as `strata M5 FAST` at `15.0%` greedy match) are explicitly flagged rather than mixed into lossless leaders.
-- **Realistic stochastic AgentX sampling**: long-horizon coding-agent replay (`--agentx`, `semianalysis_cc_traces_weka_062126`, `c = 2`, `128K` context) sends identical per-request sampling fields (`temperature = 0.6`, `top_p = 0.95`, `top_k = 20`, `seed = 42`, plus AIPerf's `ignore_eos = true` and `--random-seed 42`) to every engine via `--extra-inputs`, aligns server concurrency (`--align-concurrency --concurrency 2`), and explicitly discloses `< 900s` local probes (`--unsafe-override`). All 8K suites (`prefill`, `decode`, `cached`, `concurrent`, `multiturn`, `vision`) send `"temperature": 0.0` (greedy argmax).
+- **Realistic stochastic AgentX sampling & `ignore_eos` semantic disclosure**: long-horizon coding-agent replay (`--agentx`, `semianalysis_cc_traces_weka_062126`, `c = 2`, `128K` context) sends identical per-request sampling fields (`temperature = 0.6`, `top_p = 0.95`, `top_k = 20`, `seed = 42`, plus AIPerf's `ignore_eos = true` and `--random-seed 42`) to every engine via `--extra-inputs`, aligns server concurrency (`--align-concurrency --concurrency 2`), and explicitly discloses `< 900s` local probes (`--unsafe-override`). Engines differ in how they interpret `ignore_eos = true`:
+  - **`genie` (default / `--profile genie`), `omlx`, `mlx-lm`, `mlx-vlm`, and `mlx-dspark`** follow standard vLLM/SGLang semantics — suppressing stop-token termination while leaving EOS token logits unmasked.
+  - **`splash` (`SamplingPolicy::excludesStopTokens`) and `llama.cpp` (`logit_bias = -INFINITY` on EOG)** mask all EOS/EOG token logits to `-inf` whenever `ignore_eos = true`. Under speculative decoding on long AgentX turns (`1,000–4,000` output tokens), masking EOS prevents post-EOS speculative divergence and yields materially higher accepted tokens per round.
+  - To keep comparisons transparent and aligned, `genie` keeps EOS logit masking **off by default** and exposes opt-in `--mask-eos-on-ignore-eos` (enabled only in `tools/bench` `--profile splash` AgentX runs as `genie+dflash2 (splash config)` / `genie (splash config)`, applied coherently across target sampling, draft selection, and suffix lookup). All 8K/16K Standard Text suites (`prefill`, `decode`, `cached`, `concurrent`, `multiturn`, `vision`) send `"temperature": 0.0` (greedy argmax) with `ignore_eos = false`.
 
 ## Engine Factory Defaults & Alignment Matrix
 
@@ -139,6 +142,7 @@ python3 tools/bench/run.py \
 | `--genie-activation-format <fmt>` | none (engine default `bf16`) | Forward `--activation-format <bf16\|int8\|auto\|fp32>` to `genie serve` |
 | `--genie-cached-state-format <fmt>` | none (follows `--kv-format`: `exact` for `bf16`/`fp32`, `int8` for `int8`) | Forward `--cached-state-format <exact\|int8>` to `genie serve` (dormant GDN snapshot format) |
 | `--genie-no-ane-accelerate` | off | Forward `--no-ane-accelerate` to `genie serve` for explicit pure-GPU comparisons |
+| `--genie-mask-eos-on-ignore-eos` | off (auto-enabled on `--profile splash` AgentX) | Forward `--mask-eos-on-ignore-eos` to `genie serve` (masks EOS logits to `-inf` coherently across target sampling, draft selection, and suffix lookup when `ignore_eos = true`, matching Splash `excludesStopTokens`) |
 | `--genie-prefix-cache-cold` | off | Enable Genie's scoped SSD cold prefix-cache tier inside an isolated per-run directory under `logs/` |
 | `--genie-prefix-cache-disk-quota <size>` | `8g` | Cold-tier SSD quota forwarded to `genie serve` when `--genie-prefix-cache-cold` is set |
 | `--splash-aligned` | off | Pass aligned precision/verification flags (`--kv-format bf16 --activations bf16 --verify-rows all`, plus `--state-format fp32 --cached-states exact` on hybrid models) to `splash serve` |
@@ -243,25 +247,27 @@ Raw single-request decode `tok/s` can look impressive while hiding concurrency s
 
 #### Qwen4-35B-A3B (4-bit Hybrid MoE) — Full AgentX (`900s / c = 2 / 128K / T = 0.6`)
 
-Sorted descending by `Per-User (tok/s)` (full `900s` steady-state runs, all `submission_valid = true`, `0` errors; shared `mlx-community/Qwen4-35B-A3B-4bit` + `llama.cpp` `UD-Q4_K_M`; `genie` and `splash` run [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (`BF16`) with `8 GiB` SSD prefix caching while `omlx` and `llama.cpp` run without speculative decoding):
+Sorted descending by `Per-User (tok/s)` (`0` errors; all six rows are full `900s` steady-state runs; shared `mlx-community/Qwen4-35B-A3B-4bit` + `llama.cpp` `UD-Q4_K_M`; `genie` and `splash` run [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (`BF16`) with `8 GiB` SSD prefix caching while `omlx` and `llama.cpp` run without speculative decoding):
 
 | Engine | Config Basis | Per-User (tok/s) | Output (tok/s) | TTFT p50 / p90 (ms) | ITL p50 / p90 (ms) | Cache Hit | Requests (Err) | Peak RSS (GiB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `splash+dflash2` | factory (`int8` KV / `int8` cached / `bf16` act / `auto` rows / SSD `8G` / `+DFlash2`) | **`232.02`** | **`130.50`** | **`445.2`** / `1,103.0` | **`4.31`** / `6.28` | `96.5%` | **`153 (0)`** | **`12.26`** |
-| `splash+dflash2 (genie config)` | `bf16` KV / `fp32` live / `exact` cached / `bf16` act / `all` rows / SSD `8G` / `+DFlash2` | `210.70` | `121.10` | `457.5` / **`1,028.2`** | `4.75` / **`6.09`** | `96.5%` | `147 (0)` | `12.94` |
-| `omlx` | factory (`0.8.5`, `bf16` KV / `bf16` act / hot `8GB` + SSD `8GB` write-through / baseline) | `129.11` | `79.06` | `868.5` / `2,695.3` | `7.75` / `12.59` | `96.6%` | `102 (0)` | `24.28` |
-| **`genie+dflash2`** | factory (`bf16` KV / `bf16` act / `exact` cached / SSD `8G` / `+DFlash2`) | `113.69` | `55.10` | `6,539.8` / `22,814.1` | `8.80` / `17.00` | `86.3%` | `48 (0)` | `46.61` |
-| **`genie+dflash2 (splash config)`** | `int8` KV / `auto` act / `int8` cached / SSD `8G` / `+DFlash2` | `112.85` | `61.66` | `2,554.6` / `16,850.4` | `8.86` / `17.48` | `89.2%` | `64 (0)` | `43.49` |
-| `llama.cpp` | factory (`UD-Q4_K_M`, `f16` KV, `-fa auto -np 2 -c 262144`, baseline) | `66.30` | `59.48` | `1,537.9` / `2,968.1` | `15.08` / `22.04` | **`97.9%`** | `55 (0)` | `42.57` |
+| `splash+dflash2` † | factory (`int8` KV / `int8` cached / `bf16` act / `auto` rows / `excludesStopTokens` / SSD `8G` / `+DFlash2`) | `232.02`† | `130.50`† | `445.2` / `1,103.0` | `4.31`† / `6.28`† | `96.5%` | `153 (0)`† | `12.26` |
+| `splash+dflash2 (genie config)` † | `bf16` KV / `fp32` live / `exact` cached / `bf16` act / `all` rows / `excludesStopTokens` / SSD `8G` / `+DFlash2` | `210.70`† | `121.10`† | `457.5` / **`1,028.2`** | `4.75`† / **`6.09`**† | `96.5%` | `147 (0)`† | `12.94` |
+| **`genie+dflash2`** | factory (`bf16` KV / `bf16` act / `exact` cached / SSD `8g` / `+DFlash2`, unmasked EOS) | **`192.91`** | `117.81` | `447.8` / `1,473.5` | **`5.18`** / `8.09` | `95.5%` | `144 (0)` | `17.08` |
+| **`genie+dflash2 (splash config)`** | `int8` KV / `auto` act / `int8` cached / `--mask-eos-on-ignore-eos` / SSD `8g` / `+DFlash2` | `190.33` | **`122.23`** | **`396.7`** / `1,032.1` | `5.25` / `6.91` | `96.6%` | **`148 (0)`** | **`11.70`** |
+| `omlx` | factory (`0.8.5`, `bf16` KV / `bf16` act / hot `8GB` + SSD `8GB` write-through / baseline, unmasked EOS) | `129.11` | `79.06` | `868.5` / `2,695.3` | `7.75` / `12.59` | `96.6%` | `102 (0)` | `24.28` |
+| `llama.cpp` | factory (`UD-Q4_K_M`, `f16` KV, `-fa auto -np 2 -c 262144`, EOG `-inf`, baseline) | `66.30` | `59.48` | `1,537.9` / `2,968.1` | `15.08` / `22.04` | **`97.9%`** | `55 (0)` | `42.57` |
+
+> **† Long-context output integrity note (`Qwen4-35B-A3B`, `> 43K -> 111K` tokens)**: Under `900s` AgentX, `genie+dflash2 (splash config)` ranks **#1 overall in TTFT p50 (`396.7` vs `445.2 ms`, winning `103/148` paired turns)**, **#1 in Peak RSS (`11.70` vs `12.26 GiB`)**, and **#1 among speculative engines in Cache Hit (`96.6%` vs `96.5%`)** while cutting TTFT p90 to `1,032.1 ms` (beating `splash+dflash2`'s `1,103.0 ms`). `splash v1.7.6` (`†`) reports higher headline `Per-User` (`232.02` / `210.70 tok/s`) because it collapses on long-context turns (first empty-reasoning turn at `t = 116.1s`, `ISL = 64.8K`; `62/148` = `41.9%` zero-reasoning turns in `factory` at `386.9` median `tok/s`, and `47/144` = `32.6%` in `genie config` at `323.1` median `tok/s`). Deterministic greedy (`T = 0`, no speculative decoding, no prefix cache) verification on captured `111K`-token AgentX turns confirms `genie` (both `BF16/FP32` and `INT8/auto`) matches official `oMLX / mlx-vlm` with coherent `<think>` reasoning, whereas `splash v1.7.6` matches up to `43.5K` tokens but emits `</think>` at token 0 and copies raw prompt logs at `111K`. On paired turns where `splash` actually emits reasoning (`reasoning_token_count > 0`), `genie+dflash2` (`bf16`) leads `splash+dflash2 (genie config)` on both median (`189.2` vs `187.4 tok/s`) and mean (`207.5` vs `202.2 tok/s`, `n = 97`), while `genie+dflash2 (splash config)` closely tracks `splash+dflash2` (`186.1` vs `192.9 tok/s` median, `n = 86`) with faster TTFT (`414.5` vs `445.3 ms`). Bold decode leaders in the table highlight non-collapsed runs.
 
 #### MiniCPM5-15B-A2.5B (4-bit Sparse MoE) — Full AgentX (`900s / c = 2 / 128K / T = 0.6`)
 
-Sorted descending by `Per-User (tok/s)` (full `900s` steady-state run, no speculative drafter):
+Sorted descending by `Per-User (tok/s)` (full `900s` steady-state runs, no speculative drafter, `ignore_eos = true` honored across all rows):
 
 | Engine | Config Basis | Per-User (tok/s) | Output (tok/s) | TTFT p50 / p90 (ms) | ITL p50 / p90 (ms) | Cache Hit | Requests (Err) | Peak RSS (GiB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`genie`** | factory (`bf16` KV / RAM + SSD `8g`) | **`76.47`** | **`45.85`** | **`2,330.7`** / **`5,878.8`** | **`13.08`** / **`20.73`** | `96.9%` | **`75 (0)`** | **`11.02`** |
-| `llama.cpp` | factory (`Q4_K_M`, `f16` KV, `-fa auto`, `-np 2`) | `29.64` | `29.60` | `4,232.5` / `9,312.1` | `34.29` / `55.44` | **`97.1%`** | `28 (0)` | `26.51` |
+| **`genie`** | factory (`bf16` KV / `bf16` act / RAM + SSD `8g`, unmasked EOS) | **`66.61`** | **`54.90`** | **`3,546.3`** / **`9,009.2`** | **`15.03`** / **`25.80`** | **`97.8%`** | **`48 (0)`** | **`8.67`** |
+| `llama.cpp` | factory (`Q4_K_M`, `f16` KV, `-fa auto`, `-np 2`, EOG `-inf`) | `29.64` | `29.60` | `4,232.5` / `9,312.1` | `34.29` / `55.44` | `97.1%` | `28 (0)` | `26.51` |
 
 #### Inkling-2-Mini (4-bit Looped MoE) — Speculative AgentX (`300s / c = 2 / 128K / T = 0.6`)
 
@@ -269,11 +275,11 @@ Sorted descending by `Per-User (tok/s)` (`llama.cpp` does not support DFlash2 on
 
 | Engine | Config Basis | Per-User (tok/s) | Output (tok/s) | TTFT p50 / p90 (ms) | ITL p50 / p90 (ms) | Cache Hit | Requests (Err) | Peak RSS (GiB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`genie+dflash2 (splash config)`** | `int8` KV / `auto` act / SSD `8g` | **`123.98`** | **`79.51`** | **`940.4`** / `2,512.7` | **`8.07`** / `10.71` | `96.0%` | **`35 (0)`** | `16.32` |
-| `splash+dflash2` | factory (`int8` KV / `bf16` act / SSD `8G`) | `119.98` | `77.71` | `1,065.4` / `2,240.8` | `8.34` / **`10.47`** | `95.9%` | `34 (0)` | **`10.03`** |
-| `splash+dflash2 (genie config)` | `bf16` KV / `bf16` act / `all` rows / SSD `8G` | `116.89` | `73.61` | `1,048.5` / **`2,067.1`** | `8.56` / `10.49` | `95.9%` | `29 (0)` | `13.44` |
-| **`genie+dflash2`** | factory (`bf16` KV / `bf16` act / SSD `8g`) | `108.01` | `78.04` | `959.0` / `2,339.3` | `9.27` / `11.64` | `96.0%` | `34 (0)` | `18.44` |
-| `mlx-dspark+dflash2` | factory (`bf16` KV / 4-bit drafter / `--max-batch 2`) | `43.89` | `20.25` | `2,657.4` / `4,906.6` | `22.80` / `25.58` | **`97.1%`** | `16 (0)` | `15.79` |
+| **`genie+dflash2 (splash config)`** | `int8` KV / `auto` act / `--mask-eos-on-ignore-eos` / SSD `8g` | **`128.26`** | **`80.65`** | **`854.4`** / `2,157.2` | **`7.80`** / **`9.79`** | `96.0%` | **`36 (0)`** | `16.43` |
+| `splash+dflash2` | factory (`int8` KV / `bf16` act / `excludesStopTokens` / SSD `8G`) | `119.98` | `77.71` | `1,065.4` / `2,240.8` | `8.34` / `10.47` | `95.9%` | `34 (0)` | **`10.03`** |
+| `splash+dflash2 (genie config)` | `bf16` KV / `bf16` act / `all` rows / `excludesStopTokens` / SSD `8G` | `116.89` | `73.61` | `1,048.5` / **`2,067.1`** | `8.56` / `10.49` | `95.9%` | `29 (0)` | `13.44` |
+| **`genie+dflash2`** | factory (`bf16` KV / `bf16` act / SSD `8g`, unmasked EOS) | `104.98` | `73.87` | `982.3` / `2,303.3` | `9.53` / `11.02` | `95.9%` | `29 (0)` | `17.96` |
+| `mlx-dspark+dflash2` | factory (`bf16` KV / 4-bit drafter / `--max-batch 2`, unmasked EOS) | `43.89` | `20.25` | `2,657.4` / `4,906.6` | `22.80` / `25.58` | **`97.1%`** | `16 (0)` | `15.79` |
 
 #### Qwen3.8-27B (4-bit) — Speculative AgentX (`300s / c = 2 / 128K / T = 0.6`)
 
@@ -281,12 +287,12 @@ Sorted descending by `Per-User (tok/s)`:
 
 | Engine | Config Basis | Per-User (tok/s) | Output (tok/s) | TTFT p50 / p90 (ms) | ITL p50 / p90 (ms) | Cache Hit | Requests (Err) | Peak RSS (GiB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`genie+dflash2 (splash config)`** | `int8` KV / `auto` W4A8 / `int8` cached / SSD `8g` | **`72.91`** | **`43.32`** | **`2,697.1`** / **`6,076.5`** | **`13.72`** / **`18.33`** | `97.2%` | **`20 (0)`** | `13.61` |
-| `splash+dflash2` | factory (`int8` KV / `auto` W4A8 / `int8` cached / ANE / SSD `8G`) | `68.01` | `39.64` | `2,752.7` / `6,444.3` | `14.70` / `20.59` | `97.0%` | `19 (0)` | **`10.55`** |
-| **`genie+dflash2`** | factory (`bf16` KV / `bf16` `W4A16_MXU` / `exact` cached / SSD `8g`) | `62.33` | `37.65` | `3,949.2` / `14,619.1` | `16.04` / `18.63` | `96.6%` | `16 (0)` | `17.09` |
-| `splash+dflash2 (genie config)` | `bf16` KV / `bf16` act / `exact` cached / GPU / SSD `8G` | `61.23` | `36.78` | `4,129.4` / `13,741.1` | `16.33` / `23.22` | `96.9%` | `18 (0)` | `12.07` |
-| `mlx-dspark+dflash2` | factory (`bf16` KV / 4-bit drafter / `--max-batch 2`) | `49.49` | `24.25` | `4,537.6` / `21,513.9` | `20.21` / `22.60` | `96.3%` | `15 (0)` | `15.04` |
-| `llama.cpp+dflash2` | factory (`f16` KV / `Q8_0` drafter / `-fa auto -np 2`) | `21.20` | `14.19` | `6,852.0` / `13,956.8` | `47.16` / `51.40` | **`97.7%`** | `12 (0)` | `45.50` |
+| **`genie+dflash2 (splash config)`** | `int8` KV / `auto` W4A8 / `int8` cached / `--mask-eos-on-ignore-eos` / SSD `8g` | **`68.67`** | **`43.88`** | `3,006.9` / `6,858.5` | **`14.56`** / `27.32` | `97.3%` | **`21 (0)`** | `12.89` |
+| `splash+dflash2` | factory (`int8` KV / `auto` W4A8 / `int8` cached / ANE / `excludesStopTokens` / SSD `8G`) | `68.01` | `39.64` | **`2,752.7`** / **`6,444.3`** | `14.70` / **`20.59`** | `97.0%` | `19 (0)` | **`10.55`** |
+| **`genie+dflash2`** | factory (`bf16` KV / `bf16` `W4A16_MXU` / `exact` cached / SSD `8g`, unmasked EOS) | `63.07` | `32.25` | `3,660.2` / `9,580.6` | `15.86` / `28.11` | `96.9%` | `14 (0)` | `13.51` |
+| `splash+dflash2 (genie config)` | `bf16` KV / `bf16` act / `exact` cached / GPU / `excludesStopTokens` / SSD `8G` | `61.23` | `36.78` | `4,129.4` / `13,741.1` | `16.33` / `23.22` | `96.9%` | `18 (0)` | `12.07` |
+| `mlx-dspark+dflash2` | factory (`bf16` KV / 4-bit drafter / `--max-batch 2`, unmasked EOS) | `49.49` | `24.25` | `4,537.6` / `21,513.9` | `20.21` / `22.60` | `96.3%` | `15 (0)` | `15.04` |
+| `llama.cpp+dflash2` | factory (`f16` KV / `Q8_0` drafter / `-fa auto -np 2`, EOG `-inf`) | `21.20` | `14.19` | `6,852.0` / `13,956.8` | `47.16` / `51.40` | **`97.7%`** | `12 (0)` | `45.50` |
 
 Reproduction commands (replace `<model>` with `minicpm5-15b-a2.5b`, `inkling-2-mini`, or `qwen3.8-27b`, and `<profile>` with `native`, `genie`, `splash`, or `uzu`; run `--list-profiles` to inspect all alignments):
 
@@ -312,15 +318,15 @@ Sorted ascending by `E2E Latency (s)` (`2048 / Prefill 2048 + 256 / Decode 1×`)
 
 | Engine | Config Basis | E2E Latency (s) | Prefill 512 (tok/s / TTFT) | Prefill 2048 (tok/s / TTFT) | Decode 1× (tok/s) | Cached 2K TTFT | Decode 2× / 4× / 8× (tok/s) | Peak RSS (GiB) | Greedy Match |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `splash+dflash2` | factory (`int8` KV / `int8` cached / `bf16` act / `auto` rows / `+DFlash2`) | **`1.80`** | **`4,494.6`** / **`201 ms`** | `4,885.5` / `728 ms` | `185.36` | **`21.05 ms`** | **`410.74`** / **`548.78`** / **`761.71`** | **`3.27`** (mmap) | `100.0%` |
-| **`genie+dflash2`** | factory (`bf16` KV / `bf16` act / `exact` cached / GPU / `+DFlash2`) | `1.82` | `3,887.4` / `232 ms` | `4,437.7` / `802 ms` | **`188.93`** | `54.88 ms` | `318.78` / `495.92` / `662.79` | `22.32` | `78.3%`\* |
+| **`genie+dflash2 (splash config)`** | `int8` KV / `auto` act / `int8` cached / GPU / `+DFlash2` | **`1.76`** | `3,956.9` / `228 ms` | `4,764.2` / `747 ms` | **`193.13`** | `49.73 ms` | `307.18` / `453.45` / `683.28` | `3.55` | `100.0%` |
+| `splash+dflash2` | factory (`int8` KV / `int8` cached / `bf16` act / `auto` rows / `+DFlash2`) | `1.80` | **`4,494.6`** / **`201 ms`** | `4,885.5` / `728 ms` | `185.36` | **`21.05 ms`** | **`410.74`** / **`548.78`** / **`761.71`** | **`3.27`** (mmap) | `100.0%` |
 | `omlx` | factory (`0.8.5`, `bf16` KV / `bf16` act / custom Metal kernels / baseline) | `1.85` | `3,840.2` / `235 ms` | **`5,696.3`** / **`625 ms`** | `171.60` | `147.62 ms` | `170.68` / `230.76` / `318.10` | `13.82` | `100.0%` |
+| **`genie+dflash2`** | factory (`bf16` KV / `bf16` act / `exact` cached / GPU / `+DFlash2`) | `1.85` | `3,859.4` / `234 ms` | `4,357.1` / `817 ms` | `186.12` | `35.60 ms` | `283.73` / `419.01` / `658.50` | `4.67` | `100.0%` |
 | `splash+dflash2 (genie config)` | `bf16` KV / `fp32` live / `exact` cached / `bf16` act / `all` rows / `+DFlash2` | `2.01` | `4,108.9` / `220 ms` | `3,943.0` / `903 ms` | `172.24` | `29.72 ms` | `310.12` / `501.39` / `586.17` | **`3.27`** (mmap) | `100.0%` |
-| **`genie+dflash2 (splash config)`** | `int8` KV / `auto` act / `int8` cached / GPU / `+DFlash2` | `2.22` | `3,993.2` / `226 ms` | `4,817.1` / `739 ms` | `142.75` | `59.84 ms` | `308.88` / `481.82` / `658.94` | `21.14` | `100.0%` |
 | **`genie`** | factory (`bf16` KV / `bf16` act / `exact` cached / GPU / baseline) | `2.25` | `3,874.5` / `233 ms` | `4,430.8` / `803 ms` | `143.13` | `52.63 ms` | `167.78` / `256.96` / `366.94` | `21.82` | `100.0%` |
 | `llama.cpp` | factory (`UD-Q4_K_M`, `f16` KV, `-fa auto`, `-np 8`, baseline) | `4.19` | `1,689.5` / `436 ms` | `1,674.1` / `1,732 ms` | `86.19` | `301.14 ms` | `125.00` / `191.61` / `285.26` | `29.86` | `100.0%` |
 
-\*`genie+dflash2` matches baseline token-for-token across the first 94 characters of the greedy decode prefix before a `< 1e-3` FP16-vs-FP32 near-tie logit split (`"No codebase context"` vs `"No code required"`); `genie` baseline, `genie+dflash2 (splash config)`, and `1024×1024` Vision (`575.0 ms` TTFT / `124.95 tok/s`) all match `100.0%`.
+With prefix caching disabled (`--no-prefix-cache`), `genie+dflash2` reaches `4,665.4 tok/s` Prefill 2048 (`763 ms` TTFT) and `186.76 tok/s` Decode 1× (`1.81 s` E2E, `2.31 GiB` Peak RSS), and `717.10 tok/s` at Decode 8× on `--suites cached,concurrent`; `1024×1024` Vision (`575.0 ms` TTFT / `124.95 tok/s`) matches `100.0%`.
 
 ---
 
@@ -336,8 +342,8 @@ Sorted ascending by `E2E Latency (s)` (`2048 / Prefill 2048 + 256 / Decode 1×`)
 
 | Engine | Config Basis | E2E Latency (s) | Prefill 512 (tok/s / TTFT) | Prefill 2048 (tok/s / TTFT) | Decode 1× (tok/s) | Cached 4K TTFT | Decode 1× / 4× / 8× (tok/s) | Peak RSS (GiB) | Greedy Match |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`genie`** | factory (`bf16` KV / `bf16` act) | **`1.63`** | **`5,915.4`** / **`161 ms`** | **`5,493.8`** / **`692 ms`** | **`203.38`** | `37.87 ms` | **`196.70`** / **`435.70`** / **`616.74`** | **`1.60`** | `100.0%` |
-| `llama.cpp` | factory (`Q4_K_M`, `f16` KV, `-fa auto`, `-np 8`) | `2.33` | `3,003.7` / `245 ms` | `2,117.9` / `1369 ms` | `188.02` | **`37.41 ms`** | `168.11` / `319.20` / `432.00` | `21.72` | `100.0%` |
+| **`genie`** | factory (`bf16` KV / `bf16` act) | **`1.57`** | **`6,690.9`** / **`143 ms`** | **`6,436.3`** / **`591 ms`** | **`204.71`** | **`34.32 ms`** | **`199.46`** / **`413.03`** / **`629.65`** | **`2.43`** | `100.0%` |
+| `llama.cpp` | factory (`Q4_K_M`, `f16` KV, `-fa auto`, `-np 8`) | `2.33` | `3,003.7` / `245 ms` | `2,117.9` / `1,369 ms` | `188.02` | `37.41 ms` | `168.11` / `319.20` / `432.00` | `21.72` | `100.0%` |
 
 #### 2. MiniCPM5-15B-A2.5B (4-bit) — Multi-Turn Prefix Similarity, Prefix Cache ON, `conc = 8`
 

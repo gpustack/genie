@@ -52,7 +52,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <text class="ct" x="50" y="164">Qwen4-35B-A3B (4-bit Hybrid MoE)</text>
 <line x1="32" y1="176" x2="1168" y2="176" class="rule"/>
 <text class="col-h" x="50" y="192">Engine / Config</text>
-<text class="col-s" x="50" y="205">df2 = DFlash2 · 900s</text>
+<text class="col-s" x="50" y="205">df2 = DFlash2 · 900s valid</text>
 <text class="col-h" x="230" y="192">Per-User Speed</text>
 <text class="col-s" x="230" y="205">tok/s per stream ↑</text>
 <text class="col-h" x="362" y="192">Total Output</text>
@@ -72,7 +72,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <line x1="854" y1="180" x2="854" y2="392" class="col-sep"/>
 <line x1="994" y1="180" x2="994" y2="392" class="col-sep"/>
 <polygon points="54.0,224.2 57.8,228.0 54.0,231.8 50.2,228.0" fill="var(--indigo)"/>
-<text class="row" x="66" y="232.0">splash+df2</text>
+<text class="row" x="66" y="232.0">splash+df2 †</text>
 <rect class="track" x="230" y="222.5" width="66" height="10" rx="3"/>
 <rect x="230" y="222.5" width="66" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val-hi" x="346" y="232.0" text-anchor="end">232.02</text>
@@ -80,9 +80,9 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <rect x="362" y="222.5" width="66" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val-hi" x="474" y="232.0" text-anchor="end">130.50</text>
 <rect class="track" x="490" y="222.5" width="76" height="10" rx="3"/>
-<rect x="490" y="222.5" width="4" height="10" rx="3" fill="var(--slate-soft)"/>
-<rect x="490" y="222.5" width="2" height="10" rx="2.5" fill="var(--slate)" opacity="0.86"/>
-<text class="val-hi" x="666" y="232.0" text-anchor="end">445 / 1103</text>
+<rect x="490" y="222.5" width="28" height="10" rx="3" fill="var(--slate-soft)"/>
+<rect x="490" y="222.5" width="11" height="10" rx="2.5" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="666" y="232.0" text-anchor="end">445 / 1103</text>
 <rect class="track" x="682" y="222.5" width="72" height="10" rx="3"/>
 <rect x="682" y="222.5" width="21" height="10" rx="3" fill="var(--slate-soft)"/>
 <rect x="682" y="222.5" width="14" height="10" rx="2.5" fill="var(--slate)" opacity="0.86"/>
@@ -95,7 +95,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <text class="val-hi" x="1150" y="232.0" text-anchor="end">153</text>
 <rect x="42" y="244" width="1116" height="25" rx="4" fill="var(--row-alt)"/>
 <polygon points="54.0,252.2 57.8,256.0 54.0,259.8 50.2,256.0" fill="var(--indigo)"/>
-<text class="row" x="66" y="260.0">splash+df2 (genie config)</text>
+<text class="row" x="66" y="260.0">splash+df2 (genie cfg) †</text>
 <rect class="track" x="230" y="250.5" width="66" height="10" rx="3"/>
 <rect x="230" y="250.5" width="60" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="346" y="260.0" text-anchor="end">210.70</text>
@@ -103,8 +103,8 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <rect x="362" y="250.5" width="61" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="474" y="260.0" text-anchor="end">121.10</text>
 <rect class="track" x="490" y="250.5" width="76" height="10" rx="3"/>
-<rect x="490" y="250.5" width="4" height="10" rx="3" fill="var(--slate-soft)"/>
-<rect x="490" y="250.5" width="2" height="10" rx="2.5" fill="var(--slate)" opacity="0.86"/>
+<rect x="490" y="250.5" width="26" height="10" rx="3" fill="var(--slate-soft)"/>
+<rect x="490" y="250.5" width="12" height="10" rx="2.5" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="666" y="260.0" text-anchor="end">458 / 1028</text>
 <rect class="track" x="682" y="250.5" width="72" height="10" rx="3"/>
 <rect x="682" y="250.5" width="20" height="10" rx="3" fill="var(--slate-soft)"/>
@@ -117,72 +117,72 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <rect x="1002" y="250.5" width="100" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="1150" y="260.0" text-anchor="end">147</text>
 <polygon points="54.0,280.2 57.8,284.0 54.0,287.8 50.2,284.0" fill="var(--indigo)"/>
-<text class="row" x="66" y="288.0">omlx</text>
+<text class="row-hi" x="66" y="288.0">genie+df2</text>
 <rect class="track" x="230" y="278.5" width="66" height="10" rx="3"/>
-<rect x="230" y="278.5" width="37" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
-<text class="val" x="346" y="288.0" text-anchor="end">129.11</text>
+<rect x="230" y="278.5" width="55" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="346" y="288.0" text-anchor="end">192.91</text>
 <rect class="track" x="362" y="278.5" width="66" height="10" rx="3"/>
-<rect x="362" y="278.5" width="40" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
-<text class="val" x="474" y="288.0" text-anchor="end">79.06</text>
+<rect x="362" y="278.5" width="60" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="474" y="288.0" text-anchor="end">117.81</text>
 <rect class="track" x="490" y="278.5" width="76" height="10" rx="3"/>
-<rect x="490" y="278.5" width="9" height="10" rx="3" fill="var(--slate-soft)"/>
-<rect x="490" y="278.5" width="3" height="10" rx="2.5" fill="var(--slate)" opacity="0.86"/>
-<text class="val" x="666" y="288.0" text-anchor="end">868 / 2695</text>
+<rect x="490" y="278.5" width="38" height="10" rx="3" fill="var(--indigo-soft)"/>
+<rect x="490" y="278.5" width="11" height="10" rx="2.5" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="666" y="288.0" text-anchor="end">448 / 1474</text>
 <rect class="track" x="682" y="278.5" width="72" height="10" rx="3"/>
-<rect x="682" y="278.5" width="41" height="10" rx="3" fill="var(--slate-soft)"/>
-<rect x="682" y="278.5" width="25" height="10" rx="2.5" fill="var(--slate)" opacity="0.86"/>
-<text class="val" x="846" y="288.0" text-anchor="end">7.8 / 12.6</text>
+<rect x="682" y="278.5" width="26" height="10" rx="3" fill="var(--indigo-soft)"/>
+<rect x="682" y="278.5" width="17" height="10" rx="2.5" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="846" y="288.0" text-anchor="end">5.2 / 8.1</text>
 <rect class="track" x="862" y="278.5" width="76" height="10" rx="3"/>
-<rect x="862" y="278.5" width="73" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
-<text class="val" x="986" y="288.0" text-anchor="end">96.6%</text>
+<rect x="862" y="278.5" width="73" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="986" y="288.0" text-anchor="end">95.5%</text>
 <rect class="track" x="1002" y="278.5" width="104" height="10" rx="3"/>
-<rect x="1002" y="278.5" width="69" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
-<text class="val" x="1150" y="288.0" text-anchor="end">102</text>
+<rect x="1002" y="278.5" width="98" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="1150" y="288.0" text-anchor="end">144</text>
 <rect x="42" y="300" width="1116" height="25" rx="4" fill="var(--row-alt)"/>
 <polygon points="54.0,308.2 57.8,312.0 54.0,315.8 50.2,312.0" fill="var(--indigo)"/>
-<text class="row-hi" x="66" y="316.0">genie+df2</text>
+<text class="row-hi" x="66" y="316.0">genie+df2 (splash config)</text>
 <rect class="track" x="230" y="306.5" width="66" height="10" rx="3"/>
-<rect x="230" y="306.5" width="32" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="346" y="316.0" text-anchor="end">113.69</text>
+<rect x="230" y="306.5" width="54" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="346" y="316.0" text-anchor="end">190.33</text>
 <rect class="track" x="362" y="306.5" width="66" height="10" rx="3"/>
-<rect x="362" y="306.5" width="28" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="474" y="316.0" text-anchor="end">55.10</text>
+<rect x="362" y="306.5" width="62" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="474" y="316.0" text-anchor="end">122.23</text>
 <rect class="track" x="490" y="306.5" width="76" height="10" rx="3"/>
-<rect x="490" y="306.5" width="76" height="10" rx="3" fill="var(--indigo-soft)"/>
-<rect x="490" y="306.5" width="22" height="10" rx="2.5" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="666" y="316.0" text-anchor="end">6540 / 22.8s</text>
+<rect x="490" y="306.5" width="26" height="10" rx="3" fill="var(--indigo-soft)"/>
+<rect x="490" y="306.5" width="10" height="10" rx="2.5" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="666" y="316.0" text-anchor="end">397 / 1032</text>
 <rect class="track" x="682" y="306.5" width="72" height="10" rx="3"/>
-<rect x="682" y="306.5" width="56" height="10" rx="3" fill="var(--indigo-soft)"/>
-<rect x="682" y="306.5" width="29" height="10" rx="2.5" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="846" y="316.0" text-anchor="end">8.8 / 17.0</text>
+<rect x="682" y="306.5" width="23" height="10" rx="3" fill="var(--indigo-soft)"/>
+<rect x="682" y="306.5" width="17" height="10" rx="2.5" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="846" y="316.0" text-anchor="end">5.2 / 6.9</text>
 <rect class="track" x="862" y="306.5" width="76" height="10" rx="3"/>
-<rect x="862" y="306.5" width="66" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="986" y="316.0" text-anchor="end">86.3%</text>
+<rect x="862" y="306.5" width="73" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="986" y="316.0" text-anchor="end">96.6%</text>
 <rect class="track" x="1002" y="306.5" width="104" height="10" rx="3"/>
-<rect x="1002" y="306.5" width="33" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="1150" y="316.0" text-anchor="end">48</text>
+<rect x="1002" y="306.5" width="101" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="1150" y="316.0" text-anchor="end">148</text>
 <polygon points="54.0,336.2 57.8,340.0 54.0,343.8 50.2,340.0" fill="var(--indigo)"/>
-<text class="row-hi" x="66" y="344.0">genie+df2 (splash config)</text>
+<text class="row" x="66" y="344.0">omlx</text>
 <rect class="track" x="230" y="334.5" width="66" height="10" rx="3"/>
-<rect x="230" y="334.5" width="32" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="346" y="344.0" text-anchor="end">112.85</text>
+<rect x="230" y="334.5" width="37" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="346" y="344.0" text-anchor="end">129.11</text>
 <rect class="track" x="362" y="334.5" width="66" height="10" rx="3"/>
-<rect x="362" y="334.5" width="31" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="474" y="344.0" text-anchor="end">61.66</text>
+<rect x="362" y="334.5" width="40" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="474" y="344.0" text-anchor="end">79.06</text>
 <rect class="track" x="490" y="334.5" width="76" height="10" rx="3"/>
-<rect x="490" y="334.5" width="56" height="10" rx="3" fill="var(--indigo-soft)"/>
-<rect x="490" y="334.5" width="9" height="10" rx="2.5" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="666" y="344.0" text-anchor="end">2555 / 16.9s</text>
+<rect x="490" y="334.5" width="69" height="10" rx="3" fill="var(--slate-soft)"/>
+<rect x="490" y="334.5" width="22" height="10" rx="2.5" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="666" y="344.0" text-anchor="end">868 / 2695</text>
 <rect class="track" x="682" y="334.5" width="72" height="10" rx="3"/>
-<rect x="682" y="334.5" width="57" height="10" rx="3" fill="var(--indigo-soft)"/>
-<rect x="682" y="334.5" width="29" height="10" rx="2.5" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="846" y="344.0" text-anchor="end">8.9 / 17.5</text>
+<rect x="682" y="334.5" width="41" height="10" rx="3" fill="var(--slate-soft)"/>
+<rect x="682" y="334.5" width="25" height="10" rx="2.5" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="846" y="344.0" text-anchor="end">7.8 / 12.6</text>
 <rect class="track" x="862" y="334.5" width="76" height="10" rx="3"/>
-<rect x="862" y="334.5" width="68" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="986" y="344.0" text-anchor="end">89.2%</text>
+<rect x="862" y="334.5" width="73" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="986" y="344.0" text-anchor="end">96.6%</text>
 <rect class="track" x="1002" y="334.5" width="104" height="10" rx="3"/>
-<rect x="1002" y="334.5" width="44" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="1150" y="344.0" text-anchor="end">64</text>
+<rect x="1002" y="334.5" width="69" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<text class="val" x="1150" y="344.0" text-anchor="end">102</text>
 <rect x="42" y="356" width="1116" height="25" rx="4" fill="var(--row-alt)"/>
 <polygon points="54.0,364.2 57.8,368.0 54.0,371.8 50.2,368.0" fill="var(--indigo)"/>
 <text class="row" x="66" y="372.0">llama.cpp</text>
@@ -193,8 +193,8 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <rect x="362" y="362.5" width="30" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="474" y="372.0" text-anchor="end">59.48</text>
 <rect class="track" x="490" y="362.5" width="76" height="10" rx="3"/>
-<rect x="490" y="362.5" width="10" height="10" rx="3" fill="var(--slate-soft)"/>
-<rect x="490" y="362.5" width="5" height="10" rx="2.5" fill="var(--slate)" opacity="0.86"/>
+<rect x="490" y="362.5" width="76" height="10" rx="3" fill="var(--slate-soft)"/>
+<rect x="490" y="362.5" width="39" height="10" rx="2.5" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="666" y="372.0" text-anchor="end">1538 / 2968</text>
 <rect class="track" x="682" y="362.5" width="72" height="10" rx="3"/>
 <rect x="682" y="362.5" width="72" height="10" rx="3" fill="var(--slate-soft)"/>
@@ -206,12 +206,12 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <rect class="track" x="1002" y="362.5" width="104" height="10" rx="3"/>
 <rect x="1002" y="362.5" width="37" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="1150" y="372.0" text-anchor="end">55</text>
-<text class="note" x="50" y="406">900s run (submission_valid=true, 0 errors). genie &amp; splash run DFlash2 + 8 GiB SSD; omlx &amp; llama.cpp baseline. RSS: splash 12.3–12.9G · omlx 24.3G · llama 42.6G · genie 43.5–46.6G.</text>
+<text class="note" x="50" y="406">† splash v1.7.6 collapses on 64K–111K turns (33–42% zero-reasoning log-copy; see docs/bench.md). genie+df2 (splash config) is #1 in TTFT p50 (396.7 ms), RSS (11.70 GiB), &amp; spec Cache Hit (96.6%).</text>
 <rect class="box" x="32" y="442" width="1136" height="174" rx="14"/>
 <text class="ct" x="50" y="468">MiniCPM5-15B-A2.5B (4-bit Sparse MoE)</text>
 <line x1="32" y1="480" x2="1168" y2="480" class="rule"/>
 <text class="col-h" x="50" y="496">Engine / Config</text>
-<text class="col-s" x="50" y="509">factory bf16 / f16 KV</text>
+<text class="col-s" x="50" y="509">900s valid · factory bf16 / f16 KV</text>
 <text class="col-h" x="230" y="496">Per-User Speed</text>
 <text class="col-s" x="230" y="509">tok/s per stream ↑</text>
 <text class="col-h" x="362" y="496">Total Output</text>
@@ -234,32 +234,32 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <text class="row-hi" x="66" y="536.0">genie</text>
 <rect class="track" x="230" y="526.5" width="66" height="10" rx="3"/>
 <rect x="230" y="526.5" width="66" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val-hi" x="346" y="536.0" text-anchor="end">76.47</text>
+<text class="val-hi" x="346" y="536.0" text-anchor="end">66.61</text>
 <rect class="track" x="362" y="526.5" width="66" height="10" rx="3"/>
 <rect x="362" y="526.5" width="66" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val-hi" x="474" y="536.0" text-anchor="end">45.85</text>
+<text class="val-hi" x="474" y="536.0" text-anchor="end">54.90</text>
 <rect class="track" x="490" y="526.5" width="76" height="10" rx="3"/>
-<rect x="490" y="526.5" width="48" height="10" rx="3" fill="var(--indigo-soft)"/>
-<rect x="490" y="526.5" width="19" height="10" rx="2.5" fill="var(--indigo)" opacity="1"/>
-<text class="val-hi" x="666" y="536.0" text-anchor="end">2331 / 5879</text>
+<rect x="490" y="526.5" width="74" height="10" rx="3" fill="var(--indigo-soft)"/>
+<rect x="490" y="526.5" width="29" height="10" rx="2.5" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="666" y="536.0" text-anchor="end">3546 / 9009</text>
 <rect class="track" x="682" y="526.5" width="72" height="10" rx="3"/>
-<rect x="682" y="526.5" width="27" height="10" rx="3" fill="var(--indigo-soft)"/>
-<rect x="682" y="526.5" width="17" height="10" rx="2.5" fill="var(--indigo)" opacity="1"/>
-<text class="val-hi" x="846" y="536.0" text-anchor="end">13.1 / 20.7</text>
+<rect x="682" y="526.5" width="34" height="10" rx="3" fill="var(--indigo-soft)"/>
+<rect x="682" y="526.5" width="20" height="10" rx="2.5" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="846" y="536.0" text-anchor="end">15.0 / 25.8</text>
 <rect class="track" x="862" y="526.5" width="76" height="10" rx="3"/>
 <rect x="862" y="526.5" width="74" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="986" y="536.0" text-anchor="end">96.9%</text>
+<text class="val-hi" x="986" y="536.0" text-anchor="end">97.8%</text>
 <rect class="track" x="1002" y="526.5" width="104" height="10" rx="3"/>
 <rect x="1002" y="526.5" width="104" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val-hi" x="1150" y="536.0" text-anchor="end">75</text>
+<text class="val-hi" x="1150" y="536.0" text-anchor="end">48</text>
 <rect x="42" y="548" width="1116" height="25" rx="4" fill="var(--row-alt)"/>
 <polygon points="54.0,556.2 57.8,560.0 54.0,563.8 50.2,560.0" fill="var(--indigo)"/>
 <text class="row" x="66" y="564.0">llama.cpp</text>
 <rect class="track" x="230" y="554.5" width="66" height="10" rx="3"/>
-<rect x="230" y="554.5" width="26" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="230" y="554.5" width="29" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="346" y="564.0" text-anchor="end">29.64</text>
 <rect class="track" x="362" y="554.5" width="66" height="10" rx="3"/>
-<rect x="362" y="554.5" width="43" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="362" y="554.5" width="36" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="474" y="564.0" text-anchor="end">29.60</text>
 <rect class="track" x="490" y="554.5" width="76" height="10" rx="3"/>
 <rect x="490" y="554.5" width="76" height="10" rx="3" fill="var(--slate-soft)"/>
@@ -271,16 +271,16 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <text class="val" x="846" y="564.0" text-anchor="end">34.3 / 55.4</text>
 <rect class="track" x="862" y="554.5" width="76" height="10" rx="3"/>
 <rect x="862" y="554.5" width="74" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
-<text class="val-hi" x="986" y="564.0" text-anchor="end">97.1%</text>
+<text class="val" x="986" y="564.0" text-anchor="end">97.1%</text>
 <rect class="track" x="1002" y="554.5" width="104" height="10" rx="3"/>
-<rect x="1002" y="554.5" width="39" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="1002" y="554.5" width="61" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="1150" y="564.0" text-anchor="end">28</text>
-<text class="note" x="50" y="598">900s steady-state run (no speculative drafter). Peak RSS: genie 11.02 GiB vs llama.cpp 26.51 GiB.</text>
+<text class="note" x="50" y="598">900s steady-state runs with ignore_eos honored (0 err, no drafter). Peak RSS: genie 8.67 GiB vs llama.cpp 26.51 GiB.</text>
 <rect class="box" x="32" y="634" width="1136" height="258" rx="14"/>
 <text class="ct" x="50" y="660">Inkling-2-Mini (4-bit Looped MoE)</text>
 <line x1="32" y1="672" x2="1168" y2="672" class="rule"/>
 <text class="col-h" x="50" y="688">Engine / Config</text>
-<text class="col-s" x="50" y="701">df2 = DFlash2</text>
+<text class="col-s" x="50" y="701">df2 = DFlash2 · 300s</text>
 <text class="col-h" x="230" y="688">Per-User Speed</text>
 <text class="col-s" x="230" y="701">tok/s per stream ↑</text>
 <text class="col-h" x="362" y="688">Total Output</text>
@@ -303,32 +303,32 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <text class="row-hi" x="66" y="728.0">genie+df2 (splash config)</text>
 <rect class="track" x="230" y="718.5" width="66" height="10" rx="3"/>
 <rect x="230" y="718.5" width="66" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val-hi" x="346" y="728.0" text-anchor="end">123.98</text>
+<text class="val-hi" x="346" y="728.0" text-anchor="end">128.26</text>
 <rect class="track" x="362" y="718.5" width="66" height="10" rx="3"/>
 <rect x="362" y="718.5" width="66" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val-hi" x="474" y="728.0" text-anchor="end">79.51</text>
+<text class="val-hi" x="474" y="728.0" text-anchor="end">80.65</text>
 <rect class="track" x="490" y="718.5" width="76" height="10" rx="3"/>
-<rect x="490" y="718.5" width="39" height="10" rx="3" fill="var(--indigo-soft)"/>
-<rect x="490" y="718.5" width="15" height="10" rx="2.5" fill="var(--indigo)" opacity="1"/>
-<text class="val-hi" x="666" y="728.0" text-anchor="end">940 / 2513</text>
+<rect x="490" y="718.5" width="33" height="10" rx="3" fill="var(--indigo-soft)"/>
+<rect x="490" y="718.5" width="13" height="10" rx="2.5" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="666" y="728.0" text-anchor="end">854 / 2157</text>
 <rect class="track" x="682" y="718.5" width="72" height="10" rx="3"/>
-<rect x="682" y="718.5" width="30" height="10" rx="3" fill="var(--indigo-soft)"/>
-<rect x="682" y="718.5" width="23" height="10" rx="2.5" fill="var(--indigo)" opacity="1"/>
-<text class="val-hi" x="846" y="728.0" text-anchor="end">8.1 / 10.7</text>
+<rect x="682" y="718.5" width="28" height="10" rx="3" fill="var(--indigo-soft)"/>
+<rect x="682" y="718.5" width="22" height="10" rx="2.5" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="846" y="728.0" text-anchor="end">7.8 / 9.8</text>
 <rect class="track" x="862" y="718.5" width="76" height="10" rx="3"/>
 <rect x="862" y="718.5" width="73" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
 <text class="val" x="986" y="728.0" text-anchor="end">96.0%</text>
 <rect class="track" x="1002" y="718.5" width="104" height="10" rx="3"/>
 <rect x="1002" y="718.5" width="104" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val-hi" x="1150" y="728.0" text-anchor="end">35</text>
+<text class="val-hi" x="1150" y="728.0" text-anchor="end">36</text>
 <rect x="42" y="740" width="1116" height="25" rx="4" fill="var(--row-alt)"/>
 <polygon points="54.0,748.2 57.8,752.0 54.0,755.8 50.2,752.0" fill="var(--indigo)"/>
 <text class="row" x="66" y="756.0">splash+df2</text>
 <rect class="track" x="230" y="746.5" width="66" height="10" rx="3"/>
-<rect x="230" y="746.5" width="64" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="230" y="746.5" width="62" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="346" y="756.0" text-anchor="end">119.98</text>
 <rect class="track" x="362" y="746.5" width="66" height="10" rx="3"/>
-<rect x="362" y="746.5" width="65" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="362" y="746.5" width="64" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="474" y="756.0" text-anchor="end">77.71</text>
 <rect class="track" x="490" y="746.5" width="76" height="10" rx="3"/>
 <rect x="490" y="746.5" width="35" height="10" rx="3" fill="var(--slate-soft)"/>
@@ -342,15 +342,15 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <rect x="862" y="746.5" width="73" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="986" y="756.0" text-anchor="end">95.9%</text>
 <rect class="track" x="1002" y="746.5" width="104" height="10" rx="3"/>
-<rect x="1002" y="746.5" width="101" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="1002" y="746.5" width="98" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="1150" y="756.0" text-anchor="end">34</text>
 <polygon points="54.0,776.2 57.8,780.0 54.0,783.8 50.2,780.0" fill="var(--indigo)"/>
 <text class="row" x="66" y="784.0">splash+df2 (genie config)</text>
 <rect class="track" x="230" y="774.5" width="66" height="10" rx="3"/>
-<rect x="230" y="774.5" width="62" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="230" y="774.5" width="60" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="346" y="784.0" text-anchor="end">116.89</text>
 <rect class="track" x="362" y="774.5" width="66" height="10" rx="3"/>
-<rect x="362" y="774.5" width="61" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="362" y="774.5" width="60" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="474" y="784.0" text-anchor="end">73.61</text>
 <rect class="track" x="490" y="774.5" width="76" height="10" rx="3"/>
 <rect x="490" y="774.5" width="32" height="10" rx="3" fill="var(--slate-soft)"/>
@@ -364,31 +364,31 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <rect x="862" y="774.5" width="73" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="986" y="784.0" text-anchor="end">95.9%</text>
 <rect class="track" x="1002" y="774.5" width="104" height="10" rx="3"/>
-<rect x="1002" y="774.5" width="86" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="1002" y="774.5" width="84" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="1150" y="784.0" text-anchor="end">29</text>
 <rect x="42" y="796" width="1116" height="25" rx="4" fill="var(--row-alt)"/>
 <polygon points="54.0,804.2 57.8,808.0 54.0,811.8 50.2,808.0" fill="var(--indigo)"/>
 <text class="row-hi" x="66" y="812.0">genie+df2</text>
 <rect class="track" x="230" y="802.5" width="66" height="10" rx="3"/>
-<rect x="230" y="802.5" width="57" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="346" y="812.0" text-anchor="end">108.01</text>
+<rect x="230" y="802.5" width="54" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="346" y="812.0" text-anchor="end">104.98</text>
 <rect class="track" x="362" y="802.5" width="66" height="10" rx="3"/>
-<rect x="362" y="802.5" width="65" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="474" y="812.0" text-anchor="end">78.04</text>
+<rect x="362" y="802.5" width="60" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="474" y="812.0" text-anchor="end">73.87</text>
 <rect class="track" x="490" y="802.5" width="76" height="10" rx="3"/>
 <rect x="490" y="802.5" width="36" height="10" rx="3" fill="var(--indigo-soft)"/>
 <rect x="490" y="802.5" width="15" height="10" rx="2.5" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="666" y="812.0" text-anchor="end">959 / 2339</text>
+<text class="val" x="666" y="812.0" text-anchor="end">982 / 2303</text>
 <rect class="track" x="682" y="802.5" width="72" height="10" rx="3"/>
-<rect x="682" y="802.5" width="33" height="10" rx="3" fill="var(--indigo-soft)"/>
-<rect x="682" y="802.5" width="26" height="10" rx="2.5" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="846" y="812.0" text-anchor="end">9.3 / 11.6</text>
+<rect x="682" y="802.5" width="31" height="10" rx="3" fill="var(--indigo-soft)"/>
+<rect x="682" y="802.5" width="27" height="10" rx="2.5" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="846" y="812.0" text-anchor="end">9.5 / 11.0</text>
 <rect class="track" x="862" y="802.5" width="76" height="10" rx="3"/>
 <rect x="862" y="802.5" width="73" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="986" y="812.0" text-anchor="end">96.0%</text>
+<text class="val" x="986" y="812.0" text-anchor="end">95.9%</text>
 <rect class="track" x="1002" y="802.5" width="104" height="10" rx="3"/>
-<rect x="1002" y="802.5" width="101" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="1150" y="812.0" text-anchor="end">34</text>
+<rect x="1002" y="802.5" width="84" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="1150" y="812.0" text-anchor="end">29</text>
 <polygon points="54.0,832.2 57.8,836.0 54.0,839.8 50.2,836.0" fill="var(--indigo)"/>
 <text class="row" x="66" y="840.0">mlx-dspark+df2</text>
 <rect class="track" x="230" y="830.5" width="66" height="10" rx="3"/>
@@ -409,14 +409,14 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <rect x="862" y="830.5" width="74" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val-hi" x="986" y="840.0" text-anchor="end">97.1%</text>
 <rect class="track" x="1002" y="830.5" width="104" height="10" rx="3"/>
-<rect x="1002" y="830.5" width="48" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="1002" y="830.5" width="46" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="1150" y="840.0" text-anchor="end">16</text>
-<text class="note" x="50" y="874">llama.cpp lacks DFlash2 on inkling2_loop. Peak RSS: genie 16.3–18.4 GiB · splash 10.0–13.4 GiB · mlx-dspark 15.8 GiB.</text>
+<text class="note" x="50" y="874">llama.cpp lacks DFlash2 on inkling2_loop. Peak RSS: genie 16.4–18.0 GiB · splash 10.0–13.4 GiB · mlx-dspark 15.8 GiB.</text>
 <rect class="box" x="32" y="910" width="1136" height="286" rx="14"/>
 <text class="ct" x="50" y="936">Qwen3.8-27B (4-bit)</text>
 <line x1="32" y1="948" x2="1168" y2="948" class="rule"/>
 <text class="col-h" x="50" y="964">Engine / Config</text>
-<text class="col-s" x="50" y="977">df2 = DFlash2</text>
+<text class="col-s" x="50" y="977">df2 = DFlash2 · 300s</text>
 <text class="col-h" x="230" y="964">Per-User Speed</text>
 <text class="col-s" x="230" y="977">tok/s per stream ↑</text>
 <text class="col-h" x="362" y="964">Total Output</text>
@@ -439,29 +439,29 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <text class="row-hi" x="66" y="1004.0">genie+df2 (splash config)</text>
 <rect class="track" x="230" y="994.5" width="66" height="10" rx="3"/>
 <rect x="230" y="994.5" width="66" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val-hi" x="346" y="1004.0" text-anchor="end">72.91</text>
+<text class="val-hi" x="346" y="1004.0" text-anchor="end">68.67</text>
 <rect class="track" x="362" y="994.5" width="66" height="10" rx="3"/>
 <rect x="362" y="994.5" width="66" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val-hi" x="474" y="1004.0" text-anchor="end">43.32</text>
+<text class="val-hi" x="474" y="1004.0" text-anchor="end">43.88</text>
 <rect class="track" x="490" y="994.5" width="76" height="10" rx="3"/>
-<rect x="490" y="994.5" width="21" height="10" rx="3" fill="var(--indigo-soft)"/>
-<rect x="490" y="994.5" width="10" height="10" rx="2.5" fill="var(--indigo)" opacity="1"/>
-<text class="val-hi" x="666" y="1004.0" text-anchor="end">2697 / 6076</text>
+<rect x="490" y="994.5" width="24" height="10" rx="3" fill="var(--indigo-soft)"/>
+<rect x="490" y="994.5" width="11" height="10" rx="2.5" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="666" y="1004.0" text-anchor="end">3007 / 6858</text>
 <rect class="track" x="682" y="994.5" width="72" height="10" rx="3"/>
-<rect x="682" y="994.5" width="26" height="10" rx="3" fill="var(--indigo-soft)"/>
-<rect x="682" y="994.5" width="19" height="10" rx="2.5" fill="var(--indigo)" opacity="1"/>
-<text class="val-hi" x="846" y="1004.0" text-anchor="end">13.7 / 18.3</text>
+<rect x="682" y="994.5" width="38" height="10" rx="3" fill="var(--indigo-soft)"/>
+<rect x="682" y="994.5" width="20" height="10" rx="2.5" fill="var(--indigo)" opacity="1"/>
+<text class="val-hi" x="846" y="1004.0" text-anchor="end">14.6 / 27.3</text>
 <rect class="track" x="862" y="994.5" width="76" height="10" rx="3"/>
 <rect x="862" y="994.5" width="74" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="986" y="1004.0" text-anchor="end">97.2%</text>
+<text class="val" x="986" y="1004.0" text-anchor="end">97.3%</text>
 <rect class="track" x="1002" y="994.5" width="104" height="10" rx="3"/>
 <rect x="1002" y="994.5" width="104" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val-hi" x="1150" y="1004.0" text-anchor="end">20</text>
+<text class="val-hi" x="1150" y="1004.0" text-anchor="end">21</text>
 <rect x="42" y="1016" width="1116" height="25" rx="4" fill="var(--row-alt)"/>
 <polygon points="54.0,1024.2 57.8,1028.0 54.0,1031.8 50.2,1028.0" fill="var(--indigo)"/>
 <text class="row" x="66" y="1032.0">splash+df2</text>
 <rect class="track" x="230" y="1022.5" width="66" height="10" rx="3"/>
-<rect x="230" y="1022.5" width="62" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="230" y="1022.5" width="65" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="346" y="1032.0" text-anchor="end">68.01</text>
 <rect class="track" x="362" y="1022.5" width="66" height="10" rx="3"/>
 <rect x="362" y="1022.5" width="60" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
@@ -469,7 +469,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <rect class="track" x="490" y="1022.5" width="76" height="10" rx="3"/>
 <rect x="490" y="1022.5" width="23" height="10" rx="3" fill="var(--slate-soft)"/>
 <rect x="490" y="1022.5" width="10" height="10" rx="2.5" fill="var(--slate)" opacity="0.86"/>
-<text class="val" x="666" y="1032.0" text-anchor="end">2753 / 6444</text>
+<text class="val-hi" x="666" y="1032.0" text-anchor="end">2753 / 6444</text>
 <rect class="track" x="682" y="1022.5" width="72" height="10" rx="3"/>
 <rect x="682" y="1022.5" width="29" height="10" rx="3" fill="var(--slate-soft)"/>
 <rect x="682" y="1022.5" width="21" height="10" rx="2.5" fill="var(--slate)" opacity="0.86"/>
@@ -478,38 +478,38 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <rect x="862" y="1022.5" width="74" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="986" y="1032.0" text-anchor="end">97.0%</text>
 <rect class="track" x="1002" y="1022.5" width="104" height="10" rx="3"/>
-<rect x="1002" y="1022.5" width="99" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="1002" y="1022.5" width="94" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="1150" y="1032.0" text-anchor="end">19</text>
 <polygon points="54.0,1052.2 57.8,1056.0 54.0,1059.8 50.2,1056.0" fill="var(--indigo)"/>
 <text class="row-hi" x="66" y="1060.0">genie+df2</text>
 <rect class="track" x="230" y="1050.5" width="66" height="10" rx="3"/>
-<rect x="230" y="1050.5" width="56" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="346" y="1060.0" text-anchor="end">62.33</text>
+<rect x="230" y="1050.5" width="61" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="346" y="1060.0" text-anchor="end">63.07</text>
 <rect class="track" x="362" y="1050.5" width="66" height="10" rx="3"/>
-<rect x="362" y="1050.5" width="57" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="474" y="1060.0" text-anchor="end">37.65</text>
+<rect x="362" y="1050.5" width="49" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="474" y="1060.0" text-anchor="end">32.25</text>
 <rect class="track" x="490" y="1050.5" width="76" height="10" rx="3"/>
-<rect x="490" y="1050.5" width="52" height="10" rx="3" fill="var(--indigo-soft)"/>
-<rect x="490" y="1050.5" width="14" height="10" rx="2.5" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="666" y="1060.0" text-anchor="end">3949 / 14.6s</text>
+<rect x="490" y="1050.5" width="34" height="10" rx="3" fill="var(--indigo-soft)"/>
+<rect x="490" y="1050.5" width="13" height="10" rx="2.5" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="666" y="1060.0" text-anchor="end">3660 / 9581</text>
 <rect class="track" x="682" y="1050.5" width="72" height="10" rx="3"/>
-<rect x="682" y="1050.5" width="26" height="10" rx="3" fill="var(--indigo-soft)"/>
+<rect x="682" y="1050.5" width="39" height="10" rx="3" fill="var(--indigo-soft)"/>
 <rect x="682" y="1050.5" width="22" height="10" rx="2.5" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="846" y="1060.0" text-anchor="end">16.0 / 18.6</text>
+<text class="val" x="846" y="1060.0" text-anchor="end">15.9 / 28.1</text>
 <rect class="track" x="862" y="1050.5" width="76" height="10" rx="3"/>
-<rect x="862" y="1050.5" width="73" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="986" y="1060.0" text-anchor="end">96.6%</text>
+<rect x="862" y="1050.5" width="74" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="986" y="1060.0" text-anchor="end">96.9%</text>
 <rect class="track" x="1002" y="1050.5" width="104" height="10" rx="3"/>
-<rect x="1002" y="1050.5" width="83" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
-<text class="val" x="1150" y="1060.0" text-anchor="end">16</text>
+<rect x="1002" y="1050.5" width="69" height="10" rx="3" fill="var(--indigo)" opacity="1"/>
+<text class="val" x="1150" y="1060.0" text-anchor="end">14</text>
 <rect x="42" y="1072" width="1116" height="25" rx="4" fill="var(--row-alt)"/>
 <polygon points="54.0,1080.2 57.8,1084.0 54.0,1087.8 50.2,1084.0" fill="var(--indigo)"/>
 <text class="row" x="66" y="1088.0">splash+df2 (genie config)</text>
 <rect class="track" x="230" y="1078.5" width="66" height="10" rx="3"/>
-<rect x="230" y="1078.5" width="55" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="230" y="1078.5" width="59" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="346" y="1088.0" text-anchor="end">61.23</text>
 <rect class="track" x="362" y="1078.5" width="66" height="10" rx="3"/>
-<rect x="362" y="1078.5" width="56" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="362" y="1078.5" width="55" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="474" y="1088.0" text-anchor="end">36.78</text>
 <rect class="track" x="490" y="1078.5" width="76" height="10" rx="3"/>
 <rect x="490" y="1078.5" width="49" height="10" rx="3" fill="var(--slate-soft)"/>
@@ -523,15 +523,15 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <rect x="862" y="1078.5" width="74" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="986" y="1088.0" text-anchor="end">96.9%</text>
 <rect class="track" x="1002" y="1078.5" width="104" height="10" rx="3"/>
-<rect x="1002" y="1078.5" width="94" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="1002" y="1078.5" width="89" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="1150" y="1088.0" text-anchor="end">18</text>
 <polygon points="54.0,1108.2 57.8,1112.0 54.0,1115.8 50.2,1112.0" fill="var(--indigo)"/>
 <text class="row" x="66" y="1116.0">mlx-dspark+df2</text>
 <rect class="track" x="230" y="1106.5" width="66" height="10" rx="3"/>
-<rect x="230" y="1106.5" width="45" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="230" y="1106.5" width="48" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="346" y="1116.0" text-anchor="end">49.49</text>
 <rect class="track" x="362" y="1106.5" width="66" height="10" rx="3"/>
-<rect x="362" y="1106.5" width="37" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="362" y="1106.5" width="36" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="474" y="1116.0" text-anchor="end">24.25</text>
 <rect class="track" x="490" y="1106.5" width="76" height="10" rx="3"/>
 <rect x="490" y="1106.5" width="76" height="10" rx="3" fill="var(--slate-soft)"/>
@@ -545,16 +545,16 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <rect x="862" y="1106.5" width="73" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="986" y="1116.0" text-anchor="end">96.3%</text>
 <rect class="track" x="1002" y="1106.5" width="104" height="10" rx="3"/>
-<rect x="1002" y="1106.5" width="78" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="1002" y="1106.5" width="74" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="1150" y="1116.0" text-anchor="end">15</text>
 <rect x="42" y="1128" width="1116" height="25" rx="4" fill="var(--row-alt)"/>
 <polygon points="54.0,1136.2 57.8,1140.0 54.0,1143.8 50.2,1140.0" fill="var(--indigo)"/>
 <text class="row" x="66" y="1144.0">llama.cpp+df2</text>
 <rect class="track" x="230" y="1134.5" width="66" height="10" rx="3"/>
-<rect x="230" y="1134.5" width="19" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="230" y="1134.5" width="20" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="346" y="1144.0" text-anchor="end">21.20</text>
 <rect class="track" x="362" y="1134.5" width="66" height="10" rx="3"/>
-<rect x="362" y="1134.5" width="22" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="362" y="1134.5" width="21" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="474" y="1144.0" text-anchor="end">14.19</text>
 <rect class="track" x="490" y="1134.5" width="76" height="10" rx="3"/>
 <rect x="490" y="1134.5" width="49" height="10" rx="3" fill="var(--slate-soft)"/>
@@ -568,7 +568,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text"
 <rect x="862" y="1134.5" width="74" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val-hi" x="986" y="1144.0" text-anchor="end">97.7%</text>
 <rect class="track" x="1002" y="1134.5" width="104" height="10" rx="3"/>
-<rect x="1002" y="1134.5" width="62" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
+<rect x="1002" y="1134.5" width="59" height="10" rx="3" fill="var(--slate)" opacity="0.86"/>
 <text class="val" x="1150" y="1144.0" text-anchor="end">12</text>
-<text class="note" x="50" y="1178">Peak RSS: genie 13.6–17.1 GiB · splash 10.6–12.1 GiB vs llama.cpp 45.5 GiB.</text>
+<text class="note" x="50" y="1178">Peak RSS: genie 12.9–13.5 GiB · splash 10.6–12.1 GiB vs llama.cpp 45.5 GiB.</text>
 </svg>
