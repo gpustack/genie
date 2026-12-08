@@ -9,16 +9,19 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use cache::cold::{
-    ColdConfig, ColdError, ColdEvent, ColdRestore, ColdTier, EvictionPolicy, NamespaceDigest,
-    RestorePoint, DEFAULT_QUEUE_BYTES,
+    crc32c, ColdConfig, ColdError, ColdEvent, ColdRestore, ColdTier, EvictionPolicy,
+    NamespaceDigest, RestorePoint, DEFAULT_QUEUE_BYTES,
 };
 use cache::page::{Page, PageRef};
 use cache::Namespace;
@@ -75,7 +78,7 @@ use crate::sampling::{
 use crate::scheduler_policy::{
     plan_contended_prefill_chunk_rows, select_next_prefill_slot, AsyncLookupIndex,
     PrefillCandidate, PrefillLatencyTracker, SpecRunStats, TimeDebtController,
-    DEFAULT_DECODE_GAP_TARGET_MS, DEFAULT_DECODE_SHARE, MIN_CONTENDED_CHUNK_ROWS,
+    DEFAULT_DECODE_SHARE, MIN_CONTENDED_CHUNK_ROWS,
 };
 use crate::speculative::{
     resolve_spec_tree_walk, spec_max_lanes_with_default, DEFAULT_SPEC_MAX_LANES,
@@ -119,10 +122,19 @@ const QWEN4_UMA_HOT_CACHE_DIVISOR: usize = 4;
 /// (`depth = prompt_len`) while still refreshing SSD cold state every 16K tokens.
 const QWEN4_COLD_CONTINUATION_STRIDE: usize = 16 * 1024;
 
+/// Target contended prefill chunk duration (in ms) for Qwen4's 40-layer,
+/// 256-expert sparse MoE. On Apple Silicon UMA, once a chunk reaches `>= 128`
+/// rows virtually all 256 routed experts activate (`~55 ms` fixed weight-read
+/// floor per chunk). Sizing the contended gap target to `500 ms` amortizes the
+/// fixed expert weight read to `>= 80%` Roofline efficiency (`1024–2048` rows
+/// on M5 Max, scaling down proportionally on slower chips) while `TimeDebtController`
+/// pays back `decode_share = 0.5` as uninterrupted speculative decode bursts.
+const QWEN4_CONTENDED_DECODE_GAP_MS: f64 = 500.0;
+
 /// Minimum contended prefill chunk rows for 256-expert sparse MoE so fixed
-/// expert-routing overhead does not fragment cached-turn prefills into slow
-/// small-chunk waves.
-const QWEN4_MIN_CONTENDED_CHUNK_ROWS: usize = 256;
+/// expert-weight reads (`~55 ms`) never trap long-KV prefills in a small-chunk
+/// positive-feedback slowdown spiral.
+const QWEN4_MIN_CONTENDED_CHUNK_ROWS: usize = 512;
 
 /// Fallback host-RAM prefix checkpoint budget retained by [`Qwen4PrefixCache`]
 /// when no explicit budget is configured (`7 GiB` holds both 128K `Bf16`
@@ -513,6 +525,268 @@ fn decode_drafter_snapshot_opt(bytes: &[u8]) -> Result<Option<DrafterContextSnap
     }))
 }
 
+/// Content-addressed SSD store for immutable [`QsaKvChunk`] files so multi-turn
+/// continuations and shared-prefix conversations persist each 1024-token QSA KV
+/// chunk once instead of rewriting multi-gigabyte monolithic checkpoints every turn.
+struct Qwen4ColdChunkStore {
+    dir: PathBuf,
+    quota_bytes: u64,
+    state: Mutex<ColdChunkStoreState>,
+    tmp_seq: AtomicU64,
+}
+
+struct ColdChunkStoreState {
+    used_bytes: u64,
+    access_seq: u64,
+    /// `chunk_id -> (file_bytes, last_access_seq)`
+    entries: HashMap<[u64; 2], (u64, u64)>,
+}
+
+impl Qwen4ColdChunkStore {
+    fn open(dir: PathBuf, quota_bytes: u64) -> Result<Self, String> {
+        fs::create_dir_all(&dir)
+            .map_err(|err| format!("create cold chunk dir {}: {err}", dir.display()))?;
+        let mut entries = HashMap::new();
+        let mut used_bytes = 0u64;
+        let mut access_seq = 0u64;
+        if let Ok(read_dir) = fs::read_dir(&dir) {
+            for entry in read_dir.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if let Some(id) = Self::parse_chunk_filename(name) {
+                    if let Ok(meta) = entry.metadata() {
+                        if meta.is_file() {
+                            let len = meta.len();
+                            access_seq = access_seq.saturating_add(1);
+                            used_bytes = used_bytes.saturating_add(len);
+                            entries.insert(id, (len, access_seq));
+                        }
+                    }
+                } else if name.contains(".tmp.") {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+        Ok(Self {
+            dir,
+            quota_bytes,
+            state: Mutex::new(ColdChunkStoreState {
+                used_bytes,
+                access_seq,
+                entries,
+            }),
+            tmp_seq: AtomicU64::new(1),
+        })
+    }
+
+    fn chunk_filename(id: [u64; 2]) -> String {
+        format!("{:016x}{:016x}.q4c", id[0], id[1])
+    }
+
+    fn parse_chunk_filename(name: &str) -> Option<[u64; 2]> {
+        let hex = name.strip_suffix(".q4c")?;
+        if hex.len() != 32 {
+            return None;
+        }
+        let h0 = u64::from_str_radix(&hex[0..16], 16).ok()?;
+        let h1 = u64::from_str_radix(&hex[16..32], 16).ok()?;
+        Some([h0, h1])
+    }
+
+    fn chunk_path(&self, id: [u64; 2]) -> PathBuf {
+        self.dir.join(Self::chunk_filename(id))
+    }
+
+    fn ensure_persisted(
+        &self,
+        id: [u64; 2],
+        chunk: &QsaKvChunk,
+        protected: &HashSet<[u64; 2]>,
+    ) -> Result<(), String> {
+        let path = self.chunk_path(id);
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let next_seq = guard.access_seq.saturating_add(1);
+            if let Some(entry) = guard.entries.get_mut(&id) {
+                if path.exists() {
+                    entry.1 = next_seq;
+                    guard.access_seq = next_seq;
+                    return Ok(());
+                }
+                let old_bytes = entry.0;
+                guard.entries.remove(&id);
+                guard.used_bytes = guard.used_bytes.saturating_sub(old_bytes);
+            }
+        }
+
+        let body = chunk.to_bytes();
+        let checksum = crc32c(&body);
+        let file_bytes = (4 + body.len()) as u64;
+        if file_bytes > self.quota_bytes {
+            return Err(format!(
+                "single QSA chunk ({file_bytes} bytes) exceeds chunk store quota ({})",
+                self.quota_bytes
+            ));
+        }
+
+        // Evict oldest unprotected chunks if needed to stay strictly inside quota.
+        let victims: Vec<[u64; 2]> = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut to_remove = Vec::new();
+            if guard.used_bytes.saturating_add(file_bytes) > self.quota_bytes {
+                let mut cands: Vec<([u64; 2], u64, u64)> = guard
+                    .entries
+                    .iter()
+                    .filter(|(cid, _)| !protected.contains(*cid))
+                    .map(|(&cid, &(sz, seq))| (cid, sz, seq))
+                    .collect();
+                cands.sort_unstable_by_key(|&(_, _, seq)| seq);
+                for (cid, sz, _) in cands {
+                    if guard.used_bytes.saturating_add(file_bytes) <= self.quota_bytes {
+                        break;
+                    }
+                    guard.entries.remove(&cid);
+                    guard.used_bytes = guard.used_bytes.saturating_sub(sz);
+                    to_remove.push(cid);
+                }
+                if guard.used_bytes.saturating_add(file_bytes) > self.quota_bytes {
+                    return Err("cold chunk store quota exhausted by protected chunks".to_string());
+                }
+            }
+            to_remove
+        };
+        for cid in victims {
+            let _ = fs::remove_file(self.chunk_path(cid));
+        }
+
+        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = self.dir.join(format!(
+            "{:016x}{:016x}.q4c.tmp.{}.{seq}",
+            id[0],
+            id[1],
+            std::process::id()
+        ));
+        let write_res = (|| -> Result<(), String> {
+            let mut f = File::create(&tmp_path)
+                .map_err(|err| format!("create temp chunk {}: {err}", tmp_path.display()))?;
+            metal::io::configure_cold_file_nocache(&f);
+            f.write_all(&checksum.to_le_bytes())
+                .map_err(|err| format!("write chunk crc: {err}"))?;
+            f.write_all(&body)
+                .map_err(|err| format!("write chunk body: {err}"))?;
+            f.sync_data()
+                .map_err(|err| format!("sync chunk {}: {err}", tmp_path.display()))?;
+            drop(f);
+            fs::rename(&tmp_path, &path)
+                .map_err(|err| format!("publish chunk {}: {err}", path.display()))?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.access_seq = guard.access_seq.saturating_add(1);
+        let access_seq = guard.access_seq;
+        if let Some((old_sz, _)) = guard.entries.insert(id, (file_bytes, access_seq)) {
+            guard.used_bytes = guard.used_bytes.saturating_sub(old_sz);
+        }
+        guard.used_bytes = guard.used_bytes.saturating_add(file_bytes);
+        Ok(())
+    }
+
+    fn load_chunk(&self, id: [u64; 2]) -> Result<Arc<QsaKvChunk>, String> {
+        let path = self.chunk_path(id);
+        let data = match fs::read(&path) {
+            Ok(d) => d,
+            Err(err) => {
+                let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some((old_sz, _)) = guard.entries.remove(&id) {
+                    guard.used_bytes = guard.used_bytes.saturating_sub(old_sz);
+                }
+                return Err(format!(
+                    "missing cold chunk {:016x}{:016x}: {err}",
+                    id[0], id[1]
+                ));
+            }
+        };
+        if data.len() < 4 {
+            self.invalidate_chunk(id);
+            return Err("truncated cold chunk file".to_string());
+        }
+        let expected_crc = u32::from_le_bytes(data[0..4].try_into().unwrap());
+        let actual_crc = crc32c(&data[4..]);
+        if actual_crc != expected_crc {
+            self.invalidate_chunk(id);
+            return Err(format!(
+                "corrupt cold chunk {:016x}{:016x}: crc mismatch",
+                id[0], id[1]
+            ));
+        }
+        let chunk = match QsaKvChunk::from_bytes(&data[4..]) {
+            Ok(c) => c,
+            Err(err) => {
+                self.invalidate_chunk(id);
+                return Err(format!("invalid cold chunk payload: {err}"));
+            }
+        };
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.access_seq = guard.access_seq.saturating_add(1);
+        let access_seq = guard.access_seq;
+        if let Some(entry) = guard.entries.get_mut(&id) {
+            entry.1 = access_seq;
+        } else {
+            let len = data.len() as u64;
+            guard.entries.insert(id, (len, access_seq));
+            guard.used_bytes = guard.used_bytes.saturating_add(len);
+        }
+        Ok(Arc::new(chunk))
+    }
+
+    /// Refresh LRU recency in memory (zero disk I/O) for chunks hit in hot RAM
+    /// so active conversations' persisted cold chunks are never evicted ahead of
+    /// truly dormant conversations.
+    fn touch_chunks(&self, chunk_ids: impl IntoIterator<Item = [u64; 2]>) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut seq = guard.access_seq;
+        for id in chunk_ids {
+            if let Some(entry) = guard.entries.get_mut(&id) {
+                seq = seq.saturating_add(1);
+                entry.1 = seq;
+            }
+        }
+        guard.access_seq = seq;
+    }
+
+    fn invalidate_chunk(&self, id: [u64; 2]) {
+        let _ = fs::remove_file(self.chunk_path(id));
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((old_sz, _)) = guard.entries.remove(&id) {
+            guard.used_bytes = guard.used_bytes.saturating_sub(old_sz);
+        }
+    }
+
+    #[cfg(test)]
+    fn used_bytes(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .used_bytes
+    }
+
+    #[cfg(test)]
+    fn chunk_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entries
+            .len()
+    }
+}
+
 trait Qwen4CheckpointCodec: Sized + Send + Sync + 'static {
     fn byte_len(&self) -> usize;
     fn non_shared_byte_len(&self) -> usize {
@@ -521,15 +795,36 @@ trait Qwen4CheckpointCodec: Sized + Send + Sync + 'static {
     fn shared_chunks(&self) -> Vec<([u64; 2], usize)> {
         Vec::new()
     }
+    fn collect_hot_chunks(&self, _out: &mut HashMap<[u64; 2], Arc<QsaKvChunk>>) {}
+    fn supports_external_chunks() -> bool {
+        false
+    }
     fn seq_len(&self) -> usize;
     fn cold_encoded_byte_len(&self) -> usize {
         self.byte_len()
     }
+    fn cold_manifest_byte_len(&self) -> usize {
+        self.cold_encoded_byte_len()
+    }
     fn to_cold_bytes(&self) -> Vec<u8>;
-    fn write_cold_pages(&self, page_count: usize) -> Vec<PageRef> {
-        chunk_checkpoint_into_pages(self.to_cold_bytes(), page_count)
+    fn write_cold_pages(
+        &self,
+        page_count: usize,
+        _chunk_store: Option<&Qwen4ColdChunkStore>,
+    ) -> Result<Vec<PageRef>, String> {
+        Ok(chunk_checkpoint_into_pages(
+            self.to_cold_bytes(),
+            page_count,
+        ))
     }
     fn from_cold_bytes(bytes: &[u8]) -> Result<Self, String>;
+    fn from_cold_bytes_with_chunks(
+        bytes: &[u8],
+        _chunk_store: Option<&Qwen4ColdChunkStore>,
+        _hot_chunks: &HashMap<[u64; 2], Arc<QsaKvChunk>>,
+    ) -> Result<Self, String> {
+        Self::from_cold_bytes(bytes)
+    }
 }
 
 impl Qwen4CheckpointCodec for Qwen4SessionSnapshot {
@@ -586,6 +881,34 @@ impl Qwen4CachedCheckpoint {
         encode_drafter_snapshot_opt(&self.drafter, &mut draft_buf);
         (gdn_buf, draft_buf)
     }
+
+    fn gdn_and_drafter_encoded_lens(&self) -> (usize, usize) {
+        let gdn_len = match &self.int8_gdn {
+            None => 1usize,
+            Some(entries) => {
+                let mut n = 5usize;
+                for e in entries {
+                    n += 8 + e.conv_state.len() * 4 + 1;
+                    n += match &e.recurrent {
+                        StoredGdnRecurrent::Fp32(vals) => 4 + vals.len() * 4,
+                        StoredGdnRecurrent::Int8B32 { encoded, .. } => 8 + encoded.len(),
+                    };
+                }
+                n
+            }
+        };
+        let draft_len = match &self.drafter {
+            None => 1usize,
+            Some(d) => {
+                let mut n = 1 + 8 + 8 + 4;
+                for (k, v) in d.keys.iter().zip(d.values.iter()) {
+                    n += 4 + k.len() + 4 + v.len();
+                }
+                n
+            }
+        };
+        (gdn_len, draft_len)
+    }
 }
 
 impl Qwen4CheckpointCodec for Qwen4CachedCheckpoint {
@@ -635,36 +958,29 @@ impl Qwen4CheckpointCodec for Qwen4CachedCheckpoint {
             .collect()
     }
 
+    fn collect_hot_chunks(&self, out: &mut HashMap<[u64; 2], Arc<QsaKvChunk>>) {
+        for (id, chunk) in &self.base.full_chunks {
+            out.entry(*id).or_insert_with(|| Arc::clone(chunk));
+        }
+    }
+
+    fn supports_external_chunks() -> bool {
+        true
+    }
+
     fn seq_len(&self) -> usize {
         self.base.seq_len
     }
 
     fn cold_encoded_byte_len(&self) -> usize {
         let base_len = self.base.encoded_byte_len();
-        let gdn_len = match &self.int8_gdn {
-            None => 1usize,
-            Some(entries) => {
-                let mut n = 5usize;
-                for e in entries {
-                    n += 8 + e.conv_state.len() * 4 + 1;
-                    n += match &e.recurrent {
-                        StoredGdnRecurrent::Fp32(vals) => 4 + vals.len() * 4,
-                        StoredGdnRecurrent::Int8B32 { encoded, .. } => 8 + encoded.len(),
-                    };
-                }
-                n
-            }
-        };
-        let draft_len = match &self.drafter {
-            None => 1usize,
-            Some(d) => {
-                let mut n = 1 + 8 + 4 + 4;
-                for (k, v) in d.keys.iter().zip(d.values.iter()) {
-                    n += 4 + k.len() + 4 + v.len();
-                }
-                n
-            }
-        };
+        let (gdn_len, draft_len) = self.gdn_and_drafter_encoded_lens();
+        32 + base_len + gdn_len + draft_len
+    }
+
+    fn cold_manifest_byte_len(&self) -> usize {
+        let base_len = self.base.manifest_encoded_byte_len();
+        let (gdn_len, draft_len) = self.gdn_and_drafter_encoded_lens();
         32 + base_len + gdn_len + draft_len
     }
 
@@ -684,8 +1000,30 @@ impl Qwen4CheckpointCodec for Qwen4CachedCheckpoint {
         out
     }
 
-    fn write_cold_pages(&self, page_count: usize) -> Vec<PageRef> {
-        let base_len = self.base.encoded_byte_len();
+    fn write_cold_pages(
+        &self,
+        page_count: usize,
+        chunk_store: Option<&Qwen4ColdChunkStore>,
+    ) -> Result<Vec<PageRef>, String> {
+        let use_external = if let Some(store) = chunk_store {
+            if !self.base.full_chunks.is_empty() {
+                let protected: HashSet<[u64; 2]> =
+                    self.base.full_chunks.iter().map(|(id, _)| *id).collect();
+                for (id, chunk) in &self.base.full_chunks {
+                    store.ensure_persisted(*id, chunk, &protected)?;
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let base_len = if use_external {
+            self.base.manifest_encoded_byte_len()
+        } else {
+            self.base.encoded_byte_len()
+        };
         let (gdn_buf, draft_buf) = self.encode_gdn_and_drafter_sections();
         let total_len = 32 + base_len + gdn_buf.len() + draft_buf.len();
         let mut writer = PagedByteWriter::new(total_len, page_count);
@@ -694,13 +1032,26 @@ impl Qwen4CheckpointCodec for Qwen4CachedCheckpoint {
         writer.write(&(base_len as u64).to_le_bytes());
         writer.write(&(gdn_buf.len() as u64).to_le_bytes());
         writer.write(&(draft_buf.len() as u64).to_le_bytes());
-        self.base.write_to(&mut |slice| writer.write(slice));
+        if use_external {
+            self.base
+                .write_manifest_to(&mut |slice| writer.write(slice));
+        } else {
+            self.base.write_to(&mut |slice| writer.write(slice));
+        }
         writer.write(&gdn_buf);
         writer.write(&draft_buf);
-        writer.finish()
+        Ok(writer.finish())
     }
 
     fn from_cold_bytes(bytes: &[u8]) -> Result<Self, String> {
+        Self::from_cold_bytes_with_chunks(bytes, None, &HashMap::new())
+    }
+
+    fn from_cold_bytes_with_chunks(
+        bytes: &[u8],
+        chunk_store: Option<&Qwen4ColdChunkStore>,
+        hot_chunks: &HashMap<[u64; 2], Arc<QsaKvChunk>>,
+    ) -> Result<Self, String> {
         if bytes.len() < 32 {
             return Err("truncated Qwen4CachedCheckpoint header".to_string());
         }
@@ -729,8 +1080,20 @@ impl Qwen4CheckpointCodec for Qwen4CachedCheckpoint {
         if end_draft != bytes.len() {
             return Err("Qwen4CachedCheckpoint payload length mismatch".to_string());
         }
-        let base =
-            Qwen4ChunkedSnapshot::from_bytes(&bytes[32..end_base]).map_err(|e| e.to_string())?;
+        let base = Qwen4ChunkedSnapshot::from_manifest_bytes(&bytes[32..end_base], |id| {
+            if let Some(hot) = hot_chunks.get(&id) {
+                return Ok(Arc::clone(hot));
+            }
+            let store = chunk_store.ok_or_else(|| {
+                Qwen4ModelError::InvalidSnapshot(
+                    "chunk-referenced manifest requires cold chunk store".to_owned(),
+                )
+            })?;
+            store
+                .load_chunk(id)
+                .map_err(Qwen4ModelError::InvalidSnapshot)
+        })
+        .map_err(|e| e.to_string())?;
         let gdn_slice = &bytes[end_base..end_gdn];
         let Some(&gtag) = gdn_slice.first() else {
             return Err("missing GDN section tag".to_string());
@@ -868,6 +1231,7 @@ struct ColdEncodeJob<C> {
     prefix_tokens: Vec<u32>,
     fingerprint: ColdCheckpointFingerprint,
     page_count: usize,
+    hot_resident: bool,
     checkpoint: Arc<C>,
 }
 
@@ -875,16 +1239,21 @@ struct ColdEncodedPayload {
     record_ns: Namespace,
     prefix_tokens: Vec<u32>,
     fingerprint: ColdCheckpointFingerprint,
-    pages: Vec<PageRef>,
+    hot_resident: bool,
+    pages: Option<Vec<PageRef>>,
 }
 
 struct Qwen4ColdState<C> {
     tier: ColdTier,
+    chunk_store: Option<Arc<Qwen4ColdChunkStore>>,
     outstanding_adopt: Option<OutstandingColdAdopt>,
     ready_restore: Option<ColdRestore>,
     in_flight_writes: HashMap<u64, ColdCheckpointFingerprint>,
     queued_encode: HashSet<ColdCheckpointFingerprint>,
     persisted: HashSet<ColdCheckpointFingerprint>,
+    /// Latest coalesced checkpoint awaiting an idle encode/write slot so final
+    /// deeper checkpoints and hot-eviction spills are never dropped silently.
+    pending_encode: Option<ColdEncodeJob<C>>,
     encode_tx: Option<SyncSender<ColdEncodeJob<C>>>,
     encoded_rx: Receiver<ColdEncodedPayload>,
     encode_worker: Option<JoinHandle<()>>,
@@ -995,6 +1364,8 @@ struct CachedQwen4PrefixEntry<C = Qwen4SessionSnapshot> {
     last_used_at: Instant,
 }
 
+type EvictedQwen4PrefixEntry<C> = (Vec<u32>, Arc<C>);
+
 /// Bounded LRU host-RAM chunk-shared prefix cache with TTL expiry,
 /// reverse-attached checkpoint preservation, non-destructive oversized-entry
 /// hot-budget guard, macOS VM memory-pressure shedding, and async SSD
@@ -1091,10 +1462,13 @@ impl<C> Qwen4PrefixCache<C> {
                 .or_insert(entry.tokens.len());
         }
         for payload in ready_payloads {
+            let Some(pages) = payload.pages else {
+                continue;
+            };
             let demand = RestorePoint::disk_demand_of(
                 &payload.record_ns,
                 payload.prefix_tokens.len(),
-                &payload.pages,
+                &pages,
                 None,
             );
             let submit_res = (|| -> Result<(), ColdError> {
@@ -1104,13 +1478,13 @@ impl<C> Qwen4PrefixCache<C> {
                     EvictionPolicy {
                         prefer_namespace: Some(&payload.record_ns),
                         hot_depths: Some(&hot_depths),
-                        allow_cold_only_eviction: true,
+                        allow_cold_only_eviction: !payload.hot_resident,
                     },
                 )?;
                 let point = RestorePoint::new(
                     &payload.record_ns,
                     &payload.prefix_tokens,
-                    &payload.pages,
+                    &pages,
                     None,
                     self.page_size,
                     self.page_size,
@@ -1127,15 +1501,50 @@ impl<C> Qwen4PrefixCache<C> {
         }
     }
 
+    fn dispatch_pending_cold_encode(&mut self) {
+        let Some(state) = self.cold.as_mut() else {
+            return;
+        };
+        if !state.queued_encode.is_empty() || !state.in_flight_writes.is_empty() {
+            return;
+        }
+        let Some(job) = state.pending_encode.take() else {
+            return;
+        };
+        let Some(tx) = &state.encode_tx else {
+            return;
+        };
+        let fp = job.fingerprint;
+        match tx.try_send(job) {
+            Ok(()) => {
+                state.queued_encode.insert(fp);
+            }
+            Err(TrySendError::Full(returned)) => {
+                state.pending_encode = Some(returned);
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                state.encode_tx = None;
+            }
+        }
+    }
+
     fn poll_cold(&mut self, now_ms: u64) {
         self.submit_encoded_cold_payloads(now_ms);
         self.drain_cold_events(now_ms);
+        self.dispatch_pending_cold_encode();
     }
 
     fn shutdown_cold(&mut self) {
-        // Close background cold encoder channel and wait for any in-flight encode
-        // so restart/persistence tests observe all queued checkpoints cleanly.
+        // Flush any coalesced pending encode, close the channel, and wait for
+        // the encoder worker so restart/persistence tests observe all queued
+        // checkpoints cleanly.
         if let Some(state) = self.cold.as_mut() {
+            if let (Some(tx), Some(job)) = (&state.encode_tx, state.pending_encode.take()) {
+                let fp = job.fingerprint;
+                if tx.send(job).is_ok() {
+                    state.queued_encode.insert(fp);
+                }
+            }
             state.encode_tx.take();
             if let Some(handle) = state.encode_worker.take() {
                 let _ = handle.join();
@@ -1253,11 +1662,36 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
                 let disk_quota = cfg
                     .cold_disk_quota
                     .unwrap_or(PrefixCacheConfig::DEFAULT_COLD_DISK_QUOTA);
-                let queue_bytes = disk_quota.clamp(DEFAULT_QUEUE_BYTES, MAX_QWEN4_COLD_QUEUE_BYTES);
+                // Compact Q4CK v2 manifests hold only GDN + drafter + chunk IDs
+                // (~65 MiB in bf16, ~20 MiB in int8) while deduplicated QsaKvChunks
+                // carry ~90% of cold SSD bytes. Reserve 1/8 (capped at 1 GiB) for
+                // manifests (~15+ 120K bf16 checkpoints) and give the remaining 7/8
+                // to the deduplicated chunk pool.
+                let (manifest_quota, chunk_store) = if C::supports_external_chunks()
+                    && disk_quota >= 2 * 1024 * 1024
+                {
+                    let mq = (disk_quota / 8)
+                        .clamp(1024 * 1024, 1024 * 1024 * 1024)
+                        .min(disk_quota);
+                    let cq = disk_quota.saturating_sub(mq);
+                    match Qwen4ColdChunkStore::open(scoped_root.join("chunks"), cq) {
+                        Ok(store) => (mq, Some(Arc::new(store))),
+                        Err(err) => {
+                            eprintln!(
+                                "genie: warning: cold chunk store unavailable ({err}); falling back to inline manifests"
+                            );
+                            (disk_quota, None)
+                        }
+                    }
+                } else {
+                    (disk_quota, None)
+                };
+                let queue_bytes =
+                    manifest_quota.clamp(DEFAULT_QUEUE_BYTES, MAX_QWEN4_COLD_QUEUE_BYTES);
                 let cold_cfg = ColdConfig::builder()
                     .persistent_restore()
                     .root(scoped_root)
-                    .disk_quota(disk_quota)
+                    .disk_quota(manifest_quota)
                     .queue_bytes(queue_bytes)
                     .page_size(page_size)
                     .grid(page_size)
@@ -1269,16 +1703,27 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
                 let (encode_tx, encode_rx) =
                     mpsc::sync_channel::<ColdEncodeJob<C>>(COLD_ENCODE_CHANNEL_CAP);
                 let (encoded_tx, encoded_rx) = mpsc::channel::<ColdEncodedPayload>();
+                let worker_store = chunk_store.clone();
                 let encode_worker = std::thread::Builder::new()
                     .name("genie-q4-cold-enc".to_string())
                     .spawn(move || {
                         while let Ok(job) = encode_rx.recv() {
-                            let pages = job.checkpoint.write_cold_pages(job.page_count);
+                            let pages = match job
+                                .checkpoint
+                                .write_cold_pages(job.page_count, worker_store.as_deref())
+                            {
+                                Ok(p) => Some(p),
+                                Err(err) => {
+                                    eprintln!("genie: warning: cold chunk encode skipped: {err}");
+                                    None
+                                }
+                            };
                             if encoded_tx
                                 .send(ColdEncodedPayload {
                                     record_ns: job.record_ns,
                                     prefix_tokens: job.prefix_tokens,
                                     fingerprint: job.fingerprint,
+                                    hot_resident: job.hot_resident,
                                     pages,
                                 })
                                 .is_err()
@@ -1290,11 +1735,13 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
                     .ok();
                 Some(Qwen4ColdState {
                     tier,
+                    chunk_store,
                     outstanding_adopt: None,
                     ready_restore: None,
                     in_flight_writes: HashMap::new(),
                     queued_encode: HashSet::new(),
                     persisted: HashSet::new(),
+                    pending_encode: None,
                     encode_tx: encode_worker.as_ref().map(|_| encode_tx),
                     encoded_rx,
                     encode_worker,
@@ -1353,7 +1800,19 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
         for page in ready.pages() {
             raw.extend_from_slice(page.as_bytes());
         }
-        let decoded = match C::from_cold_bytes(&raw) {
+        let mut hot_chunks: HashMap<[u64; 2], Arc<QsaKvChunk>> = HashMap::new();
+        for entry in &self.entries {
+            entry.checkpoint.collect_hot_chunks(&mut hot_chunks);
+        }
+        let chunk_store = self
+            .cold
+            .as_ref()
+            .and_then(|state| state.chunk_store.clone());
+        let decoded = match C::from_cold_bytes_with_chunks(
+            &raw,
+            chunk_store.as_deref(),
+            &hot_chunks,
+        ) {
             Ok(ckpt) => ckpt,
             Err(err) => {
                 eprintln!(
@@ -1370,7 +1829,11 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
             return None;
         }
         let ckpt_arc = Arc::new(decoded);
-        let _ = self.insert_hot_only(ready.tokens().to_vec(), Arc::clone(&ckpt_arc), now);
+        let (_, evicted) =
+            self.insert_hot_only(ready.tokens().to_vec(), Arc::clone(&ckpt_arc), now);
+        for (evicted_tokens, evicted_ckpt) in evicted {
+            self.persist_to_cold_async(&evicted_tokens, &evicted_ckpt, false);
+        }
         Some((matched_depth, ckpt_arc))
     }
 
@@ -1549,6 +2012,9 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
         let mut hit = self.entries.remove(idx)?;
         hit.last_used_at = now;
         let ckpt = Arc::clone(&hit.checkpoint);
+        if let Some(store) = self.cold.as_ref().and_then(|s| s.chunk_store.as_ref()) {
+            store.touch_chunks(ckpt.shared_chunks().into_iter().map(|(id, _)| id));
+        }
         self.entries.push_back(hit);
         Some((best_len, ckpt))
     }
@@ -1599,15 +2065,15 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
         prefix_tokens: Vec<u32>,
         checkpoint: Arc<C>,
         now: Instant,
-    ) -> bool {
+    ) -> (bool, Vec<EvictedQwen4PrefixEntry<C>>) {
         let total_bytes = checkpoint.byte_len();
         if prefix_tokens.is_empty() || total_bytes == 0 {
-            return false;
+            return (false, Vec::new());
         }
         self.purge_expired(now);
         let inc_bytes = self.incremental_bytes_for(&checkpoint);
         if inc_bytes > self.hot_budget_bytes || inc_bytes > self.session_admission_bytes {
-            return false;
+            return (false, Vec::new());
         }
         let ns = self.namespace_hash;
 
@@ -1629,6 +2095,7 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
 
         // Reclaim LRU headroom from unrelated entries only; protect any entry
         // that strictly extends `prefix_tokens` (reverse-attached continuation).
+        let mut evicted_entries = Vec::new();
         let mut cursor = 0usize;
         while self
             .live_bytes
@@ -1648,6 +2115,7 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
             }
             if let Some(evicted) = self.entries.remove(cursor) {
                 self.account_remove(&evicted.checkpoint);
+                evicted_entries.push((evicted.tokens, evicted.checkpoint));
             }
         }
 
@@ -1658,7 +2126,7 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
             .saturating_add(self.incremental_bytes_for(&checkpoint))
             > self.hot_budget_bytes
         {
-            return false;
+            return (false, evicted_entries);
         }
 
         self.account_insert(&checkpoint);
@@ -1668,10 +2136,15 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
             checkpoint,
             last_used_at: now,
         });
-        true
+        (true, evicted_entries)
     }
 
-    fn persist_to_cold_async(&mut self, prefix_tokens: &[u32], checkpoint: &Arc<C>) {
+    fn persist_to_cold_async(
+        &mut self,
+        prefix_tokens: &[u32],
+        checkpoint: &Arc<C>,
+        hot_resident: bool,
+    ) {
         if self.cold.is_none() {
             return;
         }
@@ -1691,13 +2164,19 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
         );
         let fingerprint = ColdCheckpointFingerprint::of(&record_ns, prefix_tokens);
         if let Some(state) = self.cold.as_mut() {
-            // Bound transient cold serialization RSS to at most one in-flight
-            // write at a time, and skip checkpoints that exceed the cold queue
-            // cap before allocating pages.
-            if checkpoint.cold_encoded_byte_len() as u64 > state.tier.config().queue_bytes() {
+            // Check manifest byte length against ColdTier's queue cap (compact
+            // chunk-ref manifest when chunk store is active, full payload otherwise).
+            let manifest_bytes = if state.chunk_store.is_some() {
+                checkpoint.cold_manifest_byte_len()
+            } else {
+                checkpoint.cold_encoded_byte_len()
+            };
+            if manifest_bytes as u64 > state.tier.config().queue_bytes() {
                 return;
             }
-            if !state.queued_encode.is_empty() || !state.in_flight_writes.is_empty() {
+            if state.queued_encode.contains(&fingerprint)
+                || state.in_flight_writes.values().any(|fp| *fp == fingerprint)
+            {
                 return;
             }
             if state.persisted.contains(&fingerprint) {
@@ -1706,30 +2185,37 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
                 }
                 state.persisted.remove(&fingerprint);
             }
-            if prefix_tokens
-                .len()
-                .checked_add(1)
-                .is_some_and(|min_depth| state.tier.has_record_at_or_deeper(&record_ns, min_depth))
-            {
+            let page_count = prefix_tokens.len() / self.page_size;
+            let job = ColdEncodeJob {
+                record_ns: record_ns.clone(),
+                prefix_tokens: prefix_tokens.to_vec(),
+                fingerprint,
+                page_count,
+                hot_resident,
+                checkpoint: Arc::clone(checkpoint),
+            };
+            if !state.queued_encode.is_empty() || !state.in_flight_writes.is_empty() {
+                // Coalesce into the single pending slot so final deeper checkpoints
+                // and hot-eviction spills are never silently dropped while an earlier
+                // write is still in flight. Never let a hot-resident write overwrite
+                // a pending hot-eviction spill.
+                let replace = match &state.pending_encode {
+                    None => true,
+                    Some(existing) => !hot_resident || existing.hot_resident,
+                };
+                if replace {
+                    state.pending_encode = Some(job);
+                }
                 return;
             }
-            let page_count = prefix_tokens.len() / self.page_size;
             if let Some(tx) = &state.encode_tx {
-                let job = ColdEncodeJob {
-                    record_ns: record_ns.clone(),
-                    prefix_tokens: prefix_tokens.to_vec(),
-                    fingerprint,
-                    page_count,
-                    checkpoint: Arc::clone(checkpoint),
-                };
                 match tx.try_send(job) {
                     Ok(()) => {
                         state.queued_encode.insert(fingerprint);
                         return;
                     }
-                    Err(TrySendError::Full(_)) => {
-                        // Background encoder is saturated; hot RAM already holds
-                        // this checkpoint and a subsequent deeper turn will persist.
+                    Err(TrySendError::Full(returned)) => {
+                        state.pending_encode = Some(returned);
                         return;
                     }
                     Err(TrySendError::Disconnected(_)) => {
@@ -1740,7 +2226,13 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
         }
         // Fallback if background worker thread failed to spawn: synchronous encode.
         let page_count = prefix_tokens.len() / self.page_size;
-        let pages = checkpoint.write_cold_pages(page_count);
+        let chunk_store = self
+            .cold
+            .as_ref()
+            .and_then(|state| state.chunk_store.clone());
+        let Ok(pages) = checkpoint.write_cold_pages(page_count, chunk_store.as_deref()) else {
+            return;
+        };
         let demand = RestorePoint::disk_demand_of(&record_ns, prefix_tokens.len(), &pages, None);
 
         let mut hot_depths: HashMap<NamespaceDigest, usize> = HashMap::new();
@@ -1767,7 +2259,7 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
                 EvictionPolicy {
                     prefer_namespace: Some(&record_ns),
                     hot_depths: Some(&hot_depths),
-                    allow_cold_only_eviction: true,
+                    allow_cold_only_eviction: !hot_resident,
                 },
             )?;
             let point = RestorePoint::new(
@@ -1794,10 +2286,16 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
 
     fn insert(&mut self, prefix_tokens: Vec<u32>, checkpoint: Arc<C>) -> bool {
         let now = Instant::now();
-        let inserted = self.insert_hot_only(prefix_tokens.clone(), Arc::clone(&checkpoint), now);
+        let (inserted, evicted) =
+            self.insert_hot_only(prefix_tokens.clone(), Arc::clone(&checkpoint), now);
+        // Spill any evicted page-aligned entries to cold SSD before persisting
+        // the newly inserted hot entry so dormant conversations survive hot eviction.
+        for (evicted_tokens, evicted_ckpt) in evicted {
+            self.persist_to_cold_async(&evicted_tokens, &evicted_ckpt, false);
+        }
         // Even if hot RAM declined due to a deeper continuation or tight RAM cap,
         // still allow eligible page-aligned checkpoints to persist to cold SSD.
-        self.persist_to_cold_async(&prefix_tokens, &checkpoint);
+        self.persist_to_cold_async(&prefix_tokens, &checkpoint, inserted);
         inserted
     }
 
@@ -2456,19 +2954,176 @@ fn expand_visual_placeholders(
     })
 }
 
+/// Bounded LRU cache of rendered prompt strings + tokenizations split at
+/// `<|im_end|>` special-token boundaries so multi-turn continuations reuse the
+/// immutable prefix token slice in O(prefix_bytes) memcpy and only run BPE
+/// tokenization on the newly appended turn suffix.
+struct CachedQwen4RenderedTokens {
+    rendered: String,
+    tokens: Vec<u32>,
+    im_end_boundaries: Vec<(usize, usize)>,
+}
+
+struct Qwen4RenderedPromptTokenCache {
+    entries: VecDeque<CachedQwen4RenderedTokens>,
+    capacity: usize,
+}
+
+fn common_byte_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    let min_len = a.len().min(b.len());
+    let words = min_len / 8;
+    let mut i = 0usize;
+    while i < words * 8 {
+        if a[i..i + 8] != b[i..i + 8] {
+            break;
+        }
+        i += 8;
+    }
+    while i < min_len && a[i] == b[i] {
+        i += 1;
+    }
+    i
+}
+
+fn collect_im_end_boundaries(
+    rendered: &str,
+    tokens: &[u32],
+    im_end_id: Option<u32>,
+) -> Option<Vec<(usize, usize)>> {
+    let end_id = im_end_id?;
+    let byte_ends: Vec<usize> = rendered
+        .match_indices(TOK_IM_END)
+        .map(|(pos, _)| pos + TOK_IM_END.len())
+        .collect();
+    let tok_ends: Vec<usize> = tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &tok)| (tok == end_id).then_some(idx + 1))
+        .collect();
+    if byte_ends.len() != tok_ends.len() {
+        return None;
+    }
+    Some(byte_ends.into_iter().zip(tok_ends).collect())
+}
+
+impl Qwen4RenderedPromptTokenCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: VecDeque::with_capacity(capacity),
+            capacity,
+        }
+    }
+
+    fn insert_front(&mut self, item: CachedQwen4RenderedTokens) {
+        if self.capacity == 0 || item.tokens.is_empty() {
+            return;
+        }
+        if self.entries.len() >= self.capacity {
+            self.entries.pop_back();
+        }
+        self.entries.push_front(item);
+    }
+
+    fn encode_rendered(
+        &mut self,
+        tokenizer: &Qwen4Tokenizer,
+        im_end_id: Option<u32>,
+        rendered: &str,
+    ) -> Result<Vec<u32>, GenerationError> {
+        let mut exact_hit: Option<usize> = None;
+        let mut best_prefix: Option<(usize, usize, usize)> = None;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let common_bytes =
+                common_byte_prefix_len(entry.rendered.as_bytes(), rendered.as_bytes());
+            if common_bytes == rendered.len() && entry.rendered.len() == rendered.len() {
+                exact_hit = Some(idx);
+                break;
+            }
+            let pos = entry
+                .im_end_boundaries
+                .partition_point(|&(b, _)| b <= common_bytes);
+            if pos > 0 {
+                let (byte_end, tok_end) = entry.im_end_boundaries[pos - 1];
+                if byte_end > 0 && best_prefix.is_none_or(|(_, best_b, _)| byte_end > best_b) {
+                    best_prefix = Some((idx, byte_end, tok_end));
+                }
+            }
+        }
+
+        if let Some(idx) = exact_hit {
+            if idx > 0 {
+                if let Some(hit) = self.entries.remove(idx) {
+                    self.entries.push_front(hit);
+                }
+            }
+            return Ok(self.entries[0].tokens.clone());
+        }
+
+        if let Some((idx, byte_end, tok_end)) = best_prefix {
+            let suffix_str = &rendered[byte_end..];
+            let suffix_tokens = if suffix_str.is_empty() {
+                Vec::new()
+            } else {
+                tokenizer
+                    .encode(suffix_str)
+                    .map_err(|err| invalid(format!("cannot tokenize rendered suffix: {err}")))?
+            };
+            if let Some(rel_bounds) =
+                collect_im_end_boundaries(suffix_str, &suffix_tokens, im_end_id)
+            {
+                let mut tokens = Vec::with_capacity(tok_end + suffix_tokens.len());
+                tokens.extend_from_slice(&self.entries[idx].tokens[..tok_end]);
+                tokens.extend_from_slice(&suffix_tokens);
+                let keep_count = self.entries[idx]
+                    .im_end_boundaries
+                    .partition_point(|&(b, _)| b <= byte_end);
+                let mut boundaries = Vec::with_capacity(keep_count + rel_bounds.len());
+                boundaries.extend_from_slice(&self.entries[idx].im_end_boundaries[..keep_count]);
+                for (rb, rt) in rel_bounds {
+                    boundaries.push((byte_end + rb, tok_end + rt));
+                }
+                self.insert_front(CachedQwen4RenderedTokens {
+                    rendered: rendered.to_owned(),
+                    tokens: tokens.clone(),
+                    im_end_boundaries: boundaries,
+                });
+                return Ok(tokens);
+            }
+        }
+
+        let tokens = tokenizer
+            .encode(rendered)
+            .map_err(|err| invalid(format!("cannot tokenize rendered prompt: {err}")))?;
+        let im_end_boundaries =
+            collect_im_end_boundaries(rendered, &tokens, im_end_id).unwrap_or_default();
+        self.insert_front(CachedQwen4RenderedTokens {
+            rendered: rendered.to_owned(),
+            tokens: tokens.clone(),
+            im_end_boundaries,
+        });
+        Ok(tokens)
+    }
+}
+
 fn render_qwen4_prompt(
     tokenizer: &Qwen4Tokenizer,
     template: &Qwen4ChatTemplate,
     model: Option<&Qwen4Model>,
     config: &Qwen4Config,
     request: &GenerationRequest,
+    token_cache: Option<&Mutex<Qwen4RenderedPromptTokenCache>>,
 ) -> Result<RenderedQwen4Prompt, GenerationError> {
     let effort = resolve_qwen4_reasoning_effort(request)?;
 
     if let Some(raw_prompt) = &request.prompt {
-        let tokens = tokenizer
-            .encode(raw_prompt)
-            .map_err(|err| invalid(format!("cannot tokenize prompt: {err}")))?;
+        let tokens = if let Some(cache_mtx) = token_cache {
+            let mut cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
+            cache.encode_rendered(tokenizer, tokenizer.id_of(TOK_IM_END), raw_prompt)?
+        } else {
+            tokenizer
+                .encode(raw_prompt)
+                .map_err(|err| invalid(format!("cannot tokenize prompt: {err}")))?
+        };
         return Ok(RenderedQwen4Prompt {
             tokens,
             is_chat: false,
@@ -2519,9 +3174,14 @@ fn render_qwen4_prompt(
     let rendered_text = template
         .render(&lowered, &render_opts)
         .map_err(|err| invalid(format!("cannot render Qwen4 chat template: {err}")))?;
-    let base_tokens = tokenizer
-        .encode(&rendered_text)
-        .map_err(|err| invalid(format!("cannot tokenize rendered prompt: {err}")))?;
+    let base_tokens = if let Some(cache_mtx) = token_cache {
+        let mut cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
+        cache.encode_rendered(tokenizer, tokenizer.id_of(TOK_IM_END), &rendered_text)?
+    } else {
+        tokenizer
+            .encode(&rendered_text)
+            .map_err(|err| invalid(format!("cannot tokenize rendered prompt: {err}")))?
+    };
 
     if prepared_visuals.is_empty() {
         return Ok(RenderedQwen4Prompt {
@@ -4416,6 +5076,7 @@ struct PrefillingQwen4Job {
     thinking_budget: Option<ThinkingBudgetState>,
     multimodal: Option<RenderedQwen4Multimodal>,
     enqueued_at: Instant,
+    last_progress_at: Instant,
     overtaken_count: usize,
 }
 
@@ -4472,6 +5133,9 @@ pub(crate) struct Qwen4Resident {
     /// Small handoff cache (`<= 4` text-only prompts) between `prefix_affinity`
     /// and `admit_job` so 100K prompts are BPE-tokenized once instead of twice.
     rendered_prompt_cache: Mutex<VecDeque<([u64; 3], RenderedQwen4Prompt)>>,
+    /// Incremental rendered-prompt token cache split at `<|im_end|>` boundaries
+    /// so multi-turn continuations only tokenize the newly appended turn suffix.
+    rendered_token_cache: Mutex<Qwen4RenderedPromptTokenCache>,
     /// Bounded LRU of prompt-only [`LookupIndex`] snapshots (`<= 4`) so multi-turn
     /// continuations incrementally extend only the newly appended delta tokens in
     /// `< 1 ms` and have suffix lookup ready from Round 0.
@@ -4856,13 +5520,14 @@ pub(crate) fn load_qwen4_resident(
         cached_state_format: options.cached_state_format,
         prefix_cache,
         rendered_prompt_cache: Mutex::new(VecDeque::with_capacity(4)),
+        rendered_token_cache: Mutex::new(Qwen4RenderedPromptTokenCache::new(8)),
         prompt_lookup_cache: VecDeque::with_capacity(MAX_CACHED_PROMPT_LOOKUP_INDICES),
         memory_guard: MemoryGuard::new(pressure),
         eos,
         thinking_boundary,
         startup_overrides: config.overrides.clone(),
         model_sampling,
-        prefill_tracker: PrefillLatencyTracker::new(DEFAULT_DECODE_GAP_TARGET_MS)
+        prefill_tracker: PrefillLatencyTracker::new(QWEN4_CONTENDED_DECODE_GAP_MS)
             .with_min_contended_rows(QWEN4_MIN_CONTENDED_CHUNK_ROWS.max(MIN_CONTENDED_CHUNK_ROWS)),
         time_debt: TimeDebtController::new(DEFAULT_DECODE_SHARE),
         info,
@@ -5169,9 +5834,10 @@ impl Qwen4Resident {
     fn recycle_session(&mut self, mut session: Qwen4Session) {
         if self.free_sessions.len() < self.info.max_concurrency.max(1) {
             // Preserve `resident_chunk_ids` & GPU QSA KV buffers for zero-copy
-            // same-conversation delta restore; only flush pending spec state if needed.
+            // same-conversation delta restore; discard only uncommitted
+            // speculative tail bookkeeping instead of calling `reset()`.
             if session.has_pending_speculative_state() {
-                session.reset();
+                session.discard_pending_speculative_state();
             }
             self.free_sessions.push(session);
         }
@@ -5278,6 +5944,8 @@ impl Qwen4Resident {
             return None;
         }
 
+        let trace = std::env::var("GENIE_TRACE_PROBE").is_ok();
+        let admit_t0 = Instant::now();
         let cached_rendered = text_prompt_fingerprint(&job.request).and_then(|fp| {
             let mut guard = self
                 .rendered_prompt_cache
@@ -5294,6 +5962,7 @@ impl Qwen4Resident {
                 Some(&self.model),
                 self.model.config(),
                 &job.request,
+                Some(&self.rendered_token_cache),
             ) {
                 Ok(rendered) => rendered,
                 Err(err) => {
@@ -5302,6 +5971,7 @@ impl Qwen4Resident {
                 }
             },
         };
+        let render_ms = admit_t0.elapsed().as_secs_f64() * 1_000.0;
 
         let prompt_len = rendered.tokens.len();
         if prompt_len == 0 {
@@ -5325,6 +5995,7 @@ impl Qwen4Resident {
         let is_multimodal = rendered.multimodal.is_some();
         let mut cached_tokens = 0usize;
         let mut base_full_chunks: Vec<([u64; 2], Arc<QsaKvChunk>)> = Vec::new();
+        let match_t0 = Instant::now();
         let (page_size, maybe_hit) = if !is_multimodal {
             if let Some(cache_mtx) = &self.prefix_cache {
                 let mut cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
@@ -5337,6 +6008,7 @@ impl Qwen4Resident {
         } else {
             (0, None)
         };
+        let match_ms = match_t0.elapsed().as_secs_f64() * 1_000.0;
 
         let hit_chunk_ids: Vec<[u64; 2]> = maybe_hit
             .as_ref()
@@ -5375,12 +6047,21 @@ impl Qwen4Resident {
                 }
             };
 
+        let mut dequant_ms = 0.0f64;
+        let mut restore_ms = 0.0f64;
+        let mut drafter_ms = 0.0f64;
         if let Some((depth, ckpt)) = maybe_hit {
-            if let Ok(gdn_override) = ckpt.dequantize_gdn() {
-                if session
+            let dq_t0 = Instant::now();
+            let dq_res = ckpt.dequantize_gdn();
+            dequant_ms = dq_t0.elapsed().as_secs_f64() * 1_000.0;
+            if let Ok(gdn_override) = dq_res {
+                let rs_t0 = Instant::now();
+                let rs_ok = session
                     .restore_chunked(&ckpt.base, gdn_override.as_deref())
-                    .is_ok()
-                {
+                    .is_ok();
+                restore_ms = rs_t0.elapsed().as_secs_f64() * 1_000.0;
+                if rs_ok {
+                    let dr_t0 = Instant::now();
                     let drafter_ok =
                         match (&self.speculator, &mut spec_lane, ckpt.drafter_snapshot()) {
                             (Some(spec), Some(sl), Some(dsnap)) => {
@@ -5397,6 +6078,7 @@ impl Qwen4Resident {
                             (_, None, _) => true,
                             _ => false,
                         };
+                    drafter_ms = dr_t0.elapsed().as_secs_f64() * 1_000.0;
                     if drafter_ok {
                         cached_tokens = depth;
                         base_full_chunks = ckpt.base.full_chunks.clone();
@@ -5478,8 +6160,18 @@ impl Qwen4Resident {
             .as_ref()
             .filter(|_| !is_multimodal && spec_lane.is_some())
             .map_or(0, |spec| spec.suffix_lookup_window);
+        let lookup_t0 = Instant::now();
         let lookup_index =
             self.take_or_build_lookup_index(&rendered.tokens, max_tokens, lookup_window);
+        let lookup_ms = lookup_t0.elapsed().as_secs_f64() * 1_000.0;
+        if trace {
+            let total_ms = admit_t0.elapsed().as_secs_f64() * 1_000.0;
+            eprintln!(
+                "genie: qwen4-admit prompt={prompt_len} cached={cached_tokens} total={total_ms:.2}ms \
+                 render={render_ms:.2}ms match={match_ms:.2}ms dequant={dequant_ms:.2}ms \
+                 restore={restore_ms:.2}ms drafter={drafter_ms:.2}ms lookup={lookup_ms:.2}ms"
+            );
+        }
 
         Some(PrefillingQwen4Job {
             job,
@@ -5501,6 +6193,7 @@ impl Qwen4Resident {
             thinking_budget,
             multimodal: rendered.multimodal,
             enqueued_at: Instant::now(),
+            last_progress_at: Instant::now(),
             overtaken_count: 0,
         })
     }
@@ -5758,8 +6451,19 @@ impl Qwen4Resident {
         }
 
         let elapsed_ms = chunk_start.elapsed().as_secs_f64() * 1_000.0;
-        self.prefill_tracker
-            .observe_at_kv(chunk_rows, kv_before, elapsed_ms);
+        // Only feed chunks large enough to amortize the 256-expert MoE fixed
+        // weight-read cost into the latency tracker; tiny cached continuation
+        // suffixes (< 512 rows at long KV, or < 256 rows at short KV) are
+        // fixed-overhead dominated and would otherwise poison `ms/row`.
+        let min_obs_rows = if kv_before < crate::scheduler_policy::SHORT_KV_MAX_TOKENS {
+            256
+        } else {
+            QWEN4_MIN_CONTENDED_CHUNK_ROWS
+        };
+        if chunk_rows >= min_obs_rows {
+            self.prefill_tracker
+                .observe_at_kv(chunk_rows, kv_before, elapsed_ms);
+        }
         if has_active_decode {
             self.time_debt.record_contended_prefill(elapsed_ms);
         }
@@ -5770,6 +6474,7 @@ impl Qwen4Resident {
         }
 
         if !is_final_chunk {
+            pre.last_progress_at = Instant::now();
             return Some(Err(pre));
         }
 
@@ -8549,6 +9254,7 @@ impl Qwen4Resident {
                 slot_index,
                 remaining_rows: job.prompt_tokens.len().saturating_sub(job.cursor),
                 enqueued_at: job.enqueued_at,
+                last_progress_at: job.last_progress_at,
                 is_visual_leader: false,
             })
             .collect();
@@ -8595,6 +9301,7 @@ impl Resident for Qwen4Resident {
             None,
             self.model.config(),
             request,
+            Some(&self.rendered_token_cache),
         ) else {
             return PrefixAffinity::default();
         };
@@ -9315,6 +10022,220 @@ mod tests {
         assert!(reader_corrupt.match_longest(&query).is_none());
 
         let _ = std::fs::remove_dir_all(&cold_dir);
+    }
+
+    #[test]
+    fn chunk_dedup_cold_tier_preserves_shared_prefix_sibling_branches_and_fails_open_on_corrupt_chunk(
+    ) {
+        let cold_dir = temp_dir("cold_chunk_dedup");
+        let page_size = 32usize;
+        // Two sibling conversations sharing the first 2,048 tokens (exact same
+        // `cold_record_namespace`) and diverging afterward:
+        //   conv_a: 3,072 tokens (3 full 1024-token chunks: C0, C1, C2_a)
+        //   conv_b: 2,560 tokens (2 full 1024-token chunks: C0, C1 + 512 tail)
+        // Previously `has_record_at_or_deeper` suppressed conv_b completely!
+        let shared: Vec<u32> = (100u32..(100 + 2048)).collect();
+        let mut conv_a = shared.clone();
+        conv_a.extend(10_000u32..(10_000 + 1024));
+        let mut conv_b = shared.clone();
+        conv_b.extend(20_000u32..(20_000 + 512));
+
+        let make_chunk = |fill: u8, token_count: usize| QsaKvChunk {
+            token_count,
+            kv_format: metal::kv_pool::KvFormat::Bf16,
+            k_layers: vec![vec![fill; token_count * 4]],
+            v_layers: vec![vec![fill.wrapping_add(1); token_count * 4]],
+            pooled_layers: vec![vec![fill.wrapping_add(2); (token_count / 4) * 4]],
+        };
+        let make_ckpt =
+            |tokens: &[u32], ns_hash: u64, fill_last: u8| -> Arc<Qwen4CachedCheckpoint> {
+                let chunk_ids = compute_chunk_prefix_ids(ns_hash, tokens);
+                let mut full_chunks = Vec::with_capacity(chunk_ids.len());
+                for (idx, cid) in chunk_ids.into_iter().enumerate() {
+                    let fill = if idx < 2 {
+                        (idx as u8).wrapping_add(1)
+                    } else {
+                        fill_last
+                    };
+                    full_chunks.push((
+                        cid,
+                        Arc::new(make_chunk(fill, qwen4::model::QWEN4_KV_CHUNK_TOKENS)),
+                    ));
+                }
+                let tail_len = tokens.len() % qwen4::model::QWEN4_KV_CHUNK_TOKENS;
+                let tail_chunk = if tail_len > 0 {
+                    Some(make_chunk(fill_last, tail_len))
+                } else {
+                    None
+                };
+                let snap = Qwen4ChunkedSnapshot {
+                    seq_len: tokens.len(),
+                    kv_format: metal::kv_pool::KvFormat::Bf16,
+                    num_layers: 1,
+                    compress_ratio: 4,
+                    positions: (0..tokens.len()).map(|i| [i as i32; 3]).collect(),
+                    gdn_layers: Vec::new(),
+                    ple_layers: Vec::new(),
+                    full_chunks,
+                    tail_chunk,
+                    qsa_tail_raw_keys: vec![Vec::new()],
+                };
+                Arc::new(Qwen4CachedCheckpoint::from_parts(
+                    snap,
+                    CachedStateFormat::Exact,
+                    None,
+                ))
+            };
+
+        let cfg = PrefixCacheConfig {
+            page_size,
+            gdn_chunk: 1,
+            hot_bytes: 64 * 1024 * 1024,
+            ttl_ms: 60_000,
+            admission_session_bytes: 64 * 1024 * 1024,
+            admission_total_bytes: 128 * 1024 * 1024,
+            salt: "qwen4-chunk-dedup".to_string(),
+            cold_dir: Some(cold_dir.clone()),
+            cold_disk_quota: Some(32 * 1024 * 1024),
+        };
+
+        let unique_chunk_id_a;
+        {
+            let mut writer = Qwen4PrefixCache::<Qwen4CachedCheckpoint>::open(
+                &cfg,
+                "qwen4_moe/2",
+                "weights-dedup",
+                "layout-dedup",
+                None,
+            )
+            .unwrap();
+            let ns_hash = writer.namespace_hash;
+            let ckpt_a = make_ckpt(&conv_a, ns_hash, 0xA1);
+            let ckpt_b = make_ckpt(&conv_b, ns_hash, 0xB2);
+            unique_chunk_id_a = ckpt_a.base.full_chunks[2].0;
+
+            // Insert deeper conv_a FIRST, then shallower sibling conv_b.
+            assert!(writer.insert(conv_a.clone(), ckpt_a));
+            // Wait until conv_a finishes encoding/writing before checking store counts.
+            for _ in 0..200 {
+                writer.poll_cold(cold_unix_ms());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(writer.insert(conv_b.clone(), ckpt_b));
+            for _ in 0..200 {
+                writer.poll_cold(cold_unix_ms());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+
+            let store = writer
+                .cold
+                .as_ref()
+                .and_then(|s| s.chunk_store.as_ref())
+                .expect("external chunk store must be active for Qwen4CachedCheckpoint");
+            // Shared chunks C0, C1 persisted ONCE + unique C2_a = exactly 3 chunks on disk!
+            assert_eq!(store.chunk_count(), 3);
+            assert!(store.used_bytes() > 0);
+        }
+
+        // Reopen with empty hot RAM: BOTH conv_a AND conv_b must restore cleanly!
+        let mut query_a = conv_a.clone();
+        query_a.push(99_001);
+        let mut query_b = conv_b.clone();
+        query_b.push(99_002);
+        let mut reader = Qwen4PrefixCache::<Qwen4CachedCheckpoint>::open(
+            &cfg,
+            "qwen4_moe/2",
+            "weights-dedup",
+            "layout-dedup",
+            None,
+        )
+        .unwrap();
+        let (depth_b, hit_b) = reader
+            .match_longest(&query_b)
+            .expect("shallower shared-prefix sibling conv_b must restore from cold tier");
+        assert_eq!(depth_b, conv_b.len());
+        assert_eq!(hit_b.base.tail_chunk.as_ref().unwrap().k_layers[0][0], 0xB2);
+
+        let (depth_a, hit_a) = reader
+            .match_longest(&query_a)
+            .expect("deeper shared-prefix sibling conv_a must restore from cold tier");
+        assert_eq!(depth_a, conv_a.len());
+        assert_eq!(hit_a.base.full_chunks[2].1.k_layers[0][0], 0xA1);
+        drop(reader);
+
+        // Negative control: corrupt conv_a's unique .q4c chunk file -> conv_a fails open,
+        // while conv_b (which doesn't reference C2_a) still restores cleanly!
+        let ns_digest = NamespaceDigest::of(
+            &Namespace::new("qwen4_moe/2", "weights-dedup", "layout-dedup")
+                .with_salt("qwen4-chunk-dedup"),
+        );
+        let chunk_file = cold_dir
+            .join(ns_digest.as_hex())
+            .join("chunks")
+            .join(Qwen4ColdChunkStore::chunk_filename(unique_chunk_id_a));
+        let mut raw_chunk = fs::read(&chunk_file).expect("chunk file must exist");
+        raw_chunk[10] ^= 0xFF;
+        fs::write(&chunk_file, raw_chunk).expect("corrupt chunk file");
+
+        let mut reader2 = Qwen4PrefixCache::<Qwen4CachedCheckpoint>::open(
+            &cfg,
+            "qwen4_moe/2",
+            "weights-dedup",
+            "layout-dedup",
+            None,
+        )
+        .unwrap();
+        // conv_a manifest fails CRC on C2_a and fails open (no panic).
+        assert!(reader2.match_longest(&query_a).is_none());
+        // conv_b does not depend on C2_a and still succeeds!
+        let (depth_b2, _) = reader2
+            .match_longest(&query_b)
+            .expect("unaffected sibling conv_b must still restore");
+        assert_eq!(depth_b2, conv_b.len());
+
+        let _ = std::fs::remove_dir_all(&cold_dir);
+    }
+
+    #[test]
+    fn qwen4_contended_chunk_planner_amortizes_256_expert_moe_on_fast_and_slow_hardware() {
+        let mut tracker = PrefillLatencyTracker::new(QWEN4_CONTENDED_DECODE_GAP_MS)
+            .with_min_contended_rows(QWEN4_MIN_CONTENDED_CHUNK_ROWS.max(MIN_CONTENDED_CHUNK_ROWS));
+
+        // M5 Max int8/auto long-KV throughput (~0.24 ms/row at 100K KV) -> 2048 rows (~491 ms).
+        tracker.observe_at_kv(1024, 100_000, 245.0);
+        let fast_rows = plan_contended_prefill_chunk_rows(
+            &tracker,
+            100_000,
+            120_000,
+            None,
+            None,
+            QWEN4_MIN_CONTENDED_CHUNK_ROWS,
+            PREFILL_COLD_CHUNK_ROWS,
+            true,
+        );
+        assert!(
+            fast_rows >= 1920,
+            "expected >= 1920 rows at 0.24 ms/row, got {fast_rows}"
+        );
+
+        // Slower chip (~0.70 ms/row) scales down proportionally (~704 rows) without exceeding 500ms.
+        let mut slower = PrefillLatencyTracker::new(QWEN4_CONTENDED_DECODE_GAP_MS)
+            .with_min_contended_rows(QWEN4_MIN_CONTENDED_CHUNK_ROWS.max(MIN_CONTENDED_CHUNK_ROWS));
+        slower.observe_at_kv(512, 100_000, 358.4);
+        let slow_rows = plan_contended_prefill_chunk_rows(
+            &slower,
+            100_000,
+            120_000,
+            None,
+            None,
+            QWEN4_MIN_CONTENDED_CHUNK_ROWS,
+            PREFILL_COLD_CHUNK_ROWS,
+            true,
+        );
+        assert!(
+            (640..=768).contains(&slow_rows),
+            "expected proportional scale-down (~704 rows), got {slow_rows}"
+        );
     }
 
     #[test]
@@ -10129,8 +11050,10 @@ mod tests {
             probe_off.reasoning_effort = Some("off".to_string());
             let mut probe_high = GenerationRequest::from_user("hello");
             probe_high.reasoning_effort = Some("high".to_string());
-            let rendered_off = render_qwen4_prompt(&tok, &tpl, None, &cfg, &probe_off).unwrap();
-            let rendered_high = render_qwen4_prompt(&tok, &tpl, None, &cfg, &probe_high).unwrap();
+            let rendered_off =
+                render_qwen4_prompt(&tok, &tpl, None, &cfg, &probe_off, None).unwrap();
+            let rendered_high =
+                render_qwen4_prompt(&tok, &tpl, None, &cfg, &probe_high, None).unwrap();
             let think_open_id = tok.id_of(TOK_THINK_OPEN).unwrap();
             let think_close_id = tok.id_of(TOK_THINK_CLOSE).unwrap();
             assert_eq!(

@@ -1240,6 +1240,9 @@ pub const QWEN4_KV_CHUNK_TOKENS: usize = 1024;
 
 const CHUNKED_SNAPSHOT_MAGIC: [u8; 4] = *b"Q4CK";
 const CHUNKED_SNAPSHOT_VERSION: u32 = 1;
+const CHUNKED_SNAPSHOT_VERSION_REF: u32 = 2;
+const QSA_CHUNK_MAGIC: [u8; 4] = *b"Q4CH";
+const QSA_CHUNK_VERSION: u32 = 1;
 
 /// Compute deterministic prefix-chained 128-bit identities for each complete
 /// [`QWEN4_KV_CHUNK_TOKENS`] span in `tokens`.
@@ -1288,6 +1291,92 @@ impl QsaKvChunk {
             total += b.len();
         }
         total
+    }
+
+    /// Exact serialized byte length produced by [`Self::to_bytes`].
+    pub fn encoded_byte_len(&self) -> usize {
+        let mut len = 4 + 4 + 4 + 4 + 4;
+        for ((k, v), pooled) in self
+            .k_layers
+            .iter()
+            .zip(self.v_layers.iter())
+            .zip(self.pooled_layers.iter())
+        {
+            len += 24 + k.len() + v.len() + pooled.len();
+        }
+        len
+    }
+
+    /// Serialize this standalone chunk in deterministic `Q4CH` v1 format for
+    /// content-addressed SSD cold storage.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.encoded_byte_len());
+        out.extend_from_slice(&QSA_CHUNK_MAGIC);
+        out.extend_from_slice(&QSA_CHUNK_VERSION.to_le_bytes());
+        out.extend_from_slice(&[kv_format_to_u8(self.kv_format), 0u8, 0u8, 0u8]);
+        out.extend_from_slice(&(self.token_count as u32).to_le_bytes());
+        out.extend_from_slice(&(self.k_layers.len() as u32).to_le_bytes());
+        for ((k, v), pooled) in self
+            .k_layers
+            .iter()
+            .zip(self.v_layers.iter())
+            .zip(self.pooled_layers.iter())
+        {
+            out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            out.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            out.extend_from_slice(&(pooled.len() as u64).to_le_bytes());
+            out.extend_from_slice(k);
+            out.extend_from_slice(v);
+            out.extend_from_slice(pooled);
+        }
+        out
+    }
+
+    /// Deserialize a standalone chunk produced by [`Self::to_bytes`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Qwen4ModelError> {
+        let mut cursor = ByteCursor::new(bytes);
+        if cursor.read_exact(4)? != QSA_CHUNK_MAGIC {
+            return Err(Qwen4ModelError::InvalidSnapshot(
+                "invalid QSA chunk magic".to_owned(),
+            ));
+        }
+        let version = cursor.read_u32()?;
+        if version != QSA_CHUNK_VERSION {
+            return Err(Qwen4ModelError::InvalidSnapshot(format!(
+                "unsupported QSA chunk version {version}"
+            )));
+        }
+        let kv_format = kv_format_from_u8(cursor.read_exact(1)?[0])?;
+        let _reserved = cursor.read_exact(3)?;
+        let token_count = cursor.read_u32()? as usize;
+        let qsa_layers = cursor.read_u32()? as usize;
+        let mut k_layers = Vec::with_capacity(qsa_layers);
+        let mut v_layers = Vec::with_capacity(qsa_layers);
+        let mut pooled_layers = Vec::with_capacity(qsa_layers);
+        for _ in 0..qsa_layers {
+            let k_len = usize::try_from(cursor.read_u64()?)
+                .map_err(|_| Qwen4ModelError::InvalidSnapshot("chunk k_len overflow".to_owned()))?;
+            let v_len = usize::try_from(cursor.read_u64()?)
+                .map_err(|_| Qwen4ModelError::InvalidSnapshot("chunk v_len overflow".to_owned()))?;
+            let p_len = usize::try_from(cursor.read_u64()?).map_err(|_| {
+                Qwen4ModelError::InvalidSnapshot("chunk pooled_len overflow".to_owned())
+            })?;
+            k_layers.push(cursor.read_exact(k_len)?.to_vec());
+            v_layers.push(cursor.read_exact(v_len)?.to_vec());
+            pooled_layers.push(cursor.read_exact(p_len)?.to_vec());
+        }
+        if cursor.remaining() != 0 {
+            return Err(Qwen4ModelError::InvalidSnapshot(
+                "trailing bytes in QSA chunk payload".to_owned(),
+            ));
+        }
+        Ok(Self {
+            token_count,
+            kv_format,
+            k_layers,
+            v_layers,
+            pooled_layers,
+        })
     }
 }
 
@@ -1342,11 +1431,14 @@ impl Qwen4ChunkedSnapshot {
         total
     }
 
-    /// Stream this snapshot in exact `Q4CK` v1 wire format into `sink` without
-    /// allocating an intermediate multi-gigabyte contiguous buffer.
-    pub fn write_to(&self, sink: &mut dyn FnMut(&[u8])) {
+    fn write_with_mode(&self, external_full_chunks: bool, sink: &mut dyn FnMut(&[u8])) {
+        let version = if external_full_chunks {
+            CHUNKED_SNAPSHOT_VERSION_REF
+        } else {
+            CHUNKED_SNAPSHOT_VERSION
+        };
         sink(&CHUNKED_SNAPSHOT_MAGIC);
-        sink(&CHUNKED_SNAPSHOT_VERSION.to_le_bytes());
+        sink(&version.to_le_bytes());
         sink(&[kv_format_to_u8(self.kv_format), 0u8, 0u8, 0u8]);
         sink(&(self.seq_len as u32).to_le_bytes());
         sink(&(self.num_layers as u32).to_le_bytes());
@@ -1422,7 +1514,9 @@ impl Qwen4ChunkedSnapshot {
         for (id, chunk) in &self.full_chunks {
             sink(&id[0].to_le_bytes());
             sink(&id[1].to_le_bytes());
-            write_chunk(chunk, sink);
+            if !external_full_chunks {
+                write_chunk(chunk, sink);
+            }
         }
 
         if let Some(tail) = &self.tail_chunk {
@@ -1441,8 +1535,20 @@ impl Qwen4ChunkedSnapshot {
         }
     }
 
-    /// Exact serialized byte length produced by [`Self::write_to`] / [`Self::to_bytes`].
-    pub fn encoded_byte_len(&self) -> usize {
+    /// Stream this snapshot in exact `Q4CK` v1 wire format (inline full chunks)
+    /// into `sink` without allocating an intermediate contiguous buffer.
+    pub fn write_to(&self, sink: &mut dyn FnMut(&[u8])) {
+        self.write_with_mode(false, sink);
+    }
+
+    /// Stream this snapshot in compact `Q4CK` v2 manifest wire format (storing
+    /// only 16-byte chunk IDs for `full_chunks` backed by external SSD chunk
+    /// files) into `sink`.
+    pub fn write_manifest_to(&self, sink: &mut dyn FnMut(&[u8])) {
+        self.write_with_mode(true, sink);
+    }
+
+    fn encoded_byte_len_with_mode(&self, external_full_chunks: bool) -> usize {
         let mut len = 4 + 4 + 4 + 4 * 6 + 1 + 4;
         len += self.positions.len() * 12;
         for g in &self.gdn_layers {
@@ -1463,8 +1569,12 @@ impl Qwen4ChunkedSnapshot {
             }
             n
         };
-        for (_, chunk) in &self.full_chunks {
-            len += 16 + chunk_encoded(chunk);
+        if external_full_chunks {
+            len += self.full_chunks.len() * 16;
+        } else {
+            for (_, chunk) in &self.full_chunks {
+                len += 16 + chunk_encoded(chunk);
+            }
         }
         if let Some(tail) = &self.tail_chunk {
             len += chunk_encoded(tail);
@@ -1475,6 +1585,16 @@ impl Qwen4ChunkedSnapshot {
         len
     }
 
+    /// Exact serialized byte length produced by [`Self::write_to`] / [`Self::to_bytes`].
+    pub fn encoded_byte_len(&self) -> usize {
+        self.encoded_byte_len_with_mode(false)
+    }
+
+    /// Exact serialized byte length produced by [`Self::write_manifest_to`].
+    pub fn manifest_encoded_byte_len(&self) -> usize {
+        self.encoded_byte_len_with_mode(true)
+    }
+
     /// Serialize to a deterministic versioned byte buffer (`Q4CK` v1).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.encoded_byte_len());
@@ -1482,8 +1602,21 @@ impl Qwen4ChunkedSnapshot {
         out
     }
 
-    /// Deserialize from bytes produced by [`Self::to_bytes`].
+    /// Deserialize from bytes produced by [`Self::to_bytes`] (`Q4CK` v1).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Qwen4ModelError> {
+        Self::from_manifest_bytes(bytes, |_| {
+            Err(Qwen4ModelError::InvalidSnapshot(
+                "external chunk loader required for Q4CK v2 manifest".to_owned(),
+            ))
+        })
+    }
+
+    /// Deserialize from either inline (`Q4CK` v1) or chunk-referenced (`Q4CK` v2)
+    /// bytes, resolving external full chunks through `load_chunk`.
+    pub fn from_manifest_bytes<F>(bytes: &[u8], mut load_chunk: F) -> Result<Self, Qwen4ModelError>
+    where
+        F: FnMut([u64; 2]) -> Result<Arc<QsaKvChunk>, Qwen4ModelError>,
+    {
         let mut cursor = ByteCursor::new(bytes);
         let magic = cursor.read_exact(4)?;
         if magic != CHUNKED_SNAPSHOT_MAGIC {
@@ -1492,11 +1625,15 @@ impl Qwen4ChunkedSnapshot {
             ));
         }
         let version = cursor.read_u32()?;
-        if version != CHUNKED_SNAPSHOT_VERSION {
-            return Err(Qwen4ModelError::InvalidSnapshot(format!(
-                "unsupported Qwen4 chunked snapshot version {version}"
-            )));
-        }
+        let external_full_chunks = match version {
+            CHUNKED_SNAPSHOT_VERSION => false,
+            CHUNKED_SNAPSHOT_VERSION_REF => true,
+            _ => {
+                return Err(Qwen4ModelError::InvalidSnapshot(format!(
+                    "unsupported Qwen4 chunked snapshot version {version}"
+                )));
+            }
+        };
         let fmt_tag = cursor.read_exact(1)?[0];
         let kv_format = kv_format_from_u8(fmt_tag)?;
         let _reserved = cursor.read_exact(3)?;
@@ -1581,8 +1718,19 @@ impl Qwen4ChunkedSnapshot {
         for _ in 0..full_chunk_count {
             let id0 = cursor.read_u64()?;
             let id1 = cursor.read_u64()?;
-            let chunk = read_chunk(&mut cursor)?;
-            full_chunks.push(([id0, id1], Arc::new(chunk)));
+            let id = [id0, id1];
+            let chunk = if external_full_chunks {
+                let loaded = load_chunk(id)?;
+                if loaded.kv_format != kv_format {
+                    return Err(Qwen4ModelError::InvalidSnapshot(
+                        "external QSA chunk kv_format mismatch".to_owned(),
+                    ));
+                }
+                loaded
+            } else {
+                Arc::new(read_chunk(&mut cursor)?)
+            };
+            full_chunks.push((id, chunk));
         }
 
         let tail_chunk = if has_tail {
@@ -1695,6 +1843,28 @@ impl Qwen4Session {
                     .as_ref()
                     .is_some_and(|b| b.pending_rewind_keep.is_some())
             })
+    }
+
+    /// Discard uncommitted speculative tail bookkeeping when recycling a
+    /// finished session into the pool while preserving `resident_chunk_ids`
+    /// for all immutable full chunks strictly below any speculative write range.
+    pub fn discard_pending_speculative_state(&mut self) {
+        if let Some(pending) = self.pending_tree_compaction.take() {
+            self.invalidate_resident_chunks_from(pending.old_len);
+            self.seq_len = self.seq_len.min(pending.old_len);
+            self.positions.truncate(self.seq_len);
+        }
+        self.invalidate_resident_chunks_from(self.seq_len);
+        self.spec_gdn_pending_rows = 0;
+        self.spec_gdn_active = 0;
+        self.spec_inflight_rows = 0;
+        self.spec_step_positions.clear();
+        for ple in self.ple_states.iter_mut().flatten() {
+            if let Some(backup) = ple.spec_backup.as_mut() {
+                backup.pending_rewind_keep = None;
+                backup.step_tokens.clear();
+            }
+        }
     }
 
     /// Number of leading complete `QWEN4_KV_CHUNK_TOKENS` chunks whose GPU KV

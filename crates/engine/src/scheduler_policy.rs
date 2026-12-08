@@ -796,8 +796,12 @@ pub struct PrefillCandidate {
     /// Remaining prefill rows (`0` for unstarted `Pending` slots that should
     /// be inspected immediately for prefix-cache hits and exact row counts).
     pub remaining_rows: usize,
-    /// Timestamp when this prefill entered scheduling.
+    /// Timestamp when this prefill entered scheduling (used for FIFO tie-breaking).
     pub enqueued_at: Instant,
+    /// Timestamp when this prefill entered scheduling or last completed a chunk
+    /// (used for anti-starvation aging so an actively advancing long prefill does
+    /// not permanently disable SRPT).
+    pub last_progress_at: Instant,
     /// True when this slot is a visual checkpoint leader currently blocking
     /// same-image sibling requests.
     pub is_visual_leader: bool,
@@ -805,7 +809,8 @@ pub struct PrefillCandidate {
 
 /// Select the next runnable prefill slot index using:
 /// 1. Visual checkpoint leaders blocking same-image siblings (earliest FIFO),
-/// 2. Aging anti-starvation override (`waited >= aging_window`, oldest first),
+/// 2. Aging anti-starvation override (`idle >= aging_window` since
+///    `last_progress_at`, longest-starved first),
 /// 3. Shortest Remaining Prefill First (smallest `remaining_rows`, breaking
 ///    ties by oldest `enqueued_at`, then `slot_index`).
 pub fn select_next_prefill_slot(
@@ -827,8 +832,8 @@ pub fn select_next_prefill_slot(
 
     if let Some(aged) = candidates
         .iter()
-        .filter(|c| now.saturating_duration_since(c.enqueued_at) >= aging_window)
-        .min_by_key(|c| (c.enqueued_at, c.slot_index))
+        .filter(|c| now.saturating_duration_since(c.last_progress_at) >= aging_window)
+        .min_by_key(|c| (c.last_progress_at, c.enqueued_at, c.slot_index))
     {
         return Some(aged.slot_index);
     }
@@ -947,18 +952,21 @@ mod tests {
                 slot_index: 0,
                 remaining_rows: 4096,
                 enqueued_at: t0,
+                last_progress_at: t0,
                 is_visual_leader: false,
             },
             PrefillCandidate {
                 slot_index: 1,
                 remaining_rows: 128,
                 enqueued_at: t1,
+                last_progress_at: t1,
                 is_visual_leader: false,
             },
             PrefillCandidate {
                 slot_index: 2,
                 remaining_rows: 512,
                 enqueued_at: t1,
+                last_progress_at: t1,
                 is_visual_leader: false,
             },
         ];
@@ -969,7 +977,7 @@ mod tests {
             Some(1)
         );
 
-        // After aging window elapses for slot 0: aging overrides SRPT to prevent starvation.
+        // After aging window elapses with no progress for slot 0: aging overrides SRPT.
         assert_eq!(
             select_next_prefill_slot(&candidates, t2, Duration::from_secs(2)),
             Some(0)
@@ -981,6 +989,43 @@ mod tests {
         assert_eq!(
             select_next_prefill_slot(&with_leader, t2, Duration::from_secs(2)),
             Some(2)
+        );
+    }
+
+    #[test]
+    fn srpt_actively_advancing_long_prefill_does_not_head_of_line_block_short_turn() {
+        let t0 = Instant::now();
+        // Long 119K prefill has been running for 5s and just completed a chunk 50ms ago.
+        let now = t0 + Duration::from_secs(5);
+        let short_arrived = now - Duration::from_millis(10);
+        let candidates = vec![
+            PrefillCandidate {
+                slot_index: 0,
+                remaining_rows: 100_000,
+                enqueued_at: t0,
+                last_progress_at: now - Duration::from_millis(50),
+                is_visual_leader: false,
+            },
+            PrefillCandidate {
+                slot_index: 1,
+                remaining_rows: 524,
+                enqueued_at: short_arrived,
+                last_progress_at: short_arrived,
+                is_visual_leader: false,
+            },
+        ];
+
+        // Slot 0 made recent progress (< 750ms ago), so slot 1 (524 rows) must preempt!
+        assert_eq!(
+            select_next_prefill_slot(&candidates, now, Duration::from_millis(750)),
+            Some(1)
+        );
+
+        // Once slot 0 actually waits >= 750ms without progress, anti-starvation promotes it.
+        let later = now + Duration::from_millis(750);
+        assert_eq!(
+            select_next_prefill_slot(&candidates, later, Duration::from_millis(750)),
+            Some(0)
         );
     }
 
