@@ -14,6 +14,8 @@ description: >-
 
 > **Core Principle**: High-performance GPU kernels are fundamentally **data orchestration + parallel execution**, grounded in **sensing the real hardware** (compute-to-bandwidth ratio, matrix units, cache/SRAM limits, and bit-width roofline) rather than guessing from another chip or textbook defaults.
 >
+> **First-Principles Performance Rule (Rule #1 — NO Magic-Constant Tuning)**: Every improvement, enhancement, or speedup MUST solve a physical bottleneck — **UMA memory bandwidth**, **compute/matrix throughput and core occupancy**, **kernel fusion (fewer DRAM round-trips and dispatches)**, **CPU/GPU/NVMe sync elimination**, or **geometry-/hardware-derived sizing**. NEVER iteratively tweak arbitrary ratios, probability thresholds, or budget constants to fit one benchmark boundary; chasing a special ratio sacrifices generality and flexibility. Any cutoff MUST correspond to a real hardware or mathematical boundary (e.g., tile size, TG SRAM occupancy cliff, storage mode, or measured cost-vs-yield curve).
+>
 > **Model-Agnostic Reference Rule**: Every card under `references/` is organized strictly by **kernel mechanism or hardware family**, never by model brand. Express empirical workloads by tensor shape, precision, and layer geometry (e.g. `1024×17408×5120 Q4G64`, `E=128 top-8 D=2304 I=1152 Q4/Q5/Q8G64`, `64L H=5120 I=17408`).
 
 Modeled after ForgeKernel's `hw_kb`, this repository skill is Genie's **living, GPU-certified hardware knowledge base** for Apple Silicon Metal kernels, partitioned by `(MTLGPUFamily, Metal version)`:

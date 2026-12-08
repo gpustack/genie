@@ -158,6 +158,10 @@ in all Rust identifiers.
 
 ## Metal kernel conventions
 
+- **First-principles performance rule (Rule #1 for every improvement, enhancement, or speedup — NO magic-constant tuning):**
+  - Never fall into the magic-constant tuning trap: do NOT repeatedly tweak arbitrary ratios, floors, probability cutoffs, or buffer-size numbers until one benchmark slice improves, overfitting to a narrow boundary and sacrificing generality and flexibility.
+  - Solve performance problems at their physical root causes: **UMA memory bandwidth**, **compute/matrix utilization and GPU core occupancy**, **kernel fusion (fewer DRAM round-trips and dispatches)**, **CPU/GPU/NVMe overlap (sync elimination)**, and **hardware-sensed or geometry-derived sizing** (Roofline `M_ridge`, measured cost-vs-yield curves, actual byte geometry).
+  - Every threshold or dispatch cutoff MUST map to a real physical or architectural boundary (e.g. hardware tile width, TG SRAM occupancy limit, storage mode, or exact byte capacity), never an empirical magic ratio fitted to one trace.
 - Read [`.agents/skills/genie-metal-kernels-overview/SKILL.md`](.agents/skills/genie-metal-kernels-overview/SKILL.md) before writing, tuning, or routing Metal kernels.
 - Enforce **two-tier kernel ownership and blast-radius isolation** (see `references/common/kernel_generality_and_blast_radius.md`):
   - Keep `crates/metal` strictly for **generic, shape-parameterized operator primitives**. Never mutate an existing tuned kernel or dispatch cutoff in place for one model's unusual shape if it could regress other models; add a shape-/tier-gated dispatch variant and verify both new and existing canonical shapes under `make verify` and microbenchmarks.

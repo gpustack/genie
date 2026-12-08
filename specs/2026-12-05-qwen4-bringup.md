@@ -1,6 +1,6 @@
 # Spec: Qwen4-35B-A3B (`qwen4_moe`) Bring-Up
 
-Status: Building
+Status: Built
 Type: Feature
 Date: 2026-12-05
 
@@ -193,25 +193,25 @@ Follow `AGENTS.md` naming conventions: capitalize only the first letter of acron
       Acceptance: Passes `python3 hack/lib/verify-specs.py` with exact math, boundaries, and Phase 1 / Phase 2 staging.
       Verify: `python3 hack/lib/verify-specs.py specs/2026-12-05-qwen4-bringup.md`
 
-- [ ] **T2 · Model-Agnostic Metal Kernels & `tools/verify` Coverage**
+- [x] **T2 · Model-Agnostic Metal Kernels & `tools/verify` Coverage**
       Blocked by: T1
       Owns: `crates/metal/kernels/nn_gated_hc.{metal,family}`, `crates/metal/src/nn/gated_hc.rs`, `crates/metal/src/nn.rs`, `crates/metal/tests/test_gated_hc_kernels.rs`, `tools/verify/**`
       Acceptance: Zero-warning `genie.metallib` compile; GPU vs FP64 CPU parity + negative control tests for all 8 kernels; `make verify` & `make verify negative-control` green with zero edits to existing `.metal` files.
       Verify: `cargo test -p metal --test test_gated_hc_kernels && make verify && make verify negative-control`
 
-- [ ] **T3 · `crates/models/qwen4` Config, Zero-Copy Weights, Mmap PLE, HC, QSA, Vision & Chat**
+- [x] **T3 · `crates/models/qwen4` Config, Zero-Copy Weights, Mmap PLE, HC, QSA, Vision & Chat**
       Blocked by: T1
       Owns: `Cargo.toml`, `crates/models/qwen4/Cargo.toml`, `crates/models/qwen4/src/{lib,config,mmap,weights,ple,hc,qsa,vision,chat}.rs`
       Acceptance: Parses all `qwen4_moe` checkpoint variants; rejects malformed configs/weights; passes CPU unit tests for PLE hashing & mmap lookup, 4-stream HC, QSA dense/sparse indexing, ViT vision, and Qwen4 chat/reasoning rendering.
       Verify: `cargo test -p qwen4 --no-default-features`
 
-- [ ] **T4 · `Qwen4Model` GPU Forward Runtime, Hybrid Cache, Checkpointing & Full CPU-vs-GPU Parity**
+- [x] **T4 · `Qwen4Model` GPU Forward Runtime, Hybrid Cache, Checkpointing & Full CPU-vs-GPU Parity**
       Blocked by: T2, T3
       Owns: `crates/models/qwen4/src/model.rs`, `crates/models/qwen4/tests/parity.rs`
       Acceptance: Deterministic CPU FP64/FP32 oracle vs Metal GPU parity across 4-stream HC, Layer-1 PLE lookup+conv1d+gating, GDN, QSA dense (`<= budget`) & sparse (`> budget`), 256-expert MoE + `shared_expert_gate`, ViT vision embedding, and multi-step decode + KV/GDN/PLE prefix-cache snapshot/restore.
       Verify: `cargo test -p qwen4`
 
-- [ ] **T5 · Engine Resident, Prefix Cache + Cold Tier, and CLI/Server Wiring**
+- [x] **T5 · Engine Resident, Prefix Cache + Cold Tier, and CLI/Server Wiring**
       Blocked by: T4
       Owns: `crates/engine/src/{qwen4_resident,engine,lib,thinking}.rs`, `crates/engine/Cargo.toml`, `crates/genie/src/{main,adapter}.rs`, `crates/genie/Cargo.toml`
       Acceptance: Auto-detects `qwen4_moe` / `qwen4_moe_text`, excludes offloaded PLE bytes from GPU auto-context, wires `Qwen4PrefixCache` + `ColdTier` SSD backing, supports `reasoning_effort` (`off/low/high/xhigh`), and passes full workspace lint and test gates.

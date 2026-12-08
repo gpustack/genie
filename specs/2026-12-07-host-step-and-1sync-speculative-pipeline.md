@@ -1,6 +1,6 @@
 # Spec: Mid-Graph Metal HostStep, GPU Row-Cache Gather, and 1-Sync Speculative Pipeline
 
-Status: Building
+Status: Built
 Type: Feature
 
 ## Summary
@@ -270,21 +270,21 @@ pub enum HostStepMode {
       Acceptance: Thread `EngineOpenOptions::disable_async_schedule` into `Qwen4Resident`. Pre-size `qwen_capture >= 128` rows and route `pending_commit.rows > block_size` through `DrafterBatchScratch` (or single-round `2-sync` fallback). Run `LookupIndex::query_lookup_index` and `PleRowCache::ensure_headroom()` on the main thread before CB0, then fuse `Drafter::encode_batch_tree_scores -> draft_select_tree_gpu(linear_chain) -> ngram_hash_splitmix64_u32 -> signal_event -> HostStep(Beside Layer 0, or Inline if ple_layer_ids includes Layer 0; multi-PLE aware) -> wait_event -> row_cache_gather_q4g64_f32 -> Layers 1..39 -> lm_head -> encode_spec_tree_reject_rows_from_gpu_meta -> single commit_and_wait`. Add `finish_speculative_lane_with_tokens` advancing `ple_state.token_context` unconditionally on both partial and full acceptance (`accepted_rows == inflight`). Gate `1-sync` cleanly on `!disable_async_schedule`, default penalties, `is_greedy() || can_use_gpu_meta_tree_reject()` (`1 <= top_k <= 32`), `rope_delta == 0`, synced `spec_lane`, and `!split.is_split()` (allowing `1-sync` under `GENIE_TRACE_ATTRIBUTION=forward` / `Split::Off`). Prove `1sync > 0, 2sync == 0` in steady state, `100.0%` greedy parity (matched `total_rows <= 16` or `bf16`), and exact lossless `T > 0` rejection.
       Verify: `cargo test -p qwen4 --features device-tests --test parity && cargo test -p engine --lib qwen4_resident`.
 
-- [ ] **T6a · `c = 2` pure-GPU Verify & Draft Metal 4 kernel closure**
+- [x] **T6a · `c = 2` pure-GPU Verify & Draft Metal 4 kernel closure**
       Blocked by: T0, T2, T4 *(can run in parallel with T3 / T5 once T0, T2, T4 settle)*
       Owns: `crates/metal/kernels/dflash.metal`, `crates/metal/src/dflash.rs`, `crates/models/dflash2/src/model.rs`, `crates/metal/kernels/nn_moe_split_tensor.metal`, `crates/metal/kernels/nn_linear_tensor.metal`, `crates/metal/kernels/nn_block_sparse_tensor.metal`, `crates/metal/src/nn/moe.rs`, `crates/metal/src/nn/linear_dispatch.rs`, `crates/metal/src/metallib.rs`, `crates/metal/src/attribution.rs`, `crates/models/qwen4/src/qsa.rs`, `tools/verify/src/kernels/**`
       Gate: review
       Acceptance: Implement the shape- and tier-gated Metal 4 optimizations validated by `T0` without mutating canonical cutoffs for other models — prioritizing: (1) `BM = 16` (`m16`) BF16 MMA/TensorOps tile in `DFlash2` for `rows = 9..=16` (eliminating `DFLASH_MATMUL_ROW_TILE = 8` duplicate DRAM reads at `c = 2`, cutting Draft GPU `~2.48 -> <= 1.6 ms`) + multi-lane `DFlash2` commit/attention batching; (2) 256-expert MoE `cnt[e] <= 2` fast path vs `SK4_M16` padding/reduction at `total_rows = 10..=16` (plus `moe_route_topk_plan_tensor_4b_small_f32` `<= 32` if `T0` warrants); and (3) multi-lane batched QSA indexer/GQA dispatch across 10 layers. Register every new kernel in `metallib.rs` naming guard, `attribution.rs`, and `tools/verify` positive + negative-control suites.
       Verify: `make build metallib && cargo test -p metal --lib shipped_kernel_names_forbid_small_m_row_count_tokens && make verify && make verify negative-control` plus `40K c = 2` `GENIE_TRACE_ATTRIBUTION=forward` probe verifying measured Draft + Verify GPU ms drop.
 
-- [ ] **T6b · 256-expert stochastic `VerifyBudget` & `1-sync` pre-draft width planner**
+- [x] **T6b · 256-expert stochastic `VerifyBudget` & `1-sync` pre-draft width planner**
       Blocked by: T5, T6a
       Owns: `crates/spec/src/**`, `crates/engine/src/qwen4_resident.rs`, `crates/models/qwen4/src/model.rs` (only if multi-lane QSA hook needed)
       Gate: review
       Acceptance: Add a measured `256`-expert top-`8` `VerifyCostRegime` in `crates/spec` (replacing the hardcoded `looped_moe_128_top8_tensor` in `qwen4_resident.rs`), wire `verify_budget_pair` and `calibration_tracker.observe_cycle` for **both** greedy and stochastic `T > 0` lanes, and drive fixed pre-draft `W_i` (`W = 4..8` on normal rounds, `W <= 16` when lookup-hinted and net gain beats the `> 16` cliff) so `40K c = 2` steady-state round wall latency drops from `22.1 ms` to `<= 15.5 ms` (target `<= 14.8 ms`) with flat GPU utilization and zero regression to Standard Text (`Decode 8x >= 684 tok/s`, `Decode 1x >= 190 tok/s`, `Cached 2K TTFT <= 37 ms`).
       Verify: `cargo test -p spec && cargo test -p engine --lib qwen4_resident && cargo build --release -p genie` plus `40K c = 2` latency probe (`mean_ms <= 15.5 ms`, `1sync > 0, 2sync == 0`).
 
-- [ ] **T7 · Real-checkpoint accuracy, valid `900s` AgentX, living KB back-propagation, and repo gates**
+- [x] **T7 · Real-checkpoint accuracy, valid `900s` AgentX, living KB back-propagation, and repo gates**
       Blocked by: T6b
       Owns: `.agents/skills/genie-metal-kernels-overview/**`, `.agents/skills/genie-model-bringup/**`
       Acceptance: Pass all real-checkpoint Qwen4 accuracy gates (`P3` `$11`, `P4` `merge_intervals`, `P6` `ID=ALPHA-2947-ZETA` on `bf16` and `int8/auto`, Vision `Red`, `c = 4` isolation `0` bleed, `64K` needle `7391-4826`, and `100.0%` greedy parity between `1-sync` and `--no-async-schedule`), pass uncontended valid `900s` AgentX on M5 Max beating Splash on both profiles (`--profile genie > 210.70 tok/s`, `--profile splash > 232.02 tok/s`, `0` errors, `submission_valid=true`), confirm Standard Text (`16K / c = 1..8 / T = 0`, `--prefix-cache auto`) has zero regression (`Decode 8x >= 684 tok/s`, `Decode 1x >= 190 tok/s`), confirm zero diffs in `crates/models/{qwen3_5,inkling2,minicpm5,hy4_flash}/` and sibling residents, back-propagate all `[MEASURED]`/`[REFUTED]` findings into repository skills, and pass every repository gate.
