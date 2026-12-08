@@ -16,7 +16,9 @@
 mod adapter;
 mod hub;
 mod launchd;
+mod models;
 mod oslog;
+mod status;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -33,12 +35,28 @@ use vision::geometry::PatchGeometry;
 use vision::limits::{InputKind, LimitError, MAX_MERGED_TOKENS, SAMPLE_FPS};
 use vision::VisualPlan;
 
-const USAGE: &str = "\
-genie --version
+const TOP_LEVEL_USAGE: &str = "\
+Usage: genie <command> [options]
 
-  --version   the version and git short SHA of this binary and the SHA-256
-               digests of every embedded Metal kernel library
+Commands:
+  generate   Run a single text or multimodal completion
+  serve      Serve OpenAI and Anthropic HTTP APIs in the foreground
+  start      Install and start Genie as a background macOS LaunchAgent
+  stop       Stop and unload the background Genie LaunchAgent
+  ps         Show live Genie services, RSS/CPU/GPU, and cold-tier cache status
+  logs       Show or stream service logs (`genie start` and `genie serve`)
+  list       List locally downloaded models and metadata
+  purge      Stop Genie and clear prefix cache (and optionally cached models)
 
+Options:
+  -V, --version   the version and git short SHA of this binary and the SHA-256
+                  digests of every embedded Metal kernel library
+  -h, --help      show this help message
+
+Run 'genie <command> --help' for detailed options on a subcommand.
+";
+
+const GENERATE_USAGE: &str = "\
 genie generate (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
                   --prompt <text> [--max-tokens <n>] [--context <n|auto>]
                   [--speculative <dir> | --speculative-hf <owner/repo[/subdir][@rev]> | --no-speculative]
@@ -94,6 +112,16 @@ genie generate (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
   loaded and no inference runs. The plan is computed from each file's header
   alone; reporting it decodes no pixels.
 
+Environment variables:
+  Every option above (except repeatable --image and --frames) can also be
+  supplied via its matching GENIE_<OPTION> environment variable.
+  Runtime domain variables: GENIE_CACHE_DIR, GENIE_ANE_SHARE,
+  GENIE_EXPERT_CACHE_BYTES, GENIE_KERNEL_DISABLE, GENIE_SPEC_FORCE,
+  GENIE_TRACE_PROBE, GENIE_TRACE_ATTRIBUTION, HF_TOKEN / HF_HOME /
+  HF_HUB_CACHE / HF_ENDPOINT / HF_HUB_OFFLINE.
+";
+
+const SERVE_USAGE: &str = "\
 genie serve (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
                [--served-model-name <name>] [--host <addr>] [--port <n>]
                [--context <n|auto>] [--concurrency <n>]
@@ -217,35 +245,11 @@ Hot prefix cache (genie serve only; ON by default, disable with --no-prefix-cach
   chunk is fixed at one token because this model advances that state one token
   per forward.
 
-genie start (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
-               [same options as `genie serve`]
-
-  Install and start Genie as a macOS LaunchAgent (`ai.gpustack.genie`) with
-  auto-start on login (`RunAtLoad = true`). Accepts the exact same options and
-  `GENIE_*` environment variables as `genie serve`. Logs are routed to Apple
-  Unified Logging (`subsystem == \"ai.gpustack.genie\"`, query via `genie logs`)
-  and mirrored to `~/Library/Logs/genie/genie.{out,err}.log`.
-
-genie logs [-f|--follow] [--last <duration>] [--level <error|warn|info|debug>]
-
-  Show or stream background service logs from macOS Apple Unified Logging
-  (`subsystem == \"ai.gpustack.genie\"`) formatted as clean Genie log lines.
-  Defaults to `--last 1h --level info`.
-
-genie ps
-
-  Show Genie services registered or running in macOS `launchd`.
-
-genie stop
-
-  Stop and unload the managed Genie LaunchAgent (`ai.gpustack.genie`).
-  Exits cleanly without error if no Genie service is running.
-
 Environment variables:
-  Every CLI option above (except repeatable --image and --frames) can also be
-  supplied via its matching GENIE_<OPTION> environment variable (for example
-  --kv-format -> GENIE_KV_FORMAT, --no-prefix-cache -> GENIE_NO_PREFIX_CACHE=1).
-  Explicit CLI arguments always override environment variables.
+  Every CLI option above can also be supplied via its matching GENIE_<OPTION>
+  environment variable (for example --kv-format -> GENIE_KV_FORMAT,
+  --no-prefix-cache -> GENIE_NO_PREFIX_CACHE=1). Explicit CLI arguments always
+  override environment variables.
 
   Runtime domain variables (non-CLI):
     GENIE_CACHE_DIR          cache directory override
@@ -260,6 +264,93 @@ Environment variables:
     HF_TOKEN / HF_HOME / HF_HUB_CACHE / HF_ENDPOINT / HF_HUB_OFFLINE
                              standard Hugging Face Hub download settings
 ";
+
+const START_USAGE: &str = "\
+genie start (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
+               [same options as `genie serve`]
+
+  Install and start Genie as a macOS LaunchAgent (`ai.gpustack.genie`) with
+  auto-start on login (`RunAtLoad = true`). When `--model-hf` or
+  `--speculative-hf` is not yet cached, the background LaunchAgent downloads it
+  automatically while streaming progress to Apple Unified Logging (follow with
+  `genie logs -f` or inspect with `genie list`). Accepts the exact same options
+  and `GENIE_*` environment variables as `genie serve` (run `genie serve --help`
+  for the full list). Logs are routed to Apple Unified Logging
+  (`subsystem == \"ai.gpustack.genie\"`, query via `genie logs`) and mirrored
+  to `~/Library/Logs/genie/genie.{out,err}.log`.
+";
+
+const LOGS_USAGE: &str = "\
+genie logs [-f|--follow] [--last <duration>] [--level <error|warn|info|debug>]
+
+  Show or stream Genie server logs from macOS Apple Unified Logging
+  (`subsystem == \"ai.gpustack.genie\"`), covering both background LaunchAgents
+  (`genie start`) and foreground `genie serve` instances.
+
+  -f, --follow          stream live log entries continuously
+  --last <duration>     lookback window for historical logs (default: 1h)
+  --level <lvl>         minimum log level: error, warn, info (default), debug
+";
+
+const PS_USAGE: &str = "\
+genie ps [-w|--watch] [--interval <duration>]
+
+  Show an htop-style live status dashboard for running Genie services
+  (macOS `launchd` LaunchAgent or foreground `genie serve`), including
+  CPU/GPU utilization, UMA/RSS memory, cold-tier SSD prefix cache occupancy,
+  and active process table.
+
+  -w, --watch             continuously refresh status until Ctrl-C
+  -n, --interval <dur>    refresh interval for --watch (e.g. 500ms, 1s, 2s;
+                          default: 1s, minimum: 200ms)
+";
+
+const STOP_USAGE: &str = "\
+genie stop
+
+  Stop and unload the managed Genie LaunchAgent (`ai.gpustack.genie`) and any
+  running foreground `genie serve` processes. Exits cleanly without error if no
+  Genie service is running.
+";
+
+const LIST_USAGE: &str = "\
+genie list
+  (alias: genie ls)
+
+  List locally downloaded models across the standard Hugging Face Hub cache
+  (`$HF_HUB_CACHE`, `$HF_HOME/hub`, or `~/.cache/huggingface/hub`) and
+  `~/.cache/genie/models`, showing disk occupancy, architecture, quantization,
+  bundled speculator status, readiness, size, and cache source.
+";
+
+const PURGE_USAGE: &str = "\
+genie purge [--models] [--prefix-cache-cold-dir <path>]
+
+  Intercept and stop any running Genie service (`genie start` LaunchAgent or
+  foreground `genie serve`), remove the cold-tier SSD prefix cache, and leave
+  Genie stopped (never restarted automatically).
+
+  --models                         also remove downloaded model caches in
+                                   Hugging Face Hub cache (`models--*` and
+                                   unreferenced shared blobs, preserving
+                                   `datasets--*`) and `~/.cache/genie/models`
+  --prefix-cache-cold-dir <path>   additional or custom prefix cache directory
+                                   to remove
+";
+
+fn subcommand_usage(name: &str) -> Option<&'static str> {
+    match name {
+        "generate" => Some(GENERATE_USAGE),
+        "serve" => Some(SERVE_USAGE),
+        "start" => Some(START_USAGE),
+        "stop" => Some(STOP_USAGE),
+        "ps" => Some(PS_USAGE),
+        "logs" => Some(LOGS_USAGE),
+        "list" | "ls" => Some(LIST_USAGE),
+        "purge" => Some(PURGE_USAGE),
+        _ => None,
+    }
+}
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -1279,10 +1370,21 @@ struct Options {
 
 fn run(arguments: &[String]) -> Result<(), String> {
     let Some(first) = arguments.first() else {
-        return Err(format!("no subcommand given\n\n{USAGE}"));
+        return Err(format!("no subcommand given\n\n{TOP_LEVEL_USAGE}"));
     };
     if first == "--help" || first == "-h" {
-        print!("{USAGE}");
+        print!("{TOP_LEVEL_USAGE}");
+        return Ok(());
+    }
+    if first == "help" {
+        if let Some(sub) = arguments.get(1) {
+            if let Some(help) = subcommand_usage(sub) {
+                print!("{help}");
+                return Ok(());
+            }
+            return Err(format!("unknown subcommand '{sub}'\n\n{TOP_LEVEL_USAGE}"));
+        }
+        print!("{TOP_LEVEL_USAGE}");
         return Ok(());
     }
     if first == "--version" || first == "-V" {
@@ -1304,8 +1406,18 @@ fn run(arguments: &[String]) -> Result<(), String> {
     if first == "logs" {
         return logs_command(&arguments[1..]);
     }
+    if first == "list" || first == "ls" {
+        return list_command(&arguments[1..]);
+    }
+    if first == "purge" {
+        return purge_command(&arguments[1..]);
+    }
     if first != "generate" {
-        return Err(format!("unknown subcommand '{first}'\n\n{USAGE}"));
+        return Err(format!("unknown subcommand '{first}'\n\n{TOP_LEVEL_USAGE}"));
+    }
+    if arguments[1..].iter().any(|a| a == "--help" || a == "-h") {
+        print!("{GENERATE_USAGE}");
+        return Ok(());
     }
     let mut options = parse_with_env(&arguments[1..], env_lookup)?;
     let expert_residency = resolve_expert_residency_policy(
@@ -3563,13 +3675,13 @@ fn parse_with_env(
                 });
                 index += 2;
             }
-            other => return Err(format!("unknown option '{other}'\n\n{USAGE}")),
+            other => return Err(format!("unknown option '{other}'\n\n{GENERATE_USAGE}")),
         }
     }
 
     let model = model_sources
         .resolve("--model", "--model-hf", "GENIE_MODEL", "GENIE_MODEL_HF")?
-        .ok_or_else(|| format!("either --model or --model-hf is required\n\n{USAGE}"))?;
+        .ok_or_else(|| format!("either --model or --model-hf is required\n\n{GENERATE_USAGE}"))?;
     match speculative_sources.resolve(
         "--speculative",
         "--speculative-hf",
@@ -3580,7 +3692,7 @@ fn parse_with_env(
         Some(ModelSource::HfRepo(spec)) => speculative.drafter_hf = Some(spec),
         None => {}
     }
-    let prompt = prompt.ok_or_else(|| format!("--prompt is required\n\n{USAGE}"))?;
+    let prompt = prompt.ok_or_else(|| format!("--prompt is required\n\n{GENERATE_USAGE}"))?;
     if max_tokens == 0 {
         return Err("--max-tokens must be at least 1".to_string());
     }
@@ -4001,12 +4113,13 @@ struct ServeOptions {
 
 fn serve_command(arguments: &[String]) -> Result<(), String> {
     if arguments.iter().any(|a| a == "--help" || a == "-h") {
-        print!("{USAGE}");
+        print!("{SERVE_USAGE}");
         return Ok(());
     }
-    if oslog::should_supervise_oslog(env_lookup) {
+    let supervision = oslog::resolve_serve_log_supervision(env_lookup);
+    if supervision != oslog::ServeLogSupervision::None {
         let log_level = oslog::resolve_serve_log_level(arguments, env_lookup)?;
-        return oslog::run_oslog_supervised_serve(arguments, log_level);
+        return oslog::run_oslog_supervised_serve(arguments, log_level, supervision);
     }
     let options = parse_serve_with_env(arguments, env_lookup)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -4050,21 +4163,12 @@ fn validate_start_arguments(
 
 fn start_command(arguments: &[String]) -> Result<(), String> {
     if arguments.iter().any(|a| a == "--help" || a == "-h") {
-        print!("{USAGE}");
+        print!("{START_USAGE}");
         return Ok(());
     }
     let options = validate_start_arguments(arguments, env_lookup)?;
-    // Download Hugging Face checkpoints in the foreground before starting the
-    // background LaunchAgent so the user sees live progress and the daemon
-    // boots immediately from local cache.
-    let model_hf = match &options.model {
-        ModelSource::HfRepo(spec) => Some(spec),
-        ModelSource::LocalDir(_) => None,
-    };
-    let drafter_hf = options.speculative.drafter_hf.as_ref();
-    if model_hf.is_some() || drafter_hf.is_some() {
-        hub::download_hf_specs_blocking(model_hf, drafter_hf).map_err(|err| err.to_string())?;
-    }
+    let has_hf_source =
+        matches!(options.model, ModelSource::HfRepo(_)) || options.speculative.drafter_hf.is_some();
     let cwd = std::env::current_dir()
         .map_err(|err| format!("failed to resolve current directory: {err}"))?;
     let exe = std::env::current_exe()
@@ -4103,12 +4207,17 @@ fn start_command(arguments: &[String]) -> Result<(), String> {
         oslog::OSLOG_SUBSYSTEM,
         outcome.stderr_log_path.display()
     );
+    if has_hf_source {
+        println!(
+            "genie: uncached Hugging Face weights download in the background; follow with `genie logs -f`"
+        );
+    }
     Ok(())
 }
 
 fn logs_command(arguments: &[String]) -> Result<(), String> {
     if arguments.iter().any(|a| a == "--help" || a == "-h") {
-        print!("{USAGE}");
+        print!("{LOGS_USAGE}");
         return Ok(());
     }
     let options = oslog::parse_logs_args(arguments)?;
@@ -4117,11 +4226,11 @@ fn logs_command(arguments: &[String]) -> Result<(), String> {
 
 fn stop_command(arguments: &[String]) -> Result<(), String> {
     if arguments.iter().any(|a| a == "--help" || a == "-h") {
-        print!("{USAGE}");
+        print!("{STOP_USAGE}");
         return Ok(());
     }
     if let Some(extra) = arguments.first() {
-        return Err(format!("unknown option '{extra}'\n\n{USAGE}"));
+        return Err(format!("unknown option '{extra}'\n\n{STOP_USAGE}"));
     }
     let paths = launchd::LaunchdPaths::current_user(launchd::DEFAULT_LAUNCHD_LABEL)?;
     let outcome = launchd::stop_service(
@@ -4129,29 +4238,186 @@ fn stop_command(arguments: &[String]) -> Result<(), String> {
         &paths,
         launchd::DEFAULT_LAUNCHD_LABEL,
     )?;
+    let standalone_stopped = status::stop_standalone_serve_processes()?;
     if outcome.was_active || outcome.removed_plist {
         println!("genie: stopped launchd service {}", outcome.label);
-    } else {
-        println!("genie: no launchd service running");
+    }
+    if standalone_stopped > 0 {
+        println!(
+            "genie: stopped {standalone_stopped} standalone `genie serve` process{}",
+            if standalone_stopped == 1 { "" } else { "es" }
+        );
+    }
+    if !outcome.was_active && !outcome.removed_plist && standalone_stopped == 0 {
+        println!("genie: no service running");
     }
     Ok(())
 }
 
 fn ps_command(arguments: &[String]) -> Result<(), String> {
     if arguments.iter().any(|a| a == "--help" || a == "-h") {
-        print!("{USAGE}");
+        print!("{PS_USAGE}");
+        return Ok(());
+    }
+    let options =
+        status::parse_status_args(arguments).map_err(|err| format!("{err}\n\n{PS_USAGE}"))?;
+    status::run_status(&options)
+}
+
+fn list_command(arguments: &[String]) -> Result<(), String> {
+    if arguments.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{LIST_USAGE}");
         return Ok(());
     }
     if let Some(extra) = arguments.first() {
-        return Err(format!("unknown option '{extra}'\n\n{USAGE}"));
+        return Err(format!("unknown option '{extra}'\n\n{LIST_USAGE}"));
     }
+    println!("{}", models::run_list());
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct PurgeOptions {
+    models: bool,
+    extra_cold_dir: Option<PathBuf>,
+}
+
+fn parse_purge_args(arguments: &[String]) -> Result<PurgeOptions, String> {
+    let mut options = PurgeOptions::default();
+    let mut i = 0usize;
+    while i < arguments.len() {
+        match arguments[i].as_str() {
+            "--models" => {
+                options.models = true;
+                i += 1;
+            }
+            "--prefix-cache-cold-dir" => {
+                let raw = arguments
+                    .get(i + 1)
+                    .ok_or_else(|| "--prefix-cache-cold-dir requires a path".to_string())?;
+                if raw.trim().is_empty() {
+                    return Err("--prefix-cache-cold-dir must not be empty".to_string());
+                }
+                options.extra_cold_dir = Some(PathBuf::from(raw));
+                i += 2;
+            }
+            other => {
+                return Err(format!("unknown option '{other}'"));
+            }
+        }
+    }
+    Ok(options)
+}
+
+fn purge_command(arguments: &[String]) -> Result<(), String> {
+    if arguments.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{PURGE_USAGE}");
+        return Ok(());
+    }
+    let options = parse_purge_args(arguments).map_err(|err| format!("{err}\n\n{PURGE_USAGE}"))?;
+
+    // Capture any custom cold-tier directory from the LaunchAgent plist before stopping it.
     let paths = launchd::LaunchdPaths::current_user(launchd::DEFAULT_LAUNCHD_LABEL)?;
-    let services = launchd::list_services(
+    let plist_cold_dir = paths
+        .plist_path
+        .is_file()
+        .then(|| std::fs::read_to_string(&paths.plist_path).ok())
+        .flatten()
+        .map(|xml| launchd::parse_plist_summary(&xml))
+        .and_then(|summary| status::extract_cold_cache_settings(&summary).0);
+
+    let stop_outcome = launchd::stop_service(
         &launchd::SystemLaunchctl,
         &paths,
         launchd::DEFAULT_LAUNCHD_LABEL,
     )?;
-    println!("{}", launchd::format_ps_table(&services));
+    let stopped_launchd = stop_outcome.was_active || stop_outcome.removed_plist;
+    if stopped_launchd {
+        println!("genie: stopped launchd service {}", stop_outcome.label);
+    }
+    let standalone_stopped = status::stop_standalone_serve_processes()?;
+    if standalone_stopped > 0 {
+        println!(
+            "genie: stopped {standalone_stopped} standalone `genie serve` process{}",
+            if standalone_stopped == 1 { "" } else { "es" }
+        );
+    }
+    let stopped_any = stopped_launchd || standalone_stopped > 0;
+
+    let mut cold_dirs = Vec::new();
+    let default_cold = status::default_cold_cache_dir();
+    cold_dirs.push(default_cold);
+    if let Some(dir) = plist_cold_dir {
+        if !cold_dirs.contains(&dir) {
+            cold_dirs.push(dir);
+        }
+    }
+    if let Some(dir) = options.extra_cold_dir {
+        if !cold_dirs.contains(&dir) {
+            cold_dirs.push(dir);
+        }
+    }
+
+    let mut prefix_reclaimed = 0u64;
+    let mut cleared_dirs = 0usize;
+    for dir in &cold_dirs {
+        if dir.is_dir() {
+            let bytes = models::dir_real_size_bytes(dir, false);
+            std::fs::remove_dir_all(dir).map_err(|err| {
+                format!(
+                    "failed to remove prefix cache directory '{}': {err}",
+                    dir.display()
+                )
+            })?;
+            prefix_reclaimed = prefix_reclaimed.saturating_add(bytes);
+            cleared_dirs += 1;
+            println!(
+                "genie: purged prefix cache {} ({})",
+                dir.display(),
+                hub::format_bytes(bytes)
+            );
+        }
+    }
+    if cleared_dirs == 0 {
+        println!("genie: prefix cache is already empty");
+    }
+
+    if options.models {
+        let model_report = models::purge_cached_models()?;
+        if model_report.removed_models > 0 || model_report.removed_orphan_blobs > 0 {
+            println!(
+                "genie: purged {} cached model{} and {} orphan blob{} ({})",
+                model_report.removed_models,
+                if model_report.removed_models == 1 {
+                    ""
+                } else {
+                    "s"
+                },
+                model_report.removed_orphan_blobs,
+                if model_report.removed_orphan_blobs == 1 {
+                    ""
+                } else {
+                    "s"
+                },
+                hub::format_bytes(model_report.reclaimed_bytes),
+            );
+        } else {
+            println!("genie: no cached models to purge");
+        }
+        println!(
+            "genie: purge complete (total reclaimed: {})",
+            hub::format_bytes(prefix_reclaimed.saturating_add(model_report.reclaimed_bytes))
+        );
+    } else if cleared_dirs > 0 {
+        println!(
+            "genie: purge complete (reclaimed: {})",
+            hub::format_bytes(prefix_reclaimed)
+        );
+    }
+    if stopped_any {
+        println!("genie: service stopped and left off (not restarted)");
+    }
+
     Ok(())
 }
 
@@ -4530,13 +4796,13 @@ fn parse_serve_with_env(
                 overrides.banned_tokens = Some(tokens);
                 index += 2;
             }
-            other => return Err(format!("unknown option '{other}'\n\n{USAGE}")),
+            other => return Err(format!("unknown option '{other}'\n\n{SERVE_USAGE}")),
         }
     }
 
     let model = model_sources
         .resolve("--model", "--model-hf", "GENIE_MODEL", "GENIE_MODEL_HF")?
-        .ok_or_else(|| format!("either --model or --model-hf is required\n\n{USAGE}"))?;
+        .ok_or_else(|| format!("either --model or --model-hf is required\n\n{SERVE_USAGE}"))?;
     match speculative_sources.resolve(
         "--speculative",
         "--speculative-hf",
@@ -5193,8 +5459,8 @@ mod tests {
             "no inference runs",
         ] {
             assert!(
-                USAGE.contains(expected),
-                "the usage text must document {expected:?}"
+                GENERATE_USAGE.contains(expected),
+                "the generate usage text must document {expected:?}"
             );
         }
         // The four text-only flags keep their documented descriptions.
@@ -5205,8 +5471,8 @@ mod tests {
             "  --context     how many tokens the caches hold, or \"auto\" (default: auto,",
         ] {
             assert!(
-                USAGE.contains(expected),
-                "the usage text must keep {expected:?}"
+                GENERATE_USAGE.contains(expected),
+                "the generate usage text must keep {expected:?}"
             );
         }
     }
@@ -5228,7 +5494,7 @@ mod tests {
             "got {error:?}"
         );
         assert!(parse(&args).is_err());
-        assert!(!USAGE.contains("--apple8-mlp"));
+        assert!(!all_usage_text().contains("--apple8-mlp"));
     }
 
     #[test]
@@ -5301,8 +5567,8 @@ mod tests {
     #[test]
     fn t1_usage_text_documents_the_version_flag() {
         assert!(
-            USAGE.contains("--version"),
-            "USAGE documents the version flag"
+            TOP_LEVEL_USAGE.contains("--version"),
+            "TOP_LEVEL_USAGE documents the version flag"
         );
     }
 
@@ -5467,7 +5733,10 @@ mod tests {
             "--no-speculative-lookup",
             "--speculative-confidence",
         ] {
-            assert!(USAGE.contains(flag), "USAGE documents the flag '{flag}'");
+            assert!(
+                SERVE_USAGE.contains(flag),
+                "SERVE_USAGE documents the flag '{flag}'"
+            );
         }
     }
 
@@ -6193,9 +6462,10 @@ mod tests {
                 "expected unknown option for {removed}, got {err:?}"
             );
         }
-        assert!(!USAGE.contains("--disable-ane-accelerate"));
-        assert!(!USAGE.contains("--queue-capacity"));
-        assert!(!USAGE.contains("--generation-config"));
+        let combined = all_usage_text();
+        assert!(!combined.contains("--disable-ane-accelerate"));
+        assert!(!combined.contains("--queue-capacity"));
+        assert!(!combined.contains("--generation-config"));
     }
 
     #[test]
@@ -7103,7 +7373,7 @@ mod tests {
             "GENIE_NO_GPU_KEEPALIVE=0 must leave gpu_keepalive enabled"
         );
 
-        assert!(USAGE.contains("--no-gpu-keepalive"));
+        assert!(SERVE_USAGE.contains("--no-gpu-keepalive"));
     }
 
     #[test]
@@ -7824,10 +8094,13 @@ mod tests {
             "got {env_conflict:?}"
         );
 
-        // USAGE documents --model-hf and --speculative-hf, and omits --model-hf-repo.
-        assert!(USAGE.contains("--model-hf"));
-        assert!(USAGE.contains("--speculative-hf"));
-        assert!(!USAGE.contains("--model-hf-repo"));
+        // SERVE_USAGE and GENERATE_USAGE document --model-hf and --speculative-hf, and omit --model-hf-repo.
+        let combined = all_usage_text();
+        assert!(SERVE_USAGE.contains("--model-hf"));
+        assert!(SERVE_USAGE.contains("--speculative-hf"));
+        assert!(GENERATE_USAGE.contains("--model-hf"));
+        assert!(GENERATE_USAGE.contains("--speculative-hf"));
+        assert!(!combined.contains("--model-hf-repo"));
     }
 
     #[test]
@@ -7907,7 +8180,7 @@ mod tests {
             "mid-forward non-blocking splits",
         ] {
             assert_eq!(
-                USAGE.matches(gated).count(),
+                GENERATE_USAGE.matches(gated).count() + SERVE_USAGE.matches(gated).count(),
                 2,
                 "both generate and serve --no-async-schedule help blocks must list '{gated}'"
             );
@@ -7992,8 +8265,9 @@ mod tests {
         .expect("serve CLI overrides falsy env");
         assert!(serve_env_off_cli_on.disable_expert_streaming);
 
-        assert!(USAGE.contains("--no-expert-streaming"));
-        assert!(USAGE.contains("GENIE_EXPERT_CACHE_BYTES"));
+        assert!(SERVE_USAGE.contains("--no-expert-streaming"));
+        assert!(GENERATE_USAGE.contains("--no-expert-streaming"));
+        assert!(SERVE_USAGE.contains("GENIE_EXPERT_CACHE_BYTES"));
     }
 
     #[test]
@@ -8292,7 +8566,7 @@ mod tests {
 
     #[test]
     fn draft_model_flag_alias_and_qwen4_bundled_speculator_discovery() {
-        assert!(USAGE.contains("--draft-model"));
+        assert!(SERVE_USAGE.contains("--draft-model"));
 
         let serve_opts = parse_serve(&arguments(&[
             "--model",
@@ -8390,11 +8664,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn all_usage_text() -> String {
+        [
+            TOP_LEVEL_USAGE,
+            GENERATE_USAGE,
+            SERVE_USAGE,
+            START_USAGE,
+            STOP_USAGE,
+            PS_USAGE,
+            LOGS_USAGE,
+            LIST_USAGE,
+            PURGE_USAGE,
+        ]
+        .join("\n")
+    }
+
+    #[test]
+    fn top_level_help_lists_only_subcommands_and_subcommand_help_is_scoped() {
+        for sub in [
+            "generate", "serve", "start", "stop", "ps", "logs", "list", "purge",
+        ] {
+            assert!(
+                TOP_LEVEL_USAGE.contains(sub),
+                "TOP_LEVEL_USAGE must list subcommand '{sub}'"
+            );
+            assert!(
+                subcommand_usage(sub).is_some(),
+                "subcommand_usage must return dedicated help for '{sub}'"
+            );
+        }
+        assert_eq!(subcommand_usage("status"), None);
+        assert_eq!(subcommand_usage("ls"), Some(LIST_USAGE));
+        assert!(
+            !TOP_LEVEL_USAGE.contains("--prefix-cache-hot-bytes"),
+            "TOP_LEVEL_USAGE must stay compact and omit subcommand flags"
+        );
+        assert!(
+            !TOP_LEVEL_USAGE.contains("--max-tokens"),
+            "TOP_LEVEL_USAGE must omit generate-only flags"
+        );
+        assert!(PS_USAGE.contains("--watch"));
+        assert!(PURGE_USAGE.contains("--models"));
+        assert!(LIST_USAGE.contains("genie list"));
+    }
+
+    #[test]
+    fn parse_purge_args_handles_models_cold_dir_and_rejects_unknown() {
+        assert_eq!(parse_purge_args(&[]).unwrap(), PurgeOptions::default());
+        assert_eq!(
+            parse_purge_args(&arguments(&["--models"])).unwrap(),
+            PurgeOptions {
+                models: true,
+                extra_cold_dir: None,
+            }
+        );
+        assert_eq!(
+            parse_purge_args(&arguments(&[
+                "--models",
+                "--prefix-cache-cold-dir",
+                "/tmp/custom-cold",
+            ]))
+            .unwrap(),
+            PurgeOptions {
+                models: true,
+                extra_cold_dir: Some(PathBuf::from("/tmp/custom-cold")),
+            }
+        );
+        assert!(parse_purge_args(&arguments(&["--unknown"])).is_err());
+        assert!(parse_purge_args(&arguments(&["--prefix-cache-cold-dir"])).is_err());
+    }
+
     #[test]
     fn start_stop_ps_usage_and_argument_validation() {
-        assert!(USAGE.contains("genie start"));
-        assert!(USAGE.contains("genie ps"));
-        assert!(USAGE.contains("genie stop"));
+        assert!(START_USAGE.contains("genie start"));
+        assert!(PS_USAGE.contains("genie ps"));
+        assert!(STOP_USAGE.contains("genie stop"));
 
         // Default serve/start host is `0.0.0.0` and served model name is `"genie"`.
         let default_host = parse_serve(&arguments(&["--model", "/tmp/model"])).unwrap();

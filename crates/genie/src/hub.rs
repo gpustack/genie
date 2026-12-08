@@ -4,21 +4,40 @@
 //! `$HF_HOME/hub`, or `~/.cache/huggingface/hub`) using the exact snapshot/blob
 //! layout shared by `hf`, `mlx-lm`, `mlx-vlm`, and `transformers`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use hf_hub::progress::{DownloadEvent, ProgressEvent, ProgressHandler};
+use hf_hub::progress::{DownloadEvent, FileStatus, ProgressEvent, ProgressHandler};
 use hf_hub::HFClient;
 
 /// Standard Hugging Face environment variable for offline cache-only resolution.
 pub const HF_HUB_OFFLINE_ENV: &str = "HF_HUB_OFFLINE";
 
-/// Minimum interval between progress updates written to stderr.
-const PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
+/// Environment variable overriding the Hugging Face Hub cache directory directly.
+pub const HF_HUB_CACHE_ENV: &str = "HF_HUB_CACHE";
+
+/// Environment variable overriding the root Hugging Face home directory (`$HF_HOME/hub`).
+pub const HF_HOME_ENV: &str = "HF_HOME";
+
+/// Minimum interval between in-place TTY progress bar refreshes.
+const TTY_PROGRESS_INTERVAL: Duration = Duration::from_millis(120);
+
+/// Minimum interval between non-TTY stderr progress log lines when bytes advance.
+const NON_TTY_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Heartbeat interval on non-TTY stderr while waiting for the next Xet chunk.
+const NON_TTY_STALL_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Minimum interval between lightweight `blobs/` disk-size probes for Xet fallback.
+const DISK_PROBE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Character width of the graphical bar rendered on interactive TTY stderr.
+const TTY_BAR_WIDTH: usize = 24;
 
 /// Parsed Hugging Face Hub repository specification:
 /// `<owner>/<repo>[/<subdir>][@<revision>]`.
@@ -280,7 +299,37 @@ fn is_hf_offline() -> bool {
     })
 }
 
-fn format_bytes(bytes: u64) -> String {
+/// Resolve the standard Hugging Face Hub cache directory using the same
+/// precedence as `hf-hub` (`$HF_HUB_CACHE` > `$HF_HOME/hub` > `~/.cache/huggingface/hub`).
+pub fn resolve_hf_hub_cache_dir_with(env: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    if let Some(hub_cache) = env(HF_HUB_CACHE_ENV) {
+        let trimmed = hub_cache.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Some(hf_home) = env(HF_HOME_ENV) {
+        let trimmed = hf_home.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("hub"));
+        }
+    }
+    env("HOME")
+        .filter(|home| !home.trim().is_empty())
+        .map(|home| {
+            PathBuf::from(home)
+                .join(".cache")
+                .join("huggingface")
+                .join("hub")
+        })
+}
+
+/// Resolve the standard Hugging Face Hub cache directory from process environment.
+pub fn resolve_hf_hub_cache_dir() -> Option<PathBuf> {
+    resolve_hf_hub_cache_dir_with(&|key| std::env::var(key).ok())
+}
+
+pub(crate) fn format_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -296,38 +345,263 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+pub(crate) fn format_clock_duration(secs: u64) -> String {
+    let hours = secs / 3600;
+    let mins = (secs % 3600) / 60;
+    let rem = secs % 60;
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{rem:02}")
+    } else {
+        format!("{mins:02}:{rem:02}")
+    }
+}
+
+fn render_bar(fraction: f64, width: usize) -> String {
+    const BLOCKS: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
+    let clamped = fraction.clamp(0.0, 1.0);
+    let total_eighths = (clamped * (width as f64) * 8.0).round() as usize;
+    let full = (total_eighths / 8).min(width);
+    let rem = total_eighths % 8;
+
+    let mut out = String::with_capacity(width * 3);
+    for _ in 0..full {
+        out.push('█');
+    }
+    if full < width {
+        out.push(BLOCKS[rem]);
+        for _ in (full + 1)..width {
+            out.push(' ');
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ProgressSnapshot {
+    completed_bytes: u64,
+    total_bytes: u64,
+    completed_files: usize,
+    total_files: usize,
+    elapsed_secs: f64,
+    rate_bps: Option<f64>,
+}
+
+fn format_tty_progress_bar(label: &str, snap: ProgressSnapshot) -> String {
+    let total = snap.total_bytes.max(1);
+    let completed = snap.completed_bytes.min(total);
+    let fraction = (completed as f64 / total as f64).clamp(0.0, 1.0);
+    let pct = (fraction * 100.0).min(100.0);
+    let bar = render_bar(fraction, TTY_BAR_WIDTH);
+    let elapsed = format_clock_duration(snap.elapsed_secs.max(0.0) as u64);
+
+    let files_part = if snap.total_files > 0 {
+        format!(
+            " ({}/{} files)",
+            snap.completed_files.min(snap.total_files),
+            snap.total_files
+        )
+    } else {
+        String::new()
+    };
+
+    let timing_part = match snap.rate_bps {
+        Some(bps) if bps > 0.0 => {
+            let eta_secs = if completed < total {
+                ((total - completed) as f64 / bps).round().max(0.0) as u64
+            } else {
+                0
+            };
+            format!(
+                "[{elapsed}<{}, {}/s]",
+                format_clock_duration(eta_secs),
+                format_bytes(bps as u64),
+            )
+        }
+        _ => format!("[{elapsed}]"),
+    };
+
+    format!(
+        "Fetching {label}{files_part}: {pct:3.0}% |{bar}| {}/{} {timing_part}",
+        format_bytes(completed),
+        format_bytes(snap.total_bytes),
+    )
+}
+
+fn format_non_tty_progress_line(label: &str, snap: ProgressSnapshot) -> String {
+    let total = snap.total_bytes.max(1);
+    let completed = snap.completed_bytes.min(total);
+    let fraction = (completed as f64 / total as f64).clamp(0.0, 1.0);
+    let pct = (fraction * 100.0).min(100.0);
+    let bar = render_bar(fraction, TTY_BAR_WIDTH);
+    let elapsed = format_clock_duration(snap.elapsed_secs.max(0.0) as u64);
+    let files_part = if snap.total_files > 0 {
+        format!(
+            " ({}/{} files)",
+            snap.completed_files.min(snap.total_files),
+            snap.total_files
+        )
+    } else {
+        String::new()
+    };
+    let timing_part = match snap.rate_bps {
+        Some(bps) if bps > 0.0 => {
+            let eta_secs = if completed < total {
+                ((total - completed) as f64 / bps).round().max(0.0) as u64
+            } else {
+                0
+            };
+            format!(
+                "[{elapsed}<{}, {}/s]",
+                format_clock_duration(eta_secs),
+                format_bytes(bps as u64),
+            )
+        }
+        _ => format!("[{elapsed}]"),
+    };
+    format!(
+        "genie: downloading {label}{files_part}: {pct:3.0}% |{bar}| {}/{} {timing_part}",
+        format_bytes(completed),
+        format_bytes(snap.total_bytes),
+    )
+}
+
+fn sum_blobs_dir_bytes(blobs_dir: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(blobs_dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+fn repo_blobs_dir(spec: &HfRepoSpec) -> Option<PathBuf> {
+    let hub_dir = resolve_hf_hub_cache_dir()?;
+    Some(
+        hub_dir
+            .join(format!("models--{}--{}", spec.owner(), spec.repo_name()))
+            .join("blobs"),
+    )
+}
+
 struct ProgressState {
     started_at: Instant,
     last_reported_at: Option<Instant>,
-    total_bytes: u64,
+    last_disk_probe_at: Option<Instant>,
+    start_total_bytes: u64,
+    aggregate_total_bytes: u64,
+    aggregate_completed_bytes: u64,
+    initial_blobs_bytes: u64,
+    disk_delta_bytes: u64,
     saw_aggregate: bool,
     file_bytes: HashMap<String, u64>,
+    completed_files: HashSet<String>,
+    last_logged_completed: u64,
+    last_logged_files: usize,
+    last_rate_bps: Option<f64>,
+    tty_line_active: bool,
 }
 
-/// Concise, throttled stderr progress handler for `hf-hub` snapshot downloads.
+impl ProgressState {
+    fn snapshot(&self, total_files: usize, now: Instant) -> ProgressSnapshot {
+        let file_sum: u64 = self.file_bytes.values().copied().sum();
+        let total_bytes = self
+            .start_total_bytes
+            .max(self.aggregate_total_bytes)
+            .max(file_sum);
+        let raw_completed = self
+            .aggregate_completed_bytes
+            .max(file_sum)
+            .max(self.disk_delta_bytes);
+        let completed_bytes = if total_bytes > 0 {
+            raw_completed.min(total_bytes)
+        } else {
+            raw_completed
+        };
+        let elapsed_secs = now.duration_since(self.started_at).as_secs_f64();
+        let rate_bps = self.last_rate_bps.filter(|r| *r > 0.0).or_else(|| {
+            (elapsed_secs > 0.25 && completed_bytes > 0)
+                .then(|| completed_bytes as f64 / elapsed_secs)
+        });
+        ProgressSnapshot {
+            completed_bytes,
+            total_bytes,
+            completed_files: self.completed_files.len(),
+            total_files,
+            elapsed_secs,
+            rate_bps,
+        }
+    }
+}
+
+/// Interactive HF-style TTY progress bar and clean non-TTY progress logger for
+/// `hf-hub` snapshot downloads.
 ///
-/// Handles both Xet (`AggregateProgress`) and HTTP/mirror (`Progress { files }`)
-/// download paths. Never logs tokens or credentials and never blocks tasks.
+/// Reconciles `Start.total_bytes`, Xet `AggregateProgress` (whose active window
+/// can be smaller than the full repository total), per-file `Progress` deltas,
+/// and live `blobs/` disk growth so totals never shrink and Xet `.incomplete`
+/// progress renders smoothly in both TTY and `genie logs -f`.
 struct HfProgressReporter {
     label: String,
+    blobs_dir: Option<PathBuf>,
+    is_tty: bool,
     start_seen: AtomicBool,
     total_files: AtomicUsize,
     state: Mutex<ProgressState>,
 }
 
 impl HfProgressReporter {
-    fn new(label: String) -> Self {
+    fn new(label: String, blobs_dir: Option<PathBuf>) -> Self {
+        Self::with_tty(label, blobs_dir, std::io::stderr().is_terminal())
+    }
+
+    fn with_tty(label: String, blobs_dir: Option<PathBuf>, is_tty: bool) -> Self {
         Self {
             label,
+            blobs_dir,
+            is_tty,
             start_seen: AtomicBool::new(false),
             total_files: AtomicUsize::new(0),
             state: Mutex::new(ProgressState {
                 started_at: Instant::now(),
                 last_reported_at: None,
-                total_bytes: 0,
+                last_disk_probe_at: None,
+                start_total_bytes: 0,
+                aggregate_total_bytes: 0,
+                aggregate_completed_bytes: 0,
+                initial_blobs_bytes: 0,
+                disk_delta_bytes: 0,
                 saw_aggregate: false,
                 file_bytes: HashMap::new(),
+                completed_files: HashSet::new(),
+                last_logged_completed: 0,
+                last_logged_files: 0,
+                last_rate_bps: None,
+                tty_line_active: false,
             }),
+        }
+    }
+
+    fn refresh_disk_progress_locked(&self, guard: &mut ProgressState, now: Instant) {
+        let Some(ref dir) = self.blobs_dir else {
+            return;
+        };
+        let due = guard
+            .last_disk_probe_at
+            .is_none_or(|prev| now.duration_since(prev) >= DISK_PROBE_INTERVAL);
+        if !due {
+            return;
+        }
+        guard.last_disk_probe_at = Some(now);
+        let current = sum_blobs_dir_bytes(dir);
+        let delta = current.saturating_sub(guard.initial_blobs_bytes);
+        if delta > guard.disk_delta_bytes {
+            guard.disk_delta_bytes = delta;
         }
     }
 
@@ -337,25 +611,76 @@ impl HfProgressReporter {
             .then(|| self.total_files.load(Ordering::Acquire))
     }
 
-    fn emit_line(&self, completed: u64, total: u64, rate: Option<f64>) {
-        if total == 0 {
+    fn render_tty(&self, snap: ProgressSnapshot, finish_line: bool) {
+        if snap.total_bytes == 0 {
             return;
         }
-        let pct = (completed as f64 / total as f64 * 100.0).min(100.0);
-        match rate {
-            Some(bps) if bps > 0.0 => eprintln!(
-                "genie: downloading {}: {}/{} ({pct:.0}%, {}/s)",
-                self.label,
-                format_bytes(completed),
-                format_bytes(total),
-                format_bytes(bps as u64),
-            ),
-            _ => eprintln!(
-                "genie: downloading {}: {}/{} ({pct:.0}%)",
-                self.label,
-                format_bytes(completed),
-                format_bytes(total),
-            ),
+        let line = format_tty_progress_bar(&self.label, snap);
+        let mut stderr = std::io::stderr().lock();
+        if finish_line {
+            let _ = writeln!(stderr, "\r\x1b[2K{line}");
+        } else {
+            let _ = write!(stderr, "\r\x1b[2K{line}");
+        }
+        let _ = stderr.flush();
+    }
+
+    fn maybe_emit_locked(
+        &self,
+        guard: &mut ProgressState,
+        now: Instant,
+        force: bool,
+    ) -> Option<ProgressSnapshot> {
+        self.refresh_disk_progress_locked(guard, now);
+        let total_files = self.total_files.load(Ordering::Acquire);
+        let snap = guard.snapshot(total_files, now);
+        if snap.total_bytes == 0 {
+            return None;
+        }
+        let done = snap.completed_bytes >= snap.total_bytes;
+        if self.is_tty {
+            let elapsed_ok = guard
+                .last_reported_at
+                .is_none_or(|prev| now.duration_since(prev) >= TTY_PROGRESS_INTERVAL);
+            if force || done || elapsed_ok {
+                guard.last_reported_at = Some(now);
+                guard.tty_line_active = true;
+                return Some(snap);
+            }
+            return None;
+        }
+
+        let progressed = snap.completed_bytes > guard.last_logged_completed
+            || snap.completed_files > guard.last_logged_files;
+        let elapsed_since = guard
+            .last_reported_at
+            .map(|prev| now.duration_since(prev))
+            .unwrap_or(Duration::MAX);
+        let should_log = force
+            || done
+            || (progressed && elapsed_since >= NON_TTY_PROGRESS_INTERVAL)
+            || (!progressed && elapsed_since >= NON_TTY_STALL_HEARTBEAT_INTERVAL);
+        if should_log {
+            guard.last_reported_at = Some(now);
+            guard.last_logged_completed = snap.completed_bytes;
+            guard.last_logged_files = snap.completed_files;
+            return Some(snap);
+        }
+        None
+    }
+}
+
+impl Drop for HfProgressReporter {
+    fn drop(&mut self) {
+        if self.is_tty {
+            if let Ok(mut guard) = self.state.lock() {
+                if guard.tty_line_active {
+                    let mut stderr = std::io::stderr().lock();
+                    let _ = writeln!(stderr);
+                    let _ = stderr.flush();
+                    guard.tty_line_active = false;
+                }
+            }
         }
     }
 }
@@ -373,14 +698,38 @@ impl ProgressHandler for HfProgressReporter {
                 self.total_files.store(*total_files, Ordering::Release);
                 self.start_seen.store(true, Ordering::Release);
                 let now = Instant::now();
-                if let Ok(mut guard) = self.state.lock() {
+                let initial_blobs = self
+                    .blobs_dir
+                    .as_deref()
+                    .map(sum_blobs_dir_bytes)
+                    .unwrap_or(0);
+                let initial_tty = if let Ok(mut guard) = self.state.lock() {
                     guard.started_at = now;
-                    guard.total_bytes = *total_bytes;
-                    guard.last_reported_at = Some(now);
+                    guard.start_total_bytes = *total_bytes;
+                    guard.aggregate_total_bytes = 0;
+                    guard.aggregate_completed_bytes = 0;
+                    guard.initial_blobs_bytes = initial_blobs;
+                    guard.disk_delta_bytes = 0;
+                    guard.last_disk_probe_at = Some(now);
                     guard.saw_aggregate = false;
                     guard.file_bytes.clear();
-                }
-                if *total_bytes > 0 {
+                    guard.completed_files.clear();
+                    guard.last_logged_completed = 0;
+                    guard.last_logged_files = 0;
+                    guard.last_rate_bps = None;
+                    guard.last_reported_at = Some(now);
+                    if self.is_tty && *total_bytes > 0 {
+                        guard.tty_line_active = true;
+                        Some(guard.snapshot(*total_files, now))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(snap) = initial_tty {
+                    self.render_tty(snap, false);
+                } else if *total_bytes > 0 {
                     eprintln!(
                         "genie: downloading {} ({total_files} file{}, {})",
                         self.label,
@@ -404,25 +753,25 @@ impl ProgressHandler for HfProgressReporter {
                 let emit = match self.state.lock() {
                     Ok(mut guard) => {
                         guard.saw_aggregate = true;
-                        let done = *total_bytes > 0 && *bytes_completed >= *total_bytes;
-                        let elapsed_ok = guard
-                            .last_reported_at
-                            .is_none_or(|prev| now.duration_since(prev) >= PROGRESS_INTERVAL);
-                        if done || elapsed_ok {
-                            guard.last_reported_at = Some(now);
-                            let rate = bytes_per_sec.filter(|r| *r > 0.0).or_else(|| {
-                                let secs = now.duration_since(guard.started_at).as_secs_f64();
-                                (secs > 0.1).then(|| *bytes_completed as f64 / secs)
-                            });
-                            Some((*bytes_completed, *total_bytes, rate))
-                        } else {
-                            None
+                        if *total_bytes > guard.aggregate_total_bytes {
+                            guard.aggregate_total_bytes = *total_bytes;
                         }
+                        if *bytes_completed > guard.aggregate_completed_bytes {
+                            guard.aggregate_completed_bytes = *bytes_completed;
+                        }
+                        if let Some(rate) = bytes_per_sec.filter(|r| *r > 0.0) {
+                            guard.last_rate_bps = Some(rate);
+                        }
+                        self.maybe_emit_locked(&mut guard, now, false)
                     }
                     Err(_) => None,
                 };
-                if let Some((completed, total, rate)) = emit {
-                    self.emit_line(completed, total, rate);
+                if let Some(snap) = emit {
+                    if self.is_tty {
+                        self.render_tty(snap, false);
+                    } else {
+                        eprintln!("{}", format_non_tty_progress_line(&self.label, snap));
+                    }
                 }
             }
             DownloadEvent::Progress { files } => {
@@ -434,40 +783,50 @@ impl ProgressHandler for HfProgressReporter {
                             if file.bytes_completed > *entry {
                                 *entry = file.bytes_completed;
                             }
-                        }
-                        if guard.saw_aggregate {
-                            None
-                        } else {
-                            let completed: u64 = guard.file_bytes.values().copied().sum();
-                            let total = guard.total_bytes.max(completed);
-                            let done = total > 0 && completed >= total;
-                            let elapsed_ok = guard
-                                .last_reported_at
-                                .is_none_or(|prev| now.duration_since(prev) >= PROGRESS_INTERVAL);
-                            if total > 0 && (done || elapsed_ok) {
-                                guard.last_reported_at = Some(now);
-                                let secs = now.duration_since(guard.started_at).as_secs_f64();
-                                let rate = (secs > 0.1).then(|| completed as f64 / secs);
-                                Some((completed, total, rate))
-                            } else {
-                                None
+                            if matches!(file.status, FileStatus::Complete) {
+                                guard.completed_files.insert(file.filename.clone());
                             }
                         }
+                        self.maybe_emit_locked(&mut guard, now, false)
                     }
                     Err(_) => None,
                 };
-                if let Some((completed, total, rate)) = emit {
-                    self.emit_line(completed, total, rate);
+                if let Some(snap) = emit {
+                    if self.is_tty {
+                        self.render_tty(snap, false);
+                    } else {
+                        eprintln!("{}", format_non_tty_progress_line(&self.label, snap));
+                    }
                 }
             }
             DownloadEvent::Complete => {
-                let had_transfer = self
-                    .state
-                    .lock()
-                    .map(|guard| guard.total_bytes > 0)
-                    .unwrap_or(false);
-                if had_transfer {
-                    eprintln!("genie: download complete for {}", self.label);
+                let now = Instant::now();
+                let total_files = self.total_files.load(Ordering::Acquire);
+                let final_snap = self.state.lock().ok().and_then(|mut guard| {
+                    let had_transfer =
+                        guard.start_total_bytes > 0 || guard.aggregate_total_bytes > 0;
+                    if !had_transfer {
+                        return None;
+                    }
+                    let mut snap = guard.snapshot(total_files, now);
+                    snap.completed_bytes = snap.total_bytes;
+                    if total_files > 0 {
+                        snap.completed_files = total_files;
+                    }
+                    guard.tty_line_active = false;
+                    Some(snap)
+                });
+                if let Some(snap) = final_snap {
+                    if self.is_tty {
+                        self.render_tty(snap, true);
+                    } else {
+                        eprintln!(
+                            "genie: download complete for {} ({}, {})",
+                            self.label,
+                            format_bytes(snap.total_bytes),
+                            format_clock_duration(snap.elapsed_secs.max(0.0) as u64),
+                        );
+                    }
                 }
             }
         }
@@ -484,7 +843,7 @@ pub async fn download_hf_repo_with_client(
     eprintln!("genie: resolving Hugging Face repo {label}...");
 
     let repo = client.model(spec.owner(), spec.repo_name());
-    let reporter = Arc::new(HfProgressReporter::new(label.clone()));
+    let reporter = Arc::new(HfProgressReporter::new(label.clone(), repo_blobs_dir(spec)));
     let allow_patterns = spec
         .subdir()
         .map(|subdir| vec![subdir_allow_pattern(subdir)]);
@@ -694,7 +1053,7 @@ mod tests {
     fn progress_reporter_aggregates_per_file_http_progress_without_xet_aggregate() {
         use hf_hub::progress::{FileProgress, FileStatus};
 
-        let reporter = HfProgressReporter::new("owner/repo".to_string());
+        let reporter = HfProgressReporter::new("owner/repo".to_string(), None);
         reporter.on_progress(&ProgressEvent::Download(DownloadEvent::Start {
             total_files: 2,
             total_bytes: 1000,
@@ -719,5 +1078,101 @@ mod tests {
         let guard = reporter.state.lock().expect("state lock");
         assert!(!guard.saw_aggregate);
         assert_eq!(guard.file_bytes.values().copied().sum::<u64>(), 650);
+    }
+
+    #[test]
+    fn progress_reporter_preserves_start_total_when_xet_aggregate_reports_partial_window() {
+        let reporter = HfProgressReporter::with_tty("gpustack/qwen4".to_string(), None, false);
+        let full_total = 32 * 1024 * 1024 * 1024u64;
+        let partial_window = 8 * 1024 * 1024 * 1024u64;
+        reporter.on_progress(&ProgressEvent::Download(DownloadEvent::Start {
+            total_files: 50,
+            total_bytes: full_total,
+        }));
+        reporter.on_progress(&ProgressEvent::Download(DownloadEvent::AggregateProgress {
+            bytes_completed: 0,
+            total_bytes: partial_window,
+            bytes_per_sec: None,
+        }));
+
+        let guard = reporter.state.lock().expect("state lock");
+        let snap = guard.snapshot(50, Instant::now());
+        assert_eq!(
+            snap.total_bytes, full_total,
+            "partial Xet active-window total must never shrink Start.total_bytes"
+        );
+        assert_eq!(snap.completed_bytes, 0);
+    }
+
+    #[test]
+    fn progress_reporter_non_tty_suppresses_zero_byte_spam_within_heartbeat_window() {
+        let reporter = HfProgressReporter::with_tty("gpustack/qwen4".to_string(), None, false);
+        let start = Instant::now();
+        {
+            let mut guard = reporter.state.lock().expect("state lock");
+            guard.started_at = start;
+            guard.start_total_bytes = 10_000;
+            guard.aggregate_completed_bytes = 500;
+            guard.last_logged_completed = 500;
+            guard.last_reported_at = Some(start);
+            assert!(
+                reporter
+                    .maybe_emit_locked(&mut guard, start + Duration::from_millis(500), false)
+                    .is_none(),
+                "unchanged state must not spam faster than the heartbeat interval"
+            );
+            assert!(
+                reporter
+                    .maybe_emit_locked(&mut guard, start + Duration::from_secs(3), false)
+                    .is_some(),
+                "heartbeat must still emit during mid-download Xet pauses so genie logs -f stays live"
+            );
+        }
+    }
+
+    #[test]
+    fn tty_progress_bar_formats_hf_style_bar_and_eta() {
+        let bar = format_tty_progress_bar(
+            "gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic",
+            ProgressSnapshot {
+                completed_bytes: 10 * 1024 * 1024 * 1024,
+                total_bytes: 20 * 1024 * 1024 * 1024,
+                completed_files: 12,
+                total_files: 50,
+                elapsed_secs: 72.0,
+                rate_bps: Some(100.0 * 1024.0 * 1024.0),
+            },
+        );
+        assert!(bar
+            .starts_with("Fetching gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic (12/50 files):  50% |"));
+        assert!(bar.contains("10.00 GiB/20.00 GiB"));
+        assert!(bar.contains("[01:12<01:42, 100.0 MiB/s]"));
+    }
+
+    #[test]
+    fn resolve_hf_hub_cache_dir_follows_standard_env_precedence() {
+        let explicit = resolve_hf_hub_cache_dir_with(&|k| match k {
+            "HF_HUB_CACHE" => Some("/custom/hub".to_string()),
+            "HF_HOME" => Some("/ignored/home".to_string()),
+            "HOME" => Some("/Users/test".to_string()),
+            _ => None,
+        });
+        assert_eq!(explicit, Some(PathBuf::from("/custom/hub")));
+
+        let hf_home = resolve_hf_hub_cache_dir_with(&|k| match k {
+            "HF_HOME" => Some("/custom/hf".to_string()),
+            "HOME" => Some("/Users/test".to_string()),
+            _ => None,
+        });
+        assert_eq!(hf_home, Some(PathBuf::from("/custom/hf/hub")));
+
+        let fallback = resolve_hf_hub_cache_dir_with(&|k| match k {
+            "HOME" => Some("/Users/test".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            fallback,
+            Some(PathBuf::from("/Users/test/.cache/huggingface/hub"))
+        );
     }
 }

@@ -11,7 +11,7 @@
 //! and prints clean Genie-formatted log lines (`YYYY-MM-DD HH:MM:SS.mmm [LEVEL] msg`).
 
 use std::ffi::{c_char, c_void, CString};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::thread;
@@ -317,12 +317,78 @@ pub fn format_ndjson_line(raw_line: &str, max_level: LogLevel) -> Option<String>
     Some(format!("{ts} [{}] {message}", event_level.tag()))
 }
 
+/// Whether a formatted `genie logs` line is an incremental download progress bar
+/// that should update in-place when streaming to an interactive terminal (`genie logs -f`).
+pub fn is_download_progress_line(formatted: &str) -> bool {
+    formatted.contains("genie: downloading ") && formatted.contains('|')
+}
+
+/// Default lookback window when `genie logs -f` starts without an explicit `--last`
+/// so the user immediately sees recent startup / download progress before streaming.
+const DEFAULT_FOLLOW_TAIL_WINDOW: &str = "5m";
+
+/// Maximum number of recent historical lines printed before entering live `-f` stream
+/// when `--last` was not explicitly requested.
+const DEFAULT_FOLLOW_TAIL_LINES: usize = 20;
+
 /// Execute `genie logs` against macOS Apple Unified Logging (`/usr/bin/log`),
 /// parsing NDJSON events into clean Genie-formatted output.
 pub fn run_logs(options: &LogsOptions) -> Result<(), String> {
     if !cfg!(target_os = "macos") {
         return Err("Apple Unified Logging (`genie logs`) is only supported on macOS".to_string());
     }
+    let in_place_progress = options.follow && std::io::stdout().is_terminal();
+    let mut progress_active = false;
+
+    // When `genie logs -f` is invoked without `--last`, show a short recent tail
+    // (collapsing consecutive download progress bars into the latest bar) so the
+    // terminal never sits blank while waiting for the next log event.
+    if options.follow && options.last.is_none() {
+        let tail_opts = LogsOptions {
+            follow: false,
+            last: Some(DEFAULT_FOLLOW_TAIL_WINDOW.to_string()),
+            level: options.level,
+        };
+        if let Some(show_args) = build_log_commands(&tail_opts, OSLOG_SUBSYSTEM)
+            .into_iter()
+            .next()
+        {
+            if let Ok(output) = Command::new("/usr/bin/log").args(&show_args).output() {
+                if output.status.success() {
+                    let mut recent: Vec<String> = Vec::new();
+                    for line in String::from_utf8_lossy(&output.stdout).lines() {
+                        if let Some(formatted) = format_ndjson_line(line, options.level) {
+                            if is_download_progress_line(&formatted)
+                                && recent
+                                    .last()
+                                    .is_some_and(|prev| is_download_progress_line(prev))
+                            {
+                                *recent.last_mut().expect("checked non-empty") = formatted;
+                            } else {
+                                recent.push(formatted);
+                            }
+                        }
+                    }
+                    let start = recent.len().saturating_sub(DEFAULT_FOLLOW_TAIL_LINES);
+                    let mut out = std::io::stdout().lock();
+                    for line in &recent[start..] {
+                        if in_place_progress && is_download_progress_line(line) {
+                            progress_active = true;
+                            let _ = write!(out, "\r\x1b[2K{line}");
+                        } else {
+                            if progress_active {
+                                let _ = writeln!(out);
+                                progress_active = false;
+                            }
+                            let _ = writeln!(out, "{line}");
+                        }
+                    }
+                    let _ = out.flush();
+                }
+            }
+        }
+    }
+
     for args in build_log_commands(options, OSLOG_SUBSYSTEM) {
         let mut child = Command::new("/usr/bin/log")
             .args(&args)
@@ -336,12 +402,27 @@ pub fn run_logs(options: &LogsOptions) -> Result<(), String> {
             let mut out = std::io::stdout().lock();
             for line in reader.lines().map_while(Result::ok) {
                 if let Some(formatted) = format_ndjson_line(&line, options.level) {
-                    if writeln!(out, "{formatted}").is_err() || out.flush().is_err() {
+                    let write_res = if in_place_progress && is_download_progress_line(&formatted) {
+                        progress_active = true;
+                        write!(out, "\r\x1b[2K{formatted}")
+                    } else {
+                        if progress_active {
+                            let _ = writeln!(out);
+                            progress_active = false;
+                        }
+                        writeln!(out, "{formatted}")
+                    };
+                    if write_res.is_err() || out.flush().is_err() {
                         let _ = child.kill();
                         let _ = child.wait();
                         return Ok(());
                     }
                 }
+            }
+            if progress_active {
+                let _ = writeln!(out);
+                let _ = out.flush();
+                progress_active = false;
             }
         }
 
@@ -359,18 +440,40 @@ pub fn run_logs(options: &LogsOptions) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether `genie serve` should launch the AUL log-forwarding supervisor.
-pub fn should_supervise_oslog(env: impl Fn(&str) -> Option<String>) -> bool {
+/// Log supervision mode selected for `genie serve`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServeLogSupervision {
+    /// Run `genie serve` directly without spawning a log-forwarding supervisor.
+    None,
+    /// `launchd` background mode (`GENIE_LOG_SINK=oslog`): forward accepted lines
+    /// to Apple Unified Logging and mirror only error lines to `stderr` (`genie.err.log`).
+    LaunchdOslog,
+    /// Foreground `genie serve` mode: mirror all stdout/stderr to the caller's
+    /// terminal AND forward accepted lines to Apple Unified Logging so `genie logs -f`
+    /// observes both `genie start` and `genie serve`.
+    ForegroundTee,
+}
+
+/// Determine how `genie serve` should wire Apple Unified Logging supervision.
+pub fn resolve_serve_log_supervision(env: impl Fn(&str) -> Option<String>) -> ServeLogSupervision {
     if !cfg!(target_os = "macos") {
-        return false;
+        return ServeLogSupervision::None;
     }
-    let sink_is_oslog = env(LOG_SINK_ENV)
-        .map(|v| v.trim().eq_ignore_ascii_case(LOG_SINK_OSLOG))
-        .unwrap_or(false);
     let already_forwarded = env(LOG_FORWARDED_ENV)
         .map(|v| v.trim() == "1")
         .unwrap_or(false);
-    sink_is_oslog && !already_forwarded
+    if already_forwarded {
+        return ServeLogSupervision::None;
+    }
+    match env(LOG_SINK_ENV)
+        .as_deref()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("oslog") => ServeLogSupervision::LaunchdOslog,
+        Some("stderr" | "none" | "off") => ServeLogSupervision::None,
+        _ => ServeLogSupervision::ForegroundTee,
+    }
 }
 
 /// Classify a log line into a structured Genie [`LogLevel`].
@@ -482,21 +585,43 @@ mod sys {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PipeMirror {
+    ErrorOnlyToStderr,
+    AllToStdout,
+    AllToStderr,
+}
+
 fn forward_pipe_to_oslog(
     pipe: impl std::io::Read + Send + 'static,
     log: Arc<sys::OsLogger>,
     max_level: LogLevel,
+    mirror: PipeMirror,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let reader = BufReader::new(pipe);
         for line in reader.lines().map_while(Result::ok) {
+            match mirror {
+                PipeMirror::AllToStdout => {
+                    let mut out = std::io::stdout().lock();
+                    let _ = writeln!(out, "{line}");
+                    let _ = out.flush();
+                }
+                PipeMirror::AllToStderr => {
+                    let mut err = std::io::stderr().lock();
+                    let _ = writeln!(err, "{line}");
+                    let _ = err.flush();
+                }
+                PipeMirror::ErrorOnlyToStderr => {}
+            }
+
             let line_level = classify_line_level(&line);
             if !max_level.allows(line_level) {
                 continue;
             }
             let os_level = line_level.os_log_type();
             log.emit(os_level, &line);
-            if should_mirror_to_error_log(os_level) {
+            if mirror == PipeMirror::ErrorOnlyToStderr && should_mirror_to_error_log(os_level) {
                 let mut err = std::io::stderr().lock();
                 let _ = writeln!(err, "{line}");
                 let _ = err.flush();
@@ -505,13 +630,16 @@ fn forward_pipe_to_oslog(
     })
 }
 
-/// Supervise a child `genie serve` process under `launchd`, forwarding every
-/// accepted stdout/stderr line into Apple Unified Logging
-/// (`subsystem == "ai.gpustack.genie"`) while mirroring only error-level lines
-/// to `stderr` (`genie.err.log`).
+/// Supervise a child `genie serve` process, forwarding every accepted
+/// stdout/stderr line into Apple Unified Logging (`subsystem == "ai.gpustack.genie"`).
+///
+/// Under [`ServeLogSupervision::LaunchdOslog`], only error lines are mirrored to
+/// `stderr` (`genie.err.log`). Under [`ServeLogSupervision::ForegroundTee`], all
+/// stdout/stderr lines are also teed directly to the caller's terminal.
 pub fn run_oslog_supervised_serve(
     serve_args: &[String],
     max_level: LogLevel,
+    mode: ServeLogSupervision,
 ) -> Result<(), String> {
     let exe = std::env::current_exe()
         .map_err(|err| format!("failed to resolve genie binary path: {err}"))?;
@@ -529,14 +657,21 @@ pub fn run_oslog_supervised_serve(
     let child_pid = child.id();
     let logger = Arc::new(sys::OsLogger::new(OSLOG_SUBSYSTEM, OSLOG_CATEGORY));
 
+    let (stdout_mirror, stderr_mirror) = match mode {
+        ServeLogSupervision::ForegroundTee => (PipeMirror::AllToStdout, PipeMirror::AllToStderr),
+        ServeLogSupervision::LaunchdOslog | ServeLogSupervision::None => {
+            (PipeMirror::ErrorOnlyToStderr, PipeMirror::ErrorOnlyToStderr)
+        }
+    };
+
     let stdout_handle = child
         .stdout
         .take()
-        .map(|pipe| forward_pipe_to_oslog(pipe, Arc::clone(&logger), max_level));
+        .map(|pipe| forward_pipe_to_oslog(pipe, Arc::clone(&logger), max_level, stdout_mirror));
     let stderr_handle = child
         .stderr
         .take()
-        .map(|pipe| forward_pipe_to_oslog(pipe, Arc::clone(&logger), max_level));
+        .map(|pipe| forward_pipe_to_oslog(pipe, Arc::clone(&logger), max_level, stderr_mirror));
 
     // Forward SIGTERM / SIGINT to the supervised child so `genie stop` performs
     // graceful shutdown without leaving an orphaned serve process.
@@ -747,23 +882,40 @@ mod tests {
 
     #[test]
     fn should_supervise_oslog_isolates_launchd_from_foreground_serve() {
-        assert!(!should_supervise_oslog(|_| None));
-        assert!(!should_supervise_oslog(|k| match k {
-            LOG_SINK_ENV => Some("stderr".to_string()),
-            _ => None,
-        }));
         assert_eq!(
-            should_supervise_oslog(|k| match k {
+            resolve_serve_log_supervision(|_| None),
+            if cfg!(target_os = "macos") {
+                ServeLogSupervision::ForegroundTee
+            } else {
+                ServeLogSupervision::None
+            }
+        );
+        assert_eq!(
+            resolve_serve_log_supervision(|k| match k {
+                LOG_SINK_ENV => Some("stderr".to_string()),
+                _ => None,
+            }),
+            ServeLogSupervision::None
+        );
+        assert_eq!(
+            resolve_serve_log_supervision(|k| match k {
                 LOG_SINK_ENV => Some("oslog".to_string()),
                 _ => None,
             }),
-            cfg!(target_os = "macos")
+            if cfg!(target_os = "macos") {
+                ServeLogSupervision::LaunchdOslog
+            } else {
+                ServeLogSupervision::None
+            }
         );
-        assert!(!should_supervise_oslog(|k| match k {
-            LOG_SINK_ENV => Some("oslog".to_string()),
-            LOG_FORWARDED_ENV => Some("1".to_string()),
-            _ => None,
-        }));
+        assert_eq!(
+            resolve_serve_log_supervision(|k| match k {
+                LOG_SINK_ENV => Some("oslog".to_string()),
+                LOG_FORWARDED_ENV => Some("1".to_string()),
+                _ => None,
+            }),
+            ServeLogSupervision::None
+        );
     }
 
     #[test]
@@ -789,6 +941,13 @@ mod tests {
         let err = classify_line_level("genie: error: failed to open model").os_log_type();
         assert_eq!(err, OS_LOG_LEVEL_ERROR);
         assert!(should_mirror_to_error_log(err));
+
+        assert!(is_download_progress_line(
+            "2026-12-08 16:08:06.548 [INFO] genie: downloading owner/repo (11/17 files):  24% |█████                   | 3.74 GiB/15.56 GiB [00:45]"
+        ));
+        assert!(!is_download_progress_line(
+            "2026-12-08 16:08:06.548 [INFO] genie: download complete for owner/repo (15.56 GiB, 02:10)"
+        ));
 
         let panic = classify_line_level("thread 'main' panicked at foo.rs:1").os_log_type();
         assert_eq!(panic, OS_LOG_LEVEL_ERROR);

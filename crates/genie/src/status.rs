@@ -1,0 +1,1532 @@
+//! Live `htop`-style runtime status dashboard (`genie ps [--watch] [--interval <duration>]`).
+//!
+//! Collects running Genie service state (`launchd` + supervised worker and any
+//! standalone `genie serve` processes), live process RSS / CPU% / uptime, host
+//! load average, Apple Silicon GPU utilization and UMA footprint via `ioreg`,
+//! and cold-tier SSD prefix-cache occupancy without requiring elevated
+//! privileges or opening a GPU device.
+
+use std::fs;
+use std::io::{IsTerminal, Write};
+use std::os::fd::AsFd;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use crate::launchd::{self, LaunchdPaths, PlistSummary};
+use crate::models::{dir_real_size_bytes, resolve_genie_cache_root};
+
+/// Default cold-tier SSD quota matching `crates/genie/src/main.rs` (`4 GiB`).
+const DEFAULT_COLD_QUOTA_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Default refresh interval for `genie ps --watch`.
+pub const DEFAULT_WATCH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Minimum allowed refresh interval for `genie ps --watch`.
+pub const MIN_WATCH_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Default terminal width used when width cannot be probed.
+pub(crate) const DEFAULT_TERMINAL_COLS: usize = 96;
+
+/// Parse `<rows> <cols>` output from `/bin/stty size`.
+fn parse_stty_size_cols(output: &str) -> Option<usize> {
+    let mut parts = output.split_whitespace();
+    let _rows: usize = parts.next()?.parse().ok()?;
+    let cols: usize = parts.next()?.parse().ok()?;
+    (cols >= 40).then_some(cols)
+}
+
+/// Probe the live column width of the TTY attached to stdout via `/bin/stty size`.
+///
+/// Duplicating stdout's file descriptor onto `stty`'s stdin queries the exact
+/// controlling terminal we write to (`TIOCGWINSZ`) without `unsafe` and without
+/// falling back to `tput`'s hardcoded 80-column piped default.
+fn probe_tty_cols() -> Option<usize> {
+    let tty_fd = std::io::stdout().as_fd().try_clone_to_owned().ok()?;
+    let out = Command::new("/bin/stty")
+        .arg("size")
+        .stdin(Stdio::from(tty_fd))
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_stty_size_cols(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn env_columns_override() -> Option<usize> {
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|&cols| cols >= 40)
+}
+
+/// Detect the current terminal column width (`Some(cols)` when stdout is a TTY or
+/// `$COLUMNS` is explicitly set; `None` when piped without `$COLUMNS` so callers
+/// can render full untruncated tables).
+pub(crate) fn terminal_width_opt() -> Option<usize> {
+    if std::io::stdout().is_terminal() {
+        if let Some(cols) = probe_tty_cols() {
+            return Some(cols.max(60));
+        }
+        return Some(
+            env_columns_override()
+                .unwrap_or(DEFAULT_TERMINAL_COLS)
+                .max(60),
+        );
+    }
+    env_columns_override().map(|cols| cols.max(60))
+}
+
+/// Choose an `htop` meter bar width proportional to terminal width.
+pub(crate) fn adaptive_meter_width(cols: usize) -> usize {
+    if cols >= 120 {
+        30
+    } else if cols >= 96 {
+        24
+    } else if cols >= 76 {
+        20
+    } else {
+        14
+    }
+}
+
+/// Truncate a plain text string to at most `max_chars` Unicode scalar values,
+/// appending `…` when truncated.
+pub(crate) fn truncate_ellipsis(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let mut out: String = text.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+/// Compact byte formatter (`1.68G`, `512M`, `0B`) for tight meter details.
+pub(crate) fn format_bytes_compact(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let value = bytes as f64;
+    if value >= GIB {
+        format!("{:.2}G", value / GIB)
+    } else if value >= MIB {
+        format!("{:.0}M", value / MIB)
+    } else if value >= KIB {
+        format!("{:.0}K", value / KIB)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
+/// Parsed options for `genie ps`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusOptions {
+    pub watch: bool,
+    pub interval: Duration,
+}
+
+impl Default for StatusOptions {
+    fn default() -> Self {
+        Self {
+            watch: false,
+            interval: DEFAULT_WATCH_INTERVAL,
+        }
+    }
+}
+
+/// Live process metrics extracted from `/bin/ps`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcessMetrics {
+    pub pid: u32,
+    pub ppid: u32,
+    pub rss_bytes: u64,
+    pub cpu_percent: f64,
+    pub elapsed: String,
+    pub state: String,
+    pub command: String,
+}
+
+/// Live Apple Silicon GPU telemetry extracted from `/usr/sbin/ioreg -r -d 1 -c IOAccelerator`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GpuTelemetry {
+    pub model: Option<String>,
+    pub core_count: Option<u32>,
+    pub device_util_pct: Option<u32>,
+    pub renderer_util_pct: Option<u32>,
+    pub tiler_util_pct: Option<u32>,
+    pub in_use_bytes: Option<u64>,
+    pub alloc_bytes: Option<u64>,
+}
+
+/// Cold-tier SSD prefix cache occupancy snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColdCacheStatus {
+    pub dir: PathBuf,
+    pub exists: bool,
+    pub used_bytes: u64,
+    pub quota_bytes: u64,
+    pub file_count: usize,
+    pub chunk_count: usize,
+    pub manifest_count: usize,
+}
+
+/// One active service/process row rendered in the `htop`-style process table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServiceProcessRow {
+    pub pid: Option<u32>,
+    pub mode: String,
+    pub autostart: bool,
+    pub state: String,
+    pub cpu_percent: f64,
+    pub rss_bytes: u64,
+    pub uptime: String,
+    pub endpoint: String,
+    pub model: String,
+}
+
+/// Combined status snapshot rendered by `genie ps`.
+#[derive(Debug, Clone)]
+pub struct GenieStatusSnapshot {
+    pub rows: Vec<ServiceProcessRow>,
+    pub total_rss_bytes: u64,
+    pub total_cpu_percent: f64,
+    pub host_cpu_cores: Option<u32>,
+    pub load_avg: Option<String>,
+    pub total_uma_bytes: Option<u64>,
+    pub gpu: Option<GpuTelemetry>,
+    pub cold_cache: ColdCacheStatus,
+}
+
+/// Parse `genie ps` CLI arguments (`--watch`/`-w`, `--interval <dur>`).
+pub fn parse_status_args(arguments: &[String]) -> Result<StatusOptions, String> {
+    let mut options = StatusOptions::default();
+    let mut i = 0usize;
+    while i < arguments.len() {
+        match arguments[i].as_str() {
+            "--watch" | "-w" => {
+                options.watch = true;
+                i += 1;
+            }
+            "--interval" | "-n" => {
+                let raw = arguments.get(i + 1).ok_or_else(|| {
+                    format!("{} requires a duration (e.g. 500ms, 1s, 2s)", arguments[i])
+                })?;
+                let dur = parse_watch_duration(raw)?;
+                if dur < MIN_WATCH_INTERVAL {
+                    return Err(format!(
+                        "--interval must be at least {}ms (got '{raw}')",
+                        MIN_WATCH_INTERVAL.as_millis()
+                    ));
+                }
+                options.interval = dur;
+                i += 2;
+            }
+            other => {
+                return Err(format!("unknown option '{other}'"));
+            }
+        }
+    }
+    Ok(options)
+}
+
+fn parse_watch_duration(raw: &str) -> Result<Duration, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("interval must not be empty".to_string());
+    }
+    if let Some(ms) = trimmed.strip_suffix("ms") {
+        let value = ms
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("invalid interval '{raw}'"))?;
+        return Ok(Duration::from_millis(value));
+    }
+    if let Some(secs) = trimmed.strip_suffix('s') {
+        let value = secs
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| format!("invalid interval '{raw}'"))?;
+        if !value.is_finite() || value <= 0.0 {
+            return Err(format!("invalid interval '{raw}'"));
+        }
+        return Ok(Duration::from_secs_f64(value));
+    }
+    let value = trimmed
+        .parse::<f64>()
+        .map_err(|_| format!("invalid interval '{raw}'; expected e.g. 500ms or 1s"))?;
+    if !value.is_finite() || value <= 0.0 {
+        return Err(format!("invalid interval '{raw}'"));
+    }
+    Ok(Duration::from_secs_f64(value))
+}
+
+/// Parse a byte-size flag string (e.g. `4G`, `8GiB`, `512M`) used in LaunchAgent plists.
+fn parse_quota_bytes(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let split = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let num: u64 = trimmed[..split].parse().ok()?;
+    let unit = trimmed[split..].trim().to_ascii_lowercase();
+    let mult: u64 = match unit.as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1024 * 1024,
+        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
+        "t" | "tb" | "tib" => 1024 * 1024 * 1024 * 1024,
+        _ => return None,
+    };
+    num.checked_mul(mult)
+}
+
+/// Extract optional `(cold_dir, disk_quota_bytes)` overrides from a LaunchAgent plist.
+pub fn extract_cold_cache_settings(summary: &PlistSummary) -> (Option<PathBuf>, Option<u64>) {
+    let mut cold_dir = summary
+        .environment
+        .get("GENIE_PREFIX_CACHE_COLD_DIR")
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from);
+    let mut quota = summary
+        .environment
+        .get("GENIE_PREFIX_CACHE_DISK_QUOTA")
+        .and_then(|v| parse_quota_bytes(v));
+
+    let args = &summary.program_arguments;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--prefix-cache-cold-dir" => {
+                if let Some(v) = args.get(i + 1) {
+                    cold_dir = Some(PathBuf::from(v));
+                    i += 2;
+                    continue;
+                }
+            }
+            "--prefix-cache-disk-quota" => {
+                if let Some(v) = args.get(i + 1) {
+                    if let Some(bytes) = parse_quota_bytes(v) {
+                        quota = Some(bytes);
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    (cold_dir, quota)
+}
+
+/// Resolve the default cold-tier prefix cache directory (`$GENIE_CACHE_DIR/prefix-cache`
+/// or `$HOME/.cache/genie/prefix-cache`).
+pub fn default_cold_cache_dir() -> PathBuf {
+    if let Ok(explicit) = std::env::var("GENIE_PREFIX_CACHE_COLD_DIR") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    resolve_genie_cache_root()
+        .unwrap_or_else(|| PathBuf::from(".cache/genie"))
+        .join("prefix-cache")
+}
+
+/// Parse `/bin/ps -axo pid=,ppid=,rss=,%cpu=,etime=,state=,command=` output.
+pub fn parse_ps_output(stdout: &str) -> Vec<ProcessMetrics> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut iter = trimmed.split_whitespace();
+        let Some(pid) = iter.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(ppid) = iter.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(rss_kib) = iter.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        let Some(cpu_percent) = iter.next().and_then(|s| s.parse::<f64>().ok()) else {
+            continue;
+        };
+        let Some(elapsed) = iter.next().map(str::to_string) else {
+            continue;
+        };
+        let Some(state) = iter.next().map(str::to_string) else {
+            continue;
+        };
+        let command = iter.collect::<Vec<_>>().join(" ");
+        out.push(ProcessMetrics {
+            pid,
+            ppid,
+            rss_bytes: rss_kib.saturating_mul(1024),
+            cpu_percent,
+            elapsed,
+            state,
+            command,
+        });
+    }
+    out
+}
+
+fn query_processes() -> Vec<ProcessMetrics> {
+    let Ok(output) = Command::new("/bin/ps")
+        .args(["-axo", "pid=,ppid=,rss=,%cpu=,etime=,state=,command="])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    parse_ps_output(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn query_sysctl_str(key: &str) -> Option<String> {
+    let output = Command::new("/usr/sbin/sysctl")
+        .args(["-n", key])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+fn query_total_uma_bytes() -> Option<u64> {
+    query_sysctl_str("hw.memsize")?.parse().ok()
+}
+
+fn query_cpu_cores() -> Option<u32> {
+    query_sysctl_str("hw.ncpu")?.parse().ok()
+}
+
+fn query_load_avg() -> Option<String> {
+    let raw = query_sysctl_str("vm.loadavg")?;
+    let trimmed = raw
+        .trim()
+        .trim_start_matches('{')
+        .trim_end_matches('}')
+        .trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn extract_ioreg_string(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\" = \"");
+    let start = text.find(&needle)? + needle.len();
+    let end = text[start..].find('"')?;
+    Some(text[start..start + end].to_string())
+}
+
+fn extract_ioreg_u64(text: &str, key: &str) -> Option<u64> {
+    for sep in [" = ", "="] {
+        let needle = format!("\"{key}\"{sep}");
+        if let Some(pos) = text.find(&needle) {
+            let rest = &text[pos + needle.len()..];
+            let digits: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(value) = digits.parse::<u64>() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+/// Parse `/usr/sbin/ioreg -r -d 1 -c IOAccelerator` output into [`GpuTelemetry`].
+pub fn parse_ioreg_gpu_telemetry(stdout: &str) -> Option<GpuTelemetry> {
+    let stats_line = stdout
+        .lines()
+        .find(|line| line.contains("\"PerformanceStatistics\""));
+    let model = extract_ioreg_string(stdout, "model");
+    let core_count = extract_ioreg_u64(stdout, "gpu-core-count").map(|v| v as u32);
+    let stats_src = stats_line.unwrap_or(stdout);
+
+    let telemetry = GpuTelemetry {
+        model,
+        core_count,
+        device_util_pct: extract_ioreg_u64(stats_src, "Device Utilization %").map(|v| v as u32),
+        renderer_util_pct: extract_ioreg_u64(stats_src, "Renderer Utilization %").map(|v| v as u32),
+        tiler_util_pct: extract_ioreg_u64(stats_src, "Tiler Utilization %").map(|v| v as u32),
+        in_use_bytes: extract_ioreg_u64(stats_src, "In use system memory"),
+        alloc_bytes: extract_ioreg_u64(stats_src, "Alloc system memory"),
+    };
+
+    if telemetry.model.is_none()
+        && telemetry.device_util_pct.is_none()
+        && telemetry.in_use_bytes.is_none()
+    {
+        None
+    } else {
+        Some(telemetry)
+    }
+}
+
+fn query_gpu_telemetry() -> Option<GpuTelemetry> {
+    let output = Command::new("/usr/sbin/ioreg")
+        .args(["-r", "-d", "1", "-c", "IOAccelerator"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_ioreg_gpu_telemetry(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Inspect a cold-tier prefix cache directory on disk.
+pub fn inspect_cold_cache(dir: &Path, quota_bytes: u64) -> ColdCacheStatus {
+    if !dir.is_dir() {
+        return ColdCacheStatus {
+            dir: dir.to_path_buf(),
+            exists: false,
+            used_bytes: 0,
+            quota_bytes,
+            file_count: 0,
+            chunk_count: 0,
+            manifest_count: 0,
+        };
+    }
+
+    let used_bytes = dir_real_size_bytes(dir, false);
+    let mut file_count = 0usize;
+    let mut chunk_count = 0usize;
+    let mut manifest_count = 0usize;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        let parent_name = cur.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.starts_with('.') {
+                    continue;
+                }
+                file_count += 1;
+                if parent_name == "chunks" || name.ends_with(".chunk") {
+                    chunk_count += 1;
+                } else if parent_name == "manifests"
+                    || name.ends_with(".q4ck")
+                    || name.ends_with(".bin")
+                    || name.ends_with(".entry")
+                {
+                    manifest_count += 1;
+                }
+            }
+        }
+    }
+
+    ColdCacheStatus {
+        dir: dir.to_path_buf(),
+        exists: true,
+        used_bytes,
+        quota_bytes,
+        file_count,
+        chunk_count,
+        manifest_count,
+    }
+}
+
+fn extract_serve_flag_value(command: &str, flag: &str) -> Option<String> {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    for pair in tokens.windows(2) {
+        if pair[0] == flag {
+            return Some(pair[1].to_string());
+        }
+    }
+    None
+}
+
+fn is_genie_serve_command(command: &str) -> bool {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    let bin = Path::new(first)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let is_genie_bin = bin == "genie" || bin.starts_with("genie-");
+    is_genie_bin && tokens.get(1).copied() == Some("serve")
+}
+
+/// Collect a complete live status snapshot of Genie on this machine.
+pub fn collect_status() -> Result<GenieStatusSnapshot, String> {
+    let self_pid = std::process::id();
+    let paths = LaunchdPaths::current_user(launchd::DEFAULT_LAUNCHD_LABEL)?;
+    let services = launchd::list_services(
+        &launchd::SystemLaunchctl,
+        &paths,
+        launchd::DEFAULT_LAUNCHD_LABEL,
+    )?;
+
+    let plist_summary = paths
+        .plist_path
+        .is_file()
+        .then(|| fs::read_to_string(&paths.plist_path).ok())
+        .flatten()
+        .map(|xml| launchd::parse_plist_summary(&xml));
+
+    let (mut active_cold_dir, mut active_quota) = plist_summary
+        .as_ref()
+        .map(extract_cold_cache_settings)
+        .unwrap_or((None, None));
+
+    let processes = query_processes();
+    let mut rows = Vec::new();
+    let mut launchd_pids = Vec::new();
+
+    for svc in &services {
+        if let Some(svc_pid) = svc.pid {
+            launchd_pids.push(svc_pid);
+            let worker = processes
+                .iter()
+                .find(|p| p.ppid == svc_pid && is_genie_serve_command(&p.command));
+            let supervisor = processes.iter().find(|p| p.pid == svc_pid);
+            let chosen = worker.or(supervisor);
+            let rss = worker.map_or(0, |w| w.rss_bytes) + supervisor.map_or(0, |s| s.rss_bytes);
+            let cpu =
+                worker.map_or(0.0, |w| w.cpu_percent) + supervisor.map_or(0.0, |s| s.cpu_percent);
+            rows.push(ServiceProcessRow {
+                pid: Some(chosen.map_or(svc_pid, |c| c.pid)),
+                mode: "launchd".to_string(),
+                autostart: svc.autostart,
+                state: svc.state.clone(),
+                cpu_percent: cpu,
+                rss_bytes: rss,
+                uptime: chosen.map_or_else(|| "-".to_string(), |c| c.elapsed.clone()),
+                endpoint: svc.endpoint.clone(),
+                model: svc.model.clone(),
+            });
+        } else {
+            rows.push(ServiceProcessRow {
+                pid: None,
+                mode: "launchd".to_string(),
+                autostart: svc.autostart,
+                state: svc.state.clone(),
+                cpu_percent: 0.0,
+                rss_bytes: 0,
+                uptime: "-".to_string(),
+                endpoint: svc.endpoint.clone(),
+                model: svc.model.clone(),
+            });
+        }
+    }
+
+    let standalone_procs: Vec<&ProcessMetrics> = processes
+        .iter()
+        .filter(|proc| {
+            proc.pid != self_pid
+                && !launchd_pids.contains(&proc.pid)
+                && !launchd_pids.contains(&proc.ppid)
+                && is_genie_serve_command(&proc.command)
+        })
+        .collect();
+    let standalone_pids: Vec<u32> = standalone_procs.iter().map(|p| p.pid).collect();
+
+    for proc in &standalone_procs {
+        // Under foreground oslog tee supervision, the worker child's ppid is
+        // the foreground supervisor (also a `genie serve` process); aggregate
+        // both into one row instead of showing duplicates.
+        if standalone_pids.contains(&proc.ppid) {
+            continue;
+        }
+        let worker = standalone_procs
+            .iter()
+            .find(|c| c.ppid == proc.pid)
+            .copied();
+        let chosen = worker.unwrap_or(*proc);
+        let rss_bytes = proc.rss_bytes + worker.map_or(0, |w| w.rss_bytes);
+        let cpu_percent = proc.cpu_percent + worker.map_or(0.0, |w| w.cpu_percent);
+
+        let host = extract_serve_flag_value(&proc.command, "--host")
+            .unwrap_or_else(|| "0.0.0.0".to_string());
+        let port =
+            extract_serve_flag_value(&proc.command, "--port").unwrap_or_else(|| "8000".to_string());
+        let model = extract_serve_flag_value(&proc.command, "--model-hf")
+            .or_else(|| extract_serve_flag_value(&proc.command, "--model"))
+            .unwrap_or_else(|| "-".to_string());
+        if active_cold_dir.is_none() {
+            active_cold_dir = extract_serve_flag_value(&proc.command, "--prefix-cache-cold-dir")
+                .map(PathBuf::from);
+        }
+        if active_quota.is_none() {
+            active_quota = extract_serve_flag_value(&proc.command, "--prefix-cache-disk-quota")
+                .and_then(|v| parse_quota_bytes(&v));
+        }
+        rows.push(ServiceProcessRow {
+            pid: Some(chosen.pid),
+            mode: "foreground".to_string(),
+            autostart: false,
+            state: "running".to_string(),
+            cpu_percent,
+            rss_bytes,
+            uptime: chosen.elapsed.clone(),
+            endpoint: format!("http://{host}:{port}"),
+            model,
+        });
+    }
+
+    let total_rss_bytes: u64 = rows.iter().map(|r| r.rss_bytes).sum();
+    let total_cpu_percent: f64 = rows.iter().map(|r| r.cpu_percent).sum::<f64>().max(0.0) + 0.0;
+    let cold_dir = active_cold_dir.unwrap_or_else(default_cold_cache_dir);
+    let quota_bytes = active_quota.unwrap_or(DEFAULT_COLD_QUOTA_BYTES);
+    let cold_cache = inspect_cold_cache(&cold_dir, quota_bytes);
+
+    Ok(GenieStatusSnapshot {
+        rows,
+        total_rss_bytes,
+        total_cpu_percent,
+        host_cpu_cores: query_cpu_cores(),
+        load_avg: query_load_avg(),
+        total_uma_bytes: query_total_uma_bytes(),
+        gpu: query_gpu_telemetry(),
+        cold_cache,
+    })
+}
+
+fn color_for_pct(pct: f64) -> &'static str {
+    if pct >= 85.0 {
+        "\x1b[31m" // red
+    } else if pct >= 60.0 {
+        "\x1b[33m" // yellow
+    } else {
+        "\x1b[32m" // green
+    }
+}
+
+/// Render an `htop`-style meter bar: `[||||||||||||            38.1%]`.
+pub(crate) fn htop_meter(pct: f64, width: usize, right_label: &str, use_color: bool) -> String {
+    let clamped = pct.clamp(0.0, 100.0);
+    let label_len = right_label.len();
+    let bar_space = width.saturating_sub(label_len + 1);
+    let filled = ((clamped / 100.0) * bar_space as f64).round() as usize;
+    let filled = filled.min(bar_space);
+    let empty = bar_space.saturating_sub(filled);
+
+    let ticks = "|".repeat(filled);
+    let pad = " ".repeat(empty);
+
+    if use_color {
+        let color = color_for_pct(clamped);
+        format!("[{color}{ticks}\x1b[0m{pad} \x1b[1m{right_label}\x1b[0m]")
+    } else {
+        format!("[{ticks}{pad} {right_label}]")
+    }
+}
+
+pub(crate) fn styled_label(text: &str, use_color: bool) -> String {
+    if use_color {
+        format!("\x1b[36;1m{text}\x1b[0m")
+    } else {
+        text.to_string()
+    }
+}
+
+pub(crate) fn current_hms_local() -> String {
+    Command::new("/bin/date")
+        .arg("+%H:%M:%S")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "--:--:--".to_string())
+}
+
+struct StatusTableLayout {
+    sep: &'static str,
+    pid_w: usize,
+    mode_w: usize,
+    auto_w: usize,
+    state_w: usize,
+    cpu_w: usize,
+    rss_w: usize,
+    time_w: usize,
+    ep_w: usize,
+    model_w: usize,
+    show_mode: bool,
+    show_auto: bool,
+    show_time: bool,
+    show_endpoint: bool,
+}
+
+fn short_endpoint(endpoint: &str) -> &str {
+    endpoint.strip_prefix("http://").unwrap_or(endpoint)
+}
+
+fn status_column_natural_widths(
+    rows: &[ServiceProcessRow],
+) -> (
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+) {
+    let pid_w = rows
+        .iter()
+        .map(|r| r.pid.map_or(1, |p| p.to_string().len()))
+        .max()
+        .unwrap_or(5)
+        .max("PID".len());
+    let mode_w = rows
+        .iter()
+        .map(|r| r.mode.chars().count())
+        .max()
+        .unwrap_or(7)
+        .max("MODE".len());
+    let auto_w = "AUTO".len();
+    let state_w = rows
+        .iter()
+        .map(|r| r.state.chars().count())
+        .max()
+        .unwrap_or(7)
+        .max("STATE".len());
+    let cpu_w = rows
+        .iter()
+        .map(|r| format!("{:.1}%", r.cpu_percent).len())
+        .max()
+        .unwrap_or(5)
+        .max("CPU%".len());
+    let rss_w = rows
+        .iter()
+        .map(|r| format_bytes_compact(r.rss_bytes).len())
+        .max()
+        .unwrap_or(5)
+        .max("RSS".len());
+    let time_w = rows
+        .iter()
+        .map(|r| r.uptime.chars().count())
+        .max()
+        .unwrap_or(5)
+        .max("TIME+".len());
+    let ep_w = rows
+        .iter()
+        .map(|r| short_endpoint(&r.endpoint).chars().count())
+        .max()
+        .unwrap_or(12)
+        .max("ENDPOINT".len())
+        .min(24);
+    let model_w = rows
+        .iter()
+        .map(|r| r.model.chars().count())
+        .max()
+        .unwrap_or(16)
+        .max("MODEL".len());
+    (
+        pid_w, mode_w, auto_w, state_w, cpu_w, rss_w, time_w, ep_w, model_w,
+    )
+}
+
+/// Full natural table width when stdout is piped (all columns + full model name).
+fn natural_status_table_width(rows: &[ServiceProcessRow]) -> usize {
+    let (pid_w, mode_w, auto_w, state_w, cpu_w, rss_w, time_w, ep_w, model_w) =
+        status_column_natural_widths(rows);
+    2 + pid_w
+        + 2
+        + mode_w
+        + 2
+        + auto_w
+        + 2
+        + state_w
+        + 2
+        + cpu_w
+        + 2
+        + rss_w
+        + 2
+        + time_w
+        + 2
+        + ep_w
+        + 2
+        + model_w
+}
+
+/// Plan `genie ps` process-table columns for `cols`, keeping `MODEL` untruncated first
+/// and progressively including `ENDPOINT`, `MODE`, `TIME+`, and `AUTO` as width permits.
+fn plan_status_table_layout(rows: &[ServiceProcessRow], cols: usize) -> StatusTableLayout {
+    let (pid_w, mode_w, auto_w, state_w, cpu_w, rss_w, time_w, ep_w, nat_model_w) =
+        status_column_natural_widths(rows);
+    let sep = if cols >= 92 { "  " } else { " " };
+    let gap = sep.len();
+
+    let core_prefix = 2 + pid_w + gap + state_w + gap + cpu_w + gap + rss_w + gap;
+    let mut rem = cols.saturating_sub(core_prefix + nat_model_w);
+
+    let mut show_endpoint = false;
+    let mut show_mode = false;
+    let mut show_time = false;
+    let mut show_auto = false;
+
+    if rem >= ep_w + gap {
+        show_endpoint = true;
+        rem -= ep_w + gap;
+    }
+    if rem >= mode_w + gap {
+        show_mode = true;
+        rem -= mode_w + gap;
+    }
+    if rem >= time_w + gap {
+        show_time = true;
+        rem -= time_w + gap;
+    }
+    if rem >= auto_w + gap {
+        show_auto = true;
+    }
+
+    let used_prefix = core_prefix
+        + if show_mode { mode_w + gap } else { 0 }
+        + if show_auto { auto_w + gap } else { 0 }
+        + if show_time { time_w + gap } else { 0 }
+        + if show_endpoint { ep_w + gap } else { 0 };
+    let model_w = cols.saturating_sub(used_prefix).max(12);
+
+    StatusTableLayout {
+        sep,
+        pid_w,
+        mode_w,
+        auto_w,
+        state_w,
+        cpu_w,
+        rss_w,
+        time_w,
+        ep_w,
+        model_w,
+        show_mode,
+        show_auto,
+        show_time,
+        show_endpoint,
+    }
+}
+
+fn render_status_header(layout: &StatusTableLayout) -> String {
+    let mut parts = Vec::with_capacity(9);
+    parts.push(format!("{:<w$}", "PID", w = layout.pid_w));
+    if layout.show_mode {
+        parts.push(format!("{:<w$}", "MODE", w = layout.mode_w));
+    }
+    if layout.show_auto {
+        parts.push(format!("{:<w$}", "AUTO", w = layout.auto_w));
+    }
+    parts.push(format!("{:<w$}", "STATE", w = layout.state_w));
+    parts.push(format!("{:>w$}", "CPU%", w = layout.cpu_w));
+    parts.push(format!("{:>w$}", "RSS", w = layout.rss_w));
+    if layout.show_time {
+        parts.push(format!("{:>w$}", "TIME+", w = layout.time_w));
+    }
+    if layout.show_endpoint {
+        parts.push(format!("{:<w$}", "ENDPOINT", w = layout.ep_w));
+    }
+    parts.push("MODEL".to_string());
+    format!("  {}", parts.join(layout.sep))
+}
+
+fn render_status_row(
+    row: &ServiceProcessRow,
+    layout: &StatusTableLayout,
+    use_color: bool,
+) -> String {
+    let pid_str = row.pid.map_or_else(|| "-".to_string(), |p| p.to_string());
+    let auto_str = if row.autostart { "yes" } else { "no" };
+    let rss_str = format_bytes_compact(row.rss_bytes);
+    let cpu_str = format!("{:.1}%", row.cpu_percent);
+    let state_plain = format!(
+        "{:<w$}",
+        truncate_ellipsis(&row.state, layout.state_w),
+        w = layout.state_w
+    );
+    let state_col = if use_color && matches!(row.state.as_str(), "running" | "active") {
+        format!("\x1b[32m{state_plain}\x1b[0m")
+    } else {
+        state_plain
+    };
+
+    let mut parts = Vec::with_capacity(9);
+    parts.push(format!(
+        "{:<w$}",
+        truncate_ellipsis(&pid_str, layout.pid_w),
+        w = layout.pid_w
+    ));
+    if layout.show_mode {
+        parts.push(format!(
+            "{:<w$}",
+            truncate_ellipsis(&row.mode, layout.mode_w),
+            w = layout.mode_w
+        ));
+    }
+    if layout.show_auto {
+        parts.push(format!("{:<w$}", auto_str, w = layout.auto_w));
+    }
+    parts.push(state_col);
+    parts.push(format!("{:>w$}", cpu_str, w = layout.cpu_w));
+    parts.push(format!("{:>w$}", rss_str, w = layout.rss_w));
+    if layout.show_time {
+        parts.push(format!(
+            "{:>w$}",
+            truncate_ellipsis(&row.uptime, layout.time_w),
+            w = layout.time_w
+        ));
+    }
+    if layout.show_endpoint {
+        parts.push(format!(
+            "{:<w$}",
+            truncate_ellipsis(short_endpoint(&row.endpoint), layout.ep_w),
+            w = layout.ep_w
+        ));
+    }
+    parts.push(truncate_ellipsis(&row.model, layout.model_w));
+    format!("  {}", parts.join(layout.sep))
+}
+
+/// Format [`GenieStatusSnapshot`] as a terminal-width-adaptive `htop`-style dashboard.
+pub fn format_status_report(
+    snap: &GenieStatusSnapshot,
+    cols: usize,
+    use_color: bool,
+    watch_footer: Option<&str>,
+) -> String {
+    let cols = cols.max(60);
+    let meter_w = adaptive_meter_width(cols);
+    // Visible prefix width of `"  CPU  [" + meter_w + "]  "` = 2 + 3 + 2 + (meter_w + 2) + 2 = meter_w + 11.
+    let detail_max = cols.saturating_sub(meter_w + 11);
+
+    let mut lines = Vec::new();
+    let version = env!("CARGO_PKG_VERSION");
+    let sha_suffix = option_env!("GENIE_GIT_SHA")
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "unknown")
+        .map(|s| format!(" ({s})"))
+        .unwrap_or_default();
+
+    let hw_summary = match (&snap.gpu, snap.total_uma_bytes) {
+        (Some(gpu), Some(uma)) => match (&gpu.model, gpu.core_count) {
+            (Some(m), Some(c)) => format!("{m} ({c}c GPU, {} UMA)", format_bytes_compact(uma)),
+            (Some(m), None) => format!("{m} ({} UMA)", format_bytes_compact(uma)),
+            _ => format!("Apple Silicon ({} UMA)", format_bytes_compact(uma)),
+        },
+        (Some(gpu), None) => gpu
+            .model
+            .clone()
+            .unwrap_or_else(|| "Apple Silicon".to_string()),
+        (None, Some(uma)) => format!("{} UMA", format_bytes_compact(uma)),
+        (None, None) => "macOS".to_string(),
+    };
+    let clock = current_hms_local();
+    let banner = truncate_ellipsis(
+        &format!("Genie {version}{sha_suffix}  •  {hw_summary}  [{clock}]"),
+        cols,
+    );
+    if use_color {
+        lines.push(format!("\x1b[1m{banner}\x1b[0m"));
+    } else {
+        lines.push(banner);
+    }
+    let rule = "─".repeat(cols);
+    if use_color {
+        lines.push(format!("\x1b[2m{rule}\x1b[0m"));
+    } else {
+        lines.push(rule.clone());
+    }
+
+    // 1. CPU meter
+    let cpu_cores = snap.host_cpu_cores.unwrap_or(1).max(1) as f64;
+    let cpu_norm_pct = (snap.total_cpu_percent / cpu_cores).clamp(0.0, 100.0);
+    let cpu_label = format!("{cpu_norm_pct:5.1}%");
+    let cpu_detail = match snap.load_avg.as_deref() {
+        Some(l) if cols >= 78 => format!("genie {:.1}%  load {l}", snap.total_cpu_percent),
+        _ => format!("genie {:.1}%", snap.total_cpu_percent),
+    };
+    lines.push(format!(
+        "  {}  {}  {}",
+        styled_label("CPU", use_color),
+        htop_meter(cpu_norm_pct, meter_w, &cpu_label, use_color),
+        truncate_ellipsis(&cpu_detail, detail_max),
+    ));
+
+    // 2. GPU meter
+    if let Some(ref gpu) = snap.gpu {
+        let gpu_pct = gpu.device_util_pct.unwrap_or(0) as f64;
+        let gpu_label = format!("{gpu_pct:5.1}%");
+        let mut extras = Vec::new();
+        if let Some(r) = gpu.renderer_util_pct {
+            extras.push(format!("rend {r}%"));
+        }
+        if let Some(t) = gpu.tiler_util_pct {
+            extras.push(format!("tile {t}%"));
+        }
+        lines.push(format!(
+            "  {}  {}  {}",
+            styled_label("GPU", use_color),
+            htop_meter(gpu_pct, meter_w, &gpu_label, use_color),
+            truncate_ellipsis(&extras.join("  "), detail_max),
+        ));
+    } else {
+        lines.push(format!(
+            "  {}  {}  unavailable",
+            styled_label("GPU", use_color),
+            htop_meter(0.0, meter_w, "  n/a", use_color),
+        ));
+    }
+
+    // 3. MEM meter (compact & terminal-width-adaptive)
+    let gpu_in_use = snap.gpu.as_ref().and_then(|g| g.in_use_bytes).unwrap_or(0);
+    let gpu_alloc = snap.gpu.as_ref().and_then(|g| g.alloc_bytes);
+    let active_mem = gpu_in_use.max(snap.total_rss_bytes);
+    let (mem_pct, mem_label, mem_detail) = match snap.total_uma_bytes {
+        Some(total) if total > 0 => {
+            let pct = active_mem as f64 / total as f64 * 100.0;
+            let detail = if cols >= 108 {
+                let alloc_part = gpu_alloc
+                    .map(|a| format!(", alloc {}", format_bytes_compact(a)))
+                    .unwrap_or_default();
+                format!(
+                    "{}/{}  (GPU {}{alloc_part}, RSS {})",
+                    format_bytes_compact(active_mem),
+                    format_bytes_compact(total),
+                    format_bytes_compact(gpu_in_use),
+                    format_bytes_compact(snap.total_rss_bytes),
+                )
+            } else if cols >= 80 {
+                format!(
+                    "{}/{}  (GPU {}, RSS {})",
+                    format_bytes_compact(active_mem),
+                    format_bytes_compact(total),
+                    format_bytes_compact(gpu_in_use),
+                    format_bytes_compact(snap.total_rss_bytes),
+                )
+            } else {
+                format!(
+                    "{}/{}  (GPU {})",
+                    format_bytes_compact(active_mem),
+                    format_bytes_compact(total),
+                    format_bytes_compact(gpu_in_use),
+                )
+            };
+            (pct, format!("{pct:5.1}%"), detail)
+        }
+        _ => (
+            0.0,
+            "  n/a".to_string(),
+            format!(
+                "GPU {}, RSS {}",
+                format_bytes_compact(gpu_in_use),
+                format_bytes_compact(snap.total_rss_bytes)
+            ),
+        ),
+    };
+    lines.push(format!(
+        "  {}  {}  {}",
+        styled_label("MEM", use_color),
+        htop_meter(mem_pct, meter_w, &mem_label, use_color),
+        truncate_ellipsis(&mem_detail, detail_max),
+    ));
+
+    // 4. SSD cold-tier prefix cache meter
+    let ssd_pct = if snap.cold_cache.quota_bytes > 0 {
+        snap.cold_cache.used_bytes as f64 / snap.cold_cache.quota_bytes as f64 * 100.0
+    } else {
+        0.0
+    };
+    let ssd_label = format!("{ssd_pct:5.1}%");
+    let ssd_entries = if !snap.cold_cache.exists || snap.cold_cache.file_count == 0 {
+        "empty".to_string()
+    } else if snap.cold_cache.chunk_count > 0 || snap.cold_cache.manifest_count > 0 {
+        format!(
+            "{} manifests, {} chunks",
+            snap.cold_cache.manifest_count, snap.cold_cache.chunk_count
+        )
+    } else {
+        format!("{} files", snap.cold_cache.file_count)
+    };
+    let ssd_detail = format!(
+        "{}/{}  ({ssd_entries})",
+        format_bytes_compact(snap.cold_cache.used_bytes),
+        format_bytes_compact(snap.cold_cache.quota_bytes),
+    );
+    lines.push(format!(
+        "  {}  {}  {}",
+        styled_label("SSD", use_color),
+        htop_meter(ssd_pct, meter_w, &ssd_label, use_color),
+        truncate_ellipsis(&ssd_detail, detail_max),
+    ));
+
+    // 5. Process table (content-aware & window-adaptive, prioritizing full MODEL names)
+    lines.push(String::new());
+    let layout = plan_status_table_layout(&snap.rows, cols);
+    let header_line = truncate_ellipsis(&render_status_header(&layout), cols);
+    if use_color {
+        lines.push(format!("\x1b[7;1m{header_line:<cols$}\x1b[0m"));
+    } else {
+        lines.push(header_line);
+    }
+
+    if snap.rows.is_empty() {
+        let idle = truncate_ellipsis(
+            "  (no active genie service — run `genie start ...` or `genie serve ...`)",
+            cols,
+        );
+        if use_color {
+            lines.push(format!("\x1b[2m{idle}\x1b[0m"));
+        } else {
+            lines.push(idle);
+        }
+    } else {
+        for row in &snap.rows {
+            lines.push(render_status_row(row, &layout, use_color));
+        }
+    }
+
+    // 6. Footer
+    lines.push(String::new());
+    let footer_hint = watch_footer.unwrap_or("Tip: `genie ps -w` for live refresh");
+    let footer = truncate_ellipsis(
+        &format!(
+            "  Cold cache: {}  •  {footer_hint}",
+            snap.cold_cache.dir.display()
+        ),
+        cols,
+    );
+    if use_color {
+        lines.push(format!("\x1b[2m{rule}\x1b[0m"));
+        lines.push(format!("\x1b[2m{footer}\x1b[0m"));
+    } else {
+        lines.push(rule);
+        lines.push(footer);
+    }
+
+    lines.join("\n")
+}
+
+/// Gracefully stop any standalone `genie serve` processes (not owned by `launchd`)
+/// via `SIGTERM` and wait until they exit. Returns the number of stopped top-level
+/// servers, or an error if any `genie serve` process failed to exit in time.
+pub fn stop_standalone_serve_processes() -> Result<usize, String> {
+    let self_pid = std::process::id();
+    let procs = query_processes();
+    let all_serve: Vec<&ProcessMetrics> = procs
+        .iter()
+        .filter(|p| p.pid != self_pid && is_genie_serve_command(&p.command))
+        .collect();
+    if all_serve.is_empty() {
+        return Ok(0);
+    }
+    let all_pids: Vec<u32> = all_serve.iter().map(|p| p.pid).collect();
+    // Signal top-level parents first (foreground tee supervisors forward SIGTERM to workers).
+    let roots: Vec<u32> = all_serve
+        .iter()
+        .filter(|p| !all_pids.contains(&p.ppid))
+        .map(|p| p.pid)
+        .collect();
+    let stopped_count = roots.len().max(1);
+
+    for &pid in &roots {
+        let _ = Command::new("/bin/kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let surviving: Vec<u32> = query_processes()
+            .into_iter()
+            .filter(|p| all_pids.contains(&p.pid))
+            .map(|p| p.pid)
+            .collect();
+        if surviving.is_empty() {
+            return Ok(stopped_count);
+        }
+        for &pid in &surviving {
+            let _ = Command::new("/bin/kill")
+                .args(["-TERM", &pid.to_string()])
+                .status();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let remaining: Vec<u32> = query_processes()
+        .into_iter()
+        .filter(|p| all_pids.contains(&p.pid))
+        .map(|p| p.pid)
+        .collect();
+    if remaining.is_empty() {
+        Ok(stopped_count)
+    } else {
+        Err(format!(
+            "timed out waiting for `genie serve` process(es) {:?} to stop",
+            remaining
+        ))
+    }
+}
+
+struct CursorGuard {
+    active: bool,
+}
+
+impl Drop for CursorGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let mut out = std::io::stdout().lock();
+            let _ = write!(out, "\x1b[?25h");
+            let _ = out.flush();
+        }
+    }
+}
+
+pub(crate) fn should_use_color(is_tty: bool) -> bool {
+    is_tty && std::env::var_os("NO_COLOR").is_none()
+}
+
+/// Run `genie ps` once or continuously when `--watch` is set.
+pub fn run_status(options: &StatusOptions) -> Result<(), String> {
+    let is_tty = std::io::stdout().is_terminal();
+    let use_color = should_use_color(is_tty);
+
+    if !options.watch {
+        let snap = collect_status()?;
+        let cols = terminal_width_opt()
+            .unwrap_or_else(|| natural_status_table_width(&snap.rows).max(DEFAULT_TERMINAL_COLS));
+        println!("{}", format_status_report(&snap, cols, use_color, None));
+        return Ok(());
+    }
+
+    let interval_label = if options.interval.subsec_millis() == 0 {
+        format!("{}s", options.interval.as_secs())
+    } else {
+        format!("{}ms", options.interval.as_millis())
+    };
+    let footer = format!("Refreshing every {interval_label} (Ctrl-C to quit)");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| format!("failed to initialize watch runtime: {err}"))?;
+
+    let _cursor_guard = CursorGuard { active: is_tty };
+    if is_tty {
+        let mut out = std::io::stdout().lock();
+        let _ = write!(out, "\x1b[?25l\x1b[2J");
+        let _ = out.flush();
+    }
+
+    rt.block_on(async move {
+        let mut first = true;
+        loop {
+            let snap = collect_status()?;
+            let cols = terminal_width_opt().unwrap_or_else(|| {
+                natural_status_table_width(&snap.rows).max(DEFAULT_TERMINAL_COLS)
+            });
+            let body = format_status_report(&snap, cols, use_color, Some(&footer));
+            {
+                let mut out = std::io::stdout().lock();
+                if is_tty {
+                    let _ = writeln!(out, "\x1b[H\x1b[J{body}");
+                } else {
+                    if !first {
+                        let _ = writeln!(out, "---");
+                    }
+                    let _ = writeln!(out, "{body}");
+                }
+                let _ = out.flush();
+            }
+            first = false;
+
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    break;
+                }
+                _ = tokio::time::sleep(options.interval) => {}
+            }
+        }
+        Ok::<(), String>(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_status_args_accepts_watch_and_interval() {
+        assert_eq!(parse_status_args(&[]).unwrap(), StatusOptions::default());
+        assert_eq!(
+            parse_status_args(&[
+                "--watch".to_string(),
+                "--interval".to_string(),
+                "500ms".to_string(),
+            ])
+            .unwrap(),
+            StatusOptions {
+                watch: true,
+                interval: Duration::from_millis(500),
+            }
+        );
+        assert!(parse_status_args(&["--interval".to_string(), "50ms".to_string()]).is_err());
+        assert!(parse_status_args(&["--bogus".to_string()]).is_err());
+    }
+
+    #[test]
+    fn parse_ioreg_gpu_telemetry_extracts_apple_silicon_metrics() {
+        let sample = r#"
+      "PerformanceStatistics" = {"In use system memory (driver)"=0,"Alloc system memory"=7867793408,"Tiler Utilization %"=5,"Renderer Utilization %"=8,"Device Utilization %"=18,"In use system memory"=1976762368}
+      "model" = "Apple M5 Max"
+      "gpu-core-count" = 40
+"#;
+        let gpu = parse_ioreg_gpu_telemetry(sample).expect("parses Apple Silicon ioreg");
+        assert_eq!(gpu.model.as_deref(), Some("Apple M5 Max"));
+        assert_eq!(gpu.core_count, Some(40));
+        assert_eq!(gpu.device_util_pct, Some(18));
+        assert_eq!(gpu.renderer_util_pct, Some(8));
+        assert_eq!(gpu.tiler_util_pct, Some(5));
+        assert_eq!(gpu.in_use_bytes, Some(1_976_762_368));
+        assert_eq!(gpu.alloc_bytes, Some(7_867_793_408));
+    }
+
+    #[test]
+    fn parse_ps_output_extracts_rss_cpu_and_command() {
+        let sample = " 28513  1000 1048576  142.5  05:12 S+   /opt/homebrew/lib/node_modules/@gpustack/genie/bin/genie-darwin-arm64 serve --model-hf gpustack/Qwen4 --port 8000\n";
+        let procs = parse_ps_output(sample);
+        assert_eq!(procs.len(), 1);
+        assert_eq!(procs[0].pid, 28513);
+        assert_eq!(procs[0].ppid, 1000);
+        assert_eq!(procs[0].rss_bytes, 1024 * 1024 * 1024);
+        assert!((procs[0].cpu_percent - 142.5).abs() < 1e-6);
+        assert_eq!(procs[0].elapsed, "05:12");
+        assert!(is_genie_serve_command(&procs[0].command));
+    }
+
+    #[test]
+    fn htop_status_report_renders_meters_and_process_table() {
+        let snap = GenieStatusSnapshot {
+            rows: vec![ServiceProcessRow {
+                pid: Some(96950),
+                mode: "launchd".to_string(),
+                autostart: true,
+                state: "running".to_string(),
+                cpu_percent: 45.0,
+                rss_bytes: 512 * 1024 * 1024,
+                uptime: "02:15".to_string(),
+                endpoint: "http://0.0.0.0:8000".to_string(),
+                model: "gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic".to_string(),
+            }],
+            total_rss_bytes: 512 * 1024 * 1024,
+            total_cpu_percent: 45.0,
+            host_cpu_cores: Some(18),
+            load_avg: Some("2.10 1.80 1.55".to_string()),
+            total_uma_bytes: Some(64 * 1024 * 1024 * 1024),
+            gpu: Some(GpuTelemetry {
+                model: Some("Apple M5 Max".to_string()),
+                core_count: Some(40),
+                device_util_pct: Some(50),
+                renderer_util_pct: Some(42),
+                tiler_util_pct: Some(12),
+                in_use_bytes: Some(24 * 1024 * 1024 * 1024),
+                alloc_bytes: Some(29 * 1024 * 1024 * 1024),
+            }),
+            cold_cache: ColdCacheStatus {
+                dir: PathBuf::from("/tmp/prefix-cache"),
+                exists: true,
+                used_bytes: 2 * 1024 * 1024 * 1024,
+                quota_bytes: 8 * 1024 * 1024 * 1024,
+                file_count: 10,
+                chunk_count: 8,
+                manifest_count: 2,
+            },
+        };
+        // Wide 120-column window shows every column plus full model name.
+        let rendered_wide = format_status_report(&snap, 120, false, None);
+        assert!(rendered_wide.contains("CPU  ["));
+        assert!(rendered_wide.contains("GPU  ["));
+        assert!(rendered_wide.contains("MEM  ["));
+        assert!(rendered_wide.contains("SSD  ["));
+        assert!(rendered_wide.contains("PID"));
+        assert!(rendered_wide.contains("ENDPOINT"));
+        assert!(rendered_wide.contains("AUTO"));
+        assert!(rendered_wide.contains("96950"));
+        assert!(rendered_wide.contains("gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic"));
+        assert!(rendered_wide.contains("2 manifests, 8 chunks"));
+        for line in rendered_wide.lines() {
+            assert!(
+                line.chars().count() <= 120,
+                "wide line exceeded 120 cols ({}): {line:?}",
+                line.chars().count()
+            );
+        }
+
+        // Narrow 80-column pane must never wrap AND still keeps the full model name.
+        let rendered_narrow = format_status_report(&snap, 80, false, None);
+        assert!(
+            rendered_narrow.contains("gpustack/Qwen4-35B-A3B-MLX-4bit-dynamic"),
+            "narrow ps should drop secondary columns before truncating MODEL:\n{rendered_narrow}"
+        );
+        for line in rendered_narrow.lines() {
+            assert!(
+                line.chars().count() <= 80,
+                "narrow line exceeded 80 cols ({}): {line:?}",
+                line.chars().count()
+            );
+        }
+    }
+
+    #[test]
+    fn parse_stty_size_cols_extracts_window_width() {
+        assert_eq!(parse_stty_size_cols("42 165\n"), Some(165));
+        assert_eq!(parse_stty_size_cols("24 80"), Some(80));
+        assert_eq!(parse_stty_size_cols("24 30"), None);
+        assert_eq!(parse_stty_size_cols(""), None);
+    }
+
+    #[test]
+    fn inspect_cold_cache_counts_chunks_and_manifests() {
+        let dir = std::env::temp_dir().join(format!(
+            "genie-status-cold-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("chunks")).unwrap();
+        fs::create_dir_all(dir.join("manifests")).unwrap();
+        fs::write(dir.join("chunks").join("c1.chunk"), vec![0u8; 4096]).unwrap();
+        fs::write(dir.join("manifests").join("m1.q4ck"), vec![0u8; 1024]).unwrap();
+
+        let status = inspect_cold_cache(&dir, 1024 * 1024);
+        assert!(status.exists);
+        assert_eq!(status.used_bytes, 5120);
+        assert_eq!(status.file_count, 2);
+        assert_eq!(status.chunk_count, 1);
+        assert_eq!(status.manifest_count, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

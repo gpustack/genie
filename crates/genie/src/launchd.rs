@@ -851,9 +851,10 @@ pub fn list_services(
 }
 
 /// Format `genie ps` output as an aligned human-readable table.
+#[cfg(test)]
 pub fn format_ps_table(services: &[ServiceStatus]) -> String {
     if services.is_empty() {
-        return "no genie launchd services running".to_string();
+        return "no genie services running".to_string();
     }
 
     let mut rows: Vec<[String; 6]> = Vec::with_capacity(services.len() + 1);
@@ -1270,7 +1271,7 @@ PID\tStatus\tLabel
         assert!(!paths.plist_path.exists());
         let after = list_services(&mock, &paths, DEFAULT_LAUNCHD_LABEL).unwrap();
         assert!(after.is_empty());
-        assert_eq!(format_ps_table(&after), "no genie launchd services running");
+        assert_eq!(format_ps_table(&after), "no genie services running");
 
         let _ = std::fs::remove_dir_all(&home);
     }

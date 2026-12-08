@@ -27,9 +27,30 @@ The built binary is `target/release/genie`, or run directly with `cargo run -p g
 ```sh
 genie --version
 genie --help
+genie <subcommand> --help
 ```
 
-`--version` (`-V`) prints the binary version, git short SHA, and SHA-256 digests of every embedded Metal kernel library without opening a GPU device. `--help` (`-h`) prints CLI usage.
+`--version` (`-V`) prints the binary version, git short SHA, and SHA-256 digests of every embedded Metal kernel library without opening a GPU device. `genie --help` (`-h`) lists available subcommands, and `genie <subcommand> --help` prints detailed flags for that subcommand.
+
+## Local Models, Live Status & Cleanup (`genie list` / `ps` / `purge`)
+
+```sh
+# List locally cached models across HF Hub cache and ~/.cache/genie/models (alias: `genie ls`):
+genie list
+
+# Show htop-style live service, RSS / CPU / Apple Silicon GPU, and cold-tier prefix cache status:
+genie ps
+genie ps --watch
+genie ps --watch --interval 500ms
+
+# Stop Genie and clear the cold-tier prefix cache (add --models to also remove cached model weights):
+genie purge
+genie purge --models
+```
+
+- `genie list` (`ls`) inspects `$HF_HUB_CACHE` / `$HF_HOME/hub` / `~/.cache/huggingface/hub` and `~/.cache/genie/models`, reporting disk usage, model name, architecture, quantization, bundled speculator status, readiness, size, and cache source.
+- `genie ps [-w|--watch] [--interval <duration>]` shows an `htop`-style dashboard with live CPU/GPU/UMA/SSD meters and every active LaunchAgent or foreground `genie serve` process.
+- `genie purge [--models] [--prefix-cache-cold-dir <path>]` stops any running Genie service (`launchd` or foreground `genie serve`) and removes the cold-tier prefix cache. With `--models`, it also removes cached model directories and unreferenced shared HF blobs while preserving `datasets--*`.
 
 ## Background Service (`genie start` / `ps` / `logs` / `stop`)
 
@@ -53,10 +74,10 @@ genie logs --level error -f
 genie stop
 ```
 
-- `genie start` validates all `genie serve` flags up front, resolves relative local paths (`--model`, `--speculative`, `--prefix-cache-cold-dir`) to absolute paths, captures active `GENIE_*` / `HF_*` / proxy environment variables into the plist, sets `RunAtLoad = true` (auto-start on login), `ProcessType = Interactive`, and `GENIE_LOG_SINK=oslog` so only the background service forwards output into Apple Unified Logging (`subsystem == "ai.gpustack.genie"`, `category == "serve"`) filtered by `--log-level` / `GENIE_LOG_LEVEL` (default: `info`) while foreground `genie serve` continues writing directly to terminal `stderr`. Error lines and pre-startup crashes are also mirrored to `~/Library/Logs/genie/genie.err.log` (which stays 0 bytes during healthy operation).
-- `genie logs [-f|--follow] [--last <duration>] [--level <error|warn|info|debug>]` queries or streams macOS Apple Unified Logging via `/usr/bin/log --style ndjson` for `subsystem == "ai.gpustack.genie"`, strips system banner headers and process prefixes, filters by `--level` (default: `info`; `default` is accepted as an alias), and prints clean lines formatted as `YYYY-MM-DD HH:MM:SS.mmm [LEVEL] <message>` (logs are also visible in Console.app).
-- `genie stop` gracefully terminates and unloads `ai.gpustack.genie` via `launchctl bootout` and removes the plist so it does not restart on login. When no service is running, it exits with status `0`.
-- `genie ps` queries `launchd` and reports the service label, live state, PID, endpoint, autostart status, configured model, and log path.
+- `genie start` validates all `genie serve` flags up front, resolves relative local paths (`--model`, `--speculative`, `--prefix-cache-cold-dir`) to absolute paths, captures active `GENIE_*` / `HF_*` / proxy environment variables into the plist, sets `RunAtLoad = true` (auto-start on login), `ProcessType = Interactive`, and `GENIE_LOG_SINK=oslog` so the background service downloads any uncached Hugging Face model in the background and forwards output (including download progress) into Apple Unified Logging (`subsystem == "ai.gpustack.genie"`, `category == "serve"`) filtered by `--log-level` / `GENIE_LOG_LEVEL` (default: `info`). Foreground `genie serve` mirrors its terminal output into the same Unified Logging stream unless `GENIE_LOG_SINK=stderr` is set. Error lines and pre-startup crashes are also mirrored to `~/Library/Logs/genie/genie.err.log` (which stays 0 bytes during healthy operation).
+- `genie logs [-f|--follow] [--last <duration>] [--level <error|warn|info|debug>]` queries or streams macOS Apple Unified Logging via `/usr/bin/log --style ndjson` for `subsystem == "ai.gpustack.genie"`, covering both background `genie start` services and foreground `genie serve` sessions (set `GENIE_LOG_SINK=stderr` to opt out of Unified Logging for foreground `genie serve`). It strips system banner headers and process prefixes, filters by `--level` (default: `info`; `default` is accepted as an alias), and prints clean lines formatted as `YYYY-MM-DD HH:MM:SS.mmm [LEVEL] <message>` (logs are also visible in Console.app).
+- `genie stop` gracefully terminates and unloads `ai.gpustack.genie` via `launchctl bootout`, removes the plist so it does not restart on login, and stops any standalone foreground `genie serve` processes. When no service is running, it exits with status `0`.
+- `genie ps [-w|--watch]` shows the live `htop`-style status dashboard covering both `launchd` LaunchAgents and foreground `genie serve` processes alongside CPU/GPU/UMA and cold-tier cache metrics.
 
 ## `genie serve`
 
