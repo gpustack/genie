@@ -84,7 +84,7 @@ make lint \
   && PACKAGE_VERSION="${VER#v}" make package
 ```
 
-Verify that `make package` confirms both embedded metallib SHA-256 digests (`genie.metallib` and `genie-mlp-fused.metallib`), confirms zero embedded repository paths in the release binary, and emits `dist/genie-${VER#v}-aarch64-apple-darwin.tar.gz`, its `.sha256`, and `dist/gpustack-genie-${VER#v}.tgz`.
+Verify that `make package` confirms the SHA-256 digests of every embedded Metal kernel library, confirms zero embedded repository paths in the release binary, and emits `dist/genie-${VER#v}-aarch64-apple-darwin.tar.gz`, its `.sha256`, and `dist/gpustack-genie-${VER#v}.tgz`.
 
 If any command exits non-zero, **stop immediately** and report the failing gate. Never tag or release a failing tree.
 

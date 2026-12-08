@@ -29,7 +29,7 @@ genie --version
 genie --help
 ```
 
-`--version` (`-V`) prints the binary version and the SHA-256 digests of the embedded `metallib` and `apple8-mlp metallib` libraries without opening a GPU device. `--help` (`-h`) prints CLI usage.
+`--version` (`-V`) prints the binary version, git short SHA, and SHA-256 digests of every embedded Metal kernel library without opening a GPU device. `--help` (`-h`) prints CLI usage.
 
 ## Background Service (`genie start` / `ps` / `logs` / `stop`)
 

@@ -36,8 +36,8 @@ use vision::VisualPlan;
 const USAGE: &str = "\
 genie --version
 
-  --version   the version of this binary and the digest of the kernel library
-               it carries
+  --version   the version and git short SHA of this binary and the SHA-256
+               digests of every embedded Metal kernel library
 
 genie generate (--model <directory> | --model-hf <owner/repo[/subdir][@rev]>)
                   --prompt <text> [--max-tokens <n>] [--context <n|auto>]
@@ -283,13 +283,22 @@ fn main() -> ExitCode {
 /// The report touches no device, so it answers on a machine with no GPU and
 /// on a machine with no repository tree.
 fn version_report() -> String {
-    let digest = metal::identity::metallib_digest();
-    format!(
-        "genie {}\nmetallib sha256 {}\napple8-mlp metallib sha256 {}",
-        env!("CARGO_PKG_VERSION"),
-        metal::identity::digest_hex(&digest),
-        metal::identity::sha256_hex(metal::metallib::FUSED_MLP_METALLIB),
-    )
+    let git_sha = option_env!("GENIE_GIT_SHA")
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "unknown");
+    let mut lines = Vec::with_capacity(1 + metal::metallib::EMBEDDED_METALLIBS.len());
+    match git_sha {
+        Some(sha) => lines.push(format!("genie {} ({sha})", env!("CARGO_PKG_VERSION"))),
+        None => lines.push(format!("genie {}", env!("CARGO_PKG_VERSION"))),
+    }
+    for lib in metal::metallib::EMBEDDED_METALLIBS {
+        lines.push(format!(
+            "{} sha256 {}",
+            lib.label,
+            metal::identity::sha256_hex(lib.bytes),
+        ));
+    }
+    lines.join("\n")
 }
 
 const MIB: u64 = 1024 * 1024;
@@ -5226,40 +5235,65 @@ mod tests {
     fn t1_version_report_names_the_manifest_version() {
         let report = version_report();
         let first = report.lines().next().expect("the report has a line");
-        assert_eq!(
-            first,
-            format!("genie {}", env!("CARGO_PKG_VERSION")),
-            "the first line names the version the manifest declares"
-        );
+        let expected_prefix = format!("genie {}", env!("CARGO_PKG_VERSION"));
+        if let Some(rest) = first.strip_prefix(&format!("{expected_prefix} (")) {
+            let sha = rest
+                .strip_suffix(')')
+                .expect("git short SHA suffix must end with ')'");
+            assert!(
+                (7..=40).contains(&sha.len())
+                    && sha
+                        .chars()
+                        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                "git short SHA must be lowercase hex, got {sha:?}"
+            );
+        } else {
+            assert_eq!(
+                first, expected_prefix,
+                "the first line names the version the manifest declares"
+            );
+        }
     }
 
-    /// (T1) **The digest is the metallib's own digest.** The report must not
-    /// carry a number the crate made up: it has to be the SHA-256 of the
-    /// bytes this binary embeds, read through the same rule the runtime
-    /// uses.
+    /// (T1) **Every embedded metallib digest is reported.** The report must
+    /// enumerate every library in `metal::metallib::EMBEDDED_METALLIBS` in
+    /// order, carrying the exact 64-char lowercase SHA-256 of its embedded
+    /// bytes.
     #[test]
     fn t1_version_report_carries_the_embedded_metallib_digest() {
         let report = version_report();
-        let second = report.lines().nth(1).expect("the report has a digest line");
-        let digest = second
-            .strip_prefix("metallib sha256 ")
-            .expect("the digest line names its digest");
+        let digest_lines: Vec<&str> = report.lines().skip(1).collect();
         assert_eq!(
-            digest,
-            metal::identity::digest_hex(&metal::identity::metallib_digest()),
-            "the reported digest is the digest of the embedded metallib bytes"
+            digest_lines.len(),
+            metal::metallib::EMBEDDED_METALLIBS.len(),
+            "version report must emit one digest line per embedded metallib"
         );
-        assert_eq!(
-            digest.len(),
-            64,
-            "a SHA-256 digest is 64 hexadecimal characters, got {digest:?}"
-        );
-        assert!(
-            digest
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
-            "the digest is lowercase hexadecimal, got {digest:?}"
-        );
+        for (line, lib) in digest_lines
+            .iter()
+            .zip(metal::metallib::EMBEDDED_METALLIBS.iter())
+        {
+            let prefix = format!("{} sha256 ", lib.label);
+            let digest = line
+                .strip_prefix(&prefix)
+                .unwrap_or_else(|| panic!("expected line starting with {prefix:?}, got {line:?}"));
+            assert_eq!(
+                digest,
+                metal::identity::sha256_hex(lib.bytes),
+                "reported digest for '{}' must match embedded bytes",
+                lib.file_name
+            );
+            assert_eq!(
+                digest.len(),
+                64,
+                "a SHA-256 digest is 64 hexadecimal characters, got {digest:?}"
+            );
+            assert!(
+                digest
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                "the digest is lowercase hexadecimal, got {digest:?}"
+            );
+        }
     }
 
     /// (T1) **The flag is documented.** A caller who has never seen the CLI

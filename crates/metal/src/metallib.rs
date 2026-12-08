@@ -85,6 +85,40 @@ pub const TENSOR_METALLIB: &[u8] = include_bytes!(concat!(
     "/kernels-build/genie-tensor.metallib"
 ));
 
+/// Descriptor for one compiled Metal library embedded in the binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmbeddedMetallib {
+    /// Stable label printed by `genie --version` (`"<label> sha256 <hex>"`).
+    pub label: &'static str,
+    /// Output filename emitted under `kernels-build/` by `hack/lib/build-metallib.sh`.
+    pub file_name: &'static str,
+    /// Embedded compiled metallib bytes.
+    pub bytes: &'static [u8],
+}
+
+/// Complete manifest of compiled Metal libraries embedded in the Genie binary.
+///
+/// Any new metallib produced by `hack/lib/build-metallib.sh` must be registered
+/// here so `genie --version`, unit tests, and standalone packaging checks
+/// automatically report and verify its SHA-256 digest.
+pub const EMBEDDED_METALLIBS: &[EmbeddedMetallib] = &[
+    EmbeddedMetallib {
+        label: "metallib",
+        file_name: "genie.metallib",
+        bytes: KERNEL_METALLIB,
+    },
+    EmbeddedMetallib {
+        label: "mlp-fused metallib",
+        file_name: "genie-mlp-fused.metallib",
+        bytes: FUSED_MLP_METALLIB,
+    },
+    EmbeddedMetallib {
+        label: "tensor metallib",
+        file_name: "genie-tensor.metallib",
+        bytes: TENSOR_METALLIB,
+    },
+];
+
 /// The kernel selection table, generated from the committed family sidecars.
 ///
 /// Every entry names a kernel and the GPU families its sidecar declares. The
@@ -1258,6 +1292,47 @@ mod tests {
         assert!(super::parse_metallib_header(&[]).is_none());
         assert!(super::parse_metallib_header(b"MTLBshort").is_none());
         assert!(super::parse_metallib_header(b"NOPE0123456789ab").is_none());
+    }
+
+    #[test]
+    fn embedded_metallib_manifest_covers_every_built_metallib_file() {
+        let mut labels = std::collections::BTreeSet::new();
+        let mut manifest_files = std::collections::BTreeSet::new();
+        for lib in super::EMBEDDED_METALLIBS {
+            assert!(
+                labels.insert(lib.label),
+                "duplicate embedded metallib label '{}'",
+                lib.label
+            );
+            assert!(
+                manifest_files.insert(lib.file_name.to_owned()),
+                "duplicate embedded metallib file '{}'",
+                lib.file_name
+            );
+            assert!(
+                super::parse_metallib_header(lib.bytes).is_some(),
+                "embedded metallib '{}' must carry a valid MTLB header",
+                lib.file_name
+            );
+        }
+
+        let build_dir = std::path::Path::new(env!("OUT_DIR")).join("kernels-build");
+        let built_files: std::collections::BTreeSet<String> = std::fs::read_dir(&build_dir)
+            .expect("kernels-build directory must exist in OUT_DIR")
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("metallib") {
+                    Some(path.file_name()?.to_string_lossy().into_owned())
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        assert_eq!(
+            manifest_files, built_files,
+            "EMBEDDED_METALLIBS must list every .metallib produced in OUT_DIR/kernels-build"
+        );
     }
 
     /// Returns `true` when `name` contains a forbidden `_m1`..=`_m15` token

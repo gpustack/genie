@@ -72,23 +72,37 @@ verify_standalone() {
   local output
   output="$(cd "${sandbox}" && "./${BINARY_NAME}" --version 2>&1)"
 
-  local reported
-  reported="$(printf '%s\n' "${output}" | sed -n 's/^genie //p')"
+  local first_line reported reported_sha
+  first_line="$(printf '%s\n' "${output}" | sed -n '1p')"
+  reported="$(printf '%s\n' "${first_line}" | awk '/^genie / { print $2 }')"
   if [[ "${reported}" != "${expect_version}" ]]; then
-    genie::log::fatal "standalone binary reports version '${reported}'; expected '${expect_version}'"
+    genie::log::fatal "standalone binary reports version '${first_line}'; expected version '${expect_version}'"
+  fi
+  reported_sha="$(printf '%s\n' "${first_line}" | sed -n 's/^genie [^ ]* (\([0-9a-f]\{7,40\}\))$/\1/p')"
+  if [[ "${first_line}" != "genie ${expect_version}" && -z "${reported_sha}" ]]; then
+    genie::log::fatal "standalone binary reports malformed git short SHA in '${first_line}'"
   fi
 
-  local expected_digest actual_digest
-  expected_digest="$(shasum -a 256 "${metallib_dir}/genie.metallib" | awk '{print $1}')"
-  actual_digest="$(printf '%s\n' "${output}" | sed -n 's/^metallib sha256 //p')"
-  if [[ "${actual_digest}" != "${expected_digest}" ]]; then
-    genie::log::fatal "standalone metallib digest '${actual_digest}' != freshly compiled '${expected_digest}'"
-  fi
+  local checked_metallibs=0
+  local pair label file_name expected_digest actual_digest
+  for pair in \
+    "metallib|genie.metallib" \
+    "mlp-fused metallib|genie-mlp-fused.metallib" \
+    "tensor metallib|genie-tensor.metallib"; do
+    label="${pair%%|*}"
+    file_name="${pair#*|}"
+    expected_digest="$(shasum -a 256 "${metallib_dir}/${file_name}" | awk '{print $1}')"
+    actual_digest="$(printf '%s\n' "${output}" | awk -v prefix="${label} sha256 " 'index($0, prefix) == 1 { n++; d=substr($0, length(prefix)+1) } END { if (n == 1) print d }')"
+    if [[ -z "${expected_digest}" || "${actual_digest}" != "${expected_digest}" ]]; then
+      genie::log::fatal "standalone ${label} digest '${actual_digest}' != freshly compiled ${file_name} '${expected_digest}'"
+    fi
+    checked_metallibs=$((checked_metallibs + 1))
+  done
 
-  expected_digest="$(shasum -a 256 "${metallib_dir}/genie-mlp-fused.metallib" | awk '{print $1}')"
-  actual_digest="$(printf '%s\n' "${output}" | awk '/^apple8-mlp metallib sha256 / { n++; digest=$4 } END { if (n == 1) print digest }')"
-  if [[ -z "${expected_digest}" || "${actual_digest}" != "${expected_digest}" ]]; then
-    genie::log::fatal "standalone Apple8 MLP digest '${actual_digest}' != freshly compiled '${expected_digest}'"
+  local built_metallibs
+  built_metallibs="$(find "${metallib_dir}" -maxdepth 1 -name '*.metallib' | wc -l | tr -d ' ')"
+  if [[ "${built_metallibs}" != "${checked_metallibs}" ]]; then
+    genie::log::fatal "built ${built_metallibs} metallib(s) in ${metallib_dir}, but standalone check verified ${checked_metallibs}"
   fi
 
   if LC_ALL=C grep -q -F "${ROOT_DIR}" "${binary}"; then
