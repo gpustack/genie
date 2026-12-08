@@ -1326,9 +1326,13 @@ impl Speculator {
         if let Some(requested) = config.max_proposals {
             let effective_cap = max_block.max(tree_hard_cap);
             if requested > effective_cap {
-                eprintln!(
-                    "genie: --speculative-max-proposals {} exceeds effective cap {} (tree cap {}, linear block cap {}); clamping",
-                    requested, effective_cap, tree_hard_cap, max_block
+                metal::log_warn!(
+                    metal::log::LogDomain::Speculative,
+                    "--speculative-max-proposals {} exceeds effective cap {} (tree cap {}, linear block cap {}); clamping",
+                    requested,
+                    effective_cap,
+                    tree_hard_cap,
+                    max_block
                 );
             }
         }

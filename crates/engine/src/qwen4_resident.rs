@@ -1495,7 +1495,11 @@ impl<C> Qwen4PrefixCache<C> {
             })();
             if let Err(err) = submit_res {
                 if !cold_refusal_is_ordinary(&err) {
-                    eprintln!("genie: the cold tier declined this Qwen4 prefix: {err}");
+                    metal::log_warn!(
+                        metal::log::LogDomain::Cache,
+                        model = qwen4::MODEL_TYPE,
+                        "cold tier declined prefix: {err}"
+                    );
                 }
             }
         }
@@ -1677,8 +1681,10 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
                     match Qwen4ColdChunkStore::open(scoped_root.join("chunks"), cq) {
                         Ok(store) => (mq, Some(Arc::new(store))),
                         Err(err) => {
-                            eprintln!(
-                                "genie: warning: cold chunk store unavailable ({err}); falling back to inline manifests"
+                            metal::log_warn!(
+                                metal::log::LogDomain::Cache,
+                                model = qwen4::MODEL_TYPE,
+                                "cold chunk store unavailable ({err}); falling back to inline manifests"
                             );
                             (disk_quota, None)
                         }
@@ -1715,7 +1721,11 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
                             {
                                 Ok(p) => Some(p),
                                 Err(err) => {
-                                    eprintln!("genie: warning: cold chunk encode skipped: {err}");
+                                    metal::log_warn!(
+                                        metal::log::LogDomain::Cache,
+                                        model = qwen4::MODEL_TYPE,
+                                        "cold chunk encode skipped: {err}"
+                                    );
                                     None
                                 }
                             };
@@ -1809,22 +1819,23 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
             .cold
             .as_ref()
             .and_then(|state| state.chunk_store.clone());
-        let decoded = match C::from_cold_bytes_with_chunks(
-            &raw,
-            chunk_store.as_deref(),
-            &hot_chunks,
-        ) {
-            Ok(ckpt) => ckpt,
-            Err(err) => {
-                eprintln!(
-                    "genie: warning: ignoring corrupt cold Qwen4 checkpoint at depth {matched_depth}: {err}"
-                );
-                return None;
-            }
-        };
+        let decoded =
+            match C::from_cold_bytes_with_chunks(&raw, chunk_store.as_deref(), &hot_chunks) {
+                Ok(ckpt) => ckpt,
+                Err(err) => {
+                    metal::log_warn!(
+                        metal::log::LogDomain::Cache,
+                        model = qwen4::MODEL_TYPE,
+                        "ignoring corrupt cold checkpoint at depth {matched_depth}: {err}"
+                    );
+                    return None;
+                }
+            };
         if decoded.seq_len() != matched_depth {
-            eprintln!(
-                "genie: warning: ignoring cold Qwen4 checkpoint whose seq_len ({}) disagrees with matched depth ({matched_depth})",
+            metal::log_warn!(
+                metal::log::LogDomain::Cache,
+                model = qwen4::MODEL_TYPE,
+                "ignoring cold checkpoint whose seq_len ({}) disagrees with matched depth ({matched_depth})",
                 decoded.seq_len()
             );
             return None;
@@ -1911,7 +1922,11 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
                 }
                 Err(err) => {
                     if !cold_refusal_is_ordinary(&err) {
-                        eprintln!("genie: the cold tier refused this Qwen4 adoption: {err}");
+                        metal::log_warn!(
+                            metal::log::LogDomain::Cache,
+                            model = qwen4::MODEL_TYPE,
+                            "cold tier refused adoption: {err}"
+                        );
                     }
                     false
                 }
@@ -2278,7 +2293,11 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
 
         if let Err(err) = submit_res {
             if !cold_refusal_is_ordinary(&err) {
-                eprintln!("genie: the cold tier declined this Qwen4 prefix: {err}");
+                metal::log_warn!(
+                    metal::log::LogDomain::Cache,
+                    model = qwen4::MODEL_TYPE,
+                    "cold tier declined prefix: {err}"
+                );
             }
             return;
         }
@@ -5252,8 +5271,10 @@ pub(crate) fn load_qwen4_resident(
             config.max_concurrency,
         ) {
             Ok(spec) => {
-                eprintln!(
-                    "genie: speculative drafter loaded (drafter={}, block_size={}, capture={:?}, causal={})",
+                metal::log_debug!(
+                    metal::log::LogDomain::Speculative,
+                    model = qwen4::MODEL_TYPE,
+                    "drafter loaded (drafter={}, block_size={}, capture={:?}, causal={})",
                     spec.drafter_label,
                     spec.drafter.config().block_size,
                     spec.drafter.config().target_layer_ids,
@@ -5262,7 +5283,11 @@ pub(crate) fn load_qwen4_resident(
                 Some(spec)
             }
             Err(err) if spec_cfg.fail_open => {
-                eprintln!("genie: speculative drafter skipped: {err}");
+                metal::log_warn!(
+                    metal::log::LogDomain::Speculative,
+                    model = qwen4::MODEL_TYPE,
+                    "drafter skipped: {err}"
+                );
                 model.set_external_capture_enabled(false);
                 drafter_skipped = true;
                 None
@@ -5359,8 +5384,10 @@ pub(crate) fn load_qwen4_resident(
                     if options.cold_dir_optional && pcfg.cold_dir.is_some() =>
                 {
                     if let Some(dir) = &pcfg.cold_dir {
-                        eprintln!(
-                            "genie: warning: default cold prefix cache '{}' unavailable ({cold_err}); continuing with hot tier only",
+                        metal::log_warn!(
+                            metal::log::LogDomain::Cache,
+                            model = qwen4::MODEL_TYPE,
+                            "default cold prefix cache '{}' unavailable ({cold_err}); continuing with hot tier only",
                             dir.display()
                         );
                     }
@@ -6167,8 +6194,10 @@ impl Qwen4Resident {
         let lookup_ms = lookup_t0.elapsed().as_secs_f64() * 1_000.0;
         if trace {
             let total_ms = admit_t0.elapsed().as_secs_f64() * 1_000.0;
-            eprintln!(
-                "genie: qwen4-admit prompt={prompt_len} cached={cached_tokens} total={total_ms:.2}ms \
+            metal::log_debug!(
+                metal::log::LogDomain::Engine,
+                model = qwen4::MODEL_TYPE,
+                "admit prompt={prompt_len} cached={cached_tokens} total={total_ms:.2}ms \
                  render={render_ms:.2}ms match={match_ms:.2}ms dequant={dequant_ms:.2}ms \
                  restore={restore_ms:.2}ms drafter={drafter_ms:.2}ms lookup={lookup_ms:.2}ms"
             );

@@ -642,23 +642,29 @@ impl<C: PrefixCheckpointBytes> Hy4PrefixCache<C> {
         let decoded = match C::from_cold_bytes(&raw) {
             Ok(ckpt) => ckpt,
             Err(err) => {
-                eprintln!(
-                    "genie: warning: ignoring corrupt cold Hy4 checkpoint at depth {matched_depth}: {err}"
+                metal::log_warn!(
+                    metal::log::LogDomain::Cache,
+                    model = hy4_flash::MODEL_TYPE,
+                    "ignoring corrupt cold checkpoint at depth {matched_depth}: {err}"
                 );
                 return None;
             }
         };
         if let Some(ckpt_pos) = decoded.checkpoint_pos() {
             if ckpt_pos != matched_depth {
-                eprintln!(
-                    "genie: warning: ignoring cold Hy4 checkpoint whose pos ({ckpt_pos}) disagrees with matched depth ({matched_depth})"
+                metal::log_warn!(
+                    metal::log::LogDomain::Cache,
+                    model = hy4_flash::MODEL_TYPE,
+                    "ignoring cold checkpoint whose pos ({ckpt_pos}) disagrees with matched depth ({matched_depth})"
                 );
                 return None;
             }
         }
         if !decoded.matches_tokens(ready.tokens()) {
-            eprintln!(
-                "genie: warning: ignoring cold Hy4 checkpoint whose token_history disagrees with matched prefix at depth {matched_depth}"
+            metal::log_warn!(
+                metal::log::LogDomain::Cache,
+                model = hy4_flash::MODEL_TYPE,
+                "ignoring cold checkpoint whose token_history disagrees with matched prefix at depth {matched_depth}"
             );
             return None;
         }
@@ -740,7 +746,11 @@ impl<C: PrefixCheckpointBytes> Hy4PrefixCache<C> {
                 }
                 Err(err) => {
                     if !cold_refusal_is_ordinary(&err) {
-                        eprintln!("genie: the cold tier refused this Hy4 adoption: {err}");
+                        metal::log_warn!(
+                            metal::log::LogDomain::Cache,
+                            model = hy4_flash::MODEL_TYPE,
+                            "cold tier refused adoption: {err}"
+                        );
                     }
                     false
                 }
@@ -1023,7 +1033,11 @@ impl<C: PrefixCheckpointBytes> Hy4PrefixCache<C> {
 
         if let Err(err) = submit_res {
             if !cold_refusal_is_ordinary(&err) {
-                eprintln!("genie: the cold tier declined this Hy4 prefix: {err}");
+                metal::log_warn!(
+                    metal::log::LogDomain::Cache,
+                    model = hy4_flash::MODEL_TYPE,
+                    "cold tier declined prefix: {err}"
+                );
             }
             return;
         }
@@ -1988,8 +2002,10 @@ pub(crate) fn load_hy4_flash_resident(
                     if options.cold_dir_optional && pcfg.cold_dir.is_some() =>
                 {
                     if let Some(dir) = &pcfg.cold_dir {
-                        eprintln!(
-                            "genie: warning: default cold prefix cache '{}' unavailable ({cold_err}); continuing with hot tier only",
+                        metal::log_warn!(
+                            metal::log::LogDomain::Cache,
+                            model = hy4_flash::MODEL_TYPE,
+                            "default cold prefix cache '{}' unavailable ({cold_err}); continuing with hot tier only",
                             dir.display()
                         );
                     }
@@ -2060,8 +2076,10 @@ pub(crate) fn load_hy4_flash_resident(
                 ) {
                     let count = model.prewarm_expert_hotset(&profile);
                     if count > 0 {
-                        eprintln!(
-                            "genie: expert-hotset: prewarmed {count} experts from {}",
+                        metal::log_debug!(
+                            metal::log::LogDomain::Metal,
+                            model = hy4_flash::MODEL_TYPE,
+                            "expert-hotset: prewarmed {count} experts from {}",
                             path.display()
                         );
                     }
@@ -2206,8 +2224,10 @@ fn init_hy4_dfly2_runtime(
                     dir.display()
                 )));
             }
-            eprintln!(
-                "genie: warning: ignoring invalid DFly2 drafter ({reason}); continuing without speculative decoding"
+            metal::log_warn!(
+                metal::log::LogDomain::Speculative,
+                model = hy4_flash::MODEL_TYPE,
+                "ignoring invalid DFly2 drafter ({reason}); continuing without speculative decoding"
             );
             return Ok((
                 None,
@@ -2251,8 +2271,10 @@ fn init_hy4_dfly2_runtime(
                     "failed to load DFly2 drafter: {err}"
                 )));
             }
-            eprintln!(
-                "genie: warning: failed to load DFly2 drafter ({err}); continuing without speculative decoding"
+            metal::log_warn!(
+                metal::log::LogDomain::Speculative,
+                model = hy4_flash::MODEL_TYPE,
+                "failed to load DFly2 drafter ({err}); continuing without speculative decoding"
             );
             return Ok((
                 None,
@@ -2841,8 +2863,10 @@ impl Hy4FlashResident {
             };
             let avg_draft = st.draft_ms / st.steps as f64;
             let avg_verify = st.verify_ms / st.steps as f64;
-            eprintln!(
-                "genie: dfly2 stats steps={} branched={} emitted={} drafted={} accepted={} ({:.1}%) tau={:.2} avg_draft_ms={:.2} avg_verify_ms={:.2}",
+            metal::log_debug!(
+                metal::log::LogDomain::Speculative,
+                model = hy4_flash::MODEL_TYPE,
+                "dfly2 stats steps={} branched={} emitted={} drafted={} accepted={} ({:.1}%) tau={:.2} avg_draft_ms={:.2} avg_verify_ms={:.2}",
                 st.steps,
                 st.branched_steps,
                 st.emitted_tokens,
@@ -2890,8 +2914,10 @@ impl Hy4FlashResident {
         if let Err(err) = tracker.maybe_save(routed_tokens, force_shutdown, |digest, min_tokens| {
             model.export_expert_hotset(digest, min_tokens)
         }) {
-            eprintln!(
-                "genie: warning: failed to save expert hotset '{}': {err}",
+            metal::log_warn!(
+                metal::log::LogDomain::Metal,
+                model = hy4_flash::MODEL_TYPE,
+                "failed to save expert hotset '{}': {err}",
                 tracker.path().display()
             );
         }

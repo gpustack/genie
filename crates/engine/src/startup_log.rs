@@ -379,9 +379,15 @@ impl StartupEntryLog {
         )
     }
 
-    /// Print the formatted startup entry block to standard error.
+    /// Emit the formatted startup entry summary to structured stderr logging.
     pub fn emit(&self) {
-        eprintln!("{}", self.format());
+        let formatted = self.format();
+        let body = formatted.strip_prefix("genie: ").unwrap_or(&formatted);
+        metal::log_info!(
+            metal::log::LogDomain::Engine,
+            model = self.model.model_type,
+            "{body}"
+        );
     }
 }
 

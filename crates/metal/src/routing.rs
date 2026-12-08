@@ -575,7 +575,7 @@ pub fn process_plan(facts: DeviceFacts) -> Result<&'static RoutingPlan, RoutingE
     let cached = PROCESS_PLAN.get_or_init(|| {
         let plan = RoutingPlan::resolve(facts)?;
         RESOLUTIONS.fetch_add(1, Ordering::Relaxed);
-        eprintln!("genie: {plan}");
+        crate::log_debug!(crate::log::LogDomain::Metal, "{plan}");
         Ok(plan)
     });
     match cached {

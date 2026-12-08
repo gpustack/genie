@@ -299,7 +299,7 @@ pub async fn serve_control_socket(bound: BoundControlSocket, shutdown: Cancellat
     let serve =
         axum::serve(bound.listener, bound.app).with_graceful_shutdown(shutdown.cancelled_owned());
     if let Err(err) = serve.await {
-        eprintln!("genie-control: UDS control plane failed: {err}");
+        crate::log::server_error!("UDS control plane failed: {err}");
     }
     let _ = fs::remove_file(&path);
 }

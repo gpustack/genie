@@ -2695,8 +2695,10 @@ impl Hy4MoeStreamState {
         let s = self.step_stats;
         self.cum_stats.accumulate(&s);
         let c = self.cum_stats;
-        eprintln!(
-            "genie: moe_stream transport={} fwd={} batch={} layers={} full_hits={} scans={} hits={} misses={} hit_pct={:.2} waves={} fences={} staging_chunks={} staging_drains={} load_mib={:.2} io_ms={:.2} router_drain_ms={:.2} cum_hit_pct={:.2} cum_load_gib={:.3} cum_io_ms={:.1}",
+        metal::log_debug!(
+            metal::log::LogDomain::Metal,
+            model = crate::MODEL_TYPE,
+            "moe_stream transport={} fwd={} batch={} layers={} full_hits={} scans={} hits={} misses={} hit_pct={:.2} waves={} fences={} staging_chunks={} staging_drains={} load_mib={:.2} io_ms={:.2} router_drain_ms={:.2} cum_hit_pct={:.2} cum_load_gib={:.3} cum_io_ms={:.1}",
             self.transport.name(),
             c.forward_count,
             batch,
@@ -2735,8 +2737,10 @@ impl Drop for Hy4MoeStreamState {
     fn drop(&mut self) {
         if self.stats_enabled && self.cum_stats.layer_calls > 0 {
             let c = self.cum_stats;
-            eprintln!(
-                "genie: moe_stream_summary transport={} forwards={} layers={} full_hits={} scans={} hits={} misses={} hit_pct={:.2} waves={} fences={} staging_chunks={} staging_drains={} load_gib={:.3} io_ms={:.1} router_drain_ms={:.1}",
+            metal::log_debug!(
+                metal::log::LogDomain::Metal,
+                model = crate::MODEL_TYPE,
+                "moe_stream_summary transport={} forwards={} layers={} full_hits={} scans={} hits={} misses={} hit_pct={:.2} waves={} fences={} staging_chunks={} staging_drains={} load_gib={:.3} io_ms={:.1} router_drain_ms={:.1}",
                 self.transport.name(),
                 c.forward_count,
                 c.layer_calls,
@@ -4976,14 +4980,18 @@ impl Hy4FlashModel {
                     total_prewarmed += claimed.len();
                 }
                 (Err(err), Ok(())) => {
-                    eprintln!(
-                        "genie: warning: expert-hotset prewarm failed on layer {pool_layer_idx} ({err}); rolling back layer slots"
+                    metal::log_warn!(
+                        metal::log::LogDomain::Metal,
+                        model = crate::MODEL_TYPE,
+                        "expert-hotset prewarm failed on layer {pool_layer_idx} ({err}); rolling back layer slots"
                     );
                     st.caches[pool_layer_idx] = saved_cache;
                 }
                 (load_r, Err(gpu_err)) => {
-                    eprintln!(
-                        "genie: warning: expert-hotset prewarm GPU drain failed on layer {pool_layer_idx} (load={load_r:?}, gpu={gpu_err}); rolling back layer slots"
+                    metal::log_warn!(
+                        metal::log::LogDomain::Metal,
+                        model = crate::MODEL_TYPE,
+                        "expert-hotset prewarm GPU drain failed on layer {pool_layer_idx} (load={load_r:?}, gpu={gpu_err}); rolling back layer slots"
                     );
                     st.caches[pool_layer_idx] = saved_cache;
                     break;

@@ -460,7 +460,10 @@ impl MemoryGuard {
             match shed_result {
                 Ok(report) => report,
                 Err(error) => {
-                    eprintln!("genie: memory guard failed to shed prefix cache: {error}");
+                    metal::log_warn!(
+                        metal::log::LogDomain::Metal,
+                        "memory guard failed to shed prefix cache: {error}"
+                    );
                     GcReport::default()
                 }
             }
@@ -481,9 +484,12 @@ impl MemoryGuard {
             MemoryPressureLevel::Normal => unreachable!(),
         };
         if report.evicted > 0 {
-            eprintln!(
-                "genie: memory guard ({current:?}) evicted {} unpinned segments ({} bytes freed, {} bytes live)",
-                report.evicted, report.freed_bytes, report.live_bytes
+            metal::log_warn!(
+                metal::log::LogDomain::Metal,
+                "memory guard ({current:?}) evicted {} unpinned segments ({} bytes freed, {} bytes live)",
+                report.evicted,
+                report.freed_bytes,
+                report.live_bytes
             );
         }
         Some(action)

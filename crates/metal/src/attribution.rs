@@ -1543,13 +1543,17 @@ impl Instrument {
         let rendered = match serde_json::to_string_pretty(&document) {
             Ok(rendered) => rendered,
             Err(error) => {
-                eprintln!("genie: the attribution records cannot be rendered: {error}");
+                crate::log_warn!(
+                    crate::log::LogDomain::Metal,
+                    "attribution records cannot be rendered: {error}"
+                );
                 return;
             }
         };
         if let Err(error) = std::fs::write(path, format!("{rendered}\n")) {
-            eprintln!(
-                "genie: the attribution records cannot be written to {}: {error}",
+            crate::log_warn!(
+                crate::log::LogDomain::Metal,
+                "attribution records cannot be written to {}: {error}",
                 path.display()
             );
         }

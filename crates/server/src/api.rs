@@ -1356,10 +1356,7 @@ fn report_timings(timer: &RequestTimer) {
         Some(value) => format!("{value:.3} ms"),
         None => "none".to_string(),
     };
-    eprintln!(
-        "genie-server: ttft {ttft}, total {:.3} ms",
-        timings.total_ms
-    );
+    crate::log::server_debug!(model = "", "ttft {ttft}, total {:.3} ms", timings.total_ms);
 }
 
 /// A failure is only a real failure when nobody asked for cancellation.

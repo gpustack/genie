@@ -17,6 +17,7 @@ pub mod api;
 pub mod control;
 pub mod engine;
 pub mod error;
+pub mod log;
 pub mod parsers;
 pub mod protocol;
 pub mod responses;

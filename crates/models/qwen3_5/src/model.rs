@@ -4041,7 +4041,12 @@ impl Model {
                 let weights = Weights::open(directory)?;
                 if let Some(warn) = weights.norm_weight_centering_warning(config.num_hidden_layers)
                 {
-                    eprintln!("{warn}");
+                    metal::log_warn!(
+                        metal::log::LogDomain::Engine,
+                        model = "qwen3_5",
+                        "{}",
+                        warn.trim_start_matches("genie: warning: ")
+                    );
                 }
                 let identity = identify.then(|| weights.weight_identity());
                 let shards = ShardBuffers::from_weights(&device, &weights);
@@ -4279,8 +4284,10 @@ impl Model {
         } else {
             let coordinator = metal::nn::cpu_coprefill::CpuFfnCoordinator::new(&device);
             if let Some(ref coord) = coordinator {
-                eprintln!(
-                    "genie: Apple AMX CPU co-prefill enabled (frac={:.4}, min_rows={})",
+                metal::log_debug!(
+                    metal::log::LogDomain::Metal,
+                    model = "qwen3_5",
+                    "Apple AMX CPU co-prefill enabled (frac={:.4}, min_rows={})",
                     coord.fraction(),
                     metal::nn::cpu_coprefill::CPU_COPREFILL_MIN_ROWS
                 );
@@ -6410,9 +6417,11 @@ impl Model {
                 // gated-delta state goes back to what it was, the position
                 // goes back to the block's start, and the block runs again
                 // on the GPU alone, which every later block runs on too.
-                eprintln!(
-                    "genie: ANE prefill failed on a block ({reason}); \
-                     re-running it on the GPU alone, and every later block runs there too"
+                metal::log_warn!(
+                    metal::log::LogDomain::Metal,
+                    model = "qwen3_5",
+                    "ANE prefill failed on a block ({reason}); \
+                     re-running on GPU alone for this and subsequent blocks"
                 );
                 self.restore_delta_state()?;
                 self.rewind(before)

@@ -1002,9 +1002,15 @@ fn resolve_spec_roofline_lanes(
 ) -> (usize, Option<metal::nn::RooflineProfile>) {
     let (probed_default, probed_profile) = match probed {
         Ok(profile) => {
-            eprintln!(
-                "genie: roofline probe ({}): t8={:.1}us t16={:.1}us t32={:.1}us -> spec_max_lanes={}",
-                if profile.from_cache { "cached" } else { "measured" },
+            metal::log_debug!(
+                metal::log::LogDomain::Metal,
+                model = "qwen3_5",
+                "roofline probe ({}): t8={:.1}us t16={:.1}us t32={:.1}us -> spec_max_lanes={}",
+                if profile.from_cache {
+                    "cached"
+                } else {
+                    "measured"
+                },
                 profile.t8_us,
                 profile.t16_us,
                 profile.t32_us,
@@ -1018,8 +1024,10 @@ fn resolve_spec_roofline_lanes(
             } else {
                 2
             };
-            eprintln!(
-                "genie: roofline probe skipped ({err}); falling back to spec_max_lanes={fallback}"
+            metal::log_warn!(
+                metal::log::LogDomain::Metal,
+                model = "qwen3_5",
+                "roofline probe skipped ({err}); falling back to spec_max_lanes={fallback}"
             );
             (fallback, None)
         }
@@ -2854,8 +2862,10 @@ fn load_qwen_resident_with_options(
     .map_err(|error| EngineError::Device(error.to_string()))?;
     model.set_activation_format(config.activation_format);
     if std::env::var("GENIE_TRACE_PROBE").is_ok() {
-        eprintln!(
-            "genie: kv pool format={} act={} cached_state={} page_size={} capacity_pages={} slot_bytes={} total_mib={:.1}",
+        metal::log_debug!(
+            metal::log::LogDomain::Metal,
+            model = "qwen3_5",
+            "kv pool format={} act={} cached_state={} page_size={} capacity_pages={} slot_bytes={} total_mib={:.1}",
             model.kv_format(),
             model.activation_format(),
             options.cached_state_format,
@@ -2924,8 +2934,10 @@ fn load_qwen_resident_with_options(
                         && prefix_config.cold_dir.is_some() =>
                 {
                     if let Some(dir) = &prefix_config.cold_dir {
-                        eprintln!(
-                            "genie: warning: default cold prefix cache '{}' unavailable ({error}); continuing with hot tier only",
+                        metal::log_warn!(
+                            metal::log::LogDomain::Cache,
+                            model = "qwen3_5",
+                            "default cold prefix cache '{}' unavailable ({error}); continuing with hot tier only",
                             dir.display()
                         );
                     }
@@ -3213,8 +3225,10 @@ fn load_qwen_resident_with_options(
         // missing overlap is visible rather than silent.
         match metal::nn::Device::open(&tower_device_kernels()) {
             Ok(device) => resident.tower_device = Some(Arc::new(device)),
-            Err(error) => eprintln!(
-                "genie: the visual tower's own command queue did not open ({error}); \
+            Err(error) => metal::log_warn!(
+                metal::log::LogDomain::Metal,
+                model = "qwen3_5",
+                "visual tower command queue did not open ({error}); \
                  visual requests run the tower inline and lose the overlap"
             ),
         }
@@ -3932,8 +3946,10 @@ impl QwenResident {
         };
         if let Some(speculator) = self.speculator.as_mut() {
             if let Err(error) = speculator.restore_context(&snapshot) {
-                eprintln!(
-                    "genie: drafter prefix restore failed at depth={consumed}: {error}; \
+                metal::log_warn!(
+                    metal::log::LogDomain::Speculative,
+                    model = "qwen3_5",
+                    "drafter prefix restore failed at depth={consumed}: {error}; \
                      continuing with fresh drafter context"
                 );
                 speculator.reset();
@@ -3973,8 +3989,10 @@ impl QwenResident {
         match speculator.new_lane(self.model.device()) {
             Ok(lane) => Some(lane),
             Err(error) => {
-                eprintln!(
-                    "genie: could not allocate multi-lane drafter context ({error}); \
+                metal::log_warn!(
+                    metal::log::LogDomain::Speculative,
+                    model = "qwen3_5",
+                    "could not allocate multi-lane drafter context ({error}); \
                      request will run non-speculatively"
                 );
                 None
@@ -4037,8 +4055,10 @@ impl QwenResident {
                         match cache.capture_page(&self.model, index) {
                             Ok(page) => pages.push(page),
                             Err(error) => {
-                                eprintln!(
-                                    "genie: prefix cache capture refused page {index}: {error}"
+                                metal::log_warn!(
+                                    metal::log::LogDomain::Cache,
+                                    model = "qwen3_5",
+                                    "prefix cache capture refused page {index}: {error}"
                                 );
                                 pages_ok = false;
                                 break;
@@ -4273,8 +4293,10 @@ impl QwenResident {
             return;
         };
         if let Err(error) = lane.restore_context(&snapshot, &geometry) {
-            eprintln!(
-                "genie: lane drafter prefix restore failed at depth={consumed}: {error}; \
+            metal::log_warn!(
+                metal::log::LogDomain::Speculative,
+                model = "qwen3_5",
+                "lane drafter prefix restore failed at depth={consumed}: {error}; \
                  continuing with fresh drafter context"
             );
             lane.reset();
@@ -4864,8 +4886,10 @@ impl QwenResident {
                         captured.push(stored);
                     }
                 } else {
-                    eprintln!(
-                        "genie: prefix cache decoded rotary mismatch at fast-path capture; \
+                    metal::log_warn!(
+                        metal::log::LogDomain::Cache,
+                        model = "qwen3_5",
+                        "prefix cache decoded rotary mismatch at fast-path capture; \
                          expected store_rotary = {} but model emits position {} + offset {}; \
                          refusing the cache and re-running prefill from zero for this request",
                         plan.store_rotary,
@@ -4884,8 +4908,10 @@ impl QwenResident {
                         captured.push(stored);
                     }
                 } else {
-                    eprintln!(
-                        "genie: prefix cache decoded rotary mismatch at fast-path checkpoint \
+                    metal::log_warn!(
+                        metal::log::LogDomain::Cache,
+                        model = "qwen3_5",
+                        "prefix cache decoded rotary mismatch at fast-path checkpoint \
                          (depth={consumed}); refusing the cache and re-running prefill from zero",
                     );
                     telemetry = ReuseTelemetry::default();
@@ -5014,7 +5040,11 @@ impl QwenResident {
                 Arc::new(produced_buffer.clone()),
             ));
         if let Err(error) = engine_cache.try_publish(key, buf_arc, bytes_in, now_ms) {
-            eprintln!("genie: visual cache publish refused for plan {plan_index}: {error}");
+            metal::log_warn!(
+                metal::log::LogDomain::Cache,
+                model = "qwen3_5",
+                "visual cache publish refused for plan {plan_index}: {error}"
+            );
         }
     }
 
@@ -5712,7 +5742,11 @@ impl QwenResident {
                 self.mtp_owner_id = Some(prefill.run_id);
             }
             if let Err(error) = self.model.mtp_ingest_prompt_chunk(tokens) {
-                eprintln!("genie: mtp prompt ingest skipped ({error}); resetting mtp state");
+                metal::log_warn!(
+                    metal::log::LogDomain::Speculative,
+                    model = "qwen3_5",
+                    "mtp prompt ingest skipped ({error}); resetting mtp state"
+                );
                 self.model.mtp_reset();
                 self.mtp_drafts.clear();
             }
@@ -5810,8 +5844,10 @@ impl QwenResident {
         if use_multi_ckpt {
             if let Some(depth) = rotary_mismatch_depth {
                 if !prefill.from_zero_fallback_done {
-                    eprintln!(
-                        "genie: prefix cache decoded rotary mismatch at \
+                    metal::log_warn!(
+                        metal::log::LogDomain::Cache,
+                        model = "qwen3_5",
+                        "prefix cache decoded rotary mismatch at \
                          in-loop capture (depth={depth}); expected rotary = {} but \
                          model emits position {} + offset {}; refusing the cache and \
                          re-running prefill from zero for this request",
@@ -5884,8 +5920,10 @@ impl QwenResident {
                     }
                 }
                 if std::env::var("GENIE_TRACE_PROBE").is_ok() {
-                    eprintln!(
-                        "genie: chunk block_start={block_start} rows={dispatch_rows} ckpts={block_checkpoints:?} fwd={fwd_ms:.1}ms read_pack={:.1}ms",
+                    metal::log_debug!(
+                        metal::log::LogDomain::Engine,
+                        model = "qwen3_5",
+                        "chunk block_start={block_start} rows={dispatch_rows} ckpts={block_checkpoints:?} fwd={fwd_ms:.1}ms read_pack={:.1}ms",
                         t_pack_start.elapsed().as_secs_f64() * 1000.0,
                     );
                 }
@@ -5925,8 +5963,10 @@ impl QwenResident {
                         }
                     }
                 } else if !prefill.from_zero_fallback_done {
-                    eprintln!(
-                        "genie: prefix cache decoded rotary mismatch at \
+                    metal::log_warn!(
+                        metal::log::LogDomain::Cache,
+                        model = "qwen3_5",
+                        "prefix cache decoded rotary mismatch at \
                          in-loop capture (depth={depth}); expected rotary = {} but \
                          model emits position {} + offset {}; refusing the cache and \
                          re-running prefill from zero for this request",
@@ -6824,8 +6864,10 @@ impl QwenResident {
                         }
                     }
                 } else {
-                    eprintln!(
-                        "genie: prefix cache decoded rotary mismatch at visual-chunk capture \
+                    metal::log_warn!(
+                        metal::log::LogDomain::Cache,
+                        model = "qwen3_5",
+                        "prefix cache decoded rotary mismatch at visual-chunk capture \
                          (depth={depth}); abandoning capture for this checkpoint",
                     );
                 }
@@ -8024,7 +8066,11 @@ impl QwenResident {
                 match self.model.mtp_draft_from_pending(run.feed, draft_cap) {
                     Ok(initial) => self.mtp_drafts = initial,
                     Err(error) => {
-                        eprintln!("genie: mtp initial draft failed: {error}");
+                        metal::log_warn!(
+                            metal::log::LogDomain::Speculative,
+                            model = "qwen3_5",
+                            "mtp initial draft failed: {error}"
+                        );
                     }
                 }
             }
@@ -8048,7 +8094,11 @@ impl QwenResident {
                         match self.model.mtp_draft_after_target(&[tok], next_k) {
                             Ok(drafts) => self.mtp_drafts = drafts,
                             Err(error) => {
-                                eprintln!("genie: mtp cold-seed draft failed: {error}");
+                                metal::log_warn!(
+                                    metal::log::LogDomain::Speculative,
+                                    model = "qwen3_5",
+                                    "mtp cold-seed draft failed: {error}"
+                                );
                             }
                         }
                     }
@@ -8108,8 +8158,10 @@ impl QwenResident {
             let surviving_rows = emitted.len().max(1);
             if std::env::var("GENIE_TRACE_PROBE").is_ok() {
                 let accepted = emitted.len().saturating_sub(1);
-                eprintln!(
-                    "genie: mtp round pos={pos} drafted={k} accepted={accepted} emitted={}",
+                metal::log_debug!(
+                    metal::log::LogDomain::Speculative,
+                    model = "qwen3_5",
+                    "mtp round pos={pos} drafted={k} accepted={accepted} emitted={}",
                     emitted.len()
                 );
             }
@@ -8128,7 +8180,11 @@ impl QwenResident {
                     match self.model.mtp_draft_after_target(&emitted, next_k) {
                         Ok(drafts) => self.mtp_drafts = drafts,
                         Err(error) => {
-                            eprintln!("genie: mtp chained draft failed: {error}");
+                            metal::log_warn!(
+                                metal::log::LogDomain::Speculative,
+                                model = "qwen3_5",
+                                "mtp chained draft failed: {error}"
+                            );
                         }
                     }
                 }
@@ -10954,8 +11010,10 @@ impl QwenResident {
                                             );
                                         }
                                     } else {
-                                        eprintln!(
-                                            "genie: prefix cache decoded rotary mismatch at \
+                                        metal::log_warn!(
+                                            metal::log::LogDomain::Cache,
+                                            model = "qwen3_5",
+                                            "prefix cache decoded rotary mismatch at \
                                              visual-arm capture (depth={pos}); abandoning capture"
                                         );
                                     }
@@ -11127,8 +11185,10 @@ impl QwenResident {
                                             );
                                         }
                                     } else {
-                                        eprintln!(
-                                            "genie: prefix cache decoded rotary mismatch at \
+                                        metal::log_warn!(
+                                            metal::log::LogDomain::Cache,
+                                            model = "qwen3_5",
+                                            "prefix cache decoded rotary mismatch at \
                                              visual-span capture (depth={pos}); abandoning capture"
                                         );
                                     }
@@ -11524,7 +11584,11 @@ impl QwenResident {
         let decided = match outcome {
             Some(Ok(plan)) => plan,
             Some(Err(error)) => {
-                eprintln!("genie: prefix cache declined this request: {error}");
+                metal::log_warn!(
+                    metal::log::LogDomain::Cache,
+                    model = "qwen3_5",
+                    "prefix cache declined this request: {error}"
+                );
                 self.telemetry = ReuseTelemetry::default();
                 return Ok(None);
             }
@@ -11696,14 +11760,20 @@ impl QwenResident {
                     Ok(telemetry) => {
                         debug_assert_eq!(telemetry.restored, from);
                         if let Err(error) = guard.settle(cache) {
-                            eprintln!("genie: prefix cache could not settle its restore: {error}");
+                            metal::log_warn!(
+                                metal::log::LogDomain::Cache,
+                                model = "qwen3_5",
+                                "prefix cache could not settle restore: {error}"
+                            );
                         }
                         drop(restore);
                         from
                     }
                     Err(error) => {
-                        eprintln!(
-                            "genie: prefix cache restore refused, prefilling from zero: {error}"
+                        metal::log_warn!(
+                            metal::log::LogDomain::Cache,
+                            model = "qwen3_5",
+                            "prefix cache restore refused, prefilling from zero: {error}"
                         );
                         let _ = guard.abort(cache);
                         drop(restore);
@@ -11722,8 +11792,10 @@ impl QwenResident {
                         from
                     }
                     Err(error) => {
-                        eprintln!(
-                            "genie: cold prefix restore refused, prefilling from zero: {error}"
+                        metal::log_warn!(
+                            metal::log::LogDomain::Cache,
+                            model = "qwen3_5",
+                            "cold prefix restore refused, prefilling from zero: {error}"
                         );
                         self.model.reset();
                         self.telemetry = ReuseTelemetry::default();
@@ -11733,8 +11805,10 @@ impl QwenResident {
             }
         };
         if std::env::var("GENIE_TRACE_PROBE").is_ok() {
-            eprintln!(
-                "genie: prefix-restore depth={applied} took {:.1}ms",
+            metal::log_debug!(
+                metal::log::LogDomain::Cache,
+                model = "qwen3_5",
+                "prefix-restore depth={applied} took {:.1}ms",
                 t_restore.elapsed().as_secs_f64() * 1000.0,
             );
         }
@@ -11746,8 +11820,10 @@ impl QwenResident {
             .get(&plan.namespace, &prompt_tokens[..applied])
         {
             if meta.rotary_offset != expected_rotary_offset {
-                eprintln!(
-                    "genie: prefix checkpoint rotary_offset mismatch at depth={applied}                      (stored={} vs expected={expected_rotary_offset}); prefilling from zero",
+                metal::log_warn!(
+                    metal::log::LogDomain::Cache,
+                    model = "qwen3_5",
+                    "prefix checkpoint rotary_offset mismatch at depth={applied} (stored={} vs expected={expected_rotary_offset}); prefilling from zero",
                     meta.rotary_offset
                 );
                 self.model.reset();
@@ -11773,7 +11849,11 @@ impl QwenResident {
                     self.model.forward_block(chunk, |_, _| Ok(()))
                 };
                 if let Err(error) = step_result {
-                    eprintln!("genie: prefix cache replay failed, prefilling from zero: {error}");
+                    metal::log_warn!(
+                        metal::log::LogDomain::Cache,
+                        model = "qwen3_5",
+                        "prefix cache replay failed, prefilling from zero: {error}"
+                    );
                     self.model.reset();
                     self.telemetry = ReuseTelemetry::default();
                     return 0;
@@ -11801,7 +11881,11 @@ impl QwenResident {
             match cache.capture_page(model, index) {
                 Ok(page) => pages.push(page),
                 Err(error) => {
-                    eprintln!("genie: prefix cache capture refused page {index}: {error}");
+                    metal::log_warn!(
+                        metal::log::LogDomain::Cache,
+                        model = "qwen3_5",
+                        "prefix cache capture refused page {index}: {error}"
+                    );
                     return None;
                 }
             }
@@ -11833,7 +11917,11 @@ impl QwenResident {
                 match cache.capture_page(model, index) {
                     Ok(page) => captured.push(page),
                     Err(error) => {
-                        eprintln!("genie: prefix cache capture refused page {index}: {error}");
+                        metal::log_warn!(
+                            metal::log::LogDomain::Cache,
+                            model = "qwen3_5",
+                            "prefix cache capture refused page {index}: {error}"
+                        );
                         return None;
                     }
                 }
@@ -11925,8 +12013,10 @@ impl QwenResident {
                         continue;
                     }
                     Err(error) => {
-                        eprintln!(
-                            "genie: prefix cache declined intermediate checkpoint depth={depth}: {error}"
+                        metal::log_warn!(
+                            metal::log::LogDomain::Cache,
+                            model = "qwen3_5",
+                            "prefix cache declined intermediate checkpoint depth={depth}: {error}"
                         );
                         continue;
                     }
@@ -11947,7 +12037,11 @@ impl QwenResident {
                         if let Err(error) = cache.persist_to_cold(&plan.namespace, &tokens, now_ms)
                         {
                             if !cold_refusal_is_ordinary(&error) {
-                                eprintln!("genie: the cold tier declined this prefix: {error}");
+                                metal::log_warn!(
+                                    metal::log::LogDomain::Cache,
+                                    model = "qwen3_5",
+                                    "cold tier declined prefix: {error}"
+                                );
                             }
                         }
                     }
@@ -11961,8 +12055,10 @@ impl QwenResident {
                     );
                 }
                 Err(error) => {
-                    eprintln!(
-                        "genie: prefix cache declined to store checkpoint depth={depth}: {error}"
+                    metal::log_warn!(
+                        metal::log::LogDomain::Cache,
+                        model = "qwen3_5",
+                        "prefix cache declined to store checkpoint depth={depth}: {error}"
                     );
                     if matches!(error, PrefixCacheError::OverBudget { .. })
                         && depth == plan.store_depth
@@ -11975,7 +12071,11 @@ impl QwenResident {
                             now_ms,
                         ) {
                             if !cold_refusal_is_ordinary(&cold_err) {
-                                eprintln!("genie: the cold tier declined this prefix: {cold_err}");
+                                metal::log_warn!(
+                                    metal::log::LogDomain::Cache,
+                                    model = "qwen3_5",
+                                    "cold tier declined prefix: {cold_err}"
+                                );
                             }
                         } else if cache.has_cold() {
                             self.checkpoint_meta_cache.insert(
@@ -11994,8 +12094,10 @@ impl QwenResident {
         if stored_count > 0 {
             self.telemetry.stored = stored_max;
             let store_ms = t_store.elapsed().as_secs_f64() * 1000.0;
-            eprintln!(
-                "genie: prefix-cache matched={} restored={} replayed={} stored={} checkpoints={}                  live_bytes={} retained_bytes={} store_ms={store_ms:.1}",
+            metal::log_debug!(
+                metal::log::LogDomain::Cache,
+                model = "qwen3_5",
+                "prefix-cache matched={} restored={} replayed={} stored={} checkpoints={} live_bytes={} retained_bytes={} store_ms={store_ms:.1}",
                 self.telemetry.matched,
                 self.telemetry.restored,
                 self.telemetry.replayed,
@@ -12083,15 +12185,18 @@ impl QwenResident {
                 // The gate refused, so the drafter is not loaded, the feature
                 // stays off, and the reason is logged with the numbers that
                 // produced it. The session serves its ordinary path.
-                eprintln!(
-                    "genie: the drafter does not fit the device with headroom, \
-                     so it stays off and this session runs without it: {report}"
+                metal::log_warn!(
+                    metal::log::LogDomain::Speculative,
+                    model = "qwen3_5",
+                    "drafter does not fit device with headroom; running without it: {report}"
                 );
                 return Ok(SpeculationOpened::Refused);
             }
             Err(error) if config.fail_open => {
-                eprintln!(
-                    "genie: auto-discovered speculator at {} could not be loaded ({error}); \
+                metal::log_warn!(
+                    metal::log::LogDomain::Speculative,
+                    model = "qwen3_5",
+                    "auto-discovered speculator at {} could not be loaded ({error}); \
                      continuing without speculative decoding",
                     config.drafter.display()
                 );
@@ -12103,9 +12208,10 @@ impl QwenResident {
         if gate_report.forced {
             // A forced load is reported, because a run that loaded a drafter
             // the machine could not carry has to say so.
-            eprintln!(
-                "genie: the memory gate was forced open by {}, so the drafter \
-                 loads without the headroom: {gate_report}",
+            metal::log_warn!(
+                metal::log::LogDomain::Speculative,
+                model = "qwen3_5",
+                "memory gate forced open by {}; loading drafter without headroom: {gate_report}",
                 spec::gate::SPEC_FORCE_ENV
             );
         }
@@ -12214,9 +12320,10 @@ impl QwenResident {
             Err(error) => {
                 // Settle off rather than retry on every round: a checkpoint that will
                 // not open now will not open on the next token either.
-                eprintln!(
-                    "genie: speculative decoding asked for but the drafter did not open, \
-                     so this session runs without it: {error}"
+                metal::log_warn!(
+                    metal::log::LogDomain::Speculative,
+                    model = "qwen3_5",
+                    "drafter did not open; running without speculative decoding: {error}"
                 );
                 if let Some(policy) = self.policy.as_mut() {
                     policy.settle_off();
@@ -12595,8 +12702,10 @@ impl QwenResident {
                         captured.push(stored);
                     }
                 } else if !from_zero_fallback_done {
-                    eprintln!(
-                        "genie: prefix cache decoded rotary mismatch at fast-path capture; \
+                    metal::log_warn!(
+                        metal::log::LogDomain::Cache,
+                        model = "qwen3_5",
+                        "prefix cache decoded rotary mismatch at fast-path capture; \
                          expected store_rotary = {} but model emits position {} + offset {}; \
                          refusing the cache and re-running prefill from zero for this request",
                         plan.store_rotary,
@@ -12614,8 +12723,10 @@ impl QwenResident {
                         captured.push(stored);
                     }
                 } else if !from_zero_fallback_done {
-                    eprintln!(
-                        "genie: prefix cache decoded rotary mismatch at fast-path checkpoint \
+                    metal::log_warn!(
+                        metal::log::LogDomain::Cache,
+                        model = "qwen3_5",
+                        "prefix cache decoded rotary mismatch at fast-path checkpoint \
                          (depth={consumed}); refusing the cache and re-running prefill from zero",
                     );
                     self.telemetry = ReuseTelemetry::default();
@@ -12746,8 +12857,10 @@ impl QwenResident {
                                     );
                                 }
                             } else if !from_zero_fallback_done {
-                                eprintln!(
-                                    "genie: prefix cache decoded rotary mismatch at \
+                                metal::log_warn!(
+                                    metal::log::LogDomain::Cache,
+                                    model = "qwen3_5",
+                                    "prefix cache decoded rotary mismatch at \
                                      in-loop capture (depth={depth}); expected rotary = {} but \
                                      model emits position {} + offset {}; refusing the cache and \
                                      re-running prefill from zero for this request",
@@ -14318,7 +14431,11 @@ impl QwenResident {
                 // recorded by the policy itself, and printed here because a caller
                 // that asked for speculation and did not get it would otherwise
                 // have no way to find out why.
-                eprintln!("genie: speculative decoding is off for this request: {refusal}");
+                metal::log_warn!(
+                    metal::log::LogDomain::Speculative,
+                    model = "qwen3_5",
+                    "speculative decoding off for this request: {refusal}"
+                );
                 Decision::Off
             }
         };

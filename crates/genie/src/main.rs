@@ -339,14 +339,18 @@ genie detach (--served-model-name <name> | <name> | --all) [--control-socket <pa
 
 const LOGS_USAGE: &str = "\
 genie logs [-f|--follow] [--last <duration>] [--level <error|warn|info|debug>]
+           [-d|--domain <domain,...>] [-m|--model <model,...>]
 
   Show or stream Genie server logs from macOS Apple Unified Logging
   (`subsystem == \"ai.gpustack.genie\"`), covering both background LaunchAgents
   (`genie start`) and foreground `genie serve` instances.
 
-  -f, --follow          stream live log entries continuously
-  --last <duration>     lookback window for historical logs (default: 1h)
-  --level <lvl>         minimum log level: error, warn, info (default), debug
+  -f, --follow                 stream live log entries continuously
+  --last <duration>            lookback window for historical logs (default: 1h)
+  --level <lvl>                minimum log level: error, warn, info (default), debug
+  -d, --domain <name[,...]>    filter by domain (repeatable or comma-separated):
+                               server, scheduler, hub, engine, cache, speculative, metal
+  -m, --model <name[,...]>     filter by model label (repeatable or comma-separated)
 ";
 
 const PS_USAGE: &str = "\
@@ -942,8 +946,10 @@ fn probe_auto_context_input(
         let model_weight_bytes = match qwen4::Qwen4Weights::open(model_dir) {
             Ok(weights) => weights.gpu_weight_bytes(),
             Err(err) => {
-                eprintln!(
-                    "genie: warning: could not inspect Qwen4 safetensors for auto-context ({err}); budgeting directory bytes"
+                metal::log_warn!(
+                    metal::log::LogDomain::Engine,
+                    model = "qwen4_moe",
+                    "could not inspect safetensors for auto-context ({err}); budgeting directory bytes"
                 );
                 directory_weight_bytes(model_dir)
             }
@@ -1027,8 +1033,10 @@ fn probe_auto_context_input(
                 )
             }
             Err(err) => {
-                eprintln!(
-                    "genie: warning: could not inspect Hy4 MoE spans for auto-context ({err}); budgeting top-level safetensors"
+                metal::log_warn!(
+                    metal::log::LogDomain::Engine,
+                    model = "hy_v4_flash",
+                    "could not inspect MoE spans for auto-context ({err}); budgeting top-level safetensors"
                 );
                 (directory_weight_bytes(model_dir), false)
             }
@@ -1162,9 +1170,10 @@ fn probe_auto_context_input(
                     expert_residency,
                 ),
                 Err(err) => {
-                    eprintln!(
-                            "genie: warning: could not inspect MoE expert spans for auto-context ({err}); budgeting full disk size"
-                        );
+                    metal::log_warn!(
+                        metal::log::LogDomain::Engine,
+                        "could not inspect MoE expert spans for auto-context ({err}); budgeting full disk size"
+                    );
                     (disk_weight_bytes, false)
                 }
             }
@@ -1338,7 +1347,11 @@ fn resolve_context_and_uma(
                 Some(input) => {
                     let decision = resolve_auto_context(input);
                     if let Some(warning) = format_uma_weight_warning(&input, &decision) {
-                        eprintln!("{warning}");
+                        metal::log_warn!(
+                            metal::log::LogDomain::Engine,
+                            "{}",
+                            warning.trim_start_matches("genie: warning: ")
+                        );
                     }
                     let b = ensure_min_one_prefix_budget(
                         &input,
@@ -1364,9 +1377,17 @@ fn resolve_context_and_uma(
                 lookup_window_tokens,
             )?;
             let decision = resolve_auto_context(input);
-            eprintln!("{}", format_auto_context_summary(&input, &decision));
+            metal::log_debug!(
+                metal::log::LogDomain::Engine,
+                "{}",
+                format_auto_context_summary(&input, &decision).trim_start_matches("genie: ")
+            );
             if let Some(warning) = format_uma_weight_warning(&input, &decision) {
-                eprintln!("{warning}");
+                metal::log_warn!(
+                    metal::log::LogDomain::Engine,
+                    "{}",
+                    warning.trim_start_matches("genie: warning: ")
+                );
             }
             let budget = Some(decision.prefix_cache_budget_bytes);
             let uma = estimate_uma(&input, &decision, decision.context, budget);
@@ -2277,7 +2298,11 @@ fn generate_inkling2(
                 preopened_drafter = Some((drafter, planned));
             }
             Err(err) if scfg.fail_open => {
-                eprintln!("genie: speculative drafter skipped: {err}");
+                metal::log_warn!(
+                    metal::log::LogDomain::Speculative,
+                    model = inkling2::MODEL_TYPE,
+                    "drafter skipped: {err}"
+                );
             }
             Err(err) => return Err(err),
         }
@@ -2378,8 +2403,10 @@ fn generate_inkling2(
         })();
         match open_res {
             Ok(bundle) => {
-                eprintln!(
-                    "genie: speculative drafter loaded (block_size={}, capture={:?})",
+                metal::log_debug!(
+                    metal::log::LogDomain::Speculative,
+                    model = inkling2::MODEL_TYPE,
+                    "drafter loaded (block_size={}, capture={:?})",
                     bundle.0.config().block_size,
                     bundle.0.config().target_layer_ids
                 );
@@ -2388,7 +2415,11 @@ fn generate_inkling2(
             Err(err) => {
                 model.clear_capture();
                 if fail_open {
-                    eprintln!("genie: speculative drafter skipped: {err}");
+                    metal::log_warn!(
+                        metal::log::LogDomain::Speculative,
+                        model = inkling2::MODEL_TYPE,
+                        "drafter skipped: {err}"
+                    );
                 } else {
                     return Err(err);
                 }
@@ -5681,6 +5712,7 @@ fn host_uma_budget_bytes() -> (Option<u64>, Option<u64>) {
 }
 
 async fn serve_async(options: ServeOptions, startup_model_args: Vec<String>) -> Result<(), String> {
+    oslog::apply_process_log_level(options.log_level);
     let (uma_total_bytes, uma_budget_bytes) = host_uma_budget_bytes();
     let endpoint = format!("http://{}:{}", options.host, options.port);
     let manager = registry::ModelManager::new(
@@ -5734,7 +5766,10 @@ async fn serve_async(options: ServeOptions, startup_model_args: Vec<String>) -> 
         let mut terminate = match terminate {
             Ok(signal) => signal,
             Err(error) => {
-                eprintln!("genie: cannot watch SIGTERM: {error}");
+                metal::log_error!(
+                    metal::log::LogDomain::Server,
+                    "cannot watch SIGTERM: {error}"
+                );
                 shutdown_token.cancel();
                 return;
             }
@@ -5770,19 +5805,18 @@ async fn serve_async(options: ServeOptions, startup_model_args: Vec<String>) -> 
         }
     });
 
-    if options.log_level.allows(oslog::LogLevel::Info) {
-        let status = server::control::ControlHandler::status(shared_manager.as_ref());
-        let loaded_count = status.models.iter().filter(|m| m.state == "loaded").count();
-        eprintln!(
-            "genie: serving on {}:{} ({} attached, {} loaded, control={}, log_level={})",
-            options.host,
-            options.port,
-            status.models.len(),
-            loaded_count,
-            options.control_socket.display(),
-            options.log_level.as_str()
-        );
-    }
+    let status = server::control::ControlHandler::status(shared_manager.as_ref());
+    let loaded_count = status.models.iter().filter(|m| m.state == "loaded").count();
+    metal::log_info!(
+        metal::log::LogDomain::Server,
+        "listening on {}:{} ({} attached, {} loaded, control={}, log_level={})",
+        options.host,
+        options.port,
+        status.models.len(),
+        loaded_count,
+        options.control_socket.display(),
+        options.log_level.as_str()
+    );
 
     let shutdown_manager = Arc::clone(&manager);
     let serve_result = finish_serve_and_shutdown(

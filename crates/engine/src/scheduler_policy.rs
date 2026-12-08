@@ -772,8 +772,10 @@ impl SpecRunStats {
         } else {
             0.0
         };
-        eprintln!(
-            "genie: spec-stats model={model} kv={kv_tokens} out={out_tokens} rounds={total_rounds} \
+        metal::log_debug!(
+            metal::log::LogDomain::Speculative,
+            model = model,
+            "stats kv={kv_tokens} out={out_tokens} rounds={total_rounds} \
              1sync={} 2sync={} fb={} mean_w={mean_w:.2} mean_emit={mean_emitted:.2} \
              mean_ms={mean_round_ms:.2} eff_tok_s={eff_tok_s:.1} \
              w_hist=[<=8:{},9-10:{},11-16:{},17+:{}]",

@@ -1651,8 +1651,10 @@ impl Inkling2MoeStreamState {
 
     fn reset_layer_cache_on_io_error(&mut self, layer_idx: usize) {
         let done = self.pool.fence().completed_epoch();
-        eprintln!(
-            "genie: warning: resetting streamed MoE layer {layer_idx} slot cache after I/O error (completed epoch {done})"
+        metal::log_warn!(
+            metal::log::LogDomain::Metal,
+            model = crate::MODEL_TYPE,
+            "resetting streamed MoE layer {layer_idx} slot cache after I/O error (completed epoch {done})"
         );
         if let Some(cache) = self.caches.get_mut(layer_idx) {
             if let Ok(mut fresh) = MoeLayerCache::new(cache.num_experts(), cache.slot_count()) {
@@ -6083,14 +6085,18 @@ impl Inkling2Model {
                     total_prewarmed += claimed.len();
                 }
                 (Err(err), Ok(())) => {
-                    eprintln!(
-                        "genie: warning: expert-hotset prewarm failed on layer {pool_layer_idx} ({err}); rolling back layer slots"
+                    metal::log_warn!(
+                        metal::log::LogDomain::Metal,
+                        model = crate::MODEL_TYPE,
+                        "expert-hotset prewarm failed on layer {pool_layer_idx} ({err}); rolling back layer slots"
                     );
                     st.caches[pool_layer_idx] = saved_cache;
                 }
                 (load_r, Err(gpu_err)) => {
-                    eprintln!(
-                        "genie: warning: expert-hotset prewarm GPU drain failed on layer {pool_layer_idx} (load={load_r:?}, gpu={gpu_err}); rolling back layer slots"
+                    metal::log_warn!(
+                        metal::log::LogDomain::Metal,
+                        model = crate::MODEL_TYPE,
+                        "expert-hotset prewarm GPU drain failed on layer {pool_layer_idx} (load={load_r:?}, gpu={gpu_err}); rolling back layer slots"
                     );
                     st.caches[pool_layer_idx] = saved_cache;
                     st.mark_poisoned();

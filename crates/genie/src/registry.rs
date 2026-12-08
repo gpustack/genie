@@ -926,9 +926,10 @@ impl ModelManager {
                         );
                     }
                     Err(err) => {
-                        eprintln!(
-                            "genie: skipping invalid persisted model '{}': {err}",
-                            spec.served_model_name
+                        metal::log_warn!(
+                            metal::log::LogDomain::Scheduler,
+                            model = spec.served_model_name,
+                            "skipping invalid persisted model: {err}"
                         );
                     }
                 }
@@ -1194,7 +1195,11 @@ impl ModelManager {
             return Err(ControlError::internal(err));
         }
 
-        eprintln!("genie: detached model '{name}' (was_loaded={was_loaded})");
+        metal::log_info!(
+            metal::log::LogDomain::Scheduler,
+            model = name,
+            "detached (was_loaded={was_loaded})"
+        );
         Ok(DetachResponse {
             served_model_name: name.to_string(),
             was_loaded,
@@ -1285,7 +1290,11 @@ impl ModelManager {
             }
             phase_guard.disarm();
             transition_guard.disarm();
-            eprintln!("genie: put idle secondary model '{vname}' to sleep");
+            metal::log_info!(
+                metal::log::LogDomain::Scheduler,
+                model = vname,
+                "put idle secondary model to sleep"
+            );
             evicted_count += 1;
         }
         evicted_count
@@ -1767,8 +1776,10 @@ impl ModelManager {
             let mut unload_guard = TransitionGuard::new(Arc::clone(self), waking_model.to_string());
             let mut victim_phase_guard =
                 PhaseResetGuard::new(Arc::clone(self), vname.clone(), victim_gen);
-            eprintln!(
-                "genie: unloading LRU idle model '{vname}' to free residency for '{waking_model}'"
+            metal::log_info!(
+                metal::log::LogDomain::Scheduler,
+                model = vname,
+                "unloading LRU idle model to free residency for '{waking_model}'"
             );
             let unload_start = Instant::now();
             drop(engine);
@@ -1830,7 +1841,11 @@ impl ModelManager {
         };
 
         for item in shutdowns {
-            eprintln!("genie: shutting down resident model '{}'", item.name);
+            metal::log_info!(
+                metal::log::LogDomain::Scheduler,
+                model = item.name,
+                "shutting down resident model"
+            );
             drop(item.engine);
             (item.shutdown)();
         }
@@ -2065,7 +2080,11 @@ impl ModelManager {
                 ScheduledWakeGuard::new(Arc::clone(self), model_id.to_string());
             let mut phase_guard =
                 PhaseResetGuard::new(Arc::clone(self), model_id.to_string(), my_gen);
-            eprintln!("genie: waking model '{model_id}' on demand");
+            metal::log_info!(
+                metal::log::LogDomain::Scheduler,
+                model = model_id,
+                "waking on demand"
+            );
 
             // Step 3: Prepare / download weights and estimate physical UMA footprint.
             let prepared = match self.loader.prepare(model_id, &wake_job) {
@@ -2173,9 +2192,12 @@ impl ModelManager {
             self.cv.notify_all();
             drop(guard);
 
-            eprintln!(
-                "genie: model '{model_id}' is now awake (context={}, switch={:.0}ms)",
-                loaded.context, total_switch_ms
+            metal::log_info!(
+                metal::log::LogDomain::Scheduler,
+                model = model_id,
+                "awake (context={}, switch={:.0}ms)",
+                loaded.context,
+                total_switch_ms
             );
             return Ok(resolved);
         }

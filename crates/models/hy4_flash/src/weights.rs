@@ -1980,8 +1980,10 @@ impl Hy4Weights {
                 match crate::mmap::MappedShard::open(path) {
                     Ok(mapped) => Some(mapped),
                     Err(err) => {
-                        eprintln!(
-                            "genie: warning: mmap failed for shard {} ({err}); falling back to F_NOCACHE pread",
+                        metal::log_warn!(
+                            metal::log::LogDomain::Metal,
+                            model = crate::MODEL_TYPE,
+                            "mmap failed for shard {} ({err}); falling back to F_NOCACHE pread",
                             path.display()
                         );
                         None

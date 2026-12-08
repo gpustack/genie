@@ -70,12 +70,12 @@ pub async fn run(bound: Bound, shutdown: CancellationToken) {
         .with_graceful_shutdown(shutdown.clone().cancelled_owned());
     let mut task = tokio::spawn(async move {
         if let Err(error) = serve.await {
-            eprintln!("genie-server: the HTTP server failed: {error}");
+            crate::log::server_error!("HTTP server failed: {error}");
         }
     });
 
     shutdown.cancelled().await;
-    eprintln!("genie-server: shutting down; cancelling active generations");
+    crate::log::server_info!("shutting down; cancelling active generations");
     bound.shared.shutdown.store(true, Ordering::SeqCst);
     let tokens = bound
         .shared
@@ -88,11 +88,11 @@ pub async fn run(bound: Bound, shutdown: CancellationToken) {
     }
 
     match tokio::time::timeout(DEFAULT_TEARDOWN_TIMEOUT, &mut task).await {
-        Ok(_) => eprintln!("genie-server: stopped"),
+        Ok(_) => crate::log::server_info!("stopped"),
         Err(_elapsed) => {
             task.abort();
-            eprintln!(
-                "genie-server: teardown did not finish within {:?}; abandoned the listener task",
+            crate::log::server_warn!(
+                "teardown did not finish within {:?}; abandoned listener task",
                 DEFAULT_TEARDOWN_TIMEOUT
             );
         }

@@ -2919,7 +2919,11 @@ impl PrefixCache {
                 true
             }
             Err(error) => {
-                eprintln!("genie: the cold tier refused this adoption: {error}");
+                metal::log_warn!(
+                    metal::log::LogDomain::Cache,
+                    model = self.facts.model,
+                    "cold tier refused adoption: {error}"
+                );
                 false
             }
         }
@@ -2956,7 +2960,11 @@ impl PrefixCache {
         match self.store(namespace, ready.tokens(), &pages, snapshot, now_ms) {
             Ok(_) => true,
             Err(error) => {
-                eprintln!("genie: the cold tier's answer did not fit the hot budget: {error}");
+                metal::log_warn!(
+                    metal::log::LogDomain::Cache,
+                    model = self.facts.model,
+                    "cold tier restore did not fit hot budget: {error}"
+                );
                 false
             }
         }
@@ -3095,7 +3103,11 @@ impl PrefixCache {
                 Some(PrefixMatch::Cold(Box::new(ready)))
             }
             Err(error) => {
-                eprintln!("genie: the cold tier's answer did not fit the hot budget: {error}");
+                metal::log_warn!(
+                    metal::log::LogDomain::Cache,
+                    model = self.facts.model,
+                    "cold tier restore did not fit hot budget: {error}"
+                );
                 None
             }
         }

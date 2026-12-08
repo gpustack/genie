@@ -459,7 +459,7 @@ fn format_non_tty_progress_line(label: &str, snap: ProgressSnapshot) -> String {
         _ => format!("[{elapsed}]"),
     };
     format!(
-        "genie: downloading {label}{files_part}: {pct:3.0}% |{bar}| {}/{} {timing_part}",
+        "downloading {label}{files_part}: {pct:3.0}% |{bar}| {}/{} {timing_part}",
         format_bytes(completed),
         format_bytes(snap.total_bytes),
     )
@@ -730,15 +730,17 @@ impl ProgressHandler for HfProgressReporter {
                 if let Some(snap) = initial_tty {
                     self.render_tty(snap, false);
                 } else if *total_bytes > 0 {
-                    eprintln!(
-                        "genie: downloading {} ({total_files} file{}, {})",
+                    metal::log_info!(
+                        metal::log::LogDomain::Hub,
+                        "downloading {} ({total_files} file{}, {})",
                         self.label,
                         if *total_files == 1 { "" } else { "s" },
                         format_bytes(*total_bytes),
                     );
                 } else if *total_files > 0 {
-                    eprintln!(
-                        "genie: using cached Hugging Face snapshot for {} ({total_files} file{})",
+                    metal::log_debug!(
+                        metal::log::LogDomain::Hub,
+                        "using cached Hugging Face snapshot for {} ({total_files} file{})",
                         self.label,
                         if *total_files == 1 { "" } else { "s" },
                     );
@@ -770,7 +772,11 @@ impl ProgressHandler for HfProgressReporter {
                     if self.is_tty {
                         self.render_tty(snap, false);
                     } else {
-                        eprintln!("{}", format_non_tty_progress_line(&self.label, snap));
+                        metal::log_info!(
+                            metal::log::LogDomain::Hub,
+                            "{}",
+                            format_non_tty_progress_line(&self.label, snap)
+                        );
                     }
                 }
             }
@@ -795,7 +801,11 @@ impl ProgressHandler for HfProgressReporter {
                     if self.is_tty {
                         self.render_tty(snap, false);
                     } else {
-                        eprintln!("{}", format_non_tty_progress_line(&self.label, snap));
+                        metal::log_info!(
+                            metal::log::LogDomain::Hub,
+                            "{}",
+                            format_non_tty_progress_line(&self.label, snap)
+                        );
                     }
                 }
             }
@@ -820,8 +830,9 @@ impl ProgressHandler for HfProgressReporter {
                     if self.is_tty {
                         self.render_tty(snap, true);
                     } else {
-                        eprintln!(
-                            "genie: download complete for {} ({}, {})",
+                        metal::log_info!(
+                            metal::log::LogDomain::Hub,
+                            "download complete for {} ({}, {})",
                             self.label,
                             format_bytes(snap.total_bytes),
                             format_clock_duration(snap.elapsed_secs.max(0.0) as u64),
@@ -840,7 +851,7 @@ pub async fn download_hf_repo_with_client(
     spec: &HfRepoSpec,
 ) -> Result<PathBuf, HfDownloadError> {
     let label = spec.to_string();
-    eprintln!("genie: resolving Hugging Face repo {label}...");
+    metal::log_info!(metal::log::LogDomain::Hub, "resolving {label}...");
 
     let repo = client.model(spec.owner(), spec.repo_name());
     let reporter = Arc::new(HfProgressReporter::new(label.clone(), repo_blobs_dir(spec)));
@@ -893,7 +904,11 @@ pub async fn download_hf_repo_with_client(
         };
     }
 
-    eprintln!("genie: resolved {label} -> {}", resolved_dir.display());
+    metal::log_debug!(
+        metal::log::LogDomain::Hub,
+        "resolved {label} -> {}",
+        resolved_dir.display()
+    );
     Ok(resolved_dir)
 }
 

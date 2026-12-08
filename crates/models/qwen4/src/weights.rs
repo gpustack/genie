@@ -1509,8 +1509,10 @@ impl<'a> Qwen4UploadContext<'a> {
             let buf = if zero_copy_eligible {
                 let aligned_len = shard.aligned_mapping_len();
                 if aligned_len == 0 {
-                    eprintln!(
-                        "genie: warning: shard {shard_name} has zero aligned mapping length; skipping zero-copy mmap and falling back to aligned F_NOCACHE loading"
+                    metal::log_warn!(
+                        metal::log::LogDomain::Metal,
+                        model = crate::MODEL_TYPE,
+                        "shard {shard_name} has zero aligned mapping length; skipping zero-copy mmap and falling back to aligned F_NOCACHE loading"
                     );
                     None
                 } else {
@@ -1525,16 +1527,20 @@ impl<'a> Qwen4UploadContext<'a> {
                             }) {
                                 Ok(buf) => Some(buf),
                                 Err(err) => {
-                                    eprintln!(
-                                        "genie: warning: shard {shard_name} zero-copy mmap failed ({err}); falling back to aligned F_NOCACHE loading"
+                                    metal::log_warn!(
+                                        metal::log::LogDomain::Metal,
+                                        model = crate::MODEL_TYPE,
+                                        "shard {shard_name} zero-copy mmap failed ({err}); falling back to aligned F_NOCACHE loading"
                                     );
                                     None
                                 }
                             }
                         }
                         None => {
-                            eprintln!(
-                                "genie: warning: shard {shard_name} has null mmap pointer; falling back to aligned F_NOCACHE loading"
+                            metal::log_warn!(
+                                metal::log::LogDomain::Metal,
+                                model = crate::MODEL_TYPE,
+                                "shard {shard_name} has null mmap pointer; falling back to aligned F_NOCACHE loading"
                             );
                             None
                         }
@@ -1542,9 +1548,13 @@ impl<'a> Qwen4UploadContext<'a> {
                 }
             } else {
                 if gpu_total_bytes > 0 && gpu_unaligned_bytes[idx] > 0 {
-                    eprintln!(
-                        "genie: warning: shard {shard_name} has {} unaligned GPU weight bytes (aligned={}, ple={}); skipping zero-copy mmap and falling back to aligned F_NOCACHE loading",
-                        gpu_unaligned_bytes[idx], gpu_aligned_bytes[idx], ple_bytes[idx]
+                    metal::log_warn!(
+                        metal::log::LogDomain::Metal,
+                        model = crate::MODEL_TYPE,
+                        "shard {shard_name} has {} unaligned GPU weight bytes (aligned={}, ple={}); skipping zero-copy mmap and falling back to aligned F_NOCACHE loading",
+                        gpu_unaligned_bytes[idx],
+                        gpu_aligned_bytes[idx],
+                        ple_bytes[idx]
                     );
                 }
                 None

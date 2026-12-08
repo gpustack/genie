@@ -87,7 +87,10 @@ impl Engine for ResidentEngine {
             | Err(engine::EngineError::Overloaded(_))
             | Err(engine::EngineError::WorkerGone) => return Err(Overloaded),
             Err(other) => {
-                eprintln!("genie: unexpected engine submission error: {other}");
+                metal::log_error!(
+                    metal::log::LogDomain::Engine,
+                    "unexpected engine submission error: {other}"
+                );
                 return Err(Overloaded);
             }
         };
@@ -243,7 +246,10 @@ fn spawn_cancel_bridge(engine_cancel: engine::Cancel, cancel: CancelToken) {
     if bridge.is_err() {
         // Without the bridge a server-side cancel cannot reach the engine,
         // so the request must not keep running.
-        eprintln!("genie: cannot start the cancel bridge; cancelling the request");
+        metal::log_error!(
+            metal::log::LogDomain::Engine,
+            "cannot start cancel bridge; cancelling request"
+        );
         engine_cancel.cancel();
     }
     drop(done);

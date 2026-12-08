@@ -25,6 +25,7 @@ pub mod identity;
 pub mod io;
 #[allow(unsafe_code)]
 pub mod kv_pool;
+pub mod log;
 pub mod metallib;
 // `nn` is the device-access surface, and Metal's `contents()` hands back a raw
 // pointer. The workspace ban stays in force for every other module here; this

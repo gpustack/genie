@@ -1116,8 +1116,9 @@ fn serve(
         };
 
         if trace {
-            eprintln!(
-                "genie: group of {} formed in {:.1} ms",
+            metal::log_debug!(
+                metal::log::LogDomain::Scheduler,
+                "group of {} formed in {:.1} ms",
                 group.len(),
                 formed_at.elapsed().as_secs_f64() * 1000.0
             );

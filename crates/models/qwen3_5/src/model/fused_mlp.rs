@@ -132,7 +132,11 @@ impl Model {
             return false;
         }
         if let Err(error) = prepare(&mut self.device) {
-            eprintln!("genie: Apple8 MLP unavailable: {error}");
+            metal::log_warn!(
+                metal::log::LogDomain::Metal,
+                model = "qwen3_5",
+                "Apple8 MLP unavailable: {error}"
+            );
             return false;
         }
         self.fused_mlp_layers = eligible;

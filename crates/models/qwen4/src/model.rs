@@ -3044,7 +3044,12 @@ impl Qwen4Model {
         let config = weights.config().clone();
         let text = &config.text;
         if let Some(warn) = weights.norm_weight_centering_warning() {
-            eprintln!("{warn}");
+            metal::log_warn!(
+                metal::log::LogDomain::Engine,
+                model = crate::MODEL_TYPE,
+                "{}",
+                warn.trim_start_matches("genie: warning: ")
+            );
         }
         let has_vision =
             options.load_vision && config.vision.is_some() && weights.vision_prefix().is_some();

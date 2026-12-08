@@ -832,8 +832,10 @@ impl MeasuredStepCosts {
             .measure_verify_kv_slopes(8, 16)
             .unwrap_or((default_slope, default_slope));
 
-        eprintln!(
-            "genie: spec step costs (measured): w4={w4_ms:.2}ms w8={w8_ms:.2}ms w10={w10_ms:.2}ms w16={w16_ms:.2}ms \
+        metal::log_debug!(
+            metal::log::LogDomain::Speculative,
+            model = inkling2::MODEL_TYPE,
+            "step costs (measured): w4={w4_ms:.2}ms w8={w8_ms:.2}ms w10={w10_ms:.2}ms w16={w16_ms:.2}ms \
              pair=(2x8:{pair_w8_ms:.2}ms, 2x10:{pair_w10_ms:.2}ms, 2x16:{pair_w16_ms:.2}ms) \
              draft1={drafter_1_ms:.2}ms kv_slope=(bq32:{kv_ms_per_1k_bq32:.4}, bq64:{kv_ms_per_1k_bq64:.4} ms/1K)"
         );
@@ -963,8 +965,10 @@ impl InklingSpeculator {
             Ok(spec) => Ok(Some(spec)),
             Err(err) if spec_cfg.fail_open => {
                 model.clear_capture();
-                eprintln!(
-                    "genie: speculative drafter skipped ({}): {err}",
+                metal::log_warn!(
+                    metal::log::LogDomain::Speculative,
+                    model = inkling2::MODEL_TYPE,
+                    "drafter skipped ({}): {err}",
                     spec_cfg.drafter.display()
                 );
                 Ok(None)
@@ -5712,8 +5716,10 @@ impl InklingPrefixCache {
                 Ok(())
             }
             Err(err) if cold_dir_optional => {
-                eprintln!(
-                    "genie: warning: default cold prefix cache '{}' unavailable ({err}); continuing with hot tier only",
+                metal::log_warn!(
+                    metal::log::LogDomain::Cache,
+                    model = self.model_key,
+                    "default cold prefix cache '{}' unavailable ({err}); continuing with hot tier only",
                     base_root.display()
                 );
                 self.cold = None;
@@ -6149,8 +6155,10 @@ impl InklingPrefixCache {
         if rep.evicted > 0 {
             self.tracked_entries.remove(victim);
             if victim_kind == InklingPrefixEntryKind::Ordinary {
-                eprintln!(
-                    "genie: inkling cache: evict_ordinary_leaf trigger={trigger} role={role} depth={victim_depth} evicted={} persist_cold={persist_cold} live_bytes={} budget_bytes={}",
+                metal::log_debug!(
+                    metal::log::LogDomain::Cache,
+                    model = self.model_key,
+                    "evict_ordinary_leaf trigger={trigger} role={role} depth={victim_depth} evicted={} persist_cold={persist_cold} live_bytes={} budget_bytes={}",
                     rep.evicted,
                     self.inner.stats().live_bytes,
                     self.hot_bytes,
@@ -6650,8 +6658,10 @@ impl InklingPrefixCache {
             if rep.evicted == 0 {
                 break;
             }
-            eprintln!(
-                "genie: inkling cache: reclaim_for_pool_headroom trigger=stage5 role={victim_role} depth={victim_depth} evicted={} persist_cold={persist_cold} live_bytes={} budget_bytes={} global_free={}/{} local_free={}/{}",
+            metal::log_debug!(
+                metal::log::LogDomain::Cache,
+                model = self.model_key,
+                "reclaim_for_pool_headroom trigger=stage5 role={victim_role} depth={victim_depth} evicted={} persist_cold={persist_cold} live_bytes={} budget_bytes={} global_free={}/{} local_free={}/{}",
                 rep.evicted,
                 self.inner.stats().live_bytes,
                 self.hot_bytes,
@@ -6672,8 +6682,10 @@ impl InklingPrefixCache {
             }
             let rep = self.evict_fraction(frac);
             if rep.evicted > 0 {
-                eprintln!(
-                    "genie: inkling cache: reclaim_for_pool_headroom trigger=stage5_untracked_fallback role=untracked frac={frac:.2} evicted={} live_bytes={} budget_bytes={} global_free={}/{} local_free={}/{}",
+                metal::log_debug!(
+                    metal::log::LogDomain::Cache,
+                    model = self.model_key,
+                    "reclaim_for_pool_headroom trigger=stage5_untracked_fallback role=untracked frac={frac:.2} evicted={} live_bytes={} budget_bytes={} global_free={}/{} local_free={}/{}",
                     rep.evicted,
                     rep.live_bytes,
                     self.hot_bytes,
@@ -6799,8 +6811,10 @@ impl InklingPrefixCache {
                 evicted_count += rep.evicted;
                 evicted_depths.push(victim_depth);
             }
-            eprintln!(
-                "genie: inkling cache: reclaim_for_hot_budget trigger=overflow role=protected_leaf evicted={evicted_count} depths={evicted_depths:?} live_bytes={live_before}->{} budget_bytes={hot_limit} target_bytes={target_limit}",
+            metal::log_debug!(
+                metal::log::LogDomain::Cache,
+                model = self.model_key,
+                "reclaim_for_hot_budget trigger=overflow role=protected_leaf evicted={evicted_count} depths={evicted_depths:?} live_bytes={live_before}->{} budget_bytes={hot_limit} target_bytes={target_limit}",
                 self.inner.stats().live_bytes,
             );
         }
@@ -7162,7 +7176,11 @@ impl InklingPrefixCache {
                     Ok(res) => res,
                     Err(err) => {
                         if !cold_refusal_is_ordinary(&err) {
-                            eprintln!("genie: warning: cold tier declined reservation: {err}");
+                            metal::log_warn!(
+                                metal::log::LogDomain::Cache,
+                                model = self.model_key,
+                                "cold tier declined reservation: {err}"
+                            );
                         }
                         return;
                     }
@@ -7170,7 +7188,11 @@ impl InklingPrefixCache {
             }
             Err(err) => {
                 if !cold_refusal_is_ordinary(&err) {
-                    eprintln!("genie: warning: cold tier declined reservation: {err}");
+                    metal::log_warn!(
+                        metal::log::LogDomain::Cache,
+                        model = self.model_key,
+                        "cold tier declined reservation: {err}"
+                    );
                 }
                 return;
             }
@@ -7186,7 +7208,11 @@ impl InklingPrefixCache {
             Ok(pt) => pt,
             Err(err) => {
                 if !cold_refusal_is_ordinary(&err) {
-                    eprintln!("genie: warning: cold tier declined restore point: {err}");
+                    metal::log_warn!(
+                        metal::log::LogDomain::Cache,
+                        model = self.model_key,
+                        "cold tier declined restore point: {err}"
+                    );
                 }
                 return;
             }
@@ -7198,7 +7224,11 @@ impl InklingPrefixCache {
             }
             Err(err) => {
                 if !cold_refusal_is_ordinary(&err) {
-                    eprintln!("genie: warning: cold tier declined submission: {err}");
+                    metal::log_warn!(
+                        metal::log::LogDomain::Cache,
+                        model = self.model_key,
+                        "cold tier declined submission: {err}"
+                    );
                 }
             }
         }
@@ -7684,7 +7714,11 @@ impl InklingPrefixCache {
                             }
                             Err(err) => {
                                 if !cold_refusal_is_ordinary(&err) {
-                                    eprintln!("genie: warning: cold tier refused adoption: {err}");
+                                    metal::log_warn!(
+                                        metal::log::LogDomain::Cache,
+                                        model = self.model_key,
+                                        "cold tier refused adoption: {err}"
+                                    );
                                 }
                                 false
                             }
@@ -7728,8 +7762,10 @@ impl InklingPrefixCache {
             ) {
                 return Some(cold_hit);
             }
-            eprintln!(
-                "genie: warning: cold prefix restore at depth {} failed validation or page materialization; falling back cleanly",
+            metal::log_warn!(
+                metal::log::LogDomain::Cache,
+                model = self.model_key,
+                "cold prefix restore at depth {} failed validation or page materialization; falling back cleanly",
                 restore.depth()
             );
         }
@@ -8949,8 +8985,10 @@ pub(crate) fn load_inkling_resident_with_options(
                 preopened_drafter = Some(drafter);
             }
             Err(err) if scfg.fail_open => {
-                eprintln!(
-                    "genie: speculative drafter skipped ({}): {err}",
+                metal::log_warn!(
+                    metal::log::LogDomain::Speculative,
+                    model = inkling2::MODEL_TYPE,
+                    "drafter skipped ({}): {err}",
                     scfg.drafter.display()
                 );
                 skip_speculator = true;
@@ -9003,30 +9041,35 @@ pub(crate) fn load_inkling_resident_with_options(
     }
 
     let spec_max_lanes = if speculator.is_some() {
-        let probed_default = match model.device().probe_spec_roofline() {
-            Ok(profile) => {
-                eprintln!(
-                    "genie: roofline probe ({}): t8={:.1}us t16={:.1}us t32={:.1}us -> spec_max_lanes={}",
+        let probed_default =
+            match model.device().probe_spec_roofline() {
+                Ok(profile) => {
+                    metal::log_debug!(
+                    metal::log::LogDomain::Metal,
+                    model = inkling2::MODEL_TYPE,
+                    "roofline probe ({}): t8={:.1}us t16={:.1}us t32={:.1}us -> spec_max_lanes={}",
                     if profile.from_cache { "cached" } else { "measured" },
                     profile.t8_us,
                     profile.t16_us,
                     profile.t32_us,
                     profile.recommended_spec_max_lanes,
                 );
-                profile.recommended_spec_max_lanes
-            }
-            Err(err) => {
-                let fallback = if model.device().supports_tensor_matmul() {
-                    crate::speculative::DEFAULT_SPEC_MAX_LANES
-                } else {
-                    2
-                };
-                eprintln!(
-                    "genie: roofline probe skipped ({err}); falling back to spec_max_lanes={fallback}"
-                );
-                fallback
-            }
-        };
+                    profile.recommended_spec_max_lanes
+                }
+                Err(err) => {
+                    let fallback = if model.device().supports_tensor_matmul() {
+                        crate::speculative::DEFAULT_SPEC_MAX_LANES
+                    } else {
+                        2
+                    };
+                    metal::log_warn!(
+                        metal::log::LogDomain::Metal,
+                        model = inkling2::MODEL_TYPE,
+                        "roofline probe skipped ({err}); falling back to spec_max_lanes={fallback}"
+                    );
+                    fallback
+                }
+            };
         crate::speculative::spec_max_lanes_with_default(probed_default)
     } else {
         crate::speculative::DEFAULT_SPEC_MAX_LANES
@@ -9067,8 +9110,10 @@ pub(crate) fn load_inkling_resident_with_options(
                     ) {
                         let count = model.prewarm_expert_hotset(&profile);
                         if count > 0 {
-                            eprintln!(
-                                "genie: expert-hotset: prewarmed {count} experts from {}",
+                            metal::log_debug!(
+                                metal::log::LogDomain::Metal,
+                                model = inkling2::MODEL_TYPE,
+                                "expert-hotset: prewarmed {count} experts from {}",
                                 path.display()
                             );
                         }
@@ -11230,8 +11275,10 @@ impl InklingResident {
         if let Err(err) = tracker.maybe_save(routed_tokens, force_shutdown, |digest, min_tokens| {
             model.export_expert_hotset(digest, min_tokens)
         }) {
-            eprintln!(
-                "genie: warning: failed to save expert hotset '{}': {err}",
+            metal::log_warn!(
+                metal::log::LogDomain::Metal,
+                model = inkling2::MODEL_TYPE,
+                "failed to save expert hotset '{}': {err}",
                 tracker.path().display()
             );
         }
@@ -15559,9 +15606,13 @@ impl InklingResident {
                     if !had_prior_warn || live_before > floor {
                         let rep = cache.evict_warn_bytes(crate::memory_guard::WARN_MAX_SHED_BYTES);
                         if rep.evicted > 0 {
-                            eprintln!(
-                                "genie: inkling cache: enforce_memory_pressure trigger=TrimWarn role=warn_shed evicted={} live_bytes={live_before}->{} budget_bytes={} floor_bytes={floor}",
-                                rep.evicted, rep.live_bytes, cache.hot_bytes
+                            metal::log_warn!(
+                                metal::log::LogDomain::Cache,
+                                model = inkling2::MODEL_TYPE,
+                                "memory_pressure trigger=TrimWarn evicted={} live_bytes={live_before}->{} budget_bytes={} floor_bytes={floor}",
+                                rep.evicted,
+                                rep.live_bytes,
+                                cache.hot_bytes
                             );
                         }
                     }
@@ -15580,9 +15631,13 @@ impl InklingResident {
                         .collect();
                     let rep = cache.evict_fraction(1.0);
                     if rep.evicted > 0 || live_before > 0 {
-                        eprintln!(
-                            "genie: inkling cache: enforce_memory_pressure trigger=ClearCritical role=all_evictable evicted={} depths={leaf_depths:?} live_bytes={live_before}->{} budget_bytes={}",
-                            rep.evicted, rep.live_bytes, cache.hot_bytes
+                        metal::log_warn!(
+                            metal::log::LogDomain::Cache,
+                            model = inkling2::MODEL_TYPE,
+                            "memory_pressure trigger=ClearCritical evicted={} depths={leaf_depths:?} live_bytes={live_before}->{} budget_bytes={}",
+                            rep.evicted,
+                            rep.live_bytes,
+                            cache.hot_bytes
                         );
                     }
                 }

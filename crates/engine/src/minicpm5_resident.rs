@@ -372,8 +372,10 @@ impl MiniCpm5PrefixCache {
                 Ok(())
             }
             Err(err) if optional => {
-                eprintln!(
-                    "genie: warning: default cold prefix cache '{}' unavailable ({err}); continuing with hot tier only",
+                metal::log_warn!(
+                    metal::log::LogDomain::Cache,
+                    model = self.model_key,
+                    "default cold prefix cache '{}' unavailable ({err}); continuing with hot tier only",
                     base_root.display()
                 );
                 self.cold = None;
@@ -1170,7 +1172,11 @@ impl MiniCpm5PrefixCache {
                     Ok(res) => res,
                     Err(err) => {
                         if !cold_refusal_is_ordinary(&err) {
-                            eprintln!("genie: warning: cold tier declined reservation: {err}");
+                            metal::log_warn!(
+                                metal::log::LogDomain::Cache,
+                                model = self.model_key,
+                                "cold tier declined reservation: {err}"
+                            );
                         }
                         return;
                     }
@@ -1178,7 +1184,11 @@ impl MiniCpm5PrefixCache {
             }
             Err(err) => {
                 if !cold_refusal_is_ordinary(&err) {
-                    eprintln!("genie: warning: cold tier declined reservation: {err}");
+                    metal::log_warn!(
+                        metal::log::LogDomain::Cache,
+                        model = self.model_key,
+                        "cold tier declined reservation: {err}"
+                    );
                 }
                 return;
             }
@@ -1195,7 +1205,11 @@ impl MiniCpm5PrefixCache {
             Ok(pt) => pt,
             Err(err) => {
                 if !cold_refusal_is_ordinary(&err) {
-                    eprintln!("genie: warning: cold tier declined restore point: {err}");
+                    metal::log_warn!(
+                        metal::log::LogDomain::Cache,
+                        model = self.model_key,
+                        "cold tier declined restore point: {err}"
+                    );
                 }
                 return;
             }
@@ -1207,7 +1221,11 @@ impl MiniCpm5PrefixCache {
             }
             Err(err) => {
                 if !cold_refusal_is_ordinary(&err) {
-                    eprintln!("genie: warning: cold tier declined submission: {err}");
+                    metal::log_warn!(
+                        metal::log::LogDomain::Cache,
+                        model = self.model_key,
+                        "cold tier declined submission: {err}"
+                    );
                 }
             }
         }
@@ -1608,7 +1626,11 @@ impl MiniCpm5PrefixCache {
                 }
                 Err(err) => {
                     if !cold_refusal_is_ordinary(&err) {
-                        eprintln!("genie: warning: cold tier refused adoption: {err}");
+                        metal::log_warn!(
+                            metal::log::LogDomain::Cache,
+                            model = self.model_key,
+                            "cold tier refused adoption: {err}"
+                        );
                     }
                     return AsyncColdAdoptPoll::Fallback;
                 }
