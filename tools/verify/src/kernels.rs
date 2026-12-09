@@ -70,6 +70,7 @@ pub const KERNEL_SUITES: &[&str] = &[
     "dsa_indexer",
     "ihc_engram",
     "gated_hc_block_sparse",
+    "q6_q8_small_m_and_gdn_f32",
     "ngram_row_cache",
     "moe_e512_clamped",
     "mxu_w4a8_w4a16",
@@ -196,6 +197,9 @@ fn run_one_suite(name: &str, inject_perturbation: bool) -> SuiteResult {
         "ihc_engram" => mla_moe_suites::verify_ihc_engram(inject_perturbation),
         "gated_hc_block_sparse" => {
             gated_hc_suites::verify_gated_hc_block_sparse(inject_perturbation)
+        }
+        "q6_q8_small_m_and_gdn_f32" => {
+            gated_hc_suites::verify_q6_q8_small_m_and_gdn_f32(inject_perturbation)
         }
         "ngram_row_cache" => gated_hc_suites::verify_ngram_row_cache(inject_perturbation),
         "moe_e512_clamped" => mla_moe_suites::verify_moe_e512_clamped(inject_perturbation),

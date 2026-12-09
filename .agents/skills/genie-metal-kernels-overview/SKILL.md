@@ -59,6 +59,7 @@ Modeled after ForgeKernel's `hw_kb`, this repository skill is Genie's **living, 
         ├── metal4_tensor_attention_and_gdn.md
         ├── block_sparse_gqa_and_gpu_topk.md
         ├── relpos_split_kv_attention.md
+        ├── small_m_sk4_q6_and_moe_verify.md
         └── skinny_s8_and_m32_verify.md
 ```
 

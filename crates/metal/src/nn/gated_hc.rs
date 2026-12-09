@@ -70,7 +70,9 @@ pub const HC_DOWN_INJECT_Q4_G64_R1_KERNEL: &str = "hc_down_inject_q4_g64_r1_f32"
 pub const HC_DOWN_INJECT_Q4_MXU_PART_G64_R1_KERNEL: &str = "hc_down_inject_q4_mxu_part_g64_r1_f32";
 pub const HC_UP_GATED_MIX_Q4_MXU_G64_R1_KERNEL: &str = "hc_up_gated_mix_q4_mxu_g64_r1_f32";
 pub const HC_INJECT_SCALE_ADD_RMSNORM_F16_G64_KERNEL: &str = "hc_inject_scale_add_rmsnorm_f16_g64";
+pub const HC_INJECT_SCALE_ADD_RMSNORM_F16_KERNEL: &str = "hc_inject_scale_add_rmsnorm_f16";
 pub const HC_SPLIT_SILU_INJECT_TO_F16_G64_KERNEL: &str = "hc_split_silu_inject_to_f16_g64";
+pub const HC_SPLIT_SILU_INJECT_TO_F16_KERNEL: &str = "hc_split_silu_inject_to_f16";
 pub const HC_GATED_MIX_TO_F16_G64_KERNEL: &str = "hc_gated_mix_to_f16_g64";
 pub const GDN_DECODE_PREP_KERNEL: &str = "gdn_decode_prep_f32";
 pub const GDN_DECODE_PREP_BF16_STRIDED_KERNEL: &str = "gdn_decode_prep_bf16_strided_f32";
@@ -78,12 +80,14 @@ pub const GDN_DECODE_PREP_BF16_BATCHED8_KERNEL: &str = "gdn_decode_prep_bf16_bat
 pub const GDN_STEP_BATCHED8_R1_KERNEL: &str = "gdn_step_batched8_r1_f32";
 pub const QSA_DECODE_PREP_BF16_BATCHED4_KERNEL: &str = "qsa_decode_prep_bf16_batched4_f32";
 pub const GDN_NORM_SIGMOID_KERNEL: &str = "gdn_norm_sigmoid_f32";
+pub const GDN_NORM_SIGMOID_TO_F16_KERNEL: &str = "gdn_norm_sigmoid_to_f16";
 pub const BF16_ROUTER_SHARED_GATE_F16X_KERNEL: &str = "bf16_router_shared_gate_f16x_f32";
 pub const BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL: &str = "bf16_router_shared_gate_f16x_r16_f32";
 pub const QSA_MULTIROW_PREP_BF16_BATCHED4_KERNEL: &str = "qsa_multirow_prep_bf16_batched4_f32";
 pub const QSA_MULTIROW_PREP_INT8_BATCHED4_KERNEL: &str = "qsa_multirow_prep_int8_batched4_f32";
 pub const QSA_COMPACT_TREE_KV_KERNEL: &str = "qsa_compact_tree_kv";
 pub const GDN_DEFERRED_PREP_BF16_BATCHED8_KERNEL: &str = "gdn_deferred_prep_bf16_batched8_f32";
+pub const GDN_DEFERRED_PREP_F32_BATCHED8_KERNEL: &str = "gdn_deferred_prep_f32_batched8_f32";
 pub const GDN_DEFERRED_PREP_TREE_BF16_KERNEL: &str = "gdn_deferred_prep_tree_bf16_f32";
 pub const GDN_STEP_DEFERRED_BATCHED8_KERNEL: &str = "gdn_step_deferred_batched8_f32";
 pub const NGRAM_HASH_SPLITMIX64_U32_KERNEL: &str = "ngram_hash_splitmix64_u32";
@@ -152,7 +156,9 @@ pub const GATED_HC_KERNELS: &[&str] = &[
     HC_DOWN_INJECT_Q4_MXU_PART_G64_R1_KERNEL,
     HC_UP_GATED_MIX_Q4_MXU_G64_R1_KERNEL,
     HC_INJECT_SCALE_ADD_RMSNORM_F16_G64_KERNEL,
+    HC_INJECT_SCALE_ADD_RMSNORM_F16_KERNEL,
     HC_SPLIT_SILU_INJECT_TO_F16_G64_KERNEL,
+    HC_SPLIT_SILU_INJECT_TO_F16_KERNEL,
     HC_GATED_MIX_TO_F16_G64_KERNEL,
     GDN_DECODE_PREP_KERNEL,
     GDN_DECODE_PREP_BF16_STRIDED_KERNEL,
@@ -160,12 +166,14 @@ pub const GATED_HC_KERNELS: &[&str] = &[
     GDN_STEP_BATCHED8_R1_KERNEL,
     QSA_DECODE_PREP_BF16_BATCHED4_KERNEL,
     GDN_NORM_SIGMOID_KERNEL,
+    GDN_NORM_SIGMOID_TO_F16_KERNEL,
     BF16_ROUTER_SHARED_GATE_F16X_KERNEL,
     BF16_ROUTER_SHARED_GATE_F16X_R16_KERNEL,
     QSA_MULTIROW_PREP_BF16_BATCHED4_KERNEL,
     QSA_MULTIROW_PREP_INT8_BATCHED4_KERNEL,
     QSA_COMPACT_TREE_KV_KERNEL,
     GDN_DEFERRED_PREP_BF16_BATCHED8_KERNEL,
+    GDN_DEFERRED_PREP_F32_BATCHED8_KERNEL,
     GDN_DEFERRED_PREP_TREE_BF16_KERNEL,
     GDN_STEP_DEFERRED_BATCHED8_KERNEL,
     NGRAM_HASH_SPLITMIX64_U32_KERNEL,
@@ -2303,6 +2311,91 @@ pub fn encode_gdn_norm_sigmoid_f32(
     encoder.dispatch_threadgroups(GDN_NORM_SIGMOID_KERNEL, heads.div_ceil(4), rows, 128)
 }
 
+/// Encode fused per-head `RMSNorm(delta_out, norm_weight, eps) * sigmoid(z)` writing contiguous
+/// row-major raw FP16 (`half4`) into `out_half` for non-MXU TensorOps consumers (`Q6`/`Q8`/`BF16`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gdn_norm_sigmoid_to_f16(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    heads: usize,
+    head_dim: usize,
+    eps: f32,
+    delta_out: &Buffer,
+    z: &Buffer,
+    z_bf16_cfg: Option<(usize, usize)>,
+    norm_weight: &Buffer,
+    out_half: &Buffer,
+) -> Result<(), GpuError> {
+    if rows == 0 || heads == 0 || head_dim != 128 || !eps.is_finite() || eps <= 0.0 {
+        return Err(GpuError::Encode(
+            "gdn_norm_sigmoid_to_f16 requires rows>0, heads>0, head_dim=128, and positive eps"
+                .to_owned(),
+        ));
+    }
+    if !delta_out.span.start().is_multiple_of(16)
+        || !norm_weight.span.start().is_multiple_of(16)
+        || !out_half.span.start().is_multiple_of(8)
+    {
+        return Err(GpuError::Encode(
+            "gdn_norm_sigmoid_to_f16 requires aligned delta_out, norm_weight, and out_half"
+                .to_owned(),
+        ));
+    }
+    let cols = heads * head_dim;
+    let (z_col_off, z_stride, z_bytes) = match z_bf16_cfg {
+        Some((col_off, stride)) => {
+            if !col_off.is_multiple_of(4) || !stride.is_multiple_of(4) || col_off + cols > stride {
+                return Err(GpuError::Encode(
+                    "gdn_norm_sigmoid_to_f16 invalid strided BF16 z bounds".to_owned(),
+                ));
+            }
+            (
+                col_off as u32,
+                stride as u32,
+                rows * stride * size_of::<u16>(),
+            )
+        }
+        None => {
+            if !z.span.start().is_multiple_of(16) {
+                return Err(GpuError::Encode(
+                    "gdn_norm_sigmoid_to_f16 requires 16-byte aligned dense FP32 z".to_owned(),
+                ));
+            }
+            (0u32, 0u32, rows * cols * size_of::<f32>())
+        }
+    };
+    check_min_bytes(
+        delta_out,
+        rows * cols * size_of::<f32>(),
+        "gdn_norm_sigmoid_to_f16.delta_out",
+    )?;
+    check_min_bytes(z, z_bytes, "gdn_norm_sigmoid_to_f16.z")?;
+    check_min_bytes(
+        norm_weight,
+        head_dim * size_of::<f32>(),
+        "gdn_norm_sigmoid_to_f16.norm_weight",
+    )?;
+    check_min_bytes(
+        out_half,
+        rows * cols * size_of::<u16>(),
+        "gdn_norm_sigmoid_to_f16.out_half",
+    )?;
+
+    let mut params = [0u8; 24];
+    params[0..4].copy_from_slice(&(rows as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(heads as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(head_dim as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&eps.to_le_bytes());
+    params[16..20].copy_from_slice(&z_col_off.to_le_bytes());
+    params[20..24].copy_from_slice(&z_stride.to_le_bytes());
+    encoder.bind(0, delta_out);
+    encoder.bind(1, z);
+    encoder.bind(2, norm_weight);
+    encoder.bind(3, out_half);
+    encoder.set_bytes(4, &params);
+    encoder.dispatch_threadgroups(GDN_NORM_SIGMOID_TO_F16_KERNEL, heads.div_ceil(4), rows, 128)
+}
+
 /// Encode single-token (`M = 1`) 4-row register-shared x `SK = 4` Q4G64 `down_and_inject`
 /// (or `MixOnly` `down` when `inject_out.is_none()`) GEMV + SiLU + `2 * sigmoid` gates.
 #[allow(clippy::too_many_arguments)]
@@ -3191,6 +3284,91 @@ pub fn encode_hc_inject_scale_add_rmsnorm_f16_g64(
     )
 }
 
+/// Like [`encode_hc_inject_scale_add_rmsnorm_f16_g64`], writing contiguous row-major
+/// raw FP16 (`half4`) into `norm_half` for non-MXU TensorOps consumers.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_inject_scale_add_rmsnorm_f16(
+    encoder: &Encoder<'_>,
+    shape: HcInjectRmsNormShape,
+    hyper_in: &Buffer,
+    branch: &Buffer,
+    inject_w: &Buffer,
+    norm_weight: &Buffer,
+    hyper_out: &Buffer,
+    norm_out: &Buffer,
+    norm_half: &Buffer,
+) -> Result<(), GpuError> {
+    if !shape.hidden_size.is_multiple_of(64) || shape.hidden_size > 2048 {
+        return Err(GpuError::Encode(
+            "hc_inject_scale_add_rmsnorm_f16 requires 64-aligned hidden_size <= 2048".to_owned(),
+        ));
+    }
+    for (label, b) in [
+        ("hyper_in", hyper_in),
+        ("branch", branch),
+        ("norm_weight", norm_weight),
+        ("hyper_out", hyper_out),
+        ("norm_out", norm_out),
+        ("norm_half", norm_half),
+    ] {
+        if !b.span.start().is_multiple_of(16) {
+            return Err(GpuError::Encode(format!(
+                "hc_inject_scale_add_rmsnorm_f16 requires 16-byte aligned {label}"
+            )));
+        }
+    }
+    let total_cols = shape.num_streams * shape.hidden_size;
+    let stream_bytes = shape.tokens * total_cols * size_of::<f32>();
+    check_min_bytes(hyper_in, stream_bytes, "hc_inject_rmsnorm_raw_f16.hyper_in")?;
+    check_min_bytes(
+        branch,
+        shape.tokens * shape.hidden_size * size_of::<f32>(),
+        "hc_inject_rmsnorm_raw_f16.branch",
+    )?;
+    check_min_bytes(
+        inject_w,
+        shape.tokens * shape.num_streams * size_of::<f32>(),
+        "hc_inject_rmsnorm_raw_f16.inject_w",
+    )?;
+    check_min_bytes(
+        norm_weight,
+        total_cols * size_of::<f32>(),
+        "hc_inject_rmsnorm_raw_f16.norm_weight",
+    )?;
+    check_min_bytes(
+        hyper_out,
+        stream_bytes,
+        "hc_inject_rmsnorm_raw_f16.hyper_out",
+    )?;
+    check_min_bytes(norm_out, stream_bytes, "hc_inject_rmsnorm_raw_f16.norm_out")?;
+    check_min_bytes(
+        norm_half,
+        shape.tokens * total_cols * size_of::<u16>(),
+        "hc_inject_rmsnorm_raw_f16.norm_half",
+    )?;
+
+    let mut params = [0u8; 20];
+    params[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(shape.num_streams as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(shape.hidden_size as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
+    params[16..20].copy_from_slice(&shape.eps.to_le_bytes());
+    encoder.bind(0, hyper_in);
+    encoder.bind(1, branch);
+    encoder.bind(2, inject_w);
+    encoder.bind(3, norm_weight);
+    encoder.bind(4, hyper_out);
+    encoder.bind(5, norm_out);
+    encoder.bind(6, norm_half);
+    encoder.set_bytes(7, &params);
+    encoder.dispatch_threadgroups(
+        HC_INJECT_SCALE_ADD_RMSNORM_F16_KERNEL,
+        shape.tokens * shape.num_streams,
+        1,
+        256,
+    )
+}
+
 /// Encode fused folded HC `[tokens, lowrank + num_streams]` SiLU down-scale ->
 /// MXU `(down_half, down_scales)` + optional `2 * sigmoid` `inject_out` (`num_streams == 0` skips inject).
 #[allow(clippy::too_many_arguments)]
@@ -3304,6 +3482,82 @@ pub fn encode_hc_split_silu_inject_to_f16_g64_splitk(
         tokens,
         32,
     )
+}
+
+/// Like [`encode_hc_split_silu_inject_to_f16_g64_splitk`], writing contiguous row-major
+/// raw FP16 (`half4`) into `down_half` for non-MXU TensorOps consumers (`hc_up_gated_mix_q8_g64_m16`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_split_silu_inject_to_f16_splitk(
+    encoder: &Encoder<'_>,
+    tokens: usize,
+    lowrank: usize,
+    num_streams: usize,
+    src_stride: usize,
+    k_splits: usize,
+    inv_scale: f32,
+    src: &Buffer,
+    down_half: &Buffer,
+    inject_out: Option<&Buffer>,
+) -> Result<(), GpuError> {
+    if tokens == 0
+        || lowrank == 0
+        || !lowrank.is_multiple_of(64)
+        || num_streams > 16
+        || src_stride < lowrank + num_streams
+        || k_splits == 0
+        || k_splits > 8
+        || !inv_scale.is_finite()
+    {
+        return Err(GpuError::Encode(
+            "hc_split_silu_inject_to_f16 invalid shape".to_owned(),
+        ));
+    }
+    if !down_half.span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "hc_split_silu_inject_to_f16 requires 16-byte aligned down_half".to_owned(),
+        ));
+    }
+    if num_streams > 0 && inject_out.is_none() {
+        return Err(GpuError::Encode(
+            "hc_split_silu_inject_to_f16 requires inject_out when num_streams > 0".to_owned(),
+        ));
+    }
+    let src_elems = if k_splits == 1 {
+        (tokens - 1) * src_stride + lowrank + num_streams
+    } else {
+        (k_splits - 1) * tokens * src_stride + (tokens - 1) * src_stride + lowrank + num_streams
+    };
+    check_min_bytes(
+        src,
+        src_elems * size_of::<f32>(),
+        "hc_split_silu_raw_f16.src",
+    )?;
+    check_min_bytes(
+        down_half,
+        tokens * lowrank * size_of::<u16>(),
+        "hc_split_silu_raw_f16.down_half",
+    )?;
+    if let Some(inj) = inject_out {
+        check_min_bytes(
+            inj,
+            tokens * num_streams * size_of::<f32>(),
+            "hc_split_silu_raw_f16.inject_out",
+        )?;
+    }
+
+    let mut params = [0u8; 28];
+    params[0..4].copy_from_slice(&(tokens as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(lowrank as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&(num_streams as u32).to_le_bytes());
+    params[12..16].copy_from_slice(&(src_stride as u32).to_le_bytes());
+    params[16..20].copy_from_slice(&(tokens as u32).to_le_bytes());
+    params[20..24].copy_from_slice(&inv_scale.to_le_bytes());
+    params[24..28].copy_from_slice(&(k_splits as u32).to_le_bytes());
+    encoder.bind(0, src);
+    encoder.bind(1, down_half);
+    encoder.bind(2, inject_out.unwrap_or(src));
+    encoder.set_bytes(3, &params);
+    encoder.dispatch_threadgroups(HC_SPLIT_SILU_INJECT_TO_F16_KERNEL, lowrank / 64, tokens, 32)
 }
 
 /// Encode fused `hc_gated_mix` -> FP32 `mixed_out` + MXU `(mixed_half, mixed_scales)`
@@ -3959,6 +4213,152 @@ pub fn encode_gdn_deferred_prep_bf16_batched8(
     let gate_groups = v_heads.div_ceil(128);
     encoder.dispatch_threadgroups(
         GDN_DEFERRED_PREP_BF16_BATCHED8_KERNEL,
+        conv_groups + gate_groups,
+        num_lanes,
+        128,
+    )
+}
+
+/// Encode up to 8 concurrent speculative-verify GDN deferred prep lanes (`tokens <= 16`)
+/// reading separate contiguous FP32 `qkv`, `a`, `b` buffers directly into per-lane ping-pong
+/// `pending_slab` buffers for [`encode_gdn_step_deferred_batched8`].
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gdn_deferred_prep_f32_batched8(
+    encoder: &Encoder<'_>,
+    lanes: &[GdnDeferredLaneArg<'_>],
+    total_rows: usize,
+    conv_dim: usize,
+    v_heads: usize,
+    k_heads: usize,
+    k_head_dim: usize,
+    qkv_f32: &Buffer,
+    a_f32: &Buffer,
+    b_f32: &Buffer,
+    conv_weight_bf16: &Buffer,
+    a_log: &Buffer,
+    dt_bias: &Buffer,
+) -> Result<(), GpuError> {
+    let num_lanes = lanes.len();
+    if num_lanes == 0
+        || num_lanes > MAX_GDN_BATCHED_DECODE_LANES
+        || conv_dim == 0
+        || !conv_dim.is_multiple_of(4)
+        || v_heads == 0
+        || (k_heads > 0 && (k_head_dim != 128 || 2 * k_heads * k_head_dim > conv_dim))
+    {
+        return Err(GpuError::Encode(
+            "gdn_deferred_prep_f32_batched8_f32 invalid shape or lane count".to_owned(),
+        ));
+    }
+    if !qkv_f32.span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "gdn_deferred_prep_f32_batched8_f32 requires 16-byte aligned qkv_f32".to_owned(),
+        ));
+    }
+    if total_rows > 0 {
+        check_min_bytes(
+            qkv_f32,
+            total_rows * conv_dim * size_of::<f32>(),
+            "gdn_deferred_prep_f32_b8.qkv_f32",
+        )?;
+        check_min_bytes(
+            a_f32,
+            total_rows * v_heads * size_of::<f32>(),
+            "gdn_deferred_prep_f32_b8.a_f32",
+        )?;
+        check_min_bytes(
+            b_f32,
+            total_rows * v_heads * size_of::<f32>(),
+            "gdn_deferred_prep_f32_b8.b_f32",
+        )?;
+    }
+    check_min_bytes(
+        conv_weight_bf16,
+        conv_dim * 4 * size_of::<u16>(),
+        "gdn_deferred_prep_f32_b8.conv_weight",
+    )?;
+    check_min_bytes(
+        a_log,
+        v_heads * size_of::<f32>(),
+        "gdn_deferred_prep_f32_b8.a_log",
+    )?;
+    check_min_bytes(
+        dt_bias,
+        v_heads * size_of::<f32>(),
+        "gdn_deferred_prep_f32_b8.dt_bias",
+    )?;
+
+    let mut cur_slot_mask = 0u32;
+    let mut params = [0u8; 88];
+    params[0..4].copy_from_slice(&(num_lanes as u32).to_le_bytes());
+    params[4..8].copy_from_slice(&(conv_dim as u32).to_le_bytes());
+    params[8..12].copy_from_slice(&0u32.to_le_bytes());
+    params[12..16].copy_from_slice(&(v_heads as u32).to_le_bytes());
+    params[16..20].copy_from_slice(&(k_heads as u32).to_le_bytes());
+
+    for (i, l) in lanes.iter().enumerate() {
+        if l.tokens > 16
+            || l.row_offset > 0xFFFF
+            || l.pending_tokens > 0xFF
+            || l.cur_slot > 1
+            || l.cap_rows < l.tokens.max(l.pending_tokens).max(1)
+            || !l.cap_rows.is_multiple_of(4)
+            || l.row_offset.saturating_add(l.tokens) > total_rows
+        {
+            return Err(GpuError::Encode(
+                "gdn_deferred_prep_f32_batched8_f32 invalid lane slice parameters".to_owned(),
+            ));
+        }
+        if !l.conv_state.span.start().is_multiple_of(16)
+            || !l.pending_slab.span.start().is_multiple_of(16)
+        {
+            return Err(GpuError::Encode(
+                "gdn_deferred_prep_f32_batched8_f32 requires 16-byte aligned conv_state and pending_slab"
+                    .to_owned(),
+            ));
+        }
+        check_min_bytes(
+            l.conv_state,
+            3 * conv_dim * size_of::<f32>(),
+            "gdn_deferred_prep_f32_b8.conv_state",
+        )?;
+        check_min_bytes(
+            l.pending_slab,
+            gdn_deferred_slab_bytes(l.cap_rows, conv_dim, v_heads),
+            "gdn_deferred_prep_f32_b8.pending_slab",
+        )?;
+        if l.cur_slot == 1 {
+            cur_slot_mask |= 1u32 << i;
+        }
+    }
+    params[20..24].copy_from_slice(&cur_slot_mask.to_le_bytes());
+    for slot in 0..MAX_GDN_BATCHED_DECODE_LANES {
+        let l = lanes.get(slot).copied().unwrap_or(lanes[0]);
+        let pack =
+            (l.row_offset as u32) | ((l.tokens as u32) << 16) | ((l.pending_tokens as u32) << 24);
+        let p_off = 24 + slot * 4;
+        let c_off = 56 + slot * 4;
+        params[p_off..p_off + 4].copy_from_slice(&pack.to_le_bytes());
+        params[c_off..c_off + 4].copy_from_slice(&(l.cap_rows as u32).to_le_bytes());
+    }
+
+    encoder.bind(0, qkv_f32);
+    encoder.bind(1, a_f32);
+    encoder.bind(2, b_f32);
+    encoder.bind(3, conv_weight_bf16);
+    encoder.bind(4, a_log);
+    encoder.bind(5, dt_bias);
+    for slot in 0..MAX_GDN_BATCHED_DECODE_LANES {
+        let l = lanes.get(slot).copied().unwrap_or(lanes[0]);
+        encoder.bind(6 + slot, l.conv_state);
+        encoder.bind(14 + slot, l.pending_slab);
+    }
+    encoder.set_bytes(22, &params);
+
+    let conv_groups = (conv_dim / 4).div_ceil(128);
+    let gate_groups = v_heads.div_ceil(128);
+    encoder.dispatch_threadgroups(
+        GDN_DEFERRED_PREP_F32_BATCHED8_KERNEL,
         conv_groups + gate_groups,
         num_lanes,
         128,

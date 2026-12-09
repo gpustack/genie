@@ -54,4 +54,4 @@ verification failure, and `2` on CLI usage error.
   `gdn_wy_chunk`, `int8_split_tree_attn_gdn`, `relpos_split_t16`,
   `mla_absorbed`, `dsa_indexer`
 - **MoE & Hyper-Connections**: `moe_matrix`, `ihc_engram`,
-  `gated_hc_block_sparse`, `moe_e512_clamped`
+  `gated_hc_block_sparse`, `q6_q8_small_m_and_gdn_f32`, `moe_e512_clamped`

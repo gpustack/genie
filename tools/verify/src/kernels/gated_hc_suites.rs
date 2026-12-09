@@ -2266,3 +2266,747 @@ pub(super) fn verify_ngram_row_cache(inject_perturbation: bool) -> Result<SuiteO
         tol_rel: TOL_REL,
     })
 }
+
+fn read_f16_as_f32_vec(buf: &Buffer, count: usize) -> Result<Vec<f32>, String> {
+    let raw = buf
+        .read_range(0, count * 2)
+        .map_err(|e| gpu_err("read_f16_as_f32_vec", e))?;
+    Ok(raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| f16_to_f32(u16::from_le_bytes(c)))
+        .collect())
+}
+
+fn pack_q6_bytes(vals: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity((vals.len() / 4) * 3);
+    for c in vals.as_chunks::<4>().0 {
+        let w: u32 = u32::from(c[0])
+            | (u32::from(c[1]) << 6)
+            | (u32::from(c[2]) << 12)
+            | (u32::from(c[3]) << 18);
+        out.push((w & 0xFF) as u8);
+        out.push(((w >> 8) & 0xFF) as u8);
+        out.push(((w >> 16) & 0xFF) as u8);
+    }
+    out
+}
+
+/// Verify shipped Apple Silicon Metal kernels for mixed-precision (`Q6G64`/`Q8G64`)
+/// small-M & prefill hyper-connections, fused `Q6G64` `gate+up+SwiGLU -> raw FP16`,
+/// and multi-lane separate-FP32 GDN deferred prep + raw-FP16 output gating:
+/// - `gdn_norm_sigmoid_to_f16`
+/// - `gdn_deferred_prep_f32_batched8_f32`
+/// - `hc_inject_scale_add_rmsnorm_f16`
+/// - `q8_matmul_sg_tensor_m16_sk8_part`
+/// - `hc_split_silu_inject_to_f16`
+/// - `hc_up_gated_mix_q8_g64_m16` (decode `M = 14` and 2D-tiled prefill `M = 35`)
+/// - `q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16` (aligned & unaligned `N`)
+pub(super) fn verify_q6_q8_small_m_and_gdn_f32(
+    inject_perturbation: bool,
+) -> Result<SuiteOutcome, String> {
+    use metal::nn::gated_hc::{
+        encode_gdn_deferred_prep_f32_batched8, encode_gdn_norm_sigmoid_f32,
+        encode_gdn_norm_sigmoid_to_f16, encode_hc_inject_scale_add_rmsnorm_f16,
+        encode_hc_split_silu_inject_to_f16_splitk, HcInjectRmsNormShape,
+    };
+    use metal::nn::moe::{
+        encode_hc_up_gated_mix_q8_g64_m16,
+        encode_q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16,
+        encode_q8_matmul_sg_tensor_m16_sk8_part, HC_UP_GATED_MIX_Q8_G64_M16_KERNEL,
+        Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
+        Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
+    };
+    use metal::nn::{encode_f32_to_f16, q4_tensor_padded_rows};
+
+    const TOL_ABS: f32 = 8e-3;
+    const TOL_REL: f32 = 8e-3;
+
+    let mut kernels = required_gated_hc_kernels();
+    for k in [
+        "f32_to_f16",
+        Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
+        HC_UP_GATED_MIX_Q8_G64_M16_KERNEL,
+        Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
+    ] {
+        if !kernels.contains(&k) {
+            kernels.push(k);
+        }
+    }
+    let device = open_device(&kernels)?;
+    let mut worst_abs = 0.0f32;
+    let mut worst_rel = 0.0f32;
+    let mut cases = 0usize;
+    let inject = inject_perturbation;
+
+    // 1. `gdn_norm_sigmoid_to_f16` vs `gdn_norm_sigmoid_f32` + `f32_to_f16`.
+    {
+        let rows = 14usize;
+        let hv = 8usize;
+        let dv = 128usize;
+        let cols = hv * dv;
+        let delta = prng_f32(rows * cols, 0x9101, 0.8);
+        let z = prng_f32(rows * cols, 0x9102, 0.8);
+        let nw = prng_f32(dv, 0x9103, 0.5);
+        let delta_b = device
+            .buffer_from_bytes(&f32_bytes(&delta))
+            .map_err(|e| gpu_err("gdn_norm_f16.delta", e))?;
+        let z_b = device
+            .buffer_from_bytes(&f32_bytes(&z))
+            .map_err(|e| gpu_err("gdn_norm_f16.z", e))?;
+        let nw_b = device
+            .buffer_from_bytes(&f32_bytes(&nw))
+            .map_err(|e| gpu_err("gdn_norm_f16.nw", e))?;
+        let out_f32 = device
+            .buffer(rows * cols * 4)
+            .map_err(|e| gpu_err("gdn_norm_f16.out_f32", e))?;
+        let ref_f16 = device
+            .buffer(q4_tensor_padded_rows(rows) * cols * 2)
+            .map_err(|e| gpu_err("gdn_norm_f16.ref_f16", e))?;
+        let got_f16 = device
+            .buffer(rows * cols * 2)
+            .map_err(|e| gpu_err("gdn_norm_f16.got_f16", e))?;
+
+        let enc = device
+            .encode()
+            .map_err(|e| gpu_err("gdn_norm_f16.enc", e))?;
+        encode_gdn_norm_sigmoid_f32(
+            &enc, rows, hv, dv, 1e-6, &delta_b, &z_b, None, &nw_b, &out_f32,
+        )
+        .map_err(|e| gpu_err("gdn_norm_sigmoid_f32", e))?;
+        encode_f32_to_f16(&enc, &out_f32, &ref_f16, rows, cols)
+            .map_err(|e| gpu_err("f32_to_f16", e))?;
+        encode_gdn_norm_sigmoid_to_f16(
+            &enc, rows, hv, dv, 1e-6, &delta_b, &z_b, None, &nw_b, &got_f16,
+        )
+        .map_err(|e| gpu_err("gdn_norm_sigmoid_to_f16", e))?;
+        enc.finish()
+            .map_err(|e| gpu_err("gdn_norm_f16.finish", e))?;
+
+        let ref_vals = read_f16_as_f32_vec(&ref_f16, rows * cols)?;
+        let mut got_vals = read_f16_as_f32_vec(&got_f16, rows * cols)?;
+        let (ag, rg) = check_parity(
+            "gdn_norm_sigmoid_to_f16",
+            &ref_vals,
+            &mut got_vals,
+            1e-3,
+            1e-3,
+            inject,
+        )?;
+        worst_abs = worst_abs.max(ag);
+        worst_rel = worst_rel.max(rg);
+        cases += 1;
+    }
+
+    // 2. `gdn_deferred_prep_f32_batched8_f32` vs `gdn_deferred_prep_bf16_batched8_f32` (2 lanes).
+    {
+        let conv_dim = 1024usize;
+        let hk = 2usize;
+        let dk = 128usize;
+        let hv = 4usize;
+        let cap_rows = 16usize;
+        let rows0 = 7usize;
+        let rows1 = 6usize;
+        let total_rows = rows0 + rows1;
+        let z_cols = 512usize;
+        let qzba_stride = conv_dim + z_cols + 2 * hv;
+
+        let qkv_raw: Vec<f32> = prng_f32(total_rows * conv_dim, 0x9201, 0.7)
+            .into_iter()
+            .map(|v| bf16_to_f32(bf16_rne_bits(v)))
+            .collect();
+        let a_raw: Vec<f32> = prng_f32(total_rows * hv, 0x9202, 0.7)
+            .into_iter()
+            .map(|v| bf16_to_f32(bf16_rne_bits(v)))
+            .collect();
+        let b_raw: Vec<f32> = prng_f32(total_rows * hv, 0x9203, 0.7)
+            .into_iter()
+            .map(|v| bf16_to_f32(bf16_rne_bits(v)))
+            .collect();
+        let mut qzba_bf16 = vec![0u16; total_rows * qzba_stride];
+        for r in 0..total_rows {
+            let base = r * qzba_stride;
+            for c in 0..conv_dim {
+                qzba_bf16[base + c] = bf16_rne_bits(qkv_raw[r * conv_dim + c]);
+            }
+            for h in 0..hv {
+                qzba_bf16[base + conv_dim + z_cols + h] = bf16_rne_bits(b_raw[r * hv + h]);
+                qzba_bf16[base + conv_dim + z_cols + hv + h] = bf16_rne_bits(a_raw[r * hv + h]);
+            }
+        }
+        let cw_bf16: Vec<u16> = prng_f32(conv_dim * 4, 0x9204, 0.5)
+            .into_iter()
+            .map(bf16_rne_bits)
+            .collect();
+        let a_log = prng_f32(hv, 0x9205, 0.5);
+        let dt_bias = prng_f32(hv, 0x9206, 0.5);
+        let slab_floats = gdn_deferred_slab_bytes(cap_rows, conv_dim, hv) / 4;
+        let init_cs0 = prng_f32(3 * conv_dim, 0x9207, 0.5);
+        let init_cs1 = prng_f32(3 * conv_dim, 0x9208, 0.5);
+        let init_slab0 = prng_f32(slab_floats, 0x9209, 0.5);
+        let init_slab1 = prng_f32(slab_floats, 0x920a, 0.5);
+
+        let qkv_b = device
+            .buffer_from_bytes(&f32_bytes(&qkv_raw))
+            .map_err(|e| gpu_err("gdn_f32.qkv", e))?;
+        let a_b = device
+            .buffer_from_bytes(&f32_bytes(&a_raw))
+            .map_err(|e| gpu_err("gdn_f32.a", e))?;
+        let b_b = device
+            .buffer_from_bytes(&f32_bytes(&b_raw))
+            .map_err(|e| gpu_err("gdn_f32.b", e))?;
+        let qzba_b = device
+            .buffer_from_bytes(&u16_bytes(&qzba_bf16))
+            .map_err(|e| gpu_err("gdn_f32.qzba", e))?;
+        let cw_b = device
+            .buffer_from_bytes(&u16_bytes(&cw_bf16))
+            .map_err(|e| gpu_err("gdn_f32.cw", e))?;
+        let alog_b = device
+            .buffer_from_bytes(&f32_bytes(&a_log))
+            .map_err(|e| gpu_err("gdn_f32.alog", e))?;
+        let dt_b = device
+            .buffer_from_bytes(&f32_bytes(&dt_bias))
+            .map_err(|e| gpu_err("gdn_f32.dt", e))?;
+        let dummy_rec = device
+            .buffer(64)
+            .map_err(|e| gpu_err("gdn_f32.dummy_rec", e))?;
+
+        let cs0_ref = device
+            .buffer_from_bytes(&f32_bytes(&init_cs0))
+            .map_err(|e| gpu_err("gdn_f32.cs0_ref", e))?;
+        let cs1_ref = device
+            .buffer_from_bytes(&f32_bytes(&init_cs1))
+            .map_err(|e| gpu_err("gdn_f32.cs1_ref", e))?;
+        let slab0_ref = device
+            .buffer_from_bytes(&f32_bytes(&init_slab0))
+            .map_err(|e| gpu_err("gdn_f32.slab0_ref", e))?;
+        let slab1_ref = device
+            .buffer_from_bytes(&f32_bytes(&init_slab1))
+            .map_err(|e| gpu_err("gdn_f32.slab1_ref", e))?;
+        let cs0_got = device
+            .buffer_from_bytes(&f32_bytes(&init_cs0))
+            .map_err(|e| gpu_err("gdn_f32.cs0_got", e))?;
+        let cs1_got = device
+            .buffer_from_bytes(&f32_bytes(&init_cs1))
+            .map_err(|e| gpu_err("gdn_f32.cs1_got", e))?;
+        let slab0_got = device
+            .buffer_from_bytes(&f32_bytes(&init_slab0))
+            .map_err(|e| gpu_err("gdn_f32.slab0_got", e))?;
+        let slab1_got = device
+            .buffer_from_bytes(&f32_bytes(&init_slab1))
+            .map_err(|e| gpu_err("gdn_f32.slab1_got", e))?;
+
+        let lanes_ref = [
+            GdnDeferredLaneArg {
+                row_offset: 0,
+                tokens: rows0,
+                pending_tokens: 3,
+                cap_rows,
+                cur_slot: 0,
+                conv_state: &cs0_ref,
+                recurrent_state: &dummy_rec,
+                pending_slab: &slab0_ref,
+            },
+            GdnDeferredLaneArg {
+                row_offset: rows0,
+                tokens: rows1,
+                pending_tokens: 5,
+                cap_rows,
+                cur_slot: 1,
+                conv_state: &cs1_ref,
+                recurrent_state: &dummy_rec,
+                pending_slab: &slab1_ref,
+            },
+        ];
+        let lanes_got = [
+            GdnDeferredLaneArg {
+                conv_state: &cs0_got,
+                pending_slab: &slab0_got,
+                ..lanes_ref[0]
+            },
+            GdnDeferredLaneArg {
+                conv_state: &cs1_got,
+                pending_slab: &slab1_got,
+                ..lanes_ref[1]
+            },
+        ];
+
+        let enc = device.encode().map_err(|e| gpu_err("gdn_f32.enc", e))?;
+        encode_gdn_deferred_prep_bf16_batched8(
+            &enc, &lanes_ref, total_rows, conv_dim, z_cols, hv, hk, dk, &qzba_b, &cw_b, &alog_b,
+            &dt_b,
+        )
+        .map_err(|e| gpu_err("gdn_deferred_prep_bf16_batched8", e))?;
+        encode_gdn_deferred_prep_f32_batched8(
+            &enc, &lanes_got, total_rows, conv_dim, hv, hk, dk, &qkv_b, &a_b, &b_b, &cw_b, &alog_b,
+            &dt_b,
+        )
+        .map_err(|e| gpu_err("gdn_deferred_prep_f32_batched8", e))?;
+        enc.finish().map_err(|e| gpu_err("gdn_f32.finish", e))?;
+
+        for (label, r_buf, g_buf, cnt) in [
+            ("gdn_f32.cs0", &cs0_ref, &cs0_got, 3 * conv_dim),
+            ("gdn_f32.cs1", &cs1_ref, &cs1_got, 3 * conv_dim),
+            ("gdn_f32.slab0", &slab0_ref, &slab0_got, slab_floats),
+            ("gdn_f32.slab1", &slab1_ref, &slab1_got, slab_floats),
+        ] {
+            let rv = read_f32_vec(r_buf, cnt)?;
+            let mut gv = read_f32_vec(g_buf, cnt)?;
+            let (ag, rg) = check_parity(label, &rv, &mut gv, 1e-5, 1e-5, false)?;
+            worst_abs = worst_abs.max(ag);
+            worst_rel = worst_rel.max(rg);
+            cases += 1;
+        }
+    }
+
+    // 3. Apple10 Metal 4 TensorOps kernels: Q8 HC chain (decode M=14 & prefill M=35) +
+    //    fused Q6 gate+up+SwiGLU -> raw FP16 (`M = 1, 14, 16`, aligned & unaligned `N`).
+    if device
+        .max_threads_per_threadgroup(Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL)
+        .is_some()
+        && device
+            .max_threads_per_threadgroup(HC_UP_GATED_MIX_Q8_G64_M16_KERNEL)
+            .is_some()
+        && device
+            .max_threads_per_threadgroup(Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL)
+            .is_some()
+    {
+        // 3a. End-to-end Q8 HC Fast Path 2b (`M = 14`, `k_splits = 8`, `N = 260` unaligned).
+        {
+            let rows = 14usize;
+            let hc_count = 4usize;
+            let hidden = 256usize;
+            let hc_hidden = hc_count * hidden;
+            let lowrank = 256usize;
+            let down_out = lowrank + hc_count;
+            let inv_scale = 0.25f32;
+            let eps = 1e-6f32;
+
+            let hyper = prng_f32(rows * hc_hidden, 0x9301, 0.6);
+            let branch = prng_f32(rows * hidden, 0x9302, 0.5);
+            let inj_in = prng_f32(rows * hc_count, 0x9303, 0.5);
+            let norm_w: Vec<f32> = prng_f32(hc_hidden, 0x9304, 0.1)
+                .into_iter()
+                .map(|v| 1.0 + v)
+                .collect();
+
+            let mut cpu_normed = vec![0.0f32; rows * hc_hidden];
+            for r in 0..rows {
+                for s in 0..hc_count {
+                    let w = f64::from(inj_in[r * hc_count + s]);
+                    let mut h_stream = vec![0.0f64; hidden];
+                    let mut sq = 0.0f64;
+                    for d in 0..hidden {
+                        let idx = s * hidden + d;
+                        let v = f64::from(hyper[r * hc_hidden + idx])
+                            + f64::from(branch[r * hidden + d]) * w;
+                        h_stream[d] = v;
+                        sq += v * v;
+                    }
+                    let inv_rms = 1.0 / (sq / (hidden as f64) + f64::from(eps)).sqrt();
+                    for (d, &hv) in h_stream.iter().enumerate() {
+                        let idx = s * hidden + d;
+                        cpu_normed[r * hc_hidden + idx] =
+                            (hv * inv_rms * f64::from(norm_w[idx])) as f32;
+                    }
+                }
+            }
+
+            let q8_down: Vec<u8> = (0..down_out * hc_hidden)
+                .map(|i| ((i.wrapping_mul(37).wrapping_add(13)) % 256) as u8)
+                .collect();
+            let down_groups = hc_hidden / 64;
+            let down_scales: Vec<u16> = prng_f32(down_out * down_groups, 0x9305, 0.004)
+                .into_iter()
+                .map(|v| bf16_rne_bits(v.abs() + 1e-4))
+                .collect();
+            let down_biases: Vec<u16> = prng_f32(down_out * down_groups, 0x9306, 0.02)
+                .into_iter()
+                .map(bf16_rne_bits)
+                .collect();
+
+            let mut cpu_down = vec![0.0f64; rows * lowrank];
+            let mut cpu_inj = vec![0.0f32; rows * hc_count];
+            for r in 0..rows {
+                for c in 0..down_out {
+                    let mut acc = 0.0f64;
+                    for g in 0..down_groups {
+                        let s = f64::from(bf16_to_f32(down_scales[c * down_groups + g]));
+                        let b = f64::from(bf16_to_f32(down_biases[c * down_groups + g]));
+                        for j in 0..64 {
+                            let k = g * 64 + j;
+                            acc += f64::from(cpu_normed[r * hc_hidden + k])
+                                * (f64::from(q8_down[c * hc_hidden + k]) * s + b);
+                        }
+                    }
+                    let scaled = acc * f64::from(inv_scale);
+                    if c < lowrank {
+                        cpu_down[r * lowrank + c] = silu_f64(scaled);
+                    } else {
+                        cpu_inj[r * hc_count + (c - lowrank)] = (2.0 * sigmoid_f64(scaled)) as f32;
+                    }
+                }
+            }
+
+            let q8_up: Vec<u8> = (0..hc_hidden * lowrank)
+                .map(|i| ((i.wrapping_mul(53).wrapping_add(7)) % 256) as u8)
+                .collect();
+            let up_groups = lowrank / 64;
+            let up_scales: Vec<u16> = prng_f32(hc_hidden * up_groups, 0x9307, 0.004)
+                .into_iter()
+                .map(|v| bf16_rne_bits(v.abs() + 1e-4))
+                .collect();
+            let up_biases: Vec<u16> = prng_f32(hc_hidden * up_groups, 0x9308, 0.02)
+                .into_iter()
+                .map(bf16_rne_bits)
+                .collect();
+            let mut cpu_mixed = vec![0.0f32; rows * hidden];
+            for r in 0..rows {
+                for d in 0..hidden {
+                    let mut acc = 0.0f64;
+                    for s in 0..hc_count {
+                        let rw = s * hidden + d;
+                        let mut u = 0.0f64;
+                        for g in 0..up_groups {
+                            let sc = f64::from(bf16_to_f32(up_scales[rw * up_groups + g]));
+                            let bi = f64::from(bf16_to_f32(up_biases[rw * up_groups + g]));
+                            for j in 0..64 {
+                                let k = g * 64 + j;
+                                u += cpu_down[r * lowrank + k]
+                                    * (f64::from(q8_up[rw * lowrank + k]) * sc + bi);
+                            }
+                        }
+                        acc += sigmoid_f64(u) * f64::from(cpu_normed[r * hc_hidden + rw]);
+                    }
+                    cpu_mixed[r * hidden + d] = (acc * f64::from(inv_scale)) as f32;
+                }
+            }
+
+            let hyper_b = device
+                .buffer_from_bytes(&f32_bytes(&hyper))
+                .map_err(|e| gpu_err("q8_hc.hyper", e))?;
+            let branch_b = device
+                .buffer_from_bytes(&f32_bytes(&branch))
+                .map_err(|e| gpu_err("q8_hc.branch", e))?;
+            let inj_in_b = device
+                .buffer_from_bytes(&f32_bytes(&inj_in))
+                .map_err(|e| gpu_err("q8_hc.inj_in", e))?;
+            let norm_w_b = device
+                .buffer_from_bytes(&f32_bytes(&norm_w))
+                .map_err(|e| gpu_err("q8_hc.norm_w", e))?;
+            let hyper_out_b = device
+                .buffer(rows * hc_hidden * 4)
+                .map_err(|e| gpu_err("q8_hc.hyper_out", e))?;
+            let normed_b = device
+                .buffer(rows * hc_hidden * 4)
+                .map_err(|e| gpu_err("q8_hc.normed", e))?;
+            let normed_f16_b = device
+                .buffer(rows * hc_hidden * 2)
+                .map_err(|e| gpu_err("q8_hc.normed_f16", e))?;
+            let q8_down_b = device
+                .buffer_from_bytes(&q8_down)
+                .map_err(|e| gpu_err("q8_hc.down_w", e))?;
+            let down_s_b = device
+                .buffer_from_bytes(&u16_bytes(&down_scales))
+                .map_err(|e| gpu_err("q8_hc.down_s", e))?;
+            let down_b_b = device
+                .buffer_from_bytes(&u16_bytes(&down_biases))
+                .map_err(|e| gpu_err("q8_hc.down_b", e))?;
+            let part_b = device
+                .buffer(8 * rows * down_out * 4)
+                .map_err(|e| gpu_err("q8_hc.part", e))?;
+            let down_f16_b = device
+                .buffer(rows * lowrank * 2)
+                .map_err(|e| gpu_err("q8_hc.down_f16", e))?;
+            let inj_out_b = device
+                .buffer(rows * hc_count * 4)
+                .map_err(|e| gpu_err("q8_hc.inj_out", e))?;
+            let q8_up_b = device
+                .buffer_from_bytes(&q8_up)
+                .map_err(|e| gpu_err("q8_hc.up_w", e))?;
+            let up_s_b = device
+                .buffer_from_bytes(&u16_bytes(&up_scales))
+                .map_err(|e| gpu_err("q8_hc.up_s", e))?;
+            let up_b_b = device
+                .buffer_from_bytes(&u16_bytes(&up_biases))
+                .map_err(|e| gpu_err("q8_hc.up_b", e))?;
+            let mixed_b = device
+                .buffer(rows * hidden * 4)
+                .map_err(|e| gpu_err("q8_hc.mixed", e))?;
+            let mixed_f16_b = device
+                .buffer(rows * hidden * 2)
+                .map_err(|e| gpu_err("q8_hc.mixed_f16", e))?;
+
+            let enc = device.encode().map_err(|e| gpu_err("q8_hc.enc", e))?;
+            encode_hc_inject_scale_add_rmsnorm_f16(
+                &enc,
+                HcInjectRmsNormShape::new(rows, hc_count, hidden, eps)
+                    .map_err(|e| gpu_err("q8_hc.shape", e))?,
+                &hyper_b,
+                &branch_b,
+                &inj_in_b,
+                &norm_w_b,
+                &hyper_out_b,
+                &normed_b,
+                &normed_f16_b,
+            )
+            .map_err(|e| gpu_err("hc_inject_scale_add_rmsnorm_f16", e))?;
+            encode_q8_matmul_sg_tensor_m16_sk8_part(
+                &enc,
+                rows,
+                down_out,
+                hc_hidden,
+                down_out,
+                &normed_f16_b,
+                &q8_down_b,
+                &down_s_b,
+                &down_b_b,
+                &part_b,
+            )
+            .map_err(|e| gpu_err("q8_matmul_sg_tensor_m16_sk8_part", e))?;
+            encode_hc_split_silu_inject_to_f16_splitk(
+                &enc,
+                rows,
+                lowrank,
+                hc_count,
+                down_out,
+                8,
+                inv_scale,
+                &part_b,
+                &down_f16_b,
+                Some(&inj_out_b),
+            )
+            .map_err(|e| gpu_err("hc_split_silu_inject_to_f16", e))?;
+            encode_hc_up_gated_mix_q8_g64_m16(
+                &enc,
+                rows,
+                hidden,
+                lowrank,
+                inv_scale,
+                &down_f16_b,
+                &q8_up_b,
+                &up_s_b,
+                &up_b_b,
+                &normed_b,
+                &mixed_b,
+                Some(&mixed_f16_b),
+            )
+            .map_err(|e| gpu_err("hc_up_gated_mix_q8_g64_m16", e))?;
+            enc.finish().map_err(|e| gpu_err("q8_hc.finish", e))?;
+
+            let mut got_inj = read_f32_vec(&inj_out_b, rows * hc_count)?;
+            let mut got_mixed = read_f32_vec(&mixed_b, rows * hidden)?;
+            let mut got_mixed_f16 = read_f16_as_f32_vec(&mixed_f16_b, rows * hidden)?;
+            for (label, rv, gv) in [
+                ("q8_hc.inject_out", &cpu_inj, &mut got_inj),
+                ("q8_hc.mixed_out", &cpu_mixed, &mut got_mixed),
+                ("q8_hc.mixed_half", &cpu_mixed, &mut got_mixed_f16),
+            ] {
+                let (ag, rg) = check_parity(label, rv, gv, TOL_ABS, TOL_REL, false)?;
+                worst_abs = worst_abs.max(ag);
+                worst_rel = worst_rel.max(rg);
+                cases += 1;
+            }
+        }
+
+        // 3b. 2D-tiled prefill `hc_up_gated_mix_q8_g64_m16` (`M = 35`, spans 3 `BM=16` tiles).
+        {
+            let rows = 35usize;
+            let hc_count = 4usize;
+            let hidden = 128usize;
+            let hc_hidden = hc_count * hidden;
+            let lowrank = 128usize;
+            let up_groups = lowrank / 64;
+            let down_x = prng_f32(rows * lowrank, 0x9401, 0.5);
+            let normed_x = prng_f32(rows * hc_hidden, 0x9402, 0.5);
+            let q8_up: Vec<u8> = (0..hc_hidden * lowrank)
+                .map(|i| ((i.wrapping_mul(47).wrapping_add(19)) % 256) as u8)
+                .collect();
+            let up_scales: Vec<u16> = prng_f32(hc_hidden * up_groups, 0x9403, 0.005)
+                .into_iter()
+                .map(|v| bf16_rne_bits(v.abs() + 1e-4))
+                .collect();
+            let up_biases: Vec<u16> = prng_f32(hc_hidden * up_groups, 0x9404, 0.02)
+                .into_iter()
+                .map(bf16_rne_bits)
+                .collect();
+            let mut cpu_mixed = vec![0.0f32; rows * hidden];
+            for r in 0..rows {
+                for d in 0..hidden {
+                    let mut acc = 0.0f64;
+                    for s in 0..hc_count {
+                        let rw = s * hidden + d;
+                        let mut u = 0.0f64;
+                        for g in 0..up_groups {
+                            let sc = f64::from(bf16_to_f32(up_scales[rw * up_groups + g]));
+                            let bi = f64::from(bf16_to_f32(up_biases[rw * up_groups + g]));
+                            for j in 0..64 {
+                                let k = g * 64 + j;
+                                u += f64::from(down_x[r * lowrank + k])
+                                    * (f64::from(q8_up[rw * lowrank + k]) * sc + bi);
+                            }
+                        }
+                        acc += sigmoid_f64(u) * f64::from(normed_x[r * hc_hidden + rw]);
+                    }
+                    cpu_mixed[r * hidden + d] = (acc * 0.25) as f32;
+                }
+            }
+            let down_b = device
+                .buffer_from_bytes(&f32_bytes(&down_x))
+                .map_err(|e| gpu_err("q8_hc_pf.down", e))?;
+            let down_f16 = device
+                .buffer(q4_tensor_padded_rows(rows) * lowrank * 2)
+                .map_err(|e| gpu_err("q8_hc_pf.down_f16", e))?;
+            let normed_b = device
+                .buffer_from_bytes(&f32_bytes(&normed_x))
+                .map_err(|e| gpu_err("q8_hc_pf.normed", e))?;
+            let q8_up_b = device
+                .buffer_from_bytes(&q8_up)
+                .map_err(|e| gpu_err("q8_hc_pf.up_w", e))?;
+            let up_s_b = device
+                .buffer_from_bytes(&u16_bytes(&up_scales))
+                .map_err(|e| gpu_err("q8_hc_pf.up_s", e))?;
+            let up_b_b = device
+                .buffer_from_bytes(&u16_bytes(&up_biases))
+                .map_err(|e| gpu_err("q8_hc_pf.up_b", e))?;
+            let mixed_b = device
+                .buffer(rows * hidden * 4)
+                .map_err(|e| gpu_err("q8_hc_pf.mixed", e))?;
+
+            let enc = device.encode().map_err(|e| gpu_err("q8_hc_pf.enc", e))?;
+            encode_f32_to_f16(&enc, &down_b, &down_f16, rows, lowrank)
+                .map_err(|e| gpu_err("q8_hc_pf.f32_to_f16", e))?;
+            encode_hc_up_gated_mix_q8_g64_m16(
+                &enc, rows, hidden, lowrank, 0.25, &down_f16, &q8_up_b, &up_s_b, &up_b_b,
+                &normed_b, &mixed_b, None,
+            )
+            .map_err(|e| gpu_err("hc_up_gated_mix_q8_g64_m16(prefill)", e))?;
+            enc.finish().map_err(|e| gpu_err("q8_hc_pf.finish", e))?;
+
+            let mut got_mixed = read_f32_vec(&mixed_b, rows * hidden)?;
+            let (ag, rg) = check_parity(
+                "hc_up_gated_mix_q8_g64_m16(M=35)",
+                &cpu_mixed,
+                &mut got_mixed,
+                TOL_ABS,
+                TOL_REL,
+                false,
+            )?;
+            worst_abs = worst_abs.max(ag);
+            worst_rel = worst_rel.max(rg);
+            cases += 1;
+        }
+
+        // 3c. `q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16` (aligned & unaligned N).
+        for &(m, n, k) in &[
+            (1usize, 512usize, 1024usize),
+            (14, 130, 1024),
+            (16, 512, 2048),
+        ] {
+            let x = prng_f32(m * k, 0x9501 + m as u64, 0.5);
+            let groups = k / 64;
+            let q6_g: Vec<u8> = (0..n * k)
+                .map(|i| ((i.wrapping_mul(29).wrapping_add(5)) % 64) as u8)
+                .collect();
+            let q6_u: Vec<u8> = (0..n * k)
+                .map(|i| ((i.wrapping_mul(41).wrapping_add(11)) % 64) as u8)
+                .collect();
+            let gs: Vec<u16> = prng_f32(n * groups, 0x9502 + n as u64, 0.008)
+                .into_iter()
+                .map(|v| bf16_rne_bits(v.abs() + 1e-4))
+                .collect();
+            let gb: Vec<u16> = prng_f32(n * groups, 0x9503 + n as u64, 0.02)
+                .into_iter()
+                .map(bf16_rne_bits)
+                .collect();
+            let us: Vec<u16> = prng_f32(n * groups, 0x9504 + n as u64, 0.008)
+                .into_iter()
+                .map(|v| bf16_rne_bits(v.abs() + 1e-4))
+                .collect();
+            let ub: Vec<u16> = prng_f32(n * groups, 0x9505 + n as u64, 0.02)
+                .into_iter()
+                .map(bf16_rne_bits)
+                .collect();
+
+            let mut cpu_y = vec![0.0f32; m * n];
+            for r in 0..m {
+                for c in 0..n {
+                    let mut ag = 0.0f64;
+                    let mut au = 0.0f64;
+                    for g in 0..groups {
+                        let s_g = f64::from(bf16_to_f32(gs[c * groups + g]));
+                        let b_g = f64::from(bf16_to_f32(gb[c * groups + g]));
+                        let s_u = f64::from(bf16_to_f32(us[c * groups + g]));
+                        let b_u = f64::from(bf16_to_f32(ub[c * groups + g]));
+                        for j in 0..64 {
+                            let ki = g * 64 + j;
+                            let xv = f64::from(x[r * k + ki]);
+                            ag += xv * (f64::from(q6_g[c * k + ki]) * s_g + b_g);
+                            au += xv * (f64::from(q6_u[c * k + ki]) * s_u + b_u);
+                        }
+                    }
+                    cpu_y[r * n + c] = (silu_f64(ag) * au) as f32;
+                }
+            }
+
+            let x_b = device
+                .buffer_from_bytes(&f32_bytes(&x))
+                .map_err(|e| gpu_err("q6_gu.x", e))?;
+            let x_f16 = device
+                .buffer(q4_tensor_padded_rows(m) * k * 2)
+                .map_err(|e| gpu_err("q6_gu.x_f16", e))?;
+            let gp_b = device
+                .buffer_from_bytes(&pack_q6_bytes(&q6_g))
+                .map_err(|e| gpu_err("q6_gu.gp", e))?;
+            let gs_b = device
+                .buffer_from_bytes(&u16_bytes(&gs))
+                .map_err(|e| gpu_err("q6_gu.gs", e))?;
+            let gb_b = device
+                .buffer_from_bytes(&u16_bytes(&gb))
+                .map_err(|e| gpu_err("q6_gu.gb", e))?;
+            let up_b = device
+                .buffer_from_bytes(&pack_q6_bytes(&q6_u))
+                .map_err(|e| gpu_err("q6_gu.up", e))?;
+            let us_b = device
+                .buffer_from_bytes(&u16_bytes(&us))
+                .map_err(|e| gpu_err("q6_gu.us", e))?;
+            let ub_b = device
+                .buffer_from_bytes(&u16_bytes(&ub))
+                .map_err(|e| gpu_err("q6_gu.ub", e))?;
+            let out_f16 = device
+                .buffer(m * n * 2)
+                .map_err(|e| gpu_err("q6_gu.out", e))?;
+
+            let enc = device.encode().map_err(|e| gpu_err("q6_gu.enc", e))?;
+            encode_f32_to_f16(&enc, &x_b, &x_f16, m, k)
+                .map_err(|e| gpu_err("q6_gu.f32_to_f16", e))?;
+            encode_q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16(
+                &enc, m, n, k, &x_f16, &gp_b, &gs_b, &gb_b, &up_b, &us_b, &ub_b, &out_f16,
+            )
+            .map_err(|e| gpu_err("q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16", e))?;
+            enc.finish().map_err(|e| gpu_err("q6_gu.finish", e))?;
+
+            let mut got_y = read_f16_as_f32_vec(&out_f16, m * n)?;
+            let (ag, rg) = check_parity(
+                &format!("q6_matmul_gate_up_swiglu({m}x{n}x{k})"),
+                &cpu_y,
+                &mut got_y,
+                TOL_ABS,
+                TOL_REL,
+                false,
+            )?;
+            worst_abs = worst_abs.max(ag);
+            worst_rel = worst_rel.max(rg);
+            cases += 1;
+        }
+    }
+
+    Ok(SuiteOutcome::Passed {
+        cases,
+        max_abs: worst_abs,
+        max_rel: worst_rel,
+        tol_abs: TOL_ABS,
+        tol_rel: TOL_REL,
+    })
+}

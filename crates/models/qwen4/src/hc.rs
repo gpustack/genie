@@ -15,24 +15,30 @@
 
 use std::fmt;
 
+use metal::nn::moe::{
+    encode_hc_up_gated_mix_q8_g64_m16, encode_q8_matmul_sg_tensor_m16_sk8_part,
+    HC_UP_GATED_MIX_Q8_G64_M16_KERNEL, Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
+};
 use metal::nn::{
-    encode_f32_to_f16_g64, encode_f32_to_i8_g64, encode_grouped_rmsnorm,
+    encode_f32_to_f16, encode_f32_to_f16_g64, encode_f32_to_i8_g64, encode_grouped_rmsnorm,
     encode_hc_down_inject_q4_g64_r1, encode_hc_gated_mix, encode_hc_gated_mix_bf16_to_f16_g64,
     encode_hc_gated_mix_to_f16_g64, encode_hc_inject_gate, encode_hc_inject_scale_add_bf16_rows,
-    encode_hc_inject_scale_add_rmsnorm_bf16_rows, encode_hc_inject_scale_add_rmsnorm_f16_g64,
-    encode_hc_mxu_g64_r1, encode_hc_silu_scale, encode_hc_split_silu_inject_gate,
-    encode_hc_split_silu_inject_to_f16_g64, encode_hc_split_silu_inject_to_f16_g64_splitk,
+    encode_hc_inject_scale_add_rmsnorm_bf16_rows, encode_hc_inject_scale_add_rmsnorm_f16,
+    encode_hc_inject_scale_add_rmsnorm_f16_g64, encode_hc_mxu_g64_r1, encode_hc_silu_scale,
+    encode_hc_split_silu_inject_gate, encode_hc_split_silu_inject_to_f16_g64,
+    encode_hc_split_silu_inject_to_f16_g64_splitk, encode_hc_split_silu_inject_to_f16_splitk,
     encode_hc_up_gated_mix_q4_g64_r1, encode_hc_up_gated_mix_w4a16_mxu_m16, encode_linear,
     encode_q4_decode_g64_f32, encode_q4_gemv_mxu, encode_q4_matmul_w4a16_mxu,
     encode_q4_matmul_w4a16_mxu_m16_sk8_part, encode_q4_matmul_w4a8_mxu,
     encode_q4_repack_w4a8_mxu_g64, encode_q8_matmul_pair, hc_mxu_r1_part_bytes, mxu_q4_bytes,
-    required_gated_hc_kernels, w4a8_scales_bytes, Buffer, Device, Encoder, GpuError,
-    GroupedRmsNormShape, HcGatedMixShape, HcInjectRmsNormShape, HcSplitSiluInjectShape,
+    q4_tensor_padded_rows, required_gated_hc_kernels, w4a8_scales_bytes, Buffer, Device, Encoder,
+    GpuError, GroupedRmsNormShape, HcGatedMixShape, HcInjectRmsNormShape, HcSplitSiluInjectShape,
     HcUpGatedMixQ4Shape, LinearBackend, LinearParams, LinearScratch, LinearWeight, MxuEpilogue,
     MxuGroupSize, MxuQ4Weight, MxuSchedule, Q8Projection, StridedUnaryScaleShape,
     HC_DOWN_INJECT_Q4_G64_R1_KERNEL, HC_DOWN_INJECT_Q4_MXU_PART_G64_R1_KERNEL,
     HC_GATED_MIX_TO_F16_G64_KERNEL, HC_INJECT_SCALE_ADD_RMSNORM_F16_G64_KERNEL,
-    HC_SPLIT_SILU_INJECT_TO_F16_G64_KERNEL, HC_UP_GATED_MIX_Q4_G64_R1_KERNEL,
+    HC_INJECT_SCALE_ADD_RMSNORM_F16_KERNEL, HC_SPLIT_SILU_INJECT_TO_F16_G64_KERNEL,
+    HC_SPLIT_SILU_INJECT_TO_F16_KERNEL, HC_UP_GATED_MIX_Q4_G64_R1_KERNEL,
     HC_UP_GATED_MIX_Q4_MXU_G64_R1_KERNEL, HC_UP_GATED_MIX_W4A16_MXU_M16_KERNEL, MXU_OUT_BLOCK,
     Q4_MATMUL_W4A16_MXU_M16_SK8_PART_KERNEL,
 };
@@ -855,6 +861,16 @@ pub fn encode_gpu_linear_pair(
     Ok(())
 }
 
+/// Format of the pre-staged FP16 activation buffer produced or consumed by
+/// hyper-connection kernels. Keeps permuted MXU `f16_g64` strictly distinct from
+/// contiguous row-major raw `half` (`RawF16`) for Q6/Q8/BF16 TensorOps consumers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HcF16Format {
+    None,
+    MxuG64,
+    RawF16,
+}
+
 /// GPU projection layout for one hyper-connection block.
 #[derive(Debug)]
 pub enum HcGpuLayout {
@@ -1113,7 +1129,7 @@ pub fn encode_hc_mix(
         inject_w_out,
         scratch,
         false,
-        false,
+        HcF16Format::None,
         None,
         None,
     )?;
@@ -1121,9 +1137,9 @@ pub fn encode_hc_mix(
 }
 
 /// Extended [`encode_hc_mix`] supporting pre-computed `scratch.normed`
-/// (`normed_ready = true`), pre-quantized `(scratch.linear_activation, scratch.linear_row_sums)`
-/// (`norm_f16_ready = true`), optional W4A8 scratch buffers, and optional fused
-/// `(mixed_half, mixed_scales)` output (`returns Ok(true)` when `mixed_f16_out` was populated).
+/// (`normed_ready = true`), pre-staged FP16 activations (`norm_f16_fmt`),
+/// optional W4A8 scratch buffers, and optional fused `(mixed_half, mixed_scales)` output
+/// (returns the [`HcF16Format`] populated into `mixed_f16_out`).
 #[allow(clippy::too_many_arguments)]
 pub fn encode_hc_mix_with_options(
     encoder: &Encoder<'_>,
@@ -1134,10 +1150,10 @@ pub fn encode_hc_mix_with_options(
     inject_w_out: Option<&Buffer>,
     scratch: &HcGpuScratch,
     normed_ready: bool,
-    norm_f16_ready: bool,
+    norm_f16_fmt: HcF16Format,
     w4a8_scratch: Option<(&Buffer, &Buffer)>,
     mixed_f16_out: Option<(&Buffer, &Buffer)>,
-) -> Result<bool, HcError> {
+) -> Result<HcF16Format, HcError> {
     if !normed_ready {
         let norm_shape = GroupedRmsNormShape::new(
             tokens,
@@ -1210,7 +1226,7 @@ pub fn encode_hc_mix_with_options(
                 mixed_out,
                 inj_dst,
             )?;
-            return Ok(false);
+            return Ok(HcF16Format::None);
         }
     }
 
@@ -1302,7 +1318,7 @@ pub fn encode_hc_mix_with_options(
                         wb,
                         mixed_out,
                     )?;
-                    return Ok(false);
+                    return Ok(HcF16Format::None);
                 }
             }
             encode_gpu_linear_ext(
@@ -1323,7 +1339,7 @@ pub fn encode_hc_mix_with_options(
                 &scratch.up_raw,
                 mixed_out,
             )?;
-            return Ok(false);
+            return Ok(HcF16Format::None);
         }
     }
 
@@ -1363,7 +1379,7 @@ pub fn encode_hc_mix_with_options(
                     (0usize, weights.hc_lowrank, None)
                 }
             };
-            if !(normed_ready && norm_f16_ready) {
+            if !(normed_ready && norm_f16_fmt == HcF16Format::MxuG64) {
                 encode_f32_to_f16_g64(
                     encoder,
                     tokens,
@@ -1454,7 +1470,11 @@ pub fn encode_hc_mix_with_options(
                     mixed_out,
                     mixed_f16_out,
                 )?;
-                return Ok(mixed_f16_out.is_some());
+                return Ok(if mixed_f16_out.is_some() {
+                    HcF16Format::MxuG64
+                } else {
+                    HcF16Format::None
+                });
             }
             encode_q4_matmul_w4a16_mxu(
                 encoder,
@@ -1485,7 +1505,7 @@ pub fn encode_hc_mix_with_options(
                         mh,
                         ms,
                     )?;
-                    return Ok(true);
+                    return Ok(HcF16Format::MxuG64);
                 }
             }
             let _ = encode_hc_gated_mix_bf16_to_f16_g64;
@@ -1496,10 +1516,271 @@ pub fn encode_hc_mix_with_options(
                 &scratch.up_raw,
                 mixed_out,
             )?;
-            return Ok(false);
+            return Ok(HcF16Format::None);
         }
     }
 
+    // Fast Path 2b: Multi-token (`tokens in 2..=16`) Apple10 `Q8G64` 2D Split-K down +
+    // fused 4-stream `hc_up_gated_mix_q8_g64_m16` -> FP32 `mixed_out` + contiguous raw FP16.
+    if (2..=16).contains(&tokens)
+        && weights.hc_count == 4
+        && weights.hidden_size.is_multiple_of(64)
+        && weights.hc_lowrank.is_multiple_of(64)
+        && hc_hidden >= 2048
+        && encoder
+            .device()
+            .max_threads_per_threadgroup(Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL)
+            .is_some()
+        && encoder
+            .device()
+            .max_threads_per_threadgroup(HC_SPLIT_SILU_INJECT_TO_F16_KERNEL)
+            .is_some()
+        && encoder
+            .device()
+            .max_threads_per_threadgroup(HC_UP_GATED_MIX_Q8_G64_M16_KERNEL)
+            .is_some()
+    {
+        if let GpuLinearWeight::AffineG64(up_q8) = &weights.input_mix_up {
+            if up_q8.bits == QuantBits::Q8 {
+                let down_q8_spec = match &weights.layout {
+                    HcGpuLayout::Folded {
+                        down_and_inject: GpuLinearWeight::AffineG64(down_q8),
+                    } if down_q8.bits == QuantBits::Q8 => {
+                        let dst = inject_w_out.ok_or_else(|| HcError::InvalidShape {
+                            context: "encode_hc_mix",
+                            detail: "Folded HC layout requires inject_w_out buffer".to_owned(),
+                        })?;
+                        Some((
+                            down_q8,
+                            weights.hc_count,
+                            weights.hc_lowrank + weights.hc_count,
+                            Some(dst),
+                        ))
+                    }
+                    HcGpuLayout::MixOnly {
+                        down: GpuLinearWeight::AffineG64(down_q8),
+                    } if down_q8.bits == QuantBits::Q8 => {
+                        if inject_w_out.is_some() {
+                            return Err(HcError::InvalidShape {
+                                context: "encode_hc_mix",
+                                detail: "MixOnly HC layout must not receive inject_w_out"
+                                    .to_owned(),
+                            });
+                        }
+                        Some((down_q8, 0usize, weights.hc_lowrank, None))
+                    }
+                    _ => None,
+                };
+                if let Some((down_q8, inj_streams, stride, inj_dst)) = down_q8_spec {
+                    if scratch.down_raw.len() >= 8 * tokens * stride * size_of::<f32>() {
+                        if !(normed_ready && norm_f16_fmt == HcF16Format::RawF16) {
+                            encode_f32_to_f16(
+                                encoder,
+                                &scratch.normed,
+                                &scratch.linear_activation,
+                                tokens,
+                                hc_hidden,
+                            )?;
+                        }
+                        encode_q8_matmul_sg_tensor_m16_sk8_part(
+                            encoder,
+                            tokens,
+                            down_q8.out_features,
+                            down_q8.in_features,
+                            stride,
+                            &scratch.linear_activation,
+                            &down_q8.weight,
+                            &down_q8.scales,
+                            &down_q8.biases,
+                            &scratch.down_raw,
+                        )?;
+                        encode_hc_split_silu_inject_to_f16_splitk(
+                            encoder,
+                            tokens,
+                            weights.hc_lowrank,
+                            inj_streams,
+                            stride,
+                            8,
+                            inv_scale,
+                            &scratch.down_raw,
+                            &scratch.linear_activation,
+                            inj_dst,
+                        )?;
+                        let mixed_half = mixed_f16_out.map(|(mh, _)| mh);
+                        encode_hc_up_gated_mix_q8_g64_m16(
+                            encoder,
+                            tokens,
+                            weights.hidden_size,
+                            weights.hc_lowrank,
+                            inv_scale,
+                            &scratch.linear_activation,
+                            &up_q8.weight,
+                            &up_q8.scales,
+                            &up_q8.biases,
+                            &scratch.normed,
+                            mixed_out,
+                            mixed_half,
+                        )?;
+                        return Ok(if mixed_half.is_some() {
+                            HcF16Format::RawF16
+                        } else {
+                            HcF16Format::None
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Fast Path 2c (Prefill `tokens > 16`, `Q8G64` HC): run `down_q8` via `q8_matmul_tensor`,
+    // fuse `split + SiLU + inject -> raw FP16` (`k_splits = 1`), then fuse `up_q8 + sigmoid gated
+    // mix` (`hc_up_gated_mix_q8_g64_m16`), eliminating `[tokens, 4*hidden]` FP32 `up_gate` DRAM
+    // round-trips and standalone `hc_gated_mix_vec4_f32` (`~23 ms` per 1.7K prefill chunk).
+    if tokens > 16
+        && weights.hc_count == 4
+        && weights.hidden_size.is_multiple_of(64)
+        && weights.hc_lowrank.is_multiple_of(64)
+        && encoder
+            .device()
+            .max_threads_per_threadgroup(HC_SPLIT_SILU_INJECT_TO_F16_KERNEL)
+            .is_some()
+        && encoder
+            .device()
+            .max_threads_per_threadgroup(HC_UP_GATED_MIX_Q8_G64_M16_KERNEL)
+            .is_some()
+    {
+        if let GpuLinearWeight::AffineG64(up_q8) = &weights.input_mix_up {
+            if up_q8.bits == QuantBits::Q8
+                && scratch.linear_activation.len() >= tokens * weights.hc_lowrank * size_of::<u16>()
+            {
+                let down_q8_spec = match &weights.layout {
+                    HcGpuLayout::Folded {
+                        down_and_inject: GpuLinearWeight::AffineG64(down_q8),
+                    } if down_q8.bits == QuantBits::Q8 => {
+                        let dst = inject_w_out.ok_or_else(|| HcError::InvalidShape {
+                            context: "encode_hc_mix",
+                            detail: "Folded HC layout requires inject_w_out buffer".to_owned(),
+                        })?;
+                        Some((
+                            down_q8,
+                            weights.hc_count,
+                            weights.hc_lowrank + weights.hc_count,
+                            Some(dst),
+                        ))
+                    }
+                    HcGpuLayout::MixOnly {
+                        down: GpuLinearWeight::AffineG64(down_q8),
+                    } if down_q8.bits == QuantBits::Q8 => {
+                        if inject_w_out.is_some() {
+                            return Err(HcError::InvalidShape {
+                                context: "encode_hc_mix",
+                                detail: "MixOnly HC layout must not receive inject_w_out"
+                                    .to_owned(),
+                            });
+                        }
+                        Some((down_q8, 0usize, weights.hc_lowrank, None))
+                    }
+                    _ => None,
+                };
+                if let Some((down_q8, inj_streams, stride, inj_dst)) = down_q8_spec {
+                    let tile_aligned_raw_f16 = tokens == q4_tensor_padded_rows(tokens);
+                    if normed_ready
+                        && norm_f16_fmt == HcF16Format::RawF16
+                        && tile_aligned_raw_f16
+                        && scratch.linear_activation.len() >= tokens * hc_hidden * size_of::<u16>()
+                    {
+                        let lscratch = LinearScratch {
+                            activation: Some(&scratch.linear_activation),
+                            activation_ready: true,
+                            row_sums: rs_scratch,
+                            w4a8_codes: None,
+                            w4a8_scales: None,
+                        };
+                        let params = LinearParams {
+                            rows: tokens,
+                            out_features: down_q8.out_features,
+                            in_features: down_q8.in_features,
+                            output_format: metal::nn::OutputFormat::F32,
+                            prefer_w4a8: false,
+                        };
+                        let _ = encode_linear(
+                            encoder,
+                            params,
+                            &scratch.normed,
+                            LinearWeight::Q8G64 {
+                                packed: &down_q8.weight,
+                                scales: &down_q8.scales,
+                                biases: &down_q8.biases,
+                            },
+                            &scratch.down_raw,
+                            lscratch,
+                        )?;
+                    } else {
+                        let down_w = match &weights.layout {
+                            HcGpuLayout::Folded { down_and_inject } => down_and_inject,
+                            HcGpuLayout::MixOnly { down } => down,
+                            _ => unreachable!(),
+                        };
+                        encode_gpu_linear_ext(
+                            encoder,
+                            tokens,
+                            down_w,
+                            &scratch.normed,
+                            &scratch.down_raw,
+                            act_scratch,
+                            rs_scratch,
+                            w4a8_scratch,
+                        )?;
+                    }
+                    encode_hc_split_silu_inject_to_f16_splitk(
+                        encoder,
+                        tokens,
+                        weights.hc_lowrank,
+                        inj_streams,
+                        stride,
+                        1,
+                        inv_scale,
+                        &scratch.down_raw,
+                        &scratch.linear_activation,
+                        inj_dst,
+                    )?;
+                    let mixed_half = if tile_aligned_raw_f16 {
+                        mixed_f16_out.map(|(mh, _)| mh).filter(|mh| {
+                            mh.len() >= tokens * weights.hidden_size * size_of::<u16>()
+                        })
+                    } else {
+                        None
+                    };
+                    encode_hc_up_gated_mix_q8_g64_m16(
+                        encoder,
+                        tokens,
+                        weights.hidden_size,
+                        weights.hc_lowrank,
+                        inv_scale,
+                        &scratch.linear_activation,
+                        &up_q8.weight,
+                        &up_q8.scales,
+                        &up_q8.biases,
+                        &scratch.normed,
+                        mixed_out,
+                        mixed_half,
+                    )?;
+                    return Ok(if mixed_half.is_some() {
+                        HcF16Format::RawF16
+                    } else {
+                        HcF16Format::None
+                    });
+                }
+            }
+        }
+    }
+
+    // SLOW PATH (unfused general HC fallback): materializes `[tokens, 4*hidden]` FP32 `up_gate`
+    // in DRAM and runs separate `down` + `split_silu_inject` + `up` + `hc_gated_mix` dispatches
+    // without emitting fused raw-FP16 output for downstream linear consumers. Only intended for
+    // `Separate` / `BF16` / `Q5` / `Q6` HC weights or non-Apple10 hardware; Apple10 `MxuQ4` must
+    // hit Fast Path 2 (`hc_up_gated_mix_w4a16_mxu_m16`) and Apple10 `Q8G64` must hit Fast Path 2b
+    // (`tokens in 2..=16`) or Fast Path 2c (`tokens > 16`).
     match &weights.layout {
         HcGpuLayout::Separate { down, inject } => {
             let inject_dst = inject_w_out.ok_or_else(|| HcError::InvalidShape {
@@ -1755,7 +2036,7 @@ pub fn encode_hc_mix_with_options(
                 wb,
                 mixed_out,
             )?;
-            return Ok(false);
+            return Ok(HcF16Format::None);
         }
     }
 
@@ -1779,7 +2060,7 @@ pub fn encode_hc_mix_with_options(
                 &scratch.up_raw,
                 mixed_out,
             )?;
-            return Ok(false);
+            return Ok(HcF16Format::None);
         }
     }
 
@@ -1802,12 +2083,32 @@ pub fn encode_hc_mix_with_options(
         &scratch.up_raw,
         mixed_out,
     )?;
-    Ok(false)
+    Ok(HcF16Format::None)
+}
+
+impl HcGpuWeights {
+    /// Preferred pre-staged FP16 activation format for this HC block (`RawF16` for
+    /// `Q8G64` TensorOps HC, `MxuG64` for repacked `MxuQ4` HC).
+    pub fn preferred_norm_f16_format(&self, tokens: usize) -> HcF16Format {
+        if tokens <= 1 {
+            return HcF16Format::None;
+        }
+        if self.down_and_inject_mxu.is_some() && self.input_mix_up_mxu.is_some() {
+            return HcF16Format::MxuG64;
+        }
+        if (tokens <= 16 || tokens == q4_tensor_padded_rows(tokens))
+            && self.hc_count == 4
+            && matches!(&self.input_mix_up, GpuLinearWeight::AffineG64(a) if a.bits == QuantBits::Q8)
+        {
+            return HcF16Format::RawF16;
+        }
+        HcF16Format::None
+    }
 }
 
 /// Encode fused hyper-connection residual injection + next sublayer `grouped_rmsnorm`
-/// into `norm_out` (`hyper_out` may alias `hyper_in`), optionally also writing MXU
-/// `(norm_half, norm_scales)` when `norm_f16_out` is `Some` (`returns Ok(true)` when populated).
+/// into `norm_out` (`hyper_out` may alias `hyper_in`), optionally also writing MXU `f16_g64`
+/// or contiguous raw FP16 (`norm_f16_mode`) when `norm_f16_out` is `Some`.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_hc_inject_and_rmsnorm(
     encoder: &Encoder<'_>,
@@ -1822,7 +2123,8 @@ pub fn encode_hc_inject_and_rmsnorm(
     hyper_out: &Buffer,
     norm_out: &Buffer,
     norm_f16_out: Option<(&Buffer, &Buffer)>,
-) -> Result<bool, HcError> {
+    norm_f16_mode: HcF16Format,
+) -> Result<HcF16Format, HcError> {
     encode_hc_inject_and_rmsnorm_bf16_rows(
         encoder,
         tokens,
@@ -1837,6 +2139,7 @@ pub fn encode_hc_inject_and_rmsnorm(
         hyper_out,
         norm_out,
         norm_f16_out,
+        norm_f16_mode,
     )
 }
 
@@ -1857,31 +2160,55 @@ pub fn encode_hc_inject_and_rmsnorm_bf16_rows(
     hyper_out: &Buffer,
     norm_out: &Buffer,
     norm_f16_out: Option<(&Buffer, &Buffer)>,
-) -> Result<bool, HcError> {
+    norm_f16_mode: HcF16Format,
+) -> Result<HcF16Format, HcError> {
     let shape = HcInjectRmsNormShape::new(tokens, hc_count, hidden_size, eps)?;
-    if branch_bf16_rows == 0
-        && tokens > 1
-        && hidden_size.is_multiple_of(64)
-        && hidden_size <= 2048
-        && encoder
-            .device()
-            .max_threads_per_threadgroup(HC_INJECT_SCALE_ADD_RMSNORM_F16_G64_KERNEL)
-            .is_some()
+    if branch_bf16_rows == 0 && tokens > 1 && hidden_size.is_multiple_of(64) && hidden_size <= 2048
     {
         if let Some((nh, ns)) = norm_f16_out {
-            encode_hc_inject_scale_add_rmsnorm_f16_g64(
-                encoder,
-                shape,
-                hyper_in,
-                branch,
-                inject_w,
-                next_norm_weight,
-                hyper_out,
-                norm_out,
-                nh,
-                ns,
-            )?;
-            return Ok(true);
+            match norm_f16_mode {
+                HcF16Format::RawF16
+                    if nh.len() >= tokens * hc_count * hidden_size * size_of::<u16>()
+                        && encoder
+                            .device()
+                            .max_threads_per_threadgroup(HC_INJECT_SCALE_ADD_RMSNORM_F16_KERNEL)
+                            .is_some() =>
+                {
+                    encode_hc_inject_scale_add_rmsnorm_f16(
+                        encoder,
+                        shape,
+                        hyper_in,
+                        branch,
+                        inject_w,
+                        next_norm_weight,
+                        hyper_out,
+                        norm_out,
+                        nh,
+                    )?;
+                    return Ok(HcF16Format::RawF16);
+                }
+                HcF16Format::MxuG64
+                    if encoder
+                        .device()
+                        .max_threads_per_threadgroup(HC_INJECT_SCALE_ADD_RMSNORM_F16_G64_KERNEL)
+                        .is_some() =>
+                {
+                    encode_hc_inject_scale_add_rmsnorm_f16_g64(
+                        encoder,
+                        shape,
+                        hyper_in,
+                        branch,
+                        inject_w,
+                        next_norm_weight,
+                        hyper_out,
+                        norm_out,
+                        nh,
+                        ns,
+                    )?;
+                    return Ok(HcF16Format::MxuG64);
+                }
+                _ => {}
+            }
         }
     }
     encode_hc_inject_scale_add_rmsnorm_bf16_rows(
@@ -1895,7 +2222,7 @@ pub fn encode_hc_inject_and_rmsnorm_bf16_rows(
         hyper_out,
         norm_out,
     )?;
-    Ok(false)
+    Ok(HcF16Format::None)
 }
 
 /// Encode hyper-connection residual injection onto GPU buffers (`hyper_out` may

@@ -147,6 +147,7 @@ impl KernelFamily {
             | "q6_matmul_sg_tensor_sk8_r32"
             | "q6_matmul_sg_tensor_sk4_r8"
             | "q6_matmul_sg_tensor_sk8_r8"
+            | "q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16"
             | "q6_matmul_tensor_split5"
             | "q6_matmul_tensor_split5_m64"
             | "q6_matmul_tensor_split5_m32"
@@ -161,6 +162,8 @@ impl KernelFamily {
             | "q8_matmul_tensor_m32"
             | "q8_matmul_sg_tensor_m32"
             | "q8_matmul_sg_tensor_sk4_m16"
+            | "q8_matmul_sg_tensor_m16_sk8_part"
+            | "hc_up_gated_mix_q8_g64_m16"
             | "loop_down_bf16_f16a_batched_row_f16out"
             | "loop_down_bf16_f16a_batched_f16out_tensor_sk4_m16"
             | "loop_down_bf16_f16a_batched_f16out_tensor_sk8_m16"
@@ -861,9 +864,11 @@ impl KernelFamily {
             | "gdn_decode_prep_bf16_batched8_f32"
             | "gdn_step_batched8_r1_f32"
             | "gdn_deferred_prep_bf16_batched8_f32"
+            | "gdn_deferred_prep_f32_batched8_f32"
             | "gdn_deferred_prep_tree_bf16_f32"
             | "gdn_step_deferred_batched8_f32"
             | "gdn_norm_sigmoid_f32"
+            | "gdn_norm_sigmoid_to_f16"
             | "ngram_hash_splitmix64_u32"
             | "row_cache_gather_q4g64_f32"
             | "tree_verify_prep_gpu"
@@ -903,7 +908,9 @@ impl KernelFamily {
             | "hc_gated_mix_vec4_f32"
             | "hc_inject_scale_add_rmsnorm_f32"
             | "hc_inject_scale_add_rmsnorm_f16_g64"
+            | "hc_inject_scale_add_rmsnorm_f16"
             | "hc_split_silu_inject_to_f16_g64"
+            | "hc_split_silu_inject_to_f16"
             | "hc_gated_mix_to_f16_g64" => Self::Other,
             _ => Self::Other,
         }

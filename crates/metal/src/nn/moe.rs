@@ -170,6 +170,9 @@ pub const Q6_MATMUL_SG_TENSOR_M32_KERNEL: &str = "q6_matmul_sg_tensor_m32";
 pub const Q6_MATMUL_SG_TENSOR_SK4_R8_KERNEL: &str = "q6_matmul_sg_tensor_sk4_r8";
 /// Apple10 Metal 4 `8 KiB` intra-TG Split-K (`SK = 8`) `Q6G64` matmul (`rows <= 8`, `256` threads).
 pub const Q6_MATMUL_SG_TENSOR_SK8_R8_KERNEL: &str = "q6_matmul_sg_tensor_sk8_r8";
+/// Apple10 Metal 4 fused `Q6G64` `gate + up + SwiGLU` -> raw FP16 (`rows <= 16`, `SK = 8`, `256` threads).
+pub const Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL: &str =
+    "q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16";
 /// Apple10 Metal 4 zero-SRAM `16 x 32 x 16` `execution_simdgroup` fused 5-way `Q6G64` matmul (`rows <= 32`).
 pub const Q6_MATMUL_SG_TENSOR_SPLIT5_M32_KERNEL: &str = "q6_matmul_sg_tensor_split5_m32";
 /// Apple10 Metal 4 `4 KiB` intra-TG Split-K (`SK = 4`) fused 5-way `Q6G64` matmul (`rows <= 8`, `8` TGs/core).
@@ -177,6 +180,8 @@ pub const Q6_MATMUL_SG_TENSOR_SPLIT5_SK4_R8_KERNEL: &str = "q6_matmul_sg_tensor_
 /// Apple10 Metal 4 zero-SRAM `16 x 32 x 16` `execution_simdgroup` `Q8G64` matmul (`rows <= 32`).
 pub const Q8_MATMUL_SG_TENSOR_M32_KERNEL: &str = "q8_matmul_sg_tensor_m32";
 pub const Q8_MATMUL_SG_TENSOR_SK4_M16_KERNEL: &str = "q8_matmul_sg_tensor_sk4_m16";
+pub const Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL: &str = "q8_matmul_sg_tensor_m16_sk8_part";
+pub const HC_UP_GATED_MIX_Q8_G64_M16_KERNEL: &str = "hc_up_gated_mix_q8_g64_m16";
 /// Fused single-threadgroup (`256` threads) top-k router + zero-atomic indirect GEMV planner (`num_tokens <= 16`).
 pub const MOE_ROUTE_TOPK_PLAN_INDIRECT_GEMV_F32_KERNEL: &str =
     "moe_route_topk_plan_indirect_gemv_f32";
@@ -228,6 +233,7 @@ pub const EXTRA_SMALL_M_KERNELS: &[&str] = &[
     super::relpos_attention_split::ATTN_RELPOS_INT8_SPLIT_REDUCE_HD128_KERNEL,
     super::relpos_attention_split::Q6_MATMUL_SG_TENSOR_SK4_M32_KERNEL,
     super::relpos_attention_split::Q6_MATMUL_SG_TENSOR_SK8_M16_KERNEL,
+    Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
     super::relpos_attention_split::Q6_MATMUL_SG_TENSOR_SK4_R32_KERNEL,
     super::relpos_attention_split::Q6_MATMUL_SG_TENSOR_SK8_R32_KERNEL,
     super::relpos_attention_split::Q6_MATMUL_SG_TENSOR_SPLIT5_SK4_M32_KERNEL,
@@ -7455,6 +7461,206 @@ pub fn encode_q8_matmul_tensor_f16_fast(
         );
     }
     super::encode_q8_matmul_tensor_f16(encoder, shape, x_half, packed, scales, biases, out)
+}
+
+/// Dispatch 2D Cross-TG (`8`-way) x Intra-TG (`4`-way) `Q8G64` TensorOps matmul
+/// (`q8_matmul_sg_tensor_m16_sk8_part`) writing `[8, rows, out_stride]` FP32 partials.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q8_matmul_sg_tensor_m16_sk8_part(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    out_features: usize,
+    in_features: usize,
+    out_stride: usize,
+    x_half: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    out_partials: &Buffer,
+) -> Result<(), GpuError> {
+    if rows == 0
+        || rows > 16
+        || out_features == 0
+        || in_features == 0
+        || !in_features.is_multiple_of(64)
+        || out_stride < out_features
+    {
+        return Err(GpuError::Encode(format!(
+            "q8_matmul_sg_tensor_m16_sk8_part invalid shape ({rows}, {out_features}, {in_features}, stride={out_stride})"
+        )));
+    }
+    check_buf_bytes(
+        x_half,
+        rows * in_features * size_of::<u16>(),
+        "q8_sk8_part.x_half",
+    )?;
+    check_buf_bytes(packed, out_features * in_features, "q8_sk8_part.packed")?;
+    let sb_bytes = out_features * (in_features / 64) * size_of::<u16>();
+    check_buf_bytes(scales, sb_bytes, "q8_sk8_part.scales")?;
+    check_buf_bytes(biases, sb_bytes, "q8_sk8_part.biases")?;
+    check_buf_bytes(
+        out_partials,
+        8 * rows * out_stride * size_of::<f32>(),
+        "q8_sk8_part.out",
+    )?;
+    encoder.bind(0, x_half);
+    encoder.bind(1, packed);
+    encoder.bind(2, scales);
+    encoder.bind(3, biases);
+    encoder.bind(4, out_partials);
+    encoder.set_u32x4(
+        5,
+        [
+            rows as u32,
+            out_features as u32,
+            in_features as u32,
+            out_stride as u32,
+        ],
+    );
+    encoder.dispatch_threadgroups(
+        Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
+        out_features.div_ceil(32),
+        8,
+        128,
+    )
+}
+
+/// Dispatch fused 4-stream `Q8G64` HC `input_mix_up` + `sigmoid`-gated stream reduction
+/// (`hc_up_gated_mix_q8_g64_m16`), writing FP32 `mixed_out` and optionally contiguous raw FP16
+/// `mixed_half` (`[rows, hidden_size]`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_hc_up_gated_mix_q8_g64_m16(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    hidden_size: usize,
+    lowrank: usize,
+    inv_num_streams: f32,
+    down_half: &Buffer,
+    packed: &Buffer,
+    scales: &Buffer,
+    biases: &Buffer,
+    normed: &Buffer,
+    mixed_out: &Buffer,
+    mixed_half: Option<&Buffer>,
+) -> Result<(), GpuError> {
+    if rows == 0
+        || hidden_size == 0
+        || !hidden_size.is_multiple_of(32)
+        || lowrank == 0
+        || !lowrank.is_multiple_of(64)
+        || !inv_num_streams.is_finite()
+    {
+        return Err(GpuError::Encode(format!(
+            "hc_up_gated_mix_q8_g64_m16 invalid shape ({rows}, {hidden_size}, {lowrank})"
+        )));
+    }
+    let total_out = 4 * hidden_size;
+    check_buf_bytes(
+        down_half,
+        rows * lowrank * size_of::<u16>(),
+        "hc_up_q8.down_half",
+    )?;
+    check_buf_bytes(packed, total_out * lowrank, "hc_up_q8.packed")?;
+    let sb_bytes = total_out * (lowrank / 64) * size_of::<u16>();
+    check_buf_bytes(scales, sb_bytes, "hc_up_q8.scales")?;
+    check_buf_bytes(biases, sb_bytes, "hc_up_q8.biases")?;
+    check_buf_bytes(
+        normed,
+        rows * total_out * size_of::<f32>(),
+        "hc_up_q8.normed",
+    )?;
+    check_buf_bytes(
+        mixed_out,
+        rows * hidden_size * size_of::<f32>(),
+        "hc_up_q8.mixed_out",
+    )?;
+    let flags = if let Some(mh) = mixed_half {
+        check_buf_bytes(
+            mh,
+            rows * hidden_size * size_of::<u16>(),
+            "hc_up_q8.mixed_half",
+        )?;
+        1u32
+    } else {
+        0u32
+    };
+    encoder.bind(0, down_half);
+    encoder.bind(1, packed);
+    encoder.bind(2, scales);
+    encoder.bind(3, biases);
+    encoder.bind(4, normed);
+    encoder.bind(5, mixed_out);
+    encoder.bind(6, mixed_half.unwrap_or(mixed_out));
+    encoder.set_u32x4(7, [rows as u32, hidden_size as u32, lowrank as u32, flags]);
+    encoder.set_f32(8, inv_num_streams);
+    encoder.dispatch_threadgroups(
+        HC_UP_GATED_MIX_Q8_G64_M16_KERNEL,
+        hidden_size / 32,
+        rows.div_ceil(16),
+        128,
+    )
+}
+
+/// Dispatch fused `Q6G64` `gate + up + SwiGLU` -> contiguous row-major raw FP16 (`half4`)
+/// (`q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16`, `rows in 1..=16`, `in_features % 64 == 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16(
+    encoder: &Encoder<'_>,
+    rows: usize,
+    out_features: usize,
+    in_features: usize,
+    x_half: &Buffer,
+    gate_packed: &Buffer,
+    gate_scales: &Buffer,
+    gate_biases: &Buffer,
+    up_packed: &Buffer,
+    up_scales: &Buffer,
+    up_biases: &Buffer,
+    out_half: &Buffer,
+) -> Result<(), GpuError> {
+    if rows == 0
+        || rows > 16
+        || out_features == 0
+        || in_features == 0
+        || !in_features.is_multiple_of(64)
+    {
+        return Err(GpuError::Encode(format!(
+            "q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16 invalid shape ({rows}, {out_features}, {in_features})"
+        )));
+    }
+    check_buf_bytes(
+        x_half,
+        rows * in_features * size_of::<u16>(),
+        "q6_gu_swiglu.x_half",
+    )?;
+    let w_bytes = out_features * (in_features / 4) * 3;
+    let sb_bytes = out_features * (in_features / 64) * size_of::<u16>();
+    check_buf_bytes(gate_packed, w_bytes, "q6_gu_swiglu.gate_packed")?;
+    check_buf_bytes(gate_scales, sb_bytes, "q6_gu_swiglu.gate_scales")?;
+    check_buf_bytes(gate_biases, sb_bytes, "q6_gu_swiglu.gate_biases")?;
+    check_buf_bytes(up_packed, w_bytes, "q6_gu_swiglu.up_packed")?;
+    check_buf_bytes(up_scales, sb_bytes, "q6_gu_swiglu.up_scales")?;
+    check_buf_bytes(up_biases, sb_bytes, "q6_gu_swiglu.up_biases")?;
+    check_buf_bytes(
+        out_half,
+        rows * out_features * size_of::<u16>(),
+        "q6_gu_swiglu.out_half",
+    )?;
+    encoder.bind(0, x_half);
+    encoder.bind(1, gate_packed);
+    encoder.bind(2, gate_scales);
+    encoder.bind(3, gate_biases);
+    encoder.bind(4, up_packed);
+    encoder.bind(5, up_scales);
+    encoder.bind(6, up_biases);
+    encoder.bind(7, out_half);
+    encoder.set_u32x4(8, [rows as u32, out_features as u32, in_features as u32, 0]);
+    encoder.dispatch_threadgroups(
+        Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
+        out_features.div_ceil(16),
+        1,
+        256,
+    )
 }
 
 /// Batched (`1..=4` gates) `RMSNorm` over `x[gates, rows, hidden_size]` -> `out[gates, rows, hidden_size]`.

@@ -4222,3 +4222,626 @@ fn block_indexer_topk_large_context_11bit_sram_and_tie_fallback_parity() {
         );
     }
 }
+
+#[test]
+fn q8_hc_splitk_and_q6_gate_up_swiglu_and_gdn_f32_batched8_parity_and_negative_controls() {
+    use metal::nn::encode_f32_to_f16;
+    use metal::nn::gated_hc::{
+        encode_gdn_deferred_prep_bf16_batched8, encode_gdn_deferred_prep_f32_batched8,
+        encode_gdn_norm_sigmoid_to_f16, encode_hc_inject_scale_add_rmsnorm_f16,
+        encode_hc_split_silu_inject_to_f16_splitk, gdn_deferred_slab_bytes, GdnDeferredLaneArg,
+    };
+    use metal::nn::moe::{
+        encode_hc_up_gated_mix_q8_g64_m16,
+        encode_q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16,
+        encode_q8_matmul_sg_tensor_m16_sk8_part, HC_UP_GATED_MIX_Q8_G64_M16_KERNEL,
+        Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
+        Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
+    };
+
+    let mut kernels = required_gated_hc_kernels();
+    for k in [
+        "f32_to_f16",
+        Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
+        HC_UP_GATED_MIX_Q8_G64_M16_KERNEL,
+        Q6_MATMUL_GATE_UP_SWIGLU_SG_TENSOR_SK8_M16_TO_F16_KERNEL,
+    ] {
+        if !kernels.contains(&k) {
+            kernels.push(k);
+        }
+    }
+    let device = Device::open(&kernels).expect("open Metal device");
+
+    let f16_to_f32 = |bits: u16| -> f32 {
+        let sign = ((bits >> 15) & 1) as u32;
+        let exp = ((bits >> 10) & 0x1F) as i32;
+        let mant = (bits & 0x3FF) as u32;
+        if exp == 0 {
+            let v = (mant as f32) * 2.0f32.powi(-24);
+            return if sign != 0 { -v } else { v };
+        }
+        if exp == 31 {
+            return if mant == 0 {
+                if sign != 0 {
+                    f32::NEG_INFINITY
+                } else {
+                    f32::INFINITY
+                }
+            } else {
+                f32::NAN
+            };
+        }
+        let f_exp = ((exp - 15 + 127) as u32) << 23;
+        let f_mant = mant << 13;
+        f32::from_bits((sign << 31) | f_exp | f_mant)
+    };
+    let read_f16_as_f32 = |buf: &Buffer, count: usize| -> Vec<f32> {
+        let raw = buf.read_range(0, count * 2).expect("read f16 buffer");
+        raw.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| f16_to_f32(u16::from_le_bytes(c)))
+            .collect()
+    };
+    let max_d = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+    let pack_q6 = |vals: &[u8]| -> Vec<u8> {
+        assert!(vals.len().is_multiple_of(4));
+        let mut out = Vec::with_capacity((vals.len() / 4) * 3);
+        for c in vals.as_chunks::<4>().0 {
+            let w: u32 = (c[0] as u32)
+                | ((c[1] as u32) << 6)
+                | ((c[2] as u32) << 12)
+                | ((c[3] as u32) << 18);
+            out.push((w & 0xFF) as u8);
+            out.push(((w >> 8) & 0xFF) as u8);
+            out.push(((w >> 16) & 0xFF) as u8);
+        }
+        out
+    };
+    let u16_bytes = |vals: &[u16]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 2);
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+
+    // 1. `gdn_norm_sigmoid_to_f16` vs `gdn_norm_sigmoid_f32` + `f32_to_f16` (and negative control).
+    {
+        let rows = 14usize;
+        let hv = 8usize;
+        let dv = 128usize;
+        let cols = hv * dv;
+        let delta = det_vec(rows * cols, 4101);
+        let z = det_vec(rows * cols, 4102);
+        let nw = det_vec(dv, 4103);
+        let delta_b = device.buffer_from_bytes(&f32_bytes(&delta)).unwrap();
+        let z_b = device.buffer_from_bytes(&f32_bytes(&z)).unwrap();
+        let nw_b = device.buffer_from_bytes(&f32_bytes(&nw)).unwrap();
+        let out_f32 = device.buffer(rows * cols * 4).unwrap();
+        let ref_f16 = device.buffer(rows * cols * 2).unwrap();
+        let got_f16 = device.buffer(rows * cols * 2).unwrap();
+
+        let enc_bad = device.encode().unwrap();
+        assert!(encode_gdn_norm_sigmoid_to_f16(
+            &enc_bad, rows, hv, 64, 1e-6, &delta_b, &z_b, None, &nw_b, &got_f16
+        )
+        .is_err());
+        drop(enc_bad);
+
+        let enc = device.encode().unwrap();
+        encode_gdn_norm_sigmoid_f32(
+            &enc, rows, hv, dv, 1e-6, &delta_b, &z_b, None, &nw_b, &out_f32,
+        )
+        .unwrap();
+        encode_f32_to_f16(&enc, &out_f32, &ref_f16, rows, cols).unwrap();
+        encode_gdn_norm_sigmoid_to_f16(
+            &enc, rows, hv, dv, 1e-6, &delta_b, &z_b, None, &nw_b, &got_f16,
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        let ref_vals = read_f16_as_f32(&ref_f16, rows * cols);
+        let got_vals = read_f16_as_f32(&got_f16, rows * cols);
+        // Reference: `gdn_norm_sigmoid_f32` + `f32_to_f16`; exact FP16 match (tol 1e-4).
+        assert!(
+            max_d(&ref_vals, &got_vals) <= 1e-4,
+            "gdn_norm_sigmoid_to_f16 mismatch: {}",
+            max_d(&ref_vals, &got_vals)
+        );
+    }
+
+    // 2. `gdn_deferred_prep_f32_batched8_f32` vs `gdn_deferred_prep_bf16_batched8_f32` (2 lanes,
+    //    mixed `cur_slot` and `pending_tokens`, plus negative control).
+    {
+        let conv_dim = 1024usize; // 2*2*128 + 512
+        let hk = 2usize;
+        let dk = 128usize;
+        let hv = 4usize;
+        let cap_rows = 16usize;
+        let rows0 = 7usize;
+        let rows1 = 6usize;
+        let total_rows = rows0 + rows1;
+        let z_cols = 512usize;
+        let qzba_stride = conv_dim + z_cols + 2 * hv;
+
+        // Quantize inputs to BF16 first so FP32 and BF16 paths see bit-identical operands.
+        let qkv_raw: Vec<f32> = det_vec(total_rows * conv_dim, 4201)
+            .into_iter()
+            .map(|v| bf16_to_f64(f32_to_bf16(v)) as f32)
+            .collect();
+        let a_raw: Vec<f32> = det_vec(total_rows * hv, 4202)
+            .into_iter()
+            .map(|v| bf16_to_f64(f32_to_bf16(v)) as f32)
+            .collect();
+        let b_raw: Vec<f32> = det_vec(total_rows * hv, 4203)
+            .into_iter()
+            .map(|v| bf16_to_f64(f32_to_bf16(v)) as f32)
+            .collect();
+        let mut qzba_bf16 = vec![0u16; total_rows * qzba_stride];
+        for r in 0..total_rows {
+            let base = r * qzba_stride;
+            for c in 0..conv_dim {
+                qzba_bf16[base + c] = f32_to_bf16(qkv_raw[r * conv_dim + c]);
+            }
+            for h in 0..hv {
+                qzba_bf16[base + conv_dim + z_cols + h] = f32_to_bf16(b_raw[r * hv + h]);
+                qzba_bf16[base + conv_dim + z_cols + hv + h] = f32_to_bf16(a_raw[r * hv + h]);
+            }
+        }
+        let cw_bf16: Vec<u16> = det_vec(conv_dim * 4, 4204)
+            .into_iter()
+            .map(f32_to_bf16)
+            .collect();
+        let a_log = det_vec(hv, 4205);
+        let dt_bias = det_vec(hv, 4206);
+        let slab_floats = gdn_deferred_slab_bytes(cap_rows, conv_dim, hv) / 4;
+        let init_cs0 = det_vec(3 * conv_dim, 4207);
+        let init_cs1 = det_vec(3 * conv_dim, 4208);
+        let init_slab0 = det_vec(slab_floats, 4209);
+        let init_slab1 = det_vec(slab_floats, 4210);
+
+        let qkv_b = device.buffer_from_bytes(&f32_bytes(&qkv_raw)).unwrap();
+        let a_b = device.buffer_from_bytes(&f32_bytes(&a_raw)).unwrap();
+        let b_b = device.buffer_from_bytes(&f32_bytes(&b_raw)).unwrap();
+        let qzba_b = device.buffer_from_bytes(&u16_bytes(&qzba_bf16)).unwrap();
+        let cw_b = device.buffer_from_bytes(&u16_bytes(&cw_bf16)).unwrap();
+        let alog_b = device.buffer_from_bytes(&f32_bytes(&a_log)).unwrap();
+        let dt_b = device.buffer_from_bytes(&f32_bytes(&dt_bias)).unwrap();
+        let dummy_rec = device.buffer(64).unwrap();
+
+        let cs0_ref = device.buffer_from_bytes(&f32_bytes(&init_cs0)).unwrap();
+        let cs1_ref = device.buffer_from_bytes(&f32_bytes(&init_cs1)).unwrap();
+        let slab0_ref = device.buffer_from_bytes(&f32_bytes(&init_slab0)).unwrap();
+        let slab1_ref = device.buffer_from_bytes(&f32_bytes(&init_slab1)).unwrap();
+
+        let cs0_got = device.buffer_from_bytes(&f32_bytes(&init_cs0)).unwrap();
+        let cs1_got = device.buffer_from_bytes(&f32_bytes(&init_cs1)).unwrap();
+        let slab0_got = device.buffer_from_bytes(&f32_bytes(&init_slab0)).unwrap();
+        let slab1_got = device.buffer_from_bytes(&f32_bytes(&init_slab1)).unwrap();
+
+        let lanes_ref = [
+            GdnDeferredLaneArg {
+                row_offset: 0,
+                tokens: rows0,
+                pending_tokens: 3,
+                cap_rows,
+                cur_slot: 0,
+                conv_state: &cs0_ref,
+                recurrent_state: &dummy_rec,
+                pending_slab: &slab0_ref,
+            },
+            GdnDeferredLaneArg {
+                row_offset: rows0,
+                tokens: rows1,
+                pending_tokens: 5,
+                cap_rows,
+                cur_slot: 1,
+                conv_state: &cs1_ref,
+                recurrent_state: &dummy_rec,
+                pending_slab: &slab1_ref,
+            },
+        ];
+        let lanes_got = [
+            GdnDeferredLaneArg {
+                conv_state: &cs0_got,
+                pending_slab: &slab0_got,
+                ..lanes_ref[0]
+            },
+            GdnDeferredLaneArg {
+                conv_state: &cs1_got,
+                pending_slab: &slab1_got,
+                ..lanes_ref[1]
+            },
+        ];
+
+        // Negative control: empty lane list must fail cleanly.
+        let enc_bad = device.encode().unwrap();
+        assert!(encode_gdn_deferred_prep_f32_batched8(
+            &enc_bad,
+            &[],
+            total_rows,
+            conv_dim,
+            hv,
+            hk,
+            dk,
+            &qkv_b,
+            &a_b,
+            &b_b,
+            &cw_b,
+            &alog_b,
+            &dt_b
+        )
+        .is_err());
+        drop(enc_bad);
+
+        let enc = device.encode().unwrap();
+        encode_gdn_deferred_prep_bf16_batched8(
+            &enc, &lanes_ref, total_rows, conv_dim, z_cols, hv, hk, dk, &qzba_b, &cw_b, &alog_b,
+            &dt_b,
+        )
+        .unwrap();
+        encode_gdn_deferred_prep_f32_batched8(
+            &enc, &lanes_got, total_rows, conv_dim, hv, hk, dk, &qkv_b, &a_b, &b_b, &cw_b, &alog_b,
+            &dt_b,
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        assert_eq!(
+            read_f32(&cs0_ref, 3 * conv_dim),
+            read_f32(&cs0_got, 3 * conv_dim)
+        );
+        assert_eq!(
+            read_f32(&cs1_ref, 3 * conv_dim),
+            read_f32(&cs1_got, 3 * conv_dim)
+        );
+        assert_eq!(
+            read_f32(&slab0_ref, slab_floats),
+            read_f32(&slab0_got, slab_floats)
+        );
+        assert_eq!(
+            read_f32(&slab1_ref, slab_floats),
+            read_f32(&slab1_got, slab_floats)
+        );
+    }
+
+    // 3. Apple10 TensorOps kernels: `q8_matmul_sg_tensor_m16_sk8_part` + `hc_inject_scale_add_rmsnorm_f16`
+    //    + `hc_split_silu_inject_to_f16` (`k_splits = 8`) + `hc_up_gated_mix_q8_g64_m16`
+    //    + `q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16` vs exact FP64 CPU reference.
+    if device.supports_q8_tensor_matmul() && device.supports_q6_tensor_matmul() {
+        // 3a. End-to-end Q8G64 HC Fast Path 2b (`hc_inject_scale_add_rmsnorm_f16` ->
+        //     `q8_matmul_sg_tensor_m16_sk8_part` -> `hc_split_silu_inject_to_f16` ->
+        //     `hc_up_gated_mix_q8_g64_m16` with `mixed_half`) vs exact FP64 reference.
+        let rows = 14usize;
+        let hc_count = 4usize;
+        let hidden = 256usize;
+        let hc_hidden = hc_count * hidden; // 1024
+        let lowrank = 256usize;
+        let down_out = lowrank + hc_count; // 260 (non-multiple of 32!)
+        let inv_scale = 0.25f32;
+        let eps = 1e-6f32;
+
+        let hyper = det_vec(rows * hc_hidden, 4301);
+        let branch = det_vec(rows * hidden, 4302);
+        let inj_in = det_vec(rows * hc_count, 4303);
+        let norm_w: Vec<f32> = det_vec(hc_hidden, 4304)
+            .into_iter()
+            .map(|v| 1.0 + 0.1 * v)
+            .collect();
+
+        // CPU FP64 Step 1: inject + rmsnorm
+        let mut cpu_normed = vec![0.0f32; rows * hc_hidden];
+        for r in 0..rows {
+            let mut h_row = vec![0.0f64; hc_hidden];
+            let mut sq = 0.0f64;
+            for s in 0..hc_count {
+                let w = inj_in[r * hc_count + s] as f64;
+                for d in 0..hidden {
+                    let idx = s * hidden + d;
+                    let v = hyper[r * hc_hidden + idx] as f64 + branch[r * hidden + d] as f64 * w;
+                    h_row[idx] = v;
+                    sq += v * v;
+                }
+            }
+            let inv_rms = 1.0 / (sq / (hc_hidden as f64) + eps as f64).sqrt();
+            for i in 0..hc_hidden {
+                cpu_normed[r * hc_hidden + i] = (h_row[i] * inv_rms * (norm_w[i] as f64)) as f32;
+            }
+        }
+
+        let q8_down: Vec<u8> = (0..down_out * hc_hidden)
+            .map(|i| ((i.wrapping_mul(37).wrapping_add(13)) % 256) as u8)
+            .collect();
+        let down_groups = hc_hidden / 64;
+        let down_scales: Vec<u16> = det_vec(down_out * down_groups, 4305)
+            .into_iter()
+            .map(|v| f32_to_bf16(0.004 * v.abs() + 1e-4))
+            .collect();
+        let down_biases: Vec<u16> = det_vec(down_out * down_groups, 4306)
+            .into_iter()
+            .map(|v| f32_to_bf16(0.02 * v))
+            .collect();
+
+        // CPU FP64 Step 2: Q8 down_and_inject + SiLU / 2*sigmoid
+        let mut cpu_down = vec![0.0f64; rows * lowrank];
+        let mut cpu_inj_out = vec![0.0f32; rows * hc_count];
+        for r in 0..rows {
+            for c in 0..down_out {
+                let mut acc = 0.0f64;
+                for g in 0..down_groups {
+                    let s = bf16_to_f64(down_scales[c * down_groups + g]);
+                    let b = bf16_to_f64(down_biases[c * down_groups + g]);
+                    for j in 0..64 {
+                        let k = g * 64 + j;
+                        acc += (cpu_normed[r * hc_hidden + k] as f64)
+                            * ((q8_down[c * hc_hidden + k] as f64) * s + b);
+                    }
+                }
+                let scaled = acc * (inv_scale as f64);
+                if c < lowrank {
+                    cpu_down[r * lowrank + c] = scaled / (1.0 + (-scaled).exp());
+                } else {
+                    cpu_inj_out[r * hc_count + (c - lowrank)] =
+                        (2.0 / (1.0 + (-scaled).exp())) as f32;
+                }
+            }
+        }
+
+        // CPU FP64 Step 3: Q8 input_mix_up + sigmoid gated mix
+        let q8_up: Vec<u8> = (0..hc_hidden * lowrank)
+            .map(|i| ((i.wrapping_mul(53).wrapping_add(7)) % 256) as u8)
+            .collect();
+        let up_groups = lowrank / 64;
+        let up_scales: Vec<u16> = det_vec(hc_hidden * up_groups, 4307)
+            .into_iter()
+            .map(|v| f32_to_bf16(0.004 * v.abs() + 1e-4))
+            .collect();
+        let up_biases: Vec<u16> = det_vec(hc_hidden * up_groups, 4308)
+            .into_iter()
+            .map(|v| f32_to_bf16(0.02 * v))
+            .collect();
+        let mut cpu_mixed = vec![0.0f32; rows * hidden];
+        for r in 0..rows {
+            for d in 0..hidden {
+                let mut acc = 0.0f64;
+                for s in 0..hc_count {
+                    let row_w = s * hidden + d;
+                    let mut u = 0.0f64;
+                    for g in 0..up_groups {
+                        let sc = bf16_to_f64(up_scales[row_w * up_groups + g]);
+                        let bi = bf16_to_f64(up_biases[row_w * up_groups + g]);
+                        for j in 0..64 {
+                            let k = g * 64 + j;
+                            u += cpu_down[r * lowrank + k]
+                                * ((q8_up[row_w * lowrank + k] as f64) * sc + bi);
+                        }
+                    }
+                    let gate = 1.0 / (1.0 + (-u).exp());
+                    acc += gate * (cpu_normed[r * hc_hidden + row_w] as f64);
+                }
+                cpu_mixed[r * hidden + d] = (acc * (1.0 / hc_count as f64)) as f32;
+            }
+        }
+
+        let hyper_b = device.buffer_from_bytes(&f32_bytes(&hyper)).unwrap();
+        let branch_b = device.buffer_from_bytes(&f32_bytes(&branch)).unwrap();
+        let inj_in_b = device.buffer_from_bytes(&f32_bytes(&inj_in)).unwrap();
+        let norm_w_b = device.buffer_from_bytes(&f32_bytes(&norm_w)).unwrap();
+        let hyper_out_b = device.buffer(rows * hc_hidden * 4).unwrap();
+        let normed_b = device.buffer(rows * hc_hidden * 4).unwrap();
+        let normed_f16_b = device.buffer(rows * hc_hidden * 2).unwrap();
+        let q8_down_b = device.buffer_from_bytes(&q8_down).unwrap();
+        let down_s_b = device.buffer_from_bytes(&u16_bytes(&down_scales)).unwrap();
+        let down_b_b = device.buffer_from_bytes(&u16_bytes(&down_biases)).unwrap();
+        let part_b = device.buffer(8 * rows * down_out * 4).unwrap();
+        let down_f16_b = device.buffer(rows * lowrank * 2).unwrap();
+        let inj_out_b = device.buffer(rows * hc_count * 4).unwrap();
+        let q8_up_b = device.buffer_from_bytes(&q8_up).unwrap();
+        let up_s_b = device.buffer_from_bytes(&u16_bytes(&up_scales)).unwrap();
+        let up_b_b = device.buffer_from_bytes(&u16_bytes(&up_biases)).unwrap();
+        let mixed_b = device.buffer(rows * hidden * 4).unwrap();
+        let mixed_f16_b = device.buffer(rows * hidden * 2).unwrap();
+
+        // Negative controls: bad shapes rejected cleanly.
+        let enc_bad = device.encode().unwrap();
+        assert!(encode_q8_matmul_sg_tensor_m16_sk8_part(
+            &enc_bad,
+            17,
+            down_out,
+            hc_hidden,
+            down_out,
+            &normed_f16_b,
+            &q8_down_b,
+            &down_s_b,
+            &down_b_b,
+            &part_b
+        )
+        .is_err());
+        assert!(encode_hc_up_gated_mix_q8_g64_m16(
+            &enc_bad,
+            rows,
+            30,
+            lowrank,
+            0.25,
+            &down_f16_b,
+            &q8_up_b,
+            &up_s_b,
+            &up_b_b,
+            &normed_b,
+            &mixed_b,
+            None
+        )
+        .is_err());
+        drop(enc_bad);
+
+        let enc = device.encode().unwrap();
+        encode_hc_inject_scale_add_rmsnorm_f16(
+            &enc,
+            HcInjectRmsNormShape::new(rows, hc_count, hidden, eps).unwrap(),
+            &hyper_b,
+            &branch_b,
+            &inj_in_b,
+            &norm_w_b,
+            &hyper_out_b,
+            &normed_b,
+            &normed_f16_b,
+        )
+        .unwrap();
+        encode_q8_matmul_sg_tensor_m16_sk8_part(
+            &enc,
+            rows,
+            down_out,
+            hc_hidden,
+            down_out,
+            &normed_f16_b,
+            &q8_down_b,
+            &down_s_b,
+            &down_b_b,
+            &part_b,
+        )
+        .unwrap();
+        encode_hc_split_silu_inject_to_f16_splitk(
+            &enc,
+            rows,
+            lowrank,
+            hc_count,
+            down_out,
+            8,
+            inv_scale,
+            &part_b,
+            &down_f16_b,
+            Some(&inj_out_b),
+        )
+        .unwrap();
+        encode_hc_up_gated_mix_q8_g64_m16(
+            &enc,
+            rows,
+            hidden,
+            lowrank,
+            1.0 / (hc_count as f32),
+            &down_f16_b,
+            &q8_up_b,
+            &up_s_b,
+            &up_b_b,
+            &normed_b,
+            &mixed_b,
+            Some(&mixed_f16_b),
+        )
+        .unwrap();
+        enc.finish().unwrap();
+
+        let got_inj = read_f32(&inj_out_b, rows * hc_count);
+        let got_mixed = read_f32(&mixed_b, rows * hidden);
+        let got_mixed_f16 = read_f16_as_f32(&mixed_f16_b, rows * hidden);
+        // Reference: exact FP64 CPU oracle; FP16 TensorOps tolerance <= 5e-3.
+        assert!(
+            max_d(&cpu_inj_out, &got_inj) < 5e-3,
+            "Q8 HC inject_out mismatch: {}",
+            max_d(&cpu_inj_out, &got_inj)
+        );
+        assert!(
+            max_d(&cpu_mixed, &got_mixed) < 5e-3,
+            "Q8 HC mixed_out mismatch: {}",
+            max_d(&cpu_mixed, &got_mixed)
+        );
+        assert!(
+            max_d(&got_mixed, &got_mixed_f16) < 2e-3,
+            "Q8 HC mixed_half vs mixed_out mismatch: {}",
+            max_d(&got_mixed, &got_mixed_f16)
+        );
+
+        // 3b. `q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16` vs exact FP64 reference.
+        for &(m, n, k) in &[
+            (1usize, 512usize, 1024usize),
+            (14, 130, 1024),
+            (16, 512, 2048),
+        ] {
+            let x = det_vec(m * k, 4401 + m as u64);
+            let x_b = device.buffer_from_bytes(&f32_bytes(&x)).unwrap();
+            let x_f16_b = device.buffer(m * k * 2).unwrap();
+            let groups = k / 64;
+            let q6_g: Vec<u8> = (0..n * k)
+                .map(|i| ((i.wrapping_mul(29).wrapping_add(5)) % 64) as u8)
+                .collect();
+            let q6_u: Vec<u8> = (0..n * k)
+                .map(|i| ((i.wrapping_mul(41).wrapping_add(11)) % 64) as u8)
+                .collect();
+            let gs: Vec<u16> = det_vec(n * groups, 4402 + n as u64)
+                .into_iter()
+                .map(|v| f32_to_bf16(0.008 * v.abs() + 1e-4))
+                .collect();
+            let gb: Vec<u16> = det_vec(n * groups, 4403 + n as u64)
+                .into_iter()
+                .map(|v| f32_to_bf16(0.02 * v))
+                .collect();
+            let us: Vec<u16> = det_vec(n * groups, 4404 + n as u64)
+                .into_iter()
+                .map(|v| f32_to_bf16(0.008 * v.abs() + 1e-4))
+                .collect();
+            let ub: Vec<u16> = det_vec(n * groups, 4405 + n as u64)
+                .into_iter()
+                .map(|v| f32_to_bf16(0.02 * v))
+                .collect();
+
+            let mut cpu_y = vec![0.0f32; m * n];
+            for r in 0..m {
+                for c in 0..n {
+                    let mut ag = 0.0f64;
+                    let mut au = 0.0f64;
+                    for g in 0..groups {
+                        let s_g = bf16_to_f64(gs[c * groups + g]);
+                        let b_g = bf16_to_f64(gb[c * groups + g]);
+                        let s_u = bf16_to_f64(us[c * groups + g]);
+                        let b_u = bf16_to_f64(ub[c * groups + g]);
+                        for j in 0..64 {
+                            let ki = g * 64 + j;
+                            let xv = x[r * k + ki] as f64;
+                            ag += xv * ((q6_g[c * k + ki] as f64) * s_g + b_g);
+                            au += xv * ((q6_u[c * k + ki] as f64) * s_u + b_u);
+                        }
+                    }
+                    cpu_y[r * n + c] = ((ag / (1.0 + (-ag).exp())) * au) as f32;
+                }
+            }
+
+            let gp_b = device.buffer_from_bytes(&pack_q6(&q6_g)).unwrap();
+            let gs_b = device.buffer_from_bytes(&u16_bytes(&gs)).unwrap();
+            let gb_b = device.buffer_from_bytes(&u16_bytes(&gb)).unwrap();
+            let up_b = device.buffer_from_bytes(&pack_q6(&q6_u)).unwrap();
+            let us_b = device.buffer_from_bytes(&u16_bytes(&us)).unwrap();
+            let ub_b = device.buffer_from_bytes(&u16_bytes(&ub)).unwrap();
+            let out_f16_b = device.buffer(m * n * 2).unwrap();
+
+            // Negative control: rows > 16 rejected.
+            let enc_bad = device.encode().unwrap();
+            assert!(encode_q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16(
+                &enc_bad, 17, n, k, &x_f16_b, &gp_b, &gs_b, &gb_b, &up_b, &us_b, &ub_b, &out_f16_b
+            )
+            .is_err());
+            drop(enc_bad);
+
+            let enc = device.encode().unwrap();
+            encode_f32_to_f16(&enc, &x_b, &x_f16_b, m, k).unwrap();
+            encode_q6_matmul_gate_up_swiglu_sg_tensor_sk8_m16_to_f16(
+                &enc, m, n, k, &x_f16_b, &gp_b, &gs_b, &gb_b, &up_b, &us_b, &ub_b, &out_f16_b,
+            )
+            .unwrap();
+            enc.finish().unwrap();
+
+            let got_y = read_f16_as_f32(&out_f16_b, m * n);
+            let scale_max = cpu_y.iter().fold(1.0f32, |acc, &v| acc.max(v.abs()));
+            let diff = max_d(&cpu_y, &got_y);
+            // Reference: exact FP64 CPU oracle; FP16 TensorOps + FP16 output tolerance <= 5e-3 scaled.
+            assert!(
+                diff / scale_max < 5e-3,
+                "q6_matmul_gate_up_swiglu ({m}x{n}x{k}) mismatch: diff={diff}, scale={scale_max}"
+            );
+        }
+    }
+}

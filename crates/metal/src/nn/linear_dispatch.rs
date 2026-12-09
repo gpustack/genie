@@ -19,6 +19,17 @@ use super::loop_ops::{
     encode_f32_matmul_row, MOE_PLAN_INDIRECT_GEMV_E512_KERNEL,
     MOE_PLAN_TENSOR_4B_SMALL_E512_KERNEL, MOE_SCAN_4B_E512_KERNEL, MOE_SCAN_E512_KERNEL,
 };
+use super::moe::{
+    encode_q6_matmul_tensor_f16_fast, encode_q8_matmul_tensor_f16_fast,
+    HC_UP_GATED_MIX_Q8_G64_M16_KERNEL, Q6_MATMUL_SG_TENSOR_M32_KERNEL,
+    Q6_MATMUL_SG_TENSOR_SK4_R8_KERNEL, Q6_MATMUL_SG_TENSOR_SK8_R8_KERNEL,
+    Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL, Q8_MATMUL_SG_TENSOR_M32_KERNEL,
+    Q8_MATMUL_SG_TENSOR_SK4_M16_KERNEL,
+};
+use super::relpos_attention_split::{
+    Q6_MATMUL_SG_TENSOR_SK4_M32_KERNEL, Q6_MATMUL_SG_TENSOR_SK4_R32_KERNEL,
+    Q6_MATMUL_SG_TENSOR_SK8_M16_KERNEL, Q6_MATMUL_SG_TENSOR_SK8_R32_KERNEL,
+};
 use super::relpos_prefill::{
     encode_q5_matmul_tensor, encode_q5_matmul_tensor_f16, MOE_GATHER_X_HALF_KERNEL,
     Q5_TENSOR_KERNEL, Q5_TENSOR_M64_KERNEL,
@@ -357,6 +368,13 @@ const K_Q6_TENSOR_M64: &[&str] = &[
     Q6_TENSOR_KERNEL,
     Q6_TENSOR_M64_KERNEL,
     super::Q6_TENSOR_M32_KERNEL,
+    Q6_MATMUL_SG_TENSOR_M32_KERNEL,
+    Q6_MATMUL_SG_TENSOR_SK4_R8_KERNEL,
+    Q6_MATMUL_SG_TENSOR_SK8_R8_KERNEL,
+    Q6_MATMUL_SG_TENSOR_SK4_M32_KERNEL,
+    Q6_MATMUL_SG_TENSOR_SK8_M16_KERNEL,
+    Q6_MATMUL_SG_TENSOR_SK4_R32_KERNEL,
+    Q6_MATMUL_SG_TENSOR_SK8_R32_KERNEL,
     super::Q6_TENSOR_SPLIT5_KERNEL,
     super::Q6_TENSOR_SPLIT5_M64_KERNEL,
     super::Q6_TENSOR_SPLIT5_M32_KERNEL,
@@ -369,6 +387,13 @@ const K_Q6_TENSOR: &[&str] = &[
     Q6_TENSOR_KERNEL,
     Q6_TENSOR_M64_KERNEL,
     super::Q6_TENSOR_M32_KERNEL,
+    Q6_MATMUL_SG_TENSOR_M32_KERNEL,
+    Q6_MATMUL_SG_TENSOR_SK4_R8_KERNEL,
+    Q6_MATMUL_SG_TENSOR_SK8_R8_KERNEL,
+    Q6_MATMUL_SG_TENSOR_SK4_M32_KERNEL,
+    Q6_MATMUL_SG_TENSOR_SK8_M16_KERNEL,
+    Q6_MATMUL_SG_TENSOR_SK4_R32_KERNEL,
+    Q6_MATMUL_SG_TENSOR_SK8_R32_KERNEL,
     super::Q6_TENSOR_SPLIT5_KERNEL,
     super::Q6_TENSOR_SPLIT5_M64_KERNEL,
     super::Q6_TENSOR_SPLIT5_M32_KERNEL,
@@ -384,12 +409,20 @@ const K_Q8_TENSOR_M64: &[&str] = &[
     Q8_TENSOR_KERNEL,
     Q8_TENSOR_M64_KERNEL,
     super::Q8_TENSOR_M32_KERNEL,
+    Q8_MATMUL_SG_TENSOR_M32_KERNEL,
+    Q8_MATMUL_SG_TENSOR_SK4_M16_KERNEL,
+    Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
+    HC_UP_GATED_MIX_Q8_G64_M16_KERNEL,
 ];
 const K_Q8_TENSOR: &[&str] = &[
     F32_TO_F16_KERNEL,
     Q8_TENSOR_KERNEL,
     Q8_TENSOR_M64_KERNEL,
     super::Q8_TENSOR_M32_KERNEL,
+    Q8_MATMUL_SG_TENSOR_M32_KERNEL,
+    Q8_MATMUL_SG_TENSOR_SK4_M16_KERNEL,
+    Q8_MATMUL_SG_TENSOR_M16_SK8_PART_KERNEL,
+    HC_UP_GATED_MIX_Q8_G64_M16_KERNEL,
 ];
 
 const K_BF16_ROW: &[&str] = &[BF16_KERNEL];
@@ -2997,6 +3030,16 @@ pub fn encode_linear(
                     Ok(LinearBackend::Q6Row)
                 }
                 LinearBackend::Q6Skinny => {
+                    if scratch.activation_ready && encoder.supports_q6_tensor_matmul() {
+                        let needed_half = rows * in_features * size_of::<u16>();
+                        if let Some(x_half) = activation_view(encoder, scratch, needed_half)? {
+                            let shape = TensorMatmulShape::new(rows, out_features, in_features)?;
+                            encode_q6_matmul_tensor_f16_fast(
+                                encoder, shape, &x_half, packed, scales, biases, out,
+                            )?;
+                            return Ok(LinearBackend::Q6Skinny);
+                        }
+                    }
                     if encoder.device().supports_q6_skinny() {
                         encode_q6_matmul_skinny(
                             encoder,
@@ -3018,11 +3061,22 @@ pub fn encode_linear(
                     }
                 }
                 LinearBackend::Q6TensorM64 | LinearBackend::Q6Tensor => {
-                    let needed_half = q4_tensor_padded_rows(rows) * in_features * size_of::<u16>();
+                    let needed_half = if scratch.activation_ready && rows <= 32 {
+                        rows * in_features * size_of::<u16>()
+                    } else {
+                        q4_tensor_padded_rows(rows) * in_features * size_of::<u16>()
+                    };
                     if encoder.supports_q6_tensor_matmul() {
                         if let Some(x_half) = activation_view(encoder, scratch, needed_half)? {
                             let shape = TensorMatmulShape::new(rows, out_features, in_features)?;
-                            if scratch.activation_ready {
+                            if rows <= 32 {
+                                if !scratch.activation_ready {
+                                    encode_f32_to_f16(encoder, input, &x_half, rows, in_features)?;
+                                }
+                                encode_q6_matmul_tensor_f16_fast(
+                                    encoder, shape, &x_half, packed, scales, biases, out,
+                                )?;
+                            } else if scratch.activation_ready {
                                 encode_q6_matmul_tensor_f16(
                                     encoder, shape, &x_half, packed, scales, biases, out,
                                 )?;
@@ -3074,6 +3128,27 @@ pub fn encode_linear(
                     Ok(LinearBackend::Q8Row)
                 }
                 LinearBackend::Q8Skinny => {
+                    if in_features >= 1024
+                        && encoder.supports_q8_tensor_matmul()
+                        && ((scratch.activation_ready && out_features >= 256)
+                            || (rows >= 4 && out_features >= 32768))
+                    {
+                        let needed_half = if scratch.activation_ready {
+                            rows.max(16) * in_features * size_of::<u16>()
+                        } else {
+                            q4_tensor_padded_rows(rows) * in_features * size_of::<u16>()
+                        };
+                        if let Some(x_half) = activation_view(encoder, scratch, needed_half)? {
+                            if !scratch.activation_ready {
+                                encode_f32_to_f16(encoder, input, &x_half, rows, in_features)?;
+                            }
+                            let shape = TensorMatmulShape::new(rows, out_features, in_features)?;
+                            encode_q8_matmul_tensor_f16_fast(
+                                encoder, shape, &x_half, packed, scales, biases, out,
+                            )?;
+                            return Ok(LinearBackend::Q8Skinny);
+                        }
+                    }
                     if encoder.device().supports_q8_skinny() {
                         encode_q8_matmul_skinny(
                             encoder,
@@ -3099,7 +3174,14 @@ pub fn encode_linear(
                     if encoder.supports_q8_tensor_matmul() {
                         if let Some(x_half) = activation_view(encoder, scratch, needed_half)? {
                             let shape = TensorMatmulShape::new(rows, out_features, in_features)?;
-                            if scratch.activation_ready {
+                            if rows <= 32 {
+                                if !scratch.activation_ready {
+                                    encode_f32_to_f16(encoder, input, &x_half, rows, in_features)?;
+                                }
+                                encode_q8_matmul_tensor_f16_fast(
+                                    encoder, shape, &x_half, packed, scales, biases, out,
+                                )?;
+                            } else if scratch.activation_ready {
                                 encode_q8_matmul_tensor_f16(
                                     encoder, shape, &x_half, packed, scales, biases, out,
                                 )?;
@@ -3940,6 +4022,8 @@ mod tests {
             || LOOP_OPS_KERNELS.contains(&name)
             || MOE_GROUPED_KERNEL_FUNCTIONS.contains(&name)
             || super::super::loop_ops::MOE_E512_KERNELS.contains(&name)
+            || super::super::relpos_attention_split::RELPOS_ATTENTION_SPLIT_TENSOR_KERNELS
+                .contains(&name)
             || FWHT32_KERNEL_FUNCTIONS.contains(&name)
     }
 

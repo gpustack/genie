@@ -145,19 +145,85 @@ const MAX_QWEN4_PREFIX_CACHE_BYTES: usize = 7 * 1024 * 1024 * 1024;
 /// Lower floor for UMA-derived hot budget (`2 GiB`) when SSD cold tier is off.
 const MIN_QWEN4_PREFIX_CACHE_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
-/// Default host-RAM hot cache ceiling (`4 GiB`) when SSD cold tier is active
-/// with `Int8` KV pages: holds two concurrent 128K `Int8` conversations
-/// (`2 * ~1.4 GiB`) plus `~1.2 GiB` working headroom for in-flight deltas hot
-/// in RAM without eviction cliffs while GPU weights reside in
-/// `StorageModePrivate`.
+/// Minimum host-RAM hot cache ceiling (`4 GiB`) when SSD cold tier is active
+/// with `Int8` KV pages; actual budget scales from exact checkpoint geometry
+/// (`(max_concurrency + 1) * qwen4_full_context_checkpoint_bytes(...)`) clamped
+/// by `uma_remaining / QWEN4_UMA_HOT_CACHE_DIVISOR` so concurrent long-context
+/// conversations stay hot in RAM without SSD reload thrashing.
 const QWEN4_COLD_TIER_INT8_HOT_CAP_BYTES: usize = 4 * 1024 * 1024 * 1024;
 
-/// Default host-RAM hot cache ceiling (`7 GiB`) when SSD cold tier is active
-/// with `Bf16`/`Fp32` KV pages: holds two concurrent 128K `Bf16` conversations
-/// (`2 * ~2.9 GiB`) plus `~1.2 GiB` working headroom for in-flight deltas hot
-/// in RAM without eviction cliffs while GPU weights reside in
-/// `StorageModePrivate`.
+/// Minimum host-RAM hot cache ceiling (`7 GiB`) when SSD cold tier is active
+/// with `Bf16`/`Fp32` KV pages.
 const QWEN4_COLD_TIER_BF16_HOT_CAP_BYTES: usize = 7 * 1024 * 1024 * 1024;
+
+/// Exact byte size of one full-context (`max_context` tokens) Qwen4 prefix
+/// checkpoint (`QSA` KV + `QSA` indexer raw/pooled keys + `GDN` cached state +
+/// optional DFlash2 drafter KV ring) used to size the cold-tier hot RAM budget
+/// from real tensor geometry rather than a fixed magic byte count.
+fn qwen4_full_context_checkpoint_bytes(
+    cfg: &Qwen4Config,
+    max_context: usize,
+    kv_format: metal::kv_pool::KvFormat,
+    cached_state_format: CachedStateFormat,
+    drafter_geo: Option<&dflash2::DrafterGeometry>,
+) -> usize {
+    let text = &cfg.text;
+    let qsa_layers = text
+        .layer_types
+        .iter()
+        .filter(|&&t| t == qwen4::Qwen4LayerType::QwenSparseAttention)
+        .count();
+    let gdn_layers = text.num_hidden_layers.saturating_sub(qsa_layers);
+    let kv_dim = text.num_key_value_heads.saturating_mul(text.head_dim);
+    let kv_row_bytes = match kv_format {
+        metal::kv_pool::KvFormat::Fp32 => kv_dim.saturating_mul(size_of::<f32>()),
+        metal::kv_pool::KvFormat::Bf16 => kv_dim.saturating_mul(size_of::<u16>()),
+        metal::kv_pool::KvFormat::Int8 => {
+            metal::nn::state_codec::state_codec_i8_b32_layer_bytes(kv_dim)
+        }
+    };
+    let qsa_kv_bytes = qsa_layers
+        .saturating_mul(2)
+        .saturating_mul(max_context)
+        .saturating_mul(kv_row_bytes);
+    let idx_raw_bytes = qsa_layers
+        .saturating_mul(max_context)
+        .saturating_mul(text.indexer_head_dim)
+        .saturating_mul(size_of::<f32>());
+    let compress = text.indexer_compress_ratio.max(1);
+    let idx_pooled_bytes = qsa_layers
+        .saturating_mul(max_context.div_ceil(compress))
+        .saturating_mul(text.indexer_head_dim)
+        .saturating_mul(size_of::<f32>());
+    let gdn_elems = text
+        .linear_num_value_heads
+        .saturating_mul(text.linear_key_head_dim)
+        .saturating_mul(text.linear_value_head_dim);
+    let gdn_layer_bytes = match cached_state_format {
+        CachedStateFormat::Int8 => {
+            metal::nn::state_codec::state_codec_i8_b32_layer_bytes(gdn_elems)
+        }
+        CachedStateFormat::Exact => gdn_elems.saturating_mul(size_of::<u16>()),
+    };
+    let gdn_bytes = gdn_layers.saturating_mul(gdn_layer_bytes);
+    let drafter_bytes = drafter_geo.map_or(0, |g| {
+        let rows = if g.sliding_window > 0 {
+            g.sliding_window.min(max_context)
+        } else {
+            max_context
+        };
+        let row_bytes = g.attention.kv_dim.saturating_mul(size_of::<u16>());
+        g.layers
+            .saturating_mul(2)
+            .saturating_mul(rows)
+            .saturating_mul(row_bytes)
+    });
+    qsa_kv_bytes
+        .saturating_add(idx_raw_bytes)
+        .saturating_add(idx_pooled_bytes)
+        .saturating_add(gdn_bytes)
+        .saturating_add(drafter_bytes)
+}
 
 /// Upper safety cap (`16 GiB`) for an explicitly configured host-RAM budget.
 const MAX_CONFIGURED_QWEN4_PREFIX_CACHE_BYTES: usize = 16 * 1024 * 1024 * 1024;
@@ -5341,14 +5407,28 @@ pub(crate) fn load_qwen4_resident(
         .as_ref()
         .is_some_and(|pcfg| pcfg.cold_dir.is_some());
     let uma_safe_cap = if cold_tier_active {
-        let cold_cap = match config.kv_format {
+        let min_cold_cap = match config.kv_format {
             metal::kv_pool::KvFormat::Int8 => QWEN4_COLD_TIER_INT8_HOT_CAP_BYTES,
             metal::kv_pool::KvFormat::Bf16 | metal::kv_pool::KvFormat::Fp32 => {
                 QWEN4_COLD_TIER_BF16_HOT_CAP_BYTES
             }
         };
+        let single_ckpt_bytes = qwen4_full_context_checkpoint_bytes(
+            &qwen4_cfg,
+            config.context,
+            config.kv_format,
+            options.cached_state_format,
+            speculator.as_ref().map(|s| s.drafter.geometry()).as_ref(),
+        );
+        // Size hot RAM to hold all `max_concurrency` active conversations plus one
+        // returning conversation without SSD eviction thrashing, bounded strictly by
+        // post-weight UMA headroom (`uma_remaining / 4`) and the global safety cap.
+        let geo_cap = single_ckpt_bytes
+            .saturating_mul(config.max_concurrency.max(1).saturating_add(1))
+            .max(min_cold_cap)
+            .min(MAX_CONFIGURED_QWEN4_PREFIX_CACHE_BYTES);
         (uma_remaining / QWEN4_UMA_HOT_CACHE_DIVISOR)
-            .min(cold_cap)
+            .min(geo_cap)
             .max(512 * 1024 * 1024)
     } else {
         (uma_remaining / QWEN4_UMA_HOT_CACHE_DIVISOR).clamp(
