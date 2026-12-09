@@ -46,8 +46,10 @@ use metal::nn::{
 use serde::{Deserialize, Serialize};
 
 mod gated_hc_suites;
+mod hc_bf16_suites;
 mod metal4_tree_suites;
 mod mla_moe_suites;
+mod planar_w8a8_suites;
 
 /// Every kernel verification suite supported by `genie-verify kernels`.
 pub const KERNEL_SUITES: &[&str] = &[
@@ -79,6 +81,8 @@ pub const KERNEL_SUITES: &[&str] = &[
     "relpos_split_t16",
     "draft_select_tree",
     "affine_g64_small_m_matrix",
+    "planar_q6_q8_w8a8",
+    "hc_bf16_pipeline",
 ];
 
 /// Full JSON report emitted by `genie-verify kernels`.
@@ -217,6 +221,8 @@ fn run_one_suite(name: &str, inject_perturbation: bool) -> SuiteResult {
         "affine_g64_small_m_matrix" => {
             gated_hc_suites::verify_affine_g64_small_m_matrix(inject_perturbation)
         }
+        "planar_q6_q8_w8a8" => planar_w8a8_suites::verify_planar_q6_q8_w8a8(inject_perturbation),
+        "hc_bf16_pipeline" => hc_bf16_suites::verify_hc_bf16_pipeline(inject_perturbation),
         other => Err(format!("unknown suite '{other}'")),
     };
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;

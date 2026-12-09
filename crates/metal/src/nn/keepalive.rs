@@ -19,19 +19,22 @@
 //! Tracked buffers are held via `Weak<TrackedBuffer>` so freed buffers are never
 //! pinned alive by the keep-alive registry.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use mtl::prelude::{ProtocolObject, Retained};
 use mtl::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandBufferExt, MTLCommandBufferStatus, MTLCommandEncoder,
-    MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineState, MTLDevice, MTLDeviceExt,
-    MTLLibrary, MTLLibraryExt, MTLResource, MTLResourceOptions, MTLResourceUsage, MTLSize,
+    MTLAllocation, MTLBuffer, MTLCommandBuffer, MTLCommandBufferExt, MTLCommandBufferStatus,
+    MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineState,
+    MTLDevice, MTLDeviceExt, MTLLibrary, MTLLibraryExt, MTLResidencySet, MTLResource,
+    MTLResourceOptions, MTLResourceUsage, MTLSize,
 };
 
 use super::GpuError;
+use crate::runtime::{new_residency_set_handle, supports_residency_sets, ResidencySetHandle};
 
 /// The minimal 1-thread Metal kernel dispatched by the residency keep-alive.
 pub const KEEPALIVE_KERNEL: &str = "gpu_keepalive_touch";
@@ -48,13 +51,29 @@ pub const KEEPALIVE_MIN_BUFFER_BYTES: usize = 1024 * 1024;
 /// Heartbeat period and minimum idle gap after a real command buffer commit.
 pub const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Refresh cadence for the opt-in unattached `MTLResidencySet` heartbeat.
+pub const DEFAULT_RESIDENCY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+
 /// Strong handle kept inside [`super::Buffer`] for allocations `>= 1 MiB`.
 ///
 /// The keep-alive registry stores only `Weak<TrackedBuffer>`. Dropping the last
 /// [`super::Buffer`] (and all its views) immediately releases this handle and
 /// its `MTLBuffer`, allowing the registry to prune the dead weak reference.
+/// When an opt-in unattached `MTLResidencySet` is active, dropping the last
+/// handle also removes the allocation from the residency set so freed buffers
+/// are never retained alive.
 pub(super) struct TrackedBuffer {
     buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    residency_slot: Arc<UnattachedResidencySlot>,
+    exclude_from_residency: AtomicBool,
+}
+
+impl Drop for TrackedBuffer {
+    fn drop(&mut self) {
+        if self.residency_slot.is_active() {
+            self.residency_slot.remove_buffer(&self.buffer);
+        }
+    }
 }
 
 /// Shared lock-free + synchronized state between [`super::Device`] and the
@@ -70,6 +89,9 @@ pub(super) struct KeepAliveShared {
     ticks: AtomicU64,
     /// Weak references to live tracked large buffers (`>= 1 MiB`).
     buffers: Mutex<Vec<Weak<TrackedBuffer>>>,
+    /// Optional opt-in unattached `MTLResidencySet` slot (always inactive for
+    /// non-opted-in models, costing only one relaxed atomic check).
+    residency_slot: Arc<UnattachedResidencySlot>,
     /// Stop flag paired with `wake` for instant thread teardown on `Drop`.
     stop: Mutex<bool>,
     wake: Condvar,
@@ -83,6 +105,7 @@ impl KeepAliveShared {
             in_flight: AtomicUsize::new(0),
             ticks: AtomicU64::new(0),
             buffers: Mutex::new(Vec::new()),
+            residency_slot: Arc::new(UnattachedResidencySlot::new()),
             stop: Mutex::new(false),
             wake: Condvar::new(),
         }
@@ -130,18 +153,37 @@ impl KeepAliveShared {
         buffer: &Retained<ProtocolObject<dyn MTLBuffer>>,
         bytes: usize,
     ) -> Option<Arc<TrackedBuffer>> {
+        self.register_buffer_with_residency(buffer, bytes, true)
+    }
+
+    /// Register a newly allocated buffer with explicit residency-set participation.
+    /// Demand-paged virtual arenas pass `include_in_residency = false` so they are
+    /// never eagerly added to an already-active `MTLResidencySet`.
+    pub(super) fn register_buffer_with_residency(
+        &self,
+        buffer: &Retained<ProtocolObject<dyn MTLBuffer>>,
+        bytes: usize,
+        include_in_residency: bool,
+    ) -> Option<Arc<TrackedBuffer>> {
         if bytes < KEEPALIVE_MIN_BUFFER_BYTES {
             return None;
         }
         let tracked = Arc::new(TrackedBuffer {
             buffer: buffer.clone(),
+            residency_slot: Arc::clone(&self.residency_slot),
+            exclude_from_residency: AtomicBool::new(!include_in_residency),
         });
-        let mut guard = self
-            .buffers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.retain(|weak| weak.strong_count() > 0);
-        guard.push(Arc::downgrade(&tracked));
+        {
+            let mut guard = self
+                .buffers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.retain(|weak| weak.strong_count() > 0);
+            guard.push(Arc::downgrade(&tracked));
+        }
+        if include_in_residency && self.residency_slot.is_active() {
+            self.residency_slot.add_buffers(&[&**buffer]);
+        }
         Some(tracked)
     }
 
@@ -227,10 +269,283 @@ pub(crate) fn should_tick(
     tracked_buffers > 0
 }
 
-/// Per-device keep-alive state and optional background heartbeat thread.
+/// Pure decision rule for whether the opt-in unattached `MTLResidencySet`
+/// heartbeat should refresh residency (`requestResidency`) on this tick.
+///
+/// Yields residency when macOS reports Warn (`2`) or Critical (`4`) VM pressure
+/// or when no allocations are currently committed to the set.
+pub(crate) fn should_refresh_residency(
+    vm_pressure_level: Option<u32>,
+    allocation_count: usize,
+) -> bool {
+    if vm_pressure_level.is_some_and(|level| level > 1) {
+        return false;
+    }
+    allocation_count > 0
+}
+
+struct ResidencySetTracker {
+    tracked_ptrs: HashSet<usize>,
+    resident: bool,
+    stop: bool,
+}
+
+struct UnattachedResidencyState {
+    set: Retained<ProtocolObject<dyn MTLResidencySet>>,
+    tracker: Mutex<ResidencySetTracker>,
+    wake: Condvar,
+    ticks: AtomicU64,
+}
+
+impl UnattachedResidencyState {
+    fn new(set: Retained<ProtocolObject<dyn MTLResidencySet>>) -> Self {
+        Self {
+            set,
+            tracker: Mutex::new(ResidencySetTracker {
+                tracked_ptrs: HashSet::new(),
+                resident: false,
+                stop: false,
+            }),
+            wake: Condvar::new(),
+            ticks: AtomicU64::new(0),
+        }
+    }
+
+    fn buffer_key(buffer: &ProtocolObject<dyn MTLBuffer>) -> usize {
+        (buffer as *const ProtocolObject<dyn MTLBuffer>).cast::<()>() as usize
+    }
+
+    fn add_buffers(&self, buffers: &[&ProtocolObject<dyn MTLBuffer>]) -> usize {
+        if buffers.is_empty() {
+            return 0;
+        }
+        let mut guard = self
+            .tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.stop {
+            return 0;
+        }
+        let mut added = 0usize;
+        for &buf in buffers {
+            let key = Self::buffer_key(buf);
+            if guard.tracked_ptrs.insert(key) {
+                let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(buf);
+                self.set.add_allocation(alloc);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.set.commit();
+            let count = guard.tracked_ptrs.len();
+            if !guard.resident && should_refresh_residency(crate::os::vm_pressure_level(), count) {
+                self.set.request_residency();
+                guard.resident = true;
+            }
+        }
+        added
+    }
+
+    fn remove_buffer(&self, buffer: &ProtocolObject<dyn MTLBuffer>) {
+        let mut guard = self
+            .tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = Self::buffer_key(buffer);
+        if guard.tracked_ptrs.remove(&key) {
+            let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(buffer);
+            self.set.remove_allocation(alloc);
+            self.set.commit();
+            if guard.tracked_ptrs.is_empty() && guard.resident {
+                self.set.end_residency();
+                guard.resident = false;
+            }
+        }
+    }
+
+    fn refresh_tick(&self) {
+        let pressure = crate::os::vm_pressure_level();
+        let mut guard = self
+            .tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.stop {
+            return;
+        }
+        let count = guard.tracked_ptrs.len();
+        if !should_refresh_residency(pressure, count) {
+            if guard.resident {
+                self.set.end_residency();
+                guard.resident = false;
+            }
+            return;
+        }
+        self.set.request_residency();
+        guard.resident = true;
+        self.ticks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn allocation_count(&self) -> usize {
+        let _guard = self
+            .tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.set.allocation_count()
+    }
+
+    fn allocated_size(&self) -> u64 {
+        let _guard = self
+            .tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.set.allocated_size()
+    }
+
+    #[cfg(test)]
+    fn tick_count(&self) -> u64 {
+        self.ticks.load(Ordering::Relaxed)
+    }
+
+    fn signal_stop(&self) {
+        let mut guard = self
+            .tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.stop = true;
+        self.wake.notify_all();
+    }
+
+    fn release_all_on_drop(&self) {
+        let mut guard = self
+            .tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.resident {
+            self.set.end_residency();
+            guard.resident = false;
+        }
+        if !guard.tracked_ptrs.is_empty() {
+            self.set.remove_all_allocations();
+            self.set.commit();
+            guard.tracked_ptrs.clear();
+        }
+    }
+}
+
+/// Lock-free gate + optional active unattached `MTLResidencySet` handle.
+///
+/// Remains completely dormant (`active == false`, `inner == None`) for all
+/// models that do not explicitly opt in via
+/// [`super::Device::start_unattached_residency_heartbeat`].
+struct UnattachedResidencySlot {
+    active: AtomicBool,
+    inner: Mutex<Option<Arc<UnattachedResidencyState>>>,
+}
+
+impl UnattachedResidencySlot {
+    fn new() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            inner: Mutex::new(None),
+        }
+    }
+
+    #[inline]
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    fn get(&self) -> Option<Arc<UnattachedResidencyState>> {
+        if !self.is_active() {
+            return None;
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn install(&self, state: Arc<UnattachedResidencyState>) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(state);
+        self.active.store(true, Ordering::Release);
+    }
+
+    fn clear(&self) -> Option<Arc<UnattachedResidencyState>> {
+        self.active.store(false, Ordering::Release);
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    fn add_buffers(&self, buffers: &[&ProtocolObject<dyn MTLBuffer>]) -> usize {
+        let Some(state) = self.get() else {
+            return 0;
+        };
+        state.add_buffers(buffers)
+    }
+
+    fn remove_buffer(&self, buffer: &ProtocolObject<dyn MTLBuffer>) {
+        let Some(state) = self.get() else {
+            return;
+        };
+        state.remove_buffer(buffer);
+    }
+}
+
+struct UnattachedResidencyController {
+    state: Arc<UnattachedResidencyState>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl UnattachedResidencyController {
+    fn shutdown(&mut self) {
+        self.state.signal_stop();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        self.state.release_all_on_drop();
+    }
+}
+
+impl Drop for UnattachedResidencyController {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn residency_heartbeat_loop(state: Arc<UnattachedResidencyState>, interval: Duration) {
+    let mut guard = state
+        .tracker
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    while !guard.stop {
+        let (next_guard, _) = state
+            .wake
+            .wait_timeout(guard, interval)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard = next_guard;
+        if guard.stop {
+            break;
+        }
+        drop(guard);
+        state.refresh_tick();
+        guard = state
+            .tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+}
+
+/// Per-device keep-alive state and optional background heartbeat threads.
 pub(super) struct KeepAliveController {
     shared: Arc<KeepAliveShared>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    unattached_residency: Mutex<Option<UnattachedResidencyController>>,
 }
 
 impl KeepAliveController {
@@ -238,11 +553,63 @@ impl KeepAliveController {
         Self {
             shared: Arc::new(KeepAliveShared::new()),
             thread: Mutex::new(None),
+            unattached_residency: Mutex::new(None),
         }
     }
 
     pub(super) fn shared(&self) -> &Arc<KeepAliveShared> {
         &self.shared
+    }
+
+    fn start_unattached_residency_with_interval(
+        &self,
+        metal: &ProtocolObject<dyn MTLDevice>,
+        interval: Duration,
+    ) -> Result<bool, GpuError> {
+        let mut slot = self
+            .unattached_residency
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.is_some() {
+            return Ok(true);
+        }
+        let set = match new_residency_set_handle(metal)
+            .map_err(|err| GpuError::Encode(format!("failed to create MTLResidencySet: {err}")))?
+        {
+            ResidencySetHandle::Active(set) => set,
+            ResidencySetHandle::NoOp => return Ok(false),
+        };
+
+        let state = Arc::new(UnattachedResidencyState::new(set));
+        // Snapshot and commit all currently live large tracked buffers (`>= 1 MiB`)
+        // that are not demand-paged virtual arenas so uploaded weights stay resident.
+        let live = self.shared.snapshot_live_buffers();
+        if !live.is_empty() {
+            let refs: Vec<&ProtocolObject<dyn MTLBuffer>> = live
+                .iter()
+                .filter(|entry| !entry.exclude_from_residency.load(Ordering::Acquire))
+                .map(|entry| &*entry.buffer)
+                .collect();
+            state.add_buffers(&refs);
+        }
+
+        let thread_state = Arc::clone(&state);
+        let handle = thread::Builder::new()
+            .name("genie-residency-heartbeat".to_string())
+            .spawn(move || residency_heartbeat_loop(thread_state, interval))
+            .map_err(|error| {
+                state.release_all_on_drop();
+                GpuError::Encode(format!(
+                    "cannot spawn residency set heartbeat thread: {error}"
+                ))
+            })?;
+
+        self.shared.residency_slot.install(Arc::clone(&state));
+        *slot = Some(UnattachedResidencyController {
+            state,
+            thread: Some(handle),
+        });
+        Ok(true)
     }
 
     /// Start the background keep-alive thread if not already running.
@@ -311,6 +678,15 @@ impl KeepAliveController {
 
 impl Drop for KeepAliveController {
     fn drop(&mut self) {
+        let _ = self.shared.residency_slot.clear();
+        if let Some(mut residency) = self
+            .unattached_residency
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            residency.shutdown();
+        }
         {
             let mut stop = self
                 .shared
@@ -328,6 +704,87 @@ impl Drop for KeepAliveController {
         if let Some(handle) = handle {
             let _ = handle.join();
         }
+    }
+}
+
+impl super::Device {
+    /// Whether this macOS host and Metal device support `MTLResidencySet`
+    /// (macOS 15.0+ / Metal 3.2+).
+    pub fn supports_residency_sets(&self) -> bool {
+        supports_residency_sets(&self.metal)
+    }
+
+    /// Start an opt-in unattached `MTLResidencySet` 10-second heartbeat for
+    /// this device without attaching the set to the command queue or changing
+    /// default [`KeepAliveController`] behavior for other models.
+    ///
+    /// Returns `Ok(true)` when the unattached residency set is active and
+    /// `Ok(false)` on older macOS hosts where `MTLResidencySet` is unavailable.
+    /// Idempotent when called more than once.
+    pub fn start_unattached_residency_heartbeat(&self) -> Result<bool, GpuError> {
+        self.keepalive.start_unattached_residency_with_interval(
+            &self.metal,
+            DEFAULT_RESIDENCY_HEARTBEAT_INTERVAL,
+        )
+    }
+
+    /// Whether the opt-in unattached `MTLResidencySet` heartbeat is active.
+    pub fn is_unattached_residency_active(&self) -> bool {
+        self.keepalive.shared().residency_slot.is_active()
+    }
+
+    /// Exclude a demand-paged virtual arena buffer from the unattached
+    /// `MTLResidencySet` so untouched anonymous pages are never eagerly wired.
+    pub(crate) fn exclude_residency_buffer(&self, buffer: &super::Buffer) {
+        if let Some(tracked) = &buffer._keepalive {
+            tracked
+                .exclude_from_residency
+                .store(true, Ordering::Release);
+        }
+        if self.keepalive.shared().residency_slot.is_active() {
+            self.keepalive
+                .shared()
+                .residency_slot
+                .remove_buffer(&buffer.inner);
+        }
+    }
+
+    /// Number of allocations currently committed to the opt-in unattached
+    /// `MTLResidencySet` (`0` when inactive).
+    pub fn unattached_residency_allocation_count(&self) -> usize {
+        self.keepalive
+            .shared()
+            .residency_slot
+            .get()
+            .map_or(0, |state| state.allocation_count())
+    }
+
+    /// Total committed footprint reported by the opt-in unattached
+    /// `MTLResidencySet` (`0` when inactive).
+    pub fn unattached_residency_allocated_bytes(&self) -> u64 {
+        self.keepalive
+            .shared()
+            .residency_slot
+            .get()
+            .map_or(0, |state| state.allocated_size())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_unattached_residency_heartbeat_with_interval(
+        &self,
+        interval: Duration,
+    ) -> Result<bool, GpuError> {
+        self.keepalive
+            .start_unattached_residency_with_interval(&self.metal, interval)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unattached_residency_tick_count(&self) -> u64 {
+        self.keepalive
+            .shared()
+            .residency_slot
+            .get()
+            .map_or(0, |state| state.tick_count())
     }
 }
 
@@ -597,6 +1054,108 @@ mod tests {
         assert!(
             drop_start.elapsed() < Duration::from_secs(1),
             "keep-alive thread must wake and join promptly on Device::drop"
+        );
+    }
+
+    #[test]
+    fn should_refresh_residency_gates_pressure_and_empty_sets() {
+        assert!(!should_refresh_residency(Some(1), 0));
+        assert!(!should_refresh_residency(None, 0));
+        assert!(!should_refresh_residency(Some(2), 4));
+        assert!(!should_refresh_residency(Some(4), 16));
+        assert!(should_refresh_residency(Some(1), 1));
+        assert!(should_refresh_residency(None, 8));
+        assert_eq!(
+            DEFAULT_RESIDENCY_HEARTBEAT_INTERVAL,
+            Duration::from_secs(10)
+        );
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn unattached_residency_set_lifecycle_commit_heartbeat_prune_and_drop() {
+        let device = Device::open(&[]).expect("Metal device");
+        assert!(
+            !device.is_unattached_residency_active(),
+            "unattached residency set must remain opt-in and dormant by default"
+        );
+        assert_eq!(device.unattached_residency_allocation_count(), 0);
+
+        // Pre-existing >= 1 MiB buffer (e.g. model weights loaded before opt-in).
+        let weight_buf = device
+            .buffer(KEEPALIVE_MIN_BUFFER_BYTES * 2)
+            .expect("2 MiB weight buffer");
+        // Small (< 1 MiB) buffer committed explicitly later.
+        let small_meta = device.buffer(64 * 1024).expect("64 KiB buffer");
+
+        let started = device
+            .start_unattached_residency_heartbeat_with_interval(Duration::from_millis(50))
+            .expect("start unattached residency heartbeat");
+        if !device.supports_residency_sets() {
+            assert!(!started);
+            assert!(!device.is_unattached_residency_active());
+            return;
+        }
+        assert!(started);
+        assert!(device.is_unattached_residency_active());
+
+        // Starting twice must be idempotent.
+        assert!(device
+            .start_unattached_residency_heartbeat_with_interval(Duration::from_millis(50))
+            .expect("idempotent second start"));
+
+        // Pre-existing large buffer must be committed immediately on start.
+        assert_eq!(device.unattached_residency_allocation_count(), 1);
+        assert!(
+            device.unattached_residency_allocated_bytes()
+                >= (KEEPALIVE_MIN_BUFFER_BYTES * 2) as u64
+        );
+
+        // Newly allocated >= 1 MiB buffer must join automatically while active;
+        // small (< 1 MiB) buffers stay untracked and never leak into the set.
+        let kv_buf = device
+            .buffer(KEEPALIVE_MIN_BUFFER_BYTES)
+            .expect("1 MiB KV buffer");
+        assert_eq!(device.unattached_residency_allocation_count(), 2);
+
+        // Wait up to 1.5 s for at least one heartbeat tick under normal VM pressure.
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while device.unattached_residency_tick_count() == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        if crate::os::vm_pressure_level().is_none_or(|level| level <= 1) {
+            assert!(
+                device.unattached_residency_tick_count() >= 1,
+                "expected at least one unattached residency heartbeat tick"
+            );
+        }
+
+        // Dropping a tracked large buffer must remove it from the residency set
+        // so freed allocations are never pinned alive.
+        let kv_view = kv_buf.byte_slice(0, 4096).expect("view of kv_buf");
+        drop(kv_buf);
+        assert_eq!(
+            device.unattached_residency_allocation_count(),
+            2,
+            "live view must keep allocation in residency set"
+        );
+        drop(kv_view);
+        assert_eq!(
+            device.unattached_residency_allocation_count(),
+            1,
+            "dropping last handle must remove allocation from residency set"
+        );
+
+        drop(weight_buf);
+        assert_eq!(device.unattached_residency_allocation_count(), 0);
+        drop(small_meta);
+
+        // Dropping device must stop and join the residency heartbeat thread promptly.
+        let drop_start = Instant::now();
+        drop(device);
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(1),
+            "unattached residency heartbeat thread must stop promptly on Device::drop"
         );
     }
 }

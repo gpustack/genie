@@ -15360,3 +15360,1704 @@ kernel void dflash_draft_attention_split_reduce_hd128(
     const float val = (denom > 0.0f && isfinite(denom)) ? (acc / denom) : 0.0f;
     out[(ulong(row) * ulong(qheads) + ulong(h)) * 128ul + ulong(tid)] = val;
 }
+
+// ===========================================================================
+// Planar 64-Col Q6G64 / Q8G64 Repacking, Coalesced Planar TensorOps Matmul,
+// W8A8 (`int8 x int8 -> int32`) Q8G64 Prefill, and Multi-Segment Sibling Fusion
+// ===========================================================================
+
+/// Dynamic per-row per-64-group FP16 -> INT8 quantizer (`codes` + `float2(s_x, sum_x)`).
+kernel void f16_to_i8_g64(device const half* x [[buffer(0)]],       // [rows, cols] half
+                          device char* codes [[buffer(1)]],         // [rows, cols]
+                          device float2* scales [[buffer(2)]],      // [cols / 64, storage_rows]
+                          constant uint3& dims [[buffer(3)]],       // (rows, cols, storage_rows)
+                          uint2 tgpig [[threadgroup_position_in_grid]],
+                          uint lane [[thread_index_in_threadgroup]]) {
+    const uint rows = dims.x;
+    const uint cols = dims.y;
+    const uint storage_rows = dims.z;
+    const uint g = tgpig.x * W4A8_QUANT_GROUPS_PER_TG + (lane >> 4u);
+    const ushort sub = ushort(lane & 15u);
+    if (g >= (cols >> 6u)) {
+        return;
+    }
+    const uint r0 = tgpig.y * W4A8_QUANT_ROWS_PER_TG;
+    const ulong col_off = ulong(g * 64u + uint(sub) * 4u);
+    #pragma unroll
+    for (uint r = 0u; r < W4A8_QUANT_ROWS_PER_TG; ++r) {
+        const uint row = r0 + r;
+        if (row >= rows) {
+            break;
+        }
+        const half4 xh = *reinterpret_cast<device const half4*>(x + ulong(row) * ulong(cols) + col_off);
+        nn_w4a8_quantize_group64(float4(xh), row, cols, storage_rows, g, sub, codes, scales);
+    }
+}
+
+inline uint4 nn_planar_q6_expand_lane(uint2 lo2, uint hi1) {
+    return uint4(
+        ( lo2.x        & 0x0f0f0f0fu) | ((hi1 << 4u) & 0x30303030u),
+        ((lo2.x >> 4u) & 0x0f0f0f0fu) | ((hi1 << 2u) & 0x30303030u),
+        ( lo2.y        & 0x0f0f0f0fu) | ( hi1        & 0x30303030u),
+        ((lo2.y >> 4u) & 0x0f0f0f0fu) | ((hi1 >> 2u) & 0x30303030u));
+}
+
+/// Repack row-major affine `Q6G64` (or `Q6G128` when `dims.z == 128`) weights + BF16
+/// `(scales, biases)` into 64-column (`2 x 32`-col sub-tile) warp-linear MXU planar layout:
+/// - `dst_plane_lo`: `[n_tiles64 * 2 (sub_tile), k_groups, 2 (hk), 2 (t), 32 (lane)]` of `uint2` (16 4-bit nibbles)
+/// - `dst_plane_hi`: `[n_tiles64 * 2 (sub_tile), k_groups, 2 (hk), 2 (t), 32 (lane)]` of `uint`  (16 2-bit crumbs)
+/// - `dst_meta`:     `[n_tiles64 * 2 (sub_tile), k_groups, 32 (col_in_sub)]` of `uint` (`scale_bf16 | (bias_bf16 << 16)`)
+/// Grid: `(k_groups, n_tiles64 * 2, 1)`, threadgroup: `(128, 1, 1)`.
+kernel void q6_repack_planar_g64(device const uint* src_packed [[buffer(0)]],
+                                 device const ushort* src_scales [[buffer(1)]],
+                                 device const ushort* src_biases [[buffer(2)]],
+                                 device uint2* dst_plane_lo [[buffer(3)]],
+                                 device uint* dst_plane_hi [[buffer(4)]],
+                                 device uint* dst_meta [[buffer(5)]],
+                                 constant uint4& dims [[buffer(6)]], // (out_features, in_features, src_group_size, 0)
+                                 uint2 tgpig [[threadgroup_position_in_grid]],
+                                 ushort sg [[simdgroup_index_in_threadgroup]],
+                                 ushort lane [[thread_index_in_simdgroup]]) {
+    const uint out_features = dims.x;
+    const uint in_features = dims.y;
+    const uint src_group_size = (dims.z == 128u) ? 128u : 64u;
+    const uint k_groups = in_features >> 6u;
+    const uint sub_tiles = ((out_features + 63u) >> 6u) * 2u;
+    const uint g = tgpig.x;
+    const uint sub_tile = tgpig.y;
+    if (g >= k_groups || sub_tile >= sub_tiles || sg >= 4u) {
+        return;
+    }
+
+    const uint hk = uint(sg >> 1u);
+    const uint t = uint(sg & 1u);
+    const short2 coord = nn_w4a8_coord(lane);
+    const uint cx = uint(coord.x >> 2);
+    const uint cy = uint(coord.y);
+    const uint sub8 = hk * 4u + t * 2u + (cx >> 1u);
+    const uint w_off = (sub8 >> 1u) * 3u + (sub8 & 1u);
+    const bool odd_sub8 = (sub8 & 1u) != 0u;
+    const uint odd_sh = ((cx & 1u) != 0u) ? 6u : 0u;
+    const uint words_per_row = k_groups * 12u;
+
+    uint u_arr[4];
+    #pragma unroll
+    for (uint q = 0u; q < 4u; ++q) {
+        uint u4 = 0u;
+        const uint col = sub_tile * 32u + cy + 8u * q;
+        if (col < out_features) {
+            device const uint* rp =
+                src_packed + ulong(col) * ulong(words_per_row) + ulong(g * 12u + w_off);
+            const uint r0 = rp[0];
+            const uint r1 = rp[1];
+            const uint v0 = (odd_sub8 ? ((r0 >> 16u) | (r1 << 16u)) : r0) >> odd_sh;
+            const uint v1 = (odd_sub8 ? (r1 >> 8u) : ((r0 >> 24u) | (r1 << 8u))) >> odd_sh;
+            const uint c0 = v0 & 0x3fu;
+            const uint c1 = (v0 >> 12u) & 0x3fu;
+            const uint c2 = v1 & 0x3fu;
+            const uint c3 = (v1 >> 12u) & 0x3fu;
+            u4 = c0 | (c1 << 8u) | (c2 << 16u) | (c3 << 24u);
+        }
+        u_arr[q] = u4;
+    }
+
+    const ulong plane_idx =
+        (((ulong(sub_tile) * ulong(k_groups) + ulong(g)) * 2ul + ulong(hk)) * 2ul + ulong(t)) * 32ul
+        + ulong(lane);
+    dst_plane_lo[plane_idx] = uint2(
+        (u_arr[0] & 0x0f0f0f0fu) | ((u_arr[1] & 0x0f0f0f0fu) << 4u),
+        (u_arr[2] & 0x0f0f0f0fu) | ((u_arr[3] & 0x0f0f0f0fu) << 4u));
+    dst_plane_hi[plane_idx] =
+          ((u_arr[0] & 0x30303030u) >> 4u)
+        | ((u_arr[1] & 0x30303030u) >> 2u)
+        |  (u_arr[2] & 0x30303030u)
+        | ((u_arr[3] & 0x30303030u) << 2u);
+
+    if (sg == 0u) {
+        const uint col = sub_tile * 32u + uint(lane);
+        uint sb = 0u;
+        if (col < out_features) {
+            const uint src_g_shift = (src_group_size == 128u) ? 1u : 0u;
+            const uint src_groups = k_groups >> src_g_shift;
+            const ulong sb_idx = ulong(col) * ulong(src_groups) + ulong(g >> src_g_shift);
+            sb = uint(src_scales[sb_idx]) | (uint(src_biases[sb_idx]) << 16u);
+        }
+        dst_meta[(ulong(sub_tile) * ulong(k_groups) + ulong(g)) * 32ul + ulong(lane)] = sb;
+    }
+}
+
+/// Repack row-major affine `Q8G64` (or `Q8G128` when `dims.z == 128`) weights + BF16
+/// `(scales, biases)` into 64-column (`2 x 32`-col sub-tile) centered-INT8 MXU planar layout:
+/// - `dst_plane`: `[n_tiles64, 2 (sub_n), k_groups, 2 (hk), 2 (t), 32 (lane)]` of `uint4` (`q ^ 0x80`)
+/// - `dst_meta`:  `[n_tiles64, 2 (sub_n), k_groups, 32 (col_in_sub)]` of `uint` (`scale_bf16 | (bias_bf16 << 16)`)
+/// Grid: `(k_groups, n_tiles64 * 2, 1)`, threadgroup: `(128, 1, 1)`.
+kernel void q8_repack_planar_g64(device const uint* src_packed [[buffer(0)]],
+                                 device const ushort* src_scales [[buffer(1)]],
+                                 device const ushort* src_biases [[buffer(2)]],
+                                 device uint4* dst_plane [[buffer(3)]],
+                                 device uint* dst_meta [[buffer(4)]],
+                                 constant uint4& dims [[buffer(5)]], // (out_features, in_features, src_group_size, 0)
+                                 uint2 tgpig [[threadgroup_position_in_grid]],
+                                 ushort sg [[simdgroup_index_in_threadgroup]],
+                                 ushort lane [[thread_index_in_simdgroup]]) {
+    const uint out_features = dims.x;
+    const uint in_features = dims.y;
+    const uint src_group_size = (dims.z == 128u) ? 128u : 64u;
+    const uint k_groups = in_features >> 6u;
+    const uint sub_tiles = ((out_features + 63u) >> 6u) * 2u;
+    const uint g = tgpig.x;
+    const uint sub_tile = tgpig.y;
+    if (g >= k_groups || sub_tile >= sub_tiles || sg >= 4u) {
+        return;
+    }
+
+    const uint hk = uint(sg >> 1u);
+    const uint t = uint(sg & 1u);
+    const short2 coord = nn_w4a8_coord(lane);
+    const uint cx = uint(coord.x >> 2);
+    const uint cy = uint(coord.y);
+    const uint words_per_row = k_groups * 16u;
+    const uint word_in_group = hk * 8u + t * 4u + (cx >> 1u) * 2u;
+    const bool odd = (cx & 1u) != 0u;
+
+    uint4 packed_out = uint4(0u);
+    #pragma unroll
+    for (uint q = 0u; q < 4u; ++q) {
+        const uint col = sub_tile * 32u + cy + 8u * q;
+        if (col < out_features) {
+            device const uint* rp =
+                src_packed + ulong(col) * ulong(words_per_row) + ulong(g * 16u + word_in_group);
+            const uchar4 u0 = as_type<uchar4>(rp[0] ^ 0x80808080u);
+            const uchar4 u1 = as_type<uchar4>(rp[1] ^ 0x80808080u);
+            const uchar4 picked = odd
+                ? uchar4(u0.y, u0.w, u1.y, u1.w)
+                : uchar4(u0.x, u0.z, u1.x, u1.z);
+            packed_out[q] = as_type<uint>(picked);
+        }
+    }
+
+    const ulong plane_idx =
+        (((ulong(sub_tile) * ulong(k_groups) + ulong(g)) * 2ul + ulong(hk)) * 2ul + ulong(t)) * 32ul
+        + ulong(lane);
+    dst_plane[plane_idx] = packed_out;
+
+    if (sg == 0u) {
+        const uint col = sub_tile * 32u + uint(lane);
+        uint sb = 0u;
+        if (col < out_features) {
+            const uint src_g_shift = (src_group_size == 128u) ? 1u : 0u;
+            const uint src_groups = k_groups >> src_g_shift;
+            const ulong sb_idx = ulong(col) * ulong(src_groups) + ulong(g >> src_g_shift);
+            sb = uint(src_scales[sb_idx]) | (uint(src_biases[sb_idx]) << 16u);
+        }
+        dst_meta[(ulong(sub_tile) * ulong(k_groups) + ulong(g)) * 32ul + ulong(lane)] = sb;
+    }
+}
+
+inline half4 nn_planar_q8_dequant4_ev_od(uint ev16, uint od16, half2 s2, half2 b2) {
+#pragma clang fp reassociate(off) contract(off)
+    const uint p02 = (ev16 & 0x00ffu) | ((ev16 & 0xff00u) << 8u);
+    const uint p13 = (od16 & 0x00ffu) | ((od16 & 0xff00u) << 8u);
+    const half2 q02 = as_type<half2>(p02 | 0x64006400u) - half2(1024.0h);
+    const half2 q13 = as_type<half2>(p13 | 0x64006400u) - half2(1024.0h);
+    const half2 v02 = fma(q02, s2, b2);
+    const half2 v13 = fma(q13, s2, b2);
+    return half4(v02.x, v13.x, v02.y, v13.y);
+}
+
+inline void nn_planar_q6_stage_group64(device const uint2* plane_lo_base,
+                                       device const uint* plane_hi_base,
+                                       device const uint* meta_base,
+                                       uint k_groups,
+                                       uint n_tile,
+                                       uint g,
+                                       ushort sg,
+                                       ushort lane,
+                                       threadgroup half* wgt) {
+    const uint sub_n = uint(sg >> 1u);
+    const uint hk = uint(sg & 1u);
+    const ulong sub_tile = ulong(n_tile) * 2ul + ulong(sub_n);
+    const short2 coord = nn_w4a8_coord(lane);
+    const uint cx = uint(coord.x >> 2);
+    const uint cy = uint(coord.y);
+    const bool odd = (lane & 1u) != 0u;
+
+    const ulong hk_off = (((sub_tile * ulong(k_groups) + ulong(g)) * 2ul + ulong(hk)) * 2ul) * 32ul;
+    device const uint2* p_lo = plane_lo_base + hk_off;
+    device const uint* p_hi = plane_hi_base + hk_off;
+    device const uint* m_sub = meta_base + (sub_tile * ulong(k_groups) + ulong(g)) * 32ul;
+
+    const uint4 wv0 = nn_planar_q6_expand_lane(p_lo[uint(lane)], p_hi[uint(lane)]);
+    const uint4 wv1 = nn_planar_q6_expand_lane(p_lo[32u + uint(lane)], p_hi[32u + uint(lane)]);
+
+    half2 s2[4];
+    half2 b2[4];
+    #pragma unroll
+    for (uint q = 0u; q < 4u; ++q) {
+        const uint sb = m_sub[cy + 8u * q];
+        s2[q] = half2(half(as_type<float>(sb << 16u)));
+        b2[q] = half2(half(as_type<float>(sb & 0xffff0000u)));
+    }
+
+    #pragma unroll
+    for (uint t = 0u; t < 2u; ++t) {
+        const uint4 wv = (t == 0u) ? wv0 : wv1;
+        const uint k_off = hk * 32u + t * 16u + (cx >> 1u) * 8u + (odd ? 4u : 0u);
+        #pragma unroll
+        for (uint q = 0u; q < 4u; ++q) {
+            const uint u = wv[q];
+            const uint send = odd ? (u & 0xffffu) : (u >> 16u);
+            const uint peer = simd_shuffle_xor(send, 1u);
+            const uint ev16 = odd ? peer : (u & 0xffffu);
+            const uint od16 = odd ? (u >> 16u) : peer;
+            const uint c = sub_n * 32u + cy + 8u * q;
+            *reinterpret_cast<threadgroup half4*>(wgt + c * 64u + k_off) =
+                nn_planar_q8_dequant4_ev_od(ev16, od16, s2[q], b2[q]);
+        }
+    }
+}
+
+/// Unpack one 64-col x 64-K group of `PlanarQ8Weight` (`2 x 32`-col sub-tiles) into `wgt[64 * 64]`
+/// using 100% coalesced `uint4` loads across 4 simdgroups (`sg = (sub_n << 1) | hk`).
+inline void nn_planar_q8_stage_group64(device const uint4* plane_base,
+                                       device const uint* meta_base,
+                                       uint k_groups,
+                                       uint n_tile,
+                                       uint g,
+                                       ushort sg,
+                                       ushort lane,
+                                       threadgroup half* wgt) {
+    const uint sub_n = uint(sg >> 1u);
+    const uint hk = uint(sg & 1u);
+    const ulong sub_tile = ulong(n_tile) * 2ul + ulong(sub_n);
+    const short2 coord = nn_w4a8_coord(lane);
+    const uint cx = uint(coord.x >> 2);
+    const uint cy = uint(coord.y);
+    const bool odd = (lane & 1u) != 0u;
+
+    device const uint4* p_hk =
+        plane_base + (((sub_tile * ulong(k_groups) + ulong(g)) * 2ul + ulong(hk)) * 2ul) * 32ul;
+    device const uint* m_sub =
+        meta_base + (sub_tile * ulong(k_groups) + ulong(g)) * 32ul;
+
+    const uint4 wv0 = p_hk[uint(lane)];
+    const uint4 wv1 = p_hk[32u + uint(lane)];
+
+    half2 s2[4];
+    half2 b2[4];
+    #pragma unroll
+    for (uint q = 0u; q < 4u; ++q) {
+        const uint sb = m_sub[cy + 8u * q];
+        s2[q] = half2(half(as_type<float>(sb << 16u)));
+        b2[q] = half2(half(as_type<float>(sb & 0xffff0000u)));
+    }
+
+    #pragma unroll
+    for (uint t = 0u; t < 2u; ++t) {
+        const uint4 wv = (t == 0u) ? wv0 : wv1;
+        const uint k_off = hk * 32u + t * 16u + (cx >> 1u) * 8u + (odd ? 4u : 0u);
+        #pragma unroll
+        for (uint q = 0u; q < 4u; ++q) {
+            const uint u = wv[q] ^ 0x80808080u;
+            const uint send = odd ? (u & 0xffffu) : (u >> 16u);
+            const uint peer = simd_shuffle_xor(send, 1u);
+            const uint ev16 = odd ? peer : (u & 0xffffu);
+            const uint od16 = odd ? (u >> 16u) : peer;
+            const uint c = sub_n * 32u + cy + 8u * q;
+            *reinterpret_cast<threadgroup half4*>(wgt + c * 64u + k_off) =
+                nn_planar_q8_dequant4_ev_od(ev16, od16, s2[q], b2[q]);
+        }
+    }
+}
+
+/// Coalesced 8 KiB-staged planar `Q6G64` TensorOps prefill matmul (`BM = 4 * SG_ROWS, BN = 64, BK = 64`)
+/// with register DRAM prefetch across K-groups, `WALK = 8` L2 tile swizzle, and dynamic boundary clamping
+/// so unpadded `RawBf16Act` / `RawF16Act` never read past `rows`.
+template <typename ActT, typename OutT, uint SG_ROWS>
+kernel void q6_planar_matmul_tensor_kernel(
+    device const ActT* x [[buffer(0)]],
+    device const uint2* plane_lo [[buffer(1)]],
+    device const uint* plane_hi [[buffer(2)]],
+    device const uint* meta [[buffer(3)]],
+    device OutT* out [[buffer(4)]],
+    constant uint4& dims [[buffer(5)]], // (rows, out_features, in_features, out_stride)
+    uint3 grid [[threadgroup_position_in_grid]],
+    uint3 grid_size [[threadgroups_per_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr uint BM = 4u * SG_ROWS;
+    constexpr uint BN = 64u;
+    constexpr uint BK = 64u;
+
+    const uint rows = dims.x;
+    const uint out_features = dims.y;
+    const uint in_features = dims.z;
+    const uint out_stride = (dims.w != 0u) ? dims.w : out_features;
+    const uint k_groups = in_features >> 6u;
+    if (rows == 0u || out_features == 0u || k_groups == 0u) {
+        return;
+    }
+
+    const uint2 swiz = nn_q4_swizzle_tile<8u>(grid.x, grid.y, grid_size.x, grid_size.y);
+    const uint n_tile = swiz.x;
+    const uint col_base = n_tile * BN;
+    const uint row_base = swiz.y * BM;
+    if (row_base >= rows || col_base >= out_features) {
+        return;
+    }
+
+    alignas(16) threadgroup half wgt[BN * BK];
+
+    const uint sg_row_base = row_base + uint(sg) * SG_ROWS;
+    const bool owns_rows = sg_row_base < rows;
+    const uint sg_valid_rows = owns_rows ? min(SG_ROWS, rows - sg_row_base) : 1u;
+    const uint safe_sg_row_base = owns_rows ? sg_row_base : 0u;
+
+    constexpr auto desc_acc = matmul2d_descriptor(
+        static_cast<int>(SG_ROWS),
+        static_cast<int>(BN),
+        static_cast<int>(BK),
+        false,
+        true,
+        false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc_set = matmul2d_descriptor(
+        static_cast<int>(SG_ROWS),
+        static_cast<int>(BN),
+        static_cast<int>(BK),
+        false,
+        true,
+        false,
+        matmul2d_descriptor::mode::multiply);
+    matmul2d<desc_acc, execution_simdgroups<1>> op;
+    matmul2d<desc_set, execution_simdgroups<1>> op_set;
+
+    device ActT* x_sg = const_cast<device ActT*>(x) + ulong(safe_sg_row_base) * ulong(in_features);
+    auto a0 = tensor(x_sg,
+                     dextents<int32_t, 2>((int)BK, (int)sg_valid_rows),
+                     array<int, 2>({1, (int)in_features}));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> bt(
+        wgt, dextents<int32_t, 2>((int)BK, (int)BN), array<int, 2>({1, (int)BK}));
+    auto b0 = bt.slice<BK, BN>(0, 0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+
+    for (uint g = 0u; g < k_groups; ++g) {
+        nn_planar_q6_stage_group64(plane_lo, plane_hi, meta, k_groups, n_tile, g, sg, lane, wgt);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (owns_rows) {
+            auto a_slice = tensor(x_sg + ulong(g * BK),
+                                  dextents<int32_t, 2>((int)BK, (int)sg_valid_rows),
+                                  array<int, 2>({1, (int)in_features}));
+            if (g == 0u) {
+                op_set.run(a_slice, b0, acc);
+            } else {
+                op.run(a_slice, b0, acc);
+            }
+        }
+        if (g + 1u < k_groups) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (!owns_rows) {
+        return;
+    }
+    const uint tile_cols = min(BN, out_features - col_base);
+    auto tile = tensor(out + ulong(sg_row_base) * ulong(out_stride) + ulong(col_base),
+                       dextents<int32_t, 2>((int)tile_cols, (int)sg_valid_rows),
+                       array<int, 2>({1, (int)out_stride}));
+    if constexpr (is_same_v<OutT, float>) {
+        acc.store(tile);
+    } else {
+        auto out_ct = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), OutT>();
+        #pragma unroll
+        for (ushort i = 0; i < acc.get_capacity(); ++i) {
+            if (acc.is_valid_element(i)) {
+                out_ct[i] = OutT(acc[i]);
+            }
+        }
+        out_ct.store(tile);
+    }
+}
+
+template [[host_name("q6_planar_matmul_tensor_bf16a_m128")]]
+kernel void q6_planar_matmul_tensor_kernel<bfloat, float, 32u>(
+    device const bfloat*, device const uint2*, device const uint*, device const uint*,
+    device float*, constant uint4&, uint3, uint3, ushort, ushort);
+template [[host_name("q6_planar_matmul_tensor_bf16a_bf16_m128")]]
+kernel void q6_planar_matmul_tensor_kernel<bfloat, bfloat, 32u>(
+    device const bfloat*, device const uint2*, device const uint*, device const uint*,
+    device bfloat*, constant uint4&, uint3, uint3, ushort, ushort);
+template [[host_name("q6_planar_matmul_tensor_bf16a_m64")]]
+kernel void q6_planar_matmul_tensor_kernel<bfloat, float, 16u>(
+    device const bfloat*, device const uint2*, device const uint*, device const uint*,
+    device float*, constant uint4&, uint3, uint3, ushort, ushort);
+template [[host_name("q6_planar_matmul_tensor_bf16a_bf16_m64")]]
+kernel void q6_planar_matmul_tensor_kernel<bfloat, bfloat, 16u>(
+    device const bfloat*, device const uint2*, device const uint*, device const uint*,
+    device bfloat*, constant uint4&, uint3, uint3, ushort, ushort);
+template [[host_name("q6_planar_matmul_tensor_f16a_m128")]]
+kernel void q6_planar_matmul_tensor_kernel<half, float, 32u>(
+    device const half*, device const uint2*, device const uint*, device const uint*,
+    device float*, constant uint4&, uint3, uint3, ushort, ushort);
+template [[host_name("q6_planar_matmul_tensor_f16a_bf16_m128")]]
+kernel void q6_planar_matmul_tensor_kernel<half, bfloat, 32u>(
+    device const half*, device const uint2*, device const uint*, device const uint*,
+    device bfloat*, constant uint4&, uint3, uint3, ushort, ushort);
+template [[host_name("q6_planar_matmul_tensor_f16a_m64")]]
+kernel void q6_planar_matmul_tensor_kernel<half, float, 16u>(
+    device const half*, device const uint2*, device const uint*, device const uint*,
+    device float*, constant uint4&, uint3, uint3, ushort, ushort);
+template [[host_name("q6_planar_matmul_tensor_f16a_bf16_m64")]]
+kernel void q6_planar_matmul_tensor_kernel<half, bfloat, 16u>(
+    device const half*, device const uint2*, device const uint*, device const uint*,
+    device bfloat*, constant uint4&, uint3, uint3, ushort, ushort);
+
+/// Coalesced 8 KiB-staged planar `Q8G64` TensorOps prefill matmul (`BM = 4 * SG_ROWS, BN = 64, BK = 64`)
+/// consuming `RawBf16Act` or `RawF16Act` directly without intermediate activation staging.
+template <typename ActT, typename OutT, uint SG_ROWS>
+kernel void q8_planar_matmul_tensor_kernel(
+    device const ActT* x [[buffer(0)]],
+    device const uint4* plane [[buffer(1)]],
+    device const uint* meta [[buffer(2)]],
+    device OutT* out [[buffer(3)]],
+    constant uint4& dims [[buffer(4)]], // (rows, out_features, in_features, out_stride)
+    uint3 grid [[threadgroup_position_in_grid]],
+    uint3 grid_size [[threadgroups_per_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr uint BM = 4u * SG_ROWS;
+    constexpr uint BN = 64u;
+    constexpr uint BK = 64u;
+
+    const uint rows = dims.x;
+    const uint out_features = dims.y;
+    const uint in_features = dims.z;
+    const uint out_stride = (dims.w != 0u) ? dims.w : out_features;
+    const uint k_groups = in_features >> 6u;
+    if (rows == 0u || out_features == 0u || k_groups == 0u) {
+        return;
+    }
+
+    const uint2 swiz = nn_q4_swizzle_tile<8u>(grid.x, grid.y, grid_size.x, grid_size.y);
+    const uint n_tile = swiz.x;
+    const uint col_base = n_tile * BN;
+    const uint row_base = swiz.y * BM;
+    if (row_base >= rows || col_base >= out_features) {
+        return;
+    }
+
+    alignas(16) threadgroup half wgt[BN * BK];
+
+    const uint sg_row_base = row_base + uint(sg) * SG_ROWS;
+    const bool owns_rows = sg_row_base < rows;
+    const uint sg_valid_rows = owns_rows ? min(SG_ROWS, rows - sg_row_base) : 1u;
+    const uint safe_sg_row_base = owns_rows ? sg_row_base : 0u;
+
+    constexpr auto desc_acc = matmul2d_descriptor(
+        static_cast<int>(SG_ROWS),
+        static_cast<int>(BN),
+        static_cast<int>(BK),
+        false,
+        true,
+        false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc_set = matmul2d_descriptor(
+        static_cast<int>(SG_ROWS),
+        static_cast<int>(BN),
+        static_cast<int>(BK),
+        false,
+        true,
+        false,
+        matmul2d_descriptor::mode::multiply);
+    matmul2d<desc_acc, execution_simdgroups<1>> op;
+    matmul2d<desc_set, execution_simdgroups<1>> op_set;
+
+    device ActT* x_sg = const_cast<device ActT*>(x) + ulong(safe_sg_row_base) * ulong(in_features);
+    auto a0 = tensor(x_sg,
+                     dextents<int32_t, 2>((int)BK, (int)sg_valid_rows),
+                     array<int, 2>({1, (int)in_features}));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> bt(
+        wgt, dextents<int32_t, 2>((int)BK, (int)BN), array<int, 2>({1, (int)BK}));
+    auto b0 = bt.slice<BK, BN>(0, 0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+
+    for (uint g = 0u; g < k_groups; ++g) {
+        nn_planar_q8_stage_group64(plane, meta, k_groups, n_tile, g, sg, lane, wgt);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (owns_rows) {
+            auto a_slice = tensor(x_sg + ulong(g * BK),
+                                  dextents<int32_t, 2>((int)BK, (int)sg_valid_rows),
+                                  array<int, 2>({1, (int)in_features}));
+            if (g == 0u) {
+                op_set.run(a_slice, b0, acc);
+            } else {
+                op.run(a_slice, b0, acc);
+            }
+        }
+        if (g + 1u < k_groups) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (!owns_rows) {
+        return;
+    }
+    const uint tile_cols = min(BN, out_features - col_base);
+    auto tile = tensor(out + ulong(sg_row_base) * ulong(out_stride) + ulong(col_base),
+                       dextents<int32_t, 2>((int)tile_cols, (int)sg_valid_rows),
+                       array<int, 2>({1, (int)out_stride}));
+    if constexpr (is_same_v<OutT, float>) {
+        acc.store(tile);
+    } else {
+        auto out_ct = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), OutT>();
+        #pragma unroll
+        for (ushort i = 0; i < acc.get_capacity(); ++i) {
+            if (acc.is_valid_element(i)) {
+                out_ct[i] = OutT(acc[i]);
+            }
+        }
+        out_ct.store(tile);
+    }
+}
+
+template [[host_name("q8_planar_matmul_tensor_bf16a_m128")]]
+kernel void q8_planar_matmul_tensor_kernel<bfloat, float, 32u>(
+    device const bfloat*, device const uint4*, device const uint*,
+    device float*, constant uint4&, uint3, uint3, ushort, ushort);
+template [[host_name("q8_planar_matmul_tensor_bf16a_bf16_m128")]]
+kernel void q8_planar_matmul_tensor_kernel<bfloat, bfloat, 32u>(
+    device const bfloat*, device const uint4*, device const uint*,
+    device bfloat*, constant uint4&, uint3, uint3, ushort, ushort);
+template [[host_name("q8_planar_matmul_tensor_bf16a_m64")]]
+kernel void q8_planar_matmul_tensor_kernel<bfloat, float, 16u>(
+    device const bfloat*, device const uint4*, device const uint*,
+    device float*, constant uint4&, uint3, uint3, ushort, ushort);
+template [[host_name("q8_planar_matmul_tensor_bf16a_bf16_m64")]]
+kernel void q8_planar_matmul_tensor_kernel<bfloat, bfloat, 16u>(
+    device const bfloat*, device const uint4*, device const uint*,
+    device bfloat*, constant uint4&, uint3, uint3, ushort, ushort);
+template [[host_name("q8_planar_matmul_tensor_f16a_m128")]]
+kernel void q8_planar_matmul_tensor_kernel<half, float, 32u>(
+    device const half*, device const uint4*, device const uint*,
+    device float*, constant uint4&, uint3, uint3, ushort, ushort);
+template [[host_name("q8_planar_matmul_tensor_f16a_bf16_m128")]]
+kernel void q8_planar_matmul_tensor_kernel<half, bfloat, 32u>(
+    device const half*, device const uint4*, device const uint*,
+    device bfloat*, constant uint4&, uint3, uint3, ushort, ushort);
+template [[host_name("q8_planar_matmul_tensor_f16a_m64")]]
+kernel void q8_planar_matmul_tensor_kernel<half, float, 16u>(
+    device const half*, device const uint4*, device const uint*,
+    device float*, constant uint4&, uint3, uint3, ushort, ushort);
+template [[host_name("q8_planar_matmul_tensor_f16a_bf16_m64")]]
+kernel void q8_planar_matmul_tensor_kernel<half, bfloat, 16u>(
+    device const half*, device const uint4*, device const uint*,
+    device bfloat*, constant uint4&, uint3, uint3, ushort, ushort);
+
+// ---------------------------------------------------------------------------
+// Apple10 Metal 4 W8A8 (`int8_t x int8_t -> int32_t`) Q8G64 Prefill
+// (`q8_matmul_tensor_w8a8*` for row-major & `q8_planar_matmul_tensor_w8a8*` for planar)
+// ---------------------------------------------------------------------------
+
+template <typename OutT>
+inline void nn_w8a8_store_frag32x32(const thread float* cf,
+                                    device OutT* out,
+                                    uint rows,
+                                    uint out_features,
+                                    uint out_stride,
+                                    uint row_base,
+                                    uint col_base,
+                                    uint cx,
+                                    uint cy) {
+    #pragma unroll
+    for (uint blk = 0u; blk < 2u; ++blk) {
+        if (row_base + blk * 16u >= rows) {
+            break;
+        }
+        #pragma unroll
+        for (uint r = 0u; r < 2u; ++r) {
+            const uint m = row_base + blk * 16u + r * 8u + cy;
+            if (m >= rows) {
+                continue;
+            }
+            #pragma unroll
+            for (uint half_n = 0u; half_n < 2u; ++half_n) {
+                const uint n0 = col_base + half_n * 16u + cx * 4u;
+                const uint e0 = blk * 16u + half_n * 8u + r * 4u;
+                if (((out_stride & 3u) == 0u) && (n0 + 3u < out_features)) {
+                    device OutT* dst = out + ulong(m) * ulong(out_stride) + ulong(n0);
+                    if constexpr (is_same_v<OutT, float>) {
+                        *reinterpret_cast<device float4*>(dst) =
+                            float4(cf[e0 + 0u], cf[e0 + 1u], cf[e0 + 2u], cf[e0 + 3u]);
+                    } else {
+                        *reinterpret_cast<device bfloat4*>(dst) = bfloat4(
+                            bfloat(cf[e0 + 0u]),
+                            bfloat(cf[e0 + 1u]),
+                            bfloat(cf[e0 + 2u]),
+                            bfloat(cf[e0 + 3u]));
+                    }
+                } else {
+                    #pragma unroll
+                    for (uint j = 0u; j < 4u; ++j) {
+                        if (n0 + j < out_features) {
+                            out[ulong(m) * ulong(out_stride) + ulong(n0 + j)] =
+                                OutT(cf[e0 + j]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Zero-SRAM, zero-barrier `32x32x32` hardware `left_tensor` DMA W8A8 (`int8 x int8 -> int32`)
+/// simdgroup matmul over row-major MLX `Q8G64` weights (`q' = q - 128`, `b_adj = b_w + 128 * s_w`).
+template <typename OutT>
+inline void q8_matmul_tensor_w8a8_sg_32x32(device const char* codes,
+                                           device const float2* x_scales,
+                                           device const uint* packed,
+                                           device const ushort* w_scales,
+                                           device const ushort* w_biases,
+                                           device OutT* out,
+                                           uint rows,
+                                           uint out_features,
+                                           uint in_features,
+                                           uint weight_in,
+                                           uint storage_rows,
+                                           uint row_base,
+                                           uint col_base,
+                                           ushort lane) {
+    const uint k_groups = in_features >> 6u;
+    const uint groups_per_row = weight_in >> 6u;
+    const uint words_per_row = groups_per_row * 16u;
+    const short2 coord = nn_w4a8_coord(lane);
+    const uint cx = uint(coord.x >> 2);
+    const uint cy = uint(coord.y);
+    const bool odd = (cx & 1u) != 0u;
+    const uint pair_word_off = (cx >> 1u) * 2u;
+
+    constexpr auto desc_set = matmul2d_descriptor(
+        32, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply);
+    constexpr auto desc_acc = matmul2d_descriptor(
+        32, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_set, execution_simdgroup> op_set;
+    matmul2d<desc_acc, execution_simdgroup> op_acc;
+
+    device int8_t* a_ptr = reinterpret_cast<device int8_t*>(
+        const_cast<device char*>(codes + ulong(row_base) * ulong(in_features)));
+    auto dummy_a = tensor(a_ptr, extents<int, 32, 32>{}, array<int, 2>{1, int(in_features)});
+    using lt_t = decltype(dummy_a);
+    using rb_t = decltype(op_set.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>());
+    auto ct_b = op_set.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto ct_c = op_set.template get_destination_cooperative_tensor<lt_t, rb_t, int32_t>();
+
+    float cf[32];
+    #pragma unroll
+    for (int e = 0; e < 32; ++e) {
+        cf[e] = 0.0f;
+    }
+
+    device const uint* w_ptr[4];
+    #pragma unroll
+    for (uint q = 0u; q < 4u; ++q) {
+        const uint n_q = min(col_base + cy + 8u * q, out_features - 1u);
+        w_ptr[q] = packed + ulong(n_q) * ulong(words_per_row) + ulong(pair_word_off);
+    }
+
+    const uint col_lane = col_base + uint(lane);
+    const bool valid_col_lane = (col_lane < out_features);
+    const ulong sb_off = ulong(valid_col_lane ? col_lane : (out_features - 1u)) * ulong(groups_per_row);
+    device const ushort* s_lane_ptr = w_scales + sb_off;
+    device const ushort* b_lane_ptr = w_biases + sb_off;
+
+    const uint m00 = min(row_base + cy, rows - 1u);
+    const ushort sd01 = ushort(min(row_base + cy + 8u, rows - 1u) - m00);
+    const ushort sd10 = ushort(min(row_base + 16u + cy, rows - 1u) - m00);
+    const ushort sd11 = ushort(min(row_base + 24u + cy, rows - 1u) - m00);
+    device const float2* s_ptr = x_scales + ulong(m00);
+
+    for (uint g = 0u; g < k_groups; ++g) {
+        const ushort s_u16 = valid_col_lane ? s_lane_ptr[g] : ushort(0u);
+        const ushort b_u16 = valid_col_lane ? b_lane_ptr[g] : ushort(0u);
+        const uint sb_lane = uint(s_u16) | (uint(b_u16) << 16u);
+
+        #pragma unroll
+        for (uint hk = 0u; hk < 2u; ++hk) {
+            #pragma unroll
+            for (uint t = 0u; t < 2u; ++t) {
+                const uint base = t * 16u;
+                const ulong g_word_off = ulong(g * 16u + hk * 8u + t * 4u);
+                #pragma unroll
+                for (uint q = 0u; q < 4u; ++q) {
+                    const uint2 pair = *reinterpret_cast<device const uint2*>(w_ptr[q] + g_word_off);
+                    const uchar4 u0 = as_type<uchar4>(pair.x ^ 0x80808080u);
+                    const uchar4 u1 = as_type<uchar4>(pair.y ^ 0x80808080u);
+                    const char4 quad = odd
+                        ? as_type<char4>(uchar4(u0.y, u0.w, u1.y, u1.w))
+                        : as_type<char4>(uchar4(u0.x, u0.z, u1.x, u1.z));
+                    const uint qb = base + q * 4u;
+                    ct_b[qb + 0u] = quad.x;
+                    ct_b[qb + 1u] = quad.y;
+                    ct_b[qb + 2u] = quad.z;
+                    ct_b[qb + 3u] = quad.w;
+                }
+            }
+            auto left_t = tensor(a_ptr + hk * 32u, extents<int, 32, 32>{}, array<int, 2>{1, int(in_features)});
+            if (hk == 0u) {
+                op_set.run(left_t, ct_b, ct_c);
+            } else {
+                op_acc.run(left_t, ct_b, ct_c);
+            }
+        }
+        a_ptr += 64;
+
+        const float2 sa00 = s_ptr[0u];
+        const float2 sa01 = s_ptr[sd01];
+        const float2 sa10 = s_ptr[sd10];
+        const float2 sa11 = s_ptr[sd11];
+        s_ptr += storage_rows;
+
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const uint sb0 = simd_shuffle(sb_lane, ushort(cx * 4u + uint(c)));
+            const uint sb1 = simd_shuffle(sb_lane, ushort(16u + cx * 4u + uint(c)));
+            const float sw_lo = as_type<float>(sb0 << 16u);
+            const float sw_hi = as_type<float>(sb1 << 16u);
+            const float bw_lo = fma(128.0f, sw_lo, as_type<float>(sb0 & 0xffff0000u));
+            const float bw_hi = fma(128.0f, sw_hi, as_type<float>(sb1 & 0xffff0000u));
+            cf[c]      += fma(sa00.x * sw_lo, float(ct_c[c]),      bw_lo * sa00.y);
+            cf[4 + c]  += fma(sa01.x * sw_lo, float(ct_c[4 + c]),  bw_lo * sa01.y);
+            cf[8 + c]  += fma(sa00.x * sw_hi, float(ct_c[8 + c]),  bw_hi * sa00.y);
+            cf[12 + c] += fma(sa01.x * sw_hi, float(ct_c[12 + c]), bw_hi * sa01.y);
+            cf[16 + c] += fma(sa10.x * sw_lo, float(ct_c[16 + c]), bw_lo * sa10.y);
+            cf[20 + c] += fma(sa11.x * sw_lo, float(ct_c[20 + c]), bw_lo * sa11.y);
+            cf[24 + c] += fma(sa10.x * sw_hi, float(ct_c[24 + c]), bw_hi * sa10.y);
+            cf[28 + c] += fma(sa11.x * sw_hi, float(ct_c[28 + c]), bw_hi * sa11.y);
+        }
+    }
+
+    nn_w8a8_store_frag32x32<OutT>(
+        cf, out, rows, out_features, out_features, row_base, col_base, cx, cy);
+}
+
+template <typename OutT, uint SG_M, uint SG_N, uint WALK>
+kernel void q8_matmul_tensor_w8a8_kernel(
+    device const char* codes [[buffer(0)]],        // [rows, in]
+    device const float2* x_scales [[buffer(1)]],   // [in / 64, storage_rows]
+    device const uint* packed [[buffer(2)]],       // [out, (weight_in / 64) * 16]
+    device const ushort* w_scales [[buffer(3)]],   // [out, weight_in / 64]
+    device const ushort* w_biases [[buffer(4)]],   // [out, weight_in / 64]
+    device OutT* out [[buffer(5)]],                // [rows, out]
+    constant uint4& dims [[buffer(6)]],            // (rows, out, in, weight_in)
+    constant uint& storage_rows [[buffer(7)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint BM = 32u * SG_M;
+    constexpr uint BN = 32u * SG_N;
+    const uint rows = dims.x;
+    const uint out_features = dims.y;
+    const uint in_features = dims.z;
+    const uint weight_in = (dims.w == 0u) ? in_features : dims.w;
+    if (rows == 0u || out_features == 0u || (in_features >> 6u) == 0u) {
+        return;
+    }
+    const uint col_tiles = (out_features + BN - 1u) / BN;
+    const uint row_tiles = (rows + BM - 1u) / BM;
+    const uint at = tgpig.y * WALK + tgpig.x;
+    if (at >= col_tiles * row_tiles) {
+        return;
+    }
+    const uint2 tile = nn_w4a8_walk<WALK>(at, col_tiles, row_tiles);
+    const uint sg_m = uint(sg) / SG_N;
+    const uint sg_n = uint(sg) % SG_N;
+    const uint row_base = tile.y * BM + sg_m * 32u;
+    const uint col_base = tile.x * BN + sg_n * 32u;
+    if (row_base >= rows || col_base >= out_features) {
+        return;
+    }
+    q8_matmul_tensor_w8a8_sg_32x32<OutT>(
+        codes, x_scales, packed, w_scales, w_biases, out,
+        rows, out_features, in_features, weight_in, storage_rows, row_base, col_base, lane);
+}
+
+template [[host_name("q8_matmul_tensor_w8a8")]]
+kernel void q8_matmul_tensor_w8a8_kernel<float, 4u, 1u, 16u>(
+    device const char*, device const float2*, device const uint*, device const ushort*,
+    device const ushort*, device float*, constant uint4&, constant uint&, uint2, ushort, ushort);
+template [[host_name("q8_matmul_tensor_w8a8_bf16")]]
+kernel void q8_matmul_tensor_w8a8_kernel<bfloat, 4u, 1u, 16u>(
+    device const char*, device const float2*, device const uint*, device const ushort*,
+    device const ushort*, device bfloat*, constant uint4&, constant uint&, uint2, ushort, ushort);
+template [[host_name("q8_matmul_tensor_w8a8_m64")]]
+kernel void q8_matmul_tensor_w8a8_kernel<float, 2u, 2u, 16u>(
+    device const char*, device const float2*, device const uint*, device const ushort*,
+    device const ushort*, device float*, constant uint4&, constant uint&, uint2, ushort, ushort);
+template [[host_name("q8_matmul_tensor_w8a8_bf16_m64")]]
+kernel void q8_matmul_tensor_w8a8_kernel<bfloat, 2u, 2u, 16u>(
+    device const char*, device const float2*, device const uint*, device const ushort*,
+    device const ushort*, device bfloat*, constant uint4&, constant uint&, uint2, ushort, ushort);
+
+/// Zero-SRAM, zero-barrier, zero-shift, zero-shuffle `32x32x32` hardware `left_tensor` DMA
+/// W8A8 (`int8 x int8 -> int32`) simdgroup matmul over `PlanarQ8Weight`.
+template <typename OutT>
+inline void q8_planar_matmul_tensor_w8a8_sg_32x32(device const char* codes,
+                                                  device const float2* x_scales,
+                                                  device const uint4* plane,
+                                                  device const uint* meta,
+                                                  device OutT* out,
+                                                  uint rows,
+                                                  uint out_features,
+                                                  uint in_features,
+                                                  uint out_stride,
+                                                  uint storage_rows,
+                                                  uint row_base,
+                                                  uint sub_tile,
+                                                  ushort lane) {
+    const uint col_base = sub_tile * 32u;
+    const uint k_groups = in_features >> 6u;
+    const short2 coord = nn_w4a8_coord(lane);
+    const uint cx = uint(coord.x >> 2);
+    const uint cy = uint(coord.y);
+
+    constexpr auto desc_set = matmul2d_descriptor(
+        32, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply);
+    constexpr auto desc_acc = matmul2d_descriptor(
+        32, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_set, execution_simdgroup> op_set;
+    matmul2d<desc_acc, execution_simdgroup> op_acc;
+
+    device int8_t* a_ptr = reinterpret_cast<device int8_t*>(
+        const_cast<device char*>(codes + ulong(row_base) * ulong(in_features)));
+    auto dummy_a = tensor(a_ptr, extents<int, 32, 32>{}, array<int, 2>{1, int(in_features)});
+    using lt_t = decltype(dummy_a);
+    using rb_t = decltype(op_set.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>());
+    auto ct_b = op_set.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto ct_c = op_set.template get_destination_cooperative_tensor<lt_t, rb_t, int32_t>();
+
+    float cf[32];
+    #pragma unroll
+    for (int e = 0; e < 32; ++e) {
+        cf[e] = 0.0f;
+    }
+
+    const uint m00 = min(row_base + cy, rows - 1u);
+    const ushort sd01 = ushort(min(row_base + cy + 8u, rows - 1u) - m00);
+    const ushort sd10 = ushort(min(row_base + 16u + cy, rows - 1u) - m00);
+    const ushort sd11 = ushort(min(row_base + 24u + cy, rows - 1u) - m00);
+    device const float2* s_ptr = x_scales + ulong(m00);
+    device const uint4* w_ptr = plane + ulong(sub_tile) * ulong(k_groups) * 128ul + ulong(lane);
+    device const uint* m_ptr = meta + ulong(sub_tile) * ulong(k_groups) * 32ul;
+
+    #pragma clang loop unroll_count(2)
+    for (uint g = 0u; g < k_groups; ++g) {
+        #pragma unroll
+        for (uint hk = 0u; hk < 2u; ++hk) {
+            const uint4 wv0 = w_ptr[(hk * 2u + 0u) * 32u];
+            const uint4 wv1 = w_ptr[(hk * 2u + 1u) * 32u];
+            {
+                const char4 b0 = as_type<char4>(wv0.x);
+                const char4 b1 = as_type<char4>(wv0.y);
+                const char4 b2 = as_type<char4>(wv0.z);
+                const char4 b3 = as_type<char4>(wv0.w);
+                ct_b[0]  = b0.x; ct_b[1]  = b0.y; ct_b[2]  = b0.z; ct_b[3]  = b0.w;
+                ct_b[4]  = b1.x; ct_b[5]  = b1.y; ct_b[6]  = b1.z; ct_b[7]  = b1.w;
+                ct_b[8]  = b2.x; ct_b[9]  = b2.y; ct_b[10] = b2.z; ct_b[11] = b2.w;
+                ct_b[12] = b3.x; ct_b[13] = b3.y; ct_b[14] = b3.z; ct_b[15] = b3.w;
+            }
+            {
+                const char4 b0 = as_type<char4>(wv1.x);
+                const char4 b1 = as_type<char4>(wv1.y);
+                const char4 b2 = as_type<char4>(wv1.z);
+                const char4 b3 = as_type<char4>(wv1.w);
+                ct_b[16] = b0.x; ct_b[17] = b0.y; ct_b[18] = b0.z; ct_b[19] = b0.w;
+                ct_b[20] = b1.x; ct_b[21] = b1.y; ct_b[22] = b1.z; ct_b[23] = b1.w;
+                ct_b[24] = b2.x; ct_b[25] = b2.y; ct_b[26] = b2.z; ct_b[27] = b2.w;
+                ct_b[28] = b3.x; ct_b[29] = b3.y; ct_b[30] = b3.z; ct_b[31] = b3.w;
+            }
+            auto left_t = tensor(a_ptr + hk * 32u, extents<int, 32, 32>{}, array<int, 2>{1, int(in_features)});
+            if (hk == 0u) {
+                op_set.run(left_t, ct_b, ct_c);
+            } else {
+                op_acc.run(left_t, ct_b, ct_c);
+            }
+        }
+        w_ptr += 128;
+        a_ptr += 64;
+
+        device const uint4* m_v4 = reinterpret_cast<device const uint4*>(m_ptr);
+        const uint4 sb0 = m_v4[cx];
+        const uint4 sb1 = m_v4[cx + 4u];
+        m_ptr += 32;
+
+        const float2 sa00 = s_ptr[0u];
+        const float2 sa01 = s_ptr[sd01];
+        const float2 sa10 = s_ptr[sd10];
+        const float2 sa11 = s_ptr[sd11];
+        s_ptr += storage_rows;
+
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const float sw_lo = as_type<float>(sb0[c] << 16u);
+            const float sw_hi = as_type<float>(sb1[c] << 16u);
+            const float bw_lo = fma(128.0f, sw_lo, as_type<float>(sb0[c] & 0xffff0000u));
+            const float bw_hi = fma(128.0f, sw_hi, as_type<float>(sb1[c] & 0xffff0000u));
+            cf[c]      += fma(sa00.x * sw_lo, float(ct_c[c]),      bw_lo * sa00.y);
+            cf[4 + c]  += fma(sa01.x * sw_lo, float(ct_c[4 + c]),  bw_lo * sa01.y);
+            cf[8 + c]  += fma(sa00.x * sw_hi, float(ct_c[8 + c]),  bw_hi * sa00.y);
+            cf[12 + c] += fma(sa01.x * sw_hi, float(ct_c[12 + c]), bw_hi * sa01.y);
+            cf[16 + c] += fma(sa10.x * sw_lo, float(ct_c[16 + c]), bw_lo * sa10.y);
+            cf[20 + c] += fma(sa11.x * sw_lo, float(ct_c[20 + c]), bw_lo * sa11.y);
+            cf[24 + c] += fma(sa10.x * sw_hi, float(ct_c[24 + c]), bw_hi * sa10.y);
+            cf[28 + c] += fma(sa11.x * sw_hi, float(ct_c[28 + c]), bw_hi * sa11.y);
+        }
+    }
+
+    nn_w8a8_store_frag32x32<OutT>(
+        cf, out, rows, out_features, out_stride, row_base, col_base, cx, cy);
+}
+
+template <typename OutT, uint SG_M, uint SG_N, uint WALK>
+kernel void q8_planar_matmul_tensor_w8a8_kernel(
+    device const char* codes [[buffer(0)]],        // [rows, in]
+    device const float2* x_scales [[buffer(1)]],   // [in / 64, storage_rows]
+    device const uint4* plane [[buffer(2)]],       // [n_tiles64 * 2, in / 64, 4, 32]
+    device const uint* meta [[buffer(3)]],         // [n_tiles64 * 2, in / 64, 32]
+    device OutT* out [[buffer(4)]],                // [rows, out_stride]
+    constant uint4& dims [[buffer(5)]],            // (rows, out_features, in_features, out_stride)
+    constant uint& storage_rows [[buffer(6)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint BM = 32u * SG_M;
+    constexpr uint BN = 32u * SG_N;
+    const uint rows = dims.x;
+    const uint out_features = dims.y;
+    const uint in_features = dims.z;
+    const uint out_stride = (dims.w != 0u) ? dims.w : out_features;
+    if (rows == 0u || out_features == 0u || (in_features >> 6u) == 0u) {
+        return;
+    }
+    const uint col_tiles = (out_features + BN - 1u) / BN;
+    const uint row_tiles = (rows + BM - 1u) / BM;
+    const uint at = tgpig.y * WALK + tgpig.x;
+    if (at >= col_tiles * row_tiles) {
+        return;
+    }
+    const uint2 tile = nn_w4a8_walk<WALK>(at, col_tiles, row_tiles);
+    const uint sg_m = uint(sg) / SG_N;
+    const uint sg_n = uint(sg) % SG_N;
+    const uint row_base = tile.y * BM + sg_m * 32u;
+    const uint sub_tile = tile.x * SG_N + sg_n;
+    const uint col_base = sub_tile * 32u;
+    if (row_base >= rows || col_base >= out_features) {
+        return;
+    }
+    q8_planar_matmul_tensor_w8a8_sg_32x32<OutT>(
+        codes, x_scales, plane, meta, out,
+        rows, out_features, in_features, out_stride, storage_rows, row_base, sub_tile, lane);
+}
+
+template [[host_name("q8_planar_matmul_tensor_w8a8")]]
+kernel void q8_planar_matmul_tensor_w8a8_kernel<float, 4u, 1u, 16u>(
+    device const char*, device const float2*, device const uint4*, device const uint*,
+    device float*, constant uint4&, constant uint&, uint2, ushort, ushort);
+template [[host_name("q8_planar_matmul_tensor_w8a8_bf16")]]
+kernel void q8_planar_matmul_tensor_w8a8_kernel<bfloat, 4u, 1u, 16u>(
+    device const char*, device const float2*, device const uint4*, device const uint*,
+    device bfloat*, constant uint4&, constant uint&, uint2, ushort, ushort);
+template [[host_name("q8_planar_matmul_tensor_w8a8_m64")]]
+kernel void q8_planar_matmul_tensor_w8a8_kernel<float, 2u, 2u, 16u>(
+    device const char*, device const float2*, device const uint4*, device const uint*,
+    device float*, constant uint4&, constant uint&, uint2, ushort, ushort);
+template [[host_name("q8_planar_matmul_tensor_w8a8_bf16_m64")]]
+kernel void q8_planar_matmul_tensor_w8a8_kernel<bfloat, 2u, 2u, 16u>(
+    device const char*, device const float2*, device const uint4*, device const uint*,
+    device bfloat*, constant uint4&, constant uint&, uint2, ushort, ushort);
+
+/// Zero-SRAM, zero-barrier, 100%-coalesced warp-linear `32x32x32` hardware `left_tensor` DMA
+/// W6A8 (`int8 x int8 -> int32`) simdgroup matmul over `4-bit + 2-bit` aligned `PlanarQ6Weight`.
+template <typename OutT>
+inline void q6_planar_matmul_tensor_w6a8_sg_32x32(device const char* codes,
+                                                  device const float2* x_scales,
+                                                  device const uint2* plane_lo,
+                                                  device const uint* plane_hi,
+                                                  device const uint* meta,
+                                                  device OutT* out,
+                                                  uint rows,
+                                                  uint out_features,
+                                                  uint in_features,
+                                                  uint out_stride,
+                                                  uint storage_rows,
+                                                  uint row_base,
+                                                  uint sub_tile,
+                                                  ushort lane) {
+    const uint col_base = sub_tile * 32u;
+    const uint k_groups = in_features >> 6u;
+    const short2 coord = nn_w4a8_coord(lane);
+    const uint cx = uint(coord.x >> 2);
+    const uint cy = uint(coord.y);
+
+    constexpr auto desc_set = matmul2d_descriptor(
+        32, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply);
+    constexpr auto desc_acc = matmul2d_descriptor(
+        32, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_set, execution_simdgroup> op_set;
+    matmul2d<desc_acc, execution_simdgroup> op_acc;
+
+    device int8_t* a_ptr = reinterpret_cast<device int8_t*>(
+        const_cast<device char*>(codes + ulong(row_base) * ulong(in_features)));
+    auto dummy_a = tensor(a_ptr, extents<int, 32, 32>{}, array<int, 2>{1, int(in_features)});
+    using lt_t = decltype(dummy_a);
+    using rb_t = decltype(op_set.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>());
+    auto ct_b = op_set.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto ct_c = op_set.template get_destination_cooperative_tensor<lt_t, rb_t, int32_t>();
+
+    float cf[32];
+    #pragma unroll
+    for (int e = 0; e < 32; ++e) {
+        cf[e] = 0.0f;
+    }
+
+    const uint m00 = min(row_base + cy, rows - 1u);
+    const ushort sd01 = ushort(min(row_base + cy + 8u, rows - 1u) - m00);
+    const ushort sd10 = ushort(min(row_base + 16u + cy, rows - 1u) - m00);
+    const ushort sd11 = ushort(min(row_base + 24u + cy, rows - 1u) - m00);
+    device const float2* s_ptr = x_scales + ulong(m00);
+    const ulong plane_off = ulong(sub_tile) * ulong(k_groups) * 128ul + ulong(lane);
+    device const uint2* p_lo = plane_lo + plane_off;
+    device const uint* p_hi = plane_hi + plane_off;
+    device const uint* m_ptr = meta + ulong(sub_tile) * ulong(k_groups) * 32ul;
+
+    #pragma clang loop unroll_count(2)
+    for (uint g = 0u; g < k_groups; ++g) {
+        #pragma unroll
+        for (uint hk = 0u; hk < 2u; ++hk) {
+            const uint4 wv0 = nn_planar_q6_expand_lane(p_lo[(hk * 2u + 0u) * 32u], p_hi[(hk * 2u + 0u) * 32u]);
+            const uint4 wv1 = nn_planar_q6_expand_lane(p_lo[(hk * 2u + 1u) * 32u], p_hi[(hk * 2u + 1u) * 32u]);
+            {
+                const char4 b0 = as_type<char4>(wv0.x);
+                const char4 b1 = as_type<char4>(wv0.y);
+                const char4 b2 = as_type<char4>(wv0.z);
+                const char4 b3 = as_type<char4>(wv0.w);
+                ct_b[0]  = b0.x; ct_b[1]  = b0.y; ct_b[2]  = b0.z; ct_b[3]  = b0.w;
+                ct_b[4]  = b1.x; ct_b[5]  = b1.y; ct_b[6]  = b1.z; ct_b[7]  = b1.w;
+                ct_b[8]  = b2.x; ct_b[9]  = b2.y; ct_b[10] = b2.z; ct_b[11] = b2.w;
+                ct_b[12] = b3.x; ct_b[13] = b3.y; ct_b[14] = b3.z; ct_b[15] = b3.w;
+            }
+            {
+                const char4 b0 = as_type<char4>(wv1.x);
+                const char4 b1 = as_type<char4>(wv1.y);
+                const char4 b2 = as_type<char4>(wv1.z);
+                const char4 b3 = as_type<char4>(wv1.w);
+                ct_b[16] = b0.x; ct_b[17] = b0.y; ct_b[18] = b0.z; ct_b[19] = b0.w;
+                ct_b[20] = b1.x; ct_b[21] = b1.y; ct_b[22] = b1.z; ct_b[23] = b1.w;
+                ct_b[24] = b2.x; ct_b[25] = b2.y; ct_b[26] = b2.z; ct_b[27] = b2.w;
+                ct_b[28] = b3.x; ct_b[29] = b3.y; ct_b[30] = b3.z; ct_b[31] = b3.w;
+            }
+            auto left_t = tensor(a_ptr + hk * 32u, extents<int, 32, 32>{}, array<int, 2>{1, int(in_features)});
+            if (hk == 0u) {
+                op_set.run(left_t, ct_b, ct_c);
+            } else {
+                op_acc.run(left_t, ct_b, ct_c);
+            }
+        }
+        p_lo += 128;
+        p_hi += 128;
+        a_ptr += 64;
+
+        device const uint4* m_v4 = reinterpret_cast<device const uint4*>(m_ptr);
+        const uint4 sb0 = m_v4[cx];
+        const uint4 sb1 = m_v4[cx + 4u];
+        m_ptr += 32;
+
+        const float2 sa00 = s_ptr[0u];
+        const float2 sa01 = s_ptr[sd01];
+        const float2 sa10 = s_ptr[sd10];
+        const float2 sa11 = s_ptr[sd11];
+        s_ptr += storage_rows;
+
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const float sw_lo = as_type<float>(sb0[c] << 16u);
+            const float sw_hi = as_type<float>(sb1[c] << 16u);
+            const float bw_lo = as_type<float>(sb0[c] & 0xffff0000u);
+            const float bw_hi = as_type<float>(sb1[c] & 0xffff0000u);
+            cf[c]      += fma(sa00.x * sw_lo, float(ct_c[c]),      bw_lo * sa00.y);
+            cf[4 + c]  += fma(sa01.x * sw_lo, float(ct_c[4 + c]),  bw_lo * sa01.y);
+            cf[8 + c]  += fma(sa00.x * sw_hi, float(ct_c[8 + c]),  bw_hi * sa00.y);
+            cf[12 + c] += fma(sa01.x * sw_hi, float(ct_c[12 + c]), bw_hi * sa01.y);
+            cf[16 + c] += fma(sa10.x * sw_lo, float(ct_c[16 + c]), bw_lo * sa10.y);
+            cf[20 + c] += fma(sa11.x * sw_lo, float(ct_c[20 + c]), bw_lo * sa11.y);
+            cf[24 + c] += fma(sa10.x * sw_hi, float(ct_c[24 + c]), bw_hi * sa10.y);
+            cf[28 + c] += fma(sa11.x * sw_hi, float(ct_c[28 + c]), bw_hi * sa11.y);
+        }
+    }
+
+    nn_w8a8_store_frag32x32<OutT>(
+        cf, out, rows, out_features, out_stride, row_base, col_base, cx, cy);
+}
+
+template <typename OutT, uint SG_M, uint SG_N, uint WALK>
+kernel void q6_planar_matmul_tensor_w6a8_kernel(
+    device const char* codes [[buffer(0)]],        // [rows, in]
+    device const float2* x_scales [[buffer(1)]],   // [in / 64, storage_rows]
+    device const uint2* plane_lo [[buffer(2)]],    // [n_tiles64 * 2, in / 64, 4, 32]
+    device const uint* plane_hi [[buffer(3)]],     // [n_tiles64 * 2, in / 64, 4, 32]
+    device const uint* meta [[buffer(4)]],         // [n_tiles64 * 2, in / 64, 32]
+    device OutT* out [[buffer(5)]],                // [rows, out_stride]
+    constant uint4& dims [[buffer(6)]],            // (rows, out_features, in_features, out_stride)
+    constant uint& storage_rows [[buffer(7)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint BM = 32u * SG_M;
+    constexpr uint BN = 32u * SG_N;
+    const uint rows = dims.x;
+    const uint out_features = dims.y;
+    const uint in_features = dims.z;
+    const uint out_stride = (dims.w != 0u) ? dims.w : out_features;
+    if (rows == 0u || out_features == 0u || (in_features >> 6u) == 0u) {
+        return;
+    }
+    const uint col_tiles = (out_features + BN - 1u) / BN;
+    const uint row_tiles = (rows + BM - 1u) / BM;
+    const uint at = tgpig.y * WALK + tgpig.x;
+    if (at >= col_tiles * row_tiles) {
+        return;
+    }
+    const uint2 tile = nn_w4a8_walk<WALK>(at, col_tiles, row_tiles);
+    const uint sg_m = uint(sg) / SG_N;
+    const uint sg_n = uint(sg) % SG_N;
+    const uint row_base = tile.y * BM + sg_m * 32u;
+    const uint sub_tile = tile.x * SG_N + sg_n;
+    const uint col_base = sub_tile * 32u;
+    if (row_base >= rows || col_base >= out_features) {
+        return;
+    }
+    q6_planar_matmul_tensor_w6a8_sg_32x32<OutT>(
+        codes, x_scales, plane_lo, plane_hi, meta, out,
+        rows, out_features, in_features, out_stride, storage_rows, row_base, sub_tile, lane);
+}
+
+template [[host_name("q6_planar_matmul_tensor_w6a8")]]
+kernel void q6_planar_matmul_tensor_w6a8_kernel<float, 4u, 1u, 16u>(
+    device const char*, device const float2*, device const uint2*, device const uint*,
+    device const uint*, device float*, constant uint4&, constant uint&, uint2, ushort, ushort);
+template [[host_name("q6_planar_matmul_tensor_w6a8_bf16")]]
+kernel void q6_planar_matmul_tensor_w6a8_kernel<bfloat, 4u, 1u, 16u>(
+    device const char*, device const float2*, device const uint2*, device const uint*,
+    device const uint*, device bfloat*, constant uint4&, constant uint&, uint2, ushort, ushort);
+template [[host_name("q6_planar_matmul_tensor_w6a8_m64")]]
+kernel void q6_planar_matmul_tensor_w6a8_kernel<float, 2u, 2u, 16u>(
+    device const char*, device const float2*, device const uint2*, device const uint*,
+    device const uint*, device float*, constant uint4&, constant uint&, uint2, ushort, ushort);
+template [[host_name("q6_planar_matmul_tensor_w6a8_bf16_m64")]]
+kernel void q6_planar_matmul_tensor_w6a8_kernel<bfloat, 2u, 2u, 16u>(
+    device const char*, device const float2*, device const uint2*, device const uint*,
+    device const uint*, device bfloat*, constant uint4&, constant uint&, uint2, ushort, ushort);
+
+// ---------------------------------------------------------------------------
+// Multi-Segment Prefill Sibling Projection Fusion (`q|k|v`, `qkv|z|ab`, `gate|up`)
+// & 1-Pass Fused `gate|up + SwiGLU`
+// ---------------------------------------------------------------------------
+
+// Segment weight format tags:
+//   0 = PlanarQ6 (`w_s` starts at `plane_lo`, `plane_hi` at `hi_vec16_off << 4`, `meta` at `meta_vec16_off << 4`)
+//   1 = PlanarQ8 (`w_s` starts at `plane`, `meta` at `meta_vec16_off << 4`)
+//   2 = DenseBf16 (`w_s` starts at row-major `[n_cols, in_features]` `bfloat`)
+struct PlanarSiblingSegDesc {
+    uint n_cols;
+    uint out_stride;
+    uint tile_start;
+    uint tile_end_and_fmt; // (tile_end << 2) | (fmt & 3)
+    uint hi_vec16_off;
+    uint meta_vec16_off;
+};
+
+struct PlanarSiblingParams {
+    uint rows;
+    uint in_features;
+    uint total_tiles;
+    uint num_segs;
+    PlanarSiblingSegDesc segs[4];
+}; // 112 bytes (<= 128-byte Encoder::set_bytes WIDE_SLOT)
+
+template <typename ActT, typename OutT, uint SG_ROWS>
+kernel void planar_sibling_matmul_tensor_kernel(
+    device const ActT* x [[buffer(0)]],
+    device const uchar* w0 [[buffer(1)]],
+    device const uchar* w1 [[buffer(2)]],
+    device const uchar* w2 [[buffer(3)]],
+    device const uchar* w3 [[buffer(4)]],
+    device OutT* out0 [[buffer(5)]],
+    device OutT* out1 [[buffer(6)]],
+    device OutT* out2 [[buffer(7)]],
+    device OutT* out3 [[buffer(8)]],
+    constant PlanarSiblingParams& p [[buffer(9)]],
+    uint3 grid [[threadgroup_position_in_grid]],
+    uint3 grid_size [[threadgroups_per_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr uint BM = 4u * SG_ROWS;
+    constexpr uint BN = 64u;
+    constexpr uint BK = 64u;
+
+    const uint rows = p.rows;
+    const uint in_features = p.in_features;
+    const uint k_groups = in_features >> 6u;
+    if (rows == 0u || k_groups == 0u || p.num_segs == 0u || p.num_segs > 4u) {
+        return;
+    }
+
+    const uint2 swiz = nn_q4_swizzle_tile<8u>(grid.x, grid.y, grid_size.x, grid_size.y);
+    const uint global_tile = swiz.x;
+    const uint row_base = swiz.y * BM;
+    if (row_base >= rows || global_tile >= p.total_tiles) {
+        return;
+    }
+
+    uint seg_idx = 0u;
+    if (p.num_segs > 3u && global_tile >= p.segs[3].tile_start) {
+        seg_idx = 3u;
+    } else if (p.num_segs > 2u && global_tile >= p.segs[2].tile_start) {
+        seg_idx = 2u;
+    } else if (p.num_segs > 1u && global_tile >= p.segs[1].tile_start) {
+        seg_idx = 1u;
+    }
+
+    const PlanarSiblingSegDesc seg = p.segs[seg_idx];
+    const uint tile_end = seg.tile_end_and_fmt >> 2u;
+    if (global_tile >= tile_end) {
+        return;
+    }
+    const uint fmt = seg.tile_end_and_fmt & 3u;
+    const uint local_tile = global_tile - seg.tile_start;
+    const uint col_base = local_tile * BN;
+    if (col_base >= seg.n_cols) {
+        return;
+    }
+
+    device const uchar* w_raw = (seg_idx == 0u)
+        ? w0
+        : ((seg_idx == 1u) ? w1 : ((seg_idx == 2u) ? w2 : w3));
+    device OutT* dst_base = (seg_idx == 0u)
+        ? out0
+        : ((seg_idx == 1u) ? out1 : ((seg_idx == 2u) ? out2 : out3));
+
+    alignas(16) threadgroup half wgt[BN * BK];
+
+    const uint sg_row_base = row_base + uint(sg) * SG_ROWS;
+    const bool owns_rows = sg_row_base < rows;
+    const uint sg_valid_rows = owns_rows ? min(SG_ROWS, rows - sg_row_base) : 1u;
+    const uint safe_sg_row_base = owns_rows ? sg_row_base : 0u;
+
+    constexpr auto desc_acc = matmul2d_descriptor(
+        static_cast<int>(SG_ROWS),
+        static_cast<int>(BN),
+        static_cast<int>(BK),
+        false,
+        true,
+        false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc_set = matmul2d_descriptor(
+        static_cast<int>(SG_ROWS),
+        static_cast<int>(BN),
+        static_cast<int>(BK),
+        false,
+        true,
+        false,
+        matmul2d_descriptor::mode::multiply);
+    matmul2d<desc_acc, execution_simdgroups<1>> op;
+    matmul2d<desc_set, execution_simdgroups<1>> op_set;
+
+    device ActT* x_sg = const_cast<device ActT*>(x) + ulong(safe_sg_row_base) * ulong(in_features);
+    auto a0 = tensor(x_sg,
+                     dextents<int32_t, 2>((int)BK, (int)sg_valid_rows),
+                     array<int, 2>({1, (int)in_features}));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> bt(
+        wgt, dextents<int32_t, 2>((int)BK, (int)BN), array<int, 2>({1, (int)BK}));
+    auto b0 = bt.slice<BK, BN>(0, 0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+
+    if (fmt == 0u) {
+        device const uint2* plane_lo = reinterpret_cast<device const uint2*>(w_raw);
+        device const uint* plane_hi =
+            reinterpret_cast<device const uint*>(w_raw + (ulong(seg.hi_vec16_off) << 4u));
+        device const uint* meta =
+            reinterpret_cast<device const uint*>(w_raw + (ulong(seg.meta_vec16_off) << 4u));
+        for (uint g = 0u; g < k_groups; ++g) {
+            nn_planar_q6_stage_group64(
+                plane_lo, plane_hi, meta, k_groups, local_tile, g, sg, lane, wgt);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (owns_rows) {
+                auto a_slice = tensor(x_sg + ulong(g * BK),
+                                      dextents<int32_t, 2>((int)BK, (int)sg_valid_rows),
+                                      array<int, 2>({1, (int)in_features}));
+                if (g == 0u) {
+                    op_set.run(a_slice, b0, acc);
+                } else {
+                    op.run(a_slice, b0, acc);
+                }
+            }
+            if (g + 1u < k_groups) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    } else if (fmt == 1u) {
+        device const uint4* plane = reinterpret_cast<device const uint4*>(w_raw);
+        device const uint* meta =
+            reinterpret_cast<device const uint*>(w_raw + (ulong(seg.meta_vec16_off) << 4u));
+        for (uint g = 0u; g < k_groups; ++g) {
+            nn_planar_q8_stage_group64(plane, meta, k_groups, local_tile, g, sg, lane, wgt);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (owns_rows) {
+                auto a_slice = tensor(x_sg + ulong(g * BK),
+                                      dextents<int32_t, 2>((int)BK, (int)sg_valid_rows),
+                                      array<int, 2>({1, (int)in_features}));
+                if (g == 0u) {
+                    op_set.run(a_slice, b0, acc);
+                } else {
+                    op.run(a_slice, b0, acc);
+                }
+            }
+            if (g + 1u < k_groups) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    } else {
+        device const ushort* w_bf16 = reinterpret_cast<device const ushort*>(w_raw);
+        const uint c = tid >> 1u;
+        const uint half_k = tid & 1u;
+        const uint col = col_base + c;
+        const bool valid_col = (col < seg.n_cols);
+        device const ushort* row_src = valid_col
+            ? (w_bf16 + ulong(col) * ulong(in_features) + ulong(half_k * 32u))
+            : w_bf16;
+        threadgroup half4* row_dst4 =
+            reinterpret_cast<threadgroup half4*>(wgt + c * BK + half_k * 32u);
+
+        for (uint g = 0u; g < k_groups; ++g) {
+            if (valid_col) {
+                device const ushort4* src4 =
+                    reinterpret_cast<device const ushort4*>(row_src + ulong(g * BK));
+                #pragma unroll
+                for (uint u = 0u; u < 8u; ++u) {
+                    const float4 vf = as_type<float4>(uint4(src4[u]) << 16u);
+                    row_dst4[u] = half4(clamp(vf, float4(-65504.0f), float4(65504.0f)));
+                }
+            } else {
+                #pragma unroll
+                for (uint u = 0u; u < 8u; ++u) {
+                    row_dst4[u] = half4(0.0h);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (owns_rows) {
+                auto a_slice = tensor(x_sg + ulong(g * BK),
+                                      dextents<int32_t, 2>((int)BK, (int)sg_valid_rows),
+                                      array<int, 2>({1, (int)in_features}));
+                if (g == 0u) {
+                    op_set.run(a_slice, b0, acc);
+                } else {
+                    op.run(a_slice, b0, acc);
+                }
+            }
+            if (g + 1u < k_groups) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+
+    if (!owns_rows) {
+        return;
+    }
+    const uint out_stride = (seg.out_stride != 0u) ? seg.out_stride : seg.n_cols;
+    const uint tile_cols = min(BN, seg.n_cols - col_base);
+    auto tile = tensor(dst_base + ulong(sg_row_base) * ulong(out_stride) + ulong(col_base),
+                       dextents<int32_t, 2>((int)tile_cols, (int)sg_valid_rows),
+                       array<int, 2>({1, (int)out_stride}));
+    if constexpr (is_same_v<OutT, float>) {
+        acc.store(tile);
+    } else {
+        auto out_ct = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), OutT>();
+        #pragma unroll
+        for (ushort i = 0; i < acc.get_capacity(); ++i) {
+            if (acc.is_valid_element(i)) {
+                out_ct[i] = OutT(acc[i]);
+            }
+        }
+        out_ct.store(tile);
+    }
+}
+
+template [[host_name("planar_sibling_matmul_tensor_bf16a_m128")]]
+kernel void planar_sibling_matmul_tensor_kernel<bfloat, float, 32u>(
+    device const bfloat*, device const uchar*, device const uchar*, device const uchar*,
+    device const uchar*, device float*, device float*, device float*, device float*,
+    constant PlanarSiblingParams&, uint3, uint3, uint, ushort, ushort);
+template [[host_name("planar_sibling_matmul_tensor_bf16a_bf16_m128")]]
+kernel void planar_sibling_matmul_tensor_kernel<bfloat, bfloat, 32u>(
+    device const bfloat*, device const uchar*, device const uchar*, device const uchar*,
+    device const uchar*, device bfloat*, device bfloat*, device bfloat*, device bfloat*,
+    constant PlanarSiblingParams&, uint3, uint3, uint, ushort, ushort);
+template [[host_name("planar_sibling_matmul_tensor_bf16a_m64")]]
+kernel void planar_sibling_matmul_tensor_kernel<bfloat, float, 16u>(
+    device const bfloat*, device const uchar*, device const uchar*, device const uchar*,
+    device const uchar*, device float*, device float*, device float*, device float*,
+    constant PlanarSiblingParams&, uint3, uint3, uint, ushort, ushort);
+template [[host_name("planar_sibling_matmul_tensor_bf16a_bf16_m64")]]
+kernel void planar_sibling_matmul_tensor_kernel<bfloat, bfloat, 16u>(
+    device const bfloat*, device const uchar*, device const uchar*, device const uchar*,
+    device const uchar*, device bfloat*, device bfloat*, device bfloat*, device bfloat*,
+    constant PlanarSiblingParams&, uint3, uint3, uint, ushort, ushort);
+template [[host_name("planar_sibling_matmul_tensor_f16a_m128")]]
+kernel void planar_sibling_matmul_tensor_kernel<half, float, 32u>(
+    device const half*, device const uchar*, device const uchar*, device const uchar*,
+    device const uchar*, device float*, device float*, device float*, device float*,
+    constant PlanarSiblingParams&, uint3, uint3, uint, ushort, ushort);
+template [[host_name("planar_sibling_matmul_tensor_f16a_bf16_m128")]]
+kernel void planar_sibling_matmul_tensor_kernel<half, bfloat, 32u>(
+    device const half*, device const uchar*, device const uchar*, device const uchar*,
+    device const uchar*, device bfloat*, device bfloat*, device bfloat*, device bfloat*,
+    constant PlanarSiblingParams&, uint3, uint3, uint, ushort, ushort);
+template [[host_name("planar_sibling_matmul_tensor_f16a_m64")]]
+kernel void planar_sibling_matmul_tensor_kernel<half, float, 16u>(
+    device const half*, device const uchar*, device const uchar*, device const uchar*,
+    device const uchar*, device float*, device float*, device float*, device float*,
+    constant PlanarSiblingParams&, uint3, uint3, uint, ushort, ushort);
+template [[host_name("planar_sibling_matmul_tensor_f16a_bf16_m64")]]
+kernel void planar_sibling_matmul_tensor_kernel<half, bfloat, 16u>(
+    device const half*, device const uchar*, device const uchar*, device const uchar*,
+    device const uchar*, device bfloat*, device bfloat*, device bfloat*, device bfloat*,
+    constant PlanarSiblingParams&, uint3, uint3, uint, ushort, ushort);
+
+struct PlanarGateUpSwigluParams {
+    uint rows;
+    uint out_features;
+    uint in_features;
+    uint out_stride;
+    uint gate_fmt;          // 0 = PlanarQ6, 1 = PlanarQ8
+    uint gate_hi_vec16_off;
+    uint gate_meta_vec16_off;
+    uint up_fmt;            // 0 = PlanarQ6, 1 = PlanarQ8
+    uint up_hi_vec16_off;
+    uint up_meta_vec16_off;
+    uint pad0;
+    uint pad1;
+}; // 48 bytes
+
+/// Stage one 32-col sub-tile (`sub_n = sub_tile32 & 1` inside `n_tile = sub_tile32 >> 1`) of
+/// `PlanarQ6` or `PlanarQ8` using 64 threads (`2` simdgroups: `local_sg in {0, 1}`, `lane in 0..31`)
+/// into `dst_wgt[32 * 64]` (`4 KiB`).
+inline void nn_planar_stage_sub32_group64(device const uchar* w_raw,
+                                          uint fmt,
+                                          uint hi_vec16_off,
+                                          uint meta_vec16_off,
+                                          uint k_groups,
+                                          uint sub_tile32,
+                                          uint g,
+                                          ushort local_sg,
+                                          ushort lane,
+                                          threadgroup half* dst_wgt) {
+    const uint hk = uint(local_sg);
+    const short2 coord = nn_w4a8_coord(lane);
+    const uint cx = uint(coord.x >> 2);
+    const uint cy = uint(coord.y);
+    const bool odd = (lane & 1u) != 0u;
+    device const uint* meta =
+        reinterpret_cast<device const uint*>(w_raw + (ulong(meta_vec16_off) << 4u));
+    device const uint* m_sub =
+        meta + (ulong(sub_tile32) * ulong(k_groups) + ulong(g)) * 32ul;
+
+    uint4 wv0;
+    uint4 wv1;
+    if (fmt == 0u) {
+        const ulong hk_off =
+            (((ulong(sub_tile32) * ulong(k_groups) + ulong(g)) * 2ul + ulong(hk)) * 2ul) * 32ul;
+        device const uint2* p_lo = reinterpret_cast<device const uint2*>(w_raw) + hk_off;
+        device const uint* p_hi =
+            reinterpret_cast<device const uint*>(w_raw + (ulong(hi_vec16_off) << 4u)) + hk_off;
+        wv0 = nn_planar_q6_expand_lane(p_lo[uint(lane)], p_hi[uint(lane)]);
+        wv1 = nn_planar_q6_expand_lane(p_lo[32u + uint(lane)], p_hi[32u + uint(lane)]);
+    } else {
+        device const uint4* p_hk =
+            reinterpret_cast<device const uint4*>(w_raw)
+            + (((ulong(sub_tile32) * ulong(k_groups) + ulong(g)) * 2ul + ulong(hk)) * 2ul) * 32ul;
+        wv0 = p_hk[uint(lane)] ^ uint4(0x80808080u);
+        wv1 = p_hk[32u + uint(lane)] ^ uint4(0x80808080u);
+    }
+
+    half2 s2[4];
+    half2 b2[4];
+    #pragma unroll
+    for (uint q = 0u; q < 4u; ++q) {
+        const uint sb = m_sub[cy + 8u * q];
+        s2[q] = half2(half(as_type<float>(sb << 16u)));
+        b2[q] = half2(half(as_type<float>(sb & 0xffff0000u)));
+    }
+
+    #pragma unroll
+    for (uint t = 0u; t < 2u; ++t) {
+        const uint4 wv = (t == 0u) ? wv0 : wv1;
+        const uint k_off = hk * 32u + t * 16u + (cx >> 1u) * 8u + (odd ? 4u : 0u);
+        #pragma unroll
+        for (uint q = 0u; q < 4u; ++q) {
+            const uint u = wv[q];
+            const uint send = odd ? (u & 0xffffu) : (u >> 16u);
+            const uint peer = simd_shuffle_xor(send, 1u);
+            const uint ev16 = odd ? peer : (u & 0xffffu);
+            const uint od16 = odd ? (u >> 16u) : peer;
+            *reinterpret_cast<threadgroup half4*>(dst_wgt + (cy + 8u * q) * 64u + k_off) =
+                nn_planar_q8_dequant4_ev_od(ev16, od16, s2[q], b2[q]);
+        }
+    }
+}
+
+/// 1-pass `8 KiB` TG-SRAM fused `SiLU(x @ W_gate^T) * (x @ W_up^T)` prefill kernel
+/// (`BM = 64 = 4 SGs x 16 rows, BN = 32, BK = 64`) reading `x` (`RawBf16Act` or `RawF16Act`)
+/// once and eliminating intermediate `gate`/`up` DRAM materialization.
+template <typename ActT, typename OutT>
+kernel void planar_gate_up_swiglu_tensor_m64_kernel(
+    device const ActT* x [[buffer(0)]],
+    device const uchar* w_gate [[buffer(1)]],
+    device const uchar* w_up [[buffer(2)]],
+    device OutT* out [[buffer(3)]],
+    constant PlanarGateUpSwigluParams& p [[buffer(4)]],
+    uint3 grid [[threadgroup_position_in_grid]],
+    uint3 grid_size [[threadgroups_per_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr uint SG_ROWS = 16u;
+    constexpr uint BM = 64u;
+    constexpr uint BN = 32u;
+    constexpr uint BK = 64u;
+
+    const uint rows = p.rows;
+    const uint out_features = p.out_features;
+    const uint in_features = p.in_features;
+    const uint out_stride = (p.out_stride != 0u) ? p.out_stride : out_features;
+    const uint k_groups = in_features >> 6u;
+    if (rows == 0u || out_features == 0u || k_groups == 0u) {
+        return;
+    }
+
+    const uint2 swiz = nn_q4_swizzle_tile<8u>(grid.x, grid.y, grid_size.x, grid_size.y);
+    const uint sub_tile32 = swiz.x;
+    const uint col_base = sub_tile32 * BN;
+    const uint row_base = swiz.y * BM;
+    if (row_base >= rows || col_base >= out_features) {
+        return;
+    }
+
+    alignas(16) threadgroup half wgt_gate[BN * BK];
+    alignas(16) threadgroup half wgt_up[BN * BK];
+
+    const uint sg_row_base = row_base + uint(sg) * SG_ROWS;
+    const bool owns_rows = sg_row_base < rows;
+    const uint sg_valid_rows = owns_rows ? min(SG_ROWS, rows - sg_row_base) : 1u;
+    const uint safe_sg_row_base = owns_rows ? sg_row_base : 0u;
+
+    constexpr auto desc_acc = matmul2d_descriptor(
+        static_cast<int>(SG_ROWS),
+        static_cast<int>(BN),
+        static_cast<int>(BK),
+        false,
+        true,
+        false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc_set = matmul2d_descriptor(
+        static_cast<int>(SG_ROWS),
+        static_cast<int>(BN),
+        static_cast<int>(BK),
+        false,
+        true,
+        false,
+        matmul2d_descriptor::mode::multiply);
+    matmul2d<desc_acc, execution_simdgroups<1>> op;
+    matmul2d<desc_set, execution_simdgroups<1>> op_set;
+
+    device ActT* x_sg = const_cast<device ActT*>(x) + ulong(safe_sg_row_base) * ulong(in_features);
+    auto a0 = tensor(x_sg,
+                     dextents<int32_t, 2>((int)BK, (int)sg_valid_rows),
+                     array<int, 2>({1, (int)in_features}));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> bt_gate(
+        wgt_gate, dextents<int32_t, 2>((int)BK, (int)BN), array<int, 2>({1, (int)BK}));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> bt_up(
+        wgt_up, dextents<int32_t, 2>((int)BK, (int)BN), array<int, 2>({1, (int)BK}));
+    auto bg0 = bt_gate.slice<BK, BN>(0, 0);
+    auto bu0 = bt_up.slice<BK, BN>(0, 0);
+    auto acc_gate = op.template get_destination_cooperative_tensor<decltype(a0), decltype(bg0), float>();
+    auto acc_up = op.template get_destination_cooperative_tensor<decltype(a0), decltype(bu0), float>();
+
+    const bool load_up = (sg >= 2u);
+    const ushort local_sg = ushort(sg & 1u);
+    device const uchar* my_w = load_up ? w_up : w_gate;
+    const uint my_fmt = load_up ? p.up_fmt : p.gate_fmt;
+    const uint my_hi = load_up ? p.up_hi_vec16_off : p.gate_hi_vec16_off;
+    const uint my_meta = load_up ? p.up_meta_vec16_off : p.gate_meta_vec16_off;
+    threadgroup half* my_stage = load_up ? wgt_up : wgt_gate;
+
+    for (uint g = 0u; g < k_groups; ++g) {
+        nn_planar_stage_sub32_group64(
+            my_w, my_fmt, my_hi, my_meta, k_groups, sub_tile32, g, local_sg, lane, my_stage);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (owns_rows) {
+            auto a_slice = tensor(x_sg + ulong(g * BK),
+                                  dextents<int32_t, 2>((int)BK, (int)sg_valid_rows),
+                                  array<int, 2>({1, (int)in_features}));
+            if (g == 0u) {
+                op_set.run(a_slice, bg0, acc_gate);
+                op_set.run(a_slice, bu0, acc_up);
+            } else {
+                op.run(a_slice, bg0, acc_gate);
+                op.run(a_slice, bu0, acc_up);
+            }
+        }
+        if (g + 1u < k_groups) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (!owns_rows) {
+        return;
+    }
+    const uint tile_cols = min(BN, out_features - col_base);
+    auto out_ct = op.template get_destination_cooperative_tensor<decltype(a0), decltype(bg0), OutT>();
+    #pragma unroll
+    for (ushort i = 0; i < acc_gate.get_capacity(); ++i) {
+        if (acc_gate.is_valid_element(i)) {
+            const float gv = acc_gate[i];
+            const float uv = acc_up[i];
+            out_ct[i] = OutT((gv / (1.0f + exp(-gv))) * uv);
+        }
+    }
+    auto tile = tensor(out + ulong(sg_row_base) * ulong(out_stride) + ulong(col_base),
+                       dextents<int32_t, 2>((int)tile_cols, (int)sg_valid_rows),
+                       array<int, 2>({1, (int)out_stride}));
+    out_ct.store(tile);
+}
+
+template [[host_name("planar_gate_up_swiglu_tensor_bf16a_m64")]]
+kernel void planar_gate_up_swiglu_tensor_m64_kernel<bfloat, float>(
+    device const bfloat*, device const uchar*, device const uchar*,
+    device float*, constant PlanarGateUpSwigluParams&, uint3, uint3, ushort, ushort);
+template [[host_name("planar_gate_up_swiglu_tensor_bf16a_bf16_m64")]]
+kernel void planar_gate_up_swiglu_tensor_m64_kernel<bfloat, bfloat>(
+    device const bfloat*, device const uchar*, device const uchar*,
+    device bfloat*, constant PlanarGateUpSwigluParams&, uint3, uint3, ushort, ushort);
+template [[host_name("planar_gate_up_swiglu_tensor_f16a_m64")]]
+kernel void planar_gate_up_swiglu_tensor_m64_kernel<half, float>(
+    device const half*, device const uchar*, device const uchar*,
+    device float*, constant PlanarGateUpSwigluParams&, uint3, uint3, ushort, ushort);
+template [[host_name("planar_gate_up_swiglu_tensor_f16a_bf16_m64")]]
+kernel void planar_gate_up_swiglu_tensor_m64_kernel<half, bfloat>(
+    device const half*, device const uchar*, device const uchar*,
+    device bfloat*, constant PlanarGateUpSwigluParams&, uint3, uint3, ushort, ushort);

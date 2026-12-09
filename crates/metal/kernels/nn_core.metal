@@ -957,6 +957,28 @@ kernel void gpu_keepalive_touch(device uint* counter [[buffer(0)]]) {
     counter[0] += 1u;
 }
 
+// Bounded 1-thread GPU awake-spin for mid-graph host steps (`HostStepGpuMode::Awake`).
+// Polls a host-written atomic status word (`0 = PENDING`, `1 = READY`, `2 = ABORT`)
+// with `memory_order_relaxed`, strictly bounded by `max_spin_iters` so the GPU can
+// never deadlock even if never signaled.
+kernel void host_step_awake_spin(
+    device atomic_uint* status [[buffer(0)]],
+    device uint* observed [[buffer(1)]],
+    constant uint& max_spin_iters [[buffer(2)]]) {
+    for (uint iter = 0; iter < max_spin_iters; ++iter) {
+        uint val = atomic_load_explicit(status, memory_order_relaxed);
+        if (val != 0u) {
+            observed[0] = val;
+            observed[1] = iter;
+            observed[2] = 0u;
+            return;
+        }
+    }
+    observed[0] = 0u;
+    observed[1] = max_spin_iters;
+    observed[2] = 1u;
+}
+
 // Concatenate two row-major `[rows, width]` float32 tensors along the last
 // dimension into `[rows, 2 * width]`:
 //   out[row, 0..width]         = a[row, 0..width]

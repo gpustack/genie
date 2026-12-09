@@ -5999,3 +5999,569 @@ kernel void tree_verify_prep_gpu(
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Single-output BF16 HC norm & companion BF16 inter-op activation kernels
+// ---------------------------------------------------------------------------
+
+constant uint HC_BF16_FLAG_VEC4_OK = 1u;
+constant uint HC_BF16_FLAG_BRANCH_BF16 = 2u;
+constant uint HC_BF16_FLAG_WRITE_F32 = 4u;
+constant uint HC_BF16_FLAG_SRC_BF16 = 8u;
+constant uint HC_BF16_FLAG_DELTA_BF16 = 16u;
+constant uint HC_BF16_FLAG_Z_BF16 = 32u;
+
+inline ushort4 gated_hc_f32x4_to_bf16_rne(float4 v) {
+    return ushort4(
+        gated_hc_f32_to_bf16_rne(v.x),
+        gated_hc_f32_to_bf16_rne(v.y),
+        gated_hc_f32_to_bf16_rne(v.z),
+        gated_hc_f32_to_bf16_rne(v.w));
+}
+
+inline float4 gated_hc_bf16x4_to_f32(ushort4 bits) {
+    return as_type<float4>(uint4(bits) << 16u);
+}
+
+struct HcInjectRmsNormBf16Params {
+    uint tokens;
+    uint zero_padded_rows;
+    uint num_streams;
+    uint hidden_size;
+    float eps;
+    uint flags;
+    uint pad0;
+    uint pad1;
+};
+
+struct GroupedRmsNormBf16Params {
+    uint tokens;
+    uint zero_padded_rows;
+    uint num_groups;
+    uint group_dim;
+    float eps;
+    uint flags;
+    uint pad0;
+    uint pad1;
+};
+
+struct HcSplitSiluInjectBf16Params {
+    uint tokens;
+    uint zero_padded_rows;
+    uint lowrank;
+    uint num_streams;
+    uint src_stride;
+    float inv_scale;
+    uint flags;
+    uint pad0;
+};
+
+struct HcGatedMixBf16Params {
+    uint tokens;
+    uint zero_padded_rows;
+    uint num_streams;
+    uint hidden_size;
+    float inv_num_streams;
+    uint flags;
+    uint pad0;
+    uint pad1;
+};
+
+struct GdnNormSigmoidBf16Params {
+    uint rows;
+    uint zero_padded_rows;
+    uint heads;
+    uint head_dim;
+    uint z_stride;
+    uint z_col_offset;
+    float eps;
+    uint flags;
+};
+
+struct MulSigmoidBf16Params {
+    uint tokens;
+    uint zero_padded_rows;
+    uint width;
+    uint flags;
+};
+
+// Single-output fused HC residual injection + grouped RMSNorm -> FP32 `hyper_out` +
+// RNE BF16 `norm_bf16` (eliminating redundant FP32 `norm_out` writes).
+//
+// 1. `hyper_out[t, s, d] = hyper_in[t, s, d] + branch[t, d] * inject_w[t, s]`
+//    (`hyper_out` may alias `hyper_in`; `branch` may be FP32 or BF16).
+// 2. `norm_bf16[t, s, d] = bf16_rne(hyper_out[t, s, d] * rsqrt(mean(hyper_out[t, s]^2) + eps) * norm_weight[s, d])`
+// 3. Tail rows `t in tokens..zero_padded_rows` are zero-filled in `norm_bf16` without
+//    touching `hyper_in`, `hyper_out`, `branch`, or `inject_w`.
+// Grid: `(zero_padded_rows * num_streams, 1, 1)`, threadgroup: `(threads, 1, 1)`.
+kernel void hc_inject_scale_add_rmsnorm_bf16(
+    device const float* hyper_in [[buffer(0)]],
+    device const void* branch_raw [[buffer(1)]],
+    device const float* inject_w [[buffer(2)]],
+    device const float* norm_weight [[buffer(3)]],
+    device float* hyper_out [[buffer(4)]],
+    device ushort* norm_bf16 [[buffer(5)]],
+    constant HcInjectRmsNormBf16Params& p [[buffer(6)]],
+    uint tg_idx [[threadgroup_position_in_grid]],
+    uint lane [[thread_position_in_threadgroup]],
+    uint threads [[threads_per_threadgroup]]) {
+    const uint total_padded_rows = p.zero_padded_rows * p.num_streams;
+    if (tg_idx >= total_padded_rows) {
+        return;
+    }
+    const uint t = tg_idx / p.num_streams;
+    const uint s = tg_idx % p.num_streams;
+    const uint width = p.hidden_size;
+    const bool vec4_ok = ((p.flags & HC_BF16_FLAG_VEC4_OK) != 0u) && ((width & 3u) == 0u);
+    device ushort* n_dst = norm_bf16 + ulong(tg_idx) * ulong(width);
+
+    if (t >= p.tokens) {
+        if (vec4_ok) {
+            const uint quads = width >> 2u;
+            device ushort4* nd4 = reinterpret_cast<device ushort4*>(n_dst);
+            for (uint q = lane; q < quads; q += threads) {
+                nd4[q] = ushort4(0u);
+            }
+        } else {
+            for (uint i = lane; i < width; i += threads) {
+                n_dst[i] = 0u;
+            }
+        }
+        return;
+    }
+
+    const float w_s = inject_w[tg_idx];
+    const bool branch_is_bf16 = (p.flags & HC_BF16_FLAG_BRANCH_BF16) != 0u;
+    device const float* h_src = hyper_in + ulong(tg_idx) * ulong(width);
+    device const float* nw = norm_weight + ulong(s) * ulong(width);
+    device float* h_dst = hyper_out + ulong(tg_idx) * ulong(width);
+
+    threadgroup float simd_totals[GATED_HC_MAX_SIMDGROUPS];
+    const uint num_sg = threads >> 5u;
+
+    // Fast register-cached `float4` -> `ushort4` path (`threads == 256`, `width <= 2048`):
+    // holds updated FP32 `hyper_out` in registers so `hyper_out` is never re-read from DRAM.
+    if (threads == 256u && vec4_ok && width <= 2048u) {
+        const uint quads = width >> 2u;
+        device const float4* hs4 = reinterpret_cast<device const float4*>(h_src);
+        device const float4* nw4 = reinterpret_cast<device const float4*>(nw);
+        device float4* hd4 = reinterpret_cast<device float4*>(h_dst);
+        device ushort4* nd4 = reinterpret_cast<device ushort4*>(n_dst);
+
+        float partial = 0.0f;
+        float4 u0 = float4(0.0f);
+        float4 u1 = float4(0.0f);
+        const uint q1 = 256u + lane;
+
+        if (branch_is_bf16) {
+            device const ushort4* bs4 = reinterpret_cast<device const ushort4*>(
+                static_cast<device const ushort*>(branch_raw) + ulong(t) * ulong(width));
+            if (lane < quads) {
+                u0 = fma(gated_hc_bf16x4_to_f32(bs4[lane]), w_s, hs4[lane]);
+                hd4[lane] = u0;
+                partial = fma(u0.x, u0.x, fma(u0.y, u0.y, fma(u0.z, u0.z, u0.w * u0.w)));
+            }
+            if (q1 < quads) {
+                u1 = fma(gated_hc_bf16x4_to_f32(bs4[q1]), w_s, hs4[q1]);
+                hd4[q1] = u1;
+                partial = fma(u1.x, u1.x, fma(u1.y, u1.y, fma(u1.z, u1.z, fma(u1.w, u1.w, partial))));
+            }
+        } else {
+            device const float4* bs4 = reinterpret_cast<device const float4*>(
+                static_cast<device const float*>(branch_raw) + ulong(t) * ulong(width));
+            if (lane < quads) {
+                u0 = fma(bs4[lane], w_s, hs4[lane]);
+                hd4[lane] = u0;
+                partial = fma(u0.x, u0.x, fma(u0.y, u0.y, fma(u0.z, u0.z, u0.w * u0.w)));
+            }
+            if (q1 < quads) {
+                u1 = fma(bs4[q1], w_s, hs4[q1]);
+                hd4[q1] = u1;
+                partial = fma(u1.x, u1.x, fma(u1.y, u1.y, fma(u1.z, u1.z, fma(u1.w, u1.w, partial))));
+            }
+        }
+
+        partial = simd_sum(partial);
+        if ((lane & 31u) == 0u) {
+            simd_totals[lane >> 5u] = partial;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint sg_lane = lane & 31u;
+        const float sum = simd_sum(sg_lane < 8u ? simd_totals[sg_lane] : 0.0f);
+        const float inv_rms = rsqrt(sum / float(width) + p.eps);
+
+        if (lane < quads) {
+            nd4[lane] = gated_hc_f32x4_to_bf16_rne((u0 * inv_rms) * nw4[lane]);
+        }
+        if (q1 < quads) {
+            nd4[q1] = gated_hc_f32x4_to_bf16_rne((u1 * inv_rms) * nw4[q1]);
+        }
+        return;
+    }
+
+    float partial = 0.0f;
+    if (branch_is_bf16) {
+        device const ushort* b16 = static_cast<device const ushort*>(branch_raw) + ulong(t) * ulong(width);
+        for (uint i = lane; i < width; i += threads) {
+            const float u = fma(gated_hc_bf16_to_f32(b16[i]), w_s, h_src[i]);
+            h_dst[i] = u;
+            partial = fma(u, u, partial);
+        }
+    } else {
+        device const float* b32 = static_cast<device const float*>(branch_raw) + ulong(t) * ulong(width);
+        for (uint i = lane; i < width; i += threads) {
+            const float u = fma(b32[i], w_s, h_src[i]);
+            h_dst[i] = u;
+            partial = fma(u, u, partial);
+        }
+    }
+    partial = simd_sum(partial);
+
+    float sum = partial;
+    if (num_sg > 1u) {
+        if ((lane & 31u) == 0u) {
+            simd_totals[lane >> 5u] = partial;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint sg_lane = lane & 31u;
+        sum = simd_sum(sg_lane < num_sg ? simd_totals[sg_lane] : 0.0f);
+    }
+
+    const float inv_rms = rsqrt(sum / float(width) + p.eps);
+    for (uint i = lane; i < width; i += threads) {
+        n_dst[i] = gated_hc_f32_to_bf16_rne(h_dst[i] * inv_rms * nw[i]);
+    }
+}
+
+// Grouped RMSNorm over FP32 `[tokens, num_groups, group_dim]` -> RNE BF16
+// `[zero_padded_rows, num_groups, group_dim]` with optional tail zero-padding.
+// Grid: `(zero_padded_rows * num_groups, 1, 1)`, threadgroup: `(threads, 1, 1)`.
+kernel void grouped_rmsnorm_bf16(
+    device const float* x [[buffer(0)]],
+    device const float* weight [[buffer(1)]],
+    device ushort* out_bf16 [[buffer(2)]],
+    constant GroupedRmsNormBf16Params& p [[buffer(3)]],
+    uint tg_idx [[threadgroup_position_in_grid]],
+    uint lane [[thread_position_in_threadgroup]],
+    uint threads [[threads_per_threadgroup]]) {
+    const uint total_padded_rows = p.zero_padded_rows * p.num_groups;
+    if (tg_idx >= total_padded_rows) {
+        return;
+    }
+    const uint t = tg_idx / p.num_groups;
+    const uint g = tg_idx % p.num_groups;
+    const uint width = p.group_dim;
+    const bool vec4_ok = ((p.flags & HC_BF16_FLAG_VEC4_OK) != 0u) && ((width & 3u) == 0u);
+    device ushort* dst = out_bf16 + ulong(tg_idx) * ulong(width);
+
+    if (t >= p.tokens) {
+        if (vec4_ok) {
+            const uint quads = width >> 2u;
+            device ushort4* dst4 = reinterpret_cast<device ushort4*>(dst);
+            for (uint q = lane; q < quads; q += threads) {
+                dst4[q] = ushort4(0u);
+            }
+        } else {
+            for (uint i = lane; i < width; i += threads) {
+                dst[i] = 0u;
+            }
+        }
+        return;
+    }
+
+    device const float* src = x + ulong(tg_idx) * ulong(width);
+    device const float* w = weight + ulong(g) * ulong(width);
+    threadgroup float simd_totals[GATED_HC_MAX_SIMDGROUPS];
+    const uint num_sg = threads >> 5u;
+
+    if (threads == 256u && vec4_ok && width <= 2048u) {
+        const uint quads = width >> 2u;
+        device const float4* src4 = reinterpret_cast<device const float4*>(src);
+        device const float4* w4 = reinterpret_cast<device const float4*>(w);
+        device ushort4* dst4 = reinterpret_cast<device ushort4*>(dst);
+        float partial = 0.0f;
+        float4 v0 = float4(0.0f);
+        float4 v1 = float4(0.0f);
+        const uint q1 = 256u + lane;
+        if (lane < quads) {
+            v0 = src4[lane];
+            partial = fma(v0.x, v0.x, fma(v0.y, v0.y, fma(v0.z, v0.z, v0.w * v0.w)));
+        }
+        if (q1 < quads) {
+            v1 = src4[q1];
+            partial = fma(v1.x, v1.x, fma(v1.y, v1.y, fma(v1.z, v1.z, fma(v1.w, v1.w, partial))));
+        }
+        partial = simd_sum(partial);
+        if ((lane & 31u) == 0u) {
+            simd_totals[lane >> 5u] = partial;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint sg_lane = lane & 31u;
+        const float sum = simd_sum(sg_lane < 8u ? simd_totals[sg_lane] : 0.0f);
+        const float inv_rms = rsqrt(sum / float(width) + p.eps);
+        if (lane < quads) {
+            dst4[lane] = gated_hc_f32x4_to_bf16_rne((v0 * inv_rms) * w4[lane]);
+        }
+        if (q1 < quads) {
+            dst4[q1] = gated_hc_f32x4_to_bf16_rne((v1 * inv_rms) * w4[q1]);
+        }
+        return;
+    }
+
+    float partial = 0.0f;
+    for (uint i = lane; i < width; i += threads) {
+        const float v = src[i];
+        partial = fma(v, v, partial);
+    }
+    partial = simd_sum(partial);
+
+    float sum = partial;
+    if (num_sg > 1u) {
+        if ((lane & 31u) == 0u) {
+            simd_totals[lane >> 5u] = partial;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint sg_lane = lane & 31u;
+        sum = simd_sum(sg_lane < num_sg ? simd_totals[sg_lane] : 0.0f);
+    }
+
+    const float inv_rms = rsqrt(sum / float(width) + p.eps);
+    for (uint i = lane; i < width; i += threads) {
+        dst[i] = gated_hc_f32_to_bf16_rne(src[i] * inv_rms * w[i]);
+    }
+}
+
+// Fused HC `[tokens, src_stride]` (`FP32` or `BF16`) ->
+// - `down_bf16[t, c] = bf16_rne(silu(src[t, c] * inv_scale))` for `c < lowrank`
+//   (zero-padded for `t in tokens..zero_padded_rows`)
+// - `inject_out[t, s] = 2.0 * sigmoid(src[t, lowrank + s] * inv_scale)` for `s < num_streams`
+// Grid: `(ceil_div(lowrank + num_streams, 128), zero_padded_rows, 1)`, TG: `(128, 1, 1)`.
+kernel void hc_split_silu_inject_to_bf16(
+    device const void* src_raw [[buffer(0)]],
+    device ushort* down_bf16 [[buffer(1)]],
+    device float* inject_out [[buffer(2)]],
+    constant HcSplitSiluInjectBf16Params& p [[buffer(3)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint row = tgpig.y;
+    const uint col = tgpig.x * 128u + tid;
+    const uint total_cols = p.lowrank + p.num_streams;
+    if (row >= p.zero_padded_rows || col >= total_cols) {
+        return;
+    }
+    if (row >= p.tokens) {
+        if (col < p.lowrank) {
+            down_bf16[ulong(row) * ulong(p.lowrank) + ulong(col)] = 0u;
+        }
+        return;
+    }
+    const ulong src_idx = ulong(row) * ulong(p.src_stride) + ulong(col);
+    float raw_val;
+    if ((p.flags & HC_BF16_FLAG_SRC_BF16) != 0u) {
+        raw_val = gated_hc_bf16_to_f32(static_cast<device const ushort*>(src_raw)[src_idx]);
+    } else {
+        raw_val = static_cast<device const float*>(src_raw)[src_idx];
+    }
+    const float v = raw_val * p.inv_scale;
+    if (col < p.lowrank) {
+        const float act = v / (1.0f + exp(-v));
+        down_bf16[ulong(row) * ulong(p.lowrank) + ulong(col)] = gated_hc_f32_to_bf16_rne(act);
+    } else {
+        const uint s = col - p.lowrank;
+        inject_out[ulong(row) * ulong(p.num_streams) + ulong(s)] = 2.0f / (1.0f + exp(-v));
+    }
+}
+
+// BF16-native gated stream mixer reading `normed_bf16` (`[tokens, num_streams, hidden_size]`)
+// and `up_gate` (`FP32` or `BF16`), writing RNE BF16 `mixed_bf16` (`[zero_padded_rows, hidden_size]`)
+// and optionally FP32 `mixed_f32` (`[tokens, hidden_size]`) when `HC_BF16_FLAG_WRITE_F32` is set.
+// Grid: `(ceil_div(work_cols, 128), zero_padded_rows, 1)`, TG: `(128, 1, 1)` where
+// `work_cols = hidden_size / 4` when `HC_BF16_FLAG_VEC4_OK` is set, else `hidden_size`.
+kernel void hc_gated_mix_bf16(
+    device const ushort* normed_bf16 [[buffer(0)]],
+    device const void* up_gate_raw [[buffer(1)]],
+    device ushort* mixed_bf16 [[buffer(2)]],
+    device float* mixed_f32 [[buffer(3)]],
+    constant HcGatedMixBf16Params& p [[buffer(4)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint row = tgpig.y;
+    const uint idx = tgpig.x * 128u + tid;
+    if (row >= p.zero_padded_rows) {
+        return;
+    }
+    const bool vec4_ok = ((p.flags & HC_BF16_FLAG_VEC4_OK) != 0u) && ((p.hidden_size & 3u) == 0u);
+    const bool up_is_bf16 = (p.flags & HC_BF16_FLAG_SRC_BF16) != 0u;
+    const bool write_f32 = (p.flags & HC_BF16_FLAG_WRITE_F32) != 0u;
+
+    if (vec4_ok) {
+        const uint quads = p.hidden_size >> 2u;
+        if (idx >= quads) {
+            return;
+        }
+        device ushort4* dst_bf16 = reinterpret_cast<device ushort4*>(mixed_bf16);
+        const ulong out_idx = ulong(row) * ulong(quads) + ulong(idx);
+        if (row >= p.tokens) {
+            dst_bf16[out_idx] = ushort4(0u);
+            return;
+        }
+        device const ushort4* norm4 = reinterpret_cast<device const ushort4*>(normed_bf16);
+        const ulong base = ulong(row) * ulong(p.num_streams) * ulong(quads) + ulong(idx);
+        float4 acc = float4(0.0f);
+        if (up_is_bf16) {
+            device const ushort4* up4 = static_cast<device const ushort4*>(up_gate_raw);
+            for (uint s = 0u; s < p.num_streams; ++s) {
+                const ulong si = base + ulong(s) * ulong(quads);
+                const float4 u = gated_hc_bf16x4_to_f32(up4[si]);
+                const float4 g = 1.0f / (1.0f + exp(-u));
+                acc = fma(g, gated_hc_bf16x4_to_f32(norm4[si]), acc);
+            }
+        } else {
+            device const float4* up4 = static_cast<device const float4*>(up_gate_raw);
+            for (uint s = 0u; s < p.num_streams; ++s) {
+                const ulong si = base + ulong(s) * ulong(quads);
+                const float4 g = 1.0f / (1.0f + exp(-up4[si]));
+                acc = fma(g, gated_hc_bf16x4_to_f32(norm4[si]), acc);
+            }
+        }
+        const float4 res = acc * p.inv_num_streams;
+        dst_bf16[out_idx] = gated_hc_f32x4_to_bf16_rne(res);
+        if (write_f32) {
+            reinterpret_cast<device float4*>(mixed_f32)[out_idx] = res;
+        }
+        return;
+    }
+
+    if (idx >= p.hidden_size) {
+        return;
+    }
+    const ulong out_idx = ulong(row) * ulong(p.hidden_size) + ulong(idx);
+    if (row >= p.tokens) {
+        mixed_bf16[out_idx] = 0u;
+        return;
+    }
+    const ulong base = ulong(row) * ulong(p.num_streams) * ulong(p.hidden_size) + ulong(idx);
+    float acc = 0.0f;
+    if (up_is_bf16) {
+        device const ushort* up16 = static_cast<device const ushort*>(up_gate_raw);
+        for (uint s = 0u; s < p.num_streams; ++s) {
+            const ulong si = base + ulong(s) * ulong(p.hidden_size);
+            const float g = 1.0f / (1.0f + exp(-gated_hc_bf16_to_f32(up16[si])));
+            acc = fma(g, gated_hc_bf16_to_f32(normed_bf16[si]), acc);
+        }
+    } else {
+        device const float* up32 = static_cast<device const float*>(up_gate_raw);
+        for (uint s = 0u; s < p.num_streams; ++s) {
+            const ulong si = base + ulong(s) * ulong(p.hidden_size);
+            const float g = 1.0f / (1.0f + exp(-up32[si]));
+            acc = fma(g, gated_hc_bf16_to_f32(normed_bf16[si]), acc);
+        }
+    }
+    const float res = acc * p.inv_num_streams;
+    mixed_bf16[out_idx] = gated_hc_f32_to_bf16_rne(res);
+    if (write_f32) {
+        mixed_f32[out_idx] = res;
+    }
+}
+
+// Fused per-head `RMSNorm(delta_out, norm_weight, eps) * sigmoid(z)` -> contiguous row-major
+// RNE BF16 `out_bf16` (`head_dim == 128`) with optional tail zero-padding (`zero_padded_rows`).
+// Supports FP32 or BF16 `delta_out` and dense FP32 or dense/strided BF16 `z`.
+// Grid: `(ceil_div(heads, 4), zero_padded_rows, 1)`, threadgroup: `(128, 1, 1)`.
+kernel void gdn_norm_sigmoid_to_bf16(
+    device const void* delta_raw [[buffer(0)]],
+    device const void* z_raw [[buffer(1)]],
+    device const float* norm_weight [[buffer(2)]],
+    device ushort* out_bf16 [[buffer(3)]],
+    constant GdnNormSigmoidBf16Params& p [[buffer(4)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    const uint head = tgpig.x * 4u + uint(sg);
+    const uint row = tgpig.y;
+    if (row >= p.zero_padded_rows || head >= p.heads || p.head_dim != 128u) {
+        return;
+    }
+    const uint cols = p.heads * 128u;
+    const ulong base = ulong(row) * ulong(cols) + ulong(head * 128u);
+    const uint off = uint(lane) * 4u;
+    device ushort4* dst4 = reinterpret_cast<device ushort4*>(out_bf16 + base + off);
+
+    if (row >= p.rows) {
+        *dst4 = ushort4(0u);
+        return;
+    }
+
+    float4 d4;
+    if ((p.flags & HC_BF16_FLAG_DELTA_BF16) != 0u) {
+        device const ushort* d16 = static_cast<device const ushort*>(delta_raw) + base + off;
+        d4 = gated_hc_bf16x4_to_f32(*reinterpret_cast<device const ushort4*>(d16));
+    } else {
+        device const float* d32 = static_cast<device const float*>(delta_raw) + base + off;
+        d4 = *reinterpret_cast<device const float4*>(d32);
+    }
+
+    float4 z4;
+    if ((p.flags & HC_BF16_FLAG_Z_BF16) != 0u) {
+        device const ushort* z16 = static_cast<device const ushort*>(z_raw)
+            + ulong(row) * ulong(p.z_stride)
+            + ulong(p.z_col_offset + head * 128u + off);
+        z4 = gated_hc_bf16x4_to_f32(*reinterpret_cast<device const ushort4*>(z16));
+    } else {
+        device const float* z32 = static_cast<device const float*>(z_raw)
+            + ulong(row) * ulong(p.z_stride)
+            + ulong(p.z_col_offset + head * 128u + off);
+        z4 = *reinterpret_cast<device const float4*>(z32);
+    }
+
+    const float4 w4 = *reinterpret_cast<device const float4*>(norm_weight + off);
+    const float sq = fma(d4.x, d4.x, fma(d4.y, d4.y, fma(d4.z, d4.z, d4.w * d4.w)));
+    const float inv_rms = rsqrt(simd_sum(sq) * (1.0f / 128.0f) + p.eps);
+    const float4 sig_z = 1.0f / (1.0f + exp(-z4));
+    const float4 y4 = (d4 * inv_rms) * w4 * sig_z;
+    *dst4 = gated_hc_f32x4_to_bf16_rne(y4);
+}
+
+// Fused `out_bf16[t, d] = bf16_rne(x[t, d] * sigmoid(gate[t, d]))` with optional
+// tail zero-padding (`t in tokens..zero_padded_rows`).
+// Grid: `(ceil_div(work_cols, 128), zero_padded_rows, 1)`, TG: `(128, 1, 1)`.
+kernel void mul_sigmoid_to_bf16(
+    device const float* x [[buffer(0)]],
+    device const float* gate [[buffer(1)]],
+    device ushort* out_bf16 [[buffer(2)]],
+    constant MulSigmoidBf16Params& p [[buffer(3)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint row = tgpig.y;
+    const uint idx = tgpig.x * 128u + tid;
+    if (row >= p.zero_padded_rows) {
+        return;
+    }
+    const bool vec4_ok = ((p.flags & HC_BF16_FLAG_VEC4_OK) != 0u) && ((p.width & 3u) == 0u);
+    if (vec4_ok) {
+        const uint quads = p.width >> 2u;
+        if (idx >= quads) {
+            return;
+        }
+        const ulong out_idx = ulong(row) * ulong(quads) + ulong(idx);
+        device ushort4* dst4 = reinterpret_cast<device ushort4*>(out_bf16);
+        if (row >= p.tokens) {
+            dst4[out_idx] = ushort4(0u);
+            return;
+        }
+        const float4 xv = reinterpret_cast<device const float4*>(x)[out_idx];
+        const float4 gv = reinterpret_cast<device const float4*>(gate)[out_idx];
+        const float4 yv = xv / (1.0f + exp(-gv));
+        dst4[out_idx] = gated_hc_f32x4_to_bf16_rne(yv);
+        return;
+    }
+    if (idx >= p.width) {
+        return;
+    }
+    const ulong out_idx = ulong(row) * ulong(p.width) + ulong(idx);
+    if (row >= p.tokens) {
+        out_bf16[out_idx] = 0u;
+        return;
+    }
+    out_bf16[out_idx] = gated_hc_f32_to_bf16_rne(x[out_idx] / (1.0f + exp(-gate[out_idx])));
+}

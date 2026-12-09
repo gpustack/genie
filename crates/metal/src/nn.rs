@@ -32,6 +32,7 @@ pub mod dsa;
 mod fused_mlp;
 mod fwht32;
 pub mod gated_hc;
+pub mod hc_bf16;
 pub mod host_step;
 pub mod ihc_engram;
 mod keepalive;
@@ -162,6 +163,14 @@ pub use gated_hc::{
     QSA_DECODE_PREP_BF16_BATCHED4_KERNEL, QSA_MULTIROW_PREP_BF16_BATCHED4_KERNEL,
     QSA_MULTIROW_PREP_INT8_BATCHED4_KERNEL, ROW_CACHE_GATHER_Q4G64_F32_KERNEL,
     ROW_CACHE_SENTINEL_SLOT, SCALAR_SIGMOID_GATE_ADD_KERNEL, TREE_VERIFY_PREP_GPU_KERNEL,
+};
+pub use hc_bf16::{
+    encode_gdn_norm_sigmoid_to_bf16_into, encode_grouped_rmsnorm_bf16_into,
+    encode_hc_gated_mix_bf16_into, encode_hc_inject_scale_add_rmsnorm_bf16_into,
+    encode_hc_split_silu_inject_to_bf16_into, encode_mul_sigmoid_to_bf16_into,
+    required_hc_bf16_kernels, GDN_NORM_SIGMOID_TO_BF16_KERNEL, GROUPED_RMSNORM_BF16_KERNEL,
+    HC_BF16_KERNELS, HC_GATED_MIX_BF16_KERNEL, HC_INJECT_SCALE_ADD_RMSNORM_BF16_KERNEL,
+    HC_SPLIT_SILU_INJECT_TO_BF16_KERNEL, MUL_SIGMOID_TO_BF16_KERNEL,
 };
 pub use host_step::{
     HostBufferMutView, HostBufferView, HostStepError, HostStepMode, HostStepRunner, HostStepTicket,
@@ -2408,6 +2417,21 @@ impl Device {
     where
         F: Fn(*mut c_void, usize) + Send + Sync + 'static,
     {
+        self.buffer_zero_copy_with_residency(ptr, bytes, true, deallocator)
+    }
+
+    /// Internal zero-copy wrapper allowing demand-paged virtual arenas to opt out
+    /// of eager `MTLResidencySet` registration before the allocation is tracked.
+    pub(crate) fn buffer_zero_copy_with_residency<F>(
+        &self,
+        ptr: NonNull<c_void>,
+        bytes: usize,
+        include_in_residency: bool,
+        deallocator: F,
+    ) -> Result<Buffer, GpuError>
+    where
+        F: Fn(*mut c_void, usize) + Send + Sync + 'static,
+    {
         let inner = self
             .metal
             .new_buffer_with_bytes_no_copy_with_deallocator(
@@ -2417,7 +2441,11 @@ impl Device {
                 deallocator,
             )
             .ok_or(GpuError::AllocationFailed { bytes })?;
-        let _keepalive = self.keepalive.shared().register_buffer(&inner, bytes);
+        let _keepalive = self.keepalive.shared().register_buffer_with_residency(
+            &inner,
+            bytes,
+            include_in_residency,
+        );
         Ok(Buffer {
             inner,
             span: Range {

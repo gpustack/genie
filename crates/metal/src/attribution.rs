@@ -245,6 +245,49 @@ impl KernelFamily {
             | "moe_interleave_w13_slots"
             | "f32_to_i8_g64"
             | "bf16_to_i8_g64"
+            | "f16_to_i8_g64"
+            | "q6_repack_planar_g64"
+            | "q8_repack_planar_g64"
+            | "q6_planar_matmul_tensor_bf16a_m128"
+            | "q6_planar_matmul_tensor_bf16a_bf16_m128"
+            | "q6_planar_matmul_tensor_bf16a_m64"
+            | "q6_planar_matmul_tensor_bf16a_bf16_m64"
+            | "q6_planar_matmul_tensor_f16a_m128"
+            | "q6_planar_matmul_tensor_f16a_bf16_m128"
+            | "q6_planar_matmul_tensor_f16a_m64"
+            | "q6_planar_matmul_tensor_f16a_bf16_m64"
+            | "q8_planar_matmul_tensor_bf16a_m128"
+            | "q8_planar_matmul_tensor_bf16a_bf16_m128"
+            | "q8_planar_matmul_tensor_bf16a_m64"
+            | "q8_planar_matmul_tensor_bf16a_bf16_m64"
+            | "q8_planar_matmul_tensor_f16a_m128"
+            | "q8_planar_matmul_tensor_f16a_bf16_m128"
+            | "q8_planar_matmul_tensor_f16a_m64"
+            | "q8_planar_matmul_tensor_f16a_bf16_m64"
+            | "q8_matmul_tensor_w8a8"
+            | "q8_matmul_tensor_w8a8_bf16"
+            | "q8_matmul_tensor_w8a8_m64"
+            | "q8_matmul_tensor_w8a8_bf16_m64"
+            | "q8_planar_matmul_tensor_w8a8"
+            | "q8_planar_matmul_tensor_w8a8_bf16"
+            | "q8_planar_matmul_tensor_w8a8_m64"
+            | "q8_planar_matmul_tensor_w8a8_bf16_m64"
+            | "q6_planar_matmul_tensor_w6a8"
+            | "q6_planar_matmul_tensor_w6a8_bf16"
+            | "q6_planar_matmul_tensor_w6a8_m64"
+            | "q6_planar_matmul_tensor_w6a8_bf16_m64"
+            | "planar_sibling_matmul_tensor_bf16a_m128"
+            | "planar_sibling_matmul_tensor_bf16a_bf16_m128"
+            | "planar_sibling_matmul_tensor_bf16a_m64"
+            | "planar_sibling_matmul_tensor_bf16a_bf16_m64"
+            | "planar_sibling_matmul_tensor_f16a_m128"
+            | "planar_sibling_matmul_tensor_f16a_bf16_m128"
+            | "planar_sibling_matmul_tensor_f16a_m64"
+            | "planar_sibling_matmul_tensor_f16a_bf16_m64"
+            | "planar_gate_up_swiglu_tensor_bf16a_m64"
+            | "planar_gate_up_swiglu_tensor_bf16a_bf16_m64"
+            | "planar_gate_up_swiglu_tensor_f16a_m64"
+            | "planar_gate_up_swiglu_tensor_f16a_bf16_m64"
             | "q4_matmul_tensor_w4a8"
             | "q4_matmul_tensor_w4a8_bf16"
             | "q4_matmul_tensor_w4a8_m64"
@@ -737,8 +780,13 @@ impl KernelFamily {
             | "qkv_split_qgate_qknorm_bf16"
             | "qgate_split_qknorm_f32"
             | "block_pool_mean_f32"
+            | "block_pool_rmsnorm_mrope_bf16"
+            | "block_indexer_q_rmsnorm_mrope_bf16"
+            | "block_indexer_q_f32_rmsnorm_mrope_bf16"
             | "block_indexer_score_f32"
+            | "block_indexer_score_bf16"
             | "block_indexer_score_tensor_f32"
+            | "block_indexer_score_tensor_bf16"
             | "block_indexer_topk_i32"
             | "block_sparse_gqa_f32"
             | "block_sparse_gqa_split_fp32"
@@ -753,6 +801,10 @@ impl KernelFamily {
             | "block_sparse_gqa_split_combine"
             | "block_sparse_gqa_tensor_hd256_bf16"
             | "block_sparse_gqa_tensor_hd256_int8"
+            | "block_sparse_gqa_tensor_hd256_bf16_r8"
+            | "block_sparse_gqa_tensor_hd256_int8_r8"
+            | "block_sparse_q_bf16_r8"
+            | "block_sparse_tile_list_r8"
             | "block_sparse_gqa_tensor_hd128_bf16"
             | "block_sparse_gqa_tensor_hd128_int8"
             | "block_sparse_gqa_tree_tensor_hd256_bf16"
@@ -899,6 +951,7 @@ impl KernelFamily {
             | "gdn_step_deferred_batched8_f32"
             | "gdn_norm_sigmoid_f32"
             | "gdn_norm_sigmoid_to_f16"
+            | "gdn_norm_sigmoid_to_bf16"
             | "ngram_hash_splitmix64_u32"
             | "row_cache_gather_q4g64_f32"
             | "tree_verify_prep_gpu"
@@ -920,6 +973,7 @@ impl KernelFamily {
             | "mul_sigmoid_to_f16_rowsums"
             | "mul_sigmoid_to_f16"
             | "mul_sigmoid_to_f16_g64"
+            | "mul_sigmoid_to_bf16"
             | "rmsnorm_to_f16"
             | "rmsnorm_to_f16_g64"
             | "bf16_add_rmsnorm_to_f16_g64"
@@ -939,9 +993,14 @@ impl KernelFamily {
             | "hc_inject_scale_add_rmsnorm_f32"
             | "hc_inject_scale_add_rmsnorm_f16_g64"
             | "hc_inject_scale_add_rmsnorm_f16"
+            | "hc_inject_scale_add_rmsnorm_bf16"
+            | "grouped_rmsnorm_bf16"
             | "hc_split_silu_inject_to_f16_g64"
             | "hc_split_silu_inject_to_f16"
-            | "hc_gated_mix_to_f16_g64" => Self::Other,
+            | "hc_split_silu_inject_to_bf16"
+            | "hc_gated_mix_to_f16_g64"
+            | "hc_gated_mix_bf16"
+            | "host_step_awake_spin" => Self::Other,
             _ => Self::Other,
         }
     }
@@ -1923,11 +1982,20 @@ mod tests {
             "block_sparse_gqa_split_combine",
             "block_sparse_gqa_tensor_hd256_bf16",
             "block_sparse_gqa_tensor_hd256_int8",
+            "block_sparse_gqa_tensor_hd256_bf16_r8",
+            "block_sparse_gqa_tensor_hd256_int8_r8",
+            "block_sparse_q_bf16_r8",
+            "block_sparse_tile_list_r8",
             "block_sparse_gqa_tensor_hd128_bf16",
             "block_sparse_gqa_tensor_hd128_int8",
             "block_pool_mean_f32",
+            "block_pool_rmsnorm_mrope_bf16",
+            "block_indexer_q_rmsnorm_mrope_bf16",
+            "block_indexer_q_f32_rmsnorm_mrope_bf16",
             "block_indexer_score_f32",
+            "block_indexer_score_bf16",
             "block_indexer_score_tensor_f32",
+            "block_indexer_score_tensor_bf16",
             "qsa_multirow_prep_int8_batched4_f32",
             "block_indexer_topk_i32",
             "mrope_q",
@@ -1956,6 +2024,8 @@ mod tests {
             "gdn_decode_prep_bf16_batched8_f32",
             "gdn_step_batched8_r1_f32",
             "gdn_norm_sigmoid_f32",
+            "gdn_norm_sigmoid_to_bf16",
+            "mul_sigmoid_to_bf16",
         ] {
             assert_eq!(
                 KernelFamily::classify(kernel),
@@ -1987,6 +2057,10 @@ mod tests {
             "hc_gated_mix_to_f16_g64",
             "hc_inject_scale_add_rmsnorm_f32",
             "hc_inject_scale_add_rmsnorm_f16_g64",
+            "hc_inject_scale_add_rmsnorm_bf16",
+            "grouped_rmsnorm_bf16",
+            "hc_split_silu_inject_to_bf16",
+            "hc_gated_mix_bf16",
         ] {
             assert_eq!(
                 KernelFamily::classify(kernel),

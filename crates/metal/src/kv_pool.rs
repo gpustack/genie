@@ -19,6 +19,13 @@ use crate::nn::{AttentionShape, AttentionSplitShape, Buffer, Encoder, GpuError, 
 /// Default tokens per physical KV cache page.
 pub const DEFAULT_KV_PAGE_SIZE: usize = 32;
 
+/// Default tokens per fixed-size page in [`PagedArenaPool`].
+///
+/// Divisible by both `DEFAULT_KV_PAGE_SIZE` (`32`) and block-indexer compress
+/// ratios (`4`), and aligns standard KV row strides to Apple Silicon's `16 KiB`
+/// OS VM page size for clean `madvise(MADV_FREE_REUSABLE)` reclamation.
+pub const DEFAULT_PAGED_ARENA_PAGE_TOKENS: usize = 1024;
+
 /// Paged multi-row (`q_len = 2..=16`) attention kernels in `nn_attn_paged.metal`.
 pub const PAGED_MULTIROW_KERNELS: &[&str] = &[
     "attention_multirow_paged_ds1_fp32",
@@ -311,22 +318,23 @@ mod darwin_vm {
 
     /// Mark an exclusively owned, page-aligned byte subrange as reusable so macOS
     /// drops its physical footprint without disturbing neighboring slots.
+    /// Returns the number of page-aligned bytes advised reusable.
     pub(super) fn advise_reusable(
         base: *mut u8,
         slot_start: usize,
         slot_bytes: usize,
         page: usize,
-    ) {
+    ) -> usize {
         if base.is_null() || slot_bytes == 0 || page == 0 {
-            return;
+            return 0;
         }
         let Some(slot_end) = slot_start.checked_add(slot_bytes) else {
-            return;
+            return 0;
         };
         let aligned_start = slot_start.div_ceil(page).saturating_mul(page);
         let aligned_end = (slot_end / page) * page;
         if aligned_end <= aligned_start {
-            return;
+            return 0;
         }
         let len = aligned_end - aligned_start;
         // SAFETY: `[aligned_start..aligned_end)` is strictly contained within this
@@ -339,12 +347,14 @@ mod darwin_vm {
                 MADV_FREE_REUSABLE,
             );
         }
+        len
     }
 }
 
 fn allocate_pool_buffer(
     device: &crate::nn::Device,
     alloc_bytes: usize,
+    include_in_residency: bool,
 ) -> Result<(Buffer, bool, usize), GpuError> {
     #[cfg(target_os = "macos")]
     {
@@ -352,9 +362,14 @@ fn allocate_pool_buffer(
         if alloc_bytes >= page {
             if let Some(aligned_bytes) = alloc_bytes.checked_next_multiple_of(page) {
                 if let Some(ptr) = darwin_vm::reserve_anonymous(aligned_bytes) {
-                    match device.buffer_zero_copy(ptr, aligned_bytes, |raw, len| {
-                        darwin_vm::unmap_anonymous(raw, len);
-                    }) {
+                    match device.buffer_zero_copy_with_residency(
+                        ptr,
+                        aligned_bytes,
+                        include_in_residency,
+                        |raw, len| {
+                            darwin_vm::unmap_anonymous(raw, len);
+                        },
+                    ) {
                         Ok(backing) => {
                             let view = device.buffer_view(&backing, 0, alloc_bytes)?;
                             return Ok((view, true, page));
@@ -519,7 +534,7 @@ impl KvPagePool {
             .ok_or_else(|| GpuError::Encode("KV page pool byte size overflow".into()))?;
         // A model with 0 full-attention layers still allocates a 64-byte dummy buffer.
         let alloc_bytes = total_bytes.max(64);
-        let (buffer, demand_paged, os_page_size) = allocate_pool_buffer(device, alloc_bytes)?;
+        let (buffer, demand_paged, os_page_size) = allocate_pool_buffer(device, alloc_bytes, true)?;
         // Store slots in reverse so pop() hands out 0, 1, 2, ... sequentially.
         let free_list: Vec<u32> = (0..capacity_pages as u32).rev().collect();
         Ok(Arc::new(Self {
@@ -599,7 +614,7 @@ impl KvPagePool {
         #[cfg(target_os = "macos")]
         if self.demand_paged && self.layout.slot_bytes >= self.os_page_size {
             let slot_start = (slot as usize).saturating_mul(self.layout.slot_bytes);
-            darwin_vm::advise_reusable(
+            let _ = darwin_vm::advise_reusable(
                 self.buffer.contents_ptr(),
                 slot_start,
                 self.layout.slot_bytes,
@@ -610,6 +625,384 @@ impl KvPagePool {
             .lock()
             .expect("KV page pool lock poisoned")
             .push(slot);
+    }
+}
+
+/// Telemetry snapshot for a [`PagedArenaPool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PagedArenaPoolStats {
+    pub page_tokens: usize,
+    pub used_pages: usize,
+    pub free_pages: usize,
+    pub total_minted_pages: usize,
+    pub peak_used_pages: usize,
+    pub recycled_allocations: u64,
+    pub reclaimed_bytes: u64,
+}
+
+#[derive(Debug)]
+struct PagedArenaPoolInner {
+    free_pages: Vec<u32>,
+    next_page_id: u32,
+    used_pages: usize,
+    peak_used_pages: usize,
+    recycled_allocations: u64,
+    reclaimed_bytes: u64,
+}
+
+/// Model-agnostic fixed-size page pool coordinating demand-paged virtual
+/// linear-stride KV arenas across concurrent lanes.
+///
+/// Replaces monolithic power-of-two doubling session reallocations (which cause
+/// 65K -> 131K 3x RSS spikes and synchronous CPU copies) by reserving stable
+/// demand-paged virtual arenas once per lane while leasing and recycling
+/// fixed-size token pages across lanes on demand.
+#[derive(Debug)]
+pub struct PagedArenaPool {
+    page_tokens: usize,
+    max_pages: Option<usize>,
+    inner: Mutex<PagedArenaPoolInner>,
+}
+
+impl PagedArenaPool {
+    /// Create a shared paged arena pool with fixed `page_tokens` per page and
+    /// an optional hard cap of `max_pages` across all active lanes.
+    pub fn new(page_tokens: usize, max_pages: Option<usize>) -> Result<Arc<Self>, GpuError> {
+        if page_tokens == 0 {
+            return Err(GpuError::Encode(
+                "paged arena pool requires non-zero page_tokens".into(),
+            ));
+        }
+        if max_pages == Some(0) {
+            return Err(GpuError::Encode(
+                "paged arena pool max_pages must be non-zero when bounded".into(),
+            ));
+        }
+        Ok(Arc::new(Self {
+            page_tokens,
+            max_pages,
+            inner: Mutex::new(PagedArenaPoolInner {
+                free_pages: Vec::new(),
+                next_page_id: 0,
+                used_pages: 0,
+                peak_used_pages: 0,
+                recycled_allocations: 0,
+                reclaimed_bytes: 0,
+            }),
+        }))
+    }
+
+    /// Fixed token span covered by each logical page in this pool.
+    pub const fn page_tokens(&self) -> usize {
+        self.page_tokens
+    }
+
+    /// Optional hard limit on total physical pages across all lanes.
+    pub const fn max_pages(&self) -> Option<usize> {
+        self.max_pages
+    }
+
+    /// Acquire an empty per-lane page lease bound to this pool.
+    pub fn acquire_lease(self: &Arc<Self>) -> PagedArenaLease {
+        PagedArenaLease {
+            pool: Arc::clone(self),
+            pages: Vec::new(),
+        }
+    }
+
+    /// Current page usage and cross-lane recycling counters.
+    pub fn stats(&self) -> PagedArenaPoolStats {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        PagedArenaPoolStats {
+            page_tokens: self.page_tokens,
+            used_pages: guard.used_pages,
+            free_pages: guard.free_pages.len(),
+            total_minted_pages: guard.next_page_id as usize,
+            peak_used_pages: guard.peak_used_pages,
+            recycled_allocations: guard.recycled_allocations,
+            reclaimed_bytes: guard.reclaimed_bytes,
+        }
+    }
+
+    /// Record physical bytes advised reusable back to the OS VM.
+    pub fn record_reclaimed_bytes(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.reclaimed_bytes = guard.reclaimed_bytes.saturating_add(bytes as u64);
+    }
+
+    fn allocate_pages(&self, count: usize, dst: &mut Vec<u32>) -> Result<(), GpuError> {
+        if count == 0 {
+            return Ok(());
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let from_free = count.min(guard.free_pages.len());
+        let need_mint = count - from_free;
+        if let Some(limit) = self.max_pages {
+            let new_total = (guard.next_page_id as usize).saturating_add(need_mint);
+            if new_total > limit {
+                return Err(GpuError::Encode(format!(
+                    "paged arena pool exhausted: requested {count} pages ({need_mint} new), used={}, free={}, max={limit}",
+                    guard.used_pages,
+                    guard.free_pages.len()
+                )));
+            }
+        }
+        dst.reserve(count);
+        for _ in 0..from_free {
+            let page_id = guard
+                .free_pages
+                .pop()
+                .expect("checked free_pages.len() >= from_free");
+            dst.push(page_id);
+        }
+        guard.recycled_allocations = guard.recycled_allocations.saturating_add(from_free as u64);
+        for _ in 0..need_mint {
+            let page_id = guard.next_page_id;
+            guard.next_page_id = guard
+                .next_page_id
+                .checked_add(1)
+                .ok_or_else(|| GpuError::Encode("paged arena pool page_id overflow".into()))?;
+            dst.push(page_id);
+        }
+        guard.used_pages = guard.used_pages.saturating_add(count);
+        guard.peak_used_pages = guard.peak_used_pages.max(guard.used_pages);
+        Ok(())
+    }
+
+    fn release_pages(&self, pages: &[u32]) {
+        if pages.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.free_pages.extend_from_slice(pages);
+        guard.used_pages = guard.used_pages.saturating_sub(pages.len());
+    }
+}
+
+/// Per-lane RAII lease of fixed-size pages from a shared [`PagedArenaPool`].
+///
+/// Growing a lane acquires only the newly needed fixed-size pages (never
+/// doubling). Shrinking or dropping a lane returns all freed page IDs to the
+/// pool immediately so concurrent lanes recycle them.
+#[derive(Debug)]
+pub struct PagedArenaLease {
+    pool: Arc<PagedArenaPool>,
+    pages: Vec<u32>,
+}
+
+impl PagedArenaLease {
+    /// Owning shared pool.
+    pub fn pool(&self) -> &Arc<PagedArenaPool> {
+        &self.pool
+    }
+
+    /// Number of fixed-size pages currently leased by this lane.
+    pub fn committed_pages(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// Total token capacity covered by the currently leased pages.
+    pub fn committed_tokens(&self) -> usize {
+        self.pages.len().saturating_mul(self.pool.page_tokens)
+    }
+
+    /// Leased physical page IDs in logical page order.
+    pub fn page_ids(&self) -> &[u32] {
+        &self.pages
+    }
+
+    /// Ensure at least enough fixed-size pages are leased to cover
+    /// `needed_tokens`, returning the number of newly acquired pages.
+    pub fn ensure_tokens(&mut self, needed_tokens: usize) -> Result<usize, GpuError> {
+        let needed_pages = needed_tokens.div_ceil(self.pool.page_tokens);
+        if needed_pages <= self.pages.len() {
+            return Ok(0);
+        }
+        let delta = needed_pages - self.pages.len();
+        self.pool.allocate_pages(delta, &mut self.pages)?;
+        Ok(delta)
+    }
+
+    /// Release all pages strictly above `keep_tokens` back to the shared pool.
+    ///
+    /// Returns `(start_released_token, released_token_count)` so the caller can
+    /// mark the released virtual ranges reusable via
+    /// [`PagedArenaBuffer::advise_release_rows`].
+    pub fn release_above_tokens(&mut self, keep_tokens: usize) -> (usize, usize) {
+        let keep_pages = keep_tokens.div_ceil(self.pool.page_tokens);
+        if keep_pages >= self.pages.len() {
+            return (self.committed_tokens(), 0);
+        }
+        let released_count = self.pages.len() - keep_pages;
+        self.pool.release_pages(&self.pages[keep_pages..]);
+        self.pages.truncate(keep_pages);
+        let start_tok = keep_pages.saturating_mul(self.pool.page_tokens);
+        let released_toks = released_count.saturating_mul(self.pool.page_tokens);
+        (start_tok, released_toks)
+    }
+}
+
+impl Drop for PagedArenaLease {
+    fn drop(&mut self) {
+        if !self.pages.is_empty() {
+            self.pool.release_pages(&self.pages);
+            self.pages.clear();
+        }
+    }
+}
+
+/// Contiguous virtual-address Metal buffer backed by demand-paged anonymous VM
+/// on macOS for zero-reallocation linear-stride KV and indexer caches.
+///
+/// Untouched tail pages consume zero physical RAM, growth across 65K+ token
+/// boundaries requires zero buffer reallocations or CPU copies, and released
+/// pages are returned to macOS immediately via `madvise(MADV_FREE_REUSABLE)`.
+pub struct PagedArenaBuffer {
+    buffer: Buffer,
+    capacity_tokens: usize,
+    row_bytes: usize,
+    demand_paged: bool,
+    os_page_size: usize,
+}
+
+impl fmt::Debug for PagedArenaBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PagedArenaBuffer")
+            .field("capacity_tokens", &self.capacity_tokens)
+            .field("row_bytes", &self.row_bytes)
+            .field("demand_paged", &self.demand_paged)
+            .field("bytes", &self.buffer.len())
+            .finish()
+    }
+}
+
+impl PagedArenaBuffer {
+    /// Reserve a demand-paged virtual arena capable of storing up to
+    /// `capacity_tokens` rows of `row_bytes` each without eagerly faulting
+    /// untouched pages.
+    pub fn new(
+        device: &crate::nn::Device,
+        capacity_tokens: usize,
+        row_bytes: usize,
+    ) -> Result<Self, GpuError> {
+        if capacity_tokens == 0 || row_bytes == 0 {
+            return Err(GpuError::Encode(
+                "PagedArenaBuffer requires non-zero capacity_tokens and row_bytes".into(),
+            ));
+        }
+        let total_bytes = capacity_tokens
+            .checked_mul(row_bytes)
+            .ok_or_else(|| GpuError::Encode("PagedArenaBuffer byte size overflow".into()))?;
+        let alloc_bytes = total_bytes.max(64);
+        // Keep demand-paged virtual arenas excluded from eager `MTLResidencySet`
+        // wiring prior to registration so untouched tail pages are never added
+        // even when the residency heartbeat is already active.
+        let (buffer, demand_paged, os_page_size) =
+            allocate_pool_buffer(device, alloc_bytes, false)?;
+        if demand_paged {
+            device.exclude_residency_buffer(&buffer);
+        }
+        Ok(Self {
+            buffer,
+            capacity_tokens,
+            row_bytes,
+            demand_paged,
+            os_page_size,
+        })
+    }
+
+    /// Underlying Metal [`Buffer`] bound by kernels.
+    pub fn buffer(&self) -> &Buffer {
+        &self.buffer
+    }
+
+    /// Mutable reference to the underlying Metal [`Buffer`].
+    pub fn buffer_mut(&mut self) -> &mut Buffer {
+        &mut self.buffer
+    }
+
+    /// Maximum virtual token capacity (stable across the lifetime of the lane).
+    pub const fn capacity_tokens(&self) -> usize {
+        self.capacity_tokens
+    }
+
+    /// Stride in bytes per logical row.
+    pub const fn row_bytes(&self) -> usize {
+        self.row_bytes
+    }
+
+    /// Whether this buffer is backed by a demand-paged anonymous VM arena.
+    pub const fn is_demand_paged(&self) -> bool {
+        self.demand_paged
+    }
+
+    /// Total byte span of the underlying Metal buffer view.
+    pub fn len(&self) -> usize {
+        self.buffer.len()
+    }
+
+    /// Whether the underlying buffer has zero bytes.
+    pub fn is_empty(&self) -> bool {
+        self.buffer.len() == 0
+    }
+
+    /// Read a byte range from the shared buffer.
+    pub fn read_range(&self, offset: usize, len: usize) -> Result<Vec<u8>, GpuError> {
+        self.buffer.read_range(offset, len)
+    }
+
+    /// Write a byte range into the shared buffer.
+    pub fn write_range(&mut self, offset: usize, bytes: &[u8]) -> Result<(), GpuError> {
+        self.buffer.write_range(offset, bytes)
+    }
+
+    /// Advise macOS VM that the page-aligned physical pages strictly within row
+    /// range `[start_row .. start_row + row_count)` may be reclaimed without
+    /// disturbing neighboring active rows.
+    ///
+    /// Returns the number of page-aligned bytes advised reusable.
+    pub fn advise_release_rows(&self, start_row: usize, row_count: usize) -> usize {
+        if !self.demand_paged || row_count == 0 || start_row >= self.capacity_tokens {
+            return 0;
+        }
+        let end_row = start_row
+            .saturating_add(row_count)
+            .min(self.capacity_tokens);
+        let actual_rows = end_row.saturating_sub(start_row);
+        if actual_rows == 0 {
+            return 0;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let start_bytes = start_row.saturating_mul(self.row_bytes);
+            let span_bytes = actual_rows.saturating_mul(self.row_bytes);
+            darwin_vm::advise_reusable(
+                self.buffer.contents_ptr(),
+                start_bytes,
+                span_bytes,
+                self.os_page_size,
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = actual_rows;
+            0
+        }
     }
 }
 
@@ -1985,6 +2378,117 @@ mod tests {
                 }
                 drop(lane_pages);
             }
+        }
+    }
+
+    #[test]
+    fn paged_arena_pool_grows_linearly_past_65k_and_recycles_across_lanes() {
+        let pool = PagedArenaPool::new(DEFAULT_PAGED_ARENA_PAGE_TOKENS, Some(128))
+            .expect("create bounded paged arena pool");
+        let mut lane_a = pool.acquire_lease();
+        let mut lane_b = pool.acquire_lease();
+
+        // Grow lane A up to 65,536 tokens (64 fixed pages), then cross 65K -> 65,537:
+        // must acquire ONLY 1 page (+1024 tokens), never doubling to 128 pages!
+        assert_eq!(lane_a.ensure_tokens(65_536).unwrap(), 64);
+        assert_eq!(lane_a.committed_pages(), 64);
+        assert_eq!(lane_a.committed_tokens(), 65_536);
+
+        assert_eq!(lane_a.ensure_tokens(65_537).unwrap(), 1);
+        assert_eq!(lane_a.committed_pages(), 65);
+        assert_eq!(lane_a.committed_tokens(), 66_560);
+
+        // Pool exhaustion refusal must leave existing state intact.
+        assert!(lane_b
+            .ensure_tokens(64 * DEFAULT_PAGED_ARENA_PAGE_TOKENS)
+            .is_err());
+        assert_eq!(lane_b.committed_pages(), 0);
+        assert_eq!(pool.stats().used_pages, 65);
+
+        // Shrinking lane A returns freed pages immediately for lane B to recycle.
+        let (start_rel, count_rel) = lane_a.release_above_tokens(1024);
+        assert_eq!(start_rel, 1024);
+        assert_eq!(count_rel, 64 * DEFAULT_PAGED_ARENA_PAGE_TOKENS);
+        assert_eq!(lane_a.committed_pages(), 1);
+        assert_eq!(pool.stats().used_pages, 1);
+        assert_eq!(pool.stats().free_pages, 64);
+
+        assert_eq!(
+            lane_b
+                .ensure_tokens(64 * DEFAULT_PAGED_ARENA_PAGE_TOKENS)
+                .unwrap(),
+            64
+        );
+        let st = pool.stats();
+        assert_eq!(st.used_pages, 65);
+        assert_eq!(st.free_pages, 0);
+        assert_eq!(st.total_minted_pages, 65);
+        assert_eq!(st.recycled_allocations, 64);
+
+        // Dropping both leases returns all pages to the pool free list.
+        drop(lane_a);
+        drop(lane_b);
+        let final_st = pool.stats();
+        assert_eq!(final_st.used_pages, 0);
+        assert_eq!(final_st.free_pages, 65);
+        assert_eq!(final_st.peak_used_pages, 65);
+    }
+
+    #[cfg(feature = "device-tests")]
+    #[test]
+    fn paged_arena_buffer_demand_pages_and_advise_release_preserves_active_prefix() {
+        let device = crate::nn::Device::open(&[]).expect("open Metal device");
+        // Simulate 131,072-token QSA Int8 K cache row stride (576 B/tok -> 75.5 MiB virtual).
+        let capacity_tokens = 131_072usize;
+        let row_bytes = 576usize;
+        let mut arena = PagedArenaBuffer::new(&device, capacity_tokens, row_bytes)
+            .expect("create 131K paged arena buffer");
+        assert_eq!(arena.capacity_tokens(), capacity_tokens);
+        assert_eq!(arena.row_bytes(), row_bytes);
+        #[cfg(target_os = "macos")]
+        assert!(arena.is_demand_paged());
+
+        // Write page 0 (rows 0..1024) and page 64 (rows 65536..66560) directly without reallocation.
+        let page_bytes = DEFAULT_PAGED_ARENA_PAGE_TOKENS * row_bytes;
+        let pat_prefix = vec![0x42u8; page_bytes];
+        let pat_tail = vec![0x99u8; page_bytes];
+        arena.write_range(0, &pat_prefix).expect("write page 0");
+        arena
+            .write_range(65_536 * row_bytes, &pat_tail)
+            .expect("write page 64 past 65K boundary");
+
+        assert_eq!(arena.read_range(0, page_bytes).unwrap(), pat_prefix);
+        assert_eq!(
+            arena.read_range(65_536 * row_bytes, page_bytes).unwrap(),
+            pat_tail
+        );
+
+        // Advising release of rows 1024..66560 must reclaim aligned tail bytes while
+        // keeping active prefix rows 0..1024 intact.
+        let advised = arena.advise_release_rows(1024, 65_536);
+        #[cfg(target_os = "macos")]
+        assert!(advised > 0, "expected aligned bytes advised reusable");
+        assert_eq!(arena.read_range(0, page_bytes).unwrap(), pat_prefix);
+
+        // Excluded demand-paged arenas (created both before and after heartbeat
+        // activation) must NOT be wired into the unattached residency set.
+        if device.supports_residency_sets() {
+            assert!(device
+                .start_unattached_residency_heartbeat()
+                .expect("start residency heartbeat"));
+            assert_eq!(
+                device.unattached_residency_allocation_count(),
+                0,
+                "pre-existing demand-paged arena must stay excluded from residency wiring"
+            );
+            let arena_after =
+                PagedArenaBuffer::new(&device, 131_072, row_bytes).expect("post-start arena");
+            assert_eq!(
+                device.unattached_residency_allocation_count(),
+                0,
+                "post-activation demand-paged arena must never join active residency set"
+            );
+            drop(arena_after);
         }
     }
 }

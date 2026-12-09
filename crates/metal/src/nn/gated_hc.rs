@@ -9,6 +9,7 @@ use std::mem::size_of;
 
 use crate::kv_pool::KvFormat;
 
+use super::activation::{ensure_disjoint_buffers, F32Act, RawBf16Act};
 use super::quant_tensor::{mxu_q4_bytes, MxuGroupSize, MxuQ4Weight};
 use super::{Buffer, Encoder, GpuError, SIMDGROUP_WIDTH};
 
@@ -102,10 +103,46 @@ pub const NGRAM_HASH_MAX_HEADS: usize = 32;
 pub const ROW_CACHE_SENTINEL_SLOT: u32 = u32::MAX;
 
 pub const BLOCK_INDEXER_SCORE_TENSOR_KERNEL: &str = "block_indexer_score_tensor_f32";
+pub const BLOCK_INDEXER_SCORE_BF16_KERNEL: &str = "block_indexer_score_bf16";
+pub const BLOCK_INDEXER_SCORE_TENSOR_BF16_KERNEL: &str = "block_indexer_score_tensor_bf16";
+pub const BLOCK_POOL_RMSNORM_MROPE_BF16_KERNEL: &str = "block_pool_rmsnorm_mrope_bf16";
+pub const BLOCK_INDEXER_Q_RMSNORM_MROPE_BF16_KERNEL: &str = "block_indexer_q_rmsnorm_mrope_bf16";
+pub const BLOCK_INDEXER_Q_F32_RMSNORM_MROPE_BF16_KERNEL: &str =
+    "block_indexer_q_f32_rmsnorm_mrope_bf16";
 pub const BLOCK_SPARSE_GQA_TENSOR_HD256_BF16_KERNEL: &str = "block_sparse_gqa_tensor_hd256_bf16";
 pub const BLOCK_SPARSE_GQA_TENSOR_HD256_INT8_KERNEL: &str = "block_sparse_gqa_tensor_hd256_int8";
+pub const BLOCK_SPARSE_GQA_TENSOR_HD256_BF16_R8_KERNEL: &str =
+    "block_sparse_gqa_tensor_hd256_bf16_r8";
+pub const BLOCK_SPARSE_GQA_TENSOR_HD256_INT8_R8_KERNEL: &str =
+    "block_sparse_gqa_tensor_hd256_int8_r8";
+pub const BLOCK_SPARSE_Q_BF16_R8_KERNEL: &str = "block_sparse_q_bf16_r8";
+pub const BLOCK_SPARSE_TILE_LIST_R8_KERNEL: &str = "block_sparse_tile_list_r8";
 pub const BLOCK_SPARSE_GQA_TENSOR_HD128_BF16_KERNEL: &str = "block_sparse_gqa_tensor_hd128_bf16";
 pub const BLOCK_SPARSE_GQA_TENSOR_HD128_INT8_KERNEL: &str = "block_sparse_gqa_tensor_hd128_int8";
+
+/// Physical query-row tile width (`M_tok = 8`) for
+/// [`BLOCK_SPARSE_GQA_TENSOR_HD256_BF16_R8_KERNEL`] and
+/// [`BLOCK_SPARSE_GQA_TENSOR_HD256_INT8_R8_KERNEL`].
+pub const BLOCK_SPARSE_TENSOR_R8_TILE_ROWS: usize = 8;
+
+/// GQA query-head group width (`8` heads x `8` tokens = `64` fused Q-rows/TG)
+/// for 8-row tile-union block-sparse GQA.
+pub const BLOCK_SPARSE_TENSOR_R8_GQA_GROUP: usize = 8;
+
+/// Threadgroup thread count (`8` simdgroups) for 8-row tile-union block-sparse GQA.
+pub const BLOCK_SPARSE_TENSOR_R8_TG_THREADS: usize = 256;
+
+/// Keys processed per `execution_simdgroups<8>` `matmul2d` step (`64 x 32 x 256`).
+pub const BLOCK_SPARSE_TENSOR_R8_STEP_KEYS: usize = 32;
+
+/// Hardware threadgroup residency per Apple10 GPU core at `28,992 B <= 32,768 B`
+/// (`28.31 KiB` static SRAM, `~74` VGPRs with `device bfloat` tile `Q`).
+pub const BLOCK_SPARSE_TENSOR_R8_TGS_PER_CORE: usize = 1;
+
+/// Exact byte-geometry Split-KV floor (`128` keys x `256` BF16 = `64 KiB` KV ==
+/// `64` fused Q-rows x `256` FP32 = `64 KiB` partial output; finer splits move
+/// more partial bytes than KV bytes).
+pub const BLOCK_SPARSE_TENSOR_R8_MIN_SPLIT_KEYS: usize = 128;
 pub const BLOCK_SPARSE_GQA_TREE_TENSOR_HD256_BF16_KERNEL: &str =
     "block_sparse_gqa_tree_tensor_hd256_bf16";
 pub const BLOCK_SPARSE_GQA_TREE_TENSOR_HD256_INT8_KERNEL: &str =
@@ -184,8 +221,17 @@ pub const GATED_HC_KERNELS: &[&str] = &[
 /// Every Apple10+ Metal 4 entry point compiled from `nn_block_sparse_tensor.metal`.
 pub const BLOCK_SPARSE_TENSOR_KERNELS: &[&str] = &[
     BLOCK_INDEXER_SCORE_TENSOR_KERNEL,
+    BLOCK_INDEXER_SCORE_BF16_KERNEL,
+    BLOCK_INDEXER_SCORE_TENSOR_BF16_KERNEL,
+    BLOCK_POOL_RMSNORM_MROPE_BF16_KERNEL,
+    BLOCK_INDEXER_Q_RMSNORM_MROPE_BF16_KERNEL,
+    BLOCK_INDEXER_Q_F32_RMSNORM_MROPE_BF16_KERNEL,
     BLOCK_SPARSE_GQA_TENSOR_HD256_BF16_KERNEL,
     BLOCK_SPARSE_GQA_TENSOR_HD256_INT8_KERNEL,
+    BLOCK_SPARSE_GQA_TENSOR_HD256_BF16_R8_KERNEL,
+    BLOCK_SPARSE_GQA_TENSOR_HD256_INT8_R8_KERNEL,
+    BLOCK_SPARSE_Q_BF16_R8_KERNEL,
+    BLOCK_SPARSE_TILE_LIST_R8_KERNEL,
     BLOCK_SPARSE_GQA_TENSOR_HD128_BF16_KERNEL,
     BLOCK_SPARSE_GQA_TENSOR_HD128_INT8_KERNEL,
     BLOCK_SPARSE_GQA_TREE_TENSOR_HD256_BF16_KERNEL,
@@ -216,6 +262,22 @@ fn check_min_bytes(buf: &Buffer, min_bytes: usize, label: &str) -> Result<(), Gp
         )));
     }
     Ok(())
+}
+
+fn check_span_align(buf: &Buffer, align: usize, label: &str) -> Result<(), GpuError> {
+    if !buf.span.start().is_multiple_of(align) {
+        return Err(GpuError::Encode(format!(
+            "{label} buffer span start {} is not {align}-byte aligned",
+            buf.span.start()
+        )));
+    }
+    Ok(())
+}
+
+fn indexer_prep_tg_threads(head_dim: usize) -> usize {
+    head_dim
+        .next_power_of_two()
+        .clamp(SIMDGROUP_WIDTH, MAX_BLOCK_SPARSE_HEAD_DIM)
 }
 
 fn reduction_threads(width: usize) -> usize {
@@ -487,6 +549,156 @@ impl BlockPoolMeanShape {
     }
 }
 
+/// Shape descriptor for fused BF16 [`encode_block_pool_rmsnorm_mrope_bf16`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlockPoolRmsNormMropeShape {
+    pub num_blocks: usize,
+    pub block_size: usize,
+    pub head_dim: usize,
+    pub rotary_dim: usize,
+    pub raw_start_token: usize,
+    pub dst_start_block: usize,
+    pub pos_start_block: usize,
+    pub eps: f32,
+    pub theta_base: f32,
+}
+
+impl BlockPoolRmsNormMropeShape {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        num_blocks: usize,
+        block_size: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        raw_start_token: usize,
+        dst_start_block: usize,
+        pos_start_block: usize,
+        eps: f32,
+        theta_base: f32,
+    ) -> Result<Self, GpuError> {
+        if num_blocks == 0
+            || block_size == 0
+            || head_dim == 0
+            || head_dim > MAX_BLOCK_SPARSE_HEAD_DIM
+            || rotary_dim == 0
+            || !rotary_dim.is_multiple_of(2)
+            || rotary_dim > head_dim
+            || !eps.is_finite()
+            || eps <= 0.0
+            || !theta_base.is_finite()
+            || theta_base <= 0.0
+        {
+            return Err(GpuError::Encode(
+                "BlockPoolRmsNormMropeShape has invalid dimensions, rotary_dim, eps, or theta_base"
+                    .to_owned(),
+            ));
+        }
+        Ok(Self {
+            num_blocks,
+            block_size,
+            head_dim,
+            rotary_dim,
+            raw_start_token,
+            dst_start_block,
+            pos_start_block,
+            eps,
+            theta_base,
+        })
+    }
+
+    fn to_bytes(self) -> [u8; 40] {
+        let mut out = [0u8; 40];
+        out[0..4].copy_from_slice(&(self.num_blocks as u32).to_le_bytes());
+        out[4..8].copy_from_slice(&(self.block_size as u32).to_le_bytes());
+        out[8..12].copy_from_slice(&(self.head_dim as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&(self.rotary_dim as u32).to_le_bytes());
+        out[16..20].copy_from_slice(&(self.raw_start_token as u32).to_le_bytes());
+        out[20..24].copy_from_slice(&(self.dst_start_block as u32).to_le_bytes());
+        out[24..28].copy_from_slice(&(self.pos_start_block as u32).to_le_bytes());
+        out[28..32].copy_from_slice(&self.eps.to_le_bytes());
+        out[32..36].copy_from_slice(&self.theta_base.to_le_bytes());
+        out
+    }
+}
+
+/// Shape descriptor for fused BF16 [`encode_block_indexer_q_rmsnorm_mrope_bf16`] and
+/// [`encode_block_indexer_q_f32_rmsnorm_mrope_bf16`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlockIndexerQPrepShape {
+    pub tokens: usize,
+    pub num_heads: usize,
+    pub head_dim: usize,
+    pub rotary_dim: usize,
+    pub pos_offset: usize,
+    pub tiled_norm_weight: bool,
+    pub apply_norm: bool,
+    pub eps: f32,
+    pub theta_base: f32,
+}
+
+impl BlockIndexerQPrepShape {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        tokens: usize,
+        num_heads: usize,
+        head_dim: usize,
+        rotary_dim: usize,
+        pos_offset: usize,
+        tiled_norm_weight: bool,
+        apply_norm: bool,
+        eps: f32,
+        theta_base: f32,
+    ) -> Result<Self, GpuError> {
+        if tokens == 0
+            || num_heads == 0
+            || head_dim == 0
+            || head_dim > MAX_BLOCK_SPARSE_HEAD_DIM
+            || rotary_dim == 0
+            || !rotary_dim.is_multiple_of(2)
+            || rotary_dim > head_dim
+            || !eps.is_finite()
+            || eps <= 0.0
+            || !theta_base.is_finite()
+            || theta_base <= 0.0
+        {
+            return Err(GpuError::Encode(
+                "BlockIndexerQPrepShape has invalid dimensions, rotary_dim, eps, or theta_base"
+                    .to_owned(),
+            ));
+        }
+        Ok(Self {
+            tokens,
+            num_heads,
+            head_dim,
+            rotary_dim,
+            pos_offset,
+            tiled_norm_weight,
+            apply_norm,
+            eps,
+            theta_base,
+        })
+    }
+
+    fn to_bytes(self) -> [u8; 40] {
+        let mut out = [0u8; 40];
+        let weight_stride = if self.tiled_norm_weight {
+            self.head_dim as u32
+        } else {
+            0
+        };
+        out[0..4].copy_from_slice(&(self.tokens as u32).to_le_bytes());
+        out[4..8].copy_from_slice(&(self.num_heads as u32).to_le_bytes());
+        out[8..12].copy_from_slice(&(self.head_dim as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&(self.rotary_dim as u32).to_le_bytes());
+        out[16..20].copy_from_slice(&(self.pos_offset as u32).to_le_bytes());
+        out[20..24].copy_from_slice(&weight_stride.to_le_bytes());
+        out[24..28].copy_from_slice(&u32::from(self.apply_norm).to_le_bytes());
+        out[28..32].copy_from_slice(&self.eps.to_le_bytes());
+        out[32..36].copy_from_slice(&self.theta_base.to_le_bytes());
+        out
+    }
+}
+
 /// Shape descriptor for [`encode_block_indexer_score`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BlockIndexerScoreShape {
@@ -718,6 +930,88 @@ pub fn plan_block_sparse_splits(
     let splits = desired.min(max_by_blocks).min(split_cap).max(1);
     let blocks_per_split = shape.topk_blocks.div_ceil(splits).max(1);
     (splits, blocks_per_split)
+}
+
+/// Plan Split-KV split count and step-count hint for 8-row tile-union Metal 4
+/// TensorOps block-sparse GQA (`block_sparse_gqa_tensor_hd256_{bf16,int8}_r8`).
+///
+/// Sizing is derived strictly from hardware residency (`1` TG/core at `28.31 KiB`
+/// static SRAM -> `40` TGs per `40`-core Apple10 wave) and the exact partial-vs-KV
+/// byte crossover (`BLOCK_SPARSE_TENSOR_R8_MIN_SPLIT_KEYS = 128` keys: `64 KiB`
+/// BF16 KV == `64 KiB` FP32 partial output per split).
+pub fn plan_block_sparse_splits_r8(
+    shape: BlockSparseGqaDirectShape,
+    max_splits: usize,
+) -> (usize, usize) {
+    const APPLE10_MAX_CORES: usize = 40;
+    const WAVE_TGS: usize = BLOCK_SPARSE_TENSOR_R8_TGS_PER_CORE * APPLE10_MAX_CORES;
+
+    let gqa = shape.num_q_heads / shape.num_kv_heads;
+    let q_groups = gqa.div_ceil(BLOCK_SPARSE_TENSOR_R8_GQA_GROUP);
+    let num_tiles = shape.tokens.div_ceil(BLOCK_SPARSE_TENSOR_R8_TILE_ROWS);
+    let base_tgs = num_tiles * shape.num_kv_heads * q_groups;
+    let split_cap = max_splits.clamp(1, BLOCK_SPARSE_MAX_SPLITS);
+    let expected_tile_keys = shape
+        .cache_len
+        .min((shape.topk_blocks + 1) * shape.block_size.max(1))
+        .max(1);
+    let expected_steps = expected_tile_keys
+        .div_ceil(BLOCK_SPARSE_TENSOR_R8_STEP_KEYS)
+        .max(1);
+    let max_by_byte_crossover = expected_tile_keys / BLOCK_SPARSE_TENSOR_R8_MIN_SPLIT_KEYS;
+    if base_tgs >= WAVE_TGS || split_cap <= 1 || max_by_byte_crossover <= 1 {
+        return (1, expected_steps);
+    }
+    let desired = WAVE_TGS.div_ceil(base_tgs);
+    let splits = desired.min(max_by_byte_crossover).min(split_cap).max(1);
+    let steps_per_split = expected_steps.div_ceil(splits).max(1);
+    (splits, steps_per_split)
+}
+
+/// Sub-buffer byte offsets `(q_bf16_off, lists_off, counts_off, list_stride, total_bytes)`
+/// inside `partial` for [`encode_block_sparse_gqa_tensor_r8`].
+///
+/// When `splits == 1`, `r8` writes final normalized FP32 outputs directly to `out`
+/// and uses `partial[0..total_bytes]` for tile-packed BF16 `Q`, pre-unioned
+/// per-tile block lists (`stride = 8 * (topk_blocks + 1)`, zero overflow), and
+/// per-tile union counts. When `splits > 1`, Split-KV FP32 partials occupy
+/// `partial[0..q_bf16_off]` and the pre-pass workspace follows immediately at
+/// 16-byte-aligned offsets.
+pub fn block_sparse_r8_workspace_layout(
+    shape: BlockSparseGqaDirectShape,
+    splits: usize,
+) -> (usize, usize, usize, usize, usize) {
+    let split_partials_bytes = if splits <= 1 {
+        0
+    } else {
+        block_sparse_split_partial_bytes(splits * shape.tokens * shape.num_q_heads, shape.head_dim)
+            .next_multiple_of(16)
+    };
+    let num_tiles = shape.tokens.div_ceil(BLOCK_SPARSE_TENSOR_R8_TILE_ROWS);
+    let gqa = shape.num_q_heads / shape.num_kv_heads;
+    let q_groups = gqa.div_ceil(BLOCK_SPARSE_TENSOR_R8_GQA_GROUP);
+    let fused_m = BLOCK_SPARSE_TENSOR_R8_TILE_ROWS * BLOCK_SPARSE_TENSOR_R8_GQA_GROUP;
+
+    let q_bf16_off = split_partials_bytes;
+    let q_bf16_bytes =
+        (num_tiles * shape.num_kv_heads * q_groups * fused_m * shape.head_dim * size_of::<u16>())
+            .next_multiple_of(16);
+
+    let lists_off = q_bf16_off + q_bf16_bytes;
+    let list_stride = BLOCK_SPARSE_TENSOR_R8_TILE_ROWS * (shape.topk_blocks + 1);
+    let lists_bytes = (num_tiles * list_stride * size_of::<u32>()).next_multiple_of(16);
+
+    let counts_off = lists_off + lists_bytes;
+    let counts_bytes = (num_tiles * size_of::<u32>()).next_multiple_of(16);
+
+    let total_bytes = counts_off + counts_bytes;
+    (q_bf16_off, lists_off, counts_off, list_stride, total_bytes)
+}
+
+/// Minimum `partial` buffer byte capacity required by [`encode_block_sparse_gqa_tensor_r8`]
+/// for a given [`BlockSparseGqaDirectShape`] and `splits` count.
+pub fn block_sparse_r8_partial_bytes(shape: BlockSparseGqaDirectShape, splits: usize) -> usize {
+    block_sparse_r8_workspace_layout(shape, splits).4
 }
 
 /// Minimum partial-output buffer size in bytes for Split-KV block-sparse GQA.
@@ -1127,6 +1421,320 @@ pub fn encode_block_pool_mean(
     encoder.dispatch_1d(BLOCK_POOL_MEAN_KERNEL, shape.num_blocks * shape.dim)
 }
 
+/// Encode fused BF16 block mean-pooling + RMSNorm + split-half 3D interleaved
+/// MRoPE (`block_pool_rmsnorm_mrope_bf16`), reading BF16 [`RawBf16Act`] raw
+/// indexer keys and writing rotated BF16 [`RawBf16Act`] pooled block keys with
+/// zero intermediate scratch buffers.
+pub fn encode_block_pool_rmsnorm_mrope_bf16(
+    encoder: &Encoder<'_>,
+    shape: BlockPoolRmsNormMropeShape,
+    raw_keys: &RawBf16Act,
+    k_norm_weight: &Buffer,
+    block_positions: &Buffer,
+    mrope_selector: &Buffer,
+    pooled_keys: &RawBf16Act,
+) -> Result<(), GpuError> {
+    if !encoder.supports_block_sparse_tensor() {
+        return Err(GpuError::Encode(
+            "block_pool_rmsnorm_mrope_bf16 requires Apple10+ Metal 4 block_sparse_tensor support"
+                .to_owned(),
+        ));
+    }
+    ensure_disjoint_buffers(
+        raw_keys.buf(),
+        "block_pool_rmsnorm_mrope_bf16.raw_keys",
+        pooled_keys.buf(),
+        "block_pool_rmsnorm_mrope_bf16.pooled_keys",
+    )?;
+    check_span_align(raw_keys.buf(), 16, "block_pool_rmsnorm_mrope_bf16.raw_keys")?;
+    check_span_align(
+        k_norm_weight,
+        4,
+        "block_pool_rmsnorm_mrope_bf16.k_norm_weight",
+    )?;
+    check_span_align(
+        block_positions,
+        4,
+        "block_pool_rmsnorm_mrope_bf16.block_positions",
+    )?;
+    check_span_align(
+        pooled_keys.buf(),
+        16,
+        "block_pool_rmsnorm_mrope_bf16.pooled_keys",
+    )?;
+    let raw_end_tok = shape
+        .raw_start_token
+        .checked_add(
+            shape
+                .num_blocks
+                .checked_mul(shape.block_size)
+                .ok_or_else(|| GpuError::Encode("block_pool raw_end_tok overflow".to_owned()))?,
+        )
+        .ok_or_else(|| GpuError::Encode("block_pool raw_end_tok overflow".to_owned()))?;
+    let dst_end_blk = shape
+        .dst_start_block
+        .checked_add(shape.num_blocks)
+        .ok_or_else(|| GpuError::Encode("block_pool dst_end_blk overflow".to_owned()))?;
+    let pos_end_blk = shape
+        .pos_start_block
+        .checked_add(shape.num_blocks)
+        .ok_or_else(|| GpuError::Encode("block_pool pos_end_blk overflow".to_owned()))?;
+    if raw_keys.cols() != shape.head_dim || raw_keys.rows() < raw_end_tok {
+        return Err(GpuError::Encode(format!(
+            "block_pool_rmsnorm_mrope_bf16.raw_keys shape [{} x {}] < required [{} x {}]",
+            raw_keys.rows(),
+            raw_keys.cols(),
+            raw_end_tok,
+            shape.head_dim
+        )));
+    }
+    if pooled_keys.cols() != shape.head_dim || pooled_keys.rows() < dst_end_blk {
+        return Err(GpuError::Encode(format!(
+            "block_pool_rmsnorm_mrope_bf16.pooled_keys shape [{} x {}] < required [{} x {}]",
+            pooled_keys.rows(),
+            pooled_keys.cols(),
+            dst_end_blk,
+            shape.head_dim
+        )));
+    }
+    check_min_bytes(
+        k_norm_weight,
+        shape.head_dim * size_of::<f32>(),
+        "block_pool_rmsnorm_mrope_bf16.k_norm_weight",
+    )?;
+    check_min_bytes(
+        block_positions,
+        pos_end_blk * 3 * size_of::<i32>(),
+        "block_pool_rmsnorm_mrope_bf16.block_positions",
+    )?;
+    check_min_bytes(
+        mrope_selector,
+        shape.rotary_dim / 2,
+        "block_pool_rmsnorm_mrope_bf16.mrope_selector",
+    )?;
+
+    let params = shape.to_bytes();
+    encoder.bind(0, raw_keys.buf());
+    encoder.bind(1, k_norm_weight);
+    encoder.bind(2, block_positions);
+    encoder.bind(3, mrope_selector);
+    encoder.bind(4, pooled_keys.buf());
+    encoder.set_bytes(5, &params);
+    encoder.dispatch_threadgroups(
+        BLOCK_POOL_RMSNORM_MROPE_BF16_KERNEL,
+        shape.num_blocks,
+        1,
+        indexer_prep_tg_threads(shape.head_dim),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_and_encode_indexer_q_prep_bf16(
+    encoder: &Encoder<'_>,
+    kernel: &'static str,
+    shape: BlockIndexerQPrepShape,
+    q_in_buf: &Buffer,
+    q_in_rows: usize,
+    q_in_cols: usize,
+    q_norm_weight: &Buffer,
+    positions: &Buffer,
+    mrope_selector: &Buffer,
+    q_out: &RawBf16Act,
+) -> Result<(), GpuError> {
+    if !encoder.supports_block_sparse_tensor() {
+        return Err(GpuError::Encode(format!(
+            "{kernel} requires Apple10+ Metal 4 block_sparse_tensor support"
+        )));
+    }
+    ensure_disjoint_buffers(
+        q_in_buf,
+        "indexer_q_prep.q_in",
+        q_out.buf(),
+        "indexer_q_prep.q_out",
+    )?;
+    check_span_align(q_in_buf, 16, "indexer_q_prep.q_in")?;
+    check_span_align(q_norm_weight, 4, "indexer_q_prep.q_norm_weight")?;
+    check_span_align(positions, 4, "indexer_q_prep.positions")?;
+    check_span_align(q_out.buf(), 16, "indexer_q_prep.q_out")?;
+
+    let expected_cols = shape.num_heads * shape.head_dim;
+    if q_in_rows < shape.tokens || q_in_cols != expected_cols {
+        return Err(GpuError::Encode(format!(
+            "{kernel}.q_in shape [{q_in_rows} x {q_in_cols}] mismatch with required [{} x {expected_cols}]",
+            shape.tokens
+        )));
+    }
+    if q_out.rows() < shape.tokens || q_out.cols() != expected_cols {
+        return Err(GpuError::Encode(format!(
+            "{kernel}.q_out shape [{} x {}] mismatch with required [{} x {expected_cols}]",
+            q_out.rows(),
+            q_out.cols(),
+            shape.tokens
+        )));
+    }
+    if shape.apply_norm {
+        let req_w_elems = if shape.tiled_norm_weight {
+            expected_cols
+        } else {
+            shape.head_dim
+        };
+        check_min_bytes(
+            q_norm_weight,
+            req_w_elems * size_of::<f32>(),
+            "indexer_q_prep.q_norm_weight",
+        )?;
+    }
+    let pos_end = shape
+        .pos_offset
+        .checked_add(shape.tokens)
+        .ok_or_else(|| GpuError::Encode("indexer_q_prep pos_end overflow".to_owned()))?;
+    check_min_bytes(
+        positions,
+        pos_end * 3 * size_of::<i32>(),
+        "indexer_q_prep.positions",
+    )?;
+    check_min_bytes(
+        mrope_selector,
+        shape.rotary_dim / 2,
+        "indexer_q_prep.mrope_selector",
+    )?;
+
+    let params = shape.to_bytes();
+    encoder.bind(0, q_in_buf);
+    encoder.bind(1, q_norm_weight);
+    encoder.bind(2, positions);
+    encoder.bind(3, mrope_selector);
+    encoder.bind(4, q_out.buf());
+    encoder.set_bytes(5, &params);
+    encoder.dispatch_threadgroups(
+        kernel,
+        shape.num_heads,
+        shape.tokens,
+        indexer_prep_tg_threads(shape.head_dim),
+    )
+}
+
+/// Encode fused BF16 query per-head RMSNorm (optional) + split-half 3D
+/// interleaved MRoPE (`block_indexer_q_rmsnorm_mrope_bf16`) from [`RawBf16Act`]
+/// input into [`RawBf16Act`] output.
+pub fn encode_block_indexer_q_rmsnorm_mrope_bf16(
+    encoder: &Encoder<'_>,
+    shape: BlockIndexerQPrepShape,
+    q_in: &RawBf16Act,
+    q_norm_weight: &Buffer,
+    positions: &Buffer,
+    mrope_selector: &Buffer,
+    q_out: &RawBf16Act,
+) -> Result<(), GpuError> {
+    validate_and_encode_indexer_q_prep_bf16(
+        encoder,
+        BLOCK_INDEXER_Q_RMSNORM_MROPE_BF16_KERNEL,
+        shape,
+        q_in.buf(),
+        q_in.rows(),
+        q_in.cols(),
+        q_norm_weight,
+        positions,
+        mrope_selector,
+        q_out,
+    )
+}
+
+/// Encode fused FP32->BF16 query per-head RMSNorm (optional) + split-half 3D
+/// interleaved MRoPE (`block_indexer_q_f32_rmsnorm_mrope_bf16`) from [`F32Act`]
+/// input into [`RawBf16Act`] output.
+pub fn encode_block_indexer_q_f32_rmsnorm_mrope_bf16(
+    encoder: &Encoder<'_>,
+    shape: BlockIndexerQPrepShape,
+    q_in: &F32Act,
+    q_norm_weight: &Buffer,
+    positions: &Buffer,
+    mrope_selector: &Buffer,
+    q_out: &RawBf16Act,
+) -> Result<(), GpuError> {
+    validate_and_encode_indexer_q_prep_bf16(
+        encoder,
+        BLOCK_INDEXER_Q_F32_RMSNORM_MROPE_BF16_KERNEL,
+        shape,
+        q_in.buf(),
+        q_in.rows(),
+        q_in.cols(),
+        q_norm_weight,
+        positions,
+        mrope_selector,
+        q_out,
+    )
+}
+
+/// Encode ReLU-summed BF16->FP32 block indexer scoring over [`RawBf16Act`]
+/// rotated queries and [`RawBf16Act`] pooled block keys.
+pub fn encode_block_indexer_score_bf16(
+    encoder: &Encoder<'_>,
+    shape: BlockIndexerScoreShape,
+    q: &RawBf16Act,
+    pooled_k: &RawBf16Act,
+    scores: &Buffer,
+) -> Result<(), GpuError> {
+    if !encoder.supports_block_sparse_tensor() {
+        return Err(GpuError::Encode(
+            "block_indexer_score_bf16 requires Apple10+ Metal 4 block_sparse_tensor support"
+                .to_owned(),
+        ));
+    }
+    check_span_align(q.buf(), 16, "block_indexer_score_bf16.q")?;
+    check_span_align(pooled_k.buf(), 16, "block_indexer_score_bf16.pooled_k")?;
+    check_span_align(scores, 4, "block_indexer_score_bf16.scores")?;
+    let expected_q_cols = shape.num_heads * shape.head_dim;
+    if q.rows() < shape.tokens || q.cols() != expected_q_cols {
+        return Err(GpuError::Encode(format!(
+            "block_indexer_score_bf16.q shape [{} x {}] < required [{} x {expected_q_cols}]",
+            q.rows(),
+            q.cols(),
+            shape.tokens
+        )));
+    }
+    if pooled_k.rows() < shape.num_blocks || pooled_k.cols() != shape.head_dim {
+        return Err(GpuError::Encode(format!(
+            "block_indexer_score_bf16.pooled_k shape [{} x {}] < required [{} x {}]",
+            pooled_k.rows(),
+            pooled_k.cols(),
+            shape.num_blocks,
+            shape.head_dim
+        )));
+    }
+    check_min_bytes(
+        scores,
+        shape.tokens * shape.num_blocks * size_of::<f32>(),
+        "block_indexer_score_bf16.scores",
+    )?;
+    let params = shape.to_bytes();
+    encoder.bind(0, q.buf());
+    encoder.bind(1, pooled_k.buf());
+    encoder.bind(2, scores);
+    encoder.set_bytes(3, &params);
+    let use_tensor = shape.num_heads == 4
+        && shape.head_dim == 128
+        && shape.tokens >= 2
+        && shape.num_blocks >= 64;
+    if use_tensor {
+        encoder.dispatch_threadgroups(
+            BLOCK_INDEXER_SCORE_TENSOR_BF16_KERNEL,
+            shape.num_blocks.div_ceil(64),
+            shape.tokens.div_ceil(16),
+            128,
+        )
+    } else {
+        // SLOW PATH (tokens == 1, num_blocks < 64, or non-4x128 geometry):
+        // 1-simdgroup BF16 dot-product scorer avoids 16x64 matmul2d tile padding waste.
+        encoder.dispatch_threadgroups(
+            BLOCK_INDEXER_SCORE_BF16_KERNEL,
+            shape.num_blocks.div_ceil(4),
+            shape.tokens,
+            SIMDGROUP_WIDTH,
+        )
+    }
+}
+
 /// Encode ReLU-summed FP32 block indexer scoring.
 pub fn encode_block_indexer_score(
     encoder: &Encoder<'_>,
@@ -1384,6 +1992,14 @@ pub fn encode_block_sparse_gqa_tensor(
             )));
         }
     };
+    if !shape.kv_row_bytes.is_multiple_of(16) {
+        return Err(GpuError::Encode(format!(
+            "block_sparse_gqa_tensor requires 16-byte aligned kv_row_bytes, got {}",
+            shape.kv_row_bytes
+        )));
+    }
+    check_span_align(k_cache, 16, "block_sparse_gqa_tensor.k_cache")?;
+    check_span_align(v_cache, 16, "block_sparse_gqa_tensor.v_cache")?;
     let q_bytes = shape.tokens * shape.num_q_heads * shape.head_dim * size_of::<f32>();
     let kv_bytes = shape.cache_len * shape.kv_row_bytes;
     let blk_bytes = shape.tokens * shape.topk_blocks * size_of::<i32>();
@@ -1448,11 +2064,218 @@ pub fn encode_block_sparse_gqa_tensor(
     Ok(())
 }
 
+/// Encode Apple10+ Metal 4 8-row tile-union `mpp::tensor_ops::matmul2d`
+/// block-sparse causal GQA (`block_sparse_gqa_tensor_hd256_{bf16,int8}_r8`)
+/// with optional Split-KV combine.
+///
+/// Unions top-k selected blocks + non-empty causal trailing blocks across `8`
+/// consecutive query rows, loads each unioned KV block once, runs `matmul2d`
+/// across all `8` query rows x `8` GQA heads (`64` fused Q-rows), and masks
+/// non-selected blocks per query row inside FP32 online softmax.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_block_sparse_gqa_tensor_r8(
+    encoder: &Encoder<'_>,
+    shape: BlockSparseGqaDirectShape,
+    q: &Buffer,
+    k_cache: &Buffer,
+    v_cache: &Buffer,
+    block_indices: &Buffer,
+    query_ends: &Buffer,
+    out: &Buffer,
+    partial: &Buffer,
+    meta: &Buffer,
+    splits: usize,
+    _blocks_per_split: usize,
+) -> Result<(), GpuError> {
+    if splits == 0 || splits > BLOCK_SPARSE_MAX_SPLITS {
+        return Err(GpuError::Encode(format!(
+            "block_sparse_gqa_tensor_r8 requires splits in 1..={BLOCK_SPARSE_MAX_SPLITS}, got {splits}"
+        )));
+    }
+    let kernel = match (shape.head_dim, shape.kv_format) {
+        (256, KvFormat::Bf16) => BLOCK_SPARSE_GQA_TENSOR_HD256_BF16_R8_KERNEL,
+        (256, KvFormat::Int8) => BLOCK_SPARSE_GQA_TENSOR_HD256_INT8_R8_KERNEL,
+        _ => {
+            return Err(GpuError::Encode(format!(
+                "block_sparse_gqa_tensor_r8 requires head_dim=256 and Bf16/Int8 KV (got head_dim={}, kv_format={:?})",
+                shape.head_dim, shape.kv_format
+            )));
+        }
+    };
+    if !encoder.supports_block_sparse_tensor() {
+        return Err(GpuError::Encode(format!(
+            "{kernel} requires Apple10+ Metal 4 block_sparse_tensor support"
+        )));
+    }
+    ensure_disjoint_buffers(
+        q,
+        "block_sparse_gqa_tensor_r8.q",
+        out,
+        "block_sparse_gqa_tensor_r8.out",
+    )?;
+    ensure_disjoint_buffers(
+        q,
+        "block_sparse_gqa_tensor_r8.q",
+        partial,
+        "block_sparse_gqa_tensor_r8.partial",
+    )?;
+    ensure_disjoint_buffers(
+        out,
+        "block_sparse_gqa_tensor_r8.out",
+        partial,
+        "block_sparse_gqa_tensor_r8.partial",
+    )?;
+    if !shape.kv_row_bytes.is_multiple_of(16) {
+        return Err(GpuError::Encode(format!(
+            "block_sparse_gqa_tensor_r8 requires 16-byte aligned kv_row_bytes, got {}",
+            shape.kv_row_bytes
+        )));
+    }
+    check_span_align(q, 16, "block_sparse_gqa_tensor_r8.q")?;
+    check_span_align(k_cache, 16, "block_sparse_gqa_tensor_r8.k_cache")?;
+    check_span_align(v_cache, 16, "block_sparse_gqa_tensor_r8.v_cache")?;
+    check_span_align(block_indices, 4, "block_sparse_gqa_tensor_r8.block_indices")?;
+    check_span_align(query_ends, 4, "block_sparse_gqa_tensor_r8.query_ends")?;
+    check_span_align(out, 16, "block_sparse_gqa_tensor_r8.out")?;
+    check_span_align(partial, 16, "block_sparse_gqa_tensor_r8.partial")?;
+    if splits > 1 {
+        check_span_align(meta, 8, "block_sparse_gqa_tensor_r8.meta")?;
+    }
+
+    let (q_bf16_off, lists_off, counts_off, list_stride, total_partial_bytes) =
+        block_sparse_r8_workspace_layout(shape, splits);
+
+    let q_bytes = shape.tokens * shape.num_q_heads * shape.head_dim * size_of::<f32>();
+    let kv_bytes = shape.cache_len * shape.kv_row_bytes;
+    let blk_bytes = shape.tokens * shape.topk_blocks * size_of::<i32>();
+    let qe_bytes = shape.tokens * size_of::<i32>();
+    check_min_bytes(q, q_bytes, "block_sparse_gqa_tensor_r8.q")?;
+    check_min_bytes(k_cache, kv_bytes, "block_sparse_gqa_tensor_r8.k_cache")?;
+    check_min_bytes(v_cache, kv_bytes, "block_sparse_gqa_tensor_r8.v_cache")?;
+    if blk_bytes > 0 {
+        check_min_bytes(
+            block_indices,
+            blk_bytes,
+            "block_sparse_gqa_tensor_r8.block_indices",
+        )?;
+    }
+    check_min_bytes(
+        query_ends,
+        qe_bytes,
+        "block_sparse_gqa_tensor_r8.query_ends",
+    )?;
+    check_min_bytes(out, q_bytes, "block_sparse_gqa_tensor_r8.out")?;
+    check_min_bytes(
+        partial,
+        total_partial_bytes,
+        "block_sparse_gqa_tensor_r8.partial",
+    )?;
+    if splits > 1 {
+        let split_slots = splits * shape.tokens * shape.num_q_heads;
+        check_min_bytes(
+            meta,
+            block_sparse_split_meta_bytes(split_slots),
+            "block_sparse_gqa_tensor_r8.meta",
+        )?;
+    }
+
+    let gqa = shape.num_q_heads / shape.num_kv_heads;
+    let q_groups = gqa.div_ceil(BLOCK_SPARSE_TENSOR_R8_GQA_GROUP);
+    let num_tiles = shape.tokens.div_ceil(BLOCK_SPARSE_TENSOR_R8_TILE_ROWS);
+    let kv_groups = shape.num_kv_heads * q_groups;
+
+    // 1. Pack FP32 `q` into tile-contiguous RNE BF16 `[num_tiles, kv_groups, 64, 256]`.
+    let mut qpack_params = [0u8; 20];
+    qpack_params[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
+    qpack_params[4..8].copy_from_slice(&(shape.num_q_heads as u32).to_le_bytes());
+    qpack_params[8..12].copy_from_slice(&(shape.num_kv_heads as u32).to_le_bytes());
+    qpack_params[12..16].copy_from_slice(&(shape.head_dim as u32).to_le_bytes());
+    qpack_params[16..20].copy_from_slice(&(q_groups as u32).to_le_bytes());
+    encoder.bind(0, q);
+    encoder.bind_at(1, partial, q_bf16_off);
+    encoder.set_bytes(2, &qpack_params);
+    encoder.dispatch_threadgroups(
+        BLOCK_SPARSE_Q_BF16_R8_KERNEL,
+        kv_groups,
+        num_tiles,
+        BLOCK_SPARSE_TENSOR_R8_TG_THREADS,
+    )?;
+
+    // 2. Union top-k block selections + partial tail blocks once per 8-row tile
+    //    into `(block_id << 9) | (unmasked << 8) | row_mask` (`list_stride = 8*(topk+1)`).
+    let mut list_params = [0u8; 24];
+    list_params[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
+    list_params[4..8].copy_from_slice(&(shape.topk_blocks as u32).to_le_bytes());
+    list_params[8..12].copy_from_slice(&(shape.block_size as u32).to_le_bytes());
+    list_params[12..16].copy_from_slice(&(shape.cache_len as u32).to_le_bytes());
+    list_params[16..20].copy_from_slice(&(list_stride as u32).to_le_bytes());
+    encoder.bind(0, block_indices);
+    encoder.bind(1, query_ends);
+    encoder.bind_at(2, partial, lists_off);
+    encoder.bind_at(3, partial, counts_off);
+    encoder.set_bytes(4, &list_params);
+    encoder.dispatch_threadgroups(
+        BLOCK_SPARSE_TILE_LIST_R8_KERNEL,
+        num_tiles,
+        1,
+        BLOCK_SPARSE_TENSOR_R8_TG_THREADS,
+    )?;
+
+    // 3. Execute `execution_simdgroups<8>` `64 x 32 x 256` sparse GQA (`28.31 KiB`
+    //    disjoint `kv_tile` / `scores` / `smem_p`, `4` barriers per `32` keys, `0`
+    //    register `Q`) with `group.x = split * kv_groups + kvg` co-scheduling
+    //    sibling KV heads on SLC.
+    let dst_buf = if splits == 1 { out } else { partial };
+    let mut r8_params = [0u8; 48];
+    r8_params[0..4].copy_from_slice(&(shape.tokens as u32).to_le_bytes());
+    r8_params[4..8].copy_from_slice(&(shape.num_q_heads as u32).to_le_bytes());
+    r8_params[8..12].copy_from_slice(&(shape.num_kv_heads as u32).to_le_bytes());
+    r8_params[12..16].copy_from_slice(&(shape.head_dim as u32).to_le_bytes());
+    r8_params[16..20].copy_from_slice(&(shape.block_size as u32).to_le_bytes());
+    r8_params[20..24].copy_from_slice(&(shape.cache_len as u32).to_le_bytes());
+    r8_params[24..28].copy_from_slice(&(shape.kv_row_bytes as u32).to_le_bytes());
+    r8_params[28..32].copy_from_slice(&(shape.kv_scales_offset as u32).to_le_bytes());
+    r8_params[32..36].copy_from_slice(&(splits as u32).to_le_bytes());
+    r8_params[36..40].copy_from_slice(&(q_groups as u32).to_le_bytes());
+    r8_params[40..44].copy_from_slice(&(list_stride as u32).to_le_bytes());
+    r8_params[44..48].copy_from_slice(&shape.scale.to_le_bytes());
+
+    encoder.bind_at(0, partial, q_bf16_off);
+    encoder.bind(1, k_cache);
+    encoder.bind(2, v_cache);
+    encoder.bind_at(3, partial, lists_off);
+    encoder.bind_at(4, partial, counts_off);
+    encoder.bind(5, query_ends);
+    encoder.bind(6, dst_buf);
+    encoder.bind(7, meta);
+    encoder.set_bytes(8, &r8_params);
+    encoder.dispatch_threadgroups(
+        kernel,
+        splits * kv_groups,
+        num_tiles,
+        BLOCK_SPARSE_TENSOR_R8_TG_THREADS,
+    )?;
+
+    if splits > 1 {
+        encode_block_sparse_gqa_combine(
+            encoder,
+            shape.tokens,
+            shape.num_q_heads,
+            shape.head_dim,
+            splits,
+            partial,
+            meta,
+            out,
+        )?;
+    }
+    Ok(())
+}
+
 /// Dispatch direct-KV (`Fp32` / `Bf16` / `Int8`) block-sparse causal GQA using
 /// Apple10 Metal 4 TensorOps (`BF16`/`Int8`, `HD ∈ {128, 256}`, `gqa >= 4`)
-/// across both decode (Split-KV) and prefill when available, and zero-barrier
-/// GQA-shared Split-KV SIMD for `Fp32`, narrow GQA, other head dimensions, and
-/// non-TensorOps families.
+/// across both decode (Split-KV) and prefill (`rows >= 8` 8-row tile-union on
+/// `HD = 256`) when available, and zero-barrier GQA-shared Split-KV SIMD for
+/// `Fp32`, narrow GQA, other head dimensions, and non-TensorOps families.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_block_sparse_gqa_direct(
     encoder: &Encoder<'_>,
@@ -1481,28 +2304,89 @@ pub fn encode_block_sparse_gqa_direct(
     let use_tensor = gqa >= 4
         && tensor_supported
         && !prefer_simd_bf16_decode
+        && shape.kv_row_bytes.is_multiple_of(16)
+        && k_cache.span.start().is_multiple_of(16)
+        && v_cache.span.start().is_multiple_of(16)
         && encoder.supports_block_sparse_tensor();
 
     let qh_slots = shape.tokens * shape.num_q_heads;
     let max_splits = max_split_slots.checked_div(qh_slots).unwrap_or(1).max(1);
 
     if use_tensor {
-        let (splits, blocks_per_split) = plan_block_sparse_splits(shape, 16, max_splits);
-        encode_block_sparse_gqa_tensor(
-            encoder,
-            shape,
-            q,
-            k_cache,
-            v_cache,
-            block_indices,
-            query_ends,
-            out,
-            partial,
-            meta,
-            splits,
-            blocks_per_split,
-        )
+        let dst_disjoint = ensure_disjoint_buffers(q, "q", out, "out").is_ok();
+        let partial_disjoint = ensure_disjoint_buffers(q, "q", partial, "partial").is_ok();
+        let out_partial_disjoint = ensure_disjoint_buffers(out, "out", partial, "partial").is_ok();
+        let r8_aligned = dst_disjoint
+            && partial_disjoint
+            && out_partial_disjoint
+            && q.span.start().is_multiple_of(16)
+            && k_cache.span.start().is_multiple_of(16)
+            && v_cache.span.start().is_multiple_of(16)
+            && block_indices.span.start().is_multiple_of(4)
+            && query_ends.span.start().is_multiple_of(4)
+            && out.span.start().is_multiple_of(16)
+            && partial.span.start().is_multiple_of(16)
+            && meta.span.start().is_multiple_of(8);
+        let r8_ws_only = if shape.head_dim == 256 {
+            block_sparse_r8_partial_bytes(shape, 1)
+        } else {
+            usize::MAX
+        };
+        if shape.head_dim == 256
+            && shape.tokens >= BLOCK_SPARSE_TENSOR_R8_TILE_ROWS
+            && r8_aligned
+            && partial.len() >= r8_ws_only
+        {
+            let per_split_bytes = block_sparse_split_partial_bytes(qh_slots, shape.head_dim)
+                .next_multiple_of(16)
+                .max(1);
+            let max_splits_by_partial = if partial.len() > r8_ws_only {
+                ((partial.len() - r8_ws_only) / per_split_bytes).max(1)
+            } else {
+                1
+            };
+            let eff_max_splits = max_splits.min(max_splits_by_partial).max(1);
+            let (mut splits, steps_per_split) = plan_block_sparse_splits_r8(shape, eff_max_splits);
+            if splits > 1 && block_sparse_r8_partial_bytes(shape, splits) > partial.len() {
+                splits = 1;
+            }
+            encode_block_sparse_gqa_tensor_r8(
+                encoder,
+                shape,
+                q,
+                k_cache,
+                v_cache,
+                block_indices,
+                query_ends,
+                out,
+                partial,
+                meta,
+                splits,
+                steps_per_split,
+            )
+        } else {
+            // SLOW PATH (rows < BLOCK_SPARSE_TENSOR_R8_TILE_ROWS, HD != 256, unaligned view,
+            // or caller partial scratch smaller than tile-Q/list workspace):
+            // M_tok = 1 single-query dispatch cannot amortize KV block loads across an 8-row tile.
+            let (splits, blocks_per_split) = plan_block_sparse_splits(shape, 16, max_splits);
+            encode_block_sparse_gqa_tensor(
+                encoder,
+                shape,
+                q,
+                k_cache,
+                v_cache,
+                block_indices,
+                query_ends,
+                out,
+                partial,
+                meta,
+                splits,
+                blocks_per_split,
+            )
+        }
     } else {
+        // SLOW PATH (non-TensorOps device, Fp32 KV, tiny BF16 decode, or narrow GQA < 4):
+        // GQA-shared Split-KV SIMD loop without matrix-unit acceleration.
         let (splits, blocks_per_split) = plan_block_sparse_splits(shape, 8, max_splits);
         encode_block_sparse_gqa_split(
             encoder,

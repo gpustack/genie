@@ -6,17 +6,21 @@
 
 use metal::kv_pool::KvFormat;
 use metal::nn::gated_hc::{
-    block_sparse_split_meta_bytes, block_sparse_split_partial_bytes,
-    encode_bf16_router_shared_gate_f16x, encode_block_indexer_score, encode_block_indexer_topk,
-    encode_block_pool_mean, encode_block_sparse_gqa, encode_block_sparse_gqa_split,
-    encode_block_sparse_gqa_tensor, encode_block_sparse_gqa_tree_buf_direct,
+    block_sparse_r8_partial_bytes, block_sparse_split_meta_bytes, block_sparse_split_partial_bytes,
+    encode_bf16_router_shared_gate_f16x, encode_block_indexer_q_f32_rmsnorm_mrope_bf16,
+    encode_block_indexer_q_rmsnorm_mrope_bf16, encode_block_indexer_score,
+    encode_block_indexer_score_bf16, encode_block_indexer_topk, encode_block_pool_mean,
+    encode_block_pool_rmsnorm_mrope_bf16, encode_block_sparse_gqa, encode_block_sparse_gqa_direct,
+    encode_block_sparse_gqa_split, encode_block_sparse_gqa_tensor,
+    encode_block_sparse_gqa_tensor_r8, encode_block_sparse_gqa_tree_buf_direct,
     encode_dilated_conv1d_silu_add, encode_gated_broadcast_mul,
     encode_gdn_deferred_prep_bf16_batched8, encode_gdn_step_deferred_batched8,
     encode_grouped_rmsnorm, encode_hc_gated_mix, encode_hc_inject_gate, encode_hc_inject_scale_add,
     encode_hc_silu_scale, encode_ngram_hash_splitmix64_u32,
     encode_qsa_multirow_prep_bf16_batched4_f32, encode_row_cache_gather_q4g64_f32,
     encode_scalar_sigmoid_gate_add, encode_tree_verify_prep_gpu, gdn_deferred_slab_bytes,
-    required_gated_hc_kernels, BlockIndexerScoreShape, BlockIndexerTopkShape, BlockPoolMeanShape,
+    required_gated_hc_kernels, BlockIndexerQPrepShape, BlockIndexerScoreShape,
+    BlockIndexerTopkShape, BlockPoolMeanShape, BlockPoolRmsNormMropeShape,
     BlockSparseGqaDirectShape, BlockSparseGqaShape, DilatedConvShape, GatedBroadcastMulShape,
     GdnDeferredLaneArg, GroupedRmsNormShape, HcGatedMixShape, NgramHashLaneDesc, NgramHashShape,
     QsaDecodePrepShape, QsaMultirowLaneArg, RowCacheGatherQ4G64Shape, RowCacheScaleDtype,
@@ -28,7 +32,7 @@ use metal::nn::state_codec::{
     state_codec_i8_b32_layer_bytes, state_codec_i8_b32_scales_offset, StateCodecShape,
     STATE_CODEC_KERNELS,
 };
-use metal::nn::{build_interleaved_mrope_selector, Buffer};
+use metal::nn::{build_interleaved_mrope_selector, Buffer, F32Act, RawBf16Act};
 
 use super::{
     bf16_bits, check_parity, f32_bytes, gpu_err, open_device, prng_f32, u16_bytes, SuiteOutcome,
@@ -1969,6 +1973,794 @@ pub(super) fn verify_gated_hc_block_sparse(
                 }
             }
             cases += 1;
+        }
+    }
+
+    // 13. Apple10+ Metal 4 8-row tile-union block-sparse GQA
+    //     (`block_sparse_gqa_tensor_hd256_{bf16,int8}_r8`) + BF16 block indexer
+    //     (`block_pool_rmsnorm_mrope_bf16`, `block_indexer_q_{,f32_}rmsnorm_mrope_bf16`,
+    //      `block_indexer_score_bf16`, `block_indexer_score_tensor_bf16`).
+    if device.supports_block_sparse_tensor() {
+        // 13a. 8-row tile-union `bf16_r8` & `int8_r8`: verify exact FP64 CPU parity AND
+        //      per-row softmax masking equivalence to `M_tok = 1` across both coherent
+        //      and 100% disjoint incoherent prompts (`rows = 11` = 8-row tile + 3-row tail,
+        //      plus `rows = 5 < 8` fallback in `encode_block_sparse_gqa_direct`).
+        let r8_q_heads = 16usize;
+        let r8_kv_heads = 2usize;
+        let r8_hd = 256usize;
+        let r8_kv_dim = r8_kv_heads * r8_hd;
+        let r8_bs = 4usize;
+        let r8_topk = 16usize;
+        let r8_cache_len = 640usize; // 160 blocks > 8 * 16 = 128 blocks (allows disjoint 8-row union)
+        let r8_total_blks = r8_cache_len / r8_bs;
+        let r8_scale = 1.0f32 / (r8_hd as f32).sqrt();
+
+        let r8_k_f32 = prng_f32(r8_cache_len * r8_kv_dim, 0xA413_0001, 0.75);
+        let r8_v_f32 = prng_f32(r8_cache_len * r8_kv_dim, 0xA413_0002, 0.75);
+        let r8_k_f32_buf = device
+            .buffer_from_bytes(&f32_bytes(&r8_k_f32))
+            .map_err(|e| gpu_err("r8_k_f32", e))?;
+        let r8_v_f32_buf = device
+            .buffer_from_bytes(&f32_bytes(&r8_v_f32))
+            .map_err(|e| gpu_err("r8_v_f32", e))?;
+
+        let r8_bf16_rb = r8_kv_dim * 2;
+        let r8_i8_rb = state_codec_i8_b32_layer_bytes(r8_kv_dim).next_multiple_of(4);
+        let r8_i8_sc = state_codec_i8_b32_scales_offset(r8_kv_dim);
+        let r8_k_bf16 = device
+            .buffer(r8_cache_len * r8_bf16_rb)
+            .map_err(|e| gpu_err("r8_k_bf16", e))?;
+        let r8_v_bf16 = device
+            .buffer(r8_cache_len * r8_bf16_rb)
+            .map_err(|e| gpu_err("r8_v_bf16", e))?;
+        let r8_k_i8 = device
+            .buffer(r8_cache_len * r8_i8_rb)
+            .map_err(|e| gpu_err("r8_k_i8", e))?;
+        let r8_v_i8 = device
+            .buffer(r8_cache_len * r8_i8_rb)
+            .map_err(|e| gpu_err("r8_v_i8", e))?;
+        {
+            let enc = device
+                .encode()
+                .map_err(|e| gpu_err("encode r8 kv_codec", e))?;
+            let bf16_sh = StateCodecShape::packed_bf16(r8_cache_len, r8_kv_dim)
+                .map_err(|e| gpu_err("r8 bf16_sh", e))?;
+            encode_state_codec_f32_to_bf16(&enc, bf16_sh, &r8_k_f32_buf, 0, &r8_k_bf16, 0)
+                .map_err(|e| gpu_err("r8 enc k_bf16", e))?;
+            encode_state_codec_f32_to_bf16(&enc, bf16_sh, &r8_v_f32_buf, 0, &r8_v_bf16, 0)
+                .map_err(|e| gpu_err("r8 enc v_bf16", e))?;
+            let i8_sh = StateCodecShape {
+                layers: r8_cache_len,
+                elements_per_layer: r8_kv_dim,
+                state_layer_bytes: r8_kv_dim * 4,
+                encoded_layer_bytes: r8_i8_rb,
+            };
+            encode_state_codec_quantize_i8_b32(&enc, i8_sh, &r8_k_f32_buf, 0, &r8_k_i8, 0)
+                .map_err(|e| gpu_err("r8 enc k_i8", e))?;
+            encode_state_codec_quantize_i8_b32(&enc, i8_sh, &r8_v_f32_buf, 0, &r8_v_i8, 0)
+                .map_err(|e| gpu_err("r8 enc v_i8", e))?;
+            enc.finish().map_err(|e| gpu_err("finish r8 kv_codec", e))?;
+        }
+
+        for &(r8_rows, incoherent) in &[(5usize, false), (11usize, false), (11usize, true)] {
+            let q_offset = r8_cache_len - r8_rows;
+            let r8_q = prng_f32(
+                r8_rows * r8_q_heads * r8_hd,
+                0xA413_0100 ^ (r8_rows as u64) ^ (u64::from(incoherent) << 8),
+                0.7,
+            );
+            let mut r8_blks = vec![-1i32; r8_rows * r8_topk];
+            let mut r8_qe = Vec::with_capacity(r8_rows);
+            for t in 0..r8_rows {
+                let qe = q_offset + t + 1;
+                r8_qe.push(qe as i32);
+                let dst = &mut r8_blks[t * r8_topk..(t + 1) * r8_topk];
+                if incoherent {
+                    // Disjoint block selection across the 8 rows of the tile.
+                    let lane = t % 8;
+                    for (s, slot) in dst.iter_mut().enumerate() {
+                        *slot = (s * 8 + lane) as i32;
+                    }
+                } else {
+                    for (s, slot) in dst.iter_mut().enumerate().take(r8_topk - 2) {
+                        *slot = (s * 5) as i32;
+                    }
+                    dst[r8_topk - 2] = (100 + t) as i32;
+                    dst[r8_topk - 1] = (120 + t) as i32;
+                    dst.sort_unstable();
+                }
+            }
+
+            let mut ref_r8 = vec![0.0f32; r8_q.len()];
+            let gqa_f = r8_q_heads / r8_kv_heads;
+            for t in 0..r8_rows {
+                let qe = (r8_qe[t] as usize).min(r8_cache_len);
+                let tail_start = (qe / r8_bs) * r8_bs;
+                let mut active = Vec::new();
+                for s in 0..r8_topk {
+                    let b = r8_blks[t * r8_topk + s];
+                    if b >= 0 {
+                        for off in 0..r8_bs {
+                            let pos = (b as usize) * r8_bs + off;
+                            if pos < qe {
+                                active.push(pos);
+                            }
+                        }
+                    }
+                }
+                for pos in tail_start..qe {
+                    active.push(pos);
+                }
+                for qh in 0..r8_q_heads {
+                    let kvh = qh / gqa_f;
+                    let q_base = (t * r8_q_heads + qh) * r8_hd;
+                    let mut logits = Vec::with_capacity(active.len());
+                    let mut max_l = f64::NEG_INFINITY;
+                    for &pos in &active {
+                        let k_base = (pos * r8_kv_heads + kvh) * r8_hd;
+                        let mut dot = 0.0f64;
+                        for d in 0..r8_hd {
+                            dot += f64::from(r8_q[q_base + d]) * f64::from(r8_k_f32[k_base + d]);
+                        }
+                        let sc = dot * f64::from(r8_scale);
+                        max_l = max_l.max(sc);
+                        logits.push(sc);
+                    }
+                    let exps: Vec<f64> = logits.iter().map(|&s| (s - max_l).exp()).collect();
+                    let sum_exp: f64 = exps.iter().sum();
+                    for d in 0..r8_hd {
+                        let mut acc = 0.0f64;
+                        for (&pos, &w) in active.iter().zip(&exps) {
+                            let v_base = (pos * r8_kv_heads + kvh) * r8_hd;
+                            acc += (w / sum_exp) * f64::from(r8_v_f32[v_base + d]);
+                        }
+                        ref_r8[q_base + d] = acc as f32;
+                    }
+                }
+            }
+
+            let r8_q_buf = device
+                .buffer_from_bytes(&f32_bytes(&r8_q))
+                .map_err(|e| gpu_err("r8_q_buf", e))?;
+            let r8_blk_buf = device
+                .buffer_from_bytes(&i32_bytes(&r8_blks))
+                .map_err(|e| gpu_err("r8_blk_buf", e))?;
+            let r8_qe_buf = device
+                .buffer_from_bytes(&i32_bytes(&r8_qe))
+                .map_err(|e| gpu_err("r8_qe_buf", e))?;
+            let r8_out_m1 = device
+                .buffer(r8_q.len() * 4)
+                .map_err(|e| gpu_err("r8_out_m1", e))?;
+            let r8_out = device
+                .buffer(r8_q.len() * 4)
+                .map_err(|e| gpu_err("r8_out", e))?;
+            let r8_max_slots = 4 * r8_rows * r8_q_heads;
+            let probe_shape = BlockSparseGqaDirectShape::new(
+                r8_rows,
+                r8_q_heads,
+                r8_kv_heads,
+                r8_hd,
+                r8_topk,
+                r8_bs,
+                r8_cache_len,
+                KvFormat::Int8,
+                r8_i8_rb,
+                r8_i8_sc,
+                r8_scale,
+            )
+            .map_err(|e| gpu_err("r8_probe_shape", e))?;
+            let r8_partial_bytes = block_sparse_split_partial_bytes(r8_max_slots, r8_hd)
+                .max(block_sparse_r8_partial_bytes(probe_shape, 2));
+            let r8_partial = device
+                .buffer(r8_partial_bytes)
+                .map_err(|e| gpu_err("r8_partial", e))?;
+            let r8_meta = device
+                .buffer(block_sparse_split_meta_bytes(r8_max_slots))
+                .map_err(|e| gpu_err("r8_meta", e))?;
+
+            for &(label, fmt, rb, sc_off, kb, vb, tol) in &[
+                (
+                    "block_sparse_gqa_tensor_hd256_bf16_r8",
+                    KvFormat::Bf16,
+                    r8_bf16_rb,
+                    0usize,
+                    &r8_k_bf16,
+                    &r8_v_bf16,
+                    3.0e-3f32,
+                ),
+                (
+                    "block_sparse_gqa_tensor_hd256_int8_r8",
+                    KvFormat::Int8,
+                    r8_i8_rb,
+                    r8_i8_sc,
+                    &r8_k_i8,
+                    &r8_v_i8,
+                    6.0e-3f32,
+                ),
+            ] {
+                let dshape = BlockSparseGqaDirectShape::new(
+                    r8_rows,
+                    r8_q_heads,
+                    r8_kv_heads,
+                    r8_hd,
+                    r8_topk,
+                    r8_bs,
+                    r8_cache_len,
+                    fmt,
+                    rb,
+                    sc_off,
+                    r8_scale,
+                )
+                .map_err(|e| gpu_err(label, e))?;
+
+                // Verify `encode_block_sparse_gqa_direct` (`rows = 5 < 8` fallback + `rows = 11 >= 8` r8)
+                // and `M_tok = 1` reference.
+                let enc = device.encode().map_err(|e| gpu_err(label, e))?;
+                encode_block_sparse_gqa_direct(
+                    &enc,
+                    dshape,
+                    &r8_q_buf,
+                    kb,
+                    vb,
+                    &r8_blk_buf,
+                    &r8_qe_buf,
+                    &r8_out,
+                    &r8_partial,
+                    &r8_meta,
+                    r8_max_slots,
+                )
+                .map_err(|e| gpu_err(label, e))?;
+                encode_block_sparse_gqa_tensor(
+                    &enc,
+                    dshape,
+                    &r8_q_buf,
+                    kb,
+                    vb,
+                    &r8_blk_buf,
+                    &r8_qe_buf,
+                    &r8_out_m1,
+                    &r8_partial,
+                    &r8_meta,
+                    1,
+                    r8_topk,
+                )
+                .map_err(|e| gpu_err(label, e))?;
+                enc.finish().map_err(|e| gpu_err(label, e))?;
+
+                let mut got_direct = read_f32_vec(&r8_out, r8_q.len())?;
+                let got_m1 = read_f32_vec(&r8_out_m1, r8_q.len())?;
+                let (ad, rd) = check_parity(label, &ref_r8, &mut got_direct, tol, tol, false)?;
+                worst_abs = worst_abs.max(ad);
+                worst_rel = worst_rel.max(rd);
+                cases += 1;
+
+                // Explicitly test `r8` across `splits = [1, 2]` and check exact equivalence to `M_tok = 1`!
+                for splits in [1usize, 2usize] {
+                    let bps = r8_total_blks.div_ceil(splits).max(1);
+                    let enc = device.encode().map_err(|e| gpu_err(label, e))?;
+                    encode_block_sparse_gqa_tensor_r8(
+                        &enc,
+                        dshape,
+                        &r8_q_buf,
+                        kb,
+                        vb,
+                        &r8_blk_buf,
+                        &r8_qe_buf,
+                        &r8_out,
+                        &r8_partial,
+                        &r8_meta,
+                        splits,
+                        bps,
+                    )
+                    .map_err(|e| gpu_err(label, e))?;
+                    enc.finish().map_err(|e| gpu_err(label, e))?;
+                    let mut got_r8 = read_f32_vec(&r8_out, r8_q.len())?;
+                    let (ag, rg) = check_parity(label, &ref_r8, &mut got_r8, tol, tol, false)?;
+                    worst_abs = worst_abs.max(ag);
+                    worst_rel = worst_rel.max(rg);
+                    // Per-row masking equivalence to `M_tok = 1` (`BN=32` vs `BN=16` step-max
+                    // BF16 `P` rounding differs by at most ~1 BF16 ULP * P, well within 5e-4).
+                    let m1_tol = 5.0e-4;
+                    let (am, rm) =
+                        check_parity(label, &got_m1, &mut got_r8.clone(), m1_tol, m1_tol, false)?;
+                    worst_abs = worst_abs.max(am);
+                    worst_rel = worst_rel.max(rm);
+                    // Explicit negative-control probe: perturbed r8 output must be rejected!
+                    let mut perturbed = got_r8;
+                    if check_parity(label, &ref_r8, &mut perturbed, tol, tol, true).is_ok() {
+                        return Err(format!(
+                            "{label} negative-control perturbation was not rejected"
+                        ));
+                    }
+                    cases += 1;
+                }
+            }
+        }
+
+        // 13a-ii. Unbounded tile-union (> 928 disjoint blocks: 8 * 160 = 1,280 blocks)
+        //         and `block_size = 8` general-stride coverage against `M_tok = 1`.
+        for &(lu_bs, lu_topk, lu_cache_len) in &[
+            (4usize, 160usize, 5_200usize),
+            (8usize, 16usize, 1_280usize),
+        ] {
+            let lu_rows = 8usize;
+            let lu_total_blks = lu_cache_len / lu_bs;
+            let lu_k_f32 = prng_f32(lu_cache_len * r8_kv_dim, 0xA413_0301 ^ lu_bs as u64, 0.5);
+            let lu_v_f32 = prng_f32(lu_cache_len * r8_kv_dim, 0xA413_0302 ^ lu_bs as u64, 0.5);
+            let lu_k_f32_buf = device
+                .buffer_from_bytes(&f32_bytes(&lu_k_f32))
+                .map_err(|e| gpu_err("lu_k_f32", e))?;
+            let lu_v_f32_buf = device
+                .buffer_from_bytes(&f32_bytes(&lu_v_f32))
+                .map_err(|e| gpu_err("lu_v_f32", e))?;
+            let lu_k_i8 = device
+                .buffer(lu_cache_len * r8_i8_rb)
+                .map_err(|e| gpu_err("lu_k_i8", e))?;
+            let lu_v_i8 = device
+                .buffer(lu_cache_len * r8_i8_rb)
+                .map_err(|e| gpu_err("lu_v_i8", e))?;
+            {
+                let enc = device.encode().map_err(|e| gpu_err("encode lu kv", e))?;
+                let i8_sh = StateCodecShape {
+                    layers: lu_cache_len,
+                    elements_per_layer: r8_kv_dim,
+                    state_layer_bytes: r8_kv_dim * 4,
+                    encoded_layer_bytes: r8_i8_rb,
+                };
+                encode_state_codec_quantize_i8_b32(&enc, i8_sh, &lu_k_f32_buf, 0, &lu_k_i8, 0)
+                    .map_err(|e| gpu_err("lu enc k_i8", e))?;
+                encode_state_codec_quantize_i8_b32(&enc, i8_sh, &lu_v_f32_buf, 0, &lu_v_i8, 0)
+                    .map_err(|e| gpu_err("lu enc v_i8", e))?;
+                enc.finish().map_err(|e| gpu_err("finish lu kv", e))?;
+            }
+            let lu_q = prng_f32(
+                lu_rows * r8_q_heads * r8_hd,
+                0xA413_0303 ^ lu_bs as u64,
+                0.6,
+            );
+            let lu_q_off = lu_cache_len - lu_rows - 1;
+            let mut lu_blks = vec![0i32; lu_rows * lu_topk];
+            let mut lu_qe = Vec::with_capacity(lu_rows);
+            for t in 0..lu_rows {
+                lu_qe.push((lu_q_off + t + 1) as i32);
+                let dst = &mut lu_blks[t * lu_topk..(t + 1) * lu_topk];
+                for (s, slot) in dst.iter_mut().enumerate() {
+                    *slot = (s * 8 + t) as i32;
+                }
+            }
+            let lu_q_buf = device
+                .buffer_from_bytes(&f32_bytes(&lu_q))
+                .map_err(|e| gpu_err("lu_q_buf", e))?;
+            let lu_blk_buf = device
+                .buffer_from_bytes(&i32_bytes(&lu_blks))
+                .map_err(|e| gpu_err("lu_blk_buf", e))?;
+            let lu_qe_buf = device
+                .buffer_from_bytes(&i32_bytes(&lu_qe))
+                .map_err(|e| gpu_err("lu_qe_buf", e))?;
+            let lu_out_m1 = device
+                .buffer(lu_q.len() * 4)
+                .map_err(|e| gpu_err("lu_out_m1", e))?;
+            let lu_out_r8 = device
+                .buffer(lu_q.len() * 4)
+                .map_err(|e| gpu_err("lu_out_r8", e))?;
+            let lu_shape = BlockSparseGqaDirectShape::new(
+                lu_rows,
+                r8_q_heads,
+                r8_kv_heads,
+                r8_hd,
+                lu_topk,
+                lu_bs,
+                lu_cache_len,
+                KvFormat::Int8,
+                r8_i8_rb,
+                r8_i8_sc,
+                r8_scale,
+            )
+            .map_err(|e| gpu_err("lu_shape", e))?;
+            let lu_partial = device
+                .buffer(block_sparse_r8_partial_bytes(lu_shape, 1).max(lu_q.len() * 4))
+                .map_err(|e| gpu_err("lu_partial", e))?;
+            let lu_meta = device
+                .buffer(block_sparse_split_meta_bytes(lu_rows * r8_q_heads))
+                .map_err(|e| gpu_err("lu_meta", e))?;
+            let enc = device.encode().map_err(|e| gpu_err("lu encode", e))?;
+            encode_block_sparse_gqa_tensor(
+                &enc,
+                lu_shape,
+                &lu_q_buf,
+                &lu_k_i8,
+                &lu_v_i8,
+                &lu_blk_buf,
+                &lu_qe_buf,
+                &lu_out_m1,
+                &lu_partial,
+                &lu_meta,
+                1,
+                lu_topk,
+            )
+            .map_err(|e| gpu_err("lu m1", e))?;
+            encode_block_sparse_gqa_tensor_r8(
+                &enc,
+                lu_shape,
+                &lu_q_buf,
+                &lu_k_i8,
+                &lu_v_i8,
+                &lu_blk_buf,
+                &lu_qe_buf,
+                &lu_out_r8,
+                &lu_partial,
+                &lu_meta,
+                1,
+                lu_total_blks,
+            )
+            .map_err(|e| gpu_err("lu r8", e))?;
+            enc.finish().map_err(|e| gpu_err("lu finish", e))?;
+            let lu_got_m1 = read_f32_vec(&lu_out_m1, lu_q.len())?;
+            let mut lu_got_r8 = read_f32_vec(&lu_out_r8, lu_q.len())?;
+            let (al, rl) = check_parity(
+                "block_sparse_gqa_tensor_hd256_int8_r8_large_union",
+                &lu_got_m1,
+                &mut lu_got_r8,
+                5.0e-4,
+                5.0e-4,
+                false,
+            )?;
+            worst_abs = worst_abs.max(al);
+            worst_rel = worst_rel.max(rl);
+            cases += 1;
+        }
+
+        // 13b. BF16 block indexer (`block_pool_rmsnorm_mrope_bf16`,
+        //      `block_indexer_q_rmsnorm_mrope_bf16`, `block_indexer_q_f32_rmsnorm_mrope_bf16`,
+        //      `block_indexer_score_bf16`, `block_indexer_score_tensor_bf16`), including
+        //      long-context 100K+ MRoPE coordinates.
+        for &(idx_tokens, idx_blocks, pos_base) in
+            &[(1usize, 17usize, 0usize), (19usize, 131usize, 100_000usize)]
+        {
+            let idx_heads = 4usize;
+            let idx_hd = 128usize;
+            let idx_rot = 64usize;
+            let idx_bs = 4usize;
+            let idx_eps = 1e-6f32;
+            let idx_theta = 1e7f32;
+            let mrope_sec = [11u32, 11, 10];
+            let raw_tok_count = idx_blocks * idx_bs;
+            let query_off = raw_tok_count - idx_tokens;
+
+            let raw_k_f32 = prng_f32(raw_tok_count * idx_hd, 0xA413_0201 ^ idx_blocks as u64, 1.1);
+            let raw_k_bf16: Vec<u16> = raw_k_f32.iter().map(|&v| bf16_rne_bits(v)).collect();
+            let k_norm_w: Vec<f32> = prng_f32(idx_hd, 0xA413_0202, 0.2)
+                .into_iter()
+                .map(|v| 1.0 + v)
+                .collect();
+            let q_norm_w: Vec<f32> = prng_f32(idx_hd, 0xA413_0203, 0.2)
+                .into_iter()
+                .map(|v| 1.0 + v)
+                .collect();
+            let q_in_raw = prng_f32(
+                idx_tokens * idx_heads * idx_hd,
+                0xA413_0204 ^ idx_tokens as u64,
+                1.1,
+            );
+            let q_in_bf16: Vec<u16> = q_in_raw.iter().map(|&v| bf16_rne_bits(v)).collect();
+            let q_in_f32_quant: Vec<f32> = q_in_bf16.iter().map(|&u| bf16_to_f32(u)).collect();
+
+            let selector = build_interleaved_mrope_selector(mrope_sec, idx_rot)
+                .map_err(|e| format!("mrope selector: {e}"))?;
+            let mut all_pos = Vec::with_capacity(raw_tok_count * 3);
+            for p in 0..raw_tok_count {
+                let c = (pos_base + p) as i32;
+                all_pos.extend_from_slice(&[c, c + 3, c + 7]);
+            }
+            let mut blk_pos = Vec::with_capacity(idx_blocks * 3);
+            for b in 0..idx_blocks {
+                let c = (pos_base + b * idx_bs) as i32;
+                blk_pos.extend_from_slice(&[c, c + 3, c + 7]);
+            }
+
+            // Exact FP64 CPU reference for BF16 pooled keys, BF16 rotated queries, and FP64 ReLU scores.
+            let rot_half = idx_rot / 2;
+            let mut ref_pooled_f32 = vec![0.0f32; idx_blocks * idx_hd];
+            for b in 0..idx_blocks {
+                let mut mean = [0.0f64; 128];
+                let mut sq = 0.0f64;
+                for d in 0..idx_hd {
+                    let mut s = 0.0f64;
+                    for j in 0..idx_bs {
+                        s += f64::from(bf16_to_f32(raw_k_bf16[(b * idx_bs + j) * idx_hd + d]));
+                    }
+                    mean[d] = s / (idx_bs as f64);
+                    sq += mean[d] * mean[d];
+                }
+                let inv_rms = 1.0 / (sq / (idx_hd as f64) + f64::from(idx_eps)).sqrt();
+                let mut normed = [0.0f64; 128];
+                for d in 0..idx_hd {
+                    normed[d] = mean[d] * inv_rms * f64::from(k_norm_w[d]);
+                }
+                for i in 0..rot_half {
+                    let axis = usize::from(selector[i]);
+                    let coord = f64::from(blk_pos[b * 3 + axis]);
+                    let freq =
+                        coord * f64::from(idx_theta).powf(-2.0 * (i as f64) / (idx_rot as f64));
+                    let (sf, cf) = freq.sin_cos();
+                    let x0 = normed[i];
+                    let x1 = normed[i + rot_half];
+                    ref_pooled_f32[b * idx_hd + i] =
+                        bf16_to_f32(bf16_rne_bits((x0 * cf - x1 * sf) as f32));
+                    ref_pooled_f32[b * idx_hd + i + rot_half] =
+                        bf16_to_f32(bf16_rne_bits((x0 * sf + x1 * cf) as f32));
+                }
+                for d in idx_rot..idx_hd {
+                    ref_pooled_f32[b * idx_hd + d] = bf16_to_f32(bf16_rne_bits(normed[d] as f32));
+                }
+            }
+
+            let mut ref_q_rot_f32 = vec![0.0f32; idx_tokens * idx_heads * idx_hd];
+            for t in 0..idx_tokens {
+                let p_row = query_off + t;
+                for h in 0..idx_heads {
+                    let base = (t * idx_heads + h) * idx_hd;
+                    let mut sq = 0.0f64;
+                    for d in 0..idx_hd {
+                        let v = f64::from(q_in_f32_quant[base + d]);
+                        sq += v * v;
+                    }
+                    let inv_rms = 1.0 / (sq / (idx_hd as f64) + f64::from(idx_eps)).sqrt();
+                    let mut normed = [0.0f64; 128];
+                    for d in 0..idx_hd {
+                        normed[d] =
+                            f64::from(q_in_f32_quant[base + d]) * inv_rms * f64::from(q_norm_w[d]);
+                    }
+                    for i in 0..rot_half {
+                        let axis = usize::from(selector[i]);
+                        let coord = f64::from(all_pos[p_row * 3 + axis]);
+                        let freq =
+                            coord * f64::from(idx_theta).powf(-2.0 * (i as f64) / (idx_rot as f64));
+                        let (sf, cf) = freq.sin_cos();
+                        let x0 = normed[i];
+                        let x1 = normed[i + rot_half];
+                        ref_q_rot_f32[base + i] =
+                            bf16_to_f32(bf16_rne_bits((x0 * cf - x1 * sf) as f32));
+                        ref_q_rot_f32[base + i + rot_half] =
+                            bf16_to_f32(bf16_rne_bits((x0 * sf + x1 * cf) as f32));
+                    }
+                    for d in idx_rot..idx_hd {
+                        ref_q_rot_f32[base + d] = bf16_to_f32(bf16_rne_bits(normed[d] as f32));
+                    }
+                }
+            }
+
+            let raw_k_act = RawBf16Act::unpadded(
+                device
+                    .buffer_from_bytes(&u16_bytes(&raw_k_bf16))
+                    .map_err(|e| gpu_err("bf16 raw_k", e))?,
+                raw_tok_count,
+                idx_hd,
+            )
+            .map_err(|e| gpu_err("RawBf16Act raw_k", e))?;
+            let pooled_k_act = RawBf16Act::unpadded(
+                device
+                    .buffer(idx_blocks * idx_hd * 2)
+                    .map_err(|e| gpu_err("bf16 pooled_k", e))?,
+                idx_blocks,
+                idx_hd,
+            )
+            .map_err(|e| gpu_err("RawBf16Act pooled_k", e))?;
+            let q_in_bf16_act = RawBf16Act::unpadded(
+                device
+                    .buffer_from_bytes(&u16_bytes(&q_in_bf16))
+                    .map_err(|e| gpu_err("bf16 q_in", e))?,
+                idx_tokens,
+                idx_heads * idx_hd,
+            )
+            .map_err(|e| gpu_err("RawBf16Act q_in", e))?;
+            let q_in_f32_act = F32Act::new(
+                device
+                    .buffer_from_bytes(&f32_bytes(&q_in_f32_quant))
+                    .map_err(|e| gpu_err("f32 q_in", e))?,
+                idx_tokens,
+                idx_heads * idx_hd,
+            )
+            .map_err(|e| gpu_err("F32Act q_in", e))?;
+            let q_rot_bf16_act = RawBf16Act::unpadded(
+                device
+                    .buffer(idx_tokens * idx_heads * idx_hd * 2)
+                    .map_err(|e| gpu_err("q_rot_bf16", e))?,
+                idx_tokens,
+                idx_heads * idx_hd,
+            )
+            .map_err(|e| gpu_err("RawBf16Act q_rot", e))?;
+            let q_rot_f32q_act = RawBf16Act::unpadded(
+                device
+                    .buffer(idx_tokens * idx_heads * idx_hd * 2)
+                    .map_err(|e| gpu_err("q_rot_f32q", e))?,
+                idx_tokens,
+                idx_heads * idx_hd,
+            )
+            .map_err(|e| gpu_err("RawBf16Act q_rot_f32q", e))?;
+
+            let k_norm_buf = device
+                .buffer_from_bytes(&f32_bytes(&k_norm_w))
+                .map_err(|e| gpu_err("k_norm_buf", e))?;
+            let q_norm_buf = device
+                .buffer_from_bytes(&f32_bytes(&q_norm_w))
+                .map_err(|e| gpu_err("q_norm_buf", e))?;
+            let pos_buf = device
+                .buffer_from_bytes(&i32_bytes(&all_pos))
+                .map_err(|e| gpu_err("pos_buf", e))?;
+            let blk_pos_buf = device
+                .buffer_from_bytes(&i32_bytes(&blk_pos))
+                .map_err(|e| gpu_err("blk_pos_buf", e))?;
+            let sel_buf = device
+                .buffer_from_bytes(&selector)
+                .map_err(|e| gpu_err("sel_buf", e))?;
+            let scores_out_buf = device
+                .buffer(idx_tokens * idx_blocks * 4)
+                .map_err(|e| gpu_err("scores_out_buf", e))?;
+
+            let pool_shape = BlockPoolRmsNormMropeShape::new(
+                idx_blocks, idx_bs, idx_hd, idx_rot, 0, 0, 0, idx_eps, idx_theta,
+            )
+            .map_err(|e| gpu_err("BlockPoolRmsNormMropeShape", e))?;
+            let qprep_shape = BlockIndexerQPrepShape::new(
+                idx_tokens, idx_heads, idx_hd, idx_rot, query_off, false, true, idx_eps, idx_theta,
+            )
+            .map_err(|e| gpu_err("BlockIndexerQPrepShape", e))?;
+            let score_shape = BlockIndexerScoreShape::new(
+                idx_tokens, idx_heads, idx_hd, idx_blocks, idx_bs, query_off,
+            )
+            .map_err(|e| gpu_err("BlockIndexerScoreShape bf16", e))?;
+
+            let enc = device
+                .encode()
+                .map_err(|e| gpu_err("encode bf16 indexer", e))?;
+            encode_block_pool_rmsnorm_mrope_bf16(
+                &enc,
+                pool_shape,
+                &raw_k_act,
+                &k_norm_buf,
+                &blk_pos_buf,
+                &sel_buf,
+                &pooled_k_act,
+            )
+            .map_err(|e| gpu_err("block_pool_rmsnorm_mrope_bf16", e))?;
+            encode_block_indexer_q_rmsnorm_mrope_bf16(
+                &enc,
+                qprep_shape,
+                &q_in_bf16_act,
+                &q_norm_buf,
+                &pos_buf,
+                &sel_buf,
+                &q_rot_bf16_act,
+            )
+            .map_err(|e| gpu_err("block_indexer_q_rmsnorm_mrope_bf16", e))?;
+            encode_block_indexer_q_f32_rmsnorm_mrope_bf16(
+                &enc,
+                qprep_shape,
+                &q_in_f32_act,
+                &q_norm_buf,
+                &pos_buf,
+                &sel_buf,
+                &q_rot_f32q_act,
+            )
+            .map_err(|e| gpu_err("block_indexer_q_f32_rmsnorm_mrope_bf16", e))?;
+            encode_block_indexer_score_bf16(
+                &enc,
+                score_shape,
+                &q_rot_bf16_act,
+                &pooled_k_act,
+                &scores_out_buf,
+            )
+            .map_err(|e| gpu_err("encode_block_indexer_score_bf16", e))?;
+            enc.finish()
+                .map_err(|e| gpu_err("finish bf16 indexer", e))?;
+
+            let mut got_pooled: Vec<f32> = read_u16_vec(pooled_k_act.buf(), idx_blocks * idx_hd)?
+                .into_iter()
+                .map(bf16_to_f32)
+                .collect();
+            let mut got_q_bf16: Vec<f32> =
+                read_u16_vec(q_rot_bf16_act.buf(), idx_tokens * idx_heads * idx_hd)?
+                    .into_iter()
+                    .map(bf16_to_f32)
+                    .collect();
+            let mut got_q_f32q: Vec<f32> =
+                read_u16_vec(q_rot_f32q_act.buf(), idx_tokens * idx_heads * idx_hd)?
+                    .into_iter()
+                    .map(bf16_to_f32)
+                    .collect();
+
+            let (ap, rp) = check_parity(
+                "block_pool_rmsnorm_mrope_bf16",
+                &ref_pooled_f32,
+                &mut got_pooled,
+                1.5e-2,
+                1.5e-2,
+                false,
+            )?;
+            let (aq1, rq1) = check_parity(
+                "block_indexer_q_rmsnorm_mrope_bf16",
+                &ref_q_rot_f32,
+                &mut got_q_bf16,
+                1.5e-2,
+                1.5e-2,
+                false,
+            )?;
+            let (aq2, rq2) = check_parity(
+                "block_indexer_q_f32_rmsnorm_mrope_bf16",
+                &ref_q_rot_f32,
+                &mut got_q_f32q,
+                1.5e-2,
+                1.5e-2,
+                false,
+            )?;
+            worst_abs = worst_abs.max(ap).max(aq1).max(aq2);
+            worst_rel = worst_rel.max(rp).max(rq1).max(rq2);
+
+            let mut got_scores = read_f32_vec(&scores_out_buf, idx_tokens * idx_blocks)?;
+            let mut ref_scores = vec![0.0f32; idx_tokens * idx_blocks];
+            let inv_sqrt = 1.0 / (idx_hd as f64).sqrt();
+            for t in 0..idx_tokens {
+                let complete = (query_off + t + 1) / idx_bs;
+                for b in 0..idx_blocks {
+                    if b >= complete {
+                        if !got_scores[t * idx_blocks + b].is_infinite()
+                            || got_scores[t * idx_blocks + b].is_sign_positive()
+                        {
+                            return Err(format!(
+                                "block_indexer_score_bf16 masked slot ({t}, {b}) expected -inf, got {}",
+                                got_scores[t * idx_blocks + b]
+                            ));
+                        }
+                        got_scores[t * idx_blocks + b] = 0.0;
+                        continue;
+                    }
+                    let mut total = 0.0f64;
+                    for h in 0..idx_heads {
+                        let q_base = (t * idx_heads + h) * idx_hd;
+                        let mut dot = 0.0f64;
+                        for d in 0..idx_hd {
+                            dot += f64::from(ref_q_rot_f32[q_base + d])
+                                * f64::from(ref_pooled_f32[b * idx_hd + d]);
+                        }
+                        if dot > 0.0 {
+                            total += dot;
+                        }
+                    }
+                    ref_scores[t * idx_blocks + b] = (total * inv_sqrt) as f32;
+                }
+            }
+            let score_label = if idx_tokens >= 2 && idx_blocks >= 64 {
+                "block_indexer_score_tensor_bf16"
+            } else {
+                "block_indexer_score_bf16"
+            };
+            let (asc, rsc) = check_parity(
+                score_label,
+                &ref_scores,
+                &mut got_scores,
+                2.5e-2,
+                2.5e-2,
+                false,
+            )?;
+            worst_abs = worst_abs.max(asc);
+            worst_rel = worst_rel.max(rsc);
+            let mut perturbed_scores = got_scores;
+            if check_parity(
+                score_label,
+                &ref_scores,
+                &mut perturbed_scores,
+                2.5e-2,
+                2.5e-2,
+                true,
+            )
+            .is_ok()
+            {
+                return Err(format!(
+                    "{score_label} negative-control perturbation was not rejected"
+                ));
+            }
+            cases += 4;
         }
     }
 

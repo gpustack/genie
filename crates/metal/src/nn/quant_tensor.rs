@@ -7316,6 +7316,1999 @@ pub fn encode_gdn_bf16_deferred_prep_zskip_at(
     Ok(true)
 }
 
+// ===========================================================================
+// Planar 64-Col Q6G64 / Q8G64 Repacking, W8A8 INT8 Prefill, and Sibling Fusion
+// (`nn_linear_tensor.metal`)
+// ===========================================================================
+
+/// Output column tile granularity (`64` columns) of planar `Q6G64` and `Q8G64` weights.
+pub const PLANAR_TILE_COLS: usize = 64;
+
+/// Byte alignment (`256` bytes) between sub-planes inside a single planar weight buffer.
+pub const PLANAR_SECTION_ALIGNMENT: usize = 256;
+
+pub const F16_TO_I8_G64_KERNEL: &str = "f16_to_i8_g64";
+pub const Q6_REPACK_PLANAR_G64_KERNEL: &str = "q6_repack_planar_g64";
+pub const Q8_REPACK_PLANAR_G64_KERNEL: &str = "q8_repack_planar_g64";
+
+pub const Q6_PLANAR_MATMUL_TENSOR_BF16A_M128_KERNEL: &str = "q6_planar_matmul_tensor_bf16a_m128";
+pub const Q6_PLANAR_MATMUL_TENSOR_BF16A_BF16_M128_KERNEL: &str =
+    "q6_planar_matmul_tensor_bf16a_bf16_m128";
+pub const Q6_PLANAR_MATMUL_TENSOR_BF16A_M64_KERNEL: &str = "q6_planar_matmul_tensor_bf16a_m64";
+pub const Q6_PLANAR_MATMUL_TENSOR_BF16A_BF16_M64_KERNEL: &str =
+    "q6_planar_matmul_tensor_bf16a_bf16_m64";
+pub const Q6_PLANAR_MATMUL_TENSOR_F16A_M128_KERNEL: &str = "q6_planar_matmul_tensor_f16a_m128";
+pub const Q6_PLANAR_MATMUL_TENSOR_F16A_BF16_M128_KERNEL: &str =
+    "q6_planar_matmul_tensor_f16a_bf16_m128";
+pub const Q6_PLANAR_MATMUL_TENSOR_F16A_M64_KERNEL: &str = "q6_planar_matmul_tensor_f16a_m64";
+pub const Q6_PLANAR_MATMUL_TENSOR_F16A_BF16_M64_KERNEL: &str =
+    "q6_planar_matmul_tensor_f16a_bf16_m64";
+
+pub const Q8_PLANAR_MATMUL_TENSOR_BF16A_M128_KERNEL: &str = "q8_planar_matmul_tensor_bf16a_m128";
+pub const Q8_PLANAR_MATMUL_TENSOR_BF16A_BF16_M128_KERNEL: &str =
+    "q8_planar_matmul_tensor_bf16a_bf16_m128";
+pub const Q8_PLANAR_MATMUL_TENSOR_BF16A_M64_KERNEL: &str = "q8_planar_matmul_tensor_bf16a_m64";
+pub const Q8_PLANAR_MATMUL_TENSOR_BF16A_BF16_M64_KERNEL: &str =
+    "q8_planar_matmul_tensor_bf16a_bf16_m64";
+pub const Q8_PLANAR_MATMUL_TENSOR_F16A_M128_KERNEL: &str = "q8_planar_matmul_tensor_f16a_m128";
+pub const Q8_PLANAR_MATMUL_TENSOR_F16A_BF16_M128_KERNEL: &str =
+    "q8_planar_matmul_tensor_f16a_bf16_m128";
+pub const Q8_PLANAR_MATMUL_TENSOR_F16A_M64_KERNEL: &str = "q8_planar_matmul_tensor_f16a_m64";
+pub const Q8_PLANAR_MATMUL_TENSOR_F16A_BF16_M64_KERNEL: &str =
+    "q8_planar_matmul_tensor_f16a_bf16_m64";
+
+pub const Q8_MATMUL_TENSOR_W8A8_KERNEL: &str = "q8_matmul_tensor_w8a8";
+pub const Q8_MATMUL_TENSOR_W8A8_BF16_KERNEL: &str = "q8_matmul_tensor_w8a8_bf16";
+pub const Q8_MATMUL_TENSOR_W8A8_M64_KERNEL: &str = "q8_matmul_tensor_w8a8_m64";
+pub const Q8_MATMUL_TENSOR_W8A8_BF16_M64_KERNEL: &str = "q8_matmul_tensor_w8a8_bf16_m64";
+
+pub const Q8_PLANAR_MATMUL_TENSOR_W8A8_KERNEL: &str = "q8_planar_matmul_tensor_w8a8";
+pub const Q8_PLANAR_MATMUL_TENSOR_W8A8_BF16_KERNEL: &str = "q8_planar_matmul_tensor_w8a8_bf16";
+pub const Q8_PLANAR_MATMUL_TENSOR_W8A8_M64_KERNEL: &str = "q8_planar_matmul_tensor_w8a8_m64";
+pub const Q8_PLANAR_MATMUL_TENSOR_W8A8_BF16_M64_KERNEL: &str =
+    "q8_planar_matmul_tensor_w8a8_bf16_m64";
+
+pub const Q6_PLANAR_MATMUL_TENSOR_W6A8_KERNEL: &str = "q6_planar_matmul_tensor_w6a8";
+pub const Q6_PLANAR_MATMUL_TENSOR_W6A8_BF16_KERNEL: &str = "q6_planar_matmul_tensor_w6a8_bf16";
+pub const Q6_PLANAR_MATMUL_TENSOR_W6A8_M64_KERNEL: &str = "q6_planar_matmul_tensor_w6a8_m64";
+pub const Q6_PLANAR_MATMUL_TENSOR_W6A8_BF16_M64_KERNEL: &str =
+    "q6_planar_matmul_tensor_w6a8_bf16_m64";
+
+pub const PLANAR_SIBLING_MATMUL_TENSOR_BF16A_M128_KERNEL: &str =
+    "planar_sibling_matmul_tensor_bf16a_m128";
+pub const PLANAR_SIBLING_MATMUL_TENSOR_BF16A_BF16_M128_KERNEL: &str =
+    "planar_sibling_matmul_tensor_bf16a_bf16_m128";
+pub const PLANAR_SIBLING_MATMUL_TENSOR_BF16A_M64_KERNEL: &str =
+    "planar_sibling_matmul_tensor_bf16a_m64";
+pub const PLANAR_SIBLING_MATMUL_TENSOR_BF16A_BF16_M64_KERNEL: &str =
+    "planar_sibling_matmul_tensor_bf16a_bf16_m64";
+pub const PLANAR_SIBLING_MATMUL_TENSOR_F16A_M128_KERNEL: &str =
+    "planar_sibling_matmul_tensor_f16a_m128";
+pub const PLANAR_SIBLING_MATMUL_TENSOR_F16A_BF16_M128_KERNEL: &str =
+    "planar_sibling_matmul_tensor_f16a_bf16_m128";
+pub const PLANAR_SIBLING_MATMUL_TENSOR_F16A_M64_KERNEL: &str =
+    "planar_sibling_matmul_tensor_f16a_m64";
+pub const PLANAR_SIBLING_MATMUL_TENSOR_F16A_BF16_M64_KERNEL: &str =
+    "planar_sibling_matmul_tensor_f16a_bf16_m64";
+
+pub const PLANAR_GATE_UP_SWIGLU_TENSOR_BF16A_M64_KERNEL: &str =
+    "planar_gate_up_swiglu_tensor_bf16a_m64";
+pub const PLANAR_GATE_UP_SWIGLU_TENSOR_BF16A_BF16_M64_KERNEL: &str =
+    "planar_gate_up_swiglu_tensor_bf16a_bf16_m64";
+pub const PLANAR_GATE_UP_SWIGLU_TENSOR_F16A_M64_KERNEL: &str =
+    "planar_gate_up_swiglu_tensor_f16a_m64";
+pub const PLANAR_GATE_UP_SWIGLU_TENSOR_F16A_BF16_M64_KERNEL: &str =
+    "planar_gate_up_swiglu_tensor_f16a_bf16_m64";
+
+/// All Metal 4 planar `Q6G64`/`Q8G64`, `W8A8`, and sibling fusion kernels in `nn_linear_tensor.metal`.
+pub const PLANAR_W8A8_TENSOR_KERNELS: &[&str] = &[
+    super::F32_TO_I8_G64_KERNEL,
+    super::BF16_TO_I8_G64_KERNEL,
+    F16_TO_I8_G64_KERNEL,
+    Q6_REPACK_PLANAR_G64_KERNEL,
+    Q8_REPACK_PLANAR_G64_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_BF16A_M128_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_BF16A_BF16_M128_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_BF16A_M64_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_BF16A_BF16_M64_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_F16A_M128_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_F16A_BF16_M128_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_F16A_M64_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_F16A_BF16_M64_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_BF16A_M128_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_BF16A_BF16_M128_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_BF16A_M64_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_BF16A_BF16_M64_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_F16A_M128_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_F16A_BF16_M128_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_F16A_M64_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_F16A_BF16_M64_KERNEL,
+    Q8_MATMUL_TENSOR_W8A8_KERNEL,
+    Q8_MATMUL_TENSOR_W8A8_BF16_KERNEL,
+    Q8_MATMUL_TENSOR_W8A8_M64_KERNEL,
+    Q8_MATMUL_TENSOR_W8A8_BF16_M64_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_W8A8_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_W8A8_BF16_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_W8A8_M64_KERNEL,
+    Q8_PLANAR_MATMUL_TENSOR_W8A8_BF16_M64_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_W6A8_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_W6A8_BF16_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_W6A8_M64_KERNEL,
+    Q6_PLANAR_MATMUL_TENSOR_W6A8_BF16_M64_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_BF16A_M128_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_BF16A_BF16_M128_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_BF16A_M64_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_BF16A_BF16_M64_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_M128_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_BF16_M128_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_M64_KERNEL,
+    PLANAR_SIBLING_MATMUL_TENSOR_F16A_BF16_M64_KERNEL,
+    PLANAR_GATE_UP_SWIGLU_TENSOR_BF16A_M64_KERNEL,
+    PLANAR_GATE_UP_SWIGLU_TENSOR_BF16A_BF16_M64_KERNEL,
+    PLANAR_GATE_UP_SWIGLU_TENSOR_F16A_M64_KERNEL,
+    PLANAR_GATE_UP_SWIGLU_TENSOR_F16A_BF16_M64_KERNEL,
+];
+
+const fn align_up_checked(val: usize, align: usize) -> Option<usize> {
+    let rem = val % align;
+    if rem == 0 {
+        Some(val)
+    } else {
+        val.checked_add(align - rem)
+    }
+}
+
+/// Byte offsets and section sizes of a single-buffer [`PlanarQ6Weight`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanarQ6Layout {
+    pub out_features: usize,
+    pub in_features: usize,
+    pub n_tiles: usize,
+    pub k_groups: usize,
+    pub lo_offset: usize,
+    pub lo_bytes: usize,
+    pub hi_offset: usize,
+    pub hi_bytes: usize,
+    pub meta_offset: usize,
+    pub meta_bytes: usize,
+    pub total_bytes: usize,
+}
+
+/// Compute the 256-byte-aligned single-buffer layout for a 64-col planar `Q6G64` matrix.
+pub fn planar_q6_layout(
+    out_features: usize,
+    in_features: usize,
+) -> Result<PlanarQ6Layout, GpuError> {
+    if out_features == 0 || in_features == 0 || !in_features.is_multiple_of(Q4_GROUP) {
+        return Err(GpuError::Encode(format!(
+            "planar_q6_layout requires non-zero out_features and {Q4_GROUP}-aligned in_features (got out={out_features}, in={in_features})"
+        )));
+    }
+    let n_tiles = out_features.div_ceil(PLANAR_TILE_COLS);
+    let k_groups = in_features / Q4_GROUP;
+    let tile_groups = n_tiles
+        .checked_mul(k_groups)
+        .ok_or_else(|| GpuError::Encode("planar_q6_layout tile_groups overflow".into()))?;
+    // plane_lo: [n_tiles, k_groups, 2, 64] of uint4 (16 B) = 2048 B / tile-group
+    let lo_bytes = tile_groups
+        .checked_mul(2 * PLANAR_TILE_COLS * 16)
+        .ok_or_else(|| GpuError::Encode("planar_q6_layout lo_bytes overflow".into()))?;
+    let hi_offset = align_up_checked(lo_bytes, PLANAR_SECTION_ALIGNMENT)
+        .ok_or_else(|| GpuError::Encode("planar_q6_layout hi_offset overflow".into()))?;
+    // plane_hi: [n_tiles, k_groups, 2, 64] of uint2 (8 B) = 1024 B / tile-group
+    let hi_bytes = tile_groups
+        .checked_mul(2 * PLANAR_TILE_COLS * 8)
+        .ok_or_else(|| GpuError::Encode("planar_q6_layout hi_bytes overflow".into()))?;
+    let meta_offset = hi_offset
+        .checked_add(hi_bytes)
+        .and_then(|end| align_up_checked(end, PLANAR_SECTION_ALIGNMENT))
+        .ok_or_else(|| GpuError::Encode("planar_q6_layout meta_offset overflow".into()))?;
+    // meta: [n_tiles, k_groups, 64] of uint32 (4 B) = 256 B / tile-group
+    let meta_bytes = tile_groups
+        .checked_mul(PLANAR_TILE_COLS * 4)
+        .ok_or_else(|| GpuError::Encode("planar_q6_layout meta_bytes overflow".into()))?;
+    let total_bytes = meta_offset
+        .checked_add(meta_bytes)
+        .ok_or_else(|| GpuError::Encode("planar_q6_layout total_bytes overflow".into()))?;
+    Ok(PlanarQ6Layout {
+        out_features,
+        in_features,
+        n_tiles,
+        k_groups,
+        lo_offset: 0,
+        lo_bytes,
+        hi_offset,
+        hi_bytes,
+        meta_offset,
+        meta_bytes,
+        total_bytes,
+    })
+}
+
+/// Byte offsets and section sizes of a single-buffer [`PlanarQ8Weight`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanarQ8Layout {
+    pub out_features: usize,
+    pub in_features: usize,
+    pub n_tiles: usize,
+    pub sub_tiles: usize,
+    pub k_groups: usize,
+    pub plane_offset: usize,
+    pub plane_bytes: usize,
+    pub meta_offset: usize,
+    pub meta_bytes: usize,
+    pub total_bytes: usize,
+}
+
+/// Compute the 256-byte-aligned single-buffer layout for a 64-col (`2 x 32` sub-tile) planar `Q8G64` matrix.
+pub fn planar_q8_layout(
+    out_features: usize,
+    in_features: usize,
+) -> Result<PlanarQ8Layout, GpuError> {
+    if out_features == 0 || in_features == 0 || !in_features.is_multiple_of(Q4_GROUP) {
+        return Err(GpuError::Encode(format!(
+            "planar_q8_layout requires non-zero out_features and {Q4_GROUP}-aligned in_features (got out={out_features}, in={in_features})"
+        )));
+    }
+    let n_tiles = out_features.div_ceil(PLANAR_TILE_COLS);
+    let sub_tiles = n_tiles
+        .checked_mul(2)
+        .ok_or_else(|| GpuError::Encode("planar_q8_layout sub_tiles overflow".into()))?;
+    let k_groups = in_features / Q4_GROUP;
+    let sub_groups = sub_tiles
+        .checked_mul(k_groups)
+        .ok_or_else(|| GpuError::Encode("planar_q8_layout sub_groups overflow".into()))?;
+    // plane: [sub_tiles, k_groups, 2 (hk), 2 (t), 32 (lane)] of uint4 (16 B) = 2048 B / sub-group
+    let plane_bytes = sub_groups
+        .checked_mul(4 * 32 * 16)
+        .ok_or_else(|| GpuError::Encode("planar_q8_layout plane_bytes overflow".into()))?;
+    let meta_offset = align_up_checked(plane_bytes, PLANAR_SECTION_ALIGNMENT)
+        .ok_or_else(|| GpuError::Encode("planar_q8_layout meta_offset overflow".into()))?;
+    // meta: [sub_tiles, k_groups, 32] of uint32 (4 B) = 128 B / sub-group
+    let meta_bytes = sub_groups
+        .checked_mul(32 * 4)
+        .ok_or_else(|| GpuError::Encode("planar_q8_layout meta_bytes overflow".into()))?;
+    let total_bytes = meta_offset
+        .checked_add(meta_bytes)
+        .ok_or_else(|| GpuError::Encode("planar_q8_layout total_bytes overflow".into()))?;
+    Ok(PlanarQ8Layout {
+        out_features,
+        in_features,
+        n_tiles,
+        sub_tiles,
+        k_groups,
+        plane_offset: 0,
+        plane_bytes,
+        meta_offset,
+        meta_bytes,
+        total_bytes,
+    })
+}
+
+/// Coalesced 64-column planar `Q6G64` GPU weight tensor (`plane_lo`, `plane_hi`, and packed `(scale, bias)` `meta`).
+#[derive(Clone)]
+pub struct PlanarQ6Weight {
+    pub storage: Buffer,
+    pub lo_offset: usize,
+    pub hi_offset: usize,
+    pub meta_offset: usize,
+    pub out_features: usize,
+    pub in_features: usize,
+}
+
+impl std::fmt::Debug for PlanarQ6Weight {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlanarQ6Weight")
+            .field("out_features", &self.out_features)
+            .field("in_features", &self.in_features)
+            .field("storage_bytes", &self.storage.len())
+            .field("lo_offset", &self.lo_offset)
+            .field("hi_offset", &self.hi_offset)
+            .field("meta_offset", &self.meta_offset)
+            .finish()
+    }
+}
+
+impl PlanarQ6Weight {
+    /// Construct and validate a [`PlanarQ6Weight`] over `storage`.
+    pub fn new(
+        storage: Buffer,
+        lo_offset: usize,
+        hi_offset: usize,
+        meta_offset: usize,
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<Self, GpuError> {
+        let w = Self {
+            storage,
+            lo_offset,
+            hi_offset,
+            meta_offset,
+            out_features,
+            in_features,
+        };
+        w.validate()?;
+        Ok(w)
+    }
+
+    /// Total GPU buffer bytes occupied by this planar tensor.
+    pub fn resident_bytes(&self) -> u64 {
+        self.storage.len() as u64
+    }
+
+    /// Validate section bounds, non-overlap, and vector buffer-offset alignments (`uint4`/`uint2`/`uint`).
+    pub fn validate(&self) -> Result<PlanarQ6Layout, GpuError> {
+        let layout = planar_q6_layout(self.out_features, self.in_features)?;
+        let base = self.storage.span.start();
+        let lo_abs = base
+            .checked_add(self.lo_offset)
+            .ok_or_else(|| GpuError::Encode("PlanarQ6Weight lo_offset overflow".into()))?;
+        let hi_abs = base
+            .checked_add(self.hi_offset)
+            .ok_or_else(|| GpuError::Encode("PlanarQ6Weight hi_offset overflow".into()))?;
+        let meta_abs = base
+            .checked_add(self.meta_offset)
+            .ok_or_else(|| GpuError::Encode("PlanarQ6Weight meta_offset overflow".into()))?;
+        if !lo_abs.is_multiple_of(16) || !hi_abs.is_multiple_of(16) || !meta_abs.is_multiple_of(16)
+        {
+            return Err(GpuError::Encode(format!(
+                "PlanarQ6Weight vector alignment violation (base={base}, lo={}, hi={}, meta={})",
+                self.lo_offset, self.hi_offset, self.meta_offset
+            )));
+        }
+        let lo_end = self
+            .lo_offset
+            .checked_add(layout.lo_bytes)
+            .ok_or_else(|| GpuError::Encode("PlanarQ6Weight lo span overflow".into()))?;
+        let hi_end = self
+            .hi_offset
+            .checked_add(layout.hi_bytes)
+            .ok_or_else(|| GpuError::Encode("PlanarQ6Weight hi span overflow".into()))?;
+        let meta_end = self
+            .meta_offset
+            .checked_add(layout.meta_bytes)
+            .ok_or_else(|| GpuError::Encode("PlanarQ6Weight meta span overflow".into()))?;
+        if lo_end > self.hi_offset || hi_end > self.meta_offset || meta_end > self.storage.len() {
+            return Err(GpuError::Encode(format!(
+                "PlanarQ6Weight invalid section spans lo=[{}..{lo_end}), hi=[{}..{hi_end}), meta=[{}..{meta_end}), len={}",
+                self.lo_offset,
+                self.hi_offset,
+                self.meta_offset,
+                self.storage.len()
+            )));
+        }
+        Ok(layout)
+    }
+}
+
+/// Coalesced 64-column (`2 x 32`-col sub-tile) planar `Q8G64` GPU weight tensor
+/// serving both `q8_planar_matmul_tensor_w8a8*` and `q8_planar_matmul_tensor_{bf16a,f16a}*`.
+#[derive(Clone)]
+pub struct PlanarQ8Weight {
+    pub storage: Buffer,
+    pub plane_offset: usize,
+    pub meta_offset: usize,
+    pub out_features: usize,
+    pub in_features: usize,
+}
+
+impl std::fmt::Debug for PlanarQ8Weight {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlanarQ8Weight")
+            .field("out_features", &self.out_features)
+            .field("in_features", &self.in_features)
+            .field("storage_bytes", &self.storage.len())
+            .field("plane_offset", &self.plane_offset)
+            .field("meta_offset", &self.meta_offset)
+            .finish()
+    }
+}
+
+impl PlanarQ8Weight {
+    /// Construct and validate a [`PlanarQ8Weight`] over `storage`.
+    pub fn new(
+        storage: Buffer,
+        plane_offset: usize,
+        meta_offset: usize,
+        out_features: usize,
+        in_features: usize,
+    ) -> Result<Self, GpuError> {
+        let w = Self {
+            storage,
+            plane_offset,
+            meta_offset,
+            out_features,
+            in_features,
+        };
+        w.validate()?;
+        Ok(w)
+    }
+
+    /// Total GPU buffer bytes occupied by this planar tensor.
+    pub fn resident_bytes(&self) -> u64 {
+        self.storage.len() as u64
+    }
+
+    /// Validate section bounds, non-overlap, and 16-byte `uint4` vector buffer-offset alignments.
+    pub fn validate(&self) -> Result<PlanarQ8Layout, GpuError> {
+        let layout = planar_q8_layout(self.out_features, self.in_features)?;
+        let base = self.storage.span.start();
+        let plane_abs = base
+            .checked_add(self.plane_offset)
+            .ok_or_else(|| GpuError::Encode("PlanarQ8Weight plane_offset overflow".into()))?;
+        let meta_abs = base
+            .checked_add(self.meta_offset)
+            .ok_or_else(|| GpuError::Encode("PlanarQ8Weight meta_offset overflow".into()))?;
+        if !plane_abs.is_multiple_of(16) || !meta_abs.is_multiple_of(16) {
+            return Err(GpuError::Encode(format!(
+                "PlanarQ8Weight vector alignment violation (base={base}, plane={}, meta={})",
+                self.plane_offset, self.meta_offset
+            )));
+        }
+        let plane_end = self
+            .plane_offset
+            .checked_add(layout.plane_bytes)
+            .ok_or_else(|| GpuError::Encode("PlanarQ8Weight plane span overflow".into()))?;
+        let meta_end = self
+            .meta_offset
+            .checked_add(layout.meta_bytes)
+            .ok_or_else(|| GpuError::Encode("PlanarQ8Weight meta span overflow".into()))?;
+        if plane_end > self.meta_offset || meta_end > self.storage.len() {
+            return Err(GpuError::Encode(format!(
+                "PlanarQ8Weight invalid section spans plane=[{}..{plane_end}), meta=[{}..{meta_end}), len={}",
+                self.plane_offset,
+                self.meta_offset,
+                self.storage.len()
+            )));
+        }
+        Ok(layout)
+    }
+}
+
+/// Sum type over [`PlanarQ6Weight`] and [`PlanarQ8Weight`].
+#[derive(Clone, Debug)]
+pub enum PlanarAffineWeight {
+    Q6(PlanarQ6Weight),
+    Q8(PlanarQ8Weight),
+}
+
+impl PlanarAffineWeight {
+    pub const fn shape(&self) -> (usize, usize) {
+        match self {
+            Self::Q6(w) => (w.out_features, w.in_features),
+            Self::Q8(w) => (w.out_features, w.in_features),
+        }
+    }
+
+    pub fn resident_bytes(&self) -> u64 {
+        match self {
+            Self::Q6(w) => w.resident_bytes(),
+            Self::Q8(w) => w.resident_bytes(),
+        }
+    }
+}
+
+/// Fast streaming CPU repacker for `Q6G64` (or `Q6G128` when `src_group_size == 128`) into a single
+/// 256-byte-aligned planar buffer (`plane_lo | plane_hi | meta`).
+pub fn repack_q6_planar_cpu(
+    out_features: usize,
+    in_features: usize,
+    src_group_size: usize,
+    src_packed: &[u8],
+    src_scales_bf16: &[u8],
+    src_biases_bf16: &[u8],
+) -> Result<(PlanarQ6Layout, Vec<u8>), GpuError> {
+    if src_group_size != 64 && src_group_size != 128 {
+        return Err(GpuError::Encode(format!(
+            "repack_q6_planar_cpu supports src_group_size 64 or 128, got {src_group_size}"
+        )));
+    }
+    if !in_features.is_multiple_of(src_group_size) {
+        return Err(GpuError::Encode(format!(
+            "repack_q6_planar_cpu requires in_features ({in_features}) divisible by {src_group_size}"
+        )));
+    }
+    let layout = planar_q6_layout(out_features, in_features)?;
+    let words_per_row = layout.k_groups * 12;
+    let req_packed = out_features * words_per_row * 4;
+    let src_groups = in_features / src_group_size;
+    let req_sb = out_features * src_groups * 2;
+    if src_packed.len() < req_packed
+        || src_scales_bf16.len() < req_sb
+        || src_biases_bf16.len() < req_sb
+    {
+        return Err(GpuError::Encode(format!(
+            "repack_q6_planar_cpu source buffer too small (packed {}/{req_packed}, scales {}/{req_sb}, biases {}/{req_sb})",
+            src_packed.len(),
+            src_scales_bf16.len(),
+            src_biases_bf16.len()
+        )));
+    }
+
+    let src_g_shift = usize::from(src_group_size == 128);
+    let sub_tiles = layout.n_tiles * 2;
+    let mut dst = vec![0u8; layout.total_bytes];
+    for sub_tile in 0..sub_tiles {
+        for g in 0..layout.k_groups {
+            let sg_base = sub_tile * layout.k_groups + g;
+            for col_in_sub in 0..32usize {
+                let col = sub_tile * 32 + col_in_sub;
+                if col < out_features {
+                    let sb_off = (col * src_groups + (g >> src_g_shift)) * 2;
+                    let s_u16 =
+                        u16::from_le_bytes([src_scales_bf16[sb_off], src_scales_bf16[sb_off + 1]]);
+                    let b_u16 =
+                        u16::from_le_bytes([src_biases_bf16[sb_off], src_biases_bf16[sb_off + 1]]);
+                    let sb_u32 = u32::from(s_u16) | (u32::from(b_u16) << 16);
+                    let meta_byte = layout.meta_offset + (sg_base * 32 + col_in_sub) * 4;
+                    dst[meta_byte..meta_byte + 4].copy_from_slice(&sb_u32.to_le_bytes());
+                }
+            }
+
+            for hk in 0..2usize {
+                for t in 0..2usize {
+                    for lane in 0..32usize {
+                        let qid = lane >> 2;
+                        let cx = (qid & 2) | (lane & 1);
+                        let cy = (qid & 4) | ((lane >> 1) & 3);
+                        let sub8 = hk * 4 + t * 2 + (cx >> 1);
+                        let w_off = (sub8 >> 1) * 3 + (sub8 & 1);
+                        let odd_sub8 = (sub8 & 1) != 0;
+                        let odd_sh = if (cx & 1) != 0 { 6u32 } else { 0u32 };
+
+                        let mut u_arr = [0u32; 4];
+                        for (q, u_slot) in u_arr.iter_mut().enumerate() {
+                            let col = sub_tile * 32 + cy + 8 * q;
+                            if col < out_features {
+                                let o = (col * words_per_row + g * 12 + w_off) * 4;
+                                let r0 = u32::from_le_bytes([
+                                    src_packed[o],
+                                    src_packed[o + 1],
+                                    src_packed[o + 2],
+                                    src_packed[o + 3],
+                                ]);
+                                let r1 = u32::from_le_bytes([
+                                    src_packed[o + 4],
+                                    src_packed[o + 5],
+                                    src_packed[o + 6],
+                                    src_packed[o + 7],
+                                ]);
+                                let v0 = (if odd_sub8 {
+                                    (r0 >> 16) | (r1 << 16)
+                                } else {
+                                    r0
+                                }) >> odd_sh;
+                                let v1 = (if odd_sub8 {
+                                    r1 >> 8
+                                } else {
+                                    (r0 >> 24) | (r1 << 8)
+                                }) >> odd_sh;
+                                let c0 = v0 & 0x3f;
+                                let c1 = (v0 >> 12) & 0x3f;
+                                let c2 = v1 & 0x3f;
+                                let c3 = (v1 >> 12) & 0x3f;
+                                *u_slot = c0 | (c1 << 8) | (c2 << 16) | (c3 << 24);
+                            }
+                        }
+
+                        let plane_idx = ((sg_base * 2 + hk) * 2 + t) * 32 + lane;
+                        let lo0 = (u_arr[0] & 0x0f0f0f0f) | ((u_arr[1] & 0x0f0f0f0f) << 4);
+                        let lo1 = (u_arr[2] & 0x0f0f0f0f) | ((u_arr[3] & 0x0f0f0f0f) << 4);
+                        let hi0 = ((u_arr[0] & 0x30303030) >> 4)
+                            | ((u_arr[1] & 0x30303030) >> 2)
+                            | (u_arr[2] & 0x30303030)
+                            | ((u_arr[3] & 0x30303030) << 2);
+                        let lo_dst = layout.lo_offset + plane_idx * 8;
+                        dst[lo_dst..lo_dst + 4].copy_from_slice(&lo0.to_le_bytes());
+                        dst[lo_dst + 4..lo_dst + 8].copy_from_slice(&lo1.to_le_bytes());
+                        let hi_dst = layout.hi_offset + plane_idx * 4;
+                        dst[hi_dst..hi_dst + 4].copy_from_slice(&hi0.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+    Ok((layout, dst))
+}
+
+/// Fast streaming CPU repacker for `Q8G64` (or `Q8G128` when `src_group_size == 128`) into a single
+/// 256-byte-aligned planar buffer (`plane | meta`).
+pub fn repack_q8_planar_cpu(
+    out_features: usize,
+    in_features: usize,
+    src_group_size: usize,
+    src_packed: &[u8],
+    src_scales_bf16: &[u8],
+    src_biases_bf16: &[u8],
+) -> Result<(PlanarQ8Layout, Vec<u8>), GpuError> {
+    if src_group_size != 64 && src_group_size != 128 {
+        return Err(GpuError::Encode(format!(
+            "repack_q8_planar_cpu supports src_group_size 64 or 128, got {src_group_size}"
+        )));
+    }
+    if !in_features.is_multiple_of(src_group_size) {
+        return Err(GpuError::Encode(format!(
+            "repack_q8_planar_cpu requires in_features ({in_features}) divisible by {src_group_size}"
+        )));
+    }
+    let layout = planar_q8_layout(out_features, in_features)?;
+    let req_packed = out_features * in_features;
+    let src_groups = in_features / src_group_size;
+    let req_sb = out_features * src_groups * 2;
+    if src_packed.len() < req_packed
+        || src_scales_bf16.len() < req_sb
+        || src_biases_bf16.len() < req_sb
+    {
+        return Err(GpuError::Encode(format!(
+            "repack_q8_planar_cpu source buffer too small (packed {}/{req_packed}, scales {}/{req_sb}, biases {}/{req_sb})",
+            src_packed.len(),
+            src_scales_bf16.len(),
+            src_biases_bf16.len()
+        )));
+    }
+
+    let src_g_shift = usize::from(src_group_size == 128);
+    let mut dst = vec![0u8; layout.total_bytes];
+    for sub_tile in 0..layout.sub_tiles {
+        for g in 0..layout.k_groups {
+            let sg_base = sub_tile * layout.k_groups + g;
+            for col_in_sub in 0..32usize {
+                let col = sub_tile * 32 + col_in_sub;
+                if col < out_features {
+                    let sb_off = (col * src_groups + (g >> src_g_shift)) * 2;
+                    let s_u16 =
+                        u16::from_le_bytes([src_scales_bf16[sb_off], src_scales_bf16[sb_off + 1]]);
+                    let b_u16 =
+                        u16::from_le_bytes([src_biases_bf16[sb_off], src_biases_bf16[sb_off + 1]]);
+                    let sb_u32 = u32::from(s_u16) | (u32::from(b_u16) << 16);
+                    let meta_byte = layout.meta_offset + (sg_base * 32 + col_in_sub) * 4;
+                    dst[meta_byte..meta_byte + 4].copy_from_slice(&sb_u32.to_le_bytes());
+                }
+            }
+
+            for hk in 0..2usize {
+                for t in 0..2usize {
+                    for lane in 0..32usize {
+                        let qid = lane >> 2;
+                        let cx = (qid & 2) | (lane & 1);
+                        let cy = (qid & 4) | ((lane >> 1) & 3);
+                        let odd = cx & 1;
+                        let k8_base = g * 64 + hk * 32 + t * 16 + (cx >> 1) * 8;
+                        let plane_idx = ((sg_base * 2 + hk) * 2 + t) * 32 + lane;
+                        let dst_off = layout.plane_offset + plane_idx * 16;
+                        for q in 0..4usize {
+                            let col = sub_tile * 32 + cy + 8 * q;
+                            if col < out_features {
+                                let row_off = col * in_features + k8_base + odd;
+                                let b0 = src_packed[row_off] ^ 0x80;
+                                let b1 = src_packed[row_off + 2] ^ 0x80;
+                                let b2 = src_packed[row_off + 4] ^ 0x80;
+                                let b3 = src_packed[row_off + 6] ^ 0x80;
+                                dst[dst_off + q * 4..dst_off + q * 4 + 4]
+                                    .copy_from_slice(&[b0, b1, b2, b3]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok((layout, dst))
+}
+
+/// Encode load-time GPU repacking of a row-major `Q6G64` (or `Q6G128`) tensor into `dst`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q6_repack_planar_g64(
+    encoder: &Encoder<'_>,
+    out_features: usize,
+    in_features: usize,
+    src_group_size: usize,
+    src_packed: &Buffer,
+    src_scales: &Buffer,
+    src_biases: &Buffer,
+    dst: &PlanarQ6Weight,
+) -> Result<(), GpuError> {
+    if src_group_size != 64 && src_group_size != 128 {
+        return Err(GpuError::Encode(format!(
+            "encode_q6_repack_planar_g64 supports src_group_size 64 or 128, got {src_group_size}"
+        )));
+    }
+    if !in_features.is_multiple_of(src_group_size) {
+        return Err(GpuError::Encode(format!(
+            "encode_q6_repack_planar_g64 requires in_features ({in_features}) divisible by {src_group_size}"
+        )));
+    }
+    if dst.out_features != out_features || dst.in_features != in_features {
+        return Err(GpuError::Encode(format!(
+            "encode_q6_repack_planar_g64 dst shape ({}, {}) != ({out_features}, {in_features})",
+            dst.out_features, dst.in_features
+        )));
+    }
+    let layout = dst.validate()?;
+    if !src_packed.span.start().is_multiple_of(4)
+        || !src_scales.span.start().is_multiple_of(2)
+        || !src_biases.span.start().is_multiple_of(2)
+    {
+        return Err(GpuError::Encode(
+            "encode_q6_repack_planar_g64 source buffer alignment violation".into(),
+        ));
+    }
+    let req_packed = out_features * layout.k_groups * 12 * 4;
+    let req_sb = out_features * (in_features / src_group_size) * 2;
+    if src_packed.len() < req_packed || src_scales.len() < req_sb || src_biases.len() < req_sb {
+        return Err(GpuError::Encode(
+            "encode_q6_repack_planar_g64 source buffer too small".into(),
+        ));
+    }
+    encoder.bind(0, src_packed);
+    encoder.bind(1, src_scales);
+    encoder.bind(2, src_biases);
+    encoder.bind_at(3, &dst.storage, dst.lo_offset);
+    encoder.bind_at(4, &dst.storage, dst.hi_offset);
+    encoder.bind_at(5, &dst.storage, dst.meta_offset);
+    encoder.set_u32x4(
+        6,
+        [
+            out_features as u32,
+            in_features as u32,
+            src_group_size as u32,
+            0,
+        ],
+    );
+    encoder.dispatch_threadgroups(
+        Q6_REPACK_PLANAR_G64_KERNEL,
+        layout.k_groups,
+        layout.n_tiles * 2,
+        128,
+    )
+}
+
+/// Allocate a single [`PlanarQ6Weight`] buffer and repack `src_*` on the GPU synchronously.
+pub fn repack_q6_to_planar(
+    device: &Device,
+    out_features: usize,
+    in_features: usize,
+    src_group_size: usize,
+    src_packed: &Buffer,
+    src_scales: &Buffer,
+    src_biases: &Buffer,
+) -> Result<PlanarQ6Weight, GpuError> {
+    let layout = planar_q6_layout(out_features, in_features)?;
+    let storage = device.buffer(layout.total_bytes)?;
+    let dst = PlanarQ6Weight::new(
+        storage,
+        layout.lo_offset,
+        layout.hi_offset,
+        layout.meta_offset,
+        out_features,
+        in_features,
+    )?;
+    let enc = device.encode_plain()?;
+    encode_q6_repack_planar_g64(
+        &enc,
+        out_features,
+        in_features,
+        src_group_size,
+        src_packed,
+        src_scales,
+        src_biases,
+        &dst,
+    )?;
+    enc.finish()?;
+    Ok(dst)
+}
+
+/// Encode load-time GPU repacking of a row-major `Q8G64` (or `Q8G128`) tensor into `dst`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q8_repack_planar_g64(
+    encoder: &Encoder<'_>,
+    out_features: usize,
+    in_features: usize,
+    src_group_size: usize,
+    src_packed: &Buffer,
+    src_scales: &Buffer,
+    src_biases: &Buffer,
+    dst: &PlanarQ8Weight,
+) -> Result<(), GpuError> {
+    if src_group_size != 64 && src_group_size != 128 {
+        return Err(GpuError::Encode(format!(
+            "encode_q8_repack_planar_g64 supports src_group_size 64 or 128, got {src_group_size}"
+        )));
+    }
+    if !in_features.is_multiple_of(src_group_size) {
+        return Err(GpuError::Encode(format!(
+            "encode_q8_repack_planar_g64 requires in_features ({in_features}) divisible by {src_group_size}"
+        )));
+    }
+    if dst.out_features != out_features || dst.in_features != in_features {
+        return Err(GpuError::Encode(format!(
+            "encode_q8_repack_planar_g64 dst shape ({}, {}) != ({out_features}, {in_features})",
+            dst.out_features, dst.in_features
+        )));
+    }
+    let layout = dst.validate()?;
+    if !src_packed.span.start().is_multiple_of(4)
+        || !src_scales.span.start().is_multiple_of(2)
+        || !src_biases.span.start().is_multiple_of(2)
+    {
+        return Err(GpuError::Encode(
+            "encode_q8_repack_planar_g64 source buffer alignment violation".into(),
+        ));
+    }
+    let req_packed = out_features * layout.k_groups * 16 * 4;
+    let req_sb = out_features * (in_features / src_group_size) * 2;
+    if src_packed.len() < req_packed || src_scales.len() < req_sb || src_biases.len() < req_sb {
+        return Err(GpuError::Encode(
+            "encode_q8_repack_planar_g64 source buffer too small".into(),
+        ));
+    }
+    encoder.bind(0, src_packed);
+    encoder.bind(1, src_scales);
+    encoder.bind(2, src_biases);
+    encoder.bind_at(3, &dst.storage, dst.plane_offset);
+    encoder.bind_at(4, &dst.storage, dst.meta_offset);
+    encoder.set_u32x4(
+        5,
+        [
+            out_features as u32,
+            in_features as u32,
+            src_group_size as u32,
+            0,
+        ],
+    );
+    encoder.dispatch_threadgroups(
+        Q8_REPACK_PLANAR_G64_KERNEL,
+        layout.k_groups,
+        layout.sub_tiles,
+        128,
+    )
+}
+
+/// Allocate a single [`PlanarQ8Weight`] buffer and repack `src_*` on the GPU synchronously.
+pub fn repack_q8_to_planar(
+    device: &Device,
+    out_features: usize,
+    in_features: usize,
+    src_group_size: usize,
+    src_packed: &Buffer,
+    src_scales: &Buffer,
+    src_biases: &Buffer,
+) -> Result<PlanarQ8Weight, GpuError> {
+    let layout = planar_q8_layout(out_features, in_features)?;
+    let storage = device.buffer(layout.total_bytes)?;
+    let dst = PlanarQ8Weight::new(
+        storage,
+        layout.plane_offset,
+        layout.meta_offset,
+        out_features,
+        in_features,
+    )?;
+    let enc = device.encode_plain()?;
+    encode_q8_repack_planar_g64(
+        &enc,
+        out_features,
+        in_features,
+        src_group_size,
+        src_packed,
+        src_scales,
+        src_biases,
+        &dst,
+    )?;
+    enc.finish()?;
+    Ok(dst)
+}
+
+fn validate_out_buffer_alignment(
+    label: &str,
+    out: &Buffer,
+    out_byte_offset: usize,
+    rows: usize,
+    out_features: usize,
+    out_stride: usize,
+    bf16_out: bool,
+) -> Result<(), GpuError> {
+    if rows == 0 || out_features == 0 || out_stride < out_features {
+        return Err(GpuError::Encode(format!(
+            "{label} invalid output dimensions rows={rows} out_features={out_features} out_stride={out_stride}"
+        )));
+    }
+    let elem_bytes = if bf16_out {
+        size_of::<u16>()
+    } else {
+        size_of::<f32>()
+    };
+    let req_align = if out_stride.is_multiple_of(4) {
+        elem_bytes * 4
+    } else {
+        elem_bytes
+    };
+    let abs_start = out
+        .span
+        .start()
+        .checked_add(out_byte_offset)
+        .ok_or_else(|| GpuError::Encode(format!("{label} out_byte_offset overflow")))?;
+    if !abs_start.is_multiple_of(req_align) {
+        return Err(GpuError::Encode(format!(
+            "{label} output alignment violation (abs_start={abs_start} not divisible by {req_align})"
+        )));
+    }
+    let needed = (rows - 1)
+        .checked_mul(out_stride)
+        .and_then(|n| n.checked_add(out_features))
+        .and_then(|n| n.checked_mul(elem_bytes))
+        .and_then(|b| b.checked_add(out_byte_offset))
+        .ok_or_else(|| GpuError::Encode(format!("{label} output byte span overflow")))?;
+    if out.len() < needed {
+        return Err(GpuError::Encode(format!(
+            "{label} output buffer too small ({}/{needed})",
+            out.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Quantize a typed [`super::activation::F32Act`] into [`super::activation::W4A8Int8Act`] (`f32_to_i8_g64`).
+pub fn encode_f32_to_i8_g64_typed(
+    encoder: &Encoder<'_>,
+    x: &super::activation::F32Act,
+    codes_out: &Buffer,
+    scales_out: &Buffer,
+) -> Result<super::activation::W4A8Int8Act, GpuError> {
+    if !x.buf().span.start().is_multiple_of(16)
+        || !codes_out.span.start().is_multiple_of(16)
+        || !scales_out.span.start().is_multiple_of(8)
+    {
+        return Err(GpuError::Encode(
+            "encode_f32_to_i8_g64_typed buffer alignment violation".into(),
+        ));
+    }
+    super::activation::encode_f32_to_i8_g64_into(
+        encoder,
+        x.rows(),
+        x.cols(),
+        x.buf(),
+        codes_out,
+        scales_out,
+    )
+}
+
+/// Quantize a typed [`super::activation::RawBf16Act`] into [`super::activation::W4A8Int8Act`] (`bf16_to_i8_g64`).
+pub fn encode_bf16_to_i8_g64_typed(
+    encoder: &Encoder<'_>,
+    x: &super::activation::RawBf16Act,
+    codes_out: &Buffer,
+    scales_out: &Buffer,
+) -> Result<super::activation::W4A8Int8Act, GpuError> {
+    let rows = x.rows();
+    let cols = x.cols();
+    if !cols.is_multiple_of(Q4_GROUP) {
+        return Err(GpuError::Encode(format!(
+            "encode_bf16_to_i8_g64_typed requires {Q4_GROUP}-aligned cols, got {cols}"
+        )));
+    }
+    if !x.buf().span.start().is_multiple_of(8)
+        || !codes_out.span.start().is_multiple_of(16)
+        || !scales_out.span.start().is_multiple_of(8)
+    {
+        return Err(GpuError::Encode(
+            "encode_bf16_to_i8_g64_typed buffer alignment violation".into(),
+        ));
+    }
+    super::activation::ensure_disjoint_buffers(x.buf(), "x_bf16", codes_out, "codes_out")?;
+    super::activation::ensure_disjoint_buffers(x.buf(), "x_bf16", scales_out, "scales_out")?;
+    let act =
+        super::activation::W4A8Int8Act::new(codes_out.clone(), scales_out.clone(), rows, cols)?;
+    super::encode_bf16_to_i8_g64(encoder, rows, cols, x.buf(), codes_out, scales_out)?;
+    Ok(act)
+}
+
+/// Quantize a typed [`super::activation::RawF16Act`] into [`super::activation::W4A8Int8Act`] (`f16_to_i8_g64`).
+pub fn encode_f16_to_i8_g64_typed(
+    encoder: &Encoder<'_>,
+    x: &super::activation::RawF16Act,
+    codes_out: &Buffer,
+    scales_out: &Buffer,
+) -> Result<super::activation::W4A8Int8Act, GpuError> {
+    let rows = x.rows();
+    let cols = x.cols();
+    if !cols.is_multiple_of(Q4_GROUP) {
+        return Err(GpuError::Encode(format!(
+            "encode_f16_to_i8_g64_typed requires {Q4_GROUP}-aligned cols, got {cols}"
+        )));
+    }
+    if !x.buf().span.start().is_multiple_of(8)
+        || !codes_out.span.start().is_multiple_of(16)
+        || !scales_out.span.start().is_multiple_of(8)
+    {
+        return Err(GpuError::Encode(
+            "encode_f16_to_i8_g64_typed buffer alignment violation".into(),
+        ));
+    }
+    super::activation::ensure_disjoint_buffers(x.buf(), "x_f16", codes_out, "codes_out")?;
+    super::activation::ensure_disjoint_buffers(x.buf(), "x_f16", scales_out, "scales_out")?;
+    let act =
+        super::activation::W4A8Int8Act::new(codes_out.clone(), scales_out.clone(), rows, cols)?;
+    let storage_rows = act.storage_rows();
+    let groups_x = (cols / Q4_GROUP).div_ceil(8);
+    let groups_y = rows.div_ceil(4);
+    encoder.bind(0, x.buf());
+    encoder.bind(1, codes_out);
+    encoder.bind(2, scales_out);
+    encoder.set_u32x3(3, [rows as u32, cols as u32, storage_rows as u32]);
+    encoder.dispatch_threadgroups(F16_TO_I8_G64_KERNEL, groups_x, groups_y, 128)?;
+    Ok(act)
+}
+
+/// Encode coalesced planar `Q6G64` TensorOps prefill matmul consuming [`super::activation::RawBf16Act`].
+pub fn encode_q6_planar_matmul_bf16a_typed(
+    encoder: &Encoder<'_>,
+    x: &super::activation::RawBf16Act,
+    weight: &PlanarQ6Weight,
+    out: &Buffer,
+    out_stride: usize,
+    bf16_out: bool,
+) -> Result<&'static str, GpuError> {
+    let rows = x.rows();
+    let in_features = x.cols();
+    if in_features != weight.in_features {
+        return Err(GpuError::Encode(format!(
+            "encode_q6_planar_matmul_bf16a_typed cols ({in_features}) != weight.in_features ({})",
+            weight.in_features
+        )));
+    }
+    if !x.buf().span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "encode_q6_planar_matmul_bf16a_typed activation alignment violation (requires 16B)"
+                .into(),
+        ));
+    }
+    let layout = weight.validate()?;
+    let stride = if out_stride == 0 {
+        weight.out_features
+    } else {
+        out_stride
+    };
+    validate_out_buffer_alignment(
+        "encode_q6_planar_matmul_bf16a_typed",
+        out,
+        0,
+        rows,
+        weight.out_features,
+        stride,
+        bf16_out,
+    )?;
+    super::activation::ensure_disjoint_buffers(x.buf(), "x_bf16", out, "out")?;
+
+    let (kernel, bm) = match (rows <= 64, bf16_out) {
+        (true, false) => (Q6_PLANAR_MATMUL_TENSOR_BF16A_M64_KERNEL, 64usize),
+        (true, true) => (Q6_PLANAR_MATMUL_TENSOR_BF16A_BF16_M64_KERNEL, 64usize),
+        (false, false) => (Q6_PLANAR_MATMUL_TENSOR_BF16A_M128_KERNEL, 128usize),
+        (false, true) => (Q6_PLANAR_MATMUL_TENSOR_BF16A_BF16_M128_KERNEL, 128usize),
+    };
+    encoder.bind(0, x.buf());
+    encoder.bind_at(1, &weight.storage, weight.lo_offset);
+    encoder.bind_at(2, &weight.storage, weight.hi_offset);
+    encoder.bind_at(3, &weight.storage, weight.meta_offset);
+    encoder.bind(4, out);
+    encoder.set_u32x4(
+        5,
+        [
+            rows as u32,
+            weight.out_features as u32,
+            in_features as u32,
+            stride as u32,
+        ],
+    );
+    encoder.dispatch_threadgroups(kernel, layout.n_tiles, rows.div_ceil(bm), 128)?;
+    Ok(kernel)
+}
+
+/// Encode coalesced planar `Q6G64` TensorOps prefill matmul consuming [`super::activation::RawF16Act`].
+pub fn encode_q6_planar_matmul_f16a_typed(
+    encoder: &Encoder<'_>,
+    x: &super::activation::RawF16Act,
+    weight: &PlanarQ6Weight,
+    out: &Buffer,
+    out_stride: usize,
+    bf16_out: bool,
+) -> Result<&'static str, GpuError> {
+    let rows = x.rows();
+    let in_features = x.cols();
+    if in_features != weight.in_features {
+        return Err(GpuError::Encode(format!(
+            "encode_q6_planar_matmul_f16a_typed cols ({in_features}) != weight.in_features ({})",
+            weight.in_features
+        )));
+    }
+    if !x.buf().span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "encode_q6_planar_matmul_f16a_typed activation alignment violation (requires 16B)"
+                .into(),
+        ));
+    }
+    let layout = weight.validate()?;
+    let stride = if out_stride == 0 {
+        weight.out_features
+    } else {
+        out_stride
+    };
+    validate_out_buffer_alignment(
+        "encode_q6_planar_matmul_f16a_typed",
+        out,
+        0,
+        rows,
+        weight.out_features,
+        stride,
+        bf16_out,
+    )?;
+    super::activation::ensure_disjoint_buffers(x.buf(), "x_f16", out, "out")?;
+
+    let (kernel, bm) = match (rows <= 64, bf16_out) {
+        (true, false) => (Q6_PLANAR_MATMUL_TENSOR_F16A_M64_KERNEL, 64usize),
+        (true, true) => (Q6_PLANAR_MATMUL_TENSOR_F16A_BF16_M64_KERNEL, 64usize),
+        (false, false) => (Q6_PLANAR_MATMUL_TENSOR_F16A_M128_KERNEL, 128usize),
+        (false, true) => (Q6_PLANAR_MATMUL_TENSOR_F16A_BF16_M128_KERNEL, 128usize),
+    };
+    encoder.bind(0, x.buf());
+    encoder.bind_at(1, &weight.storage, weight.lo_offset);
+    encoder.bind_at(2, &weight.storage, weight.hi_offset);
+    encoder.bind_at(3, &weight.storage, weight.meta_offset);
+    encoder.bind(4, out);
+    encoder.set_u32x4(
+        5,
+        [
+            rows as u32,
+            weight.out_features as u32,
+            in_features as u32,
+            stride as u32,
+        ],
+    );
+    encoder.dispatch_threadgroups(kernel, layout.n_tiles, rows.div_ceil(bm), 128)?;
+    Ok(kernel)
+}
+
+/// Encode coalesced planar `Q8G64` TensorOps prefill matmul consuming [`super::activation::RawBf16Act`].
+pub fn encode_q8_planar_matmul_bf16a_typed(
+    encoder: &Encoder<'_>,
+    x: &super::activation::RawBf16Act,
+    weight: &PlanarQ8Weight,
+    out: &Buffer,
+    out_stride: usize,
+    bf16_out: bool,
+) -> Result<&'static str, GpuError> {
+    let rows = x.rows();
+    let in_features = x.cols();
+    if in_features != weight.in_features {
+        return Err(GpuError::Encode(format!(
+            "encode_q8_planar_matmul_bf16a_typed cols ({in_features}) != weight.in_features ({})",
+            weight.in_features
+        )));
+    }
+    if !x.buf().span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "encode_q8_planar_matmul_bf16a_typed activation alignment violation (requires 16B)"
+                .into(),
+        ));
+    }
+    let layout = weight.validate()?;
+    let stride = if out_stride == 0 {
+        weight.out_features
+    } else {
+        out_stride
+    };
+    validate_out_buffer_alignment(
+        "encode_q8_planar_matmul_bf16a_typed",
+        out,
+        0,
+        rows,
+        weight.out_features,
+        stride,
+        bf16_out,
+    )?;
+    super::activation::ensure_disjoint_buffers(x.buf(), "x_bf16", out, "out")?;
+
+    let (kernel, bm) = match (rows <= 64, bf16_out) {
+        (true, false) => (Q8_PLANAR_MATMUL_TENSOR_BF16A_M64_KERNEL, 64usize),
+        (true, true) => (Q8_PLANAR_MATMUL_TENSOR_BF16A_BF16_M64_KERNEL, 64usize),
+        (false, false) => (Q8_PLANAR_MATMUL_TENSOR_BF16A_M128_KERNEL, 128usize),
+        (false, true) => (Q8_PLANAR_MATMUL_TENSOR_BF16A_BF16_M128_KERNEL, 128usize),
+    };
+    encoder.bind(0, x.buf());
+    encoder.bind_at(1, &weight.storage, weight.plane_offset);
+    encoder.bind_at(2, &weight.storage, weight.meta_offset);
+    encoder.bind(3, out);
+    encoder.set_u32x4(
+        4,
+        [
+            rows as u32,
+            weight.out_features as u32,
+            in_features as u32,
+            stride as u32,
+        ],
+    );
+    encoder.dispatch_threadgroups(kernel, layout.n_tiles, rows.div_ceil(bm), 128)?;
+    Ok(kernel)
+}
+
+/// Encode coalesced planar `Q8G64` TensorOps prefill matmul consuming [`super::activation::RawF16Act`].
+pub fn encode_q8_planar_matmul_f16a_typed(
+    encoder: &Encoder<'_>,
+    x: &super::activation::RawF16Act,
+    weight: &PlanarQ8Weight,
+    out: &Buffer,
+    out_stride: usize,
+    bf16_out: bool,
+) -> Result<&'static str, GpuError> {
+    let rows = x.rows();
+    let in_features = x.cols();
+    if in_features != weight.in_features {
+        return Err(GpuError::Encode(format!(
+            "encode_q8_planar_matmul_f16a_typed cols ({in_features}) != weight.in_features ({})",
+            weight.in_features
+        )));
+    }
+    if !x.buf().span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "encode_q8_planar_matmul_f16a_typed activation alignment violation (requires 16B)"
+                .into(),
+        ));
+    }
+    let layout = weight.validate()?;
+    let stride = if out_stride == 0 {
+        weight.out_features
+    } else {
+        out_stride
+    };
+    validate_out_buffer_alignment(
+        "encode_q8_planar_matmul_f16a_typed",
+        out,
+        0,
+        rows,
+        weight.out_features,
+        stride,
+        bf16_out,
+    )?;
+    super::activation::ensure_disjoint_buffers(x.buf(), "x_f16", out, "out")?;
+
+    let (kernel, bm) = match (rows <= 64, bf16_out) {
+        (true, false) => (Q8_PLANAR_MATMUL_TENSOR_F16A_M64_KERNEL, 64usize),
+        (true, true) => (Q8_PLANAR_MATMUL_TENSOR_F16A_BF16_M64_KERNEL, 64usize),
+        (false, false) => (Q8_PLANAR_MATMUL_TENSOR_F16A_M128_KERNEL, 128usize),
+        (false, true) => (Q8_PLANAR_MATMUL_TENSOR_F16A_BF16_M128_KERNEL, 128usize),
+    };
+    encoder.bind(0, x.buf());
+    encoder.bind_at(1, &weight.storage, weight.plane_offset);
+    encoder.bind_at(2, &weight.storage, weight.meta_offset);
+    encoder.bind(3, out);
+    encoder.set_u32x4(
+        4,
+        [
+            rows as u32,
+            weight.out_features as u32,
+            in_features as u32,
+            stride as u32,
+        ],
+    );
+    encoder.dispatch_threadgroups(kernel, layout.n_tiles, rows.div_ceil(bm), 128)?;
+    Ok(kernel)
+}
+
+/// Encode row-major `Q8G64` `W8A8` (`int8 x int8 -> int32`) TensorOps prefill matmul
+/// (`q8_matmul_tensor_w8a8*`) consuming a typed [`super::activation::W4A8Int8Act`].
+#[allow(clippy::too_many_arguments)]
+pub fn encode_q8_matmul_tensor_w8a8_typed(
+    encoder: &Encoder<'_>,
+    x: &super::activation::W4A8Int8Act,
+    out_features: usize,
+    weight_in: usize,
+    packed: &Buffer,
+    w_scales: &Buffer,
+    w_biases: &Buffer,
+    out: &Buffer,
+    bf16_out: bool,
+) -> Result<&'static str, GpuError> {
+    let rows = x.rows();
+    let in_features = x.cols();
+    let w_in = if weight_in == 0 {
+        in_features
+    } else {
+        weight_in
+    };
+    if out_features == 0 || w_in < in_features || !w_in.is_multiple_of(Q4_GROUP) {
+        return Err(GpuError::Encode(format!(
+            "encode_q8_matmul_tensor_w8a8_typed invalid dimensions out={out_features} in={in_features} weight_in={w_in}"
+        )));
+    }
+    if !x.codes().span.start().is_multiple_of(16)
+        || !x.scales().span.start().is_multiple_of(8)
+        || !packed.span.start().is_multiple_of(8)
+        || !w_scales.span.start().is_multiple_of(2)
+        || !w_biases.span.start().is_multiple_of(2)
+    {
+        return Err(GpuError::Encode(
+            "encode_q8_matmul_tensor_w8a8_typed buffer alignment violation".into(),
+        ));
+    }
+    let req_packed = out_features
+        .checked_mul(w_in)
+        .ok_or_else(|| GpuError::Encode("q8 w8a8 packed byte overflow".into()))?;
+    let req_sb = out_features
+        .checked_mul(w_in / Q4_GROUP)
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| GpuError::Encode("q8 w8a8 scale byte overflow".into()))?;
+    if packed.len() < req_packed || w_scales.len() < req_sb || w_biases.len() < req_sb {
+        return Err(GpuError::Encode(
+            "encode_q8_matmul_tensor_w8a8_typed weight buffer too small".into(),
+        ));
+    }
+    validate_out_buffer_alignment(
+        "encode_q8_matmul_tensor_w8a8_typed",
+        out,
+        0,
+        rows,
+        out_features,
+        out_features,
+        bf16_out,
+    )?;
+    super::activation::ensure_disjoint_buffers(x.codes(), "x.codes", out, "out")?;
+    super::activation::ensure_disjoint_buffers(x.scales(), "x.scales", out, "out")?;
+
+    let (kernel, bm, bn) = match (rows <= 64, bf16_out) {
+        (true, false) => (Q8_MATMUL_TENSOR_W8A8_M64_KERNEL, 64usize, 64usize),
+        (true, true) => (Q8_MATMUL_TENSOR_W8A8_BF16_M64_KERNEL, 64usize, 64usize),
+        (false, false) => (Q8_MATMUL_TENSOR_W8A8_KERNEL, 128usize, 32usize),
+        (false, true) => (Q8_MATMUL_TENSOR_W8A8_BF16_KERNEL, 128usize, 32usize),
+    };
+    let total_tiles = out_features.div_ceil(bn) * rows.div_ceil(bm);
+    let groups_x = total_tiles.min(16);
+    let groups_y = total_tiles.div_ceil(16);
+
+    encoder.bind(0, x.codes());
+    encoder.bind(1, x.scales());
+    encoder.bind(2, packed);
+    encoder.bind(3, w_scales);
+    encoder.bind(4, w_biases);
+    encoder.bind(5, out);
+    encoder.set_u32x4(
+        6,
+        [
+            rows as u32,
+            out_features as u32,
+            in_features as u32,
+            w_in as u32,
+        ],
+    );
+    encoder.set_u32(7, x.storage_rows() as u32);
+    encoder.dispatch_threadgroups(kernel, groups_x, groups_y, 128)?;
+    Ok(kernel)
+}
+
+/// Encode coalesced planar `Q8G64` `W8A8` (`int8 x int8 -> int32`) TensorOps prefill matmul
+/// (`q8_planar_matmul_tensor_w8a8*`) consuming a typed [`super::activation::W4A8Int8Act`].
+pub fn encode_q8_planar_matmul_tensor_w8a8_typed(
+    encoder: &Encoder<'_>,
+    x: &super::activation::W4A8Int8Act,
+    weight: &PlanarQ8Weight,
+    out: &Buffer,
+    out_stride: usize,
+    bf16_out: bool,
+) -> Result<&'static str, GpuError> {
+    let rows = x.rows();
+    let in_features = x.cols();
+    if in_features != weight.in_features {
+        return Err(GpuError::Encode(format!(
+            "encode_q8_planar_matmul_tensor_w8a8_typed cols ({in_features}) != weight.in_features ({})",
+            weight.in_features
+        )));
+    }
+    if !x.codes().span.start().is_multiple_of(16) || !x.scales().span.start().is_multiple_of(8) {
+        return Err(GpuError::Encode(
+            "encode_q8_planar_matmul_tensor_w8a8_typed activation alignment violation".into(),
+        ));
+    }
+    weight.validate()?;
+    let stride = if out_stride == 0 {
+        weight.out_features
+    } else {
+        out_stride
+    };
+    validate_out_buffer_alignment(
+        "encode_q8_planar_matmul_tensor_w8a8_typed",
+        out,
+        0,
+        rows,
+        weight.out_features,
+        stride,
+        bf16_out,
+    )?;
+    super::activation::ensure_disjoint_buffers(x.codes(), "x.codes", out, "out")?;
+    super::activation::ensure_disjoint_buffers(x.scales(), "x.scales", out, "out")?;
+
+    let (kernel, bm, bn) = match (rows <= 64, bf16_out) {
+        (true, false) => (Q8_PLANAR_MATMUL_TENSOR_W8A8_M64_KERNEL, 64usize, 64usize),
+        (true, true) => (
+            Q8_PLANAR_MATMUL_TENSOR_W8A8_BF16_M64_KERNEL,
+            64usize,
+            64usize,
+        ),
+        (false, false) => (Q8_PLANAR_MATMUL_TENSOR_W8A8_KERNEL, 128usize, 32usize),
+        (false, true) => (Q8_PLANAR_MATMUL_TENSOR_W8A8_BF16_KERNEL, 128usize, 32usize),
+    };
+    let total_tiles = weight.out_features.div_ceil(bn) * rows.div_ceil(bm);
+    let groups_x = total_tiles.min(16);
+    let groups_y = total_tiles.div_ceil(16);
+
+    encoder.bind(0, x.codes());
+    encoder.bind(1, x.scales());
+    encoder.bind_at(2, &weight.storage, weight.plane_offset);
+    encoder.bind_at(3, &weight.storage, weight.meta_offset);
+    encoder.bind(4, out);
+    encoder.set_u32x4(
+        5,
+        [
+            rows as u32,
+            weight.out_features as u32,
+            in_features as u32,
+            stride as u32,
+        ],
+    );
+    encoder.set_u32(6, x.storage_rows() as u32);
+    encoder.dispatch_threadgroups(kernel, groups_x, groups_y, 128)?;
+    Ok(kernel)
+}
+
+/// Encode planar `Q6G64` `W6A8` (`int8 x int8 -> int32`) TensorOps prefill matmul
+/// (`q6_planar_matmul_tensor_w6a8*`) consuming [`super::activation::W4A8Int8Act`] and [`PlanarQ6Weight`].
+pub fn encode_q6_planar_matmul_tensor_w6a8_typed(
+    encoder: &Encoder<'_>,
+    x: &super::activation::W4A8Int8Act,
+    weight: &PlanarQ6Weight,
+    out: &Buffer,
+    out_stride: usize,
+    bf16_out: bool,
+) -> Result<&'static str, GpuError> {
+    let rows = x.rows();
+    let in_features = x.cols();
+    if in_features != weight.in_features {
+        return Err(GpuError::Encode(format!(
+            "encode_q6_planar_matmul_tensor_w6a8_typed cols ({in_features}) != weight.in_features ({})",
+            weight.in_features
+        )));
+    }
+    if !x.codes().span.start().is_multiple_of(16) || !x.scales().span.start().is_multiple_of(8) {
+        return Err(GpuError::Encode(
+            "encode_q6_planar_matmul_tensor_w6a8_typed activation alignment violation".into(),
+        ));
+    }
+    weight.validate()?;
+    let stride = if out_stride == 0 {
+        weight.out_features
+    } else {
+        out_stride
+    };
+    validate_out_buffer_alignment(
+        "encode_q6_planar_matmul_tensor_w6a8_typed",
+        out,
+        0,
+        rows,
+        weight.out_features,
+        stride,
+        bf16_out,
+    )?;
+    super::activation::ensure_disjoint_buffers(x.codes(), "x.codes", out, "out")?;
+    super::activation::ensure_disjoint_buffers(x.scales(), "x.scales", out, "out")?;
+
+    let (kernel, bm, bn) = match (rows <= 64, bf16_out) {
+        (true, false) => (Q6_PLANAR_MATMUL_TENSOR_W6A8_M64_KERNEL, 64usize, 64usize),
+        (true, true) => (
+            Q6_PLANAR_MATMUL_TENSOR_W6A8_BF16_M64_KERNEL,
+            64usize,
+            64usize,
+        ),
+        (false, false) => (Q6_PLANAR_MATMUL_TENSOR_W6A8_KERNEL, 128usize, 32usize),
+        (false, true) => (Q6_PLANAR_MATMUL_TENSOR_W6A8_BF16_KERNEL, 128usize, 32usize),
+    };
+    let total_tiles = weight.out_features.div_ceil(bn) * rows.div_ceil(bm);
+    let groups_x = total_tiles.min(16);
+    let groups_y = total_tiles.div_ceil(16);
+
+    encoder.bind(0, x.codes());
+    encoder.bind(1, x.scales());
+    encoder.bind_at(2, &weight.storage, weight.lo_offset);
+    encoder.bind_at(3, &weight.storage, weight.hi_offset);
+    encoder.bind_at(4, &weight.storage, weight.meta_offset);
+    encoder.bind(5, out);
+    encoder.set_u32x4(
+        6,
+        [
+            rows as u32,
+            weight.out_features as u32,
+            in_features as u32,
+            stride as u32,
+        ],
+    );
+    encoder.set_u32(7, x.storage_rows() as u32);
+    encoder.dispatch_threadgroups(kernel, groups_x, groups_y, 128)?;
+    Ok(kernel)
+}
+
+/// Weight operand for one leg of [`encode_planar_siblings_bf16a_typed`] / [`encode_planar_siblings_f16a_typed`].
+#[derive(Clone, Copy, Debug)]
+pub enum PlanarSiblingWeight<'a> {
+    PlanarQ6(&'a PlanarQ6Weight),
+    PlanarQ8(&'a PlanarQ8Weight),
+    DenseBf16 {
+        weight: &'a Buffer,
+        out_features: usize,
+        in_features: usize,
+    },
+}
+
+/// One output projection leg in a fused multi-segment prefill sibling dispatch (`q|k|v`, `qkv|z|ab`, `gate|up`).
+#[derive(Clone, Copy, Debug)]
+pub struct PlanarSiblingLeg<'a> {
+    pub weight: PlanarSiblingWeight<'a>,
+    pub out: &'a Buffer,
+    pub out_byte_offset: usize,
+    pub out_stride: usize,
+}
+
+impl<'a> PlanarSiblingLeg<'a> {
+    /// Construct a leg writing to a dedicated contiguous `[rows, out_features]` output buffer.
+    pub const fn contiguous(weight: PlanarSiblingWeight<'a>, out: &'a Buffer) -> Self {
+        Self {
+            weight,
+            out,
+            out_byte_offset: 0,
+            out_stride: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PlanarSiblingSegDescHost {
+    n_cols: u32,
+    out_stride: u32,
+    tile_start: u32,
+    tile_end_and_fmt: u32,
+    hi_vec16_off: u32,
+    meta_vec16_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PlanarSiblingParamsHost {
+    rows: u32,
+    in_features: u32,
+    total_tiles: u32,
+    num_segs: u32,
+    segs: [PlanarSiblingSegDescHost; 4],
+}
+
+impl PlanarSiblingParamsHost {
+    fn to_bytes(self) -> [u8; 112] {
+        let mut out = [0u8; 112];
+        out[0..4].copy_from_slice(&self.rows.to_le_bytes());
+        out[4..8].copy_from_slice(&self.in_features.to_le_bytes());
+        out[8..12].copy_from_slice(&self.total_tiles.to_le_bytes());
+        out[12..16].copy_from_slice(&self.num_segs.to_le_bytes());
+        for (i, seg) in self.segs.iter().enumerate() {
+            let b = 16 + i * 24;
+            out[b..b + 4].copy_from_slice(&seg.n_cols.to_le_bytes());
+            out[b + 4..b + 8].copy_from_slice(&seg.out_stride.to_le_bytes());
+            out[b + 8..b + 12].copy_from_slice(&seg.tile_start.to_le_bytes());
+            out[b + 12..b + 16].copy_from_slice(&seg.tile_end_and_fmt.to_le_bytes());
+            out[b + 16..b + 20].copy_from_slice(&seg.hi_vec16_off.to_le_bytes());
+            out[b + 20..b + 24].copy_from_slice(&seg.meta_vec16_off.to_le_bytes());
+        }
+        out
+    }
+}
+
+struct PreparedPlanarSiblings<'a> {
+    params: PlanarSiblingParamsHost,
+    w_binds: [(&'a Buffer, usize); 4],
+    out_binds: [(&'a Buffer, usize); 4],
+}
+
+fn prepare_planar_siblings<'a>(
+    act_buf: &Buffer,
+    rows: usize,
+    in_features: usize,
+    legs: &[PlanarSiblingLeg<'a>],
+    bf16_out: bool,
+) -> Result<PreparedPlanarSiblings<'a>, GpuError> {
+    if legs.is_empty() || legs.len() > 4 {
+        return Err(GpuError::Encode(format!(
+            "encode_planar_siblings requires 1..=4 legs, got {}",
+            legs.len()
+        )));
+    }
+    if rows == 0 || in_features == 0 || !in_features.is_multiple_of(Q4_GROUP) {
+        return Err(GpuError::Encode(format!(
+            "encode_planar_siblings invalid input shape ({rows}, {in_features})"
+        )));
+    }
+    if !act_buf.span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "encode_planar_siblings activation alignment violation (requires 16B)".into(),
+        ));
+    }
+
+    let first_out = (legs[0].out, legs[0].out_byte_offset);
+    let first_w = match legs[0].weight {
+        PlanarSiblingWeight::PlanarQ6(w) => (&w.storage, w.lo_offset),
+        PlanarSiblingWeight::PlanarQ8(w) => (&w.storage, w.plane_offset),
+        PlanarSiblingWeight::DenseBf16 { weight, .. } => (weight, 0usize),
+    };
+    let mut w_binds = [first_w; 4];
+    let mut out_binds = [first_out; 4];
+    let mut segs = [PlanarSiblingSegDescHost::default(); 4];
+    let mut tile_cursor = 0usize;
+
+    for (i, leg) in legs.iter().enumerate() {
+        let (n_cols, fmt, w_buf, w_off, hi_vec16_off, meta_vec16_off) = match leg.weight {
+            PlanarSiblingWeight::PlanarQ6(w) => {
+                if w.in_features != in_features {
+                    return Err(GpuError::Encode(format!(
+                        "encode_planar_siblings leg {i} PlanarQ6 in_features ({}) != {in_features}",
+                        w.in_features
+                    )));
+                }
+                w.validate()?;
+                let hi_rel = w.hi_offset - w.lo_offset;
+                let meta_rel = w.meta_offset - w.lo_offset;
+                if !hi_rel.is_multiple_of(16) || !meta_rel.is_multiple_of(16) {
+                    return Err(GpuError::Encode(
+                        "encode_planar_siblings PlanarQ6 section offset not 16B-aligned".into(),
+                    ));
+                }
+                (
+                    w.out_features,
+                    0u32,
+                    &w.storage,
+                    w.lo_offset,
+                    (hi_rel >> 4) as u32,
+                    (meta_rel >> 4) as u32,
+                )
+            }
+            PlanarSiblingWeight::PlanarQ8(w) => {
+                if w.in_features != in_features {
+                    return Err(GpuError::Encode(format!(
+                        "encode_planar_siblings leg {i} PlanarQ8 in_features ({}) != {in_features}",
+                        w.in_features
+                    )));
+                }
+                w.validate()?;
+                let meta_rel = w.meta_offset - w.plane_offset;
+                if !meta_rel.is_multiple_of(16) {
+                    return Err(GpuError::Encode(
+                        "encode_planar_siblings PlanarQ8 meta offset not 16B-aligned".into(),
+                    ));
+                }
+                (
+                    w.out_features,
+                    1u32,
+                    &w.storage,
+                    w.plane_offset,
+                    0u32,
+                    (meta_rel >> 4) as u32,
+                )
+            }
+            PlanarSiblingWeight::DenseBf16 {
+                weight,
+                out_features,
+                in_features: w_in,
+            } => {
+                if out_features == 0 || w_in != in_features {
+                    return Err(GpuError::Encode(format!(
+                        "encode_planar_siblings leg {i} DenseBf16 invalid shape ({out_features}, {w_in}) for K={in_features}"
+                    )));
+                }
+                if !weight.span.start().is_multiple_of(8)
+                    || weight.len() < out_features * in_features * 2
+                {
+                    return Err(GpuError::Encode(format!(
+                        "encode_planar_siblings leg {i} DenseBf16 alignment or size violation"
+                    )));
+                }
+                (out_features, 2u32, weight, 0usize, 0u32, 0u32)
+            }
+        };
+
+        let stride = if leg.out_stride == 0 {
+            n_cols
+        } else {
+            leg.out_stride
+        };
+        validate_out_buffer_alignment(
+            "encode_planar_siblings",
+            leg.out,
+            leg.out_byte_offset,
+            rows,
+            n_cols,
+            stride,
+            bf16_out,
+        )?;
+        super::activation::ensure_disjoint_buffers(act_buf, "x_act", leg.out, "leg.out")?;
+
+        let seg_tiles = n_cols.div_ceil(PLANAR_TILE_COLS);
+        let tile_start = tile_cursor;
+        let tile_end = tile_start + seg_tiles;
+        tile_cursor = tile_end;
+
+        w_binds[i] = (w_buf, w_off);
+        out_binds[i] = (leg.out, leg.out_byte_offset);
+        segs[i] = PlanarSiblingSegDescHost {
+            n_cols: n_cols as u32,
+            out_stride: stride as u32,
+            tile_start: tile_start as u32,
+            tile_end_and_fmt: ((tile_end as u32) << 2) | (fmt & 3),
+            hi_vec16_off,
+            meta_vec16_off,
+        };
+    }
+
+    let params = PlanarSiblingParamsHost {
+        rows: rows as u32,
+        in_features: in_features as u32,
+        total_tiles: tile_cursor as u32,
+        num_segs: legs.len() as u32,
+        segs,
+    };
+    Ok(PreparedPlanarSiblings {
+        params,
+        w_binds,
+        out_binds,
+    })
+}
+
+/// Encode fused multi-segment sibling projections (`q|k|v`, `qkv|z|ab`, `gate|up`) reading
+/// [`super::activation::RawBf16Act`] once in a single kernel launch.
+pub fn encode_planar_siblings_bf16a_typed(
+    encoder: &Encoder<'_>,
+    x: &super::activation::RawBf16Act,
+    legs: &[PlanarSiblingLeg<'_>],
+    bf16_out: bool,
+) -> Result<&'static str, GpuError> {
+    let PreparedPlanarSiblings {
+        params,
+        w_binds,
+        out_binds,
+    } = prepare_planar_siblings(x.buf(), x.rows(), x.cols(), legs, bf16_out)?;
+    let (kernel, bm) = match (x.rows() <= 64, bf16_out) {
+        (true, false) => (PLANAR_SIBLING_MATMUL_TENSOR_BF16A_M64_KERNEL, 64usize),
+        (true, true) => (PLANAR_SIBLING_MATMUL_TENSOR_BF16A_BF16_M64_KERNEL, 64usize),
+        (false, false) => (PLANAR_SIBLING_MATMUL_TENSOR_BF16A_M128_KERNEL, 128usize),
+        (false, true) => (
+            PLANAR_SIBLING_MATMUL_TENSOR_BF16A_BF16_M128_KERNEL,
+            128usize,
+        ),
+    };
+    encoder.bind(0, x.buf());
+    for i in 0..4 {
+        encoder.bind_at(1 + i, w_binds[i].0, w_binds[i].1);
+        encoder.bind_at(5 + i, out_binds[i].0, out_binds[i].1);
+    }
+    encoder.set_bytes(9, &params.to_bytes());
+    encoder.dispatch_threadgroups(
+        kernel,
+        params.total_tiles as usize,
+        x.rows().div_ceil(bm),
+        128,
+    )?;
+    Ok(kernel)
+}
+
+/// Encode fused multi-segment sibling projections (`q|k|v`, `qkv|z|ab`, `gate|up`) reading
+/// [`super::activation::RawF16Act`] once in a single kernel launch.
+pub fn encode_planar_siblings_f16a_typed(
+    encoder: &Encoder<'_>,
+    x: &super::activation::RawF16Act,
+    legs: &[PlanarSiblingLeg<'_>],
+    bf16_out: bool,
+) -> Result<&'static str, GpuError> {
+    let PreparedPlanarSiblings {
+        params,
+        w_binds,
+        out_binds,
+    } = prepare_planar_siblings(x.buf(), x.rows(), x.cols(), legs, bf16_out)?;
+    let (kernel, bm) = match (x.rows() <= 64, bf16_out) {
+        (true, false) => (PLANAR_SIBLING_MATMUL_TENSOR_F16A_M64_KERNEL, 64usize),
+        (true, true) => (PLANAR_SIBLING_MATMUL_TENSOR_F16A_BF16_M64_KERNEL, 64usize),
+        (false, false) => (PLANAR_SIBLING_MATMUL_TENSOR_F16A_M128_KERNEL, 128usize),
+        (false, true) => (PLANAR_SIBLING_MATMUL_TENSOR_F16A_BF16_M128_KERNEL, 128usize),
+    };
+    encoder.bind(0, x.buf());
+    for i in 0..4 {
+        encoder.bind_at(1 + i, w_binds[i].0, w_binds[i].1);
+        encoder.bind_at(5 + i, out_binds[i].0, out_binds[i].1);
+    }
+    encoder.set_bytes(9, &params.to_bytes());
+    encoder.dispatch_threadgroups(
+        kernel,
+        params.total_tiles as usize,
+        x.rows().div_ceil(bm),
+        128,
+    )?;
+    Ok(kernel)
+}
+
+struct PlanarAffineBindDesc<'a> {
+    buf: &'a Buffer,
+    base_offset: usize,
+    fmt: u32,
+    hi_vec16_off: u32,
+    meta_vec16_off: u32,
+    out_features: usize,
+    in_features: usize,
+}
+
+fn unpack_planar_affine_desc(w: &PlanarAffineWeight) -> Result<PlanarAffineBindDesc<'_>, GpuError> {
+    match w {
+        PlanarAffineWeight::Q6(q6) => {
+            q6.validate()?;
+            let hi_rel = q6.hi_offset - q6.lo_offset;
+            let meta_rel = q6.meta_offset - q6.lo_offset;
+            if !hi_rel.is_multiple_of(16) || !meta_rel.is_multiple_of(16) {
+                return Err(GpuError::Encode(
+                    "PlanarQ6Weight section offset not 16B-aligned".into(),
+                ));
+            }
+            Ok(PlanarAffineBindDesc {
+                buf: &q6.storage,
+                base_offset: q6.lo_offset,
+                fmt: 0u32,
+                hi_vec16_off: (hi_rel >> 4) as u32,
+                meta_vec16_off: (meta_rel >> 4) as u32,
+                out_features: q6.out_features,
+                in_features: q6.in_features,
+            })
+        }
+        PlanarAffineWeight::Q8(q8) => {
+            q8.validate()?;
+            let meta_rel = q8.meta_offset - q8.plane_offset;
+            if !meta_rel.is_multiple_of(16) {
+                return Err(GpuError::Encode(
+                    "PlanarQ8Weight meta offset not 16B-aligned".into(),
+                ));
+            }
+            Ok(PlanarAffineBindDesc {
+                buf: &q8.storage,
+                base_offset: q8.plane_offset,
+                fmt: 1u32,
+                hi_vec16_off: 0u32,
+                meta_vec16_off: (meta_rel >> 4) as u32,
+                out_features: q8.out_features,
+                in_features: q8.in_features,
+            })
+        }
+    }
+}
+
+fn encode_planar_gate_up_swiglu_common(
+    encoder: &Encoder<'_>,
+    act: (&Buffer, usize, usize),
+    weights: (&PlanarAffineWeight, &PlanarAffineWeight),
+    out_spec: (&Buffer, usize, bool),
+    kernel: &'static str,
+) -> Result<&'static str, GpuError> {
+    let (act_buf, rows, in_features) = act;
+    let (gate, up) = weights;
+    let (out, out_stride, bf16_out) = out_spec;
+    if !act_buf.span.start().is_multiple_of(16) {
+        return Err(GpuError::Encode(
+            "encode_planar_gate_up_swiglu activation alignment violation (requires 16B)".into(),
+        ));
+    }
+    let g_desc = unpack_planar_affine_desc(gate)?;
+    let u_desc = unpack_planar_affine_desc(up)?;
+    if g_desc.in_features != in_features
+        || u_desc.in_features != in_features
+        || g_desc.out_features != u_desc.out_features
+    {
+        return Err(GpuError::Encode(format!(
+            "encode_planar_gate_up_swiglu shape mismatch: x=({rows}, {in_features}), gate=({}, {}), up=({}, {})",
+            g_desc.out_features, g_desc.in_features, u_desc.out_features, u_desc.in_features
+        )));
+    }
+    let stride = if out_stride == 0 {
+        g_desc.out_features
+    } else {
+        out_stride
+    };
+    validate_out_buffer_alignment(
+        "encode_planar_gate_up_swiglu",
+        out,
+        0,
+        rows,
+        g_desc.out_features,
+        stride,
+        bf16_out,
+    )?;
+    super::activation::ensure_disjoint_buffers(act_buf, "x_act", out, "out")?;
+
+    let words = [
+        rows as u32,
+        g_desc.out_features as u32,
+        in_features as u32,
+        stride as u32,
+        g_desc.fmt,
+        g_desc.hi_vec16_off,
+        g_desc.meta_vec16_off,
+        u_desc.fmt,
+        u_desc.hi_vec16_off,
+        u_desc.meta_vec16_off,
+        0u32,
+        0u32,
+    ];
+    let mut param_bytes = [0u8; 48];
+    for (i, w) in words.iter().enumerate() {
+        param_bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    encoder.bind(0, act_buf);
+    encoder.bind_at(1, g_desc.buf, g_desc.base_offset);
+    encoder.bind_at(2, u_desc.buf, u_desc.base_offset);
+    encoder.bind(3, out);
+    encoder.set_bytes(4, &param_bytes);
+    encoder.dispatch_threadgroups(
+        kernel,
+        g_desc.out_features.div_ceil(32),
+        rows.div_ceil(64),
+        128,
+    )?;
+    Ok(kernel)
+}
+
+/// Encode 1-pass fused `SiLU(x @ W_gate^T) * (x @ W_up^T)` consuming [`super::activation::RawBf16Act`].
+pub fn encode_planar_gate_up_swiglu_bf16a_typed(
+    encoder: &Encoder<'_>,
+    x: &super::activation::RawBf16Act,
+    gate: &PlanarAffineWeight,
+    up: &PlanarAffineWeight,
+    out: &Buffer,
+    out_stride: usize,
+    bf16_out: bool,
+) -> Result<&'static str, GpuError> {
+    let kernel = if bf16_out {
+        PLANAR_GATE_UP_SWIGLU_TENSOR_BF16A_BF16_M64_KERNEL
+    } else {
+        PLANAR_GATE_UP_SWIGLU_TENSOR_BF16A_M64_KERNEL
+    };
+    encode_planar_gate_up_swiglu_common(
+        encoder,
+        (x.buf(), x.rows(), x.cols()),
+        (gate, up),
+        (out, out_stride, bf16_out),
+        kernel,
+    )
+}
+
+/// Encode 1-pass fused `SiLU(x @ W_gate^T) * (x @ W_up^T)` consuming [`super::activation::RawF16Act`].
+pub fn encode_planar_gate_up_swiglu_f16a_typed(
+    encoder: &Encoder<'_>,
+    x: &super::activation::RawF16Act,
+    gate: &PlanarAffineWeight,
+    up: &PlanarAffineWeight,
+    out: &Buffer,
+    out_stride: usize,
+    bf16_out: bool,
+) -> Result<&'static str, GpuError> {
+    let kernel = if bf16_out {
+        PLANAR_GATE_UP_SWIGLU_TENSOR_F16A_BF16_M64_KERNEL
+    } else {
+        PLANAR_GATE_UP_SWIGLU_TENSOR_F16A_M64_KERNEL
+    };
+    encode_planar_gate_up_swiglu_common(
+        encoder,
+        (x.buf(), x.rows(), x.cols()),
+        (gate, up),
+        (out, out_stride, bf16_out),
+        kernel,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
