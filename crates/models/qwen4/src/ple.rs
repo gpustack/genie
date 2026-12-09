@@ -1753,6 +1753,15 @@ enum PlePreadMode {
     RawQ4G64SplitParts,
 }
 
+const PLE_ROW_ALL_PARTS_DONE: u8 = 0b111;
+
+struct PlePreadStagingState {
+    data: PlePreadStaging,
+    /// Per-miss completion bitmask (`0b111` once every required part of that row
+    /// has been copied into `data` without error).
+    row_parts_done: Vec<u8>,
+}
+
 struct PlePreadJob {
     source: Arc<dyn ErasedPleSource>,
     width: usize,
@@ -1760,7 +1769,7 @@ struct PlePreadJob {
     work_count: usize,
     misses: Vec<PleHeadLookup>,
     /// Flat pre-allocated staging storage (zero per-miss `Mutex<Vec<...>>` allocations).
-    staging: Mutex<PlePreadStaging>,
+    staging: Mutex<PlePreadStagingState>,
     first_err: Mutex<Option<PleError>>,
     canceled: AtomicBool,
     next_idx: AtomicUsize,
@@ -1782,9 +1791,12 @@ impl PlePreadJob {
             mode: PlePreadMode::F32,
             work_count: count,
             misses,
-            staging: Mutex::new(PlePreadStaging::F32 {
-                width,
-                buf: vec![0.0f32; count * width],
+            staging: Mutex::new(PlePreadStagingState {
+                data: PlePreadStaging::F32 {
+                    width,
+                    buf: vec![0.0f32; count * width],
+                },
+                row_parts_done: vec![0u8; count],
             }),
             first_err: Mutex::new(None),
             canceled: AtomicBool::new(false),
@@ -1812,12 +1824,15 @@ impl PlePreadJob {
                 mode: PlePreadMode::RawQ4G64SplitParts,
                 work_count,
                 misses,
-                staging: Mutex::new(PlePreadStaging::RawQ4G64Split {
-                    packed_row_bytes,
-                    sb_row_bytes,
-                    packed: vec![0u8; count * packed_row_bytes],
-                    scales: vec![0u8; count * sb_row_bytes],
-                    biases: vec![0u8; count * sb_row_bytes],
+                staging: Mutex::new(PlePreadStagingState {
+                    data: PlePreadStaging::RawQ4G64Split {
+                        packed_row_bytes,
+                        sb_row_bytes,
+                        packed: vec![0u8; count * packed_row_bytes],
+                        scales: vec![0u8; count * sb_row_bytes],
+                        biases: vec![0u8; count * sb_row_bytes],
+                    },
+                    row_parts_done: vec![0u8; count],
                 }),
                 first_err: Mutex::new(None),
                 canceled: AtomicBool::new(false),
@@ -1833,11 +1848,14 @@ impl PlePreadJob {
                 mode: PlePreadMode::RawQ4G64Whole,
                 work_count: count,
                 misses,
-                staging: Mutex::new(PlePreadStaging::RawQ4G64 {
-                    packed_row_bytes,
-                    meta_row_bytes,
-                    packed: vec![0u8; count * packed_row_bytes],
-                    meta: vec![0u8; count * meta_row_bytes],
+                staging: Mutex::new(PlePreadStagingState {
+                    data: PlePreadStaging::RawQ4G64 {
+                        packed_row_bytes,
+                        meta_row_bytes,
+                        packed: vec![0u8; count * packed_row_bytes],
+                        meta: vec![0u8; count * meta_row_bytes],
+                    },
+                    row_parts_done: vec![0u8; count],
                 }),
                 first_err: Mutex::new(None),
                 canceled: AtomicBool::new(false),
@@ -1893,7 +1911,7 @@ impl PlePreadJob {
                             packed,
                             scales,
                             biases,
-                        } = &mut *st
+                        } = &mut st.data
                         {
                             match part {
                                 0 => packed[idx * *packed_row_bytes..(idx + 1) * *packed_row_bytes]
@@ -1903,6 +1921,7 @@ impl PlePreadJob {
                                 _ => biases[idx * *sb_row_bytes..(idx + 1) * *sb_row_bytes]
                                     .copy_from_slice(dst),
                             }
+                            st.row_parts_done[idx] |= 1u8 << part;
                         }
                     })
             }
@@ -1937,12 +1956,13 @@ impl PlePreadJob {
                             meta_row_bytes,
                             packed,
                             meta,
-                        } = &mut *st
+                        } = &mut st.data
                         {
                             packed[idx * *packed_row_bytes..(idx + 1) * *packed_row_bytes]
                                 .copy_from_slice(p_dst);
                             meta[idx * *meta_row_bytes..(idx + 1) * *meta_row_bytes]
                                 .copy_from_slice(m_dst);
+                            st.row_parts_done[idx] = PLE_ROW_ALL_PARTS_DONE;
                         }
                     })
             }
@@ -1963,8 +1983,9 @@ impl PlePreadJob {
                             .staging
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if let PlePreadStaging::F32 { width, buf } = &mut *st {
+                        if let PlePreadStaging::F32 { width, buf } = &mut st.data {
                             buf[idx * *width..(idx + 1) * *width].copy_from_slice(dst);
+                            st.row_parts_done[idx] = PLE_ROW_ALL_PARTS_DONE;
                         }
                     })
             }
@@ -3241,7 +3262,7 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut overflow_cursor = 0usize;
-            match &*staging {
+            match &staging.data {
                 PlePreadStaging::RawQ4G64 {
                     packed_row_bytes,
                     meta_row_bytes,
@@ -3436,7 +3457,8 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
     ///
     /// On match, advances `token_context` in place, accounts for hit/miss stats,
     /// and returns `Ok(Some(ticket))`. On mismatch or invalidation, cancels the
-    /// background read-ahead job immediately and returns `Ok(None)`.
+    /// background read-ahead job, harvests any already-completed rows into this
+    /// cache so completed NVMe work is never wasted, and returns `Ok(None)`.
     pub fn consume_chunk_readahead(
         &mut self,
         readahead: PleReadaheadTicket,
@@ -3446,13 +3468,131 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
         if !readahead.matches(token_context, input_ids)
             || readahead.eviction_generation != self.eviction_generation
         {
-            readahead.cancel();
+            let _ = self.harvest_chunk_readahead(readahead);
             return Ok(None);
         }
         token_context.copy_from_slice(&readahead.post_token_context);
         self.hits += readahead.hit_count;
         self.misses += readahead.miss_count;
         Ok(Some(readahead.ticket))
+    }
+
+    /// Cancel an in-flight read-ahead ticket without blocking and commit every
+    /// already-completed NVMe row into this [`PleRowCache`] so context switches
+    /// never discard completed read-ahead work.
+    pub fn harvest_chunk_readahead(&mut self, mut readahead: PleReadaheadTicket) -> usize {
+        let Some(job) = readahead.ticket.job.take() else {
+            return 0;
+        };
+        // Stop background workers from claiming additional unread indices.
+        job.cancel();
+        let miss_keys = std::mem::take(&mut readahead.ticket.miss_keys);
+        if self.max_rows == 0 || miss_keys.is_empty() {
+            return 0;
+        }
+        let staging = job
+            .staging
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let done = &staging.row_parts_done;
+        let mut harvested = 0usize;
+        match &staging.data {
+            PlePreadStaging::F32 { width, buf } => {
+                for (m_idx, key) in miss_keys.into_iter().enumerate() {
+                    if done.get(m_idx).copied() != Some(PLE_ROW_ALL_PARTS_DONE)
+                        || self.entries.contains_key(&key)
+                    {
+                        continue;
+                    }
+                    let src = &buf[m_idx * *width..(m_idx + 1) * *width];
+                    self.insert_cached_row_f32(key, src);
+                    harvested += 1;
+                }
+            }
+            PlePreadStaging::RawQ4G64 {
+                packed_row_bytes,
+                meta_row_bytes,
+                packed,
+                meta,
+            } => {
+                if self.allocated_gpu_slots() == 0 {
+                    return 0;
+                }
+                let epoch = self.bump_round_epoch();
+                let mut overflow_cursor = 0usize;
+                for (m_idx, key) in miss_keys.into_iter().enumerate() {
+                    if done.get(m_idx).copied() != Some(PLE_ROW_ALL_PARTS_DONE)
+                        || self.entries.contains_key(&key)
+                    {
+                        continue;
+                    }
+                    if self.slot_keys.len() >= self.allocated_gpu_slots()
+                        && self.slot_keys.len() < self.max_rows
+                    {
+                        break;
+                    }
+                    let p_slice =
+                        &packed[m_idx * *packed_row_bytes..(m_idx + 1) * *packed_row_bytes];
+                    let m_slice = &meta[m_idx * *meta_row_bytes..(m_idx + 1) * *meta_row_bytes];
+                    let _ = self.insert_cached_row_raw_q4g64(
+                        key,
+                        p_slice,
+                        m_slice,
+                        epoch,
+                        &mut overflow_cursor,
+                    );
+                    harvested += 1;
+                }
+            }
+            PlePreadStaging::RawQ4G64Split {
+                packed_row_bytes,
+                sb_row_bytes,
+                packed,
+                scales,
+                biases,
+            } => {
+                if self.allocated_gpu_slots() == 0 {
+                    return 0;
+                }
+                let meta_row_bytes = *sb_row_bytes * 2;
+                let mut m_stack = [0u8; 64];
+                let mut m_heap;
+                let m_buf: &mut [u8] = if meta_row_bytes <= m_stack.len() {
+                    &mut m_stack[..meta_row_bytes]
+                } else {
+                    m_heap = vec![0u8; meta_row_bytes];
+                    &mut m_heap
+                };
+                let epoch = self.bump_round_epoch();
+                let mut overflow_cursor = 0usize;
+                for (m_idx, key) in miss_keys.into_iter().enumerate() {
+                    if done.get(m_idx).copied() != Some(PLE_ROW_ALL_PARTS_DONE)
+                        || self.entries.contains_key(&key)
+                    {
+                        continue;
+                    }
+                    if self.slot_keys.len() >= self.allocated_gpu_slots()
+                        && self.slot_keys.len() < self.max_rows
+                    {
+                        break;
+                    }
+                    let p_slice =
+                        &packed[m_idx * *packed_row_bytes..(m_idx + 1) * *packed_row_bytes];
+                    let s_slice = &scales[m_idx * *sb_row_bytes..(m_idx + 1) * *sb_row_bytes];
+                    let b_slice = &biases[m_idx * *sb_row_bytes..(m_idx + 1) * *sb_row_bytes];
+                    interleave_q4g64_meta(s_slice, b_slice, m_buf);
+                    let _ = self.insert_cached_row_raw_q4g64(
+                        key,
+                        p_slice,
+                        m_buf,
+                        epoch,
+                        &mut overflow_cursor,
+                    );
+                    harvested += 1;
+                }
+            }
+        }
+        harvested
     }
 
     /// Wait for `ticket` to finish, scatter little-endian FP32 bytes directly into
@@ -3493,7 +3633,7 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
                 .staging
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match &*staging {
+            match &staging.data {
                 PlePreadStaging::F32 { width, buf } => {
                     for (slot_idx, slot) in ticket.slots.iter().copied().enumerate() {
                         let out_slice =
@@ -3727,7 +3867,7 @@ impl<S: PleTableSource + Send + Sync + 'static> PleRowCache<S> {
             .staging
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match &*staging {
+        match &staging.data {
             PlePreadStaging::F32 { width, buf } => {
                 let total = miss_keys.len();
                 let keep = total.min(self.max_rows);
@@ -5792,5 +5932,54 @@ mod tests {
                 assert!(max_abs_diff(actual, expected) <= tol);
             }
         }
+    }
+
+    #[test]
+    fn harvest_chunk_readahead_commits_completed_rows_on_context_switch() {
+        let cfg = Qwen4Config::from_json_str(&tiny_ple_config_json(11, 2)).unwrap();
+        let hash_spec = PleHashSpec::from_config(&cfg.text, 1).unwrap();
+        let row_width = hash_spec.ple_head_dim;
+        let total_rows = hash_spec.padded_vocab_size;
+        let data = det_vec(total_rows * row_width, 913, 0.5);
+        let table = InMemoryPleTable::new(total_rows, row_width, data).unwrap();
+        let mut cache = PleRowCache::new(table, 128);
+        cache.prefault_slab_headroom(128);
+
+        let pre_ctx = vec![hash_spec.eos_token_id; hash_spec.context_len()];
+        let tokens = vec![5u32, 9, 13, 17, 21, 25];
+        let readahead = cache
+            .prefetch_chunk_readahead(&hash_spec, &pre_ctx, &tokens)
+            .unwrap();
+        // Wait for background pread workers to complete the rows before simulating
+        // a context-switch mismatch.
+        if let Some(job) = readahead.ticket.job.as_ref() {
+            job.wait_completed();
+        }
+        assert_eq!(cache.len(), 0, "readahead has not been committed yet");
+
+        // Context switch: different tokens mismatch, but completed rows must be
+        // harvested into `PleRowCache` rather than discarded.
+        let mut other_ctx = pre_ctx.clone();
+        let consumed = cache
+            .consume_chunk_readahead(readahead, &mut other_ctx, &[99u32, 100])
+            .unwrap();
+        assert!(consumed.is_none());
+        assert!(
+            !cache.is_empty(),
+            "completed read-ahead rows must be harvested into PleRowCache"
+        );
+
+        // Re-running the original chunk now hits the harvested rows with zero misses.
+        let prev_misses = cache.misses();
+        let mut ctx_again = pre_ctx;
+        let lookups = hash_spec.hash_tokens(&tokens, &mut ctx_again).unwrap();
+        let _ = cache
+            .gather_embeddings(tokens.len(), hash_spec.ngram_heads, &lookups)
+            .unwrap();
+        assert_eq!(
+            cache.misses(),
+            prev_misses,
+            "re-running original chunk must hit harvested PLE cache rows"
+        );
     }
 }

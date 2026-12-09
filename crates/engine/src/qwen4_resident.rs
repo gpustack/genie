@@ -13,9 +13,9 @@ use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -48,9 +48,10 @@ use qwen4::chat::{
 };
 use qwen4::config::{Qwen4Config, Qwen4LayerType, Qwen4VisionConfig, MODEL_TYPE};
 use qwen4::model::{
-    compute_chunk_prefix_ids, GdnSnapshotEntry, QsaKvChunk, Qwen4ChunkedSnapshot,
-    Qwen4GpuStateCapture, Qwen4GpuTreeBuffers, Qwen4Model, Qwen4ModelError, Qwen4RuntimeOptions,
-    Qwen4Session, Qwen4SessionSnapshot, Qwen4Spec1SyncLane, Qwen4SpecLaneInput, VisionInjection,
+    compute_chunk_prefix_ids, GdnInt8SnapshotEntry, GdnSnapshotEntry, QsaIndexerFormat, QsaKvChunk,
+    Qwen4ChunkedSnapshot, Qwen4GpuStateCapture, Qwen4GpuTreeBuffers, Qwen4Model, Qwen4ModelError,
+    Qwen4RuntimeOptions, Qwen4Session, Qwen4SessionSnapshot, Qwen4Spec1SyncLane,
+    Qwen4SpecLaneInput, VisionInjection,
 };
 use qwen4::vision::VisionGrid;
 use sampling::verify_match::StopIds;
@@ -253,12 +254,10 @@ const COLD_ADOPT_POLL_INTERVAL: Duration = Duration::from_millis(2);
 /// Maximum wait while flushing pending cold-tier SSD writes on shutdown.
 const COLD_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Maximum number of times shorter prefills may overtake a waiting longer
-/// prefill before the head prefill runs unconditionally (bounded-overtake SRPT).
+/// Maximum number of strictly later-arriving requests that may complete prefill
+/// ahead of a waiting older prefill before that older prefill runs unconditionally
+/// (request-completion bounded-overtake SRPT).
 const MAX_SRPT_OVERTAKES: usize = 4;
-
-/// Aging window after which a waiting prefill overrides SRPT.
-const PREFILL_AGING_WINDOW: Duration = Duration::from_millis(750);
 
 /// Active decode lanes with at most this many remaining generated tokens are
 /// protected from contending prefill chunks for a bounded number of rounds.
@@ -429,13 +428,15 @@ fn hash_token_page(namespace_hash: u64, tokens: &[u32]) -> u64 {
 fn qwen4_layout_tag(
     cfg: &Qwen4Config,
     kv_format: metal::kv_pool::KvFormat,
+    indexer_format: QsaIndexerFormat,
     cached_state_format: CachedStateFormat,
     drafter_tag: &str,
     page_size: usize,
 ) -> String {
     format!(
-        "kv={}/state={}/draft={}/ckpt=q4pc1/layers={}/hidden={}/qsa_kvh={}/hd={}/comp={}/page={}",
+        "kv={}/idx={}/state={}/draft={}/ckpt=q4pc1/layers={}/hidden={}/qsa_kvh={}/hd={}/comp={}/page={}",
         kv_format,
+        indexer_format,
         cached_state_format.layout_token(),
         drafter_tag,
         cfg.text.num_hidden_layers,
@@ -501,6 +502,49 @@ impl Qwen4CachedCheckpoint {
             int8_gdn,
             drafter,
         }
+    }
+
+    fn from_gpu_i8_parts(
+        snap: Qwen4ChunkedSnapshot,
+        gdn_i8: Vec<GdnInt8SnapshotEntry>,
+        drafter: Option<DrafterContextSnapshot>,
+    ) -> Self {
+        let entries = gdn_i8
+            .into_iter()
+            .map(|g| StoredGdnEntry {
+                layer_idx: g.layer_idx,
+                conv_state: g.conv_state,
+                recurrent: StoredGdnRecurrent::Int8B32 {
+                    elems: g.recurrent_elems,
+                    encoded: g.recurrent_i8_b32,
+                },
+            })
+            .collect();
+        Self {
+            base: snap,
+            int8_gdn: Some(entries),
+            drafter,
+        }
+    }
+
+    /// Borrow/extract block-32 INT8 GDN entries for direct Metal GPU dequantize
+    /// restore (`Qwen4Session::restore_chunked_i8_gdn`), avoiding single-threaded
+    /// CPU `dequantize_i8_b32_layer`.
+    fn to_gpu_i8_gdn(&self) -> Option<Vec<GdnInt8SnapshotEntry>> {
+        let entries = self.int8_gdn.as_ref()?;
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let StoredGdnRecurrent::Int8B32 { elems, encoded } = &entry.recurrent else {
+                return None;
+            };
+            out.push(GdnInt8SnapshotEntry {
+                layer_idx: entry.layer_idx,
+                conv_state: entry.conv_state.clone(),
+                recurrent_elems: *elems,
+                recurrent_i8_b32: encoded.clone(),
+            });
+        }
+        Some(out)
     }
 
     /// Dequantize INT8 GDN layers (if compressed) without cloning `self.base`.
@@ -1647,6 +1691,58 @@ impl<C> Qwen4PrefixCache<C> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ColdAdoptWaitState {
+    cold_ns: Namespace,
+    min_useful_depth: usize,
+    deadline: Instant,
+    issued_for_current: bool,
+    has_suggested: bool,
+}
+
+enum ColdAdoptStep<C> {
+    Hit((usize, Arc<C>)),
+    Pending(ColdAdoptWaitState),
+    Miss,
+}
+
+/// Match the longest cached prefix in `cache_mtx` without holding the mutex
+/// across cold-tier SSD adopt polling sleeps.
+fn match_longest_unlocked<C: Qwen4CheckpointCodec>(
+    cache_mtx: &Mutex<Qwen4PrefixCache<C>>,
+    prompt_tokens: &[u32],
+) -> (usize, Option<(usize, Arc<C>)>) {
+    let (page_size, hot_hit, wait_opt) = {
+        let mut cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
+        let ps = cache.page_size;
+        let (hit, wait) = cache.match_longest_hot_or_begin_cold(prompt_tokens);
+        (ps, hit, wait)
+    };
+    if hot_hit.is_some() {
+        return (page_size, hot_hit);
+    }
+    let Some(mut wait) = wait_opt else {
+        return (page_size, None);
+    };
+    let query_tokens = &prompt_tokens[..prompt_tokens.len().saturating_sub(1)];
+    loop {
+        let remaining = wait.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(COLD_ADOPT_POLL_INTERVAL.min(remaining));
+        let mut cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
+        match cache.poll_cold_adopt_once(query_tokens, &mut wait) {
+            ColdAdoptStep::Hit(hit) => return (page_size, Some(hit)),
+            ColdAdoptStep::Miss => break,
+            ColdAdoptStep::Pending(next_wait) => wait = next_wait,
+        }
+    }
+    let mut cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
+    let fallback_hot = cache.match_longest_hot_only(prompt_tokens);
+    (page_size, fallback_hot)
+}
+
 impl<C> Drop for Qwen4PrefixCache<C> {
     fn drop(&mut self) {
         self.shutdown_cold();
@@ -1921,6 +2017,7 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
         Some((matched_depth, ckpt_arc))
     }
 
+    #[cfg(test)]
     fn adopt_from_cold(
         &mut self,
         query_tokens: &[u32],
@@ -2057,6 +2154,7 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
     }
 
     /// Match the longest valid cached prefix strictly shorter than `prompt_tokens.len()`.
+    #[cfg(test)]
     fn match_longest(&mut self, prompt_tokens: &[u32]) -> Option<(usize, Arc<C>)> {
         self.poll_cold(cold_unix_ms());
         if prompt_tokens.len() < 2 {
@@ -2105,6 +2203,247 @@ impl<C: Qwen4CheckpointCodec> Qwen4PrefixCache<C> {
         }
         self.entries.push_back(hit);
         Some((best_len, ckpt))
+    }
+
+    /// Non-blocking prefix match that returns any hot RAM hit immediately and,
+    /// when a deeper cold-tier SSD record may exist, starts the cold adopt
+    /// request and returns a [`ColdAdoptWaitState`] so the caller can sleep
+    /// *outside* the `prefix_cache` mutex between polls.
+    fn match_longest_hot_or_begin_cold(
+        &mut self,
+        prompt_tokens: &[u32],
+    ) -> (Option<(usize, Arc<C>)>, Option<ColdAdoptWaitState>) {
+        self.poll_cold(cold_unix_ms());
+        if prompt_tokens.len() < 2 {
+            return (None, None);
+        }
+        let now = Instant::now();
+        self.purge_expired(now);
+        let max_reusable = prompt_tokens.len() - 1;
+        let ns = self.namespace_hash;
+
+        let mut best_idx: Option<usize> = None;
+        let mut best_len = 0usize;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let depth = entry.tokens.len();
+            if entry.namespace_hash == ns
+                && depth > best_len
+                && depth <= max_reusable
+                && prompt_tokens[..depth] == entry.tokens[..]
+            {
+                best_len = depth;
+                best_idx = Some(idx);
+            }
+        }
+
+        if let Some(min_cold_tokens) = self
+            .cold
+            .as_ref()
+            .map(|state| state.tier.config().min_tokens())
+        {
+            let max_cold_depth = (max_reusable / self.page_size) * self.page_size;
+            if max_cold_depth >= min_cold_tokens && best_len < max_cold_depth {
+                match self.begin_cold_adopt_nonblocking(
+                    &prompt_tokens[..max_reusable],
+                    best_len,
+                    now,
+                ) {
+                    ColdAdoptStep::Hit(hit) => return (Some(hit), None),
+                    ColdAdoptStep::Pending(wait) => return (None, Some(wait)),
+                    ColdAdoptStep::Miss => {}
+                }
+            }
+        }
+
+        let hot_hit = best_idx.and_then(|idx| {
+            let mut hit = self.entries.remove(idx)?;
+            hit.last_used_at = now;
+            let ckpt = Arc::clone(&hit.checkpoint);
+            if let Some(store) = self.cold.as_ref().and_then(|s| s.chunk_store.as_ref()) {
+                store.touch_chunks(ckpt.shared_chunks().into_iter().map(|(id, _)| id));
+            }
+            self.entries.push_back(hit);
+            Some((best_len, ckpt))
+        });
+        (hot_hit, None)
+    }
+
+    fn match_longest_hot_only(&mut self, prompt_tokens: &[u32]) -> Option<(usize, Arc<C>)> {
+        if prompt_tokens.len() < 2 {
+            return None;
+        }
+        let now = Instant::now();
+        self.purge_expired(now);
+        let max_reusable = prompt_tokens.len() - 1;
+        let ns = self.namespace_hash;
+        let mut best_idx: Option<usize> = None;
+        let mut best_len = 0usize;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let depth = entry.tokens.len();
+            if entry.namespace_hash == ns
+                && depth > best_len
+                && depth <= max_reusable
+                && prompt_tokens[..depth] == entry.tokens[..]
+            {
+                best_len = depth;
+                best_idx = Some(idx);
+            }
+        }
+        let idx = best_idx?;
+        let mut hit = self.entries.remove(idx)?;
+        hit.last_used_at = now;
+        let ckpt = Arc::clone(&hit.checkpoint);
+        if let Some(store) = self.cold.as_ref().and_then(|s| s.chunk_store.as_ref()) {
+            store.touch_chunks(ckpt.shared_chunks().into_iter().map(|(id, _)| id));
+        }
+        self.entries.push_back(hit);
+        Some((best_len, ckpt))
+    }
+
+    fn begin_cold_adopt_nonblocking(
+        &mut self,
+        query_tokens: &[u32],
+        min_useful_depth: usize,
+        now: Instant,
+    ) -> ColdAdoptStep<C> {
+        let cold_ns = cold_record_namespace(
+            &self.namespace,
+            query_tokens,
+            cache::cold::MIN_RESTORE_TOKENS,
+        );
+        let query_len = (query_tokens.len() / self.page_size) * self.page_size;
+        let Some((suggested, has_ready, has_outstanding)) = self.cold.as_ref().map(|state| {
+            (
+                state
+                    .tier
+                    .suggested_adopt_timeout_deeper(&cold_ns, min_useful_depth, query_len),
+                state.ready_restore.is_some(),
+                state.outstanding_adopt.is_some(),
+            )
+        }) else {
+            return ColdAdoptStep::Miss;
+        };
+        if suggested.is_none() && !has_ready && !has_outstanding {
+            return ColdAdoptStep::Miss;
+        }
+        if let Some(ready) = self
+            .cold
+            .as_mut()
+            .and_then(|state| state.ready_restore.take())
+        {
+            if let Some(hit) =
+                self.decode_and_promote_cold(ready, &cold_ns, query_tokens, min_useful_depth, now)
+            {
+                return ColdAdoptStep::Hit(hit);
+            }
+        }
+        if suggested.is_none()
+            && self
+                .cold
+                .as_ref()
+                .is_none_or(|state| state.outstanding_adopt.is_none())
+        {
+            return ColdAdoptStep::Miss;
+        }
+        let timeout = suggested.unwrap_or(cache::cold::MIN_ADOPT_TIMEOUT);
+        let deadline = Instant::now() + timeout;
+        let mut issued_for_current = self
+            .cold
+            .as_ref()
+            .and_then(|s| s.outstanding_adopt.as_ref())
+            .is_some_and(|pending| pending.tokens == query_tokens);
+        if self
+            .cold
+            .as_ref()
+            .is_some_and(|s| s.outstanding_adopt.is_none())
+        {
+            if suggested.is_none() || !self.enqueue_cold_adopt_query(&cold_ns, query_tokens) {
+                return ColdAdoptStep::Miss;
+            }
+            issued_for_current = true;
+        }
+        let mut wait = ColdAdoptWaitState {
+            cold_ns,
+            min_useful_depth,
+            deadline,
+            issued_for_current,
+            has_suggested: suggested.is_some(),
+        };
+        match self.poll_cold_adopt_once(query_tokens, &mut wait) {
+            ColdAdoptStep::Hit(hit) => ColdAdoptStep::Hit(hit),
+            ColdAdoptStep::Miss => ColdAdoptStep::Miss,
+            ColdAdoptStep::Pending(_) => ColdAdoptStep::Pending(wait),
+        }
+    }
+
+    fn enqueue_cold_adopt_query(&mut self, cold_ns: &Namespace, query_tokens: &[u32]) -> bool {
+        let now_ms = cold_unix_ms();
+        let Some(state) = self.cold.as_mut() else {
+            return false;
+        };
+        if state.outstanding_adopt.is_some() {
+            return true;
+        }
+        match state.tier.adopt(cold_ns, query_tokens, now_ms) {
+            Ok(request_id) => {
+                state.outstanding_adopt = Some(OutstandingColdAdopt {
+                    request_id,
+                    tokens: query_tokens.to_vec(),
+                });
+                true
+            }
+            Err(err) => {
+                if !cold_refusal_is_ordinary(&err) {
+                    metal::log_warn!(
+                        metal::log::LogDomain::Cache,
+                        model = qwen4::MODEL_TYPE,
+                        "cold tier refused adoption: {err}"
+                    );
+                }
+                false
+            }
+        }
+    }
+
+    fn poll_cold_adopt_once(
+        &mut self,
+        query_tokens: &[u32],
+        wait: &mut ColdAdoptWaitState,
+    ) -> ColdAdoptStep<C> {
+        let now = Instant::now();
+        self.poll_cold(cold_unix_ms());
+        if let Some(ready) = self
+            .cold
+            .as_mut()
+            .and_then(|state| state.ready_restore.take())
+        {
+            if let Some(hit) = self.decode_and_promote_cold(
+                ready,
+                &wait.cold_ns,
+                query_tokens,
+                wait.min_useful_depth,
+                now,
+            ) {
+                return ColdAdoptStep::Hit(hit);
+            }
+            if wait.issued_for_current || !wait.has_suggested {
+                return ColdAdoptStep::Miss;
+            }
+            if Instant::now() >= wait.deadline
+                || !self.enqueue_cold_adopt_query(&wait.cold_ns, query_tokens)
+            {
+                return ColdAdoptStep::Miss;
+            }
+            wait.issued_for_current = true;
+        }
+        let still_waiting = self
+            .cold
+            .as_ref()
+            .is_some_and(|state| state.outstanding_adopt.is_some());
+        if !still_waiting || Instant::now() >= wait.deadline {
+            return ColdAdoptStep::Miss;
+        }
+        ColdAdoptStep::Pending(wait.clone())
     }
 
     /// Read-only longest-prefix probe for LPM burst grouping.
@@ -4147,7 +4486,8 @@ impl Qwen4Speculator {
 
     /// Plan fixed pre-draft verification widths (`W_i = 1 + k_i`, `2..=16`) for a
     /// `1-sync` round using `VerifyBudget` (`VerifyCostRegime::moe_256_top8_tensor`)
-    /// across both greedy and stochastic lanes.
+    /// with active per-lane KV lengths (`lane_kv_tokens`) across greedy and
+    /// stochastic lanes.
     #[allow(clippy::too_many_arguments)]
     fn plan_1sync_widths(
         &mut self,
@@ -4156,6 +4496,7 @@ impl Qwen4Speculator {
         neural_survivals: &[[f32; 15]],
         is_stochastic: &[bool],
         remaining_tokens: &[Option<usize>],
+        lane_kv_tokens: &[usize],
         suffix_matches: &[Option<spec::lookup::SuffixMatch>],
         lane_lookup_acceptances: &[&LookupAcceptance],
     ) -> Option<(Vec<usize>, Vec<bool>, Vec<bool>)> {
@@ -4267,9 +4608,11 @@ impl Qwen4Speculator {
             })
             .collect();
         let plan = if lane_count <= 4 {
-            self.verify_budget_pair.allocate(&inputs)
+            self.verify_budget_pair
+                .allocate_with_contexts(&inputs, lane_count, lane_kv_tokens)
         } else {
-            self.verify_budget_wide.allocate(&inputs)
+            self.verify_budget_wide
+                .allocate_with_contexts(&inputs, lane_count, lane_kv_tokens)
         };
 
         let wide_lane_count = can_wides.iter().filter(|&&w| w).count();
@@ -6034,15 +6377,25 @@ struct PrefillingQwen4Job {
     cursor: usize,
     cached_tokens: usize,
     cache_creation_tokens: usize,
+    pending_cache_creation_tokens: Option<Arc<AtomicUsize>>,
     checkpoint_depths: Vec<usize>,
     checkpoint_idx: usize,
     max_tokens: Option<usize>,
     ignore_eos: bool,
     thinking_budget: Option<ThinkingBudgetState>,
     multimodal: Option<RenderedQwen4Multimodal>,
-    enqueued_at: Instant,
-    last_progress_at: Instant,
+    enqueue_seq: u64,
     overtaken_count: usize,
+}
+
+impl PrefillingQwen4Job {
+    fn effective_cache_creation_tokens(&self) -> usize {
+        let pending = self
+            .pending_cache_creation_tokens
+            .as_ref()
+            .map_or(0, |slot| slot.load(Ordering::Acquire));
+        self.cache_creation_tokens.max(pending)
+    }
 }
 
 struct ActiveQwen4Lane {
@@ -6061,6 +6414,7 @@ struct ActiveQwen4Lane {
     prompt_tokens_len: usize,
     cached_tokens: usize,
     cache_creation_tokens: usize,
+    pending_cache_creation_tokens: Option<Arc<AtomicUsize>>,
     pending_token: u32,
     generated_tokens: usize,
     max_tokens: Option<usize>,
@@ -6079,6 +6433,303 @@ impl ActiveQwen4Lane {
         self.max_tokens
             .map(|limit| limit.saturating_sub(self.generated_tokens))
     }
+
+    fn effective_cache_creation_tokens(&self) -> usize {
+        let pending = self
+            .pending_cache_creation_tokens
+            .as_ref()
+            .map_or(0, |slot| slot.load(Ordering::Acquire));
+        self.cache_creation_tokens.max(pending)
+    }
+}
+
+enum PrefillStepOutcome {
+    StillPrefilling(Box<PrefillingQwen4Job>),
+    ReadyToDecode(Box<ActiveQwen4Lane>),
+    CompletedImmediately,
+    Aborted,
+}
+
+type RenderedPromptHandoffCache = Arc<Mutex<VecDeque<([u64; 3], RenderedQwen4Prompt)>>>;
+
+struct PendingCkptPersistJob {
+    prefix_tokens: Vec<u32>,
+    snap: Qwen4ChunkedSnapshot,
+    gdn_i8: Option<Vec<GdnInt8SnapshotEntry>>,
+    cached_state_format: CachedStateFormat,
+    drafter_snap: Option<DrafterContextSnapshot>,
+    cached_tokens: usize,
+    cache_creation_slot: Option<Arc<AtomicUsize>>,
+}
+
+struct Qwen4CkptPersistWorker {
+    tx: Option<Sender<PendingCkptPersistJob>>,
+    in_flight: Arc<(Mutex<usize>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Qwen4CkptPersistWorker {
+    fn spawn(prefix_cache: Arc<Mutex<Qwen4PrefixCache<Qwen4CachedCheckpoint>>>) -> Self {
+        let (tx, rx) = mpsc::channel::<PendingCkptPersistJob>();
+        let in_flight = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let worker_in_flight = Arc::clone(&in_flight);
+        let handle = std::thread::Builder::new()
+            .name("genie-q4-ckpt-persist".to_string())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let depth = job.prefix_tokens.len();
+                    let ckpt = match job.gdn_i8 {
+                        Some(gdn_i8) => Qwen4CachedCheckpoint::from_gpu_i8_parts(
+                            job.snap,
+                            gdn_i8,
+                            job.drafter_snap,
+                        ),
+                        None => Qwen4CachedCheckpoint::from_parts(
+                            job.snap,
+                            job.cached_state_format,
+                            job.drafter_snap,
+                        ),
+                    };
+                    let inserted = {
+                        let mut cache = prefix_cache.lock().unwrap_or_else(|p| p.into_inner());
+                        cache.insert(job.prefix_tokens, Arc::new(ckpt))
+                    };
+                    if inserted {
+                        if let Some(slot) = job.cache_creation_slot {
+                            slot.fetch_max(
+                                depth.saturating_sub(job.cached_tokens),
+                                Ordering::Release,
+                            );
+                        }
+                    }
+                    let (lock, cvar) = &*worker_in_flight;
+                    let mut cnt = lock.lock().unwrap_or_else(|p| p.into_inner());
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        cvar.notify_all();
+                    }
+                }
+            })
+            .ok();
+        Self {
+            tx: handle.as_ref().map(|_| tx),
+            in_flight,
+            handle,
+        }
+    }
+
+    fn in_flight_gate(&self) -> Arc<(Mutex<usize>, Condvar)> {
+        Arc::clone(&self.in_flight)
+    }
+
+    fn submit(&self, job: PendingCkptPersistJob) -> Result<(), Box<PendingCkptPersistJob>> {
+        let Some(tx) = &self.tx else {
+            return Err(Box::new(job));
+        };
+        {
+            let (lock, _) = &*self.in_flight;
+            let mut cnt = lock.lock().unwrap_or_else(|p| p.into_inner());
+            *cnt += 1;
+        }
+        if let Err(err) = tx.send(job) {
+            let (lock, cvar) = &*self.in_flight;
+            let mut cnt = lock.lock().unwrap_or_else(|p| p.into_inner());
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                cvar.notify_all();
+            }
+            return Err(Box::new(err.0));
+        }
+        Ok(())
+    }
+
+    fn wait_idle(&self) {
+        wait_ckpt_in_flight_idle(&self.in_flight);
+    }
+}
+
+impl Drop for Qwen4CkptPersistWorker {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn wait_ckpt_in_flight_idle(gate: &(Mutex<usize>, Condvar)) {
+    let (lock, cvar) = gate;
+    let mut cnt = lock.lock().unwrap_or_else(|p| p.into_inner());
+    while *cnt > 0 {
+        cnt = cvar.wait(cnt).unwrap_or_else(|p| p.into_inner());
+    }
+}
+
+struct AsyncAdmitInput {
+    job: Job,
+    enqueue_seq: u64,
+}
+
+struct PreparedQwen4Admission {
+    job: Job,
+    enqueue_seq: u64,
+    rendered: RenderedQwen4Prompt,
+    page_size: usize,
+    maybe_hit: Option<(usize, Arc<Qwen4CachedCheckpoint>)>,
+    render_ms: f64,
+    match_ms: f64,
+}
+
+enum AsyncAdmitOutput {
+    Ready(Box<PreparedQwen4Admission>),
+    FinishedOrFailed(Box<Job>),
+}
+
+enum AsyncAdmitEnqueueOutcome {
+    Queued,
+    AttachedSync(Box<PrefillingQwen4Job>),
+    Dropped,
+}
+
+struct Qwen4AdmissionWorker {
+    req_tx: Option<Sender<AsyncAdmitInput>>,
+    ready_rx: Receiver<AsyncAdmitOutput>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Qwen4AdmissionWorker {
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(
+        tokenizer: Arc<Qwen4Tokenizer>,
+        template: Arc<Qwen4ChatTemplate>,
+        config: Arc<Qwen4Config>,
+        context: usize,
+        rendered_prompt_cache: RenderedPromptHandoffCache,
+        rendered_token_cache: Arc<Mutex<Qwen4RenderedPromptTokenCache>>,
+        prefix_cache: Option<Arc<Mutex<Qwen4PrefixCache<Qwen4CachedCheckpoint>>>>,
+        ckpt_in_flight: Option<Arc<(Mutex<usize>, Condvar)>>,
+    ) -> Self {
+        let (req_tx, req_rx) = mpsc::channel::<AsyncAdmitInput>();
+        let (ready_tx, ready_rx) = mpsc::channel::<AsyncAdmitOutput>();
+        let handle = std::thread::Builder::new()
+            .name("genie-q4-admit".to_string())
+            .spawn(move || {
+                while let Ok(input) = req_rx.recv() {
+                    let job = input.job;
+                    if job.is_cancelled() {
+                        job.finish(Outcome::new(FinishReason::Cancelled, 0, 0, None));
+                        let _ = ready_tx.send(AsyncAdmitOutput::FinishedOrFailed(Box::new(job)));
+                        continue;
+                    }
+                    let render_t0 = Instant::now();
+                    let cached_rendered = text_prompt_fingerprint(&job.request).and_then(|fp| {
+                        let mut guard = rendered_prompt_cache
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        let pos = guard.iter().position(|(k, _)| *k == fp)?;
+                        guard.remove(pos).map(|(_, rendered)| rendered)
+                    });
+                    let rendered = match cached_rendered {
+                        Some(rendered) => rendered,
+                        None => match render_qwen4_prompt(
+                            &tokenizer,
+                            &template,
+                            None,
+                            &config,
+                            &job.request,
+                            Some(&rendered_token_cache),
+                        ) {
+                            Ok(rendered) => rendered,
+                            Err(err) => {
+                                job.fail(err);
+                                let _ = ready_tx
+                                    .send(AsyncAdmitOutput::FinishedOrFailed(Box::new(job)));
+                                continue;
+                            }
+                        },
+                    };
+                    let render_ms = render_t0.elapsed().as_secs_f64() * 1_000.0;
+                    let prompt_len = rendered.tokens.len();
+                    if prompt_len == 0 {
+                        job.fail(invalid("rendered prompt produced zero tokens"));
+                        let _ = ready_tx.send(AsyncAdmitOutput::FinishedOrFailed(Box::new(job)));
+                        continue;
+                    }
+                    if prompt_len > context {
+                        job.fail(GenerationError::PromptTooLong {
+                            prompt_tokens: prompt_len,
+                            context,
+                        });
+                        let _ = ready_tx.send(AsyncAdmitOutput::FinishedOrFailed(Box::new(job)));
+                        continue;
+                    }
+                    if job.request.max_tokens == Some(0) {
+                        job.finish(Outcome::new(FinishReason::MaxTokens, prompt_len, 0, None));
+                        let _ = ready_tx.send(AsyncAdmitOutput::FinishedOrFailed(Box::new(job)));
+                        continue;
+                    }
+
+                    let match_t0 = Instant::now();
+                    let (page_size, maybe_hit) = if rendered.multimodal.is_none() {
+                        if let Some(gate) = &ckpt_in_flight {
+                            wait_ckpt_in_flight_idle(gate);
+                        }
+                        if let Some(cache_mtx) = &prefix_cache {
+                            match_longest_unlocked(cache_mtx, &rendered.tokens)
+                        } else {
+                            (0, None)
+                        }
+                    } else {
+                        (0, None)
+                    };
+                    let match_ms = match_t0.elapsed().as_secs_f64() * 1_000.0;
+                    if ready_tx
+                        .send(AsyncAdmitOutput::Ready(Box::new(PreparedQwen4Admission {
+                            job,
+                            enqueue_seq: input.enqueue_seq,
+                            rendered,
+                            page_size,
+                            maybe_hit,
+                            render_ms,
+                            match_ms,
+                        })))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .ok();
+        Self {
+            req_tx: handle.as_ref().map(|_| req_tx),
+            ready_rx,
+            handle,
+        }
+    }
+
+    fn submit(&self, input: AsyncAdmitInput) -> Result<(), Box<AsyncAdmitInput>> {
+        let Some(tx) = &self.req_tx else {
+            return Err(Box::new(input));
+        };
+        tx.send(input).map_err(|err| Box::new(err.0))
+    }
+
+    fn try_recv(&self) -> Result<AsyncAdmitOutput, TryRecvError> {
+        self.ready_rx.try_recv()
+    }
+
+    fn recv(&self) -> Option<AsyncAdmitOutput> {
+        self.ready_rx.recv().ok()
+    }
+}
+
+impl Drop for Qwen4AdmissionWorker {
+    fn drop(&mut self) {
+        self.req_tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6086,8 +6737,12 @@ impl ActiveQwen4Lane {
 // ---------------------------------------------------------------------------
 
 pub(crate) struct Qwen4Resident {
-    tokenizer: Qwen4Tokenizer,
-    template: Qwen4ChatTemplate,
+    // Background workers are declared before `prefix_cache` so Rust drops and
+    // joins them cleanly before `Qwen4PrefixCache` shuts down its cold tier.
+    admit_worker: Qwen4AdmissionWorker,
+    ckpt_worker: Option<Qwen4CkptPersistWorker>,
+    tokenizer: Arc<Qwen4Tokenizer>,
+    template: Arc<Qwen4ChatTemplate>,
     model: Qwen4Model,
     free_sessions: Vec<Qwen4Session>,
     free_spec_lanes: Vec<Qwen4SpecLane>,
@@ -6095,13 +6750,14 @@ pub(crate) struct Qwen4Resident {
     speculator: Option<Qwen4Speculator>,
     prefill_state_capture: Option<Qwen4GpuStateCapture>,
     cached_state_format: CachedStateFormat,
-    prefix_cache: Option<Mutex<Qwen4PrefixCache<Qwen4CachedCheckpoint>>>,
+    prefix_cache: Option<Arc<Mutex<Qwen4PrefixCache<Qwen4CachedCheckpoint>>>>,
+    prefix_cache_ns_hash: Option<u64>,
     /// Small handoff cache (`<= 4` text-only prompts) between `prefix_affinity`
     /// and `admit_job` so 100K prompts are BPE-tokenized once instead of twice.
-    rendered_prompt_cache: Mutex<VecDeque<([u64; 3], RenderedQwen4Prompt)>>,
+    rendered_prompt_cache: RenderedPromptHandoffCache,
     /// Incremental rendered-prompt token cache split at `<|im_end|>` boundaries
     /// so multi-turn continuations only tokenize the newly appended turn suffix.
-    rendered_token_cache: Mutex<Qwen4RenderedPromptTokenCache>,
+    rendered_token_cache: Arc<Mutex<Qwen4RenderedPromptTokenCache>>,
     /// Bounded LRU of prompt-only [`LookupIndex`] snapshots (`<= 4`) so multi-turn
     /// continuations incrementally extend only the newly appended delta tokens in
     /// `< 1 ms` and have suffix lookup ready from Round 0.
@@ -6114,6 +6770,7 @@ pub(crate) struct Qwen4Resident {
     prefill_tracker: PrefillLatencyTracker,
     time_debt: TimeDebtController,
     info: EngineInfo,
+    next_prefill_enqueue_seq: u64,
     spec_total_cycles: u64,
     spec_total_emitted: u64,
     disable_async_schedule: bool,
@@ -6334,6 +6991,7 @@ pub(crate) fn load_qwen4_resident(
             let layout_tag = qwen4_layout_tag(
                 &qwen4_cfg,
                 config.kv_format,
+                model.indexer_format(),
                 options.cached_state_format,
                 drafter_tag,
                 pcfg.page_size,
@@ -6378,7 +7036,7 @@ pub(crate) fn load_qwen4_resident(
                     return Err(EngineError::InvalidConfig(msg));
                 }
             };
-            Some(Mutex::new(cache))
+            Some(Arc::new(Mutex::new(cache)))
         }
         None => None,
     };
@@ -6506,17 +7164,59 @@ pub(crate) fn load_qwen4_resident(
             .map_err(|err| EngineError::Device(err.to_string()))?;
     }
 
+    if qwen4_cfg.text.num_hidden_layers >= 16 {
+        let target_scratch_rows = PREFILL_COLD_CHUNK_ROWS.min(config.context).max(1);
+        let est_scratch_bytes = model.estimate_prefill_scratch_bytes(target_scratch_rows);
+        if est_scratch_bytes > 0
+            && (uma_remaining as u64).saturating_sub(est_scratch_bytes) >= 1024 * 1024 * 1024
+        {
+            if let Err(err) = model.preallocate_prefill_scratch(target_scratch_rows) {
+                metal::log_warn!(
+                    metal::log::LogDomain::Engine,
+                    model = qwen4::MODEL_TYPE,
+                    "startup prefill scratch preallocation skipped: {err}"
+                );
+            }
+        }
+    }
+
     let prefill_state_capture = if prefix_cache.is_some() {
+        let use_gpu_gdn_i8 = options.cached_state_format == CachedStateFormat::Int8;
         Some(
             model
-                .allocate_gpu_state_capture()
+                .allocate_gpu_state_capture_with_gdn_i8(use_gpu_gdn_i8)
                 .map_err(|err| EngineError::Device(err.to_string()))?,
         )
     } else {
         None
     };
 
+    let prefix_cache_ns_hash = prefix_cache
+        .as_ref()
+        .map(|mtx| mtx.lock().unwrap_or_else(|p| p.into_inner()).namespace_hash);
+    let ckpt_worker = prefix_cache
+        .as_ref()
+        .map(|cache_arc| Qwen4CkptPersistWorker::spawn(Arc::clone(cache_arc)));
+    let tokenizer = Arc::new(tokenizer);
+    let template = Arc::new(template);
+    let rendered_prompt_cache = Arc::new(Mutex::new(VecDeque::with_capacity(4)));
+    let rendered_token_cache = Arc::new(Mutex::new(Qwen4RenderedPromptTokenCache::new(8)));
+    let admit_worker = Qwen4AdmissionWorker::spawn(
+        Arc::clone(&tokenizer),
+        Arc::clone(&template),
+        Arc::new(qwen4_cfg.clone()),
+        config.context,
+        Arc::clone(&rendered_prompt_cache),
+        Arc::clone(&rendered_token_cache),
+        prefix_cache.as_ref().map(Arc::clone),
+        ckpt_worker
+            .as_ref()
+            .map(Qwen4CkptPersistWorker::in_flight_gate),
+    );
+
     let mut resident = Qwen4Resident {
+        admit_worker,
+        ckpt_worker,
         tokenizer,
         template,
         model,
@@ -6527,8 +7227,9 @@ pub(crate) fn load_qwen4_resident(
         prefill_state_capture,
         cached_state_format: options.cached_state_format,
         prefix_cache,
-        rendered_prompt_cache: Mutex::new(VecDeque::with_capacity(4)),
-        rendered_token_cache: Mutex::new(Qwen4RenderedPromptTokenCache::new(8)),
+        prefix_cache_ns_hash,
+        rendered_prompt_cache,
+        rendered_token_cache,
         prompt_lookup_cache: VecDeque::with_capacity(MAX_CACHED_PROMPT_LOOKUP_INDICES),
         memory_guard: MemoryGuard::new(pressure),
         eos,
@@ -6539,6 +7240,7 @@ pub(crate) fn load_qwen4_resident(
             .with_min_contended_rows(QWEN4_MIN_CONTENDED_CHUNK_ROWS.max(MIN_CONTENDED_CHUNK_ROWS)),
         time_debt: TimeDebtController::new(DEFAULT_DECODE_SHARE),
         info,
+        next_prefill_enqueue_seq: 0,
         spec_total_cycles: 0,
         spec_total_emitted: 0,
         disable_async_schedule: options.disable_async_schedule,
@@ -6655,15 +7357,50 @@ fn resolve_1sync_stochastic_linear_chain(
 }
 
 impl Qwen4Resident {
-    /// Pre-warm single-lane and multi-lane speculative Metal compute PSOs once at
-    /// engine open using pooled sessions, then reset all state cleanly before serving.
+    /// Pre-warm prefill (`M > 16`), sparse-QSA (`active_blocks > block_topk`),
+    /// GPU state-capture/restore, and single-/multi-lane speculative Metal PSOs
+    /// once at engine open, then measure real hardware `c=1` and `c=2` step
+    /// costs at tile boundaries to seed [`VerifyBudget`].
     fn warmup_speculative_pipelines(&mut self) {
-        if self.speculator.is_none() || self.info.context < 32 || self.info.vocab_size < 4 {
+        if self.info.context < 32 || self.info.vocab_size < 4 {
             return;
         }
+        let warmup_t0 = Instant::now();
         let Ok(mut sess0) = self.checkout_session() else {
             return;
         };
+
+        // Step A: Warm M > 16 BF16 prefill, sparse-QSA (`active_blocks > block_topk`),
+        // and GPU state-capture / INT8 state-codec restore PSOs with minimal geometry.
+        self.model.set_external_capture_enabled(false);
+        if self.info.context >= 64 {
+            let dummy32 = [1u32; 32];
+            let sparse_seed_kv = self
+                .model
+                .text_config()
+                .indexer_budget
+                .min(self.info.context.saturating_sub(dummy32.len()));
+            let _ = sess0.seed_warmup_kv_len(sparse_seed_kv);
+            let state_capture = self.prefill_state_capture.as_ref();
+            let _ = self.model.forward_prefill_with_graph(
+                &mut sess0,
+                &dummy32,
+                None,
+                None,
+                false,
+                state_capture,
+                |_| Ok(()),
+            );
+            if let Some(cap) = self.prefill_state_capture.as_ref() {
+                let _ = self.model.warmup_state_codec_dequantize(cap, &mut sess0);
+            }
+            sess0.reset();
+        }
+
+        if self.speculator.is_none() {
+            self.recycle_session(sess0);
+            return;
+        }
         let Ok(Some(mut sl0)) = self.checkout_spec_lane() else {
             self.recycle_session(sess0);
             return;
@@ -6682,6 +7419,7 @@ impl Qwen4Resident {
 
         let dummy8 = [1u32; 8];
         let dummy6 = [1u32; 6];
+        let dummy16 = [1u32; 16];
         if let Some(spec) = &mut self.speculator {
             let _ = spec.ensure_capture_rows(&mut self.model, 16);
         }
@@ -6710,6 +7448,36 @@ impl Qwen4Resident {
         sess0.reset();
         sl0.reset();
 
+        // Measure real hardware c=1 verify step latencies at tile boundaries `r in {2, 8, 16}`.
+        let mut c1_samples: Vec<(usize, f64)> = Vec::with_capacity(3);
+        for &rows in &[2usize, 8, 16] {
+            sess0.reset();
+            if self
+                .model
+                .forward_prefill_last(&mut sess0, &dummy8, None, None)
+                .is_ok()
+            {
+                let mut in1 = [Qwen4SpecLaneInput {
+                    session: &mut sess0,
+                    token_ids: &dummy16[..rows],
+                    positions: None,
+                    tree: None,
+                }];
+                let t0 = Instant::now();
+                if self
+                    .model
+                    .forward_speculative_lanes_with(&mut in1, |enc, logits_buf| {
+                        samp0.encode_draw_rows(enc, logits_buf, 0, rows, 0)
+                    })
+                    .is_ok()
+                {
+                    c1_samples.push((rows, t0.elapsed().as_secs_f64() * 1_000.0));
+                }
+            }
+        }
+        sess0.reset();
+
+        let mut c2_samples: Vec<(usize, f64)> = Vec::with_capacity(3);
         if !self.free_sessions.is_empty()
             && !self.free_spec_lanes.is_empty()
             && !self.free_gpu_samplers.is_empty()
@@ -6791,6 +7559,54 @@ impl Qwen4Resident {
                         },
                     );
                 }
+
+                // Measure real hardware c=2 verify step latencies at tile boundaries
+                // `r in {4, 8, 16}` (`2+2`, `4+4`, `8+8`) after PSOs are warm.
+                for &per_lane in &[2usize, 4, 8] {
+                    sess0.reset();
+                    sess1.reset();
+                    let mut in2_pf = [
+                        Qwen4SpecLaneInput {
+                            session: &mut sess0,
+                            token_ids: &dummy8,
+                            positions: None,
+                            tree: None,
+                        },
+                        Qwen4SpecLaneInput {
+                            session: &mut sess1,
+                            token_ids: &dummy8,
+                            positions: None,
+                            tree: None,
+                        },
+                    ];
+                    if self.model.forward_prefill_lanes_last(&mut in2_pf).is_ok() {
+                        let mut in2_vf = [
+                            Qwen4SpecLaneInput {
+                                session: &mut sess0,
+                                token_ids: &dummy8[..per_lane],
+                                positions: None,
+                                tree: None,
+                            },
+                            Qwen4SpecLaneInput {
+                                session: &mut sess1,
+                                token_ids: &dummy8[..per_lane],
+                                positions: None,
+                                tree: None,
+                            },
+                        ];
+                        let t0 = Instant::now();
+                        if self
+                            .model
+                            .forward_speculative_lanes_with(&mut in2_vf, |enc, logits_buf| {
+                                samp0.encode_draw_rows(enc, logits_buf, 0, per_lane, 0)?;
+                                samp1.encode_draw_rows(enc, logits_buf, per_lane, per_lane, 0)
+                            })
+                            .is_ok()
+                        {
+                            c2_samples.push((per_lane * 2, t0.elapsed().as_secs_f64() * 1_000.0));
+                        }
+                    }
+                }
                 self.recycle_gpu_sampler(samp1);
                 self.recycle_spec_lane(Some(sl1));
                 self.recycle_session(sess1);
@@ -6800,7 +7616,25 @@ impl Qwen4Resident {
         self.model.set_external_capture_enabled(false);
         if let Some(spec) = &mut self.speculator {
             spec.calibration_tracker = CalibrationTracker::new();
+            if !c1_samples.is_empty() {
+                spec.verify_budget_pair
+                    .seed_hardware_step_costs(1, &c1_samples);
+                spec.verify_budget_wide
+                    .seed_hardware_step_costs(1, &c1_samples);
+            }
+            if !c2_samples.is_empty() {
+                spec.verify_budget_pair
+                    .seed_hardware_step_costs(2, &c2_samples);
+                spec.verify_budget_wide
+                    .seed_hardware_step_costs(2, &c2_samples);
+            }
         }
+        metal::log_debug!(
+            metal::log::LogDomain::Engine,
+            model = qwen4::MODEL_TYPE,
+            "startup warmup complete in {:.1}ms (c1={c1_samples:?}, c2={c2_samples:?})",
+            warmup_t0.elapsed().as_secs_f64() * 1_000.0
+        );
         self.recycle_gpu_sampler(samp0);
         self.recycle_spec_lane(Some(sl0));
         self.recycle_session(sess0);
@@ -6942,17 +7776,66 @@ impl Qwen4Resident {
         spec.flush_pending_lanes(&self.model, &mut refs)
     }
 
-    fn admit_job(&mut self, job: Job) -> Option<PrefillingQwen4Job> {
+    /// Flush active decode lanes' uncommitted drafter capture rows before a
+    /// contended prefill chunk that will overwrite the shared `external_capture`
+    /// buffer. Unlike `flush_active_spec_commits`, this skips flushing private
+    /// session deferred GDN/PLE state unless a lane holds a non-contiguous tree
+    /// compaction touching `external_capture`, eliminating synchronous GPU CB
+    /// stalls before every contended prefill chunk.
+    fn flush_active_spec_commits_for_prefill(
+        &mut self,
+        active_lanes: &mut [ActiveQwen4Lane],
+    ) -> Result<(), GenerationError> {
+        let Some(spec) = &mut self.speculator else {
+            return Ok(());
+        };
+        let has_any = active_lanes.iter().any(|l| {
+            l.spec_lane
+                .as_ref()
+                .is_some_and(|sl| sl.pending_commit.is_some())
+        });
+        if !has_any {
+            return Ok(());
+        }
+        let mut dirty_capture_sessions: Vec<&mut Qwen4Session> = active_lanes
+            .iter_mut()
+            .filter(|l| {
+                l.spec_lane
+                    .as_ref()
+                    .is_some_and(|sl| sl.pending_commit.is_some())
+                    && l.session.has_pending_capture_compaction()
+            })
+            .map(|l| &mut l.session)
+            .collect();
+        if !dirty_capture_sessions.is_empty() {
+            self.model
+                .flush_speculative_sessions(&mut dirty_capture_sessions)
+                .map_err(map_qwen4_error)?;
+        }
+        let mut refs: Vec<&mut Qwen4SpecLane> = active_lanes
+            .iter_mut()
+            .filter_map(|l| l.spec_lane.as_mut())
+            .filter(|sl| sl.pending_commit.is_some())
+            .collect();
+        spec.flush_pending_lanes(&self.model, &mut refs)
+    }
+
+    fn alloc_prefill_enqueue_seq(&mut self) -> u64 {
+        let seq = self.next_prefill_enqueue_seq;
+        self.next_prefill_enqueue_seq = self.next_prefill_enqueue_seq.wrapping_add(1);
+        seq
+    }
+
+    fn validate_incoming_job(&self, job: &Job) -> bool {
         job.mark_started();
         if let Err(err) = validate_qwen4_request(&job.request) {
             job.fail(err);
-            return None;
+            return false;
         }
         if job.is_cancelled() {
             job.finish(Outcome::new(FinishReason::Cancelled, 0, 0, None));
-            return None;
+            return false;
         }
-
         let vocab_size = self.info.vocab_size;
         if let Err(err) = job
             .request
@@ -6960,10 +7843,43 @@ impl Qwen4Resident {
             .validate_banned("GenerationRequest.sampling", vocab_size)
         {
             job.fail(err);
+            return false;
+        }
+        true
+    }
+
+    fn enqueue_async_admission(&mut self, job: Job) -> AsyncAdmitEnqueueOutcome {
+        if !self.validate_incoming_job(&job) {
+            return AsyncAdmitEnqueueOutcome::Dropped;
+        }
+        let enqueue_seq = self.alloc_prefill_enqueue_seq();
+        match self
+            .admit_worker
+            .submit(AsyncAdmitInput { job, enqueue_seq })
+        {
+            Ok(()) => AsyncAdmitEnqueueOutcome::Queued,
+            Err(returned) => {
+                match self.admit_validated_job_sync(returned.job, returned.enqueue_seq) {
+                    Some(pre) => AsyncAdmitEnqueueOutcome::AttachedSync(Box::new(pre)),
+                    None => AsyncAdmitEnqueueOutcome::Dropped,
+                }
+            }
+        }
+    }
+
+    fn admit_job(&mut self, job: Job) -> Option<PrefillingQwen4Job> {
+        if !self.validate_incoming_job(&job) {
             return None;
         }
+        let enqueue_seq = self.alloc_prefill_enqueue_seq();
+        self.admit_validated_job_sync(job, enqueue_seq)
+    }
 
-        let trace = std::env::var("GENIE_TRACE_PROBE").is_ok();
+    fn admit_validated_job_sync(
+        &mut self,
+        job: Job,
+        enqueue_seq: u64,
+    ) -> Option<PrefillingQwen4Job> {
         let admit_t0 = Instant::now();
         let cached_rendered = text_prompt_fingerprint(&job.request).and_then(|fp| {
             let mut guard = self
@@ -7005,22 +7921,19 @@ impl Qwen4Resident {
             return None;
         }
 
-        let max_tokens = job.request.max_tokens.map(|v| v as usize);
-        if max_tokens == Some(0) {
+        if job.request.max_tokens == Some(0) {
             job.finish(Outcome::new(FinishReason::MaxTokens, prompt_len, 0, None));
             return None;
         }
 
         let is_multimodal = rendered.multimodal.is_some();
-        let mut cached_tokens = 0usize;
-        let mut base_full_chunks: Vec<([u64; 2], Arc<QsaKvChunk>)> = Vec::new();
         let match_t0 = Instant::now();
         let (page_size, maybe_hit) = if !is_multimodal {
+            if let Some(worker) = &self.ckpt_worker {
+                worker.wait_idle();
+            }
             if let Some(cache_mtx) = &self.prefix_cache {
-                let mut cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
-                let ps = cache.page_size;
-                let hit = cache.match_longest(&rendered.tokens);
-                (ps, hit)
+                match_longest_unlocked(cache_mtx, &rendered.tokens)
             } else {
                 (0, None)
             }
@@ -7028,6 +7941,43 @@ impl Qwen4Resident {
             (0, None)
         };
         let match_ms = match_t0.elapsed().as_secs_f64() * 1_000.0;
+
+        self.attach_prepared_job(
+            PreparedQwen4Admission {
+                job,
+                enqueue_seq,
+                rendered,
+                page_size,
+                maybe_hit,
+                render_ms,
+                match_ms,
+            },
+            false,
+        )
+    }
+
+    fn attach_prepared_job(
+        &mut self,
+        prepared: PreparedQwen4Admission,
+        has_active_decode: bool,
+    ) -> Option<PrefillingQwen4Job> {
+        let PreparedQwen4Admission {
+            job,
+            enqueue_seq,
+            rendered,
+            page_size,
+            maybe_hit,
+            render_ms,
+            match_ms,
+        } = prepared;
+        let attach_t0 = Instant::now();
+        let trace = std::env::var("GENIE_TRACE_PROBE").is_ok();
+        let vocab_size = self.info.vocab_size;
+        let prompt_len = rendered.tokens.len();
+        let max_tokens = job.request.max_tokens.map(|v| v as usize);
+        let is_multimodal = rendered.multimodal.is_some();
+        let mut cached_tokens = 0usize;
+        let mut base_full_chunks: Vec<([u64; 2], Arc<QsaKvChunk>)> = Vec::new();
 
         let hit_chunk_ids: Vec<[u64; 2]> = maybe_hit
             .as_ref()
@@ -7070,49 +8020,99 @@ impl Qwen4Resident {
         let mut restore_ms = 0.0f64;
         let mut drafter_ms = 0.0f64;
         if let Some((depth, ckpt)) = maybe_hit {
-            let dq_t0 = Instant::now();
-            let dq_res = ckpt.dequantize_gdn();
-            dequant_ms = dq_t0.elapsed().as_secs_f64() * 1_000.0;
-            if let Ok(gdn_override) = dq_res {
+            let rs_ok = if let Some(gdn_i8) = ckpt.to_gpu_i8_gdn() {
                 let rs_t0 = Instant::now();
-                let rs_ok = session
-                    .restore_chunked(&ckpt.base, gdn_override.as_deref())
+                let ok = session
+                    .restore_chunked_i8_gdn(
+                        &ckpt.base,
+                        &gdn_i8,
+                        self.prefill_state_capture.as_mut(),
+                    )
                     .is_ok();
                 restore_ms = rs_t0.elapsed().as_secs_f64() * 1_000.0;
-                if rs_ok {
-                    let dr_t0 = Instant::now();
-                    let drafter_ok =
-                        match (&self.speculator, &mut spec_lane, ckpt.drafter_snapshot()) {
-                            (Some(spec), Some(sl), Some(dsnap)) => {
-                                sl.pending_commit = None;
-                                sl.context.restore(dsnap, &spec.drafter.geometry()).is_ok()
-                                    && sl.synced_len() == depth
-                            }
-                            (Some(_), Some(_), None) => {
-                                // Legacy checkpoint captured without drafter state; keep
-                                // the target KV/GDN cache hit.
-                                self.recycle_spec_lane(spec_lane.take());
-                                true
-                            }
-                            (_, None, _) => true,
-                            _ => false,
-                        };
-                    drafter_ms = dr_t0.elapsed().as_secs_f64() * 1_000.0;
-                    if drafter_ok {
-                        cached_tokens = depth;
-                        base_full_chunks = ckpt.base.full_chunks.clone();
-                    } else {
-                        session.reset();
-                        if let Some(sl) = &mut spec_lane {
-                            sl.reset();
-                        }
+                ok
+            } else {
+                let dq_t0 = Instant::now();
+                let dq_res = ckpt.dequantize_gdn();
+                dequant_ms = dq_t0.elapsed().as_secs_f64() * 1_000.0;
+                if let Ok(gdn_override) = dq_res {
+                    let rs_t0 = Instant::now();
+                    let ok = session
+                        .restore_chunked(&ckpt.base, gdn_override.as_deref())
+                        .is_ok();
+                    restore_ms = rs_t0.elapsed().as_secs_f64() * 1_000.0;
+                    ok
+                } else {
+                    false
+                }
+            };
+            if rs_ok {
+                let dr_t0 = Instant::now();
+                let drafter_ok = match (&self.speculator, &mut spec_lane, ckpt.drafter_snapshot()) {
+                    (Some(spec), Some(sl), Some(dsnap)) => {
+                        sl.pending_commit = None;
+                        sl.context.restore(dsnap, &spec.drafter.geometry()).is_ok()
+                            && sl.synced_len() == depth
                     }
+                    (Some(_), Some(_), None) => {
+                        // Legacy checkpoint captured without drafter state; keep
+                        // the target KV/GDN cache hit.
+                        self.recycle_spec_lane(spec_lane.take());
+                        true
+                    }
+                    (_, None, _) => true,
+                    _ => false,
+                };
+                drafter_ms = dr_t0.elapsed().as_secs_f64() * 1_000.0;
+                if drafter_ok {
+                    cached_tokens = depth;
+                    base_full_chunks = ckpt.base.full_chunks.clone();
                 } else {
                     session.reset();
+                    if let Some(sl) = &mut spec_lane {
+                        sl.reset();
+                    }
                 }
             } else {
                 session.reset();
             }
+        }
+
+        let checkpoint_depths = if !is_multimodal && page_size > 0 {
+            plan_qwen4_checkpoint_depths(
+                &rendered.tokens,
+                &self.info.eos_token_ids,
+                cached_tokens,
+                page_size,
+            )
+        } else {
+            Vec::new()
+        };
+
+        // Launch chunk-0 PLE read-ahead immediately once the uncached prompt
+        // suffix is known so NVMe reads overlap with sampler/lookup setup (and
+        // any completed rows are harvested into `PleRowCache` on context switch).
+        if cached_tokens < prompt_len && !self.model.has_active_ple_readahead() {
+            let chunk0_max = plan_contended_prefill_chunk_rows(
+                &self.prefill_tracker,
+                cached_tokens,
+                prompt_len,
+                None,
+                None,
+                QWEN4_MIN_CONTENDED_CHUNK_ROWS,
+                PREFILL_COLD_CHUNK_ROWS,
+                has_active_decode,
+            )
+            .max(1);
+            let mut chunk0_end = prompt_len.min(cached_tokens + chunk0_max);
+            if let Some(&first_ckpt) = checkpoint_depths.first() {
+                if first_ckpt > cached_tokens && first_ckpt < chunk0_end {
+                    chunk0_end = first_ckpt;
+                }
+            }
+            let _ = self
+                .model
+                .start_ple_chunk_readahead(&session, &rendered.tokens[cached_tokens..chunk0_end]);
         }
 
         let resolved = SamplingResolution::resolve(
@@ -7162,17 +8162,6 @@ impl Qwen4Resident {
             _ => None,
         };
 
-        let checkpoint_depths = if !is_multimodal && page_size > 0 {
-            plan_qwen4_checkpoint_depths(
-                &rendered.tokens,
-                &self.info.eos_token_ids,
-                cached_tokens,
-                page_size,
-            )
-        } else {
-            Vec::new()
-        };
-
         let streamer = Qwen4TextStreamer::new(job.request.stop.clone().unwrap_or_default());
         let lookup_window = self
             .speculator
@@ -7183,12 +8172,15 @@ impl Qwen4Resident {
         let lookup_index =
             self.take_or_build_lookup_index(&rendered.tokens, max_tokens, lookup_window);
         let lookup_ms = lookup_t0.elapsed().as_secs_f64() * 1_000.0;
+        let attach_ms = attach_t0.elapsed().as_secs_f64() * 1_000.0;
+        if has_active_decode {
+            self.time_debt.record_contended_prefill(attach_ms);
+        }
         if trace {
-            let total_ms = admit_t0.elapsed().as_secs_f64() * 1_000.0;
             metal::log_debug!(
                 metal::log::LogDomain::Engine,
                 model = qwen4::MODEL_TYPE,
-                "admit prompt={prompt_len} cached={cached_tokens} total={total_ms:.2}ms \
+                "admit prompt={prompt_len} cached={cached_tokens} attach={attach_ms:.2}ms \
                  render={render_ms:.2}ms match={match_ms:.2}ms dequant={dequant_ms:.2}ms \
                  restore={restore_ms:.2}ms drafter={drafter_ms:.2}ms lookup={lookup_ms:.2}ms"
             );
@@ -7207,14 +8199,14 @@ impl Qwen4Resident {
             cursor: cached_tokens,
             cached_tokens,
             cache_creation_tokens: 0,
+            pending_cache_creation_tokens: None,
             checkpoint_depths,
             checkpoint_idx: 0,
             max_tokens,
             ignore_eos,
             thinking_budget,
             multimodal: rendered.multimodal,
-            enqueued_at: Instant::now(),
-            last_progress_at: Instant::now(),
+            enqueue_seq,
             overtaken_count: 0,
         })
     }
@@ -7286,6 +8278,53 @@ impl Qwen4Resident {
         }
     }
 
+    fn submit_checkpoint_persist(
+        &mut self,
+        prefix_tokens: Vec<u32>,
+        snap: Qwen4ChunkedSnapshot,
+        gdn_i8: Option<Vec<GdnInt8SnapshotEntry>>,
+        drafter_snap: Option<DrafterContextSnapshot>,
+        cached_tokens: usize,
+        cache_creation_slot: Option<Arc<AtomicUsize>>,
+    ) -> bool {
+        let depth = prefix_tokens.len();
+        let job = PendingCkptPersistJob {
+            prefix_tokens,
+            snap,
+            gdn_i8,
+            cached_state_format: self.cached_state_format,
+            drafter_snap,
+            cached_tokens,
+            cache_creation_slot,
+        };
+        if let Some(worker) = &self.ckpt_worker {
+            if worker.submit(job).is_ok() {
+                return true;
+            }
+            return false;
+        }
+        if let Some(cache_mtx) = &self.prefix_cache {
+            let ckpt = match job.gdn_i8 {
+                Some(gdn_i8) => {
+                    Qwen4CachedCheckpoint::from_gpu_i8_parts(job.snap, gdn_i8, job.drafter_snap)
+                }
+                None => Qwen4CachedCheckpoint::from_parts(
+                    job.snap,
+                    job.cached_state_format,
+                    job.drafter_snap,
+                ),
+            };
+            let mut cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
+            if cache.insert(job.prefix_tokens, Arc::new(ckpt)) {
+                if let Some(slot) = job.cache_creation_slot {
+                    slot.fetch_max(depth.saturating_sub(cached_tokens), Ordering::Release);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
     fn record_reached_checkpoints(
         &mut self,
         pre: &mut PrefillingQwen4Job,
@@ -7294,13 +8333,9 @@ impl Qwen4Resident {
         if pre.multimodal.is_some() {
             return;
         }
-        let Some(cache_mtx) = &self.prefix_cache else {
+        let Some(ns_hash) = self.prefix_cache_ns_hash else {
             return;
         };
-        let ns_hash = cache_mtx
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .namespace_hash;
         while let Some(&depth) = pre.checkpoint_depths.get(pre.checkpoint_idx) {
             if depth > pre.session.seq_len() {
                 break;
@@ -7319,36 +8354,62 @@ impl Qwen4Resident {
                     continue;
                 }
                 let chunk_ids = compute_chunk_prefix_ids(ns_hash, &pre.prompt_tokens[..depth]);
-                let snap_res = if used_gpu_state_capture {
+                let captured = if used_gpu_state_capture {
                     if let Some(gpu_cap) = self.prefill_state_capture.as_ref() {
                         #[cfg(test)]
                         {
                             self.gpu_state_capture_checkpoints += 1;
                         }
-                        pre.session.snapshot_chunked_from_gpu_capture(
-                            gpu_cap,
-                            &chunk_ids,
-                            &pre.base_full_chunks,
-                        )
+                        if gpu_cap.is_gdn_i8() {
+                            pre.session
+                                .snapshot_chunked_i8_from_gpu_capture(
+                                    gpu_cap,
+                                    &chunk_ids,
+                                    &pre.base_full_chunks,
+                                )
+                                .map(|(snap, gdn_i8)| (snap, Some(gdn_i8)))
+                        } else {
+                            pre.session
+                                .snapshot_chunked_from_gpu_capture(
+                                    gpu_cap,
+                                    &chunk_ids,
+                                    &pre.base_full_chunks,
+                                )
+                                .map(|snap| (snap, None))
+                        }
                     } else {
                         pre.session
                             .snapshot_chunked(&chunk_ids, &pre.base_full_chunks)
+                            .map(|snap| (snap, None))
                     }
                 } else {
                     pre.session
                         .snapshot_chunked(&chunk_ids, &pre.base_full_chunks)
+                        .map(|snap| (snap, None))
                 };
-                if let Ok(snap) = snap_res {
+                if let Ok((snap, gdn_i8)) = captured {
                     pre.session.record_resident_chunks(&chunk_ids);
                     pre.base_full_chunks = snap.full_chunks.clone();
-                    let ckpt = Qwen4CachedCheckpoint::from_parts(
-                        snap,
-                        self.cached_state_format,
-                        drafter_snap,
+                    let slot = Arc::clone(
+                        pre.pending_cache_creation_tokens
+                            .get_or_insert_with(|| Arc::new(AtomicUsize::new(0))),
                     );
-                    let mut cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
-                    if cache.insert(pre.prompt_tokens[..depth].to_vec(), Arc::new(ckpt)) {
-                        pre.cache_creation_tokens = depth.saturating_sub(pre.cached_tokens);
+                    let _ = self.submit_checkpoint_persist(
+                        pre.prompt_tokens[..depth].to_vec(),
+                        snap,
+                        gdn_i8,
+                        drafter_snap,
+                        pre.cached_tokens,
+                        Some(slot),
+                    );
+                    // Wait synchronously only for `max_tokens == Some(1)` final warmup
+                    // checkpoints so immediate `Outcome.cache_creation_tokens` reflects
+                    // the completed insert deterministically.
+                    if pre.max_tokens == Some(1) && depth == pre.prompt_tokens.len() {
+                        if let Some(worker) = &self.ckpt_worker {
+                            worker.wait_idle();
+                        }
+                        pre.cache_creation_tokens = pre.effective_cache_creation_tokens();
                     }
                 }
             }
@@ -7391,16 +8452,16 @@ impl Qwen4Resident {
         mut pre: PrefillingQwen4Job,
         has_active_decode: bool,
         intake: &mut ContinuousIntake<'_>,
-    ) -> Option<Result<ActiveQwen4Lane, PrefillingQwen4Job>> {
+    ) -> PrefillStepOutcome {
         if pre.job.is_cancelled() {
             let events = Arc::clone(&pre.job.events);
             pre.job.finish(
                 Outcome::new(FinishReason::Cancelled, pre.prompt_tokens.len(), 0, None)
-                    .with_cache_usage(pre.cached_tokens, pre.cache_creation_tokens),
+                    .with_cache_usage(pre.cached_tokens, pre.effective_cache_creation_tokens()),
             );
             intake.forget_job(&events);
             self.recycle_prefill(pre);
-            return None;
+            return PrefillStepOutcome::Aborted;
         }
 
         let prompt_len = pre.prompt_tokens.len();
@@ -7410,7 +8471,7 @@ impl Qwen4Resident {
             pre.job.fail(invalid("empty prefill tail"));
             intake.forget_job(&events);
             self.recycle_prefill(pre);
-            return None;
+            return PrefillStepOutcome::Aborted;
         }
 
         let max_chunk = plan_contended_prefill_chunk_rows(
@@ -7448,7 +8509,7 @@ impl Qwen4Resident {
                     pre.job.fail(err);
                     intake.forget_job(&events);
                     self.recycle_prefill(pre);
-                    return None;
+                    return PrefillStepOutcome::Aborted;
                 }
             }
             self.model.set_external_capture_enabled(true);
@@ -7511,7 +8572,7 @@ impl Qwen4Resident {
                         pre.job.fail(err);
                         intake.forget_job(&events);
                         self.recycle_prefill(pre);
-                        return None;
+                        return PrefillStepOutcome::Aborted;
                     }
                 }
             } else {
@@ -7566,7 +8627,7 @@ impl Qwen4Resident {
                 pre.job.fail(map_qwen4_error(err));
                 intake.forget_job(&events);
                 self.recycle_prefill(pre);
-                return None;
+                return PrefillStepOutcome::Aborted;
             }
         };
         #[cfg(test)]
@@ -7590,12 +8651,12 @@ impl Qwen4Resident {
                     pre.job.fail(err);
                     intake.forget_job(&events);
                     self.recycle_prefill(pre);
-                    return None;
+                    return PrefillStepOutcome::Aborted;
                 }
             }
         }
 
-        let elapsed_ms = chunk_start.elapsed().as_secs_f64() * 1_000.0;
+        let chunk_ms = chunk_start.elapsed().as_secs_f64() * 1_000.0;
         // Only feed chunks large enough to amortize the 256-expert MoE fixed
         // weight-read cost into the latency tracker; tiny cached continuation
         // suffixes (< 512 rows at long KV, or < 256 rows at short KV) are
@@ -7607,10 +8668,7 @@ impl Qwen4Resident {
         };
         if chunk_rows >= min_obs_rows {
             self.prefill_tracker
-                .observe_at_kv(chunk_rows, kv_before, elapsed_ms);
-        }
-        if has_active_decode {
-            self.time_debt.record_contended_prefill(elapsed_ms);
+                .observe_at_kv(chunk_rows, kv_before, chunk_ms);
         }
 
         pre.cursor = target_end;
@@ -7619,8 +8677,11 @@ impl Qwen4Resident {
         }
 
         if !is_final_chunk {
-            pre.last_progress_at = Instant::now();
-            return Some(Err(pre));
+            if has_active_decode {
+                let total_prefill_ms = chunk_start.elapsed().as_secs_f64() * 1_000.0;
+                self.time_debt.record_contended_prefill(total_prefill_ms);
+            }
+            return PrefillStepOutcome::StillPrefilling(Box::new(pre));
         }
 
         let logits = logits_opt.expect("final prefill chunk requested last logits");
@@ -7640,11 +8701,15 @@ impl Qwen4Resident {
                 let events = Arc::clone(&pre.job.events);
                 pre.job.finish(
                     Outcome::new(FinishReason::ContextFull, prompt_len, 0, None)
-                        .with_cache_usage(pre.cached_tokens, pre.cache_creation_tokens),
+                        .with_cache_usage(pre.cached_tokens, pre.effective_cache_creation_tokens()),
                 );
                 intake.forget_job(&events);
                 self.recycle_prefill(pre);
-                return None;
+                if has_active_decode {
+                    let total_prefill_ms = chunk_start.elapsed().as_secs_f64() * 1_000.0;
+                    self.time_debt.record_contended_prefill(total_prefill_ms);
+                }
+                return PrefillStepOutcome::CompletedImmediately;
             }
             for &tok in &immediate_inject {
                 pre.sampler.push_history(tok);
@@ -7659,7 +8724,7 @@ impl Qwen4Resident {
                         pre.job.fail(err);
                         intake.forget_job(&events);
                         self.recycle_prefill(pre);
-                        return None;
+                        return PrefillStepOutcome::Aborted;
                     }
                 }
                 self.model.set_external_capture_enabled(true);
@@ -7690,7 +8755,7 @@ impl Qwen4Resident {
                             pre.job.fail(err);
                             intake.forget_job(&events);
                             self.recycle_prefill(pre);
-                            return None;
+                            return PrefillStepOutcome::Aborted;
                         }
                     }
                 } else {
@@ -7734,7 +8799,7 @@ impl Qwen4Resident {
                     pre.job.fail(map_qwen4_error(err));
                     intake.forget_job(&events);
                     self.recycle_prefill(pre);
-                    return None;
+                    return PrefillStepOutcome::Aborted;
                 }
             };
             if need_spec_capture && !fold_inj_spec {
@@ -7750,7 +8815,7 @@ impl Qwen4Resident {
                         pre.job.fail(err);
                         intake.forget_job(&events);
                         self.recycle_prefill(pre);
-                        return None;
+                        return PrefillStepOutcome::Aborted;
                     }
                 }
             }
@@ -7768,11 +8833,14 @@ impl Qwen4Resident {
                             let events = Arc::clone(&pre.job.events);
                             pre.job.finish(
                                 Outcome::new(FinishReason::Cancelled, prompt_len, 0, None)
-                                    .with_cache_usage(pre.cached_tokens, pre.cache_creation_tokens),
+                                    .with_cache_usage(
+                                        pre.cached_tokens,
+                                        pre.effective_cache_creation_tokens(),
+                                    ),
                             );
                             intake.forget_job(&events);
                             self.recycle_prefill(pre);
-                            return None;
+                            return PrefillStepOutcome::Aborted;
                         }
                     }
                     StreamPushOutcome::Stopped { emit, matched } => {
@@ -7782,11 +8850,18 @@ impl Qwen4Resident {
                         let events = Arc::clone(&pre.job.events);
                         pre.job.finish(
                             Outcome::new(FinishReason::StopString, prompt_len, 0, Some(matched))
-                                .with_cache_usage(pre.cached_tokens, pre.cache_creation_tokens),
+                                .with_cache_usage(
+                                    pre.cached_tokens,
+                                    pre.effective_cache_creation_tokens(),
+                                ),
                         );
                         intake.forget_job(&events);
                         self.recycle_prefill(pre);
-                        return None;
+                        if has_active_decode {
+                            let total_prefill_ms = chunk_start.elapsed().as_secs_f64() * 1_000.0;
+                            self.time_debt.record_contended_prefill(total_prefill_ms);
+                        }
+                        return PrefillStepOutcome::CompletedImmediately;
                     }
                     StreamPushOutcome::Continue(None) => {}
                 }
@@ -7800,7 +8875,7 @@ impl Qwen4Resident {
                 pre.job.fail(err);
                 intake.forget_job(&events);
                 self.recycle_prefill(pre);
-                return None;
+                return PrefillStepOutcome::Aborted;
             }
         };
         pre.gpu_sampler.push_history(first_token);
@@ -7838,6 +8913,7 @@ impl Qwen4Resident {
             prompt_tokens_len: prompt_len,
             cached_tokens: pre.cached_tokens,
             cache_creation_tokens: pre.cache_creation_tokens,
+            pending_cache_creation_tokens: pre.pending_cache_creation_tokens,
             pending_token: first_token,
             generated_tokens: 0,
             max_tokens: pre.max_tokens,
@@ -7890,18 +8966,14 @@ impl Qwen4Resident {
                                 lane.job.fail(err);
                                 intake.forget_job(&events);
                                 self.recycle_lane(lane);
-                                return None;
+                                return PrefillStepOutcome::Aborted;
                             }
                         }
                     }
                 }
             }
             if !is_mm && lane.session.seq_len() == prompt_len {
-                if let Some(cache_mtx) = &self.prefix_cache {
-                    let ns_hash = cache_mtx
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .namespace_hash;
+                if let Some(ns_hash) = self.prefix_cache_ns_hash {
                     while let Some(&depth) = ckpt_depths.get(ckpt_idx) {
                         if depth > lane.session.seq_len() {
                             break;
@@ -7921,38 +8993,54 @@ impl Qwen4Resident {
                             }
                             let chunk_ids =
                                 compute_chunk_prefix_ids(ns_hash, &lane.token_history[..depth]);
-                            let snap_res = if hits_checkpoint {
+                            let captured = if hits_checkpoint {
                                 if let Some(gpu_cap) = self.prefill_state_capture.as_ref() {
                                     #[cfg(test)]
                                     {
                                         self.gpu_state_capture_checkpoints += 1;
                                     }
-                                    lane.session.snapshot_chunked_from_gpu_capture(
-                                        gpu_cap,
-                                        &chunk_ids,
-                                        &base_chunks,
-                                    )
+                                    if gpu_cap.is_gdn_i8() {
+                                        lane.session
+                                            .snapshot_chunked_i8_from_gpu_capture(
+                                                gpu_cap,
+                                                &chunk_ids,
+                                                &base_chunks,
+                                            )
+                                            .map(|(snap, gdn_i8)| (snap, Some(gdn_i8)))
+                                    } else {
+                                        lane.session
+                                            .snapshot_chunked_from_gpu_capture(
+                                                gpu_cap,
+                                                &chunk_ids,
+                                                &base_chunks,
+                                            )
+                                            .map(|snap| (snap, None))
+                                    }
                                 } else {
-                                    lane.session.snapshot_chunked(&chunk_ids, &base_chunks)
+                                    lane.session
+                                        .snapshot_chunked(&chunk_ids, &base_chunks)
+                                        .map(|snap| (snap, None))
                                 }
                             } else {
-                                lane.session.snapshot_chunked(&chunk_ids, &base_chunks)
+                                lane.session
+                                    .snapshot_chunked(&chunk_ids, &base_chunks)
+                                    .map(|snap| (snap, None))
                             };
-                            if let Ok(snap) = snap_res {
+                            if let Ok((snap, gdn_i8)) = captured {
                                 lane.session.record_resident_chunks(&chunk_ids);
                                 base_chunks = snap.full_chunks.clone();
-                                let ckpt = Qwen4CachedCheckpoint::from_parts(
-                                    snap,
-                                    self.cached_state_format,
-                                    drafter_snap,
+                                let slot = Arc::clone(
+                                    lane.pending_cache_creation_tokens
+                                        .get_or_insert_with(|| Arc::new(AtomicUsize::new(0))),
                                 );
-                                let mut cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
-                                if cache
-                                    .insert(lane.token_history[..depth].to_vec(), Arc::new(ckpt))
-                                {
-                                    lane.cache_creation_tokens =
-                                        depth.saturating_sub(lane.cached_tokens);
-                                }
+                                let _ = self.submit_checkpoint_persist(
+                                    lane.token_history[..depth].to_vec(),
+                                    snap,
+                                    gdn_i8,
+                                    drafter_snap,
+                                    lane.cached_tokens,
+                                    Some(slot),
+                                );
                             }
                         }
                     }
@@ -7960,13 +9048,18 @@ impl Qwen4Resident {
             }
         }
 
+        if has_active_decode {
+            let total_prefill_ms = chunk_start.elapsed().as_secs_f64() * 1_000.0;
+            self.time_debt.record_contended_prefill(total_prefill_ms);
+        }
+
         if keep_alive {
-            Some(Ok(lane))
+            PrefillStepOutcome::ReadyToDecode(Box::new(lane))
         } else {
             lane.spec_stats
                 .emit_summary(MODEL_TYPE, lane.session.seq_len(), lane.generated_tokens);
             self.recycle_lane(lane);
-            None
+            PrefillStepOutcome::CompletedImmediately
         }
     }
 
@@ -7984,7 +9077,7 @@ impl Qwen4Resident {
                 let events = Arc::clone(&pre.job.events);
                 pre.job.finish(
                     Outcome::new(FinishReason::Cancelled, pre.prompt_tokens.len(), 0, None)
-                        .with_cache_usage(pre.cached_tokens, pre.cache_creation_tokens),
+                        .with_cache_usage(pre.cached_tokens, pre.effective_cache_creation_tokens()),
                 );
                 intake.forget_job(&events);
                 return false;
@@ -7997,7 +9090,7 @@ impl Qwen4Resident {
         if batch.len() == 1 {
             let only = batch.pop().unwrap();
             return match self.step_prefill_slot(only, has_active_decode, intake) {
-                Some(Ok(lane)) => vec![lane],
+                PrefillStepOutcome::ReadyToDecode(lane) => vec![*lane],
                 _ => Vec::new(),
             };
         }
@@ -8062,9 +9155,6 @@ impl Qwen4Resident {
         let elapsed_ms = batch_start.elapsed().as_secs_f64() * 1_000.0;
         self.prefill_tracker
             .observe_at_kv(total_rows, kv_befores[0], elapsed_ms);
-        if has_active_decode {
-            self.time_debt.record_contended_prefill(elapsed_ms);
-        }
 
         let any_boundary_checkpoint = batch
             .iter()
@@ -8136,6 +9226,7 @@ impl Qwen4Resident {
                 prompt_tokens_len: prompt_len,
                 cached_tokens: pre.cached_tokens,
                 cache_creation_tokens: pre.cache_creation_tokens,
+                pending_cache_creation_tokens: pre.pending_cache_creation_tokens,
                 pending_token: first_token,
                 generated_tokens: 0,
                 max_tokens: pre.max_tokens,
@@ -8212,6 +9303,10 @@ impl Qwen4Resident {
                 }
             }
         }
+        if has_active_decode {
+            let total_batch_ms = batch_start.elapsed().as_secs_f64() * 1_000.0;
+            self.time_debt.record_contended_prefill(total_batch_ms);
+        }
         out_lanes
     }
 
@@ -8237,7 +9332,7 @@ impl Qwen4Resident {
                     lane.generated_tokens,
                     None,
                 )
-                .with_cache_usage(lane.cached_tokens, lane.cache_creation_tokens),
+                .with_cache_usage(lane.cached_tokens, lane.effective_cache_creation_tokens()),
             );
             intake.forget_job(&events);
             return Qwen4EmitOutcome::Finished;
@@ -8257,7 +9352,7 @@ impl Qwen4Resident {
                     lane.generated_tokens,
                     None,
                 )
-                .with_cache_usage(lane.cached_tokens, lane.cache_creation_tokens),
+                .with_cache_usage(lane.cached_tokens, lane.effective_cache_creation_tokens()),
             );
             intake.forget_job(&events);
             return Qwen4EmitOutcome::Finished;
@@ -8279,7 +9374,10 @@ impl Qwen4Resident {
                             lane.generated_tokens,
                             None,
                         )
-                        .with_cache_usage(lane.cached_tokens, lane.cache_creation_tokens),
+                        .with_cache_usage(
+                            lane.cached_tokens,
+                            lane.effective_cache_creation_tokens(),
+                        ),
                     );
                     intake.forget_job(&events);
                     return Qwen4EmitOutcome::Finished;
@@ -8297,7 +9395,7 @@ impl Qwen4Resident {
                         lane.generated_tokens,
                         Some(matched),
                     )
-                    .with_cache_usage(lane.cached_tokens, lane.cache_creation_tokens),
+                    .with_cache_usage(lane.cached_tokens, lane.effective_cache_creation_tokens()),
                 );
                 intake.forget_job(&events);
                 return Qwen4EmitOutcome::Finished;
@@ -8336,7 +9434,7 @@ impl Qwen4Resident {
                         lane.generated_tokens,
                         None,
                     )
-                    .with_cache_usage(lane.cached_tokens, lane.cache_creation_tokens),
+                    .with_cache_usage(lane.cached_tokens, lane.effective_cache_creation_tokens()),
                 );
                 intake.forget_job(&events);
                 return Qwen4EmitOutcome::Finished;
@@ -8357,7 +9455,7 @@ impl Qwen4Resident {
                     lane.generated_tokens,
                     None,
                 )
-                .with_cache_usage(lane.cached_tokens, lane.cache_creation_tokens),
+                .with_cache_usage(lane.cached_tokens, lane.effective_cache_creation_tokens()),
             );
             intake.forget_job(&events);
             return Qwen4EmitOutcome::Finished;
@@ -8395,7 +9493,7 @@ impl Qwen4Resident {
                     lane.generated_tokens,
                     None,
                 )
-                .with_cache_usage(lane.cached_tokens, lane.cache_creation_tokens),
+                .with_cache_usage(lane.cached_tokens, lane.effective_cache_creation_tokens()),
             );
             intake.forget_job(&events);
             return false;
@@ -8488,7 +9586,10 @@ impl Qwen4Resident {
                                 lane.generated_tokens,
                                 None,
                             )
-                            .with_cache_usage(lane.cached_tokens, lane.cache_creation_tokens),
+                            .with_cache_usage(
+                                lane.cached_tokens,
+                                lane.effective_cache_creation_tokens(),
+                            ),
                         );
                         intake.forget_job(&events);
                         return false;
@@ -8506,7 +9607,10 @@ impl Qwen4Resident {
                             lane.generated_tokens,
                             Some(matched),
                         )
-                        .with_cache_usage(lane.cached_tokens, lane.cache_creation_tokens),
+                        .with_cache_usage(
+                            lane.cached_tokens,
+                            lane.effective_cache_creation_tokens(),
+                        ),
                     );
                     intake.forget_job(&events);
                     return false;
@@ -8532,7 +9636,7 @@ impl Qwen4Resident {
                         lane.generated_tokens,
                         None,
                     )
-                    .with_cache_usage(lane.cached_tokens, lane.cache_creation_tokens),
+                    .with_cache_usage(lane.cached_tokens, lane.effective_cache_creation_tokens()),
                 );
                 intake.forget_job(&events);
                 return false;
@@ -8636,6 +9740,8 @@ impl Qwen4Resident {
             .map(ActiveQwen4Lane::remaining_budget_tokens)
             .collect();
 
+        let snap_positions: Vec<usize> = active_lanes.iter().map(|l| l.session.seq_len()).collect();
+
         let (
             block_size,
             sel,
@@ -8676,6 +9782,7 @@ impl Qwen4Resident {
                 &lane_neural_survivals,
                 &lane_stoch_vec,
                 &lane_rem_vec,
+                &snap_positions,
                 &suffix_matches,
                 &lane_lookup_acceptances,
             ) else {
@@ -8696,13 +9803,11 @@ impl Qwen4Resident {
             )
         };
 
-        let mut snap_positions = Vec::with_capacity(lane_count);
         let mut row_offsets = Vec::with_capacity(lane_count);
         let mut step_bases = Vec::with_capacity(lane_count);
         let mut lane_is_greedy = Vec::with_capacity(lane_count);
         let mut total_rows = 0usize;
         for (lane, &w) in active_lanes.iter().zip(fixed_widths.iter()) {
-            snap_positions.push(lane.session.seq_len());
             row_offsets.push(total_rows);
             step_bases.push(lane.sampler.step);
             lane_is_greedy.push(lane.sampler.params.is_greedy());
@@ -10460,31 +11565,66 @@ impl Qwen4Resident {
         if queue.is_empty() {
             return None;
         }
-        // Bounded-overtake anti-starvation: if the oldest head slot has been
-        // overtaken MAX_SRPT_OVERTAKES times, run it unconditionally.
-        if queue[0].overtaken_count >= MAX_SRPT_OVERTAKES {
-            queue[0].overtaken_count = 0;
-            return Some(0);
-        }
-        let now = Instant::now();
         let candidates: Vec<PrefillCandidate> = queue
             .iter()
             .enumerate()
             .map(|(slot_index, job)| PrefillCandidate {
                 slot_index,
                 remaining_rows: job.prompt_tokens.len().saturating_sub(job.cursor),
-                enqueued_at: job.enqueued_at,
-                last_progress_at: job.last_progress_at,
+                enqueue_seq: job.enqueue_seq,
+                overtaken_count: job.overtaken_count,
                 is_visual_leader: false,
             })
             .collect();
-        let chosen = select_next_prefill_slot(&candidates, now, PREFILL_AGING_WINDOW)?;
-        if chosen > 0 {
-            queue[0].overtaken_count = queue[0].overtaken_count.saturating_add(1);
-        } else {
-            queue[0].overtaken_count = 0;
+        let chosen = select_next_prefill_slot(&candidates, MAX_SRPT_OVERTAKES)?;
+        if queue[chosen].overtaken_count >= MAX_SRPT_OVERTAKES {
+            queue[chosen].overtaken_count = 0;
         }
         Some(chosen)
+    }
+
+    /// Increment `overtaken_count` on every waiting prefill that arrived
+    /// strictly earlier than a request whose prefill just completed.
+    fn record_completed_prefill_overtakes(
+        queue: &mut [PrefillingQwen4Job],
+        completed_enqueue_seq: u64,
+    ) {
+        for waiting in queue.iter_mut() {
+            if completed_enqueue_seq > waiting.enqueue_seq {
+                waiting.overtaken_count = waiting.overtaken_count.saturating_add(1);
+            }
+        }
+    }
+
+    fn drain_ready_admissions(
+        &mut self,
+        prefill_queue: &mut Vec<PrefillingQwen4Job>,
+        in_flight_admissions: &mut usize,
+        has_active_decode: bool,
+        intake: &mut ContinuousIntake<'_>,
+    ) {
+        while *in_flight_admissions > 0 {
+            match self.admit_worker.try_recv() {
+                Ok(AsyncAdmitOutput::Ready(prepared)) => {
+                    *in_flight_admissions -= 1;
+                    let events = Arc::clone(&prepared.job.events);
+                    match self.attach_prepared_job(*prepared, has_active_decode) {
+                        Some(pre) => prefill_queue.push(pre),
+                        None => intake.forget_job(&events),
+                    }
+                }
+                Ok(AsyncAdmitOutput::FinishedOrFailed(job)) => {
+                    *in_flight_admissions -= 1;
+                    let events = Arc::clone(&job.events);
+                    intake.forget_job(&events);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    *in_flight_admissions = 0;
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -10545,9 +11685,13 @@ impl Resident for Qwen4Resident {
     }
 
     fn on_memory_pressure(&mut self) {
+        // Never block active decode lanes on a cold-tier adopt or async insert
+        // lock during routine poll ticks; only acquire blocking lock if memory
+        // pressure actually mandates shedding hot entries.
         if let Some(cache_mtx) = &self.prefix_cache {
-            let mut cache = cache_mtx.lock().unwrap_or_else(|p| p.into_inner());
-            cache.poll_cold(cold_unix_ms());
+            if let Ok(mut cache) = cache_mtx.try_lock() {
+                cache.poll_cold(cold_unix_ms());
+            }
         }
         let Some(action) = self.memory_guard.enforce(None) else {
             return;
@@ -10581,6 +11725,7 @@ impl Resident for Qwen4Resident {
         let max_concurrency = self.info.max_concurrency.max(1);
         let mut prefill_queue: Vec<PrefillingQwen4Job> = Vec::new();
         let mut active_lanes: Vec<ActiveQwen4Lane> = Vec::with_capacity(max_concurrency);
+        let mut in_flight_admissions = 0usize;
         let mut short_tail_holds = 0usize;
 
         for job in first_batch {
@@ -10591,24 +11736,73 @@ impl Resident for Qwen4Resident {
             }
         }
 
-        while !prefill_queue.is_empty() || !active_lanes.is_empty() {
+        while !prefill_queue.is_empty() || !active_lanes.is_empty() || in_flight_admissions > 0 {
             self.on_memory_pressure();
+            self.drain_ready_admissions(
+                &mut prefill_queue,
+                &mut in_flight_admissions,
+                !active_lanes.is_empty(),
+                intake,
+            );
+
+            // If no work is immediately runnable while background admission is
+            // finishing tokenization/cold-restore, wait cleanly for one item.
+            if prefill_queue.is_empty() && active_lanes.is_empty() && in_flight_admissions > 0 {
+                match self.admit_worker.recv() {
+                    Some(AsyncAdmitOutput::Ready(prepared)) => {
+                        in_flight_admissions -= 1;
+                        let events = Arc::clone(&prepared.job.events);
+                        match self.attach_prepared_job(*prepared, false) {
+                            Some(pre) => prefill_queue.push(pre),
+                            None => intake.forget_job(&events),
+                        }
+                    }
+                    Some(AsyncAdmitOutput::FinishedOrFailed(job)) => {
+                        in_flight_admissions -= 1;
+                        let events = Arc::clone(&job.events);
+                        intake.forget_job(&events);
+                    }
+                    None => {
+                        in_flight_admissions = 0;
+                    }
+                }
+                continue;
+            }
 
             let mut prefills_in_turn = 0usize;
             loop {
-                let occupied = prefill_queue.len() + active_lanes.len();
+                self.drain_ready_admissions(
+                    &mut prefill_queue,
+                    &mut in_flight_admissions,
+                    !active_lanes.is_empty(),
+                    intake,
+                );
+                let occupied = prefill_queue.len() + active_lanes.len() + in_flight_admissions;
                 if occupied < max_concurrency {
                     let mut newly_admitted = intake.try_admit(self, max_concurrency - occupied);
                     for job in newly_admitted.drain(..) {
                         let events = Arc::clone(&job.events);
-                        match self.admit_job(job) {
-                            Some(pre) => prefill_queue.push(pre),
-                            None => intake.forget_job(&events),
+                        if !active_lanes.is_empty() && !request_has_visuals(&job.request) {
+                            // Never stall active decode lanes on tokenization,
+                            // cold-tier adopt, or prefix-cache lookup.
+                            match self.enqueue_async_admission(job) {
+                                AsyncAdmitEnqueueOutcome::Queued => in_flight_admissions += 1,
+                                AsyncAdmitEnqueueOutcome::AttachedSync(pre) => {
+                                    prefill_queue.push(*pre);
+                                }
+                                AsyncAdmitEnqueueOutcome::Dropped => intake.forget_job(&events),
+                            }
+                        } else {
+                            match self.admit_job(job) {
+                                Some(pre) => prefill_queue.push(pre),
+                                None => intake.forget_job(&events),
+                            }
                         }
                     }
                     // Coalesce concurrent short-prompt HTTP bursts (`2x / 4x / 8x`) arriving
                     // within ~1.2 ms when idle so all lanes batch into one prefill submission.
                     if active_lanes.is_empty()
+                        && in_flight_admissions == 0
                         && !prefill_queue.is_empty()
                         && prefill_queue.len() < max_concurrency
                         && prefill_queue.iter().all(|p| {
@@ -10618,7 +11812,8 @@ impl Resident for Qwen4Resident {
                     {
                         for step in 0..4 {
                             std::thread::sleep(Duration::from_micros(250));
-                            let occ = prefill_queue.len() + active_lanes.len();
+                            let occ =
+                                prefill_queue.len() + active_lanes.len() + in_flight_admissions;
                             if occ >= max_concurrency {
                                 break;
                             }
@@ -10681,17 +11876,6 @@ impl Resident for Qwen4Resident {
                 let Some(slot_idx) = Self::pick_next_prefill_index(&mut prefill_queue) else {
                     break;
                 };
-                if has_active_decode {
-                    if let Err(err) = self.flush_active_spec_commits(&mut active_lanes) {
-                        let err_text = err.to_string();
-                        for lane in active_lanes.drain(..) {
-                            let events = Arc::clone(&lane.job.events);
-                            lane.job.fail(GenerationError::Device(err_text.clone()));
-                            intake.forget_job(&events);
-                            self.recycle_lane(lane);
-                        }
-                    }
-                }
                 let can_batch_short = prefill_queue.len() >= 2
                     && prefill_queue.iter().all(|p| {
                         let rem = p.prompt_tokens.len().saturating_sub(p.cursor);
@@ -10705,6 +11889,34 @@ impl Resident for Qwen4Resident {
                                 .get(p.checkpoint_idx)
                                 .is_none_or(|&d| d == p.prompt_tokens.len())
                     });
+                let prefill_needs_spec_capture = self.speculator.is_some()
+                    && if can_batch_short {
+                        prefill_queue
+                            .iter()
+                            .any(|p| p.spec_lane.is_some() && p.max_tokens != Some(1))
+                    } else {
+                        let p = &prefill_queue[slot_idx];
+                        p.spec_lane.is_some()
+                            && (!p.checkpoint_depths.is_empty() || p.max_tokens != Some(1))
+                    };
+                if has_active_decode && prefill_needs_spec_capture {
+                    let flush_t0 = Instant::now();
+                    if let Err(err) = self.flush_active_spec_commits_for_prefill(&mut active_lanes)
+                    {
+                        let err_text = err.to_string();
+                        for lane in active_lanes.drain(..) {
+                            let events = Arc::clone(&lane.job.events);
+                            lane.job.fail(GenerationError::Device(err_text.clone()));
+                            intake.forget_job(&events);
+                            self.recycle_lane(lane);
+                        }
+                    } else {
+                        let flush_ms = flush_t0.elapsed().as_secs_f64() * 1_000.0;
+                        if flush_ms > 0.05 {
+                            self.time_debt.record_contended_prefill(flush_ms);
+                        }
+                    }
+                }
                 if can_batch_short {
                     let take_n = prefill_queue
                         .len()
@@ -10712,9 +11924,13 @@ impl Resident for Qwen4Resident {
                     if take_n >= 2 {
                         let batch: Vec<PrefillingQwen4Job> =
                             prefill_queue.drain(..take_n).collect();
+                        let batch_seqs: Vec<u64> = batch.iter().map(|p| p.enqueue_seq).collect();
                         prefills_in_turn += take_n;
                         let new_lanes =
                             self.step_short_prefill_batch(batch, !active_lanes.is_empty(), intake);
+                        for seq in batch_seqs {
+                            Self::record_completed_prefill_overtakes(&mut prefill_queue, seq);
+                        }
                         active_lanes.extend(new_lanes);
                         if prefills_in_turn >= max_concurrency || prefill_queue.is_empty() {
                             break;
@@ -10723,13 +11939,26 @@ impl Resident for Qwen4Resident {
                     }
                 }
                 let pre = prefill_queue.remove(slot_idx);
+                let pre_enqueue_seq = pre.enqueue_seq;
                 prefills_in_turn += 1;
                 match self.step_prefill_slot(pre, !active_lanes.is_empty(), intake) {
-                    Some(Ok(lane)) => active_lanes.push(lane),
-                    Some(Err(still_prefilling)) => {
-                        prefill_queue.insert(slot_idx.min(prefill_queue.len()), still_prefilling);
+                    PrefillStepOutcome::ReadyToDecode(lane) => {
+                        Self::record_completed_prefill_overtakes(
+                            &mut prefill_queue,
+                            pre_enqueue_seq,
+                        );
+                        active_lanes.push(*lane);
                     }
-                    None => {}
+                    PrefillStepOutcome::CompletedImmediately => {
+                        Self::record_completed_prefill_overtakes(
+                            &mut prefill_queue,
+                            pre_enqueue_seq,
+                        );
+                    }
+                    PrefillStepOutcome::StillPrefilling(still_prefilling) => {
+                        prefill_queue.insert(slot_idx.min(prefill_queue.len()), *still_prefilling);
+                    }
+                    PrefillStepOutcome::Aborted => {}
                 }
                 if prefills_in_turn >= max_concurrency {
                     break;
@@ -11263,6 +12492,7 @@ mod tests {
         let make_chunk = |fill: u8, token_count: usize| QsaKvChunk {
             token_count,
             kv_format: metal::kv_pool::KvFormat::Bf16,
+            indexer_format: QsaIndexerFormat::Fp32,
             k_layers: vec![vec![fill; token_count * 4]],
             v_layers: vec![vec![fill.wrapping_add(1); token_count * 4]],
             pooled_layers: vec![vec![fill.wrapping_add(2); (token_count / 4) * 4]],
@@ -11291,6 +12521,7 @@ mod tests {
                 let snap = Qwen4ChunkedSnapshot {
                     seq_len: tokens.len(),
                     kv_format: metal::kv_pool::KvFormat::Bf16,
+                    indexer_format: QsaIndexerFormat::Fp32,
                     num_layers: 1,
                     compress_ratio: 4,
                     positions: (0..tokens.len()).map(|i| [i as i32; 3]).collect(),
@@ -13135,6 +14366,7 @@ mod tests {
                     ignore_eos: true,
                     cached_tokens: 0,
                     cache_creation_tokens: 0,
+                    pending_cache_creation_tokens: None,
                     thinking_budget: None,
                     ema_pos_accepts: default_spec_pos_accepts(),
                     ema_pos_trials: default_spec_pos_trials(),
@@ -13558,6 +14790,144 @@ mod tests {
                 res.model.cancel_ple_chunk_readahead();
                 assert!(!res.model.has_active_ple_readahead());
             }
+
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(&draft_dir);
+        }
+
+        #[test]
+        fn qwen4_gpu_int8_ckpt_async_admit_and_hardware_step_calibration() {
+            let dir = build_synthetic_qwen4_checkpoint_ex("gpu_int8_target", 128, true);
+            let draft_dir = temp_dir("gpu_int8_draft");
+            write_synthetic_qwen4_dflash2_drafter(&draft_dir, 128, 128, &[0, 1], 2400);
+
+            let pcfg = PrefixCacheConfig {
+                page_size: 8,
+                gdn_chunk: 1,
+                hot_bytes: 32 * 1024 * 1024,
+                ttl_ms: 60_000,
+                admission_session_bytes: 32 * 1024 * 1024,
+                admission_total_bytes: 64 * 1024 * 1024,
+                salt: "qwen4-gpu-i8-ckpt".to_string(),
+                cold_dir: None,
+                cold_disk_quota: None,
+            };
+            let mut cfg = base_engine_config(Some(pcfg));
+            cfg.context = 256;
+            cfg.max_concurrency = 2;
+            cfg.kv_format = metal::kv_pool::KvFormat::Int8;
+            cfg.speculative = Some(SpeculativeConfig::new(&draft_dir));
+
+            let opts = EngineOpenOptions {
+                cached_state_format: CachedStateFormat::Int8,
+                ..EngineOpenOptions::default()
+            };
+            let mut res = load_qwen4_resident(
+                &dir,
+                &cfg,
+                None,
+                Arc::new(crate::memory_guard::MacOsMemoryPressure::default()),
+                opts,
+            )
+            .expect("load INT8-cached Qwen4Resident");
+
+            assert!(
+                res.prefill_state_capture
+                    .as_ref()
+                    .is_some_and(Qwen4GpuStateCapture::is_gdn_i8),
+                "CachedStateFormat::Int8 must allocate GPU INT8 GDN state capture"
+            );
+
+            // 1. Run startup warmup explicitly (synthetic model has < 16 layers)
+            //    and verify hardware-calibrated c=1 and c=2 step curves are seeded.
+            let warmup_t0 = Instant::now();
+            res.warmup_speculative_pipelines();
+            let warmup_ms = warmup_t0.elapsed().as_secs_f64() * 1_000.0;
+            assert!(warmup_ms.is_finite() && warmup_ms >= 0.0);
+            {
+                let spec = res.speculator.as_ref().expect("speculator loaded");
+                let c1 = spec
+                    .verify_budget_pair
+                    .measured_step_curve(1)
+                    .expect("startup warmup must seed c=1 hardware step curve");
+                let c2 = spec
+                    .verify_budget_pair
+                    .measured_step_curve(2)
+                    .expect("startup warmup must seed c=2 hardware step curve");
+                assert!(c1.base_step_ms > 0.0 && c1.anchors.len() >= 3);
+                assert!(c2.base_step_ms > 0.0 && c2.anchors.len() >= 3);
+            }
+
+            // 2. Turn 1 captures GPU INT8 GDN checkpoint asynchronously off the
+            //    scheduler thread; Turn 2 arrives via async admission worker,
+            //    drains the queued checkpoint, hits prefix cache, and restores
+            //    GDN directly on GPU.
+            let prompt = "gpu_int8_prefix_0123456789_abcdefghijklmnopqrstuvwxyz_".repeat(3);
+            let (_t1_txt, t1_out) = {
+                let mut req = GenerationRequest::from_prompt(prompt.as_str());
+                req.max_tokens = Some(6);
+                req.ignore_eos = true;
+                let (j, s) = test_job_pair(req);
+                res.run(j);
+                collect_stream(s)
+            };
+            assert_eq!(t1_out.generated_tokens, 6);
+            assert!(
+                res.gpu_state_capture_checkpoints >= 1,
+                "turn 1 must capture checkpoint through GPU INT8 state capture"
+            );
+
+            let turn2_prompt = format!("{prompt} async_admit_tail");
+            let mut req2 = GenerationRequest::from_prompt(turn2_prompt.as_str());
+            req2.max_tokens = Some(6);
+            req2.ignore_eos = true;
+            let (j2, s2) = test_job_pair(req2);
+            assert!(
+                matches!(
+                    res.enqueue_async_admission(j2),
+                    AsyncAdmitEnqueueOutcome::Queued
+                ),
+                "background admission worker must accept text request"
+            );
+            let prepared = match res.admit_worker.recv() {
+                Some(AsyncAdmitOutput::Ready(p)) => *p,
+                _ => panic!("expected prepared admission from background worker"),
+            };
+            assert!(
+                prepared.maybe_hit.is_some(),
+                "async admission must observe turn-1 GPU INT8 checkpoint"
+            );
+            let pre2 = res
+                .attach_prepared_job(prepared, false)
+                .expect("attach prepared job with GPU INT8 restore");
+            assert!(
+                pre2.cached_tokens > 0,
+                "expected GPU INT8 prefix-cache restore hit, got 0"
+            );
+            assert!(
+                res.model.has_active_ple_readahead(),
+                "admission must launch chunk-0 PLE read-ahead for uncached suffix"
+            );
+            let mut intake = ContinuousIntake::empty();
+            let mut cur_pre = Some(pre2);
+            let mut lane_opt = None;
+            while let Some(pre) = cur_pre.take() {
+                match res.step_prefill_slot(pre, false, &mut intake) {
+                    PrefillStepOutcome::StillPrefilling(next) => cur_pre = Some(*next),
+                    PrefillStepOutcome::ReadyToDecode(lane) => lane_opt = Some(*lane),
+                    other => panic!(
+                        "unexpected prefill outcome: {}",
+                        matches!(other, PrefillStepOutcome::Aborted)
+                    ),
+                }
+            }
+            let mut active = vec![lane_opt.expect("ready to decode")];
+            while !active.is_empty() {
+                res.step_decode_lanes(&mut active, &mut intake);
+            }
+            let (_t2_txt, t2_out) = collect_stream(s2);
+            assert_eq!(t2_out.generated_tokens, 6);
+            assert!(t2_out.cached_tokens > 0);
 
             let _ = std::fs::remove_dir_all(&dir);
             let _ = std::fs::remove_dir_all(&draft_dir);

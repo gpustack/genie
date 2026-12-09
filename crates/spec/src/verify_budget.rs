@@ -597,15 +597,13 @@ impl VerifyCostRegime {
                     }
                     let full = self.relative_verify_cost(r);
                     let sharing_discount = if num_experts == 256 && top_k == 8 {
-                        if r <= 16 {
-                            0.22
-                        } else if lanes <= 4 && r <= 24 {
-                            0.38
-                        } else if lanes <= 4 {
-                            0.48
-                        } else {
-                            0.58
-                        }
+                        // Independent sequences share zero cross-lane expert routing while
+                        // intra-sequence proposals share ~50% of active experts with their
+                        // lane anchor (`(L - 1) / L` clamped to `[0.50, 0.75]` for `L >= 2`,
+                        // superseded on real GPUs by startup hardware-measured step curves).
+                        // `full` already models W4A8 amortization above `r = 32`, so keeping
+                        // `sharing_discount` constant in `r` guarantees strict monotonicity.
+                        ((lanes.saturating_sub(1) as f32) / (lanes as f32)).clamp(0.50, 0.75)
                     } else if r <= 16 {
                         0.45
                     } else if lanes <= 4 && r <= 24 {
@@ -853,6 +851,112 @@ pub struct VerifyBudgetPlan {
     pub explored: bool,
 }
 
+/// Piecewise-linear hardware-measured verification step-latency curve for a
+/// fixed active lane count `num_lanes`, anchored at startup tile boundaries
+/// (e.g. `c=1: r in {2, 8, 16}`, `c=2: r in {4, 8, 16}`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeasuredStepCurve {
+    /// Active lane count (`1..=MAX_VERIFY_LANES`).
+    pub num_lanes: usize,
+    /// Anchor latency (`ms`) at `total_rows == num_lanes`.
+    pub base_step_ms: f64,
+    /// Monotonically non-decreasing `(total_rows, step_ms)` anchors sorted by `total_rows`.
+    pub anchors: Vec<(usize, f64)>,
+}
+
+impl MeasuredStepCurve {
+    /// Build a monotonic hardware step-latency curve from raw `(total_rows, step_ms)`
+    /// startup measurements for `num_lanes`.
+    pub fn from_samples(num_lanes: usize, samples: &[(usize, f64)]) -> Option<Self> {
+        if !(1..=MAX_VERIFY_LANES).contains(&num_lanes) {
+            return None;
+        }
+        let mut clean: Vec<(usize, f64)> = samples
+            .iter()
+            .copied()
+            .filter(|&(rows, ms)| rows >= num_lanes && ms.is_finite() && ms > 0.0)
+            .collect();
+        if clean.is_empty() {
+            return None;
+        }
+        clean.sort_by_key(|&(rows, _)| rows);
+
+        // Coalesce duplicate row counts by arithmetic mean.
+        let mut merged: Vec<(usize, f64)> = Vec::with_capacity(clean.len());
+        let mut idx = 0usize;
+        while idx < clean.len() {
+            let rows = clean[idx].0;
+            let mut sum = clean[idx].1;
+            let mut cnt = 1usize;
+            idx += 1;
+            while idx < clean.len() && clean[idx].0 == rows {
+                sum += clean[idx].1;
+                cnt += 1;
+                idx += 1;
+            }
+            merged.push((rows, sum / (cnt as f64)));
+        }
+
+        // Enforce non-decreasing latency with row count so startup jitter never
+        // produces a negative marginal row slope.
+        for i in 1..merged.len() {
+            if merged[i].1 < merged[i - 1].1 {
+                merged[i].1 = merged[i - 1].1;
+            }
+        }
+
+        let (r0, ms0) = merged[0];
+        let base_step_ms = if r0 == num_lanes {
+            ms0
+        } else if merged.len() >= 2 {
+            let (r1, ms1) = merged[1];
+            let slope = ((ms1 - ms0) / ((r1 - r0) as f64)).max(0.0);
+            let extrap = ms0 - slope * ((r0 - num_lanes) as f64);
+            extrap.clamp(ms0 * 0.5, ms0)
+        } else {
+            ms0
+        };
+
+        if merged[0].0 > num_lanes {
+            merged.insert(0, (num_lanes, base_step_ms));
+        }
+
+        Some(Self {
+            num_lanes,
+            base_step_ms,
+            anchors: merged,
+        })
+    }
+
+    /// Evaluate step latency (`ms`) at `total_rows`, interpolating piecewise-linearly
+    /// between measured anchors and scaling above the highest anchor via `regime` prior.
+    pub fn step_ms(&self, total_rows: usize, regime: VerifyCostRegime) -> f64 {
+        let r = total_rows.max(self.num_lanes);
+        if r <= self.anchors[0].0 {
+            return self.anchors[0].1;
+        }
+        for win in self.anchors.windows(2) {
+            let (r0, ms0) = win[0];
+            let (r1, ms1) = win[1];
+            if r <= r1 {
+                let frac = (r - r0) as f64 / (r1 - r0) as f64;
+                return ms0 + frac * (ms1 - ms0);
+            }
+        }
+        let (r_max, ms_max) = *self.anchors.last().expect("non-empty anchors");
+        let prior_max =
+            f64::from(regime.relative_verify_cost_for_lanes(self.num_lanes, r_max)).max(1.0e-3);
+        let prior_r =
+            f64::from(regime.relative_verify_cost_for_lanes(self.num_lanes, r)).max(prior_max);
+        ms_max * (prior_r / prior_max)
+    }
+
+    /// Relative step cost (`>= 1.0`) normalized to `base_step_ms` (`total_rows == num_lanes`).
+    pub fn relative_ratio(&self, total_rows: usize, regime: VerifyCostRegime) -> f64 {
+        (self.step_ms(total_rows, regime) / self.base_step_ms.max(1.0e-6)).max(1.0)
+    }
+}
+
 /// Online adaptive speculative verification row budget controller.
 #[derive(Debug, Clone)]
 pub struct VerifyBudget {
@@ -860,6 +964,7 @@ pub struct VerifyBudget {
     lines: [CostLine; MAX_VERIFY_LANES],
     kv_pass_tracker: KvPassCostTracker,
     base_step_ms_by_lanes: [f64; MAX_VERIFY_LANES],
+    measured_curves: [Option<MeasuredStepCurve>; MAX_VERIFY_LANES],
 }
 
 impl VerifyBudget {
@@ -874,6 +979,7 @@ impl VerifyBudget {
             lines: [CostLine::new(); MAX_VERIFY_LANES],
             kv_pass_tracker: KvPassCostTracker::new(),
             base_step_ms_by_lanes: [0.0; MAX_VERIFY_LANES],
+            measured_curves: std::array::from_fn(|_| None),
         }
     }
 
@@ -896,6 +1002,44 @@ impl VerifyBudget {
         {
             self.base_step_ms_by_lanes[num_lanes - 1] = base_step_ms;
         }
+    }
+
+    /// Seed a hardware-measured step-cost curve for `num_lanes` from startup
+    /// `(total_rows, step_ms)` timings at tile boundaries (e.g. `c=1: r in {2, 8, 16}`,
+    /// `c=2: r in {4, 8, 16}`), replacing uncalibrated prior ratios and anchoring
+    /// `base_step_ms` so [`KvPassCostTracker`] learns KV-pass slopes immediately.
+    pub fn seed_hardware_step_costs(&mut self, num_lanes: usize, samples_rows_ms: &[(usize, f64)]) {
+        if let Some(curve) = MeasuredStepCurve::from_samples(num_lanes, samples_rows_ms) {
+            self.base_step_ms_by_lanes[num_lanes - 1] = curve.base_step_ms;
+            self.measured_curves[num_lanes - 1] = Some(curve);
+        }
+    }
+
+    /// Borrow the startup hardware-measured step curve for `num_lanes`, if seeded.
+    pub fn measured_step_curve(&self, num_lanes: usize) -> Option<&MeasuredStepCurve> {
+        if (1..=MAX_VERIFY_LANES).contains(&num_lanes) {
+            self.measured_curves[num_lanes - 1].as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// Anchor verify cost for `(num_lanes, total_rows)` using startup hardware
+    /// measurements when available, falling back to `config.regime`.
+    fn anchored_verify_cost(&self, num_lanes: usize, total_rows: usize) -> f32 {
+        let prior_base = self
+            .config
+            .regime
+            .relative_verify_cost_for_lanes(num_lanes, num_lanes);
+        if (1..=MAX_VERIFY_LANES).contains(&num_lanes) {
+            if let Some(curve) = &self.measured_curves[num_lanes - 1] {
+                let ratio = curve.relative_ratio(total_rows, self.config.regime) as f32;
+                return (prior_base * ratio).max(prior_base);
+            }
+        }
+        self.config
+            .regime
+            .relative_verify_cost_for_lanes(num_lanes, total_rows)
     }
 
     /// Borrow the online KV-pass cost tracker.
@@ -1005,16 +1149,8 @@ impl VerifyBudget {
         self.observe_step(num_lanes, total_rows, verify_us);
 
         let wall_ms = verify_us / 1_000.0;
-        let prior_base = self
-            .config
-            .regime
-            .relative_verify_cost_for_lanes(num_lanes, num_lanes)
-            .max(1.0e-3) as f64;
-        let prior_step = self
-            .config
-            .regime
-            .relative_verify_cost_for_lanes(num_lanes, total_rows)
-            .max(1.0e-3) as f64;
+        let prior_base = f64::from(self.anchored_verify_cost(num_lanes, num_lanes)).max(1.0e-3);
+        let prior_step = f64::from(self.anchored_verify_cost(num_lanes, total_rows)).max(1.0e-3);
         let rel_step = (prior_step / prior_base).max(1.0);
         let max_kv = lane_kv_tokens.iter().copied().max().unwrap_or(0);
         let base_slot = &mut self.base_step_ms_by_lanes[num_lanes - 1];
@@ -1062,16 +1198,8 @@ impl VerifyBudget {
         }
         let total_rows: usize = lane_rows.iter().map(|&r| r.max(1)).sum();
         self.observe_step(num_lanes, total_rows, verify_us);
-        let prior_base = self
-            .config
-            .regime
-            .relative_verify_cost_for_lanes(num_lanes, num_lanes)
-            .max(1.0e-3) as f64;
-        let prior_step = self
-            .config
-            .regime
-            .relative_verify_cost_for_lanes(num_lanes, total_rows)
-            .max(1.0e-3) as f64;
+        let prior_base = f64::from(self.anchored_verify_cost(num_lanes, num_lanes)).max(1.0e-3);
+        let prior_step = f64::from(self.anchored_verify_cost(num_lanes, total_rows)).max(1.0e-3);
         let rel_step = (prior_step / prior_base).max(1.0);
         let inferred_anchor = base_table_ms / rel_step;
         let base_slot = &mut self.base_step_ms_by_lanes[num_lanes - 1];
@@ -1091,30 +1219,18 @@ impl VerifyBudget {
     fn prior_verify_cost_interpolated(&self, num_lanes: usize, mean_rows: f64) -> f32 {
         let lo = (mean_rows.floor() as usize).max(num_lanes);
         let hi = (mean_rows.ceil() as usize).max(lo);
-        let c_lo = self
-            .config
-            .regime
-            .relative_verify_cost_for_lanes(num_lanes, lo);
+        let c_lo = self.anchored_verify_cost(num_lanes, lo);
         if hi == lo {
             return c_lo;
         }
-        let c_hi = self
-            .config
-            .regime
-            .relative_verify_cost_for_lanes(num_lanes, hi);
+        let c_hi = self.anchored_verify_cost(num_lanes, hi);
         let frac = (mean_rows - lo as f64).clamp(0.0, 1.0) as f32;
         c_lo + frac * (c_hi - c_lo)
     }
 
     fn total_round_cost(&self, num_lanes: usize, total_rows: usize) -> f32 {
-        let prior_verify = self
-            .config
-            .regime
-            .relative_verify_cost_for_lanes(num_lanes, total_rows);
-        let prior_base = self
-            .config
-            .regime
-            .relative_verify_cost_for_lanes(num_lanes, num_lanes);
+        let prior_verify = self.anchored_verify_cost(num_lanes, total_rows);
+        let prior_base = self.anchored_verify_cost(num_lanes, num_lanes);
         let verify_cost = if let Some(cl) = self.cost_line(num_lanes) {
             let prior_at_mean = self.prior_verify_cost_interpolated(num_lanes, cl.mean_rows);
             if let Some(emp_ratio) =
@@ -2148,6 +2264,93 @@ mod tests {
             "c=8 W4A8 ({}) must allocate at least as many rows as BF16 ({})",
             p8_w4a8.total_rows,
             p8_bf16.total_rows
+        );
+    }
+
+    #[test]
+    fn hardware_seeded_c2_step_curve_prices_marginal_rows_and_long_kv_context() {
+        let mut budget = VerifyBudget::new(VerifyBudgetConfig {
+            max_lanes: 4,
+            max_lane_proposals: 15,
+            max_total_rows: 63,
+            draft_overhead_ratio: 0.12,
+            min_node_probability: 0.03,
+            regime: VerifyCostRegime::moe_256_top8_tensor(false),
+        });
+
+        // Seed real Apple M5 Max c=2 step costs: cost(16)/cost(4) = 1.358.
+        budget.seed_hardware_step_costs(2, &[(4, 16.0), (8, 18.2), (16, 21.728)]);
+        let curve = budget
+            .measured_step_curve(2)
+            .expect("seeded c=2 curve")
+            .clone();
+        let ratio_16_4 =
+            curve.step_ms(16, budget.config().regime) / curve.step_ms(4, budget.config().regime);
+        assert!(
+            (ratio_16_4 - 1.358).abs() < 1e-3,
+            "expected hardware ratio 1.358, got {ratio_16_4}"
+        );
+
+        // On uncertain rounds, hardware-measured c=2 cost must NOT blindly
+        // over-allocate W = 8+8 = 16 rows.
+        let uncertain = [0.68f32, 0.42, 0.24, 0.13, 0.07, 0.04, 0.02];
+        let inputs = [
+            LaneVerifyInput {
+                estimates: &uncertain,
+                max_proposals: 7,
+                remaining_tokens: Some(256),
+            },
+            LaneVerifyInput {
+                estimates: &uncertain,
+                max_proposals: 7,
+                remaining_tokens: Some(256),
+            },
+        ];
+        let short_plan = budget.allocate_with_contexts(&inputs, 2, &[4_096, 4_096]);
+        assert!(
+            short_plan.total_rows < 16,
+            "hardware-calibrated c=2 uncertain round should contract below 16 rows, got {}",
+            short_plan.total_rows
+        );
+
+        // Because `seed_hardware_step_costs` anchors `base_step_ms`, long-KV
+        // observations (e.g. 96K + 120K) immediately teach `KvPassCostTracker`
+        // without requiring an earlier <= 4K decode turn.
+        for _ in 0..16 {
+            let base_8 = curve.step_ms(8, budget.config().regime);
+            let wall_ms = base_8 + 0.18 * (96.0 + 120.0);
+            budget.observe_step_with_contexts(&[4, 4], &[96_000, 120_000], wall_ms * 1_000.0);
+        }
+        assert!(
+            budget.per_pass_ms_per_1k_kv() > 0.10,
+            "seeded base_step_ms must learn KV-pass slope at 96K-120K, got {}",
+            budget.per_pass_ms_per_1k_kv()
+        );
+
+        // High-confidence lookup lanes at 96K-120K KV should respect the extra
+        // KV pass cliff past W=8 (rows > 8 incurs a second KV pass!).
+        let strong = [
+            0.95f32, 0.90, 0.85, 0.80, 0.72, 0.65, 0.58, 0.45, 0.30, 0.18,
+        ];
+        let wide_inputs = [
+            LaneVerifyInput {
+                estimates: &strong,
+                max_proposals: 10,
+                remaining_tokens: Some(256),
+            },
+            LaneVerifyInput {
+                estimates: &strong,
+                max_proposals: 10,
+                remaining_tokens: Some(256),
+            },
+        ];
+        let short_wide = budget.allocate_with_contexts(&wide_inputs, 2, &[1_024, 1_024]);
+        let long_wide = budget.allocate_with_contexts(&wide_inputs, 2, &[96_000, 120_000]);
+        assert!(
+            long_wide.total_rows <= short_wide.total_rows,
+            "long-KV context ({}) must not exceed short-KV allocation ({})",
+            long_wide.total_rows,
+            short_wide.total_rows
         );
     }
 }

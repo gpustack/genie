@@ -50,9 +50,9 @@ use crate::config::Qwen4TextConfig;
 use crate::hc::{grouped_rmsnorm_zero_centered_cpu, matmul_nt_cpu, HcError};
 use crate::weights::{bf16_to_f32, f32_to_bf16_rne};
 
-const QSA_STATE_MAGIC: [u8; 4] = *b"Q4QS";
+pub const QSA_STATE_MAGIC: [u8; 4] = *b"Q4QS";
 const QSA_STATE_VERSION: u32 = 1;
-const QSA_BF16_STATE_MAGIC: [u8; 4] = *b"Q4QB";
+pub const QSA_BF16_STATE_MAGIC: [u8; 4] = *b"Q4QB";
 const QSA_BF16_STATE_VERSION: u32 = 1;
 
 /// Errors produced by QSA indexer validation, CPU reference, state codec, or
@@ -1536,6 +1536,62 @@ pub fn encode_qsa_indexer_score_prenormed_bf16_gpu(
         cfg.rope_theta as f32,
     )?;
     encode_block_indexer_q_rmsnorm_mrope_bf16(
+        encoder,
+        prep_shape,
+        q_norm,
+        q_norm.buf(),
+        positions,
+        mrope_selector,
+        q_rot_scratch,
+    )?;
+
+    let score_shape = BlockIndexerScoreShape::new(
+        tokens,
+        cfg.num_heads,
+        cfg.head_dim,
+        num_blocks,
+        cfg.compress_ratio,
+        query_offset,
+    )?;
+    encode_block_indexer_score_bf16(
+        encoder,
+        score_shape,
+        q_rot_scratch,
+        pooled_k_cache,
+        scores_out,
+    )?;
+    Ok(())
+}
+
+/// Encode FP32->BF16 indexer query MRoPE + BF16->FP32 block scoring for FP32
+/// queries that have already been normalized across a multi-lane batch
+/// (`[tokens, num_heads * head_dim]`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_qsa_indexer_score_prenormed_f32q_bf16_gpu(
+    encoder: &Encoder<'_>,
+    cfg: &QsaIndexerConfig,
+    tokens: usize,
+    num_blocks: usize,
+    query_offset: usize,
+    q_norm: &F32Act,
+    positions: &Buffer,
+    mrope_selector: &Buffer,
+    q_rot_scratch: &RawBf16Act,
+    pooled_k_cache: &RawBf16Act,
+    scores_out: &Buffer,
+) -> Result<(), QsaError> {
+    let prep_shape = BlockIndexerQPrepShape::new(
+        tokens,
+        cfg.num_heads,
+        cfg.head_dim,
+        cfg.rotary_dim,
+        query_offset,
+        false,
+        false,
+        cfg.rms_norm_eps,
+        cfg.rope_theta as f32,
+    )?;
+    encode_block_indexer_q_f32_rmsnorm_mrope_bf16(
         encoder,
         prep_shape,
         q_norm,

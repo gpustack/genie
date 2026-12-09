@@ -2387,7 +2387,7 @@ pub fn encode_hc_mix_prefill_with_options(
                     _ => None,
                 };
                 if let Some((down_q8, inj_streams, stride, inj_dst)) = down_q8_spec {
-                    let tile_aligned_raw_f16 = tokens == q4_tensor_padded_rows(tokens);
+                    let keep_raw_f16 = tokens <= 32 || tokens == q4_tensor_padded_rows(tokens);
                     if let Some(StagedAct::RawF16(norm_raw)) = norm_f16.filter(|act| {
                         normed_ready
                             && matches!(
@@ -2395,7 +2395,9 @@ pub fn encode_hc_mix_prefill_with_options(
                                 StagedAct::RawF16(r)
                                     if r.rows() == tokens
                                         && r.cols() == hc_hidden
-                                        && r.zero_padded_rows() >= q4_tensor_padded_rows(tokens)
+                                        && (tokens <= 32
+                                            || r.zero_padded_rows()
+                                                >= q4_tensor_padded_rows(tokens))
                             )
                     }) {
                         let lscratch = LinearScratch::new()
@@ -2447,7 +2449,7 @@ pub fn encode_hc_mix_prefill_with_options(
                         &scratch.linear_activation,
                         inj_dst,
                     )?;
-                    let mixed_half = if tile_aligned_raw_f16 {
+                    let mixed_half = if keep_raw_f16 {
                         mixed_f16_out.map(|(mh, _)| mh).filter(|mh| {
                             mh.len() >= tokens * weights.hidden_size * size_of::<u16>()
                         })
@@ -2908,7 +2910,7 @@ impl HcGpuWeights {
                 norm_scales,
             });
         }
-        if (tokens <= 16 || tokens == q4_tensor_padded_rows(tokens))
+        if (tokens <= 32 || tokens == q4_tensor_padded_rows(tokens))
             && self.hc_count == 4
             && matches!(&self.input_mix_up, GpuLinearWeight::AffineG64(a) if a.bits == QuantBits::Q8)
         {

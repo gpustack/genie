@@ -12,12 +12,11 @@
 //!   [`MIN_ASYNC_LOOKUP_TOKENS`] and on a background worker at or above that
 //!   threshold, buffering interim generated tokens until the index lands.
 //! - [`select_next_prefill_slot`]: orders runnable prefill slots by Shortest
-//!   Remaining Prefill First (SRPT) with aging anti-starvation and visual
-//!   checkpoint-leader precedence.
+//!   Remaining Prefill First (SRPT) with request-completion bounded-overtake
+//!   anti-starvation and visual checkpoint-leader precedence.
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
 
 use spec::LookupIndex;
 
@@ -798,12 +797,12 @@ pub struct PrefillCandidate {
     /// Remaining prefill rows (`0` for unstarted `Pending` slots that should
     /// be inspected immediately for prefix-cache hits and exact row counts).
     pub remaining_rows: usize,
-    /// Timestamp when this prefill entered scheduling (used for FIFO tie-breaking).
-    pub enqueued_at: Instant,
-    /// Timestamp when this prefill entered scheduling or last completed a chunk
-    /// (used for anti-starvation aging so an actively advancing long prefill does
-    /// not permanently disable SRPT).
-    pub last_progress_at: Instant,
+    /// Monotonic admission order (smaller means earlier arrival; used for FIFO
+    /// tie-breaking and strict arrival-order anti-starvation).
+    pub enqueue_seq: u64,
+    /// Number of strictly later-arriving requests that have completed their
+    /// prefill ahead of this waiting slot.
+    pub overtaken_count: usize,
     /// True when this slot is a visual checkpoint leader currently blocking
     /// same-image sibling requests.
     pub is_visual_leader: bool,
@@ -811,14 +810,16 @@ pub struct PrefillCandidate {
 
 /// Select the next runnable prefill slot index using:
 /// 1. Visual checkpoint leaders blocking same-image siblings (earliest FIFO),
-/// 2. Aging anti-starvation override (`idle >= aging_window` since
-///    `last_progress_at`, longest-starved first),
+/// 2. Request-completion bounded-overtake anti-starvation (`max_overtakes > 0`
+///    and `overtaken_count >= max_overtakes`, oldest arrival first),
 /// 3. Shortest Remaining Prefill First (smallest `remaining_rows`, breaking
-///    ties by oldest `enqueued_at`, then `slot_index`).
+///    ties by oldest `enqueue_seq`, then `slot_index`).
+///
+/// Wall-clock aging is intentionally absent: two concurrent long prefills must
+/// never mid-flight preempt each other based on chunk duration.
 pub fn select_next_prefill_slot(
     candidates: &[PrefillCandidate],
-    now: Instant,
-    aging_window: Duration,
+    max_overtakes: usize,
 ) -> Option<usize> {
     if candidates.is_empty() {
         return None;
@@ -827,28 +828,31 @@ pub fn select_next_prefill_slot(
     if let Some(leader) = candidates
         .iter()
         .filter(|c| c.is_visual_leader)
-        .min_by_key(|c| (c.enqueued_at, c.slot_index))
+        .min_by_key(|c| (c.enqueue_seq, c.slot_index))
     {
         return Some(leader.slot_index);
     }
 
-    if let Some(aged) = candidates
-        .iter()
-        .filter(|c| now.saturating_duration_since(c.last_progress_at) >= aging_window)
-        .min_by_key(|c| (c.last_progress_at, c.enqueued_at, c.slot_index))
-    {
-        return Some(aged.slot_index);
+    if max_overtakes > 0 {
+        if let Some(overdue) = candidates
+            .iter()
+            .filter(|c| c.overtaken_count >= max_overtakes)
+            .min_by_key(|c| (c.enqueue_seq, c.slot_index))
+        {
+            return Some(overdue.slot_index);
+        }
     }
 
     candidates
         .iter()
-        .min_by_key(|c| (c.remaining_rows, c.enqueued_at, c.slot_index))
+        .min_by_key(|c| (c.remaining_rows, c.enqueue_seq, c.slot_index))
         .map(|c| c.slot_index)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn tracker_returns_max_rows_before_first_observation_and_adapts_after() {
@@ -944,91 +948,141 @@ mod tests {
     }
 
     #[test]
-    fn srpt_prioritizes_short_prefills_and_aging_prevents_starvation() {
-        let t0 = Instant::now();
-        let t1 = t0 + Duration::from_millis(200);
-        let t2 = t0 + Duration::from_secs(3);
-
-        let candidates = vec![
+    fn srpt_prioritizes_short_prefills_and_bounded_overtakes_prevent_starvation() {
+        let mut candidates = vec![
             PrefillCandidate {
                 slot_index: 0,
                 remaining_rows: 4096,
-                enqueued_at: t0,
-                last_progress_at: t0,
+                enqueue_seq: 0,
+                overtaken_count: 0,
                 is_visual_leader: false,
             },
             PrefillCandidate {
                 slot_index: 1,
                 remaining_rows: 128,
-                enqueued_at: t1,
-                last_progress_at: t1,
+                enqueue_seq: 1,
+                overtaken_count: 0,
                 is_visual_leader: false,
             },
             PrefillCandidate {
                 slot_index: 2,
                 remaining_rows: 512,
-                enqueued_at: t1,
-                last_progress_at: t1,
+                enqueue_seq: 2,
+                overtaken_count: 0,
                 is_visual_leader: false,
             },
         ];
 
-        // Before aging window elapses: SRPT picks shortest remaining (slot 1: 128 rows).
-        assert_eq!(
-            select_next_prefill_slot(&candidates, t1, Duration::from_secs(2)),
-            Some(1)
-        );
+        // Below overtake cap: SRPT picks shortest remaining (slot 1: 128 rows).
+        assert_eq!(select_next_prefill_slot(&candidates, 4), Some(1));
 
-        // After aging window elapses with no progress for slot 0: aging overrides SRPT.
-        assert_eq!(
-            select_next_prefill_slot(&candidates, t2, Duration::from_secs(2)),
-            Some(0)
-        );
+        // Once 4 strictly-later requests have completed ahead of slot 0,
+        // bounded-overtake anti-starvation promotes slot 0 ahead of short turns.
+        candidates[0].overtaken_count = 4;
+        assert_eq!(select_next_prefill_slot(&candidates, 4), Some(0));
 
-        // Visual leader blocking same-image siblings takes precedence over SRPT/aging.
+        // Visual leader blocking same-image siblings takes precedence over SRPT/overtakes.
         let mut with_leader = candidates.clone();
         with_leader[2].is_visual_leader = true;
-        assert_eq!(
-            select_next_prefill_slot(&with_leader, t2, Duration::from_secs(2)),
-            Some(2)
-        );
+        assert_eq!(select_next_prefill_slot(&with_leader, 4), Some(2));
     }
 
     #[test]
-    fn srpt_actively_advancing_long_prefill_does_not_head_of_line_block_short_turn() {
-        let t0 = Instant::now();
-        // Long 119K prefill has been running for 5s and just completed a chunk 50ms ago.
-        let now = t0 + Duration::from_secs(5);
-        let short_arrived = now - Duration::from_millis(10);
-        let candidates = vec![
+    fn two_long_prefills_never_mid_flight_split_and_short_stream_bounds_starvation() {
+        // Two long prefills (`req[0]` = 49K, `req[1]` = 65.7K): regardless of
+        // how many 2048-row chunks `req[0]` runs, `req[1]` never preempts it.
+        let mut req0_rem = 49_152usize;
+        let req1_rem = 65_700usize;
+        for _ in 0..24 {
+            let candidates = [
+                PrefillCandidate {
+                    slot_index: 0,
+                    remaining_rows: req0_rem,
+                    enqueue_seq: 0,
+                    overtaken_count: 0,
+                    is_visual_leader: false,
+                },
+                PrefillCandidate {
+                    slot_index: 1,
+                    remaining_rows: req1_rem,
+                    enqueue_seq: 1,
+                    overtaken_count: 0,
+                    is_visual_leader: false,
+                },
+            ];
+            assert_eq!(select_next_prefill_slot(&candidates, 4), Some(0));
+            req0_rem = req0_rem.saturating_sub(2_048);
+        }
+
+        // Reversed arrival (`req[0]` = 65.7K arrives before `req[1]` = 49K):
+        // `req[1]` runs all chunks to completion without mid-flight 2:1 splitting,
+        // because `overtaken_count` only increments when a request completes.
+        let mut req1_rem = 49_152usize;
+        let mut req0_overtaken = 0usize;
+        while req1_rem > 0 {
+            let candidates = [
+                PrefillCandidate {
+                    slot_index: 0,
+                    remaining_rows: 65_700,
+                    enqueue_seq: 0,
+                    overtaken_count: req0_overtaken,
+                    is_visual_leader: false,
+                },
+                PrefillCandidate {
+                    slot_index: 1,
+                    remaining_rows: req1_rem,
+                    enqueue_seq: 1,
+                    overtaken_count: 0,
+                    is_visual_leader: false,
+                },
+            ];
+            assert_eq!(select_next_prefill_slot(&candidates, 4), Some(1));
+            req1_rem = req1_rem.saturating_sub(2_048);
+        }
+        // `req[1]` completed strictly later than `req[0]` -> 1 overtake.
+        req0_overtaken += 1;
+        assert_eq!(req0_overtaken, 1);
+
+        // Stream of arriving short requests: after 3 more complete (total 4 == MAX),
+        // the 5th short request must yield to `req[0]`.
+        for seq in 2u64..=4 {
+            let candidates = [
+                PrefillCandidate {
+                    slot_index: 0,
+                    remaining_rows: 65_700,
+                    enqueue_seq: 0,
+                    overtaken_count: req0_overtaken,
+                    is_visual_leader: false,
+                },
+                PrefillCandidate {
+                    slot_index: 1,
+                    remaining_rows: 512,
+                    enqueue_seq: seq,
+                    overtaken_count: 0,
+                    is_visual_leader: false,
+                },
+            ];
+            assert_eq!(select_next_prefill_slot(&candidates, 4), Some(1));
+            req0_overtaken += 1;
+        }
+        assert_eq!(req0_overtaken, 4);
+        let candidates = [
             PrefillCandidate {
                 slot_index: 0,
-                remaining_rows: 100_000,
-                enqueued_at: t0,
-                last_progress_at: now - Duration::from_millis(50),
+                remaining_rows: 65_700,
+                enqueue_seq: 0,
+                overtaken_count: req0_overtaken,
                 is_visual_leader: false,
             },
             PrefillCandidate {
                 slot_index: 1,
-                remaining_rows: 524,
-                enqueued_at: short_arrived,
-                last_progress_at: short_arrived,
+                remaining_rows: 512,
+                enqueue_seq: 5,
+                overtaken_count: 0,
                 is_visual_leader: false,
             },
         ];
-
-        // Slot 0 made recent progress (< 750ms ago), so slot 1 (524 rows) must preempt!
-        assert_eq!(
-            select_next_prefill_slot(&candidates, now, Duration::from_millis(750)),
-            Some(1)
-        );
-
-        // Once slot 0 actually waits >= 750ms without progress, anti-starvation promotes it.
-        let later = now + Duration::from_millis(750);
-        assert_eq!(
-            select_next_prefill_slot(&candidates, later, Duration::from_millis(750)),
-            Some(0)
-        );
+        assert_eq!(select_next_prefill_slot(&candidates, 4), Some(0));
     }
 
     #[test]

@@ -37,7 +37,10 @@ use metal::kv_pool::KvFormat;
 #[cfg(feature = "device-tests")]
 use metal::nn::ActivationFormat;
 #[cfg(feature = "device-tests")]
-use qwen4::model::{Qwen4Model, Qwen4RuntimeOptions, Qwen4SessionSnapshot, VisionInjection};
+use qwen4::model::{
+    QsaIndexerFormat, QsaIndexerSnapshotState, Qwen4ChunkedSnapshot, Qwen4Model,
+    Qwen4RuntimeOptions, Qwen4SessionSnapshot, VisionInjection,
+};
 #[cfg(feature = "device-tests")]
 use qwen4::reference::compare_logits;
 #[cfg(feature = "device-tests")]
@@ -3247,5 +3250,204 @@ fn speculative_1sync_layer0_inline_and_multi_ple_layers_parity() {
                 );
             }
         }
+    }
+}
+
+#[cfg(feature = "device-tests")]
+#[test]
+fn bf16_indexer_prefill_decode_and_snapshot_round_trip_parity() {
+    let fixture = build_synthetic_checkpoint(
+        "bf16_indexer_e2e_parity",
+        LinearWeightMode::Bf16,
+        MoeStorageKind::SwitchMlp,
+        false,
+        false,
+    );
+    let vocab = fixture.cpu_model.config.vocab_size;
+
+    // Prefill > 16 tokens (19 tokens = 4 complete blocks + 3 trailing raw keys) so the
+    // M > 16 BF16 prefill pipeline AND sparse indexer regime (4 > topk=2) both execute,
+    // followed by a 5-token sparse chunk + 4 single-token decode steps.
+    let prefix: Vec<u32> = (0..19u32).map(|i| 5 + ((i * 11) % 110)).collect();
+    let chunk2: Vec<u32> = vec![42, 57, 73, 88, 103];
+    let decodes: Vec<u32> = vec![19, 34, 61, 92];
+
+    let mut full_tokens = Vec::new();
+    full_tokens.extend_from_slice(&prefix);
+    full_tokens.extend_from_slice(&chunk2);
+    full_tokens.extend_from_slice(&decodes);
+
+    let mut cpu_cache = Qwen4CpuCache::new(&fixture.cpu_model.config).unwrap();
+    let cpu_all = fixture
+        .cpu_model
+        .forward(&full_tokens, None, &mut cpu_cache)
+        .unwrap();
+
+    // Forced FP32 activation mode must always select the FP32 QSA indexer fallback.
+    let mut fp32_model = Qwen4Model::open(
+        fixture.dir.path(),
+        Qwen4RuntimeOptions::default()
+            .with_kv_format(KvFormat::Bf16)
+            .with_activation_format(ActivationFormat::Fp32)
+            .with_load_vision(false),
+    )
+    .expect("open FP32 Qwen4Model");
+    assert_eq!(fp32_model.indexer_format(), QsaIndexerFormat::Fp32);
+    let mut fp32_sess = fp32_model.create_session(64).unwrap();
+    assert_eq!(fp32_sess.indexer_format(), QsaIndexerFormat::Fp32);
+
+    let fp32_prefix = fp32_model
+        .forward_prefill(&mut fp32_sess, &prefix, None, None)
+        .unwrap();
+    let fp32_snap = fp32_sess.snapshot().unwrap();
+    assert_eq!(
+        fp32_snap.qsa_layers[0].indexer.format(),
+        QsaIndexerFormat::Fp32
+    );
+    let fp32_chunk2 = fp32_model
+        .forward_prefill(&mut fp32_sess, &chunk2, None, None)
+        .unwrap();
+    let mut fp32_decodes = Vec::with_capacity(decodes.len() * vocab);
+    for &tok in &decodes {
+        fp32_decodes.extend_from_slice(
+            &fp32_model
+                .forward_decode(&mut fp32_sess, tok, None)
+                .unwrap(),
+        );
+    }
+
+    // Default / BF16 runtime enables `QsaIndexerBf16State` whenever Apple10+ Metal 4
+    // block-sparse tensor kernels are supported.
+    let mut bf16_model = Qwen4Model::open(
+        fixture.dir.path(),
+        Qwen4RuntimeOptions::default()
+            .with_kv_format(KvFormat::Bf16)
+            .with_activation_format(ActivationFormat::Bf16)
+            .with_load_vision(false),
+    )
+    .expect("open BF16 Qwen4Model");
+    let mut bf16_sess = bf16_model.create_session(64).unwrap();
+    assert_eq!(bf16_sess.indexer_format(), bf16_model.indexer_format());
+    let device = metal::nn::Device::open(&[]).expect("open probe device");
+    if device.supports_block_sparse_tensor() {
+        assert_eq!(bf16_model.indexer_format(), QsaIndexerFormat::Bf16);
+    }
+
+    let bf16_prefix = bf16_model
+        .forward_prefill(&mut bf16_sess, &prefix, None, None)
+        .unwrap();
+
+    // 1. Full snapshot (`QsaIndexerSnapshotState::Bf16` when active) round-trip + size check.
+    let full_snap = bf16_sess.snapshot().unwrap();
+    let full_snap_bytes = full_snap.to_bytes();
+    let decoded_full = Qwen4SessionSnapshot::from_bytes(&full_snap_bytes).unwrap();
+    assert_eq!(decoded_full, full_snap);
+    if bf16_model.indexer_format() == QsaIndexerFormat::Bf16 {
+        assert!(matches!(
+            decoded_full.qsa_layers[0].indexer,
+            QsaIndexerSnapshotState::Bf16(_)
+        ));
+        assert!(
+            full_snap_bytes.len() < fp32_snap.to_bytes().len(),
+            "BF16 indexer snapshot must serialize smaller than FP32 snapshot"
+        );
+        // Cross-format restore must be rejected cleanly.
+        assert!(fp32_sess.restore(&decoded_full).is_err());
+        let mut wrong_sess = bf16_model.create_session(64).unwrap();
+        assert!(wrong_sess.restore(&fp32_snap).is_err());
+    }
+
+    // 2. Chunked snapshot round-trip (with 3 trailing unpooled raw keys: 19 % 4 == 3).
+    let chunked_snap = bf16_sess.snapshot_chunked(&[], &[]).unwrap();
+    let chunked_bytes = chunked_snap.to_bytes();
+    let decoded_chunked = Qwen4ChunkedSnapshot::from_bytes(&chunked_bytes).unwrap();
+    assert_eq!(decoded_chunked, chunked_snap);
+    assert_eq!(decoded_chunked.indexer_format, bf16_model.indexer_format());
+    if bf16_model.indexer_format() == QsaIndexerFormat::Bf16 {
+        assert!(fp32_sess.restore_chunked(&decoded_chunked, None).is_err());
+    }
+
+    // 3. Continue uninterrupted BF16 session through sparse prefill chunk + decode steps.
+    let bf16_chunk2 = bf16_model
+        .forward_prefill(&mut bf16_sess, &chunk2, None, None)
+        .unwrap();
+    let mut bf16_decodes = Vec::with_capacity(decodes.len() * vocab);
+    for &tok in &decodes {
+        bf16_decodes.extend_from_slice(
+            &bf16_model
+                .forward_decode(&mut bf16_sess, tok, None)
+                .unwrap(),
+        );
+    }
+
+    // 4. Replay from full snapshot restore and chunked snapshot restore.
+    let mut sess_from_full = bf16_model.create_session(64).unwrap();
+    sess_from_full.restore(&decoded_full).unwrap();
+    let full_rest_c2 = bf16_model
+        .forward_prefill(&mut sess_from_full, &chunk2, None, None)
+        .unwrap();
+    let mut full_rest_dec = Vec::with_capacity(decodes.len() * vocab);
+    for &tok in &decodes {
+        full_rest_dec.extend_from_slice(
+            &bf16_model
+                .forward_decode(&mut sess_from_full, tok, None)
+                .unwrap(),
+        );
+    }
+
+    let mut sess_from_chunked = bf16_model.create_session(64).unwrap();
+    sess_from_chunked
+        .restore_chunked(&decoded_chunked, None)
+        .unwrap();
+    let chunked_rest_c2 = bf16_model
+        .forward_prefill(&mut sess_from_chunked, &chunk2, None, None)
+        .unwrap();
+    let mut chunked_rest_dec = Vec::with_capacity(decodes.len() * vocab);
+    for &tok in &decodes {
+        chunked_rest_dec.extend_from_slice(
+            &bf16_model
+                .forward_decode(&mut sess_from_chunked, tok, None)
+                .unwrap(),
+        );
+    }
+
+    // Verify uninterrupted vs restored (both full & chunked) match tightly.
+    for (tag, rest_c2, rest_dec) in [
+        ("full_snapshot", &full_rest_c2, &full_rest_dec),
+        ("chunked_snapshot", &chunked_rest_c2, &chunked_rest_dec),
+    ] {
+        let (c2_diff, c2_ok) = compare_logits(&bf16_chunk2, rest_c2, vocab);
+        assert!(
+            c2_diff < 2e-4 && c2_ok,
+            "{tag} sparse chunk2 diverged: max_diff={c2_diff}, argmax={c2_ok}"
+        );
+        let (dec_diff, dec_ok) = compare_logits(&bf16_decodes, rest_dec, vocab);
+        assert!(
+            dec_diff < 2e-4 && dec_ok,
+            "{tag} sparse decode diverged: max_diff={dec_diff}, argmax={dec_ok}"
+        );
+    }
+
+    // Verify BF16 indexer matches BOTH FP32 GPU reference AND exact FP32 CPU reference.
+    let cpu_prefix = &cpu_all[..prefix.len() * vocab];
+    let cpu_chunk2 = &cpu_all[prefix.len() * vocab..(prefix.len() + chunk2.len()) * vocab];
+    let cpu_decodes = &cpu_all[(prefix.len() + chunk2.len()) * vocab..];
+    for (phase, bf16_out, fp32_out, cpu_out) in [
+        ("prefix_m19", &bf16_prefix, &fp32_prefix, cpu_prefix),
+        ("chunk2_sparse", &bf16_chunk2, &fp32_chunk2, cpu_chunk2),
+        ("decode_sparse", &bf16_decodes, &fp32_decodes, cpu_decodes),
+    ] {
+        let cos_gpu = min_row_cosine(fp32_out, bf16_out, vocab);
+        let (diff_gpu, argmax_gpu) = compare_logits(fp32_out, bf16_out, vocab);
+        assert!(
+            cos_gpu >= 0.9995 && argmax_gpu,
+            "{phase}: BF16 vs FP32 GPU diverged: cos={cos_gpu}, max_diff={diff_gpu}, argmax={argmax_gpu}"
+        );
+        let cos_cpu = min_row_cosine(cpu_out, bf16_out, vocab);
+        let (diff_cpu, argmax_cpu) = compare_logits(cpu_out, bf16_out, vocab);
+        assert!(
+            cos_cpu >= 0.9995 && argmax_cpu,
+            "{phase}: BF16 GPU vs FP32 CPU diverged: cos={cos_cpu}, max_diff={diff_cpu}, argmax={argmax_cpu}"
+        );
     }
 }

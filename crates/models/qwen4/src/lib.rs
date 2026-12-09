@@ -38,11 +38,12 @@ pub use hc::{
     HcGpuLayout, HcGpuScratch, HcGpuWeights, HcMixOutput,
 };
 pub use model::{
-    compute_chunk_prefix_ids, required_qwen4_kernels, GdnSnapshotEntry, PleSnapshotEntry,
-    QsaKvChunk, QsaSnapshotEntry, Qwen4Checkpoint, Qwen4ChunkedSnapshot, Qwen4GpuTreeBuffers,
-    Qwen4Model, Qwen4ModelError, Qwen4ResidentBytes, Qwen4RuntimeOptions, Qwen4Session,
-    Qwen4SessionSnapshot, Qwen4Spec1SyncLane, Qwen4SpecLaneInput, Qwen4SpecTreeSpec,
-    Qwen4VocabHead, Qwen4VocabularyParts, VisionInjection, QWEN4_KV_CHUNK_TOKENS,
+    compute_chunk_prefix_ids, required_qwen4_kernels, GdnInt8SnapshotEntry, GdnSnapshotEntry,
+    PleSnapshotEntry, QsaIndexerFormat, QsaIndexerSnapshotState, QsaKvChunk, QsaSnapshotEntry,
+    Qwen4Checkpoint, Qwen4ChunkedSnapshot, Qwen4GpuTreeBuffers, Qwen4Model, Qwen4ModelError,
+    Qwen4ResidentBytes, Qwen4RuntimeOptions, Qwen4Session, Qwen4SessionSnapshot,
+    Qwen4Spec1SyncLane, Qwen4SpecLaneInput, Qwen4SpecTreeSpec, Qwen4VocabHead,
+    Qwen4VocabularyParts, VisionInjection, QWEN4_KV_CHUNK_TOKENS,
 };
 pub use ple::{
     build_layer_multipliers, encode_ple_residual_gpu, find_nth_prime_after, is_prime,
@@ -53,10 +54,14 @@ pub use ple::{
 };
 pub use qsa::{
     apply_interleaved_mrope_cpu, dense_causal_gqa_cpu, encode_qsa_attention_direct_gpu,
-    encode_qsa_attention_gpu, encode_qsa_indexer_score_gpu, encode_qsa_pool_blocks_gpu,
-    encode_qsa_topk_gpu, qsa_block_sparse_gqa_cpu, qsa_indexer_select_cpu, required_qsa_kernels,
-    select_topk_blocks_from_scores, QsaError, QsaIndexerConfig, QsaIndexerCpuWeights,
-    QsaIndexerSnapshot, QsaIndexerState, QsaSelection,
+    encode_qsa_attention_gpu, encode_qsa_indexer_score_bf16_gpu,
+    encode_qsa_indexer_score_f32q_bf16_gpu, encode_qsa_indexer_score_gpu,
+    encode_qsa_indexer_score_prenormed_bf16_gpu, encode_qsa_indexer_score_prenormed_f32q_bf16_gpu,
+    encode_qsa_pool_blocks_bf16_gpu, encode_qsa_pool_blocks_gpu, encode_qsa_topk_gpu,
+    qsa_block_sparse_gqa_cpu, qsa_indexer_select_bf16_cpu, qsa_indexer_select_cpu,
+    required_qsa_kernels, select_topk_blocks_from_scores, QsaError, QsaIndexerBf16Snapshot,
+    QsaIndexerBf16State, QsaIndexerConfig, QsaIndexerCpuWeights, QsaIndexerSnapshot,
+    QsaIndexerState, QsaSelection,
 };
 pub use reference::{
     compare_logits, GdnCpuWeights, GdnLayerState, LayerAttnCpuWeights, LayerAttnState,
